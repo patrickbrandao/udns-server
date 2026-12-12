@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 025 entregue (c642f6b): testes de `cmd/` esperam estado observável (2000 execuções de `TestServe` sem falha, relatadas pelo agente), falha de partida espera até 5 s pela saída de erro, aviso de reinício no SIGHUP compara valor e tipo de origem.
 - 2026-12-12: tarefa 020 entregue (86cd209): arquivo de log que não abre impede a partida, contagem fechada quando o `Shutdown` desiste, tetos de memória por fila (total de 116 MiB com quatro destinos travados; avaliar `GOMEMLIMIT` na F5), testes de `internal/log` sem asserção de relógio.
 - 2026-12-12: tarefa 021 entregue (a6ef214; antes, be6e1cb para o G101): mensagens da configuração sem valores, nomes de chave desconhecida nem caminhos de `_file`. Prova de ponta a ponta do implementador: marcador em 0 saídas.
 - 2026-12-12: tarefa 023 entregue (f476d5c): `/etc` legível na imagem, `ipc: none`, `.dockerignore` reexclui segredos, variáveis do Compose com prefixo `DEV_`.
@@ -37,13 +38,14 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | 010 | revisor | pronta no commit local `9a49a7c` (branch `worktree-agent-a29d670c8ddf34959`), G101 corrigido no main (be6e1cb); agente retomado em 2026-12-12 para rebase, `make check`, `make check-selftest` e push |
 | 024 | dados | despachada em 2026-12-12 |
 | 027 | api | despachada em 2026-12-12 (segurança, prioridade) |
-| 025 | api | despachada em 2026-12-12 |
+| 026 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 020 (commit 86cd209): revisão despachada em 2026-12-12.
+- 025 (commit c642f6b): revisão despachada em 2026-12-12.
 
-A revisar quando chegarem: 010, 024, 025, 027.
+A revisar quando chegarem: 010, 024, 026, 027.
 
 
 Revisão da 021: aprovada com achados (1 médio, de segurança: aspa não fechada em chave de caminho engole a senha e a configuração continua válida; 3 baixos). Viraram a tarefa 027 (prioridade máxima). Em configuração inválida, nenhum vazamento achado.
@@ -93,7 +95,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 024, 025, 027 em andamento) → 026 (api, aguardando vaga) → 022
+(010, 024, 026, 027 em andamento) → 022
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
