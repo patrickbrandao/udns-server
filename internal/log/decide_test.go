@@ -2,9 +2,11 @@ package log
 
 import (
 	"fmt"
+	"hash/maphash"
 	"io"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -312,10 +314,75 @@ func TestLogAsksTheVerdicts(t *testing.T) {
 	}
 }
 
+// TestUpperCaseOfAnyScript checks that the single reading of a key without upper case letters
+// (keyScan.secret) is not taken for a key with upper case letters of any script, of two, three
+// or four bytes: ÉÉpw is é and épw in the first reading, and éé and pw, a secret, in the
+// second. In lower case, éépw is one word, and no secret.
+func TestUpperCaseOfAnyScript(t *testing.T) {
+	for _, key := range []string{
+		"ÉÉpw", "ΣΣsid", "xÉÉpin", "éÉÉpw", "ÉÉsid", "ÉÉotp", "ЖЖpin", "ẞẞpw", "\U00010400\U00010400otp",
+	} {
+		if !isSecretKey(key) {
+			t.Errorf("isSecretKey(%q) = false, want true", key)
+		}
+		if lower := strings.ToLower(key); isSecretKey(lower) {
+			t.Errorf("isSecretKey(%q) = true, want false", lower)
+		}
+	}
+}
+
+// TestVerdictOfTheWholeKey checks that the cache and the table of verdicts compare whole keys:
+// of two keys of 65 to 128 bytes that differ only in the last byte, or only in the third, one
+// names a secret and the other does not, and each gets its own verdict, the one of
+// isSecretKey, even when the table looks for the second where it stored the first.
+func TestVerdictOfTheWholeKey(t *testing.T) {
+	check := func(first, second string) {
+		if isSecretKey(first) == isSecretKey(second) {
+			t.Fatalf("%q and %q have the same verdict", first, second)
+		}
+		v := newKeyVerdicts()
+		// The slots of a key depend on the seed: take one that puts the first key, stored in
+		// an empty table, in a slot of the second.
+		for {
+			stored, _ := v.slotsOf(first)
+			if a, b := v.slotsOf(second); stored == a || stored == b {
+				break
+			}
+			v.seed = maphash.MakeSeed()
+		}
+		enc := encoder{verdicts: v}
+		enc.isSecret(first)
+		if v.of(first) == verdictUnknown || v.of(second) != verdictUnknown {
+			t.Errorf("only %q stored: verdict %d, and %d for %q", first, v.of(first), v.of(second), second)
+		}
+		for _, key := range []string{second, first} {
+			want := isSecretKey(key)
+			if got := v.secret(key); got != want {
+				t.Errorf("table: secret(%q) = %v, want %v", key, got, want)
+			}
+			if got := enc.isSecret(key); got != want {
+				t.Errorf("cache: isSecret(%q) = %v, want %v", key, got, want)
+			}
+			if got := v.secret(key); got != want {
+				t.Errorf("table, both keys stored: secret(%q) = %v, want %v", key, got, want)
+			}
+		}
+	}
+	for n := 65; n <= maxCachedKey; n++ {
+		pad := strings.Repeat("u", n-len("_pin"))
+		for _, pair := range [][2]string{{pad + "_pin", pad + "_pie"}, {"pin_" + pad, "pie_" + pad}} {
+			check(pair[0], pair[1])
+			check(pair[1], pair[0])
+		}
+	}
+}
+
 // TestLargeRecordStack checks the stack of goroutines that log a record of more than
 // textBudget bytes of text whose keys have verdicts stored: it stays below 6 KiB, as with a
 // query, since the scratch of isSecretKey (about 12 KiB) is on the stack only when a key has
-// no verdict. Under the race detector, which makes frames larger, the sizes are only logged.
+// no verdict. It takes up to about 2 KiB, and 14 KiB or more when that scratch is in a frame
+// of Log (isSecretKey inlined). Under the race detector, which makes frames larger, the sizes
+// are only logged.
 func TestLargeRecordStack(t *testing.T) {
 	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard, holdGeneral: make(chan struct{})})
 	if err != nil {
@@ -334,7 +401,10 @@ func TestLargeRecordStack(t *testing.T) {
 		var before, after runtime.MemStats
 		var ready, done sync.WaitGroup
 		release := make(chan struct{})
+		// A collection frees the stacks that are not in use, which the goroutines would take
+		// without growing StackInuse; one while they run would shrink their stacks.
 		runtime.GC()
+		defer debug.SetGCPercent(debug.SetGCPercent(-1))
 		runtime.ReadMemStats(&before)
 		for range n {
 			ready.Add(1)
