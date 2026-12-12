@@ -127,6 +127,9 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   secreto da configuração não pode conter caracteres invisíveis de formato: U+FEFF, U+200B a U+200D, U+2060, U+00AD
   e U+180E, venham do arquivo, de um escape ou de uma variável de ambiente. Motivo: o `config check` mostraria um
   valor diferente do que o operador lê.
+- **Arquivos de log com mais de um nome (2026-12-12, revisão da tarefa 028):** um arquivo de log que é hard link
+  não é barrado. Motivo: criar o link exige poder escrever no alvo (`protected_hardlinks` no Linux), de modo que não
+  há ganho de privilégio, e ferramentas de cópia por hard link deixariam o servidor sem partir.
 
 ## Motivo
 
