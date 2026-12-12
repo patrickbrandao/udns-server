@@ -60,6 +60,13 @@ produto), que imprime os modos de `/etc`, quantos certificados o `SystemCertPool
 pasta. Ele roda com as opções reais do serviço: `docker compose run --rm --no-deps -T -v <programa>:/probe:ro
 --entrypoint /probe udns2 udns1 udns3`.
 
+## Acréscimo (2026-12-12): lint em paralelo
+
+Com vários agentes na mesma máquina, a etapa `lint` reprova com `Error: parallel golangci-lint is running` quando
+outra worktree está rodando o lint ao mesmo tempo. A etapa passa a tolerar execuções em paralelo (por exemplo com
+`--allow-parallel-runners`), sem mudar o que é verificado. Provar com dois `make lint` simultâneos em worktrees
+diferentes.
+
 ## Critérios de aceite
 
 - [ ] `make check-full` passa no `main` e falha quando um limite é retirado do Compose (caso no autoteste).
