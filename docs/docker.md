@@ -78,11 +78,13 @@ The build runs `go vet` and every Go test on Linux, as user 10001 and without ne
 before it compiles the binary: a failing test stops the build. The web interface is built with `npm ci` and
 `npm run build` and embedded in the binary.
 
-The build context is an allowlist, in `.dockerignore`: only `go.mod`, `go.sum`, `cmd/`, `internal/`, `web/` and the
-configuration example reach the build. Inside those folders, the names that Git ignores stay out too: keys,
-certificates, credentials, `.env` files, databases, backups, logs and build output. The names of keys, certificates,
-credentials, databases and backups match in any case (`id_rsa`, `ID_RSA`, `x.key.old`). Public keys (`id_rsa.pub`)
-are not left out.
+The build context is an allowlist, in `.dockerignore`: only `go.mod`, `go.sum`, `cmd/`, `internal/`, `web/` and two
+files of `deploy/` reach the build: the configuration example, `deploy/examples/config.yaml`, and the configuration of
+the development group, `deploy/dev/config.yaml`. The tests read both; neither goes into the image. Nothing else of
+`deploy/` gets in: not `.env`, `.env.local`, the Compose file or the README. Inside the folders, the names that Git
+ignores stay out too: keys, certificates, credentials, `.env` files, databases, backups, logs and build output. The
+names of keys, certificates, credentials, databases and backups match in any case (`id_rsa`, `ID_RSA`, `x.key.old`).
+Public keys (`id_rsa.pub`) are not left out.
 
 A release build passes the version, the commit and the commit date in UTC, shown by `udns-server version` and in
 the image labels. Without them, the version is `dev` and the commit and date are `unknown`:

@@ -94,3 +94,5 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   changing the link or its target, while the log folder may still be a link; a rotated link is deleted, never its
   target; the empty `.write-check-*` files left by a server killed at start are deleted at the next start; fields
   named `keys` or `api_keys` are redacted.
+- Docker: the image builds again; its tests also read `deploy/dev/config.yaml`, now the second file of `deploy/` let
+  into the build context, and only into the build stages.

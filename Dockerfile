@@ -51,8 +51,10 @@ ENV GOPROXY=off \
 COPY cmd/ cmd/
 COPY internal/ internal/
 COPY web/ web/
-# Read by the tests that check the commented configuration example.
+# Read by the tests that check the configurations of deploy/: the commented example and the
+# one of the development group. Only in the build stages, never in the runtime image.
 COPY deploy/examples/config.yaml deploy/examples/config.yaml
+COPY deploy/dev/config.yaml deploy/dev/config.yaml
 COPY --from=web /src/web/dist/ web/dist/
 
 # --- Tests -----------------------------------------------------------------------------

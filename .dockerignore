@@ -7,7 +7,10 @@
 !cmd
 !internal
 !web
+# The two configurations of deploy/, read by the tests of internal/config and cmd/: each by
+# its full path, so that nothing else of deploy/ (.env, .env.local, Compose, README) gets in.
 !deploy/examples/config.yaml
+!deploy/dev/config.yaml
 
 # Inside the folders let in above, the files that Git ignores stay out too (see .gitignore):
 # a secret or a database left in cmd/, internal/ or web/ must not reach the build or its
