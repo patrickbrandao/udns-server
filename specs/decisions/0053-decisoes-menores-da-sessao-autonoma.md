@@ -123,6 +123,10 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
 - **Marca de ordem de byte (2026-12-12, revisão da tarefa 030):** o arquivo de configuração pode começar com uma
   única marca de ordem de byte UTF-8, que é descartada. Qualquer outro U+FEFF impede o carregamento. Motivo: com a
   marca repetida, a biblioteca YAML descarta o primeiro caractere de cada linha, e um comentário vira configuração.
+- **Caracteres invisíveis nos valores (2026-12-12, tarefa 034):** além dos caracteres de controle, um valor não
+  secreto da configuração não pode conter caracteres invisíveis de formato: U+FEFF, U+200B a U+200D, U+2060, U+00AD
+  e U+180E, venham do arquivo, de um escape ou de uma variável de ambiente. Motivo: o `config check` mostraria um
+  valor diferente do que o operador lê.
 
 ## Motivo
 

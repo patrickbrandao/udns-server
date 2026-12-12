@@ -7,7 +7,7 @@ papel: api
 fase: F0
 spec: specs/003-infraestrutura-e-operacao.md
 depende-de: ["036"]
-arquivos: [.gitignore, .dockerignore, docs/docker.md, CHANGELOG.md]
+arquivos: [.gitignore, .dockerignore, docs/docker.md, deploy/dev/README.md, CHANGELOG.md]
 ---
 
 # Correções da revisão da tarefa 032
@@ -39,6 +39,9 @@ arquivos escapa, em qualquer caixa, e a IPC System V está fechada.
 4. O cabeçalho dos dois arquivos e `docs/docker.md` explicam como versionar um arquivo de TESTE com nome de
    segredo em `testdata/` (chave ou certificado de teste): exceção com caminho completo, no fim do arquivo, nos dois
    arquivos. A revisão confirmou que funciona com `server.crt`.
+5. `deploy/dev/README.md` e `docs/docker.md` ainda mandam subir o grupo com `docker compose up --build -d`. Passam
+   a citar `make dev-up` e `make dev-down [DATA=1]` (tarefa 022) como caminho principal, mantendo o comando do
+   Compose para quem não usa `make`.
 
 ## Critérios de aceite
 

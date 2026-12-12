@@ -1,13 +1,13 @@
 ---
 id: "035"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: sub-agente api (sessão autônoma)
+reservada-em: 2026-12-12
 papel: api
 fase: F0
 spec: specs/016-configuracao-e-cli.md
 depende-de: ["034"]
-arquivos: [cmd/udns-server/, docs/cli.md, CHANGELOG.md]
+arquivos: [cmd/udns-server/, internal/config/, docs/cli.md, docs/configuration.md, CHANGELOG.md]
 ---
 
 # Correções da revisão da tarefa 029
@@ -46,6 +46,12 @@ tarefa 034.
    `TestServeStartErrorStuckStderr/logs_cannot_start_SIGINT (30.10s)`, `serve_test.go:496: serve did not stop`,
    semente `-test.shuffle 1797057429206071469`. A segunda execução passou. Achar a causa: prazo curto do teste ou
    espera real que não é interrompida pelo sinal (mesma classe do item 1).
+9. Lacuna da tarefa 034 (D-0053, "Caracteres invisíveis nos valores"): um U+FEFF escrito como escape num valor
+   entre aspas (`"\uFEFF"`), ou vindo de uma variável `UDNS_*`, não é recusado; num valor não secreto ele
+   apareceria, invisível, no `config check`. U+FEFF e os demais caracteres invisíveis de formato (U+200B a U+200D,
+   U+2060, U+00AD, U+180E) entram na lista de caracteres recusados em valores não secretos, venham do arquivo, de
+   um escape ou de uma variável. Segredos continuam fora da regra dos caracteres; a regra da marca de ordem de byte
+   nos arquivos de segredo não muda.
 
 ## Critérios de aceite
 
