@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 010 entregue (e08d363): `make check` com testes também em contêiner Linux (exige Docker), lint para darwin e linux sem exceções, `tidy`, `compile`, gancho que verifica o commit em cópia limpa; `make check-selftest` e `make check-full` com `vuln-full` e `web-browser`.
 - 2026-12-12: tarefa 027 entregue (e03f223): valor escalar de várias linhas recusado em qualquer chave, na leitura do arquivo; caracteres de controle recusados em chaves não secretas; nome de variável `UDNS_*` inválido não é mostrado.
 - 2026-12-12: tarefa 025 entregue (c642f6b): testes de `cmd/` esperam estado observável (2000 execuções de `TestServe` sem falha, relatadas pelo agente), falha de partida espera até 5 s pela saída de erro, aviso de reinício no SIGHUP compara valor e tipo de origem.
 - 2026-12-12: tarefa 020 entregue (86cd209): arquivo de log que não abre impede a partida, contagem fechada quando o `Shutdown` desiste, tetos de memória por fila (total de 116 MiB com quatro destinos travados; avaliar `GOMEMLIMIT` na F5), testes de `internal/log` sem asserção de relógio.
@@ -36,17 +37,20 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 010 | revisor | pronta no commit local `9a49a7c` (branch `worktree-agent-a29d670c8ddf34959`), G101 corrigido no main (be6e1cb); agente retomado em 2026-12-12 para rebase, `make check`, `make check-selftest` e push |
+| 022 | revisor | despachada em 2026-12-12 |
+| 029 | api | despachada em 2026-12-12 |
 | 024 | dados | despachada em 2026-12-12 |
 | 026 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
-- 025 (commit c642f6b): revisão despachada em 2026-12-12.
+- 010 (commit e08d363): revisão despachada em 2026-12-12.
 - 027 (commit e03f223): revisão despachada em 2026-12-12.
 
-A revisar quando chegarem: 010, 024, 026.
+A revisar quando chegarem: 022, 024, 026, 029.
 
+
+Revisão da 025: aprovada com achados (7 baixos; nenhuma falha de segurança), juntados à tarefa 029. Encerramento em até 10 s provado de novo: pior caso 7,70 s (macOS) e 7,74 s (Linux), código 0.
 
 Revisão da 020: aprovada com achados (5 baixos; nenhuma falha de segurança). Viraram as tarefas 028 (dados, depois da 024) e 029 (api). Provado pelo revisor: contagem fechada com quatro destinos travados (30000 registros, escritos + descartados + falhos em cada destino), `serve` com três destinos travados encerra em 5,2 s. Memória: heap vivo de 70,3 MiB com as filas de entrada cheias; pior caso dos logs em torno de 116 a 120 MiB vivos, contra 256 MB do contêiner, e com o GC padrão o processo de teste chegou a 277 MiB de `Sys` com 83 MiB vivos: tratar o limite de memória do Go (`GOMEMLIMIT`) antes da 0.1.0.
 
@@ -97,7 +101,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 024, 026 em andamento) → 029 (api; juntar os achados da revisão da 025) → 028 (dados, depois da 024) → 022
+(022, 024, 026, 029 em andamento) → 028 (dados, depois da 024)
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
