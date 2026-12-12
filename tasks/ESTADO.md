@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 040 entregue (c8daf67): `docs/logging.md` entra no contexto do build e no estágio `source`; a imagem volta a construir (segundo o implementador: build sem cache e `make containers` passaram; revisão em curso).
 - 2026-12-12: tarefa 038 entregue (cb2b109): sobras de sondagem só apagadas quando vazias, link rotacionado contado pelo próprio tamanho e vencido, teste com os literais de D-0053, hard link fixado por teste, arquivos `nofollow_*` removidos (fora de unix o pacote não compila).
 - 2026-12-12: tarefa 035 entregue (7633bce): sinal de encerramento interrompe as esperas da partida (19,15 s → 14 ms com DNS mudo), canais separados para encerramento e SIGHUP, causa do teste instável corrigida (assinatura única de sinais), caracteres invisíveis recusados em valores não secretos e no caminho da configuração, itens 10 a 12 da revisão 034. Item 7 (teste com processo real da linha `queue general`) não feito: não há como provocar sem alterar `internal/log`; fica só o teste de unidade.
 - 2026-12-12: tarefa 037 entregue (2766e80): mais nomes de segredo e de cópia nos dois arquivos de exclusão, pastas `secrets/` e `logs/` do código-fonte deixam passar arquivos de código, textos com `make dev-up`/`dev-down`.
@@ -52,15 +53,16 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 031 | revisor | despachada em 2026-12-12 |
 | 042 | dados | despachada em 2026-12-12 |
-| 040 | api | prioridade máxima; despachada em 2026-12-12 |
+| 041 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 035 (commit 7633bce): revisão despachada em 2026-12-12.
 - 038 (commit cb2b109): revisão despachada em 2026-12-12.
+- 040 (commit c8daf67): revisão despachada em 2026-12-12.
 
 
-A revisar quando chegarem: 031, 040, 042.
+A revisar quando chegarem: 031, 041, 042.
 
 
 Revisão da 033: aprovada com achados (2 médios, 5 baixos) → tarefa 042 (dados, depois da 038). Com textos próprios nenhum padrão retém mais que o cobrado (razão ≤ 1,000); nenhum nome de segredo das specs chega sem redação (79 nomes × 15 grafias); pior caso em Linux 82,4 MiB de heap com ~113 MiB cobrados; `make check` passou (329 s). Médios: texto que é visão de bloco maior segura o bloco inteiro (268 MiB com 24.576 B cobrados; nenhum uso no produto hoje) → regra nova em D-0053, o registro copia os textos na entrada; "450 bytes e 10 campos" não cabe no pior arranjo → D-0053 redefine o registro típico (consulta ou login de specs/014 com nome de até 100 caracteres). Baixos: teste que depende do escalonador (`TestShutdownFlushesEverything`, falha com um processador), nomes ainda visíveis e redação em excesso, mutações sobreviventes.
@@ -144,7 +146,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(031, 040, 042 em andamento); fila: 039 (revisor, depois da 031), 041 (api, depois da 040). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(031, 041, 042 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
