@@ -76,6 +76,16 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - as métricas são escritas no formato de texto do Prometheus sem biblioteca externa, com nomes iniciados por
     `udns_`;
   - `SIGHUP` relê a configuração, aplica o que specs/016 permite e avisa quais chaves alteradas exigem reinício.
+- **Mensagens da configuração sem valores (2026-12-12, revisão da tarefa 016):** uma mensagem de erro ou de aviso da
+  configuração nunca repete um valor lido do arquivo ou de variável de ambiente, de nenhuma chave, nem o nome de uma
+  chave desconhecida do arquivo. Ela cita a chave conhecida, a origem (linha e coluna, ou a variável) e o motivo.
+  Motivo: com erro de estrutura no arquivo, um segredo pode cair em qualquer valor ou nome de chave. Substitui, no
+  item das URLs, o trecho "mostra no máximo o esquema e o host". Nomes de variáveis de ambiente continuam aparecendo.
+- **Saídas do processo (2026-12-12, revisão da tarefa 005):**
+  - o servidor ignora SIGPIPE: um leitor de log que sai conta como falha do destino e não derruba o servidor;
+  - nenhuma escrita na saída de erro pode atrasar o encerramento além do prazo;
+  - um destino de log em arquivo que não pode ser aberto na partida impede o início, com código 1; destino de rede
+    fora do ar não impede.
 
 ## Motivo
 

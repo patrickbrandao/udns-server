@@ -34,9 +34,11 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 005 (commit 4ea3d5a): revisão despachada em 2026-12-11.
-- 016 (commit 5503021): revisão despachada em 2026-12-11.
 - 017 (commit b61fbe1): revisão despachada em 2026-12-12.
+
+Revisão da 016: aprovada com achados (5 baixos, de segurança: segredo ainda aparece em erro quando o arquivo tem erro de estrutura), viraram a tarefa 021 (prioridade máxima, depois da 018).
+
+Revisão da 005: aprovada com achados (1 alto: encerramento trava com stdout e stderr no mesmo pipe; 2 médios; 2 baixos), viraram as tarefas 019 (api) e 020 (dados, depois da 015).
 
 Revisão da 013 e da 014: aprovadas com achados baixos. Da 013: tarefa 018 (depois da 016). Da 014: aceito sem correção, ver abaixo.
 
@@ -67,8 +69,9 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(007, 010, 015, 018 em andamento) → 019 (revisor: limites dos contêineres no
-`make check-full` e alvo de release; criar depois do relato da 007, despachar depois da 010) → fim da fase.
+(007, 010, 015, 018 em andamento) → 021 (segurança, depois da 018) → 019 (api, aguardando vaga) → 020 (dados, depois
+da 015) → 022 (revisor: limites dos contêineres no `make check-full` e alvo de release; criar depois do relato da
+007, despachar depois da 010) → fim da fase.
 
 ## Pendências
 
