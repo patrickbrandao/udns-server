@@ -91,16 +91,17 @@ Cada fase concluída gera uma tag e uma release, conforme D-0050.
 
 | Etapa | Ferramentas |
 |---|---|
-| Formatação e lint em Go | gofmt, golangci-lint |
+| Formatação e lint em Go | gofmt, `go mod tidy -diff`, golangci-lint para a máquina e para Linux amd64 e arm64 |
 | Formatação, lint e tipos na interface | Prettier, ESLint, tsc |
-| Testes | testes de unidade e integração, com detector de corrida e cobertura mínima |
+| Testes | testes de unidade e integração, com detector de corrida e cobertura mínima, na máquina e em Linux (contêiner Docker); limite de tamanho do primeiro acesso à interface |
 | Segurança | govulncheck, npm audit, busca de segredos (gitleaks) |
-| Compilação | binários Linux amd64 e arm64 |
+| Compilação | todos os pacotes e testes para Linux amd64 e arm64; binários Linux amd64 e arm64 |
 
-`make check-full` acrescenta comparação com outros servidores DNS, fuzzing longo, carga e falhas de rede. O revisor
-o executa ao fim de cada fase e antes de cada versão.
+`make check-full` acrescenta pacotes importados com vulnerabilidade conhecida (D-0053), teste da interface em
+navegador, comparação com outros servidores DNS, fuzzing longo, carga e falhas de rede. O revisor o executa ao fim de
+cada fase e antes de cada versão.
 
-O gancho em `.githooks/pre-push` executa `make check`.
+O gancho em `.githooks/pre-push` executa `make check` sobre cada commit enviado, em cópia limpa do commit.
 
 ### Cobertura mínima
 
@@ -108,6 +109,9 @@ O gancho em `.githooks/pre-push` executa `make check`.
 |---|---|
 | `internal/dns`, `internal/dnssec`, `internal/server`, `internal/store`, `internal/sync`, `internal/auth` | 90% |
 | Demais, incluindo `web/` | 70% |
+
+A cobertura dos pacotes Go é medida em Linux. Um arquivo que o Linux não compila conta pela execução na máquina local,
+para que nenhum pacote escape do mínimo.
 
 ## Definition of Done
 

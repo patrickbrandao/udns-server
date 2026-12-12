@@ -1,17 +1,30 @@
-# gitleaks configuration for scripts/check-secrets.sh: the default rules of gitleaks,
-# plus an allowlist for test vectors made of counting bytes, which are never real
-# secrets. Anything else that looks like a secret still fails the check.
+# gitleaks configuration for scripts/check-secrets.sh: the default rules of gitleaks, plus
+# one narrow allowlist for the fake keys that the Go tests already use.
+#
+# The allowlist applies only when all of these hold (condition AND):
+#   - the finding comes from the rule generic-api-key (a token of any other rule, such as
+#     a GitHub token or a private key, is always reported);
+#   - the file is a Go test (_test.go);
+#   - the whole secret is one of the values below (the patterns are anchored, so a real
+#     key that merely contains a counting sequence is still reported).
+#
+# Each value covers a finding that exists in the tree or in the history. Before adding
+# one, prefer a fake key that gitleaks does not report at all (see docs/development.md).
 title = "udns-server"
 
 [extend]
 useDefault = true
 
 [[allowlists]]
-description = "Test vectors made of counting bytes, in hex or base64"
+description = "Fake keys made of counting bytes in Go tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''_test\.go$''']
 regexTarget = "secret"
 regexes = [
-  '''(?i)0123456789abcdef''',
-  '''(?i)fedcba9876543210''',
-  '''(?i)000102030405060708090a0b0c0d0e0f''',
-  '''AAECAwQFBgcICQoL''',
+  # internal/config/keys_test.go (commit 8e4fa18): the previous group secret.
+  '''^(fedcba9876543210)+(-previous)?$''',
+  # internal/config/load_test.go and parse_test.go (commit 8e4fa18): bytes 0 to 31 in
+  # base64, with and without padding.
+  '''^AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=?$''',
 ]

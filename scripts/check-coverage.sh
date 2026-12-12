@@ -1,24 +1,35 @@
 #!/bin/sh
 # Checks the minimum test coverage of each Go package (specs/002, "Cobertura mínima").
 #
-# Usage: scripts/check-coverage.sh <coverprofile> <module path>
+# Usage: scripts/check-coverage.sh <module path> <Linux coverprofile> <local coverprofile>
 #
-# The profile comes from `go test -coverprofile ./...`. Packages without statements are
-# skipped. Packages without tests appear in the profile with 0% and fail.
+# The profiles come from scripts/check-tests.sh (`go test -coverprofile ./...` on Linux, in
+# a container, and on this machine). The product runs only on Linux (D-0027), so Linux is
+# the measurement that counts:
+#   - every file built on Linux is measured by the Linux run only;
+#   - a file that Linux does not build (for example, *_darwin.go) is measured by the local
+#     run, so no package escapes the minimum because its files build on one system only.
+# The packages marked "local" in the table have files measured that way.
+#
+# Packages without statements are skipped. Packages without tests appear in a profile with
+# 0% and fail.
 set -eu
 
-if [ "$#" -ne 2 ]; then
-	echo "usage: $0 <coverprofile> <module path>" >&2
+if [ "$#" -ne 3 ]; then
+	echo "usage: $0 <module path> <Linux coverprofile> <local coverprofile>" >&2
 	exit 2
 fi
 
-profile=$1
-module=$2
+module=$1
+linux=$2
+local=$3
 
-if [ ! -s "$profile" ]; then
-	echo "coverage: profile $profile not found or empty; run the tests first" >&2
-	exit 1
-fi
+for profile in "$linux" "$local"; do
+	if [ ! -s "$profile" ]; then
+		echo "coverage: profile $profile not found or empty; run the tests first" >&2
+		exit 1
+	fi
+done
 
 # Packages that need 90%, relative to the module root. Subpackages inherit the minimum.
 STRICT="internal/dns internal/dnssec internal/server internal/store internal/sync internal/auth"
@@ -33,21 +44,34 @@ awk -v module="$module" -v strict="$STRICT" -v strict_min="$STRICT_MIN" -v defau
 BEGIN {
 	n = split(strict, strict_list, " ")
 }
-NR == 1 && /^mode:/ { next }
+FNR == 1 {
+	# The first file is the Linux profile, the second the local one.
+	source++
+}
+FNR == 1 && /^mode:/ { next }
 {
 	# Line format: <import path>/<file>.go:<start>,<end> <statements> <count>
 	block = $1
 	stmts = $2 + 0
 	count = $3 + 0
+	file = block
+	sub(/:[^:]*$/, "", file)
+	if (source == 1) {
+		linux_file[file] = 1
+	} else if (file in linux_file) {
+		# Built on Linux: the Linux run already measured this file.
+		next
+	}
 	if (!(block in seen)) {
 		seen[block] = 1
-		file = block
-		sub(/:[^:]*$/, "", file)
 		pkg = file
 		sub(/\/[^\/]*$/, "", pkg)
 		block_pkg[block] = pkg
 		block_stmts[block] = stmts
 		block_hit[block] = 0
+		if (source == 2) {
+			local_only[pkg] = 1
+		}
 	}
 	if (count > 0) {
 		block_hit[block] = 1
@@ -89,13 +113,14 @@ END {
 			status = "  <- below minimum"
 			failed++
 		}
-		printf "%s\t%6s%%  %6d%%  %s%s\n", rel, shown, min, rel, status
+		where = (pkg in local_only) ? "linux+local" : "linux"
+		printf "%s\t%6s%%  %6d%%  %-11s  %s%s\n", rel, shown, min, where, rel, status
 	}
 	exit(failed > 0 ? 1 : 0)
 }
-' "$profile" >"$report" || status=$?
+' "$linux" "$local" >"$report" || status=$?
 
-printf '%-8s %-8s %s\n' covered minimum package
+printf '%-8s %-8s %-11s  %s\n' covered minimum measured package
 sort "$report" | cut -f2-
 if [ "$status" -ne 0 ]; then
 	echo "coverage: packages marked above are below the minimum" \

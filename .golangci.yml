@@ -41,11 +41,6 @@ linters:
     - usestdlibvars
     - wastedassign
   settings:
-    errorlint:
-      # Wrapping an error with %w makes it part of the API of the function, so the choice
-      # between %w and %v belongs to the code. Comparisons and type assertions that miss
-      # wrapped errors are still reported.
-      errorf: false
     errcheck:
       # Discarding an error needs an explicit `_ =` (or `_, _ =`), which errcheck accepts
       # as a deliberate choice. Type assertions without the ok form are reported too.
@@ -71,18 +66,6 @@ linters:
       - path: _test\.go$
         linters: [gosec]
         text: "^G30[1246]:"
-      # Credentials written in tests are fixtures (G101). Real secrets anywhere, tests
-      # included, are the job of the secrets step (gitleaks).
-      - path: _test\.go$
-        linters: [gosec]
-        text: "^G101:"
-      # Reading the files named by the configuration (the configuration file itself and
-      # the *_file secrets) is the purpose of internal/config, and those paths come from
-      # the operator (G304). Other packages keep the rule: a variable path there needs
-      # `//nolint:gosec // <where the path comes from>`.
-      - path: ^internal/config/
-        linters: [gosec]
-        text: "^G304:"
 
 issues:
   # Report every finding, not just the first ones of each linter.

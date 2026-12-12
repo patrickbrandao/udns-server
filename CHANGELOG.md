@@ -22,6 +22,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Docker image for Linux amd64 and arm64 (`scratch` base, user 10001, health check by `udns-server healthcheck`),
   built after `go vet` and the Go tests pass, and a development group of three servers with `docker compose up`.
 
+### Changed
+
+- Local verification: Go tests and coverage also on Linux in Docker (now required), lint and compilation of every
+  package for Linux amd64 and arm64, `go mod tidy` and first-load budget checks, a narrower secrets allowlist, a
+  `pre-push` hook that checks exactly the pushed commits, and `make check-full` with imported vulnerable packages and
+  the browser test.
+
 ### Fixed
 
 - Configuration: errors never repeat URL credentials, named pipes and devices are refused without blocking, empty

@@ -49,7 +49,7 @@ fi
 leak_exit=3
 leaks=0
 
-# Default rules plus an allowlist for counting-byte test vectors.
+# Default rules plus a narrow allowlist for the fake keys of the Go tests.
 config=$root/scripts/gitleaks.toml
 
 # scan <description> <gitleaks arguments...>

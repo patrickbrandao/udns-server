@@ -1,31 +1,124 @@
 #!/bin/sh
-# Runs `make check` before every push (specs/002, "Verificação"; D-0033).
+# Runs `make check` on exactly the commits being pushed (specs/002, "Verificação"; D-0033).
 # Enable it with `make hooks`. A failing check blocks the push.
 #
-# The check runs on the working tree. If it has uncommitted changes, or the pushed
-# commit is not HEAD, the result may not match what is being pushed: the hook warns.
+# Each pushed commit is checked out in a clean temporary copy under .cache/ (a shared clone,
+# which reuses the objects of this repository), so uncommitted changes and untracked files of the
+# working tree never take part, and `git push origin <other>:main` checks <other>, not
+# HEAD. The copy reuses the tools in .tools/, the Go caches and the npm cache.
+#
+# What each kind of pushed ref gets:
+#   branch, created or updated   make check on the commit (once per distinct commit)
+#   main, rewritten (forced)     blocked: the history of main is never rewritten
+#   main, deleted                blocked
+#   other branch, deleted        allowed: nothing to check
+#   tag on a commit already in <remote>/main
+#                                allowed without a new check: that commit was checked when
+#                                it was sent to main
+#   other tag                    make check on the tagged commit
+#   tag deleted                  allowed
+#   anything else (notes, ...)   blocked
 set -eu
 
-root=$(git rev-parse --show-toplevel)
-cd "$root"
-
-head=$(git rev-parse --verify --quiet HEAD || true)
+remote=${1:-origin}
 zero=0000000000000000000000000000000000000000
+main_ref=refs/heads/main
+tracking=refs/remotes/$remote/main
+
+block() {
+	echo "pre-push: push blocked: $1" >&2
+	exit 1
+}
+
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+root=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
+tools_dir=${TOOLS_DIR:-}
+if [ -z "$tools_dir" ] && [ -n "$root" ]; then
+	tools_dir=$root/.tools
+fi
+
+commits=""
 # Each stdin line: <local ref> <local sha> <remote ref> <remote sha>
-while read -r _local_ref local_sha _remote_ref _remote_sha; do
-	if [ "$local_sha" != "$zero" ] && [ "$local_sha" != "$head" ]; then
-		echo "pre-push: warning: pushing $local_sha, which is not HEAD; make check runs on the working tree" >&2
+while read -r _local_ref local_sha remote_ref remote_sha; do
+	case $remote_ref in
+	refs/heads/* | refs/tags/*) ;;
+	*) block "$remote_ref is neither a branch nor a tag" ;;
+	esac
+
+	if [ "$local_sha" = "$zero" ]; then
+		[ "$remote_ref" = "$main_ref" ] && block "deleting $main_ref"
+		echo "pre-push: $remote_ref: deleted, nothing to check" >&2
+		continue
 	fi
+
+	commit=$(git rev-parse --verify --quiet "$local_sha^{commit}") ||
+		block "$remote_ref points to $local_sha, which is not a commit"
+
+	if [ "$remote_ref" = "$main_ref" ] && [ "$remote_sha" != "$zero" ]; then
+		if ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+			block "$main_ref on $remote is at $remote_sha, which is not here; run git fetch $remote and rebase on $remote/main"
+		fi
+		if ! git merge-base --is-ancestor "$remote_sha" "$commit"; then
+			block "the push rewrites the history of $main_ref; rebase on $remote/main instead"
+		fi
+	fi
+
+	case $remote_ref in
+	refs/tags/*)
+		if git rev-parse --verify --quiet "$tracking" >/dev/null &&
+			git merge-base --is-ancestor "$commit" "$tracking"; then
+			echo "pre-push: $remote_ref: $commit is already in $remote/main, checked when it was sent" >&2
+			continue
+		fi
+		;;
+	esac
+
+	case " $commits " in
+	*" $commit "*) ;;
+	*) commits="$commits $commit" ;;
+	esac
 done
 
-if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
-	echo "pre-push: warning: the working tree has uncommitted changes;" \
-		"make check runs on them, not only on the commits being pushed" >&2
+if [ -z "$commits" ]; then
+	exit 0
 fi
 
-echo "pre-push: running make check" >&2
-if ! make check; then
-	echo "" >&2
-	echo "pre-push: make check failed; push blocked. Fix the step marked FAIL above and push again." >&2
-	exit 1
+# Git exports variables such as GIT_DIR to hooks; they would point the commands run inside
+# the copy back at this repository.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+	GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH
+
+# Inside the repository (.cache/ is ignored by Git and by ./...), the copy is visible to
+# Docker wherever the repository is; a system temporary folder may not be shared with it.
+if [ -n "$root" ]; then
+	mkdir -p "$root/.cache"
+	work=$(mktemp -d "$root/.cache/pre-push.XXXXXX")
+else
+	work=$(mktemp -d "${TMPDIR:-/tmp}/udns-pre-push.XXXXXX")
 fi
+cleanup() {
+	chmod -R u+w "$work" 2>/dev/null || true
+	rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
+
+for commit in $commits; do
+	copy=$work/$commit
+	echo "pre-push: running make check on $commit, in a clean copy of the commit ($copy)" >&2
+	git clone -q --shared --no-checkout "$common" "$copy"
+	git -C "$copy" checkout -q --detach "$commit"
+	if [ -n "$tools_dir" ]; then
+		set -- TOOLS_DIR="$tools_dir"
+	else
+		set --
+	fi
+	if ! make --no-print-directory -C "$copy" check "$@"; then
+		echo "" >&2
+		echo "pre-push: make check failed on $commit; push blocked." >&2
+		echo "pre-push: the check ran on the commit alone: uncommitted changes and untracked files" \
+			"were not included. Fix the step marked FAIL above, commit, and push again." >&2
+		exit 1
+	fi
+	rm -rf "$copy"
+done

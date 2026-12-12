@@ -1,36 +1,55 @@
 # Local verification of udns-server (specs/002, "Verificação"; D-0033).
 #
 #   make tools       install the pinned tools into .tools/ (nothing outside the repository)
-#   make hooks       enable the Git hooks in .githooks/ (pre-push runs `make check`)
+#   make hooks       enable the Git hooks in .githooks/ (pre-push runs `make check` on the
+#                    pushed commits, in a clean copy)
 #   make check       everything that must pass before sending to main
-#   make check-full  check plus comparison, long fuzzing, load and network faults (later phases)
+#   make check-full  check plus the long tests: vulnerable imported packages, the browser
+#                    test, and later comparison, long fuzzing, load and network faults
 #
 # `make check` runs, in order, and stops at the first failing step with a line
 # "FAIL [step] ...":
 #
 #   fmt          gofmt on every Go file Git would version
+#   tidy         go mod tidy -diff: go.mod and go.sum must be tidy
 #   web-format   npm run format:check   (Prettier)            only if web/package.json exists
-#   lint         golangci-lint, configured in .golangci.yml
 #   web-lint     npm run lint           (ESLint)              only if web/package.json exists
 #   web-types    npm run typecheck      (tsc --noEmit)        only if web/package.json exists
 #   web-build    npm run build, output in web/dist/           only if web/package.json exists;
 #                before the Go steps, since the Go package web/ embeds web/dist/
-#   test         go test -race on every package, with a coverage profile
-#   coverage     minimum per package: 90% for internal/{dns,dnssec,server,store,sync,auth}, 70% for the rest
+#   web-budget   TestFirstLoadBudget must run and pass: 500 KB compressed on the first
+#                access (specs/011, RNF-01); a skip fails  only if web/package.json exists
+#   compile      go build and go vet on every package, tests included, for each platform
+#                of BUILD_PLATFORMS (Linux amd64 and arm64)
+#   lint         golangci-lint, configured in .golangci.yml, for this machine and for each
+#                platform of BUILD_PLATFORMS
+#   test         go test -race on every package, with a coverage profile, on this machine
+#                and, at the same time, on Linux in a Docker container (GO_LINUX_IMAGE);
+#                Docker must be running. Fails as [test] or [test-linux]
+#   coverage     minimum per package, measured on Linux (files that Linux does not build
+#                come from the local run): 90% for internal/{dns,dnssec,server,store,sync,
+#                auth}, 70% for the rest
 #   web-test     npm run test:coverage, then at least 70% of statements in
 #                web/coverage/coverage-summary.json (istanbul "json-summary")
-#   vuln         govulncheck on every package
+#   vuln         govulncheck: vulnerable symbols that the code reaches
 #   web-audit    npm audit (any severity fails)                only if web/package.json exists
 #   secrets      gitleaks on the files Git would version and on the Git history
 #   build        Linux amd64 and arm64 binaries in bin/
 #
-# Scripts that web/package.json must define, used above: format:check, lint, typecheck,
-# test:coverage and build. Dependencies are installed with `npm ci` when node_modules is
-# missing or older than package-lock.json. npm ci runs with install scripts enabled: the
-# postinstall of web/ writes web/node_modules/go.mod, which keeps Go files shipped inside
-# npm packages out of `./...`.
+# `make check-full` runs `make check`, then:
 #
-# govulncheck and npm audit query their vulnerability databases over the network.
+#   vuln-full    govulncheck -scan package: known vulnerabilities in any imported package,
+#                reached or not (D-0053)
+#   web-browser  npm run test:browser in web/: the built interface in Google Chrome
+#                (CHROME_PATH selects another Chrome or Chromium)
+#
+# Scripts that web/package.json must define, used above: format:check, lint, typecheck,
+# test:coverage, build and test:browser. Dependencies are installed with
+# `npm ci --ignore-scripts` when node_modules is missing or older than package-lock.json:
+# no install script of a dependency runs.
+#
+# govulncheck and npm audit query their vulnerability databases over the network. The
+# Linux tests do not use the network, except to download GO_LINUX_IMAGE the first time.
 
 SHELL := /bin/sh
 .DEFAULT_GOAL := help
@@ -56,7 +75,11 @@ GITLEAKS      := $(TOOLS_DIR)/gitleaks-$(GITLEAKS_VERSION)/gitleaks
 TOOLS         := $(GOLANGCI_LINT) $(GOVULNCHECK) $(GITLEAKS)
 
 BUILD_PLATFORMS := linux/amd64 linux/arm64
-COVER_PROFILE   := $(CACHE_DIR)/coverage.out
+
+# Image of the Linux tests: the Go of go.mod (scripts/check-tests.sh checks it) on Debian,
+# with gcc for the race detector. The digest pins the multi-platform index, so amd64 and
+# arm64 hosts get the same build.
+GO_LINUX_IMAGE := golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c
 
 # The web steps run only when the interface project exists.
 HAS_WEB := $(wildcard $(WEB_DIR)/package.json)
@@ -74,13 +97,13 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 .NOTPARALLEL:
 
 .PHONY: help tools hooks check check-full check-selftest clean \
-	fmt fmt-fix lint test coverage vuln secrets build \
-	web-deps web-format web-lint web-types web-test web-audit web-build
+	fmt fmt-fix tidy compile lint test coverage vuln vuln-full secrets build \
+	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
 help:
 	@printf '%s\n' \
 		'make tools           install the pinned tools into .tools/' \
-		'make hooks           enable the pre-push hook (runs make check)' \
+		'make hooks           enable the pre-push hook (make check on the pushed commits)' \
 		'make check           full local verification, required before sending to main' \
 		'make check-full      check plus the long tests (end of each phase)' \
 		'make check-selftest  prove that make check and the hook fail on known defects' \
@@ -104,21 +127,22 @@ $(GITLEAKS):
 
 hooks:
 	@git config core.hooksPath .githooks
-	@echo "hooks: enabled from .githooks/ (pre-push runs make check; bypass only with git push --no-verify)"
+	@echo "hooks: enabled from .githooks/ (pre-push runs make check on the pushed commits; never bypass it)"
 
 # --- Verification --------------------------------------------------------------------
 
-check: fmt web-format lint web-lint web-types web-build test coverage web-test vuln web-audit secrets build
+check: fmt tidy web-format web-lint web-types web-build web-budget compile lint test coverage \
+	web-test vuln web-audit secrets build
 	@printf '\ncheck: all steps passed\n'
 
 # Comparison with other DNS servers, long fuzzing, load and network faults join this
 # target in the phases that create them (specs/PLAN.md).
-check-full: check
+check-full: check vuln-full web-browser
 	@printf '\ncheck-full: all steps passed\n'
 
 # Proves, on a scratch copy of the repository, that each defect class makes
-# `make check` fail and that the pre-push hook blocks the push. Slow: about one
-# `make check` per case.
+# `make check` or `make check-full` fail and that the pre-push hook blocks the push.
+# Slow: up to one `make check` per case.
 check-selftest: $(TOOLS)
 	@sh $(ROOT)/test/check/selftest.sh
 
@@ -136,25 +160,56 @@ fmt:
 fmt-fix:
 	@gofmt="$$($(GO) env GOROOT)/bin/gofmt"; $(go_files) | xargs "$$gofmt" -w
 
+tidy:
+	@$(call banner,tidy: go mod tidy -diff)
+	@$(GO) mod tidy -diff || $(call fail,tidy,go.mod or go.sum is not tidy (diff above); run go mod tidy)
+
+# go build compiles every package, not only those that a main package imports; go vet
+# type-checks the tests too. Both for each target platform, whatever this machine is.
+compile:
+	@$(call banner,compile: go build and go vet for $(BUILD_PLATFORMS))
+	@for p in $(BUILD_PLATFORMS); do \
+		os=$${p%/*}; arch=$${p#*/}; \
+		echo "compile: $$os/$$arch"; \
+		{ CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build ./... && \
+			CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) vet ./...; } || \
+			$(call fail,compile,packages or tests do not compile for $$os/$$arch); \
+	done
+
+# The local run covers the files for this machine; each platform run covers the files
+# that build only there (such as *_linux.go).
 lint: $(GOLANGCI_LINT)
-	@$(call banner,lint: golangci-lint $(GOLANGCI_LINT_VERSION))
-	@$(GOLANGCI_LINT) run ./... || $(call fail,lint,golangci-lint reported the problems above)
+	@$(call banner,lint: golangci-lint $(GOLANGCI_LINT_VERSION) for this machine and $(BUILD_PLATFORMS))
+	@echo "lint: $$($(GO) env GOOS)/$$($(GO) env GOARCH) (this machine)"; \
+		$(GOLANGCI_LINT) run ./... || $(call fail,lint,golangci-lint reported the problems above on this machine)
+	@here="$$($(GO) env GOOS)/$$($(GO) env GOARCH)"; \
+	for p in $(BUILD_PLATFORMS); do \
+		[ "$$p" = "$$here" ] && continue; \
+		os=$${p%/*}; arch=$${p#*/}; \
+		echo "lint: $$os/$$arch"; \
+		GOOS=$$os GOARCH=$$arch $(GOLANGCI_LINT) run ./... || \
+			$(call fail,lint,golangci-lint reported the problems above for $$os/$$arch); \
+	done
 
 test:
-	@$(call banner,test: go test -race)
-	@mkdir -p $(CACHE_DIR)
-	@rm -f $(COVER_PROFILE)
-	@$(GO) test -race -shuffle=on -covermode=atomic -coverprofile=$(COVER_PROFILE) ./... || \
-		$(call fail,test,tests failed; see the output above)
+	@$(call banner,test: go test -race on this machine and on Linux)
+	@sh $(ROOT)/scripts/check-tests.sh $(CACHE_DIR) $(GO_LINUX_IMAGE)
 
 coverage:
 	@$(call banner,coverage: minimum per package)
-	@sh $(ROOT)/scripts/check-coverage.sh $(COVER_PROFILE) "$$($(GO) list -m)" || \
+	@sh $(ROOT)/scripts/check-coverage.sh "$$($(GO) list -m)" \
+		$(CACHE_DIR)/coverage-linux.out $(CACHE_DIR)/coverage-local.out || \
 		$(call fail,coverage,coverage below the minimum of specs/002)
 
 vuln: $(GOVULNCHECK)
 	@$(call banner,vuln: govulncheck $(GOVULNCHECK_VERSION))
 	@$(GOVULNCHECK) ./... || $(call fail,vuln,govulncheck found known vulnerabilities or could not run)
+
+# D-0053: check-full also fails for a vulnerable package that is only imported.
+vuln-full: $(GOVULNCHECK)
+	@$(call banner,vuln-full: govulncheck $(GOVULNCHECK_VERSION) -scan package)
+	@$(GOVULNCHECK) -scan package ./... || \
+		$(call fail,vuln-full,an imported package has known vulnerabilities or govulncheck could not run)
 
 secrets: $(GITLEAKS)
 	@$(call banner,secrets: gitleaks $(GITLEAKS_VERSION))
@@ -179,8 +234,9 @@ web-deps:
 	@if [ -n "$(HAS_WEB)" ]; then \
 		if [ ! -f $(WEB_DIR)/node_modules/.package-lock.json ] || \
 			[ $(WEB_DIR)/package-lock.json -nt $(WEB_DIR)/node_modules/.package-lock.json ]; then \
-			$(call banner,web-deps: npm ci); \
-			cd $(WEB_DIR) && $(NPM) ci || $(call fail,web-deps,npm ci failed); \
+			$(call banner,web-deps: npm ci --ignore-scripts); \
+			cd $(WEB_DIR) && $(NPM) ci --ignore-scripts --prefer-offline --no-audit || \
+				$(call fail,web-deps,npm ci failed); \
 		fi; \
 	fi
 
@@ -203,6 +259,24 @@ web-types: web-deps
 		cd $(WEB_DIR) && $(NPM) run typecheck || $(call fail,web-types,tsc reported type errors); \
 	fi
 
+web-build: web-deps
+	@if [ -n "$(HAS_WEB)" ]; then \
+		$(call banner,web-build: npm run build); \
+		cd $(WEB_DIR) && $(NPM) run build || $(call fail,web-build,interface build failed); \
+	fi
+
+# The budget test skips itself when web/dist is missing; here, after web-build, a skip
+# means that the budget was not checked, and fails.
+web-budget:
+	@if [ -n "$(HAS_WEB)" ]; then \
+		$(call banner,web-budget: TestFirstLoadBudget); \
+		rc=0; out="$$($(GO) test -count=1 -v -run '^TestFirstLoadBudget$$' ./web 2>&1)" || rc=$$?; \
+		printf '%s\n' "$$out"; \
+		[ "$$rc" -eq 0 ] || $(call fail,web-budget,TestFirstLoadBudget failed; see the output above); \
+		printf '%s\n' "$$out" | grep -q -- '--- PASS: TestFirstLoadBudget' || \
+			$(call fail,web-budget,TestFirstLoadBudget did not run (skipped or missing) so the first-access budget was not checked); \
+	fi
+
 web-test: web-deps
 	@if [ -n "$(HAS_WEB)" ]; then \
 		$(call banner,web-test: npm run test:coverage); \
@@ -219,8 +293,11 @@ web-audit: web-deps
 			$(call fail,web-audit,npm audit found known vulnerabilities or could not run); \
 	fi
 
-web-build: web-deps
+# Needs Google Chrome, or CHROME_PATH pointing to Chrome or Chromium. Without them the
+# step fails: it is never skipped.
+web-browser: web-deps
 	@if [ -n "$(HAS_WEB)" ]; then \
-		$(call banner,web-build: npm run build); \
-		cd $(WEB_DIR) && $(NPM) run build || $(call fail,web-build,interface build failed); \
+		$(call banner,web-browser: npm run test:browser); \
+		cd $(WEB_DIR) && $(NPM) run test:browser || \
+			$(call fail,web-browser,the browser test failed (it needs Google Chrome or CHROME_PATH); see the output above); \
 	fi
