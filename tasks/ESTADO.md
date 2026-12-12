@@ -45,10 +45,11 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 026 (commit bbe620c): revisão despachada em 2026-12-12.
 
 A revisar quando chegarem: 022, 024, 029, 030.
 
+
+Revisão da 026: aprovada com achados (2 baixos: padrões de segredo só em minúsculas; texto sobre as duas opções de `/dev/mqueue`). Viraram a tarefa 032, com o fechamento da IPC System V. Critério de Docker da F0 provado de novo: três `healthy`, logs nos dois destinos, parada em 0,48 a 0,53 s com código 0; 2226 pastas percorridas, escrita só em `/data`, `/run` e `/tmp`.
 
 Revisão da 010: aprovada com achados (2 médios: `MAKEFLAGS=-i` faz o `check` anunciar sucesso com etapas reprovadas, e o comentário `gitleaks:allow` silencia qualquer regra; 4 baixos). Viraram a tarefa 031 (revisor, depois da 022); o teste de `internal/config` que depende do tamanho de `TMPDIR` entrou na 030. A mudança da 010 na tabela de etapas de specs/002 foi lida e aceita como detalhe técnico. `make check` medido: 383 s com carga, 211 s pelo gancho; `internal/log` domina.
 
@@ -105,7 +106,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(022, 024, 029, 030 em andamento) → 028 (dados, depois da 024) → 031 (revisor, depois da 022)
+(022, 024, 029, 030 em andamento) → 032 (api, aguardando vaga) → 028 (dados, depois da 024) → 031 (revisor, depois da 022)
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
