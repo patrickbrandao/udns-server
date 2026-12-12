@@ -1,0 +1,282 @@
+package config
+
+import (
+	"maps"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+const (
+	testSecret     = "0123456789abcdef0123456789abcdef-current"
+	testSecretPrev = "fedcba9876543210fedcba9876543210-previous"
+	testBackupKey  = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	testPassword   = "correct horse battery"
+)
+
+// s3Base holds the variables that a complete S3 destination needs.
+var s3Base = env{
+	"UDNS_BACKUP_S3_ENDPOINT":   "https://s3.example.net",
+	"UDNS_BACKUP_S3_BUCKET":     "udns-backups",
+	"UDNS_BACKUP_S3_ACCESS_KEY": "test-access-key",
+	"UDNS_BACKUP_S3_SECRET_KEY": "test-secret-key",
+}
+
+func s3Without(name string) env {
+	e := maps.Clone(s3Base)
+	delete(e, name)
+	return e
+}
+
+// keyCase tests one key: its default, a file value, a variable value and an invalid
+// value (specs/016, "Critérios de aceite").
+type keyCase struct {
+	key          string
+	def          string // shown default on a host
+	defContainer string // shown default in the Docker image, when it differs
+	fileYAML     string // YAML value in the file
+	fileWant     string
+	envVal       string
+	envWant      string
+	invalid      string // invalid value, as a variable and quoted in the file
+	invalidMsg   string
+	extra        env                    // variables the valid and invalid values need
+	secret       func(c *Config) Secret // for secrets, the value to compare
+}
+
+var keyCases = []keyCase{
+	{key: "server.name", def: testHostname, fileYAML: "ns1.example.net", fileWant: "ns1.example.net",
+		envVal: "ns2.example.net.", envWant: "ns2.example.net", invalid: "bad_name!", invalidMsg: "invalid server name"},
+	{key: "data_dir", def: "/var/lib/udns/server", defContainer: "/data", fileYAML: "/srv/udns", fileWant: "/srv/udns",
+		envVal: "/srv/udns/../other/", envWant: "/srv/other", invalid: "", invalidMsg: "is required"},
+	{key: "dns.listen", def: ":53", defContainer: ":2053", fileYAML: `"127.0.0.1:5353"`, fileWant: "127.0.0.1:5353",
+		envVal: "", envWant: "", invalid: ":99999", invalidMsg: "port must be a number"},
+	{key: "dns.rate_limit", def: "20", fileYAML: "50", fileWant: "50", envVal: "0", envWant: "0",
+		invalid: "-1", invalidMsg: "out of range"},
+	{key: "dns.rate_limit_exempt", def: "", fileYAML: "[192.0.2.0/24, 2001:db8::1]", fileWant: "192.0.2.0/24,2001:db8::1/128",
+		envVal: "198.51.100.7/24, 10.0.0.1", envWant: "198.51.100.0/24,10.0.0.1/32", invalid: "300.1.1.1", invalidMsg: "invalid network"},
+	{key: "http.listen", def: ":80", defContainer: ":2080", fileYAML: `"[::1]:8080"`, fileWant: "[::1]:8080",
+		envVal: "localhost:8081", envWant: "localhost:8081", invalid: "nohost", invalidMsg: "invalid address"},
+	{key: "http.trusted_proxies", def: "", fileYAML: "\n    - 172.16.0.0/12\n    - 192.0.2.10", fileWant: "172.16.0.0/12,192.0.2.10/32",
+		envVal: "10.0.0.0/8", envWant: "10.0.0.0/8", invalid: "10.0.0.0/33", invalidMsg: "invalid network"},
+	{key: "https.listen", def: ":443", defContainer: ":2443", fileYAML: `":8443"`, fileWant: ":8443",
+		envVal: "", envWant: "", invalid: "192.0.2.1", invalidMsg: "invalid address"},
+	{key: "https.cert_file", def: "", fileYAML: "/etc/udns/cert.pem", fileWant: "/etc/udns/cert.pem",
+		envVal: "/etc/udns/../tls/cert.pem", envWant: "/etc/tls/cert.pem", invalid: "a\x00b", invalidMsg: "invalid path",
+		extra: env{"UDNS_HTTPS_KEY_FILE": "/etc/udns/key.pem"}},
+	{key: "https.key_file", def: "", fileYAML: "/etc/udns/key.pem", fileWant: "/etc/udns/key.pem",
+		envVal: "/etc/tls/key.pem", envWant: "/etc/tls/key.pem", invalid: "a\x00b", invalidMsg: "invalid path",
+		extra: env{"UDNS_HTTPS_CERT_FILE": "/etc/udns/cert.pem"}},
+	{key: "https.acme.enabled", def: "false", fileYAML: "true", fileWant: "true", envVal: "TRUE", envWant: "true",
+		invalid: "maybe", invalidMsg: "invalid boolean", extra: env{"UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"}},
+	{key: "https.acme.email", def: "", fileYAML: "ops@example.net", fileWant: "ops@example.net",
+		envVal: "dns@example.org", envWant: "dns@example.org", invalid: "not-an-email", invalidMsg: "invalid e-mail"},
+	{key: "https.acme.directory", def: "", fileYAML: "https://acme.example.net/directory", fileWant: "https://acme.example.net/directory",
+		envVal: "http://pebble:14000/dir", envWant: "http://pebble:14000/dir", invalid: "ftp://acme.example.net", invalidMsg: "invalid URL"},
+	{key: "https.acme.accept_terms", def: "false", fileYAML: "true", fileWant: "true", envVal: "false", envWant: "false",
+		invalid: "yes", invalidMsg: "invalid boolean"},
+	{key: "sync.listen", def: ":2054", fileYAML: `"0.0.0.0:3054"`, fileWant: "0.0.0.0:3054", envVal: "", envWant: "",
+		invalid: ":0", invalidMsg: "port must be a number"},
+	{key: "sync.advertise", def: "", fileYAML: "[ns1.example.net:2054, \"192.0.2.1:2054\"]", fileWant: "ns1.example.net:2054,192.0.2.1:2054",
+		envVal: "[2001:db8::1]:2054", envWant: "[2001:db8::1]:2054", invalid: ":2054", invalidMsg: "host is missing"},
+	{key: "sync.peers", def: "", fileYAML: "\n    - ns2.example.net:2054", fileWant: "ns2.example.net:2054",
+		envVal: "ns2.example.net:2054,ns3.example.net:2054", envWant: "ns2.example.net:2054,ns3.example.net:2054",
+		invalid: "ns2.example.net", invalidMsg: "invalid address", extra: env{"UDNS_SYNC_GROUP_SECRET": testSecret}},
+	{key: "sync.new_group", def: "false", fileYAML: "true", fileWant: "true", envVal: "true", envWant: "true",
+		invalid: "2", invalidMsg: "invalid boolean"},
+	{key: "sync.group_secret", def: "", fileYAML: strconv.Quote(testSecret), fileWant: testSecret,
+		envVal: testSecret, envWant: testSecret, invalid: "short-secret", invalidMsg: "at least 32",
+		secret: func(c *Config) Secret { return c.Sync.GroupSecret }},
+	{key: "sync.group_secret_previous", def: "", fileYAML: testSecretPrev, fileWant: testSecretPrev,
+		envVal: testSecretPrev, envWant: testSecretPrev, invalid: "short-secret", invalidMsg: "at least 32",
+		extra:  env{"UDNS_SYNC_GROUP_SECRET": testSecret},
+		secret: func(c *Config) Secret { return c.Sync.GroupSecretPrevious }},
+	{key: "admin.username", def: "", fileYAML: "admin", fileWant: "admin", envVal: "root@example.net", envWant: "root@example.net",
+		invalid: "has space", invalidMsg: "invalid user name", extra: env{"UDNS_ADMIN_PASSWORD": testPassword}},
+	{key: "admin.password", def: "", fileYAML: strconv.Quote(testPassword), fileWant: testPassword,
+		envVal: testPassword + "!", envWant: testPassword + "!", invalid: "too-short", invalidMsg: "from 12 to 128",
+		extra:  env{"UDNS_ADMIN_USERNAME": "admin"},
+		secret: func(c *Config) Secret { return c.Admin.Password }},
+	{key: "auth.session_idle", def: "30m", fileYAML: "15m", fileWant: "15m", envVal: "1h30m", envWant: "90m",
+		invalid: "30", invalidMsg: "invalid duration"},
+	{key: "auth.session_max", def: "24h", fileYAML: "12h", fileWant: "12h", envVal: "2d", envWant: "2d",
+		invalid: "1w", invalidMsg: "unknown unit"},
+	{key: "log.level", def: "info", fileYAML: "debug", fileWant: "debug", envVal: "WARN", envWant: "warn",
+		invalid: "trace", invalidMsg: "unknown log level"},
+	{key: "log.service", def: "stdout", fileYAML: "[stdout, file]", fileWant: "stdout,file", envVal: "syslog", envWant: "syslog",
+		invalid: "kafka", invalidMsg: "unknown log destination"},
+	{key: "log.query", def: "file", fileYAML: "[]", fileWant: "", envVal: "file, stdout", envWant: "file,stdout",
+		invalid: "file,file", invalidMsg: "listed twice"},
+	{key: "log.debug", def: "file", fileYAML: "syslog-remote", fileWant: "syslog-remote", envVal: "", envWant: "",
+		invalid: "nowhere", invalidMsg: "unknown log destination", extra: env{"UDNS_LOG_SYSLOG_ADDRESS": "udp://192.0.2.5:514"}},
+	{key: "log.file.dir", def: "/var/lib/udns/server/logs", defContainer: "/data/logs", fileYAML: "/var/log/udns",
+		fileWant: "/var/log/udns", envVal: "custom-logs", envWant: "/var/lib/udns/server/custom-logs",
+		invalid: "", invalidMsg: "is required"},
+	{key: "log.file.max_size", def: "1GB", fileYAML: "100MB", fileWant: "100MB", envVal: "512kb", envWant: "512KB",
+		invalid: "1PB", invalidMsg: "invalid size"},
+	{key: "log.file.max_age", def: "7d", fileYAML: "36h", fileWant: "36h", envVal: "14d", envWant: "14d",
+		invalid: "-1d", invalidMsg: "invalid duration"},
+	{key: "log.syslog.address", def: "", fileYAML: "tls://logs.example.net:6514", fileWant: "tls://logs.example.net:6514",
+		envVal: "tcp://192.0.2.5:514", envWant: "tcp://192.0.2.5:514", invalid: "http://logs.example.net:514",
+		invalidMsg: "invalid syslog address"},
+	{key: "metrics.listen", def: "127.0.0.1:2055", fileYAML: `"[::1]:9100"`, fileWant: "[::1]:9100", envVal: "", envWant: "",
+		invalid: "localhost", invalidMsg: "invalid address"},
+	{key: "retention.history", def: "90d", fileYAML: "30d", fileWant: "30d", envVal: "180d", envWant: "180d",
+		invalid: "0d", invalidMsg: "greater than zero"},
+	{key: "retention.acme_history", def: "7d", fileYAML: "1d", fileWant: "24h", envVal: "48h", envWant: "2d",
+		invalid: "seven days", invalidMsg: "invalid duration"},
+	{key: "retention.access", def: "365d", fileYAML: "180d", fileWant: "180d", envVal: "730d", envWant: "730d",
+		invalid: "1y", invalidMsg: "unknown unit"},
+	{key: "retention.audit", def: "365d", fileYAML: "400d", fileWant: "400d", envVal: "90d", envWant: "90d",
+		invalid: "d", invalidMsg: "invalid duration"},
+	{key: "retention.sync_min", def: "7d", fileYAML: "14d", fileWant: "14d", envVal: "10d", envWant: "10d",
+		invalid: "0s", invalidMsg: "greater than zero"},
+	{key: "retention.profiles", def: "7d", fileYAML: "3d", fileWant: "3d", envVal: "12h", envWant: "12h",
+		invalid: "99999999999999999d", invalidMsg: "too long"},
+	{key: "backup.key", def: "", fileYAML: testBackupKey, fileWant: testBackupKey,
+		envVal: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", envWant: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+		invalid: "AAEC", invalidMsg: "must have 32",
+		secret: func(c *Config) Secret { return c.Backup.Key }},
+	{key: "backup.schedule", def: "03:00", fileYAML: `"04:30"`, fileWant: "04:30", envVal: "23:59", envWant: "23:59",
+		invalid: "24:00", invalidMsg: "invalid time"},
+	{key: "backup.local.keep", def: "7", fileYAML: "14", fileWant: "14", envVal: "1", envWant: "1",
+		invalid: "0", invalidMsg: "out of range"},
+	{key: "backup.s3.endpoint", def: "", fileYAML: "https://s3.us-east-1.amazonaws.com", fileWant: "https://s3.us-east-1.amazonaws.com",
+		envVal: "http://minio:9000", envWant: "http://minio:9000", invalid: "s3.example.net", invalidMsg: "invalid URL",
+		extra: s3Without("UDNS_BACKUP_S3_ENDPOINT")},
+	{key: "backup.s3.bucket", def: "", fileYAML: "my.bucket-1", fileWant: "my.bucket-1", envVal: "other", envWant: "other",
+		invalid: "A_B", invalidMsg: "invalid bucket name", extra: s3Without("UDNS_BACKUP_S3_BUCKET")},
+	{key: "backup.s3.prefix", def: "", fileYAML: "/udns/backups/", fileWant: "udns/backups", envVal: "prod", envWant: "prod",
+		invalid: "a/../b", invalidMsg: "invalid prefix", extra: s3Base},
+	{key: "backup.s3.region", def: "", fileYAML: "us-east-1", fileWant: "us-east-1", envVal: "eu-west-3", envWant: "eu-west-3",
+		invalid: "US EAST", invalidMsg: "invalid region", extra: s3Base},
+	{key: "backup.s3.access_key", def: "", fileYAML: "test-access-from-file", fileWant: "test-access-from-file", envVal: "test-access-from-env", envWant: "test-access-from-env",
+		invalid: "has space", invalidMsg: "spaces or control characters", extra: s3Without("UDNS_BACKUP_S3_ACCESS_KEY"),
+		secret: func(c *Config) Secret { return c.Backup.S3.AccessKey }},
+	{key: "backup.s3.secret_key", def: "", fileYAML: "secretfromfile", fileWant: "secretfromfile",
+		envVal: "secretfromenv", envWant: "secretfromenv", invalid: "has\ttab", invalidMsg: "spaces or control characters",
+		extra:  s3Without("UDNS_BACKUP_S3_SECRET_KEY"),
+		secret: func(c *Config) Secret { return c.Backup.S3.SecretKey }},
+	{key: "backup.s3.max_age", def: "30d", fileYAML: "60d", fileWant: "60d", envVal: "1d", envWant: "24h",
+		invalid: "30x", invalidMsg: "unknown unit"},
+}
+
+func TestEveryKeyHasCase(t *testing.T) {
+	cases := map[string]bool{}
+	for _, kc := range keyCases {
+		if cases[kc.key] {
+			t.Errorf("key %s has two cases", kc.key)
+		}
+		cases[kc.key] = true
+		fieldFor(t, kc.key)
+	}
+	for _, f := range fields {
+		if !cases[f.key] {
+			t.Errorf("key %s has no test case", f.key)
+		}
+	}
+}
+
+func TestFieldsMatchVariables(t *testing.T) {
+	for _, f := range fields {
+		want := "UDNS_" + strings.ToUpper(strings.NewReplacer(".", "_").Replace(f.key))
+		if f.key == "http.trusted_proxies" {
+			want = "UDNS_TRUSTED_PROXIES" // named this way in specs/016
+		}
+		if f.env != want {
+			t.Errorf("key %s has variable %s, want %s", f.key, f.env, want)
+		}
+		if (f.set == nil) == (f.setList == nil) || (f.list != (f.setList != nil)) || f.show == nil || f.def == nil {
+			t.Errorf("key %s is incomplete", f.key)
+		}
+	}
+}
+
+// got returns the value of a key: the shown value, or the secret value.
+func (kc keyCase) got(t *testing.T, c *Config) string {
+	t.Helper()
+	if kc.secret != nil {
+		if v := shown(t, c, kc.key); v != "" && v != Redacted {
+			t.Errorf("%s is shown as %q", kc.key, v)
+		}
+		return kc.secret(c).Reveal()
+	}
+	return shown(t, c, kc.key)
+}
+
+func TestKeys(t *testing.T) {
+	for _, kc := range keyCases {
+		f := fieldFor(t, kc.key)
+		t.Run(kc.key, func(t *testing.T) {
+			t.Run("default", func(t *testing.T) {
+				c := mustLoad(t, "", nil)
+				if got := kc.got(t, c); got != kc.def {
+					t.Errorf("default = %q, want %q", got, kc.def)
+				}
+				if src := source(t, c, kc.key); src != "default" {
+					t.Errorf("source = %q, want default", src)
+				}
+				want := kc.def
+				if kc.defContainer != "" {
+					want = kc.defContainer
+				}
+				o := env{}.options(writeFile(t, t.TempDir(), "empty.yaml", "", 0o600))
+				o.Profile = ProfileContainer
+				c, err := Load(o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := kc.got(t, c); got != want {
+					t.Errorf("container default = %q, want %q", got, want)
+				}
+			})
+
+			t.Run("file", func(t *testing.T) {
+				c := mustLoad(t, yamlFor(kc.key, kc.fileYAML), maps.Clone(kc.extra))
+				if got := kc.got(t, c); got != kc.fileWant {
+					t.Errorf("file value = %q, want %q", got, kc.fileWant)
+				}
+				if src := source(t, c, kc.key); !strings.HasPrefix(src, "file ") || !strings.Contains(src, "config.yaml:") {
+					t.Errorf("source = %q, want the file position", src)
+				}
+			})
+
+			t.Run("env", func(t *testing.T) {
+				e := maps.Clone(kc.extra)
+				if e == nil {
+					e = env{}
+				}
+				e[f.env] = kc.envVal
+				c := mustLoad(t, "", e)
+				if got := kc.got(t, c); got != kc.envWant {
+					t.Errorf("variable value = %q, want %q", got, kc.envWant)
+				}
+				if src := source(t, c, kc.key); src != "env "+f.env {
+					t.Errorf("source = %q, want env %s", src, f.env)
+				}
+
+				// The variable takes precedence over the file.
+				c = mustLoad(t, yamlFor(kc.key, kc.fileYAML), e)
+				if got := kc.got(t, c); got != kc.envWant {
+					t.Errorf("variable over file = %q, want %q", got, kc.envWant)
+				}
+			})
+
+			t.Run("invalid", func(t *testing.T) {
+				_, err := load(t, yamlFor(kc.key, strconv.Quote(kc.invalid)), maps.Clone(kc.extra))
+				wantProblem(t, err, "config.yaml:", kc.key, kc.invalidMsg)
+
+				e := maps.Clone(kc.extra)
+				if e == nil {
+					e = env{}
+				}
+				e[f.env] = kc.invalid
+				_, err = load(t, "", e)
+				wantProblem(t, err, f.env, kc.key, kc.invalidMsg)
+				if f.secret && strings.Contains(err.Error(), kc.invalid) {
+					t.Errorf("the error shows the secret: %v", err)
+				}
+			})
+		})
+	}
+}

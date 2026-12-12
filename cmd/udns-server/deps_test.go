@@ -44,12 +44,13 @@ var forbiddenImports = []string{
 	"golang.org/x/net/dns",
 }
 
-// allowedExternal lists the external libraries authorized by D-0024. The YAML and MMDB
-// readers are added here by the tasks that choose them; any other library needs a
-// decision by the user.
+// allowedExternal lists the external libraries authorized by D-0024. The MMDB reader
+// is added here by the task that chooses it; any other library needs a decision by
+// the user.
 var allowedExternal = []string{
 	"modernc.org/sqlite",
 	"golang.org/x/crypto",
+	"go.yaml.in/yaml/v4", // YAML reader, chosen in task 003
 }
 
 // hasPathPrefix reports whether path is prefix or is inside it.

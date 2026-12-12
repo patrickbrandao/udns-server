@@ -1,0 +1,268 @@
+// Package config reads the local configuration of a server: a YAML file and UDNS_*
+// environment variables, which take precedence (specs/016, D-0030).
+//
+// Only what belongs to one server lives here. Zones, accounts and permissions live in
+// the database. Load returns a validated Config, or an *Error that lists every problem
+// with where it was found and why it was refused.
+package config
+
+import (
+	"log/slog"
+	"net/netip"
+	"time"
+)
+
+// Config is the validated configuration of one server. Every field holds its final
+// value: the default, the file value or the environment value, in that order of
+// precedence. Secrets are of type Secret, which never prints its value.
+type Config struct {
+	// Path is the configuration file that was read, or "" when there was none.
+	Path string
+
+	Server    Server
+	DataDir   string
+	DNS       DNS
+	HTTP      HTTP
+	HTTPS     HTTPS
+	Sync      Sync
+	Admin     Admin
+	Auth      Auth
+	Log       Log
+	Metrics   Metrics
+	Retention Retention
+	Backup    Backup
+
+	sources  map[string]string
+	warnings []string
+}
+
+// Server identifies this server.
+type Server struct {
+	// Name is the name of this server in the group, in logs and in the HTTPS
+	// certificate obtained by ACME.
+	Name string
+}
+
+// DNS configures the DNS service.
+type DNS struct {
+	// Listen is the UDP and TCP address of the DNS service; "" turns it off.
+	Listen string
+	// RateLimit is the number of identical responses per second and source network;
+	// 0 turns the limit off.
+	RateLimit int
+	// RateLimitExempt lists the source networks exempt from the limit.
+	RateLimitExempt []netip.Prefix
+}
+
+// HTTP configures the plain HTTP service.
+type HTTP struct {
+	// Listen is the TCP address of the HTTP service; "" turns it off.
+	Listen string
+	// TrustedProxies lists the reverse proxies whose X-Forwarded-* headers are trusted.
+	TrustedProxies []netip.Prefix
+}
+
+// HTTPS configures the HTTPS service and its certificate.
+type HTTPS struct {
+	// Listen is the TCP address of the HTTPS service; "" turns it off. HTTPS starts
+	// only with a certificate file or ACME.
+	Listen string
+	// CertFile and KeyFile are the PEM certificate and key; both or neither.
+	CertFile string
+	KeyFile  string
+	ACME     ACME
+}
+
+// Enabled reports whether the HTTPS service starts: it has an address and a
+// certificate source.
+func (h HTTPS) Enabled() bool {
+	return h.Listen != "" && (h.CertFile != "" || h.ACME.Enabled)
+}
+
+// ACME configures the certificate of the server obtained by ACME (specs/003).
+type ACME struct {
+	Enabled bool
+	Email   string
+	// Directory is the URL of the ACME directory; "" means the public issuer chosen
+	// in phase F4.
+	Directory   string
+	AcceptTerms bool
+}
+
+// Sync configures the synchronization with the other servers of the group (specs/008).
+type Sync struct {
+	// Listen is the TCP address of the synchronization service; "" turns it off.
+	Listen string
+	// Advertise lists the host:port addresses where the other servers reach this
+	// one; empty means detected.
+	Advertise []string
+	// Peers lists the host:port addresses of known servers of the group.
+	Peers []string
+	// NewGroup creates a new group on a server without data.
+	NewGroup bool
+	// GroupSecret authenticates the servers of the group.
+	GroupSecret Secret
+	// GroupSecretPrevious is also accepted while the secret is being replaced.
+	GroupSecretPrevious Secret
+}
+
+// Admin holds the credentials of the first administrator (specs/010).
+type Admin struct {
+	Username string
+	Password Secret
+}
+
+// Auth configures web sessions.
+type Auth struct {
+	SessionIdle time.Duration
+	SessionMax  time.Duration
+}
+
+// LogLevel is the minimum level of service logs.
+type LogLevel string
+
+// Log levels.
+const (
+	LevelDebug LogLevel = "debug"
+	LevelInfo  LogLevel = "info"
+	LevelWarn  LogLevel = "warn"
+	LevelError LogLevel = "error"
+)
+
+// Slog returns the equivalent log/slog level.
+func (l LogLevel) Slog() slog.Level {
+	switch l {
+	case LevelDebug:
+		return slog.LevelDebug
+	case LevelWarn:
+		return slog.LevelWarn
+	case LevelError:
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
+
+// LogDestination is where a type of log is written.
+type LogDestination string
+
+// Log destinations (specs/014).
+const (
+	DestFile         LogDestination = "file"
+	DestSyslog       LogDestination = "syslog"
+	DestSyslogRemote LogDestination = "syslog-remote"
+	DestStdout       LogDestination = "stdout"
+)
+
+// Log configures the logs (specs/014).
+type Log struct {
+	Level LogLevel
+	// Service, Query and Debug list the destinations of each type of log. An empty
+	// list discards that type.
+	Service []LogDestination
+	Query   []LogDestination
+	Debug   []LogDestination
+	File    LogFile
+	Syslog  Syslog
+}
+
+// LogFile configures the log files.
+type LogFile struct {
+	// Dir is the folder of the log files. A relative value is resolved against the
+	// data folder.
+	Dir string
+	// MaxSize is the size, in bytes, at which a file is rotated.
+	MaxSize int64
+	// MaxAge is how long rotated files are kept.
+	MaxAge time.Duration
+}
+
+// Syslog configures the remote syslog destination.
+type Syslog struct {
+	// Network is "udp", "tcp" or "tls"; "" when no address is set.
+	Network string
+	// Address is the host:port of the remote syslog server.
+	Address string
+}
+
+// Metrics configures the metrics and health endpoint.
+type Metrics struct {
+	// Listen is the TCP address of /metrics, /healthz and /readyz; "" turns it off.
+	Listen string
+}
+
+// Retention holds the retention periods of specs/004.
+type Retention struct {
+	History     time.Duration
+	ACMEHistory time.Duration
+	Access      time.Duration
+	Audit       time.Duration
+	SyncMin     time.Duration
+	Profiles    time.Duration
+}
+
+// Backup configures the automatic backups (specs/015).
+type Backup struct {
+	// Key is the 32-byte backup key, written as 64 hexadecimal digits or in base64.
+	// Without it, there is no automatic backup.
+	Key Secret
+	// Schedule is the daily start time, in UTC.
+	Schedule ClockTime
+	Local    BackupLocal
+	S3       BackupS3
+}
+
+// KeyBytes returns the 32 bytes of the backup key, and false when no key is set.
+func (b Backup) KeyBytes() ([]byte, bool) {
+	if !b.Key.IsSet() {
+		return nil, false
+	}
+	key, err := decodeKey(b.Key.Reveal())
+	if err != nil {
+		return nil, false
+	}
+	return key, true
+}
+
+// BackupLocal configures the local copies.
+type BackupLocal struct {
+	// Keep is the number of copies kept in the backups/ folder.
+	Keep int
+}
+
+// BackupS3 configures the copies sent to S3.
+type BackupS3 struct {
+	Endpoint  string
+	Bucket    string
+	Prefix    string
+	Region    string
+	AccessKey Secret
+	SecretKey Secret
+	MaxAge    time.Duration
+}
+
+// Enabled reports whether copies are sent to S3.
+func (s BackupS3) Enabled() bool {
+	return s.Endpoint != ""
+}
+
+// ClockTime is a time of day, in UTC.
+type ClockTime struct {
+	Hour   int
+	Minute int
+}
+
+// String returns the time as HH:MM.
+func (t ClockTime) String() string {
+	return twoDigits(t.Hour) + ":" + twoDigits(t.Minute)
+}
+
+func twoDigits(n int) string {
+	return string([]byte{byte('0' + n/10%10), byte('0' + n%10)})
+}
+
+// Warnings returns the problems that do not prevent the server from starting, such
+// as a secret file readable by other users.
+func (c *Config) Warnings() []string {
+	return append([]string(nil), c.warnings...)
+}

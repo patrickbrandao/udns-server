@@ -1,0 +1,465 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// Profile selects the defaults that differ between a host installation and the
+// Docker image (specs/003 and specs/016).
+type Profile int
+
+// Profiles.
+const (
+	ProfileHost Profile = iota
+	ProfileContainer
+)
+
+// DefaultPath returns the configuration file read when neither --config nor
+// UDNS_CONFIG is given.
+func (p Profile) DefaultPath() string {
+	if p == ProfileContainer {
+		return "/data/config.yaml"
+	}
+	return "/etc/udns/server/config.yaml"
+}
+
+// defaults holds what the default values depend on.
+type defaults struct {
+	profile  Profile
+	hostname string
+}
+
+// pick returns host on a host installation and container in the Docker image.
+func (d defaults) pick(host, container string) string {
+	if d.profile == ProfileContainer {
+		return container
+	}
+	return host
+}
+
+// field describes one configuration key: its variable, its default and how it is
+// read and shown. A list field uses setList; every other field uses set.
+type field struct {
+	key     string
+	env     string
+	secret  bool
+	list    bool
+	def     func(defaults) string
+	set     func(c *Config, v string) error
+	setList func(c *Config, items []string) error
+	show    func(c *Config) string
+}
+
+func constant(v string) func(defaults) string {
+	return func(defaults) string { return v }
+}
+
+func stringField(key, env string, def func(defaults) string, p func(*Config) *string, parse func(string) (string, error)) field {
+	return field{
+		key: key, env: env, def: def,
+		set: func(c *Config, v string) error {
+			if parse != nil && v != "" {
+				var err error
+				if v, err = parse(v); err != nil {
+					return err
+				}
+			}
+			*p(c) = v
+			return nil
+		},
+		show: func(c *Config) string { return *p(c) },
+	}
+}
+
+func listenField(key, env string, def func(defaults) string, p func(*Config) *string) field {
+	return stringField(key, env, def, p, parseListen)
+}
+
+func boolField(key, env string, p func(*Config) *bool) field {
+	return field{
+		key: key, env: env, def: constant("false"),
+		set: func(c *Config, v string) error {
+			b, err := parseBool(v)
+			*p(c) = b
+			return err
+		},
+		show: func(c *Config) string { return strconv.FormatBool(*p(c)) },
+	}
+}
+
+func intField(key, env, def string, lo, hi int, p func(*Config) *int) field {
+	return field{
+		key: key, env: env, def: constant(def),
+		set: func(c *Config, v string) error {
+			n, err := parseInt(v, lo, hi)
+			*p(c) = n
+			return err
+		},
+		show: func(c *Config) string { return strconv.Itoa(*p(c)) },
+	}
+}
+
+func durationField(key, env, def string, p func(*Config) *time.Duration) field {
+	return field{
+		key: key, env: env, def: constant(def),
+		set: func(c *Config, v string) error {
+			d, err := parseDuration(v)
+			*p(c) = d
+			return err
+		},
+		show: func(c *Config) string { return formatDuration(*p(c)) },
+	}
+}
+
+// secretField reads a secret. check validates the value and must not include it in
+// the error.
+func secretField(key, env string, p func(*Config) *Secret, check func(string) error) field {
+	return field{
+		key: key, env: env, secret: true, def: constant(""),
+		set: func(c *Config, v string) error {
+			if v != "" && check != nil {
+				if err := check(v); err != nil {
+					return err
+				}
+			}
+			*p(c) = NewSecret(v)
+			return nil
+		},
+		show: func(c *Config) string { return p(c).String() },
+	}
+}
+
+func prefixListField(key, env string, p func(*Config) *[]netip.Prefix) field {
+	return field{
+		key: key, env: env, list: true, def: constant(""),
+		setList: func(c *Config, items []string) error {
+			out := make([]netip.Prefix, 0, len(items))
+			for _, s := range items {
+				pfx, err := parsePrefix(s)
+				if err != nil {
+					return err
+				}
+				out = append(out, pfx)
+			}
+			*p(c) = out
+			return nil
+		},
+		show: func(c *Config) string {
+			parts := make([]string, len(*p(c)))
+			for i, pfx := range *p(c) {
+				parts[i] = pfx.String()
+			}
+			return strings.Join(parts, ",")
+		},
+	}
+}
+
+func remoteListField(key, env string, p func(*Config) *[]string) field {
+	return field{
+		key: key, env: env, list: true, def: constant(""),
+		setList: func(c *Config, items []string) error {
+			out := make([]string, 0, len(items))
+			for _, s := range items {
+				addr, err := parseRemote(s)
+				if err != nil {
+					return err
+				}
+				if slices.Contains(out, addr) {
+					return fmt.Errorf("%q is listed twice", addr)
+				}
+				out = append(out, addr)
+			}
+			*p(c) = out
+			return nil
+		},
+		show: func(c *Config) string { return strings.Join(*p(c), ",") },
+	}
+}
+
+func destinationsField(key, env, def string, p func(*Config) *[]LogDestination) field {
+	return field{
+		key: key, env: env, list: true, def: constant(def),
+		setList: func(c *Config, items []string) error {
+			out := make([]LogDestination, 0, len(items))
+			for _, s := range items {
+				d := LogDestination(s)
+				switch d {
+				case DestFile, DestSyslog, DestSyslogRemote, DestStdout:
+				default:
+					return fmt.Errorf("unknown log destination %q; use file, syslog, syslog-remote or stdout", s)
+				}
+				if slices.Contains(out, d) {
+					return fmt.Errorf("log destination %q is listed twice", s)
+				}
+				out = append(out, d)
+			}
+			*p(c) = out
+			return nil
+		},
+		show: func(c *Config) string {
+			parts := make([]string, len(*p(c)))
+			for i, d := range *p(c) {
+				parts[i] = string(d)
+			}
+			return strings.Join(parts, ",")
+		},
+	}
+}
+
+// checkServerName validates server.name.
+func checkServerName(s string) (string, error) {
+	if !validHostname(s) {
+		return "", fmt.Errorf("invalid server name %q; use a host name made of letters, digits, hyphens and dots, such as ns1.example.net", s)
+	}
+	return strings.TrimSuffix(s, "."), nil
+}
+
+// checkGroupSecret requires a group secret long enough to resist guessing.
+func checkGroupSecret(s string) error {
+	if len(s) < 32 {
+		return fmt.Errorf("the group secret has %d characters; it must have at least 32 (generate one with 'udns-server group secret')", len(s))
+	}
+	return nil
+}
+
+// checkPassword applies the length rule of specs/010. The other rules are checked
+// when the account is created.
+func checkPassword(s string) error {
+	n := len([]rune(s))
+	if n < 12 || n > 128 {
+		return fmt.Errorf("the password has %d characters; it must have from 12 to 128", n)
+	}
+	return nil
+}
+
+func checkUsername(s string) (string, error) {
+	if len([]rune(s)) > 64 {
+		return "", fmt.Errorf("invalid user name %q: it has more than 64 characters", s)
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("invalid user name %q: it contains spaces or control characters", s)
+		}
+	}
+	return s, nil
+}
+
+func checkBackupKey(s string) error {
+	_, err := decodeKey(s)
+	return err
+}
+
+func checkS3Endpoint(s string) (string, error) {
+	if u, err := url.Parse(s); err == nil && u.User != nil {
+		return "", errors.New("the endpoint must not contain credentials; use backup.s3.access_key and backup.s3.secret_key")
+	}
+	return parseURL(s)
+}
+
+// checkS3Prefix accepts a path of the bucket, without empty, "." or ".." parts.
+func checkS3Prefix(s string) (string, error) {
+	s = strings.Trim(s, "/")
+	if s == "" {
+		return "", nil
+	}
+	for part := range strings.SplitSeq(s, "/") {
+		if part == "" || part == "." || part == ".." || strings.IndexFunc(part, unicode.IsControl) >= 0 {
+			return "", fmt.Errorf("invalid prefix %q; use a path such as backups/udns, without empty, \".\" or \"..\" parts", s)
+		}
+	}
+	return s, nil
+}
+
+// checkS3Credential accepts printable characters without spaces. The error never
+// includes the value.
+func checkS3Credential(s string) error {
+	for _, r := range s {
+		if r <= ' ' || r == 0x7f {
+			return errors.New("the credential contains spaces or control characters")
+		}
+	}
+	return nil
+}
+
+func checkPath(s string) (string, error) {
+	if strings.ContainsRune(s, 0) {
+		return "", fmt.Errorf("invalid path %q", s)
+	}
+	return filepath.Clean(s), nil
+}
+
+// fields lists every configuration key, in the order of specs/016. It is the
+// contract of the configuration: changing a key or variable name is a public
+// contract change.
+var fields = []field{
+	stringField("server.name", "UDNS_SERVER_NAME", func(d defaults) string { return d.hostname },
+		func(c *Config) *string { return &c.Server.Name }, checkServerName),
+	stringField("data_dir", "UDNS_DATA_DIR", func(d defaults) string { return d.pick("/var/lib/udns/server", "/data") },
+		func(c *Config) *string { return &c.DataDir }, checkPath),
+
+	listenField("dns.listen", "UDNS_DNS_LISTEN", func(d defaults) string { return d.pick(":53", ":2053") },
+		func(c *Config) *string { return &c.DNS.Listen }),
+	intField("dns.rate_limit", "UDNS_DNS_RATE_LIMIT", "20", 0, 1000000, func(c *Config) *int { return &c.DNS.RateLimit }),
+	prefixListField("dns.rate_limit_exempt", "UDNS_DNS_RATE_LIMIT_EXEMPT",
+		func(c *Config) *[]netip.Prefix { return &c.DNS.RateLimitExempt }),
+
+	listenField("http.listen", "UDNS_HTTP_LISTEN", func(d defaults) string { return d.pick(":80", ":2080") },
+		func(c *Config) *string { return &c.HTTP.Listen }),
+	prefixListField("http.trusted_proxies", "UDNS_TRUSTED_PROXIES",
+		func(c *Config) *[]netip.Prefix { return &c.HTTP.TrustedProxies }),
+
+	listenField("https.listen", "UDNS_HTTPS_LISTEN", func(d defaults) string { return d.pick(":443", ":2443") },
+		func(c *Config) *string { return &c.HTTPS.Listen }),
+	stringField("https.cert_file", "UDNS_HTTPS_CERT_FILE", constant(""),
+		func(c *Config) *string { return &c.HTTPS.CertFile }, checkPath),
+	stringField("https.key_file", "UDNS_HTTPS_KEY_FILE", constant(""),
+		func(c *Config) *string { return &c.HTTPS.KeyFile }, checkPath),
+	boolField("https.acme.enabled", "UDNS_HTTPS_ACME_ENABLED", func(c *Config) *bool { return &c.HTTPS.ACME.Enabled }),
+	stringField("https.acme.email", "UDNS_HTTPS_ACME_EMAIL", constant(""),
+		func(c *Config) *string { return &c.HTTPS.ACME.Email }, parseEmail),
+	stringField("https.acme.directory", "UDNS_HTTPS_ACME_DIRECTORY", constant(""),
+		func(c *Config) *string { return &c.HTTPS.ACME.Directory }, parseURL),
+	boolField("https.acme.accept_terms", "UDNS_HTTPS_ACME_ACCEPT_TERMS",
+		func(c *Config) *bool { return &c.HTTPS.ACME.AcceptTerms }),
+
+	listenField("sync.listen", "UDNS_SYNC_LISTEN", constant(":2054"), func(c *Config) *string { return &c.Sync.Listen }),
+	remoteListField("sync.advertise", "UDNS_SYNC_ADVERTISE", func(c *Config) *[]string { return &c.Sync.Advertise }),
+	remoteListField("sync.peers", "UDNS_SYNC_PEERS", func(c *Config) *[]string { return &c.Sync.Peers }),
+	boolField("sync.new_group", "UDNS_SYNC_NEW_GROUP", func(c *Config) *bool { return &c.Sync.NewGroup }),
+	secretField("sync.group_secret", "UDNS_SYNC_GROUP_SECRET",
+		func(c *Config) *Secret { return &c.Sync.GroupSecret }, checkGroupSecret),
+	secretField("sync.group_secret_previous", "UDNS_SYNC_GROUP_SECRET_PREVIOUS",
+		func(c *Config) *Secret { return &c.Sync.GroupSecretPrevious }, checkGroupSecret),
+
+	stringField("admin.username", "UDNS_ADMIN_USERNAME", constant(""),
+		func(c *Config) *string { return &c.Admin.Username }, checkUsername),
+	secretField("admin.password", "UDNS_ADMIN_PASSWORD", func(c *Config) *Secret { return &c.Admin.Password }, checkPassword),
+
+	durationField("auth.session_idle", "UDNS_AUTH_SESSION_IDLE", "30m", func(c *Config) *time.Duration { return &c.Auth.SessionIdle }),
+	durationField("auth.session_max", "UDNS_AUTH_SESSION_MAX", "24h", func(c *Config) *time.Duration { return &c.Auth.SessionMax }),
+
+	{
+		key: "log.level", env: "UDNS_LOG_LEVEL", def: constant("info"),
+		set: func(c *Config, v string) error {
+			switch l := LogLevel(strings.ToLower(v)); l {
+			case LevelDebug, LevelInfo, LevelWarn, LevelError:
+				c.Log.Level = l
+				return nil
+			}
+			return fmt.Errorf("unknown log level %q; use debug, info, warn or error", v)
+		},
+		show: func(c *Config) string { return string(c.Log.Level) },
+	},
+	destinationsField("log.service", "UDNS_LOG_SERVICE", "stdout", func(c *Config) *[]LogDestination { return &c.Log.Service }),
+	destinationsField("log.query", "UDNS_LOG_QUERY", "file", func(c *Config) *[]LogDestination { return &c.Log.Query }),
+	destinationsField("log.debug", "UDNS_LOG_DEBUG", "file", func(c *Config) *[]LogDestination { return &c.Log.Debug }),
+	stringField("log.file.dir", "UDNS_LOG_FILE_DIR", constant("logs"),
+		func(c *Config) *string { return &c.Log.File.Dir }, checkPath),
+	{
+		key: "log.file.max_size", env: "UDNS_LOG_FILE_MAX_SIZE", def: constant("1GB"),
+		set: func(c *Config, v string) error {
+			n, err := parseSize(v)
+			c.Log.File.MaxSize = n
+			return err
+		},
+		show: func(c *Config) string { return formatSize(c.Log.File.MaxSize) },
+	},
+	durationField("log.file.max_age", "UDNS_LOG_FILE_MAX_AGE", "7d", func(c *Config) *time.Duration { return &c.Log.File.MaxAge }),
+	{
+		key: "log.syslog.address", env: "UDNS_LOG_SYSLOG_ADDRESS", def: constant(""),
+		set: func(c *Config, v string) error {
+			c.Log.Syslog = Syslog{}
+			if v == "" {
+				return nil
+			}
+			network, addr, err := parseSyslogAddress(v)
+			if err == nil {
+				c.Log.Syslog = Syslog{Network: network, Address: addr}
+			}
+			return err
+		},
+		show: func(c *Config) string {
+			if c.Log.Syslog.Network == "" {
+				return ""
+			}
+			return c.Log.Syslog.Network + "://" + c.Log.Syslog.Address
+		},
+	},
+
+	listenField("metrics.listen", "UDNS_METRICS_LISTEN", constant("127.0.0.1:2055"),
+		func(c *Config) *string { return &c.Metrics.Listen }),
+
+	durationField("retention.history", "UDNS_RETENTION_HISTORY", "90d", func(c *Config) *time.Duration { return &c.Retention.History }),
+	durationField("retention.acme_history", "UDNS_RETENTION_ACME_HISTORY", "7d", func(c *Config) *time.Duration { return &c.Retention.ACMEHistory }),
+	durationField("retention.access", "UDNS_RETENTION_ACCESS", "365d", func(c *Config) *time.Duration { return &c.Retention.Access }),
+	durationField("retention.audit", "UDNS_RETENTION_AUDIT", "365d", func(c *Config) *time.Duration { return &c.Retention.Audit }),
+	durationField("retention.sync_min", "UDNS_RETENTION_SYNC_MIN", "7d", func(c *Config) *time.Duration { return &c.Retention.SyncMin }),
+	durationField("retention.profiles", "UDNS_RETENTION_PROFILES", "7d", func(c *Config) *time.Duration { return &c.Retention.Profiles }),
+
+	secretField("backup.key", "UDNS_BACKUP_KEY", func(c *Config) *Secret { return &c.Backup.Key }, checkBackupKey),
+	{
+		key: "backup.schedule", env: "UDNS_BACKUP_SCHEDULE", def: constant("03:00"),
+		set: func(c *Config, v string) error {
+			t, err := parseClock(v)
+			c.Backup.Schedule = t
+			return err
+		},
+		show: func(c *Config) string { return c.Backup.Schedule.String() },
+	},
+	intField("backup.local.keep", "UDNS_BACKUP_LOCAL_KEEP", "7", 1, 10000, func(c *Config) *int { return &c.Backup.Local.Keep }),
+	stringField("backup.s3.endpoint", "UDNS_BACKUP_S3_ENDPOINT", constant(""),
+		func(c *Config) *string { return &c.Backup.S3.Endpoint }, checkS3Endpoint),
+	stringField("backup.s3.bucket", "UDNS_BACKUP_S3_BUCKET", constant(""),
+		func(c *Config) *string { return &c.Backup.S3.Bucket }, checkBucket),
+	stringField("backup.s3.prefix", "UDNS_BACKUP_S3_PREFIX", constant(""),
+		func(c *Config) *string { return &c.Backup.S3.Prefix }, checkS3Prefix),
+	stringField("backup.s3.region", "UDNS_BACKUP_S3_REGION", constant(""),
+		func(c *Config) *string { return &c.Backup.S3.Region }, checkRegion),
+	secretField("backup.s3.access_key", "UDNS_BACKUP_S3_ACCESS_KEY", func(c *Config) *Secret { return &c.Backup.S3.AccessKey }, checkS3Credential),
+	secretField("backup.s3.secret_key", "UDNS_BACKUP_S3_SECRET_KEY", func(c *Config) *Secret { return &c.Backup.S3.SecretKey }, checkS3Credential),
+	durationField("backup.s3.max_age", "UDNS_BACKUP_S3_MAX_AGE", "30d", func(c *Config) *time.Duration { return &c.Backup.S3.MaxAge }),
+}
+
+// checkBucket accepts the S3 bucket name rules: 3 to 63 lowercase letters, digits,
+// dots and hyphens, starting and ending with a letter or digit.
+func checkBucket(s string) (string, error) {
+	bad := fmt.Errorf("invalid bucket name %q; use 3 to 63 lowercase letters, digits, dots and hyphens", s)
+	if len(s) < 3 || len(s) > 63 {
+		return "", bad
+	}
+	for i := range len(s) {
+		c := s[i]
+		alnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !alnum && ((c != '.' && c != '-') || i == 0 || i == len(s)-1) {
+			return "", bad
+		}
+	}
+	return s, nil
+}
+
+func checkRegion(s string) (string, error) {
+	for _, r := range s {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+			return "", fmt.Errorf("invalid region %q; use lowercase letters, digits and hyphens, such as us-east-1", s)
+		}
+	}
+	return s, nil
+}
+
+// fileSuffix and envFileSuffix name the forms of a secret that point to a file.
+const (
+	fileSuffix    = "_file"
+	envFileSuffix = "_FILE"
+)
+
+// configEnv is the variable that names the configuration file. It is not a key.
+const configEnv = "UDNS_CONFIG"

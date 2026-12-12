@@ -1,0 +1,161 @@
+# udns-server configuration example.
+#
+# Read from --config, then UDNS_CONFIG, then /etc/udns/server/config.yaml
+# (/data/config.yaml in the Docker image). Every key also has a UDNS_*
+# environment variable, which takes precedence over this file. The file is
+# optional when the variables are enough.
+#
+# The values below are the defaults on a host installation; remove what you do
+# not change. Unknown keys are refused.
+#
+# Durations: 30m, 24h, 90d. Sizes: 100MB, 1GB.
+#
+# Secrets: every secret also accepts the <key>_file form, the path of a file
+# that holds only the secret. Use one form, never both. Keep this file and the
+# secret files readable only by the service user (chmod 600). Never commit real
+# secrets.
+#
+# Changes require a restart, except certificates, the log level and the
+# trusted proxies, which are reloaded on SIGHUP.
+
+server:
+  # Name of this server in the group and in the HTTPS certificate obtained by
+  # ACME. Default: the machine name.
+  # name: ns1.example.net
+
+# Folder of the database, the master key, the logs and the local backups.
+# Default: /var/lib/udns/server on a host, /data in the Docker image.
+data_dir: /var/lib/udns/server
+
+dns:
+  # UDP and TCP address of the DNS service; "" turns it off.
+  # Default: ":53" on a host, ":2053" in the Docker image.
+  listen: ":53"
+  # Identical responses per second and source network (IPv4 /24, IPv6 /56)
+  # before responses are limited; 0 turns the limit off.
+  rate_limit: 20
+  # Source networks exempt from the limit, as IP addresses or CIDR networks.
+  rate_limit_exempt: []
+  #   - 192.0.2.0/24
+
+http:
+  # Address of the HTTP service; "" turns it off.
+  # Default: ":80" on a host, ":2080" in the Docker image.
+  listen: ":80"
+  # Reverse proxies whose X-Forwarded-For and X-Forwarded-Proto headers are
+  # trusted. Without any, the headers are ignored.
+  trusted_proxies: []
+  #   - 172.16.0.0/12
+
+https:
+  # Address of the HTTPS service; "" turns it off. HTTPS starts only with a
+  # certificate file or ACME.
+  # Default: ":443" on a host, ":2443" in the Docker image.
+  listen: ":443"
+  # PEM certificate and key, reloaded when they change. Set both or neither.
+  cert_file: ""
+  key_file: ""
+  acme:
+    # Obtain the certificate of server.name by ACME instead of files.
+    enabled: false
+    # Contact address sent to the issuer.
+    email: ""
+    # ACME directory URL. Empty: the default public issuer.
+    directory: ""
+    # Set to true after reading the terms of service of the issuer. ACME does
+    # not run without it.
+    accept_terms: false
+
+sync:
+  # Address of the synchronization service. Restrict this port to the other
+  # servers in the firewall. "" turns it off.
+  listen: ":2054"
+  # Addresses (host:port) where the other servers reach this one.
+  # Empty: detected.
+  advertise: []
+  # Addresses (host:port) of servers already in the group.
+  peers: []
+  #   - ns2.example.net:2054
+  # Create a new group. Only on the first server, which starts empty. Without
+  # new_group and without peers, a server without data does not start.
+  new_group: false
+  # Secret shared by every server of the group, at least 32 characters.
+  # Required when there are other servers. Generate one with
+  # 'udns-server group secret'.
+  # group_secret_file: /etc/udns/server/group.secret
+  # The previous secret, accepted while the secret is being replaced.
+  # group_secret_previous_file: /etc/udns/server/group.secret.old
+
+admin:
+  # First administrator, created only on the server with sync.new_group and
+  # only if there is no administrator. The password, from 12 to 128
+  # characters, must be changed at the first login. Set both or neither.
+  # username: admin
+  # password_file: /etc/udns/server/admin.password
+
+auth:
+  # Web sessions end after this idle time, and after the maximum time.
+  session_idle: 30m
+  session_max: 24h
+
+log:
+  # Minimum level of service logs: debug, info, warn or error.
+  level: info
+  # Destinations of each type of log: file, syslog (local socket),
+  # syslog-remote and stdout. An empty list discards that type.
+  service: [stdout]
+  query: [file]
+  debug: [file]
+  file:
+    # Folder of service.log, query.log and debug.log. A relative path is
+    # resolved against data_dir.
+    dir: logs
+    # Files are rotated at this size and kept for this long.
+    max_size: 1GB
+    max_age: 7d
+  syslog:
+    # Remote syslog server (RFC 5424), required by syslog-remote:
+    # udp://, tcp:// or tls:// and host:port.
+    address: ""
+    # address: tls://logs.example.net:6514
+
+metrics:
+  # Address of /metrics, /healthz and /readyz. They have no authentication:
+  # keep them on the loopback address. "" turns them off.
+  listen: 127.0.0.1:2055
+
+retention:
+  # Zone history.
+  history: 90d
+  # Changes to _acme-challenge records in the history.
+  acme_history: 7d
+  # Web and API access records.
+  access: 365d
+  # Audit of accounts and servers.
+  audit: 365d
+  # Minimum time batches and deletion marks are kept for other servers.
+  sync_min: 7d
+  # Diagnostic profiles.
+  profiles: 7d
+
+backup:
+  # 32-byte backup key, as 64 hexadecimal digits or in base64. Without it,
+  # there are no automatic backups. Keep a copy outside the server: a backup
+  # cannot be restored without it.
+  # key_file: /etc/udns/server/backup.key
+  # Daily start time, in UTC, with a random delay of up to 30 minutes.
+  schedule: "03:00"
+  local:
+    # Copies kept in the backups/ folder of data_dir.
+    keep: 7
+  s3:
+    # S3 or compatible storage. Copies go to <prefix>/<server name>/.
+    endpoint: ""
+    # endpoint: https://s3.us-east-1.amazonaws.com
+    bucket: ""
+    prefix: ""
+    region: ""
+    # access_key_file: /etc/udns/server/s3.access
+    # secret_key_file: /etc/udns/server/s3.secret
+    # Copies older than this are removed.
+    max_age: 30d
