@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -258,4 +260,134 @@ func TestNoRecordChargedPastTheLimit(t *testing.T) {
 			t.Errorf("64 fields of 1 MiB under keys %s...: %d bytes charged, want %d (%d bytes of text)", name, charged, want, text)
 		}
 	}
+}
+
+// TestDigitsAfterAGluedWord checks that the digits at the end of a glued word are left out of
+// its split (splitGlued), as they are of any word: passhash1 is pass and hash, and
+// ratelimitkey1 is rate, limit and key, a visible name.
+func TestDigitsAfterAGluedWord(t *testing.T) {
+	for key, want := range map[string]bool{
+		"passhash1": true, "adminpass2": true, "tokensid3": true, "userpw1": true, "otpcode2": true,
+		"recoverycode1": true, "sessionids2": true, "pwhash9": true, "pinhash1": true, "authdata7": true,
+		"ADMINPASS2": true, "x_adminpass2": true, "ratelimitkey1": false, "passwordset1": false,
+	} {
+		if got := isSecretKey(key); got != want {
+			t.Errorf("isSecretKey(%q) = %v, want %v", key, got, want)
+		}
+	}
+}
+
+// TestLogAsksTheVerdicts checks that Log decides a key of a record of more than textBudget
+// bytes of text with isSecretKey only when no verdict is stored for it: once the verdicts of
+// its keys are stored, as a dispatcher stores them, Log decides none; a key longer than
+// maxCachedKey, never stored, is decided at each record.
+func TestLogAsksTheVerdicts(t *testing.T) {
+	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard, holdGeneral: make(chan struct{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer giveUp(t, l)
+	var decided []string
+	l.verdicts.decided = func(key string) { decided = append(decided, key) }
+	value := strings.Repeat("v", 1<<20)
+	longest, longer := strings.Repeat("k", maxCachedKey), "_"+strings.Repeat("k", maxCachedKey)
+	fields := []Field{String("password", value), String("user", "alice"), String(longest, "x"), String(longer, "y"), String("data", value)}
+	logged := func() []string {
+		decided = nil
+		l.Log(TypeQuery, LevelInfo, "m", fields...)
+		return decided
+	}
+	all := []string{"password", "user", longest, longer, "data"}
+	if got := logged(); !reflect.DeepEqual(got, all) {
+		t.Errorf("without verdicts, Log decides %.20q, want %.20q", got, all)
+	}
+	for _, f := range fields {
+		l.verdicts.store(f.Key, isSecretKey(f.Key))
+	}
+	if got := logged(); !reflect.DeepEqual(got, []string{longer}) {
+		t.Errorf("with the verdicts stored, Log decides %.20q, want only the key of %d bytes", got, len(longer))
+	}
+	if s := l.Stats(); s.General.Dropped != 0 || s.General.Len != 2 {
+		t.Errorf("records: %+v", s.General)
+	}
+}
+
+// TestLargeRecordStack checks the stack of goroutines that log a record of more than
+// textBudget bytes of text whose keys have verdicts stored: it stays below 6 KiB, as with a
+// query, since the scratch of isSecretKey (about 12 KiB) is on the stack only when a key has
+// no verdict. Under the race detector, which makes frames larger, the sizes are only logged.
+func TestLargeRecordStack(t *testing.T) {
+	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard, holdGeneral: make(chan struct{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer giveUp(t, l)
+	value := strings.Repeat("v", 1<<20)
+	large := []Field{String("data", value), String("password", value), String("user", "alice")}
+	for _, f := range large {
+		l.verdicts.store(f.Key, isSecretKey(f.Key))
+	}
+	// stack returns the stack in use per goroutine of n goroutines that each log fields once
+	// and wait.
+	stack := func(msg string, fields []Field) float64 {
+		const n = 200
+		var before, after runtime.MemStats
+		var ready, done sync.WaitGroup
+		release := make(chan struct{})
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		for range n {
+			ready.Add(1)
+			done.Add(1)
+			go func() {
+				defer done.Done()
+				l.Log(TypeQuery, LevelInfo, msg, fields...)
+				ready.Done()
+				<-release
+			}()
+		}
+		ready.Wait()
+		runtime.ReadMemStats(&after)
+		close(release)
+		done.Wait()
+		return (float64(after.StackInuse) - float64(before.StackInuse)) / n
+	}
+	query, big := stack("query", queryFields(1)), stack("m", large)
+	t.Logf("stack per goroutine: %.0f bytes after a query, %.0f after a record of 2 MiB with verdicts stored", query, big)
+	if !raceEnabled && big > 6<<10 {
+		t.Errorf("stack per goroutine: %.0f bytes after a record of 2 MiB with verdicts stored (%.0f after a query)", big, query)
+	}
+	if s := l.Stats(); s.General.Dropped != 0 {
+		t.Errorf("records dropped: %+v", s.General)
+	}
+}
+
+// TestCacheOfLongestKeys checks the memory of the cache of the redaction full of keys of
+// maxCachedKey bytes, with their verdicts stored: about 512 KiB of copies of the keys, the
+// map and the verdicts, under 1.25 MiB (encode.go).
+func TestCacheOfLongestKeys(t *testing.T) {
+	verdicts := newKeyVerdicts()
+	enc := encoder{verdicts: verdicts}
+	keys := make([]string, maxCachedKeys-1)
+	for i := range keys {
+		keys[i] = numbered(maxCachedKey, i)
+	}
+	base := heapInUse()
+	for _, key := range keys {
+		enc.isSecret(key)
+	}
+	grown := float64(heapInUse()) - float64(base)
+	// A verdict may replace another (keyVerdicts): most keys keep theirs.
+	stored := 0
+	for _, key := range keys {
+		if verdicts.of(key) != verdictUnknown {
+			stored++
+		}
+	}
+	t.Logf("%d keys of %d bytes in the cache, %d verdicts stored: heap grew %.0f bytes", len(enc.secret), maxCachedKey, stored, grown)
+	if len(enc.secret) != maxCachedKeys-1 || stored < len(keys)/2 || grown > 1.25*(1<<20) {
+		t.Errorf("%d keys of %d bytes in the cache, %d verdicts stored: heap grew %.0f bytes", len(enc.secret), maxCachedKey, stored, grown)
+	}
+	runtime.KeepAlive(&enc)
+	runtime.KeepAlive(keys)
 }

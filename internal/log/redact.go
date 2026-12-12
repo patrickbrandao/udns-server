@@ -150,7 +150,11 @@ const (
 
 // isSecretKey reports whether key names a secret, in any reading of its words. It reads the
 // key once, whatever its length, and allocates nothing: its scratch is on the stack, so that
-// Log can decide the keys of a record before it copies their values (fitTexts).
+// Log can decide the keys of a record before it copies their values (fitTexts). It is not
+// inlined: its scratch, about 12 KiB, is on the stack only while it runs, not in the frame
+// of its callers, which find most keys in a cache (encoder.isSecret, keyVerdicts.secret).
+//
+//go:noinline
 func isSecretKey(key string) bool {
 	var s keyScan
 	return s.secret(key)
@@ -161,7 +165,8 @@ func isSecretKey(key string) bool {
 type keyScan struct {
 	low     [maxSecretKey * utf8.UTFMax]byte
 	letters [maxSecretKey]keyLetter
-	count   int // letters and digits of the key, in letters
+	count   int  // letters and digits of the key, in letters
+	upper   bool // some letter of the key is upper case
 	// words are the words of a reading; long and short, the words after splitGlued, with the
 	// longest or the shortest first words.
 	words, long, short wordList
@@ -201,6 +206,11 @@ func (s *keyScan) secret(key string) bool {
 		if s.secretByWords(&s.long) || differ && s.secretByWords(&s.short) {
 			return true
 		}
+		if !s.upper {
+			// The readings differ only around upper case letters: without one, they all
+			// give the words of the first.
+			break
+		}
 	}
 	return false
 }
@@ -220,7 +230,7 @@ func (s *keyScan) readWords(r keyReading) (differ bool) {
 // other character is a separator, and invalid UTF-8 too. It reports false when the key has
 // more than maxSecretKey letters and digits.
 func (s *keyScan) scan(key string) bool {
-	s.count = 0
+	s.count, s.upper = 0, false
 	n, separator := 0, false
 	for i := 0; i < len(key); {
 		c, size := rune(key[i]), 1
@@ -243,6 +253,7 @@ func (s *keyScan) scan(key string) bool {
 		}
 		if upper {
 			c = unicode.ToLower(c)
+			s.upper = true
 		}
 		n += utf8.EncodeRune(s.low[n:], c)
 		l.end = n

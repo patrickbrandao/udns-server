@@ -55,12 +55,13 @@ type encoder struct {
 	compares int
 }
 
-// Limits of the cache of isSecretKey: keys longer than maxCachedKey are not cached, and
-// the cache is emptied when it reaches maxCachedKeys (4096). The cache keeps copies of the
-// keys, never the keys of the records, which are part of the block of texts of a record: it
-// holds at most maxCachedKeys keys of maxCachedKey bytes, whatever the keys logged.
+// Limits of the cache of isSecretKey: keys longer than maxCachedKey (128 bytes) are not
+// cached, and the cache is emptied when it reaches maxCachedKeys (4096). The cache keeps
+// copies of the keys, never the keys of the records, which are part of the block of texts of
+// a record: it holds at most maxCachedKeys keys of maxCachedKey bytes, whatever the keys
+// logged (512 KiB of keys, TestCacheOfLongestKeys).
 const (
-	maxCachedKey  = 64
+	maxCachedKey  = 128
 	maxCachedKeys = 4096
 )
 
@@ -108,6 +109,9 @@ const (
 type keyVerdicts struct {
 	seed  maphash.Seed
 	slots [verdictSlots]atomic.Pointer[keyVerdict]
+	// decided, when not nil, is called with each key that secret decides with isSecretKey,
+	// without a verdict stored. Only tests set it, before the verdicts are in use.
+	decided func(key string)
 }
 
 // keyVerdict is a verdict of isSecretKey. It does not change once stored.
@@ -162,13 +166,17 @@ func (v *keyVerdicts) of(key string) verdict {
 }
 
 // secret reports whether key names a secret: the verdict stored, or else isSecretKey. It
-// allocates nothing.
+// allocates nothing. isSecretKey is not inlined, so that its scratch is on the stack only
+// when there is no verdict stored.
 func (v *keyVerdicts) secret(key string) bool {
 	switch v.of(key) {
 	case verdictSecret:
 		return true
 	case verdictPublic:
 		return false
+	}
+	if v != nil && v.decided != nil {
+		v.decided(key)
 	}
 	return isSecretKey(key)
 }

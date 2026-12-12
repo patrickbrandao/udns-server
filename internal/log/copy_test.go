@@ -261,7 +261,7 @@ func TestSecretValueTakesNoBudget(t *testing.T) {
 	for _, key := range []string{"password", "user", "name", "data"} {
 		verdicts.store(key, isSecretKey(key))
 	}
-	// The verdicts stored: only keys of up to 64 bytes, those a dispatcher stores.
+	// The verdicts stored: only keys of up to 128 bytes, those a dispatcher stores.
 	if verdicts.of("password") != verdictSecret || verdicts.of("user") != verdictPublic || verdicts.of("token") != verdictUnknown {
 		t.Fatal("wrong verdicts stored")
 	}
@@ -312,12 +312,14 @@ func TestDispatcherStoresVerdicts(t *testing.T) {
 	if l.verdicts.of("password") != verdictUnknown {
 		t.Fatal("a verdict before any record")
 	}
-	l.Log(TypeQuery, LevelInfo, "m", String("password", "x"), String("user", "alice"), Int(strings.Repeat("k", 65), 1))
+	// Keys of 128 bytes are stored, longer ones are not (maxCachedKey).
+	longest, longer := strings.Repeat("k", 128), "_"+strings.Repeat("k", 128)
+	l.Log(TypeQuery, LevelInfo, "m", String("password", "x"), String("user", "alice"), Int(longest, 1), Int(longer, 2))
 	out.wait(t, 1)
 	if l.verdicts.of("password") != verdictSecret || l.verdicts.of("user") != verdictPublic ||
-		l.verdicts.of(strings.Repeat("k", 65)) != verdictUnknown {
-		t.Errorf("verdicts after a record: %d, %d, %d", l.verdicts.of("password"), l.verdicts.of("user"),
-			l.verdicts.of(strings.Repeat("k", 65)))
+		l.verdicts.of(longest) != verdictPublic || l.verdicts.of(longer) != verdictUnknown {
+		t.Errorf("verdicts after a record: %d, %d, %d, %d", l.verdicts.of("password"), l.verdicts.of("user"),
+			l.verdicts.of(longest), l.verdicts.of(longer))
 	}
 }
 

@@ -241,10 +241,15 @@ nothing of the code that logs it: a name taken from a DNS packet, for example, i
 with it. When the texts of a record pass 65,556 bytes (the 64 KiB of the line, plus a margin of 20 for the text cut at
 its end), only what its line can show is copied: no text past the 64 KiB of the line, and no value of a field whose
 name is a secret, which never takes room from the fields after it. Every name is checked before its value is copied,
-from the first record with it, whatever its length (a name of more than 128 letters and digits is a secret). A record
-is never charged more than the memory limit of its queue, and never holds more than it is charged: a record larger
-than the whole limit is dropped and counted. In the queues of the destinations, the record is charged its structure
-and the block of its JSON line.
+from the first record with it, whatever its length (a name of more than 128 letters and digits is a secret). Once a
+record with a name of up to 128 bytes is written, the result for that name is remembered, and checking it again costs
+almost nothing; up to 4,096 names are remembered, in at most about 1 MiB for each of the general and security queues.
+A name not yet remembered, or longer than 128 bytes, is read again in each such record, by the code that logs it:
+about 1 µs for a short name, and up to about 150 µs for a name of 128 letters, so up to about 10 ms for a record of
+64 such names. Names written in the code, of up to 128 bytes, keep that cost away. A record is never charged more
+than the memory limit of its queue, and never holds more than it is charged: a record larger than the whole limit is
+dropped and counted. In the queues of the destinations, the record is charged its structure and the block of its JSON
+line.
 
 The memory limit of each queue holds its whole capacity of typical records: a query or a failed login with the
 fields below, a client address written in full IPv6 (39 characters), a zone of 30 characters and a queried name of
