@@ -1,0 +1,17 @@
+# gitleaks configuration for scripts/check-secrets.sh: the default rules of gitleaks,
+# plus an allowlist for test vectors made of counting bytes, which are never real
+# secrets. Anything else that looks like a secret still fails the check.
+title = "udns-server"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test vectors made of counting bytes, in hex or base64"
+regexTarget = "secret"
+regexes = [
+  '''(?i)0123456789abcdef''',
+  '''(?i)fedcba9876543210''',
+  '''(?i)000102030405060708090a0b0c0d0e0f''',
+  '''AAECAwQFBgcICQoL''',
+]

@@ -1,0 +1,31 @@
+#!/bin/sh
+# Runs `make check` before every push (specs/002, "Verificação"; D-0033).
+# Enable it with `make hooks`. A failing check blocks the push.
+#
+# The check runs on the working tree. If it has uncommitted changes, or the pushed
+# commit is not HEAD, the result may not match what is being pushed: the hook warns.
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+head=$(git rev-parse --verify --quiet HEAD || true)
+zero=0000000000000000000000000000000000000000
+# Each stdin line: <local ref> <local sha> <remote ref> <remote sha>
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+	if [ "$local_sha" != "$zero" ] && [ "$local_sha" != "$head" ]; then
+		echo "pre-push: warning: pushing $local_sha, which is not HEAD; make check runs on the working tree" >&2
+	fi
+done
+
+if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
+	echo "pre-push: warning: the working tree has uncommitted changes;" \
+		"make check runs on them, not only on the commits being pushed" >&2
+fi
+
+echo "pre-push: running make check" >&2
+if ! make check; then
+	echo "" >&2
+	echo "pre-push: make check failed; push blocked. Fix the step marked FAIL above and push again." >&2
+	exit 1
+fi

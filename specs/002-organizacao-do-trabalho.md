@@ -94,7 +94,7 @@ Cada fase concluída gera uma tag e uma release, conforme D-0050.
 | Formatação e lint em Go | gofmt, golangci-lint |
 | Formatação, lint e tipos na interface | Prettier, ESLint, tsc |
 | Testes | testes de unidade e integração, com detector de corrida e cobertura mínima |
-| Segurança | govulncheck, npm audit, busca de segredos |
+| Segurança | govulncheck, npm audit, busca de segredos (gitleaks) |
 | Compilação | binários Linux amd64 e arm64 |
 
 `make check-full` acrescenta comparação com outros servidores DNS, fuzzing longo, carga e falhas de rede. O revisor

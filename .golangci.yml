@@ -1,0 +1,90 @@
+# golangci-lint configuration, run by `make lint` and `make check` (specs/002, "Verificação").
+# The linter version is pinned in the Makefile (GOLANGCI_LINT_VERSION).
+#
+# The set favors defects and security over style: formatting is gofmt's job, run as a
+# separate step. To silence a finding, fix the code; when the finding is wrong, use
+# `//nolint:<linter> // <reason>` on the line. nolintlint rejects directives without a
+# linter name or a reason.
+version: "2"
+
+run:
+  # The module's go.mod sets the language version.
+  tests: true
+
+linters:
+  # standard: errcheck, govet, ineffassign, staticcheck and unused.
+  default: standard
+  enable:
+    - asasalint
+    - bidichk
+    - bodyclose
+    - contextcheck
+    - copyloopvar
+    - durationcheck
+    - errchkjson
+    - errorlint
+    - fatcontext
+    - gocheckcompilerdirectives
+    - gocritic
+    - gosec
+    - makezero
+    - misspell
+    - nilerr
+    - nilnesserr
+    - noctx
+    - nolintlint
+    - predeclared
+    - reassign
+    - rowserrcheck
+    - sqlclosecheck
+    - unconvert
+    - usestdlibvars
+    - wastedassign
+  settings:
+    errorlint:
+      # Wrapping an error with %w makes it part of the API of the function, so the choice
+      # between %w and %v belongs to the code. Comparisons and type assertions that miss
+      # wrapped errors are still reported.
+      errorf: false
+    errcheck:
+      # Discarding an error needs an explicit `_ =` (or `_, _ =`), which errcheck accepts
+      # as a deliberate choice. Type assertions without the ok form are reported too.
+      check-type-assertions: true
+    govet:
+      enable-all: true
+      disable:
+        # Struct field order is chosen for readability, not padding.
+        - fieldalignment
+        # Shadowing `err` in nested scopes is idiomatic Go.
+        - shadow
+    misspell:
+      locale: US
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    # Exclusion presets of golangci-lint for generated code only; nothing else is hidden.
+    generated: strict
+    rules:
+      # Tests read fixtures and create files in t.TempDir(): path inclusion (G304) and
+      # file or directory permissions (G301, G302, G306) are not a risk there.
+      - path: _test\.go$
+        linters: [gosec]
+        text: "^G30[1246]:"
+      # Credentials written in tests are fixtures (G101). Real secrets anywhere, tests
+      # included, are the job of the secrets step (gitleaks).
+      - path: _test\.go$
+        linters: [gosec]
+        text: "^G101:"
+      # Reading the files named by the configuration (the configuration file itself and
+      # the *_file secrets) is the purpose of internal/config, and those paths come from
+      # the operator (G304). Other packages keep the rule: a variable path there needs
+      # `//nolint:gosec // <where the path comes from>`.
+      - path: ^internal/config/
+        linters: [gosec]
+        text: "^G304:"
+
+issues:
+  # Report every finding, not just the first ones of each linter.
+  max-issues-per-linter: 0
+  max-same-issues: 0

@@ -12,3 +12,5 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Web interface skeleton, embedded in the binary: navigation, light and dark themes, overview and "page not found".
 - Configuration from a YAML file and `UDNS_*` variables, with secrets from files and validation that says where
   and why; commented example in `deploy/examples/config.yaml`.
+- Local verification with `make check` (format, lint, tests with coverage minimums, vulnerability and secret scans,
+  Linux builds) and a `pre-push` hook that runs it.
