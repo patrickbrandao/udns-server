@@ -39,8 +39,9 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 019 (commit b1510c6): revisão despachada em 2026-12-12.
 - 023 (commit f476d5c): revisão despachada em 2026-12-12.
+
+Revisão da 019: aprovada com achados (4 baixos), incluídos na tarefa 025. Encerramento em até 10 s provado em todos os cenários, em macOS e Linux (pior caso real 7,5 s; vigia forçado 9,75 s).
 
 Revisão da 015: aprovada com achados (2 médios: cobrança de memória inflada pelo pool descarta registros de segurança; `TestServe` instável em `cmd/`; 8 baixos). Viraram a tarefa 024 (dados, depois da 020); dois pontos foram passados ao agente da 020 (tetos das filas de saída e teste de memória instável); o `TestServe` instável entra na tarefa de `cmd/` a criar com a revisão da 019. Sem falha de segurança aberta.
 
@@ -83,11 +84,15 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 020, 021, 025 em andamento) → 024 (dados, depois da 020) → achados da revisão da 019, se houver → 022
+(010, 020, 021, 025 em andamento) → 024 (dados, depois da 020) → 022
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
 depois do commit estar no `origin/main`.
+
+Atenção: com a máquina muito carregada (load acima de 60), dois testes de `internal/log` com asserção de relógio
+(`TestRecordSizeLimit`, `TestMemoryBoundedWithStuckDestination`) reprovam e o gancho barra o envio. Correção pedida ao
+agente da 020. Até lá, enviar quando a carga baixar; nunca com `--no-verify`.
 
 ## Pendências
 
