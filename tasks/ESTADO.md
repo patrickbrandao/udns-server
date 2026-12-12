@@ -45,10 +45,11 @@ F0 — Fundação. Próxima versão: 0.0.1.
 ## Revisões pendentes
 
 - 010 (commit e08d363): revisão despachada em 2026-12-12.
-- 027 (commit e03f223): revisão despachada em 2026-12-12.
 
 A revisar quando chegarem: 022, 024, 026, 029.
 
+
+Revisão da 027: aprovada com achados (3 baixos: verificação quadrática em sequência de fluxo de uma linha, asserção de relógio restante, valor na linha de baixo da chave aceito). Viraram a tarefa 030. Nenhum caminho achado em que valor ou segredo apareça onde não deve.
 
 Revisão da 025: aprovada com achados (7 baixos; nenhuma falha de segurança), juntados à tarefa 029. Encerramento em até 10 s provado de novo: pior caso 7,70 s (macOS) e 7,74 s (Linux), código 0.
 
@@ -101,7 +102,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(022, 024, 026, 029 em andamento) → 028 (dados, depois da 024)
+(022, 024, 026, 029 em andamento) → 030 (api, aguardando vaga) → 028 (dados, depois da 024)
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

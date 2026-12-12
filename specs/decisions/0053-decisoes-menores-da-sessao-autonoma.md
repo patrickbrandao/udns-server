@@ -102,8 +102,9 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   controle. O nome de uma variável `UDNS_*` desconhecida só é mostrado quando tem apenas letras maiúsculas, dígitos e
   `_`. Caractere de controle inclui C0, DEL, C1, U+2028, U+2029, as marcas de direção do texto, a tabulação e UTF-8
   inválido; os segredos ficam fora dessa regra. Todo bloco `|` ou `>` é recusado, e um arquivo em UTF-16 também. Um
-  caminho de arquivo de configuração com caractere de controle é recusado, sem ser mostrado. Motivo: uma aspa não
-  fechada engolia a linha da senha e a configuração continuava válida.
+  caminho de arquivo de configuração com caractere de controle é recusado, sem ser mostrado. O valor começa na mesma
+  linha da chave, e o item de uma sequência na mesma linha do `-`. Motivo: uma aspa não fechada engolia a linha da
+  senha e a configuração continuava válida.
 - **Arquivos de log e links simbólicos (2026-12-12, revisão da tarefa 020):** um arquivo de log nunca é um link
   simbólico: o servidor abre os arquivos de log sem seguir links, e um link no lugar de um arquivo de log impede a
   partida. A pasta de logs pode ser um link, por escolha do operador. Motivo: o link era seguido para fora de
