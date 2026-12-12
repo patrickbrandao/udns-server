@@ -300,8 +300,10 @@ func TestRotatedSymlinkCountsItsOwnSize(t *testing.T) {
 	if len(s.rotated) != 1 || s.total != int64(len(target)) || !s.rotated[0].start.IsZero() {
 		t.Fatalf("rotated %+v, tracked %d, want the link with %d bytes", s.rotated, s.total, len(target))
 	}
-	// The folder takes changes again: the next cleanup deletes the link.
+	// The folder takes changes again: the next cleanup, once a failed deletion may be
+	// tried again (rotateRetry), deletes the link.
 	chmod(t, dir, 0o700)
+	clock.Advance(rotateRetry)
 	s.maintain()
 	if names, _ := dirFiles(t, dir); len(names) != 0 || s.total != 0 {
 		t.Errorf("files = %v, tracked %d", names, s.total)
@@ -442,8 +444,10 @@ func TestLinkPutWhileRunning(t *testing.T) {
 				t.Errorf("failed %d, errors %v", s.c.failed.Load(), *errs)
 			}
 
-			// The next cleanup deletes the link.
+			// The next cleanup, once a failed deletion may be tried again (rotateRetry),
+			// deletes the link.
 			s.remove = os.Remove
+			clock.Advance(rotateRetry)
 			s.maintain()
 			if _, err := os.Lstat(rotated); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("%s left: %v", rotated, err)

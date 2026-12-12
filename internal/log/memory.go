@@ -60,15 +60,11 @@ func allocSize(n int, pointers bool) int64 {
 	return int64((n + allocPage - 1) &^ (allocPage - 1))
 }
 
-// stringSize is the memory charged for the bytes of a message or a string value of n
-// bytes: the block the allocator hands out for it. A string shorter than tinyAlloc bytes
+// stringSize is the memory charged for the block that holds the texts of a record, of n
+// bytes: the block the allocator hands out for it. A block shorter than tinyAlloc bytes
 // shares a block of tinyAlloc bytes with other small allocations, and may keep the whole
-// block: it is charged the block. A string that is part of a larger block, such as a
-// slice of a message, keeps that whole block; the logger cannot see it, so a caller
-// copies such a string before logging it when the block is large.
-//
-// Keys are charged their length only (keySize): they are names written in the code,
-// held by the program, not by the record.
+// block: it is charged the block. The block belongs to the record (setTexts), so it is
+// all the memory its texts hold.
 func stringSize(n int) int64 {
 	switch {
 	case n <= 0:
@@ -78,6 +74,3 @@ func stringSize(n int) int64 {
 	}
 	return allocSize(n, false)
 }
-
-// keySize is the memory charged for a key of n bytes: see stringSize.
-func keySize(n int) int64 { return int64(n) }

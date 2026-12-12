@@ -29,37 +29,67 @@ Values of fields that name a secret are always written as `[redacted]`. Redactio
 only: a secret put in a field with an innocent name, such as `value`, `header`, `url` or `error`, is written as it
 is. Whoever adds a record is responsible for never putting a secret in such a field.
 
-Names are compared word by word, in any case: words are separated by any character other than a letter or a digit,
-and by a change of case, so `Private-Key`, `private_key` and `privateKey` are the same two words. A change of case
-after an acronym is read in two ways, and the name is redacted when either reading makes it a secret: `APIKey` and
-`APIkey` are both `api` and `key`, and `SESSIONid` is `session` and `id`; a lone `s` stays with the acronym
-(`IDs`). Digits at the end of a word are ignored: `key1` is `key`. A name is secret when one of its words:
+Names are compared word by word, in any case: words are separated by any character that is not a letter or a digit,
+in any script (a space, `_`, `-`, `.`, or an invisible character such as U+200B), and by a change of case, so
+`Private-Key`, `private_key` and `privateKey` are the same two words. A name is read in three ways, and it is
+redacted when any reading makes it a secret: a change of case after an acronym ends the acronym before its last
+letter or after it (`APIKey` and `APIkey` are both `api` and `key`, and `SESSIONid` is `session` and `id`), and case
+is also ignored altogether (`pASSWORD` is `password`). A lone `s` stays with the acronym (`IDs`, `keyIDs`). Digits at
+the end of a word are ignored: `key1` is `key`. A word made of words of the lists below, without a separator, is
+read as those words: `passhash` is `pass` and `hash`, `keypath` is `key` and `path`. A name with more than 128
+letters and digits is always redacted. When in doubt, a name is redacted.
 
-- is `password`, `passwords`, `passwd`, `passphrase`, `passcode`, `pwd`, `pw`, `pass`, `secret`, `secrets`,
-  `token`, `tokens`, `authorization`, `auth`, `bearer`, `cookie`, `cookies`, `session`, `sessions`, `sessionid`,
-  `sid`, `csrf`, `xsrf`, `credential`, `credentials`, `cred`, `creds`, `jwt`, `otp`, `totp`, `pin`, `psk`, `pem`,
-  `hmac`, `private` or `seed` (which covers `user_pw`, `auth_header`, `token_value` and the like);
-- ends in `key` or `keys` (such as `key`, `api_key`, `x-api-key`, `tsig_key`, `apikeys`, `tsigkey`, `privkey`,
-  `masterkey` and `s3key`), except `dnskey`, `cdnskey`, `monkey`, `donkey`, `turkey`, `jockey`, `hockey`,
-  `whiskey`, `lackey`, `hotkey` and `turnkey`, with or without a final `s`;
-- ends in `token`, `tokens`, `secret`, `secrets`, `cookie`, `cookies`, `bearer`, `authorization`, `csrf`, `xsrf`,
-  `sessionid` or `credentials` (such as `accesstoken`);
-- contains `password`, `passwd`, `passphrase`, `privatekey`, `secretkey` or `credential` (such as
-  `userpassword`);
-- or is `code` or `codes` after `recovery`, `invite`, `invitation`, `reset`, `verification`, `verify`,
-  `confirmation`, `activation`, `otp`, `mfa`, `login`, `security`, `backup`, `access` or `pairing`, as a word of
-  its own or in the same word (`recovery_code`, `otpcode`).
+A name is secret when one of its words is a secret word (`user_pw`, `auth_header`, `token_value`); ends in `key` or
+`keys` (`api_key`, `x-api-key`, `tsigkey`, `privkey`, `masterkey`, `apikeys`), except the key exceptions, with or
+without a final `s`; is a word that cannot be split and ends in a secret ending (`accesstoken`, `eabhmac`) or
+contains a secret part (`userpassword`); or is `code` or `codes` after a code word, as a word of its own or in the
+same word (`recovery_code`, `otpcode`).
 
-A name that only says something about a secret is not redacted: one whose first word is `has` or `is`
-(`has_password`), or whose last word is `id`, `ids`, `tag`, `tags`, `name`, `names`, `count`, `changed`, `age`,
-`days`, `file`, `files`, `algorithm`, `type`, `kind`, `size`, `bits`, `state`, `created`, `usage`, `method`,
-`result`, `failed`, `ok`, `zone`, `expires`, `expiry`, `expired`, `scope`, `used`, `set`, `version`, `ip`, `ipv4`,
-`ipv6` or `through` (such as `key_id`, `key_tag`, `tsig_key_name`, `password_age_days`, `key_file`,
-`key_algorithm`, `auth_method`, `token_expires`, `token_last_used`, `password_set` and `private_ip`). Two
-exceptions stay redacted: `session_id` and `session_ids`, since a session ID is the secret itself, and `set` after a
-word that ends in `key` or `keys` (`key_set`), which may be a set of keys. Names such as `dnskey`, `keytag`,
-`rcode`, `code`, `hash`, `signature`, `sig` and `mac` are not secret. This is a safety net: the server never logs
+A name that only says something about a secret is not redacted:
+
+- a flag: its first word is a flag word (`has_password`), unless its last word is a value word (`has_secret_value`
+  and `is_token` are redacted);
+- a fact: its last word is a fact word (`key_id`, `tsig_key_name`, `key_file`, `auth_method`, `token_expires`,
+  `private_ip`, `key_path`, `token_role`, `session_timeout`, `password_policy`); a key fact word after a word that
+  ends in `key` or `keys` (`key_state`, `key_hash`); or the second word of a fact pair (`password_set`,
+  `token_last_used`), while the same last word after other words may hold the secret (`token_set`,
+  `password_used`, `token_hash` and `session_state` are redacted);
+- a public word: the second word of a public pair, and `pem` after it or after a key exception (`public_key`,
+  `public_key_pem`, `dns_key`, `config_key`, `object_key`, `active_sessions`).
+
+Three exceptions stay redacted: `session_id` and `session_ids`, since a session ID is the secret itself, and `set`
+after a word that ends in `key` or `keys` (`key_set`), which may be a set of keys. `s3_key` is not redacted, but
+`s3key`, glued, is. Names such as `dnskey`, `keytag`, `rcode`, `code`, `hash`, `signature`, `sig`, `mac`,
+`tsig_mac`, `nsec3_salt`, `ds_digest` and `nonce` are not secret. This is a safety net: the server never logs
 secrets on purpose.
+
+The lists, as the server uses them:
+
+- secret words: `password`, `passwords`, `passwd`, `passphrase`, `passcode`, `pwd`, `pw`, `pass`, `secret`,
+  `secrets`, `token`, `tokens`, `authorization`, `auth`, `bearer`, `cookie`, `cookies`, `session`, `sessions`,
+  `sessionid`, `sid`, `csrf`, `xsrf`, `credential`, `credentials`, `cred`, `creds`, `jwt`, `otp`, `totp`, `pin`,
+  `psk`, `pem`, `hmac`, `private`, `seed`, `proof`
+- secret endings: `token`, `tokens`, `secret`, `secrets`, `cookie`, `cookies`, `bearer`, `authorization`, `csrf`,
+  `xsrf`, `sessionid`, `credentials`, `hmac`, `proof`
+- secret parts: `password`, `passwd`, `passphrase`, `privatekey`, `secretkey`, `credential`
+- key exceptions: `dnskey`, `cdnskey`, `monkey`, `donkey`, `turkey`, `jockey`, `hockey`, `whiskey`, `lackey`,
+  `hotkey`, `turnkey`, `pubkey`, `publickey`
+- code words: `recovery`, `invite`, `invitation`, `reset`, `verification`, `verify`, `confirmation`, `activation`,
+  `otp`, `mfa`, `login`, `security`, `backup`, `access`, `pairing`
+- flag words: `has`, `is`
+- value words: `value`, `values`, `data`, `hash`, `hashes`, `bytes`, `material`, `pem`, `prefix`, `pair`, `hex`,
+  `b64`, `base64`, `plain`, `raw`, `token`, `tokens`
+- fact words: `id`, `ids`, `tag`, `tags`, `name`, `names`, `count`, `changed`, `age`, `days`, `file`, `files`,
+  `algorithm`, `type`, `kind`, `size`, `bits`, `created`, `usage`, `method`, `failed`, `ok`, `zone`, `zones`,
+  `expires`, `expiry`, `expired`, `scope`, `version`, `ip`, `ipv4`, `ipv6`, `through`, `path`, `dir`, `length`,
+  `len`, `alg`, `algo`, `ttl`, `flags`, `status`, `role`, `error`, `user`, `owner`, `scheme`, `left`, `bucket`,
+  `rotated`, `rotation`, `timeout`, `start`, `max`, `min`, `idle`, `active`, `policy`, `attempts`, `domain`,
+  `network`, `address`, `addr`
+- key fact words: `state`, `hash`, `digest`, `fingerprint`
+- fact pairs: `password set`, `passwords set`, `passwd set`, `passphrase set`, `last used`, `auth result`
+- public pairs: `public key`, `pub key`, `dns key`, `s3 key`, `config key`, `unknown key`, `duplicate key`,
+  `missing key`, `object key`, `cache key`, `limit key`, `active sessions`
+- words that only help to split glued names: `admin`, `rate`, `key`, `keys`, `code`, `codes`, `last`
 
 A record is at most 64 KiB long and has at most 64 fields of its own. A longer one is cut: its last string value is
 shortened, the fields after it are left out, and `"truncated":true` is added at the end, so the line is still valid
@@ -96,6 +126,10 @@ The server rotates and deletes the files by itself, within two limits that apply
   they are dropped and counted as failed, so that a flood of queries never deletes the security records.
 - `log.file.max_age` (`7d`): a rotated file is deleted when its oldest record reaches this age.
 
+A rotated file that cannot be deleted, such as a folder with content put in its place, does not keep the others
+from being deleted: it is skipped, still counts towards `max_size`, its error is reported, and the server tries to
+delete it again a second later at the earliest. The server never deletes a folder with content.
+
 The limits hold even when the server cannot rotate or delete files, such as in a read-only folder: it keeps writing
 to the current file while the limits allow, tries to rotate again every second, and counts the records that do not
 fit as failed. When the oldest record of the current file reaches `max_age` and the file still cannot be rotated,
@@ -120,8 +154,8 @@ path is a folder, or the path is a symbolic link, to a file, to a folder or to n
 `serve` exits with code 1 and prints the path and the reason, and changes neither the link nor its target, such as:
 
 ```text
-udns-server serve: cannot start the logs: log: the log folder /var/lib/udns-server/logs cannot be written: permission denied
-udns-server serve: cannot start the logs: log: cannot open the log file /var/lib/udns-server/logs/service.log: is a symbolic link
+udns-server serve: cannot start the logs: log: the log folder /data/logs cannot be written: permission denied
+udns-server serve: cannot start the logs: log: cannot open the log file /data/logs/service.log: is a symbolic link
 ```
 
 A FIFO (named pipe) in place of a log file is accepted, for a program that reads the records as they come. If no
@@ -131,7 +165,7 @@ queue of the destination, and those that do not fit are dropped and counted, unt
 To check the folder, the server creates and deletes an empty file named `.write-check-` followed by random
 characters. If the server is killed in between, the file is left behind; the next start deletes those that are at
 least a minute old. Only empty regular files are deleted: a file with that prefix that has content, such as
-`.write-check-notes.txt`, a folder or a symbolic link is left alone.
+`.write-check-notes.txt`, a folder, a symbolic link, a FIFO or a socket is left alone.
 
 A failure after the start, such as a disk that fills or a folder made read-only, does not stop the server: the
 records are counted as failed (`udns_log_destination_failed_total`).
@@ -144,9 +178,10 @@ failed only when the server has to open the file again, such as after a failed w
 
 A log file with another name, a hard link, is not refused. It is one file under two names: the server writes to it
 as to any log file, so the records also appear under the other name, and renames and deletes only the name in
-`log.file.dir`; at start, one that has records is rotated like any file left by an earlier run. Creating a hard link to a file requires being able to write to that
-file (`fs.protected_hardlinks` on Linux), so it gives no access that its creator did not have, and tools that copy
-or back up folders with hard links would otherwise keep the server from starting.
+`log.file.dir`; at start, one that has records is rotated like any file left by an earlier run. Creating a hard link
+to a file requires being able to write to that file (`fs.protected_hardlinks` on Linux), so it gives no access that
+its creator did not have, and tools that copy or back up folders with hard links would otherwise keep the server
+from starting.
 
 ### Local syslog
 
@@ -194,35 +229,30 @@ Records wait in memory before they are written:
 
 When a queue is full, in records or in memory, new records are dropped and counted, per queue and per destination.
 A record is charged the memory it really holds, as the Go memory allocator hands it out, which is more than its
-line: in the general and security queues, the record, its list of fields and the blocks of its message and string
-values (a string shorter than 16 bytes may hold a block of 16), plus the length of the field names, which are
-written in the code; in the queues of the destinations, the record and the block of its JSON line. A typical query
-has a line of 290 bytes, charged 848 bytes in its entry queue and 384 in a destination; a failed login has a line of
-250 bytes, charged 574 bytes in its entry queue and 320 in a destination.
+line. In the general and security queues, that is the record, its list of fields and one block with copies of its
+message and of the names and texts of its fields (a block shorter than 16 bytes may hold a block of 16). The record
+keeps nothing of the code that logs it: a name taken from a DNS packet, for example, is copied, and the packet is not
+kept with it. Text that could never fit in the 64 KiB of a line is not copied. In the queues of the destinations,
+the record is charged its structure and the block of its JSON line.
 
-The memory limit of each queue holds its whole capacity of typical records: a line of up to 450 bytes with up to 10
-fields. Larger records fill the memory before the capacity, and the records past it are dropped and counted. Memory
-charged per record, in bytes, and the records each queue takes, by the length of the line:
+The memory limit of each queue holds its whole capacity of typical records: a query or a failed login with the
+fields below, a client address written in full IPv6 (39 characters), a zone of 30 characters and a queried name of
+up to 100 characters. Larger records fill the memory before the capacity, and the records past it are dropped and
+counted. A query has the fields `client`, `port`, `transport`, `zone`, `name`, `qtype`, `rcode`, `size`,
+`duration_ms` and `view`; a failed login has `user`, `client`, `port`, `method`, `reason` and `path`. Memory charged
+per record and the records each queue takes, with the server name `ns1`:
 
-| Line | General queue, query (10 fields) | Security queue, 10 fields | Security queue, login (6 fields) | Destination, general and security parts |
-|---|---|---|---|---|
-| 450 bytes | 1,008: 65,536 | 995: 4,096 | 782: 4,096 | 544: 8,192 and 4,096 |
-| 512 bytes | 1,072: 62,601 | 1,059: 3,960 | 846: 4,096 | 576: 8,192 and 4,096 |
-| 600 bytes | 1,152: 58,254 | 1,139: 3,682 | 942: 4,096 | 704: 8,192 and 4,096 |
-| 700 bytes | 1,280: 52,428 | 1,267: 3,310 | 1,038: 4,040 | 768: 8,192 and 4,096 |
-| 800 bytes | 1,408: 47,662 | 1,363: 3,077 | 1,134: 3,698 | 960: 8,192 and 4,096 |
-| 896 bytes | 1,472: 45,590 | 1,491: 2,813 | 1,262: 3,323 | 960: 8,192 and 4,096 |
-| 1,024 bytes | 1,600: 41,943 | 1,619: 2,590 | 1,454: 2,884 | 1,088: 7,710 and 3,855 |
+| Record | Line | Entry queue: charged, records taken | Destination: charged, records taken |
+|---|---|---|---|
+| query, name of 64 characters | 374 bytes | 880 bytes: 65,536 of 65,536 | 448 bytes: 8,192 of 8,192 |
+| query, name of 100 characters | 410 bytes | 912 bytes: 65,536 of 65,536 | 480 bytes: 8,192 of 8,192 |
+| query, name of 150 characters | 460 bytes | 976 bytes: 65,536 of 65,536 | 544 bytes: 8,192 of 8,192 |
+| query, name of 253 characters | 563 bytes | 1,072 bytes: 62,601 of 65,536 | 640 bytes: 8,192 of 8,192 |
+| failed login | 267 bytes | 576 bytes: 4,096 of 4,096 | 352 bytes: 4,096 of 4,096 |
 
-The longest line with which each queue still takes its whole capacity:
-
-| Queue | Longest line |
-|---|---|
-| general queue, query (10 fields) | 475 bytes |
-| security queue, 10 fields | 472 bytes |
-| security queue, login (6 fields) | 685 bytes |
-| destination, general part | 896 bytes |
-| destination, security part | 896 bytes |
+Queries go through the general queue and the general part of each destination; logins, through the security queue
+and the security part. With these fields, the general queue takes its whole capacity of queries with names of up to
+201 characters.
 
 Whatever the records, with the four destinations stuck the queues hold at most 116 MiB: 64 + 4 + 4 × (8 + 4). A
 record counts as written only once it reaches its destination; records lost because a destination failed, was

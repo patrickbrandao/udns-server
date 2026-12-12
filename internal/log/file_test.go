@@ -385,3 +385,87 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// undeletable replaces the rotated file name in dir with a folder that has content, which
+// the server cannot delete: it never deletes a folder with content.
+func undeletable(t *testing.T, dir, name string) {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "inside"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPruneAgeSkipsUndeletableFile checks that a rotated file that cannot be deleted, a
+// folder with content put in its place, does not keep the next rotated files from being
+// deleted at MaxAge (specs/004): the failure is reported, the folder and its content stay,
+// and the deletion is tried again only after rotateRetry.
+func TestPruneAgeSkipsUndeletableFile(t *testing.T) {
+	dir := t.TempDir()
+	clock := newFakeClock()
+	t0, t1 := clock.Now().Add(-6*time.Hour), clock.Now().Add(-5*time.Hour)
+	for _, at := range []time.Time{t0, t1} {
+		writeFile(t, filepath.Join(dir, rotatedName("query", at)), "record\n")
+	}
+	s, errs := newTestFileSink(t, dir, 0, 7*time.Hour, clock)
+	if len(s.rotated) != 2 {
+		t.Fatalf("rotated %+v", s.rotated)
+	}
+	undeletable(t, dir, rotatedName("query", t0))
+	clock.Set(t1.Add(7 * time.Hour)) // both are MaxAge old
+	s.maintain()
+	names, _ := dirFiles(t, dir)
+	if want := rotatedName("query", t0); strings.Join(names, ",") != want {
+		t.Fatalf("files = %v, want %s", names, want)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, rotatedName("query", t0), "inside")); err != nil || string(data) != "keep\n" { // #nosec G304 -- test file
+		t.Errorf("content of the folder: %q, %v", data, err)
+	}
+	if len(*errs) != 1 || len(s.rotated) != 1 || s.total != int64(len("record\n")) {
+		t.Fatalf("errors %v, rotated %+v, total %d", *errs, s.rotated, s.total)
+	}
+	// No attempt before rotateRetry, however many cleanups; one after.
+	for range 10 {
+		s.maintain()
+	}
+	if len(*errs) != 1 {
+		t.Errorf("%d errors before rotateRetry: %v", len(*errs), *errs)
+	}
+	clock.Advance(rotateRetry)
+	s.maintain()
+	if len(*errs) != 2 {
+		t.Errorf("%d errors after rotateRetry: %v", len(*errs), *errs)
+	}
+}
+
+// TestMakeRoomSkipsUndeletableFile checks the same for MaxSize: a record that needs room
+// deletes the next rotated file when the oldest cannot be deleted, instead of failing.
+func TestMakeRoomSkipsUndeletableFile(t *testing.T) {
+	dir := t.TempDir()
+	clock := newFakeClock()
+	const maxSize, size = 10000, 3300
+	var times []time.Time
+	for h := 3; h >= 1; h-- {
+		at := clock.Now().Add(-time.Duration(h) * time.Hour)
+		times = append(times, at)
+		writeFile(t, filepath.Join(dir, rotatedName("query", at)), strings.Repeat("q", size-1)+"\n")
+	}
+	s, errs := newTestFileSink(t, dir, maxSize, 0, clock)
+	undeletable(t, dir, rotatedName("query", times[0]))
+	if err := s.write(newRecord(TypeQuery, LevelInfo, clock.Now(), strings.Repeat("m", 200))); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	names, _ := dirFiles(t, dir)
+	if want := rotatedName("query", times[0]) + "," + rotatedName("query", times[2]) + ",query.log"; strings.Join(names, ",") != want {
+		t.Errorf("files = %v, want %s", names, want)
+	}
+	if len(*errs) != 1 || s.total > maxSize {
+		t.Errorf("errors %v, total %d", *errs, s.total)
+	}
+}

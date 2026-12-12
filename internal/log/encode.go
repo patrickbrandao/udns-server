@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -51,7 +52,9 @@ type encoder struct {
 }
 
 // Limits of the cache of isSecretKey: keys longer than maxCachedKey are not cached, and
-// the cache is emptied when it reaches maxCachedKeys.
+// the cache is emptied when it reaches maxCachedKeys. The cache keeps copies of the keys,
+// never the keys of the records, which are part of the block of texts of a record: it
+// holds at most maxCachedKeys keys of maxCachedKey bytes, whatever the keys logged.
 const (
 	maxCachedKey  = 64
 	maxCachedKeys = 4096
@@ -72,7 +75,7 @@ func (enc *encoder) isSecret(key string) bool {
 	case len(enc.secret) >= maxCachedKeys:
 		clear(enc.secret)
 	}
-	enc.secret[key] = v
+	enc.secret[strings.Clone(key)] = v
 	return v
 }
 
@@ -212,8 +215,14 @@ func appendValue(dst []byte, f *Field, room int) []byte {
 		dst = time.Unix(toInt(f.num), toInt(f.num2)).UTC().AppendFormat(dst, time.RFC3339Nano)
 		return append(dst, '"')
 	case kindIPv4, kindIPv6:
+		// The zone is escaped like any string: netip takes any text as a zone.
 		dst = append(dst, '"')
-		dst = f.addr().AppendTo(dst)
+		start := len(dst)
+		dst = f.addr().WithZone("").AppendTo(dst)
+		if f.kind == kindIPv6 && f.str != "" {
+			dst = append(dst, '%')
+			dst, _ = appendEscaped(dst, f.str, room-2-(len(dst)-start))
+		}
 		return append(dst, '"')
 	}
 	return append(dst, "null"...)

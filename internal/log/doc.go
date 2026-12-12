@@ -10,7 +10,9 @@
 //
 // Every queue is limited in records and in memory, and a record is at most
 // MaxRecordSize long, so the memory of the logs stays bounded with any destination
-// stuck. Every record is counted once: dropped by a queue, or written or failed by its
+// stuck. Log copies the message and the keys and texts of the fields into one block of
+// the record, charged to its queue, so a record holds no memory of the caller: a key or a
+// value may be part of a larger block, such as a packet. Every record is counted once: dropped by a queue, or written or failed by its
 // destination.
 //
 // Destinations are a file per log type with rotation by size and age, the local syslog

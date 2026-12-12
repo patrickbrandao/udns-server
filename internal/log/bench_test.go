@@ -2,8 +2,10 @@ package log
 
 import (
 	"flag"
+	"fmt"
 	"io"
 	"net/netip"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -115,34 +117,92 @@ func BenchmarkFileWrite(b *testing.B) {
 	}
 }
 
+// perfRecords is the number of records of each benchmark of queuing in TestPerformance.
+// The records in flight when a benchmark starts find the pool of events empty, and each
+// takes a new event and its slice of fields: at most DefaultGeneralCapacity records, two
+// allocations each, that is, a third of an allocation per record with 6 × the capacity.
+// With fewer records, as the time-based count of a slow machine can give, these would
+// pass for allocations of Log.
+const perfRecords = 6 * DefaultGeneralCapacity
+
 // TestPerformance records the cost per event and the allocations of queuing a record,
-// and of encoding it. Without the race detector, queuing must not allocate.
+// and of encoding it. Without the race detector, queuing allocates at most once per record,
+// for the block of its texts (setTexts), which a record that is dropped does not take; the
+// other paths do not allocate. TestLogAllocations counts the allocations of a record that
+// is taken, exactly.
 func TestPerformance(t *testing.T) {
 	if testing.Short() {
 		t.Skip("benchmarks skipped in short mode")
 	}
-	if raceEnabled {
-		// Under the race detector the costs are only logged: a fixed number of
-		// iterations is enough, instead of a second of each benchmark followed by the
-		// drain of the queues it filled.
-		f := flag.Lookup("test.benchtime")
-		old := f.Value.String()
-		if err := f.Value.Set("2000x"); err != nil {
+	f := flag.Lookup("test.benchtime")
+	old := f.Value.String()
+	t.Cleanup(func() { _ = f.Value.Set(old) })
+	for _, c := range []struct {
+		name      string
+		bench     func(*testing.B)
+		records   int
+		maxAllocs int64
+	}{
+		{"queue", BenchmarkLog, perfRecords, 1},
+		{"queue parallel", BenchmarkLogParallel, perfRecords, 1},
+		{"disabled type", BenchmarkLogDisabled, 1 << 20, 0},
+		{"encode", BenchmarkEncode, 1 << 16, 0},
+	} {
+		// A fixed number of records: under the race detector, a few are enough for the
+		// costs, which are only logged.
+		n := c.records
+		if raceEnabled {
+			n = 2000
+		}
+		if err := f.Value.Set(fmt.Sprintf("%dx", n)); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = f.Value.Set(old) })
-	}
-	for name, bench := range map[string]func(*testing.B){
-		"queue":          BenchmarkLog,
-		"queue parallel": BenchmarkLogParallel,
-		"disabled type":  BenchmarkLogDisabled,
-		"encode":         BenchmarkEncode,
-	} {
-		res := testing.Benchmark(bench)
-		t.Logf("%-14s %8d ns/event %6d allocs/event %6d B/event (race detector: %v)",
-			name, res.NsPerOp(), res.AllocsPerOp(), res.AllocedBytesPerOp(), raceEnabled)
-		if !raceEnabled && res.AllocsPerOp() != 0 {
-			t.Errorf("%s: %d allocations per event, want 0", name, res.AllocsPerOp())
+		res := testing.Benchmark(c.bench)
+		t.Logf("%-14s %8d ns/event %6d allocs/event %6d B/event %5.2f dropped/event (race detector: %v)",
+			c.name, res.NsPerOp(), res.AllocsPerOp(), res.AllocedBytesPerOp(), res.Extra["dropped/op"], raceEnabled)
+		if !raceEnabled && res.AllocsPerOp() > c.maxAllocs {
+			t.Errorf("%s: %d allocations per event, want at most %d", c.name, res.AllocsPerOp(), c.maxAllocs)
 		}
+	}
+}
+
+// TestLogAllocations counts the allocations of a record that the queue takes, from Log to
+// the destination, in the process: one, the block of its texts (D-0053, "Textos dos
+// registros de log"), or none for a record without texts. Each record is written before
+// the next is logged, so that none is dropped and the pooled events and records are
+// reused, as in a steady flow.
+func TestLogAllocations(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocations are counted without the race detector")
+	}
+	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdown(t, l, waitTimeout)
+	o := l.outputs[0]
+	sent := uint64(0)
+	logged := func(log func()) func() {
+		return func() {
+			log()
+			sent++
+			for o.received.Load() != sent || o.gen.bytes.Load() != 0 {
+				runtime.Gosched()
+			}
+		}
+	}
+	src := netip.MustParseAddr("2001:db8::53")
+	query := logged(func() { logQuery(l, src) })
+	empty := logged(func() { l.Log(TypeQuery, LevelInfo, "", Int("", 1)) })
+	query()
+	empty()
+	if n := testing.AllocsPerRun(1000, query); n != 1 {
+		t.Errorf("a query record allocates %.1f times, want 1", n)
+	}
+	if n := testing.AllocsPerRun(1000, empty); n != 0 {
+		t.Errorf("a record without texts allocates %.1f times, want 0", n)
+	}
+	if s := l.Stats(); s.General.Dropped != 0 || s.Destinations[0].Dropped != 0 {
+		t.Errorf("records dropped: %+v", s)
 	}
 }

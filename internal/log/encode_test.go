@@ -5,8 +5,7 @@ import (
 	"errors"
 	"math"
 	"net/netip"
-	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -289,22 +288,47 @@ func TestSecretNamesOfReview024(t *testing.T) {
 	}
 }
 
-// TestRedactionListsInDocs checks that docs/logging.md shows every word of the lists of
-// the redaction, so that the page and the code say the same.
-func TestRedactionListsInDocs(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "logging.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	doc := string(data)
-	for name, list := range map[string][]string{
-		"secretWords": secretWords, "secretEndings": secretEndings, "secretParts": secretParts,
-		"keyExceptions": keyExceptions, "codeWords": codeWords, "flagWords": flagWords, "aboutWords": aboutWords,
-	} {
-		for _, w := range list {
-			if !strings.Contains(doc, "`"+w+"`") {
-				t.Errorf("%s: docs/logging.md does not show `%s`", name, w)
+// docList returns the words, between backquotes, of the item of docs/logging.md that
+// starts with "- label:", which may take several lines.
+func docList(t *testing.T, doc, label string) []string {
+	t.Helper()
+	lines := strings.Split(doc, "\n")
+	for i, l := range lines {
+		if !strings.HasPrefix(l, "- "+label+":") {
+			continue
+		}
+		item := l
+		for _, next := range lines[i+1:] {
+			if !strings.HasPrefix(next, "  ") {
+				break
 			}
+			item += next
+		}
+		var words []string
+		parts := strings.Split(item, "`")
+		for j := 1; j < len(parts); j += 2 {
+			words = append(words, parts[j])
+		}
+		return words
+	}
+	t.Fatalf("docs/logging.md has no list %q", label)
+	return nil
+}
+
+// TestRedactionListsInDocs checks that each list of the redaction in docs/logging.md is
+// the list of the code, word for word: every word of the code is in its list of the page,
+// and the page lists no word that the code does not have.
+func TestRedactionListsInDocs(t *testing.T) {
+	doc := readDoc(t)
+	for label, list := range map[string][]string{
+		"secret words": secretWords, "secret endings": secretEndings, "secret parts": secretParts,
+		"key exceptions": keyExceptions, "code words": codeWords, "flag words": flagWords,
+		"value words": valueWords, "fact words": aboutWords, "key fact words": keyAboutWords,
+		"fact pairs": aboutPairs, "public pairs": publicPairs,
+		"words that only help to split glued names": joinWords,
+	} {
+		if got := docList(t, doc, label); !slices.Equal(got, list) {
+			t.Errorf("%s: docs/logging.md lists\n%q\nthe code has\n%q", label, got, list)
 		}
 	}
 }

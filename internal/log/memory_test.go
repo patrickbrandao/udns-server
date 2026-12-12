@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -74,17 +75,41 @@ func TestAllocSizeMatchesAllocator(t *testing.T) {
 			t.Errorf("strings of %d bytes: %.1f bytes handed out each, %d charged", n, got, stringSize(n))
 		}
 	}
-	if stringSize(0) != 0 || keySize(7) != 7 || allocSize(0, true) != 0 {
-		t.Errorf("empty string %d, key %d, empty block %d", stringSize(0), keySize(7), allocSize(0, true))
+	// Blocks of pointers around the largest size class, where the header moves a block to
+	// whole pages.
+	for _, k := range []int{63, 64, 65, 4094, 4095, 4096, 4097} {
+		count := max(64, 1<<20/(k*8))
+		check(fmt.Sprintf("%d pointers", k), allocatedEach(count, func(int) []*byte { return make([]*byte, k) }), allocSize(k*8, true))
+	}
+	if stringSize(0) != 0 || allocSize(0, true) != 0 {
+		t.Errorf("empty string %d, empty block %d", stringSize(0), allocSize(0, true))
 	}
 }
 
-// heapPattern is a way of building records, each with strings of its own, as the
-// server does.
+// TestFieldSliceCharge checks the charge of the slice of fields of a record against the
+// allocator: by its capacity, which a pooled slice may have above its length, and as a
+// block of pointers, which has a header above 512 bytes (16 fields take 896 bytes, a
+// block of 1024 with the header).
+func TestFieldSliceCharge(t *testing.T) {
+	for _, c := range []struct{ n, c int }{{1, 1}, {9, 10}, {15, 18}, {16, 16}, {16, 18}, {64, 64}} {
+		fields := make([]Field, c.n, c.c)
+		charged := eventSize("", fields) - eventMemory - stringSize(textSize("", fields))
+		got := allocatedEach(4096, func(int) []Field { return make([]Field, c.n, c.c) })
+		t.Logf("%d fields, capacity %d: %.1f bytes handed out, %d charged", c.n, c.c, got, charged)
+		if math.Abs(got-float64(charged)) > float64(charged)/100+8 {
+			t.Errorf("%d fields, capacity %d: the allocator hands out %.1f bytes, %d charged", c.n, c.c, got, charged)
+		}
+	}
+}
+
+// heapPattern is a way of building records, as the server does. capacity, when not zero,
+// is the capacity of the queue: patterns that cost more to build fill fewer records,
+// enough for the heap to show what each would hold above its charge (2 MiB or more, above
+// the margin of the test).
 type heapPattern struct {
-	name string
-	msg  string
-	make func(i int) []Field
+	name     string
+	capacity int
+	make     func(i int) (string, []Field)
 }
 
 // numbered returns a string of n bytes that starts with i, made for the record.
@@ -103,6 +128,10 @@ var manyKeys = func() []string {
 	return k
 }()
 
+// heapPatterns are the patterns of the reviews of tasks 024 and 033: records with texts of
+// their own, and records whose texts are part of a larger block of the caller, such as a
+// name in a packet (D-0053, "Textos dos registros de log"), or whose keys are built at run
+// time.
 func heapPatterns(t *testing.T) []heapPattern {
 	cloned := func(f []Field) []Field {
 		for i := range f {
@@ -112,58 +141,106 @@ func heapPatterns(t *testing.T) []heapPattern {
 		}
 		return f
 	}
-	many := func(n, size int) func(int) []Field {
-		return func(i int) []Field {
+	many := func(n, size int) func(int) (string, []Field) {
+		return func(i int) (string, []Field) {
 			f := make([]Field, n)
 			for j := range f {
 				f[j] = String(manyKeys[j], numbered(size, i+j))
 			}
-			return f
+			return "many", f
+		}
+	}
+	one := func(n int) func(int) (string, []Field) {
+		return func(i int) (string, []Field) { return "data", []Field{String("data", numbered(n, i))} }
+	}
+	// part returns a pattern whose record holds 10 bytes of a block of n bytes, built for
+	// it, as its value, as its message or as two values.
+	part := func(n int, how string) func(int) (string, []Field) {
+		return func(i int) (string, []Field) {
+			s := numbered(n, i)
+			switch how {
+			case "message":
+				return s[10:20], nil
+			case "two":
+				return "m", []Field{String("name", s[0:20]), String("zone", s[5:20])}
+			}
+			return "m", []Field{String("data", s[10:20])}
 		}
 	}
 	line1024 := padLine(t, TypeQuery, "query", queryFields(0), 1024)
 	return []heapPattern{
-		{"typical query", "query", func(i int) []Field { return cloned(queryFields(i)) }},
-		{"line of 1024 bytes", "query", func(int) []Field { return cloned(append([]Field(nil), line1024...)) }},
-		{"1 field of 4097 bytes", "data", func(i int) []Field { return []Field{String("data", numbered(4097, i))} }},
-		{"1 field of 8193 bytes", "data", func(i int) []Field { return []Field{String("data", numbered(8193, i))} }},
-		{"1 field of 32769 bytes", "data", func(i int) []Field { return []Field{String("data", numbered(32769, i))} }},
-		{"1 field of 60 KiB", "data", func(i int) []Field { return []Field{String("data", numbered(60<<10, i))} }},
-		{"64 fields of 9 bytes", "many", many(64, 9)},
-		{"64 fields of 17 bytes", "many", many(64, 17)},
-		{"64 fields of 33 bytes", "many", many(64, 33)},
-		{"10 fields of 65 bytes", "many", many(10, 65)},
+		{"typical query", 0, func(i int) (string, []Field) { return "query", cloned(queryFields(i)) }},
+		{"line of 1024 bytes", 0, func(int) (string, []Field) { return "query", cloned(append([]Field(nil), line1024...)) }},
+		{"1 field of 4097 bytes", 0, one(4097)},
+		{"1 field of 8193 bytes", 0, one(8193)},
+		{"1 field of 32769 bytes", 0, one(32769)},
+		{"1 field of 60 KiB", 0, one(60 << 10)},
+		{"1 field of 1 MiB", 16, one(1 << 20)},
+		{"64 fields of 9 bytes", 0, many(64, 9)},
+		{"64 fields of 17 bytes", 0, many(64, 17)},
+		{"64 fields of 33 bytes", 0, many(64, 33)},
+		{"10 fields of 65 bytes", 0, many(10, 65)},
+		{"10 bytes of a block of 4 KiB", 1024, part(4<<10, "value")},
+		{"10 bytes of a block of 64 KiB", 64, part(64<<10, "value")},
+		{"10 bytes of a block of 1 MiB", 8, part(1<<20, "value")},
+		{"message of 10 bytes of a block of 1 MiB", 8, part(1<<20, "message")},
+		{"two values of a block of 512 bytes", 4096, part(512, "two")},
+		{"Builder of 513 bytes with room for 1024", 8192, func(i int) (string, []Field) {
+			var b strings.Builder
+			b.Grow(1024)
+			b.WriteString(numbered(513, i))
+			return "m", []Field{String("data", b.String())}
+		}},
+		{"Builder grown byte by byte to 600", 8192, func(i int) (string, []Field) {
+			var b strings.Builder
+			for j := range 600 {
+				b.WriteByte("abcdefghijklmnopqrstuvwxyz"[(i+j)%26])
+			}
+			return "m", []Field{String("data", b.String())}
+		}},
+		{"64 keys of 9 bytes built at run time", 2048, func(i int) (string, []Field) {
+			f := make([]Field, 64)
+			for j := range f {
+				f[j] = Int(numbered(9, i*64+j), 1)
+			}
+			return "m", f
+		}},
+		{"key of 33 bytes of a block of 64 KiB", 64, func(i int) (string, []Field) {
+			return "m", []Field{Int(numbered(64<<10, i)[:33], 1)}
+		}},
 	}
 }
 
 // fillEntryHeap fills the general entry queue of a logger with the given memory limit,
-// its dispatcher held, with records of p until one is dropped, and returns the records
-// taken, the bytes charged and the growth of the live heap.
+// its dispatcher held, with records of p until one is dropped or the capacity of p is
+// reached, and returns the records taken, the bytes charged and the growth of the live
+// heap.
 func fillEntryHeap(t *testing.T, p heapPattern, memory int64) (int, int64, float64) {
 	t.Helper()
 	hold := make(chan struct{})
-	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard, holdGeneral: hold, generalMemory: memory})
+	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard, holdGeneral: hold, generalMemory: memory, GeneralCapacity: p.capacity})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer giveUp(t, l)
 	base := heapInUse()
-	for i := 0; l.general.dropped.Load() == 0; i++ {
-		if i > DefaultGeneralCapacity {
-			t.Fatalf("%s: the queue took its whole capacity", p.name)
-		}
-		l.Log(TypeQuery, LevelInfo, p.msg, p.make(i)...)
+	for i := 0; l.general.dropped.Load() == 0 && len(l.general.ch) < cap(l.general.ch); i++ {
+		msg, f := p.make(i)
+		l.Log(TypeQuery, LevelInfo, msg, f...)
+	}
+	if p.capacity == 0 && l.general.dropped.Load() == 0 {
+		t.Fatalf("%s: the queue took its whole capacity", p.name)
 	}
 	n, charged := len(l.general.ch), l.general.bytes.Load()
 	return n, charged, float64(heapInUse()) - float64(base)
 }
 
 // TestEntryChargeMatchesHeap fills the general entry queue, its dispatcher held, with
-// records of each pattern of the review of task 024, until the memory limit drops one:
-// the live heap, after a collection, grows by at most what the queue charges, plus a
-// fixed margin for the runtime and the test. The limit is a quarter of production, so
-// that the test is short; the charge per record does not depend on it. The pattern that
-// was furthest from its charge is also checked at the limit of production.
+// records of each pattern, until the memory limit drops one or the capacity of the
+// pattern is reached: the live heap, after a collection, grows by at most what the queue
+// charges, plus a fixed margin for the runtime and the test. The limit is a quarter of
+// production, so that the test is short; the charge per record does not depend on it. The
+// pattern that was furthest from its charge is also checked at the limit of production.
 func TestEntryChargeMatchesHeap(t *testing.T) {
 	const margin = 1 << 20
 	check := func(t *testing.T, p heapPattern, memory int64) {
@@ -179,45 +256,46 @@ func TestEntryChargeMatchesHeap(t *testing.T) {
 		t.Run(p.name, func(t *testing.T) { check(t, p, GeneralQueueMemory/4) })
 	}
 	t.Run("production/1 field of 32769 bytes", func(t *testing.T) {
-		check(t, heapPattern{"1 field of 32769 bytes", "data", func(i int) []Field {
-			return []Field{String("data", numbered(32769, i))}
+		check(t, heapPattern{"1 field of 32769 bytes", 0, func(i int) (string, []Field) {
+			return "data", []Field{String("data", numbered(32769, i))}
 		}}, GeneralQueueMemory)
 	})
 }
 
-// chargeQueue is a queue of the table of charges in docs/logging.md, with the fields of
-// the records it takes.
-type chargeQueue struct {
-	name     string
-	typ      Type
-	msg      string
-	fields   []Field
-	limit    int64
-	capacity int
-	output   bool
+// typicalRow is a record of the table of charges in docs/logging.md: a query with a name
+// of a given length, or the login, with the queues it goes through.
+type typicalRow struct {
+	name   string
+	typ    Type
+	msg    string
+	fields []Field
+	// The entry queue and the part of a destination of the record.
+	entryLimit, outputLimit int64
+	entryCap, outputCap     int
 }
 
-func chargeQueues() []chargeQueue {
-	return []chargeQueue{
-		{"general queue, query (10 fields)", TypeQuery, "query", queryFields(0), GeneralQueueMemory, DefaultGeneralCapacity, false},
-		{"security queue, 10 fields", TypeSecurity, "login failed", securityFields(0), SecurityQueueMemory, DefaultSecurityCapacity, false},
-		{"security queue, login (6 fields)", TypeSecurity, "login failed", loginFields(0), SecurityQueueMemory, DefaultSecurityCapacity, false},
-		{"destination, general part", TypeQuery, "query", queryFields(0), OutputQueueMemory, DefaultOutputCapacity, true},
-		{"destination, security part", TypeSecurity, "login failed", loginFields(0), OutputSecurityMemory, DefaultSecurityCapacity, true},
+// typicalRows are the rows of the table of charges: queries with names of 64, 100 (the
+// typical record, D-0053), 150 and 253 characters, the longest name, and the login.
+func typicalRows() []typicalRow {
+	var rows []typicalRow
+	for _, n := range []int{64, typicalName, 150, 253} {
+		rows = append(rows, typicalRow{fmt.Sprintf("query, name of %d characters", n), TypeQuery, "query", queryRecord(n, 0),
+			GeneralQueueMemory, OutputQueueMemory, DefaultGeneralCapacity, DefaultOutputCapacity})
 	}
+	return append(rows, typicalRow{"failed login", TypeSecurity, "login failed", loginFields(0),
+		SecurityQueueMemory, OutputSecurityMemory, DefaultSecurityCapacity, DefaultSecurityCapacity})
 }
 
-// charge returns the bytes q charges for its record padded to a line of line bytes.
-func (q chargeQueue) charge(t *testing.T, line int) int64 {
-	f := padLine(t, q.typ, q.msg, q.fields, line)
-	if q.output {
-		return recordSize(newRecord(q.typ, LevelInfo, time.Unix(0, 0), q.msg, f...))
-	}
-	return eventSize(q.msg, fitFields(nil, f))
+// charges returns the bytes the record of r is charged in its entry queue and in a
+// destination, and the length of its line.
+func (r typicalRow) charges() (line int, entry, output int64) {
+	rec := newRecord(r.typ, LevelInfo, time.Unix(0, 0), r.msg, r.fields...)
+	return len(rec.buf), eventSize(r.msg, fitFields(nil, r.fields)), recordSize(rec)
 }
 
-// takes returns how many records of size bytes q takes.
-func (q chargeQueue) takes(size int64) int64 { return min(int64(q.capacity), q.limit/size) }
+// takes returns how many records of size bytes a queue of this capacity and memory limit
+// takes.
+func takes(size, limit int64, capacity int) int64 { return min(int64(capacity), limit/size) }
 
 // thousands writes n with a comma between groups of three digits.
 func thousands(n int64) string {
@@ -228,72 +306,104 @@ func thousands(n int64) string {
 	return s
 }
 
-// docLines are the lines of docs/logging.md about the memory charged per record,
-// computed from the code: the table of charges, a row per line size, and the largest
-// line with which each queue takes its whole capacity.
-func docLines(t *testing.T) []string {
-	t.Helper()
-	queues := chargeQueues()
-	var lines []string
-	for _, line := range []int{typicalLineSize, 512, 600, 700, 800, 896, 1024} {
-		row := fmt.Sprintf("| %s bytes |", thousands(int64(line)))
-		for i, q := range queues {
-			if i == len(queues)-1 {
-				break // the two parts of a destination charge the same
-			}
-			n := q.charge(t, line)
-			if q.output {
-				row += fmt.Sprintf(" %s: %s and %s |", thousands(n), thousands(q.takes(n)), thousands(queues[i+1].takes(n)))
-			} else {
-				row += fmt.Sprintf(" %s: %s |", thousands(n), thousands(q.takes(n)))
-			}
+// chargeTableHeader starts the table of charges in docs/logging.md.
+const chargeTableHeader = "| Record | Line | Entry queue: charged, records taken | Destination: charged, records taken |"
+
+// chargeTable returns the rows of the table of charges in docs/logging.md, computed from
+// the code, and the longest name with which a query lets the general queue take its whole
+// capacity.
+func chargeTable() (rows []string, longest int) {
+	for _, r := range typicalRows() {
+		line, entry, output := r.charges()
+		rows = append(rows, fmt.Sprintf("| %s | %s bytes | %s bytes: %s of %s | %s bytes: %s of %s |", r.name,
+			thousands(int64(line)), thousands(entry), thousands(takes(entry, r.entryLimit, r.entryCap)), thousands(int64(r.entryCap)),
+			thousands(output), thousands(takes(output, r.outputLimit, r.outputCap)), thousands(int64(r.outputCap))))
+	}
+	for n := len(typicalZone) + 2; n <= 253; n++ {
+		f := queryRecord(n, 0)
+		if eventSize("query", fitFields(nil, f))*DefaultGeneralCapacity <= GeneralQueueMemory {
+			longest = n
 		}
-		lines = append(lines, row)
 	}
-	for _, q := range queues {
-		largest := 0
-		for line := encodedSize(q.typ, q.msg, q.fields); line <= 2048; line++ {
-			if q.charge(t, line)*int64(q.capacity) <= q.limit {
-				largest = line
-			}
-		}
-		lines = append(lines, fmt.Sprintf("| %s | %s bytes |", q.name, thousands(int64(largest))))
-	}
-	for _, q := range []chargeQueue{queues[0], queues[2]} {
-		line := encodedSize(q.typ, q.msg, q.fields)
-		in := eventSize(q.msg, fitFields(nil, q.fields))
-		out := recordSize(newRecord(q.typ, LevelInfo, time.Unix(0, 0), q.msg, q.fields...))
-		lines = append(lines, fmt.Sprintf("a line of %s bytes, charged %s bytes in its entry queue and %s in a destination", thousands(int64(line)), thousands(in), thousands(out)))
-	}
-	return lines
+	return rows, longest
 }
 
-// TestTypicalRecordFitsEveryQueue checks the rule of D-0053 by the charges: the typical
-// record, a line of typicalLineSize bytes with typicalFields fields, lets each of the
-// four queues take its whole capacity within its memory limit; the capacity tests fill
-// the queues with it. It also checks that docs/logging.md shows the charges as the code
-// computes them.
-func TestTypicalRecordFitsEveryQueue(t *testing.T) {
-	for _, q := range chargeQueues() {
-		if len(q.fields) != typicalFields && !q.output {
+// docTable returns the rows of the table of docs/logging.md that starts with header.
+func docTable(t *testing.T, doc, header string) []string {
+	t.Helper()
+	lines := strings.Split(doc, "\n")
+	for i, l := range lines {
+		if l != header {
 			continue
 		}
-		n := q.charge(t, typicalLineSize)
-		t.Logf("%s: the typical record is charged %d bytes", q.name, n)
-		if n*int64(q.capacity) > q.limit {
-			t.Errorf("%s: the typical record, charged %d bytes, does not let the queue take its capacity", q.name, n)
+		var rows []string
+		for _, r := range lines[i+1:] {
+			if !strings.HasPrefix(r, "|") {
+				break
+			}
+			if !strings.HasPrefix(r, "|---") {
+				rows = append(rows, r)
+			}
 		}
+		return rows
 	}
+	t.Fatalf("docs/logging.md has no table %q", header)
+	return nil
+}
+
+// readDoc returns docs/logging.md.
+func readDoc(t *testing.T) string {
+	t.Helper()
 	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "logging.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Sentences may be wrapped: spaces and line breaks count as one space.
-	doc := strings.Join(strings.Fields(string(data)), " ")
-	for _, line := range docLines(t) {
-		t.Log(line)
-		if !strings.Contains(doc, line) {
-			t.Errorf("docs/logging.md does not show %q", line)
+	return string(data)
+}
+
+// TestTypicalRecordFitsEveryQueue checks the rule of D-0053 ("Registro típico") by the
+// charges: the typical query, with a name of typicalName characters, and the login each
+// let all four queues take their whole capacity within their memory limits; the capacity
+// tests fill the queues with them. It also checks that the table of charges of
+// docs/logging.md is the one the code computes, row by row, with no row more or less.
+func TestTypicalRecordFitsEveryQueue(t *testing.T) {
+	queues := []struct {
+		name     string
+		limit    int64
+		capacity int
+		output   bool
+	}{
+		{"general queue", GeneralQueueMemory, DefaultGeneralCapacity, false},
+		{"security queue", SecurityQueueMemory, DefaultSecurityCapacity, false},
+		{"destination, general part", OutputQueueMemory, DefaultOutputCapacity, true},
+		{"destination, security part", OutputSecurityMemory, DefaultSecurityCapacity, true},
+	}
+	for _, r := range typicalRows() {
+		if r.name != fmt.Sprintf("query, name of %d characters", typicalName) && r.typ != TypeSecurity {
+			continue
 		}
+		line, entry, output := r.charges()
+		t.Logf("%s: a line of %d bytes, %d bytes charged in an entry queue, %d in a destination", r.name, line, entry, output)
+		for _, q := range queues {
+			n := entry
+			if q.output {
+				n = output
+			}
+			if n*int64(q.capacity) > q.limit {
+				t.Errorf("%s: %s, charged %d bytes, does not let the queue take its capacity", q.name, r.name, n)
+			}
+		}
+	}
+	doc := readDoc(t)
+	rows, longest := chargeTable()
+	if got := docTable(t, doc, chargeTableHeader); !slices.Equal(got, rows) {
+		t.Errorf("docs/logging.md shows the table\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(rows, "\n"))
+	}
+	// Sentences may be wrapped: spaces and line breaks count as one space.
+	text := strings.Join(strings.Fields(doc), " ")
+	sentence := fmt.Sprintf("the general queue takes its whole capacity of queries with names of up to %d characters", longest)
+	t.Log(sentence)
+	if !strings.Contains(text, sentence) {
+		t.Errorf("docs/logging.md does not say %q", sentence)
 	}
 }

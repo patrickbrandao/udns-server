@@ -26,15 +26,21 @@ const (
 // this package, such as String or Int. A Field holds no pointer besides its strings, so
 // building one does not allocate.
 //
+// Log copies the message and the keys and texts of the fields, so a record holds no
+// memory of the caller: a key or a value may be part of a larger block, such as a packet
+// or a buffer that is reused, and may change once Log returns. The copy is charged to the
+// queue, and keys built at run time are charged like any text (D-0053).
+//
 // Values of keys that name a secret are written as "[redacted]". Keys are compared word
 // by word, in any case: words are separated by any character other than a letter or a
-// digit, and by a change of case. A key names a secret when one of its words is a
-// secret word, such as password, secret, token, auth, cookie or session, or ends in key
-// (api_key, tsigkey), unless it is a flag (has_password) or a fact about the secret
-// (key_id, key_file, token_expires, session_count); session_id is a secret. The lists
-// are in redact.go. Redaction goes by the key only: a secret in a field with an innocent
-// key, such as value or error, is written as it is. This is a safety net: callers must
-// not log secrets at all (specs/004).
+// digit, in any script, and by a change of case, and a word made of known words without a
+// separator is read as those words (passhash, keypath). A key names a secret when one of
+// its words is a secret word, such as password, secret, token, auth, cookie or session, or
+// ends in key (api_key, tsigkey), unless it is a flag (has_password) or a fact about the
+// secret (key_id, key_file, key_path, token_expires, session_timeout); session_id is a
+// secret. The lists are in redact.go. Redaction goes by the key only: a secret in a field
+// with an innocent key, such as value or error, is written as it is. This is a safety
+// net: callers must not log secrets at all (specs/004).
 //
 // Keys are unique in a record: a key used by the logger itself (time, level, type, msg,
 // server, truncated) gets a "_" prefix, and a repeated key gets a "_2", "_3"... suffix.
@@ -47,7 +53,7 @@ type Field struct {
 	num2 uint64
 }
 
-// String returns a string field.
+// String returns a string field. Log copies the value and the key.
 func String(key, value string) Field {
 	return Field{Key: key, kind: kindString, str: value}
 }
@@ -99,7 +105,7 @@ func fromInt(v int64) uint64 { return uint64(v) } //nolint:gosec // bit-preservi
 func toInt(v uint64) int64 { return int64(v) } //nolint:gosec // bit-preserving, reverses fromInt
 
 // IP returns a field with the textual form of an IP address. The zero Addr is written
-// as null.
+// as null. Log copies the zone, which is escaped like any text.
 func IP(key string, addr netip.Addr) Field {
 	if !addr.IsValid() {
 		return Field{Key: key, kind: kindNull}
@@ -124,7 +130,7 @@ func Err(err error) Field {
 }
 
 // NamedErr returns a field with the error message, or null for a nil error. The
-// message is read when the field is built, not when it is written.
+// message is read when the field is built, not when it is written, and Log copies it.
 func NamedErr(key string, err error) Field {
 	if err == nil {
 		return Field{Key: key, kind: kindNull}

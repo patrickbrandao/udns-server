@@ -87,6 +87,9 @@ type rotatedFile struct {
 	base  string
 	size  int64
 	start time.Time
+	// retryAt is when a deletion that failed is tried again, after rotateRetry; until
+	// then the cleanups skip the file, which stays counted, and delete the next ones.
+	retryAt time.Time
 }
 
 // fileSink writes one file per log type, in Dir, and keeps them within MaxSize bytes
@@ -329,7 +332,7 @@ func (s *fileSink) prepare(a *activeFile, typ Type, n int64, now time.Time) erro
 	if err := s.expire(a, now); err != nil {
 		return err
 	}
-	s.makeRoom(n, typ == TypeService || typ == TypeSecurity)
+	s.makeRoom(n, typ == TypeService || typ == TypeSecurity, now)
 	switch {
 	case s.total+n > s.maxSize && a.rotateErr != nil:
 		return fmt.Errorf("%w; rotation of %s.log failed: %w", errFilesFull, a.base, a.rotateErr)
@@ -521,14 +524,17 @@ func (s *fileSink) addRotated(f rotatedFile) {
 // earlier run or changed by someone else.
 func (s *fileSink) prune(now time.Time) {
 	s.pruneAge(now)
-	s.makeRoom(0, true)
+	s.makeRoom(0, true, now)
 }
 
-// pruneAge deletes rotated files whose oldest record is MaxAge old.
+// pruneAge deletes rotated files whose oldest record is MaxAge old. A file that cannot be
+// deleted, such as a folder with content put in place of a rotated file, does not keep the
+// next ones from being deleted (specs/004): it is skipped, counted and reported, and tried
+// again after rotateRetry.
 func (s *fileSink) pruneAge(now time.Time) {
-	for len(s.rotated) > 0 && now.Sub(s.rotated[0].start) >= s.maxAge {
-		if !s.deleteRotated(0) {
-			break
+	for i := 0; i < len(s.rotated) && now.Sub(s.rotated[i].start) >= s.maxAge; {
+		if !s.deleteRotated(i, now) {
+			i++
 		}
 	}
 }
@@ -536,35 +542,36 @@ func (s *fileSink) pruneAge(now time.Time) {
 // makeRoom deletes rotated files until n more bytes fit in MaxSize: the oldest query
 // and debug files first, then, when service is true, the oldest service files. Query
 // and debug records call it with service false, so that they never delete a service
-// file (D-0053).
-func (s *fileSink) makeRoom(n int64, service bool) {
-	for s.total+n > s.maxSize {
-		i := -1
-		for j, f := range s.rotated {
-			if f.base != fileBases[0] {
-				i = j
-				break
-			}
-		}
-		if i < 0 && service && len(s.rotated) > 0 {
-			i = 0
-		}
-		if i < 0 || !s.deleteRotated(i) {
+// file (D-0053). A file that cannot be deleted is skipped, as in pruneAge.
+func (s *fileSink) makeRoom(n int64, service bool, now time.Time) {
+	for _, serviceFiles := range [...]bool{false, true} {
+		if serviceFiles && !service {
 			return
+		}
+		for i := 0; i < len(s.rotated) && s.total+n > s.maxSize; {
+			if (s.rotated[i].base == fileBases[0]) != serviceFiles || !s.deleteRotated(i, now) {
+				i++
+			}
 		}
 	}
 }
 
-// deleteRotated deletes the rotated file i. It reports false when the file could not
-// be deleted: the file stays counted, so that the limits keep holding.
-func (s *fileSink) deleteRotated(i int) bool {
-	f := s.rotated[i]
+// deleteRotated deletes the rotated file i. It reports false when the file was not
+// deleted: the file stays counted, so that the limits keep holding. A file whose deletion
+// failed is tried again only after rotateRetry, so that a file that cannot be deleted
+// costs no more than one attempt a second, however many records come.
+func (s *fileSink) deleteRotated(i int, now time.Time) bool {
+	f := &s.rotated[i]
+	if now.Before(f.retryAt) {
+		return false
+	}
 	if err := s.remove(filepath.Join(s.dir, f.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		f.retryAt = now.Add(rotateRetry)
 		s.c.report(err)
 		return false
 	}
-	s.rotated = append(s.rotated[:i], s.rotated[i+1:]...)
 	s.total -= f.size
+	s.rotated = append(s.rotated[:i], s.rotated[i+1:]...)
 	return true
 }
 

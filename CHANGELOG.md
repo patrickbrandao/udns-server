@@ -153,3 +153,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   not secret, the path of the configuration file and the path of a secret file now refuse every code point
   ignorable by default (format characters, variation selectors, Hangul fillers, tags); the tag `!` is refused on
   every node; a `%YAML` directive after the start of the document gets a message of its own.
+- Logs: a record copies its message, field names and texts into memory of its own, so a name taken from a larger
+  buffer, such as a DNS packet, no longer keeps the whole buffer in the queue; each queue holds its full capacity
+  of typical queries (names of up to 100 characters) and logins; the zone of an IP address is escaped; a rotated
+  file that cannot be deleted no longer keeps the others past `log.file.max_age`; more secret names are redacted
+  (`passhash`, `keypair`, `token_set`, `is_token`, `proof`, `pASSWORD`, `pass` and `word` split by an invisible
+  character), and facts about keys, tokens and sessions are shown (`key_path`, `key_hash`, `public_key`,
+  `config_key`, `token_role`, `session_timeout`, `password_policy`).

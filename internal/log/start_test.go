@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -218,17 +219,19 @@ func writeFile(t *testing.T, path, content string) {
 }
 
 // TestStartRemovesStaleProbes checks that the write probes left by a process that died
-// between creating and deleting them are deleted at the start, once they are old enough
-// not to belong to another process checking the folder: only empty regular files with
-// the name of a probe, never a file with content, a folder or a link, nor the target of
-// a link.
+// between creating and deleting them are deleted at the start, once they are a minute old
+// (staleProbeAge), so that they do not belong to another process checking the folder:
+// only empty regular files with the name of a probe, never a file with content, a folder,
+// a link, a FIFO or a socket, nor the target of a link. The ages are written as numbers,
+// not from staleProbeAge, so that the test fixes the minute: 59 seconds is kept, 60 and 61
+// are deleted.
 func TestStartRemovesStaleProbes(t *testing.T) {
-	root := t.TempDir()
+	root := shortTempDir(t) // short enough for a Unix socket
 	dir := filepath.Join(root, "logs")
 	mkdir(t, dir)
 	clock := newFakeClock()
-	old := clock.Now().Add(-staleProbeAge)
-	young := clock.Now().Add(-staleProbeAge + time.Second)
+	ago := func(d time.Duration) time.Time { return clock.Now().Add(-d) }
+	old := ago(time.Hour)
 	target := filepath.Join(root, "victim")
 	writeFile(t, target, "keep\n")
 	setTime := func(path string, at time.Time) {
@@ -239,7 +242,8 @@ func TestStartRemovesStaleProbes(t *testing.T) {
 	}
 	setTime(target, old)
 	for name, at := range map[string]time.Time{
-		probePrefix + "1234": old, probePrefix + "5678": old.Add(-24 * time.Hour), probePrefix + "young": young,
+		probePrefix + "60s": ago(60 * time.Second), probePrefix + "61s": ago(61 * time.Second),
+		probePrefix + "day": ago(24 * time.Hour), probePrefix + "59s": ago(59 * time.Second),
 		"write-check-1234": old,
 	} {
 		writeFile(t, filepath.Join(dir, name), "")
@@ -249,7 +253,7 @@ func TestStartRemovesStaleProbes(t *testing.T) {
 	// someone else, whatever its age.
 	notes := filepath.Join(dir, probePrefix+"notas.txt")
 	writeFile(t, notes, "user notes\n")
-	setTime(notes, old.Add(-24*time.Hour))
+	setTime(notes, old)
 	writeFile(t, filepath.Join(dir, probePrefix+"x"), "x")
 	setTime(filepath.Join(dir, probePrefix+"x"), old)
 	mkdir(t, filepath.Join(dir, probePrefix+"folder"))
@@ -257,12 +261,27 @@ func TestStartRemovesStaleProbes(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(dir, probePrefix+"link")); err != nil {
 		t.Fatal(err)
 	}
+	// An empty FIFO and an empty socket: old and of size 0, but not regular files.
+	fifo := filepath.Join(dir, probePrefix+"fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setTime(fifo, old)
+	sock, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(dir, probePrefix+"sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sock.Close() }()
+	setTime(filepath.Join(dir, probePrefix+"sock"), old)
 	l := mustNew(t, Options{Service: []Destination{DestFile}, File: FileOptions{Dir: dir}, Now: clock.Now})
 	names, _ := dirFiles(t, dir)
-	want := probePrefix + "folder," + probePrefix + "link," + probePrefix + "notas.txt," + probePrefix + "x," +
-		probePrefix + "young,service.log,write-check-1234"
-	if strings.Join(names, ",") != want {
-		t.Errorf("files = %v\nwant    %s", names, want)
+	want := []string{"59s", "fifo", "folder", "link", "notas.txt", "sock", "x"}
+	for i, w := range want {
+		want[i] = probePrefix + w
+	}
+	want = append(want, "service.log", "write-check-1234")
+	if strings.Join(names, ",") != strings.Join(want, ",") {
+		t.Errorf("files = %v\nwant    %v", names, want)
 	}
 	if data, err := os.ReadFile(target); err != nil || string(data) != "keep\n" { // #nosec G304 -- test file
 		t.Errorf("target = %q, %v", data, err)

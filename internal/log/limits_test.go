@@ -270,8 +270,10 @@ func TestAppendJSONStringMax(t *testing.T) {
 	}
 }
 
-// TestMemoryBoundedWithStuckDestination logs large records, each built on the spot as
-// debug mode does, with a stuck destination, and checks the heap kept by the logger.
+// TestMemoryBoundedWithStuckDestination logs large records with a stuck destination, and
+// checks the heap kept by the logger. The records share their large texts, as a caller
+// that logs parts of one buffer would: the logger copies what it keeps of them, at most
+// textBudget bytes of text per record.
 //
 // The memory limits of the general queues are smaller than in production, so that
 // filling them takes less time under the race detector: the bound is the sum of the
@@ -279,12 +281,12 @@ func TestAppendJSONStringMax(t *testing.T) {
 // 64 + 4 + 8 + 4 = 80 MiB; the capacity tests check that each limit takes its queue.
 func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	// The bound is what the logger may hold with its one destination stuck: the memory
-	// limits of the queues in use (16 + 4 + 2 + 4 = 26 MiB), the channel arrays (one
+	// limits of the queues in use (4 + 4 + 2 + 4 = 14 MiB), the channel arrays (one
 	// pointer per slot), the buffer of the standard output and the scratch of the two
 	// encoders, plus a margin for the heap that the test and the runtime use meanwhile
 	// (measured under 1 MiB; see the test log).
 	const (
-		generalMemory = 16 << 20
+		generalMemory = 4 << 20
 		outputMemory  = 2 << 20
 		queues        = generalMemory + SecurityQueueMemory + outputMemory + OutputSecurityMemory
 		// The channel arrays, the buffer of the standard output, and the line and key
@@ -309,12 +311,16 @@ func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 		runtime.ReadMemStats(&m)
 		return m.HeapAlloc
 	}
+	body := strings.Repeat("b", 1<<20)
+	decoded := strings.Repeat("d", 64<<10)
+	huge := strings.Repeat("h", 64<<20)
 	base := heap()
-	// The general dispatcher is held: the entry queue keeps the records, with their
-	// strings, up to its memory limit.
-	const large = generalMemory>>20 + 16 // more records of 1 MiB than the queue takes
+	// The general dispatcher is held: the entry queue keeps the records, with the copies of
+	// their texts, up to its memory limit. A record keeps textBudget bytes of its body of
+	// 1 MiB.
+	const large = generalMemory/textBudget + 16 // more records than the queue takes
 	for range large {
-		l.Log(TypeDebug, LevelDebug, "api request", String("body", strings.Repeat("b", 1<<20)))
+		l.Log(TypeDebug, LevelDebug, "api request", String("body", body))
 	}
 	held := heap()
 	chargedHeld := l.general.bytes.Load()
@@ -335,12 +341,16 @@ func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	// in the entry queue, now empty.
 	const medium = outputMemory/(64<<10) + 16
 	for range medium {
-		l.Log(TypeDebug, LevelDebug, "dns message", String("decoded", strings.Repeat("d", 64<<10)))
+		l.Log(TypeDebug, LevelDebug, "dns message", String("decoded", decoded))
 	}
 	handled(large + medium)
-	l.Info("huge", String("data", strings.Repeat("h", 64<<20)))
+	l.Info("huge", String("data", huge))
 	handled(large + medium + 1)
 	grown := heap()
+	// The shared texts were in the heap at base, and stay in it until here.
+	runtime.KeepAlive(body)
+	runtime.KeepAlive(decoded)
+	runtime.KeepAlive(huge)
 	s := l.Stats()
 	t.Logf("bound %d bytes; heap grew %d bytes with the entry queue held (%d charged), %d bytes with the output queue full; general dropped %d, destination %+v",
 		limit, int64(held)-int64(base), chargedHeld, int64(grown)-int64(base), s.General.Dropped, s.Destinations[0]) //nolint:gosec // heap sizes fit in int64
@@ -358,31 +368,44 @@ func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	}
 }
 
-// queryFields are the fields of a typical query record (specs/014): origin, port,
-// transport, zone, name, type, response code, size, duration and view.
-func queryFields(i int) []Field {
+// The typical record (D-0053, "Registro típico"): a query or a login with the fields of
+// specs/014, the client address in full IPv6, a zone of 30 characters and a queried name of
+// up to typicalName characters. The client is a text, not an IP field, so that the record
+// also counts the address among its texts, as a caller that logs it as text would.
+const (
+	typicalClient = "2001:0db8:85a3:1234:5678:8a2e:0370:7334"
+	typicalZone   = "zone-of-thirty-characters.com."
+	typicalName   = 100
+)
+
+// queryName returns a queried name of n characters, at least len(typicalZone)+2, that ends
+// in typicalZone.
+func queryName(n int) string {
+	return strings.Repeat("w", n-len(typicalZone)-1) + "." + typicalZone
+}
+
+// queryRecord returns the fields of a query record (specs/014): origin, port, transport,
+// zone, name, type, response code, size, duration and view, with a name of name
+// characters.
+func queryRecord(name, i int) []Field {
 	return []Field{
-		String("client", "2001:db8:4f00:1a2b::53"), Int("port", 40000+i%20000), String("transport", "udp"),
-		String("zone", "example.com."), String("name", "www.example.com."), String("qtype", "AAAA"),
-		String("rcode", "NOERROR"), Int("size", 128), Duration("duration_ms", 150*time.Microsecond),
+		String("client", typicalClient), Int("port", 40000+i%20000), String("transport", "udp"),
+		String("zone", typicalZone), String("name", queryName(name)), String("qtype", "AAAA"),
+		String("rcode", "NOERROR"), Int("size", 1232), Duration("duration_ms", 150*time.Microsecond),
 		String("view", "default"),
 	}
 }
 
-// loginFields are the fields of a typical security record: a failed login.
+// queryFields are the fields of the typical query record.
+func queryFields(i int) []Field { return queryRecord(typicalName, i) }
+
+// loginFields are the fields of the typical security record, a failed login: the account,
+// the client address and port, the method, the reason and the path.
 func loginFields(i int) []Field {
 	return []Field{
-		String("user", "alice@example.net"), String("client", "2001:db8:4f00:1a2b::77"), Int("port", 50000+i%10000),
+		String("user", "alice@example.net"), String("client", typicalClient), Int("port", 50000+i%10000),
 		String("method", "password"), String("reason", "wrong password"), String("path", "/api/v1/login"),
 	}
-}
-
-// securityFields are the fields of a security record with as many fields as the
-// typical record (D-0053): a failed login, with the zone, the role, the client program
-// and the attempts.
-func securityFields(i int) []Field {
-	return append(loginFields(i), String("zone", "example.com."), String("role", "editor"),
-		Int("attempts", 1+i%5), String("agent", "udns-cli/0.1.0"))
 }
 
 // padTo returns fields whose record counts at most size bytes in an entry queue, as
@@ -427,16 +450,6 @@ func padLine(t *testing.T, typ Type, msg string, fields []Field, size int) []Fie
 	return f
 }
 
-// typicalRecord returns the fields of the typical record of the rule (D-0053): a line
-// of typicalLineSize bytes, with typicalFields fields, from fields.
-func typicalRecord(t *testing.T, typ Type, msg string, fields []Field) []Field {
-	t.Helper()
-	if len(fields) != typicalFields {
-		t.Fatalf("%d fields, want %d", len(fields), typicalFields)
-	}
-	return padLine(t, typ, msg, fields, typicalLineSize)
-}
-
 // encodedSize is the length of the JSON line of a record, with server "ns1".
 func encodedSize(typ Type, msg string, fields []Field) int {
 	return len(newRecord(typ, LevelInfo, time.Unix(0, 0), msg, fields...).buf)
@@ -470,33 +483,32 @@ func giveUp(t *testing.T, l *Logger) {
 	}
 }
 
-// capacityQueue is a queue checked by the capacity tests, with the record of the rule
-// (D-0053) and the record that counts 1 KiB.
+// capacityQueue is a queue checked by the capacity tests, with the typical record of the
+// rule (D-0053) and the record that counts 1 KiB.
 type capacityQueue struct {
 	name     string
 	typ      Type
 	msg      string
-	fields   func(i int) []Field // a record as logged; padded to 1 KiB as counted
-	typical  func(i int) []Field // typicalFields fields; padded to typicalLineSize
+	fields   func(i int) []Field // the typical record; padded to 1 KiB as counted
 	capacity int
 }
 
 // TestEntryQueuesHoldTheirCapacity fills each entry queue, with its dispatcher held,
 // with as many records as its capacity, at the capacities and memory limits of
-// production: with the typical record of the rule, a line of typicalLineSize bytes with
-// typicalFields fields, and with records that count as close to 1 KiB as the size
+// production: with the typical record of the rule, a query with a name of typicalName
+// characters or a login, and with records that count as close to 1 KiB as the size
 // classes allow. None is dropped for memory; only the record past the capacity is
 // (D-0053).
 func TestEntryQueuesHoldTheirCapacity(t *testing.T) {
 	for _, q := range []capacityQueue{
-		{"general", TypeQuery, "query", queryFields, queryFields, DefaultGeneralCapacity},
-		{"security", TypeSecurity, "login failed", loginFields, securityFields, DefaultSecurityCapacity},
+		{"general", TypeQuery, "query", queryFields, DefaultGeneralCapacity},
+		{"security", TypeSecurity, "login failed", loginFields, DefaultSecurityCapacity},
 	} {
 		for _, rec := range []struct {
 			name   string
 			fields []Field
 		}{
-			{"typical record", typicalRecord(t, q.typ, q.msg, q.typical(0))},
+			{"typical record", q.fields(0)},
 			{"1 KiB as counted", padTo(t, q.msg, q.fields(0), 1024)},
 		} {
 			t.Run(q.name+"/"+rec.name, func(t *testing.T) {
@@ -544,14 +556,14 @@ func TestEntryQueuesHoldTheirCapacity(t *testing.T) {
 // 1 KiB. None is dropped for memory; only the record past the capacity is (D-0053).
 func TestOutputQueuesHoldTheirCapacity(t *testing.T) {
 	for _, q := range []capacityQueue{
-		{"general", TypeQuery, "query", queryFields, queryFields, DefaultOutputCapacity},
-		{"security", TypeSecurity, "login failed", loginFields, securityFields, DefaultSecurityCapacity},
+		{"general", TypeQuery, "query", queryFields, DefaultOutputCapacity},
+		{"security", TypeSecurity, "login failed", loginFields, DefaultSecurityCapacity},
 	} {
 		for _, rec := range []struct {
 			name   string
 			fields []Field
 		}{
-			{"typical record", typicalRecord(t, q.typ, q.msg, q.typical(0))},
+			{"typical record", q.fields(0)},
 			{"1 KiB as counted", outputFields(t, q.typ, q.msg, q.fields(0))},
 		} {
 			t.Run(q.name+"/"+rec.name, func(t *testing.T) {

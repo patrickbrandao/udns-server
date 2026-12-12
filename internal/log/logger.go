@@ -8,9 +8,11 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Queue capacities and limits (specs/014).
@@ -42,14 +44,13 @@ const (
 //
 // A record is charged the memory it really holds, as the allocator hands it out
 // (memory.go), which is more than its line. Each limit is the capacity of its queue
-// times 1 KiB, which holds the whole capacity of typical records: a line of up to
-// typicalLineSize bytes with up to typicalFields fields. With larger records the memory
-// fills before the capacity, and the records past it are discarded and counted (D-0053,
-// "Tetos de memória por registro típico").
+// times 1 KiB, which holds the whole capacity of typical records: a query or a login with
+// the fields of specs/014, with a name of up to 100 characters (D-0053, "Registro
+// típico"). With larger records the memory fills before the capacity, and the records
+// past it are discarded and counted.
 const (
 	// GeneralQueueMemory limits the general queue. A record is charged its structure,
-	// its slice of fields, the blocks of its message and string values, and the length
-	// of its keys (eventSize).
+	// its slice of fields and the block that holds its texts (eventSize).
 	GeneralQueueMemory = DefaultGeneralCapacity << 10
 	// SecurityQueueMemory limits the security queue, charged as the general queue.
 	SecurityQueueMemory = DefaultSecurityCapacity << 10
@@ -58,14 +59,6 @@ const (
 	OutputQueueMemory = DefaultOutputCapacity << 10
 	// OutputSecurityMemory limits the security part of each output queue.
 	OutputSecurityMemory = DefaultSecurityCapacity << 10
-)
-
-// The typical record (D-0053): every queue holds its whole capacity of records whose
-// line is at most typicalLineSize bytes, with at most typicalFields fields of their own.
-// Tests check it at the capacities and limits of production.
-const (
-	typicalLineSize = 450
-	typicalFields   = 10
 )
 
 // defaultMaintainInterval is how often the file destination checks file age.
@@ -246,16 +239,84 @@ func (q *queue) charge(size int64) (int64, bool) {
 	return size, true
 }
 
-// eventSize is the memory charged for a record in an entry queue, whose fields are held
-// in fields, as the allocator hands it out (memory.go): the event, the block of its
-// slice of fields, by its capacity, not only its length (see fitFields), the blocks of
-// its message and string values, and the length of its keys.
-func eventSize(msg string, fields []Field) int64 {
-	n := eventMemory + allocSize(cap(fields)*fieldSize, true) + stringSize(len(msg))
+// textBudget is the most bytes of text a record keeps: its line is at most MaxRecordSize
+// long, and the encoder writes at least one byte for each byte of text it reads, so the
+// text past the budget is never written. The margin covers what the encoder may read past
+// the limit before it cuts a string (cutMargin) and a character cut at the end of the
+// budget (utf8.UTFMax): the line written from the texts kept is the line of the whole
+// texts.
+const textBudget = MaxRecordSize + 2*cutMargin + utf8.UTFMax
+
+// textSize returns the bytes of text a record keeps of msg and fields: the message, then
+// the key and the text of each field, in the order the encoder writes them, each cut to
+// what is left of textBudget.
+func textSize(msg string, fields []Field) int {
+	left := textBudget
+	n := takeText(&left, len(msg))
 	for i := range fields {
-		n += keySize(len(fields[i].Key)) + stringSize(len(fields[i].str))
+		n += takeText(&left, len(fields[i].Key))
+		n += takeText(&left, len(fields[i].str))
 	}
 	return n
+}
+
+// takeText takes n bytes, at most, of what is left of the budget, and returns them.
+func takeText(left *int, n int) int {
+	n = min(n, *left)
+	*left -= n
+	return n
+}
+
+// eventSize is the memory charged for a record in an entry queue, whose fields are held
+// in fields, as the allocator hands it out (memory.go): the event, the block of its
+// slice of fields, by its capacity, not only its length (see fitFields), and the block
+// that holds its texts (setTexts).
+func eventSize(msg string, fields []Field) int64 {
+	return eventCharge(fields, textSize(msg, fields))
+}
+
+// eventCharge is eventSize for a record whose texts take text bytes (textSize).
+func eventCharge(fields []Field, text int) int64 {
+	return eventMemory + allocSize(cap(fields)*fieldSize, true) + stringSize(text)
+}
+
+// setTexts copies msg and the keys and texts of the fields of e, already in e.fields,
+// into one block of n bytes that belongs to e, n being textSize(msg, e.fields), and points
+// e to the copies: the record holds no memory of the caller, such as the packet that a
+// name is part of (D-0053, "Textos dos registros de log"). Texts past textBudget are cut,
+// as textSize counts them. The block is built by a strings.Builder, so that it is
+// allocated once and the strings are made without copying it again.
+func (e *event) setTexts(msg string, n int) {
+	if n == 0 {
+		// Every text is empty, or there is none.
+		e.msg = ""
+		return
+	}
+	var b strings.Builder
+	b.Grow(n)
+	left := textBudget
+	put := func(s string) {
+		b.WriteString(s[:takeText(&left, len(s))])
+	}
+	put(msg)
+	for i := range e.fields {
+		put(e.fields[i].Key)
+		put(e.fields[i].str)
+	}
+	text := b.String()
+	left = textBudget
+	at := 0
+	cut := func(s string) string {
+		end := at + takeText(&left, len(s))
+		s, at = text[at:end], end
+		return s
+	}
+	e.msg = cut(msg)
+	for i := range e.fields {
+		f := &e.fields[i]
+		f.Key = cut(f.Key)
+		f.str = cut(f.str)
+	}
 }
 
 // fitFields copies fields into dst, the slice of a pooled event, and returns it. dst is
@@ -537,13 +598,21 @@ func (l *Logger) Log(t Type, level Level, msg string, fields ...Field) {
 	if truncated {
 		fields = fields[:MaxFields]
 	}
+	// A full queue drops the record before anything is copied. The check is a hint: a
+	// record that finds the queue full only at the send below is dropped then, and its
+	// copies are left to the collector.
+	if len(q.ch) == cap(q.ch) {
+		q.dropped.Add(1)
+		return
+	}
 	e, _ := l.events.Get().(*event)
-	e.msg = msg
 	e.fields = fitFields(e.fields, fields)
+	text := textSize(msg, e.fields)
 	// The charge comes before the second check for Shutdown: the dispatcher drains the
 	// queue until nothing is charged, so a record accepted here is never left behind.
-	// After Shutdown, the first check keeps new calls from charging the queue.
-	size, ok := q.charge(eventSize(msg, e.fields))
+	// After Shutdown, the first check keeps new calls from charging the queue. A record
+	// that does not fit is dropped before its texts are copied.
+	size, ok := q.charge(eventCharge(e.fields, text))
 	if !ok {
 		q.dropped.Add(1)
 		l.putEvent(e)
@@ -555,6 +624,7 @@ func (l *Logger) Log(t Type, level Level, msg string, fields ...Field) {
 		l.putEvent(e)
 		return
 	}
+	e.setTexts(msg, text)
 	e.time = l.now()
 	e.level = level
 	e.typ = t

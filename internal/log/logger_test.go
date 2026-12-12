@@ -165,22 +165,31 @@ func TestNewErrors(t *testing.T) {
 	}
 }
 
+// TestShutdownFlushesEverything checks that every record accepted is written on shutdown.
+// The general dispatcher is held until Shutdown, so that every record is still in the entry
+// queue when Shutdown starts, however the goroutines are scheduled, even on one processor;
+// and the records fit in every queue they go through (2n in the general part of the file
+// destination, whose capacity is DefaultOutputCapacity), so that none is dropped.
 func TestShutdownFlushesEverything(t *testing.T) {
 	out := newCollector()
 	dir := t.TempDir()
 	l, err := New(Options{
-		Service: []Destination{DestStdout, DestFile},
-		Query:   []Destination{DestFile},
-		File:    FileOptions{Dir: dir},
-		Stdout:  out,
+		Service:     []Destination{DestStdout, DestFile},
+		Query:       []Destination{DestFile},
+		File:        FileOptions{Dir: dir},
+		Stdout:      out,
+		holdGeneral: make(chan struct{}),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	const n = 5000
+	const n = DefaultOutputCapacity / 2
 	for i := range n {
 		l.Info("service", Int("i", i))
 		l.Log(TypeQuery, LevelInfo, "query", Int("i", i))
+	}
+	if s := l.Stats().General; s.Dropped != 0 || s.Len != 2*n {
+		t.Fatalf("entry queue %+v, want %d records and none dropped", s, 2*n)
 	}
 	shutdown(t, l, waitTimeout)
 
