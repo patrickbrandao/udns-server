@@ -432,7 +432,9 @@ func TestMessageHelpers(t *testing.T) {
 // an escaped line break and the line breaks that YAML reads besides LF. The marker sits
 // in the swallowed lines. Before task 027 a path or a prefix took it as its value, and
 // the keys below vanished. Now the result is always an error, without the marker, and
-// no key vanishes without one (task 027).
+// no key vanishes without one (task 027). So with a value, valid or holding the
+// marker, written on the line below its key, or an item below its "-": before task
+// 030, data_dir took "password:" and the marker as its value.
 func TestValidSwallowsAlwaysFail(t *testing.T) {
 	const m = leakBody
 	start := map[string]string{}
@@ -479,6 +481,19 @@ func TestValidSwallowsAlwaysFail(t *testing.T) {
 			for _, body := range bodies {
 				text := head + ind + name + ": " + body
 				cases = append(cases, markerCase{name: strconv.Quote(text), yaml: text})
+			}
+			// The value, or the item of a list, written on the line below its key or its
+			// "-", with and without a blank or a comment after them (task 030).
+			for _, after := range []string{":", ": ", ":\t", ": # c", ":  #"} {
+				for _, val := range []string{v, m, "password:" + m, "\"" + m + "\"", "'" + m + "'", "!!str " + m} {
+					text := head + ind + name + after + "\n" + deeper + val + "\n"
+					cases = append(cases, markerCase{name: strconv.Quote(text), yaml: text})
+					if f.list && key == f.key {
+						dash := strings.Replace(after, ":", "-", 1)
+						text = head + ind + name + ":\n" + deeper + dash + "\n" + deeper + "  " + val + "\n"
+						cases = append(cases, markerCase{name: strconv.Quote(text), yaml: text})
+					}
+				}
 			}
 		}
 	}

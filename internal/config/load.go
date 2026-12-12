@@ -169,15 +169,23 @@ func (l *loader) warn(format string, a ...any) {
 // Load reads and validates the configuration. On failure it returns an *Error with
 // every problem found.
 func Load(o Options) (*Config, error) {
-	o = o.withDefaults()
-	l := &loader{
-		opts: o,
+	return newLoader(o).load()
+}
+
+// newLoader returns the state of one Load call. Tests use it to look at the work done
+// by load.
+func newLoader(o Options) *loader {
+	return &loader{
+		opts: o.withDefaults(),
 		cfg:  &Config{sources: map[string]string{}},
 		file: map[string]value{},
 		env:  map[string]value{},
 	}
+}
 
-	path, explicit := ResolvePath(o)
+// load does the work of Load.
+func (l *loader) load() (*Config, error) {
+	path, explicit := ResolvePath(l.opts)
 	l.path = path
 	l.readFile(path, explicit)
 	l.readEnv()
@@ -218,9 +226,10 @@ func (l *loader) readFile(path string, explicit bool) {
 	}
 	l.cfg.Path = path
 	// The YAML reader also reads UTF-16, which the checks of the text of the file below
-	// do not.
-	if bytes.HasPrefix(data, []byte{0xfe, 0xff}) || bytes.HasPrefix(data, []byte{0xff, 0xfe}) {
-		l.problem(path, "", "the configuration file is UTF-16 text; save it as UTF-8")
+	// do not. Its byte order marks start those of UTF-32 too, read as UTF-16 by YAML
+	// (little-endian) or refused as a control character (big-endian).
+	if wideText(data) {
+		l.problem(path, "", "%s", errWideText)
 		return
 	}
 	l.src = newFileText(data)
@@ -247,6 +256,20 @@ func (l *loader) readFile(path string, explicit bool) {
 		l.warn("%s holds secrets and other users can access it (mode %04o); restrict it with chmod 600",
 			path, info.Mode().Perm())
 	}
+}
+
+// errWideText refuses a configuration file in UTF-16 or UTF-32.
+const errWideText = "the configuration file is UTF-16 or UTF-32 text; save it as UTF-8"
+
+// wideText reports whether data starts with the byte order mark of UTF-16 or of
+// UTF-32, little-endian or big-endian.
+func wideText(data []byte) bool {
+	for _, bom := range [][]byte{{0xfe, 0xff}, {0xff, 0xfe}, {0x00, 0x00, 0xfe, 0xff}} {
+		if bytes.HasPrefix(data, bom) {
+			return true
+		}
+	}
+	return false
 }
 
 // keyIndex maps every key accepted in the file, the _file forms of secrets
@@ -333,19 +356,37 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 	}
 }
 
-// oneLine refuses a scalar of the file that takes more than one line (see fileText).
-// The problem gives the position where the value starts.
-func (l *loader) oneLine(path, key string, n *yaml.Node) bool {
-	if !l.src.spans(n) {
+// oneLine refuses a scalar n of the file that takes more than one line, or that does
+// not start on the line of parent: its key, or the "-" of its item when parent is a
+// block sequence (see fileText). The problem gives the position where the value
+// starts.
+func (l *loader) oneLine(path, key string, parent, n *yaml.Node) bool {
+	switch {
+	case l.src.spans(n):
+		l.problem(position(path, n), key, "%s", errSpansLines)
+	case !l.src.startsBeside(parent, n):
+		msg := errBelowKey
+		if parent.Kind == yaml.SequenceNode {
+			msg = errBelowDash
+		}
+		l.problem(position(path, n), key, "%s", msg)
+	default:
 		return true
 	}
-	l.problem(position(path, n), key, "%s", errSpansLines)
 	return false
 }
 
 // errSpansLines refuses a value that takes more than one line of the file.
 const errSpansLines = "the value spans more than one line of the file, which no key accepts: check for a quote " +
 	"left open or a wrong indentation, and write the value on one line, without | or >"
+
+// errBelowKey refuses a value that starts on a line below its key.
+const errBelowKey = "the value starts on a line below its key, which no key accepts: write the value on the " +
+	"same line as the key, after the colon, and check the indentation of the lines below the key"
+
+// errBelowDash refuses an item of a YAML sequence that starts on a line below its "-".
+const errBelowDash = "the list item starts on a line below its \"-\", which no key accepts: write the item on " +
+	"the same line as its \"-\""
 
 // errUnsafeText refuses a value of a key that is not secret with a character that
 // could forge a line of the output or drive the terminal.
@@ -392,14 +433,14 @@ func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node) {
 				l.problem(position(path, item), key, "list items must be single values")
 				return
 			}
-			if !l.oneLine(path, key, item) || !l.checkTag(path, key, item, "!!str") {
+			if !l.oneLine(path, key, v, item) || !l.checkTag(path, key, item, "!!str") {
 				return
 			}
 			val.items = append(val.items, item.Value)
 			val.itemWhere = append(val.itemWhere, position(path, item))
 		}
 	case v.Kind == yaml.ScalarNode:
-		if !l.oneLine(path, key, v) {
+		if !l.oneLine(path, key, k, v) {
 			return
 		}
 		allowed := []string{"!!str", "!!null"}

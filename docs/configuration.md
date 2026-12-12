@@ -89,6 +89,10 @@ Refused:
   or a block scalar (`|` or `>`), even of a single line; no key needs such a value, and that is how the value of one
   key swallows the lines below it, a secret among them. Lists may still be written as YAML sequences, one item per
   line, and CR LF line ends are accepted;
+- a value that starts on a line below its key, as in `data_dir:` with the path on the next line, even after a
+  comment, and an item of a YAML sequence that starts on a line below its `-`: write the value on the same line as
+  its key, and the item on the same line as its `-`. Sections, YAML sequences and flow sequences (`[a, b]`) still
+  start on the line below their key, and the items of a flow sequence may take a line each;
 - in the value of a key that is not secret, from the file or from a variable: a control character (tab included),
   a line break, a line or paragraph separator (U+2028, U+2029), a mark that changes the direction of the text, or
   bytes that are not UTF-8 text; secrets are not checked for those, and are never shown;
@@ -96,7 +100,7 @@ Refused:
 - an explicit YAML tag that does not match the key, such as `!!binary`, or `!!int` on a name; `!!str` and `!!null`
   are accepted everywhere, `!!int` on numbers and `!!bool` on booleans; `!!null` with a value, as in `!!null text`,
   is refused, because YAML would discard the value;
-- a configuration file that is not a regular file, or that is UTF-16 text instead of UTF-8;
+- a configuration file that is not a regular file, or that is UTF-16 or UTF-32 text instead of UTF-8;
 - an invalid value, even in the file when a variable overrides it;
 - combinations that make no sense, listed below.
 
@@ -126,7 +130,8 @@ its own reads as a key. A message gives instead:
 - why the value was refused and, when it helps, the values accepted, as in
   `unknown log level; use debug, info, warn or error`; for a value of more than one line, the position where it
   starts and `the value spans more than one line of the file`, with a note to check for a quote left open or a
-  wrong indentation.
+  wrong indentation; for a value below its key, the position where it starts and `the value starts on a line below
+  its key`, or `the list item starts on a line below its "-"`, with what to write instead.
 
 Names of known keys, names of variables, and the path of the configuration file itself (`--config` or
 `UDNS_CONFIG`) are shown. The name of an unknown `UDNS_*` variable is shown only when it has only uppercase letters,

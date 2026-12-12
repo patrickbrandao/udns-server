@@ -220,7 +220,6 @@ func TestOneLineValuesAccepted(t *testing.T) {
 		"log:\n  level: !!str debug\n",
 		"log:\n  level: \"de\\x62ug\"\n",
 		"log:\n  level: 'debug'\n  file:\n    dir: 'it''s'\n",
-		"log:\n  level:\n    debug\n",
 		"log:\n  level: debug # a comment\n",
 		"dns:\n  rate_limit_exempt:\n    - 192.0.2.0/24\n    - \"10.0.0.1\"\n    - '10.0.0.2'\n",
 		"dns:\n  rate_limit_exempt: [192.0.2.0/24,\n    10.0.0.1,\n    10.0.0.2]\n",
@@ -317,5 +316,86 @@ func TestUnknownVariableNames(t *testing.T) {
 	}
 	if n := len(problems(t, err)); n != 2 {
 		t.Errorf("problems = %d, want 2: %v", n, err)
+	}
+}
+
+// The value of a key starts on the line of the key, and an item of a YAML sequence on
+// the line of its "-" (D-0053, task 030). The inputs of the review of task 027 were
+// valid configurations: data_dir took the text of the line below, a secret among it.
+// Mappings and sequences still start on the line below their key.
+func TestValuesBelowTheirKeyRefused(t *testing.T) {
+	const m = leakBody
+	const below = "the value starts on a line below its key, which no key accepts: write the value on the same line as the key"
+	const belowDash = "the list item starts on a line below its \"-\", which no key accepts: write the item on the same line as its \"-\""
+	for _, tt := range []struct{ yaml, where, key, msg string }{
+		{"data_dir:\n  password:" + m + "\n", "config.yaml:2:3", "data_dir", below},
+		{"data_dir:\n  password: " + m + "\n", "config.yaml:1:1", "data_dir", "expected a single value"},
+		{"data_dir: # c\n  /srv/x\n", "config.yaml:2:3", "data_dir", below},
+		{"data_dir:  \n  /srv/" + m + "\n", "config.yaml:2:3", "data_dir", below},
+		{"data_dir:\n\n  \"/srv/" + m + "\"\n", "config.yaml:3:3", "data_dir", below},
+		{"data_dir:\n  !!str /srv/x\n", "config.yaml:2:3", "data_dir", below},
+		{"log:\n  level:\n    debug\n", "config.yaml:3:5", "log.level", below},
+		{"admin:\n  password:\n    " + m + "\n", "config.yaml:3:5", "admin.password", below},
+		{"? data_dir\n: /srv/x\n", "config.yaml:2:3", "data_dir", below},
+		{"dns: {listen:\n  \":53\"}\n", "config.yaml:2:3", "dns.listen", below},
+		{"sync:\n  group_secret: " + testSecret + "\n  peers:\n    - ns1.example.net:2054\n    -\n      ns2.example.net:2054\n",
+			"config.yaml:6:7", "sync.peers", belowDash},
+		{"sync:\n  group_secret: " + testSecret + "\n  peers:\n    -  # c\n      " + m + "\n",
+			"config.yaml:5:7", "sync.peers", belowDash},
+	} {
+		c, err := load(t, tt.yaml, nil)
+		for _, leak := range markerLeaks(c, err) {
+			t.Errorf("%q: %s", tt.yaml, leak)
+		}
+		if err == nil {
+			t.Errorf("%q: accepted, data_dir = %q", tt.yaml, c.DataDir)
+			continue
+		}
+		problemAt(t, err, tt.where, tt.key, tt.msg)
+		if strings.Contains(err.Error(), "/srv/x") {
+			t.Errorf("%q: the error shows the value: %v", tt.yaml, err)
+		}
+	}
+
+	for _, text := range []string{
+		"dns:\n  listen: \":53\"\n",
+		"dns:\n\n  # comment\n  listen: \":53\"\n",
+		"dns:\n  rate_limit_exempt:\n  - 192.0.2.0/24\n  -   10.0.0.0/8 # comment\n",
+		"dns:\n  rate_limit_exempt:\n    [192.0.2.0/24,\n     10.0.0.0/8]\n",
+		"dns:\n  rate_limit_exempt: [\n    192.0.2.0/24,\n    10.0.0.0/8,\n  ]\n",
+		"dns:\n  rate_limit_exempt:\n    - !!str 192.0.2.0/24\n",
+		"dns: {listen: \":53\",\n  rate_limit: 5}\n",
+		"dns:\n  rate_limit_exempt:\n",
+	} {
+		if _, err := load(t, text, nil); err != nil {
+			t.Errorf("%q: %v", text, err)
+		}
+	}
+	for _, text := range []string{"dns:\n  rate_limit_exempt:\n    -\n", "data_dir:\nlog:\n  level: !!str\n"} {
+		// Empty values are refused by some keys, but not for where they start.
+		if _, err := load(t, text, nil); err != nil && (strings.Contains(err.Error(), "starts on a line below") ||
+			strings.Contains(err.Error(), "spans more than one line")) {
+			t.Errorf("%q: %v", text, err)
+		}
+	}
+}
+
+// The configurations of deploy/ stay valid, with no warning but the one about
+// backups, which need a key given by the operator.
+func TestDeployConfigsValid(t *testing.T) {
+	for path, profile := range map[string]Profile{
+		filepath.Join("..", "..", "deploy", "examples", "config.yaml"): ProfileHost,
+		filepath.Join("..", "..", "deploy", "dev", "config.yaml"):      ProfileContainer,
+	} {
+		o := env{}.options(path)
+		o.Profile = profile
+		c, err := Load(o)
+		if err != nil {
+			t.Errorf("%s: %v", path, err)
+			continue
+		}
+		if w := c.Warnings(); len(w) != 1 || !strings.HasPrefix(w[0], "backup.key is not set") {
+			t.Errorf("%s: warnings %q", path, c.Warnings())
+		}
 	}
 }

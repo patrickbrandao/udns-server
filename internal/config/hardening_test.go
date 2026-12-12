@@ -9,10 +9,10 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 // credentialMarks are parts of the fake credentials below; none may appear in a
@@ -111,35 +111,41 @@ func TestClipCutsLongTexts(t *testing.T) {
 	}
 }
 
-// loadWithin runs Load and fails the test if it does not return within a second.
-func loadWithin(t *testing.T, o Options) error {
+// loadWithoutOpening runs Load and fails the test if Load opens a file that is not a
+// regular file: the type is checked before the open, so that a named pipe or a device
+// never blocks the open or the read. The open of such a file is refused here instead
+// of done, so that the test cannot block either; nothing is timed (task 030).
+func loadWithoutOpening(t *testing.T, o Options) error {
 	t.Helper()
-	done := make(chan error, 1)
-	go func() {
-		_, err := Load(o)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(time.Second):
-		t.Fatal("Load blocked for more than a second")
-		return nil
+	orig := openFile
+	defer func() { openFile = orig }()
+	opened := 0
+	openFile = func(name string) (*os.File, error) {
+		if info, err := os.Stat(name); err == nil && !info.Mode().IsRegular() {
+			opened++
+			return nil, fs.ErrPermission
+		}
+		return orig(name)
 	}
+	_, err := Load(o)
+	if opened > 0 {
+		t.Errorf("Load opened %d files that are not regular files", opened)
+	}
+	return err
 }
 
 func TestSpecialFilesAreRefused(t *testing.T) {
 	dir := t.TempDir()
-	err := loadWithin(t, env{"UDNS_BACKUP_KEY_FILE": dir}.options(writeFile(t, dir, "c.yaml", "", 0o600)))
+	err := loadWithoutOpening(t, env{"UDNS_BACKUP_KEY_FILE": dir}.options(writeFile(t, dir, "c.yaml", "", 0o600)))
 	wantProblem(t, err, "UDNS_BACKUP_KEY_FILE", "backup.key", "not a regular file: it is a directory")
 
-	err = loadWithin(t, env{}.options(dir))
+	err = loadWithoutOpening(t, env{}.options(dir))
 	wantProblem(t, err, dir, "", "the configuration file is not a regular file: it is a directory")
 
 	if _, err := os.Stat(os.DevNull); err == nil {
-		err = loadWithin(t, env{}.options(os.DevNull))
+		err = loadWithoutOpening(t, env{}.options(os.DevNull))
 		wantProblem(t, err, os.DevNull, "", "not a regular file: it is a device")
-		err = loadWithin(t, env{"UDNS_SYNC_GROUP_SECRET_FILE": os.DevNull}.options(writeFile(t, dir, "d.yaml", "", 0o600)))
+		err = loadWithoutOpening(t, env{"UDNS_SYNC_GROUP_SECRET_FILE": os.DevNull}.options(writeFile(t, dir, "d.yaml", "", 0o600)))
 		wantProblem(t, err, "UDNS_SYNC_GROUP_SECRET_FILE", "sync.group_secret", "it is a device")
 	}
 
@@ -210,6 +216,11 @@ func TestDottedKeysAreUnknown(t *testing.T) {
 	}
 }
 
+// A file with many problems gives at most maxProblems of them, and the error stays
+// short. Each problem of the file gives the path of the file, as "config check" shows
+// it, so the size is measured without the paths: the file is in a folder with a long
+// name, and the test does not depend on the temporary folder of the machine (task
+// 030).
 func TestProblemsAreLimited(t *testing.T) {
 	var b strings.Builder
 	for i := 0; b.Len() < maxConfigSize-100; i++ {
@@ -217,14 +228,28 @@ func TestProblemsAreLimited(t *testing.T) {
 	}
 	text := b.String()
 	n := strings.Count(text, "\n")
-	_, err := load(t, text, nil)
+	dir := filepath.Join(t.TempDir(), strings.Repeat("d", 200))
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := writeFile(t, dir, "config.yaml", text, 0o600)
+	_, err := Load(env{}.options(path))
 	cerr := problemsError(t, err)
 	if len(cerr.Problems) != maxProblems || cerr.Omitted != n-maxProblems {
 		t.Errorf("problems = %d, omitted = %d; want %d and %d", len(cerr.Problems), cerr.Omitted, maxProblems, n-maxProblems)
 	}
+	for _, p := range cerr.Problems {
+		if !strings.HasPrefix(p.Where, path+":") {
+			t.Fatalf("problem without the path of the file: %v", p)
+		}
+	}
 	msg := err.Error()
-	if len(msg) > 10000 || !strings.HasSuffix(msg, fmt.Sprintf("... and %d more problems, not shown", n-maxProblems)) {
-		t.Errorf("error has %d bytes and ends with %q", len(msg), msg[max(0, len(msg)-80):])
+	if strings.Count(msg, path+":") != maxProblems {
+		t.Errorf("the error gives the path %d times, want %d", strings.Count(msg, path+":"), maxProblems)
+	}
+	short := strings.ReplaceAll(msg, path, "")
+	if len(short) > 10000 || !strings.HasSuffix(msg, fmt.Sprintf("... and %d more problems, not shown", n-maxProblems)) {
+		t.Errorf("error has %d bytes without the paths and ends with %q", len(short), msg[max(0, len(msg)-80):])
 	}
 }
 
@@ -415,15 +440,14 @@ func TestSecretFileContent(t *testing.T) {
 }
 
 // A long list of peers is checked in linear time: the repeated addresses are found
-// with one lookup per item, counted by the index, not by comparing every pair. The
-// time limit is only a safety net, far above what a loaded machine takes (task 027).
+// with one lookup per item, counted by the index, not by comparing every pair (task
+// 027). TestLoadIsLinear runs such lists through Load.
 func TestLongPeerListIsLinear(t *testing.T) {
 	const n = 200000
 	items := make([]string, 0, n)
 	for i := range n {
 		items = append(items, "ns"+strconv.Itoa(i)+".example.net:2054")
 	}
-	start := time.Now()
 	out, index, err := checkRemotes(items)
 	if err != nil || len(out) != n {
 		t.Fatalf("checkRemotes: %v, %d peers", err, len(out))
@@ -438,9 +462,6 @@ func TestLongPeerListIsLinear(t *testing.T) {
 	_, index, err = checkRemotes([]string{items[0], items[0], items[1]})
 	if err == nil || err.Error() != "item 2: the address repeats item 1" || index.lookups != 2 {
 		t.Errorf("duplicate at the start: %v, %d lookups", err, index.lookups)
-	}
-	if d := time.Since(start); d > 2*time.Minute {
-		t.Errorf("%d peers took %v", n, d)
 	}
 
 	// The field uses the same check.
@@ -475,4 +496,78 @@ func TestEmptyListenVariableTurnsServiceOff(t *testing.T) {
 	if c.DNS.Listen != "" {
 		t.Errorf("UDNS_DNS_LISTEN=\"\" left the DNS service on %q", c.DNS.Listen)
 	}
+}
+
+// loadSteps runs Load on text, as the configuration file, and returns its error and
+// the steps of the scans of the text of the file.
+func loadSteps(t *testing.T, text string, e env) (steps int, err error) {
+	t.Helper()
+	path := writeFile(t, t.TempDir(), "config.yaml", text, 0o600)
+	l := newLoader(e.options(path))
+	_, err = l.load()
+	if l.src == nil {
+		t.Fatal("the file was not read")
+	}
+	return l.src.steps, err
+}
+
+// maxStepsPerByte bounds the work of the scans of the text of the file: each byte is
+// read once to split the lines, and at most a few times more as part of the value
+// that holds it. A scan that goes back to the start of a line, or on to its end, for
+// each value of the line, as before task 030, takes as many steps as the length of the
+// line for each value.
+const maxStepsPerByte = 4
+
+// The work of Load on the text of the file grows with the size of the file, not with
+// its square: in each form of a list (text with commas, a YAML sequence, a flow
+// sequence on one line and on several), with a line of characters that are not ASCII,
+// and in a file of 1 MiB with many keys or lines. The work is counted, not timed. With
+// a flow sequence on one line, the code of task 027 took 95 s for 262 KB (task 030).
+func TestLoadIsLinear(t *testing.T) {
+	list := func(first, sep, last string) string {
+		return listOf(first, sep, last, 256<<10)
+	}
+	repeat := func(unit string, n int) string {
+		return strings.Repeat(unit, n/len(unit))
+	}
+	for _, tt := range []struct {
+		name, text string
+		valid      bool
+	}{
+		{"text with commas", list(" ", ", ", "\n"), true},
+		{"quoted text with commas", list(" \"", ",", "\"\n"), true},
+		{"YAML sequence", list("\n    - ", "\n    - ", "\n"), true},
+		{"flow sequence on one line", list(" [", ", ", "]\n"), true},
+		{"flow sequence on one line, quoted", list(" [\"", "\", \"", "\"]\n"), true},
+		{"flow sequence on several lines", list(" [", ",\n    ", "]\n"), true},
+		{"flow sequence on one line, not ASCII", list(" [", ", ", "] # é\n"), true},
+		{"flow sequence with tags", strings.ReplaceAll(list(" [", ", ", "]\n"), "ns", "!!str ns"), true},
+		{"YAML sequence, 1 MiB", listOf("\n    - ", "\n    - ", "\n", maxConfigSize-30), true},
+		{"many unknown keys, 1 MiB", repeat("unknown_key: 1\n", maxConfigSize-1), false},
+		{"many keys defined twice, 1 MiB", repeat("data_dir: /srv/udns\n", maxConfigSize-1), false},
+		{"many lines of comments, not ASCII, 1 MiB", "log:\n  level: debug\n" + repeat("# é\n", maxConfigSize-30), true},
+		{"many items below their dash, 1 MiB", "dns:\n  rate_limit_exempt:\n" + repeat("    -\n      192.0.2.1\n", maxConfigSize-50), false},
+	} {
+		steps, err := loadSteps(t, tt.text, nil)
+		if (err == nil) != tt.valid {
+			t.Errorf("%s: valid = %v: %v", tt.name, err == nil, err)
+		}
+		if steps > maxStepsPerByte*len(tt.text) {
+			t.Errorf("%s: %d steps for %d bytes, more than %d per byte", tt.name, steps, len(tt.text), maxStepsPerByte)
+		}
+	}
+}
+
+// listOf writes a configuration with a list of distinct peers of about size bytes,
+// written as first, then the items separated by sep, then last.
+func listOf(first, sep, last string, size int) string {
+	var b strings.Builder
+	b.WriteString("sync:\n  group_secret: " + testSecret + "\n  peers:" + first)
+	for i := 0; b.Len() < size-len(last)-len(sep)-30; i++ {
+		if i > 0 {
+			b.WriteString(sep)
+		}
+		b.WriteString("ns" + strconv.Itoa(i) + ".example.net:2054")
+	}
+	return b.String() + last
 }

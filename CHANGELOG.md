@@ -82,3 +82,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   refused without being shown. With an invalid build profile, every command ends with code 1 even when nobody reads
   the standard error. The restart warning of `SIGHUP` lists the keys that changed in the log field `settings`
   (was `keys`).
+- Configuration: a value written on the line below its key, even after a comment, and a list item below its `-` are
+  refused, so that the line below can no longer become the value; a long list on one line is checked in linear time
+  again (a 1 MiB file loads in well under a second); a UTF-32 file is named as such.

@@ -25,21 +25,21 @@ func TestNamedPipesAreRefusedWithoutBlocking(t *testing.T) {
 	cfg := writeFile(t, dir, "config.yaml", "", 0o600)
 
 	t.Run("--config", func(t *testing.T) {
-		err := loadWithin(t, env{}.options(fifo))
+		err := loadWithoutOpening(t, env{}.options(fifo))
 		wantProblem(t, err, fifo, "", "the configuration file is not a regular file: it is a named pipe (FIFO)")
 	})
 	t.Run("UDNS_CONFIG", func(t *testing.T) {
-		err := loadWithin(t, env{"UDNS_CONFIG": fifo}.options(""))
+		err := loadWithoutOpening(t, env{"UDNS_CONFIG": fifo}.options(""))
 		wantProblem(t, err, fifo, "", "it is a named pipe (FIFO)")
 	})
 	t.Run("_FILE variable", func(t *testing.T) {
-		err := loadWithin(t, env{"UDNS_SYNC_GROUP_SECRET_FILE": fifo}.options(cfg))
+		err := loadWithoutOpening(t, env{"UDNS_SYNC_GROUP_SECRET_FILE": fifo}.options(cfg))
 		wantProblem(t, err, "UDNS_SYNC_GROUP_SECRET_FILE", "sync.group_secret",
 			"the secret file named by UDNS_SYNC_GROUP_SECRET_FILE is not a regular file: it is a named pipe (FIFO)")
 	})
 	t.Run("_file key", func(t *testing.T) {
 		withFile := writeFile(t, dir, "secret.yaml", "sync:\n  group_secret_file: fifo\n", 0o600)
-		err := loadWithin(t, env{}.options(withFile))
+		err := loadWithoutOpening(t, env{}.options(withFile))
 		wantProblem(t, err, "secret.yaml:2:3", "sync.group_secret",
 			"the secret file named by sync.group_secret_file is not a regular file: it is a named pipe (FIFO)")
 	})

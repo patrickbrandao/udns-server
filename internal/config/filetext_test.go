@@ -1,7 +1,9 @@
 package config
 
 import (
+	"encoding/binary"
 	"testing"
+	"unicode/utf16"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -9,9 +11,12 @@ import (
 func TestFileTextLines(t *testing.T) {
 	s := newFileText([]byte("\ufeffa\r\nb\rc\u0085d\u2028e\u2029f\ng"))
 	for i, want := range []string{"a", "b", "c", "d", "e", "f", "g"} {
-		if got := string(s.lineAt(s.offset(i+1, 1))); got != want {
+		if got, ok := s.rest(i+1, 1); !ok || string(got) != want {
 			t.Errorf("line %d = %q, want %q", i+1, got, want)
 		}
+	}
+	if got, ok := s.rest(9, 1); ok || got != nil {
+		t.Errorf("rest of a missing line = %q, %v", got, ok)
 	}
 	if breakLen(nil) != 0 {
 		t.Error("breakLen(nil) != 0")
@@ -57,7 +62,7 @@ func TestFileTextSpans(t *testing.T) {
 		{`'x'`, '\'', true}, {`'x''`, '\'', false}, {`'x'''`, '\'', true}, {`''`, '\'', true}, {`'x\'`, '\'', true},
 		{`x`, '"', false}, {``, '"', false},
 	} {
-		if got := closes([]byte(tt.text), tt.q); got != tt.want {
+		if got := s.closes([]byte(tt.text), tt.q); got != tt.want {
 			t.Errorf("closes(%s) = %v, want %v", tt.text, got, tt.want)
 		}
 	}
@@ -110,9 +115,87 @@ func TestProblemPlaces(t *testing.T) {
 	}
 }
 
-func TestUTF16ConfigRefused(t *testing.T) {
-	for _, bom := range []string{"\xfe\xff", "\xff\xfe"} {
-		_, err := load(t, bom+"\x00a\x00:\x00 \x001\x00\n", nil)
-		problemAt(t, err, "config.yaml", "", "the configuration file is UTF-16 text; save it as UTF-8")
+// A file in UTF-16 or in UTF-32, with a byte order mark, is refused with a message
+// that names both, and never repeats the text of the file (task 030).
+func TestWideTextConfigRefused(t *testing.T) {
+	const msg = "the configuration file is UTF-16 or UTF-32 text; save it as UTF-8"
+	// The text has only characters of the BMP, one unit of UTF-16 each.
+	units := utf16.Encode([]rune("\ufeffdata_dir: /srv/" + leakBody + "\n"))
+	for name, encode := range map[string]func(b []byte, u uint16) []byte{
+		"UTF-16BE": binary.BigEndian.AppendUint16,
+		"UTF-16LE": binary.LittleEndian.AppendUint16,
+		"UTF-32BE": func(b []byte, u uint16) []byte { return binary.BigEndian.AppendUint32(b, uint32(u)) },
+		"UTF-32LE": func(b []byte, u uint16) []byte { return binary.LittleEndian.AppendUint32(b, uint32(u)) },
+	} {
+		var data []byte
+		for _, u := range units {
+			data = encode(data, u)
+		}
+		c, err := load(t, string(data), nil)
+		for _, leak := range markerLeaks(c, err) {
+			t.Errorf("%s: %s", name, leak)
+		}
+		problemAt(t, err, "config.yaml", "", msg)
+		if p := problems(t, err); len(p) != 1 || p[0].Message != msg {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The columns of a line that is not only ASCII are found once, and then in constant
+// time; those of a line of ASCII text cost nothing (task 030).
+func TestFileTextColumnsAreIndexed(t *testing.T) {
+	s := newFileText([]byte("aé\u00e9b\nxy\n"))
+	read := s.steps
+	for col, want := range map[int]int{1: 0, 2: 1, 3: 3, 4: 5, 5: 6, 6: -1} {
+		if got := s.offset(1, col); got != want {
+			t.Errorf("offset(1, %d) = %d, want %d", col, got, want)
+		}
+	}
+	if s.steps-read != 4 {
+		t.Errorf("the columns of a line of 4 characters took %d steps", s.steps-read)
+	}
+	read = s.steps
+	for col, want := range map[int]int{1: 7, 2: 8, 3: 9, 4: -1} {
+		if got := s.offset(2, col); got != want {
+			t.Errorf("offset(2, %d) = %d, want %d", col, got, want)
+		}
+	}
+	if s.steps != read {
+		t.Errorf("the columns of a line of ASCII text took %d steps", s.steps-read)
+	}
+}
+
+// startsBeside wants a value on the line of its key, and an item of a block sequence
+// on the line of its "-"; an item of a flow sequence, and an empty value, may start
+// anywhere (task 030).
+func TestFileTextStartsBeside(t *testing.T) {
+	s := newFileText([]byte("k: v\n  - a\n  -\n   b\n- c\n x - d\n  -- e\n\t-\tf\n"))
+	key := &yaml.Node{Kind: yaml.ScalarNode, Line: 1, Column: 1}
+	block := &yaml.Node{Kind: yaml.SequenceNode}
+	flow := &yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle}
+	for _, tt := range []struct {
+		parent    *yaml.Node
+		line, col int
+		value     string
+		want      bool
+	}{
+		{key, 1, 4, "v", true},
+		{key, 2, 3, "v", false},
+		{key, 2, 3, "", true},
+		{block, 2, 5, "a", true},
+		{block, 4, 4, "b", false},
+		{block, 5, 3, "c", true},
+		{block, 6, 6, "d", false},
+		{block, 7, 6, "e", false},
+		{block, 8, 4, "f", true},
+		{block, 9, 1, "g", false},
+		{block, 99, 1, "h", false}, // a start that cannot be found
+		{flow, 4, 4, "b", true},
+	} {
+		n := &yaml.Node{Kind: yaml.ScalarNode, Line: tt.line, Column: tt.col, Value: tt.value}
+		if got := s.startsBeside(tt.parent, n); got != tt.want {
+			t.Errorf("startsBeside(%d:%d %q) = %v, want %v", tt.line, tt.col, tt.value, got, tt.want)
+		}
 	}
 }

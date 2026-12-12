@@ -11,38 +11,63 @@ import (
 // open, a line indented below a key or a block scalar is how the value of one key
 // swallows the lines below it, a secret among them, while the file stays valid YAML.
 // So a value that takes more than one line of the file is refused, in every key and
-// before any check of the key itself (D-0053, task 027). The YAML reader gives only
-// where a node starts; fileText finds where it ends.
+// before any check of the key itself, and so is a value that starts on a line below
+// its key, or an item of a list that starts on a line below its "-" (D-0053, tasks 027
+// and 030). The YAML reader gives only where a node starts; fileText finds where it
+// ends.
+//
+// Every question asked to fileText costs work in proportion to the text of the node
+// asked about, never to the rest of its line or of the file: the lines are split once,
+// and a column is turned into an offset in constant time, so that a file of many
+// values on one line is read in linear time (task 030). steps counts the bytes and the
+// characters examined, so that tests prove it without measuring time.
 
 // byteOrderMark may start a UTF-8 file; YAML skips it, and does not count it in the
 // columns.
 var byteOrderMark = []byte("\xef\xbb\xbf")
 
-// fileText is the text of the configuration file, with the offset where each of its
-// lines starts.
+// fileText is the text of the configuration file, split into lines.
 type fileText struct {
-	data  []byte
+	data []byte
+	// lines holds where each line starts, ends where its text ends, before its line
+	// break, and ascii whether its text is only ASCII, where a column is a byte.
 	lines []int
+	ends  []int
+	ascii []bool
+	// chars holds, for a line that is not only ASCII, where each of its characters
+	// starts, from the start of the line, and then its end. It is built the first time
+	// a column of the line is asked for.
+	chars map[int][]int
+	// steps counts the bytes and the characters examined.
+	steps int
 }
 
 // newFileText splits data into lines as YAML does: CR LF, CR, LF, NEL, LS and PS all
 // end a line.
 func newFileText(data []byte) *fileText {
-	s := &fileText{data: data, lines: []int{0}}
+	s := &fileText{data: data, lines: []int{0}, chars: map[int][]int{}}
 	if bytes.HasPrefix(data, byteOrderMark) {
 		s.lines[0] = len(byteOrderMark)
 	}
-	for i := 0; i < len(data); {
+	ascii := true
+	for i := s.lines[0]; i < len(data); {
+		s.steps++
 		// The bytes of a line break never occur inside another UTF-8 character, so the
 		// scan can go byte by byte.
 		n := breakLen(data[i:])
 		if n == 0 {
+			ascii = ascii && data[i] < utf8.RuneSelf
 			i++
 			continue
 		}
+		s.ends = append(s.ends, i)
+		s.ascii = append(s.ascii, ascii)
 		i += n
 		s.lines = append(s.lines, i)
+		ascii = true
 	}
+	s.ends = append(s.ends, len(data))
+	s.ascii = append(s.ascii, ascii)
 	return s
 }
 
@@ -60,7 +85,7 @@ func breakLen(b []byte) int {
 		return 1
 	case bytes.HasPrefix(b, []byte("\u0085")):
 		return 2
-	case bytes.HasPrefix(b, []byte("\u2028")), bytes.HasPrefix(b, []byte("\u2029")):
+	case bytes.HasPrefix(b, []byte(" ")), bytes.HasPrefix(b, []byte(" ")):
 		return 3
 	}
 	return 0
@@ -74,27 +99,53 @@ func (s *fileText) offset(line, col int) int {
 	if line < 1 || line > len(s.lines) || col < 1 {
 		return -1
 	}
-	i := s.lines[line-1]
-	for range col - 1 {
-		if i >= len(s.data) || breakLen(s.data[i:]) > 0 {
-			return -1
+	start, end := s.lines[line-1], s.ends[line-1]
+	if s.ascii[line-1] {
+		if i := start + col - 1; i <= end {
+			return i
 		}
-		_, size := utf8.DecodeRune(s.data[i:])
-		i += size
+		return -1
 	}
-	return i
+	chars := s.charsOf(line)
+	if col > len(chars) {
+		return -1
+	}
+	return start + chars[col-1]
 }
 
-// lineAt returns the rest of the line that starts at offset i, without the line
-// break.
-func (s *fileText) lineAt(i int) []byte {
-	rest := s.data[i:]
-	for j := range rest {
-		if breakLen(rest[j:]) > 0 {
-			return rest[:j]
-		}
+// charsOf returns where each character of a line starts, from the start of the line,
+// and then the end of the line.
+func (s *fileText) charsOf(line int) []int {
+	if chars, ok := s.chars[line]; ok {
+		return chars
 	}
-	return rest
+	start, end := s.lines[line-1], s.ends[line-1]
+	var chars []int
+	for i := start; i < end; {
+		s.steps++
+		chars = append(chars, i-start)
+		_, size := utf8.DecodeRune(s.data[i:end])
+		i += size
+	}
+	chars = append(chars, end-start)
+	s.chars[line] = chars
+	return chars
+}
+
+// rest returns the text of a line from a column on, without the line break, or false
+// when the place does not exist.
+func (s *fileText) rest(line, col int) ([]byte, bool) {
+	i := s.offset(line, col)
+	if i < 0 {
+		return nil, false
+	}
+	return s.data[i:s.ends[line-1]], true
+}
+
+// noText reports whether n is an empty plain value, as in "key:" or "key: !!str",
+// which has no text at all.
+func noText(n *yaml.Node) bool {
+	return n.Style&^yaml.TaggedStyle == 0 && n.Value == ""
 }
 
 // spans reports whether the scalar n takes more than one line of the file: a block
@@ -104,48 +155,100 @@ func (s *fileText) lineAt(i int) []byte {
 func (s *fileText) spans(n *yaml.Node) bool {
 	style := n.Style &^ yaml.TaggedStyle
 	switch {
-	case style == 0 && n.Value == "":
-		// An empty plain value, as in "key:" or "key: !!str", has no text at all.
+	case noText(n):
 		return false
 	case style == yaml.LiteralStyle || style == yaml.FoldedStyle:
 		// A block scalar starts on the line after its indicator. Even a block of one
 		// line, which no key needs either, is refused, so that the rule stays simple.
 		return true
 	}
-	i := s.offset(n.Line, n.Column)
-	if i < 0 {
+	line, ok := s.rest(n.Line, n.Column)
+	if !ok {
 		return true
 	}
-	line := s.lineAt(i)
 	if n.Style&yaml.TaggedStyle != 0 {
 		// The node starts at its tag; the value follows it after blanks, on the same
 		// line or below.
-		tag := bytes.IndexAny(line, " \t")
-		if tag < 0 {
-			tag = len(line)
-		}
-		line = bytes.TrimLeft(line[tag:], " \t")
+		line = s.skipBlanks(line[s.blankAt(line):])
 	}
 	switch style {
 	case yaml.DoubleQuotedStyle:
-		return !closes(line, '"')
+		return !s.closes(line, '"')
 	case yaml.SingleQuotedStyle:
-		return !closes(line, '\'')
+		return !s.closes(line, '\'')
 	default:
 		// A plain value of one line is the text of its line, from its start; one that
 		// goes on below joins the next lines to it, so it is longer than that text.
+		s.steps += min(len(line), len(n.Value))
 		return !bytes.HasPrefix(line, []byte(n.Value))
 	}
+}
+
+// startsBeside reports whether the scalar n starts where the rule of D-0053 wants it:
+// on the line of its key, when parent is the key; on the line of its "-", when parent
+// is a block sequence; anywhere in a flow sequence, whose items may take a line each.
+// An empty plain value has no text, and is always in its place.
+func (s *fileText) startsBeside(parent, n *yaml.Node) bool {
+	switch {
+	case noText(n):
+		return true
+	case parent.Kind != yaml.SequenceNode:
+		return n.Line == parent.Line
+	case parent.Style&yaml.FlowStyle != 0:
+		return true
+	}
+	// In a block sequence only blanks may stand between the "-" and its item, and only
+	// blanks before the "-".
+	i := s.offset(n.Line, n.Column)
+	if i < 0 {
+		return false
+	}
+	start := s.lines[n.Line-1]
+	before := s.trimBlanksRight(s.data[start:i])
+	if len(before) == 0 || before[len(before)-1] != '-' {
+		return false
+	}
+	return len(s.trimBlanksRight(before[:len(before)-1])) == 0
+}
+
+// blankAt returns the index of the first blank (space or tab) of b, or len(b).
+func (s *fileText) blankAt(b []byte) int {
+	for i, c := range b {
+		s.steps++
+		if c == ' ' || c == '\t' {
+			return i
+		}
+	}
+	return len(b)
+}
+
+// skipBlanks returns b without the blanks that start it.
+func (s *fileText) skipBlanks(b []byte) []byte {
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t') {
+		s.steps++
+		b = b[1:]
+	}
+	return b
+}
+
+// trimBlanksRight returns b without the blanks that end it.
+func (s *fileText) trimBlanksRight(b []byte) []byte {
+	for len(b) > 0 && (b[len(b)-1] == ' ' || b[len(b)-1] == '\t') {
+		s.steps++
+		b = b[:len(b)-1]
+	}
+	return b
 }
 
 // closes reports whether b starts with a value quoted with q that closes in b. In
 // double quotes a backslash escapes the next character; in single quotes a quote is
 // written twice.
-func closes(b []byte, q byte) bool {
+func (s *fileText) closes(b []byte, q byte) bool {
 	if len(b) == 0 || b[0] != q {
 		return false
 	}
 	for i := 1; i < len(b); i++ {
+		s.steps++
 		switch {
 		case q == '"' && b[i] == '\\':
 			i++
@@ -161,11 +264,12 @@ func closes(b []byte, q byte) bool {
 // leadingTab returns the column, counted from 1, of the first tab in the indentation
 // of line, or 0 when there is none.
 func (s *fileText) leadingTab(line int) int {
-	i := s.offset(line, 1)
-	if i < 0 {
+	text, ok := s.rest(line, 1)
+	if !ok {
 		return 0
 	}
-	for col, c := range s.lineAt(i) {
+	for col, c := range text {
+		s.steps++
 		switch c {
 		case '\t':
 			return col + 1
@@ -184,7 +288,7 @@ func (s *fileText) unclosedQuote(line, col int) bool {
 	if i < 0 || i >= len(s.data) || (s.data[i] != '"' && s.data[i] != '\'') {
 		return false
 	}
-	return !closes(s.data[i:], s.data[i])
+	return !s.closes(s.data[i:], s.data[i])
 }
 
 // unsafeText reports whether s is not UTF-8 text, or holds a control character (C0,
