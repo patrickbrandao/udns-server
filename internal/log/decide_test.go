@@ -40,8 +40,8 @@ func TestVerdictTableSize(t *testing.T) {
 
 // TestVerdictTableHoldsCopies checks that the table of verdicts and the cache of the
 // dispatcher keep copies of the keys, never the keys of the records, which are part of the
-// block of texts of each record: after 1000 records of 60 KiB of text, each with a new key,
-// the logger, idle, holds far less than one block per key (about 60 MiB).
+// block of texts of each record: after 1000 records of 8 KiB of text, each with a new key,
+// the logger, idle, holds far less than one block per key (about 8 MiB).
 func TestVerdictTableHoldsCopies(t *testing.T) {
 	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard})
 	if err != nil {
@@ -49,15 +49,17 @@ func TestVerdictTableHoldsCopies(t *testing.T) {
 	}
 	defer shutdown(t, l, waitTimeout)
 	o := l.outputs[0]
-	value := strings.Repeat("v", 60000)
+	value := strings.Repeat("v", 8<<10)
 	base := heapInUse()
+	// The records are logged at once: those the entry queue drops never reach the cache, and
+	// those the output queue drops were encoded, so their keys did.
 	const records = 1000
-	sent := uint64(0)
 	for i := range records {
 		l.Log(TypeQuery, LevelInfo, "m", String(fmt.Sprintf("k%d", i), value))
-		sent++
-		waitState(t, func() bool { return o.received.Load() == sent && o.gen.bytes.Load() == 0 })
 	}
+	waitState(t, func() bool {
+		return o.received.Load()+l.general.dropped.Load() == records && o.gen.bytes.Load() == 0 && len(o.gen.ch) == 0
+	})
 	grown := float64(heapInUse()) - float64(base)
 	stored := 0
 	for i := range records {
@@ -66,7 +68,7 @@ func TestVerdictTableHoldsCopies(t *testing.T) {
 		}
 	}
 	t.Logf("idle logger after %d records with new keys: heap grew %.0f bytes, %d verdicts stored", records, grown, stored)
-	if grown > 16<<20 || stored == 0 {
+	if grown > 4<<20 || stored == 0 {
 		t.Errorf("idle logger holds %.0f bytes after %d records with new keys (%d verdicts stored)", grown, records, stored)
 	}
 }
