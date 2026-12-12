@@ -1,8 +1,8 @@
 ---
 id: "030"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: sub-agente api (sessão autônoma)
+reservada-em: 2026-12-12
 papel: api
 fase: F0
 spec: specs/016-configuracao-e-cli.md
