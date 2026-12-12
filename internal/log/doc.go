@@ -1,0 +1,15 @@
+// Package log writes the server logs through in-memory queues (specs/014).
+//
+// A record goes first to one of two bounded queues: the general queue (service, query
+// and debug records) or the security queue (logins, permissions, TSIG, refused
+// synchronization and audit). Writing to a queue never blocks: when it is full, the
+// record is discarded and counted. Each queue has its own goroutine that encodes the
+// record as one JSON line and hands it to the output queue of every destination of its
+// type. Each destination writes from its own goroutine, so a slow or stuck destination
+// only fills its own output queue and never delays the others, nor the caller.
+//
+// Destinations are a file per log type with rotation by size and age, the local syslog
+// socket, a remote syslog server (RFC 5424 over UDP, TCP or TLS) and the standard output.
+//
+// The package receives its options by parameter and does not read the configuration.
+package log

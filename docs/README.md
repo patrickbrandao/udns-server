@@ -8,3 +8,4 @@ There is nothing to install yet. Pages are added along with each feature.
 - [Web interface](web-interface.md)
 - [Configuration](configuration.md)
 - [Development checks](development.md)
+- [Logging](logging.md)
