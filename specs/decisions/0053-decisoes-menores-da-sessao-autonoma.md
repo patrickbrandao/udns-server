@@ -101,7 +101,7 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   ocupa mais de uma linha é recusado, em qualquer chave. O valor de uma chave não secreta não pode conter caractere de
   controle. O nome de uma variável `UDNS_*` desconhecida só é mostrado quando tem apenas letras maiúsculas, dígitos e
   `_`. Caractere de controle inclui C0, DEL, C1, U+2028, U+2029, as marcas de direção do texto, a tabulação e UTF-8
-  inválido; os segredos ficam fora dessa regra. Todo bloco `|` ou `>` é recusado, e um arquivo em UTF-16 também. Um
+  inválido; os segredos ficam fora dessa regra. Todo bloco `|` ou `>` é recusado, e um arquivo em UTF-16 ou UTF-32 também. Um
   caminho de arquivo de configuração com caractere de controle é recusado, sem ser mostrado. O valor começa na mesma
   linha da chave, e o item de uma sequência na mesma linha do `-`. Motivo: uma aspa não fechada engolia a linha da
   senha e a configuração continuava válida.
