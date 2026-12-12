@@ -49,10 +49,10 @@ var errFilesFull = errors.New("log: the log files reached log.file.max_size")
 // a log file in use stops the start (D-0053).
 var errSymlink = errors.New("is a symbolic link")
 
-// Write probes. checkWritable creates a file named probePrefix followed by random
+// Write probes. checkWritable creates an empty file named probePrefix followed by random
 // characters, and deletes it at once. A probe left by a process that died in between is
 // deleted at the next start once it is staleProbeAge old: a younger one may belong to
-// another process checking the folder at the same time.
+// another process checking the folder at the same time. Only empty files are deleted.
 const (
 	probePrefix   = ".write-check-"
 	staleProbeAge = time.Minute
@@ -221,14 +221,16 @@ func (s *fileSink) scan() error {
 	return nil
 }
 
-// removeStaleProbe deletes e, a write probe, when it is a regular file at least
-// staleProbeAge old. A failure leaves an empty file, which counts nowhere.
+// removeStaleProbe deletes e, a write probe, when it is an empty regular file at least
+// staleProbeAge old: a probe is never written, so a file with content and the name of a
+// probe belongs to someone else and is kept. A failure leaves an empty file, which
+// counts nowhere.
 func (s *fileSink) removeStaleProbe(e fs.DirEntry) {
 	if !e.Type().IsRegular() {
 		return
 	}
 	info, err := e.Info()
-	if err != nil || s.now().Sub(info.ModTime()) < staleProbeAge {
+	if err != nil || info.Size() != 0 || s.now().Sub(info.ModTime()) < staleProbeAge {
 		return
 	}
 	_ = s.remove(filepath.Join(s.dir, e.Name()))
@@ -468,7 +470,7 @@ func (s *fileSink) closeActive(a *activeFile) {
 }
 
 // rotate writes and closes the active file of a and renames it after its oldest
-// record.
+// record. A link put in place of the active file is renamed itself, not followed.
 func (s *fileSink) rotate(a *activeFile) error {
 	if a.f != nil {
 		_ = s.flushFile(a) // lost records are counted; the file can still be rotated
@@ -485,7 +487,16 @@ func (s *fileSink) rotate(a *activeFile) error {
 	if err := s.rename(filepath.Join(s.dir, a.base+".log"), filepath.Join(s.dir, name)); err != nil {
 		return err
 	}
-	s.addRotated(rotatedFile{name: name, base: a.base, size: a.size, start: a.start})
+	f := rotatedFile{name: name, base: a.base, size: a.size, start: a.start}
+	if info, err := os.Lstat(filepath.Join(s.dir, name)); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		// Someone put a link in place of the active file, and the rename moved the link
+		// itself. It counts as scan counts it: with its own size and as already expired,
+		// so that the next cleanup deletes the link, never its target (D-0053).
+		s.total += info.Size() - a.size
+		f.size = info.Size()
+		f.start = time.Time{}
+	}
+	s.addRotated(f)
 	a.size = 0
 	a.start = time.Time{}
 	return nil
@@ -681,8 +692,11 @@ func probeAppend(path string) error {
 // O_NOFOLLOW, so that a link put there between a check and the open is never followed;
 // the Lstat after a failed open only chooses the reason. The folders on the way may be
 // links.
+//
+// The package builds only where the system has O_NOFOLLOW: the server runs on Linux
+// (D-0027), and a build without it would follow links.
 func openLogFile(path string, flag int) (*os.File, error) {
-	f, err := os.OpenFile(path, flag|oNoFollow, fileMode) // #nosec G304 -- fixed name in the log folder
+	f, err := os.OpenFile(path, flag|syscall.O_NOFOLLOW, fileMode) // #nosec G304 -- fixed name in the log folder
 	if err != nil {
 		if info, lerr := os.Lstat(path); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
 			return nil, &os.PathError{Op: "open", Path: path, Err: errSymlink}

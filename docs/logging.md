@@ -108,8 +108,8 @@ rotated file is named after the time of its oldest record, in UTC, such as
 `query-20261211T120000.000000000Z.log`. At start, files left by an earlier run are rotated and count towards
 the limits.
 
-A log file is never a symbolic link. The server opens the log files without following links, so that it never
-writes outside `log.file.dir`. The folder itself may be a link, if you choose to put the logs elsewhere:
+A log file is never a symbolic link. The server opens the log files without following links (`O_NOFOLLOW`), so that
+it never writes outside `log.file.dir`. The folder itself may be a link, if you choose to put the logs elsewhere:
 `log.file.dir` pointing to a link to a folder works. A link with the name of a rotated file, such as
 `service-20261211T120000.000000000Z.log`, counts with the size of the link itself and is deleted at the next
 cleanup: the link is removed, never its target.
@@ -130,11 +130,23 @@ queue of the destination, and those that do not fit are dropped and counted, unt
 
 To check the folder, the server creates and deletes an empty file named `.write-check-` followed by random
 characters. If the server is killed in between, the file is left behind; the next start deletes those that are at
-least a minute old.
+least a minute old. Only empty regular files are deleted: a file with that prefix that has content, such as
+`.write-check-notes.txt`, a folder or a symbolic link is left alone.
 
-A failure after the start, such as a disk that fills, a folder made read-only, or a symbolic link put in place of a
-log file by another program, does not stop the server: the records are counted as failed
-(`udns_log_destination_failed_total`), and the link is not followed.
+A failure after the start, such as a disk that fills or a folder made read-only, does not stop the server: the
+records are counted as failed (`udns_log_destination_failed_total`).
+
+A symbolic link put in place of a log file by another program after the start does not stop the server either, and
+its target never changes. While the file is open, the records keep going to the original file, which the server
+still holds. At the next rotation, the link itself is renamed to the rotated name, counts with the size of the link
+and is deleted at the next cleanup, and a new regular file is created for the next records. A record counts as
+failed only when the server has to open the file again, such as after a failed write, and finds the link there.
+
+A log file with another name, a hard link, is not refused. It is one file under two names: the server writes to it
+as to any log file, so the records also appear under the other name, and renames and deletes only the name in
+`log.file.dir`; at start, one that has records is rotated like any file left by an earlier run. Creating a hard link to a file requires being able to write to that
+file (`fs.protected_hardlinks` on Linux), so it gives no access that its creator did not have, and tools that copy
+or back up folders with hard links would otherwise keep the server from starting.
 
 ### Local syslog
 

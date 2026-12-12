@@ -219,8 +219,9 @@ func writeFile(t *testing.T, path, content string) {
 
 // TestStartRemovesStaleProbes checks that the write probes left by a process that died
 // between creating and deleting them are deleted at the start, once they are old enough
-// not to belong to another process checking the folder: only regular files with the
-// name of a probe, never a folder or a link, nor the target of a link.
+// not to belong to another process checking the folder: only empty regular files with
+// the name of a probe, never a file with content, a folder or a link, nor the target of
+// a link.
 func TestStartRemovesStaleProbes(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "logs")
@@ -244,6 +245,13 @@ func TestStartRemovesStaleProbes(t *testing.T) {
 		writeFile(t, filepath.Join(dir, name), "")
 		setTime(filepath.Join(dir, name), at)
 	}
+	// A probe is never written: a file with content and the name of a probe belongs to
+	// someone else, whatever its age.
+	notes := filepath.Join(dir, probePrefix+"notas.txt")
+	writeFile(t, notes, "user notes\n")
+	setTime(notes, old.Add(-24*time.Hour))
+	writeFile(t, filepath.Join(dir, probePrefix+"x"), "x")
+	setTime(filepath.Join(dir, probePrefix+"x"), old)
 	mkdir(t, filepath.Join(dir, probePrefix+"folder"))
 	setTime(filepath.Join(dir, probePrefix+"folder"), old)
 	if err := os.Symlink(target, filepath.Join(dir, probePrefix+"link")); err != nil {
@@ -251,12 +259,16 @@ func TestStartRemovesStaleProbes(t *testing.T) {
 	}
 	l := mustNew(t, Options{Service: []Destination{DestFile}, File: FileOptions{Dir: dir}, Now: clock.Now})
 	names, _ := dirFiles(t, dir)
-	want := probePrefix + "folder," + probePrefix + "link," + probePrefix + "young,service.log,write-check-1234"
+	want := probePrefix + "folder," + probePrefix + "link," + probePrefix + "notas.txt," + probePrefix + "x," +
+		probePrefix + "young,service.log,write-check-1234"
 	if strings.Join(names, ",") != want {
 		t.Errorf("files = %v\nwant    %s", names, want)
 	}
 	if data, err := os.ReadFile(target); err != nil || string(data) != "keep\n" { // #nosec G304 -- test file
 		t.Errorf("target = %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(notes); err != nil || string(data) != "user notes\n" { // #nosec G304 -- test file
+		t.Errorf("%s = %q, %v", notes, data, err)
 	}
 	l.Info("x")
 }

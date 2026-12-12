@@ -125,3 +125,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   the path of the configuration file, no longer accept invisible characters (U+FEFF, U+200B to U+200D, U+2060,
   U+00AD, U+180E), also from a variable or an escape; a character that YAML does not allow is placed on the right
   line with any line break; the tag `!` and a `%YAML` directive other than `1.1` get messages of their own.
+- Logs: the start deletes only empty `.write-check-` files left by an interrupted folder check, so a file with that
+  prefix and content stays; a symbolic link put in place of a log file while it is open is rotated as a link, counted
+  with its own size and deleted at the next cleanup, never its target; the log package builds only where
+  `O_NOFOLLOW` exists, instead of following links elsewhere.

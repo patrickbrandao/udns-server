@@ -1272,3 +1272,54 @@ func TestFieldLimitThroughLog(t *testing.T) {
 		t.Errorf("record %.200s", line)
 	}
 }
+
+// TestQueueLimitsOfD0053 pins the capacities of specs/014 and the memory limits of
+// D-0053 ("Tetos de memória por registro típico") with their literal values, not derived
+// from the constants of the package, in a logger built with the defaults and the four
+// destinations: 65536 and 4096 records in the entry queues, with 64 and 4 MiB; per
+// destination, 8192 and 4096 records, with 8 and 4 MiB; 116 MiB in the worst case.
+func TestQueueLimitsOfD0053(t *testing.T) {
+	const mib = 1 << 20
+	dir := t.TempDir()
+	l := mustNew(t, Options{
+		Service: []Destination{DestFile, DestSyslog, DestSyslogRemote, DestStdout},
+		File:    FileOptions{Dir: dir},
+		Syslog:  SyslogOptions{Path: filepath.Join(dir, "missing.sock")},
+		Remote:  RemoteOptions{Address: "udp://127.0.0.1:9"},
+		Stdout:  io.Discard,
+	})
+	defer shutdown(t, l, waitTimeout)
+	type limits struct {
+		records int
+		memory  int64
+	}
+	check := func(name string, got, want limits) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s: %d records and %d bytes, want %d records and %d bytes", name, got.records, got.memory, want.records, want.memory)
+		}
+	}
+	check("general queue", limits{cap(l.general.ch), l.general.limit}, limits{65536, 64 * mib})
+	check("security queue", limits{cap(l.security.ch), l.security.limit}, limits{4096, 4 * mib})
+	if len(l.outputs) != 4 {
+		t.Fatalf("%d destinations, want 4", len(l.outputs))
+	}
+	worst := l.general.limit + l.security.limit
+	for _, o := range l.outputs {
+		check(string(o.dest)+", general part", limits{cap(o.gen.ch), o.gen.limit}, limits{8192, 8 * mib})
+		check(string(o.dest)+", security part", limits{cap(o.sec.ch), o.sec.limit}, limits{4096, 4 * mib})
+		worst += o.gen.limit + o.sec.limit
+	}
+	if worst != 116*mib {
+		t.Errorf("worst case %d bytes, want 116 MiB (64 + 4 + 4 × (8 + 4))", worst)
+	}
+	s := l.Stats()
+	if s.General.Cap != 65536 || s.Security.Cap != 4096 {
+		t.Errorf("entry capacities in Stats: %d and %d", s.General.Cap, s.Security.Cap)
+	}
+	for _, d := range s.Destinations {
+		if d.Cap != 8192+4096 {
+			t.Errorf("%s: capacity in Stats %d", d.Destination, d.Cap)
+		}
+	}
+}

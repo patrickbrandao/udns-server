@@ -379,3 +379,126 @@ func TestNoFollowHelpers(t *testing.T) {
 		t.Errorf("target = %q", st.content)
 	}
 }
+
+// TestLinkPutWhileRunning puts a link in place of the active file while it is open, as
+// another program could. The records keep going to the original file, through the open
+// descriptor; the next rotation renames the link itself, which counts with its own size
+// and as expired, and the next record creates a new regular file; the cleanup deletes the
+// link, never its target.
+func TestLinkPutWhileRunning(t *testing.T) {
+	for _, kind := range []string{"file", "folder", "missing"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "logs")
+			target := filepath.Join(root, "victim")
+			content := strings.Repeat("v", 5000) + "\n"
+			switch kind {
+			case "file":
+				writeFile(t, target, content)
+			case "folder":
+				mkdir(t, target)
+			}
+			before := stateOf(t, target)
+			clock := newFakeClock()
+			s, errs := newTestFileSink(t, dir, 0, 7*time.Hour, clock)
+			first := clock.Now()
+			writeAt(t, s, clock, TypeService, "one")
+			active := filepath.Join(dir, "service.log")
+			moved := filepath.Join(dir, "moved-away")
+			if err := os.Rename(active, moved); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, target, active)
+			writeAt(t, s, clock, TypeService, "two")
+			if got := readLines(t, moved); len(got) != 2 || !strings.Contains(got[1], `"msg":"two"`) {
+				t.Errorf("%s = %q, want both records", moved, got)
+			}
+			checkLink(t, active, target)
+
+			// The rotation by age renames the link; the link cannot be deleted yet.
+			s.remove = func(string) error { return errors.New("operation not permitted") }
+			clock.Advance(time.Hour) // a segment
+			writeAt(t, s, clock, TypeService, "three")
+			rotated := filepath.Join(dir, rotatedName("service", first))
+			checkLink(t, rotated, target)
+			link, err := os.Lstat(rotated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Lstat(active)
+			if err != nil || !info.Mode().IsRegular() {
+				t.Fatalf("%s is not a regular file: %v, %v", active, info, err)
+			}
+			if got := readLines(t, active); len(got) != 1 || !strings.Contains(got[0], `"msg":"three"`) {
+				t.Errorf("%s = %q", active, got)
+			}
+			if len(s.rotated) != 1 || s.rotated[0].size != link.Size() || !s.rotated[0].start.IsZero() {
+				t.Errorf("rotated %+v, want the link with its own %d bytes, expired", s.rotated, link.Size())
+			}
+			if s.total != link.Size()+info.Size() {
+				t.Errorf("tracked %d bytes, want %d of the link and %d of %s", s.total, link.Size(), info.Size(), active)
+			}
+			if s.c.failed.Load() != 0 || len(*errs) == 0 {
+				t.Errorf("failed %d, errors %v", s.c.failed.Load(), *errs)
+			}
+
+			// The next cleanup deletes the link.
+			s.remove = os.Remove
+			s.maintain()
+			if _, err := os.Lstat(rotated); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s left: %v", rotated, err)
+			}
+			if s.total != info.Size() || len(s.rotated) != 0 {
+				t.Errorf("tracked %d bytes in %d rotated files, want %d", s.total, len(s.rotated), info.Size())
+			}
+			if after := stateOf(t, target); after != before {
+				t.Errorf("target changed: %+v, then %+v", before, after)
+			}
+		})
+	}
+}
+
+// TestHardLinkedLogFileAccepted fixes what happens when a log file has another name, a
+// hard link, outside the folder: it is not refused (D-0053, "Arquivos de log com mais de
+// um nome"). An empty one is written, as the same file; one with records is rotated
+// like any file left by an earlier run, within the folder, and its other name keeps its
+// content.
+func TestHardLinkedLogFileAccepted(t *testing.T) {
+	old := string(newRecord(TypeService, LevelInfo, time.Unix(0, 0), "old").buf) + "\n"
+	for _, content := range []string{"", old} {
+		root := t.TempDir()
+		dir := filepath.Join(root, "logs")
+		mkdir(t, dir)
+		other := filepath.Join(root, "other")
+		writeFile(t, other, content)
+		if err := os.Link(other, filepath.Join(dir, "service.log")); err != nil {
+			t.Fatal(err)
+		}
+		l := mustNew(t, Options{Service: []Destination{DestFile}, File: FileOptions{Dir: dir}})
+		l.Info("through the hard link")
+		shutdown(t, l, waitTimeout)
+		got := readLines(t, other)
+		if content == "" {
+			if len(got) != 1 || !strings.Contains(got[0], `"msg":"through the hard link"`) {
+				t.Errorf("empty file with another name: %q", got)
+			}
+			continue
+		}
+		if len(got) != 1 || got[0]+"\n" != old {
+			t.Errorf("file with records and another name: %q", got)
+		}
+		if lines := readLines(t, filepath.Join(dir, "service.log")); len(lines) != 1 || !strings.Contains(lines[0], "through the hard link") {
+			t.Errorf("service.log = %q", lines)
+		}
+	}
+}
+
+// readLines returns the lines of a file.
+func readLines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path) // #nosec G304 -- test file
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+}
