@@ -20,14 +20,16 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 011 | api | despachada em 2026-12-11 (segurança, prioridade) |
+| 012 | api | despachada em 2026-12-11 |
 | 009 | web | despachada em 2026-12-11 |
 | 004 | dados | despachada em 2026-12-11 |
 
 ## Revisões pendentes
 
-- 008 (commit 6dfe614): revisão despachada em 2026-12-11.
 - 002 (commit 1ce7eac): revisão despachada em 2026-12-11. Atenção às exceções de lint e de busca de segredos
   criadas para o código da 003 passar.
+
+Revisão da 008: aprovada com achados (2 altos, 1 médio: o teste de dependências pode ser contornado), viraram a tarefa 012 e um item na 010.
 
 Revisão da 003: aprovada com achados (2 médios: segredo de URL em mensagem de erro, trava com FIFO; 4 baixos), viraram a tarefa 011.
 
@@ -37,7 +39,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(004, 009, 011 em andamento) → 005 (depois de 004 e 008) → 010 (depois de 002 e 009) → 007.
+(004, 009, 011, 012 em andamento) → 005 (depois de 004 e 008) → 010 (depois de 002 e 009) → 007.
 Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências
