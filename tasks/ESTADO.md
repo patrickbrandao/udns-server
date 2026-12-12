@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 046 entregue (59f4a39): `make` recusa variáveis vindas da linha de comando, de `MAKEFLAGS` e de `--eval` (menos as cinco de release nos alvos de release), `-o`, `MAKECMDGOALS` forjado e `TOOLS_DIR`; as etapas de `check` rodam com `env -i` e uma lista fixa de variáveis (`scripts/check-env.sh`), também no gancho; `-O` aceito no make 4; selftest mostra o teste que falhou. Selftest completo: 50 casos, 0 reprovados; `make check-full` passou. Consequência: cada worktree precisa do próprio `make tools`.
 - 2026-12-12: tarefa 047 entregue (a4d9ef3 e d1d482c): SIGHUP que chega depois do pedido de encerramento não causa releitura (leitura já feita é descartada), testes que travavam reprovam em 5 s, caso do caminho de arquivo de segredo dado ≠ resolvido, mensagens próprias para `%YAML` sem `---`.
 - 2026-12-12: tarefa 048 entregue (de3bb7b): valor de chave secreta não é copiado nem gasta o orçamento de texto (tabela de vereditos sem trava publicada pelo despachante), saída idêntica à do commit pai da 042 nos 684 registros, redação de volta ao lado seguro (438 nomes voltaram a redigidos; lista `visibleNames` de nomes inteiros), teste do teto de memória volta a reprovar pelo heap, lacunas de mutação fechadas.
 - 2026-12-12: tarefa 045 entregue (74b7c9d): bloco no início do `.dockerignore` exclui cedo `node_modules`, `.cache` e `.git`; "load build context" de 10 a 20 s para 0,5 a 1,8 s; contexto e estágio `source` idênticos por SHA-256 com 27.438 e 23.549 iscas (declarado pelo implementador).
@@ -60,11 +61,12 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 046 | revisor | despachada em 2026-12-12 |
+| 049 | revisor | despachada em 2026-12-12 |
 | 050 | dados | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
+- 046 (commit 59f4a39): revisão despachada em 2026-12-12.
 - 047 (commits a4d9ef3 e d1d482c): revisão despachada em 2026-12-12.
 
 
@@ -78,6 +80,8 @@ Revisão da 048: aprovada com achados (3 baixos, tarefa 050). Saída idêntica �
 Revisão da 039: aprovada com achados (1 médio e 6 baixos, tarefa 049, junto com o achado médio da revisão da 045; depende da 046, mesmos arquivos). Selftest completa numa execução: 45 casos, todos passaram (76 min); `selftest-containers` 14/14; `make check` limpo passou (424 s); `make containers` passou; `TestFileDiskFull` roda e passa em Linux; pulos iguais à lista (darwin 5, Linux 4); falhas de teste aparecem legíveis em todos os casos plantados (pânico, `os.Exit`, compilação, corrida, `TestMain`, timeout); 14 variações de contêiner reprovam; afrouxamento do `nofile` confirmado como mínimo (PID 1 com 8191/8192; soft 5000 reprova). Buraco: o estágio `test` neutralizado com `-run '^$'` passa em `make containers` e `image-test`.
 
 Revisão da 045: aprovada com achados (1 médio do `revisor`, 1 baixo de processo). Equivalência independente: 102.044 iscas, contexto 15.424 × 15.424 arquivos e estágio `source` 16.104 × 16.104, 0 diferenças por SHA-256; worktree real (`.git` arquivo) 124 × 124; controle positivo com cinco `.dockerignore` mutados (398 a 4.118 diferenças). "load build context" 24,8 e 23,7 s → 1,2 e 1,4 s. `make containers` passou (15 subtestes). Achado médio, a entrar na tarefa que sair da revisão da 039 (mesmos arquivos de `test/containers/`, depois da 046): as iscas do teste `build-context` não pegam erro de manutenção no bloco de velocidade (acrescentar `web/dist` ao bloco ou tirar a linha `**/node_modules/**` passa no teste; entram 296 e 3.595 arquivos ignorados pelo Git) — faltam iscas com nome que uma negação traz de volta dentro de `node_modules`, `.cache`, `.git`, `web/dist`, `web/coverage`, casos no selftest e verificação estática de que cada linha do bloco tem `X/**` depois da última negação. Baixo, sem tarefa: o commit alterou o cabeçalho do `.gitignore`, autorizado pelo corpo da tarefa mas fora da lista `arquivos` (erro meu ao escrever o front matter). Não reexecutados na revisão: `make check` e build sem cache.
+
+Teste instável identificado pela 046: `TestProcessShutdownStuckFile` (`cmd/udns-server`) falhou uma vez em darwin, em 0,80 s, com a máquina carregada, antes da 047; repassado à revisão da 047.
 
 Teste instável de `cmd/udns-server` em darwin (visto pela revisão da 031 em `fe22838`): a revisão da 043 não o reproduziu em `c7eff04` (13 execuções, 12 com `-race -shuffle=on`, carga 28 a 70). Sem tarefa; a 047 guarda nome e semente se aparecer; observar no `make check-full` do fim da fase.
 
@@ -178,7 +182,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(046, 050 em andamento); fila: 049 (depende da 046). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(049, 050 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
