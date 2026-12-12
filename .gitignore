@@ -1,53 +1,105 @@
-# --- Segredos e configuração local ---
-# O .env da raiz é versionado e não contém segredos.
-.env.*
-!.env.example
-*.pem
-*.key
-*.p12
-*.pfx
-*.jks
-secrets/
+# Os padrões de segredos, dados e backups valem em qualquer pasta e em qualquer caixa: cada letra
+# aparece como [xX] (*.[kK][eE][yY] é *.key), porque o Git no Linux e o Docker diferenciam
+# maiúsculas de minúsculas. O .dockerignore repete os mesmos nomes, na mesma ordem de blocos.
+# Um arquivo de teste que precise de um destes (por exemplo, um certificado em testdata/) ganha
+# exceção própria, com o caminho completo, aqui e no .dockerignore, como a do web/.npmrc:
+# !/internal/<pacote>/testdata/<arquivo>.crt
 
-# --- Chaves, certificados e credenciais (specs/003, "Arquivos fora do Git") ---
-# Valem em qualquer pasta. Um arquivo de teste que precise de um destes (por exemplo, um
-# certificado em testdata/) ganha exceção própria, com o caminho completo, aqui e no
-# .dockerignore, como a do web/.npmrc: !/internal/<pacote>/testdata/<arquivo>.crt
-*.crt
-*.cer
-*.der
-*.p8
-*.keystore
-*.kdbx
-*.token
-id_rsa
-id_dsa
-id_ecdsa
-id_ecdsa_sk
-id_ed25519
-id_ed25519_sk
-.netrc
-.pgpass
-.git-credentials
-credentials.json
-htpasswd
-.htpasswd
+# --- Configuração local e credenciais (specs/003, "Arquivos fora do Git") ---
+# .env, .env.*, secrets/, secrets.yaml, secrets.yml, credentials.json, credentials.yaml,
+# credentials.yml, service-account.json.
+# O .env da raiz é versionado e não contém segredos; o .env.example também fica.
+.[eE][nN][vV]
+!/.env
+.[eE][nN][vV].*
+!.env.example
+[sS][eE][cC][rR][eE][tT][sS]/
+[sS][eE][cC][rR][eE][tT][sS].[yY][aA][mM][lL]
+[sS][eE][cC][rR][eE][tT][sS].[yY][mM][lL]
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[jJ][sS][oO][nN]
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[yY][aA][mM][lL]
+[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[yY][mM][lL]
+[sS][eE][rR][vV][iI][cC][eE]-[aA][cC][cC][oO][uU][nN][tT].[jJ][sS][oO][nN]
+
+# --- Chaves privadas e cofres de chaves ---
+# *.pem, *.key, *.p8, *.pk8, *.ppk, *.p12, *.pfx, *.pkcs12, *.jks, *.jceks, *.keystore, *.kdbx
+*.[pP][eE][mM]
+*.[kK][eE][yY]
+*.[pP]8
+*.[pP][kK]8
+*.[pP][pP][kK]
+*.[pP]12
+*.[pP][fF][xX]
+*.[pP][kK][cC][sS]12
+*.[jJ][kK][sS]
+*.[jJ][cC][eE][kK][sS]
+*.[kK][eE][yY][sS][tT][oO][rR][eE]
+*.[kK][dD][bB][xX]
+# Cópias com sufixo: x.pem.old, x.key.bak, x.p12.1 e semelhantes.
+*.[pP][eE][mM].*
+*.[kK][eE][yY].*
+*.[pP]8.*
+*.[pP][kK]8.*
+*.[pP][pP][kK].*
+*.[pP]12.*
+*.[pP][fF][xX].*
+
+# --- Chaves SSH ---
+# id_rsa, id_dsa, id_ecdsa, id_ecdsa_sk, id_ed25519, id_ed25519_sk e as cópias com sufixo
+# (id_rsa.old). A chave pública (id_rsa.pub) não é segredo e fica.
+[iI][dD]_[rR][sS][aA]
+[iI][dD]_[rR][sS][aA].*
+[iI][dD]_[dD][sS][aA]
+[iI][dD]_[dD][sS][aA].*
+[iI][dD]_[eE][cC][dD][sS][aA]
+[iI][dD]_[eE][cC][dD][sS][aA].*
+[iI][dD]_[eE][cC][dD][sS][aA]_[sS][kK]
+[iI][dD]_[eE][cC][dD][sS][aA]_[sS][kK].*
+[iI][dD]_[eE][dD]25519
+[iI][dD]_[eE][dD]25519.*
+[iI][dD]_[eE][dD]25519_[sS][kK]
+[iI][dD]_[eE][dD]25519_[sS][kK].*
+![iI][dD]_*.[pP][uU][bB]
+
+# --- Certificados ---
+# *.crt, *.cer, *.der
+*.[cC][rR][tT]
+*.[cC][eE][rR]
+*.[dD][eE][rR]
+
+# --- Tokens e arquivos de acesso ---
+# *.token, .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd, .npmrc, .dockercfg,
+# kubeconfig, *.ovpn
+*.[tT][oO][kK][eE][nN]
+.[nN][eE][tT][rR][cC]
+.[pP][gG][pP][aA][sS][sS]
+.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]
+[hH][tT][pP][aA][sS][sS][wW][dD]
+.[hH][tT][pP][aA][sS][sS][wW][dD]
+.[dD][oO][cC][kK][eE][rR][cC][fF][gG]
+[kK][uU][bB][eE][cC][oO][nN][fF][iI][gG]
+*.[oO][vV][pP][nN]
 # .npmrc pode guardar token de registro; o da interface é versionado e não tem segredo.
-.npmrc
+.[nN][pP][mM][rR][cC]
 !/web/.npmrc
 
 # --- Dados e volumes locais ---
+# *.db, *.db-shm, *.db-wal, *.db-journal, *.sqlite, *.sqlite3, *.mmdb
 /data/
 /volumes/
-*.db
-*.db-shm
-*.db-wal
-*.mmdb
+*.[dD][bB]
+*.[dD][bB]-[sS][hH][mM]
+*.[dD][bB]-[wW][aA][lL]
+*.[dD][bB]-[jJ][oO][uU][rR][nN][aA][lL]
+*.[sS][qQ][lL][iI][tT][eE]
+*.[sS][qQ][lL][iI][tT][eE]3
+*.[mM][mM][dD][bB]
 
 # --- Dumps e backups ---
-*.dump
-*.sql.gz
-*.bak
+# *.dump, *.sql.gz, *.bak
+*.[dD][uU][mM][pP]
+*.[sS][qQ][lL].[gG][zZ]
+*.[bB][aA][kK]
 /backups/
 
 # --- Logs, traces e debug ---

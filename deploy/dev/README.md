@@ -84,12 +84,25 @@ The image has no shell: `docker compose exec` runs only `udns-server` commands, 
 
 Every container runs as user 10001 with a read-only root, no capabilities and `no-new-privileges`, tmpfs on `/run`
 and `/tmp` (`noexec,nosuid,nodev`), no `/dev/shm` (`ipc: none`), 1 CPU, 256 MB of memory without swap, 256
-processes, 4096 (soft) and 8192 (hard) open files, and the `local` log driver with 3 files of 10 MB. Docker mounts
-the message queue file system on `/dev/mqueue`, writable by every user, even with `ipc: none`: an empty read-only
-tmpfs covers it, and the `msgqueue` limit of 0 keeps the kernel from creating a POSIX message queue. Only `/data`, a
-named volume per server, is writable, besides the tmpfs on `/run` and `/tmp`. `docker compose config` shows the
-limits of every service. To change a limit or a port for one run, set its `DEV_*` variable in the shell, which takes
-precedence over `.env`:
+processes, 4096 (soft) and 8192 (hard) open files, and the `local` log driver with 3 files of 10 MB. Only `/data`, a
+named volume per server, is writable, besides the tmpfs on `/run` and `/tmp`.
+
+The server uses no shared memory, no message queues and no semaphores, and the containers allow none of them:
+
+- `ipc: none` gives each container a private IPC namespace without `/dev/shm`.
+- The `msgqueue` limit of 0 alone keeps the kernel from creating a POSIX message queue, by `mq_open` (`EMFILE`) or
+  by a file in `/dev/mqueue`. Docker still mounts the message queue file system there, writable by every user, even
+  with `ipc: none`; the empty read-only tmpfs over it is an extra layer, which makes the mount itself read-only
+  (`EROFS`).
+- The `sysctls` set the System V IPC limits of the namespace to 0: `shmget` and `semget` fail with `EINVAL` and
+  `msgget` with `ENOSPC`. The user of the container cannot change them.
+
+Pipes, Unix and network sockets and signals still work, as do memory files (`memfd_create`) and shared anonymous
+memory, which count against the memory limit of the container. See [Docker](../../docs/docker.md) for the same
+options in `docker run`.
+
+`docker compose config` shows the limits of every service. To change a limit or a port for one run, set its `DEV_*`
+variable in the shell, which takes precedence over `.env`:
 
 ```sh
 DEV_MEM_LIMIT=512m DEV1_HTTP_PORT=12180 docker compose up -d

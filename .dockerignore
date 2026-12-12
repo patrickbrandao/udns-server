@@ -12,56 +12,103 @@
 # Inside the folders let in above, the files that Git ignores stay out too (see .gitignore):
 # a secret or a database left in cmd/, internal/ or web/ must not reach the build or its
 # cache. These lines come after the allowlist, so they win over it.
+#
+# The patterns of secrets, data and backups match in any case: each letter is written as
+# [xX] (**/*.[kK][eE][yY] is **/*.key), because Docker and Git on Linux tell upper case from
+# lower case. .gitignore has the same names, in blocks in the same order. A test file that
+# needs one of them gets an exception with its full path, here and in .gitignore, like the
+# one for web/.npmrc below: !internal/<package>/testdata/<file>.crt
 
-# Secrets and local configuration
-**/.env
-**/.env.*
-**/*.pem
-**/*.key
-**/*.p12
-**/*.pfx
-**/*.jks
-**/secrets
+# Local configuration and credentials: .env, .env.*, secrets, secrets.yaml, secrets.yml,
+# credentials.json, credentials.yaml, credentials.yml, service-account.json
+**/.[eE][nN][vV]
+**/.[eE][nN][vV].*
+**/[sS][eE][cC][rR][eE][tT][sS]
+**/[sS][eE][cC][rR][eE][tT][sS].[yY][aA][mM][lL]
+**/[sS][eE][cC][rR][eE][tT][sS].[yY][mM][lL]
+**/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[jJ][sS][oO][nN]
+**/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[yY][aA][mM][lL]
+**/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[yY][mM][lL]
+**/[sS][eE][rR][vV][iI][cC][eE]-[aA][cC][cC][oO][uU][nN][tT].[jJ][sS][oO][nN]
 
-# Keys, certificates and credentials. A test file that needs one gets an exception with its
-# full path, here and in .gitignore, like the one for web/.npmrc below.
-**/*.crt
-**/*.cer
-**/*.der
-**/*.p8
-**/*.keystore
-**/*.kdbx
-**/*.token
-**/id_rsa
-**/id_dsa
-**/id_ecdsa
-**/id_ecdsa_sk
-**/id_ed25519
-**/id_ed25519_sk
-**/.netrc
-**/.pgpass
-**/.git-credentials
-**/credentials.json
-**/htpasswd
-**/.htpasswd
+# Private keys and key stores: *.pem, *.key, *.p8, *.pk8, *.ppk, *.p12, *.pfx, *.pkcs12,
+# *.jks, *.jceks, *.keystore, *.kdbx
+**/*.[pP][eE][mM]
+**/*.[kK][eE][yY]
+**/*.[pP]8
+**/*.[pP][kK]8
+**/*.[pP][pP][kK]
+**/*.[pP]12
+**/*.[pP][fF][xX]
+**/*.[pP][kK][cC][sS]12
+**/*.[jJ][kK][sS]
+**/*.[jJ][cC][eE][kK][sS]
+**/*.[kK][eE][yY][sS][tT][oO][rR][eE]
+**/*.[kK][dD][bB][xX]
+# Copies with a suffix: x.pem.old, x.key.bak, x.p12.1 and the like.
+**/*.[pP][eE][mM].*
+**/*.[kK][eE][yY].*
+**/*.[pP]8.*
+**/*.[pP][kK]8.*
+**/*.[pP][pP][kK].*
+**/*.[pP]12.*
+**/*.[pP][fF][xX].*
+
+# SSH keys: id_rsa, id_dsa, id_ecdsa, id_ecdsa_sk, id_ed25519, id_ed25519_sk and the copies
+# with a suffix (id_rsa.old). The public key (id_rsa.pub) is not a secret and reaches the
+# build, but only from the folders of the allowlist: an exception with **/ would also let in
+# the ones in folders that the allowlist leaves out, such as tmp/.
+**/[iI][dD]_[rR][sS][aA]
+**/[iI][dD]_[rR][sS][aA].*
+**/[iI][dD]_[dD][sS][aA]
+**/[iI][dD]_[dD][sS][aA].*
+**/[iI][dD]_[eE][cC][dD][sS][aA]
+**/[iI][dD]_[eE][cC][dD][sS][aA].*
+**/[iI][dD]_[eE][cC][dD][sS][aA]_[sS][kK]
+**/[iI][dD]_[eE][cC][dD][sS][aA]_[sS][kK].*
+**/[iI][dD]_[eE][dD]25519
+**/[iI][dD]_[eE][dD]25519.*
+**/[iI][dD]_[eE][dD]25519_[sS][kK]
+**/[iI][dD]_[eE][dD]25519_[sS][kK].*
+!cmd/**/[iI][dD]_*.[pP][uU][bB]
+!internal/**/[iI][dD]_*.[pP][uU][bB]
+!web/**/[iI][dD]_*.[pP][uU][bB]
+
+# Certificates: *.crt, *.cer, *.der
+**/*.[cC][rR][tT]
+**/*.[cC][eE][rR]
+**/*.[dD][eE][rR]
+
+# Tokens and access files: *.token, .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd,
+# .dockercfg, kubeconfig, *.ovpn, .npmrc
+**/*.[tT][oO][kK][eE][nN]
+**/.[nN][eE][tT][rR][cC]
+**/.[pP][gG][pP][aA][sS][sS]
+**/.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]
+**/[hH][tT][pP][aA][sS][sS][wW][dD]
+**/.[hH][tT][pP][aA][sS][sS][wW][dD]
+**/.[dD][oO][cC][kK][eE][rR][cC][fF][gG]
+**/[kK][uU][bB][eE][cC][oO][nN][fF][iI][gG]
+**/*.[oO][vV][pP][nN]
 # An .npmrc may hold a registry token. The one of the web interface is versioned, holds no
 # secret, and the Dockerfile needs it.
-**/.npmrc
+**/.[nN][pP][mM][rR][cC]
 !web/.npmrc
 
-# Local data (the folders /data, /volumes, /backups and /tmp of the root are already out)
-**/*.db
-**/*.db-shm
-**/*.db-wal
-**/*.db-journal
-**/*.sqlite
-**/*.sqlite3
-**/*.mmdb
+# Local data (the folders /data, /volumes, /backups and /tmp of the root are already out):
+# *.db, *.db-shm, *.db-wal, *.db-journal, *.sqlite, *.sqlite3, *.mmdb
+**/*.[dD][bB]
+**/*.[dD][bB]-[sS][hH][mM]
+**/*.[dD][bB]-[wW][aA][lL]
+**/*.[dD][bB]-[jJ][oO][uU][rR][nN][aA][lL]
+**/*.[sS][qQ][lL][iI][tT][eE]
+**/*.[sS][qQ][lL][iI][tT][eE]3
+**/*.[mM][mM][dD][bB]
 
-# Dumps and backups
-**/*.dump
-**/*.sql.gz
-**/*.bak
+# Dumps and backups: *.dump, *.sql.gz, *.bak
+**/*.[dD][uU][mM][pP]
+**/*.[sS][qQ][lL].[gG][zZ]
+**/*.[bB][aA][kK]
 
 # Logs, traces and debug
 **/*.log

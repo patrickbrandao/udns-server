@@ -32,15 +32,35 @@ docker run --rm ghcr.io/patrickbrandao/udns-server group secret
 ```
 
 Run the container with a read-only root and no capabilities. The server needs to write only to `/data`, which must
-be writable by user 10001; a named volume gets the right owner from the image. `--ipc none` leaves out `/dev/shm`,
-a writable tmpfs that Docker otherwise mounts in every container. Docker still mounts the message queue file system
-on `/dev/mqueue`, writable by every user: the read-only tmpfs over it and `--ulimit msgqueue=0`, which keeps the
-kernel from creating a POSIX message queue, close it. The server uses neither shared memory nor message queues.
+be writable by user 10001; a named volume gets the right owner from the image. The server uses no shared memory, no
+message queues and no semaphores, so the example below closes them all:
+
+- `--ipc none` gives the container a private IPC namespace without `/dev/shm`, the writable tmpfs that Docker
+  otherwise mounts in every container.
+- `--ulimit msgqueue=0` alone keeps the kernel from creating a POSIX message queue, by `mq_open` or by a file in
+  `/dev/mqueue`. Docker still mounts the message queue file system on `/dev/mqueue`, writable by every user; the
+  read-only tmpfs over it is an extra layer, which makes the mount itself read-only.
+- The `--sysctl kernel.*` options set the System V IPC limits of that private namespace to 0. They apply to this
+  container only, and its user cannot change them. Without them, user 10001 can create shared memory segments,
+  message queues and semaphores, up to the default limits of the kernel.
+
+| Inter-process resource | In the container |
+|---|---|
+| `/dev/shm` | does not exist |
+| POSIX message queue, by `mq_open` | refused (`EMFILE`) |
+| POSIX message queue, by a file in `/dev/mqueue` | refused (`EROFS`, read-only file system) |
+| System V shared memory (`shmget`) | refused (`EINVAL`) |
+| System V message queues (`msgget`) | refused (`ENOSPC`) |
+| System V semaphores (`semget`) | refused (`EINVAL`) |
+| Pipes, Unix and network sockets, signals | allowed |
+| Memory files (`memfd_create`), shared anonymous memory | allowed; counted in the memory limit of the container |
 
 ```sh
 docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privileges:true --ipc none \
   --tmpfs /run:rw,noexec,nosuid,nodev --tmpfs /tmp:rw,noexec,nosuid,nodev \
   --tmpfs /dev/mqueue:ro,noexec,nosuid,nodev,size=4k,mode=0555 --ulimit msgqueue=0 \
+  --sysctl kernel.shmmax=0 --sysctl kernel.shmall=0 --sysctl kernel.shmmni=0 \
+  --sysctl kernel.msgmax=0 --sysctl kernel.msgmnb=0 --sysctl kernel.msgmni=0 --sysctl 'kernel.sem=0 0 0 0' \
   --cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
   --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
   -v udns-data:/data -p 53:2053/udp -p 53:2053/tcp \
@@ -57,6 +77,12 @@ docker build -t udns-server:local .
 The build runs `go vet` and every Go test on Linux, as user 10001 and without network access to module proxies,
 before it compiles the binary: a failing test stops the build. The web interface is built with `npm ci` and
 `npm run build` and embedded in the binary.
+
+The build context is an allowlist, in `.dockerignore`: only `go.mod`, `go.sum`, `cmd/`, `internal/`, `web/` and the
+configuration example reach the build. Inside those folders, the names that Git ignores stay out too: keys,
+certificates, credentials, `.env` files, databases, backups, logs and build output. The names of keys, certificates,
+credentials, databases and backups match in any case (`id_rsa`, `ID_RSA`, `x.key.old`). Public keys (`id_rsa.pub`)
+are not left out.
 
 A release build passes the version, the commit and the commit date in UTC, shown by `udns-server version` and in
 the image labels. Without them, the version is `dev` and the commit and date are `unknown`:

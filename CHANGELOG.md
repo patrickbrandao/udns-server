@@ -85,3 +85,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Configuration: a value written on the line below its key, even after a comment, and a list item below its `-` are
   refused, so that the line below can no longer become the value; a long list on one line is checked in linear time
   again (a 1 MiB file loads in well under a second); a UTF-32 file is named as such.
+- Docker: the containers can no longer create System V shared memory, message queues or semaphores (IPC limits of 0
+  in `sysctls` and `--sysctl`); names of keys, certificates, credentials, `.env` files, databases and backups are
+  kept out of Git and of the build context in any case (`ID_RSA`, `X.KEY`), with more names (`*.ppk`, `*.pk8`,
+  `*.pkcs12`, `*.jceks`, `*.ovpn`, `kubeconfig`, `.dockercfg`, `secrets.yaml`, `credentials.yaml`, copies such as
+  `id_rsa.old` and `x.key.bak`); Git also ignores `.env` in subfolders and `*.sqlite` files, as the build already did.

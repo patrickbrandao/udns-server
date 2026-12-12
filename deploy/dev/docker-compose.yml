@@ -24,20 +24,32 @@ x-server: &server
     nofile:
       soft: ${DEV_NOFILE_SOFT:?set DEV_NOFILE_SOFT in .env}
       hard: ${DEV_NOFILE_HARD:?set DEV_NOFILE_HARD in .env}
-    # No POSIX message queues: the kernel refuses to create one, by mq_open or by a file
-    # in /dev/mqueue. The server does not use them.
+    # No POSIX message queues. This limit alone makes the kernel refuse to create one, by
+    # mq_open or by a file in /dev/mqueue. The server does not use them.
     msgqueue: 0
   # Read-only root, unprivileged user, no capabilities. Writes go only to /data and to the
   # tmpfs on /run and /tmp. A private IPC namespace without /dev/shm: the writable 64 MB
   # tmpfs that Docker mounts there by default does not exist. Docker still mounts the
-  # message queue file system, writable by every user, on /dev/mqueue; an empty read-only
-  # tmpfs covers it.
+  # message queue file system on /dev/mqueue, writable by every user; the empty read-only
+  # tmpfs below covers it, so the mount itself is read-only too (the msgqueue limit above
+  # already refuses new queues).
   read_only: true
   user: "10001:10001"
   cap_drop: [ALL]
   security_opt:
     - no-new-privileges:true
   ipc: none
+  # No System V IPC either: limits of 0 in the private IPC namespace make shmget, msgget,
+  # msgsnd and semget fail, so no process can hold shared memory, message queues or
+  # semaphores. The server uses none of them. The user cannot change these values.
+  sysctls:
+    kernel.shmmax: 0
+    kernel.shmall: 0
+    kernel.shmmni: 0
+    kernel.msgmax: 0
+    kernel.msgmnb: 0
+    kernel.msgmni: 0
+    kernel.sem: "0 0 0 0"
   tmpfs:
     - /run:rw,noexec,nosuid,nodev,size=16m
     - /tmp:rw,noexec,nosuid,nodev,size=16m
