@@ -59,18 +59,22 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 045 | api | despachada em 2026-12-12 |
 | 046 | revisor | despachada em 2026-12-12 |
+| 047 | api | despachada em 2026-12-12 |
+| 048 | dados | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 039 (commit fe13e2d): revisão despachada em 2026-12-12.
-- 042 (commit 749f096): revisão despachada em 2026-12-12.
-- 043 (commit c7eff04): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 043: aprovada com achados (4 baixos, tarefa 047). Em 1.140 execuções com o sinal depois da assinatura (binário com marcador), toda falha real da partida saiu com código 1, mensagem inteira e registro; nenhuma morte pelo sinal depois da assinatura; pior tempo do sinal ao fim 6,35 s; rajadas de até 556 mil sinais com código 0; os 4.206 pontos de código recusados sem eco (conjunto derivado de forma independente); 544 arquivos de configuração antigos, nenhum passou a ser aceito; `make check` passou. Fatos: `GOOS=windows` não compila (`syscall.O_NOFOLLOW`), como antes.
+
+Revisão da 042: aprovada com achados (1 médio e 3 baixos, tarefa 048). Memória: razão heap/cobrado 1,000 com população de 1.400 registros ou mais; pior caso com os quatro destinos travados 94,9 MiB (macOS) e 83,8 MiB (Linux), limite 116; `Log` sem trava, p99 de 1,3 a 5,4 µs em Linux; tabela do registro típico confere (201 caracteres); 79 × 15 grafias sem segredo visível; injeção pela zona de IP reproduzida no pai e corrigida; `make check` passou. Regressão: valor redigido grande consome o orçamento de texto e os campos seguintes somem sem `truncated` (não vaza segredo). Redação aberta além do pedido (`api_key_hash`, `token_start` e cerca de 150 nomes).
 
 Revisão da 031: aprovada com achados (2 médios e 4 baixos do `revisor`, tarefa 046; 1 médio do `api`, teste instável de `cmd/udns-server` em darwin sob carga, medido em `fe22838`, antes da 043 — repassado à revisão da 043). As seis proteções novas funcionam e cada uma reprova no selftest quando desfeita (6 mutações). Modos deliberados de aprovar com defeito: variáveis na linha de comando do make (`CHECK_STEPS=`), `TOOLS_DIR` do ambiente com ferramentas falsas (passa pelo gancho), `make -o check check`. Nenhum pulo acidental. Selftest completo numa execução: 39 casos, 3 reprovados pelo teste instável do produto, nenhum pela proteção em teste; 83 min sob carga. `make check` limpo passou (7 min).
 
@@ -165,7 +169,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(045, 046 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(045, 046, 047, 048 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

@@ -157,6 +157,11 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   trabalha com 8191 de 8192. A verificação exige o limite rígido exato e aceita, no flexível, 4096 ou o rígido menos
   um. Motivo: o valor flexível exato é impossível de observar num processo Go; o teto que protege a máquina é o
   rígido.
+- **Conjunto de pontos de código recusados (2026-12-12, revisão da 043):** além da propriedade
+  `Default_Ignorable_Code_Point` (4.174 pontos no Unicode 17.0.0), são recusados 32 pontos de formato invisíveis que
+  a propriedade exclui: U+0600–0605, U+06DD, U+070F, U+0890, U+0891, U+08E2, U+FFF9–FFFB, U+110BD, U+110CD e
+  U+13430–1343F. Consequência aceita: nome de usuário em árabe com sinal de número (U+0600) ou fim de aia (U+06DD)
+  é recusado, com mensagem que aponta o caractere.
 
 ## Motivo
 
