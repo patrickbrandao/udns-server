@@ -162,6 +162,15 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   a propriedade exclui: U+0600–0605, U+06DD, U+070F, U+0890, U+0891, U+08E2, U+FFF9–FFFB, U+110BD, U+110CD e
   U+13430–1343F. Consequência aceita: nome de usuário em árabe com sinal de número (U+0600) ou fim de aia (U+06DD)
   é recusado, com mensagem que aponta o caractere.
+- **Limite da verificação local (2026-12-12, revisão da 046):** `make check` e o gancho `pre-push` protegem contra
+  engano e contra o ambiente de quem roda: nenhuma variável (do shell, da linha de comando do make, de `MAKEFLAGS`,
+  do Git) e nenhuma opção do make faz a verificação dizer que passou sem rodar as etapas sobre o conteúdo do commit.
+  Ficam fora, por serem equivalentes a não rodar a verificação: `git push --no-verify` e `core.hooksPath`,
+  `make -f` e um `GNUmakefile` não versionado, programa falso no `PATH`, arquivos de configuração em `HOME`
+  (`~/.npmrc`, `~/.gitconfig`, `~/.docker`), e a alteração deliberada de arquivos não versionados que a
+  verificação usa (`.githooks/pre-push` instalado e `.tools/`). O gancho usa os scripts do commit verificado, não
+  os da árvore de trabalho. A documentação lista esses limites, e a integração contínua (D-0033, pendência do
+  usuário) é o que os cobre.
 
 ## Motivo
 

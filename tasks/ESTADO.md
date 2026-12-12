@@ -67,13 +67,14 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 046 (commit 59f4a39): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 046: REPROVADA (1 alto, 2 médios, 3 baixos; tarefa 052, depende da 049, mesmos arquivos). O uso normal não quebrou (`make check` 80 s, `make check-full`, gancho, `dist`, `dev-up`, opções `-j -k -s`) e os 9 casos novos do selftest passam, com 4 mutações acusadas; por isso não houve reversão (o estado anterior é mais fraco). Furos: as variáveis da própria guarda são trocáveis (`make check MAKE_GUARDED_GOALS= CHECK_STEPS=tidy` imprime a linha de sucesso com defeito plantado); o gancho segue `GIT_WORK_TREE` e `GIT_CONFIG_*` do shell do envio e usa `check-env.sh` da árvore de trabalho (alterado sem commit, deixa passar); `-o` escapa no macOS com argumento terminado em espaço; a documentação promete o que não se cumpre. Limite do que a verificação cobre registrado em D-0053 ("Limite da verificação local").
 
 Revisão da 047: aprovada com achados (4 baixos e 2 observações, tarefa 051). Releitura descartada sem efeito em 320 execuções (nenhum registro, nenhum nível aplicado, código 0); rajadas 36/36 com a configuração final certa; 60 SIGHUP isolados, 60 registros; nenhuma releitura depois de `stopping`; nenhum cenário acima de 10 s (FIFO como configuração ou arquivo de segredo é recusado antes de abrir; pior caso com leitura de 835 KB em andamento 703 ms); tempos documentados inalterados; 13 execuções do pacote sob carga sem reprovação (o teste mais lento sob o limite de 5 s levou 0,60 s); 674 + 77 arquivos de configuração, nenhum mudou de lado; `make check` passou. `TestProcessShutdownStuckFile` não reproduziu a falha (20 isoladas + 13 completas).
 
@@ -184,7 +185,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(049, 050, 051 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(049, 050, 051 em andamento); fila: 052 (depende da 049). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
