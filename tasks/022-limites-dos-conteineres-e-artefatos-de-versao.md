@@ -1,8 +1,8 @@
 ---
 id: "022"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: sub-agente revisor (sessão autônoma)
+reservada-em: 2026-12-12
 papel: revisor
 fase: F0
 spec: specs/003-infraestrutura-e-operacao.md
