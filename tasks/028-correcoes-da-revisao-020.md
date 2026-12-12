@@ -6,7 +6,7 @@ reservada-em:
 papel: dados
 fase: F0
 spec: specs/014-logs-e-metricas.md
-depende-de: ["024"]
+depende-de: []
 arquivos: [internal/log/, docs/logging.md, CHANGELOG.md]
 ---
 
@@ -40,6 +40,12 @@ de um arquivo de log impede a partida, com código 1. A pasta de logs pode ser u
    apagar, e nada o limpa. A partida remove as sobras antigas.
 6. `Shutdown` chamado de novo depois de uma chamada que desistiu devolve `nil`, embora haja descartes. Devolver o
    mesmo erro da primeira.
+
+7. Pendência da tarefa 024 (`70da1aa`): as palavras `keys` e `api_keys` ficaram fora da redação por nome, porque
+   `cmd/udns-server` registrava um campo de log chamado `keys`; o teste `TestIsSecretKey/keys` está pulado. A tarefa
+   029 renomeia esse campo. Depois que a 029 estiver no `main` (o arquivo dela some de `tasks/`), acrescentar `keys`
+   à lista de palavras secretas e reativar o teste, conferindo que `go test ./cmd/udns-server/` continua passando. Se
+   a 029 ainda não tiver entrado quando o resto estiver pronto, esperar; não entregar com o teste pulado.
 
 ## Critérios de aceite
 

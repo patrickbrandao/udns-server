@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 024 entregue (70da1aa): cobrança pelo tamanho real nas filas de saída e de entrada, máximo de 64 campos, redação por palavra, arquivos de serviço protegidos de enxurrada de consultas, truncamento do arquivo ativo vencido. Pendente: palavra `keys` na redação (campo renomeado pela 029, palavra incluída pela 028).
 - 2026-12-12: tarefa 026 entregue (bbe620c): `/dev/mqueue` fechado (tmpfs somente leitura e `msgqueue: 0`), mais padrões de segredo fora do Git e do build, `**/.grill`. Resíduo anotado pelo agente: IPC System V continua disponível no namespace privado (não é escrita em arquivo).
 - 2026-12-12: tarefa 010 entregue (e08d363): `make check` com testes também em contêiner Linux (exige Docker), lint para darwin e linux sem exceções, `tidy`, `compile`, gancho que verifica o commit em cópia limpa; `make check-selftest` e `make check-full` com `vuln-full` e `web-browser`.
 - 2026-12-12: tarefa 027 entregue (e03f223): valor escalar de várias linhas recusado em qualquer chave, na leitura do arquivo; caracteres de controle recusados em chaves não secretas; nome de variável `UDNS_*` inválido não é mostrado.
@@ -40,13 +41,15 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 022 | revisor | despachada em 2026-12-12 |
 | 029 | api | despachada em 2026-12-12 |
-| 024 | dados | despachada em 2026-12-12 |
+| 028 | dados | despachada em 2026-12-12 |
 | 030 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
+- 024 (commit 70da1aa): revisão despachada em 2026-12-12.
 
-A revisar quando chegarem: 022, 024, 029, 030.
+
+A revisar quando chegarem: 022, 028, 029, 030.
 
 
 Revisão da 026: aprovada com achados (2 baixos: padrões de segredo só em minúsculas; texto sobre as duas opções de `/dev/mqueue`). Viraram a tarefa 032, com o fechamento da IPC System V. Critério de Docker da F0 provado de novo: três `healthy`, logs nos dois destinos, parada em 0,48 a 0,53 s com código 0; 2226 pastas percorridas, escrita só em `/data`, `/run` e `/tmp`.
@@ -106,7 +109,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(022, 024, 029, 030 em andamento) → 032 (api, aguardando vaga) → 028 (dados, depois da 024) → 031 (revisor, depois da 022)
+(022, 028, 029, 030 em andamento) → 032 (api, aguardando vaga) → 031 (revisor, depois da 022)
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
