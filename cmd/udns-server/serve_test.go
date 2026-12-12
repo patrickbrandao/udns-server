@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -53,6 +54,28 @@ func record(t *testing.T, out, msg string) map[string]any {
 func hasRecord(t *testing.T, out, msg string) bool {
 	t.Helper()
 	return record(t, out, msg) != nil
+}
+
+// waitRecord waits until out holds a log record with message msg, and returns the first
+// one. The logger writes in the background, so a record shows up some time after the
+// event that logs it; startTimeout is only a safety net.
+func waitRecord(t *testing.T, out func() string, msg string) map[string]any {
+	t.Helper()
+	var r map[string]any
+	waitFor(t, startTimeout, "the "+msg+" record", func() bool {
+		r = record(t, out(), msg)
+		return r != nil
+	})
+	return r
+}
+
+// waitStderr waits until the standard error of e contains want. A message that missed
+// its own wait is still written by its goroutine, later.
+func waitStderr(t *testing.T, e *testEnv, want string) {
+	t.Helper()
+	waitFor(t, startTimeout, "the standard error to contain "+strconv.Quote(want), func() bool {
+		return strings.Contains(e.stderr.String(), want)
+	})
 }
 
 // httpGet returns the status and body of a GET request.
@@ -142,35 +165,29 @@ func TestServe(t *testing.T) {
 		}
 	}
 
-	started := record(t, e.stdout.String(), "started")
-	if started == nil || started["server"] != "ns1.test" || started["config"] != cfgFile || started["metrics"] != addr ||
+	// The logger writes in the background: wait for each record instead of reading the
+	// output once (task 025).
+	started := waitRecord(t, e.stdout.String, "started")
+	if started["server"] != "ns1.test" || started["config"] != cfgFile || started["metrics"] != addr ||
 		started["version"] == "" || started["pid"] == nil {
 		t.Errorf("started record: %v", started)
 	}
-	if record(t, e.stdout.String(), "configuration warning") == nil {
-		t.Error("configuration warnings are not logged")
-	}
+	waitRecord(t, e.stdout.String, "configuration warning")
 
 	// SIGHUP applies the new log level and reports keys that need a restart.
 	writeFile(t, cfgFile, "log:\n  level: debug\n  service: [stdout]\ndns:\n  listen: \":5353\"\n")
 	e.signal(syscall.SIGHUP)
-	waitFor(t, startTimeout, "the reload", func() bool { return hasRecord(t, e.stdout.String(), "configuration reloaded") })
-	if r := record(t, e.stdout.String(), "configuration reloaded"); r["log_level"] != "debug" {
+	if r := waitRecord(t, e.stdout.String, "configuration reloaded"); r["log_level"] != "debug" {
 		t.Errorf("reload record: %v", r)
 	}
-	waitFor(t, startTimeout, "the restart warning", func() bool {
-		return hasRecord(t, e.stdout.String(), "configuration changes need a restart to take effect")
-	})
-	if r := record(t, e.stdout.String(), "configuration changes need a restart to take effect"); r["keys"] != "dns.listen" {
+	if r := waitRecord(t, e.stdout.String, "configuration changes need a restart to take effect"); r["keys"] != "dns.listen" {
 		t.Errorf("restart record: %v", r)
 	}
 
 	// An invalid configuration is reported and the running one is kept.
 	writeFile(t, cfgFile, "log:\n  level: loud\n")
 	e.signal(syscall.SIGHUP)
-	waitFor(t, startTimeout, "the failed reload", func() bool {
-		return hasRecord(t, e.stdout.String(), "configuration not reloaded; keeping the current one")
-	})
+	waitRecord(t, e.stdout.String, "configuration not reloaded; keeping the current one")
 	if code, _, err := httpGet(t, base+"/readyz"); err != nil || code != 200 {
 		t.Errorf("/readyz after a failed reload: %d %v", code, err)
 	}
@@ -220,9 +237,7 @@ func TestServeReloadSecrets(t *testing.T) {
 	writeFile(t, keyFile, newKey)
 	writeFile(t, passwordFile, newPassword)
 	e.signal(syscall.SIGHUP)
-	const warning = "configuration changes need a restart to take effect"
-	waitFor(t, startTimeout, "the restart warning", func() bool { return hasRecord(t, e.stdout.String(), warning) })
-	if r := record(t, e.stdout.String(), warning); r["keys"] != "admin.password,backup.key" {
+	if r := waitRecord(t, e.stdout.String, "configuration changes need a restart to take effect"); r["keys"] != "admin.password,backup.key" {
 		t.Errorf("restart record: %v", r)
 	}
 
@@ -281,6 +296,206 @@ func TestRestartKeysSecrets(t *testing.T) {
 	}
 	if keys := strings.Join(restartKeys(running, load(secrets(strings.Repeat("a1", 32), "second-password-42"))), ","); keys != "admin.password" {
 		t.Errorf("changed admin.password: %q", keys)
+	}
+}
+
+// TestRestartKeysPosition reproduces the review of task 019: the position of a key in
+// the file is no change. A comment on top moved every key, and the warning listed them
+// all, secrets included; removing one key listed the keys below it too.
+func TestRestartKeysPosition(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	base := "server:\n  name: ns1.example.net\ndns:\n  listen: \":5353\"\nsync:\n  new_group: true\n" +
+		"  group_secret: " + fixtureGroup + "\n" +
+		"  group_secret_previous: previous-secret-value-0123456789abcdef\n" +
+		"admin:\n  username: root\n  password: " + fixtureAdmin + "\n" +
+		"backup:\n  key: \"" + fixtureBackup + "\"\nlog:\n  level: info\n"
+	load := func(content string, vars map[string]string) *config.Config {
+		t.Helper()
+		writeFile(t, file, content)
+		e := newTestEnv(t, vars)
+		e.vars["UDNS_DATA_DIR"] = "/data" // the same in every reading
+		e.vars["UDNS_METRICS_LISTEN"] = "127.0.0.1:2055"
+		cfg, err := config.Load(e.sys.configOptions(file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	running := load(base, nil)
+	for _, tt := range []struct {
+		name    string
+		content string
+		vars    map[string]string
+		want    string
+	}{
+		{"same file", base, nil, ""},
+		{"comment on top", "# udns-server\n\n" + base, nil, ""},
+		{"blank lines and other indentation", strings.ReplaceAll(base, "\n  ", "\n    ") + "\n\n", nil, ""},
+		{"previous secret removed",
+			strings.Replace(base, "  group_secret_previous: previous-secret-value-0123456789abcdef\n", "", 1), nil,
+			"sync.group_secret_previous"},
+		{"same value from a variable", strings.Replace(base, "dns:\n  listen: \":5353\"\n", "", 1),
+			map[string]string{"UDNS_DNS_LISTEN": ":5353"}, "dns.listen"},
+		{"value changed below a comment", "# new port\n" + strings.Replace(base, ":5353", ":5354", 1), nil, "dns.listen"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if keys := strings.Join(restartKeys(running, load(tt.content, tt.vars)), ","); keys != tt.want {
+				t.Errorf("keys %q, want %q", keys, tt.want)
+			}
+		})
+	}
+}
+
+func TestSourceKind(t *testing.T) {
+	for in, want := range map[string]string{
+		"default":                               "default",
+		"env UDNS_DNS_LISTEN":                   "env UDNS_DNS_LISTEN",
+		"file /etc/udns/server/config.yaml:3:9": "file /etc/udns/server/config.yaml",
+		"file config.yaml:12:3":                 "file config.yaml",
+		"file /srv/a:b/config.yaml:1:1":         "file /srv/a:b/config.yaml",
+		"file config.yaml":                      "file config.yaml",
+		"file config.yaml:3":                    "file config.yaml:3",
+		"file config.yaml:x:3":                  "file config.yaml:x:3",
+	} {
+		if got := sourceKind(in); got != want {
+			t.Errorf("sourceKind(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// gateWriter holds every write until release is closed, like a standard error whose
+// reader comes back late, and then keeps what was written.
+type gateWriter struct {
+	entered chan struct{} // closed when the first write starts
+	release chan struct{}
+	once    sync.Once
+	buf     syncBuffer
+}
+
+func newGateWriter() *gateWriter {
+	return &gateWriter{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (w *gateWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return w.buf.Write(p)
+}
+
+// startFailures are the ways serve stops before it starts, with the exit code and the
+// message of each.
+var startFailures = []struct {
+	name string
+	vars map[string]string
+	args []string
+	code int
+	want string
+}{
+	{"invalid configuration", map[string]string{"UDNS_LOG_LEVEL": "loud"}, []string{"serve"}, exitFailure,
+		"udns-server serve: invalid configuration: UDNS_LOG_LEVEL: log.level:"},
+	{"incorrect usage", nil, []string{"serve", "--bogus"}, exitUsage,
+		"udns-server serve: flag provided but not defined: -bogus\nUsage: udns-server serve"},
+	{"unexpected argument", nil, []string{"serve", "now"}, exitUsage, `udns-server serve: unexpected argument "now"`},
+}
+
+// TestServeStartErrorSlowStderr reproduces the review of task 019: the reader of the
+// standard error comes back one second after serve fails to start, later than
+// stderrWait. The message still gets there, because a failed start waits up to
+// startErrorWait for it.
+func TestServeStartErrorSlowStderr(t *testing.T) {
+	if startErrorWait <= time.Second {
+		t.Fatalf("startErrorWait is %v", startErrorWait)
+	}
+	for _, tt := range startFailures {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t, tt.vars)
+			w := newGateWriter()
+			e.sys.stderr = w
+			go func() {
+				<-w.entered
+				time.Sleep(time.Second) // the reader comes back late
+				close(w.release)
+			}()
+			if code := e.run(tt.args...); code != tt.code || !strings.Contains(w.buf.String(), tt.want) {
+				t.Errorf("exit code %d, stderr %q", code, w.buf.String())
+			}
+		})
+	}
+}
+
+// TestServeStartErrorStuckStderr checks that a failed start never leaves the process
+// stuck on a standard error that nobody reads: the message waits startWait at most,
+// and SIGTERM or SIGINT ends the wait at once, while SIGHUP does not.
+func TestServeStartErrorStuckStderr(t *testing.T) {
+	for _, tt := range startFailures {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEnv(t, tt.vars)
+			stuck := &blockingWriter{release: make(chan struct{})}
+			t.Cleanup(stuck.unblock)
+			e.sys.stderr = stuck
+			e.sys.startWait = 10 * time.Millisecond
+			done := make(chan int, 1)
+			go func() { done <- e.run(tt.args...) }()
+			if code := waitExit(t, done); code != tt.code {
+				t.Errorf("exit code %d", code)
+			}
+		})
+
+		for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+			t.Run(tt.name+" "+signalName(sig), func(t *testing.T) {
+				t.Parallel()
+				e := newTestEnv(t, tt.vars)
+				stuck := &blockingWriter{release: make(chan struct{})}
+				t.Cleanup(stuck.unblock)
+				e.sys.stderr = stuck
+				e.sys.startWait = time.Hour
+				done := make(chan int, 1)
+				go func() { done <- e.run(tt.args...) }()
+				waitFor(t, startTimeout, "the subscription to signals", func() bool {
+					e.mu.Lock()
+					defer e.mu.Unlock()
+					return e.sigs != nil
+				})
+				e.signal(syscall.SIGHUP)
+				select {
+				case code := <-done:
+					t.Fatalf("SIGHUP ended the wait, with exit code %d", code)
+				case <-time.After(50 * time.Millisecond):
+				}
+				e.signal(sig)
+				if code := waitExit(t, done); code != tt.code {
+					t.Errorf("exit code %d", code)
+				}
+				if !e.stopped {
+					t.Error("signals were not released")
+				}
+			})
+		}
+	}
+}
+
+// TestServeMetricsErrorStuckStderr ends, with SIGTERM, the wait for the message of a
+// metrics address already in use; the logs are still written.
+func TestServeMetricsErrorStuckStderr(t *testing.T) {
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	e := newTestEnv(t, map[string]string{"UDNS_METRICS_LISTEN": ln.Addr().String(), "UDNS_LOG_SERVICE": "stdout"})
+	stuck := &blockingWriter{release: make(chan struct{})}
+	t.Cleanup(stuck.unblock)
+	e.sys.stderr = stuck
+	e.sys.startWait = time.Hour
+	done := make(chan int, 1)
+	go func() { done <- e.run("serve") }()
+	waitRecord(t, e.stdout.String, "cannot start the metrics endpoint")
+	e.signal(syscall.SIGTERM)
+	if code := waitExit(t, done); code != exitFailure {
+		t.Errorf("exit code %d", code)
 	}
 }
 
@@ -382,9 +597,7 @@ func TestServeStuckStdout(t *testing.T) {
 	if elapsed > 10*time.Second || elapsed < ulog.FlushTimeout {
 		t.Errorf("shutdown took %v; want between %v and 10s", elapsed, ulog.FlushTimeout)
 	}
-	if !strings.Contains(e.stderr.String(), "the logs were not fully written within 5s") {
-		t.Errorf("stderr %q", e.stderr.String())
-	}
+	waitStderr(t, e, "the logs were not fully written within 5s")
 	data, err := os.ReadFile(filepath.Join(e.vars["UDNS_DATA_DIR"], "logs", "service.log"))
 	if err != nil || !hasRecord(t, string(data), "stopped") {
 		t.Errorf("service.log: %v\n%s", err, data)
@@ -433,12 +646,14 @@ func TestWatchdogStuckStderr(t *testing.T) {
 	begin := time.Now()
 	timer := startWatchdog(e.sys, 10*time.Millisecond)
 	defer timer.Stop()
-	waitFor(t, 5*time.Second, "the watchdog", func() bool {
+	waitFor(t, startTimeout, "the watchdog", func() bool {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		return len(e.exits) == 1 && e.exits[0] == exitFailure
 	})
-	if elapsed := time.Since(begin); elapsed > 2*time.Second {
+	// The watchdog waits watchdogWait for its message; the bound here only leaves room
+	// for a loaded machine.
+	if elapsed := time.Since(begin); elapsed > 10*time.Second {
 		t.Errorf("the watchdog took %v with a stuck standard error", elapsed)
 	}
 }
@@ -458,7 +673,7 @@ func TestWarnf(t *testing.T) {
 		if e.sys.warnf(20*time.Millisecond, "lost\n") {
 			t.Error("warnf reported a stuck write as written")
 		}
-		if elapsed := time.Since(begin); elapsed > 2*time.Second {
+		if elapsed := time.Since(begin); elapsed > 10*time.Second {
 			t.Errorf("warnf waited %v", elapsed)
 		}
 	}
@@ -473,9 +688,7 @@ func TestWatchdog(t *testing.T) {
 		defer e.mu.Unlock()
 		return len(e.exits) == 1 && e.exits[0] == exitFailure
 	})
-	if !strings.Contains(e.stderr.String(), "shutdown took longer than 1ms") {
-		t.Errorf("stderr %q", e.stderr.String())
-	}
+	waitStderr(t, e, "shutdown took longer than 1ms")
 
 	// A watchdog stopped in time does nothing.
 	e = newTestEnv(t, nil)

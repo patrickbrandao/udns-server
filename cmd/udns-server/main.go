@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,6 +71,8 @@ type system struct {
 	now  func() time.Time
 	// shutdownLimit bounds the whole shutdown of serve.
 	shutdownLimit time.Duration
+	// startWait bounds the wait for the message of a failed start of serve.
+	startWait time.Duration
 	// started, when not nil, is called by serve once it is ready, with the address of
 	// the metrics endpoint ("" when it is off).
 	started func(metricsAddr string)
@@ -88,6 +91,7 @@ func newSystem(stdout, stderr io.Writer) *system {
 		exit:          os.Exit,
 		now:           time.Now,
 		shutdownLimit: shutdownLimit,
+		startWait:     startErrorWait,
 	}
 }
 
@@ -133,7 +137,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	sys := newSystem(stdout, stderr)
 	p, err := parseProfile(profile)
 	if err != nil {
-		printf(stderr, "%s: %v\n", programName, err)
+		// A broken build stops every command, serve included, so the message must not
+		// leave the process stuck on a standard error that nobody reads.
+		sys.startErrorf(nil, "%s: %v\n", programName, err)
 		return exitFailure
 	}
 	sys.profile = p
@@ -224,6 +230,9 @@ type flagSet struct {
 	summary string // usage line after the command name, such as "[--json]"
 	about   string // what the command does, one sentence
 	options [][2]string
+	// bounded makes a usage error wait at most system.startWait for the standard error,
+	// as serve needs; other commands write it as any command line tool does.
+	bounded bool
 }
 
 func newFlagSet(name, summary, about string) *flagSet {
@@ -255,21 +264,25 @@ func (f *flagSet) usage(w io.Writer) {
 // parse reads args. It returns done with the exit code when the command must stop
 // here: after printing the help, or on incorrect usage.
 func (f *flagSet) parse(sys *system, args []string) (code int, done bool) {
+	var msg strings.Builder
 	if err := f.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			f.usage(sys.stdout)
 			return exitOK, true
 		}
-		printf(sys.stderr, "%s %s: %v\n", programName, f.name, err)
-		f.usage(sys.stderr)
-		return exitUsage, true
+		printf(&msg, "%s %s: %v\n", programName, f.name, err)
+	} else if f.NArg() > 0 {
+		printf(&msg, "%s %s: unexpected argument %q\n", programName, f.name, f.Arg(0))
+	} else {
+		return exitOK, false
 	}
-	if f.NArg() > 0 {
-		printf(sys.stderr, "%s %s: unexpected argument %q\n", programName, f.name, f.Arg(0))
-		f.usage(sys.stderr)
-		return exitUsage, true
+	f.usage(&msg)
+	if f.bounded {
+		sys.startErrorf(nil, "%s", msg.String())
+	} else {
+		printf(sys.stderr, "%s", msg.String())
 	}
-	return exitOK, false
+	return exitUsage, true
 }
 
 // configFlag adds the --config option.

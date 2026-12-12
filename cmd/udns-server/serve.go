@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -33,6 +34,11 @@ const (
 	stderrWait = 500 * time.Millisecond
 	// watchdogWait bounds the wait for the message of the watchdog, after shutdownLimit.
 	watchdogWait = 250 * time.Millisecond
+	// startErrorWait bounds the wait for the message of a failed start, such as an
+	// invalid configuration or an incorrect option. No shutdown limit runs yet, and that
+	// message is the only report of the failure, so it waits longer than stderrWait for a
+	// slow standard error; SIGTERM or SIGINT ends the wait at once.
+	startErrorWait = 5 * time.Second
 )
 
 // Timeouts of the metrics endpoint, which only serves short local requests.
@@ -51,9 +57,15 @@ const (
 var reloadableKeys = []string{"log.level", "https.cert_file", "https.key_file", "http.trusted_proxies"}
 
 func runServe(sys *system, args []string) int {
+	// A reader of the logs that goes away, such as a pipe whose reader ends, must not end
+	// the server: with SIGPIPE ignored, the write fails, the destination counts the
+	// records lost, and the server goes on (D-0053). Without this, Go ends the process on a
+	// broken standard output or standard error, even before a start error is reported.
+	sys.ignore(syscall.SIGPIPE)
 	fs := newFlagSet("serve", "[--config <file>]",
 		"Start the server in the foreground. It stops on SIGTERM or SIGINT, within 10 seconds,\n"+
 			"and reloads the log level on SIGHUP.")
+	fs.bounded = true
 	path := fs.configFlag()
 	if code, done := fs.parse(sys, args); done {
 		return code
@@ -63,7 +75,7 @@ func runServe(sys *system, args []string) int {
 	opts := sys.configOptions(*path)
 	cfg, err := config.Load(opts)
 	if err != nil {
-		sys.warnf(stderrWait, "%s serve: %v\n", programName, err)
+		sys.startErrorf(nil, "%s serve: %v\n", programName, err)
 		return exitFailure
 	}
 	s := &server{sys: sys, opts: opts, cfg: cfg, start: start}
@@ -128,14 +140,9 @@ func logOptions(cfg *config.Config, stdout io.Writer) ulog.Options {
 // run starts the server, waits for a signal and shuts it down.
 func (s *server) run(ctx context.Context) int {
 	sys := s.sys
-	// A reader of the logs that goes away, such as a pipe whose reader ends, must not end
-	// the server: with SIGPIPE ignored, the write fails, the destination counts the
-	// records lost, and the server goes on (D-0053). Without this, Go ends the process on a broken
-	// standard output or standard error.
-	sys.ignore(syscall.SIGPIPE)
 	logger, err := ulog.New(logOptions(s.cfg, sys.stdout))
 	if err != nil {
-		sys.warnf(stderrWait, "%s serve: cannot start the logs: %v\n", programName, err)
+		sys.startErrorf(nil, "%s serve: cannot start the logs: %v\n", programName, err)
 		return exitFailure
 	}
 	s.logger = logger
@@ -152,7 +159,9 @@ func (s *server) run(ctx context.Context) int {
 	srv, addr, serveErr, err := s.startMetrics(ctx)
 	if err != nil {
 		s.logger.Error("cannot start the metrics endpoint", ulog.String("error", err.Error()))
-		sys.warnf(stderrWait, "%s serve: cannot start the metrics endpoint: %v\n", programName, err)
+		// A signal that ends the wait for the standard error still leaves the logs their
+		// own flush limit, well within the 10 seconds of a shutdown.
+		sys.startErrorf(sigs, "%s serve: cannot start the metrics endpoint: %v\n", programName, err)
 		s.flushLogs(ctx)
 		return exitFailure
 	}
@@ -292,9 +301,10 @@ var secretKeys = map[string]func(*config.Config) config.Secret{
 	"backup.s3.secret_key":       func(c *config.Config) config.Secret { return c.Backup.S3.SecretKey },
 }
 
-// restartKeys lists the keys whose value or source differs between the running
+// restartKeys lists the keys whose value or kind of source differs between the running
 // configuration and a new reading, except the ones SIGHUP applies. A secret is listed
-// by its name when its value changed; the value itself is never revealed.
+// by its name when its value changed; the value itself is never revealed. The position
+// of a key in the file is no change: a comment added on top moves every line below.
 func restartKeys(running, next *config.Config) []string {
 	old := map[string]config.Entry{}
 	for _, e := range running.Entries() {
@@ -306,7 +316,7 @@ func restartKeys(running, next *config.Config) []string {
 			continue
 		}
 		o := old[e.Key]
-		changed := o.Value != e.Value || o.Source != e.Source
+		changed := o.Value != e.Value || sourceKind(o.Source) != sourceKind(e.Source)
 		if secret, ok := secretKeys[e.Key]; ok && !changed {
 			changed = !secret(running).Equal(secret(next))
 		}
@@ -315,6 +325,26 @@ func restartKeys(running, next *config.Config) []string {
 		}
 	}
 	return keys
+}
+
+// sourceKind returns the source of a configuration entry without its position:
+// "default", "env <variable>" or "file <file>", from "file <file:line:column>".
+func sourceKind(source string) string {
+	rest, ok := strings.CutPrefix(source, "file ")
+	if !ok {
+		return source
+	}
+	for range 2 { // column, then line
+		i := strings.LastIndexByte(rest, ':')
+		if i < 0 {
+			return source
+		}
+		if _, err := strconv.Atoi(rest[i+1:]); err != nil {
+			return source
+		}
+		rest = rest[:i]
+	}
+	return "file " + rest
 }
 
 // startWatchdog ends the process with exitFailure if the shutdown takes longer than
@@ -333,7 +363,28 @@ func startWatchdog(sys *system, limit time.Duration) *time.Timer {
 // goroutine and ends with the process; later messages wait behind it, each for its own
 // limit.
 func (s *system) warnf(wait time.Duration, format string, a ...any) bool {
-	msg := fmt.Sprintf(format, a...)
+	return s.writeStderr(wait, nil, fmt.Sprintf(format, a...))
+}
+
+// startErrorf reports why serve did not start, as warnf does, but waits up to
+// s.startWait: a slow standard error, such as a journal that catches up or a pipe
+// reader that comes back, still gets the only report of the failure. SIGTERM or SIGINT
+// ends the wait at once. sigs is the subscription of serve to signals, or nil before
+// it exists.
+func (s *system) startErrorf(sigs <-chan os.Signal, format string, a ...any) bool {
+	if sigs == nil {
+		own := make(chan os.Signal, 1)
+		s.notify(own, syscall.SIGTERM, syscall.SIGINT)
+		defer s.stopNotify(own)
+		sigs = own
+	}
+	return s.writeStderr(s.startWait, sigs, fmt.Sprintf(format, a...))
+}
+
+// writeStderr writes msg to the standard error and waits for the write until wait
+// passes or sigs, when not nil, receives SIGTERM or SIGINT. It reports whether msg was
+// written in time.
+func (s *system) writeStderr(wait time.Duration, sigs <-chan os.Signal, msg string) bool {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -343,11 +394,17 @@ func (s *system) warnf(wait time.Duration, format string, a ...any) bool {
 	}()
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
-	select {
-	case <-done:
-		return true
-	case <-timer.C:
-		return false
+	for {
+		select {
+		case <-done:
+			return true
+		case <-timer.C:
+			return false
+		case sig := <-sigs: // never ready when sigs is nil
+			if sig == syscall.SIGTERM || sig == syscall.SIGINT {
+				return false
+			}
+		}
 	}
 }
 

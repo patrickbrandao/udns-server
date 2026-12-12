@@ -37,7 +37,10 @@ udns-server serve [--config <file>]
 Starts the server in the foreground. It reads and validates the configuration, starts the logs, opens the metrics and
 health endpoint on `metrics.listen`, and logs a `started` record with the version, the configuration file and the
 metrics address. An invalid configuration, a log destination that cannot be opened, or a metrics address already in
-use stops it at once with exit code 1 and a message on the standard error.
+use stops it at once with exit code 1 and a message on the standard error; an unknown option or an extra argument
+stops it with exit code 2 and the usage. That message is the only report of a failed start, so the server waits up
+to 5 seconds for a slow standard error to take it, such as a journal that catches up or a pipe reader that comes back
+late. `SIGTERM` or `SIGINT` ends that wait at once.
 
 Configuration warnings, such as a missing `backup.key`, are logged as `warn` records and do not stop the server.
 
@@ -51,10 +54,12 @@ On `SIGTERM` or `SIGINT`, the server reports itself not ready, stops the metrics
 standard output that nobody reads, cannot delay the shutdown past that limit: its remaining records are dropped,
 counted, and reported on the standard error. Shutdown ends with exit code 0.
 
-Messages on the standard error are best effort. When the standard error is stuck too, as with `serve 2>&1 | ...` and
-a reader that stops reading, the server waits at most 0.5 seconds for its message and ends without it: the shutdown
-still ends in about 5.5 seconds, with exit code 0. If the shutdown ever took longer than 9.5 seconds, the process
-would end at once with exit code 1, waiting at most 0.25 seconds for its message, so always within 10 seconds.
+Messages on the standard error during the shutdown are best effort. When the standard error is stuck too, as with
+`serve 2>&1 | ...` and a reader that stops reading, the server waits at most 0.5 seconds for its message and ends
+without it: the shutdown still ends in about 5.5 seconds (5 for the logs and 0.5 for the message), with exit code 0.
+A request to the metrics endpoint still open at that moment adds up to 2 seconds to finish it, for about 7.5 seconds
+in all. If the shutdown ever took longer than 9.5 seconds, the process would end at once with exit code 1, waiting at
+most 0.25 seconds for its message, so always within 10 seconds.
 
 The server ignores `SIGPIPE`. When the reader of its standard output or standard error goes away, such as
 `serve | head -1`, the writes fail, the records sent to that output are lost and counted in
@@ -62,7 +67,9 @@ The server ignores `SIGPIPE`. When the reader of its standard output or standard
 second log destination, such as `file`, when the standard output may go away.
 
 On `SIGHUP`, the server logs `configuration reloaded` with the log level now in use. The other keys need a restart; the
-server logs which ones changed in a `warn` record, by name only. A secret whose value changed, such as a new password
+server logs which ones changed in a `warn` record, by name only. A key changes when its value changes, or when it
+comes from somewhere else, such as a variable instead of the file; a key that only moved in the file, such as after
+a comment added on top, has not changed. A secret whose value changed, such as a new password
 in the file of `admin.password_file`, is listed by its key, `admin.password`, never with its value. Certificates and
 trusted proxies will be reloaded on `SIGHUP` too, once the HTTPS service and the API exist. If the configuration has
 become invalid, the server logs why and keeps the one it is running with.
@@ -95,14 +102,17 @@ The configuration is valid.
 ```
 
 Exit code 0 means valid, with or without warnings. An invalid configuration prints every problem on the standard
-error, with where it was found and why, and exits with 1:
+error, with where it was found and why, and exits with 1. A message names the key and where it was found, never the
+value read, nor the name of an unknown key, which could hold a secret written in the wrong place:
 
 ```console
 $ udns-server config check
-invalid configuration:
-  /etc/udns/server/config.yaml:12:3: dns.listn: unknown key
-  UDNS_LOG_LEVEL: log.level: unknown log level "loud"; use debug, info, warn or error
+invalid configuration: /etc/udns/server/config.yaml:12:3: sync: unknown key in this section; see the list of keys in the configuration documentation
+$ UDNS_LOG_LEVEL=loud udns-server config check
+invalid configuration: UDNS_LOG_LEVEL: log.level: unknown log level; use debug, info, warn or error
 ```
+
+With more than one problem, each one goes on its own line after `invalid configuration:`.
 
 With `--json`, the result is one line of JSON on the standard output, valid or not, shown here indented:
 

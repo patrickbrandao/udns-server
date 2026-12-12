@@ -52,3 +52,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Logs: the server does not start when a log file or the log folder cannot be written, and says which and why; a
   shutdown that runs out of time counts every record left behind as dropped; each log queue holds its full capacity
   of records of up to 1 KiB (general 64 MiB, security 4 MiB, per destination 8 and 4 MiB).
+- `serve`: a failed start waits up to 5 seconds for a slow standard error, so its message is no longer lost, and an
+  incorrect option no longer leaves the process stuck on a standard error that nobody reads; `SIGHUP` no longer
+  lists every key, secrets included, as needing a restart when only their lines moved in the file; `healthcheck`
+  errors name `metrics.listen` without its value.

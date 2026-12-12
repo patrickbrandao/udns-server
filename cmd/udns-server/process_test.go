@@ -8,6 +8,7 @@ package main
 import (
 	"bufio"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,15 +52,10 @@ type child struct {
 	waitErr error         // result of Wait, set before done is closed
 }
 
-// startChild starts serve with the given variables, on top of a clean environment
-// without UDNS_* variables, and waits until /readyz answers 200. A nil stdout or stderr
-// is collected in child.stdout or child.stderr.
-func startChild(t *testing.T, vars map[string]string, stdout, stderr *os.File) *child {
-	t.Helper()
-	c := &child{dataDir: t.TempDir(), done: make(chan struct{})}
-	port := strconv.Itoa(freePort(t))
-	c.url = "http://127.0.0.1:" + port
-
+// childEnviron returns the environment of a child: the one of the test without UDNS_*
+// variables, then the variables of the child and vars. The last value of a repeated
+// variable wins.
+func childEnviron(dataDir, port string, vars map[string]string) []string {
 	// The race detector sleeps for a second at exit by default; the shutdown measured
 	// here is the server's own.
 	gorace := "atexit_sleep_ms=0"
@@ -73,12 +69,24 @@ func startChild(t *testing.T, vars map[string]string, stdout, stderr *os.File) *
 		}
 	}
 	env = append(env, "GORACE="+gorace)
-	env = append(env, "UDNS_DATA_DIR="+c.dataDir, "UDNS_METRICS_LISTEN=127.0.0.1:"+port, "UDNS_SERVER_NAME=child.test")
+	env = append(env, "UDNS_DATA_DIR="+dataDir, "UDNS_METRICS_LISTEN=127.0.0.1:"+port, "UDNS_SERVER_NAME=child.test")
 	for k, v := range vars {
-		env = append(env, k+"="+v) // the last value of a repeated variable wins
-		if k == "UDNS_DATA_DIR" {
-			c.dataDir = v
-		}
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
+// startChild starts serve with the given variables, on top of a clean environment
+// without UDNS_* variables, and waits until /readyz answers 200. A nil stdout or stderr
+// is collected in child.stdout or child.stderr.
+func startChild(t *testing.T, vars map[string]string, stdout, stderr *os.File) *child {
+	t.Helper()
+	c := &child{dataDir: t.TempDir(), done: make(chan struct{})}
+	port := strconv.Itoa(freePort(t))
+	c.url = "http://127.0.0.1:" + port
+	env := childEnviron(c.dataDir, port, vars)
+	if dir, ok := vars["UDNS_DATA_DIR"]; ok {
+		c.dataDir = dir
 	}
 
 	//nolint:gosec // runs the test binary itself, with fixed arguments
@@ -193,9 +201,7 @@ func TestProcessShutdown(t *testing.T) {
 			if err := c.cmd.Process.Signal(syscall.SIGHUP); err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, startTimeout, "the reload", func() bool {
-				return hasRecord(t, c.stdout.String(), "configuration reloaded")
-			})
+			waitRecord(t, c.stdout.String, "configuration reloaded")
 
 			code, elapsed := c.stop(t, sig)
 			t.Logf("%s: process ended in %v", signalName(sig), elapsed)
@@ -388,21 +394,22 @@ func TestProcessBrokenPipe(t *testing.T) {
 			if err := c.cmd.Process.Signal(syscall.SIGHUP); err != nil {
 				t.Fatal(err)
 			}
+			// The counters come from the running process, after the write to the broken
+			// pipe returned: had SIGPIPE ended the process, the write would never have been
+			// counted. No sleep is needed to see that it survived.
 			waitFor(t, startTimeout, "a write to the broken standard output", func() bool {
 				if c.exited() {
-					return true
+					t.Fatalf("the process ended with a broken standard output: %v", c.waitErr)
 				}
 				out := c.serviceLog(t)
 				written, dropped, failed, ok := c.stdoutCounters(t)
 				return ok && hasRecord(t, out, "configuration reloaded") &&
 					written+dropped+failed >= len(records(t, out))
 			})
-			time.Sleep(200 * time.Millisecond)
-			if c.exited() {
-				t.Fatalf("the process ended with a broken standard output: %v", c.waitErr)
-			}
 
-			// Nothing goes on writing to the broken output by itself.
+			// Nothing goes on writing to the broken output by itself. The pause is a window
+			// for a write that must not happen, not a synchronization: a loaded machine can
+			// only make it miss a fault, never fail.
 			w1, d1, f1, _ := c.stdoutCounters(t)
 			time.Sleep(300 * time.Millisecond)
 			w2, d2, f2, _ := c.stdoutCounters(t)
@@ -430,6 +437,49 @@ func TestProcessBrokenPipe(t *testing.T) {
 			}
 			if c.stderrText() != "" {
 				t.Errorf("stderr: %q", c.stderrText())
+			}
+		})
+	}
+}
+
+// TestProcessStartErrorSlowStderr reproduces the review of task 019 with the real
+// process: the standard error is a full pipe whose reader comes back one second after
+// serve fails to start, later than stderrWait. The message still gets there, and the
+// exit code is the one of the failure.
+func TestProcessStartErrorSlowStderr(t *testing.T) {
+	for _, tt := range startFailures {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r, w := fullPipe(t)
+			//nolint:gosec // runs the test binary itself, with fixed arguments
+			cmd := exec.CommandContext(t.Context(), os.Args[0], tt.args...)
+			cmd.Env = childEnviron(t.TempDir(), strconv.Itoa(freePort(t)), tt.vars)
+			cmd.Stderr = w
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			_ = w.Close() // the child has its own copy
+
+			time.Sleep(time.Second) // the reader comes back late
+			if err := r.SetReadDeadline(time.Now().Add(stopTimeout)); err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(r) // until the child ends
+			if err != nil {
+				_ = cmd.Process.Kill()
+			}
+			waitErr := cmd.Wait()
+			if err != nil {
+				t.Fatalf("read the standard error: %v", err)
+			}
+			code := 0
+			if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok {
+				code = exitErr.ExitCode()
+			} else if waitErr != nil {
+				t.Fatal(waitErr)
+			}
+			if msg := strings.TrimLeft(string(data), "\x00"); code != tt.code || !strings.Contains(msg, tt.want) {
+				t.Errorf("exit code %d, stderr %q", code, msg)
 			}
 		})
 	}

@@ -124,12 +124,17 @@ func checkHealth(ctx context.Context, listen string, timeout time.Duration) heal
 // readyURL returns the URL of /readyz on the metrics address. A wildcard host, such as
 // ":2055" or "[::]:2055", is reached on the loopback address of its family.
 func readyURL(listen string) (string, error) {
+	// The messages name the key, never its value (D-0053).
 	host, port, err := net.SplitHostPort(listen)
 	if err != nil {
-		return "", fmt.Errorf("invalid metrics.listen %q: %w", listen, err)
+		reason := "not a host and port"
+		if addrErr, ok := errors.AsType[*net.AddrError](err); ok {
+			reason = addrErr.Err
+		}
+		return "", fmt.Errorf("invalid metrics.listen: %s", reason)
 	}
 	if port == "0" {
-		return "", fmt.Errorf("metrics.listen %q uses port 0, which changes on every start", listen)
+		return "", errors.New("metrics.listen uses port 0, which changes on every start")
 	}
 	if host == "" {
 		host = "127.0.0.1"

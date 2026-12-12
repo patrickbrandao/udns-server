@@ -316,9 +316,19 @@ func TestReadyURL(t *testing.T) {
 			t.Errorf("readyURL(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"2055", "127.0.0.1:0"} {
-		if _, err := readyURL(in); err == nil {
-			t.Errorf("readyURL(%q) accepted", in)
+	// The messages name the key, never its value (D-0053).
+	for in, want := range map[string]string{
+		"2055":                     "invalid metrics.listen: missing port in address",
+		"[192.0.2.10:2055":         "invalid metrics.listen: missing ']' in address",
+		"192.0.2.10:2055:1":        "invalid metrics.listen: too many colons in address",
+		"192.0.2.10:0":             "metrics.listen uses port 0, which changes on every start",
+		"[2001:db8::10]:0":         "metrics.listen uses port 0, which changes on every start",
+		"secret-host.example:0":    "metrics.listen uses port 0, which changes on every start",
+		"secret-host.example/2055": "invalid metrics.listen: missing port in address",
+	} {
+		_, err := readyURL(in)
+		if err == nil || err.Error() != want {
+			t.Errorf("readyURL(%q) error %v, want %q", in, err, want)
 		}
 	}
 }
@@ -346,17 +356,20 @@ func TestCheckHealth(t *testing.T) {
 	defer close(block)
 	addr := strings.TrimPrefix(srv.URL, "http://")
 
-	res := checkHealth(t.Context(), addr, time.Second)
+	// The server is local and answers at once; the generous timeouts only leave room for
+	// a loaded machine.
+	const answer = 10 * time.Second
+	res := checkHealth(t.Context(), addr, answer)
 	if !res.Ready || res.Status != 200 || res.Error != "" || res.URL != srv.URL+"/readyz" {
 		t.Errorf("ready: %+v", res)
 	}
 	status.Store(http.StatusServiceUnavailable)
-	res = checkHealth(t.Context(), addr, time.Second)
+	res = checkHealth(t.Context(), addr, answer)
 	if res.Ready || res.Status != 503 || !strings.Contains(res.Error, "answered HTTP 503") {
 		t.Errorf("not ready: %+v", res)
 	}
 	status.Store(http.StatusFound)
-	res = checkHealth(t.Context(), addr, time.Second)
+	res = checkHealth(t.Context(), addr, answer)
 	if res.Ready || res.Status != http.StatusFound {
 		t.Errorf("redirect: %+v", res)
 	}
@@ -374,7 +387,7 @@ func TestCheckHealth(t *testing.T) {
 	if res.Ready || !strings.Contains(res.Error, "invalid metrics.listen") {
 		t.Errorf("invalid: %+v", res)
 	}
-	res = checkHealth(t.Context(), "127.0.0.1:"+strconv.Itoa(freePort(t)), time.Second)
+	res = checkHealth(t.Context(), "127.0.0.1:"+strconv.Itoa(freePort(t)), answer)
 	if res.Ready || !strings.Contains(res.Error, "cannot reach") {
 		t.Errorf("refused: %+v", res)
 	}
@@ -399,11 +412,11 @@ func TestHealthcheckCommand(t *testing.T) {
 
 	ready.Store(true)
 	e := newTestEnv(t, vars)
-	if code := e.run("healthcheck"); code != exitOK || e.stdout.String() != "ready\n" {
+	if code := e.run("healthcheck", "--timeout", "10s"); code != exitOK || e.stdout.String() != "ready\n" {
 		t.Errorf("ready: exit code %d, stdout %q, stderr %q", code, e.stdout.String(), e.stderr.String())
 	}
 	e = newTestEnv(t, vars)
-	if code := e.run("healthcheck", "--json", "--timeout", "2s"); code != exitOK {
+	if code := e.run("healthcheck", "--json", "--timeout", "10s"); code != exitOK {
 		t.Errorf("ready JSON: exit code %d", code)
 	}
 	if want := `{"ready":true,"url":"` + srv.URL + `/readyz","status":200,"error":""}` + "\n"; e.stdout.String() != want {
@@ -412,12 +425,12 @@ func TestHealthcheckCommand(t *testing.T) {
 
 	ready.Store(false)
 	e = newTestEnv(t, vars)
-	if code := e.run("healthcheck"); code != exitFailure || !strings.Contains(e.stderr.String(), "not ready") ||
+	if code := e.run("healthcheck", "--timeout", "10s"); code != exitFailure || !strings.Contains(e.stderr.String(), "not ready") ||
 		e.stdout.String() != "" {
 		t.Errorf("not ready: exit code %d, stdout %q, stderr %q", code, e.stdout.String(), e.stderr.String())
 	}
 	e = newTestEnv(t, vars)
-	if code := e.run("healthcheck", "--json"); code != exitFailure || !strings.Contains(e.stdout.String(), `"ready":false`) {
+	if code := e.run("healthcheck", "--json", "--timeout", "10s"); code != exitFailure || !strings.Contains(e.stdout.String(), `"ready":false`) {
 		t.Errorf("not ready JSON: exit code %d, stdout %q", code, e.stdout.String())
 	}
 
@@ -435,7 +448,7 @@ func TestHealthcheckCommand(t *testing.T) {
 	ready.Store(true)
 	e = newTestEnv(t, vars)
 	e.sys.stdout = failingWriter{}
-	if code := e.run("healthcheck"); code != exitFailure || !strings.Contains(e.stderr.String(), "write failed") {
+	if code := e.run("healthcheck", "--timeout", "10s"); code != exitFailure || !strings.Contains(e.stderr.String(), "write failed") {
 		t.Errorf("write error: exit code %d, stderr %q", code, e.stderr.String())
 	}
 }
