@@ -40,6 +40,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `make check-full` checks the container limits and the health check against the values of specs/003, the test stage
   under the binary and the exact files of the build context; `make dist` and `make image` build only a commit of
   `origin/main` (`RELEASE_REHEARSAL=1` for a rehearsal) and warn without its tag.
+- Docker: loading the build context takes about a second instead of 10 to 20 seconds with `web/node_modules`:
+  `.dockerignore` leaves out the folders of dependencies, caches and Git before its other patterns. The context has
+  the same files as before.
 
 ### Fixed
 

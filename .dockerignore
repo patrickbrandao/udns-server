@@ -16,6 +16,20 @@
 # of docs/ gets in.
 !docs/logging.md
 
+# Speed only, nothing changes what gets in: the large folders of dependencies, caches and Git
+# (web/node_modules has some 20 000 files) are left out here, before the other patterns.
+# The exceptions below with wildcards (!cmd/**/..., !web/**/...) make Docker walk every
+# folder of the context, excluded or not, and match each file against the patterns in order
+# until one excludes it. Without these lines a file of web/node_modules goes through almost
+# all of them, and loading the build context takes seconds; with them it is excluded at
+# once. Each name is repeated in its block below and, as a folder (**/node_modules/**), in
+# the block near the end, after every exception: that line keeps out a file that an
+# exception would let back in (web/node_modules/x/id_rsa.pub). Only names that have such a
+# folder line may be added here: web/dist and web/coverage have none and stay in their block.
+**/node_modules
+**/.cache
+**/.git
+
 # Inside the folders let in above, the files that Git ignores stay out too (see .gitignore):
 # a secret or a database left in cmd/, internal/ or web/ must not reach the build or its
 # cache. These lines come after the allowlist, so they win over it.

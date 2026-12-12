@@ -16,7 +16,9 @@
 # houver dentro, também os arquivos de código: o Git não entra numa pasta ignorada. O Docker
 # entra, e lá as exceções dos arquivos de código trariam de volta os que estão dentro dela; por
 # isso o .dockerignore tem um bloco a mais, no fim, que repete os mesmos nomes como pastas. Os
-# dois arquivos deixam fora as mesmas pastas.
+# dois arquivos deixam fora as mesmas pastas. Ele tem ainda um bloco curto no começo, só de
+# velocidade, que repete node_modules, .cache e .git antes dos outros padrões, sem mudar o que
+# entra no build: aqui não há equivalente.
 #
 # Arquivo de teste com nome de segredo (uma chave ou um certificado de teste em testdata/):
 # ganha exceção com o caminho completo no bloco do fim deste arquivo e no fim do
