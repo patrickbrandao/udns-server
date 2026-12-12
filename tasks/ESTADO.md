@@ -55,14 +55,16 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | 031 | revisor | despachada em 2026-12-12 |
 | 042 | dados | despachada em 2026-12-12 |
 | 043 | api | despachada em 2026-12-12 |
+| 044 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
-- 041 (commit 49529d9): revisão despachada em 2026-12-12.
 
 
-A revisar quando chegarem: 031, 042, 043.
+A revisar quando chegarem: 031, 042, 043, 044.
 
+
+Revisão da 041: aprovada com achados, todos baixos → tarefa 044 (api). Nenhum nome de segredo das specs e das tarefas chega ao Git ou ao build (16.284 iscas, 0 escapes; "Git ignora, build inclui" = 0); nenhum arquivo ou pasta legítimo provável ignorado (166 caminhos; `internal/backup/`, `internal/auth/token/`, `web/src/pages/logs/` passam); `make containers` 14/14 e `make check` passaram. Achados: rotação com data (`*.log-*`) e algumas cópias ainda escapam; diferença não declarada (`.vscode` e `.claude` fora da raiz); exemplo errado em `docs/docker.md`; linhas longas. NOTA PARA A F4: quando specs/015 definir o nome do arquivo de backup cifrado, conferir que os dois arquivos de exclusão o cobrem.
 
 Revisão da 035: aprovada com achados (2 médios, 6 baixos) → tarefa 043 (api). Em `serve` nenhum cenário passou de 10 s do sinal ao fim (pior: 7,75 s, igual ao documentado; DNS mudo: 4 a 68 ms); 7353 casos de caractere invisível sem aceitação nem vazamento; nenhum teste reprovou por tempo com carga 30; 458 arquivos das revisões anteriores com saída idêntica; `make check` passou. Médios: `serve -h` com a saída travada nunca encerra com sinal (anterior à 035); falha real da partida (porta ocupada) engolida quando o sinal chegou antes — código 0 e nenhum erro em lugar nenhum (regressão da 035) → regra nova em D-0053. Baixos: mensagem perdida com a saída de erro saudável, segundo sinal mata o processo, mensagem de `%YAML` fora do lugar, teste probabilístico, números da janela na documentação, tag `!` em nó que não é escalar; invisíveis fora da lista → D-0053 passa a usar a propriedade Unicode `Default_Ignorable_Code_Point`.
 
@@ -151,7 +153,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(031, 042, 043 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(031, 042, 043, 044 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
