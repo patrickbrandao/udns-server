@@ -183,8 +183,9 @@ func TestIsSecretKey(t *testing.T) {
 		"secret_value", "secret_b64", "secret_hash", "token_value", "token_hash", "token_plain",
 		"key_data", "key_material", "key_hex", "cookie_value", "auth", "basic_auth", "auth_header",
 		"jwt", "otp", "totp", "pin", "hmac", "private", "seed", "pass", "sid", "xsrf",
-		// Longer than any real key.
-		strings.Repeat("a", maxSecretKey+1),
+		// Longer than any real key: more than 128 letters and digits, in any script and
+		// in any number of words.
+		strings.Repeat("a", 129), strings.Repeat("a_", 129), strings.Repeat("é", 129), strings.Repeat("1", 129),
 	}
 	// pw was public until the review of task 024, which made it a secret (TestSecretNamesOfReview024).
 	public := []string{
@@ -192,7 +193,8 @@ func TestIsSecretKey(t *testing.T) {
 		"session_count", "key_name", "tsig_key_name", "dnskey", "cdnskey", "monkey", "hockey",
 		"has_password", "password_changed", "password_age_days", "credential_id", "signature", "sig",
 		"mac", "possession", "spin", "bypass", "compass", "ping", "busid", "seeds_count",
-		strings.Repeat("a", maxSecretKey), strings.Repeat("_", 300) + "user",
+		strings.Repeat("a", 128), strings.Repeat("a_", 128), strings.Repeat("é", 128), strings.Repeat("1", 128),
+		strings.Repeat("_", 300) + "user",
 	}
 	for _, key := range secret {
 		if !isSecretKey(key) {
@@ -324,7 +326,7 @@ func TestRedactionListsInDocs(t *testing.T) {
 		"secret words": secretWords, "secret endings": secretEndings, "secret parts": secretParts,
 		"key exceptions": keyExceptions, "code words": codeWords, "flag words": flagWords,
 		"value words": valueWords, "fact words": aboutWords, "key fact words": keyAboutWords,
-		"fact pairs": aboutPairs, "public pairs": publicPairs,
+		"fact pairs": aboutPairs, "visible names": visibleNames,
 		"words that only help to split glued names": joinWords,
 	} {
 		if got := docList(t, doc, label); !slices.Equal(got, list) {

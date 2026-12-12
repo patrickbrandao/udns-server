@@ -176,6 +176,11 @@ func heapPatterns(t *testing.T) []heapPattern {
 		{"1 field of 32769 bytes", 0, one(32769)},
 		{"1 field of 60 KiB", 0, one(60 << 10)},
 		{"1 field of 1 MiB", 16, one(1 << 20)},
+		// A value under a key that names a secret, without a verdict of the redaction (the
+		// dispatcher is held): kept up to 64 KiB, and charged.
+		{"secret of 1 MiB, then fields", 64, func(i int) (string, []Field) {
+			return "login failed", []Field{String("password", numbered(1<<20, i)), String("user", "alice"), String("data", numbered(70000, i))}
+		}},
 		{"64 fields of 9 bytes", 0, many(64, 9)},
 		{"64 fields of 17 bytes", 0, many(64, 17)},
 		{"64 fields of 33 bytes", 0, many(64, 33)},

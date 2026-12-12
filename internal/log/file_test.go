@@ -437,10 +437,16 @@ func TestPruneAgeSkipsUndeletableFile(t *testing.T) {
 	if len(*errs) != 1 {
 		t.Errorf("%d errors before rotateRetry: %v", len(*errs), *errs)
 	}
-	clock.Advance(rotateRetry)
+	// rotateRetry is a second (docs/logging.md: "a second later at the earliest").
+	clock.Advance(time.Second - time.Nanosecond)
+	s.maintain()
+	if len(*errs) != 1 {
+		t.Errorf("%d errors just before a second: %v", len(*errs), *errs)
+	}
+	clock.Advance(time.Nanosecond)
 	s.maintain()
 	if len(*errs) != 2 {
-		t.Errorf("%d errors after rotateRetry: %v", len(*errs), *errs)
+		t.Errorf("%d errors after a second: %v", len(*errs), *errs)
 	}
 }
 

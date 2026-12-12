@@ -36,8 +36,10 @@ redacted when any reading makes it a secret: a change of case after an acronym e
 letter or after it (`APIKey` and `APIkey` are both `api` and `key`, and `SESSIONid` is `session` and `id`), and case
 is also ignored altogether (`pASSWORD` is `password`). A lone `s` stays with the acronym (`IDs`, `keyIDs`). Digits at
 the end of a word are ignored: `key1` is `key`. A word made of words of the lists below, without a separator, is
-read as those words: `passhash` is `pass` and `hash`, `keypath` is `key` and `path`. A name with more than 128
-letters and digits is always redacted. When in doubt, a name is redacted.
+read as those words: `passhash` is `pass` and `hash`, `keypath` is `key` and `path`. When two splits have the fewest
+words, the name is read with each (`tokensid` is `tokens` and `id`, or `token` and `sid`, and is redacted). A key
+exception, with or without a final `s`, is read whole (`dnskeys`). A name with more than 128 letters and digits is
+always redacted; one with 128 is read as any other. When in doubt, a name is redacted.
 
 A name is secret when one of its words is a secret word (`user_pw`, `auth_header`, `token_value`); ends in `key` or
 `keys` (`api_key`, `x-api-key`, `tsigkey`, `privkey`, `masterkey`, `apikeys`), except the key exceptions, with or
@@ -50,12 +52,13 @@ A name that only says something about a secret is not redacted:
 - a flag: its first word is a flag word (`has_password`), unless its last word is a value word (`has_secret_value`
   and `is_token` are redacted);
 - a fact: its last word is a fact word (`key_id`, `tsig_key_name`, `key_file`, `auth_method`, `token_expires`,
-  `private_ip`, `key_path`, `token_role`, `session_timeout`, `password_policy`); a key fact word after a word that
-  ends in `key` or `keys` (`key_state`, `key_hash`); or the second word of a fact pair (`password_set`,
-  `token_last_used`), while the same last word after other words may hold the secret (`token_set`,
-  `password_used`, `token_hash` and `session_state` are redacted);
-- a public word: the second word of a public pair, and `pem` after it or after a key exception (`public_key`,
-  `public_key_pem`, `dns_key`, `config_key`, `object_key`, `active_sessions`).
+  `private_ip`); a key fact word after a word that ends in `key` or `keys` (`key_state`); or the second word of a
+  fact pair (`password_set`, `token_last_used`), while the same last word after other words may hold the secret
+  (`token_set`, `password_used` and `session_state` are redacted);
+- a visible name: the whole name is one of the visible names below, in any form (`key_path`, `keyPath`, `KEY_PATH`,
+  `keypath`). A word before or after it makes another name, which is redacted when it has a secret word:
+  `key_hash` is visible, but `api_key_hash`, `master_key_path`, `UDNS_KEY_PATH`, `s3_keys` and `key_hash_value` are
+  redacted.
 
 Three exceptions stay redacted: `session_id` and `session_ids`, since a session ID is the secret itself, and `set`
 after a word that ends in `key` or `keys` (`key_set`), which may be a set of keys. `s3_key` is not redacted, but
@@ -68,27 +71,30 @@ The lists, as the server uses them:
 - secret words: `password`, `passwords`, `passwd`, `passphrase`, `passcode`, `pwd`, `pw`, `pass`, `secret`,
   `secrets`, `token`, `tokens`, `authorization`, `auth`, `bearer`, `cookie`, `cookies`, `session`, `sessions`,
   `sessionid`, `sid`, `csrf`, `xsrf`, `credential`, `credentials`, `cred`, `creds`, `jwt`, `otp`, `totp`, `pin`,
-  `psk`, `pem`, `hmac`, `private`, `seed`, `proof`
+  `psk`, `pem`, `hmac`, `private`, `seed`, `proof`, `proofs`
 - secret endings: `token`, `tokens`, `secret`, `secrets`, `cookie`, `cookies`, `bearer`, `authorization`, `csrf`,
-  `xsrf`, `sessionid`, `credentials`, `hmac`, `proof`
+  `xsrf`, `sessionid`, `credentials`, `hmac`, `proof`, `proofs`
 - secret parts: `password`, `passwd`, `passphrase`, `privatekey`, `secretkey`, `credential`
 - key exceptions: `dnskey`, `cdnskey`, `monkey`, `donkey`, `turkey`, `jockey`, `hockey`, `whiskey`, `lackey`,
-  `hotkey`, `turnkey`, `pubkey`, `publickey`
+  `hotkey`, `turnkey`
 - code words: `recovery`, `invite`, `invitation`, `reset`, `verification`, `verify`, `confirmation`, `activation`,
   `otp`, `mfa`, `login`, `security`, `backup`, `access`, `pairing`
 - flag words: `has`, `is`
 - value words: `value`, `values`, `data`, `hash`, `hashes`, `bytes`, `material`, `pem`, `prefix`, `pair`, `hex`,
   `b64`, `base64`, `plain`, `raw`, `token`, `tokens`
 - fact words: `id`, `ids`, `tag`, `tags`, `name`, `names`, `count`, `changed`, `age`, `days`, `file`, `files`,
-  `algorithm`, `type`, `kind`, `size`, `bits`, `created`, `usage`, `method`, `failed`, `ok`, `zone`, `zones`,
-  `expires`, `expiry`, `expired`, `scope`, `version`, `ip`, `ipv4`, `ipv6`, `through`, `path`, `dir`, `length`,
-  `len`, `alg`, `algo`, `ttl`, `flags`, `status`, `role`, `error`, `user`, `owner`, `scheme`, `left`, `bucket`,
-  `rotated`, `rotation`, `timeout`, `start`, `max`, `min`, `idle`, `active`, `policy`, `attempts`, `domain`,
-  `network`, `address`, `addr`
-- key fact words: `state`, `hash`, `digest`, `fingerprint`
+  `algorithm`, `type`, `kind`, `size`, `bits`, `created`, `usage`, `method`, `failed`, `ok`, `zone`, `expires`,
+  `expiry`, `expired`, `scope`, `version`, `ip`, `ipv4`, `ipv6`, `through`
+- key fact words: `state`
 - fact pairs: `password set`, `passwords set`, `passwd set`, `passphrase set`, `last used`, `auth result`
-- public pairs: `public key`, `pub key`, `dns key`, `s3 key`, `config key`, `unknown key`, `duplicate key`,
-  `missing key`, `object key`, `cache key`, `limit key`, `active sessions`
+- visible names: `key path`, `key dir`, `key length`, `key len`, `key alg`, `key algo`, `key ttl`, `key flags`,
+  `key status`, `key role`, `key error`, `key fingerprint`, `key digest`, `key hash`, `public key`, `pub key`,
+  `public key pem`, `dns key`, `config key`, `unknown key`, `duplicate key`, `missing key`, `object key`, `s3 key`,
+  `backup object key`, `cache key`, `rate limit key`, `token zones`, `token role`, `token owner`, `token user`,
+  `auth user`, `auth scheme`, `session user`, `tokens left`, `token bucket`, `secret rotated`, `secret rotation`,
+  `session timeout`, `session ttl`, `session start`, `session max`, `session idle`, `sessions active`,
+  `active sessions`, `password policy`, `password length`, `password min length`, `password attempts`,
+  `recovery codes left`, `cookie domain`, `cookie path`, `private network`, `private address`, `private addr`
 - words that only help to split glued names: `admin`, `rate`, `key`, `keys`, `code`, `codes`, `last`
 
 A record is at most 64 KiB long and has at most 64 fields of its own. A longer one is cut: its last string value is
@@ -232,8 +238,12 @@ A record is charged the memory it really holds, as the Go memory allocator hands
 line. In the general and security queues, that is the record, its list of fields and one block with copies of its
 message and of the names and texts of its fields (a block shorter than 16 bytes may hold a block of 16). The record
 keeps nothing of the code that logs it: a name taken from a DNS packet, for example, is copied, and the packet is not
-kept with it. Text that could never fit in the 64 KiB of a line is not copied. In the queues of the destinations,
-the record is charged its structure and the block of its JSON line.
+kept with it. When the texts of a record pass 64 KiB, only what its line can show is copied: no text past the 64 KiB
+of the line, and no value of a field whose name is a secret, which never takes room from the fields after it. A
+name is known once the server has written a record with it, unless it is longer than 64 bytes (a name of more than
+128 letters and digits is always known as a secret); the value of a name not known yet is copied and charged up to
+64 KiB, and still written as `[redacted]` if the name is a secret. In the queues of the destinations, the record is
+charged its structure and the block of its JSON line.
 
 The memory limit of each queue holds its whole capacity of typical records: a query or a failed login with the
 fields below, a client address written in full IPv6 (39 characters), a zone of 30 characters and a queried name of

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/netip"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -194,6 +195,13 @@ func TestLogAllocations(t *testing.T) {
 	src := netip.MustParseAddr("2001:db8::53")
 	query := logged(func() { logQuery(l, src) })
 	empty := logged(func() { l.Log(TypeQuery, LevelInfo, "", Int("", 1)) })
+	// A record of more than 64 KiB of text, a value under a key that names a secret, which
+	// the verdicts of the redaction leave out (TestLargeRecordAllocations). Its line is short:
+	// the value is written as "[redacted]", so the dispatcher allocates no buffer for it.
+	secret := strings.Repeat("s", 1<<20)
+	large := logged(func() {
+		l.Log(TypeQuery, LevelInfo, "login failed", String("password", secret), String("user", "alice"))
+	})
 	query()
 	empty()
 	if n := testing.AllocsPerRun(1000, query); n != 1 {
@@ -202,7 +210,44 @@ func TestLogAllocations(t *testing.T) {
 	if n := testing.AllocsPerRun(1000, empty); n != 0 {
 		t.Errorf("a record without texts allocates %.1f times, want 0", n)
 	}
+	if n := testing.AllocsPerRun(100, large); n != 1 {
+		t.Errorf("a record of more than 64 KiB allocates %.1f times, want 1", n)
+	}
+
 	if s := l.Stats(); s.General.Dropped != 0 || s.Destinations[0].Dropped != 0 {
 		t.Errorf("records dropped: %+v", s)
+	}
+}
+
+// TestLargeRecordAllocations counts the allocations of Log alone, its dispatcher held, for
+// records of more than 64 KiB of text cut with the verdicts of the redaction: with a key
+// whose verdict is known, as once the dispatcher has seen it, and with a key without a
+// verdict, whose value is then kept up to 64 KiB. Each allocates as a query record does in
+// the same queue: the block of its texts, and the event and the slice of fields that the
+// held dispatcher never returns to the pool (TestLogAllocations counts a steady flow).
+// Under the race detector, which adds allocations, the counts are only logged.
+func TestLargeRecordAllocations(t *testing.T) {
+	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard, holdGeneral: make(chan struct{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer giveUp(t, l)
+	fields := queryFields(0)
+	query := testing.AllocsPerRun(100, func() { l.Log(TypeQuery, LevelInfo, "query", fields...) })
+	secret := strings.Repeat("s", 1<<20)
+	logLarge := func() {
+		l.Log(TypeQuery, LevelInfo, "login failed", String("password", secret), String("user", "alice"))
+	}
+	unknown := testing.AllocsPerRun(100, logLarge)
+	l.verdicts.store("password", true)
+	l.verdicts.store("user", false)
+	known := testing.AllocsPerRun(100, logLarge)
+	t.Logf("allocations: query %.1f, large record without verdicts %.1f, with verdicts %.1f", query, unknown, known)
+	if !raceEnabled && (query != 3 || unknown != query || known != query) {
+		t.Errorf("allocations: query %.1f, want 3; large record without verdicts %.1f, with verdicts %.1f, want as the query",
+			query, unknown, known)
+	}
+	if s := l.Stats(); s.General.Dropped != 0 {
+		t.Errorf("records dropped: %+v", s.General)
 	}
 }

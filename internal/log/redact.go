@@ -1,6 +1,7 @@
 package log
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -28,8 +29,10 @@ const redacted = "[redacted]"
 // their end ("key1" is "key").
 //
 // A word made of words of the lists, without a separator, is read as those words:
-// "passhash" is "pass" and "hash", "keypath" is "key" and "path" (splitGlued). A word that
-// cannot be split so is compared whole, by its ending and by its parts ("clientsecret").
+// "passhash" is "pass" and "hash", "keypath" is "key" and "path" (splitGlued); when two
+// splits have the fewest words, the key is read with each ("tokensid" is "tokens" and "id",
+// or "token" and "sid"). A word that cannot be split so is compared whole, by its ending and
+// by its parts ("clientsecret").
 var (
 	// secretWords are words that name a secret wherever they are in the key, such as
 	// pw, user_pw, auth_header or token_value.
@@ -38,13 +41,13 @@ var (
 		"secrets", "token", "tokens", "authorization", "auth", "bearer", "cookie", "cookies",
 		"session", "sessions", "sessionid", "sid", "csrf", "xsrf", "credential", "credentials",
 		"cred", "creds", "jwt", "otp", "totp", "pin", "psk", "pem", "hmac", "private", "seed",
-		"proof",
+		"proof", "proofs",
 	}
-	// secretEndings name a secret at the end of a word that cannot be split into words of
-	// the lists, such as in accesstoken, clientsecret or eabhmac.
+	// secretEndings name a secret at the end of a word that cannot be split into words of the
+	// lists, such as in accesstoken, clientsecret or eabhmac.
 	secretEndings = []string{
 		"token", "tokens", "secret", "secrets", "cookie", "cookies", "bearer", "authorization",
-		"csrf", "xsrf", "sessionid", "credentials", "hmac", "proof",
+		"csrf", "xsrf", "sessionid", "credentials", "hmac", "proof", "proofs",
 	}
 	// secretParts name a secret anywhere in a word that cannot be split into words of the
 	// lists, such as in userpassword.
@@ -53,7 +56,7 @@ var (
 	// privkey, s3key, apikeys. keyExceptions are the words ending so that name no secret.
 	keyExceptions = []string{
 		"dnskey", "cdnskey", "monkey", "donkey", "turkey", "jockey", "hockey", "whiskey", "lackey",
-		"hotkey", "turnkey", "pubkey", "publickey",
+		"hotkey", "turnkey",
 	}
 	// codeWords make a following word "code" or "codes" a secret (recovery_code,
 	// otpcode). "code" alone, and rcode, are not secrets.
@@ -72,40 +75,56 @@ var (
 		"hex", "b64", "base64", "plain", "raw", "token", "tokens",
 	}
 	// aboutWords, as the last word, make the key a fact about a secret, not the secret
-	// itself, such as key_id, key_file, auth_method, token_expires, private_ip,
-	// key_path, token_role or session_timeout. session_id and session_ids stay secrets,
-	// since a session ID is the secret, and so does "set" after a word that ends in key or
-	// keys (key_set, is_secret_key_set), since it may be a set of keys.
+	// itself, such as key_id, key_file, auth_method, token_expires or private_ip.
+	// session_id and session_ids stay secrets, since a session ID is the secret, and so
+	// does "set" after a word that ends in key or keys (key_set, is_secret_key_set), since it
+	// may be a set of keys.
 	aboutWords = []string{
 		"id", "ids", "tag", "tags", "name", "names", "count", "changed", "age", "days",
 		"file", "files", "algorithm", "type", "kind", "size", "bits", "created", "usage",
-		"method", "failed", "ok", "zone", "zones", "expires", "expiry", "expired", "scope",
-		"version", "ip", "ipv4", "ipv6", "through", "path", "dir", "length", "len", "alg", "algo",
-		"ttl", "flags", "status", "role", "error", "user", "owner", "scheme", "left", "bucket",
-		"rotated", "rotation", "timeout", "start", "max", "min", "idle", "active", "policy",
-		"attempts", "domain", "network", "address", "addr",
+		"method", "failed", "ok", "zone", "expires", "expiry", "expired", "scope",
+		"version", "ip", "ipv4", "ipv6", "through",
 	}
 	// keyAboutWords are facts about a key only after a word that ends in key or keys
-	// (key_state, key_hash): after other secret words, such as in token_hash or
+	// (key_state, api_key_state): after other secret words, such as in token_state or
 	// session_state, they may hold the secret.
-	keyAboutWords = []string{"state", "hash", "digest", "fingerprint"}
+	keyAboutWords = []string{"state"}
 	// aboutPairs are a word and a last word that make the key a fact about a secret: the
 	// last word is a fact only after that word (password_set, but token_set may be the
 	// token itself).
 	aboutPairs = []string{"password set", "passwords set", "passwd set", "passphrase set", "last used", "auth result"}
-	// publicPairs are a word and a following word that is then no secret: a public key,
-	// the name of a key in a map or a store (config_key, object_key), active sessions.
-	// pem after such a key, or after one of keyExceptions, is no secret either
-	// (public_key_pem, publickey_pem). A plural "s" is allowed after the second word
-	// (public_keys).
-	publicPairs = []string{
-		"public key", "pub key", "dns key", "s3 key", "config key", "unknown key", "duplicate key",
-		"missing key", "object key", "cache key", "limit key", "active sessions",
+	// visibleNames are whole names that are no secret, though they have a secret word:
+	// facts about a key, public keys, names of keys in a map or a store, and facts about
+	// tokens, sessions, passwords, cookies and private addresses. Only the whole name is
+	// visible, in any form (key_path, keyPath, KEYPATH, key_path1): a word before or after it
+	// makes another name, redacted when it has a secret word (master_key_path, key_hash_value,
+	// s3_keys).
+	visibleNames = []string{
+		"key path", "key dir", "key length", "key len", "key alg", "key algo", "key ttl", "key flags",
+		"key status", "key role", "key error", "key fingerprint", "key digest", "key hash",
+		"public key", "pub key", "public key pem", "dns key",
+		"config key", "unknown key", "duplicate key", "missing key", "object key", "s3 key",
+		"backup object key", "cache key", "rate limit key",
+		"token zones", "token role", "token owner", "token user", "auth user", "auth scheme", "session user",
+		"tokens left", "token bucket",
+		"secret rotated", "secret rotation", "session timeout", "session ttl", "session start", "session max",
+		"session idle", "sessions active", "active sessions", "password policy", "password length",
+		"password min length", "password attempts", "recovery codes left", "cookie domain", "cookie path",
+		"private network", "private address", "private addr",
 	}
 	// joinWords only help to split words without a separator: adminpass is admin and
 	// pass, ratelimitkey is rate, limit and key.
 	joinWords = []string{"admin", "rate", "key", "keys", "code", "codes", "last"}
 )
+
+// visibleWords are the words of each of visibleNames.
+var visibleWords = func() [][]string {
+	out := make([][]string, len(visibleNames))
+	for i, name := range visibleNames {
+		out[i] = strings.Fields(name)
+	}
+	return out
+}()
 
 // maxSecretKey is the most letters and digits of a key compared with the lists above. A
 // longer key is treated as a secret: no real key is that long.
@@ -124,7 +143,16 @@ const (
 func isSecretKey(key string) bool {
 	for _, r := range [...]keyReading{splitAcronyms, joinAcronyms, ignoreCase} {
 		words, ok := keyWords(key, r)
-		if !ok || secretByWords(splitGlued(words)) {
+		if !ok {
+			return true
+		}
+		// A glued word may have two splits with the fewest words, such as tokensid, which
+		// is tokens and id, or token and sid: the key is read with each.
+		long := splitGlued(words, true)
+		if secretByWords(long) {
+			return true
+		}
+		if short := splitGlued(words, false); !slices.Equal(short, long) && secretByWords(short) {
 			return true
 		}
 	}
@@ -208,7 +236,7 @@ var splitWords, minSplitWord, maxSplitWord = func() (map[string]bool, int, int) 
 			add(w)
 		}
 	}
-	for _, list := range [][]string{aboutPairs, publicPairs} {
+	for _, list := range [][]string{aboutPairs, visibleNames} {
 		for _, p := range list {
 			for _, w := range strings.Fields(p) {
 				if strings.Trim(w, "abcdefghijklmnopqrstuvwxyz") == "" {
@@ -221,12 +249,13 @@ var splitWords, minSplitWord, maxSplitWord = func() (map[string]bool, int, int) 
 }()
 
 // splitGlued replaces each word that is made of two or more words of the lists, without
-// a separator, with those words, in the split with the fewest words. Digits at the end of
-// a word are left out; a word with other digits or letters outside a to z is not split.
-func splitGlued(words []string) []string {
+// a separator, with those words, in the split with the fewest words and, among those, the
+// longest or the shortest first words (splitWord). Digits at the end of a word are left
+// out; a word with other digits or letters outside a to z is not split.
+func splitGlued(words []string, longFirst bool) []string {
 	var out []string
 	for i, w := range words {
-		parts := splitWord(trimDigits(w))
+		parts := splitWord(trimDigits(w), longFirst)
 		if parts == nil {
 			if out != nil {
 				out = append(out, w)
@@ -245,11 +274,12 @@ func splitGlued(words []string) []string {
 }
 
 // splitWord returns the words of the lists that make w, in the split with the fewest
-// words and, among those, the longest first words; or nil when w is itself a word of the
-// lists or cannot be split.
-func splitWord(w string) []string {
+// words and, among those, the longest first words, or the shortest when longFirst is false;
+// or nil when w is itself a word of the lists, or one of keyExceptions with or without a
+// final "s" (dnskeys), or cannot be split.
+func splitWord(w string, longFirst bool) []string {
 	n := len(w)
-	if n < 2*minSplitWord || n > maxSecretKey || splitWords[w] {
+	if n < 2*minSplitWord || n > maxSecretKey || splitWords[w] || contains(keyExceptions, strings.TrimSuffix(w, "s")) {
 		return nil
 	}
 	for i := range n {
@@ -257,18 +287,30 @@ func splitWord(w string) []string {
 			return nil
 		}
 	}
-	// fewest[i] is the fewest words that make w[i:], or -1; next[i] ends the first one.
-	var fewest, next [maxSecretKey + 1]int
+	// fewest[i] is the fewest words that make w[i:], or -1; longest[i] and shortest[i] end
+	// the longest and the shortest first word of the splits with that many words.
+	var fewest, longest, shortest [maxSecretKey + 1]int
 	for i := n - 1; i >= 0; i-- {
 		fewest[i] = -1
 		for l := min(maxSplitWord, n-i); l >= minSplitWord; l-- {
-			if f := fewest[i+l]; f >= 0 && splitWords[w[i:i+l]] && (fewest[i] < 0 || f+1 < fewest[i]) {
-				fewest[i], next[i] = f+1, i+l
+			f := fewest[i+l]
+			if f < 0 || !splitWords[w[i:i+l]] {
+				continue
+			}
+			switch {
+			case fewest[i] < 0 || f+1 < fewest[i]:
+				fewest[i], longest[i], shortest[i] = f+1, i+l, i+l
+			case f+1 == fewest[i]:
+				shortest[i] = i + l
 			}
 		}
 	}
 	if fewest[0] < 2 {
 		return nil
+	}
+	next := &longest
+	if !longFirst {
+		next = &shortest
 	}
 	parts := make([]string, 0, fewest[0])
 	for i := 0; i < n; i = next[i] {
@@ -278,29 +320,18 @@ func splitWord(w string) []string {
 }
 
 // secretByWords reports whether the words of a key name a secret: one of them is a secret
-// word, or a code word followed by "code", unless the key is a flag or a fact about the
-// secret (flagWords, aboutWords).
+// word, or a code word followed by "code", unless the key is one of visibleNames, a flag or
+// a fact about the secret (flagWords, aboutWords).
 func secretByWords(words []string) bool {
-	secret, public := false, false
+	secret := false
 	for i, w := range words {
-		b, prev, prevBase := trimDigits(w), "", ""
-		if i > 0 {
-			prev, prevBase = words[i-1], trimDigits(words[i-1])
-		}
-		switch {
-		case i > 0 && (isPublicPair(prev, b) || isPublicPair(prevBase, b)), contains(keyExceptions, strings.TrimSuffix(b, "s")):
-			public = true
-			continue
-		case public && b == "pem":
-			continue
-		}
-		public = false
-		if isSecretWord(b) || i > 0 && isSecretPair(prevBase, b) {
+		b := trimDigits(w)
+		if isSecretWord(b) || i > 0 && isSecretPair(trimDigits(words[i-1]), b) {
 			secret = true
 			break
 		}
 	}
-	if !secret {
+	if !secret || isVisibleName(words) {
 		return false
 	}
 	last, lastBase := words[len(words)-1], trimDigits(words[len(words)-1])
@@ -318,17 +349,32 @@ func secretByWords(words []string) bool {
 	return !isAbout(prev, last) && !isAbout(prev, lastBase)
 }
 
+// isVisibleName reports whether words, each with or without the digits at its end, are the
+// words of one of visibleNames.
+func isVisibleName(words []string) bool {
+	for _, name := range visibleWords {
+		if len(name) != len(words) {
+			continue
+		}
+		same := true
+		for i, w := range words {
+			if w != name[i] && trimDigits(w) != name[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return true
+		}
+	}
+	return false
+}
+
 // isAbout reports whether last, the last word of a key, after prev, makes the key a fact
 // about a secret.
 func isAbout(prev, last string) bool {
 	return contains(aboutWords, last) || contains(keyAboutWords, last) && isKeyWord(prev) ||
 		contains(aboutPairs, prev+" "+last)
-}
-
-// isPublicPair reports whether w, after prev, is no secret (publicPairs).
-func isPublicPair(prev, w string) bool {
-	return contains(publicPairs, prev+" "+w) ||
-		strings.HasSuffix(w, "s") && contains(publicPairs, prev+" "+w[:len(w)-1])
 }
 
 // isSecretWord reports whether a word, in lower case and without its last digits, names

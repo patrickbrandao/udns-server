@@ -36,9 +36,10 @@ const (
 // digit, in any script, and by a change of case, and a word made of known words without a
 // separator is read as those words (passhash, keypath). A key names a secret when one of
 // its words is a secret word, such as password, secret, token, auth, cookie or session, or
-// ends in key (api_key, tsigkey), unless it is a flag (has_password) or a fact about the
-// secret (key_id, key_file, key_path, token_expires, session_timeout); session_id is a
-// secret. The lists are in redact.go. Redaction goes by the key only: a secret in a field
+// ends in key (api_key, tsigkey), unless it is a flag (has_password), a fact about the
+// secret (key_id, key_file, token_expires) or one of a few whole names that only say
+// something about it (key_path, session_timeout, but not master_key_path); session_id is
+// a secret. The lists are in redact.go. Redaction goes by the key only: a secret in a field
 // with an innocent key, such as value or error, is written as it is. This is a safety
 // net: callers must not log secrets at all (specs/004).
 //

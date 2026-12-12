@@ -2,10 +2,13 @@ package log
 
 import (
 	"bytes"
+	"hash/maphash"
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -46,14 +49,16 @@ type encoder struct {
 	line []byte
 	// secret caches isSecretKey for short keys: the same few keys come again and again.
 	secret map[string]bool
+	// verdicts, when not nil, receives each verdict that isSecret finds, for Log.
+	verdicts *keyVerdicts
 	// compares counts the keys compared by appendKey; tests use it to check that the
 	// work grows at most with the square of the number of fields.
 	compares int
 }
 
 // Limits of the cache of isSecretKey: keys longer than maxCachedKey are not cached, and
-// the cache is emptied when it reaches maxCachedKeys. The cache keeps copies of the keys,
-// never the keys of the records, which are part of the block of texts of a record: it
+// the cache is emptied when it reaches maxCachedKeys (4096). The cache keeps copies of the
+// keys, never the keys of the records, which are part of the block of texts of a record: it
 // holds at most maxCachedKeys keys of maxCachedKey bytes, whatever the keys logged.
 const (
 	maxCachedKey  = 64
@@ -75,8 +80,107 @@ func (enc *encoder) isSecret(key string) bool {
 	case len(enc.secret) >= maxCachedKeys:
 		clear(enc.secret)
 	}
-	enc.secret[strings.Clone(key)] = v
+	key = strings.Clone(key)
+	enc.secret[key] = v
+	enc.verdicts.store(key, v)
 	return v
+}
+
+// verdict is what Log knows of a key: whether it names a secret, or nothing yet.
+type verdict uint8
+
+const (
+	verdictUnknown verdict = iota
+	verdictSecret
+	verdictPublic
+)
+
+// keyVerdicts holds verdicts of isSecretKey for Log, which cannot take the time of
+// isSecretKey nor a lock: the dispatchers store each verdict they find (encoder.isSecret)
+// and Log reads them, with no lock and no allocation. Each slot holds one verdict, and a
+// key has two slots; a verdict may replace another, so a key may lose its verdict and get
+// it again. It holds at most verdictSlots verdicts of keys of maxCachedKey bytes, copies
+// shared with the cache of the dispatcher that found them.
+type keyVerdicts struct {
+	seed  maphash.Seed
+	slots [verdictSlots]atomic.Pointer[keyVerdict]
+}
+
+// keyVerdict is a verdict of isSecretKey. It does not change once stored.
+type keyVerdict struct {
+	key    string
+	secret bool
+}
+
+// verdictSlots is the number of slots of keyVerdicts, a power of two.
+const verdictSlots = 4096
+
+// longKeyScan is how much of a key longer than maxSecretKey bytes keyVerdicts.of reads
+// to find that it has more than maxSecretKey letters and digits, which makes it a secret.
+const longKeyScan = 4 << 10
+
+func newKeyVerdicts() *keyVerdicts { return &keyVerdicts{seed: maphash.MakeSeed()} }
+
+// slotsOf returns the two slots of key.
+func (v *keyVerdicts) slotsOf(key string) (a, b *atomic.Pointer[keyVerdict]) {
+	h := maphash.String(v.seed, key)
+	return &v.slots[h&(verdictSlots-1)], &v.slots[h>>32&(verdictSlots-1)]
+}
+
+// store keeps the verdict of key, a copy that does not change, in one of its slots: a
+// free one or one that holds key, or else the first.
+func (v *keyVerdicts) store(key string, secret bool) {
+	if v == nil || len(key) > maxCachedKey {
+		return
+	}
+	a, b := v.slotsOf(key)
+	slot := a
+	if p := a.Load(); p != nil && p.key != key {
+		if p := b.Load(); p == nil || p.key == key {
+			slot = b
+		}
+	}
+	slot.Store(&keyVerdict{key: key, secret: secret})
+}
+
+// of returns the verdict of key: the one a dispatcher stored, or, for a key longer than
+// maxSecretKey bytes, secret when it has more than maxSecretKey letters and digits in its
+// first longKeyScan bytes (isSecretKey says so of such a key); otherwise unknown. A nil
+// *keyVerdicts knows nothing.
+func (v *keyVerdicts) of(key string) verdict {
+	if v == nil {
+		return verdictUnknown
+	}
+	if len(key) > maxSecretKey {
+		if manyLetters(key[:min(len(key), longKeyScan)]) {
+			return verdictSecret
+		}
+		return verdictUnknown
+	}
+	a, b := v.slotsOf(key)
+	for _, slot := range [...]*atomic.Pointer[keyVerdict]{a, b} {
+		if p := slot.Load(); p != nil && p.key == key {
+			if p.secret {
+				return verdictSecret
+			}
+			return verdictPublic
+		}
+	}
+	return verdictUnknown
+}
+
+// manyLetters reports whether s has more than maxSecretKey letters and digits, as keyWords
+// counts them.
+func manyLetters(s string) bool {
+	n := 0
+	for _, c := range s {
+		if unicode.IsLetter(c) || unicode.IsDigit(c) {
+			if n++; n > maxSecretKey {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // appendJSON appends the record as one JSON object, without a line break, within

@@ -273,28 +273,32 @@ func TestAppendJSONStringMax(t *testing.T) {
 // TestMemoryBoundedWithStuckDestination logs large records with a stuck destination, and
 // checks the heap kept by the logger. The records share their large texts, as a caller
 // that logs parts of one buffer would: the logger copies what it keeps of them, at most
-// textBudget bytes of text per record.
+// textBudget bytes of text per record. The records are enough for their copies to take
+// about twice the bound: without the memory limits, the heap passes it.
 //
-// The memory limits of the general queues are smaller than in production, so that
-// filling them takes less time under the race detector: the bound is the sum of the
-// limits in use, whatever they are. In production, with one destination, that sum is
-// 64 + 4 + 8 + 4 = 80 MiB; the capacity tests check that each limit takes its queue.
+// The memory limit of the general entry queue is 16 MiB, a quarter of production, and
+// 4 MiB under the race detector, which makes each copy slower; the limit of the general
+// part of the output queue is 2 MiB. The bound is the sum of the limits in use, whatever
+// they are. In production, with one destination, that sum is 64 + 4 + 8 + 4 = 80 MiB; the
+// capacity tests check that each limit takes its queue.
 func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	// The bound is what the logger may hold with its one destination stuck: the memory
-	// limits of the queues in use (4 + 4 + 2 + 4 = 14 MiB), the channel arrays (one
+	// limits of the queues in use (16 or 4, + 4 + 2 + 4 MiB), the channel arrays (one
 	// pointer per slot), the buffer of the standard output and the scratch of the two
 	// encoders, plus a margin for the heap that the test and the runtime use meanwhile
 	// (measured under 1 MiB; see the test log).
 	const (
-		generalMemory = 4 << 20
+		generalMemory = stuckGeneralMemory
 		outputMemory  = 2 << 20
-		queues        = generalMemory + SecurityQueueMemory + outputMemory + OutputSecurityMemory
-		// The channel arrays, the buffer of the standard output, and the line and key
-		// scratch of the two encoders.
+		// The channel arrays, the buffer of the standard output, the line and key scratch
+		// of the two encoders, and the verdicts of the redaction.
 		fixed = 8*(DefaultGeneralCapacity+DefaultSecurityCapacity+DefaultOutputCapacity+DefaultSecurityCapacity) +
-			writeBufferSize + MaxRecordSize + 2*(2*MaxRecordSize+MaxRecordSize)
+			writeBufferSize + MaxRecordSize + 2*(2*MaxRecordSize+MaxRecordSize) + 8*verdictSlots
 		margin = 4 << 20
-		limit  = queues + fixed + margin
+		limit  = generalMemory + SecurityQueueMemory + outputMemory + OutputSecurityMemory + fixed + margin
+		// More records than the entry queue takes: without its limit, their copies would
+		// take twice the bound.
+		large = 2*limit/textBudget + 16
 	)
 	stuck := newBlockingWriter()
 	hold := make(chan struct{})
@@ -318,7 +322,6 @@ func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	// The general dispatcher is held: the entry queue keeps the records, with the copies of
 	// their texts, up to its memory limit. A record keeps textBudget bytes of its body of
 	// 1 MiB.
-	const large = generalMemory/textBudget + 16 // more records than the queue takes
 	for range large {
 		l.Log(TypeDebug, LevelDebug, "api request", String("body", body))
 	}

@@ -171,3 +171,16 @@ func newRecord(typ Type, level Level, at time.Time, msg string, fields ...Field)
 	r.setLine(appendJSON(nil, newEvent(typ, level, at, msg, fields...), "ns1"))
 	return r
 }
+
+// textSize returns the bytes of text that a record of msg and fields keeps (fitTexts),
+// with no verdict of the redaction: as the first record with these keys does.
+func textSize(msg string, fields []Field) int {
+	_, n := fitTexts(msg, append([]Field(nil), fields...), nil)
+	return n
+}
+
+// eventSize is the memory charged for a record of msg and fields in an entry queue, the
+// fields held in fields (eventCharge), with no verdict of the redaction.
+func eventSize(msg string, fields []Field) int64 {
+	return eventCharge(fields, textSize(msg, fields))
+}

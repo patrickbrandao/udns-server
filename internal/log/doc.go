@@ -12,8 +12,10 @@
 // MaxRecordSize long, so the memory of the logs stays bounded with any destination
 // stuck. Log copies the message and the keys and texts of the fields into one block of
 // the record, charged to its queue, so a record holds no memory of the caller: a key or a
-// value may be part of a larger block, such as a packet. Every record is counted once: dropped by a queue, or written or failed by its
-// destination.
+// value may be part of a larger block, such as a packet. It copies only what the line can
+// show: no text past MaxRecordSize, and, once the dispatcher has seen the key, no value of
+// a key that names a secret. Every record is counted once: dropped by a queue, or written
+// or failed by its destination.
 //
 // Destinations are a file per log type with rotation by size and age, the local syslog
 // socket, a remote syslog server (RFC 5424 over UDP, TCP or TLS) and the standard output.

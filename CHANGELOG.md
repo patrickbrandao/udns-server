@@ -168,3 +168,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   (`passhash`, `keypair`, `token_set`, `is_token`, `proof`, `pASSWORD`, `pass` and `word` split by an invisible
   character), and facts about keys, tokens and sessions are shown (`key_path`, `key_hash`, `public_key`,
   `config_key`, `token_role`, `session_timeout`, `password_policy`).
+- Logs: a long value of a field whose name is a secret, such as an `Authorization` header, no longer pushes the
+  fields after it out of the line without the `truncated` mark, and is no longer copied once the name is known; the
+  names shown although they have a secret word are whole names only (`key_path` and `public_key`, but not
+  `master_key_path`, `api_key_hash`, `token_start`, `password_error` or `UDNS_KEY_PATH`), and `proofs` and glued
+  names with two readings, such as `tokensid`, are redacted.

@@ -239,25 +239,62 @@ func (q *queue) charge(size int64) (int64, bool) {
 	return size, true
 }
 
-// textBudget is the most bytes of text a record keeps: its line is at most MaxRecordSize
-// long, and the encoder writes at least one byte for each byte of text it reads, so the
-// text past the budget is never written. The margin covers what the encoder may read past
-// the limit before it cuts a string (cutMargin) and a character cut at the end of the
-// budget (utf8.UTFMax): the line written from the texts kept is the line of the whole
-// texts.
+// textBudget is the most bytes of written text a record keeps: its line is at most
+// MaxRecordSize long, and the encoder writes at least one byte for each byte it reads of
+// the message, of a key and of the text of a field whose key names no secret, so such text
+// past the budget is never written. The margin covers what the encoder may read past the
+// limit before it cuts a string (cutMargin) and a character cut at the end of the budget
+// (utf8.UTFMax): the line written from the texts kept is the line of the whole texts.
+//
+// The text of a field whose key names a secret is not written ("[redacted]" is), so it
+// takes nothing of the budget: the fields after it keep what they would keep without it
+// (fitTexts).
 const textBudget = MaxRecordSize + 2*cutMargin + utf8.UTFMax
 
-// textSize returns the bytes of text a record keeps of msg and fields: the message, then
-// the key and the text of each field, in the order the encoder writes them, each cut to
-// what is left of textBudget.
-func textSize(msg string, fields []Field) int {
-	left := textBudget
-	n := takeText(&left, len(msg))
+// fitTexts cuts the texts of a record to what its line can show, and returns the message
+// cut and the bytes of text kept. fields is the slice of the event, whose keys and texts
+// are cut in place; the texts are still those of the caller, and setTexts copies them, the
+// empty ones too.
+//
+// A record whose texts take at most textBudget bytes keeps them whole. Otherwise the
+// message, then the key and the text of each field, in the order the encoder writes them,
+// take what is left of textBudget, as verdicts says of each key (keyVerdicts.of): the text
+// of a field whose key names a secret is not kept and takes nothing; the text of a field
+// whose key names no secret takes what it keeps; and the text of a field whose key has no
+// verdict yet is kept as if its key named no secret, but takes nothing, so that the fields
+// after it keep what they need either way. The line is then the line of the whole texts.
+func fitTexts(msg string, fields []Field, verdicts *keyVerdicts) (string, int) {
+	n := len(msg)
 	for i := range fields {
-		n += takeText(&left, len(fields[i].Key))
-		n += takeText(&left, len(fields[i].str))
+		n += len(fields[i].Key) + len(fields[i].str)
 	}
-	return n
+	if n <= textBudget {
+		return msg, n
+	}
+	left := textBudget
+	msg = msg[:takeText(&left, len(msg))]
+	n = len(msg)
+	for i := range fields {
+		f := &fields[i]
+		key := f.Key
+		f.Key = key[:takeText(&left, len(key))]
+		n += len(f.Key)
+		if f.str == "" || left == 0 {
+			// Nothing to keep, whatever the verdict.
+			f.str = ""
+			continue
+		}
+		switch verdicts.of(key) {
+		case verdictSecret:
+			f.str = ""
+		case verdictPublic:
+			f.str = f.str[:takeText(&left, len(f.str))]
+		default:
+			f.str = f.str[:min(len(f.str), left)]
+		}
+		n += len(f.str)
+	}
+	return msg, n
 }
 
 // takeText takes n bytes, at most, of what is left of the budget, and returns them.
@@ -267,47 +304,40 @@ func takeText(left *int, n int) int {
 	return n
 }
 
-// eventSize is the memory charged for a record in an entry queue, whose fields are held
-// in fields, as the allocator hands it out (memory.go): the event, the block of its
-// slice of fields, by its capacity, not only its length (see fitFields), and the block
-// that holds its texts (setTexts).
-func eventSize(msg string, fields []Field) int64 {
-	return eventCharge(fields, textSize(msg, fields))
-}
-
-// eventCharge is eventSize for a record whose texts take text bytes (textSize).
+// eventCharge is the memory charged for a record in an entry queue, whose fields are held
+// in fields and whose texts take text bytes (fitTexts), as the allocator hands it out
+// (memory.go): the event, the block of its slice of fields, by its capacity, not only its
+// length (see fitFields), and the block that holds its texts (setTexts).
 func eventCharge(fields []Field, text int) int64 {
 	return eventMemory + allocSize(cap(fields)*fieldSize, true) + stringSize(text)
 }
 
-// setTexts copies msg and the keys and texts of the fields of e, already in e.fields,
-// into one block of n bytes that belongs to e, n being textSize(msg, e.fields), and points
-// e to the copies: the record holds no memory of the caller, such as the packet that a
-// name is part of (D-0053, "Textos dos registros de log"). Texts past textBudget are cut,
-// as textSize counts them. The block is built by a strings.Builder, so that it is
-// allocated once and the strings are made without copying it again.
+// setTexts copies msg and the keys and texts of the fields of e, already cut by fitTexts,
+// into one block of n bytes that belongs to e, n being their length, and points e to the
+// copies: the record holds no memory of the caller, such as the packet that a name is part
+// of (D-0053, "Textos dos registros de log"). The block is built by a strings.Builder, so
+// that it is allocated once and the strings are made without copying it again.
 func (e *event) setTexts(msg string, n int) {
 	if n == 0 {
-		// Every text is empty, or there is none.
+		// Every text is empty, or there is none; an empty text may still point into the
+		// memory of the caller.
 		e.msg = ""
+		for i := range e.fields {
+			e.fields[i].Key, e.fields[i].str = "", ""
+		}
 		return
 	}
 	var b strings.Builder
 	b.Grow(n)
-	left := textBudget
-	put := func(s string) {
-		b.WriteString(s[:takeText(&left, len(s))])
-	}
-	put(msg)
+	b.WriteString(msg)
 	for i := range e.fields {
-		put(e.fields[i].Key)
-		put(e.fields[i].str)
+		b.WriteString(e.fields[i].Key)
+		b.WriteString(e.fields[i].str)
 	}
 	text := b.String()
-	left = textBudget
 	at := 0
 	cut := func(s string) string {
-		end := at + takeText(&left, len(s))
+		end := at + len(s)
 		s, at = text[at:end], end
 		return s
 	}
@@ -363,6 +393,8 @@ type Logger struct {
 
 	general, security queue
 	events, records   sync.Pool
+	// verdicts holds the verdicts of the redaction found by the dispatchers, for Log.
+	verdicts *keyVerdicts
 
 	closed       atomic.Bool
 	aborted      atomic.Bool // Shutdown gave up: the dispatchers stop routing
@@ -420,6 +452,7 @@ func New(opts Options) (*Logger, error) {
 		finished:   make(chan struct{}),
 		gaveUp:     make(chan struct{}),
 	}
+	l.verdicts = newKeyVerdicts()
 	l.events.New = func() any { return new(event) }
 	l.records.New = func() any { return new(record) }
 	l.level.Store(int32(opts.Level))
@@ -607,7 +640,7 @@ func (l *Logger) Log(t Type, level Level, msg string, fields ...Field) {
 	}
 	e, _ := l.events.Get().(*event)
 	e.fields = fitFields(e.fields, fields)
-	text := textSize(msg, e.fields)
+	msg, text := fitTexts(msg, e.fields, l.verdicts)
 	// The charge comes before the second check for Shutdown: the dispatcher drains the
 	// queue until nothing is charged, so a record accepted here is never left behind.
 	// After Shutdown, the first check keeps new calls from charging the queue. A record
@@ -660,7 +693,7 @@ func (l *Logger) Security(level Level, msg string, fields ...Field) {
 // Shutdown; then it drains q and returns.
 func (l *Logger) dispatch(q *queue, security bool, hold chan struct{}, wg *sync.WaitGroup) {
 	defer wg.Done()
-	var enc encoder
+	enc := encoder{verdicts: l.verdicts}
 	if hold != nil {
 		select {
 		case <-hold:
