@@ -225,14 +225,23 @@ func (l *loader) readFile(path string, explicit bool) {
 		return
 	}
 	l.cfg.Path = path
+	// From here on, the YAML reader and the checks of fileText read the same text.
+	data, stray := dropByteOrderMark(data)
 	// The YAML reader also reads UTF-16, which the checks of the text of the file below
 	// do not. Its byte order marks start those of UTF-32 too, read as UTF-16 by YAML
-	// (little-endian) or refused as a control character (big-endian).
+	// (little-endian) or refused as a control character (big-endian). They are looked
+	// for after the UTF-8 mark is dropped, since YAML looks at the start of the text it
+	// is given.
 	if wideText(data) {
 		l.problem(path, "", "%s", errWideText)
 		return
 	}
 	l.src = newFileText(data)
+	if stray >= 0 {
+		line, col := l.src.place(stray)
+		l.problem(fmt.Sprintf("%s:%d:%d", path, line, col), "", "%s", errByteOrderMark)
+		return
+	}
 
 	var doc yaml.Node
 	if err := yaml.Load(data, &doc); err != nil {
@@ -652,10 +661,11 @@ func (l *loader) set(f *field, v value) error {
 	return f.set(l.cfg, v.text)
 }
 
-// readSecretFile reads a secret from a file holding a single line; the final line
-// break is ignored. form is the key or the variable that named the file. Errors and
-// warnings name form, never the path nor the content (D-0053): a secret typed in place
-// of the path would be shown, and the text of a system error repeats the path.
+// readSecretFile reads a secret from a file holding a single line; a byte order mark at
+// its start and the final line break are ignored. form is the key or the variable that
+// named the file. Errors and warnings name form, never the path nor the content
+// (D-0053): a secret typed in place of the path would be shown, and the text of a
+// system error repeats the path.
 func (l *loader) readSecretFile(path, form string) (string, error) {
 	file := "the secret file named by " + form
 	f, info, err := openRegular(path)
@@ -674,6 +684,12 @@ func (l *loader) readSecretFile(path, form string) (string, error) {
 	if len(data) > maxSecretSize {
 		return "", fmt.Errorf("%s is larger than %s", file, formatSize(maxSecretSize))
 	}
+	// A secret file follows the rule of the configuration file on byte order marks; the
+	// message gives no column, which would tell where the secret holds the mark.
+	data, stray := dropByteOrderMark(data)
+	if stray >= 0 {
+		return "", fmt.Errorf("%s %s", file, errSecretByteOrderMark)
+	}
 	text := string(data)
 	if t, ok := strings.CutSuffix(text, "\n"); ok {
 		text = strings.TrimSuffix(t, "\r")
@@ -691,6 +707,11 @@ func (l *loader) readSecretFile(path, form string) (string, error) {
 	}
 	return text, nil
 }
+
+// errSecretByteOrderMark refuses a secret file with a U+FEFF other than a single one at
+// its start, after "the secret file named by X".
+const errSecretByteOrderMark = "holds a byte order mark (U+FEFF, an invisible character) other than a single one at " +
+	"its very start; remove it"
 
 // fileError says why a secret file could not be read, after "the secret file named
 // by X". It never repeats the text of the error, which holds the path: only the

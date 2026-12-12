@@ -99,3 +99,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   named `keys` or `api_keys` are redacted.
 - Docker: the image builds again; its tests also read `deploy/dev/config.yaml`, now the second file of `deploy/` let
   into the build context, and only into the build stages.
+- Configuration: a file that starts with two byte order marks is refused, so that YAML no longer drops the first
+  character of each line and turns commented lines, a password among them, into keys; any U+FEFF but a single one
+  at the start is refused, with its line and column, in the configuration file and in secret files, whose single
+  leading mark is now dropped. `config check` aligns its table on values of up to 80 characters and writes through a
+  buffer, so a long list no longer pads every line (a 64 KB file gave 2.3 MB of text, now 51 KB).

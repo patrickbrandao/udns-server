@@ -127,7 +127,9 @@ udns-server config check [--config <file>] [--json]
 
 Validates the configuration and shows every key with its value and where the value came from: `default`,
 `file <file:line:column>`, with the line and column of the key, or `env <variable>`. Secrets are always shown as
-`[redacted]`, and an empty value as `""`. Warnings follow the table.
+`[redacted]`, and an empty value as `""`. Warnings follow the table. The columns are aligned on the widest value of
+up to 80 characters: a longer value, such as a long list of addresses, is written whole on its line, with its source
+after it, and leaves the other lines as they are.
 
 ```console
 $ udns-server config check --config /etc/udns/server/config.yaml

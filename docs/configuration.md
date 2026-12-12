@@ -50,9 +50,9 @@ server has nothing to serve and does not start. `metrics.listen` alone does not 
 
 The group secret, the first administrator password, the backup key and the S3 credentials are secrets. Each one
 accepts a second form that points to a file holding only the secret: the `_file` key in YAML, or the `_FILE`
-variable. The file holds the secret on a single line; its final line break is ignored. A file with more lines, or
-with a NUL character, is refused, and so is a path that is not a regular file, such as a folder, a named pipe or a
-device. Symbolic links are followed.
+variable. The file holds the secret on a single line; its final line break, and a byte order mark at its start, are
+ignored. A file with more lines, with a NUL character, or with any other byte order mark (U+FEFF), is refused, and
+so is a path that is not a regular file, such as a folder, a named pipe or a device. Symbolic links are followed.
 
 ```yaml
 sync:
@@ -101,6 +101,11 @@ Refused:
   are accepted everywhere, `!!int` on numbers and `!!bool` on booleans; `!!null` with a value, as in `!!null text`,
   is refused, because YAML would discard the value;
 - a configuration file that is not a regular file, or that is UTF-16 or UTF-32 text instead of UTF-8;
+- a byte order mark (U+FEFF, an invisible character) anywhere but at the very start of the file: a file saved as
+  UTF-8 may start with one mark, which is ignored, but a second one, or one in the middle of a line, in a comment or
+  in a value, is refused, with its line and column. With two marks at the start, YAML would drop the first
+  character of each line, and a commented line, such as `#  password: ...`, would become a key. The same rule holds
+  for every text file that the configuration reads, the secret files of the `_file` forms included;
 - an invalid value, even in the file when a variable overrides it;
 - combinations that make no sense, listed below.
 
@@ -139,10 +144,11 @@ digits and `_`; the others are only counted, as in `a variable whose name starts
 than uppercase letters, digits and "_"`, so that a line break or an escape sequence in a name cannot forge a line
 of the output. The path in a `_file` form is not: the message names the key or the
 variable that holds it and the reason, such as `the secret file named by UDNS_ADMIN_PASSWORD_FILE does not exist`,
-`cannot be read: permission denied`, `is not a regular file: it is a directory`, `is larger than 64KB`, `is empty`
-or `has more than one line`. A YAML syntax error gives only the line, the column and the kind of error: a tab in the indentation is named, and a
-quote never closed is reported where it opens. After 50
-problems, the rest are only counted, in a last line.
+`cannot be read: permission denied`, `is not a regular file: it is a directory`, `is larger than 64KB`, `is empty`,
+`has more than one line` or `holds a byte order mark (U+FEFF, an invisible character) other than a single one at its
+very start`, without a column, which would tell where the secret holds the mark. A YAML syntax error gives only
+the line, the column and the kind of error: a tab in the indentation is named, and a quote never closed is reported
+where it opens. After 50 problems, the rest are only counted, in a last line.
 
 The values themselves are shown only by `udns-server config check`, for a valid configuration, and never for
 secrets, which show `[redacted]`.

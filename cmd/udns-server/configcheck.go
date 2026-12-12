@@ -1,10 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"io"
-	"text/tabwriter"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/config"
 )
@@ -77,34 +78,67 @@ func runConfigCheck(sys *system, args []string) int {
 	return exitOK
 }
 
+// maxAlignedValue is the widest value, in characters, that sets the width of the
+// column of values in the text of config check. A longer value is written whole, with
+// its source after it on its line, and leaves the other lines as they are, so that one
+// long list cannot pad every line of the table: the output stays in proportion to the
+// configuration (task 034). The values of a common configuration, such as paths, URLs
+// and short lists, are narrower, and keep the alignment of every line.
+const maxAlignedValue = 80
+
+// tableGap is the space between two columns of the table.
+const tableGap = 2
+
 // writeConfigCheck writes a valid result as text: the file, a table of the keys, the
-// warnings and a last line saying that the configuration is valid.
+// warnings and a last line saying that the configuration is valid. The text goes
+// through a buffer, written to w at the end.
 func writeConfigCheck(w io.Writer, res configCheckResult) error {
 	file := res.File
 	if file == "" {
 		file = "none (defaults and environment variables only)"
 	}
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	printf(tw, "Configuration file: %s\n\n", file)
-	printf(tw, "KEY\tVALUE\tSOURCE\n")
+	bw := bufio.NewWriter(w)
+	printf(bw, "Configuration file: %s\n\n", file)
+	rows := make([][3]string, 0, len(res.Keys)+1)
+	rows = append(rows, [3]string{"KEY", "VALUE", "SOURCE"})
 	for _, e := range res.Keys {
 		value := e.Value
 		if value == "" {
 			value = `""`
 		}
-		printf(tw, "%s\t%s\t%s\n", e.Key, value, e.Source)
+		rows = append(rows, [3]string{e.Key, value, e.Source})
 	}
-	if err := tw.Flush(); err != nil {
-		return err
-	}
-	if len(res.Warnings) > 0 {
-		printf(w, "\nWarnings:\n")
-		for _, warning := range res.Warnings {
-			printf(w, "  %s\n", warning)
+	keyWidth, valueWidth := 0, 0
+	for _, row := range rows {
+		keyWidth = max(keyWidth, utf8.RuneCountInString(row[0]))
+		if n := utf8.RuneCountInString(row[1]); n <= maxAlignedValue {
+			valueWidth = max(valueWidth, n)
 		}
 	}
-	_, err := io.WriteString(w, "\nThe configuration is valid.\n")
-	return err
+	for _, row := range rows {
+		writeCell(bw, row[0], keyWidth)
+		writeCell(bw, row[1], valueWidth)
+		_, _ = bw.WriteString(row[2])
+		_ = bw.WriteByte('\n')
+	}
+	if len(res.Warnings) > 0 {
+		printf(bw, "\nWarnings:\n")
+		for _, warning := range res.Warnings {
+			printf(bw, "  %s\n", warning)
+		}
+	}
+	_, _ = bw.WriteString("\nThe configuration is valid.\n")
+	return bw.Flush()
+}
+
+// writeCell writes text and the spaces that take it to width characters, then the gap
+// to the next column. Text wider than width gets only the gap.
+func writeCell(bw *bufio.Writer, text string, width int) {
+	_, _ = bw.WriteString(text)
+	pad := max(width-utf8.RuneCountInString(text), 0) + tableGap
+	for range pad {
+		_ = bw.WriteByte(' ')
+	}
 }
 
 // writeJSON writes v as one line of JSON and returns code, or exitFailure when the

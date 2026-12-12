@@ -9,7 +9,12 @@ import (
 )
 
 func TestFileTextLines(t *testing.T) {
-	s := newFileText([]byte("\ufeffa\r\nb\rc\u0085d\u2028e\u2029f\ng"))
+	// The byte order mark is dropped before fileText reads the text.
+	text, stray := dropByteOrderMark([]byte("\ufeffa\r\nb\rc\u0085d\u2028e\u2029f\ng"))
+	if stray != -1 {
+		t.Fatalf("stray = %d", stray)
+	}
+	s := newFileText(text)
 	for i, want := range []string{"a", "b", "c", "d", "e", "f", "g"} {
 		if got, ok := s.rest(i+1, 1); !ok || string(got) != want {
 			t.Errorf("line %d = %q, want %q", i+1, got, want)

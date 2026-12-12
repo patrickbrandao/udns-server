@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"sort"
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v4"
@@ -22,11 +23,35 @@ import (
 // values on one line is read in linear time (task 030). steps counts the bytes and the
 // characters examined, so that tests prove it without measuring time.
 
-// byteOrderMark may start a UTF-8 file; YAML skips it, and does not count it in the
-// columns.
+// byteOrderMark is the UTF-8 form of U+FEFF, the byte order mark.
 var byteOrderMark = []byte("\xef\xbb\xbf")
 
-// fileText is the text of the configuration file, split into lines.
+// dropByteOrderMark is the one place where every text file that the configuration
+// reads, the configuration file and the secret files of the _file forms, loses the
+// byte order mark that may start it, before any other reading of its text (D-0053,
+// task 034). Only one mark is dropped. It returns the text without it, and where the
+// first other U+FEFF starts in that text, or -1 when there is none: the caller refuses
+// the file then.
+//
+// The YAML reader drops the first mark too, but it also drops one character at the
+// start of each line while its buffer starts with a second one: from a file that
+// starts with two marks it read "#  password: x" as a key, and its lines no longer
+// matched those of fileText, so a value could swallow the line of a secret. With no
+// U+FEFF left in the text, the YAML reader and fileText read the same text, with the
+// same lines and columns. The bytes of U+FEFF never occur inside another UTF-8
+// character, so a search for them finds every U+FEFF, and only them.
+func dropByteOrderMark(data []byte) (text []byte, stray int) {
+	text = bytes.TrimPrefix(data, byteOrderMark)
+	return text, bytes.Index(text, byteOrderMark)
+}
+
+// errByteOrderMark refuses a configuration file with a U+FEFF other than a single one
+// at its start. The problem gives the line and column of the first such U+FEFF.
+const errByteOrderMark = "the configuration file holds a byte order mark (U+FEFF, an invisible character) " +
+	"here, which YAML misreads: only one is allowed, at the very start of the file; remove this one"
+
+// fileText is the text of the configuration file, split into lines. The text has no
+// byte order mark: dropByteOrderMark took it away.
 type fileText struct {
 	data []byte
 	// lines holds where each line starts, ends where its text ends, before its line
@@ -46,11 +71,8 @@ type fileText struct {
 // end a line.
 func newFileText(data []byte) *fileText {
 	s := &fileText{data: data, lines: []int{0}, chars: map[int][]int{}}
-	if bytes.HasPrefix(data, byteOrderMark) {
-		s.lines[0] = len(byteOrderMark)
-	}
 	ascii := true
-	for i := s.lines[0]; i < len(data); {
+	for i := 0; i < len(data); {
 		s.steps++
 		// The bytes of a line break never occur inside another UTF-8 character, so the
 		// scan can go byte by byte.
@@ -111,6 +133,16 @@ func (s *fileText) offset(line, col int) int {
 		return -1
 	}
 	return start + chars[col-1]
+}
+
+// place returns the line and the column, both counted from 1 and the column in
+// characters as YAML counts it, of the character that starts at offset i of the data;
+// i is inside the text of a line, not in a line break.
+func (s *fileText) place(i int) (line, col int) {
+	line = sort.SearchInts(s.lines, i+1)
+	start := s.lines[line-1]
+	s.steps += i - start
+	return line, utf8.RuneCount(s.data[start:i]) + 1
 }
 
 // charsOf returns where each character of a line starts, from the start of the line,
