@@ -48,12 +48,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 029 (commit d92c873): revisão despachada em 2026-12-12.
 - 032 (commit 9ec150b): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 022, 028, 034.
 
+
+Revisão da 029: aprovada com achados (1 médio, anterior à 029: com `metrics.listen` em nome de host e DNS sem resposta, o SIGTERM na partida só é atendido em até 19 s; 5 baixos). Viraram a tarefa 035 (api, depois da 034). Sem falha de segurança aberta; sinal durante a leitura da configuração encerra em 93 a 129 ms; mensagem final conferida em 14 cenários; `make check` passou.
 
 Revisão da 030: aprovada com achados (1 médio de SEGURANÇA, anterior à 030: arquivo com duas marcas de ordem de byte é aceito, comentário vira configuração e uma senha pode aparecer em `config check`; 1 baixo: `config check` em texto leva 18,5 s com valor de 1 MiB). Viraram a tarefa 034, de prioridade máxima. Provado pelo revisor: 174 casos, 110 arquivos pelo binário, 110 SIGHUP, 40 mil mutações e 6286 documentos com valor na linha de baixo, 0 vazamentos fora do BOM duplo; `Load` linear, 0,51 s no pior caso de 1 MiB; `make check` passou.
 
@@ -116,7 +117,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(022, 028, 034 em andamento) → 031 (revisor, depois da 022) → 033 (dados, depois da 028)
+(022, 028, 034 em andamento) → 031 (revisor, depois da 022) → 033 (dados, depois da 028) → 035 (api, depois da 034)
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
