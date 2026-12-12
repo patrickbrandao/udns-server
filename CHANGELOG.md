@@ -110,3 +110,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `tsigkey`, `APIkey`, `key1`, `pem`, `pw`, `recovery_code`), and names that only describe a secret are shown
   (`key_file`, `key_algorithm`, `auth_method`, `token_expires`, `private_ip`); a line cut by the last write on the
   standard output is ended.
+- Docker and Git: more copies of secrets and data stay out of Git and of the build context, in any case: database
+  copies (`udns.db.1`, `udns.db-20261212`, `x.sqlite.old`, `x.db.gz`), certificate and key store copies
+  (`x.crt.old`, `x.jks.old`, `x.kdbx.old`), DNSSEC private keys of BIND (`*.private`), editor copies (`*~`, `*.swp`),
+  `.envrc`, `.env-*`, `*.env` and `*backup*` archives. In `cmd/`, `internal/` and `web/src/`, code files named like
+  a key (`id_rsa.go`, `x.pem.ts`) and the code files of folders named `secrets` or `logs` (`web/src/pages/logs/`) are
+  no longer ignored and reach the build. `make dev-up` and `make dev-down` are the documented way to run the
+  development group.

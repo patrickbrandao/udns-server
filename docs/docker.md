@@ -1,8 +1,11 @@
 # Docker
 
 The Docker image holds the same static binary as a host installation, for Linux amd64 and arm64. It is built from
-the `Dockerfile` at the repository root. For a group of three servers on one machine, see
-[Development group](../deploy/dev/README.md).
+the `Dockerfile` at the repository root. For a group of three servers on one machine, `make dev-up` builds the image
+and starts the group, and `make dev-down` stops it (`make dev-down DATA=1` also removes its data); without `make`,
+`docker compose up --build -d` does the same once the secrets are set. See
+[Development group](../deploy/dev/README.md) and [Development checks](development.md), where `make containers` proves
+the limits of the containers.
 
 ## The image
 
@@ -81,10 +84,45 @@ before it compiles the binary: a failing test stops the build. The web interface
 The build context is an allowlist, in `.dockerignore`: only `go.mod`, `go.sum`, `cmd/`, `internal/`, `web/` and two
 files of `deploy/` reach the build: the configuration example, `deploy/examples/config.yaml`, and the configuration of
 the development group, `deploy/dev/config.yaml`. The tests read both; neither goes into the image. Nothing else of
-`deploy/` gets in: not `.env`, `.env.local`, the Compose file or the README. Inside the folders, the names that Git
-ignores stay out too: keys, certificates, credentials, `.env` files, databases, backups, logs and build output. The
-names of keys, certificates, credentials, databases and backups match in any case (`id_rsa`, `ID_RSA`, `x.key.old`).
-Public keys (`id_rsa.pub`) are not left out.
+`deploy/` gets in: not `.env`, `.env.local`, the Compose file or the README.
+
+Inside these folders, the files that Git ignores stay out too. The names below match at any depth and in any case
+(`id_rsa`, `ID_RSA`, `x.key.old`); `.gitignore` and `.dockerignore` list them all:
+
+| Kind | Examples |
+|---|---|
+| Local configuration and credentials | `.env`, `.env.local`, `.env-local`, `.envrc`, `prod.env`, `secrets.yaml`, `credentials.json` |
+| Keys, key stores and certificates | `*.key`, `*.pem`, `*.p12`, `*.jks`, `*.kdbx`, `K*.private` (DNSSEC keys of BIND), `id_rsa`, `*.crt`, `*.der`, and their copies (`x.key.bak`, `x.crt.old`, `id_rsa.old`) |
+| Access files | `*.token`, `.netrc`, `.npmrc` (except `web/.npmrc`), `htpasswd`, `kubeconfig` |
+| Databases and backups | `*.db`, `*.sqlite`, `*.mmdb` and their copies (`udns.db.1`, `udns.db-wal`, `x.db.gz`), `*.dump`, `*.sql.gz`, `*.bak`, `*backup*.tar.gz`, `*backup*.tgz`, `*backup*.zip` |
+| Logs, profiles, build output, editor copies | `*.log`, `*.prof`, `*.test`, `coverage.*`, `node_modules/`, `master.key~`, `.env.swp` |
+
+The `*.sql` migrations and the public keys (`id_rsa.pub`) are not left out. Code files whose name looks like a key
+(`id_rsa.go`, `foo.key.go`, `x.pem.ts`, `key.pem.md`) are versioned, and they reach the build from the source folders
+`cmd/`, `internal/` and `web/src/`: this holds for the extensions `.go`, `.ts`, `.tsx`, `.js`, `.css` and `.md`, in
+lower case.
+
+A folder or a file named `secrets` or `logs` stays out of Git and of the build, with everything in it, except in the
+source folders, at any depth, where these are legitimate names (`internal/x/secrets/`, `web/src/pages/logs/`). There,
+the code files of such a folder and of its subfolders, with the same extensions, are versioned and reach the build;
+any other file in it, such as `secrets/prod.txt` or `logs/service.log`, stays out.
+
+Two differences remain between the two files: `.env.example` is versioned but stays out of the build, and a code file
+named like a key elsewhere in `web/` (such as `web/foo.key.ts`) is versioned but stays out of the build.
+
+A test that needs a file with one of these names, such as a test certificate in `testdata/`, gets an exception with
+the full path at the end of both files, after every other pattern. In `.gitignore` the path starts with a slash:
+
+```text
+# end of .gitignore
+!/internal/<package>/testdata/server.crt
+
+# end of .dockerignore
+!internal/<package>/testdata/server.crt
+```
+
+An exception does not work inside a folder that Git ignores. gitleaks still checks the content of the file: see
+[Fake keys in tests](development.md#fake-keys-in-tests).
 
 A release build passes the version, the commit and the commit date in UTC, shown by `udns-server version` and in
 the image labels. Without them, the version is `dev` and the commit and date are `unknown`:

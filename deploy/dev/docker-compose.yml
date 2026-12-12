@@ -1,6 +1,7 @@
 # Development group: three udns-server instances in one group (specs/003).
 #
-# Run from the repository root, which includes this file:
+# Run from the repository root, which includes this file, with make dev-up and make dev-down
+# (scripts/dev-group.sh), or with Compose:
 #
 #   COMPOSE_ENV_FILES=.env,.env.local docker compose up --build -d
 #

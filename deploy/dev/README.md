@@ -4,10 +4,38 @@ Three udns-server instances in Docker, in one group, for development and failure
 (`sync.new_group`) and creates the first administrator; `udns2` and `udns3` join it through the servers before them.
 See [Docker](../../docs/docker.md) for the image.
 
+## Running
+
+From the repository root:
+
+```sh
+make dev-up            # builds the image, running the tests, starts udns1, udns2 and udns3 and waits until healthy
+make dev-down          # stops the group and removes its containers and network; the data volumes stay
+make dev-down DATA=1   # also removes the data volumes
+```
+
+`make dev-up` runs Compose with `COMPOSE_ENV_FILES=.env,.env.local` and waits up to 120 seconds for the three servers
+to become healthy. When `.env.local` does not exist, it creates it with test secrets generated on your machine,
+readable only by you (mode 0600), and never prints them; see [Secrets](#secrets) to use your own. `make containers`
+proves the limits of the containers and the exit criterion of phase F0 on a group of its own, which never touches
+this one; see [Development checks](../../docs/development.md).
+
+Without `make`, run Compose yourself, with the secrets in `.env.local` (see below):
+
+```sh
+export COMPOSE_ENV_FILES=.env,.env.local
+docker compose up --build -d   # builds the image, running the tests, and starts udns1, udns2 and udns3
+docker compose ps              # each server becomes "healthy" once it is ready
+docker compose logs -f udns1   # service logs on the standard output
+docker compose stop            # each server stops within 10 seconds
+docker compose down -v         # removes the containers, the network and the data volumes
+```
+
 ## Secrets
 
-The group needs three secrets, which have no default value and never go in a versioned file. Create `.env.local` at
-the repository root, readable only by you; Git ignores it:
+The group needs three secrets, which have no default value and never go in a versioned file. They live in
+`.env.local` at the repository root, readable only by you; Git ignores it, and it never reaches the image build.
+`make dev-up` creates it with test values when it is missing. To set your own values, create it before:
 
 ```sh
 docker build -t udns-server:local .
@@ -26,13 +54,9 @@ With a local build of the binary, `udns-server group secret` does the same as th
 | `UDNS_ADMIN_PASSWORD` | password of the first administrator, `admin`; 12 to 128 characters | `udns1` |
 | `UDNS_BACKUP_KEY` | backup key, 64 hexadecimal digits | the three servers |
 
-Docker Compose reads `.env.local` only when told to, so set `COMPOSE_ENV_FILES` in the shell where you run it:
-
-```sh
-export COMPOSE_ENV_FILES=.env,.env.local
-```
-
-Without a secret, Compose stops before creating anything and names the missing variable:
+Docker Compose reads `.env.local` only when told to: `make dev-up` and `make dev-down` do it, and with Compose alone
+you set `COMPOSE_ENV_FILES=.env,.env.local` in the shell. Without a secret, Compose stops before creating anything
+and names the missing variable:
 
 ```text
 error while interpolating services.udns1.environment.UDNS_SYNC_GROUP_SECRET: required variable
@@ -40,17 +64,7 @@ UDNS_SYNC_GROUP_SECRET is missing a value: generate it with 'udns-server group s
 and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)
 ```
 
-## Running
-
-From the repository root:
-
-```sh
-docker compose up --build -d   # builds the image, running the tests, and starts udns1, udns2 and udns3
-docker compose ps              # each server becomes "healthy" once it is ready
-docker compose logs -f udns1   # service logs on the standard output
-docker compose stop            # each server stops within 10 seconds
-docker compose down -v         # removes the containers, the network and the data volumes
-```
+## Ports
 
 The non-secret values (image name, limits and ports) come from `.env` at the root, in `DEV_*` variables that only
 Compose reads; the `UDNS_*` prefix is kept for the variables that the server reads. Ports are published only on
@@ -71,7 +85,8 @@ reads them.
 [config.yaml](config.yaml) holds what the three servers share and is mounted read-only at `/data/config.yaml`, the
 default file of the image. What differs between them comes from `UDNS_*` variables in
 [docker-compose.yml](docker-compose.yml), which take precedence over the file. Service logs go to the standard output
-and to `/data/logs/service.log` in the volume of each server:
+and to `/data/logs/service.log` in the volume of each server. The `docker compose` commands below need
+`COMPOSE_ENV_FILES=.env,.env.local` in the shell, as in [Running](#running):
 
 ```sh
 docker compose cp udns1:/data/logs/service.log - 2>/dev/null | tar -xOf -
@@ -105,7 +120,8 @@ options in `docker run`.
 variable in the shell, which takes precedence over `.env`:
 
 ```sh
-DEV_MEM_LIMIT=512m DEV1_HTTP_PORT=12180 docker compose up -d
+DEV_MEM_LIMIT=512m DEV1_HTTP_PORT=12180 make dev-up
+DEV_MEM_LIMIT=512m DEV1_HTTP_PORT=12180 docker compose up -d   # without make, with COMPOSE_ENV_FILES set
 ```
 
 The Go runtime raises the soft limit of open files of its own process at start, up to the hard limit, so

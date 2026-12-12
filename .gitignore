@@ -1,19 +1,45 @@
-# Os padrões de segredos, dados e backups valem em qualquer pasta e em qualquer caixa: cada letra
-# aparece como [xX] (*.[kK][eE][yY] é *.key), porque o Git no Linux e o Docker diferenciam
-# maiúsculas de minúsculas. O .dockerignore repete os mesmos nomes, na mesma ordem de blocos.
-# Um arquivo de teste que precise de um destes (por exemplo, um certificado em testdata/) ganha
-# exceção própria, com o caminho completo, aqui e no .dockerignore, como a do web/.npmrc:
-# !/internal/<pacote>/testdata/<arquivo>.crt
+# Os padrões de segredos, dados, backups, logs, perfis, saídas de teste e cópias de editor
+# valem em qualquer pasta e em qualquer caixa: cada letra aparece como [xX] (*.[kK][eE][yY]
+# é *.key), porque o Git no Linux e o Docker diferenciam maiúsculas de minúsculas.
+#
+# O .dockerignore repete os mesmos nomes, nos mesmos blocos e na mesma ordem, com duas
+# diferenças: o .env.example é versionado, mas fica fora do build; e as exceções dos arquivos
+# de código com nome de segredo (bloco próprio, abaixo) valem aqui em todo o repositório e lá
+# só em cmd/, internal/ e web/src/: no resto de web/, um arquivo como web/foo.key.ts é
+# versionado, mas fica fora do build.
+#
+# Arquivo de teste com nome de segredo (uma chave ou um certificado de teste em testdata/):
+# ganha exceção com o caminho completo no bloco do fim deste arquivo e no fim do
+# .dockerignore (lá sem a barra inicial). No fim, para que nenhum padrão a desfaça. A exceção
+# não vale dentro de pasta ignorada, porque o Git não entra nela.
 
-# --- Configuração local e credenciais (specs/003, "Arquivos fora do Git") ---
-# .env, .env.*, secrets/, secrets.yaml, secrets.yml, credentials.json, credentials.yaml,
-# credentials.yml, service-account.json.
+# --- Pastas secrets e logs (specs/003, "Arquivos fora do Git") ---
+# Uma pasta ou um arquivo chamado secrets ou logs fica fora, com tudo o que houver dentro, em
+# todo lugar (raiz, deploy/, test/, web/ fora de src/...). No código-fonte, cmd/, internal/ e
+# web/src/, em qualquer profundidade, são nomes legítimos (internal/x/secrets/,
+# web/src/pages/logs/): lá as pastas voltam, para que o bloco dos arquivos de código, mais
+# abaixo, traga de volta os arquivos de código delas (secrets.go, index.tsx); o resto delas
+# (secrets/prod.txt, logs/x.log) continua fora. !/cmd/**/ só desfaz, para pastas, o que vem
+# antes dela: os padrões de pasta depois (node_modules/, .cache/...) continuam valendo.
+[sS][eE][cC][rR][eE][tT][sS]
+[lL][oO][gG][sS]
+**/[sS][eE][cC][rR][eE][tT][sS]/**
+**/[lL][oO][gG][sS]/**
+!/cmd/**/
+!/internal/**/
+!/web/src/**/
+
+# --- Configuração local e credenciais ---
+# .env, .env.*, .env-*, .envrc, *.env (prod.env), secrets.yaml, secrets.yml, credentials.json,
+# credentials.yaml, credentials.yml, service-account.json.
 # O .env da raiz é versionado e não contém segredos; o .env.example também fica.
 .[eE][nN][vV]
-!/.env
 .[eE][nN][vV].*
+.[eE][nN][vV]-*
+.[eE][nN][vV][rR][cC]
+*.[eE][nN][vV]
+!/.env
 !.env.example
-[sS][eE][cC][rR][eE][tT][sS]/
 [sS][eE][cC][rR][eE][tT][sS].[yY][aA][mM][lL]
 [sS][eE][cC][rR][eE][tT][sS].[yY][mM][lL]
 [cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[jJ][sS][oO][nN]
@@ -22,7 +48,8 @@
 [sS][eE][rR][vV][iI][cC][eE]-[aA][cC][cC][oO][uU][nN][tT].[jJ][sS][oO][nN]
 
 # --- Chaves privadas e cofres de chaves ---
-# *.pem, *.key, *.p8, *.pk8, *.ppk, *.p12, *.pfx, *.pkcs12, *.jks, *.jceks, *.keystore, *.kdbx
+# *.pem, *.key, *.p8, *.pk8, *.ppk, *.p12, *.pfx, *.pkcs12, *.jks, *.jceks, *.keystore, *.kdbx,
+# *.private (a chave privada DNSSEC do BIND, K<zona>.+013+<id>.private, e qualquer outra)
 *.[pP][eE][mM]
 *.[kK][eE][yY]
 *.[pP]8
@@ -35,7 +62,8 @@
 *.[jJ][cC][eE][kK][sS]
 *.[kK][eE][yY][sS][tT][oO][rR][eE]
 *.[kK][dD][bB][xX]
-# Cópias com sufixo: x.pem.old, x.key.bak, x.p12.1 e semelhantes.
+*.[pP][rR][iI][vV][aA][tT][eE]
+# Cópias com sufixo: x.pem.old, x.key.bak, x.p12.1, x.jks.old e semelhantes.
 *.[pP][eE][mM].*
 *.[kK][eE][yY].*
 *.[pP]8.*
@@ -43,6 +71,12 @@
 *.[pP][pP][kK].*
 *.[pP]12.*
 *.[pP][fF][xX].*
+*.[pP][kK][cC][sS]12.*
+*.[jJ][kK][sS].*
+*.[jJ][cC][eE][kK][sS].*
+*.[kK][eE][yY][sS][tT][oO][rR][eE].*
+*.[kK][dD][bB][xX].*
+*.[pP][rR][iI][vV][aA][tT][eE].*
 
 # --- Chaves SSH ---
 # id_rsa, id_dsa, id_ecdsa, id_ecdsa_sk, id_ed25519, id_ed25519_sk e as cópias com sufixo
@@ -62,10 +96,13 @@
 ![iI][dD]_*.[pP][uU][bB]
 
 # --- Certificados ---
-# *.crt, *.cer, *.der
+# *.crt, *.cer, *.der e as cópias com sufixo (x.crt.old)
 *.[cC][rR][tT]
 *.[cC][eE][rR]
 *.[dD][eE][rR]
+*.[cC][rR][tT].*
+*.[cC][eE][rR].*
+*.[dD][eE][rR].*
 
 # --- Tokens e arquivos de acesso ---
 # *.token, .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd, .npmrc, .dockercfg,
@@ -84,40 +121,62 @@
 !/web/.npmrc
 
 # --- Dados e volumes locais ---
-# *.db, *.db-shm, *.db-wal, *.db-journal, *.sqlite, *.sqlite3, *.mmdb
+# *.db, *.sqlite, *.sqlite3, *.mmdb e as cópias com sufixo (udns.db.old, udns.db.1, x.db.gz) ou
+# com hífen (udns.db-wal, udns.db-shm, udns.db-journal, udns.db-20261212)
 /data/
 /volumes/
 *.[dD][bB]
-*.[dD][bB]-[sS][hH][mM]
-*.[dD][bB]-[wW][aA][lL]
-*.[dD][bB]-[jJ][oO][uU][rR][nN][aA][lL]
+*.[dD][bB].*
+*.[dD][bB]-*
 *.[sS][qQ][lL][iI][tT][eE]
+*.[sS][qQ][lL][iI][tT][eE].*
+*.[sS][qQ][lL][iI][tT][eE]-*
 *.[sS][qQ][lL][iI][tT][eE]3
+*.[sS][qQ][lL][iI][tT][eE]3.*
+*.[sS][qQ][lL][iI][tT][eE]3-*
 *.[mM][mM][dD][bB]
+*.[mM][mM][dD][bB].*
 
 # --- Dumps e backups ---
-# *.dump, *.sql.gz, *.bak
+# *.dump, *.sql.gz, *.bak, *backup*.tar.gz, *backup*.tgz, *backup*.zip.
+# As migrações *.sql ficam.
 *.[dD][uU][mM][pP]
 *.[sS][qQ][lL].[gG][zZ]
 *.[bB][aA][kK]
+*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].[gG][zZ]
+*[bB][aA][cC][kK][uU][pP]*.[tT][gG][zZ]
+*[bB][aA][cC][kK][uU][pP]*.[zZ][iI][pP]
 /backups/
 
 # --- Logs, traces e debug ---
-*.log
-logs/
-*.prof
-*.pprof
-*.heapsnapshot
+*.[lL][oO][gG]
+*.[pP][rR][oO][fF]
+*.[pP][pP][rR][oO][fF]
+*.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT]
 
 # --- Go ---
 /bin/
 /udns-server
 /dist/
-*.test
-*.out
-coverage.*
+*.[tT][eE][sS][tT]
+*.[oO][uU][tT]
+[cC][oO][vV][eE][rR][aA][gG][eE].*
 go.work
 go.work.sum
+
+# --- Arquivos de código com nome de segredo ---
+# id_rsa.go, foo.key.go, x.pem.ts, udns.db.ts, key.pem.md e coverage.go são código ou texto,
+# não cópias de chave, banco ou saída de cobertura, mas os padrões acima os pegariam: voltam
+# a ser versionados, também dentro das pastas secrets e logs do código-fonte. Só em minúsculas
+# e só nomes que começam por letra ou dígito (.env.ts continua fora). Sem .json nem .html:
+# credentials.json e coverage.html continuam ignorados. Nada volta de dentro de uma pasta
+# ignorada.
+![0-9A-Za-z]*.go
+![0-9A-Za-z]*.ts
+![0-9A-Za-z]*.tsx
+![0-9A-Za-z]*.js
+![0-9A-Za-z]*.css
+![0-9A-Za-z]*.md
 
 # --- Interface web ---
 node_modules/
@@ -129,10 +188,13 @@ node_modules/
 .cache/
 /.tools/
 
-# --- IDE e sistema operacional ---
+# --- IDE, editores e sistema operacional ---
+# Cópias de editor nunca são versionadas: master.key~, .env~, .master.key.swp.
 .idea/
 .vscode/*
 !.vscode/extensions.json
+*~
+*.[sS][wW][oOpP]
 .DS_Store
 Thumbs.db
 
@@ -144,3 +206,7 @@ CLAUDE.local.md
 # --- Material local e pastas que não devem existir ---
 /tmp/
 .grill/
+
+# --- Arquivos de teste com nome de segredo ---
+# Uma linha por arquivo, com o caminho completo, e a mesma linha, sem a barra inicial, no fim do
+# .dockerignore. Exemplo: !/internal/<pacote>/testdata/server.crt

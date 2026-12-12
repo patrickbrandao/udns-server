@@ -16,17 +16,38 @@
 # a secret or a database left in cmd/, internal/ or web/ must not reach the build or its
 # cache. These lines come after the allowlist, so they win over it.
 #
-# The patterns of secrets, data and backups match in any case: each letter is written as
-# [xX] (**/*.[kK][eE][yY] is **/*.key), because Docker and Git on Linux tell upper case from
-# lower case. .gitignore has the same names, in blocks in the same order. A test file that
-# needs one of them gets an exception with its full path, here and in .gitignore, like the
-# one for web/.npmrc below: !internal/<package>/testdata/<file>.crt
+# The patterns of secrets, data, backups, logs, profiles, test output and editor copies
+# match in any case: each letter is written as [xX] (**/*.[kK][eE][yY] is **/*.key),
+# because Docker and Git on Linux tell upper case from lower case.
+#
+# .gitignore has the same names, in the same blocks and in the same order, with two
+# differences: .env.example is versioned but stays out of the build; and the exceptions for
+# code files named like a secret (their own block, below) apply there to the whole
+# repository and here only to cmd/, internal/ and web/src/: in the rest of web/, a file such
+# as web/foo.key.ts is versioned but stays out of the build.
+#
+# A test file named like a secret (a test key or certificate in testdata/) gets an exception
+# with its full path in the block at the end of this file and at the end of .gitignore
+# (there with a leading slash). At the end, so that no pattern undoes it. In .gitignore the
+# exception does not work inside an ignored folder, because Git does not look into it.
 
-# Local configuration and credentials: .env, .env.*, secrets, secrets.yaml, secrets.yml,
-# credentials.json, credentials.yaml, credentials.yml, service-account.json
+# Folders secrets and logs (specs/003, "Arquivos fora do Git"): a folder or a file named
+# secrets or logs stays out, with everything in it, everywhere (web/ outside src/ in this
+# context). In the source folders, cmd/, internal/ and web/src/, at any depth, they are
+# legitimate names (internal/x/secrets/, web/src/pages/logs/): there, the block of code files
+# below lets their code files back in (secrets.go, index.tsx), and the rest of them
+# (secrets/prod.txt, logs/x.log) stays out, as in .gitignore.
+**/[sS][eE][cC][rR][eE][tT][sS]
+**/[lL][oO][gG][sS]
+
+# Local configuration and credentials: .env, .env.*, .env-*, .envrc, *.env (prod.env),
+# secrets.yaml, secrets.yml, credentials.json, credentials.yaml, credentials.yml,
+# service-account.json
 **/.[eE][nN][vV]
 **/.[eE][nN][vV].*
-**/[sS][eE][cC][rR][eE][tT][sS]
+**/.[eE][nN][vV]-*
+**/.[eE][nN][vV][rR][cC]
+**/*.[eE][nN][vV]
 **/[sS][eE][cC][rR][eE][tT][sS].[yY][aA][mM][lL]
 **/[sS][eE][cC][rR][eE][tT][sS].[yY][mM][lL]
 **/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[jJ][sS][oO][nN]
@@ -35,7 +56,8 @@
 **/[sS][eE][rR][vV][iI][cC][eE]-[aA][cC][cC][oO][uU][nN][tT].[jJ][sS][oO][nN]
 
 # Private keys and key stores: *.pem, *.key, *.p8, *.pk8, *.ppk, *.p12, *.pfx, *.pkcs12,
-# *.jks, *.jceks, *.keystore, *.kdbx
+# *.jks, *.jceks, *.keystore, *.kdbx, *.private (the DNSSEC private key of BIND,
+# K<zone>.+013+<id>.private, and any other)
 **/*.[pP][eE][mM]
 **/*.[kK][eE][yY]
 **/*.[pP]8
@@ -48,7 +70,8 @@
 **/*.[jJ][cC][eE][kK][sS]
 **/*.[kK][eE][yY][sS][tT][oO][rR][eE]
 **/*.[kK][dD][bB][xX]
-# Copies with a suffix: x.pem.old, x.key.bak, x.p12.1 and the like.
+**/*.[pP][rR][iI][vV][aA][tT][eE]
+# Copies with a suffix: x.pem.old, x.key.bak, x.p12.1, x.jks.old and the like.
 **/*.[pP][eE][mM].*
 **/*.[kK][eE][yY].*
 **/*.[pP]8.*
@@ -56,6 +79,12 @@
 **/*.[pP][pP][kK].*
 **/*.[pP]12.*
 **/*.[pP][fF][xX].*
+**/*.[pP][kK][cC][sS]12.*
+**/*.[jJ][kK][sS].*
+**/*.[jJ][cC][eE][kK][sS].*
+**/*.[kK][eE][yY][sS][tT][oO][rR][eE].*
+**/*.[kK][dD][bB][xX].*
+**/*.[pP][rR][iI][vV][aA][tT][eE].*
 
 # SSH keys: id_rsa, id_dsa, id_ecdsa, id_ecdsa_sk, id_ed25519, id_ed25519_sk and the copies
 # with a suffix (id_rsa.old). The public key (id_rsa.pub) is not a secret and reaches the
@@ -77,10 +106,13 @@
 !internal/**/[iI][dD]_*.[pP][uU][bB]
 !web/**/[iI][dD]_*.[pP][uU][bB]
 
-# Certificates: *.crt, *.cer, *.der
+# Certificates: *.crt, *.cer, *.der and the copies with a suffix (x.crt.old)
 **/*.[cC][rR][tT]
 **/*.[cC][eE][rR]
 **/*.[dD][eE][rR]
+**/*.[cC][rR][tT].*
+**/*.[cC][eE][rR].*
+**/*.[dD][eE][rR].*
 
 # Tokens and access files: *.token, .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd,
 # .dockercfg, kubeconfig, *.ovpn, .npmrc
@@ -99,33 +131,67 @@
 !web/.npmrc
 
 # Local data (the folders /data, /volumes, /backups and /tmp of the root are already out):
-# *.db, *.db-shm, *.db-wal, *.db-journal, *.sqlite, *.sqlite3, *.mmdb
+# *.db, *.sqlite, *.sqlite3, *.mmdb and the copies with a suffix (udns.db.old, udns.db.1,
+# x.db.gz) or a hyphen (udns.db-wal, udns.db-shm, udns.db-journal, udns.db-20261212)
 **/*.[dD][bB]
-**/*.[dD][bB]-[sS][hH][mM]
-**/*.[dD][bB]-[wW][aA][lL]
-**/*.[dD][bB]-[jJ][oO][uU][rR][nN][aA][lL]
+**/*.[dD][bB].*
+**/*.[dD][bB]-*
 **/*.[sS][qQ][lL][iI][tT][eE]
+**/*.[sS][qQ][lL][iI][tT][eE].*
+**/*.[sS][qQ][lL][iI][tT][eE]-*
 **/*.[sS][qQ][lL][iI][tT][eE]3
+**/*.[sS][qQ][lL][iI][tT][eE]3.*
+**/*.[sS][qQ][lL][iI][tT][eE]3-*
 **/*.[mM][mM][dD][bB]
+**/*.[mM][mM][dD][bB].*
 
-# Dumps and backups: *.dump, *.sql.gz, *.bak
+# Dumps and backups: *.dump, *.sql.gz, *.bak, *backup*.tar.gz, *backup*.tgz, *backup*.zip.
+# The *.sql migrations get in.
 **/*.[dD][uU][mM][pP]
 **/*.[sS][qQ][lL].[gG][zZ]
 **/*.[bB][aA][kK]
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].[gG][zZ]
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][gG][zZ]
+**/*[bB][aA][cC][kK][uU][pP]*.[zZ][iI][pP]
 
 # Logs, traces and debug
-**/*.log
-**/logs
-**/*.prof
-**/*.pprof
-**/*.heapsnapshot
+**/*.[lL][oO][gG]
+**/*.[pP][rR][oO][fF]
+**/*.[pP][pP][rR][oO][fF]
+**/*.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT]
 
 # Go output
-**/*.test
-**/*.out
-**/coverage.*
+**/*.[tT][eE][sS][tT]
+**/*.[oO][uU][tT]
+**/[cC][oO][vV][eE][rR][aA][gG][eE].*
 **/go.work
 **/go.work.sum
+
+# Code files named like a secret: id_rsa.go, foo.key.go, x.pem.ts, udns.db.ts, key.pem.md and
+# coverage.go are code or text, not copies of a key, a database or coverage output, but the
+# patterns above would catch them: they get back in, also from the folders secrets and logs
+# of the source folders. Only in lower case, only names that start with a letter or a digit
+# (.env.ts stays out), and only in the source folders: anywhere else in web/, such an
+# exception would also let in files of web/logs/ and web/secrets/, which Git ignores. No
+# .json and no .html: credentials.json and coverage.html stay out.
+!cmd/**/[0-9A-Za-z]*.go
+!cmd/**/[0-9A-Za-z]*.ts
+!cmd/**/[0-9A-Za-z]*.tsx
+!cmd/**/[0-9A-Za-z]*.js
+!cmd/**/[0-9A-Za-z]*.css
+!cmd/**/[0-9A-Za-z]*.md
+!internal/**/[0-9A-Za-z]*.go
+!internal/**/[0-9A-Za-z]*.ts
+!internal/**/[0-9A-Za-z]*.tsx
+!internal/**/[0-9A-Za-z]*.js
+!internal/**/[0-9A-Za-z]*.css
+!internal/**/[0-9A-Za-z]*.md
+!web/src/**/[0-9A-Za-z]*.go
+!web/src/**/[0-9A-Za-z]*.ts
+!web/src/**/[0-9A-Za-z]*.tsx
+!web/src/**/[0-9A-Za-z]*.js
+!web/src/**/[0-9A-Za-z]*.css
+!web/src/**/[0-9A-Za-z]*.md
 
 # Output and dependencies of the web interface: the image builds them itself.
 **/node_modules
@@ -133,13 +199,20 @@ web/dist
 web/coverage
 **/*.tsbuildinfo
 
-# Caches, tools, editors, operating system, agents and local material
+# Caches, tools, editors, operating system, agents and local material. Editor copies
+# (master.key~, .env~, .master.key.swp) never get in.
 **/.cache
 **/.idea
 **/.vscode
+**/*~
+**/*.[sS][wW][oOpP]
 **/.DS_Store
 **/Thumbs.db
 **/.claude
 **/CLAUDE.local.md
 **/.git
 **/.grill
+
+# Test files named like a secret: one line per file, with its full path, and the same line,
+# with a leading slash, at the end of .gitignore.
+# Example: !internal/<package>/testdata/server.crt
