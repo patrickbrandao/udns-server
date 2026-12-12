@@ -1,6 +1,6 @@
 #!/bin/sh
 # Step [ignored] of `make check` (task 039): no file that Git ignores may sit in the source
-# folders cmd/, internal/, web/src/ and test/, except the output of known tools. Git ignores
+# folders cmd/, internal/, web/src/ and test/, except .DS_Store (see known below). Git ignores
 # names of secrets, data, logs and the like everywhere (.gitignore; specs/003, "Arquivos fora
 # do Git"), and inside a logs/ or secrets/ folder of the source folders it versions only code
 # files: a fixture such as web/src/pages/logs/fixtures.json, internal/x/testdata/server.crt
@@ -40,35 +40,26 @@ if ! git ls-files -z --others --ignored --exclude-standard -- $dirs >"$work/ls";
 	exit 1
 fi
 
-# generated <name>: the name of a folder or file that a known tool writes, which is never
-# meant to be versioned: dependencies and caches, Go test binaries, coverage and profiles,
-# and copies of editors and of the operating system.
-generated_dir() {
-	case $1 in
-	node_modules | .cache | .idea | .vscode | coverage) return 0 ;;
-	esac
-	return 1
-}
-generated_file() {
-	case $1 in
-	*.test | *.prof | *.pprof | coverage.out | coverage.html | coverage.txt | *.tsbuildinfo) return 0 ;;
-	.DS_Store | Thumbs.db | *~ | \#*\# | .\#* | *.swp | *.swo) return 0 ;;
-	esac
-	return 1
-}
-
-# known <path>: true when a folder of the path, or the file, is generated output.
+# known <path>: true only for the ignored files that may sit in the source folders:
+#   - .DS_Store, the folder data that the Finder of macOS writes into any folder it shows: a
+#     fixed name, which no test reads;
+#   - the exact paths of generated_paths, where a step of make check writes its output.
+# Nothing else passes, at any depth (task 049): make check writes no coverage/, .cache/ or
+# node_modules/ folder and no *.test, coverage.out or editor copy (*~, *.swp) into these
+# folders (its output goes to .cache/check/, bin/, web/node_modules/, web/dist/ and
+# web/coverage/, all outside them), and accepting such a name anywhere would hide a fixture or
+# a secret in it: internal/z/coverage/server.key, cmd/x/server.pem~.
+generated_paths=""
 known() {
-	rest=$1
-	while :; do
-		part=${rest%%/*}
-		if [ "$part" = "$rest" ]; then
-			generated_file "$part"
-			return
-		fi
-		generated_dir "$part" && return 0
-		rest=${rest#*/}
+	case ${1##*/} in
+	.DS_Store) return 0 ;;
+	esac
+	for g in $generated_paths; do
+		case $1 in
+		"$g" | "$g"/*) return 0 ;;
+		esac
 	done
+	return 1
 }
 
 : >"$work/found"
@@ -80,7 +71,7 @@ tr '\0' '\n' <"$work/ls" | while IFS= read -r p; do
 done
 
 if [ ! -s "$work/found" ]; then
-	echo "ignored: no file that Git ignores in $dirs, other than the output of known tools"
+	echo "ignored: no file that Git ignores in $dirs, other than .DS_Store"
 	exit 0
 fi
 
@@ -93,5 +84,6 @@ done <"$work/found"
 echo "ignored: if a file must be versioned, add an exception with its full path at the end of .gitignore" \
 	"(with a leading slash) and at the end of .dockerignore, as docs/docker.md says (\"A test that needs a file" \
 	"with one of these names\"); an exception does not work inside a folder that Git ignores, so rename such a" \
-	"folder. Otherwise move the file out of the repository (tmp/ holds local material) or delete it" >&2
+	"folder. Otherwise move the file out of the repository (tmp/ holds local material) or delete it: no tool output" \
+	"(coverage/, .cache/, node_modules/, *.test, coverage.out, editor copies such as *~ or *.swp) belongs in these folders" >&2
 exit 1

@@ -311,3 +311,47 @@ func TestReportFailedTestWithItsPackage(t *testing.T) {
 		t.Errorf("output:\n%q\nwant:\n%q", out.String(), want)
 	}
 }
+
+func TestReportPackageWithoutTestsRun(t *testing.T) {
+	// The defect of the review of task 039: a TestMain that exits 0 without calling m.Run.
+	// go test prints "ok" for the package and no test starts. A package without test files
+	// (with or without -coverprofile) is not one of them.
+	in := stream(t,
+		[4]string{"start", "h", "", ""},
+		[4]string{"output", "h", "", "ok  \texample.com/m/h\t0.1s\n"},
+		[4]string{"pass", "h", "", ""},
+		[4]string{"output", "i", "", "ok  \texample.com/m/i\t0.1s\tcoverage: 0.0% of statements [no tests to run]\n"},
+		[4]string{"pass", "i", "", ""},
+		[4]string{"output", "c", "", "?   \texample.com/m/c\t[no test files]\n"},
+		[4]string{"skip", "c", "", ""},
+		[4]string{"output", "j", "", "\texample.com/m/j\t\tcoverage: 0.0% of statements\n"},
+		[4]string{"pass", "j", "", ""},
+	)
+	good := writeSkips(t, "darwin b TestSkip no /dev/full\n")
+	var out, errOut bytes.Buffer
+	args := []string{"-run", "darwin", "-skips", good, "-module", module}
+	if code := run(args, strings.NewReader(sample(t)), &out, &errOut); code != exitOK {
+		t.Fatalf("sample: run = %d, want %d\n%s", code, exitOK, out.String())
+	}
+	out.Reset()
+	args = []string{"-run", "darwin", "-skips", writeSkips(t, ""), "-module", module}
+	if code := run(args, strings.NewReader(in), &out, &errOut); code != exitNoTests {
+		t.Errorf("run = %d, want %d\n%s", code, exitNoTests, out.String())
+	}
+	for _, want := range []string{"NO TESTS h\n", "NO TESTS i\n", "without running a single test"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("summary lacks %q:\n%s", want, out.String())
+		}
+	}
+	for _, unwanted := range []string{"NO TESTS c", "NO TESTS j"} {
+		if strings.Contains(out.String(), unwanted) {
+			t.Errorf("summary has %q:\n%s", unwanted, out.String())
+		}
+	}
+	// A wrong skip is reported first, with its own exit code.
+	out.Reset()
+	args = []string{"-run", "container", "-skips", writeSkips(t, ""), "-module", module}
+	if code := run(args, strings.NewReader(sample(t)+in), &out, &errOut); code != exitBadSkips {
+		t.Errorf("unknown skip and a package without tests: run = %d, want %d", code, exitBadSkips)
+	}
+}

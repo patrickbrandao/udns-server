@@ -13,8 +13,10 @@
 # go test prints it without -v (the result line of each package and the whole output of what
 # failed) and lists the tests that were skipped (task 039). A skipped test checks nothing:
 # the step fails when a test skips without an entry for that run in scripts/test-skips.txt,
-# and when an entry names a run where its test did not skip. The runs are named by the GOOS
-# of this machine (darwin, linux) and "container".
+# and when an entry names a run where its test did not skip. It also fails when a package
+# with test files passes without running a single test (task 049): a TestMain that exits 0
+# without calling m.Run prints "ok" and checks nothing. The runs are named by the GOOS of this
+# machine (darwin, linux) and "container".
 #
 # The Linux run:
 #   - uses the image pinned in the Makefile (GO_LINUX_IMAGE), whose Go version must be the
@@ -162,10 +164,12 @@ fi
 case $local_report in
 0) ;;
 3) fail_local "a test skipped on this machine without an entry in scripts/test-skips.txt, or an entry for this machine did not skip; see the list above" ;;
+4) fail_local "a package with test files passed on this machine without running a single test (NO TESTS above); make its tests run" ;;
 *) fail_local "test/check/testreport could not read the output of go test on this machine (exit code $local_report)" ;;
 esac
 case $linux_report in
 0) ;;
 3) fail_linux "a test skipped on Linux without an entry in scripts/test-skips.txt, or an entry for the container did not skip; see the list above" ;;
+4) fail_linux "a package with test files passed on Linux without running a single test (NO TESTS above); make its tests run" ;;
 *) fail_linux "test/check/testreport could not read the output of go test on Linux (exit code $linux_report)" ;;
 esac

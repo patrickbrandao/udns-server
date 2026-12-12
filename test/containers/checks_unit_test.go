@@ -1,8 +1,11 @@
 package containers
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // These tests run in `make check`, without Docker: each check of TestContainers must
@@ -17,6 +20,40 @@ func TestSpecValues(t *testing.T) {
 	}
 	if strings.Join(specHealthcheck, " ") != "CMD /usr/local/bin/udns-server healthcheck" {
 		t.Errorf("specHealthcheck = %q", specHealthcheck)
+	}
+	// Written again, so that a change to one of them shows in two places of the review.
+	if want := (healthTiming{10 * time.Second, 5 * time.Second, 10 * time.Second, time.Second, 3}); specHealthTiming != want {
+		t.Errorf("specHealthTiming = %s, want %s", specHealthTiming, want)
+	}
+	if got := strings.Join(testStage, "\n"); got != "FROM source AS test\nUSER 10001:10001\n"+
+		"RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 go vet ./... && go test -count=1 ./..." {
+		t.Errorf("testStage = %q", testStage)
+	}
+}
+
+// TestRepositoryFiles runs the static checks of TestContainers on the Dockerfile and the
+// .dockerignore of the repository, so that make check already fails when one of them drifts
+// from what the test pins (the stage test, the health check, the speed block).
+func TestRepositoryFiles(t *testing.T) {
+	df, err := os.ReadFile(filepath.Join("..", "..", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	di, err := os.ReadFile(filepath.Join("..", "..", ".dockerignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerfile := string(df)
+	for _, p := range append(append(dockerfilePins(dockerfile), testStageProblems(dockerfile)...),
+		dockerfileHealthProblems(dockerfile)...) {
+		t.Errorf("Dockerfile: %s", p)
+	}
+	block, problems := speedBlockProblems(string(di))
+	for _, p := range problems {
+		t.Errorf(".dockerignore: %s", p)
+	}
+	if strings.Join(block, " ") != "**/node_modules **/.cache **/.git" {
+		t.Errorf("speed block = %q; speedBaitFolders plants %q", block, speedBaitFolders)
 	}
 }
 
@@ -61,17 +98,27 @@ const sampleDockerfile = `# comment
 ARG GO_IMAGE=golang:1@sha256:0000000000000000000000000000000000000000000000000000000000000000
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS deps
 FROM deps AS source
+ENV GOPROXY=off
 COPY cmd/ cmd/
+COPY internal/ internal/
+COPY web/ web/
 FROM source AS test
-RUN --mount=type=cache,target=/tmp/gocache \
+USER 10001:10001
+RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
     go vet ./... && go test -count=1 ./...
 FROM test AS build
+ARG VERSION=dev
 RUN go build -o /tmp/out/udns-server ./cmd/udns-server
+FROM deps AS rootfs
+RUN mkdir -p /rootfs/etc
 FROM scratch AS runtime
+COPY --from=rootfs --chown=0:0 /rootfs/ /
+COPY --from=build --chown=10001:10001 /tmp/out/data /data
 COPY --from=build --chown=0:0 --chmod=0555 /tmp/out/udns-server /usr/local/bin/udns-server
+WORKDIR /data
 # a comment
-HEALTHCHECK --interval=10s --timeout=5s \
-    CMD ["/usr/local/bin/udns-server", "healthcheck"]
+HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --start-interval=1s \
+    --retries=3 CMD ["/usr/local/bin/udns-server", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/udns-server"]
 `
 
@@ -79,13 +126,48 @@ func TestTestStageProblems(t *testing.T) {
 	if p := testStageProblems(sampleDockerfile); len(p) != 0 {
 		t.Fatalf("good Dockerfile: %v", p)
 	}
+	const binCopy = "COPY --from=build --chown=0:0 --chmod=0555 /tmp/out/udns-server /usr/local/bin/udns-server\n"
 	for name, c := range map[string]struct{ from, to, want string }{
 		// The defect of the review of task 022.
 		"build from source": {"FROM test AS build", "FROM source AS build", "FROM chain build <- source <- deps"},
 		"no test stage":     {"FROM source AS test", "FROM source AS check", "no stage named test"},
-		"no go test":        {"go test -count=1 ./...", "true", "no RUN with go test"},
-		"binary elsewhere":  {"--from=build", "--from=source", "comes from the stage source"},
-		"no binary copy":    {"/usr/local/bin/udns-server\n#", "/usr/bin/x\n#", "copies no /usr/local/bin/udns-server"},
+		"no go test":        {"go test -count=1 ./...", "true", "want exactly"},
+		"binary elsewhere":  {"--from=build --chown=0:0", "--from=source --chown=0:0", "comes from the stage source"},
+		"no binary copy":    {"/usr/local/bin/udns-server\nWORKDIR", "/usr/bin/x\nWORKDIR", "copies no /usr/local/bin/udns-server"},
+		// The defects of the review of task 039: the stage test neutralized.
+		"run nothing": {"go vet ./... && go test -count=1 ./...",
+			"go vet ./... && go test -count=1 -run '^$' ./cmd/...", "want exactly"},
+		"run filter":     {"go test -count=1 ./...", "go test -count=1 -run '^$' ./...", "want exactly"},
+		"or true":        {"go test -count=1 ./...", "go test -count=1 ./... || true", "want exactly"},
+		"cmd only":       {"go test -count=1 ./...", "go test -count=1 ./cmd/...", "want exactly"},
+		"short":          {"go test -count=1 ./...", "go test -short -count=1 ./...", "want exactly"},
+		"list":           {"go test -count=1 ./...", "go test -count=1 -list . ./...", "want exactly"},
+		"skip":           {"go test -count=1 ./...", "go test -count=1 -skip . ./...", "want exactly"},
+		"echo":           {"go test -count=1 ./...", "echo go test -count=1 ./...", "want exactly"},
+		"semicolon":      {"go vet ./... && go test", "go vet ./... ; go test", "want exactly"},
+		"second run":     {"FROM test AS build", "RUN true\nFROM test AS build", "want exactly"},
+		"env in test":    {"USER 10001:10001", "USER 10001:10001\nENV CGO_ENABLED=1", "want exactly"},
+		"root":           {"USER 10001:10001\n", "", "want exactly"},
+		"test from deps": {"FROM source AS test", "FROM deps AS test", "want exactly"},
+		"goflags env":    {"ENV GOPROXY=off", "ENV GOPROXY=off GOFLAGS=-run=^$", "GOFLAGS is not allowed"},
+		"goflags arg":    {"FROM deps AS source", "FROM deps AS source\nARG GOFLAGS=-short", "GOFLAGS is not allowed"},
+		"go env -w": {"FROM deps AS source", "FROM deps AS source\nRUN go env -w GOFLAGS=-skip=.",
+			"go env -w is not allowed"},
+		"goenv":          {"ENV GOPROXY=off", "ENV GOPROXY=off GOENV=/src/go.env", "GOENV is not allowed"},
+		"source lacks":   {"COPY internal/ internal/\n", "", `lacks "COPY internal/ internal/"`},
+		"copy in build":  {"ARG VERSION=dev", "ARG VERSION=dev\nCOPY cmd/ cmd/", "files added after the tests"},
+		"two test":       {"FROM deps AS rootfs", "FROM deps AS test\nFROM deps AS rootfs", "two stages named test"},
+		"second binary":  {binCopy, binCopy + "COPY --from=source /src/go.mod /usr/local/bin/udns-server\n", "comes from the stage source"},
+		"binary dir":     {binCopy, binCopy + "COPY --from=rootfs /rootfs/ /usr/local/bin/\n", "comes from the stage rootfs"},
+		"root after":     {binCopy, binCopy + "COPY --from=rootfs /rootfs/ /\n", "may replace the binary"},
+		"usr after":      {binCopy, binCopy + "COPY --from=build /tmp/out/ /usr\n", "may replace the binary"},
+		"add":            {binCopy, binCopy + "ADD https://example.com/x /usr/local/bin/udns-server\n", "must be copied with COPY --from"},
+		"no from":        {binCopy, binCopy + "COPY cmd/x /usr/local/bin/udns-server\n", "must be copied with COPY --from"},
+		"by index":       {binCopy, binCopy + "COPY --from=1 /src/go.mod /usr/local/bin/udns-server\n", "comes from the stage 1"},
+		"json form":      {binCopy, binCopy + `COPY --from=source ["/src/go.mod", "/usr/local/bin/udns-server"]` + "\n", "comes from the stage source"},
+		"variable":       {binCopy, binCopy + "COPY --from=source /src/go.mod $BIN\n", "cannot resolve"},
+		"relative":       {"WORKDIR /data", "WORKDIR /usr/local\nCOPY --from=source /src/go.mod bin/udns-server\nWORKDIR /data", "comes from the stage source"},
+		"relative above": {"WORKDIR /data", "WORKDIR /usr/local/bin\nCOPY --from=source /src/go.mod .\nWORKDIR /data", "comes from the stage source"},
 	} {
 		df := strings.Replace(sampleDockerfile, c.from, c.to, 1)
 		if df == sampleDockerfile {
@@ -95,8 +177,25 @@ func TestTestStageProblems(t *testing.T) {
 			t.Errorf("%s: problems %q, want one with %q", name, p, c.want)
 		}
 	}
+	// Written another way, the same instructions pass: the copy of the binary to its folder,
+	// and a WORKDIR that does not reach it.
+	for name, c := range map[string]struct{ from, to string }{
+		"to the folder": {"/tmp/out/udns-server /usr/local/bin/udns-server", "/tmp/out/udns-server /usr/local/bin/"},
+		"relative data": {"/tmp/out/data /data", "/tmp/out/data data"},
+	} {
+		df := strings.Replace(sampleDockerfile, c.from, c.to, 1)
+		if df == sampleDockerfile {
+			t.Fatalf("%s: %q not found", name, c.from)
+		}
+		if p := testStageProblems(df); len(p) != 0 {
+			t.Errorf("%s: %v", name, p)
+		}
+	}
 	if p := testStageProblems("RUN true\n"); len(p) == 0 {
 		t.Error("a Dockerfile without stages has no problem")
+	}
+	if got := resolveDir("/data", "../usr/./local/bin/"); got != "/usr/local/bin" {
+		t.Errorf("resolveDir = %q", got)
 	}
 }
 
@@ -108,11 +207,20 @@ func TestDockerfileHealthProblems(t *testing.T) {
 		// The defect of the review of task 022.
 		"version":    {`"healthcheck"]`, `"version"]`},
 		"shell form": {`CMD ["/usr/local/bin/udns-server", "healthcheck"]`, `CMD /usr/local/bin/udns-server healthcheck`},
-		"none": {`--interval=10s --timeout=5s \
-    CMD ["/usr/local/bin/udns-server", "healthcheck"]`, "NONE"},
-		"missing":     {"HEALTHCHECK", "LABEL"},
-		"two":         {"ENTRYPOINT", `HEALTHCHECK CMD ["/usr/local/bin/udns-server", "healthcheck"]` + "\nENTRYPOINT"},
-		"other stage": {"FROM scratch AS runtime", "HEALTHCHECK CMD [\"x\"]\nFROM scratch AS runtime"},
+		"none": {`--interval=10s --timeout=5s --start-period=10s --start-interval=1s \
+    --retries=3 CMD ["/usr/local/bin/udns-server", "healthcheck"]`, "NONE"},
+		// The defects of the review of task 039: the timing of the health check.
+		"interval a year":   {"--interval=10s", "--interval=8760h"},
+		"retries a million": {"--retries=3", "--retries=1000000"},
+		"no timeout":        {"--timeout=5s ", ""},
+		"long start":        {"--start-period=10s", "--start-period=10m"},
+		"slow start":        {"--start-interval=1s", "--start-interval=5s"},
+		"interval twice":    {"--interval=10s", "--interval=10s --interval=1h"},
+		"unknown option":    {"--retries=3", "--retries=3 --bogus=1"},
+		"bad duration":      {"--interval=10s", "--interval=ten"},
+		"missing":           {"HEALTHCHECK", "LABEL"},
+		"two":               {"ENTRYPOINT", `HEALTHCHECK CMD ["/usr/local/bin/udns-server", "healthcheck"]` + "\nENTRYPOINT"},
+		"other stage":       {"FROM scratch AS runtime", "HEALTHCHECK CMD [\"x\"]\nFROM scratch AS runtime"},
 	} {
 		df := strings.Replace(sampleDockerfile, c.from, c.to, 1)
 		if df == sampleDockerfile {
@@ -129,6 +237,11 @@ func TestDockerfileHealthProblems(t *testing.T) {
 			t.Errorf("%s: no problem reported", name)
 		}
 	}
+	// The same timing written another way.
+	same := strings.Replace(sampleDockerfile, "--interval=10s --timeout=5s", "--timeout=5000ms --interval=10s", 1)
+	if p := dockerfileHealthProblems(same); len(p) != 0 {
+		t.Errorf("the same timing in another order and unit: %v", p)
+	}
 	if p := dockerfileHealthProblems(""); len(p) == 0 {
 		t.Error("an empty Dockerfile has no problem")
 	}
@@ -144,8 +257,17 @@ func TestOutsideProblems(t *testing.T) {
 	if !strings.Contains(p, "docs/x.md reached the build context") || !strings.Contains(p, "docs/development.md reached") {
 		t.Errorf("extra files: %s", p)
 	}
-	if p := outsideProblems("the source stage", good[:3]); len(p) != len(contextOutside) {
-		t.Errorf("missing files: %v", p)
+	// The message says what to do (task 049).
+	if !strings.Contains(p, "add it to contextOutside in test/containers/checks_test.go") ||
+		!strings.Contains(p, "otherwise keep it out with .dockerignore") {
+		t.Errorf("the message of an extra file does not say what to do: %s", p)
+	}
+	missing := outsideProblems("the source stage", good[:3])
+	if len(missing) != len(contextOutside) {
+		t.Errorf("missing files: %v", missing)
+	}
+	if m := strings.Join(missing, "\n"); !strings.Contains(m, "update contextOutside in test/containers/checks_test.go") {
+		t.Errorf("the message of a missing file does not say what to do: %s", m)
 	}
 }
 
@@ -167,7 +289,8 @@ func TestComposeProblems(t *testing.T) {
 		t.Fatalf("the good service has problems: %v", p)
 	}
 	withHealth := strings.Replace(goodService, `"ipc": "none",`,
-		`"ipc": "none", "healthcheck": {"test": ["CMD", "/usr/local/bin/udns-server", "healthcheck"], "interval": "5s"},`, 1)
+		`"ipc": "none", "healthcheck": {"test": ["CMD", "/usr/local/bin/udns-server", "healthcheck"], "interval": "10s", `+
+			`"timeout": "5s", "start_period": "10s", "start_interval": "1s", "retries": 3},`, 1)
 	if services, err := decodeServices(withHealth); err != nil || len(composeProblems(services["udns1"], testLimits)) != 0 {
 		t.Errorf("the health check of specs/003 in Compose: %v %v", err, composeProblems(services["udns1"], testLimits))
 	}
@@ -193,6 +316,12 @@ func TestComposeProblems(t *testing.T) {
 		{"bind", `"host_ip": "127.0.0.1"`, `"host_ip": "0.0.0.0"`, "published on"},
 		{"health check", `"ipc": "none",`, `"ipc": "none", "healthcheck": {"test": ["CMD", "/usr/local/bin/udns-server", "version"]},`, "Compose health check"},
 		{"health check off", `"ipc": "none",`, `"ipc": "none", "healthcheck": {"disable": true},`, "healthcheck is disabled"},
+		// The defect of the review of task 039: the interval of Compose replaces the one of the image.
+		{"health interval", `"ipc": "none",`, `"ipc": "none", "healthcheck": {"interval": "8760h0m0s"},`, "healthcheck interval"},
+		{"health retries", `"ipc": "none",`, `"ipc": "none", "healthcheck": {"retries": 1000000},`, "healthcheck retries"},
+		{"health timeout", `"ipc": "none",`, `"ipc": "none", "healthcheck": {"timeout": "1h"},`, "healthcheck timeout"},
+		{"health start", `"ipc": "none",`, `"ipc": "none", "healthcheck": {"start_period": "1h"},`, "healthcheck start_period"},
+		{"health start interval", `"ipc": "none",`, `"ipc": "none", "healthcheck": {"start_interval": "x"},`, "healthcheck start_interval"},
 		{"low port", `"published": "12053"`, `"published": "53"`, "above 1024"},
 	}
 	for _, c := range cases {
@@ -309,6 +438,85 @@ func TestBaits(t *testing.T) {
 	if len(again) != 0 {
 		t.Errorf("plantBaits overwrote %d files", len(again))
 	}
+	speed := plantSpeedBaits(t, dir, "m")
+	if want := (len(speedBaitBases)*len(speedBaitFolders) + len(speedBaitFixed)) * len(speedBaitNames); len(speed) != want {
+		t.Errorf("planted %d speed baits, want %d", len(speed), want)
+	}
+	for _, want := range []string{"cmd/node_modules/bait.go", "web/src/.git/pkg/sub/x.pem.go", "internal/.cache/id_rsa.pub",
+		"web/dist/x.key.go", "web/coverage/pkg/id_ed25519.pub"} {
+		if !contains(speed, want) {
+			t.Errorf("speed baits lack %s", want)
+		}
+	}
+	if again := plantSpeedBaits(t, dir, "m"); len(again) != 0 {
+		t.Errorf("plantSpeedBaits overwrote %d files", len(again))
+	}
+}
+
+// sampleDockerignore has the structure of the .dockerignore of the project.
+const sampleDockerignore = `# allowlist
+*
+!go.mod
+!cmd
+# comment
+!web
+
+# Speed only, nothing changes what gets in.
+**/node_modules
+**/.cache
+**/.git
+
+**/*.key
+!cmd/**/[0-9A-Za-z]*.go
+
+**/node_modules
+web/dist
+
+**/*.key/**
+**/node_modules/**
+**/.cache/**
+**/.git/**
+
+# Test files
+!internal/x/testdata/server.key
+`
+
+func TestSpeedBlockProblems(t *testing.T) {
+	block, p := speedBlockProblems(sampleDockerignore)
+	if len(p) != 0 || strings.Join(block, " ") != "**/node_modules **/.cache **/.git" {
+		t.Fatalf("good .dockerignore: block %q, problems %v", block, p)
+	}
+	for name, c := range map[string]struct{ from, to, want string }{
+		// The defects of the review of task 045 (mutA to mutE).
+		"web/dist in the block": {"**/.git\n\n", "**/.git\nweb/dist\n\n", "has web/dist, but no line web/dist/**"},
+		"**/dist in the block":  {"**/.git\n\n", "**/.git\n**/dist\n\n", "has **/dist, but no line **/dist/**"},
+		"no node_modules/**":    {"**/node_modules/**\n", "", "has **/node_modules, but no line"},
+		"no .git/**":            {"**/.git/**\n", "", "has **/.git, but no line"},
+		"no .cache/**":          {"**/.cache/**\n", "", "has **/.cache, but no line"},
+		// A folder line before the last exception does not count.
+		"exception at the end": {"!internal/x/testdata/server.key\n", "!internal/x/testdata/server.key\n!cmd/**/*.pub\n",
+			"has **/node_modules, but no line"},
+		"exception in the block": {"**/.cache\n", "**/.cache\n!cmd/x\n", `the exception "!cmd/x"`},
+		"line in the allowlist":  {"!cmd\n", "!cmd\n**/dist\n", `allowlist paragraph has "**/dist"`},
+		"allowlist not first":    {"*\n!go.mod", "!go.mod\n*", `allowlist paragraph has`},
+		"paragraph before":       {"\n# Speed only", "\n**/dist\n\n# Speed only", "must be the speed block"},
+		"no marker":              {"# Speed only, nothing", "# Fast, nothing", "must be the speed block"},
+		"no allowlist":           {"*\n!go.mod", "!go.mod", "no line *"},
+	} {
+		di := strings.Replace(sampleDockerignore, c.from, c.to, 1)
+		if di == sampleDockerignore {
+			t.Fatalf("%s: %q not found", name, c.from)
+		}
+		if _, p := speedBlockProblems(di); !strings.Contains(strings.Join(p, "\n"), c.want) {
+			t.Errorf("%s: problems %q, want one with %q", name, p, c.want)
+		}
+	}
+	// A name added with its folder line is accepted.
+	di := strings.Replace(strings.Replace(sampleDockerignore, "**/.git\n\n", "**/.git\nweb/dist\n\n", 1),
+		"**/.git/**\n", "**/.git/**\nweb/dist/**\n", 1)
+	if _, p := speedBlockProblems(di); len(p) != 0 {
+		t.Errorf("web/dist with its folder line: %v", p)
+	}
 }
 
 func TestImageProblems(t *testing.T) {
@@ -348,9 +556,9 @@ func goodContainer() container {
 	var c container
 	pids := int64(256)
 	c.Config.User = serviceUser
-	c.Config.Healthcheck = &struct {
-		Test []string `json:"Test"`
-	}{Test: []string{"CMD", "/usr/local/bin/udns-server", "healthcheck"}}
+	c.Config.Healthcheck = &healthcheck{Test: []string{"CMD", "/usr/local/bin/udns-server", "healthcheck"},
+		Interval: 10 * time.Second, Timeout: 5 * time.Second, StartPeriod: 10 * time.Second, StartInterval: time.Second,
+		Retries: 3}
 	c.State.Health = &struct {
 		Status string `json:"Status"`
 	}{Status: "healthy"}
@@ -395,6 +603,11 @@ func TestInspectProblems(t *testing.T) {
 		"command": func(c *container) {
 			c.Config.Healthcheck.Test = []string{"CMD", "/usr/local/bin/udns-server", "version"}
 		},
+		"interval":       func(c *container) { c.Config.Healthcheck.Interval = 8760 * time.Hour },
+		"retries":        func(c *container) { c.Config.Healthcheck.Retries = 1000000 },
+		"timeout":        func(c *container) { c.Config.Healthcheck.Timeout = 0 },
+		"start period":   func(c *container) { c.Config.Healthcheck.StartPeriod = time.Hour },
+		"start interval": func(c *container) { c.Config.Healthcheck.StartInterval = 0 },
 		"port": func(c *container) {
 			c.NetworkSettings.Ports["2080/tcp"] = c.NetworkSettings.Ports["2053/udp"][:1:1]
 			c.NetworkSettings.Ports["2080/tcp"][0].HostIP = "0.0.0.0"

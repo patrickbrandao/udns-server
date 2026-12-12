@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039 and 046), and that the pre-push hook
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046 and 049), and that the pre-push hook
 # checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, which also runs alone.
 #
@@ -33,7 +33,7 @@ tidy|go.mod not tidy fails [tidy]
 orphan-tag|a file behind //go:build integration, with compile and lint errors, fails [orphans]
 orphan-os|a *_freebsd.go file in a folder of its own fails [orphans]
 orphan-stale|an exception of scripts/check-go-files.sh that is no longer needed fails [orphans]
-ignored|a file that Git ignores in web/src/pages/logs/ fails [ignored]; with an exception by path the step passes
+ignored|a file that Git ignores in web/src/pages/logs/ fails [ignored]; with an exception by path the step passes; tool folders and output names at any depth (coverage/, .cache/, node_modules/, *.test, coverage.out, *~) fail too, .DS_Store passes
 compile-arm64|a compilation error only on linux/arm64 fails [compile]
 lint|an unchecked error fails [lint]
 lint-linux|the same defect in a file built only on Linux fails [lint]
@@ -43,6 +43,8 @@ test-linux|a test that fails only on Linux fails [test-linux]
 test-skip|a test that skips without an entry in scripts/test-skips.txt fails [test]
 test-skip-linux|a test that skips only on Linux, without an entry, fails [test-linux]
 test-skip-stale|an entry of scripts/test-skips.txt whose test does not skip fails [test]
+test-no-tests|a package whose TestMain exits 0 without calling m.Run fails [test]
+test-exec|scripts/test-exec.sh gives UDNS_TEST_FULL_DIR to the tests of internal/log only, not to those of another package named log
 docker-down|Docker not running fails [test-linux]
 coverage|83% in a package that needs 90% fails [coverage]
 coverage-linux-file|a file built only on Linux, without tests, fails [coverage]
@@ -57,7 +59,7 @@ make-variables|variables on the command line, in MAKEFLAGS or by --eval (CHECK_S
 make-old-file|make -o check (also --old-file, --assume-old, in MAKEFLAGS or GNUMAKEFLAGS) never prints the success line
 tools-dir|TOOLS_DIR in the environment or on the command line is refused
 check-env|npm_config_script_shell, NODE_OPTIONS, GIT_DIR and GOFLAGS in the environment do not reach the steps
-release-main|make dist refuses a HEAD outside origin/main, builds it with RELEASE_REHEARSAL=1 and warns without the tag v<version>
+release-main|make dist refuses a HEAD outside origin/main, builds it with RELEASE_REHEARSAL=1 and warns without the tag v<version>; a rehearsal carries the version <version>-rehearsal and goes to dist/rehearsal/
 secret|a GitHub token fails [secrets]
 secret-history|a token committed and then deleted fails [secrets]
 allowlist|the allowlist of scripts/gitleaks.toml stays narrow
@@ -387,6 +389,49 @@ case_ignored() {
 		echo "selftest: case ignored left ignored files in web/src of the copy" >&2
 		exit 1
 	fi
+
+	# Task 049: a tool folder or an output name is no pass at any depth. Each of these was
+	# accepted before; make check writes none of them into the source folders.
+	tool_files="internal/z/coverage/server.key internal/x/prod.test internal/x/coverage.out internal/w/.cache/id_rsa
+internal/y/node_modules/evil/evil.go cmd/x/server.pem~"
+	for f in $tool_files; do
+		mkdir -p "$(dirname "$f")"
+		printf 'selftest\n' >"$f"
+		if ! git check-ignore -q -- "$f"; then
+			bad "ignored file: $f is not ignored by Git, so it proves nothing"
+		fi
+	done
+	if run_target ignored; then
+		bad "ignored file: make ignored passed with tool folders and output names in internal/ and cmd/"
+	else
+		missing=""
+		for f in $tool_files; do
+			grep -qF "  $f " "$log" || missing="$missing $f"
+		done
+		if [ -n "$missing" ]; then
+			bad "ignored file: make ignored failed without naming$missing"
+			show_log
+		else
+			ok "ignored file: tool folders and output names fail at any depth:"
+			grep -F '    (' "$log" | cut -c1-160 | sed 's/^/    | /'
+		fi
+	fi
+	rm -rf internal/z internal/x internal/w internal/y cmd/x
+	# .DS_Store, which the Finder of macOS writes in any folder, passes.
+	mkdir -p internal/zzselftest
+	printf 'selftest\n' >internal/zzselftest/.DS_Store
+	if run_target ignored && grep -q 'no file that Git ignores' "$log"; then
+		ok "ignored file: .DS_Store passes"
+	else
+		bad "ignored file: make ignored failed with a .DS_Store"
+		show_log
+	fi
+	rm -rf internal/zzselftest
+	reset_copy
+	if [ -n "$(git ls-files --others --ignored --exclude-standard -- cmd internal web/src test)" ]; then
+		echo "selftest: case ignored left ignored files in the source folders of the copy" >&2
+		exit 1
+	fi
 }
 
 # --- Compilation error only on linux/arm64, in a package that no main imports (item 2) --
@@ -555,6 +600,47 @@ func TestRuns(t *testing.T) {}
 EOF
 	printf '%s internal/zzselftest TestRuns selftest: an entry whose test runs\n' "$(go env GOOS)" >>scripts/test-skips.txt
 	expect_fail "entry of scripts/test-skips.txt whose test does not skip" test "internal/zzselftest TestRuns"
+}
+
+# --- A package that runs no test (task 049, item 4) ----------------------------------------
+# A TestMain that exits 0 without calling m.Run: go test prints ok and no test starts.
+case_test_no_tests() {
+	zz_doc
+	cat >internal/zzselftest/zz_test.go <<'EOF'
+package zzselftest
+
+import (
+	"os"
+	"testing"
+)
+
+func TestMain(m *testing.M) { os.Exit(0) }
+
+func TestNeverRuns(t *testing.T) {
+	t.Fatal("selftest: this test never runs")
+}
+EOF
+	expect_fail "TestMain that exits without m.Run" test "NO TESTS internal/zzselftest"
+}
+
+# --- The variable of the full file system goes to internal/log only (task 049, item 5) --------
+# scripts/test-exec.sh runs in the folder of the package, as go test -exec runs it. A test
+# binary of cmd/zzselftest/log is also named log.test, and must not get the variable.
+case_test_exec() {
+	mkdir -p cmd/zzselftest/log
+	printf '#!/bin/sh\nprintf "UDNS_TEST_FULL_DIR=%%s\\n" "${UDNS_TEST_FULL_DIR:-}"\n' >"$work/log.test"
+	chmod +x "$work/log.test"
+	got_log=$(cd internal/log && env -u UDNS_TEST_FULL_DIR sh ../../scripts/test-exec.sh "$work/log.test")
+	got_other=$(cd cmd/zzselftest/log && env -u UDNS_TEST_FULL_DIR sh ../../../scripts/test-exec.sh "$work/log.test")
+	if [ "$got_log" != "UDNS_TEST_FULL_DIR=/udns-full" ]; then
+		bad "test-exec: the tests of internal/log got \"$got_log\", want UDNS_TEST_FULL_DIR=/udns-full"
+	elif [ "$got_other" != "UDNS_TEST_FULL_DIR=" ]; then
+		bad "test-exec: the tests of cmd/zzselftest/log got \"$got_other\", want no UDNS_TEST_FULL_DIR"
+	else
+		ok "test-exec: internal/log gets $got_log; cmd/zzselftest/log, whose binary is also log.test, gets none"
+	fi
+	rm -f "$work/log.test"
+	reset_copy
 }
 
 # --- Docker not running (item 4): the Linux tests fail, they are not skipped -----------
@@ -1156,6 +1242,29 @@ release_dist() {
 	fi
 }
 
+# sums_names <file>: the file names of a SHA256SUMS file, on one line.
+sums_names() {
+	awk '{ printf "%s ", $2 }' "$1"
+}
+
+# rehearsal_artifacts: true when dist/rehearsal/ holds the binaries of a rehearsal, named and
+# built with the version 0.0.1-rehearsal, and their sums check.
+rehearsal_artifacts() {
+	[ -s dist/rehearsal/SHA256SUMS ] &&
+		[ "$(sums_names dist/rehearsal/SHA256SUMS)" = "udns-server_0.0.1-rehearsal_linux_amd64 udns-server_0.0.1-rehearsal_linux_arm64 " ] &&
+		(cd dist/rehearsal && sums_check SHA256SUMS) &&
+		LC_ALL=C grep -qa -- '0\.0\.1-rehearsal' dist/rehearsal/udns-server_0.0.1-rehearsal_linux_amd64
+}
+
+# sums_check <file>: checks a SHA256SUMS file in the current folder.
+sums_check() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum -c "$1" >/dev/null
+	else
+		shasum -a 256 -c "$1" >/dev/null
+	fi
+}
+
 case_release_main() {
 	hook_setup
 	echo "selftest: release, make dist builds only a commit of origin/main"
@@ -1175,22 +1284,34 @@ case_release_main() {
 	fi
 	if ! release_dist 0 RELEASE_REHEARSAL=1 || ! grep -q 'REHEARSAL: HEAD' "$log" ||
 		! grep -q 'warning: HEAD has no tag v0.0.1' "$log" || ! grep -qE 'the binary (does not import|imports) ' "$log" ||
-		[ ! -s dist/SHA256SUMS ]; then
-		bad "release: make dist RELEASE_REHEARSAL=1 did not build with the rehearsal and tag warnings"
+		! rehearsal_artifacts || [ -e dist/SHA256SUMS ]; then
+		bad "release: make dist RELEASE_REHEARSAL=1 did not build marked artifacts in dist/rehearsal/ with the rehearsal and tag warnings"
 		show_log
 	else
-		ok "release: RELEASE_REHEARSAL=1 builds and says so, and the missing tag is warned:"
+		ok "release: RELEASE_REHEARSAL=1 builds and says so, the missing tag is warned, and the artifacts carry 0.0.1-rehearsal in dist/rehearsal/:"
 		grep -E 'REHEARSAL|warning:|the binary' "$log" | cut -c1-160 | sed 's/^/    | /'
+		sed 's/^/    | /' dist/rehearsal/SHA256SUMS
 	fi
 	git reset -q --hard "$base"
 	rm -rf dist
 	git tag -d v0.0.1 >/dev/null 2>&1 || true
 	git tag v0.0.1 "$base"
-	if ! release_dist 0 SELFTEST_NONE= || ! grep -q 'is in origin/main' "$log" || grep -qE 'warning:|REHEARSAL' "$log"; then
+	if ! release_dist 0 SELFTEST_NONE= || ! grep -q 'is in origin/main' "$log" || grep -qE 'warning:|REHEARSAL' "$log" ||
+		[ "$(sums_names dist/SHA256SUMS)" != "udns-server_0.0.1_linux_amd64 udns-server_0.0.1_linux_arm64 " ] ||
+		[ -e dist/rehearsal ]; then
 		bad "release: make dist on a tagged commit of origin/main did not build cleanly"
 		show_log
 	else
 		ok "release: make dist builds a tagged commit of origin/main without warnings"
+	fi
+	# A rehearsal of that same commit never touches the artifacts of the version.
+	cp dist/SHA256SUMS "$work/sums-version"
+	if ! release_dist 0 RELEASE_REHEARSAL=1 || ! rehearsal_artifacts || ! cmp -s dist/SHA256SUMS "$work/sums-version" ||
+		cmp -s dist/rehearsal/SHA256SUMS "$work/sums-version"; then
+		bad "release: a rehearsal of a commit of origin/main touched dist/ or built the same files as the version"
+		show_log
+	else
+		ok "release: a rehearsal of a commit of origin/main goes to dist/rehearsal/, with other files, and leaves dist/ as it was"
 	fi
 	git tag -d v0.0.1 >/dev/null 2>&1 || true
 	rm -rf dist

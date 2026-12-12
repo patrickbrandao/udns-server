@@ -75,6 +75,7 @@ func TestContainers(t *testing.T) {
 
 	// Static checks first: they need no image and fail fast.
 	t.Run("dockerfile", r.checkDockerfile)
+	t.Run("dockerignore", r.checkDockerignore)
 	t.Run("env-file", r.checkEnvFile)
 	t.Run("compose-secrets", r.checkComposeSecrets)
 	t.Run("compose-limits", r.checkComposeLimits)
@@ -290,8 +291,25 @@ func (r *run) checkDockerfile(t *testing.T) {
 		t.Errorf("Dockerfile: %s", p)
 	}
 	if len(problems) == 0 {
-		t.Logf("every base image of the Dockerfile is pinned by digest; the binary comes from a stage built on top of "+
-			"the stage test; HEALTHCHECK runs %q", specHealthcheck[1:])
+		t.Logf("every base image of the Dockerfile is pinned by digest; the stage test is %q; the binary comes from a "+
+			"stage built on top of it; HEALTHCHECK runs %q (%s)", testStage, specHealthcheck[1:], specHealthTiming)
+	}
+}
+
+// checkDockerignore: every name of the speed block of .dockerignore has its folder line after
+// the last exception.
+func (r *run) checkDockerignore(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(r.root, ".dockerignore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, problems := speedBlockProblems(string(data))
+	for _, p := range problems {
+		t.Errorf(".dockerignore: %s", p)
+	}
+	if len(problems) == 0 {
+		t.Logf(".dockerignore: each line of the speed block (%s) has its folder line after the last exception",
+			strings.Join(block, ", "))
 	}
 }
 
@@ -412,7 +430,9 @@ func (r *run) checkComposeLimits(t *testing.T) {
 
 // checkBuildContext: in a copy of the repository with files planted in cmd/, internal/, web/,
 // docs/ and deploy/, no file that Git ignores reaches the build context nor the source stage
-// of the Dockerfile, and outside cmd/, internal/ and web/ both hold exactly contextOutside.
+// of the Dockerfile, nor any file of the folders of the speed block of .dockerignore or of
+// web/dist and web/coverage, and outside cmd/, internal/ and web/ both hold exactly
+// contextOutside.
 func (r *run) checkBuildContext(t *testing.T) {
 	copyDir := filepath.Join(r.tmp, "context")
 	files := r.cmd(nil, nil, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
@@ -423,6 +443,7 @@ func (r *run) checkBuildContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	baits := plantBaits(t, copyDir, r.project)
+	speedBaits := plantSpeedBaits(t, copyDir, r.project)
 
 	ignored := r.gitIgnored(t, baits)
 	for _, b := range mustBeIgnored(baits) {
@@ -448,8 +469,25 @@ func (r *run) checkBuildContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	inContext := map[string]bool{}
+	for _, f := range contextFiles {
+		inContext[f] = true
+	}
+	// Before the source stage is built, which such a file could break.
+	speedProblem := func(b, where string) {
+		t.Errorf("%s reached %s: no file of %s or %s may. Each line of the speed block of .dockerignore needs its "+
+			"folder line (**/node_modules/**) after the last exception, and web/dist and web/coverage stay out of the "+
+			"speed block", b, where, strings.Join(prefixed("**/", speedBaitFolders), ", "), strings.Join(speedBaitFixed, ", "))
+	}
+	for _, b := range speedBaits {
+		if inContext[b] {
+			speedProblem(b, "the build context")
+		}
+	}
 
-	t.Logf("building the source stage from a copy with %d planted files (%d ignored by Git)", len(baits), len(ignored))
+	t.Logf("building the source stage from a copy with %d planted files (%d ignored by Git) and %d in folders that must "+
+		"stay out (%s in %s, %s)", len(baits), len(ignored), len(speedBaits), strings.Join(speedBaitFolders, ", "),
+		strings.Join(speedBaitBases, ", "), strings.Join(speedBaitFixed, ", "))
 	build := r.cmd(nil, nil, "docker", "build", "--quiet", "--target", "source", "--label", r.label,
 		"-t", r.source, copyDir)
 	if build.err != nil {
@@ -464,10 +502,7 @@ func (r *run) checkBuildContext(t *testing.T) {
 	for _, p := range strings.Split(strings.TrimSpace(list.stdout), "\n") {
 		sourceFiles = append(sourceFiles, strings.TrimPrefix(p, "/src/"))
 	}
-	inContext, inSource := map[string]bool{}, map[string]bool{}
-	for _, f := range contextFiles {
-		inContext[f] = true
-	}
+	inSource := map[string]bool{}
 	for _, f := range sourceFiles {
 		inSource[f] = true
 	}
@@ -488,6 +523,11 @@ func (r *run) checkBuildContext(t *testing.T) {
 			reached++
 		}
 	}
+	for _, b := range speedBaits {
+		if !inContext[b] && inSource[b] {
+			speedProblem(b, "the source stage")
+		}
+	}
 	for _, p := range outsideProblems("the build context", contextFiles) {
 		t.Error(p)
 	}
@@ -495,9 +535,9 @@ func (r *run) checkBuildContext(t *testing.T) {
 		t.Error(p)
 	}
 	if !t.Failed() {
-		t.Logf("none of the %d files ignored by Git reached the build context (%d files) or the source stage (%d files "+
-			"that Git does not ignore did); outside cmd/, internal/ and web/ both hold only %s", len(ignored),
-			len(contextFiles), reached, strings.Join(contextOutside, ", "))
+		t.Logf("none of the %d files ignored by Git nor of the %d in folders that must stay out reached the build context "+
+			"(%d files) or the source stage (%d files that Git does not ignore did); outside cmd/, internal/ and web/ both "+
+			"hold only %s", len(ignored), len(speedBaits), len(contextFiles), reached, strings.Join(contextOutside, ", "))
 	}
 }
 
@@ -572,11 +612,9 @@ func (r *run) checkImage(t *testing.T) {
 		t.Fatal(res.err)
 	}
 	var cfg struct {
-		User        string   `json:"User"`
-		Entrypoint  []string `json:"Entrypoint"`
-		Healthcheck *struct {
-			Test []string `json:"Test"`
-		} `json:"Healthcheck"`
+		User        string       `json:"User"`
+		Entrypoint  []string     `json:"Entrypoint"`
+		Healthcheck *healthcheck `json:"Healthcheck"`
 	}
 	if err := json.Unmarshal([]byte(res.stdout), &cfg); err != nil {
 		t.Fatal(err)
@@ -588,7 +626,7 @@ func (r *run) checkImage(t *testing.T) {
 	if cfg.Healthcheck != nil {
 		health = cfg.Healthcheck.Test
 	}
-	for _, p := range healthProblems("image", health) {
+	for _, p := range healthcheckProblems("image", cfg.Healthcheck) {
 		t.Error(p)
 	}
 
@@ -615,8 +653,8 @@ func (r *run) checkImage(t *testing.T) {
 				files = append(files, "/"+e.name)
 			}
 		}
-		t.Logf("image: user %s, health check %q, no shell, files %s; the binary is 0555 and owned by root", cfg.User,
-			health, strings.Join(files, " "))
+		t.Logf("image: user %s, health check %q (%s), no shell, files %s; the binary is 0555 and owned by root", cfg.User,
+			health, specHealthTiming, strings.Join(files, " "))
 	}
 }
 
@@ -709,8 +747,8 @@ func (r *run) checkInspect(t *testing.T) {
 		}
 		if !t.Failed() {
 			t.Logf("%s: HostConfig has the limits of specs/003, user %s, read-only root, cap_drop ALL, "+
-				"no-new-privileges, ipc none, tmpfs, log driver; health check %q; ports %s", svc, c.Config.User,
-				c.Config.Healthcheck.Test, publishedPorts(c))
+				"no-new-privileges, ipc none, tmpfs, log driver; health check %q (%s); ports %s", svc, c.Config.User,
+				c.Config.Healthcheck.Test, specHealthTiming, publishedPorts(c))
 		}
 	}
 }
@@ -844,9 +882,7 @@ type container struct {
 	Config struct {
 		User        string            `json:"User"`
 		Labels      map[string]string `json:"Labels"`
-		Healthcheck *struct {
-			Test []string `json:"Test"`
-		} `json:"Healthcheck"`
+		Healthcheck *healthcheck      `json:"Healthcheck"`
 	} `json:"Config"`
 	State struct {
 		Running   bool `json:"Running"`

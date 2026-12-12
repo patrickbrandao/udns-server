@@ -1,5 +1,5 @@
 #!/bin/sh
-# Proves that the step [containers] of `make check-full` (tasks 022, 039 and 046) fails, naming
+# Proves that the step [containers] of `make check-full` (tasks 022, 039, 046 and 049) fails, naming
 # the defect, when a limit or a protection of the containers is removed or changed.
 #
 # Usage: sh test/check/selftest-containers.sh   (also run by make check-selftest)
@@ -157,6 +157,42 @@ expect_fail "the binary built without the test stage" "which is not built on top
 
 edit .dockerignore 's|^!docs/logging.md$|!docs|'
 expect_fail "all of docs/ in the build context" "docs/x.md reached the build context"
+
+# --- Task 049: the stage test pinned, the second copy of the binary, the speed block of
+# .dockerignore and the timing of the health check ---
+
+edit Dockerfile "s|go test -count=1 ./...|go test -count=1 -run '^\$' ./...|"
+expect_fail "the stage test runs go test -run '^\$' (no test)" "the stage test is"
+
+edit Dockerfile 's#go test -count=1 \./\.\.\.$#go test -count=1 ./... || true#'
+expect_fail "the stage test ends with || true" "the stage test is"
+
+edit Dockerfile 's#go vet \./\.\.\. && go test -count=1 \./\.\.\.$#go vet ./... \&\& go test -count=1 ./cmd/...#'
+expect_fail "the stage test tests ./cmd/... only" "the stage test is"
+
+insert_after Dockerfile 'FROM deps AS source' 'ENV GOFLAGS=-run=^$'
+expect_fail "GOFLAGS=-run=^\$ set in the stage source" "GOFLAGS is not allowed in the Dockerfile"
+
+insert_after Dockerfile 'COPY --from=build --chown=0:0 --chmod=0555 /tmp/out/udns-server /usr/local/bin/udns-server' \
+	'COPY --from=source /src/go.mod /usr/local/bin/'
+expect_fail "a second COPY to the folder of the binary, from the stage source" "comes from the stage source"
+
+insert_after .dockerignore '**/.git' 'web/dist'
+expect_fail "web/dist added to the speed block of .dockerignore" "has web/dist, but no line web/dist/**"
+
+edit .dockerignore '/^\*\*\/node_modules\/\*\*$/d'
+expect_fail "the folder line of node_modules removed from .dockerignore" "has **/node_modules, but no line **/node_modules/**"
+
+# Every line of .git: the static check sees no speed line without its folder line, and only the
+# baits planted in .git folders catch it.
+edit .dockerignore '/^\*\*\/\.git\(\/\*\*\)\{0,1\}$/d'
+expect_fail "every .git line removed from .dockerignore" "cmd/.git/bait.go reached the build context"
+
+edit Dockerfile 's|HEALTHCHECK --interval=10s |HEALTHCHECK --interval=8760h |'
+expect_fail "HEALTHCHECK --interval=8760h" "Dockerfile health check timing: interval 8760h0m0s"
+
+insert_after "$compose" '  stop_grace_period: 10s' '  healthcheck:' '    retries: 1000000'
+expect_fail "healthcheck retries: 1000000 in Compose" 'Compose healthcheck retries = "1000000", want 3'
 
 if [ "$failures" -ne 0 ]; then
 	echo "selftest-containers: $failures case(s) failed"

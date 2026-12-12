@@ -13,11 +13,14 @@
 # files, and a HEAD that is not in origin/main (task 039): a version is built only from a
 # commit already sent to main, which the pre-push hook checked. RELEASE_REHEARSAL=1 lifts
 # the last rule for a local rehearsal, and the output says so; such artifacts are never
-# published. Without a tag v<version> on HEAD, both warn and go on. They build from a clean
-# copy of HEAD (a shared clone under .cache/), so that ignored files of the working tree
-# (go.work, web/dist, .env.local) never take part. Nothing here looks the image name up in a
-# registry (only the pinned base images of the Dockerfile may be downloaded): image loads the
-# result into the local image store only.
+# published, and cannot be taken for a version (task 049): the version they carry, and so
+# their names, is <version>-rehearsal (udns-server_0.0.1-rehearsal_linux_amd64, the image
+# <image name>:0.0.1-rehearsal), and dist writes them to <output dir>/rehearsal/, never over
+# the artifacts of a version. Without a tag v<version> on HEAD, both warn and go on. They
+# build from a clean copy of HEAD (a shared clone under .cache/), so that ignored files of the
+# working tree (go.work, web/dist, .env.local) never take part. Nothing here looks the image
+# name up in a registry (only the pinned base images of the Dockerfile may be downloaded):
+# image loads the result into the local image store only.
 # The binaries carry the version, the commit and the commit date in UTC (docs/cli.md):
 #
 #   -ldflags "-s -w -buildid= -X main.version=<version> -X main.commit=<commit> -X main.date=<date>"
@@ -70,18 +73,20 @@ case ${RELEASE_REHEARSAL:-} in
 1) rehearsal=1 ;;
 *) fail "RELEASE_REHEARSAL=${RELEASE_REHEARSAL} must be 1 or unset" ;;
 esac
-if git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null &&
+if [ -n "$rehearsal" ]; then
+	echo "$mode: REHEARSAL: HEAD ($commit) is built whether or not it is in origin/main, because RELEASE_REHEARSAL=1;" \
+		"the artifacts carry the version $version-rehearsal. Never publish them"
+elif git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null &&
 	git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
 	echo "$mode: HEAD ($commit) is in origin/main"
-elif [ -n "$rehearsal" ]; then
-	echo "$mode: REHEARSAL: HEAD ($commit) is not in origin/main; built anyway because RELEASE_REHEARSAL=1." \
-		"Never publish these artifacts"
 else
 	fail "HEAD ($commit) is not in origin/main (or origin/main is unknown): a version is built only from a commit already sent to main. Run git fetch origin and check out a commit of main; for a local rehearsal whose artifacts are never published, set RELEASE_REHEARSAL=1"
 fi
 if ! git tag --points-at "$commit" | grep -qxF "v$version"; then
 	echo "$mode: warning: HEAD has no tag v$version; create it on this commit before publishing (D-0050)" >&2
 fi
+# The version written into the artifacts and their names.
+built=$version${rehearsal:+-rehearsal}
 date=$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)
 gomod=$(sed -n 's/^go \([0-9][0-9.]*\)$/\1/p' go.mod)
 [ -n "$gomod" ] || fail "go.mod has no go line"
@@ -99,7 +104,7 @@ src=$work/src
 git clone -q --shared --no-checkout "$(git rev-parse --path-format=absolute --git-common-dir)" "$src"
 git -C "$src" checkout -q --detach "$commit"
 
-echo "$mode: version $version, commit $commit, date $date"
+echo "$mode: version $built, commit $commit, date $date"
 
 if [ "$mode" = image ]; then
 	image=$3
@@ -108,10 +113,10 @@ if [ "$mode" = image ]; then
 	# local image store; a multi-platform load needs the containerd image store.
 	builder=$(docker context show)
 	docker buildx build --builder "$builder" --platform "$platforms" \
-		--build-arg VERSION="$version" --build-arg COMMIT="$commit" --build-arg DATE="$date" \
-		-t "$image:$version" --load "$src" ||
+		--build-arg VERSION="$built" --build-arg COMMIT="$commit" --build-arg DATE="$date" \
+		-t "$image:$built" --load "$src" ||
 		fail "docker buildx build failed; for one platform only, set IMAGE_PLATFORMS=linux/amd64 or linux/arm64"
-	echo "$mode: built $image:$version for $platforms, in the local image store only (not published)${rehearsal:+; REHEARSAL, not in origin/main}"
+	echo "$mode: built $image:$built for $platforms, in the local image store only (not published)${rehearsal:+; REHEARSAL, never publish it}"
 	exit 0
 fi
 
@@ -119,6 +124,17 @@ out=$3
 case $out in
 /*) ;;
 *) out=$root/$out ;;
+esac
+if [ -n "$rehearsal" ]; then
+	out=$out/rehearsal
+fi
+# Inside the repository, the output must be ignored by Git (dist/ is): otherwise the next run
+# would find untracked files and refuse to build.
+case $out in
+"$root"/*)
+	git check-ignore -q -- "${out#"$root"/}/SHA256SUMS" ||
+		fail "the output folder ${out#"$root"/} is not ignored by Git; write the artifacts to dist/ or outside the repository"
+	;;
 esac
 
 # The package web embeds web/dist. When the binary imports it, the interface is built in the
@@ -138,11 +154,11 @@ fi
 
 mkdir -p "$work/out"
 for arch in amd64 arm64; do
-	name=udns-server_${version}_linux_$arch
+	name=udns-server_${built}_linux_$arch
 	echo "$mode: building $name"
 	(cd "$src" && env CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOTOOLCHAIN="go$gomod" GOFLAGS=-mod=readonly GOWORK=off \
 		go build -trimpath \
-		-ldflags "-s -w -buildid= -X main.version=$version -X main.commit=$commit -X main.date=$date" \
+		-ldflags "-s -w -buildid= -X main.version=$built -X main.commit=$commit -X main.date=$date" \
 		-o "$work/out/$name" ./cmd/udns-server) || fail "compilation failed for linux/$arch"
 done
 
@@ -151,12 +167,12 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
 	sum="shasum -a 256"
 fi
-(cd "$work/out" && $sum udns-server_"${version}"_linux_amd64 udns-server_"${version}"_linux_arm64 >SHA256SUMS) ||
+(cd "$work/out" && $sum udns-server_"${built}"_linux_amd64 udns-server_"${built}"_linux_arm64 >SHA256SUMS) ||
 	fail "could not compute the SHA-256 sums"
 
 mkdir -p "$out"
-rm -f "$out/SHA256SUMS" "$out/udns-server_${version}_linux_amd64" "$out/udns-server_${version}_linux_arm64"
-mv "$work/out/udns-server_${version}_linux_amd64" "$work/out/udns-server_${version}_linux_arm64" \
+rm -f "$out/SHA256SUMS" "$out/udns-server_${built}_linux_amd64" "$out/udns-server_${built}_linux_arm64"
+mv "$work/out/udns-server_${built}_linux_amd64" "$work/out/udns-server_${built}_linux_arm64" \
 	"$work/out/SHA256SUMS" "$out/"
-echo "$mode: written to $out${rehearsal:+ (REHEARSAL: HEAD is not in origin/main; never publish these files)}:"
+echo "$mode: written to $out${rehearsal:+ (REHEARSAL: never publish these files)}:"
 sed 's/^/  /' "$out/SHA256SUMS"

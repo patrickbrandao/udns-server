@@ -22,8 +22,8 @@
 #   orphans      every Go file Git would version is built by one of the checked
 #                platforms (this machine, linux/amd64, linux/arm64, with and without the
 #                tests and the race tag); see scripts/check-go-files.sh
-#   ignored      no file that Git ignores in cmd/, internal/, web/src/ or test/, except the
-#                output of known tools: git add -A would leave it out without a word; see
+#   ignored      no file that Git ignores in cmd/, internal/, web/src/ or test/, except
+#                .DS_Store: git add -A would leave it out without a word; see
 #                scripts/check-ignored.sh (always passes in the clean copy of the hook)
 #   web-format   npm run format:check   (Prettier)            only if web/package.json exists
 #   web-lint     npm run lint           (ESLint)              only if web/package.json exists
@@ -39,7 +39,8 @@
 #   test         go test -race on every package, with a coverage profile, on this machine
 #                and, at the same time, on Linux in a Docker container (GO_LINUX_IMAGE);
 #                Docker must be running. Fails as [test] or [test-linux], also when a test
-#                skips without an entry for that run in scripts/test-skips.txt
+#                skips without an entry for that run in scripts/test-skips.txt, and when a
+#                package with test files runs no test
 #   coverage     minimum per package, measured on Linux (files that Linux does not build
 #                come from the local run): 90% for internal/{dns,dnssec,server,store,sync,
 #                auth}, 70% for the rest
@@ -483,7 +484,8 @@ dev-down:
 # --- Artifacts of a version (D-0050) ----------------------------------------------------
 
 # Built from a clean copy of HEAD; the working tree must have no changes and HEAD must be in
-# origin/main (RELEASE_REHEARSAL=1 builds anyway, for a local rehearsal, and says so).
+# origin/main (RELEASE_REHEARSAL=1 builds anyway, for a local rehearsal, and says so: the
+# version becomes <version>-rehearsal and dist writes to dist/rehearsal/).
 # Nothing is published and the image name is never looked up in a registry (only the pinned
 # base images may be downloaded): the tag, the release and the push of the image are done by
 # hand.

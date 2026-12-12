@@ -12,11 +12,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // --- .env --------------------------------------------------------------------------------------
@@ -84,6 +86,54 @@ var specLimits = limits{cpus: "1", nanoCPUs: 1e9, memory: 256 << 20, pids: 256, 
 // specHealthcheck is the health check of specs/003, `udns-server healthcheck`, as Docker
 // stores it: run without a shell (the image has none).
 var specHealthcheck = []string{"CMD", "/usr/local/bin/udns-server", "healthcheck"}
+
+// healthTiming holds when Docker runs the health check and when it gives up.
+type healthTiming struct {
+	interval      time.Duration
+	timeout       time.Duration
+	startPeriod   time.Duration
+	startInterval time.Duration
+	retries       int
+}
+
+// specHealthTiming is the timing of the health check, as the Dockerfile has it today
+// (task 049): every 10 seconds, at most 5 seconds each, every second during the first 10
+// seconds, unhealthy after 3 failures. specs/003 names only the command; these values are
+// written here, not read from the Dockerfile, the Compose files or the image, which are what
+// the test checks: --interval=8760h or --retries=1000000 would leave a dead server healthy.
+// A change to them must change this value too.
+var specHealthTiming = healthTiming{interval: 10 * time.Second, timeout: 5 * time.Second,
+	startPeriod: 10 * time.Second, startInterval: time.Second, retries: 3}
+
+func (h healthTiming) String() string {
+	return fmt.Sprintf("interval %s, timeout %s, start period %s, start interval %s, retries %d", h.interval, h.timeout,
+		h.startPeriod, h.startInterval, h.retries)
+}
+
+// healthcheck is the health check of an image or a container, as docker inspect reports it
+// (durations in nanoseconds).
+type healthcheck struct {
+	Test          []string      `json:"Test"`
+	Interval      time.Duration `json:"Interval"`
+	Timeout       time.Duration `json:"Timeout"`
+	StartPeriod   time.Duration `json:"StartPeriod"`
+	StartInterval time.Duration `json:"StartInterval"`
+	Retries       int           `json:"Retries"`
+}
+
+// healthcheckProblems checks the command and the timing of a health check of docker inspect.
+func healthcheckProblems(what string, h *healthcheck) []string {
+	if h == nil {
+		return healthProblems(what, nil)
+	}
+	p := healthProblems(what, h.Test)
+	got := healthTiming{interval: h.Interval, timeout: h.Timeout, startPeriod: h.StartPeriod,
+		startInterval: h.StartInterval, retries: h.Retries}
+	if got != specHealthTiming {
+		p = append(p, fmt.Sprintf("%s health check timing: %s; want %s", what, got, specHealthTiming))
+	}
+	return p
+}
 
 // envLimitProblems compares the limits of .env with specLimits: the versioned .env must hold
 // the values of specs/003.
@@ -309,49 +359,141 @@ func stages(dockerfile string) []stage {
 	return out
 }
 
-// testStageProblems checks that the binary of the image comes from a stage built on top of
-// the stage test, which runs go test on every package (specs/003: no tests, no image).
+// testStage is the stage test of the Dockerfile, instruction by instruction, as it is today
+// (task 049): go vet and the tests of every package, as an unprivileged user, with nothing that
+// selects, shortens, lists or skips tests (-run, -short, -list, -skip, a package list such as
+// ./cmd/...) and nothing that hides their exit code (|| true, ;, echo). It is written here, not
+// read from the Dockerfile, which is what the test checks: a change to the stage must change
+// this list too, in a commit that the review of test/ sees.
+var testStage = []string{
+	"FROM source AS test",
+	"USER 10001:10001",
+	"RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 go vet ./... && go test -count=1 ./...",
+}
+
+// sourceCopies are the instructions of the stage source that bring in the code the stage test
+// tests.
+var sourceCopies = []string{"COPY cmd/ cmd/", "COPY internal/ internal/", "COPY web/ web/"}
+
+// goSettings are words that must not appear in any instruction of the Dockerfile: GOFLAGS (in
+// an ENV or ARG of the stages before test, -run=^$ or -skip=. would make go test ./... run
+// nothing and still pass), GOENV and go env -w (which can set GOFLAGS through a file).
+var goSettings = regexp.MustCompile(`\bGOFLAGS\b|\bGOENV\b|\bgo\s+env\s+-w\b`)
+
+// binaryDir is the folder of the binary in the image.
+var binaryDir = path.Dir("/" + binaryPath)
+
+// testStageProblems checks that the tests of every package run in the stage test, exactly as
+// testStage says, and that the binary of the image comes from a stage built on top of it with
+// no file added after the tests (specs/003: no tests, no image).
 func testStageProblems(dockerfile string) []string {
 	all := stages(dockerfile)
-	byName := map[string]stage{}
-	for _, st := range all {
-		if st.name != "" {
-			byName[st.name] = st
-		}
+	if len(all) == 0 {
+		return []string{"the Dockerfile has no stage"}
 	}
 	var p []string
-	test, ok := byName["test"]
-	if !ok {
-		return []string{"the Dockerfile has no stage named test"}
-	}
-	runsTests := false
-	for _, in := range test.instr {
-		if in.cmd == "RUN" && strings.Contains(in.text, "go test") && strings.Contains(in.text, "./...") {
-			runsTests = true
-		}
-	}
-	if !runsTests {
-		p = append(p, "the stage test has no RUN with go test ./...")
-	}
-	if len(all) == 0 {
-		return append(p, "the Dockerfile has no stage")
-	}
-	final := all[len(all)-1]
-	from := ""
-	for _, in := range final.instr {
-		if in.cmd != "COPY" || len(in.args) == 0 || in.args[len(in.args)-1] != "/"+binaryPath {
+	byName := map[string]stage{}
+	for i, st := range all {
+		byName[strconv.Itoa(i)] = st // COPY --from=<index>
+		if st.name == "" {
 			continue
 		}
-		for _, a := range in.args {
-			if v, ok := strings.CutPrefix(a, "--from="); ok {
-				from = strings.ToLower(v)
+		if _, dup := byName[st.name]; dup {
+			p = append(p, fmt.Sprintf("the Dockerfile has two stages named %s", st.name))
+		}
+		byName[st.name] = st
+	}
+	for _, in := range instructions(dockerfile) {
+		if m := goSettings.FindString(in.text); m != "" {
+			p = append(p, fmt.Sprintf("%s %s: %s is not allowed in the Dockerfile; it could make go test run no test in "+
+				"the stage test (GOFLAGS=-run=^$)", in.cmd, in.text, m))
+		}
+	}
+	test, ok := byName["test"]
+	if !ok {
+		return append(p, "the Dockerfile has no stage named test")
+	}
+	got := []string{"FROM " + test.base + " AS test"}
+	for _, in := range test.instr {
+		got = append(got, in.cmd+" "+in.text)
+	}
+	if strings.Join(got, "\n") != strings.Join(testStage, "\n") {
+		p = append(p, fmt.Sprintf("the stage test is\n\t%s\nwant exactly\n\t%s\n(go vet and go test on every package, "+
+			"with nothing that selects, skips or masks tests). If the change is deliberate, change testStage in "+
+			"test/containers/checks_test.go in the same commit, for the review to see", strings.Join(got, "\n\t"),
+			strings.Join(testStage, "\n\t")))
+	}
+	if source, ok := byName["source"]; ok {
+		have := map[string]bool{}
+		for _, in := range source.instr {
+			have[in.cmd+" "+in.text] = true
+		}
+		for _, c := range sourceCopies {
+			if !have[c] {
+				p = append(p, fmt.Sprintf("the stage source lacks %q: the stage test would not test that code", c))
 			}
 		}
 	}
-	if from == "" {
+
+	// The instructions of the last stage that may write the binary: a COPY or ADD to its path,
+	// to its folder or to a folder above it, with the destination resolved against WORKDIR.
+	final := all[len(all)-1]
+	workdir := "/"
+	type writer struct {
+		in   instruction
+		dest string // resolved
+	}
+	var writers []writer
+	atBinary := func(d string) bool { return d == "/"+binaryPath || d == binaryDir }
+	copied := false
+	for _, in := range final.instr {
+		switch in.cmd {
+		case "WORKDIR":
+			workdir = resolveDir(workdir, in.text)
+		case "COPY", "ADD":
+			dest := copyDest(in)
+			if strings.Contains(dest, "$") {
+				p = append(p, fmt.Sprintf("%s %s: the last stage of the Dockerfile copies to %s, which the test cannot "+
+					"resolve; write the destination without variables", in.cmd, in.text, dest))
+				continue
+			}
+			d := resolveDir(workdir, dest)
+			if d == "/" || under("/"+binaryPath, []string{d}) {
+				writers = append(writers, writer{in, d})
+				copied = copied || atBinary(d)
+			}
+		}
+	}
+	if !copied {
 		return append(p, "the last stage of the Dockerfile copies no /"+binaryPath+" from another stage")
 	}
-	// Walk the FROM chain of the stage that made the binary.
+	for i, w := range writers {
+		in := w.in
+		last := i == len(writers)-1
+		if !atBinary(w.dest) && !last {
+			continue // a folder above, such as the root files of the stage rootfs, overwritten after
+		}
+		if !atBinary(w.dest) {
+			p = append(p, fmt.Sprintf("%s %s: the last instruction of the last stage that writes to a folder above "+
+				"/%s may replace the binary; copy the binary last, to %s", in.cmd, in.text, binaryPath, "/"+binaryPath))
+			continue
+		}
+		from := copyFrom(in)
+		if in.cmd != "COPY" || from == "" {
+			p = append(p, fmt.Sprintf("%s %s: /%s must be copied with COPY --from=<a stage built on top of the stage test>",
+				in.cmd, in.text, binaryPath))
+			continue
+		}
+		p = append(p, fromTestProblems(byName, from)...)
+	}
+	return p
+}
+
+// fromTestProblems checks that the stage from which the binary is copied is built on top of
+// the stage test, with no COPY or ADD between them: code added after the tests would reach
+// the binary untested.
+func fromTestProblems(byName map[string]stage, from string) []string {
+	var p []string
 	chain := []string{from}
 	for name, seen := from, map[string]bool{}; !seen[name]; {
 		seen[name] = true
@@ -362,11 +504,66 @@ func testStageProblems(dockerfile string) []string {
 		if name == "test" {
 			return p
 		}
+		for _, in := range st.instr {
+			if in.cmd == "COPY" || in.cmd == "ADD" {
+				p = append(p, fmt.Sprintf("the stage %s, between the stage test and the binary, has %s %s: files added "+
+					"after the tests would reach the binary untested", name, in.cmd, in.text))
+			}
+		}
 		name = st.base
 		chain = append(chain, name)
 	}
 	return append(p, fmt.Sprintf("the binary of the image comes from the stage %s (FROM chain %s), which is not built "+
 		"on top of the stage test: the image could be built without running the tests", from, strings.Join(chain, " <- ")))
+}
+
+// copyArgs returns the options and the paths of a COPY or ADD, in shell or JSON form.
+func copyArgs(in instruction) (opts, paths []string) {
+	rest := in.args
+	for len(rest) > 0 && strings.HasPrefix(rest[0], "--") {
+		opts = append(opts, rest[0])
+		rest = rest[1:]
+	}
+	joined := strings.Join(rest, " ")
+	if strings.HasPrefix(joined, "[") {
+		var list []string
+		if json.Unmarshal([]byte(joined), &list) == nil {
+			return opts, list
+		}
+	}
+	return opts, rest
+}
+
+// copyDest returns the destination of a COPY or ADD, as written.
+func copyDest(in instruction) string {
+	_, paths := copyArgs(in)
+	if len(paths) == 0 {
+		return ""
+	}
+	return paths[len(paths)-1]
+}
+
+// copyFrom returns the stage of COPY --from, in lower case, or "".
+func copyFrom(in instruction) string {
+	opts, _ := copyArgs(in)
+	from := ""
+	for _, o := range opts {
+		if v, ok := strings.CutPrefix(o, "--from="); ok {
+			from = strings.ToLower(v)
+		}
+	}
+	return from
+}
+
+// resolveDir resolves a path of WORKDIR, COPY or ADD against the working folder.
+func resolveDir(workdir, p string) string {
+	if p == "" {
+		return workdir
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = workdir + "/" + p
+	}
+	return path.Clean(p)
 }
 
 // dockerfileHealthProblems checks the HEALTHCHECK of the last stage of a Dockerfile:
@@ -386,7 +583,9 @@ func dockerfileHealthProblems(dockerfile string) []string {
 		return []string{fmt.Sprintf("the last stage of the Dockerfile has %d HEALTHCHECK instructions, want one (specs/003)", len(found))}
 	}
 	args := found[0].args
+	var opts []string
 	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+		opts = append(opts, args[0])
 		args = args[1:]
 	}
 	if len(args) == 0 || !strings.EqualFold(args[0], "CMD") {
@@ -396,7 +595,52 @@ func dockerfileHealthProblems(dockerfile string) []string {
 	if err := json.Unmarshal([]byte(strings.Join(args[1:], " ")), &cmd); err != nil {
 		return []string{fmt.Sprintf("HEALTHCHECK %s: the command is not in exec form (a JSON list); the image has no shell", found[0].text)}
 	}
-	return healthProblems("Dockerfile", append([]string{"CMD"}, cmd...))
+	p := healthProblems("Dockerfile", append([]string{"CMD"}, cmd...))
+	return append(p, healthOptionProblems(opts)...)
+}
+
+// healthOptionProblems checks the options of HEALTHCHECK against specHealthTiming: each of the
+// five set once, to its value.
+func healthOptionProblems(opts []string) []string {
+	var got healthTiming
+	seen := map[string]bool{}
+	var p []string
+	for _, o := range opts {
+		name, value, _ := strings.Cut(strings.TrimPrefix(o, "--"), "=")
+		if seen[name] {
+			p = append(p, fmt.Sprintf("HEALTHCHECK sets --%s twice", name))
+		}
+		seen[name] = true
+		var d time.Duration
+		var err error
+		switch name {
+		case "interval":
+			d, err = time.ParseDuration(value)
+			got.interval = d
+		case "timeout":
+			d, err = time.ParseDuration(value)
+			got.timeout = d
+		case "start-period":
+			d, err = time.ParseDuration(value)
+			got.startPeriod = d
+		case "start-interval":
+			d, err = time.ParseDuration(value)
+			got.startInterval = d
+		case "retries":
+			got.retries, err = strconv.Atoi(value)
+		default:
+			p = append(p, fmt.Sprintf("HEALTHCHECK has the unknown option %s", o))
+		}
+		if err != nil {
+			p = append(p, fmt.Sprintf("HEALTHCHECK %s: %v", o, err))
+		}
+	}
+	if got != specHealthTiming {
+		p = append(p, fmt.Sprintf("Dockerfile health check timing: %s; want %s (--interval, --timeout, --start-period, "+
+			"--start-interval and --retries). If the change is deliberate, change specHealthTiming in "+
+			"test/containers/checks_test.go in the same commit", got, specHealthTiming))
+	}
+	return p
 }
 
 // --- Compose ----------------------------------------------------------------------------------
@@ -507,8 +751,11 @@ func composeProblems(svc map[string]any, l limits) []string {
 	if hc, ok := svc["healthcheck"].(map[string]any); ok {
 		if str(hc["disable"]) == "true" {
 			p = append(p, "healthcheck is disabled; want the health check of specs/003")
-		} else if _, set := hc["test"]; set {
-			p = append(p, healthProblems("Compose", strList(hc["test"]))...)
+		} else {
+			if _, set := hc["test"]; set {
+				p = append(p, healthProblems("Compose", strList(hc["test"]))...)
+			}
+			p = append(p, composeHealthTimingProblems(hc)...)
 		}
 	}
 	logging, _ := svc["logging"].(map[string]any)
@@ -529,6 +776,29 @@ func composeProblems(svc map[string]any, l limits) []string {
 			p = append(p, fmt.Sprintf("port %s/%s is published on host port %q, want above 1024",
 				str(port["target"]), str(port["protocol"]), published))
 		}
+	}
+	return p
+}
+
+// composeHealthTimingProblems checks the timing of a health check of Compose: what it sets
+// replaces the value of the image, and what it leaves out comes from the image.
+func composeHealthTimingProblems(hc map[string]any) []string {
+	var p []string
+	for _, f := range []struct {
+		key  string
+		want time.Duration
+	}{{"interval", specHealthTiming.interval}, {"timeout", specHealthTiming.timeout},
+		{"start_period", specHealthTiming.startPeriod}, {"start_interval", specHealthTiming.startInterval}} {
+		v, set := hc[f.key]
+		if !set {
+			continue
+		}
+		if d, err := time.ParseDuration(str(v)); err != nil || d != f.want {
+			p = append(p, fmt.Sprintf("Compose healthcheck %s = %q, want %s", f.key, str(v), f.want))
+		}
+	}
+	if v, set := hc["retries"]; set && str(v) != strconv.Itoa(specHealthTiming.retries) {
+		p = append(p, fmt.Sprintf("Compose healthcheck retries = %q, want %d", str(v), specHealthTiming.retries))
 	}
 	return p
 }
@@ -609,12 +879,16 @@ func outsideProblems(where string, files []string) []string {
 	for _, f := range contextOutside {
 		want[f] = true
 		if !got[f] {
-			p = append(p, fmt.Sprintf("%s lacks %s", where, f))
+			p = append(p, fmt.Sprintf("%s lacks %s. If the file was removed or moved on purpose, update contextOutside in "+
+				"test/containers/checks_test.go (and the source stage of the Dockerfile); otherwise let it in again by its "+
+				"full path in .dockerignore", where, f))
 		}
 	}
 	for _, f := range sortedKeys(got) {
 		if !want[f] {
-			p = append(p, fmt.Sprintf("%s reached %s; outside cmd/, internal/ and web/ only %s may (.dockerignore)", f, where,
+			p = append(p, fmt.Sprintf("%s reached %s; outside cmd/, internal/ and web/ only %s may. If a test needs it, "+
+				"let it in by its full path in .dockerignore, copy it in the source stage of the Dockerfile and add it to "+
+				"contextOutside in test/containers/checks_test.go; otherwise keep it out with .dockerignore", f, where,
 				strings.Join(contextOutside, ", ")))
 		}
 	}
@@ -680,6 +954,154 @@ func mustBeIgnored(paths []string) []string {
 		}
 	}
 	return out
+}
+
+// speedBaitBases are the folders of the build context where the speed baits are planted:
+// those let in by .dockerignore, with and without the exceptions for code files.
+var speedBaitBases = []string{"cmd", "internal", "web", "web/src"}
+
+// speedBaitFolders are the names of the speed block of .dockerignore, written here, not read
+// from it: in each base, a folder with each of them is planted.
+var speedBaitFolders = []string{"node_modules", ".cache", ".git"}
+
+// speedBaitFixed are folders of output that stay out by their path only (web/dist, web/coverage);
+// a name added to the speed block without its folder line lets their files in (task 049).
+var speedBaitFixed = []string{"web/dist", "web/coverage"}
+
+// speedBaitNames are the files planted in each speed folder: names that an exception of
+// .dockerignore lets back in (id_rsa.pub, code files, a code file named like a key), also
+// deeper in the folder.
+var speedBaitNames = []string{"id_rsa.pub", "bait.go", "x.key.go", "bait.ts", "pkg/bait.go", "pkg/id_ed25519.pub",
+	"pkg/sub/x.pem.go"}
+
+// plantSpeedBaits writes the speed baits into dir and returns their paths. None of them may
+// reach the build context, whatever Git does with it (Git never looks into a .git folder).
+func plantSpeedBaits(t *testing.T, dir, marker string) []string {
+	t.Helper()
+	var folders []string
+	for _, b := range speedBaitBases {
+		for _, f := range speedBaitFolders {
+			folders = append(folders, b+"/"+f)
+		}
+	}
+	folders = append(folders, speedBaitFixed...)
+	var paths []string
+	for _, f := range folders {
+		for _, n := range speedBaitNames {
+			rel := f + "/" + n
+			full := filepath.Join(dir, rel)
+			if _, err := os.Lstat(full); err == nil {
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte("udns-bait "+marker+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			paths = append(paths, rel)
+		}
+	}
+	return paths
+}
+
+// speedMarker starts the comment of the speed block of .dockerignore.
+const speedMarker = "# Speed only"
+
+// speedBlockProblems checks the speed block of .dockerignore (task 049): the paragraph right
+// after the allowlist, which starts with speedMarker. Its lines exclude large folders early, so
+// that loading the build context is fast; a later exception with a wildcard
+// (!cmd/**/[0-9A-Za-z]*.go) would let files of such a folder back in, and only a folder line
+// <name>/** after the last exception with a wildcard keeps them out (the exceptions for test
+// files, at the very end, name one file each). So every line of the block needs one, and the
+// allowlist paragraph holds only * and exceptions. It returns the lines of the block.
+func speedBlockProblems(dockerignore string) ([]string, []string) {
+	type line struct {
+		text    string
+		comment bool
+	}
+	var paragraphs [][]line
+	var cur []line
+	lastException := -1
+	var patterns []string // every pattern line, in order
+	for _, raw := range strings.Split(dockerignore, "\n") {
+		l := strings.TrimSpace(raw)
+		if l == "" {
+			if len(cur) > 0 {
+				paragraphs = append(paragraphs, cur)
+				cur = nil
+			}
+			continue
+		}
+		comment := strings.HasPrefix(l, "#")
+		cur = append(cur, line{l, comment})
+		if !comment {
+			if strings.HasPrefix(l, "!") && strings.ContainsAny(l, "*?[") {
+				lastException = len(patterns)
+			}
+			patterns = append(patterns, l)
+		}
+	}
+	if len(cur) > 0 {
+		paragraphs = append(paragraphs, cur)
+	}
+	pats := func(par []line) []string {
+		var out []string
+		for _, l := range par {
+			if !l.comment {
+				out = append(out, l.text)
+			}
+		}
+		return out
+	}
+	allow := -1
+	for i, par := range paragraphs {
+		if contains(pats(par), "*") {
+			allow = i
+			break
+		}
+	}
+	if allow < 0 {
+		return nil, []string{"no line * (the allowlist) found"}
+	}
+	var p []string
+	for j, l := range pats(paragraphs[allow]) {
+		if (j == 0) != (l == "*") || (j > 0 && !strings.HasPrefix(l, "!")) {
+			p = append(p, fmt.Sprintf("the allowlist paragraph has %q; it must hold * first and then exceptions only", l))
+		}
+	}
+	speed := -1
+	for i := allow + 1; i < len(paragraphs); i++ {
+		if len(pats(paragraphs[i])) > 0 {
+			speed = i
+			break
+		}
+	}
+	if speed < 0 || !strings.HasPrefix(paragraphs[speed][0].text, speedMarker) {
+		return nil, append(p, fmt.Sprintf("the paragraph after the allowlist must be the speed block, whose comment starts "+
+			"with %q; if it was removed or moved on purpose, change speedBlockProblems in test/containers/checks_test.go",
+			speedMarker))
+	}
+	block := pats(paragraphs[speed])
+	after := map[string]bool{}
+	for _, l := range patterns[lastException+1:] {
+		after[l] = true
+	}
+	for _, l := range block {
+		switch {
+		case strings.HasPrefix(l, "!"):
+			p = append(p, fmt.Sprintf("the speed block has the exception %q; it holds exclusions only", l))
+		case !after[l+"/**"]:
+			example := l + "/pkg/bait.go"
+			if name, ok := strings.CutPrefix(l, "**/"); ok {
+				example = "cmd/x/" + name + "/pkg/bait.go"
+			}
+			p = append(p, fmt.Sprintf("the speed block has %s, but no line %s/** comes after the last exception with a "+
+				"wildcard, which would let files of such a folder back in (%s). Add %s/** to the block of folders "+
+				"near the end, or take %s out of the speed block", l, l, example, l, l))
+		}
+	}
+	return block, p
 }
 
 // --- Image ----------------------------------------------------------------------------------------
@@ -840,11 +1262,7 @@ func inspectProblems(c container, l limits) []string {
 	if c.State.Health == nil || c.State.Health.Status != "healthy" {
 		p = append(p, "State.Health.Status is not healthy")
 	}
-	var test []string
-	if c.Config.Healthcheck != nil {
-		test = c.Config.Healthcheck.Test
-	}
-	p = append(p, healthProblems("container", test)...)
+	p = append(p, healthcheckProblems("container", c.Config.Healthcheck)...)
 	for port, binds := range c.NetworkSettings.Ports {
 		for _, b := range binds {
 			if b.HostIP != bindAddress || !above1024(b.HostPort) {

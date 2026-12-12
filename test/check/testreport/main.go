@@ -2,7 +2,9 @@
 // it without -v: the result line of each package, and the whole output of each test and
 // each package that failed. Then it compares the tests that were skipped with the list of
 // known skips, scripts/test-skips.txt (task 039): a skip that the list does not allow for
-// this run, or an entry for this run that did not skip, fails. It is used by the step
+// this run, or an entry for this run that did not skip, fails. So does a package with test files
+// that passed without running a single test (task 049): a TestMain that exits 0 without calling
+// m.Run, or a package whose tests are all filtered out, checks nothing either. It is used by the step
 // [test] of `make check` (scripts/check-tests.sh), on the output of the run on this machine
 // and of the run in the Linux container, so the tests run once.
 //
@@ -13,8 +15,9 @@
 // <run> names the run: the GOOS of this machine (darwin, linux) for the local run, or
 // container for the Linux container. -root says that the tests ran as root.
 //
-// Exit code: 0 when every skip is allowed and every entry required by this run skipped;
-// 3 when not; 1 when the input or the list cannot be read; 2 on a usage error.
+// Exit code: 0 when every skip is allowed, every entry required by this run skipped and every
+// package with test files ran a test; 3 when a skip or an entry is wrong; 4 when only a package
+// ran no test; 1 when the input or the list cannot be read; 2 on a usage error.
 package main
 
 import (
@@ -33,6 +36,7 @@ const (
 	exitError    = 1
 	exitUsage    = 2
 	exitBadSkips = 3
+	exitNoTests  = 4
 )
 
 func main() {
@@ -78,6 +82,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	r.summary(*skipsPath, *runName, unknown, stale)
 	if len(unknown) > 0 || len(stale) > 0 {
 		return exitBadSkips
+	}
+	if len(r.empty) > 0 {
+		return exitNoTests
 	}
 	return exitOK
 }
@@ -196,6 +203,7 @@ type pkgState struct {
 	lines  []string             // output of the package, outside its tests
 	tests  map[string]*[]string // output of each test that has not ended
 	order  []string             // tests in the order they started, to flush them in order
+	ran    int                  // tests (and subtests, examples, fuzz seeds) that started
 }
 
 type report struct {
@@ -203,6 +211,7 @@ type report struct {
 	module   string
 	pkgs     map[string]*pkgState
 	skips    []skip
+	empty    []string // packages with test files that passed without running a test
 	passed   int
 	failed   int
 	badLines int
@@ -285,6 +294,8 @@ func (r *report) event(e event) {
 	if e.Test != "" {
 		t := p.test(e.Test)
 		switch e.Action {
+		case "run":
+			p.ran++
 		case "output":
 			*t = append(*t, e.Output)
 		case "pass":
@@ -307,6 +318,11 @@ func (r *report) event(e event) {
 		p.lines = append(p.lines, e.Output)
 	case "pass":
 		r.passed++
+		// "ok" is printed only for a package whose test binary ran, that is, one with test
+		// files; a package without them prints "?" or, with -coverprofile, only its coverage.
+		if p.ran == 0 && hasOK(p.lines) {
+			r.empty = append(r.empty, r.relative(e.Package))
+		}
 		r.printLines(p.failed)
 		r.printResult(p)
 		delete(r.pkgs, e.Package)
@@ -319,6 +335,16 @@ func (r *report) event(e event) {
 		r.failed++
 		r.flushPackage(e.Package, false)
 	}
+}
+
+// hasOK reports whether the output of a package has its "ok" result line.
+func hasOK(lines []string) bool {
+	for _, l := range lines {
+		if strings.HasPrefix(l, "ok ") || strings.HasPrefix(l, "ok\t") {
+			return true
+		}
+	}
+	return false
 }
 
 // printResult prints the result line of a package that passed ("ok ...", or "? ... [no
@@ -428,6 +454,14 @@ func (r *report) summary(skipsPath, runName string, unknown []skip, stale []entr
 		r.print(fmt.Sprintf("testreport: %d tests skipped on the run %s without an entry for it in %s. A skipped test "+
 			"checks nothing: make it run, or, when it cannot run here, add a line \"%s <package> <test> <reason>\" "+
 			"to the list\n", len(unknown), runName, skipsPath, runName))
+	}
+	if len(r.empty) > 0 {
+		r.print(fmt.Sprintf("testreport: these packages have test files but passed on the run %s without running a "+
+			"single test, so they checked nothing (a TestMain that exits without calling m.Run, or tests that are all "+
+			"filtered out); make their tests run:\n", runName))
+		for _, p := range r.empty {
+			r.print(fmt.Sprintf("  NO TESTS %s\n", p))
+		}
 	}
 	if len(stale) > 0 {
 		r.print(fmt.Sprintf("testreport: these entries of %s name the run %s, but the test did not skip there "+

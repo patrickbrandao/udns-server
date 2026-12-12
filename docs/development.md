@@ -53,7 +53,7 @@ a new `make`, which starts without the options of the first one and with only so
 | `fmt` | gofmt on every Go file that Git would version |
 | `tidy` | `go mod tidy -diff`: `go.mod` and `go.sum` must already be tidy |
 | `orphans` | every Go file that Git would version is built by one of the platforms that the other steps build: this machine (with and without the race tag), Linux amd64 and arm64, with their tests. A file that none of them builds, such as one behind `//go:build integration` or named `*_freebsd.go`, would never be compiled, linted or tested; the step lists it. See below |
-| `ignored` | no file that Git ignores is in `cmd/`, `internal/`, `web/src/` or `test/`, other than the output of known tools: `git add -A` would leave it out without a word. See below |
+| `ignored` | no file that Git ignores is in `cmd/`, `internal/`, `web/src/` or `test/`, other than `.DS_Store`: `git add -A` would leave it out without a word. See below |
 | `web-format` | `npm run format:check` (Prettier) |
 | `web-lint` | `npm run lint` (ESLint) |
 | `web-types` | `npm run typecheck` (tsc) |
@@ -61,7 +61,7 @@ a new `make`, which starts without the options of the first one and with only so
 | `web-budget` | `TestFirstLoadBudget` must run and pass: at most 500 KB compressed on the first access (specs/011, RNF-01). A skipped test fails the step |
 | `compile` | `go build ./...` and `go vet ./...` for Linux amd64 and arm64: every package compiles, including those that no `main` imports, and so do the tests |
 | `lint` | golangci-lint, configured in `.golangci.yml`, three times: for this machine, for Linux amd64 and for Linux arm64. A file built only on Linux (`*_linux.go`, `//go:build linux`) is linted too. Runs with `--allow-parallel-runners`, so another worktree linting at the same time does not fail the step |
-| `test` | `go test -race -shuffle=on` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]`, also when a test skips without an entry for that run in `scripts/test-skips.txt`. See below |
+| `test` | `go test -race -shuffle=on` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]`, also when a test skips without an entry for that run in `scripts/test-skips.txt` and when a package with test files runs no test. See below |
 | `coverage` | minimum coverage per package, measured on Linux: 90% or 70%, see below |
 | `image-test` | `docker build --target test`: `go vet` and the Go tests run inside the image build, with only the files of the build context (`.dockerignore`). A test that reads a file the context leaves out passes in `test` and fails here, as it would fail `make image` and `make dev-up`. No image is created (`--output type=cacheonly`); see below |
 | `web-test` | `npm run test:coverage`, then at least 70% of statements in `web/coverage/coverage-summary.json` |
@@ -149,9 +149,11 @@ a `logs/` or `secrets/` folder of the source folders it versions only code files
 fixture such as `web/src/pages/logs/fixtures.json`, a test certificate in `testdata/` or a golden file `query.out` is
 left out by `git add -A` without a word, and the commit lacks it. The step prints each such file with the line of the
 ignore file that matches it (`git check-ignore -v`, which also reads your global ignore file and
-`.git/info/exclude`) and fails. The output of known tools passes: `node_modules/`, `.cache/`, `coverage/`,
-`coverage.out`, `coverage.html`, `coverage.txt`, `*.test`, `*.prof`, `*.pprof`, `*.tsbuildinfo`, `.idea/`, `.vscode/`,
-`.DS_Store`, `Thumbs.db` and editor copies (`*~`, `*.swp`, `*.swo`, `#*#`, `.#*`).
+`.git/info/exclude`) and fails. Only `.DS_Store`, which the Finder of macOS writes into any folder it shows, passes.
+`make check` writes no output into these folders (its output goes to `.cache/check/`, `bin/`, `web/node_modules/`,
+`web/dist/` and `web/coverage/`), so a tool folder or an output name fails at any depth: `internal/z/coverage/server.key`,
+`internal/w/.cache/id_rsa`, `internal/y/node_modules/x/x.go`, `internal/x/prod.test`, `internal/x/coverage.out` and an
+editor copy such as `cmd/x/server.pem~` or `.x.go.swp`. Delete them, or move them out of the repository.
 
 The pre-push hook runs `make check` in a clean copy of the commit, where no ignored file exists, so there the step
 always passes: it catches the file in your working tree, where it is, when you run `make check` before committing.
@@ -172,6 +174,10 @@ run. An entry is a line `<runs> <package> <test> <reason>`:
 An entry that names a run where its test did not skip (it ran, or it is gone) also fails the step: the list only
 shrinks. The step prints what to add or remove.
 
+A package with test files that passes without running a single test checks nothing either, so it fails the step and
+is listed as `NO TESTS <package>`: a `TestMain` that exits without calling `m.Run`, or a package whose test files hold
+only benchmarks. `go test` prints `ok` for such a package; `testreport` sees that no test of it started.
+
 ### The test stage of the image
 
 `scripts/check-image.sh` builds the stage `test` of the `Dockerfile` with the builder of the current Docker context
@@ -188,16 +194,21 @@ skips it). The step fails if any item fails for any service:
 
 | Part | Checks |
 |---|---|
-| Static | Every base image of the `Dockerfile` is pinned by digest; the binary of the image is copied from a stage built on top of the stage `test`, which runs `go test ./...`; the last stage has one `HEALTHCHECK`, `CMD ["/usr/local/bin/udns-server", "healthcheck"]`; no secret has a value in `.env`; the `DEV_*` limits of `.env` are the values of specs/003; every secret variable of the Compose files is `${VAR:?message}`, and without each of the three secrets `docker compose config` fails and names it; `docker compose config` gives every service the limits of specs/003 (1 CPU, 256 MB equal to the memory with swap, 256 processes, 4096 and 8192 open files), no health check other than the one of specs/003, a read-only root, user `10001:10001`, `cap_drop: [ALL]`, `no-new-privileges`, `ipc: none`, tmpfs `/run` and `/tmp` with `noexec,nosuid,nodev`, the `local` log driver with 3 files of 10 MB, and ports only on `127.0.0.1`, above 1024 |
-| Build context | In a copy of the repository, files that Git ignores (keys, certificates, `.env.local`, databases, `logs/`, `.grill/`, `.netrc`, SSH keys and others, also in upper case and with a suffix such as `.bak`) and files that Git versions (`x.md`, `x.yaml`) are planted in `cmd/`, `internal/`, `internal/config/`, `web/`, `web/src/`, `docs/`, `docs/sub/`, `deploy/`, `deploy/dev/` and `deploy/examples/`. The whole build context is exported to a folder (`docker buildx build --output type=local` of a Dockerfile that only copies it, no image) and the `source` stage of the `Dockerfile` is listed: no file that Git ignores may reach either, and outside `cmd/`, `internal/` and `web/` both must hold exactly `go.mod`, `go.sum`, `deploy/dev/config.yaml`, `deploy/examples/config.yaml` and `docs/logging.md` |
-| Image | `Config.User` is `10001:10001` and `Config.Healthcheck` runs `udns-server healthcheck`; `docker export` shows no shell, no program other than the binary, the binary `0555` and owned by root, and `/data` owned by the service user; `udns-server config check` with `--env-file .env` accepts the environment |
-| Running group | The three servers become `healthy` within 30 seconds of their start; `docker inspect` shows the limits of specs/003 and the options in `HostConfig`, the health check of specs/003 in `Config.Healthcheck` and ports only on `127.0.0.1`, above 1024 |
+| Static | Every base image of the `Dockerfile` is pinned by digest; the stage `test` is exactly `FROM source AS test`, `USER 10001:10001` and the `RUN` of `go vet ./... && go test -count=1 ./...` written in the test (no `-run`, `-short`, `-skip`, `-list`, package list, `\|\| true`, `;` or `echo`), the stage `source` copies `cmd/`, `internal/` and `web/`, and no instruction sets `GOFLAGS` or `GOENV` or runs `go env -w`; every `COPY` of the last stage to the binary or its folder comes from a stage built on top of the stage `test` with no `COPY` or `ADD` after it, and the binary is the last thing written there; the last stage has one `HEALTHCHECK`, `CMD ["/usr/local/bin/udns-server", "healthcheck"]`, with `--interval=10s --timeout=5s --start-period=10s --start-interval=1s --retries=3`; each line of the speed block of `.dockerignore` (the paragraph after the allowlist: `**/node_modules`, `**/.cache`, `**/.git`) has its folder line (`**/node_modules/**`) after the last exception with a wildcard, and the allowlist paragraph holds only `*` and exceptions; no secret has a value in `.env`; the `DEV_*` limits of `.env` are the values of specs/003; every secret variable of the Compose files is `${VAR:?message}`, and without each of the three secrets `docker compose config` fails and names it; `docker compose config` gives every service the limits of specs/003 (1 CPU, 256 MB equal to the memory with swap, 256 processes, 4096 and 8192 open files), no health check other than the one of specs/003 and no other timing, a read-only root, user `10001:10001`, `cap_drop: [ALL]`, `no-new-privileges`, `ipc: none`, tmpfs `/run` and `/tmp` with `noexec,nosuid,nodev`, the `local` log driver with 3 files of 10 MB, and ports only on `127.0.0.1`, above 1024 |
+| Build context | In a copy of the repository, files that Git ignores (keys, certificates, `.env.local`, databases, `logs/`, `.grill/`, `.netrc`, SSH keys and others, also in upper case and with a suffix such as `.bak`) and files that Git versions (`x.md`, `x.yaml`) are planted in `cmd/`, `internal/`, `internal/config/`, `web/`, `web/src/`, `docs/`, `docs/sub/`, `deploy/`, `deploy/dev/` and `deploy/examples/`; files that an exception of `.dockerignore` would let back in (`id_rsa.pub`, `bait.go`, `x.key.go`, also deeper) are planted in `node_modules/`, `.cache/` and `.git/` of `cmd/`, `internal/`, `web/` and `web/src/`, and in `web/dist/` and `web/coverage/`. The whole build context is exported to a folder (`docker buildx build --output type=local` of a Dockerfile that only copies it, no image) and the `source` stage of the `Dockerfile` is listed: no file that Git ignores, and none of those folders, may reach either, and outside `cmd/`, `internal/` and `web/` both must hold exactly `go.mod`, `go.sum`, `deploy/dev/config.yaml`, `deploy/examples/config.yaml` and `docs/logging.md` |
+| Image | `Config.User` is `10001:10001` and `Config.Healthcheck` runs `udns-server healthcheck` with the timing above; `docker export` shows no shell, no program other than the binary, the binary `0555` and owned by root, and `/data` owned by the service user; `udns-server config check` with `--env-file .env` accepts the environment |
+| Running group | The three servers become `healthy` within 30 seconds of their start; `docker inspect` shows the limits of specs/003 and the options in `HostConfig`, the health check of specs/003 with the timing above in `Config.Healthcheck` and ports only on `127.0.0.1`, above 1024 |
 | Process | From a helper container in the PID namespace of each server, `/proc/1/status` has Uid and Gid 10001, no capabilities (`CapEff`, `CapPrm`, `CapBnd`) and `NoNewPrivs` 1, the root is mounted `ro`, and `/proc/1/limits` has a hard limit of 8192 open files and a soft limit of 4096, or of 8191: the Go runtime raises the soft limit of a Go program to the hard limit minus one when it starts, so the hard limit is the one in force |
 | Probe | `test/containers/probe`, a static Go program of the tests, runs as the service `udns2`, with its options and in the network of the group (`docker compose run --no-deps --entrypoint /probe udns2 scan udns1 udns3`). It walks the file system and tries to create a file in every folder and to open every file for writing: only `/data`, `/run` and `/tmp` may accept, not `/dev/shm`, `/dev/mqueue` or `/data/config.yaml`; a POSIX message queue cannot be created, nor System V shared memory, message queues or semaphores; a copy of the probe cannot run from `/run` or `/tmp`; `/etc` and the binary are owned by root and not writable; the CA certificates are read and are exactly what `x509.SystemCertPool` loads; `/etc/resolv.conf` and `/etc/hosts` are read; the other servers resolve; the cgroup limits seen by the process (`cpu.max`, `memory.max`, `memory.swap.max`, `pids.max`) and the open files of `/proc/self/limits` (as for the server) are the values of specs/003 |
 | Exit criterion of F0 | Each server writes the line `started`, with the configuration file it read, to the standard output and to `/data/logs/service.log`; `docker compose stop` ends each one less than 10 seconds after SIGTERM, with exit code 0 and no SIGKILL. The times are printed |
 
 The values of specs/003 (the limits, the log driver and the health check) are written in the test, not read from
-`.env` or the Compose files, which are what it checks: raising a limit in `.env` fails the step.
+`.env` or the Compose files, which are what it checks: raising a limit in `.env` fails the step. So are the stage
+`test`, the timing of the health check, the names of the speed block of `.dockerignore` and the files that may reach
+the build context outside `cmd/`, `internal/` and `web/` (`contextOutside`): a deliberate change to one of them
+changes the test in the same commit, and the failure says which variable of `test/containers/checks_test.go` to
+change. `make check` already runs these static checks on the `Dockerfile` and the `.dockerignore` of the repository
+(`TestRepositoryFiles`).
 
 The step uses its own names, so it never touches a development group that is running, nor another run of the step:
 the Compose project `udnscheck<random>`, the image `udns-server-check:<project>`, ports on `127.0.0.1` chosen by
@@ -221,7 +232,9 @@ detector). The container:
 - keeps the Go build cache in the Docker volume `udns-server-check-gocache-<uid>`, so later runs are fast;
 - runs as an unprivileged user (your uid and gid), so tests of file permissions behave as in production;
 - mounts a tmpfs of 1 MiB on `/udns-full` and names it in `UDNS_TEST_FULL_DIR`, for the tests that fill a file system
-  (`TestFileDiskFull` of `internal/log`); on this machine the variable is not set and the test skips, which
+  (`TestFileDiskFull` of `internal/log`); only the test binary of `internal/log` gets it (`scripts/test-exec.sh` tells
+  the package by the folder that `go test` runs it in, not by the name of the binary, which is also `log.test` for
+  any other package named `log`); on this machine the variable is not set and the test skips, which
   `scripts/test-skips.txt` allows.
 
 The image is downloaded on first use. If Docker is not running, the step fails with
@@ -294,7 +307,10 @@ platforms (a multi-platform load needs the containerd image store of Docker; oth
 Both refuse a version outside `0.x.y`, a working tree with uncommitted changes or untracked files, and a `HEAD` that
 is not in `origin/main` (as last fetched: run `git fetch origin` first): a version is built only from a commit already
 sent to `main`, which the pre-push hook checked. For a local rehearsal, `RELEASE_REHEARSAL=1` builds any commit and
-the output says `REHEARSAL` (any other value is refused); such artifacts are never published. When `HEAD` has no tag
+the output says `REHEARSAL` (any other value is refused); such artifacts are never published and cannot be taken for a
+version: they carry the version `0.0.1-rehearsal`, in the binary (`udns-server version`) and in their names
+(`udns-server_0.0.1-rehearsal_linux_amd64`, the image `...:0.0.1-rehearsal`), and `make dist` writes them to
+`dist/rehearsal/`, leaving the artifacts of a version in `dist/` as they were. When `HEAD` has no tag
 `v<version>`, both warn and go on. They build from a clean copy of `HEAD`, so ignored files of the working tree never
 take part. The web interface is built in that copy, from `web/package-lock.json`, only when the binary imports the
 package `web` (`go list -deps ./cmd/udns-server`); today it does not, and the output says so. Two runs on the same

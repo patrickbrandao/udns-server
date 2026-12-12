@@ -48,6 +48,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   and the `pre-push` hook run with only a listed set of environment variables (no `GOFLAGS`, `NODE_OPTIONS`,
   `npm_config_*` or `GIT_*`), and the hook takes the tools from `.tools/` of the working tree; `-O` of GNU make 4 is
   accepted.
+- Local verification: `make check` fails a package whose tests never run (a `TestMain` without `m.Run`) and any tool
+  folder or output file left in the source folders (only `.DS_Store` passes); the test stage of the image, the
+  timing of the health check and the speed block of `.dockerignore` are checked against values written in the
+  tests; a release rehearsal (`RELEASE_REHEARSAL=1`) is marked `<version>-rehearsal` and written to
+  `dist/rehearsal/`.
 
 ### Fixed
 
