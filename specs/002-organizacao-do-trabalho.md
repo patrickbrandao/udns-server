@@ -91,9 +91,9 @@ Cada fase concluída gera uma tag e uma release, conforme D-0050.
 
 | Etapa | Ferramentas |
 |---|---|
-| Formatação e lint em Go | gofmt, `go mod tidy -diff`, golangci-lint para a máquina e para Linux amd64 e arm64 |
+| Formatação e lint em Go | gofmt, `go mod tidy -diff`, arquivos Go que nenhum alvo verificado compila, golangci-lint para a máquina e para Linux amd64 e arm64 |
 | Formatação, lint e tipos na interface | Prettier, ESLint, tsc |
-| Testes | testes de unidade e integração, com detector de corrida e cobertura mínima, na máquina e em Linux (contêiner Docker); limite de tamanho do primeiro acesso à interface |
+| Testes | testes de unidade e integração, com detector de corrida e cobertura mínima, na máquina e em Linux (contêiner Docker); estágio de testes da imagem Docker; limite de tamanho do primeiro acesso à interface |
 | Segurança | govulncheck, npm audit, busca de segredos (gitleaks) |
 | Compilação | todos os pacotes e testes para Linux amd64 e arm64; binários Linux amd64 e arm64 |
 

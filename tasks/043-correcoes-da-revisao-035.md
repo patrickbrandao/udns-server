@@ -7,7 +7,7 @@ papel: api
 fase: F0
 spec: specs/016-configuracao-e-cli.md
 depende-de: []
-arquivos: [cmd/udns-server/, internal/config/, docs/cli.md, docs/configuration.md, CHANGELOG.md]
+arquivos: [cmd/udns-server/, internal/config/, internal/metrics/process_other.go, scripts/check-go-files.sh, docs/cli.md, docs/configuration.md, CHANGELOG.md]
 ---
 
 # Correções da revisão da tarefa 035
@@ -66,6 +66,14 @@ vazamento; `make check` passou. Material do revisor (fora do repositório; leia 
 10. Mutações de `cmd/` que sobrevivem por fiação de teste (`BaseContext` sem `WithoutCancel`, `stderrWait` fixo em
     `flushLogs`, `release` sem `endStart`, SIGTERM também no canal de releitura): cada uma ganha teste ou é
     justificada como equivalente no relatório.
+
+Acréscimo (entrega da tarefa 031, commit `fe22838`; enviado por mensagem ao agente em 2026-12-12):
+
+11. `internal/metrics/process_other.go` (`//go:build !unix`) é o único arquivo Go que nenhum alvo verificado
+    compila e a única exceção da etapa `orphans`. Remover o arquivo e, no mesmo commit, a linha da exceção em
+    `scripts/check-go-files.sh` (só ela). Se a remoção não for trivial, ficam os dois e o agente relata.
+12. `TestProcessBrokenPipe/stdout` reprovou uma vez dentro do estágio `test` da imagem com a máquina carregada
+    ("the records lost on the broken pipe are not counted…"). Achar a causa e tornar o teste determinístico.
 
 ## Critérios de aceite
 

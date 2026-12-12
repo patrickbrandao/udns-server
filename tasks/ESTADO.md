@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 031 entregue (fe22838): o `make check` recusa opções e variáveis do make que pulam etapas ou escondem falhas, o gancho exige a linha de sucesso, o gitleaks ignora o comentário de liberação, etapas novas `orphans` (arquivo Go que nenhum alvo compila) e `image-test` (estágio `test` da imagem), selftest com seleção de casos (40). O selftest completo não passou numa execução só (um caso quebrado pela 037 foi corrigido no meio); `make check-full` não rodado inteiro.
 - 2026-12-12: tarefa 041 entregue (49529d9): mais nomes de cópia e de log rotacionado nos dois arquivos de exclusão, ignore global do usuário deixa de ser desfeito, pasta com nome de segredo fica fora do build também.
 - 2026-12-12: tarefa 040 entregue (c8daf67): `docs/logging.md` entra no contexto do build e no estágio `source`; a imagem volta a construir (segundo o implementador: build sem cache e `make containers` passaram; revisão em curso).
 - 2026-12-12: tarefa 038 entregue (cb2b109): sobras de sondagem só apagadas quando vazias, link rotacionado contado pelo próprio tamanho e vencido, teste com os literais de D-0053, hard link fixado por teste, arquivos `nofollow_*` removidos (fora de unix o pacote não compila).
@@ -52,16 +53,17 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 031 | revisor | despachada em 2026-12-12 |
+| 039 | revisor | despachada em 2026-12-12 |
 | 042 | dados | despachada em 2026-12-12 |
 | 043 | api | despachada em 2026-12-12 |
 | 044 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
+- 031 (commit fe22838): revisão despachada em 2026-12-12.
 
 
-A revisar quando chegarem: 031, 042, 043, 044.
+A revisar quando chegarem: 039, 042, 043, 044.
 
 
 Revisão da 041: aprovada com achados, todos baixos → tarefa 044 (api). Nenhum nome de segredo das specs e das tarefas chega ao Git ou ao build (16.284 iscas, 0 escapes; "Git ignora, build inclui" = 0); nenhum arquivo ou pasta legítimo provável ignorado (166 caminhos; `internal/backup/`, `internal/auth/token/`, `web/src/pages/logs/` passam); `make containers` 14/14 e `make check` passaram. Achados: rotação com data (`*.log-*`) e algumas cópias ainda escapam; diferença não declarada (`.vscode` e `.claude` fora da raiz); exemplo errado em `docs/docker.md`; linhas longas. NOTA PARA A F4: quando specs/015 definir o nome do arquivo de backup cifrado, conferir que os dois arquivos de exclusão o cobrem.
@@ -153,7 +155,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(031, 042, 043, 044 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(039, 042, 043, 044 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

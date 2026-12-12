@@ -1,8 +1,8 @@
 ---
 id: "039"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: sub-agente revisor (sessão autônoma)
+reservada-em: 2026-12-12
 papel: revisor
 fase: F0
 spec: specs/003-infraestrutura-e-operacao.md
@@ -49,8 +49,10 @@ fica provado pelo `make containers`.
    cobertura), dizendo o caminho, o padrão que o ignora (`git check-ignore -v`) e como abrir a exceção por caminho
    (seção de `docs/docker.md`). Um caso no autoteste: `web/src/pages/logs/fixtures.json` plantado reprova; com a
    exceção por caminho, passa. A etapa não lê o conteúdo dos arquivos nem os imprime.
-10. A imagem quebrou duas vezes sem o `make check` acusar (tarefas 036 e 040). Se a tarefa 031 não tiver entregue a
-   construção do estágio `test` dentro do `make check`, ela entra aqui.
+10. A tarefa 031 entregou a etapa `image-test` (o `make check` constrói o estágio `test` da imagem). Carregar o
+   contexto do build leva cerca de 20 s; medir a causa (uma hipótese: as exceções `!web/**/...` fazem o BuildKit
+   varrer `web/node_modules` inteiro) e relatar com números. A correção no `.dockerignore` é do papel `api` e vira
+   tarefa própria; aqui, só a medição.
 11. (Revisão da tarefa 040, baixa.) Nenhuma conferência garante que de `docs/` só entra `logging.md` no contexto do
    build, nem que de `deploy/` só entram os dois `config.yaml`: `baitDirs` (`test/containers/checks_test.go:377`)
    não planta iscas em `docs/` nem em `deploy/`, e trocar `!docs/logging.md` por `!docs` passaria no
