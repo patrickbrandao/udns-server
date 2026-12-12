@@ -8,6 +8,8 @@ A commented example with every key is in [deploy/examples/config.yaml](../deploy
 ## Where it is read from
 
 The configuration is a YAML file plus `UDNS_*` environment variables. A variable takes precedence over the file.
+A variable set to an empty value counts as not set: it neither overrides the file nor clears a value. To turn a
+service off with an empty address, or to empty a list, use the file.
 
 The file is the first one found among:
 
@@ -17,6 +19,9 @@ The file is the first one found among:
 
 The default file is optional: a server can be configured only with variables. A file named by `--config` or
 `UDNS_CONFIG` must exist.
+
+Sections are nested mappings: write `dns:` and, below it, `listen: ":53"`. A dotted name such as `dns.listen` is an
+unknown key.
 
 ## Values
 
@@ -28,14 +33,17 @@ The default file is optional: a server can be configured only with variables. A 
 | Address | `host:port`; the host may be omitted to listen on every address | `:53`, `127.0.0.1:2055`, `[::1]:53` |
 | Network | an IP address or a CIDR network | `192.0.2.0/24`, `2001:db8::1` |
 | List | a YAML list in the file; a comma-separated value in a variable | `[stdout, file]`; `stdout,file` |
+| URL | an absolute `https://` or `http://` URL, without user name or password | `https://acme.example.net/dir` |
 
-An empty address turns that service off. HTTPS starts only with a certificate file or ACME.
+An empty address in the file turns that service off. HTTPS starts only with a certificate file or ACME.
 
 ## Secrets
 
 The group secret, the first administrator password, the backup key and the S3 credentials are secrets. Each one
 accepts a second form that points to a file holding only the secret: the `_file` key in YAML, or the `_FILE`
-variable. The final line break of the file is ignored.
+variable. The file holds the secret on a single line; its final line break is ignored. A file with more lines, or
+with a NUL character, is refused, and so is a path that is not a regular file, such as a folder, a named pipe or a
+device. Symbolic links are followed.
 
 ```yaml
 sync:
@@ -48,8 +56,8 @@ UDNS_SYNC_GROUP_SECRET_FILE=/run/secrets/group_secret
 
 - Setting both forms of a secret in the file, or both in the environment, is an error.
 - A relative `_file` path in the YAML file is resolved against the folder of that file.
-- A secret file, or a configuration file holding a secret, that other users can access gets a warning. Use
-  `chmod 600`.
+- A secret file, or a configuration file holding a secret, that the group or other users can access gets a warning.
+  Use `chmod 600`.
 - Secrets are never shown: the configuration output replaces them with `[redacted]`.
 
 ## Validation
@@ -67,6 +75,9 @@ Refused:
 
 - an unknown key in the file, or an unknown `UDNS_*` variable;
 - a key defined twice, YAML anchors and aliases, and more than one YAML document;
+- an explicit YAML tag that does not match the key, such as `!!binary`, or `!!int` on a name; `!!str` and `!!null`
+  are accepted everywhere, `!!int` on numbers and `!!bool` on booleans;
+- a configuration file that is not a regular file;
 - an invalid value, even in the file when a variable overrides it;
 - combinations that make no sense, listed below.
 
@@ -81,6 +92,9 @@ Refused:
 | `syslog-remote` destination | requires `log.syslog.address` |
 | `backup.s3.*` | any S3 key requires `endpoint`, `bucket`, `access_key` and `secret_key` |
 | addresses | two services cannot use the same TCP port on overlapping addresses |
+
+Messages never repeat a secret, nor the user name and password of a URL, even one that does not parse. A long value
+is cut in the message. After 50 problems, the rest are only counted, in a last line.
 
 Warnings do not stop the server: a missing `backup.key` (no automatic backups), a new group without
 `sync.group_secret`, first administrator credentials on a server without `sync.new_group`, an unused

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"net/url"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -49,10 +48,13 @@ func (d defaults) pick(host, container string) string {
 // field describes one configuration key: its variable, its default and how it is
 // read and shown. A list field uses setList; every other field uses set.
 type field struct {
-	key     string
-	env     string
-	secret  bool
-	list    bool
+	key    string
+	env    string
+	secret bool
+	list   bool
+	// tag is the YAML tag, besides !!str and !!null, that the value may carry
+	// explicitly; "" for none.
+	tag     string
 	def     func(defaults) string
 	set     func(c *Config, v string) error
 	setList func(c *Config, items []string) error
@@ -86,7 +88,7 @@ func listenField(key, env string, def func(defaults) string, p func(*Config) *st
 
 func boolField(key, env string, p func(*Config) *bool) field {
 	return field{
-		key: key, env: env, def: constant("false"),
+		key: key, env: env, tag: "!!bool", def: constant("false"),
 		set: func(c *Config, v string) error {
 			b, err := parseBool(v)
 			*p(c) = b
@@ -98,7 +100,7 @@ func boolField(key, env string, p func(*Config) *bool) field {
 
 func intField(key, env, def string, lo, hi int, p func(*Config) *int) field {
 	return field{
-		key: key, env: env, def: constant(def),
+		key: key, env: env, tag: "!!int", def: constant(def),
 		set: func(c *Config, v string) error {
 			n, err := parseInt(v, lo, hi)
 			*p(c) = n
@@ -168,14 +170,16 @@ func remoteListField(key, env string, p func(*Config) *[]string) field {
 		key: key, env: env, list: true, def: constant(""),
 		setList: func(c *Config, items []string) error {
 			out := make([]string, 0, len(items))
+			seen := make(map[string]bool, len(items))
 			for _, s := range items {
 				addr, err := parseRemote(s)
 				if err != nil {
 					return err
 				}
-				if slices.Contains(out, addr) {
-					return fmt.Errorf("%q is listed twice", addr)
+				if seen[addr] {
+					return fmt.Errorf("%s is listed twice", quote(addr))
 				}
+				seen[addr] = true
 				out = append(out, addr)
 			}
 			*p(c) = out
@@ -195,10 +199,10 @@ func destinationsField(key, env, def string, p func(*Config) *[]LogDestination) 
 				switch d {
 				case DestFile, DestSyslog, DestSyslogRemote, DestStdout:
 				default:
-					return fmt.Errorf("unknown log destination %q; use file, syslog, syslog-remote or stdout", s)
+					return fmt.Errorf("unknown log destination %s; use file, syslog, syslog-remote or stdout", quote(s))
 				}
 				if slices.Contains(out, d) {
-					return fmt.Errorf("log destination %q is listed twice", s)
+					return fmt.Errorf("log destination %s is listed twice", quote(s))
 				}
 				out = append(out, d)
 			}
@@ -218,7 +222,7 @@ func destinationsField(key, env, def string, p func(*Config) *[]LogDestination) 
 // checkServerName validates server.name.
 func checkServerName(s string) (string, error) {
 	if !validHostname(s) {
-		return "", fmt.Errorf("invalid server name %q; use a host name made of letters, digits, hyphens and dots, such as ns1.example.net", s)
+		return "", fmt.Errorf("invalid server name %s; use a host name made of letters, digits, hyphens and dots, such as ns1.example.net", quote(s))
 	}
 	return strings.TrimSuffix(s, "."), nil
 }
@@ -243,11 +247,11 @@ func checkPassword(s string) error {
 
 func checkUsername(s string) (string, error) {
 	if len([]rune(s)) > 64 {
-		return "", fmt.Errorf("invalid user name %q: it has more than 64 characters", s)
+		return "", fmt.Errorf("invalid user name %s: it has more than 64 characters", quote(s))
 	}
 	for _, r := range s {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return "", fmt.Errorf("invalid user name %q: it contains spaces or control characters", s)
+			return "", fmt.Errorf("invalid user name %s: it contains spaces or control characters", quote(s))
 		}
 	}
 	return s, nil
@@ -258,11 +262,14 @@ func checkBackupKey(s string) error {
 	return err
 }
 
+// checkS3Endpoint accepts the URL of the S3 service. Credentials go in their own
+// keys, which are secrets.
 func checkS3Endpoint(s string) (string, error) {
-	if u, err := url.Parse(s); err == nil && u.User != nil {
+	v, err := parseURL(s)
+	if errors.Is(err, errURLCredentials) {
 		return "", errors.New("the endpoint must not contain credentials; use backup.s3.access_key and backup.s3.secret_key")
 	}
-	return parseURL(s)
+	return v, err
 }
 
 // checkS3Prefix accepts a path of the bucket, without empty, "." or ".." parts.
@@ -273,7 +280,7 @@ func checkS3Prefix(s string) (string, error) {
 	}
 	for part := range strings.SplitSeq(s, "/") {
 		if part == "" || part == "." || part == ".." || strings.IndexFunc(part, unicode.IsControl) >= 0 {
-			return "", fmt.Errorf("invalid prefix %q; use a path such as backups/udns, without empty, \".\" or \"..\" parts", s)
+			return "", fmt.Errorf("invalid prefix %s; use a path such as backups/udns, without empty, \".\" or \"..\" parts", quote(s))
 		}
 	}
 	return s, nil
@@ -292,7 +299,7 @@ func checkS3Credential(s string) error {
 
 func checkPath(s string) (string, error) {
 	if strings.ContainsRune(s, 0) {
-		return "", fmt.Errorf("invalid path %q", s)
+		return "", fmt.Errorf("invalid path %s: it contains a NUL character", quote(s))
 	}
 	return filepath.Clean(s), nil
 }
@@ -355,7 +362,7 @@ var fields = []field{
 				c.Log.Level = l
 				return nil
 			}
-			return fmt.Errorf("unknown log level %q; use debug, info, warn or error", v)
+			return fmt.Errorf("unknown log level %s; use debug, info, warn or error", quote(v))
 		},
 		show: func(c *Config) string { return string(c.Log.Level) },
 	},
@@ -432,7 +439,7 @@ var fields = []field{
 // checkBucket accepts the S3 bucket name rules: 3 to 63 lowercase letters, digits,
 // dots and hyphens, starting and ending with a letter or digit.
 func checkBucket(s string) (string, error) {
-	bad := fmt.Errorf("invalid bucket name %q; use 3 to 63 lowercase letters, digits, dots and hyphens", s)
+	bad := fmt.Errorf("invalid bucket name %s; use 3 to 63 lowercase letters, digits, dots and hyphens", quote(s))
 	if len(s) < 3 || len(s) > 63 {
 		return "", bad
 	}
@@ -449,7 +456,7 @@ func checkBucket(s string) (string, error) {
 func checkRegion(s string) (string, error) {
 	for _, r := range s {
 		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
-			return "", fmt.Errorf("invalid region %q; use lowercase letters, digits and hyphens, such as us-east-1", s)
+			return "", fmt.Errorf("invalid region %s; use lowercase letters, digits and hyphens, such as us-east-1", quote(s))
 		}
 	}
 	return s, nil

@@ -192,8 +192,8 @@ func (l *loader) validateListeners() {
 	if c.Metrics.Listen != "" {
 		host, _, err := splitHostPort(c.Metrics.Listen)
 		if a, perr := netip.ParseAddr(host); err == nil && host != "localhost" && (perr != nil || !a.IsLoopback()) {
-			l.warn("metrics.listen %q is reachable from other machines; the metrics and health endpoint has no authentication",
-				c.Metrics.Listen)
+			l.warn("metrics.listen %s is reachable from other machines; the metrics and health endpoint has no authentication",
+				quote(c.Metrics.Listen))
 		}
 	}
 }

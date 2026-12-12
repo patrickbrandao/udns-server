@@ -42,21 +42,21 @@ func parseDuration(s string) (time.Duration, error) {
 			j++
 		}
 		if i == 0 || j == i {
-			return 0, fmt.Errorf("invalid duration %q; use a number and a unit (s, m, h or d), such as 30m, 24h or 90d", s)
+			return 0, fmt.Errorf("invalid duration %s; use a number and a unit (s, m, h or d), such as 30m, 24h or 90d", quote(s))
 		}
 		unit, ok := durationUnits[rest[i:j]]
 		if !ok {
-			return 0, fmt.Errorf("invalid duration %q: unknown unit %q; use s, m, h or d", s, rest[i:j])
+			return 0, fmt.Errorf("invalid duration %s: unknown unit %s; use s, m, h or d", quote(s), quote(rest[i:j]))
 		}
 		n, err := strconv.ParseInt(rest[:i], 10, 64)
 		if err != nil || n > int64(math.MaxInt64/unit) || total > math.MaxInt64-time.Duration(n)*unit {
-			return 0, fmt.Errorf("invalid duration %q: too long", s)
+			return 0, fmt.Errorf("invalid duration %s: too long", quote(s))
 		}
 		total += time.Duration(n) * unit
 		rest = rest[j:]
 	}
 	if total <= 0 {
-		return 0, fmt.Errorf("invalid duration %q: must be greater than zero", s)
+		return 0, fmt.Errorf("invalid duration %s: must be greater than zero", quote(s))
 	}
 	return total, nil
 }
@@ -104,11 +104,11 @@ func parseSize(s string) (int64, error) {
 			break
 		}
 		if n > math.MaxInt64/u.size {
-			return 0, fmt.Errorf("invalid size %q: too large", s)
+			return 0, fmt.Errorf("invalid size %s: too large", quote(s))
 		}
 		return n * u.size, nil
 	}
-	return 0, fmt.Errorf("invalid size %q; use a positive number and a unit (B, KB, MB, GB or TB), such as 100MB or 1GB", s)
+	return 0, fmt.Errorf("invalid size %s; use a positive number and a unit (B, KB, MB, GB or TB), such as 100MB or 1GB", quote(s))
 }
 
 // formatSize writes a size with the largest unit that divides it exactly.
@@ -129,14 +129,14 @@ func parseBool(s string) (bool, error) {
 	case "false":
 		return false, nil
 	}
-	return false, fmt.Errorf("invalid boolean %q; use true or false", s)
+	return false, fmt.Errorf("invalid boolean %s; use true or false", quote(s))
 }
 
 // parseInt reads an integer between lo and hi.
 func parseInt(s string, lo, hi int) (int, error) {
 	n, err := strconv.Atoi(s)
 	if err != nil {
-		return 0, fmt.Errorf("invalid number %q; use a whole number from %d to %d", s, lo, hi)
+		return 0, fmt.Errorf("invalid number %s; use a whole number from %d to %d", quote(s), lo, hi)
 	}
 	if n < lo || n > hi {
 		return 0, fmt.Errorf("%d is out of range; use a whole number from %d to %d", n, lo, hi)
@@ -171,18 +171,18 @@ func validHostname(s string) bool {
 func splitHostPort(s string) (host string, port int, err error) {
 	host, portText, err := net.SplitHostPort(s)
 	if err != nil {
-		return "", 0, fmt.Errorf("invalid address %q; use host:port, such as 192.0.2.1:53, [2001:db8::1]:53 or :53", s)
+		return "", 0, fmt.Errorf("invalid address %s; use host:port, such as 192.0.2.1:53, [2001:db8::1]:53 or :53", quoteURL(s))
 	}
 	port, err = strconv.Atoi(portText)
 	if err != nil || port < 1 || port > 65535 {
-		return "", 0, fmt.Errorf("invalid address %q: the port must be a number from 1 to 65535", s)
+		return "", 0, fmt.Errorf("invalid address %s: the port must be a number from 1 to 65535", quoteURL(s))
 	}
 	if host != "" {
 		if _, err := netip.ParseAddr(host); err != nil && !validHostname(host) {
-			return "", 0, fmt.Errorf("invalid address %q: %q is neither an IP address nor a host name", s, host)
+			return "", 0, fmt.Errorf("invalid address %s: %s is neither an IP address nor a host name", quoteURL(s), quoteURL(host))
 		}
 		if strings.Contains(host, "%") {
-			return "", 0, fmt.Errorf("invalid address %q: IPv6 zones are not supported", s)
+			return "", 0, fmt.Errorf("invalid address %s: IPv6 zones are not supported", quoteURL(s))
 		}
 	}
 	return host, port, nil
@@ -207,7 +207,7 @@ func parseRemote(s string) (string, error) {
 		return "", err
 	}
 	if host == "" {
-		return "", fmt.Errorf("invalid address %q: the host is missing", s)
+		return "", fmt.Errorf("invalid address %s: the host is missing", quoteURL(s))
 	}
 	return s, nil
 }
@@ -218,20 +218,20 @@ func parsePrefix(s string) (netip.Prefix, error) {
 	if strings.Contains(s, "/") {
 		p, err := netip.ParsePrefix(s)
 		if err != nil {
-			return netip.Prefix{}, fmt.Errorf("invalid network %q; use an IP address or a CIDR network, such as 192.0.2.0/24", s)
+			return netip.Prefix{}, fmt.Errorf("invalid network %s; use an IP address or a CIDR network, such as 192.0.2.0/24", quote(s))
 		}
 		return p.Masked(), nil
 	}
 	a, err := netip.ParseAddr(s)
 	if err != nil || a.Zone() != "" {
-		return netip.Prefix{}, fmt.Errorf("invalid network %q; use an IP address or a CIDR network, such as 192.0.2.0/24", s)
+		return netip.Prefix{}, fmt.Errorf("invalid network %s; use an IP address or a CIDR network, such as 192.0.2.0/24", quote(s))
 	}
 	return netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen()), nil
 }
 
 // parseClock reads a time of day as HH:MM.
 func parseClock(s string) (ClockTime, error) {
-	bad := fmt.Errorf("invalid time %q; use HH:MM in UTC, such as 03:00", s)
+	bad := fmt.Errorf("invalid time %s; use HH:MM in UTC, such as 03:00", quote(s))
 	h, m, ok := strings.Cut(s, ":")
 	if !ok || len(h) != 2 || len(m) != 2 {
 		return ClockTime{}, bad
@@ -244,11 +244,19 @@ func parseClock(s string) (ClockTime, error) {
 	return ClockTime{Hour: hour, Minute: minute}, nil
 }
 
-// parseURL reads an absolute http or https URL.
+// errURLCredentials refuses a URL with a user name or password, which would then be
+// shown with the configuration.
+var errURLCredentials = errors.New("the URL must not contain a user name or password")
+
+// parseURL reads an absolute http or https URL, without credentials. Messages never
+// repeat the credentials, even of a URL that does not parse.
 func parseURL(s string) (string, error) {
 	u, err := url.Parse(s)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return "", fmt.Errorf("invalid URL %q; use an absolute https:// or http:// URL", s)
+		return "", fmt.Errorf("invalid URL %s; use an absolute https:// or http:// URL", quoteURL(s))
+	}
+	if u.User != nil {
+		return "", errURLCredentials
 	}
 	return s, nil
 }
@@ -257,7 +265,7 @@ func parseURL(s string) (string, error) {
 func parseEmail(s string) (string, error) {
 	local, domain, ok := strings.Cut(s, "@")
 	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") || strings.ContainsAny(s, " \t\r\n<>") {
-		return "", fmt.Errorf("invalid e-mail address %q", s)
+		return "", fmt.Errorf("invalid e-mail address %s", quote(s))
 	}
 	return s, nil
 }
@@ -266,10 +274,11 @@ func parseEmail(s string) (string, error) {
 func parseSyslogAddress(s string) (network, addr string, err error) {
 	network, addr, ok := strings.Cut(s, "://")
 	if !ok || (network != "udp" && network != "tcp" && network != "tls") {
-		return "", "", fmt.Errorf("invalid syslog address %q; use udp://, tcp:// or tls:// and host:port, such as tls://logs.example.net:6514", s)
+		return "", "", fmt.Errorf("invalid syslog address %s; use udp://, tcp:// or tls:// and host:port, such as tls://logs.example.net:6514",
+			quoteURL(s))
 	}
 	if _, err := parseRemote(addr); err != nil {
-		return "", "", fmt.Errorf("invalid syslog address %q: %w", s, err)
+		return "", "", fmt.Errorf("invalid syslog address %s: %w", quoteURL(s), err)
 	}
 	return network, addr, nil
 }

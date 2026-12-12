@@ -2,8 +2,9 @@
 #
 # Read from --config, then UDNS_CONFIG, then /etc/udns/server/config.yaml
 # (/data/config.yaml in the Docker image). Every key also has a UDNS_*
-# environment variable, which takes precedence over this file. The file is
-# optional when the variables are enough.
+# environment variable, which takes precedence over this file; an empty
+# variable counts as not set. The file is optional when the variables are
+# enough. Turning a service off, with "", or emptying a list is done here.
 #
 # The values below are the defaults on a host installation; remove what you do
 # not change. Unknown keys are refused.
@@ -11,7 +12,7 @@
 # Durations: 30m, 24h, 90d. Sizes: 100MB, 1GB.
 #
 # Secrets: every secret also accepts the <key>_file form, the path of a file
-# that holds only the secret. Use one form, never both. Keep this file and the
+# that holds only the secret, on a single line. Use one form, never both. Keep this file and the
 # secret files readable only by the service user (chmod 600). Never commit real
 # secrets.
 #
@@ -60,7 +61,8 @@ https:
     enabled: false
     # Contact address sent to the issuer.
     email: ""
-    # ACME directory URL. Empty: the default public issuer.
+    # ACME directory URL, without user name or password. Empty: the default
+    # public issuer.
     directory: ""
     # Set to true after reading the terms of service of the issuer. ACME does
     # not run without it.
@@ -149,7 +151,8 @@ backup:
     # Copies kept in the backups/ folder of data_dir.
     keep: 7
   s3:
-    # S3 or compatible storage. Copies go to <prefix>/<server name>/.
+    # S3 or compatible storage. Copies go to <prefix>/<server name>/. The
+    # endpoint URL holds no credentials: they go in access_key and secret_key.
     endpoint: ""
     # endpoint: https://s3.us-east-1.amazonaws.com
     bucket: ""

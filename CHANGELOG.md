@@ -16,3 +16,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   Linux builds) and a `pre-push` hook that runs it.
 - JSON logs through in-memory queues that never block, to files with rotation by size and age, local syslog,
   remote syslog (RFC 5424 over UDP, TCP or TLS) and standard output.
+
+### Fixed
+
+- Configuration: errors never repeat URL credentials, named pipes and devices are refused without blocking, empty
+  variables count as not set, files readable by the group warn, and error output is limited in size.

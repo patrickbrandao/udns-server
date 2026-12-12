@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
@@ -75,18 +76,31 @@ type loader struct {
 	opts     Options
 	cfg      *Config
 	problems []Problem
-	file     map[string]value
-	env      map[string]value
+	// omitted counts the problems beyond maxProblems.
+	omitted int
+	file    map[string]value
+	env     map[string]value
 	// fileHasSecret is set when the configuration file holds a secret value itself.
 	fileHasSecret bool
 }
 
+// problem records why the configuration is refused. Past maxProblems it only
+// counts, and every text is cut, so that a wrong file cannot make the error output
+// grow without bound.
 func (l *loader) problem(where, key, format string, a ...any) {
-	l.problems = append(l.problems, Problem{Where: where, Key: key, Message: fmt.Sprintf(format, a...)})
+	if len(l.problems) >= maxProblems {
+		l.omitted++
+		return
+	}
+	l.problems = append(l.problems, Problem{
+		Where:   clip(where, maxField),
+		Key:     clip(key, maxField),
+		Message: clip(fmt.Sprintf(format, a...), maxField),
+	})
 }
 
 func (l *loader) warn(format string, a ...any) {
-	l.cfg.warnings = append(l.cfg.warnings, fmt.Sprintf(format, a...))
+	l.cfg.warnings = append(l.cfg.warnings, clip(fmt.Sprintf(format, a...), maxField))
 }
 
 // Load reads and validates the configuration. On failure it returns an *Error with
@@ -108,28 +122,27 @@ func Load(o Options) (*Config, error) {
 		l.validate()
 	}
 	if len(l.problems) > 0 {
-		return nil, &Error{Problems: l.problems}
+		return nil, &Error{Problems: l.problems, Omitted: l.omitted}
 	}
 	return l.cfg, nil
 }
 
 // readFile reads the YAML file into l.file.
 func (l *loader) readFile(path string, explicit bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) && !explicit {
-			return
-		}
+	f, info, err := openRegular(path)
+	var nr *notRegularError
+	switch {
+	case errors.As(err, &nr):
+		l.problem(path, "", "the configuration file is not a regular file: it is %s", nr.kind)
+		return
+	case errors.Is(err, fs.ErrNotExist) && !explicit:
+		return
+	case err != nil:
 		l.problem(path, "", "cannot read the configuration file: %v", cause(err))
 		return
 	}
 	defer func() { _ = f.Close() }()
 
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		l.problem(path, "", "the configuration file is not a regular file")
-		return
-	}
 	data, err := io.ReadAll(io.LimitReader(f, maxConfigSize+1))
 	if err != nil {
 		l.problem(path, "", "cannot read the configuration file: %v", err)
@@ -156,7 +169,7 @@ func (l *loader) readFile(path string, explicit bool) {
 	}
 	l.walk(path, doc.Content[0], "")
 
-	if l.fileHasSecret && info.Mode().Perm()&0o007 != 0 {
+	if l.fileHasSecret && info.Mode().Perm()&0o077 != 0 {
 		l.warn("%s holds secrets and other users can access it (mode %04o); restrict it with chmod 600",
 			path, info.Mode().Perm())
 	}
@@ -200,7 +213,7 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 	seen := map[string]*yaml.Node{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], n.Content[i+1]
-		if k.Kind != yaml.ScalarNode {
+		if k.Kind != yaml.ScalarNode || (k.Style&yaml.TaggedStyle != 0 && k.Tag != "!!str") {
 			l.problem(position(path, k), prefix, "keys must be plain names")
 			continue
 		}
@@ -214,11 +227,18 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 		}
 		seen[key] = k
 
+		// A dot inside a name, as in "dns.listen" at the top level, is not a key:
+		// sections are written as nested mappings.
 		f, isKey := keyIndex[key]
 		switch {
+		case strings.Contains(k.Value, "."):
+			l.problem(position(path, k), key, "unknown key; write sections as nested mappings, not dotted names")
 		case isKey:
 			l.fileValue(path, key, f, k, v)
 		case sectionIndex[key]:
+			if !l.checkTag(path, key, v, "!!map", "!!null") {
+				continue
+			}
 			if v.Kind == yaml.ScalarNode && v.Tag == "!!null" {
 				continue
 			}
@@ -247,15 +267,28 @@ func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node) {
 	val.where = where
 	switch {
 	case f.list && !isFileForm && v.Kind == yaml.SequenceNode:
+		if !l.checkTag(path, key, v, "!!seq") {
+			return
+		}
 		val.items = []string{}
 		for _, item := range v.Content {
 			if item.Kind != yaml.ScalarNode || item.Anchor != "" {
 				l.problem(position(path, item), key, "list items must be single values")
 				return
 			}
+			if !l.checkTag(path, key, item, "!!str") {
+				return
+			}
 			val.items = append(val.items, item.Value)
 		}
 	case v.Kind == yaml.ScalarNode:
+		allowed := []string{"!!str", "!!null"}
+		if !isFileForm && f.tag != "" {
+			allowed = append(allowed, f.tag)
+		}
+		if !l.checkTag(path, key, v, allowed...) {
+			return
+		}
 		if v.Tag != "!!null" {
 			val.text = v.Value
 		}
@@ -302,7 +335,10 @@ func (l *loader) readEnv() {
 	for i := range fields {
 		f := &fields[i]
 		known[f.env] = true
+		// An empty variable counts as not set, as in docker compose files that
+		// pass on a variable of the host that may be missing.
 		v, hasValue := l.opts.LookupEnv(f.env)
+		hasValue = hasValue && v != ""
 		if !f.secret {
 			if hasValue {
 				val := value{text: v, where: f.env}
@@ -317,10 +353,11 @@ func (l *loader) readEnv() {
 		fileVar := f.env + envFileSuffix
 		known[fileVar] = true
 		p, hasFile := l.opts.LookupEnv(fileVar)
+		hasFile = hasFile && p != ""
 		switch {
-		case hasValue && v != "" && hasFile && p != "":
+		case hasValue && hasFile:
 			l.problem(f.env, f.key, "the secret is defined twice, as %s and as %s; use only one", f.env, fileVar)
-		case hasFile && p != "":
+		case hasFile:
 			l.env[f.key] = value{where: fileVar, secretFile: p}
 		case hasValue:
 			l.env[f.key] = value{text: v, where: f.env}
@@ -330,7 +367,7 @@ func (l *loader) readEnv() {
 	for _, kv := range l.opts.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(name, "UDNS_") && !known[name] {
-			l.problem(name, "", "unknown variable; see the list of variables in the configuration documentation")
+			l.problem(clip(name, maxEcho), "", "unknown variable; see the list of variables in the configuration documentation")
 		}
 	}
 }
@@ -394,34 +431,110 @@ func (l *loader) set(f *field, v value) error {
 	return f.set(l.cfg, v.text)
 }
 
-// readSecretFile reads a secret from a file, without the final line break. The error
-// names the file but never its content.
+// readSecretFile reads a secret from a file holding a single line; the final line
+// break is ignored. Errors name the file but never its content.
 func (l *loader) readSecretFile(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("cannot read the secret file %s: %v", path, cause(err))
+	shown := clip(path, maxPath)
+	f, info, err := openRegular(path)
+	var nr *notRegularError
+	switch {
+	case errors.As(err, &nr):
+		return "", fmt.Errorf("the secret file %s is not a regular file: it is %s", shown, nr.kind)
+	case err != nil:
+		return "", fmt.Errorf("cannot read the secret file %s: %w", shown, cause(err))
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return "", fmt.Errorf("the secret file %s is not a regular file", path)
-	}
 	data, err := io.ReadAll(io.LimitReader(f, maxSecretSize+1))
 	if err != nil {
-		return "", fmt.Errorf("cannot read the secret file %s: %v", path, err)
+		return "", fmt.Errorf("cannot read the secret file %s: %w", shown, err)
 	}
 	if len(data) > maxSecretSize {
-		return "", fmt.Errorf("the secret file %s is larger than %s", path, formatSize(maxSecretSize))
+		return "", fmt.Errorf("the secret file %s is larger than %s", shown, formatSize(maxSecretSize))
 	}
-	text := strings.TrimRight(string(data), "\r\n")
-	if text == "" {
-		return "", fmt.Errorf("the secret file %s is empty", path)
+	text := string(data)
+	if t, ok := strings.CutSuffix(text, "\n"); ok {
+		text = strings.TrimSuffix(t, "\r")
 	}
-	if info.Mode().Perm()&0o007 != 0 {
+	switch {
+	case text == "":
+		return "", fmt.Errorf("the secret file %s is empty", shown)
+	case strings.ContainsAny(text, "\r\n"):
+		return "", fmt.Errorf("the secret file %s has more than one line; it must hold only the secret", shown)
+	case strings.ContainsRune(text, 0):
+		return "", fmt.Errorf("the secret file %s contains a NUL character", shown)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
 		l.warn("the secret file %s can be accessed by other users (mode %04o); restrict it with chmod 600",
-			path, info.Mode().Perm())
+			shown, info.Mode().Perm())
 	}
 	return text, nil
+}
+
+// checkTag refuses an explicit YAML tag, such as !!binary or !!int, other than the
+// allowed ones; a value without an explicit tag is always accepted here.
+func (l *loader) checkTag(path, key string, n *yaml.Node, allowed ...string) bool {
+	if n.Style&yaml.TaggedStyle == 0 || slices.Contains(allowed, n.Tag) {
+		return true
+	}
+	l.problem(position(path, n), key, "the YAML tag %s does not match the type of the key; remove it", quote(n.Tag))
+	return false
+}
+
+// notRegularError says what a path that should be a regular file is instead.
+type notRegularError struct {
+	kind string
+}
+
+func (e *notRegularError) Error() string {
+	return "not a regular file: it is " + e.kind
+}
+
+// openFile opens a file named by the operator (--config, UDNS_CONFIG or a _file
+// form): reading those paths is the purpose of this package. Tests replace it to
+// simulate a file replaced while it is being opened.
+var openFile = os.Open
+
+// openRegular opens a regular file for reading. It checks the type before opening,
+// so that a named pipe or a device never blocks the open or the read, and again
+// after, so that a file replaced in between is refused too. Symbolic links are
+// followed, as with the secrets mounted by Docker and Kubernetes.
+func openRegular(path string) (*os.File, fs.FileInfo, error) {
+	before, err := os.Stat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, nil, &notRegularError{kind: fileKind(before.Mode())}
+	}
+	f, err := openFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	after, err := f.Stat()
+	if err == nil && (!after.Mode().IsRegular() || !os.SameFile(before, after)) {
+		err = &notRegularError{kind: "a file replaced while it was being opened"}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, after, nil
+}
+
+// fileKind names the type of a file that is not regular.
+func fileKind(m fs.FileMode) string {
+	switch {
+	case m.IsDir():
+		return "a directory"
+	case m&fs.ModeNamedPipe != 0:
+		return "a named pipe (FIFO)"
+	case m&fs.ModeSocket != 0:
+		return "a socket"
+	case m&fs.ModeDevice != 0:
+		return "a device"
+	default:
+		return "a special file"
+	}
 }
 
 // cause returns the reason of a file error without repeating the path.

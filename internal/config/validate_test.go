@@ -21,8 +21,9 @@ func TestCombinations(t *testing.T) {
 			where: "UDNS_HTTPS_ACME_ENABLED, UDNS_HTTPS_CERT_FILE", key: "https.acme.enabled, https.cert_file", msg: "not both"},
 		{name: "ACME without terms", env: env{"UDNS_HTTPS_ACME_ENABLED": "true"},
 			key: "https.acme.accept_terms", msg: "accepting the terms of service"},
-		{name: "ACME without HTTPS", env: env{"UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true",
-			"UDNS_HTTPS_LISTEN": ""}, key: "https.listen", msg: "HTTPS service, which is off"},
+		{name: "ACME without HTTPS", yaml: "https:\n  listen: \"\"\n",
+			env:   env{"UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"},
+			where: "config.yaml:2:3", key: "https.listen", msg: "HTTPS service, which is off"},
 		{name: "peers without secret", env: env{"UDNS_SYNC_PEERS": "ns2.example.net:2054"},
 			where: "UDNS_SYNC_PEERS", key: "sync.peers, sync.group_secret", msg: "group secret is required"},
 		{name: "previous without current", env: env{"UDNS_SYNC_GROUP_SECRET_PREVIOUS": testSecretPrev},
@@ -49,7 +50,9 @@ func TestCombinations(t *testing.T) {
 			key: "http.listen, https.listen", msg: "both services use TCP port 8080"},
 		{name: "DNS and sync on the same port", env: env{"UDNS_DNS_LISTEN": "[::]:2054"},
 			key: "dns.listen, sync.listen", msg: "TCP port 2054"},
-		{name: "empty data folder", env: env{"UDNS_DATA_DIR": ""}, where: "UDNS_DATA_DIR", key: "data_dir", msg: "is required"},
+		{name: "empty data folder", yaml: "data_dir: \"\"\n", where: "config.yaml:1:1", key: "data_dir", msg: "is required"},
+		{name: "empty log folder", yaml: "log:\n  file:\n    dir: \"\"\n", where: "config.yaml:3:5", key: "log.file.dir",
+			msg: "is required"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -78,8 +81,6 @@ func TestValidCombinations(t *testing.T) {
 		{"remote syslog", env{"UDNS_LOG_SERVICE": "stdout,syslog-remote", "UDNS_LOG_SYSLOG_ADDRESS": "tls://logs.example.net:6514"}},
 		{"S3", s3Base},
 		{"same port, different hosts", env{"UDNS_HTTP_LISTEN": "192.0.2.1:8080", "UDNS_HTTPS_LISTEN": "192.0.2.2:8080"}},
-		{"services off", env{"UDNS_DNS_LISTEN": "", "UDNS_HTTP_LISTEN": "", "UDNS_HTTPS_LISTEN": "",
-			"UDNS_SYNC_LISTEN": "", "UDNS_METRICS_LISTEN": ""}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -88,6 +89,14 @@ func TestValidCombinations(t *testing.T) {
 				t.Errorf("unexpected warnings: %v", c.Warnings())
 			}
 		})
+	}
+
+	// Services are turned off by an empty address in the file; an empty variable
+	// counts as not set (D-0053).
+	off := mustLoad(t, "dns:\n  listen: \"\"\nhttp:\n  listen: \"\"\nhttps:\n  listen: \"\"\n"+
+		"sync:\n  listen: \"\"\nmetrics:\n  listen: \"\"\n", nil)
+	if off.DNS.Listen != "" || off.HTTP.Listen != "" || off.HTTPS.Listen != "" || off.Sync.Listen != "" || off.Metrics.Listen != "" {
+		t.Errorf("services not off: %+v %+v %+v %+v %+v", off.DNS, off.HTTP, off.HTTPS, off.Sync, off.Metrics)
 	}
 }
 
@@ -116,7 +125,7 @@ func TestWarnings(t *testing.T) {
 		})
 	}
 
-	for _, addr := range []string{"127.0.0.1:2055", "[::1]:2055", "localhost:2055", ""} {
+	for _, addr := range []string{"127.0.0.1:2055", "[::1]:2055", "localhost:2055"} {
 		c := mustLoad(t, "", env{"UDNS_METRICS_LISTEN": addr, "UDNS_BACKUP_KEY": testBackupKey})
 		if len(c.Warnings()) != 0 {
 			t.Errorf("metrics.listen %q: warnings = %v", addr, c.Warnings())
@@ -152,7 +161,7 @@ func TestDerivedValues(t *testing.T) {
 		t.Error("KeyBytes accepted an invalid key")
 	}
 
-	e := mustLoad(t, "", env{"UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem", "UDNS_HTTPS_LISTEN": ""})
+	e := mustLoad(t, "https:\n  listen: \"\"\n", env{"UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"})
 	if e.HTTPS.Enabled() {
 		t.Error("HTTPS enabled without an address")
 	}

@@ -376,9 +376,18 @@ func TestConfigFileWithSecretPermissions(t *testing.T) {
 		t.Errorf("warnings = %v", c.Warnings())
 	}
 
-	restricted := writeFile(t, dir, "restricted.yaml", "sync:\n  group_secret: "+testSecret+"\n", 0o640)
-	if c, _ := Load(env{}.options(restricted)); hasWarning(c, "holds secrets") {
-		t.Errorf("warned for mode 0640: %v", c.Warnings())
+	// specs/003 fixes mode 0600: any group or other bit warns.
+	for _, mode := range []os.FileMode{0o640, 0o660, 0o604, 0o601, 0o610} {
+		f := writeFile(t, dir, "group.yaml", "sync:\n  group_secret: "+testSecret+"\n", mode)
+		if c, err := Load(env{}.options(f)); err != nil || !hasWarning(c, "holds secrets") {
+			t.Errorf("mode %04o: no warning (%v)", mode, err)
+		}
+	}
+	for _, mode := range []os.FileMode{0o600, 0o400} {
+		f := writeFile(t, dir, "restricted.yaml", "sync:\n  group_secret: "+testSecret+"\n", mode)
+		if c, err := Load(env{}.options(f)); err != nil || hasWarning(c, "holds secrets") {
+			t.Errorf("mode %04o: warned or failed (%v)", mode, err)
+		}
 	}
 
 	noSecret := writeFile(t, dir, "plain.yaml", "dns:\n  rate_limit: 5\n", 0o644)

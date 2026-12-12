@@ -13,29 +13,41 @@ const Redacted = "[redacted]"
 // Secret holds a secret configuration value. Printing it with fmt, encoding it as
 // JSON or text, or logging it with log/slog shows Redacted, never the value. Only
 // Reveal returns the value.
+//
+// The value sits behind a pointer to a string. fmt calls the methods of Secret
+// only when it can reach them; inside an unexported field, such as a Config kept in
+// a private field of another struct, it prints the fields by reflection instead,
+// and it prints a pointer to a string as an address, with every verb, never the
+// string it points to.
 type Secret struct {
-	value string
+	v *string
 }
 
 // NewSecret returns a Secret holding value.
 func NewSecret(value string) Secret {
-	return Secret{value: value}
+	if value == "" {
+		return Secret{}
+	}
+	return Secret{v: &value}
 }
 
 // Reveal returns the secret value. Call it only where the value is used, never to
 // show or log it.
 func (s Secret) Reveal() string {
-	return s.value
+	if s.v == nil {
+		return ""
+	}
+	return *s.v
 }
 
 // IsSet reports whether the secret has a value.
 func (s Secret) IsSet() bool {
-	return s.value != ""
+	return s.v != nil
 }
 
 // Equal reports, in constant time, whether two secrets hold the same value.
 func (s Secret) Equal(other Secret) bool {
-	return subtle.ConstantTimeCompare([]byte(s.value), []byte(other.value)) == 1
+	return subtle.ConstantTimeCompare([]byte(s.Reveal()), []byte(other.Reveal())) == 1
 }
 
 // String returns Redacted for a set secret and "" otherwise.
