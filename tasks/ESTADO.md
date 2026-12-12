@@ -11,7 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
-- 2026-12-11: tarefas 004 (2549a8e) e 011 (74b000f) entregues. Escolhas da 004 a registrar em D-0053 depois da revisão.
+- 2026-12-11: tarefas 004 (2549a8e) e 011 (74b000f) entregues.
 - 2026-12-11: tarefa 009 entregue (15d8678): CSP por nonce, teste em navegador (`npm run test:browser`, exige Chrome).
 - 2026-12-11: tarefa 008 entregue (6dfe614).
 - 2026-12-11: tarefa 002 entregue (1ce7eac). `make check` passa no main (31 s). Gancho pre-push ativado.
@@ -29,8 +29,9 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 004 (commit 2549a8e): revisão despachada em 2026-12-11.
 - 011 (commit 74b000f): revisão despachada em 2026-12-11.
+
+Revisão da 004: aprovada com achados (3 médios: perdas contadas como escritas, rotação que falha sem limite, datagrama grande derruba o syslog; 5 baixos), viraram a tarefa 015 (a despachar quando houver vaga).
 
 Revisão da 009: aprovada com achados (4 baixos), viraram a tarefa 014 e um item da 010.
 
@@ -46,7 +47,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(005, 012, 013, 014 em andamento) → 010 (depois da 013) → 005 (depois de 004 e 008) → 007.
+(005, 012, 013, 014 em andamento; 015 aguardando vaga) → 010 (depois da 013) → 005 (depois de 004 e 008) → 007.
 Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências

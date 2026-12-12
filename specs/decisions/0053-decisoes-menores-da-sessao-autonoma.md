@@ -43,6 +43,16 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
 - **Lint em testes (2026-12-11, revisão da tarefa 002):** as regras de gosec sobre permissão e caminho de arquivo
   (G301, G302, G304, G306) ficam desligadas em arquivos `_test.go`. Nenhuma outra regra é desligada por pacote: uma
   exceção é um `//nolint` na linha, com o motivo.
+- **Logs (2026-12-11, tarefa 004 e revisão):** specs/014 não detalhava estes pontos:
+  - registros de segurança seguem os destinos de `log.service`, no arquivo `service.log`, com `"type":"security"`; com
+    `log.service` vazio, vão para a saída padrão, e nunca são desligados em silêncio;
+  - `log.level` filtra só o tipo serviço;
+  - `log.file.max_size` e `log.file.max_age` valem para todos os arquivos de log juntos; ao passar do limite, os
+    rotacionados de consulta e de debug são apagados antes dos de serviço e segurança;
+  - arquivos de log com permissão 0600 e pasta 0750, porque guardam endereços IP;
+  - syslog local no formato da RFC 3164; syslog remoto na RFC 5424, com contagem de octetos (RFC 6587) em TCP e TLS,
+    TLS 1.2 no mínimo e certificado verificado pelas raízes do sistema;
+  - um registro maior que o limite do destino é truncado, com marca, e não descartado.
 
 ## Motivo
 
