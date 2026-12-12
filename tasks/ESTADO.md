@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 045 entregue (74b7c9d): bloco no início do `.dockerignore` exclui cedo `node_modules`, `.cache` e `.git`; "load build context" de 10 a 20 s para 0,5 a 1,8 s; contexto e estágio `source` idênticos por SHA-256 com 27.438 e 23.549 iscas (declarado pelo implementador).
 - 2026-12-12: tarefa 039 entregue (fe13e2d): comando de saúde e limites conferidos contra valores fixos da spec, binário tem de passar pelo estágio `test`, `make dist`/`make image` recusam HEAD fora do `origin/main`, etapa `[ignored]`, iscas em `docs/` e `deploy/` com lista fixa do contexto, teste pulado fora da lista reprova, `TestFileDiskFull` passa a rodar em Linux (tmpfs cheio), `--pull=never`. Lacunas declaradas: selftest completa não rodada; casos novos rodados antes do último rebase.
 - 2026-12-12: tarefa 042 entregue (749f096): o registro copia mensagem, chaves e textos para um bloco próprio (1 alocação por registro aceito, 0 quando descarta), registro típico real de consulta e de login com tabela gerada pelo código, redação sem caixa e por palavras Unicode, limpeza por idade não para num nome que falha, teste que dependia do escalonador corrigido. Extra: a zona de um campo IP saía sem escape no JSON (injeção) e foi corrigida.
 - 2026-12-12: tarefa 043 entregue (c7eff04): falha real da partida sai com código 1 mesmo com sinal antes, `serve -h` com a saída travada encerra com o sinal, segundo sinal não mata o processo (canal estacionado), mensagem de erro sempre tentada, tag `!` recusada em qualquer nó, pontos de código ignoráveis pelas tabelas do Unicode (4.206), `process_other.go` e a exceção da etapa `orphans` removidos, `TestProcessBrokenPipe` determinístico.
@@ -57,13 +58,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 045 | api | despachada em 2026-12-12 |
 | 046 | revisor | despachada em 2026-12-12 |
 | 047 | api | despachada em 2026-12-12 |
 | 048 | dados | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
+- 045 (commit 74b7c9d): revisão despachada em 2026-12-12.
 - 039 (commit fe13e2d): revisão despachada em 2026-12-12.
 
 
@@ -71,6 +72,8 @@ A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Teste instável de `cmd/udns-server` em darwin (visto pela revisão da 031 em `fe22838`): a revisão da 043 não o reproduziu em `c7eff04` (13 execuções, 12 com `-race -shuffle=on`, carga 28 a 70). Sem tarefa; a 047 guarda nome e semente se aparecer; observar no `make check-full` do fim da fase.
 
 Revisão da 043: aprovada com achados (4 baixos, tarefa 047). Em 1.140 execuções com o sinal depois da assinatura (binário com marcador), toda falha real da partida saiu com código 1, mensagem inteira e registro; nenhuma morte pelo sinal depois da assinatura; pior tempo do sinal ao fim 6,35 s; rajadas de até 556 mil sinais com código 0; os 4.206 pontos de código recusados sem eco (conjunto derivado de forma independente); 544 arquivos de configuração antigos, nenhum passou a ser aceito; `make check` passou. Fatos: `GOOS=windows` não compila (`syscall.O_NOFOLLOW`), como antes.
 
@@ -169,7 +172,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(045, 046, 047, 048 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(046, 047, 048 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
