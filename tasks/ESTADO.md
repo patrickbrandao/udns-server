@@ -61,17 +61,19 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 046 | revisor | despachada em 2026-12-12 |
+| 050 | dados | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 047 (commits a4d9ef3 e d1d482c): revisão despachada em 2026-12-12.
-- 048 (commit de3bb7b): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 048: aprovada com achados (3 baixos, tarefa 050). Saída idêntica à do commit pai da 042: 684 registros byte a byte (macOS e Linux) e 3.638 linhas de um conjunto próprio de 2.000 casos; todo registro cortado leva `truncated`; a tabela de vereditos guarda a chave inteira (200.000 chaves, 0 vereditos errados; tabela reduzida a 2 posições, mesma saída) e a redação final não depende dela; sem corrida (`-race`, 8 goroutines); heap/cobrado 0,998 a 1,011; quatro destinos travados em Linux 84,0 MiB; 39.089 nomes, nenhum do lado errado (0 passaram a visíveis contra `749f096`); `golden_test.go` confere no pai; `make check` passou. Baixos: 12 mutações sobreviventes; chave sem veredito copia até 64 KiB por campo em toda chamada (um registro de segurança cobrado 4.176 B acima do teto); um teste com laço sem limite.
 
 Revisão da 039: aprovada com achados (1 médio e 6 baixos, tarefa 049, junto com o achado médio da revisão da 045; depende da 046, mesmos arquivos). Selftest completa numa execução: 45 casos, todos passaram (76 min); `selftest-containers` 14/14; `make check` limpo passou (424 s); `make containers` passou; `TestFileDiskFull` roda e passa em Linux; pulos iguais à lista (darwin 5, Linux 4); falhas de teste aparecem legíveis em todos os casos plantados (pânico, `os.Exit`, compilação, corrida, `TestMain`, timeout); 14 variações de contêiner reprovam; afrouxamento do `nofile` confirmado como mínimo (PID 1 com 8191/8192; soft 5000 reprova). Buraco: o estágio `test` neutralizado com `-run '^$'` passa em `make containers` e `image-test`.
 
@@ -176,7 +178,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(046 em andamento); fila: 049 (depende da 046). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(046, 050 em andamento); fila: 049 (depende da 046). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
