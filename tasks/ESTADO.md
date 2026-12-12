@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-11: tarefa 016 entregue (5503021): erros de YAML e de URL não repetem mais o conteúdo do arquivo.
 - 2026-12-11: tarefa 005 entregue (4ea3d5a). Para tarefas futuras: `serve` ainda não recusa servidor sem dados sem `new_group`/`peers` (depende do banco, F1/F2); soquete local da CLI (F4).
 - 2026-12-11: tarefa 014 entregue (b514107).
 - 2026-12-11: tarefa 013 entregue (f4dda89).
@@ -28,12 +29,12 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | 015 | dados | despachada em 2026-12-11 |
 | 007 | api | despachada em 2026-12-11 |
 | 010 | revisor | despachada em 2026-12-11 |
-| 016 | api | despachada em 2026-12-11 (segurança, prioridade) |
-| 004 | dados | despachada em 2026-12-11 |
+| 017 | api | despachada em 2026-12-11 |
 
 ## Revisões pendentes
 
 - 005 (commit 4ea3d5a): revisão despachada em 2026-12-11.
+- 016 (commit 5503021): revisão despachada em 2026-12-11.
 
 Revisão da 013 e da 014: aprovadas com achados baixos. Da 013: tarefa 018 (depois da 016). Da 014: aceito sem correção, ver abaixo.
 
@@ -64,8 +65,8 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(007, 010, 015, 016 em andamento) → 017 (aguardando vaga), 018 (depois da 016) → 005 (depois de 004 e 008) → 007.
-Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
+(007, 010, 015, 017 em andamento) → 018 (aguardando vaga) → 019 (revisor: limites dos contêineres no
+`make check-full` e alvo de release; criar depois do relato da 007, despachar depois da 010) → fim da fase.
 
 ## Pendências
 
