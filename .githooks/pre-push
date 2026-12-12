@@ -1,19 +1,30 @@
-#!/bin/sh
+#!/bin/sh -p
 # Runs `make check` on exactly the commits being pushed (specs/002, "Verificação"; D-0033).
 # Enable it with `make hooks`. A failing check blocks the push.
 #
-# Each pushed commit is checked out in a clean temporary copy under .cache/ (a shared clone,
-# which reuses the objects of this repository), so uncommitted changes and untracked files of the
-# working tree never take part, and `git push origin <other>:main` checks <other>, not
-# HEAD. The copy reuses the tools in .tools/ of this working tree (a link .tools in the copy,
-# never a folder taken from the environment), the Go caches and the npm cache.
+# Nothing of the environment of the push takes part (tasks 046 and 052):
+#   - -p on the first line: bash, the /bin/sh of macOS, then ignores functions exported in the
+#     environment (BASH_FUNC_*%%), SHELLOPTS (noexec would run nothing and let the push
+#     through), BASH_ENV, ENV and CDPATH; dash, the /bin/sh of Debian, reads none of them;
+#   - before anything else, the hook starts itself again with only the environment variables
+#     of scripts/check-env.sh (PATH, HOME, the Docker engine, the proxies...; the list is
+#     repeated below and test/check/selftest.sh compares the two), through /usr/bin/env -i.
+#     Until then it uses only exec, exit and parameter expansion. A third argument, which Git
+#     never passes (it passes the remote and its URL), tells the second start from the first;
+#   - the repository is the one of the folder of this file (.githooks/..), not the one that
+#     GIT_DIR or GIT_WORK_TREE would name, and Git runs without the system and global
+#     configuration, without core.attributesFile, filters of the configuration, hooks and
+#     fsmonitor.
 #
-# make check runs through scripts/check-env.sh of this working tree, with only the
-# environment variables listed there (PATH, HOME, the Docker engine, the proxies...): the
-# options and variables of make (MAKEFLAGS, MAKEFILES, MAKE...), TOOLS_DIR, GOFLAGS,
-# NODE_OPTIONS, npm_config_*, GIT_* and any other variable of the shell of the push never
-# reach it (task 046). A commit passes only when make check ends with success and prints
-# "check: all steps passed".
+# Each pushed commit is checked out in a clean temporary copy under .cache/ (a shared clone,
+# which reuses the objects of this repository), so uncommitted changes and untracked files of
+# the working tree never take part, and `git push origin <other>:main` checks <other>, not
+# HEAD. Before make check, every file of the copy is compared with the commit (git ls-tree):
+# the same names, the same blobs (git hash-object --no-filters), the executable bit, and no
+# other file. make check then runs the Makefile and the scripts of the copy, that is, of the
+# commit; only the tools come from this working tree (a link .tools to .tools/ here, never a
+# folder taken from the environment, D-0053), with the Go caches and the npm cache of HOME.
+# A commit passes only when make check ends with success and prints "check: all steps passed".
 #
 # What each kind of pushed ref gets:
 #   branch, created or updated   make check on the commit (once per distinct commit)
@@ -26,9 +37,54 @@
 #   other tag                    make check on the tagged commit
 #   tag deleted                  allowed
 #   anything else (notes, ...)   blocked
+#
+# Outside of what the hook covers (D-0053): git push --no-verify, and whatever makes Git run
+# another file as the hook (core.hooksPath, also through GIT_CONFIG_* or a GIT_DIR and
+# GIT_WORK_TREE that name another folder); a change to this file or to .tools/ in the
+# working tree.
+
+case $# in
+2)
+	exec /usr/bin/env -i \
+		${PATH+"PATH=$PATH"} \
+		${HOME+"HOME=$HOME"} \
+		${TMPDIR+"TMPDIR=$TMPDIR"} \
+		${USER+"USER=$USER"} \
+		${LOGNAME+"LOGNAME=$LOGNAME"} \
+		${TERM+"TERM=$TERM"} \
+		${DOCKER_HOST+"DOCKER_HOST=$DOCKER_HOST"} \
+		${DOCKER_CONTEXT+"DOCKER_CONTEXT=$DOCKER_CONTEXT"} \
+		${DOCKER_CERT_PATH+"DOCKER_CERT_PATH=$DOCKER_CERT_PATH"} \
+		${DOCKER_TLS_VERIFY+"DOCKER_TLS_VERIFY=$DOCKER_TLS_VERIFY"} \
+		${HTTP_PROXY+"HTTP_PROXY=$HTTP_PROXY"} \
+		${HTTPS_PROXY+"HTTPS_PROXY=$HTTPS_PROXY"} \
+		${NO_PROXY+"NO_PROXY=$NO_PROXY"} \
+		${http_proxy+"http_proxy=$http_proxy"} \
+		${https_proxy+"https_proxy=$https_proxy"} \
+		${no_proxy+"no_proxy=$no_proxy"} \
+		${GOPROXY+"GOPROXY=$GOPROXY"} \
+		${CHROME_PATH+"CHROME_PATH=$CHROME_PATH"} \
+		GOENV=off /bin/sh "$0" "$1" "$2" udns-pre-push-clean-environment
+	;;
+3)
+	case $3 in
+	udns-pre-push-clean-environment) ;;
+	*)
+		echo "pre-push: push blocked: unexpected arguments" >&2
+		exit 1
+		;;
+	esac
+	;;
+*)
+	echo "pre-push: push blocked: Git passes two arguments to the hook, not $#" >&2
+	exit 1
+	;;
+esac
+
+# From here on, the environment holds only the variables above.
 set -eu
 
-remote=${1:-origin}
+remote=$1
 zero=0000000000000000000000000000000000000000
 main_ref=refs/heads/main
 tracking=refs/remotes/$remote/main
@@ -38,8 +94,28 @@ block() {
 	exit 1
 }
 
-common=$(git rev-parse --path-format=absolute --git-common-dir)
-root=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
+# The working tree is the folder above the one of this file: Git runs the hook as
+# <hooks path>/pre-push, from the top of the working tree.
+case $0 in
+*/*) hook_dir=${0%/*} ;;
+*) hook_dir=. ;;
+esac
+root=$(cd "$hook_dir/.." && pwd -P) || block "cannot find the folder of $0"
+[ -e "$root/.git" ] || block "$root, the folder above the hook, is not a Git working tree"
+
+# git_clean <git arguments...>: Git without the system and global configuration (nor the
+# attributes of the system and of HOME), and without hooks, fsmonitor or filters from there.
+git_clean() {
+	env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 \
+		git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null "$@"
+}
+
+git_root() {
+	git_clean -C "$root" "$@"
+}
+
+common=$(git_root rev-parse --path-format=absolute --git-common-dir) ||
+	block "cannot read the repository of $root"
 
 commits=""
 # Each stdin line: <local ref> <local sha> <remote ref> <remote sha>
@@ -55,22 +131,22 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 		continue
 	fi
 
-	commit=$(git rev-parse --verify --quiet "$local_sha^{commit}") ||
+	commit=$(git_root rev-parse --verify --quiet "$local_sha^{commit}") ||
 		block "$remote_ref points to $local_sha, which is not a commit"
 
 	if [ "$remote_ref" = "$main_ref" ] && [ "$remote_sha" != "$zero" ]; then
-		if ! git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+		if ! git_root cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
 			block "$main_ref on $remote is at $remote_sha, which is not here; run git fetch $remote and rebase on $remote/main"
 		fi
-		if ! git merge-base --is-ancestor "$remote_sha" "$commit"; then
+		if ! git_root merge-base --is-ancestor "$remote_sha" "$commit"; then
 			block "the push rewrites the history of $main_ref; rebase on $remote/main instead"
 		fi
 	fi
 
 	case $remote_ref in
 	refs/tags/*)
-		if git rev-parse --verify --quiet "$tracking" >/dev/null &&
-			git merge-base --is-ancestor "$commit" "$tracking"; then
+		if git_root rev-parse --verify --quiet "$tracking" >/dev/null &&
+			git_root merge-base --is-ancestor "$commit" "$tracking"; then
 			echo "pre-push: $remote_ref: $commit is already in $remote/main, checked when it was sent" >&2
 			continue
 		fi
@@ -87,16 +163,7 @@ if [ -z "$commits" ]; then
 	exit 0
 fi
 
-# Git exports variables such as GIT_DIR to hooks; they would point the commands run inside
-# the copy back at this repository.
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
-	GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH
-
-# The check needs the working tree: its tools (.tools/) and its scripts/check-env.sh, which
-# says what of the environment reaches make check.
-[ -n "$root" ] || block "the hook runs make check from a working tree, and there is none"
-check_env=$root/scripts/check-env.sh
-[ -f "$check_env" ] || block "$check_env is missing: it lists the environment variables that make check may see"
+# The tools of this working tree (D-0053).
 tools=$root/.tools
 mkdir -p "$tools"
 
@@ -111,11 +178,72 @@ cleanup() {
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
 
+# same_as_commit <copy> <commit>: true when the files of <copy> (but .git) are exactly those
+# of <commit>; otherwise prints the first difference.
+same_as_commit() {
+	c=$1
+	sha=$2
+	tree=$work/$sha.tree
+	git_clean -C "$c" -c core.quotePath=false ls-tree -r --full-tree "$sha" >"$tree" || return 1
+	: >"$tree.paths"
+	: >"$tree.files"
+	: >"$tree.want"
+	while IFS='	' read -r meta path; do
+		mode=${meta%% *}
+		blob=${meta##* }
+		printf '%s\n' "$path" >>"$tree.paths"
+		f=$c/$path
+		case $mode in
+		100644 | 100755)
+			if [ -L "$f" ] || [ ! -f "$f" ]; then
+				echo "$path is not a regular file in the copy"
+				return 1
+			fi
+			if [ "$mode" = 100755 ] && [ ! -x "$f" ]; then
+				echo "$path lost its executable bit in the copy"
+				return 1
+			fi
+			if [ "$mode" = 100644 ] && [ -x "$f" ]; then
+				echo "$path became executable in the copy"
+				return 1
+			fi
+			printf '%s\n' "$path" >>"$tree.files"
+			printf '%s\n' "$blob" >>"$tree.want"
+			;;
+		120000)
+			if [ ! -L "$f" ] || [ "$(printf '%s' "$(readlink "$f")" | git_clean hash-object --stdin)" != "$blob" ]; then
+				echo "$path is not the link of the commit in the copy"
+				return 1
+			fi
+			;;
+		*)
+			echo "$path has the mode $mode, which the hook does not check (a submodule?)"
+			return 1
+			;;
+		esac
+	done <"$tree"
+	(cd "$c" && git_clean hash-object --no-filters --stdin-paths <"$tree.files") >"$tree.got" || return 1
+	if ! cmp -s "$tree.want" "$tree.got"; then
+		paste "$tree.files" "$tree.want" "$tree.got" | awk -F'\t' '$2 != $3 { print $1 " differs from the commit in the copy"; exit }'
+		return 1
+	fi
+	(cd "$c" && find . -path ./.git -prune -o \( -type f -o -type l \) -print) | sed 's|^\./||' | LC_ALL=C sort >"$tree.found"
+	LC_ALL=C sort "$tree.paths" >"$tree.sorted"
+	if ! cmp -s "$tree.sorted" "$tree.found"; then
+		echo "the copy holds other files than the commit:"
+		diff "$tree.sorted" "$tree.found" | sed -n 's/^[<>] /  /p' | head -n 5
+		return 1
+	fi
+}
+
 for commit in $commits; do
 	copy=$work/$commit
 	echo "pre-push: running make check on $commit, in a clean copy of the commit ($copy)" >&2
-	git clone -q --shared --no-checkout "$common" "$copy"
-	git -C "$copy" checkout -q --detach "$commit"
+	git_clean clone -q --shared --no-checkout "$common" "$copy"
+	git_clean -C "$copy" checkout -q --detach "$commit"
+	if ! diff=$(same_as_commit "$copy" "$commit"); then
+		block "the clean copy of $commit is not the commit: $diff"
+	fi
 	# The Makefile takes the tools from .tools/ of the copy: a link to those of this working
 	# tree, which Git of the copy ignores (git status stays clean). A commit that versions
 	# .tools would bring tools of its own.
@@ -126,12 +254,13 @@ for commit in $commits; do
 	mkdir -p "$copy/.git/info"
 	printf '/.tools\n' >>"$copy/.git/info/exclude"
 	# The output is shown as it comes and kept in a file: the push goes through only when
-	# make check ends with success and printed its line "check: all steps passed".
+	# make check ends with success and printed its line "check: all steps passed". make runs
+	# the Makefile of the copy, which runs the steps with the scripts of the copy.
 	log=$work/$commit.log
 	rcfile=$work/$commit.rc
 	{
 		rc=0
-		sh "$check_env" make --no-print-directory -C "$copy" check || rc=$?
+		make --no-print-directory -C "$copy" check || rc=$?
 		echo "$rc" >"$rcfile"
 	} 2>&1 | tee "$log"
 	rc=$(cat "$rcfile" 2>/dev/null || echo 1)

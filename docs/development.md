@@ -35,7 +35,9 @@ a Git hook runs it on the pushed commits before each push.
 in the working tree: `TOOLS_DIR` is refused (see below). `make check-selftest` works on a scratch copy, in a folder
 under `TMPDIR`, and never changes the repository; all its cases take about 50 minutes on an idle machine, and well
 over an hour on a loaded one (83 minutes measured). A case that fails prints the steps and the tests that failed
-(`FAIL [step]`, `--- FAIL`, `panic`) and the last lines of the output. To run some of them:
+(`FAIL [step]`, `--- FAIL`, `panic`) and the last lines of the output. The selftest passes only when it reaches its
+end: if it stops before (a syntax error, also from a change to the script while it runs), it fails with `stopped
+before the last case`. To run some of them:
 `sh test/check/selftest.sh --list` lists the cases, with what each proves, and `sh test/check/selftest.sh fmt
 hook-pass` runs only those, in the order of the list (the case `baseline`, a whole `make check` on the unchanged copy,
 runs only when named). The cases for the `containers` step also run alone, in about a minute:
@@ -45,8 +47,8 @@ runs only when named). The cases for the `containers` step also run alone, in ab
 
 The steps run in this order and stop at the first failure, with a line `FAIL [step] reason`. The line
 `check: all steps passed` is printed only when every step passed: `scripts/check-steps.sh` runs the steps as goals of
-a new `make`, which starts without the options of the first one and with only some variables of the environment
-([below](#what-may-change-the-steps)).
+a new `make`, while the first one reads the `Makefile`, without the options and variables of the first one and with
+only some variables of the environment ([below](#what-may-change-the-steps)).
 
 | Step | Checks |
 |---|---|
@@ -86,27 +88,49 @@ join `make check-full` in later phases.
 
 ### What may change the steps
 
-Nothing from outside may change what the steps run, nor make one pass without running it. For every target except
-`help`, `make` refuses, before any step runs and naming what it refused:
+Nothing from outside may make `make check` or `make check-full` say they passed without running their steps on the
+files of the repository: no variable of the shell, of the command line of `make`, of `MAKEFLAGS` or of Git, and no
+option of `make` (D-0053). Two parts of the `Makefile` see to it.
 
-- the options `-i` (`--ignore-errors`), `-n` (`--dry-run`), `-t` (`--touch`), `-q` (`--question`), `-e`
-  (`--environment-overrides`), `--eval` (`-E`) and `-o` (`--old-file`, `--assume-old`, which marks a target as done:
-  `make -o check check` would run nothing), also when they come from `MAKEFLAGS` or `GNUMAKEFLAGS` in the
-  environment. So `make -n check` prints the refusal, not a simulation;
-- any variable set on the command line, in `MAKEFLAGS` or by `--eval`: `make check CHECK_STEPS=`,
-  `make check SHELL=/usr/bin/true`, `make check ROOT=...`, `make check GO=...`. Only `dist`, `image`, `dev-up` and
-  `dev-down` take `VERSION`, `RELEASE_REHEARSAL`, `IMAGE`, `IMAGE_PLATFORMS` and `DATA`, and only when every goal is
-  one of them;
-- `MAKECMDGOALS`, `MAKE` and `TOOLS_DIR` set in the environment, and a non-empty `MAKEFILES`.
+First, `make check` and `make check-full` run their steps while `make` reads the `Makefile`, before any target. A line
+of the guard at the top of the `Makefile`, written as fixed text, starts `scripts/check-steps.sh` through
+`scripts/check-env.sh`: the steps run in a new `make`, with fixed arguments and only the environment variables listed
+below, and the `Makefile` reads one answer from that script. Without the answer (a step failed, or the steps could not
+run), `make` stops there with an error and an exit code other than 0. So an option or a variable that keeps `make`
+from running recipes (`-n`, `-t`, `-q`, `-o`, `-i`, `SHELL=/usr/bin/true`) cannot turn a failing step into success:
+the steps already ran, and failed, before any recipe. The lines `check: all steps passed` and
+`check-full: all steps passed` come from `scripts/check-steps.sh`, after every step of the group passed.
 
-Every other variable of the `Makefile` (`GO`, `NPM`, `NODE`, `ROOT`, the tool versions, `GO_LINUX_IMAGE`, the lists of
-steps, `SHELL`, `.SHELLFLAGS`) is set there with `:=`, which the environment does not replace. `-k`, `-s`, `-j`, `-w`,
-`-B`, `-r`, `-R`, `-d`, `-I` and, with GNU make 4, `-O` (`--output-sync`) are accepted and change nothing: the steps
-still stop at the first failure.
+Second, before anything runs, `make` refuses, naming what it refused:
 
-The steps of `make check` and `make check-full` run in a new `make` through `scripts/check-env.sh`, with only these
-environment variables, each because it says where things are or how to reach the network and cannot make a step
-pass without running it:
+- for every target, any variable set on the command line, in `MAKEFLAGS` (`VAR=value`) or by `--eval`
+  (`make check CHECK_STEPS=`, `make check SHELL=/usr/bin/true`, `make check ROOT=...`, `make check GO=...`), including
+  the variables of the guard itself. Only `VERSION`, `RELEASE_REHEARSAL`, `IMAGE`, `IMAGE_PLATFORMS` and `DATA` are
+  taken, and only when every goal is one of `help`, `dist`, `image`, `dev-up` and `dev-down`;
+- for every target but `help`, the options `-i` (`--ignore-errors`), `-n` (`--dry-run`), `-t` (`--touch`), `-q`
+  (`--question`), `-e` (`--environment-overrides`), `--eval` (`-E`) and `-o` (`--old-file`, `--assume-old`, which
+  marks a target as done: `make -o fmt fmt` would run nothing), also when they come from `MAKEFLAGS` or `GNUMAKEFLAGS`
+  in the environment. So `make -n check` prints the refusal, not a simulation. `-o` is found in the whole command line
+  of `make`, which `scripts/check-make-args.sh` reads (`/proc` on Linux, `ps` on macOS) without splitting it into
+  arguments: any word that starts with `-o`, or with a group of letters ending in `o` such as `-ko`, and any
+  `--old-file`, `--assume-old` or prefix of them counts, even inside a value (`make -I " -o" fmt` is refused too; write
+  the value another way). The `MAKEFLAGS`, `GNUMAKEFLAGS` and `MFLAGS` that `make` started with come from `/proc` on
+  Linux and from `ps -E` on macOS (proved with the make of macOS, GNU make 3.81). `make check` and `make check-full`
+  do not depend on this: their steps run before any target, which `-o` could skip;
+- for every target but `help`, `MAKECMDGOALS`, `MAKE` and `TOOLS_DIR` set in the environment, and a non-empty
+  `MAKEFILES`.
+
+The guard decides with what `make` itself provides: built-in functions, the origin of each variable (which no
+assignment can fake) and fixed text. Each variable it then uses is set with `override` right before use, and the
+variables that could have been set before it, by the command line, `--eval` or `-e`, were refused already. The other
+variables of the `Makefile` are set with `:=` or `=`, which the environment does not replace without `-e`. `IMAGE`
+and `IMAGE_PLATFORMS` (set with `?=`) and `VERSION`, `RELEASE_REHEARSAL` and `DATA` (not set) also take a value from
+the environment, and only `make dist`, `make image` and `make dev-down` read them. `-k`, `-s`, `-j`, `-w`, `-B`, `-r`,
+`-R`, `-d`, `-I`, `-W` and, with GNU make 4, `-O` (`--output-sync`) are accepted and change nothing: the steps run in
+the new `make` without them, and still stop at the first failure.
+
+`scripts/check-env.sh` keeps only these environment variables, each because it says where things are or how to reach
+the network and cannot make a step pass without running it:
 
 | Variables | Why they are kept |
 |---|---|
@@ -116,17 +140,34 @@ pass without running it:
 | `CHROME_PATH` | the browser of `web-browser` (`make check-full`) |
 
 `GOENV=off` is added, so the `go env -w` file is not read either. Every other variable is dropped: `GOFLAGS` (with
-`-skip=` or `-exec=`, the tests of this machine would not run and `go test` would still say `ok`), `GOROOT`, `GOTOOLCHAIN`, `GOPATH`, `GOCACHE`,
-`CGO_ENABLED`, `NODE_OPTIONS`, `npm_config_*` (`script-shell` would run every npm script with another program),
-`GIT_DIR` and the rest of `GIT_*` (which would point the steps at another repository), `DOCKER_CONFIG`, `BUILDX_*`,
-`COMPOSE_*`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS`, `UDNS_*`, `MAKEFLAGS` and the rest of `make`. The Go caches are the
-default ones in `HOME`.
+`-skip=` or `-exec=`, the tests of this machine would not run and `go test` would still say `ok`), `GOROOT`,
+`GOTOOLCHAIN`, `GOPATH`, `GOCACHE`, `CGO_ENABLED`, `NODE_OPTIONS`, `npm_config_*` (`script-shell` would run every npm
+script with another program), `GIT_DIR` and the rest of `GIT_*` (which would point the steps at another repository),
+`DOCKER_CONFIG`, `BUILDX_*`, `COMPOSE_*`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS`, `UDNS_*`, `MAKEFLAGS` and the rest of
+`make`, and `SHELLOPTS` and `BASH_FUNC_*` (options and functions that bash, the `/bin/sh` of macOS, reads from the
+environment). The Go caches are the default ones in `HOME`. The script itself starts with the environment of whoever
+runs `make`, so it uses only what no variable can replace there: `set`, `exec`, parameter expansion and
+`/usr/bin/env` by its full path.
 
-What the check does not cover: a fake program in `PATH`, configuration files in `HOME` (`~/.docker`, `~/.npmrc`, the
-Git configuration), `make -f other.mk check`, `git push --no-verify` and a commit that removes a step from the list
-(only `make check-selftest` notices it). On a system without `/proc` (macOS), `-o` set in `MAKEFLAGS` in the
-environment is seen only with GNU make 3.81, the make of macOS, which also ignores it there; GNU make 4 installed on
-macOS would read it unnoticed.
+#### What the check does not cover
+
+These are equivalent to not running the verification, and are outside what it covers (D-0053, "Limite da verificação
+local"); the integration service of D-0033, still to be decided, is what would cover them:
+
+- `git push --no-verify`, and whatever makes Git run another file as the hook: `core.hooksPath`, also when set through
+  `GIT_CONFIG_*`, or a `GIT_DIR` and a `GIT_WORK_TREE` that name another folder;
+- `make -f other.mk check`, and a `GNUmakefile` that is not versioned (`make` reads it instead of the `Makefile`);
+- a fake program in `PATH`;
+- configuration files in `HOME`: `~/.npmrc`, `~/.gitconfig`, `~/.docker`;
+- a deliberate change to the files that the verification uses and Git does not version: the installed
+  `.githooks/pre-push` of the working tree from which you push, and `.tools/`.
+
+Also outside, because `make` handles them before it reads any makefile, so the `Makefile` never sees them: `-v`
+(`--version`) and, with GNU make 4, `-h` (`--help`), on the command line or in `MAKEFLAGS`. `make` prints its version or
+its usage and ends with exit code 0, without the line `check: all steps passed` (the pre-push hook requires the line,
+and starts `make` without `MAKEFLAGS`). Text that `--eval` or a `MAKEFILES` file prints is printed before the refusal,
+which then ends `make` with an error. A commit that removes a step from the list is not a change from outside: only
+`make check-selftest` notices it.
 
 ### Go files built by no checked platform
 
@@ -194,8 +235,9 @@ skips it). The step fails if any item fails for any service:
 
 | Part | Checks |
 |---|---|
-| Static | Every base image of the `Dockerfile` is pinned by digest; the stage `test` is exactly `FROM source AS test`, `USER 10001:10001` and the `RUN` of `go vet ./... && go test -count=1 ./...` written in the test (no `-run`, `-short`, `-skip`, `-list`, package list, `\|\| true`, `;` or `echo`), the stage `source` copies `cmd/`, `internal/` and `web/`, and no instruction sets `GOFLAGS` or `GOENV` or runs `go env -w`; every `COPY` of the last stage to the binary or its folder comes from a stage built on top of the stage `test` with no `COPY` or `ADD` after it, and the binary is the last thing written there; the last stage has one `HEALTHCHECK`, `CMD ["/usr/local/bin/udns-server", "healthcheck"]`, with `--interval=10s --timeout=5s --start-period=10s --start-interval=1s --retries=3`; each line of the speed block of `.dockerignore` (the paragraph after the allowlist: `**/node_modules`, `**/.cache`, `**/.git`) has its folder line (`**/node_modules/**`) after the last exception with a wildcard, and the allowlist paragraph holds only `*` and exceptions; no secret has a value in `.env`; the `DEV_*` limits of `.env` are the values of specs/003; every secret variable of the Compose files is `${VAR:?message}`, and without each of the three secrets `docker compose config` fails and names it; `docker compose config` gives every service the limits of specs/003 (1 CPU, 256 MB equal to the memory with swap, 256 processes, 4096 and 8192 open files), no health check other than the one of specs/003 and no other timing, a read-only root, user `10001:10001`, `cap_drop: [ALL]`, `no-new-privileges`, `ipc: none`, tmpfs `/run` and `/tmp` with `noexec,nosuid,nodev`, the `local` log driver with 3 files of 10 MB, and ports only on `127.0.0.1`, above 1024 |
-| Build context | In a copy of the repository, files that Git ignores (keys, certificates, `.env.local`, databases, `logs/`, `.grill/`, `.netrc`, SSH keys and others, also in upper case and with a suffix such as `.bak`) and files that Git versions (`x.md`, `x.yaml`) are planted in `cmd/`, `internal/`, `internal/config/`, `web/`, `web/src/`, `docs/`, `docs/sub/`, `deploy/`, `deploy/dev/` and `deploy/examples/`; files that an exception of `.dockerignore` would let back in (`id_rsa.pub`, `bait.go`, `x.key.go`, also deeper) are planted in `node_modules/`, `.cache/` and `.git/` of `cmd/`, `internal/`, `web/` and `web/src/`, and in `web/dist/` and `web/coverage/`. The whole build context is exported to a folder (`docker buildx build --output type=local` of a Dockerfile that only copies it, no image) and the `source` stage of the `Dockerfile` is listed: no file that Git ignores, and none of those folders, may reach either, and outside `cmd/`, `internal/` and `web/` both must hold exactly `go.mod`, `go.sum`, `deploy/dev/config.yaml`, `deploy/examples/config.yaml` and `docs/logging.md` |
+| Static | The `Dockerfile` has no parser directive (`# escape=`, `# syntax=`, `# check=` or any comment of that shape), `SHELL`, `ONBUILD`, heredoc, continuation followed by a blank line or a comment, backslash at the end of a line without a space before it, quote or backslash in the paths of `COPY` and `ADD`, tab, control character, or character outside ASCII outside comments; its instructions are exactly those of `wantDockerfile` (`test/containers/dockerfile_want_test.go`), line by line and spaces included (only comments and blank lines between instructions may differ); every base image of the `Dockerfile` is pinned by digest; the stage `test` is exactly `FROM source AS test`, `USER 10001:10001` and the `RUN` of `go vet ./... && go test -count=1 ./...` written in the test (no `-run`, `-short`, `-skip`, `-list`, package list, `\|\| true`, `;` or `echo`), the stage `source` copies `cmd/`, `internal/` and `web/`, and no instruction sets `GOFLAGS` or `GOENV` or runs `go env -w`; every `COPY` of the last stage to the binary or its folder comes from a stage built on top of the stage `test` with no `COPY` or `ADD` after it, and the binary is the last thing written there; the last stage has one `HEALTHCHECK`, `CMD ["/usr/local/bin/udns-server", "healthcheck"]`, with `--interval=10s --timeout=5s --start-period=10s --start-interval=1s --retries=3`; each line of the speed block of `.dockerignore` (the paragraph after the allowlist: `**/node_modules`, `**/.cache`, `**/.git`, in any order) has its folder line (`**/node_modules/**`) after the last exception with a wildcard, and the allowlist paragraph holds only `*` and exceptions; no secret has a value in `.env`; the `DEV_*` limits of `.env` are the values of specs/003; every secret variable of the Compose files is `${VAR:?message}`, and without each of the three secrets `docker compose config` fails and names it; `docker compose config` gives every service the limits of specs/003 (1 CPU, 256 MB equal to the memory with swap, 256 processes, 4096 and 8192 open files), no health check other than the one of specs/003 and no other timing, a read-only root, user `10001:10001`, `cap_drop: [ALL]`, `no-new-privileges`, `ipc: none`, tmpfs `/run` and `/tmp` with `noexec,nosuid,nodev`, the `local` log driver with 3 files of 10 MB, and ports only on `127.0.0.1`, above 1024 |
+| Build context | In a copy of the repository, files that Git ignores (keys, certificates, `.env.local`, databases, `logs/`, `.grill/`, `.netrc`, SSH keys and others, also in upper case and with a suffix such as `.bak`) and files that Git versions (`x.md`, `x.yaml`) are planted in `cmd/`, `internal/`, `internal/config/`, `web/`, `web/src/`, `docs/`, `docs/sub/`, `deploy/`, `deploy/dev/` and `deploy/examples/`; files that an exception of `.dockerignore` would let back in (`id_rsa.pub`, `bait.go`, `x.key.go`, also deeper) are planted in `node_modules/`, `.cache/` and `.git/` of `cmd/`, `internal/`, `web/` and `web/src/`, and in `web/dist/` and `web/coverage/`. The whole build context is exported to a folder (`docker buildx build --output type=local` of a Dockerfile that only copies it, no image) and the `source` stage of the `Dockerfile` is listed: no file that Git ignores, and none of those folders, may reach either, and outside `cmd/`, `internal/` and `web/` both must hold exactly `go.mod`, `go.sum`, `deploy/dev/config.yaml`, `deploy/examples/config.yaml` and `docs/logging.md`; both hold every Go test file that Git lists in `cmd/`, `internal/` and `web/` |
+| Test stage | The stage `test` is built again without the build cache of that stage (`docker buildx build --target test --no-cache-filter test --output type=cacheonly`, no image): every package of `cmd/`, `internal/` and `web/` that has tests for Linux (`go list`) prints `ok`, with no `[no tests to run]` and no `[no test files]`. The step image-test of `make check` does not see these lines when the stage comes from the cache |
 | Image | `Config.User` is `10001:10001` and `Config.Healthcheck` runs `udns-server healthcheck` with the timing above; `docker export` shows no shell, no program other than the binary, the binary `0555` and owned by root, and `/data` owned by the service user; `udns-server config check` with `--env-file .env` accepts the environment |
 | Running group | The three servers become `healthy` within 30 seconds of their start; `docker inspect` shows the limits of specs/003 and the options in `HostConfig`, the health check of specs/003 with the timing above in `Config.Healthcheck` and ports only on `127.0.0.1`, above 1024 |
 | Process | From a helper container in the PID namespace of each server, `/proc/1/status` has Uid and Gid 10001, no capabilities (`CapEff`, `CapPrm`, `CapBnd`) and `NoNewPrivs` 1, the root is mounted `ro`, and `/proc/1/limits` has a hard limit of 8192 open files and a soft limit of 4096, or of 8191: the Go runtime raises the soft limit of a Go program to the hard limit minus one when it starts, so the hard limit is the one in force |
@@ -203,12 +245,14 @@ skips it). The step fails if any item fails for any service:
 | Exit criterion of F0 | Each server writes the line `started`, with the configuration file it read, to the standard output and to `/data/logs/service.log`; `docker compose stop` ends each one less than 10 seconds after SIGTERM, with exit code 0 and no SIGKILL. The times are printed |
 
 The values of specs/003 (the limits, the log driver and the health check) are written in the test, not read from
-`.env` or the Compose files, which are what it checks: raising a limit in `.env` fails the step. So are the stage
-`test`, the timing of the health check, the names of the speed block of `.dockerignore` and the files that may reach
-the build context outside `cmd/`, `internal/` and `web/` (`contextOutside`): a deliberate change to one of them
-changes the test in the same commit, and the failure says which variable of `test/containers/checks_test.go` to
-change. `make check` already runs these static checks on the `Dockerfile` and the `.dockerignore` of the repository
-(`TestRepositoryFiles`).
+`.env` or the Compose files, which are what it checks: raising a limit in `.env` fails the step. So are the whole
+`Dockerfile` (`wantDockerfile`), the stage `test`, the timing of the health check, the names of the speed block of
+`.dockerignore` and the files that may reach the build context outside `cmd/`, `internal/` and `web/`
+(`contextOutside`): a deliberate change to one of them changes the test in the same commit, and the failure says
+which variable of `test/containers/checks_test.go` to change. Whoever changes the `Dockerfile` updates
+`wantDockerfile` in the same commit, so the change shows in the review of the delivery (D-0053, "Limite da
+verificação do Dockerfile"). `make check` already runs these static checks on the `Dockerfile` and the
+`.dockerignore` of the repository (`TestRepositoryFiles`).
 
 The step uses its own names, so it never touches a development group that is running, nor another run of the step:
 the Compose project `udnscheck<random>`, the image `udns-server-check:<project>`, ports on `127.0.0.1` chosen by
@@ -253,19 +297,28 @@ the minimum. A package without statements, such as one with only constants, is s
 
 `make hooks` sets `core.hooksPath` to `.githooks`. Before each push, the hook:
 
-1. checks out each pushed commit in a clean temporary copy (a shared clone, which reuses the objects of the
-   repository, the Go caches and the npm cache) and links `.tools` in the copy to `.tools/` of the working tree, so the
-   tools never come from the environment nor from the commit (a commit that versions `.tools` is blocked);
-2. runs `make check` there, on the commit alone, through `scripts/check-env.sh` of the working tree: only the
-   environment variables listed [above](#what-may-change-the-steps) reach it, so `MAKEFLAGS`, `MAKEFILES`, `MAKE`,
-   `TOOLS_DIR`, `GOFLAGS`, `NODE_OPTIONS` and any other variable of the shell of the push change nothing;
-3. blocks the push unless `make check` ends with success and prints `check: all steps passed`.
+1. starts itself again with only the environment variables of `scripts/check-env.sh` (the list is repeated in the
+   hook, and `make check-selftest` compares the two), before any other command. Its first line, `#!/bin/sh -p`,
+   makes bash, the `/bin/sh` of macOS, ignore functions exported in the environment and `SHELLOPTS` (`noexec` would
+   run nothing and let the push through). So `GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG_*`, `MAKEFLAGS`, `MAKEFILES`,
+   `MAKE`, `TOOLS_DIR`, `GOFLAGS`, `NODE_OPTIONS` and any other variable of the shell of the push change nothing;
+2. takes the repository from its own location (the folder above `.githooks/`), and runs Git without the system and
+   global configuration, without `core.attributesFile` and the attributes of the system and of `HOME`, and without
+   hooks or fsmonitor;
+3. checks out each pushed commit in a clean temporary copy under `.cache/` (a shared clone, which reuses the objects of
+   the repository), then compares every file of the copy with the commit (`git ls-tree`): the same names, the same
+   contents (`git hash-object --no-filters`), the same executable bit, and no other file. A difference blocks the push;
+4. links `.tools` in the copy to `.tools/` of the working tree, so the tools never come from the environment nor from
+   the commit (a commit that versions `.tools` is blocked), and runs `make check` there: the `Makefile` and the
+   scripts of the copy, that is, of the commit, never those of the working tree;
+5. blocks the push unless `make check` ends with success and prints `check: all steps passed`.
 
-So uncommitted changes and untracked files never make a push pass: a commit that only compiles with a file you forgot
-to add is blocked. `git push origin other:main` checks `other`, not `HEAD`. The hook adds to `make check` the time of
-a fresh `npm ci` in the copy: measured between 3 and 26 seconds with the npm cache already filled (7 and 48 seconds
-for the same install in `make tools`), more on a loaded machine. The build context of the `image-test` step is also
-sent again from the copy.
+So uncommitted changes and untracked files never make a push pass, not even a changed `scripts/check-env.sh` or
+`Makefile`: a commit that only compiles with a file you forgot to add is blocked. `git push origin other:main` checks
+`other`, not `HEAD`. The hook adds to `make check` the time of a fresh `npm ci` in the copy: measured between 3 and 26
+seconds with the npm cache already filled (7 and 48 seconds for the same install in `make tools`), more on a loaded
+machine. The build context of the `image-test` step is also sent again from the copy. A push from a linked worktree
+(`git worktree add`) runs the hook of that worktree, with its `.tools/`.
 
 | Pushed ref | What the hook does |
 |---|---|

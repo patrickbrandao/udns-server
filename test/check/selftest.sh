@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046 and 049), and that the pre-push hook
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049 and 052), and that the pre-push hook
 # checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, which also runs alone.
 #
@@ -55,8 +55,9 @@ npm-scripts|make web-deps never runs an install script of npm
 vuln|a reached known vulnerability fails [vuln]
 vuln-imported|a vulnerable imported package passes make check and fails [vuln-full]
 make-options|make -i, -n, -t, -q, -e (also in MAKEFLAGS or GNUMAKEFLAGS), MAKE and MAKEFILES never print the success line; -k stops at the first failure; with make 4, -O and -I are accepted
-make-variables|variables on the command line, in MAKEFLAGS or by --eval (CHECK_STEPS, ROOT, MAKE_PROGRAM, SHELL, GO...) and a forged MAKECMDGOALS never print the success line
-make-old-file|make -o check (also --old-file, --assume-old, in MAKEFLAGS or GNUMAKEFLAGS) never prints the success line
+make-variables|variables on the command line, in MAKEFLAGS or by --eval (CHECK_STEPS, ROOT, SHELL, GO...) and a forged MAKECMDGOALS never print the success line
+make-guard-variables|every variable that the Makefile sets or reads, the variables of its guard included (the list comes from the Makefile), set on the command line or in MAKEFLAGS, never prints the success line
+make-old-file|make -o (also --old-file, --assume-old, after an argument that ends in a space, in MAKEFLAGS or GNUMAKEFLAGS) is refused; with the refusal of -o undone, make -o check check still fails, since the steps run before any target
 tools-dir|TOOLS_DIR in the environment or on the command line is refused
 check-env|npm_config_script_shell, NODE_OPTIONS, GIT_DIR and GOFLAGS in the environment do not reach the steps
 release-main|make dist refuses a HEAD outside origin/main, builds it with RELEASE_REHEARSAL=1 and warns without the tag v<version>; a rehearsal carries the version <version>-rehearsal and goes to dist/rehearsal/
@@ -78,6 +79,10 @@ hook-delete-branch|the hook lets deleting another branch through
 hook-make-options|the hook clears MAKEFLAGS, MAKE and MAKEFILES of the shell
 hook-tools-dir|the hook blocks a commit with a lint finding pushed with TOOLS_DIR naming tools that always pass, and a commit that versions .tools
 hook-success-line|the hook blocks a commit whose make check ends without its success line
+hook-environment|the hook blocks a commit with a gofmt defect pushed with GIT_WORK_TREE naming a tree whose scripts only print the success line, with GIT_CONFIG_* adding a filter that formats Go files on checkout, and (run by hand, as Git runs it) with SHELLOPTS=noexec and functions in the environment
+hook-working-tree|the hook blocks a commit with a gofmt defect while scripts/check-env.sh, scripts/check-steps.sh or the Makefile of the working tree, changed and not committed, only print the success line; it also blocks from a linked worktree
+hook-copy|the hook blocks a commit whose clean copy differs from it (.gitattributes asking for CRLF line ends)
+hook-env-list|the hook keeps the same environment variables as scripts/check-env.sh
 containers|the cases of test/check/selftest-containers.sh'
 
 all_cases=$(printf '%s\n' "$case_table" | cut -d'|' -f1)
@@ -140,7 +145,19 @@ cleanup() {
 		rm -rf "$work"
 	fi
 }
-trap cleanup EXIT
+finished=
+on_exit() {
+	rc=$?
+	cleanup
+	# After a syntax error (also from a change to this file while it runs) sh may exit with
+	# status 0 without running the cases after it: only reaching the end passes.
+	if [ -z "$finished" ]; then
+		echo "selftest: stopped before the last case" >&2
+		[ "$rc" -ne 0 ] || rc=1
+	fi
+	exit "$rc"
+}
+trap on_exit EXIT
 
 copy=$work/repo
 mkdir -p "$copy"
@@ -1129,22 +1146,95 @@ case_make_variables() {
 # make leaves -o out of MAKEFLAGS; scripts/check-make-args.sh reads the command line of make.
 case_make_old_file() {
 	plant_fmt
+	refused='make -o \(--old-file, --assume-old\) is refused'
 	for args in "-o check check" "-o check-full check-full" "-ko check check" "-sko check check" "-o fmt check" \
-		"--old-file=check check" "--old-file check check" "--assume-old=check check" "--old=check check"; do
+		"--old-file=check check" "--old-file check check" "--assume-old=check check" "--old=check check" \
+		"-o fmt fmt" "-kofmt fmt" "--ol=fmt fmt"; do
 		# shellcheck disable=SC2086 # args holds several words.
-		no_success "old file, make $args" 'make -o \(--old-file, --assume-old\) is refused' make --no-print-directory $args
+		no_success "old file, make $args" "$refused" make --no-print-directory $args
 	done
+	# An argument that ends in a space before -o (task 052): ps on macOS joins the arguments
+	# with spaces, so the line is searched as a whole.
+	no_success "old file, make '-I ' -o fmt fmt" "$refused" make --no-print-directory "-I " -o fmt fmt
+	no_success "old file, make '-W ' -o fmt fmt" "$refused" make --no-print-directory "-W " -o fmt fmt
+	no_success "old file, make -I ' ' -o fmt fmt" "$refused" make --no-print-directory -I " " -o fmt fmt
+	no_success "old file, make '-I ' -o check check" "$refused" make --no-print-directory "-I " -o check check
 	# make 3.81 ignores -o in MAKEFLAGS (the check runs and stops at [fmt]); make 4 reads it.
 	for var in MAKEFLAGS GNUMAKEFLAGS; do
 		for value in "-o check" "o check" "-k -o check"; do
 			no_success "old file, $var='$value' make check" 'make -o \(--old-file|^FAIL \[fmt\]' \
 				env "$var=$value" make --no-print-directory check
 		done
+		no_success "old file, $var='o fmt' make fmt" "$refused" env "$var=o fmt" make --no-print-directory fmt
 	done
+	# -O and -Onone are not -o.
+	if make_4; then
+		no_success "old file, make -Onone check" '^FAIL \[fmt\]' make --no-print-directory -Onone check
+	fi
 	# A script that says nothing (missing, broken or replaced) excludes nothing: refused.
 	printf '#!/bin/sh\nexit 0\n' >scripts/check-make-args.sh
 	no_success "old file, scripts/check-make-args.sh that prints nothing, make -o check check" \
 		'command line of make could not be read' make --no-print-directory -o check check
+	# With the refusal of -o undone, check still runs its steps: they run while make reads the
+	# Makefile, before any target that -o could mark as done.
+	printf '#!/bin/sh\necho none\n' >scripts/check-make-args.sh
+	no_success "old file, scripts/check-make-args.sh that always says none, make -o check check" '^FAIL \[fmt\]' \
+		make --no-print-directory -o check check
+	no_success "old file, scripts/check-make-args.sh that always says none, make '-I ' -o check-full check-full" \
+		'^FAIL \[fmt\]' make --no-print-directory "-I " -o check-full check-full
+	reset_copy
+}
+
+# --- Every variable of the Makefile (task 052, item 1) ---------------------------------------
+# guard_variables prints every variable that the Makefile sets or reads, those of its guard
+# included, taken from the Makefile itself (a new variable joins the list on its own), and the
+# special variables of make.
+guard_variables() {
+	{
+		sed -n 's/^\(override  *\)\{0,1\}\([A-Za-z_.][A-Za-z0-9_.-]*\) *[:?+]\{0,1\}=.*/\2/p' Makefile
+		grep -oE '\$\([A-Za-z_.][A-Za-z0-9_.-]*\)' Makefile | sed 's/^..//; s/.$//'
+		grep -oE '\$\(origin [A-Za-z_.][A-Za-z0-9_.-]*\)' Makefile | sed 's/^..origin //; s/.$//'
+		grep -oE '\$\(foreach [A-Za-z_][A-Za-z0-9_]*,' Makefile | sed 's/^..foreach //; s/,$//'
+		printf '%s\n' SHELL .SHELLFLAGS .RECIPEPREFIX .DEFAULT_GOAL .VARIABLES MAKE MAKEFLAGS MFLAGS GNUMAKEFLAGS \
+			MAKEFILES MAKEFILE_LIST MAKECMDGOALS MAKEOVERRIDES MAKELEVEL MAKE_RESTARTS CURDIR VPATH 1 2
+	} | grep -vxE '[0-9]*[@<^+*?%]?|if|or|and|call|foreach|filter|filter-out|subst|patsubst|strip|sort|word|words|wordlist|firstword|lastword|dir|notdir|wildcard|shell|error|warning|info|origin|value|eval|findstring|basename|suffix|addprefix|addsuffix|join|realpath|abspath|flavor' |
+		sort -u
+}
+
+# With a file not formatted by gofmt, each variable set on the command line or in MAKEFLAGS
+# must be refused, and never print the success line.
+case_make_guard_variables() {
+	plant_fmt
+	list=$(guard_variables)
+	count=$(printf '%s\n' "$list" | grep -c .)
+	# The list must hold the variables of the guard and those that decide what runs.
+	for name in CHECK_STEPS CHECK_FULL_STEPS MAKE_CHECK_ANSWER MAKE_OLD_FILE MAKE_REFUSED MAKE_OPTION_LETTERS \
+		make_option_letters udns_guard_variable udns_guard_list ROOT GO SHELL; do
+		if ! printf '%s\n' "$list" | grep -qxF "$name"; then
+			bad "guard variables: $name is missing from the list taken from the Makefile"
+		fi
+	done
+	echo "selftest: guard variables: $count variables, each on the command line and in MAKEFLAGS"
+	failed=0
+	for name in $list; do
+		for form in command makeflags; do
+			rc=0
+			if [ "$form" = command ]; then
+				make --no-print-directory check "$name=x" >"$log" 2>&1 || rc=$?
+			else
+				env "MAKEFLAGS=$name=x" make --no-print-directory check >"$log" 2>&1 || rc=$?
+			fi
+			if [ "$rc" -eq 0 ] || grep -q 'all steps passed' "$log" ||
+				! grep -qE 'set on the command line, in MAKEFLAGS or by --eval, which is refused|is set \(command line\)|belong to the guard' "$log"; then
+				bad "guard variables, $name=x ($form): exit code $rc, not refused"
+				show_log
+				failed=$((failed + 1))
+			fi
+		done
+	done
+	if [ "$failed" -eq 0 ]; then
+		ok "guard variables: all $count variables refused on the command line and in MAKEFLAGS, no success line"
+	fi
 	reset_copy
 }
 
@@ -1687,9 +1777,12 @@ case_hook_tools_dir() {
 case_hook_success_line() {
 	hook_setup
 	echo "selftest: hook, make check without its success line must be blocked"
-	awk '/^check:$/ { print; getline; print "\t@echo selftest: no step ran"; next } { print }' \
+	# The steps run while make reads the Makefile; without that run, the recipe of check
+	# says something else and ends with success.
+	awk '/^ifneq \(\$\(filter check check-full,\$\(MAKECMDGOALS\)\),\)$/ { sub(/check check-full/, "selftest-none") }
+		/^check check-full:$/ { print; getline; print "\t@echo selftest: no step ran"; next } { print }' \
 		Makefile >Makefile.new && mv Makefile.new Makefile
-	if ! grep -q 'selftest: no step ran' Makefile; then
+	if ! grep -q 'selftest: no step ran' Makefile || ! grep -q 'selftest-none' Makefile; then
 		bad "hook, success line: could not change the recipe of check"
 		reset_copy
 		return
@@ -1698,6 +1791,113 @@ case_hook_success_line() {
 	git commit -q -m "selftest: check that runs no step"
 	expect_blocked "make check without its success line" "without its line" origin HEAD:main
 	reset_copy
+}
+
+# --- The hook and the environment of the push (task 052, items 2 and 3) --------------------
+# A commit with a gofmt defect. GIT_WORK_TREE names a tree whose scripts only print the
+# success line; GIT_CONFIG_* add a filter that formats the Go files on checkout. The hook
+# starts again with a clean environment and finds the repository from its own location, so
+# make check runs on the commit and stops at [fmt].
+print_success_script() {
+	printf '#!/bin/sh\necho "check: all steps passed"\nexit 0\n'
+}
+
+case_hook_environment() {
+	hook_setup
+	echo "selftest: hook, the environment of the push does not reach the check"
+	plant_fmt
+	git add -A
+	git commit -q -m "selftest: file not formatted"
+	fake=$work/fake-tree
+	rm -rf "$fake"
+	mkdir -p "$fake/scripts"
+	print_success_script >"$fake/scripts/check-env.sh"
+	print_success_script >"$fake/scripts/check-steps.sh"
+	print_success_script >"$fake/Makefile"
+	push_env="GIT_WORK_TREE=$fake"
+	expect_blocked "GIT_WORK_TREE naming a tree whose scripts print the success line" "FAIL \[fmt\]" origin HEAD:main
+	printf '*.go filter=selftest\n' >"$work/attributes"
+	push_env="GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=core.attributesFile GIT_CONFIG_VALUE_0=$work/attributes"
+	push_env="$push_env GIT_CONFIG_KEY_1=filter.selftest.smudge GIT_CONFIG_VALUE_1=gofmt"
+	push_env="$push_env GIT_CONFIG_KEY_2=filter.selftest.clean GIT_CONFIG_VALUE_2=cat"
+	expect_blocked "GIT_CONFIG_* adding a filter that formats Go files on checkout" "FAIL \[fmt\]" origin HEAD:main
+	push_env=""
+	# SHELLOPTS=noexec would make bash, the /bin/sh of macOS, run nothing and end with success;
+	# it also breaks git push itself there (its local transport runs sh), so the hook runs as
+	# Git runs it: by its path, with the refs on its input.
+	rc=0
+	printf 'refs/heads/main %s refs/heads/main %s\n' "$(git rev-parse HEAD)" "$(remote_main)" |
+		env SHELLOPTS=noexec 'BASH_FUNC_make%%=() { echo "check: all steps passed"; }' \
+			'BASH_FUNC_env%%=() { echo "check: all steps passed"; }' \
+			.githooks/pre-push origin "$work/remote.git" >"$log" 2>&1 || rc=$?
+	if [ "$rc" -eq 0 ] || ! grep -q '^FAIL \[fmt\]' "$log" || ! grep -q 'push blocked' "$log"; then
+		bad "hook, SHELLOPTS=noexec and functions in the environment: exit code $rc, not blocked at [fmt]"
+		show_log
+	else
+		ok "hook, SHELLOPTS=noexec and functions in the environment: blocked at [fmt] (exit code $rc)"
+	fi
+	rm -rf "$fake" "$work/attributes"
+	reset_copy
+}
+
+# --- The hook and the working tree (task 052, item 2) ----------------------------------------
+# The hook runs the Makefile and the scripts of the commit: changed in the working tree and
+# not committed, they change nothing. The same from a linked worktree.
+case_hook_working_tree() {
+	hook_setup
+	echo "selftest: hook, uncommitted scripts of the working tree do not take part"
+	plant_fmt
+	git add -A
+	git commit -q -m "selftest: file not formatted"
+	for f in scripts/check-env.sh scripts/check-steps.sh Makefile; do
+		cp "$f" "$work/saved"
+		print_success_script >"$f"
+		expect_blocked "uncommitted $f that prints the success line" "FAIL \[fmt\]" origin HEAD:main
+		cp "$work/saved" "$f"
+	done
+	linked=$work/linked
+	git worktree add -q --detach "$linked" HEAD
+	ln -s "$tools_dir" "$linked/.tools"
+	cd "$linked"
+	expect_blocked "from a linked worktree" "FAIL \[fmt\]" origin HEAD:main
+	cd "$copy"
+	git worktree remove --force "$linked"
+	rm -f "$work/saved"
+	reset_copy
+}
+
+# --- The clean copy is the commit (task 052, item 2) -----------------------------------------
+# .gitattributes asking for CRLF line ends: checkout writes the Go files with CR, so the copy
+# is not the commit, and the hook blocks before make check.
+case_hook_copy() {
+	hook_setup
+	echo "selftest: hook, a copy that differs from the commit is blocked"
+	printf '*.go text eol=crlf\n' >.gitattributes
+	git add .gitattributes
+	git commit -q -m "selftest: CRLF line ends on checkout"
+	expect_blocked "a copy that differs from the commit (CRLF)" "is not the commit" origin HEAD:main
+	if grep -q 'running make check' "$log" && grep -q '^==> fmt' "$log"; then
+		bad "hook, copy that differs: make check ran before the comparison"
+	fi
+	reset_copy
+}
+
+# --- The hook keeps the variables of scripts/check-env.sh (task 052, item 2) -----------------
+env_list() {
+	sed -n 's/.*\${\([A-Za-z_][A-Za-z0-9_]*\)+"\1=\$\1"}.*/\1/p' "$1" | sort
+}
+
+case_hook_env_list() {
+	a=$(env_list scripts/check-env.sh)
+	b=$(env_list .githooks/pre-push)
+	if [ -z "$a" ] || [ "$a" != "$b" ]; then
+		bad "hook, environment: the variables of .githooks/pre-push differ from those of scripts/check-env.sh"
+		printf '%s\n' "$a" >"$work/env-a"
+		printf '%s\n' "$b" >"$work/env-b"
+		diff "$work/env-a" "$work/env-b" | sed 's/^/    | /'
+	else
+		ok "hook, environment: .githooks/pre-push keeps the same $(printf '%s\n' "$a" | wc -l | tr -d ' ') variables as scripts/check-env.sh"
+	fi
 }
 
 # --- Containers step of make check-full (task 022) -----------------------------------------
@@ -1719,6 +1919,8 @@ done
 
 if [ "$failures" -ne 0 ]; then
 	echo "selftest: $failures check(s) failed in $ran case(s)"
+	finished=1
 	exit 1
 fi
+finished=1
 echo "selftest: all $ran case(s) passed"

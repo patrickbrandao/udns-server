@@ -59,6 +59,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   of `COPY` and `ADD`, tabs and control characters); `make check-full` requires every Go test file in the build
   context and an `ok` from every package with tests in the test stage of the image, and takes the lines of the speed
   block of `.dockerignore` in any order.
+- Local verification: `make check` and `make check-full` run their steps while `make` reads the `Makefile`, so no
+  option that skips recipes can end them with success; variables of the guard of the `Makefile` are refused too, and
+  `-o` is found in the whole command line; the `pre-push` hook starts again with a clean environment, ignores
+  `GIT_WORK_TREE`, `GIT_CONFIG_*`, `SHELLOPTS` and exported shell functions, compares the clean copy with the commit,
+  and runs the `Makefile` and scripts of the commit, never those of the working tree.
 
 ### Fixed
 
