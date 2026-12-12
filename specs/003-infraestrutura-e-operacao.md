@@ -69,7 +69,7 @@ Regras do IP do cliente:
 | Usuário | 10001, sem root, `cap_drop: ALL`, `no-new-privileges` |
 | IPC | nenhuma: sem `/dev/shm`, sem filas POSIX e sem IPC System V (D-0053) |
 | Logs do Docker | driver `local`, 3 arquivos de 10 MB |
-| Saúde | `udns-server healthcheck` |
+| Saúde | `udns-server healthcheck`, a cada 10 s, com limite de 5 s e 3 tentativas (D-0053) |
 
 **Exceção registrada (D-0028):** em produção, o host publica 53, 80, 443 e 853, abaixo de 1024.
 

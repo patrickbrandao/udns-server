@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 049 entregue (9c364ac): estágio `test` do Dockerfile fixado por texto exato e linhagem do binário, verificação estática e iscas do bloco de velocidade do `.dockerignore`, `[ignored]` só aceita `.DS_Store`, pacote que termina `ok` sem executar teste reprova (`NO TESTS`), `test-exec.sh` decide pela pasta do pacote, ensaio de versão marcado (`-rehearsal`, pasta própria), tempos do `HEALTHCHECK` fixos, `TestRepositoryFiles` no `make check`.
 - 2026-12-12: tarefa 051 entregue (20b832d): o registro `configuration reloaded` entra na fila antes de o nível novo valer (no nível em uso quando ele é `warn` ou `error` — escolha do implementador, em avaliação na revisão), todas as esperas dos testes de `cmd/` com limite, `portTaken` não lê FIFO, teste que proíbe gancho de teste em produção, mensagem diagnóstica em `TestProcessShutdownStuckFile`.
 - 2026-12-12: tarefa 046 entregue (59f4a39): `make` recusa variáveis vindas da linha de comando, de `MAKEFLAGS` e de `--eval` (menos as cinco de release nos alvos de release), `-o`, `MAKECMDGOALS` forjado e `TOOLS_DIR`; as etapas de `check` rodam com `env -i` e uma lista fixa de variáveis (`scripts/check-env.sh`), também no gancho; `-O` aceito no make 4; selftest mostra o teste que falhou. Selftest completo: 50 casos, 0 reprovados; `make check-full` passou. Consequência: cada worktree precisa do próprio `make tools`.
 - 2026-12-12: tarefa 047 entregue (a4d9ef3 e d1d482c): SIGHUP que chega depois do pedido de encerramento não causa releitura (leitura já feita é descartada), testes que travavam reprovam em 5 s, caso do caminho de arquivo de segredo dado ≠ resolvido, mensagens próprias para `%YAML` sem `---`.
@@ -62,12 +63,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 049 | revisor | despachada em 2026-12-12 |
+| 052 | revisor | despachada em 2026-12-12 |
 | 050 | dados | despachada em 2026-12-12 |
 | 053 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
+- 049 (commit 9c364ac): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 045.
@@ -188,7 +190,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(049, 050, 053 em andamento); fila: 052 (depende da 049). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(050, 052, 053 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

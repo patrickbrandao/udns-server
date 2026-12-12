@@ -177,6 +177,9 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   `configuration not reloaded` (nível `error`). Motivo: `log.level` é o filtro do operador, e um evento normal
   não sai como `warn` nem `error` (no syslog remoto, severidade 3 ou 4), o que dispararia alertas a cada SIGHUP
   periódico.
+- **Tempos da verificação de saúde da imagem (2026-12-12, tarefa 049):** o `HEALTHCHECK` da imagem usa intervalo de
+  10 s, limite de 5 s por execução, período inicial de 10 s com intervalo de 1 s e 3 tentativas. O Compose de
+  exemplo herda os valores da imagem. A verificação dos contêineres exige exatamente esses valores.
 
 ## Motivo
 
