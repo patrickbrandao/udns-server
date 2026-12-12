@@ -116,7 +116,7 @@ func TestFileStructureProblems(t *testing.T) {
 		{"_file of a non-secret", "dns:\n  listen_file: /x\n", "config.yaml:2:3", "dns", "unknown key in this section"},
 		{"duplicate key", "dns:\n  rate_limit: 1\n  rate_limit: 2\n", "config.yaml:3:3", "dns.rate_limit", "defined twice; the first is at line 2"},
 		{"top level list", "- a\n- b\n", "config.yaml:1:1", "", "the top level must be a mapping"},
-		{"section as value", "dns: 53\n", "config.yaml:1:6", "dns", "dns must be a mapping"},
+		{"section as value", "dns: 53\n", "config.yaml:1:6", "dns", "must be a mapping of keys"},
 		{"mapping as value", "dns:\n  listen:\n    port: 53\n", "config.yaml:2:3", "dns.listen", "expected a single value"},
 		{"list as single value", "dns:\n  listen: [\":53\"]\n", "config.yaml:2:3", "dns.listen", "expected a single value"},
 		{"nested list item", "dns:\n  rate_limit_exempt:\n    - [10.0.0.0/8]\n", "config.yaml:3:7", "dns.rate_limit_exempt", "single values"},

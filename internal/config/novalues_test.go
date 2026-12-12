@@ -18,14 +18,17 @@ import (
 // in any text field of a Problem (Where, Key and Message), in a warning, in the source
 // of an entry, nor in the shown value of a secret. The value of a key that is not
 // secret, in a valid configuration, is shown by Entries on purpose, and is not
-// checked.
+// checked, except by TestValidSwallowsAlwaysFail: since task 027 no value can swallow
+// the lines below it and leave the configuration valid. No text of the result may
+// hold a control character or a line break either (unsafeLeaks).
 
 // markerWindows are the parts of leakBody looked for; see leakWindows.
 var markerWindows = leakWindows()
 
-// markerLeaks returns the places of a Load result that repeat part of the marker.
+// markerLeaks returns the places of a Load result that repeat part of the marker,
+// and the texts that hold a control character or a line break (unsafeLeaks).
 func markerLeaks(c *Config, err error) []string {
-	var out []string
+	out := unsafeLeaks(c, err)
 	look := func(what, text string) {
 		for _, w := range markerWindows {
 			if strings.Contains(text, w) {
@@ -349,17 +352,18 @@ func TestReviewedValueLeaks(t *testing.T) {
 		where, key string
 		msg        string
 	}{
-		// 1. a value that is not secret swallows the line of the secret
-		{yaml: "admin:\n  username: \"root\n  password: " + m + "\"\n", where: "config.yaml:2:3", key: "admin.username",
-			msg: "invalid user name: it contains spaces or control characters"},
-		{yaml: "admin:\n  username:\n    root\n    " + m + "\n", where: "config.yaml:2:3", key: "admin.username",
+		// 1. a value that is not secret swallows the line of the secret; since task 027 the
+		// value is refused for spanning more than one line, at the position where it starts
+		{yaml: "admin:\n  username: \"root\n  password: " + m + "\"\n", where: "config.yaml:2:13", key: "admin.username",
 			msg: "the value spans more than one line"},
-		{yaml: "log:\n  level: info\n    " + m + "\n", where: "config.yaml:2:3", key: "log.level",
-			msg: "unknown log level; use debug, info, warn or error"},
-		{yaml: "admin:\n  username: |\n    root\n    password: " + m + "\n", where: "config.yaml:2:3", key: "admin.username",
-			msg: "invalid user name"},
-		{yaml: "server:\n  name: \"ns1\nadmin:\n  password: " + m + "\nlog:\n  level: info\"\n", where: "config.yaml:2:3",
-			key: "server.name", msg: "invalid server name; use a host name"},
+		{yaml: "admin:\n  username:\n    root\n    " + m + "\n", where: "config.yaml:3:5", key: "admin.username",
+			msg: "the value spans more than one line"},
+		{yaml: "log:\n  level: info\n    " + m + "\n", where: "config.yaml:2:10", key: "log.level",
+			msg: "the value spans more than one line"},
+		{yaml: "admin:\n  username: |\n    root\n    password: " + m + "\n", where: "config.yaml:2:13", key: "admin.username",
+			msg: "the value spans more than one line"},
+		{yaml: "server:\n  name: \"ns1\nadmin:\n  password: " + m + "\nlog:\n  level: info\"\n", where: "config.yaml:2:9",
+			key: "server.name", msg: "the value spans more than one line"},
 		// 2. the name of an unknown key
 		{yaml: "admin:\n  username: root\n  password:\n  " + m + ":\n", where: "config.yaml:4:3", key: "admin",
 			msg: "unknown key in this section"},
@@ -422,20 +426,82 @@ func TestMessageHelpers(t *testing.T) {
 	}
 }
 
-// A value that swallows the lines below it gets a hint; one on a single line, with
-// comments and blank lines after it, does not.
-func TestMultilineHint(t *testing.T) {
-	const hint = "the value spans more than one line"
-	_, err := load(t, "log:\n  level: \"info\n    x\"\n", nil)
-	wantProblem(t, err, "config.yaml:2:3", "log.level", hint)
-	_, err = load(t, "log:\n  level: loud\n  # comment\n\nhttp:\n  listen: \":80\"\n", nil)
-	wantProblem(t, err, "config.yaml:2:3", "log.level", "unknown log level")
-	if strings.Contains(err.Error(), hint) {
-		t.Errorf("hint on a single line: %v", err)
+// TestValidSwallowsAlwaysFail gives every key of the schema, and the _file form of
+// every secret, a value that swallows the lines below it while the file stays valid
+// YAML: a quote closed lines below, a plain value that goes on below, blocks, a tag,
+// an escaped line break and the line breaks that YAML reads besides LF. The marker sits
+// in the swallowed lines. Before task 027 a path or a prefix took it as its value, and
+// the keys below vanished. Now the result is always an error, without the marker, and
+// no key vanishes without one (task 027).
+func TestValidSwallowsAlwaysFail(t *testing.T) {
+	const m = leakBody
+	start := map[string]string{}
+	for _, kc := range keyCases {
+		start[kc.key] = kc.envVal
 	}
-	_, err = load(t, "dns:\n  rate_limit_exempt:\n    - 192.0.2.0/24\n    - x\n", nil)
-	wantProblem(t, err, "config.yaml:4:7", "dns.rate_limit_exempt", "item 2: invalid network")
-	if strings.Contains(err.Error(), hint) {
-		t.Errorf("hint on a sequence: %v", err)
+	var cases []markerCase
+	for i := range fields {
+		f := &fields[i]
+		names := []string{f.key}
+		if f.secret {
+			names = append(names, f.key+fileSuffix)
+		}
+		for _, key := range names {
+			section, name := splitKey(key)
+			head, ind := yamlSection(section)
+			deeper := ind + "  "
+			v := start[f.key]
+			if key != f.key {
+				v = "/run/secrets/x"
+			}
+			swallowed := "admin:\n  username: root\n  password: " + m
+			bodies := []string{
+				"\"" + v + "\n" + swallowed + "\"\n",
+				"'" + v + "\n" + swallowed + "'\n",
+				"\"" + v + "\n# password: " + m + "\"\n",
+				"\"" + v + "\n\n" + deeper + m + "\"\n",
+				v + "\n" + deeper + m + "\n",
+				"|\n" + deeper + v + "\n" + deeper + m + "\n",
+				"|-\n" + deeper + v + m + "\n",
+				">\n" + deeper + v + "\n" + deeper + m + "\n",
+				"!!str \"" + v + "\n" + swallowed + "\"\n",
+				"!!str\n" + deeper + v + m + "\n",
+				"\"" + v + "\\\n" + deeper + m + "\"\n",
+				"\"" + v + "\u2028" + m + "\"\n",
+				"'" + v + "\r" + m + "'\n",
+				"\"" + v + "\u0085" + m + "\"\n",
+			}
+			if f.list && key == f.key {
+				bodies = append(bodies,
+					"\n"+deeper+"- \""+v+"\n"+deeper+"  "+m+"\"\n",
+					"[\""+v+"\n"+deeper+m+"\"]\n")
+			}
+			for _, body := range bodies {
+				text := head + ind + name + ": " + body
+				cases = append(cases, markerCase{name: strconv.Quote(text), yaml: text})
+			}
+		}
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, mc := range cases {
+		if err := os.WriteFile(path, []byte(mc.yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(env{}.options(path))
+		for _, leak := range markerLeaks(c, err) {
+			t.Errorf("%s: %s repeats the value", mc.name, leak)
+		}
+		if err != nil {
+			continue
+		}
+		for _, e := range c.Entries() {
+			for _, w := range markerWindows {
+				if strings.Contains(e.Value, w) {
+					t.Errorf("%s: %s shows %q", mc.name, e.Key, e.Value)
+					break
+				}
+			}
+		}
+		t.Errorf("%s: accepted", mc.name)
 	}
 }

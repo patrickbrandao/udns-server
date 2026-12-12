@@ -71,7 +71,8 @@ UDNS_SYNC_GROUP_SECRET_FILE=/run/secrets/group_secret
 ## Validation
 
 The server does not start with an invalid configuration. Every problem is reported at once, with where it was found
-(file, line and column, or variable name) and why:
+(file, line and column, or variable name) and why. Problems of the file come first, in the order of its lines, and
+then the others:
 
 ```text
 invalid configuration:
@@ -83,11 +84,18 @@ invalid configuration:
 Refused:
 
 - an unknown key in the file, or an unknown `UDNS_*` variable;
+- a value that spans more than one line of the file, in any key: a quote left open, a line indented below its key,
+  or a block scalar (`|` or `>`), even of a single line; no key needs such a value, and that is how the value of one
+  key swallows the lines below it, a secret among them. Lists may still be written as YAML sequences, one item per
+  line, and CR LF line ends are accepted;
+- in the value of a key that is not secret, from the file or from a variable: a control character (tab included),
+  a line break, a line or paragraph separator (U+2028, U+2029), a mark that changes the direction of the text, or
+  bytes that are not UTF-8 text; secrets are not checked for those, and are never shown;
 - a key defined twice, YAML anchors and aliases, and more than one YAML document;
 - an explicit YAML tag that does not match the key, such as `!!binary`, or `!!int` on a name; `!!str` and `!!null`
   are accepted everywhere, `!!int` on numbers and `!!bool` on booleans; `!!null` with a value, as in `!!null text`,
   is refused, because YAML would discard the value;
-- a configuration file that is not a regular file;
+- a configuration file that is not a regular file, or that is UTF-16 text instead of UTF-8;
 - an invalid value, even in the file when a variable overrides it;
 - combinations that make no sense, listed below.
 
@@ -115,15 +123,19 @@ its own reads as a key. A message gives instead:
   list, its number, counted from 1 without the empty items, and its line and column when the list is a YAML
   sequence;
 - why the value was refused and, when it helps, the values accepted, as in
-  `unknown log level; use debug, info, warn or error`;
-- when a refused value takes more than one line of the file, a note to check for a quote left open or a wrong
-  indentation.
+  `unknown log level; use debug, info, warn or error`; for a value of more than one line, the position where it
+  starts and `the value spans more than one line of the file`, with a note to check for a quote left open or a
+  wrong indentation.
 
-Names of known keys, names of variables, unknown `UDNS_*` variables included, and the path of the configuration file
-itself (`--config` or `UDNS_CONFIG`) are shown. The path in a `_file` form is not: the message names the key or the
+Names of known keys, names of variables, and the path of the configuration file itself (`--config` or
+`UDNS_CONFIG`) are shown. The name of an unknown `UDNS_*` variable is shown only when it has only uppercase letters,
+digits and `_`; the others are only counted, as in `a variable whose name starts with UDNS_ has characters other
+than uppercase letters, digits and "_"`, so that a line break or an escape sequence in a name cannot forge a line
+of the output. The path in a `_file` form is not: the message names the key or the
 variable that holds it and the reason, such as `the secret file named by UDNS_ADMIN_PASSWORD_FILE does not exist`,
 `cannot be read: permission denied`, `is not a regular file: it is a directory`, `is larger than 64KB`, `is empty`
-or `has more than one line`. A YAML syntax error gives only the line, the column and the kind of error. After 50
+or `has more than one line`. A YAML syntax error gives only the line, the column and the kind of error: a tab in the indentation is named, and a
+quote never closed is reported where it opens. After 50
 problems, the rest are only counted, in a last line.
 
 The values themselves are shown only by `udns-server config check`, for a valid configuration, and never for

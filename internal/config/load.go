@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -71,8 +74,6 @@ type value struct {
 	where string   // file:line:column or variable name
 	// itemWhere holds the file:line:column of each item of a YAML sequence.
 	itemWhere []string
-	// multiline is set for a value of the file that takes more than one line.
-	multiline bool
 	// secretFile is the file that holds a secret given in the _file form, and
 	// fileForm the key or the variable that named it.
 	secretFile string
@@ -81,32 +82,84 @@ type value struct {
 
 // loader holds the state of one Load call.
 type loader struct {
-	opts     Options
-	cfg      *Config
+	opts Options
+	cfg  *Config
+	// path is the configuration file read, found or not.
+	path     string
 	problems []Problem
+	// order holds the place of each problem in the file, to keep them in the order of
+	// the file.
+	order []place
 	// omitted counts the problems beyond maxProblems.
 	omitted int
 	file    map[string]value
 	env     map[string]value
 	// fileHasSecret is set when the configuration file holds a secret value itself.
 	fileHasSecret bool
-	// lines are the lines of the configuration file.
-	lines []string
+	// src is the text of the configuration file.
+	src *fileText
 }
 
-// problem records why the configuration is refused. Past maxProblems it only
-// counts, and every text is cut, so that a wrong file cannot make the error output
+// place is where a problem was found in the configuration file: its line and
+// column, or nowhere in the file (inFile false).
+type place struct {
+	inFile    bool
+	line, col int
+}
+
+// before reports whether a problem at p is listed before one at q: problems of the
+// file come first, by line and column, and the others after them.
+func (p place) before(q place) bool {
+	switch {
+	case p.inFile != q.inFile:
+		return p.inFile
+	case p.line != q.line:
+		return p.line < q.line
+	}
+	return p.col < q.col
+}
+
+// placeOf finds the line and column in a "file:line:column" place, or in the first
+// of a list of them.
+func (l *loader) placeOf(where string) place {
+	rest, ok := strings.CutPrefix(where, l.path+":")
+	if !ok || l.path == "" {
+		return place{}
+	}
+	rest, _, _ = strings.Cut(rest, ",")
+	lineText, colText, _ := strings.Cut(rest, ":")
+	line, err1 := strconv.Atoi(lineText)
+	col, err2 := strconv.Atoi(colText)
+	if err1 != nil || err2 != nil {
+		return place{}
+	}
+	return place{inFile: true, line: line, col: col}
+}
+
+// problem records why the configuration is refused. Problems are kept in the order
+// of the file, by line and column, and the others after them in the order found.
+// Past maxProblems only the first ones in that order are kept, the others are
+// counted, and every text is cut, so that a wrong file cannot make the error output
 // grow without bound.
 func (l *loader) problem(where, key, format string, a ...any) {
-	if len(l.problems) >= maxProblems {
+	at := l.placeOf(where)
+	i := sort.Search(len(l.order), func(i int) bool { return at.before(l.order[i]) })
+	if i >= maxProblems {
 		l.omitted++
 		return
 	}
-	l.problems = append(l.problems, Problem{
+	p := Problem{
 		Where:   clip(where, maxField),
 		Key:     clip(key, maxField),
 		Message: clip(fmt.Sprintf(format, a...), maxField),
-	})
+	}
+	l.problems = slices.Insert(l.problems, i, p)
+	l.order = slices.Insert(l.order, i, at)
+	if len(l.problems) > maxProblems {
+		l.problems = l.problems[:maxProblems]
+		l.order = l.order[:maxProblems]
+		l.omitted++
+	}
 }
 
 func (l *loader) warn(format string, a ...any) {
@@ -125,6 +178,7 @@ func Load(o Options) (*Config, error) {
 	}
 
 	path, explicit := ResolvePath(o)
+	l.path = path
 	l.readFile(path, explicit)
 	l.readEnv()
 	l.apply()
@@ -163,7 +217,13 @@ func (l *loader) readFile(path string, explicit bool) {
 		return
 	}
 	l.cfg.Path = path
-	l.lines = strings.Split(string(data), "\n")
+	// The YAML reader also reads UTF-16, which the checks of the text of the file below
+	// do not.
+	if bytes.HasPrefix(data, []byte{0xfe, 0xff}) || bytes.HasPrefix(data, []byte{0xff, 0xfe}) {
+		l.problem(path, "", "the configuration file is UTF-16 text; save it as UTF-8")
+		return
+	}
+	l.src = newFileText(data)
 
 	var doc yaml.Node
 	if err := yaml.Load(data, &doc); err != nil {
@@ -172,7 +232,7 @@ func (l *loader) readFile(path string, explicit bool) {
 		if yaml.Unmarshal(data, &first) == nil && first.Kind == 0 {
 			return
 		}
-		where, msg := syntaxProblem(path, data, err)
+		where, msg := syntaxProblem(path, l.src, err)
 		l.problem(where, "", "%s", msg)
 		return
 	}
@@ -181,7 +241,7 @@ func (l *loader) readFile(path string, explicit bool) {
 		!nullWithValue(doc.Content[0])) {
 		return
 	}
-	l.walk(path, doc.Content[0], "", len(l.lines)+1)
+	l.walk(path, doc.Content[0], "")
 
 	if l.fileHasSecret && info.Mode().Perm()&0o077 != 0 {
 		l.warn("%s holds secrets and other users can access it (mode %04o); restrict it with chmod 600",
@@ -214,28 +274,24 @@ func position(path string, n *yaml.Node) string {
 	return fmt.Sprintf("%s:%d:%d", path, n.Line, n.Column)
 }
 
-// walk reads one mapping of the file. end is the line of what follows the mapping in
-// the file.
-func (l *loader) walk(path string, n *yaml.Node, prefix string, end int) {
+// walk reads one mapping of the file.
+func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 	if n.Kind != yaml.MappingNode {
 		if nullWithValue(n) {
 			l.problem(position(path, n), prefix, "%s", errNullWithValue)
 			return
 		}
-		what := prefix
-		if what == "" {
-			what = "the top level"
+		// The key of the problem names the section; the message does not repeat it.
+		msg := "must be a mapping of keys"
+		if prefix == "" {
+			msg = "the top level must be a mapping of keys"
 		}
-		l.problem(position(path, n), prefix, "%s must be a mapping of keys", what)
+		l.problem(position(path, n), prefix, "%s", msg)
 		return
 	}
 	seen := map[string]*yaml.Node{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], n.Content[i+1]
-		next := end
-		if i+2 < len(n.Content) {
-			next = n.Content[i+2].Line
-		}
 		if k.Kind != yaml.ScalarNode || (k.Style&yaml.TaggedStyle != 0 && k.Tag != "!!str") {
 			l.problem(position(path, k), prefix, "keys must be plain names")
 			continue
@@ -264,7 +320,7 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string, end int) {
 		case strings.Contains(k.Value, "."):
 			l.problem(position(path, k), key, "unknown key; write sections as nested mappings, not dotted names")
 		case isKey:
-			l.fileValue(path, key, f, k, v, l.spansLines(v.Line, next))
+			l.fileValue(path, key, f, k, v)
 		case sectionIndex[key]:
 			if !l.checkTag(path, key, v, "!!map", "!!null") {
 				continue
@@ -272,21 +328,29 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string, end int) {
 			if v.Kind == yaml.ScalarNode && v.Tag == "!!null" && !nullWithValue(v) {
 				continue
 			}
-			l.walk(path, v, key, next)
+			l.walk(path, v, key)
 		}
 	}
 }
 
-// spansLines reports whether a value that starts at line start goes on past it: a
-// line before next, the line of what follows the value, holds more than a comment.
-func (l *loader) spansLines(start, next int) bool {
-	for line := min(next-1, len(l.lines)); line > start; line-- {
-		if t := strings.TrimSpace(l.lines[line-1]); t != "" && !strings.HasPrefix(t, "#") {
-			return true
-		}
+// oneLine refuses a scalar of the file that takes more than one line (see fileText).
+// The problem gives the position where the value starts.
+func (l *loader) oneLine(path, key string, n *yaml.Node) bool {
+	if !l.src.spans(n) {
+		return true
 	}
+	l.problem(position(path, n), key, "%s", errSpansLines)
 	return false
 }
+
+// errSpansLines refuses a value that takes more than one line of the file.
+const errSpansLines = "the value spans more than one line of the file, which no key accepts: check for a quote " +
+	"left open or a wrong indentation, and write the value on one line, without | or >"
+
+// errUnsafeText refuses a value of a key that is not secret with a character that
+// could forge a line of the output or drive the terminal.
+const errUnsafeText = "the value holds a control character, a line break or a mark that changes the direction " +
+	"of the text, or is not UTF-8 text; remove it"
 
 // unknownKey refuses a key of the file that is neither a key nor a section, without
 // repeating its name.
@@ -302,7 +366,7 @@ func (l *loader) unknownKey(where, section string, dotted bool) {
 }
 
 // fileValue records the value of a key of the file.
-func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node, multiline bool) {
+func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node) {
 	where := position(path, k)
 	if v.Kind == yaml.AliasNode || v.Anchor != "" {
 		l.problem(where, key, "anchors and aliases are not supported")
@@ -315,8 +379,8 @@ func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node, multilin
 		return
 	}
 
-	// Only a single value can swallow lines; a YAML sequence takes several lines anyway.
-	val := value{where: where, multiline: multiline && v.Kind == yaml.ScalarNode}
+	// A YAML sequence takes several lines; each of its items must take only one.
+	val := value{where: where}
 	switch {
 	case f.list && !isFileForm && v.Kind == yaml.SequenceNode:
 		if !l.checkTag(path, key, v, "!!seq") {
@@ -328,13 +392,16 @@ func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node, multilin
 				l.problem(position(path, item), key, "list items must be single values")
 				return
 			}
-			if !l.checkTag(path, key, item, "!!str") {
+			if !l.oneLine(path, key, item) || !l.checkTag(path, key, item, "!!str") {
 				return
 			}
 			val.items = append(val.items, item.Value)
 			val.itemWhere = append(val.itemWhere, position(path, item))
 		}
 	case v.Kind == yaml.ScalarNode:
+		if !l.oneLine(path, key, v) {
+			return
+		}
 		allowed := []string{"!!str", "!!null"}
 		if !isFileForm && f.tag != "" {
 			allowed = append(allowed, f.tag)
@@ -423,12 +490,40 @@ func (l *loader) readEnv() {
 		}
 	}
 
+	hidden := 0
 	for _, kv := range l.opts.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(name, "UDNS_") && !known[name] {
-			l.problem(clip(name, maxEcho), "", "unknown variable; see the list of variables in the configuration documentation")
+		if !strings.HasPrefix(name, "UDNS_") || known[name] {
+			continue
+		}
+		// A name with other characters, a line break or an escape sequence among them,
+		// could forge a line of the output or drive the terminal: it is only counted.
+		if !plainName(name) {
+			hidden++
+			continue
+		}
+		l.problem(clip(name, maxEcho), "", "unknown variable; see the list of variables in the configuration documentation")
+	}
+	switch {
+	case hidden == 1:
+		l.problem("", "", "a variable whose name starts with UDNS_ has characters other than uppercase letters, "+
+			"digits and \"_\", so its name is not shown; remove it or correct its name")
+	case hidden > 1:
+		l.problem("", "", "%d variables whose names start with UDNS_ have characters other than uppercase letters, "+
+			"digits and \"_\", so their names are not shown; remove them or correct their names", hidden)
+	}
+}
+
+// plainName reports whether a variable name has only uppercase letters, digits and
+// "_".
+func plainName(name string) bool {
+	for i := range len(name) {
+		c := name[i]
+		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return false
 		}
 	}
+	return true
 }
 
 // apply sets every field from its default, its file value and its environment
@@ -468,6 +563,12 @@ func (l *loader) apply() {
 }
 
 func (l *loader) setFrom(f *field, v value, source string) {
+	if !f.secret {
+		if where, bad := unsafeValue(v); bad {
+			l.problem(where, f.key, "%s", errUnsafeText)
+			return
+		}
+	}
 	if v.secretFile != "" {
 		text, err := l.readSecretFile(v.secretFile, v.fileForm)
 		if err != nil {
@@ -482,17 +583,25 @@ func (l *loader) setFrom(f *field, v value, source string) {
 		if errors.As(err, &ie) && ie.index < len(v.itemWhere) {
 			where = v.itemWhere[ie.index]
 		}
-		msg := err.Error()
-		// A quote left open, or a value indented below its key, makes the value
-		// swallow the lines below it, which the message cannot show.
-		if v.multiline {
-			msg += "; the value spans more than one line of the file: check for a quote left open or a " +
-				"wrong indentation"
-		}
-		l.problem(where, f.key, "%s", msg)
+		l.problem(where, f.key, "%v", err)
 		return
 	}
 	l.cfg.sources[f.key] = source + " " + v.where
+}
+
+// unsafeValue finds, in the value of a key that is not secret, a text that unsafeText
+// refuses, and returns where it was given: the item of a YAML sequence, or the value.
+func unsafeValue(v value) (where string, bad bool) {
+	if unsafeText(v.text) {
+		return v.where, true
+	}
+	// Items without a position of their own are parts of the text, checked above.
+	for i, where := range v.itemWhere {
+		if unsafeText(v.items[i]) {
+			return where, true
+		}
+	}
+	return "", false
 }
 
 func (l *loader) set(f *field, v value) error {
@@ -586,7 +695,7 @@ func nullWithValue(n *yaml.Node) bool {
 // of its own. It never repeats the text of the reader, which may quote the file: an
 // unquoted secret that starts with "*", for example, is read as an alias and
 // named in the error.
-func syntaxProblem(path string, data []byte, err error) (where, msg string) {
+func syntaxProblem(path string, src *fileText, err error) (where, msg string) {
 	where = path
 	var le *yaml.LoadError
 	if !errors.As(err, &le) {
@@ -598,11 +707,22 @@ func syntaxProblem(path string, data []byte, err error) (where, msg string) {
 		msg = "invalid YAML: the file is not UTF-8 text, or holds a character that YAML does not allow, " +
 			"such as a control character"
 		if line <= 0 {
-			line, col = badCharacter(data)
+			line, col = badCharacter(src.data)
 		}
 	case yaml.ScannerStage:
 		msg = "invalid YAML syntax; check quotes and indentation, and quote a value that starts with " +
 			"a special character, such as *, &, !, %, @, `, | or >"
+		ctx := le.ContextMark
+		switch tab := src.leadingTab(line); {
+		case tab > 0:
+			// YAML does not allow tabs in the indentation.
+			col = tab
+			msg = "invalid YAML syntax: a tab is used for indentation; indent with spaces only"
+		case src.unclosedQuote(ctx.Line, ctx.Column):
+			// The reader stops at the end of the file; the quote opened before.
+			line, col = ctx.Line, ctx.Column
+			msg = "invalid YAML syntax: the quote that opens here is never closed; close it on the same line"
+		}
 	case yaml.ParserStage:
 		msg = "invalid YAML structure; check indentation, brackets and braces, and quote a value that " +
 			"starts with a special character, such as *, &, !, [ or {"
@@ -610,7 +730,7 @@ func syntaxProblem(path string, data []byte, err error) (where, msg string) {
 		msg = "invalid YAML: anchors and aliases are not supported; quote a value that starts with * or &"
 	default:
 		msg = "invalid YAML"
-		if le.Stage == yaml.ConstructorStage && manyDocuments(data) {
+		if le.Stage == yaml.ConstructorStage && manyDocuments(src.data) {
 			msg = "invalid YAML: the file holds more than one document"
 		}
 	}

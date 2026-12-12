@@ -174,24 +174,51 @@ func remoteListField(key, env string, p func(*Config) *[]string) field {
 	return field{
 		key: key, env: env, list: true, def: constant(""),
 		setList: func(c *Config, items []string) error {
-			out := make([]string, 0, len(items))
-			seen := make(map[string]int, len(items))
-			for _, s := range items {
-				addr, err := parseRemote(s)
-				if err != nil {
-					return &itemError{index: len(out), err: err}
-				}
-				if first, ok := seen[addr]; ok {
-					return &itemError{index: len(out), err: fmt.Errorf("the address repeats item %d", first+1)}
-				}
-				seen[addr] = len(out)
-				out = append(out, addr)
+			out, _, err := checkRemotes(items)
+			if err != nil {
+				return err
 			}
 			*p(c) = out
 			return nil
 		},
 		show: func(c *Config) string { return strings.Join(*p(c), ",") },
 	}
+}
+
+// checkRemotes reads a list of addresses of other servers and refuses a repeated
+// one. It also returns the index used to find repeated addresses.
+func checkRemotes(items []string) ([]string, *addressIndex, error) {
+	out := make([]string, 0, len(items))
+	index := &addressIndex{first: make(map[string]int, len(items))}
+	for _, s := range items {
+		addr, err := parseRemote(s)
+		if err != nil {
+			return nil, index, &itemError{index: len(out), err: err}
+		}
+		if first, repeated := index.add(addr, len(out)); repeated {
+			return nil, index, &itemError{index: len(out), err: fmt.Errorf("the address repeats item %d", first+1)}
+		}
+		out = append(out, addr)
+	}
+	return out, index, nil
+}
+
+// addressIndex finds the first item of a list with a given address. It is a map, so
+// that a long list is checked in linear time, and lookups counts its uses, so that
+// tests prove it without measuring time: one lookup per item.
+type addressIndex struct {
+	first   map[string]int
+	lookups int
+}
+
+// add records addr as item i, or returns the item that already holds it.
+func (x *addressIndex) add(addr string, i int) (first int, repeated bool) {
+	x.lookups++
+	if first, repeated = x.first[addr]; repeated {
+		return first, true
+	}
+	x.first[addr] = i
+	return 0, false
 }
 
 func destinationsField(key, env, def string, p func(*Config) *[]LogDestination) field {
@@ -280,15 +307,16 @@ func checkS3Endpoint(s string) (string, error) {
 }
 
 // checkS3Prefix accepts a path of the bucket, without empty, "." or ".." parts.
+// Control characters are refused before, with every value that is not secret
+// (unsafeText).
 func checkS3Prefix(s string) (string, error) {
 	s = strings.Trim(s, "/")
 	if s == "" {
 		return "", nil
 	}
 	for part := range strings.SplitSeq(s, "/") {
-		if part == "" || part == "." || part == ".." || strings.IndexFunc(part, unicode.IsControl) >= 0 {
-			return "", errors.New("invalid prefix; use a path such as backups/udns, without empty, \".\" or \"..\" parts, " +
-				"nor control characters")
+		if part == "" || part == "." || part == ".." {
+			return "", errors.New("invalid prefix; use a path such as backups/udns, without empty, \".\" or \"..\" parts")
 		}
 	}
 	return s, nil
@@ -305,10 +333,9 @@ func checkS3Credential(s string) error {
 	return nil
 }
 
-func checkPath(s string) (string, error) {
-	if strings.ContainsRune(s, 0) {
-		return "", errors.New("invalid path: it contains a NUL character")
-	}
+// cleanPath cleans a path. A NUL character, like every control character, is refused
+// before, with every value that is not secret (unsafeText).
+func cleanPath(s string) (string, error) {
 	return filepath.Clean(s), nil
 }
 
@@ -319,7 +346,7 @@ var fields = []field{
 	stringField("server.name", "UDNS_SERVER_NAME", func(d defaults) string { return d.hostname },
 		func(c *Config) *string { return &c.Server.Name }, checkServerName),
 	stringField("data_dir", "UDNS_DATA_DIR", func(d defaults) string { return d.pick("/var/lib/udns/server", "/data") },
-		func(c *Config) *string { return &c.DataDir }, checkPath),
+		func(c *Config) *string { return &c.DataDir }, cleanPath),
 
 	listenField("dns.listen", "UDNS_DNS_LISTEN", func(d defaults) string { return d.pick(":53", ":2053") },
 		func(c *Config) *string { return &c.DNS.Listen }),
@@ -335,9 +362,9 @@ var fields = []field{
 	listenField("https.listen", "UDNS_HTTPS_LISTEN", func(d defaults) string { return d.pick(":443", ":2443") },
 		func(c *Config) *string { return &c.HTTPS.Listen }),
 	stringField("https.cert_file", "UDNS_HTTPS_CERT_FILE", constant(""),
-		func(c *Config) *string { return &c.HTTPS.CertFile }, checkPath),
+		func(c *Config) *string { return &c.HTTPS.CertFile }, cleanPath),
 	stringField("https.key_file", "UDNS_HTTPS_KEY_FILE", constant(""),
-		func(c *Config) *string { return &c.HTTPS.KeyFile }, checkPath),
+		func(c *Config) *string { return &c.HTTPS.KeyFile }, cleanPath),
 	boolField("https.acme.enabled", "UDNS_HTTPS_ACME_ENABLED", func(c *Config) *bool { return &c.HTTPS.ACME.Enabled }),
 	stringField("https.acme.email", "UDNS_HTTPS_ACME_EMAIL", constant(""),
 		func(c *Config) *string { return &c.HTTPS.ACME.Email }, parseEmail),
@@ -378,7 +405,7 @@ var fields = []field{
 	destinationsField("log.query", "UDNS_LOG_QUERY", "file", func(c *Config) *[]LogDestination { return &c.Log.Query }),
 	destinationsField("log.debug", "UDNS_LOG_DEBUG", "file", func(c *Config) *[]LogDestination { return &c.Log.Debug }),
 	stringField("log.file.dir", "UDNS_LOG_FILE_DIR", constant("logs"),
-		func(c *Config) *string { return &c.Log.File.Dir }, checkPath),
+		func(c *Config) *string { return &c.Log.File.Dir }, cleanPath),
 	{
 		key: "log.file.max_size", env: "UDNS_LOG_FILE_MAX_SIZE", def: constant("1GB"),
 		set: func(c *Config, v string) error {

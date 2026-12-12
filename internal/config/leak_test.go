@@ -177,7 +177,13 @@ func TestReviewedLeaks(t *testing.T) {
 
 func TestSyntaxProblems(t *testing.T) {
 	for _, tt := range []struct{ yaml, where, msg string }{
-		{"a:\n  p: \"x\n", "config.yaml:3:1", "invalid YAML syntax"},
+		{"a:\n  p: \"x\n", "config.yaml:2:6", "invalid YAML syntax: the quote that opens here is never closed"},
+		{"a:\n  p: 'x\nb: 1\n", "config.yaml:2:6", "invalid YAML syntax: the quote that opens here is never closed"},
+		{"a: \"x\\q\"\n", "config.yaml:1:6", "invalid YAML syntax; check quotes"},
+		{"a:\n\tb: 1\n", "config.yaml:2:1", "invalid YAML syntax: a tab is used for indentation"},
+		{"a:\n  b: 1\n \tc: 2\n", "config.yaml:3:2", "invalid YAML syntax: a tab is used for indentation"},
+		{"a:\n  \tb: 1\n", "config.yaml:2:3", "invalid YAML syntax: a tab is used for indentation"},
+		{"a:\n  - x\n\t- y\n", "config.yaml:3:1", "invalid YAML syntax: a tab is used for indentation"},
 		{"a:\n  p: @x\n", "config.yaml:2:6", "invalid YAML syntax"},
 		{"a:\n  p: {x\n", "config.yaml:3:1", "invalid YAML structure"},
 		{"a:\n  p: !x!y 1\n", "config.yaml:2:6", "invalid YAML structure"},
@@ -202,7 +208,7 @@ func TestSyntaxProblems(t *testing.T) {
 		{yaml.NewLoadError(yaml.ConstructorStage, libraryText, yaml.Mark{}, nil), "c.yaml", "invalid YAML"},
 		{yaml.NewLoadError(yaml.ReaderStage, libraryText, yaml.Mark{}, nil), "c.yaml", "not UTF-8 text"},
 	} {
-		where, msg := syntaxProblem("c.yaml", []byte("a: 1\n"), tt.err)
+		where, msg := syntaxProblem("c.yaml", newFileText([]byte("a: 1\n")), tt.err)
 		if where != tt.where || !strings.Contains(msg, tt.msg) || strings.Contains(msg, libraryText) {
 			t.Errorf("syntaxProblem(%v) = %q, %q; want %q, %q", tt.err, where, msg, tt.where, tt.msg)
 		}

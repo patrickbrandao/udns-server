@@ -414,24 +414,39 @@ func TestSecretFileContent(t *testing.T) {
 	}
 }
 
+// A long list of peers is checked in linear time: the repeated addresses are found
+// with one lookup per item, counted by the index, not by comparing every pair. The
+// time limit is only a safety net, far above what a loaded machine takes (task 027).
 func TestLongPeerListIsLinear(t *testing.T) {
 	const n = 200000
 	items := make([]string, 0, n)
 	for i := range n {
 		items = append(items, "ns"+strconv.Itoa(i)+".example.net:2054")
 	}
-	f := fieldFor(t, "sync.peers")
 	start := time.Now()
-	c := &Config{}
-	if err := f.setList(c, items); err != nil || len(c.Sync.Peers) != n {
-		t.Fatalf("setList: %v, %d peers", err, len(c.Sync.Peers))
+	out, index, err := checkRemotes(items)
+	if err != nil || len(out) != n {
+		t.Fatalf("checkRemotes: %v, %d peers", err, len(out))
 	}
-	// A quadratic check takes minutes here; the linear one, well under a second.
-	if d := time.Since(start); d > 10*time.Second {
+	if index.lookups != n || len(index.first) != n {
+		t.Errorf("%d peers took %d lookups in an index of %d, want %d", n, index.lookups, len(index.first), n)
+	}
+	_, index, err = checkRemotes(append(items, items[n/2]))
+	if err == nil || err.Error() != "item 200001: the address repeats item 100001" || index.lookups != n+1 {
+		t.Errorf("duplicate at the end: %v, %d lookups", err, index.lookups)
+	}
+	_, index, err = checkRemotes([]string{items[0], items[0], items[1]})
+	if err == nil || err.Error() != "item 2: the address repeats item 1" || index.lookups != 2 {
+		t.Errorf("duplicate at the start: %v, %d lookups", err, index.lookups)
+	}
+	if d := time.Since(start); d > 2*time.Minute {
 		t.Errorf("%d peers took %v", n, d)
 	}
-	if err := f.setList(c, append(items, items[n/2])); err == nil || err.Error() != "item 200001: the address repeats item 100001" {
-		t.Errorf("duplicate at the end: %v", err)
+
+	// The field uses the same check.
+	c := &Config{}
+	if err := fieldFor(t, "sync.peers").setList(c, items[:3]); err != nil || len(c.Sync.Peers) != 3 {
+		t.Errorf("setList: %v, %q", err, c.Sync.Peers)
 	}
 }
 

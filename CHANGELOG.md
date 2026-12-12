@@ -28,6 +28,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   variables count as not set, files readable by the group warn, and error output is limited in size.
 - Configuration: an empty `UDNS_*_LISTEN` variable turns that service off, as an empty address in the file does;
   other empty variables still count as not set.
+- Configuration: a value that spans more than one line of the file is refused in every key, so that a quote left
+  open can no longer swallow the administrator password into a valid path; values of keys that are not secret
+  cannot hold control characters, and invalid names of unknown `UDNS_*` variables are no longer shown. YAML syntax
+  errors name a tab in the indentation and point to the quote left open, and problems follow the order of the file.
 - Configuration: turning off the DNS, HTTP, HTTPS and synchronization addresses together is an error; an empty
   `dns.listen`, an empty `sync.listen` with `sync.peers`, and an empty `https.listen` with certificate files warn.
 - Web interface: the page is sent with `Cache-Control: no-store`, since it carries a new nonce in each response, and
