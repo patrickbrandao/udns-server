@@ -22,6 +22,16 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   troca. Nenhum dado é guardado no navegador para isso.
 - **Bibliotecas da interface (2026-12-11, tarefa 006):** componentes com `react-aria-components`, rotas com
   `react-router`, build com Vite, testes com Vitest. Node.js na LTS atual (26).
+- **Validação da configuração (2026-12-11, tarefa 003):** specs/016 define as chaves; as regras de validação que ela
+  não detalha estão em `docs/configuration.md`. As de maior efeito:
+  - leitor de YAML `go.yaml.in/yaml/v4`, incluído nas dependências permitidas (D-0024 previa um leitor de YAML);
+  - variável `UDNS_*` desconhecida é recusada, como a chave desconhecida no arquivo;
+  - um segredo definido de duas formas é erro dentro da mesma origem; entre origens, a variável vence o arquivo;
+  - `sync.advertise` e `sync.peers` são listas de `host:porta`;
+  - ACME sem `accept_terms`, ou sem porta HTTPS, é erro, e não ACME desligado em silêncio;
+  - `sync.group_secret` tem no mínimo 32 caracteres; `admin.password`, de 12 a 128;
+  - os padrões da imagem Docker vêm de um perfil escolhido na compilação, e não de variáveis `ENV`, que passariam por
+    cima do arquivo de configuração.
 
 ## Motivo
 

@@ -10,6 +10,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
+- 2026-12-11: tarefa 003 entregue (8e4fa18).
 - 2026-12-11: tarefa 006 entregue (8a5daf4). Falta ligar `web.Handler()` ao servidor HTTP (papel api, quando houver).
 
 ## Tarefas em andamento
@@ -17,18 +18,22 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 002 | revisor | despachada em 2026-12-11 |
-| 003 | api | despachada em 2026-12-11 |
+| 008 | api | despachada em 2026-12-11 |
+| 009 | web | despachada em 2026-12-11 |
 | 004 | dados | despachada em 2026-12-11 |
 
 ## Revisões pendentes
 
-Nenhuma. Revisão da 006: aprovada com achados (1 médio: CSP bloqueia estilo do react-aria; 3 baixos), viraram as tarefas 009 e 010.
+- 003 (commit 8e4fa18): revisão despachada em 2026-12-11.
+
+Revisão da 006: aprovada com achados (1 médio: CSP bloqueia estilo do react-aria; 3 baixos), viraram as tarefas 009 e 010.
 
 Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008.
 
 ## Fila da fase
 
-(002, 003, 004 em andamento) → 008 e 009 (depois da 003) → 005 → 010 (depois de 002 e 009) → 007.
+(002, 004, 008, 009 em andamento) → 005 (depois de 004 e 008) → 010 (depois de 002 e 009) → 007.
+Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências
 
