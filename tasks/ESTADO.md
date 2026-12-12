@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 059 entregue (a6d0c5f): exceção nova no `.dockerignore` passa mudando só ele e `wantDockerignore`; diretiva do Dockerfile com espaço Unicode é recusada; `TestRepositoryFiles` exige o caso dos arquivos reais.
 - 2026-12-12: tarefa 058 entregue (a330338): testes de maiúsculas de qualquer alfabeto e da tabela de vereditos com a chave inteira, e folga de cerca de 9 vezes no `TestLargeRecordStack`. Só testes; nada executado em amd64.
 - 2026-12-12: tarefa 057 entregue (08f3a9e): forma fixa do `.dockerignore` no `make check`, recusa de qualquer outro `*.dockerignore` na raiz, diretivas recusadas só onde o Docker as lê e testes que reprovam quando uma conferência é desligada.
 - 2026-12-12: tarefa 052 entregue (bd378b0): `check` e `check-full` rodam as etapas durante a leitura do `Makefile`, por texto fixo, e a guarda recusa toda variável que não venha do próprio `Makefile`; `-o` procurado na linha de comando inteira; o gancho se reexecuta com ambiente limpo, acha a raiz pela própria localização, confere a cópia arquivo a arquivo contra `git ls-tree` e usa os scripts do commit; `selftest.sh` só passa se chegar ao fim (57 casos); documentação da 055 incluída.
@@ -71,18 +72,20 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 059 | revisor | em andamento (achados da 057: exceção legítima no `.dockerignore`, diretiva com espaço Unicode, `docs/docker.md`) |
+| 060 | revisor | em andamento (instalação do gancho, todos os commits do envio, diagnóstico do autoteste) |
 | 061 | dados | em andamento (testes que falham com a máquina carregada) |
 
 ## Revisões pendentes
 
-- 058 (commit a330338): revisão em andamento desde 2026-12-12.
+- 059 (commit a6d0c5f): revisão em andamento desde 2026-12-12.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 058: aprovada com achados (2 baixos; tarefa 062). As três mutações pedidas reprovam. Medido por goroutine em macOS e Linux arm64: até 4.096 B sem o defeito e no mínimo 14.254 B com ele, para o limite de 6.144 B. `make check` passou em `a330338`. Sobrevive uma mutação: comparar só as pontas da chave longa. Nada executado em amd64.
 
 Revisão da 052: aprovada com achados (1 médio, 5 baixos; tarefa 060). Nenhuma forma de o `make check` responder sucesso com defeito plantado (makes 3.81 e 4.4.1), nem de o gancho, quando executado, deixar passar um commit defeituoso. O furo está na instalação: com `GIT_DIR` ou `--git-dir` fora da raiz, o Git não executa o gancho. `make check-full` em `bd378b0`: código 0. Autoteste completo em `bd378b0`: 55 de 57 casos; os 2 pararam em testes do produto que falham com a máquina carregada (tarefa 061) e passaram repetidos.
 
@@ -213,7 +216,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-059 e 061 em andamento; fila: 060 (depois da 059); revisão 058 em andamento. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+060 e 061 em andamento; fila: 062 (depois da 061); revisão 059 em andamento. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

@@ -1,8 +1,8 @@
 ---
 id: "060"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agente revisor (opus)
+reservada-em: 2026-12-12
 papel: revisor
 fase: F0
 spec: specs/002-organizacao-do-trabalho.md
