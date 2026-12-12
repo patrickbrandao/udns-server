@@ -1,5 +1,5 @@
 // Command probe reports, from inside a container, what the process can see and do: its
-// identity, capabilities and mounts, the files of /etc, the CA certificates, name
+// identity, capabilities, mounts and resource limits (/proc/<pid>/limits), the files of /etc, the CA certificates, name
 // resolution, the cgroup limits, and where it can write and execute files. It is a test
 // program of the containers step of `make check-full` (test/containers), never part of the
 // product, and it changes nothing it finds: every file it creates is removed at once, and
@@ -8,7 +8,7 @@
 // Usage:
 //
 //	probe scan [name...]   everything above, for this process; resolves each name
-//	probe proc <pid>       identity, capabilities, root mount and command line of <pid>,
+//	probe proc <pid>       identity, capabilities, mounts, limits and command line of <pid>,
 //	                       read from /proc/<pid> (in a container started with --pid)
 //	probe noop             exits 0; used to test whether a copy of the probe can run
 //
@@ -187,8 +187,8 @@ func groups() string {
 
 // --- /proc --------------------------------------------------------------------------------
 
-// procRecords reports the status fields, every mount and the command line of the process
-// whose /proc folder is dir.
+// procRecords reports the status fields, every mount, the limits of open files and processes
+// and the command line of the process whose /proc folder is dir.
 func procRecords(dir string) []record {
 	var recs []record
 	f, err := os.Open(filepath.Join(dir, "status")) //nolint:gosec // G304: a /proc path built by the probe
@@ -210,6 +210,7 @@ func procRecords(dir string) []record {
 		recs = append(recs, record{Check: "mount", Path: m.point, OK: true, Value: m.fstype,
 			Detail: m.options + " " + m.super})
 	}
+	recs = append(recs, limitRecords(filepath.Join(dir, "limits"))...)
 	cmd, err := os.ReadFile(filepath.Join(dir, "cmdline")) //nolint:gosec // G304: a /proc path built by the probe
 	if err != nil {
 		recs = append(recs, record{Check: "cmdline", Path: dir, Detail: err.Error()})
@@ -233,6 +234,50 @@ func parseStatus(r io.Reader) map[string]string {
 		fields[k] = strings.Join(strings.Fields(v), " ")
 	}
 	return fields
+}
+
+// limitNames are the lines of /proc/<pid>/limits that the probe reports, by record path.
+var limitNames = map[string]string{"nofile": "Max open files", "nproc": "Max processes"}
+
+// limitRecords reports the soft and hard limits of open files (nofile) and processes (nproc)
+// of /proc/<pid>/limits, as "<soft> <hard>".
+func limitRecords(path string) []record {
+	f, err := os.Open(path) //nolint:gosec // G304: a /proc path built by the probe
+	if err != nil {
+		return []record{{Check: "limit", Path: "nofile", Detail: err.Error()}, {Check: "limit", Path: "nproc", Detail: err.Error()}}
+	}
+	defer func() { _ = f.Close() }()
+	values := parseLimits(f)
+	recs := make([]record, 0, len(limitNames))
+	for _, k := range []string{"nofile", "nproc"} {
+		v, ok := values[limitNames[k]]
+		r := record{Check: "limit", Path: k, OK: ok, Value: v}
+		if !ok {
+			r.Detail = "no line " + limitNames[k] + " in " + path
+		}
+		recs = append(recs, r)
+	}
+	return recs
+}
+
+// parseLimits reads the format of /proc/<pid>/limits: a header, then one line per limit
+// with its name, the soft and hard values and, for some, the unit. It returns "<soft> <hard>"
+// by name.
+func parseLimits(r io.Reader) map[string]string {
+	values := map[string]string{}
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		for _, name := range limitNames {
+			rest, ok := strings.CutPrefix(sc.Text(), name+" ")
+			if !ok {
+				continue
+			}
+			if f := strings.Fields(rest); len(f) >= 2 {
+				values[name] = f[0] + " " + f[1]
+			}
+		}
+	}
+	return values
 }
 
 // mount is one line of /proc/<pid>/mountinfo.

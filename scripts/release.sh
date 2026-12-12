@@ -9,9 +9,15 @@
 # SHA256SUMS. image builds <image name>:<version> for the platforms (comma-separated, such
 # as linux/amd64,linux/arm64) with docker buildx and loads it into the local image store.
 #
-# Both refuse a version outside 0.x.y and a working tree with uncommitted changes or
-# untracked files, and build from a clean copy of HEAD (a shared clone under .cache/), so
-# that ignored files of the working tree (go.work, web/dist, .env.local) never take part.
+# Both refuse a version outside 0.x.y, a working tree with uncommitted changes or untracked
+# files, and a HEAD that is not in origin/main (task 039): a version is built only from a
+# commit already sent to main, which the pre-push hook checked. RELEASE_REHEARSAL=1 lifts
+# the last rule for a local rehearsal, and the output says so; such artifacts are never
+# published. Without a tag v<version> on HEAD, both warn and go on. They build from a clean
+# copy of HEAD (a shared clone under .cache/), so that ignored files of the working tree
+# (go.work, web/dist, .env.local) never take part. Nothing here looks the image name up in a
+# registry (only the pinned base images of the Dockerfile may be downloaded): image loads the
+# result into the local image store only.
 # The binaries carry the version, the commit and the commit date in UTC (docs/cli.md):
 #
 #   -ldflags "-s -w -buildid= -X main.version=<version> -X main.commit=<commit> -X main.date=<date>"
@@ -55,6 +61,27 @@ if [ -n "$dirty" ]; then
 fi
 
 commit=$(git rev-parse HEAD)
+
+# Only a commit of origin/main is released. origin/main is the last fetched state: run git
+# fetch origin first.
+rehearsal=""
+case ${RELEASE_REHEARSAL:-} in
+"") ;;
+1) rehearsal=1 ;;
+*) fail "RELEASE_REHEARSAL=${RELEASE_REHEARSAL} must be 1 or unset" ;;
+esac
+if git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null &&
+	git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+	echo "$mode: HEAD ($commit) is in origin/main"
+elif [ -n "$rehearsal" ]; then
+	echo "$mode: REHEARSAL: HEAD ($commit) is not in origin/main; built anyway because RELEASE_REHEARSAL=1." \
+		"Never publish these artifacts"
+else
+	fail "HEAD ($commit) is not in origin/main (or origin/main is unknown): a version is built only from a commit already sent to main. Run git fetch origin and check out a commit of main; for a local rehearsal whose artifacts are never published, set RELEASE_REHEARSAL=1"
+fi
+if ! git tag --points-at "$commit" | grep -qxF "v$version"; then
+	echo "$mode: warning: HEAD has no tag v$version; create it on this commit before publishing (D-0050)" >&2
+fi
 date=$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)
 gomod=$(sed -n 's/^go \([0-9][0-9.]*\)$/\1/p' go.mod)
 [ -n "$gomod" ] || fail "go.mod has no go line"
@@ -84,7 +111,7 @@ if [ "$mode" = image ]; then
 		--build-arg VERSION="$version" --build-arg COMMIT="$commit" --build-arg DATE="$date" \
 		-t "$image:$version" --load "$src" ||
 		fail "docker buildx build failed; for one platform only, set IMAGE_PLATFORMS=linux/amd64 or linux/arm64"
-	echo "$mode: built $image:$version for $platforms (not published)"
+	echo "$mode: built $image:$version for $platforms, in the local image store only (not published)${rehearsal:+; REHEARSAL, not in origin/main}"
 	exit 0
 fi
 
@@ -94,12 +121,20 @@ case $out in
 *) out=$root/$out ;;
 esac
 
-# The interface is embedded in the binary: build it in the copy, from package-lock.json,
-# without install scripts.
-echo "$mode: building the web interface"
-(cd "$src/web" && npm ci --ignore-scripts --prefer-offline --no-audit --no-fund >/dev/null && npm run build >/dev/null) ||
-	fail "the web interface did not build"
-[ -f "$src/web/dist/index.html" ] || fail "web/dist/index.html is missing after npm run build"
+# The package web embeds web/dist. When the binary imports it, the interface is built in the
+# copy first, from package-lock.json, without install scripts; otherwise the build would be
+# lost work (today cmd/udns-server does not import it).
+module=$(cd "$src" && GOWORK=off go list -m) || fail "go list -m failed"
+deps=$(cd "$src" && env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN="go$gomod" GOFLAGS=-mod=readonly GOWORK=off \
+	go list -deps ./cmd/udns-server) || fail "go list -deps ./cmd/udns-server failed"
+if printf '%s\n' "$deps" | grep -qxF "$module/web"; then
+	echo "$mode: the binary imports $module/web: building the web interface"
+	(cd "$src/web" && npm ci --ignore-scripts --prefer-offline --no-audit --no-fund >/dev/null && npm run build >/dev/null) ||
+		fail "the web interface did not build"
+	[ -f "$src/web/dist/index.html" ] || fail "web/dist/index.html is missing after npm run build"
+else
+	echo "$mode: the binary does not import $module/web: the web interface is not built"
+fi
 
 mkdir -p "$work/out"
 for arch in amd64 arm64; do
@@ -123,5 +158,5 @@ mkdir -p "$out"
 rm -f "$out/SHA256SUMS" "$out/udns-server_${version}_linux_amd64" "$out/udns-server_${version}_linux_arm64"
 mv "$work/out/udns-server_${version}_linux_amd64" "$work/out/udns-server_${version}_linux_arm64" \
 	"$work/out/SHA256SUMS" "$out/"
-echo "$mode: written to $out:"
+echo "$mode: written to $out${rehearsal:+ (REHEARSAL: HEAD is not in origin/main; never publish these files)}:"
 sed 's/^/  /' "$out/SHA256SUMS"

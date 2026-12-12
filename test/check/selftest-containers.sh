@@ -1,6 +1,6 @@
 #!/bin/sh
-# Proves that the step [containers] of `make check-full` (task 022) fails, naming the
-# defect, when a limit or a protection of the containers is removed.
+# Proves that the step [containers] of `make check-full` (tasks 022 and 039) fails, naming
+# the defect, when a limit or a protection of the containers is removed or changed.
 #
 # Usage: sh test/check/selftest-containers.sh   (also run by make check-selftest)
 #
@@ -32,12 +32,17 @@ copy=$work/repo
 mkdir -p "$copy"
 echo "selftest-containers: copying the repository to $copy"
 cd "$root"
-git ls-files -z --cached --others --exclude-standard |
-	xargs -0 sh -c 'for f do [ -f "$f" ] && printf "%s\n" "$f"; done; exit 0' sh |
-	while IFS= read -r f; do
-		mkdir -p "$copy/$(dirname "$f")"
-		cp -p "$f" "$copy/$f"
-	done
+# The list is written to a file first, so that a failure of git stops the script.
+git ls-files -z --cached --others --exclude-standard >"$work/files"
+xargs -0 sh -c 'for f do [ -f "$f" ] && printf "%s\n" "$f"; done; exit 0' sh <"$work/files" >"$work/list"
+[ -s "$work/list" ] || {
+	echo "selftest-containers: git listed no file" >&2
+	exit 1
+}
+while IFS= read -r f; do
+	mkdir -p "$copy/$(dirname "$f")"
+	cp -p "$f" "$copy/$f"
+done <"$work/list"
 
 cd "$copy"
 git init -q -b main
@@ -86,6 +91,24 @@ edit() {
 	fi
 }
 
+# insert_after <file> <line> <text...>: adds the lines of text after the first line equal to
+# <line>, and fails the case when that line is missing.
+insert_after() {
+	file=$1
+	line=$2
+	shift 2
+	cp "$file" "$work/before"
+	# Each line of text is printed on its own; awk -v would reject a newline in a value.
+	awk -v line="$line" -v n="$#" '
+		BEGIN { for (i = 1; i <= n; i++) text[i] = ARGV[i + 1]; ARGC = 2 }
+		{ print }
+		!done && $0 == line { for (i = 1; i <= n; i++) print text[i]; done = 1 }' "$work/before" "$@" >"$file"
+	if cmp -s "$file" "$work/before"; then
+		echo "selftest-containers: the line \"$line\" is not in $file" >&2
+		exit 1
+	fi
+}
+
 compose=deploy/dev/docker-compose.yml
 
 edit "$compose" '/pids_limit:/d'
@@ -112,10 +135,27 @@ edit "$compose" 's|UDNS_BACKUP_KEY: \${UDNS_BACKUP_KEY:?[^}]*}|UDNS_BACKUP_KEY: 
 expect_fail "a secret without \${VAR:?message} in Compose" "a secret must be"
 
 edit .dockerignore '/^\*\*\/\*\.\[kK\]\[eE\]\[yY\]$/d'
-expect_fail "*.key removed from .dockerignore" "bait.key is ignored by Git but reached the source stage"
+expect_fail "*.key removed from .dockerignore" "bait.key is ignored by Git but reached the build context"
 
 edit Dockerfile 's|--chown=0:0 --chmod=0555 /tmp/out/udns-server|--chown=10001:10001 --chmod=0755 /tmp/out/udns-server|'
 expect_fail "binary owned by the service user and writable" "/usr/local/bin/udns-server is 0755 owned by 10001:10001"
+
+# --- Task 039: the values of specs/003 are fixed in the test, not read from what it checks ---
+
+edit Dockerfile 's|CMD \["/usr/local/bin/udns-server", "healthcheck"\]|CMD ["/usr/local/bin/udns-server", "version"]|'
+expect_fail "HEALTHCHECK of the Dockerfile runs udns-server version" 'Dockerfile health check = ["CMD" "/usr/local/bin/udns-server" "version"]'
+
+insert_after "$compose" '  stop_grace_period: 10s' '  healthcheck:' '    test: ["CMD", "/usr/local/bin/udns-server", "version"]'
+expect_fail "a health check in Compose runs udns-server version" 'Compose health check = ["CMD" "/usr/local/bin/udns-server" "version"]'
+
+edit .env 's|^DEV_CPUS=1$|DEV_CPUS=4|;s|^DEV_MEM_LIMIT=256m$|DEV_MEM_LIMIT=2g|;s|^DEV_PIDS_LIMIT=256$|DEV_PIDS_LIMIT=4096|;s|^DEV_NOFILE_SOFT=4096$|DEV_NOFILE_SOFT=65536|;s|^DEV_NOFILE_HARD=8192$|DEV_NOFILE_HARD=1048576|'
+expect_fail "every limit of .env raised (4 CPUs, 2 GB, 4096 processes, nofile 65536/1048576)" "DEV_CPUS = 4, want 1 (specs/003)"
+
+edit Dockerfile 's|^FROM test AS build$|FROM source AS build|'
+expect_fail "the binary built without the test stage" "which is not built on top of the stage test"
+
+edit .dockerignore 's|^!docs/logging.md$|!docs|'
+expect_fail "all of docs/ in the build context" "docs/x.md reached the build context"
 
 if [ "$failures" -ne 0 ]; then
 	echo "selftest-containers: $failures case(s) failed"

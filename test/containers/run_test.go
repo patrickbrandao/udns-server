@@ -57,7 +57,8 @@ var secretVars = []string{"UDNS_SYNC_GROUP_SECRET", "UDNS_ADMIN_PASSWORD", "UDNS
 // picks free ports.
 var portVars = []string{"DEV1_DNS_PORT", "DEV1_HTTP_PORT", "DEV2_DNS_PORT", "DEV2_HTTP_PORT", "DEV3_DNS_PORT", "DEV3_HTTP_PORT"}
 
-// limitVars are the variables of .env that hold the expected limits (D-0053).
+// limitVars are the variables of .env that hold the limits (D-0053); they must hold the
+// values of specs/003 (specLimits).
 var limitVars = []string{"DEV_CPUS", "DEV_MEM_LIMIT", "DEV_PIDS_LIMIT", "DEV_NOFILE_SOFT", "DEV_NOFILE_HARD"}
 
 func TestContainers(t *testing.T) {
@@ -107,7 +108,7 @@ type run struct {
 	ctx     context.Context
 	root    string            // repository root
 	dotenv  map[string]string // values of .env
-	limits  limits            // expected limits, from .env
+	limits  limits            // expected limits: specLimits, the values of specs/003
 	project string            // Compose project
 	image   string            // DEV_IMAGE of the run
 	tag     string            // DEV_IMAGE_TAG of the run
@@ -186,7 +187,7 @@ func newRun(t *testing.T) *run {
 	if err := os.WriteFile(r.secrets, []byte(b.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r.limits = parseLimits(t, r.dotenv)
+	r.limits = specLimits
 
 	if err := r.cmd(nil, nil, "docker", "info", "--format", "{{.ServerVersion}}").err; err != nil {
 		t.Fatalf("Docker is not running: %v", err)
@@ -274,18 +275,23 @@ func (r *run) compose(args ...string) result {
 
 // --- Static checks ------------------------------------------------------------------------------
 
-// checkDockerfile: every base image of the Dockerfile is pinned by digest.
+// checkDockerfile: every base image of the Dockerfile is pinned by digest, the binary is
+// built on top of the stage that runs the tests, and the health check is the one of
+// specs/003.
 func (r *run) checkDockerfile(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(r.root, "Dockerfile"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	problems := dockerfilePins(string(data))
+	problems = append(problems, testStageProblems(string(data))...)
+	problems = append(problems, dockerfileHealthProblems(string(data))...)
 	for _, p := range problems {
 		t.Errorf("Dockerfile: %s", p)
 	}
 	if len(problems) == 0 {
-		t.Log("every base image of the Dockerfile is pinned by digest")
+		t.Logf("every base image of the Dockerfile is pinned by digest; the binary comes from a stage built on top of "+
+			"the stage test; HEALTHCHECK runs %q", specHealthcheck[1:])
 	}
 }
 
@@ -300,6 +306,14 @@ func (r *run) checkEnvFile(t *testing.T) {
 		if _, ok := r.dotenv[v]; !ok {
 			t.Errorf(".env: %s is missing; the limits of the containers come from it", v)
 		}
+	}
+	problems := envLimitProblems(r.dotenv)
+	for _, p := range problems {
+		t.Errorf(".env: %s", p)
+	}
+	if len(problems) == 0 {
+		t.Logf(".env holds the limits of specs/003: %s CPU, %d bytes, %d processes, nofile %d/%d", specLimits.cpus,
+			specLimits.memory, specLimits.pids, specLimits.nofileSoft, specLimits.nofileHard)
 	}
 }
 
@@ -364,9 +378,9 @@ func (r *run) checkComposeSecrets(t *testing.T) {
 	}
 }
 
-// checkComposeLimits: every service of `docker compose config` has the limits of .env and
-// the options of specs/003, and publishes ports only on 127.0.0.1, above 1024. The ports
-// are those of .env, not the ones of the run.
+// checkComposeLimits: every service of `docker compose config` has the limits and options of
+// specs/003, no other health check, and publishes ports only on 127.0.0.1, above 1024. The
+// ports are those of .env, not the ones of the run.
 func (r *run) checkComposeLimits(t *testing.T) {
 	res := r.cmd([]string{"COMPOSE_ENV_FILES=.env," + r.secrets}, nil, "docker", "compose", "-p", r.project,
 		"config", "--format", "json")
@@ -396,8 +410,9 @@ func (r *run) checkComposeLimits(t *testing.T) {
 
 // --- Build ---------------------------------------------------------------------------------------
 
-// checkBuildContext: a file that Git ignores, planted in a copy of the repository in cmd/,
-// internal/ or web/, does not reach the source stage of the Dockerfile.
+// checkBuildContext: in a copy of the repository with files planted in cmd/, internal/, web/,
+// docs/ and deploy/, no file that Git ignores reaches the build context nor the source stage
+// of the Dockerfile, and outside cmd/, internal/ and web/ both hold exactly contextOutside.
 func (r *run) checkBuildContext(t *testing.T) {
 	copyDir := filepath.Join(r.tmp, "context")
 	files := r.cmd(nil, nil, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
@@ -416,36 +431,93 @@ func (r *run) checkBuildContext(t *testing.T) {
 		}
 	}
 
+	// The whole build context, exported to a folder by a Dockerfile that copies it as it is:
+	// no image is created.
+	contextDir := filepath.Join(r.tmp, "context-files")
+	dockerfile := filepath.Join(r.tmp, "context.Dockerfile")
+	if err := os.WriteFile(dockerfile, []byte("FROM scratch\nCOPY . /\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	builder := strings.TrimSpace(r.cmd(nil, nil, "docker", "context", "show").stdout)
+	export := r.cmd(nil, nil, "docker", "buildx", "build", "--builder", builder, "--quiet", "--file", dockerfile,
+		"--output", "type=local,dest="+contextDir, copyDir)
+	if export.err != nil {
+		t.Fatal(export.err)
+	}
+	contextFiles, err := listFiles(contextDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	t.Logf("building the source stage from a copy with %d planted files (%d ignored by Git)", len(baits), len(ignored))
 	build := r.cmd(nil, nil, "docker", "build", "--quiet", "--target", "source", "--label", r.label,
 		"-t", r.source, copyDir)
 	if build.err != nil {
 		t.Fatal(build.err)
 	}
-	list := r.cmd(nil, nil, "docker", "run", "--rm", "--network", "none", "--label", r.label, r.source, "find", "/src")
+	list := r.cmd(nil, nil, "docker", "run", "--rm", "--pull=never", "--network", "none", "--label", r.label, r.source,
+		"find", "/src", "-type", "f")
 	if list.err != nil {
 		t.Fatal(list.err)
 	}
-	present := map[string]bool{}
-	for _, p := range strings.Split(list.stdout, "\n") {
-		present[strings.TrimPrefix(p, "/src/")] = true
+	var sourceFiles []string
+	for _, p := range strings.Split(strings.TrimSpace(list.stdout), "\n") {
+		sourceFiles = append(sourceFiles, strings.TrimPrefix(p, "/src/"))
 	}
-	if !present["cmd/udns-server/main.go"] || !present["web/dist/index.html"] {
+	inContext, inSource := map[string]bool{}, map[string]bool{}
+	for _, f := range contextFiles {
+		inContext[f] = true
+	}
+	for _, f := range sourceFiles {
+		inSource[f] = true
+	}
+	if !inSource["cmd/udns-server/main.go"] || !inSource["web/dist/index.html"] {
 		t.Fatalf("the listing of /src lacks cmd/udns-server/main.go or web/dist/index.html:\n%s", list.stdout)
+	}
+	if !inContext["cmd/udns-server/main.go"] {
+		t.Fatalf("the exported build context lacks cmd/udns-server/main.go (%d files)", len(contextFiles))
 	}
 	reached := 0
 	for _, b := range baits {
 		switch {
-		case ignored[b] && present[b]:
+		case ignored[b] && inContext[b]:
+			t.Errorf("%s is ignored by Git but reached the build context; add it to .dockerignore", b)
+		case ignored[b] && inSource[b]:
 			t.Errorf("%s is ignored by Git but reached the source stage; add it to .dockerignore", b)
-		case !ignored[b] && present[b]:
+		case inSource[b]:
 			reached++
 		}
 	}
-	if !t.Failed() {
-		t.Logf("none of the %d files ignored by Git reached the source stage (%d files that Git does not ignore did)",
-			len(ignored), reached)
+	for _, p := range outsideProblems("the build context", contextFiles) {
+		t.Error(p)
 	}
+	for _, p := range outsideProblems("the source stage", sourceFiles) {
+		t.Error(p)
+	}
+	if !t.Failed() {
+		t.Logf("none of the %d files ignored by Git reached the build context (%d files) or the source stage (%d files "+
+			"that Git does not ignore did); outside cmd/, internal/ and web/ both hold only %s", len(ignored),
+			len(contextFiles), reached, strings.Join(contextOutside, ", "))
+	}
+}
+
+// listFiles returns the regular files under dir, relative to it, with forward slashes.
+func listFiles(dir string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type().IsRegular() {
+			rel, err := filepath.Rel(dir, p)
+			if err != nil {
+				return err
+			}
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	return files, err
 }
 
 func (r *run) gitIgnored(t *testing.T, paths []string) map[string]bool {
@@ -500,8 +572,11 @@ func (r *run) checkImage(t *testing.T) {
 		t.Fatal(res.err)
 	}
 	var cfg struct {
-		User       string   `json:"User"`
-		Entrypoint []string `json:"Entrypoint"`
+		User        string   `json:"User"`
+		Entrypoint  []string `json:"Entrypoint"`
+		Healthcheck *struct {
+			Test []string `json:"Test"`
+		} `json:"Healthcheck"`
 	}
 	if err := json.Unmarshal([]byte(res.stdout), &cfg); err != nil {
 		t.Fatal(err)
@@ -509,9 +584,16 @@ func (r *run) checkImage(t *testing.T) {
 	if cfg.User != serviceUser {
 		t.Errorf("image Config.User = %q, want %q", cfg.User, serviceUser)
 	}
+	var health []string
+	if cfg.Healthcheck != nil {
+		health = cfg.Healthcheck.Test
+	}
+	for _, p := range healthProblems("image", health) {
+		t.Error(p)
+	}
 
 	name := r.project + "-export"
-	if res := r.cmd(nil, nil, "docker", "create", "--name", name, "--label", r.label, r.imageRef()); res.err != nil {
+	if res := r.cmd(nil, nil, "docker", "create", "--pull=never", "--name", name, "--label", r.label, r.imageRef()); res.err != nil {
 		t.Fatal(res.err)
 	}
 	defer func() { _ = r.cmdCtx(context.Background(), nil, nil, "docker", "rm", "-f", name) }()
@@ -533,15 +615,15 @@ func (r *run) checkImage(t *testing.T) {
 				files = append(files, "/"+e.name)
 			}
 		}
-		t.Logf("image: user %s, no shell, files %s; the binary is 0555 and owned by root", cfg.User,
-			strings.Join(files, " "))
+		t.Logf("image: user %s, health check %q, no shell, files %s; the binary is 0555 and owned by root", cfg.User,
+			health, strings.Join(files, " "))
 	}
 }
 
 // checkConfigCheck: the variables of .env, which only Compose reads, do not make the
 // server refuse the environment.
 func (r *run) checkConfigCheck(t *testing.T) {
-	res := r.cmd(nil, nil, "docker", "run", "--rm", "--network", "none", "--label", r.label,
+	res := r.cmd(nil, nil, "docker", "run", "--rm", "--pull=never", "--network", "none", "--label", r.label,
 		"--env-file", filepath.Join(r.root, ".env"), r.imageRef(), "config", "check")
 	out := res.stdout + res.stderr
 	if res.err != nil {
@@ -564,7 +646,7 @@ func (r *run) checkConfigCheck(t *testing.T) {
 func (r *run) up(t *testing.T) {
 	r.watchEvents(t)
 	start := time.Now()
-	if res := r.compose("up", "-d", "--no-build"); res.err != nil {
+	if res := r.compose("up", "-d", "--no-build", "--pull", "never"); res.err != nil {
 		t.Fatal(res.err)
 	}
 	ids := r.compose("ps", "-a", "-q")
@@ -626,8 +708,9 @@ func (r *run) checkInspect(t *testing.T) {
 			t.Errorf("%s: %s", svc, p)
 		}
 		if !t.Failed() {
-			t.Logf("%s: HostConfig has the limits, user %s, read-only root, cap_drop ALL, no-new-privileges, "+
-				"ipc none, tmpfs, log driver; ports %s", svc, c.Config.User, publishedPorts(c))
+			t.Logf("%s: HostConfig has the limits of specs/003, user %s, read-only root, cap_drop ALL, "+
+				"no-new-privileges, ipc none, tmpfs, log driver; health check %q; ports %s", svc, c.Config.User,
+				c.Config.Healthcheck.Test, publishedPorts(c))
 		}
 	}
 }
@@ -636,7 +719,7 @@ func (r *run) checkInspect(t *testing.T) {
 // process runs as 10001, without capabilities, with no_new_privs and a read-only root.
 func (r *run) checkProcess(t *testing.T) {
 	for _, svc := range sortedKeys(r.containers) {
-		res := r.cmd(nil, nil, "docker", "run", "--rm", "--label", r.label, "--name", r.project+"-proc-"+svc,
+		res := r.cmd(nil, nil, "docker", "run", "--rm", "--pull=never", "--label", r.label, "--name", r.project+"-proc-"+svc,
 			"--pid", "container:"+r.containers[svc], "--network", "none", "--user", serviceUser, "--read-only",
 			"--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
 			"-v", r.probe+":/probe:ro", "--entrypoint", "/probe", r.imageRef(), "proc", "1")
@@ -647,7 +730,7 @@ func (r *run) checkProcess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		problems := processProblems(recs)
+		problems := processProblems(recs, r.limits)
 		if cmd := find(recs, "cmdline", "/proc/1"); !strings.Contains(cmd.Value, "udns-server") {
 			problems = append(problems, fmt.Sprintf("PID 1 is %q, not udns-server", cmd.Value))
 		}
@@ -655,8 +738,8 @@ func (r *run) checkProcess(t *testing.T) {
 			t.Errorf("%s, PID 1: %s", svc, p)
 		}
 		if len(problems) == 0 {
-			t.Logf("%s, PID 1 (%s): Uid and Gid 10001, CapEff, CapPrm and CapBnd 0, NoNewPrivs 1, root mounted ro",
-				svc, find(recs, "cmdline", "/proc/1").Value)
+			t.Logf("%s, PID 1 (%s): Uid and Gid 10001, CapEff, CapPrm and CapBnd 0, NoNewPrivs 1, root mounted ro, "+
+				"open files %s", svc, find(recs, "cmdline", "/proc/1").Value, find(recs, "limit", "nofile").Value)
 		}
 	}
 }
@@ -671,7 +754,7 @@ func (r *run) checkProbe(t *testing.T) {
 			peers = append(peers, s)
 		}
 	}
-	args := append([]string{"run", "--rm", "--no-deps", "-T", "--name", r.project + "-probe",
+	args := append([]string{"run", "--rm", "--no-deps", "--pull", "never", "-T", "--name", r.project + "-probe",
 		"-v", r.probe + ":/probe:ro", "--entrypoint", "/probe", svc, "scan"}, peers...)
 	res := r.compose(args...)
 	if res.err != nil {
@@ -759,8 +842,11 @@ func (r *run) checkStop(t *testing.T) {
 // container is the part of `docker inspect` that the test reads.
 type container struct {
 	Config struct {
-		User   string            `json:"User"`
-		Labels map[string]string `json:"Labels"`
+		User        string            `json:"User"`
+		Labels      map[string]string `json:"Labels"`
+		Healthcheck *struct {
+			Test []string `json:"Test"`
+		} `json:"Healthcheck"`
 	} `json:"Config"`
 	State struct {
 		Running   bool `json:"Running"`
@@ -948,6 +1034,9 @@ func (r *run) cleanup(t *testing.T) {
 			_ = os.RemoveAll(dir)
 		}
 	}
+	// .cache/containers holds the folders of the runs; removed when no other run uses it.
+	parent := filepath.Dir(r.shared)
+	_ = os.Remove(parent)
 
 	// What is left fails the test.
 	var left []string
@@ -965,6 +1054,9 @@ func (r *run) cleanup(t *testing.T) {
 		if _, err := os.Stat(dir); err == nil {
 			left = append(left, "folder "+dir)
 		}
+	}
+	if entries, err := os.ReadDir(parent); err == nil && len(entries) == 0 {
+		left = append(left, "empty folder "+parent)
 	}
 	if len(left) > 0 {
 		t.Errorf("cleanup left: %s", strings.Join(left, ", "))

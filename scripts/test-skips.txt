@@ -1,0 +1,33 @@
+# Go tests allowed to skip in the step [test] of `make check` (scripts/check-tests.sh, task 039).
+# A skipped test checks nothing, so the step fails when a test skips without an entry for that
+# run here, and when an entry names a run where its test did not skip (the list only shrinks).
+#
+# One line per test: <runs> <package> <test> <reason>
+#   runs     one or more of, separated by commas:
+#              darwin, linux  the run on this machine, by its GOOS
+#              container      the run in the Linux container
+#              root           allowed, never required, when the tests run as root (only the run
+#                             on this machine can: the container runs as an unprivileged user)
+#   package  relative to the module (internal/log), or . for its root
+#   test     the name of the test, or of a subtest (TestX/case)
+#   reason   why it cannot run there, and what would make it run
+
+# Gated: runs only in the step [containers] of make check-full, with CHECK_CONTAINERS=1.
+darwin,linux,container test/containers TestContainers starts Docker containers; the step [containers] of make check-full runs it
+# Needs a full file system: the container offers one (scripts/test-exec.sh), this machine does not.
+darwin,linux internal/log TestFileDiskFull needs UDNS_TEST_FULL_DIR, a tmpfs that only the Linux container offers
+# macOS has no /dev/full; the run on Linux machines and in the container has it.
+darwin internal/log TestFileOnFullDevice needs /dev/full, which macOS does not have
+# Allocation counts: the race detector changes them, and both runs use -race. The test stage of
+# the Dockerfile runs them without it (step [image-test]).
+darwin,linux,container internal/log TestLogAllocations counts allocations, which -race changes; the step [image-test] runs it without -race
+darwin,linux,container internal/log TestDroppedRecordCopiesNothing counts allocations, which -race changes; the step [image-test] runs it without -race
+# The probe refuses to scan outside a container; in the container the refusal cannot be tested.
+container test/containers/probe TestScanRefusesTheMachine tests the refusal outside a Docker container, so it cannot run in one
+# Root ignores file and folder permissions: these tests need an unprivileged user.
+root internal/log TestFileReadOnlyFolder root ignores folder permissions
+root internal/log TestRotatedSymlinkCountsItsOwnSize root ignores folder permissions
+root internal/log TestNewFailsWhenLogFileCannotBeOpened/folder_without_write_permission root ignores folder permissions
+root internal/log TestNewFailsWhenLogFileCannotBeOpened/read-only_folder_with_the_file_already_there root ignores folder permissions
+root internal/log TestNewFailsWhenLogFileCannotBeOpened/file_without_write_permission root ignores file permissions
+root test/containers/probe TestWalkUnreadableFolder root reads every folder

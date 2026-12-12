@@ -6,8 +6,15 @@
 # Usage: scripts/check-tests.sh <output dir> <Linux image>
 #
 # Writes <output dir>/coverage-local.out and <output dir>/coverage-linux.out, read by
-# scripts/check-coverage.sh. The output of both runs is printed when both finish. On
-# failure, prints "FAIL [test] ..." (this machine) or "FAIL [test-linux] ..." and exits 1.
+# scripts/check-coverage.sh. On failure, prints "FAIL [test] ..." (this machine) or
+# "FAIL [test-linux] ..." and exits 1.
+#
+# Both runs use go test -json. When both finish, test/check/testreport prints each output as
+# go test prints it without -v (the result line of each package and the whole output of what
+# failed) and lists the tests that were skipped (task 039). A skipped test checks nothing:
+# the step fails when a test skips without an entry for that run in scripts/test-skips.txt,
+# and when an entry names a run where its test did not skip. The runs are named by the GOOS
+# of this machine (darwin, linux) and "container".
 #
 # The Linux run:
 #   - uses the image pinned in the Makefile (GO_LINUX_IMAGE), whose Go version must be the
@@ -17,7 +24,10 @@
 #     with GOPROXY=off: the tests never reach the network;
 #   - keeps the Go build cache in the Docker volume udns-server-check-gocache-<uid>;
 #   - runs as an unprivileged user (the uid and gid of the caller, or 65534 for root), so
-#     tests of file permissions behave as in production.
+#     tests of file permissions behave as in production;
+#   - offers a tmpfs of 1 MiB on /udns-full to the tests that fill a file system: the test
+#     binaries run through scripts/test-exec.sh (go test -exec), which names it in
+#     UDNS_TEST_FULL_DIR for TestFileDiskFull of internal/log only.
 # Docker must be running: without it the step fails, it is never skipped.
 set -eu
 
@@ -33,16 +43,26 @@ cd "$root"
 mkdir -p "$out"
 local_profile=$out/coverage-local.out
 linux_profile=$out/coverage-linux.out
-local_log=$out/test-local.log
+local_json=$out/test-local.json
+local_err=$out/test-local.err
+linux_out=$out/test-linux.out
+linux_json=$out/test-linux.json
 linux_log=$out/test-linux.log
-rm -f "$local_profile" "$linux_profile" "$local_log" "$linux_log"
+reporter=$out/testreport
+skips=$root/scripts/test-skips.txt
+rm -f "$local_profile" "$linux_profile" "$local_json" "$local_err" "$linux_out" "$linux_json" "$linux_log" "$reporter"
+
+fail_local() {
+	printf '\nFAIL [test] %s\n' "$1" >&2
+	exit 1
+}
 
 fail_linux() {
 	printf '\nFAIL [test-linux] %s\n' "$1" >&2
 	exit 1
 }
 
-# --- Preconditions of the Linux run, checked before any test starts -----------------------
+# --- Preconditions, checked before any test starts -----------------------------------------
 if ! command -v docker >/dev/null 2>&1; then
 	fail_linux "docker not found: install Docker; make check runs the tests on Linux in a container"
 fi
@@ -64,25 +84,32 @@ platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null
 # runs with GOPROXY=off. This downloads the missing ones (network, first time only).
 GOOS=linux go list -deps -test ./... >/dev/null || fail_linux "go list could not load the packages for Linux"
 modcache=$(go env GOMODCACHE)
+module=$(go list -m)
+[ -f "$skips" ] || fail_local "$skips is missing: it lists the tests allowed to skip"
+go build -o "$reporter" ./test/check/testreport || fail_local "test/check/testreport does not build"
 
 uid=$(id -u)
 gid=$(id -g)
+local_root=""
 if [ "$uid" -eq 0 ]; then
+	local_root=-root
 	uid=65534
 	gid=65534
 fi
 volume=udns-server-check-gocache-$uid
 name=udns-server-check-test-$$
+hostos=$(go env GOOS)
 
 flags="-race -shuffle=on -covermode=atomic"
 
-# The container writes the test output to stderr and, at the end, the coverage profile to
-# stdout, so nothing is written to the mounted repository.
+# The container writes the go test events to stdout and, after them, the coverage profile
+# (its first line is "mode: atomic"; every event is a line starting with "{"), so nothing is
+# written to the mounted repository. Messages of the go command go to stderr.
 # shellcheck disable=SC2016 # $rc is expanded by the shell in the container.
 linux_script="if [ ! -f /src/go.mod ]; then echo 'test-linux: $root is not visible in the container; \
 share it with Docker (file sharing settings of Docker Desktop, mounts of Colima)' >&2; exit 3; fi; \
-chown $uid:$gid /gocache && setpriv --reuid=$uid --regid=$gid --clear-groups \
-env HOME=/tmp go test $flags -coverprofile=/tmp/coverage.out ./... 1>&2; rc=\$?; \
+chown $uid:$gid /gocache /udns-full && setpriv --reuid=$uid --regid=$gid --clear-groups \
+env HOME=/tmp go test -json -exec 'sh /src/scripts/test-exec.sh' $flags -coverprofile=/tmp/coverage.out ./...; rc=\$?; \
 if [ \$rc -eq 0 ]; then cat /tmp/coverage.out; fi; exit \$rc"
 
 stop() {
@@ -90,17 +117,18 @@ stop() {
 }
 trap 'stop; exit 130' INT TERM
 
-echo "test: go test $flags on $(go env GOOS)/$(go env GOARCH) and, at the same time, on $platform in $image"
+echo "test: go test $flags on $hostos/$(go env GOARCH) and, at the same time, on $platform in $image"
 echo "test: the output of both runs follows when they finish"
 
 # shellcheck disable=SC2086 # flags holds several words.
-go test $flags -coverprofile="$local_profile" ./... >"$local_log" 2>&1 &
+go test -json $flags -coverprofile="$local_profile" ./... >"$local_json" 2>"$local_err" &
 local_pid=$!
 
-docker run --rm --init --name "$name" --network none \
+docker run --rm --init --pull=never --name "$name" --network none \
 	-v "$root:/src:ro" -v "$modcache:/gomod:ro" -v "$volume:/gocache" \
+	--tmpfs /udns-full:rw,noexec,nosuid,nodev,size=1m \
 	-w /src -e GOCACHE=/gocache -e GOMODCACHE=/gomod -e GOPROXY=off -e GOTOOLCHAIN=local \
-	"$image" sh -c "$linux_script" >"$linux_profile" 2>"$linux_log" &
+	"$image" sh -c "$linux_script" >"$linux_out" 2>"$linux_log" &
 linux_pid=$!
 
 local_rc=0
@@ -109,15 +137,35 @@ linux_rc=0
 wait "$linux_pid" || linux_rc=$?
 trap - INT TERM
 
-printf '\n--- go test on %s/%s (this machine)\n' "$(go env GOOS)" "$(go env GOARCH)"
-cat "$local_log"
-printf '\n--- go test on %s (container %s)\n' "$platform" "$image"
+# The events, then the profile.
+sed '/^mode: /,$d' "$linux_out" >"$linux_json"
+sed -n '/^mode: /,$p' "$linux_out" >"$linux_profile"
+
+# The output of each run as go test prints it without -v, and the verdict of testreport on
+# the skipped tests (its exit code).
+printf '\n--- go test on %s/%s (this machine, run %s)\n' "$hostos" "$(go env GOARCH)" "$hostos"
+cat "$local_err"
+local_report=0
+# shellcheck disable=SC2086 # local_root is empty or -root.
+"$reporter" -run "$hostos" -skips "$skips" -module "$module" $local_root <"$local_json" || local_report=$?
+printf '\n--- go test on %s (container %s, run container)\n' "$platform" "$image"
 cat "$linux_log"
+linux_report=0
+"$reporter" -run container -skips "$skips" -module "$module" <"$linux_json" || linux_report=$?
 
 if [ "$local_rc" -ne 0 ]; then
-	printf '\nFAIL [test] tests failed on this machine; see the output above\n' >&2
-	exit 1
+	fail_local "tests failed on this machine; see the output above"
 fi
 if [ "$linux_rc" -ne 0 ] || [ ! -s "$linux_profile" ]; then
 	fail_linux "tests failed on Linux; see the output above"
 fi
+case $local_report in
+0) ;;
+3) fail_local "a test skipped on this machine without an entry in scripts/test-skips.txt, or an entry for this machine did not skip; see the list above" ;;
+*) fail_local "test/check/testreport could not read the output of go test on this machine (exit code $local_report)" ;;
+esac
+case $linux_report in
+0) ;;
+3) fail_linux "a test skipped on Linux without an entry in scripts/test-skips.txt, or an entry for the container did not skip; see the list above" ;;
+*) fail_linux "test/check/testreport could not read the output of go test on Linux (exit code $linux_report)" ;;
+esac

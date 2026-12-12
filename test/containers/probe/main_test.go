@@ -92,6 +92,9 @@ func TestRunProc(t *testing.T) {
 	if !root.OK || root.Value == "" {
 		t.Errorf("root mount = %+v", root)
 	}
+	if r := find(t, recs, "limit", "nofile"); !r.OK || len(strings.Fields(r.Value)) != 2 {
+		t.Errorf("nofile = %+v", r)
+	}
 	if c := find(t, recs, "cmdline", filepath.Join("/proc", strconv.Itoa(os.Getpid()))); !c.OK || c.Value == "" {
 		t.Errorf("cmdline = %+v", c)
 	}
@@ -160,6 +163,38 @@ func TestParseStatus(t *testing.T) {
 		if got[k] != v {
 			t.Errorf("%s = %q, want %q", k, got[k], v)
 		}
+	}
+}
+
+func TestParseLimits(t *testing.T) {
+	in := strings.Join([]string{
+		"Limit                     Soft Limit           Hard Limit           Units     ",
+		"Max cpu time              unlimited            unlimited            seconds   ",
+		"Max processes             unlimited            unlimited            processes ",
+		"Max open files            4096                 8192                 files     ",
+		"Max open filesx           1                    2                    files     ",
+	}, "\n")
+	got := parseLimits(strings.NewReader(in))
+	if got["Max open files"] != "4096 8192" || got["Max processes"] != "unlimited unlimited" || len(got) != 2 {
+		t.Errorf("parseLimits = %v", got)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "limits")
+	if err := os.WriteFile(path, []byte(in), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recs := limitRecords(path)
+	if len(recs) != 2 || recs[0] != (record{Check: "limit", Path: "nofile", OK: true, Value: "4096 8192"}) || !recs[1].OK {
+		t.Errorf("limitRecords = %+v", recs)
+	}
+	if err := os.WriteFile(path, []byte("Max open files 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if recs := limitRecords(path); recs[0].OK || recs[0].Detail == "" {
+		t.Errorf("a short line = %+v", recs)
+	}
+	if recs := limitRecords(filepath.Join(dir, "nonexistent")); len(recs) != 2 || recs[0].OK || recs[1].OK {
+		t.Errorf("a missing file = %+v", recs)
 	}
 }
 

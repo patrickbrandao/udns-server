@@ -35,6 +35,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   step passed, the hook ignores `MAKEFLAGS` of the shell, an inline allow comment of gitleaks no longer silences a
   finding, and two new steps fail a Go file that no checked platform builds and a test that fails in the test stage
   of the image; `test/check/selftest.sh` runs chosen cases (`--list`).
+- Local verification: `make check` fails a file that Git ignores in the source folders and a Go test that skips
+  without an entry in `scripts/test-skips.txt`, and the Linux tests get a full tmpfs for the disk-full test;
+  `make check-full` checks the container limits and the health check against the values of specs/003, the test stage
+  under the binary and the exact files of the build context; `make dist` and `make image` build only a commit of
+  `origin/main` (`RELEASE_REHEARSAL=1` for a rehearsal) and warn without its tag.
 
 ### Fixed
 

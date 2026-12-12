@@ -66,7 +66,7 @@ func requiredRef(v string) (string, bool) {
 	return m[1], true
 }
 
-// limits are the expected limits of every container, read from .env.
+// limits are the limits of every container.
 type limits struct {
 	cpus       string // as written in .env, such as "1"
 	nanoCPUs   int64
@@ -76,13 +76,49 @@ type limits struct {
 	nofileHard int64
 }
 
-func parseLimits(t *testing.T, env map[string]string) limits {
-	t.Helper()
+// specLimits are the limits of every container in specs/003 ("Em contêiner"): 1 CPU, 256 MB
+// without swap, 256 processes, 4096 (soft) and 8192 (hard) open files. They are written here,
+// not read from .env or the Compose files, which are what the test checks (task 039).
+var specLimits = limits{cpus: "1", nanoCPUs: 1e9, memory: 256 << 20, pids: 256, nofileSoft: 4096, nofileHard: 8192}
+
+// specHealthcheck is the health check of specs/003, `udns-server healthcheck`, as Docker
+// stores it: run without a shell (the image has none).
+var specHealthcheck = []string{"CMD", "/usr/local/bin/udns-server", "healthcheck"}
+
+// envLimitProblems compares the limits of .env with specLimits: the versioned .env must hold
+// the values of specs/003.
+func envLimitProblems(env map[string]string) []string {
 	l, err := limitsFrom(env)
 	if err != nil {
-		t.Fatalf(".env: %v", err)
+		return []string{err.Error()}
 	}
-	return l
+	want := specLimits
+	var p []string
+	check := func(name string, got, wantV int64, gotText, wantText string) {
+		if got != wantV {
+			p = append(p, fmt.Sprintf("%s = %s, want %s (specs/003)", name, gotText, wantText))
+		}
+	}
+	check("DEV_CPUS", l.nanoCPUs, want.nanoCPUs, env["DEV_CPUS"], want.cpus)
+	check("DEV_MEM_LIMIT", l.memory, want.memory, env["DEV_MEM_LIMIT"], "256m")
+	check("DEV_PIDS_LIMIT", l.pids, want.pids, env["DEV_PIDS_LIMIT"], strconv.FormatInt(want.pids, 10))
+	check("DEV_NOFILE_SOFT", l.nofileSoft, want.nofileSoft, env["DEV_NOFILE_SOFT"], strconv.FormatInt(want.nofileSoft, 10))
+	check("DEV_NOFILE_HARD", l.nofileHard, want.nofileHard, env["DEV_NOFILE_HARD"], strconv.FormatInt(want.nofileHard, 10))
+	return p
+}
+
+// healthProblems compares a health check, as Docker or Compose report it, with
+// specHealthcheck.
+func healthProblems(what string, test []string) []string {
+	if len(test) != len(specHealthcheck) {
+		return []string{fmt.Sprintf("%s health check = %q, want %q (specs/003)", what, test, specHealthcheck)}
+	}
+	for i := range test {
+		if test[i] != specHealthcheck[i] {
+			return []string{fmt.Sprintf("%s health check = %q, want %q (specs/003)", what, test, specHealthcheck)}
+		}
+	}
+	return nil
 }
 
 func limitsFrom(env map[string]string) (limits, error) {
@@ -200,6 +236,169 @@ func dockerfilePins(dockerfile string) []string {
 	return problems
 }
 
+// instruction is one instruction of a Dockerfile, with its continuation lines joined.
+type instruction struct {
+	cmd  string   // upper case, such as FROM
+	args []string // the words after it
+	text string   // everything after the command
+}
+
+// instructions splits a Dockerfile into instructions: comments and blank lines are skipped,
+// and a line ending with a backslash continues on the next one.
+func instructions(dockerfile string) []instruction {
+	var out []instruction
+	var cur strings.Builder
+	flush := func() {
+		f := strings.Fields(cur.String())
+		cur.Reset()
+		if len(f) == 0 {
+			return
+		}
+		cmd := strings.ToUpper(f[0])
+		text := strings.TrimSpace(strings.Join(f[1:], " "))
+		out = append(out, instruction{cmd: cmd, args: f[1:], text: text})
+	}
+	for _, line := range strings.Split(dockerfile, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if cur.Len() == 0 && (trimmed == "" || strings.HasPrefix(trimmed, "#")) {
+			continue
+		}
+		if cont, ok := strings.CutSuffix(trimmed, "\\"); ok {
+			cur.WriteString(cont + " ")
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			continue // a comment between continuation lines
+		}
+		cur.WriteString(trimmed)
+		flush()
+	}
+	flush()
+	return out
+}
+
+// stage is one stage of a Dockerfile.
+type stage struct {
+	name  string // lower case; empty when the stage has no name
+	base  string // the image or stage of its FROM
+	instr []instruction
+}
+
+func stages(dockerfile string) []stage {
+	var out []stage
+	for _, in := range instructions(dockerfile) {
+		if in.cmd == "FROM" {
+			rest := in.args
+			for len(rest) > 0 && strings.HasPrefix(rest[0], "--") {
+				rest = rest[1:]
+			}
+			st := stage{}
+			if len(rest) > 0 {
+				st.base = strings.ToLower(rest[0])
+			}
+			if len(rest) >= 3 && strings.EqualFold(rest[1], "AS") {
+				st.name = strings.ToLower(rest[2])
+			}
+			out = append(out, st)
+			continue
+		}
+		if len(out) > 0 {
+			out[len(out)-1].instr = append(out[len(out)-1].instr, in)
+		}
+	}
+	return out
+}
+
+// testStageProblems checks that the binary of the image comes from a stage built on top of
+// the stage test, which runs go test on every package (specs/003: no tests, no image).
+func testStageProblems(dockerfile string) []string {
+	all := stages(dockerfile)
+	byName := map[string]stage{}
+	for _, st := range all {
+		if st.name != "" {
+			byName[st.name] = st
+		}
+	}
+	var p []string
+	test, ok := byName["test"]
+	if !ok {
+		return []string{"the Dockerfile has no stage named test"}
+	}
+	runsTests := false
+	for _, in := range test.instr {
+		if in.cmd == "RUN" && strings.Contains(in.text, "go test") && strings.Contains(in.text, "./...") {
+			runsTests = true
+		}
+	}
+	if !runsTests {
+		p = append(p, "the stage test has no RUN with go test ./...")
+	}
+	if len(all) == 0 {
+		return append(p, "the Dockerfile has no stage")
+	}
+	final := all[len(all)-1]
+	from := ""
+	for _, in := range final.instr {
+		if in.cmd != "COPY" || len(in.args) == 0 || in.args[len(in.args)-1] != "/"+binaryPath {
+			continue
+		}
+		for _, a := range in.args {
+			if v, ok := strings.CutPrefix(a, "--from="); ok {
+				from = strings.ToLower(v)
+			}
+		}
+	}
+	if from == "" {
+		return append(p, "the last stage of the Dockerfile copies no /"+binaryPath+" from another stage")
+	}
+	// Walk the FROM chain of the stage that made the binary.
+	chain := []string{from}
+	for name, seen := from, map[string]bool{}; !seen[name]; {
+		seen[name] = true
+		st, ok := byName[name]
+		if !ok {
+			break
+		}
+		if name == "test" {
+			return p
+		}
+		name = st.base
+		chain = append(chain, name)
+	}
+	return append(p, fmt.Sprintf("the binary of the image comes from the stage %s (FROM chain %s), which is not built "+
+		"on top of the stage test: the image could be built without running the tests", from, strings.Join(chain, " <- ")))
+}
+
+// dockerfileHealthProblems checks the HEALTHCHECK of the last stage of a Dockerfile:
+// exactly one, in exec form, running `udns-server healthcheck`.
+func dockerfileHealthProblems(dockerfile string) []string {
+	all := stages(dockerfile)
+	if len(all) == 0 {
+		return []string{"the Dockerfile has no stage"}
+	}
+	var found []instruction
+	for _, in := range all[len(all)-1].instr {
+		if in.cmd == "HEALTHCHECK" {
+			found = append(found, in)
+		}
+	}
+	if len(found) != 1 {
+		return []string{fmt.Sprintf("the last stage of the Dockerfile has %d HEALTHCHECK instructions, want one (specs/003)", len(found))}
+	}
+	args := found[0].args
+	for len(args) > 0 && strings.HasPrefix(args[0], "--") {
+		args = args[1:]
+	}
+	if len(args) == 0 || !strings.EqualFold(args[0], "CMD") {
+		return []string{fmt.Sprintf("HEALTHCHECK %s: want CMD [\"/usr/local/bin/udns-server\", \"healthcheck\"] (specs/003)", found[0].text)}
+	}
+	var cmd []string
+	if err := json.Unmarshal([]byte(strings.Join(args[1:], " ")), &cmd); err != nil {
+		return []string{fmt.Sprintf("HEALTHCHECK %s: the command is not in exec form (a JSON list); the image has no shell", found[0].text)}
+	}
+	return healthProblems("Dockerfile", append([]string{"CMD"}, cmd...))
+}
+
 // --- Compose ----------------------------------------------------------------------------------
 
 func decodeServices(s string) (map[string]map[string]any, error) {
@@ -304,6 +503,14 @@ func composeProblems(svc map[string]any, l limits) []string {
 			p = append(p, fmt.Sprintf("tmpfs %s = %q, want noexec,nosuid,nodev", dir, opts))
 		}
 	}
+	// A health check in Compose replaces the one of the image.
+	if hc, ok := svc["healthcheck"].(map[string]any); ok {
+		if str(hc["disable"]) == "true" {
+			p = append(p, "healthcheck is disabled; want the health check of specs/003")
+		} else if _, set := hc["test"]; set {
+			p = append(p, healthProblems("Compose", strList(hc["test"]))...)
+		}
+	}
 	logging, _ := svc["logging"].(map[string]any)
 	opts, _ := logging["options"].(map[string]any)
 	if str(logging["driver"]) != logDriver || str(opts["max-size"]) != logMaxSize || str(opts["max-file"]) != logMaxFile {
@@ -373,8 +580,46 @@ func copyTree(src, dst string, files []string) error {
 	return nil
 }
 
-// baitDirs are the folders of the build context that the Dockerfile copies.
-var baitDirs = []string{"cmd", "internal", "internal/config", "web", "web/src"}
+// baitDirs are the folders of the build context that the Dockerfile copies from, and the
+// folders of which only some files may reach the context (docs/, deploy/).
+var baitDirs = []string{"cmd", "internal", "internal/config", "web", "web/src",
+	"docs", "docs/sub", "deploy", "deploy/dev", "deploy/examples"}
+
+// contextOutside are the only files of the build context outside cmd/, internal/ and web/
+// (.dockerignore), and the only ones the source stage of the Dockerfile copies from outside
+// them: written here, not read from .dockerignore, which is what the test checks.
+var contextOutside = []string{"deploy/dev/config.yaml", "deploy/examples/config.yaml", "docs/logging.md", "go.mod", "go.sum"}
+
+// inSourceFolders reports whether a path of the build context is in cmd/, internal/ or web/.
+func inSourceFolders(p string) bool {
+	return strings.HasPrefix(p, "cmd/") || strings.HasPrefix(p, "internal/") || strings.HasPrefix(p, "web/")
+}
+
+// outsideProblems compares the files of a listing outside cmd/, internal/ and web/ with
+// contextOutside.
+func outsideProblems(where string, files []string) []string {
+	var p []string
+	got := map[string]bool{}
+	for _, f := range files {
+		if !inSourceFolders(f) {
+			got[f] = true
+		}
+	}
+	want := map[string]bool{}
+	for _, f := range contextOutside {
+		want[f] = true
+		if !got[f] {
+			p = append(p, fmt.Sprintf("%s lacks %s", where, f))
+		}
+	}
+	for _, f := range sortedKeys(got) {
+		if !want[f] {
+			p = append(p, fmt.Sprintf("%s reached %s; outside cmd/, internal/ and web/ only %s may (.dockerignore)", f, where,
+				strings.Join(contextOutside, ", ")))
+		}
+	}
+	return p
+}
 
 // baitNames are the files planted in each folder of baitDirs. The first groups come from
 // tasks 022, 026 and 032 (names in any case, copies with a suffix) and must be ignored by
@@ -388,6 +633,8 @@ var baitNames = []string{
 	".env.production", "bait.p12", "bait.pfx", "bait.jks", "secrets/bait", "bait.db-wal", "bait.mmdb",
 	"bait.dump", "bait.sql.gz", "bait.bak", "bait.log", "bait.prof", "bait.test", "bait.out", "coverage.bait",
 	"go.work", ".DS_Store", ".idea/bait", "CLAUDE.local.md", "node_modules/bait",
+	// Files that Git versions: in docs/ and deploy/, they must stay out of the build context.
+	"x.md", "x.yaml",
 }
 
 // mustIgnore is the number of leading entries of baitNames that Git must ignore.
@@ -593,6 +840,11 @@ func inspectProblems(c container, l limits) []string {
 	if c.State.Health == nil || c.State.Health.Status != "healthy" {
 		p = append(p, "State.Health.Status is not healthy")
 	}
+	var test []string
+	if c.Config.Healthcheck != nil {
+		test = c.Config.Healthcheck.Test
+	}
+	p = append(p, healthProblems("container", test)...)
 	for port, binds := range c.NetworkSettings.Ports {
 		for _, b := range binds {
 			if b.HostIP != bindAddress || !above1024(b.HostPort) {
@@ -662,8 +914,9 @@ func find(recs []record, check, path string) record {
 
 const noCaps = "0000000000000000"
 
-// processProblems checks the identity, capabilities and root mount of a process.
-func processProblems(recs []record) []string {
+// processProblems checks the identity, capabilities, root mount and open file limits of a
+// process (read from /proc/<pid>/limits).
+func processProblems(recs []record, l limits) []string {
 	var p []string
 	want := map[string]string{
 		"Uid": "10001 10001 10001 10001", "Gid": "10001 10001 10001 10001",
@@ -680,7 +933,23 @@ func processProblems(recs []record) []string {
 	if !root.OK || !hasAll(opts, "ro") {
 		p = append(p, fmt.Sprintf("the root is mounted %q, want ro", opts))
 	}
+	p = append(p, nofileProblems(find(recs, "limit", "nofile"), l)...)
 	return p
+}
+
+// nofileProblems checks the open files limit of a process, from /proc/<pid>/limits: the hard
+// limit is the one of specs/003, and the soft limit is either the one of specs/003 or the
+// hard limit minus one. The Go runtime raises the soft limit of every Go program to that at
+// start (syscall/rlimit.go) and restores it for the programs it starts, so for the server,
+// and for the probe, the hard limit is the one in force.
+func nofileProblems(r record, l limits) []string {
+	var soft, hard int64
+	if _, err := fmt.Sscanf(r.Value, "%d %d", &soft, &hard); !r.OK || err != nil || hard != l.nofileHard ||
+		(soft != l.nofileSoft && soft != l.nofileHard-1) {
+		return []string{fmt.Sprintf("open files (Max open files of /proc/<pid>/limits) = %q %s, want hard %d and soft %d "+
+			"(or %d, as the Go runtime raises it)", r.Value, r.Detail, l.nofileHard, l.nofileSoft, l.nofileHard-1)}
+	}
+	return nil
 }
 
 // writableDirs are the only places where the service user may write (specs/003).
@@ -700,7 +969,7 @@ func under(path string, dirs []string) bool {
 
 // probeProblems checks the output of `probe scan` run as a service.
 func probeProblems(recs []record, peers []string, l limits, cgroup2 bool) []string {
-	p := processProblems(recs)
+	p := processProblems(recs, l)
 	id := find(recs, "identity", "")
 	groups, ok := strings.CutPrefix(id.Value, "uid=10001 gid=10001 groups=")
 	for _, g := range strings.Split(groups, ",") {
@@ -824,6 +1093,8 @@ func summarize(recs []record, cgroup2 bool) string {
 		find(recs, "status", "CapEff").Value, find(recs, "status", "CapBnd").Value, find(recs, "status", "NoNewPrivs").Value)
 	root := find(recs, "mount", "/")
 	line("root: %s %s", root.Value, root.Detail)
+	line("limits: open files %s, processes %s (soft hard, /proc/self/limits)", find(recs, "limit", "nofile").Value,
+		find(recs, "limit", "nproc").Value)
 	for _, path := range []string{"/etc", "/etc/ssl/certs/ca-certificates.crt", "/usr/local/bin/udns-server", "/data"} {
 		line("mode %s: %s", path, find(recs, "mode", path).Value)
 	}

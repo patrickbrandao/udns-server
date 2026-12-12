@@ -8,7 +8,146 @@ import (
 // These tests run in `make check`, without Docker: each check of TestContainers must
 // report its defect.
 
+// testLimits are the limits of specs/003, written again: specLimits must not drift.
 var testLimits = limits{cpus: "1", nanoCPUs: 1e9, memory: 268435456, pids: 256, nofileSoft: 4096, nofileHard: 8192}
+
+func TestSpecValues(t *testing.T) {
+	if specLimits != testLimits {
+		t.Errorf("specLimits = %+v, want the values of specs/003 %+v", specLimits, testLimits)
+	}
+	if strings.Join(specHealthcheck, " ") != "CMD /usr/local/bin/udns-server healthcheck" {
+		t.Errorf("specHealthcheck = %q", specHealthcheck)
+	}
+}
+
+func TestEnvLimitProblems(t *testing.T) {
+	good := parseDotenv("DEV_CPUS=1\nDEV_MEM_LIMIT=256m\nDEV_PIDS_LIMIT=256\nDEV_NOFILE_SOFT=4096\nDEV_NOFILE_HARD=8192\n")
+	if p := envLimitProblems(good); len(p) != 0 {
+		t.Fatalf("good .env: %v", p)
+	}
+	// The defect of the review of task 022: every limit raised in .env.
+	raised := parseDotenv("DEV_CPUS=4\nDEV_MEM_LIMIT=2g\nDEV_PIDS_LIMIT=4096\nDEV_NOFILE_SOFT=65536\nDEV_NOFILE_HARD=1048576\n")
+	p := strings.Join(envLimitProblems(raised), "\n")
+	for _, want := range []string{"DEV_CPUS = 4, want 1", "DEV_MEM_LIMIT = 2g, want 256m", "DEV_PIDS_LIMIT = 4096, want 256",
+		"DEV_NOFILE_SOFT = 65536, want 4096", "DEV_NOFILE_HARD = 1048576, want 8192"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("problems lack %q:\n%s", want, p)
+		}
+	}
+	if p := envLimitProblems(map[string]string{}); len(p) != 1 {
+		t.Errorf("empty .env: %v", p)
+	}
+	// 268435456 bytes is the same limit as 256m.
+	same := parseDotenv("DEV_CPUS=1.0\nDEV_MEM_LIMIT=268435456\nDEV_PIDS_LIMIT=256\nDEV_NOFILE_SOFT=4096\nDEV_NOFILE_HARD=8192\n")
+	if p := envLimitProblems(same); len(p) != 0 {
+		t.Errorf("the same limits written another way: %v", p)
+	}
+}
+
+func TestHealthProblems(t *testing.T) {
+	if p := healthProblems("image", []string{"CMD", "/usr/local/bin/udns-server", "healthcheck"}); len(p) != 0 {
+		t.Errorf("good health check: %v", p)
+	}
+	for _, bad := range [][]string{nil, {"NONE"}, {"CMD", "/usr/local/bin/udns-server", "version"},
+		{"CMD-SHELL", "udns-server healthcheck"}, {"CMD", "udns-server", "healthcheck"}} {
+		if p := healthProblems("image", bad); len(p) != 1 {
+			t.Errorf("%q: %v", bad, p)
+		}
+	}
+}
+
+// sampleDockerfile has the stages of the Dockerfile of the project.
+const sampleDockerfile = `# comment
+ARG GO_IMAGE=golang:1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS deps
+FROM deps AS source
+COPY cmd/ cmd/
+FROM source AS test
+RUN --mount=type=cache,target=/tmp/gocache \
+    go vet ./... && go test -count=1 ./...
+FROM test AS build
+RUN go build -o /tmp/out/udns-server ./cmd/udns-server
+FROM scratch AS runtime
+COPY --from=build --chown=0:0 --chmod=0555 /tmp/out/udns-server /usr/local/bin/udns-server
+# a comment
+HEALTHCHECK --interval=10s --timeout=5s \
+    CMD ["/usr/local/bin/udns-server", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/udns-server"]
+`
+
+func TestTestStageProblems(t *testing.T) {
+	if p := testStageProblems(sampleDockerfile); len(p) != 0 {
+		t.Fatalf("good Dockerfile: %v", p)
+	}
+	for name, c := range map[string]struct{ from, to, want string }{
+		// The defect of the review of task 022.
+		"build from source": {"FROM test AS build", "FROM source AS build", "FROM chain build <- source <- deps"},
+		"no test stage":     {"FROM source AS test", "FROM source AS check", "no stage named test"},
+		"no go test":        {"go test -count=1 ./...", "true", "no RUN with go test"},
+		"binary elsewhere":  {"--from=build", "--from=source", "comes from the stage source"},
+		"no binary copy":    {"/usr/local/bin/udns-server\n#", "/usr/bin/x\n#", "copies no /usr/local/bin/udns-server"},
+	} {
+		df := strings.Replace(sampleDockerfile, c.from, c.to, 1)
+		if df == sampleDockerfile {
+			t.Fatalf("%s: %q not found", name, c.from)
+		}
+		if p := strings.Join(testStageProblems(df), "\n"); !strings.Contains(p, c.want) {
+			t.Errorf("%s: problems %q, want one with %q", name, p, c.want)
+		}
+	}
+	if p := testStageProblems("RUN true\n"); len(p) == 0 {
+		t.Error("a Dockerfile without stages has no problem")
+	}
+}
+
+func TestDockerfileHealthProblems(t *testing.T) {
+	if p := dockerfileHealthProblems(sampleDockerfile); len(p) != 0 {
+		t.Fatalf("good Dockerfile: %v", p)
+	}
+	for name, c := range map[string]struct{ from, to string }{
+		// The defect of the review of task 022.
+		"version":    {`"healthcheck"]`, `"version"]`},
+		"shell form": {`CMD ["/usr/local/bin/udns-server", "healthcheck"]`, `CMD /usr/local/bin/udns-server healthcheck`},
+		"none": {`--interval=10s --timeout=5s \
+    CMD ["/usr/local/bin/udns-server", "healthcheck"]`, "NONE"},
+		"missing":     {"HEALTHCHECK", "LABEL"},
+		"two":         {"ENTRYPOINT", `HEALTHCHECK CMD ["/usr/local/bin/udns-server", "healthcheck"]` + "\nENTRYPOINT"},
+		"other stage": {"FROM scratch AS runtime", "HEALTHCHECK CMD [\"x\"]\nFROM scratch AS runtime"},
+	} {
+		df := strings.Replace(sampleDockerfile, c.from, c.to, 1)
+		if df == sampleDockerfile {
+			t.Fatalf("%s: %q not found", name, c.from)
+		}
+		if name == "other stage" {
+			// A HEALTHCHECK of another stage does not count; the one of the last stage is good.
+			if p := dockerfileHealthProblems(df); len(p) != 0 {
+				t.Errorf("%s: %v", name, p)
+			}
+			continue
+		}
+		if p := dockerfileHealthProblems(df); len(p) == 0 {
+			t.Errorf("%s: no problem reported", name)
+		}
+	}
+	if p := dockerfileHealthProblems(""); len(p) == 0 {
+		t.Error("an empty Dockerfile has no problem")
+	}
+}
+
+func TestOutsideProblems(t *testing.T) {
+	good := append([]string{"cmd/udns-server/main.go", "web/dist/index.html", "internal/x/x.md"}, contextOutside...)
+	if p := outsideProblems("the build context", good); len(p) != 0 {
+		t.Errorf("good listing: %v", p)
+	}
+	// The defect of the review of task 040: !docs instead of !docs/logging.md.
+	p := strings.Join(outsideProblems("the build context", append(good, "docs/x.md", "docs/development.md")), "\n")
+	if !strings.Contains(p, "docs/x.md reached the build context") || !strings.Contains(p, "docs/development.md reached") {
+		t.Errorf("extra files: %s", p)
+	}
+	if p := outsideProblems("the source stage", good[:3]); len(p) != len(contextOutside) {
+		t.Errorf("missing files: %v", p)
+	}
+}
 
 const goodService = `{"services": {"udns1": {
   "cpus": 1, "mem_limit": "268435456", "memswap_limit": "268435456", "pids_limit": 256,
@@ -26,6 +165,11 @@ func TestComposeProblems(t *testing.T) {
 	}
 	if p := composeProblems(services["udns1"], testLimits); len(p) != 0 {
 		t.Fatalf("the good service has problems: %v", p)
+	}
+	withHealth := strings.Replace(goodService, `"ipc": "none",`,
+		`"ipc": "none", "healthcheck": {"test": ["CMD", "/usr/local/bin/udns-server", "healthcheck"], "interval": "5s"},`, 1)
+	if services, err := decodeServices(withHealth); err != nil || len(composeProblems(services["udns1"], testLimits)) != 0 {
+		t.Errorf("the health check of specs/003 in Compose: %v %v", err, composeProblems(services["udns1"], testLimits))
 	}
 	cases := []struct {
 		name, from, to, want string
@@ -47,6 +191,8 @@ func TestComposeProblems(t *testing.T) {
 		{"log driver", `"driver": "local"`, `"driver": "json-file"`, "logging"},
 		{"log size", `"max-size": "10m"`, `"max-size": "100m"`, "logging"},
 		{"bind", `"host_ip": "127.0.0.1"`, `"host_ip": "0.0.0.0"`, "published on"},
+		{"health check", `"ipc": "none",`, `"ipc": "none", "healthcheck": {"test": ["CMD", "/usr/local/bin/udns-server", "version"]},`, "Compose health check"},
+		{"health check off", `"ipc": "none",`, `"ipc": "none", "healthcheck": {"disable": true},`, "healthcheck is disabled"},
 		{"low port", `"published": "12053"`, `"published": "53"`, "above 1024"},
 	}
 	for _, c := range cases {
@@ -202,6 +348,9 @@ func goodContainer() container {
 	var c container
 	pids := int64(256)
 	c.Config.User = serviceUser
+	c.Config.Healthcheck = &struct {
+		Test []string `json:"Test"`
+	}{Test: []string{"CMD", "/usr/local/bin/udns-server", "healthcheck"}}
 	c.State.Health = &struct {
 		Status string `json:"Status"`
 	}{Status: "healthy"}
@@ -242,6 +391,10 @@ func TestInspectProblems(t *testing.T) {
 		"pid host": func(c *container) { c.HostConfig.PidMode = "host" },
 		"log":      func(c *container) { c.HostConfig.LogConfig.Type = "json-file" },
 		"health":   func(c *container) { c.State.Health = nil },
+		"no check": func(c *container) { c.Config.Healthcheck = nil },
+		"command": func(c *container) {
+			c.Config.Healthcheck.Test = []string{"CMD", "/usr/local/bin/udns-server", "version"}
+		},
 		"port": func(c *container) {
 			c.NetworkSettings.Ports["2080/tcp"] = c.NetworkSettings.Ports["2053/udp"][:1:1]
 			c.NetworkSettings.Ports["2080/tcp"][0].HostIP = "0.0.0.0"
@@ -263,6 +416,8 @@ func goodProbe() []record {
 		{Check: "status", Path: "Gid", OK: true, Value: "10001 10001 10001 10001"},
 		{Check: "status", Path: "NoNewPrivs", OK: true, Value: "1"},
 		{Check: "mount", Path: "/", OK: true, Value: "overlay", Detail: "ro,relatime rw"},
+		{Check: "limit", Path: "nofile", OK: true, Value: "4096 8192"},
+		{Check: "limit", Path: "nproc", OK: true, Value: "unlimited unlimited"},
 		{Check: "mode", Path: "/etc", OK: true, Value: "0755 0:0 dir"},
 		{Check: "mode", Path: "/etc/ssl", OK: true, Value: "0755 0:0 dir"},
 		{Check: "mode", Path: "/etc/ssl/certs", OK: true, Value: "0755 0:0 dir"},
@@ -349,6 +504,11 @@ func TestProbeProblems(t *testing.T) {
 		"memory":         set("cgroup", "memory.max", func(r *record) { r.Value = "max" }),
 		"swap":           set("cgroup", "memory.swap.max", func(r *record) { r.Value = "max" }),
 		"cpu":            set("cgroup", "cpu.max", func(r *record) { r.Value = "max 100000" }),
+		"pids":           set("cgroup", "pids.max", func(r *record) { r.Value = "4096" }),
+		"nofile":         set("limit", "nofile", func(r *record) { r.Value = "65536 1048576" }),
+		"nofile unread":  set("limit", "nofile", func(r *record) { r.OK = false }),
+		"nofile hard":    set("limit", "nofile", func(r *record) { r.Value = "8191 65536" }),
+		"nofile soft":    set("limit", "nofile", func(r *record) { r.Value = "1024 8192" }),
 	} {
 		recs := change(goodProbe())
 		if p := probeProblems(recs, []string{"udns1"}, testLimits, true); len(p) == 0 {
@@ -357,6 +517,19 @@ func TestProbeProblems(t *testing.T) {
 	}
 	if p := probeProblems(goodProbe()[:1], nil, testLimits, false); len(p) < 5 {
 		t.Errorf("an empty probe output reports only %v", p)
+	}
+}
+
+func TestNofileProblems(t *testing.T) {
+	for _, v := range []string{"4096 8192", "8191 8192"} {
+		if p := nofileProblems(record{Check: "limit", Path: "nofile", OK: true, Value: v}, testLimits); len(p) != 0 {
+			t.Errorf("%s: %v", v, p)
+		}
+	}
+	for _, v := range []string{"8192 8192", "4096 4096", "65535 65536", "unlimited unlimited", ""} {
+		if p := nofileProblems(record{Check: "limit", Path: "nofile", OK: true, Value: v}, testLimits); len(p) != 1 {
+			t.Errorf("%q: %v", v, p)
+		}
 	}
 }
 

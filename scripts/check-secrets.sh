@@ -34,13 +34,21 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # Copy the files Git would version into a scratch directory, keeping their paths.
-# Tracked files deleted from the working tree are skipped.
-git ls-files -z --cached --others --exclude-standard |
-	xargs -0 sh -c 'for f do [ -f "$f" ] && [ ! -L "$f" ] && printf "%s\n" "$f"; done; exit 0' sh |
-	while IFS= read -r f; do
-		mkdir -p "$work/files/$(dirname "$f")"
-		cp -p "$f" "$work/files/$f"
-	done
+# Tracked files deleted from the working tree are skipped. The list is written to a file
+# first, so that a failure of git fails the step instead of scanning nothing (task 039).
+if ! git ls-files -z --cached --others --exclude-standard >"$work/ls"; then
+	echo "secrets: git ls-files failed" >&2
+	exit 1
+fi
+xargs -0 sh -c 'for f do [ -f "$f" ] && [ ! -L "$f" ] && printf "%s\n" "$f"; done; exit 0' sh <"$work/ls" >"$work/list"
+if [ ! -s "$work/list" ]; then
+	echo "secrets: git listed no file to scan" >&2
+	exit 1
+fi
+while IFS= read -r f; do
+	mkdir -p "$work/files/$(dirname "$f")"
+	cp -p "$f" "$work/files/$f" || exit 1
+done <"$work/list"
 
 ignore_args=""
 if [ -f "$root/.gitleaksignore" ]; then

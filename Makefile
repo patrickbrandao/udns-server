@@ -21,6 +21,9 @@
 #   orphans      every Go file Git would version is built by one of the checked
 #                platforms (this machine, linux/amd64, linux/arm64, with and without the
 #                tests and the race tag); see scripts/check-go-files.sh
+#   ignored      no file that Git ignores in cmd/, internal/, web/src/ or test/, except the
+#                output of known tools: git add -A would leave it out without a word; see
+#                scripts/check-ignored.sh (always passes in the clean copy of the hook)
 #   web-format   npm run format:check   (Prettier)            only if web/package.json exists
 #   web-lint     npm run lint           (ESLint)              only if web/package.json exists
 #   web-types    npm run typecheck      (tsc --noEmit)        only if web/package.json exists
@@ -34,7 +37,8 @@
 #                platform of BUILD_PLATFORMS
 #   test         go test -race on every package, with a coverage profile, on this machine
 #                and, at the same time, on Linux in a Docker container (GO_LINUX_IMAGE);
-#                Docker must be running. Fails as [test] or [test-linux]
+#                Docker must be running. Fails as [test] or [test-linux], also when a test
+#                skips without an entry for that run in scripts/test-skips.txt
 #   coverage     minimum per package, measured on Linux (files that Linux does not build
 #                come from the local run): 90% for internal/{dns,dnssec,server,store,sync,
 #                auth}, 70% for the rest
@@ -139,7 +143,7 @@ endif
 # the recipe, a line that make would run even under -n.
 MAKE_PROGRAM := $(MAKE)
 
-CHECK_STEPS := fmt tidy orphans web-format web-lint web-types web-build web-budget compile lint \
+CHECK_STEPS := fmt tidy orphans ignored web-format web-lint web-types web-build web-budget compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
 # Comparison with other DNS servers, long fuzzing, load and network faults join this list
 # in the phases that create them (specs/PLAN.md).
@@ -158,7 +162,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 .NOTPARALLEL:
 
 .PHONY: help tools hooks check check-full check-selftest clean containers dist image dev-up dev-down \
-	fmt fmt-fix tidy orphans compile lint test coverage image-test vuln vuln-full secrets build \
+	fmt fmt-fix tidy orphans ignored compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
 help:
@@ -234,6 +238,11 @@ orphans:
 	@$(call banner,orphans: every Go file is built for a checked platform)
 	@sh $(ROOT)/scripts/check-go-files.sh || \
 		$(call fail,orphans,the Go files above are built by no checked platform or an exception is stale)
+
+ignored:
+	@$(call banner,ignored: no file that Git ignores in the source folders)
+	@sh $(ROOT)/scripts/check-ignored.sh || \
+		$(call fail,ignored,files that Git ignores are in the source folders (above); version them with an exception or move them out)
 
 # go build compiles every package, not only those that a main package imports; go vet
 # type-checks the tests too. Both for each target platform, whatever this machine is.
@@ -404,16 +413,19 @@ dev-down:
 
 # --- Artifacts of a version (D-0050) ----------------------------------------------------
 
-# Built from a clean copy of HEAD; the working tree must have no changes. Nothing is
-# published: the tag, the release and the push of the image are done by hand.
+# Built from a clean copy of HEAD; the working tree must have no changes and HEAD must be in
+# origin/main (RELEASE_REHEARSAL=1 builds anyway, for a local rehearsal, and says so).
+# Nothing is published and the image name is never looked up in a registry (only the pinned
+# base images may be downloaded): the tag, the release and the push of the image are done by
+# hand.
 DIST_DIR        := $(ROOT)/dist
 IMAGE           ?= ghcr.io/patrickbrandao/udns-server
 IMAGE_PLATFORMS ?= linux/amd64,linux/arm64
 
 dist:
 	@$(call banner,dist: binaries of version $(VERSION) for Linux amd64 and arm64)
-	@sh $(ROOT)/scripts/release.sh dist "$(VERSION)" $(DIST_DIR)
+	@RELEASE_REHEARSAL='$(RELEASE_REHEARSAL)' sh $(ROOT)/scripts/release.sh dist "$(VERSION)" $(DIST_DIR)
 
 image:
 	@$(call banner,image: $(IMAGE):$(VERSION) for $(IMAGE_PLATFORMS))
-	@sh $(ROOT)/scripts/release.sh image "$(VERSION)" $(IMAGE) $(IMAGE_PLATFORMS)
+	@RELEASE_REHEARSAL='$(RELEASE_REHEARSAL)' sh $(ROOT)/scripts/release.sh image "$(VERSION)" $(IMAGE) $(IMAGE_PLATFORMS)

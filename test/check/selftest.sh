@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022 and 031), and that the pre-push hook
+# defect class they must catch (tasks 002, 010, 022, 031 and 039), and that the pre-push hook
 # checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, which also runs alone.
 #
@@ -29,12 +29,16 @@ tidy|go.mod not tidy fails [tidy]
 orphan-tag|a file behind //go:build integration, with compile and lint errors, fails [orphans]
 orphan-os|a *_freebsd.go file in a folder of its own fails [orphans]
 orphan-stale|an exception of scripts/check-go-files.sh that is no longer needed fails [orphans]
+ignored|a file that Git ignores in web/src/pages/logs/ fails [ignored]; with an exception by path the step passes
 compile-arm64|a compilation error only on linux/arm64 fails [compile]
 lint|an unchecked error fails [lint]
 lint-linux|the same defect in a file built only on Linux fails [lint]
 lint-exceptions|errorlint, gosec G101 in a test and gosec G304 in internal/config are reported
 test|a failing test fails [test]
 test-linux|a test that fails only on Linux fails [test-linux]
+test-skip|a test that skips without an entry in scripts/test-skips.txt fails [test]
+test-skip-linux|a test that skips only on Linux, without an entry, fails [test-linux]
+test-skip-stale|an entry of scripts/test-skips.txt whose test does not skip fails [test]
 docker-down|Docker not running fails [test-linux]
 coverage|83% in a package that needs 90% fails [coverage]
 coverage-linux-file|a file built only on Linux, without tests, fails [coverage]
@@ -45,10 +49,12 @@ npm-scripts|make web-deps never runs an install script of npm
 vuln|a reached known vulnerability fails [vuln]
 vuln-imported|a vulnerable imported package passes make check and fails [vuln-full]
 make-options|make -i, -n, -t, -q, -e (also in MAKEFLAGS or GNUMAKEFLAGS), MAKE and MAKEFILES never print the success line; -k stops at the first failure
+release-main|make dist refuses a HEAD outside origin/main, builds it with RELEASE_REHEARSAL=1 and warns without the tag v<version>
 secret|a GitHub token fails [secrets]
 secret-history|a token committed and then deleted fails [secrets]
 allowlist|the allowlist of scripts/gitleaks.toml stays narrow
 allow-comment|a gitleaks:allow comment does not silence a finding, in the files or in the history
+listing-failure|a failing git ls-files fails scripts/check-secrets.sh and scripts/check-ignored.sh instead of checking no file
 browser|an inline script blocked by the content security policy fails [web-browser]
 hook-pass|the hook lets a passing commit through, even with MAKEFLAGS=-i in the shell
 hook-failing-head|the hook blocks a failing HEAD
@@ -123,12 +129,17 @@ mkdir -p "$copy"
 
 echo "selftest: copying the repository to $copy"
 cd "$root"
-git ls-files -z --cached --others --exclude-standard |
-	xargs -0 sh -c 'for f do [ -f "$f" ] && printf "%s\n" "$f"; done; exit 0' sh |
-	while IFS= read -r f; do
-		mkdir -p "$copy/$(dirname "$f")"
-		cp -p "$f" "$copy/$f"
-	done
+# The list is written to a file first, so that a failure of git stops the script.
+git ls-files -z --cached --others --exclude-standard >"$work/files"
+xargs -0 sh -c 'for f do [ -f "$f" ] && printf "%s\n" "$f"; done; exit 0' sh <"$work/files" >"$work/list"
+[ -s "$work/list" ] || {
+	echo "selftest: git listed no file" >&2
+	exit 1
+}
+while IFS= read -r f; do
+	mkdir -p "$copy/$(dirname "$f")"
+	cp -p "$f" "$copy/$f"
+done <"$work/list"
 
 cd "$copy"
 git init -q -b main
@@ -311,6 +322,42 @@ case_orphan_stale() {
 	expect_fail "stale exception" orphans "no longer needed"
 }
 
+# --- A file that Git ignores in a source folder (task 039, item 9) -----------------------
+# Inside web/src/, a logs/ folder versions only code files: a fixture next to them is left out
+# by git add -A without a word. The step names it; with an exception by path in .gitignore
+# and .dockerignore (docs/docker.md), it passes.
+case_ignored() {
+	fixture=web/src/pages/logs/fixtures.json
+	mkdir -p "$(dirname "$fixture")"
+	printf '{"selftest": true}\n' >"$fixture"
+	if ! git check-ignore -q -- "$fixture"; then
+		bad "ignored file: $fixture is not ignored by Git, so it proves nothing"
+		rm -rf "$(dirname "$fixture")"
+		reset_copy
+		return
+	fi
+	expect_fail "file that Git ignores in web/src/pages/logs" ignored "$fixture"
+	mkdir -p "$(dirname "$fixture")"
+	printf '{"selftest": true}\n' >"$fixture"
+	printf '!/%s\n' "$fixture" >>.gitignore
+	printf '!%s\n' "$fixture" >>.dockerignore
+	if git check-ignore -q -- "$fixture"; then
+		bad "ignored file: the exception at the end of .gitignore did not version $fixture"
+	elif run_target ignored && grep -q 'no file that Git ignores' "$log"; then
+		ok "ignored file: with an exception by path, make ignored passes"
+	else
+		bad "ignored file: make ignored failed with the exception by path; last lines:"
+		tail -n 20 "$log" | sed 's/^/    | /'
+	fi
+	# git clean in reset_copy keeps ignored files: the fixture would fail the next cases.
+	rm -rf "$(dirname "$fixture")"
+	reset_copy
+	if [ -n "$(git ls-files --others --ignored --exclude-standard -- web/src)" ]; then
+		echo "selftest: case ignored left ignored files in web/src of the copy" >&2
+		exit 1
+	fi
+}
+
 # --- Compilation error only on linux/arm64, in a package that no main imports (item 2) --
 case_compile_arm64() {
 	zz_doc
@@ -426,6 +473,57 @@ func TestDeliberateFailureOnLinux(t *testing.T) {
 }
 EOF
 	expect_fail "test that fails only on Linux" test-linux "deliberate failure on Linux"
+}
+
+# --- Skipped tests (task 039, item 12) -------------------------------------------------------
+# A skipped test checks nothing: it fails the step unless scripts/test-skips.txt has an entry
+# for that run, and an entry whose test does not skip fails too.
+case_test_skip() {
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/zz_test.go <<'EOF'
+package zzselftest
+
+import "testing"
+
+func TestDeliberateSkip(t *testing.T) {
+	t.Skip("selftest: deliberate skip")
+}
+EOF
+	expect_fail "test skipped on this machine" test "UNKNOWN internal/zzselftest TestDeliberateSkip"
+}
+
+case_test_skip_linux() {
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/zz_test.go <<'EOF'
+package zzselftest
+
+import (
+	"runtime"
+	"testing"
+)
+
+func TestSkipOnLinux(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("selftest: deliberate skip on Linux")
+	}
+}
+EOF
+	# On a Linux machine, the run on this machine skips it too.
+	if [ "$(go env GOOS)" = linux ]; then step=test; else step=test-linux; fi
+	expect_fail "test skipped only on Linux" "$step" "UNKNOWN internal/zzselftest TestSkipOnLinux"
+}
+
+case_test_skip_stale() {
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/zz_test.go <<'EOF'
+package zzselftest
+
+import "testing"
+
+func TestRuns(t *testing.T) {}
+EOF
+	printf '%s internal/zzselftest TestRuns selftest: an entry whose test runs\n' "$(go env GOOS)" >>scripts/test-skips.txt
+	expect_fail "entry of scripts/test-skips.txt whose test does not skip" test "internal/zzselftest TestRuns"
 }
 
 # --- Docker not running (item 4): the Linux tests fail, they are not skipped -----------
@@ -800,6 +898,62 @@ ignored_by_git() {
 	return 1
 }
 
+# --- Artifacts of a version only from origin/main (task 039, item 4) ------------------------
+# release_dist <expected exit: 0 or fail> [VAR=value...]: make dist VERSION=0.0.1 in the copy;
+# false when the exit code is not the expected one.
+release_dist() {
+	want=$1
+	shift
+	rc=0
+	env "$@" make --no-print-directory TOOLS_DIR="$tools_dir" dist VERSION=0.0.1 >"$log" 2>&1 || rc=$?
+	if [ "$want" = 0 ]; then
+		[ "$rc" -eq 0 ]
+	else
+		[ "$rc" -ne 0 ]
+	fi
+}
+
+case_release_main() {
+	hook_setup
+	echo "selftest: release, make dist builds only a commit of origin/main"
+	rm -rf dist
+	git commit -q --allow-empty -m "selftest: commit outside origin/main"
+	if ! release_dist fail SELFTEST_NONE= || ! grep -q 'is not in origin/main' "$log" || [ -e dist ]; then
+		bad "release: make dist did not refuse a HEAD outside origin/main; last lines:"
+		tail -n 10 "$log" | sed 's/^/    | /'
+	else
+		ok "release: make dist refuses a HEAD outside origin/main"
+	fi
+	if ! release_dist fail RELEASE_REHEARSAL=yes || ! grep -q 'must be 1 or unset' "$log"; then
+		bad "release: RELEASE_REHEARSAL=yes was not refused; last lines:"
+		tail -n 10 "$log" | sed 's/^/    | /'
+	else
+		ok "release: RELEASE_REHEARSAL=yes is refused"
+	fi
+	if ! release_dist 0 RELEASE_REHEARSAL=1 || ! grep -q 'REHEARSAL: HEAD' "$log" ||
+		! grep -q 'warning: HEAD has no tag v0.0.1' "$log" || ! grep -qE 'the binary (does not import|imports) ' "$log" ||
+		[ ! -s dist/SHA256SUMS ]; then
+		bad "release: make dist RELEASE_REHEARSAL=1 did not build with the rehearsal and tag warnings; last lines:"
+		tail -n 15 "$log" | sed 's/^/    | /'
+	else
+		ok "release: RELEASE_REHEARSAL=1 builds and says so, and the missing tag is warned:"
+		grep -E 'REHEARSAL|warning:|the binary' "$log" | cut -c1-160 | sed 's/^/    | /'
+	fi
+	git reset -q --hard "$base"
+	rm -rf dist
+	git tag -d v0.0.1 >/dev/null 2>&1 || true
+	git tag v0.0.1 "$base"
+	if ! release_dist 0 SELFTEST_NONE= || ! grep -q 'is in origin/main' "$log" || grep -qE 'warning:|REHEARSAL' "$log"; then
+		bad "release: make dist on a tagged commit of origin/main did not build cleanly; last lines:"
+		tail -n 15 "$log" | sed 's/^/    | /'
+	else
+		ok "release: make dist builds a tagged commit of origin/main without warnings"
+	fi
+	git tag -d v0.0.1 >/dev/null 2>&1 || true
+	rm -rf dist
+	reset_copy
+}
+
 # --- Secret ---------------------------------------------------------------------------
 case_secret() {
 	ignored_by_git "secret" deploy/selftest-secret.conf && return
@@ -887,6 +1041,26 @@ case_allow_comment() {
 		bad "allow comment, token in the history: not reported by the scan of the history; last lines:"
 		tail -n 20 "$log" | sed 's/^/    | /'
 	fi
+	reset_copy
+}
+
+# --- A failing git listing fails the scans (task 039, item 7) -----------------------------
+# With a corrupt index, git ls-files fails. A scan that read the files through a pipe would
+# see no file and pass.
+case_listing_failure() {
+	printf 'not an index\n' >"$work/bad-index"
+	for script in check-secrets.sh check-ignored.sh; do
+		if [ "$script" = check-secrets.sh ]; then set -- "$gitleaks"; else set --; fi
+		if GIT_INDEX_FILE="$work/bad-index" sh "scripts/$script" "$@" >"$log" 2>&1; then
+			bad "listing failure: scripts/$script passed with a corrupt index"
+		elif grep -q 'git ls-files failed' "$log"; then
+			ok "listing failure: scripts/$script fails when git ls-files fails"
+		else
+			bad "listing failure: scripts/$script failed, but not because of git ls-files; last lines:"
+			tail -n 10 "$log" | sed 's/^/    | /'
+		fi
+	done
+	rm -f "$work/bad-index"
 	reset_copy
 }
 
