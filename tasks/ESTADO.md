@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 007 entregue (6992670): Dockerfile (final `scratch`, bases por digest) e grupo de três servidores. O grupo só lê o `.env.local` com `COMPOSE_ENV_FILES=.env,.env.local`.
 - 2026-12-12: tarefa 017 entregue (b61fbe1): o teste de dependências acusa workspace por `GOWORK` e para depois de falha no grafo.
 - 2026-12-11: tarefa 016 entregue (5503021): erros de YAML e de URL não repetem mais o conteúdo do arquivo.
 - 2026-12-11: tarefa 005 entregue (4ea3d5a). Para tarefas futuras: `serve` ainda não recusa servidor sem dados sem `new_group`/`peers` (depende do banco, F1/F2); soquete local da CLI (F4).
@@ -28,13 +29,15 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 015 | dados | despachada em 2026-12-11 |
-| 007 | api | despachada em 2026-12-11 |
+| 019 | api | despachada em 2026-12-12 |
 | 010 | revisor | despachada em 2026-12-11 |
 | 018 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
-- 017 (commit b61fbe1): revisão despachada em 2026-12-12.
+- 007 (commit 6992670): revisão despachada em 2026-12-12.
+
+Revisão da 017: aprovada com achados (1 baixo: reproduções herdam `GOFLAGS`), virou o item 5 da tarefa 019.
 
 Revisão da 016: aprovada com achados (5 baixos, de segurança: segredo ainda aparece em erro quando o arquivo tem erro de estrutura), viraram a tarefa 021 (prioridade máxima, depois da 018).
 
@@ -69,9 +72,8 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(007, 010, 015, 018 em andamento) → 021 (segurança, depois da 018) → 019 (api, aguardando vaga) → 020 (dados, depois
-da 015) → 022 (revisor: limites dos contêineres no `make check-full` e alvo de release; criar depois do relato da
-007, despachar depois da 010) → fim da fase.
+(010, 015, 018, 019 em andamento) → 021 (segurança, depois da 018) → 020 (dados, depois da 015) → 022 (revisor:
+limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 ## Pendências
 

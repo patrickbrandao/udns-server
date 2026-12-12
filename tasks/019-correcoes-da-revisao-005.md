@@ -10,10 +10,10 @@ depende-de: []
 arquivos: [cmd/udns-server/, internal/metrics/, docs/cli.md, docs/metrics.md, CHANGELOG.md]
 ---
 
-# Correções da revisão da tarefa 005
+# Correções das revisões das tarefas 005 e 017
 
 Achados da revisão do commit `4ea3d5a`. O primeiro é de severidade alta: quebra o critério de specs/016 e specs/003
-de encerrar em até 10 segundos. Não altere `cmd/udns-server/deps_test.go` nem `deps_graph_test.go`.
+de encerrar em até 10 segundos. O item 5 vem da revisão do commit `b61fbe1` (tarefa 017).
 
 ## O que fazer
 
@@ -31,9 +31,14 @@ de encerrar em até 10 segundos. Não altere `cmd/udns-server/deps_test.go` nem 
 4. **Verificar.** No SIGHUP com os segredos trocados no arquivo, a revisão viu só `configuration reloaded`, sem o
    aviso de que a mudança exige reinício. Confirmar por execução. Se for o caso, a chave secreta alterada entra na
    lista de chaves que exigem reinício, pelo nome e nunca pelo valor.
+5. **Baixa.** As reproduções do teste de dependências herdam o `GOFLAGS` do ambiente (`goEnv` repassa
+   `os.Environ()`): com `GOFLAGS=-mod=mod` ou `-mod=readonly`, `TestCheckModuleGOWORK` e
+   `TestCheckModuleReproductions/F` falham no repositório limpo. As reproduções em diretório temporário fixam o próprio
+   `GOFLAGS`; `TestPackageDependencies`, que confere o repositório real, continua lendo o ambiente de quem roda.
 
 ## Critérios de aceite
 
 - [ ] Cada item tem teste que falhava antes da correção.
+- [ ] `GOFLAGS=-mod=mod go test ./cmd/udns-server/` e `GOFLAGS=-mod=readonly go test ./cmd/udns-server/` passam.
 - [ ] `docs/cli.md` descreve o comportamento real do encerramento e do SIGPIPE.
 - [ ] Definition of Done (specs/002) atendida.
