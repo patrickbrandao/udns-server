@@ -74,13 +74,16 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 060 | revisor | em andamento (instalação do gancho, todos os commits do envio, diagnóstico do autoteste) |
+| 062 | dados | em andamento (lacunas nos testes de log e de processo; achados da 058 e da 061) |
 
 ## Revisões pendentes
 
-- 061 (commit 142004f): revisão em andamento desde 2026-12-12.
+Nenhuma em andamento.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 061: aprovada com achados (2 médios, 2 baixos; tarefa 062). Nenhum defeito no produto: a ordem nova de `received` é correta; atraso em 5 pontos, `SIGTERM` de 0 a 300 ms da partida e dois sinais seguidos, sem nenhuma saída com código 0 sem aviso de perda. `make check` passou em `142004f`. Achado reproduzido: o teste aceita o `/readyz` de outro servidor na mesma porta, com o sintoma das falhas históricas. A causa original dessas falhas não pode ser provada, porque as saídas se perderam; com os dois caminhos fechados, uma nova ocorrência abre tarefa.
 
 Revisão da 059: aprovada com achados (3 baixos; tarefa 063). Executados em `a6d0c5f`: `make check`, `selftest-containers.sh` (44 casos) e `make containers` com uma exceção nova no fim do arquivo, todos com código 0; 284 builds comparam as diretivas com o BuildKit 0.35.1, e nenhuma que o Docker lê é aceita pelo teste. Dois achados são afrouxamentos: retirar `.git` ou as famílias de segredo exige edição coordenada em dois ou três arquivos, mas passa em `go test`.
 
@@ -215,7 +218,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-060 em andamento; revisão 061 em andamento; fila: 062 (espera a revisão da 061, para juntar os achados, que caem nos mesmos arquivos) e 063 (depois da 060). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+060 e 062 em andamento; fila: 063 (depois da 060). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
