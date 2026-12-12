@@ -21,6 +21,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `/readyz` and Prometheus `/metrics` with process and log queue metrics.
 - Docker image for Linux amd64 and arm64 (`scratch` base, user 10001, health check by `udns-server healthcheck`),
   built after `go vet` and the Go tests pass, and a development group of three servers with `docker compose up`.
+- `make check-full` builds the image and starts the development group under a Compose project of its own, and proves
+  by running them the container limits of specs/003 and the F0 exit criterion; `make dev-up` and `make dev-down`
+  start and stop the development group; `make dist` and `make image` build the artifacts of a version.
 
 ### Changed
 

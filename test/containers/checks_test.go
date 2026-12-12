@@ -1,0 +1,889 @@
+package containers
+
+// The checks of TestContainers, as functions of the data that Docker returns, so that the
+// tests in checks_unit_test.go prove that each one catches its defect without Docker.
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// --- .env --------------------------------------------------------------------------------------
+
+func readDotenv(t *testing.T, path string) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parseDotenv(string(data))
+}
+
+// parseDotenv reads KEY=value lines; blank lines and comments are skipped.
+func parseDotenv(s string) map[string]string {
+	env := map[string]string{}
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		env[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
+	}
+	return env
+}
+
+var secretPattern = regexp.MustCompile(`(?i)secret|password|passwd|key|token|credential`)
+
+// secretName reports whether a variable name looks like a secret (specs/003: *SECRET*,
+// *PASSWORD* and *KEY*, and also tokens and credentials).
+func secretName(name string) bool {
+	return secretPattern.MatchString(name)
+}
+
+var requiredPattern = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*):\?[^}]+\}$`)
+
+// requiredRef returns VAR when v is exactly ${VAR:?message}.
+func requiredRef(v string) (string, bool) {
+	m := requiredPattern.FindStringSubmatch(v)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+// limits are the expected limits of every container, read from .env.
+type limits struct {
+	cpus       string // as written in .env, such as "1"
+	nanoCPUs   int64
+	memory     int64 // bytes
+	pids       int64
+	nofileSoft int64
+	nofileHard int64
+}
+
+func parseLimits(t *testing.T, env map[string]string) limits {
+	t.Helper()
+	l, err := limitsFrom(env)
+	if err != nil {
+		t.Fatalf(".env: %v", err)
+	}
+	return l
+}
+
+func limitsFrom(env map[string]string) (limits, error) {
+	var l limits
+	var err error
+	l.cpus = env["DEV_CPUS"]
+	cpus, err := strconv.ParseFloat(l.cpus, 64)
+	if err != nil || cpus <= 0 {
+		return l, fmt.Errorf("DEV_CPUS = %q is not a positive number", l.cpus)
+	}
+	l.nanoCPUs = int64(cpus * 1e9)
+	if l.memory, err = parseBytes(env["DEV_MEM_LIMIT"]); err != nil {
+		return l, fmt.Errorf("DEV_MEM_LIMIT: %w", err)
+	}
+	for _, f := range []struct {
+		name string
+		dst  *int64
+	}{{"DEV_PIDS_LIMIT", &l.pids}, {"DEV_NOFILE_SOFT", &l.nofileSoft}, {"DEV_NOFILE_HARD", &l.nofileHard}} {
+		n, err := strconv.ParseInt(env[f.name], 10, 64)
+		if err != nil || n <= 0 {
+			return l, fmt.Errorf("%s = %q is not a positive integer", f.name, env[f.name])
+		}
+		*f.dst = n
+	}
+	return l, nil
+}
+
+// parseBytes reads a size as Docker does: a number with an optional unit b, k, m or g
+// (powers of 1024), optionally followed by "b".
+func parseBytes(s string) (int64, error) {
+	v := strings.ToLower(strings.TrimSpace(s))
+	v = strings.TrimSuffix(v, "b")
+	mult := int64(1)
+	if v != "" {
+		switch v[len(v)-1] {
+		case 'k':
+			mult = 1 << 10
+		case 'm':
+			mult = 1 << 20
+		case 'g':
+			mult = 1 << 30
+		}
+		if mult > 1 {
+			v = v[:len(v)-1]
+		}
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%q is not a size", s)
+	}
+	return n * mult, nil
+}
+
+// --- Dockerfile -------------------------------------------------------------------------------
+
+var digestPattern = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+
+// dockerfilePins returns the base images of a Dockerfile that are not pinned by digest:
+// every FROM and COPY --from must name a stage, scratch, or an image with @sha256:.
+func dockerfilePins(dockerfile string) []string {
+	args := map[string]string{}
+	stages := map[string]bool{}
+	var problems []string
+	froms := 0
+	resolve := func(ref string) string {
+		return os.Expand(ref, func(k string) string { return args[k] })
+	}
+	check := func(what, ref string) {
+		img := resolve(ref)
+		switch {
+		case img == "scratch" || stages[strings.ToLower(img)]:
+		case img == "":
+			problems = append(problems, fmt.Sprintf("%s %s has no value", what, ref))
+		case !digestPattern.MatchString(img):
+			problems = append(problems, fmt.Sprintf("%s %s is not pinned by digest (@sha256:...)", what, img))
+		}
+	}
+	for _, line := range strings.Split(dockerfile, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		switch strings.ToUpper(f[0]) {
+		case "ARG":
+			if k, v, ok := strings.Cut(f[1], "="); ok {
+				if _, seen := args[k]; !seen {
+					args[k] = v
+				}
+			}
+		case "FROM":
+			froms++
+			rest := f[1:]
+			for len(rest) > 0 && strings.HasPrefix(rest[0], "--") {
+				rest = rest[1:]
+			}
+			if len(rest) == 0 {
+				problems = append(problems, "FROM without an image: "+line)
+				continue
+			}
+			check("FROM", rest[0])
+			if len(rest) >= 3 && strings.EqualFold(rest[1], "AS") {
+				stages[strings.ToLower(rest[2])] = true
+			}
+		case "COPY":
+			for _, opt := range f[1:] {
+				if from, ok := strings.CutPrefix(opt, "--from="); ok {
+					check("COPY --from", from)
+				}
+			}
+		}
+	}
+	if froms == 0 {
+		problems = append(problems, "no FROM line")
+	}
+	return problems
+}
+
+// --- Compose ----------------------------------------------------------------------------------
+
+func decodeServices(s string) (map[string]map[string]any, error) {
+	var cfg struct {
+		Services map[string]map[string]any `json:"services"`
+	}
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("docker compose config: %w", err)
+	}
+	return cfg.Services, nil
+}
+
+// str returns a JSON scalar as text: numbers as written, strings as they are.
+func str(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case json.Number:
+		return x.String()
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func strList(v any) []string {
+	switch x := v.(type) {
+	case string:
+		return []string{x}
+	case []any:
+		out := make([]string, len(x))
+		for i, e := range x {
+			out[i] = str(e)
+		}
+		return out
+	}
+	return nil
+}
+
+func hasAll(opts string, want ...string) bool {
+	set := map[string]bool{}
+	for _, o := range strings.Split(opts, ",") {
+		set[strings.TrimSpace(o)] = true
+	}
+	for _, w := range want {
+		if !set[w] {
+			return false
+		}
+	}
+	return true
+}
+
+// composeProblems checks one service of `docker compose config --format json`.
+func composeProblems(svc map[string]any, l limits) []string {
+	var p []string
+	eq := func(key, want string) {
+		if got := str(svc[key]); got != want {
+			p = append(p, fmt.Sprintf("%s = %q, want %q", key, got, want))
+		}
+	}
+	if cpus, err := strconv.ParseFloat(str(svc["cpus"]), 64); err != nil || int64(cpus*1e9) != l.nanoCPUs {
+		p = append(p, fmt.Sprintf("cpus = %q, want %s (DEV_CPUS)", str(svc["cpus"]), l.cpus))
+	}
+	eq("mem_limit", strconv.FormatInt(l.memory, 10))
+	eq("memswap_limit", strconv.FormatInt(l.memory, 10))
+	eq("pids_limit", strconv.FormatInt(l.pids, 10))
+	nofile, _ := svc["ulimits"].(map[string]any)
+	nf, _ := nofile["nofile"].(map[string]any)
+	if str(nf["soft"]) != strconv.FormatInt(l.nofileSoft, 10) || str(nf["hard"]) != strconv.FormatInt(l.nofileHard, 10) {
+		p = append(p, fmt.Sprintf("ulimits.nofile = %v, want soft %d and hard %d", nofile["nofile"], l.nofileSoft, l.nofileHard))
+	}
+	eq("read_only", "true")
+	eq("user", serviceUser)
+	eq("ipc", "none")
+	if drop := strList(svc["cap_drop"]); len(drop) != 1 || drop[0] != "ALL" {
+		p = append(p, fmt.Sprintf("cap_drop = %v, want [ALL]", drop))
+	}
+	if add := strList(svc["cap_add"]); len(add) > 0 {
+		p = append(p, fmt.Sprintf("cap_add = %v, want none", add))
+	}
+	if str(svc["privileged"]) == "true" {
+		p = append(p, "privileged is set")
+	}
+	for _, key := range []string{"network_mode", "pid", "userns_mode"} {
+		if str(svc[key]) == "host" {
+			p = append(p, key+" is host")
+		}
+	}
+	if !contains(strList(svc["security_opt"]), "no-new-privileges:true") {
+		p = append(p, fmt.Sprintf("security_opt = %v, want no-new-privileges:true", strList(svc["security_opt"])))
+	}
+	tmpfs := map[string]string{}
+	for _, e := range strList(svc["tmpfs"]) {
+		dir, opts, _ := strings.Cut(e, ":")
+		tmpfs[dir] = opts
+	}
+	for _, dir := range []string{"/run", "/tmp"} {
+		if opts, ok := tmpfs[dir]; !ok || !hasAll(opts, "noexec", "nosuid", "nodev") {
+			p = append(p, fmt.Sprintf("tmpfs %s = %q, want noexec,nosuid,nodev", dir, opts))
+		}
+	}
+	logging, _ := svc["logging"].(map[string]any)
+	opts, _ := logging["options"].(map[string]any)
+	if str(logging["driver"]) != logDriver || str(opts["max-size"]) != logMaxSize || str(opts["max-file"]) != logMaxFile {
+		p = append(p, fmt.Sprintf("logging = %v, want driver %s with max-size %s and max-file %s", svc["logging"],
+			logDriver, logMaxSize, logMaxFile))
+	}
+	ports, _ := svc["ports"].([]any)
+	for _, e := range ports {
+		port, _ := e.(map[string]any)
+		hostIP, published := str(port["host_ip"]), str(port["published"])
+		if hostIP != bindAddress {
+			p = append(p, fmt.Sprintf("port %s/%s is published on %q, want %s", str(port["target"]),
+				str(port["protocol"]), hostIP, bindAddress))
+		}
+		if !above1024(published) {
+			p = append(p, fmt.Sprintf("port %s/%s is published on host port %q, want above 1024",
+				str(port["target"]), str(port["protocol"]), published))
+		}
+	}
+	return p
+}
+
+// above1024 reports whether a published port, or every port of a range "a-b", is above 1024.
+func above1024(published string) bool {
+	lo, hi, isRange := strings.Cut(published, "-")
+	if !isRange {
+		hi = lo
+	}
+	a, err1 := strconv.Atoi(lo)
+	b, err2 := strconv.Atoi(hi)
+	return err1 == nil && err2 == nil && a > 1024 && b >= a
+}
+
+func contains(list []string, s string) bool {
+	for _, e := range list {
+		if e == s {
+			return true
+		}
+	}
+	return false
+}
+
+// --- Build context --------------------------------------------------------------------------------
+
+// copyTree copies the regular files of a list, relative to src, into dst.
+func copyTree(src, dst string, files []string) error {
+	for _, f := range files {
+		if f == "" {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(src, f))
+		if err != nil || !info.Mode().IsRegular() {
+			continue // deleted from the working tree, or not a regular file
+		}
+		data, err := os.ReadFile(filepath.Join(src, f))
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dst, f)), 0o755); err != nil {
+			return err
+		}
+		//nolint:gosec // G703: paths listed by git ls-files, written into a temporary copy
+		if err := os.WriteFile(filepath.Join(dst, f), data, info.Mode().Perm()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// baitDirs are the folders of the build context that the Dockerfile copies.
+var baitDirs = []string{"cmd", "internal", "internal/config", "web", "web/src"}
+
+// baitNames are the files planted in each folder of baitDirs. The first groups come from
+// tasks 022, 026 and 032 (names in any case, copies with a suffix) and must be ignored by
+// Git (mustBeIgnored).
+var baitNames = []string{
+	".env.local", "bait.key", "bait.pem", "bait.db", "logs/bait.log",
+	".grill/bait", ".netrc", "id_rsa", "id_ed25519", "bait.crt", "credentials.json", "htpasswd", "bait.kdbx",
+	"bait.token", ".npmrc",
+	"upper.KEY", "Upper.Pem", "id_rsa.old", "bait.key.bak",
+	// Other files of .gitignore.
+	".env.production", "bait.p12", "bait.pfx", "bait.jks", "secrets/bait", "bait.db-wal", "bait.mmdb",
+	"bait.dump", "bait.sql.gz", "bait.bak", "bait.log", "bait.prof", "bait.test", "bait.out", "coverage.bait",
+	"go.work", ".DS_Store", ".idea/bait", "CLAUDE.local.md", "node_modules/bait",
+}
+
+// mustIgnore is the number of leading entries of baitNames that Git must ignore.
+const mustIgnore = 19
+
+// plantBaits writes each bait into each folder of baitDirs of dir, except where a file of
+// the copy already exists (such as the versioned web/.npmrc), and returns their paths.
+func plantBaits(t *testing.T, dir, marker string) []string {
+	t.Helper()
+	var paths []string
+	for _, d := range baitDirs {
+		for _, n := range baitNames {
+			rel := d + "/" + n
+			full := filepath.Join(dir, rel)
+			if _, err := os.Lstat(full); err == nil {
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte("udns-bait "+marker+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			paths = append(paths, rel)
+		}
+	}
+	return paths
+}
+
+// mustBeIgnored returns the planted paths whose names are among the first mustIgnore baits.
+func mustBeIgnored(paths []string) []string {
+	want := map[string]bool{}
+	for _, n := range baitNames[:mustIgnore] {
+		want[n] = true
+	}
+	var out []string
+	for _, p := range paths {
+		for _, d := range baitDirs {
+			if n, ok := strings.CutPrefix(p, d+"/"); ok && want[n] {
+				out = append(out, p)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// --- Image ----------------------------------------------------------------------------------------
+
+type tarEntry struct {
+	name     string
+	mode     int64
+	uid, gid int
+	dir      bool
+	regular  bool
+	size     int64
+}
+
+func readTar(r io.Reader) ([]tarEntry, error) {
+	var entries []tarEntry
+	tr := tar.NewReader(r)
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return entries, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, tarEntry{
+			name: strings.TrimSuffix(strings.TrimPrefix(h.Name, "./"), "/"), mode: h.Mode & 0o7777,
+			uid: h.Uid, gid: h.Gid, dir: h.Typeflag == tar.TypeDir, regular: h.Typeflag == tar.TypeReg, size: h.Size,
+		})
+	}
+}
+
+// tarFile returns the content of the first regular file of a tar stream (docker cp).
+func tarFile(r io.Reader) (string, error) {
+	tr := tar.NewReader(r)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			return "", fmt.Errorf("no file in the archive: %w", err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			var b bytes.Buffer
+			if _, err := io.Copy(&b, tr); err != nil { //nolint:gosec // G110: a log file of the test container
+				return "", err
+			}
+			return b.String(), nil
+		}
+	}
+}
+
+const binaryPath = "usr/local/bin/udns-server"
+
+var shells = map[string]bool{"sh": true, "bash": true, "ash": true, "dash": true, "zsh": true, "busybox": true}
+
+// dockerCreated are the entries that Docker adds to every container, which `docker export`
+// lists although the image does not have them.
+var dockerCreated = map[string]bool{
+	".dockerenv": true, "etc/hostname": true, "etc/hosts": true, "etc/resolv.conf": true, "etc/mtab": true,
+	"dev": true, "proc": true, "sys": true,
+}
+
+func isDockerCreated(name string) bool {
+	return dockerCreated[name] || strings.HasPrefix(name, "dev/") || strings.HasPrefix(name, "proc/") ||
+		strings.HasPrefix(name, "sys/")
+}
+
+// imageProblems checks the files of `docker export`: no shell, the binary is the only
+// executable, owned by root and not writable, and /data belongs to the service user.
+func imageProblems(entries []tarEntry) []string {
+	var p []string
+	foundBinary, foundData := false, false
+	for _, e := range entries {
+		if isDockerCreated(e.name) && (e.size == 0 || e.dir) {
+			continue
+		}
+		if shells[filepath.Base(e.name)] {
+			p = append(p, "the image has a shell: /"+e.name)
+		}
+		switch {
+		case e.name == binaryPath:
+			foundBinary = true
+			if e.mode != 0o555 || e.uid != 0 || e.gid != 0 {
+				p = append(p, fmt.Sprintf("/%s is %04o owned by %d:%d, want 0555 owned by 0:0", e.name, e.mode, e.uid, e.gid))
+			}
+		case e.name == "data":
+			foundData = true
+			if e.uid != 10001 || e.mode&0o002 != 0 {
+				p = append(p, fmt.Sprintf("/data is %04o owned by %d:%d, want the service user and not writable by others",
+					e.mode, e.uid, e.gid))
+			}
+		case e.regular && e.mode&0o111 != 0:
+			p = append(p, fmt.Sprintf("/%s is executable (%04o); the binary must be the only program", e.name, e.mode))
+		}
+		if (e.dir || e.regular) && (e.name == "etc" || strings.HasPrefix(e.name, "etc/")) && e.mode&0o022 != 0 {
+			p = append(p, fmt.Sprintf("/%s is writable by group or others (%04o)", e.name, e.mode))
+		}
+	}
+	if !foundBinary {
+		p = append(p, "/"+binaryPath+" is missing")
+	}
+	if !foundData {
+		p = append(p, "/data is missing")
+	}
+	return p
+}
+
+// --- Running containers -------------------------------------------------------------------------
+
+// inspectProblems checks the HostConfig of a running container.
+func inspectProblems(c container, l limits) []string {
+	var p []string
+	h := c.HostConfig
+	if h.NanoCPUs != l.nanoCPUs {
+		p = append(p, fmt.Sprintf("NanoCpus = %d, want %d", h.NanoCPUs, l.nanoCPUs))
+	}
+	if h.Memory != l.memory || h.MemorySwap != l.memory {
+		p = append(p, fmt.Sprintf("Memory = %d and MemorySwap = %d, want both %d (no swap)", h.Memory, h.MemorySwap, l.memory))
+	}
+	if h.PidsLimit == nil || *h.PidsLimit != l.pids {
+		p = append(p, fmt.Sprintf("PidsLimit = %v, want %d", h.PidsLimit, l.pids))
+	}
+	nofile := false
+	for _, u := range h.Ulimits {
+		if u.Name == "nofile" {
+			nofile = u.Soft == l.nofileSoft && u.Hard == l.nofileHard
+		}
+	}
+	if !nofile {
+		p = append(p, fmt.Sprintf("Ulimits = %v, want nofile %d/%d", h.Ulimits, l.nofileSoft, l.nofileHard))
+	}
+	if !h.ReadonlyRootfs {
+		p = append(p, "ReadonlyRootfs is false")
+	}
+	if c.Config.User != serviceUser {
+		p = append(p, fmt.Sprintf("Config.User = %q, want %q", c.Config.User, serviceUser))
+	}
+	if len(h.CapDrop) != 1 || h.CapDrop[0] != "ALL" || len(h.CapAdd) > 0 || h.Privileged {
+		p = append(p, fmt.Sprintf("CapDrop = %v, CapAdd = %v, Privileged = %v; want [ALL], none, false",
+			h.CapDrop, h.CapAdd, h.Privileged))
+	}
+	if !contains(h.SecurityOpt, "no-new-privileges:true") {
+		p = append(p, fmt.Sprintf("SecurityOpt = %v, want no-new-privileges:true", h.SecurityOpt))
+	}
+	for _, dir := range []string{"/run", "/tmp"} {
+		if opts, ok := h.Tmpfs[dir]; !ok || !hasAll(opts, "noexec", "nosuid", "nodev") {
+			p = append(p, fmt.Sprintf("Tmpfs %s = %q, want noexec,nosuid,nodev", dir, opts))
+		}
+	}
+	if h.IpcMode != "none" {
+		p = append(p, fmt.Sprintf("IpcMode = %q, want none", h.IpcMode))
+	}
+	if h.PidMode == "host" || h.NetworkMode == "host" {
+		p = append(p, "PidMode or NetworkMode is host")
+	}
+	if h.LogConfig.Type != logDriver || h.LogConfig.Config["max-size"] != logMaxSize || h.LogConfig.Config["max-file"] != logMaxFile {
+		p = append(p, fmt.Sprintf("LogConfig = %+v, want %s with max-size %s and max-file %s", h.LogConfig,
+			logDriver, logMaxSize, logMaxFile))
+	}
+	if c.State.Health == nil || c.State.Health.Status != "healthy" {
+		p = append(p, "State.Health.Status is not healthy")
+	}
+	for port, binds := range c.NetworkSettings.Ports {
+		for _, b := range binds {
+			if b.HostIP != bindAddress || !above1024(b.HostPort) {
+				p = append(p, fmt.Sprintf("port %s is published on %s:%s, want %s above 1024", port, b.HostIP,
+					b.HostPort, bindAddress))
+			}
+		}
+	}
+	return p
+}
+
+func publishedPorts(c container) string {
+	var out []string
+	for _, port := range sortedKeys(c.NetworkSettings.Ports) {
+		for _, b := range c.NetworkSettings.Ports[port] {
+			out = append(out, fmt.Sprintf("%s:%s->%s", b.HostIP, b.HostPort, port))
+		}
+	}
+	if len(out) == 0 {
+		return "none"
+	}
+	return strings.Join(out, " ")
+}
+
+// --- Probe ----------------------------------------------------------------------------------------
+
+// record is one line of the output of test/containers/probe.
+type record struct {
+	Check  string `json:"check"`
+	Path   string `json:"path"`
+	OK     bool   `json:"ok"`
+	Value  string `json:"value"`
+	Detail string `json:"detail"`
+}
+
+func decodeRecords(s string) ([]record, error) {
+	var recs []record
+	sc := bufio.NewScanner(strings.NewReader(s))
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		if strings.TrimSpace(sc.Text()) == "" {
+			continue
+		}
+		var r record
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			return nil, fmt.Errorf("probe output %q: %w", sc.Text(), err)
+		}
+		recs = append(recs, r)
+	}
+	if len(recs) == 0 {
+		return nil, errors.New("the probe printed nothing")
+	}
+	return recs, sc.Err()
+}
+
+// find returns the last record with the given check and path (the last mount of "/" is
+// the one in effect), or an empty record.
+func find(recs []record, check, path string) record {
+	var found record
+	for _, r := range recs {
+		if r.Check == check && r.Path == path {
+			found = r
+		}
+	}
+	return found
+}
+
+const noCaps = "0000000000000000"
+
+// processProblems checks the identity, capabilities and root mount of a process.
+func processProblems(recs []record) []string {
+	var p []string
+	want := map[string]string{
+		"Uid": "10001 10001 10001 10001", "Gid": "10001 10001 10001 10001",
+		"CapInh": noCaps, "CapPrm": noCaps, "CapEff": noCaps, "CapBnd": noCaps, "CapAmb": noCaps,
+		"NoNewPrivs": "1",
+	}
+	for _, k := range sortedKeys(want) {
+		if r := find(recs, "status", k); !r.OK || r.Value != want[k] {
+			p = append(p, fmt.Sprintf("%s = %q, want %q", k, r.Value, want[k]))
+		}
+	}
+	root := find(recs, "mount", "/")
+	opts, _, _ := strings.Cut(root.Detail, " ")
+	if !root.OK || !hasAll(opts, "ro") {
+		p = append(p, fmt.Sprintf("the root is mounted %q, want ro", opts))
+	}
+	return p
+}
+
+// writableDirs are the only places where the service user may write (specs/003).
+var writableDirs = []string{"/data", "/run", "/tmp"}
+
+// readOnlyInWritable are paths inside writableDirs that must still be read-only.
+var readOnlyInWritable = []string{"/data/config.yaml"}
+
+func under(path string, dirs []string) bool {
+	for _, d := range dirs {
+		if path == d || strings.HasPrefix(path, d+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// probeProblems checks the output of `probe scan` run as a service.
+func probeProblems(recs []record, peers []string, l limits, cgroup2 bool) []string {
+	p := processProblems(recs)
+	id := find(recs, "identity", "")
+	groups, ok := strings.CutPrefix(id.Value, "uid=10001 gid=10001 groups=")
+	for _, g := range strings.Split(groups, ",") {
+		ok = ok && (g == "" || g == "10001")
+	}
+	if !ok {
+		p = append(p, fmt.Sprintf("identity %q, want uid and gid 10001 and no other group", id.Value))
+	}
+
+	// Writing: only in /data, /run and /tmp; the three must work.
+	writes := 0
+	for _, r := range recs {
+		switch r.Check {
+		case "write":
+			writes++
+			if r.OK && (!under(r.Path, writableDirs) || contains(readOnlyInWritable, r.Path)) {
+				p = append(p, fmt.Sprintf("%s is writable (%s); writes go only to /data, /run and /tmp", r.Path, r.Detail))
+			}
+		case "walk":
+			p = append(p, "the walk of the file system did not finish: "+r.Detail)
+		}
+	}
+	if writes == 0 {
+		p = append(p, "the probe tried no write")
+	}
+	for _, d := range writableDirs {
+		if r := find(recs, "write", d); !r.OK {
+			p = append(p, fmt.Sprintf("%s is not writable: %s", d, r.Detail))
+		}
+	}
+	for _, d := range []string{"/dev/shm", "/dev/mqueue"} {
+		if r := find(recs, "write", d); r.OK {
+			p = append(p, d+" is writable")
+		}
+	}
+	if r := find(recs, "write", "/data/config.yaml"); r.Check == "" {
+		p = append(p, "the probe did not try /data/config.yaml")
+	}
+	if r := find(recs, "mqueue", ""); r.OK || r.Check == "" {
+		p = append(p, fmt.Sprintf("a POSIX message queue could be created (%s)", r.Detail))
+	}
+	for _, call := range []string{"shmget", "msgget", "semget"} {
+		if r := find(recs, "sysv", call); r.OK || r.Check == "" {
+			p = append(p, fmt.Sprintf("System V IPC: %s could create an object (%s)", call, r.Detail))
+		}
+	}
+
+	// Execution: never in /run and /tmp (noexec), never outside the writable folders.
+	for _, d := range []string{"/run", "/tmp"} {
+		r := find(recs, "exec", d)
+		if r.Check == "" || r.OK || !strings.Contains(r.Detail, "permission denied") {
+			p = append(p, fmt.Sprintf("execution in %s: ok=%v %q, want permission denied (noexec)", d, r.OK, r.Detail))
+		}
+	}
+	for _, r := range recs {
+		if r.Check == "exec" && r.OK && !under(r.Path, []string{"/data"}) {
+			p = append(p, fmt.Sprintf("a program written to %s could run", r.Path))
+		}
+	}
+
+	// Files of /etc and the binary: owned by root, not writable by others.
+	for _, path := range []string{"/etc", "/etc/ssl", "/etc/ssl/certs", "/etc/ssl/certs/ca-certificates.crt",
+		"/usr/local/bin/udns-server"} {
+		r := find(recs, "mode", path)
+		mode, owner, _ := strings.Cut(r.Value, " ")
+		m, err := strconv.ParseUint(mode, 8, 32)
+		if !r.OK || err != nil || !strings.HasPrefix(owner, "0:0 ") || m&0o022 != 0 {
+			p = append(p, fmt.Sprintf("%s is %q, want owned by 0:0 and not writable by group or others", path, r.Value))
+		}
+	}
+	if r := find(recs, "mode", "/usr/local/bin/udns-server"); r.Value != "0555 0:0 file" {
+		p = append(p, fmt.Sprintf("the binary is %q, want 0555 0:0 file", r.Value))
+	}
+
+	// Reading, certificates and names of the group.
+	for _, path := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/resolv.conf", "/etc/hosts"} {
+		if r := find(recs, "read", path); !r.OK {
+			p = append(p, fmt.Sprintf("%s cannot be read: %s", path, r.Detail))
+		}
+	}
+	if r := find(recs, "certs", "/etc/ssl/certs/ca-certificates.crt"); !r.OK {
+		p = append(p, fmt.Sprintf("CA certificates: %q %s", r.Value, r.Detail))
+	}
+	if r := find(recs, "certpool", "/etc/ssl/certs/ca-certificates.crt"); !r.OK {
+		p = append(p, "x509.SystemCertPool: "+r.Detail)
+	}
+	for _, n := range peers {
+		if r := find(recs, "resolve", n); !r.OK {
+			p = append(p, fmt.Sprintf("%s does not resolve: %s", n, r.Detail))
+		}
+	}
+
+	// Limits seen by the process, in cgroup v2.
+	if cgroup2 {
+		want := map[string]string{
+			"memory.max":      strconv.FormatInt(l.memory, 10),
+			"memory.swap.max": "0",
+			"pids.max":        strconv.FormatInt(l.pids, 10),
+		}
+		for _, k := range sortedKeys(want) {
+			if r := find(recs, "cgroup", k); !r.OK || r.Value != want[k] {
+				p = append(p, fmt.Sprintf("cgroup %s = %q (%s), want %s", k, r.Value, r.Detail, want[k]))
+			}
+		}
+		r := find(recs, "cgroup", "cpu.max")
+		var quota, period int64
+		if _, err := fmt.Sscanf(r.Value, "%d %d", &quota, &period); err != nil || period <= 0 ||
+			quota*1e9/period != l.nanoCPUs {
+			p = append(p, fmt.Sprintf("cgroup cpu.max = %q, want %s CPU", r.Value, l.cpus))
+		}
+	}
+	return p
+}
+
+// summarize prints the main findings of the probe, one per line.
+func summarize(recs []record, cgroup2 bool) string {
+	var b strings.Builder
+	line := func(format string, args ...any) { fmt.Fprintf(&b, "    "+format+"\n", args...) }
+	line("identity: %s", find(recs, "identity", "").Value)
+	line("status: Uid %s, CapEff %s, CapBnd %s, NoNewPrivs %s", find(recs, "status", "Uid").Value,
+		find(recs, "status", "CapEff").Value, find(recs, "status", "CapBnd").Value, find(recs, "status", "NoNewPrivs").Value)
+	root := find(recs, "mount", "/")
+	line("root: %s %s", root.Value, root.Detail)
+	for _, path := range []string{"/etc", "/etc/ssl/certs/ca-certificates.crt", "/usr/local/bin/udns-server", "/data"} {
+		line("mode %s: %s", path, find(recs, "mode", path).Value)
+	}
+	line("CA certificates: %s; %s", find(recs, "certs", "/etc/ssl/certs/ca-certificates.crt").Value,
+		find(recs, "certpool", "/etc/ssl/certs/ca-certificates.crt").Value)
+	for _, r := range recs {
+		switch r.Check {
+		case "read":
+			line("read %s: ok=%v %s%s", r.Path, r.OK, r.Value, r.Detail)
+		case "resolve":
+			line("resolve %s: ok=%v %s%s", r.Path, r.OK, r.Value, r.Detail)
+		case "cgroup":
+			if cgroup2 {
+				line("cgroup %s: %s", r.Path, r.Value)
+			}
+		case "exec":
+			line("exec in %s: ok=%v %s", r.Path, r.OK, r.Detail)
+		case "mqueue":
+			line("message queue: ok=%v %s", r.OK, r.Detail)
+		case "sysv":
+			line("System V IPC %s: ok=%v %s", r.Path, r.OK, r.Detail)
+		}
+	}
+	if !cgroup2 {
+		line("cgroup: the Docker engine does not use cgroup v2; the limits are proven by docker inspect only")
+	}
+	var allowed []string
+	denied := 0
+	for _, r := range recs {
+		if r.Check == "write" {
+			if r.OK {
+				allowed = append(allowed, r.Path)
+			} else {
+				denied++
+			}
+		}
+	}
+	line("write allowed in %d places: %s", len(allowed), strings.Join(allowed, " "))
+	line("write denied in %d places", denied)
+	for _, path := range []string{"/", "/etc", "/dev/shm", "/dev/mqueue", "/data/config.yaml", "/usr/local/bin/udns-server"} {
+		if r := find(recs, "write", path); r.Check != "" {
+			line("write %s: ok=%v %s", path, r.OK, r.Detail)
+		} else {
+			line("write %s: not found", path)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// startedLine returns the first JSON log line with msg "started" and config
+// "/data/config.yaml": the server read the configuration and started.
+func startedLine(logs string) (string, bool) {
+	for _, line := range strings.Split(logs, "\n") {
+		var rec struct {
+			Msg    string `json:"msg"`
+			Config string `json:"config"`
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil && rec.Msg == "started" && rec.Config == "/data/config.yaml" {
+			return line, true
+		}
+	}
+	return "", false
+}

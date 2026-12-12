@@ -1,7 +1,8 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002 and 010), and that the pre-push hook checks
-# exactly the pushed commits.
+# defect class they must catch (tasks 002, 010 and 022), and that the pre-push hook checks
+# exactly the pushed commits. The cases of the containers step are in
+# test/check/selftest-containers.sh, which also runs alone.
 #
 # Usage: make check-selftest   (or: sh test/check/selftest.sh)
 #
@@ -696,6 +697,13 @@ else
 	tail -n 20 "$log" | sed 's/^/    | /'
 fi
 reset_copy
+
+# --- Containers step of make check-full (task 022) -----------------------------------------
+# Its cases work on a scratch copy of their own; see test/check/selftest-containers.sh.
+echo "selftest: containers step"
+if ! sh "$root/test/check/selftest-containers.sh"; then
+	bad "containers step: see the cases above"
+fi
 
 if [ "$failures" -ne 0 ]; then
 	echo "selftest: $failures case(s) failed"

@@ -1,11 +1,16 @@
-# Local verification of udns-server (specs/002, "Verificação"; D-0033).
+# Local verification of udns-server (specs/002, "Verificação"; D-0033), development group
+# and artifacts of a version (specs/003; D-0050).
 #
 #   make tools       install the pinned tools into .tools/ (nothing outside the repository)
 #   make hooks       enable the Git hooks in .githooks/ (pre-push runs `make check` on the
 #                    pushed commits, in a clean copy)
 #   make check       everything that must pass before sending to main
 #   make check-full  check plus the long tests: vulnerable imported packages, the browser
-#                    test, and later comparison, long fuzzing, load and network faults
+#                    test, the containers, and later comparison, long fuzzing, load and
+#                    network faults
+#   make dev-up      start the development group of deploy/dev (make dev-down stops it)
+#   make dist VERSION=0.x.y   binaries for Linux amd64 and arm64 and SHA256SUMS in dist/
+#   make image VERSION=0.x.y  the Docker image for Linux amd64 and arm64, not published
 #
 # `make check` runs, in order, and stops at the first failing step with a line
 # "FAIL [step] ...":
@@ -42,6 +47,9 @@
 #                reached or not (D-0053)
 #   web-browser  npm run test:browser in web/: the built interface in Google Chrome
 #                (CHROME_PATH selects another Chrome or Chromium)
+#   containers   builds the image and starts the three servers of deploy/dev under a
+#                Compose project of its own, then checks the limits of specs/003 and the
+#                exit criterion of F0 (test/containers); Docker must be running
 #
 # Scripts that web/package.json must define, used above: format:check, lint, typecheck,
 # test:coverage, build and test:browser. Dependencies are installed with
@@ -96,7 +104,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean \
+.PHONY: help tools hooks check check-full check-selftest clean containers dist image dev-up dev-down \
 	fmt fmt-fix tidy compile lint test coverage vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -107,6 +115,10 @@ help:
 		'make check           full local verification, required before sending to main' \
 		'make check-full      check plus the long tests (end of each phase)' \
 		'make check-selftest  prove that make check and the hook fail on known defects' \
+		'make dev-up          start the development group (three servers in Docker)' \
+		'make dev-down        stop it; make dev-down DATA=1 also removes its data volumes' \
+		'make dist VERSION=0.x.y   release binaries and SHA256SUMS in dist/' \
+		'make image VERSION=0.x.y  release image for IMAGE_PLATFORMS, not published' \
 		'make fmt-fix         format the Go files with gofmt' \
 		'make clean           remove build and coverage output'
 
@@ -137,7 +149,7 @@ check: fmt tidy web-format web-lint web-types web-build web-budget compile lint 
 
 # Comparison with other DNS servers, long fuzzing, load and network faults join this
 # target in the phases that create them (specs/PLAN.md).
-check-full: check vuln-full web-browser
+check-full: check vuln-full web-browser containers
 	@printf '\ncheck-full: all steps passed\n'
 
 # Proves, on a scratch copy of the repository, that each defect class makes
@@ -177,17 +189,22 @@ compile:
 	done
 
 # The local run covers the files for this machine; each platform run covers the files
-# that build only there (such as *_linux.go).
+# that build only there (such as *_linux.go). --allow-parallel-runners: by default
+# golangci-lint refuses to start while another instance holds $TMPDIR/golangci-lint.lock,
+# which fails the step when another worktree lints at the same time; the flag only skips
+# that lock, and what is checked stays the same.
+LINT_RUN := $(GOLANGCI_LINT) run --allow-parallel-runners
+
 lint: $(GOLANGCI_LINT)
 	@$(call banner,lint: golangci-lint $(GOLANGCI_LINT_VERSION) for this machine and $(BUILD_PLATFORMS))
 	@echo "lint: $$($(GO) env GOOS)/$$($(GO) env GOARCH) (this machine)"; \
-		$(GOLANGCI_LINT) run ./... || $(call fail,lint,golangci-lint reported the problems above on this machine)
+		$(LINT_RUN) ./... || $(call fail,lint,golangci-lint reported the problems above on this machine)
 	@here="$$($(GO) env GOOS)/$$($(GO) env GOARCH)"; \
 	for p in $(BUILD_PLATFORMS); do \
 		[ "$$p" = "$$here" ] && continue; \
 		os=$${p%/*}; arch=$${p#*/}; \
 		echo "lint: $$os/$$arch"; \
-		GOOS=$$os GOARCH=$$arch $(GOLANGCI_LINT) run ./... || \
+		GOOS=$$os GOARCH=$$arch $(LINT_RUN) ./... || \
 			$(call fail,lint,golangci-lint reported the problems above for $$os/$$arch); \
 	done
 
@@ -204,6 +221,14 @@ coverage:
 vuln: $(GOVULNCHECK)
 	@$(call banner,vuln: govulncheck $(GOVULNCHECK_VERSION))
 	@$(GOVULNCHECK) ./... || $(call fail,vuln,govulncheck found known vulnerabilities or could not run)
+
+# Builds the image of deploy/dev, starts the three servers under a Compose project of its
+# own and checks, by running them, the limits of specs/003 and the exit criterion of F0.
+# Removes what it created, also on failure or Ctrl-C. See scripts/check-containers.sh.
+containers:
+	@$(call banner,containers: limits of the containers and exit criterion of F0)
+	@sh $(ROOT)/scripts/check-containers.sh $(CACHE_DIR) || \
+		$(call fail,containers,the containers do not meet specs/003 or the F0 exit criterion; see the output above)
 
 # D-0053: check-full also fails for a vulnerable package that is only imported.
 vuln-full: $(GOVULNCHECK)
@@ -301,3 +326,29 @@ web-browser: web-deps
 		cd $(WEB_DIR) && $(NPM) run test:browser || \
 			$(call fail,web-browser,the browser test failed (it needs Google Chrome or CHROME_PATH); see the output above); \
 	fi
+
+# --- Development group (deploy/dev) ---------------------------------------------------
+
+# Compose reads .env and .env.local; dev-up creates .env.local with test secrets when it
+# does not exist (mode 0600, values never printed). See scripts/dev-group.sh.
+dev-up:
+	@sh $(ROOT)/scripts/dev-group.sh up
+
+dev-down:
+	@sh $(ROOT)/scripts/dev-group.sh down $(if $(DATA),data,)
+
+# --- Artifacts of a version (D-0050) ----------------------------------------------------
+
+# Built from a clean copy of HEAD; the working tree must have no changes. Nothing is
+# published: the tag, the release and the push of the image are done by hand.
+DIST_DIR        := $(ROOT)/dist
+IMAGE           ?= ghcr.io/patrickbrandao/udns-server
+IMAGE_PLATFORMS ?= linux/amd64,linux/arm64
+
+dist:
+	@$(call banner,dist: binaries of version $(VERSION) for Linux amd64 and arm64)
+	@sh $(ROOT)/scripts/release.sh dist "$(VERSION)" $(DIST_DIR)
+
+image:
+	@$(call banner,image: $(IMAGE):$(VERSION) for $(IMAGE_PLATFORMS))
+	@sh $(ROOT)/scripts/release.sh image "$(VERSION)" $(IMAGE) $(IMAGE_PLATFORMS)

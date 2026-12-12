@@ -39,12 +39,13 @@ Carregue cada spec sob demanda, a partir do índice. Uma spec em `rascunho` não
 
 ## Comandos
 
-Os comandos abaixo passam a existir com as tarefas da fase F0.
+Detalhes em `docs/development.md`.
 
 - Instalar ferramentas: `make tools` e `make hooks`
-- Verificar antes de enviar: `make check`
-- Verificação completa, ao fim de cada fase: `make check-full`
-- Grupo de três servidores: `docker compose up --build`
+- Verificar antes de enviar: `make check` (exige o Docker rodando)
+- Verificação completa, ao fim de cada fase: `make check-full` (exige também o Google Chrome, ou `CHROME_PATH`)
+- Grupo de três servidores: `make dev-up` e `make dev-down` (leem `.env` e `.env.local`)
+- Artefatos de uma versão: `make dist VERSION=0.x.y` (binários e `SHA256SUMS` em `dist/`)
 
 ## Estrutura
 

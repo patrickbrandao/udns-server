@@ -1,0 +1,393 @@
+package containers
+
+import (
+	"strings"
+	"testing"
+)
+
+// These tests run in `make check`, without Docker: each check of TestContainers must
+// report its defect.
+
+var testLimits = limits{cpus: "1", nanoCPUs: 1e9, memory: 268435456, pids: 256, nofileSoft: 4096, nofileHard: 8192}
+
+const goodService = `{"services": {"udns1": {
+  "cpus": 1, "mem_limit": "268435456", "memswap_limit": "268435456", "pids_limit": 256,
+  "ulimits": {"nofile": {"soft": 4096, "hard": 8192}, "msgqueue": {"soft": 0, "hard": 0}},
+  "read_only": true, "user": "10001:10001", "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"],
+  "ipc": "none", "tmpfs": ["/run:rw,noexec,nosuid,nodev,size=16m", "/tmp:rw,noexec,nosuid,nodev,size=16m"],
+  "logging": {"driver": "local", "options": {"max-file": "3", "max-size": "10m"}},
+  "ports": [{"host_ip": "127.0.0.1", "target": 2053, "published": "12053", "protocol": "udp"}]
+}}}`
+
+func TestComposeProblems(t *testing.T) {
+	services, err := decodeServices(goodService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := composeProblems(services["udns1"], testLimits); len(p) != 0 {
+		t.Fatalf("the good service has problems: %v", p)
+	}
+	cases := []struct {
+		name, from, to, want string
+	}{
+		{"cpus", `"cpus": 1,`, `"cpus": 2,`, "cpus"},
+		{"memory", `"mem_limit": "268435456",`, ``, "mem_limit"},
+		{"swap", `"memswap_limit": "268435456",`, `"memswap_limit": "-1",`, "memswap_limit"},
+		{"pids", `"pids_limit": 256,`, ``, "pids_limit"},
+		{"nofile", `"hard": 8192`, `"hard": 9000`, "ulimits.nofile"},
+		{"read-only", `"read_only": true,`, ``, "read_only"},
+		{"user", `"user": "10001:10001",`, `"user": "0:0",`, "user"},
+		{"cap_drop", `"cap_drop": ["ALL"],`, `"cap_drop": ["NET_RAW"],`, "cap_drop"},
+		{"cap_add", `"cap_drop": ["ALL"],`, `"cap_drop": ["ALL"], "cap_add": ["NET_ADMIN"],`, "cap_add"},
+		{"privileged", `"ipc": "none",`, `"ipc": "none", "privileged": true,`, "privileged"},
+		{"host network", `"ipc": "none",`, `"ipc": "none", "network_mode": "host",`, "network_mode"},
+		{"no-new-privileges", `"security_opt": ["no-new-privileges:true"],`, ``, "security_opt"},
+		{"ipc", `"ipc": "none",`, `"ipc": "shareable",`, "ipc"},
+		{"tmpfs", `"/tmp:rw,noexec,nosuid,nodev,size=16m"`, `"/tmp:rw,nosuid,nodev"`, "tmpfs /tmp"},
+		{"log driver", `"driver": "local"`, `"driver": "json-file"`, "logging"},
+		{"log size", `"max-size": "10m"`, `"max-size": "100m"`, "logging"},
+		{"bind", `"host_ip": "127.0.0.1"`, `"host_ip": "0.0.0.0"`, "published on"},
+		{"low port", `"published": "12053"`, `"published": "53"`, "above 1024"},
+	}
+	for _, c := range cases {
+		changed := strings.Replace(goodService, c.from, c.to, 1)
+		if changed == goodService {
+			t.Fatalf("%s: %q not found", c.name, c.from)
+		}
+		services, err := decodeServices(changed)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		p := composeProblems(services["udns1"], testLimits)
+		if len(p) == 0 || !strings.Contains(strings.Join(p, "\n"), c.want) {
+			t.Errorf("%s: problems %v, want one about %q", c.name, p, c.want)
+		}
+	}
+}
+
+func TestLimitsFrom(t *testing.T) {
+	env := parseDotenv("# limits\nDEV_CPUS=1\nDEV_MEM_LIMIT=256m\nDEV_PIDS_LIMIT=256\n\nDEV_NOFILE_SOFT=4096\nDEV_NOFILE_HARD=\"8192\"\nbroken\n")
+	l, err := limitsFrom(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l != testLimits {
+		t.Errorf("limitsFrom = %+v, want %+v", l, testLimits)
+	}
+	for _, k := range limitVars {
+		bad := map[string]string{}
+		for kk, v := range env {
+			bad[kk] = v
+		}
+		bad[k] = "x"
+		if _, err := limitsFrom(bad); err == nil || !strings.Contains(err.Error(), k) {
+			t.Errorf("%s=x: error %v, want one naming %s", k, err, k)
+		}
+	}
+	for in, want := range map[string]int64{"256m": 268435456, "1g": 1 << 30, "512k": 524288, "100": 100, "256MB": 268435456} {
+		if got, err := parseBytes(in); err != nil || got != want {
+			t.Errorf("parseBytes(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "m", "-1m", "abc"} {
+		if _, err := parseBytes(in); err == nil {
+			t.Errorf("parseBytes(%q) succeeded", in)
+		}
+	}
+}
+
+func TestSecrets(t *testing.T) {
+	for _, k := range []string{"UDNS_SYNC_GROUP_SECRET", "UDNS_ADMIN_PASSWORD", "UDNS_BACKUP_KEY", "API_TOKEN", "S3_CREDENTIALS"} {
+		if !secretName(k) {
+			t.Errorf("%s is not taken as a secret", k)
+		}
+	}
+	for _, k := range []string{"DEV_CPUS", "UDNS_SERVER_NAME", "DEV1_DNS_PORT"} {
+		if secretName(k) {
+			t.Errorf("%s is taken as a secret", k)
+		}
+	}
+	if v, ok := requiredRef("${UDNS_BACKUP_KEY:?put it in .env.local}"); !ok || v != "UDNS_BACKUP_KEY" {
+		t.Errorf("requiredRef = %q, %v", v, ok)
+	}
+	for _, v := range []string{"literal", "${UDNS_BACKUP_KEY}", "${UDNS_BACKUP_KEY:-default}", "${UDNS_BACKUP_KEY:?}", "x${A:?m}"} {
+		if _, ok := requiredRef(v); ok {
+			t.Errorf("requiredRef(%q) accepted", v)
+		}
+	}
+}
+
+func TestDockerfilePins(t *testing.T) {
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	good := "ARG GO_IMAGE=golang:1" + digest + "\nFROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS deps\n" +
+		"FROM deps AS build\nCOPY --from=deps /a /b\nFROM scratch\nCOPY --from=build /x /x\n"
+	if p := dockerfilePins(good); len(p) != 0 {
+		t.Errorf("good Dockerfile: %v", p)
+	}
+	for name, df := range map[string]string{
+		"tag only":       "FROM golang:1.27 AS deps\n",
+		"arg tag only":   "ARG IMG=node:26\nFROM ${IMG}\n",
+		"unknown arg":    "FROM ${NOPE}\n",
+		"copy from":      "FROM scratch\nCOPY --from=busybox:latest /bin/sh /sh\n",
+		"no from":        "RUN true\n",
+		"from no image":  "FROM --platform=linux/amd64\n",
+		"short sha":      "FROM golang@sha256:abc\n",
+		"digest and tag": "FROM golang:1@sha256:" + strings.Repeat("A", 64) + "\n",
+	} {
+		if p := dockerfilePins(df); len(p) == 0 {
+			t.Errorf("%s: no problem reported", name)
+		}
+	}
+}
+
+func TestBaits(t *testing.T) {
+	dir := t.TempDir()
+	if err := copyTree(".", dir, []string{"run_test.go", "", "nonexistent"}); err != nil {
+		t.Fatal(err)
+	}
+	paths := plantBaits(t, dir, "m")
+	if len(paths) != len(baitDirs)*len(baitNames) {
+		t.Errorf("planted %d baits, want %d", len(paths), len(baitDirs)*len(baitNames))
+	}
+	must := mustBeIgnored(paths)
+	if len(must) != len(baitDirs)*mustIgnore {
+		t.Errorf("mustBeIgnored = %d paths, want %d", len(must), len(baitDirs)*mustIgnore)
+	}
+	for _, p := range must {
+		if strings.HasSuffix(p, "/go.work") {
+			t.Errorf("%s is not one of the required baits", p)
+		}
+	}
+	// An existing file is never overwritten.
+	again := plantBaits(t, dir, "m")
+	if len(again) != 0 {
+		t.Errorf("plantBaits overwrote %d files", len(again))
+	}
+}
+
+func TestImageProblems(t *testing.T) {
+	good := []tarEntry{
+		{name: ".dockerenv", mode: 0o755, regular: true},
+		{name: "etc", mode: 0o755, dir: true},
+		{name: "etc/mtab", mode: 0o777},
+		{name: "etc/ssl/certs/ca-certificates.crt", mode: 0o444, regular: true, size: 10},
+		{name: "data", mode: 0o750, uid: 10001, gid: 10001, dir: true},
+		{name: binaryPath, mode: 0o555, regular: true, size: 10},
+	}
+	if p := imageProblems(good); len(p) != 0 {
+		t.Errorf("good image: %v", p)
+	}
+	for name, change := range map[string]func([]tarEntry) []tarEntry{
+		"shell": func(e []tarEntry) []tarEntry {
+			return append(e, tarEntry{name: "bin/sh", mode: 0o755, regular: true, size: 1})
+		},
+		"other program": func(e []tarEntry) []tarEntry {
+			return append(e, tarEntry{name: "usr/bin/x", mode: 0o700, regular: true, size: 1})
+		},
+		"writable binary": func(e []tarEntry) []tarEntry { e[5].mode = 0o755; return e },
+		"binary owner":    func(e []tarEntry) []tarEntry { e[5].uid = 10001; return e },
+		"no binary":       func(e []tarEntry) []tarEntry { return e[:5] },
+		"data owner":      func(e []tarEntry) []tarEntry { e[4].uid = 0; return e },
+		"no data":         func(e []tarEntry) []tarEntry { return append(e[:4], e[5]) },
+		"writable etc":    func(e []tarEntry) []tarEntry { e[3].mode = 0o666; return e },
+	} {
+		entries := change(append([]tarEntry(nil), good...))
+		if p := imageProblems(entries); len(p) == 0 {
+			t.Errorf("%s: no problem reported", name)
+		}
+	}
+}
+
+func goodContainer() container {
+	var c container
+	pids := int64(256)
+	c.Config.User = serviceUser
+	c.State.Health = &struct {
+		Status string `json:"Status"`
+	}{Status: "healthy"}
+	c.HostConfig = hostConfig{
+		NanoCPUs: 1e9, Memory: 268435456, MemorySwap: 268435456, PidsLimit: &pids,
+		Ulimits:        []ulimit{{Name: "nofile", Soft: 4096, Hard: 8192}},
+		ReadonlyRootfs: true, CapDrop: []string{"ALL"}, SecurityOpt: []string{"no-new-privileges:true"},
+		Tmpfs:   map[string]string{"/run": "rw,noexec,nosuid,nodev", "/tmp": "rw,noexec,nosuid,nodev"},
+		IpcMode: "none",
+	}
+	c.HostConfig.LogConfig.Type = "local"
+	c.HostConfig.LogConfig.Config = map[string]string{"max-size": "10m", "max-file": "3"}
+	c.NetworkSettings.Ports = map[string][]struct {
+		HostIP   string `json:"HostIp"`
+		HostPort string `json:"HostPort"`
+	}{"2053/udp": {{HostIP: "127.0.0.1", HostPort: "55000"}}}
+	return c
+}
+
+func TestInspectProblems(t *testing.T) {
+	if p := inspectProblems(goodContainer(), testLimits); len(p) != 0 {
+		t.Fatalf("good container: %v", p)
+	}
+	if got := publishedPorts(goodContainer()); got != "127.0.0.1:55000->2053/udp" {
+		t.Errorf("publishedPorts = %q", got)
+	}
+	for name, change := range map[string]func(*container){
+		"cpus":     func(c *container) { c.HostConfig.NanoCPUs = 2e9 },
+		"swap":     func(c *container) { c.HostConfig.MemorySwap = -1 },
+		"pids":     func(c *container) { c.HostConfig.PidsLimit = nil },
+		"nofile":   func(c *container) { c.HostConfig.Ulimits = nil },
+		"rootfs":   func(c *container) { c.HostConfig.ReadonlyRootfs = false },
+		"user":     func(c *container) { c.Config.User = "" },
+		"caps":     func(c *container) { c.HostConfig.CapAdd = []string{"NET_ADMIN"} },
+		"nnp":      func(c *container) { c.HostConfig.SecurityOpt = nil },
+		"tmpfs":    func(c *container) { delete(c.HostConfig.Tmpfs, "/run") },
+		"ipc":      func(c *container) { c.HostConfig.IpcMode = "private" },
+		"pid host": func(c *container) { c.HostConfig.PidMode = "host" },
+		"log":      func(c *container) { c.HostConfig.LogConfig.Type = "json-file" },
+		"health":   func(c *container) { c.State.Health = nil },
+		"port": func(c *container) {
+			c.NetworkSettings.Ports["2080/tcp"] = c.NetworkSettings.Ports["2053/udp"][:1:1]
+			c.NetworkSettings.Ports["2080/tcp"][0].HostIP = "0.0.0.0"
+		},
+	} {
+		c := goodContainer()
+		change(&c)
+		if p := inspectProblems(c, testLimits); len(p) == 0 {
+			t.Errorf("%s: no problem reported", name)
+		}
+	}
+}
+
+// goodProbe is the output of `probe scan udns1` in a container that meets specs/003.
+func goodProbe() []record {
+	recs := []record{
+		{Check: "identity", OK: true, Value: "uid=10001 gid=10001 groups=10001"},
+		{Check: "status", Path: "Uid", OK: true, Value: "10001 10001 10001 10001"},
+		{Check: "status", Path: "Gid", OK: true, Value: "10001 10001 10001 10001"},
+		{Check: "status", Path: "NoNewPrivs", OK: true, Value: "1"},
+		{Check: "mount", Path: "/", OK: true, Value: "overlay", Detail: "ro,relatime rw"},
+		{Check: "mode", Path: "/etc", OK: true, Value: "0755 0:0 dir"},
+		{Check: "mode", Path: "/etc/ssl", OK: true, Value: "0755 0:0 dir"},
+		{Check: "mode", Path: "/etc/ssl/certs", OK: true, Value: "0755 0:0 dir"},
+		{Check: "mode", Path: "/etc/ssl/certs/ca-certificates.crt", OK: true, Value: "0444 0:0 file"},
+		{Check: "mode", Path: "/usr/local/bin/udns-server", OK: true, Value: "0555 0:0 file"},
+		{Check: "read", Path: "/etc/ssl/certs/ca-certificates.crt", OK: true},
+		{Check: "read", Path: "/etc/resolv.conf", OK: true},
+		{Check: "read", Path: "/etc/hosts", OK: true},
+		{Check: "certs", Path: "/etc/ssl/certs/ca-certificates.crt", OK: true, Value: "140"},
+		{Check: "certpool", Path: "/etc/ssl/certs/ca-certificates.crt", OK: true},
+		{Check: "resolve", Path: "udns1", OK: true, Value: "192.0.2.1"},
+		{Check: "cgroup", Path: "cpu.max", OK: true, Value: "100000 100000"},
+		{Check: "cgroup", Path: "memory.max", OK: true, Value: "268435456"},
+		{Check: "cgroup", Path: "memory.swap.max", OK: true, Value: "0"},
+		{Check: "cgroup", Path: "pids.max", OK: true, Value: "256"},
+		{Check: "mqueue", Detail: "mq_open: too many open files"},
+		{Check: "sysv", Path: "shmget", Detail: "shmget: invalid argument"},
+		{Check: "sysv", Path: "msgget", Detail: "msgget: no space left on device"},
+		{Check: "sysv", Path: "semget", Detail: "semget: no space left on device"},
+		{Check: "write", Path: "/", Detail: "read-only file system"},
+		{Check: "write", Path: "/data", OK: true},
+		{Check: "write", Path: "/data/config.yaml", Detail: "read-only file system"},
+		{Check: "write", Path: "/dev/mqueue", Detail: "read-only file system"},
+		{Check: "write", Path: "/run", OK: true},
+		{Check: "write", Path: "/tmp", OK: true},
+		{Check: "exec", Path: "/data", OK: true},
+		{Check: "exec", Path: "/run", Detail: "denied: fork/exec /run/x: permission denied"},
+		{Check: "exec", Path: "/tmp", Detail: "denied: fork/exec /tmp/x: permission denied"},
+	}
+	for _, k := range []string{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"} {
+		recs = append(recs, record{Check: "status", Path: k, OK: true, Value: noCaps})
+	}
+	return recs
+}
+
+func TestProbeProblems(t *testing.T) {
+	if p := probeProblems(goodProbe(), []string{"udns1"}, testLimits, true); len(p) != 0 {
+		t.Fatalf("good probe: %v", p)
+	}
+	if s := summarize(goodProbe(), true); !strings.Contains(s, "write allowed in 3 places: /data /run /tmp") {
+		t.Errorf("summarize:\n%s", s)
+	}
+	if s := summarize(goodProbe(), false); !strings.Contains(s, "cgroup v2") {
+		t.Errorf("summarize without cgroup v2:\n%s", s)
+	}
+	set := func(check, path string, f func(*record)) func([]record) []record {
+		return func(recs []record) []record {
+			for i := range recs {
+				if recs[i].Check == check && recs[i].Path == path {
+					f(&recs[i])
+				}
+			}
+			return recs
+		}
+	}
+	add := func(r record) func([]record) []record {
+		return func(recs []record) []record { return append(recs, r) }
+	}
+	for name, change := range map[string]func([]record) []record{
+		"root user":      set("status", "Uid", func(r *record) { r.Value = "0 0 0 0" }),
+		"capabilities":   set("status", "CapEff", func(r *record) { r.Value = "00000000a80425fb" }),
+		"privileges":     set("status", "NoNewPrivs", func(r *record) { r.Value = "0" }),
+		"writable root":  set("mount", "/", func(r *record) { r.Detail = "rw,relatime rw" }),
+		"extra group":    set("identity", "", func(r *record) { r.Value = "uid=10001 gid=10001 groups=10001,0" }),
+		"write in /etc":  add(record{Check: "write", Path: "/etc", OK: true}),
+		"write shm":      add(record{Check: "write", Path: "/dev/shm", OK: true}),
+		"write mqueue":   set("write", "/dev/mqueue", func(r *record) { r.OK = true }),
+		"config.yaml":    set("write", "/data/config.yaml", func(r *record) { r.OK = true }),
+		"no /data":       set("write", "/data", func(r *record) { r.OK = false }),
+		"walk stopped":   add(record{Check: "walk", Detail: "stopped"}),
+		"message queue":  set("mqueue", "", func(r *record) { r.OK = true }),
+		"shared memory":  set("sysv", "shmget", func(r *record) { r.OK = true }),
+		"semaphores":     set("sysv", "semget", func(r *record) { r.OK = true }),
+		"exec in /tmp":   set("exec", "/tmp", func(r *record) { r.OK = true }),
+		"exec other err": set("exec", "/run", func(r *record) { r.Detail = "copy: no space left" }),
+		"exec elsewhere": add(record{Check: "exec", Path: "/var", OK: true}),
+		"etc writable":   set("mode", "/etc", func(r *record) { r.Value = "0777 0:0 dir" }),
+		"binary owner":   set("mode", "/usr/local/bin/udns-server", func(r *record) { r.Value = "0555 10001:10001 file" }),
+		"binary mode":    set("mode", "/usr/local/bin/udns-server", func(r *record) { r.Value = "0755 0:0 file" }),
+		"resolv.conf":    set("read", "/etc/resolv.conf", func(r *record) { r.OK = false }),
+		"no certs":       set("certs", "/etc/ssl/certs/ca-certificates.crt", func(r *record) { r.OK = false }),
+		"cert pool":      set("certpool", "/etc/ssl/certs/ca-certificates.crt", func(r *record) { r.OK = false }),
+		"peer":           set("resolve", "udns1", func(r *record) { r.OK = false }),
+		"memory":         set("cgroup", "memory.max", func(r *record) { r.Value = "max" }),
+		"swap":           set("cgroup", "memory.swap.max", func(r *record) { r.Value = "max" }),
+		"cpu":            set("cgroup", "cpu.max", func(r *record) { r.Value = "max 100000" }),
+	} {
+		recs := change(goodProbe())
+		if p := probeProblems(recs, []string{"udns1"}, testLimits, true); len(p) == 0 {
+			t.Errorf("%s: no problem reported", name)
+		}
+	}
+	if p := probeProblems(goodProbe()[:1], nil, testLimits, false); len(p) < 5 {
+		t.Errorf("an empty probe output reports only %v", p)
+	}
+}
+
+func TestDecodeRecords(t *testing.T) {
+	recs, err := decodeRecords(`{"check":"write","path":"/data","ok":true}` + "\n\n" + `{"check":"exec","path":"/tmp"}` + "\n")
+	if err != nil || len(recs) != 2 || !recs[0].OK || recs[1].Path != "/tmp" {
+		t.Errorf("decodeRecords = %+v, %v", recs, err)
+	}
+	for _, in := range []string{"", "not json\n"} {
+		if _, err := decodeRecords(in); err == nil {
+			t.Errorf("decodeRecords(%q) succeeded", in)
+		}
+	}
+}
+
+func TestStartedLine(t *testing.T) {
+	logs := `{"msg":"starting"}` + "\n" + `not json` + "\n" +
+		`{"time":"t","level":"info","type":"service","msg":"started","config":"/data/config.yaml"}` + "\n"
+	if line, ok := startedLine(logs); !ok || !strings.Contains(line, `"started"`) {
+		t.Errorf("startedLine = %q, %v", line, ok)
+	}
+	if _, ok := startedLine(`{"msg":"started","config":""}`); ok {
+		t.Error("a start without the configuration file was accepted")
+	}
+}
+
+func TestAbove1024(t *testing.T) {
+	for in, want := range map[string]bool{"12053": true, "1025": true, "1024": false, "53": false, "": false,
+		"2000-2010": true, "1000-2000": false, "2010-2000": false, "x": false} {
+		if got := above1024(in); got != want {
+			t.Errorf("above1024(%q) = %v, want %v", in, got, want)
+		}
+	}
+}

@@ -7,8 +7,8 @@ a Git hook runs it on the pushed commits before each push.
 
 - Go, at the version in `go.mod` (an older Go downloads it on its own through `GOTOOLCHAIN=auto`)
 - Node.js and npm, once the web interface exists in `web/`
-- Docker, running: `make check` runs the Go tests on Linux in a container. Without Docker the check fails; it is never
-  skipped
+- Docker, running: `make check` runs the Go tests on Linux in a container, and `make check-full` builds the image and
+  starts the development group. Without Docker the check fails; it is never skipped
 - Google Chrome, for `make check-full` (or `CHROME_PATH` pointing to Chrome or Chromium)
 - Git and network access: Go modules, npm packages, the Linux test image (first use only) and the vulnerability
   databases are downloaded
@@ -22,11 +22,16 @@ a Git hook runs it on the pushed commits before each push.
 | `make check` | Runs every check below; required before sending a change to `main` |
 | `make check-full` | `make check` plus the long tests; run at the end of each phase and before each release |
 | `make check-selftest` | Proves that each check fails on the defect it must catch, and that the hook blocks the push |
+| `make dev-up` | Builds the image and starts the development group of `deploy/dev` (three servers), waiting until they are healthy |
+| `make dev-down` | Stops the development group and removes its containers and network; `make dev-down DATA=1` also removes its data volumes |
+| `make dist VERSION=0.x.y` | Writes the release binaries for Linux amd64 and arm64 and `SHA256SUMS` to `dist/` |
+| `make image VERSION=0.x.y` | Builds the release image for Linux amd64 and arm64 and loads it locally, without publishing it |
 | `make fmt-fix` | Formats the Go files with gofmt |
 | `make clean` | Removes `bin/` and `.cache/check/` |
 
 `make check` installs missing tools by itself, so `make tools` is optional. `make check-selftest` works on a scratch
-copy and never changes the repository.
+copy and never changes the repository. Its cases for the `containers` step also run alone, in about a minute:
+`sh test/check/selftest-containers.sh`.
 
 ## What `make check` runs
 
@@ -42,7 +47,7 @@ The steps run in this order and stop at the first failure, with a line `FAIL [st
 | `web-build` | `npm run build`, output in `web/dist/`, embedded by the Go package `web` |
 | `web-budget` | `TestFirstLoadBudget` must run and pass: at most 500 KB compressed on the first access (specs/011, RNF-01). A skipped test fails the step |
 | `compile` | `go build ./...` and `go vet ./...` for Linux amd64 and arm64: every package compiles, including those that no `main` imports, and so do the tests |
-| `lint` | golangci-lint, configured in `.golangci.yml`, three times: for this machine, for Linux amd64 and for Linux arm64. A file built only on Linux (`*_linux.go`, `//go:build linux`) is linted too |
+| `lint` | golangci-lint, configured in `.golangci.yml`, three times: for this machine, for Linux amd64 and for Linux arm64. A file built only on Linux (`*_linux.go`, `//go:build linux`) is linted too. Runs with `--allow-parallel-runners`, so another worktree linting at the same time does not fail the step |
 | `test` | `go test -race -shuffle=on` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]` |
 | `coverage` | minimum coverage per package, measured on Linux: 90% or 70%, see below |
 | `web-test` | `npm run test:coverage`, then at least 70% of statements in `web/coverage/coverage-summary.json` |
@@ -60,8 +65,31 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 |---|---|
 | `vuln-full` | `govulncheck -scan package`: a known vulnerability in any imported package fails, even when the code does not reach it (D-0053) |
 | `web-browser` | `npm run test:browser` in `web/`: the built interface in Google Chrome (content security policy, accessibility, layout, keyboard) |
+| `containers` | Builds the image and starts the three servers of `deploy/dev`, then proves the limits of specs/003 and the exit criterion of phase F0 by running them; see below |
 
 Comparison with other DNS servers, long fuzzing, load and network faults join `make check-full` in later phases.
+
+### The containers step
+
+`scripts/check-containers.sh` runs `TestContainers` of `test/containers` with `CHECK_CONTAINERS=1` (`go test ./...`
+skips it). The step fails if any item fails for any service:
+
+| Part | Checks |
+|---|---|
+| Static | Every base image of the `Dockerfile` is pinned by digest; no secret has a value in `.env`; every secret variable of the Compose files is `${VAR:?message}`, and without each of the three secrets `docker compose config` fails and names it; `docker compose config` gives every service the limits of the `DEV_*` variables of `.env` (CPU, memory equal to the memory with swap, processes, open files), a read-only root, user `10001:10001`, `cap_drop: [ALL]`, `no-new-privileges`, `ipc: none`, tmpfs `/run` and `/tmp` with `noexec,nosuid,nodev`, the `local` log driver with 3 files of 10 MB, and ports only on `127.0.0.1`, above 1024 |
+| Build context | In a copy of the repository, files that Git ignores (keys, certificates, `.env.local`, databases, `logs/`, `.grill/`, `.netrc`, SSH keys and others, also in upper case and with a suffix such as `.bak`) are planted in `cmd/`, `internal/`, `internal/config/`, `web/` and `web/src/`; none of them may reach the `source` stage of the `Dockerfile` (`docker build --target source`) |
+| Image | `Config.User` is `10001:10001`; `docker export` shows no shell, no program other than the binary, the binary `0555` and owned by root, and `/data` owned by the service user; `udns-server config check` with `--env-file .env` accepts the environment |
+| Running group | The three servers become `healthy` within 30 seconds of their start; `docker inspect` shows the same limits and options in `HostConfig` and ports only on `127.0.0.1`, above 1024 |
+| Process | From a helper container in the PID namespace of each server, `/proc/1/status` has Uid and Gid 10001, no capabilities (`CapEff`, `CapPrm`, `CapBnd`) and `NoNewPrivs` 1, and the root is mounted `ro` |
+| Probe | `test/containers/probe`, a static Go program of the tests, runs as the service `udns2`, with its options and in the network of the group (`docker compose run --no-deps --entrypoint /probe udns2 scan udns1 udns3`). It walks the file system and tries to create a file in every folder and to open every file for writing: only `/data`, `/run` and `/tmp` may accept, not `/dev/shm`, `/dev/mqueue` or `/data/config.yaml`; a POSIX message queue cannot be created, nor System V shared memory, message queues or semaphores; a copy of the probe cannot run from `/run` or `/tmp`; `/etc` and the binary are owned by root and not writable; the CA certificates are read and are exactly what `x509.SystemCertPool` loads; `/etc/resolv.conf` and `/etc/hosts` are read; the other servers resolve; the cgroup limits seen by the process match `.env` |
+| Exit criterion of F0 | Each server writes the line `started`, with the configuration file it read, to the standard output and to `/data/logs/service.log`; `docker compose stop` ends each one less than 10 seconds after SIGTERM, with exit code 0 and no SIGKILL. The times are printed |
+
+The step uses its own names, so it never touches a development group that is running, nor another run of the step:
+the Compose project `udnscheck<random>`, the image `udns-server-check:<project>`, ports on `127.0.0.1` chosen by
+Docker, secrets generated for the run in a temporary folder outside the repository, and the probe binary under
+`.cache/containers/`. When it ends, also after a failure or Ctrl-C, it removes the containers, network, volumes,
+images and files it created, and fails if anything is left. It never prunes the build cache or anything else of
+Docker. A run with a warm build cache takes under a minute.
 
 ### Tests on Linux
 
@@ -113,6 +141,35 @@ to add is blocked. `git push origin other:main` checks `other`, not `HEAD`. The 
 
 Never skip the hook with `git push --no-verify`: a change that fails `make check` must not reach `main`.
 
+## Development group
+
+`make dev-up` builds the image and starts `udns1`, `udns2` and `udns3` of [deploy/dev](../deploy/dev/README.md),
+waiting until the three are healthy. Compose reads `.env` and `.env.local` (`COMPOSE_ENV_FILES=.env,.env.local`).
+When `.env.local` does not exist, `make dev-up` creates it with test secrets generated on your machine, readable only
+by you (mode 0600); it never prints them. The Compose project, image and tag come from `COMPOSE_PROJECT_NAME`,
+`DEV_IMAGE` and `DEV_IMAGE_TAG` in `.env`, and the ports from the `DEV*_PORT` variables; a variable set in the shell
+takes precedence. `make dev-down` removes the containers and the network and keeps the data;
+`make dev-down DATA=1` also removes the data volumes.
+
+## Artifacts of a version
+
+Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.0.1` writes to `dist/` (ignored by Git):
+
+- `udns-server_0.0.1_linux_amd64` and `udns-server_0.0.1_linux_arm64`, static (`CGO_ENABLED=0`), built with
+  `-trimpath`, the Go toolchain of `go.mod` and
+  `-ldflags "-s -w -buildid= -X main.version=... -X main.commit=... -X main.date=..."`, the date being the commit date
+  in UTC ([command line](cli.md));
+- `SHA256SUMS`, checked with `sha256sum -c SHA256SUMS`.
+
+`make image VERSION=0.0.1` builds `ghcr.io/patrickbrandao/udns-server:0.0.1` for Linux amd64 and arm64 with the same
+version, commit and date, and loads it into the local image store. `IMAGE` changes the name and `IMAGE_PLATFORMS` the
+platforms (a multi-platform load needs the containerd image store of Docker; otherwise set one platform).
+
+Both refuse a version outside `0.x.y` and a working tree with uncommitted changes or untracked files, and build from
+a clean copy of `HEAD`, so ignored files of the working tree never take part. The web interface is built in that copy
+from `web/package-lock.json`. Two runs on the same commit give identical files. Nothing is published: the tag, the
+release and the push of the image are separate steps.
+
 ## Pinned tools
 
 The versions are set at the top of the `Makefile`. Changing one makes the next run install it.
@@ -142,6 +199,8 @@ pinned in `web/package-lock.json`.
 - **coverage:** add tests. The table printed by the step shows the coverage and the minimum of each package.
 - **vuln**, **vuln-full** or **web-audit:** update the affected dependency.
 - **web-browser:** install Google Chrome or set `CHROME_PATH`; otherwise, the output lists each problem found.
+- **containers:** each line of the failing part names the service and the item. To run the step alone:
+  `make containers`.
 - **secrets:** remove the secret from the file and replace it, since it may already have leaked. If the finding is a
   false positive, add the fingerprint printed by gitleaks to `.gitleaksignore` (a common file), or mark the line with
   a `gitleaks:allow` comment.
