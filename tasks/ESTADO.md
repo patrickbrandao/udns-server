@@ -32,9 +32,9 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 012 (commit d6ce107): revisão despachada em 2026-12-11.
-- 014 (commit b514107): revisão despachada em 2026-12-11.
-- 013 (commit f4dda89): a revisar junto com a 005, quando ela chegar.
+- 013 (f4dda89) e 014 (b514107): revisão conjunta despachada em 2026-12-11.
+
+Revisão da 012: aprovada com achados (2 baixos), viraram a tarefa 017 (depois da 005). SQLite e x/crypto passam no teste de dependências.
 
 Revisão da 011: aprovada com achados (2 médios de segurança: segredo iniciado por `!` ou `*` aparece em erro de YAML; 3 baixos), viraram a tarefa 016.
 
@@ -54,7 +54,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(005, 010, 015, 016 em andamento) → 005 (depois de 004 e 008) → 007.
+(005, 010, 015, 016 em andamento) → 017 e 007 (depois da 005) → 005 (depois de 004 e 008) → 007.
 Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências
