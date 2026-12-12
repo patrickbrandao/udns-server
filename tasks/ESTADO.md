@@ -55,12 +55,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 033 (commit 5b31f25): revisão despachada em 2026-12-12.
 - 035 (commit 7633bce): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 031, 038, 040.
 
+
+Revisão da 033: aprovada com achados (2 médios, 5 baixos) → tarefa 042 (dados, depois da 038). Com textos próprios nenhum padrão retém mais que o cobrado (razão ≤ 1,000); nenhum nome de segredo das specs chega sem redação (79 nomes × 15 grafias); pior caso em Linux 82,4 MiB de heap com ~113 MiB cobrados; `make check` passou (329 s). Médios: texto que é visão de bloco maior segura o bloco inteiro (268 MiB com 24.576 B cobrados; nenhum uso no produto hoje) → regra nova em D-0053, o registro copia os textos na entrada; "450 bytes e 10 campos" não cabe no pior arranjo → D-0053 redefine o registro típico (consulta ou login de specs/014 com nome de até 100 caracteres). Baixos: teste que depende do escalonador (`TestShutdownFlushesEverything`, falha com um processador), nomes ainda visíveis e redação em excesso, mutações sobreviventes.
 
 Revisão da 037: aprovada com achados. Nenhum nome de segredo da tarefa nem de specs/003 chega ao Git ou ao contexto do build (9.239 iscas, 0 escapes); a exceção de arquivos de código não abre caminho real para segredo; `make check` passou. Achados: arquivos que não são código ignorados em silêncio dentro de pastas `secrets/` e `logs/` do código-fonte (média/baixa; a regra fica do lado seguro e o `make check` passa a acusar: item 9 da tarefa 039); quatro baixos na tarefa 041.
 
@@ -141,7 +142,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(031, 038, 040 em andamento); fila: 039 (revisor, depois da 031), 041 (api, depois da 040). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(031, 038, 040 em andamento); fila: 039 (revisor, depois da 031), 041 (api, depois da 040), 042 (dados, depois da 038). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

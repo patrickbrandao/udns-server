@@ -130,6 +130,16 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
 - **Arquivos de log com mais de um nome (2026-12-12, revisão da tarefa 028):** um arquivo de log que é hard link
   não é barrado. Motivo: criar o link exige poder escrever no alvo (`protected_hardlinks` no Linux), de modo que não
   há ganho de privilégio, e ferramentas de cópia por hard link deixariam o servidor sem partir.
+- **Registro típico (2026-12-12, revisão da tarefa 033):** o registro típico do item "Tetos de memória por registro
+  típico" é o de uma consulta ou de um login com os campos de specs/014 e nome consultado de até 100 caracteres
+  (linha de cerca de 410 bytes). Cada teto comporta a capacidade inteira da fila com ele. Substitui "linha de até
+  450 bytes e até 10 campos". Motivo: com esses dois números, o pior arranjo de campos custa 1.122 bytes na entrada
+  e não cabe na capacidade inteira (59.811 de 65.536); os tetos não mudam.
+- **Textos dos registros de log (2026-12-12, revisão da tarefa 033):** o registro de log não retém memória de quem
+  chama. O texto da mensagem e dos valores é copiado na entrada para memória do próprio registro, cobrada pelo que
+  o alocador entrega. Motivo: um valor que é pedaço de um bloco maior (um pacote, por exemplo) segura o bloco
+  inteiro com cobrança mínima — medido: 268 MiB de heap com 24.576 bytes cobrados —, e os tetos de memória
+  deixariam de valer com o registro de consultas ligado.
 
 ## Motivo
 
