@@ -1,8 +1,8 @@
 ---
 id: "007"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: sub-agente api (sessão autônoma)
+reservada-em: 2026-12-11
 papel: api
 fase: F0
 spec: specs/003-infraestrutura-e-operacao.md
