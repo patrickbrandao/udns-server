@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-11: tarefa 008 entregue (6dfe614).
 - 2026-12-11: tarefa 002 entregue (1ce7eac). `make check` passa no main (31 s). Gancho pre-push ativado.
 - 2026-12-11: tarefa 006 entregue (8a5daf4). Falta ligar `web.Handler()` ao servidor HTTP (papel api, quando houver).
 
@@ -18,13 +19,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 008 | api | despachada em 2026-12-11 |
 | 011 | api | despachada em 2026-12-11 (segurança, prioridade) |
 | 009 | web | despachada em 2026-12-11 |
 | 004 | dados | despachada em 2026-12-11 |
 
 ## Revisões pendentes
 
+- 008 (commit 6dfe614): revisão despachada em 2026-12-11.
 - 002 (commit 1ce7eac): revisão despachada em 2026-12-11. Atenção às exceções de lint e de busca de segredos
   criadas para o código da 003 passar.
 
@@ -36,7 +37,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(004, 008, 009, 011 em andamento) → 005 (depois de 004 e 008) → 010 (depois de 002 e 009) → 007.
+(004, 009, 011 em andamento) → 005 (depois de 004 e 008) → 010 (depois de 002 e 009) → 007.
 Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências
