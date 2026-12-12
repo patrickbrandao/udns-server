@@ -1,8 +1,8 @@
 ---
 id: "006"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: sub-agente web (sessão autônoma)
+reservada-em: 2026-12-11
 papel: web
 fase: F0
 spec: specs/011-interface-web.md

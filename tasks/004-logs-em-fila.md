@@ -1,8 +1,8 @@
 ---
 id: "004"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: sub-agente dados (sessão autônoma)
+reservada-em: 2026-12-11
 papel: dados
 fase: F0
 spec: specs/014-logs-e-metricas.md
