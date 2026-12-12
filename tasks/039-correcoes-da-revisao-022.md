@@ -67,6 +67,8 @@ fica provado pelo `make containers`.
    Se o teste precisar de ajuste para rodar assim, relate para virar tarefa do papel `dados`.
 13. Comandos `docker run` de scripts e testes usam `--pull=never` com imagens locais, para que um nome de imagem
    inexistente não seja consultado no registro (ocorrência na revisão da 040).
+14. `docs/development.md` ainda diz que `internal/metrics/process_other.go` é a única exceção da etapa `orphans`;
+   a tarefa 043 removeu o arquivo e a exceção (enviado por mensagem ao agente em 2026-12-12).
 
 Aceito como está: `make dev-up` gera o `.env.local` de teste quando ele não existe (0600, sem imprimir valores).
 
