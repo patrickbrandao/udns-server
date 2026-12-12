@@ -22,19 +22,32 @@ Every record has these fields, followed by fields of its own:
 
 Durations are numbers of milliseconds, in fields ending in `_ms`. Field names are unique in a record: a field that
 repeats one of the names above, or `truncated`, is written with a `_` prefix (`_msg`), and a field that repeats an
-earlier one gets a numbered suffix (`user`, `user_2`, `user_3`).
+earlier one gets a numbered suffix (`user`, `user_2`, `user_3`). Invalid UTF-8 and the character U+FFFD are both
+written as `\ufffd`, so two names that read the same are always told apart.
 
-Values of fields that name a secret are always written as `[redacted]`. Names are compared in any case and without
-`-`, `_`, `.` and spaces, so `Private-Key`, `private_key` and `privateKey` are the same. A name is secret when it
-ends in `password`, `passwd`, `passphrase`, `pwd`, `secret`, `secrets`, `token`, `tokens`, `authorization`,
-`bearer`, `cookie`, `cookies`, `session`, `session_id`, `csrf`, `key`, `credential` or `credentials`
-(which covers `api_key`, `x-api-key`, `tsig_key` and the like), or contains `password`, `passwd`, `passphrase`,
-`private_key`, `secret_key` or `credential` (such as `password_hash`). This is a safety net: the server never logs
-secrets on purpose.
+Values of fields that name a secret are always written as `[redacted]`. Names are compared word by word, in any
+case: words are separated by any character other than a letter or a digit, and by a change of case, so
+`Private-Key`, `private_key` and `privateKey` are the same two words. A name is secret when one of its words:
 
-A record is at most 64 KiB long. A longer one is cut: its last string value is shortened, the fields after it are
-left out, and `"truncated":true` is added at the end, so the line is still valid JSON. Destinations with a smaller
-limit, such as syslog over UDP, cut records the same way.
+- is `password`, `passwords`, `passwd`, `passphrase`, `pwd`, `pass`, `secret`, `secrets`, `token`, `tokens`,
+  `authorization`, `auth`, `bearer`, `cookie`, `cookies`, `session`, `sessionid`, `sid`, `csrf`, `xsrf`, `key`,
+  `credential`, `credentials`, `jwt`, `otp`, `totp`, `pin`, `hmac`, `private`, `seed`, `apikey`, `privatekey` or
+  `secretkey` (which covers `api_key`, `x-api-key`, `tsig_key`, `auth_header`, `token_value`, `key_material` and
+  the like);
+- ends in `token`, `tokens`, `secret`, `secrets`, `cookie`, `cookies`, `bearer`, `authorization`, `csrf`, `xsrf`,
+  `sessionid`, `apikey`, `privatekey`, `secretkey` or `credentials` (such as `accesstoken`);
+- or contains `password`, `passwd`, `passphrase`, `privatekey`, `secretkey` or `credential` (such as
+  `userpassword`).
+
+A name that only says something about a secret is not redacted: one whose first word is `has` or `is`
+(`has_password`), or whose last word is `id`, `ids`, `tag`, `tags`, `name`, `names`, `count`, `changed`, `age` or
+`days` (`key_id`, `key_tag`, `token_id`, `tsig_key_name`, `session_count`, `password_age_days`). `session_id` is the
+exception: a session ID is the secret itself. Words such as `dnskey`, `monkey`, `signature`, `sig` and `mac` are
+not secret. This is a safety net: the server never logs secrets on purpose.
+
+A record is at most 64 KiB long and has at most 64 fields of its own. A longer one is cut: its last string value is
+shortened, the fields after it are left out, and `"truncated":true` is added at the end, so the line is still valid
+JSON. Destinations with a smaller limit, such as syslog over UDP, cut records the same way.
 
 ## Record types
 
@@ -62,14 +75,17 @@ logs hold the IP addresses of clients.
 The server rotates and deletes the files by itself, within two limits that apply to all log files together:
 
 - `log.file.max_size` (`1GB`): the files never use more than this. When a new record would pass the limit, rotated
-  files are deleted: first the oldest query and debug files, then the oldest service files, so that a flood of
-  queries does not delete the security records.
+  files are deleted: first the oldest query and debug files, then, for a service or security record only, the
+  oldest service files. Query and debug records never cause a service file to be deleted: when they do not fit,
+  they are dropped and counted as failed, so that a flood of queries never deletes the security records.
 - `log.file.max_age` (`7d`): a rotated file is deleted when its oldest record reaches this age.
 
 The limits hold even when the server cannot rotate or delete files, such as in a read-only folder: it keeps writing
 to the current file while the limits allow, tries to rotate again every second, and counts the records that do not
-fit as failed. When a write fails, such as on a full disk, the records that were not written count as failed, and a
-line cut in the middle is removed from the file.
+fit as failed. When the oldest record of the current file reaches `max_age` and the file still cannot be rotated,
+the file is emptied, so that no record is kept longer than `max_age`; if it cannot be emptied either, its new
+records count as failed. When a write fails, such as on a full disk, the records that were not written count as
+failed, and a line cut in the middle is removed from the file.
 
 A file is rotated when it reaches a tenth of `max_size`, or a seventh of `max_age` (one day, by default). The
 rotated file is named after the time of its oldest record, in UTC, such as
@@ -118,7 +134,8 @@ or a local syslog that is down, never stops the server from starting.
 
 ### Standard output
 
-One JSON line per record. Under systemd or Docker, the journal or the Docker log driver keeps them.
+One JSON line per record. Under systemd or Docker, the journal or the Docker log driver keeps them. When a write
+fails in the middle of a line, the cut line is ended before the next record, or at shutdown.
 
 ## Queues and dropped records
 
@@ -132,9 +149,11 @@ Records wait in memory before they are written:
 | per destination, security records | 4,096 | 4 MiB |
 
 When a queue is full, in records or in memory, new records are dropped and counted, per queue and per destination.
-The memory limit of each queue is its capacity times 1 KiB, so a full queue of typical records (about 800 bytes for
-a query, 350 for a login) is limited by its capacity. With the four destinations stuck, the queues hold at most
-116 MiB: 64 + 4 + 4 × (8 + 4). A record counts as written only once it reaches its destination; records lost
+A record counts the memory it really holds: in the general and security queues, its message, its fields and their
+strings (about 840 bytes for a typical query, 600 for a login); in the queues of the destinations, its JSON line,
+rounded up to the size the memory allocator gives it, and a fixed overhead (about 400 bytes for a typical query,
+340 for a login). The memory limit of each queue is its capacity times 1 KiB, so a full queue of typical records is
+limited by its capacity. With the four destinations stuck, the queues hold at most 116 MiB: 64 + 4 + 4 × (8 + 4). A record counts as written only once it reaches its destination; records lost
 because a destination failed, was unreachable or reached its limits count as failed. A growing count means that a
 destination is too slow or unreachable.
 

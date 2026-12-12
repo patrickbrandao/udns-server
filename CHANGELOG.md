@@ -70,3 +70,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Docker: `/dev/mqueue` is no longer writable in the containers (read-only tmpfs and `--ulimit msgqueue=0`); keys,
   certificates, credentials files (`.netrc`, `credentials.json`, `htpasswd`, SSH keys, `*.token` and others) and
   `.grill/` stay out of Git and of the build context, in any folder.
+- Logs: a record counts the memory it really holds, so a burst of large records no longer makes the queues drop
+  security records early; a record keeps at most 64 fields; field names are redacted word by word (`auth`, `jwt`,
+  `token_value` are hidden, `dnskey`, `key_id`, `has_password` are not); query and debug records never delete service
+  log files; a log file older than `log.file.max_age` that cannot be rotated is emptied; a line cut on the standard
+  output is ended at shutdown.

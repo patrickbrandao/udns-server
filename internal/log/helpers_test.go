@@ -168,6 +168,6 @@ func newEvent(typ Type, level Level, at time.Time, msg string, fields ...Field) 
 // newRecord builds an encoded record, as the dispatcher does.
 func newRecord(typ Type, level Level, at time.Time, msg string, fields ...Field) *record {
 	r := &record{time: at, level: level, typ: typ}
-	r.buf = appendJSON(nil, newEvent(typ, level, at, msg, fields...), "ns1")
+	r.setLine(appendJSON(nil, newEvent(typ, level, at, msg, fields...), "ns1"))
 	return r
 }

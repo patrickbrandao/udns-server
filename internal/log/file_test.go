@@ -109,9 +109,17 @@ func TestFileRotationBySize(t *testing.T) {
 	}
 
 	// Many more records: the total on disk never passes MaxSize, and the oldest files
-	// go first.
+	// go first. Query and debug records that find no query or debug file to delete
+	// fail instead of deleting service files (D-0053); service records never fail.
 	for i := range 40 * perFile {
-		writeAt(t, s, clock, Type(i%3), "m")
+		typ := Type(i % 3)
+		err := s.write(newRecord(typ, LevelInfo, clock.Now(), "m"))
+		if err != nil && (typ == TypeService || !errors.Is(err, errFilesFull)) {
+			t.Fatalf("record %d (%s): %v", i, typ, err)
+		}
+		if err := s.flush(); err != nil {
+			t.Fatal(err)
+		}
 		if _, total := dirFiles(t, dir); total > maxSize {
 			t.Fatalf("total %d passes %d after %d records", total, maxSize, i)
 		}
@@ -126,8 +134,10 @@ func TestFileRotationBySize(t *testing.T) {
 			t.Error("oldest file was not deleted")
 		}
 	}
-	if len(*errs) != 0 {
-		t.Errorf("errors: %v", *errs)
+	for _, err := range *errs {
+		if !errors.Is(err, errFilesFull) {
+			t.Errorf("error: %v", err)
+		}
 	}
 }
 

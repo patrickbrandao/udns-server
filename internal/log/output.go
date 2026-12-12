@@ -98,8 +98,10 @@ type partLimits struct {
 	generalMem, securityMem int64
 }
 
-// recordSize is the memory counted for a record in an output queue. The buffer does
-// not change while the record is queued, so the same size is counted in and out.
+// recordSize is the memory counted for a record in an output queue: the structure and
+// the capacity of its buffer, which setLine keeps equal to the memory allocated for the
+// buffer and close to the length of the line. The buffer does not change while the
+// record is queued, so the same size is counted in and out.
 func recordSize(r *record) int64 { return int64(recordOverhead + cap(r.buf)) }
 
 // output is the queue and goroutine of one destination. Security records have their
@@ -385,9 +387,25 @@ func (s *writerSink) flush() error {
 	return err
 }
 
-func (s *writerSink) maintain()    {}
-func (s *writerSink) close() error { return s.flush() }
-func (s *writerSink) abort()       {}
+func (s *writerSink) maintain() {}
+
+// close writes the buffer and ends a line cut by an earlier failed write, so that the
+// output does not end in the middle of a line.
+func (s *writerSink) close() error {
+	if err := s.flush(); err != nil {
+		return err
+	}
+	if s.broken {
+		if _, err := s.w.Write([]byte{'\n'}); err != nil {
+			s.c.report(err)
+			return err
+		}
+		s.broken = false
+	}
+	return nil
+}
+
+func (s *writerSink) abort() {}
 
 func (s *writerSink) discard() {
 	s.buf = nil

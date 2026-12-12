@@ -74,10 +74,11 @@ const (
 	maxPooledFields = 32
 )
 
-// Memory counted for each record besides its strings and its encoded line: the size of
-// the structures and of one Field, rounded up (checked by a test).
+// Memory counted for each record besides its strings, its fields and its encoded line:
+// the size of the structures, rounded up, and for an event also the part of the last
+// size class of its fields that holds no whole Field (checked by a test).
 const (
-	eventOverhead  = 96
+	eventOverhead  = 144
 	recordOverhead = 80
 	fieldSize      = 56
 )
@@ -193,12 +194,13 @@ type DestinationStats struct {
 
 // event is a record not yet encoded, as queued by Log. It is pooled.
 type event struct {
-	time   time.Time
-	msg    string
-	fields []Field
-	size   int64 // memory charged to the entry queue
-	level  Level
-	typ    Type
+	time      time.Time
+	msg       string
+	fields    []Field
+	size      int64 // memory charged to the entry queue
+	level     Level
+	typ       Type
+	truncated bool // fields past MaxFields were left out
 }
 
 // record is an encoded record. The dispatcher encodes an event into buf and hands the
@@ -232,13 +234,49 @@ func (q *queue) charge(size int64) (int64, bool) {
 	return size, true
 }
 
-// eventSize is the memory counted for a record in an entry queue.
+// eventSize is the memory counted for a record in an entry queue, whose fields are held
+// in fields: the capacity of the slice, not only its length, since that is the memory
+// it holds (see fitFields).
 func eventSize(msg string, fields []Field) int64 {
-	n := eventOverhead + len(msg) + len(fields)*fieldSize
+	n := eventOverhead + len(msg) + cap(fields)*fieldSize
 	for i := range fields {
 		n += len(fields[i].Key) + len(fields[i].str)
 	}
 	return int64(n)
+}
+
+// fitFields copies fields into dst, the slice of a pooled event, and returns it. dst is
+// reused only when its capacity is close to len(fields) (fitsCap); otherwise a new slice
+// is allocated by append, whose capacity fills its size class. The capacity charged by
+// eventSize is then the memory the slice holds, within a Field and a heap header, which
+// eventOverhead covers. A burst of records with many fields thus leaves no large slices
+// charged as small ones.
+func fitFields(dst, fields []Field) []Field {
+	if !fitsCap(cap(dst), len(fields), 1) {
+		if len(fields) == 0 {
+			return nil
+		}
+		return append([]Field(nil), fields...)
+	}
+	return append(dst[:0], fields...)
+}
+
+// fitsCap reports whether a pooled slice of capacity c may hold n elements: c is at
+// least n and at most a quarter, plus slack, above it. A slice allocated by append for
+// n elements always fits, so records of a steady size reuse their slices.
+func fitsCap(c, n, slack int) bool { return c >= n && c <= n+n/4+slack }
+
+// setLine copies the encoded line into r.buf. The buffer of r is reused only when its
+// capacity is close to the line; otherwise a new one is allocated, whose capacity is the
+// memory allocated for it. The memory charged for r in an output queue (recordSize) is
+// thus the memory r holds, and close to the size of the line, even after a burst of
+// large records has left large buffers in the pool.
+func (r *record) setLine(line []byte) {
+	if !fitsCap(cap(r.buf), len(line), 64) {
+		r.buf = append([]byte(nil), line...)
+		return
+	}
+	r.buf = append(r.buf[:0], line...)
 }
 
 // Logger writes records to the queues. Its methods are safe for concurrent use, and
@@ -467,25 +505,32 @@ func (l *Logger) Log(t Type, level Level, msg string, fields ...Field) {
 		q.dropped.Add(1)
 		return
 	}
+	truncated := len(fields) > MaxFields
+	if truncated {
+		fields = fields[:MaxFields]
+	}
+	e, _ := l.events.Get().(*event)
+	e.msg = msg
+	e.fields = fitFields(e.fields, fields)
 	// The charge comes before the second check for Shutdown: the dispatcher drains the
 	// queue until nothing is charged, so a record accepted here is never left behind.
 	// After Shutdown, the first check keeps new calls from charging the queue.
-	size, ok := q.charge(eventSize(msg, fields))
+	size, ok := q.charge(eventSize(msg, e.fields))
 	if !ok {
 		q.dropped.Add(1)
+		l.putEvent(e)
 		return
 	}
 	if l.closed.Load() {
 		q.bytes.Add(-size)
 		q.dropped.Add(1)
+		l.putEvent(e)
 		return
 	}
-	e, _ := l.events.Get().(*event)
 	e.time = l.now()
 	e.level = level
 	e.typ = t
-	e.msg = msg
-	e.fields = append(e.fields[:0], fields...)
+	e.truncated = truncated
 	e.size = size
 	select {
 	case q.ch <- e:
@@ -556,7 +601,8 @@ func (l *Logger) route(enc *encoder, q *queue, e *event, security bool) {
 	outs := l.routes[e.typ]
 	r, _ := l.records.Get().(*record)
 	r.time, r.level, r.typ = e.time, e.level, e.typ
-	r.buf = enc.encode(r.buf[:0], e, l.server, MaxRecordSize)
+	enc.line = enc.encode(enc.line[:0], e, l.server, MaxRecordSize)
+	r.setLine(enc.line)
 	q.bytes.Add(-e.size)
 	l.putEvent(e)
 	r.refs.Store(int64(len(outs)))
@@ -577,6 +623,7 @@ func (l *Logger) abandon(q *queue, e *event) {
 
 func (l *Logger) putEvent(e *event) {
 	e.msg = ""
+	e.truncated = false
 	clear(e.fields)
 	e.fields = e.fields[:0]
 	if cap(e.fields) > maxPooledFields {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -24,42 +25,66 @@ const cutMargin = 2 + maxEscape
 // truncatedMark ends a record that was cut.
 const truncatedMark = `,"truncated":true}`
 
+// MaxFields is the largest number of fields written in a record (D-0053). The fields
+// after it are left out, and the field "truncated":true is added at the end.
+const MaxFields = 64
+
 // redacted replaces the value of a field whose key names a secret.
 const redacted = "[redacted]"
 
-// Keys are compared with the lists below after they are lowercased and their "-", "_",
-// "." and spaces are removed, so that "Private-Key", "private_key" and "privateKey"
-// are the same key.
+// Keys are split into words before they are compared with the lists below: words are
+// separated by any character other than a letter or a digit, and by a change of case
+// ("privateKey" and "APIKey" are two words each). Words are compared in lower case.
 var (
-	// secretSuffixes are the key endings whose values are never written. "key" covers
-	// api_key, x-api-key, secret_key, private_key, tsig_key, master_key, dnssec_key and
-	// the like.
-	secretSuffixes = []string{
-		"password", "passwd", "passphrase", "pwd", "secret", "secrets", "token", "tokens",
-		"authorization", "bearer", "cookie", "cookies", "session", "sessionid", "csrf",
-		"key", "credential", "credentials",
+	// secretWords are words that name a secret wherever they are in the key, such as
+	// api_key, x-api-key, tsig_key, auth_header or token_value.
+	secretWords = []string{
+		"password", "passwords", "passwd", "passphrase", "pwd", "pass", "secret", "secrets",
+		"token", "tokens", "authorization", "auth", "bearer", "cookie", "cookies", "session",
+		"sessionid", "sid", "csrf", "xsrf", "key", "credential", "credentials", "jwt", "otp",
+		"totp", "pin", "hmac", "private", "seed", "apikey", "privatekey", "secretkey",
 	}
-	// secretParts are secret anywhere in the key, such as in password_hash.
+	// secretEndings name a secret at the end of a word, such as in accesstoken or
+	// clientsecret.
+	secretEndings = []string{
+		"token", "tokens", "secret", "secrets", "cookie", "cookies", "bearer", "authorization",
+		"csrf", "xsrf", "sessionid", "apikey", "privatekey", "secretkey", "credentials",
+	}
+	// secretParts name a secret anywhere in a word, such as in userpassword.
 	secretParts = []string{"password", "passwd", "passphrase", "privatekey", "secretkey", "credential"}
+	// flagWords, as the first word, make the key a flag about a secret, such as
+	// has_password, not the secret itself.
+	flagWords = []string{"has", "is"}
+	// aboutWords, as the last word, make the key a fact about a secret, such as key_id,
+	// key_tag, token_id, key_name, session_count or password_age_days, not the secret
+	// itself. A session ID is the exception: it is the secret.
+	aboutWords = []string{"id", "ids", "tag", "tags", "name", "names", "count", "changed", "age", "days"}
 )
 
-// maxSecretKey is the longest key compared with the lists above. A longer key is
-// treated as a secret: no real key is that long.
+// maxSecretKey is the most letters and digits of a key compared with the lists above. A
+// longer key is treated as a secret: no real key is that long.
 const maxSecretKey = 128
 
 // reservedKeys are written by the logger itself. A field with one of these keys is
 // written with a "_" prefix.
 var reservedKeys = []string{"time", "level", "type", "msg", "server", "truncated"}
 
-// keySpan is the position of an encoded field key in the output.
-type keySpan struct{ start, end int }
+// keySpan is the position of an encoded field key in the output: the key, quotes
+// included, is out[start:end], and the part before any "_2", "_3"... suffix ends at
+// base. next is the next suffix to try for a key with the same base.
+type keySpan struct{ start, end, base, next int }
 
 // encoder encodes records as JSON. It keeps scratch space between records, so that
 // encoding does not allocate once warmed up. It is not safe for concurrent use.
 type encoder struct {
 	keys []keySpan
+	// line is where the dispatcher encodes a record before copying it to the record.
+	line []byte
 	// secret caches isSecretKey for short keys: the same few keys come again and again.
 	secret map[string]bool
+	// compares counts the keys compared by appendKey; tests use it to check that the
+	// work grows at most with the square of the number of fields.
+	compares int
 }
 
 // Limits of the cache of isSecretKey: keys longer than maxCachedKey are not cached, and
@@ -95,9 +120,10 @@ func appendJSON(dst []byte, e *event, server string) []byte {
 	return enc.encode(dst, e, server, MaxRecordSize)
 }
 
-// encode appends the record as one JSON object of at most limit bytes. Keys are unique:
-// a key used by the logger gets a "_" prefix, and a key repeated by the fields gets a
-// "_2", "_3"... suffix.
+// encode appends the record as one JSON object of at most limit bytes, with at most
+// MaxFields fields. Keys are unique: a key used by the logger gets a "_" prefix, and a
+// key repeated by the fields gets a "_2", "_3"... suffix. A record cut, by size or by
+// number of fields, ends with "truncated":true.
 func (enc *encoder) encode(dst []byte, e *event, server string, limit int) []byte {
 	start := len(dst)
 	enc.keys = enc.keys[:0]
@@ -110,16 +136,20 @@ func (enc *encoder) encode(dst []byte, e *event, server string, limit int) []byt
 	dst = append(dst, `","msg":`...)
 	// Strings are written within the room left plus a margin, so that a huge string
 	// costs no more than the limit, and a string cut short always makes the record pass
-	// the limit; cutJSON then cuts it properly and adds the mark.
+	// the limit; cutMembers then cuts it properly and adds the mark.
 	dst = appendJSONStringMax(dst, e.msg, limit+cutMargin)
 	dst = append(dst, `,"server":`...)
 	dst = appendJSONStringMax(dst, server, limit+cutMargin)
-	for i := range e.fields {
+	fields, truncated := e.fields, e.truncated
+	if len(fields) > MaxFields {
+		fields, truncated = fields[:MaxFields], true
+	}
+	for i := range fields {
 		room := limit - (len(dst) - start)
 		if room <= 0 {
 			break
 		}
-		f := &e.fields[i]
+		f := &fields[i]
 		dst = append(dst, ',')
 		dst = enc.appendKey(dst, f.Key, room+cutMargin)
 		dst = append(dst, ':')
@@ -129,23 +159,34 @@ func (enc *encoder) encode(dst []byte, e *event, server string, limit int) []byt
 		}
 		dst = appendValue(dst, f, limit-(len(dst)-start)+cutMargin)
 	}
+	if truncated && len(dst)-start+len(truncatedMark) <= limit {
+		return append(dst, truncatedMark...)
+	}
 	dst = append(dst, '}')
-	if len(dst)-start > limit {
-		dst = cutJSON(dst, start, limit)
+	if truncated || len(dst)-start > limit {
+		dst = cutMembers(dst, start, limit)
 	}
 	return dst
 }
 
-// appendKey appends a unique key for a field.
+// appendKey appends a unique key for a field. A repeated key starts from the next
+// suffix of its base, so that each key is compared with the earlier ones about once,
+// and a record of n fields costs at most about n² comparisons.
 func (enc *encoder) appendKey(dst []byte, key string, room int) []byte {
 	ks := len(dst)
-	reserved := isReserved(key)
-	for n := 1; ; n++ {
-		dst = append(dst[:ks], '"')
-		if reserved {
-			dst = append(dst, '_')
-		}
-		dst, _ = appendEscaped(dst, key, room)
+	dst = append(dst, '"')
+	if isReserved(key) {
+		dst = append(dst, '_')
+	}
+	dst, _ = appendEscaped(dst, key, room)
+	base := len(dst)
+	first := enc.sameBase(dst, ks, base)
+	n := 1
+	if first >= 0 {
+		n = enc.keys[first].next
+	}
+	for {
+		dst = dst[:base]
 		if n > 1 {
 			dst = append(dst, '_')
 			dst = strconv.AppendInt(dst, int64(n), 10)
@@ -154,16 +195,34 @@ func (enc *encoder) appendKey(dst []byte, key string, room int) []byte {
 		if !enc.repeated(dst, ks) {
 			break
 		}
+		n++
 	}
-	enc.keys = append(enc.keys, keySpan{ks, len(dst)})
+	if first >= 0 {
+		enc.keys[first].next = n + 1
+	}
+	enc.keys = append(enc.keys, keySpan{start: ks, end: len(dst), base: base, next: n + 1})
 	return dst
 }
 
+// sameBase returns the first key written with the base dst[ks:base], or -1.
+func (enc *encoder) sameBase(dst []byte, ks, base int) int {
+	b := dst[ks:base]
+	for i, k := range enc.keys {
+		enc.compares++
+		if bytes.Equal(dst[k.start:k.base], b) {
+			return i
+		}
+	}
+	return -1
+}
+
 // repeated reports whether the key in dst[ks:] was already written. Encoding is
-// deterministic, so equal encoded keys are equal keys.
+// deterministic and gives one form to each decoded string (invalid UTF-8 and U+FFFD
+// are both written as \ufffd), so equal written keys are equal keys once decoded.
 func (enc *encoder) repeated(dst []byte, ks int) bool {
 	key := dst[ks:]
 	for _, k := range enc.keys {
+		enc.compares++
 		if bytes.Equal(dst[k.start:k.end], key) {
 			return true
 		}
@@ -213,47 +272,103 @@ func isReserved(key string) bool {
 	return false
 }
 
-// isSecretKey reports whether key names a secret: after normalization, it ends with
-// one of secretSuffixes or contains one of secretParts.
+// isSecretKey reports whether key names a secret. The key is split into words (see
+// secretWords); it names a secret when one of its words is a secret word, ends with one
+// of secretEndings or contains one of secretParts, unless its first word is one of
+// flagWords or its last word one of aboutWords. "session" followed by "id" is a secret
+// word.
 func isSecretKey(key string) bool {
 	var buf [maxSecretKey]byte
-	n := 0
+	var ends [maxSecretKey]uint8 // end of each word in buf
+	n, words := 0, 0
+	inWord := false
 	for i := 0; i < len(key); i++ {
 		c := key[i]
-		switch {
-		case c == '-' || c == '_' || c == '.' || c == ' ':
+		upper := 'A' <= c && c <= 'Z'
+		if !upper && !isLowerOrDigit(c) && c < utf8.RuneSelf {
+			if inWord {
+				ends[words] = uint8(n)
+				words++
+				inWord = false
+			}
 			continue
-		case 'A' <= c && c <= 'Z':
-			c += 'a' - 'A'
+		}
+		if upper && inWord {
+			// A word ends before an upper case letter that follows a lower case letter
+			// or a digit (privateKey), or that starts a word after an acronym (APIKey).
+			prev := key[i-1]
+			nextLower := i+1 < len(key) && 'a' <= key[i+1] && key[i+1] <= 'z'
+			if isLowerOrDigit(prev) || ('A' <= prev && prev <= 'Z' && nextLower) {
+				ends[words] = uint8(n)
+				words++
+			}
 		}
 		if n == len(buf) {
 			return true
 		}
+		if upper {
+			c += 'a' - 'A'
+		}
 		buf[n] = c
 		n++
+		inWord = true
 	}
-	norm := buf[:n]
-	for _, s := range secretSuffixes {
-		if len(norm) >= len(s) && string(norm[len(norm)-len(s):]) == s {
+	if inWord {
+		ends[words] = uint8(n)
+		words++
+	}
+	word := func(i int) string {
+		start := 0
+		if i > 0 {
+			start = int(ends[i-1])
+		}
+		return string(buf[start:ends[i]])
+	}
+	secret := false
+	for i := range words {
+		if isSecretWord(word(i)) {
+			secret = true
+			break
+		}
+	}
+	if !secret {
+		return false
+	}
+	last := word(words - 1)
+	if words >= 2 && (last == "id" || last == "ids") && word(words-2) == "session" {
+		return true
+	}
+	return !contains(flagWords, word(0)) && !contains(aboutWords, last)
+}
+
+func isLowerOrDigit(c byte) bool { return 'a' <= c && c <= 'z' || '0' <= c && c <= '9' }
+
+// isSecretWord reports whether a word, in lower case, names a secret.
+func isSecretWord(w string) bool {
+	if contains(secretWords, w) {
+		return true
+	}
+	for _, s := range secretEndings {
+		if strings.HasSuffix(w, s) {
 			return true
 		}
 	}
-	for _, s := range secretPartBytes {
-		if bytes.Contains(norm, s) {
+	for _, s := range secretParts {
+		if strings.Contains(w, s) {
 			return true
 		}
 	}
 	return false
 }
 
-// secretPartBytes is secretParts as byte slices, so that comparing does not convert.
-var secretPartBytes = func() [][]byte {
-	b := make([][]byte, len(secretParts))
-	for i, s := range secretParts {
-		b[i] = []byte(s)
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
 	}
-	return b
-}()
+	return false
+}
 
 const hexDigits = "0123456789abcdef"
 
@@ -264,15 +379,17 @@ const (
 	paragraphSeparator = 0x2029
 )
 
-// escapedReplacement is the JSON escape of U+FFFD, written for invalid UTF-8.
+// escapedReplacement is the JSON escape of U+FFFD, written for invalid UTF-8 and for
+// U+FFFD itself, so that two keys that decode to the same text are written the same.
 const escapedReplacement = `\` + `ufffd`
 
 // maxEscape is the largest expansion of one input byte: \u00XX for a control character
 // or an invalid byte.
 const maxEscape = 6
 
-// appendJSONString appends s as a JSON string. Invalid UTF-8 becomes U+FFFD, and U+2028
-// and U+2029 are escaped, so the output is valid JSON and valid UTF-8.
+// appendJSONString appends s as a JSON string. Invalid UTF-8 becomes U+FFFD, and U+FFFD,
+// U+2028 and U+2029 are escaped, so the output is valid JSON and valid UTF-8, and two
+// strings that decode to the same text are written the same.
 func appendJSONString(dst []byte, s string) []byte {
 	dst = append(dst, '"')
 	dst = appendEscapedAll(dst, s)
@@ -303,10 +420,10 @@ func appendEscaped(dst []byte, s string, limit int) ([]byte, bool) {
 		case c >= utf8.RuneSelf:
 			r, n := utf8.DecodeRuneInString(s[i:])
 			size = n
-			switch {
-			case r == utf8.RuneError && n == 1:
+			switch r {
+			case utf8.RuneError:
 				unit = append(esc[:0], escapedReplacement...)
-			case r == lineSeparator || r == paragraphSeparator:
+			case lineSeparator, paragraphSeparator:
 				unit = append(esc[:0], '\\', 'u', '2', '0', '2', hexDigits[r&0xf])
 			}
 		case c < 0x20 || c == '"' || c == '\\':
@@ -361,7 +478,7 @@ func appendEscapedAll(dst []byte, s string) []byte {
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
+		if r == utf8.RuneError {
 			dst = append(dst, s[start:i]...)
 			dst = append(dst, escapedReplacement...)
 			i += size
@@ -389,6 +506,12 @@ func cutJSON(b []byte, start, limit int) []byte {
 	if len(b)-start <= limit {
 		return b
 	}
+	return cutMembers(b, start, limit)
+}
+
+// cutMembers is cutJSON for an object that must be marked: it keeps the members that
+// fit in limit with the mark, even when the whole object fits without it.
+func cutMembers(b []byte, start, limit int) []byte {
 	// Positions are relative to b; end is the last position the kept part may reach
 	// before the mark.
 	end := start + limit - len(truncatedMark)

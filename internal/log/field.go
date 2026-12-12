@@ -26,15 +26,17 @@ const (
 // this package, such as String or Int. A Field holds no pointer besides its strings, so
 // building one does not allocate.
 //
-// Values of keys that name a secret are written as "[redacted]". Keys are compared in
-// any case and without "-", "_", "." and spaces; a key names a secret when it ends in
-// password, passwd, passphrase, pwd, secret(s), token(s), authorization, bearer,
-// cookie(s), session, session_id, csrf, key or credential(s), or contains password,
-// passwd, passphrase, private_key, secret_key or credential. This is a safety net:
-// callers must not log secrets at all (specs/004).
+// Values of keys that name a secret are written as "[redacted]". Keys are compared word
+// by word, in any case: words are separated by any character other than a letter or a
+// digit, and by a change of case. A key names a secret when one of its words is a
+// secret word, such as password, secret, token, key, auth, cookie or session, unless it
+// is a flag (has_password) or a fact about the secret (key_id, token_id, key_name,
+// session_count); session_id is a secret. The lists are in encode.go. This is a safety
+// net: callers must not log secrets at all (specs/004).
 //
 // Keys are unique in a record: a key used by the logger itself (time, level, type, msg,
 // server, truncated) gets a "_" prefix, and a repeated key gets a "_2", "_3"... suffix.
+// A record has at most MaxFields fields.
 type Field struct {
 	Key  string
 	kind fieldKind

@@ -14,7 +14,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -62,17 +65,43 @@ func checkUnique(t *testing.T, line []byte) {
 	}
 }
 
+// heapHeader is the header the Go heap adds to a block of more than 512 bytes that
+// holds pointers, such as a slice of Fields.
+const heapHeader = 8
+
 func TestOverheadConstants(t *testing.T) {
 	for name, c := range map[string]struct {
 		typ   reflect.Type
+		extra uintptr
 		value uintptr
 	}{
-		"eventOverhead":  {reflect.TypeFor[event](), eventOverhead},
-		"recordOverhead": {reflect.TypeFor[record](), recordOverhead},
-		"fieldSize":      {reflect.TypeFor[Field](), fieldSize},
+		// An event also holds the part of the size class of its fields that is not a
+		// whole Field, and the heap header of that block.
+		"eventOverhead":  {reflect.TypeFor[event](), fieldSize + heapHeader, eventOverhead},
+		"recordOverhead": {reflect.TypeFor[record](), 0, recordOverhead},
+		"fieldSize":      {reflect.TypeFor[Field](), 0, fieldSize},
 	} {
-		if c.typ.Size() > c.value {
-			t.Errorf("%s = %d, smaller than %s (%d bytes)", name, c.value, c.typ, c.typ.Size())
+		if c.typ.Size()+c.extra > c.value {
+			t.Errorf("%s = %d, smaller than %s (%d bytes) + %d", name, c.value, c.typ, c.typ.Size(), c.extra)
+		}
+	}
+}
+
+// TestFreshSlicesFit checks that a slice allocated for a record is reused by the next
+// record of the same size, so that records of a steady size do not allocate, and that
+// the memory charged stays close to the size of the record.
+func TestFreshSlicesFit(t *testing.T) {
+	for n := 0; n <= MaxFields; n++ {
+		f := fitFields(nil, make([]Field, n))
+		if !fitsCap(cap(f), n, 1) {
+			t.Errorf("%d fields: capacity %d does not fit", n, cap(f))
+		}
+	}
+	for n := 1; n <= 2*MaxRecordSize; n += 1 + n/64 {
+		var r record
+		r.setLine(make([]byte, n))
+		if !fitsCap(cap(r.buf), n, 64) || recordSize(&r) > int64(recordOverhead+n+n/4+64) {
+			t.Errorf("line of %d bytes: capacity %d does not fit", n, cap(r.buf))
 		}
 	}
 }
@@ -254,8 +283,10 @@ func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	// (measured under 1 MiB; see the test log).
 	const (
 		queues = GeneralQueueMemory + SecurityQueueMemory + OutputQueueMemory + OutputSecurityMemory
-		fixed  = 8*(DefaultGeneralCapacity+DefaultSecurityCapacity+DefaultOutputCapacity+DefaultSecurityCapacity) +
-			writeBufferSize + MaxRecordSize + 2*MaxRecordSize
+		// The channel arrays, the buffer of the standard output, and the line and key
+		// scratch of the two encoders.
+		fixed = 8*(DefaultGeneralCapacity+DefaultSecurityCapacity+DefaultOutputCapacity+DefaultSecurityCapacity) +
+			writeBufferSize + MaxRecordSize + 2*(2*MaxRecordSize+MaxRecordSize)
 		margin = 4 << 20
 		limit  = queues + fixed + margin
 	)
@@ -343,9 +374,10 @@ func loginFields(i int) []Field {
 // padding the last string field.
 func padTo(t *testing.T, msg string, fields []Field, size int) []Field {
 	t.Helper()
-	pad := size - int(eventSize(msg, fields))
+	charged := int(eventSize(msg, fitFields(nil, fields)))
+	pad := size - charged
 	if pad < 0 {
-		t.Fatalf("record counts %d bytes, more than %d", eventSize(msg, fields), size)
+		t.Fatalf("record counts %d bytes, more than %d", charged, size)
 	}
 	f := append([]Field(nil), fields...)
 	last := len(f) - 1
@@ -374,10 +406,10 @@ func encodedSize(typ Type, msg string, fields []Field) int {
 
 // outputPad returns the size, in an entry queue, of the largest padded record that
 // counts at most 1 KiB in an output queue. An output queue counts the capacity of the
-// encoded buffer, which grows by steps, and a fixed overhead.
+// encoded buffer, the size class of the line, and a fixed overhead.
 func outputPad(t *testing.T, typ Type, msg string, typical []Field) int {
 	t.Helper()
-	base := int(eventSize(msg, typical))
+	base := int(eventSize(msg, fitFields(nil, typical)))
 	for line := 1024 - recordOverhead; line > 0; line-- {
 		size := base + line - encodedSize(typ, msg, typical)
 		r := newRecord(typ, LevelInfo, time.Unix(0, 0), msg, padTo(t, msg, typical, size)...)
@@ -393,7 +425,8 @@ func outputPad(t *testing.T, typ Type, msg string, typical []Field) int {
 // with as many records as its capacity: typical ones, and ones that count exactly
 // 1 KiB. None is dropped for memory; only the record past the capacity is (D-0053).
 func TestEntryQueuesHoldTheirCapacity(t *testing.T) {
-	t.Logf("a typical query record counts %d bytes, a typical login %d", eventSize("query", queryFields(0)), eventSize("login failed", loginFields(0)))
+	t.Logf("a typical query record counts %d bytes, a typical login %d",
+		eventSize("query", fitFields(nil, queryFields(0))), eventSize("login failed", fitFields(nil, loginFields(0))))
 	for _, q := range []struct {
 		name     string
 		typ      Type
@@ -737,15 +770,25 @@ func TestFileLimitsWhenRotationFails(t *testing.T) {
 	}
 }
 
-// TestFileAgeLimitWhenRotationFails checks that a file whose rotation fails stops
-// taking records when its oldest record reaches MaxAge.
+// TestFileAgeLimitWhenRotationFails checks that the retention holds when a file cannot
+// be rotated: once its oldest record reaches MaxAge, the active file is truncated, on
+// the next record or by the periodic maintenance, and keeps taking records (D-0053).
 func TestFileAgeLimitWhenRotationFails(t *testing.T) {
 	dir := t.TempDir()
 	clock := newFakeClock()
 	s, errs := newTestFileSink(t, dir, 0, 7*time.Hour, clock)
 	broken := errors.New("read-only file system")
 	s.rename = func(string, string) error { return broken }
-	writeAt(t, s, clock, TypeQuery, "q")
+	path := filepath.Join(dir, "query.log")
+	read := func() string {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	writeAt(t, s, clock, TypeQuery, "oldest")
 	clock.Advance(2 * time.Hour)
 	// Past its segment but within MaxAge: the file still takes records.
 	writeAt(t, s, clock, TypeQuery, "rotation failed, still young")
@@ -757,10 +800,75 @@ func TestFileAgeLimitWhenRotationFails(t *testing.T) {
 	if len(*errs) != 1 {
 		t.Errorf("errors = %v", *errs)
 	}
+	// The oldest record reaches MaxAge: the next record finds the file truncated.
 	clock.Advance(5 * time.Hour)
+	if err := s.write(newRecord(TypeQuery, LevelInfo, clock.Now(), "after max_age")); err != nil {
+		t.Fatalf("write = %v", err)
+	}
+	if err := s.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); strings.Contains(got, "oldest") || strings.Contains(got, "still young") || !strings.Contains(got, "after max_age") {
+		t.Errorf("query.log = %q", got)
+	}
+	if _, total := dirFiles(t, dir); total != s.total || q.start != clock.Now() {
+		t.Errorf("on disk %d, tracked %d, start %v", total, s.total, q.start)
+	}
+	// Without new records, the maintenance truncates it too.
+	clock.Advance(7 * time.Hour)
+	s.maintain()
+	if got := read(); got != "" || s.total != 0 {
+		t.Errorf("query.log = %q, tracked %d", got, s.total)
+	}
+	if c := s.c; c.failed.Load() != 0 {
+		t.Errorf("%d records failed", c.failed.Load())
+	}
+	// When the file cannot be truncated either, it takes no record.
+	writeAt(t, s, clock, TypeQuery, "kept")
+	clock.Advance(7 * time.Hour)
+	s.truncate = func(string, int64) error { return broken }
+	s.files[fileSlot(TypeQuery)].retryAt = time.Time{}
 	err := s.write(newRecord(TypeQuery, LevelInfo, clock.Now(), "too old"))
 	if err == nil || !strings.Contains(err.Error(), "max_age") || !errors.Is(err, broken) {
 		t.Errorf("write = %v", err)
+	}
+}
+
+// TestQueryFloodKeepsServiceFiles fills the log files with service records, then floods
+// them with query and debug records: no service file is deleted for them, and the
+// records that do not fit count as failed (D-0053).
+func TestQueryFloodKeepsServiceFiles(t *testing.T) {
+	dir := t.TempDir()
+	clock := newFakeClock()
+	const maxSize = 20000
+	s, _ := newTestFileSink(t, dir, maxSize, 0, clock)
+	writeAt(t, s, clock, TypeSecurity, "login failed")
+	for s.total < maxSize-1000 {
+		clock.Advance(time.Second)
+		writeAt(t, s, clock, TypeService, strings.Repeat("s", 200))
+	}
+	service, _ := dirFiles(t, dir)
+	for i := range 2000 {
+		typ := TypeQuery
+		if i%10 == 0 {
+			typ = TypeDebug
+		}
+		clock.Advance(time.Second)
+		_ = s.write(newRecord(typ, LevelInfo, clock.Now(), strings.Repeat("q", 100)))
+		_ = s.flush()
+		if _, total := dirFiles(t, dir); total > maxSize {
+			t.Fatalf("total %d", total)
+		}
+	}
+	names, _ := dirFiles(t, dir)
+	all := "," + strings.Join(names, ",") + ","
+	for _, name := range service {
+		if !strings.Contains(all, ","+name+",") {
+			t.Errorf("service file %s deleted by query records: %v", name, names)
+		}
+	}
+	if s.c.failed.Load() == 0 || s.c.written.Load() == 0 {
+		t.Errorf("written %d, failed %d", s.c.written.Load(), s.c.failed.Load())
 	}
 }
 
@@ -838,5 +946,252 @@ func TestFileSizeLimitDeletesQueriesFirst(t *testing.T) {
 	}
 	if names, _ := dirFiles(t, dir); strings.Contains(strings.Join(names, ","), oldest) {
 		t.Errorf("oldest service file kept: %v", names)
+	}
+}
+
+// gateWriter discards what it writes. While its gate is shut, every write waits for
+// the gate to open; it stands for a destination that gets stuck and comes back.
+type gateWriter struct {
+	mu      sync.Mutex
+	gate    chan struct{}
+	waiting atomic.Int32
+}
+
+func newGateWriter() *gateWriter { return &gateWriter{gate: make(chan struct{})} }
+
+func (w *gateWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	g := w.gate
+	w.mu.Unlock()
+	w.waiting.Add(1)
+	<-g
+	w.waiting.Add(-1)
+	return len(p), nil
+}
+
+func (w *gateWriter) open() {
+	w.mu.Lock()
+	close(w.gate)
+	w.mu.Unlock()
+}
+
+func (w *gateWriter) shut() {
+	w.mu.Lock()
+	w.gate = make(chan struct{})
+	w.mu.Unlock()
+}
+
+// heapInUse returns the live heap, after two collections, so that the pools of the
+// logger, which keep their objects for one collection, are empty.
+func heapInUse() uint64 {
+	var m runtime.MemStats
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// TestOutputQueueChargeAfterBurst fills each part of the output queue of a stuck
+// destination with typical records just after a burst of large records, whose buffers
+// went back to the pool. The typical records count about their size, so the part takes
+// its whole capacity and drops none (specs/014: a flood of queries loses no security
+// record); and the memory the logger holds is at most what the queue counts, so the
+// memory limit still bounds it.
+func TestOutputQueueChargeAfterBurst(t *testing.T) {
+	for _, q := range []struct {
+		name     string
+		typ      Type
+		msg      string
+		fields   func(i int) []Field
+		capacity int
+	}{
+		{"general", TypeQuery, "query", queryFields, DefaultOutputCapacity},
+		{"security", TypeSecurity, "login failed", loginFields, DefaultSecurityCapacity},
+	} {
+		t.Run(q.name, func(t *testing.T) {
+			w := newGateWriter()
+			l, err := New(Options{
+				Server: "ns1", Service: []Destination{DestStdout}, Query: []Destination{DestStdout},
+				Debug: []Destination{DestStdout}, Stdout: w,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := l.outputs[0]
+			p := &o.gen
+			if q.typ == TypeSecurity {
+				p = &o.sec
+			}
+			base := heapInUse()
+			dispatched := func(n uint64) {
+				t.Helper()
+				waitState(t, func() bool {
+					return o.received.Load()+l.general.dropped.Load()+l.security.dropped.Load() == n
+				})
+			}
+			// A burst of large records, held by the stuck destination, then written:
+			// their buffers, of 8 KiB, go back to the pool.
+			const burst = OutputQueueMemory/(8<<10) + 64
+			large := strings.Repeat("d", 7<<10)
+			sent := uint64(0)
+			for range burst {
+				l.Log(TypeDebug, LevelDebug, "dns message", String("decoded", large))
+				sent++
+			}
+			dispatched(sent)
+			waitState(t, func() bool { return w.waiting.Load() == 1 })
+			w.open()
+			waitState(t, func() bool {
+				d := l.Stats().Destinations[0]
+				return d.Written+d.Dropped+d.Failed == o.received.Load() && d.Len == 0
+			})
+			w.shut()
+			// The destination gets stuck again on the first record; the next ones wait in
+			// the queue, sent in batches that the entry queue takes whole.
+			l.Log(q.typ, LevelInfo, q.msg, q.fields(0)...)
+			sent++
+			waitState(t, func() bool { return w.waiting.Load() == 1 })
+			before := l.Stats().Destinations[0].Dropped
+			for i := range q.capacity {
+				l.Log(q.typ, LevelInfo, q.msg, q.fields(i)...)
+				sent++
+				if i%1024 == 1023 {
+					dispatched(sent)
+				}
+			}
+			dispatched(sent)
+			d := l.Stats().Destinations[0]
+			if d.Dropped != before || len(p.ch) != q.capacity {
+				t.Errorf("%d records queued, %d dropped, want %d and none", len(p.ch), d.Dropped-before, q.capacity)
+			}
+			held := heapInUse()
+			charged := p.bytes.Load()
+			grown := int64(held) - int64(base) //nolint:gosec // heap sizes fit in int64
+			t.Logf("%d records queued, %d bytes each counted; heap grew %d bytes, %d counted",
+				len(p.ch), charged/int64(max(len(p.ch), 1)), grown, charged)
+			// The margin covers the buffer of the standard output, the scratch of the
+			// encoders and what the runtime and the test allocate meanwhile.
+			const margin = 1 << 20
+			if grown > charged+margin {
+				t.Errorf("the queue holds %d bytes but counts %d", grown, charged)
+			}
+			w.open()
+			shutdown(t, l, stateTimeout)
+			checkBalance(t, l.Stats(), sent-l.Stats().General.Dropped-l.Stats().Security.Dropped)
+		})
+	}
+}
+
+// TestEntryQueueChargeAfterBurst fills the general entry queue, with its dispatcher
+// held, with records of a few fields just after a burst of records with many fields,
+// whose slices went back to the pool: the memory held is at most what the queue counts.
+func TestEntryQueueChargeAfterBurst(t *testing.T) {
+	const capacity = 4096
+	for _, n := range []int{1, 10, 24} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			hold := make(chan struct{})
+			l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard, GeneralCapacity: capacity, holdGeneral: hold})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer shutdown(t, l, stateTimeout)
+			defer close(hold)
+			fields := make([]Field, n)
+			for i := range fields {
+				fields[i] = String("name", "www.example.com.")
+			}
+			base := heapInUse()
+			// What a burst of records with many fields leaves in the pool.
+			for range capacity {
+				e := new(event)
+				e.fields = make([]Field, 0, maxPooledFields)
+				l.events.Put(e)
+			}
+			for range capacity {
+				l.Log(TypeQuery, LevelInfo, "query", fields...)
+			}
+			if s := l.Stats().General; s.Dropped != 0 || s.Len != capacity {
+				t.Fatalf("%+v, want %d records and none dropped", s, capacity)
+			}
+			held := heapInUse()
+			charged := l.general.bytes.Load()
+			grown := int64(held) - int64(base) //nolint:gosec // heap sizes fit in int64
+			t.Logf("heap grew %d bytes, %d counted (%d each)", grown, charged, charged/capacity)
+			const margin = 1 << 20
+			if grown > charged+margin {
+				t.Errorf("the queue holds %d bytes but counts %d", grown, charged)
+			}
+		})
+	}
+}
+
+// TestFieldLimit checks that a record keeps at most MaxFields fields, marked as cut,
+// and that unique keys cost at most about the square of the number of fields, even when
+// every key is the same or the suffixes are taken.
+func TestFieldLimit(t *testing.T) {
+	same := make([]Field, 2000)
+	for i := range same {
+		same[i] = String("k", "v")
+	}
+	distinct := make([]Field, 2000)
+	for i := range distinct {
+		distinct[i] = Int(fmt.Sprintf("f%d", i), i)
+	}
+	taken := make([]Field, 0, MaxFields)
+	for i := range MaxFields / 2 {
+		taken = append(taken, String(fmt.Sprintf("k_%d", i+2), "literal"))
+	}
+	for len(taken) < MaxFields {
+		taken = append(taken, String("k", "repeated"))
+	}
+	for name, c := range map[string]struct {
+		fields []Field
+		cut    bool
+	}{
+		"same key": {same, true}, "distinct keys": {distinct, true}, "suffixes taken": {taken, false},
+		"exactly the limit": {same[:MaxFields], false},
+	} {
+		var enc encoder
+		buf := enc.encode(nil, newEvent(TypeDebug, LevelDebug, time.Unix(0, 0), "m", c.fields...), "ns1", MaxRecordSize)
+		checkUnique(t, buf)
+		keys := objectKeys(t, buf)
+		fields := len(keys) - len(reservedKeys) + 1 // time, level, type, msg, server
+		if c.cut {
+			fields--
+			if keys[len(keys)-1] != "truncated" {
+				t.Errorf("%s: not marked: %s", name, buf[len(buf)-60:])
+			}
+		} else if decode(t, string(buf))["truncated"] != nil {
+			t.Errorf("%s: marked as cut", name)
+		}
+		if want := min(len(c.fields), MaxFields); fields != want {
+			t.Errorf("%s: %d fields, want %d", name, fields, want)
+		}
+		if enc.compares > 2*MaxFields*MaxFields {
+			t.Errorf("%s: %d key comparisons, more than %d", name, enc.compares, 2*MaxFields*MaxFields)
+		}
+		t.Logf("%s: %d key comparisons", name, enc.compares)
+	}
+}
+
+// TestFieldLimitThroughLog checks that Log keeps only MaxFields fields in the entry
+// queue, counts only those, and that the record written is marked as cut.
+func TestFieldLimitThroughLog(t *testing.T) {
+	out := newCollector()
+	hold := make(chan struct{})
+	l := mustNew(t, Options{Service: []Destination{DestStdout}, Stdout: out, holdGeneral: hold})
+	fields := make([]Field, 1000)
+	for i := range fields {
+		fields[i] = Int(fmt.Sprintf("f%d", i), i)
+	}
+	l.Info("many", fields...)
+	if got, want := l.general.bytes.Load(), eventSize("many", fitFields(nil, fields[:MaxFields])); got != want {
+		t.Errorf("entry queue counts %d bytes, want %d", got, want)
+	}
+	close(hold)
+	line := out.wait(t, 1)[0]
+	m := decode(t, line)
+	if m["truncated"] != true || m["f63"] == nil || m["f64"] != nil {
+		t.Errorf("record %.200s", line)
 	}
 }

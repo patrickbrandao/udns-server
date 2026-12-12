@@ -125,7 +125,8 @@ func TestAppendJSONString(t *testing.T) {
 		"ação ✓ 日本":        `"ação ✓ 日本"`,
 		"bad\xffutf8\xc3":  `"bad` + escapedReplacement + `utf8` + escapedReplacement + `"`,
 		"sep" + string(rune(lineSeparator)) + string(rune(paragraphSeparator)): `"sep` + bs + `u2028` + bs + `u2029"`,
-		"<html>&": `"<html>&"`,
+		"<html>&":   `"<html>&"`,
+		"rep\ufffd": `"rep` + escapedReplacement + `"`,
 	}
 	for in, want := range tests {
 		if got := string(appendJSONString(nil, in)); got != want {
@@ -164,21 +165,64 @@ func replaceInvalid(s string) string {
 	return b.String()
 }
 
+// TestIsSecretKey checks the redaction by key name. Keys are compared word by word, so
+// that dnskey or monkey are not taken for a key, and facts about a secret, such as its
+// ID or tag, are not redacted.
 func TestIsSecretKey(t *testing.T) {
-	for key, want := range map[string]bool{
-		"password": true, "PASSWORD": true, "new_passwd": true, "secret": true, "x_secret": true,
-		"bearer_token": true, "cookie": true, "pw": false, "user": false, "token_id": false, "": false,
-		"secretary": false, "keys": false, "key_id": false, "zone": false, "name": false,
-		"password_hash": true, "passphrase": true, "pwd": true, "secret_key": true, "tokens": true,
-		"cookies": true, "session": true, "session_id": true, "privatekey": true, "private-key": true,
-		"PrivateKey": true, "apikey": true, "x-api-key": true, "key": true, "tsig_key": true,
-		"master_key": true, "dnssec_key": true, "credentials": true, "Set-Cookie": true,
-		"PASSWORD_CHANGED_AT": true, "private.key": true, "api key": true, "client_secret": true,
-		strings.Repeat("a", maxSecretKey): false, strings.Repeat("a", maxSecretKey+1): true,
-		strings.Repeat("_", 300) + "user": false,
-	} {
-		if got := isSecretKey(key); got != want {
-			t.Errorf("isSecretKey(%q) = %v, want %v", key, got, want)
+	secret := []string{
+		// Redacted since the first version.
+		"password", "PASSWORD", "new_passwd", "secret", "x_secret", "bearer_token", "cookie",
+		"password_hash", "passphrase", "pwd", "secret_key", "tokens", "cookies", "session",
+		"session_id", "sessionId", "SessionID", "privatekey", "private-key", "PrivateKey", "apikey",
+		"x-api-key", "key", "tsig_key", "master_key", "dnssec_key", "credentials", "Set-Cookie",
+		"PASSWORD_CHANGED_AT", "private.key", "api key", "client_secret", "access_token", "Authorization",
+		"group_secret", "tsig_private_key", "api_key", "set_cookie", "token", "Admin_Password",
+		"userpassword", "clientsecret", "accesstoken", "csrf", "csrf_token", "APIKey", "user:password",
+		// Added by the review of task 015.
+		"secret_value", "secret_b64", "secret_hash", "token_value", "token_hash", "token_plain",
+		"key_data", "key_material", "key_hex", "cookie_value", "auth", "basic_auth", "auth_header",
+		"jwt", "otp", "totp", "pin", "hmac", "private", "seed", "pass", "sid", "xsrf",
+		// Longer than any real key.
+		strings.Repeat("a", maxSecretKey+1),
+	}
+	public := []string{
+		"", "user", "pw", "zone", "name", "secretary", "token_id", "key_id", "key_tag", "zone_key_tag",
+		"session_count", "key_name", "tsig_key_name", "dnskey", "cdnskey", "monkey", "hockey",
+		"has_password", "password_changed", "password_age_days", "credential_id", "signature", "sig",
+		"mac", "possession", "spin", "bypass", "compass", "ping", "busid", "seeds_count",
+		strings.Repeat("a", maxSecretKey), strings.Repeat("_", 300) + "user",
+	}
+	for _, key := range secret {
+		if !isSecretKey(key) {
+			t.Errorf("isSecretKey(%q) = false, want true", key)
 		}
+	}
+	// keys and api_keys are to be redacted too, but cmd/udns-server writes the
+	// configuration keys that need a restart in a field named keys: the word joins
+	// secretWords once that field is renamed (reported to the coordinator by task 024).
+	t.Run("keys", func(t *testing.T) {
+		t.Skip("waits for cmd/udns-server to rename its field keys")
+		for _, key := range []string{"keys", "api_keys"} {
+			if !isSecretKey(key) {
+				t.Errorf("isSecretKey(%q) = false, want true", key)
+			}
+		}
+	})
+	for _, key := range public {
+		if isSecretKey(key) {
+			t.Errorf("isSecretKey(%q) = true, want false", key)
+		}
+	}
+}
+
+// TestReplacementKeysUnique checks that keys that decode to the same text, such as an
+// invalid byte and U+FFFD, are told apart by their written form.
+func TestReplacementKeysUnique(t *testing.T) {
+	r := newRecord(TypeService, LevelInfo, time.Unix(0, 0), "m",
+		String("\xff", "a"), String("\ufffd", "b"), String("\xfe", "c"),
+		String("x\xffy", "d"), String("x\ufffdy", "e"), String("x\xc3y", "f"))
+	checkUnique(t, r.buf)
+	if n := len(objectKeys(t, r.buf)); n != 11 {
+		t.Errorf("%d keys in %s", n, r.buf)
 	}
 }

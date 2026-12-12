@@ -126,6 +126,46 @@ func TestPartialWriteCountsCompleteLines(t *testing.T) {
 	}
 }
 
+// TestCloseEndsBrokenLine checks that a line cut by a failed write of the standard
+// output is ended on close too, when no record follows, and through Shutdown.
+func TestCloseEndsBrokenLine(t *testing.T) {
+	r := newRecord(TypeService, LevelInfo, time.Unix(0, 0), "one")
+	w := &failingWriter{limit: 5}
+	s := newWriterSink(w)
+	c := &counter{}
+	s.setCounter(c)
+	_ = s.write(r)
+	if err := s.flush(); err == nil || !s.broken {
+		t.Fatalf("flush = %v, broken %v", err, s.broken)
+	}
+	w.limit = 1 << 20
+	if err := s.close(); err != nil || w.String() != string(r.buf[:5])+"\n" || s.broken {
+		t.Errorf("close = %v, output %q", err, w.String())
+	}
+	// The newline itself may fail: close reports it.
+	s.broken = true
+	w.limit = 0
+	if err := s.close(); err == nil {
+		t.Error("close succeeded")
+	}
+
+	// Through the logger: the last record is cut, and the output still ends a line.
+	w = &failingWriter{limit: 10}
+	l, err := New(Options{Service: []Destination{DestStdout}, Stdout: w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Info("cut")
+	waitState(t, func() bool { return l.Stats().Destinations[0].Failed == 1 })
+	w.mu.Lock()
+	w.limit = 1 << 20
+	w.mu.Unlock()
+	shutdown(t, l, waitTimeout)
+	if out := w.String(); len(out) != 11 || !strings.HasSuffix(out, "\n") {
+		t.Errorf("output %q", out)
+	}
+}
+
 // TestFileOnFullDevice writes to a file that is /dev/full: every record fails.
 func TestFileOnFullDevice(t *testing.T) {
 	if _, err := os.Stat("/dev/full"); err != nil {

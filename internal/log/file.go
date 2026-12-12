@@ -54,12 +54,13 @@ func fileSlot(t Type) int {
 
 // activeFile is the file being written for one log type.
 type activeFile struct {
-	base    string
-	f       *os.File
-	buf     []byte // records not yet written to f
-	pending int    // records in buf
-	size    int64  // bytes in the file and in buf
-	start   time.Time
+	base     string
+	f        *os.File
+	buf      []byte // records not yet written to f
+	pending  int    // records in buf
+	size     int64  // bytes in the file and in buf
+	start    time.Time
+	bufStart time.Time // time of the oldest record in buf
 
 	rotateErr error     // error of the last rotation, or nil
 	retryAt   time.Time // when a failed rotation is tried again
@@ -76,11 +77,15 @@ type rotatedFile struct {
 // in total and MaxAge of age. The active file of a type is renamed to
 // <type>-<time of its oldest record>.log when it reaches its segment size or age.
 // Rotated files are deleted when their oldest record is MaxAge old, and when a new
-// record would pass MaxSize: first the oldest query and debug files, then the oldest
-// service files, so that a flood of queries does not delete the security records.
+// record would pass MaxSize: first the oldest query and debug files, then, for a
+// service or security record only, the oldest service files. Query and debug records
+// never cause the deletion of a service file: when they do not fit, they are not
+// written and count as failed (D-0053).
 //
 // The limits hold even when rotation or deletion fails, such as in a read-only
-// folder: a record that would pass them is not written and counts as failed.
+// folder: a record that would pass MaxSize is not written and counts as failed, and an
+// active file whose oldest record reaches MaxAge is truncated, since it cannot be
+// rotated and deleted (D-0053).
 type fileSink struct {
 	dir     string
 	maxSize int64
@@ -89,9 +94,11 @@ type fileSink struct {
 	segAge  time.Duration
 	now     func() time.Time
 	c       *counter
-	// rename and remove are os.Rename and os.Remove; tests make them fail.
-	rename func(oldpath, newpath string) error
-	remove func(name string) error
+	// rename, remove and truncate are os.Rename, os.Remove and os.Truncate; tests make
+	// them fail.
+	rename   func(oldpath, newpath string) error
+	remove   func(name string) error
+	truncate func(name string, size int64) error
 
 	files   [len(fileBases)]activeFile
 	rotated []rotatedFile // sorted by start
@@ -112,15 +119,16 @@ func newFileSink(opts FileOptions, now func() time.Time) (*fileSink, error) {
 		opts.MaxAge = DefaultFileMaxAge
 	}
 	s := &fileSink{
-		dir:     opts.Dir,
-		maxSize: opts.MaxSize,
-		maxAge:  opts.MaxAge,
-		segSize: max(opts.MaxSize/segmentsBySize, 1),
-		segAge:  max(opts.MaxAge/segmentsByAge, time.Nanosecond),
-		now:     now,
-		c:       &counter{},
-		rename:  os.Rename,
-		remove:  os.Remove,
+		dir:      opts.Dir,
+		maxSize:  opts.MaxSize,
+		maxAge:   opts.MaxAge,
+		segSize:  max(opts.MaxSize/segmentsBySize, 1),
+		segAge:   max(opts.MaxAge/segmentsByAge, time.Nanosecond),
+		now:      now,
+		c:        &counter{},
+		rename:   os.Rename,
+		remove:   os.Remove,
+		truncate: os.Truncate,
 	}
 	for i, b := range fileBases {
 		s.files[i].base = b
@@ -229,7 +237,7 @@ func firstRecordTime(path string, fallback time.Time) time.Time {
 func (s *fileSink) write(r *record) error {
 	a := &s.files[fileSlot(r.typ)]
 	n := int64(len(r.buf) + 1)
-	if err := s.prepare(a, n, s.now()); err != nil {
+	if err := s.prepare(a, r.typ, n, s.now()); err != nil {
 		s.c.fail(1, err)
 		return err
 	}
@@ -245,6 +253,9 @@ func (s *fileSink) write(r *record) error {
 	if a.size == 0 {
 		a.start = r.time
 	}
+	if len(a.buf) == 0 {
+		a.bufStart = r.time
+	}
 	a.buf = append(a.buf, r.buf...)
 	a.buf = append(a.buf, '\n')
 	a.pending++
@@ -256,23 +267,55 @@ func (s *fileSink) write(r *record) error {
 	return nil
 }
 
-// prepare rotates the active file when it reaches its segment, and makes room for n
-// more bytes. It returns an error when the record would pass the limits.
-func (s *fileSink) prepare(a *activeFile, n int64, now time.Time) error {
+// prepare rotates the active file when it reaches its segment, truncates it when it
+// reached MaxAge and cannot be rotated, and makes room for n more bytes for a record of
+// type typ. It returns an error when the record would pass the limits.
+func (s *fileSink) prepare(a *activeFile, typ Type, n int64, now time.Time) error {
 	if a.size > 0 && (a.size+n > s.segSize || now.Sub(a.start) >= s.segAge) && !now.Before(a.retryAt) {
 		s.tryRotate(a, now)
-		s.prune(now)
+		s.pruneAge(now)
 	}
-	s.makeRoom(n)
+	if err := s.expire(a, now); err != nil {
+		return err
+	}
+	s.makeRoom(n, typ == TypeService || typ == TypeSecurity)
 	switch {
 	case s.total+n > s.maxSize && a.rotateErr != nil:
 		return fmt.Errorf("%w; rotation of %s.log failed: %w", errFilesFull, a.base, a.rotateErr)
 	case s.total+n > s.maxSize:
 		return errFilesFull
-	case a.size > 0 && now.Sub(a.start) >= s.maxAge:
-		// Only when rotation keeps failing: the file would hold records older than
-		// MaxAge.
-		return fmt.Errorf("log: %s.log reached log.file.max_age and cannot be rotated: %w", a.base, a.rotateErr)
+	}
+	return nil
+}
+
+// expire truncates the active file a when its oldest record reached MaxAge: this
+// happens only while its rotation fails, and the retention of specs/004 holds anyway
+// (D-0053). The records still in the buffer are kept, since they are not in the file.
+// It returns an error when the file cannot be truncated: then a takes no record.
+func (s *fileSink) expire(a *activeFile, now time.Time) error {
+	if a.size == 0 || now.Sub(a.start) < s.maxAge {
+		return nil
+	}
+	inFile := a.size - int64(len(a.buf))
+	if inFile > 0 {
+		var err error
+		if a.f != nil {
+			err = a.f.Truncate(0)
+		} else {
+			err = s.truncate(filepath.Join(s.dir, a.base+".log"), 0)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			err = fmt.Errorf("log: %s.log reached log.file.max_age, cannot be rotated (%w) and cannot be truncated: %w", a.base, a.rotateErr, err)
+			s.c.report(err)
+			return err
+		}
+		s.c.report(fmt.Errorf("log: %s.log reached log.file.max_age and cannot be rotated: truncated: %w", a.base, a.rotateErr))
+	}
+	s.total -= inFile
+	a.size -= inFile
+	a.start = time.Time{}
+	if len(a.buf) > 0 {
+		a.start = a.bufStart
 	}
 	return nil
 }
@@ -414,28 +457,39 @@ func (s *fileSink) addRotated(f rotatedFile) {
 }
 
 // prune deletes rotated files whose oldest record is MaxAge old, then rotated files
-// while the total passes MaxSize.
+// while the total passes MaxSize, which only happens when files were left by an
+// earlier run or changed by someone else.
 func (s *fileSink) prune(now time.Time) {
+	s.pruneAge(now)
+	s.makeRoom(0, true)
+}
+
+// pruneAge deletes rotated files whose oldest record is MaxAge old.
+func (s *fileSink) pruneAge(now time.Time) {
 	for len(s.rotated) > 0 && now.Sub(s.rotated[0].start) >= s.maxAge {
 		if !s.deleteRotated(0) {
 			break
 		}
 	}
-	s.makeRoom(0)
 }
 
 // makeRoom deletes rotated files until n more bytes fit in MaxSize: the oldest query
-// and debug files first, then the oldest service files.
-func (s *fileSink) makeRoom(n int64) {
-	for s.total+n > s.maxSize && len(s.rotated) > 0 {
-		i := 0
+// and debug files first, then, when service is true, the oldest service files. Query
+// and debug records call it with service false, so that they never delete a service
+// file (D-0053).
+func (s *fileSink) makeRoom(n int64, service bool) {
+	for s.total+n > s.maxSize {
+		i := -1
 		for j, f := range s.rotated {
 			if f.base != fileBases[0] {
 				i = j
 				break
 			}
 		}
-		if !s.deleteRotated(i) {
+		if i < 0 && service && len(s.rotated) > 0 {
+			i = 0
+		}
+		if i < 0 || !s.deleteRotated(i) {
 			return
 		}
 	}
@@ -464,8 +518,8 @@ func (s *fileSink) flush() error {
 	return errors.Join(errs...)
 }
 
-// maintain rotates active files by age and deletes old rotated files, even when no
-// record arrives.
+// maintain rotates active files by age, truncates those that reached MaxAge and cannot
+// be rotated, and deletes old rotated files, even when no record arrives.
 func (s *fileSink) maintain() {
 	now := s.now()
 	for i := range s.files {
@@ -473,6 +527,7 @@ func (s *fileSink) maintain() {
 		if a.size > 0 && now.Sub(a.start) >= s.segAge && !now.Before(a.retryAt) {
 			s.tryRotate(a, now)
 		}
+		_ = s.expire(a, now) // the error is reported; the next record tries again
 	}
 	s.prune(now)
 }
