@@ -70,10 +70,10 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 057 | revisor | em andamento (achados da 055: `.dockerignore` e ligação da forma fixa no `make check`) |
+| 058 | dados | em andamento (achados da 056: lacunas de teste da redação) |
 
 ## Revisões pendentes
 
-- 056 (commit f1d88e2): revisão retomada em 2026-12-12, às 17h04, em andamento.
 - 052 (commit bd378b0): revisão em andamento desde 2026-12-12, às 17h05.
 
 
@@ -81,6 +81,8 @@ A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 056: aprovada com achados (2 baixos, lacunas de teste; tarefa 058). Diferencial próprio de 19.805.457 chaves contra as versões anteriores, em macOS e Linux: 0 diferenças. `TestLargeRecordStack` reprova na etapa `image-test` do `make check`, provado por mutação. A cobrança das filas respeita o teto (115,99 de 116 MiB), mas o heap vivo com os produtores ativos chegou a 126,48 MiB sob carga da máquina, e a 131,90 na versão anterior: não é regressão. Medir de novo, com `GOMEMLIMIT`, antes da 0.1.0.
 
 Revisão da 055: aprovada com achados (1 médio, 2 baixos; tarefa 057). Nenhum furo na forma fixa do `Dockerfile`: 102 variações dirigidas e 5000 aleatórias; as que passam dão os mesmos passos no Docker. Executados em `9e2d783`: `make check` (304 s), `make containers` (120 s) e `selftest-containers.sh` (44 casos), todos com código 0. Furo achado: o `make check` aceita um `.dockerignore` que tira testes do contexto.
 
@@ -205,7 +207,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-057 em andamento; fila: vazia; revisões 052 e 056 em andamento. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+057 e 058 em andamento; fila: vazia; revisão 052 em andamento. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
