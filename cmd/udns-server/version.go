@@ -10,10 +10,12 @@ import (
 	"runtime/debug"
 )
 
-// Build metadata, injected at build time:
+// Build metadata, injected at build time. date is the commit date in UTC, not the build
+// date (specs/016), so that the same commit always reports the same date:
 //
 //	go build -ldflags "-X main.version=0.0.1 -X main.commit=$(git rev-parse HEAD) \
-//	  -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" ./cmd/udns-server
+//	  -X main.date=$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
+//	  ./cmd/udns-server
 //
 // Without injection, version is "dev", and commit and date come from the VCS data that
 // the Go toolchain embeds in the binary (the commit and its date), or are "unknown".
@@ -42,12 +44,12 @@ func currentVersion() versionInfo {
 
 // resolveVersion combines the injected values with the VCS data embedded by the Go
 // toolchain. Injected values always win.
-func resolveVersion(ver, rev, built string, readBuildInfo func() (*debug.BuildInfo, bool)) versionInfo {
+func resolveVersion(ver, rev, committed string, readBuildInfo func() (*debug.BuildInfo, bool)) versionInfo {
 	if ver == "" {
 		ver = "dev"
 	}
 
-	if rev == "" || built == "" {
+	if rev == "" || committed == "" {
 		vcsRev, vcsTime, modified := vcsSettings(readBuildInfo)
 		if rev == "" && vcsRev != "" {
 			rev = vcsRev
@@ -55,22 +57,22 @@ func resolveVersion(ver, rev, built string, readBuildInfo func() (*debug.BuildIn
 				rev += "-dirty"
 			}
 		}
-		if built == "" {
-			built = vcsTime
+		if committed == "" {
+			committed = vcsTime
 		}
 	}
 
 	if rev == "" {
 		rev = unknown
 	}
-	if built == "" {
-		built = unknown
+	if committed == "" {
+		committed = unknown
 	}
 
 	return versionInfo{
 		Version:  ver,
 		Commit:   rev,
-		Date:     built,
+		Date:     committed,
 		Go:       runtime.Version(),
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
 	}

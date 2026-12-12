@@ -3,7 +3,9 @@
 Open source, authoritative-only DNS server in a single Go binary. Every server is independent, accepts changes and
 keeps a synchronized copy of all zones.
 
-> **Status:** specification stage. There is no code to install yet.
+> **Status:** early development. The foundation is being built (phase F0 of the [plan](specs/PLAN.md)): so far there
+> is a binary with the `version` command, the configuration reader and the web interface skeleton. The server does not
+> answer DNS queries yet, and there is no release to install. The features below are planned, not available.
 
 ## Planned for the first release (0.1.0)
 
