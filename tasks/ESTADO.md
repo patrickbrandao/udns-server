@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 041 entregue (49529d9): mais nomes de cópia e de log rotacionado nos dois arquivos de exclusão, ignore global do usuário deixa de ser desfeito, pasta com nome de segredo fica fora do build também.
 - 2026-12-12: tarefa 040 entregue (c8daf67): `docs/logging.md` entra no contexto do build e no estágio `source`; a imagem volta a construir (segundo o implementador: build sem cache e `make containers` passaram; revisão em curso).
 - 2026-12-12: tarefa 038 entregue (cb2b109): sobras de sondagem só apagadas quando vazias, link rotacionado contado pelo próprio tamanho e vencido, teste com os literais de D-0053, hard link fixado por teste, arquivos `nofollow_*` removidos (fora de unix o pacote não compila).
 - 2026-12-12: tarefa 035 entregue (7633bce): sinal de encerramento interrompe as esperas da partida (19,15 s → 14 ms com DNS mudo), canais separados para encerramento e SIGHUP, causa do teste instável corrigida (assinatura única de sinais), caracteres invisíveis recusados em valores não secretos e no caminho da configuração, itens 10 a 12 da revisão 034. Item 7 (teste com processo real da linha `queue general`) não feito: não há como provocar sem alterar `internal/log`; fica só o teste de unidade.
@@ -54,13 +55,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | 031 | revisor | despachada em 2026-12-12 |
 | 042 | dados | despachada em 2026-12-12 |
 | 043 | api | despachada em 2026-12-12 |
-| 041 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
+- 041 (commit 49529d9): revisão despachada em 2026-12-12.
 
 
-A revisar quando chegarem: 031, 041, 042, 043.
+A revisar quando chegarem: 031, 042, 043.
 
 
 Revisão da 035: aprovada com achados (2 médios, 6 baixos) → tarefa 043 (api). Em `serve` nenhum cenário passou de 10 s do sinal ao fim (pior: 7,75 s, igual ao documentado; DNS mudo: 4 a 68 ms); 7353 casos de caractere invisível sem aceitação nem vazamento; nenhum teste reprovou por tempo com carga 30; 458 arquivos das revisões anteriores com saída idêntica; `make check` passou. Médios: `serve -h` com a saída travada nunca encerra com sinal (anterior à 035); falha real da partida (porta ocupada) engolida quando o sinal chegou antes — código 0 e nenhum erro em lugar nenhum (regressão da 035) → regra nova em D-0053. Baixos: mensagem perdida com a saída de erro saudável, segundo sinal mata o processo, mensagem de `%YAML` fora do lugar, teste probabilístico, números da janela na documentação, tag `!` em nó que não é escalar; invisíveis fora da lista → D-0053 passa a usar a propriedade Unicode `Default_Ignorable_Code_Point`.
@@ -150,7 +151,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(031, 041, 042, 043 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(031, 042, 043 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
