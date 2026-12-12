@@ -68,6 +68,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   that no pattern leaves Go test files out of the test stage of the image unseen, and refuses any other
   `*.dockerignore` in the root of the repository, which Docker would read instead; a comment such as
   `# VERSION=dev is the default` is refused only at the top of the `Dockerfile`, where Docker reads directives.
+- Local verification: an exception added to `.dockerignore` and to `wantDockerignore`, anywhere in the file, passes
+  `make check` with no other change; a parser directive of the `Dockerfile` with a space outside ASCII after the `#`,
+  which Docker reads, is refused.
 
 ### Fixed
 

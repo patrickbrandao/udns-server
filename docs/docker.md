@@ -91,8 +91,10 @@ other pages.
 
 When a new test reads a file outside `cmd/`, `internal/` and `web/`, the build fails in the test stage until that file
 reaches it: add the file by its full path to the allowlist at the top of `.dockerignore` (never a whole folder), copy
-it in the `source` stage of the `Dockerfile` next to the others, and list it here. Then check that
-`docker build --no-cache --target test .` passes.
+it in the `source` stage of the `Dockerfile` next to the others, and list it here. In the same commit, make the same
+changes in `wantDockerignore`, `wantDockerfile` and `contextOutside`, in `test/containers/`: `make check` and
+`make containers` compare the two files with them ([The containers step](development.md#the-containers-step)). Then
+check that `docker build --no-cache --target test .` passes.
 
 Inside these folders, the files that Git ignores stay out too. The names below match at any depth and in any case
 (`id_rsa`, `ID_RSA`, `x.key.old`); `.gitignore` and `.dockerignore` list them all:
@@ -146,6 +148,10 @@ the full path at the end of both files, after every other pattern. In `.gitignor
 !internal/<package>/testdata/server.crt
 ```
 
+The line of `.dockerignore` also goes, at the same place, in `wantDockerignore`
+(`test/containers/dockerignore_want_test.go`), in the same commit: `make check` fails while the two differ
+([The containers step](development.md#the-containers-step)).
+
 An exception does not work inside a folder that Git ignores, such as a `logs/` folder outside the source folders
 (`test/e2e/logs/`) or a folder named like a secret (`internal/<package>/testdata/x.key/`): put the file in a folder
 with another name. Inside `cmd/`, `internal/` and `web/src/`, a `logs/` or `secrets/` folder is not ignored, so an
@@ -164,8 +170,8 @@ of these names:
 | A test GeoIP base (`*.mmdb`) or a test database (`*.db`) | `*.mmdb`, `*.db` |
 
 A file outside `cmd/`, `internal/` and `web/`, such as the example in `deploy/examples/`, needs only the line in
-`.gitignore`, unless a test reads it: then it also needs its line in the allowlist and in the `Dockerfile`, as said
-above.
+`.gitignore`, unless a test reads it: then it also needs its line in the allowlist and in the `Dockerfile`, and the
+same lines in the tests, as said above.
 
 A release build passes the version, the commit and the commit date in UTC, shown by `udns-server version` and in
 the image labels. Without them, the version is `dev` and the commit and date are `unknown`:

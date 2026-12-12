@@ -683,8 +683,10 @@ func continues(line string) bool {
 
 // directivePattern matches a comment that has the shape of a parser directive of Docker, such as
 // # escape=` or # syntax=docker/dockerfile:1, or of one that a later Docker may add. Only the ones
-// at the top of the file count (scanDockerfile).
-var directivePattern = regexp.MustCompile(`^#[ ]*[A-Za-z][A-Za-z0-9_-]*[ ]*=`)
+// at the top of the file count (scanDockerfile). After the #, Docker skips every space of Unicode
+// (unicode.IsSpace), such as U+00A0; before the =, only the ones of ASCII (task 059, seen with
+// BuildKit 0.35.1).
+var directivePattern = regexp.MustCompile(`^#[\s\v\x{85}\p{Z}]*[A-Za-z][A-Za-z0-9_-]*\s*=`)
 
 // twoReadings ends the messages of scanDockerfile.
 const twoReadings = "Docker and this test could read it in two ways; write it another way (task 055)"
@@ -893,11 +895,12 @@ func ignorePatterns(dockerignore string) []dockerInstr {
 // line ends of Windows differs in every pattern.
 const maxIgnoreDiff = 20
 
-// dockerignoreFormProblems compares the patterns of a .dockerignore with those of wantDockerignore,
-// text by text and in order (task 057), as dockerfileFormProblems does: the only difference allowed
-// is in the comments and blank lines.
-func dockerignoreFormProblems(dockerignore string) []string {
-	diff := instrDiff("wantDockerignore", ignorePatterns(wantDockerignore), ignorePatterns(dockerignore))
+// dockerignoreFormProblems compares the patterns of a .dockerignore with those of want, the content
+// of wantDockerignore, text by text and in order (task 057), as dockerfileFormProblems does: the
+// only difference allowed is in the comments and blank lines. want is a parameter so that the tests
+// of this function use a text of their own, which no change to .dockerignore reaches (task 059).
+func dockerignoreFormProblems(want, dockerignore string) []string {
+	diff := instrDiff("wantDockerignore", ignorePatterns(want), ignorePatterns(dockerignore))
 	if len(diff) == 0 {
 		return nil
 	}
@@ -913,7 +916,7 @@ func dockerignoreFormProblems(dockerignore string) []string {
 // dockerignoreProblems runs every static check of the content of .dockerignore: the fixed form
 // first, then the checks of the speed block, which stay.
 func dockerignoreProblems(dockerignore string) []string {
-	problems := dockerignoreFormProblems(dockerignore)
+	problems := dockerignoreFormProblems(wantDockerignore, dockerignore)
 	block, p := speedBlockProblems(dockerignore)
 	problems = append(problems, p...)
 	if block != nil {

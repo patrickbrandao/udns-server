@@ -36,7 +36,8 @@ func TestSpecValues(t *testing.T) {
 // whole Dockerfile, the stage test, the health check, the patterns of .dockerignore, its speed
 // block) and when another file with exclusions would take the place of .dockerignore. Then it runs
 // them again on copies of those two files, each with a defect that only one of the checks names:
-// a check that repositoryProblems no longer runs fails its case.
+// a check that repositoryProblems no longer runs fails its case. Without a case on the files of the
+// repository themselves, the test fails (task 059).
 func TestRepositoryFiles(t *testing.T) {
 	repo := filepath.Join("..", "..")
 	df, err := os.ReadFile(filepath.Join(repo, "Dockerfile"))
@@ -48,6 +49,8 @@ func TestRepositoryFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	dockerfile, dockerignore := string(df), string(di)
+	speedLine := "\n**/" + speedBaitFolders[0] // in the speed block first, then in the other blocks
+	inPlace := false                           // a case checked the files of the repository, not copies
 	for _, c := range []struct {
 		name, file string // the file changed, or added when from is empty
 		from, to   string
@@ -66,16 +69,18 @@ func TestRepositoryFiles(t *testing.T) {
 		{"health check", "Dockerfile", "--retries=3", "--retries=9", "Dockerfile health check timing"},
 
 		// dockerignoreProblems: dockerignoreFormProblems, speedBlockProblems and speedSetProblems.
-		{"test files left out", ".dockerignore", "\n# Test files named", "\n**/*_test.go\n# Test files named",
+		{"test files left out", ".dockerignore", "", dockerignore + "\n**/*_test.go\n",
 			`found "**/*_test.go", which wantDockerignore does not have`},
-		{"speed block without a folder line", ".dockerignore", "\n**/node_modules/**\n", "\n",
-			"has **/node_modules, but no line **/node_modules/**"},
-		{"speed block without a name", ".dockerignore", "\n**/.cache\n**/.git\n", "\n**/.git\n", "speed block of .dockerignore lacks **/.cache"},
+		{"speed block without a folder line", ".dockerignore", speedLine + "/**\n", "\n",
+			"has **/" + speedBaitFolders[0] + ", but no line **/" + speedBaitFolders[0] + "/**"},
+		{"speed block without a name", ".dockerignore", speedLine + "\n", "\n",
+			"speed block of .dockerignore lacks **/" + speedBaitFolders[0]},
 
 		// ignoreFileProblems.
 		{"Dockerfile.dockerignore", "Dockerfile.dockerignore", "", dockerignore,
 			"Dockerfile.dockerignore is in the root of the repository"},
 	} {
+		inPlace = inPlace || c.file == ""
 		t.Run(c.name, func(t *testing.T) {
 			root := repo
 			if c.file != "" {
@@ -109,6 +114,9 @@ func TestRepositoryFiles(t *testing.T) {
 				t.Errorf("problems %q, want one with %q", got, c.want)
 			}
 		})
+	}
+	if !inPlace {
+		t.Error("no case checks the files of the repository themselves: put back the case \"the repository\", without a file")
 	}
 }
 
@@ -497,8 +505,9 @@ func TestBaits(t *testing.T) {
 	if want := (len(speedBaitBases)*len(speedBaitFolders) + len(speedBaitFixed)) * len(speedBaitNames); len(speed) != want {
 		t.Errorf("planted %d speed baits, want %d", len(speed), want)
 	}
-	for _, want := range []string{"cmd/node_modules/bait.go", "web/src/.git/pkg/sub/x.pem.go", "internal/.cache/id_rsa.pub",
-		"web/dist/x.key.go", "web/coverage/pkg/id_ed25519.pub"} {
+	first, last := speedBaitFolders[0], speedBaitFolders[len(speedBaitFolders)-1]
+	for _, want := range []string{"cmd/" + first + "/bait.go", "web/src/" + last + "/pkg/sub/x.pem.go",
+		"internal/" + first + "/id_rsa.pub", "web/dist/x.key.go", "web/coverage/pkg/id_ed25519.pub"} {
 		if !contains(speed, want) {
 			t.Errorf("speed baits lack %s", want)
 		}

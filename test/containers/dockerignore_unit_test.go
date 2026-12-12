@@ -8,37 +8,39 @@ import (
 )
 
 // The tests of task 057: the patterns of .dockerignore in a fixed form, and the other files that
-// Docker would read instead of it.
+// Docker would read instead of it. In make check, only TestRepositoryFiles reads the .dockerignore of
+// the repository and compares it with wantDockerignore: no other test may expect a pattern of either
+// at a given place, or an exception added as docs/development.md says would fail (task 059).
 
-// baseDockerignore is wantDockerignore as a file: the patterns of .dockerignore, without comments.
-var baseDockerignore = strings.TrimPrefix(wantDockerignore, "\n")
-
+// TestWantDockerignore: no pattern that leaves files out names Go test files. An exception may:
+// !internal/x/testdata/server_test.key lets a file in.
 func TestWantDockerignore(t *testing.T) {
-	got := ignorePatterns(wantDockerignore)
-	if len(got) < 300 || got[0].text() != "*" || got[len(got)-1].text() != "**/.grill/**" {
-		t.Errorf("wantDockerignore has %d patterns, from %q to %q", len(got), got[0].text(), got[len(got)-1].text())
-	}
-	for _, in := range got {
-		if strings.Contains(in.text(), "_test") {
-			t.Errorf("wantDockerignore has %q: no pattern may name Go test files", in.text())
+	for _, in := range ignorePatterns(wantDockerignore) {
+		if strings.Contains(in.text(), "_test") && !strings.HasPrefix(in.text(), "!") {
+			t.Errorf("wantDockerignore has %q: no pattern may leave out Go test files", in.text())
 		}
 	}
 }
 
 // TestDockerignoreForm: any pattern added, removed, changed or moved fails, with its line and what
-// to do; comments and blank lines do not count.
+// to do; comments and blank lines do not count. The patterns are the ones of sampleDockerignore.
 func TestDockerignoreForm(t *testing.T) {
-	if p := dockerignoreFormProblems(baseDockerignore); len(p) != 0 {
-		t.Fatalf("wantDockerignore: %v", p)
+	var want strings.Builder
+	for _, in := range ignorePatterns(sampleDockerignore) {
+		want.WriteString(in.text() + "\n")
 	}
-	same := strings.Replace(baseDockerignore, "!web\n", "# **/*_test.go\n!web\n\n  \n#\n", 1)
-	if same == baseDockerignore {
+	base := want.String()
+	if p := dockerignoreFormProblems(base, sampleDockerignore); len(p) != 0 {
+		t.Fatalf("the same patterns, with comments and blank lines: %v", p)
+	}
+	same := strings.Replace(base, "!web\n", "# **/*_test.go\n!web\n\n  \n#\n", 1)
+	if same == base {
 		t.Fatal("!web not found")
 	}
-	if p := dockerignoreFormProblems(same); len(p) != 0 {
+	if p := dockerignoreFormProblems(base, same); len(p) != 0 {
 		t.Errorf("other comments and blank lines: %v", p)
 	}
-	const last = "**/.grill/**\n"
+	const last = "!internal/x/testdata/server.key\n"
 	for _, c := range []struct{ name, from, to, want string }{
 		// The patterns of the review of task 055.
 		{"every test file", last, last + "**/*_test.go\n", `found "**/*_test.go", which wantDockerignore does not have`},
@@ -47,21 +49,21 @@ func TestDockerignoreForm(t *testing.T) {
 		{"one test file", last, last + "internal/metrics/process_test.go\n", `found "internal/metrics/process_test.go"`},
 
 		{"at the top", "*\n!go.mod\n", "**/*_test.go\n*\n!go.mod\n", `line 1: found "**/*_test.go"`},
-		{"changed", "!docs/logging.md\n", "!docs\n", `line 9: found "!docs", want "!docs/logging.md"`},
-		{"removed", "!go.sum\n", "", `missing "!go.sum" (wantDockerignore has it before line 3)`},
-		{"last removed", last, "", `missing "**/.grill/**" (wantDockerignore has it at the end)`},
+		{"changed", "**/*.key\n", "**/*.pem\n", `line 8: found "**/*.pem", want "**/*.key"`},
+		{"removed", "!cmd\n", "", `missing "!cmd" (wantDockerignore has it before line 3)`},
+		{"last removed", last, "", `missing "!internal/x/testdata/server.key" (wantDockerignore has it at the end)`},
 		{"moved", "*\n!go.mod\n", "!go.mod\n*\n", `"!go.mod"`},
-		{"exception for a test key", last, last + "!internal/x/testdata/server.key\n", `found "!internal/x/testdata/server.key"`},
+		{"exception for a test key", last, last + "!internal/x/testdata/server.crt\n", `found "!internal/x/testdata/server.crt"`},
 		// Docker reads an indented # as a pattern, and trims the spaces around one.
 		{"indented #", last, last + " # x\n", `found " # x"`},
 		{"spaces around a pattern", last, last + "  **/*_test.go \n", `found "  **/*_test.go "`},
 		{"byte order mark", "*\n!go.mod\n", "\ufeff*\n!go.mod\n", `line 1: found "\ufeff*", want "*"`},
 	} {
-		di := strings.Replace(baseDockerignore, c.from, c.to, 1)
-		if di == baseDockerignore {
+		di := strings.Replace(base, c.from, c.to, 1)
+		if di == base {
 			t.Fatalf("%s: %q not found", c.name, c.from)
 		}
-		p := strings.Join(dockerignoreFormProblems(di), "\n")
+		p := strings.Join(dockerignoreFormProblems(base, di), "\n")
 		if !strings.Contains(p, c.want) {
 			t.Errorf("%s: problems %q, want one with %q", c.name, p, c.want)
 		}
@@ -70,8 +72,9 @@ func TestDockerignoreForm(t *testing.T) {
 		}
 	}
 	// With the line ends of Windows every pattern differs: the list is cut.
-	p := strings.Join(dockerignoreFormProblems(strings.ReplaceAll(baseDockerignore, "\n", "\r\n")), "\n")
-	if n := strings.Count(p, "\n\tline "); n != maxIgnoreDiff || !strings.Contains(p, "\n\tand ") {
+	long := strings.Repeat("**/*.key\n", maxIgnoreDiff+5)
+	p := strings.Join(dockerignoreFormProblems(long, strings.ReplaceAll(long, "\n", "\r\n")), "\n")
+	if n := strings.Count(p, "\n\tline "); n != maxIgnoreDiff || !strings.Contains(p, "\n\tand 5 more") {
 		t.Errorf("CRLF: %d differences shown, want %d and the number of the others: %q", n, maxIgnoreDiff, p)
 	}
 }

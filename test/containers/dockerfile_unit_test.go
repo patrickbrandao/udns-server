@@ -1,8 +1,10 @@
 package containers
 
 import (
+	"slices"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // The tests of task 055: the whole Dockerfile in a fixed form, what Docker and the test could
@@ -124,6 +126,53 @@ func TestScanDockerfile(t *testing.T) {
 		}
 		if _, p := scanDockerfile(df); len(p) != 0 {
 			t.Errorf("%s: %v", c.name, p)
+		}
+	}
+}
+
+// TestDirectiveSpaces: after the #, Docker skips every space of Unicode, not only the ones of ASCII
+// (task 059), so a directive written with one is refused, and so is the plain one on the next line,
+// which Docker still reads. A comment at the top that Docker does not read as a directive passes.
+func TestDirectiveSpaces(t *testing.T) {
+	spaces := 0
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if r == '\n' || !unicode.IsSpace(r) {
+			continue
+		}
+		spaces++
+		for _, d := range []string{"escape=`", "syntax=docker/dockerfile:1", "check=skip=all"} {
+			for _, space := range []string{string(r), " " + string(r) + " "} {
+				df := "#" + space + d + "\n# escape=`\n" + baseDockerfile
+				_, p := scanDockerfile(df)
+				got := strings.Join(p, "\n")
+				for _, want := range []string{"line 1, ", "line 2, \"# escape=`\", looks like a parser directive"} {
+					if !strings.Contains(got, want) {
+						t.Errorf("%U before %s: problems %q, want one with %q", r, d, got, want)
+					}
+				}
+			}
+		}
+	}
+	if spaces < 20 {
+		t.Errorf("tested %d spaces, want the ones of Unicode", spaces)
+	}
+	for _, c := range []string{
+		"# Versão=1",
+		"# contêiner = imagem",
+		"# é=1",
+		"# 既定=dev",
+		"#\u00a0Imagem do contêiner",
+		"#\u00a0The default is VERSION=dev",
+		"#\u3000— escape=`",
+		// Docker does not skip these, so it reads no directive (built with BuildKit 0.35.1).
+		"#\u200bescape=`",
+		"#\ufeffescape=`",
+		"# escape\u00a0=`",
+		"# escape\u2003=`",
+	} {
+		// It also ends the top of the file: the directive below it is a plain comment.
+		if _, p := scanDockerfile(c + "\n# escape=`\n" + baseDockerfile); len(p) != 0 {
+			t.Errorf("%q: %v", c, p)
 		}
 	}
 }
@@ -283,13 +332,16 @@ func TestTestOutputProblems(t *testing.T) {
 
 func TestSpeedSetProblems(t *testing.T) {
 	// The order of the lines does not matter (the review of task 049, l1).
-	for _, block := range [][]string{{"**/node_modules", "**/.cache", "**/.git"}, {"**/.git", "**/node_modules", "**/.cache"}} {
+	block := prefixed("**/", speedBaitFolders)
+	reversed := slices.Clone(block)
+	slices.Reverse(reversed)
+	for _, block := range [][]string{block, reversed} {
 		if p := speedSetProblems(block); len(p) != 0 {
 			t.Errorf("%q: %v", block, p)
 		}
 	}
-	p := strings.Join(speedSetProblems([]string{"**/.git", "**/node_modules", "web/coverage"}), "\n")
-	for _, want := range []string{"lacks **/.cache, which speedBaitFolders plants: add it back",
+	p := strings.Join(speedSetProblems(append(slices.Clone(block[1:]), "web/coverage")), "\n")
+	for _, want := range []string{"lacks " + block[0] + ", which speedBaitFolders plants: add it back",
 		"has web/coverage, which speedBaitFolders does not plant: add its name to speedBaitFolders"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("problems %q, want %q", p, want)
@@ -300,7 +352,7 @@ func TestSpeedSetProblems(t *testing.T) {
 	if di == sampleDockerignore {
 		t.Fatal("the speed block of sampleDockerignore not found")
 	}
-	if block, p := speedBlockProblems(di); len(p) != 0 || len(speedSetProblems(block)) != 0 {
-		t.Errorf("the speed block in another order: %v %v", p, speedSetProblems(block))
+	if block, p := speedBlockProblems(di); len(p) != 0 || strings.Join(block, " ") != "**/.git **/node_modules **/.cache" {
+		t.Errorf("the speed block in another order: block %q, problems %v", block, p)
 	}
 }
