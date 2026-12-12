@@ -58,12 +58,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 ## Revisões pendentes
 
 - 035 (commit 7633bce): revisão despachada em 2026-12-12.
-- 038 (commit cb2b109): revisão despachada em 2026-12-12.
 - 040 (commit c8daf67): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 031, 041, 042.
 
+
+Revisão da 038: aprovada com achados, todos baixos. Nenhum caminho em que o servidor escreve, trunca, renomeia ou apaga fora da pasta de logs (27 casos de link pelo binário, macOS e Linux; `/etc/passwd` intacto); os cinco itens conferem; `make check` passou (326 s); 24 de 27 mutações mortas. Achados acrescentados à tarefa 042 por mensagem ao agente (itens 8 a 10): três mutações de `removeStaleProbe` sobrevivem; `pruneAge` para de expirar por idade quando um nome rotacionado vira pasta não vazia (anterior à 038); linha longa na documentação. Informativo, aceito: janela entre a consulta e a remoção da sobra de sondagem (1 em 400 em corrida, só dentro da pasta de logs, só na partida). Único arquivo Go que nenhum alvo verificado compila: `internal/metrics/process_other.go` (papel `api`) — tratar quando a etapa da 031 o acusar.
 
 Revisão da 033: aprovada com achados (2 médios, 5 baixos) → tarefa 042 (dados, depois da 038). Com textos próprios nenhum padrão retém mais que o cobrado (razão ≤ 1,000); nenhum nome de segredo das specs chega sem redação (79 nomes × 15 grafias); pior caso em Linux 82,4 MiB de heap com ~113 MiB cobrados; `make check` passou (329 s). Médios: texto que é visão de bloco maior segura o bloco inteiro (268 MiB com 24.576 B cobrados; nenhum uso no produto hoje) → regra nova em D-0053, o registro copia os textos na entrada; "450 bytes e 10 campos" não cabe no pior arranjo → D-0053 redefine o registro típico (consulta ou login de specs/014 com nome de até 100 caracteres). Baixos: teste que depende do escalonador (`TestShutdownFlushesEverything`, falha com um processador), nomes ainda visíveis e redação em excesso, mutações sobreviventes.
 

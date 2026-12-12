@@ -84,6 +84,15 @@ repositório; leia e reaproveite): `/private/tmp/claude-502/s/629229712361/scrat
    provar os dois sentidos (toda palavra das listas da documentação está no código, e vice-versa), por lista e não
    por ocorrência em qualquer ponto do arquivo.
 
+Acréscimo (revisão da tarefa 038, commit `cb2b109`, todos baixos; enviado por mensagem ao agente em 2026-12-12):
+
+8. Mutações de `removeStaleProbe` que sobrevivem: tirar o teste de arquivo regular (falta caso de FIFO vazio e
+   antigo) e `staleProbeAge` de 59 s e 61 s (faltam casos na fronteira).
+9. `pruneAge`: um nome rotacionado trocado por pasta não vazia faz o `Remove` falhar, e o `break` deixa de expirar
+   por idade os rotacionados seguintes (medido: arquivo de 8 h com `max_age` de 7 h continuou na pasta). Uma falha
+   ao apagar um nome não impede de apagar os demais vencidos (specs/004).
+10. `docs/logging.md`: linha com 163 caracteres; o `.editorconfig` pede no máximo 120.
+
 ## Critérios de aceite
 
 - [ ] Os padrões da tabela do achado 1 (substring de 4 KiB, 64 KiB e 1 MiB; mensagem; dois substrings; `Builder`)
