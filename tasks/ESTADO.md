@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 053 entregue (514ac51): o registro `configuration reloaded` é sempre `info` (antes de o nível subir, ou depois de descer; sem registro quando os dois níveis o excluem), teste dos ganchos por reflexão sobre todos os campos de `system` e por análise do código de produção, mensagem de `TestProcessShutdownStuckFile` com o que se sabe ao fim.
 - 2026-12-12: tarefa 049 entregue (9c364ac): estágio `test` do Dockerfile fixado por texto exato e linhagem do binário, verificação estática e iscas do bloco de velocidade do `.dockerignore`, `[ignored]` só aceita `.DS_Store`, pacote que termina `ok` sem executar teste reprova (`NO TESTS`), `test-exec.sh` decide pela pasta do pacote, ensaio de versão marcado (`-rehearsal`, pasta própria), tempos do `HEALTHCHECK` fixos, `TestRepositoryFiles` no `make check`.
 - 2026-12-12: tarefa 051 entregue (20b832d): o registro `configuration reloaded` entra na fila antes de o nível novo valer (no nível em uso quando ele é `warn` ou `error` — escolha do implementador, em avaliação na revisão), todas as esperas dos testes de `cmd/` com limite, `portTaken` não lê FIFO, teste que proíbe gancho de teste em produção, mensagem diagnóstica em `TestProcessShutdownStuckFile`.
 - 2026-12-12: tarefa 046 entregue (59f4a39): `make` recusa variáveis vindas da linha de comando, de `MAKEFLAGS` e de `--eval` (menos as cinco de release nos alvos de release), `-o`, `MAKECMDGOALS` forjado e `TOOLS_DIR`; as etapas de `check` rodam com `env -i` e uma lista fixa de variáveis (`scripts/check-env.sh`), também no gancho; `-O` aceito no make 4; selftest mostra o teste que falhou. Selftest completo: 50 casos, 0 reprovados; `make check-full` passou. Consequência: cada worktree precisa do próprio `make tools`.
@@ -65,10 +66,10 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 052 | revisor | despachada em 2026-12-12 |
 | 050 | dados | despachada em 2026-12-12 |
-| 053 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
+- 053 (commit 514ac51): revisão despachada em 2026-12-12.
 - 049 (commit 9c364ac): revisão despachada em 2026-12-12.
 
 
@@ -190,7 +191,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(050, 052, 053 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(050, 052 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
