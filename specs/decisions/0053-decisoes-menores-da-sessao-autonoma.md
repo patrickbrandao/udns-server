@@ -60,6 +60,9 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
 - **URLs da configuração (2026-12-11, revisão da tarefa 011):** `backup.s3.endpoint` e `https.acme.directory` não
   aceitam usuário, senha, query nem fragmento. Uma mensagem de erro sobre URL mostra no máximo o esquema e o host, e
   uma mensagem de erro de sintaxe YAML nunca repete texto do arquivo.
+- **Escutas desligadas (2026-12-11, revisão da tarefa 013):** é erro de configuração desligar ao mesmo tempo as
+  escutas de DNS, HTTP, HTTPS e sincronização. Desligar só a de DNS, ou a de sincronização havendo `sync.peers`,
+  gera aviso.
 
 ## Motivo
 

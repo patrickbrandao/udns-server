@@ -32,7 +32,9 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 013 (f4dda89) e 014 (b514107): revisão conjunta despachada em 2026-12-11.
+Nenhuma em curso.
+
+Revisão da 013 e da 014: aprovadas com achados baixos. Da 013: tarefa 018 (depois da 016). Da 014: aceito sem correção, ver abaixo.
 
 Revisão da 012: aprovada com achados (2 baixos), viraram a tarefa 017 (depois da 005). SQLite e x/crypto passam no teste de dependências.
 
@@ -52,9 +54,16 @@ Revisão da 006: aprovada com achados (1 médio: CSP bloqueia estilo do react-ar
 
 Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008.
 
+## Achados aceitos sem correção
+
+- Revisão da 014, baixo: `splitIndex` (`web/handler.go`) confere o marcador do nonce por texto e não reconhece o
+  elemento dentro de `<script>`, `<title>`, `<textarea>` ou valor de atributo. Justificativa: o `index.html` é escrito
+  no próprio repositório, as duas páginas reais passam, e o teste em navegador (`make check-full`) falha quando o meta
+  não funciona. Um analisador de HTML completo não compensa.
+
 ## Fila da fase
 
-(005, 010, 015, 016 em andamento) → 017 e 007 (depois da 005) → 005 (depois de 004 e 008) → 007.
+(005, 010, 015, 016 em andamento) → 017 e 007 (depois da 005), 018 (depois da 016) → 005 (depois de 004 e 008) → 007.
 Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências
