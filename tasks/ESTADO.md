@@ -53,12 +53,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 022 (commit c517ef8): revisão despachada em 2026-12-12.
 - 034 (commit 1a42b30): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 031, 033, 035, 037.
 
+
+Revisão da 022: aprovada com achados (2 médios: o comando de saúde não é conferido; limites conferidos contra o `.env` e não contra a spec; 5 baixos). Viraram a tarefa 039 (revisor, depois da 031). Confirmado: nenhum teste ou script escreve ou varre fora do repositório/pasta temporária (lido antes de executar; nenhum `.udns-probe*` na máquina); `make dist VERSION=0.0.1` reproduzível, binários estáticos, `version` correto nas duas plataformas; critério da F0 no Docker provado pelo `make containers` em `c517ef8` (healthy em ~1,05 s, parada em 182 a 195 ms, código 0); 17 defeitos plantados pegos; `make check-full` passou inteiro em 251 s (com `vuln-full`, `web-browser` e `containers`). Incidente do revisor: `docker buildx imagetools inspect` e `docker manifest inspect` consultaram o Docker Hub com o nome `udnsr022/udns-server` (o nome do projeto saiu da máquina; nada foi publicado). Regra nova nos despachos: nenhuma consulta a registro com nome do projeto.
 
 Revisão da 028: aprovada com achados (3 baixos: sobras de sondagem com conteúdo apagadas, texto sobre link posto depois da partida, falta teste com os literais dos tetos). Viraram a tarefa 038 (dados, depois da 033). Provado em macOS e Linux: nenhum caminho escreve, trunca, renomeia ou apaga fora da pasta de logs por link simbólico (27 casos pelo binário, 20000 aberturas em corrida); 45 mutações; `make check` passou. Hard link não é barrado: decisão em D-0053.
 
@@ -131,7 +132,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(031, 033, 035, 037 em andamento); fila: 038 (dados, depois da 033). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(031, 033, 035, 037 em andamento); fila: 038 (dados, depois da 033), 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
