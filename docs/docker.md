@@ -9,7 +9,7 @@ the `Dockerfile` at the repository root. For a group of three servers on one mac
 | Item | Value |
 |---|---|
 | Base | `scratch`: the binary, the CA certificates and `/data`; no shell, no package manager |
-| Read-only files | `/etc` and `/usr/local/bin`, owned by root; folders readable by every user, so that the server reads the CA certificates and the `/etc/resolv.conf` and `/etc/hosts` that Docker mounts |
+| Read-only files | `/etc` and `/usr/local/bin`, owned by root, folders readable by every user (see below) |
 | User | 10001, not root |
 | Writable folder | `/data`, a volume with the configuration and the data |
 | Configuration file | `/data/config.yaml` (optional, see [Configuration](configuration.md)) |
@@ -18,6 +18,9 @@ the `Dockerfile` at the repository root. For a group of three servers on one mac
 | Entry point | `udns-server`, with `serve` as the default command |
 | Health check | `udns-server healthcheck`, every 10 seconds |
 | Stop | `SIGTERM`; the server stops within 10 seconds |
+
+The folders of `/etc` are readable by every user, so that the server reads the CA certificates and the
+`/etc/resolv.conf` and `/etc/hosts` that Docker mounts.
 
 The defaults of the image (configuration file, data folder and ports) are part of the binary, chosen when it is
 built, not environment variables: a `config.yaml` in `/data` is never overridden by the image. Any `udns-server`
@@ -30,11 +33,14 @@ docker run --rm ghcr.io/patrickbrandao/udns-server group secret
 
 Run the container with a read-only root and no capabilities. The server needs to write only to `/data`, which must
 be writable by user 10001; a named volume gets the right owner from the image. `--ipc none` leaves out `/dev/shm`,
-a writable tmpfs that Docker otherwise mounts in every container; the server does not use it.
+a writable tmpfs that Docker otherwise mounts in every container. Docker still mounts the message queue file system
+on `/dev/mqueue`, writable by every user: the read-only tmpfs over it and `--ulimit msgqueue=0`, which keeps the
+kernel from creating a POSIX message queue, close it. The server uses neither shared memory nor message queues.
 
 ```sh
 docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privileges:true --ipc none \
   --tmpfs /run:rw,noexec,nosuid,nodev --tmpfs /tmp:rw,noexec,nosuid,nodev \
+  --tmpfs /dev/mqueue:ro,noexec,nosuid,nodev,size=4k,mode=0555 --ulimit msgqueue=0 \
   --cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
   --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
   -v udns-data:/data -p 53:2053/udp -p 53:2053/tcp \

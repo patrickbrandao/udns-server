@@ -83,10 +83,13 @@ The image has no shell: `docker compose exec` runs only `udns-server` commands, 
 ## Containers
 
 Every container runs as user 10001 with a read-only root, no capabilities and `no-new-privileges`, tmpfs on `/run`
-and `/tmp` (`noexec,nosuid,nodev`), no `/dev/shm` (`ipc: none`), 1 CPU, 256 MB of memory without swap, 256 processes, 4096 (soft) and 8192 (hard)
-open files, and the `local` log driver with 3 files of 10 MB. Only `/data`, a named volume per server, is writable,
-besides the tmpfs on `/run` and `/tmp`. `docker compose config` shows the limits of every service. To change a limit
-or a port for one run, set its `DEV_*` variable in the shell, which takes precedence over `.env`:
+and `/tmp` (`noexec,nosuid,nodev`), no `/dev/shm` (`ipc: none`), 1 CPU, 256 MB of memory without swap, 256
+processes, 4096 (soft) and 8192 (hard) open files, and the `local` log driver with 3 files of 10 MB. Docker mounts
+the message queue file system on `/dev/mqueue`, writable by every user, even with `ipc: none`: an empty read-only
+tmpfs covers it, and the `msgqueue` limit of 0 keeps the kernel from creating a POSIX message queue. Only `/data`, a
+named volume per server, is writable, besides the tmpfs on `/run` and `/tmp`. `docker compose config` shows the
+limits of every service. To change a limit or a port for one run, set its `DEV_*` variable in the shell, which takes
+precedence over `.env`:
 
 ```sh
 DEV_MEM_LIMIT=512m DEV1_HTTP_PORT=12180 docker compose up -d

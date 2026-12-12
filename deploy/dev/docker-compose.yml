@@ -24,9 +24,14 @@ x-server: &server
     nofile:
       soft: ${DEV_NOFILE_SOFT:?set DEV_NOFILE_SOFT in .env}
       hard: ${DEV_NOFILE_HARD:?set DEV_NOFILE_HARD in .env}
+    # No POSIX message queues: the kernel refuses to create one, by mq_open or by a file
+    # in /dev/mqueue. The server does not use them.
+    msgqueue: 0
   # Read-only root, unprivileged user, no capabilities. Writes go only to /data and to the
   # tmpfs on /run and /tmp. A private IPC namespace without /dev/shm: the writable 64 MB
-  # tmpfs that Docker mounts there by default does not exist.
+  # tmpfs that Docker mounts there by default does not exist. Docker still mounts the
+  # message queue file system, writable by every user, on /dev/mqueue; an empty read-only
+  # tmpfs covers it.
   read_only: true
   user: "10001:10001"
   cap_drop: [ALL]
@@ -36,6 +41,7 @@ x-server: &server
   tmpfs:
     - /run:rw,noexec,nosuid,nodev,size=16m
     - /tmp:rw,noexec,nosuid,nodev,size=16m
+    - /dev/mqueue:ro,noexec,nosuid,nodev,size=4k,mode=0555
   logging:
     driver: local
     options:

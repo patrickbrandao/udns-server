@@ -9,6 +9,33 @@
 *.jks
 secrets/
 
+# --- Chaves, certificados e credenciais (specs/003, "Arquivos fora do Git") ---
+# Valem em qualquer pasta. Um arquivo de teste que precise de um destes (por exemplo, um
+# certificado em testdata/) ganha exceção própria, com o caminho completo, aqui e no
+# .dockerignore, como a do web/.npmrc: !/internal/<pacote>/testdata/<arquivo>.crt
+*.crt
+*.cer
+*.der
+*.p8
+*.keystore
+*.kdbx
+*.token
+id_rsa
+id_dsa
+id_ecdsa
+id_ecdsa_sk
+id_ed25519
+id_ed25519_sk
+.netrc
+.pgpass
+.git-credentials
+credentials.json
+htpasswd
+.htpasswd
+# .npmrc pode guardar token de registro; o da interface é versionado e não tem segredo.
+.npmrc
+!/web/.npmrc
+
 # --- Dados e volumes locais ---
 /data/
 /volumes/

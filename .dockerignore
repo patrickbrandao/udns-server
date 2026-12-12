@@ -23,6 +23,32 @@
 **/*.jks
 **/secrets
 
+# Keys, certificates and credentials. A test file that needs one gets an exception with its
+# full path, here and in .gitignore, like the one for web/.npmrc below.
+**/*.crt
+**/*.cer
+**/*.der
+**/*.p8
+**/*.keystore
+**/*.kdbx
+**/*.token
+**/id_rsa
+**/id_dsa
+**/id_ecdsa
+**/id_ecdsa_sk
+**/id_ed25519
+**/id_ed25519_sk
+**/.netrc
+**/.pgpass
+**/.git-credentials
+**/credentials.json
+**/htpasswd
+**/.htpasswd
+# An .npmrc may hold a registry token. The one of the web interface is versioned, holds no
+# secret, and the Dockerfile needs it.
+**/.npmrc
+!web/.npmrc
+
 # Local data (the folders /data, /volumes, /backups and /tmp of the root are already out)
 **/*.db
 **/*.db-shm
@@ -57,7 +83,7 @@ web/dist
 web/coverage
 **/*.tsbuildinfo
 
-# Caches, tools, editors, operating system and agents
+# Caches, tools, editors, operating system, agents and local material
 **/.cache
 **/.idea
 **/.vscode
@@ -66,3 +92,4 @@ web/coverage
 **/.claude
 **/CLAUDE.local.md
 **/.git
+**/.grill
