@@ -31,15 +31,16 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 020 | dados | despachada em 2026-12-12 |
+| 010 | revisor | pronta no commit local `9a49a7c` (branch `worktree-agent-a29d670c8ddf34959`), não enviada: o lint endurecido acusa G101 em `internal/config/hardening_test.go:103`. Correção pedida ao agente da 021; depois, retomar o agente da 010 (rebase, `make check`, `make check-selftest`, push) |
+| 020 | dados | despachada em 2026-12-12; acréscimos: tetos das filas de saída e teste de memória instável |
+| 021 | api | despachada em 2026-12-12 (segurança, prioridade); faz antes o commit do G101 |
 | 023 | api | despachada em 2026-12-12 |
-| 010 | revisor | despachada em 2026-12-11 |
-| 021 | api | despachada em 2026-12-12 (segurança, prioridade) |
 
 ## Revisões pendentes
 
-- 015 (commit bcb5cc9): revisão despachada em 2026-12-12.
 - 019 (commit b1510c6): revisão despachada em 2026-12-12.
+
+Revisão da 015: aprovada com achados (2 médios: cobrança de memória inflada pelo pool descarta registros de segurança; `TestServe` instável em `cmd/`; 8 baixos). Viraram a tarefa 024 (dados, depois da 020); dois pontos foram passados ao agente da 020 (tetos das filas de saída e teste de memória instável); o `TestServe` instável entra na tarefa de `cmd/` a criar com a revisão da 019. Sem falha de segurança aberta.
 
 Revisão da 007: aprovada com achados (1 alto: `/etc` ilegível para o usuário 10001 na imagem; 3 baixos), viraram a tarefa 023. Critério de Docker da F0 provado pelo revisor: três `healthy` em 12,8 s, logs iguais nos dois destinos, parada em 0,44 a 0,55 s com código 0.
 
@@ -80,8 +81,12 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 020, 021, 023 em andamento) → 022 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois
-da 010 e da 023) → fim da fase.
+(010, 020, 021, 023 em andamento) → 024 (dados, depois da 020) → tarefa de `cmd/` com o `TestServe` instável e os
+achados da revisão da 019 → 022 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010 e
+da 023) → fim da fase.
+
+Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
+depois do commit estar no `origin/main`.
 
 ## Pendências
 

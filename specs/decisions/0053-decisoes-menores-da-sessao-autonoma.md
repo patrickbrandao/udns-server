@@ -93,6 +93,10 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   Nomes de campo que indicam segredo são redigidos; chave repetida ou reservada é renomeada.
 - **Variáveis do Compose (2026-12-12, revisão da tarefa 007):** o prefixo `UDNS_` fica só para o que o binário lê.
   Variável do `.env` que só o Compose usa (imagem, limites, portas do grupo de desenvolvimento) tem o prefixo `DEV_`.
+- **Arquivos de log sob pressão (2026-12-12, revisão da tarefa 015):** registros de consulta e de debug nunca causam
+  a exclusão de arquivo de serviço ou de segurança; sem espaço, são descartados e contados. O prazo de specs/004 vale
+  também quando a rotação falha: o arquivo ativo vencido é truncado. Cada teto de memória de fila comporta a
+  capacidade em registros da própria fila com registros de até 1 KiB. Um registro tem no máximo 64 campos.
 
 ## Motivo
 
