@@ -6,7 +6,7 @@ reservada-em:
 papel: revisor
 fase: F0
 spec: specs/003-infraestrutura-e-operacao.md
-depende-de: ["010"]
+depende-de: ["010", "023"]
 arquivos: [Makefile, scripts/, test/, docs/development.md, AGENTS.md, CHANGELOG.md]
 ---
 
@@ -33,6 +33,9 @@ que specs/003 pede para os contêineres, e o comando que gera os artefatos de ca
    - dentro do processo (contêiner auxiliar com `--pid=container:...`): `/proc/1/status` com Uid 10001, `CapEff`
      zerado e `NoNewPrivs` 1; raiz montada `ro`;
    - imagem: `Config.User` 10001:10001, sem shell, binário não gravável, bases fixadas por digest no `Dockerfile`;
+   - como usuário 10001, com as opções do Compose e na rede do grupo: o arquivo de CA é lido, `/etc/resolv.conf` é
+     lido, o nome de outro servidor do grupo resolve, e a escrita fora de `/data`, `/run` e `/tmp` é negada,
+     inclusive em `/dev/shm`;
    - nenhum segredo com valor no `.env` nem nos arquivos Compose: variáveis `*SECRET*`, `*PASSWORD*` e `*KEY*` usam
      `${VAR:?...}`; sem `.env.local`, `docker compose config` sai com código diferente de 0 e cita as três;
    - critério de saída da F0: cada servidor escreve a linha `started` na saída padrão e em `/data/logs/service.log`,

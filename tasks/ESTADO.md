@@ -37,8 +37,9 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 007 (commit 6992670): revisão despachada em 2026-12-12.
 - 015 (commit bcb5cc9): revisão despachada em 2026-12-12.
+
+Revisão da 007: aprovada com achados (1 alto: `/etc` ilegível para o usuário 10001 na imagem; 3 baixos), viraram a tarefa 023. Critério de Docker da F0 provado pelo revisor: três `healthy` em 12,8 s, logs iguais nos dois destinos, parada em 0,44 a 0,55 s com código 0.
 
 Revisão da 018: aprovada, sem achados.
 
@@ -77,8 +78,8 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 019, 020, 021 em andamento) → 022 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois
-da 010) → fim da fase.
+(010, 019, 020, 021 em andamento) → 023 (api, aguardando vaga) → 022 (revisor: limites dos contêineres no
+`make check-full`, `make dist`; depois da 010 e da 023) → fim da fase.
 
 ## Pendências
 

@@ -91,6 +91,8 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   cabe é descartado e contado. O teto da fila geral é de 64 MiB, para que os 65536 registros de specs/014 caibam com
   registros de até 1 KiB; o da fila de segurança é de 4 MiB. Em syslog por UDP a mensagem tem no máximo 2048 bytes.
   Nomes de campo que indicam segredo são redigidos; chave repetida ou reservada é renomeada.
+- **Variáveis do Compose (2026-12-12, revisão da tarefa 007):** o prefixo `UDNS_` fica só para o que o binário lê.
+  Variável do `.env` que só o Compose usa (imagem, limites, portas do grupo de desenvolvimento) tem o prefixo `DEV_`.
 
 ## Motivo
 
