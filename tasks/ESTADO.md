@@ -58,19 +58,21 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 045 | api | despachada em 2026-12-12 |
+| 046 | revisor | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 039 (commit fe13e2d): revisão despachada em 2026-12-12.
 - 042 (commit 749f096): revisão despachada em 2026-12-12.
 - 043 (commit c7eff04): revisão despachada em 2026-12-12.
-- 031 (commit fe22838): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 031: aprovada com achados (2 médios e 4 baixos do `revisor`, tarefa 046; 1 médio do `api`, teste instável de `cmd/udns-server` em darwin sob carga, medido em `fe22838`, antes da 043 — repassado à revisão da 043). As seis proteções novas funcionam e cada uma reprova no selftest quando desfeita (6 mutações). Modos deliberados de aprovar com defeito: variáveis na linha de comando do make (`CHECK_STEPS=`), `TOOLS_DIR` do ambiente com ferramentas falsas (passa pelo gancho), `make -o check check`. Nenhum pulo acidental. Selftest completo numa execução: 39 casos, 3 reprovados pelo teste instável do produto, nenhum pela proteção em teste; 83 min sob carga. `make check` limpo passou (7 min).
 
 Revisão da 044: aprovada, sem achados. 16.284 iscas de segredo com 0 versionáveis, 0 no contexto e 0 no estágio `source`; "Git ignora, build inclui" = 0 em 26.630 iscas; 194 caminhos legítimos, só os 3 de propósito ficam fora; estágio `source` idêntico aos 122 arquivos versionados; as três diferenças declaradas e o exemplo de exceção conferem; `make containers` 14/14. Não rodados na revisão: `make check` inteiro e build sem cache (rodados pelo implementador e pelo gancho).
 
@@ -163,7 +165,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(045 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(045, 046 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
