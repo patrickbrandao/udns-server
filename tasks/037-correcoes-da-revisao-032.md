@@ -1,13 +1,13 @@
 ---
 id: "037"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: sub-agente api (sessão autônoma)
+reservada-em: 2026-12-12
 papel: api
 fase: F0
 spec: specs/003-infraestrutura-e-operacao.md
 depende-de: ["036"]
-arquivos: [.gitignore, .dockerignore, docs/docker.md, docs/development.md, CHANGELOG.md]
+arquivos: [.gitignore, .dockerignore, docs/docker.md, CHANGELOG.md]
 ---
 
 # Correções da revisão da tarefa 032
@@ -36,7 +36,7 @@ arquivos escapa, em qualquer caixa, e a IPC System V está fechada.
    PASTA (`secrets/`, `logs/`) deixam de valer dentro de `cmd/`, `internal/` e `web/src/`; os padrões por NOME de
    arquivo continuam valendo em toda parte. Também hoje ignorados por engano: `id_rsa.go`, `foo.key.go` (código
    com extensão `.go`, `.ts`, `.tsx`, `.md` não é cópia de chave).
-4. `docs/development.md` (ou o cabeçalho dos dois arquivos) explica como versionar um arquivo de TESTE com nome de
+4. O cabeçalho dos dois arquivos e `docs/docker.md` explicam como versionar um arquivo de TESTE com nome de
    segredo em `testdata/` (chave ou certificado de teste): exceção com caminho completo, no fim do arquivo, nos dois
    arquivos. A revisão confirmou que funciona com `server.crt`.
 
