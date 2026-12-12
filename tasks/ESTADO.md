@@ -51,16 +51,20 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 031 | revisor | despachada em 2026-12-12 |
 | 038 | dados | despachada em 2026-12-12 |
+| 040 | api | prioridade máxima; despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 033 (commit 5b31f25): revisão despachada em 2026-12-12.
-- 037 (commit 2766e80): revisão despachada em 2026-12-12.
 - 035 (commit 7633bce): revisão despachada em 2026-12-12.
 
 
-A revisar quando chegarem: 031, 038.
+A revisar quando chegarem: 031, 038, 040.
 
+
+Revisão da 037: aprovada com achados. Nenhum nome de segredo da tarefa nem de specs/003 chega ao Git ou ao contexto do build (9.239 iscas, 0 escapes); a exceção de arquivos de código não abre caminho real para segredo; `make check` passou. Achados: arquivos que não são código ignorados em silêncio dentro de pastas `secrets/` e `logs/` do código-fonte (média/baixa; a regra fica do lado seguro e o `make check` passa a acusar: item 9 da tarefa 039); quatro baixos na tarefa 041.
+
+A IMAGEM NÃO CONSTRÓI NO MAIN DESDE `5b31f25` (tarefa 033), achado alto da revisão da 037: dois testes de `internal/log` leem `docs/logging.md`, fora do contexto do build; `make containers`, `make check-full` e `make dev-up` falham; `make check` passa. Tarefa 040, prioridade máxima (despachada antes de a reserva subir, pela urgência). A 033 NÃO foi revertida (specs/002 manda reverter primeiro): o `make check` do `main` passa, a reversão desfaria a correção de memória dos logs e colidiria com a 038 em andamento nos mesmos arquivos; a correção é de poucas linhas fora do produto. As provas que o implementador da 037 relatou ("194/194", "a imagem constrói") eram de antes do rebase final e não valiam no commit entregue: os despachos passam a exigir as provas depois do último rebase. Enquanto a 040 não entrar, nenhuma verificação de F0 no Docker vale.
 
 Revisão da 034: aprovada com achados (4 baixos, nenhum de segurança). A falha do BOM duplo está FECHADA: os dois arquivos de reprodução recusados em 1:1; 2229 posições de U+FEFF recusadas; 110 arquivos pelo binário e 110 SIGHUP sem vazamento; teste diferencial independente com 600 mil documentos e 2,9 milhões de nós sem divergência de posição; `make check` passou. Achados 1 a 3 (posição de mensagem com CR/NEL/LS/PS, tag `!`, mensagem de `%YAML 1.2`) acrescentados à tarefa 035 por mensagem ao agente (itens 10 a 12); o 4 (U+FEFF por variável ou escape) já é o item 9 da 035. Se a 035 chegar sem eles, abrir tarefa.
 
@@ -137,7 +141,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(031, 038 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(031, 038, 040 em andamento); fila: 039 (revisor, depois da 031), 041 (api, depois da 040). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

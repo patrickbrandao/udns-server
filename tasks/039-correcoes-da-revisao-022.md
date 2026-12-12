@@ -40,6 +40,17 @@ fica provado pelo `make containers`.
 8. Nenhum script ou teste consulta registro de imagens com um nome que contenha o nome do projeto (na revisão,
    `docker buildx imagetools inspect` com `<prefixo>/udns-server` consultou o Docker Hub). `docs/development.md`
    diz que `make image` não publica e como inspecionar a imagem só localmente.
+9. (Revisão da tarefa 037, média/baixa.) Dentro de `cmd/`, `internal/` e `web/src/`, uma pasta `secrets/` ou
+   `logs/` só deixa passar arquivos de código; o resto (`fixtures.json`, `__snapshots__/*.snap`,
+   `testdata/vector.json`, `.svg`, `.yaml`) é ignorado em silêncio: `git add -A` pula sem aviso, e o gancho, que
+   verifica uma cópia limpa do commit, só acusa se o teste importar o arquivo. A regra do `.gitignore` fica como
+   está (lado seguro). O `make check` ganha uma etapa que reprova quando existe, em `cmd/`, `internal/`, `web/src/`
+   ou `test/`, um arquivo ignorado pelo Git que não seja saída gerada conhecida (`node_modules`, `dist`, caches,
+   cobertura), dizendo o caminho, o padrão que o ignora (`git check-ignore -v`) e como abrir a exceção por caminho
+   (seção de `docs/docker.md`). Um caso no autoteste: `web/src/pages/logs/fixtures.json` plantado reprova; com a
+   exceção por caminho, passa. A etapa não lê o conteúdo dos arquivos nem os imprime.
+10. A imagem quebrou duas vezes sem o `make check` acusar (tarefas 036 e 040). Se a tarefa 031 não tiver entregue a
+   construção do estágio `test` dentro do `make check`, ela entra aqui.
 
 Aceito como está: `make dev-up` gera o `.env.local` de teste quando ele não existe (0600, sem imprimir valores).
 
