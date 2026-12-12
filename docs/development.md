@@ -7,8 +7,9 @@ a Git hook runs it on the pushed commits before each push.
 
 - Go, at the version in `go.mod` (an older Go downloads it on its own through `GOTOOLCHAIN=auto`)
 - Node.js and npm, once the web interface exists in `web/`
-- Docker, running: `make check` runs the Go tests on Linux in a container, and `make check-full` builds the image and
-  starts the development group. Without Docker the check fails; it is never skipped
+- Docker, running, with BuildKit (`docker buildx`): `make check` runs the Go tests on Linux in a container and builds
+  the test stage of the image, and `make check-full` builds the image and starts the development group. Without
+  Docker the check fails; it is never skipped
 - Google Chrome, for `make check-full` (or `CHROME_PATH` pointing to Chrome or Chromium)
 - Git and network access: Go modules, npm packages, the Linux test image (first use only) and the vulnerability
   databases are downloaded
@@ -30,17 +31,30 @@ a Git hook runs it on the pushed commits before each push.
 | `make clean` | Removes `bin/` and `.cache/check/` |
 
 `make check` installs missing tools by itself, so `make tools` is optional. `make check-selftest` works on a scratch
-copy and never changes the repository. Its cases for the `containers` step also run alone, in about a minute:
+copy and never changes the repository; all its cases take about 20 minutes. To run some of them:
+`sh test/check/selftest.sh --list` lists the cases, with what each proves, and `sh test/check/selftest.sh fmt
+hook-pass` runs only those, in the order of the list (the case `baseline`, a whole `make check` on the unchanged copy,
+runs only when named). The cases for the `containers` step also run alone, in about a minute:
 `sh test/check/selftest-containers.sh`.
 
 ## What `make check` runs
 
-The steps run in this order and stop at the first failure, with a line `FAIL [step] reason`.
+The steps run in this order and stop at the first failure, with a line `FAIL [step] reason`. The line
+`check: all steps passed` is printed only when every step passed: `scripts/check-steps.sh` runs the steps as goals of
+a new `make`, which starts without the options of the first one.
+
+Options of `make` that would make a step pass without running it, or hide its failure, are refused before any step
+runs, for every target except `help`: `-i` (`--ignore-errors`), `-n` (`--dry-run`), `-t` (`--touch`), `-q`
+(`--question`) and `-e` (`--environment-overrides`), also when they come from `MAKEFLAGS` or `GNUMAKEFLAGS` in the
+environment, as well as `MAKE` set in the environment and a non-empty `MAKEFILES`. So `make -n check` prints the
+refusal, not a simulation. `-k`, `-s`, `-j` and `-w` are accepted and change nothing: the steps still stop at the
+first failure. `GO`, `NPM` and `NODE` are fixed in the `Makefile`: the programs come from `PATH`.
 
 | Step | Checks |
 |---|---|
 | `fmt` | gofmt on every Go file that Git would version |
 | `tidy` | `go mod tidy -diff`: `go.mod` and `go.sum` must already be tidy |
+| `orphans` | every Go file that Git would version is built by one of the platforms that the other steps build: this machine (with and without the race tag), Linux amd64 and arm64, with their tests. A file that none of them builds, such as one behind `//go:build integration` or named `*_freebsd.go`, would never be compiled, linted or tested; the step lists it. See below |
 | `web-format` | `npm run format:check` (Prettier) |
 | `web-lint` | `npm run lint` (ESLint) |
 | `web-types` | `npm run typecheck` (tsc) |
@@ -50,6 +64,7 @@ The steps run in this order and stop at the first failure, with a line `FAIL [st
 | `lint` | golangci-lint, configured in `.golangci.yml`, three times: for this machine, for Linux amd64 and for Linux arm64. A file built only on Linux (`*_linux.go`, `//go:build linux`) is linted too. Runs with `--allow-parallel-runners`, so another worktree linting at the same time does not fail the step |
 | `test` | `go test -race -shuffle=on` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]` |
 | `coverage` | minimum coverage per package, measured on Linux: 90% or 70%, see below |
+| `image-test` | `docker build --target test`: `go vet` and the Go tests run inside the image build, with only the files of the build context (`.dockerignore`). A test that reads a file the context leaves out passes in `test` and fails here, as it would fail `make image` and `make dev-up`. No image is created (`--output type=cacheonly`); see below |
 | `web-test` | `npm run test:coverage`, then at least 70% of statements in `web/coverage/coverage-summary.json` |
 | `vuln` | govulncheck: known vulnerabilities in code paths that the project calls |
 | `web-audit` | `npm audit`: a vulnerability of any severity fails |
@@ -59,7 +74,7 @@ The steps run in this order and stop at the first failure, with a line `FAIL [st
 The `web-*` steps run only when `web/package.json` exists. The npm dependencies are installed with
 `npm ci --ignore-scripts`: no install script of a dependency runs.
 
-`make check-full` runs `make check`, then:
+`make check-full` runs the steps of `make check`, prints `check: all steps passed`, then runs:
 
 | Step | Checks |
 |---|---|
@@ -67,7 +82,31 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `web-browser` | `npm run test:browser` in `web/`: the built interface in Google Chrome (content security policy, accessibility, layout, keyboard) |
 | `containers` | Builds the image and starts the three servers of `deploy/dev`, then proves the limits of specs/003 and the exit criterion of phase F0 by running them; see below |
 
-Comparison with other DNS servers, long fuzzing, load and network faults join `make check-full` in later phases.
+and prints `check-full: all steps passed`. Comparison with other DNS servers, long fuzzing, load and network faults
+join `make check-full` in later phases.
+
+### Go files built by no checked platform
+
+`scripts/check-go-files.sh` lists, with `go list ./...`, the Go files of every package and of its tests for each
+platform that the steps build: this machine with its default cgo setting and with the race tag (local tests),
+`linux/amd64` and `linux/arm64` without cgo (`compile`, `lint`, `build`), and Linux on the architecture of this machine
+with cgo and the race tag (the Linux tests, in a container on the architecture of the Docker engine). A Go file that
+Git would version and that is in none of these lists fails the step, which says whether a build constraint excludes
+it everywhere or `go list ./...` does not see its folder (`testdata`, names starting with `.` or `_`, a nested module).
+
+The script holds a short list of exceptions: files that no checked platform builds, each with its reason, accepted
+only until the task that removes them is done. Today there is one, `internal/metrics/process_other.go`
+(`//go:build !unix`, which neither darwin nor Linux builds). An exception that is no longer needed (the file is built
+or gone) also fails the step, so the list only shrinks.
+
+### The test stage of the image
+
+`scripts/check-image.sh` builds the stage `test` of the `Dockerfile` with the builder of the current Docker context
+and `--output type=cacheonly`: the result stays only in the build cache of Docker, so the step creates no image, needs
+no name and never collides with another run at the same time. Nothing prunes the cache. The build output is kept in
+`.cache/check/image-test.log` and printed when the build fails. When the build context and the `Dockerfile` are the
+same as in an earlier build that passed, the stage comes from the cache and the tests do not run again (about 10
+seconds); after a change to the Go code or the tests they run again (about a minute on a loaded machine).
 
 ### The containers step
 
@@ -122,11 +161,15 @@ the minimum. A package without statements, such as one with only constants, is s
 
 1. checks out each pushed commit in a clean temporary copy (a shared clone, which reuses the objects of the
    repository, the tools in `.tools/`, the Go caches and the npm cache);
-2. runs `make check` there, on the commit alone, and blocks the push if it fails.
+2. runs `make check` there, on the commit alone, without the variables of `make` that the shell of the push may hold
+   (`MAKEFLAGS`, `MFLAGS`, `GNUMAKEFLAGS`, `MAKEFILES`, `MAKEOVERRIDES`, `MAKELEVEL`, `MAKE`);
+3. blocks the push unless `make check` ends with success and prints `check: all steps passed`.
 
 So uncommitted changes and untracked files never make a push pass: a commit that only compiles with a file you forgot
-to add is blocked. `git push origin other:main` checks `other`, not `HEAD`. The hook adds the time of a fresh
-`npm ci` (a few seconds) to `make check`.
+to add is blocked. `git push origin other:main` checks `other`, not `HEAD`. The hook adds to `make check` the time of
+a fresh `npm ci` in the copy: measured between 3 and 26 seconds with the npm cache already filled (7 and 48 seconds
+for the same install in `make tools`), more on a loaded machine. The build context of the `image-test` step is also
+sent again from the copy.
 
 | Pushed ref | What the hook does |
 |---|---|
@@ -201,9 +244,14 @@ pinned in `web/package-lock.json`.
 - **web-browser:** install Google Chrome or set `CHROME_PATH`; otherwise, the output lists each problem found.
 - **containers:** each line of the failing part names the service and the item. To run the step alone:
   `make containers`.
+- **orphans:** build the file for Linux or for this machine, or remove it. A file meant for another system has no
+  place in the repository: the product runs only on Linux (D-0027).
+- **image-test:** the output of the build is printed. A test that passes in `test` and fails here usually reads a file
+  that `.dockerignore` or the `COPY` lines of the `Dockerfile` leave out: read it from `testdata/` in its package, or
+  add the file to the build context in the task that changes those files.
 - **secrets:** remove the secret from the file and replace it, since it may already have leaked. If the finding is a
-  false positive, add the fingerprint printed by gitleaks to `.gitleaksignore` (a common file), or mark the line with
-  a `gitleaks:allow` comment.
+  false positive, add the fingerprint printed by gitleaks to `.gitleaksignore` (a common file, changed only by a task
+  that lists it). An inline allow comment of gitleaks silences nothing: the scans run with `--ignore-gitleaks-allow`.
 
 ### Fake keys in tests
 

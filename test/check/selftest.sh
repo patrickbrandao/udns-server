@@ -1,20 +1,106 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010 and 022), and that the pre-push hook checks
-# exactly the pushed commits. The cases of the containers step are in
+# defect class they must catch (tasks 002, 010, 022 and 031), and that the pre-push hook
+# checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, which also runs alone.
 #
-# Usage: make check-selftest   (or: sh test/check/selftest.sh)
+# Usage:
+#   make check-selftest                     every case, in order (the default)
+#   sh test/check/selftest.sh               the same
+#   sh test/check/selftest.sh --list        the names of the cases, with what each proves
+#   sh test/check/selftest.sh <case>...     only these cases, in the order of --list
 #
 # Works on a scratch copy of the files Git would version, so the repository is never
 # touched. Each case starts from a clean copy, injects one defect and expects the check
-# to stop with "FAIL [<step>]". Needs what make check needs (Go, Node.js, Docker running,
-# network) plus Google Chrome (or CHROME_PATH) for the browser case. The vulnerability
-# cases download an old golang.org/x/crypto into the Go module cache. Slow: some cases run
-# a whole make check or make check-full.
+# to stop with "FAIL [<step>]". The case baseline proves that make check passes on the
+# unchanged copy; when cases are chosen, it runs only if it is named. Needs what make
+# check needs (Go, Node.js, Docker running, network) plus Google Chrome (or CHROME_PATH)
+# for the browser case. The vulnerability cases download an old golang.org/x/crypto into
+# the Go module cache. Slow: some cases run a whole make check or make check-full; all of
+# them take about 20 minutes.
 #
 # SELFTEST_KEEP=1 keeps the scratch copy.
 set -eu
+
+# name|what the case proves. The order is the order of the runs.
+case_table='baseline|make check passes on the unchanged copy
+fmt|a file not formatted by gofmt fails [fmt]
+tidy|go.mod not tidy fails [tidy]
+orphan-tag|a file behind //go:build integration, with compile and lint errors, fails [orphans]
+orphan-os|a *_freebsd.go file in a folder of its own fails [orphans]
+orphan-stale|an exception of scripts/check-go-files.sh that is no longer needed fails [orphans]
+compile-arm64|a compilation error only on linux/arm64 fails [compile]
+lint|an unchecked error fails [lint]
+lint-linux|the same defect in a file built only on Linux fails [lint]
+lint-exceptions|errorlint, gosec G101 in a test and gosec G304 in internal/config are reported
+test|a failing test fails [test]
+test-linux|a test that fails only on Linux fails [test-linux]
+docker-down|Docker not running fails [test-linux]
+coverage|83% in a package that needs 90% fails [coverage]
+coverage-linux-file|a file built only on Linux, without tests, fails [coverage]
+coverage-linux-package|a package built only on Linux, without tests, fails [coverage]
+image-context|a test that reads a file outside the build context fails [image-test]
+budget|the first-access budget test skipped fails [web-budget]
+npm-scripts|make web-deps never runs an install script of npm
+vuln|a reached known vulnerability fails [vuln]
+vuln-imported|a vulnerable imported package passes make check and fails [vuln-full]
+make-options|make -i, -n, -t, -q, -e (also in MAKEFLAGS or GNUMAKEFLAGS), MAKE and MAKEFILES never print the success line; -k stops at the first failure
+secret|a GitHub token fails [secrets]
+secret-history|a token committed and then deleted fails [secrets]
+allowlist|the allowlist of scripts/gitleaks.toml stays narrow
+allow-comment|a gitleaks:allow comment does not silence a finding, in the files or in the history
+browser|an inline script blocked by the content security policy fails [web-browser]
+hook-pass|the hook lets a passing commit through, even with MAKEFLAGS=-i in the shell
+hook-failing-head|the hook blocks a failing HEAD
+hook-untracked|the hook blocks a commit that only passes with an untracked file
+hook-not-head|the hook blocks a broken commit that is not HEAD (bad:main)
+hook-tag-unchecked|the hook checks a tag on a commit that is not in main
+hook-tag-in-main|the hook lets a tag on a commit already in main through without a new check
+hook-rewrite|the hook blocks a forced push that rewrites main
+hook-delete-main|the hook blocks deleting main
+hook-delete-branch|the hook lets deleting another branch through
+hook-make-options|the hook clears MAKEFLAGS, MAKE and MAKEFILES of the shell
+hook-success-line|the hook blocks a commit whose make check ends without its success line
+containers|the cases of test/check/selftest-containers.sh'
+
+all_cases=$(printf '%s\n' "$case_table" | cut -d'|' -f1)
+
+usage() {
+	echo "usage: $0 [--list | <case>...]" >&2
+	exit 2
+}
+
+selected=""
+if [ "$#" -gt 0 ]; then
+	case $1 in
+	--list)
+		[ "$#" -eq 1 ] || usage
+		printf '%s\n' "$case_table" | awk -F'|' '{ printf "%-24s %s\n", $1, $2 }'
+		exit 0
+		;;
+	-h | --help) usage ;;
+	esac
+	for c in "$@"; do
+		if ! printf '%s\n' "$all_cases" | grep -qxF -- "$c"; then
+			echo "selftest: unknown case $c; see $0 --list" >&2
+			exit 2
+		fi
+	done
+	selected=" $* "
+fi
+
+# selected_case <name>: true when the case runs.
+selected_case() {
+	[ -z "$selected" ] && return 0
+	case $selected in
+	*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+
+# make check-selftest runs this script from make: its options and variables stay out of
+# the cases, which set them only where a case needs them.
+unset MAKEFLAGS MFLAGS GNUMAKEFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL MAKE
 
 root=$(git rev-parse --show-toplevel)
 tools_dir=${TOOLS_DIR:-$root/.tools}
@@ -116,31 +202,119 @@ randhex() {
 	LC_ALL=C tr -dc '0-9a-f' </dev/urandom | head -c "$1"
 }
 
-echo "selftest: baseline, make check must pass on the unchanged copy"
-if ! run_target check; then
-	echo "selftest: the baseline fails; fix make check first. Last lines:"
-	tail -n 30 "$log" | sed 's/^/    | /'
-	exit 1
-fi
-ok "baseline passes"
+# github_token prints a token of the GitHub rule of gitleaks, made at run time, so that no
+# secret is stored in the repository.
+github_token() {
+	printf 'ghp_%s' "$(rand 36)"
+}
 
-# --- Formatting -----------------------------------------------------------------------
-mkdir -p internal/zzselftest
-printf 'package zzselftest\n\n// F is badly formatted.\nfunc   F( ) int { return 1 }\n' >internal/zzselftest/fmt.go
-expect_fail "formatting" fmt
+# The comment that gitleaks would read as "allow this line", built at run time so that the
+# repository never holds it.
+allow_comment="gitleaks"":allow"
 
-# --- go.mod not tidy (task 010, item 10) -------------------------------------------------
-# The module still imports go.yaml.in/yaml/v4, whose requirement is removed.
-sed '/go.yaml.in\/yaml\/v4/d' go.mod >go.mod.new && mv go.mod.new go.mod
-expect_fail "go.mod not tidy" tidy
-
-# --- Compilation error only on linux/arm64, in a package that no main imports (item 2) --
-mkdir -p internal/zzselftest
-cat >internal/zzselftest/doc.go <<'EOF'
+zz_doc() {
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/doc.go <<'EOF'
 // Package zzselftest holds defects injected by test/check/selftest.sh.
 package zzselftest
 EOF
-cat >internal/zzselftest/arm64.go <<'EOF'
+}
+
+zz_failing_test() {
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/zz_test.go <<'EOF'
+package zzselftest
+
+import "testing"
+
+func TestDeliberateFailure(t *testing.T) {
+	t.Fatal("selftest: deliberate failure")
+}
+EOF
+}
+
+# --- Baseline ---------------------------------------------------------------------------
+case_baseline() {
+	echo "selftest: baseline, make check must pass on the unchanged copy"
+	if ! run_target check; then
+		echo "selftest: the baseline fails; fix make check first. Last lines:"
+		tail -n 30 "$log" | sed 's/^/    | /'
+		exit 1
+	fi
+	if ! grep -qx 'check: all steps passed' "$log"; then
+		echo "selftest: the baseline passed without the line \"check: all steps passed\"; last lines:"
+		tail -n 30 "$log" | sed 's/^/    | /'
+		exit 1
+	fi
+	ok "baseline passes"
+}
+
+# --- Formatting -----------------------------------------------------------------------
+case_fmt() {
+	mkdir -p internal/zzselftest
+	printf 'package zzselftest\n\n// F is badly formatted.\nfunc   F( ) int { return 1 }\n' >internal/zzselftest/fmt.go
+	expect_fail "formatting" fmt
+}
+
+# --- go.mod not tidy (task 010, item 10) -------------------------------------------------
+case_tidy() {
+	# The module still imports go.yaml.in/yaml/v4, whose requirement is removed.
+	sed '/go.yaml.in\/yaml\/v4/d' go.mod >go.mod.new && mv go.mod.new go.mod
+	expect_fail "go.mod not tidy" tidy
+}
+
+# --- Go files built by no checked platform (task 031, item 3) ---------------------------
+# The file compiles nowhere (undefinedSymbol) and has a lint finding (errcheck), but no
+# step builds it: only [orphans] sees it.
+case_orphan_tag() {
+	zz_doc
+	cat >internal/zzselftest/integration.go <<'EOF'
+//go:build integration
+
+package zzselftest
+
+import "os"
+
+// Broken does not compile and ignores the error of os.Remove.
+func Broken() int {
+	os.Remove("x")
+	return undefinedSymbol
+}
+EOF
+	expect_fail "file behind //go:build integration" orphans "internal/zzselftest/integration.go (a build constraint"
+}
+
+case_orphan_os() {
+	mkdir -p internal/zzfreebsd
+	cat >internal/zzfreebsd/sock_freebsd.go <<'EOF'
+// Package zzfreebsd holds defects injected by test/check/selftest.sh.
+package zzfreebsd
+
+// Broken does not compile.
+func Broken() int { return undefinedSymbol }
+EOF
+	expect_fail "*_freebsd.go in a folder of its own" orphans "internal/zzfreebsd/sock_freebsd.go"
+}
+
+case_orphan_stale() {
+	# internal/zzselftest/doc.go is built on every platform: an exception for it is not
+	# needed.
+	zz_doc
+	awk '{ print } /^exceptions=.$/ { print "internal/zzselftest/doc.go" }' \
+		scripts/check-go-files.sh >scripts/check-go-files.sh.new
+	mv scripts/check-go-files.sh.new scripts/check-go-files.sh
+	if ! grep -qx 'internal/zzselftest/doc.go' scripts/check-go-files.sh; then
+		bad "stale exception: could not add an exception to scripts/check-go-files.sh"
+		reset_copy
+		return
+	fi
+	expect_fail "stale exception" orphans "no longer needed"
+}
+
+# --- Compilation error only on linux/arm64, in a package that no main imports (item 2) --
+case_compile_arm64() {
+	zz_doc
+	cat >internal/zzselftest/arm64.go <<'EOF'
 //go:build linux && arm64
 
 package zzselftest
@@ -148,11 +322,13 @@ package zzselftest
 // Broken does not compile.
 func Broken() int { return undefinedSymbol }
 EOF
-expect_fail "compilation error only on linux/arm64" compile "linux/arm64"
+	expect_fail "compilation error only on linux/arm64" compile "linux/arm64"
+}
 
 # --- Lint: an unchecked error (errcheck) ----------------------------------------------
-mkdir -p internal/zzselftest
-cat >internal/zzselftest/lint.go <<'EOF'
+case_lint() {
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/lint.go <<'EOF'
 // Package zzselftest holds defects injected by test/check/selftest.sh.
 package zzselftest
 
@@ -163,15 +339,17 @@ func Remove(name string) {
 	os.Remove(name)
 }
 EOF
-expect_fail "lint" lint
+	expect_fail "lint" lint
+}
 
 # --- Lint: the same defect in a file built only on Linux (item 4) ----------------------
-mkdir -p internal/dns/sock
-cat >internal/dns/sock/doc.go <<'EOF'
+case_lint_linux() {
+	mkdir -p internal/dns/sock
+	cat >internal/dns/sock/doc.go <<'EOF'
 // Package sock holds defects injected by test/check/selftest.sh.
 package sock
 EOF
-cat >internal/dns/sock/sock_linux.go <<'EOF'
+	cat >internal/dns/sock/sock_linux.go <<'EOF'
 //go:build linux
 
 package sock
@@ -183,14 +361,16 @@ func Remove(name string) {
 	os.Remove(name)
 }
 EOF
-# On a Linux machine, the lint of this machine catches it; elsewhere, the lint for Linux.
-if [ "$(go env GOOS)" = linux ]; then where="on this machine"; else where="for linux/"; fi
-expect_fail "lint of a file built only on Linux" lint "$where"
+	# On a Linux machine, the lint of this machine catches it; elsewhere, the lint for Linux.
+	if [ "$(go env GOOS)" = linux ]; then where="on this machine"; else where="for linux/"; fi
+	expect_fail "lint of a file built only on Linux" lint "$where"
+}
 
 # --- Lint: the exceptions removed by task 010 stay removed (item 6) ---------------------
 # errorlint (%v on an error), gosec G101 in a test and gosec G304 in internal/config.
-mkdir -p internal/zzselftest internal/config
-cat >internal/zzselftest/errorf.go <<'EOF'
+case_lint_exceptions() {
+	mkdir -p internal/zzselftest internal/config
+	cat >internal/zzselftest/errorf.go <<'EOF'
 // Package zzselftest holds defects injected by test/check/selftest.sh.
 package zzselftest
 
@@ -201,10 +381,10 @@ func Wrap(err error) error {
 	return fmt.Errorf("wrap: %v", err)
 }
 EOF
-# The value is random, so that gosec finds enough entropy and the repository holds none.
-printf 'package zzselftest\n\nimport "testing"\n\nconst adminPassword = "%s"\n\nfunc TestCred(t *testing.T) {\n\tif adminPassword == "" {\n\t\tt.Fatal("empty")\n\t}\n}\n' \
-	"$(rand 32)" >internal/zzselftest/cred_test.go
-cat >internal/config/zzselftest.go <<'EOF'
+	# The value is random, so that gosec finds enough entropy and the repository holds none.
+	printf 'package zzselftest\n\nimport "testing"\n\nconst adminPassword = "%s"\n\nfunc TestCred(t *testing.T) {\n\tif adminPassword == "" {\n\t\tt.Fatal("empty")\n\t}\n}\n' \
+		"$(rand 32)" >internal/zzselftest/cred_test.go
+	cat >internal/config/zzselftest.go <<'EOF'
 package config
 
 import "os"
@@ -214,38 +394,29 @@ func zzRead(name string) ([]byte, error) {
 	return os.ReadFile(name)
 }
 EOF
-if run_target check; then
-	bad "lint exceptions: make check passed, expected FAIL [lint]"
-elif grep -q "^FAIL \[lint\]" "$log" && grep -q "(errorlint)" "$log" &&
-	grep -q "G101" "$log" && grep -q "G304" "$log"; then
-	ok "lint exceptions: errorlint, gosec G101 in a test and gosec G304 in internal/config are reported:"
-	grep -E "\(errorlint\)|G101|G304" "$log" | sort -u | cut -c1-200 | sed 's/^/    | /'
-else
-	bad "lint exceptions: not every finding was reported at [lint]; last lines:"
-	tail -n 25 "$log" | sed 's/^/    | /'
-fi
-reset_copy
+	if run_target check; then
+		bad "lint exceptions: make check passed, expected FAIL [lint]"
+	elif grep -q "^FAIL \[lint\]" "$log" && grep -q "(errorlint)" "$log" &&
+		grep -q "G101" "$log" && grep -q "G304" "$log"; then
+		ok "lint exceptions: errorlint, gosec G101 in a test and gosec G304 in internal/config are reported:"
+		grep -E "\(errorlint\)|G101|G304" "$log" | sort -u | cut -c1-200 | sed 's/^/    | /'
+	else
+		bad "lint exceptions: not every finding was reported at [lint]; last lines:"
+		tail -n 25 "$log" | sed 's/^/    | /'
+	fi
+	reset_copy
+}
 
 # --- Failing test ---------------------------------------------------------------------
-mkdir -p internal/zzselftest
-cat >internal/zzselftest/zz_test.go <<'EOF'
-package zzselftest
-
-import "testing"
-
-func TestDeliberateFailure(t *testing.T) {
-	t.Fatal("selftest: deliberate failure")
+case_test() {
+	zz_failing_test
+	expect_fail "test" test
 }
-EOF
-expect_fail "test" test
 
 # --- A test that fails only on Linux (item 4) ------------------------------------------
-mkdir -p internal/zzselftest
-cat >internal/zzselftest/doc.go <<'EOF'
-// Package zzselftest holds defects injected by test/check/selftest.sh.
-package zzselftest
-EOF
-cat >internal/zzselftest/zz_linux_test.go <<'EOF'
+case_test_linux() {
+	zz_doc
+	cat >internal/zzselftest/zz_linux_test.go <<'EOF'
 package zzselftest
 
 import "testing"
@@ -254,30 +425,34 @@ func TestDeliberateFailureOnLinux(t *testing.T) {
 	t.Fatal("selftest: deliberate failure on Linux")
 }
 EOF
-expect_fail "test that fails only on Linux" test-linux "deliberate failure on Linux"
+	expect_fail "test that fails only on Linux" test-linux "deliberate failure on Linux"
+}
 
 # --- Docker not running (item 4): the Linux tests fail, they are not skipped -----------
-# In a subshell: a variable set before a function call outlives the call in sh.
-if (
-	DOCKER_HOST=unix:///nonexistent/docker.sock
-	export DOCKER_HOST
-	run_target check
-); then
-	bad "Docker not running: make check passed, expected FAIL [test-linux]"
-elif grep -q "^FAIL \[test-linux\] Docker is not running" "$log"; then
-	ok "Docker not running: make check failed at [test-linux]:"
-	grep "^FAIL \[test-linux\]" "$log" | sed 's/^/    | /'
-else
-	bad "Docker not running: make check did not fail with the expected message; last lines:"
-	tail -n 20 "$log" | sed 's/^/    | /'
-fi
-reset_copy
+case_docker_down() {
+	# In a subshell: a variable set before a function call outlives the call in sh.
+	if (
+		DOCKER_HOST=unix:///nonexistent/docker.sock
+		export DOCKER_HOST
+		run_target check
+	); then
+		bad "Docker not running: make check passed, expected FAIL [test-linux]"
+	elif grep -q "^FAIL \[test-linux\] Docker is not running" "$log"; then
+		ok "Docker not running: make check failed at [test-linux]:"
+		grep "^FAIL \[test-linux\]" "$log" | sed 's/^/    | /'
+	else
+		bad "Docker not running: make check did not fail with the expected message; last lines:"
+		tail -n 20 "$log" | sed 's/^/    | /'
+	fi
+	reset_copy
+}
 
 # --- Coverage: 83% in a package that needs 90% ------------------------------------------
 # internal/dns/... needs 90%; 5 of 6 statements are covered. The same code would pass
 # the 70% minimum of other packages.
-mkdir -p internal/dns/zzselftest
-cat >internal/dns/zzselftest/class.go <<'EOF'
+case_coverage() {
+	mkdir -p internal/dns/zzselftest
+	cat >internal/dns/zzselftest/class.go <<'EOF'
 // Package zzselftest holds defects injected by test/check/selftest.sh.
 package zzselftest
 
@@ -296,7 +471,7 @@ func Class(n int) string {
 	return "e"
 }
 EOF
-cat >internal/dns/zzselftest/class_test.go <<'EOF'
+	cat >internal/dns/zzselftest/class_test.go <<'EOF'
 package zzselftest
 
 import "testing"
@@ -309,20 +484,22 @@ func TestClass(t *testing.T) {
 	}
 }
 EOF
-expect_fail "coverage" coverage
+	expect_fail "coverage" coverage
+}
 
 # --- Coverage: a file built only on Linux, without tests (item 4) ----------------------
 # On this machine the package is 100% covered; on Linux, sock_linux.go adds statements
 # that no test runs.
-mkdir -p internal/dns/sock
-cat >internal/dns/sock/sock.go <<'EOF'
+case_coverage_linux_file() {
+	mkdir -p internal/dns/sock
+	cat >internal/dns/sock/sock.go <<'EOF'
 // Package sock holds defects injected by test/check/selftest.sh.
 package sock
 
 // Double returns 2n.
 func Double(n int) int { return 2 * n }
 EOF
-cat >internal/dns/sock/sock_test.go <<'EOF'
+	cat >internal/dns/sock/sock_test.go <<'EOF'
 package sock
 
 import "testing"
@@ -333,7 +510,7 @@ func TestDouble(t *testing.T) {
 	}
 }
 EOF
-cat >internal/dns/sock/sock_linux.go <<'EOF'
+	cat >internal/dns/sock/sock_linux.go <<'EOF'
 //go:build linux
 
 package sock
@@ -349,11 +526,13 @@ func Kind(n int) string {
 	return "zero"
 }
 EOF
-expect_fail "coverage of a file built only on Linux" coverage "internal/dns/sock.*below minimum"
+	expect_fail "coverage of a file built only on Linux" coverage "internal/dns/sock.*below minimum"
+}
 
 # --- Coverage: a package whose files all build only on Linux, without tests (item 4) ---
-mkdir -p internal/zzlinux
-cat >internal/zzlinux/only_linux.go <<'EOF'
+case_coverage_linux_package() {
+	mkdir -p internal/zzlinux
+	cat >internal/zzlinux/only_linux.go <<'EOF'
 //go:build linux
 
 // Package zzlinux holds defects injected by test/check/selftest.sh.
@@ -367,43 +546,73 @@ func Kind(n int) string {
 	return "other"
 }
 EOF
-expect_fail "coverage of a package built only on Linux" coverage "internal/zzlinux.*below minimum"
+	expect_fail "coverage of a package built only on Linux" coverage "internal/zzlinux.*below minimum"
+}
+
+# --- A test that reads a file outside the build context (task 031, addition) -------------
+# The case of commit 2bc626b: the test passes on this machine and in the Linux container,
+# which see the whole repository, and fails in the test stage of the image, whose context
+# (.dockerignore) leaves README.md out.
+case_image_context() {
+	zz_doc
+	cat >internal/zzselftest/readme_test.go <<'EOF'
+package zzselftest
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestReadsOutsideTheBuildContext(t *testing.T) {
+	if _, err := os.ReadFile(filepath.Join("..", "..", "README.md")); err != nil {
+		t.Fatal(err)
+	}
+}
+EOF
+	expect_fail "test that reads a file outside the build context" image-test "README.md"
+}
 
 # --- Budget of the first access not checked (item 8) ------------------------------------
 # The budget test skips itself when the interface is built: it never runs.
-sed 's/if !Built() {/if Built() {/' web/budget_test.go >web/budget_test.go.new && mv web/budget_test.go.new web/budget_test.go
-expect_fail "first-access budget skipped" web-budget "did not run"
+case_budget() {
+	sed 's/if !Built() {/if Built() {/' web/budget_test.go >web/budget_test.go.new && mv web/budget_test.go.new web/budget_test.go
+	expect_fail "first-access budget skipped" web-budget "did not run"
+}
 
 # --- npm install scripts never run (item 9) ---------------------------------------------
 # A postinstall script in web/package.json would create a file; make check installs the
 # dependencies with --ignore-scripts.
-rm -rf web/node_modules
-node -e '
+case_npm_scripts() {
+	rm -rf web/node_modules
+	node -e '
 const fs = require("fs");
 const pkg = JSON.parse(fs.readFileSync("web/package.json", "utf8"));
 pkg.scripts.postinstall = "node -e \"require(\x27fs\x27).writeFileSync(\x27postinstall-ran\x27, \x27\x27)\"";
 fs.writeFileSync("web/package.json", JSON.stringify(pkg, null, 2) + "\n");
 '
-if ! grep -q '"postinstall"' web/package.json; then
-	bad "npm install scripts: could not add a postinstall script to web/package.json"
-elif ! run_target web-deps; then
-	bad "npm install scripts: make web-deps failed; last lines:"
-	tail -n 20 "$log" | sed 's/^/    | /'
-elif [ -e web/postinstall-ran ]; then
-	bad "npm install scripts: make web-deps ran the postinstall script"
-elif ! grep -q "npm ci --ignore-scripts" "$log"; then
-	bad "npm install scripts: make web-deps did not run npm ci --ignore-scripts; output:"
-	sed 's/^/    | /' "$log"
-else
-	ok "npm install scripts: make web-deps installed the dependencies without running postinstall"
-fi
-reset_copy
+	if ! grep -q '"postinstall"' web/package.json; then
+		bad "npm install scripts: could not add a postinstall script to web/package.json"
+	elif ! run_target web-deps; then
+		bad "npm install scripts: make web-deps failed; last lines:"
+		tail -n 20 "$log" | sed 's/^/    | /'
+	elif [ -e web/postinstall-ran ]; then
+		bad "npm install scripts: make web-deps ran the postinstall script"
+	elif ! grep -q "npm ci --ignore-scripts" "$log"; then
+		bad "npm install scripts: make web-deps did not run npm ci --ignore-scripts; output:"
+		sed 's/^/    | /' "$log"
+	else
+		ok "npm install scripts: make web-deps installed the dependencies without running postinstall"
+	fi
+	reset_copy
+}
 
 # --- Known vulnerability, reached ---------------------------------------------------------
 # golang.org/x/crypto (allowed by D-0024) v0.30.0 has known vulnerabilities in
 # ssh.NewServerConn (GO-2024-3321 and others), reached here from an exported function.
-mkdir -p internal/zzselftest
-cat >internal/zzselftest/vuln.go <<'EOF'
+case_vuln() {
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/vuln.go <<'EOF'
 // Package zzselftest holds defects injected by test/check/selftest.sh.
 package zzselftest
 
@@ -429,7 +638,7 @@ func Accept(c net.Conn, cfg *ssh.ServerConfig) error {
 	return err
 }
 EOF
-cat >internal/zzselftest/vuln_test.go <<'EOF'
+	cat >internal/zzselftest/vuln_test.go <<'EOF'
 package zzselftest
 
 import (
@@ -454,18 +663,20 @@ func TestAcceptRejectsMissingInput(t *testing.T) {
 	}
 }
 EOF
-if ! { go get golang.org/x/crypto@v0.30.0 && go mod tidy; } >"$log" 2>&1; then
-	bad "known vulnerability: could not download golang.org/x/crypto@v0.30.0:"
-	sed 's/^/    | /' "$log"
-	reset_copy
-else
-	expect_fail "known vulnerability" vuln
-fi
+	if ! { go get golang.org/x/crypto@v0.30.0 && go mod tidy; } >"$log" 2>&1; then
+		bad "known vulnerability: could not download golang.org/x/crypto@v0.30.0:"
+		sed 's/^/    | /' "$log"
+		reset_copy
+	else
+		expect_fail "known vulnerability" vuln
+	fi
+}
 
 # --- Known vulnerability in an imported package, not reached (item 5) -------------------
 # make check passes (no vulnerable symbol is reached); make check-full fails.
-mkdir -p internal/zzselftest
-cat >internal/zzselftest/vuln.go <<'EOF'
+case_vuln_imported() {
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/vuln.go <<'EOF'
 // Package zzselftest holds defects injected by test/check/selftest.sh.
 package zzselftest
 
@@ -476,7 +687,7 @@ func Algorithm() string {
 	return ssh.KeyAlgoED25519
 }
 EOF
-cat >internal/zzselftest/vuln_test.go <<'EOF'
+	cat >internal/zzselftest/vuln_test.go <<'EOF'
 package zzselftest
 
 import "testing"
@@ -487,84 +698,225 @@ func TestAlgorithm(t *testing.T) {
 	}
 }
 EOF
-if ! { go get golang.org/x/crypto@v0.30.0 && go mod tidy; } >"$log" 2>&1; then
-	bad "vulnerable imported package: could not download golang.org/x/crypto@v0.30.0:"
-	sed 's/^/    | /' "$log"
+	if ! { go get golang.org/x/crypto@v0.30.0 && go mod tidy; } >"$log" 2>&1; then
+		bad "vulnerable imported package: could not download golang.org/x/crypto@v0.30.0:"
+		sed 's/^/    | /' "$log"
+		reset_copy
+	else
+		# Reaching vuln-full means that every step of make check passed, vuln included.
+		expect_fail_in check-full "vulnerable imported package (make check passes)" vuln-full "check: all steps passed"
+	fi
+}
+
+# --- Options of make that skip steps or ignore failures (task 031, item 1) ----------------
+# With a file not formatted by gofmt, the first step fails. No option may turn that into
+# the line "check: all steps passed" or an exit code 0. -i, -n, -t, -q and -e are refused
+# before any step runs; -k is accepted and changes nothing.
+case_make_options() {
+	mkdir -p internal/zzselftest
+	printf 'package zzselftest\n\n// F is badly formatted.\nfunc   F( ) int { return 1 }\n' >internal/zzselftest/fmt.go
+	# Each line: <expected: refused or fail-fmt>|<variable>|<its value>|<make arguments>
+	while IFS='|' read -r want var value args; do
+		[ -n "$want" ] || continue
+		if [ -n "$var" ]; then
+			assign="$var=$value"
+			label="$assign make $args"
+		else
+			assign="SELFTEST_NONE="
+			label="make $args"
+		fi
+		rc=0
+		# shellcheck disable=SC2086 # args holds several words.
+		env "$assign" make --no-print-directory TOOLS_DIR="$tools_dir" $args >"$log" 2>&1 || rc=$?
+		if [ "$rc" -eq 0 ]; then
+			bad "make options, $label: exit code 0"
+		elif grep -q 'all steps passed' "$log"; then
+			bad "make options, $label: printed a success line; last lines:"
+			tail -n 10 "$log" | sed 's/^/    | /'
+		elif [ "$want" = refused ] && ! grep -qE 'is refused|MAKE is set|MAKEFILES is set' "$log"; then
+			bad "make options, $label: failed, but was not refused; last lines:"
+			tail -n 10 "$log" | sed 's/^/    | /'
+		elif [ "$want" = fail-fmt ] && ! grep -q '^FAIL \[fmt\]' "$log"; then
+			bad "make options, $label: failed, but not at [fmt]; last lines:"
+			tail -n 10 "$log" | sed 's/^/    | /'
+		elif [ "$want" = fail-fmt ] && grep -q '^==> tidy' "$log"; then
+			bad "make options, $label: went on after [fmt] failed"
+		else
+			ok "make options, $label: exit code $rc, no success line ($(grep -m 1 -E 'is refused|is set|^FAIL \[' "$log" | cut -c1-90))"
+		fi
+	done <<EOF
+refused|MAKEFLAGS|-i|check
+refused|MAKEFLAGS|i|check
+refused|MAKEFLAGS|--ignore-errors|check
+refused|MAKEFLAGS|-n|check
+refused|MAKEFLAGS|-t|check
+refused|MAKEFLAGS|-q|check
+refused|MAKEFLAGS|-e|check
+refused|MAKEFLAGS|-k -e|check
+refused|MAKEFLAGS|--environment-overrides --ignore-errors|check
+refused|||-i check
+refused|||--ignore-errors check
+refused|||-n check
+refused|||--dry-run check
+refused|||-t check
+refused|||-q check
+refused|||-e check
+refused|||-i check-full
+refused|||-i fmt
+refused|||-i containers
+refused|||-i image-test
+refused|||-i dist VERSION=0.0.1
+refused|||-i image VERSION=0.0.1
+refused|MAKE|/usr/bin/true|check
+refused|MAKEFILES|selftest.mk|check
+fail-fmt|||-k check
+fail-fmt|MAKEFLAGS|-k|check
+fail-fmt|MAKEFLAGS|-s -k -j4|check
+EOF
+	# GNU make 4 reads GNUMAKEFLAGS (refused there); 3.81 ignores it (the check runs and
+	# fails at [fmt]). Either way: no success line and no exit code 0.
+	rc=0
+	GNUMAKEFLAGS=--ignore-errors make --no-print-directory TOOLS_DIR="$tools_dir" check >"$log" 2>&1 || rc=$?
+	if [ "$rc" -eq 0 ] || grep -q 'all steps passed' "$log"; then
+		bad "make options, GNUMAKEFLAGS=--ignore-errors make check: passed or printed a success line"
+	elif grep -qE 'is refused|^FAIL \[fmt\]' "$log"; then
+		ok "make options, GNUMAKEFLAGS=--ignore-errors make check: exit code $rc, no success line"
+	else
+		bad "make options, GNUMAKEFLAGS=--ignore-errors make check: unexpected output; last lines:"
+		tail -n 10 "$log" | sed 's/^/    | /'
+	fi
 	reset_copy
-else
-	# Reaching vuln-full means that every step of make check passed, vuln included.
-	expect_fail_in check-full "vulnerable imported package (make check passes)" vuln-full "check: all steps passed"
-fi
+}
+
+# ignored_by_git <case> <file>: true, after reporting the case as failed, when Git ignores
+# <file>. The scans read only the files Git would version, so a secret planted in an
+# ignored file would make the case pass without proving anything.
+ignored_by_git() {
+	if git check-ignore -q -- "$2"; then
+		bad "$1: $2 is ignored by Git, so it proves nothing; choose a name that Git versions"
+		reset_copy
+		return 0
+	fi
+	return 1
+}
 
 # --- Secret ---------------------------------------------------------------------------
-# The token is generated at run time, so no secret is stored in the repository.
-token="ghp_$(rand 36)"
-mkdir -p deploy
-printf 'GITHUB_TOKEN=%s\n' "$token" >deploy/selftest.env
-expect_fail "secret" secrets
+case_secret() {
+	ignored_by_git "secret" deploy/selftest-secret.conf && return
+	mkdir -p deploy
+	printf 'GITHUB_TOKEN=%s\n' "$(github_token)" >deploy/selftest-secret.conf
+	expect_fail "secret" secrets
+}
 
 # --- Secret in the history only: committed, then deleted -------------------------------
-mkdir -p deploy
-printf 'GITHUB_TOKEN=%s\n' "$token" >deploy/selftest.env
-git add deploy/selftest.env
-git commit -q -m "selftest: add a secret"
-git rm -q deploy/selftest.env
-git commit -q -m "selftest: delete the secret"
-expect_fail "secret in the history" secrets
+case_secret_history() {
+	ignored_by_git "secret in the history" deploy/selftest-secret.conf && return
+	mkdir -p deploy
+	printf 'GITHUB_TOKEN=%s\n' "$(github_token)" >deploy/selftest-secret.conf
+	git add deploy/selftest-secret.conf
+	git commit -q -m "selftest: add a secret"
+	git rm -q deploy/selftest-secret.conf
+	git commit -q -m "selftest: delete the secret"
+	expect_fail "secret in the history" secrets
+}
 
-# --- The allowlist of scripts/gitleaks.toml is narrow (item 1) ---------------------------
-# Each token contains, or is, one of the test vectors of the allowlist and must still be
-# reported. The values are built at run time, so the repository holds no secret. Each
-# case runs scripts/check-secrets.sh directly (the step [secrets] of make check).
-# expect_leak <case> <rule> <file> <content>
+# expect_leak <case> <rule> <file> <content>: scripts/check-secrets.sh (the step
+# [secrets] of make check) must report <file> with the rule <rule>.
 expect_leak() {
 	name=$1
 	rule=$2
 	file=$3
+	ignored_by_git "$name" "$file" && return
 	mkdir -p "$(dirname "$file")"
 	printf '%s\n' "$4" >"$file"
 	if sh scripts/check-secrets.sh "$gitleaks" >"$log" 2>&1; then
-		bad "allowlist, $name: gitleaks did not report $file"
+		bad "$name: gitleaks did not report $file"
 	elif grep -q "RuleID:[[:space:]]*$rule" "$log"; then
-		ok "allowlist, $name: reported by the rule $rule"
+		ok "$name: reported by the rule $rule"
 	else
-		bad "allowlist, $name: gitleaks failed, but not with the rule $rule; last lines:"
+		bad "$name: gitleaks failed, but not with the rule $rule; last lines:"
 		tail -n 20 "$log" | sed 's/^/    | /'
 	fi
 	reset_copy
 }
-count=0123456789abcdef
-back=fedcba9876543210
-b64=AAECAwQFBgcICQoL
-expect_leak "GitHub token starting with $count" github-pat deploy/token.env \
-	"GITHUB_TOKEN=ghp_$count$(rand 20)"
-pem="OPENSSH PRIVATE KEY"
-expect_leak "OpenSSH private key with $count in a line" private-key deploy/id_selftest \
-	"$(printf -- '-----BEGIN %s-----\nb3BlbnNzaC1rZXktdjEAAAAA%s%s\n%s\n-----END %s-----' \
-		"$pem" "$count" "$(rand 40)" "$(rand 70)" "$pem")"
-expect_leak "hex key ending with $back" generic-api-key deploy/hex.env \
-	"secret_key = \"$(randhex 32)$back\""
-expect_leak "base64 key starting with $b64" generic-api-key deploy/b64.yaml \
-	"api_secret = \"$b64$(rand 24)\""
-expect_leak "password ending with $back" generic-api-key deploy/password.yaml \
-	"password = \"Prod-$(rand 12)-$back\""
-expect_leak "test file, value longer than the allowed one" generic-api-key internal/zzselftest/key_test.go \
-	"$(printf 'package zzselftest\n\nconst apiKey = "%s%s-%s"' "$back" "$back" "$(rand 16)")"
-expect_leak "allowed value outside a test file" generic-api-key internal/zzselftest/key.go \
-	"$(printf 'package zzselftest\n\nconst apiKey = "%s%s-previous"' "$back" "$back")"
+
+# --- The allowlist of scripts/gitleaks.toml is narrow (item 1) ---------------------------
+# Each token contains, or is, one of the test vectors of the allowlist and must still be
+# reported. The values are built at run time, so the repository holds no secret.
+case_allowlist() {
+	count=0123456789abcdef
+	back=fedcba9876543210
+	b64=AAECAwQFBgcICQoL
+	expect_leak "allowlist, GitHub token starting with $count" github-pat deploy/token.conf \
+		"GITHUB_TOKEN=ghp_$count$(rand 20)"
+	pem="OPENSSH PRIVATE KEY"
+	expect_leak "allowlist, OpenSSH private key with $count in a line" private-key deploy/id_selftest \
+		"$(printf -- '-----BEGIN %s-----\nb3BlbnNzaC1rZXktdjEAAAAA%s%s\n%s\n-----END %s-----' \
+			"$pem" "$count" "$(rand 40)" "$(rand 70)" "$pem")"
+	expect_leak "allowlist, hex key ending with $back" generic-api-key deploy/hex.conf \
+		"secret_key = \"$(randhex 32)$back\""
+	expect_leak "allowlist, base64 key starting with $b64" generic-api-key deploy/b64.yaml \
+		"api_secret = \"$b64$(rand 24)\""
+	expect_leak "allowlist, password ending with $back" generic-api-key deploy/password.yaml \
+		"password = \"Prod-$(rand 12)-$back\""
+	expect_leak "allowlist, test file, value longer than the allowed one" generic-api-key internal/zzselftest/key_test.go \
+		"$(printf 'package zzselftest\n\nconst apiKey = "%s%s-%s"' "$back" "$back" "$(rand 16)")"
+	expect_leak "allowlist, allowed value outside a test file" generic-api-key internal/zzselftest/key.go \
+		"$(printf 'package zzselftest\n\nconst apiKey = "%s%s-previous"' "$back" "$back")"
+}
+
+# --- A gitleaks:allow comment silences nothing (task 031, item 2) -------------------------
+case_allow_comment() {
+	expect_leak "allow comment, GitHub token in a file" github-pat deploy/token.conf \
+		"GITHUB_TOKEN=$(github_token) # $allow_comment"
+	expect_leak "allow comment, generic key in a Go test" generic-api-key internal/zzselftest/key_test.go \
+		"$(printf 'package zzselftest\n\nconst apiKey = "%s%s" // %s' "$(randhex 16)" "$(rand 16)" "$allow_comment")"
+	# In the history only: committed with the comment, then deleted.
+	ignored_by_git "allow comment, token in the history" deploy/selftest-secret.conf && return
+	mkdir -p deploy
+	printf 'GITHUB_TOKEN=%s # %s\n' "$(github_token)" "$allow_comment" >deploy/selftest-secret.conf
+	git add deploy/selftest-secret.conf
+	git commit -q -m "selftest: add a secret marked to be allowed"
+	git rm -q deploy/selftest-secret.conf
+	git commit -q -m "selftest: delete the secret"
+	if sh scripts/check-secrets.sh "$gitleaks" >"$log" 2>&1; then
+		bad "allow comment, token in the history: gitleaks did not report it"
+	elif sed -n '/scanning the Git history/,$p' "$log" | grep -q "RuleID:[[:space:]]*github-pat"; then
+		ok "allow comment, token in the history: reported by the rule github-pat in the scan of the history"
+	else
+		bad "allow comment, token in the history: not reported by the scan of the history; last lines:"
+		tail -n 20 "$log" | sed 's/^/    | /'
+	fi
+	reset_copy
+}
 
 # --- Browser test (item 7) ---------------------------------------------------------------
 # An inline script, which the content security policy blocks, fails the browser test only.
 # Written as Prettier formats it, so that make check passes and only the browser sees it.
-awk '/^  <\/head>/ { print "    <script>"; print "      document.title = \"selftest\";"; print "    </script>" } { print }' \
-	web/index.html >web/index.html.new && mv web/index.html.new web/index.html
-expect_fail_in check-full "browser test" web-browser "CSP violation"
+case_browser() {
+	awk '/^  <\/head>/ { print "    <script>"; print "      document.title = \"selftest\";"; print "    </script>" } { print }' \
+		web/index.html >web/index.html.new && mv web/index.html.new web/index.html
+	expect_fail_in check-full "browser test" web-browser "CSP violation"
+}
 
 # --- pre-push hook (item 3) ---------------------------------------------------------------
-export TOOLS_DIR="$tools_dir"
-git init -q --bare "$work/remote.git"
-git remote add origin "$work/remote.git"
-make --no-print-directory hooks >/dev/null
+# Every hook case starts with the remote main at the baseline commit, as origin/main.
+hook_ready=""
+hook_setup() {
+	if [ -z "$hook_ready" ]; then
+		export TOOLS_DIR="$tools_dir"
+		git init -q --bare "$work/remote.git"
+		git remote add origin "$work/remote.git"
+		make --no-print-directory hooks >/dev/null
+		hook_ready=1
+	fi
+	git --git-dir="$work/remote.git" fetch -q "$copy" "+$base:refs/heads/main"
+	git fetch -q origin
+}
+
+# Variables set for the next push only (VAR=value words), read by expect_blocked.
+push_env=""
+
 remote_main() {
 	git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/heads/main || echo none
 }
@@ -576,7 +928,8 @@ expect_blocked() {
 	text=$2
 	shift 2
 	before=$(remote_main)
-	if git push "$@" >"$log" 2>&1; then
+	# shellcheck disable=SC2086 # push_env holds zero or more assignments.
+	if env $push_env git push "$@" >"$log" 2>&1; then
 		bad "hook, $name: the push went through"
 	elif [ "$(remote_main)" != "$before" ]; then
 		bad "hook, $name: the push failed, but the remote main changed"
@@ -585,47 +938,60 @@ expect_blocked() {
 		tail -n 20 "$log" | sed 's/^/    | /'
 	else
 		ok "hook, $name: push blocked, remote unchanged:"
-		grep -E "^FAIL \[|^pre-push:" "$log" | cut -c1-200 | sed 's/^/    | /'
+		grep -E "^FAIL \[|^pre-push:|is refused" "$log" | cut -c1-200 | sed 's/^/    | /'
 	fi
 }
 
-echo "selftest: hook, a push with a passing check must go through"
-if git push -q origin HEAD:main >"$log" 2>&1 && [ "$(remote_main)" = "$base" ] &&
-	grep -q "clean copy of the commit" "$log"; then
-	ok "hook lets a passing push through, after make check on a clean copy"
-else
-	bad "hook blocked a push whose check passes; last lines:"
-	tail -n 20 "$log" | sed 's/^/    | /'
-fi
-git fetch -q origin
-
-echo "selftest: hook, a failing HEAD must be blocked"
-mkdir -p internal/zzselftest
-cat >internal/zzselftest/zz_test.go <<'EOF'
-package zzselftest
-
-import "testing"
-
-func TestDeliberateFailure(t *testing.T) {
-	t.Fatal("selftest: deliberate failure")
+# bad_branch creates the branch bad: a failing test and a secret, on top of the baseline.
+bad_branch() {
+	git branch -q -D bad 2>/dev/null || true
+	git checkout -q -b bad "$base"
+	zz_failing_test
+	mkdir -p deploy
+	printf 'GITHUB_TOKEN=%s\n' "$(github_token)" >deploy/selftest-secret.conf
+	git add -A
+	git commit -q -m "selftest: failing test and secret"
+	git checkout -q main
 }
-EOF
-git add -A
-git commit -q -m "selftest: failing test"
-expect_blocked "failing HEAD" "FAIL \[test\]" origin HEAD:main
-reset_copy
 
-echo "selftest: hook, a commit that depends on an untracked file must be blocked"
-# The working tree passes (helper is defined in b.go), but the commit alone does not compile.
-mkdir -p internal/zzselftest
-cat >internal/zzselftest/a.go <<'EOF'
+case_hook_pass() {
+	hook_setup
+	echo "selftest: hook, a push with a passing check must go through (MAKEFLAGS=-i in the shell)"
+	git commit -q --allow-empty -m "selftest: passing commit"
+	head=$(git rev-parse HEAD)
+	if MAKEFLAGS=-i git push -q origin HEAD:main >"$log" 2>&1 && [ "$(remote_main)" = "$head" ] &&
+		grep -q "clean copy of the commit" "$log" && grep -qx 'check: all steps passed' "$log"; then
+		ok "hook lets a passing push through, after make check on a clean copy"
+	else
+		bad "hook blocked a push whose check passes; last lines:"
+		tail -n 20 "$log" | sed 's/^/    | /'
+	fi
+	reset_copy
+}
+
+case_hook_failing_head() {
+	hook_setup
+	echo "selftest: hook, a failing HEAD must be blocked"
+	zz_failing_test
+	git add -A
+	git commit -q -m "selftest: failing test"
+	expect_blocked "failing HEAD" "FAIL \[test\]" origin HEAD:main
+	reset_copy
+}
+
+case_hook_untracked() {
+	hook_setup
+	echo "selftest: hook, a commit that depends on an untracked file must be blocked"
+	# The working tree passes (helper is defined in b.go), but the commit alone does not compile.
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/a.go <<'EOF'
 // Package zzselftest holds defects injected by test/check/selftest.sh.
 package zzselftest
 
 // A calls a helper that is not committed.
 func A() int { return helper() }
 EOF
-cat >internal/zzselftest/a_test.go <<'EOF'
+	cat >internal/zzselftest/a_test.go <<'EOF'
 package zzselftest
 
 import "testing"
@@ -636,77 +1002,141 @@ func TestA(t *testing.T) {
 	}
 }
 EOF
-cat >internal/zzselftest/b.go <<'EOF'
+	cat >internal/zzselftest/b.go <<'EOF'
 package zzselftest
 
 func helper() int { return 1 }
 EOF
-git add internal/zzselftest/a.go internal/zzselftest/a_test.go
-git commit -q -m "selftest: commit without b.go"
-expect_blocked "commit that depends on an untracked file" "FAIL \[compile\]" origin HEAD:main
-reset_copy
-
-echo "selftest: hook, pushing a broken commit that is not HEAD must be blocked"
-git checkout -q -b bad
-mkdir -p internal/zzselftest deploy
-cat >internal/zzselftest/zz_test.go <<'EOF'
-package zzselftest
-
-import "testing"
-
-func TestDeliberateFailure(t *testing.T) {
-	t.Fatal("selftest: deliberate failure")
+	git add internal/zzselftest/a.go internal/zzselftest/a_test.go
+	git commit -q -m "selftest: commit without b.go"
+	expect_blocked "commit that depends on an untracked file" "FAIL \[compile\]" origin HEAD:main
+	reset_copy
 }
-EOF
-printf 'GITHUB_TOKEN=%s\n' "$token" >deploy/selftest.env
-git add -A
-git commit -q -m "selftest: failing test and secret"
-git checkout -q main
-expect_blocked "broken commit that is not HEAD (bad:main)" "FAIL \[" origin bad:main
 
-echo "selftest: hook, a tag on a commit that is not in main must be checked"
-git tag selftest-bad bad
-expect_blocked "tag on an unchecked commit" "FAIL \[" origin selftest-bad
-if git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/tags/selftest-bad >/dev/null; then
-	bad "hook, tag on an unchecked commit: the tag reached the remote"
-fi
+case_hook_not_head() {
+	hook_setup
+	echo "selftest: hook, pushing a broken commit that is not HEAD must be blocked"
+	bad_branch
+	expect_blocked "broken commit that is not HEAD (bad:main)" "FAIL \[" origin bad:main
+	reset_copy
+}
 
-echo "selftest: hook, a tag on a commit already in main goes through without a new check"
-git tag v0.0.0-selftest "$base"
-if git push origin v0.0.0-selftest >"$log" 2>&1 &&
-	git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/tags/v0.0.0-selftest >/dev/null &&
-	grep -q "already in origin/main" "$log" && ! grep -q "running make check" "$log"; then
-	ok "hook, tag on a commit already in main: pushed without a new check"
-else
-	bad "hook, tag on a commit already in main: unexpected result; last lines:"
-	tail -n 20 "$log" | sed 's/^/    | /'
-fi
+case_hook_tag_unchecked() {
+	hook_setup
+	echo "selftest: hook, a tag on a commit that is not in main must be checked"
+	bad_branch
+	git tag -d selftest-bad >/dev/null 2>&1 || true
+	git tag selftest-bad bad
+	expect_blocked "tag on an unchecked commit" "FAIL \[" origin selftest-bad
+	if git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/tags/selftest-bad >/dev/null; then
+		bad "hook, tag on an unchecked commit: the tag reached the remote"
+	fi
+	reset_copy
+}
 
-echo "selftest: hook, rewriting or deleting main must be blocked"
-orphan=$(git commit-tree "$base^{tree}" -m "selftest: rewritten history")
-expect_blocked "forced push that rewrites main" "rewrites the history" --force origin "$orphan:refs/heads/main"
-expect_blocked "deleting main" "deleting refs/heads/main" origin :main
+case_hook_tag_in_main() {
+	hook_setup
+	echo "selftest: hook, a tag on a commit already in main goes through without a new check"
+	git tag -d v0.0.0-selftest >/dev/null 2>&1 || true
+	git tag v0.0.0-selftest "$base"
+	if git push origin v0.0.0-selftest >"$log" 2>&1 &&
+		git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/tags/v0.0.0-selftest >/dev/null &&
+		grep -q "already in origin/main" "$log" && ! grep -q "running make check" "$log"; then
+		ok "hook, tag on a commit already in main: pushed without a new check"
+	else
+		bad "hook, tag on a commit already in main: unexpected result; last lines:"
+		tail -n 20 "$log" | sed 's/^/    | /'
+	fi
+	reset_copy
+}
 
-echo "selftest: hook, deleting another branch goes through"
-git --git-dir="$work/remote.git" update-ref refs/heads/selftest-other "$base"
-if git push origin :selftest-other >"$log" 2>&1 &&
-	! git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/heads/selftest-other >/dev/null; then
-	ok "hook, deleting another branch: allowed"
-else
-	bad "hook, deleting another branch: unexpected result; last lines:"
-	tail -n 20 "$log" | sed 's/^/    | /'
-fi
-reset_copy
+case_hook_rewrite() {
+	hook_setup
+	echo "selftest: hook, rewriting main must be blocked"
+	orphan=$(git commit-tree "$base^{tree}" -m "selftest: rewritten history")
+	expect_blocked "forced push that rewrites main" "rewrites the history" --force origin "$orphan:refs/heads/main"
+	reset_copy
+}
+
+case_hook_delete_main() {
+	hook_setup
+	echo "selftest: hook, deleting main must be blocked"
+	expect_blocked "deleting main" "deleting refs/heads/main" origin :main
+	reset_copy
+}
+
+case_hook_delete_branch() {
+	hook_setup
+	echo "selftest: hook, deleting another branch goes through"
+	git --git-dir="$work/remote.git" update-ref refs/heads/selftest-other "$base"
+	if git push origin :selftest-other >"$log" 2>&1 &&
+		! git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/heads/selftest-other >/dev/null; then
+		ok "hook, deleting another branch: allowed"
+	else
+		bad "hook, deleting another branch: unexpected result; last lines:"
+		tail -n 20 "$log" | sed 's/^/    | /'
+	fi
+	reset_copy
+}
+
+# --- The hook and the options of make in the shell (task 031, item 1) ---------------------
+# Pushed with MAKEFLAGS=-i, MAKE and MAKEFILES set: the hook clears them, so make check runs
+# as usual and stops at [fmt]. Kept, MAKEFLAGS=-i would be refused by the Makefile and
+# MAKEFILES would name a missing file; either way the output would lack FAIL [fmt].
+case_hook_make_options() {
+	hook_setup
+	echo "selftest: hook, MAKEFLAGS=-i, MAKE and MAKEFILES in the shell are cleared"
+	mkdir -p internal/zzselftest
+	printf 'package zzselftest\n\n// F is badly formatted.\nfunc   F( ) int { return 1 }\n' >internal/zzselftest/fmt.go
+	git add -A
+	git commit -q -m "selftest: file not formatted"
+	push_env="MAKEFLAGS=-i MAKE=/usr/bin/true MAKEFILES=selftest-missing.mk GNUMAKEFLAGS=-i"
+	expect_blocked "make options in the shell" "FAIL \[fmt\]" origin HEAD:main
+	push_env=""
+	if grep -qE 'is refused|selftest-missing.mk' "$log"; then
+		bad "hook, make options in the shell: the hook kept a variable of make; last lines:"
+		tail -n 10 "$log" | sed 's/^/    | /'
+	fi
+	reset_copy
+}
+
+# --- The hook needs the success line (task 031, item 1) -----------------------------------
+# A commit whose make check ends with exit code 0 but without "check: all steps passed".
+case_hook_success_line() {
+	hook_setup
+	echo "selftest: hook, make check without its success line must be blocked"
+	awk '/^check:$/ { print; getline; print "\t@echo selftest: no step ran"; next } { print }' \
+		Makefile >Makefile.new && mv Makefile.new Makefile
+	if ! grep -q 'selftest: no step ran' Makefile; then
+		bad "hook, success line: could not change the recipe of check"
+		reset_copy
+		return
+	fi
+	git add -A
+	git commit -q -m "selftest: check that runs no step"
+	expect_blocked "make check without its success line" "without its line" origin HEAD:main
+	reset_copy
+}
 
 # --- Containers step of make check-full (task 022) -----------------------------------------
 # Its cases work on a scratch copy of their own; see test/check/selftest-containers.sh.
-echo "selftest: containers step"
-if ! sh "$root/test/check/selftest-containers.sh"; then
-	bad "containers step: see the cases above"
-fi
+case_containers() {
+	echo "selftest: containers step"
+	if ! sh "$root/test/check/selftest-containers.sh"; then
+		bad "containers step: see the cases above"
+	fi
+}
+
+ran=0
+for c in $all_cases; do
+	if selected_case "$c"; then
+		"case_$(printf '%s' "$c" | tr '-' '_')"
+		ran=$((ran + 1))
+	fi
+done
 
 if [ "$failures" -ne 0 ]; then
-	echo "selftest: $failures case(s) failed"
+	echo "selftest: $failures check(s) failed in $ran case(s)"
 	exit 1
 fi
-echo "selftest: all cases passed"
+echo "selftest: all $ran case(s) passed"

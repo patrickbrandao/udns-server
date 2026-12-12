@@ -7,6 +7,10 @@
 # working tree never take part, and `git push origin <other>:main` checks <other>, not
 # HEAD. The copy reuses the tools in .tools/, the Go caches and the npm cache.
 #
+# make runs without the options and variables of make inherited from the shell (MAKEFLAGS,
+# MAKEFILES, MAKE and the like), and a commit passes only when make check ends with
+# success and prints "check: all steps passed".
+#
 # What each kind of pushed ref gets:
 #   branch, created or updated   make check on the commit (once per distinct commit)
 #   main, rewritten (forced)     blocked: the history of main is never rewritten
@@ -88,6 +92,11 @@ fi
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
 	GIT_COMMON_DIR GIT_PREFIX GIT_QUARANTINE_PATH
 
+# Options and variables of make inherited from the shell of the push would change what
+# make check does: MAKEFLAGS=-i ignores failing steps, -n runs nothing, MAKEFILES adds
+# makefiles, MAKE replaces the make of the steps (task 031). The check runs without them.
+unset MAKEFLAGS MFLAGS GNUMAKEFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL MAKE
+
 # Inside the repository (.cache/ is ignored by Git and by ./...), the copy is visible to
 # Docker wherever the repository is; a system temporary folder may not be shared with it.
 if [ -n "$root" ]; then
@@ -113,12 +122,26 @@ for commit in $commits; do
 	else
 		set --
 	fi
-	if ! make --no-print-directory -C "$copy" check "$@"; then
+	# The output is shown as it comes and kept in a file: the push goes through only when
+	# make check ends with success and printed its line "check: all steps passed".
+	log=$work/$commit.log
+	rcfile=$work/$commit.rc
+	{
+		rc=0
+		make --no-print-directory -C "$copy" check "$@" || rc=$?
+		echo "$rc" >"$rcfile"
+	} 2>&1 | tee "$log"
+	rc=$(cat "$rcfile" 2>/dev/null || echo 1)
+	if [ "$rc" -ne 0 ] || ! grep -qx 'check: all steps passed' "$log"; then
 		echo "" >&2
-		echo "pre-push: make check failed on $commit; push blocked." >&2
+		if [ "$rc" -eq 0 ]; then
+			echo "pre-push: make check ended without its line \"check: all steps passed\" on $commit; push blocked." >&2
+		else
+			echo "pre-push: make check failed on $commit; push blocked." >&2
+		fi
 		echo "pre-push: the check ran on the commit alone: uncommitted changes and untracked files" \
 			"were not included. Fix the step marked FAIL above, commit, and push again." >&2
 		exit 1
 	fi
-	rm -rf "$copy"
+	rm -rf "$copy" "$log" "$rcfile"
 done

@@ -31,6 +31,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   package for Linux amd64 and arm64, `go mod tidy` and first-load budget checks, a narrower secrets allowlist, a
   `pre-push` hook that checks exactly the pushed commits, and `make check-full` with imported vulnerable packages and
   the browser test.
+- Local verification: `make check` refuses `-i`, `-n`, `-t`, `-q` and `-e` and prints its success line only when every
+  step passed, the hook ignores `MAKEFLAGS` of the shell, an inline allow comment of gitleaks no longer silences a
+  finding, and two new steps fail a Go file that no checked platform builds and a test that fails in the test stage
+  of the image; `test/check/selftest.sh` runs chosen cases (`--list`).
 
 ### Fixed
 

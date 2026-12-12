@@ -13,10 +13,14 @@
 #   make image VERSION=0.x.y  the Docker image for Linux amd64 and arm64, not published
 #
 # `make check` runs, in order, and stops at the first failing step with a line
-# "FAIL [step] ...":
+# "FAIL [step] ...". It prints "check: all steps passed" only when every step passed
+# (scripts/check-steps.sh runs the steps in a new make, without the options of this one):
 #
 #   fmt          gofmt on every Go file Git would version
 #   tidy         go mod tidy -diff: go.mod and go.sum must be tidy
+#   orphans      every Go file Git would version is built by one of the checked
+#                platforms (this machine, linux/amd64, linux/arm64, with and without the
+#                tests and the race tag); see scripts/check-go-files.sh
 #   web-format   npm run format:check   (Prettier)            only if web/package.json exists
 #   web-lint     npm run lint           (ESLint)              only if web/package.json exists
 #   web-types    npm run typecheck      (tsc --noEmit)        only if web/package.json exists
@@ -34,6 +38,9 @@
 #   coverage     minimum per package, measured on Linux (files that Linux does not build
 #                come from the local run): 90% for internal/{dns,dnssec,server,store,sync,
 #                auth}, 70% for the rest
+#   image-test   docker build --target test: go vet and the tests inside the image build,
+#                with only the files of the build context; no image is created
+#                (scripts/check-image.sh). Docker must be running
 #   web-test     npm run test:coverage, then at least 70% of statements in
 #                web/coverage/coverage-summary.json (istanbul "json-summary")
 #   vuln         govulncheck: vulnerable symbols that the code reaches
@@ -41,7 +48,7 @@
 #   secrets      gitleaks on the files Git would version and on the Git history
 #   build        Linux amd64 and arm64 binaries in bin/
 #
-# `make check-full` runs `make check`, then:
+# `make check-full` runs the steps of `make check`, then:
 #
 #   vuln-full    govulncheck -scan package: known vulnerabilities in any imported package,
 #                reached or not (D-0053)
@@ -58,13 +65,20 @@
 #
 # govulncheck and npm audit query their vulnerability databases over the network. The
 # Linux tests do not use the network, except to download GO_LINUX_IMAGE the first time.
+#
+# Options that would make a step pass without running it, or hide its failure, are refused
+# for every target but help: -i (--ignore-errors), -n (--dry-run), -t (--touch), -q
+# (--question) and -e (--environment-overrides), also through MAKEFLAGS or GNUMAKEFLAGS, a
+# MAKE set in the environment and a non-empty MAKEFILES. -k, -s, -j and -w are accepted
+# and change nothing: the steps of check run in a new make without them.
 
 SHELL := /bin/sh
 .DEFAULT_GOAL := help
 
-GO   ?= go
-NPM  ?= npm
-NODE ?= node
+# Fixed: an environment variable must not replace the programs that the steps run.
+GO   := go
+NPM  := npm
+NODE := node
 
 ROOT      := $(CURDIR)
 TOOLS_DIR ?= $(ROOT)/.tools
@@ -92,6 +106,45 @@ GO_LINUX_IMAGE := golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9
 # The web steps run only when the interface project exists.
 HAS_WEB := $(wildcard $(WEB_DIR)/package.json)
 
+# --- Options that skip steps or ignore their failures (task 031) -----------------------
+# GNU make (3.81 and 4.x) puts its single-letter options in MAKEFLAGS as a word of letters
+# ("ik"), and turns long options into letters (--ignore-errors is i). A word of letters,
+# with or without a leading dash, holds options; long options left as they are, variables
+# (X=1) and options with a value (-j4) are the other words. With -e, MAKEFLAGS from the
+# environment is kept as written, so -e is also told by the origin of PATH, and the long
+# names (or a prefix of them, which make accepts) are refused as written.
+make_letters := a b c d e f g h i j k l m n o p q r s t u v w x y z \
+	A B C D E F G H I J K L M N O P Q R S T U V W X Y Z
+make_rm_letters = $(if $(2),$(call make_rm_letters,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,99,$(2))),$(1))
+make_long_refused := --ignore-errors --dry-run --just-print --recon --touch --question \
+	--environment-overrides
+MAKE_OPTION_LETTERS := $(foreach w,$(patsubst -%,%,$(filter-out --%,$(MAKEFLAGS))), \
+	$(if $(call make_rm_letters,$(w),$(make_letters)),,$(w)))
+MAKE_REFUSED := $(strip $(foreach o,i n t q e,$(if $(findstring $(o),$(MAKE_OPTION_LETTERS)),-$(o))) \
+	$(if $(findstring override,$(origin PATH)),-e) \
+	$(foreach w,$(filter-out --,$(filter --%,$(MAKEFLAGS))),$(if $(filter $(w)%,$(make_long_refused)),$(w))))
+ifneq ($(filter-out help,$(or $(MAKECMDGOALS),help)),)
+ifneq ($(MAKE_REFUSED),)
+$(error make $(MAKE_REFUSED) is refused: -i ignores failing steps; -n, -t and -q run nothing; -e lets the environment replace pinned values. Run the target without it (look for it in MAKEFLAGS and GNUMAKEFLAGS too))
+endif
+ifneq ($(origin MAKE),default)
+$(error MAKE is set ($(origin MAKE)) to $(MAKE): unset it; the steps run the make that reads this Makefile)
+endif
+ifneq ($(strip $(MAKEFILES)),)
+$(error MAKEFILES is set to $(MAKEFILES): unset it; no other makefile may change the steps)
+endif
+endif
+
+# The make that runs this Makefile, for scripts/check-steps.sh. Not written as $$(MAKE) in
+# the recipe, a line that make would run even under -n.
+MAKE_PROGRAM := $(MAKE)
+
+CHECK_STEPS := fmt tidy orphans web-format web-lint web-types web-build web-budget compile lint \
+	test coverage image-test web-test vuln web-audit secrets build
+# Comparison with other DNS servers, long fuzzing, load and network faults join this list
+# in the phases that create them (specs/PLAN.md).
+CHECK_FULL_STEPS := vuln-full web-browser containers
+
 # banner prints the name of a step; fail prints the failing step and a hint, then stops.
 # Arguments must not contain commas or double quotes.
 banner = printf '\n==> %s\n' '$(1)'
@@ -105,7 +158,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 .NOTPARALLEL:
 
 .PHONY: help tools hooks check check-full check-selftest clean containers dist image dev-up dev-down \
-	fmt fmt-fix tidy compile lint test coverage vuln vuln-full secrets build \
+	fmt fmt-fix tidy orphans compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
 help:
@@ -143,14 +196,13 @@ hooks:
 
 # --- Verification --------------------------------------------------------------------
 
-check: fmt tidy web-format web-lint web-types web-build web-budget compile lint test coverage \
-	web-test vuln web-audit secrets build
-	@printf '\ncheck: all steps passed\n'
+# The lines "check: all steps passed" and "check-full: all steps passed" come from
+# scripts/check-steps.sh, only after every step of the list passed.
+check:
+	@sh $(ROOT)/scripts/check-steps.sh '$(MAKE_PROGRAM)' check '$(CHECK_STEPS)'
 
-# Comparison with other DNS servers, long fuzzing, load and network faults join this
-# target in the phases that create them (specs/PLAN.md).
-check-full: check vuln-full web-browser containers
-	@printf '\ncheck-full: all steps passed\n'
+check-full:
+	@sh $(ROOT)/scripts/check-steps.sh '$(MAKE_PROGRAM)' check '$(CHECK_STEPS)' check-full '$(CHECK_FULL_STEPS)'
 
 # Proves, on a scratch copy of the repository, that each defect class makes
 # `make check` or `make check-full` fail and that the pre-push hook blocks the push.
@@ -160,6 +212,8 @@ check-selftest: $(TOOLS)
 
 fmt:
 	@$(call banner,fmt: gofmt)
+	@git ls-files --error-unmatch Makefile >/dev/null 2>&1 || \
+		$(call fail,fmt,git cannot list the files of the repository so no file would be checked)
 	@gofmt="$$($(GO) env GOROOT)/bin/gofmt"; \
 		files="$$($(go_files))"; \
 		[ -z "$$files" ] && exit 0; \
@@ -175,6 +229,11 @@ fmt-fix:
 tidy:
 	@$(call banner,tidy: go mod tidy -diff)
 	@$(GO) mod tidy -diff || $(call fail,tidy,go.mod or go.sum is not tidy (diff above); run go mod tidy)
+
+orphans:
+	@$(call banner,orphans: every Go file is built for a checked platform)
+	@sh $(ROOT)/scripts/check-go-files.sh || \
+		$(call fail,orphans,the Go files above are built by no checked platform or an exception is stale)
 
 # go build compiles every package, not only those that a main package imports; go vet
 # type-checks the tests too. Both for each target platform, whatever this machine is.
@@ -217,6 +276,12 @@ coverage:
 	@sh $(ROOT)/scripts/check-coverage.sh "$$($(GO) list -m)" \
 		$(CACHE_DIR)/coverage-linux.out $(CACHE_DIR)/coverage-local.out || \
 		$(call fail,coverage,coverage below the minimum of specs/002)
+
+# A test that reads a file outside the build context fails here, not in the step test.
+image-test:
+	@$(call banner,image-test: docker build --target test)
+	@sh $(ROOT)/scripts/check-image.sh $(CACHE_DIR) || \
+		$(call fail,image-test,the test stage of the image failed; see the output above)
 
 vuln: $(GOVULNCHECK)
 	@$(call banner,vuln: govulncheck $(GOVULNCHECK_VERSION))

@@ -8,7 +8,9 @@
 #      ignored by .gitignore (node_modules, .tools, tmp/ and local secrets stay out);
 #   2. the Git history of HEAD, so a secret committed and later deleted is still reported.
 # A false positive is silenced by adding its fingerprint to .gitleaksignore (a common
-# file, changed only by a task that lists it).
+# file, changed only by a task that lists it). A "gitleaks:allow" comment on a line does
+# not silence anything (--ignore-gitleaks-allow, task 031): it would hide a finding of any
+# rule, in any file, without review.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -59,7 +61,7 @@ scan() {
 	rc=0
 	# shellcheck disable=SC2086 # ignore_args is either empty or two words.
 	"$gitleaks" "$@" --config "$config" --no-banner --no-color --verbose --redact --log-level warn \
-		--exit-code "$leak_exit" $ignore_args || rc=$?
+		--ignore-gitleaks-allow --exit-code "$leak_exit" $ignore_args || rc=$?
 	case $rc in
 	0) ;;
 	"$leak_exit") leaks=1 ;;
