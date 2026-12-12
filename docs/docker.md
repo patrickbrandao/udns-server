@@ -9,6 +9,7 @@ the `Dockerfile` at the repository root. For a group of three servers on one mac
 | Item | Value |
 |---|---|
 | Base | `scratch`: the binary, the CA certificates and `/data`; no shell, no package manager |
+| Read-only files | `/etc` and `/usr/local/bin`, owned by root; folders readable by every user, so that the server reads the CA certificates and the `/etc/resolv.conf` and `/etc/hosts` that Docker mounts |
 | User | 10001, not root |
 | Writable folder | `/data`, a volume with the configuration and the data |
 | Configuration file | `/data/config.yaml` (optional, see [Configuration](configuration.md)) |
@@ -28,10 +29,11 @@ docker run --rm ghcr.io/patrickbrandao/udns-server group secret
 ```
 
 Run the container with a read-only root and no capabilities. The server needs to write only to `/data`, which must
-be writable by user 10001; a named volume gets the right owner from the image.
+be writable by user 10001; a named volume gets the right owner from the image. `--ipc none` leaves out `/dev/shm`,
+a writable tmpfs that Docker otherwise mounts in every container; the server does not use it.
 
 ```sh
-docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privileges:true --ipc none \
   --tmpfs /run:rw,noexec,nosuid,nodev --tmpfs /tmp:rw,noexec,nosuid,nodev \
   --cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
   --log-driver local --log-opt max-size=10m --log-opt max-file=3 \

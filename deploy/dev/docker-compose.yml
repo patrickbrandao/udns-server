@@ -9,27 +9,30 @@
 # on 127.0.0.1 (DEV_BIND), above 1024.
 
 x-server: &server
-  image: ${UDNS_IMAGE:?set UDNS_IMAGE in .env}:${UDNS_IMAGE_TAG:?set UDNS_IMAGE_TAG in .env}
+  image: ${DEV_IMAGE:?set DEV_IMAGE in .env}:${DEV_IMAGE_TAG:?set DEV_IMAGE_TAG in .env}
   build:
     context: ../..
     dockerfile: Dockerfile
   restart: unless-stopped
   # Limits of every container (specs/003): CPU, memory without swap, processes and
   # open files.
-  cpus: ${UDNS_CPUS:?set UDNS_CPUS in .env}
-  mem_limit: ${UDNS_MEM_LIMIT:?set UDNS_MEM_LIMIT in .env}
-  memswap_limit: ${UDNS_MEM_LIMIT:?set UDNS_MEM_LIMIT in .env}
-  pids_limit: ${UDNS_PIDS_LIMIT:?set UDNS_PIDS_LIMIT in .env}
+  cpus: ${DEV_CPUS:?set DEV_CPUS in .env}
+  mem_limit: ${DEV_MEM_LIMIT:?set DEV_MEM_LIMIT in .env}
+  memswap_limit: ${DEV_MEM_LIMIT:?set DEV_MEM_LIMIT in .env}
+  pids_limit: ${DEV_PIDS_LIMIT:?set DEV_PIDS_LIMIT in .env}
   ulimits:
     nofile:
-      soft: ${UDNS_NOFILE_SOFT:?set UDNS_NOFILE_SOFT in .env}
-      hard: ${UDNS_NOFILE_HARD:?set UDNS_NOFILE_HARD in .env}
-  # Read-only root, unprivileged user, no capabilities. Writes go only to /data.
+      soft: ${DEV_NOFILE_SOFT:?set DEV_NOFILE_SOFT in .env}
+      hard: ${DEV_NOFILE_HARD:?set DEV_NOFILE_HARD in .env}
+  # Read-only root, unprivileged user, no capabilities. Writes go only to /data and to the
+  # tmpfs on /run and /tmp. A private IPC namespace without /dev/shm: the writable 64 MB
+  # tmpfs that Docker mounts there by default does not exist.
   read_only: true
   user: "10001:10001"
   cap_drop: [ALL]
   security_opt:
     - no-new-privileges:true
+  ipc: none
   tmpfs:
     - /run:rw,noexec,nosuid,nodev,size=16m
     - /tmp:rw,noexec,nosuid,nodev,size=16m

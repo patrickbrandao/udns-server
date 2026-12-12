@@ -1,9 +1,10 @@
 # Image of udns-server (specs/003, "Em contêiner").
 #
-# Stages: Go dependencies, web interface, sources, tests, binary and runtime. The tests run
-# on every image build: the binary is built on top of the stage that ran them, so a failing
-# test stops the build. The build stages run on the platform of the build machine and
-# cross-compile the binary for the target platform (linux/amd64 or linux/arm64).
+# Stages: Go dependencies, files of the runtime root, web interface, sources, tests, binary
+# and runtime. The tests run on every image build: the binary is built on top of the stage
+# that ran them, so a failing test stops the build. The build stages run on the platform of
+# the build machine and cross-compile the binary for the target platform (linux/amd64 or
+# linux/arm64).
 #
 #   docker buildx build --platform linux/amd64,linux/arm64 \
 #     --build-arg VERSION=0.0.1 --build-arg COMMIT="$(git rev-parse HEAD)" \
@@ -22,6 +23,15 @@ ENV CGO_ENABLED=0 \
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download && go mod verify
+
+# --- Files of the runtime root ---------------------------------------------------------
+# The tree of /etc that the runtime image gets, with its modes set here: folders 0755 and
+# files 0444, all owned by root (the COPY below sets the owner). Docker mounts resolv.conf
+# and hosts into /etc at run time, so the service user must be able to traverse it. A
+# COPY --chmod would apply the file mode to the folders it creates as well.
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS rootfs
+RUN install -d -m 0755 /rootfs/etc /rootfs/etc/ssl /rootfs/etc/ssl/certs \
+    && install -p -m 0444 /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt
 
 # --- Web interface ---------------------------------------------------------------------
 FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
@@ -73,7 +83,8 @@ RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
 
 # --- Runtime ---------------------------------------------------------------------------
 # No shell, no package manager, no libraries: the static binary, the CA certificates for
-# outgoing TLS (remote syslog, ACME, S3) and /data, the only writable folder.
+# outgoing TLS (remote syslog, ACME, S3) and /data, the only writable folder. /etc holds
+# only the CA certificates; Docker adds resolv.conf, hosts and hostname when it starts.
 FROM scratch AS runtime
 ARG VERSION=dev
 ARG COMMIT=""
@@ -85,7 +96,7 @@ LABEL org.opencontainers.image.title="udns-server" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.created="${DATE}"
-COPY --from=deps --chown=0:0 --chmod=0444 /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=rootfs --chown=0:0 /rootfs/ /
 COPY --from=build --chown=10001:10001 --chmod=0750 /tmp/out/data /data
 # Owned by root and not writable by the service user, even without a read-only root.
 COPY --from=build --chown=0:0 --chmod=0555 /tmp/out/udns-server /usr/local/bin/udns-server

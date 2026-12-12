@@ -9,9 +9,60 @@
 !web
 !deploy/examples/config.yaml
 
+# Inside the folders let in above, the files that Git ignores stay out too (see .gitignore):
+# a secret or a database left in cmd/, internal/ or web/ must not reach the build or its
+# cache. These lines come after the allowlist, so they win over it.
+
+# Secrets and local configuration
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jks
+**/secrets
+
+# Local data (the folders /data, /volumes, /backups and /tmp of the root are already out)
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.db-journal
+**/*.sqlite
+**/*.sqlite3
+**/*.mmdb
+
+# Dumps and backups
+**/*.dump
+**/*.sql.gz
+**/*.bak
+
+# Logs, traces and debug
+**/*.log
+**/logs
+**/*.prof
+**/*.pprof
+**/*.heapsnapshot
+
+# Go output
+**/*.test
+**/*.out
+**/coverage.*
+**/go.work
+**/go.work.sum
+
 # Output and dependencies of the web interface: the image builds them itself.
-web/node_modules
+**/node_modules
 web/dist
 web/coverage
 **/*.tsbuildinfo
+
+# Caches, tools, editors, operating system and agents
+**/.cache
+**/.idea
+**/.vscode
 **/.DS_Store
+**/Thumbs.db
+**/.claude
+**/CLAUDE.local.md
+**/.git

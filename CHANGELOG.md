@@ -42,3 +42,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - `serve`: the shutdown ends on time even with the standard output and the standard error stuck in the same pipe;
   `SIGPIPE` is ignored, so a log reader that goes away no longer ends the server; `SIGHUP` reports a changed secret,
   by name, among the keys that need a restart; metric label values with invalid UTF-8 no longer break `/metrics`.
+- Docker: the service user can read `/etc` again, so the CA certificates, `/etc/resolv.conf` and `/etc/hosts` work
+  and names of other servers resolve; the containers have no writable `/dev/shm` (`--ipc none`); files that Git
+  ignores stay out of the build context; the Compose-only variables of `.env` are now `DEV_*`, so
+  `udns-server config check` accepts the `.env` file.
