@@ -42,11 +42,12 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 020 (commit 86cd209): revisão despachada em 2026-12-12.
 - 025 (commit c642f6b): revisão despachada em 2026-12-12.
 
 A revisar quando chegarem: 010, 024, 026, 027.
 
+
+Revisão da 020: aprovada com achados (5 baixos; nenhuma falha de segurança). Viraram as tarefas 028 (dados, depois da 024) e 029 (api). Provado pelo revisor: contagem fechada com quatro destinos travados (30000 registros, escritos + descartados + falhos em cada destino), `serve` com três destinos travados encerra em 5,2 s. Memória: heap vivo de 70,3 MiB com as filas de entrada cheias; pior caso dos logs em torno de 116 a 120 MiB vivos, contra 256 MB do contêiner, e com o GC padrão o processo de teste chegou a 277 MiB de `Sys` com 83 MiB vivos: tratar o limite de memória do Go (`GOMEMLIMIT`) antes da 0.1.0.
 
 Revisão da 021: aprovada com achados (1 médio, de segurança: aspa não fechada em chave de caminho engole a senha e a configuração continua válida; 3 baixos). Viraram a tarefa 027 (prioridade máxima). Em configuração inválida, nenhum vazamento achado.
 
@@ -95,13 +96,13 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 024, 026, 027 em andamento) → 022
+(010, 024, 026, 027 em andamento) → 029 (api; juntar os achados da revisão da 025) → 028 (dados, depois da 024) → 022
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
 depois do commit estar no `origin/main`.
 
-Máquina compartilhada: não pedir laços de carga aos agentes; com load acima de ~45 os envios ficam lentos.
+Máquina compartilhada: não pedir laços de carga aos agentes; cada agente usa uma subpasta própria no scratchpad (um revisor apagou pastas de nome genérico na raiz); com load acima de ~45 os envios ficam lentos.
 
 ## Pendências
 

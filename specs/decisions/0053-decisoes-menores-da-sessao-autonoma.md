@@ -101,6 +101,10 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   ocupa mais de uma linha é recusado, em qualquer chave. O valor de uma chave não secreta não pode conter caractere de
   controle. O nome de uma variável `UDNS_*` desconhecida só é mostrado quando tem apenas letras maiúsculas, dígitos e
   `_`. Motivo: uma aspa não fechada engolia a linha da senha e a configuração continuava válida.
+- **Arquivos de log e links simbólicos (2026-12-12, revisão da tarefa 020):** um arquivo de log nunca é um link
+  simbólico: o servidor abre os arquivos de log sem seguir links, e um link no lugar de um arquivo de log impede a
+  partida. A pasta de logs pode ser um link, por escolha do operador. Motivo: o link era seguido para fora de
+  `data_dir` e, depois de rotacionado, escapava do tamanho máximo e do prazo de retenção.
 
 ## Motivo
 
