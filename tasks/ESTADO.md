@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 037 entregue (2766e80): mais nomes de segredo e de cópia nos dois arquivos de exclusão, pastas `secrets/` e `logs/` do código-fonte deixam passar arquivos de código, textos com `make dev-up`/`dev-down`.
 - 2026-12-12: tarefa 033 entregue (5b31f25): cobrança de memória pelas classes do alocador, capacidade provada com o registro típico, redação de nomes compostos e nomes de diagnóstico visíveis.
 - 2026-12-12: tarefa 034 entregue (1a42b30): U+FEFF fora do início do arquivo impede o carregamento (configuração e arquivos de segredo); `config check` em texto com buffer e alinhamento limitado a 80 caracteres.
 - 2026-12-12: tarefa 022 entregue (c517ef8): `make containers` no `make check-full` (constrói a imagem inteira, sobe o grupo, confere specs/003 por dentro e por fora), `make dist`, `make image`, `make dev-up`/`dev-down`, lint em paralelo.
@@ -49,15 +50,15 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 031 | revisor | despachada em 2026-12-12 |
 | 035 | api | despachada em 2026-12-12 |
-| 037 | api | despachada em 2026-12-12 |
 | 038 | dados | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 033 (commit 5b31f25): revisão despachada em 2026-12-12.
+- 037 (commit 2766e80): revisão despachada em 2026-12-12.
 
 
-A revisar quando chegarem: 031, 035, 037, 038.
+A revisar quando chegarem: 031, 035, 038.
 
 
 Revisão da 034: aprovada com achados (4 baixos, nenhum de segurança). A falha do BOM duplo está FECHADA: os dois arquivos de reprodução recusados em 1:1; 2229 posições de U+FEFF recusadas; 110 arquivos pelo binário e 110 SIGHUP sem vazamento; teste diferencial independente com 600 mil documentos e 2,9 milhões de nós sem divergência de posição; `make check` passou. Achados 1 a 3 (posição de mensagem com CR/NEL/LS/PS, tag `!`, mensagem de `%YAML 1.2`) acrescentados à tarefa 035 por mensagem ao agente (itens 10 a 12); o 4 (U+FEFF por variável ou escape) já é o item 9 da 035. Se a 035 chegar sem eles, abrir tarefa.
@@ -135,7 +136,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(031, 035, 037, 038 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(031, 035, 038 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
