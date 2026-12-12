@@ -236,7 +236,9 @@ func readGoMod(ctx context.Context, dir string) (goMod, error) {
 // rejected even as an indirect requirement; a direct requirement must be an authorized
 // library (D-0024); and an indirect requirement must be required, directly or not, by
 // an authorized library. reach is the set of module paths required by the authorized
-// libraries, read from the module graph (deps_graph_test.go). A tool directive is not
+// libraries, read from the module graph (deps_graph_test.go); it is nil when the graph
+// could not be read, and the indirect requirements are then not judged, since the failure
+// to read the graph is already a problem. A tool directive is not
 // accepted: tools are pinned in the Makefile, and a tool brings modules that the build
 // graph of ./... does not show.
 func checkGoMod(mod goMod, reach map[string]bool) []string {
@@ -257,6 +259,7 @@ func checkGoMod(mod goMod, reach map[string]bool) []string {
 		case !r.Indirect:
 			problems = append(problems, fmt.Sprintf("go.mod requires %s: external library not authorized by D-0024",
 				r.Path))
+		case reach == nil:
 		case !reach[r.Path]:
 			problems = append(problems, fmt.Sprintf("go.mod requires %s as indirect: no authorized library requires "+
 				"it (D-0024)", r.Path))
@@ -526,6 +529,7 @@ func checkModule(ctx context.Context, root string, std map[string]bool) (moduleR
 	if _, err := os.Stat(filepath.Join(root, "go.work")); err == nil {
 		r.problems = append(r.problems, "go.work: workspaces are not allowed, they bring modules from outside go.mod (D-0024)")
 	}
+	r.problems = append(r.problems, workspaceProblems(ctx, root)...)
 	if _, err := os.Stat(filepath.Join(root, "vendor")); err == nil {
 		r.problems = append(r.problems, "vendor: vendored packages are not allowed, the go command builds them "+
 			"instead of the module cache, out of reach of the module checks (D-0024)")
@@ -688,6 +692,16 @@ func TestCheckGoMod(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// Without the module graph (reach nil), an indirect requirement is not judged, and
+	// the other rules still apply.
+	problems := checkGoMod(parse(t, `{"Require":[{"Path":"golang.org/x/text","Version":"v0.30.0","Indirect":true},
+		{"Path":"github.com/gin-gonic/gin","Version":"v1.0.0"},
+		{"Path":"github.com/miekg/dns","Version":"v1.1.62","Indirect":true}]}`), nil)
+	if len(problems) != 2 || !strings.Contains(problems[0], "gin-gonic/gin: external library not authorized") ||
+		!strings.Contains(problems[1], "miekg/dns: DNS libraries are not allowed") {
+		t.Errorf("problems without the module graph = %q", problems)
 	}
 }
 

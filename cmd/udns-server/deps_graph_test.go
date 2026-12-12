@@ -171,8 +171,11 @@ func within(dir, base string) bool {
 // it, with their imports. Every package of the module goes through the import rules of
 // specs/001 under its real import path, whatever folder it is in. Every package outside
 // the module and the standard library must come from the module cache and belong to an
-// authorized library or to a module that one requires (reach). No package may be a DNS
-// library, wherever it is imported from.
+// authorized library or to a module that one requires (reach). reach is nil when the
+// module graph could not be read: the modules outside the authorized libraries are then
+// not judged, and the failure to read the graph is the problem. Every main module of the
+// graph must be the module itself: another one comes from a workspace. No package may be
+// a DNS library, wherever it is imported from.
 func checkGraph(module, root, modCache string, std, reach map[string]bool, pkgs []listPackage) (problems []string, built map[string][]string) {
 	built = map[string][]string{}
 	graphStd := map[string]bool{}
@@ -195,6 +198,10 @@ func checkGraph(module, root, modCache string, std, reach map[string]bool, pkgs 
 		case p.Module == nil:
 			problems = append(problems, path+" is in the build graph without a module (D-0024)")
 		case p.Module.Main:
+			if p.Module.Path != module {
+				problems = append(problems, fmt.Sprintf("%s belongs to main module %s, not %s: workspaces are not "+
+					"allowed, they bring modules from outside go.mod (D-0024)", path, p.Module.Path, module))
+			}
 			owner := p.owner()
 			imports := built[owner]
 			if imports == nil {
@@ -219,7 +226,7 @@ func checkGraph(module, root, modCache string, std, reach map[string]bool, pkgs 
 				problems = append(problems, fmt.Sprintf("%s belongs to module %s, replaced by %s: replace directives "+
 					"are not allowed (D-0024)", path, m.Path, m.Replace.Path))
 			}
-			if !authorizedModule(m.Path) && !reach[m.Path] {
+			if !authorizedModule(m.Path) && reach != nil && !reach[m.Path] {
 				problems = append(problems, fmt.Sprintf("%s belongs to module %s, which is neither an authorized "+
 					"library nor required by one (D-0024)", path, m.Path))
 			}
@@ -247,7 +254,8 @@ func (p graphProblem) String() string {
 	return fmt.Sprintf("%s (build graph of %s)", p.message, strings.Join(p.platforms, ", "))
 }
 
-// checkBuildGraphs runs checkGraph for every platform and merges the problems.
+// checkBuildGraphs runs checkGraph for every platform and merges the problems. reach is
+// nil when the module graph could not be read.
 func checkBuildGraphs(ctx context.Context, root, module string, std, reach map[string]bool) (map[string]map[string][]string, []graphProblem) {
 	built := map[string]map[string][]string{}
 	byMessage := map[string][]string{}
@@ -339,9 +347,39 @@ func isToolchainNode(node string) bool {
 	return path == "go" || path == "toolchain"
 }
 
+// workspaceProblems returns a problem when the go command uses a workspace: GOWORK set in
+// the environment, or a go.work file found in a folder above the module. A go.work file
+// at the root has its own problem (checkModule). GOWORK=off disables workspaces.
+func workspaceProblems(ctx context.Context, root string) []string {
+	cmd := exec.CommandContext(ctx, "go", "env", "GOWORK")
+	cmd.Env = goEnv(root, "")
+	out, err := runOffline(cmd, root)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	work := strings.TrimSpace(string(out))
+	if work == "" || work == "off" || samePath(work, filepath.Join(root, "go.work")) {
+		return nil
+	}
+	return []string{"go env GOWORK is " + work + ": workspaces are not allowed, they bring modules from outside " +
+		"go.mod (D-0024)"}
+}
+
+// samePath reports whether a and b name the same file, as given or with symbolic links
+// resolved.
+func samePath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
+}
+
 // checkModuleGraph reads the module graph and returns the modules required by the
 // authorized libraries and one problem per DNS library anywhere in the graph. A failure
-// of go mod graph is a problem: an indirect requirement cannot be cleared without it.
+// of go mod graph is the only problem, and reach is then nil: an indirect requirement can
+// be neither cleared nor accused without the graph.
 func checkModuleGraph(ctx context.Context, root, module string) (reach map[string]bool, problems []string) {
 	edges, err := moduleGraph(ctx, root)
 	if err != nil {
@@ -514,6 +552,9 @@ func TestCheckGraph(t *testing.T) {
 		}, wantErr: []string{m + "/internal/dns builds x_amd64.s, blob.syso: assembly"}},
 		{name: "package without module", pkgs: []listPackage{{ImportPath: "dnslib", Dir: "/x"}},
 			wantErr: []string{"dnslib is in the build graph without a module"}},
+		{name: "main module of a workspace", pkgs: []listPackage{
+			pkg("golang.org/x/crypto/argon2", root+"/.w/crypto/argon2", &listModule{Path: "golang.org/x/crypto", Main: true}),
+		}, wantErr: []string{"golang.org/x/crypto/argon2 belongs to main module golang.org/x/crypto, not " + m}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -527,6 +568,17 @@ func TestCheckGraph(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// Without the module graph (reach nil), a module outside the authorized libraries is
+	// not judged: the failure to read the graph is the problem.
+	text := []listPackage{pkg("golang.org/x/text/unicode", cache+"/golang.org/x/text@v0.30.0/unicode",
+		&listModule{Path: "golang.org/x/text"})}
+	if problems, _ := checkGraph(m, root, cache, stdlibSet(t), nil, text); len(problems) != 0 {
+		t.Errorf("problems without the module graph = %q, want none", problems)
+	}
+	if problems, _ := checkGraph(m, root, cache, stdlibSet(t), map[string]bool{}, text); len(problems) != 1 {
+		t.Errorf("problems with an empty module graph = %q, want one", problems)
 	}
 }
 
@@ -686,7 +738,7 @@ func TestCheckModuleReproductions(t *testing.T) {
 			if len(tt.wantGraph) == 0 {
 				return
 			}
-			_, graph := checkBuildGraphs(t.Context(), root, reproModule, std, nil)
+			_, graph := checkBuildGraphs(t.Context(), root, reproModule, std, map[string]bool{})
 			var msgs []string
 			for _, p := range graph {
 				if !slices.Equal(p.platforms, platforms) {
@@ -766,6 +818,67 @@ func TestCheckModuleGraphFailure(t *testing.T) {
 	} {
 		if !strings.Contains(all, want) {
 			t.Errorf("problems = %q, want one containing %q", r.problems, want)
+		}
+	}
+}
+
+// TestCheckModuleGOWORK reproduces the review of task 012: a workspace activated by the
+// GOWORK variable, outside the root of the module and inside a hidden folder that the
+// walk skips, with a local module that takes the path of an authorized library.
+func TestCheckModuleGOWORK(t *testing.T) {
+	std := stdlibSet(t)
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"go.mod":                     reproGoMod(""),
+		"internal/auth/x.go":         "package auth\n\nimport \"golang.org/x/crypto/argon2\"\n\nconst A = argon2.A\n",
+		".w/go.work":                 "go 1.25\n\nuse (\n\t..\n\t./crypto\n)\n",
+		".w/crypto/go.mod":           "module golang.org/x/crypto\n\ngo 1.25\n",
+		".w/crypto/argon2/argon2.go": "package argon2\n\nconst A = 1\n",
+	})
+	work := filepath.Join(root, ".w", "go.work")
+	t.Setenv("GOWORK", work)
+
+	r, err := checkModule(t.Context(), root, std)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(r.problems, "\n")
+	for _, want := range []string{
+		"go env GOWORK is " + work + ": workspaces are not allowed",
+		"golang.org/x/crypto/argon2 belongs to main module golang.org/x/crypto, not " + reproModule,
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("problems = %q, want one containing %q", r.problems, want)
+		}
+	}
+}
+
+// TestCheckModuleUnreadGraph reproduces the review of task 012: when go mod graph fails,
+// here because indirect requirements are missing from the module cache, they can be
+// neither cleared nor accused, and only the failure is reported. The build graph itself
+// is read: the modules missing from the cache provide no package.
+func TestCheckModuleUnreadGraph(t *testing.T) {
+	sumYAML, err := os.ReadFile(filepath.Join("..", "..", "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{
+		"go.mod": reproGoMod("\nrequire go.yaml.in/yaml/v4 v4.0.0\n\nrequire (\n\tgolang.org/x/sys v0.999.0 // indirect\n" +
+			"\tgolang.org/x/text v0.999.0 // indirect\n)\n"),
+		"go.sum":               string(sumYAML),
+		"internal/config/x.go": "package config\n\nimport _ \"go.yaml.in/yaml/v4\"\n",
+	})
+	r, err := checkModule(t.Context(), root, stdlibSet(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.problems) != 1 || !strings.Contains(r.problems[0], "go mod graph: exit status 1") {
+		t.Errorf("problems = %q, want only the failure of go mod graph", r.problems)
+	}
+	for _, platform := range platforms {
+		if _, ok := r.built[platform]; !ok {
+			t.Errorf("no build graph of %s: the reproduction must read it", platform)
 		}
 	}
 }
