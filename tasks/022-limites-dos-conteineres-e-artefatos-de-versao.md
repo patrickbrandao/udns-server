@@ -26,7 +26,7 @@ que specs/003 pede para os contêineres, e o comando que gera os artefatos de ca
    - `docker compose config --format json`: `cpus` 1, `mem_limit` = `memswap_limit` = 268435456, `pids_limit` 256,
      `ulimits.nofile` 4096/8192, `read_only`, `user` "10001:10001", `cap_drop` ["ALL"], `security_opt` com
      `no-new-privileges:true`, tmpfs `/run` e `/tmp` com `noexec`, `nosuid` e `nodev`, `logging.driver` `local` com
-     `max-size` 10m e `max-file` 3; os valores esperados vêm do `.env`, não ficam repetidos no script;
+     `max-size` 10m e `max-file` 3; os valores esperados vêm do `.env` (variáveis `DEV_*`, D-0053), não ficam repetidos no script;
    - portas publicadas só em 127.0.0.1 e acima de 1024;
    - `docker inspect` em cada contêiner em execução: os mesmos valores em `HostConfig`, e `State.Health.Status`
      `healthy` em até 30 s;
@@ -40,6 +40,12 @@ que specs/003 pede para os contêineres, e o comando que gera os artefatos de ca
      `${VAR:?...}`; sem `.env.local`, `docker compose config` sai com código diferente de 0 e cita as três;
    - critério de saída da F0: cada servidor escreve a linha `started` na saída padrão e em `/data/logs/service.log`,
      e `docker compose stop` encerra cada um em menos de 10 s, com código 0;
+   - `ipc: none` em todo serviço (`HostConfig.IpcMode` `none`); um arquivo ignorado pelo Git posto em `cmd/`,
+     `internal/` ou `web/` (`*.key`, `.env.local`, `*.pem`, `*.db`, pasta `logs`) não aparece no estágio `source`
+     (`docker build --target source`); `docker run --rm --env-file .env <imagem> config check` não acusa variável
+     desconhecida;
+   - a imagem e a tag usadas pela etapa são próprias (`DEV_IMAGE`, `DEV_IMAGE_TAG`), para não sobrescrever a imagem
+     de um grupo que o desenvolvedor tenha no ar;
    - ao final, derruba o grupo e remove volumes, rede e imagens que a própria etapa criou, também em caso de falha.
 3. `make dist VERSION=x.y.z`: gera em `dist/` (ignorada pelo Git) os binários `udns-server_x.y.z_linux_amd64` e
    `udns-server_x.y.z_linux_arm64`, estáticos (`CGO_ENABLED=0`, `-trimpath`), com `-X main.version`, `-X main.commit`
@@ -47,6 +53,12 @@ que specs/003 pede para os contêineres, e o comando que gera os artefatos de ca
    alterações não versionadas e `VERSION` fora do formato `0.x.y`. Duas execuções no mesmo commit geram arquivos
    idênticos. `make image VERSION=x.y.z` constrói a imagem das duas arquiteturas com os mesmos metadados, sem publicar.
 4. `docs/development.md` descreve os alvos novos.
+
+A prova dentro do contêiner usa um programa Go estático de teste, mantido em `test/` (não entra no binário do
+produto), que imprime os modos de `/etc`, quantos certificados o `SystemCertPool` tem, a leitura de
+`/etc/resolv.conf` e `/etc/hosts`, a resolução dos nomes passados, e as tentativas de escrita e de execução em cada
+pasta. Ele roda com as opções reais do serviço: `docker compose run --rm --no-deps -T -v <programa>:/probe:ro
+--entrypoint /probe udns2 udns1 udns3`.
 
 ## Critérios de aceite
 

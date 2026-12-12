@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 023 entregue (f476d5c): `/etc` legível na imagem, `ipc: none`, `.dockerignore` reexclui segredos, variáveis do Compose com prefixo `DEV_`.
 - 2026-12-12: tarefa 019 entregue (b1510c6): encerramento no prazo com toda saída travada, SIGPIPE ignorado no `serve`, segredo alterado no SIGHUP avisa reinício.
 - 2026-12-12: tarefa 018 entregue (236ff5d): as quatro escutas desligadas são erro; três avisos novos.
 - 2026-12-12: tarefa 015 entregue (bcb5cc9): contagem exata de perdas, tetos de memória nas filas, redação por nome de campo. Para a F5: avaliar `GOMEMLIMIT` na imagem (papel api).
@@ -34,11 +35,12 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | 010 | revisor | pronta no commit local `9a49a7c` (branch `worktree-agent-a29d670c8ddf34959`), não enviada: o lint endurecido acusa G101 em `internal/config/hardening_test.go:103`. Correção pedida ao agente da 021; depois, retomar o agente da 010 (rebase, `make check`, `make check-selftest`, push) |
 | 020 | dados | despachada em 2026-12-12; acréscimos: tetos das filas de saída e teste de memória instável |
 | 021 | api | despachada em 2026-12-12 (segurança, prioridade); faz antes o commit do G101 |
-| 023 | api | despachada em 2026-12-12 |
+| 025 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 019 (commit b1510c6): revisão despachada em 2026-12-12.
+- 023 (commit f476d5c): revisão despachada em 2026-12-12.
 
 Revisão da 015: aprovada com achados (2 médios: cobrança de memória inflada pelo pool descarta registros de segurança; `TestServe` instável em `cmd/`; 8 baixos). Viraram a tarefa 024 (dados, depois da 020); dois pontos foram passados ao agente da 020 (tetos das filas de saída e teste de memória instável); o `TestServe` instável entra na tarefa de `cmd/` a criar com a revisão da 019. Sem falha de segurança aberta.
 
@@ -81,9 +83,8 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 020, 021, 023 em andamento) → 024 (dados, depois da 020) → tarefa de `cmd/` com o `TestServe` instável e os
-achados da revisão da 019 → 022 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010 e
-da 023) → fim da fase.
+(010, 020, 021, 025 em andamento) → 024 (dados, depois da 020) → achados da revisão da 019, se houver → 022
+(revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
 depois do commit estar no `origin/main`.
