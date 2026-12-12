@@ -64,7 +64,6 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 045 (commit 74b7c9d): revisão despachada em 2026-12-12.
 - 039 (commit fe13e2d): revisão despachada em 2026-12-12.
 
 
@@ -72,6 +71,8 @@ A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 045: aprovada com achados (1 médio do `revisor`, 1 baixo de processo). Equivalência independente: 102.044 iscas, contexto 15.424 × 15.424 arquivos e estágio `source` 16.104 × 16.104, 0 diferenças por SHA-256; worktree real (`.git` arquivo) 124 × 124; controle positivo com cinco `.dockerignore` mutados (398 a 4.118 diferenças). "load build context" 24,8 e 23,7 s → 1,2 e 1,4 s. `make containers` passou (15 subtestes). Achado médio, a entrar na tarefa que sair da revisão da 039 (mesmos arquivos de `test/containers/`, depois da 046): as iscas do teste `build-context` não pegam erro de manutenção no bloco de velocidade (acrescentar `web/dist` ao bloco ou tirar a linha `**/node_modules/**` passa no teste; entram 296 e 3.595 arquivos ignorados pelo Git) — faltam iscas com nome que uma negação traz de volta dentro de `node_modules`, `.cache`, `.git`, `web/dist`, `web/coverage`, casos no selftest e verificação estática de que cada linha do bloco tem `X/**` depois da última negação. Baixo, sem tarefa: o commit alterou o cabeçalho do `.gitignore`, autorizado pelo corpo da tarefa mas fora da lista `arquivos` (erro meu ao escrever o front matter). Não reexecutados na revisão: `make check` e build sem cache.
 
 Teste instável de `cmd/udns-server` em darwin (visto pela revisão da 031 em `fe22838`): a revisão da 043 não o reproduziu em `c7eff04` (13 execuções, 12 com `-race -shuffle=on`, carga 28 a 70). Sem tarefa; a 047 guarda nome e semente se aparecer; observar no `make check-full` do fim da fase.
 
