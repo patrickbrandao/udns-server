@@ -71,7 +71,6 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 054 (commit b816031): revisão despachada em 2026-12-12.
 - 050 (commits d5f37d8 e ab7ae0b): revisão despachada em 2026-12-12.
 
 
@@ -79,6 +78,8 @@ A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 054: aprovada, sem achados que valham tarefa. Nenhum arquivo de produção mudou; as três mutações por ponteiro, E, F e o gancho em arquivo de outra plataforma reprovam; 8 de 12 mutações próprias reprovam (sobrevivem, como limites improváveis por acidente: literal sem tipo dentro de coleção, alias de tipo, atribuição pelo `range`); os trechos legítimos passam; dez inversões de lógica reprovam em `TestFindHookSets`; pacote com `-race` em darwin e Linux. Limite conhecido: `p := newProbe(); p.started = true` em arquivo de produção reprova com a mensagem "por nome", que diz como resolver.
 
 Revisão da 049: aprovada com achados (1 médio, 3 baixos; tarefa 055). Os oito achados originais fechados; `make check`, `make containers` (389 iscas), `selftest-containers.sh` (24 casos) e 4 casos do `selftest.sh` passaram; bloco de velocidade protegido (8 mutações reprovam na estática, e as iscas reprovam sozinhas com a estática desligada); `[ignored]`, `NO TESTS`, `test-exec.sh` e o ensaio de versão conferidos (reprodutível, `0.0.1-rehearsal`). Furo: o estágio `test` ainda é neutralizável por construções que o leitor do teste e o Docker leem de modo diferente (continuação com linha em branco, `GO\`+`FLAGS`, `SHELL`, `ONBUILD`, `# escape=`, destino entre aspas) e por `RUN` nos estágios `source` e `build`; `**/*_test.go` no `.dockerignore` passa. Limite registrado em D-0053 ("Limite da verificação do Dockerfile").
 
