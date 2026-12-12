@@ -3,6 +3,15 @@ package main
 // This file checks the allowed dependencies between packages (specs/001) and the
 // allowed external libraries (D-0024) for every Go package in the module.
 //
+// Two views are checked, and each one catches what the other cannot see:
+//
+//   - the files: every Go file of the module is parsed, whatever its build tags, and
+//     every package of the module that those files import is parsed too, even inside
+//     folders that the walk skips (testdata/, _x/, .x/, node_modules/) or behind a
+//     symbolic link;
+//   - the build graph: the packages that the go command really builds for Linux amd64
+//     and arm64, tests included (deps_graph_test.go), and the module graph.
+//
 // What counts as the standard library comes from the Go toolchain itself (go list std),
 // and the module requirements come from go.mod as read by the toolchain (go mod edit
 // -json). A path is never taken as standard library because of its shape: a module
@@ -22,10 +31,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -48,21 +59,36 @@ const databaseOwner = "internal/store"
 // databaseImports are the import paths that give direct access to the database.
 var databaseImports = []string{"database/sql", "modernc.org/sqlite"}
 
-// forbiddenImports are DNS libraries, rejected by D-0024.
+// forbiddenImports are DNS libraries, rejected by D-0024. They are rejected as import
+// paths anywhere in the build graph and as module paths anywhere in the module graph.
 var forbiddenImports = []string{
 	"github.com/miekg/dns",
 	"codeberg.org/miekg/dns",
 	"golang.org/x/net/dns",
 }
 
-// allowedExternal lists the external libraries authorized by D-0024. The MMDB reader
-// is added here by the task that chooses it; any other library needs a decision by
-// the user.
+// allowedExternal lists the modules of the external libraries authorized by D-0024. A
+// module is authorized only by its exact path, and its packages are the import paths
+// inside it. The MMDB reader is added here by the task that chooses it; any other
+// library needs a decision by the user.
 var allowedExternal = []string{
 	"modernc.org/sqlite",
 	"golang.org/x/crypto",
 	"go.yaml.in/yaml/v4", // YAML reader, chosen in task 003
 }
+
+// nativeExts are the files, besides Go files, that the go command compiles or links into
+// a package: assembly, cgo sources and prebuilt objects (.syso). They are not allowed in
+// the module: they reach symbols of any package without an import, and a .syso file is
+// code built outside the repository.
+var nativeExts = []string{
+	".s", ".S", ".sx", ".syso", ".c", ".cc", ".cpp", ".cxx", ".m", ".h", ".hh", ".hpp", ".hxx",
+	".f", ".F", ".for", ".f90", ".swig", ".swigcxx",
+}
+
+// linknameDirective gives a package access to a symbol of another package without an
+// import, which hides the dependency from both views of this check.
+const linknameDirective = "//go:linkname"
 
 // hasPathPrefix reports whether path is prefix or is inside it.
 func hasPathPrefix(path, prefix string) bool {
@@ -76,6 +102,11 @@ func hasAnyPrefix(path string, prefixes []string) bool {
 		}
 	}
 	return false
+}
+
+// authorizedModule reports whether a module path is an authorized library (D-0024).
+func authorizedModule(path string) bool {
+	return slices.Contains(allowedExternal, path)
 }
 
 // runGo runs a go command, built with literal arguments by the caller, in dir and
@@ -181,6 +212,9 @@ type goMod struct {
 		Old struct{ Path, Version string }
 		New struct{ Path, Version string }
 	}
+	Tool []struct {
+		Path string
+	}
 }
 
 // readGoMod reads the go.mod of dir through the Go toolchain.
@@ -197,10 +231,15 @@ func readGoMod(ctx context.Context, dir string) (goMod, error) {
 }
 
 // checkGoMod returns one message per forbidden requirement. A replace directive can
-// bring any code under any module path, so none is accepted; a direct requirement must
-// be an authorized library (D-0024); and a module path whose first element has no dot
-// can only be resolved by a replace or a workspace.
-func checkGoMod(mod goMod) []string {
+// bring any code under any module path, so none is accepted; a module path whose first
+// element has no dot can only be resolved by a replace or a workspace; a DNS library is
+// rejected even as an indirect requirement; a direct requirement must be an authorized
+// library (D-0024); and an indirect requirement must be required, directly or not, by
+// an authorized library. reach is the set of module paths required by the authorized
+// libraries, read from the module graph (deps_graph_test.go). A tool directive is not
+// accepted: tools are pinned in the Makefile, and a tool brings modules that the build
+// graph of ./... does not show.
+func checkGoMod(mod goMod, reach map[string]bool) []string {
 	var problems []string
 	for _, r := range mod.Replace {
 		problems = append(problems, fmt.Sprintf("go.mod replaces %s with %s: replace directives are not allowed (D-0024)",
@@ -212,10 +251,20 @@ func checkGoMod(mod goMod) []string {
 		case !strings.Contains(first, "."):
 			problems = append(problems, fmt.Sprintf("go.mod requires %s: a module path without a dot is not a "+
 				"published library (D-0024)", r.Path))
-		case !r.Indirect && !hasAnyPrefix(r.Path, allowedExternal):
+		case hasAnyPrefix(r.Path, forbiddenImports):
+			problems = append(problems, fmt.Sprintf("go.mod requires %s: DNS libraries are not allowed (D-0024)", r.Path))
+		case authorizedModule(r.Path):
+		case !r.Indirect:
 			problems = append(problems, fmt.Sprintf("go.mod requires %s: external library not authorized by D-0024",
 				r.Path))
+		case !reach[r.Path]:
+			problems = append(problems, fmt.Sprintf("go.mod requires %s as indirect: no authorized library requires "+
+				"it (D-0024)", r.Path))
 		}
+	}
+	for _, tool := range mod.Tool {
+		problems = append(problems, fmt.Sprintf("go.mod declares tool %s: tool directives are not allowed, tools are "+
+			"pinned in the Makefile and their modules escape this check (D-0024)", tool.Path))
 	}
 	sort.Strings(problems)
 	return problems
@@ -264,20 +313,42 @@ func readModulePath(goModPath string) (string, error) {
 
 // skipDir reports whether the walk ignores a folder: hidden folders and those starting
 // with "_", testdata/, vendor/, node_modules/ and tmp/ at the root. The Go toolchain
-// ignores the same folders, except tmp/ and node_modules/, which hold local material
-// and npm packages (web/node_modules is also excluded from the module by go.mod).
+// ignores the same folders in ./..., except tmp/ and node_modules/, which hold local
+// material and npm packages. A package inside a skipped folder is still parsed when a
+// file of the module imports it (walk.follow).
 func skipDir(root, path, name string) bool {
 	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" ||
 		name == "vendor" || name == "node_modules" || (name == "tmp" && filepath.Dir(path) == root)
 }
 
-// loadImports parses the imports of every Go file of the module, tests included, and
-// returns the module-relative folders of the nested modules it finds. The packages of a
-// nested module are not part of this module and are not parsed.
-func loadImports(root, module string) (pkgs map[string][]string, nested []string, err error) {
-	pkgs = map[string][]string{}
-	fset := token.NewFileSet()
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+// walk holds what the walk over the files of the module finds.
+type walk struct {
+	root, module string
+	fset         *token.FileSet
+
+	// pkgs maps the import path of each package of the module to the paths it imports.
+	pkgs map[string][]string
+	// nested lists the go.mod and go.work files found below the root.
+	nested []string
+	// linkname lists the module-relative files with a //go:linkname directive.
+	linkname []string
+	// native maps the module-relative folder of each package to its files with an
+	// extension of nativeExts.
+	native map[string][]string
+	// tried holds the import paths that follow already looked for.
+	tried map[string]bool
+}
+
+// loadImports parses the imports of every Go file of the module, tests included, then
+// the packages of the module that those files import from skipped folders or through
+// symbolic links. The packages of a nested module are not part of this module and are
+// not parsed.
+func loadImports(root, module string) (*walk, error) {
+	w := &walk{
+		root: root, module: module, fset: token.NewFileSet(),
+		pkgs: map[string][]string{}, native: map[string][]string{}, tried: map[string]bool{},
+	}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -286,83 +357,219 @@ func loadImports(root, module string) (pkgs map[string][]string, nested []string
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if d.IsDir() {
-			if path == root {
-				return nil
-			}
-			if skipDir(root, path, d.Name()) {
-				return filepath.SkipDir
-			}
-			for _, name := range []string{"go.mod", "go.work"} {
-				if _, err := os.Stat(filepath.Join(path, name)); err == nil {
-					nested = append(nested, rel+"/"+name)
-				}
-			}
-			if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
-				return filepath.SkipDir
-			}
+		if !d.IsDir() {
+			return w.file(path, filepath.ToSlash(filepath.Dir(rel)))
+		}
+		if path == root {
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") {
-			return nil
+		if skipDir(root, path, d.Name()) {
+			return filepath.SkipDir
 		}
-		file, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
-		if err != nil {
-			return err
-		}
-		pkg := module
-		if dir := filepath.ToSlash(filepath.Dir(rel)); dir != "." {
-			pkg += "/" + dir
-		}
-		for _, spec := range file.Imports {
-			imp, err := strconv.Unquote(spec.Path.Value)
-			if err != nil {
-				return fmt.Errorf("%s: %w", path, err)
+		for _, name := range []string{"go.mod", "go.work"} {
+			if _, err := os.Stat(filepath.Join(path, name)); err == nil {
+				w.nested = append(w.nested, rel+"/"+name)
 			}
-			pkgs[pkg] = append(pkgs[pkg], imp)
 		}
-		if _, ok := pkgs[pkg]; !ok {
-			pkgs[pkg] = nil
+		if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+			return filepath.SkipDir
 		}
 		return nil
 	})
-	sort.Strings(nested)
-	return pkgs, nested, err
+	if err != nil {
+		return nil, err
+	}
+	if err := w.follow(); err != nil {
+		return nil, err
+	}
+	sort.Strings(w.nested)
+	sort.Strings(w.linkname)
+	return w, nil
 }
 
-// checkModule runs every check on the module rooted at root and returns the problems
-// and the packages found.
-func checkModule(ctx context.Context, root string, std map[string]bool) (problems []string, pkgs map[string][]string, err error) {
+// pkgPath returns the import path of a module-relative folder.
+func (w *walk) pkgPath(dir string) string {
+	if dir == "." || dir == "" {
+		return w.module
+	}
+	return w.module + "/" + dir
+}
+
+// file records one file of the module-relative folder dir: the imports and directives
+// of a Go file, or the name of a native file.
+func (w *walk) file(path, dir string) error {
+	rel := strings.TrimPrefix(dir+"/"+filepath.Base(path), "./")
+	if slices.Contains(nativeExts, filepath.Ext(path)) {
+		w.native[dir] = append(w.native[dir], rel)
+		return nil
+	}
+	if !strings.HasSuffix(path, ".go") {
+		return nil
+	}
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	file, err := parser.ParseFile(w.fset, path, src, parser.ImportsOnly)
+	if err != nil {
+		return err
+	}
+	pkg := w.pkgPath(dir)
+	for _, spec := range file.Imports {
+		imp, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		w.pkgs[pkg] = append(w.pkgs[pkg], imp)
+	}
+	if _, ok := w.pkgs[pkg]; !ok {
+		w.pkgs[pkg] = nil
+	}
+	for line := range bytes.Lines(src) {
+		if bytes.HasPrefix(bytes.TrimSpace(line), []byte(linknameDirective)) {
+			w.linkname = append(w.linkname, rel)
+			break
+		}
+	}
+	return nil
+}
+
+// follow parses the packages of the module that parsed files import and that the walk
+// did not reach, until none is left. The folder is read through symbolic links. An
+// import without a folder is left to the build graph, where the go command reports it.
+func (w *walk) follow() error {
+	for {
+		var missing []string
+		for _, imports := range w.pkgs {
+			for _, imp := range imports {
+				if _, ok := w.pkgs[imp]; !ok && !w.tried[imp] && hasPathPrefix(imp, w.module) {
+					missing = append(missing, imp)
+					w.tried[imp] = true
+				}
+			}
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+		sort.Strings(missing)
+		for _, imp := range missing {
+			dir := strings.TrimPrefix(strings.TrimPrefix(imp, w.module), "/")
+			if dir == "" {
+				dir = "."
+			}
+			entries, err := os.ReadDir(filepath.Join(w.root, filepath.FromSlash(dir)))
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				if err := w.file(filepath.Join(w.root, filepath.FromSlash(dir), e.Name()), dir); err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
+
+// problems returns the native files of the Go packages and the //go:linkname directives.
+func (w *walk) problems() []string {
+	var problems []string
+	for dir, files := range w.native {
+		if _, ok := w.pkgs[w.pkgPath(dir)]; !ok {
+			continue // not a Go package: the go command does not build these files
+		}
+		for _, f := range files {
+			problems = append(problems, f+": assembly, cgo sources and prebuilt objects are not allowed in the "+
+				"module, they reach other packages without an import (specs/001, D-0024)")
+		}
+	}
+	for _, f := range w.linkname {
+		problems = append(problems, f+": //go:linkname is not allowed in the module, it reaches other packages "+
+			"without an import (specs/001)")
+	}
+	sort.Strings(problems)
+	return problems
+}
+
+// moduleReport is the result of checkModule.
+type moduleReport struct {
+	problems []string
+	// walked maps each package found in the files to its imports.
+	walked map[string][]string
+	// built maps each platform to the packages of the module in its build graph.
+	built map[string]map[string][]string
+}
+
+// checkModule runs every check on the module rooted at root. Failures of the go
+// commands that read the build and module graphs are problems: without the graph, the
+// module cannot be cleared.
+func checkModule(ctx context.Context, root string, std map[string]bool) (moduleReport, error) {
+	var r moduleReport
 	mod, err := readGoMod(ctx, root)
 	if err != nil {
-		return nil, nil, err
+		return r, err
 	}
-	pkgs, nested, err := loadImports(root, mod.Module.Path)
+	w, err := loadImports(root, mod.Module.Path)
 	if err != nil {
-		return nil, nil, err
+		return r, err
 	}
-	problems = append(problems, checkGoMod(mod)...)
+	r.walked = w.pkgs
+
+	reach, graphProblems := checkModuleGraph(ctx, root, mod.Module.Path)
+	r.problems = append(r.problems, graphProblems...)
+	r.problems = append(r.problems, checkGoMod(mod, reach)...)
 	if _, err := os.Stat(filepath.Join(root, "go.work")); err == nil {
-		problems = append(problems, "go.work: workspaces are not allowed, they bring modules from outside go.mod (D-0024)")
+		r.problems = append(r.problems, "go.work: workspaces are not allowed, they bring modules from outside go.mod (D-0024)")
 	}
-	for _, n := range nested {
-		problems = append(problems, n+": nested modules and workspaces are not allowed, their packages escape "+
+	if _, err := os.Stat(filepath.Join(root, "vendor")); err == nil {
+		r.problems = append(r.problems, "vendor: vendored packages are not allowed, the go command builds them "+
+			"instead of the module cache, out of reach of the module checks (D-0024)")
+	}
+	for _, n := range w.nested {
+		r.problems = append(r.problems, n+": nested modules and workspaces are not allowed, their packages escape "+
 			"this check (D-0024)")
 	}
-	problems = append(problems, checkImports(mod.Module.Path, std, pkgs)...)
-	return problems, pkgs, nil
+	r.problems = append(r.problems, w.problems()...)
+	fromFiles := checkImports(mod.Module.Path, std, w.pkgs)
+	r.problems = append(r.problems, fromFiles...)
+
+	built, buildProblems := checkBuildGraphs(ctx, root, mod.Module.Path, std, reach)
+	r.built = built
+	for _, p := range buildProblems {
+		if !slices.Contains(fromFiles, p.message) {
+			r.problems = append(r.problems, p.String())
+		}
+	}
+	return r, nil
 }
 
 func TestPackageDependencies(t *testing.T) {
 	root, module := moduleRoot(t)
-	problems, pkgs, err := checkModule(t.Context(), root, stdlibSet(t))
+	r, err := checkModule(t.Context(), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := pkgs[module+"/cmd/udns-server"]; !ok {
-		t.Fatalf("cmd/udns-server not found among %d packages: the walk is broken", len(pkgs))
+	if _, ok := r.walked[module+"/cmd/udns-server"]; !ok {
+		t.Fatalf("cmd/udns-server not found among %d packages: the walk is broken", len(r.walked))
 	}
-	for _, p := range problems {
+	for _, platform := range platforms {
+		pkgs, ok := r.built[platform]
+		if !ok {
+			continue // the failure of go list is among the problems
+		}
+		if _, ok := pkgs[module+"/cmd/udns-server"]; !ok {
+			t.Errorf("cmd/udns-server not found in the build graph of %s: the graph check is broken", platform)
+		}
+	}
+	if len(r.built) == 0 && len(r.problems) == 0 {
+		t.Error("no build graph and no problem: the graph check is broken")
+	}
+	for _, p := range r.problems {
 		t.Error(p)
 	}
 }
@@ -438,6 +645,7 @@ func TestCheckGoMod(t *testing.T) {
 		}
 		return mod
 	}
+	reach := map[string]bool{"golang.org/x/sys": true}
 	tests := []struct {
 		name    string
 		json    string
@@ -446,9 +654,18 @@ func TestCheckGoMod(t *testing.T) {
 		{name: "no requirements", json: `{"Module":{"Path":"example.com/udns"}}`},
 		{name: "authorized", json: `{"Require":[{"Path":"go.yaml.in/yaml/v4","Version":"v4.0.0"},
 			{"Path":"golang.org/x/crypto","Version":"v0.40.0"}]}`},
-		{name: "indirect dependency", json: `{"Require":[{"Path":"golang.org/x/sys","Version":"v0.30.0","Indirect":true}]}`},
+		{name: "authorized marked indirect", json: `{"Require":[{"Path":"golang.org/x/crypto","Version":"v0.40.0","Indirect":true}]}`},
+		{name: "indirect required by an authorized library", json: `{"Require":[{"Path":"golang.org/x/sys","Version":"v0.30.0","Indirect":true}]}`},
+		{name: "indirect required by no authorized library", json: `{"Require":[{"Path":"golang.org/x/text","Version":"v0.30.0","Indirect":true}]}`,
+			wantErr: []string{"requires golang.org/x/text as indirect: no authorized library requires it"}},
 		{name: "unauthorized direct", json: `{"Require":[{"Path":"github.com/gin-gonic/gin","Version":"v1.0.0"}]}`,
 			wantErr: []string{"github.com/gin-gonic/gin: external library not authorized"}},
+		{name: "module inside an authorized one", json: `{"Require":[{"Path":"go.yaml.in/yaml/v4/dns","Version":"v4.0.0"}]}`,
+			wantErr: []string{"go.yaml.in/yaml/v4/dns: external library not authorized"}},
+		{name: "indirect DNS library", json: `{"Require":[{"Path":"github.com/miekg/dns","Version":"v1.1.62","Indirect":true}]}`,
+			wantErr: []string{"requires github.com/miekg/dns: DNS libraries are not allowed"}},
+		{name: "direct DNS library", json: `{"Require":[{"Path":"codeberg.org/miekg/dns","Version":"v0.1.0"}]}`,
+			wantErr: []string{"requires codeberg.org/miekg/dns: DNS libraries are not allowed"}},
 		{name: "replace to a folder", json: `{"Replace":[{"Old":{"Path":"go.yaml.in/yaml/v4"},"New":{"Path":"./yaml"}}]}`,
 			wantErr: []string{"replaces go.yaml.in/yaml/v4 with ./yaml"}},
 		{name: "module without dot", json: `{"Require":[{"Path":"dnslib","Version":"v0.0.0"}],
@@ -456,10 +673,12 @@ func TestCheckGoMod(t *testing.T) {
 			wantErr: []string{"requires dnslib: a module path without a dot", "replaces dnslib with ./third_party/dnslib"}},
 		{name: "indirect module without dot", json: `{"Require":[{"Path":"dnslib","Version":"v0.0.0","Indirect":true}]}`,
 			wantErr: []string{"requires dnslib: a module path without a dot"}},
+		{name: "tool", json: `{"Tool":[{"Path":"golang.org/x/tools/cmd/stringer"}]}`,
+			wantErr: []string{"declares tool golang.org/x/tools/cmd/stringer"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			problems := checkGoMod(parse(t, tt.json))
+			problems := checkGoMod(parse(t, tt.json), reach)
 			if len(problems) != len(tt.wantErr) {
 				t.Fatalf("problems = %v, want %d", problems, len(tt.wantErr))
 			}
@@ -494,6 +713,7 @@ func TestLoadImports(t *testing.T) {
 		"internal/dns/msg_test.go":        "package dns_test\n\nimport \"testing\"\n\nfunc TestX(*testing.T) {}\n",
 		"internal/dns/doc.go":             "// Package dns.\npackage dns\n",
 		"internal/dns/testdata/bad.go":    "package bad\n\nimport \"github.com/miekg/dns\"\n",
+		"internal/dns/testdata/zone.c":    "not built\n",
 		"tmp/old/x.go":                    "package x\n\nimport \"github.com/miekg/dns\"\n",
 		"tmp/old/go.mod":                  "module example.com/old\n",
 		".hidden/x.go":                    "package x\n\nimport \"github.com/miekg/dns\"\n",
@@ -501,6 +721,7 @@ func TestLoadImports(t *testing.T) {
 		"web/node_modules/flatted/x.go":   "package flatted\n\nimport \"dnslib\"\n",
 		"other/go.mod":                    "module example.com/other\n",
 		"other/x.go":                      "package x\n\nimport \"github.com/miekg/dns\"\n",
+		"scripts/tool.c":                  "not in a Go package\n",
 		"README.md":                       "not go\n",
 	})
 
@@ -508,23 +729,64 @@ func TestLoadImports(t *testing.T) {
 	if err != nil || module != "example.com/udns" {
 		t.Fatalf("readModulePath = %q, %v", module, err)
 	}
-	pkgs, nested, err := loadImports(root, module)
+	w, err := loadImports(root, module)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pkgs) != 1 {
-		t.Fatalf("packages = %v, want only internal/dns", pkgs)
+	if len(w.pkgs) != 1 {
+		t.Fatalf("packages = %v, want only internal/dns", w.pkgs)
 	}
-	got := strings.Join(pkgs["example.com/udns/internal/dns"], ",")
+	got := strings.Join(w.pkgs["example.com/udns/internal/dns"], ",")
 	if !strings.Contains(got, "encoding/binary") || !strings.Contains(got, "testing") {
 		t.Errorf("imports = %q", got)
 	}
-	if strings.Join(nested, ",") != "other/go.mod" {
-		t.Errorf("nested = %v, want only other/go.mod", nested)
+	if strings.Join(w.nested, ",") != "other/go.mod" {
+		t.Errorf("nested = %v, want only other/go.mod", w.nested)
+	}
+	if p := w.problems(); len(p) != 0 {
+		t.Errorf("problems = %q, want none: native files outside Go packages are not built", p)
 	}
 
 	if _, err := readModulePath(filepath.Join(root, "README.md")); err == nil {
 		t.Error("readModulePath accepted a file without a module directive")
+	}
+}
+
+// TestLoadImportsFollow covers packages of the module that the walk skips but a file
+// imports: they are parsed, through symbolic links too, whatever their build tags.
+func TestLoadImportsFollow(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	writeFiles(t, outside, map[string]string{"lib.go": "package hid\n\nimport \"database/sql\"\n"})
+	writeFiles(t, root, map[string]string{
+		"go.mod": "module example.com/udns\n\ngo 1.22\n",
+		"internal/dns/x.go": "//go:build ignore\n\npackage dns\n\nimport (\n\t_ \"example.com/udns/internal/dns/testdata/lib\"\n" +
+			"\t_ \"example.com/udns/internal/dns/missing\"\n\t_ \"example.com/udns/README.md\"\n)\n",
+		"internal/dns/testdata/lib/lib.go": "package lib\n\nimport _ \"example.com/udns/internal/dns/testdata/lib/deep\"\n",
+		"internal/dns/testdata/lib/deep/deep.go": "package deep\n\nimport _ \"github.com/miekg/dns\"\n\n" +
+			"//go:linkname f example.com/udns/internal/store.f\nfunc f()\n",
+		"internal/dns/testdata/lib/deep/deep_amd64.s": "TEXT ·g(SB),0,$0\n",
+		"internal/api/x.go":                           "package api\n\nimport _ \"example.com/udns/internal/api/hid\"\n",
+		"README.md":                                   "not go\n",
+	})
+	if err := os.Symlink(outside, filepath.Join(root, "internal", "api", "hid")); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := loadImports(root, "example.com/udns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(append(checkImports("example.com/udns", stdlibSet(t), w.pkgs), w.problems()...), "\n")
+	for _, want := range []string{
+		"example.com/udns/internal/api/hid imports database/sql: only internal/store accesses the database",
+		"example.com/udns/internal/dns/testdata/lib/deep imports github.com/miekg/dns: DNS libraries are not allowed",
+		"internal/dns/testdata/lib/deep/deep_amd64.s: assembly, cgo sources and prebuilt objects are not allowed",
+		"internal/dns/testdata/lib/deep/deep.go: //go:linkname is not allowed",
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("problems = %q, want one containing %q", all, want)
+		}
 	}
 }
 
@@ -541,23 +803,21 @@ func TestCheckModuleUndottedReplace(t *testing.T) {
 		"internal/dns/msg.go":       "package dns\n\nimport \"dnslib\"\n\nconst A = dnslib.A\n",
 	})
 
-	problems, _, err := checkModule(t.Context(), root, stdlibSet(t))
+	r, err := checkModule(t.Context(), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	all := strings.Join(problems, "\n")
+	all := strings.Join(r.problems, "\n")
 	for _, want := range []string{
 		"go.mod replaces dnslib with ./third_party/dnslib",
 		"go.mod requires dnslib: a module path without a dot",
 		"third_party/dnslib/go.mod: nested modules",
 		"example.com/udns/internal/dns imports dnslib: internal/dns uses only the standard library",
+		"dnslib belongs to module dnslib, replaced by ./third_party/dnslib",
 	} {
 		if !strings.Contains(all, want) {
-			t.Errorf("problems = %q, want one containing %q", problems, want)
+			t.Errorf("problems = %q, want one containing %q", r.problems, want)
 		}
-	}
-	if len(problems) != 4 {
-		t.Errorf("got %d problems, want 4: %q", len(problems), problems)
 	}
 }
 
@@ -573,18 +833,18 @@ func TestCheckModuleWorkspace(t *testing.T) {
 		"internal/api/api.go":       "package api\n\nimport \"dnslib\"\n\nconst A = dnslib.A\n",
 	})
 
-	problems, _, err := checkModule(t.Context(), root, stdlibSet(t))
+	r, err := checkModule(t.Context(), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	all := strings.Join(problems, "\n")
+	all := strings.Join(r.problems, "\n")
 	for _, want := range []string{
 		"go.work: workspaces are not allowed",
 		"third_party/dnslib/go.mod: nested modules",
 		"internal/api imports dnslib: external library not authorized",
 	} {
 		if !strings.Contains(all, want) {
-			t.Errorf("problems = %q, want one containing %q", problems, want)
+			t.Errorf("problems = %q, want one containing %q", r.problems, want)
 		}
 	}
 }
@@ -592,18 +852,25 @@ func TestCheckModuleWorkspace(t *testing.T) {
 func TestCheckModuleClean(t *testing.T) {
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{
-		"go.mod":              "module example.com/udns\n\ngo 1.22\n",
-		"internal/dns/msg.go": "package dns\n\nimport \"encoding/binary\"\n\nvar _ = binary.BigEndian\n",
+		"go.mod":                   "module example.com/udns\n\ngo 1.22\n",
+		"internal/dns/msg.go":      "package dns\n\nimport \"encoding/binary\"\n\nvar _ = binary.BigEndian\n",
+		"internal/dns/msg_test.go": "package dns_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/udns/internal/dns\"\n)\n\nfunc TestX(*testing.T) { _ = dns.X }\n",
+		"internal/dns/x.go":        "package dns\n\nconst X = 1\n",
 	})
-	problems, pkgs, err := checkModule(t.Context(), root, stdlibSet(t))
+	r, err := checkModule(t.Context(), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(problems) != 0 || len(pkgs) != 1 {
-		t.Errorf("problems = %q, packages = %v", problems, pkgs)
+	if len(r.problems) != 0 || len(r.walked) != 1 {
+		t.Errorf("problems = %q, packages = %v", r.problems, r.walked)
+	}
+	for _, platform := range platforms {
+		if len(r.built[platform]) != 1 {
+			t.Errorf("build graph of %s = %v, want only internal/dns", platform, r.built[platform])
+		}
 	}
 
-	if _, _, err := checkModule(t.Context(), t.TempDir(), stdlibSet(t)); err == nil {
+	if _, err := checkModule(t.Context(), t.TempDir(), stdlibSet(t)); err == nil {
 		t.Error("checkModule accepted a folder without go.mod")
 	}
 }
