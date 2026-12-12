@@ -57,6 +57,9 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   sejam contornadas, o módulo não usa `replace`, `vendor/`, `go.work`, módulos aninhados, a diretiva `tool`,
   `//go:linkname`, cgo nem arquivos de assembly ou objetos prontos. Biblioteca externa é autorizada pelo caminho exato
   do módulo.
+- **URLs da configuração (2026-12-11, revisão da tarefa 011):** `backup.s3.endpoint` e `https.acme.directory` não
+  aceitam usuário, senha, query nem fragmento. Uma mensagem de erro sobre URL mostra no máximo o esquema e o host, e
+  uma mensagem de erro de sintaxe YAML nunca repete texto do arquivo.
 
 ## Motivo
 

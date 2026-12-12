@@ -25,15 +25,17 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 015 | dados | despachada em 2026-12-11 |
 | 005 | api | despachada em 2026-12-11 |
-| 010 | revisor | despachada em 2026-12-11 |
+| 010 | revisor | reservada; despachar quando houver vaga (a 016, de segurança, passou na frente) |
+| 016 | api | despachada em 2026-12-11 (segurança, prioridade) |
 | 014 | web | despachada em 2026-12-11 |
 | 004 | dados | despachada em 2026-12-11 |
 
 ## Revisões pendentes
 
-- 011 (commit 74b000f): revisão despachada em 2026-12-11.
 - 012 (commit d6ce107): revisão despachada em 2026-12-11.
 - 013 (commit f4dda89): a revisar junto com a 005, quando ela chegar.
+
+Revisão da 011: aprovada com achados (2 médios de segurança: segredo iniciado por `!` ou `*` aparece em erro de YAML; 3 baixos), viraram a tarefa 016.
 
 Revisão da 004: aprovada com achados (3 médios: perdas contadas como escritas, rotação que falha sem limite, datagrama grande derruba o syslog; 5 baixos), viraram a tarefa 015 (a despachar quando houver vaga).
 
@@ -51,7 +53,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(005, 010, 014, 015 em andamento) → 005 (depois de 004 e 008) → 007.
+(005, 014, 015, 016 em andamento; 010 reservada, aguardando vaga) → 005 (depois de 004 e 008) → 007.
 Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências
