@@ -69,18 +69,20 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
+| 057 | revisor | em andamento (achados da 055: `.dockerignore` e ligação da forma fixa no `make check`) |
 
 ## Revisões pendentes
 
-- 056 (commit f1d88e2): revisão interrompida pelo mesmo motivo; retomar o mesmo agente. Material em `scratchpad/rev056-work/`.
-- 052 (commit bd378b0): revisão a despachar quando o limite do Fable voltar.
-- 055 (commit 9e2d783): revisão interrompida em 2026-12-12 pelo limite de uso do Fable (volta às 17h); retomar o mesmo agente. Material em `scratchpad/rev055-work/`.
+- 056 (commit f1d88e2): revisão retomada em 2026-12-12, às 17h04, em andamento.
+- 052 (commit bd378b0): revisão em andamento desde 2026-12-12, às 17h05.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 055: aprovada com achados (1 médio, 2 baixos; tarefa 057). Nenhum furo na forma fixa do `Dockerfile`: 102 variações dirigidas e 5000 aleatórias; as que passam dão os mesmos passos no Docker. Executados em `9e2d783`: `make check` (304 s), `make containers` (120 s) e `selftest-containers.sh` (44 casos), todos com código 0. Furo achado: o `make check` aceita um `.dockerignore` que tira testes do contexto.
 
 Revisão da 050: aprovada com achados (4 baixos, nenhum de vazamento; tarefa 056). Oráculo independente (a `isSecretKey` de `de3bb7b` lado a lado): 21.479.165 chaves, 0 diferenças, macOS e Linux; listas de palavras idênticas; chave com mais de 128 letras e dígitos continua "segredo". Registro grande com 12 chaves secretas sem veredito e valor de 1 MiB: 0 bytes do valor na fila, marcador ausente em stdout, arquivo, syslog local e remoto; 8 goroutines com `-race` sem corrida; tabela envenenada não muda a redação. Memória: 77,33 MiB de heap com 115,99 MiB cobrados (Linux, um só processo, teto 116); heap/cobrado 0,9896 a 1,0004; registro aceito se e só se cobrança ≤ limite. Caminho típico sem regressão (p50 0,42 µs). `TestDroppedRecordReadsNoKey` 560 de 560 sob carga. 13 de 16 mutações mortas (sobrevivem: `trimDigits` em `splitGlued`, consulta à tabela em `Log`, uma equivalente). `make check` passou.
 
@@ -203,7 +205,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(nenhuma tarefa em andamento); fila: vazia; revisões 052, 055 e 056 pendentes. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+057 em andamento; fila: vazia; revisões 052 e 056 em andamento. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
