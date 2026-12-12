@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 055 entregue (9e2d783): o `Dockerfile` inteiro conferido por forma fixa (`wantDockerfile`), leitor que recusa o que o Docker lê de outro modo (diretivas, `SHELL`, `ONBUILD`, heredoc, continuações ambíguas, aspas em `COPY`), os 58 `*_test.go` exigidos no contexto, etapa `test-stage` no `make containers` (cada pacote com `ok`), bloco de velocidade comparado como conjunto, `selftest-containers.sh` com 44 casos e que só passa se chegar ao fim. Texto para `docs/development.md` encaminhado à 052.
 - 2026-12-12: tarefa 054 entregue (b816031): a análise dos ganchos de teste reprova também o endereço de um gancho tomado em arquivo de produção e só conta campos de `system` (resolução simples, sem `go/types`); `TestFindHookSets` com 18 casos. Só arquivos de teste.
 - 2026-12-12: tarefa 050 entregue (d5f37d8, ab7ae0b): `Log` decide cada chave antes de copiar um valor grande (tabela e, sem veredito, `isSecretKey` na hora, reescrita sem alocar), cobrança da fila sem limitar ao teto (registro maior que o teto é descartado e contado), checagem de espaço antes de ler chaves, 10 testes novos com números fixos.
 - 2026-12-12: tarefa 053 entregue (514ac51): o registro `configuration reloaded` é sempre `info` (antes de o nível subir, ou depois de descer; sem registro quando os dois níveis o excluem), teste dos ganchos por reflexão sobre todos os campos de `system` e por análise do código de produção, mensagem de `TestProcessShutdownStuckFile` com o que se sabe ao fim.
@@ -67,11 +68,11 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 052 | revisor | despachada em 2026-12-12 |
-| 055 | revisor | despachada em 2026-12-12 |
 | 056 | dados | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
+- 055 (commit 9e2d783): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 045.
@@ -200,7 +201,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(052, 055, 056 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(052, 056 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
