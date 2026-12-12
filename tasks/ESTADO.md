@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 026 entregue (bbe620c): `/dev/mqueue` fechado (tmpfs somente leitura e `msgqueue: 0`), mais padrões de segredo fora do Git e do build, `**/.grill`. Resíduo anotado pelo agente: IPC System V continua disponível no namespace privado (não é escrita em arquivo).
 - 2026-12-12: tarefa 010 entregue (e08d363): `make check` com testes também em contêiner Linux (exige Docker), lint para darwin e linux sem exceções, `tidy`, `compile`, gancho que verifica o commit em cópia limpa; `make check-selftest` e `make check-full` com `vuln-full` e `web-browser`.
 - 2026-12-12: tarefa 027 entregue (e03f223): valor escalar de várias linhas recusado em qualquer chave, na leitura do arquivo; caracteres de controle recusados em chaves não secretas; nome de variável `UDNS_*` inválido não é mostrado.
 - 2026-12-12: tarefa 025 entregue (c642f6b): testes de `cmd/` esperam estado observável (2000 execuções de `TestServe` sem falha, relatadas pelo agente), falha de partida espera até 5 s pela saída de erro, aviso de reinício no SIGHUP compara valor e tipo de origem.
@@ -40,14 +41,16 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | 022 | revisor | despachada em 2026-12-12 |
 | 029 | api | despachada em 2026-12-12 |
 | 024 | dados | despachada em 2026-12-12 |
-| 026 | api | despachada em 2026-12-12 |
+| 030 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
-- 010 (commit e08d363): revisão despachada em 2026-12-12.
+- 026 (commit bbe620c): revisão despachada em 2026-12-12.
 
-A revisar quando chegarem: 022, 024, 026, 029.
+A revisar quando chegarem: 022, 024, 029, 030.
 
+
+Revisão da 010: aprovada com achados (2 médios: `MAKEFLAGS=-i` faz o `check` anunciar sucesso com etapas reprovadas, e o comentário `gitleaks:allow` silencia qualquer regra; 4 baixos). Viraram a tarefa 031 (revisor, depois da 022); o teste de `internal/config` que depende do tamanho de `TMPDIR` entrou na 030. A mudança da 010 na tabela de etapas de specs/002 foi lida e aceita como detalhe técnico. `make check` medido: 383 s com carga, 211 s pelo gancho; `internal/log` domina.
 
 Revisão da 027: aprovada com achados (3 baixos: verificação quadrática em sequência de fluxo de uma linha, asserção de relógio restante, valor na linha de baixo da chave aceito). Viraram a tarefa 030. Nenhum caminho achado em que valor ou segredo apareça onde não deve.
 
@@ -102,11 +105,13 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(022, 024, 026, 029 em andamento) → 030 (api, aguardando vaga) → 028 (dados, depois da 024)
+(022, 024, 029, 030 em andamento) → 028 (dados, depois da 024) → 031 (revisor, depois da 022)
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
 depois do commit estar no `origin/main`.
+
+Exemplos copiados de relatórios para `tasks/` não podem ter valores com cara de segredo (o gitleaks barra o envio, como deve): usar `<M>`.
 
 Máquina compartilhada: não pedir laços de carga aos agentes; cada agente usa uma subpasta própria no scratchpad (um revisor apagou pastas de nome genérico na raiz); com load acima de ~45 os envios ficam lentos.
 
