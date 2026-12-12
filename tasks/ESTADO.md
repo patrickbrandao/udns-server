@@ -47,12 +47,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 024 (commit 70da1aa): revisão despachada em 2026-12-12.
 - 029 (commit d92c873): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 022, 028, 030, 032.
 
+
+Revisão da 024: aprovada com achados (1 médio: as filas não comportam a capacidade com linhas de 1 KiB; 4 baixos). Decisão em D-0053: os tetos não sobem; a regra passa a valer para o registro típico (linha de até 450 bytes, 10 campos). Viraram a tarefa 033 (dados, depois da 028). Medido pelo revisor: heap vivo de 83,4 MiB com tudo cheio e quatro destinos travados (116 MiB documentados); nenhum segredo chega a destino pelos nomes de campo esperados; `internal/log` leva 143 a 195 s no `make check`.
 
 Revisão da 026: aprovada com achados (2 baixos: padrões de segredo só em minúsculas; texto sobre as duas opções de `/dev/mqueue`). Viraram a tarefa 032, com o fechamento da IPC System V. Critério de Docker da F0 provado de novo: três `healthy`, logs nos dois destinos, parada em 0,48 a 0,53 s com código 0; 2226 pastas percorridas, escrita só em `/data`, `/run` e `/tmp`.
 
@@ -111,7 +112,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(022, 028, 030, 032 em andamento) → 031 (revisor, depois da 022)
+(022, 028, 030, 032 em andamento) → 031 (revisor, depois da 022) → 033 (dados, depois da 028)
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

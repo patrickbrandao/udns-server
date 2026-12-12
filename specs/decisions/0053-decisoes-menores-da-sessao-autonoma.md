@@ -109,6 +109,13 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   simbólico: o servidor abre os arquivos de log sem seguir links, e um link no lugar de um arquivo de log impede a
   partida. A pasta de logs pode ser um link, por escolha do operador. Motivo: o link era seguido para fora de
   `data_dir` e, depois de rotacionado, escapava do tamanho máximo e do prazo de retenção.
+- **Tetos de memória por registro típico (2026-12-12, revisão da tarefa 024):** os tetos das filas de log ficam em
+  64 MiB e 4 MiB na entrada e, por destino, 8 MiB e 4 MiB, com 116 MiB no pior caso. A memória cobrada por registro é
+  a que ele de fato retém, maior que a linha escrita. Cada teto comporta a capacidade da fila com o registro típico:
+  linha de até 450 bytes e até 10 campos; com registros maiores a memória enche antes da contagem, e o excesso é
+  descartado e contado. Substitui "registros de até 1 KiB" nos itens "Limites de memória dos logs" e "Arquivos de log
+  sob pressão". Motivo: comportar linhas de 1 KiB levaria o pior caso a cerca de 196 MiB, perto do limite de 256 MB
+  do contêiner.
 
 ## Motivo
 
