@@ -49,3 +49,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Configuration: errors and warnings never repeat a value from the file or a variable, of any key, nor the name of
   an unknown key, nor the path of a `_file` form; they name the key or section, the line and column or the variable,
   the list item and the reason, so a secret swallowed by a quote left open is never shown.
+- Logs: the server does not start when a log file or the log folder cannot be written, and says which and why; a
+  shutdown that runs out of time counts every record left behind as dropped; each log queue holds its full capacity
+  of records of up to 1 KiB (general 64 MiB, security 4 MiB, per destination 8 and 4 MiB).

@@ -1,0 +1,217 @@
+package log
+
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// TestNewFailsWhenLogFileCannotBeOpened checks that New opens the files of the file
+// destination at start and returns an error that names the path and the reason when
+// it cannot (D-0053), leaving nothing open or running.
+func TestNewFailsWhenLogFileCannotBeOpened(t *testing.T) {
+	root := os.Getuid() == 0
+	type setup func(t *testing.T, dir string)
+	tests := []struct {
+		name      string
+		setup     setup
+		opts      Options
+		path      string // relative to dir; "" is dir itself
+		reason    error
+		needsUser bool // root ignores permissions
+	}{
+		{
+			name:      "folder without write permission",
+			setup:     func(t *testing.T, dir string) { chmod(t, dir, 0o555) },
+			opts:      Options{Service: []Destination{DestStdout, DestFile}},
+			reason:    fs.ErrPermission,
+			needsUser: true,
+		},
+		{
+			name: "read-only folder with the file already there",
+			setup: func(t *testing.T, dir string) {
+				writeFile(t, filepath.Join(dir, "service.log"), "")
+				chmod(t, dir, 0o555)
+			},
+			opts:      Options{Service: []Destination{DestFile}},
+			reason:    fs.ErrPermission,
+			needsUser: true,
+		},
+		{
+			name: "file without write permission",
+			setup: func(t *testing.T, dir string) {
+				writeFile(t, filepath.Join(dir, "query.log"), "")
+				chmod(t, filepath.Join(dir, "query.log"), 0o400)
+			},
+			opts:      Options{Service: []Destination{DestStdout}, Query: []Destination{DestFile}},
+			path:      "query.log",
+			reason:    fs.ErrPermission,
+			needsUser: true,
+		},
+		{
+			name:   "file is a folder",
+			setup:  func(t *testing.T, dir string) { mkdir(t, filepath.Join(dir, "service.log")) },
+			opts:   Options{Service: []Destination{DestFile}},
+			path:   "service.log",
+			reason: syscall.EISDIR,
+		},
+		{
+			name:   "file of debug records is a folder",
+			setup:  func(t *testing.T, dir string) { mkdir(t, filepath.Join(dir, "debug.log")) },
+			opts:   Options{Service: []Destination{DestFile}, Query: []Destination{DestFile}, Debug: []Destination{DestFile}},
+			path:   "debug.log",
+			reason: syscall.EISDIR,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.needsUser && root {
+				t.Skip("root ignores file and folder permissions")
+			}
+			dir := filepath.Join(t.TempDir(), "logs")
+			mkdir(t, dir)
+			tc.setup(t, dir)
+			opts := tc.opts
+			opts.File = FileOptions{Dir: dir}
+			opts.Stdout = io.Discard
+			before := runtime.NumGoroutine()
+			l, err := New(opts)
+			if err == nil {
+				shutdown(t, l, waitTimeout)
+				t.Fatal("New succeeded")
+			}
+			want := filepath.Join(dir, tc.path)
+			if !strings.Contains(err.Error(), want) || !errors.Is(err, tc.reason) {
+				t.Errorf("New = %v; want the path %s and %v", err, want, tc.reason)
+			}
+			if strings.Count(err.Error(), want) != 1 {
+				t.Errorf("path repeated in %q", err)
+			}
+			if n := runtime.NumGoroutine(); n > before {
+				t.Errorf("%d goroutines left by a failed New", n-before)
+			}
+			t.Log(err)
+		})
+	}
+}
+
+// TestNewAcceptsFIFOWithoutReader checks that a FIFO whose reader is not there yet does
+// not stop the start: the destination waits for the reader, as a stuck destination, and
+// writes once it comes.
+func TestNewAcceptsFIFOWithoutReader(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "service.log")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	l, err := New(Options{Service: []Destination{DestFile}, File: FileOptions{Dir: dir}})
+	if err != nil {
+		t.Fatalf("New with a FIFO without a reader: %v", err)
+	}
+	l.Info("waits for the reader")
+	r, err := os.Open(path) // #nosec G304 -- test FIFO in a temporary folder
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	shutdown(t, l, waitTimeout)
+	data, err := io.ReadAll(r)
+	if err != nil || !strings.Contains(string(data), "waits for the reader") {
+		t.Errorf("read %q, %v", data, err)
+	}
+	checkBalance(t, l.Stats(), 1)
+}
+
+// TestFileStartClosesOnError checks that the files opened before the one that fails
+// are closed.
+func TestFileStartClosesOnError(t *testing.T) {
+	dir := t.TempDir()
+	mkdir(t, filepath.Join(dir, "query.log"))
+	s, err := newFileSink(FileOptions{Dir: dir}, newFakeClock().Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.start([len(fileBases)]bool{true, true, false}); !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("start = %v", err)
+	}
+	for _, a := range s.files {
+		if a.f != nil {
+			t.Errorf("%s.log left open", a.base)
+		}
+	}
+	// The folder itself was not renamed by the scan of the files left by an earlier run.
+	if info, err := os.Stat(filepath.Join(dir, "query.log")); err != nil || !info.IsDir() {
+		t.Errorf("query.log: %v", err)
+	}
+}
+
+// TestNewOpensFilesAtStart checks that the files of the types sent to the file
+// destination exist as soon as New returns, and only those.
+func TestNewOpensFilesAtStart(t *testing.T) {
+	dir := t.TempDir()
+	l := mustNew(t, Options{Service: []Destination{DestStdout}, Query: []Destination{DestFile}, Stdout: io.Discard, File: FileOptions{Dir: dir}})
+	if names, _ := dirFiles(t, dir); strings.Join(names, ",") != "query.log" {
+		t.Errorf("files = %v", names)
+	}
+	l.Log(TypeQuery, LevelInfo, "q")
+	waitFor(t, func() bool { return l.Stats().Destinations[0].Written == 1 })
+}
+
+// TestNewStartsWithNetworkDestinationsDown checks that an unreachable remote syslog and
+// a local syslog that is down do not stop the start.
+func TestNewStartsWithNetworkDestinationsDown(t *testing.T) {
+	ln, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close() // nothing listens there any more
+	dir := t.TempDir()
+	l, err := New(Options{
+		Service: []Destination{DestFile, DestSyslog, DestSyslogRemote},
+		File:    FileOptions{Dir: dir},
+		Syslog:  SyslogOptions{Path: filepath.Join(dir, "missing.sock")},
+		Remote:  RemoteOptions{Address: "tcp://" + addr},
+	})
+	if err != nil {
+		t.Fatalf("New with the syslog destinations down: %v", err)
+	}
+	l.Info("x")
+	shutdown(t, l, waitTimeout)
+	s := l.Stats()
+	for _, d := range s.Destinations {
+		want := d.Destination != DestFile
+		if (d.Failed == 1) != want {
+			t.Errorf("%+v", d)
+		}
+	}
+	checkBalance(t, s, 1)
+}
+
+func chmod(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o700) })
+}
+
+func mkdir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

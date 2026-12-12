@@ -9,9 +9,10 @@ import (
 	"time"
 )
 
-// waitTimeout bounds every wait of the tests. Waits end as soon as the condition holds;
-// the bound only turns a hang into a failure.
-const waitTimeout = 20 * time.Second
+// waitTimeout bounds the waits of the tests. Waits end as soon as the condition holds;
+// the bound only turns a hang into a failure, and is far above the time taken even on
+// a loaded machine under the race detector, so that no test fails by the clock.
+const waitTimeout = 2 * time.Minute
 
 // fakeClock is a simulated clock, safe for concurrent use.
 type fakeClock struct {

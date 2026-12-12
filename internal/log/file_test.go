@@ -346,6 +346,23 @@ func TestFileDestinationMaintains(t *testing.T) {
 	waitFor(t, func() bool { names, _ := dirFiles(t, dir); return len(names) == 0 })
 }
 
+// stateTimeout bounds waits for a state that only takes long on a loaded machine, such
+// as the dispatcher encoding many large records under the race detector. It is only a
+// safety net: the wait ends as soon as the state is reached.
+const stateTimeout = 5 * time.Minute
+
+// waitState polls cond until it holds, for up to stateTimeout.
+func waitState(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(stateTimeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("state not reached")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // waitFor polls cond until it holds. It is used only where the test waits for the
 // destination's own timer.
 func waitFor(t *testing.T, cond func() bool) {

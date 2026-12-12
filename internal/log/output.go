@@ -3,6 +3,7 @@ package log
 import (
 	"bytes"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -23,6 +24,9 @@ type sink interface {
 	maintain()
 	// close flushes and releases the destination.
 	close() error
+	// discard releases the destination without writing what is buffered, after a
+	// Shutdown that gave up: those records were counted as dropped.
+	discard()
 	// abort interrupts a blocked write, where possible. It may be called from any
 	// goroutine.
 	abort()
@@ -31,7 +35,14 @@ type sink interface {
 }
 
 // counter counts the records of a destination and keeps its last error.
+//
+// Once a Shutdown that gave up has settled the destination (frozen), the records it
+// had not counted yet are counted as dropped, and later results of the sink are
+// ignored: a write that was stuck and ends afterwards changes nothing, so that no
+// record is counted twice.
 type counter struct {
+	mu              sync.Mutex // serializes the counts with the settlement
+	frozen          bool
 	written, failed atomic.Uint64
 	lastErr         atomic.Pointer[string]
 	// onError, when not nil, receives every error. Tests use it.
@@ -40,15 +51,24 @@ type counter struct {
 
 // ok counts n records that reached the destination.
 func (c *counter) ok(n int) {
-	if n > 0 {
+	if n <= 0 {
+		return
+	}
+	c.mu.Lock()
+	if !c.frozen {
 		c.written.Add(uint64(n))
 	}
+	c.mu.Unlock()
 }
 
 // fail counts n records lost because of err.
 func (c *counter) fail(n int, err error) {
 	if n > 0 {
-		c.failed.Add(uint64(n))
+		c.mu.Lock()
+		if !c.frozen {
+			c.failed.Add(uint64(n))
+		}
+		c.mu.Unlock()
 	}
 	c.report(err)
 }
@@ -93,10 +113,17 @@ type output struct {
 	release  func(*record)
 
 	stop, done chan struct{}
-	aborted    atomic.Bool
 
 	counter
-	dropped atomic.Uint64
+	// aborted, busy and settledBusy are guarded by counter.mu. After aborted, the
+	// goroutine starts no more work on the sink; busy is set while it works on it.
+	// settledBusy records that settle found a write still running, whose records
+	// were counted as dropped even if the write ends later.
+	aborted, busy, settledBusy bool
+	// received counts every record handed to the output, queued or not. Once Shutdown
+	// returns, received = written + dropped + failed.
+	received atomic.Uint64
+	dropped  atomic.Uint64
 }
 
 func newOutput(d Destination, s sink, lim partLimits, interval time.Duration, release func(*record)) *output {
@@ -120,6 +147,7 @@ func (o *output) enqueue(r *record, security bool) {
 	if security {
 		p = &o.sec
 	}
+	o.received.Add(1)
 	size := recordSize(r)
 	if p.bytes.Add(size) > p.limit {
 		p.bytes.Add(-size)
@@ -157,13 +185,40 @@ func (o *output) run() {
 		case r := <-o.gen.ch:
 			o.handle(r, &o.gen)
 		case <-tick:
-			o.sink.maintain()
+			if o.begin() {
+				o.sink.maintain()
+				o.end()
+			}
 		case <-o.stop:
 			o.drain()
-			o.report(o.sink.close())
+			if o.begin() {
+				o.report(o.sink.close())
+				o.end()
+			} else {
+				o.sink.discard()
+			}
 			return
 		}
 	}
+}
+
+// begin marks the start of work on the sink. It reports false after abort: the
+// goroutine then writes nothing more.
+func (o *output) begin() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.aborted {
+		return false
+	}
+	o.busy = true
+	return true
+}
+
+// end marks the end of work on the sink.
+func (o *output) end() {
+	o.mu.Lock()
+	o.busy = false
+	o.mu.Unlock()
 }
 
 // drain writes what is left in the queue, security records first.
@@ -188,9 +243,8 @@ func (o *output) drain() {
 
 func (o *output) handle(r *record, p *part) {
 	p.bytes.Add(-recordSize(r))
-	if o.aborted.Load() {
-		o.dropped.Add(1)
-		o.release(r)
+	if !o.begin() {
+		o.release(r) // Shutdown gave up: settle counts the record as dropped
 		return
 	}
 	_ = o.sink.write(r) // the sink counts the record and keeps the error
@@ -198,12 +252,54 @@ func (o *output) handle(r *record, p *part) {
 	if len(o.sec.ch) == 0 && len(o.gen.ch) == 0 {
 		_ = o.sink.flush()
 	}
+	o.end()
 }
 
-// abort stops writing: the records still queued are counted as dropped.
+// abort stops writing: the goroutine starts no more work on the sink, and a blocked
+// write is interrupted where possible.
 func (o *output) abort() {
-	o.aborted.Store(true)
+	o.mu.Lock()
+	o.aborted = true
+	o.mu.Unlock()
 	o.sink.abort()
+}
+
+// idle reports whether the goroutine is not working on the sink. After abort, an idle
+// output stays idle.
+func (o *output) idle() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return !o.busy
+}
+
+// settle counts as dropped every record handed to the output and not counted yet, in
+// the queue, in the buffer of the sink or in a write still blocked, and freezes the
+// counters. It is called after abort, once no record is handed to the output any
+// more, so that the counts are final when Shutdown returns.
+func (o *output) settle() {
+	o.mu.Lock()
+	if !o.frozen {
+		o.frozen = true
+		o.settledBusy = o.busy
+		counted := o.written.Load() + o.failed.Load() + o.dropped.Load()
+		if n := o.received.Load(); n > counted {
+			o.dropped.Add(n - counted)
+		}
+	}
+	o.mu.Unlock()
+	// The records still queued are counted: release them, so that the queue is empty.
+	for {
+		select {
+		case r := <-o.sec.ch:
+			o.sec.bytes.Add(-recordSize(r))
+			o.release(r)
+		case r := <-o.gen.ch:
+			o.gen.bytes.Add(-recordSize(r))
+			o.release(r)
+		default:
+			return
+		}
+	}
 }
 
 func (o *output) stats() DestinationStats {
@@ -292,3 +388,8 @@ func (s *writerSink) flush() error {
 func (s *writerSink) maintain()    {}
 func (s *writerSink) close() error { return s.flush() }
 func (s *writerSink) abort()       {}
+
+func (s *writerSink) discard() {
+	s.buf = nil
+	s.pending = 0
+}

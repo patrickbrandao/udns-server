@@ -76,6 +76,18 @@ rotated file is named after the time of its oldest record, in UTC, such as
 `query-20261211T120000.000000000Z.log`. At start, files left by an earlier run are rotated and count towards
 the limits.
 
+At start, the server checks that it can create files in `log.file.dir` and opens the file of each type sent to
+`file`. If the folder cannot be created or written, or a file cannot be opened for appending (no permission, or
+the path is a folder), the server does not start: `serve` exits with code 1 and prints the path and the reason,
+such as:
+
+```text
+udns-server serve: cannot start the logs: log: the log folder /var/lib/udns-server/logs cannot be written: permission denied
+```
+
+A failure after the start, such as a disk that fills or a folder made read-only, does not stop the server: the
+records are counted as failed (`udns_log_destination_failed_total`).
+
 ### Local syslog
 
 Records go to the system syslog socket (`/dev/log`, `/var/run/syslog` or `/var/run/log`), tagged `udns-server`,
@@ -101,8 +113,8 @@ them as too long: then the server halves the message size, down to 480 bytes, an
 
 The server connects on the first record. If the connection fails, records are dropped and the server tries again
 after a pause that grows from 1 to 30 seconds. A message refused as too long, or a datagram dropped because the
-receiver is busy, loses only that record and does not count as a connection failure. An unreachable syslog server
-never stops the server from starting.
+receiver is busy, loses only that record and does not count as a connection failure. An unreachable syslog server,
+or a local syslog that is down, never stops the server from starting.
 
 ### Standard output
 
@@ -114,15 +126,19 @@ Records wait in memory before they are written:
 
 | Queue | Records | Memory |
 |---|---|---|
-| general: service, query and debug records | 65,536 | 16 MiB |
+| general: service, query and debug records | 65,536 | 64 MiB |
 | security, so that a flood of queries cannot push security records out | 4,096 | 4 MiB |
-| per destination, general records, so that a slow destination does not delay the others | 8,192 | 2 MiB |
-| per destination, security records | 4,096 | 2 MiB |
+| per destination, general records, so that a slow destination does not delay the others | 8,192 | 8 MiB |
+| per destination, security records | 4,096 | 4 MiB |
 
 When a queue is full, in records or in memory, new records are dropped and counted, per queue and per destination.
-With every destination stuck, the queues hold at most 36 MiB. A record counts as written only once it reaches its
-destination; records lost because a destination failed, was unreachable or reached its limits count as failed. A
-growing count means that a destination is too slow or unreachable.
+The memory limit of each queue is its capacity times 1 KiB, so a full queue of typical records (about 800 bytes for
+a query, 350 for a login) is limited by its capacity. With the four destinations stuck, the queues hold at most
+116 MiB: 64 + 4 + 4 × (8 + 4). A record counts as written only once it reaches its destination; records lost
+because a destination failed, was unreachable or reached its limits count as failed. A growing count means that a
+destination is too slow or unreachable.
 
-On shutdown, the server writes the records still waiting for up to 5 seconds. Records still waiting after that are
-counted as dropped, and the destinations are closed.
+On shutdown, the server writes the records still waiting for up to 5 seconds. When that time runs out, every
+record not yet written, in a queue, in a buffer or in a write that is still blocked, is counted as dropped before
+the server reports the totals and exits, so that for each destination the records it received are written,
+dropped or failed. The destinations are then closed without writing what they still hold.

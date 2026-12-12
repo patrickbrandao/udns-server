@@ -216,6 +216,9 @@ func (s *connSink) close() error {
 	return nil
 }
 
+// discard closes the connection; the sink buffers nothing.
+func (s *connSink) discard() { _ = s.close() }
+
 func (s *connSink) abort() {
 	s.mu.Lock()
 	s.aborted = true

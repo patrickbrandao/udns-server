@@ -38,22 +38,34 @@ const (
 //	GeneralQueueMemory + SecurityQueueMemory +
 //	destinations × (OutputQueueMemory + OutputSecurityMemory)
 //
-// that is, 36 MiB with the four destinations in use.
+// that is, 116 MiB with the four destinations in use (64 + 4 + 4 × (8 + 4)).
+//
+// Each limit is the capacity of its queue times 1 KiB, so that a queue of records of
+// up to 1 KiB, as counted, is limited by its capacity, not by memory (D-0053).
 const (
-	// GeneralQueueMemory limits the general queue. A record counts its message, its
-	// fields with their keys and strings, and a fixed overhead.
-	GeneralQueueMemory = 16 << 20
-	// SecurityQueueMemory limits the security queue.
-	SecurityQueueMemory = 4 << 20
-	// OutputQueueMemory limits the general part of each output queue. A record counts
-	// its encoded line and a fixed overhead.
-	OutputQueueMemory = 2 << 20
-	// OutputSecurityMemory limits the security part of each output queue.
-	OutputSecurityMemory = 2 << 20
+	// GeneralQueueMemory limits the general queue: DefaultGeneralCapacity records of
+	// 1 KiB. A record counts its message, its fields with their keys and strings, and a
+	// fixed overhead.
+	GeneralQueueMemory = DefaultGeneralCapacity << 10
+	// SecurityQueueMemory limits the security queue: DefaultSecurityCapacity records
+	// of 1 KiB.
+	SecurityQueueMemory = DefaultSecurityCapacity << 10
+	// OutputQueueMemory limits the general part of each output queue:
+	// DefaultOutputCapacity records of 1 KiB. A record counts its encoded line and a
+	// fixed overhead.
+	OutputQueueMemory = DefaultOutputCapacity << 10
+	// OutputSecurityMemory limits the security part of each output queue:
+	// DefaultSecurityCapacity records of 1 KiB.
+	OutputSecurityMemory = DefaultSecurityCapacity << 10
 )
 
 // defaultMaintainInterval is how often the file destination checks file age.
 const defaultMaintainInterval = time.Minute
+
+// abortGrace is how long a Shutdown that gave up waits for a write already under way
+// to end, so that its records are counted as they turned out. A write still blocked
+// after it counts as dropped.
+const abortGrace = 200 * time.Millisecond
 
 // Pooled objects larger than these are not kept for reuse, so that the pools hold
 // little memory after a burst of large records.
@@ -104,9 +116,10 @@ type Options struct {
 
 	// maintainInterval overrides defaultMaintainInterval in tests.
 	maintainInterval time.Duration
-	// holdGeneral, when not nil, keeps the general dispatcher from starting until it is
-	// closed. Tests use it to fill the general queue.
-	holdGeneral chan struct{}
+	// holdGeneral and holdSecurity, when not nil, keep the general or the security
+	// dispatcher from starting until they are closed. Tests use them to fill the entry
+	// queues.
+	holdGeneral, holdSecurity chan struct{}
 	// Memory limits; zero uses the constants above. Tests use smaller ones.
 	generalMemory, securityMemory, outputMemory, outputSecurityMemory int64
 }
@@ -156,16 +169,18 @@ type QueueStats struct {
 	Len, Cap int
 }
 
-// DestinationStats counts the records of a destination. Once Shutdown returns nil,
-// every record handed to the destination is in exactly one of Written, Dropped and
-// Failed.
+// DestinationStats counts the records of a destination. Once Shutdown returns, with or
+// without an error, every record handed to the destination is in exactly one of
+// Written, Dropped and Failed, and the counts no longer change.
 type DestinationStats struct {
 	Destination Destination
 	// Written counts records that reached the destination: for the file and the
 	// standard output, records whose buffer was written without error.
 	Written uint64
 	// Dropped counts records discarded because the output queue was full, in records
-	// or in memory, or because the shutdown deadline passed before they were written.
+	// or in memory, or because the shutdown deadline passed before they were written:
+	// also those then still in the entry queues, in the buffer of the destination or
+	// in a write that stayed blocked.
 	Dropped uint64
 	// Failed counts records lost because the destination returned an error, was
 	// unavailable or reached its limits.
@@ -239,15 +254,21 @@ type Logger struct {
 	events, records   sync.Pool
 
 	closed       atomic.Bool
+	aborted      atomic.Bool // Shutdown gave up: the dispatchers stop routing
 	stop         chan struct{}
 	dispatched   chan struct{}
 	finished     chan struct{}
 	shutdownOnce sync.Once
+	settleMu     sync.Mutex // held while a Shutdown that gave up settles the counts
+	settled      bool
 }
 
-// New validates the options, opens the destinations and starts the queues. Network
-// destinations connect on the first record, so an unreachable syslog server does not
-// stop the server from starting.
+// New validates the options, opens the destinations and starts the queues. The file
+// destination opens its files here, and New returns an error, with the path and the
+// reason, when the folder or a file cannot be written (D-0053). Network destinations
+// connect on the first record, so an unreachable syslog server, or a local syslog
+// that is down, does not stop the server from starting. On error, nothing is left
+// open or running.
 func New(opts Options) (*Logger, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -327,7 +348,7 @@ func New(opts Options) (*Logger, error) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go l.dispatch(&l.general, false, opts.holdGeneral, &wg)
-	go l.dispatch(&l.security, true, nil, &wg)
+	go l.dispatch(&l.security, true, opts.holdSecurity, &wg)
 	go func() {
 		wg.Wait()
 		close(l.dispatched)
@@ -364,7 +385,13 @@ func newSink(d Destination, opts *Options) (sink, time.Duration, error) {
 	switch d {
 	case DestFile:
 		s, err := newFileSink(opts.File, opts.Now)
-		return s, opts.maintainInterval, err
+		if err != nil {
+			return nil, 0, err
+		}
+		if err := s.start(fileSlots(opts)); err != nil {
+			return nil, 0, err
+		}
+		return s, opts.maintainInterval, nil
 	case DestSyslog:
 		return newLocalSyslogSink(opts.Syslog, opts.Now), 0, nil
 	case DestSyslogRemote:
@@ -374,6 +401,25 @@ func newSink(d Destination, opts *Options) (sink, time.Duration, error) {
 		return newWriterSink(opts.Stdout), 0, nil
 	}
 	return nil, 0, fmt.Errorf("log: unknown destination %q", d)
+}
+
+// fileSlots returns the files written by the file destination: one per type whose
+// destinations include it.
+func fileSlots(opts *Options) [len(fileBases)]bool {
+	var slots [len(fileBases)]bool
+	for t, list := range [numTypes][]Destination{
+		TypeService:  opts.Service,
+		TypeQuery:    opts.Query,
+		TypeDebug:    opts.Debug,
+		TypeSecurity: opts.Security,
+	} {
+		for _, d := range list {
+			if d == DestFile {
+				slots[fileSlot(Type(t))] = true
+			}
+		}
+	}
+	return slots
 }
 
 // closeOutputs closes sinks opened by a failed New.
@@ -489,7 +535,11 @@ func (l *Logger) dispatch(q *queue, security bool, hold chan struct{}, wg *sync.
 			for {
 				select {
 				case e := <-q.ch:
-					l.route(&enc, q, e, security)
+					if l.aborted.Load() {
+						l.abandon(q, e)
+					} else {
+						l.route(&enc, q, e, security)
+					}
 				default:
 					if q.bytes.Load() == 0 {
 						return
@@ -515,6 +565,16 @@ func (l *Logger) route(enc *encoder, q *queue, e *event, security bool) {
 	}
 }
 
+// abandon discards e after a Shutdown that gave up. It is handed to the outputs of its
+// type only to be counted: settle counts it as dropped by each of them.
+func (l *Logger) abandon(q *queue, e *event) {
+	for _, o := range l.routes[e.typ] {
+		o.received.Add(1)
+	}
+	q.bytes.Add(-e.size)
+	l.putEvent(e)
+}
+
 func (l *Logger) putEvent(e *event) {
 	e.msg = ""
 	clear(e.fields)
@@ -537,10 +597,16 @@ func (l *Logger) release(r *record) {
 }
 
 // Shutdown stops accepting records and drains the queues until they are empty or ctx
-// ends, then closes the destinations. The server calls it with FlushTimeout. When ctx
-// ends first, the destinations still writing are interrupted where possible, their
-// remaining records are counted as dropped, and ctx's error is returned; the
-// destinations are still flushed and closed, in the background, as soon as they can.
+// ends, then closes the destinations. The server calls it with FlushTimeout.
+//
+// When ctx ends first, Shutdown gives up: the destinations stop writing, a blocked
+// write is interrupted where possible, and every record not yet written or failed, in
+// the entry queues, in the queues and buffers of the destinations or in a write still
+// blocked after abortGrace, is counted as dropped before Shutdown returns ctx's error.
+// The counts in Stats are then final: a blocked write that ends later changes nothing.
+// The destinations are closed in the background, without writing their buffers, as
+// soon as they can.
+//
 // Shutdown may be called more than once, also concurrently.
 func (l *Logger) Shutdown(ctx context.Context) error {
 	if l == nil {
@@ -553,16 +619,24 @@ func (l *Logger) Shutdown(ctx context.Context) error {
 	})
 	select {
 	case <-l.finished:
+		l.waitSettled()
 		return nil
 	default:
 	}
 	select {
 	case <-l.finished:
+		l.waitSettled()
 		return nil
 	case <-ctx.Done():
-		l.abort()
+		l.settle()
 		return ctx.Err()
 	}
+}
+
+// waitSettled waits for a concurrent Shutdown that gave up to finish settling.
+func (l *Logger) waitSettled() {
+	l.settleMu.Lock()
+	defer l.settleMu.Unlock()
 }
 
 // finish waits for the dispatchers, then stops the outputs and waits for them.
@@ -577,9 +651,30 @@ func (l *Logger) finish() {
 	close(l.finished)
 }
 
-func (l *Logger) abort() {
+// settle stops the writing and makes the counts final: see Shutdown. It is done once;
+// concurrent callers wait for it.
+func (l *Logger) settle() {
+	l.settleMu.Lock()
+	defer l.settleMu.Unlock()
+	if l.settled {
+		return
+	}
+	l.settled = true
+	l.aborted.Store(true)
 	for _, o := range l.outputs {
 		o.abort()
+	}
+	// The dispatchers never block: after aborted, they only count what is left in the
+	// entry queues. Once they are done, no record reaches an output any more.
+	<-l.dispatched
+	deadline := time.Now().Add(abortGrace)
+	for _, o := range l.outputs {
+		for !o.idle() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	for _, o := range l.outputs {
+		o.settle()
 	}
 }
 

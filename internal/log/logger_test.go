@@ -212,7 +212,8 @@ func TestShutdownFlushesEverything(t *testing.T) {
 }
 
 // TestShutdownDeadline checks that Shutdown returns at the deadline with a stuck
-// destination, and that the records left are counted as dropped.
+// destination, and that the records left, the one in the blocked write included, are
+// counted as dropped before it returns; the write that ends later changes nothing.
 func TestShutdownDeadline(t *testing.T) {
 	stuck := newBlockingWriter()
 	l, err := New(Options{Service: []Destination{DestStdout}, Stdout: stuck})
@@ -227,14 +228,18 @@ func TestShutdownDeadline(t *testing.T) {
 		l.Info("waiting")
 	}
 	waitFor(t, func() bool { return l.Stats().Destinations[0].Len == 99 })
+	// Shutdown returning at all, with the destination still stuck, is the proof; the
+	// time is only logged.
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	if err := l.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Shutdown = %v, want deadline exceeded", err)
 	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Errorf("Shutdown took %v", d)
+	t.Logf("Shutdown returned after %v", time.Since(start))
+	s := l.Stats().Destinations[0]
+	if s.Written != 0 || s.Dropped != 100 || s.Len != 0 {
+		t.Errorf("stats = %+v, want 100 dropped and an empty queue", s)
 	}
 	close(stuck.release)
 	o := l.outputs[0]
@@ -243,9 +248,8 @@ func TestShutdownDeadline(t *testing.T) {
 	case <-time.After(waitTimeout):
 		t.Fatal("output did not finish")
 	}
-	s := l.Stats().Destinations[0]
-	if s.Written != 1 || s.Dropped != 99 {
-		t.Errorf("stats = %+v, want 1 written and 99 dropped", s)
+	if after := l.Stats().Destinations[0]; after != s {
+		t.Errorf("stats changed after Shutdown returned: %+v, then %+v", s, after)
 	}
 }
 

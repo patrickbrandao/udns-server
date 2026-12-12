@@ -3,6 +3,7 @@ package log
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -282,12 +283,8 @@ func TestShutdownExpiredContextStillCloses(t *testing.T) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	if got := lineCount(data); got != s.Destinations[0].Written {
-		t.Errorf("%d lines in service.log, %d written", got, s.Destinations[0].Written)
-	}
-	if got := uint64(len(out.Lines())); got != s.Destinations[1].Written {
-		t.Errorf("%d lines in stdout, %d written", got, s.Destinations[1].Written)
-	}
+	checkWrittenLines(t, l, lineCount(data), s.Destinations[0])
+	checkWrittenLines(t, l, uint64(len(out.Lines())), s.Destinations[1])
 	fs, _ := l.outputs[0].sink.(*fileSink)
 	for _, a := range fs.files {
 		if a.f != nil {
@@ -356,11 +353,200 @@ func TestBalanceWithEveryDestination(t *testing.T) {
 	if err := l.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Shutdown with a stuck destination = %v", err)
 	}
-	close(stuck.release)
-	waitFinished(t, l)
+	// The counts are final as soon as Shutdown returns.
 	s := l.Stats()
 	checkBalance(t, s, attempts.Load()-s.General.Dropped-s.Security.Dropped)
+	close(stuck.release)
+	waitFinished(t, l)
+	checkSameCounts(t, s, l.Stats())
 	t.Logf("%d records; entry queues dropped %d and %d; %+v", attempts.Load(), s.General.Dropped, s.Security.Dropped, s.Destinations)
+}
+
+// checkWrittenLines checks that a destination holds the lines it counted as written.
+// When Shutdown gave up while a write of the destination was still running, such as on a loaded
+// machine, the records of that write were counted as dropped, and some of them may
+// have reached the destination afterwards.
+func checkWrittenLines(t *testing.T, l *Logger, lines uint64, d DestinationStats) {
+	t.Helper()
+	inexact := false
+	for _, o := range l.outputs {
+		if o.dest == d.Destination {
+			o.mu.Lock()
+			inexact = o.settledBusy
+			o.mu.Unlock()
+		}
+	}
+	if lines == d.Written || inexact && lines > d.Written && lines <= d.Written+d.Dropped {
+		return
+	}
+	t.Errorf("%s: %d lines, %d written (%d dropped; Shutdown found a write running: %v)",
+		d.Destination, lines, d.Written, d.Dropped, inexact)
+}
+
+// checkSameCounts checks that the counts did not change after Shutdown returned.
+func checkSameCounts(t *testing.T, before, after Stats) {
+	t.Helper()
+	if before.General.Dropped != after.General.Dropped || before.Security.Dropped != after.Security.Dropped {
+		t.Errorf("entry queues changed after Shutdown returned: %+v %+v, then %+v %+v",
+			before.General, before.Security, after.General, after.Security)
+	}
+	for i, d := range before.Destinations {
+		a := after.Destinations[i]
+		if d.Written != a.Written || d.Dropped != a.Dropped || d.Failed != a.Failed {
+			t.Errorf("%s changed after Shutdown returned: %+v, then %+v", d.Destination, d, a)
+		}
+	}
+}
+
+// TestShutdownGivingUpCountsAbandonedRecords stops with a stuck standard output and
+// records left in every place: the entry queue, the output queue, the buffer and the
+// blocked write. When Shutdown returns, every record is written, dropped or failed,
+// and the queues are empty; nothing changes when the destination recovers later.
+func TestShutdownGivingUpCountsAbandonedRecords(t *testing.T) {
+	for _, hold := range []bool{false, true} {
+		name := "output queue"
+		if hold {
+			name = "entry queue"
+		}
+		t.Run(name, func(t *testing.T) {
+			stuck := newBlockingWriter()
+			dir := t.TempDir()
+			opts := Options{Service: []Destination{DestStdout, DestFile}, Stdout: stuck, File: FileOptions{Dir: dir}}
+			if hold {
+				opts.holdGeneral = make(chan struct{})
+			}
+			l, err := New(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const n = 500
+			if !hold {
+				l.Info("blocks")
+				<-stuck.entered
+			}
+			for i := range n - 1 {
+				l.Info("waiting", Int("i", i))
+			}
+			if hold {
+				l.Info("last")
+				if s := l.Stats(); s.General.Len != n {
+					t.Fatalf("entry queue holds %d records, want %d", s.General.Len, n)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			if err := l.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Shutdown = %v", err)
+			}
+			s := l.Stats()
+			if s.General.Len != 0 || s.General.Dropped != 0 {
+				t.Errorf("entry queue %+v", s.General)
+			}
+			checkBalance(t, s, n)
+			if out := s.Destinations[1]; out.Dropped == 0 || out.Written != 0 {
+				t.Errorf("stuck output: %+v", out)
+			}
+			close(stuck.release)
+			waitFinished(t, l)
+			after := l.Stats()
+			checkSameCounts(t, s, after)
+			// The file destination wrote only what it counted.
+			data, err := os.ReadFile(filepath.Join(dir, "service.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkWrittenLines(t, l, lineCount(data), after.Destinations[0])
+			t.Logf("%+v", after.Destinations)
+		})
+	}
+}
+
+// slowWriter sleeps a random time before each write; the times come from a seeded
+// source, so that a failure can be repeated.
+type slowWriter struct {
+	mu  sync.Mutex
+	rng *rand.Rand
+	n   atomic.Uint64
+}
+
+func (w *slowWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	d := time.Duration(w.rng.IntN(3000)) * time.Microsecond
+	w.mu.Unlock()
+	time.Sleep(d)
+	w.n.Add(lineCount(p))
+	return len(p), nil
+}
+
+// TestShutdownGivingUpRandomTimes logs from several goroutines into a slow destination
+// and a file, and gives up at random times: the counts balance when Shutdown returns,
+// and never change afterwards. The seed is logged.
+func TestShutdownGivingUpRandomTimes(t *testing.T) {
+	seed := uint64(time.Now().UnixNano())
+	t.Logf("seed %d", seed)
+	rng := rand.New(rand.NewPCG(seed, 0)) //nolint:gosec // test timing, repeatable from the logged seed
+	for it := range 20 {
+		out := &slowWriter{rng: rand.New(rand.NewPCG(rng.Uint64(), 0))} //nolint:gosec // as above
+		dir := t.TempDir()
+		l, err := New(Options{
+			Service: []Destination{DestStdout, DestFile}, Query: []Destination{DestFile, DestStdout},
+			Stdout: out, File: FileOptions{Dir: dir},
+			GeneralCapacity: 2048, OutputCapacity: 512,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var attempts atomic.Uint64
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		for g := range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					switch {
+					case g == 0 && i%8 == 0:
+						l.Security(LevelWarn, "login failed", Int("i", i))
+					case g%2 == 0:
+						l.Info("service", Int("i", i))
+					default:
+						l.Log(TypeQuery, LevelInfo, "query", Int("i", i))
+					}
+					attempts.Add(1)
+					if i%256 == 0 {
+						runtime.Gosched()
+					}
+				}
+			}()
+		}
+		time.Sleep(time.Duration(rng.IntN(20)) * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(rng.IntN(20))*time.Millisecond)
+		err = l.Shutdown(ctx)
+		cancel()
+		s := l.Stats()
+		close(stop)
+		wg.Wait()
+		// Records logged after Shutdown are counted by the entry queues only.
+		final := l.Stats()
+		routed := attempts.Load() - final.General.Dropped - final.Security.Dropped
+		checkBalance(t, s, routed)
+		waitFinished(t, l)
+		checkSameCounts(t, final, l.Stats())
+		data, rerr := os.ReadFile(filepath.Join(dir, "service.log"))
+		qdata, qerr := os.ReadFile(filepath.Join(dir, "query.log"))
+		if rerr != nil || qerr != nil {
+			t.Fatal(rerr, qerr)
+		}
+		checkWrittenLines(t, l, lineCount(data)+lineCount(qdata), final.Destinations[0])
+		if t.Failed() {
+			t.Fatalf("iteration %d (Shutdown = %v): %+v", it, err, final)
+		}
+	}
 }
 
 // lineCounter counts the lines written to it.

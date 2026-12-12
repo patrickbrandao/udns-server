@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -162,7 +163,9 @@ func (s *fileSink) scan() error {
 		a := &s.files[i]
 		path := filepath.Join(s.dir, a.base+".log")
 		info, err := os.Stat(path)
-		if err != nil || info.Size() == 0 {
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			// Not a regular file, such as a folder: start reports it when it opens
+			// the file, instead of renaming it.
 			continue
 		}
 		a.size = info.Size()
@@ -483,3 +486,85 @@ func (s *fileSink) close() error {
 }
 
 func (s *fileSink) abort() {}
+
+// discard closes the files without writing their buffers.
+func (s *fileSink) discard() {
+	for i := range s.files {
+		a := &s.files[i]
+		lost := int64(len(a.buf))
+		a.size -= lost
+		s.total -= lost
+		s.resetBuffer(a)
+		s.closeActive(a)
+	}
+}
+
+// start checks that the folder takes new files and opens the active file of each type
+// in slots, so that a folder or a file that cannot be written stops the server at
+// start, with the path and the reason (D-0053). Later failures are only counted. On
+// error, the files opened are closed.
+func (s *fileSink) start(slots [len(fileBases)]bool) error {
+	if err := checkWritable(s.dir); err != nil {
+		return fmt.Errorf("log: the log folder %s cannot be written: %w", s.dir, pathReason(err))
+	}
+	for i := range s.files {
+		if !slots[i] {
+			continue
+		}
+		a := &s.files[i]
+		path := filepath.Join(s.dir, a.base+".log")
+		err := probeAppend(path)
+		if errors.Is(err, syscall.ENXIO) && isFIFO(path) {
+			// A FIFO whose reader is not there yet can be written once it comes: the
+			// destination opens it on the first record, and counts what is lost while
+			// it waits, as with any stuck destination.
+			continue
+		}
+		if err == nil {
+			err = s.open(a)
+		}
+		if err != nil {
+			for j := range s.files {
+				s.closeActive(&s.files[j])
+			}
+			return fmt.Errorf("log: cannot open the log file %s: %w", path, pathReason(err))
+		}
+	}
+	return nil
+}
+
+// pathReason returns the reason of a failed file operation without the path, which
+// the caller writes once.
+func pathReason(err error) error {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	return err
+}
+
+// checkWritable creates and deletes a file in dir, as rotation does with rename.
+func checkWritable(dir string) error {
+	f, err := os.CreateTemp(dir, ".write-check-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	err = f.Close()
+	return errors.Join(err, os.Remove(name))
+}
+
+func isFIFO(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode()&os.ModeNamedPipe != 0
+}
+
+// probeAppend opens path for appending without blocking, and closes it. A FIFO without
+// a reader, which would block a plain open, fails with ENXIO instead.
+func probeAppend(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NONBLOCK, fileMode) // #nosec G304 -- fixed name in the log folder
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
