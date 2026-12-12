@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v4"
@@ -68,8 +69,14 @@ type value struct {
 	text  string
 	items []string // set for list keys
 	where string   // file:line:column or variable name
-	// secretFile is the file that holds a secret given in the _file form.
+	// itemWhere holds the file:line:column of each item of a YAML sequence.
+	itemWhere []string
+	// multiline is set for a value of the file that takes more than one line.
+	multiline bool
+	// secretFile is the file that holds a secret given in the _file form, and
+	// fileForm the key or the variable that named it.
 	secretFile string
+	fileForm   string
 }
 
 // loader holds the state of one Load call.
@@ -83,6 +90,8 @@ type loader struct {
 	env     map[string]value
 	// fileHasSecret is set when the configuration file holds a secret value itself.
 	fileHasSecret bool
+	// lines are the lines of the configuration file.
+	lines []string
 }
 
 // problem records why the configuration is refused. Past maxProblems it only
@@ -154,6 +163,7 @@ func (l *loader) readFile(path string, explicit bool) {
 		return
 	}
 	l.cfg.Path = path
+	l.lines = strings.Split(string(data), "\n")
 
 	var doc yaml.Node
 	if err := yaml.Load(data, &doc); err != nil {
@@ -171,7 +181,7 @@ func (l *loader) readFile(path string, explicit bool) {
 		!nullWithValue(doc.Content[0])) {
 		return
 	}
-	l.walk(path, doc.Content[0], "")
+	l.walk(path, doc.Content[0], "", len(l.lines)+1)
 
 	if l.fileHasSecret && info.Mode().Perm()&0o077 != 0 {
 		l.warn("%s holds secrets and other users can access it (mode %04o); restrict it with chmod 600",
@@ -204,8 +214,9 @@ func position(path string, n *yaml.Node) string {
 	return fmt.Sprintf("%s:%d:%d", path, n.Line, n.Column)
 }
 
-// walk reads one mapping of the file.
-func (l *loader) walk(path string, n *yaml.Node, prefix string) {
+// walk reads one mapping of the file. end is the line of what follows the mapping in
+// the file.
+func (l *loader) walk(path string, n *yaml.Node, prefix string, end int) {
 	if n.Kind != yaml.MappingNode {
 		if nullWithValue(n) {
 			l.problem(position(path, n), prefix, "%s", errNullWithValue)
@@ -221,6 +232,10 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 	seen := map[string]*yaml.Node{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], n.Content[i+1]
+		next := end
+		if i+2 < len(n.Content) {
+			next = n.Content[i+2].Line
+		}
 		if k.Kind != yaml.ScalarNode || (k.Style&yaml.TaggedStyle != 0 && k.Tag != "!!str") {
 			l.problem(position(path, k), prefix, "keys must be plain names")
 			continue
@@ -228,6 +243,14 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 		key := k.Value
 		if prefix != "" {
 			key = prefix + "." + k.Value
+		}
+		f, isKey := keyIndex[key]
+		// The name of an unknown key is never repeated: a secret typed in place of a
+		// key, or glued to one, would be shown (D-0053). The problem names the section
+		// and the position instead.
+		if !isKey && !sectionIndex[key] {
+			l.unknownKey(position(path, k), prefix, strings.Contains(k.Value, "."))
+			continue
 		}
 		if prev, ok := seen[key]; ok {
 			l.problem(position(path, k), key, "defined twice; the first is at line %d", prev.Line)
@@ -237,12 +260,11 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 
 		// A dot inside a name, as in "dns.listen" at the top level, is not a key:
 		// sections are written as nested mappings.
-		f, isKey := keyIndex[key]
 		switch {
 		case strings.Contains(k.Value, "."):
 			l.problem(position(path, k), key, "unknown key; write sections as nested mappings, not dotted names")
 		case isKey:
-			l.fileValue(path, key, f, k, v)
+			l.fileValue(path, key, f, k, v, l.spansLines(v.Line, next))
 		case sectionIndex[key]:
 			if !l.checkTag(path, key, v, "!!map", "!!null") {
 				continue
@@ -250,15 +272,37 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 			if v.Kind == yaml.ScalarNode && v.Tag == "!!null" && !nullWithValue(v) {
 				continue
 			}
-			l.walk(path, v, key)
-		default:
-			l.problem(position(path, k), key, "unknown key")
+			l.walk(path, v, key, next)
 		}
 	}
 }
 
+// spansLines reports whether a value that starts at line start goes on past it: a
+// line before next, the line of what follows the value, holds more than a comment.
+func (l *loader) spansLines(start, next int) bool {
+	for line := min(next-1, len(l.lines)); line > start; line-- {
+		if t := strings.TrimSpace(l.lines[line-1]); t != "" && !strings.HasPrefix(t, "#") {
+			return true
+		}
+	}
+	return false
+}
+
+// unknownKey refuses a key of the file that is neither a key nor a section, without
+// repeating its name.
+func (l *loader) unknownKey(where, section string, dotted bool) {
+	msg := "unknown key in this section"
+	if section == "" {
+		msg = "unknown key at the top level"
+	}
+	if dotted {
+		msg += "; write sections as nested mappings, not dotted names"
+	}
+	l.problem(where, section, "%s; see the list of keys in the configuration documentation", msg)
+}
+
 // fileValue records the value of a key of the file.
-func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node) {
+func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node, multiline bool) {
 	where := position(path, k)
 	if v.Kind == yaml.AliasNode || v.Anchor != "" {
 		l.problem(where, key, "anchors and aliases are not supported")
@@ -271,8 +315,8 @@ func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node) {
 		return
 	}
 
-	var val value
-	val.where = where
+	// Only a single value can swallow lines; a YAML sequence takes several lines anyway.
+	val := value{where: where, multiline: multiline && v.Kind == yaml.ScalarNode}
 	switch {
 	case f.list && !isFileForm && v.Kind == yaml.SequenceNode:
 		if !l.checkTag(path, key, v, "!!seq") {
@@ -288,6 +332,7 @@ func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node) {
 				return
 			}
 			val.items = append(val.items, item.Value)
+			val.itemWhere = append(val.itemWhere, position(path, item))
 		}
 	case v.Kind == yaml.ScalarNode:
 		allowed := []string{"!!str", "!!null"}
@@ -322,6 +367,7 @@ func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node) {
 				p = filepath.Join(filepath.Dir(path), p)
 			}
 			val.secretFile = p
+			val.fileForm = key
 		} else if val.text != "" {
 			l.fileHasSecret = true
 		}
@@ -371,7 +417,7 @@ func (l *loader) readEnv() {
 		case hasValue && hasFile:
 			l.problem(f.env, f.key, "the secret is defined twice, as %s and as %s; use only one", f.env, fileVar)
 		case hasFile:
-			l.env[f.key] = value{where: fileVar, secretFile: p}
+			l.env[f.key] = value{where: fileVar, secretFile: p, fileForm: fileVar}
 		case hasValue:
 			l.env[f.key] = value{text: v, where: f.env}
 		}
@@ -423,7 +469,7 @@ func (l *loader) apply() {
 
 func (l *loader) setFrom(f *field, v value, source string) {
 	if v.secretFile != "" {
-		text, err := l.readSecretFile(v.secretFile)
+		text, err := l.readSecretFile(v.secretFile, v.fileForm)
 		if err != nil {
 			l.problem(v.where, f.key, "%v", err)
 			return
@@ -431,7 +477,19 @@ func (l *loader) setFrom(f *field, v value, source string) {
 		v.text = text
 	}
 	if err := l.set(f, v); err != nil {
-		l.problem(v.where, f.key, "%v", err)
+		where := v.where
+		var ie *itemError
+		if errors.As(err, &ie) && ie.index < len(v.itemWhere) {
+			where = v.itemWhere[ie.index]
+		}
+		msg := err.Error()
+		// A quote left open, or a value indented below its key, makes the value
+		// swallow the lines below it, which the message cannot show.
+		if v.multiline {
+			msg += "; the value spans more than one line of the file: check for a quote left open or a " +
+				"wrong indentation"
+		}
+		l.problem(where, f.key, "%s", msg)
 		return
 	}
 	l.cfg.sources[f.key] = source + " " + v.where
@@ -445,24 +503,26 @@ func (l *loader) set(f *field, v value) error {
 }
 
 // readSecretFile reads a secret from a file holding a single line; the final line
-// break is ignored. Errors name the file but never its content.
-func (l *loader) readSecretFile(path string) (string, error) {
-	shown := clip(path, maxPath)
+// break is ignored. form is the key or the variable that named the file. Errors and
+// warnings name form, never the path nor the content (D-0053): a secret typed in place
+// of the path would be shown, and the text of a system error repeats the path.
+func (l *loader) readSecretFile(path, form string) (string, error) {
+	file := "the secret file named by " + form
 	f, info, err := openRegular(path)
 	var nr *notRegularError
 	switch {
 	case errors.As(err, &nr):
-		return "", fmt.Errorf("the secret file %s is not a regular file: it is %s", shown, nr.kind)
+		return "", fmt.Errorf("%s is not a regular file: it is %s", file, nr.kind)
 	case err != nil:
-		return "", fmt.Errorf("cannot read the secret file %s: %w", shown, cause(err))
+		return "", fmt.Errorf("%s %s", file, fileError(err))
 	}
 	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, maxSecretSize+1))
 	if err != nil {
-		return "", fmt.Errorf("cannot read the secret file %s: %w", shown, err)
+		return "", fmt.Errorf("%s %s", file, fileError(err))
 	}
 	if len(data) > maxSecretSize {
-		return "", fmt.Errorf("the secret file %s is larger than %s", shown, formatSize(maxSecretSize))
+		return "", fmt.Errorf("%s is larger than %s", file, formatSize(maxSecretSize))
 	}
 	text := string(data)
 	if t, ok := strings.CutSuffix(text, "\n"); ok {
@@ -470,17 +530,33 @@ func (l *loader) readSecretFile(path string) (string, error) {
 	}
 	switch {
 	case text == "":
-		return "", fmt.Errorf("the secret file %s is empty", shown)
+		return "", fmt.Errorf("%s is empty", file)
 	case strings.ContainsAny(text, "\r\n"):
-		return "", fmt.Errorf("the secret file %s has more than one line; it must hold only the secret", shown)
+		return "", fmt.Errorf("%s has more than one line; it must hold only the secret", file)
 	case strings.ContainsRune(text, 0):
-		return "", fmt.Errorf("the secret file %s contains a NUL character", shown)
+		return "", fmt.Errorf("%s contains a NUL character", file)
 	}
 	if info.Mode().Perm()&0o077 != 0 {
-		l.warn("the secret file %s can be accessed by other users (mode %04o); restrict it with chmod 600",
-			shown, info.Mode().Perm())
+		l.warn("%s can be accessed by other users (mode %04o); restrict it with chmod 600", file, info.Mode().Perm())
 	}
 	return text, nil
+}
+
+// fileError says why a secret file could not be read, after "the secret file named
+// by X". It never repeats the text of the error, which holds the path: only the
+// kind of error, and the text of the system error number, which is fixed.
+func fileError(err error) string {
+	var errno syscall.Errno
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "does not exist"
+	case errors.Is(err, fs.ErrPermission):
+		return "cannot be read: permission denied"
+	case errors.As(err, &errno):
+		return "cannot be read: " + errno.Error()
+	default:
+		return "cannot be read"
+	}
 }
 
 // checkTag refuses an explicit YAML tag, such as !!binary or !!int, other than the

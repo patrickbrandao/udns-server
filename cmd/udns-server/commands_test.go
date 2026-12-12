@@ -157,7 +157,7 @@ func TestConfigCheckInvalid(t *testing.T) {
 			t.Fatalf("exit code %d", code)
 		}
 		errOut := e.stderr.String()
-		for _, want := range []string{"invalid configuration:", file + ":2:3: dns.listn: unknown key", "UDNS_LOG_LEVEL: log.level:"} {
+		for _, want := range []string{"invalid configuration:", file + ":2:3: dns: unknown key in this section", "UDNS_LOG_LEVEL: log.level:"} {
 			if !strings.Contains(errOut, want) {
 				t.Errorf("stderr does not contain %q:\n%s", want, errOut)
 			}
@@ -179,7 +179,7 @@ func TestConfigCheckInvalid(t *testing.T) {
 		if res.Valid || res.File != file || len(res.Problems) < 2 || len(res.Keys) != 0 || res.Warnings == nil {
 			t.Errorf("result: %+v", res)
 		}
-		if p := res.Problems[0]; p.Where != file+":2:3" || p.Key != "dns.listn" || p.Message != "unknown key" {
+		if p := res.Problems[0]; p.Where != file+":2:3" || p.Key != "dns" || !strings.HasPrefix(p.Message, "unknown key in this section") {
 			t.Errorf("first problem: %+v", p)
 		}
 	})

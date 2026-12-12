@@ -21,6 +21,15 @@ func (l *loader) where(keys ...string) string {
 	return strings.Join(parts, ", ")
 }
 
+// sourceOf names where a key got its value: the file position, the variable or
+// "the default".
+func (l *loader) sourceOf(key string) string {
+	if w := l.where(key); w != "" {
+		return w
+	}
+	return "the default"
+}
+
 func (l *loader) combination(format string, keys []string, a ...any) {
 	l.problem(l.where(keys...), strings.Join(keys, ", "), format, a...)
 }
@@ -44,9 +53,8 @@ func (l *loader) validate() {
 	l.validateAdmin()
 
 	if c.Auth.SessionIdle > c.Auth.SessionMax {
-		l.combination("the idle time (%s) is longer than the maximum session time (%s)",
-			[]string{"auth.session_idle", "auth.session_max"},
-			formatDuration(c.Auth.SessionIdle), formatDuration(c.Auth.SessionMax))
+		l.combination("the idle time is longer than the maximum session time",
+			[]string{"auth.session_idle", "auth.session_max"})
 	}
 
 	remote := slices.Contains(c.Log.Service, DestSyslogRemote) || slices.Contains(c.Log.Query, DestSyslogRemote) ||
@@ -228,7 +236,8 @@ func (l *loader) validateListeners() {
 		}
 		for _, other := range ls {
 			if other.port == port && overlap(other.host, host) {
-				l.combination("both services use TCP port %d", []string{other.key, s.key}, port)
+				l.combination("both services use the same TCP port on overlapping addresses",
+					[]string{other.key, s.key})
 			}
 		}
 		ls = append(ls, listener{key: s.key, host: host, port: port})
@@ -237,8 +246,8 @@ func (l *loader) validateListeners() {
 	if c.Metrics.Listen != "" {
 		host, _, err := splitHostPort(c.Metrics.Listen)
 		if a, perr := netip.ParseAddr(host); err == nil && host != "localhost" && (perr != nil || !a.IsLoopback()) {
-			l.warn("metrics.listen %s is reachable from other machines; the metrics and health endpoint has no authentication",
-				quote(c.Metrics.Listen))
+			l.warn("metrics.listen (set in %s) is reachable from other machines; the metrics and health endpoint "+
+				"has no authentication", l.sourceOf("metrics.listen"))
 		}
 	}
 }

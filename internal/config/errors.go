@@ -10,9 +10,12 @@ type Problem struct {
 	// Where locates the value: "file:line:column" for the file, the variable name
 	// for the environment, or "" for a combination of keys.
 	Where string
-	// Key is the configuration key, or the keys of a combination.
+	// Key is the configuration key, the keys of a combination, or the section that
+	// holds an unknown key ("" at the top level). The name of an unknown key is never
+	// repeated.
 	Key string
-	// Message says why the value was refused. It never contains a secret value.
+	// Message says why the value was refused. It never repeats a value read from the
+	// file or from a variable, of any key (D-0053).
 	Message string
 }
 

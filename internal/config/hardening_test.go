@@ -98,53 +98,16 @@ func TestURLWithCredentialsIsRefused(t *testing.T) {
 	wantProblem(t, err, "UDNS_BACKUP_S3_ENDPOINT", "backup.s3.endpoint", "use backup.s3.access_key and backup.s3.secret_key")
 }
 
-// A URL in a message keeps at most its scheme and its host (task 016, D-0053).
-func TestSchemeAndHost(t *testing.T) {
-	for _, tt := range []struct{ in, want string }{
-		{"https://s3.example.net:9000/path", "https://s3.example.net:9000/[redacted]"},
-		{"https://s3.example.net:9000", "https://s3.example.net:9000"},
-		{"https://u:p@s3.example.net:xx", "https://[redacted]@s3.example.net:xx"},
-		{"https://u:p/q?r#s@host/x?y", "https://[redacted]"},
-		{"http://host/#frag", "http://host/[redacted]"},
-		{"http://host#frag", "http://host#[redacted]"},
-		{"http://host?q=1", "http://host?[redacted]"},
-		{"https://s3.example.net:xx/?token=abc@TOKSEC", "https://[redacted]"},
-		{"https://s3.example.net:xx/p@TOKSEC", "https://[redacted]"},
-		{"https://u@s3.example.net/?q=TOKSEC", "https://[redacted]@s3.example.net/[redacted]"},
-		{"u:p@host:53", "[redacted]@host:53"},
-		{"u:p://x@host:53", "[redacted]"},
-		{"1http://u@host", "[redacted]"},
-		{"tls://logs.example.net:6514", "tls://logs.example.net:6514"},
-		{"svn+ssh.x-y://user@host", "svn+ssh.x-y://[redacted]@host"},
-		{"://u@host", "[redacted]"},
-		{"", ""},
-		{":53", ":53"},
-		{"udp://u:p@:514", "udp://[redacted]@:514"},
-		{"https://user:one@two@host:xx", "https://[redacted]@host:xx"},
-	} {
-		if got := schemeAndHost(tt.in); got != tt.want {
-			t.Errorf("schemeAndHost(%q) = %q, want %q", tt.in, got, tt.want)
-		}
-	}
-}
-
-func TestQuoteCutsLongValues(t *testing.T) {
-	if got := quote("short"); got != `"short"` {
-		t.Errorf("quote = %s", got)
-	}
-	long := "a" + strings.Repeat("é", 200) // 401 bytes; byte 100 is inside a character
-	got := quote(long)
-	if !strings.HasSuffix(got, `"... (401 bytes in all)`) || len(got) > maxEcho+40 {
-		t.Errorf("quote of a long value = %s", got)
-	}
-	if unq, err := strconv.Unquote(strings.TrimSuffix(got, "... (401 bytes in all)")); err != nil || !strings.HasPrefix(long, unq) {
-		t.Errorf("quote cut a character: %q, %v", unq, err)
-	}
+func TestClipCutsLongTexts(t *testing.T) {
 	if got := clip("abc", 3); got != "abc" {
 		t.Errorf("clip = %q", got)
 	}
 	if got := clip("abcd", 3); got != "abc... (4 bytes in all)" {
 		t.Errorf("clip = %q", got)
+	}
+	long := "a" + strings.Repeat("é", 200) // 401 bytes; byte 100 is inside a character
+	if got := clip(long, 100); got != long[:99]+"... (401 bytes in all)" {
+		t.Errorf("clip cut a character: %q", got)
 	}
 }
 
@@ -238,7 +201,7 @@ func TestDottedKeysAreUnknown(t *testing.T) {
 	}
 
 	_, err = load(t, "dns:\n  rate.limit: 5\n", nil)
-	wantProblem(t, err, "config.yaml:2:3", "dns.rate.limit", "unknown key")
+	wantProblem(t, err, "config.yaml:2:3", "dns", "unknown key in this section; write sections as nested mappings")
 
 	_, err = load(t, "sync.group_secret: "+testSecret+"\nsync:\n  group_secret: "+testSecretPrev+"\n", nil)
 	wantProblem(t, err, "config.yaml:1:1", "sync.group_secret", "unknown key")
@@ -467,7 +430,7 @@ func TestLongPeerListIsLinear(t *testing.T) {
 	if d := time.Since(start); d > 10*time.Second {
 		t.Errorf("%d peers took %v", n, d)
 	}
-	if err := f.setList(c, append(items, items[n/2])); err == nil || !strings.Contains(err.Error(), "listed twice") {
+	if err := f.setList(c, append(items, items[n/2])); err == nil || err.Error() != "item 200001: the address repeats item 100001" {
 		t.Errorf("duplicate at the end: %v", err)
 	}
 }

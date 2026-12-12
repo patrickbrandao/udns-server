@@ -75,8 +75,9 @@ The server does not start with an invalid configuration. Every problem is report
 
 ```text
 invalid configuration:
-  /etc/udns/server/config.yaml:12:3: dns.listn: unknown key
-  UDNS_LOG_LEVEL: log.level: unknown log level "loud"; use debug, info, warn or error
+  /etc/udns/server/config.yaml:12:3: dns: unknown key in this section; see the list of keys in the configuration documentation
+  /etc/udns/server/config.yaml:20:3: sync.peers: item 2: invalid address: the port must be a number from 1 to 65535
+  UDNS_LOG_LEVEL: log.level: unknown log level; use debug, info, warn or error
 ```
 
 Refused:
@@ -103,10 +104,30 @@ Refused:
 | addresses | two services cannot use the same TCP port on overlapping addresses |
 | `dns.listen`, `http.listen`, `https.listen`, `sync.listen` | not all four empty |
 
-Messages never repeat a secret. A message about a URL or an address shows at most its scheme and host, even when it
-does not parse: never the user name, password, path, query or fragment. A YAML syntax error gives only the line, the
-column and the kind of error, never text of the file. A long value is cut in the message. After 50 problems, the
-rest are only counted, in a last line.
+Messages, errors and warnings alike, never repeat a value read from the file or from a variable, of any key, secret
+or not, nor the name of an unknown key of the file. A malformed file can put a secret anywhere: a quote left open, or
+a line indented below a key, makes the value of that key swallow the lines below it, and a secret typed on a line of
+its own reads as a key. A message gives instead:
+
+- the known key, such as `log.level`; for an unknown key, the known section that holds it (nothing at the top
+  level), as in `dns: unknown key in this section`;
+- where it was found: the configuration file with line and column, or the name of the variable; for an item of a
+  list, its number, counted from 1 without the empty items, and its line and column when the list is a YAML
+  sequence;
+- why the value was refused and, when it helps, the values accepted, as in
+  `unknown log level; use debug, info, warn or error`;
+- when a refused value takes more than one line of the file, a note to check for a quote left open or a wrong
+  indentation.
+
+Names of known keys, names of variables, unknown `UDNS_*` variables included, and the path of the configuration file
+itself (`--config` or `UDNS_CONFIG`) are shown. The path in a `_file` form is not: the message names the key or the
+variable that holds it and the reason, such as `the secret file named by UDNS_ADMIN_PASSWORD_FILE does not exist`,
+`cannot be read: permission denied`, `is not a regular file: it is a directory`, `is larger than 64KB`, `is empty`
+or `has more than one line`. A YAML syntax error gives only the line, the column and the kind of error. After 50
+problems, the rest are only counted, in a last line.
+
+The values themselves are shown only by `udns-server config check`, for a valid configuration, and never for
+secrets, which show `[redacted]`.
 
 Quote a value that starts with a YAML special character, such as `!`, `*`, `&`, `%`, `@`, `` ` ``, `|`, `>`, `[`,
 `{`, `"`, `'` or `#`: unquoted, YAML reads it as a tag, an alias, a comment or other syntax. A secret is the usual
@@ -122,7 +143,7 @@ Warnings do not stop the server: a missing `backup.key` (no automatic backups), 
 `log.syslog.address`, a metrics address reachable from other machines, an empty `dns.listen` (the server answers no
 DNS queries), an empty `sync.listen` with `sync.peers` set (this server connects to the others, but they cannot
 connect to it), and an empty `https.listen` with `https.cert_file` and `https.key_file` set (the certificate is not
-used). A warning names the file position or the variable that turned the service off.
+used). A warning names the file position or the variable that set the key, never its value.
 
 ## Keys
 

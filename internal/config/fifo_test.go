@@ -35,11 +35,12 @@ func TestNamedPipesAreRefusedWithoutBlocking(t *testing.T) {
 	t.Run("_FILE variable", func(t *testing.T) {
 		err := loadWithin(t, env{"UDNS_SYNC_GROUP_SECRET_FILE": fifo}.options(cfg))
 		wantProblem(t, err, "UDNS_SYNC_GROUP_SECRET_FILE", "sync.group_secret",
-			"the secret file "+fifo+" is not a regular file: it is a named pipe (FIFO)")
+			"the secret file named by UDNS_SYNC_GROUP_SECRET_FILE is not a regular file: it is a named pipe (FIFO)")
 	})
 	t.Run("_file key", func(t *testing.T) {
 		withFile := writeFile(t, dir, "secret.yaml", "sync:\n  group_secret_file: fifo\n", 0o600)
 		err := loadWithin(t, env{}.options(withFile))
-		wantProblem(t, err, "secret.yaml:2:3", "sync.group_secret", "it is a named pipe (FIFO)")
+		wantProblem(t, err, "secret.yaml:2:3", "sync.group_secret",
+			"the secret file named by sync.group_secret_file is not a regular file: it is a named pipe (FIFO)")
 	})
 }

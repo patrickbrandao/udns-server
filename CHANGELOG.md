@@ -46,3 +46,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   and names of other servers resolve; the containers have no writable `/dev/shm` (`--ipc none`); files that Git
   ignores stay out of the build context; the Compose-only variables of `.env` are now `DEV_*`, so
   `udns-server config check` accepts the `.env` file.
+- Configuration: errors and warnings never repeat a value from the file or a variable, of any key, nor the name of
+  an unknown key, nor the path of a `_file` form; they name the key or section, the line and column or the variable,
+  the list item and the reason, so a secret swallowed by a quote left open is never shown.

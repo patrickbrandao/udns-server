@@ -110,17 +110,17 @@ func TestFileStructureProblems(t *testing.T) {
 	tests := []struct {
 		name, yaml, where, key, msg string
 	}{
-		{"unknown top key", "dns:\n  listen: \":53\"\nlisten: x\n", "config.yaml:3:1", "listen", "unknown key"},
-		{"unknown nested key", "dns:\n  listn: \":53\"\n", "config.yaml:2:3", "dns.listn", "unknown key"},
-		{"unknown section", "dnss:\n  listen: \":53\"\n", "config.yaml:1:1", "dnss", "unknown key"},
-		{"_file of a non-secret", "dns:\n  listen_file: /x\n", "config.yaml:2:3", "dns.listen_file", "unknown key"},
+		{"unknown top key", "dns:\n  listen: \":53\"\nlisten: x\n", "config.yaml:3:1", "", "unknown key at the top level"},
+		{"unknown nested key", "dns:\n  listn: \":53\"\n", "config.yaml:2:3", "dns", "unknown key in this section"},
+		{"unknown section", "dnss:\n  listen: \":53\"\n", "config.yaml:1:1", "", "unknown key at the top level"},
+		{"_file of a non-secret", "dns:\n  listen_file: /x\n", "config.yaml:2:3", "dns", "unknown key in this section"},
 		{"duplicate key", "dns:\n  rate_limit: 1\n  rate_limit: 2\n", "config.yaml:3:3", "dns.rate_limit", "defined twice; the first is at line 2"},
 		{"top level list", "- a\n- b\n", "config.yaml:1:1", "", "the top level must be a mapping"},
 		{"section as value", "dns: 53\n", "config.yaml:1:6", "dns", "dns must be a mapping"},
 		{"mapping as value", "dns:\n  listen:\n    port: 53\n", "config.yaml:2:3", "dns.listen", "expected a single value"},
 		{"list as single value", "dns:\n  listen: [\":53\"]\n", "config.yaml:2:3", "dns.listen", "expected a single value"},
 		{"nested list item", "dns:\n  rate_limit_exempt:\n    - [10.0.0.0/8]\n", "config.yaml:3:7", "dns.rate_limit_exempt", "single values"},
-		{"alias", "a: &x 5\n", "config.yaml:1:1", "a", "unknown key"},
+		{"alias", "a: &x 5\n", "config.yaml:1:1", "", "unknown key at the top level"},
 		{"anchor on value", "dns:\n  rate_limit: &x 5\n", "config.yaml:2:3", "dns.rate_limit", "anchors and aliases"},
 		{"alias value", "dns:\n  rate_limit: 5\nhttp:\n  listen: *x\n", "config.yaml", "", "invalid YAML"},
 		{"complex key", "? [a, b]\n: c\n", "config.yaml:1:3", "", "plain names"},
@@ -177,7 +177,7 @@ func TestEveryProblemIsReported(t *testing.T) {
 	}
 	text := err.Error()
 	for _, want := range []string{"invalid configuration:\n  ", "config.yaml:2:3: dns.rate_limit: invalid number",
-		"config.yaml:3:3: dns.bogus: unknown key", "UDNS_LOG_LEVEL: log.level: unknown log level"} {
+		"config.yaml:3:3: dns: unknown key in this section", "UDNS_LOG_LEVEL: log.level: unknown log level"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("error lacks %q:\n%s", want, text)
 		}
@@ -326,7 +326,10 @@ func TestSecretFileForms(t *testing.T) {
 			t.Run("missing file", func(t *testing.T) {
 				missing := filepath.Join(dir, "missing")
 				_, err := load(t, "", withExtra(env{f.env + "_FILE": missing}))
-				wantProblem(t, err, f.env+"_FILE", s.key, "cannot read the secret file "+missing)
+				wantProblem(t, err, f.env+"_FILE", s.key, "the secret file named by "+f.env+"_FILE does not exist")
+				if strings.Contains(err.Error(), missing) {
+					t.Errorf("the error shows the path: %v", err)
+				}
 			})
 
 			t.Run("empty file", func(t *testing.T) {
@@ -347,7 +350,7 @@ func TestSecretFileForms(t *testing.T) {
 			t.Run("open permissions warn", func(t *testing.T) {
 				open := writeFile(t, dir, "open", s.value, 0o644)
 				c := mustLoad(t, "", withExtra(env{f.env + "_FILE": open}))
-				if !hasWarning(c, "secret file "+open+" can be accessed by other users (mode 0644)") {
+				if !hasWarning(c, "the secret file named by "+f.env+"_FILE can be accessed by other users (mode 0644)") {
 					t.Errorf("warnings = %v", c.Warnings())
 				}
 			})

@@ -106,7 +106,7 @@ var keyCases = []keyCase{
 	{key: "log.service", def: "stdout", fileYAML: "[stdout, file]", fileWant: "stdout,file", envVal: "syslog", envWant: "syslog",
 		invalid: "kafka", invalidMsg: "unknown log destination"},
 	{key: "log.query", def: "file", fileYAML: "[]", fileWant: "", envVal: "file, stdout", envWant: "file,stdout",
-		invalid: "file,file", invalidMsg: "listed twice"},
+		invalid: "file,file", invalidMsg: "item 2: the destination repeats item 1"},
 	{key: "log.debug", def: "file", fileYAML: "syslog-remote", fileWant: "syslog-remote", envVal: "stdout", envWant: "stdout",
 		invalid: "nowhere", invalidMsg: "unknown log destination", extra: env{"UDNS_LOG_SYSLOG_ADDRESS": "udp://192.0.2.5:514"}},
 	{key: "log.file.dir", def: "/var/lib/udns/server/logs", defContainer: "/data/logs", fileYAML: "/var/log/udns",

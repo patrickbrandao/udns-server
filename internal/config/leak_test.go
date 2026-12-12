@@ -45,7 +45,8 @@ var leakStarts = []string{
 var leakSuffixes = []string{"", " x", "\"", "'", ">", "]", "}", "\\", ": x", " # c", ",", "\t"}
 
 // leakKeys are the keys tried: every secret, a misspelled secret, which is an
-// unknown key, and a key that is not secret.
+// unknown key, and a key that is not secret. The tests of novalues_test.go give
+// every key of the schema a smaller set of values.
 func leakKeys() []string {
 	keys := []string{"admin.pasword", "server.name"}
 	for _, f := range fields {
@@ -116,13 +117,13 @@ func leakInputs(key string) []leakInput {
 
 // TestYAMLNeverEchoesValues writes, for every key of leakKeys, a value made of a
 // start (each of the 256 bytes and each of leakStarts), leakBody and a suffix, in up
-// to three layouts, and loads it. No part of the value may appear in the error, its
-// problems, the warnings or the entries. The only exception is the validation
-// message of server.name, which is not secret and names the invalid value on
-// purpose. Messages of the YAML reader are never repeated, so the test does not
-// depend on the text of a version of the library (task 016).
+// to three layouts, and loads it: YAML reads many of those starts as syntax, so the
+// file is often invalid, and the value may land in another key or in a key name. No
+// 6-byte part of leakBody may appear in the error, in any field of its problems, in
+// the warnings, in the sources of the entries, nor in the shown value of a secret
+// (markerLeaks). Messages of the YAML reader are never repeated, so the test does not
+// depend on the text of a version of the library (tasks 016 and 021).
 func TestYAMLNeverEchoesValues(t *testing.T) {
-	windows := leakWindows()
 	keys := leakKeys()
 	if len(keys) != 8 {
 		t.Fatalf("keys = %v, want the 6 secrets and 2 others", keys)
@@ -130,15 +131,6 @@ func TestYAMLNeverEchoesValues(t *testing.T) {
 	for _, key := range keys {
 		t.Run(key, func(t *testing.T) {
 			t.Parallel()
-			check := func(in leakInput, what, text string) {
-				t.Helper()
-				for _, w := range windows {
-					if strings.Contains(text, w) {
-						t.Errorf("%v: %s repeats the value (%q):\n%s", in, what, w, text)
-						return
-					}
-				}
-			}
 			path := filepath.Join(t.TempDir(), "config.yaml")
 			opts := env{}.options(path)
 			inputs := leakInputs(key)
@@ -150,32 +142,8 @@ func TestYAMLNeverEchoesValues(t *testing.T) {
 					t.Fatal(err)
 				}
 				c, err := Load(opts)
-				if err != nil {
-					var cerr *Error
-					if !errors.As(err, &cerr) {
-						t.Fatalf("%v: error %T, want *Error", in, err)
-					}
-					allowed := 0
-					for _, p := range cerr.Problems {
-						if key == "server.name" && p.Key == key && strings.HasPrefix(p.Message, "invalid server name") {
-							allowed++
-							continue
-						}
-						check(in, "a problem", p.String())
-					}
-					if allowed == 0 {
-						check(in, "the error", err.Error())
-					}
-					continue
-				}
-				for _, w := range c.Warnings() {
-					check(in, "a warning", w)
-				}
-				if key == "server.name" {
-					continue
-				}
-				for _, e := range c.Entries() {
-					check(in, "an entry", e.Key+" "+e.Value+" "+e.Source)
+				for _, leak := range markerLeaks(c, err) {
+					t.Errorf("%v: %s repeats the value", in, leak)
 				}
 			}
 		})
