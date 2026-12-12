@@ -33,9 +33,16 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - os padrões da imagem Docker vêm de um perfil escolhido na compilação, e não de variáveis `ENV`, que passariam por
     cima do arquivo de configuração.
 - **Ajustes da validação (2026-12-11, revisão da tarefa 003):** uma variável de ambiente vazia conta como não
-  definida, como já valia para a forma `_FILE`. Chave pontilhada no nível de topo do YAML (`dns.listen: ...`) é
+  definida, como já valia para a forma `_FILE`, exceto nas chaves de escuta, em que o valor vazio desliga o serviço,
+  como manda specs/016. Chave pontilhada no nível de topo do YAML (`dns.listen: ...`) é
   recusada como desconhecida: specs/016 só define a forma aninhada. Arquivo de segredo legível pelo grupo também gera
   aviso, porque specs/003 fixa a permissão 0600.
+- **Verificação de vulnerabilidades (2026-12-11, revisão da tarefa 002):** no `make check`, o govulncheck falha quando
+  o código alcança o símbolo vulnerável. No `make check-full`, falha também quando um pacote importado tem
+  vulnerabilidade conhecida. O `npm audit` falha em qualquer severidade.
+- **Lint em testes (2026-12-11, revisão da tarefa 002):** as regras de gosec sobre permissão e caminho de arquivo
+  (G301, G302, G304, G306) ficam desligadas em arquivos `_test.go`. Nenhuma outra regra é desligada por pacote: uma
+  exceção é um `//nolint` na linha, com o motivo.
 
 ## Motivo
 

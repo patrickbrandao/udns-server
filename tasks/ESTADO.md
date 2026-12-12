@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-11: tarefas 004 (2549a8e) e 011 (74b000f) entregues. Escolhas da 004 a registrar em D-0053 depois da revisão.
 - 2026-12-11: tarefa 009 entregue (15d8678): CSP por nonce, teste em navegador (`npm run test:browser`, exige Chrome).
 - 2026-12-11: tarefa 008 entregue (6dfe614).
 - 2026-12-11: tarefa 002 entregue (1ce7eac). `make check` passa no main (31 s). Gancho pre-push ativado.
@@ -20,16 +21,18 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 011 | api | despachada em 2026-12-11 (segurança, prioridade) |
 | 012 | api | despachada em 2026-12-11 |
-| 010 | revisor | despachada em 2026-12-11 |
+| 005 | api | despachada em 2026-12-11 |
+| 013 | api | despachada em 2026-12-11 |
 | 004 | dados | despachada em 2026-12-11 |
 
 ## Revisões pendentes
 
 - 009 (commit 15d8678): revisão despachada em 2026-12-11.
-- 002 (commit 1ce7eac): revisão despachada em 2026-12-11. Atenção às exceções de lint e de busca de segredos
-  criadas para o código da 003 passar.
+- 004 (commit 2549a8e): revisão despachada em 2026-12-11.
+- 011 (commit 74b000f): revisão despachada em 2026-12-11.
+
+Revisão da 002: aprovada com achados (3 altos: allowlist do gitleaks esconde segredos, build não compila tudo para Linux, gancho só avisa; 2 médios; 1 baixo). Viraram a tarefa 010, reescrita, e a 013.
 
 Revisão da 008: aprovada com achados (2 altos, 1 médio: o teste de dependências pode ser contornado), viraram a tarefa 012 e um item na 010.
 
@@ -41,7 +44,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(004, 010, 011, 012 em andamento) → 005 (depois de 004 e 008) → 007.
+(005, 012, 013 em andamento) → 010 (depois da 013) → 005 (depois de 004 e 008) → 007.
 Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências
