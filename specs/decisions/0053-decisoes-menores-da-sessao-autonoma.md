@@ -97,6 +97,10 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   a exclusão de arquivo de serviço ou de segurança; sem espaço, são descartados e contados. O prazo de specs/004 vale
   também quando a rotação falha: o arquivo ativo vencido é truncado. Cada teto de memória de fila comporta a
   capacidade em registros da própria fila com registros de até 1 KiB. Um registro tem no máximo 64 campos.
+- **Valores de várias linhas (2026-12-12, revisão da tarefa 021):** no arquivo de configuração, um valor escalar que
+  ocupa mais de uma linha é recusado, em qualquer chave. O valor de uma chave não secreta não pode conter caractere de
+  controle. O nome de uma variável `UDNS_*` desconhecida só é mostrado quando tem apenas letras maiúsculas, dígitos e
+  `_`. Motivo: uma aspa não fechada engolia a linha da senha e a configuração continuava válida.
 
 ## Motivo
 

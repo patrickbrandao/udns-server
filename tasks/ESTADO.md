@@ -39,7 +39,8 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 021 (commit a6ef214): revisão despachada em 2026-12-12.
+
+Revisão da 021: aprovada com achados (1 médio, de segurança: aspa não fechada em chave de caminho engole a senha e a configuração continua válida; 3 baixos). Viraram a tarefa 027 (prioridade máxima). Em configuração inválida, nenhum vazamento achado.
 
 Revisão da 023: aprovada com achados (2 baixos: `.grill/` no `.dockerignore`, `/dev/mqueue` gravável), viraram a tarefa 026. Critério de Docker da F0 provado de novo: três `healthy` em 15,3 s, parada em 0,41 a 0,72 s com código 0; `SystemCertPool` com 148 certificados como usuário 10001.
 
@@ -86,7 +87,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 020, 025 em andamento) → 026 (api) → 024 (dados, depois da 020) → 022
+(010, 020 em andamento; 027 e 025 reservadas, a despachar) → 026 (api) → 024 (dados, depois da 020) → 022
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
