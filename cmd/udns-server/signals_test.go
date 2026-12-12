@@ -3,12 +3,8 @@ package main
 import (
 	"context"
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -486,7 +482,9 @@ var systemFields = map[string]string{
 // after newSystem, passed too. Every field of system, of any type, is classified in
 // systemFields: a dependency, which newSystem sets; state, which it leaves zero; or a
 // hook of the tests, which it leaves zero and which no file of the server, run and
-// main included, assigns. A new field fails until it is classified (task 053).
+// main included, assigns. A new field fails until it is classified (task 053). Setting
+// a hook through its address fails too, and a field of another type with the name of a
+// hook does not (task 054).
 func TestNewSystemHasNoTestHooks(t *testing.T) {
 	v := reflect.ValueOf(newSystem(io.Discard, io.Discard)).Elem()
 	var hooks []string
@@ -516,61 +514,6 @@ func TestNewSystemHasNoTestHooks(t *testing.T) {
 		t.Fatal("no hook of the tests found in system")
 	}
 	for _, where := range hookAssignments(t, hooks) {
-		t.Errorf("the server sets a hook of the tests: %s", where)
+		t.Error(where)
 	}
-}
-
-// hookAssignments returns where the files of the server, the ones of this package that
-// are not tests, set a field named in hooks: by assignment, or in a system literal.
-func hookAssignments(t *testing.T, hooks []string) []string {
-	t.Helper()
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fset := token.NewFileSet()
-	var found []string
-	parsed := 0
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		parsed++
-		hook := func(e ast.Expr) bool {
-			switch x := e.(type) {
-			case *ast.SelectorExpr:
-				return slices.Contains(hooks, x.Sel.Name)
-			case *ast.Ident:
-				return slices.Contains(hooks, x.Name)
-			}
-			return false
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.AssignStmt:
-				for _, lhs := range x.Lhs {
-					if sel, ok := lhs.(*ast.SelectorExpr); ok && hook(sel) {
-						found = append(found, fset.Position(lhs.Pos()).String())
-					}
-				}
-			case *ast.CompositeLit:
-				if id, ok := x.Type.(*ast.Ident); ok && id.Name == "system" {
-					for _, elt := range x.Elts {
-						if kv, ok := elt.(*ast.KeyValueExpr); ok && hook(kv.Key) {
-							found = append(found, fset.Position(kv.Pos()).String())
-						}
-					}
-				}
-			}
-			return true
-		})
-	}
-	if parsed == 0 {
-		t.Fatal("no file of the server found to look for the hooks of the tests")
-	}
-	return found
 }
