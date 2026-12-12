@@ -194,22 +194,65 @@ func waitEnd(t *testing.T, done <-chan int) int {
 }
 
 // runWithin runs a command, as run does, and fails the test when it has not ended
-// within endLimit. A server that is up then gets SIGTERM, so that it does not outlive
-// the test.
+// within endLimit.
 func (e *testEnv) runWithin(args ...string) int {
 	e.t.Helper()
+	return e.within(endLimit, args, func() int { return e.run(args...) })
+}
+
+// runFor runs a command, as run does, and fails the test when it has not ended within
+// limit: for a command that a test expects to wait for a while, such as for a reader
+// that comes back after a second.
+func (e *testEnv) runFor(limit time.Duration, args ...string) int {
+	e.t.Helper()
+	return e.within(limit, args, func() int { return e.run(args...) })
+}
+
+// within calls f, which runs the command line args, and fails the test when f has not
+// returned within limit (task 051). A server that is up then gets SIGTERM, so that it
+// does not outlive the test.
+func (e *testEnv) within(limit time.Duration, args []string, f func() int) int {
+	e.t.Helper()
 	done := make(chan int, 1)
-	go func() { done <- e.run(args...) }()
+	go func() { done <- f() }()
 	select {
 	case code := <-done:
 		return code
-	case <-time.After(endLimit):
+	case <-time.After(limit):
 	}
 	if e.subscribed() {
 		e.trySignal(syscall.SIGTERM)
 	}
-	e.t.Fatalf("%q did not end within %v", args, endLimit)
+	e.t.Fatalf("%q did not end within %v; stderr %q", args, limit, e.stderr.String())
 	return -1
+}
+
+// waitWithin calls s.wait, and fails the test when it has not returned within
+// endLimit (task 051): a defect that loses or never takes a shutdown request holds wait
+// for ever. SIGTERM is then put in the channel of the shutdown, if there is room, so
+// that the wait does not outlive the test.
+func waitWithin(t *testing.T, s *server, serveErr <-chan error) (os.Signal, int) {
+	t.Helper()
+	type result struct {
+		sig  os.Signal
+		code int
+	}
+	done := make(chan result, 1)
+	go func() {
+		sig, code := s.wait(serveErr)
+		done <- result{sig, code}
+	}()
+	select {
+	case r := <-done:
+		return r.sig, r.code
+	case <-time.After(endLimit):
+	}
+	select {
+	case s.sigs.stop <- syscall.SIGTERM:
+	default:
+	}
+	t.Fatalf("wait did not return within %v: the shutdown request was lost or never taken", endLimit)
+	return nil, -1
 }
 
 // signalNames joins the names of signals with commas.
@@ -252,6 +295,20 @@ func freePort(t *testing.T) int {
 // portAttempts bounds the starts of serve that fail because the port chosen by freePort
 // was taken in the meantime.
 const portAttempts = 5
+
+// received waits for a value of c, which a test expects at once, and fails the test
+// with what when it has not come within endLimit (task 051).
+func received[T any](t *testing.T, c <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(endLimit):
+		t.Fatalf("%s did not happen within %v", what, endLimit)
+	}
+	var zero T
+	return zero
+}
 
 // portTaken reports whether out says that serve could not listen on a port in use.
 func portTaken(out string) bool {

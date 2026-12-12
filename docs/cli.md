@@ -85,13 +85,13 @@ a shutdown request each time it takes a `SIGHUP`, and again once it has read the
 it: a request found then stops the server, and a reading already made is dropped, neither applied nor logged. The
 system may hand over two signals sent at the same moment in either order, and `SIGHUP` is often handed over first. A
 reading that starts that way still runs to its end before the shutdown begins, for as long as the reading takes,
-which depends on the size of the file and on the load of the machine: up to 0.5 seconds for a configuration file of
-800 KB in the measurements below. The one case left is a `SIGHUP` sent after `SIGTERM` or `SIGINT` that reaches the
+which depends on the size of the file and on the load of the machine: about half a second or more for a configuration
+file of 800 KB on a busy machine. The one case left is a `SIGHUP` sent after `SIGTERM` or `SIGINT` that reaches the
 server first, when the system hands the shutdown request over only after the server has finished reading the
-configuration: that reload is applied and logged before `stopping`, as for a `SIGHUP` sent earlier. Measured with
-`SIGHUP` sent right after `SIGTERM` or `SIGINT`, on a busy machine: a reload before `stopping` in 3 of 200 runs on
-macOS and 1 of 200 on Linux, all with a small configuration file, whose reading is short. In every case the exit code
-is 0, the shutdown keeps its limits, and there is no reload after `stopping`.
+configuration: that reload is applied and logged before `stopping`, as for a `SIGHUP` sent earlier. With `SIGHUP`
+sent right after `SIGTERM` or `SIGINT` on a busy machine, this happens in a few runs in a hundred, on macOS and on
+Linux, even with a small configuration file, whose reading is short. In every case the exit code is 0, the shutdown
+keeps its limits, and there is no reload after `stopping`.
 
 `SIGTERM` or `SIGINT` that arrives while the server is still starting ends every wait of the start, such as the
 lookup of a host name in `metrics.listen` on a DNS server that does not answer: the server does not log `started`,
@@ -143,14 +143,16 @@ The server ignores `SIGPIPE`. When the reader of its standard output or standard
 `udns_log_destination_failed_total` and reported as the server ends, and the server keeps running; `SIGTERM` still
 ends it with exit code 0. Keep a second log destination, such as `file`, when the standard output may go away.
 
-On `SIGHUP`, the server logs `configuration reloaded` with the log level now in use. The other keys need a restart; the
-server logs which ones changed in a `warn` record, `configuration changes need a restart to take effect`, by name only,
-as a comma-separated list in the field `settings`. A key changes when its value changes, or when it comes from somewhere
-else, such as a variable instead of the file; a key that only moved in the file, such as after a comment added on top,
-has not changed. A secret whose value changed, such as a new password in the file of `admin.password_file`, is listed by
-its key, `admin.password`, never with its value. Certificates and trusted proxies will be reloaded on `SIGHUP` too, once
-the HTTPS service and the API exist. If the configuration has become invalid, the server logs why and keeps the one it
-is running with.
+On `SIGHUP`, the server logs `configuration reloaded`, with the new log level in the field `log_level`, and only then
+applies the new level: the record has the level `info`, or the level in use before the reload when that is `warn` or
+`error`, so that every reload applied leaves one record, whatever the new level. The other keys need a restart; the
+server logs which ones changed, under the new level, in a `warn` record,
+`configuration changes need a restart to take effect`, by name only, as a comma-separated list in the field `settings`.
+A key changes when its value changes, or when it comes from somewhere else, such as a variable instead of the file; a
+key that only moved in the file, such as after a comment added on top, has not changed. A secret whose value changed,
+such as a new password in the file of `admin.password_file`, is listed by its key, `admin.password`, never with its
+value. Certificates and trusted proxies will be reloaded on `SIGHUP` too, once the HTTPS service and the API exist. If
+the configuration has become invalid, the server logs why and keeps the one it is running with.
 
 ## config check
 

@@ -436,7 +436,7 @@ func TestServeStartErrorSlowStderr(t *testing.T) {
 				time.Sleep(time.Second) // the reader comes back late
 				close(w.release)
 			}()
-			if code := e.run(tt.args...); code != tt.code || !strings.Contains(w.buf.String(), tt.want) {
+			if code := e.runFor(startTimeout+endLimit, tt.args...); code != tt.code || !strings.Contains(w.buf.String(), tt.want) {
 				t.Errorf("exit code %d, stderr %q", code, w.buf.String())
 			}
 		})
@@ -543,7 +543,7 @@ func TestServeMetricsOff(t *testing.T) {
 func TestServeFailures(t *testing.T) {
 	t.Run("invalid configuration", func(t *testing.T) {
 		e := newTestEnv(t, map[string]string{"UDNS_LOG_LEVEL": "loud"})
-		if code := e.run("serve"); code != exitFailure || !strings.Contains(e.stderr.String(), "serve: invalid configuration") {
+		if code := e.runWithin("serve"); code != exitFailure || !strings.Contains(e.stderr.String(), "serve: invalid configuration") {
 			t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
 		}
 	})
@@ -552,7 +552,7 @@ func TestServeFailures(t *testing.T) {
 		notDir := filepath.Join(t.TempDir(), "file")
 		writeFile(t, notDir, "")
 		e := newTestEnv(t, map[string]string{"UDNS_LOG_FILE_DIR": notDir})
-		if code := e.run("serve"); code != exitFailure || !strings.Contains(e.stderr.String(), "cannot start the logs") {
+		if code := e.runWithin("serve"); code != exitFailure || !strings.Contains(e.stderr.String(), "cannot start the logs") {
 			t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
 		}
 	})
@@ -565,7 +565,7 @@ func TestServeFailures(t *testing.T) {
 		}
 		defer func() { _ = ln.Close() }()
 		e := newTestEnv(t, map[string]string{"UDNS_METRICS_LISTEN": ln.Addr().String(), "UDNS_LOG_SERVICE": "stdout"})
-		if code := e.run("serve"); code != exitFailure {
+		if code := e.runWithin("serve"); code != exitFailure {
 			t.Errorf("exit code %d", code)
 		}
 		if !strings.Contains(e.stderr.String(), "cannot start the metrics endpoint") {

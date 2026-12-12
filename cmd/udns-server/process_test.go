@@ -151,15 +151,21 @@ func startChild(t *testing.T, vars map[string]string, stdout, stderr *os.File) *
 }
 
 // portTaken reports whether an ended child could not listen on its metrics port
-// because it was in use, from its standard error or its service log.
+// because it was in use, from its standard error or its service log. service.log is
+// read only when it is a regular file: a test may put a FIFO there, whose open would
+// wait for ever for a writer (task 051); serve also says why it failed on the standard
+// error.
 func (c *child) portTaken(t *testing.T) bool {
 	t.Helper()
 	out := c.stderrText()
 	if c.stdout != nil {
 		out += c.stdout.String()
 	}
-	if data, err := os.ReadFile(filepath.Join(c.dataDir, "logs", "service.log")); err == nil {
-		out += string(data)
+	path := filepath.Join(c.dataDir, "logs", "service.log")
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		if data, err := os.ReadFile(path); err == nil {
+			out += string(data)
+		}
 	}
 	return portTaken(out)
 }
@@ -233,7 +239,7 @@ func (c *child) exitCode(t *testing.T) int {
 	case c.waitErr == nil:
 		return 0
 	case errors.As(c.waitErr, &exitErr):
-		return exitErr.ExitCode()
+		return exitErr.ExitCode() // -1 when a signal ended it, which waitErr names
 	}
 	t.Fatalf("wait: %v", c.waitErr)
 	return -1
@@ -380,14 +386,18 @@ func TestProcessShutdownStuckFile(t *testing.T) {
 		t.Skipf("mkfifo: %v", err)
 	}
 	c := startChild(t, map[string]string{"UDNS_LOG_SERVICE": "stdout,file", "UDNS_DATA_DIR": dataDir}, nil, nil)
+	// The test holds only while nobody opens the FIFO to read it: a reader would let the
+	// file destination write, and the shutdown would end at once. The counters of the
+	// file destination before the signal tell whether it wrote anything (task 051).
+	written, dropped, failed, ok := c.counters(t, "file")
 
 	code, elapsed := c.stop(t, syscall.SIGTERM)
 	t.Logf("stuck file: process ended in %v", elapsed)
-	if code != exitOK {
-		t.Errorf("exit code %d, stderr %q", code, c.stderrText())
-	}
-	if elapsed > shutdownDeadline || elapsed < ulog.FlushTimeout {
-		t.Errorf("shutdown took %v; want between %v and %v", elapsed, ulog.FlushTimeout, shutdownDeadline)
+	if code != exitOK || elapsed > shutdownDeadline || elapsed < ulog.FlushTimeout {
+		// Everything that tells why, so that a failure can be diagnosed (task 051).
+		t.Errorf("process ended in %v with exit code %d (%v); want 0, between %v and %v; file destination before "+
+			"SIGTERM: written %d, dropped %d, failed %d (read: %v); stderr %q; stdout:\n%s", elapsed, code, c.waitErr,
+			ulog.FlushTimeout, shutdownDeadline, written, dropped, failed, ok, c.stderrText(), c.stdout.String())
 	}
 	if out := c.stdout.String(); !hasRecord(t, out, "stopped") {
 		t.Errorf("stdout has no stopped record:\n%s", out)
@@ -488,8 +498,13 @@ func TestProcessBrokenPipe(t *testing.T) {
 			c := startChild(t, map[string]string{"UDNS_LOG_SERVICE": "stdout,file", childStderrWaitEnv: "8s"}, w, stderr)
 			_ = w.Close() // the child has its own copy
 
-			if _, err := bufio.NewReader(r).ReadString('\n'); err != nil {
+			// The child logged started before it was ready: the line is there, or comes at
+			// once. The deadline fails a defect instead of holding the test (task 051).
+			if err := r.SetReadDeadline(time.Now().Add(stopTimeout)); err != nil {
 				t.Fatal(err)
+			}
+			if _, err := bufio.NewReader(r).ReadString('\n'); err != nil {
+				t.Fatalf("read a line of the standard output: %v", err)
 			}
 			if err := r.Close(); err != nil { // the reader goes away
 				t.Fatal(err)
@@ -640,7 +655,7 @@ func readUntilExit(t *testing.T, cmd *exec.Cmd, r *os.File) (data []byte, code i
 	if err != nil {
 		_ = cmd.Process.Kill()
 	}
-	waitErr := cmd.Wait()
+	waitErr := waitCmd(t, cmd)
 	if err != nil {
 		t.Fatalf("read the standard error: %v", err)
 	}
@@ -662,6 +677,23 @@ func exitCodeOf(t *testing.T, waitErr error) int {
 		t.Fatalf("the child was ended by %v", status.Signal())
 	}
 	return exitErr.ExitCode()
+}
+
+// waitCmd waits for the child cmd, which a test expects to end by itself, and returns
+// the error of Wait. A child still running after stopTimeout is killed, and the test
+// fails (task 051).
+func waitCmd(t *testing.T, cmd *exec.Cmd) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(stopTimeout):
+	}
+	_ = cmd.Process.Kill()
+	t.Fatalf("the process %q was still running after %v: %v", cmd.Args[1:], stopTimeout, <-done)
+	return nil
 }
 
 // TestProcessStartErrorSIGHUP reproduces the review of task 025 with the real process:
@@ -723,7 +755,7 @@ func TestProcessInvalidProfile(t *testing.T) {
 			}
 			_ = r.Close() // the reader went away
 			cmd, _ := startFailingChild(t, args, map[string]string{childProfileEnv: "bad"}, w, nil)
-			if code := exitCodeOf(t, cmd.Wait()); code != exitFailure {
+			if code := exitCodeOf(t, waitCmd(t, cmd)); code != exitFailure {
 				t.Errorf("exit code %d, want %d", code, exitFailure)
 			}
 		})
@@ -760,7 +792,7 @@ func TestProcessInvalidProfile(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = w.Close()
-		waitErr := cmd.Wait()
+		waitErr := waitCmd(t, cmd)
 		exitErr, ok := errors.AsType[*exec.ExitError](waitErr)
 		if !ok {
 			t.Fatalf("wait: %v, stderr %q", waitErr, stderr.String())
@@ -864,7 +896,11 @@ func TestProcessSecondSignal(t *testing.T) {
 					}
 				}
 			}
-			<-c.done
+			if !c.exited() {
+				_ = c.cmd.Process.Kill()
+				<-c.done
+				t.Fatalf("the process was still running %v after %s", stopTimeout, signalName(first))
+			}
 			t.Logf("%d signals sent after %s", sent, signalName(first))
 			if code := exitCodeOf(t, c.waitErr); code != exitOK {
 				t.Errorf("exit code %d, stderr %q", code, c.stderrText())
@@ -873,5 +909,76 @@ func TestProcessSecondSignal(t *testing.T) {
 				t.Errorf("service.log has no stopped record:\n%s", out)
 			}
 		})
+	}
+}
+
+// TestProcessReloadRecord checks with the real process that a reload to any log level
+// leaves exactly one configuration reloaded record, with the new level, even when the
+// new level would filter it (task 051).
+func TestProcessReloadRecord(t *testing.T) {
+	for _, tt := range []struct{ from, to string }{{"info", "warn"}, {"info", "error"}, {"warn", "info"}, {"error", "debug"}} {
+		t.Run(tt.from+" to "+tt.to, func(t *testing.T) {
+			t.Parallel()
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			writeFile(t, file, "log:\n  level: "+tt.from+"\n  service: [stdout]\n")
+			c := startChild(t, map[string]string{"UDNS_CONFIG": file}, nil, nil)
+			writeFile(t, file, "log:\n  level: "+tt.to+"\n  service: [stdout]\n")
+			if err := c.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+				t.Fatal(err)
+			}
+			waitRecord(t, c.stdout.String, "configuration reloaded")
+			if code, _ := c.stop(t, syscall.SIGTERM); code != exitOK {
+				t.Errorf("exit code %d (%v), stderr %q", code, c.waitErr, c.stderrText())
+			}
+			var got []map[string]any
+			for _, r := range records(t, c.stdout.String()) {
+				if r["msg"] == "configuration reloaded" {
+					got = append(got, r)
+				}
+			}
+			if len(got) != 1 || got[0]["log_level"] != tt.to {
+				t.Errorf("reload records %v, want one with log_level %s; stdout:\n%s", got, tt.to, c.stdout.String())
+			}
+		})
+	}
+}
+
+// TestPortTakenFIFO reproduces the review of task 047: when the port of a child was
+// taken, portTaken read service.log, which TestProcessShutdownStuckFile makes a FIFO
+// without a writer, and the open waited for ever. A FIFO is not read; the standard
+// error still tells that the port was taken, and startChild tries another one (task
+// 051).
+func TestPortTakenFIFO(t *testing.T) {
+	const taken = "udns-server serve: cannot start the metrics endpoint: listen tcp 127.0.0.1:2055: bind: address already in use\n"
+	dataDir := t.TempDir()
+	logDir := filepath.Join(dataDir, "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(logDir, "service.log"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		stderr string
+		want   bool
+	}{{taken, true}, {"udns-server serve: invalid configuration\n", false}} {
+		c := &child{dataDir: dataDir, stderr: &syncBuffer{}}
+		_, _ = c.stderr.Write([]byte(tt.stderr))
+		done := make(chan bool, 1)
+		go func() { done <- c.portTaken(t) }()
+		if got := received(t, done, "portTaken with a FIFO as service.log"); got != tt.want {
+			t.Errorf("portTaken %v with stderr %q, want %v", got, tt.stderr, tt.want)
+		}
+	}
+
+	// A regular service.log is still read.
+	dataDir = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dataDir, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dataDir, "logs", "service.log"),
+		`{"msg":"cannot start the metrics endpoint","error":"listen tcp: bind: address already in use"}`+"\n")
+	if c := (&child{dataDir: dataDir}); !c.portTaken(t) {
+		t.Error("portTaken does not read a regular service.log")
 	}
 }

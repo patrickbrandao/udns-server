@@ -61,7 +61,7 @@ func TestConfigPathControlCharacters(t *testing.T) {
 		for _, c := range configPathCommands {
 			t.Run(c.name+" --config "+pathName, func(t *testing.T) {
 				e := newTestEnv(t, nil)
-				code := e.run(append(c.args, "--config", path)...)
+				code := e.runWithin(append(c.args, "--config", path)...)
 				if code != exitUsage || !strings.HasPrefix(e.stderr.String(), c.flagMsg) || e.stdout.String() != "" {
 					t.Errorf("exit code %d, stdout %q, stderr %q", code, e.stdout.String(), e.stderr.String())
 				}
@@ -70,7 +70,7 @@ func TestConfigPathControlCharacters(t *testing.T) {
 
 			t.Run(c.name+" UDNS_CONFIG "+pathName, func(t *testing.T) {
 				e := newTestEnv(t, map[string]string{"UDNS_CONFIG": path})
-				code := e.run(c.args...)
+				code := e.runWithin(c.args...)
 				if code != exitFailure {
 					t.Errorf("exit code %d", code)
 				}

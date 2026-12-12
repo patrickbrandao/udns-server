@@ -181,3 +181,5 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - `serve`: a `SIGHUP` sent right after `SIGTERM` or `SIGINT` no longer reloads the configuration before the
   shutdown, and a reading that the shutdown request overtakes is dropped; `config check`: a `%YAML` directive without
   the `---` line after it, or just after `---`, gets a message of its own.
+- `serve`: a `SIGHUP` that sets the log level to `warn` or `error` logs `configuration reloaded` again: the record is
+  written before the new level applies, so that every reload applied leaves one.

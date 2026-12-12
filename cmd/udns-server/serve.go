@@ -377,8 +377,13 @@ func (s *server) reload(cfg *config.Config, err error) {
 			s.logger.Warn("configuration warning", ulog.String("warning", w))
 		}
 	}
+	// Every reload applied leaves one record, whatever the new level (task 051): the
+	// record is queued before the new level applies, with level info, or the level in use
+	// when that is warn or error, which the level in use always lets through. The logger
+	// filters a record when it is queued, never later.
+	s.logger.Log(ulog.TypeService, max(ulog.LevelInfo, s.logger.Level()), "configuration reloaded",
+		ulog.String("log_level", level.String()))
 	s.logger.SetLevel(level)
-	s.logger.Info("configuration reloaded", ulog.String("log_level", level.String()))
 	if keys := restartKeys(s.cfg, cfg); len(keys) > 0 {
 		s.logger.Warn("configuration changes need a restart to take effect", ulog.String("settings", strings.Join(keys, ",")))
 	}

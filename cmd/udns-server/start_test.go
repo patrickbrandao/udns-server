@@ -71,7 +71,7 @@ func TestServeStopWhileResolving(t *testing.T) {
 	if code := waitExit(t, done); code != exitOK {
 		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
 	}
-	if err := <-ended; !errors.Is(err, context.Canceled) {
+	if err := received(t, ended, "the end of the lookup"); !errors.Is(err, context.Canceled) {
 		t.Errorf("the lookup ended without the signal: context %v", err)
 	}
 	out := e.stdout.String()
@@ -104,7 +104,7 @@ func TestServeStopBeforeListen(t *testing.T) {
 	}
 	started := false
 	e.sys.started = func(string) { started = true }
-	if code := e.run("serve"); code != exitOK || started {
+	if code := e.runWithin("serve"); code != exitOK || started {
 		t.Errorf("exit code %d, started %v, stderr %q", code, started, e.stderr.String())
 	}
 	if r := record(t, e.stdout.String(), "stopping"); r == nil || r["signal"] != "SIGINT" {
@@ -193,7 +193,9 @@ func TestServeStopAfterSIGHUPBurst(t *testing.T) {
 		t.Error("SIGTERM was lost behind SIGHUP")
 	}
 	gate.release <- struct{}{}
-	if code := waitExit(t, done); code != exitOK {
+	// The shutdown follows at once: a request lost behind the reading fails within
+	// endLimit (task 051).
+	if code := waitEnd(t, done); code != exitOK {
 		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
 	}
 	if n := gate.calls.Load(); n != 2 {
@@ -274,7 +276,8 @@ func TestServeMetricsErrorFlushesWhileWaiting(t *testing.T) {
 	e.sys.startWait = time.Hour
 	e.sys.stderrWait = time.Hour // the report waits for its write, which never blocks for long
 
-	if code := e.run("serve"); code != exitFailure {
+	// The shutdownGate gives up after startTimeout, and says why.
+	if code := e.runFor(startTimeout+endLimit, "serve"); code != exitFailure {
 		t.Errorf("exit code %d", code)
 	}
 	if stderr.failure != "" {
@@ -395,7 +398,7 @@ func TestServeRealFailureAfterStop(t *testing.T) {
 				<-ctx.Done() // the signal came before the address was opened
 				return listen(ctx, network, address)
 			}
-			if code := e.run("serve"); code != exitFailure {
+			if code := e.runWithin("serve"); code != exitFailure {
 				t.Errorf("exit code %d", code)
 			}
 			if !strings.HasPrefix(e.stderr.String(), "udns-server serve: cannot start the metrics endpoint: ") ||

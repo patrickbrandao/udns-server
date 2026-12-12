@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -55,7 +57,7 @@ func TestServeHelpStuckStdout(t *testing.T) {
 				e.sys.stderrWait = time.Millisecond // the wait after the signal, for an output that is stuck
 				done := make(chan int, 1)
 				go func() { done <- e.run("serve", help) }()
-				<-stuck.entered
+				received(t, stuck.entered, "the write of the help")
 				// SIGHUP, captured too, changes nothing.
 				e.signal(syscall.SIGHUP)
 				e.signal(sig)
@@ -74,7 +76,7 @@ func TestServeHelpStuckStdout(t *testing.T) {
 // takes it, whole, with exit code 0.
 func TestServeHelp(t *testing.T) {
 	e := newTestEnv(t, nil)
-	if code := e.run("serve", "-h"); code != exitOK {
+	if code := e.runWithin("serve", "-h"); code != exitOK {
 		t.Errorf("exit code %d", code)
 	}
 	out := e.stdout.String()
@@ -93,7 +95,7 @@ func TestOtherCommandsDoNotCaptureSignals(t *testing.T) {
 		{"config", "check", "--bogus"}, {"group", "secret", "-h"}, {"healthcheck", "-h"}, {"config"}, {"bogus"},
 	} {
 		e := newTestEnv(t, nil)
-		e.run(args...)
+		e.runWithin(args...)
 		if events := e.signalEvents(); len(events) != 0 {
 			t.Errorf("%v: %v", args, events)
 		}
@@ -182,7 +184,7 @@ func TestWaitStopFirst(t *testing.T) {
 		serveErr := make(chan error, 1)
 		serveErr <- errors.New("the endpoint stopped")
 		s := &server{sys: e.sys, logger: logger, sigs: sg}
-		sig, code := s.wait(serveErr)
+		sig, code := waitWithin(t, s, serveErr)
 		if sig != syscall.SIGTERM || code != exitOK {
 			t.Fatalf("wait returned %v, %d", sig, code)
 		}
@@ -242,7 +244,7 @@ func TestWaitStopOvertakesReload(t *testing.T) {
 				}
 				sg.reload <- syscall.SIGHUP
 				s := &server{sys: e.sys, opts: e.sys.configOptions(""), cfg: cfg, logger: logger, sigs: sg}
-				got, code := s.wait(nil)
+				got, code := waitWithin(t, s, nil)
 				if err := logger.Shutdown(context.Background()); err != nil {
 					t.Fatal(err)
 				}
@@ -396,5 +398,83 @@ func recordTimers(e *testEnv) func() []time.Duration {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(list)
+	}
+}
+
+// TestReloadRecordBeforeTheNewLevel reproduces the review of task 047: the new log
+// level applied before configuration reloaded was logged, so that a reload to warn or
+// error left no record of itself. The record is queued at the level in use before the
+// reload, which lets it through, and only then the new level applies: every reload
+// applied leaves exactly one record, whatever the new level (task 051).
+func TestReloadRecordBeforeTheNewLevel(t *testing.T) {
+	levels := []string{"debug", "info", "warn", "error"}
+	for _, from := range levels {
+		for _, to := range levels {
+			t.Run(from+" to "+to, func(t *testing.T) {
+				e := newTestEnv(t, map[string]string{"UDNS_LOG_SERVICE": "stdout", "UDNS_LOG_LEVEL": from})
+				cfg, err := e.sys.load(e.sys.configOptions(""))
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := &syncBuffer{}
+				logger, err := ulog.New(ulog.Options{Server: "ns1.test", Level: logLevel(cfg.Log.Level),
+					Service: []ulog.Destination{ulog.DestStdout}, Stdout: out})
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.vars["UDNS_LOG_LEVEL"] = to
+				next, err := e.sys.load(e.sys.configOptions(""))
+				if err != nil {
+					t.Fatal(err)
+				}
+				s := &server{sys: e.sys, cfg: cfg, logger: logger}
+				s.reload(next, nil)
+				if err := logger.Shutdown(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				var got []map[string]any
+				for _, r := range records(t, out.String()) {
+					if r["msg"] == "configuration reloaded" {
+						got = append(got, r)
+					}
+				}
+				want := max(ulog.LevelInfo, logLevel(cfg.Log.Level)).String()
+				if len(got) != 1 || got[0]["log_level"] != to || got[0]["level"] != want {
+					t.Errorf("reload records %v; want one, with log_level %s and level %s", got, to, want)
+				}
+				if logger.Level().String() != to {
+					t.Errorf("level %v after the reload, want %s", logger.Level(), to)
+				}
+			})
+		}
+	}
+}
+
+// TestNewSystemHasNoTestHooks reproduces the review of task 047: a hook that only the
+// tests set, such as hupTaken, set in newSystem passed every test, while the server
+// ran it on each SIGHUP. Every function of system is either a dependency on the
+// process, which newSystem sets, or a hook of the tests, which it leaves nil (task 051).
+// A new function must be added to deps when it is a dependency.
+func TestNewSystemHasNoTestHooks(t *testing.T) {
+	deps := []string{"lookupEnv", "environ", "hostname", "notify", "stopNotify", "ignore", "exit", "now", "newTimer",
+		"load", "newLogger", "listen"}
+	v := reflect.ValueOf(newSystem(io.Discard, io.Discard)).Elem()
+	var hooks []string
+	for i := range v.NumField() {
+		f := v.Type().Field(i)
+		if f.Type.Kind() != reflect.Func {
+			continue
+		}
+		dep := slices.Contains(deps, f.Name)
+		if !dep {
+			hooks = append(hooks, f.Name)
+		}
+		if set := !v.Field(i).IsNil(); set != dep {
+			t.Errorf("newSystem: %s set %v; want %v, as a %s", f.Name, set, dep,
+				map[bool]string{true: "dependency", false: "hook of the tests"}[dep])
+		}
+	}
+	if !slices.Equal(hooks, []string{"started", "hupTaken"}) {
+		t.Errorf("hooks of the tests %v, want [started hupTaken]", hooks)
 	}
 }

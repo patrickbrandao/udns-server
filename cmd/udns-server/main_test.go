@@ -36,7 +36,7 @@ func TestRun(t *testing.T) {
 			// The signals are the fake ones of newTestEnv: serve, run with the real ones,
 			// would leave them changed in the test process (see TestRunInvalidProfile).
 			e := newTestEnv(t, nil)
-			code := runSystem(e.sys, tt.args)
+			code := e.within(endLimit, tt.args, func() int { return runSystem(e.sys, tt.args) })
 			stdout, stderr := e.stdout, e.stderr
 			if code != tt.wantCode {
 				t.Errorf("exit code = %d, want %d (stderr: %q)", code, tt.wantCode, stderr.String())
@@ -84,7 +84,7 @@ func TestRunInvalidProfile(t *testing.T) {
 	profile = "docker"
 	t.Cleanup(func() { profile = old })
 	e := newTestEnv(t, nil)
-	if code := runSystem(e.sys, []string{"version"}); code != exitFailure {
+	if code := e.within(endLimit, []string{"version"}, func() int { return runSystem(e.sys, []string{"version"}) }); code != exitFailure {
 		t.Errorf("exit code = %d, want %d", code, exitFailure)
 	}
 	if !strings.Contains(e.stderr.String(), `invalid build profile "docker"`) || e.stdout.String() != "" {
