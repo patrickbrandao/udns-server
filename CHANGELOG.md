@@ -178,6 +178,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   names shown although they have a secret word are whole names only (`key_path` and `public_key`, but not
   `master_key_path`, `api_key_hash`, `token_start`, `password_error` or `UDNS_KEY_PATH`), and `proofs` and glued
   names with two readings, such as `tokensid`, are redacted.
+- Logs: the value of a field whose name is a secret is no longer copied in a record of more than 64 KiB of text even
+  the first time, nor when the name is long, so such a record keeps at most 64 KiB; a record is never charged more
+  than the memory limit of its queue; a record that cannot fit is dropped before its names are read.
 - `serve`: a `SIGHUP` sent right after `SIGTERM` or `SIGINT` no longer reloads the configuration before the
   shutdown, and a reading that the shutdown request overtakes is dropped; `config check`: a `%YAML` directive without
   the `---` line after it, or just after `---`, gets a message of its own.

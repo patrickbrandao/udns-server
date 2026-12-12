@@ -234,16 +234,17 @@ Records wait in memory before they are written:
 | per destination, security records | 4,096 | 4 MiB |
 
 When a queue is full, in records or in memory, new records are dropped and counted, per queue and per destination.
-A record is charged the memory it really holds, as the Go memory allocator hands it out, which is more than its
-line. In the general and security queues, that is the record, its list of fields and one block with copies of its
-message and of the names and texts of its fields (a block shorter than 16 bytes may hold a block of 16). The record
-keeps nothing of the code that logs it: a name taken from a DNS packet, for example, is copied, and the packet is not
-kept with it. When the texts of a record pass 64 KiB, only what its line can show is copied: no text past the 64 KiB
-of the line, and no value of a field whose name is a secret, which never takes room from the fields after it. A
-name is known once the server has written a record with it, unless it is longer than 64 bytes (a name of more than
-128 letters and digits is always known as a secret); the value of a name not known yet is copied and charged up to
-64 KiB, and still written as `[redacted]` if the name is a secret. In the queues of the destinations, the record is
-charged its structure and the block of its JSON line.
+A record is charged the memory it really holds, as the Go memory allocator hands it out, which is more than its line.
+In the general and security queues, that is the record, its list of fields and one block with copies of its message
+and of the names and texts of its fields (a block shorter than 16 bytes may hold a block of 16). The record keeps
+nothing of the code that logs it: a name taken from a DNS packet, for example, is copied, and the packet is not kept
+with it. When the texts of a record pass 65,556 bytes (the 64 KiB of the line, plus a margin of 20 for the text cut at
+its end), only what its line can show is copied: no text past the 64 KiB of the line, and no value of a field whose
+name is a secret, which never takes room from the fields after it. Every name is checked before its value is copied,
+from the first record with it, whatever its length (a name of more than 128 letters and digits is a secret). A record
+is never charged more than the memory limit of its queue, and never holds more than it is charged: a record larger
+than the whole limit is dropped and counted. In the queues of the destinations, the record is charged its structure
+and the block of its JSON line.
 
 The memory limit of each queue holds its whole capacity of typical records: a query or a failed login with the
 fields below, a client address written in full IPv6 (39 characters), a zone of 30 characters and a queried name of

@@ -227,11 +227,11 @@ type queue struct {
 	dropped atomic.Uint64
 }
 
-// charge reserves size bytes of the queue memory and returns the amount reserved. A
-// record larger than the whole limit is charged as the limit, so that only an empty
-// queue takes it.
+// charge reserves size bytes of the queue memory, the memory a record holds, and returns
+// the amount reserved. A record that does not fit in what is left of the limit is not
+// taken, also a record larger than the whole limit: the memory charged never passes the
+// limit, and a record never holds more than it is charged.
 func (q *queue) charge(size int64) (int64, bool) {
-	size = min(size, q.limit)
 	if q.bytes.Add(size) > q.limit {
 		q.bytes.Add(-size)
 		return 0, false
@@ -252,17 +252,18 @@ func (q *queue) charge(size int64) (int64, bool) {
 const textBudget = MaxRecordSize + 2*cutMargin + utf8.UTFMax
 
 // fitTexts cuts the texts of a record to what its line can show, and returns the message
-// cut and the bytes of text kept. fields is the slice of the event, whose keys and texts
-// are cut in place; the texts are still those of the caller, and setTexts copies them, the
-// empty ones too.
+// cut and the bytes of text kept, at most textBudget. fields is the slice of the event,
+// whose keys and texts are cut in place; the texts are still those of the caller, and
+// setTexts copies them, the empty ones too.
 //
 // A record whose texts take at most textBudget bytes keeps them whole. Otherwise the
 // message, then the key and the text of each field, in the order the encoder writes them,
-// take what is left of textBudget, as verdicts says of each key (keyVerdicts.of): the text
-// of a field whose key names a secret is not kept and takes nothing; the text of a field
-// whose key names no secret takes what it keeps; and the text of a field whose key has no
-// verdict yet is kept as if its key named no secret, but takes nothing, so that the fields
-// after it keep what they need either way. The line is then the line of the whole texts.
+// take what is left of textBudget, and each key that the budget keeps whole, with a text
+// to keep, is decided before its text is kept (keyVerdicts.secret): the text of a field
+// whose key names a secret is not kept and takes nothing, and the text of a field whose key
+// names no secret takes what it keeps. The line is then the line of the whole texts. The
+// keys decided are those the budget keeps, so reading them costs at most textBudget bytes
+// of keys, whatever the length of the keys.
 func fitTexts(msg string, fields []Field, verdicts *keyVerdicts) (string, int) {
 	n := len(msg)
 	for i := range fields {
@@ -276,25 +277,35 @@ func fitTexts(msg string, fields []Field, verdicts *keyVerdicts) (string, int) {
 	n = len(msg)
 	for i := range fields {
 		f := &fields[i]
-		key := f.Key
-		f.Key = key[:takeText(&left, len(key))]
+		f.Key = f.Key[:takeText(&left, len(f.Key))]
 		n += len(f.Key)
-		if f.str == "" || left == 0 {
-			// Nothing to keep, whatever the verdict.
+		switch {
+		case f.str == "" || left == 0:
+			// Nothing to keep, whatever the key; a key cut by the budget always ends here.
 			f.str = ""
-			continue
-		}
-		switch verdicts.of(key) {
-		case verdictSecret:
+		case verdicts.secret(f.Key):
 			f.str = ""
-		case verdictPublic:
-			f.str = f.str[:takeText(&left, len(f.str))]
 		default:
-			f.str = f.str[:min(len(f.str), left)]
+			f.str = f.str[:takeText(&left, len(f.str))]
+			n += len(f.str)
 		}
-		n += len(f.str)
 	}
 	return msg, n
+}
+
+// leastText is the least text that fitTexts keeps of a record, found without reading its
+// keys: the length of its texts when they fit in textBudget, and otherwise at least the
+// message and the keys, within textBudget.
+func leastText(msg string, fields []Field) int {
+	n, keys := len(msg), len(msg)
+	for i := range fields {
+		n += len(fields[i].Key) + len(fields[i].str)
+		keys += len(fields[i].Key)
+	}
+	if n <= textBudget {
+		return n
+	}
+	return min(keys, textBudget)
 }
 
 // takeText takes n bytes, at most, of what is left of the budget, and returns them.
@@ -393,7 +404,8 @@ type Logger struct {
 
 	general, security queue
 	events, records   sync.Pool
-	// verdicts holds the verdicts of the redaction found by the dispatchers, for Log.
+	// verdicts holds the verdicts of the redaction found by the dispatchers, which save Log
+	// the time of deciding again the keys of large records.
 	verdicts *keyVerdicts
 
 	closed       atomic.Bool
@@ -640,6 +652,14 @@ func (l *Logger) Log(t Type, level Level, msg string, fields ...Field) {
 	}
 	e, _ := l.events.Get().(*event)
 	e.fields = fitFields(e.fields, fields)
+	// A record that does not fit in the memory left, even with the least text it may keep,
+	// is dropped before its keys are read. This check is a hint too: the charge below
+	// decides.
+	if q.bytes.Load()+eventCharge(e.fields, leastText(msg, e.fields)) > q.limit {
+		q.dropped.Add(1)
+		l.putEvent(e)
+		return
+	}
 	msg, text := fitTexts(msg, e.fields, l.verdicts)
 	// The charge comes before the second check for Shutdown: the dispatcher drains the
 	// queue until nothing is charged, so a record accepted here is never left behind.

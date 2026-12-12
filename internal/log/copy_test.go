@@ -28,9 +28,9 @@ func (s *splitMix) intN(n int) int { return int(s.next()>>33) % n }
 // cut to textBudget, give the line of the whole texts, with random records whose texts end
 // around the points where the encoder and the budget cut them, with characters of every
 // width and escapes, and with keys that name secrets, whose values are not written. Each
-// record is kept twice: with no verdict of the redaction, as the first record with its keys,
-// and with the verdicts of a dispatcher that has seen them. The seed is logged, so that a
-// failure can be repeated.
+// record is kept twice: with no verdict stored, as the first record with its keys, which
+// fitTexts then decides itself, and with the verdicts of a dispatcher that has seen them.
+// The seed is logged, so that a failure can be repeated.
 func TestTextBudgetKeepsTheLine(t *testing.T) {
 	seed := splitMix(time.Now().UnixNano())
 	t.Logf("seed %d", seed)
@@ -68,7 +68,10 @@ func TestTextBudgetKeepsTheLine(t *testing.T) {
 	}
 	// key returns a short random key, or a key that names a secret: a word of the lists, or
 	// more than maxSecretKey letters.
-	secretKeys := []string{"password", "token", "api_key", "Authorization", strings.Repeat("k", maxSecretKey+1)}
+	secretKeys := []string{
+		"password", "token", "api_key", "Authorization", strings.Repeat("k", maxSecretKey+1),
+		"password_" + strings.Repeat("x", 60), strings.Repeat("_", 4000) + strings.Repeat("k", maxSecretKey+1),
+	}
 	key := func() string {
 		if rng.intN(3) == 0 {
 			return secretKeys[rng.intN(len(secretKeys))]
@@ -112,23 +115,18 @@ func TestTextBudgetKeepsTheLine(t *testing.T) {
 			if got := string(enc.encode(nil, kept, "ns1", MaxRecordSize)); got != want {
 				t.Fatalf("record %d, verdicts %v: the texts kept give another line:\n%.300q\nwant\n%.300q", i, verdicts != nil, got, want)
 			}
-			// Only the texts of fields without a verdict may pass the budget, each by at
-			// most the budget; when the texts do not fit in it, the text of a field whose
-			// key names a secret is not kept.
-			total, unknown := len(kept.msg), 0
+			// The texts kept never pass the budget, and when the texts do not fit in it, the
+			// text of a field whose key names a secret is not kept, with or without a verdict
+			// stored.
+			total := len(kept.msg)
 			for _, f := range kept.fields {
 				total += len(f.Key) + len(f.str)
-				switch verdicts.of(f.Key) {
-				case verdictUnknown:
-					unknown += len(f.str)
-				case verdictSecret:
-					if f.str != "" && whole > textBudget {
-						t.Fatalf("record %d: the value of %.40q is kept", i, f.Key)
-					}
+				if f.str != "" && whole > textBudget && isSecretKey(f.Key) {
+					t.Fatalf("record %d: the value of %.40q is kept", i, f.Key)
 				}
 			}
-			if total != n || n-unknown > textBudget {
-				t.Fatalf("record %d: %d bytes of text kept (%d without a verdict), fitTexts %d, budget %d", i, total, unknown, n, textBudget)
+			if total != n || n > textBudget {
+				t.Fatalf("record %d: %d bytes of text kept, fitTexts %d, budget %d", i, total, n, textBudget)
 			}
 		}
 	}
@@ -253,44 +251,51 @@ func TestTextBudgetIsTheLine(t *testing.T) {
 	}
 }
 
-// TestSecretValueTakesNoBudget checks fitTexts with the verdicts of the redaction: the value
-// of a key that names a secret is not kept and takes nothing from the fields after it, the
-// value of a key without a verdict is kept and takes nothing either, and a key of more than
-// 128 letters names a secret without a verdict stored. Only the fields that the line shows
-// are kept, so a value of 1 MiB under a key that names a secret holds nothing.
+// TestSecretValueTakesNoBudget checks fitTexts on a record of more than textBudget bytes of
+// text: the value of a key that names a secret is not kept and takes nothing from the fields
+// after it, with a verdict stored by a dispatcher or without one, whatever the length of the
+// key; the value of a key that names no secret takes what it keeps. Only the fields that the
+// line shows are kept, so a value of 1 MiB under a key that names a secret holds nothing.
 func TestSecretValueTakesNoBudget(t *testing.T) {
 	verdicts := newKeyVerdicts()
 	for _, key := range []string{"password", "user", "name", "data"} {
 		verdicts.store(key, isSecretKey(key))
 	}
-	long := strings.Repeat("k", 129)
-	if verdicts.of(long) != verdictSecret || verdicts.of(strings.Repeat("k", 128)) != verdictUnknown ||
-		verdicts.of(strings.Repeat("_", 200)+"k") != verdictUnknown || verdicts.of("token") != verdictUnknown ||
-		verdicts.of("password") != verdictSecret || verdicts.of("user") != verdictPublic {
-		t.Fatal("wrong verdicts")
+	// The verdicts stored: only keys of up to 64 bytes, those a dispatcher stores.
+	if verdicts.of("password") != verdictSecret || verdicts.of("user") != verdictPublic || verdicts.of("token") != verdictUnknown {
+		t.Fatal("wrong verdicts stored")
 	}
 	secret := strings.Repeat("s", 1<<20)
 	data := strings.Repeat("d", 70000)
-	for _, key := range []string{"password", long} {
+	for _, key := range []string{
+		"password", "token", "password_" + strings.Repeat("x", 60), strings.Repeat("k", 129),
+		strings.Repeat("_", 4000) + strings.Repeat("k", 129), strings.Repeat("_", 60000) + "secret",
+	} {
 		fields := []Field{String(key, secret), String("user", "alice"), Int("port", 53), String("name", "example.com.")}
 		msg, n := fitTexts("login failed", fields, verdicts)
 		if fields[0].str != "" || fields[1].str != "alice" || fields[3].str != "example.com." ||
 			n != len(msg)+len(key)+len("useralice")+len("port")+len("nameexample.com.") {
-			t.Errorf("%.20s: fields kept %q, %q, %q (%d bytes)", key, fields[0].str, fields[1].str, fields[3].str, n)
+			t.Errorf("%.20s (%d bytes): fields kept %.20q, %q, %q (%d bytes)", key, len(key), fields[0].str, fields[1].str, fields[3].str, n)
 		}
 	}
-	// A value without a verdict is kept up to what is left, and takes nothing: the next
-	// value keeps as much as if it were not there.
-	fields := []Field{String("token", data), String("data", data)}
-	if _, n := fitTexts("m", fields, verdicts); len(fields[0].str) != textBudget-len("mtoken") ||
-		len(fields[1].str) != textBudget-len("mtokendata") || n != len("mtokendata")+len(fields[0].str)+len(fields[1].str) {
-		t.Errorf("values kept: %d and %d bytes, %d in all", len(fields[0].str), len(fields[1].str), n)
+	// A key of 128 letters and digits names no secret here, also with separators before
+	// them: its value is kept, and takes what it keeps.
+	for _, key := range []string{strings.Repeat("k", 128) + "_", strings.Repeat("_", 4000) + strings.Repeat("k", 128)} {
+		fields := []Field{String(key, data), String("name", data)}
+		if _, n := fitTexts("m", fields, verdicts); n != textBudget || len(fields[0].str) != textBudget-1-len(key) || fields[1].Key != "" {
+			t.Errorf("%d bytes of key: value kept %d bytes, next key %q, %d in all", len(key), len(fields[0].str), fields[1].Key, n)
+		}
 	}
 	// A value whose key names no secret takes what it keeps: here, all that is left, so the
 	// next field keeps nothing.
-	fields = []Field{String("data", data), String("name", data)}
+	fields := []Field{String("data", data), String("name", data)}
 	if _, n := fitTexts("m", fields, verdicts); n != textBudget || len(fields[0].str) != textBudget-len("mdata") ||
 		fields[1].Key != "" || fields[1].str != "" {
+		t.Errorf("values kept: %d and %d bytes, %d in all", len(fields[0].str), len(fields[1].str), n)
+	}
+	// Without verdicts, fitTexts keeps the same.
+	fields = []Field{String("token", data), String("data", data)}
+	if _, n := fitTexts("m", fields, nil); fields[0].str != "" || len(fields[1].str) != textBudget-len("mtokendata") || n != textBudget {
 		t.Errorf("values kept: %d and %d bytes, %d in all", len(fields[0].str), len(fields[1].str), n)
 	}
 }
@@ -352,6 +357,11 @@ func TestKeyVerdictSlots(t *testing.T) {
 		if a, b := v.slotsOf(key); a != b {
 			break
 		}
+		// Two random slots of 4096 are the same once in 4096 keys: 64 such keys in a row
+		// mean that slotsOf gives every key one slot only.
+		if i == 64 {
+			t.Fatal("64 keys with their two slots the same")
+		}
 		key = numbered(8, i)
 	}
 	a, b := v.slotsOf(key)
@@ -372,29 +382,37 @@ func TestKeyVerdictSlots(t *testing.T) {
 	}
 }
 
-// TestLogLeavesOutSecretValues checks that Log cuts the texts with the verdicts of its
-// logger: a value of 1 MiB under a key that names a secret is charged and kept up to 64 KiB
-// while the key has no verdict, and not at all once it has one.
+// TestLogLeavesOutSecretValues checks that Log cuts the texts of a large record by the
+// redaction: a value of 1 MiB under a key that names a secret is neither charged nor kept,
+// whether a dispatcher has stored the verdict of the key or not, and whatever the length of
+// the key; a value under a key that names no secret is kept up to 64 KiB.
 func TestLogLeavesOutSecretValues(t *testing.T) {
 	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard, holdGeneral: make(chan struct{})})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer giveUp(t, l)
-	fields := []Field{String("password", strings.Repeat("s", 1<<20)), String("user", "alice")}
-	charged := func() int64 {
+	value := strings.Repeat("s", 1<<20)
+	charged := func(fields ...Field) int64 {
 		before := l.general.bytes.Load()
 		l.Log(TypeQuery, LevelInfo, "login failed", fields...)
 		return l.general.bytes.Load() - before
 	}
-	slice := fitFields(nil, fields)
-	if got, want := charged(), eventCharge(slice, textBudget+len("user")+len("alice")); got != want {
-		t.Errorf("without verdicts: %d bytes charged, want %d", got, want)
+	slice := fitFields(nil, []Field{{}, {}})
+	for _, key := range []string{"password", "password_" + strings.Repeat("x", 60), strings.Repeat("_", 5000) + strings.Repeat("k", 129)} {
+		for range 2 {
+			if got, want := charged(String(key, value), String("user", "alice")), eventCharge(slice, len("login failed"+key+"useralice")); got != want {
+				t.Errorf("%.20s (%d bytes): %d bytes charged, want %d", key, len(key), got, want)
+			}
+		}
 	}
 	l.verdicts.store("password", true)
 	l.verdicts.store("user", false)
-	if got, want := charged(), eventCharge(slice, len("login failedpassworduseralice")); got != want {
+	if got, want := charged(String("password", value), String("user", "alice")), eventCharge(slice, len("login failedpassworduseralice")); got != want {
 		t.Errorf("with verdicts: %d bytes charged, want %d", got, want)
+	}
+	if got, want := charged(String("body", value), String("user", "alice")), eventCharge(slice, textBudget); got != want {
+		t.Errorf("value of 1 MiB under body: %d bytes charged, want %d", got, want)
 	}
 }
 

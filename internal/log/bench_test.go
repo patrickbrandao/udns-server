@@ -220,9 +220,9 @@ func TestLogAllocations(t *testing.T) {
 }
 
 // TestLargeRecordAllocations counts the allocations of Log alone, its dispatcher held, for
-// records of more than 64 KiB of text cut with the verdicts of the redaction: with a key
-// whose verdict is known, as once the dispatcher has seen it, and with a key without a
-// verdict, whose value is then kept up to 64 KiB. Each allocates as a query record does in
+// records of more than 64 KiB of text cut by the redaction: with a key whose verdict is
+// stored, as once the dispatcher has seen it, and with a key without a verdict stored,
+// which Log then decides itself, allocating nothing. Each allocates as a query record does in
 // the same queue: the block of its texts, and the event and the slice of fields that the
 // held dispatcher never returns to the pool (TestLogAllocations counts a steady flow).
 // Under the race detector, which adds allocations, the counts are only logged.

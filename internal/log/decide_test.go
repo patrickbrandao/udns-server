@@ -1,0 +1,259 @@
+package log
+
+import (
+	"fmt"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestTextsKeptWholeUpToTheBudget checks the edge of the texts kept whole: a record of up to
+// 65,556 bytes of text (64 KiB, plus 20: textBudget) keeps them all, even the value of a key
+// that names a secret, and one of 65,557 bytes keeps only what its line shows, without that
+// value.
+func TestTextsKeptWholeUpToTheBudget(t *testing.T) {
+	const budget = 65556
+	for _, extra := range []int{0, 1} {
+		value := strings.Repeat("s", budget+extra-len("mpassworduseralice"))
+		fields := []Field{String("password", value), String("user", "alice")}
+		msg, n := fitTexts("m", fields, nil)
+		whole := extra == 0
+		switch {
+		case whole && (n != budget || fields[0].str != value):
+			t.Errorf("%d bytes of text: %d kept, value of %d bytes, want all", budget, n, len(fields[0].str))
+		case !whole && (n != len("mpassworduseralice") || fields[0].str != "" || fields[1].str != "alice" || msg != "m"):
+			t.Errorf("%d bytes of text: %d kept, value of %d bytes, want none of the value", budget+1, n, len(fields[0].str))
+		}
+	}
+}
+
+// TestVerdictTableSize checks the size of the table of verdicts: 4096 slots, 32 KiB of
+// pointers (encode.go).
+func TestVerdictTableSize(t *testing.T) {
+	slots := reflect.TypeFor[keyVerdicts]().Field(1)
+	if slots.Name != "slots" || slots.Type.Len() != 4096 || slots.Type.Size() != 32<<10 {
+		t.Errorf("table of verdicts: %s of %d slots, %d bytes", slots.Name, slots.Type.Len(), slots.Type.Size())
+	}
+}
+
+// TestVerdictTableHoldsCopies checks that the table of verdicts and the cache of the
+// dispatcher keep copies of the keys, never the keys of the records, which are part of the
+// block of texts of each record: after 1000 records of 60 KiB of text, each with a new key,
+// the logger, idle, holds far less than one block per key (about 60 MiB).
+func TestVerdictTableHoldsCopies(t *testing.T) {
+	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdown(t, l, waitTimeout)
+	o := l.outputs[0]
+	value := strings.Repeat("v", 60000)
+	base := heapInUse()
+	const records = 1000
+	sent := uint64(0)
+	for i := range records {
+		l.Log(TypeQuery, LevelInfo, "m", String(fmt.Sprintf("k%d", i), value))
+		sent++
+		waitState(t, func() bool { return o.received.Load() == sent && o.gen.bytes.Load() == 0 })
+	}
+	grown := float64(heapInUse()) - float64(base)
+	stored := 0
+	for i := range records {
+		if l.verdicts.of(fmt.Sprintf("k%d", i)) == verdictPublic {
+			stored++
+		}
+	}
+	t.Logf("idle logger after %d records with new keys: heap grew %.0f bytes, %d verdicts stored", records, grown, stored)
+	if grown > 16<<20 || stored == 0 {
+		t.Errorf("idle logger holds %.0f bytes after %d records with new keys (%d verdicts stored)", grown, records, stored)
+	}
+}
+
+// TestIsSecretKeyAllocatesNothing checks that deciding a key allocates nothing, so that Log
+// may decide the keys of a large record without allocating (TestLargeRecordAllocations).
+// Under the race detector, which adds allocations, the counts are only logged.
+func TestIsSecretKeyAllocatesNothing(t *testing.T) {
+	for _, key := range []string{
+		"password", "duration_ms", "keyIDs", "APIKey", "tokensid", "recoverycodesleft", "is_secret_key_set",
+		"Session-Ttl", "privateKey", "clé_privée", strings.Repeat("ab_", 42), strings.Repeat("k", 129),
+		strings.Repeat("_", 4000) + "token",
+	} {
+		n := testing.AllocsPerRun(20, func() { isSecretKey(key) })
+		if n != 0 && !raceEnabled {
+			t.Errorf("isSecretKey(%.20q) allocates %.0f times", key, n)
+		} else if n != 0 {
+			t.Logf("isSecretKey(%.20q) allocates %.0f times under the race detector", key, n)
+		}
+	}
+}
+
+// TestBothSplitsAreRead checks that each reading of a key gives both splits of a glued word:
+// tokensid is tokens and id, with the longest first words, and token and sid, with the
+// shortest.
+func TestBothSplitsAreRead(t *testing.T) {
+	words := func(s *keyScan, l *wordList) []string {
+		var out []string
+		for _, w := range l.words[:l.n] {
+			out = append(out, string(s.word(w)))
+		}
+		return strings.Fields(strings.Join(out, " "))
+	}
+	for _, r := range []keyReading{splitAcronyms, joinAcronyms, ignoreCase} {
+		var s keyScan
+		if !s.scan("user_tokensid") {
+			t.Fatal("scan failed")
+		}
+		differ := s.readWords(r)
+		if long, short := words(&s, &s.long), words(&s, &s.short); !differ ||
+			strings.Join(long, " ") != "user tokens id" || strings.Join(short, " ") != "user token sid" {
+			t.Errorf("reading %d: long %q, short %q, differ %v", r, long, short, differ)
+		}
+		if s.readWords(r) != true || !s.scan("user_passhash") || s.readWords(r) {
+			t.Errorf("reading %d: passhash has two splits", r)
+		}
+	}
+}
+
+// TestVisibleNamesWithDigits checks that a visible name stays visible with digits at the end
+// of its words (key_path1), as it is written in redact.go, and that a word around it still
+// makes another name.
+func TestVisibleNamesWithDigits(t *testing.T) {
+	for _, key := range []string{"key_path1", "keyPath2", "KEY_PATH3", "key1_path", "public_key2", "token_role1"} {
+		if isSecretKey(key) {
+			t.Errorf("isSecretKey(%q) = true, want false", key)
+		}
+	}
+	for _, key := range []string{"master_key_path1", "key_path1_value", "key2"} {
+		if !isSecretKey(key) {
+			t.Errorf("isSecretKey(%q) = false, want true", key)
+		}
+	}
+}
+
+// TestReadingAfterASeparator checks the readings of isSecretKey around a separator, which
+// ends the word and the case before it: TOKENX_a is tokenx and a, though TOKENXa is token and
+// xa; AB_Xpin is ab and xpin, though ABXpin is abx and pin. It also checks a part of the lists
+// past the start of a word (xpasswordpolicy), and two glued words in one key, the second
+// shorter than the first (privatekey_passwdset is privatekey, passwd and set: a fact).
+func TestReadingAfterASeparator(t *testing.T) {
+	for key, want := range map[string]bool{
+		"TOKENX_a": false, "TOKENXa": true, "TOKENXs_a": false, "TOKENXsa": true, "AB_Xpin": false, "ABXpin": true,
+		"xpasswordpolicy": true, "zzcredentialx": true, "privatekey_passwdset": false, "privatekey_passwdsetx": true,
+	} {
+		if got := isSecretKey(key); got != want {
+			t.Errorf("isSecretKey(%q) = %v, want %v", key, got, want)
+		}
+	}
+}
+
+// TestDroppedRecordReadsNoKey checks that a record that the queue cannot take, even with the
+// least text it may keep, is dropped before its keys are read: with 64 keys of 61 words,
+// whose reading takes far more than the rest of Log, it costs about as much as a dropped
+// query. The fastest of many calls is compared, so that a loaded machine only slows some.
+func TestDroppedRecordReadsNoKey(t *testing.T) {
+	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard, holdGeneral: make(chan struct{}), generalMemory: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer giveUp(t, l)
+	for l.general.dropped.Load() == 0 {
+		l.Log(TypeQuery, LevelInfo, "query", queryFields(0)...)
+	}
+	// Keys of 60 words and a secret word, each read in full: their values take nothing, so
+	// every key is read.
+	value := strings.Repeat("v", 1<<20)
+	long := make([]Field, 64)
+	for i := range long {
+		long[i] = String(fmt.Sprintf("%stoken%02d", strings.Repeat("a_", 60), i), value)
+	}
+	query := queryFields(1)
+	fastest := func(fields []Field) time.Duration {
+		best := time.Hour
+		for range 200 {
+			start := time.Now()
+			l.Log(TypeQuery, LevelInfo, "m", fields...)
+			best = min(best, time.Since(start))
+		}
+		return best
+	}
+	fastest(long)
+	big, small := fastest(long), fastest(query)
+	// Reading the keys takes about 200 µs (10 ms under the race detector); the rest of Log,
+	// well under 1 µs (5 µs).
+	t.Logf("dropped record: %v with 64 keys of 61 words, %v for a query", big, small)
+	if big > 25*time.Microsecond+20*small {
+		t.Errorf("a dropped record with 64 keys of 61 words takes %v (a query %v)", big, small)
+	}
+	if s := l.Stats(); s.General.Len == 0 {
+		t.Errorf("no record queued: %+v", s.General)
+	}
+}
+
+// TestLeastText checks the least text that a record keeps, found before its keys are read:
+// all its text when it fits in textBudget; otherwise the message and the keys, within
+// textBudget.
+func TestLeastText(t *testing.T) {
+	big := strings.Repeat("v", 70000)
+	for _, c := range []struct {
+		msg    string
+		fields []Field
+		want   int
+	}{
+		{"m", []Field{String("user", "alice")}, len("museralice")},
+		{"m", []Field{String("password", big), String("user", "alice")}, len("mpassworduser")},
+		{big, []Field{String("user", "alice")}, textBudget},
+		{"m", []Field{String(big, "x"), Int("n", 1)}, textBudget},
+	} {
+		if got := leastText(c.msg, c.fields); got != c.want {
+			t.Errorf("leastText(%.10q, %d fields) = %d, want %d", c.msg, len(c.fields), got, c.want)
+		}
+		if _, kept := fitTexts(c.msg, append([]Field(nil), c.fields...), nil); kept < c.want {
+			t.Errorf("fitTexts keeps %d bytes, less than leastText %d", kept, c.want)
+		}
+	}
+}
+
+// TestNoRecordChargedPastTheLimit checks that a record is never charged more than the memory
+// limit of its queue, nor holds more than it is charged: a record larger than the whole limit
+// is dropped, also by an empty queue; and the largest record, 64 fields of 1 MiB under keys of
+// 70 bytes, as the first record with those keys, is charged what it holds, far less than the
+// limit of the security queue.
+func TestNoRecordChargedPastTheLimit(t *testing.T) {
+	l, err := New(Options{Service: []Destination{DestStdout}, Stdout: io.Discard, holdSecurity: make(chan struct{}), securityMemory: 16 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer giveUp(t, l)
+	// A record of 20 KiB of text, and one whose short key and message fit, but which keeps
+	// 64 KiB of its value.
+	l.Security(LevelWarn, "login failed", String("user", strings.Repeat("u", 20<<10)))
+	l.Security(LevelWarn, "login failed", String("data", strings.Repeat("d", 70000)))
+	if s := l.Stats(); s.Security.Dropped != 2 || s.Security.Len != 0 || l.security.bytes.Load() != 0 {
+		t.Errorf("records larger than the limit: %+v, %d bytes charged", s.Security, l.security.bytes.Load())
+	}
+
+	l, err = New(Options{Service: []Destination{DestStdout}, Stdout: io.Discard, holdSecurity: make(chan struct{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer giveUp(t, l)
+	value := strings.Repeat("v", 1<<20)
+	for _, name := range []string{"u", "password_"} {
+		fields := make([]Field, 64)
+		for i := range fields {
+			fields[i] = String(fmt.Sprintf("%s%s%02d", name, strings.Repeat("u", 68-len(name)), i), value)
+		}
+		e := newEvent(TypeSecurity, LevelWarn, time.Time{}, "m", append([]Field(nil), fields...)...)
+		e.fields = fitFields(nil, e.fields)
+		_, text := fitTexts("m", e.fields, nil)
+		before := l.security.bytes.Load()
+		l.Security(LevelWarn, "m", fields...)
+		charged := l.security.bytes.Load() - before
+		t.Logf("64 fields of 1 MiB under keys %s...: %d bytes of text kept, %d bytes charged", name, text, charged)
+		if want := eventCharge(e.fields, text); charged != want || text > textBudget || charged > 80<<10 {
+			t.Errorf("64 fields of 1 MiB under keys %s...: %d bytes charged, want %d (%d bytes of text)", name, charged, want, text)
+		}
+	}
+}

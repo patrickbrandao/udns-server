@@ -1,7 +1,6 @@
 package log
 
 import (
-	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -126,6 +125,16 @@ var visibleWords = func() [][]string {
 	return out
 }()
 
+// aboutPairWords are the two words of each of aboutPairs.
+var aboutPairWords = func() [][2]string {
+	out := make([][2]string, len(aboutPairs))
+	for i, pair := range aboutPairs {
+		first, last, _ := strings.Cut(pair, " ")
+		out[i] = [2]string{first, last}
+	}
+	return out
+}()
+
 // maxSecretKey is the most letters and digits of a key compared with the lists above. A
 // longer key is treated as a secret: no real key is that long.
 const maxSecretKey = 128
@@ -139,85 +148,254 @@ const (
 	ignoreCase                      // "pASSWORD" is "password"
 )
 
-// isSecretKey reports whether key names a secret, in any reading of its words.
+// isSecretKey reports whether key names a secret, in any reading of its words. It reads the
+// key once, whatever its length, and allocates nothing: its scratch is on the stack, so that
+// Log can decide the keys of a record before it copies their values (fitTexts).
 func isSecretKey(key string) bool {
+	var s keyScan
+	return s.secret(key)
+}
+
+// keyScan is the scratch of isSecretKey. The words of a key are spans of low, which holds
+// its letters and digits in lower case, so that reading a key makes no string.
+type keyScan struct {
+	low     [maxSecretKey * utf8.UTFMax]byte
+	letters [maxSecretKey]keyLetter
+	count   int // letters and digits of the key, in letters
+	// words are the words of a reading; long and short, the words after splitGlued, with the
+	// longest or the shortest first words.
+	words, long, short wordList
+	// fewest, longest and shortest are the table of splitWord.
+	fewest, longest, shortest [maxSecretKey + 1]int
+}
+
+// keyLetter is a letter or a digit of a key: what it is, whether a separator comes before
+// it, and where it ends in low.
+type keyLetter struct {
+	end                    int
+	upper, lower, digit    bool
+	lowerS, afterSeparator bool // lowerS: the letter is "s"
+}
+
+// span is a word: low[start:end].
+type span struct{ start, end int }
+
+// wordList is a list of words, at most one per letter or digit.
+type wordList struct {
+	words [maxSecretKey]span
+	n     int
+}
+
+func (l *wordList) add(w span) {
+	l.words[l.n] = w
+	l.n++
+}
+
+// secret is isSecretKey.
+func (s *keyScan) secret(key string) bool {
+	if !s.scan(key) {
+		return true
+	}
 	for _, r := range [...]keyReading{splitAcronyms, joinAcronyms, ignoreCase} {
-		words, ok := keyWords(key, r)
-		if !ok {
-			return true
-		}
-		// A glued word may have two splits with the fewest words, such as tokensid, which
-		// is tokens and id, or token and sid: the key is read with each.
-		long := splitGlued(words, true)
-		if secretByWords(long) {
-			return true
-		}
-		if short := splitGlued(words, false); !slices.Equal(short, long) && secretByWords(short) {
+		differ := s.readWords(r)
+		if s.secretByWords(&s.long) || differ && s.secretByWords(&s.short) {
 			return true
 		}
 	}
 	return false
 }
 
-// keyWords splits key into words, in lower case, as the reading r says. It reports false
-// when the key has more than maxSecretKey letters and digits.
-func keyWords(key string, r keyReading) ([]string, bool) {
-	var buf [maxSecretKey * utf8.UTFMax]byte
-	var words []string
-	n, start, letters, upperRun := 0, 0, 0, 0
-	end := func() {
-		if n > start {
-			words = append(words, string(buf[start:n]))
-			start = n
-		}
-	}
-	prev := rune(-1)
+// readWords puts into s.long and s.short the words of the key in the reading r, after
+// splitGlued, and reports whether they differ. A glued word may have two splits with the
+// fewest words, such as tokensid, which is tokens and id, or token and sid: the key is read
+// with each.
+func (s *keyScan) readWords(r keyReading) (differ bool) {
+	s.keyWords(r)
+	s.splitGlued(&s.words, true, &s.long)
+	s.splitGlued(&s.words, false, &s.short)
+	return !s.sameWords(&s.short, &s.long)
+}
+
+// scan reads the letters and digits of key into s, the upper case letters in lower case. Any
+// other character is a separator, and invalid UTF-8 too. It reports false when the key has
+// more than maxSecretKey letters and digits.
+func (s *keyScan) scan(key string) bool {
+	s.count = 0
+	n, separator := 0, false
 	for i := 0; i < len(key); {
-		c, size := utf8.DecodeRuneInString(key[i:])
+		c, size := rune(key[i]), 1
+		if c >= utf8.RuneSelf {
+			c, size = utf8.DecodeRuneInString(key[i:])
+		}
 		i += size
 		if !unicode.IsLetter(c) && !unicode.IsDigit(c) {
-			end()
-			upperRun, prev = 0, -1
+			separator = true
 			continue
 		}
-		upper, lower := unicode.IsUpper(c), unicode.IsLower(c)
-		if n > start && r != ignoreCase {
-			nextLower, loneS := nextRunes(key[i:])
+		if s.count == maxSecretKey {
+			return false
+		}
+		upper := unicode.IsUpper(c)
+		l := &s.letters[s.count]
+		*l = keyLetter{
+			upper: upper, lower: unicode.IsLower(c), digit: unicode.IsDigit(c),
+			lowerS: c == 's', afterSeparator: separator,
+		}
+		if upper {
+			c = unicode.ToLower(c)
+		}
+		n += utf8.EncodeRune(s.low[n:], c)
+		l.end = n
+		s.count++
+		separator = false
+	}
+	return true
+}
+
+// keyWords splits the letters of the key into s.words, as the reading r says.
+func (s *keyScan) keyWords(r keyReading) {
+	s.words.n = 0
+	start, end, upperRun := 0, 0, 0
+	for j := range s.count {
+		l := &s.letters[j]
+		if l.afterSeparator {
+			if end > start {
+				s.words.add(span{start, end})
+				start = end
+			}
+			upperRun = 0
+		}
+		if end > start && r != ignoreCase {
+			// The letter before this one, with no separator between them.
+			prev := &s.letters[j-1]
+			nextLower, loneS := s.nextLetters(j)
+			split := false
 			switch {
-			case upper && (unicode.IsLower(prev) || unicode.IsDigit(prev)):
-				end()
-			case upper && r == splitAcronyms && unicode.IsUpper(prev) && nextLower && !loneS:
-				end()
-			case lower && r == joinAcronyms && upperRun >= 2 && (c != 's' || nextLower):
-				end()
+			case l.upper && (prev.lower || prev.digit):
+				split = true
+			case l.upper && r == splitAcronyms && prev.upper && nextLower && !loneS:
+				split = true
+			case l.lower && r == joinAcronyms && upperRun >= 2 && (!l.lowerS || nextLower):
+				split = true
+			}
+			if split {
+				s.words.add(span{start, end})
+				start = end
 			}
 		}
-		prev = c
-		if upper {
+		if l.upper {
 			upperRun++
-			c = unicode.ToLower(c)
 		} else {
 			upperRun = 0
 		}
-		if letters++; letters > maxSecretKey {
-			return nil, false
-		}
-		n += utf8.EncodeRune(buf[n:], c)
+		end = l.end
 	}
-	end()
-	return words, true
+	if end > start {
+		s.words.add(span{start, end})
+	}
 }
 
-// nextRunes describes the rest of a key after a letter: whether its next rune is a lower
-// case letter, and whether it is a lone "s", one not followed by a lower case letter,
-// which stays with an acronym ("IDs").
-func nextRunes(rest string) (nextLower, loneS bool) {
-	if rest == "" {
+// nextLetters describes what follows the j-th letter in the key: whether it is a lower case
+// letter, and whether it is a lone "s", one not followed by a lower case letter, which stays
+// with an acronym ("IDs"). A separator, or the end of the key, is neither.
+func (s *keyScan) nextLetters(j int) (nextLower, loneS bool) {
+	if j+1 >= s.count || s.letters[j+1].afterSeparator {
 		return false, false
 	}
-	next, size := utf8.DecodeRuneInString(rest)
-	after, _ := utf8.DecodeRuneInString(rest[size:])
-	return unicode.IsLower(next), next == 's' && (len(rest) == size || !unicode.IsLower(after))
+	next := &s.letters[j+1]
+	loneS = next.lowerS && (j+2 >= s.count || s.letters[j+2].afterSeparator || !s.letters[j+2].lower)
+	return next.lower, loneS
+}
+
+// word returns the bytes of w.
+func (s *keyScan) word(w span) []byte { return s.low[w.start:w.end] }
+
+// trimDigits returns w without the digits at its end.
+func (s *keyScan) trimDigits(w span) span {
+	for w.end > w.start && '0' <= s.low[w.end-1] && s.low[w.end-1] <= '9' {
+		w.end--
+	}
+	return w
+}
+
+// base returns the bytes of w without the digits at its end.
+func (s *keyScan) base(w span) []byte { return s.word(s.trimDigits(w)) }
+
+// splitGlued puts into out the words of in, each word that is made of two or more words of
+// the lists, without a separator, replaced with those words, in the split with the fewest
+// words and, among those, the longest or the shortest first words (splitWord). Digits at the
+// end of a word are left out of its split; a word with other digits or letters outside a to
+// z is not split.
+func (s *keyScan) splitGlued(in *wordList, longFirst bool, out *wordList) {
+	out.n = 0
+	for _, w := range in.words[:in.n] {
+		if !s.splitWord(s.trimDigits(w), longFirst, out) {
+			out.add(w)
+		}
+	}
+}
+
+// splitWord adds to out the words of the lists that make w, in the split with the fewest
+// words and, among those, the longest first words, or the shortest when longFirst is false.
+// It adds nothing and reports false when w is itself a word of the lists, or one of
+// keyExceptions with or without a final "s" (dnskeys), or cannot be split.
+func (s *keyScan) splitWord(w span, longFirst bool, out *wordList) bool {
+	b := s.word(w)
+	n := len(b)
+	if n < 2*minSplitWord || n > maxSecretKey || splitWords[string(b)] {
+		return false
+	}
+	if hasWord(keyExceptions, trimS(b)) {
+		return false
+	}
+	for _, c := range b {
+		if !isLower(c) {
+			return false
+		}
+	}
+	// fewest[i] is the fewest words that make b[i:], or -1; longest[i] and shortest[i] end
+	// the longest and the shortest first word of the splits with that many words.
+	fewest, longest, shortest := &s.fewest, &s.longest, &s.shortest
+	fewest[n] = 0
+	for i := n - 1; i >= 0; i-- {
+		fewest[i] = -1
+		for l := min(maxSplitWord, n-i); l >= minSplitWord; l-- {
+			f := fewest[i+l]
+			if f < 0 || !splitWords[string(b[i:i+l])] {
+				continue
+			}
+			switch {
+			case fewest[i] < 0 || f+1 < fewest[i]:
+				fewest[i], longest[i], shortest[i] = f+1, i+l, i+l
+			case f+1 == fewest[i]:
+				shortest[i] = i + l
+			}
+		}
+	}
+	if fewest[0] < 2 {
+		return false
+	}
+	next := longest
+	if !longFirst {
+		next = shortest
+	}
+	for i := 0; i < n; i = next[i] {
+		out.add(span{w.start + i, w.start + next[i]})
+	}
+	return true
+}
+
+// sameWords reports whether a and b hold the same words.
+func (s *keyScan) sameWords(a, b *wordList) bool {
+	if a.n != b.n {
+		return false
+	}
+	for i := range a.n {
+		if string(s.word(a.words[i])) != string(s.word(b.words[i])) {
+			return false
+		}
+	}
+	return true
 }
 
 // splitWords holds every word of the lists, to split words without a separator, and the
@@ -248,102 +426,32 @@ var splitWords, minSplitWord, maxSplitWord = func() (map[string]bool, int, int) 
 	return m, shortest, longest
 }()
 
-// splitGlued replaces each word that is made of two or more words of the lists, without
-// a separator, with those words, in the split with the fewest words and, among those, the
-// longest or the shortest first words (splitWord). Digits at the end of a word are left
-// out; a word with other digits or letters outside a to z is not split.
-func splitGlued(words []string, longFirst bool) []string {
-	var out []string
-	for i, w := range words {
-		parts := splitWord(trimDigits(w), longFirst)
-		if parts == nil {
-			if out != nil {
-				out = append(out, w)
-			}
-			continue
-		}
-		if out == nil {
-			out = append(make([]string, 0, len(words)+len(parts)), words[:i]...)
-		}
-		out = append(out, parts...)
-	}
-	if out == nil {
-		return words
-	}
-	return out
-}
-
-// splitWord returns the words of the lists that make w, in the split with the fewest
-// words and, among those, the longest first words, or the shortest when longFirst is false;
-// or nil when w is itself a word of the lists, or one of keyExceptions with or without a
-// final "s" (dnskeys), or cannot be split.
-func splitWord(w string, longFirst bool) []string {
-	n := len(w)
-	if n < 2*minSplitWord || n > maxSecretKey || splitWords[w] || contains(keyExceptions, strings.TrimSuffix(w, "s")) {
-		return nil
-	}
-	for i := range n {
-		if !isLower(w[i]) {
-			return nil
-		}
-	}
-	// fewest[i] is the fewest words that make w[i:], or -1; longest[i] and shortest[i] end
-	// the longest and the shortest first word of the splits with that many words.
-	var fewest, longest, shortest [maxSecretKey + 1]int
-	for i := n - 1; i >= 0; i-- {
-		fewest[i] = -1
-		for l := min(maxSplitWord, n-i); l >= minSplitWord; l-- {
-			f := fewest[i+l]
-			if f < 0 || !splitWords[w[i:i+l]] {
-				continue
-			}
-			switch {
-			case fewest[i] < 0 || f+1 < fewest[i]:
-				fewest[i], longest[i], shortest[i] = f+1, i+l, i+l
-			case f+1 == fewest[i]:
-				shortest[i] = i + l
-			}
-		}
-	}
-	if fewest[0] < 2 {
-		return nil
-	}
-	next := &longest
-	if !longFirst {
-		next = &shortest
-	}
-	parts := make([]string, 0, fewest[0])
-	for i := 0; i < n; i = next[i] {
-		parts = append(parts, w[i:next[i]])
-	}
-	return parts
-}
-
 // secretByWords reports whether the words of a key name a secret: one of them is a secret
 // word, or a code word followed by "code", unless the key is one of visibleNames, a flag or
 // a fact about the secret (flagWords, aboutWords).
-func secretByWords(words []string) bool {
+func (s *keyScan) secretByWords(l *wordList) bool {
+	words := l.words[:l.n]
 	secret := false
 	for i, w := range words {
-		b := trimDigits(w)
-		if isSecretWord(b) || i > 0 && isSecretPair(trimDigits(words[i-1]), b) {
+		b := s.base(w)
+		if isSecretWord(b) || i > 0 && isSecretPair(s.base(words[i-1]), b) {
 			secret = true
 			break
 		}
 	}
-	if !secret || isVisibleName(words) {
+	if !secret || s.isVisibleName(words) {
 		return false
 	}
-	last, lastBase := words[len(words)-1], trimDigits(words[len(words)-1])
-	prev := ""
+	last, lastBase := s.word(words[len(words)-1]), s.base(words[len(words)-1])
+	var prev []byte
 	if len(words) >= 2 {
-		prev = trimDigits(words[len(words)-2])
-		if isSecretPair(prev, lastBase) || prev == "session" && (lastBase == "id" || lastBase == "ids") ||
-			lastBase == "set" && isKeyWord(prev) {
+		prev = s.base(words[len(words)-2])
+		if isSecretPair(prev, lastBase) || string(prev) == "session" && (string(lastBase) == "id" || string(lastBase) == "ids") ||
+			string(lastBase) == "set" && isKeyWord(prev) {
 			return true
 		}
 	}
-	if contains(flagWords, trimDigits(words[0])) && !contains(valueWords, lastBase) {
+	if hasWord(flagWords, s.base(words[0])) && !hasWord(valueWords, lastBase) {
 		return false
 	}
 	return !isAbout(prev, last) && !isAbout(prev, lastBase)
@@ -351,14 +459,14 @@ func secretByWords(words []string) bool {
 
 // isVisibleName reports whether words, each with or without the digits at its end, are the
 // words of one of visibleNames.
-func isVisibleName(words []string) bool {
+func (s *keyScan) isVisibleName(words []span) bool {
 	for _, name := range visibleWords {
 		if len(name) != len(words) {
 			continue
 		}
 		same := true
 		for i, w := range words {
-			if w != name[i] && trimDigits(w) != name[i] {
+			if string(s.word(w)) != name[i] && string(s.base(w)) != name[i] {
 				same = false
 				break
 			}
@@ -372,27 +480,34 @@ func isVisibleName(words []string) bool {
 
 // isAbout reports whether last, the last word of a key, after prev, makes the key a fact
 // about a secret.
-func isAbout(prev, last string) bool {
-	return contains(aboutWords, last) || contains(keyAboutWords, last) && isKeyWord(prev) ||
-		contains(aboutPairs, prev+" "+last)
+func isAbout(prev, last []byte) bool {
+	if hasWord(aboutWords, last) || hasWord(keyAboutWords, last) && isKeyWord(prev) {
+		return true
+	}
+	for _, pair := range aboutPairWords {
+		if string(prev) == pair[0] && string(last) == pair[1] {
+			return true
+		}
+	}
+	return false
 }
 
 // isSecretWord reports whether a word, in lower case and without its last digits, names
 // a secret.
-func isSecretWord(w string) bool {
-	if w == "" {
+func isSecretWord(w []byte) bool {
+	if len(w) == 0 {
 		return false
 	}
-	if contains(secretWords, w) || isKeyWord(w) {
+	if hasWord(secretWords, w) || isKeyWord(w) {
 		return true
 	}
-	for _, s := range secretEndings {
-		if strings.HasSuffix(w, s) {
+	for _, e := range secretEndings {
+		if hasSuffix(w, e) {
 			return true
 		}
 	}
-	for _, s := range secretParts {
-		if strings.Contains(w, s) {
+	for _, p := range secretParts {
+		if hasPart(w, p) {
 			return true
 		}
 	}
@@ -400,26 +515,48 @@ func isSecretWord(w string) bool {
 }
 
 // isKeyWord reports whether w ends in key or keys and is not one of keyExceptions.
-func isKeyWord(w string) bool {
-	if strings.HasSuffix(w, "keys") {
+func isKeyWord(w []byte) bool {
+	if hasSuffix(w, "keys") {
 		w = w[:len(w)-1]
 	}
-	return strings.HasSuffix(w, "key") && !contains(keyExceptions, w)
+	return hasSuffix(w, "key") && !hasWord(keyExceptions, w)
 }
 
 // isSecretPair reports whether the word w, after the word prev, names a secret: "code"
 // or "codes" after a code word.
-func isSecretPair(prev, w string) bool {
-	return (w == "code" || w == "codes") && contains(codeWords, prev)
+func isSecretPair(prev, w []byte) bool {
+	return (string(w) == "code" || string(w) == "codes") && hasWord(codeWords, prev)
 }
-
-func trimDigits(w string) string { return strings.TrimRight(w, "0123456789") }
 
 func isLower(c byte) bool { return 'a' <= c && c <= 'z' }
 
-func contains(list []string, s string) bool {
+// trimS returns w without one final "s".
+func trimS(w []byte) []byte {
+	if n := len(w); n > 0 && w[n-1] == 's' {
+		return w[:n-1]
+	}
+	return w
+}
+
+// hasWord reports whether w is one of list.
+func hasWord(list []string, w []byte) bool {
 	for _, x := range list {
-		if x == s {
+		if string(w) == x {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSuffix reports whether w ends in suffix.
+func hasSuffix(w []byte, suffix string) bool {
+	return len(w) >= len(suffix) && string(w[len(w)-len(suffix):]) == suffix
+}
+
+// hasPart reports whether part is in w.
+func hasPart(w []byte, part string) bool {
+	for i := 0; i+len(part) <= len(w); i++ {
+		if string(w[i:i+len(part)]) == part {
 			return true
 		}
 	}

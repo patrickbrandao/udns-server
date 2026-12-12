@@ -123,6 +123,21 @@ func TestSecretNamesInAnyCaseAndScript(t *testing.T) {
 	}
 }
 
+// splitWordOf returns the words of the lists that make w, as splitWord splits it, or nil.
+func splitWordOf(w string, longFirst bool) []string {
+	var s keyScan
+	n := copy(s.low[:], w)
+	var out wordList
+	if !s.splitWord(span{0, n}, longFirst, &out) {
+		return nil
+	}
+	parts := make([]string, out.n)
+	for i, p := range out.words[:out.n] {
+		parts[i] = string(s.word(p))
+	}
+	return parts
+}
+
 // TestGluedWordsWithTwoSplits checks the split of a glued word: the fewest words, and among
 // splits with as many words, the longest first words or the shortest. A key is read with
 // both: tokensid is tokens and id, a fact, or token and sid, a secret, and is redacted.
@@ -136,15 +151,15 @@ func TestGluedWordsWithTwoSplits(t *testing.T) {
 		{"passhash", []string{"pass", "hash"}, []string{"pass", "hash"}},
 		{"recoverycodesleft", []string{"recovery", "codes", "left"}, []string{"recovery", "codes", "left"}},
 	} {
-		if got := splitWord(c.word, true); !slices.Equal(got, c.long) {
+		if got := splitWordOf(c.word, true); !slices.Equal(got, c.long) {
 			t.Errorf("splitWord(%q, longest first) = %q, want %q", c.word, got, c.long)
 		}
-		if got := splitWord(c.word, false); !slices.Equal(got, c.short) {
+		if got := splitWordOf(c.word, false); !slices.Equal(got, c.short) {
 			t.Errorf("splitWord(%q, shortest first) = %q, want %q", c.word, got, c.short)
 		}
 	}
 	for _, w := range []string{"password", "dnskeys", "monkeys", "a", "pass1hash", "zzzz"} {
-		if got := splitWord(w, true); got != nil {
+		if got := splitWordOf(w, true); got != nil {
 			t.Errorf("splitWord(%q) = %q, want nil", w, got)
 		}
 	}

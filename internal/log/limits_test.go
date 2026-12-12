@@ -330,6 +330,12 @@ func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	if s := l.Stats(); s.General.Dropped == 0 || held > base+limit {
 		t.Errorf("entry queue: heap grew %d MiB, dropped %d", (held-base)>>20, s.General.Dropped)
 	}
+	// The records held take the memory they are charged, within the limit of the queue, plus
+	// the margin of the heap that the test and the runtime use meanwhile: a record charged
+	// less than it holds would let the queue hold more than its limit.
+	if grown := float64(held) - float64(base); grown > float64(chargedHeld)+1<<20 || chargedHeld > generalMemory {
+		t.Errorf("entry queue: heap grew %.0f bytes for %d bytes charged, limit %d", grown, chargedHeld, generalMemory)
+	}
 	close(hold)
 	// The dispatcher is done with a batch when every record was dropped by the entry
 	// queue or handed to the output: a state, not a time, so that a loaded machine only
