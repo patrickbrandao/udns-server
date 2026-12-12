@@ -43,6 +43,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Docker: loading the build context takes about a second instead of 10 to 20 seconds with `web/node_modules`:
   `.dockerignore` leaves out the folders of dependencies, caches and Git before its other patterns. The context has
   the same files as before.
+- Local verification: `make check` also refuses `-o`, `--eval`, any variable on the command line or in `MAKEFLAGS`
+  (outside `make dist`, `make image` and the development group), a forged `MAKECMDGOALS` and `TOOLS_DIR`; its steps
+  and the `pre-push` hook run with only a listed set of environment variables (no `GOFLAGS`, `NODE_OPTIONS`,
+  `npm_config_*` or `GIT_*`), and the hook takes the tools from `.tools/` of the working tree; `-O` of GNU make 4 is
+  accepted.
 
 ### Fixed
 

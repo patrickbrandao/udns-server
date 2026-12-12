@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031 and 039), and that the pre-push hook
+# defect class they must catch (tasks 002, 010, 022, 031, 039 and 046), and that the pre-push hook
 # checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, which also runs alone.
 #
@@ -10,14 +10,18 @@
 #   sh test/check/selftest.sh --list        the names of the cases, with what each proves
 #   sh test/check/selftest.sh <case>...     only these cases, in the order of --list
 #
-# Works on a scratch copy of the files Git would version, so the repository is never
-# touched. Each case starts from a clean copy, injects one defect and expects the check
-# to stop with "FAIL [<step>]". The case baseline proves that make check passes on the
-# unchanged copy; when cases are chosen, it runs only if it is named. Needs what make
-# check needs (Go, Node.js, Docker running, network) plus Google Chrome (or CHROME_PATH)
-# for the browser case. The vulnerability cases download an old golang.org/x/crypto into
-# the Go module cache. Slow: some cases run a whole make check or make check-full; all of
-# them take about 20 minutes.
+# Works on a scratch copy of the files Git would version, in a folder under TMPDIR (or /tmp),
+# so the repository is never touched. The copy uses the tools of .tools/ in the repository
+# (a link .tools, which Git of the copy ignores); TOOLS_DIR is refused, as make refuses it.
+# Each case starts from a clean copy, injects one defect and expects the check to stop with
+# "FAIL [<step>]"; when it does not, the case prints the steps and the tests that failed
+# (FAIL [...], --- FAIL, panic) and the last lines. The case baseline proves that make check
+# passes on the unchanged copy; when cases are chosen, it runs only if it is named. Needs
+# what make check needs (Go, Node.js, Docker running, network) plus Google Chrome (or
+# CHROME_PATH) for the browser case. The vulnerability cases download an old
+# golang.org/x/crypto into the Go module cache. Slow: some cases run a whole make check or
+# make check-full; all of them take about 50 minutes on an idle machine, and well over an
+# hour on a loaded one (83 minutes measured).
 #
 # SELFTEST_KEEP=1 keeps the scratch copy.
 set -eu
@@ -48,7 +52,11 @@ budget|the first-access budget test skipped fails [web-budget]
 npm-scripts|make web-deps never runs an install script of npm
 vuln|a reached known vulnerability fails [vuln]
 vuln-imported|a vulnerable imported package passes make check and fails [vuln-full]
-make-options|make -i, -n, -t, -q, -e (also in MAKEFLAGS or GNUMAKEFLAGS), MAKE and MAKEFILES never print the success line; -k stops at the first failure
+make-options|make -i, -n, -t, -q, -e (also in MAKEFLAGS or GNUMAKEFLAGS), MAKE and MAKEFILES never print the success line; -k stops at the first failure; with make 4, -O and -I are accepted
+make-variables|variables on the command line, in MAKEFLAGS or by --eval (CHECK_STEPS, ROOT, MAKE_PROGRAM, SHELL, GO...) and a forged MAKECMDGOALS never print the success line
+make-old-file|make -o check (also --old-file, --assume-old, in MAKEFLAGS or GNUMAKEFLAGS) never prints the success line
+tools-dir|TOOLS_DIR in the environment or on the command line is refused
+check-env|npm_config_script_shell, NODE_OPTIONS, GIT_DIR and GOFLAGS in the environment do not reach the steps
 release-main|make dist refuses a HEAD outside origin/main, builds it with RELEASE_REHEARSAL=1 and warns without the tag v<version>
 secret|a GitHub token fails [secrets]
 secret-history|a token committed and then deleted fails [secrets]
@@ -66,6 +74,7 @@ hook-rewrite|the hook blocks a forced push that rewrites main
 hook-delete-main|the hook blocks deleting main
 hook-delete-branch|the hook lets deleting another branch through
 hook-make-options|the hook clears MAKEFLAGS, MAKE and MAKEFILES of the shell
+hook-tools-dir|the hook blocks a commit with a lint finding pushed with TOOLS_DIR naming tools that always pass, and a commit that versions .tools
 hook-success-line|the hook blocks a commit whose make check ends without its success line
 containers|the cases of test/check/selftest-containers.sh'
 
@@ -108,11 +117,18 @@ selected_case() {
 # the cases, which set them only where a case needs them.
 unset MAKEFLAGS MFLAGS GNUMAKEFLAGS MAKEFILES MAKEOVERRIDES MAKELEVEL MAKE
 
+if [ -n "${TOOLS_DIR+set}" ]; then
+	echo "selftest: TOOLS_DIR is set: unset it; make refuses it, and the cases use the tools of .tools/ in the repository" >&2
+	exit 2
+fi
+
 root=$(git rev-parse --show-toplevel)
-tools_dir=${TOOLS_DIR:-$root/.tools}
+tools_dir=$root/.tools
+mkdir -p "$tools_dir"
 gitleaks=$tools_dir/gitleaks-$(sed -n 's/^GITLEAKS_VERSION *:= *//p' "$root/Makefile")/gitleaks
 
-work=$(mktemp -d)
+# mktemp -d without a template ignores TMPDIR on macOS.
+work=$(mktemp -d "${TMPDIR:-/tmp}/udns-selftest.XXXXXX")
 keep=${SELFTEST_KEEP:-}
 cleanup() {
 	if [ -n "$keep" ]; then
@@ -143,6 +159,9 @@ done <"$work/list"
 
 cd "$copy"
 git init -q -b main
+# The tools of the repository, as the pre-push hook links them into its copy.
+ln -s "$tools_dir" .tools
+printf '/.tools\n' >>.git/info/exclude
 git config user.name "selftest"
 git config user.email "selftest@example.invalid"
 git config commit.gpgsign false
@@ -156,7 +175,7 @@ log=$work/check.log
 
 # run_target <target> runs make <target> in the copy, with the repository tools.
 run_target() {
-	make --no-print-directory TOOLS_DIR="$tools_dir" "$1" >"$log" 2>&1
+	make --no-print-directory "$1" >"$log" 2>&1
 }
 
 reset_copy() {
@@ -174,6 +193,18 @@ bad() {
 	failures=$((failures + 1))
 }
 
+# show_log prints, from the output of the last run, the steps and the tests that failed (a
+# failing test is named in its --- FAIL line, which the last lines may not reach), then the
+# last lines.
+show_log() {
+	if grep -qE '^FAIL \[|^ *--- FAIL|^FAIL[[:space:]]|^panic:' "$log"; then
+		echo "    failed steps and tests:"
+		grep -E '^FAIL \[|^ *--- FAIL|^FAIL[[:space:]]|^panic:' "$log" | head -n 40 | cut -c1-200 | sed 's/^/    | /'
+	fi
+	echo "    last lines:"
+	tail -n 25 "$log" | cut -c1-200 | sed 's/^/    | /'
+}
+
 # expect_fail_in <target> <case> <step> [<text>]: make <target> must fail at the given
 # step and, when <text> is given, its output must contain <text> (a basic regex).
 expect_fail_in() {
@@ -184,11 +215,11 @@ expect_fail_in() {
 	if run_target "$target"; then
 		bad "$name: make $target passed, expected FAIL [$step]"
 	elif ! grep -q "^FAIL \[$step\]" "$log"; then
-		bad "$name: make $target failed, but not at [$step]; last lines:"
-		tail -n 25 "$log" | sed 's/^/    | /'
+		bad "$name: make $target failed, but not at [$step]"
+		show_log
 	elif [ -n "$text" ] && ! grep -q -- "$text" "$log"; then
-		bad "$name: make $target failed at [$step], but the output lacks \"$text\"; last lines:"
-		tail -n 25 "$log" | sed 's/^/    | /'
+		bad "$name: make $target failed at [$step], but the output lacks \"$text\""
+		show_log
 	else
 		ok "$name: make $target failed at [$step]:"
 		if [ -n "$text" ]; then
@@ -248,13 +279,13 @@ EOF
 case_baseline() {
 	echo "selftest: baseline, make check must pass on the unchanged copy"
 	if ! run_target check; then
-		echo "selftest: the baseline fails; fix make check first. Last lines:"
-		tail -n 30 "$log" | sed 's/^/    | /'
+		echo "selftest: the baseline fails; fix make check first."
+		show_log
 		exit 1
 	fi
 	if ! grep -qx 'check: all steps passed' "$log"; then
-		echo "selftest: the baseline passed without the line \"check: all steps passed\"; last lines:"
-		tail -n 30 "$log" | sed 's/^/    | /'
+		echo "selftest: the baseline passed without the line \"check: all steps passed\""
+		show_log
 		exit 1
 	fi
 	ok "baseline passes"
@@ -346,8 +377,8 @@ case_ignored() {
 	elif run_target ignored && grep -q 'no file that Git ignores' "$log"; then
 		ok "ignored file: with an exception by path, make ignored passes"
 	else
-		bad "ignored file: make ignored failed with the exception by path; last lines:"
-		tail -n 20 "$log" | sed 's/^/    | /'
+		bad "ignored file: make ignored failed with the exception by path"
+		show_log
 	fi
 	# git clean in reset_copy keeps ignored files: the fixture would fail the next cases.
 	rm -rf "$(dirname "$fixture")"
@@ -448,8 +479,8 @@ EOF
 		ok "lint exceptions: errorlint, gosec G101 in a test and gosec G304 in internal/config are reported:"
 		grep -E "\(errorlint\)|G101|G304" "$log" | sort -u | cut -c1-200 | sed 's/^/    | /'
 	else
-		bad "lint exceptions: not every finding was reported at [lint]; last lines:"
-		tail -n 25 "$log" | sed 's/^/    | /'
+		bad "lint exceptions: not every finding was reported at [lint]"
+		show_log
 	fi
 	reset_copy
 }
@@ -539,8 +570,8 @@ case_docker_down() {
 		ok "Docker not running: make check failed at [test-linux]:"
 		grep "^FAIL \[test-linux\]" "$log" | sed 's/^/    | /'
 	else
-		bad "Docker not running: make check did not fail with the expected message; last lines:"
-		tail -n 20 "$log" | sed 's/^/    | /'
+		bad "Docker not running: make check did not fail with the expected message"
+		show_log
 	fi
 	reset_copy
 }
@@ -692,8 +723,8 @@ fs.writeFileSync("web/package.json", JSON.stringify(pkg, null, 2) + "\n");
 	if ! grep -q '"postinstall"' web/package.json; then
 		bad "npm install scripts: could not add a postinstall script to web/package.json"
 	elif ! run_target web-deps; then
-		bad "npm install scripts: make web-deps failed; last lines:"
-		tail -n 20 "$log" | sed 's/^/    | /'
+		bad "npm install scripts: make web-deps failed"
+		show_log
 	elif [ -e web/postinstall-ran ]; then
 		bad "npm install scripts: make web-deps ran the postinstall script"
 	elif ! grep -q "npm ci --ignore-scripts" "$log"; then
@@ -825,18 +856,18 @@ case_make_options() {
 		fi
 		rc=0
 		# shellcheck disable=SC2086 # args holds several words.
-		env "$assign" make --no-print-directory TOOLS_DIR="$tools_dir" $args >"$log" 2>&1 || rc=$?
+		env "$assign" make --no-print-directory $args >"$log" 2>&1 || rc=$?
 		if [ "$rc" -eq 0 ]; then
 			bad "make options, $label: exit code 0"
 		elif grep -q 'all steps passed' "$log"; then
-			bad "make options, $label: printed a success line; last lines:"
-			tail -n 10 "$log" | sed 's/^/    | /'
+			bad "make options, $label: printed a success line"
+			show_log
 		elif [ "$want" = refused ] && ! grep -qE 'is refused|MAKE is set|MAKEFILES is set' "$log"; then
-			bad "make options, $label: failed, but was not refused; last lines:"
-			tail -n 10 "$log" | sed 's/^/    | /'
+			bad "make options, $label: failed, but was not refused"
+			show_log
 		elif [ "$want" = fail-fmt ] && ! grep -q '^FAIL \[fmt\]' "$log"; then
-			bad "make options, $label: failed, but not at [fmt]; last lines:"
-			tail -n 10 "$log" | sed 's/^/    | /'
+			bad "make options, $label: failed, but not at [fmt]"
+			show_log
 		elif [ "$want" = fail-fmt ] && grep -q '^==> tidy' "$log"; then
 			bad "make options, $label: went on after [fmt] failed"
 		else
@@ -874,15 +905,227 @@ EOF
 	# GNU make 4 reads GNUMAKEFLAGS (refused there); 3.81 ignores it (the check runs and
 	# fails at [fmt]). Either way: no success line and no exit code 0.
 	rc=0
-	GNUMAKEFLAGS=--ignore-errors make --no-print-directory TOOLS_DIR="$tools_dir" check >"$log" 2>&1 || rc=$?
+	GNUMAKEFLAGS=--ignore-errors make --no-print-directory check >"$log" 2>&1 || rc=$?
 	if [ "$rc" -eq 0 ] || grep -q 'all steps passed' "$log"; then
 		bad "make options, GNUMAKEFLAGS=--ignore-errors make check: passed or printed a success line"
 	elif grep -qE 'is refused|^FAIL \[fmt\]' "$log"; then
 		ok "make options, GNUMAKEFLAGS=--ignore-errors make check: exit code $rc, no success line"
 	else
-		bad "make options, GNUMAKEFLAGS=--ignore-errors make check: unexpected output; last lines:"
-		tail -n 10 "$log" | sed 's/^/    | /'
+		bad "make options, GNUMAKEFLAGS=--ignore-errors make check: unexpected output"
+		show_log
 	fi
+	# GNU make 4 writes -O and -I with their value in one word of MAKEFLAGS ("-Otarget",
+	# "-Iinc"); they are accepted and the check runs (make 3.81 has no -O).
+	if make_4; then
+		for args in "-O check" "--output-sync=target check" "-Oline check" "-I inc check" "-k -Orecurse check"; do
+			# shellcheck disable=SC2086 # args holds several words.
+			no_success "make options, make $args" '^FAIL \[fmt\]' make --no-print-directory $args
+		done
+	fi
+	reset_copy
+}
+
+# --- What changes the steps of make check (task 046, items 1 to 4) -------------------------
+# no_success <label> <text> <command...>: the command, run in the copy, must end with an exit
+# code other than 0, without a success line, and with <text> (an extended regex) in its output.
+no_success() {
+	label=$1
+	want=$2
+	shift 2
+	rc=0
+	"$@" >"$log" 2>&1 || rc=$?
+	if [ "$rc" -eq 0 ]; then
+		bad "$label: exit code 0"
+		show_log
+	elif grep -q 'all steps passed' "$log"; then
+		bad "$label: printed a success line"
+		show_log
+	elif ! grep -qE -- "$want" "$log"; then
+		bad "$label: exit code $rc, but the output lacks \"$want\""
+		show_log
+	else
+		ok "$label: exit code $rc, no success line ($(grep -m 1 -E -- "$want" "$log" | cut -c1-110))"
+	fi
+}
+
+# make_4: true when make is GNU make 4 or later.
+make_4() {
+	make --version 2>/dev/null | head -n 1 | grep -q 'GNU Make [4-9]'
+}
+
+plant_fmt() {
+	mkdir -p internal/zzselftest
+	printf 'package zzselftest\n\n// F is badly formatted.\nfunc   F( ) int { return 1 }\n' >internal/zzselftest/fmt.go
+}
+
+# fake_tools makes $work/faketools: golangci-lint, govulncheck and gitleaks, at the paths of
+# the Makefile, which do nothing and exit 0.
+fake_tools() {
+	faketools=$work/faketools
+	rm -rf "$faketools"
+	for tool in golangci-lint:GOLANGCI_LINT govulncheck:GOVULNCHECK gitleaks:GITLEAKS; do
+		name=${tool%%:*}
+		version=$(sed -n "s/^${tool#*:}_VERSION *:= *//p" Makefile)
+		mkdir -p "$faketools/$name-$version"
+		printf '#!/bin/sh\nexit 0\n' >"$faketools/$name-$version/$name"
+		chmod +x "$faketools/$name-$version/$name"
+	done
+}
+
+# plant_lint_and_secret: an unchecked error (errcheck) and a GitHub token.
+plant_lint_and_secret() {
+	mkdir -p internal/zzselftest deploy
+	cat >internal/zzselftest/lint.go <<'EOF'
+// Package zzselftest holds defects injected by test/check/selftest.sh.
+package zzselftest
+
+import "os"
+
+// Remove ignores the error of os.Remove.
+func Remove(name string) {
+	os.Remove(name)
+}
+EOF
+	printf 'GITHUB_TOKEN=%s\n' "$(github_token)" >deploy/selftest-secret.conf
+}
+
+# With a file not formatted by gofmt, the first step fails. A variable that replaced the list
+# of steps, the scripts, the make or the shell of the steps would turn that into a success.
+case_make_variables() {
+	plant_fmt
+	fake=$work/fake
+	rm -rf "$fake"
+	mkdir -p "$fake/scripts"
+	printf '#!/bin/sh\nexit 0\n' >"$fake/true-make"
+	chmod +x "$fake/true-make"
+	printf '#!/bin/sh\necho "check: all steps passed"\n' >"$fake/scripts/check-steps.sh"
+	refused='set on the command line, in MAKEFLAGS or by --eval, which is refused'
+	no_success "variables, make check CHECK_STEPS=" "CHECK_STEPS: $refused" \
+		make --no-print-directory check CHECK_STEPS=
+	no_success "variables, make check CHECK_STEPS=tidy" "CHECK_STEPS: $refused" \
+		make --no-print-directory check CHECK_STEPS=tidy
+	no_success "variables, MAKEFLAGS='CHECK_STEPS=' make check" "CHECK_STEPS: $refused" \
+		env MAKEFLAGS=CHECK_STEPS= make --no-print-directory check
+	no_success "variables, MAKEFLAGS='-- CHECK_STEPS=tidy' make check" "CHECK_STEPS: $refused" \
+		env "MAKEFLAGS=-- CHECK_STEPS=tidy" make --no-print-directory check
+	no_success "variables, make check-full CHECK_STEPS= CHECK_FULL_STEPS=" "CHECK_FULL_STEPS CHECK_STEPS: $refused" \
+		make --no-print-directory check-full CHECK_STEPS= CHECK_FULL_STEPS=
+	no_success "variables, make check MAKE_PROGRAM=<a script that exits 0>" "MAKE_PROGRAM: $refused" \
+		make --no-print-directory check MAKE_PROGRAM="$fake/true-make"
+	no_success "variables, make check ROOT=<a folder with a fake check-steps.sh>" "ROOT: $refused" \
+		make --no-print-directory check ROOT="$fake"
+	no_success "variables, make check SHELL=/usr/bin/true" "SHELL: $refused" \
+		make --no-print-directory check SHELL=/usr/bin/true
+	no_success "variables, make check GO=true" "GO: $refused" make --no-print-directory check GO=true
+	no_success "variables, make fmt GO=true" "GO: $refused" make --no-print-directory fmt GO=true
+	no_success "variables, make check VERSION=0.0.1" "VERSION: $refused" make --no-print-directory check VERSION=0.0.1
+	no_success "variables, make dist VERSION=0.0.1 GO=true" "GO: $refused" \
+		make --no-print-directory dist VERSION=0.0.1 GO=true
+	no_success "variables, make check MAKECMDGOALS=help -i" "MAKECMDGOALS is set \(command line\)" \
+		make --no-print-directory check MAKECMDGOALS=help -i
+	no_success "variables, MAKECMDGOALS=help make -i check" "MAKECMDGOALS is set \(environment\)" \
+		env MAKECMDGOALS=help make --no-print-directory -i check
+	# GNU make 4 reads .SHELLFLAGS from the environment; the Makefile sets it (3.81 has none).
+	no_success "variables, .SHELLFLAGS='-c exit 0;' make check" '^FAIL \[fmt\]' \
+		env '.SHELLFLAGS=-c exit 0;' make --no-print-directory check
+	if make_4; then
+		no_success "variables, MAKEFLAGS='--eval=override\\ CHECK_STEPS:=' make check" "make --eval is refused" \
+			env 'MAKEFLAGS=--eval=override\ CHECK_STEPS:=' make --no-print-directory check
+		no_success "variables, make --eval='override CHECK_STEPS:=' check" "make --eval is refused" \
+			make --no-print-directory '--eval=override CHECK_STEPS:=' check
+		no_success "variables, make -E 'CHECK_STEPS:=' check" "make --eval is refused" \
+			make --no-print-directory -E 'CHECK_STEPS:=' check
+	fi
+	rm -rf "$fake"
+	reset_copy
+}
+
+# make leaves -o out of MAKEFLAGS; scripts/check-make-args.sh reads the command line of make.
+case_make_old_file() {
+	plant_fmt
+	for args in "-o check check" "-o check-full check-full" "-ko check check" "-sko check check" "-o fmt check" \
+		"--old-file=check check" "--old-file check check" "--assume-old=check check" "--old=check check"; do
+		# shellcheck disable=SC2086 # args holds several words.
+		no_success "old file, make $args" 'make -o \(--old-file, --assume-old\) is refused' make --no-print-directory $args
+	done
+	# make 3.81 ignores -o in MAKEFLAGS (the check runs and stops at [fmt]); make 4 reads it.
+	for var in MAKEFLAGS GNUMAKEFLAGS; do
+		for value in "-o check" "o check" "-k -o check"; do
+			no_success "old file, $var='$value' make check" 'make -o \(--old-file|^FAIL \[fmt\]' \
+				env "$var=$value" make --no-print-directory check
+		done
+	done
+	# A script that says nothing (missing, broken or replaced) excludes nothing: refused.
+	printf '#!/bin/sh\nexit 0\n' >scripts/check-make-args.sh
+	no_success "old file, scripts/check-make-args.sh that prints nothing, make -o check check" \
+		'command line of make could not be read' make --no-print-directory -o check check
+	reset_copy
+}
+
+# --- TOOLS_DIR (task 046, item 2) ----------------------------------------------------------
+# Tools that always pass, with a lint finding and a token planted: refused before any step.
+case_tools_dir() {
+	fake_tools
+	plant_lint_and_secret
+	no_success "tools, TOOLS_DIR=<tools that always pass> make check" 'TOOLS_DIR is set \(environment\)' \
+		env TOOLS_DIR="$faketools" make --no-print-directory check
+	no_success "tools, make check TOOLS_DIR=<tools that always pass>" 'TOOLS_DIR: set on the command line' \
+		make --no-print-directory check TOOLS_DIR="$faketools"
+	no_success "tools, TOOLS_DIR=<tools that always pass> make lint" 'TOOLS_DIR is set \(environment\)' \
+		env TOOLS_DIR="$faketools" make --no-print-directory lint
+	rm -rf "$faketools"
+	reset_copy
+}
+
+# --- The environment of the steps (task 046, item 1) ---------------------------------------
+# Each variable would make a step pass without checking anything; scripts/check-env.sh keeps
+# it out of the make of the steps.
+case_check_env() {
+	# npm_config_script_shell=true runs every npm script with true; a NODE_OPTIONS preload that
+	# exits 0 ends npm itself with success. A file not formatted by Prettier must still fail.
+	exit0=$work/exit0.cjs
+	printf 'process.exit(0);\n' >"$exit0"
+	printf 'export const zzSelftest   =  1\n' >web/src/zzselftest.ts
+	for assign in "npm_config_script_shell=$(command -v true)" "NODE_OPTIONS=--require=$exit0"; do
+		no_success "environment, $assign make check" '^FAIL \[web-format\]' \
+			env "$assign" make --no-print-directory check
+	done
+	rm -f "$exit0"
+	reset_copy
+	# GIT_DIR and GIT_WORK_TREE naming a clean clone would make the steps check the clone.
+	plant_fmt
+	clean=$work/clean
+	rm -rf "$clean"
+	git clone -q "$copy" "$clean"
+	no_success "environment, GIT_DIR=<a clean clone> GIT_WORK_TREE=<it> make check" '^FAIL \[fmt\]' \
+		env GIT_DIR="$clean/.git" GIT_WORK_TREE="$clean" make --no-print-directory check
+	chmod -R u+w "$clean" 2>/dev/null || true
+	rm -rf "$clean"
+	reset_copy
+	# GOFLAGS=-skip=<test> runs every test but that one on this machine. A test that fails only
+	# outside Linux passes in the Linux run, so nothing else would fail. On a Linux machine the
+	# local run is Linux too, and the test passes there as well: nothing to prove.
+	if [ "$(go env GOOS)" = linux ]; then
+		echo "selftest: note: environment, GOFLAGS=-skip is not checked on a Linux machine"
+		return
+	fi
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/zz_test.go <<'EOF'
+package zzselftest
+
+import (
+	"runtime"
+	"testing"
+)
+
+func TestZzFailsOutsideLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Fatal("selftest: fails outside Linux")
+	}
+}
+EOF
+	no_success "environment, GOFLAGS=-skip=^TestZzFailsOutsideLinux\$ make check" '^FAIL \[test\]' \
+		env 'GOFLAGS=-skip=^TestZzFailsOutsideLinux$' make --no-print-directory check
 	reset_copy
 }
 
@@ -905,7 +1148,7 @@ release_dist() {
 	want=$1
 	shift
 	rc=0
-	env "$@" make --no-print-directory TOOLS_DIR="$tools_dir" dist VERSION=0.0.1 >"$log" 2>&1 || rc=$?
+	env "$@" make --no-print-directory dist VERSION=0.0.1 >"$log" 2>&1 || rc=$?
 	if [ "$want" = 0 ]; then
 		[ "$rc" -eq 0 ]
 	else
@@ -919,22 +1162,22 @@ case_release_main() {
 	rm -rf dist
 	git commit -q --allow-empty -m "selftest: commit outside origin/main"
 	if ! release_dist fail SELFTEST_NONE= || ! grep -q 'is not in origin/main' "$log" || [ -e dist ]; then
-		bad "release: make dist did not refuse a HEAD outside origin/main; last lines:"
-		tail -n 10 "$log" | sed 's/^/    | /'
+		bad "release: make dist did not refuse a HEAD outside origin/main"
+		show_log
 	else
 		ok "release: make dist refuses a HEAD outside origin/main"
 	fi
 	if ! release_dist fail RELEASE_REHEARSAL=yes || ! grep -q 'must be 1 or unset' "$log"; then
-		bad "release: RELEASE_REHEARSAL=yes was not refused; last lines:"
-		tail -n 10 "$log" | sed 's/^/    | /'
+		bad "release: RELEASE_REHEARSAL=yes was not refused"
+		show_log
 	else
 		ok "release: RELEASE_REHEARSAL=yes is refused"
 	fi
 	if ! release_dist 0 RELEASE_REHEARSAL=1 || ! grep -q 'REHEARSAL: HEAD' "$log" ||
 		! grep -q 'warning: HEAD has no tag v0.0.1' "$log" || ! grep -qE 'the binary (does not import|imports) ' "$log" ||
 		[ ! -s dist/SHA256SUMS ]; then
-		bad "release: make dist RELEASE_REHEARSAL=1 did not build with the rehearsal and tag warnings; last lines:"
-		tail -n 15 "$log" | sed 's/^/    | /'
+		bad "release: make dist RELEASE_REHEARSAL=1 did not build with the rehearsal and tag warnings"
+		show_log
 	else
 		ok "release: RELEASE_REHEARSAL=1 builds and says so, and the missing tag is warned:"
 		grep -E 'REHEARSAL|warning:|the binary' "$log" | cut -c1-160 | sed 's/^/    | /'
@@ -944,8 +1187,8 @@ case_release_main() {
 	git tag -d v0.0.1 >/dev/null 2>&1 || true
 	git tag v0.0.1 "$base"
 	if ! release_dist 0 SELFTEST_NONE= || ! grep -q 'is in origin/main' "$log" || grep -qE 'warning:|REHEARSAL' "$log"; then
-		bad "release: make dist on a tagged commit of origin/main did not build cleanly; last lines:"
-		tail -n 15 "$log" | sed 's/^/    | /'
+		bad "release: make dist on a tagged commit of origin/main did not build cleanly"
+		show_log
 	else
 		ok "release: make dist builds a tagged commit of origin/main without warnings"
 	fi
@@ -988,8 +1231,8 @@ expect_leak() {
 	elif grep -q "RuleID:[[:space:]]*$rule" "$log"; then
 		ok "$name: reported by the rule $rule"
 	else
-		bad "$name: gitleaks failed, but not with the rule $rule; last lines:"
-		tail -n 20 "$log" | sed 's/^/    | /'
+		bad "$name: gitleaks failed, but not with the rule $rule"
+		show_log
 	fi
 	reset_copy
 }
@@ -1038,8 +1281,8 @@ case_allow_comment() {
 	elif sed -n '/scanning the Git history/,$p' "$log" | grep -q "RuleID:[[:space:]]*github-pat"; then
 		ok "allow comment, token in the history: reported by the rule github-pat in the scan of the history"
 	else
-		bad "allow comment, token in the history: not reported by the scan of the history; last lines:"
-		tail -n 20 "$log" | sed 's/^/    | /'
+		bad "allow comment, token in the history: not reported by the scan of the history"
+		show_log
 	fi
 	reset_copy
 }
@@ -1056,8 +1299,8 @@ case_listing_failure() {
 		elif grep -q 'git ls-files failed' "$log"; then
 			ok "listing failure: scripts/$script fails when git ls-files fails"
 		else
-			bad "listing failure: scripts/$script failed, but not because of git ls-files; last lines:"
-			tail -n 10 "$log" | sed 's/^/    | /'
+			bad "listing failure: scripts/$script failed, but not because of git ls-files"
+			show_log
 		fi
 	done
 	rm -f "$work/bad-index"
@@ -1078,7 +1321,6 @@ case_browser() {
 hook_ready=""
 hook_setup() {
 	if [ -z "$hook_ready" ]; then
-		export TOOLS_DIR="$tools_dir"
 		git init -q --bare "$work/remote.git"
 		git remote add origin "$work/remote.git"
 		make --no-print-directory hooks >/dev/null
@@ -1108,8 +1350,8 @@ expect_blocked() {
 	elif [ "$(remote_main)" != "$before" ]; then
 		bad "hook, $name: the push failed, but the remote main changed"
 	elif ! grep -q "push blocked" "$log" || ! grep -q -- "$text" "$log"; then
-		bad "hook, $name: the push failed, but not as expected; last lines:"
-		tail -n 20 "$log" | sed 's/^/    | /'
+		bad "hook, $name: the push failed, but not as expected"
+		show_log
 	else
 		ok "hook, $name: push blocked, remote unchanged:"
 		grep -E "^FAIL \[|^pre-push:|is refused" "$log" | cut -c1-200 | sed 's/^/    | /'
@@ -1137,8 +1379,8 @@ case_hook_pass() {
 		grep -q "clean copy of the commit" "$log" && grep -qx 'check: all steps passed' "$log"; then
 		ok "hook lets a passing push through, after make check on a clean copy"
 	else
-		bad "hook blocked a push whose check passes; last lines:"
-		tail -n 20 "$log" | sed 's/^/    | /'
+		bad "hook blocked a push whose check passes"
+		show_log
 	fi
 	reset_copy
 }
@@ -1218,8 +1460,8 @@ case_hook_tag_in_main() {
 		grep -q "already in origin/main" "$log" && ! grep -q "running make check" "$log"; then
 		ok "hook, tag on a commit already in main: pushed without a new check"
 	else
-		bad "hook, tag on a commit already in main: unexpected result; last lines:"
-		tail -n 20 "$log" | sed 's/^/    | /'
+		bad "hook, tag on a commit already in main: unexpected result"
+		show_log
 	fi
 	reset_copy
 }
@@ -1247,8 +1489,8 @@ case_hook_delete_branch() {
 		! git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/heads/selftest-other >/dev/null; then
 		ok "hook, deleting another branch: allowed"
 	else
-		bad "hook, deleting another branch: unexpected result; last lines:"
-		tail -n 20 "$log" | sed 's/^/    | /'
+		bad "hook, deleting another branch: unexpected result"
+		show_log
 	fi
 	reset_copy
 }
@@ -1268,9 +1510,54 @@ case_hook_make_options() {
 	expect_blocked "make options in the shell" "FAIL \[fmt\]" origin HEAD:main
 	push_env=""
 	if grep -qE 'is refused|selftest-missing.mk' "$log"; then
-		bad "hook, make options in the shell: the hook kept a variable of make; last lines:"
-		tail -n 10 "$log" | sed 's/^/    | /'
+		bad "hook, make options in the shell: the hook kept a variable of make"
+		show_log
 	fi
+	reset_copy
+}
+
+# --- The hook and TOOLS_DIR in the shell (task 046, item 2) --------------------------------
+# Pushed with TOOLS_DIR naming tools that always pass: the hook runs make check with only the
+# variables of scripts/check-env.sh and the tools of .tools/, so the real golangci-lint
+# reports the finding. Kept, TOOLS_DIR would be refused by the Makefile, without FAIL [lint].
+case_hook_tools_dir() {
+	hook_setup
+	echo "selftest: hook, TOOLS_DIR in the shell is not used"
+	fake_tools
+	plant_lint_and_secret
+	git add -A
+	git commit -q -m "selftest: lint finding and token"
+	push_env="TOOLS_DIR=$faketools"
+	expect_blocked "TOOLS_DIR naming tools that always pass" "FAIL \[lint\]" origin HEAD:main
+	push_env=""
+	if grep -q 'TOOLS_DIR' "$log"; then
+		bad "hook, TOOLS_DIR in the shell: TOOLS_DIR reached make check"
+		show_log
+	fi
+	reset_copy
+	# A commit that versions .tools/ with the tools that always pass, and the lint finding.
+	# Made with a separate index: .tools of the copy is the link to the repository tools.
+	index=$work/tools-index
+	rm -f "$index"
+	GIT_INDEX_FILE=$index git read-tree HEAD
+	for tool in "$faketools"/*/*; do
+		blob=$(git hash-object -w "$tool")
+		GIT_INDEX_FILE=$index git update-index --add --cacheinfo "100755,$blob,.tools/${tool#"$faketools"/}"
+	done
+	# With its test, the lint finding is the only defect: tools that always pass would let
+	# the commit through.
+	plant_lint_and_secret
+	printf 'package zzselftest\n\nimport "testing"\n\nfunc TestRemove(t *testing.T) { Remove(t.TempDir() + "/x") }\n' \
+		>internal/zzselftest/lint_test.go
+	for f in lint.go lint_test.go; do
+		blob=$(git hash-object -w "internal/zzselftest/$f")
+		GIT_INDEX_FILE=$index git update-index --add --cacheinfo "100644,$blob,internal/zzselftest/$f"
+	done
+	tree=$(GIT_INDEX_FILE=$index git write-tree)
+	commit=$(git commit-tree "$tree" -p HEAD -m "selftest: tools in .tools and a lint finding")
+	rm -f "$index"
+	expect_blocked "commit that versions .tools" "versions .tools" origin "$commit:refs/heads/main"
+	rm -rf "$faketools"
 	reset_copy
 }
 

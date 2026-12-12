@@ -1,11 +1,11 @@
 #!/bin/sh
-# Proves that the step [containers] of `make check-full` (tasks 022 and 039) fails, naming
+# Proves that the step [containers] of `make check-full` (tasks 022, 039 and 046) fails, naming
 # the defect, when a limit or a protection of the containers is removed or changed.
 #
 # Usage: sh test/check/selftest-containers.sh   (also run by make check-selftest)
 #
-# Works on a scratch copy of the files Git would version, so the repository is never
-# touched. Each case starts from a clean copy, injects one defect and runs
+# Works on a scratch copy of the files Git would version, in a folder under TMPDIR (or
+# /tmp), so the repository is never touched. Each case starts from a clean copy, injects one defect and runs
 # `make containers`, which must stop with "FAIL [containers]" and name the defect. The
 # step passing on the unchanged repository is proven by `make check-full` itself. Needs
 # Go, Git and Docker running; each case takes from a few seconds (static checks) to about a
@@ -15,7 +15,8 @@
 set -eu
 
 root=$(git rev-parse --show-toplevel)
-work=$(mktemp -d)
+# mktemp -d without a template ignores TMPDIR on macOS.
+work=$(mktemp -d "${TMPDIR:-/tmp}/udns-selftest-containers.XXXXXX")
 keep=${SELFTEST_KEEP:-}
 cleanup() {
 	if [ -n "$keep" ]; then

@@ -12,13 +12,14 @@ a Git hook runs it on the pushed commits before each push.
   Docker the check fails; it is never skipped
 - Google Chrome, for `make check-full` (or `CHROME_PATH` pointing to Chrome or Chromium)
 - Git and network access: Go modules, npm packages, the Linux test image (first use only) and the vulnerability
-  databases are downloaded
+  databases are downloaded; the `image-test` step also downloads, when the build cache of Docker is cold, the base
+  images of the `Dockerfile`, and runs `go mod download` and `npm ci` inside the build
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `make tools` | Installs the pinned tools into `.tools/` and the `web/` dependencies, inside the repository |
+| `make tools` | Installs the pinned tools into `.tools/` and the `web/` dependencies, inside the repository (each Git worktree has its own `.tools/`) |
 | `make hooks` | Enables `.githooks/`: `pre-push` runs `make check` on the pushed commits and blocks the push if it fails |
 | `make check` | Runs every check below; required before sending a change to `main` |
 | `make check-full` | `make check` plus the long tests; run at the end of each phase and before each release |
@@ -30,8 +31,11 @@ a Git hook runs it on the pushed commits before each push.
 | `make fmt-fix` | Formats the Go files with gofmt |
 | `make clean` | Removes `bin/` and `.cache/check/` |
 
-`make check` installs missing tools by itself, so `make tools` is optional. `make check-selftest` works on a scratch
-copy and never changes the repository; all its cases take about 20 minutes. To run some of them:
+`make check` installs missing tools by itself, so `make tools` is optional. The tools are always those of `.tools/`
+in the working tree: `TOOLS_DIR` is refused (see below). `make check-selftest` works on a scratch copy, in a folder
+under `TMPDIR`, and never changes the repository; all its cases take about 50 minutes on an idle machine, and well
+over an hour on a loaded one (83 minutes measured). A case that fails prints the steps and the tests that failed
+(`FAIL [step]`, `--- FAIL`, `panic`) and the last lines of the output. To run some of them:
 `sh test/check/selftest.sh --list` lists the cases, with what each proves, and `sh test/check/selftest.sh fmt
 hook-pass` runs only those, in the order of the list (the case `baseline`, a whole `make check` on the unchanged copy,
 runs only when named). The cases for the `containers` step also run alone, in about a minute:
@@ -41,14 +45,8 @@ runs only when named). The cases for the `containers` step also run alone, in ab
 
 The steps run in this order and stop at the first failure, with a line `FAIL [step] reason`. The line
 `check: all steps passed` is printed only when every step passed: `scripts/check-steps.sh` runs the steps as goals of
-a new `make`, which starts without the options of the first one.
-
-Options of `make` that would make a step pass without running it, or hide its failure, are refused before any step
-runs, for every target except `help`: `-i` (`--ignore-errors`), `-n` (`--dry-run`), `-t` (`--touch`), `-q`
-(`--question`) and `-e` (`--environment-overrides`), also when they come from `MAKEFLAGS` or `GNUMAKEFLAGS` in the
-environment, as well as `MAKE` set in the environment and a non-empty `MAKEFILES`. So `make -n check` prints the
-refusal, not a simulation. `-k`, `-s`, `-j` and `-w` are accepted and change nothing: the steps still stop at the
-first failure. `GO`, `NPM` and `NODE` are fixed in the `Makefile`: the programs come from `PATH`.
+a new `make`, which starts without the options of the first one and with only some variables of the environment
+([below](#what-may-change-the-steps)).
 
 | Step | Checks |
 |---|---|
@@ -85,6 +83,50 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 
 and prints `check-full: all steps passed`. Comparison with other DNS servers, long fuzzing, load and network faults
 join `make check-full` in later phases.
+
+### What may change the steps
+
+Nothing from outside may change what the steps run, nor make one pass without running it. For every target except
+`help`, `make` refuses, before any step runs and naming what it refused:
+
+- the options `-i` (`--ignore-errors`), `-n` (`--dry-run`), `-t` (`--touch`), `-q` (`--question`), `-e`
+  (`--environment-overrides`), `--eval` (`-E`) and `-o` (`--old-file`, `--assume-old`, which marks a target as done:
+  `make -o check check` would run nothing), also when they come from `MAKEFLAGS` or `GNUMAKEFLAGS` in the
+  environment. So `make -n check` prints the refusal, not a simulation;
+- any variable set on the command line, in `MAKEFLAGS` or by `--eval`: `make check CHECK_STEPS=`,
+  `make check SHELL=/usr/bin/true`, `make check ROOT=...`, `make check GO=...`. Only `dist`, `image`, `dev-up` and
+  `dev-down` take `VERSION`, `RELEASE_REHEARSAL`, `IMAGE`, `IMAGE_PLATFORMS` and `DATA`, and only when every goal is
+  one of them;
+- `MAKECMDGOALS`, `MAKE` and `TOOLS_DIR` set in the environment, and a non-empty `MAKEFILES`.
+
+Every other variable of the `Makefile` (`GO`, `NPM`, `NODE`, `ROOT`, the tool versions, `GO_LINUX_IMAGE`, the lists of
+steps, `SHELL`, `.SHELLFLAGS`) is set there with `:=`, which the environment does not replace. `-k`, `-s`, `-j`, `-w`,
+`-B`, `-r`, `-R`, `-d`, `-I` and, with GNU make 4, `-O` (`--output-sync`) are accepted and change nothing: the steps
+still stop at the first failure.
+
+The steps of `make check` and `make check-full` run in a new `make` through `scripts/check-env.sh`, with only these
+environment variables, each because it says where things are or how to reach the network and cannot make a step
+pass without running it:
+
+| Variables | Why they are kept |
+|---|---|
+| `PATH`, `HOME`, `TMPDIR`, `USER`, `LOGNAME`, `TERM` | the programs, the home folder (Docker context, caches), temporary files, the user, the output |
+| `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY` | which Docker engine runs the Linux tests and the image build, and how to reach it |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` (also in lower case), `GOPROXY` | how to reach the network: TLS is still verified with the system roots, and `go.sum` and the checksum database still verify every module |
+| `CHROME_PATH` | the browser of `web-browser` (`make check-full`) |
+
+`GOENV=off` is added, so the `go env -w` file is not read either. Every other variable is dropped: `GOFLAGS` (with
+`-skip=` or `-exec=`, the tests of this machine would not run and `go test` would still say `ok`), `GOROOT`, `GOTOOLCHAIN`, `GOPATH`, `GOCACHE`,
+`CGO_ENABLED`, `NODE_OPTIONS`, `npm_config_*` (`script-shell` would run every npm script with another program),
+`GIT_DIR` and the rest of `GIT_*` (which would point the steps at another repository), `DOCKER_CONFIG`, `BUILDX_*`,
+`COMPOSE_*`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS`, `UDNS_*`, `MAKEFLAGS` and the rest of `make`. The Go caches are the
+default ones in `HOME`.
+
+What the check does not cover: a fake program in `PATH`, configuration files in `HOME` (`~/.docker`, `~/.npmrc`, the
+Git configuration), `make -f other.mk check`, `git push --no-verify` and a commit that removes a step from the list
+(only `make check-selftest` notices it). On a system without `/proc` (macOS), `-o` set in `MAKEFLAGS` in the
+environment is seen only with GNU make 3.81, the make of macOS, which also ignores it there; GNU make 4 installed on
+macOS would read it unnoticed.
 
 ### Go files built by no checked platform
 
@@ -199,9 +241,11 @@ the minimum. A package without statements, such as one with only constants, is s
 `make hooks` sets `core.hooksPath` to `.githooks`. Before each push, the hook:
 
 1. checks out each pushed commit in a clean temporary copy (a shared clone, which reuses the objects of the
-   repository, the tools in `.tools/`, the Go caches and the npm cache);
-2. runs `make check` there, on the commit alone, without the variables of `make` that the shell of the push may hold
-   (`MAKEFLAGS`, `MFLAGS`, `GNUMAKEFLAGS`, `MAKEFILES`, `MAKEOVERRIDES`, `MAKELEVEL`, `MAKE`);
+   repository, the Go caches and the npm cache) and links `.tools` in the copy to `.tools/` of the working tree, so the
+   tools never come from the environment nor from the commit (a commit that versions `.tools` is blocked);
+2. runs `make check` there, on the commit alone, through `scripts/check-env.sh` of the working tree: only the
+   environment variables listed [above](#what-may-change-the-steps) reach it, so `MAKEFLAGS`, `MAKEFILES`, `MAKE`,
+   `TOOLS_DIR`, `GOFLAGS`, `NODE_OPTIONS` and any other variable of the shell of the push change nothing;
 3. blocks the push unless `make check` ends with success and prints `check: all steps passed`.
 
 So uncommitted changes and untracked files never make a push pass: a commit that only compiles with a file you forgot

@@ -14,7 +14,8 @@
 #
 # `make check` runs, in order, and stops at the first failing step with a line
 # "FAIL [step] ...". It prints "check: all steps passed" only when every step passed
-# (scripts/check-steps.sh runs the steps in a new make, without the options of this one):
+# (scripts/check-steps.sh runs the steps in a new make, without the options of this one and
+# with only the environment variables of scripts/check-env.sh):
 #
 #   fmt          gofmt on every Go file Git would version
 #   tidy         go mod tidy -diff: go.mod and go.sum must be tidy
@@ -67,17 +68,114 @@
 # `npm ci --ignore-scripts` when node_modules is missing or older than package-lock.json:
 # no install script of a dependency runs.
 #
-# govulncheck and npm audit query their vulnerability databases over the network. The
-# Linux tests do not use the network, except to download GO_LINUX_IMAGE the first time.
+# The network: govulncheck and npm audit query their vulnerability databases; make tools,
+# web-deps and the first run download Go modules and npm packages; test downloads
+# GO_LINUX_IMAGE the first time (the Linux tests themselves run without network); and
+# image-test, with a cold build cache, downloads the base images of the Dockerfile and runs
+# go mod download and npm ci inside the build.
 #
-# Options that would make a step pass without running it, or hide its failure, are refused
-# for every target but help: -i (--ignore-errors), -n (--dry-run), -t (--touch), -q
-# (--question) and -e (--environment-overrides), also through MAKEFLAGS or GNUMAKEFLAGS, a
-# MAKE set in the environment and a non-empty MAKEFILES. -k, -s, -j and -w are accepted
-# and change nothing: the steps of check run in a new make without them.
+# For every target but help, nothing from outside may change what the steps run (tasks 031
+# and 046); each of these is refused, with a message that names it:
+#   - the options -i (--ignore-errors), -n (--dry-run, --just-print, --recon), -t (--touch),
+#     -q (--question), -e (--environment-overrides), --eval (-E) and -o (--old-file,
+#     --assume-old), also through MAKEFLAGS or GNUMAKEFLAGS;
+#   - any variable set on the command line, in MAKEFLAGS or by --eval (make check
+#     CHECK_STEPS=, SHELL=/usr/bin/true, ROOT=..., MAKE_PROGRAM=..., GO=...), except
+#     VERSION, RELEASE_REHEARSAL, IMAGE, IMAGE_PLATFORMS and DATA when every goal is one of
+#     dist, image, dev-up and dev-down;
+#   - MAKECMDGOALS, MAKE and TOOLS_DIR set in the environment, and a non-empty MAKEFILES.
+# Every other variable of the Makefile is set here with :=, which the environment does not
+# replace. The steps of check and check-full run in a new make, with only the environment
+# variables listed in scripts/check-env.sh (PATH, HOME, the Docker engine, the proxies,
+# CHROME_PATH...): GOFLAGS, NODE_OPTIONS, npm_config_*, GIT_* and the rest never reach them.
+# Harmless options (-k, -s, -j, -w, -B, -r, -R, -O, -d...) are accepted and change nothing:
+# the steps run in that new make without them.
 
 SHELL := /bin/sh
+.SHELLFLAGS := -c
+VPATH :=
 .DEFAULT_GOAL := help
+
+# --- What may change the steps (tasks 031 and 046) --------------------------------------
+# Read before any variable of this file is set, while the origin of each variable is still
+# the one it came with.
+empty :=
+space := $(empty) $(empty)
+
+# The goals come from the command line of make only: MAKECMDGOALS=help, set in the
+# environment or on the command line, would make make check look like make help.
+ifeq ($(filter default undefined,$(origin MAKECMDGOALS)),)
+$(error MAKECMDGOALS is set ($(origin MAKECMDGOALS)): unset it; make takes the goals from its command line)
+endif
+MAKE_GUARDED_GOALS := $(filter-out help,$(or $(MAKECMDGOALS),help))
+
+# Variables set on the command line, in MAKEFLAGS (VAR=value) or by --eval (override).
+make_foreign_origins := command_line override environment_override
+MAKE_FOREIGN_VARIABLES := $(sort $(foreach v,$(.VARIABLES), \
+	$(if $(filter $(make_foreign_origins),$(subst $(space),_,$(origin $(v)))),$(v))))
+MAKE_RELEASE_GOALS := help dist image dev-up dev-down
+MAKE_RELEASE_VARIABLES := VERSION RELEASE_REHEARSAL IMAGE IMAGE_PLATFORMS DATA
+MAKE_ALLOWED_VARIABLES := $(if $(filter-out $(MAKE_RELEASE_GOALS),$(MAKECMDGOALS)),,$(MAKE_RELEASE_VARIABLES))
+MAKE_REFUSED_VARIABLES := $(filter-out $(MAKE_ALLOWED_VARIABLES),$(MAKE_FOREIGN_VARIABLES))
+
+# GNU make (3.81 and 4.x) puts its single-letter options in MAKEFLAGS as a word of letters
+# ("ik"), and turns long options into letters (--ignore-errors is i). As getopt reads them,
+# after a letter that takes a value (C f I o W E j l O) the rest of the word is the value
+# ("-Otarget", "-Iinc"), or the next word when nothing follows a letter whose value is
+# required (make 3.81 writes "I inc"). Long options left as they are, and variables (X=1,
+# after "--"), are the other words. With -e, MAKEFLAGS from the environment is kept as
+# written, so -e is also told by the origin of PATH, and the long names (or a prefix of
+# them, which make accepts) are refused as written.
+make_letters := a b c d e f g h i j k l m n o p q r s t u v w x y z \
+	A B C D E F G H I J K L M N O P Q R S T U V W X Y Z
+make_rm_letters = $(if $(2),$(call make_rm_letters,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,99,$(2))),$(1))
+make_required_letters := C f I o W E
+# make_parts <word>: the word without its dash, cut before each letter that takes a value,
+# after a leading @ ("-kIinc" gives "@k Iinc"; "-Otarget" gives "@ Otarget").
+make_parts = $(subst :, ,@$(subst O,:O,$(subst l,:l,$(subst j,:j,$(subst E,:E,$(subst W,:W,$(subst o,:o,$(subst I,:I,$(subst f,:f,$(subst C,:C,$(patsubst -%,%,$(1))))))))))))
+make_is_option = $(if $(findstring =,$(1)),,$(if $(filter --%,$(1)),,1))
+# make_word_letters <word>: the option letters of one word (none for a value or a variable).
+make_word_letters = $(if $(call make_is_option,$(1)),$(foreach p,$(patsubst @%,%,$(firstword $(call make_parts,$(1)))), \
+	$(if $(call make_rm_letters,$(p),$(make_letters)),,$(p))))
+# make_takes_next <word>: 1 when the next word is the value of the last letter of this one.
+make_takes_next = $(if $(call make_is_option,$(1)),$(if $(filter 2,$(words $(call make_parts,$(1)))), \
+	$(if $(filter $(make_required_letters),$(word 2,$(call make_parts,$(1)))),1)))
+# make_option_letters <words>,<skip the first word>: every option letter, up to "--".
+make_option_letters = $(if $(filter-out --,$(firstword $(1))),$(if $(2),,$(call make_word_letters,$(firstword $(1)))) \
+	$(call make_option_letters,$(wordlist 2,$(words $(1)),$(1)),$(if $(2),,$(call make_takes_next,$(firstword $(1))))))
+make_long_refused := --ignore-errors --dry-run --just-print --recon --touch --question \
+	--environment-overrides --eval
+MAKE_OPTION_LETTERS := $(strip $(call make_option_letters,$(MAKEFLAGS),))
+MAKE_REFUSED := $(strip $(foreach o,i n t q e,$(if $(findstring $(o),$(MAKE_OPTION_LETTERS)),-$(o))) \
+	$(if $(findstring override,$(origin PATH)),-e) \
+	$(foreach w,$(filter-out --,$(filter --%,$(MAKEFLAGS))), \
+		$(if $(filter $(firstword $(subst =, ,$(w)))%,$(make_long_refused)),$(firstword $(subst =, ,$(w))))))
+
+ifneq ($(MAKE_GUARDED_GOALS),)
+ifneq ($(MAKE_REFUSED),)
+$(error make $(MAKE_REFUSED) is refused: -i ignores failing steps; -n, -t and -q run nothing; -e and --eval let the environment or the command line replace pinned values. Run the target without it (look for it in MAKEFLAGS and GNUMAKEFLAGS too))
+endif
+ifneq ($(MAKE_REFUSED_VARIABLES),)
+$(error $(MAKE_REFUSED_VARIABLES): set on the command line, in MAKEFLAGS or by --eval, which is refused: these variables would change what the steps run. Run the target without them (only dist, image, dev-up and dev-down take VERSION, RELEASE_REHEARSAL, IMAGE, IMAGE_PLATFORMS and DATA))
+endif
+ifneq ($(origin MAKE),default)
+$(error MAKE is set ($(origin MAKE)) to $(MAKE): unset it; the steps run the make that reads this Makefile)
+endif
+ifneq ($(strip $(MAKEFILES)),)
+$(error MAKEFILES is set to $(MAKEFILES): unset it; no other makefile may change the steps)
+endif
+ifneq ($(origin TOOLS_DIR),undefined)
+$(error TOOLS_DIR is set ($(origin TOOLS_DIR)): unset it; the tools are always those of .tools/ in the repository, installed by make tools)
+endif
+# -o never reaches MAKEFLAGS: scripts/check-make-args.sh reads the command line of this make.
+MAKE_OLD_FILE := $(shell sh '$(CURDIR)/scripts/check-make-args.sh' "$$PPID")
+ifeq ($(MAKE_OLD_FILE),-o)
+$(error make -o (--old-file, --assume-old) is refused: it marks a target as done, so the target runs nothing. Run the target without it (look for it in MAKEFLAGS and GNUMAKEFLAGS too))
+endif
+ifneq ($(MAKE_OLD_FILE),none)
+$(error the command line of make could not be read (scripts/check-make-args.sh said "$(MAKE_OLD_FILE)"), so -o (--old-file), which runs nothing, could not be excluded)
+endif
+endif
 
 # Fixed: an environment variable must not replace the programs that the steps run.
 GO   := go
@@ -85,7 +183,7 @@ NPM  := npm
 NODE := node
 
 ROOT      := $(CURDIR)
-TOOLS_DIR ?= $(ROOT)/.tools
+TOOLS_DIR := $(ROOT)/.tools
 CACHE_DIR := $(ROOT)/.cache/check
 BIN_DIR   := $(ROOT)/bin
 WEB_DIR   := $(ROOT)/web
@@ -109,35 +207,6 @@ GO_LINUX_IMAGE := golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9
 
 # The web steps run only when the interface project exists.
 HAS_WEB := $(wildcard $(WEB_DIR)/package.json)
-
-# --- Options that skip steps or ignore their failures (task 031) -----------------------
-# GNU make (3.81 and 4.x) puts its single-letter options in MAKEFLAGS as a word of letters
-# ("ik"), and turns long options into letters (--ignore-errors is i). A word of letters,
-# with or without a leading dash, holds options; long options left as they are, variables
-# (X=1) and options with a value (-j4) are the other words. With -e, MAKEFLAGS from the
-# environment is kept as written, so -e is also told by the origin of PATH, and the long
-# names (or a prefix of them, which make accepts) are refused as written.
-make_letters := a b c d e f g h i j k l m n o p q r s t u v w x y z \
-	A B C D E F G H I J K L M N O P Q R S T U V W X Y Z
-make_rm_letters = $(if $(2),$(call make_rm_letters,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,99,$(2))),$(1))
-make_long_refused := --ignore-errors --dry-run --just-print --recon --touch --question \
-	--environment-overrides
-MAKE_OPTION_LETTERS := $(foreach w,$(patsubst -%,%,$(filter-out --%,$(MAKEFLAGS))), \
-	$(if $(call make_rm_letters,$(w),$(make_letters)),,$(w)))
-MAKE_REFUSED := $(strip $(foreach o,i n t q e,$(if $(findstring $(o),$(MAKE_OPTION_LETTERS)),-$(o))) \
-	$(if $(findstring override,$(origin PATH)),-e) \
-	$(foreach w,$(filter-out --,$(filter --%,$(MAKEFLAGS))),$(if $(filter $(w)%,$(make_long_refused)),$(w))))
-ifneq ($(filter-out help,$(or $(MAKECMDGOALS),help)),)
-ifneq ($(MAKE_REFUSED),)
-$(error make $(MAKE_REFUSED) is refused: -i ignores failing steps; -n, -t and -q run nothing; -e lets the environment replace pinned values. Run the target without it (look for it in MAKEFLAGS and GNUMAKEFLAGS too))
-endif
-ifneq ($(origin MAKE),default)
-$(error MAKE is set ($(origin MAKE)) to $(MAKE): unset it; the steps run the make that reads this Makefile)
-endif
-ifneq ($(strip $(MAKEFILES)),)
-$(error MAKEFILES is set to $(MAKEFILES): unset it; no other makefile may change the steps)
-endif
-endif
 
 # The make that runs this Makefile, for scripts/check-steps.sh. Not written as $$(MAKE) in
 # the recipe, a line that make would run even under -n.
@@ -203,10 +272,10 @@ hooks:
 # The lines "check: all steps passed" and "check-full: all steps passed" come from
 # scripts/check-steps.sh, only after every step of the list passed.
 check:
-	@sh $(ROOT)/scripts/check-steps.sh '$(MAKE_PROGRAM)' check '$(CHECK_STEPS)'
+	@sh '$(ROOT)/scripts/check-steps.sh' '$(ROOT)' '$(MAKE_PROGRAM)' check '$(CHECK_STEPS)'
 
 check-full:
-	@sh $(ROOT)/scripts/check-steps.sh '$(MAKE_PROGRAM)' check '$(CHECK_STEPS)' check-full '$(CHECK_FULL_STEPS)'
+	@sh '$(ROOT)/scripts/check-steps.sh' '$(ROOT)' '$(MAKE_PROGRAM)' check '$(CHECK_STEPS)' check-full '$(CHECK_FULL_STEPS)'
 
 # Proves, on a scratch copy of the repository, that each defect class makes
 # `make check` or `make check-full` fail and that the pre-push hook blocks the push.
