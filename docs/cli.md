@@ -143,10 +143,14 @@ The server ignores `SIGPIPE`. When the reader of its standard output or standard
 `udns_log_destination_failed_total` and reported as the server ends, and the server keeps running; `SIGTERM` still
 ends it with exit code 0. Keep a second log destination, such as `file`, when the standard output may go away.
 
-On `SIGHUP`, the server logs `configuration reloaded`, with the new log level in the field `log_level`, and only then
-applies the new level: the record has the level `info`, or the level in use before the reload when that is `warn` or
-`error`, so that every reload applied leaves one record, whatever the new level. The other keys need a restart; the
-server logs which ones changed, under the new level, in a `warn` record,
+On `SIGHUP`, the server applies the new log level and logs `configuration reloaded`, an `info` record with the new
+log level in the field `log_level`. The record is written when the level before the reload or the new one lets `info`
+through: before the new level applies when the old one does, such as from `info` to `error`, and after it when only
+the new one does, such as from `error` to `debug`. When both levels are `warn` or `error`, a reload applied leaves no
+record, as any other `info` event: the level is your filter. The server logs `configuration not reloaded; keeping the
+current one`, an `error` record, when it cannot apply the configuration, so with the level at `warn` or `error` the
+absence of that record after a `SIGHUP` confirms the reload. The other keys need a restart; the server logs which
+ones changed, under the new level, in a `warn` record,
 `configuration changes need a restart to take effect`, by name only, as a comma-separated list in the field `settings`.
 A key changes when its value changes, or when it comes from somewhere else, such as a variable instead of the file; a
 key that only moved in the file, such as after a comment added on top, has not changed. A secret whose value changed,

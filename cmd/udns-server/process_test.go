@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/config"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 )
 
@@ -42,6 +43,15 @@ const childSubscribedEnv = "GO_TEST_UDNS_SERVER_SUBSCRIBED"
 // for a time that a loaded machine may exceed.
 const childStderrWaitEnv = "GO_TEST_UDNS_SERVER_STDERR_WAIT"
 
+// childLoadsEnv, set to 1, makes a child write childLoaded to its standard error each
+// time it has read the configuration, so that a test knows that a SIGHUP was taken and
+// read even when the reload leaves no record, such as with the log level at error (task
+// 053).
+const childLoadsEnv = "GO_TEST_UDNS_SERVER_LOADS"
+
+// childLoaded is the line of childLoadsEnv.
+const childLoaded = "test child: configuration read\n"
+
 // shutdownDeadline is the limit of specs/016 for the shutdown.
 const shutdownDeadline = 10 * time.Second
 
@@ -50,19 +60,19 @@ func TestMain(m *testing.M) {
 		if p, ok := os.LookupEnv(childProfileEnv); ok {
 			profile = p
 		}
-		marker, wait := os.Getenv(childSubscribedEnv), os.Getenv(childStderrWaitEnv)
-		if marker == "" && wait == "" {
+		marker, wait, loads := os.Getenv(childSubscribedEnv), os.Getenv(childStderrWaitEnv), os.Getenv(childLoadsEnv)
+		if marker == "" && wait == "" && loads == "" {
 			main()
 			return
 		}
-		os.Exit(runSystem(childSystem(marker, wait), os.Args[1:]))
+		os.Exit(runSystem(childSystem(marker, wait, loads == "1"), os.Args[1:]))
 	}
 	os.Exit(m.Run())
 }
 
 // childSystem returns the system of a child with the changes that its environment
-// asks for: see childSubscribedEnv and childStderrWaitEnv.
-func childSystem(marker, wait string) *system {
+// asks for: see childSubscribedEnv, childStderrWaitEnv and childLoadsEnv.
+func childSystem(marker, wait string, loads bool) *system {
 	sys := newSystem(os.Stdout, os.Stderr)
 	if wait != "" {
 		d, err := time.ParseDuration(wait)
@@ -81,6 +91,18 @@ func childSystem(marker, wait string) *system {
 					os.Exit(99)
 				}
 			}
+		}
+	}
+	if loads {
+		load := sys.load
+		sys.load = func(opts config.Options) (*config.Config, error) {
+			cfg, err := load(opts)
+			sys.stderrMu.Lock()
+			defer sys.stderrMu.Unlock()
+			if _, werr := io.WriteString(sys.stderr, childLoaded); werr != nil {
+				os.Exit(99)
+			}
+			return cfg, err
 		}
 	}
 	return sys
@@ -394,10 +416,30 @@ func TestProcessShutdownStuckFile(t *testing.T) {
 	code, elapsed := c.stop(t, syscall.SIGTERM)
 	t.Logf("stuck file: process ended in %v", elapsed)
 	if code != exitOK || elapsed > shutdownDeadline || elapsed < ulog.FlushTimeout {
-		// Everything that tells why, so that a failure can be diagnosed (task 051).
-		t.Errorf("process ended in %v with exit code %d (%v); want 0, between %v and %v; file destination before "+
-			"SIGTERM: written %d, dropped %d, failed %d (read: %v); stderr %q; stdout:\n%s", elapsed, code, c.waitErr,
-			ulog.FlushTimeout, shutdownDeadline, written, dropped, failed, ok, c.stderrText(), c.stdout.String())
+		// Everything that tells why, so that a failure can be diagnosed (tasks 051 and
+		// 053): a reader of the FIFO that came before SIGTERM shows in the counters read
+		// then; one that came after it, in a quick end without the flush limit and without
+		// records lost by the file destination; a child ended by a signal, in its wait
+		// status. The counters cannot be read at the end, when the process is gone: the
+		// report of the records lost, written by the shutdown, stands for them.
+		stderr := c.stderrText()
+		lost := regexp.MustCompile(`log records lost: destination file: [^\n]*`).FindString(stderr)
+		if lost == "" {
+			lost = "none reported by the file destination"
+		}
+		signaled := false
+		var exitErr *exec.ExitError
+		if errors.As(c.waitErr, &exitErr) {
+			if ws, isWS := exitErr.Sys().(syscall.WaitStatus); isWS {
+				signaled = ws.Signaled()
+			}
+		}
+		t.Errorf("process ended in %v with exit code %d (%v, ended by a signal: %v); want 0, between %v and %v; file "+
+			"destination before SIGTERM: written %d, dropped %d, failed %d (read: %v); at the end: counters "+
+			"unreadable, the process has ended; %s; flush limit reported: %v; stderr (%d bytes) %q; stdout (%d "+
+			"bytes):\n%s", elapsed, code, c.waitErr, signaled, ulog.FlushTimeout, shutdownDeadline, written, dropped,
+			failed, ok, lost, strings.Contains(stderr, "the logs were not fully written"), len(stderr), stderr,
+			len(c.stdout.String()), c.stdout.String())
 	}
 	if out := c.stdout.String(); !hasRecord(t, out, "stopped") {
 		t.Errorf("stdout has no stopped record:\n%s", out)
@@ -912,19 +954,38 @@ func TestProcessSecondSignal(t *testing.T) {
 	}
 }
 
-// TestProcessReloadRecord checks with the real process that a reload to any log level
-// leaves exactly one configuration reloaded record, with the new level, even when the
-// new level would filter it (task 051).
+// TestProcessReloadRecord checks with the real process that a reload leaves one
+// configuration reloaded record, at the level info, with the new level, when the old
+// level or the new one lets info through, even when the new level filters info; and no
+// record when both are above info (task 053). That absence is proved by a later mark:
+// once the child has read the configuration of the first SIGHUP, a second SIGHUP brings
+// the level down to info, and leaves the only record.
 func TestProcessReloadRecord(t *testing.T) {
-	for _, tt := range []struct{ from, to string }{{"info", "warn"}, {"info", "error"}, {"warn", "info"}, {"error", "debug"}} {
+	for _, tt := range []struct{ from, to string }{
+		{"info", "warn"}, {"info", "error"}, {"warn", "info"}, {"error", "debug"}, {"error", "error"},
+	} {
 		t.Run(tt.from+" to "+tt.to, func(t *testing.T) {
 			t.Parallel()
 			file := filepath.Join(t.TempDir(), "config.yaml")
 			writeFile(t, file, "log:\n  level: "+tt.from+"\n  service: [stdout]\n")
-			c := startChild(t, map[string]string{"UDNS_CONFIG": file}, nil, nil)
-			writeFile(t, file, "log:\n  level: "+tt.to+"\n  service: [stdout]\n")
-			if err := c.cmd.Process.Signal(syscall.SIGHUP); err != nil {
-				t.Fatal(err)
+			c := startChild(t, map[string]string{"UDNS_CONFIG": file, childLoadsEnv: "1"}, nil, nil)
+			reload := func(level string) {
+				t.Helper()
+				writeFile(t, file, "log:\n  level: "+level+"\n  service: [stdout]\n")
+				loads := strings.Count(c.stderrText(), childLoaded)
+				if err := c.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+					t.Fatal(err)
+				}
+				// Read once more: the next SIGHUP cannot merge into this one.
+				waitFor(t, startTimeout, "the configuration to be read again", func() bool {
+					return strings.Count(c.stderrText(), childLoaded) > loads
+				})
+			}
+			reload(tt.to)
+			want := tt.to
+			if logLevel(config.LogLevel(tt.from)) > ulog.LevelInfo && logLevel(config.LogLevel(tt.to)) > ulog.LevelInfo {
+				want = "info"
+				reload(want)
 			}
 			waitRecord(t, c.stdout.String, "configuration reloaded")
 			if code, _ := c.stop(t, syscall.SIGTERM); code != exitOK {
@@ -936,8 +997,9 @@ func TestProcessReloadRecord(t *testing.T) {
 					got = append(got, r)
 				}
 			}
-			if len(got) != 1 || got[0]["log_level"] != tt.to {
-				t.Errorf("reload records %v, want one with log_level %s; stdout:\n%s", got, tt.to, c.stdout.String())
+			if len(got) != 1 || got[0]["log_level"] != want || got[0]["level"] != "info" {
+				t.Errorf("reload records %v, want one, at the level info, with log_level %s; stdout:\n%s", got, want,
+					c.stdout.String())
 			}
 		})
 	}

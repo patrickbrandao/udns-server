@@ -3,8 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -401,11 +405,13 @@ func recordTimers(e *testEnv) func() []time.Duration {
 	}
 }
 
-// TestReloadRecordBeforeTheNewLevel reproduces the review of task 047: the new log
-// level applied before configuration reloaded was logged, so that a reload to warn or
-// error left no record of itself. The record is queued at the level in use before the
-// reload, which lets it through, and only then the new level applies: every reload
-// applied leaves exactly one record, whatever the new level (task 051).
+// TestReloadRecordBeforeTheNewLevel reproduces the reviews of tasks 047 and 051: the new
+// log level applied before configuration reloaded was logged, so that a reload from info
+// to warn left no record of itself; then the record took the level in use, warn or
+// error, which set off the alerts of the operator on a normal event. The record is
+// always info (D-0053), and leaves when the old level or the new one lets info through:
+// exactly one record then, with the new level in log_level, and none when both are
+// above info (task 053).
 func TestReloadRecordBeforeTheNewLevel(t *testing.T) {
 	levels := []string{"debug", "info", "warn", "error"}
 	for _, from := range levels {
@@ -438,9 +444,18 @@ func TestReloadRecordBeforeTheNewLevel(t *testing.T) {
 						got = append(got, r)
 					}
 				}
-				want := max(ulog.LevelInfo, logLevel(cfg.Log.Level)).String()
-				if len(got) != 1 || got[0]["log_level"] != to || got[0]["level"] != want {
-					t.Errorf("reload records %v; want one, with log_level %s and level %s", got, to, want)
+				admits := func(l string) bool { return logLevel(config.LogLevel(l)) <= ulog.LevelInfo }
+				want := 0
+				if admits(from) || admits(to) {
+					want = 1
+				}
+				if len(got) != want {
+					t.Errorf("reload records %v; want %d", got, want)
+				}
+				for _, r := range got {
+					if r["log_level"] != to || r["level"] != "info" {
+						t.Errorf("reload record %v; want log_level %s and level info", r, to)
+					}
 				}
 				if logger.Level().String() != to {
 					t.Errorf("level %v after the reload, want %s", logger.Level(), to)
@@ -450,31 +465,112 @@ func TestReloadRecordBeforeTheNewLevel(t *testing.T) {
 	}
 }
 
-// TestNewSystemHasNoTestHooks reproduces the review of task 047: a hook that only the
-// tests set, such as hupTaken, set in newSystem passed every test, while the server
-// ran it on each SIGHUP. Every function of system is either a dependency on the
-// process, which newSystem sets, or a hook of the tests, which it leaves nil (task 051).
-// A new function must be added to deps when it is a dependency.
+// systemFields classifies every field of system, for TestNewSystemHasNoTestHooks.
+var systemFields = map[string]string{
+	// Dependencies on the process: newSystem sets them.
+	"stdout": "dependency", "stderr": "dependency", "lookupEnv": "dependency", "environ": "dependency",
+	"hostname": "dependency", "notify": "dependency", "stopNotify": "dependency", "ignore": "dependency",
+	"exit": "dependency", "now": "dependency", "newTimer": "dependency", "shutdownLimit": "dependency",
+	"startWait": "dependency", "stderrWait": "dependency", "load": "dependency", "newLogger": "dependency",
+	"listen": "dependency",
+	// State of the process: zero in newSystem, set as the commands run (profile by
+	// runSystem, park by parked).
+	"profile": "state", "stderrMu": "state", "stdoutMu": "state", "park": "state", "parkOnce": "state",
+	// Hooks of the tests: zero in newSystem, and never set by the code of the server.
+	"started": "hook", "hupTaken": "hook",
+}
+
+// TestNewSystemHasNoTestHooks reproduces the reviews of tasks 047 and 051: a hook that
+// only the tests set, such as hupTaken, set in newSystem passed every test, while the
+// server ran it on each SIGHUP; then a hook that is not a function, or one set in run
+// after newSystem, passed too. Every field of system, of any type, is classified in
+// systemFields: a dependency, which newSystem sets; state, which it leaves zero; or a
+// hook of the tests, which it leaves zero and which no file of the server, run and
+// main included, assigns. A new field fails until it is classified (task 053).
 func TestNewSystemHasNoTestHooks(t *testing.T) {
-	deps := []string{"lookupEnv", "environ", "hostname", "notify", "stopNotify", "ignore", "exit", "now", "newTimer",
-		"load", "newLogger", "listen"}
 	v := reflect.ValueOf(newSystem(io.Discard, io.Discard)).Elem()
 	var hooks []string
+	seen := map[string]bool{}
 	for i := range v.NumField() {
-		f := v.Type().Field(i)
-		if f.Type.Kind() != reflect.Func {
+		name := v.Type().Field(i).Name
+		seen[name] = true
+		kind, ok := systemFields[name]
+		switch {
+		case !ok:
+			t.Errorf("system.%s is not classified in systemFields as a dependency, state or a hook of the tests", name)
+		case kind == "dependency" && v.Field(i).IsZero():
+			t.Errorf("newSystem leaves the dependency %s unset", name)
+		case kind != "dependency" && !v.Field(i).IsZero():
+			t.Errorf("newSystem sets %s, %s that must start zero", name, kind)
+		}
+		if kind == "hook" {
+			hooks = append(hooks, name)
+		}
+	}
+	for name := range systemFields {
+		if !seen[name] {
+			t.Errorf("systemFields classifies %s, which system does not have", name)
+		}
+	}
+	if len(hooks) == 0 {
+		t.Fatal("no hook of the tests found in system")
+	}
+	for _, where := range hookAssignments(t, hooks) {
+		t.Errorf("the server sets a hook of the tests: %s", where)
+	}
+}
+
+// hookAssignments returns where the files of the server, the ones of this package that
+// are not tests, set a field named in hooks: by assignment, or in a system literal.
+func hookAssignments(t *testing.T, hooks []string) []string {
+	t.Helper()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	var found []string
+	parsed := 0
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		dep := slices.Contains(deps, f.Name)
-		if !dep {
-			hooks = append(hooks, f.Name)
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if set := !v.Field(i).IsNil(); set != dep {
-			t.Errorf("newSystem: %s set %v; want %v, as a %s", f.Name, set, dep,
-				map[bool]string{true: "dependency", false: "hook of the tests"}[dep])
+		parsed++
+		hook := func(e ast.Expr) bool {
+			switch x := e.(type) {
+			case *ast.SelectorExpr:
+				return slices.Contains(hooks, x.Sel.Name)
+			case *ast.Ident:
+				return slices.Contains(hooks, x.Name)
+			}
+			return false
 		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, lhs := range x.Lhs {
+					if sel, ok := lhs.(*ast.SelectorExpr); ok && hook(sel) {
+						found = append(found, fset.Position(lhs.Pos()).String())
+					}
+				}
+			case *ast.CompositeLit:
+				if id, ok := x.Type.(*ast.Ident); ok && id.Name == "system" {
+					for _, elt := range x.Elts {
+						if kv, ok := elt.(*ast.KeyValueExpr); ok && hook(kv.Key) {
+							found = append(found, fset.Position(kv.Pos()).String())
+						}
+					}
+				}
+			}
+			return true
+		})
 	}
-	if !slices.Equal(hooks, []string{"started", "hupTaken"}) {
-		t.Errorf("hooks of the tests %v, want [started hupTaken]", hooks)
+	if parsed == 0 {
+		t.Fatal("no file of the server found to look for the hooks of the tests")
 	}
+	return found
 }
