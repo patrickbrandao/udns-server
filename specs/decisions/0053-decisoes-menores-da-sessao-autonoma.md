@@ -16,6 +16,12 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   também a data do commit e a versão do Go. Em JSON, os campos são `version`, `commit`, `date`, `go` e `platform`.
 - **Arquivos comuns só de acréscimo (2026-12-11):** `CHANGELOG.md` e o índice `docs/README.md` recebem uma linha por
   entrega. Tarefas paralelas podem acrescentar a própria linha; um conflito no rebase é resolvido mantendo as duas.
+- **Interface na raiz (2026-12-11, tarefa 006):** a interface web é servida em `/`, e a API fica sob `/api`. Um
+  caminho inexistente sob `/api` responde 404 em vez de devolver a página.
+- **Tema da interface (2026-12-11, tarefa 006):** o tema claro ou escuro segue a preferência do sistema, sem botão de
+  troca. Nenhum dado é guardado no navegador para isso.
+- **Bibliotecas da interface (2026-12-11, tarefa 006):** componentes com `react-aria-components`, rotas com
+  `react-router`, build com Vite, testes com Vitest. Node.js na LTS atual (26).
 
 ## Motivo
 
