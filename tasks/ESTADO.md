@@ -64,16 +64,18 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 049 | revisor | despachada em 2026-12-12 |
 | 050 | dados | despachada em 2026-12-12 |
+| 053 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
-- 051 (commit 20b832d): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 051: aprovada com achados (1 médio, 3 baixos; tarefa 053). Nenhuma asserção removida nem helper que engula falha; 8 execuções do pacote sob carga sem reprovação (darwin e Linux), `TestProcessShutdownStuckFile` 10 de 10; 13 mutações mortas por falha, 2 sobreviventes (gancho definido em `run()`, gancho que não é função); regressões da 047 conferidas (128 descartes limpos, 60 SIGHUP isolados, 60 registros); `make check` passou. Achado médio: com nível em uso `warn` ou `error`, o registro `configuration reloaded` sai nesse nível (syslog severidade 3 com `error`), em todo SIGHUP. Decisão em D-0053 ("Registro da releitura"): o registro é sempre `info` e não sai quando o nível anterior e o novo o excluem.
 
 Revisão da 046: REPROVADA (1 alto, 2 médios, 3 baixos; tarefa 052, depende da 049, mesmos arquivos). O uso normal não quebrou (`make check` 80 s, `make check-full`, gancho, `dist`, `dev-up`, opções `-j -k -s`) e os 9 casos novos do selftest passam, com 4 mutações acusadas; por isso não houve reversão (o estado anterior é mais fraco). Furos: as variáveis da própria guarda são trocáveis (`make check MAKE_GUARDED_GOALS= CHECK_STEPS=tidy` imprime a linha de sucesso com defeito plantado); o gancho segue `GIT_WORK_TREE` e `GIT_CONFIG_*` do shell do envio e usa `check-env.sh` da árvore de trabalho (alterado sem commit, deixa passar); `-o` escapa no macOS com argumento terminado em espaço; a documentação promete o que não se cumpre. Limite do que a verificação cobre registrado em D-0053 ("Limite da verificação local").
 
@@ -186,7 +188,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(049, 050 em andamento); fila: 052 (depende da 049). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(049, 050, 053 em andamento); fila: 052 (depende da 049). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

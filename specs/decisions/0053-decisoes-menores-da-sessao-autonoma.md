@@ -171,6 +171,12 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   verificação usa (`.githooks/pre-push` instalado e `.tools/`). O gancho usa os scripts do commit verificado, não
   os da árvore de trabalho. A documentação lista esses limites, e a integração contínua (D-0033, pendência do
   usuário) é o que os cobre.
+- **Registro da releitura (2026-12-12, revisão da 051):** o registro `configuration reloaded` é sempre de nível
+  `info`. Ele sai quando o nível anterior ou o novo o admite (escrito antes de o nível subir, ou depois de
+  descer); com os dois acima de `info`, a releitura aplicada não deixa registro, e a confirmação é a ausência de
+  `configuration not reloaded` (nível `error`). Motivo: `log.level` é o filtro do operador, e um evento normal
+  não sai como `warn` nem `error` (no syslog remoto, severidade 3 ou 4), o que dispararia alertas a cada SIGHUP
+  periódico.
 
 ## Motivo
 
