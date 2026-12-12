@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Web interface not built · udns-server</title>
+  </head>
+  <body>
+    <main>
+      <h1>The web interface was not built</h1>
+      <p>
+        This udns-server binary was compiled without the web interface. The API and the DNS server
+        work normally.
+      </p>
+      <p>To include the interface, build it and compile the binary again:</p>
+      <pre><code>cd web
+npm ci
+npm run build
+cd ..
+go build ./cmd/udns-server</code></pre>
+    </main>
+  </body>
+</html>

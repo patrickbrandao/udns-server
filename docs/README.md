@@ -5,3 +5,4 @@ User documentation for operators, administrators and developers, derived from th
 There is nothing to install yet. Pages are added along with each feature.
 
 - [Command line](cli.md)
+- [Web interface](web-interface.md)
