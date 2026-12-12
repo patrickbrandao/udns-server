@@ -64,7 +64,7 @@ func TestResolveVersion(t *testing.T) {
 
 func TestRunVersionText(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if code := runVersion(nil, &stdout, &stderr); code != exitOK {
+	if code := runVersion(newSystem(&stdout, &stderr), nil); code != exitOK {
 		t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
 	}
 	v := currentVersion()
@@ -85,7 +85,7 @@ func TestRunVersionJSON(t *testing.T) {
 	for _, flagName := range []string{"--json", "-json"} {
 		t.Run(flagName, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			if code := runVersion([]string{flagName}, &stdout, &stderr); code != exitOK {
+			if code := runVersion(newSystem(&stdout, &stderr), []string{flagName}); code != exitOK {
 				t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
 			}
 			var raw map[string]string
@@ -119,7 +119,7 @@ func TestRunVersionUsage(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			code := runVersion(tt.args, &stdout, &stderr)
+			code := runVersion(newSystem(&stdout, &stderr), tt.args)
 			if code != tt.wantCode {
 				t.Errorf("exit code = %d, want %d", code, tt.wantCode)
 			}
@@ -140,7 +140,7 @@ func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write fa
 func TestRunVersionWriteError(t *testing.T) {
 	for _, args := range [][]string{nil, {"--json"}} {
 		var stderr bytes.Buffer
-		if code := runVersion(args, failingWriter{}, &stderr); code != exitFailure {
+		if code := runVersion(newSystem(failingWriter{}, &stderr), args); code != exitFailure {
 			t.Errorf("args %v: exit code = %d, want %d", args, code, exitFailure)
 		}
 		if !strings.Contains(stderr.String(), "write failed") {

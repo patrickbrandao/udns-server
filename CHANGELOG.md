@@ -16,6 +16,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   Linux builds) and a `pre-push` hook that runs it.
 - JSON logs through in-memory queues that never block, to files with rotation by size and age, local syslog,
   remote syslog (RFC 5424 over UDP, TCP or TLS) and standard output.
+- `udns-server serve`, which starts the server in the foreground, stops within 10 seconds on `SIGTERM` or `SIGINT`
+  and reloads the log level on `SIGHUP`; `config check`, `group secret` and `healthcheck` commands; `/healthz`,
+  `/readyz` and Prometheus `/metrics` with process and log queue metrics.
 
 ### Fixed
 

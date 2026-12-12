@@ -16,6 +16,151 @@ Every command prints text by default, or JSON with `--json` where supported. Exi
 
 Run `udns-server help` for the list of commands, and `udns-server <command> -h` for the options of one.
 
+| Command | What it does |
+|---|---|
+| `serve` | starts the server |
+| `config check` | validates the configuration and shows it, without secrets |
+| `group secret` | generates a new group secret |
+| `healthcheck` | exits with 0 if the running server is ready |
+| `version` | shows version, commit and platform |
+
+Options accept one or two dashes: `--json` and `-json` are the same. Commands that read the configuration take
+`--config <file>`; without it, the file is `UDNS_CONFIG`, then `/etc/udns/server/config.yaml` (`/data/config.yaml` in
+the Docker image). See [Configuration](configuration.md).
+
+## serve
+
+```text
+udns-server serve [--config <file>]
+```
+
+Starts the server in the foreground. It reads and validates the configuration, starts the logs, opens the metrics and
+health endpoint on `metrics.listen`, and logs a `started` record with the version, the configuration file and the
+metrics address. An invalid configuration, a log destination that cannot be opened, or a metrics address already in
+use stops it at once with exit code 1 and a message on the standard error.
+
+Configuration warnings, such as a missing `backup.key`, are logged as `warn` records and do not stop the server.
+
+| Signal | Effect |
+|---|---|
+| `SIGTERM`, `SIGINT` | stops the server, within 10 seconds |
+| `SIGHUP` | reads the configuration again and applies the new log level |
+
+On `SIGTERM` or `SIGINT`, the server reports itself not ready, stops the metrics endpoint, logs `stopping` and
+`stopped`, and writes the log records still queued for up to 5 seconds. A log destination that is stuck, such as a
+standard output that nobody reads, cannot delay the shutdown past that limit: its remaining records are dropped,
+counted, and reported on the standard error. Shutdown ends with exit code 0. If it ever took longer than 9.5
+seconds, the process would end at once with exit code 1.
+
+On `SIGHUP`, the server logs `configuration reloaded` with the log level now in use. The other keys need a restart; the
+server logs which ones changed in a `warn` record. Certificates and trusted proxies will be reloaded on `SIGHUP` too,
+once the HTTPS service and the API exist. If the configuration has become invalid, the server logs why and keeps the
+one it is running with.
+
+## config check
+
+```text
+udns-server config check [--config <file>] [--json]
+```
+
+Validates the configuration and shows every key with its value and where the value came from: `default`,
+`file <file:line:column>` or `env <variable>`. Secrets are always shown as `[redacted]`, and an empty value as `""`.
+Warnings follow the table.
+
+```console
+$ udns-server config check --config /etc/udns/server/config.yaml
+Configuration file: /etc/udns/server/config.yaml
+
+KEY                 VALUE                  SOURCE
+server.name         ns1.example.net        file /etc/udns/server/config.yaml:3:9
+data_dir            /var/lib/udns/server   default
+...
+sync.group_secret   [redacted]             env UDNS_SYNC_GROUP_SECRET
+...
+
+Warnings:
+  backup.key is not set: there are no automatic backups
+
+The configuration is valid.
+```
+
+Exit code 0 means valid, with or without warnings. An invalid configuration prints every problem on the standard
+error, with where it was found and why, and exits with 1:
+
+```console
+$ udns-server config check
+invalid configuration:
+  /etc/udns/server/config.yaml:12:3: dns.listn: unknown key
+  UDNS_LOG_LEVEL: log.level: unknown log level "loud"; use debug, info, warn or error
+```
+
+With `--json`, the result is one line of JSON on the standard output, valid or not, shown here indented:
+
+```json
+{
+  "valid": true,
+  "file": "/etc/udns/server/config.yaml",
+  "problems": [],
+  "omitted": 0,
+  "warnings": ["backup.key is not set: there are no automatic backups"],
+  "keys": [
+    {"key": "server.name", "env": "UDNS_SERVER_NAME", "value": "ns1.example.net",
+     "source": "file /etc/udns/server/config.yaml:3:9", "secret": false}
+  ]
+}
+```
+
+| Field | Content |
+|---|---|
+| `valid` | whether the configuration is valid |
+| `file` | the configuration file read; when invalid, the file looked for; `""` when no file was read |
+| `problems` | each problem as `where`, `key` and `message`; empty when valid |
+| `omitted` | problems found beyond the first 50, not listed |
+| `warnings` | warnings, as text; empty when invalid |
+| `keys` | every key as `key`, `env`, `value`, `source` and `secret`, in the order of the configuration reference; empty when invalid |
+
+## group secret
+
+```text
+udns-server group secret [--json]
+```
+
+Generates a new group secret: 32 random bytes from the system random generator, printed as 64 lowercase hexadecimal
+digits on one line. Set the same value as `sync.group_secret` on every server of the group. Keep it in a file
+readable only by the service user:
+
+```sh
+(umask 077 && udns-server group secret > /etc/udns/server/group.secret)
+```
+
+and point `sync.group_secret_file` (or `UDNS_SYNC_GROUP_SECRET_FILE`) to it. With `--json`, the output is
+`{"secret":"<64 hexadecimal digits>"}`.
+
+## healthcheck
+
+```text
+udns-server healthcheck [--config <file>] [--timeout <duration>] [--json]
+```
+
+Asks the running server whether it is ready, at `/readyz` on the `metrics.listen` address of its configuration, and
+exits with 0 if it is ready and 1 otherwise. A wildcard address, such as `:2055`, is reached on `127.0.0.1` (`[::1]`
+for `[::]`). `--timeout` limits the wait for the answer (default `3s`). It is the health check of the Docker image, and fits
+monitoring probes.
+
+```console
+$ udns-server healthcheck
+ready
+$ udns-server healthcheck
+udns-server healthcheck: cannot reach http://127.0.0.1:2055/readyz: dial tcp 127.0.0.1:2055: connect: connection refused
+```
+
+It needs the metrics endpoint: with `metrics.listen` empty, it always fails. With `--json`, the output is one line
+with the fields `ready`, `url`, `status` (the HTTP status, or 0 without an answer) and `error` (empty when ready):
+
+```json
+{"ready":true,"url":"http://127.0.0.1:2055/readyz","status":200,"error":""}
+```
+
 ## version
 
 Shows the version, the commit, the commit date, the Go version and the platform of the binary. The date is the date
@@ -62,3 +207,17 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
     -X main.date=$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
   -o bin/udns-server ./cmd/udns-server
 ```
+
+### Docker image defaults
+
+The defaults of the Docker image (configuration file `/data/config.yaml`, data folder `/data`, ports 2053, 2080 and
+2443) are chosen when the binary is built, not by environment variables, so that the image never overrides the
+configuration file:
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.profile=container" \
+  -o bin/udns-server ./cmd/udns-server
+```
+
+`main.profile` accepts `host` (the default) and `container`. Any other value makes every command fail with exit code
+1.

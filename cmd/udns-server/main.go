@@ -2,9 +2,15 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/config"
 )
 
 // Exit codes shared by every command (specs/016).
@@ -16,15 +22,98 @@ const (
 
 const programName = "udns-server"
 
-// command is a subcommand of the udns-server binary.
+// profile selects the defaults of a host installation ("host" or empty) or of the
+// Docker image ("container"). It is set at build time, never by the environment, so
+// that the defaults of the image do not override the configuration file (D-0053):
+//
+//	go build -ldflags "-X main.profile=container" ./cmd/udns-server
+var profile = ""
+
+// Values of profile.
+const (
+	profileHost      = "host"
+	profileContainer = "container"
+)
+
+// parseProfile returns the configuration profile named by the build.
+func parseProfile(s string) (config.Profile, error) {
+	switch s {
+	case "", profileHost:
+		return config.ProfileHost, nil
+	case profileContainer:
+		return config.ProfileContainer, nil
+	}
+	return 0, fmt.Errorf("invalid build profile %q; build with -X main.profile=%s or %s",
+		s, profileHost, profileContainer)
+}
+
+// system is what the commands use from the process: output streams, environment,
+// signals and exit. Tests replace parts of it.
+type system struct {
+	stdout, stderr io.Writer
+	lookupEnv      func(string) (string, bool)
+	environ        func() []string
+	hostname       func() (string, error)
+	profile        config.Profile
+
+	// notify and stopNotify subscribe to signals, as signal.Notify and signal.Stop.
+	notify     func(c chan<- os.Signal, sig ...os.Signal)
+	stopNotify func(c chan<- os.Signal)
+	// exit ends the process at once; used only when shutdown overruns its limit.
+	exit func(code int)
+	now  func() time.Time
+	// shutdownLimit bounds the whole shutdown of serve.
+	shutdownLimit time.Duration
+	// started, when not nil, is called by serve once it is ready, with the address of
+	// the metrics endpoint ("" when it is off).
+	started func(metricsAddr string)
+}
+
+func newSystem(stdout, stderr io.Writer) *system {
+	return &system{
+		stdout:        stdout,
+		stderr:        stderr,
+		lookupEnv:     os.LookupEnv,
+		environ:       os.Environ,
+		hostname:      os.Hostname,
+		notify:        signal.Notify,
+		stopNotify:    signal.Stop,
+		exit:          os.Exit,
+		now:           time.Now,
+		shutdownLimit: shutdownLimit,
+	}
+}
+
+// configOptions returns the options of config.Load for a --config value.
+func (s *system) configOptions(path string) config.Options {
+	return config.Options{
+		Path:      path,
+		Profile:   s.profile,
+		LookupEnv: s.lookupEnv,
+		Environ:   s.environ,
+		Hostname:  s.hostname,
+	}
+}
+
+// command is a subcommand of the udns-server binary. A command with subcommands, such
+// as "config", has no run function of its own.
 type command struct {
 	name    string
 	summary string
-	run     func(args []string, stdout, stderr io.Writer) int
+	run     func(sys *system, args []string) int
+	sub     []command
 }
 
-// commands lists the available subcommands, in the order shown by the usage text.
+// commands lists the available commands, in the order shown by the usage text.
 var commands = []command{
+	{name: "serve", summary: "start the server", run: runServe},
+	{name: "config", sub: []command{
+		{name: "check", summary: "validate the configuration and show it, without secrets", run: runConfigCheck},
+	}},
+	{name: "group", sub: []command{
+		{name: "secret", summary: "generate a new group secret", run: runGroupSecret},
+	}},
+	{name: "healthcheck", summary: "exit with 0 if the running server is ready", run: runHealthcheck},
 	{name: "version", summary: "show version, commit and platform", run: runVersion},
 }
 
@@ -34,34 +123,159 @@ func main() {
 
 // run executes the command line and returns the process exit code.
 func run(args []string, stdout, stderr io.Writer) int {
+	sys := newSystem(stdout, stderr)
+	p, err := parseProfile(profile)
+	if err != nil {
+		printf(stderr, "%s: %v\n", programName, err)
+		return exitFailure
+	}
+	sys.profile = p
+	return runWith(sys, args)
+}
+
+// runWith dispatches the command line to its command.
+func runWith(sys *system, args []string) int {
 	if len(args) == 0 {
-		writeUsage(stderr)
+		writeUsage(sys.stderr)
 		return exitUsage
 	}
-
-	switch args[0] {
-	case "help", "-h", "-help", "--help":
-		writeUsage(stdout)
+	if isHelp(args[0]) {
+		writeUsage(sys.stdout)
 		return exitOK
 	}
 
-	for _, c := range commands {
-		if c.name == args[0] {
-			return c.run(args[1:], stdout, stderr)
-		}
+	c, ok := findCommand(commands, args[0])
+	if !ok {
+		printf(sys.stderr, "%s: unknown command %q\n", programName, args[0])
+		printf(sys.stderr, "Run '%s help' for usage.\n", programName)
+		return exitUsage
+	}
+	if c.sub == nil {
+		return c.run(sys, args[1:])
 	}
 
-	printf(stderr, "%s: unknown command %q\n", programName, args[0])
-	printf(stderr, "Run '%s help' for usage.\n", programName)
-	return exitUsage
+	switch {
+	case len(args) < 2:
+		printf(sys.stderr, "%s %s: missing subcommand\n", programName, c.name)
+		writeGroupUsage(sys.stderr, c)
+		return exitUsage
+	case isHelp(args[1]):
+		writeGroupUsage(sys.stdout, c)
+		return exitOK
+	}
+	sc, ok := findCommand(c.sub, args[1])
+	if !ok {
+		printf(sys.stderr, "%s %s: unknown subcommand %q\n", programName, c.name, args[1])
+		writeGroupUsage(sys.stderr, c)
+		return exitUsage
+	}
+	return sc.run(sys, args[2:])
+}
+
+func isHelp(arg string) bool {
+	switch arg {
+	case "help", "-h", "-help", "--help":
+		return true
+	}
+	return false
+}
+
+func findCommand(list []command, name string) (command, bool) {
+	for _, c := range list {
+		if c.name == name {
+			return c, true
+		}
+	}
+	return command{}, false
 }
 
 func writeUsage(w io.Writer) {
 	printf(w, "Usage: %s <command> [options]\n\nCommands:\n", programName)
 	for _, c := range commands {
-		printf(w, "  %-10s %s\n", c.name, c.summary)
+		if c.sub == nil {
+			printf(w, "  %-14s %s\n", c.name, c.summary)
+			continue
+		}
+		for _, sc := range c.sub {
+			printf(w, "  %-14s %s\n", c.name+" "+sc.name, sc.summary)
+		}
 	}
 	printf(w, "\nRun '%s <command> -h' for the options of a command.\n", programName)
+}
+
+func writeGroupUsage(w io.Writer, c command) {
+	printf(w, "Usage: %s %s <subcommand> [options]\n\nSubcommands:\n", programName, c.name)
+	for _, sc := range c.sub {
+		printf(w, "  %-10s %s\n", sc.name, sc.summary)
+	}
+}
+
+// flagSet parses the options of one command and prints its usage.
+type flagSet struct {
+	*flag.FlagSet
+	name    string // command name, such as "config check"
+	summary string // usage line after the command name, such as "[--json]"
+	about   string // what the command does, one sentence
+	options [][2]string
+}
+
+func newFlagSet(name, summary, about string) *flagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return &flagSet{FlagSet: fs, name: name, summary: summary, about: about}
+}
+
+// option documents an option in the usage text.
+func (f *flagSet) option(name, help string) {
+	f.options = append(f.options, [2]string{name, help})
+}
+
+func (f *flagSet) usage(w io.Writer) {
+	printf(w, "Usage: %s %s %s\n\n%s\n", programName, f.name, f.summary, f.about)
+	if len(f.options) == 0 {
+		return
+	}
+	width := 0
+	for _, o := range f.options {
+		width = max(width, len(o[0]))
+	}
+	printf(w, "\nOptions:\n")
+	for _, o := range f.options {
+		printf(w, "  %-*s  %s\n", width, o[0], o[1])
+	}
+}
+
+// parse reads args. It returns done with the exit code when the command must stop
+// here: after printing the help, or on incorrect usage.
+func (f *flagSet) parse(sys *system, args []string) (code int, done bool) {
+	if err := f.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			f.usage(sys.stdout)
+			return exitOK, true
+		}
+		printf(sys.stderr, "%s %s: %v\n", programName, f.name, err)
+		f.usage(sys.stderr)
+		return exitUsage, true
+	}
+	if f.NArg() > 0 {
+		printf(sys.stderr, "%s %s: unexpected argument %q\n", programName, f.name, f.Arg(0))
+		f.usage(sys.stderr)
+		return exitUsage, true
+	}
+	return exitOK, false
+}
+
+// configFlag adds the --config option.
+func (f *flagSet) configFlag() *string {
+	f.option("--config <file>", "configuration file; default: UDNS_CONFIG, then "+
+		config.ProfileHost.DefaultPath()+" ("+config.ProfileContainer.DefaultPath()+" in the Docker image)")
+	return f.String("config", "", "configuration file")
+}
+
+// jsonFlag adds the --json option.
+func (f *flagSet) jsonFlag() *bool {
+	f.option("--json", "print the result as JSON")
+	return f.Bool("json", false, "print the result as JSON")
 }
 
 // printf writes usage and error messages to a terminal stream. A failed write there

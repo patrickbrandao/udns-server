@@ -2,8 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"runtime"
@@ -96,33 +94,15 @@ func vcsSettings(readBuildInfo func() (*debug.BuildInfo, bool)) (revision, when 
 	return revision, when, modified
 }
 
-func runVersion(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("version", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	asJSON := fs.Bool("json", false, "print the result as JSON")
-
-	usage := func(w io.Writer) {
-		printf(w, "Usage: %s version [--json]\n\nShow version, commit and platform.\n\nOptions:\n", programName)
-		printf(w, "  --json  print the result as JSON\n")
+func runVersion(sys *system, args []string) int {
+	fs := newFlagSet("version", "[--json]", "Show version, commit and platform.")
+	asJSON := fs.jsonFlag()
+	if code, done := fs.parse(sys, args); done {
+		return code
 	}
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			usage(stdout)
-			return exitOK
-		}
-		printf(stderr, "%s version: %v\n", programName, err)
-		usage(stderr)
-		return exitUsage
-	}
-	if fs.NArg() > 0 {
-		printf(stderr, "%s version: unexpected argument %q\n", programName, fs.Arg(0))
-		usage(stderr)
-		return exitUsage
-	}
-
-	if err := writeVersion(stdout, currentVersion(), *asJSON); err != nil {
-		printf(stderr, "%s version: %v\n", programName, err)
+	if err := writeVersion(sys.stdout, currentVersion(), *asJSON); err != nil {
+		printf(sys.stderr, "%s version: %v\n", programName, err)
 		return exitFailure
 	}
 	return exitOK
