@@ -72,17 +72,19 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 059 | revisor | em andamento (achados da 057: exceção legítima no `.dockerignore`, diretiva com espaço Unicode, `docs/docker.md`) |
+| 061 | dados | em andamento (testes que falham com a máquina carregada) |
 
 ## Revisões pendentes
 
 - 058 (commit a330338): revisão em andamento desde 2026-12-12.
-- 052 (commit bd378b0): revisão em andamento desde 2026-12-12, às 17h05.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 052: aprovada com achados (1 médio, 5 baixos; tarefa 060). Nenhuma forma de o `make check` responder sucesso com defeito plantado (makes 3.81 e 4.4.1), nem de o gancho, quando executado, deixar passar um commit defeituoso. O furo está na instalação: com `GIT_DIR` ou `--git-dir` fora da raiz, o Git não executa o gancho. `make check-full` em `bd378b0`: código 0. Autoteste completo em `bd378b0`: 55 de 57 casos; os 2 pararam em testes do produto que falham com a máquina carregada (tarefa 061) e passaram repetidos.
 
 Revisão da 057: aprovada com achados (1 médio, 2 baixos; tarefa 059). Executados em `08f3a9e`: `make check`, `make containers` e `selftest-containers.sh` (44 casos), todos com código 0; 23 mutações reprovadas; 22 variantes de conteúdo e 7 de nome de arquivo conferidas com build real. O médio é de uso legítimo: a exceção feita como a documentação manda reprova dois testes.
 
@@ -211,7 +213,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-059 em andamento; fila: vazia; revisões 052 e 058 em andamento. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+059 e 061 em andamento; fila: 060 (depois da 059); revisão 058 em andamento. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
