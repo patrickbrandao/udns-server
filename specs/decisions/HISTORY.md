@@ -62,3 +62,4 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0050](0050-versoes-por-fase.md) | Uma versão 0.x.x por fase, com release no GitHub | aceita | publicar só a partir da 0.1.0; esperar a chave de assinatura |
 | [D-0051](0051-teste-com-dominio-real.md) | Teste com domínio real a cada versão, a partir da 0.1.0 | aceita | outros servidores ou domínios; agente publicar o DS |
 | [D-0052](0052-ciclo-de-auditoria.md) | Ciclo de auditoria depois da F7 | aceita | encerrar ao fim da F7; uma única auditoria limpa |
+| [D-0053](0053-decisoes-menores-da-sessao-autonoma.md) | Decisões menores da sessão autônoma | provisória (revisar quando o usuário ler a lista, ao fim da sessão autônoma) | nenhuma alternativa avaliada |

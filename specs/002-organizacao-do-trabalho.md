@@ -23,6 +23,8 @@ decisões tomadas.
 - O revisor não altera código do produto: abre uma tarefa para o papel responsável.
 - **Arquivos comuns** (`go.mod`, `go.sum`, migrações, `openapi.yaml`, `Dockerfile`, `.env`, `.gitignore`,
   `.editorconfig`, `README.md`, `CHANGELOG.md`, `AGENTS.md`): só um agente por vez, e só quando a tarefa os lista em `arquivos`.
+- **Exceção (D-0053):** `CHANGELOG.md` e o índice `docs/README.md` só recebem acréscimos. Toda tarefa pode acrescentar
+  a própria linha; um conflito no rebase é resolvido mantendo as duas.
 
 ### Quem altera specs, contratos e migrações
 
