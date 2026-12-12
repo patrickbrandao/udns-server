@@ -152,6 +152,11 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   antes ou depois. Depois de capturar os sinais, todo comando sai em até 10 segundos do pedido, inclusive a ajuda, e
   um segundo sinal não muda o código de saída. Motivo: um orquestrador que encerra um serviço com a porta ocupada
   veria sucesso, e o erro não ficaria em lugar nenhum.
+- **Limite de arquivos abertos no processo (2026-12-12, tarefa 039):** o contêiner aplica o limite de arquivos
+  abertos de specs/003 (4096 e 8192). O runtime do Go eleva o limite flexível até o rígido ao iniciar, e o servidor
+  trabalha com 8191 de 8192. A verificação exige o limite rígido exato e aceita, no flexível, 4096 ou o rígido menos
+  um. Motivo: o valor flexível exato é impossível de observar num processo Go; o teto que protege a máquina é o
+  rígido.
 
 ## Motivo
 
