@@ -73,6 +73,11 @@ próprio banco e a própria cópia de tudo.
 Dependências permitidas entre pacotes: `dns` não importa nenhum outro pacote interno; `dnssec` importa só `dns`;
 `store` importa `dns` e `dnssec`; os demais usam `store` pelas interfaces dele.
 
+O teste de dependências confere essas regras nos arquivos e no grafo real de compilação para Linux. Para que nada
+as contorne, o módulo não usa `replace`, `vendor/`, `go.work`, módulos aninhados, a diretiva `tool`, `//go:linkname`,
+cgo nem arquivos de assembly ou objetos prontos. Uma biblioteca externa é autorizada pelo caminho exato do módulo
+(D-0024, D-0053).
+
 ## Dados
 
 Todos os dados persistentes pertencem a `internal/store`. Nenhum outro pacote acessa o banco diretamente.

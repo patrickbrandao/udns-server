@@ -53,6 +53,10 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - syslog local no formato da RFC 3164; syslog remoto na RFC 5424, com contagem de octetos (RFC 6587) em TCP e TLS,
     TLS 1.2 no mínimo e certificado verificado pelas raízes do sistema;
   - um registro maior que o limite do destino é truncado, com marca, e não descartado.
+- **Alcance do teste de dependências (2026-12-11, tarefa 012):** para que as regras de specs/001 e de D-0024 não
+  sejam contornadas, o módulo não usa `replace`, `vendor/`, `go.work`, módulos aninhados, a diretiva `tool`,
+  `//go:linkname`, cgo nem arquivos de assembly ou objetos prontos. Biblioteca externa é autorizada pelo caminho exato
+  do módulo.
 
 ## Motivo
 
