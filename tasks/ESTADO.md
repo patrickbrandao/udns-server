@@ -77,13 +77,15 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 059 (commit a6d0c5f): revisão em andamento desde 2026-12-12.
+Nenhuma em andamento.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 059: aprovada com achados (3 baixos; tarefa 063). Executados em `a6d0c5f`: `make check`, `selftest-containers.sh` (44 casos) e `make containers` com uma exceção nova no fim do arquivo, todos com código 0; 284 builds comparam as diretivas com o BuildKit 0.35.1, e nenhuma que o Docker lê é aceita pelo teste. Dois achados são afrouxamentos: retirar `.git` ou as famílias de segredo exige edição coordenada em dois ou três arquivos, mas passa em `go test`.
 
 Revisão da 058: aprovada com achados (2 baixos; tarefa 062). As três mutações pedidas reprovam. Medido por goroutine em macOS e Linux arm64: até 4.096 B sem o defeito e no mínimo 14.254 B com ele, para o limite de 6.144 B. `make check` passou em `a330338`. Sobrevive uma mutação: comparar só as pontas da chave longa. Nada executado em amd64.
 
@@ -216,7 +218,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-060 e 061 em andamento; fila: 062 (depois da 061); revisão 059 em andamento. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+060 e 061 em andamento; fila: 062 (depois da 061) e 063 (depois da 060). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
