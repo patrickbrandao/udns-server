@@ -67,6 +67,7 @@ Regras do IP do cliente:
 | `/run` e `/tmp` | tmpfs, com `noexec,nosuid,nodev` |
 | Escrita | só em `/data/`, volume com configuração e dados |
 | Usuário | 10001, sem root, `cap_drop: ALL`, `no-new-privileges` |
+| IPC | nenhuma: sem `/dev/shm`, sem filas POSIX e sem IPC System V (D-0053) |
 | Logs do Docker | driver `local`, 3 arquivos de 10 MB |
 | Saúde | `udns-server healthcheck` |
 

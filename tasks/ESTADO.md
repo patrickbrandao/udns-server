@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 032 entregue (9ec150b): padrões de segredo em qualquer caixa nos dois arquivos de exclusão, nomes novos e cópias com sufixo, IPC System V fechada por `sysctls`.
 - 2026-12-12: tarefa 030 entregue (2bc626b): verificação de várias linhas linear (262 KB de 50,7 s para 27 ms), valor na linha de baixo da chave recusado, UTF-32 na mensagem, pacote sem asserção de relógio.
 - 2026-12-12: tarefa 029 entregue (d92c873): mensagem final dos logs por fila e por destino, caminho de configuração com caractere de controle recusado, SIGHUP tratado desde o primeiro passo do `serve`, teto da falha de partida reduzido para 5,7 s, cobertura dos processos filhos em pasta própria, campo de log `keys` renomeado para `settings`.
 - 2026-12-12: tarefa 024 entregue (70da1aa): cobrança pelo tamanho real nas filas de saída e de entrada, máximo de 64 campos, redação por palavra, arquivos de serviço protegidos de enxurrada de consultas, truncamento do arquivo ativo vencido. Pendente: palavra `keys` na redação (campo renomeado pela 029, palavra incluída pela 028).
@@ -42,17 +43,19 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 022 | revisor | despachada em 2026-12-12 |
-| 032 | api | despachada em 2026-12-12 |
+| 034 | api | prioridade máxima (segurança); despachada em 2026-12-12 |
 | 028 | dados | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 029 (commit d92c873): revisão despachada em 2026-12-12.
-- 030 (commit 2bc626b): revisão despachada em 2026-12-12.
+- 032 (commit 9ec150b): revisão despachada em 2026-12-12.
 
 
-A revisar quando chegarem: 022, 028, 032.
+A revisar quando chegarem: 022, 028, 034.
 
+
+Revisão da 030: aprovada com achados (1 médio de SEGURANÇA, anterior à 030: arquivo com duas marcas de ordem de byte é aceito, comentário vira configuração e uma senha pode aparecer em `config check`; 1 baixo: `config check` em texto leva 18,5 s com valor de 1 MiB). Viraram a tarefa 034, de prioridade máxima. Provado pelo revisor: 174 casos, 110 arquivos pelo binário, 110 SIGHUP, 40 mil mutações e 6286 documentos com valor na linha de baixo, 0 vazamentos fora do BOM duplo; `Load` linear, 0,51 s no pior caso de 1 MiB; `make check` passou.
 
 Revisão da 024: aprovada com achados (1 médio: as filas não comportam a capacidade com linhas de 1 KiB; 4 baixos). Decisão em D-0053: os tetos não sobem; a regra passa a valer para o registro típico (linha de até 450 bytes, 10 campos). Viraram a tarefa 033 (dados, depois da 028). Medido pelo revisor: heap vivo de 83,4 MiB com tudo cheio e quatro destinos travados (116 MiB documentados); nenhum segredo chega a destino pelos nomes de campo esperados; `internal/log` leva 143 a 195 s no `make check`.
 
@@ -113,7 +116,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(022, 028, 032 em andamento) → 031 (revisor, depois da 022) → 033 (dados, depois da 028)
+(022, 028, 034 em andamento) → 031 (revisor, depois da 022) → 033 (dados, depois da 028)
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

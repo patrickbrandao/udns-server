@@ -116,6 +116,13 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   descartado e contado. Substitui "registros de até 1 KiB" nos itens "Limites de memória dos logs" e "Arquivos de log
   sob pressão". Motivo: comportar linhas de 1 KiB levaria o pior caso a cerca de 196 MiB, perto do limite de 256 MB
   do contêiner.
+- **IPC no contêiner (2026-12-12, revisões das tarefas 007 e 026):** o contêiner não usa comunicação entre
+  processos do sistema: sem `/dev/shm` (`ipc: none`), sem filas de mensagens POSIX (`msgqueue: 0` e `/dev/mqueue`
+  somente leitura) e sem IPC System V (os `sysctls` `kernel.shm*`, `kernel.msg*` e `kernel.sem` em zero). Motivo:
+  specs/003 só permite escrita em `/data/`, `/run` e `/tmp`, e esses caminhos escapavam da regra.
+- **Marca de ordem de byte (2026-12-12, revisão da tarefa 030):** o arquivo de configuração pode começar com uma
+  única marca de ordem de byte UTF-8, que é descartada. Qualquer outro U+FEFF impede o carregamento. Motivo: com a
+  marca repetida, a biblioteca YAML descarta o primeiro caractere de cada linha, e um comentário vira configuração.
 
 ## Motivo
 
