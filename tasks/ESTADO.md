@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 058 entregue (a330338): testes de maiúsculas de qualquer alfabeto e da tabela de vereditos com a chave inteira, e folga de cerca de 9 vezes no `TestLargeRecordStack`. Só testes; nada executado em amd64.
 - 2026-12-12: tarefa 057 entregue (08f3a9e): forma fixa do `.dockerignore` no `make check`, recusa de qualquer outro `*.dockerignore` na raiz, diretivas recusadas só onde o Docker as lê e testes que reprovam quando uma conferência é desligada.
 - 2026-12-12: tarefa 052 entregue (bd378b0): `check` e `check-full` rodam as etapas durante a leitura do `Makefile`, por texto fixo, e a guarda recusa toda variável que não venha do próprio `Makefile`; `-o` procurado na linha de comando inteira; o gancho se reexecuta com ambiente limpo, acha a raiz pela própria localização, confere a cópia arquivo a arquivo contra `git ls-tree` e usa os scripts do commit; `selftest.sh` só passa se chegar ao fim (57 casos); documentação da 055 incluída.
 - 2026-12-12: tarefa 056 entregue (f1d88e2): teste que fixa os dígitos depois de palavra colada, teste de que `Log` consulta a tabela de vereditos, análise lenta fora do quadro do caminho comum (`//go:noinline`), tabela e cache aceitam chaves de até 128 B, chave sem maiúscula lida uma vez em vez de três; custo documentado em `docs/logging.md`.
@@ -70,11 +71,11 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 058 | dados | em andamento (achados da 056: lacunas de teste da redação) |
 | 059 | revisor | em andamento (achados da 057: exceção legítima no `.dockerignore`, diretiva com espaço Unicode, `docs/docker.md`) |
 
 ## Revisões pendentes
 
+- 058 (commit a330338): revisão em andamento desde 2026-12-12.
 - 052 (commit bd378b0): revisão em andamento desde 2026-12-12, às 17h05.
 
 
@@ -210,7 +211,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-058 e 059 em andamento; fila: vazia; revisão 052 em andamento. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+059 em andamento; fila: vazia; revisões 052 e 058 em andamento. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
