@@ -55,6 +55,9 @@ COPY web/ web/
 # one of the development group. Only in the build stages, never in the runtime image.
 COPY deploy/examples/config.yaml deploy/examples/config.yaml
 COPY deploy/dev/config.yaml deploy/dev/config.yaml
+# Read by the tests of internal/log that check docs/logging.md against the code. Only in the
+# build stages, never in the runtime image.
+COPY docs/logging.md docs/logging.md
 COPY --from=web /src/web/dist/ web/dist/
 
 # --- Tests -----------------------------------------------------------------------------

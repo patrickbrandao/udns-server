@@ -129,3 +129,5 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   prefix and content stays; a symbolic link put in place of a log file while it is open is rotated as a link, counted
   with its own size and deleted at the next cleanup, never its target; the log package builds only where
   `O_NOFOLLOW` exists, instead of following links elsewhere.
+- Docker: the image builds again; the tests of the logs read `docs/logging.md`, now the only file of `docs/` let
+  into the build context, and only into the build stages.

@@ -11,6 +11,10 @@
 # its full path, so that nothing else of deploy/ (.env, .env.local, Compose, README) gets in.
 !deploy/examples/config.yaml
 !deploy/dev/config.yaml
+# The page of the logs, read by the tests of internal/log that check that it shows the
+# redaction lists and the memory charged per record: by its full path, so that nothing else
+# of docs/ gets in.
+!docs/logging.md
 
 # Inside the folders let in above, the files that Git ignores stay out too (see .gitignore):
 # a secret or a database left in cmd/, internal/ or web/ must not reach the build or its

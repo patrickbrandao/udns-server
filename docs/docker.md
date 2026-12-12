@@ -81,10 +81,18 @@ The build runs `go vet` and every Go test on Linux, as user 10001 and without ne
 before it compiles the binary: a failing test stops the build. The web interface is built with `npm ci` and
 `npm run build` and embedded in the binary.
 
-The build context is an allowlist, in `.dockerignore`: only `go.mod`, `go.sum`, `cmd/`, `internal/`, `web/` and two
-files of `deploy/` reach the build: the configuration example, `deploy/examples/config.yaml`, and the configuration of
-the development group, `deploy/dev/config.yaml`. The tests read both; neither goes into the image. Nothing else of
-`deploy/` gets in: not `.env`, `.env.local`, the Compose file or the README.
+The build context is an allowlist, in `.dockerignore`: only `go.mod`, `go.sum`, `cmd/`, `internal/`, `web/`, two
+files of `deploy/` and one of `docs/` reach the build. The two files of `deploy/` are the configuration example,
+`deploy/examples/config.yaml`, and the configuration of the development group, `deploy/dev/config.yaml`: the tests
+check that both are valid. The file of `docs/` is [logging.md](logging.md): the tests of `internal/log` check that it
+shows the redaction lists and the memory charged per record as the code has them. None of the three goes into the
+image. Nothing else of `deploy/` or `docs/` gets in: not `.env`, `.env.local`, the Compose file, the READMEs or the
+other pages.
+
+When a new test reads a file outside `cmd/`, `internal/` and `web/`, the build fails in the test stage until that file
+reaches it: add the file by its full path to the allowlist at the top of `.dockerignore` (never a whole folder), copy
+it in the `source` stage of the `Dockerfile` next to the others, and list it here. Then check that
+`docker build --no-cache --target test .` passes.
 
 Inside these folders, the files that Git ignores stay out too. The names below match at any depth and in any case
 (`id_rsa`, `ID_RSA`, `x.key.old`); `.gitignore` and `.dockerignore` list them all:
