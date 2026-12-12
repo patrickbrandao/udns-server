@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 028 entregue (1920b12): arquivo de log nunca aberto através de link simbólico, sobras de sondagem removidas, `Shutdown` repetido devolve o mesmo erro, `keys` redigido, pacote `internal/log` de 140-200 s para 20-43 s.
 - 2026-12-12: tarefa 032 entregue (9ec150b): padrões de segredo em qualquer caixa nos dois arquivos de exclusão, nomes novos e cópias com sufixo, IPC System V fechada por `sysctls`.
 - 2026-12-12: tarefa 030 entregue (2bc626b): verificação de várias linhas linear (262 KB de 50,7 s para 27 ms), valor na linha de baixo da chave recusado, UTF-32 na mensagem, pacote sem asserção de relógio.
 - 2026-12-12: tarefa 029 entregue (d92c873): mensagem final dos logs por fila e por destino, caminho de configuração com caractere de controle recusado, SIGHUP tratado desde o primeiro passo do `serve`, teto da falha de partida reduzido para 5,7 s, cobertura dos processos filhos em pasta própria, campo de log `keys` renomeado para `settings`.
@@ -45,13 +46,14 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | 022 | revisor | despachada em 2026-12-12 |
 | 034 | api | prioridade máxima (segurança); despachada em 2026-12-12 |
 | 036 | api | prioridade máxima (a imagem não constrói); despachada em 2026-12-12 |
-| 028 | dados | despachada em 2026-12-12 |
+| 033 | dados | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
+- 028 (commit 1920b12): revisão despachada em 2026-12-12.
 
 
-A revisar quando chegarem: 022, 028, 034, 036.
+A revisar quando chegarem: 022, 033, 034, 036.
 
 
 Revisão da 032: aprovada com achados, e ACHOU QUE A IMAGEM NÃO CONSTRÓI desde `2bc626b` (030): o teste `TestDeployConfigsValid` lê `deploy/dev/config.yaml`, que fica fora do contexto do build. Severidade alta; virou a tarefa 036, de prioridade máxima. Não reverti a 030: o `make check` do principal passa, a reversão reabriria os achados da 027 e colidiria com a 034 em curso; a correção é de duas linhas em arquivos que ninguém mais edita. Até a 036 entrar, o critério da F0 no Docker não se reproduz de um build limpo. Achados baixos (nomes de segredo ainda fora, pastas `secrets/` e `logs/` de código ignoradas) viraram a 037; teste instável de `cmd/` foi para a 035; construir a imagem no `make check` foi para a 031. Provado com remendo local: três `healthy`, parada em 1,00 a 1,73 s; IPC System V negada e sem como desfazer por namespace; `make check` passou na segunda execução.
@@ -119,7 +121,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(022, 028, 034, 036 em andamento) → 031 (revisor, depois da 022) → 033 (dados, depois da 028) → 035 (api, depois da 034) → 037 (api, depois da 036)
+(022, 033, 034, 036 em andamento) → 031 (revisor, depois da 022) → 035 (api, depois da 034) → 037 (api, depois da 036)
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
