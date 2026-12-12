@@ -38,7 +38,7 @@ unknown key.
 | Address | `host:port`; the host may be omitted to listen on every address | `:53`, `127.0.0.1:2055`, `[::1]:53` |
 | Network | an IP address or a CIDR network | `192.0.2.0/24`, `2001:db8::1` |
 | List | a YAML list in the file; a comma-separated value in a variable | `[stdout, file]`; `stdout,file` |
-| URL | an absolute `https://` or `http://` URL, without user name or password | `https://acme.example.net/dir` |
+| URL | an absolute `https://` or `http://` URL, without user name, password, query (`?`) or fragment (`#`) | `https://acme.example.net/dir` |
 
 An empty address, in the file or in its variable, turns that service off. HTTPS starts only with a certificate file or ACME.
 
@@ -81,7 +81,8 @@ Refused:
 - an unknown key in the file, or an unknown `UDNS_*` variable;
 - a key defined twice, YAML anchors and aliases, and more than one YAML document;
 - an explicit YAML tag that does not match the key, such as `!!binary`, or `!!int` on a name; `!!str` and `!!null`
-  are accepted everywhere, `!!int` on numbers and `!!bool` on booleans;
+  are accepted everywhere, `!!int` on numbers and `!!bool` on booleans; `!!null` with a value, as in `!!null text`,
+  is refused, because YAML would discard the value;
 - a configuration file that is not a regular file;
 - an invalid value, even in the file when a variable overrides it;
 - combinations that make no sense, listed below.
@@ -98,8 +99,19 @@ Refused:
 | `backup.s3.*` | any S3 key requires `endpoint`, `bucket`, `access_key` and `secret_key` |
 | addresses | two services cannot use the same TCP port on overlapping addresses |
 
-Messages never repeat a secret, nor the user name and password of a URL, even one that does not parse. A long value
-is cut in the message. After 50 problems, the rest are only counted, in a last line.
+Messages never repeat a secret. A message about a URL or an address shows at most its scheme and host, even when it
+does not parse: never the user name, password, path, query or fragment. A YAML syntax error gives only the line, the
+column and the kind of error, never text of the file. A long value is cut in the message. After 50 problems, the
+rest are only counted, in a last line.
+
+Quote a value that starts with a YAML special character, such as `!`, `*`, `&`, `%`, `@`, `` ` ``, `|`, `>`, `[`,
+`{`, `"`, `'` or `#`: unquoted, YAML reads it as a tag, an alias, a comment or other syntax. A secret is the usual
+case:
+
+```yaml
+admin:
+  password: "!correct-horse-battery-staple"
+```
 
 Warnings do not stop the server: a missing `backup.key` (no automatic backups), a new group without
 `sync.group_secret`, first administrator credentials on a server without `sync.new_group`, an unused

@@ -22,7 +22,7 @@ const (
 )
 
 // redactedUserinfo replaces the credentials of a URL in messages.
-const redactedUserinfo = "[redacted]@"
+const redactedUserinfo = Redacted + "@"
 
 // head returns the first n bytes of s at most, cut on a character boundary, and
 // the mark to write after them when s was cut.
@@ -49,29 +49,40 @@ func quote(s string) string {
 	return strconv.Quote(first) + mark
 }
 
-// quoteURL is quote for a URL or an address: it never repeats the credentials, valid
-// or not, nor the query.
+// quoteURL is quote for a URL or an address: it repeats at most the scheme and the
+// host, with the port, of a URL valid or not; never the credentials, the path, the
+// query nor the fragment.
 func quoteURL(s string) string {
-	return quote(withoutCredentials(s))
+	return quote(schemeAndHost(s))
 }
 
-// withoutCredentials removes what may hold credentials from a URL or an address,
-// even one that does not parse: everything between the scheme and the last "@"
-// (user and password, which may hold "/", "?" or "#" when typed unescaped), and
-// the query and fragment after the host.
-func withoutCredentials(s string) string {
+// schemeAndHost reduces a URL or an address, even one that does not parse, to its
+// scheme and host. The user and password before an "@" become [redacted]@, and the
+// path, query and fragment become their first character followed by [redacted].
+// When an "@" follows a "/", "?" or "#", it may end a password typed unescaped as
+// well as sit in the path or query: the host cannot be told apart from the
+// credentials, and everything after the scheme is replaced.
+func schemeAndHost(s string) string {
 	start := 0
 	if i := strings.Index(s, "://"); i > 0 && isScheme(s[:i]) {
 		start = i + len("://")
 	}
 	rest := s[start:]
-	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
-		rest = redactedUserinfo + rest[at+1:]
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
 	}
-	if q := strings.IndexAny(rest, "?#"); q >= 0 {
-		rest = rest[:q] + rest[q:q+1] + "[redacted]"
+	host, tail := rest[:end], rest[end:]
+	if strings.Contains(tail, "@") {
+		return s[:start] + Redacted
 	}
-	return s[:start] + rest
+	if at := strings.LastIndexByte(host, '@'); at >= 0 {
+		host = redactedUserinfo + host[at+1:]
+	}
+	if tail != "" {
+		host += tail[:1] + Redacted
+	}
+	return s[:start] + host
 }
 
 // isScheme reports whether s is a URL scheme: a letter followed by letters, digits,

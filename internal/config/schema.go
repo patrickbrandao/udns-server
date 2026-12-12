@@ -267,8 +267,8 @@ func checkBackupKey(s string) error {
 	return err
 }
 
-// checkS3Endpoint accepts the URL of the S3 service. Credentials go in their own
-// keys, which are secrets.
+// checkS3Endpoint accepts the URL of the S3 service, without query nor fragment.
+// Credentials go in their own keys, which are secrets.
 func checkS3Endpoint(s string) (string, error) {
 	v, err := parseURL(s)
 	if errors.Is(err, errURLCredentials) {

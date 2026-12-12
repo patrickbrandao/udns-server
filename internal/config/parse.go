@@ -248,8 +248,13 @@ func parseClock(s string) (ClockTime, error) {
 // shown with the configuration.
 var errURLCredentials = errors.New("the URL must not contain a user name or password")
 
-// parseURL reads an absolute http or https URL, without credentials. Messages never
-// repeat the credentials, even of a URL that does not parse.
+// errURLQuery refuses a URL with a query or a fragment, which may hold a token and
+// would then be shown with the configuration (D-0053).
+var errURLQuery = errors.New("the URL must not contain a query or a fragment (the parts after \"?\" or \"#\")")
+
+// parseURL reads an absolute http or https URL, without credentials, query nor
+// fragment. Messages repeat at most the scheme and the host, even of a URL that does
+// not parse.
 func parseURL(s string) (string, error) {
 	u, err := url.Parse(s)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
@@ -257,6 +262,11 @@ func parseURL(s string) (string, error) {
 	}
 	if u.User != nil {
 		return "", errURLCredentials
+	}
+	// In a URL that parses, "?" and "#" can only start the query and the fragment;
+	// a final "?" or "#" with nothing after it is refused too.
+	if strings.ContainsAny(s, "?#") {
+		return "", errURLQuery
 	}
 	return s, nil
 }

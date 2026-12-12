@@ -28,3 +28,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   other empty variables still count as not set.
 - Web interface: the page is sent with `Cache-Control: no-store`, since it carries a new nonce in each response, and
   the nonce goes in at an exact marker in the page.
+- Configuration: YAML errors never repeat text of the file, such as an unquoted secret read as a tag or an alias;
+  `https.acme.directory` and `backup.s3.endpoint` refuse a query or fragment; URL errors show at most the scheme and
+  host; an explicit `!!null` tag with a value is refused.

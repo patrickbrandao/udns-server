@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -161,10 +162,13 @@ func (l *loader) readFile(path string, explicit bool) {
 		if yaml.Unmarshal(data, &first) == nil && first.Kind == 0 {
 			return
 		}
-		l.problem(path, "", "invalid YAML: %v", err)
+		where, msg := syntaxProblem(path, data, err)
+		l.problem(where, "", "%s", msg)
 		return
 	}
-	if len(doc.Content) == 0 || (doc.Content[0].Kind == yaml.ScalarNode && doc.Content[0].Tag == "!!null") {
+	// A document with only null sets nothing; walk refuses "!!null text".
+	if len(doc.Content) == 0 || (doc.Content[0].Kind == yaml.ScalarNode && doc.Content[0].Tag == "!!null" &&
+		!nullWithValue(doc.Content[0])) {
 		return
 	}
 	l.walk(path, doc.Content[0], "")
@@ -203,6 +207,10 @@ func position(path string, n *yaml.Node) string {
 // walk reads one mapping of the file.
 func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 	if n.Kind != yaml.MappingNode {
+		if nullWithValue(n) {
+			l.problem(position(path, n), prefix, "%s", errNullWithValue)
+			return
+		}
 		what := prefix
 		if what == "" {
 			what = "the top level"
@@ -239,7 +247,7 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 			if !l.checkTag(path, key, v, "!!map", "!!null") {
 				continue
 			}
-			if v.Kind == yaml.ScalarNode && v.Tag == "!!null" {
+			if v.Kind == yaml.ScalarNode && v.Tag == "!!null" && !nullWithValue(v) {
 				continue
 			}
 			l.walk(path, v, key)
@@ -287,6 +295,10 @@ func (l *loader) fileValue(path, key string, f *field, k, v *yaml.Node) {
 			allowed = append(allowed, f.tag)
 		}
 		if !l.checkTag(path, key, v, allowed...) {
+			return
+		}
+		if nullWithValue(v) {
+			l.problem(position(path, v), key, "%s", errNullWithValue)
 			return
 		}
 		if v.Tag != "!!null" {
@@ -472,13 +484,103 @@ func (l *loader) readSecretFile(path string) (string, error) {
 }
 
 // checkTag refuses an explicit YAML tag, such as !!binary or !!int, other than the
-// allowed ones; a value without an explicit tag is always accepted here.
+// allowed ones; a value without an explicit tag is always accepted here. The message
+// never repeats the tag: an unquoted secret that starts with "!" is read as one.
 func (l *loader) checkTag(path, key string, n *yaml.Node, allowed ...string) bool {
 	if n.Style&yaml.TaggedStyle == 0 || slices.Contains(allowed, n.Tag) {
 		return true
 	}
-	l.problem(position(path, n), key, "the YAML tag %s does not match the type of the key; remove it", quote(n.Tag))
+	l.problem(position(path, n), key, "the value has a YAML tag that does not match the type of the key; "+
+		"remove the tag, or quote the value if it starts with \"!\"")
 	return false
+}
+
+// errNullWithValue refuses a value marked with an explicit !!null tag, which YAML
+// would otherwise discard.
+const errNullWithValue = "the value has the YAML tag !!null, which discards it; remove the tag, " +
+	"or quote the value if it starts with \"!\""
+
+// nullWithValue reports whether n is a scalar with an explicit !!null tag and a
+// value, as in "!!null text".
+func nullWithValue(n *yaml.Node) bool {
+	return n.Kind == yaml.ScalarNode && n.Tag == "!!null" && n.Style&yaml.TaggedStyle != 0 && n.Value != ""
+}
+
+// syntaxProblem describes an error of the YAML reader with its position and a text
+// of its own. It never repeats the text of the reader, which may quote the file: an
+// unquoted secret that starts with "*", for example, is read as an alias and
+// named in the error.
+func syntaxProblem(path string, data []byte, err error) (where, msg string) {
+	where = path
+	var le *yaml.LoadError
+	if !errors.As(err, &le) {
+		return where, "invalid YAML"
+	}
+	line, col := le.Mark.Line, le.Mark.Column
+	switch le.Stage {
+	case yaml.ReaderStage:
+		msg = "invalid YAML: the file is not UTF-8 text, or holds a character that YAML does not allow, " +
+			"such as a control character"
+		if line <= 0 {
+			line, col = badCharacter(data)
+		}
+	case yaml.ScannerStage:
+		msg = "invalid YAML syntax; check quotes and indentation, and quote a value that starts with " +
+			"a special character, such as *, &, !, %, @, `, | or >"
+	case yaml.ParserStage:
+		msg = "invalid YAML structure; check indentation, brackets and braces, and quote a value that " +
+			"starts with a special character, such as *, &, !, [ or {"
+	case yaml.ComposerStage:
+		msg = "invalid YAML: anchors and aliases are not supported; quote a value that starts with * or &"
+	default:
+		msg = "invalid YAML"
+		if le.Stage == yaml.ConstructorStage && manyDocuments(data) {
+			msg = "invalid YAML: the file holds more than one document"
+		}
+	}
+	if line > 0 {
+		where = fmt.Sprintf("%s:%d:%d", path, line, col)
+	}
+	return where, msg
+}
+
+// badCharacter returns the line and column of the first character that YAML does not
+// allow, or 0, 0 when there is none.
+func badCharacter(data []byte) (line, col int) {
+	line, col = 1, 1
+	for len(data) > 0 {
+		r, size := utf8.DecodeRune(data)
+		if (r == utf8.RuneError && size == 1) || !yamlPrintable(r) {
+			return line, col
+		}
+		data = data[size:]
+		if r == '\n' {
+			line, col = line+1, 1
+		} else {
+			col++
+		}
+	}
+	return 0, 0
+}
+
+// yamlPrintable reports whether YAML allows r in a file (YAML 1.2, section 5.1). A
+// byte order mark is allowed too.
+func yamlPrintable(r rune) bool {
+	switch {
+	case r == '\t' || r == '\n' || r == '\r' || r == 0x85:
+		return true
+	case r >= 0x20 && r <= 0x7e:
+		return true
+	case r >= 0xa0 && r <= 0xd7ff, r >= 0xe000 && r <= 0xfffd, r >= 0x10000 && r <= 0x10ffff:
+		return true
+	}
+	return false
+}
+
+// manyDocuments reports whether data holds more than one YAML document.
+func manyDocuments(data []byte) bool {
+	var docs []yaml.Node
+	return yaml.Load(data, &docs, yaml.WithAllDocuments()) == nil && len(docs) > 1
 }
 
 // notRegularError says what a path that should be a regular file is instead.
