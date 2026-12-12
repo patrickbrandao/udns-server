@@ -22,11 +22,11 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 001 (commit fcfdac0): revisão despachada em 2026-12-11.
+Nenhuma. Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008.
 
 ## Fila da fase
 
-(002, 003, 004, 006 em paralelo) → 005 → 007. Pendente de tarefa: README.md ainda diz que não há código (arquivo comum).
+(002, 003, 004, 006 em paralelo) → 008 (depois da 003) → 005 → 007.
 
 ## Pendências
 

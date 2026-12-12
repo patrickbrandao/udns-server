@@ -6,7 +6,7 @@ reservada-em:
 papel: api
 fase: F0
 spec: specs/016-configuracao-e-cli.md
-depende-de: ["003", "004"]
+depende-de: ["003", "004", "008"]
 arquivos: [cmd/, internal/metrics/]
 ---
 
