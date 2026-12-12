@@ -8,3 +8,4 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 ### Added
 
 - Initial specifications, decisions and plan.
+- `udns-server version` command, showing version, commit and platform as text or JSON (`--json`).

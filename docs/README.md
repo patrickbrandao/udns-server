@@ -3,3 +3,5 @@
 User documentation for operators, administrators and developers, derived from the [specifications](../specs/INDEX.md).
 
 There is nothing to install yet. Pages are added along with each feature.
+
+- [Command line](cli.md)
