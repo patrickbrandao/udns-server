@@ -14,7 +14,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| — | — | — |
+| 001 | api | despachada em 2026-12-11; aguardando entrega |
 
 ## Revisões pendentes
 
