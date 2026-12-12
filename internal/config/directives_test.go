@@ -94,3 +94,67 @@ func TestYAMLDirectiveOf(t *testing.T) {
 		}
 	}
 }
+
+// TestNonSpecificTagOnEveryNode reproduces the review of task 035: the tag "!" was
+// refused only on a value, and a key, a section, a list or the whole document with it
+// was accepted. It is refused on every node (task 043).
+func TestNonSpecificTagOnEveryNode(t *testing.T) {
+	for _, tt := range []struct{ yaml, where, key, msg string }{
+		{"! data_dir: /srv/a\n", "config.yaml:1:1", "", "keys must be plain names"},
+		{"log:\n  ! level: info\n", "config.yaml:2:3", "log", "keys must be plain names"},
+		{"{! data_dir: /srv/a}\n", "config.yaml:1:2", "", "keys must be plain names"},
+		{"log: !\n  level: info\n", "config.yaml:1:6", "log", errTagMismatch},
+		{"log: !\n", "config.yaml:1:6", "log", errTagMismatch},
+		{"--- !\nlog:\n  level: info\n", "config.yaml:1:5", "", errTagMismatch},
+		{"!\nlog:\n  level: info\n", "config.yaml:1:1", "", errTagMismatch},
+		{"! {data_dir: /srv/a}\n", "config.yaml:1:1", "", errTagMismatch},
+		{"--- !\n", "config.yaml:1:5", "", errTagMismatch},
+		{"http:\n  trusted_proxies: ! [10.0.0.0/8]\n", "config.yaml:2:20", "http.trusted_proxies", errTagMismatch},
+		{"http:\n  trusted_proxies: !\n    - 10.0.0.0/8\n", "config.yaml:2:20", "http.trusted_proxies", errTagMismatch},
+		{"http:\n  trusted_proxies: [! 10.0.0.0/8]\n", "config.yaml:2:21", "http.trusted_proxies", errTagMismatch},
+	} {
+		_, err := load(t, tt.yaml, nil)
+		if p := problems(t, err); len(p) != 1 {
+			t.Errorf("%q: %v", tt.yaml, err)
+			continue
+		}
+		problemAt(t, err, tt.where, tt.key, tt.msg)
+	}
+	// The same documents without the tag, or with !!map and !!seq, are accepted.
+	for _, text := range []string{
+		"data_dir: /srv/a\n", "log: !!map\n  level: info\n", "--- !!map\nlog:\n  level: info\n",
+		"http:\n  trusted_proxies: !!seq [10.0.0.0/8]\n", "log: !!null\n",
+	} {
+		mustLoad(t, text, nil)
+	}
+}
+
+// TestYAMLDirectiveOutOfPlace reproduces the review of task 035: a single %YAML 1.1
+// after the start of the document was reported as repeated. The message says where the
+// directive belongs.
+func TestYAMLDirectiveOutOfPlace(t *testing.T) {
+	for _, tt := range []struct{ yaml, where, msg string }{
+		{"data_dir: /srv/a\n%YAML 1.1\n", "config.yaml:2:1", errYAMLDirectivePlace},
+		{"data_dir: /srv/a\n%YAML 1.1\n---\nlog:\n  level: info\n", "config.yaml:2:1", errYAMLDirectivePlace},
+		{"%YAML 1.1\n---\ndata_dir: /srv/a\n%YAML 1.1\n---\nlog:\n  level: info\n", "config.yaml:4:1", errYAMLDirectivePlace},
+		{"log:\n  level: info\n%YAML 1.1 # one directive only\n", "config.yaml:3:1", errYAMLDirectivePlace},
+		{"# a comment\n\n%YAML 1.1\n%YAML 1.1\n---\ndata_dir: /srv/a\n", "config.yaml:4:1", errYAMLDirectiveRepeated},
+		{"%YAML 1.1\n%TAG !e! tag:example.net,2000:\n%YAML 1.1\n---\ndata_dir: /srv/a\n", "config.yaml:3:1",
+			errYAMLDirectiveRepeated},
+		{"data_dir: /srv/a\n%YAML 1.2\n", "config.yaml:2:1", errYAMLVersion},
+	} {
+		_, err := load(t, tt.yaml, nil)
+		if p := problems(t, err); len(p) != 1 || !strings.HasSuffix(p[0].Where, tt.where) || p[0].Message != tt.msg {
+			t.Errorf("%q: %v", tt.yaml, err)
+		}
+	}
+}
+
+func TestRepeatedDirective(t *testing.T) {
+	s := newFileText([]byte("# x\n%YAML 1.1\n\n%TAG ! x\n%YAML 1.1\nk: v\n%YAML 1.1\n...\n%YAML 1.1\n%YAML 1.1\n"))
+	for line, want := range map[int]bool{1: false, 2: false, 3: true, 5: true, 6: true, 7: false, 9: false, 10: true} {
+		if got := s.repeatedDirective(line); got != want {
+			t.Errorf("line %d: %v, want %v", line, got, want)
+		}
+	}
+}

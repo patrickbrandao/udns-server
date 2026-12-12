@@ -1,8 +1,6 @@
 package main
 
 import (
-	"unicode/utf8"
-
 	"github.com/patrickbrandao/udns-server/internal/config"
 )
 
@@ -16,30 +14,16 @@ const unsafePathReason = "the path of the configuration file holds a control cha
 
 // unsafePath reports whether a path of the configuration file must be refused: it is
 // not UTF-8 text, or holds a control character (C0, tab included, DEL or C1), a line or
-// paragraph separator, a mark that changes the direction of the text, or an invisible
-// format character (D-0053). The path shows up in messages, in the source of every key
-// read from the file and in the logs, where such a character could forge a line, drive
-// the terminal or hide in the path.
+// paragraph separator, a mark that changes the direction of the text, or a code point
+// ignorable by default, such as a format character or a variation selector (D-0053).
+// The path shows up in messages, in the source of every key read from the file and in
+// the logs, where such a character could forge a line, drive the terminal or hide in
+// the path.
 //
-// It applies the rule that internal/config applies to the values of keys that are not
-// secret; TestUnsafePathMatchesConfig keeps the two in step.
+// It is the rule that internal/config applies to the values of keys that are not
+// secret, and to the paths of secret files; TestUnsafePathMatchesConfig checks it.
 func unsafePath(s string) bool {
-	if !utf8.ValidString(s) {
-		return true
-	}
-	for _, r := range s {
-		switch {
-		case r < 0x20, r >= 0x7f && r <= 0x9f:
-			return true
-		case r == 0x2028, r == 0x2029:
-			return true
-		case r == 0x061c, r == 0x200e, r == 0x200f, r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
-			return true
-		case r == 0xfeff, r >= 0x200b && r <= 0x200d, r == 0x2060, r == 0x00ad, r == 0x180e:
-			return true
-		}
-	}
-	return false
+	return config.UnsafeText(s)
 }
 
 // loadConfig reads the configuration for a command, from the --config value path

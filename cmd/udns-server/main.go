@@ -63,8 +63,13 @@ type system struct {
 	hostname       func() (string, error)
 	profile        config.Profile
 
-	// stderrMu keeps whole the messages that warnf writes from its goroutines.
-	stderrMu sync.Mutex
+	// stderrMu keeps whole the messages that warnf writes from its goroutines, and
+	// stdoutMu the help of serve (flagSet.parse).
+	stderrMu, stdoutMu sync.Mutex
+
+	// park keeps the signals subscribed once serve has released them (parked).
+	park     chan os.Signal
+	parkOnce sync.Once
 
 	// notify and stopNotify subscribe to signals, as signal.Notify and signal.Stop.
 	notify     func(c chan<- os.Signal, sig ...os.Signal)
@@ -74,6 +79,8 @@ type system struct {
 	// exit ends the process at once; used only when shutdown overruns its limit.
 	exit func(code int)
 	now  func() time.Time
+	// newTimer starts the timers of the waits for the standard error, as time.NewTimer.
+	newTimer func(time.Duration) *time.Timer
 	// shutdownLimit bounds the whole shutdown of serve.
 	shutdownLimit time.Duration
 	// startWait bounds the wait for the message of a failed start of serve.
@@ -105,6 +112,7 @@ func newSystem(stdout, stderr io.Writer) *system {
 		ignore:        signal.Ignore,
 		exit:          os.Exit,
 		now:           time.Now,
+		newTimer:      time.NewTimer,
 		shutdownLimit: shutdownLimit,
 		startWait:     startErrorWait,
 		stderrWait:    stderrWait,
@@ -261,10 +269,13 @@ type flagSet struct {
 	about   string // what the command does, one sentence
 	options [][2]string
 	// bounded makes a usage error wait at most system.startWait for the standard error,
-	// as serve needs; other commands write it as any command line tool does.
+	// and the help wait for the standard output only until stop is closed, as serve
+	// needs: it has subscribed to the signals, which then no longer end the process by
+	// themselves (task 043). Other commands write both as any command line tool does,
+	// and a signal has its default effect.
 	bounded bool
-	// stop is closed by SIGTERM or SIGINT, which ends that wait; nil makes the wait
-	// subscribe by itself.
+	// stop is closed by SIGTERM or SIGINT, which ends those waits; nil makes the wait of
+	// a usage error subscribe by itself.
 	stop <-chan struct{}
 }
 
@@ -300,6 +311,14 @@ func (f *flagSet) parse(sys *system, args []string) (code int, done bool) {
 	var msg strings.Builder
 	if err := f.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			if f.bounded && f.stop != nil {
+				// A standard output that nobody reads, such as a full pipe, must not keep
+				// the process past SIGTERM or SIGINT (D-0053).
+				var b strings.Builder
+				f.usage(&b)
+				sys.writeTo(&sys.stdoutMu, sys.stdout, 0, f.stop, b.String())
+				return exitOK, true
+			}
 			f.usage(sys.stdout)
 			return exitOK, true
 		}

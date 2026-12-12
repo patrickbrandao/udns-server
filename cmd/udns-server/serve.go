@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,8 +38,9 @@ const (
 	// startErrorWait bounds the wait for the message of a failed start, such as an
 	// invalid configuration or an incorrect option. No shutdown limit runs yet, and that
 	// message is the only report of the failure, so it waits longer than stderrWait for a
-	// slow standard error; SIGTERM or SIGINT ends the wait at once, even when it arrived
-	// earlier in the start.
+	// slow standard error. SIGTERM or SIGINT, even when it arrived earlier in the start,
+	// cuts the wait for a standard error that is stuck to stderrWait more; the message is
+	// always tried (task 043).
 	startErrorWait = 5 * time.Second
 )
 
@@ -168,7 +170,9 @@ func (s *server) run(ctx context.Context) int {
 	}
 
 	srv, addr, serveErr, err := s.startMetrics(ctx)
-	if err != nil && ctx.Err() == nil {
+	if err != nil && !interrupted(ctx, err) {
+		// A real failure, such as an address in use, is one even when a shutdown was
+		// requested meanwhile: the exit code, the message and the record say so (D-0053).
 		s.logger.Error("cannot start the metrics endpoint", ulog.String("error", err.Error()))
 		// The logs are written while the message waits for the standard error, not after
 		// it, so that a failed start with both outputs stuck ends after one wait, not two.
@@ -185,8 +189,8 @@ func (s *server) run(ctx context.Context) int {
 	}
 
 	// A shutdown requested during the start, such as while the host name of
-	// metrics.listen was being resolved, skips the wait: err then only says that the
-	// start was interrupted.
+	// metrics.listen was being resolved, skips the wait: err, if any, only says that
+	// the start was interrupted.
 	code := exitOK
 	sig := s.sigs.endStart()
 	if sig == nil {
@@ -219,6 +223,13 @@ func (s *server) run(ctx context.Context) int {
 		ulog.Duration("uptime_ms", sys.now().Sub(s.start)))
 	s.flushLogs(base)
 	return code
+}
+
+// interrupted reports whether err only says that the start was interrupted by the
+// shutdown request that ended ctx, such as a lookup of the host name of metrics.listen
+// cut short by SIGTERM, and is no failure of its own.
+func interrupted(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && errors.Is(err, context.Canceled)
 }
 
 // wait serves until SIGTERM or SIGINT, which it returns with exitOK, or until the
@@ -431,8 +442,8 @@ func (s *system) warnf(wait time.Duration, format string, a ...any) bool {
 // startErrorf reports why serve did not start, as warnf does, but waits up to
 // s.startWait: a slow standard error, such as a journal that catches up or a pipe
 // reader that comes back, still gets the only report of the failure. stop, closed by
-// SIGTERM or SIGINT, ends the wait at once, even when it was closed before; SIGHUP
-// changes nothing. stop comes from the subscription of serve, or is nil outside serve,
+// SIGTERM or SIGINT, cuts the wait to s.stderrWait more, even when it was closed
+// before (writeTo); SIGHUP changes nothing. stop comes from the subscription of serve, or is nil outside serve,
 // such as for an invalid build profile: then the wait subscribes by itself, SIGHUP
 // included, so that SIGHUP does not end the process.
 func (s *system) startErrorf(stop <-chan struct{}, format string, a ...any) bool {
@@ -447,22 +458,50 @@ func (s *system) startErrorf(stop <-chan struct{}, format string, a ...any) bool
 // writeStderr writes msg to the standard error and waits for the write until wait
 // passes or stop, when not nil, is closed. It reports whether msg was written in time.
 func (s *system) writeStderr(wait time.Duration, stop <-chan struct{}, msg string) bool {
+	return s.writeTo(&s.stderrMu, s.stderr, wait, stop, msg)
+}
+
+// writeTo writes msg to w, holding mu, and waits for the write until wait passes, if
+// wait is above zero, or stop, when not nil, is closed. It reports whether msg was
+// written in time. The write is always tried, even when stop was closed before: stop
+// only cuts short the wait for an output that is stuck, which gets s.stderrWait more,
+// within wait, to take msg (task 043). A write still blocked goes on in its goroutine
+// and ends with the process.
+func (s *system) writeTo(mu *sync.Mutex, w io.Writer, wait time.Duration, stop <-chan struct{}, msg string) bool {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.stderrMu.Lock()
-		defer s.stderrMu.Unlock()
-		_, _ = io.WriteString(s.stderr, msg) // nowhere else to report a failure
+		mu.Lock()
+		defer mu.Unlock()
+		_, _ = io.WriteString(w, msg) // nowhere else to report a failure
 	}()
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
+	var limit <-chan time.Time
+	if wait > 0 {
+		timer := s.newTimer(wait)
+		defer timer.Stop()
+		limit = timer.C
+	}
 	select {
 	case <-done:
 		return true
-	case <-timer.C:
+	case <-limit:
+		return written(done)
 	case <-stop: // never ready when stop is nil
 	}
-	// A write that ended at the same moment still counts.
+	grace := s.newTimer(s.stderrWait)
+	defer grace.Stop()
+	select {
+	case <-done:
+		return true
+	case <-limit:
+	case <-grace.C:
+	}
+	return written(done)
+}
+
+// written reports whether the write that closes done has ended: one that ended at the
+// same moment as a wait still counts.
+func written(done <-chan struct{}) bool {
 	select {
 	case <-done:
 		return true

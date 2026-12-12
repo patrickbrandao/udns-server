@@ -26,11 +26,7 @@
 set -eu
 
 # One path per line, relative to the repository root.
-#   internal/metrics/process_other.go  //go:build !unix: darwin and linux are unix, so no
-#                                      checked platform builds it; task for the role api,
-#                                      opened from task 031
 exceptions='
-internal/metrics/process_other.go
 '
 
 if [ "$#" -ne 0 ]; then

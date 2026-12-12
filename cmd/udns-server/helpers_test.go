@@ -46,7 +46,10 @@ type testEnv struct {
 	subs     map[chan<- os.Signal][]os.Signal
 	notified []os.Signal
 	ignored  []os.Signal
-	exits    []int
+	// events lists the calls to notify, stopNotify and ignore, in order, as
+	// "notify SIGTERM,SIGINT", "stop SIGTERM,SIGINT" or "ignore SIGPIPE".
+	events []string
+	exits  []int
 	// freeListen is set when UDNS_METRICS_LISTEN comes from freePort.
 	freeListen bool
 }
@@ -82,16 +85,19 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 		defer e.mu.Unlock()
 		e.subs[c] = append(e.subs[c], sig...)
 		e.notified = append(e.notified, sig...)
+		e.events = append(e.events, "notify "+signalNames(sig))
 	}
 	sys.stopNotify = func(c chan<- os.Signal) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
+		e.events = append(e.events, "stop "+signalNames(e.subs[c]))
 		delete(e.subs, c)
 	}
 	sys.ignore = func(sig ...os.Signal) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		e.ignored = append(e.ignored, sig...)
+		e.events = append(e.events, "ignore "+signalNames(sig))
 	}
 	sys.exit = func(code int) {
 		e.mu.Lock()
@@ -151,11 +157,33 @@ func (e *testEnv) subscribed() bool {
 }
 
 // released reports whether every subscription to signals has ended, after at least
-// one.
+// one, and SIGTERM, SIGINT and SIGHUP stay parked until the process ends (task 043).
 func (e *testEnv) released() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return len(e.notified) > 0 && len(e.subs) == 0
+	park := (chan<- os.Signal)(e.sys.park)
+	for c := range e.subs {
+		if c != park {
+			return false
+		}
+	}
+	return len(e.notified) > 0 && signalNames(e.subs[park]) == "SIGTERM,SIGINT,SIGHUP"
+}
+
+// signalNames joins the names of signals with commas.
+func signalNames(list []os.Signal) string {
+	names := make([]string, 0, len(list))
+	for _, sig := range list {
+		names = append(names, signalName(sig))
+	}
+	return strings.Join(names, ",")
+}
+
+// signalEvents returns a copy of events.
+func (e *testEnv) signalEvents() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.events)
 }
 
 func (e *testEnv) run(args ...string) int {

@@ -308,6 +308,12 @@ func position(path string, n *yaml.Node) string {
 
 // walk reads one mapping of the file.
 func (l *loader) walk(path string, n *yaml.Node, prefix string) {
+	if bareTag(n) {
+		// As in "--- !" or "! " before the first key: the tag of the whole document.
+		// The tag of a section is refused by checkTag before its walk.
+		l.problem(position(path, n), prefix, "%s", errTagMismatch)
+		return
+	}
 	if n.Kind != yaml.MappingNode {
 		if nullWithValue(n) {
 			l.problem(position(path, n), prefix, "%s", errNullWithValue)
@@ -324,7 +330,7 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 	seen := map[string]*yaml.Node{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k, v := n.Content[i], n.Content[i+1]
-		if k.Kind != yaml.ScalarNode || (k.Style&yaml.TaggedStyle != 0 && k.Tag != "!!str") {
+		if k.Kind != yaml.ScalarNode || (k.Style&yaml.TaggedStyle != 0 && k.Tag != "!!str") || bareTag(k) {
 			l.problem(position(path, k), prefix, "keys must be plain names")
 			continue
 		}
@@ -371,10 +377,9 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 // starts.
 func (l *loader) oneLine(path, key string, parent, n *yaml.Node) bool {
 	switch {
-	case n.Tag == "!":
-		// The non-specific tag "!", as in "data_dir: ! /srv/a", which the YAML reader
-		// does not mark as a tag: the node starts at the tag, and the rule of one line
-		// cannot tell where the value starts. No key needs it (task 035).
+	case bareTag(n):
+		// As in "data_dir: ! /srv/a": the node starts at the tag, and the rule of one
+		// line cannot tell where the value starts (task 035).
 		l.problem(position(path, n), key, "%s", errTagMismatch)
 	case l.src.spans(n):
 		l.problem(position(path, n), key, "%s", errSpansLines)
@@ -406,6 +411,11 @@ const errBelowDash = "the list item starts on a line below its \"-\", which no k
 // could forge a line of the output, drive the terminal or hide in the value.
 const errUnsafeText = "the value holds a control character, a line break, an invisible character or a mark that " +
 	"changes the direction of the text, or is not UTF-8 text; remove it"
+
+// errUnsafePath refuses the path of a secret file with a character that unsafeText
+// refuses, after "the path of the secret file named by X".
+const errUnsafePath = "holds a control character, a line break, an invisible character or a mark that changes " +
+	"the direction of the text, or is not UTF-8 text; it is not shown"
 
 // unknownKey refuses a key of the file that is neither a key nor a section, without
 // repeating its name.
@@ -625,6 +635,17 @@ func (l *loader) setFrom(f *field, v value, source string) {
 		}
 	}
 	if v.secretFile != "" {
+		// The path of a secret file is not a secret: it follows the rule of the values
+		// that are not secret, and is never shown either (D-0053, task 043). The path as
+		// given is checked: the text of the _file key, or the variable.
+		given := v.text
+		if given == "" {
+			given = v.secretFile
+		}
+		if unsafeText(given) {
+			l.problem(v.where, f.key, "the path of the secret file named by %s %s", v.fileForm, errUnsafePath)
+			return
+		}
 		text, err := l.readSecretFile(v.secretFile, v.fileForm)
 		if err != nil {
 			l.problem(v.where, f.key, "%v", err)
@@ -736,14 +757,23 @@ func fileError(err error) string {
 }
 
 // checkTag refuses an explicit YAML tag, such as !!binary or !!int, other than the
-// allowed ones; a value without an explicit tag is always accepted here. The message
-// never repeats the tag: an unquoted secret that starts with "!" is read as one.
+// allowed ones, and the non-specific tag "!" (bareTag); a value without an explicit
+// tag is always accepted here. The message never repeats the tag: an unquoted secret
+// that starts with "!" is read as one.
 func (l *loader) checkTag(path, key string, n *yaml.Node, allowed ...string) bool {
-	if n.Style&yaml.TaggedStyle == 0 || slices.Contains(allowed, n.Tag) {
+	if !bareTag(n) && (n.Style&yaml.TaggedStyle == 0 || slices.Contains(allowed, n.Tag)) {
 		return true
 	}
 	l.problem(position(path, n), key, "%s", errTagMismatch)
 	return false
+}
+
+// bareTag reports whether n has the non-specific tag "!", which the YAML reader does
+// not mark as a tag (yaml.TaggedStyle), on a value, a list, a section, a key or the
+// whole document. No node of the configuration needs it, and it is refused on all of
+// them (tasks 035 and 043).
+func bareTag(n *yaml.Node) bool {
+	return n.Tag == "!"
 }
 
 // errTagMismatch refuses a value with an explicit YAML tag that no key accepts.
@@ -796,11 +826,16 @@ func syntaxProblem(path string, src *fileText, err error) (where, msg string) {
 	case yaml.ParserStage:
 		msg = "invalid YAML structure; check indentation, brackets and braces, and quote a value that " +
 			"starts with a special character, such as *, &, !, [ or {"
-		// The reader accepts only "%YAML 1.1", once (task 035).
+		// The reader accepts only "%YAML 1.1", once, before the document (tasks 035 and
+		// 043).
 		if version, ok := src.yamlDirective(line); ok {
-			msg = errYAMLVersion
-			if version == "1.1" {
+			switch {
+			case version != "1.1":
+				msg = errYAMLVersion
+			case src.repeatedDirective(line):
 				msg = errYAMLDirectiveRepeated
+			default:
+				msg = errYAMLDirectivePlace
 			}
 		}
 	case yaml.ComposerStage:
@@ -817,12 +852,15 @@ func syntaxProblem(path string, src *fileText, err error) (where, msg string) {
 	return where, msg
 }
 
-// errYAMLVersion and errYAMLDirectiveRepeated refuse a %YAML directive that the YAML
-// reader does not accept. They never repeat the text of the directive.
+// errYAMLVersion, errYAMLDirectiveRepeated and errYAMLDirectivePlace refuse a %YAML
+// directive that the YAML reader does not accept. They never repeat the text of the
+// directive.
 const (
 	errYAMLVersion = "invalid YAML: the %YAML directive names a version that is not accepted; remove the " +
 		"directive, or write %YAML 1.1"
 	errYAMLDirectiveRepeated = "invalid YAML: the %YAML directive is repeated; keep a single one"
+	errYAMLDirectivePlace    = "invalid YAML: the %YAML directive comes after the start of the document; " +
+		"write it on the first lines of the file, before any key and before ---, or remove it"
 )
 
 // badCharacter returns the line and column of the first character of src that YAML

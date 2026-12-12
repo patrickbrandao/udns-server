@@ -23,7 +23,11 @@ type signals struct {
 	// endStart: every wait of the start and of a failed start ends with it, and
 	// stopSignal tells which signal it was.
 	ctx context.Context
-	// release ends the subscription; it may be called more than once.
+	// release ends the subscription; it may be called more than once. It is called as
+	// the process ends: from then on, SIGTERM, SIGINT and SIGHUP go to the parked
+	// channel of the system, which nobody reads, never back to their default effect,
+	// which would end the process by the signal instead of with its exit code (task
+	// 043).
 	release func()
 
 	cancel  context.CancelCauseFunc
@@ -56,6 +60,11 @@ func (s *system) subscribe() *signals {
 	var released sync.Once
 	sg.release = func() {
 		released.Do(func() {
+			// Parked first, then unsubscribed: the signals keep a subscription all along,
+			// so the runtime never hands them back to their default effect, not even for
+			// an instant. signal.Ignore would: it drops the handler of the runtime before
+			// the signal is ignored, and a signal in between ended the process (task 043).
+			s.notify(s.parked(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 			s.stopNotify(sg.stop)
 			s.stopNotify(sg.reload)
 			sg.endStart()
@@ -63,6 +72,14 @@ func (s *system) subscribe() *signals {
 		})
 	}
 	return sg
+}
+
+// parked returns the channel that keeps SIGTERM, SIGINT and SIGHUP subscribed after a
+// subscription ends, until the process ends. Nobody reads it; a signal that finds it
+// full is dropped, as signal.Notify does.
+func (s *system) parked() chan os.Signal {
+	s.parkOnce.Do(func() { s.park = make(chan os.Signal, 1) })
+	return s.park
 }
 
 // endStart ends the watch of the start: from then on, a shutdown request waits in

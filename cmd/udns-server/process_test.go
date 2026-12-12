@@ -495,24 +495,40 @@ func TestProcessBrokenPipe(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// The reload record goes to both destinations. Once the stdout destination
-			// has handled as many records as service.log holds, it has tried to write the
-			// reload record to the broken pipe.
-			if err := c.cmd.Process.Signal(syscall.SIGHUP); err != nil {
-				t.Fatal(err)
-			}
+			// Each SIGHUP logs a reload record, which goes to both destinations. Once the
+			// stdout destination has handled as many records as service.log holds, it has
+			// tried to write the last reload record to the broken pipe. That write fails, and
+			// is counted as failed, as soon as no process holds the read end of the pipe. A
+			// child that another test is starting at that moment may still hold a copy of it,
+			// between its fork and its exec, which closes it: the write then fills the buffer
+			// of the pipe, and is written. So a new SIGHUP is sent each time the previous
+			// reload record was handled without a failure, until one is counted (task 043:
+			// with a single SIGHUP, the test failed now and then on a loaded machine).
+			//
 			// The counters come from the running process, after the write to the broken
 			// pipe returned: had SIGPIPE ended the process, the write would never have been
 			// counted. No sleep is needed to see that it survived.
-			waitFor(t, startTimeout, "a write to the broken standard output", func() bool {
+			reloads := 0
+			waitFor(t, startTimeout, "a failed write to the broken standard output", func() bool {
 				if c.exited() {
 					t.Fatalf("the process ended with a broken standard output: %v", c.waitErr)
 				}
 				out := c.serviceLog(t)
 				written, dropped, failed, ok := c.stdoutCounters(t)
-				return ok && hasRecord(t, out, "configuration reloaded") &&
-					written+dropped+failed >= len(records(t, out))
+				if !ok || strings.Count(out, `"msg":"configuration reloaded"`) < reloads ||
+					written+dropped+failed < len(records(t, out)) {
+					return false // the last reload record is not handled yet
+				}
+				if failed > 0 && reloads > 0 {
+					return true
+				}
+				if err := c.cmd.Process.Signal(syscall.SIGHUP); err != nil {
+					t.Fatal(err)
+				}
+				reloads++
+				return false
 			})
+			t.Logf("%d SIGHUP until a failed write was counted", reloads)
 
 			// Nothing goes on writing to the broken output by itself. The pause is a window
 			// for a write that must not happen, not a synchronization: a loaded machine can
@@ -753,4 +769,106 @@ func TestProcessInvalidProfile(t *testing.T) {
 			t.Errorf("version on a broken standard output: %v, want SIGPIPE; stderr %q", waitErr, stderr.String())
 		}
 	})
+}
+
+// TestProcessHelpStuckStdout reproduces the review of task 035 with the real process:
+// serve -h with a full pipe as its standard output went on 15 seconds after SIGTERM,
+// which serve had captured. It now ends with exit code 0. The commands that do not
+// start a server do not capture the signal, which ends them as it ends any process.
+func TestProcessHelpStuckStdout(t *testing.T) {
+	for _, tt := range []struct {
+		args    []string
+		capture bool
+	}{
+		{[]string{"serve", "-h"}, true},
+		{[]string{"serve", "--help"}, true},
+		{[]string{"version"}, false},
+		{[]string{"config", "check"}, false},
+		{[]string{"help"}, false},
+	} {
+		for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+			t.Run(strings.Join(tt.args, " ")+" "+signalName(sig), func(t *testing.T) {
+				t.Parallel()
+				_, w := fullPipe(t)
+				vars := map[string]string{childStderrWaitEnv: "1ms"}
+				marker := ""
+				if tt.capture {
+					marker = filepath.Join(t.TempDir(), "marker")
+					vars[childSubscribedEnv] = marker
+				}
+				r, stderr, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = r.Close() })
+				cmd, _ := startFailingChild(t, tt.args, vars, stderr, w)
+				done := make(chan error, 1)
+				go func() { done <- cmd.Wait() }()
+				if tt.capture {
+					waitFor(t, startTimeout, "the child to subscribe to the signals", func() bool {
+						_, err := os.Stat(marker)
+						return err == nil
+					})
+				}
+				if err := cmd.Process.Signal(sig); err != nil {
+					t.Fatal(err)
+				}
+				var waitErr error
+				select {
+				case waitErr = <-done:
+				case <-time.After(stopTimeout):
+					_ = cmd.Process.Kill()
+					t.Fatalf("the process was still running %v after %s: %v", stopTimeout, signalName(sig), <-done)
+				}
+				if tt.capture {
+					if code := exitCodeOf(t, waitErr); code != exitOK {
+						t.Errorf("exit code %d", code)
+					}
+					return
+				}
+				exitErr, ok := errors.AsType[*exec.ExitError](waitErr)
+				if !ok {
+					t.Fatalf("wait: %v", waitErr)
+				}
+				if status, ok := exitErr.Sys().(syscall.WaitStatus); !ok || !status.Signaled() || status.Signal() != sig {
+					t.Errorf("%v, want the default effect of %s", waitErr, signalName(sig))
+				}
+			})
+		}
+	}
+}
+
+// TestProcessSecondSignal reproduces the review of task 035 with the real process: a
+// second SIGTERM or SIGINT a few milliseconds after the first one ended the process by
+// the signal, after the stopped record, because the end of the subscription gave the
+// signal back its default effect before the process ended. The signals stay captured
+// until the end: here they keep coming until the process has ended, and the exit code
+// is still 0.
+func TestProcessSecondSignal(t *testing.T) {
+	for _, first := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run(signalName(first), func(t *testing.T) {
+			t.Parallel()
+			c := startChild(t, map[string]string{"UDNS_LOG_SERVICE": "file"}, nil, nil)
+			if err := c.cmd.Process.Signal(first); err != nil {
+				t.Fatal(err)
+			}
+			sent := 0
+			deadline := time.Now().Add(stopTimeout)
+			for !c.exited() && time.Now().Before(deadline) {
+				for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+					if c.cmd.Process.Signal(sig) == nil {
+						sent++
+					}
+				}
+			}
+			<-c.done
+			t.Logf("%d signals sent after %s", sent, signalName(first))
+			if code := exitCodeOf(t, c.waitErr); code != exitOK {
+				t.Errorf("exit code %d, stderr %q", code, c.stderrText())
+			}
+			if out := c.serviceLog(t); !hasRecord(t, out, "stopped") {
+				t.Errorf("service.log has no stopped record:\n%s", out)
+			}
+		})
+	}
 }

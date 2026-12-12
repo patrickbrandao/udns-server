@@ -65,6 +65,10 @@ UDNS_SYNC_GROUP_SECRET_FILE=/run/secrets/group_secret
 
 - Setting both forms of a secret in the file, or both in the environment, is an error.
 - A relative `_file` path in the YAML file is resolved against the folder of that file.
+- The path of a secret file is not a secret: like the values that are not secret, it must not hold a control
+  character, a line break, a mark that changes the direction of the text, an invisible character or bytes that are
+  not UTF-8 text (see Validation). Such a path is refused without being shown. The content of the secret file is a
+  secret, and keeps every character.
 - A secret file, or a configuration file holding a secret, that the group or other users can access gets a warning.
   Use `chmod 600`.
 - Secrets are never shown: the configuration output replaces them with `[redacted]`.
@@ -95,18 +99,32 @@ Refused:
   start on the line below their key, and the items of a flow sequence may take a line each;
 - in the value of a key that is not secret, from the file, written as it is or as an escape such as `"\u200B"`, or
   from a variable: a control character (tab included), a line break, a line or paragraph separator (U+2028,
-  U+2029), a mark that changes the direction of the text, an invisible format character, or bytes that are not
-  UTF-8 text. The invisible characters are U+FEFF (byte order mark, or zero width no-break space), U+200B (zero
-  width space), U+200C (zero width non-joiner), U+200D (zero width joiner), U+2060 (word joiner), U+00AD (soft
-  hyphen) and U+180E (Mongolian vowel separator): `config check` would show a value, such as a user name `root`
-  with a hidden character, that looks like another one. Secrets are not checked for those, and are never shown;
+  U+2029), a mark that changes the direction of the text, an invisible character, or bytes that are not UTF-8 text.
+  The invisible characters are the code points that Unicode makes ignorable by default
+  (`Default_Ignorable_Code_Point`), in the Unicode version of the Go release that built the binary: every format
+  character (general category Cf), such as U+200B (zero width space), U+200C (zero width non-joiner), U+200D (zero
+  width joiner), U+2060 to U+2064 (word joiner and invisible operators), U+00AD (soft hyphen), U+180E (Mongolian
+  vowel separator), U+FEFF (byte order mark), U+FFF9 to U+FFFB (interlinear annotation) and the tags U+E0001 and
+  U+E0020 to U+E007F; the variation selectors (U+180B to U+180D, U+180F, U+FE00 to U+FE0F, U+E0100 to U+E01EF); and
+  the other code points ignorable by default, such as U+034F (combining grapheme joiner), U+115F, U+1160, U+3164
+  and U+FFA0 (Hangul fillers), U+17B4 and U+17B5, and the unassigned U+2065, U+FFF0 to U+FFF8 and U+E0000 to
+  U+E0FFF. The format characters that the property leaves out, the Egyptian hieroglyph format controls and the
+  prepended concatenation marks such as U+0600 (Arabic number sign), are refused too: no value needs them.
+  `config check` would show a value, such as a user name `root` with a hidden character, that looks like another
+  one. The same rule holds for the path of the configuration file and for the path of a secret file, so that a
+  path with a zero width joiner or non-joiner, as in some folder names in Persian or Hindi, or with a soft hyphen,
+  is refused. Out of the rule, by decision: combining marks, letters that look like other letters, and U+2800
+  (Braille pattern blank). Secrets are not checked for those, and are never shown;
 - a key defined twice, YAML anchors and aliases, and more than one YAML document;
 - an explicit YAML tag that does not match the key, such as `!!binary`, or `!!int` on a name, and the
-  non-specific tag `!`, as in `data_dir: ! /srv/udns`; `!!str` and `!!null` are accepted everywhere, `!!int` on
-  numbers and `!!bool` on booleans; `!!null` with a value, as in `!!null text`, is refused, because YAML would
-  discard the value;
-- a `%YAML` directive other than a single `%YAML 1.1`, the only version that the YAML reader accepts; `%TAG`
-  directives are accepted. The message says so, and gives the line of the directive;
+  non-specific tag `!` anywhere: on a value, as in `data_dir: ! /srv/udns`, on a key, a section, a list, or the
+  whole document, as in `--- !`; `!!str` and `!!null` are accepted on values, `!!int` on numbers, `!!bool` on
+  booleans, `!!map` on sections and the document, and `!!seq` on lists; `!!null` with a value, as in
+  `!!null text`, is refused, because YAML would discard the value; a key takes no tag but `!!str`;
+- a `%YAML` directive other than a single `%YAML 1.1` at the start of the file, before any key and before `---`,
+  the only version and the only place that the YAML reader accepts; `%TAG` directives are accepted. The message
+  says which: a version not accepted, a directive repeated, or a directive after the start of the document; it gives
+  the line of the directive;
 - a configuration file that is not a regular file, or that is UTF-16 or UTF-32 text instead of UTF-8;
 - a byte order mark (U+FEFF, an invisible character) anywhere but at the very start of the file: a file saved as
   UTF-8 may start with one mark, which is ignored, but a second one, or one in the middle of a line, in a comment or

@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -355,8 +358,160 @@ func TestFlushLogsWaitsForTheReport(t *testing.T) {
 		<-w.entered
 		close(w.release)
 	}()
+	timers := recordTimers(e)
 	(&server{sys: e.sys, logger: logger}).flushLogs(t.Context())
 	if want := "udns-server serve: log records lost: destination stdout: 0 dropped, 1 failed\n"; w.buf.String() != want {
 		t.Errorf("stderr %q, want %q", w.buf.String(), want)
+	}
+	// The wait is the one of the system, not the constant stderrWait (task 043).
+	if got := timers(); !slices.Equal(got, []time.Duration{time.Hour}) {
+		t.Errorf("waits for the standard error %v, want [1h]", got)
+	}
+}
+
+// TestServeRealFailureAfterStop reproduces the review of task 035: a metrics address
+// in use, with SIGTERM received earlier in the start, ended with exit code 0, an empty
+// standard error and no record of the error, as if the start had been interrupted by
+// the signal. A real failure of the start is one whenever the signal came (D-0053).
+func TestServeRealFailureAfterStop(t *testing.T) {
+	var lc net.ListenConfig
+	taken, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = taken.Close() }()
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run(signalName(sig), func(t *testing.T) {
+			e := newTestEnv(t, map[string]string{"UDNS_METRICS_LISTEN": taken.Addr().String(), "UDNS_LOG_SERVICE": "stdout"})
+			e.sys.startWait = time.Hour
+			e.sys.stderrWait = time.Hour // the standard error takes the message at once
+			listen := e.sys.listen
+			e.sys.listen = func(ctx context.Context, network, address string) (net.Listener, error) {
+				e.signal(sig)
+				<-ctx.Done() // the signal came before the address was opened
+				return listen(ctx, network, address)
+			}
+			if code := e.run("serve"); code != exitFailure {
+				t.Errorf("exit code %d", code)
+			}
+			if !strings.HasPrefix(e.stderr.String(), "udns-server serve: cannot start the metrics endpoint: ") ||
+				!strings.Contains(e.stderr.String(), "address already in use") {
+				t.Errorf("stderr %q", e.stderr.String())
+			}
+			out := e.stdout.String()
+			if r := record(t, out, "cannot start the metrics endpoint"); r == nil || r["level"] != "error" {
+				t.Errorf("error record %v in\n%s", r, out)
+			}
+			for _, msg := range []string{"started", "stopping"} {
+				if hasRecord(t, out, msg) {
+					t.Errorf("record %q in\n%s", msg, out)
+				}
+			}
+			if !e.released() {
+				t.Error("signals were not released")
+			}
+		})
+	}
+}
+
+// TestServeInterruptedStart checks the other side of TestServeRealFailureAfterStop: an
+// error that only says that the start was interrupted by the shutdown request, as net
+// returns it, is no failure, and the server shuts down with exit code 0.
+func TestServeInterruptedStart(t *testing.T) {
+	for name, wrap := range map[string]func(error) error{
+		"context": func(err error) error { return err },
+		"wrapped": func(err error) error {
+			return &net.OpError{Op: "listen", Net: "tcp", Err: fmt.Errorf("lookup: %w", err)}
+		},
+		"dnserror": func(err error) error {
+			return &net.OpError{Op: "listen", Net: "tcp", Err: &net.DNSError{Err: err.Error(), UnwrapErr: err}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t, map[string]string{"UDNS_LOG_SERVICE": "stdout"})
+			e.sys.listen = func(ctx context.Context, _, _ string) (net.Listener, error) {
+				e.signal(syscall.SIGTERM)
+				<-ctx.Done()
+				return nil, wrap(ctx.Err())
+			}
+			if code := e.run("serve"); code != exitOK || e.stderr.String() != "" {
+				t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
+			}
+			out := e.stdout.String()
+			if hasRecord(t, out, "cannot start the metrics endpoint") || !hasRecord(t, out, "stopped") {
+				t.Errorf("stdout:\n%s", out)
+			}
+		})
+	}
+	// Without a shutdown request, the same error is a failure.
+	e := newTestEnv(t, map[string]string{"UDNS_LOG_SERVICE": "stdout"})
+	e.sys.listen = func(context.Context, string, string) (net.Listener, error) {
+		return nil, fmt.Errorf("lookup: %w", context.Canceled)
+	}
+	if code := e.run("serve"); code != exitFailure || !strings.Contains(e.stderr.String(), "cannot start the metrics endpoint") {
+		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
+	}
+}
+
+// TestStartErrorWrittenAfterStop reproduces the review of task 035: with SIGTERM
+// received before, the wait for the message of a failed start ended before the write
+// had even begun, and the only report of the failure was lost on a standard error that
+// worked. The message is always tried; the signal only cuts short the wait for a
+// standard error that is stuck.
+func TestStartErrorWrittenAfterStop(t *testing.T) {
+	t.Run("slow", func(t *testing.T) {
+		e := newTestEnv(t, nil)
+		e.sys.stderrWait = time.Hour
+		w := newGateWriter()
+		e.sys.stderr = w
+		go func() {
+			<-w.entered
+			close(w.release) // the standard error takes the message, a moment later
+		}()
+		stop := make(chan struct{})
+		close(stop)
+		if !e.sys.writeStderr(time.Hour, stop, "message\n") || w.buf.String() != "message\n" {
+			t.Errorf("message not written: %q", w.buf.String())
+		}
+	})
+
+	t.Run("stuck", func(t *testing.T) {
+		e := newTestEnv(t, nil)
+		e.sys.stderrWait = time.Millisecond
+		stuck := newEnteringWriter(t)
+		e.sys.stderr = stuck
+		timers := recordTimers(e)
+		stop := make(chan struct{})
+		close(stop)
+		if e.sys.writeStderr(time.Hour, stop, "message\n") {
+			t.Error("a stuck write was reported as written")
+		}
+		if got := timers(); !slices.Equal(got, []time.Duration{time.Hour, time.Millisecond}) {
+			t.Errorf("waits %v, want the limit and then stderrWait", got)
+		}
+	})
+
+	for _, tt := range startFailures {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newTestEnv(t, tt.vars)
+			e.sys.startWait = time.Hour
+			e.sys.stderrWait = time.Hour
+			w := newGateWriter()
+			e.sys.stderr = w
+			// The signal comes before the failure, and the standard error takes the message
+			// only after the wait has begun.
+			e.sys.notify = func(c chan<- os.Signal, sig ...os.Signal) {
+				if slices.Contains(sig, os.Signal(syscall.SIGTERM)) {
+					c <- syscall.SIGTERM
+				}
+			}
+			go func() {
+				<-w.entered
+				close(w.release)
+			}()
+			if code := e.run(tt.args...); code != tt.code || !strings.Contains(w.buf.String(), tt.want) {
+				t.Errorf("exit code %d, stderr %q", code, w.buf.String())
+			}
+		})
 	}
 }

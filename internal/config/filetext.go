@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v4"
@@ -329,6 +330,38 @@ func (s *fileText) yamlDirective(line int) (version string, ok bool) {
 	return fields[1], true
 }
 
+// repeatedDirective reports whether a %YAML directive comes before line among the
+// directives that start the current document: since the start of the file, or since
+// its last "..." (the end of a document), only blank lines, comments and directives
+// come before line, and one of them is %YAML. When anything else comes in between,
+// such as a key or "---", the directive on line is out of its place, not repeated.
+func (s *fileText) repeatedDirective(line int) bool {
+	seen, inDocument := false, false
+	for n := 1; n < line; n++ {
+		text, _ := s.rest(n, 1)
+		s.steps += len(text)
+		trimmed := strings.TrimSpace(string(text))
+		switch {
+		case trimmed == "...":
+			seen, inDocument = false, false
+		case trimmed == "" || strings.HasPrefix(trimmed, "#"):
+		case text[0] == '%' && !inDocument:
+			seen = seen || s.directiveName(text) == "%YAML"
+		default:
+			inDocument = true
+		}
+	}
+	return seen && !inDocument
+}
+
+// directiveName returns the first word of a directive line, such as "%YAML".
+func (s *fileText) directiveName(text []byte) string {
+	if f := strings.Fields(string(text)); len(f) > 0 {
+		return f[0]
+	}
+	return ""
+}
+
 // unclosedQuote reports whether a quote opens at line and column and is never closed
 // in the rest of the file.
 func (s *fileText) unclosedQuote(line, col int) bool {
@@ -341,9 +374,10 @@ func (s *fileText) unclosedQuote(line, col int) bool {
 
 // unsafeText reports whether s is not UTF-8 text, or holds a control character (C0,
 // DEL or C1), a line or paragraph separator, a mark that changes the direction of the
-// text, or an invisible format character (invisibleRune). No key that is not secret
-// accepts them: shown by "config check" or written to a log, they could forge a line,
-// drive the terminal, or show a value other than the one the operator reads (D-0053).
+// text, or an invisible character (invisibleRune). No key that is not secret accepts
+// them, nor the path of a secret file or of the configuration file: shown by "config
+// check" or written to a log, they could forge a line, drive the terminal, or show a
+// value other than the one the operator reads (D-0053).
 func unsafeText(s string) bool {
 	if !utf8.ValidString(s) {
 		return true
@@ -354,24 +388,41 @@ func unsafeText(s string) bool {
 			return true
 		case r == 0x2028, r == 0x2029:
 			return true
-		case r == 0x061c, r == 0x200e, r == 0x200f, r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
-			return true
 		case invisibleRune(r):
+			// The marks that change the direction of the text (U+061C, U+200E, U+200F,
+			// U+202A to U+202E, U+2066 to U+2069) are format characters, refused here.
 			return true
 		}
 	}
 	return false
 }
 
-// invisibleRune reports whether r is one of the invisible format characters that
-// D-0053 refuses in values that are not secret: the byte order mark or zero width
-// no-break space (U+FEFF), the zero width space, non-joiner and joiner (U+200B to
-// U+200D), the word joiner (U+2060), the soft hyphen (U+00AD) and the Mongolian vowel
-// separator (U+180E).
+// UnsafeText reports whether a text is refused in the value of a key that is not
+// secret (unsafeText). The command line applies it to the path of the configuration
+// file, in --config and UDNS_CONFIG, which this package does not check (D-0053).
+func UnsafeText(s string) bool {
+	return unsafeText(s)
+}
+
+// ignorable are the tables of the code points that invisibleRune refuses: every format
+// character (general category Cf), the variation selectors and the other code points
+// that Unicode makes ignorable by default (D-0053, task 043).
+var ignorable = []*unicode.RangeTable{unicode.Cf, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point}
+
+// invisibleRune reports whether r is a code point that D-0053 refuses in values that
+// are not secret because it is invisible, or changes how the text around it shows:
+// a format character (Cf), a variation selector or another code point ignorable by
+// default. The set comes from the tables of the unicode package, in the Unicode version
+// of the Go release (unicode.Version), not from a list of its own.
+//
+// It is Default_Ignorable_Code_Point of Unicode (DerivedCoreProperties.txt) plus the
+// format characters that that property leaves out for being visible or for laying out
+// other characters: the interlinear annotation characters (U+FFF9 to U+FFFB), which are
+// invisible too, the Egyptian hieroglyph format controls (U+13430 to U+1343F) and the
+// prepended concatenation marks, such as U+0600 (Arabic number sign). No value of the
+// configuration needs them, and refusing them is the safe side. The White_Space
+// exclusion of the property removes nothing from these tables, which hold no white
+// space; TestInvisibleRune checks both differences.
 func invisibleRune(r rune) bool {
-	switch r {
-	case 0xfeff, 0x200b, 0x200c, 0x200d, 0x2060, 0x00ad, 0x180e:
-		return true
-	}
-	return false
+	return r >= 0xad && unicode.In(r, ignorable...)
 }

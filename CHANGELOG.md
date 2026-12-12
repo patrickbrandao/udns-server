@@ -146,3 +146,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `*.sql` compressed with zip, 7z or lz4, copies of databases with an underscore (`udns.db_old`), encrypted files
   (`*.enc`, `*.age`, `*.gpg`, such as `backup.enc`) and `*backup*.asc` stay out of Git and of the build context, in
   any case; Git now ignores `.vscode/` and the local files of `.claude/` in every folder, as the build already did.
+- Signals and configuration: a real failure of the start of `serve`, such as a metrics address in use, now ends
+  with exit code 1, its message and its record even when `SIGTERM` or `SIGINT` came first (exit code 0 and nothing
+  written before), and its message is written to a standard error that takes it; `serve -h` with a stuck standard
+  output now ends on `SIGTERM` or `SIGINT`; a second signal no longer ends the process by the signal. A value that is
+  not secret, the path of the configuration file and the path of a secret file now refuse every code point
+  ignorable by default (format characters, variation selectors, Hangul fillers, tags); the tag `!` is refused on
+  every node; a `%YAML` directive after the start of the document gets a message of its own.
