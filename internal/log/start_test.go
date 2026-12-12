@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // TestNewFailsWhenLogFileCannotBeOpened checks that New opens the files of the file
@@ -214,4 +215,48 @@ func writeFile(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestStartRemovesStaleProbes checks that the write probes left by a process that died
+// between creating and deleting them are deleted at the start, once they are old enough
+// not to belong to another process checking the folder: only regular files with the
+// name of a probe, never a folder or a link, nor the target of a link.
+func TestStartRemovesStaleProbes(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "logs")
+	mkdir(t, dir)
+	clock := newFakeClock()
+	old := clock.Now().Add(-staleProbeAge)
+	young := clock.Now().Add(-staleProbeAge + time.Second)
+	target := filepath.Join(root, "victim")
+	writeFile(t, target, "keep\n")
+	setTime := func(path string, at time.Time) {
+		t.Helper()
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setTime(target, old)
+	for name, at := range map[string]time.Time{
+		probePrefix + "1234": old, probePrefix + "5678": old.Add(-24 * time.Hour), probePrefix + "young": young,
+		"write-check-1234": old,
+	} {
+		writeFile(t, filepath.Join(dir, name), "")
+		setTime(filepath.Join(dir, name), at)
+	}
+	mkdir(t, filepath.Join(dir, probePrefix+"folder"))
+	setTime(filepath.Join(dir, probePrefix+"folder"), old)
+	if err := os.Symlink(target, filepath.Join(dir, probePrefix+"link")); err != nil {
+		t.Fatal(err)
+	}
+	l := mustNew(t, Options{Service: []Destination{DestFile}, File: FileOptions{Dir: dir}, Now: clock.Now})
+	names, _ := dirFiles(t, dir)
+	want := probePrefix + "folder," + probePrefix + "link," + probePrefix + "young,service.log,write-check-1234"
+	if strings.Join(names, ",") != want {
+		t.Errorf("files = %v\nwant    %s", names, want)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "keep\n" { // #nosec G304 -- test file
+		t.Errorf("target = %q, %v", data, err)
+	}
+	l.Info("x")
 }

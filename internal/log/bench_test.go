@@ -1,6 +1,7 @@
 package log
 
 import (
+	"flag"
 	"io"
 	"net/netip"
 	"testing"
@@ -119,6 +120,17 @@ func BenchmarkFileWrite(b *testing.B) {
 func TestPerformance(t *testing.T) {
 	if testing.Short() {
 		t.Skip("benchmarks skipped in short mode")
+	}
+	if raceEnabled {
+		// Under the race detector the costs are only logged: a fixed number of
+		// iterations is enough, instead of a second of each benchmark followed by the
+		// drain of the queues it filled.
+		f := flag.Lookup("test.benchtime")
+		old := f.Value.String()
+		if err := f.Value.Set("2000x"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Value.Set(old) })
 	}
 	for name, bench := range map[string]func(*testing.B){
 		"queue":          BenchmarkLog,

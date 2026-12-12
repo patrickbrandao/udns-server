@@ -50,7 +50,9 @@ func TestLogNeverBlocks(t *testing.T) {
 
 func flood(t *testing.T, l *Logger) {
 	t.Helper()
-	const writers, perWriter = 4, 50000
+	// Many times the capacity of the queues used by TestLogNeverBlocks (4096 and 1024
+	// records), so that most records are dropped.
+	const writers, perWriter = 4, 5000
 	payload := strings.Repeat("x", 256)
 	var maxLatency atomic.Int64
 	var wg sync.WaitGroup
@@ -102,7 +104,10 @@ func stuckStdout(t *testing.T, opts *Options) func() {
 }
 
 // stuckFile makes service.log a FIFO with a reader that does not read: writes block
-// once the pipe is full. (Without a reader, New refuses the FIFO instead of blocking.)
+// once the pipe is full. (A FIFO without a reader is accepted by New too, and the
+// destination waits for the reader as for any stuck destination: see
+// TestNewAcceptsFIFOWithoutReader. A symbolic link in place of the file stops the start
+// instead: see TestNewRefusesSymlinkLogFile.)
 func stuckFile(t *testing.T, opts *Options) func() {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "service.log")

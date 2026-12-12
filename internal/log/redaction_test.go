@@ -81,6 +81,8 @@ func TestNoSecretInAnyDestination(t *testing.T) {
 		Syslog: SyslogOptions{Path: sock},
 		Remote: RemoteOptions{Address: "tcp://" + ln.Addr().String()},
 		Stdout: stdout,
+
+		syslogTimeout: waitTimeout,
 	})
 	if err != nil {
 		t.Fatal(err)

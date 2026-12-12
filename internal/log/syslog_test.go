@@ -92,6 +92,8 @@ func TestRemoteSyslogUDP(t *testing.T) {
 		Server:  "ns 1",
 		Service: []Destination{DestSyslogRemote},
 		Remote:  RemoteOptions{Address: "udp://" + pc.LocalAddr().String()},
+
+		syslogTimeout: waitTimeout,
 	})
 	logTwo(l)
 	_ = pc.SetReadDeadline(time.Now().Add(waitTimeout))
@@ -171,6 +173,8 @@ func TestRemoteSyslogTCP(t *testing.T) {
 		Server:  "ns 1",
 		Service: []Destination{DestSyslogRemote},
 		Remote:  RemoteOptions{Address: "tcp://" + ln.Addr().String()},
+
+		syslogTimeout: waitTimeout,
 	})
 	logTwo(l)
 	checkTwoMessages(t, readOctetCounted(t, waitConn(t, accepted), 2))
@@ -218,6 +222,8 @@ func TestRemoteSyslogTLS(t *testing.T) {
 		Server:  "ns 1",
 		Service: []Destination{DestSyslogRemote},
 		Remote:  RemoteOptions{Address: "tls://" + ln.Addr().String(), TLSConfig: &tls.Config{RootCAs: pool}},
+
+		syslogTimeout: waitTimeout,
 	})
 	logTwo(l)
 	c := waitConn(t, accepted)
@@ -256,6 +262,8 @@ func TestRemoteSyslogTLSUntrusted(t *testing.T) {
 	l, err := New(Options{
 		Service: []Destination{DestSyslogRemote},
 		Remote:  RemoteOptions{Address: "tls://" + ln.Addr().String()},
+
+		syslogTimeout: waitTimeout,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +283,7 @@ func TestLocalSyslogDatagram(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	l := mustNew(t, Options{Service: []Destination{DestSyslog}, Syslog: SyslogOptions{Path: path}})
+	l := mustNew(t, Options{Service: []Destination{DestSyslog}, Syslog: SyslogOptions{Path: path}, syslogTimeout: waitTimeout})
 	logTwo(l)
 	_ = conn.SetReadDeadline(time.Now().Add(waitTimeout))
 	var got []string
@@ -298,7 +306,7 @@ func TestLocalSyslogStream(t *testing.T) {
 	}
 	defer func() { _ = ln.Close() }()
 	accepted := acceptOne(t, ln)
-	l := mustNew(t, Options{Service: []Destination{DestSyslog}, Syslog: SyslogOptions{Path: path}})
+	l := mustNew(t, Options{Service: []Destination{DestSyslog}, Syslog: SyslogOptions{Path: path}, syslogTimeout: waitTimeout})
 	logTwo(l)
 	c := waitConn(t, accepted)
 	_ = c.SetReadDeadline(time.Now().Add(waitTimeout))
@@ -478,5 +486,52 @@ func TestConnSinkAbort(t *testing.T) {
 	}
 	if err := s.close(); err != nil {
 		t.Errorf("close = %v", err)
+	}
+}
+
+// TestSyslogTimeoutOption checks that the syslog destinations use the production
+// deadline, and the one of the options only when a test sets it.
+func TestSyslogTimeoutOption(t *testing.T) {
+	for _, d := range []Destination{DestSyslog, DestSyslogRemote} {
+		for _, timeout := range []time.Duration{0, waitTimeout} {
+			opts := Options{Remote: RemoteOptions{Address: "udp://127.0.0.1:9"}, Now: time.Now, syslogTimeout: timeout}
+			s, _, err := newSink(d, &opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := timeout
+			if want == 0 {
+				want = syslogTimeout
+			}
+			if cs, _ := s.(*connSink); cs == nil || cs.timeout != want {
+				t.Errorf("%s with %v: %+v, want the deadline %v", d, timeout, s, want)
+			}
+			_ = s.close()
+		}
+	}
+	if syslogTimeout != 5*time.Second {
+		t.Errorf("production deadline %v", syslogTimeout)
+	}
+}
+
+// TestConnSinkWriteDeadline checks that a write that the receiver does not take fails
+// once the deadline passes, and counts as failed.
+func TestConnSinkWriteDeadline(t *testing.T) {
+	clock := newFakeClock()
+	d := &pipeDialer{peers: make(chan net.Conn, 1)}
+	c := &counter{}
+	s := &connSink{
+		dial:    d.dial,
+		format:  func(dst []byte, r *record, _ string) []byte { return append(dst, r.buf...) },
+		now:     clock.Now,
+		timeout: 10 * time.Millisecond,
+		c:       c,
+	}
+	defer func() { _ = s.close() }()
+	err := s.write(newRecord(TypeService, LevelInfo, clock.Now(), "m")) // nobody reads the pipe
+	peer := <-d.peers
+	defer func() { _ = peer.Close() }()
+	if !errors.Is(err, os.ErrDeadlineExceeded) || c.failed.Load() != 1 {
+		t.Errorf("write = %v, failed %d", err, c.failed.Load())
 	}
 }

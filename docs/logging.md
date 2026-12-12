@@ -31,9 +31,9 @@ case: words are separated by any character other than a letter or a digit, and b
 
 - is `password`, `passwords`, `passwd`, `passphrase`, `pwd`, `pass`, `secret`, `secrets`, `token`, `tokens`,
   `authorization`, `auth`, `bearer`, `cookie`, `cookies`, `session`, `sessionid`, `sid`, `csrf`, `xsrf`, `key`,
-  `credential`, `credentials`, `jwt`, `otp`, `totp`, `pin`, `hmac`, `private`, `seed`, `apikey`, `privatekey` or
-  `secretkey` (which covers `api_key`, `x-api-key`, `tsig_key`, `auth_header`, `token_value`, `key_material` and
-  the like);
+  `keys`, `credential`, `credentials`, `jwt`, `otp`, `totp`, `pin`, `hmac`, `private`, `seed`, `apikey`,
+  `privatekey` or `secretkey` (which covers `api_key`, `api_keys`, `x-api-key`, `tsig_key`, `auth_header`,
+  `token_value`, `key_material` and the like);
 - ends in `token`, `tokens`, `secret`, `secrets`, `cookie`, `cookies`, `bearer`, `authorization`, `csrf`, `xsrf`,
   `sessionid`, `apikey`, `privatekey`, `secretkey` or `credentials` (such as `accesstoken`);
 - or contains `password`, `passwd`, `passphrase`, `privatekey`, `secretkey` or `credential` (such as
@@ -92,17 +92,33 @@ rotated file is named after the time of its oldest record, in UTC, such as
 `query-20261211T120000.000000000Z.log`. At start, files left by an earlier run are rotated and count towards
 the limits.
 
+A log file is never a symbolic link. The server opens the log files without following links, so that it never
+writes outside `log.file.dir`. The folder itself may be a link, if you choose to put the logs elsewhere:
+`log.file.dir` pointing to a link to a folder works. A link with the name of a rotated file, such as
+`service-20261211T120000.000000000Z.log`, counts with the size of the link itself and is deleted at the next
+cleanup: the link is removed, never its target.
+
 At start, the server checks that it can create files in `log.file.dir` and opens the file of each type sent to
-`file`. If the folder cannot be created or written, or a file cannot be opened for appending (no permission, or
-the path is a folder), the server does not start: `serve` exits with code 1 and prints the path and the reason,
-such as:
+`file`. If the folder cannot be created or written, or a file cannot be opened for appending (no permission, the
+path is a folder, or the path is a symbolic link, to a file, to a folder or to nothing), the server does not start:
+`serve` exits with code 1 and prints the path and the reason, and changes neither the link nor its target, such as:
 
 ```text
 udns-server serve: cannot start the logs: log: the log folder /var/lib/udns-server/logs cannot be written: permission denied
+udns-server serve: cannot start the logs: log: cannot open the log file /var/lib/udns-server/logs/service.log: is a symbolic link
 ```
 
-A failure after the start, such as a disk that fills or a folder made read-only, does not stop the server: the
-records are counted as failed (`udns_log_destination_failed_total`).
+A FIFO (named pipe) in place of a log file is accepted, for a program that reads the records as they come. If no
+program reads it yet, the server starts anyway and treats the FIFO as a stuck destination: the records wait in the
+queue of the destination, and those that do not fit are dropped and counted, until a reader comes.
+
+To check the folder, the server creates and deletes an empty file named `.write-check-` followed by random
+characters. If the server is killed in between, the file is left behind; the next start deletes those that are at
+least a minute old.
+
+A failure after the start, such as a disk that fills, a folder made read-only, or a symbolic link put in place of a
+log file by another program, does not stop the server: the records are counted as failed
+(`udns_log_destination_failed_total`), and the link is not followed.
 
 ### Local syslog
 

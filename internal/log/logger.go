@@ -123,6 +123,10 @@ type Options struct {
 	holdGeneral, holdSecurity chan struct{}
 	// Memory limits; zero uses the constants above. Tests use smaller ones.
 	generalMemory, securityMemory, outputMemory, outputSecurityMemory int64
+	// syslogTimeout overrides the network deadline of the syslog destinations. Tests
+	// that do not test the deadline use a longer one, so that a loaded machine does not
+	// fail them.
+	syslogTimeout time.Duration
 }
 
 // FileOptions configure the file destination.
@@ -299,6 +303,8 @@ type Logger struct {
 	shutdownOnce sync.Once
 	settleMu     sync.Mutex // held while a Shutdown that gave up settles the counts
 	settled      bool
+	gaveUp       chan struct{} // closed once the counts are settled
+	shutdownErr  error         // the error of the Shutdown that gave up; guarded by settleMu
 }
 
 // New validates the options, opens the destinations and starts the queues. The file
@@ -343,6 +349,7 @@ func New(opts Options) (*Logger, error) {
 		stop:       make(chan struct{}),
 		dispatched: make(chan struct{}),
 		finished:   make(chan struct{}),
+		gaveUp:     make(chan struct{}),
 	}
 	l.events.New = func() any { return new(event) }
 	l.records.New = func() any { return new(record) }
@@ -408,6 +415,13 @@ func orDefault64(v, def int64) int64 {
 	return v
 }
 
+func orDefaultDuration(v, def time.Duration) time.Duration {
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
 func containsOutput(list []*output, o *output) bool {
 	for _, x := range list {
 		if x == o {
@@ -431,10 +445,16 @@ func newSink(d Destination, opts *Options) (sink, time.Duration, error) {
 		}
 		return s, opts.maintainInterval, nil
 	case DestSyslog:
-		return newLocalSyslogSink(opts.Syslog, opts.Now), 0, nil
+		s := newLocalSyslogSink(opts.Syslog, opts.Now)
+		s.timeout = orDefaultDuration(opts.syslogTimeout, s.timeout)
+		return s, 0, nil
 	case DestSyslogRemote:
 		s, err := newRemoteSyslogSink(opts.Remote, opts.Server, opts.Now)
-		return s, 0, err
+		if err != nil {
+			return nil, 0, err
+		}
+		s.timeout = orDefaultDuration(opts.syslogTimeout, s.timeout)
+		return s, 0, nil
 	case DestStdout:
 		return newWriterSink(opts.Stdout), 0, nil
 	}
@@ -654,7 +674,9 @@ func (l *Logger) release(r *record) {
 // The destinations are closed in the background, without writing their buffers, as
 // soon as they can.
 //
-// Shutdown may be called more than once, also concurrently.
+// Shutdown may be called more than once, also concurrently. Once a call gave up, every
+// call returns the error of that call, at once, also those that were waiting with a
+// later deadline: the counts are final and records were discarded.
 func (l *Logger) Shutdown(ctx context.Context) error {
 	if l == nil {
 		return nil
@@ -666,24 +688,34 @@ func (l *Logger) Shutdown(ctx context.Context) error {
 	})
 	select {
 	case <-l.finished:
-		l.waitSettled()
-		return nil
+		return l.result()
+	case <-l.gaveUp:
+		return l.result()
 	default:
 	}
 	select {
 	case <-l.finished:
-		l.waitSettled()
-		return nil
+		return l.result()
+	case <-l.gaveUp:
+		return l.result()
 	case <-ctx.Done():
-		l.settle()
-		return ctx.Err()
+		select {
+		case <-l.finished:
+			// Everything was written as the context ended.
+			return l.result()
+		default:
+		}
+		l.settle(ctx.Err())
+		return l.result()
 	}
 }
 
-// waitSettled waits for a concurrent Shutdown that gave up to finish settling.
-func (l *Logger) waitSettled() {
+// result waits for a concurrent Shutdown that gave up to finish settling, and returns its
+// error, or nil when no call gave up.
+func (l *Logger) result() error {
 	l.settleMu.Lock()
 	defer l.settleMu.Unlock()
+	return l.shutdownErr
 }
 
 // finish waits for the dispatchers, then stops the outputs and waits for them.
@@ -698,15 +730,17 @@ func (l *Logger) finish() {
 	close(l.finished)
 }
 
-// settle stops the writing and makes the counts final: see Shutdown. It is done once;
-// concurrent callers wait for it.
-func (l *Logger) settle() {
+// settle stops the writing and makes the counts final: see Shutdown. It is done once,
+// and keeps err, the reason of the first call; concurrent callers wait for it.
+func (l *Logger) settle(err error) {
 	l.settleMu.Lock()
 	defer l.settleMu.Unlock()
 	if l.settled {
 		return
 	}
 	l.settled = true
+	l.shutdownErr = err
+	defer close(l.gaveUp)
 	l.aborted.Store(true)
 	for _, o := range l.outputs {
 		o.abort()

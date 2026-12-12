@@ -275,14 +275,21 @@ func TestAppendJSONStringMax(t *testing.T) {
 
 // TestMemoryBoundedWithStuckDestination logs large records, each built on the spot as
 // debug mode does, with a stuck destination, and checks the heap kept by the logger.
+//
+// The memory limits of the general queues are smaller than in production, so that
+// filling them takes less time under the race detector: the bound is the sum of the
+// limits in use, whatever they are. In production, with one destination, that sum is
+// 64 + 4 + 8 + 4 = 80 MiB; the capacity tests check that each limit takes its queue.
 func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	// The bound is what the logger may hold with its one destination stuck: the memory
-	// limits of the queues in use (64 + 4 + 8 + 4 = 80 MiB), the channel arrays (one
+	// limits of the queues in use (16 + 4 + 2 + 4 = 26 MiB), the channel arrays (one
 	// pointer per slot), the buffer of the standard output and the scratch of the two
 	// encoders, plus a margin for the heap that the test and the runtime use meanwhile
 	// (measured under 1 MiB; see the test log).
 	const (
-		queues = GeneralQueueMemory + SecurityQueueMemory + OutputQueueMemory + OutputSecurityMemory
+		generalMemory = 16 << 20
+		outputMemory  = 2 << 20
+		queues        = generalMemory + SecurityQueueMemory + outputMemory + OutputSecurityMemory
 		// The channel arrays, the buffer of the standard output, and the line and key
 		// scratch of the two encoders.
 		fixed = 8*(DefaultGeneralCapacity+DefaultSecurityCapacity+DefaultOutputCapacity+DefaultSecurityCapacity) +
@@ -292,7 +299,10 @@ func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	)
 	stuck := newBlockingWriter()
 	hold := make(chan struct{})
-	l, err := New(Options{Service: []Destination{DestStdout}, Debug: []Destination{DestStdout}, Stdout: stuck, holdGeneral: hold})
+	l, err := New(Options{
+		Service: []Destination{DestStdout}, Debug: []Destination{DestStdout}, Stdout: stuck, holdGeneral: hold,
+		generalMemory: generalMemory, outputMemory: outputMemory,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +315,7 @@ func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	base := heap()
 	// The general dispatcher is held: the entry queue keeps the records, with their
 	// strings, up to its memory limit.
-	const large = GeneralQueueMemory>>20 + 16 // more records of 1 MiB than the queue takes
+	const large = generalMemory>>20 + 16 // more records of 1 MiB than the queue takes
 	for range large {
 		l.Log(TypeDebug, LevelDebug, "api request", String("body", strings.Repeat("b", 1<<20)))
 	}
@@ -326,7 +336,7 @@ func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	handled(large)
 	// More records of 64 KiB than the general part of the output queue takes; they fit
 	// in the entry queue, now empty.
-	const medium = OutputQueueMemory/(64<<10) + 128
+	const medium = outputMemory/(64<<10) + 16
 	for range medium {
 		l.Log(TypeDebug, LevelDebug, "dns message", String("decoded", strings.Repeat("d", 64<<10)))
 	}
@@ -385,20 +395,6 @@ func padTo(t *testing.T, msg string, fields []Field, size int) []Field {
 	return f
 }
 
-// queueCase is a kind of record used to fill a queue: typical, or padded so that it
-// counts 1 KiB in the entry queue.
-type queueCase struct {
-	name   string
-	fields func(t *testing.T, i int) []Field
-}
-
-func queueCases(msg string, typical func(i int) []Field, size int) []queueCase {
-	return []queueCase{
-		{"typical", func(_ *testing.T, i int) []Field { return typical(i) }},
-		{"padded", func(t *testing.T, i int) []Field { return padTo(t, msg, typical(i), size) }},
-	}
-}
-
 // encodedSize is the length of the JSON line of a record, with server "ns1".
 func encodedSize(typ Type, msg string, fields []Field) int {
 	return len(newRecord(typ, LevelInfo, time.Unix(0, 0), msg, fields...).buf)
@@ -421,12 +417,25 @@ func outputPad(t *testing.T, typ Type, msg string, typical []Field) int {
 	return 0
 }
 
+// giveUp shuts l down with a context that has already ended: the records left in the
+// queues are counted as dropped instead of written. Tests that fill a queue only to look
+// at it use it, since writing every record proves nothing more there and takes long
+// under the race detector. Shutdown may also find everything written.
+func giveUp(t *testing.T, l *Logger) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := l.Shutdown(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		t.Errorf("Shutdown = %v", err)
+	}
+}
+
 // TestEntryQueuesHoldTheirCapacity fills each entry queue, with its dispatcher held,
-// with as many records as its capacity: typical ones, and ones that count exactly
-// 1 KiB. None is dropped for memory; only the record past the capacity is (D-0053).
+// with as many records as its capacity, at the capacities and memory limits of
+// production, with records that count exactly 1 KiB. None is dropped for memory; only
+// the record past the capacity is (D-0053). Typical records count less, so the queues
+// take their capacity in typical records too: a record counts more the longer it is.
 func TestEntryQueuesHoldTheirCapacity(t *testing.T) {
-	t.Logf("a typical query record counts %d bytes, a typical login %d",
-		eventSize("query", fitFields(nil, queryFields(0))), eventSize("login failed", fitFields(nil, loginFields(0))))
 	for _, q := range []struct {
 		name     string
 		typ      Type
@@ -437,48 +446,50 @@ func TestEntryQueuesHoldTheirCapacity(t *testing.T) {
 		{"general", TypeQuery, "query", queryFields, DefaultGeneralCapacity},
 		{"security", TypeSecurity, "login failed", loginFields, DefaultSecurityCapacity},
 	} {
-		for _, c := range queueCases(q.msg, q.typical, 1024) {
-			t.Run(q.name+"/"+c.name, func(t *testing.T) {
-				hold := make(chan struct{})
-				opts := Options{Service: []Destination{DestStdout}, Query: []Destination{DestStdout}, Stdout: io.Discard}
+		t.Run(q.name, func(t *testing.T) {
+			typical := eventSize(q.msg, fitFields(nil, q.typical(0)))
+			t.Logf("a typical record counts %d bytes", typical)
+			if typical > 1024 {
+				t.Fatalf("a typical record counts %d bytes, more than 1 KiB", typical)
+			}
+			fields := padTo(t, q.msg, q.typical(0), 1024)
+			hold := make(chan struct{})
+			opts := Options{Service: []Destination{DestStdout}, Query: []Destination{DestStdout}, Stdout: io.Discard}
+			if q.typ == TypeSecurity {
+				opts.holdSecurity = hold
+			} else {
+				opts.holdGeneral = hold
+			}
+			l, err := New(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer giveUp(t, l)
+			entry := func(s Stats) QueueStats {
 				if q.typ == TypeSecurity {
-					opts.holdSecurity = hold
-				} else {
-					opts.holdGeneral = hold
+					return s.Security
 				}
-				l, err := New(opts)
-				if err != nil {
-					t.Fatal(err)
-				}
-				// Draining a full queue is slow on a loaded machine, under the race
-				// detector: the wait is only bounded by the safety net.
-				defer shutdown(t, l, stateTimeout)
-				entry := func(s Stats) QueueStats {
-					if q.typ == TypeSecurity {
-						return s.Security
-					}
-					return s.General
-				}
-				for i := range q.capacity {
-					l.Log(q.typ, LevelInfo, q.msg, c.fields(t, i)...)
-				}
-				if s := entry(l.Stats()); s.Dropped != 0 || s.Len != q.capacity {
-					t.Fatalf("%+v, want %d records and none dropped", s, q.capacity)
-				}
-				l.Log(q.typ, LevelInfo, q.msg, c.fields(t, 0)...)
-				if s := entry(l.Stats()); s.Dropped != 1 {
-					t.Errorf("record past the capacity: %+v", s)
-				}
-				close(hold)
-			})
-		}
+				return s.General
+			}
+			for range q.capacity {
+				l.Log(q.typ, LevelInfo, q.msg, fields...)
+			}
+			if s := entry(l.Stats()); s.Dropped != 0 || s.Len != q.capacity || s.Cap != q.capacity {
+				t.Fatalf("%+v, want %d records and none dropped", s, q.capacity)
+			}
+			l.Log(q.typ, LevelInfo, q.msg, fields...)
+			if s := entry(l.Stats()); s.Dropped != 1 {
+				t.Errorf("record past the capacity: %+v", s)
+			}
+		})
 	}
 }
 
 // TestOutputQueuesHoldTheirCapacity fills each part of the output queue of a stuck
-// destination with as many records as its capacity, typical ones and larger ones that
-// count at most 1 KiB: none is dropped for memory; only the record past the capacity
-// is (D-0053).
+// destination with as many records as its capacity, at the capacities and memory limits
+// of production, with records that count at most 1 KiB: none is dropped for memory;
+// only the record past the capacity is (D-0053). Typical records count less, so the
+// parts take their capacity in typical records too.
 func TestOutputQueuesHoldTheirCapacity(t *testing.T) {
 	for _, q := range []struct {
 		name     string
@@ -490,69 +501,74 @@ func TestOutputQueuesHoldTheirCapacity(t *testing.T) {
 		{"general", TypeQuery, "query", queryFields, DefaultOutputCapacity},
 		{"security", TypeSecurity, "login failed", loginFields, DefaultSecurityCapacity},
 	} {
-		for _, c := range queueCases(q.msg, q.typical, outputPad(t, q.typ, q.msg, q.typical(0))) {
-			t.Run(q.name+"/"+c.name, func(t *testing.T) {
-				stuck := newBlockingWriter()
-				l, err := New(Options{Server: "ns1", Service: []Destination{DestStdout}, Query: []Destination{DestStdout}, Stdout: stuck})
-				if err != nil {
-					t.Fatal(err)
-				}
-				o := l.outputs[0]
-				p := &o.gen
+		t.Run(q.name, func(t *testing.T) {
+			fields := padTo(t, q.msg, q.typical(0), outputPad(t, q.typ, q.msg, q.typical(0)))
+			typical := recordSize(newRecord(q.typ, LevelInfo, time.Unix(0, 0), q.msg, q.typical(0)...))
+			padded := recordSize(newRecord(q.typ, LevelInfo, time.Unix(0, 0), q.msg, fields...))
+			t.Logf("a typical record counts %d bytes, a padded one %d", typical, padded)
+			if typical > padded {
+				t.Fatalf("a typical record counts %d bytes, more than a padded one, %d", typical, padded)
+			}
+			stuck := newBlockingWriter()
+			l, err := New(Options{Server: "ns1", Service: []Destination{DestStdout}, Query: []Destination{DestStdout}, Stdout: stuck})
+			if err != nil {
+				t.Fatal(err)
+			}
+			o := l.outputs[0]
+			p := &o.gen
+			if q.typ == TypeSecurity {
+				p = &o.sec
+			}
+			var sent uint64
+			log := func() {
+				l.Log(q.typ, LevelInfo, q.msg, fields...)
+				sent++
+			}
+			entryDropped := func() uint64 {
 				if q.typ == TypeSecurity {
-					p = &o.sec
+					return l.security.dropped.Load()
 				}
-				var sent uint64
-				log := func(i int) {
-					l.Log(q.typ, LevelInfo, q.msg, c.fields(t, i)...)
-					sent++
+				return l.general.dropped.Load()
+			}
+			// The dispatcher is done when every record was handed to the output or
+			// dropped by the entry queue, which the batches below keep from happening.
+			dispatched := func() {
+				t.Helper()
+				waitState(t, func() bool { return o.received.Load()+entryDropped() == sent })
+				if n := entryDropped(); n != 0 {
+					t.Fatalf("entry queue dropped %d records", n)
 				}
-				entryDropped := func() uint64 {
-					if q.typ == TypeSecurity {
-						return l.security.dropped.Load()
-					}
-					return l.general.dropped.Load()
+			}
+			// The first record blocks the destination in its write; the next ones
+			// wait in the output queue. They are sent in batches that the entry
+			// queue takes whole, however slow the dispatcher is: the padded records
+			// may count more than 1 KiB there.
+			log()
+			<-stuck.entered
+			for i := range q.capacity {
+				log()
+				if i%1024 == 1023 {
+					dispatched()
 				}
-				// The dispatcher is done when every record was handed to the output or
-				// dropped by the entry queue, which the batches below keep from happening.
-				dispatched := func() {
-					t.Helper()
-					waitState(t, func() bool { return o.received.Load()+entryDropped() == sent })
-					if n := entryDropped(); n != 0 {
-						t.Fatalf("entry queue dropped %d records", n)
-					}
-				}
-				// The first record blocks the destination in its write; the next ones
-				// wait in the output queue. They are sent in batches that the entry
-				// queue takes whole, however slow the dispatcher is: the padded records
-				// may count more than 1 KiB there.
-				log(0)
-				<-stuck.entered
-				for i := range q.capacity {
-					log(i)
-					if i%1024 == 1023 {
-						dispatched()
-					}
-				}
-				dispatched()
-				per := p.bytes.Load() / int64(len(p.ch))
-				t.Logf("%d records of %d bytes, %d bytes each in the output queue", len(p.ch), encodedSize(q.typ, q.msg, c.fields(t, 1)), per)
-				if per > 1024 {
-					t.Errorf("records count %d bytes, more than 1 KiB", per)
-				}
-				if d := l.Stats().Destinations[0]; d.Dropped != 0 || d.Len != q.capacity {
-					t.Errorf("%+v, want %d records and none dropped", d, q.capacity)
-				}
-				log(0)
-				dispatched()
-				if d := l.Stats().Destinations[0]; d.Dropped != 1 {
-					t.Errorf("record past the capacity: %+v", d)
-				}
-				close(stuck.release)
-				shutdown(t, l, stateTimeout)
-				checkBalance(t, l.Stats(), sent)
-			})
-		}
+			}
+			dispatched()
+			per := p.bytes.Load() / int64(len(p.ch))
+			t.Logf("%d records of %d bytes, %d bytes each in the output queue", len(p.ch), encodedSize(q.typ, q.msg, fields), per)
+			if per > 1024 {
+				t.Errorf("records count %d bytes, more than 1 KiB", per)
+			}
+			if d := l.Stats().Destinations[0]; d.Dropped != 0 || d.Len != q.capacity {
+				t.Errorf("%+v, want %d records and none dropped", d, q.capacity)
+			}
+			log()
+			dispatched()
+			if d := l.Stats().Destinations[0]; d.Dropped != 1 || d.Cap != DefaultOutputCapacity+DefaultSecurityCapacity {
+				t.Errorf("record past the capacity: %+v", d)
+			}
+			giveUp(t, l)
+			close(stuck.release)
+			checkBalance(t, l.Stats(), sent)
+		})
 	}
 }
 
@@ -581,7 +597,7 @@ func TestRemoteSyslogUDPLongRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = pc.Close() }()
-	l := mustNew(t, Options{Service: []Destination{DestSyslogRemote}, Remote: RemoteOptions{Address: "udp://" + pc.LocalAddr().String()}})
+	l := mustNew(t, Options{Service: []Destination{DestSyslogRemote}, Remote: RemoteOptions{Address: "udp://" + pc.LocalAddr().String()}, syslogTimeout: waitTimeout})
 	l.Info("long", String("data", strings.Repeat("A", 70000)))
 	for i := range 20 {
 		l.Security(LevelWarn, "login failed", Int("i", i))
@@ -620,7 +636,7 @@ func TestLocalSyslogLongRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	l := mustNew(t, Options{Service: []Destination{DestSyslog}, Syslog: SyslogOptions{Path: path}})
+	l := mustNew(t, Options{Service: []Destination{DestSyslog}, Syslog: SyslogOptions{Path: path}, syslogTimeout: waitTimeout})
 	l.Info("long", String("data", strings.Repeat("A", 1<<20)))
 	l.Security(LevelWarn, "after")
 	_ = conn.SetReadDeadline(time.Now().Add(waitTimeout))
@@ -996,8 +1012,11 @@ func heapInUse() uint64 {
 // went back to the pool. The typical records count about their size, so the part takes
 // its whole capacity and drops none (specs/014: a flood of queries loses no security
 // record); and the memory the logger holds is at most what the queue counts, so the
-// memory limit still bounds it.
+// memory limit still bounds it. The general part has half its memory limit of
+// production, still more than the typical records count, so that the burst that fills
+// it takes less time under the race detector.
 func TestOutputQueueChargeAfterBurst(t *testing.T) {
+	const outputMemory = OutputQueueMemory / 2
 	for _, q := range []struct {
 		name     string
 		typ      Type
@@ -1012,7 +1031,7 @@ func TestOutputQueueChargeAfterBurst(t *testing.T) {
 			w := newGateWriter()
 			l, err := New(Options{
 				Server: "ns1", Service: []Destination{DestStdout}, Query: []Destination{DestStdout},
-				Debug: []Destination{DestStdout}, Stdout: w,
+				Debug: []Destination{DestStdout}, Stdout: w, outputMemory: outputMemory,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1031,7 +1050,7 @@ func TestOutputQueueChargeAfterBurst(t *testing.T) {
 			}
 			// A burst of large records, held by the stuck destination, then written:
 			// their buffers, of 8 KiB, go back to the pool.
-			const burst = OutputQueueMemory/(8<<10) + 64
+			const burst = outputMemory/(8<<10) + 64
 			large := strings.Repeat("d", 7<<10)
 			sent := uint64(0)
 			for range burst {
@@ -1075,8 +1094,8 @@ func TestOutputQueueChargeAfterBurst(t *testing.T) {
 			if grown > charged+margin {
 				t.Errorf("the queue holds %d bytes but counts %d", grown, charged)
 			}
+			giveUp(t, l)
 			w.open()
-			shutdown(t, l, stateTimeout)
 			checkBalance(t, l.Stats(), sent-l.Stats().General.Dropped-l.Stats().Security.Dropped)
 		})
 	}
@@ -1094,8 +1113,7 @@ func TestEntryQueueChargeAfterBurst(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer shutdown(t, l, stateTimeout)
-			defer close(hold)
+			defer giveUp(t, l)
 			fields := make([]Field, n)
 			for i := range fields {
 				fields[i] = String("name", "www.example.com.")

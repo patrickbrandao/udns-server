@@ -197,14 +197,17 @@ func TestIsSecretKey(t *testing.T) {
 			t.Errorf("isSecretKey(%q) = false, want true", key)
 		}
 	}
-	// keys and api_keys are to be redacted too, but cmd/udns-server writes the
-	// configuration keys that need a restart in a field named keys: the word joins
-	// secretWords once that field is renamed (reported to the coordinator by task 024).
+	// keys joined the secret words once cmd/udns-server renamed its field keys to
+	// settings (task 029); facts about keys stay visible.
 	t.Run("keys", func(t *testing.T) {
-		t.Skip("waits for cmd/udns-server to rename its field keys")
-		for _, key := range []string{"keys", "api_keys"} {
+		for _, key := range []string{"keys", "api_keys", "apiKeys", "ApiKeys", "ssh_keys", "keys_data", "x-api-keys"} {
 			if !isSecretKey(key) {
 				t.Errorf("isSecretKey(%q) = false, want true", key)
+			}
+		}
+		for _, key := range []string{"keytag", "key_tag", "key_id", "dnskey", "monkey", "keys_count", "keys_age_days", "settings"} {
+			if isSecretKey(key) {
+				t.Errorf("isSecretKey(%q) = true, want false", key)
 			}
 		}
 	})

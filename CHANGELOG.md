@@ -90,3 +90,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   kept out of Git and of the build context in any case (`ID_RSA`, `X.KEY`), with more names (`*.ppk`, `*.pk8`,
   `*.pkcs12`, `*.jceks`, `*.ovpn`, `kubeconfig`, `.dockercfg`, `secrets.yaml`, `credentials.yaml`, copies such as
   `id_rsa.old` and `x.key.bak`); Git also ignores `.env` in subfolders and `*.sqlite` files, as the build already did.
+- Logs: a log file is never opened through a symbolic link: a link in place of a log file stops the start, without
+  changing the link or its target, while the log folder may still be a link; a rotated link is deleted, never its
+  target; the empty `.write-check-*` files left by a server killed at start are deleted at the next start; fields
+  named `keys` or `api_keys` are redacted.

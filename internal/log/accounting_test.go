@@ -166,19 +166,23 @@ func TestCloseEndsBrokenLine(t *testing.T) {
 	}
 }
 
-// TestFileOnFullDevice writes to a file that is /dev/full: every record fails.
+// TestFileOnFullDevice writes to a file that is /dev/full: every record fails. A log
+// file is never a link (D-0053), so the device is opened in place of the active file by
+// the hook of the file destination, each time the destination opens it.
 func TestFileOnFullDevice(t *testing.T) {
 	if _, err := os.Stat("/dev/full"); err != nil {
 		t.Skip("no /dev/full on this system")
 	}
 	dir := t.TempDir()
-	if err := os.Symlink("/dev/full", filepath.Join(dir, "service.log")); err != nil {
-		t.Fatal(err)
-	}
 	l, err := New(Options{Service: []Destination{DestFile}, File: FileOptions{Dir: dir}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// No record was logged yet: the output goroutine does not use the sink before the
+	// first record, which reaches it through the queues.
+	fs, _ := l.outputs[0].sink.(*fileSink)
+	fs.closeActive(&fs.files[0])
+	fs.openFile = func(string, int) (*os.File, error) { return os.OpenFile("/dev/full", os.O_WRONLY, 0) }
 	for i := range 100 {
 		l.Info("lost", Int("i", i))
 	}
@@ -313,8 +317,9 @@ func TestShutdownExpiredContextStillCloses(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := l.Shutdown(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		t.Errorf("Shutdown = %v", err)
+	first := l.Shutdown(ctx)
+	if first != nil && !errors.Is(first, context.Canceled) {
+		t.Errorf("Shutdown = %v", first)
 	}
 	waitFinished(t, l)
 	s := l.Stats()
@@ -331,8 +336,11 @@ func TestShutdownExpiredContextStillCloses(t *testing.T) {
 			t.Errorf("%s.log left open", a.base)
 		}
 	}
-	// Later calls return at once.
-	shutdown(t, l, waitTimeout)
+	// Later calls return at once, with the error of the first: nil when it did not give
+	// up.
+	if err := l.Shutdown(context.Background()); err != first { //nolint:errorlint // the very same error is expected
+		t.Errorf("later Shutdown = %v, want %v", err, first)
+	}
 	waitFor(t, func() bool { return runtime.NumGoroutine() <= before })
 }
 
@@ -362,6 +370,7 @@ func TestBalanceWithEveryDestination(t *testing.T) {
 		Remote:          RemoteOptions{Address: "udp://" + pc.LocalAddr().String()},
 		Stdout:          stuck,
 		GeneralCapacity: 1024, OutputCapacity: 256,
+		syslogTimeout: waitTimeout,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -669,4 +678,99 @@ func TestFileDiskFull(t *testing.T) {
 		t.Errorf("%d lines on disk, stats %+v", lines, d)
 	}
 	checkBalance(t, s, n-s.General.Dropped)
+}
+
+// TestShutdownAfterGivingUpReturnsSameError checks that once a Shutdown gave up, a later
+// call returns the same error, since records were discarded: after the destination
+// recovered and the logger finished, and at once while the destination is still stuck.
+func TestShutdownAfterGivingUpReturnsSameError(t *testing.T) {
+	for _, recovered := range []bool{true, false} {
+		name := "while the destination is stuck"
+		if recovered {
+			name = "after the destination recovered"
+		}
+		t.Run(name, func(t *testing.T) {
+			stuck := newBlockingWriter()
+			l, err := New(Options{Service: []Destination{DestStdout}, Stdout: stuck})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer close(stuck.release)
+			l.Info("blocks")
+			<-stuck.entered
+			l.Info("waiting")
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			first := l.Shutdown(ctx)
+			if !errors.Is(first, context.DeadlineExceeded) {
+				t.Fatalf("Shutdown = %v", first)
+			}
+			s := l.Stats()
+			if recovered {
+				stuck.release <- struct{}{} // lets the blocked write end
+				waitFinished(t, l)
+			}
+			done := make(chan error, 1)
+			go func() { done <- l.Shutdown(context.Background()) }()
+			select {
+			case err := <-done:
+				if err != first { //nolint:errorlint // the very same error is expected
+					t.Errorf("later Shutdown = %v, want %v", err, first)
+				}
+			case <-time.After(waitTimeout):
+				t.Fatal("a later Shutdown waited for the stuck destination")
+			}
+			checkSameCounts(t, s, l.Stats())
+			checkBalance(t, s, 2)
+		})
+	}
+}
+
+// TestShutdownConcurrentGivingUp calls Shutdown from several goroutines at once, with
+// different deadlines, one without any, while the destination is stuck: every call
+// returns, with the error of the first that gave up, and the counts are final.
+func TestShutdownConcurrentGivingUp(t *testing.T) {
+	stuck := newBlockingWriter()
+	l, err := New(Options{Service: []Destination{DestStdout}, Stdout: stuck})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Info("blocks")
+	<-stuck.entered
+	const n = 100
+	for i := range n - 1 {
+		l.Info("waiting", Int("i", i))
+	}
+	deadlines := []time.Duration{10 * time.Millisecond, 30 * time.Millisecond, 100 * time.Millisecond, time.Second, time.Hour, 0}
+	errs := make(chan error, len(deadlines))
+	for _, d := range deadlines {
+		go func() {
+			ctx, cancel := context.Background(), context.CancelFunc(func() {})
+			if d > 0 {
+				ctx, cancel = context.WithTimeout(ctx, d)
+			}
+			defer cancel()
+			errs <- l.Shutdown(ctx)
+		}()
+	}
+	var got []error
+	for range deadlines {
+		select {
+		case err := <-errs:
+			got = append(got, err)
+		case <-time.After(waitTimeout):
+			t.Fatalf("%d of %d calls returned: %v", len(got), len(deadlines), got)
+		}
+	}
+	for _, err := range got {
+		if err != got[0] || !errors.Is(err, context.DeadlineExceeded) { //nolint:errorlint // the very same error is expected
+			t.Errorf("Shutdown errors = %v", got)
+			break
+		}
+	}
+	s := l.Stats()
+	checkBalance(t, s, n)
+	close(stuck.release)
+	waitFinished(t, l)
+	checkSameCounts(t, s, l.Stats())
 }

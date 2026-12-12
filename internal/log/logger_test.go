@@ -261,9 +261,15 @@ func TestShutdownDeadlineBeforeDispatch(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	// The dispatcher may or may not finish before the canceled context is seen.
-	_ = l.Shutdown(ctx)
-	shutdown(t, l, waitTimeout)
+	// The dispatcher may or may not finish before the canceled context is seen; a later
+	// call returns the same result.
+	first := l.Shutdown(ctx)
+	if first != nil && !errors.Is(first, context.Canceled) {
+		t.Errorf("Shutdown = %v", first)
+	}
+	if err := l.Shutdown(context.Background()); err != first { //nolint:errorlint // the very same error is expected
+		t.Errorf("later Shutdown = %v, want %v", err, first)
+	}
 }
 
 // TestSecurityNotLostWhenGeneralQueueIsFull fills the general queue, then the general

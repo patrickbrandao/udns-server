@@ -41,7 +41,7 @@ var (
 	secretWords = []string{
 		"password", "passwords", "passwd", "passphrase", "pwd", "pass", "secret", "secrets",
 		"token", "tokens", "authorization", "auth", "bearer", "cookie", "cookies", "session",
-		"sessionid", "sid", "csrf", "xsrf", "key", "credential", "credentials", "jwt", "otp",
+		"sessionid", "sid", "csrf", "xsrf", "key", "keys", "credential", "credentials", "jwt", "otp",
 		"totp", "pin", "hmac", "private", "seed", "apikey", "privatekey", "secretkey",
 	}
 	// secretEndings name a secret at the end of a word, such as in accesstoken or

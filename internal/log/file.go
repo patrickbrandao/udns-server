@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -41,6 +42,21 @@ const (
 // errFilesFull is returned when a record does not fit in MaxSize, even after deleting
 // every rotated file that could be deleted.
 var errFilesFull = errors.New("log: the log files reached log.file.max_size")
+
+// errSymlink is the reason given when a log file is a symbolic link. The log folder may
+// be a link, chosen by the operator, but a log file never is: the server never opens one
+// through a link, so that it never writes outside the log folder, and a link in place of
+// a log file in use stops the start (D-0053).
+var errSymlink = errors.New("is a symbolic link")
+
+// Write probes. checkWritable creates a file named probePrefix followed by random
+// characters, and deletes it at once. A probe left by a process that died in between is
+// deleted at the next start once it is staleProbeAge old: a younger one may belong to
+// another process checking the folder at the same time.
+const (
+	probePrefix   = ".write-check-"
+	staleProbeAge = time.Minute
+)
 
 func fileSlot(t Type) int {
 	switch t {
@@ -94,11 +110,14 @@ type fileSink struct {
 	segAge  time.Duration
 	now     func() time.Time
 	c       *counter
-	// rename, remove and truncate are os.Rename, os.Remove and os.Truncate; tests make
-	// them fail.
+	// rename, remove and truncate are os.Rename, os.Remove and truncateFile; tests make
+	// them fail. os.Rename and os.Remove act on a link itself, never on its target.
 	rename   func(oldpath, newpath string) error
 	remove   func(name string) error
 	truncate func(name string, size int64) error
+	// openFile is openLogFile, which opens the active files; a test makes it open a
+	// device that is always full.
+	openFile func(path string, flag int) (*os.File, error)
 
 	files   [len(fileBases)]activeFile
 	rotated []rotatedFile // sorted by start
@@ -128,7 +147,8 @@ func newFileSink(opts FileOptions, now func() time.Time) (*fileSink, error) {
 		c:        &counter{},
 		rename:   os.Rename,
 		remove:   os.Remove,
-		truncate: os.Truncate,
+		truncate: truncateFile,
+		openFile: openLogFile,
 	}
 	for i, b := range fileBases {
 		s.files[i].base = b
@@ -146,14 +166,26 @@ func newFileSink(opts FileOptions, now func() time.Time) (*fileSink, error) {
 func (s *fileSink) setCounter(c *counter) { s.c = c }
 
 // scan finds the rotated files of earlier runs and rotates the active files left by
-// them, so that all old records count against the limits.
+// them, so that all old records count against the limits. It also deletes the write
+// probes left by a process that died.
+//
+// A rotated file that is a symbolic link counts with the size of the link itself and as
+// already expired, so that the next cleanup deletes the link, never its target: a log
+// file is never a link (D-0053). Such a link appears only when someone else puts a link
+// in place of an active file, which is then rotated.
 func (s *fileSink) scan() error {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if !e.Type().IsRegular() {
+		// The entries are not followed: Type and Info describe a link itself.
+		mode := e.Type()
+		if strings.HasPrefix(e.Name(), probePrefix) {
+			s.removeStaleProbe(e)
+			continue
+		}
+		if !mode.IsRegular() && mode&os.ModeSymlink == 0 {
 			continue
 		}
 		base, start, ok := parseRotatedName(e.Name())
@@ -164,16 +196,19 @@ func (s *fileSink) scan() error {
 		if err != nil {
 			continue
 		}
+		if mode&os.ModeSymlink != 0 {
+			start = time.Time{}
+		}
 		s.addRotated(rotatedFile{name: e.Name(), base: base, size: info.Size(), start: start})
 		s.total += info.Size()
 	}
 	for i := range s.files {
 		a := &s.files[i]
 		path := filepath.Join(s.dir, a.base+".log")
-		info, err := os.Stat(path)
+		info, err := os.Lstat(path)
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-			// Not a regular file, such as a folder: start reports it when it opens
-			// the file, instead of renaming it.
+			// Not a regular file, such as a folder or a symbolic link: start reports
+			// it when it opens the file, instead of renaming it.
 			continue
 		}
 		a.size = info.Size()
@@ -184,6 +219,19 @@ func (s *fileSink) scan() error {
 		}
 	}
 	return nil
+}
+
+// removeStaleProbe deletes e, a write probe, when it is a regular file at least
+// staleProbeAge old. A failure leaves an empty file, which counts nowhere.
+func (s *fileSink) removeStaleProbe(e fs.DirEntry) {
+	if !e.Type().IsRegular() {
+		return
+	}
+	info, err := e.Info()
+	if err != nil || s.now().Sub(info.ModTime()) < staleProbeAge {
+		return
+	}
+	_ = s.remove(filepath.Join(s.dir, e.Name()))
 }
 
 // parseRotatedName returns the type and the time in the name of a rotated file.
@@ -212,7 +260,8 @@ func parseRotatedName(name string) (string, time.Time, bool) {
 // firstRecordTime reads the time of the first record of a log file, or returns
 // fallback.
 func firstRecordTime(path string, fallback time.Time) time.Time {
-	f, err := os.Open(path) // #nosec G304 -- path is inside the configured log folder
+	// Without blocking: a FIFO put there meanwhile would wait for a writer.
+	f, err := openLogFile(path, os.O_RDONLY|syscall.O_NONBLOCK)
 	if err != nil {
 		return fallback
 	}
@@ -335,7 +384,7 @@ func (s *fileSink) tryRotate(a *activeFile, now time.Time) {
 
 func (s *fileSink) open(a *activeFile) error {
 	path := filepath.Join(s.dir, a.base+".log")
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, fileMode) // #nosec G304 -- fixed name in the log folder
+	f, err := s.openFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND)
 	if err != nil {
 		return err
 	}
@@ -598,9 +647,11 @@ func pathReason(err error) error {
 	return err
 }
 
-// checkWritable creates and deletes a file in dir, as rotation does with rename.
+// checkWritable creates and deletes a file in dir, as rotation does with rename. The
+// file is created with O_EXCL, which never follows a link, and os.Remove deletes a link
+// itself, never its target.
 func checkWritable(dir string) error {
-	f, err := os.CreateTemp(dir, ".write-check-*")
+	f, err := os.CreateTemp(dir, probePrefix+"*")
 	if err != nil {
 		return err
 	}
@@ -609,17 +660,44 @@ func checkWritable(dir string) error {
 	return errors.Join(err, os.Remove(name))
 }
 
+// isFIFO reports whether path itself, not followed, is a FIFO.
 func isFIFO(path string) bool {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	return err == nil && info.Mode()&os.ModeNamedPipe != 0
 }
 
 // probeAppend opens path for appending without blocking, and closes it. A FIFO without
 // a reader, which would block a plain open, fails with ENXIO instead.
 func probeAppend(path string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NONBLOCK, fileMode) // #nosec G304 -- fixed name in the log folder
+	f, err := openLogFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NONBLOCK)
 	if err != nil {
 		return err
 	}
 	return f.Close()
+}
+
+// openLogFile opens a log file without following a symbolic link in the last part of
+// path, and returns errSymlink when it is one. The protection is the open itself, with
+// O_NOFOLLOW, so that a link put there between a check and the open is never followed;
+// the Lstat after a failed open only chooses the reason. The folders on the way may be
+// links.
+func openLogFile(path string, flag int) (*os.File, error) {
+	f, err := os.OpenFile(path, flag|oNoFollow, fileMode) // #nosec G304 -- fixed name in the log folder
+	if err != nil {
+		if info, lerr := os.Lstat(path); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, &os.PathError{Op: "open", Path: path, Err: errSymlink}
+		}
+		return nil, err
+	}
+	return f, nil
+}
+
+// truncateFile truncates a log file, as os.Truncate does, but without following a
+// symbolic link, and without blocking on a FIFO, which cannot be truncated.
+func truncateFile(path string, size int64) error {
+	f, err := openLogFile(path, os.O_WRONLY|syscall.O_NONBLOCK)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Truncate(size), f.Close())
 }
