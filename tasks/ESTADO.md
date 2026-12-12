@@ -53,15 +53,17 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 031 | revisor | despachada em 2026-12-12 |
 | 042 | dados | despachada em 2026-12-12 |
+| 043 | api | despachada em 2026-12-12 |
 | 041 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
-- 035 (commit 7633bce): revisão despachada em 2026-12-12.
 
 
-A revisar quando chegarem: 031, 041, 042.
+A revisar quando chegarem: 031, 041, 042, 043.
 
+
+Revisão da 035: aprovada com achados (2 médios, 6 baixos) → tarefa 043 (api). Em `serve` nenhum cenário passou de 10 s do sinal ao fim (pior: 7,75 s, igual ao documentado; DNS mudo: 4 a 68 ms); 7353 casos de caractere invisível sem aceitação nem vazamento; nenhum teste reprovou por tempo com carga 30; 458 arquivos das revisões anteriores com saída idêntica; `make check` passou. Médios: `serve -h` com a saída travada nunca encerra com sinal (anterior à 035); falha real da partida (porta ocupada) engolida quando o sinal chegou antes — código 0 e nenhum erro em lugar nenhum (regressão da 035) → regra nova em D-0053. Baixos: mensagem perdida com a saída de erro saudável, segundo sinal mata o processo, mensagem de `%YAML` fora do lugar, teste probabilístico, números da janela na documentação, tag `!` em nó que não é escalar; invisíveis fora da lista → D-0053 passa a usar a propriedade Unicode `Default_Ignorable_Code_Point`.
 
 Revisão da 040: aprovada (2 achados baixos, nenhum causado pela 040). A IMAGEM VOLTOU A CONSTRUIR em `c8daf67`: `git archive | docker build --no-cache --target test -` passou em 88 s com os 6 pacotes `ok` e os dois testes antes quebrados em PASS; 21 iscas fora do contexto e de `/src`; imagem final só com `/data`, CA e binário; `make containers` 14/14; critério de saída da F0 no Docker verificado por `make dev-up` (três `healthy`, configuração lida, `started` na saída padrão e em `/data/logs/service.log`, parada em 0,24 a 0,29 s com código 0); `make check` passou. Achados → itens 11 a 13 da tarefa 039: iscas não cobrem `docs/` nem `deploy/`; `TestFileDiskFull` é pulado em toda execução automática (desde a 015); `--pull=never`. Ocorrência: um `docker run` do revisor com imagem local inexistente (`udnsr040-src:link`) consultou o Docker Hub; o nome não contém o nome do projeto.
 
@@ -148,7 +150,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(031, 041, 042 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(031, 041, 042, 043 em andamento); fila: 039 (revisor, depois da 031). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

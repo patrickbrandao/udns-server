@@ -140,6 +140,18 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   o alocador entrega. Motivo: um valor que é pedaço de um bloco maior (um pacote, por exemplo) segura o bloco
   inteiro com cobrança mínima — medido: 268 MiB de heap com 24.576 bytes cobrados —, e os tetos de memória
   deixariam de valer com o registro de consultas ligado.
+- **Pontos de código ignoráveis nos valores (2026-12-12, revisão da tarefa 035):** a lista do item "Caracteres
+  invisíveis nos valores" passa a ser a propriedade `Default_Ignorable_Code_Point` do Unicode (formato, seletores de
+  variação e demais ignoráveis por padrão). Vale para todo valor não secreto, para o caminho da configuração e para
+  o caminho de um arquivo de segredo. Ficam de fora marcas combinantes, homógrafos e U+2800. Consequência aceita: um
+  caminho com ZWJ, ZWNJ ou U+00AD é recusado. Motivo: a lista fixa de sete caracteres deixava passar outros
+  igualmente invisíveis.
+- **Falha da partida com encerramento pedido (2026-12-12, revisão da tarefa 035):** um pedido de encerramento
+  durante a partida só resulta em código 0 quando a partida foi interrompida pelo pedido ou não falhou. Uma falha
+  real da partida sai com código 1, com a mensagem na saída de erro e o registro nos logs, tenha o sinal chegado
+  antes ou depois. Depois de capturar os sinais, todo comando sai em até 10 segundos do pedido, inclusive a ajuda, e
+  um segundo sinal não muda o código de saída. Motivo: um orquestrador que encerra um serviço com a porta ocupada
+  veria sucesso, e o erro não ficaria em lugar nenhum.
 
 ## Motivo
 
