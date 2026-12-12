@@ -68,16 +68,18 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 052 | revisor | despachada em 2026-12-12 |
 | 055 | revisor | despachada em 2026-12-12 |
+| 056 | dados | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
-- 050 (commits d5f37d8 e ab7ae0b): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 050: aprovada com achados (4 baixos, nenhum de vazamento; tarefa 056). Oráculo independente (a `isSecretKey` de `de3bb7b` lado a lado): 21.479.165 chaves, 0 diferenças, macOS e Linux; listas de palavras idênticas; chave com mais de 128 letras e dígitos continua "segredo". Registro grande com 12 chaves secretas sem veredito e valor de 1 MiB: 0 bytes do valor na fila, marcador ausente em stdout, arquivo, syslog local e remoto; 8 goroutines com `-race` sem corrida; tabela envenenada não muda a redação. Memória: 77,33 MiB de heap com 115,99 MiB cobrados (Linux, um só processo, teto 116); heap/cobrado 0,9896 a 1,0004; registro aceito se e só se cobrança ≤ limite. Caminho típico sem regressão (p50 0,42 µs). `TestDroppedRecordReadsNoKey` 560 de 560 sob carga. 13 de 16 mutações mortas (sobrevivem: `trimDigits` em `splitGlued`, consulta à tabela em `Log`, uma equivalente). `make check` passou.
 
 Revisão da 054: aprovada, sem achados que valham tarefa. Nenhum arquivo de produção mudou; as três mutações por ponteiro, E, F e o gancho em arquivo de outra plataforma reprovam; 8 de 12 mutações próprias reprovam (sobrevivem, como limites improváveis por acidente: literal sem tipo dentro de coleção, alias de tipo, atribuição pelo `range`); os trechos legítimos passam; dez inversões de lógica reprovam em `TestFindHookSets`; pacote com `-race` em darwin e Linux. Limite conhecido: `p := newProbe(); p.started = true` em arquivo de produção reprova com a mensagem "por nome", que diz como resolver.
 
@@ -198,7 +200,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(052, 055 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(052, 055, 056 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
