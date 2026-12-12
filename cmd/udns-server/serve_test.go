@@ -447,6 +447,7 @@ func TestServeStartErrorSlowStderr(t *testing.T) {
 // stuck on a standard error that nobody reads: the message waits startWait at most,
 // and SIGTERM or SIGINT ends the wait at once, while SIGHUP does not.
 func TestServeStartErrorStuckStderr(t *testing.T) {
+	t.Parallel()
 	for _, tt := range startFailures {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -457,7 +458,7 @@ func TestServeStartErrorStuckStderr(t *testing.T) {
 			e.sys.startWait = 10 * time.Millisecond
 			done := make(chan int, 1)
 			go func() { done <- e.run(tt.args...) }()
-			if code := waitExit(t, done); code != tt.code {
+			if code := waitEnd(t, done); code != tt.code {
 				t.Errorf("exit code %d", code)
 			}
 		})
@@ -481,7 +482,7 @@ func TestServeStartErrorStuckStderr(t *testing.T) {
 				case <-time.After(50 * time.Millisecond):
 				}
 				e.signal(sig)
-				if code := waitExit(t, done); code != tt.code {
+				if code := waitEnd(t, done); code != tt.code {
 					t.Errorf("exit code %d", code)
 				}
 				if !e.released() {
@@ -495,6 +496,7 @@ func TestServeStartErrorStuckStderr(t *testing.T) {
 // TestServeMetricsErrorStuckStderr ends, with SIGTERM, the wait for the message of a
 // metrics address already in use; the logs are still written.
 func TestServeMetricsErrorStuckStderr(t *testing.T) {
+	t.Parallel()
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -510,7 +512,7 @@ func TestServeMetricsErrorStuckStderr(t *testing.T) {
 	go func() { done <- e.run("serve") }()
 	waitRecord(t, e.stdout.String, "cannot start the metrics endpoint")
 	e.signal(syscall.SIGTERM)
-	if code := waitExit(t, done); code != exitFailure {
+	if code := waitEnd(t, done); code != exitFailure {
 		t.Errorf("exit code %d", code)
 	}
 }

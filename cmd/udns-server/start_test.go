@@ -121,6 +121,7 @@ func TestServeStopBeforeListen(t *testing.T) {
 // signals by itself; with the standard error stuck, the process waited the whole
 // startWait. The signal now ends the wait however early it came.
 func TestServeStartErrorSignalBefore(t *testing.T) {
+	t.Parallel()
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
 		t.Run(signalName(sig), func(t *testing.T) {
 			t.Parallel()
@@ -135,7 +136,7 @@ func TestServeStartErrorSignalBefore(t *testing.T) {
 			}
 			done := make(chan int, 1)
 			go func() { done <- e.run("serve") }()
-			if code := waitExit(t, done); code != exitFailure {
+			if code := waitEnd(t, done); code != exitFailure {
 				t.Errorf("exit code %d", code)
 			}
 		})
@@ -176,8 +177,8 @@ func newReloadGate(e *testEnv) *reloadGate {
 // TestServeStopAfterSIGHUPBurst reproduces the review of task 029: SIGTERM sent just
 // after a burst of SIGHUP, while a reload was slow, found the only channel of signals
 // full of SIGHUP and was lost; the server went on. The shutdown request has a channel
-// of its own and is never lost, and it is handled as soon as the reload ends, before
-// the SIGHUP still waiting.
+// of its own and is never lost, and it is handled as soon as the reading under way
+// ends, before the SIGHUP still waiting; that reading is dropped (task 047).
 func TestServeStopAfterSIGHUPBurst(t *testing.T) {
 	e := newTestEnv(t, map[string]string{"UDNS_LOG_SERVICE": "stdout"})
 	gate := newReloadGate(e)
@@ -201,6 +202,9 @@ func TestServeStopAfterSIGHUPBurst(t *testing.T) {
 	out := e.stdout.String()
 	if r := record(t, out, "stopping"); r == nil || r["signal"] != "SIGTERM" {
 		t.Errorf("stopping record: %v", r)
+	}
+	if hasRecord(t, out, "configuration reloaded") {
+		t.Errorf("the reading under way was applied after the shutdown request:\n%s", out)
 	}
 }
 
@@ -434,7 +438,7 @@ func TestServeInterruptedStart(t *testing.T) {
 				<-ctx.Done()
 				return nil, wrap(ctx.Err())
 			}
-			if code := e.run("serve"); code != exitOK || e.stderr.String() != "" {
+			if code := e.runWithin("serve"); code != exitOK || e.stderr.String() != "" {
 				t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
 			}
 			out := e.stdout.String()
@@ -448,7 +452,7 @@ func TestServeInterruptedStart(t *testing.T) {
 	e.sys.listen = func(context.Context, string, string) (net.Listener, error) {
 		return nil, fmt.Errorf("lookup: %w", context.Canceled)
 	}
-	if code := e.run("serve"); code != exitFailure || !strings.Contains(e.stderr.String(), "cannot start the metrics endpoint") {
+	if code := e.runWithin("serve"); code != exitFailure || !strings.Contains(e.stderr.String(), "cannot start the metrics endpoint") {
 		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
 	}
 }
@@ -459,6 +463,7 @@ func TestServeInterruptedStart(t *testing.T) {
 // worked. The message is always tried; the signal only cuts short the wait for a
 // standard error that is stuck.
 func TestStartErrorWrittenAfterStop(t *testing.T) {
+	t.Parallel()
 	t.Run("slow", func(t *testing.T) {
 		e := newTestEnv(t, nil)
 		e.sys.stderrWait = time.Hour
@@ -470,7 +475,7 @@ func TestStartErrorWrittenAfterStop(t *testing.T) {
 		}()
 		stop := make(chan struct{})
 		close(stop)
-		if !e.sys.writeStderr(time.Hour, stop, "message\n") || w.buf.String() != "message\n" {
+		if !writeWithin(t, e, stop) || w.buf.String() != "message\n" {
 			t.Errorf("message not written: %q", w.buf.String())
 		}
 	})
@@ -483,7 +488,7 @@ func TestStartErrorWrittenAfterStop(t *testing.T) {
 		timers := recordTimers(e)
 		stop := make(chan struct{})
 		close(stop)
-		if e.sys.writeStderr(time.Hour, stop, "message\n") {
+		if writeWithin(t, e, stop) {
 			t.Error("a stuck write was reported as written")
 		}
 		if got := timers(); !slices.Equal(got, []time.Duration{time.Hour, time.Millisecond}) {
@@ -500,18 +505,40 @@ func TestStartErrorWrittenAfterStop(t *testing.T) {
 			e.sys.stderr = w
 			// The signal comes before the failure, and the standard error takes the message
 			// only after the wait has begun.
+			// The delivery never blocks, as with signal.Notify: a channel without room for
+			// the signal does not get it (task 047).
 			e.sys.notify = func(c chan<- os.Signal, sig ...os.Signal) {
 				if slices.Contains(sig, os.Signal(syscall.SIGTERM)) {
-					c <- syscall.SIGTERM
+					select {
+					case c <- syscall.SIGTERM:
+					default:
+					}
 				}
 			}
 			go func() {
 				<-w.entered
 				close(w.release)
 			}()
-			if code := e.run(tt.args...); code != tt.code || !strings.Contains(w.buf.String(), tt.want) {
+			if code := e.runWithin(tt.args...); code != tt.code || !strings.Contains(w.buf.String(), tt.want) {
 				t.Errorf("exit code %d, stderr %q", code, w.buf.String())
 			}
 		})
+	}
+}
+
+// writeWithin writes a message to the standard error of e with a limit of an hour and
+// stop, and returns whether it was written in time. A wait that the closed stop does
+// not cut short fails the test within endLimit, instead of waiting for the hour (task
+// 047).
+func writeWithin(t *testing.T, e *testEnv, stop <-chan struct{}) bool {
+	t.Helper()
+	written := make(chan bool, 1)
+	go func() { written <- e.sys.writeStderr(time.Hour, stop, "message\n") }()
+	select {
+	case ok := <-written:
+		return ok
+	case <-time.After(endLimit):
+		t.Fatalf("the wait for the standard error did not end within %v: the signal did not cut it short", endLimit)
+		return false
 	}
 }

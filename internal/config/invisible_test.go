@@ -433,3 +433,65 @@ func TestSecretFilePathRefused(t *testing.T) {
 		t.Errorf("password %q", c.Admin.Password.Reveal())
 	}
 }
+
+// TestSecretFilePathAsGiven reproduces the review of task 043: the path of a secret file
+// is checked as given, but no test told it from the path resolved against the folder of
+// the configuration file, and a check of the resolved path only passed every test. A
+// relative path such as "a<ZWJ>/../pw" resolves to "pw", which has no hidden character
+// left: it is still refused, by key and by variable (task 047).
+func TestSecretFilePathAsGiven(t *testing.T) {
+	for _, r := range []rune{0x200d, 0x200c, 0x00ad, 0x2060, 0xfe0f, 0x202e, '\n', 0x1b} {
+		for _, given := range []string{"a" + string(r) + "/../pw", string(r) + "/../pw", "./" + string(r) + "/../pw", "a/" + string(r) + "/../../pw"} {
+			name := strconv.QuoteToASCII(given)
+			dir := t.TempDir()
+			// The file that the path resolves to exists, and holds a valid secret: a check
+			// of the resolved path alone reads it, and accepts the configuration.
+			writeFile(t, dir, "pw", testSecret+"\n", 0o600)
+			cfg := filepath.Join(dir, "config.yaml")
+			for _, tt := range []struct{ yaml, where, key, form string }{
+				{"admin:\n  username: root\n  password_file: " + strconv.QuoteToASCII(given) + "\n", "config.yaml:3:3",
+					"admin.password", "admin.password_file"},
+				{"sync:\n  new_group: true\n  group_secret_file: " + strconv.QuoteToASCII(given) + "\n", "config.yaml:3:3",
+					"sync.group_secret", "sync.group_secret_file"},
+			} {
+				writeFile(t, dir, "config.yaml", tt.yaml, 0o600)
+				_, err := Load(env{}.options(cfg))
+				if p := problems(t, err); len(p) != 1 {
+					t.Errorf("%s in %s: %v", name, tt.form, err)
+					continue
+				}
+				problemAt(t, err, tt.where, tt.key, "the path of the secret file named by "+tt.form+" "+errUnsafePath)
+				if strings.ContainsRune(err.Error(), r) || strings.Contains(err.Error(), "/../") {
+					t.Errorf("%s in %s: the error shows the path: %q", name, tt.form, err)
+				}
+			}
+			// By variable, the path is used as given; its folders exist, so that it could be
+			// opened.
+			if err := os.MkdirAll(filepath.Join(dir, "a", string(r), "x"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(dir, string(r)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(dir, "a"+string(r)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			e := env{"UDNS_ADMIN_USERNAME": "root", "UDNS_ADMIN_PASSWORD_FILE": dir + "/" + given}
+			_, fromEnv := load(t, "", e)
+			problemAt(t, fromEnv, "UDNS_ADMIN_PASSWORD_FILE", "admin.password",
+				"the path of the secret file named by UDNS_ADMIN_PASSWORD_FILE "+errUnsafePath)
+		}
+	}
+	// The same paths without the character resolve to the same file, which is read.
+	dir := t.TempDir()
+	writeFile(t, dir, "pw", testSecret+"\n", 0o600)
+	cfg := writeFile(t, dir, "config.yaml", "admin:\n  username: root\n  password_file: a/../pw\n"+
+		"sync:\n  new_group: true\n  group_secret_file: ./x/../pw\n", 0o600)
+	c, err := Load(env{}.options(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Admin.Password.Reveal() != testSecret || c.Sync.GroupSecret.Reveal() != testSecret {
+		t.Error("the secret file was not read through its resolved path")
+	}
+}

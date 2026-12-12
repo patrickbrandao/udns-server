@@ -150,6 +150,78 @@ func TestYAMLDirectiveOutOfPlace(t *testing.T) {
 	}
 }
 
+// TestYAMLDirectiveWithoutStart reproduces the review of task 043: a %YAML 1.1 without
+// "---" after it, or one just after "---", was refused with the message of a syntax
+// error on the line after it. The message now says what the directive needs, on the
+// line of the directive (task 047).
+func TestYAMLDirectiveWithoutStart(t *testing.T) {
+	for _, tt := range []struct{ yaml, where, msg string }{
+		{"%YAML 1.1\ndata_dir: /srv/a\n", "config.yaml:1:1", errYAMLDirectiveNoStart},
+		{"%YAML 1.1\r\ndata_dir: /srv/a\r\n", "config.yaml:1:1", errYAMLDirectiveNoStart},
+		{"\ufeff%YAML 1.1\ndata_dir: /srv/a\n", "config.yaml:1:1", errYAMLDirectiveNoStart},
+		{"# udns-server\n%YAML 1.1 # version\n\n# keys\ndata_dir: /srv/a\n", "config.yaml:2:1", errYAMLDirectiveNoStart},
+		{"%YAML 1.1\n%TAG !e! tag:example.net,2000:\ndata_dir: /srv/a\n", "config.yaml:1:1", errYAMLDirectiveNoStart},
+		{"%YAML 1.1\nlog:\n  level: info\n", "config.yaml:1:1", errYAMLDirectiveNoStart},
+		{"%YAML 1.1\n{data_dir: /srv/a}\n", "config.yaml:1:1", errYAMLDirectiveNoStart},
+		{"%YAML 1.1\n- a\n", "config.yaml:1:1", errYAMLDirectiveNoStart},
+		{"%YAML 1.1\n\"data_dir\": /srv/a\n", "config.yaml:1:1", errYAMLDirectiveNoStart},
+		{"%YAML 1.1\n", "config.yaml:1:1", errYAMLDirectiveNoStart},
+		{"%YAML 1.1\n...\n", "config.yaml:1:1", errYAMLDirectiveNoStart},
+		{"%YAML 1.1\n%YAML 1.1\ndata_dir: /srv/a\n", "config.yaml:2:1", errYAMLDirectiveRepeated},
+		{"%YAML 1.2\ndata_dir: /srv/a\n", "config.yaml:1:1", errYAMLVersion},
+		{"---\n%YAML 1.1\ndata_dir: /srv/a\n", "config.yaml:2:1", errYAMLDirectivePlace},
+		{"# c\n---\n# d\n%YAML 1.1\n\ndata_dir: /srv/a\n", "config.yaml:4:1", errYAMLDirectivePlace},
+		{"---\n%YAML 1.2\ndata_dir: /srv/a\n", "config.yaml:2:1", errYAMLVersion},
+		{"--- # comment\n%YAML 1.1\nlog:\n  level: info\n", "config.yaml:2:1", errYAMLDirectivePlace},
+	} {
+		_, err := load(t, tt.yaml, nil)
+		if p := problems(t, err); len(p) != 1 || !strings.HasSuffix(p[0].Where, tt.where) || p[0].Message != tt.msg {
+			t.Errorf("%q: %v", tt.yaml, err)
+		}
+	}
+	// The accepted form, and errors of their own after a directive in its place, which
+	// keep their message.
+	for _, text := range []string{"%YAML 1.1\n---\ndata_dir: /srv/a\n", "%YAML 1.1\n# c\n--- # d\ndata_dir: /srv/a\n"} {
+		if c := mustLoad(t, text, nil); c.DataDir != "/srv/a" {
+			t.Errorf("%q: data_dir = %q", text, c.DataDir)
+		}
+	}
+	for _, tt := range []struct{ yaml, where, msg string }{
+		{"%YAML 1.1\n--- {data_dir: [\n", "config.yaml:3:1", "invalid YAML structure"},
+		{"%YAML 1.1\n---\n\tdata_dir: /srv/a\n", "config.yaml:3:1", "invalid YAML syntax: a tab"},
+		{"%YAML 1.1\n---\nlog:\n  level: [info\n", "config.yaml:5:1", "invalid YAML structure"},
+		{"data_dir: /srv/a\nlog: {\n", "config.yaml:3:1", "invalid YAML structure"},
+	} {
+		_, err := load(t, tt.yaml, nil)
+		if p := problems(t, err); len(p) != 1 || !strings.HasSuffix(p[0].Where, tt.where) ||
+			!strings.HasPrefix(p[0].Message, tt.msg) || strings.Contains(p[0].Message, "%YAML") {
+			t.Errorf("%q: %v", tt.yaml, err)
+		}
+	}
+}
+
+func TestDirectiveBehind(t *testing.T) {
+	s := newFileText([]byte("%YAML 1.1\n%TAG ! x\n# c\nk: v\n%YAML 1.1\n\n---\n%YAML 1.1\n---\nx: 1\n"))
+	for line, want := range map[int]int{0: 0, 1: 0, 2: 1, 3: 1, 4: 1, 5: 0, 6: 5, 7: 5, 8: 0, 9: 8, 10: 0, 11: 0, 99: 0} {
+		got, ok := s.directiveBehind(line)
+		if ok != (want != 0) || (ok && got != want) {
+			t.Errorf("line %d: %d, %v; want %d", line, got, ok, want)
+		}
+	}
+	// A directive that "---" follows is in its place.
+	s = newFileText([]byte("%YAML 1.1\n\n---\nk: [\n"))
+	for _, line := range []int{2, 3, 4, 5} {
+		if got, ok := s.directiveBehind(line); ok {
+			t.Errorf("line %d: %d", line, got)
+		}
+	}
+	for text, want := range map[string]bool{"---": true, "--- # c": true, "---\t{}": true, "----": false, "---x": false, " ---": false, "--": false} {
+		if documentStart([]byte(text)) != want {
+			t.Errorf("documentStart(%q) != %v", text, want)
+		}
+	}
+}
+
 func TestRepeatedDirective(t *testing.T) {
 	s := newFileText([]byte("# x\n%YAML 1.1\n\n%TAG ! x\n%YAML 1.1\nk: v\n%YAML 1.1\n...\n%YAML 1.1\n%YAML 1.1\n"))
 	for line, want := range map[int]bool{1: false, 2: false, 3: true, 5: true, 6: true, 7: false, 9: false, 10: true} {

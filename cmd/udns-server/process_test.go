@@ -776,6 +776,7 @@ func TestProcessInvalidProfile(t *testing.T) {
 // which serve had captured. It now ends with exit code 0. The commands that do not
 // start a server do not capture the signal, which ends them as it ends any process.
 func TestProcessHelpStuckStdout(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		args    []string
 		capture bool
@@ -813,12 +814,14 @@ func TestProcessHelpStuckStdout(t *testing.T) {
 				if err := cmd.Process.Signal(sig); err != nil {
 					t.Fatal(err)
 				}
+				// The process ends at once: endLimit, shorter than stopTimeout, fails a defect
+				// within seconds (task 047).
 				var waitErr error
 				select {
 				case waitErr = <-done:
-				case <-time.After(stopTimeout):
+				case <-time.After(endLimit):
 					_ = cmd.Process.Kill()
-					t.Fatalf("the process was still running %v after %s: %v", stopTimeout, signalName(sig), <-done)
+					t.Fatalf("the process was still running %v after %s: %v", endLimit, signalName(sig), <-done)
 				}
 				if tt.capture {
 					if code := exitCodeOf(t, waitErr); code != exitOK {

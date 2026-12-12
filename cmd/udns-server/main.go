@@ -98,6 +98,9 @@ type system struct {
 	// started, when not nil, is called by serve once it is ready, with the address of
 	// the metrics endpoint ("" when it is off).
 	started func(metricsAddr string)
+	// hupTaken, when not nil, is called by serve each time it takes a SIGHUP, before it
+	// looks for a shutdown request again; the tests deliver one there.
+	hupTaken func()
 }
 
 func newSystem(stdout, stderr io.Writer) *system {

@@ -336,7 +336,16 @@ func (s *fileText) yamlDirective(line int) (version string, ok bool) {
 // come before line, and one of them is %YAML. When anything else comes in between,
 // such as a key or "---", the directive on line is out of its place, not repeated.
 func (s *fileText) repeatedDirective(line int) bool {
-	seen, inDocument := false, false
+	seen, inDocument := s.directivesBefore(line)
+	return seen && !inDocument
+}
+
+// directivesBefore reads the lines before line, since the start of the file or since
+// its last "..." (the end of a document). It reports whether a %YAML directive comes
+// among the directives that start the document, and whether the document has started:
+// anything but blank lines, comments and directives, such as a key or "---", starts
+// it.
+func (s *fileText) directivesBefore(line int) (seen, inDocument bool) {
 	for n := 1; n < line; n++ {
 		text, _ := s.rest(n, 1)
 		s.steps += len(text)
@@ -351,7 +360,60 @@ func (s *fileText) repeatedDirective(line int) bool {
 			inDocument = true
 		}
 	}
-	return seen && !inDocument
+	return seen, inDocument
+}
+
+// directiveBehind finds the %YAML directive that an error of the YAML reader on line
+// comes from, when line is not the line of the directive itself: the reader reports a
+// directive without the "---" that must follow it, or one after the start of the
+// document, on the line after it, such as the first key, or at the end of the file. It
+// returns the line of the last %YAML directive before line, when only blank lines,
+// comments and other directives come between them. A directive that the start of a
+// document, "---", follows is in its place, and the error is not its own: it returns
+// false then.
+func (s *fileText) directiveBehind(line int) (int, bool) {
+	directive := 0
+search:
+	for n := min(line, len(s.lines)+1) - 1; n >= 1; n-- {
+		text, _ := s.rest(n, 1)
+		s.steps += len(text)
+		trimmed := strings.TrimSpace(string(text))
+		switch {
+		case trimmed == "" || strings.HasPrefix(trimmed, "#"):
+		case text[0] == '%':
+			if directive == 0 && s.directiveName(text) == "%YAML" {
+				directive = n
+			}
+		default:
+			break search
+		}
+	}
+	if directive == 0 {
+		return 0, false
+	}
+	if _, inDocument := s.directivesBefore(directive); inDocument {
+		return directive, true
+	}
+	// Before the document: the directive is in its place when "---" comes next.
+	for n := directive + 1; n <= len(s.lines); n++ {
+		text, _ := s.rest(n, 1)
+		s.steps += len(text)
+		trimmed := strings.TrimSpace(string(text))
+		switch {
+		case trimmed == "" || strings.HasPrefix(trimmed, "#"):
+		case text[0] == '%':
+		default:
+			return directive, !documentStart(text)
+		}
+	}
+	return directive, true
+}
+
+// documentStart reports whether a line is the start of a document: "---" alone, or
+// followed by a space or a tab and the rest of the line.
+func documentStart(text []byte) bool {
+	rest, ok := bytes.CutPrefix(text, []byte("---"))
+	return ok && (len(rest) == 0 || rest[0] == ' ' || rest[0] == '\t')
 }
 
 // directiveName returns the first word of a directive line, such as "%YAML".

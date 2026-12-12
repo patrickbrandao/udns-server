@@ -167,7 +167,47 @@ func (e *testEnv) released() bool {
 			return false
 		}
 	}
-	return len(e.notified) > 0 && signalNames(e.subs[park]) == "SIGTERM,SIGINT,SIGHUP"
+	// signal.Notify needs a channel with room for a signal (task 047).
+	return len(e.notified) > 0 && signalNames(e.subs[park]) == "SIGTERM,SIGINT,SIGHUP" && cap(e.sys.park) > 0
+}
+
+// endLimit bounds the wait for a command or a write that a test expects to end at
+// once, in a few milliseconds: when a defect keeps it waiting for a fact that never
+// comes, or for a limit of an hour, the test fails with a message within seconds,
+// instead of holding the package until the timeout of go test (task 047).
+const endLimit = 10 * time.Second
+
+// waitEnd waits for the exit code of a command that a test expects to end at once,
+// such as after SIGTERM or SIGINT, and fails the test when it has not ended within
+// endLimit.
+func waitEnd(t *testing.T, done <-chan int) int {
+	t.Helper()
+	select {
+	case code := <-done:
+		return code
+	case <-time.After(endLimit):
+		t.Fatalf("serve did not end within %v", endLimit)
+	}
+	return -1
+}
+
+// runWithin runs a command, as run does, and fails the test when it has not ended
+// within endLimit. A server that is up then gets SIGTERM, so that it does not outlive
+// the test.
+func (e *testEnv) runWithin(args ...string) int {
+	e.t.Helper()
+	done := make(chan int, 1)
+	go func() { done <- e.run(args...) }()
+	select {
+	case code := <-done:
+		return code
+	case <-time.After(endLimit):
+	}
+	if e.subscribed() {
+		e.trySignal(syscall.SIGTERM)
+	}
+	e.t.Fatalf("%q did not end within %v", args, endLimit)
+	return -1
 }
 
 // signalNames joins the names of signals with commas.

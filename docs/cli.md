@@ -80,13 +80,26 @@ even when the standard output or the standard error is a pipe that nobody reads.
 process ends: a second `SIGTERM` or `SIGINT`, or a `SIGHUP`, after the first one changes neither the shutdown nor its
 exit code. The other commands do not capture signals, which keep their default effect there.
 
+A `SIGHUP` that reaches the server after `SIGTERM` or `SIGINT` does not reload the configuration. The server looks for
+a shutdown request each time it takes a `SIGHUP`, and again once it has read the configuration, before it applies
+it: a request found then stops the server, and a reading already made is dropped, neither applied nor logged. The
+system may hand over two signals sent at the same moment in either order, and `SIGHUP` is often handed over first. A
+reading that starts that way still runs to its end before the shutdown begins: at most 0.35 seconds for a
+configuration file of 800 KB in the measurements below. The one case left is a `SIGHUP` sent after `SIGTERM` or
+`SIGINT` that reaches the server first, when the system hands the shutdown request over only after the server has
+finished reading the configuration: that reload is applied and logged before `stopping`, as for a `SIGHUP` sent
+earlier. Measured with `SIGHUP` sent right after `SIGTERM` or `SIGINT`, on a busy machine: a reload before `stopping`
+in 3 of 100 runs on macOS and 1 of 100 on Linux, all with a small configuration file, whose reading is short. In
+every case the exit code is 0, the shutdown keeps its limits, and there is no reload after `stopping`.
+
 `SIGTERM` or `SIGINT` that arrives while the server is still starting ends every wait of the start, such as the
 lookup of a host name in `metrics.listen` on a DNS server that does not answer: the server does not log `started`,
 logs `stopping` and `stopped` once its logs are up, and ends with exit code 0, as a shutdown requested while running,
 within the same limits. Exit code 0 means that the start was interrupted by the request, or had not failed; a start
-that failed for a reason of its own, such as a metrics address already in use, ends with exit code 1, as above. `SIGHUP` that arrives during the start is applied once the server is up. Several `SIGHUP`
-received while a reload is still running make a single new reload after it, and never delay a `SIGTERM` or
-`SIGINT`: a shutdown request is handled as soon as the reload under way ends.
+that failed for a reason of its own, such as a metrics address already in use, ends with exit code 1, as above.
+`SIGHUP` that arrives during the start is applied once the server is up. Several `SIGHUP` received while a reload is
+still running make a single new reload after it, and never delay a `SIGTERM` or `SIGINT`: a shutdown request is
+handled as soon as the reading of the configuration under way ends, and that reading is dropped.
 
 On `SIGTERM` or `SIGINT`, the server reports itself not ready, stops the metrics endpoint, logs `stopping` and
 `stopped`, and writes the log records still queued for up to 5 seconds. A log destination that is stuck, such as a

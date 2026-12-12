@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -43,6 +44,7 @@ func (w *enteringWriter) Write(p []byte) (int, error) {
 // ended, so that with a full pipe as the standard output SIGTERM and SIGINT, captured,
 // no longer ended the process. The signal now ends the write of the help.
 func TestServeHelpStuckStdout(t *testing.T) {
+	t.Parallel()
 	for _, help := range []string{"-h", "--help", "-help"} {
 		for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
 			t.Run(help+" "+signalName(sig), func(t *testing.T) {
@@ -57,7 +59,7 @@ func TestServeHelpStuckStdout(t *testing.T) {
 				// SIGHUP, captured too, changes nothing.
 				e.signal(syscall.SIGHUP)
 				e.signal(sig)
-				if code := waitExit(t, done); code != exitOK {
+				if code := waitEnd(t, done); code != exitOK {
 					t.Errorf("exit code %d", code)
 				}
 				if !e.released() {
@@ -175,14 +177,179 @@ func TestWaitStopFirst(t *testing.T) {
 		sg := &signals{stop: make(chan os.Signal, 1), reload: make(chan os.Signal, 1)}
 		sg.reload <- syscall.SIGHUP
 		sg.stop <- syscall.SIGTERM
+		// A metrics endpoint that stopped at the same moment comes after the request too
+		// (task 047).
+		serveErr := make(chan error, 1)
+		serveErr <- errors.New("the endpoint stopped")
 		s := &server{sys: e.sys, logger: logger, sigs: sg}
-		sig, code := s.wait(nil)
+		sig, code := s.wait(serveErr)
 		if sig != syscall.SIGTERM || code != exitOK {
 			t.Fatalf("wait returned %v, %d", sig, code)
 		}
 	}
 	if reloads != 0 {
 		t.Errorf("%d reloads before the shutdown request", reloads)
+	}
+}
+
+// TestWaitStopOvertakesReload reproduces the review of task 043: a SIGHUP sent just
+// after SIGTERM or SIGINT was mostly handed over first, by the order of the signal
+// numbers, and the server read the configuration, applied the new log level and logged
+// it, and only then stopped. The shutdown request is looked for again once the SIGHUP
+// is taken, and once the configuration is read: a request found then stops the server,
+// without a reading in the first case, and with the reading dropped, unapplied and
+// unreported, in the second (task 047).
+func TestWaitStopOvertakesReload(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		at       string // when the request arrives: "taken" or "read"
+		invalid  bool   // the new reading is invalid
+		readings int
+	}{
+		{"before the reading", "taken", false, 0},
+		{"during the reading", "read", false, 1},
+		{"during an invalid reading", "read", true, 1},
+	} {
+		for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+			t.Run(tt.name+" "+signalName(sig), func(t *testing.T) {
+				e := newTestEnv(t, map[string]string{"UDNS_LOG_SERVICE": "stdout"})
+				cfg, err := e.sys.load(e.sys.configOptions(""))
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := &syncBuffer{}
+				logger, err := ulog.New(ulog.Options{Server: "ns1.test", Level: ulog.LevelInfo,
+					Service: []ulog.Destination{ulog.DestStdout}, Stdout: out})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sg := &signals{stop: make(chan os.Signal, 1), reload: make(chan os.Signal, 1)}
+				readings := 0
+				e.vars["UDNS_LOG_LEVEL"] = "debug"
+				e.vars["UDNS_DNS_LISTEN"] = ":5353" // a change that needs a restart
+				e.sys.load = func(o config.Options) (*config.Config, error) {
+					readings++
+					if tt.at == "read" {
+						sg.stop <- sig
+					}
+					if tt.invalid {
+						return nil, &config.Error{}
+					}
+					return config.Load(o)
+				}
+				if tt.at == "taken" {
+					e.sys.hupTaken = func() { sg.stop <- sig }
+				}
+				sg.reload <- syscall.SIGHUP
+				s := &server{sys: e.sys, opts: e.sys.configOptions(""), cfg: cfg, logger: logger, sigs: sg}
+				got, code := s.wait(nil)
+				if err := logger.Shutdown(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if got != sig || code != exitOK || readings != tt.readings {
+					t.Errorf("wait returned %v, %d after %d readings; want %v, 0 after %d", got, code, readings, sig,
+						tt.readings)
+				}
+				if logger.Level() != ulog.LevelInfo || out.String() != "" {
+					t.Errorf("the reading was applied: level %v, records:\n%s", logger.Level(), out.String())
+				}
+			})
+		}
+	}
+
+	// Without a request, the same reading is applied.
+	e := newTestEnv(t, map[string]string{"UDNS_LOG_SERVICE": "stdout"})
+	cfg, err := e.sys.load(e.sys.configOptions(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &syncBuffer{}
+	logger, err := ulog.New(ulog.Options{Server: "ns1.test", Level: ulog.LevelInfo,
+		Service: []ulog.Destination{ulog.DestStdout}, Stdout: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = logger.Shutdown(context.Background()) }()
+	e.vars["UDNS_LOG_LEVEL"] = "debug"
+	sg := &signals{stop: make(chan os.Signal, 1), reload: make(chan os.Signal, 1)}
+	e.sys.hupTaken = func() {}
+	sg.reload <- syscall.SIGHUP
+	s := &server{sys: e.sys, opts: e.sys.configOptions(""), cfg: cfg, logger: logger, sigs: sg}
+	done := make(chan os.Signal, 1)
+	go func() {
+		sig, _ := s.wait(nil)
+		done <- sig
+	}()
+	waitRecord(t, out.String, "configuration reloaded")
+	sg.stop <- syscall.SIGTERM
+	select {
+	case sig := <-done:
+		if sig != syscall.SIGTERM || logger.Level() != ulog.LevelDebug {
+			t.Errorf("wait returned %v, level %v", sig, logger.Level())
+		}
+	case <-time.After(endLimit):
+		t.Fatalf("wait did not end within %v", endLimit)
+	}
+}
+
+// TestServeNoReloadAfterStopping checks that a SIGHUP that arrives once the server
+// logs stopping, during the shutdown, never reads the configuration again: the
+// subscription goes on until the process ends, and nobody takes the SIGHUP.
+func TestServeNoReloadAfterStopping(t *testing.T) {
+	e := newTestEnv(t, map[string]string{"UDNS_LOG_SERVICE": "stdout"})
+	readings := 0
+	load := e.sys.load
+	var mu sync.Mutex
+	e.sys.load = func(o config.Options) (*config.Config, error) {
+		mu.Lock()
+		readings++
+		mu.Unlock()
+		return load(o)
+	}
+	sent := make(chan bool, 1)
+	e.sys.stdout = &hupOnRecord{e: e, at: `"msg":"stopping"`, sent: sent}
+	_, done := startServe(t, e)
+	e.signal(syscall.SIGTERM)
+	if code := waitExit(t, done); code != exitOK {
+		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
+	}
+	select {
+	case delivered := <-sent:
+		if !delivered {
+			t.Error("the SIGHUP after stopping found no room")
+		}
+	default:
+		t.Fatal("no stopping record")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if readings != 1 {
+		t.Errorf("%d readings of the configuration, want 1: the start", readings)
+	}
+}
+
+// hupOnRecord is a standard output that delivers SIGHUP when the record at is
+// written, and then keeps nothing.
+type hupOnRecord struct {
+	e    *testEnv
+	at   string
+	once sync.Once
+	sent chan<- bool
+}
+
+func (w *hupOnRecord) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.at) {
+		w.once.Do(func() { w.sent <- w.e.trySignal(syscall.SIGHUP) })
+	}
+	return len(p), nil
+}
+
+// TestParkedHasRoom checks that the channel that keeps the signals subscribed after
+// the release has room for a signal, as signal.Notify asks of every channel.
+func TestParkedHasRoom(t *testing.T) {
+	e := newTestEnv(t, nil)
+	if c := e.sys.parked(); cap(c) == 0 || c != e.sys.parked() {
+		t.Errorf("parked channel of capacity %d, the same each time: %v", cap(c), c == e.sys.parked())
 	}
 }
 

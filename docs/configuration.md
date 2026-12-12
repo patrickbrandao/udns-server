@@ -121,10 +121,12 @@ Refused:
   whole document, as in `--- !`; `!!str` and `!!null` are accepted on values, `!!int` on numbers, `!!bool` on
   booleans, `!!map` on sections and the document, and `!!seq` on lists; `!!null` with a value, as in
   `!!null text`, is refused, because YAML would discard the value; a key takes no tag but `!!str`;
-- a `%YAML` directive other than a single `%YAML 1.1` at the start of the file, before any key and before `---`,
-  the only version and the only place that the YAML reader accepts; `%TAG` directives are accepted. The message
-  says which: a version not accepted, a directive repeated, or a directive after the start of the document; it gives
-  the line of the directive;
+- a `%YAML` directive other than a single `%YAML 1.1` on the first lines of the file, followed by a line `---`, the
+  start of the document, before the first key: the only version and the only form that the YAML reader accepts, as
+  in `%YAML 1.1`, then `---`, then the keys. `%TAG` directives are accepted, and comments, blank lines and `%TAG`
+  directives may come between `%YAML 1.1` and `---`. The message says which: a version not accepted, a directive
+  repeated, a directive without the `---` after it, or a directive after the start of the document, such as after a
+  key or after `---`; it gives the line of the directive;
 - a configuration file that is not a regular file, or that is UTF-16 or UTF-32 text instead of UTF-8;
 - a byte order mark (U+FEFF, an invisible character) anywhere but at the very start of the file: a file saved as
   UTF-8 may start with one mark, which is ignored, but a second one, or one in the middle of a line, in a comment or

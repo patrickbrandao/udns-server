@@ -822,12 +822,16 @@ func syntaxProblem(path string, src *fileText, err error) (where, msg string) {
 			// The reader stops at the end of the file; the quote opened before.
 			line, col = ctx.Line, ctx.Column
 			msg = "invalid YAML syntax: the quote that opens here is never closed; close it on the same line"
+		default:
+			if _, ok := src.yamlDirective(line); !ok {
+				line, col, msg = directiveCause(src, line, col, msg)
+			}
 		}
 	case yaml.ParserStage:
 		msg = "invalid YAML structure; check indentation, brackets and braces, and quote a value that " +
 			"starts with a special character, such as *, &, !, [ or {"
-		// The reader accepts only "%YAML 1.1", once, before the document (tasks 035 and
-		// 043).
+		// The reader accepts only "%YAML 1.1", once, before the document (tasks 035, 043
+		// and 047).
 		if version, ok := src.yamlDirective(line); ok {
 			switch {
 			case version != "1.1":
@@ -837,6 +841,8 @@ func syntaxProblem(path string, src *fileText, err error) (where, msg string) {
 			default:
 				msg = errYAMLDirectivePlace
 			}
+		} else {
+			line, col, msg = directiveCause(src, line, col, msg)
 		}
 	case yaml.ComposerStage:
 		msg = "invalid YAML: anchors and aliases are not supported; quote a value that starts with * or &"
@@ -852,15 +858,48 @@ func syntaxProblem(path string, src *fileText, err error) (where, msg string) {
 	return where, msg
 }
 
-// errYAMLVersion, errYAMLDirectiveRepeated and errYAMLDirectivePlace refuse a %YAML
-// directive that the YAML reader does not accept. They never repeat the text of the
-// directive.
+// directiveCause tells an error of the YAML reader at line and col, on a line that is
+// not a directive, that a %YAML directive before it causes, and returns where the
+// directive is and why the reader refuses it. The reader accepts only "%YAML 1.1", once,
+// on the first lines of the file, followed by "---" before any key (tasks 035, 043 and
+// 047). It reports a directive without "---" after it, or one after the start of the
+// document, on the line that follows it, such as the first key, and not on the line of
+// the directive. Any other error keeps line, col and msg.
+func directiveCause(src *fileText, line, col int, msg string) (int, int, string) {
+	behind, ok := 0, false
+	if line > 0 {
+		behind, ok = src.directiveBehind(line)
+	}
+	if !ok {
+		return line, col, msg
+	}
+	line, col = behind, 1
+	version, _ := src.yamlDirective(line)
+	seen, inDocument := src.directivesBefore(line)
+	switch {
+	case version != "1.1":
+		msg = errYAMLVersion
+	case seen && !inDocument:
+		msg = errYAMLDirectiveRepeated
+	case inDocument:
+		msg = errYAMLDirectivePlace
+	default:
+		msg = errYAMLDirectiveNoStart
+	}
+	return line, col, msg
+}
+
+// errYAMLVersion, errYAMLDirectiveRepeated, errYAMLDirectivePlace and
+// errYAMLDirectiveNoStart refuse a %YAML directive that the YAML reader does not
+// accept. They never repeat the text of the directive.
 const (
 	errYAMLVersion = "invalid YAML: the %YAML directive names a version that is not accepted; remove the " +
 		"directive, or write %YAML 1.1"
 	errYAMLDirectiveRepeated = "invalid YAML: the %YAML directive is repeated; keep a single one"
 	errYAMLDirectivePlace    = "invalid YAML: the %YAML directive comes after the start of the document; " +
-		"write it on the first lines of the file, before any key and before ---, or remove it"
+		"write it on the first lines of the file, followed by a line with --- before any key, or remove it"
+	errYAMLDirectiveNoStart = "invalid YAML: the %YAML directive must be followed by a line with ---, the " +
+		"start of the document, before any key; add that line, or remove the directive"
 )
 
 // badCharacter returns the line and column of the first character of src that YAML

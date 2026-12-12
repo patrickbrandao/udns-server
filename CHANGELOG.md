@@ -173,3 +173,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   names shown although they have a secret word are whole names only (`key_path` and `public_key`, but not
   `master_key_path`, `api_key_hash`, `token_start`, `password_error` or `UDNS_KEY_PATH`), and `proofs` and glued
   names with two readings, such as `tokensid`, are redacted.
+- `serve`: a `SIGHUP` sent right after `SIGTERM` or `SIGINT` no longer reloads the configuration before the
+  shutdown, and a reading that the shutdown request overtakes is dropped; `config check`: a `%YAML` directive without
+  the `---` line after it, or just after `---`, gets a message of its own.

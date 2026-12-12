@@ -234,20 +234,32 @@ func interrupted(ctx context.Context, err error) bool {
 
 // wait serves until SIGTERM or SIGINT, which it returns with exitOK, or until the
 // metrics endpoint stops, with exitFailure. It applies SIGHUP meanwhile. A shutdown
-// request comes first: one that arrives during a reload is handled as soon as the
-// reload ends, before any SIGHUP still waiting.
+// request comes first: one that is waiting when a SIGHUP is taken stops the server
+// without a reload, and one that arrives during the reading of the configuration
+// drops that reading, unapplied and unreported, and stops the server (task 047).
 func (s *server) wait(serveErr <-chan error) (os.Signal, int) {
 	for {
-		select {
-		case sig := <-s.sigs.stop:
+		if sig, ok := s.stopRequested(); ok {
 			return sig, exitOK
-		default:
 		}
 		select {
 		case sig := <-s.sigs.stop:
 			return sig, exitOK
 		case <-s.sigs.reload:
-			s.reload()
+			// The system may hand SIGHUP over before a SIGTERM or SIGINT sent just before
+			// it, such as by the order of their numbers: the request is looked for again
+			// before the reading and before its result is applied.
+			if s.sys.hupTaken != nil {
+				s.sys.hupTaken()
+			}
+			if sig, ok := s.stopRequested(); ok {
+				return sig, exitOK
+			}
+			cfg, err := s.sys.load(s.opts)
+			if sig, ok := s.stopRequested(); ok {
+				return sig, exitOK
+			}
+			s.reload(cfg, err)
 		case err := <-serveErr:
 			s.logger.Error("the metrics endpoint stopped", ulog.String("error", err.Error()))
 			s.sys.warnf(s.sys.stderrWait, "%s serve: the metrics endpoint stopped: %v\n", programName, err)
@@ -339,11 +351,21 @@ func lostRecords(st ulog.Stats) []string {
 	return lines
 }
 
-// reload applies a new reading of the configuration on SIGHUP. Only the log level is
-// applied; a change to any other key is reported as needing a restart. An invalid
-// configuration is reported and the current one is kept.
-func (s *server) reload() {
-	cfg, err := s.sys.load(s.opts)
+// stopRequested takes the shutdown request that waits, if any, without waiting.
+func (s *server) stopRequested() (os.Signal, bool) {
+	select {
+	case sig := <-s.sigs.stop:
+		return sig, true
+	default:
+		return nil, false
+	}
+}
+
+// reload applies cfg, a new reading of the configuration on SIGHUP, or reports err,
+// the reason it could not be read. Only the log level is applied; a change to any
+// other key is reported as needing a restart. An invalid configuration is reported and
+// the current one is kept.
+func (s *server) reload(cfg *config.Config, err error) {
 	if err != nil {
 		s.logger.Error("configuration not reloaded; keeping the current one", ulog.String("error", err.Error()))
 		return
