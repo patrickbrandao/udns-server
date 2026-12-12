@@ -63,6 +63,19 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
 - **Escutas desligadas (2026-12-11, revisão da tarefa 013):** é erro de configuração desligar ao mesmo tempo as
   escutas de DNS, HTTP, HTTPS e sincronização. Desligar só a de DNS, ou a de sincronização havendo `sync.peers`,
   gera aviso.
+- **CLI inicial (2026-12-11, tarefa 005):** os detalhes estão em `docs/cli.md` e `docs/metrics.md`. O que vale como
+  contrato:
+  - códigos de saída: 0 em sucesso (inclusive configuração válida com avisos e encerramento por sinal), 1 em falha,
+    2 em uso incorreto;
+  - opções: `--config` em `serve`, `config check` e `healthcheck`; `--json` em `config check`, `group secret`,
+    `healthcheck` e `version`; `--timeout` em `healthcheck`, com padrão de 3 s;
+  - `group secret` imprime 64 dígitos hexadecimais;
+  - `healthcheck` consulta `/readyz` na porta de métricas, enquanto não existir o soquete local de specs/016; com
+    `metrics.listen` vazio, falha;
+  - o perfil da imagem é escolhido na compilação, com `-X main.profile=container`;
+  - as métricas são escritas no formato de texto do Prometheus sem biblioteca externa, com nomes iniciados por
+    `udns_`;
+  - `SIGHUP` relê a configuração, aplica o que specs/016 permite e avisa quais chaves alteradas exigem reinício.
 
 ## Motivo
 
