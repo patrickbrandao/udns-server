@@ -100,30 +100,30 @@ func TestURLWithCredentialsIsRefused(t *testing.T) {
 
 // A URL in a message keeps at most its scheme and its host (task 016, D-0053).
 func TestSchemeAndHost(t *testing.T) {
-	for in, want := range map[string]string{
-		"https://s3.example.net:9000/path":            "https://s3.example.net:9000/[redacted]",
-		"https://s3.example.net:9000":                 "https://s3.example.net:9000",
-		"https://u:p@s3.example.net:xx":               "https://[redacted]@s3.example.net:xx",
-		"https://u:p/q?r#s@host/x?y":                  "https://[redacted]",
-		"http://host/#frag":                           "http://host/[redacted]",
-		"http://host#frag":                            "http://host#[redacted]",
-		"http://host?q=1":                             "http://host?[redacted]",
-		"https://s3.example.net:xx/?token=abc@TOKSEC": "https://[redacted]",
-		"https://s3.example.net:xx/p@TOKSEC":          "https://[redacted]",
-		"https://u@s3.example.net/?q=TOKSEC":          "https://[redacted]@s3.example.net/[redacted]",
-		"u:p@host:53":                                 "[redacted]@host:53",
-		"u:p://x@host:53":                             "[redacted]",
-		"1http://u@host":                              "[redacted]",
-		"tls://logs.example.net:6514":                 "tls://logs.example.net:6514",
-		"svn+ssh.x-y://user@host":                     "svn+ssh.x-y://[redacted]@host",
-		"://u@host":                                   "[redacted]",
-		"":                                            "",
-		":53":                                         ":53",
-		"udp://u:p@:514":                              "udp://[redacted]@:514",
-		"https://user:one@two@host:xx":                "https://[redacted]@host:xx",
+	for _, tt := range []struct{ in, want string }{
+		{"https://s3.example.net:9000/path", "https://s3.example.net:9000/[redacted]"},
+		{"https://s3.example.net:9000", "https://s3.example.net:9000"},
+		{"https://u:p@s3.example.net:xx", "https://[redacted]@s3.example.net:xx"},
+		{"https://u:p/q?r#s@host/x?y", "https://[redacted]"},
+		{"http://host/#frag", "http://host/[redacted]"},
+		{"http://host#frag", "http://host#[redacted]"},
+		{"http://host?q=1", "http://host?[redacted]"},
+		{"https://s3.example.net:xx/?token=abc@TOKSEC", "https://[redacted]"},
+		{"https://s3.example.net:xx/p@TOKSEC", "https://[redacted]"},
+		{"https://u@s3.example.net/?q=TOKSEC", "https://[redacted]@s3.example.net/[redacted]"},
+		{"u:p@host:53", "[redacted]@host:53"},
+		{"u:p://x@host:53", "[redacted]"},
+		{"1http://u@host", "[redacted]"},
+		{"tls://logs.example.net:6514", "tls://logs.example.net:6514"},
+		{"svn+ssh.x-y://user@host", "svn+ssh.x-y://[redacted]@host"},
+		{"://u@host", "[redacted]"},
+		{"", ""},
+		{":53", ":53"},
+		{"udp://u:p@:514", "udp://[redacted]@:514"},
+		{"https://user:one@two@host:xx", "https://[redacted]@host:xx"},
 	} {
-		if got := schemeAndHost(in); got != want {
-			t.Errorf("schemeAndHost(%q) = %q, want %q", in, got, want)
+		if got := schemeAndHost(tt.in); got != tt.want {
+			t.Errorf("schemeAndHost(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
