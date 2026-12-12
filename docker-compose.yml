@@ -1,0 +1,6 @@
+# Development group of three servers (specs/003). The services are defined in
+# deploy/dev/docker-compose.yml; see deploy/dev/README.md.
+#
+#   COMPOSE_ENV_FILES=.env,.env.local docker compose up --build -d
+include:
+  - deploy/dev/docker-compose.yml

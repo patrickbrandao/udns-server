@@ -19,6 +19,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - `udns-server serve`, which starts the server in the foreground, stops within 10 seconds on `SIGTERM` or `SIGINT`
   and reloads the log level on `SIGHUP`; `config check`, `group secret` and `healthcheck` commands; `/healthz`,
   `/readyz` and Prometheus `/metrics` with process and log queue metrics.
+- Docker image for Linux amd64 and arm64 (`scratch` base, user 10001, health check by `udns-server healthcheck`),
+  built after `go vet` and the Go tests pass, and a development group of three servers with `docker compose up`.
 
 ### Fixed
 

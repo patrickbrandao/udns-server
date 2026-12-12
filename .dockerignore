@@ -1,0 +1,17 @@
+# Build context of the Dockerfile: an allowlist. Everything is left out except the files
+# the image is built from, so that secrets (.env.local), local data, logs, build output and
+# the Git history never reach the build.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+!web
+!deploy/examples/config.yaml
+
+# Output and dependencies of the web interface: the image builds them itself.
+web/node_modules
+web/dist
+web/coverage
+**/*.tsbuildinfo
+**/.DS_Store

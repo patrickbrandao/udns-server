@@ -1,0 +1,90 @@
+# Development group
+
+Three udns-server instances in Docker, in one group, for development and failure tests. `udns1` starts the group
+(`sync.new_group`) and creates the first administrator; `udns2` and `udns3` join it through the servers before them.
+See [Docker](../../docs/docker.md) for the image.
+
+## Secrets
+
+The group needs three secrets, which have no default value and never go in a versioned file. Create `.env.local` at
+the repository root, readable only by you; Git ignores it:
+
+```sh
+docker build -t udns-server:local .
+(umask 077 && {
+  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm udns-server:local group secret)"
+  echo "UDNS_ADMIN_PASSWORD=$(openssl rand -base64 18)"
+  echo "UDNS_BACKUP_KEY=$(docker run --rm udns-server:local group secret)"
+} > .env.local)
+```
+
+With a local build of the binary, `udns-server group secret` does the same as the `docker run` lines.
+
+| Variable | Content | Used by |
+|---|---|---|
+| `UDNS_SYNC_GROUP_SECRET` | group secret, 64 hexadecimal digits | the three servers |
+| `UDNS_ADMIN_PASSWORD` | password of the first administrator, `admin`; 12 to 128 characters | `udns1` |
+| `UDNS_BACKUP_KEY` | backup key, 64 hexadecimal digits | the three servers |
+
+Docker Compose reads `.env.local` only when told to, so set `COMPOSE_ENV_FILES` in the shell where you run it:
+
+```sh
+export COMPOSE_ENV_FILES=.env,.env.local
+```
+
+Without a secret, Compose stops before creating anything and names the missing variable:
+
+```text
+error while interpolating services.udns1.environment.UDNS_SYNC_GROUP_SECRET: required variable
+UDNS_SYNC_GROUP_SECRET is missing a value: generate it with 'udns-server group secret', put it in .env.local
+and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)
+```
+
+## Running
+
+From the repository root:
+
+```sh
+docker compose up --build -d   # builds the image, running the tests, and starts udns1, udns2 and udns3
+docker compose ps              # each server becomes "healthy" once it is ready
+docker compose logs -f udns1   # service logs on the standard output
+docker compose stop            # each server stops within 10 seconds
+docker compose down -v         # removes the containers, the network and the data volumes
+```
+
+The non-secret values (image name, limits and ports) come from `.env` at the root. Ports are published only on
+`127.0.0.1`:
+
+| Server | DNS (UDP and TCP) | HTTP |
+|---|---|---|
+| `udns1` | 12053 | 12080 |
+| `udns2` | 22053 | 22080 |
+| `udns3` | 32053 | 32080 |
+
+HTTPS (2443) is not published: it starts only with a certificate. Synchronization (2054) stays on the internal
+network of the group. Metrics and health (2055) listen on `127.0.0.1` inside each container, where the health check
+reads them.
+
+## Configuration
+
+[config.yaml](config.yaml) holds what the three servers share and is mounted read-only at `/data/config.yaml`, the
+default file of the image. What differs between them comes from `UDNS_*` variables in
+[docker-compose.yml](docker-compose.yml), which take precedence over the file. Service logs go to the standard output
+and to `/data/logs/service.log` in the volume of each server:
+
+```sh
+docker compose cp udns1:/data/logs/service.log - 2>/dev/null | tar -xOf -
+```
+
+The image has no shell: `docker compose exec` runs only `udns-server` commands, such as
+`docker compose exec udns1 udns-server healthcheck`.
+
+## Containers
+
+Every container runs as user 10001 with a read-only root, no capabilities and `no-new-privileges`, tmpfs on `/run`
+and `/tmp` (`noexec,nosuid,nodev`), 1 CPU, 256 MB of memory without swap, 256 processes, 4096 (soft) and 8192 (hard)
+open files, and the `local` log driver with 3 files of 10 MB. Only `/data`, a named volume per server, is writable.
+`docker compose config` shows the limits of every service.
+
+The Go runtime raises the soft limit of open files of its own process at start, up to the hard limit, so
+`udns_process_max_fds` reports about 8192 even though the container starts the process with 4096.

@@ -1,0 +1,31 @@
+# Configuration shared by the three servers of the development group.
+#
+# Mounted read-only at /data/config.yaml, the default file of the Docker image. What
+# differs between the servers (name, group role, peers) and the secrets come from
+# UDNS_* variables in docker-compose.yml, which take precedence over this file. No
+# secret goes here.
+
+dns:
+  listen: ":2053"
+
+http:
+  listen: ":2080"
+
+sync:
+  listen: ":2054"
+
+log:
+  level: debug
+  # Two destinations: the standard output, read by `docker compose logs`, and
+  # /data/logs/service.log in the volume of each server.
+  service: [stdout, file]
+  query: [file]
+  debug: [file]
+  file:
+    dir: logs
+    max_size: 100MB
+    max_age: 7d
+
+metrics:
+  # Inside the container only: the health check of the image reads /readyz here.
+  listen: 127.0.0.1:2055

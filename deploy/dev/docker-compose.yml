@@ -1,0 +1,116 @@
+# Development group: three udns-server instances in one group (specs/003).
+#
+# Run from the repository root, which includes this file:
+#
+#   COMPOSE_ENV_FILES=.env,.env.local docker compose up --build -d
+#
+# Non-secret values come from the .env file at the root. Secrets have no default and come
+# from .env.local, which Git ignores; see deploy/dev/README.md. Ports are published only
+# on 127.0.0.1 (DEV_BIND), above 1024.
+
+x-server: &server
+  image: ${UDNS_IMAGE:?set UDNS_IMAGE in .env}:${UDNS_IMAGE_TAG:?set UDNS_IMAGE_TAG in .env}
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  # Limits of every container (specs/003): CPU, memory without swap, processes and
+  # open files.
+  cpus: ${UDNS_CPUS:?set UDNS_CPUS in .env}
+  mem_limit: ${UDNS_MEM_LIMIT:?set UDNS_MEM_LIMIT in .env}
+  memswap_limit: ${UDNS_MEM_LIMIT:?set UDNS_MEM_LIMIT in .env}
+  pids_limit: ${UDNS_PIDS_LIMIT:?set UDNS_PIDS_LIMIT in .env}
+  ulimits:
+    nofile:
+      soft: ${UDNS_NOFILE_SOFT:?set UDNS_NOFILE_SOFT in .env}
+      hard: ${UDNS_NOFILE_HARD:?set UDNS_NOFILE_HARD in .env}
+  # Read-only root, unprivileged user, no capabilities. Writes go only to /data.
+  read_only: true
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /run:rw,noexec,nosuid,nodev,size=16m
+    - /tmp:rw,noexec,nosuid,nodev,size=16m
+  logging:
+    driver: local
+    options:
+      max-size: 10m
+      max-file: "3"
+  # The server stops within 10 seconds of SIGTERM (specs/016).
+  stop_signal: SIGTERM
+  stop_grace_period: 10s
+  networks: [group]
+
+services:
+  udns1:
+    <<: *server
+    hostname: udns1
+    # The first server starts the group and creates the first administrator.
+    environment:
+      UDNS_SERVER_NAME: udns1.example.net
+      UDNS_SYNC_NEW_GROUP: "true"
+      UDNS_SYNC_ADVERTISE: udns1:2054
+      UDNS_SYNC_GROUP_SECRET: ${UDNS_SYNC_GROUP_SECRET:?generate it with 'udns-server group secret', put it in .env.local and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)}
+      UDNS_ADMIN_USERNAME: admin
+      UDNS_ADMIN_PASSWORD: ${UDNS_ADMIN_PASSWORD:?put 12 to 128 characters in .env.local and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)}
+      UDNS_BACKUP_KEY: ${UDNS_BACKUP_KEY:?generate it with 'udns-server group secret', put it in .env.local and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)}
+    volumes:
+      - udns1-data:/data
+      - ./config.yaml:/data/config.yaml:ro
+    ports:
+      - ${DEV_BIND:?set DEV_BIND in .env}:${DEV1_DNS_PORT:?set DEV1_DNS_PORT in .env}:2053/udp
+      - ${DEV_BIND:?set DEV_BIND in .env}:${DEV1_DNS_PORT:?set DEV1_DNS_PORT in .env}:2053/tcp
+      - ${DEV_BIND:?set DEV_BIND in .env}:${DEV1_HTTP_PORT:?set DEV1_HTTP_PORT in .env}:2080/tcp
+
+  udns2:
+    <<: *server
+    hostname: udns2
+    # Joins the group through the first server.
+    environment:
+      UDNS_SERVER_NAME: udns2.example.net
+      UDNS_SYNC_ADVERTISE: udns2:2054
+      UDNS_SYNC_PEERS: udns1:2054
+      UDNS_SYNC_GROUP_SECRET: ${UDNS_SYNC_GROUP_SECRET:?generate it with 'udns-server group secret', put it in .env.local and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)}
+      UDNS_BACKUP_KEY: ${UDNS_BACKUP_KEY:?generate it with 'udns-server group secret', put it in .env.local and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)}
+    volumes:
+      - udns2-data:/data
+      - ./config.yaml:/data/config.yaml:ro
+    ports:
+      - ${DEV_BIND:?set DEV_BIND in .env}:${DEV2_DNS_PORT:?set DEV2_DNS_PORT in .env}:2053/udp
+      - ${DEV_BIND:?set DEV_BIND in .env}:${DEV2_DNS_PORT:?set DEV2_DNS_PORT in .env}:2053/tcp
+      - ${DEV_BIND:?set DEV_BIND in .env}:${DEV2_HTTP_PORT:?set DEV2_HTTP_PORT in .env}:2080/tcp
+    depends_on:
+      udns1:
+        condition: service_healthy
+
+  udns3:
+    <<: *server
+    hostname: udns3
+    environment:
+      UDNS_SERVER_NAME: udns3.example.net
+      UDNS_SYNC_ADVERTISE: udns3:2054
+      UDNS_SYNC_PEERS: udns1:2054,udns2:2054
+      UDNS_SYNC_GROUP_SECRET: ${UDNS_SYNC_GROUP_SECRET:?generate it with 'udns-server group secret', put it in .env.local and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)}
+      UDNS_BACKUP_KEY: ${UDNS_BACKUP_KEY:?generate it with 'udns-server group secret', put it in .env.local and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)}
+    volumes:
+      - udns3-data:/data
+      - ./config.yaml:/data/config.yaml:ro
+    ports:
+      - ${DEV_BIND:?set DEV_BIND in .env}:${DEV3_DNS_PORT:?set DEV3_DNS_PORT in .env}:2053/udp
+      - ${DEV_BIND:?set DEV_BIND in .env}:${DEV3_DNS_PORT:?set DEV3_DNS_PORT in .env}:2053/tcp
+      - ${DEV_BIND:?set DEV_BIND in .env}:${DEV3_HTTP_PORT:?set DEV3_HTTP_PORT in .env}:2080/tcp
+    depends_on:
+      udns1:
+        condition: service_healthy
+      udns2:
+        condition: service_healthy
+
+networks:
+  group: {}
+
+volumes:
+  udns1-data: {}
+  udns2-data: {}
+  udns3-data: {}

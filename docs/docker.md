@@ -1,0 +1,64 @@
+# Docker
+
+The Docker image holds the same static binary as a host installation, for Linux amd64 and arm64. It is built from
+the `Dockerfile` at the repository root. For a group of three servers on one machine, see
+[Development group](../deploy/dev/README.md).
+
+## The image
+
+| Item | Value |
+|---|---|
+| Base | `scratch`: the binary, the CA certificates and `/data`; no shell, no package manager |
+| User | 10001, not root |
+| Writable folder | `/data`, a volume with the configuration and the data |
+| Configuration file | `/data/config.yaml` (optional, see [Configuration](configuration.md)) |
+| Ports | DNS 2053 (UDP and TCP), HTTP 2080, HTTPS 2443, synchronization 2054 |
+| Metrics and health | 2055, on `127.0.0.1` inside the container |
+| Entry point | `udns-server`, with `serve` as the default command |
+| Health check | `udns-server healthcheck`, every 10 seconds |
+| Stop | `SIGTERM`; the server stops within 10 seconds |
+
+The defaults of the image (configuration file, data folder and ports) are part of the binary, chosen when it is
+built, not environment variables: a `config.yaml` in `/data` is never overridden by the image. Any `udns-server`
+command runs in place of `serve`:
+
+```sh
+docker run --rm ghcr.io/patrickbrandao/udns-server version
+docker run --rm ghcr.io/patrickbrandao/udns-server group secret
+```
+
+Run the container with a read-only root and no capabilities. The server needs to write only to `/data`, which must
+be writable by user 10001; a named volume gets the right owner from the image.
+
+```sh
+docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --tmpfs /run:rw,noexec,nosuid,nodev --tmpfs /tmp:rw,noexec,nosuid,nodev \
+  --cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
+  --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
+  -v udns-data:/data -p 53:2053/udp -p 53:2053/tcp \
+  -e UDNS_SYNC_NEW_GROUP=true \
+  ghcr.io/patrickbrandao/udns-server
+```
+
+## Building
+
+```sh
+docker build -t udns-server:local .
+```
+
+The build runs `go vet` and every Go test on Linux, as user 10001 and without network access to module proxies,
+before it compiles the binary: a failing test stops the build. The web interface is built with `npm ci` and
+`npm run build` and embedded in the binary.
+
+A release build passes the version, the commit and the commit date in UTC, shown by `udns-server version` and in
+the image labels. Without them, the version is `dev` and the commit and date are `unknown`:
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --build-arg VERSION=0.0.1 \
+  --build-arg COMMIT="$(git rev-parse HEAD)" \
+  --build-arg DATE="$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
+  -t ghcr.io/patrickbrandao/udns-server:0.0.1 .
+```
+
+The base images of the build stages are pinned by digest at the top of the `Dockerfile`.
