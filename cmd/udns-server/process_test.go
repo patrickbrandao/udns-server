@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,11 +26,28 @@ import (
 // start with UDNS_, which the configuration would refuse as unknown.
 const childEnv = "GO_TEST_UDNS_SERVER_MAIN"
 
+// childProfileEnv sets, in a child, the build profile, as -ldflags "-X main.profile=..."
+// does: the variable is set before main runs, and the environment is not read again.
+const childProfileEnv = "GO_TEST_UDNS_SERVER_PROFILE"
+
+// childMarkerEnv names a file that a child creates just before it calls main, so that
+// a test knows that the process is about to run serve.
+const childMarkerEnv = "GO_TEST_UDNS_SERVER_MARKER"
+
 // shutdownDeadline is the limit of specs/016 for the shutdown.
 const shutdownDeadline = 10 * time.Second
 
 func TestMain(m *testing.M) {
 	if os.Getenv(childEnv) == "1" {
+		if p, ok := os.LookupEnv(childProfileEnv); ok {
+			profile = p
+		}
+		if marker := os.Getenv(childMarkerEnv); marker != "" {
+			//nolint:gosec // G703: a file in a temporary folder, named by the test that started this child
+			if err := os.WriteFile(marker, nil, 0o600); err != nil {
+				os.Exit(99)
+			}
+		}
 		main()
 		return
 	}
@@ -55,7 +73,8 @@ type child struct {
 // childEnviron returns the environment of a child: the one of the test without UDNS_*
 // variables, then the variables of the child and vars. The last value of a repeated
 // variable wins.
-func childEnviron(dataDir, port string, vars map[string]string) []string {
+func childEnviron(t *testing.T, dataDir, port string, vars map[string]string) []string {
+	t.Helper()
 	// The race detector sleeps for a second at exit by default; the shutdown measured
 	// here is the server's own.
 	gorace := "atexit_sleep_ms=0"
@@ -64,9 +83,14 @@ func childEnviron(dataDir, port string, vars map[string]string) []string {
 		switch {
 		case strings.HasPrefix(kv, "GORACE="):
 			gorace = strings.TrimPrefix(kv, "GORACE=") + " " + gorace
+		case strings.HasPrefix(kv, "GOCOVERDIR="):
+			// Replaced by childCoverDir.
 		case !strings.HasPrefix(kv, "UDNS_") && !strings.HasPrefix(kv, childEnv+"="):
 			env = append(env, kv)
 		}
+	}
+	if dir := childCoverDir(t); dir != "" {
+		env = append(env, "GOCOVERDIR="+dir)
 	}
 	env = append(env, "GORACE="+gorace)
 	env = append(env, "UDNS_DATA_DIR="+dataDir, "UDNS_METRICS_LISTEN=127.0.0.1:"+port, "UDNS_SERVER_NAME=child.test")
@@ -78,13 +102,44 @@ func childEnviron(dataDir, port string, vars map[string]string) []string {
 
 // startChild starts serve with the given variables, on top of a clean environment
 // without UDNS_* variables, and waits until /readyz answers 200. A nil stdout or stderr
-// is collected in child.stdout or child.stderr.
+// is collected in child.stdout or child.stderr. When the port chosen by freePort was
+// taken in the meantime, it starts another child on another port.
 func startChild(t *testing.T, vars map[string]string, stdout, stderr *os.File) *child {
 	t.Helper()
-	c := &child{dataDir: t.TempDir(), done: make(chan struct{})}
+	for attempt := 1; ; attempt++ {
+		c, ok := tryStartChild(t, vars, stdout, stderr)
+		if ok {
+			return c
+		}
+		if attempt == portAttempts || !c.portTaken(t) {
+			t.Fatalf("the child ended before being ready: %v; stderr %q", c.waitErr, c.stderrText())
+		}
+		t.Logf("port taken, trying another one: %v", c.waitErr)
+	}
+}
+
+// portTaken reports whether an ended child could not listen on its metrics port
+// because it was in use, from its standard error or its service log.
+func (c *child) portTaken(t *testing.T) bool {
+	t.Helper()
+	out := c.stderrText()
+	if c.stdout != nil {
+		out += c.stdout.String()
+	}
+	if data, err := os.ReadFile(filepath.Join(c.dataDir, "logs", "service.log")); err == nil {
+		out += string(data)
+	}
+	return portTaken(out)
+}
+
+// tryStartChild starts one child, as startChild does. ok is false when the child ended
+// before being ready.
+func tryStartChild(t *testing.T, vars map[string]string, stdout, stderr *os.File) (c *child, ok bool) {
+	t.Helper()
+	c = &child{dataDir: t.TempDir(), done: make(chan struct{})}
 	port := strconv.Itoa(freePort(t))
 	c.url = "http://127.0.0.1:" + port
-	env := childEnviron(c.dataDir, port, vars)
+	env := childEnviron(t, c.dataDir, port, vars)
 	if dir, ok := vars["UDNS_DATA_DIR"]; ok {
 		c.dataDir = dir
 	}
@@ -120,12 +175,12 @@ func startChild(t *testing.T, vars map[string]string, stdout, stderr *os.File) *
 
 	waitFor(t, startTimeout, "the child to be ready", func() bool {
 		if c.exited() {
-			t.Fatalf("the child ended before being ready: %v", c.waitErr)
+			return true
 		}
 		code, _, err := httpGet(t, c.url+"/readyz")
 		return err == nil && code == 200
 	})
-	return c
+	return c, !c.exited()
 }
 
 // exited reports whether the process has ended.
@@ -268,9 +323,9 @@ func TestProcessShutdownStuckStdout(t *testing.T) {
 	if elapsed > shutdownDeadline || elapsed < ulog.FlushTimeout {
 		t.Errorf("shutdown took %v; want between %v and %v", elapsed, ulog.FlushTimeout, shutdownDeadline)
 	}
-	if !strings.Contains(c.stderrText(), "the logs were not fully written") {
-		t.Errorf("stderr %q", c.stderrText())
-	}
+	// The report of the records lost waits only stderrWait for the standard error, so
+	// it is not checked here, where a loaded machine could delay it: TestServeStuckStdout
+	// checks it without depending on time.
 	if out := c.serviceLog(t); !hasRecord(t, out, "stopped") {
 		t.Errorf("service.log has no stopped record:\n%s", out)
 	}
@@ -336,12 +391,30 @@ func TestProcessShutdownStuckOutputs(t *testing.T) {
 // destination, from /metrics. ok is false when the metrics cannot be read.
 func (c *child) stdoutCounters(t *testing.T) (written, dropped, failed int, ok bool) {
 	t.Helper()
+	return c.counters(t, "stdout")
+}
+
+// mustStdoutCounters returns the counters of stdoutCounters, and fails the test when
+// the metrics cannot be read.
+func (c *child) mustStdoutCounters(t *testing.T) (written, dropped, failed int) {
+	t.Helper()
+	written, dropped, failed, ok := c.stdoutCounters(t)
+	if !ok {
+		t.Fatal("cannot read /metrics of the running child")
+	}
+	return written, dropped, failed
+}
+
+// counters returns the records written, dropped and failed by a destination, from
+// /metrics. ok is false when the metrics cannot be read.
+func (c *child) counters(t *testing.T, destination string) (written, dropped, failed int, ok bool) {
+	t.Helper()
 	code, body, err := httpGet(t, c.url+"/metrics")
 	if err != nil || code != 200 {
 		return 0, 0, 0, false
 	}
 	value := func(family string) int {
-		prefix := family + `{destination="stdout"} `
+		prefix := family + `{destination="` + destination + `"} `
 		for line := range strings.Lines(body) {
 			if v, found := strings.CutPrefix(strings.TrimSpace(line), prefix); found {
 				n, err := strconv.Atoi(v)
@@ -410,9 +483,9 @@ func TestProcessBrokenPipe(t *testing.T) {
 			// Nothing goes on writing to the broken output by itself. The pause is a window
 			// for a write that must not happen, not a synchronization: a loaded machine can
 			// only make it miss a fault, never fail.
-			w1, d1, f1, _ := c.stdoutCounters(t)
+			w1, d1, f1 := c.mustStdoutCounters(t)
 			time.Sleep(300 * time.Millisecond)
-			w2, d2, f2, _ := c.stdoutCounters(t)
+			w2, d2, f2 := c.mustStdoutCounters(t)
 			t.Logf("stdout destination: written %d, dropped %d, failed %d", w2, d2, f2)
 			if w2+d2+f2 != w1+d1+f1 {
 				t.Errorf("the stdout destination handled %d records without new ones", w2+d2+f2-w1-d1-f1)
@@ -435,12 +508,24 @@ func TestProcessBrokenPipe(t *testing.T) {
 					t.Errorf("service.log has no %s record:\n%s", msg, out)
 				}
 			}
-			if c.stderrText() != "" {
-				t.Errorf("stderr: %q", c.stderrText())
+			// The records lost on the broken standard output are reported at the end, on the
+			// standard error when it still works (task 029).
+			if tt.sharedStderr {
+				return
+			}
+			m := lostStdoutReport.FindStringSubmatch(c.stderrText())
+			if m == nil {
+				t.Fatalf("stderr %q, want only the report of the records lost on the standard output", c.stderrText())
+			}
+			if failed, err := strconv.Atoi(m[2]); err != nil || failed < f2 {
+				t.Errorf("report of %s failed records, after %d counted while running: %q", m[2], f2, c.stderrText())
 			}
 		})
 	}
 }
+
+// lostStdoutReport is the report of the records lost by the standard output alone.
+var lostStdoutReport = regexp.MustCompile(`^udns-server serve: log records lost: destination stdout: (\d+) dropped, (\d+) failed\n$`)
 
 // TestProcessStartErrorSlowStderr reproduces the review of task 019 with the real
 // process: the standard error is a full pipe whose reader comes back one second after
@@ -451,36 +536,192 @@ func TestProcessStartErrorSlowStderr(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			r, w := fullPipe(t)
-			//nolint:gosec // runs the test binary itself, with fixed arguments
-			cmd := exec.CommandContext(t.Context(), os.Args[0], tt.args...)
-			cmd.Env = childEnviron(t.TempDir(), strconv.Itoa(freePort(t)), tt.vars)
-			cmd.Stderr = w
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			_ = w.Close() // the child has its own copy
+			cmd, spawned := startFailingChild(t, tt.args, tt.vars, w, nil)
 
 			time.Sleep(time.Second) // the reader comes back late
-			if err := r.SetReadDeadline(time.Now().Add(stopTimeout)); err != nil {
-				t.Fatal(err)
+			data, code, back := readUntilExit(t, cmd, r)
+			if code != tt.code {
+				t.Errorf("exit code %d, want %d", code, tt.code)
 			}
-			data, err := io.ReadAll(r) // until the child ends
-			if err != nil {
-				_ = cmd.Process.Kill()
-			}
-			waitErr := cmd.Wait()
-			if err != nil {
-				t.Fatalf("read the standard error: %v", err)
-			}
-			code := 0
-			if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok {
-				code = exitErr.ExitCode()
-			} else if waitErr != nil {
-				t.Fatal(waitErr)
-			}
-			if msg := strings.TrimLeft(string(data), "\x00"); code != tt.code || !strings.Contains(msg, tt.want) {
-				t.Errorf("exit code %d, stderr %q", code, msg)
+			msg := strings.TrimLeft(string(data), "\x00")
+			if !strings.Contains(msg, tt.want) {
+				// The child started to write at the earliest when it was spawned, and waits
+				// startErrorWait from then: a reader back within that time gets the message,
+				// however slow the machine. A reader back later says nothing.
+				if back.Sub(spawned) < startErrorWait {
+					t.Errorf("reader back after %v: stderr %q", back.Sub(spawned), msg)
+				} else {
+					t.Logf("reader back after %v, too late to check the message", back.Sub(spawned))
+				}
 			}
 		})
 	}
+}
+
+// startFailingChild starts a child that is expected to end by itself, with the
+// standard error stderr and the given standard output (nil discards it). It returns the
+// time just before the start.
+func startFailingChild(t *testing.T, args []string, vars map[string]string, stderr, stdout *os.File) (*exec.Cmd, time.Time) {
+	t.Helper()
+	//nolint:gosec // runs the test binary itself, with fixed arguments
+	cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+	cmd.Env = childEnviron(t, t.TempDir(), strconv.Itoa(freePort(t)), vars)
+	cmd.Stderr = stderr
+	if stdout != nil {
+		cmd.Stdout = stdout
+	}
+	spawned := time.Now()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = stderr.Close() // the child has its own copy
+	return cmd, spawned
+}
+
+// readUntilExit reads r until the child cmd ends, and returns what was read, the exit
+// code and when the reading started. A child ended by a signal fails the test.
+func readUntilExit(t *testing.T, cmd *exec.Cmd, r *os.File) (data []byte, code int, back time.Time) {
+	t.Helper()
+	back = time.Now()
+	if err := r.SetReadDeadline(back.Add(stopTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(r) // until the child ends
+	if err != nil {
+		_ = cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
+	if err != nil {
+		t.Fatalf("read the standard error: %v", err)
+	}
+	return data, exitCodeOf(t, waitErr), back
+}
+
+// exitCodeOf returns the exit code of an ended child, and fails the test when a signal
+// ended it.
+func exitCodeOf(t *testing.T, waitErr error) int {
+	t.Helper()
+	if waitErr == nil {
+		return 0
+	}
+	exitErr, ok := errors.AsType[*exec.ExitError](waitErr)
+	if !ok {
+		t.Fatal(waitErr)
+	}
+	if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		t.Fatalf("the child was ended by %v", status.Signal())
+	}
+	return exitErr.ExitCode()
+}
+
+// sighupDelay is how long a test waits, after a child says that it is about to run
+// main, before sending SIGHUP. From there to the subscription to signals, serve only
+// makes a few calls, without I/O; the pause leaves them time on a loaded machine.
+const sighupDelay = time.Second
+
+// TestProcessStartErrorSIGHUP reproduces the review of task 025 with the real process:
+// a SIGHUP while serve waited for the message of a failed start ended the process by the
+// signal, without the message. serve handles SIGHUP from its first step (specs/016), and
+// there it changes nothing: the wait goes on, the message gets to a reader that comes
+// back, and the exit code is the one of the failure.
+func TestProcessStartErrorSIGHUP(t *testing.T) {
+	for _, tt := range startFailures {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r, w := fullPipe(t)
+			marker := filepath.Join(t.TempDir(), "marker")
+			vars := map[string]string{childMarkerEnv: marker}
+			for k, v := range tt.vars {
+				vars[k] = v
+			}
+			cmd, spawned := startFailingChild(t, tt.args, vars, w, nil)
+			waitFor(t, startTimeout, "the child to run main", func() bool {
+				_, err := os.Stat(marker)
+				return err == nil
+			})
+			time.Sleep(sighupDelay)
+			for range 3 {
+				if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+					break // the child has ended, which the wait below checks
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			data, code, back := readUntilExit(t, cmd, r) // fails if SIGHUP ended the child
+			if code != tt.code {
+				t.Errorf("exit code %d, want %d", code, tt.code)
+			}
+			if msg := strings.TrimLeft(string(data), "\x00"); !strings.Contains(msg, tt.want) {
+				// As in TestProcessStartErrorSlowStderr: only a reader back within
+				// startErrorWait of the start must get the message.
+				if back.Sub(spawned) < startErrorWait {
+					t.Errorf("reader back after %v: stderr %q", back.Sub(spawned), msg)
+				} else {
+					t.Logf("reader back after %v, too late to check the message", back.Sub(spawned))
+				}
+			}
+		})
+	}
+}
+
+// TestProcessInvalidProfile reproduces the review of task 025: with an invalid build
+// profile and a standard error whose reader went away, the message ended the process by
+// SIGPIPE. Every command ends with exit code 1 instead. The other commands still end by
+// SIGPIPE on a broken output, as command line tools do.
+func TestProcessInvalidProfile(t *testing.T) {
+	for _, args := range [][]string{{"version"}, {"serve"}, {"config", "check"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			t.Parallel()
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = r.Close() // the reader went away
+			cmd, _ := startFailingChild(t, args, map[string]string{childProfileEnv: "bad"}, w, nil)
+			if code := exitCodeOf(t, cmd.Wait()); code != exitFailure {
+				t.Errorf("exit code %d, want %d", code, exitFailure)
+			}
+		})
+	}
+
+	t.Run("message", func(t *testing.T) {
+		t.Parallel()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = r.Close() }()
+		cmd, _ := startFailingChild(t, []string{"version"}, map[string]string{childProfileEnv: "bad"}, w, nil)
+		data, code, _ := readUntilExit(t, cmd, r)
+		if code != exitFailure || !strings.Contains(string(data), `udns-server: invalid build profile "bad"`) {
+			t.Errorf("exit code %d, stderr %q", code, data)
+		}
+	})
+
+	t.Run("broken output of another command", func(t *testing.T) {
+		t.Parallel()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Close() // as in "udns-server version | true"
+		stderr := &syncBuffer{}
+		//nolint:gosec // runs the test binary itself, with fixed arguments
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "version")
+		cmd.Env = childEnviron(t, t.TempDir(), "2055", nil)
+		cmd.Stdout = w
+		cmd.Stderr = stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		_ = w.Close()
+		waitErr := cmd.Wait()
+		exitErr, ok := errors.AsType[*exec.ExitError](waitErr)
+		if !ok {
+			t.Fatalf("wait: %v, stderr %q", waitErr, stderr.String())
+		}
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); !ok || !status.Signaled() || status.Signal() != syscall.SIGPIPE {
+			t.Errorf("version on a broken standard output: %v, want SIGPIPE; stderr %q", waitErr, stderr.String())
+		}
+	})
 }

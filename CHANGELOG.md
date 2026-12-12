@@ -75,3 +75,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `token_value` are hidden, `dnskey`, `key_id`, `has_password` are not); query and debug records never delete service
   log files; a log file older than `log.file.max_age` that cannot be rotated is emptied; a line cut on the standard
   output is ended at shutdown.
+- `serve`: the report of lost log records at the end lists, without adding them up, the records that never got into
+  each queue and, per destination, those dropped and those failed, and it appears whenever a record was lost;
+  `SIGHUP` no longer ends the process during a failed start; a failed start with both outputs stuck ends in about
+  5.7 seconds instead of 11. A configuration path with a control character, in `--config` or `UDNS_CONFIG`, is
+  refused without being shown. With an invalid build profile, every command ends with code 1 even when nobody reads
+  the standard error. The restart warning of `SIGHUP` lists the keys that changed in the log field `settings`
+  (was `keys`).

@@ -28,6 +28,19 @@ Options accept one or two dashes: `--json` and `-json` are the same. Commands th
 `--config <file>`; without it, the file is `UDNS_CONFIG`, then `/etc/udns/server/config.yaml` (`/data/config.yaml` in
 the Docker image). See [Configuration](configuration.md).
 
+The path of the configuration file must not hold a control character (tab and line breaks included), a line or
+paragraph separator, a mark that changes the direction of the text, or bytes that are not UTF-8 text: shown in a
+message or in the source of a key, it could forge a line of the output. Such a path is refused without being shown.
+In `--config` it is incorrect usage, with exit code 2; in `UDNS_CONFIG` it makes the configuration invalid, with exit
+code 1:
+
+```console
+$ udns-server config check
+invalid configuration: UDNS_CONFIG: the path of the configuration file holds a control character, a line break or a mark that changes the direction of the text, or is not UTF-8 text; it is not shown
+```
+
+`UDNS_CONFIG` is not read, nor checked, when `--config` is given.
+
 ## serve
 
 ```text
@@ -40,7 +53,11 @@ metrics address. An invalid configuration, a log destination that cannot be open
 use stops it at once with exit code 1 and a message on the standard error; an unknown option or an extra argument
 stops it with exit code 2 and the usage. That message is the only report of a failed start, so the server waits up
 to 5 seconds for a slow standard error to take it, such as a journal that catches up or a pipe reader that comes back
-late. `SIGTERM` or `SIGINT` ends that wait at once.
+late. `SIGTERM` or `SIGINT` ends that wait at once; `SIGHUP` changes nothing, and never ends the process. When the
+logs had already started, as with a metrics address in use, the records still queued are written during that same
+wait, for up to 5 seconds, and the records lost are then reported as on shutdown, waiting at most 0.5 seconds more.
+With the standard output and the standard error both stuck, a failed start ends in about 5 seconds, or about
+5.7 seconds when the logs had started (measured: 5.0 and 5.7 seconds).
 
 Configuration warnings, such as a missing `backup.key`, are logged as `warn` records and do not stop the server.
 
@@ -49,30 +66,58 @@ Configuration warnings, such as a missing `backup.key`, are logged as `warn` rec
 | `SIGTERM`, `SIGINT` | stops the server, within 10 seconds |
 | `SIGHUP` | reads the configuration again and applies the new log level |
 
+`serve` handles these signals from its first step: a signal that arrives while the server is still starting is
+handled once it is up, and `SIGHUP` never ends the process.
+
 On `SIGTERM` or `SIGINT`, the server reports itself not ready, stops the metrics endpoint, logs `stopping` and
 `stopped`, and writes the log records still queued for up to 5 seconds. A log destination that is stuck, such as a
-standard output that nobody reads, cannot delay the shutdown past that limit: its remaining records are dropped,
-counted, and reported on the standard error. Shutdown ends with exit code 0.
+standard output that nobody reads, cannot delay the shutdown past that limit: its remaining records are dropped and
+counted. Shutdown ends with exit code 0.
+
+When any log record was lost since the start, the server reports it on the standard error as it ends, after a first
+line when the 5 seconds ran out. Each line counts one kind of loss in one place, and counts are never added up. With
+the standard output and `service.log` stuck and a remote syslog server that refuses the connection:
+
+```text
+udns-server serve: the logs were not fully written within 5s (context deadline exceeded)
+udns-server serve: log records lost: destination file: 5 dropped, 0 failed
+udns-server serve: log records lost: destination syslog-remote: 0 dropped, 5 failed
+udns-server serve: log records lost: destination stdout: 5 dropped, 0 failed
+```
+
+When an entry queue was full at some point, a line such as `udns-server serve: log records lost: queue general: 12
+not queued` comes before the destinations.
+
+| Line | Counts | Metric |
+|---|---|---|
+| `queue <queue>: N not queued` | records that never got into the entry queue `general` (service, query and debug records) or `security`, because it was full, in records or in memory; they reached no destination | `udns_log_queue_dropped_total` |
+| `destination <name>: N dropped, M failed` | for one destination (`stdout`, `file`, `syslog`, `syslog-remote`): records dropped because its queue was full or the 5 seconds ran out, and records lost because it returned an error or was unavailable | `udns_log_destination_dropped_total`, `udns_log_destination_failed_total` |
+
+A record sent to several destinations is counted by each destination that lost it, so in the example above 5
+records were lost in 3 destinations. Only queues and destinations with losses are listed, and nothing is written when
+no record was lost.
 
 Messages on the standard error during the shutdown are best effort. When the standard error is stuck too, as with
 `serve 2>&1 | ...` and a reader that stops reading, the server waits at most 0.5 seconds for its message and ends
-without it: the shutdown still ends in about 5.5 seconds (5 for the logs and 0.5 for the message), with exit code 0.
-A request to the metrics endpoint still open at that moment adds up to 2 seconds to finish it, for about 7.5 seconds
-in all. If the shutdown ever took longer than 9.5 seconds, the process would end at once with exit code 1, waiting at
-most 0.25 seconds for its message, so always within 10 seconds.
+without it: the shutdown still ends in about 5.7 seconds (5 for the logs, 0.2 for the destinations that stay blocked
+to give up, and 0.5 for the message), with exit code 0. A request to the metrics endpoint still open at that moment
+adds up to 2 seconds to finish it, for about 7.7 seconds in all (measured: 5.70 and 7.72 seconds). If the shutdown
+ever took longer than 9.5 seconds, the process would end at once with exit code 1, waiting at most 0.25 seconds for
+its message, so always within 10 seconds.
 
 The server ignores `SIGPIPE`. When the reader of its standard output or standard error goes away, such as
-`serve | head -1`, the writes fail, the records sent to that output are lost and counted in
-`udns_log_destination_failed_total`, and the server keeps running; `SIGTERM` still ends it with exit code 0. Keep a
-second log destination, such as `file`, when the standard output may go away.
+`serve | head -1`, the writes fail, the records sent to that output are lost, counted in
+`udns_log_destination_failed_total` and reported as the server ends, and the server keeps running; `SIGTERM` still
+ends it with exit code 0. Keep a second log destination, such as `file`, when the standard output may go away.
 
 On `SIGHUP`, the server logs `configuration reloaded` with the log level now in use. The other keys need a restart; the
-server logs which ones changed in a `warn` record, by name only. A key changes when its value changes, or when it
-comes from somewhere else, such as a variable instead of the file; a key that only moved in the file, such as after
-a comment added on top, has not changed. A secret whose value changed, such as a new password
-in the file of `admin.password_file`, is listed by its key, `admin.password`, never with its value. Certificates and
-trusted proxies will be reloaded on `SIGHUP` too, once the HTTPS service and the API exist. If the configuration has
-become invalid, the server logs why and keeps the one it is running with.
+server logs which ones changed in a `warn` record, `configuration changes need a restart to take effect`, by name only,
+as a comma-separated list in the field `settings`. A key changes when its value changes, or when it comes from somewhere
+else, such as a variable instead of the file; a key that only moved in the file, such as after a comment added on top,
+has not changed. A secret whose value changed, such as a new password in the file of `admin.password_file`, is listed by
+its key, `admin.password`, never with its value. Certificates and trusted proxies will be reloaded on `SIGHUP` too, once
+the HTTPS service and the API exist. If the configuration has become invalid, the server logs why and keeps the one it
+is running with.
 
 ## config check
 
@@ -81,18 +126,18 @@ udns-server config check [--config <file>] [--json]
 ```
 
 Validates the configuration and shows every key with its value and where the value came from: `default`,
-`file <file:line:column>` or `env <variable>`. Secrets are always shown as `[redacted]`, and an empty value as `""`.
-Warnings follow the table.
+`file <file:line:column>`, with the line and column of the key, or `env <variable>`. Secrets are always shown as
+`[redacted]`, and an empty value as `""`. Warnings follow the table.
 
 ```console
 $ udns-server config check --config /etc/udns/server/config.yaml
 Configuration file: /etc/udns/server/config.yaml
 
-KEY                 VALUE                  SOURCE
-server.name         ns1.example.net        file /etc/udns/server/config.yaml:3:9
-data_dir            /var/lib/udns/server   default
+KEY                         VALUE                      SOURCE
+server.name                 ns1.example.net            file /etc/udns/server/config.yaml:3:3
+data_dir                    /var/lib/udns/server       default
 ...
-sync.group_secret   [redacted]             env UDNS_SYNC_GROUP_SECRET
+sync.group_secret           [redacted]                 env UDNS_SYNC_GROUP_SECRET
 ...
 
 Warnings:
@@ -125,7 +170,7 @@ With `--json`, the result is one line of JSON on the standard output, valid or n
   "warnings": ["backup.key is not set: there are no automatic backups"],
   "keys": [
     {"key": "server.name", "env": "UDNS_SERVER_NAME", "value": "ns1.example.net",
-     "source": "file /etc/udns/server/config.yaml:3:9", "secret": false}
+     "source": "file /etc/udns/server/config.yaml:3:3", "secret": false}
   ]
 }
 ```
@@ -240,4 +285,4 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main
 ```
 
 `main.profile` accepts `host` (the default) and `container`. Any other value makes every command fail with exit code
-1.
+1, even when nobody reads the standard error.

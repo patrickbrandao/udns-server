@@ -36,9 +36,11 @@ func runConfigCheck(sys *system, args []string) int {
 	if code, done := fs.parse(sys, args); done {
 		return code
 	}
+	if code, done := fs.checkConfig(sys, *path); done {
+		return code
+	}
 
-	opts := sys.configOptions(*path)
-	cfg, err := config.Load(opts)
+	cfg, opts, err := sys.loadConfig(*path)
 	res := configCheckResult{Problems: []configProblem{}, Warnings: []string{}, Keys: []config.Entry{}}
 	if err != nil {
 		var cerr *config.Error
@@ -46,7 +48,10 @@ func runConfigCheck(sys *system, args []string) int {
 			printf(sys.stderr, "%s config check: %v\n", programName, err)
 			return exitFailure
 		}
-		res.File, _ = config.ResolvePath(opts)
+		// A path refused by unsafePath is never shown, not even in --json.
+		if file, _ := config.ResolvePath(opts); !unsafePath(file) {
+			res.File = file
+		}
 		res.Omitted = cerr.Omitted
 		for _, p := range cerr.Problems {
 			res.Problems = append(res.Problems, configProblem{Where: p.Where, Key: p.Key, Message: p.Message})

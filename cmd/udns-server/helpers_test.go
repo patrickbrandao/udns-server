@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,11 +38,14 @@ type testEnv struct {
 	stderr *syncBuffer
 	vars   map[string]string
 
-	mu      sync.Mutex
-	sigs    chan<- os.Signal
-	stopped bool
-	ignored []os.Signal
-	exits   []int
+	mu       sync.Mutex
+	sigs     chan<- os.Signal
+	notified []os.Signal // signals of the last subscription
+	stopped  bool
+	ignored  []os.Signal
+	exits    []int
+	// freeListen is set when UDNS_METRICS_LISTEN comes from freePort.
+	freeListen bool
 }
 
 // newTestEnv returns a system with only the given UDNS_* variables, a data folder in a
@@ -55,6 +59,8 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 	for k, v := range vars {
 		e.vars[k] = v
 	}
+	_, given := vars["UDNS_METRICS_LISTEN"]
+	e.freeListen = !given
 	sys := newSystem(e.stdout, e.stderr)
 	sys.lookupEnv = func(k string) (string, bool) {
 		v, ok := e.vars[k]
@@ -68,10 +74,11 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 		return list
 	}
 	sys.hostname = func() (string, error) { return "ns1.test", nil }
-	sys.notify = func(c chan<- os.Signal, _ ...os.Signal) {
+	sys.notify = func(c chan<- os.Signal, sig ...os.Signal) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		e.sigs = c
+		e.notified = sig
 	}
 	sys.stopNotify = func(chan<- os.Signal) {
 		e.mu.Lock()
@@ -108,7 +115,9 @@ func (e *testEnv) run(args ...string) int {
 	return runWith(e.sys, args)
 }
 
-// freePort returns a TCP port that was free on 127.0.0.1 a moment ago.
+// freePort returns a TCP port that was free on 127.0.0.1 a moment ago. Another process
+// may take it before the test uses it: startServe and startChild then try again with
+// another port (portAttempts).
 func freePort(t *testing.T) int {
 	t.Helper()
 	lc := net.ListenConfig{}
@@ -123,6 +132,15 @@ func freePort(t *testing.T) int {
 	return addr.Port
 }
 
+// portAttempts bounds the starts of serve that fail because the port chosen by freePort
+// was taken in the meantime.
+const portAttempts = 5
+
+// portTaken reports whether out says that serve could not listen on a port in use.
+func portTaken(out string) bool {
+	return strings.Contains(out, "cannot start the metrics endpoint") && strings.Contains(out, "address already in use")
+}
+
 // waitFor polls cond every few milliseconds until it holds or timeout passes.
 func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
 	t.Helper()
@@ -135,4 +153,17 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 		}
 		<-tick.C
 	}
+}
+
+// retry replaces the collected outputs with empty ones before a new start, keeping any
+// output that the test set in their place.
+func (e *testEnv) retry() {
+	stdout, stderr := &syncBuffer{}, &syncBuffer{}
+	if e.sys.stdout == e.stdout {
+		e.sys.stdout = stdout
+	}
+	if e.sys.stderr == e.stderr {
+		e.sys.stderr = stderr
+	}
+	e.stdout, e.stderr = stdout, stderr
 }

@@ -62,25 +62,40 @@ func runServe(sys *system, args []string) int {
 	// records lost, and the server goes on (D-0053). Without this, Go ends the process on a
 	// broken standard output or standard error, even before a start error is reported.
 	sys.ignore(syscall.SIGPIPE)
+	// Subscribe first, before anything can fail: SIGHUP never ends serve, not even while
+	// it waits for the message of a failed start, where it changes nothing (specs/016).
+	// SIGTERM or SIGINT that arrives during the start is handled once the server is up,
+	// or ends the wait for that message.
+	sigs := make(chan os.Signal, signalBuffer)
+	sys.notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	defer sys.stopNotify(sigs)
+
 	fs := newFlagSet("serve", "[--config <file>]",
 		"Start the server in the foreground. It stops on SIGTERM or SIGINT, within 10 seconds,\n"+
 			"and reloads the log level on SIGHUP.")
 	fs.bounded = true
+	fs.sigs = sigs
 	path := fs.configFlag()
 	if code, done := fs.parse(sys, args); done {
 		return code
 	}
+	if code, done := fs.checkConfig(sys, *path); done {
+		return code
+	}
 
 	start := sys.now()
-	opts := sys.configOptions(*path)
-	cfg, err := config.Load(opts)
+	cfg, opts, err := sys.loadConfig(*path)
 	if err != nil {
-		sys.startErrorf(nil, "%s serve: %v\n", programName, err)
+		sys.startErrorf(sigs, "%s serve: %v\n", programName, err)
 		return exitFailure
 	}
-	s := &server{sys: sys, opts: opts, cfg: cfg, start: start}
+	s := &server{sys: sys, opts: opts, cfg: cfg, start: start, sigs: sigs}
 	return s.run(context.Background())
 }
+
+// signalBuffer is the capacity of the channel of signals of serve. Signals that arrive
+// while it is full are lost, so it leaves room for a few that arrive during the start.
+const signalBuffer = 8
 
 // server is one run of the serve command.
 type server struct {
@@ -90,6 +105,8 @@ type server struct {
 	start  time.Time
 	logger *ulog.Logger
 	health metrics.Health
+	// sigs receives SIGTERM, SIGINT and SIGHUP, subscribed by runServe.
+	sigs <-chan os.Signal
 }
 
 // logLevel converts the configured log level to the level of the logger.
@@ -150,19 +167,20 @@ func (s *server) run(ctx context.Context) int {
 		s.logger.Warn("configuration warning", ulog.String("warning", w))
 	}
 
-	// Subscribe before opening ports, so that a signal sent as soon as the server
-	// answers is never handled by the default action, which ends the process at once.
-	sigs := make(chan os.Signal, 4)
-	sys.notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	defer sys.stopNotify(sigs)
-
 	srv, addr, serveErr, err := s.startMetrics(ctx)
 	if err != nil {
 		s.logger.Error("cannot start the metrics endpoint", ulog.String("error", err.Error()))
-		// A signal that ends the wait for the standard error still leaves the logs their
-		// own flush limit, well within the 10 seconds of a shutdown.
-		sys.startErrorf(sigs, "%s serve: cannot start the metrics endpoint: %v\n", programName, err)
-		s.flushLogs(ctx)
+		// The logs are written while the message waits for the standard error, not after
+		// it, so that a failed start with both outputs stuck ends after one wait, not two.
+		// A signal that ends the wait for the message still leaves the logs their own
+		// flush limit, well within the 10 seconds of a shutdown.
+		flushed := make(chan struct{})
+		go func() {
+			defer close(flushed)
+			s.flushLogs(ctx)
+		}()
+		sys.startErrorf(s.sigs, "%s serve: cannot start the metrics endpoint: %v\n", programName, err)
+		<-flushed
 		return exitFailure
 	}
 
@@ -178,7 +196,7 @@ func (s *server) run(ctx context.Context) int {
 wait:
 	for {
 		select {
-		case sig := <-sigs:
+		case sig := <-s.sigs:
 			if sig == syscall.SIGHUP {
 				s.reload()
 				continue
@@ -251,19 +269,47 @@ func (s *server) startMetrics(ctx context.Context) (*http.Server, string, <-chan
 	return srv, ln.Addr().String(), serveErr, nil
 }
 
-// flushLogs writes the records still queued, for up to ulog.FlushTimeout. The report of
-// the records dropped goes to the standard error, for up to stderrWait more.
+// flushLogs writes the records still queued, for up to ulog.FlushTimeout. Then it
+// reports on the standard error, for up to stderrWait more, the records lost since the
+// start, if any: by entry queue, the ones that never got in, and by destination, the
+// ones dropped and the ones failed. Nothing is reported when no record was lost.
 func (s *server) flushLogs(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, ulog.FlushTimeout)
 	defer cancel()
+	var msg strings.Builder
 	if err := s.logger.Shutdown(ctx); err != nil {
-		var dropped uint64
-		for _, d := range s.logger.Stats().Destinations {
-			dropped += d.Dropped
-		}
-		s.sys.warnf(stderrWait, "%s serve: the logs were not fully written within %s (%v); %d records dropped\n",
-			programName, ulog.FlushTimeout, err, dropped)
+		printf(&msg, "%s serve: the logs were not fully written within %s (%v)\n", programName, ulog.FlushTimeout, err)
 	}
+	// After Shutdown the counts are final.
+	for _, line := range lostRecords(s.logger.Stats()) {
+		printf(&msg, "%s serve: log records lost: %s\n", programName, line)
+	}
+	if msg.Len() > 0 {
+		s.sys.warnf(stderrWait, "%s", msg.String())
+	}
+}
+
+// lostRecords describes the records lost in st, one line per entry queue and per
+// destination that lost any, without adding up counts of different kinds: a record
+// that did not get into a queue reached no destination, and a record handed to several
+// destinations is counted by each one. Queues and destinations keep the names of the
+// metrics (docs/metrics.md) and of the configuration.
+func lostRecords(st ulog.Stats) []string {
+	var lines []string
+	for _, q := range []struct {
+		name  string
+		stats ulog.QueueStats
+	}{{"general", st.General}, {"security", st.Security}} {
+		if q.stats.Dropped > 0 {
+			lines = append(lines, fmt.Sprintf("queue %s: %d not queued", q.name, q.stats.Dropped))
+		}
+	}
+	for _, d := range st.Destinations {
+		if d.Dropped > 0 || d.Failed > 0 {
+			lines = append(lines, fmt.Sprintf("destination %s: %d dropped, %d failed", d.Destination, d.Dropped, d.Failed))
+		}
+	}
+	return lines
 }
 
 // reload applies a new reading of the configuration on SIGHUP. Only the log level is
@@ -285,7 +331,7 @@ func (s *server) reload() {
 	s.logger.SetLevel(level)
 	s.logger.Info("configuration reloaded", ulog.String("log_level", level.String()))
 	if keys := restartKeys(s.cfg, cfg); len(keys) > 0 {
-		s.logger.Warn("configuration changes need a restart to take effect", ulog.String("keys", strings.Join(keys, ",")))
+		s.logger.Warn("configuration changes need a restart to take effect", ulog.String("settings", strings.Join(keys, ",")))
 	}
 }
 
@@ -369,12 +415,13 @@ func (s *system) warnf(wait time.Duration, format string, a ...any) bool {
 // startErrorf reports why serve did not start, as warnf does, but waits up to
 // s.startWait: a slow standard error, such as a journal that catches up or a pipe
 // reader that comes back, still gets the only report of the failure. SIGTERM or SIGINT
-// ends the wait at once. sigs is the subscription of serve to signals, or nil before
-// it exists.
+// ends the wait at once; SIGHUP changes nothing. sigs is the subscription of serve to
+// signals, or nil outside serve, such as for an invalid build profile: then the wait
+// subscribes by itself, SIGHUP included, so that SIGHUP does not end the process.
 func (s *system) startErrorf(sigs <-chan os.Signal, format string, a ...any) bool {
 	if sigs == nil {
-		own := make(chan os.Signal, 1)
-		s.notify(own, syscall.SIGTERM, syscall.SIGINT)
+		own := make(chan os.Signal, signalBuffer)
+		s.notify(own, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 		defer s.stopNotify(own)
 		sigs = own
 	}

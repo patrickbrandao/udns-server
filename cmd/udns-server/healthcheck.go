@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 )
 
@@ -46,7 +45,11 @@ func runHealthcheck(sys *system, args []string) int {
 		return exitUsage
 	}
 
-	cfg, err := config.Load(sys.configOptions(*path))
+	if code, done := fs.checkConfig(sys, *path); done {
+		return code
+	}
+
+	cfg, _, err := sys.loadConfig(*path)
 	if err != nil {
 		printf(sys.stderr, "%s healthcheck: %v\n", programName, err)
 		return exitFailure

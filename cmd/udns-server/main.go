@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/config"
@@ -138,7 +139,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	p, err := parseProfile(profile)
 	if err != nil {
 		// A broken build stops every command, serve included, so the message must not
-		// leave the process stuck on a standard error that nobody reads.
+		// leave the process stuck on a standard error that nobody reads, nor end it by
+		// SIGPIPE when the reader went away: every command ends with exitFailure here. Only
+		// this path ignores SIGPIPE; the other commands keep the usual behavior of a
+		// command line tool, such as "config check | head".
+		sys.ignore(syscall.SIGPIPE)
 		sys.startErrorf(nil, "%s: %v\n", programName, err)
 		return exitFailure
 	}
@@ -233,6 +238,9 @@ type flagSet struct {
 	// bounded makes a usage error wait at most system.startWait for the standard error,
 	// as serve needs; other commands write it as any command line tool does.
 	bounded bool
+	// sigs is the subscription of serve to signals, which ends that wait; nil makes
+	// the wait subscribe by itself.
+	sigs <-chan os.Signal
 }
 
 func newFlagSet(name, summary, about string) *flagSet {
@@ -276,13 +284,30 @@ func (f *flagSet) parse(sys *system, args []string) (code int, done bool) {
 	} else {
 		return exitOK, false
 	}
-	f.usage(&msg)
+	return f.fail(sys, msg.String())
+}
+
+// fail reports incorrect usage: msg, then the usage text. It returns exitUsage.
+func (f *flagSet) fail(sys *system, msg string) (code int, done bool) {
+	var b strings.Builder
+	b.WriteString(msg)
+	f.usage(&b)
 	if f.bounded {
-		sys.startErrorf(nil, "%s", msg.String())
+		sys.startErrorf(f.sigs, "%s", b.String())
 	} else {
-		printf(sys.stderr, "%s", msg.String())
+		printf(sys.stderr, "%s", b.String())
 	}
 	return exitUsage, true
+}
+
+// checkConfig refuses a --config value that holds a control character, without
+// showing it (D-0053): written in a message or in the source of a key, it could forge
+// a line of the output. It returns done with exitUsage when the value is refused.
+func (f *flagSet) checkConfig(sys *system, path string) (code int, done bool) {
+	if !unsafePath(path) {
+		return exitOK, false
+	}
+	return f.fail(sys, fmt.Sprintf("%s %s: --config: %s\n", programName, f.name, unsafePathReason))
 }
 
 // configFlag adds the --config option.

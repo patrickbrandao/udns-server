@@ -24,7 +24,8 @@ The file is the first one found among:
 3. `/etc/udns/server/config.yaml`, or `/data/config.yaml` in the Docker image.
 
 The default file is optional: a server can be configured only with variables. A file named by `--config` or
-`UDNS_CONFIG` must exist.
+`UDNS_CONFIG` must exist, and its path must not hold a control character, a line break or a mark that changes the
+direction of the text: such a path is refused without being shown (see [Command line](cli.md)).
 
 Sections are nested mappings: write `dns:` and, below it, `listen: ":53"`. A dotted name such as `dns.listen` is an
 unknown key.

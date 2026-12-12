@@ -85,7 +85,9 @@ func httpGet(t *testing.T, url string) (int, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	// The server is local and answers at once; the timeout only stops a request that
+	// never ends, with room for a loaded machine.
+	client := &http.Client{Timeout: startTimeout, Transport: &http.Transport{DisableKeepAlives: true}}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, "", err
@@ -96,22 +98,33 @@ func httpGet(t *testing.T, url string) (int, string, error) {
 }
 
 // startServe runs serve in a goroutine and waits until it is ready. It returns the
-// metrics address and a channel with the exit code.
+// metrics address and a channel with the exit code. When the port chosen by freePort
+// was taken in the meantime, it tries again with another one.
 func startServe(t *testing.T, e *testEnv, args ...string) (string, <-chan int) {
 	t.Helper()
-	ready := make(chan string, 1)
-	e.sys.started = func(addr string) { ready <- addr }
-	done := make(chan int, 1)
-	go func() { done <- e.run(append([]string{"serve"}, args...)...) }()
-	select {
-	case addr := <-ready:
-		return addr, done
-	case code := <-done:
-		t.Fatalf("serve ended with %d before starting: %s", code, e.stderr.String())
-	case <-time.After(startTimeout):
-		t.Fatal("serve did not start")
+	for attempt := 1; ; attempt++ {
+		ready := make(chan string, 1)
+		e.sys.started = func(addr string) { ready <- addr }
+		done := make(chan int, 1)
+		go func() { done <- e.run(append([]string{"serve"}, args...)...) }()
+		select {
+		case addr := <-ready:
+			return addr, done
+		case code := <-done:
+			stderr := e.stderr.String()
+			if code == exitFailure && e.freeListen && e.sys.stderr == e.stderr && portTaken(stderr) &&
+				attempt < portAttempts {
+				t.Logf("port taken, trying another one: %s", stderr)
+				e.vars["UDNS_METRICS_LISTEN"] = "127.0.0.1:" + strconv.Itoa(freePort(t))
+				e.retry()
+				continue
+			}
+			t.Fatalf("serve ended with %d before starting: %s", code, stderr)
+		case <-time.After(startTimeout):
+			t.Fatal("serve did not start")
+		}
+		return "", nil
 	}
-	return "", nil
 }
 
 func waitExit(t *testing.T, done <-chan int) int {
@@ -180,7 +193,7 @@ func TestServe(t *testing.T) {
 	if r := waitRecord(t, e.stdout.String, "configuration reloaded"); r["log_level"] != "debug" {
 		t.Errorf("reload record: %v", r)
 	}
-	if r := waitRecord(t, e.stdout.String, "configuration changes need a restart to take effect"); r["keys"] != "dns.listen" {
+	if r := waitRecord(t, e.stdout.String, "configuration changes need a restart to take effect"); r["settings"] != "dns.listen" {
 		t.Errorf("restart record: %v", r)
 	}
 
@@ -237,7 +250,7 @@ func TestServeReloadSecrets(t *testing.T) {
 	writeFile(t, keyFile, newKey)
 	writeFile(t, passwordFile, newPassword)
 	e.signal(syscall.SIGHUP)
-	if r := waitRecord(t, e.stdout.String, "configuration changes need a restart to take effect"); r["keys"] != "admin.password,backup.key" {
+	if r := waitRecord(t, e.stdout.String, "configuration changes need a restart to take effect"); r["settings"] != "admin.password,backup.key" {
 		t.Errorf("restart record: %v", r)
 	}
 
@@ -393,6 +406,9 @@ var startFailures = []struct {
 }{
 	{"invalid configuration", map[string]string{"UDNS_LOG_LEVEL": "loud"}, []string{"serve"}, exitFailure,
 		"udns-server serve: invalid configuration: UDNS_LOG_LEVEL: log.level:"},
+	// /dev/null is not a folder on any system, so the folder of the logs cannot be made.
+	{"logs cannot start", map[string]string{"UDNS_LOG_FILE_DIR": "/dev/null/logs"}, []string{"serve"}, exitFailure,
+		"udns-server serve: cannot start the logs:"},
 	{"incorrect usage", nil, []string{"serve", "--bogus"}, exitUsage,
 		"udns-server serve: flag provided but not defined: -bogus\nUsage: udns-server serve"},
 	{"unexpected argument", nil, []string{"serve", "now"}, exitUsage, `udns-server serve: unexpected argument "now"`},
@@ -400,16 +416,19 @@ var startFailures = []struct {
 
 // TestServeStartErrorSlowStderr reproduces the review of task 019: the reader of the
 // standard error comes back one second after serve fails to start, later than
-// stderrWait. The message still gets there, because a failed start waits up to
-// startErrorWait for it.
+// stderrWait. The message still gets there, because a failed start waits for it longer
+// than stderrWait. The wait here is longer than startErrorWait, so that a loaded machine
+// cannot make the test fail; that startErrorWait leaves the reader time to come back is
+// checked on its own.
 func TestServeStartErrorSlowStderr(t *testing.T) {
-	if startErrorWait <= time.Second {
-		t.Fatalf("startErrorWait is %v", startErrorWait)
+	if startErrorWait <= 2*time.Second || startErrorWait <= 4*stderrWait {
+		t.Fatalf("startErrorWait is %v, too short for a reader that comes back after a second", startErrorWait)
 	}
 	for _, tt := range startFailures {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			e := newTestEnv(t, tt.vars)
+			e.sys.startWait = startTimeout
 			w := newGateWriter()
 			e.sys.stderr = w
 			go func() {
@@ -458,6 +477,15 @@ func TestServeStartErrorStuckStderr(t *testing.T) {
 					defer e.mu.Unlock()
 					return e.sigs != nil
 				})
+				// SIGHUP is handled too, or it would end the process (task 029).
+				e.mu.Lock()
+				notified := e.notified
+				e.mu.Unlock()
+				for _, want := range []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+					if !slices.Contains(notified, want) {
+						t.Errorf("subscribed to %v, without %v", notified, want)
+					}
+				}
 				e.signal(syscall.SIGHUP)
 				select {
 				case code := <-done:
@@ -598,6 +626,7 @@ func TestServeStuckStdout(t *testing.T) {
 		t.Errorf("shutdown took %v; want between %v and 10s", elapsed, ulog.FlushTimeout)
 	}
 	waitStderr(t, e, "the logs were not fully written within 5s")
+	waitStderr(t, e, "udns-server serve: log records lost: destination stdout: ")
 	data, err := os.ReadFile(filepath.Join(e.vars["UDNS_DATA_DIR"], "logs", "service.log"))
 	if err != nil || !hasRecord(t, string(data), "stopped") {
 		t.Errorf("service.log: %v\n%s", err, data)
