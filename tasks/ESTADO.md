@@ -58,11 +58,12 @@ F0 — Fundação. Próxima versão: 0.0.1.
 ## Revisões pendentes
 
 - 035 (commit 7633bce): revisão despachada em 2026-12-12.
-- 040 (commit c8daf67): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 031, 041, 042.
 
+
+Revisão da 040: aprovada (2 achados baixos, nenhum causado pela 040). A IMAGEM VOLTOU A CONSTRUIR em `c8daf67`: `git archive | docker build --no-cache --target test -` passou em 88 s com os 6 pacotes `ok` e os dois testes antes quebrados em PASS; 21 iscas fora do contexto e de `/src`; imagem final só com `/data`, CA e binário; `make containers` 14/14; critério de saída da F0 no Docker verificado por `make dev-up` (três `healthy`, configuração lida, `started` na saída padrão e em `/data/logs/service.log`, parada em 0,24 a 0,29 s com código 0); `make check` passou. Achados → itens 11 a 13 da tarefa 039: iscas não cobrem `docs/` nem `deploy/`; `TestFileDiskFull` é pulado em toda execução automática (desde a 015); `--pull=never`. Ocorrência: um `docker run` do revisor com imagem local inexistente (`udnsr040-src:link`) consultou o Docker Hub; o nome não contém o nome do projeto.
 
 Revisão da 038: aprovada com achados, todos baixos. Nenhum caminho em que o servidor escreve, trunca, renomeia ou apaga fora da pasta de logs (27 casos de link pelo binário, macOS e Linux; `/etc/passwd` intacto); os cinco itens conferem; `make check` passou (326 s); 24 de 27 mutações mortas. Achados acrescentados à tarefa 042 por mensagem ao agente (itens 8 a 10): três mutações de `removeStaleProbe` sobrevivem; `pruneAge` para de expirar por idade quando um nome rotacionado vira pasta não vazia (anterior à 038); linha longa na documentação. Informativo, aceito: janela entre a consulta e a remoção da sobra de sondagem (1 em 400 em corrida, só dentro da pasta de logs, só na partida). Único arquivo Go que nenhum alvo verificado compila: `internal/metrics/process_other.go` (papel `api`) — tratar quando a etapa da 031 o acusar.
 

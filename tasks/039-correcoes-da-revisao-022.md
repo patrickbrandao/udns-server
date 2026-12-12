@@ -51,6 +51,20 @@ fica provado pelo `make containers`.
    exceção por caminho, passa. A etapa não lê o conteúdo dos arquivos nem os imprime.
 10. A imagem quebrou duas vezes sem o `make check` acusar (tarefas 036 e 040). Se a tarefa 031 não tiver entregue a
    construção do estágio `test` dentro do `make check`, ela entra aqui.
+11. (Revisão da tarefa 040, baixa.) Nenhuma conferência garante que de `docs/` só entra `logging.md` no contexto do
+   build, nem que de `deploy/` só entram os dois `config.yaml`: `baitDirs` (`test/containers/checks_test.go:377`)
+   não planta iscas em `docs/` nem em `deploy/`, e trocar `!docs/logging.md` por `!docs` passaria no
+   `make containers`. As iscas passam a cobrir `docs/`, `docs/sub/`, `deploy/`, `deploy/dev/` e `deploy/examples/`
+   (segredos e também um arquivo comum, como `docs/x.md`), e o conjunto de arquivos admitidos de fora de `cmd/`,
+   `internal/` e `web/` é conferido contra uma lista fixa.
+12. (Revisão da tarefa 040, baixa; existe desde a tarefa 015.) `TestFileDiskFull`
+   (`internal/log/accounting_test.go:687`) é pulado em toda execução automática: nada define
+   `UDNS_TEST_FULL_DIR`. A execução dos testes em Linux do `make check` passa a oferecer uma pasta pequena e cheia
+   de verdade (um `tmpfs` de poucos MiB no contêiner) e a definir a variável, e o `make check` reprova se algum
+   teste Go for pulado sem estar numa lista de pulos conhecidos e justificados (por exemplo os que exigem root).
+   Se o teste precisar de ajuste para rodar assim, relate para virar tarefa do papel `dados`.
+13. Comandos `docker run` de scripts e testes usam `--pull=never` com imagens locais, para que um nome de imagem
+   inexistente não seja consultado no registro (ocorrência na revisão da 040).
 
 Aceito como está: `make dev-up` gera o `.env.local` de teste quando ele não existe (0600, sem imprimir valores).
 
