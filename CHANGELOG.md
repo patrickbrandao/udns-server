@@ -33,3 +33,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Configuration: YAML errors never repeat text of the file, such as an unquoted secret read as a tag or an alias;
   `https.acme.directory` and `backup.s3.endpoint` refuse a query or fragment; URL errors show at most the scheme and
   host; an explicit `!!null` tag with a value is refused.
+- Logs: records lost by a failed write count as failed, without cut lines on a full disk; file limits hold when
+  rotation fails; long records are cut with a `truncated` mark, also to fit UDP syslog; queues are limited in memory;
+  shutdown accounts for every record; security records are never turned off; more secret names are redacted and
+  field names are unique.

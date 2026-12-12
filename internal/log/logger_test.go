@@ -100,20 +100,30 @@ func TestLoggerLevelsAndRoutes(t *testing.T) {
 }
 
 func TestSecurityDestinations(t *testing.T) {
-	service, security := newCollector(), newCollector()
-	// An empty, non-nil list turns security records off.
+	// Security records are never turned off (D-0053): an empty list uses the service
+	// destinations, and without those, the standard output.
+	service, fallback, security := newCollector(), newCollector(), newCollector()
 	l := mustNew(t, Options{Service: []Destination{DestStdout}, Security: []Destination{}, Stdout: service})
-	if l.Enabled(TypeSecurity, LevelError) {
-		t.Error("security records enabled with an empty list")
+	l.Security(LevelError, "with service")
+	l0 := mustNew(t, Options{Stdout: fallback})
+	for _, typ := range []Type{TypeService, TypeQuery, TypeDebug} {
+		if l0.Enabled(typ, LevelError) {
+			t.Errorf("%v enabled without destinations", typ)
+		}
 	}
-	l.Security(LevelError, "dropped")
+	if !l0.Enabled(TypeSecurity, LevelDebug) {
+		t.Error("security records turned off without destinations")
+	}
+	l0.Security(LevelInfo, "without destinations")
 	l2 := mustNew(t, Options{Security: []Destination{DestStdout}, Stdout: security})
 	if l2.Enabled(TypeService, LevelError) {
 		t.Error("service records enabled without destinations")
 	}
 	l2.Security(LevelWarn, "tsig refused")
-	if m := decode(t, security.wait(t, 1)[0]); m["type"] != "security" || m["level"] != "warn" {
-		t.Errorf("record = %v", m)
+	for c, msg := range map[*collector]string{service: "with service", fallback: "without destinations", security: "tsig refused"} {
+		if m := decode(t, c.wait(t, 1)[0]); m["type"] != "security" || m["msg"] != msg {
+			t.Errorf("record = %v, want %q", m, msg)
+		}
 	}
 }
 

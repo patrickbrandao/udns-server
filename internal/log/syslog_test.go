@@ -402,7 +402,7 @@ func TestConnSinkReconnects(t *testing.T) {
 		format:  func(dst []byte, r *record, _ string) []byte { return append(append(dst, r.buf...), '\n') },
 		now:     clock.Now,
 		timeout: waitTimeout,
-		report:  func(error) {},
+		c:       &counter{},
 	}
 	r := newRecord(TypeService, LevelInfo, clock.Now(), "m")
 
@@ -456,7 +456,7 @@ func TestConnSinkAbort(t *testing.T) {
 		format:  func(dst []byte, r *record, _ string) []byte { return append(dst, r.buf...) },
 		now:     clock.Now,
 		timeout: waitTimeout,
-		report:  func(error) {},
+		c:       &counter{},
 	}
 	r := newRecord(TypeService, LevelInfo, clock.Now(), "m")
 	done := make(chan error, 1)

@@ -69,7 +69,7 @@ func TestFieldKinds(t *testing.T) {
 		{NamedErr("cause", errors.New("x")), `"x"`},
 	}
 	for _, tt := range tests {
-		got := string(appendValue(nil, &tt.f))
+		got := string(appendValue(nil, &tt.f, MaxRecordSize))
 		if got != tt.want {
 			t.Errorf("%s: got %s, want %s", tt.f.Key, got, tt.want)
 		}
@@ -168,7 +168,14 @@ func TestIsSecretKey(t *testing.T) {
 	for key, want := range map[string]bool{
 		"password": true, "PASSWORD": true, "new_passwd": true, "secret": true, "x_secret": true,
 		"bearer_token": true, "cookie": true, "pw": false, "user": false, "token_id": false, "": false,
-		"secretary": false, "keys": false,
+		"secretary": false, "keys": false, "key_id": false, "zone": false, "name": false,
+		"password_hash": true, "passphrase": true, "pwd": true, "secret_key": true, "tokens": true,
+		"cookies": true, "session": true, "session_id": true, "privatekey": true, "private-key": true,
+		"PrivateKey": true, "apikey": true, "x-api-key": true, "key": true, "tsig_key": true,
+		"master_key": true, "dnssec_key": true, "credentials": true, "Set-Cookie": true,
+		"PASSWORD_CHANGED_AT": true, "private.key": true, "api key": true, "client_secret": true,
+		strings.Repeat("a", maxSecretKey): false, strings.Repeat("a", maxSecretKey+1): true,
+		strings.Repeat("_", 300) + "user": false,
 	} {
 		if got := isSecretKey(key); got != want {
 			t.Errorf("isSecretKey(%q) = %v, want %v", key, got, want)

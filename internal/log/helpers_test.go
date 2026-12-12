@@ -159,9 +159,14 @@ func shutdown(t *testing.T, l *Logger, d time.Duration) {
 	}
 }
 
+// newEvent builds a record as queued by Log.
+func newEvent(typ Type, level Level, at time.Time, msg string, fields ...Field) *event {
+	return &event{time: at, level: level, typ: typ, msg: msg, fields: fields}
+}
+
 // newRecord builds an encoded record, as the dispatcher does.
 func newRecord(typ Type, level Level, at time.Time, msg string, fields ...Field) *record {
-	r := &record{time: at, level: level, typ: typ, msg: msg, fields: fields}
-	r.buf = appendJSON(nil, r, "ns1")
+	r := &record{time: at, level: level, typ: typ}
+	r.buf = appendJSON(nil, newEvent(typ, level, at, msg, fields...), "ns1")
 	return r
 }

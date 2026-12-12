@@ -1,7 +1,6 @@
 package log
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -29,10 +28,18 @@ const (
 	segmentsByAge  = 7
 )
 
+// rotateRetry is how long the file destination waits before trying again a rotation
+// that failed. Meanwhile it writes to the active file only within the limits.
+const rotateRetry = time.Second
+
 const (
 	fileMode = 0o600 // logs hold IP addresses, which are personal data (specs/004)
 	dirMode  = 0o750
 )
+
+// errFilesFull is returned when a record does not fit in MaxSize, even after deleting
+// every rotated file that could be deleted.
+var errFilesFull = errors.New("log: the log files reached log.file.max_size")
 
 func fileSlot(t Type) int {
 	switch t {
@@ -46,15 +53,20 @@ func fileSlot(t Type) int {
 
 // activeFile is the file being written for one log type.
 type activeFile struct {
-	base  string
-	f     *os.File
-	bw    *bufio.Writer
-	size  int64
-	start time.Time // time of the oldest record in the file
+	base    string
+	f       *os.File
+	buf     []byte // records not yet written to f
+	pending int    // records in buf
+	size    int64  // bytes in the file and in buf
+	start   time.Time
+
+	rotateErr error     // error of the last rotation, or nil
+	retryAt   time.Time // when a failed rotation is tried again
 }
 
 type rotatedFile struct {
 	name  string
+	base  string
 	size  int64
 	start time.Time
 }
@@ -62,8 +74,12 @@ type rotatedFile struct {
 // fileSink writes one file per log type, in Dir, and keeps them within MaxSize bytes
 // in total and MaxAge of age. The active file of a type is renamed to
 // <type>-<time of its oldest record>.log when it reaches its segment size or age.
-// Rotated files are deleted, oldest first, when the total passes MaxSize, and when
-// their oldest record is MaxAge old.
+// Rotated files are deleted when their oldest record is MaxAge old, and when a new
+// record would pass MaxSize: first the oldest query and debug files, then the oldest
+// service files, so that a flood of queries does not delete the security records.
+//
+// The limits hold even when rotation or deletion fails, such as in a read-only
+// folder: a record that would pass them is not written and counts as failed.
 type fileSink struct {
 	dir     string
 	maxSize int64
@@ -71,11 +87,14 @@ type fileSink struct {
 	segSize int64
 	segAge  time.Duration
 	now     func() time.Time
-	report  func(error)
+	c       *counter
+	// rename and remove are os.Rename and os.Remove; tests make them fail.
+	rename func(oldpath, newpath string) error
+	remove func(name string) error
 
 	files   [len(fileBases)]activeFile
 	rotated []rotatedFile // sorted by start
-	total   int64         // bytes of active and rotated files
+	total   int64         // bytes of active and rotated files, buffers included
 }
 
 func newFileSink(opts FileOptions, now func() time.Time) (*fileSink, error) {
@@ -98,7 +117,9 @@ func newFileSink(opts FileOptions, now func() time.Time) (*fileSink, error) {
 		segSize: max(opts.MaxSize/segmentsBySize, 1),
 		segAge:  max(opts.MaxAge/segmentsByAge, time.Nanosecond),
 		now:     now,
-		report:  func(error) {},
+		c:       &counter{},
+		rename:  os.Rename,
+		remove:  os.Remove,
 	}
 	for i, b := range fileBases {
 		s.files[i].base = b
@@ -113,7 +134,7 @@ func newFileSink(opts FileOptions, now func() time.Time) (*fileSink, error) {
 	return s, nil
 }
 
-func (s *fileSink) setReport(f func(error)) { s.report = f }
+func (s *fileSink) setCounter(c *counter) { s.c = c }
 
 // scan finds the rotated files of earlier runs and rotates the active files left by
 // them, so that all old records count against the limits.
@@ -126,7 +147,7 @@ func (s *fileSink) scan() error {
 		if !e.Type().IsRegular() {
 			continue
 		}
-		start, ok := parseRotatedName(e.Name())
+		base, start, ok := parseRotatedName(e.Name())
 		if !ok {
 			continue
 		}
@@ -134,7 +155,7 @@ func (s *fileSink) scan() error {
 		if err != nil {
 			continue
 		}
-		s.addRotated(rotatedFile{name: e.Name(), size: info.Size(), start: start})
+		s.addRotated(rotatedFile{name: e.Name(), base: base, size: info.Size(), start: start})
 		s.total += info.Size()
 	}
 	for i := range s.files {
@@ -154,8 +175,8 @@ func (s *fileSink) scan() error {
 	return nil
 }
 
-// parseRotatedName returns the time in the name of a rotated file.
-func parseRotatedName(name string) (time.Time, bool) {
+// parseRotatedName returns the type and the time in the name of a rotated file.
+func parseRotatedName(name string) (string, time.Time, bool) {
 	for _, b := range fileBases {
 		rest, ok := strings.CutPrefix(name, b+"-")
 		if !ok {
@@ -163,18 +184,18 @@ func parseRotatedName(name string) (time.Time, bool) {
 		}
 		rest, ok = strings.CutSuffix(rest, ".log")
 		if !ok || len(rest) < len(rotatedLayout) {
-			return time.Time{}, false
+			return "", time.Time{}, false
 		}
 		if extra := rest[len(rotatedLayout):]; extra != "" {
 			n, ok := strings.CutPrefix(extra, "-")
 			if _, err := strconv.ParseUint(n, 10, 32); !ok || err != nil {
-				return time.Time{}, false
+				return "", time.Time{}, false
 			}
 		}
 		t, err := time.Parse(rotatedLayout, rest[:len(rotatedLayout)])
-		return t, err == nil
+		return b, t, err == nil
 	}
-	return time.Time{}, false
+	return "", time.Time{}, false
 }
 
 // firstRecordTime reads the time of the first record of a log file, or returns
@@ -205,30 +226,65 @@ func firstRecordTime(path string, fallback time.Time) time.Time {
 func (s *fileSink) write(r *record) error {
 	a := &s.files[fileSlot(r.typ)]
 	n := int64(len(r.buf) + 1)
-	now := s.now()
-	if a.size > 0 && (a.size+n > s.segSize || now.Sub(a.start) >= s.segAge) {
-		s.report(s.rotate(a))
-		s.prune(now)
+	if err := s.prepare(a, n, s.now()); err != nil {
+		s.c.fail(1, err)
+		return err
+	}
+	if len(a.buf) > 0 && len(a.buf)+int(n) > writeBufferSize {
+		_ = s.flushFile(a)
 	}
 	if a.f == nil {
 		if err := s.open(a); err != nil {
+			s.c.fail(1, err)
 			return err
 		}
 	}
 	if a.size == 0 {
 		a.start = r.time
 	}
-	_, _ = a.bw.Write(r.buf)
-	if err := a.bw.WriteByte('\n'); err != nil {
-		s.closeActive(a)
-		return err
-	}
+	a.buf = append(a.buf, r.buf...)
+	a.buf = append(a.buf, '\n')
+	a.pending++
 	a.size += n
 	s.total += n
-	if s.total > s.maxSize {
-		s.pruneSize()
+	if len(a.buf) >= writeBufferSize {
+		return s.flushFile(a)
 	}
 	return nil
+}
+
+// prepare rotates the active file when it reaches its segment, and makes room for n
+// more bytes. It returns an error when the record would pass the limits.
+func (s *fileSink) prepare(a *activeFile, n int64, now time.Time) error {
+	if a.size > 0 && (a.size+n > s.segSize || now.Sub(a.start) >= s.segAge) && !now.Before(a.retryAt) {
+		s.tryRotate(a, now)
+		s.prune(now)
+	}
+	s.makeRoom(n)
+	switch {
+	case s.total+n > s.maxSize && a.rotateErr != nil:
+		return fmt.Errorf("%w; rotation of %s.log failed: %w", errFilesFull, a.base, a.rotateErr)
+	case s.total+n > s.maxSize:
+		return errFilesFull
+	case a.size > 0 && now.Sub(a.start) >= s.maxAge:
+		// Only when rotation keeps failing: the file would hold records older than
+		// MaxAge.
+		return fmt.Errorf("log: %s.log reached log.file.max_age and cannot be rotated: %w", a.base, a.rotateErr)
+	}
+	return nil
+}
+
+// tryRotate rotates a and keeps the error of a failed rotation, so that it is tried
+// again only after rotateRetry.
+func (s *fileSink) tryRotate(a *activeFile, now time.Time) {
+	if err := s.rotate(a); err != nil {
+		a.rotateErr = err
+		a.retryAt = now.Add(rotateRetry)
+		s.c.report(err)
+		return
+	}
+	a.rotateErr = nil
+	a.retryAt = time.Time{}
 }
 
 func (s *fileSink) open(a *activeFile) error {
@@ -242,47 +298,99 @@ func (s *fileSink) open(a *activeFile) error {
 		_ = f.Close()
 		return err
 	}
-	// A file that appeared since the last rotation is kept and counted.
-	s.total += info.Size() - a.size
-	a.size = info.Size()
+	// The file may have changed since the last rotation, such as removed by someone
+	// else: count what is there now.
+	size := info.Size() + int64(len(a.buf))
+	s.total += size - a.size
+	a.size = size
 	a.f = f
-	if a.bw == nil {
-		a.bw = bufio.NewWriterSize(f, 64<<10)
-	} else {
-		a.bw.Reset(f)
+	if a.size == 0 {
+		a.rotateErr = nil
+		a.retryAt = time.Time{}
 	}
 	return nil
 }
 
-// closeActive closes the file of a after an error. Buffered data is lost; the next
-// record opens the file again.
+// flushFile writes the buffer of a and counts its records.
+func (s *fileSink) flushFile(a *activeFile) error {
+	if len(a.buf) == 0 {
+		return nil
+	}
+	if a.f == nil {
+		if err := s.open(a); err != nil {
+			return s.lose(a, 0, err)
+		}
+	}
+	n, err := a.f.Write(a.buf)
+	if err != nil {
+		return s.lose(a, n, err)
+	}
+	s.c.ok(a.pending)
+	s.resetBuffer(a)
+	return nil
+}
+
+// lose handles a failed write of the buffer of a, of which n bytes reached the file:
+// the complete lines count as written, the others as failed, and a line cut by the
+// error, such as by a full disk, is removed from the file. The file is closed; the
+// next record opens it again.
+func (s *fileSink) lose(a *activeFile, n int, err error) error {
+	n = min(max(n, 0), len(a.buf))
+	keep := bytes.LastIndexByte(a.buf[:n], '\n') + 1
+	written := bytes.Count(a.buf[:keep], []byte{'\n'})
+	if keep < n && a.f != nil {
+		before := a.size - int64(len(a.buf)) // size of the file before this write
+		if terr := a.f.Truncate(before + int64(keep)); terr != nil {
+			s.c.report(terr)
+		}
+	}
+	lost := int64(len(a.buf) - keep)
+	a.size -= lost
+	s.total -= lost
+	s.c.ok(written)
+	s.c.fail(a.pending-written, err)
+	s.resetBuffer(a)
+	s.closeActive(a)
+	return err
+}
+
+func (s *fileSink) resetBuffer(a *activeFile) {
+	a.buf = a.buf[:0]
+	a.pending = 0
+	if cap(a.buf) > writeBufferSize+MaxRecordSize {
+		a.buf = nil
+	}
+}
+
+// closeActive closes the file of a. Its buffer must be empty.
 func (s *fileSink) closeActive(a *activeFile) {
 	if a.f != nil {
-		_ = a.f.Close()
+		if err := a.f.Close(); err != nil {
+			s.c.report(err)
+		}
 		a.f = nil
 	}
 }
 
-// rotate closes the active file of a and renames it after its oldest record.
+// rotate writes and closes the active file of a and renames it after its oldest
+// record.
 func (s *fileSink) rotate(a *activeFile) error {
 	if a.f != nil {
-		err := a.bw.Flush()
-		if cerr := a.f.Close(); err == nil {
-			err = cerr
-		}
-		a.f = nil
-		if err != nil {
-			return err
-		}
+		_ = s.flushFile(a) // lost records are counted; the file can still be rotated
+		s.closeActive(a)
+	}
+	if a.size == 0 {
+		a.start = time.Time{}
+		return nil
 	}
 	name := a.base + "-" + a.start.UTC().Format(rotatedLayout) + ".log"
 	for i := 1; fileExists(filepath.Join(s.dir, name)); i++ {
 		name = a.base + "-" + a.start.UTC().Format(rotatedLayout) + "-" + strconv.Itoa(i) + ".log"
 	}
-	if err := os.Rename(filepath.Join(s.dir, a.base+".log"), filepath.Join(s.dir, name)); err != nil {
+	if err := s.rename(filepath.Join(s.dir, a.base+".log"), filepath.Join(s.dir, name)); err != nil {
 		return err
 	}
-	s.addRotated(rotatedFile{name: name, size: a.size, start: a.start})
+	s.addRotated(rotatedFile{name: name, base: a.base, size: a.size, start: a.start})
 	a.size = 0
 	a.start = time.Time{}
 	return nil
@@ -302,39 +410,51 @@ func (s *fileSink) addRotated(f rotatedFile) {
 	s.rotated[i] = f
 }
 
-// prune deletes rotated files whose oldest record is MaxAge old, then the oldest
-// files while the total passes MaxSize.
+// prune deletes rotated files whose oldest record is MaxAge old, then rotated files
+// while the total passes MaxSize.
 func (s *fileSink) prune(now time.Time) {
 	for len(s.rotated) > 0 && now.Sub(s.rotated[0].start) >= s.maxAge {
-		s.deleteOldest()
+		if !s.deleteRotated(0) {
+			break
+		}
 	}
-	s.pruneSize()
+	s.makeRoom(0)
 }
 
-func (s *fileSink) pruneSize() {
-	for s.total > s.maxSize && len(s.rotated) > 0 {
-		s.deleteOldest()
+// makeRoom deletes rotated files until n more bytes fit in MaxSize: the oldest query
+// and debug files first, then the oldest service files.
+func (s *fileSink) makeRoom(n int64) {
+	for s.total+n > s.maxSize && len(s.rotated) > 0 {
+		i := 0
+		for j, f := range s.rotated {
+			if f.base != fileBases[0] {
+				i = j
+				break
+			}
+		}
+		if !s.deleteRotated(i) {
+			return
+		}
 	}
 }
 
-func (s *fileSink) deleteOldest() {
-	f := s.rotated[0]
-	if err := os.Remove(filepath.Join(s.dir, f.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		s.report(err)
+// deleteRotated deletes the rotated file i. It reports false when the file could not
+// be deleted: the file stays counted, so that the limits keep holding.
+func (s *fileSink) deleteRotated(i int) bool {
+	f := s.rotated[i]
+	if err := s.remove(filepath.Join(s.dir, f.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.c.report(err)
+		return false
 	}
-	s.rotated = s.rotated[1:]
+	s.rotated = append(s.rotated[:i], s.rotated[i+1:]...)
 	s.total -= f.size
+	return true
 }
 
 func (s *fileSink) flush() error {
 	var errs []error
 	for i := range s.files {
-		a := &s.files[i]
-		if a.f == nil {
-			continue
-		}
-		if err := a.bw.Flush(); err != nil {
-			s.closeActive(a)
+		if err := s.flushFile(&s.files[i]); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -347,8 +467,8 @@ func (s *fileSink) maintain() {
 	now := s.now()
 	for i := range s.files {
 		a := &s.files[i]
-		if a.size > 0 && now.Sub(a.start) >= s.segAge {
-			s.report(s.rotate(a))
+		if a.size > 0 && now.Sub(a.start) >= s.segAge && !now.Before(a.retryAt) {
+			s.tryRotate(a, now)
 		}
 	}
 	s.prune(now)
@@ -357,13 +477,7 @@ func (s *fileSink) maintain() {
 func (s *fileSink) close() error {
 	err := s.flush()
 	for i := range s.files {
-		a := &s.files[i]
-		if a.f != nil {
-			if cerr := a.f.Close(); err == nil {
-				err = cerr
-			}
-			a.f = nil
-		}
+		s.closeActive(&s.files[i])
 	}
 	return err
 }

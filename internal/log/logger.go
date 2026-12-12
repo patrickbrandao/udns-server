@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,13 +30,48 @@ const (
 	DefaultFileMaxAge = 7 * 24 * time.Hour
 )
 
+// Memory limits of the queues, in bytes. A queue takes a record only if it fits both
+// in the capacity, in records, and in the memory limit; otherwise the record is
+// discarded and counted. With every destination stuck and every queue full, the
+// records held by the logger take at most
+//
+//	GeneralQueueMemory + SecurityQueueMemory +
+//	destinations × (OutputQueueMemory + OutputSecurityMemory)
+//
+// that is, 36 MiB with the four destinations in use.
+const (
+	// GeneralQueueMemory limits the general queue. A record counts its message, its
+	// fields with their keys and strings, and a fixed overhead.
+	GeneralQueueMemory = 16 << 20
+	// SecurityQueueMemory limits the security queue.
+	SecurityQueueMemory = 4 << 20
+	// OutputQueueMemory limits the general part of each output queue. A record counts
+	// its encoded line and a fixed overhead.
+	OutputQueueMemory = 2 << 20
+	// OutputSecurityMemory limits the security part of each output queue.
+	OutputSecurityMemory = 2 << 20
+)
+
 // defaultMaintainInterval is how often the file destination checks file age.
 const defaultMaintainInterval = time.Minute
 
-// maxPooledBuffer is the largest encoded buffer kept for reuse.
-const maxPooledBuffer = 64 << 10
+// Pooled objects larger than these are not kept for reuse, so that the pools hold
+// little memory after a burst of large records.
+const (
+	maxPooledBuffer = 8 << 10
+	maxPooledFields = 32
+)
 
-// Options configure a Logger. The zero value writes nothing.
+// Memory counted for each record besides its strings and its encoded line: the size of
+// the structures and of one Field, rounded up (checked by a test).
+const (
+	eventOverhead  = 96
+	recordOverhead = 80
+	fieldSize      = 56
+)
+
+// Options configure a Logger. The zero value writes nothing but security records,
+// which go to the standard output.
 type Options struct {
 	// Server is the server name, written in every record (field "server") and used as
 	// HOSTNAME by the remote syslog. Empty uses the host name.
@@ -46,8 +82,9 @@ type Options struct {
 
 	// Destinations of each record type. An empty list turns the type off.
 	Service, Query, Debug []Destination
-	// Security lists the destinations of security records. Nil uses the destinations
-	// of service records; an empty non-nil list turns security records off.
+	// Security lists the destinations of security records. Security records are never
+	// turned off: an empty list uses the destinations of service records, and when
+	// those are empty too, the standard output (D-0053).
 	Security []Destination
 
 	// File configures the file destination.
@@ -70,6 +107,8 @@ type Options struct {
 	// holdGeneral, when not nil, keeps the general dispatcher from starting until it is
 	// closed. Tests use it to fill the general queue.
 	holdGeneral chan struct{}
+	// Memory limits; zero uses the constants above. Tests use smaller ones.
+	generalMemory, securityMemory, outputMemory, outputSecurityMemory int64
 }
 
 // FileOptions configure the file destination.
@@ -110,23 +149,26 @@ type Stats struct {
 
 // QueueStats counts the records of an entry queue.
 type QueueStats struct {
-	// Dropped counts records discarded because the queue was full or the logger was
-	// closed.
+	// Dropped counts records discarded because the queue was full, in records or in
+	// memory, or because the logger was closed.
 	Dropped uint64
 	// Len and Cap are the records waiting and the capacity.
 	Len, Cap int
 }
 
-// DestinationStats counts the records of a destination.
+// DestinationStats counts the records of a destination. Once Shutdown returns nil,
+// every record handed to the destination is in exactly one of Written, Dropped and
+// Failed.
 type DestinationStats struct {
 	Destination Destination
-	// Written counts records handed to the destination without error.
+	// Written counts records that reached the destination: for the file and the
+	// standard output, records whose buffer was written without error.
 	Written uint64
-	// Dropped counts records discarded because the output queue was full, or because
-	// the shutdown deadline passed before they were written.
+	// Dropped counts records discarded because the output queue was full, in records
+	// or in memory, or because the shutdown deadline passed before they were written.
 	Dropped uint64
-	// Failed counts records lost because the destination returned an error or was
-	// unavailable.
+	// Failed counts records lost because the destination returned an error, was
+	// unavailable or reached its limits.
 	Failed uint64
 	// Len and Cap are the records waiting and the capacity, both parts together.
 	Len, Cap int
@@ -134,21 +176,54 @@ type DestinationStats struct {
 	LastError string
 }
 
-// record is one log record. It is pooled: the dispatcher encodes it into buf, and the
-// last output that writes it returns it to the pool.
-type record struct {
+// event is a record not yet encoded, as queued by Log. It is pooled.
+type event struct {
 	time   time.Time
 	msg    string
 	fields []Field
-	buf    []byte
-	refs   atomic.Int64
+	size   int64 // memory charged to the entry queue
 	level  Level
 	typ    Type
 }
 
+// record is an encoded record. The dispatcher encodes an event into buf and hands the
+// record to every output of its type; the last output that writes it returns it to
+// the pool.
+type record struct {
+	time  time.Time
+	buf   []byte
+	refs  atomic.Int64
+	level Level
+	typ   Type
+}
+
+// queue is an entry queue.
 type queue struct {
-	ch      chan *record
+	ch      chan *event
+	bytes   atomic.Int64 // memory charged by the records in ch and by Log calls on their way
+	limit   int64
 	dropped atomic.Uint64
+}
+
+// charge reserves size bytes of the queue memory and returns the amount reserved. A
+// record larger than the whole limit is charged as the limit, so that only an empty
+// queue takes it.
+func (q *queue) charge(size int64) (int64, bool) {
+	size = min(size, q.limit)
+	if q.bytes.Add(size) > q.limit {
+		q.bytes.Add(-size)
+		return 0, false
+	}
+	return size, true
+}
+
+// eventSize is the memory counted for a record in an entry queue.
+func eventSize(msg string, fields []Field) int64 {
+	n := eventOverhead + len(msg) + len(fields)*fieldSize
+	for i := range fields {
+		n += len(fields[i].Key) + len(fields[i].str)
+	}
+	return int64(n)
 }
 
 // Logger writes records to the queues. Its methods are safe for concurrent use, and
@@ -161,13 +236,13 @@ type Logger struct {
 	outputs []*output
 
 	general, security queue
-	pool              sync.Pool
+	events, records   sync.Pool
 
 	closed       atomic.Bool
 	stop         chan struct{}
 	dispatched   chan struct{}
+	finished     chan struct{}
 	shutdownOnce sync.Once
-	stopOutputs  sync.Once
 }
 
 // New validates the options, opens the destinations and starts the queues. Network
@@ -183,8 +258,11 @@ func New(opts Options) (*Logger, error) {
 	if opts.Server == "" {
 		opts.Server, _ = os.Hostname()
 	}
-	if opts.Security == nil {
+	if len(opts.Security) == 0 {
 		opts.Security = opts.Service
+	}
+	if len(opts.Security) == 0 {
+		opts.Security = []Destination{DestStdout}
 	}
 	if opts.maintainInterval <= 0 {
 		opts.maintainInterval = defaultMaintainInterval
@@ -201,14 +279,22 @@ func New(opts Options) (*Logger, error) {
 	l := &Logger{
 		server:     opts.Server,
 		now:        opts.Now,
-		general:    queue{ch: make(chan *record, generalCap)},
-		security:   queue{ch: make(chan *record, securityCap)},
+		general:    queue{ch: make(chan *event, generalCap), limit: orDefault64(opts.generalMemory, GeneralQueueMemory)},
+		security:   queue{ch: make(chan *event, securityCap), limit: orDefault64(opts.securityMemory, SecurityQueueMemory)},
 		stop:       make(chan struct{}),
 		dispatched: make(chan struct{}),
+		finished:   make(chan struct{}),
 	}
-	l.pool.New = func() any { return new(record) }
+	l.events.New = func() any { return new(event) }
+	l.records.New = func() any { return new(record) }
 	l.level.Store(int32(opts.Level))
 
+	limits := partLimits{
+		general:     outputCap,
+		security:    securityCap,
+		generalMem:  orDefault64(opts.outputMemory, OutputQueueMemory),
+		securityMem: orDefault64(opts.outputSecurityMemory, OutputSecurityMemory),
+	}
 	byDest := map[Destination]*output{}
 	lists := [numTypes][]Destination{
 		TypeService:  opts.Service,
@@ -225,7 +311,7 @@ func New(opts Options) (*Logger, error) {
 					l.closeOutputs()
 					return nil, err
 				}
-				o = newOutput(d, s, outputCap, securityCap, interval, l.release)
+				o = newOutput(d, s, limits, interval, l.release)
 				byDest[d] = o
 				l.outputs = append(l.outputs, o)
 			}
@@ -250,6 +336,13 @@ func New(opts Options) (*Logger, error) {
 }
 
 func orDefault(v, def int) int {
+	if v == 0 {
+		return def
+	}
+	return v
+}
+
+func orDefault64(v, def int64) int64 {
 	if v == 0 {
 		return def
 	}
@@ -314,8 +407,8 @@ func (l *Logger) Enabled(t Type, level Level) bool {
 	return t != TypeService || level >= Level(l.level.Load())
 }
 
-// Log queues a record. It never blocks: with the queue full, or after Shutdown, the
-// record is discarded and counted.
+// Log queues a record. It never blocks: with the queue full, in records or in memory,
+// or after Shutdown, the record is discarded and counted.
 func (l *Logger) Log(t Type, level Level, msg string, fields ...Field) {
 	if !l.Enabled(t, level) {
 		return
@@ -328,17 +421,32 @@ func (l *Logger) Log(t Type, level Level, msg string, fields ...Field) {
 		q.dropped.Add(1)
 		return
 	}
-	r, _ := l.pool.Get().(*record)
-	r.time = l.now()
-	r.level = level
-	r.typ = t
-	r.msg = msg
-	r.fields = append(r.fields[:0], fields...)
-	select {
-	case q.ch <- r:
-	default:
+	// The charge comes before the second check for Shutdown: the dispatcher drains the
+	// queue until nothing is charged, so a record accepted here is never left behind.
+	// After Shutdown, the first check keeps new calls from charging the queue.
+	size, ok := q.charge(eventSize(msg, fields))
+	if !ok {
 		q.dropped.Add(1)
-		l.put(r)
+		return
+	}
+	if l.closed.Load() {
+		q.bytes.Add(-size)
+		q.dropped.Add(1)
+		return
+	}
+	e, _ := l.events.Get().(*event)
+	e.time = l.now()
+	e.level = level
+	e.typ = t
+	e.msg = msg
+	e.fields = append(e.fields[:0], fields...)
+	e.size = size
+	select {
+	case q.ch <- e:
+	default:
+		q.bytes.Add(-size)
+		q.dropped.Add(1)
+		l.putEvent(e)
 	}
 }
 
@@ -363,6 +471,7 @@ func (l *Logger) Security(level Level, msg string, fields ...Field) {
 // Shutdown; then it drains q and returns.
 func (l *Logger) dispatch(q *queue, security bool, hold chan struct{}, wg *sync.WaitGroup) {
 	defer wg.Done()
+	var enc encoder
 	if hold != nil {
 		select {
 		case <-hold:
@@ -371,56 +480,68 @@ func (l *Logger) dispatch(q *queue, security bool, hold chan struct{}, wg *sync.
 	}
 	for {
 		select {
-		case r := <-q.ch:
-			l.route(r, security)
+		case e := <-q.ch:
+			l.route(&enc, q, e, security)
 		case <-l.stop:
+			// A Log call that saw no Shutdown may still be on its way to the queue; it
+			// has charged the queue, so the queue is done when it is empty and nothing
+			// is charged. Log calls never block, so the wait is short.
 			for {
 				select {
-				case r := <-q.ch:
-					l.route(r, security)
+				case e := <-q.ch:
+					l.route(&enc, q, e, security)
 				default:
-					return
+					if q.bytes.Load() == 0 {
+						return
+					}
+					runtime.Gosched()
 				}
 			}
 		}
 	}
 }
 
-// route encodes r and hands it to every output of its type.
-func (l *Logger) route(r *record, security bool) {
-	outs := l.routes[r.typ]
-	r.buf = appendJSON(r.buf[:0], r, l.server)
-	r.msg = ""
-	clear(r.fields)
-	r.fields = r.fields[:0]
+// route encodes e and hands it to every output of its type.
+func (l *Logger) route(enc *encoder, q *queue, e *event, security bool) {
+	outs := l.routes[e.typ]
+	r, _ := l.records.Get().(*record)
+	r.time, r.level, r.typ = e.time, e.level, e.typ
+	r.buf = enc.encode(r.buf[:0], e, l.server, MaxRecordSize)
+	q.bytes.Add(-e.size)
+	l.putEvent(e)
 	r.refs.Store(int64(len(outs)))
 	for _, o := range outs {
 		o.enqueue(r, security)
 	}
 }
 
+func (l *Logger) putEvent(e *event) {
+	e.msg = ""
+	clear(e.fields)
+	e.fields = e.fields[:0]
+	if cap(e.fields) > maxPooledFields {
+		e.fields = nil
+	}
+	l.events.Put(e)
+}
+
 // release is called by each output when it is done with r.
 func (l *Logger) release(r *record) {
 	if r.refs.Add(-1) == 0 {
-		l.put(r)
+		if cap(r.buf) > maxPooledBuffer {
+			r.buf = nil
+		}
+		r.buf = r.buf[:0]
+		l.records.Put(r)
 	}
-}
-
-func (l *Logger) put(r *record) {
-	r.msg = ""
-	clear(r.fields)
-	r.fields = r.fields[:0]
-	if cap(r.buf) > maxPooledBuffer {
-		r.buf = nil
-	}
-	r.buf = r.buf[:0]
-	l.pool.Put(r)
 }
 
 // Shutdown stops accepting records and drains the queues until they are empty or ctx
 // ends, then closes the destinations. The server calls it with FlushTimeout. When ctx
 // ends first, the destinations still writing are interrupted where possible, their
-// remaining records are counted as dropped, and ctx's error is returned.
+// remaining records are counted as dropped, and ctx's error is returned; the
+// destinations are still flushed and closed, in the background, as soon as they can.
+// Shutdown may be called more than once, also concurrently.
 func (l *Logger) Shutdown(ctx context.Context) error {
 	if l == nil {
 		return nil
@@ -428,27 +549,32 @@ func (l *Logger) Shutdown(ctx context.Context) error {
 	l.shutdownOnce.Do(func() {
 		l.closed.Store(true)
 		close(l.stop)
+		go l.finish()
 	})
 	select {
-	case <-l.dispatched:
+	case <-l.finished:
+		return nil
+	default:
+	}
+	select {
+	case <-l.finished:
+		return nil
 	case <-ctx.Done():
 		l.abort()
 		return ctx.Err()
 	}
-	l.stopOutputs.Do(func() {
-		for _, o := range l.outputs {
-			close(o.stop)
-		}
-	})
+}
+
+// finish waits for the dispatchers, then stops the outputs and waits for them.
+func (l *Logger) finish() {
+	<-l.dispatched
 	for _, o := range l.outputs {
-		select {
-		case <-o.done:
-		case <-ctx.Done():
-			l.abort()
-			return ctx.Err()
-		}
+		close(o.stop)
 	}
-	return nil
+	for _, o := range l.outputs {
+		<-o.done
+	}
+	close(l.finished)
 }
 
 func (l *Logger) abort() {

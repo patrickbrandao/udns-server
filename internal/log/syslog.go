@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -28,6 +29,21 @@ const (
 	syslogTimeout    = 5 * time.Second
 	syslogMinBackoff = time.Second
 	syslogMaxBackoff = 30 * time.Second
+)
+
+// Datagram limits. A message longer than the limit of its datagram socket is cut, with
+// the mark of MaxRecordSize, instead of being lost.
+const (
+	// syslogUDPMaxSize is the largest UDP message: all syslog receivers should accept
+	// 2048 octets (RFC 5426, section 3.2).
+	syslogUDPMaxSize = 2048
+	// syslogMinDatagram is the smallest limit: every IPv4 receiver must accept 480
+	// octets (RFC 5426, section 3.2).
+	syslogMinDatagram = 480
+	// syslogLocalMaxSize is the first limit of the local datagram socket, which has no
+	// standard size. When the system refuses a message as too long (EMSGSIZE), the
+	// limit is halved, down to syslogMinDatagram, and the message is sent again.
+	syslogLocalMaxSize = MaxRecordSize + 1024
 )
 
 // localSyslogPaths are the usual syslog sockets on Linux and BSD systems.
@@ -66,34 +82,72 @@ type connSink struct {
 	format  func(dst []byte, r *record, network string) []byte
 	now     func() time.Time
 	timeout time.Duration
-	report  func(error)
+	c       *counter
 
 	mu      sync.Mutex
 	conn    net.Conn
 	aborted bool
 
-	retryAt time.Time
-	backoff time.Duration
-	lastErr error
-	buf     []byte
+	retryAt     time.Time
+	backoff     time.Duration
+	lastErr     error
+	maxDatagram int // limit of a datagram socket, set on the first connection
+	buf         []byte
 }
 
-func (s *connSink) setReport(f func(error)) { s.report = f }
+func (s *connSink) setCounter(c *counter) { s.c = c }
 
 func (s *connSink) write(r *record) error {
+	err := s.send(r)
+	if err != nil {
+		s.c.fail(1, err)
+	} else {
+		s.c.ok(1)
+	}
+	if cap(s.buf) > maxPooledBuffer {
+		s.buf = nil
+	}
+	return err
+}
+
+func (s *connSink) send(r *record) error {
 	c, err := s.connect()
 	if err != nil {
 		return err
 	}
-	s.buf = s.format(s.buf[:0], r, s.network)
-	_ = c.SetWriteDeadline(time.Now().Add(s.timeout))
-	if _, err := c.Write(s.buf); err != nil {
+	for {
+		s.buf = s.format(s.buf[:0], r, s.network)
+		datagram := isDatagram(s.network)
+		if datagram && len(s.buf) > s.maxDatagram {
+			// Datagram formats end with the record: cut it to the room left by the
+			// header.
+			header := len(s.buf) - len(r.buf)
+			s.buf = cutJSON(s.buf, header, max(s.maxDatagram-header, len(`{"truncated":true}`)))
+		}
+		_ = c.SetWriteDeadline(time.Now().Add(s.timeout))
+		_, err := c.Write(s.buf)
+		switch {
+		case err == nil:
+			s.backoff = 0
+			return nil
+		case datagram && errors.Is(err, syscall.ENOBUFS):
+			// The receiver or the network is busy: this record is lost, but the
+			// destination is not down.
+			return err
+		case datagram && errors.Is(err, syscall.EMSGSIZE):
+			// Too long for this socket: not a connection failure.
+			if len(s.buf) <= syslogMinDatagram {
+				return err
+			}
+			s.maxDatagram = max(min(s.maxDatagram, len(s.buf))/2, syslogMinDatagram)
+			continue
+		}
 		s.disconnect(c, err)
 		return err
 	}
-	s.backoff = 0
-	return nil
 }
+
+func isDatagram(network string) bool { return network == "udp" || network == "unixgram" }
 
 func (s *connSink) connect() (net.Conn, error) {
 	s.mu.Lock()
@@ -122,6 +176,12 @@ func (s *connSink) connect() (net.Conn, error) {
 		return nil, errAborted
 	}
 	s.conn, s.network = c, network
+	if s.maxDatagram == 0 {
+		s.maxDatagram = syslogLocalMaxSize
+		if network == "udp" {
+			s.maxDatagram = syslogUDPMaxSize
+		}
+	}
 	return c, nil
 }
 
@@ -177,7 +237,7 @@ func newLocalSyslogSink(opts SyslogOptions, now func() time.Time) *connSink {
 	return &connSink{
 		now:     now,
 		timeout: syslogTimeout,
-		report:  func(error) {},
+		c:       &counter{},
 		dial: func(ctx context.Context) (net.Conn, string, error) {
 			var d net.Dialer
 			var errs []error
@@ -275,7 +335,7 @@ func newRemoteSyslogSink(opts RemoteOptions, server string, now func() time.Time
 		network: ra.scheme,
 		now:     now,
 		timeout: syslogTimeout,
-		report:  func(error) {},
+		c:       &counter{},
 		dial: func(ctx context.Context) (net.Conn, string, error) {
 			if ra.scheme == "tls" {
 				d := tls.Dialer{Config: tlsConf}

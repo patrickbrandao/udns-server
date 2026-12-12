@@ -8,6 +8,11 @@
 // type. Each destination writes from its own goroutine, so a slow or stuck destination
 // only fills its own output queue and never delays the others, nor the caller.
 //
+// Every queue is limited in records and in memory, and a record is at most
+// MaxRecordSize long, so the memory of the logs stays bounded with any destination
+// stuck. Every record is counted once: dropped by a queue, or written or failed by its
+// destination.
+//
 // Destinations are a file per log type with rotation by size and age, the local syslog
 // socket, a remote syslog server (RFC 5424 over UDP, TCP or TLS) and the standard output.
 //

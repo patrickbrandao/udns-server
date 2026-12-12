@@ -79,16 +79,17 @@ func reportDropped(b *testing.B, l *Logger) {
 
 // BenchmarkEncode measures the encoding done by the dispatcher.
 func BenchmarkEncode(b *testing.B) {
-	r := &record{time: time.Now(), level: LevelInfo, typ: TypeQuery, msg: "query", fields: []Field{
+	e := &event{time: time.Now(), level: LevelInfo, typ: TypeQuery, msg: "query", fields: []Field{
 		IP("source", netip.MustParseAddr("2001:db8::53")), Int("port", 53124), String("transport", "udp"),
 		String("zone", "example.com."), String("name", "www.example.com."), String("qtype", "AAAA"),
 		String("rcode", "NOERROR"), Int("size", 128), Duration("duration_ms", 42*time.Microsecond),
 		String("view", "default"),
 	}}
 	var buf []byte
+	var enc encoder
 	b.ReportAllocs()
 	for b.Loop() {
-		buf = appendJSON(buf[:0], r, "ns1")
+		buf = enc.encode(buf[:0], e, "ns1", MaxRecordSize)
 	}
 	b.SetBytes(int64(len(buf)))
 }

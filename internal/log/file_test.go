@@ -41,11 +41,7 @@ func newTestFileSink(t *testing.T, dir string, maxSize int64, maxAge time.Durati
 		t.Fatal(err)
 	}
 	var errs []error
-	s.setReport(func(err error) {
-		if err != nil {
-			errs = append(errs, err)
-		}
-	})
+	s.setCounter(&counter{onError: func(err error) { errs = append(errs, err) }})
 	t.Cleanup(func() { _ = s.close() })
 	return s, &errs
 }
@@ -247,7 +243,7 @@ func TestFileNameCollision(t *testing.T) {
 		t.Fatalf("files = %v, want %v", names, want)
 	}
 	for _, n := range names[:3] {
-		if at, ok := parseRotatedName(n); !ok || !at.Equal(clock.Now()) {
+		if base, at, ok := parseRotatedName(n); !ok || base != "service" || !at.Equal(clock.Now()) {
 			t.Errorf("parseRotatedName(%q) = %v, %v", n, at, ok)
 		}
 	}
@@ -264,7 +260,7 @@ func TestParseRotatedName(t *testing.T) {
 		"service-20261311T120000.000000000Z.log":  false,
 		"service.log":                             false,
 	} {
-		if _, got := parseRotatedName(name); got != ok {
+		if _, _, got := parseRotatedName(name); got != ok {
 			t.Errorf("parseRotatedName(%q) = %v, want %v", name, got, ok)
 		}
 	}
