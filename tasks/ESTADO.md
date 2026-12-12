@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-11: tarefa 014 entregue (b514107).
 - 2026-12-11: tarefa 013 entregue (f4dda89).
 - 2026-12-11: tarefa 012 entregue (d6ce107).
 - 2026-12-11: tarefas 004 (2549a8e) e 011 (74b000f) entregues.
@@ -25,14 +26,14 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 015 | dados | despachada em 2026-12-11 |
 | 005 | api | despachada em 2026-12-11 |
-| 010 | revisor | reservada; despachar quando houver vaga (a 016, de segurança, passou na frente) |
+| 010 | revisor | despachada em 2026-12-11 |
 | 016 | api | despachada em 2026-12-11 (segurança, prioridade) |
-| 014 | web | despachada em 2026-12-11 |
 | 004 | dados | despachada em 2026-12-11 |
 
 ## Revisões pendentes
 
 - 012 (commit d6ce107): revisão despachada em 2026-12-11.
+- 014 (commit b514107): revisão despachada em 2026-12-11.
 - 013 (commit f4dda89): a revisar junto com a 005, quando ela chegar.
 
 Revisão da 011: aprovada com achados (2 médios de segurança: segredo iniciado por `!` ou `*` aparece em erro de YAML; 3 baixos), viraram a tarefa 016.
@@ -53,7 +54,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(005, 014, 015, 016 em andamento; 010 reservada, aguardando vaga) → 005 (depois de 004 e 008) → 007.
+(005, 010, 015, 016 em andamento) → 005 (depois de 004 e 008) → 007.
 Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências
