@@ -174,8 +174,10 @@ func (e *testEnv) released() bool {
 // endLimit bounds the wait for a command or a write that a test expects to end at
 // once, in a few milliseconds: when a defect keeps it waiting for a fact that never
 // comes, or for a limit of an hour, the test fails with a message within seconds,
-// instead of holding the package until the timeout of go test (task 047).
-const endLimit = 10 * time.Second
+// instead of holding the package until the timeout of go test (task 047). It is
+// short: the tests that a defect of a wait holds run in parallel, but only as many at
+// a time as there are processors, so their limits add up.
+const endLimit = 5 * time.Second
 
 // waitEnd waits for the exit code of a command that a test expects to end at once,
 // such as after SIGTERM or SIGINT, and fails the test when it has not ended within

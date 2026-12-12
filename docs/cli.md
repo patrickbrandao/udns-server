@@ -84,13 +84,14 @@ A `SIGHUP` that reaches the server after `SIGTERM` or `SIGINT` does not reload t
 a shutdown request each time it takes a `SIGHUP`, and again once it has read the configuration, before it applies
 it: a request found then stops the server, and a reading already made is dropped, neither applied nor logged. The
 system may hand over two signals sent at the same moment in either order, and `SIGHUP` is often handed over first. A
-reading that starts that way still runs to its end before the shutdown begins: at most 0.35 seconds for a
-configuration file of 800 KB in the measurements below. The one case left is a `SIGHUP` sent after `SIGTERM` or
-`SIGINT` that reaches the server first, when the system hands the shutdown request over only after the server has
-finished reading the configuration: that reload is applied and logged before `stopping`, as for a `SIGHUP` sent
-earlier. Measured with `SIGHUP` sent right after `SIGTERM` or `SIGINT`, on a busy machine: a reload before `stopping`
-in 3 of 100 runs on macOS and 1 of 100 on Linux, all with a small configuration file, whose reading is short. In
-every case the exit code is 0, the shutdown keeps its limits, and there is no reload after `stopping`.
+reading that starts that way still runs to its end before the shutdown begins, for as long as the reading takes,
+which depends on the size of the file and on the load of the machine: up to 0.5 seconds for a configuration file of
+800 KB in the measurements below. The one case left is a `SIGHUP` sent after `SIGTERM` or `SIGINT` that reaches the
+server first, when the system hands the shutdown request over only after the server has finished reading the
+configuration: that reload is applied and logged before `stopping`, as for a `SIGHUP` sent earlier. Measured with
+`SIGHUP` sent right after `SIGTERM` or `SIGINT`, on a busy machine: a reload before `stopping` in 3 of 200 runs on
+macOS and 1 of 200 on Linux, all with a small configuration file, whose reading is short. In every case the exit code
+is 0, the shutdown keeps its limits, and there is no reload after `stopping`.
 
 `SIGTERM` or `SIGINT` that arrives while the server is still starting ends every wait of the start, such as the
 lookup of a host name in `metrics.listen` on a DNS server that does not answer: the server does not log `started`,
