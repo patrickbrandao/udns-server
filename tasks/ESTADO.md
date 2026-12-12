@@ -44,15 +44,17 @@ F0 — Fundação. Próxima versão: 0.0.1.
 |---|---|---|
 | 022 | revisor | despachada em 2026-12-12 |
 | 034 | api | prioridade máxima (segurança); despachada em 2026-12-12 |
+| 036 | api | prioridade máxima (a imagem não constrói); despachada em 2026-12-12 |
 | 028 | dados | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
-- 032 (commit 9ec150b): revisão despachada em 2026-12-12.
 
 
-A revisar quando chegarem: 022, 028, 034.
+A revisar quando chegarem: 022, 028, 034, 036.
 
+
+Revisão da 032: aprovada com achados, e ACHOU QUE A IMAGEM NÃO CONSTRÓI desde `2bc626b` (030): o teste `TestDeployConfigsValid` lê `deploy/dev/config.yaml`, que fica fora do contexto do build. Severidade alta; virou a tarefa 036, de prioridade máxima. Não reverti a 030: o `make check` do principal passa, a reversão reabriria os achados da 027 e colidiria com a 034 em curso; a correção é de duas linhas em arquivos que ninguém mais edita. Até a 036 entrar, o critério da F0 no Docker não se reproduz de um build limpo. Achados baixos (nomes de segredo ainda fora, pastas `secrets/` e `logs/` de código ignoradas) viraram a 037; teste instável de `cmd/` foi para a 035; construir a imagem no `make check` foi para a 031. Provado com remendo local: três `healthy`, parada em 1,00 a 1,73 s; IPC System V negada e sem como desfazer por namespace; `make check` passou na segunda execução.
 
 Revisão da 029: aprovada com achados (1 médio, anterior à 029: com `metrics.listen` em nome de host e DNS sem resposta, o SIGTERM na partida só é atendido em até 19 s; 5 baixos). Viraram a tarefa 035 (api, depois da 034). Sem falha de segurança aberta; sinal durante a leitura da configuração encerra em 93 a 129 ms; mensagem final conferida em 14 cenários; `make check` passou.
 
@@ -117,7 +119,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(022, 028, 034 em andamento) → 031 (revisor, depois da 022) → 033 (dados, depois da 028) → 035 (api, depois da 034)
+(022, 028, 034, 036 em andamento) → 031 (revisor, depois da 022) → 033 (dados, depois da 028) → 035 (api, depois da 034) → 037 (api, depois da 036)
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

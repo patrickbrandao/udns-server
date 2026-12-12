@@ -42,6 +42,10 @@ tarefa 034.
    tem teste: voltar o trecho para a forma em sequência não reprova nada.
 7. A linha `queue general: N not queued` só tem teste de unidade. Acrescentar teste com o processo real, se der
    para provocar sem laço de carga (por exemplo com a capacidade da fila substituível no binário de teste).
+8. Teste instável, visto na revisão da 032 com a máquina carregada (Linux, dentro do `make check`):
+   `TestServeStartErrorStuckStderr/logs_cannot_start_SIGINT (30.10s)`, `serve_test.go:496: serve did not stop`,
+   semente `-test.shuffle 1797057429206071469`. A segunda execução passou. Achar a causa: prazo curto do teste ou
+   espera real que não é interrompida pelo sinal (mesma classe do item 1).
 
 ## Critérios de aceite
 

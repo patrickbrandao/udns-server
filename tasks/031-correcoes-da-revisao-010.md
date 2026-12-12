@@ -35,6 +35,13 @@ formas de passar com defeito, ambas por ação deliberada (itens 1 e 2), de seve
    rodar um caso ou uma lista, e listar os casos.
 6. Casos novos no `selftest` para os itens 1, 2 e 3.
 
+## Acréscimo (revisão da tarefa 032)
+
+O `make check` não constrói a imagem: um teste que lê arquivo de fora do contexto do build (`2bc626b`) quebrou
+`docker build --target test` e passou por duas entregas sem ser notado. Acrescentar ao `make check` a construção do
+estágio `test` da imagem (ou, se o tempo não permitir, uma verificação equivalente e barata de que todo arquivo lido
+pelos testes está no contexto do build), e ao `make check-full` a construção completa.
+
 ## Critérios de aceite
 
 - [ ] As reproduções da revisão (itens 1, 2 e 3) passam a reprovar, pelo `make check` e pelo gancho com remoto local.
