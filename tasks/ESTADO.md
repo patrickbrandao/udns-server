@@ -70,7 +70,6 @@ F0 — Fundação. Próxima versão: 0.0.1.
 ## Revisões pendentes
 
 - 050 (commits d5f37d8 e ab7ae0b): revisão despachada em 2026-12-12.
-- 053 (commit 514ac51): revisão despachada em 2026-12-12.
 - 049 (commit 9c364ac): revisão despachada em 2026-12-12.
 
 
@@ -78,6 +77,8 @@ A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 053: aprovada com achados (2 baixos, só no teste dos ganchos; tarefa 054). Matriz 4×4 com o binário real em macOS e Linux: 12 combinações com um registro `info` e `log_level` certo, 4 sem registro; syslog remoto PRI 30; releitura inválida e aviso de reinício inalterados; nenhum código de produção lê `GO_TEST_*` (grep, `strings` no binário e execução com as variáveis); os testes novos reprovam com o código da 051 e com "sempre antes"/"sempre depois"; 12 execuções do pacote sem reprovação; `make check` passou. Sobrevive: gancho definido por ponteiro; falso positivo por nome de campo.
 
 Revisão da 051: aprovada com achados (1 médio, 3 baixos; tarefa 053). Nenhuma asserção removida nem helper que engula falha; 8 execuções do pacote sob carga sem reprovação (darwin e Linux), `TestProcessShutdownStuckFile` 10 de 10; 13 mutações mortas por falha, 2 sobreviventes (gancho definido em `run()`, gancho que não é função); regressões da 047 conferidas (128 descartes limpos, 60 SIGHUP isolados, 60 registros); `make check` passou. Achado médio: com nível em uso `warn` ou `error`, o registro `configuration reloaded` sai nesse nível (syslog severidade 3 com `error`), em todo SIGHUP. Decisão em D-0053 ("Registro da releitura"): o registro é sempre `info` e não sai quando o nível anterior e o novo o excluem.
 
@@ -192,7 +193,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(052 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(052 em andamento); fila: 054 (api, baixa; despachar junto com o que a revisão da 049 trouxer para o papel `api`). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
