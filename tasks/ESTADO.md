@@ -34,10 +34,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 010 | revisor | pronta no commit local `9a49a7c` (branch `worktree-agent-a29d670c8ddf34959`), G101 corrigido no main (be6e1cb); agente retomado em 2026-12-12 para rebase, `make check`, `make check-selftest` e push |
-| 020 | dados | despachada em 2026-12-12; acréscimos: tetos das filas de saída e teste de memória instável |
+| 020 | dados | despachada em 2026-12-12; acréscimos: tetos das filas de saída e três testes de tempo instáveis (`TestRecordSizeLimit`, `TestMemoryBoundedWithStuckDestination`, `TestLogNeverBlocks`) |
+| 027 | api | despachada em 2026-12-12 (segurança, prioridade) |
 | 025 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
+
+Nenhuma em curso. A revisar quando chegarem: 010, 020, 025, 027.
 
 
 Revisão da 021: aprovada com achados (1 médio, de segurança: aspa não fechada em chave de caminho engole a senha e a configuração continua válida; 3 baixos). Viraram a tarefa 027 (prioridade máxima). Em configuração inválida, nenhum vazamento achado.
@@ -87,7 +90,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 020 em andamento; 027 e 025 reservadas, a despachar) → 026 (api) → 024 (dados, depois da 020) → 022
+(010, 020, 025, 027 em andamento) → 026 (api, aguardando vaga) → 024 (dados, depois da 020) → 022
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
