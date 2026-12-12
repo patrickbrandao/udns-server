@@ -13,7 +13,6 @@ import (
 	"mime"
 	"net/http"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,8 +37,15 @@ func pagePolicy(nonce string) string {
 	return cspHead + " 'nonce-" + nonce + "'" + cspTail
 }
 
-// headTag finds the opening <head> tag of index.html, after which the nonce is inserted.
-var headTag = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
+// nonceMarker is the placeholder that each response of index.html replaces with its nonce.
+// It must appear exactly once in index.html, as the nonce of the element in nonceElement,
+// outside any comment. web/index.html and web/dist-missing/index.html carry that element,
+// and the build keeps it as written.
+const nonceMarker = "__UDNS_CSP_NONCE__"
+
+// nonceElement is the <meta name="csp-nonce"> element, read by react-aria, that holds
+// nonceMarker.
+const nonceElement = `<meta name="csp-nonce" nonce="` + nonceMarker + `"`
 
 // Files under assetsDir have the hash of their content in the name, so they never change.
 const assetsDir = "assets/"
@@ -47,6 +53,8 @@ const assetsDir = "assets/"
 const (
 	cacheImmutable  = "public, max-age=31536000, immutable"
 	cacheRevalidate = "no-cache"
+	// index.html changes in every response, because of its nonce: no cache may keep it.
+	cacheNoStore = "no-store"
 	// Smaller files are not worth compressing.
 	minGzipSize = 512
 )
@@ -76,8 +84,10 @@ var compressible = map[string]bool{
 
 // Errors of newHandler.
 var (
-	errNoIndex = errors.New("index.html not found")
-	errNoHead  = errors.New("index.html has no <head> tag")
+	errNoIndex         = errors.New("index.html not found")
+	errNoMarker        = errors.New("index.html has no " + nonceElement + "> element")
+	errMarkerRepeated  = errors.New("index.html has " + nonceMarker + " more than once")
+	errMarkerInComment = errors.New("index.html has " + nonceMarker + " inside a comment")
 )
 
 // file is one file of the interface, kept in memory with its precomputed headers.
@@ -93,8 +103,7 @@ type file struct {
 type handler struct {
 	files map[string]*file
 	index *file
-	// index.html split right after its <head> tag, where each response inserts the
-	// <meta name="csp-nonce"> element that react-aria reads.
+	// index.html split around nonceMarker, where each response inserts its nonce.
 	indexHead, indexTail []byte
 }
 
@@ -105,8 +114,9 @@ type handler struct {
 //   - Files under /assets/ are cached for one year; the others are revalidated on each use.
 //   - A path that is not a file returns index.html, so that the router of the interface
 //     shows the page, or its own "page not found".
-//   - index.html carries a new style nonce in each response, in its policy and in a
-//     <meta name="csp-nonce"> element, so it has no ETag and is never answered with 304.
+//   - index.html carries a new style nonce in each response, in its policy and in its
+//     <meta name="csp-nonce"> element, so it has no ETag, is never answered with 304 and
+//     must not be stored by any cache.
 //   - Paths under /api/ and missing files under /assets/ answer 404.
 //   - Only GET and HEAD are accepted.
 //   - Every response carries ContentSecurityPolicy (pagePolicy for index.html) and other
@@ -120,7 +130,8 @@ func Handler() http.Handler {
 	return h
 }
 
-// newHandler reads every file of fsys into memory. fsys must have index.html at the root.
+// newHandler reads every file of fsys into memory. fsys must have index.html at the root,
+// with the nonce marker (see splitIndex).
 func newHandler(fsys fs.FS) (*handler, error) {
 	h := &handler{files: map[string]*file{}}
 	err := fs.WalkDir(fsys, ".", func(name string, d fs.DirEntry, err error) error {
@@ -145,12 +156,35 @@ func newHandler(fsys fs.FS) (*handler, error) {
 	if h.index == nil {
 		return nil, errNoIndex
 	}
-	loc := headTag.FindIndex(h.index.data)
-	if loc == nil {
-		return nil, errNoHead
+	h.indexHead, h.indexTail, err = splitIndex(h.index.data)
+	if err != nil {
+		return nil, err
 	}
-	h.indexHead, h.indexTail = h.index.data[:loc[1]], h.index.data[loc[1]:]
 	return h, nil
+}
+
+// splitIndex splits index.html around nonceMarker. The marker must appear exactly once, as
+// the nonce of nonceElement, and not inside a comment: any other page fails here, instead
+// of being served without a nonce.
+func splitIndex(data []byte) (head, tail []byte, err error) {
+	switch bytes.Count(data, []byte(nonceMarker)) {
+	case 0:
+		return nil, nil, errNoMarker
+	case 1:
+	default:
+		return nil, nil, errMarkerRepeated
+	}
+	elem := bytes.Index(data, []byte(nonceElement))
+	if elem < 0 {
+		return nil, nil, errNoMarker
+	}
+	// A comment runs from "<!--" to the first "-->" after it.
+	before := data[:elem]
+	if open := bytes.LastIndex(before, []byte("<!--")); open >= 0 && !bytes.Contains(before[open+4:], []byte("-->")) {
+		return nil, nil, errMarkerInComment
+	}
+	at := elem + strings.Index(nonceElement, nonceMarker)
+	return data[:at], data[at+len(nonceMarker):], nil
 }
 
 func newFile(name string, data []byte) (*file, error) {
@@ -247,15 +281,13 @@ func (h *handler) serveIndex(w http.ResponseWriter, r *http.Request) {
 	nonce := rand.Text()
 	body := make([]byte, 0, len(h.index.data)+64)
 	body = append(body, h.indexHead...)
-	body = append(body, `<meta name="csp-nonce" nonce="`...)
 	body = append(body, nonce...)
-	body = append(body, `" />`...)
 	body = append(body, h.indexTail...)
 
 	header := w.Header()
 	header.Set("Content-Security-Policy", pagePolicy(nonce))
 	header.Set("Content-Type", h.index.contentType)
-	header.Set("Cache-Control", cacheRevalidate)
+	header.Set("Cache-Control", cacheNoStore)
 	if len(body) >= minGzipSize {
 		header.Add("Vary", "Accept-Encoding")
 		if acceptsGzip(r.Header.Get("Accept-Encoding")) {

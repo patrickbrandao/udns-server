@@ -36,6 +36,8 @@ that explains how to build it.
 | `npm run test:browser` | build, then open every page in Google Chrome, served by the real Go handler |
 
 `npm run test:browser` needs Go and Google Chrome; set `CHROME_PATH` to use another Chrome or Chromium executable.
+It serves the built interface with the real Go handler, through the small program in `web/scripts/serve`, which is
+checked by `make check` like the rest of the code and is not part of the `udns-server` binary.
 It visits every page in the light and dark themes, at 1280 and 360 pixels of width, and fails on any content
 security policy violation, console error, accessibility violation found by axe-core (including color contrast),
 horizontal scrolling or broken keyboard navigation. It is not part of `npm run test:coverage`.
@@ -45,8 +47,12 @@ horizontal scrolling or broken keyboard navigation. It is not part of `npm run t
 - Every response carries a content security policy that allows scripts, styles, images, fonts and connections only
   from the same origin, and forbids framing the interface in other sites. Inline styles are allowed only with a
   random nonce that changes in every response of the page (`index.html`); the interface's components use it for the
-  few `<style>` elements they create. For this reason the page itself has no `ETag` and is sent in full on each
-  visit.
+  few `<style>` elements they create. For this reason the page itself has no `ETag`, is sent in full on each
+  visit, and is marked `Cache-Control: no-store`, so that no browser or proxy keeps a copy of it.
+- The server writes the nonce in place of a fixed marker in the `<meta name="csp-nonce">` element of
+  `web/index.html` (and of the page shown when the interface was not built). Keep that element as written: the Go
+  tests fail if the marker is missing, repeated or inside a comment, instead of letting the page go out without a
+  nonce.
 - Files under `/assets/` have the hash of their content in the name and are cached by the browser for one year. The
   other files are revalidated on each use.
 - Text files are sent compressed with gzip when the browser accepts it. The first access transfers less than 500 KB

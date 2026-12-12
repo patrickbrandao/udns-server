@@ -81,10 +81,10 @@ func TestEmbedKeepsAllFiles(t *testing.T) {
 	}
 	files := map[string]string{
 		"go.mod":                       "module embedcheck\n\ngo 1.25\n",
-		"web/dist/index.html":          "<!doctype html><html><head><title>app</title></head></html>",
+		"web/dist/index.html":          `<!doctype html><html><head><meta name="csp-nonce" nonce="__UDNS_CSP_NONCE__" /></head></html>`,
 		"web/dist/assets/_x.js":        "underscore chunk",
 		"web/dist/.well-known/dot.txt": "dot file",
-		"web/dist-missing/index.html":  "<!doctype html><html><head></head></html>",
+		"web/dist-missing/index.html":  `<!doctype html><html><head><meta name="csp-nonce" nonce="__UDNS_CSP_NONCE__" /></head></html>`,
 		"main.go": `package main
 
 import (

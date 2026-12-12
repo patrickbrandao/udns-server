@@ -23,3 +23,5 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   variables count as not set, files readable by the group warn, and error output is limited in size.
 - Configuration: an empty `UDNS_*_LISTEN` variable turns that service off, as an empty address in the file does;
   other empty variables still count as not set.
+- Web interface: the page is sent with `Cache-Control: no-store`, since it carries a new nonce in each response, and
+  the nonce goes in at an exact marker in the page.

@@ -1,6 +1,6 @@
 // Browser test of the web interface (task 009, specs/011).
 //
-// Serves the built interface with the real web.Handler (scripts/serve.go) and opens every
+// Serves the built interface with the real web.Handler (scripts/serve) and opens every
 // page in Google Chrome, in the light and dark themes and at 1280 and 360 pixels of width.
 // It fails on:
 //   - any content security policy violation or console error;
@@ -37,11 +37,11 @@ const fail = (message) => {
   console.error(`FAIL ${message}`);
 };
 
-/** Starts scripts/serve.go and returns its address and a function that stops it. */
+/** Starts scripts/serve and returns its address and a function that stops it. */
 async function startServer() {
-  const child = spawn("go", ["run", "./scripts/serve.go"], { stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn("go", ["run", "./scripts/serve"], { stdio: ["pipe", "pipe", "inherit"] });
   const exited = new Promise((_, reject) => {
-    child.on("exit", (code) => reject(new Error(`scripts/serve.go exited with code ${code}`)));
+    child.on("exit", (code) => reject(new Error(`scripts/serve exited with code ${code}`)));
     child.on("error", reject);
   });
   const lines = createInterface({ input: child.stdout });

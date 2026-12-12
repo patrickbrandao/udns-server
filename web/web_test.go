@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -34,7 +35,11 @@ func TestEmbeddedInterface(t *testing.T) {
 		t.Error("Built() is false but FS does not serve the warning page")
 	}
 
-	rec := get(t, Handler(), "/", nil)
+	h, err := newHandler(FS())
+	if err != nil {
+		t.Fatalf("embedded interface: %v", err)
+	}
+	rec := get(t, h, "/", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET / = %d", rec.Code)
 	}
@@ -74,7 +79,8 @@ func readIndex(t *testing.T, fsys fs.FS) string {
 
 var bigScript = strings.Repeat("console.log('udns');\n", 200)
 
-const testIndex = "<!doctype html><html><head><title>app</title></head><body></body></html>"
+const testIndex = `<!doctype html><html><head><meta name="csp-nonce" nonce="__UDNS_CSP_NONCE__" />` +
+	`<title>app</title></head><body></body></html>`
 
 func testHandler(t *testing.T) *handler {
 	t.Helper()
@@ -125,16 +131,16 @@ func TestServeFiles(t *testing.T) {
 		wantCache   string
 		wantBodyHas string
 	}{
-		{"/", 200, "text/html; charset=utf-8", cacheRevalidate, "<title>app</title>"},
-		{"/index.html", 200, "text/html; charset=utf-8", cacheRevalidate, "<title>app</title>"},
+		{"/", 200, "text/html; charset=utf-8", cacheNoStore, "<title>app</title>"},
+		{"/index.html", 200, "text/html; charset=utf-8", cacheNoStore, "<title>app</title>"},
 		{"/favicon.svg", 200, "image/svg+xml", cacheRevalidate, "<svg>"},
 		{"/assets/index-abc.js", 200, "text/javascript; charset=utf-8", cacheImmutable, "console.log"},
 		{"/assets/logo-abc.png", 200, "image/png", cacheImmutable, "PNG"},
 		{"/assets/data-abc.bin", 200, "application/octet-stream", cacheImmutable, ""},
 		// Paths of the interface, including zone names with dots, go to index.html.
-		{"/zones/example.com", 200, "text/html; charset=utf-8", cacheRevalidate, "<title>app</title>"},
-		{"/no/such/page", 200, "text/html; charset=utf-8", cacheRevalidate, "<title>app</title>"},
-		{"/../../etc/passwd", 200, "text/html; charset=utf-8", cacheRevalidate, "<title>app</title>"},
+		{"/zones/example.com", 200, "text/html; charset=utf-8", cacheNoStore, "<title>app</title>"},
+		{"/no/such/page", 200, "text/html; charset=utf-8", cacheNoStore, "<title>app</title>"},
+		{"/../../etc/passwd", 200, "text/html; charset=utf-8", cacheNoStore, "<title>app</title>"},
 		{"/assets", 404, "text/plain; charset=utf-8", "", "404"},
 		{"/assets/", 404, "text/plain; charset=utf-8", "", "404"},
 		{"/assets/missing.js", 404, "text/plain; charset=utf-8", "", "404"},
@@ -195,25 +201,27 @@ var pageNonce = regexp.MustCompile(`^` + regexp.QuoteMeta(cspHead) + ` 'nonce-([
 	regexp.QuoteMeta(cspTail) + `$`)
 
 // checkPageNonce verifies that a response of index.html has a nonce in its policy, the
-// same nonce in a <meta name="csp-nonce"> right after <head>, and no ETag. It returns the
-// nonce.
+// same nonce in its <meta name="csp-nonce"> element and nowhere else in the body, no ETag,
+// and Cache-Control no-store. It returns the nonce.
 func checkPageNonce(t *testing.T, rec *httptest.ResponseRecorder) string {
 	t.Helper()
 	m := pageNonce.FindStringSubmatch(rec.Header().Get("Content-Security-Policy"))
 	if m == nil {
 		t.Fatalf("index.html: Content-Security-Policy = %q", rec.Header().Get("Content-Security-Policy"))
 	}
-	meta := `<meta name="csp-nonce" nonce="` + m[1] + `" />`
+	meta := `<meta name="csp-nonce" nonce="` + m[1] + `"`
 	if body := decoded(t, rec); len(body) > 0 {
-		loc := headTag.FindIndex(body)
-		if loc == nil || !bytes.HasPrefix(body[loc[1]:], []byte(meta)) {
-			t.Errorf("index.html does not start its head with %s:\n%s", meta, body)
+		if bytes.Count(body, []byte(meta)) != 1 || bytes.Count(body, []byte(m[1])) != 1 {
+			t.Errorf("index.html does not have the nonce exactly once, in %s>:\n%s", meta, body)
+		}
+		if bytes.Contains(body, []byte(nonceMarker)) {
+			t.Errorf("index.html still has the marker %s:\n%s", nonceMarker, body)
 		}
 	}
 	if rec.Header().Get("ETag") != "" {
 		t.Errorf("index.html has ETag %q", rec.Header().Get("ETag"))
 	}
-	if rec.Header().Get("Cache-Control") != cacheRevalidate {
+	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Errorf("index.html: Cache-Control = %q", rec.Header().Get("Cache-Control"))
 	}
 	return m[1]
@@ -221,7 +229,8 @@ func checkPageNonce(t *testing.T, rec *httptest.ResponseRecorder) string {
 
 func TestIndexNonce(t *testing.T) {
 	t.Parallel()
-	bigIndex := "<!DOCTYPE html><HTML><HEAD lang=en><title>app</title></HEAD><body>" +
+	bigIndex := `<!DOCTYPE html><HTML><HEAD lang=en><meta name="csp-nonce" nonce="__UDNS_CSP_NONCE__" />` +
+		"<title>app</title></HEAD><body>" +
 		strings.Repeat("<p>udns</p>", 100) + "</body></HTML>"
 	h, err := newHandler(fstest.MapFS{"index.html": {Data: []byte(bigIndex)}})
 	if err != nil {
@@ -242,7 +251,7 @@ func TestIndexNonce(t *testing.T) {
 		}
 		body := string(decoded(t, rec))
 		nonce := checkPageNonce(t, rec)
-		if want := `<HEAD lang=en><meta name="csp-nonce" nonce="` + nonce + `" /><title>`; !strings.Contains(body, want) {
+		if want := `<!DOCTYPE html><HTML><HEAD lang=en><meta name="csp-nonce" nonce="` + nonce + `" /><title>`; !strings.HasPrefix(body, want) {
 			t.Errorf("body does not contain %s", want)
 		}
 		if seen[nonce] {
@@ -418,12 +427,76 @@ func TestNewHandlerErrors(t *testing.T) {
 	if _, err := newHandler(fstest.MapFS{"app.js": {Data: []byte("x")}}); !errors.Is(err, errNoIndex) {
 		t.Errorf("without index.html: error = %v", err)
 	}
-	noHead := fstest.MapFS{"index.html": {Data: []byte("<!doctype html><header>x</header>")}}
-	if _, err := newHandler(noHead); !errors.Is(err, errNoHead) {
-		t.Errorf("without <head>: error = %v", err)
+	noMarker := fstest.MapFS{"index.html": {Data: []byte("<!doctype html><html><head></head></html>")}}
+	if _, err := newHandler(noMarker); !errors.Is(err, errNoMarker) {
+		t.Errorf("without the marker: error = %v", err)
 	}
 	if _, err := newHandler(failingFS{}); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("failing file system: error = %v", err)
+	}
+}
+
+// TestSplitIndex covers pages whose insertion point is missing or ambiguous: each one
+// fails with an error, instead of being served without a nonce or with broken HTML.
+func TestSplitIndex(t *testing.T) {
+	t.Parallel()
+	const meta = `<meta name="csp-nonce" nonce="__UDNS_CSP_NONCE__" />`
+	tests := []struct {
+		name, page string
+		want       error
+	}{
+		// Found by the review of task 009: a <head> in a comment before the real one, and
+		// a ">" inside an attribute of <head>.
+		{"head in a comment", `<!-- the <head> element --><html><head><title>x</title></head></html>`, errNoMarker},
+		{"> in an attribute", `<html><head data-x="a>b"><title>x</title></head></html>`, errNoMarker},
+		{"marker outside the element", `<html><head><meta name="x" content="__UDNS_CSP_NONCE__" /></head></html>`, errNoMarker},
+		{"marker twice", `<html><head>` + meta + meta + `</head></html>`, errMarkerRepeated},
+		{"marker in a comment", `<html><head><!-- ` + meta + ` --></head></html>`, errMarkerInComment},
+		{"marker after an open comment", `<html><head><!-- x --><!-- ` + meta + `</head></html>`, errMarkerInComment},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if _, _, err := splitIndex([]byte(tt.page)); !errors.Is(err, tt.want) {
+				t.Errorf("error = %v, want %v", err, tt.want)
+			}
+			if _, err := newHandler(fstest.MapFS{"index.html": {Data: []byte(tt.page)}}); !errors.Is(err, tt.want) {
+				t.Errorf("newHandler: error = %v, want %v", err, tt.want)
+			}
+		})
+	}
+
+	page := `<!doctype html><!-- comment --><html><head data-x="a>b">` + meta + `</head></html>`
+	head, tail, err := splitIndex([]byte(page))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(head) + "NONCE" + string(tail); got != strings.Replace(page, nonceMarker, "NONCE", 1) {
+		t.Errorf("split page = %s", got)
+	}
+}
+
+// TestPagesHaveMarker checks the sources of both pages, so that a missing marker fails
+// even when web/dist is not built.
+func TestPagesHaveMarker(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"index.html", missingDir + "/index.html"} {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := splitIndex(data); err != nil {
+			t.Errorf("web/%s: %v", name, err)
+		}
+	}
+	if Built() {
+		data, err := fs.ReadFile(embedded, builtDir+"/index.html")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := splitIndex(data); err != nil {
+			t.Errorf("web/%s/index.html, as built: %v", builtDir, err)
+		}
 	}
 }
 
