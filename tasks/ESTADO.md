@@ -65,13 +65,14 @@ F0 — Fundação. Próxima versão: 0.0.1.
 ## Revisões pendentes
 
 - 048 (commit de3bb7b): revisão despachada em 2026-12-12.
-- 039 (commit fe13e2d): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 039: aprovada com achados (1 médio e 6 baixos, tarefa 049, junto com o achado médio da revisão da 045; depende da 046, mesmos arquivos). Selftest completa numa execução: 45 casos, todos passaram (76 min); `selftest-containers` 14/14; `make check` limpo passou (424 s); `make containers` passou; `TestFileDiskFull` roda e passa em Linux; pulos iguais à lista (darwin 5, Linux 4); falhas de teste aparecem legíveis em todos os casos plantados (pânico, `os.Exit`, compilação, corrida, `TestMain`, timeout); 14 variações de contêiner reprovam; afrouxamento do `nofile` confirmado como mínimo (PID 1 com 8191/8192; soft 5000 reprova). Buraco: o estágio `test` neutralizado com `-run '^$'` passa em `make containers` e `image-test`.
 
 Revisão da 045: aprovada com achados (1 médio do `revisor`, 1 baixo de processo). Equivalência independente: 102.044 iscas, contexto 15.424 × 15.424 arquivos e estágio `source` 16.104 × 16.104, 0 diferenças por SHA-256; worktree real (`.git` arquivo) 124 × 124; controle positivo com cinco `.dockerignore` mutados (398 a 4.118 diferenças). "load build context" 24,8 e 23,7 s → 1,2 e 1,4 s. `make containers` passou (15 subtestes). Achado médio, a entrar na tarefa que sair da revisão da 039 (mesmos arquivos de `test/containers/`, depois da 046): as iscas do teste `build-context` não pegam erro de manutenção no bloco de velocidade (acrescentar `web/dist` ao bloco ou tirar a linha `**/node_modules/**` passa no teste; entram 296 e 3.595 arquivos ignorados pelo Git) — faltam iscas com nome que uma negação traz de volta dentro de `node_modules`, `.cache`, `.git`, `web/dist`, `web/coverage`, casos no selftest e verificação estática de que cada linha do bloco tem `X/**` depois da última negação. Baixo, sem tarefa: o commit alterou o cabeçalho do `.gitignore`, autorizado pelo corpo da tarefa mas fora da lista `arquivos` (erro meu ao escrever o front matter). Não reexecutados na revisão: `make check` e build sem cache.
 
@@ -174,7 +175,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(046, 047 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(046, 047 em andamento); fila: 049 (depende da 046); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
