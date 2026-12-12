@@ -3,24 +3,43 @@ package web
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
 	"net/http"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
-// ContentSecurityPolicy is sent with every response of Handler. The interface loads
-// scripts, styles, images and fonts only from its own origin, and talks only to the API
-// of the same origin (specs/011).
-const ContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; " +
-	"img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; " +
-	"base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+// The content security policy, split where the page adds its style nonce.
+const (
+	cspHead = "default-src 'self'; script-src 'self'; style-src 'self'"
+	cspTail = "; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; " +
+		"base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+
+// ContentSecurityPolicy is sent with every response of Handler except index.html. The
+// interface loads scripts, styles, images and fonts only from its own origin, and talks
+// only to the API of the same origin (specs/011).
+const ContentSecurityPolicy = cspHead + cspTail
+
+// pagePolicy returns the content security policy of index.html: ContentSecurityPolicy
+// plus a nonce that allows the <style> elements created by the interface's components
+// (react-aria). Each response of index.html carries a new nonce.
+func pagePolicy(nonce string) string {
+	return cspHead + " 'nonce-" + nonce + "'" + cspTail
+}
+
+// headTag finds the opening <head> tag of index.html, after which the nonce is inserted.
+var headTag = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
 
 // Files under assetsDir have the hash of their content in the name, so they never change.
 const assetsDir = "assets/"
@@ -55,8 +74,11 @@ var compressible = map[string]bool{
 	".mjs": true, ".svg": true, ".txt": true,
 }
 
-// errNoIndex means that the files of the interface have no index.html at the root.
-var errNoIndex = errors.New("index.html not found")
+// Errors of newHandler.
+var (
+	errNoIndex = errors.New("index.html not found")
+	errNoHead  = errors.New("index.html has no <head> tag")
+)
 
 // file is one file of the interface, kept in memory with its precomputed headers.
 type file struct {
@@ -71,6 +93,9 @@ type file struct {
 type handler struct {
 	files map[string]*file
 	index *file
+	// index.html split right after its <head> tag, where each response inserts the
+	// <meta name="csp-nonce"> element that react-aria reads.
+	indexHead, indexTail []byte
 }
 
 // Handler returns an http.Handler that serves the interface returned by FS. Mount it at
@@ -80,9 +105,12 @@ type handler struct {
 //   - Files under /assets/ are cached for one year; the others are revalidated on each use.
 //   - A path that is not a file returns index.html, so that the router of the interface
 //     shows the page, or its own "page not found".
+//   - index.html carries a new style nonce in each response, in its policy and in a
+//     <meta name="csp-nonce"> element, so it has no ETag and is never answered with 304.
 //   - Paths under /api/ and missing files under /assets/ answer 404.
 //   - Only GET and HEAD are accepted.
-//   - Every response carries ContentSecurityPolicy and other protective headers.
+//   - Every response carries ContentSecurityPolicy (pagePolicy for index.html) and other
+//     protective headers.
 func Handler() http.Handler {
 	h, err := newHandler(FS())
 	if err != nil {
@@ -117,6 +145,11 @@ func newHandler(fsys fs.FS) (*handler, error) {
 	if h.index == nil {
 		return nil, errNoIndex
 	}
+	loc := headTag.FindIndex(h.index.data)
+	if loc == nil {
+		return nil, errNoHead
+	}
+	h.indexHead, h.indexTail = h.index.data[:loc[1]], h.index.data[loc[1]:]
 	return h, nil
 }
 
@@ -202,7 +235,56 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		f = h.index
 	}
+	if f == h.index {
+		h.serveIndex(w, r)
+		return
+	}
 	serve(w, r, f)
+}
+
+// serveIndex sends index.html with a new nonce, in the policy and in the page.
+func (h *handler) serveIndex(w http.ResponseWriter, r *http.Request) {
+	nonce := rand.Text()
+	body := make([]byte, 0, len(h.index.data)+64)
+	body = append(body, h.indexHead...)
+	body = append(body, `<meta name="csp-nonce" nonce="`...)
+	body = append(body, nonce...)
+	body = append(body, `" />`...)
+	body = append(body, h.indexTail...)
+
+	header := w.Header()
+	header.Set("Content-Security-Policy", pagePolicy(nonce))
+	header.Set("Content-Type", h.index.contentType)
+	header.Set("Cache-Control", cacheRevalidate)
+	if len(body) >= minGzipSize {
+		header.Add("Vary", "Accept-Encoding")
+		if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			if compressed := compressFast(body); len(compressed) < len(body) {
+				body = compressed
+				header.Set("Content-Encoding", "gzip")
+			}
+		}
+	}
+	header.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(body)
+	}
+}
+
+// gzipWriters keeps writers for compressFast, which runs on each response of index.html.
+var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
+
+// compressFast returns data compressed with gzip at the default level.
+func compressFast(data []byte) []byte {
+	zw, _ := gzipWriters.Get().(*gzip.Writer)
+	defer gzipWriters.Put(zw)
+	var buf bytes.Buffer
+	zw.Reset(&buf)
+	// Writing to a bytes.Buffer does not fail.
+	_, _ = zw.Write(data)
+	_ = zw.Close()
+	return buf.Bytes()
 }
 
 // under reports whether name is dir or a path inside it.

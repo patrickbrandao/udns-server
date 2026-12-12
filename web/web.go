@@ -12,8 +12,11 @@ import (
 )
 
 // The pattern matches web/dist, when it exists, and web/dist-missing, which always exists.
+// A plain "dist" would not compile without web/dist. The "all:" prefix keeps files whose
+// names start with "_" or ".", which the build may produce. TestEmbeddedRoots fails if
+// any other entry of web/ starts with "dist" and would be embedded too.
 //
-//go:embed dist*
+//go:embed all:dist*
 var embedded embed.FS
 
 const (

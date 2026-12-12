@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,6 +38,7 @@ func TestEmbeddedInterface(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET / = %d", rec.Code)
 	}
+	checkPageNonce(t, rec)
 }
 
 func TestRootChoosesDirectory(t *testing.T) {
@@ -72,10 +74,12 @@ func readIndex(t *testing.T, fsys fs.FS) string {
 
 var bigScript = strings.Repeat("console.log('udns');\n", 200)
 
+const testIndex = "<!doctype html><html><head><title>app</title></head><body></body></html>"
+
 func testHandler(t *testing.T) *handler {
 	t.Helper()
 	h, err := newHandler(fstest.MapFS{
-		"index.html":           {Data: []byte("<!doctype html><title>app</title>")},
+		"index.html":           {Data: []byte(testIndex)},
 		"favicon.svg":          {Data: []byte("<svg></svg>")},
 		"assets/index-abc.js":  {Data: []byte(bigScript)},
 		"assets/logo-abc.png":  {Data: []byte("\x89PNG\r\n\x1a\n")},
@@ -154,8 +158,11 @@ func TestServeFiles(t *testing.T) {
 			if !strings.Contains(rec.Body.String(), tt.wantBodyHas) {
 				t.Errorf("body does not contain %q", tt.wantBodyHas)
 			}
-			if got := rec.Header().Get("Content-Security-Policy"); got != ContentSecurityPolicy {
-				t.Errorf("Content-Security-Policy = %q", got)
+			policy := rec.Header().Get("Content-Security-Policy")
+			if strings.Contains(tt.wantBodyHas, "<title>app</title>") {
+				checkPageNonce(t, rec)
+			} else if policy != ContentSecurityPolicy {
+				t.Errorf("Content-Security-Policy = %q", policy)
 			}
 			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 				t.Errorf("X-Content-Type-Options = %q", got)
@@ -166,12 +173,102 @@ func TestServeFiles(t *testing.T) {
 
 func TestContentSecurityPolicyAllowsOnlySelf(t *testing.T) {
 	t.Parallel()
-	for directive := range strings.SplitSeq(ContentSecurityPolicy, ";") {
-		for _, source := range strings.Fields(directive)[1:] {
-			if source != "'self'" && source != "'none'" {
-				t.Errorf("directive %q allows %s", strings.TrimSpace(directive), source)
+	for _, policy := range []string{ContentSecurityPolicy, pagePolicy("NONCE")} {
+		for directive := range strings.SplitSeq(policy, ";") {
+			fields := strings.Fields(directive)
+			for _, source := range fields[1:] {
+				nonce := fields[0] == "style-src" && source == "'nonce-NONCE'"
+				if source != "'self'" && source != "'none'" && !nonce {
+					t.Errorf("directive %q allows %s", strings.TrimSpace(directive), source)
+				}
 			}
 		}
+	}
+	if want := strings.Replace(ContentSecurityPolicy, "style-src 'self'", "style-src 'self' 'nonce-NONCE'", 1); pagePolicy("NONCE") != want {
+		t.Errorf("pagePolicy = %q, want %q", pagePolicy("NONCE"), want)
+	}
+}
+
+// pageNonce matches the policy of index.html and captures its nonce: 26 characters of
+// base32, 130 random bits.
+var pageNonce = regexp.MustCompile(`^` + regexp.QuoteMeta(cspHead) + ` 'nonce-([A-Z2-7]{26})'` +
+	regexp.QuoteMeta(cspTail) + `$`)
+
+// checkPageNonce verifies that a response of index.html has a nonce in its policy, the
+// same nonce in a <meta name="csp-nonce"> right after <head>, and no ETag. It returns the
+// nonce.
+func checkPageNonce(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	m := pageNonce.FindStringSubmatch(rec.Header().Get("Content-Security-Policy"))
+	if m == nil {
+		t.Fatalf("index.html: Content-Security-Policy = %q", rec.Header().Get("Content-Security-Policy"))
+	}
+	meta := `<meta name="csp-nonce" nonce="` + m[1] + `" />`
+	if body := decoded(t, rec); len(body) > 0 {
+		loc := headTag.FindIndex(body)
+		if loc == nil || !bytes.HasPrefix(body[loc[1]:], []byte(meta)) {
+			t.Errorf("index.html does not start its head with %s:\n%s", meta, body)
+		}
+	}
+	if rec.Header().Get("ETag") != "" {
+		t.Errorf("index.html has ETag %q", rec.Header().Get("ETag"))
+	}
+	if rec.Header().Get("Cache-Control") != cacheRevalidate {
+		t.Errorf("index.html: Cache-Control = %q", rec.Header().Get("Cache-Control"))
+	}
+	return m[1]
+}
+
+func TestIndexNonce(t *testing.T) {
+	t.Parallel()
+	bigIndex := "<!DOCTYPE html><HTML><HEAD lang=en><title>app</title></HEAD><body>" +
+		strings.Repeat("<p>udns</p>", 100) + "</body></HTML>"
+	h, err := newHandler(fstest.MapFS{"index.html": {Data: []byte(bigIndex)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[string]bool{}
+	for range 3 {
+		rec := get(t, h, "/", map[string]string{"Accept-Encoding": "gzip", "If-None-Match": "*"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d; index.html must never answer 304", rec.Code)
+		}
+		if rec.Header().Get("Content-Encoding") != "gzip" || rec.Header().Get("Vary") != "Accept-Encoding" {
+			t.Errorf("Content-Encoding = %q, Vary = %q", rec.Header().Get("Content-Encoding"), rec.Header().Get("Vary"))
+		}
+		if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(rec.Body.Len()) {
+			t.Errorf("Content-Length = %s, body has %d bytes", got, rec.Body.Len())
+		}
+		body := string(decoded(t, rec))
+		nonce := checkPageNonce(t, rec)
+		if want := `<HEAD lang=en><meta name="csp-nonce" nonce="` + nonce + `" /><title>`; !strings.Contains(body, want) {
+			t.Errorf("body does not contain %s", want)
+		}
+		if seen[nonce] {
+			t.Errorf("nonce %s repeated", nonce)
+		}
+		seen[nonce] = true
+	}
+
+	plain := get(t, h, "/index.html", nil)
+	checkPageNonce(t, plain)
+	if plain.Header().Get("Content-Encoding") != "" {
+		t.Errorf("without Accept-Encoding: Content-Encoding = %q", plain.Header().Get("Content-Encoding"))
+	}
+
+	head := do(t, h, http.MethodHead, "/zones", nil)
+	checkPageNonce(t, head)
+	if head.Body.Len() != 0 || head.Header().Get("Content-Length") == "" {
+		t.Errorf("HEAD: body = %d bytes, Content-Length = %q", head.Body.Len(), head.Header().Get("Content-Length"))
+	}
+
+	// A small page is not compressed.
+	small := get(t, testHandler(t), "/", map[string]string{"Accept-Encoding": "gzip"})
+	checkPageNonce(t, small)
+	if small.Header().Get("Content-Encoding") != "" || small.Header().Get("Vary") != "" {
+		t.Errorf("small page: Content-Encoding = %q, Vary = %q",
+			small.Header().Get("Content-Encoding"), small.Header().Get("Vary"))
 	}
 }
 
@@ -320,6 +417,10 @@ func TestNewHandlerErrors(t *testing.T) {
 	t.Parallel()
 	if _, err := newHandler(fstest.MapFS{"app.js": {Data: []byte("x")}}); !errors.Is(err, errNoIndex) {
 		t.Errorf("without index.html: error = %v", err)
+	}
+	noHead := fstest.MapFS{"index.html": {Data: []byte("<!doctype html><header>x</header>")}}
+	if _, err := newHandler(noHead); !errors.Is(err, errNoHead) {
+		t.Errorf("without <head>: error = %v", err)
 	}
 	if _, err := newHandler(failingFS{}); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("failing file system: error = %v", err)

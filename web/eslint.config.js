@@ -31,4 +31,11 @@ export default defineConfig([
       globals: globals.node,
     },
   },
+  {
+    // Functions passed to page.evaluate run in the browser.
+    files: ["scripts/browser-test.mjs"],
+    languageOptions: {
+      globals: { ...globals.node, ...globals.browser },
+    },
+  },
 ]);

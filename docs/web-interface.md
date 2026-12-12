@@ -33,11 +33,20 @@ that explains how to build it.
 | `npm test` | unit tests |
 | `npm run test:coverage` | unit tests with coverage, failing below 70% |
 | `npm run build` | type check and production build into `web/dist/` |
+| `npm run test:browser` | build, then open every page in Google Chrome, served by the real Go handler |
+
+`npm run test:browser` needs Go and Google Chrome; set `CHROME_PATH` to use another Chrome or Chromium executable.
+It visits every page in the light and dark themes, at 1280 and 360 pixels of width, and fails on any content
+security policy violation, console error, accessibility violation found by axe-core (including color contrast),
+horizontal scrolling or broken keyboard navigation. It is not part of `npm run test:coverage`.
 
 ## How the server delivers it
 
 - Every response carries a content security policy that allows scripts, styles, images, fonts and connections only
-  from the same origin, and forbids framing the interface in other sites.
+  from the same origin, and forbids framing the interface in other sites. Inline styles are allowed only with a
+  random nonce that changes in every response of the page (`index.html`); the interface's components use it for the
+  few `<style>` elements they create. For this reason the page itself has no `ETag` and is sent in full on each
+  visit.
 - Files under `/assets/` have the hash of their content in the name and are cached by the browser for one year. The
   other files are revalidated on each use.
 - Text files are sent compressed with gzip when the browser accepts it. The first access transfers less than 500 KB
