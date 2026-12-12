@@ -32,6 +32,10 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - `sync.group_secret` tem no mínimo 32 caracteres; `admin.password`, de 12 a 128;
   - os padrões da imagem Docker vêm de um perfil escolhido na compilação, e não de variáveis `ENV`, que passariam por
     cima do arquivo de configuração.
+- **Ajustes da validação (2026-12-11, revisão da tarefa 003):** uma variável de ambiente vazia conta como não
+  definida, como já valia para a forma `_FILE`. Chave pontilhada no nível de topo do YAML (`dns.listen: ...`) é
+  recusada como desconhecida: specs/016 só define a forma aninhada. Arquivo de segredo legível pelo grupo também gera
+  aviso, porque specs/003 fixa a permissão 0600.
 
 ## Motivo
 

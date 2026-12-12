@@ -19,14 +19,16 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 008 | api | despachada em 2026-12-11 |
+| 011 | api | despachada em 2026-12-11 (segurança, prioridade) |
 | 009 | web | despachada em 2026-12-11 |
 | 004 | dados | despachada em 2026-12-11 |
 
 ## Revisões pendentes
 
-- 003 (commit 8e4fa18): revisão despachada em 2026-12-11.
 - 002 (commit 1ce7eac): revisão despachada em 2026-12-11. Atenção às exceções de lint e de busca de segredos
   criadas para o código da 003 passar.
+
+Revisão da 003: aprovada com achados (2 médios: segredo de URL em mensagem de erro, trava com FIFO; 4 baixos), viraram a tarefa 011.
 
 Revisão da 006: aprovada com achados (1 médio: CSP bloqueia estilo do react-aria; 3 baixos), viraram as tarefas 009 e 010.
 
@@ -34,7 +36,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(004, 008, 009 em andamento) → 005 (depois de 004 e 008) → 010 (depois de 002 e 009) → 007.
+(004, 008, 009, 011 em andamento) → 005 (depois de 004 e 008) → 010 (depois de 002 e 009) → 007.
 Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências
