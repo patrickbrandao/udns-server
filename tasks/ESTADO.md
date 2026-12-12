@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 019 entregue (b1510c6): encerramento no prazo com toda saída travada, SIGPIPE ignorado no `serve`, segredo alterado no SIGHUP avisa reinício.
 - 2026-12-12: tarefa 018 entregue (236ff5d): as quatro escutas desligadas são erro; três avisos novos.
 - 2026-12-12: tarefa 015 entregue (bcb5cc9): contagem exata de perdas, tetos de memória nas filas, redação por nome de campo. Para a F5: avaliar `GOMEMLIMIT` na imagem (papel api).
 - 2026-12-12: tarefa 007 entregue (6992670): Dockerfile (final `scratch`, bases por digest) e grupo de três servidores. O grupo só lê o `.env.local` com `COMPOSE_ENV_FILES=.env,.env.local`.
@@ -31,13 +32,14 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 020 | dados | despachada em 2026-12-12 |
-| 019 | api | despachada em 2026-12-12 |
+| 023 | api | despachada em 2026-12-12 |
 | 010 | revisor | despachada em 2026-12-11 |
 | 021 | api | despachada em 2026-12-12 (segurança, prioridade) |
 
 ## Revisões pendentes
 
 - 015 (commit bcb5cc9): revisão despachada em 2026-12-12.
+- 019 (commit b1510c6): revisão despachada em 2026-12-12.
 
 Revisão da 007: aprovada com achados (1 alto: `/etc` ilegível para o usuário 10001 na imagem; 3 baixos), viraram a tarefa 023. Critério de Docker da F0 provado pelo revisor: três `healthy` em 12,8 s, logs iguais nos dois destinos, parada em 0,44 a 0,55 s com código 0.
 
@@ -78,8 +80,8 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 019, 020, 021 em andamento) → 023 (api, aguardando vaga) → 022 (revisor: limites dos contêineres no
-`make check-full`, `make dist`; depois da 010 e da 023) → fim da fase.
+(010, 020, 021, 023 em andamento) → 022 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois
+da 010 e da 023) → fim da fase.
 
 ## Pendências
 
