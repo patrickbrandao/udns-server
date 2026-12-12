@@ -169,8 +169,11 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   `make -f` e um `GNUmakefile` não versionado, programa falso no `PATH`, arquivos de configuração em `HOME`
   (`~/.npmrc`, `~/.gitconfig`, `~/.docker`), e a alteração deliberada de arquivos não versionados que a
   verificação usa (`.githooks/pre-push` instalado e `.tools/`). O gancho usa os scripts do commit verificado, não
-  os da árvore de trabalho. A documentação lista esses limites, e a integração contínua (D-0033, pendência do
-  usuário) é o que os cobre.
+  os da árvore de trabalho. Também ficam fora (tarefa 052): `-v`, `--version` e `-h`, com que o make termina com
+  código 0 sem ler o `Makefile` e sem a linha de sucesso, que o gancho exige; `GIT_DIR` com `GIT_WORK_TREE`
+  apontando para outra pasta, com que o Git executa outro gancho; e texto que `--eval` ou `MAKEFILES` imprimam
+  antes da recusa. A documentação lista esses limites, e a integração contínua (D-0033, pendência do usuário) é o
+  que os cobre.
 - **Registro da releitura (2026-12-12, revisão da 051):** o registro `configuration reloaded` é sempre de nível
   `info`. Ele sai quando o nível anterior ou o novo o admite (escrito antes de o nível subir, ou depois de
   descer); com os dois acima de `info`, a releitura aplicada não deixa registro, e a confirmação é a ausência de
