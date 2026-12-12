@@ -342,7 +342,10 @@ func TestProcessShutdown(t *testing.T) {
 }
 
 // fullPipe returns a pipe whose buffer is already full, so that the next write to w
-// blocks until somebody reads r, which nobody does.
+// blocks until somebody reads r, which nobody does. The pipe is full when the system
+// refuses a write of a single byte. It was taken as full when a write reached a deadline
+// of 20 ms, which on a loaded machine passed before the first write was tried: the pipe
+// was then empty, and the child that wrote to it never got stuck (task 061).
 func fullPipe(t *testing.T) (r, w *os.File) {
 	t.Helper()
 	r, w, err := os.Pipe()
@@ -350,18 +353,33 @@ func fullPipe(t *testing.T) (r, w *os.File) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+	// Only a pipe in non-blocking mode refuses a write; only such a file has deadlines.
+	if err := w.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatalf("the pipe is not in non-blocking mode: %v", err)
+	}
+	raw, err := w.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
 	chunk := make([]byte, 4096)
-	for {
-		if err := w.SetWriteDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
-			t.Skipf("pipe without deadlines: %v", err)
-		}
-		if _, err := w.Write(chunk); err != nil {
-			if errors.Is(err, os.ErrDeadlineExceeded) {
-				return r, w
-			}
+	for len(chunk) > 0 {
+		var werr error
+		// The function returns true in every case: the write is tried once, without waiting.
+		if err := raw.Write(func(fd uintptr) bool {
+			_, werr = syscall.Write(int(fd), chunk)
+			return true
+		}); err != nil {
 			t.Fatal(err)
 		}
+		switch {
+		case werr == nil, errors.Is(werr, syscall.EINTR):
+		case errors.Is(werr, syscall.EAGAIN):
+			chunk = chunk[:len(chunk)/2] // no room for this size; a smaller one may still fit
+		default:
+			t.Fatal(werr)
+		}
 	}
+	return r, w
 }
 
 // TestProcessShutdownStuckStdout stops the real process while its standard output is
@@ -394,6 +412,11 @@ func TestProcessShutdownStuckStdout(t *testing.T) {
 // TestProcessShutdownStuckFile stops the real process while service.log is a named
 // pipe without a reader, so that the file destination never manages to write. The
 // standard output still gets every record.
+//
+// The pipe can be written but not read, so that no other process becomes its reader: one
+// that searched the folder of the temporary files, such as grep -r --include='*.log',
+// opened it, the file destination wrote every record and the shutdown ended at once (task
+// 061).
 func TestProcessShutdownStuckFile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits for the log flush limit")
@@ -404,8 +427,19 @@ func TestProcessShutdownStuckFile(t *testing.T) {
 	if err := os.MkdirAll(logDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(filepath.Join(logDir, "service.log"), 0o600); err != nil {
+	fifo := filepath.Join(logDir, "service.log")
+	if err := syscall.Mkfifo(fifo, 0o200); err != nil {
 		t.Skipf("mkfifo: %v", err)
+	}
+	// Root ignores the permissions: run as root, the test still depends on nobody reading.
+	switch fd, err := syscall.Open(fifo, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); {
+	case err == nil:
+		_ = syscall.Close(fd)
+		if os.Geteuid() != 0 {
+			t.Fatal("another process of this user can read the FIFO, which lets the file destination write")
+		}
+	case !errors.Is(err, os.ErrPermission):
+		t.Fatal(err)
 	}
 	c := startChild(t, map[string]string{"UDNS_LOG_SERVICE": "stdout,file", "UDNS_DATA_DIR": dataDir}, nil, nil)
 	// The test holds only while nobody opens the FIFO to read it: a reader would let the

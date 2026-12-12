@@ -3,6 +3,7 @@ package log
 import (
 	"context"
 	"errors"
+	"io"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -60,6 +61,53 @@ func checkBalance(t *testing.T, s Stats, routed uint64) {
 				d.Destination, d.Written, d.Dropped, d.Failed, got, routed, d.Len)
 		}
 	}
+}
+
+// TestReceivedCountsLast checks that an output counts a record as received only once the
+// record is in the queue or counted as dropped. The tests that fill a queue wait for that
+// count and then read the queue: with the count first, TestOutputQueuesHoldTheirCapacity
+// now and then found the last record missing on a loaded machine (task 061).
+func TestReceivedCountsLast(t *testing.T) {
+	r := newRecord(TypeQuery, LevelInfo, time.Unix(0, 0), "query")
+	const records = 50000
+	for _, tt := range []struct {
+		name   string
+		limits partLimits
+	}{
+		{"no room in records", partLimits{general: 0, generalMem: 1 << 20}},
+		{"no room in memory", partLimits{general: 1, generalMem: 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var o *output
+			released := 0
+			o = newOutput(DestStdout, newWriterSink(io.Discard), tt.limits, 0, func(*record) {
+				released++
+				if n, d := o.received.Load(), o.dropped.Load(); n != 0 || d != 1 {
+					t.Errorf("record released with %d received and %d dropped, want 0 and 1", n, d)
+				}
+			})
+			o.enqueue(r, false)
+			if n := o.received.Load(); n != 1 || released != 1 {
+				t.Errorf("%d received, %d released, want 1 and 1", n, released)
+			}
+		})
+	}
+	t.Run("queued", func(t *testing.T) {
+		// Nothing takes the records from the queue, so it never holds fewer than received.
+		o := newOutput(DestStdout, newWriterSink(io.Discard), partLimits{general: records, generalMem: 1 << 40}, 0, func(*record) {})
+		go func() {
+			for range records {
+				o.enqueue(r, false)
+			}
+		}()
+		for n := uint64(0); n < records; {
+			n = o.received.Load()
+			if queued := uint64(len(o.gen.ch)); queued < n {
+				t.Fatalf("%d records received, only %d in the queue", n, queued)
+			}
+			runtime.Gosched()
+		}
+	})
 }
 
 // TestWriteErrorsCountAsFailed checks that a record lost by a failed write of the

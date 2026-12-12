@@ -123,8 +123,10 @@ type output struct {
 	// settledBusy records that settle found a write still running, whose records
 	// were counted as dropped even if the write ends later.
 	aborted, busy, settledBusy bool
-	// received counts every record handed to the output, queued or not. Once Shutdown
-	// returns, received = written + dropped + failed.
+	// received counts every record handed to the output, queued or not, once enqueue is
+	// done with it: whoever reads n here finds the first n records in the queue, taken by
+	// the goroutine or counted as dropped. Once Shutdown returns, received = written +
+	// dropped + failed.
 	received atomic.Uint64
 	dropped  atomic.Uint64
 }
@@ -144,13 +146,14 @@ func newOutput(d Destination, s sink, lim partLimits, interval time.Duration, re
 	return o
 }
 
-// enqueue hands r to the output without blocking.
+// enqueue hands r to the output without blocking. It counts r in received last, after r is
+// in the queue or counted as dropped (task 061).
 func (o *output) enqueue(r *record, security bool) {
 	p := &o.gen
 	if security {
 		p = &o.sec
 	}
-	o.received.Add(1)
+	defer o.received.Add(1)
 	size := recordSize(r)
 	if p.bytes.Add(size) > p.limit {
 		p.bytes.Add(-size)
