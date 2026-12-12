@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -188,11 +189,98 @@ func TestServe(t *testing.T) {
 	if !e.stopped {
 		t.Error("signals were not released")
 	}
+	if !slices.Contains(e.ignored, os.Signal(syscall.SIGPIPE)) {
+		t.Errorf("ignored signals %v, want SIGPIPE (D-0053)", e.ignored)
+	}
 	if _, _, err := httpGet(t, base+"/healthz"); err == nil {
 		t.Error("the metrics endpoint still answers after shutdown")
 	}
 	if e.stderr.String() != "" {
 		t.Errorf("stderr: %q", e.stderr.String())
+	}
+}
+
+// TestServeReloadSecrets reproduces the review of task 005: on SIGHUP, a secret whose
+// value changed in its file is listed by name among the keys that need a restart, and
+// no secret value is ever logged.
+func TestServeReloadSecrets(t *testing.T) {
+	dir := t.TempDir()
+	keyFile := filepath.Join(dir, "backup.key")
+	passwordFile := filepath.Join(dir, "admin.password")
+	oldKey, newKey := strings.Repeat("a1", 32), strings.Repeat("b2", 32)
+	oldPassword, newPassword := "first-password-17", "second-password-42"
+	writeFile(t, keyFile, oldKey)
+	writeFile(t, passwordFile, oldPassword)
+	cfgFile := filepath.Join(dir, "config.yaml")
+	writeFile(t, cfgFile, "log:\n  service: [stdout]\nbackup:\n  key_file: "+keyFile+
+		"\nadmin:\n  username: root\n  password_file: "+passwordFile+"\n")
+	e := newTestEnv(t, nil)
+	_, done := startServe(t, e, "--config", cfgFile)
+
+	writeFile(t, keyFile, newKey)
+	writeFile(t, passwordFile, newPassword)
+	e.signal(syscall.SIGHUP)
+	const warning = "configuration changes need a restart to take effect"
+	waitFor(t, startTimeout, "the restart warning", func() bool { return hasRecord(t, e.stdout.String(), warning) })
+	if r := record(t, e.stdout.String(), warning); r["keys"] != "admin.password,backup.key" {
+		t.Errorf("restart record: %v", r)
+	}
+
+	e.signal(syscall.SIGTERM)
+	if code := waitExit(t, done); code != exitOK {
+		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
+	}
+	for _, secret := range []string{oldKey, newKey, oldPassword, newPassword} {
+		if strings.Contains(e.stdout.String(), secret) || strings.Contains(e.stderr.String(), secret) {
+			t.Errorf("a secret value was logged:\n%s%s", e.stdout.String(), e.stderr.String())
+		}
+	}
+}
+
+// TestRestartKeysSecrets covers the comparison of secrets on SIGHUP: every secret key
+// is compared by value, without revealing it.
+func TestRestartKeysSecrets(t *testing.T) {
+	for _, k := range config.Keys() {
+		if _, ok := secretKeys[k.Key]; ok != k.Secret {
+			t.Errorf("%s: secret %v, in secretKeys %v", k.Key, k.Secret, ok)
+		}
+	}
+	for key := range secretKeys {
+		found := false
+		for _, k := range config.Keys() {
+			found = found || k.Key == key
+		}
+		if !found {
+			t.Errorf("secretKeys has %s, which is not a configuration key", key)
+		}
+	}
+
+	load := func(vars map[string]string) *config.Config {
+		t.Helper()
+		e := newTestEnv(t, vars)
+		e.vars["UDNS_DATA_DIR"] = "/data" // the same in every reading
+		e.vars["UDNS_METRICS_LISTEN"] = "127.0.0.1:2055"
+		cfg, err := config.Load(e.sys.configOptions(""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	secrets := func(key, password string) map[string]string {
+		return map[string]string{
+			"UDNS_SYNC_NEW_GROUP": "true", "UDNS_SYNC_GROUP_SECRET": strings.Repeat("g", 32),
+			"UDNS_ADMIN_USERNAME": "root", "UDNS_ADMIN_PASSWORD": password, "UDNS_BACKUP_KEY": key,
+		}
+	}
+	running := load(secrets(strings.Repeat("a1", 32), "first-password-17"))
+	if keys := restartKeys(running, load(secrets(strings.Repeat("a1", 32), "first-password-17"))); len(keys) != 0 {
+		t.Errorf("same secrets: %v", keys)
+	}
+	if keys := strings.Join(restartKeys(running, load(secrets(strings.Repeat("b2", 32), "first-password-17"))), ","); keys != "backup.key" {
+		t.Errorf("changed backup.key: %q", keys)
+	}
+	if keys := strings.Join(restartKeys(running, load(secrets(strings.Repeat("a1", 32), "second-password-42"))), ","); keys != "admin.password" {
+		t.Errorf("changed admin.password: %q", keys)
 	}
 }
 
@@ -300,6 +388,79 @@ func TestServeStuckStdout(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(e.vars["UDNS_DATA_DIR"], "logs", "service.log"))
 	if err != nil || !hasRecord(t, string(data), "stopped") {
 		t.Errorf("service.log: %v\n%s", err, data)
+	}
+}
+
+// TestServeStuckOutputs reproduces the review of task 005 in the process itself: with
+// the standard output and the standard error stuck, the shutdown still ends after the
+// flush limit, within 10 seconds, with exit code 0 and without the watchdog.
+func TestServeStuckOutputs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for the log flush limit")
+	}
+	e := newTestEnv(t, map[string]string{"UDNS_LOG_SERVICE": "stdout,file"})
+	stuck := &blockingWriter{release: make(chan struct{})}
+	t.Cleanup(stuck.unblock)
+	e.sys.stdout = stuck
+	e.sys.stderr = stuck
+	_, done := startServe(t, e)
+
+	begin := time.Now()
+	e.signal(syscall.SIGTERM)
+	code := waitExit(t, done)
+	elapsed := time.Since(begin)
+	t.Logf("shutdown with stuck standard output and standard error took %v", elapsed)
+	if code != exitOK {
+		t.Errorf("exit code %d", code)
+	}
+	if elapsed > 10*time.Second || elapsed < ulog.FlushTimeout {
+		t.Errorf("shutdown took %v; want between %v and 10s", elapsed, ulog.FlushTimeout)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.exits) != 0 {
+		t.Errorf("the watchdog fired: %v", e.exits)
+	}
+}
+
+// TestWatchdogStuckStderr checks that the watchdog ends the process in time even when
+// its message cannot be written.
+func TestWatchdogStuckStderr(t *testing.T) {
+	e := newTestEnv(t, nil)
+	stuck := &blockingWriter{release: make(chan struct{})}
+	t.Cleanup(stuck.unblock)
+	e.sys.stderr = stuck
+	begin := time.Now()
+	timer := startWatchdog(e.sys, 10*time.Millisecond)
+	defer timer.Stop()
+	waitFor(t, 5*time.Second, "the watchdog", func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return len(e.exits) == 1 && e.exits[0] == exitFailure
+	})
+	if elapsed := time.Since(begin); elapsed > 2*time.Second {
+		t.Errorf("the watchdog took %v with a stuck standard error", elapsed)
+	}
+}
+
+func TestWarnf(t *testing.T) {
+	e := newTestEnv(t, nil)
+	if !e.sys.warnf(time.Minute, "%s: %d\n", "message", 1) || e.stderr.String() != "message: 1\n" {
+		t.Errorf("stderr %q", e.stderr.String())
+	}
+
+	// A stuck standard error delays a message by its own limit only.
+	stuck := &blockingWriter{release: make(chan struct{})}
+	t.Cleanup(stuck.unblock)
+	e.sys.stderr = stuck
+	for range 2 {
+		begin := time.Now()
+		if e.sys.warnf(20*time.Millisecond, "lost\n") {
+			t.Error("warnf reported a stuck write as written")
+		}
+		if elapsed := time.Since(begin); elapsed > 2*time.Second {
+			t.Errorf("warnf waited %v", elapsed)
+		}
 	}
 }
 

@@ -817,7 +817,7 @@ func TestCheckModuleUndottedReplace(t *testing.T) {
 		"internal/dns/msg.go":       "package dns\n\nimport \"dnslib\"\n\nconst A = dnslib.A\n",
 	})
 
-	r, err := checkModule(t.Context(), root, stdlibSet(t))
+	r, err := checkModule(reproContext(t), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -847,7 +847,7 @@ func TestCheckModuleWorkspace(t *testing.T) {
 		"internal/api/api.go":       "package api\n\nimport \"dnslib\"\n\nconst A = dnslib.A\n",
 	})
 
-	r, err := checkModule(t.Context(), root, stdlibSet(t))
+	r, err := checkModule(reproContext(t), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -871,7 +871,7 @@ func TestCheckModuleClean(t *testing.T) {
 		"internal/dns/msg_test.go": "package dns_test\n\nimport (\n\t\"testing\"\n\n\t\"example.com/udns/internal/dns\"\n)\n\nfunc TestX(*testing.T) { _ = dns.X }\n",
 		"internal/dns/x.go":        "package dns\n\nconst X = 1\n",
 	})
-	r, err := checkModule(t.Context(), root, stdlibSet(t))
+	r, err := checkModule(reproContext(t), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -884,7 +884,7 @@ func TestCheckModuleClean(t *testing.T) {
 		}
 	}
 
-	if _, err := checkModule(t.Context(), t.TempDir(), stdlibSet(t)); err == nil {
+	if _, err := checkModule(reproContext(t), t.TempDir(), stdlibSet(t)); err == nil {
 		t.Error("checkModule accepted a folder without go.mod")
 	}
 }

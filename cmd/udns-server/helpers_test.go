@@ -40,6 +40,7 @@ type testEnv struct {
 	mu      sync.Mutex
 	sigs    chan<- os.Signal
 	stopped bool
+	ignored []os.Signal
 	exits   []int
 }
 
@@ -76,6 +77,11 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		e.stopped = true
+	}
+	sys.ignore = func(sig ...os.Signal) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.ignored = append(e.ignored, sig...)
 	}
 	sys.exit = func(code int) {
 		e.mu.Lock()

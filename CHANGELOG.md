@@ -39,3 +39,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   rotation fails; long records are cut with a `truncated` mark, also to fit UDP syslog; queues are limited in memory;
   shutdown accounts for every record; security records are never turned off; more secret names are redacted and
   field names are unique.
+- `serve`: the shutdown ends on time even with the standard output and the standard error stuck in the same pipe;
+  `SIGPIPE` is ignored, so a log reader that goes away no longer ends the server; `SIGHUP` reports a changed secret,
+  by name, among the keys that need a restart; metric label values with invalid UTF-8 no longer break `/metrics`.

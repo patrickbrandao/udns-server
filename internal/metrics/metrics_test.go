@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestWriterOutput(t *testing.T) {
@@ -47,6 +48,32 @@ udns_gauge_big 1e+21
 		t.Errorf("output:\n%s\nwant:\n%s", got, want)
 	}
 	validateExposition(t, buf.String())
+}
+
+// TestWriterInvalidUTF8 reproduces the review of task 005: a label value with invalid
+// UTF-8 made the whole exposition invalid. Each invalid byte becomes U+FFFD, and valid
+// text, including U+FFFD itself, is kept.
+func TestWriterInvalidUTF8(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	w.Family("udns_test", "Help \xff\xfe: \xff\xfe.", Gauge)
+	w.Sample(1, L("v", "a\xffb\xfe\xfdc\xe2\x82 é \uFFFD \"\n"))
+	if err := w.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := "# HELP udns_test Help \uFFFD\uFFFD: \uFFFD\uFFFD.\n" +
+		"# TYPE udns_test gauge\n" +
+		"udns_test{v=\"a\uFFFDb\uFFFD\uFFFDc\uFFFD\uFFFD é \uFFFD \\\"\\n\"} 1\n"
+	if got := buf.String(); got != want {
+		t.Errorf("output:\n%q\nwant:\n%q", got, want)
+	}
+	validateExposition(t, buf.String())
+
+	for _, s := range []string{"", "plain", "é", "\xff", "\xc3", "a\x80b"} {
+		if got := validUTF8(s); !utf8.ValidString(got) || (utf8.ValidString(s) && got != s) {
+			t.Errorf("validUTF8(%q) = %q", s, got)
+		}
+	}
 }
 
 func TestWriterMisuse(t *testing.T) {
@@ -149,6 +176,9 @@ func validateExposition(t *testing.T, text string) {
 	expect := ""
 	for sc.Scan() {
 		line := sc.Text()
+		if !utf8.ValidString(line) {
+			t.Errorf("line %q is not valid UTF-8", line)
+		}
 		switch {
 		case strings.HasPrefix(line, "# HELP "):
 			name, _, _ := strings.Cut(strings.TrimPrefix(line, "# HELP "), " ")

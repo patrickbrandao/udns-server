@@ -29,13 +29,34 @@ var platforms = []string{"linux/amd64", "linux/arm64"}
 
 // goEnv returns the environment of the go commands of this check for a platform in the
 // form GOOS/GOARCH, or for the host when platform is "". PWD is set to dir so that the
-// folders reported by the go command start with dir as given.
-func goEnv(dir, platform string) []string {
+// folders reported by the go command start with dir as given. The check of the real
+// repository runs with the GOFLAGS of whoever runs it; a reproduction (reproContext)
+// fixes its own.
+func goEnv(ctx context.Context, dir, platform string) []string {
 	env := append(os.Environ(), "GOPROXY=off", "CGO_ENABLED=0", "PWD="+dir)
 	if goos, goarch, ok := strings.Cut(platform, "/"); ok {
 		env = append(env, "GOOS="+goos, "GOARCH="+goarch)
 	}
+	if flags, ok := ctx.Value(goFlagsKey{}).(string); ok {
+		env = append(env, "GOFLAGS="+flags) // the last value of a repeated variable wins
+	}
 	return env
+}
+
+// goFlagsKey is the context key of the GOFLAGS fixed by a reproduction.
+type goFlagsKey struct{}
+
+// reproGoFlags is the GOFLAGS of the reproductions. A set variable replaces the GOFLAGS
+// of the environment and of the go env file; -mod= keeps the default module mode, which
+// the reproductions rely on, such as the vendor mode of a module with vendor/modules.txt.
+const reproGoFlags = "-mod="
+
+// reproContext returns the context of a check that runs on a module made by a test,
+// in a temporary folder. Its go commands ignore the GOFLAGS of whoever runs the tests,
+// such as -mod=mod, which would change what the reproduction proves.
+func reproContext(t *testing.T) context.Context {
+	t.Helper()
+	return context.WithValue(t.Context(), goFlagsKey{}, reproGoFlags)
 }
 
 // runOffline runs a go command built with goEnv. A module missing from the cache is
@@ -81,7 +102,7 @@ func listBuild(ctx context.Context, root, platform string) ([]listPackage, error
 		"-json=ImportPath,Name,Dir,Standard,Module,Imports,SFiles,SysoFiles,CgoFiles,CFiles,CXXFiles,MFiles,HFiles,"+
 			"FFiles,SwigFiles,SwigCXXFiles",
 		"./...")
-	cmd.Env = goEnv(root, platform)
+	cmd.Env = goEnv(ctx, root, platform)
 	out, err := runOffline(cmd, root)
 	if err != nil {
 		return nil, err
@@ -109,7 +130,7 @@ func decodePackages(r io.Reader) ([]listPackage, error) {
 // moduleCache returns the folder of the module cache, as the go command sees it.
 func moduleCache(ctx context.Context, root string) (string, error) {
 	cmd := exec.CommandContext(ctx, "go", "env", "GOMODCACHE")
-	cmd.Env = goEnv(root, "")
+	cmd.Env = goEnv(ctx, root, "")
 	out, err := runOffline(cmd, root)
 	if err != nil {
 		return "", err
@@ -287,7 +308,7 @@ func checkBuildGraphs(ctx context.Context, root, module string, std, reach map[s
 // the form path@version (the main module without a version), and the modules it requires.
 func moduleGraph(ctx context.Context, root string) (map[string][]string, error) {
 	cmd := exec.CommandContext(ctx, "go", "mod", "graph")
-	cmd.Env = goEnv(root, "")
+	cmd.Env = goEnv(ctx, root, "")
 	out, err := runOffline(cmd, root)
 	if err != nil {
 		return nil, err
@@ -352,7 +373,7 @@ func isToolchainNode(node string) bool {
 // at the root has its own problem (checkModule). GOWORK=off disables workspaces.
 func workspaceProblems(ctx context.Context, root string) []string {
 	cmd := exec.CommandContext(ctx, "go", "env", "GOWORK")
-	cmd.Env = goEnv(root, "")
+	cmd.Env = goEnv(ctx, root, "")
 	out, err := runOffline(cmd, root)
 	if err != nil {
 		return []string{err.Error()}
@@ -720,40 +741,64 @@ func reproductions(t *testing.T) []reproduction {
 func TestCheckModuleReproductions(t *testing.T) {
 	std := stdlibSet(t)
 	for _, tt := range reproductions(t) {
-		t.Run(tt.name, func(t *testing.T) {
-			root := t.TempDir()
-			tt.setup(t, root)
+		t.Run(tt.name, func(t *testing.T) { runReproduction(t, tt, std) })
+	}
+}
 
-			r, err := checkModule(t.Context(), root, std)
-			if err != nil {
-				t.Fatal(err)
-			}
-			all := strings.Join(r.problems, "\n")
-			for _, want := range tt.want {
-				if !strings.Contains(all, want) {
-					t.Errorf("problems = %q, want one containing %q", r.problems, want)
-				}
-			}
-
-			if len(tt.wantGraph) == 0 {
-				return
-			}
-			_, graph := checkBuildGraphs(t.Context(), root, reproModule, std, map[string]bool{})
-			var msgs []string
-			for _, p := range graph {
-				if !slices.Equal(p.platforms, platforms) {
-					t.Errorf("%q found only on %v", p.message, p.platforms)
-				}
-				msgs = append(msgs, p.message)
-			}
-			all = strings.Join(msgs, "\n")
-			for _, want := range tt.wantGraph {
-				want = strings.ReplaceAll(want, "VENDOR", filepath.Join(root, "vendor", "go.yaml.in", "yaml", "v4", "dns"))
-				if !strings.Contains(all, want) {
-					t.Errorf("build graph problems = %q, want one containing %q", msgs, want)
-				}
-			}
+// TestReproductionsIgnoreGOFLAGS reproduces the review of task 017: the GOFLAGS of
+// whoever runs the tests, such as -mod=mod, does not change what a reproduction proves.
+func TestReproductionsIgnoreGOFLAGS(t *testing.T) {
+	std := stdlibSet(t)
+	var vendored reproduction
+	for _, tt := range reproductions(t) {
+		if strings.HasPrefix(tt.name, "F:") {
+			vendored = tt
+		}
+	}
+	for _, flags := range []string{"-mod=mod", "-mod=readonly"} {
+		t.Run(flags, func(t *testing.T) {
+			t.Setenv("GOFLAGS", flags)
+			runReproduction(t, vendored, std)
+			checkGOWORK(t, std)
 		})
+	}
+}
+
+// runReproduction runs a reproduction through the whole check, then through the build
+// graph alone.
+func runReproduction(t *testing.T, tt reproduction, std map[string]bool) {
+	t.Helper()
+	root := t.TempDir()
+	tt.setup(t, root)
+
+	r, err := checkModule(reproContext(t), root, std)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(r.problems, "\n")
+	for _, want := range tt.want {
+		if !strings.Contains(all, want) {
+			t.Errorf("problems = %q, want one containing %q", r.problems, want)
+		}
+	}
+
+	if len(tt.wantGraph) == 0 {
+		return
+	}
+	_, graph := checkBuildGraphs(reproContext(t), root, reproModule, std, map[string]bool{})
+	var msgs []string
+	for _, p := range graph {
+		if !slices.Equal(p.platforms, platforms) {
+			t.Errorf("%q found only on %v", p.message, p.platforms)
+		}
+		msgs = append(msgs, p.message)
+	}
+	all = strings.Join(msgs, "\n")
+	for _, want := range tt.wantGraph {
+		want = strings.ReplaceAll(want, "VENDOR", filepath.Join(root, "vendor", "go.yaml.in", "yaml", "v4", "dns"))
+		if !strings.Contains(all, want) {
+			t.Errorf("build graph problems = %q, want one containing %q", msgs, want)
+		}
 	}
 }
 
@@ -769,7 +814,7 @@ func TestCheckModuleBypasses(t *testing.T) {
 		"internal/dns/blob.syso": "not an object\n",
 		"internal/store/s.go":    "package store\n\nfunc f() {}\n",
 	})
-	r, err := checkModule(t.Context(), root, stdlibSet(t))
+	r, err := checkModule(reproContext(t), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -792,7 +837,7 @@ func TestCheckModuleGraphFailure(t *testing.T) {
 		"go.mod":            reproGoMod(""),
 		"internal/api/x.go": "package api\n\nimport _ \"" + reproModule + "/internal/missing\"\n",
 	})
-	r, err := checkModule(t.Context(), root, stdlibSet(t))
+	r, err := checkModule(reproContext(t), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -806,7 +851,7 @@ func TestCheckModuleGraphFailure(t *testing.T) {
 		"go.mod":            reproGoMod("\nrequire example.com/notcached v1.0.0\n"),
 		"internal/api/x.go": "package api\n\nimport _ \"example.com/notcached\"\n",
 	})
-	r, err = checkModule(t.Context(), root, stdlibSet(t))
+	r, err = checkModule(reproContext(t), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -826,7 +871,12 @@ func TestCheckModuleGraphFailure(t *testing.T) {
 // GOWORK variable, outside the root of the module and inside a hidden folder that the
 // walk skips, with a local module that takes the path of an authorized library.
 func TestCheckModuleGOWORK(t *testing.T) {
-	std := stdlibSet(t)
+	checkGOWORK(t, stdlibSet(t))
+}
+
+// checkGOWORK runs the reproduction of TestCheckModuleGOWORK.
+func checkGOWORK(t *testing.T, std map[string]bool) {
+	t.Helper()
 	root := t.TempDir()
 	writeFiles(t, root, map[string]string{
 		"go.mod":                     reproGoMod(""),
@@ -838,7 +888,7 @@ func TestCheckModuleGOWORK(t *testing.T) {
 	work := filepath.Join(root, ".w", "go.work")
 	t.Setenv("GOWORK", work)
 
-	r, err := checkModule(t.Context(), root, std)
+	r, err := checkModule(reproContext(t), root, std)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -869,7 +919,7 @@ func TestCheckModuleUnreadGraph(t *testing.T) {
 		"go.sum":               string(sumYAML),
 		"internal/config/x.go": "package config\n\nimport _ \"go.yaml.in/yaml/v4\"\n",
 	})
-	r, err := checkModule(t.Context(), root, stdlibSet(t))
+	r, err := checkModule(reproContext(t), root, stdlibSet(t))
 	if err != nil {
 		t.Fatal(err)
 	}

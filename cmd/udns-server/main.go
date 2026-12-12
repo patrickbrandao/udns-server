@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sync"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/config"
@@ -56,9 +57,14 @@ type system struct {
 	hostname       func() (string, error)
 	profile        config.Profile
 
+	// stderrMu keeps whole the messages that warnf writes from its goroutines.
+	stderrMu sync.Mutex
+
 	// notify and stopNotify subscribe to signals, as signal.Notify and signal.Stop.
 	notify     func(c chan<- os.Signal, sig ...os.Signal)
 	stopNotify func(c chan<- os.Signal)
+	// ignore ignores signals, as signal.Ignore.
+	ignore func(sig ...os.Signal)
 	// exit ends the process at once; used only when shutdown overruns its limit.
 	exit func(code int)
 	now  func() time.Time
@@ -78,6 +84,7 @@ func newSystem(stdout, stderr io.Writer) *system {
 		hostname:      os.Hostname,
 		notify:        signal.Notify,
 		stopNotify:    signal.Stop,
+		ignore:        signal.Ignore,
 		exit:          os.Exit,
 		now:           time.Now,
 		shutdownLimit: shutdownLimit,

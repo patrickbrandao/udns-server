@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // Prefix starts the name of every metric of the server.
@@ -208,8 +209,30 @@ var (
 	labelEscaper = strings.NewReplacer(`\`, `\\`, "\n", `\n`, `"`, `\"`)
 )
 
-func escapeHelp(s string) string  { return helpEscaper.Replace(s) }
-func escapeLabel(s string) string { return labelEscaper.Replace(s) }
+func escapeHelp(s string) string  { return helpEscaper.Replace(validUTF8(s)) }
+func escapeLabel(s string) string { return labelEscaper.Replace(validUTF8(s)) }
+
+// validUTF8 returns s with each byte that is not part of valid UTF-8 replaced by
+// U+FFFD. The exposition format requires UTF-8, and a single invalid byte in a label
+// value, such as one taken from a log error, would make Prometheus refuse the whole
+// scrape.
+func validUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 2*utf8.UTFMax)
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			b.WriteRune(utf8.RuneError)
+		} else {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
+}
 
 // Registry holds the collectors of the server. Its methods are safe for concurrent use.
 type Registry struct {

@@ -29,7 +29,9 @@ scrape_configs:
 
 ## Metrics
 
-Every name starts with `udns_`. Counters end in `_total` and only grow while the process runs.
+Every name starts with `udns_`. Counters end in `_total` and only grow while the process runs. Label values are
+always valid UTF-8, as the format requires: each byte that is not, such as in a value taken from an error, is shown
+as U+FFFD (`�`).
 
 ### Process
 

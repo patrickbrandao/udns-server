@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	stdlog "log"
 	"net"
@@ -22,10 +23,16 @@ import (
 const (
 	// httpShutdownTimeout bounds the wait for open requests to the metrics endpoint.
 	httpShutdownTimeout = 2 * time.Second
-	// shutdownLimit bounds the whole shutdown. It covers httpShutdownTimeout and
-	// ulog.FlushTimeout with room to spare, and ends the process before 10 seconds even
-	// if a step does not respect its own limit.
+	// shutdownLimit bounds the whole shutdown. It covers httpShutdownTimeout,
+	// ulog.FlushTimeout and stderrWait with room to spare, and, with watchdogWait, ends
+	// the process before 10 seconds even if a step does not respect its own limit.
 	shutdownLimit = 9500 * time.Millisecond
+	// stderrWait bounds the wait for a message to the standard error. The standard
+	// error may be a pipe that nobody reads, such as 2>&1 | ... or a stalled journal: a
+	// message there is best effort and never delays the shutdown (D-0053).
+	stderrWait = 500 * time.Millisecond
+	// watchdogWait bounds the wait for the message of the watchdog, after shutdownLimit.
+	watchdogWait = 250 * time.Millisecond
 )
 
 // Timeouts of the metrics endpoint, which only serves short local requests.
@@ -56,7 +63,7 @@ func runServe(sys *system, args []string) int {
 	opts := sys.configOptions(*path)
 	cfg, err := config.Load(opts)
 	if err != nil {
-		printf(sys.stderr, "%s serve: %v\n", programName, err)
+		sys.warnf(stderrWait, "%s serve: %v\n", programName, err)
 		return exitFailure
 	}
 	s := &server{sys: sys, opts: opts, cfg: cfg, start: start}
@@ -121,9 +128,14 @@ func logOptions(cfg *config.Config, stdout io.Writer) ulog.Options {
 // run starts the server, waits for a signal and shuts it down.
 func (s *server) run(ctx context.Context) int {
 	sys := s.sys
+	// A reader of the logs that goes away, such as a pipe whose reader ends, must not end
+	// the server: with SIGPIPE ignored, the write fails, the destination counts the
+	// records lost, and the server goes on (D-0053). Without this, Go ends the process on a broken
+	// standard output or standard error.
+	sys.ignore(syscall.SIGPIPE)
 	logger, err := ulog.New(logOptions(s.cfg, sys.stdout))
 	if err != nil {
-		printf(sys.stderr, "%s serve: cannot start the logs: %v\n", programName, err)
+		sys.warnf(stderrWait, "%s serve: cannot start the logs: %v\n", programName, err)
 		return exitFailure
 	}
 	s.logger = logger
@@ -140,7 +152,7 @@ func (s *server) run(ctx context.Context) int {
 	srv, addr, serveErr, err := s.startMetrics(ctx)
 	if err != nil {
 		s.logger.Error("cannot start the metrics endpoint", ulog.String("error", err.Error()))
-		printf(sys.stderr, "%s serve: cannot start the metrics endpoint: %v\n", programName, err)
+		sys.warnf(stderrWait, "%s serve: cannot start the metrics endpoint: %v\n", programName, err)
 		s.flushLogs(ctx)
 		return exitFailure
 	}
@@ -166,7 +178,7 @@ wait:
 			break wait
 		case err := <-serveErr:
 			s.logger.Error("the metrics endpoint stopped", ulog.String("error", err.Error()))
-			printf(sys.stderr, "%s serve: the metrics endpoint stopped: %v\n", programName, err)
+			sys.warnf(stderrWait, "%s serve: the metrics endpoint stopped: %v\n", programName, err)
 			code = exitFailure
 			break wait
 		}
@@ -230,7 +242,8 @@ func (s *server) startMetrics(ctx context.Context) (*http.Server, string, <-chan
 	return srv, ln.Addr().String(), serveErr, nil
 }
 
-// flushLogs writes the records still queued, for up to ulog.FlushTimeout.
+// flushLogs writes the records still queued, for up to ulog.FlushTimeout. The report of
+// the records dropped goes to the standard error, for up to stderrWait more.
 func (s *server) flushLogs(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, ulog.FlushTimeout)
 	defer cancel()
@@ -239,7 +252,7 @@ func (s *server) flushLogs(ctx context.Context) {
 		for _, d := range s.logger.Stats().Destinations {
 			dropped += d.Dropped
 		}
-		printf(s.sys.stderr, "%s serve: the logs were not fully written within %s (%v); %d records dropped\n",
+		s.sys.warnf(stderrWait, "%s serve: the logs were not fully written within %s (%v); %d records dropped\n",
 			programName, ulog.FlushTimeout, err, dropped)
 	}
 }
@@ -267,10 +280,21 @@ func (s *server) reload() {
 	}
 }
 
+// secretKeys returns the value of each secret key, which Entries never shows. A secret
+// is compared with Secret.Equal, so that a change of value alone is found without
+// revealing either value.
+var secretKeys = map[string]func(*config.Config) config.Secret{
+	"sync.group_secret":          func(c *config.Config) config.Secret { return c.Sync.GroupSecret },
+	"sync.group_secret_previous": func(c *config.Config) config.Secret { return c.Sync.GroupSecretPrevious },
+	"admin.password":             func(c *config.Config) config.Secret { return c.Admin.Password },
+	"backup.key":                 func(c *config.Config) config.Secret { return c.Backup.Key },
+	"backup.s3.access_key":       func(c *config.Config) config.Secret { return c.Backup.S3.AccessKey },
+	"backup.s3.secret_key":       func(c *config.Config) config.Secret { return c.Backup.S3.SecretKey },
+}
+
 // restartKeys lists the keys whose value or source differs between the running
-// configuration and a new reading, except the ones SIGHUP applies. Secret values are
-// not compared, since they are never shown: a secret that only changed its value is
-// not listed.
+// configuration and a new reading, except the ones SIGHUP applies. A secret is listed
+// by its name when its value changed; the value itself is never revealed.
 func restartKeys(running, next *config.Config) []string {
 	old := map[string]config.Entry{}
 	for _, e := range running.Entries() {
@@ -281,7 +305,12 @@ func restartKeys(running, next *config.Config) []string {
 		if slices.Contains(reloadableKeys, e.Key) {
 			continue
 		}
-		if o := old[e.Key]; o.Value != e.Value || o.Source != e.Source {
+		o := old[e.Key]
+		changed := o.Value != e.Value || o.Source != e.Source
+		if secret, ok := secretKeys[e.Key]; ok && !changed {
+			changed = !secret(running).Equal(secret(next))
+		}
+		if changed {
 			keys = append(keys, e.Key)
 		}
 	}
@@ -290,11 +319,36 @@ func restartKeys(running, next *config.Config) []string {
 
 // startWatchdog ends the process with exitFailure if the shutdown takes longer than
 // limit. Each step of the shutdown has its own, shorter limit; this is the last guard.
+// Its message waits at most watchdogWait: the process ends even if the standard error
+// is stuck.
 func startWatchdog(sys *system, limit time.Duration) *time.Timer {
 	return time.AfterFunc(limit, func() {
-		printf(sys.stderr, "%s serve: shutdown took longer than %s; exiting now\n", programName, limit)
+		sys.warnf(watchdogWait, "%s serve: shutdown took longer than %s; exiting now\n", programName, limit)
 		sys.exit(exitFailure)
 	})
+}
+
+// warnf writes a message to the standard error, waiting at most wait for the write,
+// and reports whether it was written in time. A write still blocked goes on in its
+// goroutine and ends with the process; later messages wait behind it, each for its own
+// limit.
+func (s *system) warnf(wait time.Duration, format string, a ...any) bool {
+	msg := fmt.Sprintf(format, a...)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.stderrMu.Lock()
+		defer s.stderrMu.Unlock()
+		_, _ = io.WriteString(s.stderr, msg) // nowhere else to report a failure
+	}()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // signalName returns the conventional name of a shutdown signal.

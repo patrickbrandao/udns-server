@@ -49,13 +49,23 @@ Configuration warnings, such as a missing `backup.key`, are logged as `warn` rec
 On `SIGTERM` or `SIGINT`, the server reports itself not ready, stops the metrics endpoint, logs `stopping` and
 `stopped`, and writes the log records still queued for up to 5 seconds. A log destination that is stuck, such as a
 standard output that nobody reads, cannot delay the shutdown past that limit: its remaining records are dropped,
-counted, and reported on the standard error. Shutdown ends with exit code 0. If it ever took longer than 9.5
-seconds, the process would end at once with exit code 1.
+counted, and reported on the standard error. Shutdown ends with exit code 0.
+
+Messages on the standard error are best effort. When the standard error is stuck too, as with `serve 2>&1 | ...` and
+a reader that stops reading, the server waits at most 0.5 seconds for its message and ends without it: the shutdown
+still ends in about 5.5 seconds, with exit code 0. If the shutdown ever took longer than 9.5 seconds, the process
+would end at once with exit code 1, waiting at most 0.25 seconds for its message, so always within 10 seconds.
+
+The server ignores `SIGPIPE`. When the reader of its standard output or standard error goes away, such as
+`serve | head -1`, the writes fail, the records sent to that output are lost and counted in
+`udns_log_destination_failed_total`, and the server keeps running; `SIGTERM` still ends it with exit code 0. Keep a
+second log destination, such as `file`, when the standard output may go away.
 
 On `SIGHUP`, the server logs `configuration reloaded` with the log level now in use. The other keys need a restart; the
-server logs which ones changed in a `warn` record. Certificates and trusted proxies will be reloaded on `SIGHUP` too,
-once the HTTPS service and the API exist. If the configuration has become invalid, the server logs why and keeps the
-one it is running with.
+server logs which ones changed in a `warn` record, by name only. A secret whose value changed, such as a new password
+in the file of `admin.password_file`, is listed by its key, `admin.password`, never with its value. Certificates and
+trusted proxies will be reloaded on `SIGHUP` too, once the HTTPS service and the API exist. If the configuration has
+become invalid, the server logs why and keeps the one it is running with.
 
 ## config check
 
