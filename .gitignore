@@ -1,0 +1,66 @@
+# --- Segredos e configuração local ---
+# O .env da raiz é versionado e não contém segredos.
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+secrets/
+
+# --- Dados e volumes locais ---
+/data/
+/volumes/
+*.db
+*.db-shm
+*.db-wal
+*.mmdb
+
+# --- Dumps e backups ---
+*.dump
+*.sql.gz
+*.bak
+/backups/
+
+# --- Logs, traces e debug ---
+*.log
+logs/
+*.prof
+*.pprof
+*.heapsnapshot
+
+# --- Go ---
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+go.work
+go.work.sum
+
+# --- Interface web ---
+node_modules/
+/web/dist/
+/web/coverage/
+*.tsbuildinfo
+
+# --- Caches e ferramentas ---
+.cache/
+/.tools/
+
+# --- IDE e sistema operacional ---
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
+
+# --- Configuração pessoal de agentes ---
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
+
+# --- Material local e pastas que não devem existir ---
+/tmp/
+.grill/

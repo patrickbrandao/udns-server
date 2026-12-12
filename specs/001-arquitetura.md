@@ -1,0 +1,93 @@
+# 001 — Arquitetura
+
+Status: aprovada
+Depende de: 000
+
+## Contexto
+
+Um único processo reúne DNS, sincronização, API, interface web e MCP. Não há serviço auxiliar: cada servidor tem o
+próprio banco e a própria cópia de tudo.
+
+## Requisitos
+
+- RF-01: o processo roda sozinho, sem banco, cache ou mensageria externos.
+- RF-02: uma falha na API, na web ou na sincronização não interrompe as respostas DNS.
+- RF-03: as respostas DNS saem da memória; nenhuma consulta DNS acessa o banco.
+- RNF-01: binário estático, compilado com `CGO_ENABLED=0`, para Linux amd64 e arm64.
+
+## Comportamento
+
+### Componentes
+
+| Pacote | Responsabilidade | Spec |
+|---|---|---|
+| `cmd/udns-server` | início, encerramento e CLI | [016](016-configuracao-e-cli.md) |
+| `internal/dns` | formato das mensagens, tipos de registro, EDNS(0), TSIG | [005](005-protocolo-dns.md) |
+| `internal/server` | escuta UDP e TCP, resposta às consultas, limite de respostas, DNS UPDATE | [005](005-protocolo-dns.md), [013](013-acme-e-dns-update.md) |
+| `internal/dnssec` | chaves, assinaturas, NSEC e NSEC3 | [006](006-dnssec.md) |
+| `internal/store` | banco, versões, lotes, histórico e cópia das zonas em memória | [007](007-armazenamento.md) |
+| `internal/sync` | conexão entre servidores e conciliação | [008](008-sincronizacao.md) |
+| `internal/api` | rotas HTTP, HTTPS e entrega da interface web | [009](009-api-http.md) |
+| `internal/auth` | contas, senhas, sessões, tokens e permissões | [010](010-contas-e-acesso.md) |
+| `internal/mcp` | servidor MCP sobre a mesma camada da API | [012](012-mcp.md) |
+| `internal/config` | leitura e validação da configuração | [016](016-configuracao-e-cli.md) |
+| `internal/log` | fila, destinos e rotação dos logs | [014](014-logs-e-metricas.md) |
+| `internal/metrics` | métricas e verificação de saúde | [014](014-logs-e-metricas.md) |
+| `internal/backup` | geração, envio e restauração de backups | [015](015-backup.md) |
+| `internal/cert` | certificado do servidor, por arquivo ou ACME | [003](003-infraestrutura-e-operacao.md) |
+| `web/` | interface em React e TypeScript | [011](011-interface-web.md) |
+
+### Caminho de uma edição
+
+1. API, MCP ou DNS UPDATE autentica e confere a permissão.
+2. `store` valida o lote, atribui a versão e grava tudo em uma transação.
+3. `store` troca a cópia em memória da zona; `dnssec` refaz só as assinaturas afetadas, antes da troca.
+4. `sync` envia o lote aos outros servidores, que repetem os passos 2 e 3 com a mesma versão.
+
+### Falhas
+
+| Falha | Comportamento |
+|---|---|
+| Outro servidor fora do ar | segue ativo e envia o que faltou quando ele voltar |
+| Todos os outros fora do ar | segue respondendo e aceitando edições, com sinal de isolado |
+| Banco sem espaço ou com erro de escrita | recusa edições, segue respondendo da memória e sinaliza erro |
+| Destino de log indisponível | descarta e conta; o DNS não espera |
+| S3 ou ACME indisponível | tenta de novo depois e sinaliza; o DNS não é afetado |
+
+### Stack
+
+| Parte | Escolha |
+|---|---|
+| Servidor | Go, versão estável mais recente no início da F0, fixada em `go.mod` |
+| Banco | SQLite, com `modernc.org/sqlite` |
+| Interface | React e TypeScript; Node.js LTS só na compilação |
+| Configuração | YAML e variáveis de ambiente |
+| Protocolo DNS | próprio, com a criptografia da biblioteca padrão |
+
+## Interfaces e contratos
+
+- API HTTP: contrato em `openapi.yaml` (OpenAPI 3.1), na raiz, criado na fase F2 junto com as primeiras rotas.
+- Sincronização entre servidores: contrato em [008](008-sincronizacao.md).
+- DNS: contratos são as RFCs listadas em [005](005-protocolo-dns.md).
+
+Dependências permitidas entre pacotes: `dns` não importa nenhum outro pacote interno; `dnssec` importa só `dns`;
+`store` importa `dns` e `dnssec`; os demais usam `store` pelas interfaces dele.
+
+## Dados
+
+Todos os dados persistentes pertencem a `internal/store`. Nenhum outro pacote acessa o banco diretamente.
+
+## Critérios de aceite
+
+- [ ] O binário inicia em uma máquina Linux limpa, sem instalar nada além dele.
+- [ ] Um teste interrompe API e sincronização com erro forçado, e o DNS continua respondendo.
+- [ ] Um teste confere as dependências permitidas entre pacotes.
+
+## Fora de escopo
+
+- Separar componentes em serviços.
+- Banco externo.
+
+## Decisões relacionadas
+
+D-0010, D-0018, D-0023, D-0024, D-0025, D-0026, D-0043

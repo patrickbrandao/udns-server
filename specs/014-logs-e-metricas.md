@@ -1,0 +1,103 @@
+# 014 — Logs e métricas
+
+Status: aprovada
+Depende de: 001, 016
+
+## Contexto
+
+O servidor recebe milhares de consultas por segundo. Registrar eventos não pode atrasar respostas, nem durante um
+ataque.
+
+## Requisitos
+
+- RF-01: escrever logs por uma fila circular em memória, descarregada por uma thread própria.
+- RF-02: enviar para um ou mais destinos: arquivo, syslog local, syslog remoto e saída padrão.
+- RF-03: ligar o registro de consultas para o servidor todo, por prazo, ou por zona, por prazo ou sem prazo.
+- RF-04: oferecer modo debug, com todas as requisições e respostas.
+- RF-05: expor métricas Prometheus e verificação de saúde.
+- RNF-01: com registro de consultas ligado e destino travado, o servidor mantém as metas de desempenho de
+  [000](000-visao-geral.md).
+
+## Comportamento
+
+### Filas
+
+- **Fila geral:** serviço, consultas e debug. Capacidade de 65536 registros.
+- **Fila de segurança:** login, permissões, TSIG, sincronização recusada e auditoria. Capacidade de 4096 registros.
+- Escrever na fila nunca bloqueia. Com ela cheia, o registro novo é descartado e contado.
+- Cada destino tem a própria fila de saída: um destino lento não atrasa os outros.
+- Ao encerrar, o servidor descarrega as filas por até 5 segundos.
+- Auditoria e registros de acesso também são gravados no banco, por caminho próprio, e não dependem destas filas.
+
+### Destinos
+
+| Destino | Detalhes |
+|---|---|
+| Arquivo | um por tipo (`service.log`, `query.log`, `debug.log`), com rotação por tamanho e idade |
+| Syslog local | soquete do sistema |
+| Syslog remoto | RFC 5424, por UDP, TCP ou TLS |
+| Saída padrão | uma linha JSON por registro |
+
+Cada tipo de log pode ir para destinos diferentes. O padrão é a saída padrão para o serviço e o arquivo para
+consultas e debug.
+
+### Formato
+
+JSON, uma linha por registro, com `time` (UTC), `level`, `type`, `msg`, `server` e campos próprios. Registro de
+consulta: origem, porta, transporte, zona, nome, tipo, código de resposta, tamanho, duração e view.
+
+### Registro de consultas
+
+| Alcance | Prazo |
+|---|---|
+| Servidor todo | obrigatório, até 72 horas |
+| Uma zona | opcional; pode ficar ligado sem prazo |
+
+- Desligado por padrão. Só administradores ligam.
+- A escolha por zona é sincronizada; a do servidor todo é local.
+- A tela avisa enquanto houver registro ligado, porque ele guarda IPs.
+
+### Modo debug
+
+Registra todas as requisições e respostas DNS, com o conteúdo decodificado, e as da API, sem senhas, tokens nem
+corpos com segredos. Desliga sozinho em até 72 horas.
+
+### Métricas
+
+Em `/metrics`, na porta 2055, só em 127.0.0.1 por padrão. Prefixo `udns_`. No mínimo:
+
+- consultas por transporte, tipo e código de resposta; tempo de resposta; respostas limitadas;
+- estado da sincronização, atraso e última confirmação por servidor;
+- edições por origem, conflitos e registros inativos;
+- assinaturas a vencer e validade do certificado;
+- registros de log descartados, por fila e destino;
+- último backup com sucesso, por destino.
+
+Nomes de zona só entram em métricas se o operador ativar, para não criar séries demais.
+
+### Saúde
+
+`/healthz` responde se o processo está ativo; `/readyz`, se o DNS está respondendo com a cópia completa.
+
+## Interfaces e contratos
+
+Configuração em [016](016-configuracao-e-cli.md). Ligar e desligar pela API, pela tela ou pela CLI.
+
+## Dados
+
+Prazos e limites em [004](004-dados-e-retencao.md).
+
+## Critérios de aceite
+
+- [ ] Com cada destino travado, um por vez, as metas de desempenho se mantêm e os descartes são contados.
+- [ ] Durante uma enxurrada de consultas, nenhum registro de segurança é perdido.
+- [ ] Um teste confirma que senhas, tokens e chaves não aparecem em nenhum destino, inclusive em debug.
+- [ ] O registro por prazo desliga sozinho, inclusive após reinício.
+
+## Fora de escopo
+
+- Envio de alertas, rastreamento distribuído e painéis prontos.
+
+## Decisões relacionadas
+
+D-0036, D-0038, D-0039

@@ -1,0 +1,123 @@
+# 016 — Configuração e CLI
+
+Status: aprovada
+Depende de: 001
+
+## Contexto
+
+Só o que é próprio de cada servidor fica na configuração. Zonas, contas e permissões ficam no banco.
+
+## Requisitos
+
+- RF-01: ler um arquivo YAML e variáveis `UDNS_*`, que prevalecem.
+- RF-02: recusar chave desconhecida, valor inválido e combinação sem sentido, com mensagem que diga onde e por quê.
+- RF-03: aceitar segredo por arquivo separado.
+- RF-04: oferecer os comandos abaixo no mesmo binário.
+
+## Comportamento
+
+### Leitura
+
+- Arquivo: opção `--config`, depois `UDNS_CONFIG`, depois `/etc/udns/server/config.yaml`. Na imagem Docker, o padrão
+  é `/data/config.yaml`.
+- O arquivo é opcional se as variáveis bastarem.
+- Todo segredo aceita a forma com `_file` (ou `_FILE`), que aponta um arquivo. Definir as duas formas é erro.
+- Arquivo com segredo e permissão aberta a outros usuários gera aviso.
+- Durações: `30m`, `24h`, `90d`. Tamanhos: `100MB`, `1GB`. Listas em variáveis são separadas por vírgula.
+- Mudanças exigem reinício, exceto certificados, nível de log e proxies confiáveis, relidos com `SIGHUP`.
+
+### Chaves
+
+| Chave | Variável | Padrão |
+|---|---|---|
+| `server.name` | `UDNS_SERVER_NAME` | nome da máquina |
+| `data_dir` | `UDNS_DATA_DIR` | `/var/lib/udns/server`; `/data` na imagem |
+| `dns.listen` | `UDNS_DNS_LISTEN` | `:53`; `:2053` na imagem |
+| `dns.rate_limit` | `UDNS_DNS_RATE_LIMIT` | `20` |
+| `dns.rate_limit_exempt` | `UDNS_DNS_RATE_LIMIT_EXEMPT` | vazio |
+| `http.listen` | `UDNS_HTTP_LISTEN` | `:80`; `:2080` na imagem |
+| `http.trusted_proxies` | `UDNS_TRUSTED_PROXIES` | vazio |
+| `https.listen` | `UDNS_HTTPS_LISTEN` | `:443`; `:2443` na imagem |
+| `https.cert_file`, `https.key_file` | `UDNS_HTTPS_CERT_FILE`, `UDNS_HTTPS_KEY_FILE` | vazio |
+| `https.acme.enabled` | `UDNS_HTTPS_ACME_ENABLED` | `false` |
+| `https.acme.email` | `UDNS_HTTPS_ACME_EMAIL` | vazio |
+| `https.acme.directory` | `UDNS_HTTPS_ACME_DIRECTORY` | emissor público definido na F4 |
+| `https.acme.accept_terms` | `UDNS_HTTPS_ACME_ACCEPT_TERMS` | `false` |
+| `sync.listen` | `UDNS_SYNC_LISTEN` | `:2054` |
+| `sync.advertise` | `UDNS_SYNC_ADVERTISE` | endereço detectado |
+| `sync.peers` | `UDNS_SYNC_PEERS` | vazio |
+| `sync.new_group` | `UDNS_SYNC_NEW_GROUP` | `false` |
+| `sync.group_secret` | `UDNS_SYNC_GROUP_SECRET` | segredo, obrigatório se houver outros servidores |
+| `sync.group_secret_previous` | `UDNS_SYNC_GROUP_SECRET_PREVIOUS` | vazio |
+| `admin.username` | `UDNS_ADMIN_USERNAME` | vazio |
+| `admin.password` | `UDNS_ADMIN_PASSWORD` | segredo |
+| `auth.session_idle`, `auth.session_max` | `UDNS_AUTH_SESSION_IDLE`, `UDNS_AUTH_SESSION_MAX` | `30m`, `24h` |
+| `log.level` | `UDNS_LOG_LEVEL` | `info` |
+| `log.service`, `log.query`, `log.debug` | `UDNS_LOG_SERVICE`, `UDNS_LOG_QUERY`, `UDNS_LOG_DEBUG` | `stdout`; `file`; `file` |
+| `log.file.dir` | `UDNS_LOG_FILE_DIR` | `logs/` na pasta de dados |
+| `log.file.max_size`, `log.file.max_age` | `UDNS_LOG_FILE_MAX_SIZE`, `UDNS_LOG_FILE_MAX_AGE` | `1GB`, `7d` |
+| `log.syslog.address` | `UDNS_LOG_SYSLOG_ADDRESS` | vazio; ex.: `tls://logs.example.net:6514` |
+| `metrics.listen` | `UDNS_METRICS_LISTEN` | `127.0.0.1:2055` |
+| `retention.history` | `UDNS_RETENTION_HISTORY` | `90d` |
+| `retention.acme_history` | `UDNS_RETENTION_ACME_HISTORY` | `7d` |
+| `retention.access`, `retention.audit` | `UDNS_RETENTION_ACCESS`, `UDNS_RETENTION_AUDIT` | `365d` |
+| `retention.sync_min` | `UDNS_RETENTION_SYNC_MIN` | `7d` |
+| `retention.profiles` | `UDNS_RETENTION_PROFILES` | `7d` |
+| `backup.key` | `UDNS_BACKUP_KEY` | segredo; sem ele, não há backup automático |
+| `backup.schedule` | `UDNS_BACKUP_SCHEDULE` | `03:00` |
+| `backup.local.keep` | `UDNS_BACKUP_LOCAL_KEEP` | `7` |
+| `backup.s3.endpoint`, `.bucket`, `.prefix`, `.region` | `UDNS_BACKUP_S3_ENDPOINT`, `_BUCKET`, `_PREFIX`, `_REGION` | vazio |
+| `backup.s3.access_key`, `.secret_key` | `UDNS_BACKUP_S3_ACCESS_KEY`, `_SECRET_KEY` | segredos |
+| `backup.s3.max_age` | `UDNS_BACKUP_S3_MAX_AGE` | `30d` |
+
+`log.service`, `log.query` e `log.debug` aceitam uma lista com `file`, `syslog`, `syslog-remote` e `stdout`.
+Uma escuta com valor vazio desliga aquele serviço. HTTPS só inicia se houver certificado ou ACME.
+
+Sem `sync.new_group` e sem `sync.peers`, um servidor sem dados não inicia e explica as duas opções.
+
+### CLI
+
+| Comando | Função |
+|---|---|
+| `serve` | inicia o servidor |
+| `version` | versão, commit e plataforma |
+| `config check` | valida a configuração e mostra o resultado, sem segredos |
+| `group secret` | gera um segredo de grupo |
+| `status` | estado local e da sincronização |
+| `admin reset-password <conta>` | define senha temporária |
+| `server remove <nome>` | retira um servidor do grupo |
+| `query-log on\|off`, `debug on\|off` | registro de consultas e modo debug |
+| `backup create\|list\|verify\|restore` | ver [015](015-backup.md) |
+| `healthcheck` | sai com 0 se o servidor estiver pronto |
+
+- Comandos que falam com o processo em execução usam um soquete local na pasta de dados, acessível só ao usuário do
+  serviço.
+- Saída em texto, ou em JSON com `--json`. Código de saída 0 para sucesso, 1 para falha e 2 para uso incorreto.
+
+### Início e encerramento
+
+- O processo fica em primeiro plano e encerra com `SIGTERM` ou `SIGINT`, em até 10 segundos: para de aceitar conexões,
+  termina as respostas, grava o banco e descarrega os logs.
+
+## Interfaces e contratos
+
+Esta tabela é o contrato da configuração. Mudar nome ou sentido de uma chave é mudança de contrato público.
+
+## Dados
+
+A configuração é local e não é sincronizada.
+
+## Critérios de aceite
+
+- [ ] Cada chave tem teste de padrão, arquivo, variável e valor inválido.
+- [ ] `config check` nunca mostra o valor de um segredo.
+- [ ] O exemplo comentado em `deploy/examples/config.yaml` é aceito por `config check`.
+- [ ] O encerramento cumpre os 10 segundos com carga.
+
+## Fora de escopo
+
+- Configuração pela interface web.
+
+## Decisões relacionadas
+
+D-0011, D-0018, D-0022, D-0028, D-0030

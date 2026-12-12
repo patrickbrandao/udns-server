@@ -1,0 +1,64 @@
+# Decisões travadas
+
+Regra: nenhum agente propõe alterar uma decisão aceita nem reintroduzir uma alternativa rejeitada.
+Só o usuário reabre uma decisão, pedindo explicitamente. Diante de um impedimento real,
+pare e reporte o fato, a decisão afetada e o impacto, sem propor substituta.
+
+Para uma decisão nova, use [TEMPLATE.md](TEMPLATE.md) e o próximo número livre.
+Perguntas em aberto ficam nas specs até haver uma decisão.
+
+| ID | Decisão | Status | Rejeitadas |
+|---|---|---|---|
+| [D-0000](0000-entrevista-inicial.md) | Registro da entrevista inicial | registro | — |
+| [D-0001](0001-registro-de-decisoes.md) | Um arquivo por decisão | aceita | seção no CHANGELOG |
+| [D-0002](0002-projeto-independente.md) | Projeto novo, sem herança | aceita | suceder o uDNS atual; DNS interno do RailApp; kvsync v0.4 como está |
+| [D-0003](0003-produto-e-escopo.md) | Produto, MVP e limites | aceita | escopo só interno; um único operador; MVP sem DNSSEC; MVP de um servidor; tudo de uma vez |
+| [D-0004](0004-rfcs-do-nucleo.md) | Compromisso com o núcleo de RFCs | aceita | todas as RFCs vigentes, na 1.0 ou por matriz |
+| [D-0005](0005-metas-numericas.md) | Escala, desempenho e propagação | provisória (revisar se o teste de sincronização mostrar que 1 s em 99% é inviável) | escala média ou grande; 2 mil ou 50 mil consultas/s; propagação em 5 s ou 60 s |
+| [D-0006](0006-acme-dns01.md) | ACME DNS-01 por API e por DNS UPDATE | aceita | só API; RFC 2136 adiado; emitir certificados dos domínios hospedados |
+| [D-0007](0007-sucesso-do-mvp.md) | MVP validado por testes automatizados | aceita | domínio real por 30 dias; todos os domínios migrados |
+| [D-0008](0008-unidade-de-sincronizacao.md) | Conjunto de registros com lote | aceita | zona inteira; conjunto sem lote |
+| [D-0009](0009-relogio-logico-hibrido.md) | Ordem por relógio lógico híbrido | aceita | só o relógio; conflito para o usuário resolver |
+| [D-0010](0010-topologia-e-isolamento.md) | Todos com todos, e servidor isolado segue ativo | aceita | topologia livre; servidor central; recusar edições; parar após prazo |
+| [D-0011](0011-segredo-do-grupo.md) | Segredo compartilhado entre servidores | aceita | identidade por servidor com convite; certificados de uma CA |
+| [D-0012](0012-canal-de-sincronizacao.md) | TLS 1.3 com prova do segredo | provisória (revisar se a análise de segurança da fase F3 apontar falha) | nenhuma alternativa avaliada |
+| [D-0013](0013-assinatura-dnssec.md) | Cada servidor assina com a mesma chave | aceita | chave própria por servidor; quem edita assina |
+| [D-0014](0014-chave-dnssec-unica.md) | Uma chave por zona, troca manual | aceita | KSK e ZSK com troca automática; KSK e ZSK com troca manual |
+| [D-0015](0015-algoritmo-dnssec.md) | ECDSA P-256 com SHA-256 | provisória (revisar se algum registrador usado não aceitar) | nenhuma alternativa avaliada |
+| [D-0016](0016-prova-de-inexistencia.md) | NSEC3 por padrão, NSEC opcional | aceita | só NSEC; negação gerada na hora |
+| [D-0017](0017-registros-incompativeis.md) | Vence o mais novo, com aviso | aceita | CNAME sempre perde; manter a última versão válida |
+| [D-0018](0018-interfaces.md) | Web, API, CLI e MCP | aceita | só web e API; CLI sem MCP; MCP depois do MVP |
+| [D-0019](0019-historico-com-restauracao.md) | Histórico com opção de restaurar | aceita | só auditoria; só o estado atual |
+| [D-0020](0020-login-so-com-senha.md) | Login só com senha | aceita | TOTP opcional; TOTP obrigatório; OIDC no MVP |
+| [D-0021](0021-papeis-por-zona.md) | Administrador, editor e leitor | aceita | um único operador; vários administradores; dono por zona; permissões detalhadas |
+| [D-0022](0022-primeiro-administrador.md) | Primeiro administrador por variável de ambiente | aceita | comando na CLI; código no log |
+| [D-0023](0023-linguagem-go.md) | Go como linguagem | aceita | Rust; C |
+| [D-0024](0024-protocolo-dns-proprio.md) | Protocolo DNS escrito neste projeto | aceita | biblioteca DNS pronta; nenhuma biblioteca externa |
+| [D-0025](0025-sqlite-embutido.md) | SQLite embutido, sem CGO | aceita | chave-valor embutido; arquivos em disco; PostgreSQL |
+| [D-0026](0026-interface-react.md) | React e TypeScript | aceita | HTML do servidor com htmx; Svelte |
+| [D-0027](0027-entrega-e-plataformas.md) | Binário e imagem Docker, em Linux | aceita | só binário; só imagem; pacotes .deb e .rpm; só amd64; FreeBSD |
+| [D-0028](0028-rede-portas-e-pastas.md) | Portas diretas, redirecionadas ou atrás de proxy | aceita | obrigar rede do host; obrigar portas publicadas |
+| [D-0029](0029-certificado-do-servidor.md) | Certificado por arquivo ou ACME | aceita | só arquivo; ACME depois do MVP |
+| [D-0030](0030-configuracao-yaml.md) | YAML e variáveis de ambiente | aceita | TOML; só variáveis |
+| [D-0031](0031-licenca-idioma-e-docs.md) | Apache 2.0, inglês e docs no repositório | aceita | MIT; AGPL; GPL; português; site próprio; ajuda embutida |
+| [D-0032](0032-testes-e-cobertura.md) | Comparar com outros servidores e cobertura por área | aceita | só exemplos das RFCs; só uma biblioteca DNS; 80% em tudo; sem mínimo |
+| [D-0033](0033-verificacao-local.md) | Verificação só local no início | provisória (revisar na primeira contribuição externa ou na primeira versão pública, o que vier antes) | GitHub Actions em camadas; tudo a cada mudança |
+| [D-0034](0034-versoes-e-compatibilidade.md) | SemVer e versões vizinhas | aceita | todos na mesma versão; compatível em toda a major |
+| [D-0035](0035-segredos-cifrados.md) | Segredos cifrados com chave mestra local | aceita | só permissão de arquivo; cofre externo |
+| [D-0036](0036-monitoramento.md) | Métricas, logs, saúde e painel | aceita | alertas por webhook; sem métricas |
+| [D-0037](0037-backup-local-e-s3.md) | Backup local cifrado e envio para S3 | aceita | só local; só por comando; sem backup |
+| [D-0038](0038-logs-e-consultas.md) | Registro de consultas sob demanda e fila própria | aceita | sempre ligado; por amostra; esperar espaço na fila |
+| [D-0039](0039-retencao.md) | Prazos padrão de retenção | aceita | histórico por 1 ano ou sem prazo; acessos por 30 dias ou 6 meses |
+| [D-0040](0040-agentes-e-papeis.md) | Claude Code e cinco papéis | aceita | cópias para o Codex; sem subagentes; três papéis; agente geral |
+| [D-0041](0041-git-direto-no-principal.md) | Mudanças direto no branch principal | aceita | branch com PR aprovado; merge pelo revisor |
+| [D-0042](0042-alteracao-de-specs.md) | Agentes ajustam detalhes; o usuário decide o resto | aceita | só o usuário altera; toda mudança por proposta |
+| [D-0043](0043-decisoes-iniciais-menores.md) | Decisões iniciais menores | aceita | ver o arquivo |
+| [D-0044](0044-base-geoip.md) | Base GeoIP fornecida pelo operador | aceita | download automático; embutida no binário |
+| [D-0045](0045-tipos-de-registro-do-mvp.md) | Tipos de registro editáveis no MVP | provisória (revisar se um domínio real precisar de outro tipo) | nenhuma alternativa avaliada |
+| [D-0046](0046-prazo-e-equipe.md) | Sem prazo fixo e um mantenedor | provisória (revisar se surgir data ou equipe) | nenhuma alternativa avaliada |
+| [D-0047](0047-aprovacao-das-specs-e-sessao-autonoma.md) | Specs aprovadas em bloco e sessão autônoma | aceita | aprovar fase a fase; parar para perguntar durante a sessão |
+| [D-0048](0048-coordenacao-modelos-e-revisao.md) | Sessão principal coordena; Opus implementa e Fable revisa | aceita | sessão principal escrever código; implementador revisar a própria entrega |
+| [D-0049](0049-repositorio-remoto-privado.md) | Repositório remoto privado no GitHub | aceita | só repositório local; repositório já público |
+| [D-0050](0050-versoes-por-fase.md) | Uma versão 0.x.x por fase, com release no GitHub | aceita | publicar só a partir da 0.1.0; esperar a chave de assinatura |
+| [D-0051](0051-teste-com-dominio-real.md) | Teste com domínio real a cada versão, a partir da 0.1.0 | aceita | outros servidores ou domínios; agente publicar o DS |
+| [D-0052](0052-ciclo-de-auditoria.md) | Ciclo de auditoria depois da F7 | aceita | encerrar ao fim da F7; uma única auditoria limpa |

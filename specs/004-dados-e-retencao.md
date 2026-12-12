@@ -1,0 +1,85 @@
+# 004 — Dados e retenção
+
+Status: aprovada
+Depende de: 001, 003
+
+## Regras
+
+- Todo dado não vital tem prazo, mecanismo de expurgo e local de configuração.
+- Logs não contêm senhas, tokens, chaves nem dados pessoais desnecessários.
+- Dado novo sem linha nesta tabela não passa na Definition of Done.
+- A rotina de limpeza roda uma vez por dia, em horário sorteado no início do processo, e registra quanto apagou.
+- A limpeza de um servidor não apaga nada nos outros: cada um aplica os próprios prazos.
+
+## Dados vitais
+
+Não têm prazo; só saem por ação de um usuário.
+
+| Dado | Sincronizado |
+|---|---|
+| Zonas e registros vigentes | sim |
+| Contas e permissões | sim |
+| Chaves DNSSEC em uso | sim |
+| Lista de servidores do grupo | sim |
+| Configuração local e chave mestra | não |
+
+## Tabela de retenção
+
+As variáveis e chaves da última coluna são descritas em [016](016-configuracao-e-cli.md).
+
+| Dado | Prazo padrão | Mecanismo de expurgo | Configurado em |
+|---|---|---|---|
+| Histórico das zonas | 90 dias | limpeza diária | `retention.history` / `UDNS_RETENTION_HISTORY` |
+| Alterações em `_acme-challenge` no histórico | 7 dias | limpeza diária | `retention.acme_history` / `UDNS_RETENTION_ACME_HISTORY` |
+| Auditoria de contas e servidores | 1 ano | limpeza diária | `retention.audit` / `UDNS_RETENTION_AUDIT` |
+| Registros de acesso à web e à API (conta, IP, hora) | 1 ano | limpeza diária | `retention.access` / `UDNS_RETENTION_ACCESS` |
+| Logs em arquivo: serviço, consultas e debug | 7 dias ou 1 GB, o que vier antes | rotação pelo próprio servidor | `log.file.max_age`, `log.file.max_size` |
+| Logs em syslog ou saída padrão | o do destino | syslog, journald ou Docker | destino escolhido pelo operador |
+| Logs de contêiner nos exemplos | 3 arquivos de 10 MB | driver `local` do Docker | `deploy/` |
+| Registro de consultas ligado por prazo | no máximo 72 h ligado | desligamento automático | tela, API ou CLI |
+| Modo debug | no máximo 72 h ligado | desligamento automático | tela, API ou CLI |
+| Lotes guardados para reenvio | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
+| Marcas de exclusão | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
+| Cookie e sessão web | 30 min sem uso; 24 h no máximo | expiração no servidor e `Max-Age` | `auth.session_idle`, `auth.session_max` |
+| Tokens de API e chaves TSIG | sem prazo; data de expiração opcional | expiração ou revogação | tela ou API |
+| Contagem de tentativas de login | 24 h | memória do processo | fixo |
+| Chave DNSSEC substituída | até o fim do processo de troca | remoção ao concluir a troca | [006](006-dnssec.md) |
+| Contagens de consultas por zona e tipo | desde o início do processo | memória do processo | fixo |
+| Backups locais | 7 cópias diárias | rotação pelo próprio servidor | `backup.local.keep` |
+| Backups no S3 | 30 dias | rotação pelo próprio servidor | `backup.s3.max_age` |
+| Cópia do banco antes de migração | 2 cópias | rotação na migração seguinte | fixo |
+| Perfis de diagnóstico (pprof) | 7 dias | limpeza diária | `retention.profiles` |
+| Arquivos temporários | 24 h | tmpfs ou limpeza diária | fixo |
+
+O registro de consultas de uma **zona** pode ficar ligado por tempo indefinido, por escolha do administrador. Nesse
+caso, o limite de tamanho dos arquivos impede que o disco encha.
+
+Um servidor retirado do grupo precisa ser removido da lista pelo administrador. Enquanto constar nela sem
+confirmar, lotes e marcas de exclusão se acumulam; a tela mostra essa pendência.
+
+## Dados pessoais
+
+| Dado | Finalidade |
+|---|---|
+| Nome de usuário e e-mail opcional | identificar a conta |
+| IP e hora de acesso | segurança e auditoria |
+| IP de origem das consultas DNS | diagnóstico, só com o registro ligado |
+
+Excluir uma conta remove senha, e-mail, tokens e permissões. O nome de usuário permanece no histórico e na
+auditoria até o fim do prazo deles.
+
+## Obrigações legais aplicáveis
+
+- **Marco Civil da Internet, art. 15:** provedores de aplicação com fins econômicos guardam registros de acesso por
+  6 meses, sob sigilo. O padrão de 1 ano atende; o operador que se enquadre não deve reduzi-lo abaixo de 6 meses.
+- **LGPD:** dados pessoais são mantidos só enquanto durar a finalidade. O operador da instalação é o responsável; a
+  documentação de uso explica como ajustar os prazos.
+
+## Critérios de aceite
+
+- [ ] Cada linha da tabela com mecanismo no servidor tem um teste que avança o relógio e confere o expurgo.
+- [ ] Um teste procura senhas, tokens e chaves conhecidos em todos os logs gerados pela suíte.
+
+## Decisões relacionadas
+
+D-0037, D-0038, D-0039

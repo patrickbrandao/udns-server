@@ -1,0 +1,62 @@
+# 011 — Interface web
+
+Status: aprovada
+Depende de: 009, 010
+
+## Contexto
+
+É o meio principal de administração para pessoas. Vai embutida no binário e só usa a API pública.
+
+## Requisitos
+
+- RF-01: cobrir as telas abaixo.
+- RF-02: funcionar em telas a partir de 360 px de largura.
+- RF-03: mostrar só o que a conta pode ver e fazer.
+- RNF-01: carregar em até 2 segundos em conexão de 10 Mbit/s, com até 500 KB comprimidos no primeiro acesso.
+- RNF-02: acessível por teclado e leitor de tela, no nível AA da WCAG 2.2.
+
+## Comportamento
+
+| Tela | Conteúdo | Fase |
+|---|---|---|
+| Login e troca de senha | entrada, troca obrigatória no primeiro acesso | F2 |
+| Zonas | lista com busca, estado do DNSSEC; criar e excluir | F2 |
+| Zona | registros com filtro, edição de várias linhas em um lote, formulários por tipo | F2 |
+| Zona reversa | criação a partir de um bloco de IPs | F2 |
+| DNSSEC | estado, DS para copiar, processo de troca | F2 |
+| Histórico | linha do tempo, comparação e restauração | F3 |
+| Contas e permissões | contas, papéis por zona, tokens e chaves TSIG | F2 e F3 |
+| Servidores | estado de cada um, atraso, conexões, avisos | F3 |
+| Logs e auditoria | registro de consultas por zona, modo debug, auditoria, acessos | F4 |
+
+Regras:
+
+- Edição recusada por versão antiga mostra o valor atual ao lado do digitado, sem perder o texto.
+- Excluir uma zona exige digitar o nome dela.
+- Registros inativos por incompatibilidade aparecem marcados, com o motivo.
+- Um aviso fixo indica quando o servidor está isolado ou atrasado.
+- Textos em inglês; horas no fuso do navegador, com UTC ao lado.
+- Tema claro e escuro, conforme o sistema.
+
+## Interfaces e contratos
+
+Consome só `/api/v1`. Os tipos em TypeScript são gerados do `openapi.yaml`. Nenhum recurso é carregado de terceiros,
+e a política de segurança de conteúdo do navegador bloqueia origens externas.
+
+## Dados
+
+Guarda no navegador só preferências de exibição. Nenhum token ou dado de zona.
+
+## Critérios de aceite
+
+- [ ] Cada tela tem teste automatizado em navegador para o fluxo principal e um de erro.
+- [ ] Verificação automática de acessibilidade sem falha grave.
+- [ ] Um editor e um leitor não veem ações que a API recusaria.
+
+## Fora de escopo
+
+- Outros idiomas, importação de zonas e gráficos históricos.
+
+## Decisões relacionadas
+
+D-0018, D-0026, D-0031

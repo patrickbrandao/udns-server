@@ -1,0 +1,81 @@
+# 013 — ACME DNS-01 e DNS UPDATE
+
+Status: aprovada
+Depende de: 005, 007, 010
+
+## Contexto
+
+Clientes ACME provam o controle de um domínio gravando um TXT em `_acme-challenge`. Há dois caminhos: API e DNS
+UPDATE com TSIG.
+
+## Requisitos
+
+- RF-01: aceitar DNS UPDATE conforme a RFC 2136, com os cuidados da RFC 3007.
+- RF-02: exigir TSIG (RFC 8945) em todo DNS UPDATE.
+- RF-03: restringir tokens e chaves TSIG a registros TXT em `_acme-challenge`.
+- RNF-01: o TXT fica visível em todos os servidores conectados dentro da meta de propagação.
+
+## Comportamento
+
+### Restrição ACME
+
+Um token ou chave com essa restrição só altera registros TXT cujo primeiro nome seja `_acme-challenge`, nas zonas
+permitidas e, se definido, abaixo de um nome específico.
+
+### TSIG
+
+- Algoritmos: HMAC-SHA-256 (padrão) e HMAC-SHA-512. Tolerância de relógio de 300 segundos.
+- A chave é gerada pelo servidor com gerador criptográfico e mostrada uma única vez.
+- Cada chave pertence a uma zona e à conta que a criou. Se a conta perder a permissão, a chave para de valer.
+
+### DNS UPDATE
+
+| Situação | Resposta |
+|---|---|
+| Sem TSIG | REFUSED |
+| TSIG inválido | NOTAUTH, com o erro de TSIG |
+| Fora do alcance da chave | REFUSED |
+| Zona não hospedada | NOTAUTH |
+| Pré-requisito não atendido | o código previsto na RFC 2136 |
+| Aceito | NOERROR, depois de gravado |
+
+- Cada mensagem vira um único lote, aplicado por inteiro.
+- SOA e NS da raiz não são alterados por DNS UPDATE.
+- É aceito em qualquer servidor do grupo, sem encaminhamento.
+- Registros gerados por DNSSEC não podem ser alterados.
+
+### Várias validações ao mesmo tempo
+
+Um nome pode ter mais de um TXT, como no pedido de um domínio e do seu curinga. Dois clientes que acrescentam TXT ao
+mesmo nome, em **servidores diferentes** e no mesmo instante, disputam o mesmo conjunto, e só o mais novo fica. A
+documentação orienta cada cliente a usar sempre o mesmo servidor.
+
+### Limpeza
+
+O cliente remove o TXT ao terminar. Os que sobrarem há mais de 24 horas aparecem em um aviso na tela da zona; nada é
+apagado sozinho.
+
+## Interfaces e contratos
+
+- API: rotas de registros de [009](009-api-http.md), com token restrito.
+- DNS UPDATE: na mesma porta do DNS, por UDP e TCP.
+- `docs/` traz exemplos para clientes ACME comuns.
+
+## Dados
+
+Chaves TSIG cifradas no banco. Alterações em `_acme-challenge` ficam 7 dias no histórico.
+
+## Critérios de aceite
+
+- [ ] Dois clientes ACME independentes obtêm certificado em um emissor de teste, um por API e outro por DNS UPDATE.
+- [ ] Uma chave restrita não altera nenhum outro nome ou tipo.
+- [ ] Mensagens repetidas, com hora fora da tolerância ou assinatura alterada são recusadas.
+
+## Fora de escopo
+
+- Emitir certificados para os domínios hospedados.
+- SIG(0) e atualização sem TSIG.
+
+## Decisões relacionadas
+
+D-0006, D-0020, D-0029

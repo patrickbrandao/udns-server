@@ -1,0 +1,117 @@
+# 007 — Armazenamento
+
+Status: aprovada
+Depende de: 001, 005
+
+## Contexto
+
+O banco guarda tudo o que precisa sobreviver a um reinício. A memória guarda as zonas prontas para resposta.
+
+## Requisitos
+
+- RF-01: gravar cada lote por inteiro ou não gravar nada.
+- RF-02: dar a cada item uma versão comparável entre servidores.
+- RF-03: recusar edição baseada em versão antiga.
+- RF-04: guardar histórico e restaurar valores.
+- RF-05: cifrar segredos em disco.
+- RNF-01: com 50 mil registros assinados, o processo cabe nos 256 MB do contêiner e inicia em até 10 segundos na
+  máquina de referência.
+
+## Comportamento
+
+### Versão
+
+Uma versão tem três partes, comparadas nesta ordem:
+
+1. hora, em milissegundos Unix UTC (48 bits);
+2. contador (16 bits);
+3. identidade do servidor que a criou (64 bits, sorteada no primeiro início).
+
+Regras:
+
+- Ao criar: a hora é a maior entre o relógio local e a da última versão vista. Se for igual à última, soma 1 ao
+  contador; se o contador estourar, soma 1 milissegundo à hora.
+- Ao receber: a última versão vista passa a ser a maior entre a local e a recebida.
+- A última versão vista é gravada no banco, para não regredir após reinício.
+- Uma versão recebida mais de 10 segundos à frente do relógio local é aceita e gera sinal de relógio divergente.
+
+### Itens versionados
+
+| Item | Identificado por |
+|---|---|
+| Zona | nome e view |
+| Conjunto de registros | zona, view, nome e tipo |
+| Conta | nome de usuário |
+| Permissão | conta e zona |
+| Token de API, chave TSIG | identificador próprio |
+| Chave DNSSEC | zona e identificador próprio |
+| Servidor do grupo | identidade do servidor |
+
+- No MVP, a view é sempre a padrão.
+- Excluir grava uma marca de exclusão com versão nova.
+- Excluir uma zona torna sem efeito todos os itens dela com versão menor. Recriá-la não traz de volta os antigos.
+- O nome de uma conta não muda depois de criado.
+
+### Lote
+
+- De 1 a 1000 itens e até 1 MB. Tem identidade do servidor de origem, número de sequência daquele servidor, autor,
+  origem (web, API, MCP, DNS UPDATE, CLI), hora e itens com valor anterior e novo.
+- Todos os itens de um lote recebem a mesma versão.
+- Antes de gravar, o lote é validado como um todo contra a zona resultante.
+- O histórico é formado pelos lotes guardados.
+
+### Edição concorrente
+
+Cada alteração informa a versão lida de cada item. Se o item mudou, o lote inteiro é recusado, com o valor atual na
+resposta. DNS UPDATE usa, no lugar disso, os pré-requisitos da RFC 2136.
+
+### Restauração
+
+Restaurar um valor cria um lote novo com o conteúdo antigo. É possível restaurar um conjunto, um lote ou a zona em
+um instante do histórico.
+
+### Serial do SOA
+
+É a hora da versão mais nova da zona, em segundos Unix. Duas edições no mesmo segundo mantêm o mesmo serial, o que
+não traz problema porque não há transferência de zona. O serial nunca diminui.
+
+### Zonas em memória
+
+- Consultas leem uma cópia imutável; a edição monta outra e troca de uma vez.
+- A troca só ocorre depois de o banco confirmar a gravação e de as assinaturas estarem prontas.
+
+### Segredos
+
+- Chaves DNSSEC e TSIG são cifradas com AES-256-GCM e a chave mestra.
+- Sem a chave mestra correta, o processo não inicia e explica o motivo.
+
+### Migrações
+
+- Numeradas e aplicadas no início, cada uma em uma transação.
+- Antes de aplicar, o servidor copia o banco.
+- Banco de versão mais nova que o programa impede o início.
+
+## Interfaces e contratos
+
+`internal/store` oferece aos demais pacotes: ler zona, gravar lote, aplicar lote recebido, listar histórico e
+assinar mudanças. Arquivo do banco: `udns.db`, na pasta de dados.
+
+## Dados
+
+Todos os itens acima, mais registros de acesso e auditoria, que não são versionados. Prazos em
+[004](004-dados-e-retencao.md).
+
+## Critérios de aceite
+
+- [ ] Interromper o processo em qualquer ponto da gravação deixa o lote inteiro ou nada.
+- [ ] Aplicar os mesmos lotes em qualquer ordem dá o mesmo estado final, em teste com ordens aleatórias.
+- [ ] Um servidor com relógio 1 hora adiantado não faz nenhuma edição posterior ser ignorada.
+- [ ] Uma cópia do banco, sem a chave mestra, não revela nenhum segredo.
+
+## Fora de escopo
+
+- PostgreSQL e outros bancos.
+
+## Decisões relacionadas
+
+D-0008, D-0009, D-0017, D-0019, D-0025, D-0035, D-0043

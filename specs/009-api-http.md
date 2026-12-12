@@ -1,0 +1,88 @@
+# 009 — API HTTP
+
+Status: aprovada
+Depende de: 007, 010
+
+## Contexto
+
+A API é o único caminho de administração: a interface web e o MCP usam as mesmas regras e permissões.
+
+## Requisitos
+
+- RF-01: cobrir todas as operações de zonas, registros, histórico, DNSSEC, contas, tokens, servidores e logs.
+- RF-02: aplicar a permissão da conta em toda rota.
+- RF-03: recusar edição baseada em versão antiga.
+- RF-04: publicar o contrato em OpenAPI 3.1.
+- RNF-01: 99% das leituras em até 100 ms e das gravações em até 300 ms, na escala de referência.
+
+## Comportamento
+
+- Base `/api/v1`, JSON em UTF-8, textos em inglês.
+- Autenticação por sessão web (cookie) ou por token (`Authorization: Bearer`).
+- Toda leitura de item devolve a versão em `ETag`; toda alteração exige `If-Match`. Sem ele, 428; com versão
+  antiga, 412 e o valor atual.
+- Uma zona que a conta não pode ver responde 404, e não 403, para não revelar que existe.
+- Listas são paginadas por cursor, com 100 itens por padrão e 1000 no máximo.
+- Erros seguem a RFC 9457 (`application/problem+json`), com código estável para programas.
+- Corpo de até 1 MB.
+- Limite de 20 requisições por segundo por token ou sessão.
+
+## Interfaces e contratos
+
+| Rota | Função | Papel mínimo |
+|---|---|---|
+| `POST /session`, `DELETE /session` | entrar e sair | — |
+| `GET /me`, `PUT /me/password` | conta atual e troca de senha | qualquer |
+| `GET /zones` | zonas visíveis à conta | leitor |
+| `POST /zones`, `DELETE /zones/{zone}` | criar e excluir zona | administrador |
+| `GET /zones/{zone}` | dados e estado da zona | leitor |
+| `GET /zones/{zone}/rrsets` | registros, com filtro por nome e tipo | leitor |
+| `PUT /zones/{zone}/rrsets/{name}/{type}` | criar ou substituir um conjunto | editor |
+| `DELETE /zones/{zone}/rrsets/{name}/{type}` | excluir um conjunto | editor |
+| `POST /zones/{zone}/batches` | várias alterações em um lote | editor |
+| `GET /zones/{zone}/history` | histórico | leitor |
+| `POST /zones/{zone}/restore` | restaurar conjunto, lote ou instante | editor |
+| `GET /zones/{zone}/dnssec` | estado e DS | leitor |
+| `POST /zones/{zone}/dnssec/{action}` | ativar, confirmar DS, trocar, desativar | administrador |
+| `PUT /zones/{zone}/query-log` | ligar ou desligar o registro de consultas | administrador |
+| `/zones/{zone}/tsig-keys` | chaves TSIG da zona | editor |
+| `/tokens` | tokens da própria conta | qualquer |
+| `/users`, `/users/{user}/permissions` | contas e permissões | administrador |
+| `/servers` | estado do grupo e retirada de servidor | administrador |
+| `/debug` | modo debug | administrador |
+| `/audit`, `/access-log` | auditoria e registros de acesso | administrador |
+
+`GET /api/v1/openapi.json` devolve o contrato. O arquivo `openapi.yaml`, na raiz do repositório, é criado na F2 e é
+a referência exata de campos; esta tabela define o alcance.
+
+Exemplo de conjunto de registros:
+
+```json
+{
+  "name": "www",
+  "type": "A",
+  "ttl": 300,
+  "records": ["192.0.2.1", "192.0.2.2"],
+  "active": true
+}
+```
+
+`active: false` indica um conjunto preterido pela regra de incompatibilidade ([008](008-sincronizacao.md)).
+
+## Dados
+
+Registros de acesso com conta, IP, hora, rota e resultado, sem o corpo da requisição.
+
+## Critérios de aceite
+
+- [ ] Cada rota tem teste para cada papel, inclusive sem permissão.
+- [ ] As respostas reais são validadas contra o `openapi.yaml`.
+- [ ] Duas edições simultâneas do mesmo conjunto, no mesmo servidor: uma grava, a outra recebe 412.
+
+## Fora de escopo
+
+- GraphQL, webhooks e SDKs.
+
+## Decisões relacionadas
+
+D-0018, D-0021, D-0043

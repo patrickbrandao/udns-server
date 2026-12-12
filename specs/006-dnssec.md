@@ -1,0 +1,82 @@
+# 006 — DNSSEC
+
+Status: aprovada
+Depende de: 005, 007
+
+## Contexto
+
+Todos os servidores aceitam edições e precisam responder com assinaturas válidas, mesmo isolados. Por isso cada um
+assina as próprias respostas com a mesma chave da zona.
+
+## Requisitos
+
+- RF-01: atender às RFCs 4033, 4034, 4035, 5155, 6605, 6840, 4509 e 9276.
+- RF-02: ativar, desativar e trocar a chave de uma zona com processo guiado.
+- RF-03: renovar assinaturas sem ação humana, inclusive em servidor isolado.
+- RF-04: usar NSEC3 por padrão e NSEC por opção da zona.
+- RNF-01: uma edição em zona assinada cumpre a meta de propagação.
+
+## Comportamento
+
+### Chaves
+
+- Uma chave por zona (CSK), ECDSA P-256 com SHA-256 (algoritmo 13). DS com SHA-256.
+- Gerada no servidor em que o administrador ativa o DNSSEC, com gerador criptográfico, e sincronizada.
+- Guardada cifrada no banco. Nunca aparece na API, na interface, no MCP nem em logs.
+
+### Assinaturas
+
+- Validade de 14 dias, com início 1 hora no passado, para tolerar relógios diferentes.
+- Renovação quando faltarem 7 dias, espalhada ao longo do tempo para não assinar tudo de uma vez.
+- São geradas antes da consulta, na edição ou na renovação; a consulta só lê o resultado.
+- Não são sincronizadas: cada servidor gera as próprias.
+
+### Negação
+
+- NSEC3 com SHA-1 (único algoritmo definido), zero iterações, sem salt e sem opt-out.
+- Trocar entre NSEC3 e NSEC refaz a zona inteira e só entra em uso quando estiver completa.
+
+### Estados da zona
+
+| Estado | O que acontece | Próximo passo |
+|---|---|---|
+| Sem DNSSEC | respostas sem assinatura | administrador ativa |
+| Assinada, sem DS | zona assinada; a tela mostra o DS para o registrador | administrador confirma que publicou o DS |
+| Ativa | funcionamento normal | — |
+| Trocando a chave | passos abaixo | — |
+| Desativando | aguarda a retirada do DS e o fim do TTL dele | remove assinaturas e chave |
+
+### Troca de chave
+
+1. O administrador inicia. A nova chave é publicada, e a zona passa a ser assinada pelas duas.
+2. O sistema espera o maior TTL da zona e mostra o novo DS.
+3. O administrador troca o DS no registrador e confirma.
+4. O sistema espera o TTL do DS, informado pelo administrador (padrão de 24 horas).
+5. A chave antiga e as assinaturas dela são removidas.
+
+O sistema não avança de passo sem as esperas. O processo pode ser cancelado até o passo 3.
+
+## Interfaces e contratos
+
+Ações de ativar, confirmar DS, trocar e desativar na API ([009](009-api-http.md)), só para administradores.
+
+## Dados
+
+Chaves por zona, com algoritmo, estado e datas. A chave substituída é apagada ao fim da troca
+([004](004-dados-e-retencao.md)).
+
+## Critérios de aceite
+
+- [ ] Ferramentas de validação independentes aprovam dados, NXDOMAIN, ausência de dados, curingas e delegações,
+      com NSEC3 e com NSEC.
+- [ ] Um teste com relógio simulado mantém uma zona válida por 60 dias em servidor isolado.
+- [ ] Um resolvedor validador acompanha toda a troca de chave sem nenhuma falha de validação.
+- [ ] Nenhuma chave privada aparece em API, MCP, logs ou backup sem cifra.
+
+## Fora de escopo
+
+- Outros algoritmos, chaves separadas (KSK e ZSK), troca automática e publicação automática do DS.
+
+## Decisões relacionadas
+
+D-0013, D-0014, D-0015, D-0016, D-0035
