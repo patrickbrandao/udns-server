@@ -180,6 +180,11 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
 - **Tempos da verificação de saúde da imagem (2026-12-12, tarefa 049):** o `HEALTHCHECK` da imagem usa intervalo de
   10 s, limite de 5 s por execução, período inicial de 10 s com intervalo de 1 s e 3 tentativas. O Compose de
   exemplo herda os valores da imagem. A verificação dos contêineres exige exatamente esses valores.
+- **Limite da verificação do Dockerfile (2026-12-12, revisão da 049):** a verificação dos contêineres confere o
+  `Dockerfile` inteiro por forma fixa: toda instrução nova, removida ou alterada reprova no `make check` até o
+  texto esperado ser atualizado no mesmo commit, o que torna a mudança visível na revisão da entrega. Ela não
+  tenta provar, para um `Dockerfile` arbitrário, que os testes rodaram: protege contra a neutralização acidental
+  ou despercebida do estágio de testes, não contra quem altera o `Dockerfile` e o texto esperado juntos.
 
 ## Motivo
 

@@ -66,17 +66,20 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 052 | revisor | despachada em 2026-12-12 |
+| 054 | api | despachada em 2026-12-12 |
+| 055 | revisor | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 050 (commits d5f37d8 e ab7ae0b): revisão despachada em 2026-12-12.
-- 049 (commit 9c364ac): revisão despachada em 2026-12-12.
 
 
 A revisar quando chegarem: 045.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 049: aprovada com achados (1 médio, 3 baixos; tarefa 055). Os oito achados originais fechados; `make check`, `make containers` (389 iscas), `selftest-containers.sh` (24 casos) e 4 casos do `selftest.sh` passaram; bloco de velocidade protegido (8 mutações reprovam na estática, e as iscas reprovam sozinhas com a estática desligada); `[ignored]`, `NO TESTS`, `test-exec.sh` e o ensaio de versão conferidos (reprodutível, `0.0.1-rehearsal`). Furo: o estágio `test` ainda é neutralizável por construções que o leitor do teste e o Docker leem de modo diferente (continuação com linha em branco, `GO\`+`FLAGS`, `SHELL`, `ONBUILD`, `# escape=`, destino entre aspas) e por `RUN` nos estágios `source` e `build`; `**/*_test.go` no `.dockerignore` passa. Limite registrado em D-0053 ("Limite da verificação do Dockerfile").
 
 Revisão da 053: aprovada com achados (2 baixos, só no teste dos ganchos; tarefa 054). Matriz 4×4 com o binário real em macOS e Linux: 12 combinações com um registro `info` e `log_level` certo, 4 sem registro; syslog remoto PRI 30; releitura inválida e aviso de reinício inalterados; nenhum código de produção lê `GO_TEST_*` (grep, `strings` no binário e execução com as variáveis); os testes novos reprovam com o código da 051 e com "sempre antes"/"sempre depois"; 12 execuções do pacote sem reprovação; `make check` passou. Sobrevive: gancho definido por ponteiro; falso positivo por nome de campo.
 
@@ -193,7 +196,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(052 em andamento); fila: 054 (api, baixa; despachar junto com o que a revisão da 049 trouxer para o papel `api`). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(052, 054, 055 em andamento); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
