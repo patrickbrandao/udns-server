@@ -24,13 +24,15 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | 012 | api | despachada em 2026-12-11 |
 | 005 | api | despachada em 2026-12-11 |
 | 013 | api | despachada em 2026-12-11 |
+| 014 | web | despachada em 2026-12-11 |
 | 004 | dados | despachada em 2026-12-11 |
 
 ## Revisões pendentes
 
-- 009 (commit 15d8678): revisão despachada em 2026-12-11.
 - 004 (commit 2549a8e): revisão despachada em 2026-12-11.
 - 011 (commit 74b000f): revisão despachada em 2026-12-11.
+
+Revisão da 009: aprovada com achados (4 baixos), viraram a tarefa 014 e um item da 010.
 
 Revisão da 002: aprovada com achados (3 altos: allowlist do gitleaks esconde segredos, build não compila tudo para Linux, gancho só avisa; 2 médios; 1 baixo). Viraram a tarefa 010, reescrita, e a 013.
 
@@ -44,7 +46,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(005, 012, 013 em andamento) → 010 (depois da 013) → 005 (depois de 004 e 008) → 007.
+(005, 012, 013, 014 em andamento) → 010 (depois da 013) → 005 (depois de 004 e 008) → 007.
 Para a 005: ligar `Config.Log` ao `internal/log`, escolher o perfil de contêiner na compilação, releitura por SIGHUP.
 
 ## Pendências
