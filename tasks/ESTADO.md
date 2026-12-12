@@ -39,7 +39,8 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 - 007 (commit 6992670): revisão despachada em 2026-12-12.
 - 015 (commit bcb5cc9): revisão despachada em 2026-12-12.
-- 018 (commit 236ff5d): revisão despachada em 2026-12-12.
+
+Revisão da 018: aprovada, sem achados.
 
 Revisão da 017: aprovada com achados (1 baixo: reproduções herdam `GOFLAGS`), virou o item 5 da tarefa 019.
 
