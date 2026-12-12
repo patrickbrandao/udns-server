@@ -22,13 +22,13 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 ## Revisões pendentes
 
-- 006 (commit 8a5daf4): revisão despachada em 2026-12-11.
+Nenhuma. Revisão da 006: aprovada com achados (1 médio: CSP bloqueia estilo do react-aria; 3 baixos), viraram as tarefas 009 e 010.
 
 Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008.
 
 ## Fila da fase
 
-(002, 003, 004, 006 em paralelo) → 008 (depois da 003) → 005 → 007.
+(002, 003, 004 em andamento) → 008 e 009 (depois da 003) → 005 → 010 (depois de 002 e 009) → 007.
 
 ## Pendências
 
