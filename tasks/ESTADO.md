@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 047 entregue (a4d9ef3 e d1d482c): SIGHUP que chega depois do pedido de encerramento não causa releitura (leitura já feita é descartada), testes que travavam reprovam em 5 s, caso do caminho de arquivo de segredo dado ≠ resolvido, mensagens próprias para `%YAML` sem `---`.
 - 2026-12-12: tarefa 048 entregue (de3bb7b): valor de chave secreta não é copiado nem gasta o orçamento de texto (tabela de vereditos sem trava publicada pelo despachante), saída idêntica à do commit pai da 042 nos 684 registros, redação de volta ao lado seguro (438 nomes voltaram a redigidos; lista `visibleNames` de nomes inteiros), teste do teto de memória volta a reprovar pelo heap, lacunas de mutação fechadas.
 - 2026-12-12: tarefa 045 entregue (74b7c9d): bloco no início do `.dockerignore` exclui cedo `node_modules`, `.cache` e `.git`; "load build context" de 10 a 20 s para 0,5 a 1,8 s; contexto e estágio `source` idênticos por SHA-256 com 27.438 e 23.549 iscas (declarado pelo implementador).
 - 2026-12-12: tarefa 039 entregue (fe13e2d): comando de saúde e limites conferidos contra valores fixos da spec, binário tem de passar pelo estágio `test`, `make dist`/`make image` recusam HEAD fora do `origin/main`, etapa `[ignored]`, iscas em `docs/` e `deploy/` com lista fixa do contexto, teste pulado fora da lista reprova, `TestFileDiskFull` passa a rodar em Linux (tmpfs cheio), `--pull=never`. Lacunas declaradas: selftest completa não rodada; casos novos rodados antes do último rebase.
@@ -60,10 +61,10 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 046 | revisor | despachada em 2026-12-12 |
-| 047 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
+- 047 (commits a4d9ef3 e d1d482c): revisão despachada em 2026-12-12.
 - 048 (commit de3bb7b): revisão despachada em 2026-12-12.
 
 
@@ -175,7 +176,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(046, 047 em andamento); fila: 049 (depende da 046); fila: vazia. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+(046 em andamento); fila: 049 (depende da 046). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
