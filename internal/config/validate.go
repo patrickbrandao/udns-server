@@ -60,7 +60,52 @@ func (l *loader) validate() {
 	}
 
 	l.validateBackup()
+	l.validateServices()
 	l.validateListeners()
+}
+
+// servingKeys are the listening addresses of the services that make a server useful.
+// The metrics address is left out: alone, it serves nothing (D-0053).
+var servingKeys = []string{"dns.listen", "http.listen", "https.listen", "sync.listen"}
+
+// validateServices refuses a server with every service turned off and warns about a
+// service turned off while the rest of the configuration expects it (D-0053).
+func (l *loader) validateServices() {
+	c := l.cfg
+	if c.DNS.Listen == "" && c.HTTP.Listen == "" && c.HTTPS.Listen == "" && c.Sync.Listen == "" {
+		msg := "every service is off: the DNS, HTTP, HTTPS and synchronization addresses are all empty, so the " +
+			"server has nothing to serve; set at least one of them"
+		if l.fromVariable(servingKeys...) {
+			msg += ". An empty UDNS_*_LISTEN variable turns its service off: in Docker Compose, ${VAR:-} passes " +
+				"an empty value when VAR is missing on the host; give it a default, as in ${DNS_LISTEN:-:2053}, " +
+				"or leave the variable out"
+		}
+		l.combination("%s", servingKeys, msg)
+		// The warnings below would only repeat the error.
+		return
+	}
+	if c.DNS.Listen == "" {
+		l.warn("dns.listen is empty (set in %s): the DNS service is off, and this server answers no DNS queries",
+			l.where("dns.listen"))
+	}
+	if c.Sync.Listen == "" && len(c.Sync.Peers) > 0 {
+		l.warn("sync.listen is empty (set in %s) while sync.peers is set: this server connects to the other "+
+			"servers, but they cannot connect to it", l.where("sync.listen"))
+	}
+	if c.HTTPS.Listen == "" && c.HTTPS.CertFile != "" && c.HTTPS.KeyFile != "" {
+		l.warn("https.listen is empty (set in %s) while https.cert_file and https.key_file are set: the HTTPS "+
+			"service is off, and the certificate is not used", l.where("https.listen"))
+	}
+}
+
+// fromVariable reports whether one of the keys takes its value from a variable.
+func (l *loader) fromVariable(keys ...string) bool {
+	for _, k := range keys {
+		if strings.HasPrefix(l.cfg.sources[k], "env ") {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *loader) validateHTTPS() {

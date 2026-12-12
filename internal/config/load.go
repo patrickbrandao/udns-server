@@ -595,7 +595,13 @@ func (e *notRegularError) Error() string {
 // openFile opens a file named by the operator (--config, UDNS_CONFIG or a _file
 // form): reading those paths is the purpose of this package. Tests replace it to
 // simulate a file replaced while it is being opened.
-var openFile = os.Open
+//
+// Because the call goes through this variable, gosec G304 (file path from a variable)
+// does not see it. Reading a path given by the operator is intentional here, and
+// openRegular surrounds it: the path must be a regular file before and after the
+// open, the file opened must be the one checked (os.SameFile), and the callers read
+// at most maxConfigSize or maxSecretSize bytes.
+var openFile = os.Open // operator-given path, checked by openRegular (G304)
 
 // openRegular opens a regular file for reading. It checks the type before opening,
 // so that a named pipe or a device never blocks the open or the read, and again

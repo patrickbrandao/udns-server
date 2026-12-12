@@ -14,7 +14,8 @@ are the listening addresses (`UDNS_DNS_LISTEN`, `UDNS_HTTP_LISTEN`, `UDNS_HTTPS_
 
 > **Docker Compose:** `UDNS_DNS_LISTEN: ${DNS_LISTEN:-}` passes an empty value when `DNS_LISTEN` is missing on the
 > host, and so turns the DNS service off. For a listening address, give a default (`${DNS_LISTEN:-:2053}`) or leave
-> the variable out.
+> the variable out. If every service ends up off this way, the server refuses to start and the message points to
+> this case.
 
 The file is the first one found among:
 
@@ -41,6 +42,8 @@ unknown key.
 | URL | an absolute `https://` or `http://` URL, without user name, password, query (`?`) or fragment (`#`) | `https://acme.example.net/dir` |
 
 An empty address, in the file or in its variable, turns that service off. HTTPS starts only with a certificate file or ACME.
+At least one of `dns.listen`, `http.listen`, `https.listen` and `sync.listen` must stay on: with all four off, the
+server has nothing to serve and does not start. `metrics.listen` alone does not count.
 
 ## Secrets
 
@@ -98,6 +101,7 @@ Refused:
 | `syslog-remote` destination | requires `log.syslog.address` |
 | `backup.s3.*` | any S3 key requires `endpoint`, `bucket`, `access_key` and `secret_key` |
 | addresses | two services cannot use the same TCP port on overlapping addresses |
+| `dns.listen`, `http.listen`, `https.listen`, `sync.listen` | not all four empty |
 
 Messages never repeat a secret. A message about a URL or an address shows at most its scheme and host, even when it
 does not parse: never the user name, password, path, query or fragment. A YAML syntax error gives only the line, the
@@ -115,7 +119,10 @@ admin:
 
 Warnings do not stop the server: a missing `backup.key` (no automatic backups), a new group without
 `sync.group_secret`, first administrator credentials on a server without `sync.new_group`, an unused
-`log.syslog.address`, and a metrics address reachable from other machines.
+`log.syslog.address`, a metrics address reachable from other machines, an empty `dns.listen` (the server answers no
+DNS queries), an empty `sync.listen` with `sync.peers` set (this server connects to the others, but they cannot
+connect to it), and an empty `https.listen` with `https.cert_file` and `https.key_file` set (the certificate is not
+used). A warning names the file position or the variable that turned the service off.
 
 ## Keys
 

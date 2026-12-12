@@ -92,10 +92,11 @@ func TestValidCombinations(t *testing.T) {
 	}
 
 	// Services are turned off by an empty address in the file, or in its variable
-	// (TestEmptyListenVariableTurnsServiceOff, D-0053).
+	// (TestEmptyListenVariableTurnsServiceOff); one of them must stay on
+	// (TestEveryServiceOff, D-0053).
 	off := mustLoad(t, "dns:\n  listen: \"\"\nhttp:\n  listen: \"\"\nhttps:\n  listen: \"\"\n"+
-		"sync:\n  listen: \"\"\nmetrics:\n  listen: \"\"\n", nil)
-	if off.DNS.Listen != "" || off.HTTP.Listen != "" || off.HTTPS.Listen != "" || off.Sync.Listen != "" || off.Metrics.Listen != "" {
+		"metrics:\n  listen: \"\"\n", nil)
+	if off.DNS.Listen != "" || off.HTTP.Listen != "" || off.HTTPS.Listen != "" || off.Sync.Listen == "" || off.Metrics.Listen != "" {
 		t.Errorf("services not off: %+v %+v %+v %+v %+v", off.DNS, off.HTTP, off.HTTPS, off.Sync, off.Metrics)
 	}
 }
