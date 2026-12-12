@@ -29,10 +29,12 @@ const (
 // Values of keys that name a secret are written as "[redacted]". Keys are compared word
 // by word, in any case: words are separated by any character other than a letter or a
 // digit, and by a change of case. A key names a secret when one of its words is a
-// secret word, such as password, secret, token, key, auth, cookie or session, unless it
-// is a flag (has_password) or a fact about the secret (key_id, token_id, key_name,
-// session_count); session_id is a secret. The lists are in encode.go. This is a safety
-// net: callers must not log secrets at all (specs/004).
+// secret word, such as password, secret, token, auth, cookie or session, or ends in key
+// (api_key, tsigkey), unless it is a flag (has_password) or a fact about the secret
+// (key_id, key_file, token_expires, session_count); session_id is a secret. The lists
+// are in redact.go. Redaction goes by the key only: a secret in a field with an innocent
+// key, such as value or error, is written as it is. This is a safety net: callers must
+// not log secrets at all (specs/004).
 //
 // Keys are unique in a record: a key used by the logger itself (time, level, type, msg,
 // server, truncated) gets a "_" prefix, and a repeated key gets a "_2", "_3"... suffix.

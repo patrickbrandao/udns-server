@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -185,8 +187,9 @@ func TestIsSecretKey(t *testing.T) {
 		// Longer than any real key.
 		strings.Repeat("a", maxSecretKey+1),
 	}
+	// pw was public until the review of task 024, which made it a secret (TestSecretNamesOfReview024).
 	public := []string{
-		"", "user", "pw", "zone", "name", "secretary", "token_id", "key_id", "key_tag", "zone_key_tag",
+		"", "user", "zone", "name", "secretary", "token_id", "key_id", "key_tag", "zone_key_tag",
 		"session_count", "key_name", "tsig_key_name", "dnskey", "cdnskey", "monkey", "hockey",
 		"has_password", "password_changed", "password_age_days", "credential_id", "signature", "sig",
 		"mac", "possession", "spin", "bypass", "compass", "ping", "busid", "seeds_count",
@@ -227,5 +230,81 @@ func TestReplacementKeysUnique(t *testing.T) {
 	checkUnique(t, r.buf)
 	if n := len(objectKeys(t, r.buf)); n != 11 {
 		t.Errorf("%d keys in %s", n, r.buf)
+	}
+}
+
+// TestSecretNamesOfReview024 checks the names of the review of task 024: plausible names
+// of secrets that were written as they are, and names that only say something about a
+// secret, useful to diagnose, that were redacted. Names that were right stay so.
+func TestSecretNamesOfReview024(t *testing.T) {
+	secret := map[string][]string{
+		// Compounds without a separator that end in key or keys.
+		"ends in key": {"privkey", "tsigkey", "masterkey", "backupkey", "accesskey", "s3key", "apikeys", "passkey", "AccessKey"},
+		// An acronym followed by a lower case word.
+		"acronym": {"TSIGkey", "APIkey", "SESSIONid", "AUTHheader", "PINcode", "OTPcode", "TOKENS"},
+		// A digit at the end of a word.
+		"digits": {"key1", "token1", "secret2", "password2", "pin4", "api_key2"},
+		// Secret words and codes added by the review.
+		"words": {
+			"pem", "creds", "cred", "psk", "pw", "user_pw", "passcode", "sessions", "recovery_code", "invite_code",
+			"reset_code", "otp_code", "verification_code", "session_ticket", "otpcode", "recoverycode", "backup_codes",
+			"session_ids",
+		},
+		// Redacted before, and still: the last word does not make the value harmless.
+		"still redacted": {
+			"key", "keys", "api_keys", "apiKeys", "tsigKey", "pin", "password_hash", "token_prefix", "key_data",
+			"key_value", "token_value", "password_new", "secret_key", "key_set", "keys_set", "tsig_key_set",
+		},
+	}
+	visible := map[string][]string{
+		// A last word that says something about the secret (item 4 of the review).
+		"facts": {
+			"key_file", "https.key_file", "key_algorithm", "key_type", "key_size", "key_bits", "key_state",
+			"key_created", "key_usage", "auth_method", "auth_result", "auth_failed", "auth_ok", "auth_zone",
+			"token_expires", "token_scope", "token_last_used", "password_set", "password_expired",
+			"secret_version", "session_expires", "private_ip", "pass_through", "token_kind", "token_expiry",
+			"private_ipv6", "keyFile", "TSIGKeyFile", "secret_key_file",
+		},
+		// Visible before, and still.
+		"still visible": {
+			"keytag", "key_tag", "key_id", "dnskey", "DNSKEY", "dnskeys", "cdnskey", "monkey", "hotkey", "turkey",
+			"rcode", "hash", "code", "error_code", "status_code", "keys_count", "keys_age_days", "settings",
+			"signature", "sig", "mac", "keyboard", "author", "authority", "authoritative", "keyTag",
+			"TSIGKeyName", "tsig_key_name", "IPv4", "IDs",
+		},
+	}
+	for group, keys := range secret {
+		for _, key := range keys {
+			if !isSecretKey(key) {
+				t.Errorf("%s: isSecretKey(%q) = false, want true", group, key)
+			}
+		}
+	}
+	for group, keys := range visible {
+		for _, key := range keys {
+			if isSecretKey(key) {
+				t.Errorf("%s: isSecretKey(%q) = true, want false", group, key)
+			}
+		}
+	}
+}
+
+// TestRedactionListsInDocs checks that docs/logging.md shows every word of the lists of
+// the redaction, so that the page and the code say the same.
+func TestRedactionListsInDocs(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "logging.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for name, list := range map[string][]string{
+		"secretWords": secretWords, "secretEndings": secretEndings, "secretParts": secretParts,
+		"keyExceptions": keyExceptions, "codeWords": codeWords, "flagWords": flagWords, "aboutWords": aboutWords,
+	} {
+		for _, w := range list {
+			if !strings.Contains(doc, "`"+w+"`") {
+				t.Errorf("%s: docs/logging.md does not show `%s`", name, w)
+			}
+		}
 	}
 }

@@ -166,6 +166,60 @@ func TestCloseEndsBrokenLine(t *testing.T) {
 	}
 }
 
+// scriptedWriter takes, on its n-th write, at most limits[n] bytes, and fails the write
+// it cuts; writes past the script are taken whole.
+type scriptedWriter struct {
+	limits []int
+	calls  int
+	data   []byte
+}
+
+func (w *scriptedWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if w.calls < len(w.limits) {
+		n = min(n, w.limits[w.calls])
+	}
+	w.calls++
+	w.data = append(w.data, p[:n]...)
+	if n < len(p) {
+		return n, errors.New("broken pipe")
+	}
+	return n, nil
+}
+
+// TestCloseEndsLineCutByItsOwnWrite cuts the write made by close itself: close still
+// ends the line, returns the error of the write, and counts the record as failed. When
+// the line break fails too, close returns the first error.
+func TestCloseEndsLineCutByItsOwnWrite(t *testing.T) {
+	r := newRecord(TypeService, LevelInfo, time.Unix(0, 0), "one")
+	for _, c := range []struct {
+		name   string
+		limits []int
+		output string
+		broken bool
+	}{
+		{"line break written", []int{5}, string(r.buf[:5]) + "\n", false},
+		{"line break fails", []int{5, 0}, string(r.buf[:5]), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := &scriptedWriter{limits: c.limits}
+			s := newWriterSink(w)
+			cnt := &counter{}
+			s.setCounter(cnt)
+			if err := s.write(r); err != nil {
+				t.Fatal(err)
+			}
+			err := s.close()
+			if err == nil || err.Error() != "broken pipe" || string(w.data) != c.output || s.broken != c.broken {
+				t.Errorf("close = %v, output %q, broken %v", err, w.data, s.broken)
+			}
+			if cnt.failed.Load() != 1 || cnt.written.Load() != 0 {
+				t.Errorf("written %d, failed %d", cnt.written.Load(), cnt.failed.Load())
+			}
+		})
+	}
+}
+
 // TestFileOnFullDevice writes to a file that is /dev/full: every record fails. A log
 // file is never a link (D-0053), so the device is opened in place of the active file by
 // the hook of the file destination, each time the destination opens it.

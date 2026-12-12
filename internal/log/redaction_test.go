@@ -17,7 +17,7 @@ import (
 const leakMarker = "not-a-real-value-0123"
 
 // secretFields are fields that name secrets, the old names and the ones added by the
-// review of task 015.
+// reviews of tasks 015 and 024, and fields about secrets that stay visible.
 func secretFields() []Field {
 	var f []Field
 	for _, key := range []string{
@@ -25,10 +25,13 @@ func secretFields() []Field {
 		"api_key", "set_cookie", "session_id", "csrf_token", "token_value", "secret_b64", "key_material",
 		"auth", "basic_auth", "auth_header", "jwt", "otp", "totp", "pin", "hmac", "private", "seed",
 		"pass", "sid", "xsrf",
+		// Added by the review of task 024. The record stays small enough for four of them
+		// to fit in the receive buffer of a local datagram socket on macOS (4 KiB).
+		"privkey", "TSIGkey", "recovery_code",
 	} {
 		f = append(f, String(key, leakMarker))
 	}
-	return append(f, String("key_id", "kid-1"), String("key_tag", "12345"))
+	return append(f, String("key_id", "kid-1"), String("key_tag", "12345"), String("key_file", "tsig.key"))
 }
 
 // readOctetFrames reads n raw frames of RFC 6587 octet counting.

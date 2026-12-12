@@ -98,11 +98,12 @@ type partLimits struct {
 	generalMem, securityMem int64
 }
 
-// recordSize is the memory counted for a record in an output queue: the structure and
-// the capacity of its buffer, which setLine keeps equal to the memory allocated for the
-// buffer and close to the length of the line. The buffer does not change while the
-// record is queued, so the same size is counted in and out.
-func recordSize(r *record) int64 { return int64(recordOverhead + cap(r.buf)) }
+// recordSize is the memory charged for a record in an output queue, as the allocator
+// hands it out (memory.go): the structure and the block of its buffer, whose capacity
+// setLine keeps equal to the block allocated for it and close to the length of the line.
+// The buffer does not change while the record is queued, so the same size is counted in
+// and out.
+func recordSize(r *record) int64 { return recordMemory + allocSize(cap(r.buf), false) }
 
 // output is the queue and goroutine of one destination. Security records have their
 // own part of the queue, written first, so that a flood of general records cannot
@@ -389,20 +390,22 @@ func (s *writerSink) flush() error {
 
 func (s *writerSink) maintain() {}
 
-// close writes the buffer and ends a line cut by an earlier failed write, so that the
-// output does not end in the middle of a line.
+// close writes the buffer and ends a line cut by a failed write, an earlier one or the
+// one made here, so that the output does not end in the middle of a line. It returns
+// the first error.
 func (s *writerSink) close() error {
-	if err := s.flush(); err != nil {
-		return err
-	}
+	err := s.flush()
 	if s.broken {
-		if _, err := s.w.Write([]byte{'\n'}); err != nil {
-			s.c.report(err)
-			return err
+		if _, werr := s.w.Write([]byte{'\n'}); werr != nil {
+			s.c.report(werr)
+			if err == nil {
+				err = werr
+			}
+		} else {
+			s.broken = false
 		}
-		s.broken = false
 	}
-	return nil
+	return err
 }
 
 func (s *writerSink) abort() {}

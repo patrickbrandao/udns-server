@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"math"
 	"strconv"
-	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -28,42 +27,6 @@ const truncatedMark = `,"truncated":true}`
 // MaxFields is the largest number of fields written in a record (D-0053). The fields
 // after it are left out, and the field "truncated":true is added at the end.
 const MaxFields = 64
-
-// redacted replaces the value of a field whose key names a secret.
-const redacted = "[redacted]"
-
-// Keys are split into words before they are compared with the lists below: words are
-// separated by any character other than a letter or a digit, and by a change of case
-// ("privateKey" and "APIKey" are two words each). Words are compared in lower case.
-var (
-	// secretWords are words that name a secret wherever they are in the key, such as
-	// api_key, x-api-key, tsig_key, auth_header or token_value.
-	secretWords = []string{
-		"password", "passwords", "passwd", "passphrase", "pwd", "pass", "secret", "secrets",
-		"token", "tokens", "authorization", "auth", "bearer", "cookie", "cookies", "session",
-		"sessionid", "sid", "csrf", "xsrf", "key", "keys", "credential", "credentials", "jwt", "otp",
-		"totp", "pin", "hmac", "private", "seed", "apikey", "privatekey", "secretkey",
-	}
-	// secretEndings name a secret at the end of a word, such as in accesstoken or
-	// clientsecret.
-	secretEndings = []string{
-		"token", "tokens", "secret", "secrets", "cookie", "cookies", "bearer", "authorization",
-		"csrf", "xsrf", "sessionid", "apikey", "privatekey", "secretkey", "credentials",
-	}
-	// secretParts name a secret anywhere in a word, such as in userpassword.
-	secretParts = []string{"password", "passwd", "passphrase", "privatekey", "secretkey", "credential"}
-	// flagWords, as the first word, make the key a flag about a secret, such as
-	// has_password, not the secret itself.
-	flagWords = []string{"has", "is"}
-	// aboutWords, as the last word, make the key a fact about a secret, such as key_id,
-	// key_tag, token_id, key_name, session_count or password_age_days, not the secret
-	// itself. A session ID is the exception: it is the secret.
-	aboutWords = []string{"id", "ids", "tag", "tags", "name", "names", "count", "changed", "age", "days"}
-)
-
-// maxSecretKey is the most letters and digits of a key compared with the lists above. A
-// longer key is treated as a secret: no real key is that long.
-const maxSecretKey = 128
 
 // reservedKeys are written by the logger itself. A field with one of these keys is
 // written with a "_" prefix.
@@ -266,104 +229,6 @@ func appendFloat(dst []byte, v float64) []byte {
 func isReserved(key string) bool {
 	for _, k := range reservedKeys {
 		if key == k {
-			return true
-		}
-	}
-	return false
-}
-
-// isSecretKey reports whether key names a secret. The key is split into words (see
-// secretWords); it names a secret when one of its words is a secret word, ends with one
-// of secretEndings or contains one of secretParts, unless its first word is one of
-// flagWords or its last word one of aboutWords. "session" followed by "id" is a secret
-// word.
-func isSecretKey(key string) bool {
-	var buf [maxSecretKey]byte
-	var ends [maxSecretKey]uint8 // end of each word in buf
-	n, words := 0, 0
-	inWord := false
-	for i := 0; i < len(key); i++ {
-		c := key[i]
-		upper := 'A' <= c && c <= 'Z'
-		if !upper && !isLowerOrDigit(c) && c < utf8.RuneSelf {
-			if inWord {
-				ends[words] = uint8(n)
-				words++
-				inWord = false
-			}
-			continue
-		}
-		if upper && inWord {
-			// A word ends before an upper case letter that follows a lower case letter
-			// or a digit (privateKey), or that starts a word after an acronym (APIKey).
-			prev := key[i-1]
-			nextLower := i+1 < len(key) && 'a' <= key[i+1] && key[i+1] <= 'z'
-			if isLowerOrDigit(prev) || ('A' <= prev && prev <= 'Z' && nextLower) {
-				ends[words] = uint8(n)
-				words++
-			}
-		}
-		if n == len(buf) {
-			return true
-		}
-		if upper {
-			c += 'a' - 'A'
-		}
-		buf[n] = c
-		n++
-		inWord = true
-	}
-	if inWord {
-		ends[words] = uint8(n)
-		words++
-	}
-	word := func(i int) string {
-		start := 0
-		if i > 0 {
-			start = int(ends[i-1])
-		}
-		return string(buf[start:ends[i]])
-	}
-	secret := false
-	for i := range words {
-		if isSecretWord(word(i)) {
-			secret = true
-			break
-		}
-	}
-	if !secret {
-		return false
-	}
-	last := word(words - 1)
-	if words >= 2 && (last == "id" || last == "ids") && word(words-2) == "session" {
-		return true
-	}
-	return !contains(flagWords, word(0)) && !contains(aboutWords, last)
-}
-
-func isLowerOrDigit(c byte) bool { return 'a' <= c && c <= 'z' || '0' <= c && c <= '9' }
-
-// isSecretWord reports whether a word, in lower case, names a secret.
-func isSecretWord(w string) bool {
-	if contains(secretWords, w) {
-		return true
-	}
-	for _, s := range secretEndings {
-		if strings.HasSuffix(w, s) {
-			return true
-		}
-	}
-	for _, s := range secretParts {
-		if strings.Contains(w, s) {
-			return true
-		}
-	}
-	return false
-}
-
-func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
 			return true
 		}
 	}

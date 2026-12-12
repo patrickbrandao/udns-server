@@ -65,25 +65,22 @@ func checkUnique(t *testing.T, line []byte) {
 	}
 }
 
-// heapHeader is the header the Go heap adds to a block of more than 512 bytes that
-// holds pointers, such as a slice of Fields.
-const heapHeader = 8
-
-func TestOverheadConstants(t *testing.T) {
+// TestStructureMemory checks the memory charged for the structures: the block the
+// allocator hands out for each.
+func TestStructureMemory(t *testing.T) {
 	for name, c := range map[string]struct {
 		typ   reflect.Type
-		extra uintptr
-		value uintptr
+		value int64
 	}{
-		// An event also holds the part of the size class of its fields that is not a
-		// whole Field, and the heap header of that block.
-		"eventOverhead":  {reflect.TypeFor[event](), fieldSize + heapHeader, eventOverhead},
-		"recordOverhead": {reflect.TypeFor[record](), 0, recordOverhead},
-		"fieldSize":      {reflect.TypeFor[Field](), 0, fieldSize},
+		"eventMemory":  {reflect.TypeFor[event](), eventMemory},
+		"recordMemory": {reflect.TypeFor[record](), recordMemory},
 	} {
-		if c.typ.Size()+c.extra > c.value {
-			t.Errorf("%s = %d, smaller than %s (%d bytes) + %d", name, c.value, c.typ, c.typ.Size(), c.extra)
+		if got := allocSize(int(c.typ.Size()), true); got != c.value {
+			t.Errorf("%s = %d, but the allocator hands out %d bytes for %s (%d bytes)", name, c.value, got, c.typ, c.typ.Size())
 		}
+	}
+	if size := reflect.TypeFor[Field]().Size(); size != fieldSize {
+		t.Errorf("fieldSize = %d, but a Field takes %d bytes", fieldSize, size)
 	}
 }
 
@@ -100,7 +97,7 @@ func TestFreshSlicesFit(t *testing.T) {
 	for n := 1; n <= 2*MaxRecordSize; n += 1 + n/64 {
 		var r record
 		r.setLine(make([]byte, n))
-		if !fitsCap(cap(r.buf), n, 64) || recordSize(&r) > int64(recordOverhead+n+n/4+64) {
+		if !fitsCap(cap(r.buf), n, 64) || recordSize(&r) > int64(recordMemory+n+n/4+64) {
 			t.Errorf("line of %d bytes: capacity %d does not fit", n, cap(r.buf))
 		}
 	}
@@ -380,19 +377,64 @@ func loginFields(i int) []Field {
 	}
 }
 
-// padTo returns fields whose record counts exactly size bytes in an entry queue, by
-// padding the last string field.
+// securityFields are the fields of a security record with as many fields as the
+// typical record (D-0053): a failed login, with the zone, the role, the client program
+// and the attempts.
+func securityFields(i int) []Field {
+	return append(loginFields(i), String("zone", "example.com."), String("role", "editor"),
+		Int("attempts", 1+i%5), String("agent", "udns-cli/0.1.0"))
+}
+
+// padTo returns fields whose record counts at most size bytes in an entry queue, as
+// close to it as the size classes of the allocator allow, by padding the last string
+// field.
 func padTo(t *testing.T, msg string, fields []Field, size int) []Field {
 	t.Helper()
 	charged := int(eventSize(msg, fitFields(nil, fields)))
-	pad := size - charged
-	if pad < 0 {
+	if charged > size {
 		t.Fatalf("record counts %d bytes, more than %d", charged, size)
 	}
 	f := append([]Field(nil), fields...)
 	last := len(f) - 1
+	value := f[last].str
+	for pad := size - charged; pad >= 0; pad-- {
+		f[last] = String(f[last].Key, value+strings.Repeat("p", pad))
+		if eventSize(msg, fitFields(nil, f)) <= int64(size) {
+			return f
+		}
+	}
+	t.Fatalf("no padding fits in %d bytes", size)
+	return nil
+}
+
+// padLine returns fields whose record has a line of exactly size bytes, with server
+// "ns1", by padding the last field, a string.
+func padLine(t *testing.T, typ Type, msg string, fields []Field, size int) []Field {
+	t.Helper()
+	f := append([]Field(nil), fields...)
+	last := len(f) - 1
+	if f[last].kind != kindString {
+		t.Fatalf("the last field, %s, is not a string", f[last].Key)
+	}
+	pad := size - encodedSize(typ, msg, f)
+	if pad < 0 {
+		t.Fatalf("the line has %d bytes, more than %d", encodedSize(typ, msg, f), size)
+	}
 	f[last] = String(f[last].Key, f[last].str+strings.Repeat("p", pad))
+	if n := encodedSize(typ, msg, f); n != size {
+		t.Fatalf("padded line of %d bytes, want %d", n, size)
+	}
 	return f
+}
+
+// typicalRecord returns the fields of the typical record of the rule (D-0053): a line
+// of typicalLineSize bytes, with typicalFields fields, from fields.
+func typicalRecord(t *testing.T, typ Type, msg string, fields []Field) []Field {
+	t.Helper()
+	if len(fields) != typicalFields {
+		t.Fatalf("%d fields, want %d", len(fields), typicalFields)
+	}
+	return padLine(t, typ, msg, fields, typicalLineSize)
 }
 
 // encodedSize is the length of the JSON line of a record, with server "ns1".
@@ -400,21 +442,19 @@ func encodedSize(typ Type, msg string, fields []Field) int {
 	return len(newRecord(typ, LevelInfo, time.Unix(0, 0), msg, fields...).buf)
 }
 
-// outputPad returns the size, in an entry queue, of the largest padded record that
-// counts at most 1 KiB in an output queue. An output queue counts the capacity of the
-// encoded buffer, the size class of the line, and a fixed overhead.
-func outputPad(t *testing.T, typ Type, msg string, typical []Field) int {
+// outputFields returns the fields of the largest record padded from typical, by its
+// last field, that counts at most 1 KiB in an output queue: the structure and the size
+// class of the line.
+func outputFields(t *testing.T, typ Type, msg string, typical []Field) []Field {
 	t.Helper()
-	base := int(eventSize(msg, fitFields(nil, typical)))
-	for line := 1024 - recordOverhead; line > 0; line-- {
-		size := base + line - encodedSize(typ, msg, typical)
-		r := newRecord(typ, LevelInfo, time.Unix(0, 0), msg, padTo(t, msg, typical, size)...)
-		if recordSize(r) <= 1024 {
-			return size
+	for line := 1024 - recordMemory; line > encodedSize(typ, msg, typical); line-- {
+		f := padLine(t, typ, msg, typical, line)
+		if recordSize(newRecord(typ, LevelInfo, time.Unix(0, 0), msg, f...)) <= 1024 {
+			return f
 		}
 	}
 	t.Fatal("no padded record fits in 1 KiB")
-	return 0
+	return nil
 }
 
 // giveUp shuts l down with a context that has already ended: the records left in the
@@ -430,146 +470,165 @@ func giveUp(t *testing.T, l *Logger) {
 	}
 }
 
+// capacityQueue is a queue checked by the capacity tests, with the record of the rule
+// (D-0053) and the record that counts 1 KiB.
+type capacityQueue struct {
+	name     string
+	typ      Type
+	msg      string
+	fields   func(i int) []Field // a record as logged; padded to 1 KiB as counted
+	typical  func(i int) []Field // typicalFields fields; padded to typicalLineSize
+	capacity int
+}
+
 // TestEntryQueuesHoldTheirCapacity fills each entry queue, with its dispatcher held,
 // with as many records as its capacity, at the capacities and memory limits of
-// production, with records that count exactly 1 KiB. None is dropped for memory; only
-// the record past the capacity is (D-0053). Typical records count less, so the queues
-// take their capacity in typical records too: a record counts more the longer it is.
+// production: with the typical record of the rule, a line of typicalLineSize bytes with
+// typicalFields fields, and with records that count as close to 1 KiB as the size
+// classes allow. None is dropped for memory; only the record past the capacity is
+// (D-0053).
 func TestEntryQueuesHoldTheirCapacity(t *testing.T) {
-	for _, q := range []struct {
-		name     string
-		typ      Type
-		msg      string
-		typical  func(i int) []Field
-		capacity int
-	}{
-		{"general", TypeQuery, "query", queryFields, DefaultGeneralCapacity},
-		{"security", TypeSecurity, "login failed", loginFields, DefaultSecurityCapacity},
+	for _, q := range []capacityQueue{
+		{"general", TypeQuery, "query", queryFields, queryFields, DefaultGeneralCapacity},
+		{"security", TypeSecurity, "login failed", loginFields, securityFields, DefaultSecurityCapacity},
 	} {
-		t.Run(q.name, func(t *testing.T) {
-			typical := eventSize(q.msg, fitFields(nil, q.typical(0)))
-			t.Logf("a typical record counts %d bytes", typical)
-			if typical > 1024 {
-				t.Fatalf("a typical record counts %d bytes, more than 1 KiB", typical)
-			}
-			fields := padTo(t, q.msg, q.typical(0), 1024)
-			hold := make(chan struct{})
-			opts := Options{Service: []Destination{DestStdout}, Query: []Destination{DestStdout}, Stdout: io.Discard}
-			if q.typ == TypeSecurity {
-				opts.holdSecurity = hold
-			} else {
-				opts.holdGeneral = hold
-			}
-			l, err := New(opts)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer giveUp(t, l)
-			entry := func(s Stats) QueueStats {
-				if q.typ == TypeSecurity {
-					return s.Security
+		for _, rec := range []struct {
+			name   string
+			fields []Field
+		}{
+			{"typical record", typicalRecord(t, q.typ, q.msg, q.typical(0))},
+			{"1 KiB as counted", padTo(t, q.msg, q.fields(0), 1024)},
+		} {
+			t.Run(q.name+"/"+rec.name, func(t *testing.T) {
+				charged := eventSize(q.msg, fitFields(nil, rec.fields))
+				t.Logf("%d fields, a line of %d bytes, %d bytes counted", len(rec.fields), encodedSize(q.typ, q.msg, rec.fields), charged)
+				if charged > 1024 {
+					t.Fatalf("the record counts %d bytes, more than 1 KiB", charged)
 				}
-				return s.General
-			}
-			for range q.capacity {
-				l.Log(q.typ, LevelInfo, q.msg, fields...)
-			}
-			if s := entry(l.Stats()); s.Dropped != 0 || s.Len != q.capacity || s.Cap != q.capacity {
-				t.Fatalf("%+v, want %d records and none dropped", s, q.capacity)
-			}
-			l.Log(q.typ, LevelInfo, q.msg, fields...)
-			if s := entry(l.Stats()); s.Dropped != 1 {
-				t.Errorf("record past the capacity: %+v", s)
-			}
-		})
+				hold := make(chan struct{})
+				opts := Options{Service: []Destination{DestStdout}, Query: []Destination{DestStdout}, Stdout: io.Discard}
+				if q.typ == TypeSecurity {
+					opts.holdSecurity = hold
+				} else {
+					opts.holdGeneral = hold
+				}
+				l, err := New(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer giveUp(t, l)
+				entry := func(s Stats) QueueStats {
+					if q.typ == TypeSecurity {
+						return s.Security
+					}
+					return s.General
+				}
+				for range q.capacity {
+					l.Log(q.typ, LevelInfo, q.msg, rec.fields...)
+				}
+				if s := entry(l.Stats()); s.Dropped != 0 || s.Len != q.capacity || s.Cap != q.capacity {
+					t.Fatalf("%+v, want %d records and none dropped", s, q.capacity)
+				}
+				l.Log(q.typ, LevelInfo, q.msg, rec.fields...)
+				if s := entry(l.Stats()); s.Dropped != 1 {
+					t.Errorf("record past the capacity: %+v", s)
+				}
+			})
+		}
 	}
 }
 
 // TestOutputQueuesHoldTheirCapacity fills each part of the output queue of a stuck
 // destination with as many records as its capacity, at the capacities and memory limits
-// of production, with records that count at most 1 KiB: none is dropped for memory;
-// only the record past the capacity is (D-0053). Typical records count less, so the
-// parts take their capacity in typical records too.
+// of production: with the typical record of the rule and with records that count at most
+// 1 KiB. None is dropped for memory; only the record past the capacity is (D-0053).
 func TestOutputQueuesHoldTheirCapacity(t *testing.T) {
-	for _, q := range []struct {
-		name     string
-		typ      Type
-		msg      string
-		typical  func(i int) []Field
-		capacity int
-	}{
-		{"general", TypeQuery, "query", queryFields, DefaultOutputCapacity},
-		{"security", TypeSecurity, "login failed", loginFields, DefaultSecurityCapacity},
+	for _, q := range []capacityQueue{
+		{"general", TypeQuery, "query", queryFields, queryFields, DefaultOutputCapacity},
+		{"security", TypeSecurity, "login failed", loginFields, securityFields, DefaultSecurityCapacity},
 	} {
-		t.Run(q.name, func(t *testing.T) {
-			fields := padTo(t, q.msg, q.typical(0), outputPad(t, q.typ, q.msg, q.typical(0)))
-			typical := recordSize(newRecord(q.typ, LevelInfo, time.Unix(0, 0), q.msg, q.typical(0)...))
-			padded := recordSize(newRecord(q.typ, LevelInfo, time.Unix(0, 0), q.msg, fields...))
-			t.Logf("a typical record counts %d bytes, a padded one %d", typical, padded)
-			if typical > padded {
-				t.Fatalf("a typical record counts %d bytes, more than a padded one, %d", typical, padded)
-			}
-			stuck := newBlockingWriter()
-			l, err := New(Options{Server: "ns1", Service: []Destination{DestStdout}, Query: []Destination{DestStdout}, Stdout: stuck})
-			if err != nil {
-				t.Fatal(err)
-			}
-			o := l.outputs[0]
-			p := &o.gen
-			if q.typ == TypeSecurity {
-				p = &o.sec
-			}
-			var sent uint64
-			log := func() {
-				l.Log(q.typ, LevelInfo, q.msg, fields...)
-				sent++
-			}
-			entryDropped := func() uint64 {
-				if q.typ == TypeSecurity {
-					return l.security.dropped.Load()
+		for _, rec := range []struct {
+			name   string
+			fields []Field
+		}{
+			{"typical record", typicalRecord(t, q.typ, q.msg, q.typical(0))},
+			{"1 KiB as counted", outputFields(t, q.typ, q.msg, q.fields(0))},
+		} {
+			t.Run(q.name+"/"+rec.name, func(t *testing.T) {
+				charged := recordSize(newRecord(q.typ, LevelInfo, time.Unix(0, 0), q.msg, rec.fields...))
+				t.Logf("a line of %d bytes, %d bytes counted", encodedSize(q.typ, q.msg, rec.fields), charged)
+				if charged > 1024 {
+					t.Fatalf("the record counts %d bytes, more than 1 KiB", charged)
 				}
-				return l.general.dropped.Load()
-			}
-			// The dispatcher is done when every record was handed to the output or
-			// dropped by the entry queue, which the batches below keep from happening.
-			dispatched := func() {
-				t.Helper()
-				waitState(t, func() bool { return o.received.Load()+entryDropped() == sent })
-				if n := entryDropped(); n != 0 {
-					t.Fatalf("entry queue dropped %d records", n)
-				}
-			}
-			// The first record blocks the destination in its write; the next ones
-			// wait in the output queue. They are sent in batches that the entry
-			// queue takes whole, however slow the dispatcher is: the padded records
-			// may count more than 1 KiB there.
-			log()
-			<-stuck.entered
-			for i := range q.capacity {
-				log()
-				if i%1024 == 1023 {
-					dispatched()
-				}
-			}
-			dispatched()
-			per := p.bytes.Load() / int64(len(p.ch))
-			t.Logf("%d records of %d bytes, %d bytes each in the output queue", len(p.ch), encodedSize(q.typ, q.msg, fields), per)
-			if per > 1024 {
-				t.Errorf("records count %d bytes, more than 1 KiB", per)
-			}
-			if d := l.Stats().Destinations[0]; d.Dropped != 0 || d.Len != q.capacity {
-				t.Errorf("%+v, want %d records and none dropped", d, q.capacity)
-			}
-			log()
-			dispatched()
-			if d := l.Stats().Destinations[0]; d.Dropped != 1 || d.Cap != DefaultOutputCapacity+DefaultSecurityCapacity {
-				t.Errorf("record past the capacity: %+v", d)
-			}
-			giveUp(t, l)
-			close(stuck.release)
-			checkBalance(t, l.Stats(), sent)
-		})
+				fillOutputQueue(t, q, rec.fields)
+			})
+		}
 	}
+}
+
+// fillOutputQueue fills the part of q in the output queue of a stuck destination with
+// records of fields, and checks that it takes its capacity and drops only the record past
+// it.
+func fillOutputQueue(t *testing.T, q capacityQueue, fields []Field) {
+	t.Helper()
+	stuck := newBlockingWriter()
+	l, err := New(Options{Server: "ns1", Service: []Destination{DestStdout}, Query: []Destination{DestStdout}, Stdout: stuck})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := l.outputs[0]
+	p := &o.gen
+	if q.typ == TypeSecurity {
+		p = &o.sec
+	}
+	var sent uint64
+	log := func() {
+		l.Log(q.typ, LevelInfo, q.msg, fields...)
+		sent++
+	}
+	entryDropped := func() uint64 {
+		if q.typ == TypeSecurity {
+			return l.security.dropped.Load()
+		}
+		return l.general.dropped.Load()
+	}
+	// The dispatcher is done when every record was handed to the output or dropped by
+	// the entry queue, which the batches below keep from happening.
+	dispatched := func() {
+		t.Helper()
+		waitState(t, func() bool { return o.received.Load()+entryDropped() == sent })
+		if n := entryDropped(); n != 0 {
+			t.Fatalf("entry queue dropped %d records", n)
+		}
+	}
+	// The first record blocks the destination in its write; the next ones wait in the
+	// output queue. They are sent in batches that the entry queue takes whole, however
+	// slow the dispatcher is.
+	log()
+	<-stuck.entered
+	for i := range q.capacity {
+		log()
+		if i%1024 == 1023 {
+			dispatched()
+		}
+	}
+	dispatched()
+	per := p.bytes.Load() / int64(len(p.ch))
+	t.Logf("%d records of %d bytes, %d bytes each in the output queue", len(p.ch), encodedSize(q.typ, q.msg, fields), per)
+	if per > 1024 {
+		t.Errorf("records count %d bytes, more than 1 KiB", per)
+	}
+	if d := l.Stats().Destinations[0]; d.Dropped != 0 || d.Len != q.capacity {
+		t.Errorf("%+v, want %d records and none dropped", d, q.capacity)
+	}
+	log()
+	dispatched()
+	if d := l.Stats().Destinations[0]; d.Dropped != 1 || d.Cap != DefaultOutputCapacity+DefaultSecurityCapacity {
+		t.Errorf("record past the capacity: %+v", d)
+	}
+	giveUp(t, l)
+	close(stuck.release)
+	checkBalance(t, l.Stats(), sent)
 }
 
 // TestSecurityQueueMemory checks the memory limit of the security queue: a burst of

@@ -104,3 +104,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   at the start is refused, with its line and column, in the configuration file and in secret files, whose single
   leading mark is now dropped. `config check` aligns its table on values of up to 80 characters and writes through a
   buffer, so a long list no longer pads every line (a 64 KB file gave 2.3 MB of text, now 51 KB).
+- Logs: a record is charged the memory the allocator really hands out for it, so a full queue never holds more than
+  its limit; each queue holds its full capacity of typical records (a line of up to 450 bytes with up to 10 fields),
+  and larger records are dropped and counted when the memory fills; more secret names are redacted (`privkey`,
+  `tsigkey`, `APIkey`, `key1`, `pem`, `pw`, `recovery_code`), and names that only describe a secret are shown
+  (`key_file`, `key_algorithm`, `auth_method`, `token_expires`, `private_ip`); a line cut by the last write on the
+  standard output is ended.

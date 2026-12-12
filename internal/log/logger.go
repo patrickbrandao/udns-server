@@ -40,23 +40,32 @@ const (
 //
 // that is, 116 MiB with the four destinations in use (64 + 4 + 4 × (8 + 4)).
 //
-// Each limit is the capacity of its queue times 1 KiB, so that a queue of records of
-// up to 1 KiB, as counted, is limited by its capacity, not by memory (D-0053).
+// A record is charged the memory it really holds, as the allocator hands it out
+// (memory.go), which is more than its line. Each limit is the capacity of its queue
+// times 1 KiB, which holds the whole capacity of typical records: a line of up to
+// typicalLineSize bytes with up to typicalFields fields. With larger records the memory
+// fills before the capacity, and the records past it are discarded and counted (D-0053,
+// "Tetos de memória por registro típico").
 const (
-	// GeneralQueueMemory limits the general queue: DefaultGeneralCapacity records of
-	// 1 KiB. A record counts its message, its fields with their keys and strings, and a
-	// fixed overhead.
+	// GeneralQueueMemory limits the general queue. A record is charged its structure,
+	// its slice of fields, the blocks of its message and string values, and the length
+	// of its keys (eventSize).
 	GeneralQueueMemory = DefaultGeneralCapacity << 10
-	// SecurityQueueMemory limits the security queue: DefaultSecurityCapacity records
-	// of 1 KiB.
+	// SecurityQueueMemory limits the security queue, charged as the general queue.
 	SecurityQueueMemory = DefaultSecurityCapacity << 10
-	// OutputQueueMemory limits the general part of each output queue:
-	// DefaultOutputCapacity records of 1 KiB. A record counts its encoded line and a
-	// fixed overhead.
+	// OutputQueueMemory limits the general part of each output queue. A record is
+	// charged its structure and the buffer of its encoded line.
 	OutputQueueMemory = DefaultOutputCapacity << 10
-	// OutputSecurityMemory limits the security part of each output queue:
-	// DefaultSecurityCapacity records of 1 KiB.
+	// OutputSecurityMemory limits the security part of each output queue.
 	OutputSecurityMemory = DefaultSecurityCapacity << 10
+)
+
+// The typical record (D-0053): every queue holds its whole capacity of records whose
+// line is at most typicalLineSize bytes, with at most typicalFields fields of their own.
+// Tests check it at the capacities and limits of production.
+const (
+	typicalLineSize = 450
+	typicalFields   = 10
 )
 
 // defaultMaintainInterval is how often the file destination checks file age.
@@ -74,13 +83,12 @@ const (
 	maxPooledFields = 32
 )
 
-// Memory counted for each record besides its strings, its fields and its encoded line:
-// the size of the structures, rounded up, and for an event also the part of the last
-// size class of its fields that holds no whole Field (checked by a test).
+// Memory of the structures, as the allocator hands it out (checked by a test): an
+// event, an encoded record, and the size of a Field in a slice of fields.
 const (
-	eventOverhead  = 144
-	recordOverhead = 80
-	fieldSize      = 56
+	eventMemory  = 80
+	recordMemory = 64
+	fieldSize    = 56
 )
 
 // Options configure a Logger. The zero value writes nothing but security records,
@@ -238,23 +246,23 @@ func (q *queue) charge(size int64) (int64, bool) {
 	return size, true
 }
 
-// eventSize is the memory counted for a record in an entry queue, whose fields are held
-// in fields: the capacity of the slice, not only its length, since that is the memory
-// it holds (see fitFields).
+// eventSize is the memory charged for a record in an entry queue, whose fields are held
+// in fields, as the allocator hands it out (memory.go): the event, the block of its
+// slice of fields, by its capacity, not only its length (see fitFields), the blocks of
+// its message and string values, and the length of its keys.
 func eventSize(msg string, fields []Field) int64 {
-	n := eventOverhead + len(msg) + cap(fields)*fieldSize
+	n := eventMemory + allocSize(cap(fields)*fieldSize, true) + stringSize(len(msg))
 	for i := range fields {
-		n += len(fields[i].Key) + len(fields[i].str)
+		n += keySize(len(fields[i].Key)) + stringSize(len(fields[i].str))
 	}
-	return int64(n)
+	return n
 }
 
 // fitFields copies fields into dst, the slice of a pooled event, and returns it. dst is
 // reused only when its capacity is close to len(fields) (fitsCap); otherwise a new slice
-// is allocated by append, whose capacity fills its size class. The capacity charged by
-// eventSize is then the memory the slice holds, within a Field and a heap header, which
-// eventOverhead covers. A burst of records with many fields thus leaves no large slices
-// charged as small ones.
+// is allocated by append, whose capacity fills its size class. The block of the slice,
+// charged by eventSize from its capacity, is then the block the allocator handed out. A
+// burst of records with many fields thus leaves no large slices charged as small ones.
 func fitFields(dst, fields []Field) []Field {
 	if !fitsCap(cap(dst), len(fields), 1) {
 		if len(fields) == 0 {

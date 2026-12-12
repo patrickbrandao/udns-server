@@ -25,25 +25,41 @@ repeats one of the names above, or `truncated`, is written with a `_` prefix (`_
 earlier one gets a numbered suffix (`user`, `user_2`, `user_3`). Invalid UTF-8 and the character U+FFFD are both
 written as `\ufffd`, so two names that read the same are always told apart.
 
-Values of fields that name a secret are always written as `[redacted]`. Names are compared word by word, in any
-case: words are separated by any character other than a letter or a digit, and by a change of case, so
-`Private-Key`, `private_key` and `privateKey` are the same two words. A name is secret when one of its words:
+Values of fields that name a secret are always written as `[redacted]`. Redaction goes by the name of the field
+only: a secret put in a field with an innocent name, such as `value`, `header`, `url` or `error`, is written as it
+is. Whoever adds a record is responsible for never putting a secret in such a field.
 
-- is `password`, `passwords`, `passwd`, `passphrase`, `pwd`, `pass`, `secret`, `secrets`, `token`, `tokens`,
-  `authorization`, `auth`, `bearer`, `cookie`, `cookies`, `session`, `sessionid`, `sid`, `csrf`, `xsrf`, `key`,
-  `keys`, `credential`, `credentials`, `jwt`, `otp`, `totp`, `pin`, `hmac`, `private`, `seed`, `apikey`,
-  `privatekey` or `secretkey` (which covers `api_key`, `api_keys`, `x-api-key`, `tsig_key`, `auth_header`,
-  `token_value`, `key_material` and the like);
+Names are compared word by word, in any case: words are separated by any character other than a letter or a digit,
+and by a change of case, so `Private-Key`, `private_key` and `privateKey` are the same two words. A change of case
+after an acronym is read in two ways, and the name is redacted when either reading makes it a secret: `APIKey` and
+`APIkey` are both `api` and `key`, and `SESSIONid` is `session` and `id`; a lone `s` stays with the acronym
+(`IDs`). Digits at the end of a word are ignored: `key1` is `key`. A name is secret when one of its words:
+
+- is `password`, `passwords`, `passwd`, `passphrase`, `passcode`, `pwd`, `pw`, `pass`, `secret`, `secrets`,
+  `token`, `tokens`, `authorization`, `auth`, `bearer`, `cookie`, `cookies`, `session`, `sessions`, `sessionid`,
+  `sid`, `csrf`, `xsrf`, `credential`, `credentials`, `cred`, `creds`, `jwt`, `otp`, `totp`, `pin`, `psk`, `pem`,
+  `hmac`, `private` or `seed` (which covers `user_pw`, `auth_header`, `token_value` and the like);
+- ends in `key` or `keys` (such as `key`, `api_key`, `x-api-key`, `tsig_key`, `apikeys`, `tsigkey`, `privkey`,
+  `masterkey` and `s3key`), except `dnskey`, `cdnskey`, `monkey`, `donkey`, `turkey`, `jockey`, `hockey`,
+  `whiskey`, `lackey`, `hotkey` and `turnkey`, with or without a final `s`;
 - ends in `token`, `tokens`, `secret`, `secrets`, `cookie`, `cookies`, `bearer`, `authorization`, `csrf`, `xsrf`,
-  `sessionid`, `apikey`, `privatekey`, `secretkey` or `credentials` (such as `accesstoken`);
-- or contains `password`, `passwd`, `passphrase`, `privatekey`, `secretkey` or `credential` (such as
-  `userpassword`).
+  `sessionid` or `credentials` (such as `accesstoken`);
+- contains `password`, `passwd`, `passphrase`, `privatekey`, `secretkey` or `credential` (such as
+  `userpassword`);
+- or is `code` or `codes` after `recovery`, `invite`, `invitation`, `reset`, `verification`, `verify`,
+  `confirmation`, `activation`, `otp`, `mfa`, `login`, `security`, `backup`, `access` or `pairing`, as a word of
+  its own or in the same word (`recovery_code`, `otpcode`).
 
 A name that only says something about a secret is not redacted: one whose first word is `has` or `is`
-(`has_password`), or whose last word is `id`, `ids`, `tag`, `tags`, `name`, `names`, `count`, `changed`, `age` or
-`days` (`key_id`, `key_tag`, `token_id`, `tsig_key_name`, `session_count`, `password_age_days`). `session_id` is the
-exception: a session ID is the secret itself. Words such as `dnskey`, `monkey`, `signature`, `sig` and `mac` are
-not secret. This is a safety net: the server never logs secrets on purpose.
+(`has_password`), or whose last word is `id`, `ids`, `tag`, `tags`, `name`, `names`, `count`, `changed`, `age`,
+`days`, `file`, `files`, `algorithm`, `type`, `kind`, `size`, `bits`, `state`, `created`, `usage`, `method`,
+`result`, `failed`, `ok`, `zone`, `expires`, `expiry`, `expired`, `scope`, `used`, `set`, `version`, `ip`, `ipv4`,
+`ipv6` or `through` (such as `key_id`, `key_tag`, `tsig_key_name`, `password_age_days`, `key_file`,
+`key_algorithm`, `auth_method`, `token_expires`, `token_last_used`, `password_set` and `private_ip`). Two
+exceptions stay redacted: `session_id` and `session_ids`, since a session ID is the secret itself, and `set` after a
+word that ends in `key` or `keys` (`key_set`), which may be a set of keys. Names such as `dnskey`, `keytag`,
+`rcode`, `code`, `hash`, `signature`, `sig` and `mac` are not secret. This is a safety net: the server never logs
+secrets on purpose.
 
 A record is at most 64 KiB long and has at most 64 fields of its own. A longer one is cut: its last string value is
 shortened, the fields after it are left out, and `"truncated":true` is added at the end, so the line is still valid
@@ -165,13 +181,41 @@ Records wait in memory before they are written:
 | per destination, security records | 4,096 | 4 MiB |
 
 When a queue is full, in records or in memory, new records are dropped and counted, per queue and per destination.
-A record counts the memory it really holds: in the general and security queues, its message, its fields and their
-strings (about 840 bytes for a typical query, 600 for a login); in the queues of the destinations, its JSON line,
-rounded up to the size the memory allocator gives it, and a fixed overhead (about 400 bytes for a typical query,
-340 for a login). The memory limit of each queue is its capacity times 1 KiB, so a full queue of typical records is
-limited by its capacity. With the four destinations stuck, the queues hold at most 116 MiB: 64 + 4 + 4 × (8 + 4). A record counts as written only once it reaches its destination; records lost
-because a destination failed, was unreachable or reached its limits count as failed. A growing count means that a
-destination is too slow or unreachable.
+A record is charged the memory it really holds, as the Go memory allocator hands it out, which is more than its
+line: in the general and security queues, the record, its list of fields and the blocks of its message and string
+values (a string shorter than 16 bytes may hold a block of 16), plus the length of the field names, which are
+written in the code; in the queues of the destinations, the record and the block of its JSON line. A typical query
+has a line of 290 bytes, charged 848 bytes in its entry queue and 384 in a destination; a failed login has a line of
+250 bytes, charged 574 bytes in its entry queue and 320 in a destination.
+
+The memory limit of each queue holds its whole capacity of typical records: a line of up to 450 bytes with up to 10
+fields. Larger records fill the memory before the capacity, and the records past it are dropped and counted. Memory
+charged per record, in bytes, and the records each queue takes, by the length of the line:
+
+| Line | General queue, query (10 fields) | Security queue, 10 fields | Security queue, login (6 fields) | Destination, general and security parts |
+|---|---|---|---|---|
+| 450 bytes | 1,008: 65,536 | 995: 4,096 | 782: 4,096 | 544: 8,192 and 4,096 |
+| 512 bytes | 1,072: 62,601 | 1,059: 3,960 | 846: 4,096 | 576: 8,192 and 4,096 |
+| 600 bytes | 1,152: 58,254 | 1,139: 3,682 | 942: 4,096 | 704: 8,192 and 4,096 |
+| 700 bytes | 1,280: 52,428 | 1,267: 3,310 | 1,038: 4,040 | 768: 8,192 and 4,096 |
+| 800 bytes | 1,408: 47,662 | 1,363: 3,077 | 1,134: 3,698 | 960: 8,192 and 4,096 |
+| 896 bytes | 1,472: 45,590 | 1,491: 2,813 | 1,262: 3,323 | 960: 8,192 and 4,096 |
+| 1,024 bytes | 1,600: 41,943 | 1,619: 2,590 | 1,454: 2,884 | 1,088: 7,710 and 3,855 |
+
+The longest line with which each queue still takes its whole capacity:
+
+| Queue | Longest line |
+|---|---|
+| general queue, query (10 fields) | 475 bytes |
+| security queue, 10 fields | 472 bytes |
+| security queue, login (6 fields) | 685 bytes |
+| destination, general part | 896 bytes |
+| destination, security part | 896 bytes |
+
+Whatever the records, with the four destinations stuck the queues hold at most 116 MiB: 64 + 4 + 4 × (8 + 4). A
+record counts as written only once it reaches its destination; records lost because a destination failed, was
+unreachable or reached its limits count as failed. A growing count means that a destination is too slow or
+unreachable.
 
 On shutdown, the server writes the records still waiting for up to 5 seconds. When that time runs out, every
 record not yet written, in a queue, in a buffer or in a write that is still blocked, is counted as dropped before
