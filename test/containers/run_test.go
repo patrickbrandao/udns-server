@@ -315,8 +315,9 @@ func (r *run) checkDockerignore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The names of the block are compared with speedBaitFolders by TestRepositoryFiles in make check
-	// only: here the baits planted in their folders must catch a name taken out (selftest-containers.sh).
+	// The fixed form (wantDockerignore) and the names of the block (speedBaitFolders) are compared by
+	// TestRepositoryFiles in make check only: here the files planted in the copy of the repository must
+	// catch a pattern taken out or added (selftest-containers.sh).
 	block, problems := speedBlockProblems(string(data))
 	for _, p := range problems {
 		t.Errorf(".dockerignore: %s", p)

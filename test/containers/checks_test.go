@@ -682,7 +682,8 @@ func continues(line string) bool {
 }
 
 // directivePattern matches a comment that has the shape of a parser directive of Docker, such as
-// # escape=` or # syntax=docker/dockerfile:1, or of one that a later Docker may add.
+// # escape=` or # syntax=docker/dockerfile:1, or of one that a later Docker may add. Only the ones
+// at the top of the file count (scanDockerfile).
 var directivePattern = regexp.MustCompile(`^#[ ]*[A-Za-z][A-Za-z0-9_-]*[ ]*=`)
 
 // twoReadings ends the messages of scanDockerfile.
@@ -690,7 +691,9 @@ const twoReadings = "Docker and this test could read it in two ways; write it an
 
 // scanDockerfile splits a Dockerfile into its instructions, as Docker does, and refuses, anywhere
 // in the file, what Docker and the readers of this test could read differently (task 055):
-// parser directives, which change the escape character or the frontend; SHELL and ONBUILD, which
+// parser directives, which change the escape character or the frontend, where Docker reads them
+// (task 057): the first lines of the file, after a line #! if there is one, up to the first line that
+// has not the shape of a directive, so that # VERSION=dev is a plain comment further down; SHELL and ONBUILD, which
 // change what a later RUN does; heredocs; a continuation followed by a blank line or by a comment,
 // which Docker skips and this test would not; a backslash at the end of a line with no space
 // before it, as Docker joins the next line with no space (ENV GO\ and FLAGS=-run=^$ is GOFLAGS);
@@ -701,15 +704,20 @@ func scanDockerfile(dockerfile string) ([]dockerInstr, []string) {
 	var out []dockerInstr
 	var p []string
 	cont := false
+	top := true // no line yet that ends the directives of Docker
 	for i, raw := range strings.Split(dockerfile, "\n") {
 		n := i + 1
 		p = append(p, lineCharProblems(n, raw)...)
 		left := strings.TrimLeft(raw, " ")
 		blank, comment := left == "", strings.HasPrefix(left, "#")
-		if comment && directivePattern.MatchString(left) {
+		directive := comment && directivePattern.MatchString(left)
+		if top && directive {
 			p = append(p, fmt.Sprintf("line %d, %q, looks like a parser directive, which changes how Docker reads the "+
-				"whole file (# escape=, # syntax=, # check=); no comment may have that shape. %s", n, raw, twoReadings))
+				"whole file (# escape=, # syntax=, # check=); no comment at the top of the file may have that shape. If it "+
+				"is a plain comment, start it with another word (# The default is VERSION=dev) or put it below a line of "+
+				"plain text. %s", n, raw, twoReadings))
 		}
+		top = top && (directive || (n == 1 && strings.HasPrefix(left, "#!")))
 		if !comment && strings.IndexFunc(raw, func(r rune) bool { return r > '~' }) >= 0 {
 			p = append(p, fmt.Sprintf("line %d has a character outside ASCII outside a comment, such as a space that "+
 				"Docker and Go split differently. %s", n, twoReadings))
@@ -793,7 +801,7 @@ const wantFile = "test/containers/dockerfile_want_test.go"
 func dockerfileFormProblems(dockerfile string) []string {
 	got, _ := scanDockerfile(dockerfile)
 	want, _ := scanDockerfile(wantDockerfile)
-	diff := instrDiff(want, got)
+	diff := instrDiff("wantDockerfile", want, got)
 	if len(diff) == 0 {
 		return nil
 	}
@@ -803,10 +811,11 @@ func dockerfileFormProblems(dockerfile string) []string {
 		wantFile, strings.Join(diff, "\n\t"))}
 }
 
-// instrDiff lists the differences between two lists of instructions: a longest common
-// subsequence of their texts, then each instruction of want that is missing, each of got that is
-// extra and, when one replaces the other at the same place, the change.
-func instrDiff(want, got []dockerInstr) []string {
+// instrDiff lists the differences between two lists of instructions, or of patterns of
+// .dockerignore, of which want is the content of the constant name: a longest common subsequence of
+// their texts, then each one of want that is missing, each of got that is extra and, when one
+// replaces the other at the same place, the change.
+func instrDiff(name string, want, got []dockerInstr) []string {
 	// lcs[i][j]: length of the longest common subsequence of want[i:] and got[j:].
 	lcs := make([][]int, len(want)+1)
 	for i := range lcs {
@@ -835,10 +844,10 @@ func instrDiff(want, got []dockerInstr) []string {
 			case k < len(removed) && k < len(added):
 				out = append(out, fmt.Sprintf("line %d: found %q, want %q", added[k].line, added[k].text(), removed[k].text()))
 			case k < len(added):
-				out = append(out, fmt.Sprintf("line %d: found %q, which wantDockerfile does not have", added[k].line,
-					added[k].text()))
+				out = append(out, fmt.Sprintf("line %d: found %q, which %s does not have", added[k].line, added[k].text(),
+					name))
 			default:
-				out = append(out, fmt.Sprintf("missing %q (wantDockerfile has it %s)", removed[k].text(), where(j)))
+				out = append(out, fmt.Sprintf("missing %q (%s has it %s)", removed[k].text(), name, where(j)))
 			}
 		}
 		removed, added = nil, nil
@@ -860,6 +869,100 @@ func instrDiff(want, got []dockerInstr) []string {
 	}
 	flush(j)
 	return out
+}
+
+// --- .dockerignore: the fixed form, and the other files that Docker would read -------------------
+
+// wantIgnoreFile is the file of wantDockerignore.
+const wantIgnoreFile = "test/containers/dockerignore_want_test.go"
+
+// ignorePatterns returns the lines of a .dockerignore that Docker reads as patterns, each as
+// written. Docker skips blank lines and the lines whose first character is #, and only those: an
+// indented # starts a pattern.
+func ignorePatterns(dockerignore string) []dockerInstr {
+	var out []dockerInstr
+	for i, l := range strings.Split(dockerignore, "\n") {
+		if strings.TrimSpace(l) != "" && !strings.HasPrefix(l, "#") {
+			out = append(out, dockerInstr{line: i + 1, lines: []string{l}})
+		}
+	}
+	return out
+}
+
+// maxIgnoreDiff is the number of differences that dockerignoreFormProblems shows: a file with the
+// line ends of Windows differs in every pattern.
+const maxIgnoreDiff = 20
+
+// dockerignoreFormProblems compares the patterns of a .dockerignore with those of wantDockerignore,
+// text by text and in order (task 057), as dockerfileFormProblems does: the only difference allowed
+// is in the comments and blank lines.
+func dockerignoreFormProblems(dockerignore string) []string {
+	diff := instrDiff("wantDockerignore", ignorePatterns(wantDockerignore), ignorePatterns(dockerignore))
+	if len(diff) == 0 {
+		return nil
+	}
+	if more := len(diff) - maxIgnoreDiff; more > 0 {
+		diff = append(diff[:maxIgnoreDiff:maxIgnoreDiff], fmt.Sprintf("and %d more", more))
+	}
+	return []string{fmt.Sprintf("the patterns differ from wantDockerignore in %s:\n\t%s\n"+
+		"If the change is deliberate, update wantDockerignore in the same commit, so that the review of the commit sees it. "+
+		"No pattern may leave out a Go test file (**/*_test.go, for one): the stage test of the image would not run it and "+
+		"would still pass", wantIgnoreFile, strings.Join(diff, "\n\t"))}
+}
+
+// dockerignoreProblems runs every static check of the content of .dockerignore: the fixed form
+// first, then the checks of the speed block, which stay.
+func dockerignoreProblems(dockerignore string) []string {
+	problems := dockerignoreFormProblems(dockerignore)
+	block, p := speedBlockProblems(dockerignore)
+	problems = append(problems, p...)
+	if block != nil {
+		problems = append(problems, speedSetProblems(block)...)
+	}
+	return problems
+}
+
+// ignoreFileProblems checks which files with exclusions the root of the repository, the context of
+// every build, has (task 057): a regular file .dockerignore and no other. BuildKit reads
+// <Dockerfile>.dockerignore, next to the Dockerfile, instead of .dockerignore, and excludes nothing
+// when .dockerignore is a link to a file outside the context. The names are compared in any case:
+// a file system may ignore it.
+func ignoreFileProblems(entries []os.DirEntry) []string {
+	var p []string
+	for _, e := range entries {
+		switch name := e.Name(); {
+		case name == ".dockerignore":
+			if !e.Type().IsRegular() {
+				p = append(p, ".dockerignore is not a regular file: Docker does not follow a link out of the build context, "+
+					"and would let every file in")
+			}
+		case strings.HasSuffix(strings.ToLower(name), ".dockerignore"):
+			p = append(p, fmt.Sprintf("%s is in the root of the repository: Docker reads <Dockerfile>.dockerignore instead of "+
+				".dockerignore, whose patterns would no longer count. Delete it, and write the patterns in .dockerignore and "+
+				"in wantDockerignore (%s)", name, wantIgnoreFile))
+		}
+	}
+	return p
+}
+
+// repositoryProblems runs, on the files of the folder root, every static check of the Dockerfile
+// and of .dockerignore that make check runs (TestRepositoryFiles).
+func repositoryProblems(root string) ([]string, error) {
+	dockerfile, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
+	if err != nil {
+		return nil, err
+	}
+	dockerignore, err := os.ReadFile(filepath.Join(root, ".dockerignore"))
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	problems := prefixed("Dockerfile: ", dockerfileProblems(string(dockerfile)))
+	problems = append(problems, prefixed(".dockerignore: ", dockerignoreProblems(string(dockerignore)))...)
+	return append(problems, ignoreFileProblems(entries)...), nil
 }
 
 // --- Test files and the output of the stage test ------------------------------------------------

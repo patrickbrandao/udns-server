@@ -60,8 +60,12 @@ func TestScanDockerfile(t *testing.T) {
 		{"g1 # escape=`", "ARG GO_IMAGE", "# escape=`\nARG GO_IMAGE", "looks like a parser directive"},
 		{"g2 # syntax=", "ARG GO_IMAGE", "# syntax=docker/dockerfile:1\nARG GO_IMAGE", "looks like a parser directive"},
 		{"# check=", "ARG GO_IMAGE", "# check=skip=all\nARG GO_IMAGE", "looks like a parser directive"},
-		{"directive indented, in other case, further down", "FROM deps AS source\n", "FROM deps AS source\n  #  Escape = `\n",
-			"looks like a parser directive"},
+		{"directive indented, in other case", "ARG GO_IMAGE", "  #  Escape = `\nARG GO_IMAGE", "line 1, \"  #  Escape = `\", looks"},
+		{"directive after a line #!", "ARG GO_IMAGE", "#!/usr/bin/env x\n# syntax=docker/dockerfile:1\nARG GO_IMAGE",
+			"line 2, \"# syntax=docker/dockerfile:1\", looks"},
+		{"directive after another", "ARG GO_IMAGE", "# a=1\n# escape=`\nARG GO_IMAGE", "line 2, \"# escape=`\", looks"},
+		{"comment with the shape of a directive at the top", "ARG GO_IMAGE", "# VERSION=dev is the default\nARG GO_IMAGE",
+			"start it with another word (# The default is VERSION=dev) or put it below a line of plain text"},
 		{"e13 destination in quotes", binaryCopy, binaryCopy + fastStage +
 			"COPY --from=fast --chown=0:0 --chmod=0555 /tmp/out/udns-server \"/usr/local/bin/udns-server\"\n",
 			"quotes or backslashes in the paths of COPY/ADD"},
@@ -105,6 +109,14 @@ func TestScanDockerfile(t *testing.T) {
 		{"comment and blank lines between instructions", "FROM deps AS source\n", "\n# Sources, contêiner\n\nFROM deps AS source\n\n"},
 		{"indented comment", "FROM deps AS source\n", "   # Sources: VERSION=1 is not at the start\nFROM deps AS source\n"},
 		{"spaces after the backslash", "ENV CGO_ENABLED=0 \\\n", "ENV CGO_ENABLED=0 \\   \n"},
+		// Docker reads directives only at the top: below any other line, a comment of that shape is plain
+		// (task 057; each case was built with BuildKit 0.35.1, which did not read the directive).
+		{"# VERSION=dev below the top", "FROM deps AS source\n", "# VERSION=dev is the default\nFROM deps AS source\n"},
+		{"directive after an instruction", "FROM deps AS source\n", "# escape=`\nFROM deps AS source\n"},
+		{"directive after a comment", "ARG GO_IMAGE", "# Image\n# escape=`\nARG GO_IMAGE"},
+		{"directive after a blank line", "ARG GO_IMAGE", "\n# escape=`\nARG GO_IMAGE"},
+		{"directive after #! and a blank line", "ARG GO_IMAGE", "#!/x\n\n# syntax=x\nARG GO_IMAGE"},
+		{"directive after two lines #!", "ARG GO_IMAGE", "#!/x\n#!/y\n# syntax=x\nARG GO_IMAGE"},
 	} {
 		df := strings.Replace(baseDockerfile, c.from, c.to, 1)
 		if df == baseDockerfile {
@@ -201,7 +213,7 @@ func TestInstrDiff(t *testing.T) {
 		{"FROM a AS x\nRUN one\nRUN two\nRUN three\nRUN four\n", []string{`line 5: found "RUN four", which wantDockerfile does not have`}},
 		{"FROM a AS x\nRUN one \\\n    two\nRUN two\nRUN three\n", []string{`line 2: found "RUN one \\\n    two", want "RUN one"`}},
 	} {
-		got := instrDiff(want, parse(c.got))
+		got := instrDiff("wantDockerfile", want, parse(c.got))
 		if strings.Join(got, "\n") != strings.Join(c.diff, "\n") {
 			t.Errorf("%q: diff %q, want %q", c.got, got, c.diff)
 		}

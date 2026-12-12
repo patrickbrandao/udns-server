@@ -31,28 +31,84 @@ func TestSpecValues(t *testing.T) {
 	}
 }
 
-// TestRepositoryFiles runs the static checks of TestContainers on the Dockerfile and the
-// .dockerignore of the repository, so that make check already fails when one of them drifts
-// from what the test pins (the whole Dockerfile, the stage test, the health check, the speed
-// block).
+// TestRepositoryFiles runs the static checks of the Dockerfile and of .dockerignore on the
+// repository, so that make check already fails when one of them drifts from what the test pins (the
+// whole Dockerfile, the stage test, the health check, the patterns of .dockerignore, its speed
+// block) and when another file with exclusions would take the place of .dockerignore. Then it runs
+// them again on copies of those two files, each with a defect that only one of the checks names:
+// a check that repositoryProblems no longer runs fails its case.
 func TestRepositoryFiles(t *testing.T) {
-	df, err := os.ReadFile(filepath.Join("..", "..", "Dockerfile"))
+	repo := filepath.Join("..", "..")
+	df, err := os.ReadFile(filepath.Join(repo, "Dockerfile"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	di, err := os.ReadFile(filepath.Join("..", "..", ".dockerignore"))
+	di, err := os.ReadFile(filepath.Join(repo, ".dockerignore"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range dockerfileProblems(string(df)) {
-		t.Errorf("Dockerfile: %s", p)
-	}
-	block, problems := speedBlockProblems(string(di))
-	if block != nil {
-		problems = append(problems, speedSetProblems(block)...)
-	}
-	for _, p := range problems {
-		t.Errorf(".dockerignore: %s", p)
+	dockerfile, dockerignore := string(df), string(di)
+	for _, c := range []struct {
+		name, file string // the file changed, or added when from is empty
+		from, to   string
+		want       string // text that only the check under test writes; empty for no problem
+	}{
+		{name: "the repository"},
+		{"a copy", "README.md", "", "x\n", ""},
+
+		// dockerfileProblems: scanDockerfile, dockerfileFormProblems, dockerfilePins,
+		// testStageProblems and dockerfileHealthProblems.
+		{"directive", "Dockerfile", "# Image", "# escape=`\n# Image", "looks like a parser directive"},
+		{"instruction added", "Dockerfile", "WORKDIR /src/web\n", "WORKDIR /src/web\nENV A=1\n",
+			`found "ENV A=1", which wantDockerfile does not have`},
+		{"base image by tag", "Dockerfile", "FROM scratch AS runtime", "FROM busybox:1 AS runtime", "busybox:1 is not pinned"},
+		{"stage test", "Dockerfile", "go test -count=1 ./...", "go test -count=1 ./cmd/...", "the stage test is"},
+		{"health check", "Dockerfile", "--retries=3", "--retries=9", "Dockerfile health check timing"},
+
+		// dockerignoreProblems: dockerignoreFormProblems, speedBlockProblems and speedSetProblems.
+		{"test files left out", ".dockerignore", "\n# Test files named", "\n**/*_test.go\n# Test files named",
+			`found "**/*_test.go", which wantDockerignore does not have`},
+		{"speed block without a folder line", ".dockerignore", "\n**/node_modules/**\n", "\n",
+			"has **/node_modules, but no line **/node_modules/**"},
+		{"speed block without a name", ".dockerignore", "\n**/.cache\n**/.git\n", "\n**/.git\n", "speed block of .dockerignore lacks **/.cache"},
+
+		// ignoreFileProblems.
+		{"Dockerfile.dockerignore", "Dockerfile.dockerignore", "", dockerignore,
+			"Dockerfile.dockerignore is in the root of the repository"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := repo
+			if c.file != "" {
+				root = t.TempDir()
+				files := map[string]string{"Dockerfile": dockerfile, ".dockerignore": dockerignore}
+				files[c.file] = c.to
+				if c.from != "" {
+					old := map[string]string{"Dockerfile": dockerfile, ".dockerignore": dockerignore}[c.file]
+					files[c.file] = strings.Replace(old, c.from, c.to, 1)
+					if files[c.file] == old {
+						t.Fatalf("%q not found in %s", c.from, c.file)
+					}
+				}
+				for name, text := range files {
+					if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			problems, err := repositoryProblems(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.want == "" {
+				for _, p := range problems {
+					t.Error(p)
+				}
+				return
+			}
+			if got := strings.Join(problems, "\n"); !strings.Contains(got, c.want) {
+				t.Errorf("problems %q, want one with %q", got, c.want)
+			}
+		})
 	}
 }
 

@@ -64,6 +64,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `-o` is found in the whole command line; the `pre-push` hook starts again with a clean environment, ignores
   `GIT_WORK_TREE`, `GIT_CONFIG_*`, `SHELLOPTS` and exported shell functions, compares the clean copy with the commit,
   and runs the `Makefile` and scripts of the commit, never those of the working tree.
+- Local verification: `make check` checks every pattern of `.dockerignore` against the ones written in the tests, so
+  that no pattern leaves Go test files out of the test stage of the image unseen, and refuses any other
+  `*.dockerignore` in the root of the repository, which Docker would read instead; a comment such as
+  `# VERSION=dev is the default` is refused only at the top of the `Dockerfile`, where Docker reads directives.
 
 ### Fixed
 
