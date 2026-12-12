@@ -53,6 +53,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   timing of the health check and the speed block of `.dockerignore` are checked against values written in the
   tests; a release rehearsal (`RELEASE_REHEARSAL=1`) is marked `<version>-rehearsal` and written to
   `dist/rehearsal/`.
+- Local verification: `make check` checks the whole `Dockerfile` against its instructions written in the tests, and
+  refuses what Docker and the tests could read differently (parser directives, `SHELL`, `ONBUILD`, heredocs, a
+  continuation followed by a blank line or a comment or in the middle of a word, quotes and backslashes in the paths
+  of `COPY` and `ADD`, tabs and control characters); `make check-full` requires every Go test file in the build
+  context and an `ok` from every package with tests in the test stage of the image, and takes the lines of the speed
+  block of `.dockerignore` in any order.
 
 ### Fixed
 

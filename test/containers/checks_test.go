@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -639,6 +640,331 @@ func healthOptionProblems(opts []string) []string {
 		p = append(p, fmt.Sprintf("Dockerfile health check timing: %s; want %s (--interval, --timeout, --start-period, "+
 			"--start-interval and --retries). If the change is deliberate, change specHealthTiming in "+
 			"test/containers/checks_test.go in the same commit", got, specHealthTiming))
+	}
+	return p
+}
+
+// --- Dockerfile: what Docker reads, and the fixed form -----------------------------------------
+
+// dockerInstr is one instruction of a Dockerfile, as Docker reads it: its physical lines as
+// written, without the blank lines and comments that Docker skips inside a continuation (which
+// scanDockerfile refuses).
+type dockerInstr struct {
+	line  int      // number of its first line in the file
+	lines []string // its lines, each as written
+}
+
+func (d dockerInstr) text() string { return strings.Join(d.lines, "\n") }
+
+// keyword returns the instruction word, in upper case, such as RUN.
+func (d dockerInstr) keyword() string {
+	first, _, _ := strings.Cut(strings.TrimLeft(d.lines[0], " "), " ")
+	return strings.ToUpper(first)
+}
+
+// logical returns the instruction as one line, with the continuations joined as Docker joins
+// them: the final backslash and the spaces after it removed, nothing added.
+func (d dockerInstr) logical() string {
+	var b strings.Builder
+	for _, l := range d.lines {
+		if continues(l) {
+			l = strings.TrimSuffix(strings.TrimRight(l, " "), "\\")
+		}
+		b.WriteString(l)
+	}
+	return b.String()
+}
+
+// continues reports whether a line of an instruction continues on the next one: it ends with a
+// backslash, optionally followed by spaces (Docker also takes tabs, which scanDockerfile refuses).
+func continues(line string) bool {
+	return strings.HasSuffix(strings.TrimRight(line, " "), "\\")
+}
+
+// directivePattern matches a comment that has the shape of a parser directive of Docker, such as
+// # escape=` or # syntax=docker/dockerfile:1, or of one that a later Docker may add.
+var directivePattern = regexp.MustCompile(`^#[ ]*[A-Za-z][A-Za-z0-9_-]*[ ]*=`)
+
+// twoReadings ends the messages of scanDockerfile.
+const twoReadings = "Docker and this test could read it in two ways; write it another way (task 055)"
+
+// scanDockerfile splits a Dockerfile into its instructions, as Docker does, and refuses, anywhere
+// in the file, what Docker and the readers of this test could read differently (task 055):
+// parser directives, which change the escape character or the frontend; SHELL and ONBUILD, which
+// change what a later RUN does; heredocs; a continuation followed by a blank line or by a comment,
+// which Docker skips and this test would not; a backslash at the end of a line with no space
+// before it, as Docker joins the next line with no space (ENV GO\ and FLAGS=-run=^$ is GOFLAGS);
+// quotes and backslashes in the paths of COPY and ADD (and so their JSON form); tabs, carriage
+// returns and other control characters; and characters outside ASCII outside comments. Whatever
+// passes here, every reader of this test splits as Docker does.
+func scanDockerfile(dockerfile string) ([]dockerInstr, []string) {
+	var out []dockerInstr
+	var p []string
+	cont := false
+	for i, raw := range strings.Split(dockerfile, "\n") {
+		n := i + 1
+		p = append(p, lineCharProblems(n, raw)...)
+		left := strings.TrimLeft(raw, " ")
+		blank, comment := left == "", strings.HasPrefix(left, "#")
+		if comment && directivePattern.MatchString(left) {
+			p = append(p, fmt.Sprintf("line %d, %q, looks like a parser directive, which changes how Docker reads the "+
+				"whole file (# escape=, # syntax=, # check=); no comment may have that shape. %s", n, raw, twoReadings))
+		}
+		if !comment && strings.IndexFunc(raw, func(r rune) bool { return r > '~' }) >= 0 {
+			p = append(p, fmt.Sprintf("line %d has a character outside ASCII outside a comment, such as a space that "+
+				"Docker and Go split differently. %s", n, twoReadings))
+		}
+		if cont {
+			last := out[len(out)-1]
+			prev := last.line + len(last.lines) - 1
+			switch {
+			case blank:
+				p = append(p, fmt.Sprintf("line %d continues on line %d, which is blank: Docker skips the blank line and "+
+					"joins the line after it to the instruction, which this test would end there. %s", prev, n, twoReadings))
+				continue
+			case comment:
+				p = append(p, fmt.Sprintf("line %d continues on line %d, which is a comment: Docker skips it inside the "+
+					"instruction. %s", prev, n, twoReadings))
+				continue
+			}
+			out[len(out)-1].lines = append(out[len(out)-1].lines, raw)
+		} else {
+			if blank || comment {
+				continue
+			}
+			out = append(out, dockerInstr{line: n, lines: []string{raw}})
+		}
+		cont = continues(raw)
+		if cont && !strings.HasSuffix(strings.TrimRight(raw, " "), " \\") {
+			p = append(p, fmt.Sprintf("line %d ends with \\ without a space before it: Docker joins the next line to it "+
+				"with no space (ENV GO\\ and FLAGS=-run=^$ on the next line is ENV GOFLAGS=-run=^$). %s", n, twoReadings))
+		}
+	}
+	for _, in := range out {
+		switch kw := in.keyword(); kw {
+		case "SHELL", "ONBUILD":
+			p = append(p, fmt.Sprintf("line %d: %s is not allowed in the Dockerfile: it changes what a later RUN does, in "+
+				"this stage or in a stage built on top of it (SHELL [\"/bin/true\"] would make the RUN of the stage test do "+
+				"nothing). %s", in.line, kw, twoReadings))
+		case "COPY", "ADD":
+			_, args, _ := strings.Cut(strings.TrimLeft(in.logical(), " "), " ")
+			if strings.ContainsAny(args, "\"'\\") {
+				p = append(p, fmt.Sprintf("line %d: %s %s has quotes or backslashes in the paths of COPY/ADD (also the "+
+					"JSON form): Docker reads \"/usr/local/bin/udns-server\" and udns-serve\\r as paths this test does not "+
+					"see; write the paths bare. %s", in.line, kw, strings.TrimSpace(args), twoReadings))
+			}
+		}
+		for j, l := range in.lines {
+			if strings.Contains(l, "<<") {
+				p = append(p, fmt.Sprintf("line %d: a heredoc (<<) is not allowed in the Dockerfile: Docker reads the lines "+
+					"after it as part of the instruction. %s", in.line+j, twoReadings))
+			}
+		}
+	}
+	return out, p
+}
+
+// lineCharProblems refuses tabs, carriage returns and other control characters in a line.
+func lineCharProblems(n int, line string) []string {
+	var p []string
+	tab, ctrl := false, false
+	for _, c := range []byte(line) {
+		switch {
+		case c == '\t' && !tab:
+			tab = true
+			p = append(p, fmt.Sprintf("line %d has a tab: Docker and this test split on it differently; use spaces. %s",
+				n, twoReadings))
+		case c != '\t' && (c < 0x20 || c == 0x7f) && !ctrl:
+			ctrl = true
+			p = append(p, fmt.Sprintf("line %d has the control character %q (a carriage return of a Windows line end, "+
+				"for one). %s", n, string(c), twoReadings))
+		}
+	}
+	return p
+}
+
+// wantFile is the file of wantDockerfile.
+const wantFile = "test/containers/dockerfile_want_test.go"
+
+// dockerfileFormProblems compares the instructions of a Dockerfile, as scanDockerfile splits them,
+// with those of wantDockerfile, text by text (D-0053): the only difference allowed is in the
+// comments and blank lines between instructions. It reports each instruction added, removed or
+// changed, with its line, and tells to update wantDockerfile in the same commit.
+func dockerfileFormProblems(dockerfile string) []string {
+	got, _ := scanDockerfile(dockerfile)
+	want, _ := scanDockerfile(wantDockerfile)
+	diff := instrDiff(want, got)
+	if len(diff) == 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("the instructions of the Dockerfile differ from wantDockerfile in %s:\n\t%s\n"+
+		"If the change is deliberate, update wantDockerfile in the same commit, so that the review of the commit sees it "+
+		"(D-0053); the checks of the stage test, of the binary, of the base images and of the health check still apply",
+		wantFile, strings.Join(diff, "\n\t"))}
+}
+
+// instrDiff lists the differences between two lists of instructions: a longest common
+// subsequence of their texts, then each instruction of want that is missing, each of got that is
+// extra and, when one replaces the other at the same place, the change.
+func instrDiff(want, got []dockerInstr) []string {
+	// lcs[i][j]: length of the longest common subsequence of want[i:] and got[j:].
+	lcs := make([][]int, len(want)+1)
+	for i := range lcs {
+		lcs[i] = make([]int, len(got)+1)
+	}
+	for i := len(want) - 1; i >= 0; i-- {
+		for j := len(got) - 1; j >= 0; j-- {
+			if want[i].text() == got[j].text() {
+				lcs[i][j] = lcs[i+1][j+1] + 1
+			} else {
+				lcs[i][j] = max(lcs[i+1][j], lcs[i][j+1])
+			}
+		}
+	}
+	var out []string
+	var removed, added []dockerInstr
+	where := func(j int) string {
+		if j < len(got) {
+			return fmt.Sprintf("before line %d", got[j].line)
+		}
+		return "at the end"
+	}
+	flush := func(j int) {
+		for k := 0; k < len(removed) || k < len(added); k++ {
+			switch {
+			case k < len(removed) && k < len(added):
+				out = append(out, fmt.Sprintf("line %d: found %q, want %q", added[k].line, added[k].text(), removed[k].text()))
+			case k < len(added):
+				out = append(out, fmt.Sprintf("line %d: found %q, which wantDockerfile does not have", added[k].line,
+					added[k].text()))
+			default:
+				out = append(out, fmt.Sprintf("missing %q (wantDockerfile has it %s)", removed[k].text(), where(j)))
+			}
+		}
+		removed, added = nil, nil
+	}
+	i, j := 0, 0
+	for i < len(want) || j < len(got) {
+		switch {
+		case i < len(want) && j < len(got) && want[i].text() == got[j].text():
+			flush(j)
+			i++
+			j++
+		case j < len(got) && (i == len(want) || lcs[i][j+1] >= lcs[i+1][j]):
+			added = append(added, got[j])
+			j++
+		default:
+			removed = append(removed, want[i])
+			i++
+		}
+	}
+	flush(j)
+	return out
+}
+
+// --- Test files and the output of the stage test ------------------------------------------------
+
+// testFiles returns the Go test files of cmd/, internal/ and web/ in a list of paths.
+func testFiles(files []string) []string {
+	var out []string
+	for _, f := range files {
+		if inSourceFolders(f) && strings.HasSuffix(f, "_test.go") {
+			out = append(out, f)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// testFileProblems reports the test files that a listing lacks (task 055): .dockerignore with
+// **/*_test.go would leave the stage test with nothing to test, and go test ./... would still pass.
+func testFileProblems(where string, want []string, listing map[string]bool) []string {
+	var missing []string
+	for _, f := range want {
+		if !listing[f] {
+			missing = append(missing, f)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	shown := missing
+	if len(shown) > 5 {
+		shown = shown[:5]
+	}
+	return []string{fmt.Sprintf("%s lacks %d of the %d Go test files that Git lists in cmd/, internal/ and web/ (%s): the "+
+		"stage test would not run them, and go test ./... would still pass. Let them in again in .dockerignore (no line "+
+		"such as **/*_test.go) and in the COPY lines of the stage source", where, len(missing), len(want),
+		strings.Join(shown, ", "))}
+}
+
+// buildLine is the text of a line of `docker buildx build --progress plain`: #<step> <seconds> <text>.
+var buildLine = regexp.MustCompile(`^#[0-9]+ [0-9]+\.[0-9]+ (.*)$`)
+
+// testOutputProblems reads the result lines of go test in the output of a build of the stage test
+// (task 055): each package that has tests (packages, from go list) must have its line ok, without
+// [no tests to run], and none may be [no test files]. It returns the packages with ok.
+func testOutputProblems(output string, packages []string) ([]string, []string) {
+	status := map[string]string{} // package -> the rest of its result line
+	for _, line := range strings.Split(output, "\n") {
+		m := buildLine.FindStringSubmatch(strings.TrimRight(line, "\r"))
+		if m == nil {
+			continue
+		}
+		f := strings.Fields(m[1])
+		if len(f) >= 2 && (f[0] == "ok" || f[0] == "?" || f[0] == "FAIL") {
+			status[f[1]] = strings.Join(f, " ")
+		}
+	}
+	if len(packages) == 0 {
+		return nil, []string{"go list found no package with tests in cmd/, internal/ and web/"}
+	}
+	var ok, p []string
+	for _, pkg := range packages {
+		s, found := status[pkg]
+		switch {
+		case !found:
+			p = append(p, fmt.Sprintf("the stage test printed no result for %s, which has tests: go test ./... did not test "+
+				"it (cached, skipped or not run)", pkg))
+		case strings.Contains(s, "[no test files]"):
+			p = append(p, fmt.Sprintf("the stage test printed %q for %s, which has tests: they did not reach the stage", s, pkg))
+		case strings.Contains(s, "[no tests to run]"):
+			p = append(p, fmt.Sprintf("the stage test printed %q for %s: its tests compiled and none ran (GOFLAGS=-run=^$, "+
+				"for one)", s, pkg))
+		case !strings.HasPrefix(s, "ok "):
+			p = append(p, fmt.Sprintf("the stage test printed %q for %s", s, pkg))
+		default:
+			ok = append(ok, pkg)
+		}
+	}
+	return ok, p
+}
+
+// speedSetProblems compares the lines of the speed block of .dockerignore, in any order, with the
+// names that the baits plant (speedBaitFolders), and says what to change.
+func speedSetProblems(block []string) []string {
+	want := map[string]bool{}
+	for _, f := range speedBaitFolders {
+		want["**/"+f] = true
+	}
+	got := map[string]bool{}
+	for _, l := range block {
+		got[l] = true
+	}
+	var p []string
+	for _, l := range sortedKeys(want) {
+		if !got[l] {
+			p = append(p, fmt.Sprintf("the speed block of .dockerignore lacks %s, which speedBaitFolders plants: add it "+
+				"back (with its folder line %s/** near the end), or take its name out of speedBaitFolders in "+
+				"test/containers/checks_test.go in the same commit", l, l))
+		}
+	}
+	for _, l := range sortedKeys(got) {
+		if !want[l] {
+			p = append(p, fmt.Sprintf("the speed block of .dockerignore has %s, which speedBaitFolders does not plant: add "+
+				"its name to speedBaitFolders in test/containers/checks_test.go in the same commit, so that the baits prove "+
+				"it, or take it out of the speed block", l))
+		}
 	}
 	return p
 }

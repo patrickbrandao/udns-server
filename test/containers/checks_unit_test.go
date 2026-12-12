@@ -33,7 +33,8 @@ func TestSpecValues(t *testing.T) {
 
 // TestRepositoryFiles runs the static checks of TestContainers on the Dockerfile and the
 // .dockerignore of the repository, so that make check already fails when one of them drifts
-// from what the test pins (the stage test, the health check, the speed block).
+// from what the test pins (the whole Dockerfile, the stage test, the health check, the speed
+// block).
 func TestRepositoryFiles(t *testing.T) {
 	df, err := os.ReadFile(filepath.Join("..", "..", "Dockerfile"))
 	if err != nil {
@@ -43,17 +44,15 @@ func TestRepositoryFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dockerfile := string(df)
-	for _, p := range append(append(dockerfilePins(dockerfile), testStageProblems(dockerfile)...),
-		dockerfileHealthProblems(dockerfile)...) {
+	for _, p := range dockerfileProblems(string(df)) {
 		t.Errorf("Dockerfile: %s", p)
 	}
 	block, problems := speedBlockProblems(string(di))
+	if block != nil {
+		problems = append(problems, speedSetProblems(block)...)
+	}
 	for _, p := range problems {
 		t.Errorf(".dockerignore: %s", p)
-	}
-	if strings.Join(block, " ") != "**/node_modules **/.cache **/.git" {
-		t.Errorf("speed block = %q; speedBaitFolders plants %q", block, speedBaitFolders)
 	}
 }
 

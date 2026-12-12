@@ -87,6 +87,7 @@ func TestContainers(t *testing.T) {
 		fn   func(*testing.T)
 	}{
 		{"build-context", r.checkBuildContext},
+		{"test-stage", r.checkTestStage},
 		{"image", r.buildImage},
 		{"image-contents", r.checkImage},
 		{"config-check", r.checkConfigCheck},
@@ -276,24 +277,35 @@ func (r *run) compose(args ...string) result {
 
 // --- Static checks ------------------------------------------------------------------------------
 
-// checkDockerfile: every base image of the Dockerfile is pinned by digest, the binary is
-// built on top of the stage that runs the tests, and the health check is the one of
+// checkDockerfile: the Dockerfile has nothing that Docker and the test could read differently
+// and is, instruction by instruction, wantDockerfile; every base image is pinned by digest, the
+// binary is built on top of the stage that runs the tests, and the health check is the one of
 // specs/003.
 func (r *run) checkDockerfile(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(r.root, "Dockerfile"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	problems := dockerfilePins(string(data))
-	problems = append(problems, testStageProblems(string(data))...)
-	problems = append(problems, dockerfileHealthProblems(string(data))...)
+	problems := dockerfileProblems(string(data))
 	for _, p := range problems {
 		t.Errorf("Dockerfile: %s", p)
 	}
 	if len(problems) == 0 {
-		t.Logf("every base image of the Dockerfile is pinned by digest; the stage test is %q; the binary comes from a "+
-			"stage built on top of it; HEALTHCHECK runs %q (%s)", testStage, specHealthcheck[1:], specHealthTiming)
+		got, _ := scanDockerfile(string(data))
+		t.Logf("the Dockerfile has its %d instructions of wantDockerfile and nothing that Docker could read otherwise; "+
+			"every base image is pinned by digest; the stage test is %q; the binary comes from a stage built on top of "+
+			"it; HEALTHCHECK runs %q (%s)", len(got), testStage, specHealthcheck[1:], specHealthTiming)
 	}
+}
+
+// dockerfileProblems runs every static check of a Dockerfile: what Docker and the test could read
+// differently first, then the fixed form and the checks of properties, which stay (task 055).
+func dockerfileProblems(dockerfile string) []string {
+	_, problems := scanDockerfile(dockerfile)
+	problems = append(problems, dockerfileFormProblems(dockerfile)...)
+	problems = append(problems, dockerfilePins(dockerfile)...)
+	problems = append(problems, testStageProblems(dockerfile)...)
+	return append(problems, dockerfileHealthProblems(dockerfile)...)
 }
 
 // checkDockerignore: every name of the speed block of .dockerignore has its folder line after
@@ -303,6 +315,8 @@ func (r *run) checkDockerignore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The names of the block are compared with speedBaitFolders by TestRepositoryFiles in make check
+	// only: here the baits planted in their folders must catch a name taken out (selftest-containers.sh).
 	block, problems := speedBlockProblems(string(data))
 	for _, p := range problems {
 		t.Errorf(".dockerignore: %s", p)
@@ -431,15 +445,16 @@ func (r *run) checkComposeLimits(t *testing.T) {
 // checkBuildContext: in a copy of the repository with files planted in cmd/, internal/, web/,
 // docs/ and deploy/, no file that Git ignores reaches the build context nor the source stage
 // of the Dockerfile, nor any file of the folders of the speed block of .dockerignore or of
-// web/dist and web/coverage, and outside cmd/, internal/ and web/ both hold exactly
-// contextOutside.
+// web/dist and web/coverage, outside cmd/, internal/ and web/ both hold exactly
+// contextOutside, and both hold every Go test file that Git lists in cmd/, internal/ and web/.
 func (r *run) checkBuildContext(t *testing.T) {
 	copyDir := filepath.Join(r.tmp, "context")
 	files := r.cmd(nil, nil, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	if files.err != nil {
 		t.Fatal(files.err)
 	}
-	if err := copyTree(r.root, copyDir, strings.Split(strings.TrimRight(files.stdout, "\x00"), "\x00")); err != nil {
+	listed := strings.Split(strings.TrimRight(files.stdout, "\x00"), "\x00")
+	if err := copyTree(r.root, copyDir, listed); err != nil {
 		t.Fatal(err)
 	}
 	baits := plantBaits(t, copyDir, r.project)
@@ -534,10 +549,55 @@ func (r *run) checkBuildContext(t *testing.T) {
 	for _, p := range outsideProblems("the source stage", sourceFiles) {
 		t.Error(p)
 	}
+	// Every test file of the copy, as Git lists it, reaches both (task 055).
+	var copied []string
+	for _, f := range listed {
+		if info, err := os.Lstat(filepath.Join(copyDir, f)); err == nil && info.Mode().IsRegular() {
+			copied = append(copied, f)
+		}
+	}
+	tests := testFiles(copied)
+	for _, p := range testFileProblems("the build context", tests, inContext) {
+		t.Error(p)
+	}
+	for _, p := range testFileProblems("the source stage", tests, inSource) {
+		t.Error(p)
+	}
 	if !t.Failed() {
 		t.Logf("none of the %d files ignored by Git nor of the %d in folders that must stay out reached the build context "+
 			"(%d files) or the source stage (%d files that Git does not ignore did); outside cmd/, internal/ and web/ both "+
-			"hold only %s", len(ignored), len(speedBaits), len(contextFiles), reached, strings.Join(contextOutside, ", "))
+			"hold only %s; both hold the %d Go test files that Git lists in cmd/, internal/ and web/", len(ignored),
+			len(speedBaits), len(contextFiles), reached, strings.Join(contextOutside, ", "), len(tests))
+	}
+}
+
+// checkTestStage builds the stage test again, without the build cache of that stage only, and
+// reads the result lines of go test in its output (task 055): every package of cmd/, internal/ and
+// web/ that has tests for Linux (go list) must print ok, with no [no tests to run] nor
+// [no test files]. The build exports nothing, as the step image-test of make check, which does not
+// see the results when the stage comes from the cache; this step runs in make check-full only.
+func (r *run) checkTestStage(t *testing.T) {
+	list := r.cmd([]string{"GOOS=linux", "CGO_ENABLED=0", "GOFLAGS="}, nil, "go", "list", "-f",
+		"{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./cmd/...", "./internal/...", "./web/...")
+	if list.err != nil {
+		t.Fatal(list.err)
+	}
+	packages := strings.Fields(list.stdout)
+	start := time.Now()
+	builder := strings.TrimSpace(r.cmd(nil, nil, "docker", "context", "show").stdout)
+	build := r.cmd(nil, nil, "docker", "buildx", "build", "--builder", builder, "--target", "test",
+		"--no-cache-filter", "test", "--output", "type=cacheonly", "--progress", "plain", "--file",
+		filepath.Join(r.root, "Dockerfile"), r.root)
+	if build.err != nil {
+		t.Fatal(build.err)
+	}
+	ok, problems := testOutputProblems(build.stdout+build.stderr, packages)
+	for _, p := range problems {
+		t.Error(p)
+	}
+	if !t.Failed() {
+		t.Logf("the stage test ran again in %s: ok for the %d packages with tests (%s)",
+			time.Since(start).Round(time.Second), len(ok), strings.Join(ok, " "))
 	}
 }
 
