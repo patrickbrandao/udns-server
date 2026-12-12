@@ -59,6 +59,9 @@ type field struct {
 	set     func(c *Config, v string) error
 	setList func(c *Config, items []string) error
 	show    func(c *Config) string
+	// emptyTurnsOff is set on the listening addresses: an empty variable turns the
+	// service off instead of counting as not set (specs/016, D-0053).
+	emptyTurnsOff bool
 }
 
 func constant(v string) func(defaults) string {
@@ -83,7 +86,9 @@ func stringField(key, env string, def func(defaults) string, p func(*Config) *st
 }
 
 func listenField(key, env string, def func(defaults) string, p func(*Config) *string) field {
-	return stringField(key, env, def, p, parseListen)
+	f := stringField(key, env, def, p, parseListen)
+	f.emptyTurnsOff = true
+	return f
 }
 
 func boolField(key, env string, p func(*Config) *bool) field {

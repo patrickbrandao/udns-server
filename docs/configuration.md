@@ -8,8 +8,13 @@ A commented example with every key is in [deploy/examples/config.yaml](../deploy
 ## Where it is read from
 
 The configuration is a YAML file plus `UDNS_*` environment variables. A variable takes precedence over the file.
-A variable set to an empty value counts as not set: it neither overrides the file nor clears a value. To turn a
-service off with an empty address, or to empty a list, use the file.
+A variable set to an empty value counts as not set: it neither overrides the file nor clears a value. The exception
+are the listening addresses (`UDNS_DNS_LISTEN`, `UDNS_HTTP_LISTEN`, `UDNS_HTTPS_LISTEN`, `UDNS_SYNC_LISTEN` and
+`UDNS_METRICS_LISTEN`): an empty value turns that service off, as in the file. To empty a list, use the file.
+
+> **Docker Compose:** `UDNS_DNS_LISTEN: ${DNS_LISTEN:-}` passes an empty value when `DNS_LISTEN` is missing on the
+> host, and so turns the DNS service off. For a listening address, give a default (`${DNS_LISTEN:-:2053}`) or leave
+> the variable out.
 
 The file is the first one found among:
 
@@ -35,7 +40,7 @@ unknown key.
 | List | a YAML list in the file; a comma-separated value in a variable | `[stdout, file]`; `stdout,file` |
 | URL | an absolute `https://` or `http://` URL, without user name or password | `https://acme.example.net/dir` |
 
-An empty address in the file turns that service off. HTTPS starts only with a certificate file or ACME.
+An empty address, in the file or in its variable, turns that service off. HTTPS starts only with a certificate file or ACME.
 
 ## Secrets
 

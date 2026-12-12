@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -10,6 +11,13 @@ import (
 )
 
 const testHostname = "host1.example.net"
+
+// urlWithPassword returns an https URL whose user information holds a user name and
+// a fake password, which the URL keys must refuse.
+func urlWithPassword(user, password, host, path string) string {
+	u := url.URL{Scheme: "https", User: url.UserPassword(user, password), Host: host, Path: path}
+	return u.String()
+}
 
 // env is a fake environment.
 type env map[string]string

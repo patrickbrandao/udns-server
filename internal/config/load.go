@@ -336,9 +336,10 @@ func (l *loader) readEnv() {
 		f := &fields[i]
 		known[f.env] = true
 		// An empty variable counts as not set, as in docker compose files that
-		// pass on a variable of the host that may be missing.
+		// pass on a variable of the host that may be missing, except for a listening
+		// address, where an empty value turns the service off (specs/016).
 		v, hasValue := l.opts.LookupEnv(f.env)
-		hasValue = hasValue && v != ""
+		hasValue = hasValue && (v != "" || f.emptyTurnsOff)
 		if !f.secret {
 			if hasValue {
 				val := value{text: v, where: f.env}

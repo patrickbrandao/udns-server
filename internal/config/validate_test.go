@@ -44,7 +44,7 @@ func TestCombinations(t *testing.T) {
 			where: "UDNS_BACKUP_S3_BUCKET", key: "backup.s3.access_key, backup.s3.endpoint, backup.s3.secret_key",
 			msg: "required to send backups to S3"},
 		{name: "S3 without bucket", env: s3Without("UDNS_BACKUP_S3_BUCKET"), key: "backup.s3.bucket", msg: "required"},
-		{name: "S3 endpoint with credentials", env: env{"UDNS_BACKUP_S3_ENDPOINT": "https://user:pass@s3.example.net"},
+		{name: "S3 endpoint with credentials", env: env{"UDNS_BACKUP_S3_ENDPOINT": urlWithPassword("user", "pass", "s3.example.net", "")},
 			key: "backup.s3.endpoint", msg: "must not contain credentials"},
 		{name: "same port", env: env{"UDNS_HTTP_LISTEN": ":8080", "UDNS_HTTPS_LISTEN": "127.0.0.1:8080"},
 			key: "http.listen, https.listen", msg: "both services use TCP port 8080"},
@@ -91,8 +91,8 @@ func TestValidCombinations(t *testing.T) {
 		})
 	}
 
-	// Services are turned off by an empty address in the file; an empty variable
-	// counts as not set (D-0053).
+	// Services are turned off by an empty address in the file, or in its variable
+	// (TestEmptyListenVariableTurnsServiceOff, D-0053).
 	off := mustLoad(t, "dns:\n  listen: \"\"\nhttp:\n  listen: \"\"\nhttps:\n  listen: \"\"\n"+
 		"sync:\n  listen: \"\"\nmetrics:\n  listen: \"\"\n", nil)
 	if off.DNS.Listen != "" || off.HTTP.Listen != "" || off.HTTPS.Listen != "" || off.Sync.Listen != "" || off.Metrics.Listen != "" {

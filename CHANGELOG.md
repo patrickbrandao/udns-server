@@ -21,3 +21,5 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 - Configuration: errors never repeat URL credentials, named pipes and devices are refused without blocking, empty
   variables count as not set, files readable by the group warn, and error output is limited in size.
+- Configuration: an empty `UDNS_*_LISTEN` variable turns that service off, as an empty address in the file does;
+  other empty variables still count as not set.

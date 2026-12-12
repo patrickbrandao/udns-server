@@ -88,7 +88,8 @@ func TestErrorsNeverShowURLCredentials(t *testing.T) {
 }
 
 func TestURLWithCredentialsIsRefused(t *testing.T) {
-	_, err := load(t, "", env{"UDNS_HTTPS_ACME_DIRECTORY": "https://AKIDUSER:URLPASSSECRET@acme.example.net/dir"})
+	acme := urlWithPassword("AKIDUSER", "URLPASSSECRET", "acme.example.net", "/dir")
+	_, err := load(t, "", env{"UDNS_HTTPS_ACME_DIRECTORY": acme})
 	wantProblem(t, err, "UDNS_HTTPS_ACME_DIRECTORY", "https.acme.directory", "must not contain a user name or password")
 
 	e := maps.Clone(s3Base)
@@ -112,7 +113,7 @@ func TestWithoutCredentials(t *testing.T) {
 		"":                                 "",
 		":53":                              ":53",
 		"udp://u:p@:514":                   "udp://[redacted]@:514",
-		"https://AKIDUSER:URLPASS@PWDPART@host:xx": "https://[redacted]@host:xx",
+		"https://user:one@two@host:xx":     "https://[redacted]@host:xx",
 	} {
 		if got := withoutCredentials(in); got != want {
 			t.Errorf("withoutCredentials(%q) = %q, want %q", in, got, want)
@@ -340,15 +341,19 @@ func TestSecretInUnexportedField(t *testing.T) {
 
 func TestEmptyVariablesAreNotSet(t *testing.T) {
 	c := mustLoad(t, "sync:\n  group_secret: "+testSecret+"\ndns:\n  rate_limit: 9\n",
-		env{"UDNS_SYNC_GROUP_SECRET": "", "UDNS_DNS_RATE_LIMIT": "", "UDNS_DNS_LISTEN": ""})
+		env{"UDNS_SYNC_GROUP_SECRET": "", "UDNS_DNS_RATE_LIMIT": "", "UDNS_TRUSTED_PROXIES": ""})
 	if c.Sync.GroupSecret.Reveal() != testSecret {
 		t.Error("an empty variable cleared the secret of the file")
 	}
 	if c.DNS.RateLimit != 9 || !strings.HasPrefix(source(t, c, "dns.rate_limit"), "file ") {
 		t.Errorf("rate_limit = %d from %s", c.DNS.RateLimit, source(t, c, "dns.rate_limit"))
 	}
-	if c.DNS.Listen != ":53" || source(t, c, "dns.listen") != "default" {
-		t.Errorf("dns.listen = %q from %s", c.DNS.Listen, source(t, c, "dns.listen"))
+	if source(t, c, "http.trusted_proxies") != "default" {
+		t.Errorf("http.trusted_proxies from %s", source(t, c, "http.trusted_proxies"))
+	}
+	if c := mustLoad(t, "", env{"UDNS_SYNC_GROUP_SECRET": ""}); c.Sync.GroupSecret.IsSet() ||
+		source(t, c, "sync.group_secret") != "default" {
+		t.Errorf("an empty UDNS_SYNC_GROUP_SECRET is set, from %s", source(t, c, "sync.group_secret"))
 	}
 
 	p := writeFile(t, t.TempDir(), "secret", testSecret, 0o600)
@@ -468,4 +473,21 @@ func problemsError(t *testing.T, err error) *Error {
 		t.Fatalf("error = %v, want *Error", err)
 	}
 	return cerr
+}
+
+// An empty listening address turns the service off, from a variable as from the
+// file: it is the only way to turn a service off in a container configured only by
+// variables (specs/016, D-0053).
+func TestEmptyListenVariableTurnsServiceOff(t *testing.T) {
+	for _, key := range []string{"dns.listen", "http.listen", "https.listen", "sync.listen", "metrics.listen"} {
+		f := fieldFor(t, key)
+		c := mustLoad(t, yamlFor(key, `"127.0.0.1:5300"`), env{f.env: ""})
+		if got := shown(t, c, key); got != "" || source(t, c, key) != "env "+f.env {
+			t.Errorf("%s=\"\": %s = %q from %s, want off", f.env, key, got, source(t, c, key))
+		}
+	}
+	c := mustLoad(t, "", env{"UDNS_DNS_LISTEN": ""})
+	if c.DNS.Listen != "" {
+		t.Errorf("UDNS_DNS_LISTEN=\"\" left the DNS service on %q", c.DNS.Listen)
+	}
 }
