@@ -99,11 +99,11 @@ Inside these folders, the files that Git ignores stay out too. The names below m
 
 | Kind | Examples |
 |---|---|
-| Local configuration and credentials | `.env`, `.env.local`, `.env-local`, `.envrc`, `prod.env`, `secrets.yaml`, `credentials.json` |
-| Keys, key stores and certificates | `*.key`, `*.pem`, `*.p12`, `*.jks`, `*.kdbx`, `K*.private` (DNSSEC keys of BIND), `id_rsa`, `*.crt`, `*.der`, and their copies (`x.key.bak`, `x.crt.old`, `id_rsa.old`) |
-| Access files | `*.token`, `.netrc`, `.npmrc` (except `web/.npmrc`), `htpasswd`, `kubeconfig` |
-| Databases and backups | `*.db`, `*.sqlite`, `*.mmdb` and their copies (`udns.db.1`, `udns.db-wal`, `x.db.gz`), `*.dump`, `*.sql.gz`, `*.bak`, `*backup*.tar.gz`, `*backup*.tgz`, `*backup*.zip` |
-| Logs, profiles, build output, editor copies | `*.log`, `*.prof`, `*.test`, `coverage.*`, `node_modules/`, `master.key~`, `.env.swp` |
+| Local configuration and credentials | `.env`, `.env.local`, `.env-local`, `.env_local`, `env.local`, `.envrc`, `prod.env`, `secrets.yaml`, `secrets.json`, `credentials.json` |
+| Keys, key stores and certificates | `*.key`, `*.pem`, `*.p12`, `*.pkcs8`, `*.jks`, `*.kdbx`, `K*.private` (DNSSEC keys of BIND), `id_rsa`, `*.crt`, `*.der`, and their copies (`x.key.bak`, `x.crt.old`, `id_rsa.old`) |
+| Access files | `*.token` and its copies (`x.token.old`), `.netrc`, `.npmrc` (except `web/.npmrc`), `htpasswd`, `kubeconfig` |
+| Databases and backups | `*.db`, `*.sqlite`, `*.mmdb` and their copies (`udns.db.1`, `udns.db-wal`, `x.db.gz`); `*.dump`, `*.bak` and compressed `*.sql` (`.gz`, `.bz2`, `.xz`, `.zst`), with their copies (`x.dump.1`, `x.sql.gz.1`); `*backup*` archived or compressed (`backup.tar`, `backup.tar.xz`, `backup.tgz`, `backup.zip`, `backup.7z`, `backup.zst`) |
+| Logs, profiles, build output, editor copies | `*.log`, `*.prof`, `*.pprof` and their copies (`service.log.1`, `service.log.gz`, `cpu.prof.1`), `*.test`, `coverage.*`, `node_modules/`, `master.key~`, `.env.swp`, `#master.key#`, `.#master.key` |
 
 The `*.sql` migrations and the public keys (`id_rsa.pub`) are not left out. Code files whose name looks like a key
 (`id_rsa.go`, `foo.key.go`, `x.pem.ts`, `key.pem.md`) are versioned, and they reach the build from the source folders
@@ -113,10 +113,18 @@ lower case.
 A folder or a file named `secrets` or `logs` stays out of Git and of the build, with everything in it, except in the
 source folders, at any depth, where these are legitimate names (`internal/x/secrets/`, `web/src/pages/logs/`). There,
 the code files of such a folder and of its subfolders, with the same extensions, are versioned and reach the build;
-any other file in it, such as `secrets/prod.txt` or `logs/service.log`, stays out.
+any other file in it, such as `secrets/prod.txt` or `logs/service.log`, stays out. In Git, these folders and their
+subfolders also come back when only your global ignore file or `.git/info/exclude` leaves them out: with `build/` in
+the global ignore, the code files of `internal/x/logs/build/` show in `git status`, while `internal/x/build/` stays
+out.
+
+A folder named like a secret, a database, a log or an editor copy (`internal/dd.key/`, `cmd/dd.db/`,
+`internal/coverage.d/`, `internal/x/secrets/node_modules/`) stays out of Git and of the build with everything in it,
+code files too.
 
 Two differences remain between the two files: `.env.example` is versioned but stays out of the build, and a code file
-named like a key elsewhere in `web/` (such as `web/foo.key.ts`) is versioned but stays out of the build.
+named like a key elsewhere in `web/` (such as `web/foo.key.ts` or `web/x.log.ts`) is versioned but stays out of the
+build.
 
 A test that needs a file with one of these names, such as a test certificate in `testdata/`, gets an exception with
 the full path at the end of both files, after every other pattern. In `.gitignore` the path starts with a slash:
@@ -129,8 +137,24 @@ the full path at the end of both files, after every other pattern. In `.gitignor
 !internal/<package>/testdata/server.crt
 ```
 
-An exception does not work inside a folder that Git ignores. gitleaks still checks the content of the file: see
+An exception does not work inside a folder that Git ignores, such as `testdata/logs/` or a folder named `x.key/`: put
+the file in a folder with another name. gitleaks still checks the content of the file: see
 [Fake keys in tests](development.md#fake-keys-in-tests).
+
+The same exception is needed by the files of the next phases that tests or examples will most likely ship with one
+of these names:
+
+| File | Caught by |
+|---|---|
+| An example environment file of an installation, such as `deploy/examples/udns.env` | `*.env` |
+| A test backup in `testdata/`, such as `backup.tar.gz`, `backup-1.zip` or `backup.tar.zst`, for the restore tests | `*backup*` archives |
+| An expected output (golden file) in `testdata/`, such as `query.out`, `service.log` or a rotated `service.log.1` | `*.out`, `*.log`, `*.log.*` |
+| A test key or certificate (`server.crt`, `server.key`), a DNSSEC key pair of BIND (`K*.key`, `K*.private`) or a TSIG key file (`tsig.key`) | `*.crt`, `*.key`, `*.private` |
+| A test GeoIP base (`*.mmdb`) or a test database (`*.db`) | `*.mmdb`, `*.db` |
+
+A file outside `cmd/`, `internal/` and `web/`, such as the example in `deploy/examples/`, needs only the line in
+`.gitignore`, unless a test reads it: then it also needs its line in the allowlist and in the `Dockerfile`, as said
+above.
 
 A release build passes the version, the commit and the commit date in UTC, shown by `udns-server version` and in
 the image labels. Without them, the version is `dev` and the commit and date are `unknown`:

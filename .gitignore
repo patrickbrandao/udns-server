@@ -8,6 +8,12 @@
 # só em cmd/, internal/ e web/src/: no resto de web/, um arquivo como web/foo.key.ts é
 # versionado, mas fica fora do build.
 #
+# Uma pasta com nome de segredo, banco, log, cache ou cópia de editor (internal/dd.key/,
+# cmd/dd.db/, internal/coverage.d/, internal/x/secrets/node_modules/) fica fora com tudo o que
+# houver dentro, também os arquivos de código: o Git não entra numa pasta ignorada. O Docker entra, e lá as exceções dos arquivos de código trariam de volta os que
+# estão dentro dela; por isso o .dockerignore tem um bloco a mais, no fim, que repete os
+# mesmos nomes como pastas. Os dois arquivos deixam fora as mesmas pastas.
+#
 # Arquivo de teste com nome de segredo (uma chave ou um certificado de teste em testdata/):
 # ganha exceção com o caminho completo no bloco do fim deste arquivo e no fim do
 # .dockerignore (lá sem a barra inicial). No fim, para que nenhum padrão a desfaça. A exceção
@@ -17,43 +23,64 @@
 # Uma pasta ou um arquivo chamado secrets ou logs fica fora, com tudo o que houver dentro, em
 # todo lugar (raiz, deploy/, test/, web/ fora de src/...). No código-fonte, cmd/, internal/ e
 # web/src/, em qualquer profundidade, são nomes legítimos (internal/x/secrets/,
-# web/src/pages/logs/): lá as pastas voltam, para que o bloco dos arquivos de código, mais
-# abaixo, traga de volta os arquivos de código delas (secrets.go, index.tsx); o resto delas
-# (secrets/prod.txt, logs/x.log) continua fora. !/cmd/**/ só desfaz, para pastas, o que vem
-# antes dela: os padrões de pasta depois (node_modules/, .cache/...) continuam valendo.
+# web/src/pages/logs/): lá essas pastas e as subpastas delas voltam, para que o bloco dos
+# arquivos de código, mais abaixo, traga de volta os arquivos de código delas (secrets.go,
+# logs/a/b/x.go, index.tsx); o resto delas (secrets/prod.txt, logs/x.log) continua fora.
+#
+# As linhas com ! valem só para pastas e só para essas: as pastas secrets e logs do
+# código-fonte e as subpastas delas. Neste arquivo, só desfazem o que vem antes delas: os
+# padrões depois (*.key, coverage.*, node_modules/...) continuam valendo. Mas este arquivo
+# vence o ignore global do usuário (core.excludesFile) e o .git/info/exclude: uma pasta que
+# só eles ignoram volta, se for uma dessas (internal/x/logs/build/ com build/ no ignore
+# global), e os arquivos de código dela aparecem no git status. As demais pastas que eles
+# ignoram (internal/x/.history/, internal/x/build/) continuam fora.
 [sS][eE][cC][rR][eE][tT][sS]
 [lL][oO][gG][sS]
 **/[sS][eE][cC][rR][eE][tT][sS]/**
 **/[lL][oO][gG][sS]/**
-!/cmd/**/
-!/internal/**/
-!/web/src/**/
+!/cmd/**/[sS][eE][cC][rR][eE][tT][sS]/
+!/cmd/**/[sS][eE][cC][rR][eE][tT][sS]/**/
+!/cmd/**/[lL][oO][gG][sS]/
+!/cmd/**/[lL][oO][gG][sS]/**/
+!/internal/**/[sS][eE][cC][rR][eE][tT][sS]/
+!/internal/**/[sS][eE][cC][rR][eE][tT][sS]/**/
+!/internal/**/[lL][oO][gG][sS]/
+!/internal/**/[lL][oO][gG][sS]/**/
+!/web/src/**/[sS][eE][cC][rR][eE][tT][sS]/
+!/web/src/**/[sS][eE][cC][rR][eE][tT][sS]/**/
+!/web/src/**/[lL][oO][gG][sS]/
+!/web/src/**/[lL][oO][gG][sS]/**/
 
 # --- Configuração local e credenciais ---
-# .env, .env.*, .env-*, .envrc, *.env (prod.env), secrets.yaml, secrets.yml, credentials.json,
-# credentials.yaml, credentials.yml, service-account.json.
+# .env, .env.*, .env-*, .env_*, .envrc, *.env (prod.env), env.local, secrets.yaml, secrets.yml,
+# secrets.json, credentials.json, credentials.yaml, credentials.yml, service-account.json.
 # O .env da raiz é versionado e não contém segredos; o .env.example também fica.
 .[eE][nN][vV]
 .[eE][nN][vV].*
 .[eE][nN][vV]-*
+.[eE][nN][vV]_*
 .[eE][nN][vV][rR][cC]
 *.[eE][nN][vV]
+[eE][nN][vV].[lL][oO][cC][aA][lL]
+[eE][nN][vV].[lL][oO][cC][aA][lL].*
 !/.env
 !.env.example
 [sS][eE][cC][rR][eE][tT][sS].[yY][aA][mM][lL]
 [sS][eE][cC][rR][eE][tT][sS].[yY][mM][lL]
+[sS][eE][cC][rR][eE][tT][sS].[jJ][sS][oO][nN]
 [cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[jJ][sS][oO][nN]
 [cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[yY][aA][mM][lL]
 [cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[yY][mM][lL]
 [sS][eE][rR][vV][iI][cC][eE]-[aA][cC][cC][oO][uU][nN][tT].[jJ][sS][oO][nN]
 
 # --- Chaves privadas e cofres de chaves ---
-# *.pem, *.key, *.p8, *.pk8, *.ppk, *.p12, *.pfx, *.pkcs12, *.jks, *.jceks, *.keystore, *.kdbx,
-# *.private (a chave privada DNSSEC do BIND, K<zona>.+013+<id>.private, e qualquer outra)
+# *.pem, *.key, *.p8, *.pk8, *.pkcs8, *.ppk, *.p12, *.pfx, *.pkcs12, *.jks, *.jceks, *.keystore,
+# *.kdbx, *.private (a chave privada DNSSEC do BIND, K<zona>.+013+<id>.private, e qualquer outra)
 *.[pP][eE][mM]
 *.[kK][eE][yY]
 *.[pP]8
 *.[pP][kK]8
+*.[pP][kK][cC][sS]8
 *.[pP][pP][kK]
 *.[pP]12
 *.[pP][fF][xX]
@@ -68,6 +95,7 @@
 *.[kK][eE][yY].*
 *.[pP]8.*
 *.[pP][kK]8.*
+*.[pP][kK][cC][sS]8.*
 *.[pP][pP][kK].*
 *.[pP]12.*
 *.[pP][fF][xX].*
@@ -105,9 +133,10 @@
 *.[dD][eE][rR].*
 
 # --- Tokens e arquivos de acesso ---
-# *.token, .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd, .npmrc, .dockercfg,
+# *.token and its copies (x.token.old), .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd, .npmrc, .dockercfg,
 # kubeconfig, *.ovpn
 *.[tT][oO][kK][eE][nN]
+*.[tT][oO][kK][eE][nN].*
 .[nN][eE][tT][rR][cC]
 .[pP][gG][pP][aA][sS][sS]
 .[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]
@@ -138,20 +167,48 @@
 *.[mM][mM][dD][bB].*
 
 # --- Dumps e backups ---
-# *.dump, *.sql.gz, *.bak, *backup*.tar.gz, *backup*.tgz, *backup*.zip.
+# *.dump, *.sql comprimido (gz, bz2, xz, zst), *.bak e as cópias com sufixo (x.dump.1,
+# x.sql.gz.1, x.bak.old); *backup* empacotado ou comprimido (backup.tar, backup.tar.xz,
+# backup.tgz, backup.zip, backup.7z, backup.gz, backup.zst e semelhantes).
 # As migrações *.sql ficam.
 *.[dD][uU][mM][pP]
+*.[dD][uU][mM][pP].*
 *.[sS][qQ][lL].[gG][zZ]
+*.[sS][qQ][lL].[gG][zZ].*
+*.[sS][qQ][lL].[bB][zZ]2
+*.[sS][qQ][lL].[bB][zZ]2.*
+*.[sS][qQ][lL].[xX][zZ]
+*.[sS][qQ][lL].[xX][zZ].*
+*.[sS][qQ][lL].[zZ][sS][tT]
+*.[sS][qQ][lL].[zZ][sS][tT].*
 *.[bB][aA][kK]
-*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].[gG][zZ]
+*.[bB][aA][kK].*
+*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR]
+*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].*
 *[bB][aA][cC][kK][uU][pP]*.[tT][gG][zZ]
+*[bB][aA][cC][kK][uU][pP]*.[tT][bB][zZ]
+*[bB][aA][cC][kK][uU][pP]*.[tT][bB][zZ]2
+*[bB][aA][cC][kK][uU][pP]*.[tT][xX][zZ]
+*[bB][aA][cC][kK][uU][pP]*.[tT][zZ][sS][tT]
 *[bB][aA][cC][kK][uU][pP]*.[zZ][iI][pP]
+*[bB][aA][cC][kK][uU][pP]*.7[zZ]
+*[bB][aA][cC][kK][uU][pP]*.[rR][aA][rR]
+*[bB][aA][cC][kK][uU][pP]*.[gG][zZ]
+*[bB][aA][cC][kK][uU][pP]*.[bB][zZ]2
+*[bB][aA][cC][kK][uU][pP]*.[xX][zZ]
+*[bB][aA][cC][kK][uU][pP]*.[zZ][sS][tT]
+*[bB][aA][cC][kK][uU][pP]*.[lL][zZ]4
 /backups/
 
 # --- Logs, traces e debug ---
+# *.log, *.prof, *.pprof e as cópias com sufixo, como as que um logrotate deixa
+# (service.log.1, service.log.gz, cpu.prof.1)
 *.[lL][oO][gG]
+*.[lL][oO][gG].*
 *.[pP][rR][oO][fF]
+*.[pP][rR][oO][fF].*
 *.[pP][pP][rR][oO][fF]
+*.[pP][pP][rR][oO][fF].*
 *.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT]
 
 # --- Go ---
@@ -189,12 +246,16 @@ node_modules/
 /.tools/
 
 # --- IDE, editores e sistema operacional ---
-# Cópias de editor nunca são versionadas: master.key~, .env~, .master.key.swp.
+# Cópias de editor nunca são versionadas: master.key~, .env~, .master.key.swp, #master.key#
+# (cópia automática do Emacs) e .#master.key (trava do Emacs). O \ diz ao Git que o # não
+# começa um comentário.
 .idea/
 .vscode/*
 !.vscode/extensions.json
 *~
 *.[sS][wW][oOpP]
+\#*#
+.#*
 .DS_Store
 Thumbs.db
 

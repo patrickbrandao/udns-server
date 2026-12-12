@@ -131,3 +131,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `O_NOFOLLOW` exists, instead of following links elsewhere.
 - Docker: the image builds again; the tests of the logs read `docs/logging.md`, now the only file of `docs/` let
   into the build context, and only into the build stages.
+- Docker and Git: rotated and compressed copies of logs, profiles, tokens, dumps and SQL files (`service.log.1`,
+  `service.log.gz`, `cpu.prof.1`, `x.token.old`, `x.dump.1`, `x.sql.zst`), `*backup*` archives in any format
+  (`backup.tar`, `backup.tar.xz`, `backup.7z`), `.env_*`, `env.local`, `secrets.json`, `*.pkcs8` and the Emacs copies
+  `#x#` and `.#x` stay out of Git and of the build context, in any case; the code files of a folder named like a
+  secret (`internal/dd.key/`) now stay out of the build too, as Git already ignored them; and a folder left out only
+  by the global ignore file or `.git/info/exclude` no longer comes back in `cmd/`, `internal/` and `web/src/`, except
+  inside folders named `secrets` or `logs`.

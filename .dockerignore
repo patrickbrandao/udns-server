@@ -30,6 +30,11 @@
 # repository and here only to cmd/, internal/ and web/src/: in the rest of web/, a file such
 # as web/foo.key.ts is versioned but stays out of the build.
 #
+# A folder named like a secret, a database, a log, a cache or an editor copy (internal/dd.key/,
+# cmd/dd.db/, internal/coverage.d/, internal/x/secrets/node_modules/) stays out with everything
+# in it, code files too, in both files: Git does not look into an ignored folder, and here a
+# block of its own, near the end, repeats the same names as folders.
+#
 # A test file named like a secret (a test key or certificate in testdata/) gets an exception
 # with its full path in the block at the end of this file and at the end of .gitignore
 # (there with a leading slash). At the end, so that no pattern undoes it. In .gitignore the
@@ -44,28 +49,33 @@
 **/[sS][eE][cC][rR][eE][tT][sS]
 **/[lL][oO][gG][sS]
 
-# Local configuration and credentials: .env, .env.*, .env-*, .envrc, *.env (prod.env),
-# secrets.yaml, secrets.yml, credentials.json, credentials.yaml, credentials.yml,
-# service-account.json
+# Local configuration and credentials: .env, .env.*, .env-*, .env_*, .envrc, *.env
+# (prod.env), env.local, secrets.yaml, secrets.yml, secrets.json, credentials.json,
+# credentials.yaml, credentials.yml, service-account.json
 **/.[eE][nN][vV]
 **/.[eE][nN][vV].*
 **/.[eE][nN][vV]-*
+**/.[eE][nN][vV]_*
 **/.[eE][nN][vV][rR][cC]
 **/*.[eE][nN][vV]
+**/[eE][nN][vV].[lL][oO][cC][aA][lL]
+**/[eE][nN][vV].[lL][oO][cC][aA][lL].*
 **/[sS][eE][cC][rR][eE][tT][sS].[yY][aA][mM][lL]
 **/[sS][eE][cC][rR][eE][tT][sS].[yY][mM][lL]
+**/[sS][eE][cC][rR][eE][tT][sS].[jJ][sS][oO][nN]
 **/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[jJ][sS][oO][nN]
 **/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[yY][aA][mM][lL]
 **/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[yY][mM][lL]
 **/[sS][eE][rR][vV][iI][cC][eE]-[aA][cC][cC][oO][uU][nN][tT].[jJ][sS][oO][nN]
 
-# Private keys and key stores: *.pem, *.key, *.p8, *.pk8, *.ppk, *.p12, *.pfx, *.pkcs12,
-# *.jks, *.jceks, *.keystore, *.kdbx, *.private (the DNSSEC private key of BIND,
+# Private keys and key stores: *.pem, *.key, *.p8, *.pk8, *.pkcs8, *.ppk, *.p12, *.pfx,
+# *.pkcs12, *.jks, *.jceks, *.keystore, *.kdbx, *.private (the DNSSEC private key of BIND,
 # K<zone>.+013+<id>.private, and any other)
 **/*.[pP][eE][mM]
 **/*.[kK][eE][yY]
 **/*.[pP]8
 **/*.[pP][kK]8
+**/*.[pP][kK][cC][sS]8
 **/*.[pP][pP][kK]
 **/*.[pP]12
 **/*.[pP][fF][xX]
@@ -80,6 +90,7 @@
 **/*.[kK][eE][yY].*
 **/*.[pP]8.*
 **/*.[pP][kK]8.*
+**/*.[pP][kK][cC][sS]8.*
 **/*.[pP][pP][kK].*
 **/*.[pP]12.*
 **/*.[pP][fF][xX].*
@@ -118,9 +129,10 @@
 **/*.[cC][eE][rR].*
 **/*.[dD][eE][rR].*
 
-# Tokens and access files: *.token, .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd,
+# Tokens and access files: *.token and its copies (x.token.old), .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd,
 # .dockercfg, kubeconfig, *.ovpn, .npmrc
 **/*.[tT][oO][kK][eE][nN]
+**/*.[tT][oO][kK][eE][nN].*
 **/.[nN][eE][tT][rR][cC]
 **/.[pP][gG][pP][aA][sS][sS]
 **/.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]
@@ -149,19 +161,46 @@
 **/*.[mM][mM][dD][bB]
 **/*.[mM][mM][dD][bB].*
 
-# Dumps and backups: *.dump, *.sql.gz, *.bak, *backup*.tar.gz, *backup*.tgz, *backup*.zip.
+# Dumps and backups: *.dump, compressed *.sql (gz, bz2, xz, zst), *.bak and the copies with
+# a suffix (x.dump.1, x.sql.gz.1, x.bak.old); *backup* archived or compressed (backup.tar,
+# backup.tar.xz, backup.tgz, backup.zip, backup.7z, backup.gz, backup.zst and the like).
 # The *.sql migrations get in.
 **/*.[dD][uU][mM][pP]
+**/*.[dD][uU][mM][pP].*
 **/*.[sS][qQ][lL].[gG][zZ]
+**/*.[sS][qQ][lL].[gG][zZ].*
+**/*.[sS][qQ][lL].[bB][zZ]2
+**/*.[sS][qQ][lL].[bB][zZ]2.*
+**/*.[sS][qQ][lL].[xX][zZ]
+**/*.[sS][qQ][lL].[xX][zZ].*
+**/*.[sS][qQ][lL].[zZ][sS][tT]
+**/*.[sS][qQ][lL].[zZ][sS][tT].*
 **/*.[bB][aA][kK]
-**/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].[gG][zZ]
+**/*.[bB][aA][kK].*
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR]
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].*
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][gG][zZ]
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][bB][zZ]
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][bB][zZ]2
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][xX][zZ]
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][zZ][sS][tT]
 **/*[bB][aA][cC][kK][uU][pP]*.[zZ][iI][pP]
+**/*[bB][aA][cC][kK][uU][pP]*.7[zZ]
+**/*[bB][aA][cC][kK][uU][pP]*.[rR][aA][rR]
+**/*[bB][aA][cC][kK][uU][pP]*.[gG][zZ]
+**/*[bB][aA][cC][kK][uU][pP]*.[bB][zZ]2
+**/*[bB][aA][cC][kK][uU][pP]*.[xX][zZ]
+**/*[bB][aA][cC][kK][uU][pP]*.[zZ][sS][tT]
+**/*[bB][aA][cC][kK][uU][pP]*.[lL][zZ]4
 
-# Logs, traces and debug
+# Logs, traces and debug: *.log, *.prof, *.pprof and the copies with a suffix, such as the
+# ones a logrotate leaves (service.log.1, service.log.gz, cpu.prof.1)
 **/*.[lL][oO][gG]
+**/*.[lL][oO][gG].*
 **/*.[pP][rR][oO][fF]
+**/*.[pP][rR][oO][fF].*
 **/*.[pP][pP][rR][oO][fF]
+**/*.[pP][pP][rR][oO][fF].*
 **/*.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT]
 
 # Go output
@@ -204,18 +243,168 @@ web/coverage
 **/*.tsbuildinfo
 
 # Caches, tools, editors, operating system, agents and local material. Editor copies
-# (master.key~, .env~, .master.key.swp) never get in.
+# (master.key~, .env~, .master.key.swp, #master.key#, the automatic copy of Emacs, and
+# .#master.key, the lock of Emacs) never get in.
 **/.cache
 **/.idea
 **/.vscode
 **/*~
 **/*.[sS][wW][oOpP]
+**/#*#
+**/.#*
 **/.DS_Store
 **/Thumbs.db
 **/.claude
 **/CLAUDE.local.md
 **/.git
 **/.grill
+
+# Folders named like a secret, a cache or an editor copy: every name of the blocks above,
+# from "Local configuration" on, in the same order, as a folder. Git does not look into an
+# ignored folder, so a code file in internal/dd.key/, cmd/dd.db/, internal/coverage.d/ or
+# internal/x/secrets/node_modules/ is ignored with the rest of it. Docker does look, and the
+# exceptions for code files would let that file back in: a name that matches only the folder
+# does not keep its files out once an earlier pattern (secrets, logs) has matched a folder
+# above it. These lines match the files themselves and come after every exception but the
+# test files, so everything in such a folder stays out, as in .gitignore. The folders secrets
+# and logs are not here: in the source folders, their code files get in.
+**/.[eE][nN][vV]/**
+**/.[eE][nN][vV].*/**
+**/.[eE][nN][vV]-*/**
+**/.[eE][nN][vV]_*/**
+**/.[eE][nN][vV][rR][cC]/**
+**/*.[eE][nN][vV]/**
+**/[eE][nN][vV].[lL][oO][cC][aA][lL]/**
+**/[eE][nN][vV].[lL][oO][cC][aA][lL].*/**
+**/[sS][eE][cC][rR][eE][tT][sS].[yY][aA][mM][lL]/**
+**/[sS][eE][cC][rR][eE][tT][sS].[yY][mM][lL]/**
+**/[sS][eE][cC][rR][eE][tT][sS].[jJ][sS][oO][nN]/**
+**/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[jJ][sS][oO][nN]/**
+**/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[yY][aA][mM][lL]/**
+**/[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS].[yY][mM][lL]/**
+**/[sS][eE][rR][vV][iI][cC][eE]-[aA][cC][cC][oO][uU][nN][tT].[jJ][sS][oO][nN]/**
+**/*.[pP][eE][mM]/**
+**/*.[kK][eE][yY]/**
+**/*.[pP]8/**
+**/*.[pP][kK]8/**
+**/*.[pP][kK][cC][sS]8/**
+**/*.[pP][pP][kK]/**
+**/*.[pP]12/**
+**/*.[pP][fF][xX]/**
+**/*.[pP][kK][cC][sS]12/**
+**/*.[jJ][kK][sS]/**
+**/*.[jJ][cC][eE][kK][sS]/**
+**/*.[kK][eE][yY][sS][tT][oO][rR][eE]/**
+**/*.[kK][dD][bB][xX]/**
+**/*.[pP][rR][iI][vV][aA][tT][eE]/**
+**/*.[pP][eE][mM].*/**
+**/*.[kK][eE][yY].*/**
+**/*.[pP]8.*/**
+**/*.[pP][kK]8.*/**
+**/*.[pP][kK][cC][sS]8.*/**
+**/*.[pP][pP][kK].*/**
+**/*.[pP]12.*/**
+**/*.[pP][fF][xX].*/**
+**/*.[pP][kK][cC][sS]12.*/**
+**/*.[jJ][kK][sS].*/**
+**/*.[jJ][cC][eE][kK][sS].*/**
+**/*.[kK][eE][yY][sS][tT][oO][rR][eE].*/**
+**/*.[kK][dD][bB][xX].*/**
+**/*.[pP][rR][iI][vV][aA][tT][eE].*/**
+**/[iI][dD]_[rR][sS][aA]/**
+**/[iI][dD]_[rR][sS][aA].*/**
+**/[iI][dD]_[dD][sS][aA]/**
+**/[iI][dD]_[dD][sS][aA].*/**
+**/[iI][dD]_[eE][cC][dD][sS][aA]/**
+**/[iI][dD]_[eE][cC][dD][sS][aA].*/**
+**/[iI][dD]_[eE][cC][dD][sS][aA]_[sS][kK]/**
+**/[iI][dD]_[eE][cC][dD][sS][aA]_[sS][kK].*/**
+**/[iI][dD]_[eE][dD]25519/**
+**/[iI][dD]_[eE][dD]25519.*/**
+**/[iI][dD]_[eE][dD]25519_[sS][kK]/**
+**/[iI][dD]_[eE][dD]25519_[sS][kK].*/**
+**/*.[cC][rR][tT]/**
+**/*.[cC][eE][rR]/**
+**/*.[dD][eE][rR]/**
+**/*.[cC][rR][tT].*/**
+**/*.[cC][eE][rR].*/**
+**/*.[dD][eE][rR].*/**
+**/*.[tT][oO][kK][eE][nN]/**
+**/*.[tT][oO][kK][eE][nN].*/**
+**/.[nN][eE][tT][rR][cC]/**
+**/.[pP][gG][pP][aA][sS][sS]/**
+**/.[gG][iI][tT]-[cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]/**
+**/[hH][tT][pP][aA][sS][sS][wW][dD]/**
+**/.[hH][tT][pP][aA][sS][sS][wW][dD]/**
+**/.[dD][oO][cC][kK][eE][rR][cC][fF][gG]/**
+**/[kK][uU][bB][eE][cC][oO][nN][fF][iI][gG]/**
+**/*.[oO][vV][pP][nN]/**
+**/.[nN][pP][mM][rR][cC]/**
+**/*.[dD][bB]/**
+**/*.[dD][bB].*/**
+**/*.[dD][bB]-*/**
+**/*.[sS][qQ][lL][iI][tT][eE]/**
+**/*.[sS][qQ][lL][iI][tT][eE].*/**
+**/*.[sS][qQ][lL][iI][tT][eE]-*/**
+**/*.[sS][qQ][lL][iI][tT][eE]3/**
+**/*.[sS][qQ][lL][iI][tT][eE]3.*/**
+**/*.[sS][qQ][lL][iI][tT][eE]3-*/**
+**/*.[mM][mM][dD][bB]/**
+**/*.[mM][mM][dD][bB].*/**
+**/*.[dD][uU][mM][pP]/**
+**/*.[dD][uU][mM][pP].*/**
+**/*.[sS][qQ][lL].[gG][zZ]/**
+**/*.[sS][qQ][lL].[gG][zZ].*/**
+**/*.[sS][qQ][lL].[bB][zZ]2/**
+**/*.[sS][qQ][lL].[bB][zZ]2.*/**
+**/*.[sS][qQ][lL].[xX][zZ]/**
+**/*.[sS][qQ][lL].[xX][zZ].*/**
+**/*.[sS][qQ][lL].[zZ][sS][tT]/**
+**/*.[sS][qQ][lL].[zZ][sS][tT].*/**
+**/*.[bB][aA][kK]/**
+**/*.[bB][aA][kK].*/**
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR].*/**
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][gG][zZ]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][bB][zZ]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][bB][zZ]2/**
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][xX][zZ]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[tT][zZ][sS][tT]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[zZ][iI][pP]/**
+**/*[bB][aA][cC][kK][uU][pP]*.7[zZ]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[rR][aA][rR]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[gG][zZ]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[bB][zZ]2/**
+**/*[bB][aA][cC][kK][uU][pP]*.[xX][zZ]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[zZ][sS][tT]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[lL][zZ]4/**
+**/*.[lL][oO][gG]/**
+**/*.[lL][oO][gG].*/**
+**/*.[pP][rR][oO][fF]/**
+**/*.[pP][rR][oO][fF].*/**
+**/*.[pP][pP][rR][oO][fF]/**
+**/*.[pP][pP][rR][oO][fF].*/**
+**/*.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT]/**
+**/*.[tT][eE][sS][tT]/**
+**/*.[oO][uU][tT]/**
+**/[cC][oO][vV][eE][rR][aA][gG][eE].*/**
+**/go.work/**
+**/go.work.sum/**
+**/node_modules/**
+**/*.tsbuildinfo/**
+**/.cache/**
+**/.idea/**
+**/.vscode/**
+**/*~/**
+**/*.[sS][wW][oOpP]/**
+**/#*#/**
+**/.#*/**
+**/.DS_Store/**
+**/Thumbs.db/**
+**/.claude/**
+**/CLAUDE.local.md/**
+**/.git/**
+**/.grill/**
 
 # Test files named like a secret: one line per file, with its full path, and the same line,
 # with a leading slash, at the end of .gitignore.
