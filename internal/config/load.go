@@ -371,6 +371,11 @@ func (l *loader) walk(path string, n *yaml.Node, prefix string) {
 // starts.
 func (l *loader) oneLine(path, key string, parent, n *yaml.Node) bool {
 	switch {
+	case n.Tag == "!":
+		// The non-specific tag "!", as in "data_dir: ! /srv/a", which the YAML reader
+		// does not mark as a tag: the node starts at the tag, and the rule of one line
+		// cannot tell where the value starts. No key needs it (task 035).
+		l.problem(position(path, n), key, "%s", errTagMismatch)
 	case l.src.spans(n):
 		l.problem(position(path, n), key, "%s", errSpansLines)
 	case !l.src.startsBeside(parent, n):
@@ -398,9 +403,9 @@ const errBelowDash = "the list item starts on a line below its \"-\", which no k
 	"the same line as its \"-\""
 
 // errUnsafeText refuses a value of a key that is not secret with a character that
-// could forge a line of the output or drive the terminal.
-const errUnsafeText = "the value holds a control character, a line break or a mark that changes the direction " +
-	"of the text, or is not UTF-8 text; remove it"
+// could forge a line of the output, drive the terminal or hide in the value.
+const errUnsafeText = "the value holds a control character, a line break, an invisible character or a mark that " +
+	"changes the direction of the text, or is not UTF-8 text; remove it"
 
 // unknownKey refuses a key of the file that is neither a key nor a section, without
 // repeating its name.
@@ -737,10 +742,13 @@ func (l *loader) checkTag(path, key string, n *yaml.Node, allowed ...string) boo
 	if n.Style&yaml.TaggedStyle == 0 || slices.Contains(allowed, n.Tag) {
 		return true
 	}
-	l.problem(position(path, n), key, "the value has a YAML tag that does not match the type of the key; "+
-		"remove the tag, or quote the value if it starts with \"!\"")
+	l.problem(position(path, n), key, "%s", errTagMismatch)
 	return false
 }
+
+// errTagMismatch refuses a value with an explicit YAML tag that no key accepts.
+const errTagMismatch = "the value has a YAML tag that does not match the type of the key; " +
+	"remove the tag, or quote the value if it starts with \"!\""
 
 // errNullWithValue refuses a value marked with an explicit !!null tag, which YAML
 // would otherwise discard.
@@ -769,7 +777,7 @@ func syntaxProblem(path string, src *fileText, err error) (where, msg string) {
 		msg = "invalid YAML: the file is not UTF-8 text, or holds a character that YAML does not allow, " +
 			"such as a control character"
 		if line <= 0 {
-			line, col = badCharacter(src.data)
+			line, col = badCharacter(src)
 		}
 	case yaml.ScannerStage:
 		msg = "invalid YAML syntax; check quotes and indentation, and quote a value that starts with " +
@@ -788,6 +796,13 @@ func syntaxProblem(path string, src *fileText, err error) (where, msg string) {
 	case yaml.ParserStage:
 		msg = "invalid YAML structure; check indentation, brackets and braces, and quote a value that " +
 			"starts with a special character, such as *, &, !, [ or {"
+		// The reader accepts only "%YAML 1.1", once (task 035).
+		if version, ok := src.yamlDirective(line); ok {
+			msg = errYAMLVersion
+			if version == "1.1" {
+				msg = errYAMLDirectiveRepeated
+			}
+		}
 	case yaml.ComposerStage:
 		msg = "invalid YAML: anchors and aliases are not supported; quote a value that starts with * or &"
 	default:
@@ -802,21 +817,26 @@ func syntaxProblem(path string, src *fileText, err error) (where, msg string) {
 	return where, msg
 }
 
-// badCharacter returns the line and column of the first character that YAML does not
-// allow, or 0, 0 when there is none.
-func badCharacter(data []byte) (line, col int) {
-	line, col = 1, 1
-	for len(data) > 0 {
-		r, size := utf8.DecodeRune(data)
+// errYAMLVersion and errYAMLDirectiveRepeated refuse a %YAML directive that the YAML
+// reader does not accept. They never repeat the text of the directive.
+const (
+	errYAMLVersion = "invalid YAML: the %YAML directive names a version that is not accepted; remove the " +
+		"directive, or write %YAML 1.1"
+	errYAMLDirectiveRepeated = "invalid YAML: the %YAML directive is repeated; keep a single one"
+)
+
+// badCharacter returns the line and column of the first character of src that YAML
+// does not allow, or 0, 0 when there is none. Lines are counted as YAML and fileText
+// count them: CR LF, CR, LF, NEL, LS and PS all end a line (task 035).
+func badCharacter(src *fileText) (line, col int) {
+	data := src.data
+	for i := 0; i < len(data); {
+		r, size := utf8.DecodeRune(data[i:])
 		if (r == utf8.RuneError && size == 1) || !yamlPrintable(r) {
-			return line, col
+			// Every line break is allowed, so i is inside the text of a line.
+			return src.place(i)
 		}
-		data = data[size:]
-		if r == '\n' {
-			line, col = line+1, 1
-		} else {
-			col++
-		}
+		i += size
 	}
 	return 0, 0
 }

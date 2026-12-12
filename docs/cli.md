@@ -29,14 +29,15 @@ Options accept one or two dashes: `--json` and `-json` are the same. Commands th
 the Docker image). See [Configuration](configuration.md).
 
 The path of the configuration file must not hold a control character (tab and line breaks included), a line or
-paragraph separator, a mark that changes the direction of the text, or bytes that are not UTF-8 text: shown in a
-message or in the source of a key, it could forge a line of the output. Such a path is refused without being shown.
+paragraph separator, a mark that changes the direction of the text, an invisible character (the ones listed in
+[Configuration](configuration.md)), or bytes that are not UTF-8 text: shown in a message or in the source of a key, it
+could forge a line of the output or look like another path. Such a path is refused without being shown.
 In `--config` it is incorrect usage, with exit code 2; in `UDNS_CONFIG` it makes the configuration invalid, with exit
 code 1:
 
 ```console
 $ udns-server config check
-invalid configuration: UDNS_CONFIG: the path of the configuration file holds a control character, a line break or a mark that changes the direction of the text, or is not UTF-8 text; it is not shown
+invalid configuration: UDNS_CONFIG: the path of the configuration file holds a control character, a line break, an invisible character or a mark that changes the direction of the text, or is not UTF-8 text; it is not shown
 ```
 
 `UDNS_CONFIG` is not read, nor checked, when `--config` is given.
@@ -53,7 +54,8 @@ metrics address. An invalid configuration, a log destination that cannot be open
 use stops it at once with exit code 1 and a message on the standard error; an unknown option or an extra argument
 stops it with exit code 2 and the usage. That message is the only report of a failed start, so the server waits up
 to 5 seconds for a slow standard error to take it, such as a journal that catches up or a pipe reader that comes back
-late. `SIGTERM` or `SIGINT` ends that wait at once; `SIGHUP` changes nothing, and never ends the process. When the
+late. `SIGTERM` or `SIGINT` ends that wait at once, even when it arrived earlier in the start; `SIGHUP` changes
+nothing, and does not end the process. When the
 logs had already started, as with a metrics address in use, the records still queued are written during that same
 wait, for up to 5 seconds, and the records lost are then reported as on shutdown, waiting at most 0.5 seconds more.
 With the standard output and the standard error both stuck, a failed start ends in about 5 seconds, or about
@@ -66,8 +68,18 @@ Configuration warnings, such as a missing `backup.key`, are logged as `warn` rec
 | `SIGTERM`, `SIGINT` | stops the server, within 10 seconds |
 | `SIGHUP` | reads the configuration again and applies the new log level |
 
-`serve` handles these signals from its first step: a signal that arrives while the server is still starting is
-handled once it is up, and `SIGHUP` never ends the process.
+Subscribing to these signals is the first step of `serve`. Before it, in the first few milliseconds after the
+process starts (up to 20 ms measured on macOS and 12 ms on Linux), a signal still has its default effect: `SIGHUP`,
+like `SIGTERM` and `SIGINT`, ends the process at once, killed by the signal. A service manager that sends `SIGHUP`
+right after starting the process can lose it that way; wait until the `started` record, or until `healthcheck`
+passes, before reloading. From the subscription on, `SIGHUP` never ends the process.
+
+`SIGTERM` or `SIGINT` that arrives while the server is still starting ends every wait of the start, such as the
+lookup of a host name in `metrics.listen` on a DNS server that does not answer: the server does not log `started`,
+logs `stopping` and `stopped` once its logs are up, and ends with exit code 0, as a shutdown requested while running,
+within the same limits. `SIGHUP` that arrives during the start is applied once the server is up. Several `SIGHUP`
+received while a reload is still running make a single new reload after it, and never delay a `SIGTERM` or
+`SIGINT`: a shutdown request is handled as soon as the reload under way ends.
 
 On `SIGTERM` or `SIGINT`, the server reports itself not ready, stops the metrics endpoint, logs `stopping` and
 `stopped`, and writes the log records still queued for up to 5 seconds. A log destination that is stuck, such as a

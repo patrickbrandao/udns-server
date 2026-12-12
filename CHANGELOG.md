@@ -117,3 +117,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   a key (`id_rsa.go`, `x.pem.ts`) and the code files of folders named `secrets` or `logs` (`web/src/pages/logs/`) are
   no longer ignored and reach the build. `make dev-up` and `make dev-down` are the documented way to run the
   development group.
+- Signals and configuration: `SIGTERM` or `SIGINT` during the start of `serve` now ends every wait of the start, such
+  as the lookup of a host name in `metrics.listen` on a DNS server that does not answer (19 s after the signal
+  before, now at once), and the server ends with exit code 0; a shutdown request has a channel of its own and is no
+  longer lost behind a burst of `SIGHUP`, which now merge into one reload; the text on `SIGHUP` now says that it ends
+  the process in the first milliseconds, before `serve` subscribes to it. A value of a key that is not secret, and
+  the path of the configuration file, no longer accept invisible characters (U+FEFF, U+200B to U+200D, U+2060,
+  U+00AD, U+180E), also from a variable or an escape; a character that YAML does not allow is placed on the right
+  line with any line break; the tag `!` and a `%YAML` directive other than `1.1` get messages of their own.

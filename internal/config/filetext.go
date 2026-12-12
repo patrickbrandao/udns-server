@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"sort"
+	"strings"
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v4"
@@ -313,6 +314,21 @@ func (s *fileText) leadingTab(line int) int {
 	return 0
 }
 
+// yamlDirective returns the version that a %YAML directive on line names, and false
+// when the line holds no such directive.
+func (s *fileText) yamlDirective(line int) (version string, ok bool) {
+	text, found := s.rest(line, 1)
+	if !found {
+		return "", false
+	}
+	s.steps += len(text)
+	fields := strings.Fields(string(text))
+	if len(fields) < 2 || fields[0] != "%YAML" {
+		return "", false
+	}
+	return fields[1], true
+}
+
 // unclosedQuote reports whether a quote opens at line and column and is never closed
 // in the rest of the file.
 func (s *fileText) unclosedQuote(line, col int) bool {
@@ -324,9 +340,10 @@ func (s *fileText) unclosedQuote(line, col int) bool {
 }
 
 // unsafeText reports whether s is not UTF-8 text, or holds a control character (C0,
-// DEL or C1), a line or paragraph separator, or a mark that changes the direction of
-// the text. No key that is not secret accepts them: shown by "config check" or written
-// to a log, they could forge a line or drive the terminal.
+// DEL or C1), a line or paragraph separator, a mark that changes the direction of the
+// text, or an invisible format character (invisibleRune). No key that is not secret
+// accepts them: shown by "config check" or written to a log, they could forge a line,
+// drive the terminal, or show a value other than the one the operator reads (D-0053).
 func unsafeText(s string) bool {
 	if !utf8.ValidString(s) {
 		return true
@@ -339,7 +356,22 @@ func unsafeText(s string) bool {
 			return true
 		case r == 0x061c, r == 0x200e, r == 0x200f, r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
 			return true
+		case invisibleRune(r):
+			return true
 		}
+	}
+	return false
+}
+
+// invisibleRune reports whether r is one of the invisible format characters that
+// D-0053 refuses in values that are not secret: the byte order mark or zero width
+// no-break space (U+FEFF), the zero width space, non-joiner and joiner (U+200B to
+// U+200D), the word joiner (U+2060), the soft hyphen (U+00AD) and the Mongolian vowel
+// separator (U+180E).
+func invisibleRune(r rune) bool {
+	switch r {
+	case 0xfeff, 0x200b, 0x200c, 0x200d, 0x2060, 0x00ad, 0x180e:
+		return true
 	}
 	return false
 }

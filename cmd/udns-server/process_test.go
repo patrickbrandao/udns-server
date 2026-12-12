@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,9 +31,16 @@ const childEnv = "GO_TEST_UDNS_SERVER_MAIN"
 // does: the variable is set before main runs, and the environment is not read again.
 const childProfileEnv = "GO_TEST_UDNS_SERVER_PROFILE"
 
-// childMarkerEnv names a file that a child creates just before it calls main, so that
-// a test knows that the process is about to run serve.
-const childMarkerEnv = "GO_TEST_UDNS_SERVER_MARKER"
+// childSubscribedEnv names a file that a child creates once it has subscribed to
+// SIGHUP, so that a test sends SIGHUP only then: before it, SIGHUP ends any process
+// (docs/cli.md).
+const childSubscribedEnv = "GO_TEST_UDNS_SERVER_SUBSCRIBED"
+
+// childStderrWaitEnv sets, in a child, how long serve waits for its messages on the
+// standard error after a start, such as the report of the records lost, instead of
+// stderrWait: a test whose standard error never blocks then waits for the message, not
+// for a time that a loaded machine may exceed.
+const childStderrWaitEnv = "GO_TEST_UDNS_SERVER_STDERR_WAIT"
 
 // shutdownDeadline is the limit of specs/016 for the shutdown.
 const shutdownDeadline = 10 * time.Second
@@ -42,16 +50,40 @@ func TestMain(m *testing.M) {
 		if p, ok := os.LookupEnv(childProfileEnv); ok {
 			profile = p
 		}
-		if marker := os.Getenv(childMarkerEnv); marker != "" {
-			//nolint:gosec // G703: a file in a temporary folder, named by the test that started this child
-			if err := os.WriteFile(marker, nil, 0o600); err != nil {
-				os.Exit(99)
-			}
+		marker, wait := os.Getenv(childSubscribedEnv), os.Getenv(childStderrWaitEnv)
+		if marker == "" && wait == "" {
+			main()
+			return
 		}
-		main()
-		return
+		os.Exit(runSystem(childSystem(marker, wait), os.Args[1:]))
 	}
 	os.Exit(m.Run())
+}
+
+// childSystem returns the system of a child with the changes that its environment
+// asks for: see childSubscribedEnv and childStderrWaitEnv.
+func childSystem(marker, wait string) *system {
+	sys := newSystem(os.Stdout, os.Stderr)
+	if wait != "" {
+		d, err := time.ParseDuration(wait)
+		if err != nil {
+			os.Exit(99)
+		}
+		sys.stderrWait = d
+	}
+	if marker != "" {
+		notify := sys.notify
+		sys.notify = func(c chan<- os.Signal, sig ...os.Signal) {
+			notify(c, sig...)
+			if slices.Contains(sig, os.Signal(syscall.SIGHUP)) {
+				//nolint:gosec // G703: a file in a temporary folder, named by the test that started this child
+				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+					os.Exit(99)
+				}
+			}
+		}
+	}
+	return sys
 }
 
 // stopTimeout bounds the wait for a child that does not end after a signal; the test
@@ -451,7 +483,9 @@ func TestProcessBrokenPipe(t *testing.T) {
 			if tt.sharedStderr {
 				stderr = w
 			}
-			c := startChild(t, map[string]string{"UDNS_LOG_SERVICE": "stdout,file"}, w, stderr)
+			// The report of the records lost waits for the standard error, which never
+			// blocks here, instead of stderrWait (task 035).
+			c := startChild(t, map[string]string{"UDNS_LOG_SERVICE": "stdout,file", childStderrWaitEnv: "8s"}, w, stderr)
 			_ = w.Close() // the child has its own copy
 
 			if _, err := bufio.NewReader(r).ReadString('\n'); err != nil {
@@ -614,32 +648,27 @@ func exitCodeOf(t *testing.T, waitErr error) int {
 	return exitErr.ExitCode()
 }
 
-// sighupDelay is how long a test waits, after a child says that it is about to run
-// main, before sending SIGHUP. From there to the subscription to signals, serve only
-// makes a few calls, without I/O; the pause leaves them time on a loaded machine.
-const sighupDelay = time.Second
-
 // TestProcessStartErrorSIGHUP reproduces the review of task 025 with the real process:
 // a SIGHUP while serve waited for the message of a failed start ended the process by the
-// signal, without the message. serve handles SIGHUP from its first step (specs/016), and
-// there it changes nothing: the wait goes on, the message gets to a reader that comes
-// back, and the exit code is the one of the failure.
+// signal, without the message. serve handles SIGHUP once it has subscribed, its first
+// step (specs/016), and there it changes nothing: the wait goes on, the message gets to
+// a reader that comes back, and the exit code is the one of the failure. The child says
+// when it has subscribed, and only then gets SIGHUP (task 035).
 func TestProcessStartErrorSIGHUP(t *testing.T) {
 	for _, tt := range startFailures {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			r, w := fullPipe(t)
 			marker := filepath.Join(t.TempDir(), "marker")
-			vars := map[string]string{childMarkerEnv: marker}
+			vars := map[string]string{childSubscribedEnv: marker}
 			for k, v := range tt.vars {
 				vars[k] = v
 			}
 			cmd, spawned := startFailingChild(t, tt.args, vars, w, nil)
-			waitFor(t, startTimeout, "the child to run main", func() bool {
+			waitFor(t, startTimeout, "the child to subscribe to SIGHUP", func() bool {
 				_, err := os.Stat(marker)
 				return err == nil
 			})
-			time.Sleep(sighupDelay)
 			for range 3 {
 				if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
 					break // the child has ended, which the wait below checks

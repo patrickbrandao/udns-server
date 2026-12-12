@@ -24,8 +24,8 @@ The file is the first one found among:
 3. `/etc/udns/server/config.yaml`, or `/data/config.yaml` in the Docker image.
 
 The default file is optional: a server can be configured only with variables. A file named by `--config` or
-`UDNS_CONFIG` must exist, and its path must not hold a control character, a line break or a mark that changes the
-direction of the text: such a path is refused without being shown (see [Command line](cli.md)).
+`UDNS_CONFIG` must exist, and its path must not hold a control character, a line break, an invisible character or a
+mark that changes the direction of the text: such a path is refused without being shown (see [Command line](cli.md)).
 
 Sections are nested mappings: write `dns:` and, below it, `listen: ":53"`. A dotted name such as `dns.listen` is an
 unknown key.
@@ -93,13 +93,20 @@ Refused:
   comment, and an item of a YAML sequence that starts on a line below its `-`: write the value on the same line as
   its key, and the item on the same line as its `-`. Sections, YAML sequences and flow sequences (`[a, b]`) still
   start on the line below their key, and the items of a flow sequence may take a line each;
-- in the value of a key that is not secret, from the file or from a variable: a control character (tab included),
-  a line break, a line or paragraph separator (U+2028, U+2029), a mark that changes the direction of the text, or
-  bytes that are not UTF-8 text; secrets are not checked for those, and are never shown;
+- in the value of a key that is not secret, from the file, written as it is or as an escape such as `"\u200B"`, or
+  from a variable: a control character (tab included), a line break, a line or paragraph separator (U+2028,
+  U+2029), a mark that changes the direction of the text, an invisible format character, or bytes that are not
+  UTF-8 text. The invisible characters are U+FEFF (byte order mark, or zero width no-break space), U+200B (zero
+  width space), U+200C (zero width non-joiner), U+200D (zero width joiner), U+2060 (word joiner), U+00AD (soft
+  hyphen) and U+180E (Mongolian vowel separator): `config check` would show a value, such as a user name `root`
+  with a hidden character, that looks like another one. Secrets are not checked for those, and are never shown;
 - a key defined twice, YAML anchors and aliases, and more than one YAML document;
-- an explicit YAML tag that does not match the key, such as `!!binary`, or `!!int` on a name; `!!str` and `!!null`
-  are accepted everywhere, `!!int` on numbers and `!!bool` on booleans; `!!null` with a value, as in `!!null text`,
-  is refused, because YAML would discard the value;
+- an explicit YAML tag that does not match the key, such as `!!binary`, or `!!int` on a name, and the
+  non-specific tag `!`, as in `data_dir: ! /srv/udns`; `!!str` and `!!null` are accepted everywhere, `!!int` on
+  numbers and `!!bool` on booleans; `!!null` with a value, as in `!!null text`, is refused, because YAML would
+  discard the value;
+- a `%YAML` directive other than a single `%YAML 1.1`, the only version that the YAML reader accepts; `%TAG`
+  directives are accepted. The message says so, and gives the line of the directive;
 - a configuration file that is not a regular file, or that is UTF-16 or UTF-32 text instead of UTF-8;
 - a byte order mark (U+FEFF, an invisible character) anywhere but at the very start of the file: a file saved as
   UTF-8 may start with one mark, which is ignored, but a second one, or one in the middle of a line, in a comment or
@@ -131,7 +138,8 @@ its own reads as a key. A message gives instead:
   level), as in `dns: unknown key in this section`;
 - where it was found: the configuration file with line and column, or the name of the variable; for an item of a
   list, its number, counted from 1 without the empty items, and its line and column when the list is a YAML
-  sequence;
+  sequence. Lines are counted as YAML counts them: CR LF, LF, a CR alone, NEL (U+0085), LS (U+2028) and PS (U+2029)
+  each end a line;
 - why the value was refused and, when it helps, the values accepted, as in
   `unknown log level; use debug, info, warn or error`; for a value of more than one line, the position where it
   starts and `the value spans more than one line of the file`, with a note to check for a quote left open or a

@@ -53,6 +53,9 @@ func destStats(t *testing.T, st ulog.Stats, d ulog.Destination) ulog.Destination
 func flushTest(t *testing.T, opts ulog.Options, n int, giveUp bool) (string, ulog.Stats) {
 	t.Helper()
 	e := newTestEnv(t, nil)
+	// The report waits for its write, which never blocks here, instead of stderrWait:
+	// the test reads the standard error once the report is there (task 035).
+	e.sys.stderrWait = startTimeout
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	if giveUp {
@@ -69,8 +72,6 @@ func flushTest(t *testing.T, opts ulog.Options, n int, giveUp bool) (string, ulo
 	}
 	s := &server{sys: e.sys, logger: logger}
 	s.flushLogs(ctx)
-	// flushLogs writes its report within stderrWait, or later from its goroutine; the
-	// standard error here never blocks.
 	return e.stderr.String(), logger.Stats()
 }
 

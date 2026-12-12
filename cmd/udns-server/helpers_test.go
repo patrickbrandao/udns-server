@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -38,10 +40,11 @@ type testEnv struct {
 	stderr *syncBuffer
 	vars   map[string]string
 
-	mu       sync.Mutex
-	sigs     chan<- os.Signal
-	notified []os.Signal // signals of the last subscription
-	stopped  bool
+	mu sync.Mutex
+	// subs maps each channel subscribed to signals, and not released yet, to its
+	// signals; notified lists every signal ever subscribed.
+	subs     map[chan<- os.Signal][]os.Signal
+	notified []os.Signal
 	ignored  []os.Signal
 	exits    []int
 	// freeListen is set when UDNS_METRICS_LISTEN comes from freePort.
@@ -52,7 +55,7 @@ type testEnv struct {
 // temporary directory and the metrics endpoint on a free loopback port.
 func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 	t.Helper()
-	e := &testEnv{t: t, stdout: &syncBuffer{}, stderr: &syncBuffer{}, vars: map[string]string{
+	e := &testEnv{t: t, stdout: &syncBuffer{}, stderr: &syncBuffer{}, subs: map[chan<- os.Signal][]os.Signal{}, vars: map[string]string{
 		"UDNS_DATA_DIR":       t.TempDir(),
 		"UDNS_METRICS_LISTEN": "127.0.0.1:" + strconv.Itoa(freePort(t)),
 	}}
@@ -77,13 +80,13 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 	sys.notify = func(c chan<- os.Signal, sig ...os.Signal) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		e.sigs = c
-		e.notified = sig
+		e.subs[c] = append(e.subs[c], sig...)
+		e.notified = append(e.notified, sig...)
 	}
-	sys.stopNotify = func(chan<- os.Signal) {
+	sys.stopNotify = func(c chan<- os.Signal) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		e.stopped = true
+		delete(e.subs, c)
 	}
 	sys.ignore = func(sig ...os.Signal) {
 		e.mu.Lock()
@@ -99,16 +102,60 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 	return e
 }
 
-// signal delivers sig to the running serve command.
+// signal delivers sig to the running serve command, as the system does: see
+// trySignal.
 func (e *testEnv) signal(sig os.Signal) {
 	e.t.Helper()
+	e.trySignal(sig)
+}
+
+// trySignal delivers sig to every channel subscribed to it, as signal.Notify does: a
+// channel that is full does not get it. It reports whether some channel got it, and
+// fails the test when no channel is subscribed to sig.
+func (e *testEnv) trySignal(sig os.Signal) bool {
+	e.t.Helper()
 	e.mu.Lock()
-	c := e.sigs
-	e.mu.Unlock()
-	if c == nil {
-		e.t.Fatal("serve did not subscribe to signals")
+	defer e.mu.Unlock()
+	subscribed, delivered := false, false
+	for c, list := range e.subs {
+		if !slices.Contains(list, sig) {
+			continue
+		}
+		subscribed = true
+		select {
+		case c <- sig:
+			delivered = true
+		default:
+		}
 	}
-	c <- sig
+	if !subscribed {
+		e.t.Fatalf("serve did not subscribe to %v", sig)
+	}
+	return delivered
+}
+
+// subscribed reports whether SIGTERM, SIGINT and SIGHUP all have a subscription.
+func (e *testEnv) subscribed() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, want := range []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
+		found := false
+		for _, list := range e.subs {
+			found = found || slices.Contains(list, want)
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// released reports whether every subscription to signals has ended, after at least
+// one.
+func (e *testEnv) released() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.notified) > 0 && len(e.subs) == 0
 }
 
 func (e *testEnv) run(args ...string) int {

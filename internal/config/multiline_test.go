@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -34,14 +35,15 @@ func problemAt(t *testing.T, err error, where, key, msg string) {
 }
 
 // unsafeLeaks returns the texts of a Load result that hold a control character, a line
-// break or invalid UTF-8: the fields of every problem, the warnings, and the value and
-// the source of every entry. Error() joins the problems with line breaks on purpose,
+// break, an invisible character or invalid UTF-8: the fields of every problem, the
+// warnings, and the value and the source of every entry. Error() joins the problems with line breaks on purpose,
 // and is not checked.
 func unsafeLeaks(c *Config, err error) []string {
 	var out []string
 	look := func(what, text string) {
 		for _, r := range text {
-			if r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 || r == 0xfffd {
+			if r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 || r == 0xfffd ||
+				slices.Contains(invisibleRunes, r) {
 				out = append(out, what+" "+strconv.Quote(text))
 				return
 			}

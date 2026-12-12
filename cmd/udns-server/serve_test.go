@@ -216,7 +216,7 @@ func TestServe(t *testing.T) {
 	if r := record(t, out, "stopped"); r == nil || r["shutdown_ms"] == nil {
 		t.Errorf("stopped record: %v", r)
 	}
-	if !e.stopped {
+	if !e.released() {
 		t.Error("signals were not released")
 	}
 	if !slices.Contains(e.ignored, os.Signal(syscall.SIGPIPE)) {
@@ -472,20 +472,8 @@ func TestServeStartErrorStuckStderr(t *testing.T) {
 				e.sys.startWait = time.Hour
 				done := make(chan int, 1)
 				go func() { done <- e.run(tt.args...) }()
-				waitFor(t, startTimeout, "the subscription to signals", func() bool {
-					e.mu.Lock()
-					defer e.mu.Unlock()
-					return e.sigs != nil
-				})
 				// SIGHUP is handled too, or it would end the process (task 029).
-				e.mu.Lock()
-				notified := e.notified
-				e.mu.Unlock()
-				for _, want := range []os.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP} {
-					if !slices.Contains(notified, want) {
-						t.Errorf("subscribed to %v, without %v", notified, want)
-					}
-				}
+				waitFor(t, startTimeout, "the subscription to SIGTERM, SIGINT and SIGHUP", e.subscribed)
 				e.signal(syscall.SIGHUP)
 				select {
 				case code := <-done:
@@ -496,7 +484,7 @@ func TestServeStartErrorStuckStderr(t *testing.T) {
 				if code := waitExit(t, done); code != tt.code {
 					t.Errorf("exit code %d", code)
 				}
-				if !e.stopped {
+				if !e.released() {
 					t.Error("signals were not released")
 				}
 			})

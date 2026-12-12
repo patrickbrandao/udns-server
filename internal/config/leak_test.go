@@ -219,9 +219,10 @@ func TestSyntaxProblems(t *testing.T) {
 		"\xef\xbb\xbfa: \x7f": {1, 5},
 		"a\r\nb\x00":          {2, 2},
 		"a: 1\n\tb: \xc2\x80": {2, 5},
-		"\u0085\ue000\U0001F600\ufffd\n\xed\xa0\x80": {2, 1},
+		"\u0085\ue000\U0001F600\ufffd\n\xed\xa0\x80": {3, 1},
+		"a\rb\u2028c\u2029d: \x01":                   {4, 4},
 	} {
-		if line, col := badCharacter([]byte(text)); line != want[0] || col != want[1] {
+		if line, col := badCharacter(newFileText([]byte(text))); line != want[0] || col != want[1] {
 			t.Errorf("badCharacter(%q) = %d, %d; want %d, %d", text, line, col, want[0], want[1])
 		}
 	}

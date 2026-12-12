@@ -11,14 +11,15 @@ const configPathEnv = "UDNS_CONFIG"
 
 // unsafePathReason says why a path of the configuration file was refused. The path
 // itself is never shown.
-const unsafePathReason = "the path of the configuration file holds a control character, a line break or a mark " +
-	"that changes the direction of the text, or is not UTF-8 text; it is not shown"
+const unsafePathReason = "the path of the configuration file holds a control character, a line break, an " +
+	"invisible character or a mark that changes the direction of the text, or is not UTF-8 text; it is not shown"
 
 // unsafePath reports whether a path of the configuration file must be refused: it is
 // not UTF-8 text, or holds a control character (C0, tab included, DEL or C1), a line or
-// paragraph separator, or a mark that changes the direction of the text (D-0053). The
-// path shows up in messages, in the source of every key read from the file and in the
-// logs, where such a character could forge a line or drive the terminal.
+// paragraph separator, a mark that changes the direction of the text, or an invisible
+// format character (D-0053). The path shows up in messages, in the source of every key
+// read from the file and in the logs, where such a character could forge a line, drive
+// the terminal or hide in the path.
 //
 // It applies the rule that internal/config applies to the values of keys that are not
 // secret; TestUnsafePathMatchesConfig keeps the two in step.
@@ -33,6 +34,8 @@ func unsafePath(s string) bool {
 		case r == 0x2028, r == 0x2029:
 			return true
 		case r == 0x061c, r == 0x200e, r == 0x200f, r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
+			return true
+		case r == 0xfeff, r >= 0x200b && r <= 0x200d, r == 0x2060, r == 0x00ad, r == 0x180e:
 			return true
 		}
 	}
@@ -50,6 +53,6 @@ func (s *system) loadConfig(path string) (*config.Config, config.Options, error)
 			return nil, opts, &config.Error{Problems: []config.Problem{{Where: configPathEnv, Message: unsafePathReason}}}
 		}
 	}
-	cfg, err := config.Load(opts)
+	cfg, err := s.load(opts)
 	return cfg, opts, err
 }

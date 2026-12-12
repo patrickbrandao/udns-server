@@ -2,10 +2,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/config"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
 )
 
 // Exit codes shared by every command (specs/016).
@@ -51,7 +54,8 @@ func parseProfile(s string) (config.Profile, error) {
 }
 
 // system is what the commands use from the process: output streams, environment,
-// signals and exit. Tests replace parts of it.
+// signals, exit and the steps of the start of serve that may wait. Tests replace parts
+// of it.
 type system struct {
 	stdout, stderr io.Writer
 	lookupEnv      func(string) (string, bool)
@@ -74,6 +78,16 @@ type system struct {
 	shutdownLimit time.Duration
 	// startWait bounds the wait for the message of a failed start of serve.
 	startWait time.Duration
+	// stderrWait bounds the wait for the other messages of serve on the standard error,
+	// such as the report of the log records lost.
+	stderrWait time.Duration
+	// load reads the configuration, as config.Load.
+	load func(config.Options) (*config.Config, error)
+	// newLogger starts the logs, as ulog.New.
+	newLogger func(ulog.Options) (*ulog.Logger, error)
+	// listen opens a listening socket, as net.ListenConfig.Listen: ctx ends the wait,
+	// such as for the resolution of a host name.
+	listen func(ctx context.Context, network, address string) (net.Listener, error)
 	// started, when not nil, is called by serve once it is ready, with the address of
 	// the metrics endpoint ("" when it is off).
 	started func(metricsAddr string)
@@ -93,6 +107,13 @@ func newSystem(stdout, stderr io.Writer) *system {
 		now:           time.Now,
 		shutdownLimit: shutdownLimit,
 		startWait:     startErrorWait,
+		stderrWait:    stderrWait,
+		load:          config.Load,
+		newLogger:     ulog.New,
+		listen: func(ctx context.Context, network, address string) (net.Listener, error) {
+			var lc net.ListenConfig
+			return lc.Listen(ctx, network, address)
+		},
 	}
 }
 
@@ -135,7 +156,11 @@ func main() {
 
 // run executes the command line and returns the process exit code.
 func run(args []string, stdout, stderr io.Writer) int {
-	sys := newSystem(stdout, stderr)
+	return runSystem(newSystem(stdout, stderr), args)
+}
+
+// runSystem executes the command line with sys, after the build profile is checked.
+func runSystem(sys *system, args []string) int {
 	p, err := parseProfile(profile)
 	if err != nil {
 		// A broken build stops every command, serve included, so the message must not
@@ -238,9 +263,9 @@ type flagSet struct {
 	// bounded makes a usage error wait at most system.startWait for the standard error,
 	// as serve needs; other commands write it as any command line tool does.
 	bounded bool
-	// sigs is the subscription of serve to signals, which ends that wait; nil makes
-	// the wait subscribe by itself.
-	sigs <-chan os.Signal
+	// stop is closed by SIGTERM or SIGINT, which ends that wait; nil makes the wait
+	// subscribe by itself.
+	stop <-chan struct{}
 }
 
 func newFlagSet(name, summary, about string) *flagSet {
@@ -293,7 +318,7 @@ func (f *flagSet) fail(sys *system, msg string) (code int, done bool) {
 	b.WriteString(msg)
 	f.usage(&b)
 	if f.bounded {
-		sys.startErrorf(f.sigs, "%s", b.String())
+		sys.startErrorf(f.stop, "%s", b.String())
 	} else {
 		printf(sys.stderr, "%s", b.String())
 	}

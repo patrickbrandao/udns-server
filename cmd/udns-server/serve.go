@@ -37,7 +37,8 @@ const (
 	// startErrorWait bounds the wait for the message of a failed start, such as an
 	// invalid configuration or an incorrect option. No shutdown limit runs yet, and that
 	// message is the only report of the failure, so it waits longer than stderrWait for a
-	// slow standard error; SIGTERM or SIGINT ends the wait at once.
+	// slow standard error; SIGTERM or SIGINT ends the wait at once, even when it arrived
+	// earlier in the start.
 	startErrorWait = 5 * time.Second
 )
 
@@ -62,19 +63,18 @@ func runServe(sys *system, args []string) int {
 	// records lost, and the server goes on (D-0053). Without this, Go ends the process on a
 	// broken standard output or standard error, even before a start error is reported.
 	sys.ignore(syscall.SIGPIPE)
-	// Subscribe first, before anything can fail: SIGHUP never ends serve, not even while
-	// it waits for the message of a failed start, where it changes nothing (specs/016).
-	// SIGTERM or SIGINT that arrives during the start is handled once the server is up,
-	// or ends the wait for that message.
-	sigs := make(chan os.Signal, signalBuffer)
-	sys.notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	defer sys.stopNotify(sigs)
+	// Subscribe first, before anything can fail: from here on, SIGHUP never ends serve,
+	// not even while it waits for the message of a failed start, where it changes
+	// nothing (specs/016). SIGTERM or SIGINT ends every wait of the start, and the
+	// process ends within the limit of a shutdown (task 035).
+	sigs := sys.subscribe()
+	defer sigs.release()
 
 	fs := newFlagSet("serve", "[--config <file>]",
 		"Start the server in the foreground. It stops on SIGTERM or SIGINT, within 10 seconds,\n"+
 			"and reloads the log level on SIGHUP.")
 	fs.bounded = true
-	fs.sigs = sigs
+	fs.stop = sigs.ctx.Done()
 	path := fs.configFlag()
 	if code, done := fs.parse(sys, args); done {
 		return code
@@ -86,16 +86,12 @@ func runServe(sys *system, args []string) int {
 	start := sys.now()
 	cfg, opts, err := sys.loadConfig(*path)
 	if err != nil {
-		sys.startErrorf(sigs, "%s serve: %v\n", programName, err)
+		sys.startErrorf(sigs.ctx.Done(), "%s serve: %v\n", programName, err)
 		return exitFailure
 	}
 	s := &server{sys: sys, opts: opts, cfg: cfg, start: start, sigs: sigs}
-	return s.run(context.Background())
+	return s.run(sigs.ctx)
 }
-
-// signalBuffer is the capacity of the channel of signals of serve. Signals that arrive
-// while it is full are lost, so it leaves room for a few that arrive during the start.
-const signalBuffer = 8
 
 // server is one run of the serve command.
 type server struct {
@@ -105,8 +101,8 @@ type server struct {
 	start  time.Time
 	logger *ulog.Logger
 	health metrics.Health
-	// sigs receives SIGTERM, SIGINT and SIGHUP, subscribed by runServe.
-	sigs <-chan os.Signal
+	// sigs is the subscription to signals of runServe.
+	sigs *signals
 }
 
 // logLevel converts the configured log level to the level of the logger.
@@ -154,12 +150,16 @@ func logOptions(cfg *config.Config, stdout io.Writer) ulog.Options {
 	return opts
 }
 
-// run starts the server, waits for a signal and shuts it down.
+// run starts the server, waits for a signal and shuts it down. ctx ends with SIGTERM
+// or SIGINT during the start: it ends every wait of the start, and then the server
+// shuts down at once, with exitOK, as when it was up.
 func (s *server) run(ctx context.Context) int {
 	sys := s.sys
-	logger, err := ulog.New(logOptions(s.cfg, sys.stdout))
+	// The shutdown has limits of its own, and must not end as soon as it starts.
+	base := context.WithoutCancel(ctx)
+	logger, err := sys.newLogger(logOptions(s.cfg, sys.stdout))
 	if err != nil {
-		sys.startErrorf(nil, "%s serve: cannot start the logs: %v\n", programName, err)
+		sys.startErrorf(ctx.Done(), "%s serve: cannot start the logs: %v\n", programName, err)
 		return exitFailure
 	}
 	s.logger = logger
@@ -168,7 +168,7 @@ func (s *server) run(ctx context.Context) int {
 	}
 
 	srv, addr, serveErr, err := s.startMetrics(ctx)
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
 		s.logger.Error("cannot start the metrics endpoint", ulog.String("error", err.Error()))
 		// The logs are written while the message waits for the standard error, not after
 		// it, so that a failed start with both outputs stuck ends after one wait, not two.
@@ -177,38 +177,30 @@ func (s *server) run(ctx context.Context) int {
 		flushed := make(chan struct{})
 		go func() {
 			defer close(flushed)
-			s.flushLogs(ctx)
+			s.flushLogs(base)
 		}()
-		sys.startErrorf(s.sigs, "%s serve: cannot start the metrics endpoint: %v\n", programName, err)
+		sys.startErrorf(ctx.Done(), "%s serve: cannot start the metrics endpoint: %v\n", programName, err)
 		<-flushed
 		return exitFailure
 	}
 
-	s.health.SetReady(true)
-	v := currentVersion()
-	s.logger.Info("started", ulog.String("version", v.Version), ulog.String("commit", v.Commit),
-		ulog.String("config", s.cfg.Path), ulog.String("metrics", addr), ulog.Int("pid", os.Getpid()))
-	if sys.started != nil {
-		sys.started(addr)
-	}
-
+	// A shutdown requested during the start, such as while the host name of
+	// metrics.listen was being resolved, skips the wait: err then only says that the
+	// start was interrupted.
 	code := exitOK
-wait:
-	for {
-		select {
-		case sig := <-s.sigs:
-			if sig == syscall.SIGHUP {
-				s.reload()
-				continue
-			}
-			s.logger.Info("stopping", ulog.String("signal", signalName(sig)))
-			break wait
-		case err := <-serveErr:
-			s.logger.Error("the metrics endpoint stopped", ulog.String("error", err.Error()))
-			sys.warnf(stderrWait, "%s serve: the metrics endpoint stopped: %v\n", programName, err)
-			code = exitFailure
-			break wait
+	sig := s.sigs.endStart()
+	if sig == nil {
+		s.health.SetReady(true)
+		v := currentVersion()
+		s.logger.Info("started", ulog.String("version", v.Version), ulog.String("commit", v.Commit),
+			ulog.String("config", s.cfg.Path), ulog.String("metrics", addr), ulog.Int("pid", os.Getpid()))
+		if sys.started != nil {
+			sys.started(addr)
 		}
+		sig, code = s.wait(serveErr)
+	}
+	if code == exitOK {
+		s.logger.Info("stopping", ulog.String("signal", signalName(sig)))
 	}
 
 	stopping := sys.now()
@@ -217,7 +209,7 @@ wait:
 
 	s.health.SetReady(false)
 	if srv != nil {
-		hctx, cancel := context.WithTimeout(ctx, httpShutdownTimeout)
+		hctx, cancel := context.WithTimeout(base, httpShutdownTimeout)
 		if err := srv.Shutdown(hctx); err != nil {
 			_ = srv.Close()
 		}
@@ -225,13 +217,38 @@ wait:
 	}
 	s.logger.Info("stopped", ulog.Duration("shutdown_ms", sys.now().Sub(stopping)),
 		ulog.Duration("uptime_ms", sys.now().Sub(s.start)))
-	s.flushLogs(ctx)
+	s.flushLogs(base)
 	return code
+}
+
+// wait serves until SIGTERM or SIGINT, which it returns with exitOK, or until the
+// metrics endpoint stops, with exitFailure. It applies SIGHUP meanwhile. A shutdown
+// request comes first: one that arrives during a reload is handled as soon as the
+// reload ends, before any SIGHUP still waiting.
+func (s *server) wait(serveErr <-chan error) (os.Signal, int) {
+	for {
+		select {
+		case sig := <-s.sigs.stop:
+			return sig, exitOK
+		default:
+		}
+		select {
+		case sig := <-s.sigs.stop:
+			return sig, exitOK
+		case <-s.sigs.reload:
+			s.reload()
+		case err := <-serveErr:
+			s.logger.Error("the metrics endpoint stopped", ulog.String("error", err.Error()))
+			s.sys.warnf(s.sys.stderrWait, "%s serve: the metrics endpoint stopped: %v\n", programName, err)
+			return nil, exitFailure
+		}
+	}
 }
 
 // startMetrics opens the metrics and health endpoint, unless metrics.listen is empty.
 // It returns the server, the address it listens on and a channel that receives the
-// error if it stops serving.
+// error if it stops serving. ctx ends the wait to open it, such as for the resolution
+// of a host name in metrics.listen; it does not end the requests.
 func (s *server) startMetrics(ctx context.Context) (*http.Server, string, <-chan error, error) {
 	if s.cfg.Metrics.Listen == "" {
 		return nil, "", nil, nil
@@ -245,8 +262,7 @@ func (s *server) startMetrics(ctx context.Context) (*http.Server, string, <-chan
 		metrics.LogCollector(s.logger.Stats),
 	)
 
-	lc := net.ListenConfig{}
-	ln, err := lc.Listen(ctx, "tcp", s.cfg.Metrics.Listen)
+	ln, err := s.sys.listen(ctx, "tcp", s.cfg.Metrics.Listen)
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -258,7 +274,7 @@ func (s *server) startMetrics(ctx context.Context) (*http.Server, string, <-chan
 		IdleTimeout:       metricsIdleTimeout,
 		MaxHeaderBytes:    metricsMaxHeaderBytes,
 		ErrorLog:          stdlog.New(httpErrorLog{s.logger}, "", 0),
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
 	}
 	serveErr := make(chan error, 1)
 	go func() {
@@ -285,7 +301,7 @@ func (s *server) flushLogs(ctx context.Context) {
 		printf(&msg, "%s serve: log records lost: %s\n", programName, line)
 	}
 	if msg.Len() > 0 {
-		s.sys.warnf(stderrWait, "%s", msg.String())
+		s.sys.warnf(s.sys.stderrWait, "%s", msg.String())
 	}
 }
 
@@ -316,7 +332,7 @@ func lostRecords(st ulog.Stats) []string {
 // applied; a change to any other key is reported as needing a restart. An invalid
 // configuration is reported and the current one is kept.
 func (s *server) reload() {
-	cfg, err := config.Load(s.opts)
+	cfg, err := s.sys.load(s.opts)
 	if err != nil {
 		s.logger.Error("configuration not reloaded; keeping the current one", ulog.String("error", err.Error()))
 		return
@@ -414,24 +430,23 @@ func (s *system) warnf(wait time.Duration, format string, a ...any) bool {
 
 // startErrorf reports why serve did not start, as warnf does, but waits up to
 // s.startWait: a slow standard error, such as a journal that catches up or a pipe
-// reader that comes back, still gets the only report of the failure. SIGTERM or SIGINT
-// ends the wait at once; SIGHUP changes nothing. sigs is the subscription of serve to
-// signals, or nil outside serve, such as for an invalid build profile: then the wait
-// subscribes by itself, SIGHUP included, so that SIGHUP does not end the process.
-func (s *system) startErrorf(sigs <-chan os.Signal, format string, a ...any) bool {
-	if sigs == nil {
-		own := make(chan os.Signal, signalBuffer)
-		s.notify(own, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-		defer s.stopNotify(own)
-		sigs = own
+// reader that comes back, still gets the only report of the failure. stop, closed by
+// SIGTERM or SIGINT, ends the wait at once, even when it was closed before; SIGHUP
+// changes nothing. stop comes from the subscription of serve, or is nil outside serve,
+// such as for an invalid build profile: then the wait subscribes by itself, SIGHUP
+// included, so that SIGHUP does not end the process.
+func (s *system) startErrorf(stop <-chan struct{}, format string, a ...any) bool {
+	if stop == nil {
+		own := s.subscribe()
+		defer own.release()
+		stop = own.ctx.Done()
 	}
-	return s.writeStderr(s.startWait, sigs, fmt.Sprintf(format, a...))
+	return s.writeStderr(s.startWait, stop, fmt.Sprintf(format, a...))
 }
 
 // writeStderr writes msg to the standard error and waits for the write until wait
-// passes or sigs, when not nil, receives SIGTERM or SIGINT. It reports whether msg was
-// written in time.
-func (s *system) writeStderr(wait time.Duration, sigs <-chan os.Signal, msg string) bool {
+// passes or stop, when not nil, is closed. It reports whether msg was written in time.
+func (s *system) writeStderr(wait time.Duration, stop <-chan struct{}, msg string) bool {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -441,17 +456,18 @@ func (s *system) writeStderr(wait time.Duration, sigs <-chan os.Signal, msg stri
 	}()
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
-	for {
-		select {
-		case <-done:
-			return true
-		case <-timer.C:
-			return false
-		case sig := <-sigs: // never ready when sigs is nil
-			if sig == syscall.SIGTERM || sig == syscall.SIGINT {
-				return false
-			}
-		}
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+	case <-stop: // never ready when stop is nil
+	}
+	// A write that ended at the same moment still counts.
+	select {
+	case <-done:
+		return true
+	default:
+		return false
 	}
 }
 
