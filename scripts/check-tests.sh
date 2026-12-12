@@ -129,7 +129,7 @@ local_pid=$!
 docker run --rm --init --pull=never --name "$name" --network none \
 	-v "$root:/src:ro" -v "$modcache:/gomod:ro" -v "$volume:/gocache" \
 	--tmpfs /udns-full:rw,noexec,nosuid,nodev,size=1m \
-	-w /src -e GOCACHE=/gocache -e GOMODCACHE=/gomod -e GOPROXY=off -e GOTOOLCHAIN=local \
+	-w /src -e GOCACHE=/gocache -e GOMODCACHE=/gomod -e GOPROXY=off -e GOTOOLCHAIN=local -e GOWORK=off \
 	"$image" sh -c "$linux_script" >"$linux_out" 2>"$linux_log" &
 linux_pid=$!
 

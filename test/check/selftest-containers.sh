@@ -17,6 +17,9 @@
 # as a deliberate change would, so that only that check can catch it; a case that proves the
 # fixed form changes the Dockerfile only.
 #
+# A case that fails keeps the whole output of its run in a file, named in the message, in a
+# folder udns-selftest-containers-logs.<random> under TMPDIR (or /tmp).
+#
 # SELFTEST_KEEP=1 keeps the scratch copy.
 # The cases write lines of a Dockerfile, where a backslash at the end and $ are text.
 # shellcheck disable=SC1003,SC2016
@@ -75,6 +78,14 @@ base=$(git rev-parse HEAD)
 
 failures=0
 log=$work/containers.log
+logs_dir=
+
+# save_log keeps the whole output of the last run in a file that stays, and says where.
+save_log() {
+	[ -n "$logs_dir" ] || logs_dir=$(mktemp -d "${TMPDIR:-/tmp}/udns-selftest-containers-logs.XXXXXX")
+	cp "$log" "$logs_dir/$failures.log"
+	echo "    whole output: $logs_dir/$failures.log"
+}
 
 reset_copy() {
 	git reset -q --hard "$base"
@@ -89,10 +100,12 @@ expect_fail() {
 	if make --no-print-directory containers >"$log" 2>&1; then
 		echo "selftest-containers: FAIL $name: make containers passed"
 		failures=$((failures + 1))
+		save_log
 	elif ! grep -q '^FAIL \[containers\]' "$log" || ! grep -qF -- "$text" "$log"; then
 		echo "selftest-containers: FAIL $name: make containers failed, but not at [containers] with \"$text\"; last lines:"
 		tail -n 25 "$log" | sed 's/^/    | /'
 		failures=$((failures + 1))
+		save_log
 	else
 		echo "selftest-containers: ok   $name:"
 		grep -F -- "$text" "$log" | head -n 3 | cut -c1-200 | sed 's/^/    | /'

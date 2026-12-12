@@ -1,6 +1,9 @@
 #!/bin/sh -p
 # Runs `make check` on exactly the commits being pushed (specs/002, "Verificação"; D-0033).
-# Enable it with `make hooks`. A failing check blocks the push.
+# Enable it with `make hooks`, which stores the absolute path of the .githooks/ of the main
+# working tree (task 060): with a relative path, Git looks for .githooks/ in the current folder
+# when GIT_DIR or --git-dir is given, finds nothing there and sends without a word. Every
+# linked worktree shares that setting, so it runs this same file. A failing check blocks the push.
 #
 # Nothing of the environment of the push takes part (tasks 046 and 052):
 #   - -p on the first line: bash, the /bin/sh of macOS, then ignores functions exported in the
@@ -14,34 +17,48 @@
 #   - the repository is the one of the folder of this file (.githooks/..), not the one that
 #     GIT_DIR or GIT_WORK_TREE would name, and Git runs without the system and global
 #     configuration, without core.attributesFile, filters of the configuration, hooks and
-#     fsmonitor.
+#     fsmonitor, and without replaced objects (refs/replace) or grafts, which git push ignores.
 #
-# Each pushed commit is checked out in a clean temporary copy under .cache/ (a shared clone,
+# Every commit that the remote does not have yet is checked, not only the last one of each ref
+# (task 060): from the oldest to the newest, parents first, each once per push, stopping at the
+# first that fails. A later commit that repairs it does not make up for it. What the remote
+# already has is:
+#   - for main, the history of the commit that the remote reports for main, and nothing else:
+#     what came through another branch is checked again, since a tag on any commit of main
+#     counts as checked;
+#   - for another branch or a tag, the history of the commit that the remote reports for that
+#     ref, when it is here, and that of <remote>/main as last fetched.
+# The commit that a branch points to is always checked, even when the remote has it. Nothing
+# known about the remote (a new main, a push to a URL that no remote has) means the whole history.
+#
+# Each of those commits is checked out in a clean temporary copy under .cache/ (a shared clone,
 # which reuses the objects of this repository), so uncommitted changes and untracked files of
 # the working tree never take part, and `git push origin <other>:main` checks <other>, not
 # HEAD. Before make check, every file of the copy is compared with the commit (git ls-tree):
 # the same names, the same blobs (git hash-object --no-filters), the executable bit, and no
 # other file. make check then runs the Makefile and the scripts of the copy, that is, of the
-# commit; only the tools come from this working tree (a link .tools to .tools/ here, never a
-# folder taken from the environment, D-0053), with the Go caches and the npm cache of HOME.
+# commit; only the tools come from the working tree of the push (a link .tools to its .tools/,
+# never a folder taken from the environment, D-0053), with the Go caches and the npm cache of
+# HOME. That working tree is the one that holds the current folder, when it belongs to this
+# repository, and the one of this file otherwise (a push with GIT_DIR from elsewhere).
 # A commit passes only when make check ends with success and prints "check: all steps passed".
 #
 # What each kind of pushed ref gets:
-#   branch, created or updated   make check on the commit (once per distinct commit)
+#   branch, created or updated   make check on each commit that the remote lacks
 #   main, rewritten (forced)     blocked: the history of main is never rewritten
 #   main, deleted                blocked
 #   other branch, deleted        allowed: nothing to check
 #   tag on a commit already in <remote>/main
 #                                allowed without a new check: that commit was checked when
 #                                it was sent to main
-#   other tag                    make check on the tagged commit
+#   other tag                    make check on each commit that the remote lacks
 #   tag deleted                  allowed
 #   anything else (notes, ...)   blocked
 #
 # Outside of what the hook covers (D-0053): git push --no-verify, and whatever makes Git run
-# another file as the hook (core.hooksPath, also through GIT_CONFIG_* or a GIT_DIR and
-# GIT_WORK_TREE that name another folder); a change to this file or to .tools/ in the
-# working tree.
+# another file as the hook, or none (core.hooksPath, also through GIT_CONFIG_*; a relative one,
+# with a GIT_DIR and GIT_WORK_TREE that name another folder); a change to the installed copy of
+# this file or to .tools/ in the working tree.
 
 case $# in
 2)
@@ -64,7 +81,7 @@ case $# in
 		${no_proxy+"no_proxy=$no_proxy"} \
 		${GOPROXY+"GOPROXY=$GOPROXY"} \
 		${CHROME_PATH+"CHROME_PATH=$CHROME_PATH"} \
-		GOENV=off /bin/sh "$0" "$1" "$2" udns-pre-push-clean-environment
+		GOENV=off GOWORK=off /bin/sh "$0" "$1" "$2" udns-pre-push-clean-environment
 	;;
 3)
 	case $3 in
@@ -85,17 +102,17 @@ esac
 set -eu
 
 remote=$1
+url=$2
 zero=0000000000000000000000000000000000000000
 main_ref=refs/heads/main
-tracking=refs/remotes/$remote/main
 
 block() {
 	echo "pre-push: push blocked: $1" >&2
 	exit 1
 }
 
-# The working tree is the folder above the one of this file: Git runs the hook as
-# <hooks path>/pre-push, from the top of the working tree.
+# The repository is the one of the folder above the one of this file: Git runs the hook as
+# <hooks path>/pre-push.
 case $0 in
 */*) hook_dir=${0%/*} ;;
 *) hook_dir=. ;;
@@ -107,7 +124,9 @@ root=$(cd "$hook_dir/.." && pwd -P) || block "cannot find the folder of $0"
 # attributes of the system and of HOME), and without hooks, fsmonitor or filters from there.
 git_clean() {
 	env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 \
-		git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null "$@"
+		GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null \
+		git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null \
+		-c advice.graftFileDeprecated=false "$@"
 }
 
 git_root() {
@@ -116,8 +135,45 @@ git_root() {
 
 common=$(git_root rev-parse --path-format=absolute --git-common-dir) ||
 	block "cannot read the repository of $root"
+common=$(cd "$common" && pwd -P)
+
+# The working tree of the push, for its .tools/ and .cache/: Git runs the hook from the top of
+# the working tree, or from the current folder when GIT_DIR is given.
+push_tree=$root
+if top=$(git_clean rev-parse --path-format=absolute --show-toplevel 2>/dev/null) && [ -n "$top" ] &&
+	top_common=$(git_clean -C "$top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) &&
+	[ "$(cd "$top_common" && pwd -P)" = "$common" ]; then
+	push_tree=$(cd "$top" && pwd -P)
+fi
+
+# The main of the remote as last fetched, or nothing. A push to a URL uses the remote that has
+# this URL.
+tracking=$(git_root rev-parse --verify --quiet "refs/remotes/$remote/main^{commit}") || tracking=""
+if [ -z "$tracking" ]; then
+	for r in $(git_root remote); do
+		if git_root remote get-url --push --all "$r" 2>/dev/null | grep -qxF -- "$url"; then
+			tracking=$(git_root rev-parse --verify --quiet "refs/remotes/$r/main^{commit}") || tracking=""
+			[ -z "$tracking" ] || remote=$r
+			break
+		fi
+	done
+fi
 
 commits=""
+count=0
+# add_commits <commit>...: to the commits to check, each once.
+add_commits() {
+	for c in "$@"; do
+		case " $commits " in
+		*" $c "*) ;;
+		*)
+			commits="$commits $c"
+			count=$((count + 1))
+			;;
+		esac
+	done
+}
+
 # Each stdin line: <local ref> <local sha> <remote ref> <remote sha>
 while read -r _local_ref local_sha remote_ref remote_sha; do
 	case $remote_ref in
@@ -145,32 +201,50 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 
 	case $remote_ref in
 	refs/tags/*)
-		if git_root rev-parse --verify --quiet "$tracking" >/dev/null &&
-			git_root merge-base --is-ancestor "$commit" "$tracking"; then
+		if [ -n "$tracking" ] && git_root merge-base --is-ancestor "$commit" "$tracking"; then
 			echo "pre-push: $remote_ref: $commit is already in $remote/main, checked when it was sent" >&2
 			continue
 		fi
 		;;
 	esac
 
-	case " $commits " in
-	*" $commit "*) ;;
-	*) commits="$commits $commit" ;;
-	esac
+	# What the remote already has (see the top of this file). Its commit of this ref may not be
+	# here: a forced push over commits that were never fetched.
+	known=""
+	if [ "$remote_sha" != "$zero" ] &&
+		old=$(git_root rev-parse --verify --quiet "$remote_sha^{commit}" 2>/dev/null); then
+		known="^$old"
+	fi
+	if [ "$remote_ref" != "$main_ref" ] && [ -n "$tracking" ]; then
+		known="$known ^$tracking"
+	fi
+	# shellcheck disable=SC2086 # known holds zero or more commits.
+	missing=$(git_root rev-list --topo-order --reverse "$commit" $known) ||
+		block "cannot list the commits of $remote_ref that $remote does not have"
+	if [ -s "$common/shallow" ] && [ -n "$missing" ] &&
+		cut=$(printf '%s\n' "$missing" | grep -xF -f "$common/shallow"); then
+		block "the history here stops at $(printf '%s' "$cut" | head -n 1) (a shallow clone), so the commits before it cannot be checked; run git fetch --unshallow $remote"
+	fi
+	# shellcheck disable=SC2086 # missing holds one commit per line.
+	add_commits $missing "$commit"
 done
 
 if [ -z "$commits" ]; then
 	exit 0
 fi
 
-# The tools of this working tree (D-0053).
-tools=$root/.tools
+if [ "$count" -gt 1 ]; then
+	echo "pre-push: $count commits to check, from the oldest to the newest" >&2
+fi
+
+# The tools of the working tree of the push (D-0053).
+tools=$push_tree/.tools
 mkdir -p "$tools"
 
 # Inside the repository (.cache/ is ignored by Git and by ./...), the copy is visible to
 # Docker wherever the repository is; a system temporary folder may not be shared with it.
-mkdir -p "$root/.cache"
-work=$(mktemp -d "$root/.cache/pre-push.XXXXXX")
+mkdir -p "$push_tree/.cache"
+work=$(mktemp -d "$push_tree/.cache/pre-push.XXXXXX")
 cleanup() {
 	chmod -R u+w "$work" 2>/dev/null || true
 	rm -rf "$work"
@@ -236,19 +310,25 @@ same_as_commit() {
 	fi
 }
 
+n=0
 for commit in $commits; do
 	copy=$work/$commit
-	echo "pre-push: running make check on $commit, in a clean copy of the commit ($copy)" >&2
+	n=$((n + 1))
+	# The subject helps to find the commit; without control characters, for the terminal.
+	name="$commit ($(git_root log -1 --no-show-signature --format=%s "$commit" | LC_ALL=C tr -d '\000-\037\177' | cut -c1-72))"
+	place=""
+	[ "$count" -eq 1 ] || place=", commit $n of $count"
+	echo "pre-push: running make check on $name$place, in a clean copy of the commit ($copy)" >&2
 	git_clean clone -q --shared --no-checkout "$common" "$copy"
 	git_clean -C "$copy" checkout -q --detach "$commit"
 	if ! diff=$(same_as_commit "$copy" "$commit"); then
-		block "the clean copy of $commit is not the commit: $diff"
+		block "the clean copy of $name is not the commit: $diff"
 	fi
-	# The Makefile takes the tools from .tools/ of the copy: a link to those of this working
+	# The Makefile takes the tools from .tools/ of the copy: a link to those of the working
 	# tree, which Git of the copy ignores (git status stays clean). A commit that versions
 	# .tools would bring tools of its own.
 	if [ -e "$copy/.tools" ] || [ -L "$copy/.tools" ]; then
-		block "$commit versions .tools, the folder of the tools: remove it from the commit (git rm -r --cached .tools)"
+		block "$name versions .tools, the folder of the tools: remove it from the commit (git rm -r --cached .tools)"
 	fi
 	ln -s "$tools" "$copy/.tools"
 	mkdir -p "$copy/.git/info"
@@ -267,12 +347,16 @@ for commit in $commits; do
 	if [ "$rc" -ne 0 ] || ! grep -qx 'check: all steps passed' "$log"; then
 		echo "" >&2
 		if [ "$rc" -eq 0 ]; then
-			echo "pre-push: make check ended without its line \"check: all steps passed\" on $commit; push blocked." >&2
+			echo "pre-push: make check ended without its line \"check: all steps passed\" on $name$place; push blocked." >&2
 		else
-			echo "pre-push: make check failed on $commit; push blocked." >&2
+			echo "pre-push: make check failed on $name$place; push blocked." >&2
 		fi
 		echo "pre-push: the check ran on the commit alone: uncommitted changes and untracked files" \
 			"were not included. Fix the step marked FAIL above, commit, and push again." >&2
+		if [ "$n" -lt "$count" ]; then
+			echo "pre-push: every commit of a push must pass: a later commit does not make up for this one." \
+				"Put the fix in it (git commit --amend or git rebase), then push again." >&2
+		fi
 		exit 1
 	fi
 	rm -rf "$copy" "$log" "$rcfile"

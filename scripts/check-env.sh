@@ -28,6 +28,9 @@
 #   CHROME_PATH                               the browser of the step web-browser (check-full)
 # GOENV=off is added: the go env file of the user (go env -w) is not read either, so it
 # cannot set GOFLAGS. The settings of the Go toolchain itself ($GOROOT/go.env) still apply.
+# GOWORK=off is added: the go command looks for a go.work file in every folder above, and one
+# that Git ignores, at the root of the repository, would reach the clean copy of the pre-push
+# hook, in .cache/ (task 060). The module uses no workspace (D-0053).
 # The pre-push hook keeps the same list (a case of test/check/selftest.sh compares them).
 #
 # This script starts with the environment of whoever runs make, so it uses only what no
@@ -68,4 +71,4 @@ exec /usr/bin/env -i \
 	${no_proxy+"no_proxy=$no_proxy"} \
 	${GOPROXY+"GOPROXY=$GOPROXY"} \
 	${CHROME_PATH+"CHROME_PATH=$CHROME_PATH"} \
-	GOENV=off "$@"
+	GOENV=off GOWORK=off "$@"

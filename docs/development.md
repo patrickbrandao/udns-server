@@ -1,7 +1,7 @@
 # Development checks
 
 Every change is verified locally before it reaches `main`. There is no CI service: one command runs every check, and
-a Git hook runs it on the pushed commits before each push.
+a Git hook runs it on every commit of a push before it is sent.
 
 ## Requirements
 
@@ -20,7 +20,7 @@ a Git hook runs it on the pushed commits before each push.
 | Command | What it does |
 |---|---|
 | `make tools` | Installs the pinned tools into `.tools/` and the `web/` dependencies, inside the repository (each Git worktree has its own `.tools/`) |
-| `make hooks` | Enables `.githooks/`: `pre-push` runs `make check` on the pushed commits and blocks the push if it fails |
+| `make hooks` | Enables `.githooks/` for the repository and all its worktrees: `pre-push` runs `make check` on every commit that the remote does not have and blocks the push if one fails. Once per clone, and again after moving the repository to another folder ([below](#the-pre-push-hook)) |
 | `make check` | Runs every check below; required before sending a change to `main` |
 | `make check-full` | `make check` plus the long tests; run at the end of each phase and before each release |
 | `make check-selftest` | Proves that each check fails on the defect it must catch, and that the hook blocks the push |
@@ -31,17 +31,17 @@ a Git hook runs it on the pushed commits before each push.
 | `make fmt-fix` | Formats the Go files with gofmt |
 | `make clean` | Removes `bin/` and `.cache/check/` |
 
-`make check` installs missing tools by itself, so `make tools` is optional. The tools are always those of `.tools/`
-in the working tree: `TOOLS_DIR` is refused (see below). `make check-selftest` works on a scratch copy, in a folder
-under `TMPDIR`, and never changes the repository; all its cases take about 50 minutes on an idle machine, and well
-over an hour on a loaded one (83 minutes measured). A case that fails prints the steps and the tests that failed
-(`FAIL [step]`, `--- FAIL`, `panic`) and the last lines of the output. The selftest passes only when it reaches its
-end: if it stops before (a syntax error, also from a change to the script while it runs), it fails with `stopped
-before the last case`. To run some of them:
-`sh test/check/selftest.sh --list` lists the cases, with what each proves, and `sh test/check/selftest.sh fmt
-hook-pass` runs only those, in the order of the list (the case `baseline`, a whole `make check` on the unchanged copy,
-runs only when named). The cases for the `containers` step also run alone, in about a minute:
-`sh test/check/selftest-containers.sh`.
+`make check` installs missing tools by itself, so `make tools` is optional. The tools are always those of `.tools/` in
+the working tree: `TOOLS_DIR` is refused (see below). `make check-selftest` works on a scratch copy, in a folder under
+`TMPDIR`, and never changes the repository; all its cases take about 50 minutes on an idle machine, and well over an
+hour on a loaded one (83 minutes measured). A case that fails prints the steps and the tests that failed (`FAIL
+[step]`, `--- FAIL`, `panic`) and the last lines of the output, and keeps the whole output in a file that it names, in
+a folder `udns-selftest-logs.<random>` under `TMPDIR` (or `/tmp`), which it never removes. The selftest passes only
+when it reaches its end: if it stops before (a syntax error, also from a change to the script while it runs), it fails
+with `stopped before the last case`. To run some of them: `sh test/check/selftest.sh --list` lists the cases, with
+what each proves, and `sh test/check/selftest.sh fmt hook-pass` runs only those, in the order of the list (the case
+`baseline`, a whole `make check` on the unchanged copy, runs only when named). The cases for the `containers` step
+also run alone, in about a minute: `sh test/check/selftest-containers.sh`.
 
 ## What `make check` runs
 
@@ -49,6 +49,11 @@ The steps run in this order and stop at the first failure, with a line `FAIL [st
 `check: all steps passed` is printed only when every step passed: `scripts/check-steps.sh` runs the steps as goals of
 a new `make`, while the first one reads the `Makefile`, without the options and variables of the first one and with
 only some variables of the environment ([below](#what-may-change-the-steps)).
+
+All the output of the steps goes to the standard error, and nothing to the standard output: the steps run while `make`
+reads the `Makefile`, which takes their standard output for itself. To keep it in a file: `make check 2>check.log`, or
+`make check 2>&1 | tee check.log` (the exit code is then the one of `tee`, so look for the line
+`check: all steps passed`).
 
 | Step | Checks |
 |---|---|
@@ -103,22 +108,24 @@ the steps already ran, and failed, before any recipe. The lines `check: all step
 
 Second, before anything runs, `make` refuses, naming what it refused:
 
-- for every target, any variable set on the command line, in `MAKEFLAGS` (`VAR=value`) or by `--eval`
+- for every target, `help` included, any variable set on the command line, in `MAKEFLAGS` (`VAR=value`) or by `--eval`
   (`make check CHECK_STEPS=`, `make check SHELL=/usr/bin/true`, `make check ROOT=...`, `make check GO=...`), including
   the variables of the guard itself. Only `VERSION`, `RELEASE_REHEARSAL`, `IMAGE`, `IMAGE_PLATFORMS` and `DATA` are
   taken, and only when every goal is one of `help`, `dist`, `image`, `dev-up` and `dev-down`;
+- for every target, `help` included, the options `-e` (`--environment-overrides`) and `--eval` (`-E`, GNU make 4;
+  make 3.81, the one of macOS, does not know it), also when they come from `MAKEFLAGS` or `GNUMAKEFLAGS` in the
+  environment, and `MAKECMDGOALS` set in the environment;
 - for every target but `help`, the options `-i` (`--ignore-errors`), `-n` (`--dry-run`), `-t` (`--touch`), `-q`
-  (`--question`), `-e` (`--environment-overrides`), `--eval` (`-E`) and `-o` (`--old-file`, `--assume-old`, which
-  marks a target as done: `make -o fmt fmt` would run nothing), also when they come from `MAKEFLAGS` or `GNUMAKEFLAGS`
-  in the environment. So `make -n check` prints the refusal, not a simulation. `-o` is found in the whole command line
-  of `make`, which `scripts/check-make-args.sh` reads (`/proc` on Linux, `ps` on macOS) without splitting it into
-  arguments: any word that starts with `-o`, or with a group of letters ending in `o` such as `-ko`, and any
-  `--old-file`, `--assume-old` or prefix of them counts, even inside a value (`make -I " -o" fmt` is refused too; write
-  the value another way). The `MAKEFLAGS`, `GNUMAKEFLAGS` and `MFLAGS` that `make` started with come from `/proc` on
-  Linux and from `ps -E` on macOS (proved with the make of macOS, GNU make 3.81). `make check` and `make check-full`
-  do not depend on this: their steps run before any target, which `-o` could skip;
-- for every target but `help`, `MAKECMDGOALS`, `MAKE` and `TOOLS_DIR` set in the environment, and a non-empty
-  `MAKEFILES`.
+  (`--question`) and `-o` (`--old-file`, `--assume-old`, which marks a target as done: `make -o fmt fmt` would run
+  nothing), also when they come from `MAKEFLAGS` or `GNUMAKEFLAGS` in the environment. So `make -n check` prints the
+  refusal, not a simulation. `-o` is found in the whole command line of `make`, which `scripts/check-make-args.sh`
+  reads (`/proc` on Linux, `ps` on macOS) without splitting it into arguments: any word that starts with `-o`, or with
+  a group of letters ending in `o` such as `-ko`, and any `--old-file`, `--assume-old` or prefix of them counts, even
+  inside a value (`make -I " -o" fmt` is refused too; write the value another way). The `MAKEFLAGS`, `GNUMAKEFLAGS`
+  and `MFLAGS` that `make` started with come from `/proc` on Linux and from `ps -E` on macOS (proved with the make of
+  macOS, GNU make 3.81). `make check` and `make check-full` do not depend on this: their steps run before any target,
+  which `-o` could skip;
+- for every target but `help`, `MAKE` and `TOOLS_DIR` set in the environment, and a non-empty `MAKEFILES`.
 
 The guard decides with what `make` itself provides: built-in functions, the origin of each variable (which no
 assignment can fake) and fixed text. Each variable it then uses is set with `override` right before use, and the
@@ -139,7 +146,9 @@ the network and cannot make a step pass without running it:
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` (also in lower case), `GOPROXY` | how to reach the network: TLS is still verified with the system roots, and `go.sum` and the checksum database still verify every module |
 | `CHROME_PATH` | the browser of `web-browser` (`make check-full`) |
 
-`GOENV=off` is added, so the `go env -w` file is not read either. Every other variable is dropped: `GOFLAGS` (with
+`GOENV=off` is added, so the `go env -w` file is not read either, and `GOWORK=off`, so a `go.work` file in a folder
+above is not either: one at the root of the repository, which Git ignores, would otherwise reach the clean copy of the
+hook. Every other variable is dropped: `GOFLAGS` (with
 `-skip=` or `-exec=`, the tests of this machine would not run and `go test` would still say `ok`), `GOROOT`,
 `GOTOOLCHAIN`, `GOPATH`, `GOCACHE`, `CGO_ENABLED`, `NODE_OPTIONS`, `npm_config_*` (`script-shell` would run every npm
 script with another program), `GIT_DIR` and the rest of `GIT_*` (which would point the steps at another repository),
@@ -154,19 +163,23 @@ runs `make`, so it uses only what no variable can replace there: `set`, `exec`, 
 These are equivalent to not running the verification, and are outside what it covers (D-0053, "Limite da verificação
 local"); the integration service of D-0033, still to be decided, is what would cover them:
 
-- `git push --no-verify`, and whatever makes Git run another file as the hook: `core.hooksPath`, also when set through
-  `GIT_CONFIG_*`, or a `GIT_DIR` and a `GIT_WORK_TREE` that name another folder;
+- `git push --no-verify`, and `core.hooksPath` naming another folder, also when set through `GIT_CONFIG_*` or `git -c`;
+- a `GIT_DIR` with a `GIT_WORK_TREE` that names another folder, with which Git runs another hook. Since `make hooks`
+  stores an absolute path, Git runs the same hook with them; the limit stays for a clone whose `core.hooksPath` is
+  still relative (`git config core.hooksPath` shows it);
 - `make -f other.mk check`, and a `GNUmakefile` that is not versioned (`make` reads it instead of the `Makefile`);
 - a fake program in `PATH`;
 - configuration files in `HOME`: `~/.npmrc`, `~/.gitconfig`, `~/.docker`;
-- a deliberate change to the files that the verification uses and Git does not version: the installed
-  `.githooks/pre-push` of the working tree from which you push, and `.tools/`.
+- a deliberate change to the files that the verification uses and that do not come from the commit: the installed
+  `.githooks/pre-push`, which is the one of the main working tree, and `.tools/`;
+- `-v` (`--version`) and, with GNU make 4, `-h` (`--help`), on the command line or in `MAKEFLAGS`: `make` handles them
+  before it reads any makefile, so the `Makefile` never sees them. It prints its version or its usage and ends with
+  exit code 0, without the line `check: all steps passed` (the pre-push hook requires the line, and starts `make`
+  without `MAKEFLAGS`);
+- text that `--eval` or a `MAKEFILES` file prints: it comes out before the refusal, which then ends `make` with an
+  error.
 
-Also outside, because `make` handles them before it reads any makefile, so the `Makefile` never sees them: `-v`
-(`--version`) and, with GNU make 4, `-h` (`--help`), on the command line or in `MAKEFLAGS`. `make` prints its version or
-its usage and ends with exit code 0, without the line `check: all steps passed` (the pre-push hook requires the line,
-and starts `make` without `MAKEFLAGS`). Text that `--eval` or a `MAKEFILES` file prints is printed before the refusal,
-which then ends `make` with an error. A commit that removes a step from the list is not a change from outside: only
+A commit that removes a step from the list is not a change from outside: only
 `make check-selftest` notices it.
 
 ### Go files built by no checked platform
@@ -316,7 +329,25 @@ the minimum. A package without statements, such as one with only constants, is s
 
 ## The pre-push hook
 
-`make hooks` sets `core.hooksPath` to `.githooks`. Before each push, the hook:
+`make hooks` (`scripts/install-hooks.sh`) sets `core.hooksPath`, in the configuration of the repository, to the absolute
+path of the `.githooks/` of the main working tree (the folder that holds `.git/`), from whichever working tree it runs:
+
+- a relative path would depend on the folder from which Git runs the hook. With `GIT_DIR` or `--git-dir` that is the
+  current folder, so a push from a subfolder, or from outside the repository, would find no hook and go through
+  without a check and without a word;
+- linked worktrees (`git worktree add`) share the configuration, so one `make hooks` covers all of them, those that
+  exist and the next ones, and removing any of them changes nothing. All of them run the hook of the main working
+  tree, as it is checked out there: update it (`git pull`) to get a new version of the hook. The scripts and the
+  `Makefile` of the check are always those of each pushed commit;
+- after moving the repository to another folder, run `make hooks` again: the stored path would name nothing, and Git
+  would send without the hook. To see what is stored: `git config core.hooksPath`.
+
+Every commit that the remote does not have is checked, not only the last one: from the oldest to the newest, parents
+first, each once per push, stopping at the first that fails, which the message names. A later commit that repairs a
+broken one does not make up for it: put the repair in the broken commit (`git commit --amend`, `git rebase`). A push of
+several commits takes one `make check` for each.
+
+Before each push, the hook:
 
 1. starts itself again with only the environment variables of `scripts/check-env.sh` (the list is repeated in the
    hook, and `make check-selftest` compares the two), before any other command. Its first line, `#!/bin/sh -p`,
@@ -324,33 +355,41 @@ the minimum. A package without statements, such as one with only constants, is s
    run nothing and let the push through). So `GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG_*`, `MAKEFLAGS`, `MAKEFILES`,
    `MAKE`, `TOOLS_DIR`, `GOFLAGS`, `NODE_OPTIONS` and any other variable of the shell of the push change nothing;
 2. takes the repository from its own location (the folder above `.githooks/`), and runs Git without the system and
-   global configuration, without `core.attributesFile` and the attributes of the system and of `HOME`, and without
-   hooks or fsmonitor;
-3. checks out each pushed commit in a clean temporary copy under `.cache/` (a shared clone, which reuses the objects of
-   the repository), then compares every file of the copy with the commit (`git ls-tree`): the same names, the same
-   contents (`git hash-object --no-filters`), the same executable bit, and no other file. A difference blocks the push;
-4. links `.tools` in the copy to `.tools/` of the working tree, so the tools never come from the environment nor from
-   the commit (a commit that versions `.tools` is blocked), and runs `make check` there: the `Makefile` and the
-   scripts of the copy, that is, of the commit, never those of the working tree;
+   global configuration, without `core.attributesFile` and the attributes of the system and of `HOME`, without hooks
+   or fsmonitor, and without replaced objects (`git replace`) or grafts, which could hide a commit;
+3. lists the commits that the remote does not have, as in the table below, and checks out each one in a clean
+   temporary copy under `.cache/` (a shared clone, which reuses the objects of the repository), then compares every
+   file of the copy with the commit (`git ls-tree`): the same names, the same contents (`git hash-object
+   --no-filters`), the same executable bit, and no other file. A difference blocks the push;
+4. links `.tools` in the copy to `.tools/` of the working tree from which you push, so the tools never come from the
+   environment nor from the commit (a commit that versions `.tools` is blocked), and runs `make check` there: the
+   `Makefile` and the scripts of the copy, that is, of the commit, never those of the working tree;
 5. blocks the push unless `make check` ends with success and prints `check: all steps passed`.
 
 So uncommitted changes and untracked files never make a push pass, not even a changed `scripts/check-env.sh` or
 `Makefile`: a commit that only compiles with a file you forgot to add is blocked. `git push origin other:main` checks
 `other`, not `HEAD`. The hook adds to `make check` the time of a fresh `npm ci` in the copy: measured between 3 and 26
 seconds with the npm cache already filled (7 and 48 seconds for the same install in `make tools`), more on a loaded
-machine. The build context of the `image-test` step is also sent again from the copy. A push from a linked worktree
-(`git worktree add`) runs the hook of that worktree, with its `.tools/`.
+machine. The build context of the `image-test` step is also sent again from the copy. The copy and the tools
+are in the working tree that holds the current folder (a linked worktree uses its own `.cache/` and `.tools/`), or in
+the main one when the push comes from outside (`GIT_DIR`).
 
 | Pushed ref | What the hook does |
 |---|---|
-| a branch, created or updated | `make check` on the commit, once per distinct commit |
+| `main`, updated | `make check` on each commit that is not in the history of the `main` that the remote reports. Commits that the remote has in another branch are checked again, since a tag on any commit of `main` counts as checked |
+| another branch, created or updated | `make check` on each commit that is neither in the history of what the remote reports for that branch nor in `<remote>/main` as last fetched, and always on the commit that the branch points to |
+| a ref whose commit in the remote is not here | blocks for `main` (run `git fetch`); for another branch or a tag, which only a forced push gets this far, checks every commit that is not in `<remote>/main` |
 | `main`, rewritten (forced push) | blocks: the history of `main` is never rewritten |
 | `main`, deleted | blocks |
 | another branch, deleted | allows |
 | a tag on a commit already in `<remote>/main` | allows without a new check: the commit was checked when it was sent to `main` |
-| any other tag | `make check` on the tagged commit |
+| any other tag | `make check` on each commit that is neither in `<remote>/main` nor in what the remote reports for that tag |
 | a tag, deleted | allows |
 | anything else (notes, other namespaces) | blocks |
+| any ref, from a shallow clone that lacks part of those commits | blocks: run `git fetch --unshallow` |
+
+When nothing is known about the remote (it has no `main` yet, or the push names a URL that no configured remote has),
+every commit of the history is checked, which takes hours: add the remote and run `git fetch` before the first push.
 
 Never skip the hook with `git push --no-verify`: a change that fails `make check` must not reach `main`.
 

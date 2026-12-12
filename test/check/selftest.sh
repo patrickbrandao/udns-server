@@ -1,7 +1,7 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049 and 052), and that the pre-push hook
-# checks exactly the pushed commits. The cases of the containers step are in
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052 and 060), and that the pre-push
+# hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, which also runs alone.
 #
 # Usage:
@@ -15,7 +15,9 @@
 # (a link .tools, which Git of the copy ignores); TOOLS_DIR is refused, as make refuses it.
 # Each case starts from a clean copy, injects one defect and expects the check to stop with
 # "FAIL [<step>]"; when it does not, the case prints the steps and the tests that failed
-# (FAIL [...], --- FAIL, panic) and the last lines. The case baseline proves that make check
+# (FAIL [...], --- FAIL, panic) and the last lines, and keeps the whole output of the run in a
+# file of the folder udns-selftest-logs.<random> under TMPDIR (or /tmp), named in the message
+# and never removed. The case baseline proves that make check
 # passes on the unchanged copy; when cases are chosen, it runs only if it is named. Needs
 # what make check needs (Go, Node.js, Docker running, network) plus Google Chrome (or
 # CHROME_PATH) for the browser case. The vulnerability cases download an old
@@ -79,6 +81,10 @@ hook-delete-branch|the hook lets deleting another branch through
 hook-make-options|the hook clears MAKEFLAGS, MAKE and MAKEFILES of the shell
 hook-tools-dir|the hook blocks a commit with a lint finding pushed with TOOLS_DIR naming tools that always pass, and a commit that versions .tools
 hook-success-line|the hook blocks a commit whose make check ends without its success line
+hook-install|make hooks, also from a linked worktree, stores the absolute path of .githooks/ of the main working tree, and the hook still runs after that worktree is removed
+hook-git-dir|the hook blocks a commit with a gofmt defect pushed with GIT_DIR or --git-dir from a subfolder and from outside the repository, and from a subfolder; a passing commit goes through from the root, a subfolder, a linked worktree and with GIT_DIR from outside
+hook-every-commit|the hook blocks a gofmt defect followed by the commit that repairs it, and names the first; it checks every commit that the remote lacks, parents first and once per push, in new, updated, forced and merged branches, tags and pushes to a URL, with refs/replace, with grafts and in a shallow clone
+hook-go-work|a go.work file that Git ignores, at the root of the working tree, does not reach the clean copy: the push goes through
 hook-environment|the hook blocks a commit with a gofmt defect pushed with GIT_WORK_TREE naming a tree whose scripts only print the success line, with GIT_CONFIG_* adding a filter that formats Go files on checkout, and (run by hand, as Git runs it) with SHELLOPTS=noexec and functions in the environment
 hook-working-tree|the hook blocks a commit with a gofmt defect while scripts/check-env.sh, scripts/check-steps.sh or the Makefile of the working tree, changed and not committed, only print the success line; it also blocks from a linked worktree
 hook-copy|the hook blocks a commit whose clean copy differs from it (.gitattributes asking for CRLF line ends)
@@ -191,6 +197,10 @@ base=$(git rev-parse HEAD)
 
 failures=0
 log=$work/check.log
+: >"$log"
+current_case=start
+logs_dir=
+saved_log=
 
 # run_target <target> runs make <target> in the copy, with the repository tools.
 run_target() {
@@ -210,12 +220,28 @@ ok() {
 bad() {
 	echo "selftest: FAIL $1"
 	failures=$((failures + 1))
+	save_log
+}
+
+# save_log keeps the whole output of the last run in a file that stays after the selftest, once
+# per run, and says where: a step that fails by chance may not fail again.
+save_log() {
+	[ -s "$log" ] || return 0
+	if [ -n "$saved_log" ] && cmp -s "$log" "$saved_log"; then
+		return 0
+	fi
+	[ -n "$logs_dir" ] || logs_dir=$(mktemp -d "${TMPDIR:-/tmp}/udns-selftest-logs.XXXXXX")
+	logs_count=$((${logs_count:-0} + 1))
+	saved_log=$logs_dir/$current_case-$logs_count.log
+	cp "$log" "$saved_log"
+	echo "    whole output of the last run: $saved_log"
 }
 
 # show_log prints, from the output of the last run, the steps and the tests that failed (a
 # failing test is named in its --- FAIL line, which the last lines may not reach), then the
 # last lines.
 show_log() {
+	save_log
 	if grep -qE '^FAIL \[|^ *--- FAIL|^FAIL[[:space:]]|^panic:' "$log"; then
 		echo "    failed steps and tests:"
 		grep -E '^FAIL \[|^ *--- FAIL|^FAIL[[:space:]]|^panic:' "$log" | head -n 40 | cut -c1-200 | sed 's/^/    | /'
@@ -233,6 +259,7 @@ expect_fail_in() {
 	text=${4:-}
 	if run_target "$target"; then
 		bad "$name: make $target passed, expected FAIL [$step]"
+		show_log
 	elif ! grep -q "^FAIL \[$step\]" "$log"; then
 		bad "$name: make $target failed, but not at [$step]"
 		show_log
@@ -1541,8 +1568,15 @@ hook_setup() {
 	git fetch -q origin
 }
 
-# Variables set for the next push only (VAR=value words), read by expect_blocked.
+# Variables (VAR=value words) and options of git set for the next pushes, read by push.
 push_env=""
+git_options=""
+
+# push <push arguments...>: git push, with its output in $log.
+push() {
+	# shellcheck disable=SC2086 # push_env and git_options hold zero or more words.
+	env $push_env git $git_options push "$@" >"$log" 2>&1
+}
 
 remote_main() {
 	git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/heads/main || echo none
@@ -1555,8 +1589,7 @@ expect_blocked() {
 	text=$2
 	shift 2
 	before=$(remote_main)
-	# shellcheck disable=SC2086 # push_env holds zero or more assignments.
-	if env $push_env git push "$@" >"$log" 2>&1; then
+	if push "$@"; then
 		bad "hook, $name: the push went through"
 	elif [ "$(remote_main)" != "$before" ]; then
 		bad "hook, $name: the push failed, but the remote main changed"
@@ -1566,6 +1599,26 @@ expect_blocked() {
 	else
 		ok "hook, $name: push blocked, remote unchanged:"
 		grep -E "^FAIL \[|^pre-push:|is refused" "$log" | cut -c1-200 | sed 's/^/    | /'
+	fi
+}
+
+# expect_through <case> <commits> <push arguments...>: the push must go through, after make
+# check on exactly <commits> (hashes separated by spaces), in this order.
+expect_through() {
+	name=$1
+	want=$2
+	shift 2
+	if ! push "$@"; then
+		bad "hook, $name: the push did not go through"
+		show_log
+		return
+	fi
+	got=$(sed -n 's/^pre-push: running make check on \([0-9a-f]*\) .*/\1/p' "$log" | tr '\n' ' ')
+	if [ "${got% }" != "$want" ]; then
+		bad "hook, $name: the push went through after checking \"${got% }\", expected \"$want\""
+		show_log
+	else
+		ok "hook, $name: pushed, after make check on $(printf '%s\n' "$want" | wc -w | tr -d ' ') commit(s), in order"
 	fi
 }
 
@@ -1793,6 +1846,261 @@ case_hook_success_line() {
 	reset_copy
 }
 
+# --- The hook that Git finds (task 060, item 1) ----------------------------------------------
+case_hook_install() {
+	hook_setup
+	echo "selftest: hook, make hooks stores the absolute path of the main working tree"
+	main_hooks=$(pwd -P)/.githooks
+	linked=$work/linked
+	plant_fmt
+	git add -A
+	git commit -q -m "selftest: file not formatted"
+	git worktree add -q --detach "$linked" HEAD
+	for from in "$copy" "$linked"; do
+		git config core.hooksPath .githooks
+		if ! make --no-print-directory -C "$from" hooks >"$log" 2>&1; then
+			bad "hook, make hooks in $from failed"
+			show_log
+		elif [ "$(git config --get-all core.hooksPath)" != "$main_hooks" ]; then
+			bad "hook, make hooks in $from stored \"$(git config --get-all core.hooksPath)\", not $main_hooks"
+		else
+			ok "hook, make hooks in ${from#"$work"/} stores the absolute path of .githooks/ of the main working tree"
+		fi
+	done
+	git worktree remove --force "$linked"
+	expect_blocked "after the removal of the worktree that ran make hooks" "FAIL \[fmt\]" origin HEAD:main
+	# A main working tree without the hook: make hooks must not store a path that names nothing.
+	mv .githooks/pre-push "$work/saved-hook"
+	if make --no-print-directory hooks >"$log" 2>&1; then
+		bad "hook, make hooks passed without .githooks/pre-push in the main working tree"
+	elif grep -q 'missing or not executable' "$log"; then
+		ok "hook, make hooks refuses a main working tree without .githooks/pre-push"
+	else
+		bad "hook, make hooks without .githooks/pre-push: unexpected output"
+		show_log
+	fi
+	mv "$work/saved-hook" .githooks/pre-push
+	reset_copy
+}
+
+# With GIT_DIR or --git-dir, Git takes the current folder as the working tree and runs the hook
+# from there: a relative core.hooksPath would name nothing outside the root, and the push would
+# go through without a check.
+case_hook_git_dir() {
+	hook_setup
+	echo "selftest: hook, GIT_DIR and --git-dir from a subfolder and from outside the repository"
+	plant_fmt
+	git add -A
+	git commit -q -m "selftest: file not formatted"
+	outside=$work/outside
+	mkdir -p "$outside"
+	# Each line: <folder>|<variables>|<options of git>
+	while IFS='|' read -r folder push_env git_options; do
+		# A form that goes through must not leave the next one with nothing to send.
+		cd "$copy"
+		hook_setup
+		cd "$folder"
+		label=$(printf '%s' "${push_env:+$push_env }git ${git_options:+$git_options }push" | sed "s|$work/||g")
+		expect_blocked "$label, from ${folder#"$work"/}" "FAIL \[fmt\]" origin HEAD:main
+	done <<EOF
+$copy/internal||
+$copy/internal|GIT_DIR=$copy/.git|
+$copy/internal|GIT_DIR=../.git|
+$copy/internal||--git-dir=$copy/.git
+$outside|GIT_DIR=$copy/.git|
+$outside||--git-dir=$copy/.git
+$outside|GIT_DIR=$copy/.git GIT_WORK_TREE=$outside|
+$copy||--git-dir=.git
+EOF
+	push_env=""
+	git_options=""
+	cd "$copy"
+	reset_copy
+	# Passing commits, from each place. Their Makefile only prints the success line, so each
+	# push takes a second; hook-pass proves a whole make check.
+	stub_base
+	linked=$work/linked
+	git worktree add -q --detach "$linked" HEAD
+	ln -s "$tools_dir" "$linked/.tools"
+	for folder in "$copy" "$copy/internal" "$linked" "$outside"; do
+		cd "$folder"
+		[ "$folder" != "$outside" ] || push_env=GIT_DIR=$copy/.git
+		commit=$(git --git-dir="$copy/.git" commit-tree "$stub^{tree}" -p "$(remote_main)" -m "selftest: passing commit")
+		expect_through "passing commit, ${push_env:+with GIT_DIR, }from ${folder#"$work"/}" "$commit" origin "$commit:refs/heads/main"
+		# The copy is made in the working tree of the push, which has the tools.
+		top=$(cd "$folder" && pwd -P)
+		case $folder in
+		"$linked") ;;
+		*) top=$(cd "$copy" && pwd -P) ;;
+		esac
+		if ! grep -qF "in a clean copy of the commit ($top/.cache/" "$log"; then
+			bad "hook, push from ${folder#"$work"/}: the copy is not in $top/.cache/"
+			show_log
+		fi
+	done
+	push_env=""
+	cd "$copy"
+	git worktree remove --force "$linked"
+	rmdir "$outside"
+	reset_copy
+}
+
+# stub_base makes the commit stub, on top of the baseline, and sends it to the remote main: its
+# Makefile has a check that only looks for a file named broken. The hook runs the Makefile of
+# each commit, so the pushes of the cases below take a second per commit.
+stub_base() {
+	cat >Makefile <<'EOF'
+check:
+	@test ! -e broken || { echo 'FAIL [stub] the file broken exists'; exit 1; }
+	@echo 'check: all steps passed'
+EOF
+	git add Makefile
+	git commit -q -m "selftest: check that only looks for a file"
+	stub=$(git rev-parse HEAD)
+	git --git-dir="$work/remote.git" fetch -q "$copy" "+$stub:refs/heads/main"
+	git fetch -q origin
+}
+
+# stub_commit <parents> <message> [broken]: prints a new commit on the parents (hashes separated
+# by spaces), with the tree of stub, plus the file broken when asked.
+stub_commit() {
+	tree="$stub^{tree}"
+	if [ -n "${3:-}" ]; then
+		tree=$({
+			git ls-tree "$stub"
+			printf '100644 blob %s\tbroken\n' "$(git hash-object -w --stdin </dev/null)"
+		} | git mktree)
+	fi
+	parents=""
+	for p in $1; do
+		parents="$parents -p $p"
+	done
+	# shellcheck disable=SC2086 # parents holds several words.
+	git commit-tree "$tree" $parents -m "$2"
+}
+
+# --- Every commit that the remote lacks (task 060, item 2) -----------------------------------
+case_hook_every_commit() {
+	hook_setup
+	echo "selftest: hook, every commit that the remote does not have is checked"
+	# With the real make check: the tip passes, and the commit before it does not.
+	plant_fmt
+	git add -A
+	git commit -q -m "selftest: file not formatted"
+	broken=$(git rev-parse HEAD)
+	git rm -q internal/zzselftest/fmt.go
+	git commit -q -m "selftest: repair the format"
+	expect_blocked "gofmt defect followed by its repair" \
+		"make check failed on $broken (selftest: file not formatted), commit 1 of 2" origin HEAD:main
+	reset_copy
+
+	# The graph of the commits, with stub commits. Each block starts with the remote main at stub.
+	stub_base
+	a=$(stub_commit "$stub" "a")
+	b=$(stub_commit "$a" "b")
+	c=$(stub_commit "$b" "c")
+	broken=$(stub_commit "$a" "broken" broken)
+	fixed=$(stub_commit "$broken" "fixed")
+	expect_blocked "new branch, broken commit in the middle" "failed on $broken" origin "$fixed:refs/heads/x"
+	if grep -q "running make check on $fixed" "$log" || ! grep -q "running make check on $a" "$log"; then
+		bad "hook, new branch: the checks did not go from the oldest commit to the first that fails"
+		show_log
+	fi
+	merge=$(stub_commit "$b $fixed" "merge")
+	expect_blocked "merge that brings a broken commit" "failed on $broken" origin "$merge:refs/heads/main"
+	git tag -f selftest-chain "$fixed" >/dev/null
+	expect_blocked "tag over a broken commit" "failed on $broken" origin selftest-chain
+	git tag -d selftest-chain >/dev/null
+	# With the replacement, the parent of fixed would be a, and broken would not be listed.
+	git replace "$fixed" "$(stub_commit "$a" "replacement")"
+	expect_blocked "broken commit hidden by git replace" "failed on $broken" origin "$fixed:refs/heads/main"
+	git replace -d "$fixed" >/dev/null
+	printf '%s %s\n' "$fixed" "$a" >.git/info/grafts
+	expect_blocked "broken commit hidden by .git/info/grafts" "failed on $broken" origin "$fixed:refs/heads/main"
+	rm -f .git/info/grafts
+	expect_through "two refs and a deleted one, each commit once" "$a $b $c" \
+		origin "$b:refs/heads/x" "$c:refs/heads/main" :refs/heads/selftest-none
+	d=$(stub_commit "$c" "d")
+	expect_through "branch updated, only what it lacks" "$d" origin "$d:refs/heads/x"
+	git --git-dir="$work/remote.git" update-ref -d refs/heads/x
+
+	# The remote has the broken commit in another branch: main checks it all the same.
+	stub_base_again
+	git --git-dir="$work/remote.git" fetch -q "$copy" "+$fixed:refs/heads/x"
+	git fetch -q origin
+	expect_blocked "branch of the remote sent to main" "failed on $broken" origin "$fixed:refs/heads/main"
+	# A forced push of a branch whose commit in the remote is not here: all since main.
+	other=$work/other
+	git clone -q "$work/remote.git" "$other"
+	strange=$(git -C "$other" -c user.name=selftest -c user.email=selftest@example.invalid \
+		commit-tree "$stub^{tree}" -p "$stub" -m "never fetched")
+	git -C "$other" push -q origin "+$strange:refs/heads/x"
+	expect_blocked "forced push over a commit that is not here" "failed on $broken" --force origin "$fixed:refs/heads/x"
+	expect_through "forced push over a commit that is not here, passing commits" "$a $b" --force origin "$b:refs/heads/x"
+	git -C "$other" push -q origin "+$strange:refs/heads/main"
+	expect_blocked "forced push of main over a commit that is not here" "which is not here; run git fetch" \
+		--force origin "$b:refs/heads/main"
+	git --git-dir="$work/remote.git" update-ref -d refs/heads/x
+	git update-ref -d refs/remotes/origin/x
+	stub_base_again
+
+	# A URL instead of the name of the remote: the main of the remote with this URL counts.
+	expect_blocked "push to a URL" "failed on $broken" "$work/remote.git" "$fixed:refs/heads/x"
+	expect_through "push to a URL, passing commits" "$a $b" "$work/remote.git" "$b:refs/heads/x"
+	git --git-dir="$work/remote.git" update-ref -d refs/heads/x
+
+	# A shallow clone does not know the commits before the cut.
+	git branch -f selftest-fixed "$fixed"
+	git -c protocol.file.allow=always clone -q --depth 1 -b selftest-fixed "file://$copy" "$work/shallow"
+	git -C "$work/shallow" remote add target "$work/remote.git"
+	mkdir -p "$work/shallow/.githooks"
+	cp "$copy/.githooks/pre-push" "$work/shallow/.githooks/pre-push"
+	git -C "$work/shallow" config core.hooksPath "$work/shallow/.githooks"
+	cd "$work/shallow"
+	expect_blocked "shallow clone" "the history here stops at $fixed" target "$fixed:refs/heads/x"
+	cd "$copy"
+	git branch -q -D selftest-fixed
+	rm -rf "$work/shallow" "$other"
+	reset_copy
+}
+
+# stub_base_again puts the remote main back at the commit stub.
+stub_base_again() {
+	git --git-dir="$work/remote.git" fetch -q "$copy" "+$stub:refs/heads/main"
+	git fetch -q origin
+}
+
+# --- go.work that Git ignores (task 060, item 5) ----------------------------------------------
+# The go command looks for go.work in every folder above: the one at the root of the working
+# tree would make it refuse the module of the clean copy, in .cache/. The commit keeps only
+# the step that builds the packages, so the push takes seconds.
+case_hook_go_work() {
+	hook_setup
+	echo "selftest: hook, a go.work that Git ignores does not reach the clean copy"
+	printf 'go %s\n\nuse .\n' "$(sed -n 's/^go //p' go.mod)" >go.work
+	if ! git check-ignore -q go.work; then
+		bad "hook, go.work: Git does not ignore it, so it proves nothing"
+	fi
+	mkdir -p .cache/selftest-module
+	printf 'module selftest\n\ngo 1.25\n' >.cache/selftest-module/go.mod
+	printf 'package selftest\n' >.cache/selftest-module/x.go
+	if (cd .cache/selftest-module && env -u GOWORK go list ./...) >"$log" 2>&1; then
+		bad "hook, go.work: the go command accepts a module in .cache/ with it, so it proves nothing"
+	fi
+	rm -rf .cache/selftest-module
+	awk '/^override CHECK_STEPS := / { print "override CHECK_STEPS := compile"; skip = 1 }
+		!skip { print }
+		skip && !/\\$/ { skip = 0 }' Makefile >Makefile.new && mv Makefile.new Makefile
+	if [ "$(sed -n 's/^override CHECK_STEPS := //p' Makefile)" != compile ]; then
+		bad "hook, go.work: could not change the steps of check"
+	fi
+	git add Makefile
+	git commit -q -m "selftest: only the step that builds the packages"
+	expect_through "go.work at the root, ignored by Git" "$(git rev-parse HEAD)" origin HEAD:main
+	rm -f go.work go.work.sum
+	reset_copy
+}
+
 # --- The hook and the environment of the push (task 052, items 2 and 3) --------------------
 # A commit with a gofmt defect. GIT_WORK_TREE names a tree whose scripts only print the
 # success line; GIT_CONFIG_* add a filter that formats the Go files on checkout. The hook
@@ -1817,9 +2125,19 @@ case_hook_environment() {
 	push_env="GIT_WORK_TREE=$fake"
 	expect_blocked "GIT_WORK_TREE naming a tree whose scripts print the success line" "FAIL \[fmt\]" origin HEAD:main
 	printf '*.go filter=selftest\n' >"$work/attributes"
+	# gofmt by its full path: it may not be in PATH, and a filter that cannot run changes nothing.
 	push_env="GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=core.attributesFile GIT_CONFIG_VALUE_0=$work/attributes"
-	push_env="$push_env GIT_CONFIG_KEY_1=filter.selftest.smudge GIT_CONFIG_VALUE_1=gofmt"
+	push_env="$push_env GIT_CONFIG_KEY_1=filter.selftest.smudge GIT_CONFIG_VALUE_1=$(go env GOROOT)/bin/gofmt"
 	push_env="$push_env GIT_CONFIG_KEY_2=filter.selftest.clean GIT_CONFIG_VALUE_2=cat"
+	# These variables must format the file in a checkout that takes them, or the push below
+	# would be blocked without them too.
+	# shellcheck disable=SC2086 # push_env holds several assignments.
+	env $push_env git clone -q "$copy" "$work/filtered" >"$log" 2>&1 || true
+	if ! grep -qx 'func F() int { return 1 }' "$work/filtered/internal/zzselftest/fmt.go"; then
+		bad "hook, GIT_CONFIG_*: the filter does not format the Go files on checkout, so it proves nothing"
+		show_log
+	fi
+	rm -rf "$work/filtered"
 	expect_blocked "GIT_CONFIG_* adding a filter that formats Go files on checkout" "FAIL \[fmt\]" origin HEAD:main
 	push_env=""
 	# SHELLOPTS=noexec would make bash, the /bin/sh of macOS, run nothing and end with success;
@@ -1842,7 +2160,8 @@ case_hook_environment() {
 
 # --- The hook and the working tree (task 052, item 2) ----------------------------------------
 # The hook runs the Makefile and the scripts of the commit: changed in the working tree and
-# not committed, they change nothing. The same from a linked worktree.
+# not committed, they change nothing. The same from a linked worktree, which
+# runs the hook of the main working tree.
 case_hook_working_tree() {
 	hook_setup
 	echo "selftest: hook, uncommitted scripts of the working tree do not take part"
@@ -1884,7 +2203,11 @@ case_hook_copy() {
 
 # --- The hook keeps the variables of scripts/check-env.sh (task 052, item 2) -----------------
 env_list() {
-	sed -n 's/.*\${\([A-Za-z_][A-Za-z0-9_]*\)+"\1=\$\1"}.*/\1/p' "$1" | sort
+	{
+		sed -n 's/.*\${\([A-Za-z_][A-Za-z0-9_]*\)+"\1=\$\1"}.*/\1/p' "$1"
+		# The fixed ones (GOENV=off), on the line of the command that runs.
+		sed -n 's/^[[:space:]]*\(GO[A-Z]*=off .*\)/\1/p' "$1" | tr ' ' '\n' | grep '^GO[A-Z]*=off$'
+	} | sort
 }
 
 case_hook_env_list() {
@@ -1912,13 +2235,15 @@ case_containers() {
 ran=0
 for c in $all_cases; do
 	if selected_case "$c"; then
+		current_case=$c
+		: >"$log"
 		"case_$(printf '%s' "$c" | tr '-' '_')"
 		ran=$((ran + 1))
 	fi
 done
 
 if [ "$failures" -ne 0 ]; then
-	echo "selftest: $failures check(s) failed in $ran case(s)"
+	echo "selftest: $failures check(s) failed in $ran case(s)${logs_dir:+; whole outputs in $logs_dir}"
 	finished=1
 	exit 1
 fi

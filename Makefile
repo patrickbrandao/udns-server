@@ -2,8 +2,9 @@
 # and artifacts of a version (specs/003; D-0050).
 #
 #   make tools       install the pinned tools into .tools/ (nothing outside the repository)
-#   make hooks       enable the Git hooks in .githooks/ (pre-push runs `make check` on the
-#                    pushed commits, in a clean copy)
+#   make hooks       enable the Git hooks in .githooks/ of the main working tree, for all the
+#                    worktrees (pre-push runs `make check` on every commit that the remote
+#                    does not have, in a clean copy; scripts/install-hooks.sh)
 #   make check       everything that must pass before sending to main
 #   make check-full  check plus the long tests: vulnerable imported packages, the browser
 #                    test, the containers, and later comparison, long fuzzing, load and
@@ -87,16 +88,19 @@
 #      stops there with an error. So an option or a variable that keeps make from running
 #      recipes (-n, -t, -q, -o, -i, SHELL...) cannot turn a failing step into an exit code 0:
 #      the steps already ran, and failed, before any recipe.
-#   2. Refused, naming what was refused, for every target (variables) or for every target but
-#      help (options), before anything runs:
+#   2. Refused, naming what was refused, before anything runs:
+#      for every target, help included:
 #      - any variable set on the command line, in MAKEFLAGS (VAR=value) or by --eval, and every
 #        variable under -e (make check CHECK_STEPS=, SHELL=/usr/bin/true, ROOT=..., GO=...),
 #        except VERSION, RELEASE_REHEARSAL, IMAGE, IMAGE_PLATFORMS and DATA when every goal is
 #        one of help, dist, image, dev-up and dev-down;
+#      - the options -e (--environment-overrides) and --eval (-E), and MAKECMDGOALS set in the
+#        environment;
+#      for every target but help:
 #      - the options -i (--ignore-errors), -n (--dry-run, --just-print, --recon), -t (--touch),
-#        -q (--question), -e (--environment-overrides), --eval (-E) and -o (--old-file,
-#        --assume-old), also through MAKEFLAGS or GNUMAKEFLAGS;
-#      - MAKECMDGOALS, MAKE and TOOLS_DIR set in the environment, and a non-empty MAKEFILES.
+#        -q (--question) and -o (--old-file, --assume-old);
+#      - MAKE and TOOLS_DIR set in the environment, and a non-empty MAKEFILES.
+#      The options are refused also through MAKEFLAGS or GNUMAKEFLAGS.
 #
 # The guard reads only make itself until the scan of the variables: built-in functions, the
 # origin of each variable (which no assignment can fake) and fixed text. Every variable it
@@ -274,7 +278,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 help:
 	@printf '%s\n' \
 		'make tools           install the pinned tools into .tools/' \
-		'make hooks           enable the pre-push hook (make check on the pushed commits)' \
+		'make hooks           enable the pre-push hook (make check on every commit of a push)' \
 		'make check           full local verification, required before sending to main' \
 		'make check-full      check plus the long tests (end of each phase)' \
 		'make check-selftest  prove that make check and the hook fail on known defects' \
@@ -301,8 +305,7 @@ $(GITLEAKS):
 	GOBIN=$(@D) $(GO) install github.com/zricethezav/gitleaks/v8@$(GITLEAKS_VERSION)
 
 hooks:
-	@git config core.hooksPath .githooks
-	@echo "hooks: enabled from .githooks/ (pre-push runs make check on the pushed commits; never bypass it)"
+	@sh $(ROOT)/scripts/check-env.sh /bin/sh $(ROOT)/scripts/install-hooks.sh
 
 # --- Verification --------------------------------------------------------------------
 
