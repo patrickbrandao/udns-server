@@ -7,7 +7,7 @@ papel: api
 fase: F0
 spec: specs/002-organizacao-do-trabalho.md
 depende-de: []
-arquivos: [cmd/udns-server/, docs/cli.md, CHANGELOG.md]
+arquivos: [cmd/udns-server/, internal/config/hardening_test.go, docs/cli.md, CHANGELOG.md]
 ---
 
 # Teste do `serve` instável e achados da revisão da tarefa 019
@@ -40,6 +40,17 @@ foi provado em todos os cenários (pior caso real: 7,5 s; vigia forçado: 9,75 s
 6. O aviso de reinício no SIGHUP compara também a posição (linha e coluna) de cada chave: acrescentar um comentário no
    topo do arquivo faz o aviso listar todas as chaves, inclusive os segredos. Comparar o valor e o tipo de origem
    (arquivo ou variável), não a posição.
+
+Pendências da entrega da tarefa 021 (commit `a6ef214`):
+
+7. `docs/cli.md` (exemplo de saída do `config check`, perto das linhas 93 e 94) ainda mostra o formato antigo das
+   mensagens (`dns.listn: unknown key`, `unknown log level "loud"`). Atualizar com a saída real do binário.
+8. `healthcheck.go` (linhas 129 e 132) repete o valor de `metrics.listen` na mensagem. Pela regra de D-0053
+   ("Mensagens da configuração sem valores"), citar a chave, não o valor.
+9. `TestLongPeerListIsLinear` (`internal/config`) reprova por tempo com a máquina carregada (11,3 s contra o limite de
+   10 s; isolado leva 2 s). Provar a linearidade sem asserção de relógio (contagem de operações, ou razão entre dois
+   tamanhos com folga larga). Só o arquivo de teste muda; se o teste estiver em outro arquivo de `internal/config`,
+   altere só a função do teste.
 
 ## Critérios de aceite
 

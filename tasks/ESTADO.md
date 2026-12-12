@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 021 entregue (a6ef214; antes, be6e1cb para o G101): mensagens da configuração sem valores, nomes de chave desconhecida nem caminhos de `_file`. Prova de ponta a ponta do implementador: marcador em 0 saídas.
 - 2026-12-12: tarefa 023 entregue (f476d5c): `/etc` legível na imagem, `ipc: none`, `.dockerignore` reexclui segredos, variáveis do Compose com prefixo `DEV_`.
 - 2026-12-12: tarefa 019 entregue (b1510c6): encerramento no prazo com toda saída travada, SIGPIPE ignorado no `serve`, segredo alterado no SIGHUP avisa reinício.
 - 2026-12-12: tarefa 018 entregue (236ff5d): as quatro escutas desligadas são erro; três avisos novos.
@@ -32,14 +33,14 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 010 | revisor | pronta no commit local `9a49a7c` (branch `worktree-agent-a29d670c8ddf34959`), não enviada: o lint endurecido acusa G101 em `internal/config/hardening_test.go:103`. Correção pedida ao agente da 021; depois, retomar o agente da 010 (rebase, `make check`, `make check-selftest`, push) |
+| 010 | revisor | pronta no commit local `9a49a7c` (branch `worktree-agent-a29d670c8ddf34959`), G101 corrigido no main (be6e1cb); agente retomado em 2026-12-12 para rebase, `make check`, `make check-selftest` e push |
 | 020 | dados | despachada em 2026-12-12; acréscimos: tetos das filas de saída e teste de memória instável |
-| 021 | api | despachada em 2026-12-12 (segurança, prioridade); faz antes o commit do G101 |
 | 025 | api | despachada em 2026-12-12 |
 
 ## Revisões pendentes
 
 - 023 (commit f476d5c): revisão despachada em 2026-12-12.
+- 021 (commit a6ef214): revisão despachada em 2026-12-12.
 
 Revisão da 019: aprovada com achados (4 baixos), incluídos na tarefa 025. Encerramento em até 10 s provado em todos os cenários, em macOS e Linux (pior caso real 7,5 s; vigia forçado 9,75 s).
 
@@ -84,7 +85,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-(010, 020, 021, 025 em andamento) → 024 (dados, depois da 020) → 022
+(010, 020, 025 em andamento) → 024 (dados, depois da 020) → 022
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
