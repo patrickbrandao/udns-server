@@ -102,13 +102,19 @@ Inside these folders, the files that Git ignores stay out too. The names below m
 | Local configuration and credentials | `.env`, `.env.local`, `.env-local`, `.env_local`, `env.local`, `.envrc`, `prod.env`, `secrets.yaml`, `secrets.json`, `credentials.json` |
 | Keys, key stores and certificates | `*.key`, `*.pem`, `*.p12`, `*.pkcs8`, `*.jks`, `*.kdbx`, `K*.private` (DNSSEC keys of BIND), `id_rsa`, `*.crt`, `*.der`, and their copies (`x.key.bak`, `x.crt.old`, `id_rsa.old`) |
 | Access files | `*.token` and its copies (`x.token.old`), `.netrc`, `.npmrc` (except `web/.npmrc`), `htpasswd`, `kubeconfig` |
-| Databases and backups | `*.db`, `*.sqlite`, `*.mmdb` and their copies (`udns.db.1`, `udns.db-wal`, `x.db.gz`); `*.dump`, `*.bak` and compressed `*.sql` (`.gz`, `.bz2`, `.xz`, `.zst`), with their copies (`x.dump.1`, `x.sql.gz.1`); `*backup*` archived or compressed (`backup.tar`, `backup.tar.xz`, `backup.tgz`, `backup.zip`, `backup.7z`, `backup.zst`) |
-| Logs, profiles, build output, editor copies | `*.log`, `*.prof`, `*.pprof` and their copies (`service.log.1`, `service.log.gz`, `cpu.prof.1`), `*.test`, `coverage.*`, `node_modules/`, `master.key~`, `.env.swp`, `#master.key#`, `.#master.key` |
+| Databases and backups | `*.db`, `*.sqlite`, `*.mmdb` and their copies (`udns.db.1`, `udns.db-wal`, `udns.db_old`, `x.db.gz`); `*.dump`, `*.bak` and compressed `*.sql` (`.gz`, `.bz2`, `.xz`, `.zst`, `.zip`, `.7z`, `.lz4`), with their copies (`x.dump.1`, `x.sql.gz.1`); `*backup*` archived or compressed (`backup.tar`, `backup.tar.xz`, `backup.tgz`, `backup.zip`, `backup.7z`, `backup.zst`); encrypted files (`*.enc`, `*.age`, `*.gpg`, such as `backup.enc` or `backup.json.enc`) and `*backup*.asc` |
+| Logs, profiles, build output, editor copies | `*.log`, `*.prof`, `*.pprof`, `*.heapsnapshot` and their copies (`service.log.1`, `service.log.gz`, `service.log-20261212`, `cpu.prof.1`, `x.heapsnapshot.1`), `*.test`, `coverage.*`, `node_modules/`, `master.key~`, `.env.swp`, `#master.key#`, `.#master.key` |
 
 The `*.sql` migrations and the public keys (`id_rsa.pub`) are not left out. Code files whose name looks like a key
 (`id_rsa.go`, `foo.key.go`, `x.pem.ts`, `key.pem.md`) are versioned, and they reach the build from the source folders
 `cmd/`, `internal/` and `web/src/`: this holds for the extensions `.go`, `.ts`, `.tsx`, `.js`, `.css` and `.md`, in
 lower case.
+
+Some names are in neither file on purpose, because a legitimate file may have them, so Git versions them and they
+reach the build like any other file: `dump.sql` and `backup.sql` (the migrations are `*.sql`), any other `*.asc` (it
+may be a public key), a backup with no extension (`udns-backup-20261212`), and generic names of other tools, such as
+`acme.json`, `terraform.tfstate`, `core` or `*.pcap`. Keep such files out of the repository yourself, for instance in
+`tmp/`, which both files leave out.
 
 A folder or a file named `secrets` or `logs` stays out of Git and of the build, with everything in it, except in the
 source folders, at any depth, where these are legitimate names (`internal/x/secrets/`, `web/src/pages/logs/`). There,
@@ -122,9 +128,12 @@ A folder named like a secret, a database, a log or an editor copy (`internal/dd.
 `internal/coverage.d/`, `internal/x/secrets/node_modules/`) stays out of Git and of the build with everything in it,
 code files too.
 
-Two differences remain between the two files: `.env.example` is versioned but stays out of the build, and a code file
-named like a key elsewhere in `web/` (such as `web/foo.key.ts` or `web/x.log.ts`) is versioned but stays out of the
-build.
+Three differences remain between the two files, all of files that Git versions but that stay out of the build:
+`.env.example`; a code file named like a key elsewhere in `web/` (such as `web/foo.key.ts` or `web/x.log.ts`); and
+the files of a `.claude` folder outside the root other than its local files (such as `web/.claude/agents/x.md`):
+both files leave out `settings.local.json` and `worktrees/` of any `.claude` folder, and the build leaves out the
+whole folder. A `.vscode` folder stays out of both in any folder; Git keeps only the `.vscode/extensions.json` of the
+root, which is outside the build anyway.
 
 A test that needs a file with one of these names, such as a test certificate in `testdata/`, gets an exception with
 the full path at the end of both files, after every other pattern. In `.gitignore` the path starts with a slash:
@@ -137,8 +146,10 @@ the full path at the end of both files, after every other pattern. In `.gitignor
 !internal/<package>/testdata/server.crt
 ```
 
-An exception does not work inside a folder that Git ignores, such as `testdata/logs/` or a folder named `x.key/`: put
-the file in a folder with another name. gitleaks still checks the content of the file: see
+An exception does not work inside a folder that Git ignores, such as a `logs/` folder outside the source folders
+(`test/e2e/logs/`) or a folder named like a secret (`internal/<package>/testdata/x.key/`): put the file in a folder
+with another name. Inside `cmd/`, `internal/` and `web/src/`, a `logs/` or `secrets/` folder is not ignored, so an
+exception for `internal/<package>/testdata/logs/server.crt` works. gitleaks still checks the content of the file: see
 [Fake keys in tests](development.md#fake-keys-in-tests).
 
 The same exception is needed by the files of the next phases that tests or examples will most likely ship with one
@@ -147,7 +158,7 @@ of these names:
 | File | Caught by |
 |---|---|
 | An example environment file of an installation, such as `deploy/examples/udns.env` | `*.env` |
-| A test backup in `testdata/`, such as `backup.tar.gz`, `backup-1.zip` or `backup.tar.zst`, for the restore tests | `*backup*` archives |
+| A test backup in `testdata/`, such as `backup.tar.gz`, `backup-1.zip`, `backup.tar.zst` or an encrypted `backup.enc`, for the restore tests | `*backup*` archives, `*.enc`, `*.age`, `*.gpg` |
 | An expected output (golden file) in `testdata/`, such as `query.out`, `service.log` or a rotated `service.log.1` | `*.out`, `*.log`, `*.log.*` |
 | A test key or certificate (`server.crt`, `server.key`), a DNSSEC key pair of BIND (`K*.key`, `K*.private`) or a TSIG key file (`tsig.key`) | `*.crt`, `*.key`, `*.private` |
 | A test GeoIP base (`*.mmdb`) or a test database (`*.db`) | `*.mmdb`, `*.db` |

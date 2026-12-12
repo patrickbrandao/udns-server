@@ -2,17 +2,21 @@
 # valem em qualquer pasta e em qualquer caixa: cada letra aparece como [xX] (*.[kK][eE][yY]
 # é *.key), porque o Git no Linux e o Docker diferenciam maiúsculas de minúsculas.
 #
-# O .dockerignore repete os mesmos nomes, nos mesmos blocos e na mesma ordem, com duas
-# diferenças: o .env.example é versionado, mas fica fora do build; e as exceções dos arquivos
-# de código com nome de segredo (bloco próprio, abaixo) valem aqui em todo o repositório e lá
-# só em cmd/, internal/ e web/src/: no resto de web/, um arquivo como web/foo.key.ts é
-# versionado, mas fica fora do build.
+# O .dockerignore repete os mesmos nomes, nos mesmos blocos e na mesma ordem, com três
+# diferenças: o .env.example é versionado, mas fica fora do build; as exceções dos arquivos de
+# código com nome de segredo (bloco próprio, abaixo) valem aqui em todo o repositório e lá só
+# em cmd/, internal/ e web/src/: no resto de web/, um arquivo como web/foo.key.ts é versionado,
+# mas fica fora do build; e de uma pasta .claude fora da raiz, aqui só os arquivos locais ficam
+# fora (settings.local.json, worktrees/), e lá a pasta inteira: web/.claude/agents/x.md é
+# versionado, mas fica fora do build. A pasta .vscode fica fora nos dois em qualquer pasta (aqui,
+# menos o .vscode/extensions.json da raiz, que não entra no build).
 #
 # Uma pasta com nome de segredo, banco, log, cache ou cópia de editor (internal/dd.key/,
 # cmd/dd.db/, internal/coverage.d/, internal/x/secrets/node_modules/) fica fora com tudo o que
-# houver dentro, também os arquivos de código: o Git não entra numa pasta ignorada. O Docker entra, e lá as exceções dos arquivos de código trariam de volta os que
-# estão dentro dela; por isso o .dockerignore tem um bloco a mais, no fim, que repete os
-# mesmos nomes como pastas. Os dois arquivos deixam fora as mesmas pastas.
+# houver dentro, também os arquivos de código: o Git não entra numa pasta ignorada. O Docker
+# entra, e lá as exceções dos arquivos de código trariam de volta os que estão dentro dela; por
+# isso o .dockerignore tem um bloco a mais, no fim, que repete os mesmos nomes como pastas. Os
+# dois arquivos deixam fora as mesmas pastas.
 #
 # Arquivo de teste com nome de segredo (uma chave ou um certificado de teste em testdata/):
 # ganha exceção com o caminho completo no bloco do fim deste arquivo e no fim do
@@ -133,8 +137,8 @@
 *.[dD][eE][rR].*
 
 # --- Tokens e arquivos de acesso ---
-# *.token and its copies (x.token.old), .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd, .npmrc, .dockercfg,
-# kubeconfig, *.ovpn
+# *.token e as cópias (x.token.old), .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd,
+# .npmrc, .dockercfg, kubeconfig, *.ovpn
 *.[tT][oO][kK][eE][nN]
 *.[tT][oO][kK][eE][nN].*
 .[nN][eE][tT][rR][cC]
@@ -150,26 +154,34 @@
 !/web/.npmrc
 
 # --- Dados e volumes locais ---
-# *.db, *.sqlite, *.sqlite3, *.mmdb e as cópias com sufixo (udns.db.old, udns.db.1, x.db.gz) ou
-# com hífen (udns.db-wal, udns.db-shm, udns.db-journal, udns.db-20261212)
+# *.db, *.sqlite, *.sqlite3, *.mmdb e as cópias com sufixo (udns.db.old, udns.db.1, x.db.gz),
+# com hífen (udns.db-wal, udns.db-shm, udns.db-journal, udns.db-20261212) ou com sublinhado
+# (udns.db_old)
 /data/
 /volumes/
 *.[dD][bB]
 *.[dD][bB].*
 *.[dD][bB]-*
+*.[dD][bB]_*
 *.[sS][qQ][lL][iI][tT][eE]
 *.[sS][qQ][lL][iI][tT][eE].*
 *.[sS][qQ][lL][iI][tT][eE]-*
+*.[sS][qQ][lL][iI][tT][eE]_*
 *.[sS][qQ][lL][iI][tT][eE]3
 *.[sS][qQ][lL][iI][tT][eE]3.*
 *.[sS][qQ][lL][iI][tT][eE]3-*
+*.[sS][qQ][lL][iI][tT][eE]3_*
 *.[mM][mM][dD][bB]
 *.[mM][mM][dD][bB].*
+*.[mM][mM][dD][bB]-*
+*.[mM][mM][dD][bB]_*
 
 # --- Dumps e backups ---
-# *.dump, *.sql comprimido (gz, bz2, xz, zst), *.bak e as cópias com sufixo (x.dump.1,
-# x.sql.gz.1, x.bak.old); *backup* empacotado ou comprimido (backup.tar, backup.tar.xz,
-# backup.tgz, backup.zip, backup.7z, backup.gz, backup.zst e semelhantes).
+# *.dump, *.sql comprimido (gz, bz2, xz, zst, zip, 7z, lz4), *.bak e as cópias com sufixo
+# (x.dump.1, x.sql.gz.1, x.bak.old); *backup* empacotado ou comprimido (backup.tar,
+# backup.tar.xz, backup.tgz, backup.zip, backup.7z, backup.gz, backup.zst e semelhantes);
+# arquivos cifrados, de backup ou não (*.enc, *.age, *.gpg: backup.enc, backup.json.enc,
+# secring.gpg) e *backup*.asc. Só *backup*.asc: um *.asc pode ser chave pública.
 # As migrações *.sql ficam.
 *.[dD][uU][mM][pP]
 *.[dD][uU][mM][pP].*
@@ -181,6 +193,12 @@
 *.[sS][qQ][lL].[xX][zZ].*
 *.[sS][qQ][lL].[zZ][sS][tT]
 *.[sS][qQ][lL].[zZ][sS][tT].*
+*.[sS][qQ][lL].[zZ][iI][pP]
+*.[sS][qQ][lL].[zZ][iI][pP].*
+*.[sS][qQ][lL].7[zZ]
+*.[sS][qQ][lL].7[zZ].*
+*.[sS][qQ][lL].[lL][zZ]4
+*.[sS][qQ][lL].[lL][zZ]4.*
 *.[bB][aA][kK]
 *.[bB][aA][kK].*
 *[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR]
@@ -198,18 +216,24 @@
 *[bB][aA][cC][kK][uU][pP]*.[xX][zZ]
 *[bB][aA][cC][kK][uU][pP]*.[zZ][sS][tT]
 *[bB][aA][cC][kK][uU][pP]*.[lL][zZ]4
+*.[eE][nN][cC]
+*.[aA][gG][eE]
+*.[gG][pP][gG]
+*[bB][aA][cC][kK][uU][pP]*.[aA][sS][cC]
 /backups/
 
 # --- Logs, traces e debug ---
-# *.log, *.prof, *.pprof e as cópias com sufixo, como as que um logrotate deixa
-# (service.log.1, service.log.gz, cpu.prof.1)
+# *.log, *.prof, *.pprof, *.heapsnapshot e as cópias com sufixo, como as que um logrotate
+# deixa (service.log.1, service.log.gz, service.log-20261212, cpu.prof.1, x.heapsnapshot.1)
 *.[lL][oO][gG]
 *.[lL][oO][gG].*
+*.[lL][oO][gG]-*
 *.[pP][rR][oO][fF]
 *.[pP][rR][oO][fF].*
 *.[pP][pP][rR][oO][fF]
 *.[pP][pP][rR][oO][fF].*
 *.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT]
+*.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT].*
 
 # --- Go ---
 /bin/
@@ -248,10 +272,11 @@ node_modules/
 # --- IDE, editores e sistema operacional ---
 # Cópias de editor nunca são versionadas: master.key~, .env~, .master.key.swp, #master.key#
 # (cópia automática do Emacs) e .#master.key (trava do Emacs). O \ diz ao Git que o # não
-# começa um comentário.
+# começa um comentário. A pasta .vscode fica fora em qualquer pasta; da raiz, volta só o
+# extensions.json.
 .idea/
-.vscode/*
-!.vscode/extensions.json
+**/.vscode/*
+!/.vscode/extensions.json
 *~
 *.[sS][wW][oOpP]
 \#*#
@@ -260,8 +285,9 @@ node_modules/
 Thumbs.db
 
 # --- Configuração pessoal de agentes ---
-.claude/settings.local.json
-.claude/worktrees/
+# Em qualquer pasta. O resto da pasta .claude é versionado (.claude/agents/).
+**/.claude/settings.local.json
+**/.claude/worktrees/
 CLAUDE.local.md
 
 # --- Material local e pastas que não devem existir ---

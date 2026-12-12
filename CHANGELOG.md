@@ -142,3 +142,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   secret (`internal/dd.key/`) now stay out of the build too, as Git already ignored them; and a folder left out only
   by the global ignore file or `.git/info/exclude` no longer comes back in `cmd/`, `internal/` and `web/src/`, except
   inside folders named `secrets` or `logs`.
+- Docker and Git: logs rotated with a date (`service.log-20261212`), copies of heap snapshots (`x.heapsnapshot.1`),
+  `*.sql` compressed with zip, 7z or lz4, copies of databases with an underscore (`udns.db_old`), encrypted files
+  (`*.enc`, `*.age`, `*.gpg`, such as `backup.enc`) and `*backup*.asc` stay out of Git and of the build context, in
+  any case; Git now ignores `.vscode/` and the local files of `.claude/` in every folder, as the build already did.

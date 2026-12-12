@@ -24,11 +24,15 @@
 # match in any case: each letter is written as [xX] (**/*.[kK][eE][yY] is **/*.key),
 # because Docker and Git on Linux tell upper case from lower case.
 #
-# .gitignore has the same names, in the same blocks and in the same order, with two
-# differences: .env.example is versioned but stays out of the build; and the exceptions for
-# code files named like a secret (their own block, below) apply there to the whole
-# repository and here only to cmd/, internal/ and web/src/: in the rest of web/, a file such
-# as web/foo.key.ts is versioned but stays out of the build.
+# .gitignore has the same names, in the same blocks and in the same order, with three
+# differences: .env.example is versioned but stays out of the build; the exceptions for code
+# files named like a secret (their own block, below) apply there to the whole repository and
+# here only to cmd/, internal/ and web/src/: in the rest of web/, a file such as
+# web/foo.key.ts is versioned but stays out of the build; and of a .claude folder outside the
+# root, Git leaves out only the local files (settings.local.json, worktrees/) and this file
+# the whole folder: web/.claude/agents/x.md is versioned but stays out of the build. A .vscode
+# folder stays out of both in any folder (in Git, except the root .vscode/extensions.json,
+# which does not reach the build).
 #
 # A folder named like a secret, a database, a log, a cache or an editor copy (internal/dd.key/,
 # cmd/dd.db/, internal/coverage.d/, internal/x/secrets/node_modules/) stays out with everything
@@ -129,8 +133,8 @@
 **/*.[cC][eE][rR].*
 **/*.[dD][eE][rR].*
 
-# Tokens and access files: *.token and its copies (x.token.old), .netrc, .pgpass, .git-credentials, htpasswd, .htpasswd,
-# .dockercfg, kubeconfig, *.ovpn, .npmrc
+# Tokens and access files: *.token and its copies (x.token.old), .netrc, .pgpass,
+# .git-credentials, htpasswd, .htpasswd, .dockercfg, kubeconfig, *.ovpn, .npmrc
 **/*.[tT][oO][kK][eE][nN]
 **/*.[tT][oO][kK][eE][nN].*
 **/.[nN][eE][tT][rR][cC]
@@ -148,22 +152,30 @@
 
 # Local data (the folders /data, /volumes, /backups and /tmp of the root are already out):
 # *.db, *.sqlite, *.sqlite3, *.mmdb and the copies with a suffix (udns.db.old, udns.db.1,
-# x.db.gz) or a hyphen (udns.db-wal, udns.db-shm, udns.db-journal, udns.db-20261212)
+# x.db.gz), a hyphen (udns.db-wal, udns.db-shm, udns.db-journal, udns.db-20261212) or an
+# underscore (udns.db_old)
 **/*.[dD][bB]
 **/*.[dD][bB].*
 **/*.[dD][bB]-*
+**/*.[dD][bB]_*
 **/*.[sS][qQ][lL][iI][tT][eE]
 **/*.[sS][qQ][lL][iI][tT][eE].*
 **/*.[sS][qQ][lL][iI][tT][eE]-*
+**/*.[sS][qQ][lL][iI][tT][eE]_*
 **/*.[sS][qQ][lL][iI][tT][eE]3
 **/*.[sS][qQ][lL][iI][tT][eE]3.*
 **/*.[sS][qQ][lL][iI][tT][eE]3-*
+**/*.[sS][qQ][lL][iI][tT][eE]3_*
 **/*.[mM][mM][dD][bB]
 **/*.[mM][mM][dD][bB].*
+**/*.[mM][mM][dD][bB]-*
+**/*.[mM][mM][dD][bB]_*
 
-# Dumps and backups: *.dump, compressed *.sql (gz, bz2, xz, zst), *.bak and the copies with
-# a suffix (x.dump.1, x.sql.gz.1, x.bak.old); *backup* archived or compressed (backup.tar,
-# backup.tar.xz, backup.tgz, backup.zip, backup.7z, backup.gz, backup.zst and the like).
+# Dumps and backups: *.dump, compressed *.sql (gz, bz2, xz, zst, zip, 7z, lz4), *.bak and the
+# copies with a suffix (x.dump.1, x.sql.gz.1, x.bak.old); *backup* archived or compressed
+# (backup.tar, backup.tar.xz, backup.tgz, backup.zip, backup.7z, backup.gz, backup.zst and the
+# like); encrypted files, backups or not (*.enc, *.age, *.gpg: backup.enc, backup.json.enc,
+# secring.gpg) and *backup*.asc. Only *backup*.asc: an *.asc may be a public key.
 # The *.sql migrations get in.
 **/*.[dD][uU][mM][pP]
 **/*.[dD][uU][mM][pP].*
@@ -175,6 +187,12 @@
 **/*.[sS][qQ][lL].[xX][zZ].*
 **/*.[sS][qQ][lL].[zZ][sS][tT]
 **/*.[sS][qQ][lL].[zZ][sS][tT].*
+**/*.[sS][qQ][lL].[zZ][iI][pP]
+**/*.[sS][qQ][lL].[zZ][iI][pP].*
+**/*.[sS][qQ][lL].7[zZ]
+**/*.[sS][qQ][lL].7[zZ].*
+**/*.[sS][qQ][lL].[lL][zZ]4
+**/*.[sS][qQ][lL].[lL][zZ]4.*
 **/*.[bB][aA][kK]
 **/*.[bB][aA][kK].*
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR]
@@ -192,16 +210,23 @@
 **/*[bB][aA][cC][kK][uU][pP]*.[xX][zZ]
 **/*[bB][aA][cC][kK][uU][pP]*.[zZ][sS][tT]
 **/*[bB][aA][cC][kK][uU][pP]*.[lL][zZ]4
+**/*.[eE][nN][cC]
+**/*.[aA][gG][eE]
+**/*.[gG][pP][gG]
+**/*[bB][aA][cC][kK][uU][pP]*.[aA][sS][cC]
 
-# Logs, traces and debug: *.log, *.prof, *.pprof and the copies with a suffix, such as the
-# ones a logrotate leaves (service.log.1, service.log.gz, cpu.prof.1)
+# Logs, traces and debug: *.log, *.prof, *.pprof, *.heapsnapshot and the copies with a suffix,
+# such as the ones a logrotate leaves (service.log.1, service.log.gz, service.log-20261212,
+# cpu.prof.1, x.heapsnapshot.1)
 **/*.[lL][oO][gG]
 **/*.[lL][oO][gG].*
+**/*.[lL][oO][gG]-*
 **/*.[pP][rR][oO][fF]
 **/*.[pP][rR][oO][fF].*
 **/*.[pP][pP][rR][oO][fF]
 **/*.[pP][pP][rR][oO][fF].*
 **/*.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT]
+**/*.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT].*
 
 # Go output
 **/*.[tT][eE][sS][tT]
@@ -343,14 +368,19 @@ web/coverage
 **/*.[dD][bB]/**
 **/*.[dD][bB].*/**
 **/*.[dD][bB]-*/**
+**/*.[dD][bB]_*/**
 **/*.[sS][qQ][lL][iI][tT][eE]/**
 **/*.[sS][qQ][lL][iI][tT][eE].*/**
 **/*.[sS][qQ][lL][iI][tT][eE]-*/**
+**/*.[sS][qQ][lL][iI][tT][eE]_*/**
 **/*.[sS][qQ][lL][iI][tT][eE]3/**
 **/*.[sS][qQ][lL][iI][tT][eE]3.*/**
 **/*.[sS][qQ][lL][iI][tT][eE]3-*/**
+**/*.[sS][qQ][lL][iI][tT][eE]3_*/**
 **/*.[mM][mM][dD][bB]/**
 **/*.[mM][mM][dD][bB].*/**
+**/*.[mM][mM][dD][bB]-*/**
+**/*.[mM][mM][dD][bB]_*/**
 **/*.[dD][uU][mM][pP]/**
 **/*.[dD][uU][mM][pP].*/**
 **/*.[sS][qQ][lL].[gG][zZ]/**
@@ -361,6 +391,12 @@ web/coverage
 **/*.[sS][qQ][lL].[xX][zZ].*/**
 **/*.[sS][qQ][lL].[zZ][sS][tT]/**
 **/*.[sS][qQ][lL].[zZ][sS][tT].*/**
+**/*.[sS][qQ][lL].[zZ][iI][pP]/**
+**/*.[sS][qQ][lL].[zZ][iI][pP].*/**
+**/*.[sS][qQ][lL].7[zZ]/**
+**/*.[sS][qQ][lL].7[zZ].*/**
+**/*.[sS][qQ][lL].[lL][zZ]4/**
+**/*.[sS][qQ][lL].[lL][zZ]4.*/**
 **/*.[bB][aA][kK]/**
 **/*.[bB][aA][kK].*/**
 **/*[bB][aA][cC][kK][uU][pP]*.[tT][aA][rR]/**
@@ -378,13 +414,19 @@ web/coverage
 **/*[bB][aA][cC][kK][uU][pP]*.[xX][zZ]/**
 **/*[bB][aA][cC][kK][uU][pP]*.[zZ][sS][tT]/**
 **/*[bB][aA][cC][kK][uU][pP]*.[lL][zZ]4/**
+**/*.[eE][nN][cC]/**
+**/*.[aA][gG][eE]/**
+**/*.[gG][pP][gG]/**
+**/*[bB][aA][cC][kK][uU][pP]*.[aA][sS][cC]/**
 **/*.[lL][oO][gG]/**
 **/*.[lL][oO][gG].*/**
+**/*.[lL][oO][gG]-*/**
 **/*.[pP][rR][oO][fF]/**
 **/*.[pP][rR][oO][fF].*/**
 **/*.[pP][pP][rR][oO][fF]/**
 **/*.[pP][pP][rR][oO][fF].*/**
 **/*.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT]/**
+**/*.[hH][eE][aA][pP][sS][nN][aA][pP][sS][hH][oO][tT].*/**
 **/*.[tT][eE][sS][tT]/**
 **/*.[oO][uU][tT]/**
 **/[cC][oO][vV][eE][rR][aA][gG][eE].*/**
