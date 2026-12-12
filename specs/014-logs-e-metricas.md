@@ -25,6 +25,8 @@ ataque.
 - **Fila geral:** serviço, consultas e debug. Capacidade de 65536 registros.
 - **Fila de segurança:** login, permissões, TSIG, sincronização recusada e auditoria. Capacidade de 4096 registros.
 - Escrever na fila nunca bloqueia. Com ela cheia, o registro novo é descartado e contado.
+- Cada fila tem também um teto de memória, e um registro tem no máximo 64 KiB (D-0053). O que passa do teto é
+  descartado e contado; o registro maior é cortado, com marca.
 - Cada destino tem a própria fila de saída: um destino lento não atrasa os outros.
 - Ao encerrar, o servidor descarrega as filas por até 5 segundos.
 - Auditoria e registros de acesso também são gravados no banco, por caminho próprio, e não dependem destas filas.

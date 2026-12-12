@@ -86,6 +86,11 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - nenhuma escrita na saída de erro pode atrasar o encerramento além do prazo;
   - um destino de log em arquivo que não pode ser aberto na partida impede o início, com código 1; destino de rede
     fora do ar não impede.
+- **Limites de memória dos logs (2026-12-12, tarefa 015):** um registro de log tem no máximo 64 KiB e é cortado com a
+  marca `"truncated":true`. Cada fila tem, além da capacidade em registros de specs/014, um teto de memória; o que não
+  cabe é descartado e contado. O teto da fila geral é de 64 MiB, para que os 65536 registros de specs/014 caibam com
+  registros de até 1 KiB; o da fila de segurança é de 4 MiB. Em syslog por UDP a mensagem tem no máximo 2048 bytes.
+  Nomes de campo que indicam segredo são redigidos; chave repetida ou reservada é renomeada.
 
 ## Motivo
 

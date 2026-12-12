@@ -25,6 +25,11 @@ Achados da revisão do commit `4ea3d5a` cujo comportamento está em `internal/lo
    registros presos, a mensagem final do `serve` disse "0 records dropped". Antes de `Shutdown` devolver, os registros
    abandonados nas filas contam como descartados, de modo que escritos + descartados = aceitos. Sem mudar a assinatura
    usada por `cmd/udns-server`.
+3. **Capacidade da fila geral.** A tarefa 015 pôs um teto de 16 MiB na fila geral; com registros de consulta típicos
+   (cerca de 700 bytes contados) cabem perto de 24 mil, menos que os 65536 de specs/014. Regra (D-0053): o teto da
+   fila geral é de 64 MiB, para que 65536 registros de até 1 KiB caibam. Um teste enche a fila com 65536 registros de
+   consulta típicos e confere que nenhum é descartado por memória. `docs/logging.md` traz os tetos novos e o total com
+   todos os destinos travados.
 
 ## Critérios de aceite
 
