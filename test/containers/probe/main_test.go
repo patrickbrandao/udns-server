@@ -113,7 +113,16 @@ func TestRunScan(t *testing.T) {
 	if r := find(t, recs, "resolve", "localhost"); !r.OK {
 		t.Errorf("localhost does not resolve: %+v", r)
 	}
-	find(t, recs, "mqueue", "")
+	// On Linux the scan runs the IPC checks, and does not only report that it did not (task 066).
+	sysv := ""
+	if runtime.GOOS == "linux" {
+		sysv = "shmget"
+	}
+	for _, r := range []record{find(t, recs, "mqueue", ""), find(t, recs, "sysv", sysv)} {
+		if tested := !strings.HasPrefix(r.Detail, notTested); tested != (runtime.GOOS == "linux") {
+			t.Errorf("IPC tested by the scan on %s = %v: %+v", runtime.GOOS, tested, r)
+		}
+	}
 	find(t, recs, "mode", "/etc")
 	if r := find(t, recs, "write", "/rw"); !r.OK {
 		t.Errorf("/rw = %+v", r)

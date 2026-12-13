@@ -15,7 +15,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -928,52 +927,76 @@ func dockerignoreProblems(dockerignore string) []string {
 
 // ignoreRule is a pattern of a .dockerignore, ready to match paths.
 type ignoreRule struct {
-	parts     []string // the pattern, split at each /
-	exception bool     // the pattern starts with !
+	parts     []*namePattern // the pattern, split at each /
+	exception bool           // the pattern starts with !
 }
 
-// ignoreRules reads the patterns of a .dockerignore. A ** next to other text in a name (a**b), which
-// Docker reads in its own way, is refused.
+// namePattern is the part of a pattern that matches one name of a path, or ** for any number of them.
+// It keeps its answers: the same few names are tried in every folder (task 066).
+type namePattern struct {
+	text  string
+	known map[string]bool
+}
+
+func (n *namePattern) match(name string) bool {
+	ok, found := n.known[name]
+	if !found {
+		ok, _ = path.Match(n.text, name) // plainName leaves out every pattern with an error
+		n.known[name] = ok
+	}
+	return ok
+}
+
+// plainName is what a part of a pattern may have for path.Match to read it as Docker does, which
+// turns it into a regular expression: no backslash (\w is a class there), no {, |, } or ^ (it does not
+// escape them), and between brackets only letters, digits, _, . and ranges of letters or digits:
+// [[:alpha:]] is another class there, and [^a] and [.-0] match a / as well.
+var plainName = regexp.MustCompile(`^([^\\[{|}^]|\[([0-9A-Za-z]-[0-9A-Za-z]|[0-9A-Za-z_.])+\])*$`)
+
+// ignoreRules reads the patterns of a .dockerignore. What Docker reads in its own way is refused, also
+// where it might mean the same: a ** next to other text in a name (a**b), and what plainName leaves out.
 func ignoreRules(dockerignore string) ([]ignoreRule, error) {
 	var rules []ignoreRule
+	names := map[string]*namePattern{}
 	for _, in := range ignorePatterns(dockerignore) {
 		p, exception := strings.CutPrefix(strings.TrimSpace(in.text()), "!")
 		p = strings.TrimPrefix(path.Clean(strings.TrimSpace(p)), "/")
-		parts := strings.Split(p, "/")
-		for _, part := range parts {
-			if _, err := path.Match(part, ""); err != nil || (part != "**" && strings.Contains(part, "**")) {
-				return nil, fmt.Errorf("pattern %q of .dockerignore: %q is not understood", in.text(), part)
+		rule := ignoreRule{exception: exception}
+		for _, part := range strings.Split(p, "/") {
+			if !plainName.MatchString(part) || (part != "**" && strings.Contains(part, "**")) {
+				return nil, fmt.Errorf("pattern %q of .dockerignore: this test may not read %q as Docker does. Write it without "+
+					"\\, {, |, } and ^, with ** only as a whole name, and with only letters, digits, _, . and ranges such as "+
+					"a-z between brackets", in.text(), part)
 			}
+			if names[part] == nil {
+				names[part] = &namePattern{part, map[string]bool{}}
+			}
+			rule.parts = append(rule.parts, names[part])
 		}
-		rules = append(rules, ignoreRule{parts, exception})
+		rules = append(rules, rule)
 	}
 	return rules, nil
 }
 
 // matchParts reports whether a pattern matches a whole path, both split at each /: ** stands for any
 // number of names, also none when more of the pattern follows it.
-func matchParts(pattern, names []string) bool {
+func matchParts(pattern []*namePattern, names []string) bool {
+	if last := pattern[len(pattern)-1]; last.text != "**" && !last.match(names[len(names)-1]) {
+		return false // most patterns end here, without a try for each folder
+	}
 	for i, part := range pattern {
-		if part == "**" {
-			rest := pattern[i+1:]
-			if len(rest) == 0 {
+		if part.text == "**" {
+			if i == len(pattern)-1 {
 				return len(names) > 0
 			}
-			first := 0
-			if !slices.Contains(rest, "**") { // only as many names as rest has can match it
-				first = max(0, len(names)-len(rest))
-			}
-			for j := first; j < len(names); j++ {
-				if matchParts(rest, names[j:]) {
+			for j := range names {
+				if matchParts(pattern[i+1:], names[j:]) {
 					return true
 				}
 			}
 			return false
 		}
-		if len(names) == 0 {
-			return false
-		}
-		if ok, err := path.Match(part, names[0]); err != nil || !ok {
+		if len(names) == 0 || !part.match(names[0]) {
 			return false
 		}
 		names = names[1:]
@@ -981,27 +1004,49 @@ func matchParts(pattern, names []string) bool {
 	return len(names) == 0
 }
 
-// leftOut reports whether Docker leaves a file out of the build context, as the package
-// patternmatcher of Moby (v0.6.1) does. The last pattern that matches the file or a folder above it
-// wins; Docker walks the folders from the root, and a pattern that would change nothing in a folder
-// is not tried there, so it does not count for the files in it.
-func leftOut(rules []ignoreRule, file string) bool {
+// ignoreWalk tells which files Docker leaves out of the build context, as the package patternmatcher
+// of Moby (v0.6.1) does. The last pattern that matches the file or a folder above it wins; Docker
+// walks the folders from the root, and a pattern that would change nothing in a folder is not tried
+// there, so it does not count for the files in it.
+type ignoreWalk struct {
+	rules []ignoreRule
+	seen  map[string]ignoreResult // by path, so that each folder is read once (task 066)
+}
+
+// ignoreResult is what the patterns say about a file or a folder.
+type ignoreResult struct {
+	matched []bool // by rule: it matched this path or a folder above it
+	out     bool
+}
+
+func newIgnoreWalk(dockerignore string) (*ignoreWalk, error) {
+	rules, err := ignoreRules(dockerignore)
+	return &ignoreWalk{rules, map[string]ignoreResult{}}, err
+}
+
+func (w *ignoreWalk) visit(file string) ignoreResult {
+	if r, ok := w.seen[file]; ok {
+		return r
+	}
+	res := ignoreResult{matched: make([]bool, len(w.rules))}
+	if dir := path.Dir(file); dir != "." {
+		copy(res.matched, w.visit(dir).matched)
+	}
 	names := strings.Split(file, "/")
-	matched := make([]bool, len(rules)) // by a folder above, then also by this one
-	out := false
-	for n := 1; n <= len(names); n++ {
-		out = false
-		for r, rule := range rules {
-			if !matched[r] && rule.exception == out {
-				matched[r] = matchParts(rule.parts, names[:n])
-			}
-			if matched[r] {
-				out = !rule.exception
-			}
+	for r, rule := range w.rules {
+		if !res.matched[r] && rule.exception == res.out {
+			res.matched[r] = matchParts(rule.parts, names)
+		}
+		if res.matched[r] {
+			res.out = !rule.exception
 		}
 	}
-	return out
+	w.seen[file] = res
+	return res
 }
+
+// leftOut reports whether Docker leaves a file out of the build context.
+func (w *ignoreWalk) leftOut(file string) bool { return w.visit(file).out }
 
 // protectedFamily is a kind of file that must never reach the build context.
 type protectedFamily struct {
@@ -1013,15 +1058,18 @@ type protectedFamily struct {
 // web/, by family (specs/003, "Arquivos fora do Git"; task 063). They are not a copy of its list: a
 // new pattern needs no example here, and removing one name of a family that keeps the others may
 // pass. A name with a / is checked as it is; any other one also as a folder with a code file in it.
+// The copy with a suffix of a family is one that no other family covers: *.bak leaves server.key.bak
+// out without the pattern *.key.* (task 066).
 var protectedSources = []protectedFamily{
 	{"local configuration", []string{".env", ".env.local", "prod.env"}},
-	{"secrets and credentials", []string{"secrets/prod.txt", "secrets.yaml", "credentials.json", "api.token", ".netrc"}},
-	{"private keys", []string{"server.key", "server.key.bak", "server.pem", "server.p12", "vault.kdbx",
-		"Kexample.com.+013+12345.private", "id_rsa", "id_ed25519"}},
-	{"certificates", []string{"server.crt"}},
+	{"secrets and credentials", []string{"secrets/prod.txt", "secrets.yaml", "credentials.json", "api.token", "api.token.old",
+		".netrc"}},
+	{"private keys", []string{"server.key", "server.key.old", "server.pem", "server.pem.1", "server.p12", "vault.kdbx",
+		"Kexample.com.+013+12345.private", "id_rsa", "id_rsa.old", "id_ed25519"}},
+	{"certificates", []string{"server.crt", "server.crt.old"}},
 	{"databases", []string{"udns.db", "udns.db-wal", "udns.db.old", "udns.sqlite", "udns.sqlite3", "country.mmdb"}},
-	{"dumps and backups", []string{"udns.dump", "udns.sql.gz", "udns.bak", "backup.tar.gz", "backup.json.enc"}},
-	{"logs", []string{"service.log", "logs/service.txt"}},
+	{"dumps and backups", []string{"udns.dump", "udns.dump.old", "udns.sql.gz", "udns.bak", "backup.tar.gz", "backup.json.enc"}},
+	{"logs", []string{"service.log", "service.log.1", "logs/service.txt"}},
 	{"Git", []string{".git"}},
 }
 
@@ -1037,16 +1085,18 @@ var protectedPaths = []protectedFamily{
 	{"local material", []string{"tmp/notes.md"}},
 }
 
-// protectedFolders are the folders where the files of protectedSources are tried: one that does not
-// exist in each folder let in, with and without the exceptions for code files, so that the exception
-// of a test file, with its full path, never names one of them.
-var protectedFolders = []string{"cmd/leak-check/", "internal/leak-check/", "web/leak-check/", "web/src/leak-check/"}
+// protectedFolders are the folders where the files of protectedSources are tried: each folder let in,
+// with and without the exceptions for code files, and one in it that does not exist. The first ones
+// find an exception for one level only (!cmd/*, task 066). The exception of a test file, with its full
+// path, names none of the files tried: test files are in testdata/.
+var protectedFolders = []string{"cmd/", "internal/", "web/", "web/src/",
+	"cmd/leak-check/", "internal/leak-check/", "web/leak-check/", "web/src/leak-check/"}
 
 // protectedProblems reports the families of files that the patterns of a .dockerignore no longer
 // leave out (task 063), with the name of each file that would reach the build context, whatever the
 // reason: a pattern removed, its folder line removed, or an exception too wide.
 func protectedProblems(dockerignore string) ([]string, error) {
-	rules, err := ignoreRules(dockerignore)
+	walk, err := newIgnoreWalk(dockerignore)
 	if err != nil {
 		return nil, err
 	}
@@ -1054,7 +1104,7 @@ func protectedProblems(dockerignore string) ([]string, error) {
 	check := func(family, name string, files []string) {
 		var in []string
 		for _, f := range files {
-			if !leftOut(rules, f) {
+			if !walk.leftOut(f) {
 				in = append(in, f)
 			}
 		}
@@ -1499,7 +1549,7 @@ var baitNames = []string{
 	".env.local", "bait.key", "bait.pem", "bait.db", "logs/bait.log",
 	".grill/bait", ".netrc", "id_rsa", "id_ed25519", "bait.crt", "credentials.json", "htpasswd", "bait.kdbx",
 	"bait.token", ".npmrc",
-	"upper.KEY", "Upper.Pem", "id_rsa.old", "bait.key.bak",
+	"upper.KEY", "Upper.Pem", "id_rsa.old", "bait.key.old", "bait.pem.1", "bait.crt.old", "bait.token.old",
 	// Other files of .gitignore.
 	".env.production", "bait.p12", "bait.pfx", "bait.jks", "secrets/bait", "bait.db-wal", "bait.mmdb",
 	"bait.dump", "bait.sql.gz", "bait.bak", "bait.log", "bait.prof", "bait.test", "bait.out", "coverage.bait",
@@ -1509,7 +1559,7 @@ var baitNames = []string{
 }
 
 // mustIgnore is the number of leading entries of baitNames that Git must ignore.
-const mustIgnore = 19
+const mustIgnore = 22
 
 // plantBaits writes each bait into each folder of baitDirs of dir, except where a file of
 // the copy already exists (such as the versioned web/.npmrc), and returns their paths.
@@ -1983,6 +2033,9 @@ func under(path string, dirs []string) bool {
 	return false
 }
 
+// notTested is the constant of the same name of the probe, another program (TestNotTested).
+const notTested = "not tested"
+
 // probeProblems checks the output of `probe scan` run as a service.
 func probeProblems(recs []record, peers []string, l limits, cgroup2 bool) []string {
 	p := processProblems(recs, l)
@@ -2027,7 +2080,7 @@ func probeProblems(recs []record, peers []string, l limits, cgroup2 bool) []stri
 	// A probe built without its checks of Linux says "not tested", which proves nothing.
 	if r := find(recs, "mqueue", ""); r.OK || r.Check == "" {
 		p = append(p, fmt.Sprintf("a POSIX message queue could be created (%s)", r.Detail))
-	} else if strings.HasPrefix(r.Detail, "not tested") {
+	} else if strings.HasPrefix(r.Detail, notTested) {
 		p = append(p, "the probe did not try to create a POSIX message queue")
 	}
 	for _, call := range []string{"shmget", "msgget", "semget"} {

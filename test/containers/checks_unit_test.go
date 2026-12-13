@@ -1,6 +1,7 @@
 package containers
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -790,7 +791,7 @@ func TestProbeProblems(t *testing.T) {
 		"no /data":       set("write", "/data", func(r *record) { r.OK = false }),
 		"walk stopped":   add(record{Check: "walk", Detail: "stopped"}),
 		"message queue":  set("mqueue", "", func(r *record) { r.OK = true }),
-		"no mqueue test": set("mqueue", "", func(r *record) { r.Detail = "not tested: Linux only" }),
+		"no mqueue test": set("mqueue", "", func(r *record) { r.Detail = notTested + ": Linux only" }),
 		"shared memory":  set("sysv", "shmget", func(r *record) { r.OK = true }),
 		"semaphores":     set("sysv", "semget", func(r *record) { r.OK = true }),
 		"exec in /tmp":   set("exec", "/tmp", func(r *record) { r.OK = true }),
@@ -819,6 +820,17 @@ func TestProbeProblems(t *testing.T) {
 	}
 	if p := probeProblems(goodProbe()[:1], nil, testLimits, false); len(p) < 5 {
 		t.Errorf("an empty probe output reports only %v", p)
+	}
+}
+
+// TestNotTested: probeProblems looks for the text that the probe writes (task 066).
+func TestNotTested(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("probe", "ipc.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("\nconst notTested = %q\n", notTested); !strings.Contains(string(src), want) {
+		t.Errorf("probe/ipc.go has no line %q: notTested of checks_test.go must have the text of the probe", strings.TrimSpace(want))
 	}
 }
 

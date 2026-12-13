@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -34,7 +35,7 @@ func TestWantDockerignore(t *testing.T) {
 // TestLeftOut: the patterns are read as Docker reads them. The expected values are what
 // docker buildx build exported for the same .dockerignore and files (BuildKit 0.35.1).
 func TestLeftOut(t *testing.T) {
-	rules, err := ignoreRules(`*
+	walk, err := newIgnoreWalk(`*
 !go.mod
 !cmd
 !/web/
@@ -48,6 +49,9 @@ web/dist
 **/*.[kK]ey/**
 **/a+b/**
 !cmd/testdata/server.key
+cmd/**/draft.md
+  !cmd/a/draft.md
+! cmd/b/draft.md
 `)
 	if err != nil {
 		t.Fatal(err)
@@ -74,18 +78,26 @@ web/dist
 		"web/src/dist/index.html":         false,
 		"cmd/a+b/x.txt":                   true,
 		"cmd/aab/x.txt":                   false,
+		"cmd/b/a+b":                       false, // the last ** of **/a+b/** stands for one name at least
+		"cmd/draft.md":                    true,  // the ** of cmd/**/draft.md, for none here
+		"cmd/c/d/draft.md":                true,
+		"cmd/a/draft.md":                  false, // spaces before the !
+		"cmd/b/draft.md":                  false, // and after it
 		"cmd/testdata/server.key":         false,
 		"cmd/testdata/a/server.key":       true,
 		"cmd/node_modules/x/main.js":      true,
 		"cmd/node_modules/x/main.go":      true,
 		"cmd/secrets/node_modules/x/a.go": false, // why the folder lines (<name>/**) exist
 	} {
-		if got := leftOut(rules, file); got != want {
+		if got := walk.leftOut(file); got != want {
 			t.Errorf("leftOut(%s) = %v, want %v", file, got, want)
 		}
 	}
-	for _, p := range []string{"**/*.[k", "**/x**y"} {
-		if _, err := ignoreRules("*\n" + p + "\n"); err == nil || !strings.Contains(err.Error(), p) {
+	// What Docker reads in its own way: the review of task 063 found that [[:alpha:]] and \w let in
+	// secrets that these tests took as left out, and that [^_] and [.-0] match a /.
+	for _, p := range []string{"**/*.[k", "**/x**y", "!cmd/**/*.[[:alpha:]]*", `!cmd/**/*.\w*`, `!cmd/**/*.\1`,
+		"!internal[^_]*[^_]*.key", "!internal[.-0]*[.-0]*.pem", "!cmd/**/*.[+-9]*", "!cmd/a|b"} {
+		if _, err := ignoreRules("*\n" + p + "\n"); err == nil || !strings.Contains(err.Error(), strconv.Quote(p)) {
 			t.Errorf("the pattern %s: error %v, want one that names it", p, err)
 		}
 	}
@@ -125,18 +137,23 @@ func TestProtectedProblems(t *testing.T) {
 		{"every pattern in any case removed", without(anyCase.MatchString), families},
 		{"keys removed", without(has(".[kK][eE][yY]")), []string{"private keys: the patterns no longer leave server.key out"}},
 		{"databases removed", without(has(".[dD][bB]")), []string{"databases: the patterns no longer leave udns.db out"}},
-		{"keys in lower case only", strings.ReplaceAll(all, ".[kK][eE][yY]", ".key"), []string{"cmd/leak-check/SERVER.KEY would get in"}},
+		{"keys in lower case only", strings.ReplaceAll(all, ".[kK][eE][yY]", ".key"), []string{"cmd/SERVER.KEY would get in"}},
 		{"folder lines removed", without(func(p string) bool { return strings.HasSuffix(p, "/**") }),
-			[]string{"cmd/leak-check/server.key/bait.go would get in"}},
+			[]string{"cmd/server.key/bait.go would get in"}},
+		{"copies with a suffix removed", without(func(p string) bool { return strings.HasSuffix(strings.TrimSuffix(p, "/**"), ".*") }),
+			[]string{"leave server.key.old out", "leave server.pem.1 out", "leave id_rsa.old out", "leave server.crt.old out",
+				"leave api.token.old out", "leave udns.db.old out", "leave udns.dump.old out", "leave service.log.1 out"}},
 		{".git removed", without(has("/.git")), []string{"Git: the patterns no longer leave .git out"}},
 		{"no allowlist", without(func(p string) bool { return p == "*" }), []string{"leave tmp/notes.md out", "leave data/config.yaml out"}},
 		{"tmp let in", strings.Replace(all, "*\n", "*\n!tmp\n", 1), []string{"local material: the patterns no longer leave tmp/notes.md out"}},
-		{"wide exception", all + "!internal/**/*.db\n", []string{"internal/leak-check/udns.db would get in"}},
+		{"wide exception", all + "!internal/**/*.db\n", []string{"internal/udns.db would get in"}},
+		{"exception for a folder let in", all + "!cmd/*\n", []string{"cmd/.env would get in", "cmd/server.key would get in"}},
+		{"exceptions for one level", all + "!internal/*.key\n!web/src/*/*.crt\n",
+			[]string{"internal/server.key would get in", "web/src/leak-check/server.crt would get in"}},
 		{"local secret let in", all + "!web/.env.local\n", []string{"leave web/.env.local out"}},
 
-		{"exception of a test file at the end", all + "!internal/config/testdata/server.key\n", nil},
-		{"exception in the list at the top", strings.Replace(all, "*\n", "*\n!docs/docker.md\n", 1), nil},
-		{"the versioned .env", all + "!.env\n", nil},
+		{"one more file in the list at the top, the versioned .env, and a test file at the end",
+			strings.Replace(all, "*\n", "*\n!docs/docker.md\n!.env\n", 1) + "!internal/config/testdata/server.key\n", nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
