@@ -5,6 +5,7 @@ import * as transportModule from "../../api/transport";
 import { scenario } from "../../mock/scenario";
 import { seriousViolations } from "../../test/axe";
 import { paste, renderAs } from "../../test/render";
+import type { Trusted } from "../../untrusted";
 
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
 const inDialog = async (name?: string) =>
@@ -149,11 +150,12 @@ describe("records", () => {
    * the changes that the interface sends.
    */
   function storeContact(contact: string) {
-    const sent: Change[] = [];
+    // As they go through the wire, every text is a string.
+    const sent: Trusted<Change>[] = [];
     const { transport } = transportModule;
     vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
       if (init.method === "POST" && path.endsWith("/batches")) {
-        sent.push(...(JSON.parse(init.body as string) as { changes: Change[] }).changes);
+        sent.push(...(JSON.parse(init.body as string) as { changes: Trusted<Change>[] }).changes);
       }
       const response = await transport(path, init);
       if (!path.includes("/rrsets")) return response;

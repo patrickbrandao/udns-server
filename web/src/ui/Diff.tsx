@@ -1,6 +1,6 @@
 import type { RRsetValue } from "../api/types";
 import { describeTtl } from "../dns/records";
-import { raw, type AnyText } from "../untrusted";
+import { keyOf, type AnyText } from "../untrusted";
 import { Data } from "./Data";
 
 interface Line {
@@ -56,7 +56,7 @@ export function Value({ value }: { value: RRsetValue | null }) {
       </p>
       <ul className="code-list">
         {value.records.map((record) => (
-          <li key={raw(record)}>
+          <li key={keyOf(record)}>
             <Data value={record} />
           </li>
         ))}

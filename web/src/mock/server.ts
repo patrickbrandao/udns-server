@@ -70,7 +70,14 @@ const pageSize = 100;
 
 class Failure extends Error {
   readonly problem: Problem;
-  constructor(status: number, code: string, detail: string, extra: Partial<Problem> = {}) {
+  constructor(
+    status: number,
+    code: string,
+    detail: string,
+    extra: Partial<Problem> = {},
+    /** Seconds to wait before another attempt. */
+    readonly wait?: number,
+  ) {
     super(detail);
     this.problem = { type: "about:blank", title: detail, status, code, detail, ...extra };
   }
@@ -212,11 +219,7 @@ function session(ctx: Context): Account | undefined {
   }
   const { username, password } = ctx.body as { username: string; password: string };
   if (state.failures >= 5) {
-    throw new Failure(
-      429,
-      "too_many_attempts",
-      "Too many failed attempts. Wait 15 minutes and try again.",
-    );
+    throw new Failure(429, "too_many_attempts", "Too many failed attempts.", {}, 900);
   }
   const user = state.users.get(username.trim().toLowerCase());
   if (!user?.active || user.password !== password) {
@@ -841,7 +844,10 @@ function answer(path: string, init: RequestInit): Response {
     if (!(error instanceof Failure)) throw error;
     return new Response(JSON.stringify(error.problem), {
       status: error.problem.status,
-      headers: { "Content-Type": "application/problem+json" },
+      headers: {
+        "Content-Type": "application/problem+json",
+        ...(error.wait === undefined ? {} : { "Retry-After": String(error.wait) }),
+      },
     });
   }
 }

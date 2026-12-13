@@ -1,13 +1,18 @@
-import { describe, expect, it, vi } from "vitest";
-import { api, ApiError, errorMessage, setUnauthorizedListener } from "./client";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { api, ApiError, errorMessage, fieldError, setUnauthorizedListener } from "./client";
 import * as transportModule from "./transport";
 
 const signal = new AbortController().signal;
 
 /** The error of a request answered like this. */
-async function failure(status: number, body: string, type = "application/problem+json") {
+async function failure(
+  status: number,
+  body: string,
+  type = "application/problem+json",
+  headers: Record<string, string> = {},
+) {
   vi.spyOn(transportModule, "transport").mockImplementation(() =>
-    Promise.resolve(new Response(body, { status, headers: { "Content-Type": type } })),
+    Promise.resolve(new Response(body, { status, headers: { "Content-Type": type, ...headers } })),
   );
   const error = await api.me(signal).then(
     () => undefined,
@@ -83,6 +88,93 @@ describe("an answer that is an error", () => {
     });
     expect(errorMessage(error)).toBe("Changed");
   });
+
+  it.each([
+    ['{"title": "Failed", "detail": "Why."}', "Why."],
+    ['{"title": "Failed", "detail": ""}', "Failed"],
+    ['{"title": "Failed", "detail": " \\n"}', "Failed"],
+    ['{"title": "", "detail": "Why."}', "Why."],
+    [
+      '{"title": "", "detail": ""}',
+      "The server answered with an error, without saying why (HTTP status 500).",
+    ],
+    ['{"detail": ""}', "The server answered with an error, without saying why (HTTP status 500)."],
+  ])("always has something to read: %s", async (body, text) => {
+    const error = await failure(500, body);
+    expect(errorMessage(error)).toBe(text);
+    expect(error.message).toBe(text);
+  });
+
+  it("has a title of its own when it brings only the text", async () => {
+    expect((await failure(500, '{"detail": "No."}')).problem.title).toBe(
+      "The server answered with an error, without saying why (HTTP status 500).",
+    );
+  });
+
+  it("leaves out an item that says nothing, so that the whole error is shown", async () => {
+    const body = { detail: "No.", errors: [{ index: null, field: "name", detail: "" }] };
+    const error = await failure(422, JSON.stringify(body));
+    expect(fieldError(error, "name")).toBeUndefined();
+    expect(errorMessage(error)).toBe("No.");
+  });
+
+  it("is cut when it is too long, and not in the middle of a character", async () => {
+    const detail = `${"x".repeat(999)}😀${"y".repeat(5000)}`;
+    const error = await failure(
+      500,
+      JSON.stringify({ title: detail, detail, errors: [{ index: 0, field: null, detail }] }),
+    );
+    const cut = `${"x".repeat(999)}…`;
+    expect(errorMessage(error)).toBe(cut);
+    expect(error.problem.title).toBe(cut);
+    expect(error.problem.errors?.[0]?.detail).toBe(cut);
+    const whole = "x".repeat(1000);
+    expect(errorMessage(await failure(500, JSON.stringify({ detail: whole })))).toBe(whole);
+  });
+
+  it("has no hidden character in what goes to the console", async () => {
+    const { message } = await failure(500, '{"detail": "a\\u202eb"}');
+    expect(message).toBe("a[U+202E]b");
+  });
+
+  const served = "Sun, 13 Dec 2026 10:00:00 GMT";
+
+  it.each([
+    ["1", "in 1 second"],
+    ["30", "in 30 seconds"],
+    ["100", "in 2 minutes"],
+    ["900", "in 15 minutes"],
+    ["901", "in 16 minutes"],
+    ["6000", "in 2 hours"],
+    // Compared with the clock of the server, whatever the one of the browser says.
+    ["Sun, 13 Dec 2026 10:01:00 GMT", "in 60 seconds"],
+  ])("says when to try again: Retry-After: %s", async (retry, when) => {
+    const headers = { "Retry-After": retry, Date: served };
+    const error = await failure(429, '{"detail": "Too many requests."}', undefined, headers);
+    expect(errorMessage(error)).toBe(`Too many requests. You can try again ${when}.`);
+    const proxy = await failure(429, "<html></html>", "text/html", headers);
+    expect(proxy.code).toBe("foreign_answer");
+    expect(errorMessage(proxy)).toContain(`You can try again ${when}.`);
+  });
+
+  it("uses the clock of the browser when the answer has no date", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-13T10:00:00Z") });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const headers = { "Retry-After": "Sun, 13 Dec 2026 10:00:20 GMT" };
+    const error = await failure(429, '{"detail": "Too many requests."}', undefined, headers);
+    expect(errorMessage(error)).toBe("Too many requests. You can try again in 20 seconds.");
+  });
+
+  it.each(["", "0", "-5", "soon", "99999999", "Sun, 13 Dec 2026 09:00:00 GMT"])(
+    "does not invent when to try again: Retry-After: %s",
+    async (retry) => {
+      const headers = { "Retry-After": retry, Date: served };
+      const error = await failure(429, '{"detail": "Too many requests."}', undefined, headers);
+      expect(errorMessage(error)).toBe("Too many requests.");
+    },
+  );
 
   it("ignores lists that are not lists", async () => {
     const body = { detail: "No.", errors: "x", conflicts: { 0: "x" } };

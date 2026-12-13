@@ -8,7 +8,7 @@ import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff } from "../../ui/Diff";
 import { Time } from "../../ui/Timestamp";
-import { raw } from "../../untrusted";
+import { keyOf } from "../../untrusted";
 import { useZone } from "./context";
 
 interface RestoreDialogProps {
@@ -24,10 +24,15 @@ const titles: Record<RestoreTarget["scope"], string> = {
   instant: "Compare with now",
 };
 
+function targetKey(target: RestoreTarget): string {
+  const { scope, batch } = target;
+  return scope === "rrset" ? keyOf(scope, batch, target.name, target.type) : keyOf(scope, batch);
+}
+
 /** Shows what a restoration changes before it is done. Readers only compare. */
 export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDialogProps) {
   const { zone, canEdit } = useZone();
-  const plan = useResource(`restore/${raw(zone.name)}/${JSON.stringify(target)}`, (signal) =>
+  const plan = useResource(`restore/${keyOf(zone.name)}/${targetKey(target)}`, (signal) =>
     api.planRestore(zone.name, target, signal),
   );
   const version = plan.data?.version;
@@ -52,7 +57,7 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
           ) : (
             <ul className="review">
               {changes.map((change) => (
-                <li key={`${raw(change.name)} ${change.type}`} className="review-item">
+                <li key={keyOf(change.name, change.type)} className="review-item">
                   <h3 className="code">
                     <Data value={change.name} /> {change.type}
                   </h3>

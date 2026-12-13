@@ -4,10 +4,14 @@
  *
  * A string that a person can choose, or that the interface only shows, is `Untrusted` (see
  * untrusted.ts): the generated file must say the same of every string of an answer without a
- * format or a list of values. `string` is for identifiers, versions, instants and codes.
+ * format or a list of values. `string` is for identifiers, versions, instants and codes. A new
+ * field also needs its check in shapes.ts: the compiler asks for it.
  */
 
-import type { Untrusted } from "../untrusted";
+import type { Raw, Untrusted } from "../untrusted";
+
+/** A text in a request: typed by the person, or one of an answer that goes back as it came. */
+export type Sent = string | Raw;
 
 /** Role of an account in a zone, or of a token. */
 export type Role = "administrator" | "editor" | "viewer";
@@ -130,10 +134,10 @@ export interface RRset {
 
 export interface Change {
   op: "put" | "delete";
-  name: string;
+  name: Sent;
   type: string;
   ttl?: number;
-  records?: string[];
+  records?: Sent[];
   /** Version read before the edit; null when the set is new. */
   version: string | null;
 }
@@ -164,7 +168,7 @@ export interface Batch {
 }
 
 export type RestoreTarget =
-  | { scope: "rrset"; batch: string; name: string; type: string }
+  | { scope: "rrset"; batch: string; name: Sent; type: string }
   | { scope: "batch"; batch: string }
   | { scope: "instant"; batch: string };
 

@@ -34,6 +34,14 @@ describe("lint", () => {
     ["src/pages/zone/drafts.ts", 'import "../../test/setup.ts";\n'],
     ["src/pages/ZonesPage.tsx", 'import "./pages.test";\n'],
     ["src/pages/ZonesPage.tsx", 'import "../main";\n'],
+    ["src/pages/ZonesPage.tsx", 'import "./pages.test.js";\n'],
+    ["src/pages/ZonesPage.tsx", 'import "./pages.test.jsx";\n'],
+    ["src/pages/ZonesPage.tsx", 'import "./pages.test.tsx?raw";\n'],
+    ["src/routes.tsx", 'import "./main.js";\n'],
+    ["src/routes.tsx", 'import "./main.tsx";\n'],
+    ["src/routes.tsx", 'import "./main.mjs";\n'],
+    ["src/ui/CopyButton.tsx", 'import "../main.js";\n'],
+    ["src/ui/CopyButton.tsx", simulated],
   ])("refuses the simulated data in %s", async (path, code) => {
     expect(await problems(path, code)).toEqual(["@typescript-eslint/no-restricted-imports"]);
   });
@@ -45,6 +53,11 @@ describe("lint", () => {
     'export const url = new URL("../mock/server.ts", import.meta.url);\n',
   ])("refuses to load it in another way: %s", async (code) => {
     expect(await problems("src/pages/ZonesPage.tsx", code)).toEqual(["no-restricted-syntax"]);
+  });
+
+  it("accepts a name that only looks like theirs", async () => {
+    const code = 'import "./domain";\nimport "./latest";\nimport "./main-menu.js";\n';
+    expect(await problems("src/pages/ZonesPage.tsx", code)).toEqual([]);
   });
 
   it("accepts it in the transport as it is", async () => {
@@ -67,24 +80,8 @@ describe("lint", () => {
   });
 });
 
+// What the types refuse, and the rules that need types, are in forms.test.ts.
 describe("data from other people", () => {
-  it.each([
-    '<p>{raw("x")}</p>',
-    "<p>{`The name ${raw('x')}`}</p>",
-    '<p title={raw("x")} />',
-    "<p aria-label={`Delete ${raw('x')}`} />",
-  ])("is refused on the page without its marks: %s", async (element) => {
-    const code = `import { raw } from "../untrusted";\nexport const A = () => ${element};\n`;
-    expect(await problems("src/ui/Diff.tsx", code)).toEqual(["no-restricted-syntax"]);
-  });
-
-  it("is accepted with them, and where it is not shown", async () => {
-    const code =
-      'import { plain, raw } from "../untrusted";\n' +
-      'export const A = () => <p key={raw("x")} title={plain(`${raw("x")}.`)} />;\n';
-    expect(await problems("src/ui/Diff.tsx", code)).toEqual([]);
-  });
-
   it.each([
     ["src/ui/Diff.tsx", 'export const A = () => <p dangerouslySetInnerHTML={{ __html: "" }} />;\n'],
     ["src/ui/Diff.tsx", 'export const props = { dangerouslySetInnerHTML: { __html: "" } };\n'],
@@ -103,8 +100,23 @@ describe("data from other people", () => {
     ["src/ui/focus.ts", 'export const f = new Range().createContextualFragment("");\n'],
     ["src/ui/focus.ts", 'document.createElement("iframe").setAttribute("srcdoc", "");\n'],
     ["src/ui/focus.ts", 'document.write("");\n'],
+    ["src/ui/focus.ts", 'document.writeln("");\n'],
+    ["src/ui/focus.ts", "export const { writeln } = document;\n"],
     ["src/mock/rules.ts", 'document.body.insertAdjacentHTML("beforeend", "");\n'],
   ])("refuses HTML made from text in %s", async (path, code) => {
     expect(await problems(path, code)).toEqual(["no-restricted-syntax"]);
+  });
+
+  it.each([
+    ["src/ui/focus.ts", 'eval("");\n', "no-eval"],
+    ["src/ui/focus.ts", 'window.eval("");\n', "no-eval"],
+    ["src/ui/focus.ts", 'globalThis["eval"]("");\n', "no-eval"],
+    ["src/ui/focus.ts", "export const run = eval;\n", "no-eval"],
+    ["src/ui/focus.ts", 'export const f = new Function("");\n', "no-new-func"],
+    ["src/ui/focus.ts", 'export const f = Function("");\n', "no-new-func"],
+    ["src/mock/rules.ts", 'eval("");\n', "no-eval"],
+    ["src/api/transport.ts", 'export const transport = new Function("");\n', "no-new-func"],
+  ])("is never made into code in %s: %s", async (path, code, rule) => {
+    expect(await problems(path, code)).toContain(rule);
   });
 });

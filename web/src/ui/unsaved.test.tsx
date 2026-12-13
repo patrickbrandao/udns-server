@@ -2,10 +2,30 @@ import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { simulatedPassword } from "../mock/state";
 import { paste, renderAs } from "../test/render";
+import { isLost } from "./unsaved";
 
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
 const dialog = async (name: string) => within(await screen.findByRole("dialog", { name }));
 const question = () => dialog("Discard what was not saved?");
+
+describe("what going to another address loses", () => {
+  const form = { what: "x", page: "/users/editor" };
+  const zone = { what: "x", page: "/zones/a/history", keptBelow: "/zones/a" };
+
+  it.each([
+    ["a form, in its own page", form, "/users/editor", false],
+    ["a form, above it", form, "/users", true],
+    ["a form, below it", form, "/users/editor/x", true],
+    ["a form, beside it", form, "/users/editor2", true],
+    ["the changes of a zone, in their page", zone, "/zones/a/history", false],
+    ["the changes of a zone, in the zone", zone, "/zones/a", false],
+    ["the changes of a zone, in another section", zone, "/zones/a/dnssec", false],
+    ["the changes of a zone, in one with a longer name", zone, "/zones/ab", true],
+    ["the changes of a zone, above it", zone, "/zones", true],
+  ])("is known: %s", (_, item, pathname, lost) => {
+    expect(isLost(item, pathname)).toBe(lost);
+  });
+});
 
 describe("what was typed and not saved", () => {
   it.each([

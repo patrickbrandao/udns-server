@@ -13,7 +13,7 @@ import { TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
 import { fullTime } from "../../ui/time";
 import { Time } from "../../ui/Timestamp";
-import { plain, raw } from "../../untrusted";
+import { keyOf, plain, raw } from "../../untrusted";
 import { useZone } from "./context";
 import { RestoreDialog } from "./RestoreDialog";
 
@@ -32,7 +32,7 @@ export function HistoryPage() {
   const [params, setParams] = useSearchParams();
   const name = params.get("name") ?? "";
   const settled = useDebounced(name.trim());
-  const pages = usePages(`history/${raw(zone.name)}/${settled}`, (cursor, signal) =>
+  const pages = usePages(`history/${keyOf(zone.name)}/${settled}`, (cursor, signal) =>
     api.history(zone.name, settled, cursor, signal),
   );
   const [target, setTarget] = useState<{ target: RestoreTarget; batch: Batch }>();
@@ -174,7 +174,7 @@ function BatchItem({ batch, newest, onRestore }: BatchItemProps) {
       <ul id={listId} className="review" hidden={!open}>
         {open &&
           batch.changes.map((change) => (
-            <li key={`${raw(change.name)} ${change.type}`} className="review-item">
+            <li key={keyOf(change.name, change.type)} className="review-item">
               <div className="review-head">
                 <h3 className="code">
                   <Data value={change.name} /> {change.type}

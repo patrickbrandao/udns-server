@@ -6,7 +6,7 @@ import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff, Value } from "../../ui/Diff";
 import { Notice } from "../../ui/Notice";
-import { plain, raw } from "../../untrusted";
+import { keyOf, plain } from "../../untrusted";
 import { draftKey, type Draft, type Drafts } from "./drafts";
 
 /** Why the last attempt to save failed, tied to the changes it was about. */
@@ -75,7 +75,7 @@ export function ReviewDialog({
             <Data sentence value={errorMessage(failure.error)} />
           </p>
           {general.map((e) => (
-            <p key={raw(e.detail)}>
+            <p key={keyOf(e.detail)}>
               <Data sentence value={e.detail} />
             </p>
           ))}
@@ -108,7 +108,7 @@ export function ReviewDialog({
                 <ChangeBadge draft={draft} />
               </div>
               {problems.map((p) => (
-                <p key={raw(p.detail)} className="field-error">
+                <p key={keyOf(p.detail)} className="field-error">
                   <Data sentence value={p.detail} />
                 </p>
               ))}

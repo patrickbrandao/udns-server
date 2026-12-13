@@ -45,6 +45,43 @@ describe("who each page is for", () => {
     expect(screen.queryByText("Forgotten")).toBeNull();
   });
 
+  it("shows to nobody such a page also when the frame is what refuses", async () => {
+    await api.login("admin", simulatedPassword);
+    const forgotten: RouteObject = {
+      element: <Root />,
+      children: [
+        {
+          element: <Layout />,
+          handle: { guards: true },
+          children: [{ path: "/forgotten", element: <h1>Forgotten</h1> }],
+        },
+      ],
+    };
+    render(
+      <RouterProvider
+        router={createMemoryRouter([forgotten], { initialEntries: ["/forgotten"] })}
+      />,
+    );
+    await screen.findByRole("navigation", { name: "Main" });
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Page not found");
+    expect(screen.queryByText("Forgotten")).toBeNull();
+  });
+
+  it("is asked for again with its whole address after the sign-in", async () => {
+    const guarded: RouteObject = {
+      element: <Root />,
+      children: [
+        { path: "/login", element: <h1>Sign in</h1>, handle: { access: "anyone", path: "login" } },
+        { path: "/bare", element: <p>x</p>, handle: { access: "administrator", path: "bare" } },
+      ],
+    };
+    const router = createMemoryRouter([guarded], { initialEntries: ["/bare?name=x"] });
+    render(<RouterProvider router={router} />);
+    await screen.findByRole("heading", { level: 1, name: "Sign in" });
+    expect(router.state.location.state).toEqual({ from: "/bare?name=x" });
+    expect(router.state.historyAction).toBe("REPLACE");
+  });
+
   /** A page outside the frame, as `/login`, with whoever signed in. */
   async function openBare(access: Access | undefined, username?: string) {
     if (username !== undefined) await api.login(username, simulatedPassword);
@@ -157,6 +194,22 @@ describe("the section of the page", () => {
   });
 });
 
+describe("the link to the own account", () => {
+  it("has a name in which nothing is hidden", async () => {
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (path !== "/api/v1/me") return response;
+      const me = (await response.json()) as object;
+      return Response.json({ ...me, username: "ad\u200bmin" });
+    });
+    await renderAs("admin", "/zones");
+    const link = screen.getByRole("link", { name: /^Your account, / });
+    expect(link.getAttribute("aria-label")).toBe("Your account, ad[U+200B]min");
+    expect(link.querySelector(".mark")?.getAttribute("data-mark")).toBe("U+200B");
+  });
+});
+
 describe("the notices at the top", () => {
   it("leave their height free above what receives the focus", async () => {
     const observed = new Map<Element, () => void>();
@@ -185,10 +238,10 @@ describe("the notices at the top", () => {
       act(() => {
         observed.get(notices)?.();
       });
-      expect(root.style.scrollPaddingTop).toBe(`${String(height + 16)}px`);
+      expect(root.style.getPropertyValue("--notices-height")).toBe(`${String(height)}px`);
     }
     unmount();
-    expect(root.style.scrollPaddingTop).toBe("");
+    expect(root.style.getPropertyValue("--notices-height")).toBe("");
     expect(observed.has(notices)).toBe(false);
   });
 });

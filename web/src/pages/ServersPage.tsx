@@ -11,7 +11,7 @@ import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { Notice } from "../ui/Notice";
 import { useNotify } from "../ui/notifications";
 import { Time } from "../ui/Timestamp";
-import { plain, raw } from "../untrusted";
+import { keyOf, plain } from "../untrusted";
 
 const states: Record<SyncState, { tone: Tone; label: string }> = {
   waiting: { tone: "info", label: "Making its first copy" },
@@ -109,7 +109,7 @@ export function ServersPage() {
                   </div>
                 </dl>
                 {server.warnings.map((warning) => (
-                  <Notice key={raw(warning)} tone="warning">
+                  <Notice key={keyOf(warning)} tone="warning">
                     <p>
                       <Data sentence value={warning} />
                     </p>

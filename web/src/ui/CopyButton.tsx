@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { raw, type AnyText } from "../untrusted";
+import { exact, type AnyText } from "../untrusted";
 import { Button } from "./Button";
 import { useNotify } from "./notifications";
 
@@ -15,7 +15,7 @@ export function CopyButton({ what, text }: { what: string; text: AnyText }) {
         onPress={() => {
           // Without HTTPS the browser offers no clipboard.
           const clipboard = navigator.clipboard as Clipboard | undefined;
-          (clipboard?.writeText(raw(text)) ?? Promise.reject(new Error("no clipboard"))).then(
+          (clipboard?.writeText(exact(text)) ?? Promise.reject(new Error("no clipboard"))).then(
             () => {
               setFailed(false);
               notify(`Copied: ${what}.`);

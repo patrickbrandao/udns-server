@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Dialog as AriaDialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import { phrase, type Phrase } from "./Data";
-import { returnFocus } from "./focus";
+import { placeToReturn, returnFocus } from "./focus";
 
 interface DialogProps {
   title: Phrase;
@@ -45,9 +45,7 @@ export function Dialog({ title, onClose, wide = false, blocking = false, childre
         if (!open) onClose();
       }}
       restoreFocus={({ defaultTarget }) => {
-        // The body has the focus when nothing else has: it is no place to go back to.
-        const places = [defaultTarget, ...opened].filter((p) => p instanceof HTMLElement);
-        returnFocus(places.find((p) => p !== document.body && p.isConnected) ?? null);
+        returnFocus(placeToReturn([defaultTarget, ...opened]));
         return null;
       }}
       className="overlay"

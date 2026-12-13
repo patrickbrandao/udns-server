@@ -20,19 +20,23 @@ const dataAsHtml = {
   message: "Show data as text, never as HTML.",
 };
 
-// Data from other people is shown by <Data>: see src/untrusted.ts.
-const rawOnScreen = {
-  selector: [
-    ":matches(JSXElement, JSXFragment) > JSXExpressionContainer > CallExpression[callee.name='raw']",
-    ":matches(JSXElement, JSXFragment) > JSXExpressionContainer > TemplateLiteral > CallExpression[callee.name='raw']",
-    "JSXAttribute[name.name=/^(aria-.+|title|alt|placeholder)$/] > JSXExpressionContainer > CallExpression[callee.name='raw']",
-    "JSXAttribute[name.name=/^(aria-.+|title|alt|placeholder)$/] > JSXExpressionContainer > TemplateLiteral > CallExpression[callee.name='raw']",
-  ].join(", "),
-  message: "Show it with <Data> or plain(): raw() gives the text as somebody else wrote it.",
-};
-
 const simulatedMessage =
   "Only src/api/transport.ts and src/main.tsx may import the simulated data, and nothing but them and the tests, what is made for the tests.";
+
+/** What nothing may import but who controls it: the tests and their tools, and the entry point. */
+const simulated = {
+  // With any extension, as the one of the file once compiled, and the options of Vite after "?".
+  regex: "(^|/)(mock|test)(/|$)|(\\.test|^\\.{1,2}/(.*/)?main)(\\.[cm]?[jt]sx?)?(\\?.*)?$",
+  message: simulatedMessage,
+};
+
+// Data from other people is shown by <Data>: see src/untrusted.ts. The types keep it off the page
+// everywhere else.
+const exactText = {
+  regex: "(^|/)untrusted(\\.[cm]?[jt]s)?$",
+  importNames: ["exact"],
+  message: "It gives the text of somebody else as a string: use <Data>, plain(), raw() or keyOf().",
+};
 
 // The ways to load a file that the rule about imports does not see.
 const hiddenImports = [
@@ -69,7 +73,7 @@ export default defineConfig([
     // Text of records, names and errors comes from other people: it is never read as HTML.
     files: ["src/**/*.{ts,tsx}"],
     rules: {
-      "no-restricted-syntax": ["error", dataAsHtml, rawOnScreen],
+      "no-restricted-syntax": ["error", dataAsHtml],
     },
   },
   {
@@ -84,19 +88,20 @@ export default defineConfig([
       "src/**/*.test.{ts,tsx}",
     ],
     rules: {
-      "@typescript-eslint/no-restricted-imports": [
-        "error",
-        {
-          patterns: [
-            {
-              // Also by what knows them: the tests and their tools, and the entry point.
-              regex: "(^|/)(mock|test)(/|$)|\\.test(\\.tsx?)?$|^\\.{1,2}/(.*/)?main(\\.tsx)?$",
-              message: simulatedMessage,
-            },
-          ],
-        },
-      ],
-      "no-restricted-syntax": ["error", dataAsHtml, rawOnScreen, ...hiddenImports],
+      "@typescript-eslint/no-restricted-imports": ["error", { patterns: [simulated, exactText] }],
+      "no-restricted-syntax": ["error", dataAsHtml, ...hiddenImports],
+    },
+  },
+  {
+    // What has to hand the exact text to the browser or to the rules of DNS, as a string.
+    files: [
+      "src/ui/AccountName.tsx",
+      "src/ui/CopyButton.tsx",
+      "src/pages/UserPage.tsx",
+      "src/pages/zone/RecordDialog.tsx",
+    ],
+    rules: {
+      "@typescript-eslint/no-restricted-imports": ["error", { patterns: [simulated] }],
     },
   },
   {
@@ -106,7 +111,6 @@ export default defineConfig([
       "no-restricted-syntax": [
         "error",
         dataAsHtml,
-        rawOnScreen,
         ...hiddenImports,
         {
           selector: [
@@ -120,6 +124,10 @@ export default defineConfig([
         },
       ],
     },
+  },
+  {
+    // Text that becomes code: the policy of the page refuses it too, but only when it runs.
+    rules: { "no-eval": "error", "no-new-func": "error" },
   },
   {
     files: ["**/*.{js,mjs}"],

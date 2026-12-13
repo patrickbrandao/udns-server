@@ -1,0 +1,285 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { simulatedPassword } from "../mock/state";
+import { untrusted } from "../untrusted";
+import { api, ApiError } from "./client";
+import * as transportModule from "./transport";
+import type { NewToken } from "./types";
+
+const signal = new AbortController().signal;
+const zone = "example.net";
+const newToken: NewToken = {
+  name: "x",
+  role: "viewer",
+  zones: [zone],
+  acme_only: false,
+  acme_name: null,
+  expires_at: null,
+};
+
+const first = <T>({ items }: { items: T[] }): T => {
+  if (items[0] === undefined) throw new Error("an empty list");
+  return items[0];
+};
+const www = async () => {
+  const { items } = await api.rrsets(zone, { name: "www", type: "AAAA" }, null, signal);
+  return first({ items });
+};
+const lastBatch = async () => first(await api.history(zone, "", null, signal)).id;
+
+/** Every operation that answers with something, and what has to be read before it. */
+const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
+  login: () => Promise.resolve(() => api.login("admin", simulatedPassword)),
+  me: () => Promise.resolve(() => api.me(signal)),
+  changePassword: () =>
+    Promise.resolve(() => api.changePassword(simulatedPassword, "a long phrase of mine")),
+  status: async () => {
+    await api.setDebug(1);
+    await api.setServerQueryLog(1);
+    return () => api.status(signal);
+  },
+  zones: () => Promise.resolve(() => api.zones("", null, signal)),
+  zonesLogging: async () => {
+    await api.setZoneQueryLog(await api.zone(zone, signal), true, 24);
+    return () => api.zonesLogging(null, signal);
+  },
+  zone: () => Promise.resolve(() => api.zone("example.com", signal)),
+  createZone: () =>
+    Promise.resolve(() =>
+      api.createZone({
+        name: "new.example",
+        nameservers: ["ns1.example.net"],
+        contact: "hostmaster.example.net.",
+      }),
+    ),
+  rrsets: () => Promise.resolve(() => api.rrsets(zone, {}, null, signal)),
+  saveBatch: async () => {
+    const { version } = await www();
+    const change = { op: "put", name: "www", type: "AAAA", version } as const;
+    return () => api.saveBatch(zone, [{ ...change, ttl: 60, records: ["2001:db8::9"] }]);
+  },
+  history: () => Promise.resolve(() => api.history(zone, "", null, signal)),
+  planRestore: async () => {
+    const { items } = await api.history(zone, "", null, signal);
+    const batch = items.at(-2)?.id ?? "";
+    return () => api.planRestore(zone, { scope: "instant", batch }, signal);
+  },
+  restore: async () => {
+    const target = { scope: "batch", batch: await lastBatch() } as const;
+    const { version } = await api.planRestore(zone, target, signal);
+    return () => api.restore(zone, target, version);
+  },
+  dnssec: () => Promise.resolve(() => api.dnssec("example.org", signal)),
+  dnssecAction: async () => {
+    const { version } = await api.dnssec("example.org", signal);
+    return () => api.dnssecAction("example.org", "confirm-ds", version);
+  },
+  setZoneQueryLog: async () => {
+    const read = await api.zone(zone, signal);
+    return () => api.setZoneQueryLog(read, true, 24);
+  },
+  tsigKeys: () => Promise.resolve(() => api.tsigKeys(zone, signal)),
+  createTsigKey: () =>
+    Promise.resolve(() =>
+      api.createTsigKey(zone, {
+        name: "x",
+        algorithm: "hmac-sha256",
+        acme_only: true,
+        acme_name: "www",
+        expires_at: null,
+      }),
+    ),
+  tokens: async () => {
+    await api.createToken(newToken);
+    return () => api.tokens(signal);
+  },
+  createToken: () => Promise.resolve(() => api.createToken(newToken)),
+  users: () => Promise.resolve(() => api.users(signal)),
+  user: () => Promise.resolve(() => api.user("editor", signal)),
+  createUser: () =>
+    Promise.resolve(() =>
+      api.createUser({
+        username: "grace",
+        email: null,
+        administrator: false,
+        password: "a temporary phrase",
+      }),
+    ),
+  updateUser: async () => {
+    const user = await api.user("editor", signal);
+    return () => api.updateUser(user, { email: "x@example.net" });
+  },
+  permissions: () => Promise.resolve(() => api.permissions("editor", signal)),
+  setPermission: () =>
+    Promise.resolve(() => api.setPermission("viewer", "example.com", "editor", null)),
+  servers: () => Promise.resolve(() => api.servers(signal)),
+  setServerQueryLog: () => Promise.resolve(() => api.setServerQueryLog(1)),
+  setDebug: () => Promise.resolve(() => api.setDebug(1)),
+  audit: () => Promise.resolve(() => api.audit("", null, signal)),
+  accessLog: () => Promise.resolve(() => api.accessLog("", null, signal)),
+};
+
+/** The ones whose answer is empty. */
+const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
+  logout: () => Promise.resolve(() => api.logout()),
+  deleteZone: async () => {
+    const read = await api.zone(zone, signal);
+    return () => api.deleteZone(read);
+  },
+  deleteTsigKey: async () => {
+    const key = first(await api.tsigKeys(zone, signal));
+    return () => api.deleteTsigKey(zone, key);
+  },
+  deleteToken: async () => {
+    const token = await api.createToken(newToken);
+    return () => api.deleteToken(token);
+  },
+  deleteUser: async () => {
+    const user = await api.user("viewer", signal);
+    return () => api.deleteUser(user);
+  },
+  deletePermission: async () => {
+    const permission = first(await api.permissions("editor", signal));
+    return () => api.deletePermission("editor", permission);
+  },
+  retireServer: async () => {
+    const { items } = await api.servers(signal);
+    const server = items.find(({ self }) => !self);
+    if (server === undefined) throw new Error("no other server");
+    return () => api.retireServer(server);
+  },
+};
+
+/** What the API answers with when it works, as it goes through the wire. */
+async function answerOf(run: () => Promise<unknown>): Promise<unknown> {
+  const { transport } = transportModule;
+  let body: unknown;
+  const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+    const response = await transport(path, init);
+    body = await response.clone().json();
+    return response;
+  });
+  await run();
+  spy.mockRestore();
+  return body;
+}
+
+/** The code of the error of an operation that gets this answer, or undefined when there is none. */
+async function codeOf(run: () => Promise<unknown>, answer: Response) {
+  vi.spyOn(transportModule, "transport").mockResolvedValue(answer);
+  return run().then(
+    () => undefined,
+    (error: unknown) => (error instanceof ApiError ? error.code : error),
+  );
+}
+
+type Step = string | number;
+
+/** Every place of a value, with one item of each list: the others have the same form. */
+function places(value: unknown, at: Step[] = []): Step[][] {
+  if (typeof value !== "object" || value === null) return [at];
+  const inside = Array.isArray(value)
+    ? value.slice(0, 1).flatMap((item) => places(item, [...at, 0]))
+    : Object.entries(value).flatMap(([key, item]) => places(item, [...at, key]));
+  return at.length === 0 ? inside : [at, ...inside];
+}
+
+function at(value: unknown, path: Step[]): unknown {
+  return path.reduce<unknown>((inner, step) => (inner as Record<Step, unknown>)[step], value);
+}
+
+/** A copy with another value in one place, or without it. */
+function altered(value: unknown, path: Step[], other: unknown): unknown {
+  const copy = structuredClone(value);
+  const parent = at(copy, path.slice(0, -1)) as Record<Step, unknown>;
+  parent[path.at(-1) ?? ""] = other;
+  return copy;
+}
+
+const instant = /^\d{4}-\d\d-\d\dT/;
+
+/** Values that cannot be in the place of this one. */
+function wrongOnes(value: unknown): unknown[] {
+  const always = [undefined, {}, [null], true, 7, "x", [{}], null];
+  if (value === null) return [undefined, {}, [null], true];
+  if (typeof value === "string") {
+    // A null may be right, as in a date that does not exist yet: the types say so.
+    return [undefined, {}, [], true, 7, ...(instant.test(value) ? ["x", "2026-99-99"] : [])];
+  }
+  if (typeof value === "number") return always.filter((v) => typeof v !== "number" && v !== null);
+  if (typeof value === "boolean") return always.filter((v) => typeof v !== "boolean");
+  return always.filter((v) => v !== null);
+}
+
+describe("the answer of every operation", () => {
+  beforeEach(async () => {
+    await api.login("admin", simulatedPassword);
+  });
+
+  it("is checked", () => {
+    expect([...Object.keys(operations), ...Object.keys(silent)].sort()).toEqual(
+      Object.keys(api).sort(),
+    );
+  });
+
+  it.each(Object.keys(operations))("has a form that is not any other: %s", async (name) => {
+    const run = await operations[name]?.();
+    if (run === undefined) throw new Error("no operation");
+    const right = await answerOf(run);
+    expect(await codeOf(run, Response.json({ ...(right as object), unknown: 1 }))).toBeUndefined();
+    const bodies = [null, {}, { items: null }, { items: [null] }, { items: {} }, [], "x", 7, true];
+    for (const body of bodies) {
+      expect(await codeOf(run, Response.json(body)), JSON.stringify(body)).toBe("foreign_answer");
+    }
+    expect(await codeOf(run, new Response(null, { status: 204 }))).toBe("foreign_answer");
+    const found = places(right);
+    expect(found.length).toBeGreaterThan(0);
+    for (const place of found) {
+      for (const other of wrongOnes(at(right, place))) {
+        const where = `${place.join(".")}: ${JSON.stringify(other)}`;
+        expect(await codeOf(run, Response.json(altered(right, place, other))), where).toBe(
+          "foreign_answer",
+        );
+      }
+    }
+  });
+
+  it.each(Object.keys(silent))("is nothing when there is nothing to say: %s", async (name) => {
+    const run = await silent[name]?.();
+    if (run === undefined) throw new Error("no operation");
+    expect(await codeOf(run, new Response(null, { status: 204 }))).toBeUndefined();
+    for (const body of [null, {}, { items: [] }]) {
+      expect(await codeOf(run, Response.json(body))).toBe("foreign_answer");
+    }
+  });
+
+  // The pages have a text, or a drawing, for each of the words that they know.
+  it.each([
+    ["zones", ["items", 0, "role"]],
+    ["zones", ["items", 0, "dnssec"]],
+    ["status", ["state"]],
+    ["servers", ["items", 0, "state"]],
+    ["history", ["items", 0, "origin"]],
+    ["dnssec", ["state"]],
+    ["dnssec", ["denial"]],
+    ["dnssec", ["ds", 0, "use"]],
+    ["tokens", ["items", 0, "role"]],
+    ["tsigKeys", ["items", 0, "algorithm"]],
+    ["permissions", ["items", 0, "role"]],
+  ])("has no word that the pages do not know: %s, %j", async (name, place) => {
+    const run = await operations[name]?.();
+    if (run === undefined) throw new Error("no operation");
+    const right = await answerOf(run);
+    expect(typeof at(right, place)).toBe("string");
+    for (const word of ["another", "constructor", ""]) {
+      expect(await codeOf(run, Response.json(altered(right, place, word)))).toBe("foreign_answer");
+    }
+  });
+});
+
+it("goes to the same address for a name with half of a pair, which no address can have", async () => {
+  const spy = vi
+    .spyOn(transportModule, "transport")
+    .mockResolvedValue(new Response(null, { status: 204 }));
+  await api.zone(untrusted("a\ud800/b"), signal).catch(() => undefined);
+  expect(spy.mock.calls[0]?.[0]).toBe("/api/v1/zones/a%EF%BF%BD%2Fb");
+});

@@ -20,12 +20,13 @@ function Guard() {
   const guarded = useIsGuarded();
   const { access } = usePageHandle();
   const { account } = useSession();
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   // The pages for any account are about the session itself, and know what to do without one.
   if (guarded || access === "anyone" || access === "account") return <Outlet />;
   if (access === "administrator") {
     if (account === undefined) return <AccountWait />;
-    if (account === null) return <Navigate to="/login" replace state={{ from: pathname }} />;
+    if (account === null)
+      return <Navigate to="/login" replace state={{ from: pathname + search }} />;
     if (account.administrator) return <Outlet />;
   }
   return (
@@ -34,9 +35,6 @@ function Guard() {
     </main>
   );
 }
-
-/** Space between the notices fixed at the top and what receives focus below them. */
-const margin = 16;
 
 /**
  * What surrounds every page, with or without somebody signed in. After each navigation,
@@ -57,18 +55,18 @@ export function Root() {
     pageTarget()?.focus();
   }, [pathname]);
 
-  // The notices take more or less lines: what has focus must never be behind them.
+  // The notices take more or less lines: what has focus must never be behind them (styles.css).
   useEffect(() => {
     const element = notices.current;
     if (element === null) return;
     const root = document.documentElement;
     const observer = new ResizeObserver(() => {
-      root.style.scrollPaddingTop = `${String(element.offsetHeight + margin)}px`;
+      root.style.setProperty("--notices-height", `${String(element.offsetHeight)}px`);
     });
     observer.observe(element);
     return () => {
       observer.disconnect();
-      root.style.scrollPaddingTop = "";
+      root.style.removeProperty("--notices-height");
     };
   }, []);
 

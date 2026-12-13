@@ -1,3 +1,5 @@
+import { joined, raw, type AnyText, type Untrusted } from "../untrusted";
+
 /**
  * DNS names as people type them. Inside a zone, a name without a final dot is relative to
  * the zone, as in RFC 1035 zone files; "@" is the zone itself.
@@ -58,8 +60,8 @@ export function relative(text: string, zone: string): string | undefined {
 }
 
 /** Full name without the final dot, for display. */
-export function displayName(name: string, zone: string): string {
-  return name === "@" ? zone : `${name}.${zone}`;
+export function displayName(name: AnyText, zone: AnyText): Untrusted {
+  return raw(name) === raw("@") ? joined`${zone}` : joined`${name}.${zone}`;
 }
 
 /** Order of names in a zone: the zone itself first, then by labels from the right. */

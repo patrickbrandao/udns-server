@@ -157,8 +157,51 @@ async function runAxe(page) {
   });
 }
 
+/** Below this height nothing is fixed on the screen: see `.notices` in src/styles.css. */
+const shortest = 400;
+
+/**
+ * On a very short screen, as the one of a page enlarged to 400%, the notices and the pending
+ * changes scroll with the page: they are all there, and leave the whole screen to it.
+ */
+async function checkShortScreen(page, label) {
+  const problems = await page.evaluate(() => {
+    if (document.querySelector(".overlay") !== null) return [];
+    const found = [];
+    const before = scrollY;
+    const name = (element) => element.textContent.trim().slice(0, 40);
+    const part = (element) => {
+      const { top, bottom } = element.getBoundingClientRect();
+      return Math.max(0, Math.min(bottom, innerHeight) - Math.max(top, 0)) / innerHeight;
+    };
+    for (const element of document.querySelectorAll(".prototype strong, .notices .status")) {
+      element.scrollIntoView({ block: "center" });
+      const box = element.getBoundingClientRect();
+      const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      if (at === null || !(element.contains(at) || at.contains(element)))
+        found.push(`"${name(element)}" cannot be brought to the screen`);
+    }
+    // The middle of the page, where none of them belongs.
+    const main = document.getElementById("main").getBoundingClientRect();
+    if (main.height > 4 * innerHeight) {
+      scrollTo(0, scrollY + main.top + main.height / 2);
+      for (const element of document.querySelectorAll(".notices, .pending")) {
+        if (part(element) > 0)
+          found.push(`"${name(element)}" takes ${Math.round(part(element) * 100)}% of the screen`);
+      }
+    }
+    scrollTo(0, before);
+    return found;
+  });
+  for (const problem of problems) fail(`${label}: ${problem}`);
+}
+
 /** The notices are on the screen wherever the page is, and leave most of it to the page. */
 async function checkNotices(page, label) {
+  if (page.viewportSize().height < shortest) {
+    await checkShortScreen(page, label);
+    return;
+  }
   const found = await page.evaluate(() => {
     // Behind a dialog everything is dimmed, and on a phone the dialog takes the whole screen.
     if (document.querySelector(".overlay") !== null) return null;

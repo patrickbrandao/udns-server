@@ -17,7 +17,7 @@ import { Notice } from "../ui/Notice";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved, useUnsavedRegistry } from "../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
-import { plain, raw } from "../untrusted";
+import { exact, keyOf, plain, raw, type AnyText, type Untrusted } from "../untrusted";
 import { zonePath } from "./zone/path";
 
 /** One account: data, state, password and the zones it reaches. */
@@ -52,14 +52,14 @@ export function UserPage() {
       <ResourceView what="the account" resource={resource}>
         {(user) => (
           <div className="stack-wide">
-            <Details key={raw(user.username)} user={user} resource={resource} />
+            <Details key={keyOf(user.username)} user={user} resource={resource} />
             {user.administrator ? (
               <section aria-labelledby="permissions">
                 <h2 id="permissions">Zones</h2>
                 <p>An administrator reaches every zone.</p>
               </section>
             ) : (
-              <Permissions username={raw(user.username)} />
+              <Permissions username={user.username} />
             )}
             <Danger user={user} resource={resource} />
           </div>
@@ -71,7 +71,7 @@ export function UserPage() {
 
 function Details({ user, resource }: { user: User; resource: Resource<User> }) {
   const notify = useNotify();
-  const stored = user.email === null ? "" : raw(user.email);
+  const stored = exact(user.email ?? "");
   const [email, setEmail] = useState(stored);
   const [administrator, setAdministrator] = useState(user.administrator);
   const changed = email.trim() !== stored || administrator !== user.administrator;
@@ -153,9 +153,9 @@ const zoneRoles = [
   { value: "editor", label: "Editor: changes records" },
 ] as const;
 
-function Permissions({ username }: { username: string }) {
+function Permissions({ username }: { username: Untrusted }) {
   const notify = useNotify();
-  const pages = usePages(`permissions/${username}`, (_, signal) =>
+  const pages = usePages(`permissions/${keyOf(username)}`, (_, signal) =>
     api.permissions(username, signal),
   );
   const [zone, setZone] = useState("");
@@ -163,7 +163,7 @@ function Permissions({ username }: { username: string }) {
   const [empty, setEmpty] = useState(false);
   useUnsaved(zone.trim() === "" ? undefined : `The access to ${plain(zone.trim())}`);
 
-  const set = useAction(async (name: string, next: ZoneRole, current: Permission | null) => {
+  const set = useAction(async (name: AnyText, next: ZoneRole, current: Permission | null) => {
     await api.setPermission(username, name, next, current);
     if (current === null) setZone("");
     notify(
@@ -197,7 +197,7 @@ function Permissions({ username }: { username: string }) {
             {permissions.map((permission) => {
               const other = permission.role === "editor" ? "viewer" : "editor";
               return (
-                <Row key={raw(permission.zone)}>
+                <Row key={keyOf(permission.zone)}>
                   <HeaderCell className="code">
                     <Link to={zonePath(permission.zone)}>
                       <Data value={permission.zone} />
@@ -209,7 +209,7 @@ function Permissions({ username }: { username: string }) {
                       small
                       aria-label={`Make ${other} in ${plain(permission.zone)}`}
                       onPress={() => {
-                        set.run(raw(permission.zone), other, permission);
+                        set.run(permission.zone, other, permission);
                       }}
                     >
                       Make {other}
@@ -242,7 +242,7 @@ function Permissions({ username }: { username: string }) {
           const name = zone.trim().toLowerCase();
           setEmpty(name === "");
           if (name !== "") {
-            set.run(name, role, pages.items?.find((p) => raw(p.zone) === name) ?? null);
+            set.run(name, role, pages.items?.find((p) => raw(p.zone) === raw(name)) ?? null);
           }
         }}
       >

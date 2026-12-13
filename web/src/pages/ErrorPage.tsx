@@ -2,8 +2,8 @@ import { isRouteErrorResponse, useRouteError } from "react-router";
 import { useExtras } from "../layout/extras";
 
 /**
- * Shown when a page fails to render. It is drawn outside the layout, which may be the part
- * that failed, and uses a plain link that reloads the interface.
+ * Shown when the layout fails to render, or a page outside it: what fails inside is shown there
+ * (PageError.tsx). It uses a plain link that reloads the interface.
  */
 export function ErrorPage() {
   const error = useRouteError();

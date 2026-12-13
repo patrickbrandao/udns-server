@@ -24,11 +24,11 @@ import { Value } from "../../ui/Diff";
 import { Notice } from "../../ui/Notice";
 import { Checkbox, SelectField, TextAreaField, TextField } from "../../ui/fields";
 import { useUnsaved, useUnsavedRegistry } from "../../ui/unsaved";
-import { plain, raw, untrusted } from "../../untrusted";
+import { exact, plain, untrusted, type Untrusted } from "../../untrusted";
 import { draftKey, type Draft } from "./drafts";
 
 interface RecordDialogProps {
-  zone: string;
+  zoneName: Untrusted;
   /** The set to edit, with the value typed so far; undefined for a new one. */
   draft?: Draft | undefined;
   /** The set was changed by somebody else after it was read. */
@@ -85,19 +85,22 @@ function entriesText(place: Place, entries: Entry[]): string {
 
 /** Form to create or change a record set, by fields or as text. */
 export function RecordDialog({
-  zone,
+  zoneName,
   draft,
   conflict,
   isTaken,
   onApply,
   onClose,
 }: RecordDialogProps) {
+  // The fields and the rules of DNS need strings. What is shown goes through the fields, which
+  // draw every string with its marks.
+  const zone = exact(zoneName);
   const start = draft?.value ?? draft?.base ?? null;
   const [name, setName] = useState("");
   const [type, setType] = useState(draft?.type ?? "A");
   const [ttl, setTtl] = useState(String(start?.ttl ?? 3600));
   // The form shows what the set had when it opened, whatever happens to it meanwhile.
-  const [original] = useState(() => (start?.records ?? []).map(raw));
+  const [original] = useState(() => (start?.records ?? []).map((r) => exact(r)));
   const stored = useMemo(() => readStored(type, draft ? original : []), [type, draft, original]);
   const [entries, setEntries] = useState<Entry[]>(() =>
     start === null ? [entry("A")] : original.map((r) => entry(type, r)),
@@ -107,7 +110,7 @@ export function RecordDialog({
 
   const definition = recordType(type);
   const place: Place = { type, zone, stored };
-  const finalName = draft ? raw(draft.name) : relative(name, zone);
+  const finalName = draft ? exact(draft.name) : relative(name, zone);
 
   const toText = (): string => entriesText(place, entries);
 

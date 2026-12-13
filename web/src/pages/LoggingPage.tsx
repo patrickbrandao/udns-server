@@ -12,7 +12,7 @@ import { Notice } from "../ui/Notice";
 import { useNotify } from "../ui/notifications";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
-import { raw } from "../untrusted";
+import { keyOf } from "../untrusted";
 import { zonePath } from "./zone/path";
 
 /** Query logging of this server and by zone, and the debug mode (specs/014). */
@@ -61,7 +61,7 @@ export function LoggingPage() {
               {(items) => (
                 <Table label="Zones being logged" columns={["Zone", "Until"]}>
                   {items.map((zone) => (
-                    <Row key={raw(zone.name)}>
+                    <Row key={keyOf(zone.name)}>
                       <HeaderCell className="code">
                         <Link to={zonePath(zone.name, "settings")}>
                           <Data value={zone.name} />

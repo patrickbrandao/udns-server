@@ -1,30 +1,20 @@
-import { raw, untrusted, type AnyText, type Untrusted } from "../untrusted";
-import { readProblem } from "./problem";
+import { addressPart, joined, plain, untrusted, type AnyText, type Untrusted } from "../untrusted";
+import { readProblem, readRetry } from "./problem";
+import * as shapes from "./shapes";
 import { transport } from "./transport";
 import type {
-  AccessEntry,
-  Account,
-  AuditEntry,
-  Batch,
   Change,
-  CreatedToken,
-  CreatedTsigKey,
-  Debug,
   Denial,
-  Dnssec,
   DnssecAction,
   NewToken,
   NewTsigKey,
   NewZone,
-  Page,
   Permission,
   Problem,
-  RestorePlan,
   RestoreTarget,
   Role,
-  RRset,
+  Sent,
   Server,
-  Status,
   Token,
   TsigKey,
   User,
@@ -34,11 +24,14 @@ import type {
 /** An answer of the API other than success, or no answer at all (status 0). */
 export class ApiError extends Error {
   readonly problem: Problem;
+  /** When the server says that the same request may work, in words. */
+  readonly retry: string | undefined;
 
-  constructor(problem: Problem) {
-    super(raw(problem.detail ?? problem.title));
+  constructor(problem: Problem, retry?: string) {
+    super(plain(problem.detail ?? problem.title));
     this.name = "ApiError";
     this.problem = problem;
+    this.retry = retry;
   }
 
   get status(): number {
@@ -52,9 +45,9 @@ export class ApiError extends Error {
 
 /** Text to show for any error. */
 export function errorMessage(error: unknown): Untrusted {
-  return error instanceof ApiError
-    ? (error.problem.detail ?? error.problem.title)
-    : untrusted("An unexpected error stopped this request.");
+  if (!(error instanceof ApiError)) return untrusted("An unexpected error stopped this request.");
+  const text = error.problem.detail ?? error.problem.title;
+  return error.retry === undefined ? text : joined`${text} ${error.retry}`;
 }
 
 /** Message of the first error of a 422 about the given field. */
@@ -79,23 +72,30 @@ interface Options {
 }
 
 /** An error that the API did not describe. */
-function ownError(status: number, code: string, title: string, detail: string): ApiError {
-  return new ApiError({
-    type: "about:blank",
-    title: untrusted(title),
-    detail: untrusted(detail),
-    status,
-    code,
-  });
+function ownError(
+  status: number,
+  code: string,
+  title: string,
+  detail: string,
+  retry?: string,
+): ApiError {
+  return new ApiError(
+    { type: "about:blank", title: untrusted(title), detail: untrusted(detail), status, code },
+    retry,
+  );
 }
 
-/** Something on the way, such as a proxy, answered with a page of its own or cut the answer. */
-function foreignAnswer(status: number): ApiError {
+/**
+ * Something on the way, such as a proxy, answered with a page of its own, or cut or changed the
+ * answer.
+ */
+function foreignAnswer({ status, headers }: Response): ApiError {
   return ownError(
     status,
     "foreign_answer",
     "Unreadable answer",
     `What answered is not the API of this server, or its answer is incomplete (HTTP status ${String(status)}). If there is a proxy on the way, check it, and try again.`,
+    readRetry(headers),
   );
 }
 
@@ -106,7 +106,13 @@ function foreignAnswer(status: number): ApiError {
  */
 const forgeryHeader = { "X-UDNS-Request": "web" };
 
-async function call<T>(method: string, path: string, options: Options = {}): Promise<T> {
+/** Sends a request. An answer that is a success but does not pass the check is an error too. */
+async function call<T>(
+  check: shapes.Check<T>,
+  method: string,
+  path: string,
+  options: Options = {},
+): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (method !== "GET") Object.assign(headers, forgeryHeader);
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
@@ -129,22 +135,24 @@ async function call<T>(method: string, path: string, options: Options = {}): Pro
       "The server did not answer. Check your connection and try again.",
     );
   }
-  if (response.status === 204) return undefined as T;
   let body: unknown;
-  try {
-    body = await response.json();
-  } catch (error) {
-    if (options.signal?.aborted) throw error;
-    throw foreignAnswer(response.status);
+  if (response.status !== 204) {
+    try {
+      body = await response.json();
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      throw foreignAnswer(response);
+    }
   }
-  if (response.ok) return body as T;
+  if (response.ok) {
+    if (check(body)) return body;
+    throw foreignAnswer(response);
+  }
   const problem = readProblem(body, response.status);
-  if (problem === undefined) throw foreignAnswer(response.status);
+  if (problem === undefined) throw foreignAnswer(response);
   if (problem.status === 401 && problem.code === "session_required") onUnauthorized?.();
-  throw new ApiError(problem);
+  throw new ApiError(problem, readRetry(response.headers));
 }
-
-const enc = (part: AnyText) => encodeURIComponent(raw(part));
 
 /** Adds the parameters that have a value to a path. */
 function query(path: string, params: Record<string, string | null | undefined>): string {
@@ -165,29 +173,30 @@ export interface RRsetFilter {
 
 /** Every operation of the interface, by route of specs/009. */
 export const api = {
-  login: (username: string, password: string) =>
-    call<Account>("POST", "/session", { body: { username, password } }),
-  logout: () => call<undefined>("DELETE", "/session"),
-  me: (signal?: AbortSignal) => call<Account>("GET", "/me", signal ? { signal } : {}),
+  login: (username: Sent, password: string) =>
+    call(shapes.isAccount, "POST", "/session", { body: { username, password } }),
+  logout: () => call(shapes.isNothing, "DELETE", "/session"),
+  me: (signal?: AbortSignal) => call(shapes.isAccount, "GET", "/me", signal ? { signal } : {}),
   changePassword: (current: string, password: string) =>
-    call<Account>("PUT", "/me/password", { body: { current, password } }),
-  status: (signal: AbortSignal) => call<Status>("GET", "/status", { signal }),
+    call(shapes.isAccount, "PUT", "/me/password", { body: { current, password } }),
+  status: (signal: AbortSignal) => call(shapes.isStatus, "GET", "/status", { signal }),
 
   zones: (search: string, cursor: string | null, signal: AbortSignal) =>
-    call<Page<Zone>>("GET", query("/zones", { search, cursor }), { signal }),
+    call(shapes.isZones, "GET", query("/zones", { search, cursor }), { signal }),
   /** Zones with query logging on. */
   zonesLogging: (cursor: string | null, signal: AbortSignal) =>
-    call<Page<Zone>>("GET", query("/zones", { query_log: "true", cursor }), { signal }),
+    call(shapes.isZones, "GET", query("/zones", { query_log: "true", cursor }), { signal }),
   zone: (zone: AnyText, signal: AbortSignal) =>
-    call<Zone>("GET", `/zones/${enc(zone)}`, { signal }),
-  createZone: (zone: NewZone) => call<Zone>("POST", "/zones", { body: zone }),
+    call(shapes.isZone, "GET", `/zones/${addressPart(zone)}`, { signal }),
+  createZone: (zone: NewZone) => call(shapes.isZone, "POST", "/zones", { body: zone }),
   deleteZone: (zone: Zone) =>
-    call<undefined>("DELETE", `/zones/${enc(zone.name)}`, { version: zone.version }),
+    call(shapes.isNothing, "DELETE", `/zones/${addressPart(zone.name)}`, { version: zone.version }),
 
   rrsets: (zone: AnyText, filter: RRsetFilter, cursor: string | null, signal: AbortSignal) =>
-    call<Page<RRset>>(
+    call(
+      shapes.isRRsets,
       "GET",
-      query(`/zones/${enc(zone)}/rrsets`, {
+      query(`/zones/${addressPart(zone)}/rrsets`, {
         name: filter.name,
         type: filter.type,
         active: filter.inactive ? "false" : undefined,
@@ -196,64 +205,83 @@ export const api = {
       { signal },
     ),
   saveBatch: (zone: AnyText, changes: Change[]) =>
-    call<Batch>("POST", `/zones/${enc(zone)}/batches`, { body: { changes } }),
+    call(shapes.isBatch, "POST", `/zones/${addressPart(zone)}/batches`, { body: { changes } }),
 
   history: (zone: AnyText, name: string, cursor: string | null, signal: AbortSignal) =>
-    call<Page<Batch>>("GET", query(`/zones/${enc(zone)}/history`, { name, cursor }), { signal }),
+    call(shapes.isBatches, "GET", query(`/zones/${addressPart(zone)}/history`, { name, cursor }), {
+      signal,
+    }),
   planRestore: (zone: AnyText, target: RestoreTarget, signal: AbortSignal) =>
-    call<RestorePlan>("POST", `/zones/${enc(zone)}/restore`, {
+    call(shapes.isRestorePlan, "POST", `/zones/${addressPart(zone)}/restore`, {
       body: { ...target, dry_run: true },
       signal,
     }),
   restore: (zone: AnyText, target: RestoreTarget, version: string) =>
-    call<Batch>("POST", `/zones/${enc(zone)}/restore`, { body: target, version }),
+    call(shapes.isBatch, "POST", `/zones/${addressPart(zone)}/restore`, { body: target, version }),
 
   dnssec: (zone: AnyText, signal: AbortSignal) =>
-    call<Dnssec>("GET", `/zones/${enc(zone)}/dnssec`, { signal }),
+    call(shapes.isDnssec, "GET", `/zones/${addressPart(zone)}/dnssec`, { signal }),
   dnssecAction: (
     zone: AnyText,
     action: DnssecAction,
     version: string,
     body: { denial?: Denial; ds_ttl?: number } = {},
-  ) => call<Dnssec>("POST", `/zones/${enc(zone)}/dnssec/${action}`, { body, version }),
+  ) =>
+    call(shapes.isDnssec, "POST", `/zones/${addressPart(zone)}/dnssec/${action}`, {
+      body,
+      version,
+    }),
 
   setZoneQueryLog: (zone: Zone, enabled: boolean, hours: number | null) =>
-    call<Zone>("PUT", `/zones/${enc(zone.name)}/query-log`, {
+    call(shapes.isZone, "PUT", `/zones/${addressPart(zone.name)}/query-log`, {
       body: { enabled, hours },
       version: zone.version,
     }),
 
   tsigKeys: (zone: AnyText, signal: AbortSignal) =>
-    call<Page<TsigKey>>("GET", `/zones/${enc(zone)}/tsig-keys`, { signal }),
+    call(shapes.isTsigKeys, "GET", `/zones/${addressPart(zone)}/tsig-keys`, { signal }),
   createTsigKey: (zone: AnyText, key: NewTsigKey) =>
-    call<CreatedTsigKey>("POST", `/zones/${enc(zone)}/tsig-keys`, { body: key }),
+    call(shapes.isCreatedTsigKey, "POST", `/zones/${addressPart(zone)}/tsig-keys`, { body: key }),
   deleteTsigKey: (zone: AnyText, key: TsigKey) =>
-    call<undefined>("DELETE", `/zones/${enc(zone)}/tsig-keys/${enc(key.id)}`, {
-      version: key.version,
+    call(
+      shapes.isNothing,
+      "DELETE",
+      `/zones/${addressPart(zone)}/tsig-keys/${addressPart(key.id)}`,
+      {
+        version: key.version,
+      },
+    ),
+
+  tokens: (signal: AbortSignal) => call(shapes.isTokens, "GET", "/tokens", { signal }),
+  createToken: (token: NewToken) => call(shapes.isCreatedToken, "POST", "/tokens", { body: token }),
+  deleteToken: (token: Token) =>
+    call(shapes.isNothing, "DELETE", `/tokens/${addressPart(token.id)}`, {
+      version: token.version,
     }),
 
-  tokens: (signal: AbortSignal) => call<Page<Token>>("GET", "/tokens", { signal }),
-  createToken: (token: NewToken) => call<CreatedToken>("POST", "/tokens", { body: token }),
-  deleteToken: (token: Token) =>
-    call<undefined>("DELETE", `/tokens/${enc(token.id)}`, { version: token.version }),
-
-  users: (signal: AbortSignal) => call<Page<User>>("GET", "/users", { signal }),
+  users: (signal: AbortSignal) => call(shapes.isUsers, "GET", "/users", { signal }),
   user: (username: AnyText, signal: AbortSignal) =>
-    call<User>("GET", `/users/${enc(username)}`, { signal }),
+    call(shapes.isUser, "GET", `/users/${addressPart(username)}`, { signal }),
   createUser: (user: {
     username: string;
     email: string | null;
     administrator: boolean;
     password: string;
-  }) => call<User>("POST", "/users", { body: user }),
+  }) => call(shapes.isUser, "POST", "/users", { body: user }),
   updateUser: (
     user: User,
     change: { email?: string | null; administrator?: boolean; active?: boolean; password?: string },
-  ) => call<User>("PATCH", `/users/${enc(user.username)}`, { body: change, version: user.version }),
+  ) =>
+    call(shapes.isUser, "PATCH", `/users/${addressPart(user.username)}`, {
+      body: change,
+      version: user.version,
+    }),
   deleteUser: (user: User) =>
-    call<undefined>("DELETE", `/users/${enc(user.username)}`, { version: user.version }),
+    call(shapes.isNothing, "DELETE", `/users/${addressPart(user.username)}`, {
+      version: user.version,
+    }),
   permissions: (username: AnyText, signal: AbortSignal) =>
-    call<Page<Permission>>("GET", `/users/${enc(username)}/permissions`, { signal }),
+    call(shapes.isPermissions, "GET", `/users/${addressPart(username)}/permissions`, { signal }),
   /** `current` is the permission being replaced, or null for a new one. */
   setPermission: (
     username: AnyText,
@@ -261,24 +289,36 @@ export const api = {
     role: Exclude<Role, "administrator">,
     current: Permission | null,
   ) =>
-    call<Permission>("PUT", `/users/${enc(username)}/permissions/${enc(zone)}`, {
-      body: { role },
-      ...(current ? { version: current.version } : {}),
-    }),
+    call(
+      shapes.isPermission,
+      "PUT",
+      `/users/${addressPart(username)}/permissions/${addressPart(zone)}`,
+      {
+        body: { role },
+        ...(current ? { version: current.version } : {}),
+      },
+    ),
   deletePermission: (username: AnyText, permission: Permission) =>
-    call<undefined>("DELETE", `/users/${enc(username)}/permissions/${enc(permission.zone)}`, {
-      version: permission.version,
-    }),
+    call(
+      shapes.isNothing,
+      "DELETE",
+      `/users/${addressPart(username)}/permissions/${addressPart(permission.zone)}`,
+      {
+        version: permission.version,
+      },
+    ),
 
-  servers: (signal: AbortSignal) => call<Page<Server>>("GET", "/servers", { signal }),
+  servers: (signal: AbortSignal) => call(shapes.isServers, "GET", "/servers", { signal }),
   retireServer: (server: Server) =>
-    call<undefined>("DELETE", `/servers/${enc(server.id)}`, { version: server.version }),
+    call(shapes.isNothing, "DELETE", `/servers/${addressPart(server.id)}`, {
+      version: server.version,
+    }),
 
   setServerQueryLog: (hours: number | null) =>
-    call<Status>("PUT", "/query-log", { body: { hours } }),
-  setDebug: (hours: number | null) => call<Debug>("PUT", "/debug", { body: { hours } }),
+    call(shapes.isStatus, "PUT", "/query-log", { body: { hours } }),
+  setDebug: (hours: number | null) => call(shapes.isDebug, "PUT", "/debug", { body: { hours } }),
   audit: (account: string, cursor: string | null, signal: AbortSignal) =>
-    call<Page<AuditEntry>>("GET", query("/audit", { account, cursor }), { signal }),
+    call(shapes.isAudit, "GET", query("/audit", { account, cursor }), { signal }),
   accessLog: (account: string, cursor: string | null, signal: AbortSignal) =>
-    call<Page<AccessEntry>>("GET", query("/access-log", { account, cursor }), { signal }),
+    call(shapes.isAccessLog, "GET", query("/access-log", { account, cursor }), { signal }),
 };

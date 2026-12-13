@@ -4,7 +4,7 @@ import { useState } from "react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { Button } from "./Button";
 import { Dialog } from "./Dialog";
-import { returnFocus, useFocusKeeper } from "./focus";
+import { placeToReturn, returnFocus, useFocusKeeper } from "./focus";
 
 /** Holds every frame until `run`, as a machine too busy to draw. */
 function holdFrames() {
@@ -61,7 +61,98 @@ function Example({ leaves }: { leaves: boolean }) {
   );
 }
 
+/** A dialog that takes the place of another, as the one of a new token. */
+function Chain() {
+  const [step, setStep] = useState(0);
+  return (
+    <main id="main">
+      <h1 tabIndex={-1}>Page</h1>
+      <Button
+        onPress={() => {
+          setStep(1);
+        }}
+      >
+        Open
+      </Button>
+      {step === 1 && (
+        <Dialog key="first" title="First" onClose={() => undefined}>
+          <Button
+            onPress={() => {
+              setStep(2);
+            }}
+          >
+            Next
+          </Button>
+        </Dialog>
+      )}
+      {step === 2 && (
+        <Dialog
+          key="second"
+          title="Second"
+          onClose={() => {
+            setStep(0);
+          }}
+        >
+          <Button>Inside</Button>
+        </Dialog>
+      )}
+    </main>
+  );
+}
+
 describe("focus after a dialog", () => {
+  it("goes back to what opened the first one when another took its place", async () => {
+    const user = userEvent.setup();
+    render(<Chain />);
+    await user.click(screen.getByRole("button", { name: "Open" }));
+    await user.click(await screen.findByRole("button", { name: "Next" }));
+    const second = await screen.findByRole("dialog", { name: "Second" });
+    await waitFor(() => {
+      expect(second.contains(document.activeElement)).toBe(true);
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+    });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Open" }));
+  });
+
+  it("goes to the first place that is still there, and never to the body", () => {
+    render(<button type="button">Open</button>);
+    const button = screen.getByRole("button", { name: "Open" });
+    const gone = document.createElement("button");
+    expect(placeToReturn([null, document.body, gone, button])).toBe(button);
+    expect(placeToReturn([document.body, gone, undefined])).toBeNull();
+  });
+
+  it("goes to the heading when nothing had it before", async () => {
+    const user = userEvent.setup();
+    const page = (open: boolean, close: () => void) => (
+      <main id="main">
+        <h1 tabIndex={-1}>Page</h1>
+        {open && (
+          <Dialog title="Example" onClose={close}>
+            <Button>Inside</Button>
+          </Dialog>
+        )}
+      </main>
+    );
+    const { rerender } = render(page(false, () => undefined));
+    expect(document.activeElement).toBe(document.body);
+    rerender(
+      page(true, () => {
+        rerender(page(false, () => undefined));
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
+    });
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Page" }));
+    });
+  });
+
   /** A page still inert, as react-aria leaves it when the frame comes before its effect. */
   function inertPage() {
     render(

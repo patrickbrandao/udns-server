@@ -45,6 +45,20 @@ isolated, its data is late, or an administrator turned on query logging or debug
 scrolls. What administrators turned on is folded in one line when there is another notice, so that all of them fit on a
 small phone: **Details** opens it, also with the keyboard.
 
+On a screen with less than 400 pixels of height, as the one of a page enlarged to 400%, the notices and the bar of
+pending changes would leave no room for the page. There they stay in their places, at the top and at the end of the
+page, and scroll with it.
+
+### When something goes wrong
+
+An error appears in the page, beside what it is about, and what you typed stays in the form. That is also so for an
+answer that is not what the interface asked for, such as the page of a proxy or a list without its items. An error text
+longer than 1000 characters is cut. When the server refuses because there were too many requests, the message says when
+to try again, if the server told it.
+
+If a page cannot be shown at all, the menu, the notices and the pending changes of the zone stay, and **Try again**
+draws it once more.
+
 ### Names that look like others
 
 A name may have characters that cannot be seen, or that turn around the text after them, and so look like the name of
@@ -52,6 +66,14 @@ something else. The interface writes their codes in the middle of the text, as i
 direction of each text apart from the sentence where it appears. A field says it too, while you type or after you paste.
 Accents, emoji and names in Arabic, Hebrew or any other script appear as usual. Selecting a text and copying it gives
 the text as it is, without the codes.
+
+Some names that hide nothing get a code too, because they have a character that can also be used for a disguise: the
+narrow space of French (`U+202F`), the sign that separates vowels in Mongolian (`U+180E`) and the vowels of Khmer that
+are never drawn (`U+17B4` and `U+17B5`), for example. The code changes nothing in the name.
+
+Where the interface can only use plain text, such as the title of the window or what a screen reader says, a name that
+writes a code with ordinary letters, as `[U+200B]`, appears with `[U+005B]` in the place of its bracket. So it is not
+taken for a name that has the character.
 
 Letters that look the same in different scripts, such as the Latin and the Cyrillic "a", are not told apart.
 
@@ -118,7 +140,8 @@ also follows the main flows, with some of their errors. It fails on:
 - a content security policy violation, a console error or a request to another origin;
 - an accessibility violation found by axe-core, including color contrast, or a control smaller than 24 by 24 pixels;
 - horizontal scrolling, or a notice that leaves the screen when the page scrolls;
-- a control that the Tab key does not reach, or whose focus cannot be seen;
+- a notice or the bar of pending changes that takes room from the page on a screen of 320 by 256 or 320 by 200 pixels;
+- a control that the Tab key does not reach, whose focus cannot be seen, or that something covers while it has it;
 - a time without UTC beside it;
 - an action that is missing for who has it, or that the API would refuse to who sees it;
 - an address that, with nobody signed in, shows anything other than the sign-in page.
@@ -138,18 +161,40 @@ each one, which takes most of the time of a long test on a busy machine: keep it
 
 Every text of the API that somebody else may have chosen, such as a name, a record or an error message, has the type
 `Untrusted` of `web/src/untrusted.ts`, which is not a string. Putting it in the page, in an attribute or in a sentence
-is an error of types, or of lint in a template. The ways out are:
+is an error of types, or of lint in a template or when it is added to a string. The ways out are:
 
 | Use | For |
 |---|---|
 | `<Data value={name} />` | the page: isolates the direction and marks what cannot be seen |
 | `plain(name)` | where only a string fits: `aria-label`, the title of the window, an option of a list |
-| `raw(name)` | comparing, sending back, copying or putting in an address; never for showing, which ESLint refuses |
+| `raw(name)` | comparing and sending back to the API |
+| `keyOf(name)` | the `key` of an element or of a request: a string of plain ASCII, different for each text |
+| `addressPart(name)` | one part of an address, already escaped |
+| ``joined`${name} and ${other}` `` | a longer text with names in it, which is `Untrusted` too |
+| `exact(name)` | the clipboard, the value of a field and the rules of DNS, which take only a string |
+
+`raw` gives the type `Raw`, which is neither a string nor something that React draws. A variable, another name in the
+import, `.trim()`, a condition or a sum do not change that: each of them is refused by the types or by ESLint.
+`JSON.stringify` of a value with such a text in it gives `Raw` too. `exact` gives a string, which nothing keeps off the
+page, so only the files listed in `web/eslint.config.js` may import it. These rules find mistakes; they do not stop who
+goes around them on purpose, with a type assertion or a computed name. `web/src/forms.test.ts` has the forms that are
+refused and the ones that are accepted.
 
 When the types come from `openapi.yaml`, its free texts must keep the type `Untrusted`. What comes from the address of
 the page is a string for the compiler: show it with `<Data>` too.
 
-ESLint also refuses every way of reading a text as HTML, such as `innerHTML`, `srcdoc` or `dangerouslySetInnerHTML`.
+ESLint also refuses every way of reading a text as HTML, such as `innerHTML`, `srcdoc` or `dangerouslySetInnerHTML`, and
+of running it as code: `eval` and `new Function`.
+
+### Answers of the API
+
+The type of an answer is only a promise until somebody checks it. `web/src/api/shapes.ts` has one check for each type of
+`web/src/api/types.ts`, and it is the only place that has them. Every function of `web/src/api/client.ts` names the
+check of its answer. One that does not pass it, such as `null`, a list without `items` or an empty answer where a list
+is expected, becomes the error `foreign_answer`, which the page shows like any other. The compiler refuses a check that
+forgets a field. What the interface does not know, besides the fields that it needs, is ignored.
+
+An error that escapes while a page is drawn stays inside the frame: see `contained` in `web/src/routes.tsx`.
 
 ### Simulated data
 

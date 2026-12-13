@@ -11,6 +11,15 @@ export function pageTarget(): HTMLElement | null {
 }
 
 /**
+ * The first of these that the focus can go back to. The body has the focus when nothing else
+ * has: it is no place to go back to, whether or not react-aria offers it.
+ */
+export function placeToReturn(places: unknown[]): HTMLElement | null {
+  const elements = places.filter((place) => place instanceof HTMLElement);
+  return elements.find((element) => element !== document.body && element.isConnected) ?? null;
+}
+
+/**
  * Gives the focus back after a dialog, to the element or, when it is gone, to the page.
  *
  * While a dialog is open react-aria makes everything else `inert`, and takes that away in an

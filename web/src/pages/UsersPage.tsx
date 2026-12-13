@@ -14,10 +14,10 @@ import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
-import { raw, type AnyText } from "../untrusted";
+import { addressPart, keyOf, type AnyText } from "../untrusted";
 
 export function userPath(username: AnyText): string {
-  return `/users/${encodeURIComponent(raw(username))}`;
+  return `/users/${addressPart(username)}`;
 }
 
 /** Every account of the installation. Only administrators get here. */
@@ -42,7 +42,7 @@ export function UsersPage() {
         {(users) => (
           <Table label="Accounts" columns={["User name", "Email", "Role", "State", "Last sign-in"]}>
             {users.map((user) => (
-              <Row key={raw(user.username)}>
+              <Row key={keyOf(user.username)}>
                 <HeaderCell>
                   <Link to={userPath(user.username)}>
                     <Data value={user.username} />

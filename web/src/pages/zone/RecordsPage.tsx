@@ -17,7 +17,7 @@ import { Checkbox, SelectField, TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
 import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
-import { plain, raw, type Untrusted } from "../../untrusted";
+import { keyOf, plain, raw, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
 import { draftKey, toChange, type Draft } from "./drafts";
 import { RecordDialog } from "./RecordDialog";
@@ -31,7 +31,7 @@ import {
 
 /** Whether the API accepts deleting the set: a zone always keeps its SOA and NS records. */
 function canDelete(set: { name: Untrusted; type: string }): boolean {
-  return !(raw(set.name) === "@" && (set.type === "SOA" || set.type === "NS"));
+  return !(raw(set.name) === raw("@") && (set.type === "SOA" || set.type === "NS"));
 }
 
 /** Records of a zone, with filters. Changes wait on the screen and are saved as one batch. */
@@ -44,7 +44,7 @@ export function RecordsPage() {
   const inactive = params.get("inactive") === "true";
   const settledName = useDebounced(name.trim());
   const pages = usePages(
-    `rrsets/${raw(zone.name)}/${type}/${String(inactive)}/${settledName}`,
+    `rrsets/${keyOf(zone.name)}/${type}/${String(inactive)}/${settledName}`,
     (cursor, signal) =>
       api.rrsets(zone.name, { name: settledName, type, inactive }, cursor, signal),
   );
@@ -273,7 +273,7 @@ export function RecordsPage() {
                     </Cell>
                   )}
                   <HeaderCell className="code">
-                    <span title={plain(displayName(raw(set.name), raw(zone.name)))}>
+                    <span title={plain(displayName(set.name, zone.name))}>
                       <Data value={set.name} />
                     </span>
                   </HeaderCell>
@@ -381,7 +381,7 @@ export function RecordsPage() {
 
       {editing && (
         <RecordDialog
-          zone={raw(zone.name)}
+          zoneName={zone.name}
           draft={editing.draft}
           conflict={editing.draft && openConflict(failure, editing.draft)}
           isTaken={(key) => drafts.get(key) !== undefined || items.some((s) => draftKey(s) === key)}
@@ -439,7 +439,7 @@ function RecordList({ records }: { records: Untrusted[] }) {
     <>
       <ul className="code-list">
         {visible.map((record) => (
-          <li key={raw(record)}>
+          <li key={keyOf(record)}>
             <Data value={record} />
           </li>
         ))}

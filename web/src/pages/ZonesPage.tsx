@@ -11,7 +11,7 @@ import { DnssecBadge } from "../ui/DnssecBadge";
 import { TextField } from "../ui/fields";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
-import { raw } from "../untrusted";
+import { keyOf } from "../untrusted";
 import { zonePath } from "./zone/path";
 
 /** Zones the account can see, with search. */
@@ -76,7 +76,7 @@ export function ZonesPage() {
         {(zones) => (
           <Table label="Zones" columns={["Zone", "DNSSEC", "Record sets", "Your role", "Changed"]}>
             {zones.map((zone) => (
-              <Row key={raw(zone.name)}>
+              <Row key={keyOf(zone.name)}>
                 <HeaderCell className="code">
                   <Link to={zonePath(zone.name)}>
                     <Data value={zone.name} />

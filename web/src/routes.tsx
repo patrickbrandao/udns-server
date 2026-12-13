@@ -12,6 +12,7 @@ import { LogsLayout } from "./pages/LogsLayout";
 import { NewReverseZonePage } from "./pages/NewReverseZonePage";
 import { NewZonePage } from "./pages/NewZonePage";
 import { NotFoundPage } from "./pages/NotFoundPage";
+import { PageError, SectionError } from "./pages/PageError";
 import { PasswordPage } from "./pages/PasswordPage";
 import { ServersPage } from "./pages/ServersPage";
 import { SignOutPage } from "./pages/SignOutPage";
@@ -31,6 +32,11 @@ function page(path: string, access: Access, element: ReactElement): RouteObject 
   return { ...(path === "" ? { index: true } : { path }), element, handle };
 }
 
+/** Shows the error of any of these pages in its place, and leaves what is around it. */
+function contained(errorElement: ReactElement, children: RouteObject[]): RouteObject {
+  return { errorElement, children };
+}
+
 /**
  * Routes of the interface: every screen of specs/011. A new page also needs its rule in
  * `scripts/browser/screens.mjs`: the browser test fails without it.
@@ -48,35 +54,39 @@ export const routes: RouteObject[] = [
         element: <Layout />,
         handle: { guards: true } satisfies FrameHandle,
         children: [
-          page("", "account", <Navigate to="/zones" replace />),
-          page("zones", "account", <ZonesPage />),
-          page("zones/new", "administrator", <NewZonePage />),
-          page("zones/new-reverse", "administrator", <NewReverseZonePage />),
-          {
-            path: "zones/:zone",
-            element: <ZoneLayout />,
-            children: [
-              page("", "zone-viewer", <RecordsPage />),
-              page("dnssec", "zone-viewer", <DnssecPage />),
-              page("history", "zone-viewer", <HistoryPage />),
-              page("tsig-keys", "zone-editor", <TsigKeysPage />),
-              page("settings", "zone-administrator", <SettingsPage />),
-            ],
-          },
-          page("account", "account", <AccountPage />),
-          page("users", "administrator", <UsersPage />),
-          page("users/:user", "administrator", <UserPage />),
-          page("servers", "administrator", <ServersPage />),
-          {
-            path: "logs",
-            element: <LogsLayout />,
-            children: [
-              page("", "administrator", <LoggingPage />),
-              page("audit", "administrator", <AuditPage />),
-              page("access", "administrator", <AccessPage />),
-            ],
-          },
-          page("*", "account", <NotFoundPage />),
+          contained(<PageError />, [
+            page("", "account", <Navigate to="/zones" replace />),
+            page("zones", "account", <ZonesPage />),
+            page("zones/new", "administrator", <NewZonePage />),
+            page("zones/new-reverse", "administrator", <NewReverseZonePage />),
+            {
+              path: "zones/:zone",
+              element: <ZoneLayout />,
+              children: [
+                contained(<SectionError />, [
+                  page("", "zone-viewer", <RecordsPage />),
+                  page("dnssec", "zone-viewer", <DnssecPage />),
+                  page("history", "zone-viewer", <HistoryPage />),
+                  page("tsig-keys", "zone-editor", <TsigKeysPage />),
+                  page("settings", "zone-administrator", <SettingsPage />),
+                ]),
+              ],
+            },
+            page("account", "account", <AccountPage />),
+            page("users", "administrator", <UsersPage />),
+            page("users/:user", "administrator", <UserPage />),
+            page("servers", "administrator", <ServersPage />),
+            {
+              path: "logs",
+              element: <LogsLayout />,
+              children: [
+                page("", "administrator", <LoggingPage />),
+                page("audit", "administrator", <AuditPage />),
+                page("access", "administrator", <AccessPage />),
+              ],
+            },
+            page("*", "account", <NotFoundPage />),
+          ]),
         ],
       },
     ],

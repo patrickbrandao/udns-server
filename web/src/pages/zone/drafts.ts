@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { Change, RRset, RRsetValue } from "../../api/types";
-import { raw, type AnyText, type Untrusted } from "../../untrusted";
+import { keyOf, raw, type AnyText, type Untrusted } from "../../untrusted";
 
 /** A change to a record set that was not sent yet. */
 export interface Draft {
@@ -13,7 +13,7 @@ export interface Draft {
 }
 
 export function draftKey(item: { name: AnyText; type: string }): string {
-  return `${raw(item.name)} ${item.type}`;
+  return keyOf(item.name, item.type);
 }
 
 export function sameValue(a: RRsetValue | null, b: RRsetValue | null): boolean {

@@ -3,6 +3,7 @@ import { api } from "../api/client";
 import type { Account } from "../api/types";
 import { useAction } from "../hooks/useAction";
 import { useSession } from "../session/context";
+import { AccountName } from "../ui/AccountName";
 import { ActionError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
@@ -35,15 +36,7 @@ export function SessionExpired({ account }: { account: Account }) {
           </strong>{" "}
           to continue where you stopped.
         </p>
-        {/* Lets password managers know which account this is. */}
-        <input
-          type="text"
-          name="username"
-          autoComplete="username"
-          value={raw(account.username)}
-          readOnly
-          hidden
-        />
+        <AccountName username={account.username} />
         <TextField
           label="Password"
           type="password"

@@ -98,6 +98,21 @@ describe("state of the server", () => {
     },
   );
 
+  it.each(["editor", "viewer"] as const)(
+    "does not tell what was turned on to who cannot change it: %s",
+    async (username) => {
+      scenario.set({ server: "isolated" });
+      await turnOn("query log", "debug");
+      await renderAs(username, "/zones");
+      const region = within(await screen.findByRole("status", { name: "Server state" }));
+      await region.findByText(/ns1 is isolated/);
+      for (const text of [logging, debugging, /[Qq]uery logging/, /[Dd]ebug mode/]) {
+        expect(region.queryByText(text)).toBeNull();
+      }
+      expect(region.queryByRole("link")).toBeNull();
+    },
+  );
+
   it("keeps the notice of the server above the header, with what it means folded", async () => {
     scenario.set({ server: "isolated" });
     const { container, user } = await renderAs("viewer", "/zones");

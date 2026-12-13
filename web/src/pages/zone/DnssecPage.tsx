@@ -12,7 +12,7 @@ import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
-import { raw } from "../../untrusted";
+import { joined, keyOf, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
 
 const steps = [
@@ -54,7 +54,7 @@ interface Question {
 export function DnssecPage() {
   const { zone, canAdminister, reload } = useZone();
   const notify = useNotify();
-  const resource = useResource(`dnssec/${raw(zone.name)}`, (signal) =>
+  const resource = useResource(`dnssec/${keyOf(zone.name)}`, (signal) =>
     api.dnssec(zone.name, signal),
   );
   const [question, setQuestion] = useState<Question>();
@@ -74,7 +74,7 @@ export function DnssecPage() {
           <StateNotice state={state} />
           {canAdminister && <Actions state={state} onAsk={ask} />}
           {state.state === "rolling" && <Steps state={state} />}
-          {state.ds.length > 0 && <DsSection state={state} zone={raw(zone.name)} />}
+          {state.ds.length > 0 && <DsSection state={state} zone={zone.name} />}
           {state.keys.length > 0 && (
             <section aria-labelledby="keys">
               <h2 id="keys">Keys</h2>
@@ -358,7 +358,7 @@ function Steps({ state }: { state: Dnssec }) {
   );
 }
 
-function DsSection({ state, zone }: { state: Dnssec; zone: string }) {
+function DsSection({ state, zone }: { state: Dnssec; zone: Untrusted }) {
   // Before step 3 a resolver could still lack the new key: publishing its DS would break the zone.
   const shown = state.ds.filter((ds) => ds.use === "current" || (state.step ?? 0) >= 3);
   return (
@@ -382,9 +382,9 @@ function DsSection({ state, zone }: { state: Dnssec; zone: string }) {
   );
 }
 
-function DsCard({ ds, zone, title }: { ds: DsRecord; zone: string; title: string | undefined }) {
+function DsCard({ ds, zone, title }: { ds: DsRecord; zone: Untrusted; title: string | undefined }) {
   const { key_tag, algorithm, digest_type, digest } = ds;
-  const record = `${zone}. IN DS ${String(key_tag)} ${String(algorithm)} ${String(digest_type)} ${raw(digest)}`;
+  const record = joined`${zone}. IN DS ${key_tag} ${algorithm} ${digest_type} ${digest}`;
   const parts = [
     { label: "Key tag", value: String(key_tag) },
     { label: "Algorithm", value: String(algorithm), note: "ECDSA P-256/SHA-256" },

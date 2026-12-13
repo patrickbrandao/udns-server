@@ -1,5 +1,5 @@
 import { Fragment, type ReactNode } from "react";
-import { isSimple, pieces, raw, type AnyText, type Untrusted } from "../untrusted";
+import { isSimple, pieces, type AnyText, type Untrusted } from "../untrusted";
 
 interface DataProps {
   value: AnyText;
@@ -13,7 +13,7 @@ interface DataProps {
  * style sheet: who selects and copies the text gets it exactly as it is.
  */
 export function Data({ value, sentence = false }: DataProps) {
-  if (isSimple(value)) return raw(value);
+  if (isSimple(value)) return pieces(value)[0]?.text;
   return (
     <bdi dir={sentence ? "ltr" : undefined}>
       {pieces(value).map(({ text, mark }, i) =>
@@ -46,7 +46,7 @@ export function DataList({ values }: { values: readonly AnyText[] }) {
 /** What the shared components take as a text: already drawn, or a string that may have data. */
 export type Phrase = ReactNode | Untrusted;
 
-/** Draws a phrase. Every string goes through `Data`, so that one made with `raw` is also safe. */
+/** Draws a phrase. Every string goes through `Data`: it may have a name in it. */
 export function phrase(content: Phrase): ReactNode {
   return typeof content === "string" ? <Data sentence value={content} /> : (content as ReactNode);
 }

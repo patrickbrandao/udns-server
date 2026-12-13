@@ -53,6 +53,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   record and message, so that a name cannot pass for another; copying still gives the exact text. Going back in the
   browser asks before losing what was typed. All the notices at the top fit on a small phone. An answer that is not from
   the API, such as a page of a proxy, is explained. The focus returns to the button after a token or a key is shown.
+- Web interface: an incomplete or malformed answer of the API is explained in the page, without losing the menu or what
+  was typed, and so is a page that cannot be shown. An error always has a text, a very long one is cut, and a refusal
+  for too many attempts says when to try again. On very short screens, as with the page enlarged to 400%, the notices
+  and the pending changes scroll with the page. A sign-in never leads to the pages that end the session or ask for it
+  again, and more characters that cannot be seen appear with their codes.
 - Protection against DNS messages made to take long to read: a limit of work proportional to the length of the message,
   which no message that follows the RFCs reaches, however its names are compressed, and a check of the header that
   refuses early the queries that no client sends. `docs/dns.md` has the rules.

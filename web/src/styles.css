@@ -51,9 +51,7 @@
   font-family: var(--font-sans);
   font-size: 100%;
   line-height: 1.45;
-  /* What has focus is never behind the bars fixed at the top and at the bottom. Root.tsx
-     measures the one at the top. */
-  scroll-padding-block: 5rem 6rem;
+  scroll-padding-block: 1rem;
 }
 
 *,
@@ -311,13 +309,41 @@ a {
   outline: none;
 }
 
-/* They take their own room at the top of the page, and stay on the screen when it scrolls. */
-.notices {
-  position: sticky;
-  top: 0;
-  z-index: 10;
-  max-height: 60dvh;
-  overflow-y: auto;
+/*
+ * They take their own room at the top of the page, and stay on the screen when it scrolls. So do
+ * the pending changes, at the bottom. Not on a very short screen, as the one of a page enlarged
+ * to 400%: there the two would leave no room to the page, and they scroll with it.
+ */
+@media (min-height: 25rem) {
+  :root {
+    /* What has focus is never behind them. Root.tsx measures the notices. */
+    scroll-padding-block: calc(var(--notices-height, 4rem) + 1rem) 6rem;
+  }
+
+  .notices {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    max-height: 60dvh;
+    overflow-y: auto;
+  }
+
+  .pending {
+    position: sticky;
+    bottom: 0;
+    z-index: 5;
+  }
+}
+
+/* A message in the corner stays for some seconds: there, it does not cover what has focus. */
+@media (max-height: 24.99rem) {
+  :root:has(.toast) {
+    scroll-padding-bottom: 6rem;
+  }
+
+  :root:has(.toast) body {
+    padding-bottom: 6rem;
+  }
 }
 
 .status {
@@ -1103,9 +1129,6 @@ textarea.input {
 }
 
 .pending {
-  position: sticky;
-  bottom: 0;
-  z-index: 5;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

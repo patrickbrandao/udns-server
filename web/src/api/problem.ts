@@ -1,45 +1,35 @@
-import { untrusted } from "../untrusted";
-import type { Conflict, Problem, ProblemItem, RRset } from "./types";
+import { untrusted, type Untrusted } from "../untrusted";
+import { isNumber, isObject, isRRset, isText } from "./shapes";
+import type { Conflict, Problem, ProblemItem } from "./types";
 
 /*
- * Reads the body of an error. The pages trust the types of a Problem, also when it comes from
- * another version of the server or from something on the way: what does not have the right form
- * is left out.
+ * Reads the body of an error. What does not have the right form is left out: an error is
+ * explained with what can be read of it.
  */
 
-type Fields = Record<string, unknown>;
+/** The longest text of an error that is shown: the rest would push the page out of the screen. */
+const longest = 1000;
 
-const isObject = (value: unknown): value is Fields =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-const isText = (value: unknown): value is string => typeof value === "string";
-const isTexts = (value: unknown): value is string[] => Array.isArray(value) && value.every(isText);
-
-function isRRset(value: unknown): value is RRset {
-  return (
-    isObject(value) &&
-    [value.name, value.type, value.version, value.updated_at, value.updated_by].every(isText) &&
-    [value.records, value.superseded_by, value.supersedes].every(isTexts) &&
-    typeof value.ttl === "number" &&
-    typeof value.active === "boolean"
-  );
+/** A text to show, not too long, or undefined when there is nothing in it to read. */
+function readText(value: unknown): Untrusted | undefined {
+  if (!isText(value) || value.trim() === "") return undefined;
+  if (value.length <= longest) return untrusted(value);
+  // Not in the middle of a character, which would then look like something hidden.
+  return untrusted(`${value.slice(0, longest).replace(/[\p{M}\p{Cf}\p{Cs}\s]+$/u, "")}…`);
 }
 
 function readItem(value: unknown): ProblemItem[] {
-  if (!isObject(value) || !isText(value.detail)) return [];
-  const { index, field, detail } = value;
-  return [
-    {
-      index: typeof index === "number" ? index : null,
-      field: isText(field) ? field : null,
-      detail: untrusted(detail),
-    },
-  ];
+  if (!isObject(value)) return [];
+  const { index, field } = value;
+  const detail = readText(value.detail);
+  if (detail === undefined) return [];
+  return [{ index: isNumber(index) ? index : null, field: isText(field) ? field : null, detail }];
 }
 
 function readConflict(value: unknown): Conflict[] {
   if (!isObject(value)) return [];
   const { index, name, type, current } = value;
-  if (typeof index !== "number" || !isText(name) || !isText(type)) return [];
+  if (!isNumber(index) || !isText(name) || !isText(type)) return [];
   if (current !== null && !isRRset(current)) return [];
   return [{ index, name: untrusted(name), type, current }];
 }
@@ -50,14 +40,36 @@ function readConflict(value: unknown): Conflict[] {
  */
 export function readProblem(body: unknown, status: number): Problem | undefined {
   if (!isObject(body) || !(isText(body.detail) || isText(body.title))) return undefined;
-  const { type, title, detail, code, errors, conflicts } = body;
+  const { type, code, errors, conflicts } = body;
+  const detail = readText(body.detail);
   return {
     type: isText(type) ? type : "about:blank",
-    title: untrusted(isText(title) ? title : `HTTP status ${String(status)}`),
-    ...(isText(detail) ? { detail: untrusted(detail) } : {}),
+    title:
+      readText(body.title) ??
+      untrusted(
+        `The server answered with an error, without saying why (HTTP status ${String(status)}).`,
+      ),
+    ...(detail === undefined ? {} : { detail }),
     status,
     code: isText(code) ? code : "unknown",
     ...(Array.isArray(errors) ? { errors: errors.flatMap(readItem) } : {}),
     ...(Array.isArray(conflicts) ? { conflicts: conflicts.flatMap(readConflict) } : {}),
   };
+}
+
+/** When to try again, in words, from the header `Retry-After`: seconds, or a date. */
+export function readRetry(headers: Headers): string | undefined {
+  const value = headers.get("Retry-After")?.trim() ?? "";
+  // A date is compared with the clock of who sent it, and not with the one of the browser.
+  const sent = Date.parse(headers.get("Date") ?? "");
+  const seconds = /^\d+$/.test(value)
+    ? Number(value)
+    : Math.ceil((Date.parse(value) - (Number.isNaN(sent) ? Date.now() : sent)) / 1000);
+  if (!(seconds >= 1)) return undefined;
+  const [size, unit] =
+    seconds < 100 ? [1, "second"] : seconds < 6000 ? [60, "minute"] : [3600, "hour"];
+  const count = Math.ceil(seconds / size);
+  // Nobody asks for more than some days: it is a mistake, and not something to wait for.
+  if (count > 240) return undefined;
+  return `You can try again in ${String(count)} ${unit}${count === 1 ? "" : "s"}.`;
 }

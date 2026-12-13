@@ -1,4 +1,5 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import type { UserEvent } from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import * as transport from "../api/transport";
 import { destination } from "../layout/destination";
@@ -44,12 +45,80 @@ describe("sign-in", () => {
     [{ from: "https://example.com/x" }, "/zones"],
     [{ from: "zones/example.net" }, "/zones"],
     [{ from: "" }, "/zones"],
+    // The browser takes these characters out, and then it is the address of another site.
+    [{ from: "/\t/example.com/x" }, "/zones"],
+    [{ from: "/\n/example.com/x" }, "/zones"],
+    [{ from: "/zones\u0000" }, "/zones"],
+    [{ from: "/zones/a?name=\u0085" }, "/zones"],
+    [{ from: "/.//example.com/x" }, "/zones"],
+    // They would end the session that has just started, or ask for it again.
+    [{ from: "/login" }, "/zones"],
+    [{ from: "/Login/" }, "/zones"],
+    [{ from: "/login?a=b" }, "/zones"],
+    [{ from: "/login#x" }, "/zones"],
+    [{ from: "/%6cogin" }, "/zones"],
+    [{ from: "/zones/../login" }, "/zones"],
+    [{ from: "/sign-out" }, "/zones"],
+    [{ from: "/SIGN-OUT//" }, "/zones"],
+    [{ from: "/./sign-out?x" }, "/zones"],
+    [{ from: "/sign%2Dout" }, "/zones"],
+    [{ from: "/zones/%zz" }, "/zones"],
+    // Only those pages: not what has the same word in it.
+    [{ from: "/zones/login" }, "/zones/login"],
+    [{ from: "/login/x" }, "/login/x"],
+    [{ from: "/password" }, "/password"],
+    [{ from: "/zones/a%2Fb?name=%C3%A3#x" }, "/zones/a%2Fb?name=%C3%A3#x"],
     [{ from: 7 }, "/zones"],
     [{}, "/zones"],
     [null, "/zones"],
     ["/users", "/zones"],
   ])("takes from %j the address %s", (state, want) => {
     expect(destination(state)).toBe(want);
+  });
+
+  it("does not end at once the session that starts after a sign-out", async () => {
+    const { user, router } = renderAt("/zones");
+    await screen.findByRole("heading", { level: 1, name: "Sign in" });
+    await act(() => router.navigate("/login", { state: { from: "/sign-out" } }));
+    await paste(user, await field("User name"), "viewer");
+    await paste(user, await field("Password"), simulatedPassword);
+    await user.keyboard("{Enter}");
+    await screen.findByRole("heading", { level: 1, name: "Zones" });
+    expect(router.state.location.pathname).toBe("/zones");
+  });
+
+  it("goes to the whole address that was asked for, and leaves no other behind", async () => {
+    const { user, router } = renderAt("/zones?search=shop");
+    await screen.findByRole("heading", { level: 1, name: "Sign in" });
+    // With the first address still there, Back would only return to the sign-in.
+    expect(router.state.historyAction).toBe("REPLACE");
+    expect(router.state.location.state).toEqual({ from: "/zones?search=shop" });
+    await paste(user, await field("User name"), "admin");
+    await paste(user, await field("Password"), simulatedPassword);
+    await user.keyboard("{Enter}");
+    await screen.findByRole("heading", { level: 1, name: "Zones" });
+    expect(router.state.historyAction).toBe("REPLACE");
+    expect((await field("Find a zone")).getAttribute("value")).toBe("shop");
+  });
+
+  it("says when to try again after too many attempts", async () => {
+    const { user } = renderAt("/login");
+    await paste(user, await field("User name"), "admin");
+    await paste(user, await field("Password"), "wrong");
+    const { transport: simulated } = transport;
+    const spy = vi.spyOn(transport, "transport").mockImplementation(simulated);
+    for (let attempt = 1; attempt <= 6; attempt++) {
+      await user.click(screen.getByRole("button", { name: "Sign in" }));
+      await waitFor(() => {
+        expect(spy).toHaveBeenCalledTimes(attempt);
+        expect(screen.getByRole("button", { name: "Sign in" }).hasAttribute("data-pending")).toBe(
+          false,
+        );
+      });
+    }
+    expect(
+      await screen.findByText("Too many failed attempts. You can try again in 15 minutes."),
+    ).toBeDefined();
   });
 
   it("explains missing fields and a wrong password, and keeps the user name", async () => {
@@ -102,9 +171,35 @@ describe("password change", () => {
     expect(await screen.findByText(/No zone was assigned to your account/)).toBeDefined();
   });
 
-  it("needs somebody signed in", async () => {
-    renderAt("/password");
+  async function change(user: UserEvent) {
+    await paste(user, await field("Current password"), simulatedPassword);
+    await paste(user, await field("New password"), "a long phrase of mine");
+    await paste(user, await field("Repeat the new password"), "a long phrase of mine");
+    await user.click(screen.getByRole("button", { name: "Change password" }));
+  }
+
+  it("goes back to the page that asked for it, and leaves nothing behind", async () => {
+    const { user, router } = await renderAs("admin", "/account");
+    await user.click(await screen.findByRole("link", { name: "Change password" }));
+    await change(user);
+    await screen.findByRole("heading", { level: 1, name: "Your account" });
+    expect(router.state.location.pathname).toBe("/account");
+    expect(router.state.historyAction).toBe("REPLACE");
+    // Back does not open the form again.
+    await act(() => router.navigate(-1));
+    expect(router.state.location.pathname).toBe("/account");
+  });
+
+  it("needs somebody signed in, and is left once it is done", async () => {
+    const { user, router } = renderAt("/password");
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
+    await paste(user, await field("User name"), "admin");
+    await paste(user, await field("Password"), simulatedPassword);
+    await user.keyboard("{Enter}");
+    await screen.findByRole("heading", { level: 1, name: "Change password" });
+    await change(user);
+    await screen.findByRole("heading", { level: 1, name: "Zones" });
+    expect(router.state.location.pathname).toBe("/zones");
   });
 });
 

@@ -15,14 +15,16 @@ import { useUnsaved } from "../../ui/unsaved";
 import { SecretDialog } from "../../ui/SecretDialog";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
-import { plain, raw, type Untrusted } from "../../untrusted";
+import { keyOf, plain, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
 
 /** Keys that sign DNS UPDATE messages to this zone (specs/013). */
 export function TsigKeysPage() {
   const { zone } = useZone();
   const notify = useNotify();
-  const pages = usePages(`tsig/${raw(zone.name)}`, (_, signal) => api.tsigKeys(zone.name, signal));
+  const pages = usePages(`tsig/${keyOf(zone.name)}`, (_, signal) =>
+    api.tsigKeys(zone.name, signal),
+  );
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState<CreatedTsigKey>();
   const [deleting, setDeleting] = useState<TsigKey>();
@@ -82,7 +84,7 @@ export function TsigKeysPage() {
       </PagesView>
       {creating && (
         <NewKeyDialog
-          zone={raw(zone.name)}
+          zone={zone.name}
           onClose={() => {
             setCreating(false);
           }}
@@ -159,7 +161,7 @@ export function Reach({ acmeOnly, acmeName }: { acmeOnly: boolean; acmeName: Unt
 }
 
 interface NewKeyDialogProps {
-  zone: string;
+  zone: Untrusted;
   onCreated: (key: CreatedTsigKey) => void;
   onClose: () => void;
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hasHidden, isSimple, pieces, plain } from "./untrusted";
+import { addressPart, hasHidden, isSimple, joined, keyOf, pieces, plain } from "./untrusted";
 
 const marks = (text: string) => pieces(text).flatMap(({ mark }) => mark ?? []);
 
@@ -27,6 +27,16 @@ const disguises: [string, string, string[]][] = [
   ["line separator", "admin\u2028root", ["U+2028"]],
   ["joiner between emoji that do not join", "😀\u200d😀", ["U+200D"]],
   ["variation selector that changes nothing", "😀\ufe0f", ["U+FE0F"]],
+  ["musical sign without a drawing", "admin\u{1d159}", ["U+1D159"]],
+  ["filler of the Khitan script", "admin\u{16fe4}", ["U+16FE4"]],
+  ["place of an object", "admin\ufffc", ["U+FFFC"]],
+  ["combining sign at the start", "\u0301admin", ["U+0301"]],
+  ["combining signs at the start", "\u0301\u0302\u093eadmin", ["U+0301 U+0302 U+093E"]],
+  ["combining sign alone", "\u20e3", ["U+20E3"]],
+  ["joiner between scripts of India", "क्\u200dক", ["U+200D"]],
+  ["joiner between a script of India and Latin", "क्\u200da", ["U+200D"]],
+  ["joiner after a sign of India, at the end", "क्\u200d", ["U+200D"]],
+  ["joiner that changes nothing, after a sign of India", "क्\u200c1", ["U+200C"]],
   ["joiner after an Arabic letter that never joins the next", "دا\u200cر", ["U+200C"]],
 ];
 
@@ -59,6 +69,73 @@ describe("text that comes from other people", () => {
   ])("leaves as it is a text with nothing hidden: %s", (_, text) => {
     expect(marks(text)).toEqual([]);
     expect(plain(text).replace(/[\u2068\u2069]/g, "")).toBe(text);
+  });
+
+  it.each([
+    ["Devanagari", "क", "\u094d"],
+    ["Bengali", "ক", "\u09cd"],
+    ["Gurmukhi", "ਕ", "\u0a4d"],
+    ["Gujarati", "ક", "\u0acd"],
+    ["Oriya", "କ", "\u0b4d"],
+    ["Tamil", "க", "\u0bcd"],
+    ["Telugu", "క", "\u0c4d"],
+    ["Kannada", "ಕ", "\u0ccd"],
+    ["Malayalam", "ക", "\u0d4d"],
+    ["Sinhala", "ක", "\u0dca"],
+  ])("leaves the joiners that the spelling of a script needs: %s", (_, letter, sign) => {
+    for (const joiner of ["\u200c", "\u200d"]) {
+      expect(marks(`${letter}${sign}${joiner}${letter}`)).toEqual([]);
+      // Without the sign before it, or before a letter of another script, it changes nothing.
+      expect(marks(`${letter}${joiner}${letter}`)).toHaveLength(1);
+      expect(marks(`${letter}${sign}${joiner}x`)).toHaveLength(1);
+    }
+  });
+
+  const around = "0600 0601 0602 0603 0604 0605 06dd 070f 0890 0891 08e2 110bd 110cd".split(" ");
+  it.each(around)("leaves a sign that goes around digits, which is drawn: U+%s", (code) => {
+    expect(marks(`${String.fromCodePoint(parseInt(code, 16))}1`)).toEqual([]);
+  });
+
+  it("does not take long with a very long run of signs", () => {
+    const text = "\u0301".repeat(200_000);
+    expect(marks(text)).toEqual(["U+0301 U+0301 U+0301 and 199997 more"]);
+  });
+
+  it.each([
+    ["ad[U+200B]min", "ad[U+005B]U+200B]min"],
+    ["[U+200B U+200C and 2 more]", "[U+005B]U+200B U+200C and 2 more]"],
+    ["[u+200b]", "[U+005B]u+200b]"],
+    ["[[U+200B]]", "[[U+005B]U+200B]]"],
+    ["[U+200B]\u200b", "\u2068[U+005B]U+200B][U+200B]\u2069"],
+    ["a[0] [U] U+200B", "a[0] [U] U+200B"],
+  ])("tells a name that writes a mark from one that gets it: %j", (text, want) => {
+    expect(plain(text).replace(/^\u2068|\u2069$/gu, "")).toBe(want.replace(/[\u2068\u2069]/gu, ""));
+  });
+
+  it("writes keys and addresses with plain characters, different for different texts", () => {
+    const texts = [
+      "a b",
+      "a\\0020b",
+      "a\u200bb",
+      "ab",
+      "a\ud800b",
+      "a\ud801b",
+      "ã",
+      "a\u0303",
+      "\\",
+      "",
+    ];
+    const keys = texts.map((text) => keyOf(text));
+    expect(new Set(keys).size).toBe(texts.length);
+    for (const key of keys) expect(key).toMatch(/^[!-~]*$/);
+    expect(keyOf("www", "A")).toBe("www A");
+    expect(keyOf("a b", "c")).not.toBe(keyOf("a", "b c"));
+    expect(addressPart("0/25.ã\u202e")).toBe("0%2F25.%C3%A3%E2%80%AE");
+    expect(addressPart("a\ud800")).toBe("a%EF%BF%BD");
+  });
+
+  it("puts texts together as they are", () => {
+    expect(joined`${"a\u200b"}. IN DS ${7} ${"x"}`).toBe("a\u200b. IN DS 7 x");
   });
 
   it("isolates in a string only what needs it", () => {

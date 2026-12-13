@@ -24,7 +24,7 @@ async function failure(promise: Promise<unknown>): Promise<ApiError> {
 
 async function readSet(name: string, type: string): Promise<RRset> {
   const page = await api.rrsets("example.net", { name, type }, null, signal);
-  const set = page.items.find((s) => raw(s.name) === name);
+  const set = page.items.find((s) => raw(s.name) === raw(name));
   if (set === undefined) throw new Error(`no ${name} ${type}`);
   return set;
 }

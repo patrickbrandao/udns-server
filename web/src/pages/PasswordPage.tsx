@@ -5,13 +5,13 @@ import { useAction } from "../hooks/useAction";
 import { destination } from "../layout/destination";
 import { Page } from "../layout/Page";
 import { useSession } from "../session/context";
+import { AccountName } from "../ui/AccountName";
 import { ActionError, Loading } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
 import { TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
-import { raw } from "../untrusted";
 
 /** Password change: required on the first access, and open to anybody signed in. */
 export function PasswordPage() {
@@ -34,7 +34,7 @@ export function PasswordPage() {
     setAccount(next);
     notify("Password changed. Your other sessions have ended.");
     forget();
-    await navigate(destination(location.state), { replace: true });
+    await navigate(destination(location.state, "password"), { replace: true });
   });
 
   if (account === undefined) {
@@ -71,15 +71,7 @@ export function PasswordPage() {
             if (Object.keys(found).length === 0) change.run();
           }}
         >
-          {/* Lets password managers know which account this is. */}
-          <input
-            type="text"
-            name="username"
-            autoComplete="username"
-            value={raw(account.username)}
-            readOnly
-            hidden
-          />
+          <AccountName username={account.username} />
           <TextField
             data-autofocus
             label="Current password"

@@ -40,7 +40,7 @@ export function ConfirmDialog({
         noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          const wrong = typed !== undefined && ![text, text.trim()].includes(raw(typed));
+          const wrong = typed !== undefined && ![text, text.trim()].map(raw).includes(raw(typed));
           setMismatch(wrong);
           if (!wrong) confirm.run();
         }}

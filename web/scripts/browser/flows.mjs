@@ -472,24 +472,52 @@ async function notices({ context, base, check, label }) {
   await page.evaluate(() => document.querySelector(".notices").scrollTo(0, 0));
   await check(page, "every notice on a small phone, with details");
   await checkTabOrder(page, `${label}, small phone`);
+
+  // The same with the page enlarged to 400%, and with a change that waits at the bottom.
+  await turnedOn.click();
+  await button(page, "Delete www AAAA").click();
+  await page.getByText("1 pending change", { exact: true }).waitFor();
+  for (const height of [256, 200]) {
+    const screen = `320 by ${height}`;
+    await page.setViewportSize({ width: 320, height });
+    await check(page, `every notice, ${screen}`);
+    await checkTabOrder(page, `${label}, ${screen}`);
+  }
   await page.setViewportSize(size);
 }
 
-/** A page that fails to be drawn, still with the notice that the data is simulated. */
+/** Makes every page with an instant in it fail to be drawn, or work again. */
+const breakDates = (page, broken) =>
+  page.evaluate((broken) => {
+    window.__toISOString ??= Date.prototype.toISOString;
+    Date.prototype.toISOString = broken
+      ? () => {
+          throw new Error("provoked by the test");
+        }
+      : window.__toISOString;
+  }, broken);
+
+/** A page that fails to be drawn, and then the frame around it. */
 async function errorPage({ context, base, label }) {
-  const page = await openAs(context, base, "admin", "/zones", label);
+  const page = await openAs(context, base, "admin", "/users", label);
   expectErrors(page, /provoked by the test|React Router caught|error boundary/i);
-  await page.evaluate(() => {
-    window.__toISOString = Date.prototype.toISOString;
-    Date.prototype.toISOString = () => {
-      throw new Error("provoked by the test");
-    };
-  });
+  await breakDates(page, true);
   await page.getByRole("link", { name: "Servers" }).click();
-  await page.getByRole("heading", { level: 1, name: "Something went wrong" }).waitFor();
-  await page.evaluate(() => {
-    Date.prototype.toISOString = window.__toISOString;
-  });
+  await heading(page, "Something went wrong");
+  await page.getByRole("link", { name: "Sign out" }).waitFor();
+  await breakDates(page, false);
+  await inspect(page, `${label}, page inside the frame`);
+  await checkTabOrder(page, label);
+  await page.getByRole("link", { name: "Try again" }).click();
+  await heading(page, "Servers");
+  // The notice of the state says since when: it is in the frame, which then fails too.
+  await serverState(page, "isolated");
+  await page.getByText(/ns1 is isolated/).waitFor();
+  await breakDates(page, true);
+  await page.getByRole("link", { name: "Zones" }).click();
+  await page.getByRole("link", { name: "Reload the interface" }).waitFor();
+  await heading(page, "Something went wrong");
+  await breakDates(page, false);
   await inspect(page, `${label}, error page`, { buttons: false });
 }
 
