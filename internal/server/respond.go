@@ -96,12 +96,12 @@ func NewResponder(source Source, logger Logger) *Responder {
 //
 // A panic does not go past it: the answer is SERVFAIL, and the log says why (specs/005, RF-03).
 func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
-	a := answer{buf: buf} // it holds the message, so that neither is on the heap
+	a := answer{buf: buf, tcp: q.Transport == TCP} // it holds the message, so that neither is on the heap
 	m := &a.query
 	defer func() {
 		if v := recover(); v != nil {
 			r.logPanic(v, m)
-			reply = bare(buf, q.Message, dns.RCodeServFail)
+			reply = a.recovered(q.Message)
 		}
 	}()
 	h, err := dns.CheckHeader(q.Message)
@@ -122,7 +122,7 @@ func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
 	if err := m.Unpack(q.Message); err != nil {
 		return a.fail(dns.RCodeFormErr)
 	}
-	if q.Transport == UDP {
+	if !a.tcp {
 		limit := dns.MinUDPSize
 		if m.HasEDNS {
 			limit = m.EDNS.MaxUDP()
@@ -157,6 +157,7 @@ func (r *Responder) respond(a *answer) Reply {
 // answer is an answer being written.
 type answer struct {
 	buf   []byte
+	tcp   bool
 	query dns.Message
 	b     dns.Builder
 	start dns.Mark // of the records
@@ -205,6 +206,22 @@ func (a *answer) finish() Reply {
 // records that are not valid. Respond handles it like any other panic.
 func (a *answer) broken(err error) Reply { panic(err) }
 
+// recovered returns the answer after a panic. It repeats what was already read of the query: the
+// question, without which a client may ignore the answer, and the OPT record (RFC 6891, section
+// 6.1.1). If that fails too, or nothing was read, it has only a header.
+func (a *answer) recovered(msg []byte) (reply Reply) {
+	defer func() {
+		if recover() != nil {
+			reply = bare(a.buf, msg, dns.RCodeServFail)
+		}
+	}()
+	if !a.query.HasQuestion && !a.query.HasEDNS {
+		return bare(a.buf, msg, dns.RCodeServFail)
+	}
+	a.reply = Reply{}
+	return a.fail(dns.RCodeServFail)
+}
+
 // resolve answers the question from zone (RFC 1034, section 4.3.2, steps 3 and 6).
 func (a *answer) resolve(zones *dns.Zones, zone *dns.Zone) Reply {
 	if err := a.begin(dns.RCodeNoError); err != nil {
@@ -248,6 +265,10 @@ func (a *answer) resolve(zones *dns.Zones, zone *dns.Zone) Reply {
 		return a.truncated()
 	}
 	switch err := r.AddAdditional(&a.b); {
+	case errors.Is(err, dns.ErrNoSpace) && a.tcp:
+		// The client has no larger transport to ask over, but it can go on with the servers and
+		// the addresses that fit. TC says that there are more (RFC 9471, section 3.1).
+		a.b.Header.Truncated = true
 	case errors.Is(err, dns.ErrNoSpace):
 		return a.truncated() // RFC 9471, section 3.1
 	case err != nil:
@@ -265,7 +286,7 @@ func (a *answer) add(s dns.Section, r *dns.Result) (full bool) {
 	return err != nil
 }
 
-// truncated returns the answer without any record and with TC. The client ignores what is there
+// truncated returns the answer without any record and with TC. A client ignores what is there
 // and asks again over TCP (RFC 2181, section 9), so there is no use in sending more bytes than
 // the query had to an address that may be forged.
 func (a *answer) truncated() Reply {
@@ -328,16 +349,20 @@ func (r *Responder) logPanic(v any, m *dns.Message) {
 // occasional limits the records of one kind in the log: a client that found what causes one can do
 // it as many times as it wants.
 type occasional struct {
-	last    atomic.Int64 // when one was logged, in nanoseconds since 1970
+	// last is when one was logged, or nil. It is kept as it came, so that the time since then does
+	// not depend on changes to the clock of the machine: one set back would silence the log.
+	last    atomic.Pointer[time.Time]
 	skipped atomic.Int64 // since then, that were not logged
 }
 
 // allow reports whether to log another one, and how many were left out since the last one.
 func (o *occasional) allow(now time.Time) (skipped int64, ok bool) {
-	t, last := now.UnixNano(), o.last.Load()
-	if last != 0 && t-last < int64(logInterval) || !o.last.CompareAndSwap(last, t) {
-		o.skipped.Add(1)
-		return 0, false
+	if last := o.last.Load(); last == nil || now.Sub(*last) >= logInterval {
+		logged := now // a copy, so that only here is there an allocation
+		if o.last.CompareAndSwap(last, &logged) {
+			return o.skipped.Swap(0), true
+		}
 	}
-	return o.skipped.Swap(0), true
+	o.skipped.Add(1)
+	return 0, false
 }

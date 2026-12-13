@@ -3,7 +3,9 @@ package dns
 import (
 	"cmp"
 	"errors"
+	"math"
 	"slices"
+	"strings"
 )
 
 // MaxAliases is the largest number of CNAME records that an answer has. The client goes on from
@@ -16,7 +18,9 @@ const MaxAliases = 8
 // Names are in the canonical order of DNSSEC (RFC 4034, section 6.1), each with a key whose
 // bytes have that order. In it, a name comes right before all the names below it. So one binary
 // search tells whether a name exists, with or without records of its own, and which is the
-// closest one above it that does; and a name of 127 labels costs the same as one of 3.
+// closest one above it that does. It is one search whatever the number of labels, so a name costs
+// what its bytes do, to make its key and to compare it: the longest one, of 127 labels, takes
+// about ten times as long as a common one.
 type Zone struct {
 	name  Name
 	keys  []string // of the names that have records, without the part of the zone
@@ -26,10 +30,13 @@ type Zone struct {
 
 // node is a name that has records.
 type node struct {
-	sets []zoneSet // in order of length, so that the first one is the answer to ANY
+	sets []zoneSet // in order of type
 	// cut is the index of the delegation that the name is at or below, or none. Of two, one
 	// below the other, it is the one above.
-	cut int
+	cut int32
+	// short is the index of the shortest set, which is the answer to ANY: of those with the same
+	// length, the one of the lowest type.
+	short int32
 }
 
 const none = -1
@@ -58,63 +65,32 @@ type extra struct {
 func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
 	z := &Zone{name: name}
 	c := checker{z: z}
-	type entry struct {
-		start, end int // of its key
-		key        string
-		set        *RRset
-	}
-	var (
-		entries = make([]entry, 0, len(sets))
-		arena   []byte // of all the keys, so that they are a single string
-	)
-	for i := range sets {
-		s := &sets[i]
-		if err := CheckPlace(name, s.Name, s.Type); err != nil {
-			c.report(s, err)
-			continue
-		}
-		if len(s.data) > 0 {
-			rel, _ := s.Name.relativeTo(name)
-			start := len(arena)
-			arena = appendKey(arena, rel)
-			entries = append(entries, entry{start: start, end: len(arena), set: s})
-		}
-	}
-	keys := string(arena)
+	entries, names := c.sortSets(sets)
+	all := make([]zoneSet, len(entries))
+	z.keys, z.nodes = make([]string, 0, names), make([]node, 0, names)
 	for i := range entries {
 		e := &entries[i]
-		e.key = keys[e.start:e.end]
-	}
-	slices.SortStableFunc(entries, func(a, b entry) int {
-		return cmp.Or(cmp.Compare(a.key, b.key), cmp.Compare(a.set.Type, b.set.Type))
-	})
-
-	all := make([]zoneSet, 0, len(entries))
-	for i, e := range entries {
-		if i > 0 && entries[i-1].key == e.key && entries[i-1].set.Type == e.set.Type {
-			c.report(e.set, ErrRepeatedSet)
-			continue
-		}
-		all = append(all, zoneSet{RRset: *e.set})
-		if n := len(z.keys); n == 0 || z.keys[n-1] != e.key {
+		all[i].RRset = sets[e.index]
+		n := len(z.keys) - 1
+		if n < 0 || z.keys[n] != e.key {
 			z.keys = append(z.keys, e.key)
-			z.nodes = append(z.nodes, node{cut: none})
+			z.nodes = append(z.nodes, node{})
+			n++
 		}
-		n := &z.nodes[len(z.nodes)-1]
-		n.sets = all[len(all)-len(n.sets)-1:] // all never grows past its capacity
+		first := i - len(z.nodes[n].sets)
+		z.nodes[n].sets = all[first : i+1 : i+1]
 	}
 	cut := none
 	for i := range z.nodes {
 		n := &z.nodes[i]
-		n.sets = slices.Clip(n.sets)
-		slices.SortStableFunc(n.sets, func(a, b zoneSet) int { return cmp.Compare(a.dataLen(), b.dataLen()) })
+		n.short = n.shortest()
 		if cut != none && !under(z.keys[i], z.keys[cut]) {
 			cut = none
 		}
 		if cut == none && z.keys[i] != "" && n.set(TypeNS) != nil {
 			cut = i
 		}
-		n.cut = cut
+		n.cut = int32(cut)
 	}
 	if s := z.apex(TypeSOA); s != nil {
 		z.soa = s.RRset
@@ -124,6 +100,79 @@ func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
 	}
 	c.check()
 	return z, c.problems
+}
+
+// keyedSet is a set of a zone that is being made.
+type keyedSet struct {
+	first uint64 // what the key begins with, which is enough to tell most of them apart
+	key   string
+	index int // of the set, in the list given
+}
+
+// sortSets returns the sets that have a place in the zone, in the order of their names and types,
+// and how many names they have. It reports the other ones. Of two that are equal in both, the first
+// one stays.
+func (c *checker) sortSets(sets []RRset) (entries []keyedSet, names int) {
+	size := 0 // of the keys that are left, at least
+	below := func(s *RRset) int { return max(0, len(s.Name.wire)-len(c.z.name.wire)) }
+	for i := range sets {
+		size += below(&sets[i])
+	}
+	entries = make([]keyedSet, 0, len(sets))
+	var (
+		buf  keyBuffer
+		keys strings.Builder // of many keys, which are parts of the same string; it never grows
+	)
+	for i := range sets {
+		s := &sets[i]
+		key, ok := appendKey(buf[:0], s.Name.wire, c.z.name)
+		err := ErrOutOfZone
+		if ok {
+			err = checkType(len(key) == 0, s.Type)
+		}
+		switch {
+		case err != nil:
+			c.report(s, err)
+		case len(s.data) > 0:
+			if keys.Cap()-keys.Len() < len(key) {
+				keys = strings.Builder{}
+				keys.Grow(max(len(key), min(size, 1<<20)))
+			}
+			start := keys.Len()
+			keys.Write(key)
+			e := keyedSet{key: keys.String()[start:], index: i}
+			for j := range 8 {
+				e.first <<= 8
+				if j < len(key) {
+					e.first |= uint64(key[j])
+				}
+			}
+			entries = append(entries, e)
+		}
+		size -= below(s)
+	}
+	slices.SortFunc(entries, func(a, b keyedSet) int {
+		if a.first != b.first {
+			return cmp.Compare(a.first, b.first)
+		}
+		if order := strings.Compare(a.key, b.key); order != 0 {
+			return order
+		}
+		return cmp.Or(cmp.Compare(sets[a.index].Type, sets[b.index].Type), a.index-b.index)
+	})
+	kept := entries[:0]
+	for _, e := range entries {
+		n := len(kept)
+		switch {
+		case n == 0 || kept[n-1].key != e.key:
+			names++
+		case sets[kept[n-1].index].Type == sets[e.index].Type:
+			c.report(&sets[e.index], ErrRepeatedSet)
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept, names
 }
 
 // Name returns the name of the zone.
@@ -139,12 +188,33 @@ func (z *Zone) apex(t Type) *zoneSet {
 
 // set returns the set of type t, or nil.
 func (n *node) set(t Type) *zoneSet {
-	for i := range n.sets {
-		if n.sets[i].Type == t {
-			return &n.sets[i]
+	i, end := 0, len(n.sets)
+	for i < end {
+		m := int(uint(i+end) / 2)
+		if n.sets[m].Type < t {
+			i = m + 1
+		} else {
+			end = m
 		}
 	}
+	if i < len(n.sets) && n.sets[i].Type == t {
+		return &n.sets[i]
+	}
 	return nil
+}
+
+// shortest returns what goes in short.
+func (n *node) shortest() (short int32) {
+	if len(n.sets) == 1 { // as nearly always, and then there is no need to look at the data
+		return 0
+	}
+	least := math.MaxInt
+	for i := range n.sets {
+		if size := n.sets[i].dataLen(); size < least {
+			short, least = int32(i), size
+		}
+	}
+	return short
 }
 
 // answer returns the set that answers a question of type t, or nil. With alias, it is a CNAME,
@@ -155,7 +225,7 @@ func (n *node) answer(t Type) (s *zoneSet, alias bool) {
 		return s, t != TypeCNAME && t != TypeANY
 	}
 	if t == TypeANY { // RFC 8482, section 4.1: one set, the shortest
-		return &n.sets[0], false
+		return &n.sets[n.short], false
 	}
 	return n.set(t), false
 }
@@ -216,15 +286,15 @@ type Result struct {
 }
 
 // Lookup returns what the zone has for a question of class IN (RFC 1034, section 4.3.2, step 3;
-// RFC 4592). Its cost does not depend on the number of labels of the name, and grows only with
-// the logarithm of the size of the zone. It does not allocate.
+// RFC 4592). Its cost grows with the length of the name, and only with the logarithm of the number
+// of names of the zone and of types of the name. It does not allocate.
 func (z *Zone) Lookup(name Name, t Type) Result {
-	rel, ok := name.relativeTo(z.name)
+	var buf keyBuffer
+	key, ok := appendKey(buf[:0], name.wire, z.name)
 	if !ok {
 		return Result{}
 	}
-	var buf keyBuffer
-	p := z.find(appendKey(buf[:0], rel))
+	p := z.find(key)
 	if p.cut != none && (t != TypeDS || p.cut != p.node) { // RFC 4035, section 3.1.4.1: the DS is of this zone
 		s := z.nodes[p.cut].set(TypeNS)
 		return Result{Kind: Referral, Set: s.WithName(name.suffixAs(s.Name)), extra: s.extra, glue: s.glue}
@@ -266,7 +336,7 @@ func (r *Result) Target() Name {
 
 // AddAdditional adds to the additional section of the message in b what goes along with Set: the
 // addresses of the names that it leads to, when they are in the zone. It stops at the first set
-// that does not fit, which is left out whole. The error is ErrNoSpace only when that is a set
+// that does not fit, which is left out whole, and the ones before it stay. The error is ErrNoSpace only when that is a set
 // that the answer is of no use without: an address, in a referral, of a server whose name is
 // inside the zone referred to (RFC 9471, section 3.1).
 func (r *Result) AddAdditional(b *Builder) error {
@@ -301,7 +371,7 @@ type place struct {
 func (z *Zone) find(key []byte) place {
 	i, found := searchKey(z.keys, key)
 	if found {
-		return place{node: i, cut: z.nodes[i].cut, exists: true}
+		return place{node: i, cut: int(z.nodes[i].cut), exists: true}
 	}
 	p := place{node: none, cut: none}
 	// The names above this one that exist have names below them, or are, right before or right
@@ -309,7 +379,7 @@ func (z *Zone) find(key []byte) place {
 	encloser := 0
 	if i > 0 {
 		// All the names between a delegation and the one before this are below it.
-		if cut := z.nodes[i-1].cut; cut != none && under(key, z.keys[cut]) {
+		if cut := int(z.nodes[i-1].cut); cut != none && under(key, z.keys[cut]) {
 			p.cut = cut
 			return p
 		}
@@ -355,7 +425,8 @@ func NewZones(zones []*Zone) *Zones {
 	entries := make([]entry, len(zones))
 	for i, zone := range zones {
 		var buf keyBuffer
-		entries[i] = entry{string(appendKey(buf[:0], zone.name.wire)), zone}
+		key, _ := appendKey(buf[:0], zone.name.wire, Name{})
+		entries[i] = entry{string(key), zone}
 	}
 	slices.SortStableFunc(entries, func(a, b entry) int { return cmp.Compare(a.key, b.key) })
 	z := &Zones{}
@@ -380,7 +451,7 @@ func NewZones(zones []*Zone) *Zones {
 // DS. It does not allocate.
 func (z *Zones) Find(name Name, t Type) *Zone {
 	var buf keyBuffer
-	key := appendKey(buf[:0], name.wire)
+	key, _ := appendKey(buf[:0], name.wire, Name{})
 	i, found := searchKey(z.keys, key)
 	if !found {
 		i--
@@ -394,8 +465,8 @@ func (z *Zones) Find(name Name, t Type) *Zone {
 	}
 	if found && t == TypeDS && z.parent[i] != none {
 		parent := z.zones[z.parent[i]]
-		rel, _ := name.relativeTo(parent.name)
-		if p := parent.find(appendKey(buf[:0], rel)); p.cut != none && p.cut == p.node {
+		key, _ = appendKey(buf[:0], name.wire, parent.name)
+		if p := parent.find(key); p.cut != none && p.cut == p.node {
 			return parent
 		}
 	}
@@ -405,26 +476,85 @@ func (z *Zones) Find(name Name, t Type) *Zone {
 // keyBuffer has room for the key of any name.
 type keyBuffer [2 * maxWire]byte
 
-// appendKey appends to dst a key for the name whose labels are in wire. The order of the keys, by
-// bytes, is the canonical order of the names (RFC 4034, section 6.1), and the key of a name
-// begins with the one of each name above it. It has the labels from the last to the first, in
-// lower case, each with a zero after it, and 0 and 1 inside a label become 1 1 and 1 2.
-func appendKey(dst []byte, wire string) []byte {
-	var starts [maxLabels]uint8
-	n := Name{wire}
-	for i := n.labelStarts(&starts) - 1; i >= 0; i-- {
-		label := n.label(starts[i])
-		for j := range len(label) {
-			c := lower(label[j])
-			if c <= 1 {
-				dst = append(dst, 1)
-				c++
-			}
-			dst = append(dst, c)
-		}
-		dst = append(dst, 0)
+// appendKey appends to dst a key for the labels that the name in wire, without the final zero, has
+// below the name zone. It returns false when it is not there, or is not a valid name. The order of the keys, by bytes, is the
+// canonical order of the names (RFC 4034, section 6.1), and the key of a name begins with the one
+// of each name above it. It has the labels from the last to the first, in lower case, each with a
+// zero after it, and 0 and 1 inside a label become 1 1 and 1 2.
+func appendKey[T string | []byte](dst []byte, wire T, zone Name) (key []byte, ok bool) {
+	start := len(dst)
+	end := len(wire) - len(zone.wire) // of the part of the key that is left to write
+	if end < 0 || !equalFold(wire[end:], zone.wire) {
+		return dst, false
 	}
-	return dst
+	dst = append(dst, wire[:end]...) // for the length: each label takes the same
+	key = dst[start:]
+	for i := 0; end > 0; {
+		n := int(wire[i])
+		if n == 1 && end >= 2 { // the same as below; the longest names are of these labels
+			c := keyBytes[wire[i+1]]
+			if c == 0 {
+				return appendLongKey(dst[:start], wire[:len(wire)-len(zone.wire)])
+			}
+			end -= 2
+			key[end], key[end+1] = c, 0
+			i += 2
+			continue
+		}
+		if n == 0 || n > MaxLabelLen || n+1 > end { // in the last case, zone would begin inside a label
+			return dst[:start], false
+		}
+		end -= n + 1
+		label, out := wire[i+1:i+1+n], key[end:end+n+1]
+		for j := range len(label) {
+			c := keyBytes[label[j]]
+			if c == 0 {
+				return appendLongKey(dst[:start], wire[:len(wire)-len(zone.wire)])
+			}
+			out[j] = c
+		}
+		out[n] = 0
+		i += n + 1
+	}
+	return dst, true
+}
+
+// keyBytes has what each byte of a label is in a key, or zero for the ones that take two bytes.
+var keyBytes = func() (t [256]byte) {
+	for i := 2; i < len(t); i++ {
+		t[i] = lower(byte(i))
+	}
+	return t
+}()
+
+// appendLongKey is appendKey for any labels, all of them below the zone. The other one is faster,
+// and serves nearly all.
+func appendLongKey[T string | []byte](dst []byte, wire T) (key []byte, ok bool) {
+	var buf keyBuffer // written from the end
+	at := len(buf)
+	for i := 0; i < len(wire); {
+		n := int(wire[i])
+		if n == 0 || n > MaxLabelLen || i+n >= len(wire) {
+			return dst, false
+		}
+		at-- // for the zero
+		for j := i + n; j > i; j-- {
+			c := lower(wire[j])
+			if c <= 1 {
+				at--
+				buf[at] = c + 1
+				c = 1
+			}
+			at--
+			buf[at] = c
+		}
+		if n == 1 { // as in appendKey
+			i += 2
+		} else {
+			i += n + 1
+		}
+	}
+	return append(dst, buf[at:]...), true
 }
 
 // searchKey returns the index of key in a sorted list, or the one where it would be.
@@ -459,14 +589,6 @@ func commonKey(key []byte, other string) (n int) {
 		}
 	}
 	return n
-}
-
-// relativeTo returns the labels that n has below the name zone, or false when it is not there.
-func (n Name) relativeTo(zone Name) (wire string, ok bool) {
-	if !n.IsSubdomainOf(zone) {
-		return "", false
-	}
-	return n.wire[:len(n.wire)-len(zone.wire)], true
 }
 
 // suffixAs returns the name above, in the letters of n.

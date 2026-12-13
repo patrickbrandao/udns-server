@@ -370,6 +370,11 @@ func TestUnpackHostile(t *testing.T) {
 			t.Errorf("%s: %d steps in %d bytes (%v): not a hostile message", what, plain, len(msg), err)
 		}
 	}
+	// The form that gets the furthest without reaching the limit, in a message over UDP. What
+	// changes this number changes which messages are refused.
+	if _, used, err := steps(hostileMessages(1232)["pointers"], new(knownNames)); err != nil || used != 303 {
+		t.Errorf("pointers in 1232 bytes: %d steps, want 303; %v", used, err)
+	}
 	for _, size := range []int{1232, MaxMessageLen} {
 		for what, msg := range hostileMessages(size) {
 			_, known, err := steps(msg, new(knownNames))
@@ -533,6 +538,63 @@ func TestKnownNamesSet(t *testing.T) {
 	}
 }
 
+// TestKnownNamesSteps has the steps of each name: a pointer, a label and the first label that is
+// known are one each. So a name of 2 bytes may take 3.
+func TestKnownNamesSteps(t *testing.T) {
+	const names = "\x01a\x01b\x01c\x01d\x00"
+	const first = headerLen + 1 + recordFixedLen
+	total := 0
+	msg := header(0, 0, 1) + rr("\x00", Type(731), ClassIN, 0, names)
+	for i, tt := range []struct{ label, steps int }{
+		{2, 3}, // the pointer, c and d
+		{1, 3}, // the pointer, b, and c, which is known
+		{0, 3},
+		{0, 1}, // all that the pointer leads to is known
+		{3, 1},
+	} {
+		msg += rr(pointerTo(first+2*tt.label), TypeA, ClassIN, 0, "")
+		total += tt.steps
+		b := []byte(msg)
+		b[7] = byte(i + 2)
+		if _, used, err := steps(b, new(knownNames)); err != nil || used != total {
+			t.Errorf("name %d: %d steps in all, want %d; %v", i, used, total, err)
+		}
+		checkKnownNames(t, b)
+	}
+}
+
+// TestKnownNamesEnd has a name that begins before the last offset that a pointer reaches, which is
+// where the table ends, and goes on after it.
+func TestKnownNamesEnd(t *testing.T) {
+	const start = maxPointer - 3
+	for _, tt := range []struct {
+		names   string
+		records int
+		steps   int
+	}{
+		{"\x01a\x01b\x01c\x01d\x00", 1, 5},
+		// Enough names for Unpack to need the table, so that anyone can send this message. The
+		// first one is read whole, and then it is known from its beginning.
+		{strings.Repeat("\x01a", maxLabels) + "\x00", 100, 1 + maxLabels + 99},
+	} {
+		before := strings.Repeat("\x00", start-headerLen-1-recordFixedLen)
+		msg := header(0, 0, uint16((tt.records+1)&0xffff)) + rr("\x00", Type(731), ClassIN, 0, before+tt.names) +
+			strings.Repeat(rr(pointerTo(start), TypeA, ClassIN, 0, ""), tt.records)
+		if msg[start:start+2] != tt.names[:2] {
+			t.Fatal("the name is not in its place")
+		}
+		m, used, err := steps([]byte(msg), new(knownNames))
+		if err != nil || m.Len(SectionAnswer) != tt.records+1 || used != tt.steps {
+			t.Errorf("%d records: %d, %d steps, want %d; %v", tt.records, m.Len(SectionAnswer), used, tt.steps, err)
+		}
+		checkKnownNames(t, []byte(msg))
+		must(t, new(Message).Unpack([]byte(msg)))
+		if _, plain, _ := steps([]byte(msg), nil); tt.records > 1 && plain <= len(msg)/2 {
+			t.Errorf("%d steps without the table, in %d bytes: Unpack does not need it", plain, len(msg))
+		}
+	}
+}
+
 // TestUnpackStepLimit checks what is left of a message refused for the steps, which is read
 // twice: the same as of any other malformed message.
 func TestUnpackStepLimit(t *testing.T) {
@@ -576,6 +638,21 @@ func TestUnpackStepLimit(t *testing.T) {
 	}
 	if accepted < 2 || accepted > 8 {
 		t.Errorf("%d messages accepted, want some of each", accepted)
+	}
+	// The limit is one step for each byte. The data of the last record makes the message longer,
+	// and takes no step.
+	b := msg(9)
+	_, used, err := steps(b, new(knownNames))
+	must(t, err)
+	for _, spare := range []int{-1, 0} {
+		longer := append(slices.Clone(b), make([]byte, used+spare-len(b))...)
+		binary.BigEndian.PutUint16(longer[len(b)-2:], uint16((len(longer)-len(b))&0xffff))
+		if _, same, err := steps(longer, new(knownNames)); err != nil || same != used {
+			t.Fatalf("%d steps in the longer message, %d before, %v", same, used, err)
+		}
+		if err := new(Message).Unpack(longer); errors.Is(err, errSteps) != (spare < 0) || spare == 0 && err != nil {
+			t.Errorf("%d steps in %d bytes: %v", used, len(longer), err)
+		}
 	}
 }
 

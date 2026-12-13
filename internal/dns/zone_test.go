@@ -1,7 +1,9 @@
 package dns
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -289,6 +291,14 @@ ns.elsewhere A 192.0.2.9
 	if got, _ := additional(t, own, "example", TypeNS, 512); len(got) != 1 {
 		t.Errorf("servers of the zone: %v", got)
 	}
+	// The server of this delegation is not inside it, even if its address is the one of the wildcard.
+	wild, _ := zoneOf(t, "example", apex+"* NS ns\n* A 192.0.2.1")
+	if got, err := additional(t, wild, "*.example", TypeNS, headerLen); err != nil || len(got) > 0 {
+		t.Errorf("server outside the delegation: %v, %v", got, err)
+	}
+	if got, _ := additional(t, wild, "*.example", TypeNS, 512); len(got) != 1 {
+		t.Errorf("server outside the delegation: %v", got)
+	}
 	// Less room each time. The three sets that the referral needs have 3 records.
 	for size := headerLen; size < 200; size++ {
 		got, err := additional(t, z, "a.sub.example", TypeA, size)
@@ -398,12 +408,143 @@ func TestZoneProblems(t *testing.T) {
 	}
 }
 
+// TestCheckPlace compares what the store asks before an edit with what NewZone then says.
+func TestCheckPlace(t *testing.T) {
+	zone := mustName(t, "a.example")
+	for _, owner := range []string{"a.example", "A.Example", "b.a.example", "example", "ba.example", "b.example", "."} {
+		for _, typ := range []Type{TypeSOA, TypeCNAME, TypeA} {
+			name := mustName(t, owner)
+			var want error
+			switch {
+			case !name.IsSubdomainOf(zone):
+				want = ErrOutOfZone
+			case typ == TypeSOA && !name.Equal(zone):
+				want = ErrSOAPlace
+			case typ == TypeCNAME && name.Equal(zone):
+				want = ErrApexCNAME
+			}
+			if err := CheckPlace(zone, name, typ); !errors.Is(err, want) {
+				t.Errorf("%s %s: %v, want %v", owner, typ, err, want)
+			}
+			z, problems := NewZone(zone, []RRset{{Name: name, Type: typ, data: [][]byte{{0}}}})
+			if left := len(z.nodes) == 0; left != (want != nil) || left && !errors.Is(&problems[0], want) {
+				t.Errorf("%s %s: left out %v, %v; want %v", owner, typ, left, problems, want)
+			}
+		}
+	}
+}
+
 // TestRepeatedSet keeps the first of two sets with the same name and type.
 func TestRepeatedSet(t *testing.T) {
 	z, _ := zoneOf(t, "example", apex+"a TXT 1\nb TXT 1\na TXT 2")
 	r := z.Lookup(mustName(t, "a.example"), TypeTXT)
 	if got := string(r.Set.data[0]); got != "\x011" {
 		t.Errorf("answered with %q", got)
+	}
+	// The other ones are not there for any question: neither for ANY, which takes the shortest.
+	z, problems := zoneOf(t, "example", apex+"a TXT first-one\nb TXT 1\nA TXT 2\na MX 1 a.b.\na TXT 34\nA MX 2 a.b.")
+	r = z.Lookup(mustName(t, "a.example"), TypeANY)
+	if got := string(r.Set.data[0]); r.Set.Type != TypeMX || got != "\x00\x01\x01a\x01b\x00" {
+		t.Errorf("ANY answered with %s %q", r.Set.Type, got)
+	}
+	z2, _ := zoneOf(t, "example", apex+"a TXT first\nb TXT 1\nA TXT 2")
+	r = z2.Lookup(mustName(t, "a.example"), TypeANY)
+	if got := string(r.Set.data[0]); got != "\x05first" {
+		t.Errorf("ANY answered with %q", got)
+	}
+	if n := len(z.nodes[1].sets); n != 2 || len(problems) != 3 {
+		t.Errorf("%d sets and %d problems, want 2 and 3", n, len(problems))
+	}
+}
+
+// TestManyTypes has a name with sets of many types, given in any order.
+func TestManyTypes(t *testing.T) {
+	name, owner := mustName(t, "example"), mustName(t, "a.example")
+	const count = 1000
+	size := func(i int) int { return 2 + (i*7919+count/2)%count/2 } // each one of two types, 2 the lowest
+	var sets []RRset
+	for i := range count {
+		i = i * 1009 % count // any order
+		s, err := NewRRset(owner, Type(1000+i), 1, [][]byte{make([]byte, size(i))})
+		must(t, err)
+		sets = append(sets, s)
+	}
+	z, _ := NewZone(name, append(sets, setsOf(t, name, apex+"a A 192.0.2.1\nb MX 1 a")...))
+	for i := range count {
+		if r := z.Lookup(owner, Type(1000+i)); r.Kind != Found || r.Set.Type != Type(1000+i) || len(r.Set.data[0]) != size(i) {
+			t.Fatalf("type %d: %s", 1000+i, show(&r))
+		}
+	}
+	for _, typ := range []Type{TypeNS, 999, 1000 + count, 65535} {
+		if r := z.Lookup(owner, typ); r.Kind != NoData {
+			t.Errorf("type %d: %s", typ, show(&r))
+		}
+	}
+	// Of the shortest ones, the one of the lowest type. The address has 4 bytes.
+	want := Type(0)
+	for i := range count {
+		if size(i) == 2 {
+			want = Type(1000 + i)
+			break
+		}
+	}
+	if r := z.Lookup(owner, TypeANY); r.Kind != Found || r.Set.Type != want {
+		t.Errorf("ANY: %s, want type %d", show(&r), want)
+	}
+	if got, err := additional(t, z, "b.example", TypeMX, 512); err != nil || len(got) != 1 || got[0] != "a.example. A" {
+		t.Errorf("address of the name with many types: %v, %v", got, err)
+	}
+
+	// The search counts on the order, and looks at a few sets: one that is out of its place is not
+	// found, as it would be by looking at all of them.
+	n := node{sets: []zoneSet{{RRset: RRset{Type: 9}}, {RRset: RRset{Type: 1}}, {RRset: RRset{Type: 2}}, {RRset: RRset{Type: 3}}}}
+	if n.set(9) != nil || n.set(2) != &n.sets[2] {
+		t.Error("the search is not by halves")
+	}
+}
+
+// TestAliasChainWork makes a zone whose aliases are a single chain. There is no allocation for each
+// alias: their targets are names that the zone has. And each one is looked for once, whatever the
+// number of aliases that lead to it: what its data says later changes nothing.
+func TestAliasChainWork(t *testing.T) {
+	const count = 500
+	name := mustName(t, "example")
+	sets := setsOfShape(t, name, count, zoneShapes["one chain of aliases"])
+	if n := testing.AllocsPerRun(5, func() { NewZone(name, sets) }); n > 100 {
+		t.Errorf("%v allocations for %d aliases", n, count)
+	}
+	_, problems := NewZone(name, sets)
+	aliases := count - 2 // without the SOA and the NS
+	if len(problems) != aliases {
+		t.Fatalf("%d problems, want %d", len(problems), aliases)
+	}
+	ends := 0
+	for i := range problems {
+		p := &problems[i]
+		if errors.Is(p, ErrAliasEnd) {
+			ends++
+		} else if !errors.Is(p, ErrAliasLoop) {
+			t.Fatal(p)
+		}
+		number := func(n Name) int {
+			v, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(n.String(), "a"), ".example."))
+			must(t, err)
+			return v
+		}
+		if number(p.Target) != number(p.Name)+1 {
+			t.Fatalf("%v: wrong target", p)
+		}
+	}
+	if ends != MaxAliases {
+		t.Errorf("%d aliases lead to the name that does not exist, want %d", ends, MaxAliases)
+	}
+
+	z, _ := zoneOf(t, "example", apex+"a CNAME b\nb CNAME c\nc A 192.0.2.1")
+	c := checker{z: z}
+	before := c.follow(1)
+	z.nodes[1].sets[0].data = [][]byte{[]byte("\x01x\x00")}
+	if after := c.follow(1); before != after || before != (alias{toAlias, 2}) {
+		t.Errorf("the alias leads to %v, and then to %v", before, after)
 	}
 }
 
@@ -613,7 +754,8 @@ func TestKeyOrder(t *testing.T) {
 	}
 	key := func(n Name) string {
 		var buf keyBuffer
-		return string(appendKey(buf[:0], n.wire))
+		key, _ := appendKey(buf[:0], n.wire, Name{})
+		return string(key)
 	}
 	for _, a := range names {
 		for _, b := range names {
@@ -634,6 +776,93 @@ func TestKeyOrder(t *testing.T) {
 	if r := z.Lookup(long, TypeA); r.Kind != Found || !r.Wildcard || !r.Encloser.IsRoot() {
 		t.Errorf("longest name: %s", show(&r))
 	}
+}
+
+// checkKey compares appendKey with a plain way of making the same key, and the target that the
+// checks find in data with the one of DataTarget.
+func checkKey(t *testing.T, zone Name, typ Type, data []byte) {
+	var buf keyBuffer
+	prefix := string([]byte{7, 0, 7})
+	if target, ok := DataTarget(typ, data); ok {
+		var want []byte
+		for n := target; n.Len() > zone.Len(); n = n.Parent() {
+			var label []byte
+			for _, c := range []byte(n.wire[1 : 1+n.wire[0]]) {
+				if c = lower(c); c <= 1 {
+					label = append(label, 1)
+					c++
+				}
+				label = append(label, c)
+			}
+			want = append(append(label, 0), want...)
+		}
+		key, ok := appendKey([]byte(prefix), target.wire, zone)
+		if ok != target.IsSubdomainOf(zone) || ok && string(key) != prefix+string(want) {
+			t.Fatalf("key of %s in %s: %x, %v; want %x", target, zone, key, ok, want)
+		}
+	}
+	owner := Name{"\x01o" + zone.wire}
+	c := checker{z: &Zone{name: zone}}
+	wire, key, self, ok := c.target(buf[:0], &zoneSet{RRset: RRset{Name: owner, Type: typ}}, data)
+	if ValidateData(typ, data) != nil {
+		// What matters is that there is no panic, and no name that is not valid.
+		if n, valid := plainName(append(bytes.Clone(wire), 0)); ok && (!valid || n != len(wire)) {
+			t.Fatalf("%s %x: the name %x", typ, data, wire)
+		}
+		return
+	}
+	want, known := DataTarget(typ, data)
+	wantSelf := isService(typ) && want.IsRoot() && binary.BigEndian.Uint16(data) != 0
+	name := Name{string(wire)}
+	if wantSelf {
+		name, want = owner, owner
+	}
+	if wantOK := known && want.IsSubdomainOf(zone); ok != wantOK || ok && (name != want || self != wantSelf) {
+		t.Fatalf("%s %x: %s, self %v, %v; want %s, %v, %v", typ, data, name, self, ok, want, wantSelf, wantOK)
+	}
+	if again, inZone := appendKey(nil, want.wire, zone); ok && (!inZone || !bytes.Equal(key, again)) {
+		t.Fatalf("%s %x: key %x, want %x", typ, data, key, again)
+	}
+}
+
+var targetTypes = []Type{TypeNS, TypeCNAME, TypeMX, TypeSRV, TypeSVCB, TypeHTTPS, TypeA}
+
+func TestKeyAndTarget(t *testing.T) {
+	zones := []Name{{}, mustName(t, "example"), mustName(t, "B.a"), {"\x01\x01"}}
+	ends := []string{"\x00", "\x07example\x00", "\x07EXAMPLE\x00", "\x01b\x01a\x00", "\x01a\x00", "\x01\x01\x00", "\x00\x00", "", "\x40",
+		"\x08\x07example\x00", "\x09\x07example\x00", "\x03\x01b\x01a\x00", "\x07exampl\x00"}
+	labels := []string{"\x01a", "\x01A", "\x01\x00", "\x01\x01", "\x02\x01a", "\x02b\x00", "\x03www", "\x3f" + strings.Repeat("Z", 63),
+		"\x3f" + strings.Repeat("\x01", 63), "\x00", "\x40", "\xc0\x0c", "\x02a"}
+	rnd := random(1)
+	for range 5000 {
+		typ := targetTypes[rnd.IntN(len(targetTypes))]
+		size, _ := targetPrefix(typ)
+		data := []byte([]string{"\x00\x00\x00\x00\x00\x00", "\x00\x01\x00\x00\x00\x00"}[rnd.IntN(2)][:size])
+		for range rnd.IntN(6) {
+			// Most names are valid, and some are of 255 bytes or longer.
+			label := labels[rnd.IntN(9)]
+			if rnd.IntN(20) == 0 {
+				label = labels[rnd.IntN(len(labels))]
+			}
+			if rnd.IntN(20) == 0 {
+				label = strings.Repeat(label, 1+rnd.IntN(127))
+			}
+			data = append(data, label...)
+		}
+		data = append(data, ends[rnd.IntN(len(ends))]...)
+		checkKey(t, zones[rnd.IntN(len(zones))], typ, data)
+	}
+}
+
+func FuzzKeyAndTarget(f *testing.F) {
+	f.Add("\x01b\x01a\x00", uint8(0), []byte("\x01\x00\x01b\x01a\x00"))
+	f.Add("\x00", uint8(4), []byte("\x00\x01\x00"))
+	f.Fuzz(func(t *testing.T, zone string, typ uint8, data []byte) {
+		n, ok := plainName([]byte(zone))
+		if ok && n < maxWire-2 {
+			checkKey(t, Name{zone[:n]}, targetTypes[int(typ)%len(targetTypes)], data)
+		}
+	})
 }
 
 // largeSets returns a zone of n sets, with the shapes that take the longest: names of many
@@ -668,7 +897,7 @@ func largeSets(t testing.TB, n int) (Name, []RRset) {
 // TestLookupAllocations is about a large zone: no allocation at all means that none depends on
 // its size.
 func TestLookupAllocations(t *testing.T) {
-	name, sets := largeSets(t, 50000)
+	name, sets := largeSets(t, 20000)
 	z, problems := NewZone(name, sets)
 	if slices.ContainsFunc(problems, func(p Problem) bool { return !p.Warning }) {
 		t.Errorf("problems: %v", problems[0])
@@ -692,33 +921,32 @@ func TestLookupAllocations(t *testing.T) {
 	}
 }
 
-func BenchmarkNewZone(b *testing.B) {
-	name, sets := largeSets(b, 50000)
-	b.ReportAllocs()
-	for b.Loop() {
-		NewZone(name, sets)
-	}
-}
-
 func BenchmarkLookup(b *testing.B) {
 	long := strings.Repeat("a.", 121)
+	run := func(what string, z *Zone, name string, t Type) {
+		zones, n := NewZones([]*Zone{z}), mustName(b, name)
+		b.Run(what, func(b *testing.B) {
+			b.ReportAllocs()
+			start := cpuTime(b)
+			for b.Loop() {
+				r := zones.Find(n, t).Lookup(n, t)
+				if r.Kind == NotInZone {
+					b.Fatal("not found")
+				}
+			}
+			b.ReportMetric(float64(cpuTime(b)-start)/float64(b.N), "cpu-ns/op")
+		})
+	}
 	for _, size := range []int{100, 50000} {
-		name, sets := largeSets(b, size)
-		z, _ := NewZone(name, sets)
-		zones := NewZones([]*Zone{z})
+		z, _ := NewZone(largeSets(b, size))
 		for _, tt := range []struct {
 			what, name string
-		}{{"exact", "host17"}, {"parent", "b.c.d.host18"}, {"wildcard", "nothing"}, {"referral", "www.sub.host15"}, {"longest", long}} {
-			n := mustName(b, strings.TrimSuffix(tt.name, ".")+".example.com")
-			b.Run(fmt.Sprintf("%s/%d", tt.what, size), func(b *testing.B) {
-				b.ReportAllocs()
-				for b.Loop() {
-					r := zones.Find(n, TypeA).Lookup(n, TypeA)
-					if r.Kind == NotInZone {
-						b.Fatal("not found")
-					}
-				}
-			})
+		}{{"exact", "host17."}, {"parent", "b.c.d.host18."}, {"wildcard", "nothing."}, {"referral", "www.sub.host15."}, {"longest", long}} {
+			run(fmt.Sprintf("%s/%d", tt.what, size), z, tt.name+"example.com", TypeA)
 		}
 	}
+	name := mustName(b, "example.com")
+	z, _ := NewZone(name, setsOfShape(b, name, 50000, zoneShapes["one name with every type"]))
+	run("last of 50000 types", z, "a.example.com", 50000)
+	run("ANY of 50000 types", z, "a.example.com", TypeANY)
 }

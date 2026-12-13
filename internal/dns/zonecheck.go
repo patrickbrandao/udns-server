@@ -65,15 +65,38 @@ var targetField = map[Type]string{TypeNS: "name server", TypeMX: "exchange", Typ
 type checker struct {
 	z        *Zone
 	problems []Problem
+	// aliases has, for each node, where its alias leads to, if it was already looked for. It is
+	// nil until the first one.
+	aliases []alias
 }
+
+// alias is where the alias of a node leads to.
+type alias struct {
+	kind aliasKind
+	node int // of the target, with toAlias
+}
+
+type aliasKind uint8
+
+const (
+	notFollowed aliasKind = iota
+	toAlias               // another alias of the zone
+	toNothing             // a name that does not exist
+	toOther               // a name that is no alias, or that the zone knows nothing about
+)
 
 // CheckPlace returns why a set of this name and type has no place in a zone, whatever else the
 // zone has, or nil.
 func CheckPlace(zone, name Name, t Type) error {
-	atTop := name.Len() == zone.Len()
-	switch {
-	case !name.IsSubdomainOf(zone):
+	if !name.IsSubdomainOf(zone) {
 		return ErrOutOfZone
+	}
+	return checkType(name.Len() == zone.Len(), t)
+}
+
+// checkType is CheckPlace for a name that is in the zone, and that is the one of the zone or not.
+func checkType(atTop bool, t Type) error {
+	switch {
 	case t == TypeSOA && !atTop:
 		return ErrSOAPlace
 	case t == TypeCNAME && atTop:
@@ -82,17 +105,25 @@ func CheckPlace(zone, name Name, t Type) error {
 	return nil
 }
 
+// add grows the list to twice its length each time: every set of a large zone may have a problem.
+func (c *checker) add(p Problem) {
+	if len(c.problems) == cap(c.problems) {
+		c.problems = slices.Grow(c.problems, len(c.problems)+1)
+	}
+	c.problems = append(c.problems, p)
+}
+
 func (c *checker) report(s *RRset, err error) {
-	c.problems = append(c.problems, Problem{Name: s.Name, Type: s.Type, Err: err})
+	c.add(Problem{Name: s.Name, Type: s.Type, Err: err})
 }
 
 func (c *checker) warn(s *RRset, err error) {
-	c.problems = append(c.problems, Problem{Name: s.Name, Type: s.Type, Err: err, Warning: true})
+	c.add(Problem{Name: s.Name, Type: s.Type, Err: err, Warning: true})
 }
 
 // field reports a problem of the name in a field.
 func (c *checker) field(s *RRset, field string, target Name, err error, warning bool) {
-	c.problems = append(c.problems, Problem{s.Name, s.Type, field, target, err, warning})
+	c.add(Problem{s.Name, s.Type, field, target, err, warning})
 }
 
 // check looks at the zone when all is in its place but the additional records.
@@ -124,42 +155,114 @@ func (c *checker) check() {
 // checkSet looks at a set of the node at index i.
 func (c *checker) checkSet(i int, s *zoneSet) {
 	n := &c.z.nodes[i]
-	if n.cut != none && !isAddress(s.Type) && (n.cut != i || s.Type != TypeNS && s.Type != TypeDS) {
+	cut := int(n.cut)
+	if cut != none && !isAddress(s.Type) && (cut != i || s.Type != TypeNS && s.Type != TypeDS) {
 		c.warn(&s.RRset, ErrDelegated)
 		return
 	}
 	switch s.Type {
 	case TypeDS:
-		if n.cut != i {
+		if cut != i {
 			c.warn(&s.RRset, ErrLoneDS)
 		}
 	case TypeCNAME:
-		c.checkAlias(s)
+		c.checkAlias(i, s)
 	case TypeNS, TypeMX, TypeSRV, TypeSVCB, TypeHTTPS:
 		c.addTargets(i, s)
 	}
-	if s.Type == TypeNS && n.cut == i && s.Name.isWildcard() {
+	if s.Type == TypeNS && cut == i && s.Name.isWildcard() {
 		c.warn(&s.RRset, ErrWildcardNS)
 	}
 }
 
-// checkAlias follows an alias.
-func (c *checker) checkAlias(s *zoneSet) {
-	r := Result{Set: s.RRset}
-	first := r.Target()
-	target := first
-	for range MaxAliases {
-		r = c.z.Lookup(target, TypeCNAME)
-		switch {
-		case r.Kind == NoName:
-			c.field(&s.RRset, "target", first, ErrAliasEnd, true)
-			return
-		case r.Kind != Found:
-			return
+// checkAlias follows the alias of the node at index i.
+func (c *checker) checkAlias(i int, s *zoneSet) {
+	first := c.follow(i)
+	a, err := first, ErrAliasLoop
+	for range MaxAliases - 1 {
+		if a.kind != toAlias {
+			break
 		}
-		target = r.Target()
+		a = c.follow(a.node)
 	}
-	c.field(&s.RRset, "target", first, ErrAliasLoop, true)
+	switch a.kind {
+	case toOther:
+		return
+	case toNothing:
+		err = ErrAliasEnd
+	}
+	data := s.data[0] // which follow found to be a name
+	node := none
+	if first.kind == toAlias {
+		node = first.node
+	}
+	c.field(&s.RRset, "target", c.nameOf(data[:len(data)-1], node), err, true)
+}
+
+// follow returns where the alias of the node at index i leads to. Each one is looked for only
+// once, however many chains go through it.
+func (c *checker) follow(i int) alias {
+	if c.aliases == nil {
+		c.aliases = make([]alias, len(c.z.nodes))
+	}
+	a := &c.aliases[i]
+	if a.kind != notFollowed {
+		return *a
+	}
+	a.kind = toOther
+	var buf keyBuffer
+	s := c.z.nodes[i].set(TypeCNAME)
+	if _, key, _, ok := c.target(buf[:0], s, s.data[0]); ok {
+		p := c.z.find(key)
+		switch {
+		case p.cut != none:
+		case p.node != none && c.z.nodes[p.node].set(TypeCNAME) != nil:
+			a.kind, a.node = toAlias, p.node
+		case !p.exists && c.z.soa.Type != 0: // without a SOA, the zone does not say it
+			a.kind = toNothing
+		}
+	}
+	return *a
+}
+
+// target returns the labels of the name of the zone that data, of a record of s, leads to, and its
+// key, written in dst. With self, it is the name of the record instead. It is false when there is
+// no such name.
+func (c *checker) target(dst []byte, s *zoneSet, data []byte) (wire, key []byte, self, ok bool) {
+	prefix, ok := targetPrefix(s.Type)
+	if !ok || len(data) <= prefix {
+		return nil, nil, false, false
+	}
+	wire = data[prefix:]
+	if isService(s.Type) { // the name is not all the rest of the data
+		n, ok := plainName(wire)
+		if !ok {
+			return nil, nil, false, false
+		}
+		if n == 0 && (data[0] != 0 || data[1] != 0) { // RFC 9460, section 2.5.2
+			key, ok = appendKey(dst, s.Name.wire, c.z.name)
+			return nil, key, true, ok
+		}
+		wire = wire[:n+1]
+	}
+	end := len(wire) - 1
+	if end > maxWire || wire[end] != 0 {
+		return nil, nil, false, false
+	}
+	wire = wire[:end]
+	key, ok = appendKey(dst, wire, c.z.name) // which checks the labels too
+	return wire, key, false, ok
+}
+
+// nameOf returns the name in wire. When it is written as the one of the records of a node, it is
+// the same string, and not another one for each record that leads there.
+func (c *checker) nameOf(wire []byte, node int) Name {
+	if node != none {
+		if name := c.z.nodes[node].sets[0].Name; name.wire == string(wire) {
+			return name
+		}
+	}
+	return Name{wire: string(wire)}
 }
 
 // addTargets looks for the addresses of the names that the records of a set lead to, which go
@@ -167,28 +270,30 @@ func (c *checker) checkAlias(s *zoneSet) {
 func (c *checker) addTargets(i int, s *zoneSet) {
 	var (
 		glue, others []extra
-		seen         = make(map[Name]struct{}, len(s.data))
-		cut          = c.z.nodes[i].cut == i
+		buf          [3]extra
+		keyBuf       keyBuffer
+		seen         map[string]struct{} // keys
+		cut          = int(c.z.nodes[i].cut) == i
+		service      = isService(s.Type)
 	)
+	if len(s.data) > 1 {
+		seen = make(map[string]struct{}, len(s.data))
+	}
 	for _, data := range s.data {
-		target, ok := DataTarget(s.Type, data)
-		service := s.Type == TypeSVCB || s.Type == TypeHTTPS
-		self := ok && service && target.IsRoot() && (data[0] != 0 || data[1] != 0) // RFC 9460, section 2.5.2
-		if self {
-			target = s.Name
-		}
-		if !ok || target.IsRoot() || !target.IsSubdomainOf(c.z.name) {
+		wire, key, self, ok := c.target(keyBuf[:0], s, data)
+		if !ok || len(wire) == 0 && (!self || s.Name.IsRoot()) {
 			continue
 		}
-		if _, again := seen[target.Lower()]; again {
-			continue
+		if seen != nil {
+			if _, again := seen[string(key)]; again {
+				continue
+			}
+			seen[string(key)] = struct{}{}
 		}
-		seen[target.Lower()] = struct{}{}
 
-		rel, _ := target.relativeTo(c.z.name)
-		var buf keyBuffer
-		p := c.z.find(appendKey(buf[:0], rel))
-		var found []extra
+		inside := cut && under(key, c.z.keys[i]) // before find, which changes key
+		p := c.z.find(key)
+		found := buf[:0]
 		alias := false
 		if p.node != none {
 			n := &c.z.nodes[p.node]
@@ -198,28 +303,43 @@ func (c *checker) addTargets(i int, s *zoneSet) {
 					continue
 				}
 				if a := n.set(t); a != nil {
-					found = append(found, extra{set: a.WithName(target), self: self})
+					found = append(found, extra{set: a.RRset, self: self})
 				}
 			}
 		}
-		inside := cut && target.IsSubdomainOf(s.Name)
+		var err error
+		switch {
+		case service:
+		case alias && p.cut == none:
+			err = ErrTargetAlias
+		case len(found) == 0 && (inside || p.cut == none):
+			err = ErrNoAddress
+		}
+		if len(found) == 0 && err == nil {
+			continue
+		}
+
+		target := s.Name
+		if !self {
+			target = c.nameOf(wire, p.node)
+		}
+		for j := range found {
+			found[j].set.Name = target
+		}
 		if inside {
 			glue = append(glue, found...)
 		} else {
 			others = append(others, found...)
 		}
-		if field, ok := targetField[s.Type]; ok {
-			switch {
-			case alias && p.cut == none:
-				c.field(&s.RRset, field, target, ErrTargetAlias, false)
-			case len(found) == 0 && (inside || p.cut == none):
-				c.field(&s.RRset, field, target, ErrNoAddress, true)
-			}
+		if err != nil {
+			c.field(&s.RRset, targetField[s.Type], target, err, errors.Is(err, ErrNoAddress))
 		}
 	}
 	s.glue = len(glue)
 	s.extra = slices.Concat(glue, others)
 }
+
+func isService(t Type) bool { return t == TypeSVCB || t == TypeHTTPS }
 
 func isAddress(t Type) bool { return t == TypeA || t == TypeAAAA }
 

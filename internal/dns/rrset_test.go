@@ -261,13 +261,34 @@ func TestRRsetAddToNames(t *testing.T) {
 				want = append(want, r)
 			}
 			for _, s := range []RRset{s, s2, s} {
+				// The same records, one by one, in a copy of the message.
+				single := b
+				single.buf = slices.Clone(b.buf)
+				for r := range s.Records() {
+					must(t, single.AddRecord(SectionAnswer, r))
+				}
 				start := b.pos
 				must(t, s.AddTo(&b, SectionAnswer))
+				if b.pos > single.pos {
+					t.Errorf("%s after %d bytes: %d bytes, and %d one by one", owner, start, b.pos-start, single.pos-start)
+				}
 				want = slices.AppendSeq(want, s.Records())
 				// The name of the set once, the one that its data has once, and then 2 bytes for
 				// each record. The data has 6 or 7 bytes.
 				if size, limit := b.pos-start, 2*len(long)+4*(2+recordFixedLen+7); start <= maxPointer && size > limit {
 					t.Errorf("%s after %d bytes: %d bytes, more than %d", owner, start, size, limit)
+				}
+			}
+			// A name that is in the question takes 2 bytes in each record, wherever the set is, and
+			// the pointer leads to the question, and not to another pointer.
+			if owner == "example.com" {
+				start := b.pos
+				must(t, s.AddTo(&b, SectionAnswer))
+				want = slices.AppendSeq(want, s.Records())
+				for pos := start; pos < b.pos; pos = b.recordEnd(pos) {
+					if got := string(b.buf[pos : pos+2]); got != pointerTo(headerLen) {
+						t.Errorf("after %d bytes: the name of a record begins with %x", pos, got)
+					}
 				}
 			}
 			m := unpack(t, string(finish(t, &b)))

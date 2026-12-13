@@ -14,7 +14,7 @@ with each feature.
 | Name that does not exist | `NXDOMAIN`, with the SOA |
 | Name that a wildcard covers | the records of the wildcard, with the name of the question |
 | Name at or below a delegation | the NS records, and the addresses of the servers that the zone has, without `AA` |
-| DS of a delegation | the records of the parent zone, also when the server has the other zone too |
+| DS of a delegation | the records of the parent zone, also when the server has the other zone too: see below |
 | Name that is an alias (CNAME) | the CNAME and, when the target is in the same zone, the answer for the target |
 | Zone that the server does not have | `REFUSED` |
 | Any, in a server that has not received its first whole copy | `SERVFAIL` |
@@ -27,6 +27,18 @@ with each feature.
   how long a resolver remembers that the name does not exist.
 - The version of the server is not given to anyone: a question for `version.bind` is of class `CH`, and gets `REFUSED`.
 - A query that is signed with TSIG is answered as any other, without a signature.
+
+### DS records
+
+The DS records of a zone are in its parent zone, with the NS records of the delegation. When the server has both zones,
+the parent one answers a question for them. It does so only if it has the delegation, that is, the NS records at the
+name of the other zone. In these cases the zone itself answers that it has no DS (RFC 4035, section 3.1.4.1):
+
+- the parent zone is not in this server;
+- the parent zone does not have the delegation: add its NS records there, next to the DS ones;
+- the parent zone delegates a name between the two. With `example.com` and `a.b.example.com` in the server, and a
+  delegation of `b.example.com`, the DS records of `a.b.example.com` belong to the zone `b.example.com`, which is in
+  other servers.
 
 ### Aliases
 
@@ -48,7 +60,7 @@ Wildcards follow RFC 4592, which is not always what one expects:
 
 The answer for NS, MX, SRV, SVCB or HTTPS has the addresses of the names that the records lead to, when they are in the
 same zone. They are left out when there is no room. In a delegation, though, the addresses of the servers whose names
-are inside the delegated zone are needed: without room for them, the answer has `TC` (RFC 9471).
+are inside the delegated zone are needed: without room for all of them, the answer has `TC` (RFC 9471).
 
 ### Size
 
@@ -61,6 +73,10 @@ are inside the delegated zone are needed: without room for them, the answer has 
 An answer that does not fit has `TC` and no records, so that the client asks again over TCP. A record is never sent
 without the others of its set, and the answer to a forged address is no longer than needed.
 
+Over TCP there is one answer that may not fit: a delegation to many servers with many addresses each. The client has no
+larger transport to ask over, so the answer has all the NS records and the sets of addresses that fit, with `TC` because
+some are missing.
+
 ### Zones with problems
 
 Two servers can accept, at the same time, edits that are only good one without the other. The zone that results is
@@ -69,9 +85,10 @@ records that it has, and with `SERVFAIL` where the answer would be negative.
 
 ### Defects
 
-If an answer fails because of a defect in the server, the client receives `SERVFAIL`, the server goes on, and the log
-has `panic while answering a DNS message`, with the name asked for and where it happened, at most once a minute. The
-field `not_logged` counts the other ones. The address of the client is not in the log.
+If an answer fails because of a defect in the server, the client receives `SERVFAIL`, with the question and the OPT
+record of the query if they could be read. The server goes on, and the log has `panic while answering a DNS message`,
+with the name asked for and where it happened, at most once a minute. The field `not_logged` counts the other ones. The
+address of the client is not in the log.
 
 ## Addresses and transports
 
@@ -156,7 +173,7 @@ The log has `too many TCP connections to the DNS service` at most once a minute.
 A message is malformed when, for example:
 
 - it ends before what it declares, or has bytes left after the last record;
-- it has more than one question (RFC 9619);
+- it has more than one question (RFC 9619), or it is a query without any;
 - a name is longer than 255 bytes, a label is longer than 63, or a compression pointer does not point back to a
   name that ends before the one being read, or a name goes through more than 127 pointers;
 - it has more than one OPT record, or one outside the additional section or whose name is not a single zero byte, or

@@ -160,8 +160,10 @@ func recordLen(name Name, data []byte) int { return name.Len() + recordFixedLen 
 // allocating. It stops at the first one that Builder.AddRecord refuses and returns that error:
 // the ones before stay in the message, unless the caller uses Builder.Mark and Rollback.
 //
-// It writes the same bytes as AddRecord, or fewer: the name of the first record is all that the
-// others need, however long it is and however many names the message has.
+// It writes the same bytes as AddRecord, or fewer. The other records have a pointer to the name of
+// the first one, however many names the message has, or the same pointer as it. Only past the first
+// 16 KB of the message, which is as far as a pointer reaches, is a name that the message does not
+// have whole written again in each record, with as much compression as AddRecord finds.
 func (s *RRset) AddTo(b *Builder, section Section) error {
 	first, owner := b.pos, 0
 	for _, d := range s.data {
@@ -193,23 +195,29 @@ func (s *RRset) Records() iter.Seq[Record] {
 // leads to: its addresses may go in the additional section. It returns false for other types,
 // and for data that ValidateData would refuse because of that name.
 func DataTarget(t Type, data []byte) (Name, bool) {
-	prefix := 0
-	switch t {
-	case TypeNS, TypeCNAME, TypePTR:
-	case TypeMX, TypeSVCB, TypeHTTPS:
-		prefix = 2
-	case TypeSRV:
-		prefix = 6
-	default:
-		return Name{}, false
-	}
-	if len(data) < prefix {
+	prefix, ok := targetPrefix(t)
+	if !ok || len(data) < prefix {
 		return Name{}, false
 	}
 	var buf [MaxNameLen]byte // what is checked is what goes in the name
 	size := copy(buf[:], data[prefix:])
 	n, ok := plainName(buf[:size])
 	return Name{wire: string(buf[:n])}, ok
+}
+
+// targetPrefix returns where the name that DataTarget returns begins in the data, or false for a
+// type that has none.
+func targetPrefix(t Type) (prefix int, ok bool) {
+	switch t {
+	case TypeNS, TypeCNAME, TypePTR:
+		return 0, true
+	case TypeMX, TypeSVCB, TypeHTTPS:
+		return 2, true
+	case TypeSRV:
+		return 6, true
+	default:
+		return 0, false
+	}
 }
 
 // SOA is the data of a SOA record (RFC 1035, section 3.3.13).

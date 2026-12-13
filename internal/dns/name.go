@@ -189,7 +189,7 @@ func (n Name) IsSubdomainOf(parent Name) bool {
 }
 
 // equalFold compares labels: as in appendLower, the length bytes are not letters.
-func equalFold(a, b string) bool {
+func equalFold[T string | []byte](a T, b string) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -223,7 +223,9 @@ type nameBuffer [maxWire]byte
 // would otherwise cost thousands of steps per name: a name that has a label per jump never
 // reaches the limit.
 //
-// With cost, the steps are counted, and limited for all the names of the message together.
+// With cost, the steps are counted, and limited for all the names of the message together. Do not
+// give buf together with a cost that has a table of known names: buf would not receive the labels
+// that the table saves from being read, and n would count them all the same.
 func readName(msg []byte, off, end int, buf *nameBuffer, cost *nameCost) (n, next int, err error) {
 	begin := off
 	first, own := 0, 0 // where the first pointer leads to, and the length of the labels before it
@@ -296,8 +298,9 @@ func isLabel(c byte) bool { return c-1 < MaxLabelLen }
 // A message is first read without known, with up to half a step per byte, which is more than
 // most take. One that needs more is read again with known, which remembers what the labels and
 // pointers already read lead to. The limit is then one step per byte, and no message that
-// follows the RFCs reaches it, because each label and pointer, of 2 bytes or more, costs one
-// step, however many names lead to it:
+// follows the RFCs reaches it. Each label and each pointer, of 2 bytes or more, costs one step
+// where it is written, however many names lead to it, and a pointer may cost one more, for what
+// is known of the place that it leads to:
 //
 //   - A pointer to a name that the message has before, where Unpack looks for names (an owner,
 //     or the data of the types in layoutOf), costs one step, and nothing for what it leads to.
@@ -307,9 +310,13 @@ func isLabel(c byte) bool { return c-1 < MaxLabelLen }
 //     whole, as RFC 3597, section 4, and RFC 9460, section 2.2, ask in that data, whatever the
 //     order in which its levels are used.
 //
-// So all the names together cost half a step per byte at most. What costs more is a pointer to
-// data that is not looked into and that has pointers itself: only the labels up to the first
-// of these are remembered.
+// So a name of 2 bytes, which is only a pointer, may cost 3 steps: itself, a label that no name
+// went through before, and the next one, which is known. The label had 2 bytes or more of its own,
+// and each record has at most 3 names and 10 bytes that are not of names, which make up for the
+// other step. All the names together cost half a step per byte at most.
+//
+// What costs more is a pointer to data that is not looked into and that has pointers itself: only
+// the labels up to the first of these are remembered.
 //
 // The methods do nothing on a nil nameCost.
 type nameCost struct {

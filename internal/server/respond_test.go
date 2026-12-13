@@ -336,6 +336,9 @@ func TestRefusals(t *testing.T) {
 		{"no question", with(func(m *message) { m.name = "" }), "FORMERR"},
 		{"bytes after the last record", append(plain(), 0), "FORMERR"},
 		{"a query with answers", edit(plain(), 6, 0, 1), "FORMERR"},
+		// The answer has only a header, and none of the flags of the query but RD.
+		{"a query with answers, AA, TC and RD", edit(plain(), 2, 0x07, 0xff, 0, 1, 0, 9), "FORMERR RD"},
+		{"operation 15 with AA and TC, of many records", edit(plain(), 2, 0x7e, 0xff, 0, 1, 0, 9), "NOTIMP"},
 		// RFC 6891, section 7: the OPT record is there when the one of the query is wrong.
 		{"options that are cut", edit(badOption, len(badOption)-2, 9), "FORMERR OPT"},
 
@@ -347,6 +350,9 @@ func TestRefusals(t *testing.T) {
 		{"UPDATE of many records", with(func(m *message) {
 			m.header.Opcode, m.edns, m.records = dns.OpcodeUpdate, &dns.EDNS{}, slices.Repeat([]dns.Record{record}, 4)
 		}), "NOTIMP"}, // without OPT: it was not read
+		{"UPDATE of as many records as are read", with(func(m *message) {
+			m.header.Opcode, m.edns, m.records = dns.OpcodeUpdate, &dns.EDNS{}, slices.Repeat([]dns.Record{record}, 3)
+		}), "NOTIMP OPT"}, // the fourth one is the OPT record
 
 		{"EDNS version 1", withOPT(dns.EDNS{Version: 1, DO: true}), "BADVERS OPT"},
 		{"EDNS version 1, other class", with(func(m *message) { m.class, m.edns = dns.ClassCH, &dns.EDNS{Version: 1} }), "BADVERS OPT"},
@@ -478,6 +484,86 @@ func TestLimits(t *testing.T) {
 	}
 }
 
+// TestTruncatedChain has aliases that do not fit: what was already written of the chain leaves too.
+func TestTruncatedChain(t *testing.T) {
+	var lines strings.Builder
+	long := func(i int) string { // each name shares only the zone with the others
+		return strings.Repeat(strings.Repeat("abcdefgh"[i:i+1], 60)+".", 3) + "x"
+	}
+	for i := range 7 {
+		fmt.Fprintf(&lines, "%s CNAME %s\n", long(i), long(i+1))
+	}
+	fmt.Fprintf(&lines, "%s A 192.0.2.1\n", long(7))
+	r, _ := newResponder(zonesOf(zoneOf(t, "example", apex+lines.String())))
+	for i, want := range map[int]bool{0: true, 1: true, 6: false} { // from 6 on, it fits
+		m := ask(long(i)+".example", dns.TypeA)
+		m.edns = &dns.EDNS{UDPSize: MaxUDPSize}
+		reply := respond(t, r, m.pack(t), UDP)
+		got := show(t, reply.Message)
+		if want && got != "NOERROR AA TC OPT" || !want && !strings.HasPrefix(got, "NOERROR AA OPT |") {
+			t.Errorf("chain of %d over UDP: %s", 7-i, got)
+		}
+		var whole dns.Message
+		must(t, whole.Unpack(respond(t, r, m.pack(t), TCP).Message))
+		if n := whole.Len(dns.SectionAnswer); n != 8-i || whole.Header.Truncated {
+			t.Errorf("chain of %d over TCP: %d records, TC %v", 7-i, n, whole.Header.Truncated)
+		}
+	}
+}
+
+// TestLargeReferral has a delegation whose addresses do not fit even over TCP: 5 servers, each
+// with 1000 addresses, which take 16 bytes each. The client has what it needs to go on.
+func TestLargeReferral(t *testing.T) {
+	const servers, addresses = 5, 1000
+	var lines strings.Builder
+	for i := range servers {
+		fmt.Fprintf(&lines, "sub NS ns%d.sub\n", i)
+	}
+	for i := range servers {
+		for j := range addresses {
+			fmt.Fprintf(&lines, "ns%d.sub A 10.%d.%d.%d\n", i, i, j>>8, j&255)
+		}
+	}
+	r, l := newResponder(zonesOf(zoneOf(t, "example", apex+lines.String())))
+	for _, edns := range []*dns.EDNS{nil, {UDPSize: 4096}} {
+		m := ask("www.sub.example", dns.TypeA)
+		m.edns = edns
+		reply := respond(t, r, m.pack(t), TCP)
+		var got dns.Message
+		must(t, got.Unpack(reply.Message))
+		if !got.Header.Truncated || got.Header.Authoritative || reply.RCode != dns.RCodeNoError || got.HasEDNS != (edns != nil) ||
+			!got.HasQuestion || reply.Name != name(t, "sub.example") {
+			t.Errorf("over TCP: %+v, for %s", got.Header, reply.Name)
+		}
+		if n := got.Len(dns.SectionAuthority); n != servers || got.Len(dns.SectionAnswer) != 0 {
+			t.Errorf("over TCP: %d of %d servers", n, servers)
+		}
+		// Each set is there whole or not at all.
+		count := map[dns.Name]int{}
+		for record := range got.Records(dns.SectionAdditional) {
+			count[record.Name]++
+		}
+		for server, n := range count {
+			if n != addresses {
+				t.Errorf("over TCP: %d of the %d addresses of %s", n, addresses, server)
+			}
+		}
+		if len(count) != 4 {
+			t.Errorf("over TCP: addresses of %d servers, want 4", len(count))
+		}
+		want := "NOERROR TC"
+		if edns != nil {
+			want += " OPT"
+		}
+		if got := show(t, respond(t, r, m.pack(t), UDP).Message); got != want {
+			t.Errorf("over UDP: %s, want %s", got, want)
+		}
+	}
+	if len(l.lines) > 0 {
+		t.Errorf("log: %s", l.lines)
+	}
+}
+
 // TestLongChain has an alias of 12: the answer stops after the eighth, and the client goes on.
 func TestLongChain(t *testing.T) {
 	r, _ := newResponder(testZones(t))
@@ -556,6 +642,20 @@ func TestPanic(t *testing.T) {
 	if want := fmt.Sprint(log.Int64("", 1000)); !strings.Contains(l.lines[1], strings.Trim(want, "{} ")) {
 		t.Errorf("the second line does not have the 1000 that were not logged: %s", l.lines[1])
 	}
+	// The answer has what was read of the query.
+	for _, edns := range []*dns.EDNS{nil, {UDPSize: 4096, DO: true}} {
+		q := ask("wWw.example", dns.TypeMX)
+		q.edns = edns
+		for _, transport := range []Transport{UDP, TCP} {
+			reply := respond(t, r, q.pack(t), transport)
+			var m dns.Message
+			must(t, m.Unpack(reply.Message))
+			if !m.HasQuestion || m.Question != (dns.Question{Name: name(t, "wWw.example"), Type: dns.TypeMX, Class: dns.ClassIN}) ||
+				m.HasEDNS != (edns != nil) || m.EDNS.DO != m.HasEDNS || reply.Zone != nil || reply.Name != (dns.Name{}) {
+				t.Errorf("answer %+v, question %v, EDNS %+v", m.Header, m.Question, m.EDNS)
+			}
+		}
+	}
 	// Not even a panic in the log goes further.
 	r = NewResponder(source(func() *dns.Zones { panic("a defect") }), nil)
 	send(1)
@@ -570,6 +670,28 @@ func TestPanic(t *testing.T) {
 		}
 	}
 	lines(1)
+}
+
+// TestLogInterval checks that the time between two records of the log does not come from the clock
+// of the machine, which may be set back. It is the monotonic one, which a time.Time from time.Now
+// has, and which its text shows as "m=".
+func TestLogInterval(t *testing.T) {
+	var o occasional
+	now := time.Now()
+	if _, ok := o.allow(now); !ok {
+		t.Fatal("the first one is not logged")
+	}
+	if last := o.last.Load(); !strings.Contains(last.String(), " m=") {
+		t.Errorf("only the time of the clock is kept: %s", last)
+	}
+	for _, after := range []time.Duration{0, -1, logInterval - 1} { // another goroutine may have read the clock before
+		if _, ok := o.allow(now.Add(after)); ok {
+			t.Errorf("logged again after %s", after)
+		}
+	}
+	if skipped, ok := o.allow(now.Add(logInterval)); !ok || skipped != 3 {
+		t.Errorf("after the interval: %d not logged, %v", skipped, ok)
+	}
 }
 
 // TestConcurrent shares a Responder, with the race detector.

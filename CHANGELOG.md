@@ -61,6 +61,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   in `HOME` and `TMPDIR` with every commit. The volume `udns-server-check-gocache-<uid>` of earlier versions is no
   longer used and can be removed. The output of the hook also hides bytes outside valid UTF-8 and every invisible
   character.
+- Answers from zones in memory: a delegation whose addresses do not fit even over TCP is answered with its servers and
+  the addresses that fit, with `TC`, and no longer without records; the `SERVFAIL` after a defect has the question and the
+  OPT record; and names with thousands of types, chains of aliases and long names take much less time.
 
 ## [0.0.1] - 2026-12-13
 
