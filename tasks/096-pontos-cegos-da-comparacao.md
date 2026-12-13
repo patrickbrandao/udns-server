@@ -1,12 +1,12 @@
 ---
 id: "096"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: revisor
+reservada-em: 2026-12-13
 papel: revisor
 fase: F1
 spec: specs/005-protocolo-dns.md
-depende-de: ["080"]
+depende-de: []
 arquivos: [test/compare/, test/check/, scripts/check-fuzz.sh, docs/development.md, CHANGELOG.md]
 ---
 
@@ -34,7 +34,11 @@ Achados da revisão da 079 (`9f8233d`, aprovada). Sete dos 12 defeitos plantados
 9. **Cobertura:** IPv6 (`::1`), referência por TCP que não cabe em 64 KB, HTTPS em modo alias, tipo MAILA, e nome com mais de 127
    ponteiros.
 
-As linhas citadas são do commit revisado. A 095 (`f9c6db8`) mudou a referência por TCP.
+10. **Baixa, cache do fuzzing** (revisão da 094, `check-fuzz.sh:72-76` e `:143` em `4e3d7d4`): o limite não vê subpastas, e um nome com
+    espaço faz o `awk` apagar outro arquivo; o corpus de um alvo vivo é apagado depois de 90 dias sem entrada nova, porque a cópia
+    devolve a data antiga à pasta.
+
+As linhas citadas nos itens 1 a 8 são de `9f8233d`. A 095 (`f9c6db8`) mudou a referência por TCP.
 
 ## Critérios de aceite
 

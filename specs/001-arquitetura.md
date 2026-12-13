@@ -81,6 +81,8 @@ cgo nem arquivos de assembly ou objetos prontos. Uma biblioteca externa é autor
 ## Dados
 
 Todos os dados persistentes pertencem a `internal/store`. Nenhum outro pacote acessa o banco diretamente.
+Exceção: `test/crash`, programa só de teste e fora do binário, confere com SQL o banco deixado por um processo
+interrompido (D-0053). Nenhum pacote fora de `test/` importa pacotes de `test/`.
 
 ## Critérios de aceite
 

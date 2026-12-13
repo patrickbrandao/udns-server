@@ -256,6 +256,17 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   é aceito em SVCB e HTTPS (RFC 9848), por ser comum em zonas reais, e outros parâmetros fora da RFC 9460 só pelo número
   (`key7`); SVCB e HTTPS em modo alias com parâmetros são recusados; a RFC 6594 entra no núcleo por causa do SHA-256 de SSHFP. Registros de um conjunto ficam em ordem canônica.
   Revisar se uma zona real for recusada por isso.
+- **Reserva com teto e exclusão que diz o que viu (2026-12-13, tarefa 097):** até 256 alterações em reserva por item, com
+  aviso ao passar; a exclusão de zona leva no lote a versão mais nova que a origem conhecia (specs/007). Motivos: um
+  servidor com defeito encheria o banco; e o histórico não mostrava o trabalho perdido para uma exclusão que não o
+  conhecia. É um campo a mais no protocolo da F3, opcional. Rever nos testes da F3.
+- **Conferência do banco por fora (2026-12-13, tarefa 080):** o programa de teste `test/crash` lê o banco com SQL, sem
+  passar por `internal/store` (specs/001). Motivo: conferir o armazenamento só pelo próprio armazenamento esconderia um
+  defeito dele, e `PRAGMA integrity_check` exige SQL. Nada do produto importa esse programa. Revisar se outro pacote
+  pedir a mesma exceção.
+- **Navegadores da interface (2026-12-13, tarefa 093):** Chrome e Edge 112, Firefox 116, Safari 17, ou mais novos, todos
+  de 2023. Motivo: a detecção de caracteres invisíveis usa a flag `v` das expressões regulares. Revisar se alguém
+  precisar de um navegador mais antigo.
 - **Corpus de fuzzing do revisor (2026-12-13, revisão da 079):** o papel `revisor` pode acrescentar entradas em
   `internal/**/testdata/fuzz/`, mesmo em pasta de outro papel. Motivo: são dados de teste, e o Go exige esse lugar. O
   código do produto continua fora do alcance dele. Revisar se o corpus passar de alguns megabytes.

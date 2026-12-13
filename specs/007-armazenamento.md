@@ -69,7 +69,11 @@ Regras:
   autenticar, e só é editado informando o segredo.
 - Um item ocupa no máximo 511 KB.
 - Uma alteração que perdeu, mas que uma exclusão ainda não recebida tornaria vencedora, fica guardada em reserva. Sem ela,
-  o resultado dependeria da ordem de chegada.
+  o resultado dependeria da ordem de chegada. São até 256 por item; servidores corretos precisam de no máximo uma por
+  servidor. Passar do limite gera aviso e indica servidor com defeito: a mais antiga sai, e volta a partir dos lotes
+  guardados quando houver lugar.
+- A exclusão de uma zona leva a versão da alteração mais nova da zona que a origem conhecia. O histórico marca como perdido
+  o que for mais novo que ela.
 - Antes de gravar, o lote é validado como um todo contra a zona resultante. Ele é recusado só pelos problemas que
   introduz; os que a zona já tinha, por edições simultâneas, viram aviso.
 - O histórico é formado pelos lotes guardados.
@@ -97,6 +101,8 @@ não traz problema porque não há transferência de zona. O serial nunca diminu
 ### Segredos
 
 - Chaves DNSSEC e TSIG são cifradas com AES-256-GCM e a chave mestra.
+- Só conta, token, chave TSIG e chave DNSSEC têm parte sigilosa. Um lote que a traga, ou diga que ela falta, em outro tipo
+  de item é recusado.
 - Sem a chave mestra correta, o processo não inicia e explica o motivo.
 - O banco guarda um verificador da chave, que distingue chave errada de banco danificado. Uma chave ausente só é
   criada quando ainda não há banco.
@@ -105,6 +111,8 @@ não traz problema porque não há transferência de zona. O serial nunca diminu
 
 - Um só processo por pasta de dados: a trava é da própria pasta (`flock`) e some com o processo. O segundo é recusado.
 - Uma transação só é confirmada depois de gravada em disco (`fsync`).
+- Se `udns.db-wal` existe, o cabeçalho, o esquema e a chave são conferidos depois da recuperação do log, só com leitura.
+  Uma recusa nessa fase não altera nenhum dos dois arquivos.
 - Se essa gravação falhar, o resultado é desconhecido: o erro diz isso, e o banco recusa novas gravações até o processo
   reiniciar. As consultas continuam a ser respondidas. Depois do reinício, o lote está inteiro ou ausente.
 - `udns.db` e `master.key` não podem ser links simbólicos.
