@@ -174,6 +174,10 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   não executa gancho (revisão da 060); e texto que `--eval` ou `MAKEFILES` imprimam
   antes da recusa. A documentação lista esses limites, e a integração contínua (D-0033, pendência do usuário) é o
   que os cobre.
+- **Arquivo Go que só outro sistema compila (2026-12-12, tarefa 065):** `make check` recusa, em qualquer máquina, um
+  arquivo Go que nenhum alvo Linux compila, como `*_darwin.go`. Antes ele passava em macOS e reprovava em Linux,
+  onde a verificação não terminava. Motivo: o produto roda só em Linux (D-0027), e o veredito não pode depender da
+  máquina de quem desenvolve. Revisar se surgir código que só faça sentido em macOS.
 - **Registro da releitura (2026-12-12, revisão da 051):** o registro `configuration reloaded` é sempre de nível
   `info`. Ele sai quando o nível anterior ou o novo o admite (escrito antes de o nível subir, ou depois de
   descer); com os dois acima de `info`, a releitura aplicada não deixa registro, e a confirmação é a ausência de

@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 066 entregue (190799e): exemplos que só o padrão da família cobre, também direto em `cmd/`, `internal/`, `web/` e `web/src/`; recusa das sintaxes que o teste lê diferente do Docker; pacote de volta a cerca de 1,2 vez o tempo anterior à 063; testes de `scan` do probe.
 - 2026-12-12: tarefa 065 entregue (9960938): `make check` passa inteiro em Linux arm64 e em macOS; um arquivo Go que nenhum alvo Linux compila reprova nas duas máquinas. Nada executado em Linux amd64 nem com `make check-full` em Linux.
 - 2026-12-12: tarefa 063 entregue (5ec9c68): os testes cobram as famílias de segredo, chave, banco, `.git` e `tmp/` pelo comportamento dos padrões, e os nomes mínimos do bloco de velocidade; `**/dist` não colide mais.
 - 2026-12-12: tarefa 064 entregue (ba2ec95): comandos com sucesso voltam a passar por `main()` nos testes de processo; `TestProcessVersion`. Só testes.
@@ -79,14 +80,20 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 067 | revisor | em andamento (furos que sobraram no gancho de envio; prioridade) |
-| 066 | revisor | em andamento (exemplos que faltam nas guardas do `.dockerignore`) |
+| 068 | revisor | em andamento (volume anônimo que `make containers` deixa) |
 
 ## Revisões pendentes
 
-- 065 (commit 9960938): revisão em andamento desde 2026-12-12.
+Nenhuma em andamento.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 066: aprovada com 2 achados baixos, aceitos sem correção (ver abaixo); com ela se encerra o assunto do `.dockerignore`. `make check` e `make containers` passaram em `190799e`; o leitor novo dá o mesmo resultado do anterior em 59 variantes sobre 7.929 caminhos e o mesmo do BuildKit em 16 variantes; pacote a cerca de 1,3 vez o tempo anterior à 063.
+
+Revisão da 065: aprovada com 4 achados baixos. `make check`, `make containers` e os casos `orphan-*` passaram em `9960938`, em macOS e em Linux arm64; matriz de 23 casos com o mesmo veredito nos dois. Textos da regra antiga: 067 (Makefile, docs, comentário) e specs/002 (corrigida aqui, com registro em D-0053); testes do probe: 066. Aceito sem correção: em máquina arm64, um arquivo só de corrida para amd64 reprova, porque ninguém o testaria.
+
+Furo do gancho (2026-12-12, 23:33): `468cc1c` (só `tasks/` e `specs/`) chegou ao `main` sem verificação, gravado enquanto o gancho verificava `784e02d`. `make check` rodou depois em `468cc1c` e passou. Item 9 da 067. Até ela chegar, e depois também: enviar pelo hash (`git push origin <hash>:main`) e não gravar commit na worktree durante o envio.
 
 Revisão da 060: REPROVADA (4 médios, 3 baixos; tarefa 067). A entrega fica no `main`, porque revertê-la deixaria o gancho mais fraco. Passaram em `19c6daf`: `make check`, o autoteste (61 casos), as formas com `GIT_DIR` em macOS e Linux e mais de 20 tentativas de furo. O que sobrou: origem do envio com espaços engana a leitura e libera um commit defeituoso ao `main` (já existia antes da 060); título de commit injeta controle de terminal; duas regras sem prova no autoteste; primeiro envio a um remoto vazio impossível. Os dois primeiros exigem um commit feito de propósito por quem já pode enviar.
 
@@ -231,10 +238,15 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 - Revisão da 064, baixos: nenhum teste prova a comparação do PID, do endereço nem do corte da linha incompleta em
   `loggedStarted`, nem a do conteúdo do arquivo de prontidão (`cmd/udns-server/process_test.go:247` e `:314`).
   Justificativa: são ajudantes de teste, e perder uma dessas linhas causaria falha falsa, nunca um defeito escondido.
+- Revisão da 066, baixos: uma exceção com curinga para uma subpasta real, como `!internal/log/*.key`, passa nos testes
+  quando escrita no `.dockerignore` e em `wantDockerignore`; e o caso do `.env` versionado em `TestProtectedProblems`
+  não prova mais nada (`test/containers/dockerignore_unit_test.go:155`). Justificativa: a exceção exige a mesma linha,
+  de propósito, em dois arquivos; se um arquivo ignorado pelo Git existir ali, `make containers` o acusa; e o segundo
+  só causaria falha falsa.
 
 ## Fila da fase
 
-067 (prioridade) e 066 em andamento; revisão 065. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+067 (prioridade) e 068 em andamento. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

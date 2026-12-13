@@ -110,8 +110,8 @@ O gancho em `.githooks/pre-push` executa `make check` sobre cada commit enviado,
 | `internal/dns`, `internal/dnssec`, `internal/server`, `internal/store`, `internal/sync`, `internal/auth` | 90% |
 | Demais, incluindo `web/` | 70% |
 
-A cobertura dos pacotes Go é medida em Linux. Um arquivo que o Linux não compila conta pela execução na máquina local,
-para que nenhum pacote escape do mínimo.
+A cobertura dos pacotes Go é medida em Linux, onde o produto roda (D-0027). Nenhum pacote escapa do mínimo, porque um
+arquivo Go que nenhum alvo Linux compila reprova na verificação (D-0053).
 
 ## Definition of Done
 
