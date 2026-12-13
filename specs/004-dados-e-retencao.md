@@ -23,6 +23,7 @@ Não têm prazo; só saem por ação de um usuário.
 | Lista de servidores do grupo | sim |
 | Configuração local e chave mestra | não |
 | Identidade do próprio servidor e verificador da chave mestra, no banco | não |
+| Última versão vista e, por servidor de origem, até qual lote foi recebido | não |
 
 ## Tabela de retenção
 
@@ -31,6 +32,7 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Dado | Prazo padrão | Mecanismo de expurgo | Configurado em |
 |---|---|---|---|
 | Histórico das zonas | 90 dias | limpeza diária | `retention.history` / `UDNS_RETENTION_HISTORY` |
+| Conjuntos que a exclusão da zona levou, guardados para o histórico | 90 dias após a exclusão | limpeza diária | `retention.history` / `UDNS_RETENTION_HISTORY` |
 | Alterações em `_acme-challenge` no histórico | 7 dias | limpeza diária | `retention.acme_history` / `UDNS_RETENTION_ACME_HISTORY` |
 | Auditoria de contas e servidores | 1 ano | limpeza diária | `retention.audit` / `UDNS_RETENTION_AUDIT` |
 | Registros de acesso à web e à API (conta, IP, hora) | 1 ano | limpeza diária | `retention.access` / `UDNS_RETENTION_ACCESS` |
@@ -41,6 +43,7 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Modo debug | no máximo 72 h ligado | desligamento automático | tela, API ou CLI |
 | Lotes guardados para reenvio | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Marcas de exclusão | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
+| Item alterado em outro servidor depois de excluída a zona ou a conta dele, sem efeito e com a parte sigilosa cifrada | o da marca de exclusão da zona ou da conta | limpeza diária, junto com a marca | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Cookie e sessão web | 30 min sem uso; 24 h no máximo | expiração no servidor e `Max-Age` | `auth.session_idle`, `auth.session_max` |
 | Tokens de API e chaves TSIG | sem prazo; data de expiração opcional | expiração ou revogação | tela ou API |
 | Contagem de tentativas de login | 24 h | memória do processo | fixo |

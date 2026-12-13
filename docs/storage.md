@@ -43,6 +43,49 @@ whether the change is on disk:
 Check the disk and the system log, then restart the server. After the restart the change is there whole or not at all:
 look before making it again.
 
+## Changes, versions and batches
+
+Every change, from any interface, is made in a batch: from 1 to 1000 items and at most 1 MB, counting the previous
+values. All of it is written, or nothing. Each item has a version of its own: a zone, a set of records with the same
+name and type, an account, a permission, a token, a key, a server.
+
+A version is the time of the change, a counter and the identity of the server that made it, and it is always newer than
+any version that this server has seen. So a server whose clock is wrong does not make later changes be ignored, but keep
+the clocks right with NTP: signatures depend on them. A batch received from a server more than 10 seconds ahead is
+accepted and reported.
+
+An edit says which version of each item it was made over. If one of them changed meanwhile, the whole edit is refused,
+with the current values.
+
+When servers change the same item apart from each other, the newest version stays in all of them, whatever the order in
+which the changes arrive. The other rules follow from this one:
+
+- **Deleting a zone or an account** deletes what belongs to it and is older. A change of the zone itself, made in a
+  server that did not know of the deletion yet, does not bring it back. Creating it again starts from nothing, also
+  when changes of the old one arrive later. When two servers create the same zone at the same time, the sets of both
+  stay.
+- **A CNAME and other types at the same name**, created in different servers: the CNAME stays active if it is newer
+  than all the others; if not, it is the one that becomes inactive. Inactive sets are kept, and come back when the
+  active one is deleted. A single server refuses to create this.
+- **A set that this version of the program does not accept**, made by a server of another version, is kept and sent on
+  as it came. It is inactive here, with the reason, until a version that accepts it starts.
+
+The serial of the SOA record is the time of the newest version of the zone, in seconds since 1970. It never goes back,
+also after the zone is deleted and created again. The one typed in the record is ignored.
+
+Names are kept in lower case.
+
+## History
+
+The batches kept are the history: who made each change, where from, when, the value before and the one after. A change
+that lost to one made elsewhere at the same time is marked. Restoring is a new change with an old value, so the
+history is never rewritten. The sets of a deleted zone are kept too, to show or restore the zone as it was.
+
+Keys, hashes of passwords and tokens, and e-mail addresses are never in the history, not even encrypted: they are only
+in the item, encrypted with the master key, and go away with it. They cannot be restored from the history.
+
+Nothing is removed from the history yet: the periods of retention will be applied by a later version.
+
 ## One process per data folder
 
 A second server on the same data folder is refused with `the data folder is in use by another udns-server process`, also
@@ -53,9 +96,9 @@ Copy the database by hand only with the server stopped, and take `udns.db-wal` a
 
 ## Master key
 
-Secrets in the database (DNSSEC and TSIG keys) are encrypted with AES-256-GCM and a key derived from `master.key`,
-which is drawn on the first start. A copy of the database without `master.key` reveals none of them; it does show
-everything else, such as zones and account names.
+Secrets in the database (DNSSEC and TSIG keys, hashes of passwords and tokens) are encrypted with AES-256-GCM and a key
+derived from `master.key`, which is drawn on the first start. A copy of the database without `master.key` reveals none
+of them; it does show everything else, such as zones and account names.
 
 Each encrypted secret is tied to its item: copied to another item, it does not open.
 

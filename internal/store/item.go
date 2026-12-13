@@ -1,0 +1,412 @@
+package store
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+)
+
+// Kind is a kind of item: what has a version of its own (specs/007).
+type Kind string
+
+// Kinds of items, with the fields of Key that identify each one.
+const (
+	KindZone       Kind = "zone"       // Zone, View
+	KindRRset      Kind = "rrset"      // Zone, View, Name, Type
+	KindDNSSECKey  Kind = "dnssec-key" // Zone, View, ID
+	KindTSIGKey    Kind = "tsig-key"   // Zone, View, Account (who created it), ID
+	KindPermission Kind = "permission" // Zone, View, Account
+	KindAccount    Kind = "account"    // Account
+	KindToken      Kind = "token"      // Account, ID
+	KindServer     Kind = "server"     // ID
+)
+
+// kindFields says which fields of Key a kind has, and what else is particular to it.
+type kindFields struct {
+	zone, account, id bool
+	// owner: other items belong to it, and deleting it deletes them.
+	owner bool
+	// content: it changes what the zone answers, and so its serial.
+	content bool
+}
+
+var kinds = map[Kind]kindFields{
+	KindZone:       {zone: true, owner: true, content: true},
+	KindRRset:      {zone: true, content: true},
+	KindDNSSECKey:  {zone: true, id: true, content: true},
+	KindTSIGKey:    {zone: true, account: true, id: true},
+	KindPermission: {zone: true, account: true},
+	KindAccount:    {account: true, owner: true},
+	KindToken:      {account: true, id: true},
+	KindServer:     {id: true},
+}
+
+// Key identifies an item. Only the fields of its kind are set; see the kinds. Two keys of the
+// same item are == once their names are in lower case, as in every key that the store returns.
+type Key struct {
+	Kind    Kind
+	Zone    dns.Name
+	View    string   // empty for the default view
+	Name    dns.Name // full, not relative to the zone
+	Type    dns.Type
+	Account string
+	ID      string
+}
+
+// ZoneKey returns the key of a zone in the default view.
+func ZoneKey(zone dns.Name) Key { return Key{Kind: KindZone, Zone: zone.Lower()} }
+
+// RRsetKey returns the key of a set of records in the default view.
+func RRsetKey(zone, name dns.Name, t dns.Type) Key {
+	return Key{Kind: KindRRset, Zone: zone.Lower(), Name: name.Lower(), Type: t}
+}
+
+// String describes the item, for messages.
+func (k Key) String() string {
+	parts := []string{string(k.Kind)}
+	f := kinds[k.Kind]
+	if k.Kind == KindRRset {
+		parts = append(parts, k.Name.String(), k.Type.String(), "of zone")
+	}
+	if f.zone {
+		parts = append(parts, k.Zone.String())
+	}
+	if k.View != "" {
+		parts = append(parts, "view", k.View)
+	}
+	if f.account {
+		parts = append(parts, k.Account)
+	}
+	if f.id {
+		parts = append(parts, k.ID)
+	}
+	return strings.Join(parts, " ")
+}
+
+// zoneKey returns the key of the zone that the item belongs to, or is.
+func (k Key) zoneKey() Key { return Key{Kind: KindZone, Zone: k.Zone, View: k.View} }
+
+// owners returns the keys of the items that this one belongs to.
+func (k Key) owners() []Key {
+	f := kinds[k.Kind]
+	if f.owner {
+		return nil
+	}
+	var out []Key
+	if f.zone {
+		out = append(out, k.zoneKey())
+	}
+	if f.account {
+		out = append(out, Key{Kind: KindAccount, Account: k.Account})
+	}
+	return out
+}
+
+func (k Key) normalized() Key {
+	k.Zone, k.Name = k.Zone.Lower(), k.Name.Lower()
+	return k
+}
+
+// itemArgs are the columns of the key in the table item, rrsetArgs in the table rrset, and
+// changeArgs in the table change.
+func (k Key) itemArgs() []any {
+	return []any{string(k.Kind), nameKey(k.Zone), k.View, k.Account, k.ID}
+}
+
+func (k Key) rrsetArgs() []any {
+	return []any{nameKey(k.Zone), k.View, nameKey(k.Name), int64(k.Type)}
+}
+
+func (k Key) changeArgs() []any {
+	return append(k.rrsetArgs(), string(k.Kind), k.Account, k.ID)
+}
+
+var (
+	viewPattern = regexp.MustCompile(`^[a-z0-9_-]{0,64}$`)
+	idPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+)
+
+// check returns which field of the key is wrong, and why. It looks at nothing but the key.
+func (k Key) check() (field string, err error) {
+	f, known := kinds[k.Kind]
+	rrset := k.Kind == KindRRset
+	switch {
+	case !known:
+		return "kind", ErrKind
+	case !f.zone && !k.Zone.IsRoot(), !rrset && (!k.Name.IsRoot() || k.Type != 0),
+		!f.account && k.Account != "", !f.id && k.ID != "", !f.zone && k.View != "":
+		return "", ErrKeyFields
+	case !viewPattern.MatchString(k.View):
+		return "view", ErrText
+	case f.account && !plainText(k.Account):
+		return "account", ErrText
+	case f.id && !idPattern.MatchString(k.ID):
+		return "id", ErrText
+	case !rrset:
+		return "", nil
+	case !k.Name.IsSubdomainOf(k.Zone):
+		return "name", ErrOutsideZone
+	case k.Type == 0: // reserved; in Query, it means any type
+		return "type", dns.ErrRRsetType
+	}
+	return "", nil
+}
+
+// plainText accepts what may be shown in one line: the name of an account, or an author.
+func plainText(s string) bool {
+	return s != "" && len(s) <= 255 && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+// Value is the content of an item: a set of records, or a JSON object for the other kinds. The
+// zero value means that the item does not exist.
+type Value struct {
+	// RRset is the set of records, or nil if this version of the program does not accept it: then
+	// Rejected says why. The serial of a SOA record is zero, except in an Item: the server sets it.
+	RRset *dns.RRset
+	// Raw is the same set as the server that made it wrote it, in every value that the store
+	// returns. Store.Apply uses it, when there, and not RRset: what came from another server goes
+	// on as it came.
+	Raw *RawRRset
+	// Rejected is the reason why a set made by another server, of another version of the program
+	// (D-0034), is kept but not used here. It is found again each time the value is read, so a
+	// later version that accepts the set uses it.
+	Rejected error
+
+	Data json.RawMessage
+}
+
+// RawRRset is the TTL of a set and the data of its records, which may not be valid.
+type RawRRset struct {
+	TTL  uint32
+	Data [][]byte
+}
+
+// IsZero reports whether the item does not exist.
+func (v Value) IsZero() bool { return v.RRset == nil && v.Raw == nil && v.Data == nil }
+
+// acceptRRset checks a set against the rules of this version of the program that concern the
+// set alone. Other versions may have others.
+func acceptRRset(k Key, raw RawRRset) (dns.RRset, error) {
+	atTop := k.Name.Equal(k.Zone)
+	switch k.Type {
+	case dns.TypeRRSIG, dns.TypeNSEC, dns.TypeDNSKEY, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
+		return dns.RRset{}, ErrTypeOfServer
+	case dns.TypeSOA:
+		if !atTop {
+			return dns.RRset{}, ErrSOAPlace
+		}
+	case dns.TypeCNAME:
+		if atTop {
+			return dns.RRset{}, ErrCNAMEAtTop
+		}
+	}
+	return dns.NewRRset(k.Name, k.Type, raw.TTL, raw.Data)
+}
+
+// encode returns the value of the item k as it is in the database: JSON, or the TTL and then
+// each record, after its length. It is nil if the item does not exist. It refuses only what has
+// no such form, or is not of the item.
+func (v Value) encode(k Key) ([]byte, error) {
+	raw := v.Raw
+	switch {
+	case v.IsZero():
+		return nil, nil
+	case k.Kind != KindRRset:
+		if v.RRset != nil || raw != nil {
+			return nil, ErrValueKind
+		}
+		if !utf8.Valid(v.Data) || !json.Valid(v.Data) || bytes.TrimLeft(v.Data, " \t\r\n")[0] != '{' {
+			return nil, ErrData
+		}
+		return v.Data, nil
+	case v.Data != nil:
+		return nil, ErrValueKind
+	case raw == nil:
+		if !v.RRset.Name.Equal(k.Name) || v.RRset.Type != k.Type {
+			return nil, ErrValueKey
+		}
+		raw = rawOf(v.RRset)
+	}
+	out := binary.BigEndian.AppendUint32(nil, raw.TTL)
+	for _, d := range raw.Data {
+		if len(d) > math.MaxUint16 {
+			return nil, ErrRecordSize
+		}
+		out = binary.BigEndian.AppendUint16(out, uint16(len(d))) //nolint:gosec // G115: checked above
+		out = append(out, d...)
+	}
+	return out, nil
+}
+
+func rawOf(set *dns.RRset) *RawRRset {
+	raw := &RawRRset{TTL: set.TTL}
+	for r := range set.Records() {
+		raw.Data = append(raw.Data, r.Data)
+	}
+	return raw
+}
+
+// decode reads what encode wrote for the item k.
+func (s *Store) decode(k Key, b []byte) (Value, error) {
+	if b == nil {
+		return Value{}, nil
+	}
+	if k.Kind != KindRRset {
+		return Value{Data: b}, nil
+	}
+	raw, ok := splitRRset(b)
+	if !ok {
+		return Value{}, fmt.Errorf("%w: %s is not valid", ErrCorrupt, k)
+	}
+	return s.read(k, raw), nil
+}
+
+// read returns the value of a set, used or not by this version of the program.
+func (s *Store) read(k Key, raw RawRRset) Value {
+	set, err := s.accept(k, raw)
+	if err != nil {
+		return Value{Raw: &raw, Rejected: err}
+	}
+	return Value{RRset: &set, Raw: &raw}
+}
+
+// edited checks a new value given by a user of this server, with all the rules, and returns it
+// as it is kept: the serial of the SOA zero, the JSON without spaces.
+func (s *Store) edited(k Key, v Value) (Value, error) {
+	if v.RRset != nil {
+		v.Raw = nil // the user may have changed RRset only
+	}
+	b, err := v.encode(k)
+	if err != nil || b == nil {
+		return Value{}, err
+	}
+	if k.Kind != KindRRset {
+		var out bytes.Buffer
+		err := json.Compact(&out, b)
+		return Value{Data: out.Bytes()}, err
+	}
+	raw, _ := splitRRset(b)
+	if v = s.read(k, raw); v.Rejected != nil {
+		return Value{}, v.Rejected
+	}
+	if k.Type == dns.TypeSOA {
+		v = s.withSerial(k, v, 0)
+	}
+	v.Raw = rawOf(v.RRset) // in the order of the set
+	return v, nil
+}
+
+// withSerial returns the value of a SOA record with another serial.
+func (s *Store) withSerial(k Key, v Value, serial uint32) Value {
+	if v.RRset == nil {
+		return v
+	}
+	raw := rawOf(v.RRset)
+	for i, d := range raw.Data {
+		if soa, err := dns.ReadSOA(d); err == nil {
+			soa.Serial = serial
+			raw.Data[i] = soa.AppendData(nil)
+		}
+	}
+	return s.read(k, *raw)
+}
+
+func splitRRset(b []byte) (raw RawRRset, ok bool) {
+	if len(b) < 4 {
+		return RawRRset{}, false
+	}
+	raw.TTL, b = binary.BigEndian.Uint32(b), b[4:]
+	for len(b) >= 2 {
+		size := 2 + int(binary.BigEndian.Uint16(b))
+		if size > len(b) {
+			return RawRRset{}, false
+		}
+		raw.Data = append(raw.Data, b[2:size])
+		b = b[size:]
+	}
+	return raw, len(b) == 0
+}
+
+// Private is the part of an item that must never be in the history, in an answer or in a log:
+// the key of TSIG or DNSSEC, the hash of a password or of a token, an e-mail address.
+type Private []byte
+
+// Format writes the same for every private part, whatever the verb.
+func (Private) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte("[private]")) }
+
+// privateRef ties the encrypted private part to its item.
+func (k Key) privateRef() secretRef {
+	return secretRef{kind: string(k.Kind), id: []string{string(nameKey(k.Zone)), k.View, k.Account, k.ID}}
+}
+
+// nameKey returns a name as it is in the database: its labels in lower case, from the last to
+// the first, each ended by a zero byte, so that the order of the bytes is the canonical order of
+// names. Inside a label, the bytes 0 and 1 are written as 1 1 and 1 2. The root is empty, not nil.
+func nameKey(n dns.Name) []byte {
+	wire := n.Lower().AppendWire(nil)
+	out := make([]byte, 0, len(wire))
+	var starts []int
+	for i := 0; wire[i] != 0; i += 1 + int(wire[i]) {
+		starts = append(starts, i)
+	}
+	for i := len(starts) - 1; i >= 0; i-- {
+		label := wire[starts[i]+1:]
+		for _, c := range label[:wire[starts[i]]] {
+			if c <= 1 {
+				out = append(out, 1)
+				c++
+			}
+			out = append(out, c)
+		}
+		out = append(out, 0)
+	}
+	return out
+}
+
+// nameOf reads what nameKey writes.
+func nameOf(key []byte) (dns.Name, error) {
+	var buf [2 * dns.MaxNameLen]byte // filled from the end
+	start := len(buf) - 1            // the zero of the root
+	var label []byte
+	for i := 0; i < len(key); i++ {
+		switch c := key[i]; {
+		case c == 1 && i+1 < len(key):
+			i++
+			label = append(label, key[i]-1)
+		case c != 0:
+			label = append(label, c)
+		default:
+			if start -= len(label) + 1; start < 0 || len(label) == 0 {
+				return dns.Name{}, errNameKey
+			}
+			buf[start] = byte(min(len(label), 255))
+			copy(buf[start+1:], label)
+			label = label[:0]
+		}
+	}
+	// The data of a PTR record is a name alone: this reads it, with its checks.
+	name, ok := dns.DataTarget(dns.TypePTR, buf[start:])
+	if !ok || len(label) > 0 {
+		return dns.Name{}, errNameKey
+	}
+	return name, nil
+}
+
+var errNameKey = fmt.Errorf("%w: a name is not valid", ErrCorrupt)
+
+// nameColumn scans a column with a name into a dns.Name.
+type nameColumn struct{ name *dns.Name }
+
+func (c nameColumn) Scan(src any) (err error) {
+	b, _ := src.([]byte)
+	*c.name, err = nameOf(b)
+	return err
+}

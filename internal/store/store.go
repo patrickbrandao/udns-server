@@ -22,6 +22,9 @@ import (
 	"regexp"
 	"sync"
 	"sync/atomic"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
 )
 
 const (
@@ -44,6 +47,10 @@ type Store struct {
 	id       ServerID
 	keys     *keyring
 	warnings []string
+
+	// What tests replace: the clock, and the rules of acceptRRset, to be of another version.
+	now    func() time.Time
+	accept func(Key, RawRRset) (dns.RRset, error)
 
 	writer *sql.DB // one connection
 	reader *sql.DB
@@ -75,7 +82,7 @@ func open(ctx context.Context, path string, migrations []migration) (*Store, err
 	if err != nil {
 		return nil, fmt.Errorf("data folder: %w", err)
 	}
-	s := &Store{}
+	s := &Store{now: time.Now, accept: acceptRRset}
 	if s.dir, err = openFolder(path); err == nil {
 		if err = s.start(ctx, migrations); err != nil {
 			_ = s.release()

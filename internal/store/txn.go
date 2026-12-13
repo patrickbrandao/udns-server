@@ -59,6 +59,45 @@ type txn struct {
 	ctx    context.Context
 	tx     *sql.Tx
 	failed error
+	// statements has the queries already run. From the second time on, each one is kept
+	// prepared until the transaction ends: reading its text takes as long as running it.
+	statements map[string]*sql.Stmt
+}
+
+// runner is what runs a query: the transaction, or a statement that has its text.
+type runner struct {
+	tx   *sql.Tx
+	stmt *sql.Stmt
+}
+
+func (r runner) exec(ctx context.Context, query string, args []any) (sql.Result, error) {
+	if r.stmt != nil {
+		return r.stmt.ExecContext(ctx, args...)
+	}
+	return r.tx.ExecContext(ctx, query, args...)
+}
+
+func (r runner) query(ctx context.Context, query string, args []any) (*sql.Rows, error) {
+	if r.stmt != nil {
+		return r.stmt.QueryContext(ctx, args...)
+	}
+	return r.tx.QueryContext(ctx, query, args...)
+}
+
+func (t *txn) runner(query string) (runner, error) {
+	stmt, again := t.statements[query]
+	if again && stmt == nil {
+		var err error
+		// The end of the transaction closes it.
+		if stmt, err = t.tx.PrepareContext(t.ctx, query); err != nil {
+			return runner{}, err
+		}
+	}
+	if t.statements == nil {
+		t.statements = map[string]*sql.Stmt{}
+	}
+	t.statements[query] = stmt
+	return runner{t.tx, stmt}, nil
 }
 
 // fail records the first error of the transaction.
@@ -74,23 +113,53 @@ func (t *txn) exec(query string, args ...any) (sql.Result, error) {
 	if t.failed != nil {
 		return nil, t.failed
 	}
-	result, err := t.tx.ExecContext(t.ctx, query, args...)
+	r, err := t.runner(query)
 	if err != nil {
 		return nil, t.fail(err)
 	}
-	return result, nil
+	result, err := r.exec(t.ctx, query, args)
+	return result, t.fail(err)
 }
 
 // get reads the first row of a query into dest, and returns whether there was one.
 func (t *txn) get(query string, args []any, dest ...any) (bool, error) {
+	found := false
+	err := t.each(query, args, func(scan func(...any) error) error {
+		found = true
+		if err := scan(dest...); err != nil {
+			return t.fail(err)
+		}
+		return errStop
+	})
+	if errors.Is(err, errStop) {
+		err = nil
+	}
+	return found && err == nil, err
+}
+
+// errStop, returned by the function of each, means that it wants no more rows.
+var errStop = errors.New("stop")
+
+// each runs a query and calls row for each of its rows, with the function that reads it.
+func (t *txn) each(query string, args []any, row func(scan func(dest ...any) error) error) error {
 	if t.failed != nil {
-		return false, t.failed
+		return t.failed
 	}
-	err := t.tx.QueryRowContext(t.ctx, query, args...).Scan(dest...)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+	r, err := t.runner(query)
+	if err != nil {
+		return t.fail(err)
 	}
-	return err == nil, t.fail(err)
+	rows, err := r.query(t.ctx, query, args)
+	if err != nil {
+		return t.fail(err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		if err := row(rows.Scan); err != nil {
+			return err
+		}
+	}
+	return t.fail(rows.Err())
 }
 
 // view runs fn in a transaction that reads a single state of the database.
