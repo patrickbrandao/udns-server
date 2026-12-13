@@ -11,6 +11,7 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 109 entregue (fd3bbbd): as lacunas de teste do banco achadas na revisão da 102 fechadas, com 11 defeitos plantados, todos reprovados (no macOS, só nos testes da área). Corrigido um defeito pequeno do produto: a conferência de escrita na abertura apagava um arquivo alheio com o nome do seu. Cuidado para quem planta defeitos: `go test -overlay` com cobertura compila o arquivo original e guarda o resultado errado no cache; altere o próprio arquivo.
 - 2026-12-13: tarefa 104 entregue (555a5be): a imagem leva o mesmo binário da release, com a mesma soma nas duas arquiteturas (D-0027). Os padrões da imagem vêm do arquivo `/.udns-server-image`, que só root escreve; com conteúdo errado, todo comando falha. `make containers` e os casos `release-*` do autoteste passaram antes do último rebase, e não em `555a5be`: repetir no fim da fase.
 - 2026-12-13: tarefa 106 entregue (0bc06fa): avisos e barra de pendências só ficam fixos se deixam à página 40% da altura; nos seis tamanhos testados, o foco nunca fica encoberto (antes, até 124 falhas de Tab em 320x400). Gravação com resposta ilegível diz que pode ter sido feita. Só instante RFC 3339 válido é aceito da API. Firefox, Safari, celular e leitor de tela reais não testados. Gravação sem resposta nenhuma: tarefa 108.
 - 2026-12-13: tarefa 103 entregue (7539547): o limite de tempo dos testes passa de 10 para 30 minutos por pacote. O trabalho de `internal/store` é de cerca de 85 s de CPU; o resto é a carga da máquina. Um teste travado continua reprovando, com nome e pilha. Etapa nova no `make check-full`: `store-norace`. Nada foi medido com a máquina livre. Uma correção do autoteste ficou para a 107.
@@ -120,20 +121,24 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 107 | revisor | em andamento (proteção da versão publicada) |
-| 109 | dados | em andamento (lacunas dos testes do banco) |
+| 108 | web | em andamento (gravação sem resposta e estado do servidor na revisão) |
 | 105 | revisor | em andamento (vigilância da comparação, do fuzzing e da interrupção) |
 
 ## Revisões pendentes
 
 - **Para a primeira tarefa de DNS da F2:** `TestUDPBackoff` (`listen_test.go:1021-1026` em `10e66c2`) não nota uma pausa que volta pela metade em vez de zerar, e, com a pausa presa, reprova com a mensagem errada (revisão da 099).
-- 104 (commit 555a5be): revisão em andamento desde 2026-12-13.
-- 106 (commit 0bc06fa): revisão em andamento desde 2026-12-13.
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
 - **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 106: aprovada com 1 médio e 6 baixos (juntados à tarefa 108). Nenhum foco encoberto em 20 tamanhos de tela, nem com texto a 200%; a regra das barras não oscila. O médio: em celular comum, a revisão antes de gravar cobre o aviso de servidor isolado. De 55 defeitos plantados com resultado, 46 acusados.
+
+Revisão da 104: aprovada com 2 baixos (um na tarefa 110, outro na lista da F2). Binário da imagem igual ao de `make dist` nas duas arquiteturas, conferido pelo revisor; o marcador só muda com root, e todo conteúdo errado é recusado sem travar; a imagem amd64 roda por emulação. `make containers` e 45 casos do autoteste dos contêineres passaram em `555a5be`. Faltaram, por disco, `release-image` e `release-defaults`: rodar ao fechar a F1.
+
+Revisão da 109: aprovada, sem achado que peça tarefa. O arquivo da tarefa foi removido pela sessão principal; sem linha no `CHANGELOG.md`, porque o defeito corrigido nunca foi publicado. Pela leitura do código, a mudança em `create` não põe a chave mestra em risco: só apaga o que a própria chamada criou, e a chave só recebe o nome final depois de gravada; não há teste próprio de falha nesse caminho. Dez defeitos plantados, todos reprovados; tempo de CPU do pacote igual (94 e 95 s).
 
 Revisão da 102: aprovada com 1 médio e 5 baixos (tarefa 109). Nenhum defeito do produto, e nada em `internal/store` impede fechar a F1. Modelo próprio do revisor, conferido depois de cada lote: mais de 2.000 grupos, sem divergência. Disco cheio de verdade e sistema só de leitura são recusados sem alterar os arquivos. De 32 defeitos plantados, 26 reprovam com `-race`.
 
@@ -370,7 +375,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em paralelo: 105 e 107 (revisor) e 109 (dados). Depois da revisão da 106, a 108 (web). Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em paralelo: 105 e 107 (revisor) e 108 (web). Depois da 105 e da 107, a 110 (revisor). Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -400,6 +405,9 @@ Levantado pela 078. A tarefa do `openapi.yaml` decide cada ponto, como decisão 
 11. Um tipo de registro sem formulário (DNSKEY, tipo desconhecido) ainda falha ao abrir "Edit": mostrar só leitura. As
     exclusões respondem 204 sem corpo, e o 429 leva `Retry-After` (tarefa 100).
 12. Números das respostas: inteiros, com faixa, e listas de até 1.000 itens, conferidos pela interface (revisão da 100).
+
+Para a primeira tarefa de `api` da F2: `config check` (texto e `--json`) e a linha `started` dizem qual conjunto de padrões vale, o do host ou o da
+imagem (revisão da 104).
 
 ## Para a F3: sincronização (da 076 e da 077)
 

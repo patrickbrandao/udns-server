@@ -36,7 +36,7 @@ Regras:
 - Registros inativos por incompatibilidade aparecem marcados, com o motivo.
 - Um aviso fixo indica quando o servidor está isolado ou atrasado. Em telas em que os avisos e a barra de pendências
   deixariam pouco espaço útil, eles rolam com a página; nesse caso, a barra de pendências e a revisão antes de gravar
-  repetem o estado do servidor.
+  repetem o estado do servidor. A revisão também o repete quando ocupa a tela inteira e cobre os avisos.
 - Textos em inglês; horas no fuso do navegador, com UTC ao lado.
 - Tema claro e escuro, conforme o sistema.
 
