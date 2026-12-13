@@ -95,6 +95,7 @@ export function DnssecPage() {
             <ConfirmDialog
               title={question.title}
               action={question.button}
+              failure="Could not change DNSSEC"
               look={question.look}
               onClose={() => {
                 setQuestion(undefined);

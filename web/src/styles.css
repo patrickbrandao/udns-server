@@ -51,7 +51,8 @@
   font-family: var(--font-sans);
   font-size: 100%;
   line-height: 1.45;
-  /* What has focus is never behind the bars fixed at the top and at the bottom. */
+  /* What has focus is never behind the bars fixed at the top and at the bottom. Root.tsx
+     measures the one at the top. */
   scroll-padding-block: 5rem 6rem;
 }
 
@@ -185,10 +186,13 @@ a {
 
 .prototype-line {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-1) var(--space-3);
+  gap: var(--space-3);
+}
+
+.prototype-line > .button {
+  flex: none;
 }
 
 .prototype-controls {
@@ -281,10 +285,13 @@ a {
   outline: none;
 }
 
-.status-area {
+/* They take their own room at the top of the page, and stay on the screen when it scrolls. */
+.notices {
   position: sticky;
   top: 0;
   z-index: 10;
+  max-height: 60dvh;
+  overflow-y: auto;
 }
 
 .status {
@@ -302,6 +309,31 @@ a {
 
 .status a {
   color: inherit;
+}
+
+summary.status {
+  cursor: pointer;
+}
+
+.status-more {
+  text-decoration: underline;
+  white-space: nowrap;
+}
+
+.status-detail {
+  padding: var(--space-2) var(--edge);
+  font-size: 0.875rem;
+  border-bottom: 1px solid currentColor;
+}
+
+.status-detail a {
+  color: inherit;
+}
+
+/* The outline stays inside: the edges of the bar would hide it. */
+.notices :focus-visible,
+.notices [data-focus-visible] {
+  outline-offset: -3px;
 }
 
 .status-warning {
@@ -355,6 +387,11 @@ section > .field + p {
   display: grid;
   gap: var(--space-3);
   justify-items: stretch;
+}
+
+.stack-tight {
+  display: grid;
+  gap: var(--space-1);
 }
 
 .stack + p {
@@ -612,10 +649,11 @@ textarea.input {
   min-height: 1.75rem;
 }
 
+/* At least 24 pixels, the smallest target of WCAG 2.2. */
 .check input,
 .cell-check input {
-  width: 1.125rem;
-  height: 1.125rem;
+  width: 1.5rem;
+  height: 1.5rem;
   margin: 0;
   accent-color: var(--color-accent);
 }
@@ -735,7 +773,6 @@ textarea.input {
 
 .cell-check input {
   display: block;
-  margin-top: 0.0625rem;
 }
 
 /* A mark on the edge, besides the words of the row. */
@@ -1178,6 +1215,12 @@ textarea.input {
   font-size: 0.8125rem;
 }
 
+.lost {
+  padding-left: 1.25rem;
+  margin-top: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
 .records-head {
   display: flex;
   flex-wrap: wrap;
@@ -1231,10 +1274,6 @@ textarea.input {
   .button-small {
     min-height: 2rem;
     padding-inline: 0.625rem;
-  }
-
-  .status-area {
-    position: static;
   }
 
   .pairs > div {

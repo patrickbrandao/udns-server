@@ -10,6 +10,7 @@ import { Button } from "../../ui/Button";
 import { Diff } from "../../ui/Diff";
 import { TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
+import { fullTime } from "../../ui/time";
 import { Time } from "../../ui/Timestamp";
 import { useZone } from "./context";
 import { RestoreDialog } from "./RestoreDialog";
@@ -103,7 +104,7 @@ function BatchItem({ batch, newest, onRestore }: BatchItemProps) {
   const [open, setOpen] = useState(false);
   const count = batch.changes.length;
   const names = batch.changes.slice(0, 3).map((c) => `${c.name} ${c.type}`);
-  const when = new Date(batch.time).toLocaleString("en");
+  const when = fullTime(new Date(batch.time));
   const lost = batch.changes.filter((c) => !c.applied).length;
   const label = `${open ? "Hide" : "Show"} ${count === 1 ? "1 change" : `${String(count)} changes`}`;
   const listId = `changes-${batch.id}`;

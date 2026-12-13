@@ -9,6 +9,7 @@ import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
 import { TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
+import { useUnsaved } from "../ui/unsaved";
 import { checkAuthority, fullName, splitNames } from "./authority";
 import { AuthorityFields } from "./AuthorityFields";
 import { zonePath } from "./zone/path";
@@ -21,6 +22,8 @@ export function NewReverseZonePage() {
   const [nameservers, setNameservers] = useState("");
   const [contact, setContact] = useState("");
   const [problems, setProblems] = useState<Record<string, string>>({});
+  const typed = text !== "" || nameservers !== "" || contact !== "";
+  const { forget } = useUnsaved(typed ? "The new reverse zone" : undefined);
   const [created, setCreated] = useState<string[]>([]);
 
   const block = text.trim() === "" ? undefined : parseBlock(text);
@@ -38,6 +41,7 @@ export function NewReverseZonePage() {
     }
     const [only] = zones;
     notify(zones.length === 1 ? "Reverse zone created." : `${String(zones.length)} zones created.`);
+    forget();
     await navigate(
       zones.length === 1 && only !== undefined ? zonePath(only) : "/zones?search=.arpa",
     );

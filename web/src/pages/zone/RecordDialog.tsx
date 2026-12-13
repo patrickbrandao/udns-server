@@ -18,6 +18,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Value } from "../../ui/Diff";
 import { Notice } from "../../ui/Notice";
 import { Checkbox, SelectField, TextAreaField, TextField } from "../../ui/fields";
+import { useUnsaved, useUnsavedRegistry } from "../../ui/unsaved";
 import { draftKey, type Draft } from "./drafts";
 
 interface RecordDialogProps {
@@ -54,6 +55,14 @@ function entryText(type: string, { values, source }: Entry, zone: string): strin
   return same && source !== undefined ? source : formatRecord(type, values, zone);
 }
 
+/** Text of every entry that has something in it, one per line. */
+function entriesText(type: string, entries: Entry[], zone: string): string {
+  return entries
+    .filter((e) => Object.values(e.values).some((v) => v !== ""))
+    .map((e) => entryText(type, e, zone))
+    .join("\n");
+}
+
 /** Form to create or change a record set, by fields or as text. */
 export function RecordDialog({
   zone,
@@ -77,18 +86,36 @@ export function RecordDialog({
   const finalName = draft?.name ?? relative(name, zone);
   const title = draft ? `Edit ${draft.name} ${draft.type}` : "New record set";
 
-  const changeType = (next: string) => {
-    setType(next);
-    setEntries([entry(next)]);
-    setText(undefined);
-    setProblems({});
+  const toText = (): string => entriesText(type, entries, zone);
+
+  // What the form had when it opened. A new set starts with the usual values of its type.
+  const untouched =
+    start === null ? entriesText(type, [entry(type)], zone) : start.records.join("\n");
+  const recordsTyped = (text ?? toText()).trim() !== untouched.trim();
+  const otherTyped = name !== "" || ttl !== String(start?.ttl ?? 3600);
+  const { guard } = useUnsaved(
+    !recordsTyped && !otherTyped
+      ? undefined
+      : draft
+        ? `What you typed for ${draft.name} ${draft.type}`
+        : "The new record set",
+  );
+  const { ask } = useUnsavedRegistry();
+  const close = () => {
+    guard(onClose);
   };
 
-  const toText = (): string =>
-    entries
-      .filter((e) => Object.values(e.values).some((v) => v !== ""))
-      .map((e) => entryText(type, e, zone))
-      .join("\n");
+  const changeType = (next: string) => {
+    const change = () => {
+      setType(next);
+      setEntries([entry(next)]);
+      setText(undefined);
+      setProblems({});
+    };
+    // The fields of a type do not fit another one.
+    if (recordsTyped) ask([`The ${type} records you typed`], change);
+    else change();
+  };
 
   /** Reads the text form. Reports the first line that does not fit the type. */
   const readText = (source: string): Entry[] | string => {
@@ -168,7 +195,7 @@ export function RecordDialog({
 
   const problemCount = Object.keys(problems).length;
   return (
-    <Dialog title={title} onClose={onClose} wide>
+    <Dialog title={title} onClose={close} wide>
       <form
         noValidate
         onSubmit={(e) => {
@@ -298,7 +325,7 @@ export function RecordDialog({
         {problems.records !== undefined && <p className="field-error">{problems.records}</p>}
         <div className="dialog-actions">
           <p className="muted">Nothing is published until you save the pending changes.</p>
-          <Button onPress={onClose}>Cancel</Button>
+          <Button onPress={close}>Cancel</Button>
           <Button type="submit" look="primary">
             Add to pending changes
           </Button>
@@ -357,6 +384,6 @@ function nameHint(value: string, zone: string): string | undefined {
   if (name === "" || name.endsWith(".")) return undefined;
   const full = absolute(name, zone);
   return name.includes(".")
-    ? `Without a final dot it means ${full} Add a dot if it is already the full name.`
+    ? `Without a final dot it means "${full}". Add the dot if it is already the full name.`
     : `Means ${full}`;
 }

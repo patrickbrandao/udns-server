@@ -1,5 +1,6 @@
+import type { ReactElement } from "react";
 import { Navigate, type RouteObject } from "react-router";
-import { AdministratorOnly } from "./layout/AdministratorOnly";
+import type { Access } from "./layout/access";
 import { Layout } from "./layout/Layout";
 import { Root } from "./layout/Root";
 import { AccountPage } from "./pages/AccountPage";
@@ -24,53 +25,56 @@ import { TsigKeysPage } from "./pages/zone/TsigKeysPage";
 import { ZoneLayout } from "./pages/zone/ZoneLayout";
 import { ZonesPage } from "./pages/ZonesPage";
 
-/** Routes of the interface: every screen of specs/011. */
+/** A page and who it is for. An empty path is the address of the parent route. */
+function page(path: string, access: Access, element: ReactElement): RouteObject {
+  return { ...(path === "" ? { index: true } : { path }), element, handle: { access } };
+}
+
+/**
+ * Routes of the interface: every screen of specs/011. A new page also needs its rule in
+ * `scripts/browser/screens.mjs`: the browser test fails without it.
+ */
 export const routes: RouteObject[] = [
   {
     element: <Root />,
     errorElement: <ErrorPage />,
     children: [
-      { path: "/login", element: <LoginPage /> },
-      { path: "/password", element: <PasswordPage /> },
-      { path: "/sign-out", element: <SignOutPage /> },
+      page("/login", "anyone", <LoginPage />),
+      page("/password", "account", <PasswordPage />),
+      page("/sign-out", "account", <SignOutPage />),
       {
         path: "/",
         element: <Layout />,
         children: [
-          { index: true, element: <Navigate to="/zones" replace /> },
-          { path: "zones", element: <ZonesPage /> },
+          page("", "account", <Navigate to="/zones" replace />),
+          page("zones", "account", <ZonesPage />),
+          page("zones/new", "administrator", <NewZonePage />),
+          page("zones/new-reverse", "administrator", <NewReverseZonePage />),
           {
             path: "zones/:zone",
             element: <ZoneLayout />,
             children: [
-              { index: true, element: <RecordsPage /> },
-              { path: "dnssec", element: <DnssecPage /> },
-              { path: "history", element: <HistoryPage /> },
-              { path: "tsig-keys", element: <TsigKeysPage /> },
-              { path: "settings", element: <SettingsPage /> },
+              page("", "zone-viewer", <RecordsPage />),
+              page("dnssec", "zone-viewer", <DnssecPage />),
+              page("history", "zone-viewer", <HistoryPage />),
+              page("tsig-keys", "zone-editor", <TsigKeysPage />),
+              page("settings", "zone-administrator", <SettingsPage />),
             ],
           },
-          { path: "account", element: <AccountPage /> },
+          page("account", "account", <AccountPage />),
+          page("users", "administrator", <UsersPage />),
+          page("users/:user", "administrator", <UserPage />),
+          page("servers", "administrator", <ServersPage />),
           {
-            element: <AdministratorOnly />,
+            path: "logs",
+            element: <LogsLayout />,
             children: [
-              { path: "zones/new", element: <NewZonePage /> },
-              { path: "zones/new-reverse", element: <NewReverseZonePage /> },
-              { path: "users", element: <UsersPage /> },
-              { path: "users/:user", element: <UserPage /> },
-              { path: "servers", element: <ServersPage /> },
-              {
-                path: "logs",
-                element: <LogsLayout />,
-                children: [
-                  { index: true, element: <LoggingPage /> },
-                  { path: "audit", element: <AuditPage /> },
-                  { path: "access", element: <AccessPage /> },
-                ],
-              },
+              page("", "administrator", <LoggingPage />),
+              page("audit", "administrator", <AuditPage />),
+              page("access", "administrator", <AccessPage />),
             ],
           },
-          { path: "*", element: <NotFoundPage /> },
+          page("*", "account", <NotFoundPage />),
         ],
       },
     ],

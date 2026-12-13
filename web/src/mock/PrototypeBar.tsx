@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore, type ReactNode } from "react";
 import type { SyncState } from "../api/types";
 import { useSession } from "../session/context";
 import { Button } from "../ui/Button";
@@ -7,21 +7,39 @@ import { useNotify } from "../ui/notifications";
 import { scenario, type Scenario } from "./scenario";
 import { simulation } from "./server";
 
-/**
- * Permanent notice that the data is simulated, with controls that bring up the states a
- * real server would only show now and then. It goes away with the simulated data.
- */
+/** Permanent notice that the data is simulated. Short, because it is always on the screen. */
+export function PrototypeNotice({ children }: { children?: ReactNode }) {
+  return (
+    <aside className="prototype" aria-label="Prototype">
+      {children ?? (
+        <p>
+          <NoticeText />
+        </p>
+      )}
+    </aside>
+  );
+}
+
+function NoticeText() {
+  return (
+    <>
+      <strong>Prototype with simulated data.</strong> Nothing here is real, and reloading the page
+      starts again.
+    </>
+  );
+}
+
+/** The notice with controls that bring up the states a real server shows only now and then. */
 export function PrototypeBar() {
   const [open, setOpen] = useState(false);
   const current = useSyncExternalStore((listener) => scenario.subscribe(listener), scenario.get);
   const { refresh } = useSession();
   const notify = useNotify();
   return (
-    <aside className="prototype" aria-label="Prototype">
+    <PrototypeNotice>
       <div className="prototype-line">
         <p>
-          <strong>Prototype with simulated data.</strong> Nothing here is real, reaches a DNS server
-          or is kept: reloading the page starts again.
+          <NoticeText />
         </p>
         <Button
           small
@@ -93,6 +111,6 @@ export function PrototypeBar() {
           </Button>
         </div>
       </div>
-    </aside>
+    </PrototypeNotice>
   );
 }

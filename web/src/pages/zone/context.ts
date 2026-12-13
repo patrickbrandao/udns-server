@@ -8,6 +8,8 @@ export interface ZoneOutlet {
   reload: () => void;
   replace: (zone: Zone) => void;
   drafts: Drafts;
+  /** Drops every pending change, after asking. */
+  discardDrafts: () => void;
   canEdit: boolean;
   canAdminister: boolean;
 }

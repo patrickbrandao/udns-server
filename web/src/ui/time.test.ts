@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { endOfDay } from "./expiry";
-import { localTime, utcTime } from "./time";
+import { fullTime, localTime, utcTime } from "./time";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -13,6 +13,7 @@ describe("times", () => {
     vi.stubEnv("TZ", "America/Sao_Paulo");
     expect(localTime(date)).toBe("2026-03-04 22:02:03");
     expect(utcTime(date)).toBe("2026-03-05 01:02:03 UTC");
+    expect(fullTime(date)).toBe("2026-03-04 22:02:03 (2026-03-05 01:02:03 UTC)");
     vi.stubEnv("TZ", "Europe/Berlin");
     expect(localTime(date)).toBe("2026-03-05 02:02:03");
     expect(utcTime(date)).toBe("01:02:03 UTC");

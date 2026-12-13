@@ -90,7 +90,7 @@ describe("records", () => {
     await user.click(dialog.getByRole("button", { name: "Keep the current value of docs CNAME" }));
     await user.click(mine.getByRole("button", { name: "Edit your value of www A" }));
     dialog = await inDialog("Edit www A");
-    expect(dialog.getByText(/saved by maria/)).toBeDefined();
+    expect(dialog.getByText(/saved by admin/)).toBeDefined();
     expect(dialog.getByLabelText("TTL").getAttribute("value")).toBe("120");
     await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
     dialog = await inDialog("Review pending changes");
@@ -170,7 +170,14 @@ describe("records", () => {
     await user.click(await button("Delete"));
     await screen.findByText("2 pending changes");
     await user.click(await button("Discard all"));
-    expect(screen.queryByRole("region", { name: "Pending changes" })).toBeNull();
+    let question = await inDialog("Discard what was not saved?");
+    expect(question.getByText("2 changes to example.net")).toBeDefined();
+    await user.click(question.getByRole("button", { name: "Keep editing" }));
+    expect(screen.getByText("2 pending changes")).toBeDefined();
+    await user.click(await button("Discard all"));
+    question = await inDialog("Discard what was not saved?");
+    await user.click(question.getByRole("button", { name: "Discard" }));
+    expect(screen.queryByText("2 pending changes")).toBeNull();
   });
 
   it("warns that deleting a set makes another active again", async () => {
@@ -187,13 +194,39 @@ describe("records", () => {
     await user.click(screen.getByRole("link", { name: "History" }));
     await screen.findByRole("link", { name: "Records (1 pending)" });
     await user.click(screen.getByRole("link", { name: "Sign out" }));
-    let dialog = await inDialog("Leave without saving?");
-    await user.click(dialog.getByRole("button", { name: "Stay here" }));
+    let dialog = await inDialog("Discard what was not saved?");
+    expect(dialog.getByText("1 change to example.net")).toBeDefined();
+    await user.click(dialog.getByRole("button", { name: "Keep editing" }));
     expect(router.state.location.pathname).toBe("/zones/example.net/history");
     await user.click(screen.getByRole("link", { name: "Zones" }));
-    dialog = await inDialog("Leave without saving?");
-    await user.click(dialog.getByRole("button", { name: "Discard and leave" }));
+    dialog = await inDialog("Discard what was not saved?");
+    await user.click(dialog.getByRole("button", { name: "Discard" }));
     await screen.findByRole("heading", { level: 1, name: "Zones" });
+  });
+
+  it("gives focus to the heading when the bar of the pending changes leaves", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net");
+    await user.click(await button("Delete www AAAA"));
+    await user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1 }));
+    // The row is there until the list is read again, and its button does not lose the focus.
+    await waitFor(() => {
+      expect(screen.queryByRole("checkbox", { name: "Select www AAAA" })).toBeNull();
+    });
+    expect(document.activeElement).toBe(screen.getByRole("heading", { level: 1 }));
+  });
+
+  it("gives focus to the list when the row that had it is deleted", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net/tsig-keys");
+    await user.click(await button("Delete dhcp-updates"));
+    await user.click((await inDialog()).getByRole("button", { name: "Delete key" }));
+    await waitFor(() => {
+      expect(screen.queryByText("dhcp-updates")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+    });
   });
 
   it("says when the zone does not exist or cannot be seen", async () => {

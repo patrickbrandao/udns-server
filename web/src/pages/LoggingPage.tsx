@@ -15,12 +15,12 @@ import { zonePath } from "./zone/path";
 
 /** Query logging of this server and by zone, and the debug mode (specs/014). */
 export function LoggingPage() {
-  const { status, unreachable, refresh } = useStatus();
+  const { status, failure, refresh } = useStatus();
   const zones = usePages("zones-logging", (cursor, signal) => api.zonesLogging(cursor, signal));
   return (
     <div className="stack-wide">
       {status === undefined &&
-        (unreachable ? (
+        (failure !== undefined ? (
           <Notice tone="danger" alert title="Could not load the state of the logs">
             <Button small onPress={refresh}>
               Try again

@@ -14,6 +14,7 @@ import { Dialog } from "../ui/Dialog";
 import { endOfDay, expiryHint } from "../ui/expiry";
 import { Radios, SelectField, TextAreaField, TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
+import { useUnsaved } from "../ui/unsaved";
 import { SecretDialog } from "../ui/SecretDialog";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
@@ -139,6 +140,7 @@ export function AccountPage() {
         <ConfirmDialog
           title="Revoke token"
           action="Revoke token"
+          failure="Could not revoke the token"
           onClose={() => {
             setDeleting(undefined);
           }}
@@ -189,6 +191,12 @@ function NewTokenDialog({ onCreated, onClose }: NewTokenDialogProps) {
   const [expires, setExpires] = useState("");
   const [noZones, setNoZones] = useState(false);
 
+  const typed = [name, zones, acmeName, expires].some((text) => text !== "");
+  const chosen = role !== "viewer" || scope !== "some" || acmeOnly;
+  const { guard } = useUnsaved(typed || chosen ? "The new token" : undefined);
+  const close = () => {
+    guard(onClose);
+  };
   const list = zones.split(/[\s,]+/).filter((z) => z !== "");
   const create = useAction(async () => {
     const acme = role === "editor" && acmeOnly;
@@ -207,7 +215,7 @@ function NewTokenDialog({ onCreated, onClose }: NewTokenDialogProps) {
   const known = ["name", "role", "zones"].some((f) => problem(f) !== undefined);
 
   return (
-    <Dialog title="New API token" onClose={onClose}>
+    <Dialog title="New API token" onClose={close}>
       <form
         noValidate
         className="stack"
@@ -273,7 +281,7 @@ function NewTokenDialog({ onCreated, onClose }: NewTokenDialogProps) {
         />
         {!known && <ActionError title="Could not create the token" error={create.error} />}
         <div className="dialog-actions">
-          <Button onPress={onClose}>Cancel</Button>
+          <Button onPress={close}>Cancel</Button>
           <Button type="submit" look="primary" isPending={create.pending}>
             Create token
           </Button>

@@ -79,6 +79,53 @@ describe("every page", () => {
   });
 });
 
+describe("times", () => {
+  it.each([
+    ["admin", "/zones"],
+    ["admin", "/zones/example.net"],
+    ["admin", "/zones/example.net/history"],
+    ["admin", "/zones/example.com/dnssec"],
+    ["editor", "/zones/example.net/tsig-keys"],
+    ["editor", "/account"],
+    ["admin", "/users"],
+    ["admin", "/servers"],
+    ["admin", "/logs/audit"],
+    ["admin", "/logs/access"],
+  ] as const)(
+    "are in the zone of the browser with UTC beside: %s in %s",
+    async (username, path) => {
+      vi.stubEnv("TZ", "Asia/Tokyo");
+      const { container } = await renderAs(username, path);
+      await waitFor(() => {
+        expect(container.querySelector(".loading")).toBeNull();
+      });
+      const times = [...container.querySelectorAll("main time")];
+      expect(times.length).toBeGreaterThan(0);
+      for (const time of times) {
+        const utc = new Date(time.getAttribute("datetime") ?? "");
+        const local = new Date(utc.getTime() + 9 * 3_600_000).toISOString().slice(0, 19);
+        const [day = "", hour = ""] = utc.toISOString().slice(0, 19).split("T");
+        const beside = local.startsWith(day) ? hour : `${day} ${hour}`;
+        expect(time.textContent).toBe(`${local.replace("T", " ")} (${beside} UTC)`);
+      }
+    },
+  );
+
+  it("have UTC also in the names of the buttons of the history", async () => {
+    vi.stubEnv("TZ", "Asia/Tokyo");
+    const { container } = await renderAs("editor", "/zones/example.net/history");
+    const shown = (await screen.findAllByRole("heading", { level: 2 })).map((h) => h.textContent);
+    expect(shown.length).toBeGreaterThan(5);
+    const names = [...container.querySelectorAll("main [aria-label]")].map((element) =>
+      element.getAttribute("aria-label"),
+    );
+    for (const time of shown) {
+      expect(time).toContain("UTC");
+      expect(names.filter((name) => name?.includes(time)).length).toBeGreaterThanOrEqual(2);
+    }
+  });
+});
+
 describe("zones", () => {
   it("searches and loads more", async () => {
     const { user, router } = await renderAs("admin", "/zones");
@@ -123,8 +170,8 @@ describe("zones", () => {
     await user.click(await button("Create zone"));
     expect(screen.getByText(/is not the first address/)).toBeDefined();
     await user.clear(await field("Block of addresses"));
-    await user.type(await field("Block of addresses"), "198.51.100.0/23");
-    expect(screen.getByText("101.51.198.in-addr.arpa")).toBeDefined();
+    await user.type(await field("Block of addresses"), "198.18.0.0/23");
+    expect(screen.getByText("1.18.198.in-addr.arpa")).toBeDefined();
     await user.type(await field("Name servers"), "ns1.example.net");
     await user.type(await field("Contact"), "hostmaster@example.net");
     await user.click(await button("Create 2 zones"));
@@ -147,7 +194,9 @@ describe("zones", () => {
 
   it("stops at the first reverse zone that fails and says how many were created", async () => {
     const { user } = await renderAs("admin", "/zones/new-reverse");
-    await user.type(await field("Block of addresses"), "192.0.0.0/22");
+    const taken = { nameservers: ["ns1.example.net."], contact: "hostmaster.example.net." };
+    await api.createZone({ name: "2.18.198.in-addr.arpa", ...taken });
+    await user.type(await field("Block of addresses"), "198.18.0.0/22");
     await user.type(await field("Name servers"), "ns1.example.net");
     await user.type(await field("Contact"), "hostmaster@example.net");
     await user.click(await button("Create 4 zones"));
@@ -201,7 +250,12 @@ describe("accounts", () => {
     await user.click(await button("New account"));
     const dialog = await inDialog();
     await user.type(dialog.getByLabelText("User name"), "Grace");
-    await user.type(dialog.getByLabelText("Temporary password"), "short");
+    const password = dialog.getByLabelText<HTMLInputElement>("Temporary password");
+    expect(password.type).toBe("password");
+    await user.type(password, "short");
+    await user.click(dialog.getByLabelText("Show the password"));
+    expect(password.type).toBe("text");
+    expect(password.value).toBe("short");
     await user.click(dialog.getByRole("button", { name: "Create account" }));
     await dialog.findByText("A password has from 12 to 128 characters.");
     await user.type(dialog.getByLabelText("Temporary password"), " but now longer");
@@ -270,6 +324,22 @@ describe("accounts", () => {
   it("says when the account does not exist", async () => {
     await renderAs("admin", "/users/nobody");
     await screen.findByRole("heading", { level: 1, name: "Account not found" });
+  });
+});
+
+describe("an action that does not work", () => {
+  it.each([
+    ["/zones/example.org/settings", "Delete zone…", "example.org", "Could not delete the zone"],
+    ["/users/viewer", "Delete account…", "viewer", "Could not delete the account"],
+    ["/servers", "Retire ns4-old", "ns4-old", "Could not retire the server"],
+  ])("says which one in plain words: %s", async (path, opener, name, title) => {
+    const { user } = await renderAs("admin", path);
+    await user.click(await button(opener));
+    const dialog = await inDialog();
+    await user.type(dialog.getByRole("textbox"), name);
+    scenario.set({ responses: "failing" });
+    await user.keyboard("{Enter}");
+    expect(await dialog.findByText(title)).toBeDefined();
   });
 });
 

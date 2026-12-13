@@ -123,6 +123,7 @@ export function ServersPage() {
         <ConfirmDialog
           title="Retire server"
           action="Retire server"
+          failure="Could not retire the server"
           typed={{ label: `Type ${retiring.name} to confirm`, value: retiring.name }}
           onClose={() => {
             setRetiring(undefined);

@@ -2,6 +2,8 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { createBrowserRouter } from "react-router";
 import { RouterProvider } from "react-router/dom";
+import { ExtrasContext } from "./layout/extras";
+import { simulatedExtras } from "./mock/extras";
 import { routes } from "./routes";
 import "./styles.css";
 
@@ -12,6 +14,8 @@ if (container === null) {
 
 createRoot(container).render(
   <StrictMode>
-    <RouterProvider router={createBrowserRouter(routes)} />
+    <ExtrasContext value={simulatedExtras}>
+      <RouterProvider router={createBrowserRouter(routes)} />
+    </ExtrasContext>
   </StrictMode>,
 );

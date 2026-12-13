@@ -11,9 +11,10 @@ import { ActionError, PagesView, ResourceView } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { Dialog } from "../ui/Dialog";
-import { Checkbox, SelectField, TextField } from "../ui/fields";
+import { Checkbox, SelectField, TemporaryPasswordField, TextField } from "../ui/fields";
 import { Notice } from "../ui/Notice";
 import { useNotify } from "../ui/notifications";
+import { useUnsaved, useUnsavedRegistry } from "../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { zonePath } from "./zone/path";
 
@@ -59,6 +60,8 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
   const notify = useNotify();
   const [email, setEmail] = useState(user.email ?? "");
   const [administrator, setAdministrator] = useState(user.administrator);
+  const changed = email.trim() !== (user.email ?? "") || administrator !== user.administrator;
+  useUnsaved(changed ? `The details of ${user.username}` : undefined);
   const save = useAction(async () => {
     const typed = email.trim();
     const next = await api.updateUser(user, {
@@ -132,6 +135,7 @@ function Permissions({ username }: { username: string }) {
   const [zone, setZone] = useState("");
   const [role, setRole] = useState<ZoneRole>("viewer");
   const [empty, setEmpty] = useState(false);
+  useUnsaved(zone.trim() === "" ? undefined : `The access to ${zone.trim()}`);
 
   const set = useAction(async (name: string, next: ZoneRole, current: Permission | null) => {
     await api.setPermission(username, name, next, current);
@@ -233,6 +237,7 @@ function Permissions({ username }: { username: string }) {
 function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
   const navigate = useNavigate();
   const notify = useNotify();
+  const { forget } = useUnsavedRegistry();
   const self = useAccount().username === user.username;
   const [resetting, setResetting] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -286,12 +291,15 @@ function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
         <ConfirmDialog
           title="Delete account"
           action="Delete account"
+          failure="Could not delete the account"
           typed={{ label: `Type ${user.username} to confirm`, value: user.username }}
           onClose={() => {
             setDeleting(false);
           }}
           onConfirm={async () => {
             await api.deleteUser(user);
+            // Leaving must not ask about changes to an account that no longer exists.
+            forget();
             notify(`Account ${user.username} deleted.`);
             await navigate("/users");
           }}
@@ -314,12 +322,16 @@ interface ResetDialogProps {
 
 function ResetDialog({ user, onDone, onClose }: ResetDialogProps) {
   const [password, setPassword] = useState("");
+  const { guard } = useUnsaved(password === "" ? undefined : "The temporary password");
+  const close = () => {
+    guard(onClose);
+  };
   const reset = useAction(async () => {
     onDone(await api.updateUser(user, { password }));
   });
   const problem = fieldError(reset.error, "password");
   return (
-    <Dialog title="Reset password" onClose={onClose}>
+    <Dialog title="Reset password" onClose={close}>
       <form
         noValidate
         className="stack"
@@ -332,11 +344,8 @@ function ResetDialog({ user, onDone, onClose }: ResetDialogProps) {
           The sessions of <strong>{user.username}</strong> end, and the person must choose another
           password on the next sign-in.
         </p>
-        <TextField
+        <TemporaryPasswordField
           autoFocus
-          label="Temporary password"
-          type="password"
-          autoComplete="new-password"
           hint="From 12 to 128 characters."
           value={password}
           onChange={setPassword}
@@ -346,7 +355,7 @@ function ResetDialog({ user, onDone, onClose }: ResetDialogProps) {
           <ActionError title="Could not reset the password" error={reset.error} />
         )}
         <div className="dialog-actions">
-          <Button onPress={onClose}>Cancel</Button>
+          <Button onPress={close}>Cancel</Button>
           <Button type="submit" look="primary" isPending={reset.pending}>
             Reset password
           </Button>

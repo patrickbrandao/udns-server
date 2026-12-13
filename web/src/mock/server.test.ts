@@ -1,12 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { api, ApiError } from "../api/client";
-import { transport } from "../api/transport";
+import * as transportModule from "../api/transport";
 import type { Change, Dnssec, RRset } from "../api/types";
 import { scenario } from "./scenario";
 import { simulation } from "./server";
 import { simulatedPassword } from "./state";
 
+const { transport } = transportModule;
 const { signal } = new AbortController();
+const fromInterface = { "X-UDNS-Request": "web" };
 const signIn = (username: string) => api.login(username, simulatedPassword);
 
 async function failure(promise: Promise<unknown>): Promise<ApiError> {
@@ -57,6 +59,35 @@ describe("session", () => {
     await failure(api.changePassword(simulatedPassword, "password1234"));
     await api.changePassword(simulatedPassword, "a long phrase of mine");
     expect((await api.zones("", null, signal)).items).toEqual([]);
+  });
+});
+
+describe("forged requests", () => {
+  it("sends with every change the header that another site cannot send", async () => {
+    const spy = vi.spyOn(transportModule, "transport");
+    await signIn("admin");
+    const zone = await api.zone("example.net", signal);
+    await api.deleteZone(zone);
+    const sent = spy.mock.calls.map(([, init]) => ({
+      method: init.method,
+      header: new Headers(init.headers).get("X-UDNS-Request"),
+    }));
+    expect(sent).toEqual([
+      { method: "POST", header: "web" },
+      { method: "GET", header: null },
+      { method: "DELETE", header: "web" },
+    ]);
+  });
+
+  it("refuses a change without it, even with a session", async () => {
+    await signIn("admin");
+    const response = await transport("/api/v1/zones/example.net", {
+      method: "DELETE",
+      headers: { "If-Match": "*" },
+    });
+    expect(response.status).toBe(403);
+    expect(((await response.json()) as { code: string }).code).toBe("forged_request");
+    expect((await transport("/api/v1/zones/example.net", {})).status).toBe(200);
   });
 });
 
@@ -122,6 +153,7 @@ describe("batches", () => {
     expect(late.problem.conflicts?.[0]?.current?.records).toEqual(["192.0.2.1"]);
     const zone = await transport("/api/v1/zones/example.net/query-log", {
       method: "PUT",
+      headers: fromInterface,
       body: "{}",
     });
     expect(zone.status).toBe(403);
@@ -129,7 +161,10 @@ describe("batches", () => {
 
   it("answers 428 without If-Match", async () => {
     await signIn("admin");
-    const response = await transport("/api/v1/zones/example.net", { method: "DELETE" });
+    const response = await transport("/api/v1/zones/example.net", {
+      method: "DELETE",
+      headers: fromInterface,
+    });
     expect(response.status).toBe(428);
   });
 
@@ -293,7 +328,9 @@ describe("lists and errors", () => {
     await signIn("admin");
     for (const path of ["/none", "/zones/example.net/none", "/users/none", "/tokens/none"]) {
       const method = path.startsWith("/tokens") ? "DELETE" : "GET";
-      expect((await transport(`/api/v1${path}`, { method })).status).toBe(404);
+      expect((await transport(`/api/v1${path}`, { method, headers: fromInterface })).status).toBe(
+        404,
+      );
     }
   });
 

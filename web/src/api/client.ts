@@ -89,8 +89,16 @@ async function readProblem(response: Response): Promise<Problem> {
   }
 }
 
+/**
+ * Proof that a change comes from this interface (specs/010). A page of another site cannot
+ * add a header of its own without a permission that the server never gives, so the API
+ * refuses a change made with the session cookie and without it. It is not a secret.
+ */
+const forgeryHeader = { "X-UDNS-Request": "web" };
+
 async function call<T>(method: string, path: string, options: Options = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
+  if (method !== "GET") Object.assign(headers, forgeryHeader);
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   if (options.version !== undefined) headers["If-Match"] = `"${options.version}"`;
   let response: Response;

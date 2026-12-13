@@ -8,6 +8,7 @@ import { ActionError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
+import { useUnsaved } from "../ui/unsaved";
 import { checkAuthority, fullName, splitNames } from "./authority";
 import { AuthorityFields } from "./AuthorityFields";
 import { zonePath } from "./zone/path";
@@ -19,6 +20,8 @@ export function NewZonePage() {
   const [nameservers, setNameservers] = useState("");
   const [contact, setContact] = useState("");
   const [problems, setProblems] = useState<Record<string, string>>({});
+  const typed = name !== "" || nameservers !== "" || contact !== "";
+  const { forget } = useUnsaved(typed ? "The new zone" : undefined);
   const create = useAction(async () => {
     const zone = await api.createZone({
       name,
@@ -26,6 +29,7 @@ export function NewZonePage() {
       contact: fullName(contact),
     });
     notify(`Zone ${zone.name} created.`);
+    forget();
     await navigate(zonePath(zone.name));
   });
   const problem = (field: string) => problems[field] ?? fieldError(create.error, field);

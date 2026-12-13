@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { api } from "../api/client";
+import { api, ApiError } from "../api/client";
 import type { Status } from "../api/types";
 import { useSession } from "../session/context";
-import { StatusContext } from "./status";
+import { StatusContext, type StatusFailure } from "./status";
 
 const interval = 15_000;
+
+function failureOf(error: unknown): StatusFailure | undefined {
+  if (!(error instanceof ApiError)) return "error";
+  // The session ended: the server is there, and the dialog of the session says what to do.
+  if (error.status === 401) return undefined;
+  return [0, 502, 504].includes(error.status) ? "no_answer" : "error";
+}
 
 /** Reads the state of the server from time to time while the page is visible. */
 export function StatusProvider({ children }: { children: ReactNode }) {
   const { epoch } = useSession();
   const [status, setStatus] = useState<Status>();
-  const [unreachable, setUnreachable] = useState(false);
+  const [failure, setFailure] = useState<StatusFailure>();
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
@@ -20,10 +27,10 @@ export function StatusProvider({ children }: { children: ReactNode }) {
         (next) => {
           if (controller.signal.aborted) return;
           setStatus(next);
-          setUnreachable(false);
+          setFailure(undefined);
         },
-        () => {
-          if (!controller.signal.aborted) setUnreachable(true);
+        (error: unknown) => {
+          if (!controller.signal.aborted) setFailure(failureOf(error));
         },
       );
     };
@@ -40,6 +47,6 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(() => {
     setAttempt((n) => n + 1);
   }, []);
-  const value = useMemo(() => ({ status, unreachable, refresh }), [status, unreachable, refresh]);
+  const value = useMemo(() => ({ status, failure, refresh }), [status, failure, refresh]);
   return <StatusContext value={value}>{children}</StatusContext>;
 }

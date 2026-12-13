@@ -8,8 +8,9 @@ import { ActionError, PagesView } from "../ui/Async";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Dialog } from "../ui/Dialog";
-import { Checkbox, TextField } from "../ui/fields";
+import { Checkbox, TemporaryPasswordField, TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
+import { useUnsaved } from "../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
 
@@ -80,6 +81,11 @@ function NewUserDialog({ onClose }: { onClose: () => void }) {
   const [email, setEmail] = useState("");
   const [administrator, setAdministrator] = useState(false);
   const [password, setPassword] = useState("");
+  const typed = username !== "" || email !== "" || password !== "" || administrator;
+  const { guard, forget } = useUnsaved(typed ? "The new account" : undefined);
+  const close = () => {
+    guard(onClose);
+  };
   const create = useAction(async () => {
     const user = await api.createUser({
       username,
@@ -87,13 +93,14 @@ function NewUserDialog({ onClose }: { onClose: () => void }) {
       administrator,
       password,
     });
+    forget();
     notify(`Account ${user.username} created.`);
     await navigate(userPath(user.username));
   });
   const problem = (field: string) => fieldError(create.error, field);
   const known = ["username", "password"].some((f) => problem(f) !== undefined);
   return (
-    <Dialog title="New account" onClose={onClose}>
+    <Dialog title="New account" onClose={close}>
       <form
         noValidate
         className="stack"
@@ -121,10 +128,7 @@ function NewUserDialog({ onClose }: { onClose: () => void }) {
           value={email}
           onChange={setEmail}
         />
-        <TextField
-          label="Temporary password"
-          type="password"
-          autoComplete="new-password"
+        <TemporaryPasswordField
           hint="At least 12 characters. The person must change it on the first sign-in."
           value={password}
           onChange={setPassword}
@@ -138,7 +142,7 @@ function NewUserDialog({ onClose }: { onClose: () => void }) {
         />
         {!known && <ActionError title="Could not create the account" error={create.error} />}
         <div className="dialog-actions">
-          <Button onPress={onClose}>Cancel</Button>
+          <Button onPress={close}>Cancel</Button>
           <Button type="submit" look="primary" isPending={create.pending}>
             Create account
           </Button>

@@ -28,6 +28,10 @@ describe("names", () => {
     },
   );
 
+  it("shows the whole name that is not valid, and not only the part between two dots", () => {
+    expect(nameError("www.exa mple.net")).toContain('"www.exa mple.net" is not a valid name.');
+  });
+
   it("limits the whole name and accepts a wildcard only as the first label", () => {
     expect(nameError(Array(64).fill("abc").join("."))).toBe("A name has at most 253 characters.");
     expect(nameError("*.apps", { wildcard: true })).toBeUndefined();
@@ -64,33 +68,36 @@ describe("addresses", () => {
     expect(parseIPv6("2001:db8::1")?.slice(0, 4)).toEqual([0x20, 0x01, 0x0d, 0xb8]);
     expect(parseIPv6("::")).toEqual(Array(16).fill(0));
     expect(parseIPv6("::ffff:192.0.2.1")?.slice(10)).toEqual([255, 255, 192, 0, 2, 1]);
-    expect(parseIPv6("1:2:3:4:5:6:192.0.2.1")).toHaveLength(16);
-    expect(parseIPv6("1:2:3:4:5:6:7:8")).toHaveLength(16);
+    expect(parseIPv6("2001:db8:3:4:5:6:192.0.2.1")).toHaveLength(16);
+    expect(parseIPv6("2001:db8:3:4:5:6:7:8")).toHaveLength(16);
   });
 
-  it.each(["256.0.0.1", "1.2.3", "01.2.3.4", "1.2.3.4.5", "a.b.c.d", ""])("refuses %j", (text) => {
-    expect(parseIPv4(text)).toBeUndefined();
-  });
+  it.each(["192.0.2.256", "192.0.2", "192.0.02.1", "192.0.2.1.5", "a.b.c.d", ""])(
+    "refuses %j",
+    (text) => {
+      expect(parseIPv4(text)).toBeUndefined();
+    },
+  );
 
   it.each([
-    "1::2::3",
-    "1:2:3:4:5:6:7",
-    "1:2:3:4:5:6:7:8:9",
-    "12345::",
-    "g::",
-    "1:2:3:4:5:6:7::8:9",
+    "2001:db8::2::3",
+    "2001:db8:3:4:5:6:7",
+    "2001:db8:3:4:5:6:7:8:9",
+    "2001:db8:12345::",
+    "2001:db8:g::",
+    "2001:db8:3:4:5:6:7::8:9",
   ])("refuses %j", (text) => {
     expect(parseIPv6(text)).toBeUndefined();
   });
 
   it.each([
     ["192.0.2.0/24", ["2.0.192.in-addr.arpa"]],
-    ["198.51.0.0/16", ["51.198.in-addr.arpa"]],
-    ["192.0.2.0/23", ["2.0.192.in-addr.arpa", "3.0.192.in-addr.arpa"]],
+    ["10.1.0.0/16", ["1.10.in-addr.arpa"]],
+    ["198.18.2.0/23", ["2.18.198.in-addr.arpa", "3.18.198.in-addr.arpa"]],
     ["192.0.2.64/26", ["64/26.2.0.192.in-addr.arpa"]],
     ["192.0.2.9/32", ["9.2.0.192.in-addr.arpa"]],
     ["2001:db8::/32", ["8.b.d.0.1.0.0.2.ip6.arpa"]],
-    ["2001:db8::/31", ["8.b.d.0.1.0.0.2.ip6.arpa", "9.b.d.0.1.0.0.2.ip6.arpa"]],
+    ["2001:db8::/35", ["0.8.b.d.0.1.0.0.2.ip6.arpa", "1.8.b.d.0.1.0.0.2.ip6.arpa"]],
   ])("turns %s into its reverse zones", (text, zones) => {
     const block = parseBlock(text);
     if (typeof block === "string") throw new Error(block);
@@ -98,7 +105,7 @@ describe("addresses", () => {
     expect(isClassless(block)).toBe(zones.length === 1 && /^192\.0\.2\.(64|9)\//.test(text));
   });
 
-  it.each(["192.0.2.0", "192.0.2.1/24", "x/24", "192.0.2.0/33", "2001:db8::/0", "1.2.3.4/8/9"])(
+  it.each(["192.0.2.0", "192.0.2.1/24", "x/24", "192.0.2.0/33", "2001:db8::/0", "192.0.2.0/24/9"])(
     "refuses the block %s",
     (text) => {
       expect(typeof parseBlock(text)).toBe("string");

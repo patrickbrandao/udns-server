@@ -7,8 +7,8 @@ The light and dark themes follow the preference of the operating system. Times a
 with UTC beside them.
 
 > **The interface is a prototype.** Every screen works, but with simulated data: nothing you see is real, nothing you
-> change reaches a DNS server, and reloading the page starts again. A yellow notice says so on every page. It goes away
-> when the screens use the API of the server.
+> change reaches a DNS server, and reloading the page starts again. A yellow notice says so at the top of every page, and
+> stays there when the page scrolls. It goes away when the screens use the API of the server.
 
 ## Trying the prototype
 
@@ -24,7 +24,7 @@ end of the DNSSEC waiting periods and the end of your session.
 
 | Screen | Who sees it | What it does |
 |---|---|---|
-| Sign in, change password | everybody | the first access requires a new password; when a session ends, the page asks for the password again without losing what you typed |
+| Sign in, change password | everybody | the first access requires a new password; when a session ends, the page asks for the password again and keeps what you typed, unless you choose another account |
 | Zones | everybody, only their zones | search, DNSSEC state, inactive records; administrators create zones |
 | New reverse zone | administrators | creates the zones that cover a block such as `192.0.2.0/23`; explains the delegation of blocks smaller than /24 (RFC 2317) |
 | Records | everybody; editors change them | filter by name and type, a form for each record type or text, several changes saved together |
@@ -37,11 +37,24 @@ end of the DNSSEC waiting periods and the end of your session.
 | Servers | administrators | state, delay, connection and warnings of each server; retirement |
 | Logs | administrators | query logging of the server and of each zone, debug mode, audit and access logs |
 
+A page that your role does not open, or a zone that you cannot see, shows no data and no action: only that it was not
+found. This keeps the screens clear; what protects the data is the API, which checks each request.
+
+The state of the server appears at the top of every page when there is something to say: it does not answer, it is
+isolated, its data is late or its debug mode is on. It also stays there when the page scrolls.
+
+### Leaving with something not saved
+
+Closing a form, leaving a page, discarding pending changes or choosing another account asks first, and lists what would
+be lost. It asks only when there is something typed or changed. Closing the tab or reloading the page shows the question
+of the browser itself. Searches, filters and the names typed to confirm a deletion are not asked about.
+
 ### Changing records
 
 Changes wait on the screen, marked in the list, until you press **Save changes**. All of them are saved as one batch, or
 none is. If somebody changed the same records after you read them, nothing is saved and each conflict shows your value
-beside the current one: keep the current value, use yours or edit it. Leaving the zone with pending changes asks first.
+beside the current one: keep the current value, use yours or edit it. The pending changes of a zone stay while you move
+between its sections.
 
 A name without a final dot is inside the zone, as in zone files. The form shows the full name that it means.
 
@@ -82,19 +95,36 @@ that explains how to build it.
 `npm run test:browser` needs Go and Google Chrome; set `CHROME_PATH` to use another Chrome or Chromium executable.
 It serves the built interface with the real Go handler, through the small program in `web/scripts/serve`, which is
 checked by `make check` like the rest of the code and is not part of the `udns-server` binary.
-It visits every page with each account that sees it, in the light and dark themes, at 1280 and 360 pixels of width, and
-follows the main flow of each screen and at least one error. It fails on any content security policy violation, console
-error, request to another origin, accessibility violation found by axe-core (including color contrast), horizontal
-scrolling, control that the Tab key does not reach or whose focus cannot be seen, and action that the API would refuse
-to the account. It takes a few minutes and is not part of `npm run test:coverage`. To run only some flows, build the
-interface and pass part of the name: `node scripts/browser-test.mjs dnssec`.
+It opens every address of `web/src/routes.tsx` as an administrator, an editor, a reader and an editor in a zone that
+they only read, in the light and dark themes, at 1280 and 360 pixels of width. It also follows the main flows, with some
+of their errors. It fails on:
+
+- a content security policy violation, a console error or a request to another origin;
+- an accessibility violation found by axe-core, including color contrast, or a control smaller than 24 by 24 pixels;
+- horizontal scrolling, or a notice that leaves the screen when the page scrolls;
+- a control that the Tab key does not reach, or whose focus cannot be seen;
+- a time without UTC beside it;
+- an action that is missing for who has it, or that the API would refuse to who sees it.
+
+It does not replace trying a new screen with a screen reader. It takes a few minutes and is not part of
+`npm run test:coverage`. To run only some flows, build the interface and pass part of the name:
+`node scripts/browser-test.mjs dnssec`.
+
+A new page needs two declarations: who may open it, in `web/src/routes.tsx`, without which nobody sees it; and what it
+offers to each person, in `web/scripts/browser/screens.mjs`, without which the browser test fails.
 
 ### Simulated data
 
 The screens call only the functions of `web/src/api/client.ts`, one for each route of the API, with the types of
 `web/src/api/types.ts`. They all go through `web/src/api/transport.ts`, which has the same form as `fetch` and today
-points to `web/src/mock/`, an API in memory with the permissions, versions and errors of the real one. To use the real
-API, the transport becomes `fetch`, `web/src/mock/` is removed and the types come from `openapi.yaml`.
+points to `web/src/mock/`, an API in memory that follows the permissions, versions and errors of the specifications. Only
+the transport and the entry point, `web/src/main.tsx`, import it, besides the tests, and ESLint refuses it anywhere
+else. The entry point hands its notice and the list of accounts to the pages. To use the real API, the transport becomes
+`fetch`, the entry point stops handing them, `web/src/mock/` is removed and the types come from `openapi.yaml`.
+
+Every request that changes something carries the header `X-UDNS-Request: web`, which a page of another site cannot add,
+as a protection against forged requests. The simulated API refuses a change without it. The name is provisional until
+the contract of the real API defines it.
 
 ## How the server delivers it
 
@@ -118,8 +148,11 @@ API, the transport becomes `fetch`, `web/src/mock/` is removed and the types com
 
 The interface aims at level AA of WCAG 2.2 and works from 360 pixels of width. Every page starts with a "Skip to
 content" link. After moving to another page, the keyboard focus goes to the heading of the new page, so that screen
-readers announce it. Dialogs keep the focus inside them, close with Escape and give the focus back to what opened them;
-the ones that show a secret once close only with their button. States always have words, never only a color. On narrow
-screens each row of a table becomes a card.
+readers announce it. Dialogs keep the focus inside them, close with Escape and give the focus back to what opened them,
+or to the heading when that is gone. The ones that show a secret once close only with their button, and the one of a
+session that ended does not close with Escape. States always have words, never only a color. On narrow screens each row
+of a table becomes a card.
+
+Data, such as the text of a TXT record, is always shown as text and never as HTML.
 
 The interface stores nothing in the browser: no token, no data of a zone.

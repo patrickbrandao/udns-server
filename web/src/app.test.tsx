@@ -1,6 +1,8 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
+import { ExtrasContext } from "./layout/extras";
+import { simulatedExtras } from "./mock/extras";
 import { ErrorPage } from "./pages/ErrorPage";
 import { renderAs, renderAt } from "./test/render";
 
@@ -77,7 +79,11 @@ describe("error page", () => {
     const router = createMemoryRouter([
       { path: "/", loader, element: <p>unreachable</p>, errorElement: <ErrorPage /> },
     ]);
-    return render(<RouterProvider router={router} />);
+    return render(
+      <ExtrasContext value={simulatedExtras}>
+        <RouterProvider router={router} />
+      </ExtrasContext>,
+    );
   }
 
   it("explains an unexpected error", async () => {
@@ -91,6 +97,7 @@ describe("error page", () => {
       await screen.findByRole("heading", { level: 1, name: "Something went wrong" }),
     ).toBeDefined();
     expect(screen.getByText("An unexpected error stopped this page.")).toBeDefined();
+    expect(screen.getByText("Prototype with simulated data.")).toBeDefined();
     expect(screen.getByRole("link", { name: "Reload the interface" }).getAttribute("href")).toBe(
       "/",
     );

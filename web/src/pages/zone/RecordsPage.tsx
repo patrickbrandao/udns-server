@@ -14,6 +14,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Diff } from "../../ui/Diff";
 import { Checkbox, SelectField, TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
+import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { useZone } from "./context";
 import { draftKey, toChange, type Draft } from "./drafts";
@@ -33,7 +34,7 @@ function canDelete(set: { name: string; type: string }): boolean {
 
 /** Records of a zone, with filters. Changes wait on the screen and are saved as one batch. */
 export function RecordsPage() {
-  const { zone, reload, drafts, canEdit } = useZone();
+  const { zone, reload, drafts, discardDrafts, canEdit } = useZone();
   const notify = useNotify();
   const [params, setParams] = useSearchParams();
   const name = params.get("name") ?? "";
@@ -355,7 +356,7 @@ export function RecordsPage() {
             </strong>
           </p>
           <div className="row">
-            <Button look="quiet" onPress={drafts.clear}>
+            <Button look="quiet" onPress={discardDrafts}>
               Discard all
             </Button>
             <Button
@@ -461,8 +462,12 @@ function BulkTtlDialog({
 }) {
   const [ttl, setTtl] = useState("3600");
   const [problem, setProblem] = useState<string>();
+  const { guard } = useUnsaved(ttl === "3600" ? undefined : "The new TTL");
+  const close = () => {
+    guard(onClose);
+  };
   return (
-    <Dialog title="Change TTL" onClose={onClose}>
+    <Dialog title="Change TTL" onClose={close}>
       <form
         noValidate
         onSubmit={(e) => {
@@ -483,7 +488,7 @@ function BulkTtlDialog({
           hint={ttlError(ttl) === undefined ? `Seconds: ${describeTtl(Number(ttl))}` : "Seconds"}
         />
         <div className="dialog-actions">
-          <Button onPress={onClose}>Cancel</Button>
+          <Button onPress={close}>Cancel</Button>
           <Button type="submit" look="primary">
             Add to pending changes
           </Button>

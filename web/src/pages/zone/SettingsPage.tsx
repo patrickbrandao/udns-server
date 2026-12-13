@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { flushSync } from "react-dom";
 import { useNavigate } from "react-router";
 import { api } from "../../api/client";
 import { useAction } from "../../hooks/useAction";
@@ -8,11 +7,13 @@ import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { SelectField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
+import { useUnsavedRegistry } from "../../ui/unsaved";
 import { useZone } from "./context";
 
 /** What only administrators change in a zone: query logging and deletion. */
 export function SettingsPage() {
-  const { zone, replace, drafts } = useZone();
+  const { zone, replace } = useZone();
+  const { forget } = useUnsavedRegistry();
   const navigate = useNavigate();
   const notify = useNotify();
   const [hours, setHours] = useState("24");
@@ -72,6 +73,7 @@ export function SettingsPage() {
         <ConfirmDialog
           title="Delete zone"
           action="Delete zone"
+          failure="Could not delete the zone"
           typed={{ label: `Type ${zone.name} to confirm`, value: zone.name }}
           onClose={() => {
             setDeleting(false);
@@ -79,7 +81,7 @@ export function SettingsPage() {
           onConfirm={async () => {
             await api.deleteZone(zone);
             // Leaving must not ask about changes to a zone that no longer exists.
-            flushSync(drafts.clear);
+            forget();
             notify(`Zone ${zone.name} deleted.`);
             await navigate("/zones");
           }}

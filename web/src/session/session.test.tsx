@@ -84,6 +84,11 @@ describe("end of the session", () => {
     await user.click(screen.getByRole("button", { name: "Create zone" }));
 
     const dialog = await screen.findByRole("dialog", { name: "Your session has ended" });
+    expect(dialog.textContent).toContain("always 24 hours after the sign-in");
+    const username = dialog.querySelector<HTMLInputElement>('input[autocomplete="username"]');
+    expect(username?.value).toBe("admin");
+    // The server did answer: that the session ended is not that it is away.
+    expect(screen.queryByText(/The server is not answering/)).toBeNull();
     await user.type(within(dialog).getByLabelText("Password"), "wrong{Enter}");
     await within(dialog).findByText("The user name or the password is wrong.");
     await user.clear(within(dialog).getByLabelText("Password"));
@@ -92,6 +97,24 @@ describe("end of the session", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
     });
     expect((await field("Zone name")).getAttribute("value")).toBe("kept.example");
+  });
+
+  it("asks before another account takes the place of what was typed", async () => {
+    const { user } = await renderAs("admin", "/zones/new");
+    await user.type(await field("Zone name"), "kept.example");
+    await user.click(screen.getByRole("button", { name: "Prototype controls" }));
+    await user.click(screen.getByRole("button", { name: "End my session" }));
+    const other = await screen.findByRole("button", { name: "Use another account" });
+    await user.click(other);
+    const question = within(
+      await screen.findByRole("dialog", { name: "Discard what was not saved?" }),
+    );
+    expect(question.getByText("The new zone")).toBeDefined();
+    await user.click(question.getByRole("button", { name: "Keep editing" }));
+    expect(screen.getByRole("dialog", { name: "Your session has ended" })).toBeDefined();
+    await user.click(other);
+    await user.click(await screen.findByRole("button", { name: "Discard" }));
+    await screen.findByRole("heading", { level: 1, name: "Sign in" });
   });
 
   it("lets another account in", async () => {

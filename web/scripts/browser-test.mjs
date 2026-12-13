@@ -2,8 +2,9 @@
 //
 // Serves the built interface with the real web.Handler (scripts/serve) and, in Google
 // Chrome, with a disposable profile:
-//   - opens every page with each account that sees it, in the light and dark themes and at
-//     1280 and 360 pixels of width, and goes through it with the Tab key;
+//   - opens every address of src/routes.tsx as an administrator, an editor, a reader and an
+//     editor in a zone that they only read, in the light and dark themes and at 1280 and 360
+//     pixels of width, and goes through the page with the Tab key;
 //   - follows the main flow of each screen and at least one error (browser/flows.mjs);
 //   - edits and saves records using only the keyboard.
 // It fails on:
@@ -11,8 +12,10 @@
 //   - any accessibility violation found by axe-core, including color contrast (WCAG AA);
 //   - horizontal scrolling;
 //   - a control that Tab does not reach, that does not show its focus or that is covered;
-//   - an action on the screen that the API would refuse to the account;
-//   - a page without the notice that the data is simulated.
+//   - an address, a person or a control without a rule in browser/screens.mjs, an action that
+//     is missing or one on the screen that the API would refuse to the account;
+//   - a page without the notice that the data is simulated, also after scrolling;
+//   - a time without UTC beside it, or a control smaller than 24 by 24 pixels.
 //
 // Needs Go, a built interface (npm run build) and Google Chrome. Set CHROME_PATH to use
 // another Chrome or Chromium executable. An argument runs only the flows with that text in
@@ -21,46 +24,63 @@ import { chromium } from "playwright-core";
 import { flows, runFlow } from "./browser/flows.mjs";
 import {
   checkTabOrder,
+  controls,
   fail,
   failureCount,
   goTo,
   inspect,
+  newContext,
   open,
   openAs,
   password,
   startServer,
 } from "./browser/harness.mjs";
-import { screens } from "./browser/screens.mjs";
+import { readRoutes } from "./browser/routes.mjs";
+import { free, people, restricted, visits } from "./browser/screens.mjs";
 
 const themes = ["light", "dark"];
 const widths = [1280, 360];
 
-/** Opens every page of one account, one after the other, in the same session. */
-async function checkScreens(browser, base, account, theme, width) {
-  const context = await browser.newContext({
-    colorScheme: theme,
-    viewport: { width, height: 800 },
-  });
-  const page = await openAs(context, base, account, "/zones", `${account} (${theme}, ${width}px)`);
-  for (const { path, heading, absent = [] } of screens[account]) {
-    const label = `${path} as ${account} (${theme}, ${width}px)`;
-    await goTo(page, path);
-    const h1 = await page.locator("h1").innerText();
-    if (h1.replace(/\s+/g, " ") !== heading)
-      fail(`${label}: heading is "${h1}", want "${heading}"`);
-    const contrast = await inspect(page, label);
-    for (const name of absent) {
-      for (const role of ["button", "link", "checkbox"]) {
-        for (const found of await page.getByRole(role, { name }).all()) {
-          fail(`${label}: shows "${await found.innerText()}", which the API would refuse`);
-        }
-      }
+/** Compares what the page offers with the rule of the person who opened it. */
+async function checkControls(page, can, label) {
+  const found = new Set();
+  for (const name of await controls(page)) {
+    const groups = Object.keys(restricted).filter((group) => restricted[group].test(name));
+    for (const group of groups) {
+      if (!can.includes(group)) fail(`${label}: shows "${name}", which the API would refuse`);
+      found.add(group);
     }
+    if (groups.length === 0 && !free.some((pattern) => pattern.test(name))) {
+      fail(`${label}: "${name}" has no rule in browser/screens.mjs`);
+    }
+  }
+  for (const group of can) {
+    if (!found.has(group)) fail(`${label}: does not offer "${group}"`);
+  }
+}
+
+/** Opens every address as one person, one after the other, in the same session. */
+async function checkScreens(browser, base, routes, name, theme, width) {
+  const context = await newContext(browser, theme, width);
+  const { account } = people[name];
+  const page = await openAs(context, base, account, "/zones", `${name} (${theme}, ${width}px)`);
+  for (const { path, heading, can, refused } of visits(name, routes)) {
+    const label = `${path} as ${name} (${theme}, ${width}px)`;
+    await goTo(page, path, heading).catch(async () => {
+      const h1 = await page.locator("h1").allInnerTexts();
+      fail(`${label}: heading is "${h1.join(", ")}", want "${heading}"`);
+    });
+    await checkControls(page, can, label);
+    if (refused) {
+      console.log(`ok ${label}: page not found`);
+      continue;
+    }
+    const contrast = await inspect(page, label);
     // The order of focus does not depend on the theme.
-    const controls = theme === "light" ? await checkTabOrder(page, label) : null;
+    const reached = theme === "light" ? await checkTabOrder(page, label) : null;
     console.log(
       `ok ${label}: contrast AA on ${contrast} elements` +
-        (controls === null ? "" : `, ${controls} controls reached with Tab`),
+        (reached === null ? "" : `, ${reached} controls reached with Tab`),
     );
   }
   await context.close();
@@ -69,10 +89,7 @@ async function checkScreens(browser, base, account, theme, width) {
 /** The sign-in page, which has no session to keep. */
 async function checkSignIn(browser, base, theme, width) {
   const label = `/login (${theme}, ${width}px)`;
-  const context = await browser.newContext({
-    colorScheme: theme,
-    viewport: { width, height: 800 },
-  });
+  const context = await newContext(browser, theme, width);
   const page = await open(context, `${base}/login`, label);
   await page.getByRole("heading", { level: 1, name: "Sign in" }).waitFor();
   await inspect(page, label);
@@ -84,7 +101,7 @@ async function checkSignIn(browser, base, theme, width) {
 /** Signs in, opens a zone, edits a record, saves it and leaves without touching the mouse. */
 async function checkKeyboard(browser, base, width) {
   const label = `keyboard (${width}px)`;
-  const context = await browser.newContext({ viewport: { width, height: 800 } });
+  const context = await newContext(browser, "light", width);
   const page = await open(context, `${base}/`, label);
   const focused = () =>
     page.evaluate(() => {
@@ -154,7 +171,35 @@ async function checkKeyboard(browser, base, width) {
   await page.keyboard.press("Enter");
   await page.getByText("1 change saved.").waitFor();
   await page.getByRole("region", { name: "Pending changes" }).waitFor({ state: "detached" });
+  await expectFocus("example.net Records", "after saving");
   console.log(`ok ${label}: sign-in, zone, edit, Escape and save`);
+  await context.close();
+}
+
+/**
+ * On a busy machine frames take long to come, and react-aria gives the focus back in one of
+ * them. Here each one takes 300 ms more: nobody else may take the focus meanwhile.
+ */
+async function checkLateFrames(browser, base) {
+  const label = "dialog with late frames";
+  const context = await newContext(browser, "light", 1280);
+  const page = await openAs(context, base, "editor", "/zones/example.net", label);
+  const edit = page.getByRole("button", { name: "Edit www AAAA", exact: true });
+  await edit.click();
+  await page.getByRole("dialog", { name: "Edit www AAAA" }).waitFor();
+  await page.evaluate(() => {
+    const draw = requestAnimationFrame;
+    window.requestAnimationFrame = (callback) => draw(() => setTimeout(() => draw(callback), 300));
+    window.__focused = [];
+    document.addEventListener("focusin", ({ target }) =>
+      window.__focused.push(target.getAttribute("aria-label") ?? target.textContent),
+    );
+  });
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.activeElement !== document.body);
+  const focused = await page.evaluate(() => window.__focused.join(", "));
+  if (focused !== "Edit www AAAA") fail(`${label}: focus went to "${focused}"`);
+  else console.log(`ok ${label}: focus goes straight back to what opened it`);
   await context.close();
 }
 
@@ -202,15 +247,17 @@ try {
   console.log(`Chrome ${browser.version()}, server ${server.url}`);
   const tasks = [];
   if (only === undefined) {
+    const routes = await readRoutes();
     for (const theme of themes) {
       for (const width of widths) {
         tasks.push(() => checkSignIn(browser, server.url, theme, width));
-        for (const account of Object.keys(screens)) {
-          tasks.push(() => checkScreens(browser, server.url, account, theme, width));
+        for (const name of Object.keys(people)) {
+          tasks.push(() => checkScreens(browser, server.url, routes, name, theme, width));
         }
       }
     }
     for (const width of widths) tasks.push(() => checkKeyboard(browser, server.url, width));
+    tasks.push(() => checkLateFrames(browser, server.url));
     tasks.push(() => checkPolicyEnforced(browser, server.url));
   }
   for (const name of Object.keys(flows)) {

@@ -1,10 +1,9 @@
 import { useState } from "react";
 import { Navigate, useLocation } from "react-router";
 import { api, errorMessage } from "../api/client";
-import { simulated } from "../api/transport";
 import { useAction } from "../hooks/useAction";
+import { useExtras } from "../layout/extras";
 import { Page } from "../layout/Page";
-import { AccountHint } from "../mock/AccountHint";
 import { useSession } from "../session/context";
 import { LoadError } from "../ui/Async";
 import { Button } from "../ui/Button";
@@ -19,6 +18,7 @@ function destination(state: unknown): string {
 
 export function LoginPage() {
   const { account, error, retry, setAccount } = useSession();
+  const extras = useExtras();
   const location = useLocation();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -89,7 +89,7 @@ export function LoginPage() {
         <p className="muted">
           Accounts are created by an administrator. If you lost your password, ask one to reset it.
         </p>
-        {simulated && <AccountHint />}
+        {extras.signIn}
       </Page>
     </main>
   );

@@ -9,6 +9,7 @@ import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
 import { TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
+import { useUnsaved } from "../ui/unsaved";
 
 /** Password change: required on the first access, and open to anybody signed in. */
 export function PasswordPage() {
@@ -24,11 +25,14 @@ export function PasswordPage() {
     password?: string;
     repeat?: string;
   }>({});
+  const typed = current !== "" || password !== "" || repeat !== "";
+  const { forget } = useUnsaved(typed ? "The new password" : undefined);
   const change = useAction(async () => {
     const next = await api.changePassword(current, password);
     const from = (location.state as { from?: unknown } | null)?.from;
     setAccount(next);
     notify("Password changed. Your other sessions have ended.");
+    forget();
     await navigate(typeof from === "string" ? from : "/zones", { replace: true });
   });
 

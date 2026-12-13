@@ -86,6 +86,8 @@ interface Context {
   query: URLSearchParams;
   body: unknown;
   ifMatch: string | null;
+  /** It has the header that a page of another site cannot send. */
+  fromInterface: boolean;
 }
 
 function currentUser(): StoredUser {
@@ -273,8 +275,9 @@ function zones(ctx: Context, user: StoredUser) {
 }
 
 /** Pretends that somebody else saved the same record sets a moment ago. */
-function interfere(zone: StoredZone, changes: Change[]): void {
-  const info: BatchInfo = { time: isoAt(0), author: "maria", origin: "api", server: "ns2" };
+function interfere(user: StoredUser, zone: StoredZone, changes: Change[]): void {
+  const author = user.username === "admin" ? "editor" : "admin";
+  const info: BatchInfo = { time: isoAt(0), author, origin: "api", server: "ns2" };
   applyBatch(
     state,
     zone,
@@ -295,7 +298,7 @@ function batches(ctx: Context, user: StoredUser, zone: StoredZone) {
   }
   if (scenario.get().conflictNext) {
     scenario.set({ conflictNext: false });
-    interfere(zone, changes);
+    interfere(user, zone, changes);
   }
   const conflicts = changes.flatMap((change, index) => {
     const current = viewRRset(zone, change.name, change.type);
@@ -778,6 +781,9 @@ function logPage<T extends { account: string | null }>(ctx: Context, user: Store
 
 function route(ctx: Context): unknown {
   const [first, second, ...rest] = ctx.path;
+  if (ctx.method !== "GET" && !ctx.fromInterface) {
+    throw new Failure(403, "forged_request", "This request did not come from the interface.");
+  }
   if (first === "session") return session(ctx);
   const user = currentUser();
   if (first === "me") return me(ctx, user);
@@ -814,12 +820,14 @@ function route(ctx: Context): unknown {
 function answer(path: string, init: RequestInit): Response {
   const url = new URL(path, "http://simulated.invalid");
   const body = typeof init.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+  const headers = new Headers(init.headers);
   const ctx: Context = {
     method: init.method ?? "GET",
     path: url.pathname.split("/").slice(3).map(decodeURIComponent),
     query: url.searchParams,
     body,
-    ifMatch: new Headers(init.headers).get("If-Match"),
+    ifMatch: headers.get("If-Match"),
+    fromInterface: headers.has("X-UDNS-Request"),
   };
   try {
     const result = route(ctx);

@@ -9,6 +9,8 @@ interface ConfirmDialogProps {
   title: string;
   /** Says what the button does: "Delete zone". */
   action: string;
+  /** Title of the error when it does not work: "Could not delete the zone". */
+  failure: string;
   /** Text that must be typed before the action, for what cannot be undone. */
   typed?: { label: string; value: string };
   look?: "danger" | "primary";
@@ -20,6 +22,7 @@ interface ConfirmDialogProps {
 export function ConfirmDialog({
   title,
   action,
+  failure,
   typed,
   look = "danger",
   onConfirm,
@@ -53,7 +56,7 @@ export function ConfirmDialog({
             error={mismatch ? `Type ${typed.value} exactly to continue.` : undefined}
           />
         )}
-        <ActionError title={`${action}: it did not work`} error={confirm.error} />
+        <ActionError title={failure} error={confirm.error} />
         <div className="dialog-actions">
           <Button onPress={onClose}>Cancel</Button>
           <Button type="submit" look={look} isPending={confirm.pending}>

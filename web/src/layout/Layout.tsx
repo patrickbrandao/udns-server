@@ -1,7 +1,9 @@
 import { Link, Navigate, NavLink, Outlet, useLocation } from "react-router";
 import { navItems } from "../navigation";
+import { NotFoundPage } from "../pages/NotFoundPage";
 import { useSession } from "../session/context";
 import { LoadError, Loading } from "../ui/Async";
+import { accountMayOpen, useAccess } from "./access";
 import { SessionExpired } from "./SessionExpired";
 import { StatusBanner } from "./StatusBanner";
 import { StatusProvider } from "./StatusProvider";
@@ -10,6 +12,7 @@ import { StatusProvider } from "./StatusProvider";
 export function Layout() {
   const { account, error, retry, expired } = useSession();
   const location = useLocation();
+  const access = useAccess();
 
   if (account === undefined) {
     return (
@@ -62,7 +65,8 @@ export function Layout() {
       </header>
       <StatusBanner />
       <main id="main" tabIndex={-1} className="site-main">
-        <Outlet />
+        {/* Who types an address sees the same as for one that does not exist. */}
+        {accountMayOpen(access, account) ? <Outlet /> : <NotFoundPage />}
       </main>
       {expired && <SessionExpired account={account} />}
     </StatusProvider>

@@ -30,6 +30,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   9.20 require. No operation uses it yet.
 - Web interface: prototype of every screen (sign-in, zones, records, reverse zones, DNSSEC, history, accounts, tokens,
   TSIG keys, servers and logs) with simulated data and a permanent notice that says so; it changes nothing in the server.
+- Web interface: a page that the role does not open shows "Page not found"; every form asks before losing what was typed;
+  the notices stay on the screen when the page scrolls, also on phones; a session that ended is no longer shown as a
+  server that does not answer; a temporary password can be seen while it is typed.
 - Protection against DNS messages made to take long to read: a limit of work proportional to the length of the message,
   which no message that follows the RFCs reaches, however its names are compressed, and a check of the header that
   refuses early the queries that no client sends. `docs/dns.md` has the rules.

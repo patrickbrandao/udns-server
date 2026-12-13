@@ -18,7 +18,7 @@ export function nameError(text: string, options: { wildcard?: boolean } = {}): s
     if (label.length > 63) return "Each part of a name has at most 63 characters.";
     if (i === 0 && label === "*" && options.wildcard) continue;
     if (!labelPattern.test(label) && !classlessPattern.test(label)) {
-      return `"${label}" is not valid in a name. Use letters, digits, hyphens and underscores.`;
+      return `"${name}" is not a valid name. Use letters, digits, hyphens and underscores between the dots.`;
     }
   }
   return undefined;

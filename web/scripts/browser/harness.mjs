@@ -39,16 +39,36 @@ export async function startServer() {
   };
 }
 
+/**
+ * A disposable context. The time zone is not UTC, and is in another day for part of it, so
+ * that a time without its UTC is noticed.
+ */
+export function newContext(browser, theme, width, options = {}) {
+  return browser.newContext({
+    colorScheme: theme,
+    viewport: { width, height: 800 },
+    timezoneId: "America/Sao_Paulo",
+    ...options,
+  });
+}
+
+/** Errors that a page is expected to report, when the test provokes them. */
+const expected = new WeakMap();
+export const expectErrors = (page, pattern) => expected.set(page, pattern);
+
 /** Opens a page and records every CSP violation, console error and failed request. */
 export async function open(context, url, label) {
   const page = await context.newPage();
   page.setDefaultTimeout(10_000);
   page.on("console", (msg) => {
+    if (expected.get(page)?.test(msg.text())) return;
     if (msg.type() === "error" || msg.type() === "warning") {
       fail(`${label}: console ${msg.type()}: ${msg.text()}`);
     }
   });
-  page.on("pageerror", (error) => fail(`${label}: page error: ${error.message}`));
+  page.on("pageerror", (error) => {
+    if (!expected.get(page)?.test(error.message)) fail(`${label}: page error: ${error.message}`);
+  });
   page.on("requestfailed", (req) => fail(`${label}: request failed: ${req.url()}`));
   page.on("request", (req) => {
     if (new URL(req.url()).origin !== new URL(url).origin) {
@@ -84,16 +104,18 @@ export async function openAs(context, base, username, path, label) {
   return page;
 }
 
-/** Goes to another address without loading the page again, which would end the session. */
-export async function goTo(page, path) {
+/**
+ * Goes to another address without loading the page again, which would end the session, and
+ * waits for the heading of the new page.
+ */
+export async function goTo(page, path, heading) {
   await page.evaluate((to) => {
     // The state that the router of the interface keeps in each entry of the history.
     const idx = (history.state?.idx ?? 0) + 1;
     history.pushState({ usr: null, key: `test${idx}`, idx }, "", to);
     dispatchEvent(new PopStateEvent("popstate"));
   }, path);
-  await page.waitForFunction((to) => location.pathname === to, path.split("?")[0]);
-  await page.locator("h1").waitFor();
+  await page.getByRole("heading", { level: 1, name: heading, exact: true }).waitFor();
   await settle(page);
 }
 
@@ -120,8 +142,99 @@ async function runAxe(page) {
   });
 }
 
-/** What every screen must satisfy, in any state: policy, width, accessibility and notice. */
-export async function inspect(page, label) {
+/** The notices are on the screen wherever the page is, and leave most of it to the page. */
+async function checkNotices(page, label) {
+  const found = await page.evaluate(() => {
+    // Behind a dialog everything is dimmed, and on a phone the dialog takes the whole screen.
+    if (document.querySelector(".overlay") !== null) return null;
+    const before = scrollY;
+    scrollTo(0, document.documentElement.scrollHeight);
+    const hidden = [".prototype strong", ".notices .status"].flatMap((selector) =>
+      [...document.querySelectorAll(selector)].filter((element) => {
+        const box = element.getBoundingClientRect();
+        const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        return at === null || !(element.contains(at) || at.contains(element));
+      }),
+    );
+    const { height } = document.querySelector(".notices").getBoundingClientRect();
+    const names = hidden.map((element) => element.textContent);
+    scrollTo(0, before);
+    const open = document.querySelector(".notices details[open]") !== null;
+    return { names, open, part: height / innerHeight };
+  });
+  for (const name of found?.names ?? []) fail(`${label}: "${name}" leaves the screen`);
+  // More only when somebody opens the details, which fold again.
+  if (found !== null && found.part > (found.open ? 0.6 : 0.35)) {
+    fail(`${label}: the notices take ${Math.round(found.part * 100)}% of the screen`);
+  }
+}
+
+/** Every time is in the zone of the browser, with UTC beside it (specs/011). */
+async function checkTimes(page, label) {
+  const wrong = await page.evaluate(() =>
+    [...document.querySelectorAll("time")].flatMap((element) => {
+      const date = new Date(element.dateTime);
+      // The Swedish form is the one of the interface: 2026-12-13 10:32:05.
+      const local = date.toLocaleString("sv-SE");
+      const utc = date.toLocaleString("sv-SE", { timeZone: "UTC" });
+      const sameDay = local.slice(0, 10) === utc.slice(0, 10);
+      const want = `${local} (${sameDay ? utc.slice(11) : utc} UTC)`;
+      return element.textContent === want ? [] : [`"${element.textContent}", want "${want}"`];
+    }),
+  );
+  for (const problem of wrong) fail(`${label}: time ${problem}`);
+}
+
+/** Controls are at least 24 by 24 pixels, the smallest target of WCAG 2.2. */
+async function checkTargets(page, label) {
+  const small = await page.evaluate(() =>
+    [...document.querySelectorAll("button, input, select, textarea, summary, .nav-link, .tab")]
+      .filter((element) => element.checkVisibility())
+      .map((element) => ({ element, box: element.getBoundingClientRect() }))
+      .filter(({ box }) => box.width < 24 || box.height < 24)
+      .map(
+        ({ element, box }) =>
+          `${element.getAttribute("aria-label") ?? (element.textContent.trim() || element.id)}: ` +
+          `${box.width} by ${box.height}`,
+      ),
+  );
+  for (const problem of small) fail(`${label}: small target, ${problem}`);
+}
+
+/** Names of the links, buttons and checkboxes on the screen, without the simulated part. */
+export async function controls(page) {
+  return page.evaluate(() =>
+    [...document.querySelectorAll("a[href], button, input[type=checkbox], input[type=radio]")]
+      .filter((element) => element.checkVisibility() && !element.closest(".prototype, .skip-link"))
+      .map(
+        (element) =>
+          element.getAttribute("aria-label") ??
+          (element.labels?.[0] ?? element).textContent.replace(/\s+/g, " ").trim(),
+      ),
+  );
+}
+
+/**
+ * Waits until an open dialog is on the screen. When a field has focus and the window shrinks,
+ * as it does after `inspect`, react-aria believes that there is a keyboard on the screen, and
+ * keeps the next dialog transparent until it knows whether that keyboard opens.
+ */
+async function waitForDialog(page, label) {
+  await page
+    .waitForFunction(() =>
+      [...document.querySelectorAll(".overlay, .modal")].every(
+        (element) => getComputedStyle(element).opacity !== "0",
+      ),
+    )
+    .catch(() => fail(`${label}: the dialog never becomes visible`));
+}
+
+/**
+ * What every screen must satisfy, in any state: policy, width, accessibility, notices and
+ * times. `buttons` is false for the one page that has none.
+ */
+export async function inspect(page, label, { buttons = true } = {}) {
+  await waitForDialog(page, label);
   for (const v of await page.evaluate(() => window.__cspViolations)) {
     fail(`${label}: CSP violation: ${v}`);
   }
@@ -139,7 +252,7 @@ export async function inspect(page, label) {
     };
   });
   if (pressable.touchAction === null) {
-    fail(`${label}: no react-aria button to check its style`);
+    if (buttons) fail(`${label}: no react-aria button to check its style`);
   } else {
     if (!pressable.style || !pressable.nonce)
       fail(`${label}: react-aria style missing or without the nonce`);
@@ -158,6 +271,9 @@ export async function inspect(page, label) {
   if ((await page.getByText("Prototype with simulated data.").count()) !== 1) {
     fail(`${label}: the notice of simulated data is missing`);
   }
+  await checkNotices(page, label);
+  await checkTimes(page, label);
+  await checkTargets(page, label);
 
   // In a window as tall as the content nothing is scrolled under a fixed bar, which would
   // keep axe from knowing the background of a text. With a dialog open, the window grows only
@@ -168,6 +284,8 @@ export async function inspect(page, label) {
     return dialog === null ? 20_000 : dialog.scrollHeight + 100;
   });
   await page.setViewportSize({ width: size.width, height: Math.max(size.height, height) });
+  // A list may be longer than that: from the top, the notices cover none of it.
+  await page.evaluate(() => scrollTo(0, 0));
   const axe = await runAxe(page);
   await page.setViewportSize(size);
   for (const v of axe.violations) fail(`${label}: axe ${v}`);

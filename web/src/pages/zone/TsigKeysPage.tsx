@@ -10,6 +10,7 @@ import { Dialog } from "../../ui/Dialog";
 import { endOfDay, expiryHint } from "../../ui/expiry";
 import { Checkbox, SelectField, TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
+import { useUnsaved } from "../../ui/unsaved";
 import { SecretDialog } from "../../ui/SecretDialog";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
@@ -100,6 +101,7 @@ export function TsigKeysPage() {
         <ConfirmDialog
           title="Delete TSIG key"
           action="Delete key"
+          failure="Could not delete the key"
           onClose={() => {
             setDeleting(undefined);
           }}
@@ -147,6 +149,12 @@ function NewKeyDialog({ zone, onCreated, onClose }: NewKeyDialogProps) {
   const [acmeOnly, setAcmeOnly] = useState(true);
   const [acmeName, setAcmeName] = useState("");
   const [expires, setExpires] = useState("");
+  const typed = [name, acmeName, expires].some((text) => text !== "");
+  const chosen = algorithm !== "hmac-sha256" || !acmeOnly;
+  const { guard } = useUnsaved(typed || chosen ? "The new key" : undefined);
+  const close = () => {
+    guard(onClose);
+  };
   const create = useAction(async () => {
     const below = acmeName.trim();
     onCreated(
@@ -161,7 +169,7 @@ function NewKeyDialog({ zone, onCreated, onClose }: NewKeyDialogProps) {
   });
   const nameProblem = fieldError(create.error, "name");
   return (
-    <Dialog title="New TSIG key" onClose={onClose}>
+    <Dialog title="New TSIG key" onClose={close}>
       <form
         noValidate
         className="stack"
@@ -207,7 +215,7 @@ function NewKeyDialog({ zone, onCreated, onClose }: NewKeyDialogProps) {
           <ActionError title="Could not create the key" error={create.error} />
         )}
         <div className="dialog-actions">
-          <Button onPress={onClose}>Cancel</Button>
+          <Button onPress={close}>Cancel</Button>
           <Button type="submit" look="primary" isPending={create.pending}>
             Create key
           </Button>

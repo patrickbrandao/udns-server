@@ -1,24 +1,24 @@
-import { useEffect } from "react";
-import { Link, NavLink, Outlet, useBlocker, useLocation, useParams } from "react-router";
+import { Link, NavLink, Outlet, useLocation, useParams } from "react-router";
 import { api, ApiError } from "../../api/client";
 import { useResource } from "../../hooks/useResource";
+import { roleMayOpen, useAccess } from "../../layout/access";
 import { Page } from "../../layout/Page";
 import { ResourceView } from "../../ui/Async";
-import { Button } from "../../ui/Button";
-import { Dialog } from "../../ui/Dialog";
 import { DnssecBadge } from "../../ui/DnssecBadge";
 import { Notice } from "../../ui/Notice";
 import { Time } from "../../ui/Timestamp";
+import { useUnsaved } from "../../ui/unsaved";
+import { NotFoundPage } from "../NotFoundPage";
 import type { ZoneOutlet } from "./context";
 import { useDrafts } from "./drafts";
 import { zonePath } from "./path";
 
 const sections = [
-  { path: "", label: "Records" },
-  { path: "dnssec", label: "DNSSEC" },
-  { path: "history", label: "History" },
-  { path: "tsig-keys", label: "TSIG keys", needs: "editor" },
-  { path: "settings", label: "Settings", needs: "administrator" },
+  { path: "", label: "Records", access: "zone-viewer" },
+  { path: "dnssec", label: "DNSSEC", access: "zone-viewer" },
+  { path: "history", label: "History", access: "zone-viewer" },
+  { path: "tsig-keys", label: "TSIG keys", access: "zone-editor" },
+  { path: "settings", label: "Settings", access: "zone-administrator" },
 ] as const;
 
 /** Heading, sections and notices shared by every page of a zone. */
@@ -30,6 +30,7 @@ export function ZoneLayout() {
 
 function ZoneFrame({ name }: { name: string }) {
   const { pathname } = useLocation();
+  const access = useAccess();
   const resource = useResource(`zone/${name}`, (signal) => api.zone(name, signal));
   const drafts = useDrafts();
   const pending = drafts.list.length;
@@ -37,22 +38,12 @@ function ZoneFrame({ name }: { name: string }) {
   const section =
     sections.find((s) => s.path !== "" && pathname.endsWith(`/${s.path}`)) ?? sections[0];
 
-  const blocker = useBlocker(
-    ({ nextLocation }) =>
-      pending > 0 &&
-      nextLocation.pathname !== base &&
-      !nextLocation.pathname.startsWith(`${base}/`),
+  const { guard } = useUnsaved(
+    pending === 0
+      ? undefined
+      : `${pending === 1 ? "1 change" : `${String(pending)} changes`} to ${name}`,
+    base,
   );
-  useEffect(() => {
-    if (pending === 0) return;
-    const warn = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-    };
-    window.addEventListener("beforeunload", warn);
-    return () => {
-      window.removeEventListener("beforeunload", warn);
-    };
-  }, [pending]);
 
   if (resource.error instanceof ApiError && resource.error.status === 404) {
     return (
@@ -70,15 +61,17 @@ function ZoneFrame({ name }: { name: string }) {
   const role = resource.data?.role;
   const canAdminister = role === "administrator";
   const canEdit = canAdminister || role === "editor";
-  const visible = sections.filter(
-    (s) => !("needs" in s) || (s.needs === "administrator" ? canAdminister : canEdit),
-  );
+  // Who types the address of a section sees the same as for one that does not exist.
+  if (role !== undefined && !roleMayOpen(access, role)) return <NotFoundPage />;
+  // Until the role is known, a section that not every role sees is not announced.
+  const label = role === undefined && access !== "zone-viewer" ? "" : section.label;
+  const visible = sections.filter((s) => roleMayOpen(s.access, role ?? "viewer"));
   return (
     <Page
-      title={`${name} ${section.label}`}
+      title={label === "" ? name : `${name} ${label}`}
       heading={
         <>
-          <span className="code">{name}</span> <span className="h1-section">{section.label}</span>
+          <span className="code">{name}</span> <span className="h1-section">{label}</span>
         </>
       }
     >
@@ -153,6 +146,9 @@ function ZoneFrame({ name }: { name: string }) {
                   reload: resource.reload,
                   replace: resource.replace,
                   drafts,
+                  discardDrafts: () => {
+                    guard(drafts.clear);
+                  },
                   canEdit,
                   canAdminister,
                 } satisfies ZoneOutlet
@@ -161,36 +157,6 @@ function ZoneFrame({ name }: { name: string }) {
           </>
         )}
       </ResourceView>
-      {blocker.state === "blocked" && (
-        <Dialog
-          title="Leave without saving?"
-          onClose={() => {
-            blocker.reset();
-          }}
-        >
-          <p>
-            {pending === 1 ? "One change" : `${String(pending)} changes`} to <code>{name}</code>{" "}
-            will be lost.
-          </p>
-          <div className="dialog-actions">
-            <Button
-              onPress={() => {
-                blocker.reset();
-              }}
-            >
-              Stay here
-            </Button>
-            <Button
-              look="danger"
-              onPress={() => {
-                blocker.proceed();
-              }}
-            >
-              Discard and leave
-            </Button>
-          </div>
-        </Dialog>
-      )}
     </Page>
   );
 }

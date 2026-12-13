@@ -7,10 +7,12 @@ import { ActionError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Dialog } from "../ui/Dialog";
 import { TextField } from "../ui/fields";
+import { useUnsavedRegistry } from "../ui/unsaved";
 
 /** Asks for the password again without leaving the page, so that nothing typed is lost. */
 export function SessionExpired({ account }: { account: Account }) {
   const { setAccount } = useSession();
+  const { guardAll } = useUnsavedRegistry();
   const [password, setPassword] = useState("");
   const signIn = useAction(async () => {
     setAccount(await api.login(account.username, password));
@@ -24,9 +26,18 @@ export function SessionExpired({ account }: { account: Account }) {
         }}
       >
         <p>
-          Sessions end after 30 minutes without use. Sign in again as{" "}
-          <strong>{account.username}</strong> to continue where you stopped.
+          Sessions end after 30 minutes without use, and always 24 hours after the sign-in. Sign in
+          again as <strong>{account.username}</strong> to continue where you stopped.
         </p>
+        {/* Lets password managers know which account this is. */}
+        <input
+          type="text"
+          name="username"
+          autoComplete="username"
+          value={account.username}
+          readOnly
+          hidden
+        />
         <TextField
           label="Password"
           type="password"
@@ -40,7 +51,9 @@ export function SessionExpired({ account }: { account: Account }) {
         <div className="dialog-actions">
           <Button
             onPress={() => {
-              setAccount(null);
+              guardAll(() => {
+                setAccount(null);
+              });
             }}
           >
             Use another account

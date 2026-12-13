@@ -1,58 +1,166 @@
-// Every address of src/routes.tsx, with the account that opens it. `absent` lists actions
-// that the API would refuse to that account, and that must not be on the screen.
-const adminNav = /^(Accounts|Servers|Logs)$/;
-const changes = /^(Add|Edit|Delete|Undo|Restore|Retire|Turn|Change the|Select)\b/;
+// What each page offers to each role (specs/010). The test opens every address of
+// src/routes.tsx as each of these people, finds every link, button and checkbox on the
+// screen and fails when:
+//   - a page has no rule here for one of them;
+//   - an action that the role has is missing, or one that the API would refuse is there;
+//   - a control is in none of the lists below, so a new one also has to say whose it is.
 
-export const screens = {
-  admin: [
-    { path: "/zones", heading: "Zones" },
-    { path: "/zones?search=nothing-like-this", heading: "Zones" },
-    { path: "/zones/new", heading: "New zone" },
-    { path: "/zones/new-reverse", heading: "New reverse zone" },
-    { path: "/zones/example.net", heading: "example.net Records" },
-    { path: "/zones/big.example.net", heading: "big.example.net Records" },
-    { path: "/zones/example.net/dnssec", heading: "example.net DNSSEC" },
-    { path: "/zones/example.org/dnssec", heading: "example.org DNSSEC" },
-    { path: "/zones/example.com/dnssec", heading: "example.com DNSSEC" },
-    { path: "/zones/corp.example.net/dnssec", heading: "corp.example.net DNSSEC" },
-    { path: "/zones/old.example.org/dnssec", heading: "old.example.org DNSSEC" },
-    { path: "/zones/shop.example.com/dnssec", heading: "shop.example.com DNSSEC" },
-    { path: "/zones/example.net/history", heading: "example.net History" },
-    { path: "/zones/example.net/tsig-keys", heading: "example.net TSIG keys" },
-    { path: "/zones/shop.example.com/settings", heading: "shop.example.com Settings" },
-    { path: "/zones/example.org/settings", heading: "example.org Settings" },
-    { path: "/zones/nothing.example", heading: "Zone not found" },
-    { path: "/account", heading: "Your account" },
-    { path: "/password", heading: "Change password" },
-    { path: "/users", heading: "Accounts" },
-    { path: "/users/admin", heading: "Account admin" },
-    { path: "/users/editor", heading: "Account editor" },
-    { path: "/users/nobody", heading: "Account not found" },
-    { path: "/servers", heading: "Servers" },
-    { path: "/logs", heading: "Query logging and debug" },
-    { path: "/logs/audit", heading: "Audit" },
-    { path: "/logs/access", heading: "Access" },
-    { path: "/no/such/page", heading: "Page not found" },
-  ],
-  editor: [
-    { path: "/zones", heading: "Zones", absent: [adminNav, /^New/] },
-    { path: "/zones/example.net", heading: "example.net Records", absent: [/^Settings$/] },
-    { path: "/zones/example.org", heading: "example.org Records", absent: [changes, /^TSIG/] },
-    { path: "/zones/example.net/dnssec", heading: "example.net DNSSEC", absent: [changes] },
-    { path: "/account", heading: "Your account" },
-    { path: "/zones/new", heading: "Page not found" },
-    { path: "/users", heading: "Page not found" },
-    { path: "/servers", heading: "Page not found" },
-    { path: "/logs", heading: "Page not found" },
-    { path: "/zones/example.com", heading: "Zone not found" },
-  ],
-  viewer: [
-    {
-      path: "/zones/example.net",
-      heading: "example.net Records",
-      absent: [changes, /^TSIG|^Settings$/],
-    },
-    { path: "/zones/example.net/history", heading: "example.net History", absent: [changes] },
-    { path: "/zones/example.net/dnssec", heading: "example.net DNSSEC", absent: [changes] },
-  ],
+/** Who opens the pages, and in which zone. `tabs` are the sections of a zone they see. */
+export const people = {
+  administrator: {
+    account: "admin",
+    zone: "example.net",
+    menu: ["administration"],
+    tabs: ["TSIG keys", "settings"],
+  },
+  editor: { account: "editor", zone: "example.net", menu: [], tabs: ["TSIG keys"] },
+  reader: { account: "viewer", zone: "example.net", menu: [], tabs: [] },
+  // The same account, in a zone where it only reads.
+  "editor of another zone": { account: "editor", zone: "example.org", menu: [], tabs: [] },
 };
+
+/** Actions and pages that not everybody has, by the names of their controls. */
+export const restricted = {
+  administration:
+    /^(Accounts|Servers|Logs|Query logging and debug|Audit|Access|Go to the accounts|See the servers|Change (query logging|debug mode))$/,
+  "TSIG keys": /^TSIG keys$/,
+  settings: /^(Settings|Change it)$/,
+  "create zones": /^(New zone|New reverse zone|Create (the first one|zone|\d+ zones))$/,
+  "delete the zone": /^Delete zone…$/,
+  "change records": /^(Add record set|(Edit|Delete|Select) \S+ [A-Z0-9]+)$/,
+  "restore records": /^(Undo this batch|Restore) /,
+  "change TSIG keys": /^(New key|Delete [a-z0-9-]+)$/,
+  "change DNSSEC":
+    /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key).*$/,
+  "turn logs on and off": /^Turn (query logging|debug mode) (on|off)$/,
+  "change accounts":
+    /^(New account|Save|Administrator|Give access|Make (editor|viewer) in .+|Remove access to .+|Reset password…|Deactivate|Activate|Delete account…)$/,
+  "change the group": /^(Read again|Retire .+)$/,
+};
+
+/** Controls for whoever sees the page: reading, moving around and the own account. */
+export const free = [
+  /^(udns-server|Zones|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones)$/,
+  /^(Records|DNSSEC|History)$/,
+  /^(Load more|Show all \d+|Show it|Only inactive \(\d+\)|Copy .+)$/,
+  /^(Show|Hide) \d+ changes? of .+$/,
+  /^Compare with now .+$/,
+  /^(Change password|New token|Revoke .+)$/,
+  // A zone or an account in a list.
+  /^[a-z0-9-]+(\.[a-z0-9-]+)*$/,
+];
+
+/** The page is not for this person, who sees the same as in an address that does not exist. */
+const refused = false;
+const everybody = (can) => Object.fromEntries(Object.keys(people).map((name) => [name, can]));
+const administratorOnly = (can) => ({ ...everybody(refused), administrator: can });
+
+/**
+ * By address pattern: the heading, and what each person can do there. "{zone}" is the zone of
+ * the person, who also has the `menu` and the `tabs` above.
+ */
+export const rules = {
+  "/login": { heading: "Zones", ...everybody([]), administrator: ["create zones"] },
+  "/": { heading: "Zones", ...everybody([]), administrator: ["create zones"] },
+  "/zones": { heading: "Zones", ...everybody([]), administrator: ["create zones"] },
+  "/zones/new": { heading: "New zone", ...administratorOnly(["create zones"]) },
+  "/zones/new-reverse": { heading: "New reverse zone", ...administratorOnly(["create zones"]) },
+  "/zones/:zone": {
+    heading: "{zone} Records",
+    administrator: ["change records"],
+    editor: ["change records"],
+    reader: [],
+    "editor of another zone": [],
+  },
+  "/zones/:zone/dnssec": {
+    heading: "{zone} DNSSEC",
+    administrator: ["change DNSSEC"],
+    editor: [],
+    reader: [],
+    "editor of another zone": [],
+  },
+  "/zones/:zone/history": {
+    heading: "{zone} History",
+    administrator: ["restore records"],
+    editor: ["restore records"],
+    reader: [],
+    "editor of another zone": [],
+  },
+  "/zones/:zone/tsig-keys": {
+    heading: "{zone} TSIG keys",
+    administrator: ["change TSIG keys"],
+    editor: ["change TSIG keys"],
+    reader: refused,
+    "editor of another zone": refused,
+  },
+  "/zones/:zone/settings": {
+    heading: "{zone} Settings",
+    ...administratorOnly(["turn logs on and off", "delete the zone"]),
+  },
+  "/account": { heading: "Your account", ...everybody([]) },
+  "/password": { heading: "Change password", bare: true, ...everybody([]) },
+  "/users": { heading: "Accounts", ...administratorOnly(["change accounts"]) },
+  "/users/:user": { heading: "Account editor", ...administratorOnly(["change accounts"]) },
+  "/servers": { heading: "Servers", ...administratorOnly(["change the group"]) },
+  "/logs": { heading: "Query logging and debug", ...administratorOnly(["turn logs on and off"]) },
+  "/logs/audit": { heading: "Audit", ...administratorOnly([]) },
+  "/logs/access": { heading: "Access", ...administratorOnly([]) },
+  "/*": { heading: "Page not found", ...everybody([]) },
+  // Ends the session: always the last one.
+  "/sign-out": { heading: "Sign in", bare: true, ...everybody([]) },
+};
+
+/** Other states of the same pages, with other data. */
+export const states = [
+  { path: "/zones?search=nothing-like-this", heading: "Zones", can: ["create zones"] },
+  { path: "/zones/big.example.net", heading: "big.example.net Records", can: ["change records"] },
+  ...["example.org", "example.com", "corp.example.net", "old.example.org", "shop.example.com"].map(
+    (zone) => ({
+      path: `/zones/${zone}/dnssec`,
+      heading: `${zone} DNSSEC`,
+      can: ["change DNSSEC"],
+    }),
+  ),
+  {
+    path: "/zones/shop.example.com/settings",
+    heading: "shop.example.com Settings",
+    can: ["turn logs on and off", "delete the zone"],
+  },
+  { path: "/zones/nothing.example", heading: "Zone not found", can: [] },
+  { path: "/users/admin", heading: "Account admin", can: ["change accounts"] },
+  { path: "/users/nobody", heading: "Account not found", can: [] },
+  { as: "editor", path: "/zones/shop.example.com", can: ["change records"] },
+  { as: "editor", path: "/zones/example.com", heading: "Zone not found", can: [] },
+  { as: "reader", path: "/zones/example.com/settings", heading: "Zone not found", can: [] },
+].map((state) => ({
+  as: "administrator",
+  heading: `${state.path.split("/")[2]} Records`,
+  ...state,
+}));
+
+/** Every address that a person opens, in order, with what must be there. */
+export function visits(name, routes) {
+  const { zone, menu, tabs } = people[name];
+  const list = [];
+  for (const route of routes) {
+    const rule = rules[route];
+    const can = rule?.[name];
+    if (can === undefined) throw new Error(`screens.mjs has no rule for ${route} as ${name}`);
+    const path = route.replace(":zone", zone).replace(":user", "editor").replace("*", "no/such");
+    if (can === refused) list.push({ path, heading: "Page not found", can: menu, refused: true });
+    else {
+      list.push({
+        path,
+        heading: rule.heading.replace("{zone}", zone),
+        can: [...can, ...(rule.bare ? [] : menu), ...(route.includes(":zone") ? tabs : [])],
+      });
+    }
+  }
+  for (const { as, path, heading, can } of states) {
+    if (as !== name) continue;
+    const inZone = path.startsWith("/zones/") && !heading.endsWith("not found");
+    list.push({ path, heading, can: [...can, ...menu, ...(inZone ? tabs : [])] });
+  }
+  const last = ({ path }) => (path === "/sign-out" ? 1 : 0);
+  return list.sort((a, b) => last(a) - last(b));
+}

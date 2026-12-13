@@ -1,6 +1,17 @@
 // The main flow of each screen of specs/011 and at least one error, with the checks of
 // `inspect` on the dialogs and states that only appear along the way.
-import { fail, goTo, inspect, openAs, open, password, settle } from "./harness.mjs";
+import {
+  checkTabOrder,
+  expectErrors,
+  fail,
+  goTo,
+  inspect,
+  newContext,
+  openAs,
+  open,
+  password,
+  settle,
+} from "./harness.mjs";
 
 const button = (scope, name) => scope.getByRole("button", { name, exact: true });
 const dialogOf = (page, name) => page.getByRole("dialog", { name, exact: true });
@@ -15,6 +26,15 @@ const answers = (page, value) =>
   control(page, () => page.getByLabel("Answers of the API").selectOption(value));
 const serverState = (page, value) =>
   control(page, () => page.getByLabel("State of this server").selectOption(value));
+
+const discard = (page) => dialogOf(page, "Discard what was not saved?");
+
+/** Where the focus is, when it is not lost. */
+async function expectFocusKept(page, when, label) {
+  await page
+    .waitForFunction(() => document.activeElement !== document.body)
+    .catch(() => fail(`${label}: ${when}, the focus is lost`));
+}
 
 async function heading(page, name) {
   await page.getByRole("heading", { level: 1, name, exact: true }).waitFor();
@@ -45,7 +65,7 @@ async function signInAndPassword({ context, base, check, label }) {
   await button(page, "Change password").click();
   // The address asked for at the start belongs to a zone this account cannot see.
   await heading(page, "Zone not found");
-  await goTo(page, "/zones");
+  await goTo(page, "/zones", "Zones");
   await page.getByText("No zone was assigned to your account yet.").waitFor();
   await check(page, "no zones");
   const stored = await page.evaluate(() => localStorage.length + sessionStorage.length);
@@ -103,6 +123,13 @@ async function records({ context, base, check, label }) {
   const form = dialogOf(page, "Edit www A");
   await check(page, "record form");
   await form.getByLabel("TTL").fill("120");
+  await page.keyboard.press("Escape");
+  await discard(page).getByText("What you typed for www A").waitFor();
+  await check(page, "question about what was typed");
+  await page.keyboard.press("Escape");
+  await discard(page).waitFor({ state: "detached" });
+  if ((await form.getByLabel("TTL").inputValue()) !== "120")
+    fail(`${label}: the typed TTL was lost`);
   await button(form, "Add another record").click();
   await button(form, "Add to pending changes").click();
   await form.getByText("IPv4 address is required.").waitFor();
@@ -128,6 +155,21 @@ async function records({ context, base, check, label }) {
   await button(review, "Save 1 change").click();
   await page.getByText("1 change saved.").waitFor();
   await page.getByText("192.0.2.12").waitFor();
+  await expectFocusKept(page, "after saving", label);
+
+  // Data that looks like HTML is only text.
+  const markup = '<img data-hostile src="x" onerror="alert(1)">';
+  const stored = `"${markup.replaceAll('"', '\\"')}"`;
+  await button(page, "Edit _dmarc TXT").click();
+  const text = dialogOf(page, "Edit _dmarc TXT");
+  await text.getByLabel("Text", { exact: true }).fill(markup);
+  await button(text, "Add to pending changes").click();
+  await page.getByText(stored).waitFor();
+  await button(page, "Save changes").click();
+  await page.getByText("1 pending change", { exact: true }).waitFor({ state: "detached" });
+  await page.getByText(stored).waitFor();
+  if ((await page.locator("[data-hostile]").count()) > 0)
+    fail(`${label}: a TXT record became HTML`);
 
   await button(page, "Add record set").click();
   const added = dialogOf(page, "New record set");
@@ -150,7 +192,8 @@ async function records({ context, base, check, label }) {
   await check(page, "invalid zone");
   await button(review, "Close").click();
   await page.getByRole("link", { name: "Zones", exact: true }).click();
-  await button(dialogOf(page, "Leave without saving?"), "Discard and leave").click();
+  await discard(page).getByText("1 change to example.net").waitFor();
+  await button(discard(page), "Discard").click();
   await heading(page, "Zones");
 }
 
@@ -163,8 +206,8 @@ async function reverseZone({ context, base, check, label }) {
   await button(page, "Create zone").click();
   await page.getByText(/is not the first address/).waitFor();
   await check(page, "invalid block");
-  await block.fill("198.51.100.0/22");
-  await page.getByText("103.51.198.in-addr.arpa").waitFor();
+  await block.fill("198.18.0.0/22");
+  await page.getByText("3.18.198.in-addr.arpa").waitFor();
   await block.fill("198.51.100.128/25");
   await page.getByText("This block is smaller than /24").waitFor();
   await check(page, "small block");
@@ -252,7 +295,7 @@ async function accounts({ context, base, check, label }) {
   await button(page, "Make viewer in example.net").waitFor();
   await check(page, "account with a zone");
 
-  await goTo(page, "/users/admin");
+  await goTo(page, "/users/admin", "Account admin");
   await page.getByLabel("Administrator").uncheck();
   await button(page, "Save").click();
   await page.getByText(/This is the last active administrator/).waitFor();
@@ -281,7 +324,7 @@ async function tokensAndKeys({ context, base, check, label }) {
   await button(dialogOf(page, "Revoke token"), "Revoke token").click();
   await page.getByText("Token lego revoked.").waitFor();
 
-  await goTo(page, "/zones/example.net/tsig-keys");
+  await goTo(page, "/zones/example.net/tsig-keys", "example.net TSIG keys");
   await button(page, "New key").click();
   const key = dialogOf(page, "New TSIG key");
   await key.getByLabel("Name", { exact: true }).fill("certbot-web1");
@@ -314,6 +357,40 @@ async function servers({ context, base, check, label }) {
   await dialog.getByLabel("Type ns4-old to confirm").fill("ns4-old");
   await button(dialog, "Retire server").click();
   await page.getByText("ns4-old is no longer part of the group.").waitFor();
+  await expectFocusKept(page, "after retiring a server", label);
+}
+
+/** The notices stay on the screen in a long page, and nothing that has focus is behind them. */
+async function notices({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/logs", label);
+  await button(page, "Turn debug mode on").click();
+  await page.getByText(/Debug mode is on until/).waitFor();
+  await serverState(page, "isolated");
+  await page.getByText(/ns1 is isolated/).waitFor();
+  await goTo(page, "/zones/example.net", "example.net Records");
+  await check(page, "isolated server in a long page");
+  await checkTabOrder(page, label);
+  await page.getByText(/ns1 is isolated/).click();
+  await page.getByText(/It still answers queries/).waitFor();
+  await check(page, "isolated server, with details");
+}
+
+/** A page that fails to be drawn, still with the notice that the data is simulated. */
+async function errorPage({ context, base, label }) {
+  const page = await openAs(context, base, "admin", "/zones", label);
+  expectErrors(page, /provoked by the test|React Router caught|error boundary/i);
+  await page.evaluate(() => {
+    window.__toISOString = Date.prototype.toISOString;
+    Date.prototype.toISOString = () => {
+      throw new Error("provoked by the test");
+    };
+  });
+  await page.getByRole("link", { name: "Servers" }).click();
+  await page.getByRole("heading", { level: 1, name: "Something went wrong" }).waitFor();
+  await page.evaluate(() => {
+    Date.prototype.toISOString = window.__toISOString;
+  });
+  await inspect(page, `${label}, error page`, { buttons: false });
 }
 
 async function logs({ context, base, check, label }) {
@@ -340,7 +417,7 @@ async function logs({ context, base, check, label }) {
   await page.getByText("Could not load the audit log").waitFor();
   await check(page, "audit log that fails");
   await answers(page, "normal");
-  await goTo(page, "/logs");
+  await goTo(page, "/logs", "Query logging and debug");
   await answers(page, "failing");
   await page.getByText("The server could not read its database.").first().waitFor();
   await check(page, "logging that fails");
@@ -357,6 +434,11 @@ async function endOfSession({ context, base, check, label }) {
   await button(dialog, "Sign in").click();
   await dialog.getByText("The user name or the password is wrong.").waitFor();
   await check(page, "session that ended");
+  if ((await page.getByText("The server is not answering").count()) > 0)
+    fail(`${label}: the end of the session is shown as a server that does not answer`);
+  await button(dialog, "Use another account").click();
+  await discard(page).getByText("1 change to example.net").waitFor();
+  await button(discard(page), "Keep editing").click();
   await dialog.getByLabel("Password").fill(password);
   await button(dialog, "Sign in").click();
   await dialog.waitFor({ state: "detached" });
@@ -376,14 +458,14 @@ export const flows = {
   servers,
   logs,
   "end of the session": endOfSession,
+  "fixed notices": notices,
+  "error page": errorPage,
 };
 
 /** Runs a flow in a context of its own and returns how many states were inspected. */
 export async function runFlow(browser, base, name, theme, width) {
   const label = `flow ${name} (${theme}, ${width}px)`;
-  const context = await browser.newContext({
-    colorScheme: theme,
-    viewport: { width, height: 800 },
+  const context = await newContext(browser, theme, width, {
     permissions: ["clipboard-read", "clipboard-write"],
   });
   let inspected = 0;

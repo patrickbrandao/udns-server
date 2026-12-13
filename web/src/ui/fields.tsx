@@ -1,4 +1,4 @@
-import { useId, type ComponentProps, type ReactNode } from "react";
+import { useId, useState, type ComponentProps, type ReactNode } from "react";
 
 interface FieldProps {
   label: string;
@@ -169,6 +169,37 @@ export function Checkbox({ label, hint, checked, onChange, disabled }: CheckboxP
           {hint}
         </p>
       )}
+    </div>
+  );
+}
+
+/**
+ * Password that somebody creates for another person, and that has to be passed on: it can be
+ * seen on request.
+ */
+export function TemporaryPasswordField({
+  hint,
+  error,
+  value,
+  onChange,
+  autoFocus,
+}: Pick<InputProps, "hint" | "error" | "value" | "onChange" | "autoFocus">) {
+  const [shown, setShown] = useState(false);
+  return (
+    <div className="stack-tight">
+      <TextField
+        autoFocus={autoFocus}
+        label="Temporary password"
+        type={shown ? "text" : "password"}
+        autoComplete="new-password"
+        autoCapitalize="none"
+        spellCheck={false}
+        hint={hint}
+        error={error}
+        value={value}
+        onChange={onChange}
+      />
+      <Checkbox label="Show the password" checked={shown} onChange={setShown} />
     </div>
   );
 }
