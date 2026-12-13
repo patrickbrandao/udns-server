@@ -210,6 +210,10 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   dele a resposta é FORMERR. As RFCs não fixam isso. Motivo: sem limite, uma mensagem de 64 KB custava cerca de 14 ms de
   CPU. Nenhuma das cerca de 1.100 mensagens reais de BIND, NSD, Knot e PowerDNS testadas passou dele. Rever se uma
   mensagem legítima for recusada.
+- **Item recebido que não valida (2026-12-13, revisão da 083):** um lote de outro servidor nunca é recusado por causa da
+  validação dos registros; o item é guardado, repassado e fica inativo, com aviso (specs/008). Motivo: versões vizinhas
+  convivem no grupo (D-0034), e recusar faria os servidores divergirem. Rever se o teste de sincronização da F3 mostrar
+  problema.
 - **Falha de disco na confirmação (2026-12-13, revisão da 075):** depois de um erro de E/S no commit, o banco recusa
   gravações até o processo reiniciar, e a resposta ao usuário diz que o resultado é desconhecido. Motivo: o SQLite pode
   reapresentar a transação depois de uma queda, e seguir gravando esconderia isso. As consultas continuam, porque a
@@ -218,7 +222,7 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   mostra o nome completo antes de gravar; ponto e vírgula e quebra de linha dentro de um valor são recusados, e não
   interpretados; TXT sem aspas vira uma string por palavra, e a interface avisa; CAA só aceita as flags 0 e 128; `ech`
   é aceito em SVCB e HTTPS (RFC 9848), por ser comum em zonas reais, e outros parâmetros fora da RFC 9460 só pelo número
-  (`key7`); a RFC 6594 entra no núcleo por causa do SHA-256 de SSHFP. Registros de um conjunto ficam em ordem canônica.
+  (`key7`); SVCB e HTTPS em modo alias com parâmetros são recusados; a RFC 6594 entra no núcleo por causa do SHA-256 de SSHFP. Registros de um conjunto ficam em ordem canônica.
   Revisar se uma zona real for recusada por isso.
 
 ## Motivo

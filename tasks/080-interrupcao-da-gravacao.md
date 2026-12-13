@@ -6,7 +6,7 @@ reservada-em:
 papel: revisor
 fase: F1
 spec: specs/007-armazenamento.md
-depende-de: ["077"]
+depende-de: ["077", "085"]
 arquivos: [test/, scripts/, Makefile, docs/development.md, CHANGELOG.md]
 ---
 

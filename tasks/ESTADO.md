@@ -95,12 +95,14 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 ## Revisões pendentes
 
-- 081 (commit 12bc8ab): revisão em andamento desde 2026-12-13.
-- 083 (commit 037e825): revisão em andamento desde 2026-12-13.
 - 082 (commit 2055c1b): revisão em andamento desde 2026-12-13.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 083: aprovada com 5 baixos, repassados à 073, que altera os mesmos arquivos. 41 registros HTTPS reais com `ech` aceitos; 2,4 milhões de execuções de fuzzing sem falha.
+
+Revisão da 081: aprovada com 7 baixos (tarefa 085). Os dois testes antes instáveis passaram 50 vezes em macOS e em Linux. Com falhas reais de disco injetadas em Linux, a classificação do erro esteve certa em todos os casos. `make check` passou em `12bc8ab`. Nada medido em amd64.
 
 Revisão da 078: aprovada com 1 alto, 7 médios e 9 baixos (tarefa 084). O alto: leitor e editor veem ações de administrador em duas rotas abertas pelo endereço; a API, quando existir, as recusa. `make check` passou em `6aab37b`; `make web-browser` falhou 1 vez em 2, por disputa de foco com a máquina carregada. Sem erro de console, sem requisição externa e sem rolagem horizontal em 216 capturas.
 
@@ -275,7 +277,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Prioridade: 069 (caches). Em paralelo: 072 (dns, TSIG), 076 (dados) e 073 (dns), que veio antes da 084 por estar no caminho da 077 e da 080. Nas próximas vagas: 084 (web) e 074 (dns, livre, mas divide `internal/server` com a 073); as demais (077, 079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Prioridade: 069 (caches). Em paralelo: 072 (dns, TSIG), 076 (dados) e 073 (dns), que veio antes da 084 por estar no caminho da 077 e da 080. Nas próximas vagas: 084 (web) e 074 (dns, livre, mas divide `internal/server` com a 073); depois da 076, a 085 (dados); as demais (077, 079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

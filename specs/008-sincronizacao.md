@@ -69,6 +69,10 @@ Durante a troca, uma conexão é aceita com qualquer um dos dois.
 3. A regra é recalculada a cada mudança no nome. Excluir o vencedor reativa o que estava inativo; a interface avisa
    antes da exclusão.
 
+Um servidor pode receber um item que a versão dele não aceita, porque a validação mudou entre versões vizinhas. O lote
+não é recusado: o item é guardado e repassado como chegou, conta para as duas regras acima, fica inativo naquele
+servidor e gera aviso. Ele é conferido de novo quando o software é atualizado.
+
 Um lote é aplicado em uma transação, mas um item dele pode perder para uma versão mais nova do mesmo item. Isso
 aparece no histórico.
 
