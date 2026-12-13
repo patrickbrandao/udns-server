@@ -80,6 +80,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `test/check/selftest.sh` keeps its whole output in a file.
 - Local verification: `make check` runs from start to end on a Linux machine too, and a Go file that only macOS builds
   (`*_darwin.go`, `//go:build !linux`) is refused on macOS too.
+- Local verification: the `pre-push` hook blocks a push whose source (`HEAD`, a branch, an expression) changed during
+  the check, since over HTTP Git would send the new commit unchecked (push by hash: `git push origin <hash>:main`);
+  it reads a source with spaces correctly, asks the remote for its `main` instead of trusting `<remote>/main`, shows
+  no control character of a commit or ref, and no longer suggests to rewrite a published commit; `make hooks` works in
+  a folder with spaces in its name.
 
 ### Fixed
 

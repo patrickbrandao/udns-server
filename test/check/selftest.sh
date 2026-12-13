@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060 and 065), and that the
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065 and 067), and that the
 # pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, which also runs alone.
 #
@@ -74,7 +74,7 @@ hook-pass|the hook lets a passing commit through, even with MAKEFLAGS=-i in the 
 hook-failing-head|the hook blocks a failing HEAD
 hook-untracked|the hook blocks a commit that only passes with an untracked file
 hook-not-head|the hook blocks a broken commit that is not HEAD (bad:main)
-hook-tag-unchecked|the hook checks a tag on a commit that is not in main
+hook-tag-unchecked|the hook checks a tag on a commit that is not in the main of the remote, also when origin/main of this repository was changed to have it
 hook-tag-in-main|the hook lets a tag on a commit already in main through without a new check
 hook-rewrite|the hook blocks a forced push that rewrites main
 hook-delete-main|the hook blocks deleting main
@@ -82,9 +82,13 @@ hook-delete-branch|the hook lets deleting another branch through
 hook-make-options|the hook clears MAKEFLAGS, MAKE and MAKEFILES of the shell
 hook-tools-dir|the hook blocks a commit with a lint finding pushed with TOOLS_DIR naming tools that always pass, and a commit that versions .tools
 hook-success-line|the hook blocks a commit whose make check ends without its success line
-hook-install|make hooks, also from a linked worktree, stores the absolute path of .githooks/ of the main working tree, and the hook still runs after that worktree is removed
+hook-install|make hooks, also from a linked worktree, stores the absolute path of .githooks/ of the main working tree, and the hook still runs after that worktree is removed; it works in a folder with spaces and a quote in its name
 hook-git-dir|the hook blocks a commit with a gofmt defect pushed with GIT_DIR or --git-dir from a subfolder and from outside the repository, and from a subfolder; a passing commit goes through from the root, a subfolder, a linked worktree and with GIT_DIR from outside
-hook-every-commit|the hook blocks a gofmt defect followed by the commit that repairs it, and names the first; it checks every commit that the remote lacks, parents first and once per push, in new, updated, forced and merged branches, tags and pushes to a URL, with refs/replace, with grafts and in a shallow clone
+hook-every-commit|the hook blocks a gofmt defect followed by the commit that repairs it, and names the first; it checks every commit that the remote lacks, parents first and once per push, in new, updated, forced and merged branches, tags and pushes to a URL, with refs/replace, with grafts and in a shallow clone; what the remote has comes from the remote, never from an origin/main changed here, and the commit of a branch is always checked; a remote that the hook cannot ask blocks
+hook-source-name|the hook takes the last three words of a line for the hash and the ref: a source whose text looks like a deletion is checked and blocked, an honest one with spaces goes through, a line out of the format blocks
+hook-source-moved|over HTTP, where Git resolves the source again after the hook, the hook blocks HEAD, a branch and an expression that another command changed during the check, also from a linked worktree; a push by hash goes through
+hook-output|no control character, written or raw, and none that changes the direction of the text reaches the output, from a title, a ref or the output of make check
+hook-first-push|the first push of a main whose first commit has no make check is blocked, and the message never suggests to rewrite a published commit
 hook-go-work|a go.work file that Git ignores, at the root of the working tree, does not reach the clean copy: the push goes through
 hook-environment|the hook blocks a commit with a gofmt defect pushed with GIT_WORK_TREE naming a tree whose scripts only print the success line, with GIT_CONFIG_* adding a filter that formats Go files on checkout, and (run by hand, as Git runs it) with SHELLOPTS=noexec and functions in the environment
 hook-working-tree|the hook blocks a commit with a gofmt defect while scripts/check-env.sh, scripts/check-steps.sh or the Makefile of the working tree, changed and not committed, only print the success line; it also blocks from a linked worktree
@@ -144,7 +148,12 @@ gitleaks=$tools_dir/gitleaks-$(sed -n 's/^GITLEAKS_VERSION *:= *//p' "$root/Make
 # mktemp -d without a template ignores TMPDIR on macOS.
 work=$(mktemp -d "${TMPDIR:-/tmp}/udns-selftest.XXXXXX")
 keep=${SELFTEST_KEEP:-}
+http_pid=
 cleanup() {
+	if [ -n "$http_pid" ]; then
+		kill "$http_pid" 2>/dev/null || true
+		http_pid=
+	fi
 	if [ -n "$keep" ]; then
 		echo "selftest: scratch copy kept in $work"
 	else
@@ -215,11 +224,11 @@ reset_copy() {
 }
 
 ok() {
-	echo "selftest: ok   $1"
+	printf 'selftest: ok   %s\n' "$1"
 }
 
 bad() {
-	echo "selftest: FAIL $1"
+	printf 'selftest: FAIL %s\n' "$1"
 	failures=$((failures + 1))
 	save_log
 }
@@ -1738,6 +1747,9 @@ case_hook_tag_unchecked() {
 	if git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/tags/selftest-bad >/dev/null; then
 		bad "hook, tag on an unchecked commit: the tag reached the remote"
 	fi
+	git update-ref refs/remotes/origin/main bad
+	expect_blocked "tag on an unchecked commit that origin/main has only here" "FAIL \[" origin selftest-bad
+	git fetch -q origin
 	reset_copy
 }
 
@@ -1748,7 +1760,7 @@ case_hook_tag_in_main() {
 	git tag v0.0.0-selftest "$base"
 	if git push origin v0.0.0-selftest >"$log" 2>&1 &&
 		git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/tags/v0.0.0-selftest >/dev/null &&
-		grep -q "already in origin/main" "$log" && ! grep -q "running make check" "$log"; then
+		grep -q "already in main of origin" "$log" && ! grep -q "running make check" "$log"; then
 		ok "hook, tag on a commit already in main: pushed without a new check"
 	else
 		bad "hook, tag on a commit already in main: unexpected result"
@@ -1907,6 +1919,18 @@ case_hook_install() {
 		show_log
 	fi
 	mv "$work/saved-hook" .githooks/pre-push
+	# A folder with spaces and a quote in its name (task 067).
+	odd="$work/it's a folder"
+	git init -q "$odd"
+	cp -R Makefile scripts .githooks "$odd/"
+	if make --no-print-directory -C "$odd" hooks >"$log" 2>&1 &&
+		[ "$(git -C "$odd" config --get-all core.hooksPath)" = "$(cd "$odd" && pwd -P)/.githooks" ]; then
+		ok "hook, make hooks in a folder with spaces and a quote in its name"
+	else
+		bad "hook, make hooks in a folder with spaces and a quote in its name failed"
+		show_log
+	fi
+	rm -rf "$odd"
 	reset_copy
 }
 
@@ -1974,10 +1998,12 @@ EOF
 
 # stub_base makes the commit stub, on top of the baseline, and sends it to the remote main: its
 # Makefile has a check that only looks for a file named broken. The hook runs the Makefile of
-# each commit, so the pushes of the cases below take a second per commit.
+# each commit, so the pushes of the cases below take a second per commit. It also runs the
+# program meanwhile of the scratch folder, when there is one: another command, during the check.
 stub_base() {
-	cat >Makefile <<'EOF'
+	cat >Makefile <<EOF
 check:
+	@test ! -x '$work/meanwhile' || '$work/meanwhile'
 	@test ! -e broken || { echo 'FAIL [stub] the file broken exists'; exit 1; }
 	@echo 'check: all steps passed'
 EOF
@@ -2051,6 +2077,32 @@ case_hook_every_commit() {
 	expect_through "branch updated, only what it lacks" "$d" origin "$d:refs/heads/x"
 	git --git-dir="$work/remote.git" update-ref -d refs/heads/x
 
+	# origin/main of this repository, changed by hand or of another remote, proves nothing
+	# (task 067): it has the broken commit and its repair, and the remote does not.
+	stub_base_again
+	git update-ref refs/remotes/origin/main "$fixed"
+	expect_blocked "main, with origin/main changed here" "failed on $broken" origin "$fixed:refs/heads/main"
+	expect_blocked "branch, with origin/main changed here" "failed on $broken" origin "$fixed:refs/heads/x"
+	expect_blocked "branch on a commit that origin/main has only here" "failed on $broken" origin "$broken:refs/heads/x"
+	expect_blocked "tag, with origin/main changed here" "failed on $broken" origin "$fixed:refs/tags/selftest-t"
+	git fetch -q origin
+	# The commit that a branch points to is checked, whatever the remote has.
+	expect_through "new branch on the main of the remote" "$stub" origin "$stub:refs/heads/x"
+	git --git-dir="$work/remote.git" fetch -q "$copy" "+$fixed:refs/heads/x"
+	expect_blocked "branch moved back to a broken commit that the remote has" "failed on $broken" \
+		--force origin "$broken:refs/heads/x"
+	git --git-dir="$work/remote.git" update-ref -d refs/heads/x
+	# The push works, with a program that only the shell of the push names; the hook, which does
+	# not take it, cannot ask for main, and does not guess.
+	printf '#!/bin/sh\nfor command do :; done\nexec sh -c "$command"\n' >"$work/fake-ssh"
+	chmod +x "$work/fake-ssh"
+	push_env="GIT_SSH_COMMAND=$work/fake-ssh GIT_SSH_VARIANT=simple"
+	expect_blocked "branch for a remote that the hook cannot ask" "cannot ask ssh://selftest.invalid" \
+		"ssh://selftest.invalid$work/remote.git" "$b:refs/heads/x"
+	expect_through "main for a remote that the hook does not need to ask" "$a $b" \
+		"ssh://selftest.invalid$work/remote.git" "$b:refs/heads/main"
+	push_env=""
+
 	# The remote has the broken commit in another branch: main checks it all the same.
 	stub_base_again
 	git --git-dir="$work/remote.git" fetch -q "$copy" "+$fixed:refs/heads/x"
@@ -2064,6 +2116,15 @@ case_hook_every_commit() {
 	git -C "$other" push -q origin "+$strange:refs/heads/x"
 	expect_blocked "forced push over a commit that is not here" "failed on $broken" --force origin "$fixed:refs/heads/x"
 	expect_through "forced push over a commit that is not here, passing commits" "$a $b" --force origin "$b:refs/heads/x"
+	git -C "$other" push -q origin "+$strange:refs/heads/main"
+	# A tag compares with the main that the remote has now, fetched or not.
+	expect_through "tag on a commit of main, with a main that is not here" "" origin "$stub:refs/tags/selftest-t"
+	if [ "$(git rev-parse refs/remotes/origin/main)" != "$stub" ]; then
+		bad "hook, tag with a main that is not here: the hook changed origin/main of this repository"
+	fi
+	git --git-dir="$work/remote.git" update-ref -d refs/tags/selftest-t
+	strange=$(git -C "$other" -c user.name=selftest -c user.email=selftest@example.invalid \
+		commit-tree "$stub^{tree}" -p "$stub" -m "never fetched either")
 	git -C "$other" push -q origin "+$strange:refs/heads/main"
 	expect_blocked "forced push of main over a commit that is not here" "which is not here; run git fetch" \
 		--force origin "$b:refs/heads/main"
@@ -2095,6 +2156,268 @@ case_hook_every_commit() {
 stub_base_again() {
 	git --git-dir="$work/remote.git" fetch -q "$copy" "+$stub:refs/heads/main"
 	git fetch -q origin
+}
+
+# --- The source of the push (task 067, items 1 and 9) ----------------------------------------
+# The source is text that git push was given, spaces included. Read word by word, this one, the
+# title of the broken commit, would look like a ref to delete.
+case_hook_source_name() {
+	hook_setup
+	echo "selftest: hook, a source with spaces does not change what is checked"
+	stub_base
+	zero=0000000000000000000000000000000000000000
+	title="x $zero refs/heads/zz y"
+	broken=$(stub_commit "$stub" "$title" broken)
+	expect_blocked "source that looks like a deletion" "failed on $broken" \
+		origin "$broken^{/$title}:refs/heads/main"
+	git commit -q --allow-empty -m "selftest: passing commit"
+	expect_through "honest source with spaces" "$(git rev-parse HEAD)" \
+		origin 'HEAD@{0 minutes ago}:refs/heads/main'
+	a=$(stub_commit "$stub" "a")
+	space=" "
+	while IFS= read -r line; do
+		rc=0
+		printf '%s\n' "$line" | .githooks/pre-push origin "$work/remote.git" >"$log" 2>&1 || rc=$?
+		if [ "$rc" -ne 0 ] && grep -q 'push blocked' "$log" && ! grep -q 'running make check' "$log"; then
+			ok "hook, line out of the format: blocked: $line"
+		else
+			bad "hook, line out of the format: exit code $rc, not blocked before the checks: $line"
+			show_log
+		fi
+	done <<EOF
+$a refs/heads/x $zero
+refs/heads/a $a refs/heads/x
+refs/heads/a $a refs/heads/x $zero$space
+refs/heads/a $a refs/heads/x 0
+refs/heads/a HEAD refs/heads/x $zero
+refs/heads/a $zero refs/heads/x $stub
+ $a refs/heads/x $zero
+
+EOF
+	reset_copy
+}
+
+# http_remote serves the bare remote over HTTP on 127.0.0.1, with the CGI program of Git
+# (git http-backend), and sets http_url. Only the local machine reaches it, and only while the
+# case runs.
+http_remote() {
+	mkdir -p "$work/httpd"
+	printf 'module httpd\n\ngo 1.25\n' >"$work/httpd/go.mod"
+	cat >"$work/httpd/main.go" <<'EOF'
+// Command httpd <folder of git-http-backend> <folder of the repositories> <file for the URL>.
+package main
+
+import (
+	"log"
+	"net"
+	"net/http"
+	"net/http/cgi"
+	"os"
+)
+
+func main() {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		log.Fatal(err)
+	}
+	h := &cgi.Handler{
+		Path: os.Args[1] + "/git-http-backend",
+		Env:  []string{"GIT_PROJECT_ROOT=" + os.Args[2], "GIT_HTTP_EXPORT_ALL=1"},
+	}
+	if err := os.WriteFile(os.Args[3]+".new", []byte("http://"+l.Addr().String()+"\n"), 0o600); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.Rename(os.Args[3]+".new", os.Args[3]); err != nil {
+		log.Fatal(err)
+	}
+	log.Fatal(http.Serve(l, h))
+}
+EOF
+	(cd "$work/httpd" && GOWORK=off GOFLAGS='' go build -o httpd .) >"$log" 2>&1 || return 1
+	git --git-dir="$work/remote.git" config http.receivepack true
+	rm -f "$work/httpd/url"
+	"$work/httpd/httpd" "$(git --exec-path)" "$work" "$work/httpd/url" >"$work/httpd/log" 2>&1 &
+	http_pid=$!
+	tries=0
+	while [ ! -s "$work/httpd/url" ]; do
+		tries=$((tries + 1))
+		[ "$tries" -le 100 ] || return 1
+		sleep 0.1
+	done
+	http_url=$(cat "$work/httpd/url")/remote.git
+}
+
+# move_during_check <git dir>: puts HEAD of that git dir, HEAD of the main working tree and the
+# branch selftest-moved at the commit a, and makes another command move the first and the last,
+# during the next check, to a commit that nobody checked.
+move_during_check() {
+	git --git-dir="$1" update-ref --no-deref HEAD "$a"
+	git --git-dir="$copy/.git" update-ref --no-deref HEAD "$a"
+	git update-ref refs/heads/selftest-moved "$a"
+	printf '#!/bin/sh\ngit --git-dir="%s" update-ref --no-deref HEAD %s\ngit --git-dir="%s" update-ref refs/heads/selftest-moved %s\n' \
+		"$1" "$later" "$1" "$later" >"$work/meanwhile"
+	chmod +x "$work/meanwhile"
+}
+
+# moved <folder> <git dir> <label> <remote> <source>: a push from the folder, whose source
+# changes during the check, must be blocked.
+moved() {
+	move_during_check "$2"
+	cd "$1"
+	expect_blocked "$3 changed during the check" "now names $later" "$4" "$5:refs/heads/main"
+	if ! grep -q "running make check on $a" "$log"; then
+		bad "hook, $3: blocked before the check, not for the change during it"
+	fi
+	cd "$copy"
+}
+
+case_hook_source_moved() {
+	hook_setup
+	echo "selftest: hook, a source that another command changes during the check"
+	stub_base
+	a=$(stub_commit "$stub" "a")
+	later=$(stub_commit "$a" "later, never checked" broken)
+	git checkout -q --detach "$a"
+	if ! http_remote; then
+		bad "hook, source changed during the check: no HTTP server for the remote"
+		show_log
+		git checkout -q main
+		reset_copy
+		return
+	fi
+	push_env="no_proxy=127.0.0.1 NO_PROXY=127.0.0.1"
+	# Without the protection, the commit that nobody checked is the one that arrives.
+	mkdir -p "$work/plain-hooks"
+	printf '#!/bin/sh\nexec git --git-dir="%s" update-ref --no-deref HEAD %s\n' "$copy/.git" "$later" \
+		>"$work/plain-hooks/pre-push"
+	chmod +x "$work/plain-hooks/pre-push"
+	git_options="-c core.hooksPath=$work/plain-hooks"
+	push "$http_url" HEAD:refs/heads/main || true
+	git_options=""
+	if [ "$(remote_main)" = "$later" ]; then
+		ok "hook, over HTTP Git resolves the source again after the hook: the cases below prove something"
+	else
+		bad "hook, over HTTP Git did not resolve the source again after the hook, so the cases below prove nothing"
+		show_log
+	fi
+	stub_base_again
+	linked=$work/linked
+	git worktree add -q --detach "$linked" "$a"
+	linked_dir=$(git -C "$linked" rev-parse --absolute-git-dir)
+	outside=$work/outside
+	mkdir -p "$outside"
+	moved "$copy" "$copy/.git" "HEAD, over HTTP," "$http_url" HEAD
+	moved "$copy" "$copy/.git" "a branch, over HTTP," "$http_url" selftest-moved
+	moved "$copy" "$copy/.git" "an expression, over HTTP," "$http_url" 'HEAD@{0 minutes ago}'
+	moved "$copy" "$copy/.git" "HEAD, with a local remote," origin HEAD
+	moved "$linked" "$linked_dir" "HEAD of a linked worktree, over HTTP," "$http_url" HEAD
+	push_env="$push_env GIT_DIR=$linked_dir"
+	moved "$outside" "$linked_dir" "HEAD of a linked worktree, with GIT_DIR from outside," "$http_url" HEAD
+	push_env="no_proxy=127.0.0.1 NO_PROXY=127.0.0.1"
+	# By hash there is nothing to resolve again.
+	move_during_check "$copy/.git"
+	expect_through "push by hash over HTTP, while HEAD changes" "$a" "$http_url" "$a:refs/heads/main"
+	if [ "$(git rev-parse HEAD)" != "$later" ]; then
+		bad "hook, push by hash: HEAD did not change during the check, so it proves nothing"
+	fi
+	if [ "$(remote_main)" != "$a" ]; then
+		bad "hook, push by hash over HTTP: the remote main is $(remote_main), not $a"
+	fi
+	push_env=""
+	kill "$http_pid" 2>/dev/null || true
+	wait "$http_pid" 2>/dev/null || true
+	http_pid=
+	rm -f "$work/meanwhile"
+	rm -rf "$work/httpd" "$work/plain-hooks"
+	rmdir "$outside"
+	git worktree remove --force "$linked"
+	git checkout -q -f main
+	git branch -q -D selftest-moved
+	reset_copy
+}
+
+# --- What the hook shows (task 067, item 2) --------------------------------------------------
+# clean_output <label> <text>: the output of the last push has the text, and no control
+# character nor one that changes the direction of the text (file: $log).
+clean_output() {
+	if LC_ALL=C grep -q -e "$(printf '[\001-\010\013-\037\177]')" -e "$(printf '\302[\200-\237]')" \
+		-e "$(printf '\342\200[\252-\256]')" -e "$(printf '\342\201[\246-\251]')" "$log"; then
+		bad "hook, $1: a control character reached the output"
+		LC_ALL=C od -c "$log" | head -n 40 | sed 's/^/    | /'
+	elif ! grep -qF -- "$2" "$log"; then
+		bad "hook, $1: the output lacks \"$2\""
+		show_log
+	else
+		ok "hook, $1: no control character in the output, which shows $2"
+	fi
+}
+
+case_hook_output() {
+	hook_setup
+	echo "selftest: hook, nothing from a commit or a ref controls the terminal"
+	stub_base
+	# Written with a backslash: echo of /bin/sh would turn them into the characters.
+	written='esc \033[31mRED\033[0m bel \007 \c end'
+	broken=$(stub_commit "$stub" "$written" broken)
+	expect_blocked "title with escapes written in it" "failed on $broken" origin "$broken:refs/heads/main"
+	clean_output "title with escapes written in it" "($written)"
+	# The characters themselves: ESC, BEL, CR, C1 CSI, U+202E, U+2066.
+	raw=$(printf 'raw \033[31m \007 \r c1 \302\233 rlo \342\200\256 lri \342\201\246 \303\251 end')
+	broken=$(stub_commit "$stub" "$raw" broken)
+	expect_blocked "title with control characters" "failed on $broken" origin "$broken:refs/heads/main"
+	clean_output "title with control characters" "$(printf 'c1 ? rlo ? lri ? \303\251 end')"
+	# A ref: Git shows its name too, so only the lines of the hook count.
+	ref=$(printf 'refs/tags/a\342\200\256b')
+	if ! push origin "$stub:$ref"; then
+		bad "hook, ref with U+202E: the push did not go through"
+		show_log
+	fi
+	grep '^pre-push:' "$log" >"$work/hook-lines" || true
+	mv "$work/hook-lines" "$log"
+	clean_output "ref with U+202E" "refs/tags/a?b"
+	git --git-dir="$work/remote.git" update-ref -d "$ref"
+	# The output of make check, which prints what the files of the commit hold.
+	printf '\t@printf "made \\033[31m \\302\\233 by the commit\\n"; exit 1\n' >>Makefile
+	git add Makefile
+	git commit -q -m "selftest: check that prints control characters"
+	expect_blocked "output of make check" "make check failed on" origin HEAD:main
+	clean_output "output of make check" "made ?[31m ? by the commit"
+	reset_copy
+}
+
+# --- The first push of main (task 067, item 4) -----------------------------------------------
+# A history whose first commit has no make check, as the one of this repository.
+case_hook_first_push() {
+	hook_setup
+	echo "selftest: hook, the first push of main to a remote without main"
+	stub_base
+	first=$(git commit-tree "$(git mktree </dev/null)" -m "first, without make check")
+	second=$(stub_commit "$first" "second")
+	empty=$work/empty.git
+	git init -q --bare "$empty"
+	for published in no yes; do
+		if [ "$published" = yes ]; then
+			git update-ref refs/remotes/origin/main "$second"
+			want="already in origin/main, and a published main is never rewritten"
+		else
+			want="never a commit that is already in the main of a remote"
+		fi
+		expect_blocked "first push of main, published: $published" "$want" "$empty" "$second:refs/heads/main"
+		if ! grep -q "has no main to compare with, so every commit of the history is checked" "$log"; then
+			bad "hook, first push of main: the output does not say that the whole history is checked"
+			show_log
+		fi
+		if [ "$published" = yes ] && grep -qE 'amend|git rebase' "$log"; then
+			bad "hook, first push of main: the message suggests to rewrite a published commit"
+			show_log
+		fi
+	done
+	if [ -n "$(git --git-dir="$empty" for-each-ref)" ]; then
+		bad "hook, first push of main: a ref reached the remote"
+	fi
+	rm -rf "$empty"
+	git fetch -q origin
+	reset_copy
 }
 
 # --- go.work that Git ignores (task 060, item 5) ----------------------------------------------

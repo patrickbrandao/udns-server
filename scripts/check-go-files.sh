@@ -108,7 +108,7 @@ to_relative() {
 		case $p in
 		"$root"/*) printf '%s\n' "${p#"$root"/}" ;;
 		*)
-			echo "orphans: go list gave $p, outside $root" >&2
+			printf 'orphans: go list gave %s, outside %s\n' "$p" "$root" >&2
 			exit 1
 			;;
 		esac
@@ -129,11 +129,11 @@ if [ -s "$work/unexpected" ]; then
 	echo "orphans: these Go files are built by none of the checked Linux platforms:" >&2
 	while IFS= read -r f; do
 		if grep -qxF -- "$f" "$work/here"; then
-			echo "  $f (only this machine, $hostos/$hostarch, builds it)" >&2
+			printf '  %s (only this machine, %s, builds it)\n' "$f" "$hostos/$hostarch" >&2
 		elif grep -qxF -- "$f" "$work/ignored"; then
-			echo "  $f (a build constraint excludes it on every checked platform)" >&2
+			printf '  %s (a build constraint excludes it on every checked platform)\n' "$f" >&2
 		else
-			echo "  $f (go list ./... does not see its folder)" >&2
+			printf '  %s (go list ./... does not see its folder)\n' "$f" >&2
 		fi
 	done <"$work/unexpected"
 	echo "orphans: the product runs only on Linux (D-0027): build each file for Linux, or remove it" >&2

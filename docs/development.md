@@ -166,15 +166,15 @@ runs `make`, so it uses only what no variable can replace there: `set`, `exec`, 
 These are equivalent to not running the verification, and are outside what it covers (D-0053, "Limite da verificação
 local"); the integration service of D-0033, still to be decided, is what would cover them:
 
-- `git push --no-verify`, and `core.hooksPath` naming another folder, also when set through `GIT_CONFIG_*` or `git -c`;
-- a `GIT_DIR` with a `GIT_WORK_TREE` that names another folder, with which Git runs another hook. Since `make hooks`
-  stores an absolute path, Git runs the same hook with them; the limit stays for a clone whose `core.hooksPath` is
-  still relative (`git config core.hooksPath` shows it);
+- `git push --no-verify`, and `core.hooksPath` naming another folder, also when set through `GIT_CONFIG_*`, `git -c`
+  or the `config.worktree` of one worktree, which replaces the setting in that worktree only (`make hooks` notices it
+  only in the worktree where it runs);
+- `git send-pack`, which runs no hook;
 - `make -f other.mk check`, and a `GNUmakefile` that is not versioned (`make` reads it instead of the `Makefile`);
 - a fake program in `PATH`;
 - configuration files in `HOME`: `~/.npmrc`, `~/.gitconfig`, `~/.docker`;
 - a deliberate change to the files that the verification uses and that do not come from the commit: the installed
-  `.githooks/pre-push`, which is the one of the main working tree, and `.tools/`;
+  `.githooks/pre-push`, which is the one of the main working tree ([below](#the-pre-push-hook)), and `.tools/`;
 - `-v` (`--version`) and, with GNU make 4, `-h` (`--help`), on the command line or in `MAKEFLAGS`: `make` handles them
   before it reads any makefile, so the `Makefile` never sees them. It prints its version or its usage and ends with
   exit code 0, without the line `check: all steps passed` (the pre-push hook requires the line, and starts `make`
@@ -258,7 +258,7 @@ skips it). The step fails if any item fails for any service:
 | Part | Checks |
 |---|---|
 | Static | The `Dockerfile` has no parser directive (`# escape=`, `# syntax=`, `# check=` or any comment of that shape at the top of the file, where Docker reads them: the first lines, up to the first one that has not that shape; a space outside ASCII after the `#`, such as U+00A0, counts as a space, as it does for Docker), `SHELL`, `ONBUILD`, heredoc, continuation followed by a blank line or a comment, backslash at the end of a line without a space before it, quote or backslash in the paths of `COPY` and `ADD`, tab, control character, or character outside ASCII outside comments; its instructions are exactly those of `wantDockerfile` (`test/containers/dockerfile_want_test.go`), line by line and spaces included (only comments and blank lines between instructions may differ); every base image of the `Dockerfile` is pinned by digest; the stage `test` is exactly `FROM source AS test`, `USER 10001:10001` and the `RUN` of `go vet ./... && go test -count=1 ./...` written in the test (no `-run`, `-short`, `-skip`, `-list`, package list, `\|\| true`, `;` or `echo`), the stage `source` copies `cmd/`, `internal/` and `web/`, and no instruction sets `GOFLAGS` or `GOENV` or runs `go env -w`; every `COPY` of the last stage to the binary or its folder comes from a stage built on top of the stage `test` with no `COPY` or `ADD` after it, and the binary is the last thing written there; the last stage has one `HEALTHCHECK`, `CMD ["/usr/local/bin/udns-server", "healthcheck"]`, with `--interval=10s --timeout=5s --start-period=10s --start-interval=1s --retries=3`; each line of the speed block of `.dockerignore` (the paragraph after the allowlist: `**/node_modules`, `**/.cache`, `**/.git`, in any order) has its folder line (`**/node_modules/**`) after the last exception with a wildcard, and the allowlist paragraph holds only `*` and exceptions; no secret has a value in `.env`; the `DEV_*` limits of `.env` are the values of specs/003; every secret variable of the Compose files is `${VAR:?message}`, and without each of the three secrets `docker compose config` fails and names it; `docker compose config` gives every service the limits of specs/003 (1 CPU, 256 MB equal to the memory with swap, 256 processes, 4096 and 8192 open files), no health check other than the one of specs/003 and no other timing, a read-only root, user `10001:10001`, `cap_drop: [ALL]`, `no-new-privileges`, `ipc: none`, tmpfs `/run` and `/tmp` with `noexec,nosuid,nodev`, the `local` log driver with 3 files of 10 MB, and ports only on `127.0.0.1`, above 1024 |
-| Build context | In a copy of the repository, files that Git ignores (keys, certificates, `.env.local`, databases, `logs/`, `.grill/`, `.netrc`, SSH keys and others, also in upper case and with a suffix such as `.bak`) and files that Git versions (`x.md`, `x.yaml`) are planted in `cmd/`, `internal/`, `internal/config/`, `web/`, `web/src/`, `docs/`, `docs/sub/`, `deploy/`, `deploy/dev/` and `deploy/examples/`; files that an exception of `.dockerignore` would let back in (`id_rsa.pub`, `bait.go`, `x.key.go`, also deeper) are planted in `node_modules/`, `.cache/` and `.git/` of `cmd/`, `internal/`, `web/` and `web/src/`, and in `web/dist/` and `web/coverage/`. The whole build context is exported to a folder (`docker buildx build --output type=local` of a Dockerfile that only copies it, no image) and the `source` stage of the `Dockerfile` is listed: no file that Git ignores, and none of those folders, may reach either, and outside `cmd/`, `internal/` and `web/` both must hold exactly `go.mod`, `go.sum`, `deploy/dev/config.yaml`, `deploy/examples/config.yaml` and `docs/logging.md`; both hold every Go test file that Git lists in `cmd/`, `internal/` and `web/` |
+| Build context | In a copy of the repository, files that Git ignores (keys, certificates, `.env.local`, databases, `logs/`, `.grill/`, `.netrc`, SSH keys and others, also in upper case and with a suffix such as `.old`) and files that Git versions (`x.md`, `x.yaml`) are planted in `cmd/`, `internal/`, `internal/config/`, `web/`, `web/src/`, `docs/`, `docs/sub/`, `deploy/`, `deploy/dev/` and `deploy/examples/`; files that an exception of `.dockerignore` would let back in (`id_rsa.pub`, `bait.go`, `x.key.go`, also deeper) are planted in `node_modules/`, `.cache/` and `.git/` of `cmd/`, `internal/`, `web/` and `web/src/`, and in `web/dist/` and `web/coverage/`. The whole build context is exported to a folder (`docker buildx build --output type=local` of a Dockerfile that only copies it, no image) and the `source` stage of the `Dockerfile` is listed: no file that Git ignores, and none of those folders, may reach either, and outside `cmd/`, `internal/` and `web/` both must hold exactly `go.mod`, `go.sum`, `deploy/dev/config.yaml`, `deploy/examples/config.yaml` and `docs/logging.md`; both hold every Go test file that Git lists in `cmd/`, `internal/` and `web/` |
 | Test stage | The stage `test` is built again without the build cache of that stage (`docker buildx build --target test --no-cache-filter test --output type=cacheonly`, no image): every package of `cmd/`, `internal/` and `web/` that has tests for Linux (`go list`) prints `ok`, with no `[no tests to run]` and no `[no test files]`. The step image-test of `make check` does not see these lines when the stage comes from the cache |
 | Image | `Config.User` is `10001:10001` and `Config.Healthcheck` runs `udns-server healthcheck` with the timing above; `docker export` shows no shell, no program other than the binary, the binary `0555` and owned by root, and `/data` owned by the service user; `udns-server config check` with `--env-file .env` accepts the environment |
 | Running group | The three servers become `healthy` within 30 seconds of their start; `docker inspect` shows the limits of specs/003 and the options in `HostConfig`, the health check of specs/003 with the timing above in `Config.Healthcheck` and ports only on `127.0.0.1`, above 1024 |
@@ -298,12 +298,15 @@ out, and the failure names what is missing.
 - `TestWantDockerignore` reads `wantDockerignore` as Docker does, and tries examples of each family of files that must
   stay out: local configuration (`.env`), secrets and credentials, private keys, certificates, databases, dumps and
   backups, logs (these in lower and upper case) and `.git` in `cmd/`, `internal/` and `web/`, also as folders with code
-  files in them; `.env.local`, `master.key`, `data/`, `volumes/`, `backups/`, `.git/` and `tmp/` in the root; and the
-  `.env.local` of `web/` and `deploy/dev/`. A family taken out fails it, and so does an exception for one of those
-  paths or too wide (`!tmp`, `!cmd/**/*.key`); the exception of a test file, by its full path, does not. The examples
-  (`protectedSources` and `protectedPaths` in `test/containers/checks_test.go`) stand for each family and are not a
-  second copy of the list: a new pattern needs none, and removing a less common name of a family (`*.pk8`) shows only
-  in the review of `wantDockerignore`.
+  files in them, both directly in those folders and one folder deeper; `.env.local`, `master.key`, `data/`,
+  `volumes/`, `backups/`, `.git/` and `tmp/` in the root; and the `.env.local` of `web/` and `deploy/dev/`. A family
+  taken out fails it, and so does an exception for one of those paths or too wide (`!tmp`, `!cmd/**/*.key`); the
+  exception of a test file in `testdata/`, by its full path, does not. The examples (`protectedSources` and
+  `protectedPaths` in `test/containers/checks_test.go`) stand for each family and are not a second copy of the list: a
+  new pattern needs none, and removing a less common name of a family (`*.pk8`) shows only in the review of
+  `wantDockerignore`. It refuses a pattern that it may not read as Docker does: one with `\`, `{`, `|`, `}` or `^`,
+  with `**` next to other text in a name, or with anything but letters, digits, `_`, `.` and ranges such as `a-z`
+  between brackets.
 
 No other file with exclusions may be in the root of the repository, versioned or not: Docker reads
 `Dockerfile.dockerignore` instead of `.dockerignore`. `TestRepositoryFiles` refuses any name that ends in
@@ -347,9 +350,9 @@ The image is downloaded on first use. If Docker is not running, the step fails w
 
 The minimum is 90% in `internal/dns`, `internal/dnssec`, `internal/server`, `internal/store`, `internal/sync` and
 `internal/auth`, including their subpackages, and 70% in every other package. It is measured on Linux: every file
-that Linux builds counts with its Linux coverage, and a file that Linux does not build (such as `*_darwin.go`) counts
-with its coverage on this machine. The table printed by the step says `linux+local` for packages that have such
-files. A package without tests counts as 0% covered, so a package whose files all build only on Linux cannot escape
+that Linux builds counts with its Linux coverage. A file that Linux does not build (such as `*_darwin.go`) fails the
+step `orphans` before, on macOS and on Linux. As a second barrier, for an exception in that step, such a file would
+count with its coverage on this machine, and the table would say `linux+local` for its package. A package without tests counts as 0% covered, so a package whose files all build only on Linux cannot escape
 the minimum. A package without statements, such as one with only constants, is skipped.
 
 ## The pre-push hook
@@ -362,10 +365,27 @@ path of the `.githooks/` of the main working tree (the folder that holds `.git/`
   without a check and without a word;
 - linked worktrees (`git worktree add`) share the configuration, so one `make hooks` covers all of them, those that
   exist and the next ones, and removing any of them changes nothing. All of them run the hook of the main working
-  tree, as it is checked out there: update it (`git pull`) to get a new version of the hook. The scripts and the
-  `Makefile` of the check are always those of each pushed commit;
+  tree, as it is checked out there: update it (`git pull`) to get a new version of the hook. With a commit checked
+  out there that has no `.githooks/pre-push`, Git sends from every worktree without a check and without a word; with a
+  changed hook there, every worktree runs the changed one. So keep the main working tree on `main`. The scripts and
+  the `Makefile` of the check are always those of each pushed commit;
 - after moving the repository to another folder, run `make hooks` again: the stored path would name nothing, and Git
-  would send without the hook. To see what is stored: `git config core.hooksPath`.
+  would send without the hook. A copy of the repository (`cp -R`) keeps the path of the original and runs its hook,
+  which looks for the commits in the original and blocks those that only the copy has: run `make hooks` in the copy
+  too. To see what is stored: `git config core.hooksPath`.
+
+Push by hash, and do not worry about what else happens in the repository during the check:
+
+```sh
+git push origin "$(git rev-parse HEAD)":main
+```
+
+Over HTTP, the case of GitHub, Git resolves the source of the push again after the hook: with `git push origin
+HEAD:main`, a commit made while `make check` ran would be sent without a check. So the hook resolves each source again
+before each `make check` and as its last act, and blocks the push when `HEAD`, the branch or the expression no longer
+names the checked commit, whatever the remote: push again. Between the end of the hook and the program of Git that
+talks to the remote there is still an instant that no hook can cover; a push by hash does not have it, since a hash
+always names the same commit.
 
 Every commit that the remote does not have is checked, not only the last one: from the oldest to the newest, parents
 first, each once per push, stopping at the first that fails, which the message names. A later commit that repairs a
@@ -382,14 +402,24 @@ Before each push, the hook:
 2. takes the repository from its own location (the folder above `.githooks/`), and runs Git without the system and
    global configuration, without `core.attributesFile` and the attributes of the system and of `HOME`, without hooks
    or fsmonitor, and without replaced objects (`git replace`) or grafts, which could hide a commit;
-3. lists the commits that the remote does not have, as in the table below, and checks out each one in a clean
+3. asks the remote for its `main` (`git ls-remote`), when the push has a tag or a branch other than `main`:
+   `<remote>/main` of your repository may be old, changed, or of another remote, so it takes no part. If someone else
+   sent commits to it, their objects are fetched, and no ref of yours changes. This is the only step that reads your
+   Git configuration, for the credentials; besides the variables of step 1, it takes only `SSH_AUTH_SOCK`. With
+   credentials that only a variable gives (`GIT_SSH_COMMAND`, `GIT_ASKPASS`), put them in the configuration
+   (`core.sshCommand`, `credential.helper`): without an answer, the push is blocked;
+4. lists the commits that the remote does not have, as in the table below, and checks out each one in a clean
    temporary copy under `.cache/` (a shared clone, which reuses the objects of the repository), then compares every
    file of the copy with the commit (`git ls-tree`): the same names, the same contents (`git hash-object
    --no-filters`), the same executable bit, and no other file. A difference blocks the push;
-4. links `.tools` in the copy to `.tools/` of the working tree from which you push, so the tools never come from the
+5. links `.tools` in the copy to `.tools/` of the working tree from which you push, so the tools never come from the
    environment nor from the commit (a commit that versions `.tools` is blocked), and runs `make check` there: the
    `Makefile` and the scripts of the copy, that is, of the commit, never those of the working tree;
-5. blocks the push unless `make check` ends with success and prints `check: all steps passed`.
+6. blocks the push unless `make check` ends with success and prints `check: all steps passed`.
+
+What the hook shows, with the output of `make check`, has a `?` in the place of each control character and of each
+invisible character or one that changes the direction of the text, since titles, refs and file names come from the
+commits.
 
 So uncommitted changes and untracked files never make a push pass, not even a changed `scripts/check-env.sh` or
 `Makefile`: a commit that only compiles with a file you forgot to add is blocked. `git push origin other:main` checks
@@ -402,19 +432,25 @@ the main one when the push comes from outside (`GIT_DIR`).
 | Pushed ref | What the hook does |
 |---|---|
 | `main`, updated | `make check` on each commit that is not in the history of the `main` that the remote reports. Commits that the remote has in another branch are checked again, since a tag on any commit of `main` counts as checked |
-| another branch, created or updated | `make check` on each commit that is neither in the history of what the remote reports for that branch nor in `<remote>/main` as last fetched, and always on the commit that the branch points to |
-| a ref whose commit in the remote is not here | blocks for `main` (run `git fetch`); for another branch or a tag, which only a forced push gets this far, checks every commit that is not in `<remote>/main` |
+| another branch, created or updated | `make check` on each commit that is neither in the history of what the remote reports for that branch nor in the `main` that the remote has now, and always on the commit that the branch points to |
+| a ref whose commit in the remote is not here | blocks for `main` (run `git fetch`); for another branch or a tag, which only a forced push gets this far, checks every commit that is not in the `main` of the remote |
 | `main`, rewritten (forced push) | blocks: the history of `main` is never rewritten |
 | `main`, deleted | blocks |
 | another branch, deleted | allows |
-| a tag on a commit already in `<remote>/main` | allows without a new check: the commit was checked when it was sent to `main` |
-| any other tag | `make check` on each commit that is neither in `<remote>/main` nor in what the remote reports for that tag |
+| a tag on a commit already in the `main` of the remote | allows without a new check: the commit was checked when it was sent to `main` |
+| any other tag | `make check` on each commit that is neither in the `main` of the remote nor in what the remote reports for that tag |
 | a tag, deleted | allows |
 | anything else (notes, other namespaces) | blocks |
 | any ref, from a shallow clone that lacks part of those commits | blocks: run `git fetch --unshallow` |
 
-When nothing is known about the remote (it has no `main` yet, or the push names a URL that no configured remote has),
-every commit of the history is checked, which takes hours: add the remote and run `git fetch` before the first push.
+### The first push of main
+
+A remote without `main` has nothing that counts as checked, so the hook checks every commit of the history. With the
+history of this project, that push cannot pass: the first commits are older than `make check`, so the first of them
+already fails. `git fetch` does not help, since there is nothing to fetch, and the published history of `main` is never
+rewritten to make it pass. The hook has no exception for this. To have the project in another remote, create it there
+from the existing one, with the fork or import function of the platform. From then on the remote has `main`, and the hook
+checks only the new commits.
 
 Never skip the hook with `git push --no-verify`: a change that fails `make check` must not reach `main`.
 

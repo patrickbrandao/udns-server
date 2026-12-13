@@ -13,7 +13,9 @@
 #     of scripts/check-env.sh (PATH, HOME, the Docker engine, the proxies...; the list is
 #     repeated below and test/check/selftest.sh compares the two), through /usr/bin/env -i.
 #     Until then it uses only exec, exit and parameter expansion. A third argument, which Git
-#     never passes (it passes the remote and its URL), tells the second start from the first;
+#     never passes (it passes the remote and its URL), tells the second start from the first.
+#     Two values go along as arguments, not as variables: GIT_DIR, only to resolve again the
+#     sources of the push, and SSH_AUTH_SOCK, only to ask the remote for its main;
 #   - the repository is the one of the folder of this file (.githooks/..), not the one that
 #     GIT_DIR or GIT_WORK_TREE would name, and Git runs without the system and global
 #     configuration, without core.attributesFile, filters of the configuration, hooks and
@@ -27,9 +29,23 @@
 #     what came through another branch is checked again, since a tag on any commit of main
 #     counts as checked;
 #   - for another branch or a tag, the history of the commit that the remote reports for that
-#     ref, when it is here, and that of <remote>/main as last fetched.
-# The commit that a branch points to is always checked, even when the remote has it. Nothing
-# known about the remote (a new main, a push to a URL that no remote has) means the whole history.
+#     ref, when it is here, and that of the main of the remote, which the hook asks for
+#     (git ls-remote; task 067). <remote>/main of this repository takes no part: it may be old,
+#     changed by hand, or of another remote. This question is the only command of the hook that
+#     reads the configuration of the user, for the credentials; without an answer, the push is
+#     blocked.
+# The commit that a branch points to is always checked, even when the remote has it. A remote
+# without main has nothing that counts as checked, so the whole history is checked.
+#
+# Over HTTP, Git hands the source of the push by name (HEAD, a branch, an expression) to another
+# program, which resolves it again after the hook: what another command committed meanwhile
+# would go in the place of the checked commit. So, before each check and as its last act, the
+# hook resolves every source again and blocks when one changed (task 067). What is left is the
+# instant between the end of the hook and that program; a push by hash has no such instant:
+# git push origin <hash>:main.
+#
+# Whatever the hook shows passes through printable: titles, refs, paths and the output of
+# make check come from the commit or from the remote, and may carry sequences for the terminal.
 #
 # Each of those commits is checked out in a clean temporary copy under .cache/ (a shared clone,
 # which reuses the objects of this repository), so uncommitted changes and untracked files of
@@ -48,17 +64,17 @@
 #   main, rewritten (forced)     blocked: the history of main is never rewritten
 #   main, deleted                blocked
 #   other branch, deleted        allowed: nothing to check
-#   tag on a commit already in <remote>/main
+#   tag on a commit already in the main of the remote
 #                                allowed without a new check: that commit was checked when
 #                                it was sent to main
 #   other tag                    make check on each commit that the remote lacks
 #   tag deleted                  allowed
 #   anything else (notes, ...)   blocked
 #
-# Outside of what the hook covers (D-0053): git push --no-verify, and whatever makes Git run
-# another file as the hook, or none (core.hooksPath, also through GIT_CONFIG_*; a relative one,
-# with a GIT_DIR and GIT_WORK_TREE that name another folder); a change to the installed copy of
-# this file or to .tools/ in the working tree.
+# Outside of what the hook covers (D-0053): git push --no-verify, git send-pack, which runs no
+# hook, and whatever makes Git run another file as the hook, or none (core.hooksPath, also
+# through GIT_CONFIG_* or the config.worktree of one worktree); a change to the installed copy
+# of this file, also by checking out another commit in the main working tree, or to .tools/.
 
 case $# in
 2)
@@ -81,19 +97,20 @@ case $# in
 		${no_proxy+"no_proxy=$no_proxy"} \
 		${GOPROXY+"GOPROXY=$GOPROXY"} \
 		${CHROME_PATH+"CHROME_PATH=$CHROME_PATH"} \
-		GOENV=off GOWORK=off /bin/sh "$0" "$1" "$2" udns-pre-push-clean-environment
+		GOENV=off GOWORK=off /bin/sh "$0" "$1" "$2" udns-pre-push-clean-environment \
+		"${GIT_DIR-}" "${SSH_AUTH_SOCK-}"
 	;;
-3)
+5)
 	case $3 in
 	udns-pre-push-clean-environment) ;;
 	*)
-		echo "pre-push: push blocked: unexpected arguments" >&2
+		printf 'pre-push: push blocked: unexpected arguments\n' >&2
 		exit 1
 		;;
 	esac
 	;;
 *)
-	echo "pre-push: push blocked: Git passes two arguments to the hook, not $#" >&2
+	printf 'pre-push: push blocked: Git passes two arguments to the hook, not %s\n' "$#" >&2
 	exit 1
 	;;
 esac
@@ -101,15 +118,42 @@ esac
 # From here on, the environment holds only the variables above.
 set -eu
 
-remote=$1
 url=$2
+push_git_dir=$4
+ssh_auth_sock=$5
 zero=0000000000000000000000000000000000000000
 main_ref=refs/heads/main
 
+# printable: copies its input, line by line as it comes, with a "?" in the place of what a
+# terminal does not show as it is: control characters (C0 but tab and newline, DEL, C1), the
+# ones that change the direction of the text (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to
+# U+2069), the line separators U+2028 and U+2029, and the invisible ones (U+00AD, U+200B to
+# U+200D, U+2060 to U+206F, U+FEFF, U+E0000 to U+EFFFF). Byte by byte, in UTF-8. It replaces
+# instead of removing, so that what is around cannot join into another sequence.
+not_printable=$(printf '%b' 's/[\0001-\0010\0013-\0037\0177]/?/g
+s/\0302[\0200-\0237\0255]/?/g
+s/\0330\0234/?/g
+s/\0342\0200[\0213-\0217\0250-\0256]/?/g
+s/\0342\0201[\0240-\0257]/?/g
+s/\0357\0273\0277/?/g
+s/\0363\0240[\0200-\0277][\0200-\0277]/?/g')
+printable() {
+	LC_ALL=C sed -u -e "$not_printable"
+}
+
+# say <text>: a message of the hook. Never echo, which the /bin/sh of macOS and dash make
+# interpret backslashes: a title with \033 written in it would reach the terminal as ESC.
+say() {
+	printf '%s\n' "$1" | printable >&2
+}
+
 block() {
-	echo "pre-push: push blocked: $1" >&2
+	say "pre-push: push blocked: $1"
 	exit 1
 }
+
+# The name of the remote, or the URL when the push gives one: without its user and password.
+remote=$(printf '%s\n' "$1" | sed 's|^\([A-Za-z][A-Za-z0-9+.-]*://\)[^/]*@|\1|')
 
 # The repository is the one of the folder above the one of this file: Git runs the hook as
 # <hooks path>/pre-push.
@@ -146,18 +190,70 @@ if top=$(git_clean rev-parse --path-format=absolute --show-toplevel 2>/dev/null)
 	push_tree=$(cd "$top" && pwd -P)
 fi
 
-# The main of the remote as last fetched, or nothing. A push to a URL uses the remote that has
-# this URL.
-tracking=$(git_root rev-parse --verify --quiet "refs/remotes/$remote/main^{commit}") || tracking=""
-if [ -z "$tracking" ]; then
-	for r in $(git_root remote); do
-		if git_root remote get-url --push --all "$r" 2>/dev/null | grep -qxF -- "$url"; then
-			tracking=$(git_root rev-parse --verify --quiet "refs/remotes/$r/main^{commit}") || tracking=""
-			[ -z "$tracking" ] || remote=$r
-			break
-		fi
-	done
+# The .git folder of the push, where its sources are resolved: HEAD is of one working tree. Git
+# leaves in GIT_DIR the one it was given; otherwise it is the one of the current folder.
+if [ -n "$push_git_dir" ]; then
+	push_git_dir=$(git_clean --git-dir="$push_git_dir" rev-parse --absolute-git-dir) ||
+		block "cannot read the repository of the push"
+else
+	push_git_dir=$(git_clean rev-parse --absolute-git-dir) || block "cannot read the repository of the push"
 fi
+
+# check_sources: blocks when a source of the push (a line of sources: <hash> <remote ref>
+# <source>) no longer names the object that Git gave to the hook.
+sources=""
+check_sources() {
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		sha=${line%% *}
+		line=${line#* }
+		ref=${line%% *}
+		source=${line#* }
+		now=$(git_clean --git-dir="$push_git_dir" rev-parse --verify --quiet --end-of-options "$source" 2>/dev/null) ||
+			now="nothing"
+		if [ "$now" != "$sha" ]; then
+			block "$source now names $now, and no longer $sha, the commit of this push: another command changed it meanwhile, and Git could send what was not checked. Push again; by hash, a later change does not matter: git push $remote $sha:$ref"
+		fi
+	done <<EOF
+$sources
+EOF
+}
+
+# is_hash <text>: true for a whole object name.
+is_hash() {
+	case $1 in
+	*[!0-9a-f]*) return 1 ;;
+	esac
+	[ "${#1}" -eq "${#zero}" ]
+}
+
+# git_remote <git arguments...>: Git that talks to the remote of the push, from the folder of the
+# push (the URL may be relative). It needs the credentials, so it reads the configuration of
+# the user, but no variable of the shell other than those above and SSH_AUTH_SOCK.
+git_remote() {
+	env GIT_DIR="$push_git_dir" ${ssh_auth_sock:+SSH_AUTH_SOCK="$ssh_auth_sock"} \
+		git -c core.hooksPath=/dev/null -c maintenance.auto=false -c gc.auto=0 "$@" </dev/null
+}
+
+# ask_main sets remote_main to the commit of main in the remote, or to nothing when the remote
+# has no main. Asked once, and only for a push that needs it.
+remote_main=""
+asked=""
+ask_main() {
+	[ -z "$asked" ] || return 0
+	asked=1
+	answer=$(git_remote ls-remote -- "$url" "$main_ref" 2>&1) ||
+		block "cannot ask $remote for its main, which says what was already checked (the hook uses the credentials of the Git configuration, not those of variables such as GIT_SSH_COMMAND): $answer"
+	remote_main=$(printf '%s\n' "$answer" | sed -n "s|^\([0-9a-f]*\)	$main_ref\$|\1|p")
+	[ -n "$remote_main" ] || return 0
+	is_hash "$remote_main" || block "$remote gave an answer that is not a commit for its main"
+	# Someone else may have sent commits: their objects come too, and no ref here changes.
+	if ! git_root cat-file -e "$remote_main^{commit}" 2>/dev/null; then
+		answer=$(git_remote fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules "$url" "$main_ref" 2>&1) || true
+		git_root cat-file -e "$remote_main^{commit}" 2>/dev/null ||
+			block "main of $remote is at $remote_main, which is not here; run git fetch: $answer"
+	fi
+}
 
 commits=""
 count=0
@@ -174,20 +270,39 @@ add_commits() {
 	done
 }
 
-# Each stdin line: <local ref> <local sha> <remote ref> <remote sha>
-while read -r _local_ref local_sha remote_ref remote_sha; do
+# Each stdin line: <source> <local sha> <remote ref> <remote sha>. The source is what git push was
+# given: an expression such as HEAD^{/some title} has spaces, and text chosen by whoever wrote
+# the title. The other three never have any, so they are the last three words. The source of
+# a ref to delete is (delete), which no expression can be.
+while IFS= read -r line || [ -n "$line" ]; do
+	case $line in
+	?*" "*" "*" "*) ;;
+	*) block "Git gave the hook a line that is not <source> <hash> <remote ref> <hash>: $line" ;;
+	esac
+	remote_sha=${line##* }
+	rest=${line% *}
+	remote_ref=${rest##* }
+	rest=${rest% *}
+	local_sha=${rest##* }
+	local_ref=${rest% *}
+	if ! is_hash "$remote_sha" || ! is_hash "$local_sha" || [ -z "$local_ref" ]; then
+		block "Git gave the hook a line that is not <source> <hash> <remote ref> <hash>: $line"
+	fi
 	case $remote_ref in
 	refs/heads/* | refs/tags/*) ;;
 	*) block "$remote_ref is neither a branch nor a tag" ;;
 	esac
 
 	if [ "$local_sha" = "$zero" ]; then
+		[ "$local_ref" = "(delete)" ] || block "$local_ref has no commit for $remote_ref"
 		[ "$remote_ref" = "$main_ref" ] && block "deleting $main_ref"
-		echo "pre-push: $remote_ref: deleted, nothing to check" >&2
+		say "pre-push: $remote_ref: deleted, nothing to check"
 		continue
 	fi
+	sources="$sources$local_sha $remote_ref $local_ref
+"
 
-	commit=$(git_root rev-parse --verify --quiet "$local_sha^{commit}") ||
+	commit=$(git_root rev-parse --verify --quiet "$local_sha^{commit}" 2>/dev/null) ||
 		block "$remote_ref points to $local_sha, which is not a commit"
 
 	if [ "$remote_ref" = "$main_ref" ] && [ "$remote_sha" != "$zero" ]; then
@@ -199,10 +314,11 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 		fi
 	fi
 
+	[ "$remote_ref" = "$main_ref" ] || ask_main
 	case $remote_ref in
 	refs/tags/*)
-		if [ -n "$tracking" ] && git_root merge-base --is-ancestor "$commit" "$tracking"; then
-			echo "pre-push: $remote_ref: $commit is already in $remote/main, checked when it was sent" >&2
+		if [ -n "$remote_main" ] && git_root merge-base --is-ancestor "$commit" "$remote_main"; then
+			say "pre-push: $remote_ref: $commit is already in main of $remote, checked when it was sent"
 			continue
 		fi
 		;;
@@ -215,8 +331,11 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 		old=$(git_root rev-parse --verify --quiet "$remote_sha^{commit}" 2>/dev/null); then
 		known="^$old"
 	fi
-	if [ "$remote_ref" != "$main_ref" ] && [ -n "$tracking" ]; then
-		known="$known ^$tracking"
+	if [ "$remote_ref" != "$main_ref" ] && [ -n "$remote_main" ]; then
+		known="$known ^$remote_main"
+	fi
+	if [ -z "$known" ]; then
+		say "pre-push: $remote_ref: $remote has no main to compare with, so every commit of the history is checked"
 	fi
 	# shellcheck disable=SC2086 # known holds zero or more commits.
 	missing=$(git_root rev-list --topo-order --reverse "$commit" $known) ||
@@ -230,11 +349,12 @@ while read -r _local_ref local_sha remote_ref remote_sha; do
 done
 
 if [ -z "$commits" ]; then
+	check_sources
 	exit 0
 fi
 
 if [ "$count" -gt 1 ]; then
-	echo "pre-push: $count commits to check, from the oldest to the newest" >&2
+	say "pre-push: $count commits to check, from the oldest to the newest"
 fi
 
 # The tools of the working tree of the push (D-0053).
@@ -270,15 +390,15 @@ same_as_commit() {
 		case $mode in
 		100644 | 100755)
 			if [ -L "$f" ] || [ ! -f "$f" ]; then
-				echo "$path is not a regular file in the copy"
+				printf '%s is not a regular file in the copy\n' "$path"
 				return 1
 			fi
 			if [ "$mode" = 100755 ] && [ ! -x "$f" ]; then
-				echo "$path lost its executable bit in the copy"
+				printf '%s lost its executable bit in the copy\n' "$path"
 				return 1
 			fi
 			if [ "$mode" = 100644 ] && [ -x "$f" ]; then
-				echo "$path became executable in the copy"
+				printf '%s became executable in the copy\n' "$path"
 				return 1
 			fi
 			printf '%s\n' "$path" >>"$tree.files"
@@ -286,12 +406,12 @@ same_as_commit() {
 			;;
 		120000)
 			if [ ! -L "$f" ] || [ "$(printf '%s' "$(readlink "$f")" | git_clean hash-object --stdin)" != "$blob" ]; then
-				echo "$path is not the link of the commit in the copy"
+				printf '%s is not the link of the commit in the copy\n' "$path"
 				return 1
 			fi
 			;;
 		*)
-			echo "$path has the mode $mode, which the hook does not check (a submodule?)"
+			printf '%s has the mode %s, which the hook does not check (a submodule?)\n' "$path" "$mode"
 			return 1
 			;;
 		esac
@@ -304,7 +424,7 @@ same_as_commit() {
 	(cd "$c" && find . -path ./.git -prune -o \( -type f -o -type l \) -print) | sed 's|^\./||' | LC_ALL=C sort >"$tree.found"
 	LC_ALL=C sort "$tree.paths" >"$tree.sorted"
 	if ! cmp -s "$tree.sorted" "$tree.found"; then
-		echo "the copy holds other files than the commit:"
+		printf 'the copy holds other files than the commit:\n'
 		diff "$tree.sorted" "$tree.found" | sed -n 's/^[<>] /  /p' | head -n 5
 		return 1
 	fi
@@ -314,13 +434,16 @@ n=0
 for commit in $commits; do
 	copy=$work/$commit
 	n=$((n + 1))
-	# The subject helps to find the commit; without control characters, for the terminal.
-	name="$commit ($(git_root log -1 --no-show-signature --format=%s "$commit" | LC_ALL=C tr -d '\000-\037\177' | cut -c1-72))"
+	check_sources
+	# The subject helps to find the commit.
+	name="$commit ($(git_root -c i18n.logOutputEncoding=UTF-8 log -1 --no-show-signature --format='%<(72,trunc)%s' "$commit" | sed 's/ *$//'))"
 	place=""
 	[ "$count" -eq 1 ] || place=", commit $n of $count"
-	echo "pre-push: running make check on $name$place, in a clean copy of the commit ($copy)" >&2
-	git_clean clone -q --shared --no-checkout "$common" "$copy"
-	git_clean -C "$copy" checkout -q --detach "$commit"
+	say "pre-push: running make check on $name$place, in a clean copy of the commit ($copy)"
+	if ! out=$(git_clean clone -q --shared --no-checkout "$common" "$copy" 2>&1) ||
+		! out=$(git_clean -C "$copy" checkout -q --detach "$commit" 2>&1); then
+		block "cannot make a clean copy of $name: $out"
+	fi
 	if ! diff=$(same_as_commit "$copy" "$commit"); then
 		block "the clean copy of $name is not the commit: $diff"
 	fi
@@ -341,23 +464,29 @@ for commit in $commits; do
 	{
 		rc=0
 		make --no-print-directory -C "$copy" check || rc=$?
-		echo "$rc" >"$rcfile"
-	} 2>&1 | tee "$log"
-	rc=$(cat "$rcfile" 2>/dev/null || echo 1)
+		printf '%s\n' "$rc" >"$rcfile"
+	} 2>&1 | tee "$log" | printable
+	rc=$(cat "$rcfile" 2>/dev/null || printf 1)
 	if [ "$rc" -ne 0 ] || ! grep -qx 'check: all steps passed' "$log"; then
-		echo "" >&2
+		say ""
 		if [ "$rc" -eq 0 ]; then
-			echo "pre-push: make check ended without its line \"check: all steps passed\" on $name$place; push blocked." >&2
+			say "pre-push: make check ended without its line \"check: all steps passed\" on $name$place; push blocked."
 		else
-			echo "pre-push: make check failed on $name$place; push blocked." >&2
+			say "pre-push: make check failed on $name$place; push blocked."
 		fi
-		echo "pre-push: the check ran on the commit alone: uncommitted changes and untracked files" \
-			"were not included. Fix the step marked FAIL above, commit, and push again." >&2
-		if [ "$n" -lt "$count" ]; then
-			echo "pre-push: every commit of a push must pass: a later commit does not make up for this one." \
-				"Put the fix in it (git commit --amend or git rebase), then push again." >&2
+		say "pre-push: the check ran on the commit alone: uncommitted changes and untracked files were not included."
+		published=$(git_root for-each-ref --contains "$commit" --format='%(refname:lstrip=2)' 'refs/remotes/*/main' | head -n 1)
+		if [ -n "$published" ]; then
+			say "pre-push: this commit is already in $published, and a published main is never rewritten: do not change the commit. A remote without main cannot get this history by a push through the hook; see \"The first push of main\" in docs/development.md."
+		else
+			say "pre-push: every commit of a push must pass, and a later one does not make up for this one. Fix the step marked FAIL above in this commit (git commit --amend or git rebase; never a commit that is already in the main of a remote), then push again."
 		fi
 		exit 1
 	fi
 	rm -rf "$copy" "$log" "$rcfile"
 done
+
+# Last, with nothing slow after it: what Git sends over HTTP is what the sources name now.
+cleanup
+trap - EXIT INT TERM
+check_sources

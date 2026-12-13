@@ -7,9 +7,11 @@
 # a container, and on this machine). The product runs only on Linux (D-0027), so Linux is
 # the measurement that counts:
 #   - every file built on Linux is measured by the Linux run only;
-#   - a file that Linux does not build (for example, *_darwin.go) is measured by the local
-#     run, so no package escapes the minimum because its files build on one system only.
-# The packages marked "local" in the table have files measured that way.
+#   - a file that Linux does not build (for example, *_darwin.go) does not get here: the step
+#     [orphans] fails before, on every system (scripts/check-go-files.sh). This script is the
+#     second barrier: it measures such a file by the local run, so that no package would
+#     escape the minimum with an exception in that step. The packages marked "linux+local" in
+#     the table have files measured that way.
 #
 # Packages without statements are skipped. Packages without tests appear in a profile with
 # 0% and fail.

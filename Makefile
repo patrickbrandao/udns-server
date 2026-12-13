@@ -21,9 +21,9 @@
 #
 #   fmt          gofmt on every Go file Git would version
 #   tidy         go mod tidy -diff: go.mod and go.sum must be tidy
-#   orphans      every Go file Git would version is built by one of the checked
-#                platforms (this machine, linux/amd64, linux/arm64, with and without the
-#                tests and the race tag); see scripts/check-go-files.sh
+#   orphans      every Go file Git would version is built for a checked Linux platform
+#                (linux/amd64 and linux/arm64, with the tests, and Linux with the race tag);
+#                a file that only this machine builds fails; see scripts/check-go-files.sh
 #   ignored      no file that Git ignores in cmd/, internal/, web/src/ or test/, except
 #                .DS_Store: git add -A would leave it out without a word; see
 #                scripts/check-ignored.sh (always passes in the clean copy of the hook)
@@ -43,9 +43,9 @@
 #                Docker must be running. Fails as [test] or [test-linux], also when a test
 #                skips without an entry for that run in scripts/test-skips.txt, and when a
 #                package with test files runs no test
-#   coverage     minimum per package, measured on Linux (files that Linux does not build
-#                come from the local run): 90% for internal/{dns,dnssec,server,store,sync,
-#                auth}, 70% for the rest
+#   coverage     minimum per package, measured on Linux: 90% for internal/{dns,dnssec,server,
+#                store,sync,auth}, 70% for the rest. A file that Linux does not build fails
+#                [orphans] before; the local run would measure it, as a second barrier
 #   image-test   docker build --target test: go vet and the tests inside the image build,
 #                with only the files of the build context; no image is created
 #                (scripts/check-image.sh). Docker must be running
@@ -304,8 +304,9 @@ $(GOVULNCHECK):
 $(GITLEAKS):
 	GOBIN=$(@D) $(GO) install github.com/zricethezav/gitleaks/v8@$(GITLEAKS_VERSION)
 
+# Quoted: the folder of the repository may have spaces in its name.
 hooks:
-	@sh $(ROOT)/scripts/check-env.sh /bin/sh $(ROOT)/scripts/install-hooks.sh
+	@sh '$(subst ','\'',$(ROOT))/scripts/check-env.sh' /bin/sh '$(subst ','\'',$(ROOT))/scripts/install-hooks.sh'
 
 # --- Verification --------------------------------------------------------------------
 

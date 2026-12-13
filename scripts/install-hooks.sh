@@ -12,12 +12,13 @@
 #     this script does the same from any working tree.
 #
 # The hook checks the pushed commit with the scripts of that commit, whatever the main working
-# tree has checked out; only the hook itself comes from there. Run make hooks again after
-# moving the repository to another folder.
+# tree has checked out; only the hook itself comes from there: with a commit checked out there
+# that has no hook, or another one, that is what every worktree runs. Run make hooks again after
+# moving or copying the repository to another folder.
 set -eu
 
 die() {
-	echo "hooks: $1" >&2
+	printf 'hooks: %s\n' "$1" >&2
 	exit 1
 }
 
@@ -40,13 +41,13 @@ fi
 git -C "$root" config --local --replace-all core.hooksPath "$main/.githooks"
 
 # Another file (config.worktree) may replace the setting.
-now=$(git -C "$root" config --type=path --get core.hooksPath || echo none)
+now=$(git -C "$root" config --type=path --get core.hooksPath || printf none)
 if [ "$now" != "$main/.githooks" ]; then
 	git -C "$root" config --show-origin --get-all core.hooksPath >&2 || true
 	die "core.hooksPath is $now and not $main/.githooks: remove the other setting above, then run make hooks again"
 fi
 
-echo "hooks: enabled from $main/.githooks, for this repository and all its worktrees (pre-push runs make check on every commit that the remote does not have; never bypass it)"
+printf 'hooks: enabled from %s, for this repository and all its worktrees (pre-push runs make check on every commit that the remote does not have; never bypass it)\n' "$main/.githooks"
 if ! cmp -s "$hook" "$root/.githooks/pre-push"; then
-	echo "hooks: note: $hook differs from the one of $root; update $main (git pull) to use the new one"
+	printf 'hooks: note: %s differs from the one of %s; update %s (git pull) to use the new one\n' "$hook" "$root" "$main"
 fi
