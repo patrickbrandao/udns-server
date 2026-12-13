@@ -6,11 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -387,7 +387,15 @@ func TestCheckHealth(t *testing.T) {
 	if res.Ready || !strings.Contains(res.Error, "invalid metrics.listen") {
 		t.Errorf("invalid: %+v", res)
 	}
-	res = checkHealth(t.Context(), "127.0.0.1:"+strconv.Itoa(freePort(t)), answer)
+	// The local port of an open connection refuses connections, and no other server can take
+	// it meanwhile.
+	var d net.Dialer
+	conn, err := d.DialContext(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	res = checkHealth(t.Context(), conn.LocalAddr().String(), answer)
 	if res.Ready || !strings.Contains(res.Error, "cannot reach") {
 		t.Errorf("refused: %+v", res)
 	}

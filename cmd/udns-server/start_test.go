@@ -97,6 +97,7 @@ func TestServeStopBeforeListen(t *testing.T) {
 		e.signal(syscall.SIGINT)
 		return ulog.New(o)
 	}
+	e.listenAnywhere()
 	listen := e.sys.listen
 	e.sys.listen = func(ctx context.Context, network, address string) (net.Listener, error) {
 		<-ctx.Done() // the signal came before
@@ -163,6 +164,7 @@ func (g *reloadGate) reloadStarted(t *testing.T) {
 
 func newReloadGate(e *testEnv) *reloadGate {
 	g := &reloadGate{entered: make(chan struct{}, 16), release: make(chan struct{}, 16)}
+	e.listenAnywhere() // a second start, on another port, would read the configuration again
 	load := e.sys.load
 	e.sys.load = func(o config.Options) (*config.Config, error) {
 		if g.calls.Add(1) > 1 {

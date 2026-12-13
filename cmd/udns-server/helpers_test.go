@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"os"
 	"slices"
@@ -292,6 +293,21 @@ func freePort(t *testing.T) int {
 	return addr.Port
 }
 
+// flushLimit is how long the server writes the log queues as it ends, as specs/014 says: up
+// to 5 seconds. It is written here, not taken from ulog.FlushTimeout, so that a change of
+// that constant fails the tests of the shutdown (task 062).
+const flushLimit = 5 * time.Second
+
+// listenAnywhere makes serve listen on a free port of its own instead of the one of
+// freePort, which another process may take: for a test that does not use the address, and
+// cannot start serve again on another port.
+func (e *testEnv) listenAnywhere() {
+	listen := e.sys.listen
+	e.sys.listen = func(ctx context.Context, network, _ string) (net.Listener, error) {
+		return listen(ctx, network, "127.0.0.1:0")
+	}
+}
+
 // portAttempts bounds the starts of serve that fail because the port chosen by freePort
 // was taken in the meantime.
 const portAttempts = 5
@@ -329,9 +345,14 @@ func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool)
 	}
 }
 
-// retry replaces the collected outputs with empty ones before a new start, keeping any
-// output that the test set in their place.
+// retry forgets the signals of a start that has ended, so that the test sees only those of
+// the next one, and replaces the collected outputs with empty ones, keeping any output that
+// the test set in their place.
 func (e *testEnv) retry() {
+	e.mu.Lock()
+	e.subs, e.notified, e.ignored, e.events = map[chan<- os.Signal][]os.Signal{}, nil, nil, nil
+	e.sys.park, e.sys.parkOnce = nil, sync.Once{}
+	e.mu.Unlock()
 	stdout, stderr := &syncBuffer{}, &syncBuffer{}
 	if e.sys.stdout == e.stdout {
 		e.sys.stdout = stdout

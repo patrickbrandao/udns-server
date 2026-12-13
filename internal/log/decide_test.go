@@ -332,9 +332,10 @@ func TestUpperCaseOfAnyScript(t *testing.T) {
 }
 
 // TestVerdictOfTheWholeKey checks that the cache and the table of verdicts compare whole keys:
-// of two keys of 65 to 128 bytes that differ only in the last byte, or only in the third, one
-// names a secret and the other does not, and each gets its own verdict, the one of
-// isSecretKey, even when the table looks for the second where it stored the first.
+// of two keys of 65 to 128 bytes that differ only in the last byte, only in the third, or only
+// in one of the middle, one names a secret and the other does not, and each gets its own
+// verdict, the one of isSecretKey, even when the table looks for the second where it stored
+// the first.
 func TestVerdictOfTheWholeKey(t *testing.T) {
 	check := func(first, second string) {
 		if isSecretKey(first) == isSecretKey(second) {
@@ -375,14 +376,21 @@ func TestVerdictOfTheWholeKey(t *testing.T) {
 			check(pair[1], pair[0])
 		}
 	}
+	// With the first and the last 32 bytes equal, and more.
+	for side := 32; 2*side+len("_pin_") <= maxCachedKey; side++ {
+		pad := strings.Repeat("u", side)
+		check(pad+"_pin_"+pad, pad+"_pie_"+pad)
+		check(pad+"_pie_"+pad, pad+"_pin_"+pad)
+	}
 }
 
 // TestLargeRecordStack checks the stack of goroutines that log a record of more than
 // textBudget bytes of text whose keys have verdicts stored: it stays below 6 KiB, as with a
 // query, since the scratch of isSecretKey (about 12 KiB) is on the stack only when a key has
-// no verdict. It takes up to about 2 KiB, and 14 KiB or more when that scratch is in a frame
-// of Log (isSecretKey inlined). Under the race detector, which makes frames larger, the sizes
-// are only logged.
+// no verdict. It was measured at up to 4 KiB, and at 13.9 KiB or more when that scratch is in
+// a frame of Log (isSecretKey inlined). It may be as low as 0: some goroutines take stacks
+// already counted before they started. Under the race detector, which makes frames larger, the
+// sizes are only logged.
 func TestLargeRecordStack(t *testing.T) {
 	l, err := New(Options{Query: []Destination{DestStdout}, Stdout: io.Discard, holdGeneral: make(chan struct{})})
 	if err != nil {
@@ -401,8 +409,9 @@ func TestLargeRecordStack(t *testing.T) {
 		var before, after runtime.MemStats
 		var ready, done sync.WaitGroup
 		release := make(chan struct{})
-		// A collection frees the stacks that are not in use, which the goroutines would take
-		// without growing StackInuse; one while they run would shrink their stacks.
+		// A collection frees stacks that are not in use, which the goroutines would take
+		// without growing StackInuse, but not always all of them; one while they run would
+		// shrink their stacks.
 		runtime.GC()
 		defer debug.SetGCPercent(debug.SetGCPercent(-1))
 		runtime.ReadMemStats(&before)

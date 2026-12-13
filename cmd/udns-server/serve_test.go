@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -165,6 +166,7 @@ func TestServe(t *testing.T) {
 	if err != nil || code != 200 {
 		t.Fatalf("/metrics: %d %v", code, err)
 	}
+	startTime := regexp.MustCompile(`(?m)^udns_process_start_time_seconds .*$`).FindString(body)
 	for _, want := range []string{
 		"udns_ready 1\n",
 		`udns_build_info{version="`,
@@ -222,7 +224,9 @@ func TestServe(t *testing.T) {
 	if !slices.Contains(e.ignored, os.Signal(syscall.SIGPIPE)) {
 		t.Errorf("ignored signals %v, want SIGPIPE (D-0053)", e.ignored)
 	}
-	if _, _, err := httpGet(t, base+"/healthz"); err == nil {
+	// The port is free again, and another server may already answer there: the one of this
+	// test has its own start time.
+	if _, body, err := httpGet(t, base+"/metrics"); err == nil && (startTime == "" || strings.Contains(body, startTime)) {
 		t.Error("the metrics endpoint still answers after shutdown")
 	}
 	if e.stderr.String() != "" {
@@ -612,8 +616,8 @@ func TestServeStuckStdout(t *testing.T) {
 	if code != exitOK {
 		t.Errorf("exit code %d", code)
 	}
-	if elapsed > 10*time.Second || elapsed < ulog.FlushTimeout {
-		t.Errorf("shutdown took %v; want between %v and 10s", elapsed, ulog.FlushTimeout)
+	if elapsed > 10*time.Second || elapsed < flushLimit {
+		t.Errorf("shutdown took %v; want between %v and 10s", elapsed, flushLimit)
 	}
 	waitStderr(t, e, "the logs were not fully written within 5s")
 	waitStderr(t, e, "udns-server serve: log records lost: destination stdout: ")
@@ -635,6 +639,7 @@ func TestServeStuckOutputs(t *testing.T) {
 	t.Cleanup(stuck.unblock)
 	e.sys.stdout = stuck
 	e.sys.stderr = stuck
+	e.listenAnywhere() // startServe cannot read in the stuck outputs that a port was taken
 	_, done := startServe(t, e)
 
 	begin := time.Now()
@@ -645,8 +650,8 @@ func TestServeStuckOutputs(t *testing.T) {
 	if code != exitOK {
 		t.Errorf("exit code %d", code)
 	}
-	if elapsed > 10*time.Second || elapsed < ulog.FlushTimeout {
-		t.Errorf("shutdown took %v; want between %v and 10s", elapsed, ulog.FlushTimeout)
+	if elapsed > 10*time.Second || elapsed < flushLimit {
+		t.Errorf("shutdown took %v; want between %v and 10s", elapsed, flushLimit)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()

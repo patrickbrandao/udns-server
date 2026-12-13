@@ -8,7 +8,11 @@ package main
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -49,6 +54,15 @@ const childStderrWaitEnv = "GO_TEST_UDNS_SERVER_STDERR_WAIT"
 // 053).
 const childLoadsEnv = "GO_TEST_UDNS_SERVER_LOADS"
 
+// childReadyEnv names a file that a child writes once it is ready, with childReadyLine.
+// The file belongs to that child alone, so it tells that the child itself is ready, which
+// an answer of /readyz does not: another server may hold the port (task 062).
+const childReadyEnv = "GO_TEST_UDNS_SERVER_READY"
+
+// childReadyLine returns the content of the file of childReadyEnv: the process that wrote
+// it and the address of its metrics endpoint.
+func childReadyLine(pid int, addr string) string { return strconv.Itoa(pid) + " " + addr + "\n" }
+
 // childLoaded is the line of childLoadsEnv.
 const childLoaded = "test child: configuration read\n"
 
@@ -61,19 +75,28 @@ func TestMain(m *testing.M) {
 			profile = p
 		}
 		marker, wait, loads := os.Getenv(childSubscribedEnv), os.Getenv(childStderrWaitEnv), os.Getenv(childLoadsEnv)
-		if marker == "" && wait == "" && loads == "" {
+		ready := os.Getenv(childReadyEnv)
+		if marker == "" && wait == "" && loads == "" && ready == "" {
 			main()
 			return
 		}
-		os.Exit(runSystem(childSystem(marker, wait, loads == "1"), os.Args[1:]))
+		os.Exit(runSystem(childSystem(marker, wait, loads == "1", ready), os.Args[1:]))
 	}
 	os.Exit(m.Run())
 }
 
 // childSystem returns the system of a child with the changes that its environment
-// asks for: see childSubscribedEnv, childStderrWaitEnv and childLoadsEnv.
-func childSystem(marker, wait string, loads bool) *system {
+// asks for: see childSubscribedEnv, childStderrWaitEnv, childLoadsEnv and childReadyEnv.
+func childSystem(marker, wait string, loads bool, ready string) *system {
 	sys := newSystem(os.Stdout, os.Stderr)
+	if ready != "" {
+		sys.started = func(addr string) {
+			//nolint:gosec // G703: a file in a temporary folder, named by the test that started this child
+			if err := os.WriteFile(ready, []byte(childReadyLine(os.Getpid(), addr)), 0o600); err != nil {
+				os.Exit(99)
+			}
+		}
+	}
 	if wait != "" {
 		d, err := time.ParseDuration(wait)
 		if err != nil {
@@ -155,13 +178,20 @@ func childEnviron(t *testing.T, dataDir, port string, vars map[string]string) []
 }
 
 // startChild starts serve with the given variables, on top of a clean environment
-// without UDNS_* variables, and waits until /readyz answers 200. A nil stdout or stderr
-// is collected in child.stdout or child.stderr. When the port chosen by freePort was
-// taken in the meantime, it starts another child on another port.
+// without UDNS_* variables, and waits until the child is ready and its /readyz answers
+// 200. A nil stdout or stderr is collected in child.stdout or child.stderr. When the port
+// chosen by freePort was taken in the meantime, even by another udns-server, it starts
+// another child on another port.
 func startChild(t *testing.T, vars map[string]string, stdout, stderr *os.File) *child {
 	t.Helper()
+	return startChildOn(t, freePort, vars, stdout, stderr)
+}
+
+// startChildOn is startChild with the function that chooses the port of each attempt.
+func startChildOn(t *testing.T, choosePort func(*testing.T) int, vars map[string]string, stdout, stderr *os.File) *child {
+	t.Helper()
 	for attempt := 1; ; attempt++ {
-		c, ok := tryStartChild(t, vars, stdout, stderr)
+		c, ok := tryStartChild(t, choosePort(t), vars, stdout, stderr)
 		if ok {
 			return c
 		}
@@ -192,14 +222,15 @@ func (c *child) portTaken(t *testing.T) bool {
 	return portTaken(out)
 }
 
-// tryStartChild starts one child, as startChild does. ok is false when the child ended
-// before being ready.
-func tryStartChild(t *testing.T, vars map[string]string, stdout, stderr *os.File) (c *child, ok bool) {
+// tryStartChild starts one child on port, as startChild does. ok is false when the child
+// ended before being ready.
+func tryStartChild(t *testing.T, port int, vars map[string]string, stdout, stderr *os.File) (c *child, ok bool) {
 	t.Helper()
 	c = &child{dataDir: t.TempDir(), done: make(chan struct{})}
-	port := strconv.Itoa(freePort(t))
-	c.url = "http://127.0.0.1:" + port
-	env := childEnviron(t, c.dataDir, port, vars)
+	addr := "127.0.0.1:" + strconv.Itoa(port)
+	c.url = "http://" + addr
+	ready := filepath.Join(t.TempDir(), "ready")
+	env := append(childEnviron(t, c.dataDir, strconv.Itoa(port), vars), childReadyEnv+"="+ready)
 	if dir, ok := vars["UDNS_DATA_DIR"]; ok {
 		c.dataDir = dir
 	}
@@ -233,9 +264,17 @@ func tryStartChild(t *testing.T, vars map[string]string, stdout, stderr *os.File
 		<-c.done
 	})
 
+	// The port may belong to another server, whose /readyz answers 200 too: a signal sent
+	// then found the child before it handled signals, which ended it at once (task 062). So
+	// the child itself says first that it is ready, which it is once it handles signals and
+	// holds the port; only then is the port asked.
+	want := childReadyLine(c.cmd.Process.Pid, addr)
 	waitFor(t, startTimeout, "the child to be ready", func() bool {
 		if c.exited() {
 			return true
+		}
+		if data, err := os.ReadFile(ready); err != nil || string(data) != want {
+			return false
 		}
 		code, _, err := httpGet(t, c.url+"/readyz")
 		return err == nil && code == 200
@@ -302,6 +341,40 @@ func (c *child) serviceLog(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// TestStartChildForeignServer reproduces the review of task 061: the port chosen for a
+// child belongs to another server, which answers 200 to /readyz as the child would. That
+// answer is not taken for the one of the child, which is started again on another port,
+// and gets SIGTERM only once it handles it.
+func TestStartChildForeignServer(t *testing.T) {
+	t.Parallel()
+	var asked atomic.Int32
+	foreign := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { asked.Add(1) }))
+	defer foreign.Close()
+	taken, ok := foreign.Listener.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("address of the other server: %v", foreign.Listener.Addr())
+	}
+	ports := 0
+	c := startChildOn(t, func(t *testing.T) int {
+		t.Helper()
+		if ports++; ports == 1 {
+			return taken.Port
+		}
+		return freePort(t)
+	}, map[string]string{"UDNS_LOG_SERVICE": "stdout"}, nil, nil)
+	if c.url == foreign.URL || ports < 2 || asked.Load() != 0 {
+		t.Errorf("the child is at %s after %d ports, and the other server, at %s, was asked %d times", c.url, ports,
+			foreign.URL, asked.Load())
+	}
+	if code, _ := c.stop(t, syscall.SIGTERM); code != exitOK {
+		t.Errorf("exit code %d (%v), stderr %q", code, c.waitErr, c.stderrText())
+	}
+	out := c.stdout.String()
+	if r := record(t, out, "started"); r == nil || r["pid"] != float64(c.cmd.Process.Pid) || !hasRecord(t, out, "stopped") {
+		t.Errorf("want the started record of process %d and a stopped record:\n%s", c.cmd.Process.Pid, out)
+	}
 }
 
 // TestProcessShutdown stops the real process with SIGTERM and with SIGINT, and checks
@@ -398,8 +471,8 @@ func TestProcessShutdownStuckStdout(t *testing.T) {
 	if code != exitOK {
 		t.Errorf("exit code %d, stderr %q", code, c.stderrText())
 	}
-	if elapsed > shutdownDeadline || elapsed < ulog.FlushTimeout {
-		t.Errorf("shutdown took %v; want between %v and %v", elapsed, ulog.FlushTimeout, shutdownDeadline)
+	if elapsed > shutdownDeadline || elapsed < flushLimit {
+		t.Errorf("shutdown took %v; want between %v and %v", elapsed, flushLimit, shutdownDeadline)
 	}
 	// The report of the records lost waits only stderrWait for the standard error, so
 	// it is not checked here, where a loaded machine could delay it: TestServeStuckStdout
@@ -411,7 +484,8 @@ func TestProcessShutdownStuckStdout(t *testing.T) {
 
 // TestProcessShutdownStuckFile stops the real process while service.log is a named
 // pipe without a reader, so that the file destination never manages to write. The
-// standard output still gets every record.
+// standard output still gets every record, and the standard error tells that the flush
+// limit of 5 seconds passed and how many records the file destination lost: all of them.
 //
 // The pipe can be written but not read, so that no other process becomes its reader: one
 // that searched the folder of the temporary files, such as grep -r --include='*.log',
@@ -441,7 +515,10 @@ func TestProcessShutdownStuckFile(t *testing.T) {
 	case !errors.Is(err, os.ErrPermission):
 		t.Fatal(err)
 	}
-	c := startChild(t, map[string]string{"UDNS_LOG_SERVICE": "stdout,file", "UDNS_DATA_DIR": dataDir}, nil, nil)
+	// The report of the records lost waits for the standard error, which never blocks here,
+	// instead of stderrWait.
+	c := startChild(t, map[string]string{"UDNS_LOG_SERVICE": "stdout,file", "UDNS_DATA_DIR": dataDir,
+		childStderrWaitEnv: "8s"}, nil, nil)
 	// The test holds only while nobody opens the FIFO to read it: a reader would let the
 	// file destination write, and the shutdown would end at once. The counters of the
 	// file destination before the signal tell whether it wrote anything (task 051).
@@ -449,7 +526,7 @@ func TestProcessShutdownStuckFile(t *testing.T) {
 
 	code, elapsed := c.stop(t, syscall.SIGTERM)
 	t.Logf("stuck file: process ended in %v", elapsed)
-	if code != exitOK || elapsed > shutdownDeadline || elapsed < ulog.FlushTimeout {
+	if code != exitOK || elapsed > shutdownDeadline || elapsed < flushLimit {
 		// Everything that tells why, so that a failure can be diagnosed (tasks 051 and
 		// 053): a reader of the FIFO that came before SIGTERM shows in the counters read
 		// then; one that came after it, in a quick end without the flush limit and without
@@ -471,12 +548,20 @@ func TestProcessShutdownStuckFile(t *testing.T) {
 		t.Errorf("process ended in %v with exit code %d (%v, ended by a signal: %v); want 0, between %v and %v; file "+
 			"destination before SIGTERM: written %d, dropped %d, failed %d (read: %v); at the end: counters "+
 			"unreadable, the process has ended; %s; flush limit reported: %v; stderr (%d bytes) %q; stdout (%d "+
-			"bytes):\n%s", elapsed, code, c.waitErr, signaled, ulog.FlushTimeout, shutdownDeadline, written, dropped,
+			"bytes):\n%s", elapsed, code, c.waitErr, signaled, flushLimit, shutdownDeadline, written, dropped,
 			failed, ok, lost, strings.Contains(stderr, "the logs were not fully written"), len(stderr), stderr,
 			len(c.stdout.String()), c.stdout.String())
 	}
-	if out := c.stdout.String(); !hasRecord(t, out, "stopped") {
+	out := c.stdout.String()
+	if !hasRecord(t, out, "stopped") {
 		t.Errorf("stdout has no stopped record:\n%s", out)
+	}
+	// Both destinations got the same records. The open of the FIFO never returned, so none
+	// was written or failed: the shutdown counted every one as dropped when it gave up.
+	want := fmt.Sprintf("udns-server serve: the logs were not fully written within %v (context deadline exceeded)\n"+
+		"udns-server serve: log records lost: destination file: %d dropped, 0 failed\n", flushLimit, len(records(t, out)))
+	if got := c.stderrText(); got != want {
+		t.Errorf("stderr %q, want %q", got, want)
 	}
 }
 
@@ -497,8 +582,8 @@ func TestProcessShutdownStuckOutputs(t *testing.T) {
 	if code != exitOK {
 		t.Errorf("exit code %d", code)
 	}
-	if elapsed > shutdownDeadline || elapsed < ulog.FlushTimeout {
-		t.Errorf("shutdown took %v; want between %v and %v", elapsed, ulog.FlushTimeout, shutdownDeadline)
+	if elapsed > shutdownDeadline || elapsed < flushLimit {
+		t.Errorf("shutdown took %v; want between %v and %v", elapsed, flushLimit, shutdownDeadline)
 	}
 	if out := c.serviceLog(t); !hasRecord(t, out, "stopped") {
 		t.Errorf("service.log has no stopped record:\n%s", out)

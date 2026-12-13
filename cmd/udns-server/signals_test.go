@@ -308,6 +308,7 @@ func TestServeNoReloadAfterStopping(t *testing.T) {
 		mu.Unlock()
 		return load(o)
 	}
+	e.listenAnywhere() // a second start, on another port, would read the configuration again
 	sent := make(chan bool, 1)
 	e.sys.stdout = &hupOnRecord{e: e, at: `"msg":"stopping"`, sent: sent}
 	_, done := startServe(t, e)
@@ -370,6 +371,7 @@ func TestMetricsRequestsOutliveTheStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = logger.Shutdown(context.Background()) }()
+	e.listenAnywhere()
 	s := &server{sys: e.sys, cfg: cfg, logger: logger, start: time.Now()}
 	ctx, cancel := context.WithCancel(t.Context())
 	srv, _, _, err := s.startMetrics(ctx)

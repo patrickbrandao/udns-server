@@ -125,8 +125,10 @@ type output struct {
 	aborted, busy, settledBusy bool
 	// received counts every record handed to the output, queued or not, once enqueue is
 	// done with it: whoever reads n here finds the first n records in the queue, taken by
-	// the goroutine or counted as dropped. Once Shutdown returns, received = written +
-	// dropped + failed.
+	// the goroutine or counted as dropped. The exception is a record discarded after a
+	// Shutdown that gave up (Logger.abandon): it is counted here and is neither queued nor
+	// dropped until settle, which counts it as dropped. Once Shutdown returns, received =
+	// written + dropped + failed.
 	received atomic.Uint64
 	dropped  atomic.Uint64
 }
