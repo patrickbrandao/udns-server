@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -21,6 +22,10 @@ const (
 	mtuDiscoverOmit = 5  // IP_PMTUDISC_OMIT and IPV6_PMTUDISC_OMIT, on Linux
 	optUserTimeout  = 18 // TCP_USER_TIMEOUT, on Linux
 )
+
+// optTCPInfo is TCP_INFO on Linux and TCP_CONNECTION_INFO on macOS. In both, the first byte is the
+// state of the connection, which is the lowest one of an int in the machines where the server runs.
+var optTCPInfo = byOS(11, 0x106)
 
 func byOS(linux, darwin int) int {
 	if runtime.GOOS == "darwin" {
@@ -71,7 +76,8 @@ func openUDP(ctx context.Context, addr netip.AddrPort) (*net.UDPConn, error) {
 
 // openTCP opens a TCP socket. Its connections have the same options, and no keep-alive, since none
 // is open without use for long. The system gives up a client that takes no data for the time of
-// unread: after a connection is closed, it would otherwise keep the last answer for minutes.
+// unread: the limits of the connections end with the process, and without them the system would keep
+// the last answers for minutes.
 func openTCP(ctx context.Context, addr netip.AddrPort, unread time.Duration) (*net.TCPListener, error) {
 	lc := net.ListenConfig{KeepAlive: -1, Control: func(_, _ string, raw syscall.RawConn) error {
 		return control(raw, func(fd int) error {
@@ -96,6 +102,42 @@ func openTCP(ctx context.Context, addr netip.AddrPort, unread time.Duration) (*n
 	return t, nil
 }
 
+// sendRest says to the client that there is nothing more to come, and waits until it has received
+// all that was sent, or until the connection is broken. It fails at the deadline to write, and when
+// the connection is closed meanwhile. It does not poll: the system tells when the state changes.
+func sendRest(c *net.TCPConn) error {
+	if err := c.CloseWrite(); err != nil {
+		return err
+	}
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var failed error
+	err = raw.Write(func(fd uintptr) bool {
+		var info int
+		info, failed = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, optTCPInfo)
+		return failed != nil || !isSending(info&0xff)
+	})
+	return errors.Join(err, failed)
+}
+
+// isSending reports whether, in a state of a connection whose end was sent, the other side has not
+// confirmed that it received everything: FIN-WAIT-1, LAST-ACK and CLOSING (RFC 9293, section
+// 3.3.2).
+func isSending(state int) bool {
+	if runtime.GOOS == "darwin" {
+		return 6 <= state && state <= 8
+	}
+	return state == 4 || state == 9 || state == 11
+}
+
+// isNoDescriptor reports whether err means that the process, or the machine, has no file
+// descriptors left.
+func isNoDescriptor(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)
+}
+
 func control(raw syscall.RawConn, set func(fd int) error) error {
 	var err error
 	if cerr := raw.Control(func(fd uintptr) {
@@ -113,7 +155,8 @@ var controlLen = syscall.CmsgSpace(syscall.SizeofInet6Pktinfo)
 // address that the message was sent to. With a socket on every address, the system would choose
 // another one of the machine, and the client would ignore the answer (RFC 2181, section 4).
 //
-// ok is false for a message to a group of machines: one query would get many answers.
+// ok is false for a message to a group of machines: one query would get many answers. Linux tells
+// the broadcast address of a subnet by a local address that is not the one in the packet.
 func replyControl(control []byte) (reply []byte, ok bool) {
 	data := control[min(len(control), syscall.CmsgLen(0)):]
 	switch len(control) {
@@ -123,8 +166,11 @@ func replyControl(control []byte) (reply []byte, ok bool) {
 			return nil, false
 		}
 		binary.NativeEndian.PutUint32(data, 0) // the routes say the interface
-		if binary.NativeEndian.Uint32(data[4:]) == 0 {
+		switch local := netip.AddrFrom4([4]byte(data[4:8])); {
+		case local.IsUnspecified():
 			copy(data[4:8], data[8:12]) // macOS leaves the local address out
+		case local != to:
+			return nil, false
 		}
 		return control, true
 	case syscall.CmsgSpace(syscall.SizeofInet6Pktinfo): // address in the packet, index of the interface

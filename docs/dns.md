@@ -86,20 +86,30 @@ field `not_logged` counts the other ones. The address of the client is not in th
 | `ns1.example.net:53` | every address of the name, when the server starts |
 
 The answer to a UDP query leaves from the address that the query was sent to, also when the machine has several. Queries
-sent to a multicast or broadcast address are ignored.
+sent to a multicast or broadcast address are ignored, including the broadcast address of a subnet, such as `192.0.2.255`
+(on macOS, which is only for development, that one is answered).
 
 Over TCP, a client may send several queries without waiting for the answers, up to 16 at a time, and has to look at the
 identifier of each answer, because they may come in another order (RFC 7766).
 
 ## Limits against abuse
 
-Only the limit of equal answers can be changed, with `dns.rate_limit` and `dns.rate_limit_exempt`.
+Only the limit of equal answers can be changed, with `dns.rate_limit`, and `dns.rate_limit_exempt` has the networks
+without any limit over UDP.
 
-### Equal answers over UDP
+### Answers over UDP
 
-The address of a UDP query may be forged, to have the answers sent to a victim. So each network, an IPv4 /24 or an IPv6
-/56, receives up to 20 equal answers in a second. Above that, half of them are not sent, and half have `TC` and no
-records: they are no longer than the query, and a real client asks again over TCP, which has no such limit.
+The address of a UDP query may be forged, to have the answers sent to a victim. So there are two limits of answers to
+each network, which is an IPv4 /24 or an IPv6 /56:
+
+| Limit | Answers in a second |
+|---|---|
+| Equal answers | 20 |
+| All answers, whatever the name and the response code | 200 |
+
+Above either of them, half of the answers are not sent, and half have `TC` and no records: they are no longer than the
+query, and a real client asks again over TCP, which has no such limit. Those do not count as answers for the limits, so a
+flood of queries for one name does not use up the 200 answers of the other names.
 
 Equal answers have the same response code and the same name, in any case of letters and whatever the type. These also
 count as equal:
@@ -108,7 +118,7 @@ count as equal:
 - the ones for all names that the same wildcard covers, or that are below the same delegation;
 - all that only have a response code, such as `REFUSED`, `FORMERR`, `NOTIMP` and `SERVFAIL`, whatever the name is.
 
-Exempt the networks of resolvers that ask a lot, or of a monitoring system. The limit uses about 1.6 MB of memory, with
+Exempt the networks of resolvers that ask a lot, or of a monitoring system. Each limit uses about 1.6 MB of memory, with
 any number of networks.
 
 ### TCP connections
@@ -118,12 +128,16 @@ any number of networks.
 | Time to receive a whole query, from the start of the connection or from the previous one | 10 seconds | the connection is closed |
 | Time for the client to take an answer | 10 seconds | the connection is closed |
 | Connections of one source: an IPv4 address or an IPv6 /56 | 50 | the new one is closed |
-| Connections in total | 1000 | the one that has been longest without use is closed, and the new one is accepted |
+| Connections in total, or as many as the file descriptors of the process allow | 1000 | the one that has been longest without use is closed, and the new one is accepted |
 | Memory for messages and answers, of all connections together | 8 MB | the connection that uses the most is closed |
 
 A client that sends one byte at a time, or that announces a message and does not send it, is not using the connection: the
 10 seconds do not start again. A connection is also closed after a malformed message, whose answer is `FORMERR`, and
 when what arrives is not a query.
+
+A connection that ends counts in the limits until the client has received all the answers, for up to 10 seconds more.
+After that, the rest is thrown away, and the client sees the connection reset. So a client that asks and does not read
+leaves nothing in the system that is not counted. When the server stops, it waits for the clients in the same way.
 
 The log has `too many TCP connections to the DNS service` at most once a minute.
 
@@ -132,7 +146,7 @@ The log has `too many TCP connections to the DNS service` at most once a minute.
 | Message | What happens |
 |---|---|
 | Shorter than the 12-byte header | dropped: there is nothing to answer |
-| Longer than 1232 bytes, over UDP | `FORMERR`: it is the size that the server announces |
+| Longer than 1232 bytes, over UDP, except for a response | `FORMERR`, with only a header: it is the size that the server announces |
 | Response (`QR` flag) | dropped: an answer to it could start a loop between two servers |
 | Query with records that only other messages have | `FORMERR`, without reading the rest |
 | Malformed after the header | `FORMERR` |

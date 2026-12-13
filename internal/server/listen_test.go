@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -131,6 +133,15 @@ func (c client) wantClosed(what string) {
 	}
 }
 
+// wantReset waits for the server to close the connection without sending the rest, which is not how
+// an answer ends.
+func (c client) wantReset(what string) {
+	c.t.Helper()
+	if n, err := io.Copy(io.Discard, c); !errors.Is(err, syscall.ECONNRESET) {
+		c.t.Errorf("%s: after %d bytes, %v", what, n, err)
+	}
+}
+
 // wantOpen sees that the connection still has answers.
 func (c client) wantOpen(what string) {
 	c.t.Helper()
@@ -161,10 +172,7 @@ func withID(msg []byte, id int) []byte {
 
 func TestDefaults(t *testing.T) { // of specs/005
 	d := defaultTuning()
-	if d.held < 64*(lengthLen+dns.MaxMessageLen) {
-		t.Errorf("room for %d bytes", d.held)
-	}
-	if d.conns != 1000 || d.perSource != 50 || d.idle != 10*time.Second {
+	if d.conns != 1000 || d.perSource != 50 || d.pipeline != 16 || d.held != 8<<20 || d.idle != 10*time.Second {
 		t.Errorf("%+v", d)
 	}
 }
@@ -208,10 +216,34 @@ func TestSizes(t *testing.T) {
 			}
 		}
 
-		// Over UDP, a longer message than the server takes is malformed, and an answer is dropped.
-		if got := show(t, udp.ask(append(small.pack(t), make([]byte, 2000)...))); got != "FORMERR" {
-			t.Errorf("long message: %s", got)
+		// Over UDP, a longer message than the server takes is refused, even if it could be read.
+		small.edns = nil
+		padded := func(size int, opcode dns.Opcode) []byte { // with an EDNS option that nobody knows
+			m := *small
+			m.header.Opcode = opcode
+			msg := m.pack(t)
+			msg[11] = 1
+			size -= len(msg) + 15
+			msg = append(msg, 0, 0, 41, 4, 208, 0, 0, 0, 0)
+			msg = binary.BigEndian.AppendUint16(msg, uint16(size+4)) //nolint:gosec // sizes of the test
+			msg = append(msg, 0xff, 0xfe)
+			msg = binary.BigEndian.AppendUint16(msg, uint16(size)) //nolint:gosec // sizes of the test
+			return append(msg, make([]byte, size)...)
 		}
+		if got := show(t, udp.ask(padded(MaxUDPSize, 0))); got != "NOERROR AA OPT | www.example. A 192.0.2.1;" {
+			t.Errorf("longest message: %s", got)
+		}
+		for what, msg := range map[string][]byte{
+			"one byte more": padded(MaxUDPSize+1, 0), "long": padded(5000, 0), "NOTIFY": padded(MaxUDPSize+1, 4),
+			"zeros": make([]byte, 2000),
+		} {
+			if got := udp.ask(msg); len(got) != headerLen || dns.RCode(got[3]) != dns.RCodeFormErr || !bytes.Equal(got[:2], msg[:2]) {
+				t.Errorf("%s: %x", what, got)
+			}
+		}
+		long := padded(MaxUDPSize+1, 0)
+		long[2] |= 0x80
+		udp.send(long)
 		answer := ask("www.example", dns.TypeA)
 		answer.header.Response = true
 		udp.send(answer.pack(t))
@@ -229,6 +261,15 @@ func TestLocalhost(t *testing.T) {
 	for _, addr := range l.Addrs() {
 		for _, network := range []string{"udp", "tcp"} {
 			dialAddr(t, addr, network).wantOpen(network + " " + addr.String())
+		}
+	}
+}
+
+// TestUnspecified listens on every address of a single family.
+func TestUnspecified(t *testing.T) {
+	for address, want := range map[string]string{"0.0.0.0:0": "0.0.0.0", "[::]:0": "::"} {
+		if got := startAt(t, Options{Address: address}, testTuning()).Addrs(); len(got) != 1 || got[0].Addr().String() != want {
+			t.Errorf("%s: %v", address, got)
 		}
 	}
 }
@@ -388,7 +429,7 @@ func TestSourceLimit(t *testing.T) {
 		var d net.Dialer
 		if c, err := d.DialContext(t.Context(), "tcp", l.Addrs()[0].String()); err == nil { // it may fail already here
 			must(t, c.SetDeadline(time.Now().Add(patience)))
-			client{t, c}.wantClosed("connection 51")
+			client{t, c}.wantReset("connection 51")
 			_ = c.Close()
 		}
 		if s := l.Stats(); s.Connections != 50 || s.ConnectionsRefused != 1 || s.ConnectionsEvicted != 0 {
@@ -420,8 +461,8 @@ func TestTotalLimit(t *testing.T) {
 			all = append(all, dial(t, l, "tcp"))
 			all[len(all)-1].wantOpen("a new one")
 		}
-		all[1].wantClosed("the longest without use")
-		all[2].wantClosed("the next one")
+		all[1].wantReset("the longest without use")
+		all[2].wantReset("the next one")
 		all[0].wantOpen("one in use")
 		if s := l.Stats(); s.Connections != 3 || s.ConnectionsRefused != 0 || s.ConnectionsEvicted != 2 {
 			t.Errorf("%+v", s)
@@ -460,6 +501,190 @@ func TestHeldLimit(t *testing.T) {
 	must(t, err)
 	if got := show(t, all[2].receive()); got != "FORMERR" {
 		t.Error(got)
+	}
+}
+
+// TestFinish ends connections whose client did not receive everything yet, whether it already closed
+// its side or not.
+func TestFinish(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		for _, half := range []bool{true, false} {
+			for _, reads := range []bool{true, false} {
+				ln, err := openTCP(t.Context(), netip.MustParseAddrPort(address), patience)
+				must(t, err)
+				c := dialAddr(t, netip.MustParseAddrPort(ln.Addr().String()), "tcp")
+				tcp, err := ln.AcceptTCP()
+				must(t, err)
+				must(t, ln.Close())
+				size := 0
+				for quiet := 0; quiet < 3; { // until neither system takes more
+					must(t, tcp.SetWriteDeadline(time.Now().Add(50*time.Millisecond)))
+					n, err := tcp.Write(make([]byte, 1000))
+					size += n
+					if quiet++; n > 0 || err == nil {
+						quiet = 0
+					}
+				}
+				if closer, ok := c.Conn.(*net.TCPConn); half && ok {
+					must(t, closer.CloseWrite())
+				}
+
+				tun := testTuning()
+				if !reads {
+					tun.idle = 50 * time.Millisecond
+				}
+				l := &Listener{tuning: tun, conns: newConnTable(tun)}
+				s := &conn{l: l, tcp: tcp, stream: tcp, source: netip.MustParseAddr("192.0.2.1")}
+				l.conns.add(s)
+				done := make(chan struct{})
+				go func() { defer close(done); s.finish() }()
+				what := fmt.Sprintf("client that closed its side %v and reads %v", half, reads)
+				if reads {
+					if n, err := io.Copy(io.Discard, c); err != nil || n != int64(size) {
+						t.Errorf("%s: %d of %d bytes, %v", what, n, size, err)
+					}
+				}
+				select { // the system has to tell when the client has everything
+				case <-done:
+				case <-time.After(patience):
+					t.Fatalf("%s: it does not end", what)
+				}
+				if !reads && (!half || runtime.GOOS == "linux") { // macOS forgets nothing when both sides are closed
+					c.wantReset(what)
+				}
+				if len(l.conns.sources) != 0 || l.conns.conns.Len() != 0 {
+					t.Errorf("%s: it is still in the table", what)
+				}
+			}
+		}
+	})
+}
+
+// TestFinishClosed ends connections that the client or the server has closed.
+func TestFinishClosed(t *testing.T) {
+	ln, err := openTCP(t.Context(), netip.MustParseAddrPort("127.0.0.1:0"), patience)
+	must(t, err)
+	defer func() { _ = ln.Close() }()
+	for _, abort := range []bool{true, false} {
+		c := dialAddr(t, netip.MustParseAddrPort(ln.Addr().String()), "tcp")
+		tcp, err := ln.AcceptTCP()
+		must(t, err)
+		if client, ok := c.Conn.(*net.TCPConn); abort && ok {
+			must(t, client.SetLinger(0))
+			must(t, client.Close())
+			_, err = tcp.Read(make([]byte, 1))
+			if err == nil {
+				t.Error("the connection is not closed")
+			}
+		} else {
+			must(t, tcp.Close())
+		}
+		tun := testTuning()
+		l := &Listener{tuning: tun, conns: newConnTable(tun)}
+		s := &conn{l: l, tcp: tcp, stream: tcp, source: netip.MustParseAddr("192.0.2.1")}
+		l.conns.add(s)
+		s.finish()
+		if l.conns.conns.Len() != 0 {
+			t.Error("it is still in the table")
+		}
+	}
+}
+
+// TestPipeline sends many queries at once. No more than the limit are being answered.
+func TestPipeline(t *testing.T) {
+	tun := testTuning()
+	tun.pipeline = 3
+	var mu sync.Mutex
+	running, most := 0, 0
+	full := make(chan struct{})
+	l := startAt(t, Options{Address: "127.0.0.1:0", Handler: func(buf []byte, q Query) Reply {
+		mu.Lock()
+		running++
+		if most = max(most, running); running == 3 && most == 3 {
+			select {
+			case <-full:
+			default:
+				close(full)
+			}
+		}
+		mu.Unlock()
+		<-full // the limit lets that many in
+		time.Sleep(time.Millisecond)
+		mu.Lock()
+		running--
+		mu.Unlock()
+		return Reply{Message: buf[:copy(buf, q.Message)]}
+	}}, tun)
+	c := dial(t, l, "tcp")
+	query := ask("www.example", dns.TypeA).pack(t)
+	for id := range 100 {
+		c.send(withID(query, id))
+	}
+	for range 100 {
+		c.receive()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if most != 3 {
+		t.Errorf("%d queries of a connection at the same time", most)
+	}
+}
+
+// TestNoDescriptors has no file descriptor for a new connection. It takes the one of the connection
+// that has been longest without use.
+func TestNoDescriptors(t *testing.T) {
+	l := startAt(t, Options{Address: "127.0.0.1:0"}, testTuning())
+	old, next, used := dial(t, l, "tcp"), dial(t, l, "tcp"), dial(t, l, "tcp")
+	old.wantOpen("the first one")
+	next.wantOpen("the second one")
+	used.wantOpen("one in use")
+
+	var before syscall.Rlimit
+	must(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &before))
+	var files []*os.File
+	restore := sync.OnceFunc(func() {
+		must(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &before))
+		for _, f := range files {
+			_ = f.Close()
+		}
+	})
+	defer restore()
+	for { // every one up to the limit
+		f, err := os.Open(os.DevNull)
+		if err != nil {
+			if !isNoDescriptor(err) {
+				t.Fatal(err)
+			}
+			break
+		}
+		files = append(files, f)
+		if len(files) == 1 {
+			lower := before
+			lower.Cur = uint64(f.Fd()) + 5
+			must(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lower))
+		}
+	}
+	must(t, files[len(files)-1].Close()) // for the client
+	query := ask("www.example", dns.TypeA).pack(t)
+	c := dial(t, l, "tcp")
+	_, err := c.Write(framed(len(query), query))
+	if err == nil {
+		_, err = io.ReadFull(c, make([]byte, lengthLen+len(query)))
+	}
+	old.wantReset("the longest without use")
+	if err != nil {
+		if runtime.GOOS == "linux" {
+			t.Errorf("new connection: %v", err)
+		}
+		// macOS loses the connection that had no descriptor, but there is room for the next one.
+		_ = c.Close()
+		dial(t, l, "tcp").wantOpen("a new one")
+	}
+	used.wantOpen("one in use, again")
+	restore()
+	// Linux also needs a free descriptor to find out that no other connection is waiting.
+	if s := l.Stats(); s.ConnectionsEvicted < 1 || s.ConnectionsEvicted > 2 {
+		t.Errorf("%+v", s)
 	}
 }
 
@@ -504,6 +729,63 @@ func TestRateLimitUDP(t *testing.T) {
 			o.Address = address
 			if full, _ := count(startAt(t, o, tun), 30); full != 30 {
 				t.Errorf("%s: %d whole answers", what, full)
+			}
+		}
+	})
+}
+
+// TestRateLimitNetwork asks for many names, each a few times: no answer is equal to more than the
+// limit of those, and the limit of the network holds.
+func TestRateLimitNetwork(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		tun := testTuning()
+		now := time.Now()
+		tun.now = func() time.Time { return now }
+		r, _ := newResponder(testZones(t))
+		names := make([]dns.Name, 15)
+		for i := range names {
+			names[i] = name(t, fmt.Sprintf("name-%d.example", i))
+		}
+		handler := func(buf []byte, q Query) Reply {
+			reply := r.Respond(buf, q)
+			reply.Name = names[int(q.Message[1])%len(names)]
+			return reply
+		}
+		query := ask("www.example", dns.TypeA).pack(t)
+		network := netip.PrefixFrom(netip.MustParseAddrPort(address).Addr(), 8)
+		for what, tt := range map[string]struct {
+			o           Options
+			full, short int
+		}{
+			"limited": {Options{RateLimit: 20, RateLimitNetwork: 10}, 10, 10},
+			"alone":   {Options{RateLimitNetwork: 10}, 10, 10},
+			"exempt":  {Options{RateLimitNetwork: 10, RateLimitExempt: []netip.Prefix{network}}, 30, 0},
+			"off":     {Options{RateLimit: 20}, 30, 0},
+		} {
+			tt.o.Address, tt.o.Handler = address, handler
+			l := startAt(t, tt.o, tun)
+			c := dial(t, l, "udp")
+			for id := range 30 {
+				c.send(withID(query, id))
+			}
+			full, short := 0, 0
+			for range tt.full + tt.short {
+				if got := show(t, c.receive()); strings.HasPrefix(got, "NOERROR AA TC") {
+					short++
+				} else {
+					full++
+				}
+			}
+			if full != tt.full || short != tt.short {
+				t.Errorf("%s: %d whole answers and %d with TC", what, full, short)
+			}
+			eventually(t, what, func() bool {
+				s := l.Stats()
+				return s.AnswersTruncated == uint64(tt.short) && s.AnswersDropped == uint64(30-tt.full-tt.short) //nolint:gosec // numbers of the test
+			})
+			tcp := dial(t, l, "tcp")
+			for range 15 { // more than the limit: over TCP there is none
+				tcp.wantOpen(what + " over TCP")
 			}
 		}
 	})
@@ -556,15 +838,29 @@ func TestReportPanics(t *testing.T) {
 // TestSocketErrors makes the sockets fail for some time, and work again.
 func TestSocketErrors(t *testing.T) {
 	out := &logs{}
-	l := startAt(t, Options{Address: "127.0.0.1:0", Logger: out}, testTuning())
+	tun, now := testTuning(), time.Now()
+	tun.now = func() time.Time { return now } // one line in the log for each kind
+	l := startAt(t, Options{Address: "127.0.0.1:0", Logger: out}, tun)
 	lines := func() int {
 		out.mu.Lock()
 		defer out.mu.Unlock()
 		return len(out.lines)
 	}
+	start := time.Now()
 	must(t, l.udp[0].SetReadDeadline(past))
 	must(t, l.tcp[0].SetDeadline(past))
 	eventually(t, "both errors in the log", func() bool { return lines() == 2 })
+	// The errors go on, but not at full speed: between 6 of the same goroutine there are 5 pauses.
+	readers := int64(max(minUDPReaders, runtime.GOMAXPROCS(0)))
+	for what, tt := range map[string]struct {
+		kind *occasional
+		n    int64 // besides the one in the log
+	}{"TCP": {&l.acceptErrors, 5}, "UDP": {&l.udpErrors, 5 * readers}} {
+		eventually(t, what, func() bool { return tt.kind.skipped.Load() >= tt.n })
+		if got, want := time.Since(start), (5+10+20+40+80)*time.Millisecond; got < want {
+			t.Errorf("%s: %d errors in %v, want at least %v", what, tt.n+1, got, want)
+		}
+	}
 	must(t, l.udp[0].SetReadDeadline(time.Time{}))
 	must(t, l.tcp[0].SetDeadline(time.Time{}))
 	dial(t, l, "udp").wantOpen("UDP")
@@ -750,7 +1046,8 @@ func TestReplyControl(t *testing.T) {
 	}{
 		"none":            {nil, nil, true},
 		"cut":             {make([]byte, 5), nil, true},
-		"IPv4":            {packet(four, index, local, other), packet(four, none, local, other), true},
+		"IPv4":            {packet(four, index, local, local), packet(four, none, local, local), true},
+		"IPv4, subnet":    {packet(four, index, local, other), nil, false},
 		"IPv4, macOS":     {packet(four, index, none, local), packet(four, none, local, local), true},
 		"IPv4, multicast": {packet(four, index, local, []byte{224, 0, 0, 1}), nil, false},
 		"IPv4, broadcast": {packet(four, index, local, []byte{255, 255, 255, 255}), nil, false},

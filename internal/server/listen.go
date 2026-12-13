@@ -43,7 +43,10 @@ type Options struct {
 	// RateLimit is the number of equal answers over UDP to the same network in a second. Zero
 	// turns the limit off.
 	RateLimit int
-	// RateLimitExempt has the networks without that limit.
+	// RateLimitNetwork is the number of answers over UDP, equal or not, to the same network in a
+	// second. Zero turns the limit off.
+	RateLimitNetwork int
+	// RateLimitExempt has the networks without those two limits.
 	RateLimitExempt []netip.Prefix
 }
 
@@ -87,11 +90,11 @@ type Listener struct {
 
 // Stats has the counters of a Listener since it started, except for Connections.
 type Stats struct {
-	Connections        int    // TCP connections that are open now
+	Connections        int    // TCP connections now, until the client has all that was sent
 	ConnectionsRefused uint64 // over the limit of their source
 	ConnectionsEvicted uint64 // closed to make room for another one, or for its memory
-	AnswersTruncated   uint64 // sent with TC because of the limit of equal answers
-	AnswersDropped     uint64 // not sent because of that limit
+	AnswersTruncated   uint64 // sent with TC because of the limits of answers to a network
+	AnswersDropped     uint64 // not sent because of those limits
 }
 
 // Listen opens the sockets and starts to answer. When it fails, nothing is left open. The context
@@ -103,7 +106,7 @@ func Listen(ctx context.Context, o Options) (*Listener, error) {
 func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	l := &Listener{
 		handler: o.Handler, log: o.Logger, tuning: t,
-		limiter: newLimiter(o.RateLimit, o.RateLimitExempt, t.now),
+		limiter: newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
 		conns:   newConnTable(t),
 		jobs:    make(chan job),
 		closing: make(chan struct{}),
@@ -139,7 +142,9 @@ func (l *Listener) open(ctx context.Context, address string) error {
 	}
 	// Each family has its own sockets, so an IPv4 address never comes as an IPv6 one.
 	ips := []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}
-	if host != "" {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ips = []netip.Addr{ip} // the resolver would take "::" as both families
+	} else if host != "" {
 		if ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host); err != nil {
 			return fmt.Errorf("listening address: %w", err)
 		}
@@ -207,8 +212,8 @@ func (l *Listener) Stats() Stats {
 	return s
 }
 
-// Shutdown stops receiving, sends the answers to the messages that were already received, and
-// closes everything. When ctx ends first, it closes the connections as they are and returns the
+// Shutdown stops receiving, sends the answers to the messages that were already received, waits for
+// the clients to have them, and closes everything. When ctx ends first, it closes the connections as they are and returns the
 // error of ctx; a Handler that is still running is left behind. It can be called more than once.
 func (l *Listener) Shutdown(ctx context.Context) error {
 	l.stop.Do(func() {
@@ -306,7 +311,7 @@ func (b *backoff) wait(stop <-chan struct{}) bool {
 func (l *Listener) readUDP(c *net.UDPConn) {
 	var (
 		pause backoff
-		// One byte more than the limit: a message that is longer comes cut, and so malformed.
+		// One byte more than the limit, to tell a message that is longer.
 		msg       = make([]byte, MaxUDPSize+1)
 		control   = make([]byte, controlLen)
 		answer    = make([]byte, MaxUDPSize)
@@ -330,7 +335,12 @@ func (l *Listener) readUDP(c *net.UDPConn) {
 			continue
 		}
 		q := Query{Message: msg[:n], Source: plainAddr(from.Addr()), Transport: UDP}
-		reply := l.respond(answer, q)
+		var reply Reply
+		if n <= MaxUDPSize {
+			reply = l.respond(answer, q)
+		} else if _, err := dns.CheckHeader(q.Message); !errors.Is(err, dns.ErrResponse) {
+			reply = bare(answer, q.Message, dns.RCodeFormErr) // whatever the rest says
+		}
 		if reply.Message == nil {
 			continue
 		}

@@ -86,6 +86,12 @@ func (l *Listener) accept(ln *net.TCPListener) {
 				return
 			}
 			l.report(&l.acceptErrors, log.LevelError, "cannot accept DNS connections over TCP; trying again", log.Err(err))
+			// Without file descriptors, the new connection takes the place of another one, as at
+			// the limit of connections. If that is not enough, something else takes them.
+			if isNoDescriptor(err) && l.conns.makeRoom() && pause == 0 {
+				pause = backoff(minBackoff)
+				continue
+			}
 			if !pause.wait(l.closing) {
 				return
 			}
@@ -134,8 +140,21 @@ func (c *conn) serve() {
 	for range cap(c.slots) { // until every answer is sent
 		c.slots <- struct{}{}
 	}
+	c.finish()
+}
+
+// finish closes the connection after its last answer was written. The system keeps what the client
+// did not receive yet, and would go on sending it after a Close, with no limit on how many clients
+// do that. So the connection stays in the table until the client has everything, or until it took
+// longer than it may: then the system forgets the rest.
+func (c *conn) finish() {
+	_ = c.tcp.SetWriteDeadline(time.Now().Add(c.l.tuning.idle))
+	if err := sendRest(c.tcp); err != nil {
+		c.abort()
+	} else {
+		_ = c.tcp.Close()
+	}
 	c.l.conns.remove(c)
-	_ = c.stream.Close()
 }
 
 // stopReading makes serve end as soon as the answers are sent.
@@ -145,7 +164,8 @@ func (c *conn) stopReading() {
 }
 
 // abort closes the connection without waiting for anything. The system forgets what was not sent:
-// for a client that does not read, it would otherwise keep it for minutes.
+// for a client that does not read, it would otherwise keep it for minutes. (macOS does not forget it
+// when both sides had already closed theirs.)
 func (c *conn) abort() {
 	_ = c.tcp.SetLinger(0)
 	_ = c.tcp.Close()
@@ -243,18 +263,18 @@ func (c *conn) send() {
 
 		_ = c.stream.SetWriteDeadline(time.Now().Add(c.l.tuning.idle))
 		if _, err := c.stream.Write(a.msg); err != nil {
-			c.l.conns.remove(c)
 			c.abort() // the other answers fail at once
+			c.l.conns.remove(c)
 		}
 		c.l.conns.give(c, a.buf)
 		<-c.slots
 	}
 }
 
-// connTable has the open connections and the memory that they take. Who holds connections open does
-// not keep the others out (RFC 7766, section 6.2.3): without room for a new one, the one that
-// sent no whole message for the longest is closed. Without memory, it is the one that takes the
-// most.
+// connTable has the connections, until the system has nothing more to send to their clients, and the
+// memory that they take. Who holds connections open does not keep the others out (RFC 7766, section
+// 6.2.3): without room for a new one, the one that sent no whole message for the longest is closed.
+// Without memory, it is the one that takes the most.
 type connTable struct {
 	tuning tuning
 
@@ -293,6 +313,14 @@ func (t *connTable) add(c *conn) (added, evicted bool) {
 	t.sources[source]++
 	c.place = t.conns.PushBack(c)
 	return true, evicted
+}
+
+// makeRoom closes the connection that has been longest without use, and reports whether there was
+// one.
+func (t *connTable) makeRoom() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.evict(t.conns.Front())
 }
 
 // evict closes a connection of the table. It does not block.

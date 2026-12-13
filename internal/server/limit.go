@@ -25,22 +25,27 @@ const (
 	drop                    // send nothing
 )
 
-// limiter limits the equal answers over UDP to the same network (specs/005), whose address may be
-// forged to flood it. Its memory is fixed.
-//
-// The entries are in a table by the hash of what they count. When a set of the table is full, the
-// entry nearest to being as good as new leaves. So a flood of forged sources, each with a few
-// answers, does not make the table forget a source that is at its limit, and an entry never counts
-// the answers of two sources.
+// limiter limits the answers over UDP to the same network (specs/005), whose address may be forged
+// to flood it: the ones that are equal, and all of them, since who knows many names needs few equal
+// ones. Its memory is fixed.
 type limiter struct {
-	interval time.Duration // between two answers at the limit; zero without a limit
-	exempt   []netip.Prefix
-	now      func() time.Time
-	start    time.Time
-	seed     maphash.Seed // random, so that no one can choose the set
-	sets     []limitSet
+	exempt []netip.Prefix
+	now    func() time.Time
+	start  time.Time
+	seed   maphash.Seed // random, so that no one can choose the set
+	equal  rateTable    // by network, name and response code
+	all    rateTable    // by network
 
 	truncated, dropped atomic.Uint64
+}
+
+// rateTable counts answers by the hash of what they have in common. When a set of the table is
+// full, the entry nearest to being as good as new leaves. So a flood of forged sources, each with a
+// few answers, does not make the table forget a source that is at its limit, and an entry never
+// counts the answers of two sources.
+type rateTable struct {
+	interval time.Duration // between two answers at the limit; zero without a limit
+	sets     []limitSet
 }
 
 type limitSet struct {
@@ -56,13 +61,17 @@ type limitEntry struct {
 	drop bool // the next answer over the limit
 }
 
-func newLimiter(rate int, exempt []netip.Prefix, now func() time.Time) *limiter {
-	l := &limiter{now: now, start: now(), seed: maphash.MakeSeed()}
+func newRateTable(rate int) rateTable {
 	if rate <= 0 {
-		return l
+		return rateTable{}
 	}
-	l.interval = time.Second / time.Duration(rate)
-	l.sets = make([]limitSet, limitSets)
+	return rateTable{interval: time.Second / time.Duration(rate), sets: make([]limitSet, limitSets)}
+}
+
+// newLimiter returns a limiter of equal answers and of all answers to a network in a second. Zero
+// is no limit.
+func newLimiter(equal, all int, exempt []netip.Prefix, now func() time.Time) *limiter {
+	l := &limiter{now: now, start: now(), seed: maphash.MakeSeed(), equal: newRateTable(equal), all: newRateTable(all)}
 	for _, p := range exempt {
 		if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 { // the sources are compared as IPv4
 			p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
@@ -74,18 +83,37 @@ func newLimiter(rate int, exempt []netip.Prefix, now func() time.Time) *limiter 
 
 // check counts an answer and says what to do with it. Over the limit, one answer has TC and the
 // next one is not sent, so that a real client can go on over TCP.
+//
+// Each limit counts only the answers that it lets pass whole, and the limit of all answers sees only
+// the ones that passed the other. So a flood of one name takes 20 answers of its network, and the
+// other names still have the rest.
 func (l *limiter) check(source netip.Addr, r *Reply) verdict {
-	if l.interval == 0 {
-		return pass
-	}
 	for _, p := range l.exempt {
 		if p.Contains(source) {
 			return pass
 		}
 	}
-	key := l.key(source, r)
 	now := l.now().Sub(l.start)
-	set := &l.sets[key%uint64(len(l.sets))]
+	v := pass
+	if l.equal.interval > 0 {
+		v = l.equal.count(l.key(source, r), now)
+	}
+	if v == pass && l.all.interval > 0 {
+		network := sourceNetwork(source, 24).Addr().As16()
+		v = l.all.count(maphash.Bytes(l.seed, network[:]), now)
+	}
+	switch v {
+	case truncate:
+		l.truncated.Add(1)
+	case drop:
+		l.dropped.Add(1)
+	}
+	return v
+}
+
+// count counts an answer at the time now, since limiter.start.
+func (t *rateTable) count(key uint64, now time.Duration) verdict {
+	set := &t.sets[key%uint64(len(t.sets))]
 	set.mu.Lock()
 	defer set.mu.Unlock()
 	e := &set.entries[0]
@@ -101,16 +129,14 @@ func (l *limiter) check(source netip.Addr, r *Reply) verdict {
 		*e = limitEntry{key: key}
 	}
 	e.full = max(e.full, now)
-	if e.full-now <= time.Second-l.interval {
-		e.full += l.interval
+	if e.full-now <= time.Second-t.interval {
+		e.full += t.interval
 		return pass
 	}
 	e.drop = !e.drop
 	if e.drop {
-		l.truncated.Add(1)
 		return truncate
 	}
-	l.dropped.Add(1)
 	return drop
 }
 

@@ -18,8 +18,12 @@ type clock struct{ t time.Time }
 func (c *clock) now() time.Time { return c.t }
 
 func newTestLimiter(rate int, exempt ...netip.Prefix) (*limiter, *clock) {
+	return newTestLimits(rate, 0, exempt...)
+}
+
+func newTestLimits(equal, all int, exempt ...netip.Prefix) (*limiter, *clock) {
 	c := &clock{time.Unix(1_800_000_000, 0)}
-	return newLimiter(rate, exempt, c.now), c
+	return newLimiter(equal, all, exempt, c.now), c
 }
 
 // count sends n answers and returns how many had each verdict.
@@ -83,6 +87,68 @@ func TestLimiter(t *testing.T) {
 	}
 }
 
+// TestLimiterNetwork has a flood to one network with 2000 names, none of which comes near the limit
+// of equal answers.
+func TestLimiterNetwork(t *testing.T) {
+	names := make([]Reply, 2000)
+	for i := range names {
+		names[i].Name = name(t, fmt.Sprintf("name-%d.example", i))
+		if i%3 == 0 { // errors count too
+			names[i].RCode = dns.RCodeNXDomain
+		}
+	}
+	ask := func(l *limiter, n int, sources ...string) (got [3]int) {
+		for i := range n {
+			got[l.check(netip.MustParseAddr(sources[i%len(sources)]), &names[i%len(names)])]++
+		}
+		return got
+	}
+	l, c := newTestLimits(20, 200, netip.MustParsePrefix("198.51.100.0/24"))
+	for _, tt := range []struct {
+		what    string
+		n       int
+		want    [3]int
+		sources []string
+	}{
+		{"a whole network", 10_000, [3]int{200, 4900, 4900}, []string{"192.0.2.1", "192.0.2.77", "192.0.2.255"}},
+		{"the next one", 200, [3]int{200, 0, 0}, []string{"192.0.3.1"}},
+		{"IPv6", 1000, [3]int{200, 400, 400}, []string{"2001:db8::1", "2001:db8:0:ff::1"}},
+		{"the next /56", 200, [3]int{200, 0, 0}, []string{"2001:db8:0:100::"}},
+		{"exempt", 10_000, [3]int{10_000, 0, 0}, []string{"198.51.100.1"}},
+	} {
+		if got := ask(l, tt.n, tt.sources...); got != tt.want {
+			t.Errorf("%s: %v, want %v", tt.what, got, tt.want)
+		}
+	}
+	if tr, dr := l.truncated.Load(), l.dropped.Load(); tr != 5300 || dr != 5300 {
+		t.Errorf("%d with TC and %d not sent", tr, dr)
+	}
+	full := 0
+	for range 100 { // 10 seconds
+		c.t = c.t.Add(100 * time.Millisecond)
+		full += ask(l, 500, "192.0.2.1")[pass]
+	}
+	if full != 2000 {
+		t.Errorf("%d whole answers in 10 seconds", full)
+	}
+	if n := testing.AllocsPerRun(100, func() { l.check(netip.AddrFrom4([4]byte{192, 0, 2, 1}), &names[1]) }); n > 0 {
+		t.Errorf("%v allocations for each answer", n)
+	}
+
+	// Only what the first limit lets pass counts for the second one, with the errors too.
+	l, _ = newTestLimits(20, 200)
+	if got := count(l, 1000, "192.0.2.1", Reply{RCode: dns.RCodeRefused}); got != [3]int{20, 490, 490} {
+		t.Errorf("one answer: %v", got)
+	}
+	if got := ask(l, 182, "192.0.2.1"); got != [3]int{180, 1, 1} {
+		t.Errorf("the others after it: %v", got)
+	}
+	l, _ = newTestLimits(20, 0)
+	if got := ask(l, 2000, "192.0.2.1"); got != [3]int{2000, 0, 0} {
+		t.Errorf("no limit: %v", got)
+	}
+}
+
 // TestSources has the same client with an address in different forms.
 func TestSources(t *testing.T) {
 	for _, tt := range []struct {
@@ -107,10 +173,10 @@ func TestSources(t *testing.T) {
 // grow, a source that is at its limit stays there, and those that ask little are not limited.
 func TestLimiterFlood(t *testing.T) {
 	l, c := newTestLimiter(20)
-	if size := unsafe.Sizeof(limitSet{}) * limitSets; size > 2<<20 {
+	if size := unsafe.Sizeof(limitSet{}) * limitSets; size > 2<<20 { // of each of the two
 		t.Errorf("the table has %d bytes", size)
 	}
-	l.sets = l.sets[:128] // fewer, to fill them many times
+	l.equal.sets = l.equal.sets[:128] // fewer, to fill them many times
 	r := Reply{Zone: zoneOf(t, "example", apex), Name: name(t, "www.example")}
 	count(l, 20, "192.0.2.1", r)
 	random := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // the same sources in each run

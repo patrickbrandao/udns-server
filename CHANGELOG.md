@@ -46,6 +46,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   that was asked, connections take several queries at a time, and there are limits for equal answers to the same
   network, for connections (1000, and 50 for each source), for their time without use (10 seconds) and for their memory.
   `docs/dns.md` has all of them.
+- Limit of 200 answers over UDP in a second to the same network, whatever the names, besides the one of equal answers. A
+  TCP connection counts in its limits until the client has received its answers, and without file descriptors left the
+  one that has been longest without use gives its place. `0.0.0.0` and `[::]` listen over their own IP version only, and
+  queries to the broadcast address of a subnet are ignored.
 
 ### Changed
 
