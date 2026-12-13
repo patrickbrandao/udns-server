@@ -34,7 +34,8 @@ Regras:
 - Edição recusada por versão antiga mostra o valor atual ao lado do digitado, sem perder o texto.
 - Excluir uma zona exige digitar o nome dela.
 - Registros inativos por incompatibilidade aparecem marcados, com o motivo.
-- Um aviso fixo indica quando o servidor está isolado ou atrasado.
+- Um aviso fixo indica quando o servidor está isolado ou atrasado. Em telas com menos de 400 px de altura, os avisos e a
+  barra de alterações pendentes ficam no lugar deles na página e rolam com ela.
 - Textos em inglês; horas no fuso do navegador, com UTC ao lado.
 - Tema claro e escuro, conforme o sistema.
 

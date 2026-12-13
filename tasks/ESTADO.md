@@ -11,6 +11,7 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 100 entregue (cf87c29): resposta malformada da API aparece como erro dentro da página, sem perder o que foi digitado; a conferência fica só em `web/src/api/shapes.ts`; o texto exato de um nome tem tipo opaco (`Raw`); avisos rolam com a página em telas baixas; `Retry-After` respeitado. As 15 mutações da revisão da 093 reprovam.
 - 2026-12-13: tarefa 080 entregue (4b9957b): `make crash`, no `make check-full`: 600 mortes do processo por SIGKILL em pontos medidos da gravação, da abertura, do checkpoint e do fechamento, sem lote pela metade, lote confirmado perdido nem versão que regride; 1 a 3 minutos. Três defeitos plantados, todos acusados. Não cobre queda de energia. Nenhum pacote fora de `test/` pode importar `test/`.
 - 2026-12-13: tarefa 097 entregue (89f8ccf): o resumo conta todo lote gravado, e o pedido de segredo ausente é uma lista à parte (`MissingPrivate`, `BatchWithPrivate`, `CountMissingPrivate`); custo igual com mil e com dez mil lotes; reserva com teto de 256 por item; `Result.Undone` avisa o que foi anulado; banco com log é conferido só com leitura antes de abrir. 40 mutações reprovadas. Mudou a migração 0002 no lugar: refazer bancos de desenvolvimento.
 - 2026-12-13: tarefa 094 entregue (4e3d7d4): `make dist` compila com caches próprios e vazios; antes, usava um toolchain já extraído que ninguém conferia de novo. Mesmas somas em duas execuções. Corrigidos três laços infinitos no cuidado com os caches. `make image` ainda usa o cache do Docker: tarefa 098.
@@ -110,14 +111,14 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 100 | web | em andamento (retoques da interface) |
+| 101 | revisor | em andamento (lacunas do teste de interrupção) |
 | 099 | dns | em andamento (retoques do DNS) |
 | 096 | revisor | em andamento (pontos cegos da comparação e do fuzzing) |
 | 098 | revisor | em andamento (versões publicadas sem cache nem ambiente) |
 
 ## Revisões pendentes
 
-- 080 (commit 4b9957b): revisão em andamento desde 2026-12-13.
+- 100 (commit cf87c29): revisão em andamento desde 2026-12-13.
 - 097 (commit 89f8ccf): revisão em andamento desde 2026-12-13.
 - **Tempo dos testes do banco:** com `-race`, `internal/store` levou de 197 a 326 s no gancho, com a máquina carregada; o limite do Go é de 10 minutos por pacote. Reduzir antes da F2, que acrescenta testes.
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
@@ -125,6 +126,8 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 080: aprovada com 1 alto, 2 médios e 6 baixos (tarefa 101), todos do teste. Nenhum defeito do produto. De 13 defeitos plantados, 7 acusados, 1 travou o teste, 4 passaram (lote reenviado, reserva, segredo ausente, marcas de exclusão) e 1 é o limite já documentado (`synchronous=OFF`). "Inteiro ou nada" está provado para edições locais e lotes em sequência; falta provar para esses quatro caminhos antes de fechar a F1.
 
 Revisão da 094: aprovada com 1 médio e 8 baixos (tarefas 098 e 096). Nenhuma entrada plantada em cache chegou a um binário, e a conferência de somas não pôde ser desligada sem erro. O médio, anterior à entrega: variáveis como `GOAMD64` e `GOEXPERIMENT` mudam os binários publicados sem aviso; corrigir antes da 0.0.2.
 
@@ -343,7 +346,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em paralelo: 096 e 098 (revisor), 099 (dns) e 100 (web), todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em paralelo: 096, 098 e 101 (revisor) e 099 (dns), todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -370,6 +373,8 @@ Levantado pela 078. A tarefa do `openapi.yaml` decide cada ponto, como decisão 
 9. Contas: alterar conta, permissão por zona, redefinir senha; filtrar auditoria e acessos por conta.
 10. Convenções: `@` para o topo da zona, nomes relativos, alvos completos com ponto final, serial definido pelo servidor,
     papéis em inglês. Avisar quando um TXT sem aspas vira várias strings (revisão da 071).
+11. Um tipo de registro sem formulário (DNSKEY, tipo desconhecido) ainda falha ao abrir "Edit": mostrar só leitura. As
+    exclusões respondem 204 sem corpo, e o 429 leva `Retry-After` (tarefa 100).
 
 ## Para a F3: sincronização (da 076 e da 077)
 
