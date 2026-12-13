@@ -223,9 +223,8 @@ func TestInterruptedMigration(t *testing.T) {
 		t.Fatalf("migration without interruption: %v %s", err, out)
 	}
 	whole := time.Since(start)
-	seed := newSeed()
-	t.Logf("seed %d; the whole process takes %v", seed, whole)
-	random := sequence{seed: seed}
+	t.Logf("the whole process takes %v", whole)
+	random := sequence{seed: newSeed(t)}
 	found := map[int]int{}
 	for range 20 {
 		dir := copyFiles(t, base)
@@ -256,9 +255,8 @@ func TestTornLog(t *testing.T) {
 	if err := os.Remove(filepath.Join(torn, databaseFile+"-shm")); err != nil {
 		t.Fatal(err)
 	}
-	seed := newSeed()
-	t.Logf("seed %d; log of %d bytes", seed, len(log))
-	random := sequence{seed: seed}
+	t.Logf("log of %d bytes", len(log))
+	random := sequence{seed: newSeed(t)}
 	found := map[int]int{}
 	for i := range 12 {
 		size := random.below(len(log))

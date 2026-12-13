@@ -344,6 +344,9 @@ func (w *world) step() {
 		// Without what is wrong, the rest may be right.
 		for _, wrong := range slices.Backward(invalid.Items) {
 			w.refused[wrong.Err.Error()]++
+			if wrong.Index < 0 { // of the edit as a whole: no item to leave out
+				return
+			}
 			if wrong.Index < len(items) {
 				items = slices.Delete(items, wrong.Index, wrong.Index+1)
 			}
@@ -359,8 +362,7 @@ func TestRandomOrder(t *testing.T) {
 	if raceEnabled {
 		worlds, steps, orders = 1, 50, 2
 	}
-	seed := newSeed()
-	t.Logf("seed %d", seed)
+	seed := newSeed(t)
 	fresh := newServer(t)
 	found := map[string]int{}
 	total := 0

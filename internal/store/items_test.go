@@ -470,9 +470,7 @@ func TestNextVersion(t *testing.T) {
 
 // The bytes that the database orders are in the canonical order of names, and none is lost.
 func TestNameKey(t *testing.T) {
-	seed := newSeed()
-	t.Logf("seed %d", seed)
-	random := sequence{seed: seed}
+	random := sequence{seed: newSeed(t)}
 	bytesOf := []byte{0, 1, 2, 'a', 'B', 'b', '.', 'z', 255}
 	names := []dns.Name{{}, name("example.com"), name("Example.COM"), name(strings.Repeat("a", 63) + "." + strings.Repeat(`\000`, 63) + "." +
 		strings.Repeat(`\001`, 63) + "." + strings.Repeat("b", 61))}

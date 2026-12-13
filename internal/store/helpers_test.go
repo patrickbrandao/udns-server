@@ -191,7 +191,21 @@ type sequence struct {
 	n    int
 }
 
-func newSeed() uint64 { return binary.BigEndian.Uint64(randomBytes(8)) }
+// seedEnv gives the tests the seed that a failed one printed, to have the same numbers again.
+const seedEnv = "STORE_TEST_SEED"
+
+func newSeed(t *testing.T) uint64 {
+	t.Helper()
+	seed := binary.BigEndian.Uint64(randomBytes(8))
+	if text := os.Getenv(seedEnv); text != "" {
+		var err error
+		if seed, err = strconv.ParseUint(text, 10, 64); err != nil {
+			t.Fatalf("%s: %v", seedEnv, err)
+		}
+	}
+	t.Logf("seed %d; to repeat: %s=%[1]d", seed, seedEnv)
+	return seed
+}
 
 // below returns a number from 0 to limit-1.
 func (s *sequence) below(limit int) int {
