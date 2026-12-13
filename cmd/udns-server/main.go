@@ -28,31 +28,6 @@ const (
 
 const programName = "udns-server"
 
-// profile selects the defaults of a host installation ("host" or empty) or of the
-// Docker image ("container"). It is set at build time, never by the environment, so
-// that the defaults of the image do not override the configuration file (D-0053):
-//
-//	go build -ldflags "-X main.profile=container" ./cmd/udns-server
-var profile = ""
-
-// Values of profile.
-const (
-	profileHost      = "host"
-	profileContainer = "container"
-)
-
-// parseProfile returns the configuration profile named by the build.
-func parseProfile(s string) (config.Profile, error) {
-	switch s {
-	case "", profileHost:
-		return config.ProfileHost, nil
-	case profileContainer:
-		return config.ProfileContainer, nil
-	}
-	return 0, fmt.Errorf("invalid build profile %q; build with -X main.profile=%s or %s",
-		s, profileHost, profileContainer)
-}
-
 // system is what the commands use from the process: output streams, environment,
 // signals, exit and the steps of the start of serve that may wait. Tests replace parts
 // of it.
@@ -61,7 +36,10 @@ type system struct {
 	lookupEnv      func(string) (string, bool)
 	environ        func() []string
 	hostname       func() (string, error)
-	profile        config.Profile
+	// imageMarker is the file that only the Docker image has: imageMarkerPath.
+	imageMarker string
+	// profile is what runSystem read from imageMarker.
+	profile config.Profile
 
 	// stderrMu keeps whole the messages that warnf writes from its goroutines, and
 	// stdoutMu the help of serve (flagSet.parse).
@@ -110,6 +88,7 @@ func newSystem(stdout, stderr io.Writer) *system {
 		lookupEnv:     os.LookupEnv,
 		environ:       os.Environ,
 		hostname:      os.Hostname,
+		imageMarker:   imageMarkerPath,
 		notify:        signal.Notify,
 		stopNotify:    signal.Stop,
 		ignore:        signal.Ignore,
@@ -170,11 +149,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return runSystem(newSystem(stdout, stderr), args)
 }
 
-// runSystem executes the command line with sys, after the build profile is checked.
+// runSystem executes the command line with sys, after it has learned, once, which defaults
+// apply: the ones of a host or the ones of the Docker image.
 func runSystem(sys *system, args []string) int {
-	p, err := parseProfile(profile)
+	p, err := readProfile(sys.imageMarker)
 	if err != nil {
-		// A broken build stops every command, serve included, so the message must not
+		// A broken marker stops every command, serve included, so the message must not
 		// leave the process stuck on a standard error that nobody reads, nor end it by
 		// SIGPIPE when the reader went away: every command ends with exitFailure here. Only
 		// this path ignores SIGPIPE; the other commands keep the usual behavior of a

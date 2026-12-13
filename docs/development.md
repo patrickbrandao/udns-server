@@ -716,7 +716,7 @@ takes precedence. `make dev-down` removes the containers and the network and kee
 Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.0.1` writes to `dist/` (ignored by Git):
 
 - `udns-server_0.0.1_linux_amd64` and `udns-server_0.0.1_linux_arm64`, static (`CGO_ENABLED=0`), built with
-  `-trimpath`, the Go toolchain of `go.mod` and
+  `-trimpath -buildvcs=false`, the Go toolchain of `go.mod` and
   `-ldflags "-s -w -buildid= -X main.version=... -X main.commit=... -X main.date=..."`, the date being the commit date
   in UTC ([command line](cli.md));
 - `SHA256SUMS`, checked with `sha256sum -c SHA256SUMS`.
@@ -725,20 +725,25 @@ Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.0.1` writes 
 version, commit and date, and loads it into the local image store. `IMAGE` changes the name and `IMAGE_PLATFORMS` the
 platforms (`linux/amd64`, `linux/arm64` or both; a multi-platform load needs the containerd image store of Docker,
 otherwise set one platform). It ends with the SHA-256 of the binary of each platform, read back from the image that was
-loaded: keep these sums with the version, to check what is published.
+loaded, by its name in `SHA256SUMS`.
 
 | Step of `make image` | What it uses |
 |---|---|
 | The tests: the stage `test` of the `Dockerfile`, as in `image-test` | the build cache of Docker; nothing that it compiles goes further |
-| The binaries | compiled as those of `make dist`, outside Docker |
+| The binaries | compiled with the command of `make dist`, outside Docker: the same files |
 | The image: the last stage of the `Dockerfile`, with those binaries in the place of the stage `build` | the pinned base image, without the build cache of Docker |
 
-The binaries of the image are not the files of `make dist`, and their sums are not in `SHA256SUMS`: the defaults of the
-image (folders and ports) are chosen when the binary is compiled, with `-X main.profile=container`
-([Docker](docker.md#the-image)). While the binary does not have the web interface, as today, they are the ones that
-`docker build` makes from a clone of the repository, at the same commit and with the same `VERSION`, `COMMIT` and
-`DATE`, as long as the build cache of Docker is sound: `docker build` compiles with the Go build cache that Docker
-keeps there, where `image-test` writes too.
+The image has the files of `make dist`, with the sums of `SHA256SUMS` (D-0027): the defaults of the image come from a
+file that only the image has ([Docker image defaults](cli.md#docker-image-defaults)). Run `make dist` first: `make image`
+compiles the binaries again, compares them with the `SHA256SUMS` of that version in `dist/` (`dist/rehearsal/` for a
+rehearsal), and stops before the image when a sum is another one, as when `dist/` is of another commit. Without that
+file, it says so, and the sums are yours to compare. To check an image that is already published, see
+[Checking the binary](docker.md#checking-the-binary).
+
+`docker build` from a clone of the repository makes the same files too, at the same commit and with the same `VERSION`,
+`COMMIT` and `DATE`, as long as the build cache of Docker is sound: it compiles with the Go build cache that Docker
+keeps there, where `image-test` writes too. This is checked while the binary does not have the web interface, as today.
+`sh test/check/selftest.sh release-image release-defaults` proves it, for both platforms.
 
 Neither command uses a shared cache, so that an old or changed entry of one never reaches a version. They compile
 everything, the standard library included, in folders of their own in `.cache/`, empty at the start and removed at the

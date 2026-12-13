@@ -470,7 +470,7 @@ var systemFields = map[string]string{
 	"hostname": "dependency", "notify": "dependency", "stopNotify": "dependency", "ignore": "dependency",
 	"exit": "dependency", "now": "dependency", "newTimer": "dependency", "shutdownLimit": "dependency",
 	"startWait": "dependency", "stderrWait": "dependency", "load": "dependency", "newLogger": "dependency",
-	"listen": "dependency",
+	"listen": "dependency", "imageMarker": "dependency",
 	// State of the process: zero in newSystem, set as the commands run (profile by
 	// runSystem, park by parked).
 	"profile": "state", "stderrMu": "state", "stdoutMu": "state", "park": "state", "parkOnce": "state",

@@ -478,7 +478,7 @@ func (s *system) warnf(wait time.Duration, format string, a ...any) bool {
 // reader that comes back, still gets the only report of the failure. stop, closed by
 // SIGTERM or SIGINT, cuts the wait to s.stderrWait more, even when it was closed
 // before (writeTo); SIGHUP changes nothing. stop comes from the subscription of serve, or is nil outside serve,
-// such as for an invalid build profile: then the wait subscribes by itself, SIGHUP
+// such as for a broken marker of the image: then the wait subscribes by itself, SIGHUP
 // included, so that SIGHUP does not end the process.
 func (s *system) startErrorf(stop <-chan struct{}, format string, a ...any) bool {
 	if stop == nil {

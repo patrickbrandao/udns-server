@@ -108,6 +108,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   each one, read back from the image. No variable of the environment changes the binaries of `make dist` and `make image`
   any more: only the ones that `make check` keeps reach them. The folder that a killed run left in `.cache/` is removed
   by the next one.
+- The Docker image has the same binary as the release, with the sums of `SHA256SUMS`, for amd64 and arm64
+  (`docs/docker.md` says how to check it). Its defaults come from the file `/.udns-server-image`, which only the image
+  has, and no longer from `-X main.profile=container`, which does nothing now: an image of your own that copies only the
+  binary has the defaults of a host. With another content in that file, every command fails with a message that names it.
 
 ## [0.0.1] - 2026-12-13
 

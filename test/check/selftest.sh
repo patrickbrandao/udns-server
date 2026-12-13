@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069 and 098), and that
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098 and 104), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
@@ -69,7 +69,8 @@ release-main|make dist refuses a HEAD outside origin/main, builds it with RELEAS
 release-cache|a changed entry in the Go build cache and a changed module in the module cache, both proved to reach a binary built with them, do not reach the binaries of make dist, which are the same each time; a changed zip file of a module fails
 release-environment|GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, GOFLAGS, NODE_ENV and the .npmrc of HOME do not change the binaries of make dist, with the web interface in them, and npm writes nothing to the cache of the user
 release-leftovers|make dist removes the folders of runs that were killed, and the one of a run still going stays, which then ends with the right binaries
-release-image|a changed entry in the build cache of Docker, proved to reach the image of docker build, does not reach the one of make image, whose binaries have the sums that it prints, the same each time and with GOAMD64 and the others in the environment
+release-image|a changed entry in the build cache of Docker, proved to reach the image of docker build, does not reach the one of make image, whose binaries have the sums that it prints, the same each time and with GOAMD64 and the others in the environment; they are the ones of SHA256SUMS of make dist and of docker build for both architectures, and make image refuses a SHA256SUMS that has others
+release-defaults|the binary of make dist uses the defaults of the image in the image, whatever the entry point, and the ones of a host outside it; only root can write the marker of the image, and a marker with another content, or that is not a regular file, stops every command with a clear message
 cdpath|with CDPATH exported, make tidy and scripts/check-cache.sh work
 folder-with-spaces|in a folder with spaces and a quote in its name, tidy, orphans and ignored pass, and tidy fails for a go.mod that is not tidy
 secret|a GitHub token fails [secrets]
@@ -185,8 +186,8 @@ cleanup() {
 		rm -rf "$work"
 	fi
 }
-# What the case release-image left in Docker: its images, and what is in its cache. The empty cache
-# goes away with the limit of Docker: nothing here prunes it.
+# What the cases release-image and release-defaults left in Docker: their images, and what is in the
+# cache of the first. The empty cache goes away with the limit of Docker: nothing here prunes it.
 release_image_cleanup() {
 	if [ -n "$release_cache_id" ]; then
 		in_release_cache 'rm -rf /tmp/gocache/*' >/dev/null 2>&1 ||
@@ -1872,7 +1873,7 @@ image_binary() {
 }
 
 # image_is_clean <name> [VAR=value...]: make image gives binaries with the clean text and the sums
-# that it prints; those go to $work/image-sums.
+# that it prints; those go to $work/image-sums, as SHA256SUMS has them.
 image_is_clean() {
 	name=$1
 	shift
@@ -1881,14 +1882,14 @@ image_is_clean() {
 		show_log
 		return
 	fi
-	sed -n 's/^  \([0-9a-f]\{64\}  linux\/a[a-z0-9]*\)$/\1/p' "$log" >"$work/image-sums"
+	sed -n 's/^  \([0-9a-f]\{64\}  udns-server_0\.0\.1-rehearsal_linux_a[a-z0-9]*\)$/\1/p' "$log" >"$work/image-sums"
 	for arch in amd64 arm64; do
 		if ! image_binary 0.0.1-rehearsal "$arch" "$lab/$arch" || ! has_text selftest-text-clean "$lab/$arch" ||
 			! has_text 0.0.1-rehearsal "$lab/$arch"; then
 			bad "release image, $name: the binary for $arch has not the text of the source"
 			return
 		fi
-		printf '%s  linux/%s\n' "$( (sha256sum "$lab/$arch" 2>/dev/null || shasum -a 256 "$lab/$arch") | cut -d ' ' -f 1)" "$arch"
+		printf '%s  udns-server_0.0.1-rehearsal_linux_%s\n' "$( (sha256sum "$lab/$arch" 2>/dev/null || shasum -a 256 "$lab/$arch") | cut -d ' ' -f 1)" "$arch"
 	done >"$lab/sums"
 	if ! cmp -s "$lab/sums" "$work/image-sums"; then
 		bad "release image, $name: the binaries of the image have not the sums that make image printed"
@@ -1924,14 +1925,18 @@ case_release_image() {
 
 	# plain_build <date>: docker build, with the version and the commit that make image gives.
 	plain_build() {
-		docker buildx build --builder "$(docker context show)" --progress plain --load \
+		docker buildx build --builder "$(docker context show)" --progress plain --load --platform linux/amd64,linux/arm64 \
 			--build-arg VERSION=0.0.1-rehearsal --build-arg COMMIT="$(git rev-parse HEAD)" --build-arg DATE="$1" \
 			-t "$release_image:plain" . >"$log" 2>&1
 	}
 	native=$(docker version --format '{{.Server.Arch}}')
 	if ! plain_build "$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" ||
-		! image_binary plain "$native" "$lab/plain-clean"; then
+		! image_binary plain amd64 "$lab/plain-amd64" || ! image_binary plain arm64 "$lab/plain-arm64"; then
 		bad "release image: docker build failed before anything was changed"
+		show_log
+	fi
+	if ! release_dist 0 RELEASE_REHEARSAL=1 || ! rehearsal_artifacts; then
+		bad "release image: make dist failed"
 		show_log
 	fi
 	if ! in_release_cache "grep -rlaF selftest-text-clean /tmp/gocache | grep -- '-d\$' | xargs perl -pi -e s/selftest-text-clean/selftest-text-dirty/g && grep -rqaF selftest-text-dirty /tmp/gocache" \
@@ -1946,11 +1951,19 @@ case_release_image() {
 	else
 		ok "release image: the changed entry reaches the image of docker build"
 		image_is_clean "changed entry in the build cache"
-		if cmp -s "$lab/plain-clean" "$lab/$native"; then
-			ok "release image: the binary for $native is the one that docker build made before the change"
+		if cmp -s dist/rehearsal/SHA256SUMS "$work/image-sums" && ! grep -q 'does not have udns-server_' "$log"; then
+			ok "release image: the sums are the ones of SHA256SUMS of make dist"
 		else
-			bad "release image: the binary for $native is not the one of docker build; scripts/release.sh and the stage build of the Dockerfile do not compile in the same way"
+			bad "release image: the binaries are not the ones of make dist"
+			sed 's/^/    | /' dist/rehearsal/SHA256SUMS
 		fi
+		for arch in amd64 arm64; do
+			if cmp -s "$lab/plain-$arch" "$lab/$arch"; then
+				ok "release image: the binary for $arch is the one that docker build made before the change"
+			else
+				bad "release image: the binary for $arch is not the one of docker build; scripts/release.sh and the stage build of the Dockerfile do not compile in the same way"
+			fi
+		done
 		cp "$work/image-sums" "$work/image-sums-clean"
 		# shellcheck disable=SC2086 # One word for each variable.
 		image_is_clean "second run, with $changing_variables" $changing_variables
@@ -1960,8 +1973,99 @@ case_release_image() {
 			bad "release image: the two runs gave different binaries"
 		fi
 	fi
+	# As the one of another commit, for one architecture only.
+	sed '/_arm64$/s/^......../00000000/' dist/rehearsal/SHA256SUMS >"$lab/sums-of-another"
+	cp "$lab/sums-of-another" dist/rehearsal/SHA256SUMS
+	docker image rm "$release_image:0.0.1-rehearsal" >/dev/null 2>&1 || true
+	if RELEASE_REHEARSAL=1 make --no-print-directory image VERSION=0.0.1 IMAGE="$release_image" >"$log" 2>&1 ||
+		! grep -q 'SHA256SUMS has another sum for udns-server_0.0.1-rehearsal_linux_arm64' "$log" ||
+		docker image inspect "$release_image:0.0.1-rehearsal" >/dev/null 2>&1; then
+		bad "release image: make image did not refuse, before the image, a SHA256SUMS that has another binary"
+		show_log
+	else
+		ok "release image: make image refuses a SHA256SUMS that has another binary, and makes no image"
+	fi
 	release_image_cleanup
-	rm -rf "$lab"
+	rm -rf "$lab" dist
+	reset_copy
+}
+
+# --- The defaults of the image, with the binary of a host installation (task 104) ---------------
+# config_of <docker run arguments...>: the four defaults that differ, on one line; false when the
+# command fails. Its output is in $log.
+config_of() {
+	docker run --rm --pull=never --name "$release_image" "$@" >"$log" 2>&1 || return 1
+	awk '$1 ~ /^(data_dir|dns.listen|http.listen|https.listen)$/ { printf "%s ", $2 }' "$log"
+}
+
+# broken_marker <name> <path>: every command of the image fails with that marker.
+broken_marker() {
+	for command in "config check" healthcheck serve version; do
+		rc=0
+		# shellcheck disable=SC2086 # The subcommand is another word.
+		docker run --rm --pull=never --name "$release_image" -v "$2:/.udns-server-image:ro" \
+			"$release_image:0.0.1-rehearsal" $command >"$log" 2>&1 || rc=$?
+		if [ "$rc" -ne 1 ] || ! grep -q 'cannot tell whether this is the Docker image: /.udns-server-image ' "$log"; then
+			bad "release defaults, $1: $command does not stop with a clear message (exit code $rc)"
+			show_log
+			return
+		fi
+	done
+	ok "release defaults, $1: every command stops:"
+	sed 's/^/    | /' "$log" | cut -c1-200
+}
+
+case_release_defaults() {
+	echo "selftest: release, the same binary in the image and on a host"
+	lab=$(cd "$work" && pwd -P)/lab
+	mkdir -p "$lab"
+	printf 'host\n' >"$lab/text"
+	chmod 0444 "$lab/text"
+	release_image=udns-selftest-image-$$
+	rm -rf dist
+	native=$(docker version --format '{{.Server.Arch}}')
+	if ! release_dist 0 RELEASE_REHEARSAL=1 ||
+		! RELEASE_REHEARSAL=1 make --no-print-directory image VERSION=0.0.1 IMAGE="$release_image" \
+			IMAGE_PLATFORMS="linux/$native" >"$log" 2>&1; then
+		bad "release defaults: make dist or make image failed"
+		show_log
+		release_image_cleanup
+		rm -rf "$lab" dist
+		reset_copy
+		return
+	fi
+	image=$release_image:0.0.1-rehearsal
+	binary=$(pwd -P)/dist/rehearsal/udns-server_0.0.1-rehearsal_linux_$native
+	in_image="/data :2053 :2080 :2443 "
+	on_host="/var/lib/udns/server :53 :80 :443 "
+	go_image=$(sed -n 's/^GO_LINUX_IMAGE *:= *//p' Makefile)
+	if [ "$(config_of "$image" config check)" = "$in_image" ] &&
+		[ "$(config_of --entrypoint /usr/local/bin/udns-server "$image" config check)" = "$in_image" ] &&
+		[ "$(config_of -v "$binary:/elsewhere:ro" --entrypoint /elsewhere "$image" config check)" = "$in_image" ]; then
+		ok "release defaults: in the image, $in_image, whatever the entry point"
+	else
+		bad "release defaults: the image has not its defaults"
+		show_log
+	fi
+	if [ "$(config_of --user 10001:10001 -v "$binary:/usr/local/bin/udns-server:ro" "$go_image" udns-server config check)" = "$on_host" ]; then
+		ok "release defaults: the same binary, outside the image, $on_host"
+	else
+		bad "release defaults: the binary of make dist has not the defaults of a host"
+		show_log
+	fi
+	docker create --pull never --name "$release_image" "$image" >/dev/null
+	docker cp "$release_image:/.udns-server-image" - >"$lab/marker.tar" || true
+	docker rm -f "$release_image" >/dev/null 2>&1 || true
+	if tar --numeric-owner -tvf "$lab/marker.tar" | grep -Eq '^-r--r--r--[^0-9]+([0-9]+ +)?0[ /]+0 '; then
+		ok "release defaults: the marker belongs to root, and nobody else writes to it"
+	else
+		bad "release defaults: the marker is not a file of root, with mode 0444"
+		tar --numeric-owner -tvf "$lab/marker.tar" | sed 's/^/    | /'
+	fi
+	broken_marker "another content" "$lab/text"
+	broken_marker "not a regular file" /dev/null
+	release_image_cleanup
+	rm -rf "$lab" dist
 	reset_copy
 }
 

@@ -1,7 +1,7 @@
 # Docker
 
-The Docker image holds the same static binary as a host installation, for Linux amd64 and arm64. It is built from
-the `Dockerfile` at the repository root. For a group of three servers on one machine, `make dev-up` builds the image
+The Docker image holds the same static binary as a host installation, with the same SHA-256, for Linux amd64 and arm64
+([Checking the binary](#checking-the-binary)). It is built from the `Dockerfile` at the repository root. For a group of three servers on one machine, `make dev-up` builds the image
 and starts the group, and `make dev-down` stops it (`make dev-down DATA=1` also removes its data); without `make`,
 `docker compose up --build -d` does the same once the secrets are set. See
 [Development group](../deploy/dev/README.md) and [Development checks](development.md), where `make containers` proves
@@ -11,8 +11,8 @@ the limits of the containers.
 
 | Item | Value |
 |---|---|
-| Base | `scratch`: the binary, the CA certificates and `/data`; no shell, no package manager |
-| Read-only files | `/etc` and `/usr/local/bin`, owned by root, folders readable by every user (see below) |
+| Base | `scratch`: the binary, the CA certificates, `/.udns-server-image` and `/data`; no shell, no package manager |
+| Read-only files | `/etc`, `/usr/local/bin` and `/.udns-server-image`, owned by root, folders readable by every user (see below) |
 | User | 10001, not root |
 | Writable folder | `/data`, a volume with the configuration and the data |
 | Configuration file | `/data/config.yaml` (optional, see [Configuration](configuration.md)) |
@@ -25,9 +25,13 @@ the limits of the containers.
 The folders of `/etc` are readable by every user, so that the server reads the CA certificates and the
 `/etc/resolv.conf` and `/etc/hosts` that Docker mounts.
 
-The defaults of the image (configuration file, data folder and ports) are part of the binary, chosen when it is
-built, not environment variables: a `config.yaml` in `/data` is never overridden by the image. Any `udns-server`
-command runs in place of `serve`:
+The defaults of the image (configuration file, data folder and ports) are not environment variables: a `config.yaml` in
+`/data` is never overridden by the image. The binary uses them because it finds the file `/.udns-server-image`
+([Docker image defaults](cli.md#docker-image-defaults)), also in `docker exec`, in the health check and with another
+entry point. Do not mount anything over that file: with another content in it, every command fails. An image of your
+own that copies only the binary has the defaults of a host; build it on top of this image instead.
+
+Any `udns-server` command runs in place of `serve`:
 
 ```sh
 docker run --rm ghcr.io/patrickbrandao/udns-server version
@@ -70,6 +74,21 @@ docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privi
   -e UDNS_SYNC_NEW_GROUP=true \
   ghcr.io/patrickbrandao/udns-server
 ```
+
+## Checking the binary
+
+From 0.0.2 on, the binary of the image is the one of the release, with the sum that `SHA256SUMS` has for it (the image
+of 0.0.1 had a binary of its own). Take it out of the image, without running it, and compare:
+
+```sh
+docker create --name udns-check --platform linux/amd64 ghcr.io/patrickbrandao/udns-server:0.0.2
+docker cp udns-check:/usr/local/bin/udns-server udns-server_0.0.2_linux_amd64
+docker rm udns-check
+grep linux_amd64 SHA256SUMS | sha256sum -c -
+```
+
+The last command prints `udns-server_0.0.2_linux_amd64: OK`. Do the same with `arm64` in the four lines for the other
+platform; the machine does not have to be of that platform.
 
 ## Building
 
@@ -183,5 +202,8 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   --build-arg DATE="$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
   -t ghcr.io/patrickbrandao/udns-server:0.0.1 .
 ```
+
+From a clone without changes, at the commit of a version and with its `VERSION`, `COMMIT` and `DATE`, this gives the
+binary of the release, byte by byte ([Artifacts of a version](development.md#artifacts-of-a-version)).
 
 The base images of the build stages are pinned by digest at the top of the `Dockerfile`.

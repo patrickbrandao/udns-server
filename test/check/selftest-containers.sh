@@ -299,17 +299,17 @@ insert_after Dockerfile "$source_last" 'RUN mv /usr/local/go/bin/go /usr/local/g
 expect_fail "go replaced by another program (fixed form)" 'ln -s /bin/true /usr/local/go/bin/go", which wantDockerfile does not have'
 
 edit Dockerfile 's|^    GOOS=\$TARGETOS GOARCH=|    sed -i s/unknown/untested/ cmd/udns-server/main.go; GOOS=$TARGETOS GOARCH=|'
-expect_fail "the RUN of the stage build edits the code (fixed form)" 'line 83: found "RUN --mount=type=cache'
+expect_fail "the RUN of the stage build edits the code (fixed form)" 'line 87: found "RUN --mount=type=cache'
 
 edit Dockerfile 's|^COPY --from=build --chown=0:0 --chmod=0555 |COPY --from=test --chown=0:0 --chmod=0555 |'
-expect_fail "the binary copied from another stage (fixed form)" 'line 107: found "COPY --from=test --chown=0:0 --chmod=0555'
+expect_fail "the binary copied from another stage (fixed form)" 'line 111: found "COPY --from=test --chown=0:0 --chmod=0555'
 
 # What Docker and the test could read differently: refused even with wantDockerfile changed too.
 replace_both 'USER 10001:10001' 'USER 10001:10001 \' ''
-expect_fail "USER, a continuation and a blank line before the RUN of the stage test" "continues on line 70, which is blank"
+expect_fail "USER, a continuation and a blank line before the RUN of the stage test" "continues on line 73, which is blank"
 
 replace_both '    go vet ./... && go test -count=1 ./...' '    go vet ./... && go test -count=1 ./... \' '# \' '    || true'
-expect_fail "a comment inside the RUN of the stage test" "continues on line 72, which is a comment"
+expect_fail "a comment inside the RUN of the stage test" "continues on line 75, which is a comment"
 
 insert_both 'FROM deps AS source' 'ENV GO\' 'FLAGS=-run=^$'
 expect_fail "ENV GO\\ and FLAGS=-run=^\$ on the next line" "ends with \\ without a space before it"

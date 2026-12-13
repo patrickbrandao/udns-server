@@ -1,7 +1,6 @@
 package main
 
 import (
-	"slices"
 	"strings"
 	"testing"
 
@@ -34,7 +33,7 @@ func TestRun(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// The signals are the fake ones of newTestEnv: serve, run with the real ones,
-			// would leave them changed in the test process (see TestRunInvalidProfile).
+			// would leave them changed in the test process (see TestRunBrokenMarker).
 			e := newTestEnv(t, nil)
 			code := e.within(endLimit, tt.args, func() int { return runSystem(e.sys, tt.args) })
 			stdout, stderr := e.stdout, e.stderr
@@ -54,46 +53,6 @@ func TestRun(t *testing.T) {
 				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tt.wantStderr)
 			}
 		})
-	}
-}
-
-func TestParseProfile(t *testing.T) {
-	for in, want := range map[string]config.Profile{
-		"":          config.ProfileHost,
-		"host":      config.ProfileHost,
-		"container": config.ProfileContainer,
-	} {
-		got, err := parseProfile(in)
-		if err != nil || got != want {
-			t.Errorf("parseProfile(%q) = %v, %v; want %v", in, got, err, want)
-		}
-	}
-	if _, err := parseProfile("docker"); err == nil || !strings.Contains(err.Error(), "-X main.profile=host or container") {
-		t.Errorf("parseProfile(docker) = %v", err)
-	}
-}
-
-// TestRunInvalidProfile runs the command line with an invalid build profile. The
-// signals of the system are the fake ones of newTestEnv: the real ones would leave
-// SIGPIPE ignored, which every child started by a later test would inherit, and
-// SIGTERM, SIGINT and SIGHUP parked in the test process, as the process ends (task
-// 043).
-// TestProcessInvalidProfile runs the real process.
-func TestRunInvalidProfile(t *testing.T) {
-	old := profile
-	profile = "docker"
-	t.Cleanup(func() { profile = old })
-	e := newTestEnv(t, nil)
-	if code := e.within(endLimit, []string{"version"}, func() int { return runSystem(e.sys, []string{"version"}) }); code != exitFailure {
-		t.Errorf("exit code = %d, want %d", code, exitFailure)
-	}
-	if !strings.Contains(e.stderr.String(), `invalid build profile "docker"`) || e.stdout.String() != "" {
-		t.Errorf("stdout %q, stderr %q", e.stdout.String(), e.stderr.String())
-	}
-	want := []string{"ignore broken pipe", "notify SIGTERM,SIGINT", "notify SIGHUP", "notify SIGTERM,SIGINT,SIGHUP",
-		"stop SIGTERM,SIGINT", "stop SIGHUP"}
-	if events := e.signalEvents(); !slices.Equal(events, want) {
-		t.Errorf("signal events %q, want %q", events, want)
 	}
 }
 

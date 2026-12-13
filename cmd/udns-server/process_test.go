@@ -34,9 +34,9 @@ import (
 // start with UDNS_, which the configuration would refuse as unknown.
 const childEnv = "GO_TEST_UDNS_SERVER_MAIN"
 
-// childProfileEnv sets, in a child, the build profile, as -ldflags "-X main.profile=..."
-// does: the variable is set before main runs, and the environment is not read again.
-const childProfileEnv = "GO_TEST_UDNS_SERVER_PROFILE"
+// childMarkerEnv names, in a child, the file that it takes for the marker of the Docker
+// image, instead of imageMarkerPath. Only a child that does not run main() gets it.
+const childMarkerEnv = "GO_TEST_UDNS_SERVER_MARKER"
 
 // childSubscribedEnv names a file that a child creates once it has subscribed to
 // SIGHUP, so that a test sends SIGHUP only then: before it, SIGHUP ends any process
@@ -73,23 +73,24 @@ const shutdownDeadline = 10 * time.Second
 
 func TestMain(m *testing.M) {
 	if os.Getenv(childEnv) == "1" {
-		if p, ok := os.LookupEnv(childProfileEnv); ok {
-			profile = p
-		}
-		marker, wait, loads := os.Getenv(childSubscribedEnv), os.Getenv(childStderrWaitEnv), os.Getenv(childLoadsEnv)
-		ready := os.Getenv(childReadyEnv)
-		if marker == "" && wait == "" && loads == "" && ready == "" {
+		subscribed, wait, loads := os.Getenv(childSubscribedEnv), os.Getenv(childStderrWaitEnv), os.Getenv(childLoadsEnv)
+		ready, marker := os.Getenv(childReadyEnv), os.Getenv(childMarkerEnv)
+		if subscribed == "" && wait == "" && loads == "" && ready == "" && marker == "" {
 			main()
 			return
 		}
-		os.Exit(runSystem(childSystem(marker, wait, loads == "1", ready), os.Args[1:]))
+		sys := childSystem(subscribed, wait, loads == "1", ready)
+		if marker != "" {
+			sys.imageMarker = marker
+		}
+		os.Exit(runSystem(sys, os.Args[1:]))
 	}
 	os.Exit(m.Run())
 }
 
 // childSystem returns the system of a child with the changes that its environment
 // asks for: see childSubscribedEnv, childStderrWaitEnv, childLoadsEnv and childReadyEnv.
-func childSystem(marker, wait string, loads bool, ready string) *system {
+func childSystem(subscribed, wait string, loads bool, ready string) *system {
 	sys := newSystem(os.Stdout, os.Stderr)
 	if ready != "" {
 		sys.started = func(addr string) {
@@ -106,13 +107,13 @@ func childSystem(marker, wait string, loads bool, ready string) *system {
 		}
 		sys.stderrWait = d
 	}
-	if marker != "" {
+	if subscribed != "" {
 		notify := sys.notify
 		sys.notify = func(c chan<- os.Signal, sig ...os.Signal) {
 			notify(c, sig...)
 			if slices.Contains(sig, os.Signal(syscall.SIGHUP)) {
 				//nolint:gosec // G703: a file in a temporary folder, named by the test that started this child
-				if err := os.WriteFile(marker, nil, 0o600); err != nil {
+				if err := os.WriteFile(subscribed, nil, 0o600); err != nil {
 					os.Exit(99)
 				}
 			}
@@ -983,11 +984,12 @@ func TestProcessStartErrorSIGHUP(t *testing.T) {
 	}
 }
 
-// TestProcessInvalidProfile reproduces the review of task 025: with an invalid build
-// profile and a standard error whose reader went away, the message ended the process by
+// TestProcessBrokenMarker reproduces the review of task 025: with a broken marker of the
+// image and a standard error whose reader went away, the message ended the process by
 // SIGPIPE. Every command ends with exit code 1 instead. The other commands still end by
 // SIGPIPE on a broken output, as command line tools do.
-func TestProcessInvalidProfile(t *testing.T) {
+func TestProcessBrokenMarker(t *testing.T) {
+	marker := markerFile(t, "bad\n")
 	for _, args := range [][]string{{"version"}, {"serve"}, {"config", "check"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			t.Parallel()
@@ -996,7 +998,7 @@ func TestProcessInvalidProfile(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = r.Close() // the reader went away
-			cmd, _ := startFailingChild(t, args, map[string]string{childProfileEnv: "bad"}, w, nil)
+			cmd, _ := startFailingChild(t, args, map[string]string{childMarkerEnv: marker}, w, nil)
 			if code := exitCodeOf(t, waitCmd(t, cmd)); code != exitFailure {
 				t.Errorf("exit code %d, want %d", code, exitFailure)
 			}
@@ -1010,9 +1012,9 @@ func TestProcessInvalidProfile(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = r.Close() }()
-		cmd, _ := startFailingChild(t, []string{"version"}, map[string]string{childProfileEnv: "bad"}, w, nil)
+		cmd, _ := startFailingChild(t, []string{"version"}, map[string]string{childMarkerEnv: marker}, w, nil)
 		data, code, _ := readUntilExit(t, cmd, r)
-		if code != exitFailure || !strings.Contains(string(data), `udns-server: invalid build profile "bad"`) {
+		if code != exitFailure || !strings.Contains(string(data), "udns-server: cannot tell whether this is the Docker image: "+marker) {
 			t.Errorf("exit code %d, stderr %q", code, data)
 		}
 	})

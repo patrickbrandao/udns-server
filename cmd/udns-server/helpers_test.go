@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,6 +70,7 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 	_, given := vars["UDNS_METRICS_LISTEN"]
 	e.freeListen = !given
 	sys := newSystem(e.stdout, e.stderr)
+	sys.imageMarker = filepath.Join(t.TempDir(), "no-marker")
 	sys.lookupEnv = func(k string) (string, bool) {
 		v, ok := e.vars[k]
 		return v, ok

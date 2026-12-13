@@ -28,18 +28,19 @@
 # They are static (CGO_ENABLED=0), built with -trimpath and with the Go toolchain of go.mod,
 # so two runs on the same commit give identical files.
 #
-# Both compile in the same way, here, and take nothing from a shared cache (tasks 094 and 098): an
-# entry that is old, or that someone changed, must never reach a version, and the go command checks
-# only the size of what it keeps. They compile everything, the standard library too, in folders of
+# Both compile with the same command, here, and take nothing from a shared cache (tasks 094 and
+# 098): an entry that is old, or that someone changed, must never reach a version, and the go
+# command checks only the size of what it keeps. They compile everything, the standard library too, in folders of
 # their own under .cache/release.<process>.<random>/, empty at the start and removed at the end. The
 # Go modules come from the module cache as the zip files that it downloaded, when they are there, and
 # the go command checks each one against go.sum.
 #
-# The binaries of the image are not those of dist: the defaults of the image are chosen when the
-# binary is compiled (main.profile=container, D-0053). The image is the last stage of the Dockerfile,
-# in which the stage build, which would compile with the build cache of Docker, gives place to the
-# binaries compiled here. Its tests run before, as in docker build, and the sum of each binary is
-# read back from the image that was loaded.
+# The image has the same binaries as dist (D-0027), with the sums of SHA256SUMS: a file of the image
+# tells them to use its defaults (D-0053). The image is the last stage of the Dockerfile, in which
+# the stage build, which would compile with the build cache of Docker, gives place to the binaries
+# compiled here. Its tests run before, as in docker build, and the sum of each binary is read back
+# from the image that was loaded. When dist/ has the SHA256SUMS of that version, its sums must be
+# the ones of these binaries.
 #
 # Nothing of the environment but the variables of scripts/check-env.sh and RELEASE_REHEARSAL gets
 # here (task 098): GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, NODE_ENV and others would change the
@@ -72,6 +73,7 @@ fail() {
 	exit 1
 }
 
+arches="amd64 arm64"
 case $mode in
 dist) [ "$#" -eq 3 ] || usage ;;
 image) [ "$#" -eq 4 ] || usage ;;
@@ -181,8 +183,7 @@ trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
 
 # Git without the configuration of the user and of the system, whose filters, attributes and line
-# ends would change the files of the copy. The go command writes into the binaries of dist what Git
-# says of it.
+# ends would change the files of the copy.
 git_settings="GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1"
 git_clean() {
 	# shellcheck disable=SC2086 # One word for each variable.
@@ -222,15 +223,24 @@ npm_release() {
 		npm_config_userconfig="$work/npm/user" npm_config_globalconfig="$work/npm/global" npm "$@" >/dev/null)
 }
 
-# compile <arch> <output> <linker flags before the ones of the version> [build flags...]
+# compile <arch>: the binary of the version, in $work/out. The stage build of the Dockerfile has the
+# same command. -buildvcs=false: that stage has no Git data to write into the binary, which has the
+# commit and its date anyway.
 compile() {
-	arch=$1
-	output=$2
-	flags=$3
-	shift 3
-	go_release "$arch" build -trimpath "$@" \
-		-ldflags "-s -w -buildid= $flags-X main.version=$built -X main.commit=$commit -X main.date=$date" \
-		-o "$output" ./cmd/udns-server || fail "compilation failed for linux/$arch"
+	echo "$mode: compiling the binary for linux/$1"
+	go_release "$1" build -trimpath -buildvcs=false \
+		-ldflags "-s -w -buildid= -X main.version=$built -X main.commit=$commit -X main.date=$date" \
+		-o "$work/out/$(binary_name "$1")" ./cmd/udns-server || fail "compilation failed for linux/$1"
+}
+
+# binary_name <arch>: the name of the binary in a release.
+binary_name() {
+	printf 'udns-server_%s_linux_%s' "$built" "$1"
+}
+
+# sum_of <file>
+sum_of() {
+	$sum "$1" | cut -d ' ' -f 1
 }
 
 # build_interface: the package web embeds web/dist. When the binary imports it, the interface is
@@ -258,11 +268,21 @@ if [ "$mode" = image ]; then
 	(cd "$src" && sh scripts/check-image.sh "$work/test") || fail "the tests of the image failed"
 	build_interface
 	for arch in $arches; do
-		echo "$mode: compiling the binary for linux/$arch"
-		# As the stage build does, which has no Git data.
-		compile "$arch" "$work/out/$arch/udns-server" "-X main.profile=container " -buildvcs=false
-		mkdir "$work/out/$arch/data"
+		compile "$arch"
 	done
+	# Before the image is made: one version never has two sets of binaries.
+	sums=dist${rehearsal:+/rehearsal}/SHA256SUMS
+	for arch in $arches; do
+		name=$(binary_name "$arch")
+		listed=
+		[ ! -f "$sums" ] || listed=$(awk -v name="$name" '$2 == name { print $1 }' "$sums")
+		if [ -z "$listed" ]; then
+			echo "$mode: $sums does not have $name: compare the sum below with the one of make dist"
+		elif [ "$listed" != "$(sum_of "$work/out/$name")" ]; then
+			fail "$sums has another sum for $name, as from another commit: run make dist again on this one"
+		fi
+	done
+	mkdir "$work/out/data"
 	# The target binaries takes the name of the stage build of the Dockerfile, which then does not
 	# run. no-cache: the CA certificates come from the pinned base image, and not from a layer kept
 	# by an earlier build.
@@ -274,7 +294,7 @@ if [ "$mode" = image ]; then
   "target": {
     "binaries": {
       "context": "out",
-      "dockerfile-inline": "FROM scratch\nARG TARGETARCH\nCOPY \$TARGETARCH/ /tmp/out/\n",
+      "dockerfile-inline": "FROM scratch\nARG TARGETARCH\nCOPY udns-server_${built}_linux_\$TARGETARCH /tmp/out/udns-server\nCOPY data /tmp/out/data\n",
       "platforms": [$platforms_json],
       "no-cache": true
     },
@@ -295,17 +315,17 @@ EOF
 	for arch in $arches; do
 		container=udns-release-$$-$arch
 		docker create --platform "linux/$arch" --pull never --name "$container" "$image:$built" >/dev/null &&
-			docker cp -q "$container:/usr/local/bin/udns-server" "$work/out/$arch/loaded" ||
+			docker cp -q "$container:/usr/local/bin/udns-server" "$work/loaded.$arch" ||
 			fail "cannot read the binary of $image:$built for linux/$arch"
 		docker rm "$container" >/dev/null || fail "cannot remove the container $container"
 		container=
-		cmp -s "$work/out/$arch/udns-server" "$work/out/$arch/loaded" ||
+		cmp -s "$work/out/$(binary_name "$arch")" "$work/loaded.$arch" ||
 			fail "the image $image:$built has, for linux/$arch, another binary than the one compiled here; do not publish it"
 	done
 	echo "$mode: built $image:$built for $platforms, in the local image store only (not published)${rehearsal:+; REHEARSAL, never publish it}"
-	echo "$mode: SHA-256 of /usr/local/bin/udns-server in the image:"
+	echo "$mode: SHA-256 of /usr/local/bin/udns-server in the image, by its name in SHA256SUMS:"
 	for arch in $arches; do
-		printf '  %s  linux/%s\n' "$($sum "$work/out/$arch/loaded" | cut -d ' ' -f 1)" "$arch"
+		printf '  %s  %s\n' "$(sum_of "$work/loaded.$arch")" "$(binary_name "$arch")"
 	done
 	exit 0
 fi
@@ -328,10 +348,8 @@ case $out in
 esac
 
 build_interface
-for arch in amd64 arm64; do
-	name=udns-server_${built}_linux_$arch
-	echo "$mode: building $name"
-	compile "$arch" "$work/out/$name" ""
+for arch in $arches; do
+	compile "$arch"
 done
 
 (cd "$work/out" && $sum udns-server_"${built}"_linux_amd64 udns-server_"${built}"_linux_arm64 >SHA256SUMS) ||

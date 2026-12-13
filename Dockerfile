@@ -25,13 +25,16 @@ COPY go.mod go.sum ./
 RUN go mod download && go mod verify
 
 # --- Files of the runtime root ---------------------------------------------------------
-# The tree of /etc that the runtime image gets, with its modes set here: folders 0755 and
-# files 0444, all owned by root (the COPY below sets the owner). Docker mounts resolv.conf
-# and hosts into /etc at run time, so the service user must be able to traverse it. A
-# COPY --chmod would apply the file mode to the folders it creates as well.
+# The files that the runtime image gets besides the binary, with their modes set here: folders
+# 0755 and files 0444, all owned by root (the COPY below sets the owner). Docker mounts
+# resolv.conf and hosts into /etc at run time, so the service user must be able to traverse it.
+# A COPY --chmod would apply the file mode to the folders it creates as well.
+# /.udns-server-image tells the binary, which is the one of a host installation, to use the
+# defaults of the image: /data/config.yaml, /data, ports 2053, 2080 and 2443. Its path and its
+# text are the ones of cmd/udns-server/profile.go.
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS rootfs
-RUN install -d -m 0755 /rootfs/etc /rootfs/etc/ssl /rootfs/etc/ssl/certs \
-    && install -p -m 0444 /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt
+RUN echo container >/tmp/.udns-server-image && install -d -m 0755 /rootfs/etc /rootfs/etc/ssl /rootfs/etc/ssl/certs \
+    && install -p -m 0444 /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs && install -m 0444 /tmp/.udns-server-image /rootfs
 
 # --- Web interface ---------------------------------------------------------------------
 FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
@@ -71,11 +74,10 @@ RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
     go vet ./... && go test -count=1 ./...
 
 # --- Binary ----------------------------------------------------------------------------
-# Built on top of the test stage: no tests, no binary. main.profile=container selects the
-# defaults of the image (/data/config.yaml, /data, ports 2053, 2080 and 2443). COMMIT and
-# DATE left empty are reported as "unknown": the build context has no Git data. For the image of a
-# version, scripts/release.sh compiles the same binary without the cache below, which every build
-# shares, and puts it in the place of this stage: a change to the command changes that script too.
+# Built on top of the test stage: no tests, no binary. COMMIT and DATE left empty are reported as
+# "unknown": the build context has no Git data. For a version, scripts/release.sh compiles the same
+# binary, byte by byte, without the cache below, which every build shares, and puts it in the place
+# of this stage: a change to the command changes that script too.
 FROM test AS build
 ARG TARGETOS
 ARG TARGETARCH
@@ -84,14 +86,14 @@ ARG COMMIT=""
 ARG DATE=""
 RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
     GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
-      -ldflags "-s -w -buildid= -X main.profile=container -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
+      -buildvcs=false -ldflags "-s -w -buildid= -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
       -o /tmp/out/udns-server ./cmd/udns-server \
     && mkdir /tmp/out/data
 
 # --- Runtime ---------------------------------------------------------------------------
-# No shell, no package manager, no libraries: the static binary, the CA certificates for
-# outgoing TLS (remote syslog, ACME, S3) and /data, the only writable folder. /etc holds
-# only the CA certificates; Docker adds resolv.conf, hosts and hostname when it starts.
+# No shell, no package manager, no libraries: the static binary, the marker of the image, the CA
+# certificates for outgoing TLS (remote syslog, ACME, S3) and /data, the only writable folder. /etc
+# holds only the CA certificates; Docker adds resolv.conf, hosts and hostname when it starts.
 FROM scratch AS runtime
 ARG VERSION=dev
 ARG COMMIT=""

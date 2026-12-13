@@ -308,22 +308,25 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/udns-server ./cmd/udns-ser
 Release builds inject the version, the commit and the commit date in UTC:
 
 ```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-  -ldflags "-s -w -X main.version=0.0.1 -X main.commit=$(git rev-parse HEAD) \
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
+  -ldflags "-s -w -buildid= -X main.version=0.0.1 -X main.commit=$(git rev-parse HEAD) \
     -X main.date=$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
   -o bin/udns-server ./cmd/udns-server
 ```
 
 ### Docker image defaults
 
-The defaults of the Docker image (configuration file `/data/config.yaml`, data folder `/data`, ports 2053, 2080 and
-2443) are chosen when the binary is built, not by environment variables, so that the image never overrides the
-configuration file:
+The Docker image has the same binary, with other defaults: configuration file `/data/config.yaml`, data folder `/data`
+and ports 2053, 2080 and 2443. Every command looks, once, at its start, for the file `/.udns-server-image`, which only
+the image has:
 
-```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.profile=container" \
-  -o bin/udns-server ./cmd/udns-server
-```
+| `/.udns-server-image` | Result |
+|---|---|
+| Does not exist | the defaults of a host installation |
+| A regular file with the text `container` and a line end, as the image has it | the defaults of the image |
+| Anything else: another text, not readable, a folder, a link | every command fails with exit code 1 and a message that names the file, even when nobody reads the standard error |
 
-`main.profile` accepts `host` (the default) and `container`. Any other value makes every command fail with exit code
-1, even when nobody reads the standard error.
+The file is in the root folder, where only root writes: a user without privileges cannot change the defaults of a
+server. No environment variable and no option changes its path, and the configuration file and the `UDNS_*` variables
+win over the defaults in both cases. On a host, never create this file. A binary copied from the image to a host uses
+the defaults of a host.

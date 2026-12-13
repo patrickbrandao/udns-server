@@ -20,8 +20,8 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download && go mod verify
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS rootfs
-RUN install -d -m 0755 /rootfs/etc /rootfs/etc/ssl /rootfs/etc/ssl/certs \
-    && install -p -m 0444 /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt
+RUN echo container >/tmp/.udns-server-image && install -d -m 0755 /rootfs/etc /rootfs/etc/ssl /rootfs/etc/ssl/certs \
+    && install -p -m 0444 /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs && install -m 0444 /tmp/.udns-server-image /rootfs
 FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json web/.npmrc web/.nvmrc ./
@@ -52,7 +52,7 @@ ARG COMMIT=""
 ARG DATE=""
 RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
     GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
-      -ldflags "-s -w -buildid= -X main.profile=container -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
+      -buildvcs=false -ldflags "-s -w -buildid= -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
       -o /tmp/out/udns-server ./cmd/udns-server \
     && mkdir /tmp/out/data
 FROM scratch AS runtime
