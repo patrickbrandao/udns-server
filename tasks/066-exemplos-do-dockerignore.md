@@ -7,14 +7,15 @@ papel: revisor
 fase: F0
 spec: specs/003-infraestrutura-e-operacao.md
 depende-de: []
-arquivos: [test/containers/, docs/development.md, Makefile]
+arquivos: [test/containers/]
 ---
 
 # Exemplos que faltam nas guardas do .dockerignore
 
 ## O que fazer
 
-Achados baixos da revisão da 063 (commit `5ec9c68`), com reproduções em `scratchpad/rev063-work/`. Só testes e documento.
+Achados baixos da revisão da 063 (commit `5ec9c68`), com reproduções em `scratchpad/rev063-work/`. Só testes; o documento e o
+`Makefile` estão com a 067, e o que precisar mudar neles vai no relatório.
 
 1. `protectedSources` (`test/containers/checks_test.go:1019`): `server.key.bak` não representa `**/*.key.*`, porque
    `**/*.bak` já o cobre. Retirar os padrões de cópia com sufixo passa até em `make containers`, e `cmd/server.key.old`
@@ -27,8 +28,6 @@ Achados baixos da revisão da 063 (commit `5ec9c68`), com reproduções em `scra
 4. O pacote passou de cerca de 4 s para 18 a 32 s dentro do `make check`. Reduza o custo de `TestProtectedProblems`.
 5. `TestLeftOut` não fixa quatro pontos da leitura: `**` final com zero nomes, `**` do meio com zero pastas, e o corte de
    espaços antes e depois do `!`.
-6. Sobra da 065: o comentário da etapa `orphans` no `Makefile` (linhas 24 a 26) ainda cita a máquina local como alvo. Só o
-   comentário muda.
 
 ## Critérios de aceite
 

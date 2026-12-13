@@ -78,15 +78,17 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
+| 067 | revisor | em andamento (furos que sobraram no gancho de envio; prioridade) |
 | 066 | revisor | em andamento (exemplos que faltam nas guardas do `.dockerignore`) |
 
 ## Revisões pendentes
 
-- 060 (commit 19c6daf): revisão em andamento desde 2026-12-12. `make hooks` já rodou no repositório (caminho absoluto).
 - 065 (commit 9960938): revisão em andamento desde 2026-12-12.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 060: REPROVADA (4 médios, 3 baixos; tarefa 067). A entrega fica no `main`, porque revertê-la deixaria o gancho mais fraco. Passaram em `19c6daf`: `make check`, o autoteste (61 casos), as formas com `GIT_DIR` em macOS e Linux e mais de 20 tentativas de furo. O que sobrou: origem do envio com espaços engana a leitura e libera um commit defeituoso ao `main` (já existia antes da 060); título de commit injeta controle de terminal; duas regras sem prova no autoteste; primeiro envio a um remoto vazio impossível. Os dois primeiros exigem um commit feito de propósito por quem já pode enviar.
 
 Revisão da 063: aprovada com 5 achados baixos (tarefa 066). `make check`, `make containers` e `selftest-containers.sh` passaram em `5ec9c68`. A leitura dos padrões no teste bate com o BuildKit 0.35.1 em 55 variantes, salvo três sintaxes que o arquivo não usa. Com o arquivo real, nenhum nome protegido entra no contexto.
 
@@ -232,7 +234,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-066 em andamento; revisões 060 e 065. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+067 (prioridade) e 066 em andamento; revisão 065. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
