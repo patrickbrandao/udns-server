@@ -62,7 +62,10 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - As letras do nome na resposta repetem as da consulta.
 - Versão do software não é revelada por consulta DNS.
 - Também são malformadas: mais de uma pergunta (RFC 9619), bytes depois do último registro e nome com mais de 127
-  ponteiros de compressão.
+  ponteiros de compressão, OPT cujo dono não é a raiz escrita por extenso (RFC 6891) e mensagem cuja leitura passa do
+  limite de trabalho, proporcional ao tamanho. O valor do limite está em `docs/dns.md`.
+- Uma consulta (QUERY) cujo cabeçalho anuncia mais registros do que uma consulta leva é FORMERR sem leitura do corpo. Até
+  um registro na seção de autoridade é aceito, por causa do IXFR, que recebe REFUSED.
 
 ### Tamanho e transporte
 

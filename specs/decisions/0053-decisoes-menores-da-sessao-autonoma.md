@@ -206,6 +206,10 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   depois do último registro e nome com mais de 127 ponteiros de compressão são FORMERR; as RFCs não fixam isso, e o
   limite protege a CPU. A compressão só reaproveita nomes com as mesmas maiúsculas, para preservar as letras. Com EDNS
   de versão desconhecida, as opções não são lidas, para a resposta ser BADVERS.
+- **Trabalho de leitura de uma mensagem (2026-12-13, tarefa 082):** a leitura tem limite de um passo por byte, e acima
+  dele a resposta é FORMERR. As RFCs não fixam isso. Motivo: sem limite, uma mensagem de 64 KB custava cerca de 14 ms de
+  CPU. Nenhuma das cerca de 1.100 mensagens reais de BIND, NSD, Knot e PowerDNS testadas passou dele. Rever se uma
+  mensagem legítima for recusada.
 - **Falha de disco na confirmação (2026-12-13, revisão da 075):** depois de um erro de E/S no commit, o banco recusa
   gravações até o processo reiniciar, e a resposta ao usuário diz que o resultado é desconhecido. Motivo: o SQLite pode
   reapresentar a transação depois de uma queda, e seguir gravando esconderia isso. As consultas continuam, porque a

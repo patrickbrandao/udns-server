@@ -1,13 +1,13 @@
 ---
 id: "073"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agente dns (opus)
+reservada-em: 2026-12-13
 papel: dns
 fase: F1
 spec: specs/005-protocolo-dns.md
-depende-de: ["082"]
-arquivos: [internal/dns/, internal/server/, CHANGELOG.md]
+depende-de: []
+arquivos: [internal/dns/, internal/server/, docs/, CHANGELOG.md]
 ---
 
 # Zona imutável em memória e resposta às consultas

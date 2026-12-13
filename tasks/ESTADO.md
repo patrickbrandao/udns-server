@@ -11,6 +11,7 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 082 entregue (2055c1b): leitura de mensagem com limite de trabalho; a pior de 64 KB caiu de 15 ms para 1,1 ms de CPU (medido pelo implementador). `CheckHeader` recusa pelo cabeçalho.
 - 2026-12-13: tarefa 083 entregue (037e825): conjunto de registros imutável, `ech` aceito, só ASCII nos nomes de tipo. Os dados se leem por `Records()` ou `AddTo`.
 - 2026-12-13: tarefa 081 entregue (12bc8ab): a 075 voltou, corrigida. Nada o abre ainda: a ligação com `serve`, o registro de `Warnings()` e `WritesStopped()` na saúde são da F2, papel `api`. Achado a tratar: byte 18 do cabeçalho do banco acima de 2 só falha na primeira gravação, e deveria impedir o início.
 - 2026-12-13: tarefa 078 entregue (6aab37b): protótipo de todas as telas da specs/011 com dados simulados; primeiro acesso de 165 KB; 194 testes e 11 fluxos no navegador, sem falha de acessibilidade acusada.
@@ -88,7 +89,7 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 069 | revisor | em andamento (caches da verificação; prioridade) |
-| 082 | dns | em andamento (leitura de mensagens hostis; segurança) |
+| 073 | dns | em andamento (zona em memória e resposta às consultas) |
 | 076 | dados | em andamento (versões, lotes e histórico) |
 | 072 | dns | em andamento (TSIG) |
 
@@ -96,6 +97,7 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 - 081 (commit 12bc8ab): revisão em andamento desde 2026-12-13.
 - 083 (commit 037e825): revisão em andamento desde 2026-12-13.
+- 082 (commit 2055c1b): revisão em andamento desde 2026-12-13.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
@@ -273,7 +275,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Prioridade: 069 (caches). Em paralelo: 072 (dns, TSIG), 076 (dados) e 082 (dns, segurança da leitura), que libera a 073 e a 074. Na próxima vaga: 084 (web); as demais (073, 076, 077, 079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Prioridade: 069 (caches). Em paralelo: 072 (dns, TSIG), 076 (dados) e 073 (dns), que veio antes da 084 por estar no caminho da 077 e da 080. Nas próximas vagas: 084 (web) e 074 (dns, livre, mas divide `internal/server` com a 073); as demais (077, 079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
