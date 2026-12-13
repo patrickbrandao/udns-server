@@ -73,7 +73,9 @@ RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
 # --- Binary ----------------------------------------------------------------------------
 # Built on top of the test stage: no tests, no binary. main.profile=container selects the
 # defaults of the image (/data/config.yaml, /data, ports 2053, 2080 and 2443). COMMIT and
-# DATE left empty are reported as "unknown": the build context has no Git data.
+# DATE left empty are reported as "unknown": the build context has no Git data. For the image of a
+# version, scripts/release.sh compiles the same binary without the cache below, which every build
+# shares, and puts it in the place of this stage: a change to the command changes that script too.
 FROM test AS build
 ARG TARGETOS
 ARG TARGETARCH

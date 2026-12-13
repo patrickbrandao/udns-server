@@ -6,8 +6,8 @@
 #   scripts/release.sh image <version> <image name> <platforms>
 #
 # dist writes <output dir>/udns-server_<version>_linux_amd64, ..._linux_arm64 and
-# SHA256SUMS. image builds <image name>:<version> for the platforms (comma-separated, such
-# as linux/amd64,linux/arm64) with docker buildx and loads it into the local image store.
+# SHA256SUMS. image builds <image name>:<version> for the platforms (linux/amd64, linux/arm64 or
+# both, separated by a comma) with docker buildx and loads it into the local image store.
 #
 # Both refuse a version outside 0.x.y, a working tree with uncommitted changes or untracked
 # files, and a HEAD that is not in origin/main (task 039): a version is built only from a
@@ -26,14 +26,36 @@
 #   -ldflags "-s -w -buildid= -X main.version=<version> -X main.commit=<commit> -X main.date=<date>"
 #
 # They are static (CGO_ENABLED=0), built with -trimpath and with the Go toolchain of go.mod,
-# so two runs on the same commit give identical files. The image gets the same values as
-# build arguments of the Dockerfile.
+# so two runs on the same commit give identical files.
 #
-# dist takes nothing from a shared cache (task 094): an entry that is old, or that someone changed,
-# must never reach a version, and the go command checks only the size of what it keeps. It compiles
-# everything, the standard library too, in folders of its own under .cache/release.<random>/, empty
-# at the start and removed at the end. The Go modules come from the module cache as the zip files
-# that it downloaded, when they are there, and the go command checks each one against go.sum.
+# Both compile in the same way, here, and take nothing from a shared cache (tasks 094 and 098): an
+# entry that is old, or that someone changed, must never reach a version, and the go command checks
+# only the size of what it keeps. They compile everything, the standard library too, in folders of
+# their own under .cache/release.<process>.<random>/, empty at the start and removed at the end. The
+# Go modules come from the module cache as the zip files that it downloaded, when they are there, and
+# the go command checks each one against go.sum.
+#
+# The binaries of the image are not those of dist: the defaults of the image are chosen when the
+# binary is compiled (main.profile=container, D-0053). The image is the last stage of the Dockerfile,
+# in which the stage build, which would compile with the build cache of Docker, gives place to the
+# binaries compiled here. Its tests run before, as in docker build, and the sum of each binary is
+# read back from the image that was loaded.
+#
+# Nothing of the environment but the variables of scripts/check-env.sh and RELEASE_REHEARSAL gets
+# here (task 098): GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, NODE_ENV and others would change the
+# binaries without a word. As in that script, only special built-ins run before that. The first
+# argument tells the second start from the first.
+case ${1-} in
+--clean-environment) shift ;;
+*)
+	case $0 in
+	*/*) ;;
+	*) exec /bin/sh "./$0" "$@" ;;
+	esac
+	exec /bin/sh "${0%/*}/check-env.sh" /usr/bin/env "RELEASE_REHEARSAL=${RELEASE_REHEARSAL-}" \
+		/bin/sh "$0" --clean-environment "$@"
+	;;
+esac
 set -eu
 
 usage() {
@@ -55,6 +77,22 @@ dist) [ "$#" -eq 3 ] || usage ;;
 image) [ "$#" -eq 4 ] || usage ;;
 *) usage ;;
 esac
+if [ "$mode" = image ]; then
+	image=$3
+	platforms=$4
+	# Both go into a JSON file, below.
+	case $image in
+	"" | *[!A-Za-z0-9._:/-]*) fail "IMAGE=$image is not the name of an image" ;;
+	esac
+	arches=
+	for p in $(printf '%s' "$platforms" | tr ',' ' '); do
+		case $p in
+		linux/amd64 | linux/arm64) arches="$arches ${p#linux/}" ;;
+		*) fail "IMAGE_PLATFORMS=$platforms: only linux/amd64 and linux/arm64, separated by a comma (D-0027)" ;;
+		esac
+	done
+	[ -n "$arches" ] || fail "IMAGE_PLATFORMS is empty: set linux/amd64, linux/arm64 or both, separated by a comma"
+fi
 
 # 0.x.y, without leading zeros (SemVer); 1.0.0 is created only on request (D-0050).
 if ! printf '%s\n' "$version" | grep -Eq '^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
@@ -97,32 +135,178 @@ date=$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HE
 gomod=$(sed -n 's/^go \([0-9][0-9.]*\)$/\1/p' go.mod)
 [ -n "$gomod" ] || fail "go.mod has no go line"
 
+# owner_runs <process>: true when that process is a run of this script. The number alone may be, by
+# now, the one of any other program.
+owner_runs() {
+	case $(ps -ww -o args= -p "$1" 2>/dev/null) in
+	*release.sh*) return 0 ;;
+	esac
+	return 1
+}
+
+# The module cache is read-only.
+remove_folder() {
+	chmod -R u+w "$1" 2>/dev/null || true
+	rm -rf "$1" 2>/dev/null || true
+}
+
+# A run ended by kill -9 leaves its folder, with hundreds of MB. Its name says whose it is, from the
+# moment it exists, so the one of a run still going is never touched. A ps that does not show even
+# this run proves nothing about the others.
 mkdir -p "$root/.cache"
-work=$(mktemp -d "$root/.cache/release.XXXXXX")
+if owner_runs "$$"; then
+	for old in "$root"/.cache/release.*.*; do
+		owner=${old##*/release.}
+		owner=${owner%%.*}
+		case $owner in
+		"" | *[!0-9]*) continue ;;
+		esac
+		if [ ! -d "$old" ] || [ -L "$old" ] || owner_runs "$owner"; then
+			continue
+		fi
+		echo "$mode: removing $old, left by a run that did not end by itself"
+		remove_folder "$old"
+	done
+fi
+
+work=$(mktemp -d "$root/.cache/release.$$.XXXXXX")
+container=
 cleanup() {
-	chmod -R u+w "$work" 2>/dev/null || true
-	rm -rf "$work"
+	if [ -n "$container" ]; then
+		docker rm -f "$container" >/dev/null 2>&1 || true
+	fi
+	remove_folder "$work"
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
 
+# Git without the configuration of the user and of the system, whose filters, attributes and line
+# ends would change the files of the copy. The go command writes into the binaries of dist what Git
+# says of it.
+git_settings="GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1"
+git_clean() {
+	# shellcheck disable=SC2086 # One word for each variable.
+	env $git_settings git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null "$@"
+}
+
 src=$work/src
-git clone -q --shared --no-checkout "$(git rev-parse --path-format=absolute --git-common-dir)" "$src"
-git -C "$src" checkout -q --detach "$commit"
+git_clean clone -q --shared --no-checkout "$(git rev-parse --path-format=absolute --git-common-dir)" "$src"
+git_clean -C "$src" checkout -q --detach "$commit"
 
 echo "$mode: version $built, commit $commit, date $date"
 
+if command -v sha256sum >/dev/null 2>&1; then
+	sum="sha256sum"
+else
+	sum="shasum -a 256"
+fi
+
+# The caches of this run only. A GOPROXY separates its items with commas and bars, and is a URL.
+mkdir "$work/go-build" "$work/go-mod" "$work/npm" "$work/out"
+downloaded=$(go env GOMODCACHE)/cache/download
+proxy=file://$(printf '%s' "$downloaded" | sed 's/%/%25/g; s/ /%20/g; s/,/%2C/g; s/|/%7C/g; s/#/%23/g; s/?/%3F/g'),$(go env GOPROXY)
+
+# go_release <arch> <arguments...>: the go command on the copy, with those caches.
+go_release() {
+	arch=$1
+	shift
+	# shellcheck disable=SC2086 # As above.
+	(cd "$src" && env $git_settings CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOTOOLCHAIN="go$gomod" GOFLAGS=-mod=readonly \
+		GOCACHE="$work/go-build" GOMODCACHE="$work/go-mod" GOPROXY="$proxy" go "$@")
+}
+
+# npm_release <arguments...>: npm on the interface of the copy, with a cache of this run for every
+# command (npm run writes there too) and without the .npmrc of the user and of the system.
+npm_release() {
+	(cd "$src/web" && env NODE_DISABLE_COMPILE_CACHE=1 npm_config_cache="$work/npm/cache" \
+		npm_config_userconfig="$work/npm/user" npm_config_globalconfig="$work/npm/global" npm "$@" >/dev/null)
+}
+
+# compile <arch> <output> <linker flags before the ones of the version> [build flags...]
+compile() {
+	arch=$1
+	output=$2
+	flags=$3
+	shift 3
+	go_release "$arch" build -trimpath "$@" \
+		-ldflags "-s -w -buildid= $flags-X main.version=$built -X main.commit=$commit -X main.date=$date" \
+		-o "$output" ./cmd/udns-server || fail "compilation failed for linux/$arch"
+}
+
+# build_interface: the package web embeds web/dist. When the binary imports it, the interface is
+# built in the copy first, from package-lock.json, without install scripts; otherwise the build would
+# be lost work (today cmd/udns-server does not import it).
+build_interface() {
+	module=$(go_release amd64 list -m) || fail "go list -m failed"
+	deps=$(go_release amd64 list -deps ./cmd/udns-server) || fail "go list -deps ./cmd/udns-server failed"
+	if printf '%s\n' "$deps" | grep -qxF "$module/web"; then
+		echo "$mode: the binary imports $module/web: building the web interface"
+		npm_release ci --ignore-scripts --no-audit --no-fund && npm_release run build ||
+			fail "the web interface did not build"
+		[ -f "$src/web/dist/index.html" ] || fail "web/dist/index.html is missing after npm run build"
+	else
+		echo "$mode: the binary does not import $module/web: the web interface is not built"
+	fi
+}
+
 if [ "$mode" = image ]; then
-	image=$3
-	platforms=$4
 	# The builder of the current Docker context (docker driver) loads the result into the
 	# local image store; a multi-platform load needs the containerd image store.
-	builder=$(docker context show)
-	docker buildx build --builder "$builder" --platform "$platforms" \
-		--build-arg VERSION="$built" --build-arg COMMIT="$commit" --build-arg DATE="$date" \
-		-t "$image:$built" --load "$src" ||
-		fail "docker buildx build failed; for one platform only, set IMAGE_PLATFORMS=linux/amd64 or linux/arm64"
+	builder=$(docker context show) || fail "docker context show failed"
+	# No tests, no image: the stage test of the Dockerfile, on the copy. What it compiles with the
+	# build cache of Docker stays there.
+	(cd "$src" && sh scripts/check-image.sh "$work/test") || fail "the tests of the image failed"
+	build_interface
+	for arch in $arches; do
+		echo "$mode: compiling the binary for linux/$arch"
+		# As the stage build does, which has no Git data.
+		compile "$arch" "$work/out/$arch/udns-server" "-X main.profile=container " -buildvcs=false
+		mkdir "$work/out/$arch/data"
+	done
+	# The target binaries takes the name of the stage build of the Dockerfile, which then does not
+	# run. no-cache: the CA certificates come from the pinned base image, and not from a layer kept
+	# by an earlier build.
+	# shellcheck disable=SC2086 # One word for each architecture.
+	platforms_json=$(printf '"linux/%s", ' $arches)
+	platforms_json=${platforms_json%, }
+	cat >"$work/bake.json" <<EOF
+{
+  "target": {
+    "binaries": {
+      "context": "out",
+      "dockerfile-inline": "FROM scratch\nARG TARGETARCH\nCOPY \$TARGETARCH/ /tmp/out/\n",
+      "platforms": [$platforms_json],
+      "no-cache": true
+    },
+    "image": {
+      "context": "src",
+      "contexts": {"build": "target:binaries"},
+      "args": {"VERSION": "$built", "COMMIT": "$commit", "DATE": "$date"},
+      "platforms": [$platforms_json],
+      "tags": ["$image:$built"],
+      "no-cache": true
+    }
+  }
+}
+EOF
+	(cd "$work" && docker buildx bake --builder "$builder" --load --file bake.json image) ||
+		fail "docker buildx bake failed; for one platform only, set IMAGE_PLATFORMS=linux/amd64 or linux/arm64"
+	# What the image has, and not what it should have.
+	for arch in $arches; do
+		container=udns-release-$$-$arch
+		docker create --platform "linux/$arch" --pull never --name "$container" "$image:$built" >/dev/null &&
+			docker cp -q "$container:/usr/local/bin/udns-server" "$work/out/$arch/loaded" ||
+			fail "cannot read the binary of $image:$built for linux/$arch"
+		docker rm "$container" >/dev/null || fail "cannot remove the container $container"
+		container=
+		cmp -s "$work/out/$arch/udns-server" "$work/out/$arch/loaded" ||
+			fail "the image $image:$built has, for linux/$arch, another binary than the one compiled here; do not publish it"
+	done
 	echo "$mode: built $image:$built for $platforms, in the local image store only (not published)${rehearsal:+; REHEARSAL, never publish it}"
+	echo "$mode: SHA-256 of /usr/local/bin/udns-server in the image:"
+	for arch in $arches; do
+		printf '  %s  linux/%s\n' "$($sum "$work/out/$arch/loaded" | cut -d ' ' -f 1)" "$arch"
+	done
 	exit 0
 fi
 
@@ -143,49 +327,13 @@ case $out in
 	;;
 esac
 
-# The caches of this run only. A GOPROXY separates its items with commas and bars, and is a URL.
-mkdir "$work/go-build" "$work/go-mod" "$work/npm"
-downloaded=$(go env GOMODCACHE)/cache/download
-proxy=file://$(printf '%s' "$downloaded" | sed 's/%/%25/g; s/ /%20/g; s/,/%2C/g; s/|/%7C/g; s/#/%23/g; s/?/%3F/g'),$(go env GOPROXY)
-
-# go_release <arch> <arguments...>: the go command on the copy, with those caches. GOENV=off and the
-# empty GOCACHEPROG: neither go env -w nor the environment names another cache.
-go_release() {
-	arch=$1
-	shift
-	(cd "$src" && env CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOTOOLCHAIN="go$gomod" GOFLAGS=-mod=readonly GOWORK=off \
-		GOENV=off GOCACHEPROG='' GOCACHE="$work/go-build" GOMODCACHE="$work/go-mod" GOPROXY="$proxy" go "$@")
-}
-
-# The package web embeds web/dist. When the binary imports it, the interface is built in the
-# copy first, from package-lock.json, without install scripts; otherwise the build would be
-# lost work (today cmd/udns-server does not import it).
-module=$(go_release amd64 list -m) || fail "go list -m failed"
-deps=$(go_release amd64 list -deps ./cmd/udns-server) || fail "go list -deps ./cmd/udns-server failed"
-if printf '%s\n' "$deps" | grep -qxF "$module/web"; then
-	echo "$mode: the binary imports $module/web: building the web interface"
-	(cd "$src/web" && export NODE_DISABLE_COMPILE_CACHE=1 &&
-		npm ci --ignore-scripts --cache "$work/npm" --no-audit --no-fund >/dev/null && npm run build >/dev/null) ||
-		fail "the web interface did not build"
-	[ -f "$src/web/dist/index.html" ] || fail "web/dist/index.html is missing after npm run build"
-else
-	echo "$mode: the binary does not import $module/web: the web interface is not built"
-fi
-
-mkdir -p "$work/out"
+build_interface
 for arch in amd64 arm64; do
 	name=udns-server_${built}_linux_$arch
 	echo "$mode: building $name"
-	go_release "$arch" build -trimpath \
-		-ldflags "-s -w -buildid= -X main.version=$built -X main.commit=$commit -X main.date=$date" \
-		-o "$work/out/$name" ./cmd/udns-server || fail "compilation failed for linux/$arch"
+	compile "$arch" "$work/out/$name" ""
 done
 
-if command -v sha256sum >/dev/null 2>&1; then
-	sum="sha256sum"
-else
-	sum="shasum -a 256"
-fi
 (cd "$work/out" && $sum udns-server_"${built}"_linux_amd64 udns-server_"${built}"_linux_arm64 >SHA256SUMS) ||
 	fail "could not compute the SHA-256 sums"
 

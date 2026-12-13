@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067 and 069), and that
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069 and 098), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
@@ -66,6 +66,10 @@ tools-dir|TOOLS_DIR in the environment or on the command line is refused
 check-env|npm_config_script_shell, NODE_OPTIONS, GIT_DIR and GOFLAGS in the environment do not reach the steps
 release-main|make dist refuses a HEAD outside origin/main, builds it with RELEASE_REHEARSAL=1 and warns without the tag v<version>; a rehearsal carries the version <version>-rehearsal and goes to dist/rehearsal/
 release-cache|a changed entry in the Go build cache and a changed module in the module cache, both proved to reach a binary built with them, do not reach the binaries of make dist, which are the same each time; a changed zip file of a module fails
+release-environment|GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, GOFLAGS, NODE_ENV and the .npmrc of HOME do not change the binaries of make dist, with the web interface in them, and npm writes nothing to the cache of the user
+release-leftovers|make dist removes the folders of runs that were killed, and the one of a run still going stays, which then ends with the right binaries
+release-image|a changed entry in the build cache of Docker, proved to reach the image of docker build, does not reach the one of make image, whose binaries have the sums that it prints, the same each time and with GOAMD64 and the others in the environment
+cdpath|with CDPATH exported, make tidy and scripts/check-cache.sh work
 folder-with-spaces|in a folder with spaces and a quote in its name, tidy, orphans and ignored pass, and tidy fails for a go.mod that is not tidy
 secret|a GitHub token fails [secrets]
 secret-history|a token committed and then deleted fails [secrets]
@@ -157,7 +161,15 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/udns-selftest.XXXXXX")
 keep=${SELFTEST_KEEP:-}
 http_pid=
 cache_volume=
+held_pids=
+release_image=
+release_cache_id=
 cleanup() {
+	for p in $held_pids; do
+		kill -9 "$p" 2>/dev/null || true
+	done
+	held_pids=
+	release_image_cleanup
 	if [ -n "$cache_volume" ]; then
 		docker volume rm -f "$cache_volume" >/dev/null 2>&1 || true
 	fi
@@ -170,6 +182,19 @@ cleanup() {
 	else
 		chmod -R u+w "$work" 2>/dev/null || true
 		rm -rf "$work"
+	fi
+}
+# What the case release-image left in Docker: its images, and what is in its cache. The empty cache
+# goes away with the limit of Docker: nothing here prunes it.
+release_image_cleanup() {
+	if [ -n "$release_cache_id" ]; then
+		in_release_cache 'rm -rf /tmp/gocache/*' >/dev/null 2>&1 ||
+			echo "selftest: the build cache $release_cache_id of Docker was not emptied" >&2
+		release_cache_id=
+	fi
+	if [ -n "$release_image" ]; then
+		docker image rm "$release_image:plain" "$release_image:0.0.1-rehearsal" >/dev/null 2>&1 || true
+		release_image=
 	fi
 }
 finished=
@@ -1518,19 +1543,34 @@ rehearsal_is_clean() {
 	fi
 }
 
-# The caches are of the case: nothing is planted in the ones of the verification or of the user.
-case_release_cache() {
-	echo "selftest: release, changed entries in the caches do not reach the binaries"
-	rm -rf dist
-	lab=$work/planted
-	mkdir -p "$lab" internal/zzselftest
-	module=$(go list -m)
+# text_in_the_binary [web]: commits a text that reaches the binary, and the web interface too.
+text_in_the_binary() {
+	mkdir -p internal/zzselftest
 	# A variable: the text stays in the archive of its own package, which the cache keeps.
 	printf 'package zzselftest\n\n// Text is in the binary.\nvar Text = "selftest-text-clean"\n' >internal/zzselftest/text.go
 	printf 'package main\n\nimport (\n\t"os"\n\n\t"%s/internal/zzselftest"\n)\n\nfunc init() {\n\tif len(os.Args) == 0 {\n\t\tprintln(zzselftest.Text)\n\t}\n}\n' \
-		"$module" >cmd/udns-server/zzselftest.go
+		"$(go list -m)" >cmd/udns-server/zzselftest.go
+	if [ "${1:-}" = web ]; then
+		# Used, and not only imported: otherwise the linker leaves the files out.
+		printf 'package main\n\nimport (\n\t"os"\n\n\t"%s/web"\n)\n\nfunc init() {\n\tif len(os.Args) == 0 {\n\t\tprintln(web.Handler())\n\t}\n}\n' \
+			"$(go list -m)" >cmd/udns-server/zzweb.go
+	fi
 	git add -A
 	git commit -q -m "selftest: a text in the binary"
+}
+
+# The variables of the review of task 094, each of which changed the binaries of a version, and others.
+changing_variables="GOAMD64=v3 GOARM64=v8.2 GOFIPS140=latest GOEXPERIMENT=arenas GOFLAGS=-tags=zzselftest NODE_ENV=development"
+
+# The caches are of the case: nothing is planted in the ones of the verification or of the user. They
+# are where a HOME of the case has them, since no variable that names a cache reaches make dist.
+case_release_cache() {
+	echo "selftest: release, changed entries in the caches do not reach the binaries"
+	rm -rf dist
+	# As the go command writes it: TMPDIR may end in a slash.
+	lab=$(cd "$work" && pwd -P)/planted
+	mkdir -p "$lab/home"
+	text_in_the_binary
 
 	if ! release_dist 0 RELEASE_REHEARSAL=1; then
 		bad "release, caches: make dist failed"
@@ -1542,28 +1582,31 @@ case_release_cache() {
 	rehearsal_is_clean "second run"
 
 	# planted_build <build cache> <output>: what make dist would do with the caches of the case.
+	ln -s home/go/pkg/mod "$lab/mod"
+	mkdir -p "$lab/home/go/pkg/mod"
+	home_build=$(env -i PATH="$PATH" HOME="$lab/home" GOTOOLCHAIN=local sh -c 'cd / && go env GOCACHE')
 	from=file://$(go env GOMODCACHE)/cache/download,$(go env GOPROXY)
 	planted_build() {
 		env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-mod=readonly GOWORK=off GOPROXY="$from" \
-			GOCACHE="$lab/$1" GOMODCACHE="$lab/mod" go build -trimpath -ldflags "-s -w -buildid=" -o "$lab/$2" ./cmd/udns-server >"$log" 2>&1
+			GOCACHE="$1" GOMODCACHE="$lab/mod" go build -trimpath -ldflags "-s -w -buildid=" -o "$lab/$2" ./cmd/udns-server >"$log" 2>&1
 	}
 
 	# The same size: the go command checks nothing else.
-	planted_build build clean-binary || show_log
-	entries=$(LC_ALL=C grep -rlaF selftest-text-clean "$lab/build" | grep -- '-d$' || true)
+	planted_build "$home_build" clean-binary || show_log
+	entries=$(LC_ALL=C grep -rlaF selftest-text-clean "$home_build" | grep -- '-d$' || true)
 	for f in $entries; do
 		chmod u+w "$f"
 		LC_ALL=C perl -pi -e 's/selftest-text-clean/selftest-text-dirty/g' "$f"
 	done
-	if [ -z "$entries" ] || ! planted_build build dirty-binary || ! has_text selftest-text-dirty "$lab/dirty-binary"; then
+	if [ -z "$entries" ] || ! planted_build "$home_build" dirty-binary || ! has_text selftest-text-dirty "$lab/dirty-binary"; then
 		bad "release, build cache: the changed entry does not reach a build that uses the cache, so it proves nothing"
 		show_log
 	else
-		rehearsal_is_clean "changed entry in the build cache" GOCACHE="$lab/build" GOMODCACHE="$lab/mod"
+		rehearsal_is_clean "changed entry in the build cache" HOME="$lab/home" GOCACHE="$home_build"
 	fi
 
 	# A file more in the folder of a module, which the go command does not check again.
-	dep=$(env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOPROXY="$from" GOCACHE="$lab/build" GOMODCACHE="$lab/mod" \
+	dep=$(env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOPROXY="$from" GOCACHE="$home_build" GOMODCACHE="$lab/mod" \
 		go list -deps -f '{{with .Module}}{{if not .Main}}{{$.Name}} {{$.Dir}}{{end}}{{end}}' ./cmd/udns-server | grep . | tail -n 1)
 	case $dep in
 	*" $lab/mod/"*)
@@ -1572,11 +1615,11 @@ case_release_cache() {
 			"${dep%% *}" >"${dep#* }/zzselftest.go"
 		;;
 	esac
-	if ! planted_build build-module dirty-module || ! has_text selftest-module-dirty "$lab/dirty-module"; then
+	if ! planted_build "$lab/build-module" dirty-module || ! has_text selftest-module-dirty "$lab/dirty-module"; then
 		bad "release, module cache: the changed module ($dep) does not reach a build that uses the cache, so it proves nothing"
 		show_log
 	else
-		rehearsal_is_clean "changed module in the module cache" GOCACHE="$lab/build-module" GOMODCACHE="$lab/mod"
+		rehearsal_is_clean "changed module in the module cache" HOME="$lab/home" GOMODCACHE="$lab/mod"
 	fi
 
 	# go.sum has the sum of the files in the zip file, so one of them has to change, not only a byte.
@@ -1621,7 +1664,7 @@ EOF
 		show_log
 	fi
 	rm -rf dist
-	if ! release_dist fail RELEASE_REHEARSAL=1 GOMODCACHE="$lab/mod" || ! grep -q 'checksum mismatch' "$log" || [ -e dist ]; then
+	if ! release_dist fail RELEASE_REHEARSAL=1 HOME="$lab/home" || ! grep -q 'checksum mismatch' "$log" || [ -e dist ]; then
 		bad "release, module cache: make dist did not refuse a changed zip file"
 		show_log
 	else
@@ -1631,6 +1674,273 @@ EOF
 	chmod -R u+w "$lab"
 	rm -rf "$lab" dist
 	reset_copy
+}
+
+# --- The environment and the npm cache of a version (task 098) ---------------------------------
+case_release_environment() {
+	echo "selftest: release, the environment does not change the binaries"
+	rm -rf dist
+	lab=$work/lab
+	mkdir -p "$lab/home/go/pkg"
+	ln -s "$(go env GOMODCACHE)" "$lab/home/go/pkg/mod"
+	text_in_the_binary web
+	if ! release_dist 0 RELEASE_REHEARSAL=1 || ! grep -q 'building the web interface' "$log" ||
+		! has_text 'assets/index-' dist/rehearsal/udns-server_*; then
+		bad "release, environment: make dist did not build binaries with the web interface"
+		show_log
+		rm -rf "$lab" dist
+		reset_copy
+		return
+	fi
+	cp dist/rehearsal/SHA256SUMS "$work/sums-clean"
+	# npm without the settings of make dist writes to the cache that this file names.
+	printf 'cache=%s\nnode-options=--no-such-option\n' "$lab/npm-of-the-user" >"$lab/home/.npmrc"
+	(cd web && env -i PATH="$PATH" HOME="$lab/home" npm pkg get name >/dev/null 2>&1) || true
+	if [ ! -d "$lab/npm-of-the-user" ]; then
+		bad "release, environment: npm does not use the cache of the .npmrc of the case, so it proves nothing"
+	fi
+	rm -rf "$lab/npm-of-the-user"
+	# shellcheck disable=SC2086 # One word for each variable.
+	rehearsal_is_clean "$changing_variables and a .npmrc in HOME" HOME="$lab/home" $changing_variables
+	found=$(find "$lab" -mindepth 1 -maxdepth 2 \( -name .npm -o -name npm-of-the-user \))
+	if [ -n "$found" ]; then
+		bad "release, environment: npm wrote to the cache of the user: $found"
+	else
+		ok "release, environment: npm wrote nothing to the cache of the user"
+	fi
+	rm -rf "$lab" dist
+	reset_copy
+}
+
+# --- What a killed run leaves (task 098) -------------------------------------------------------
+# held_release <name>: starts a release.sh that waits, with its folder made, while $lab/<name>.hold
+# is there. Its process goes to held_pid and the one of the program that waits to $lab/<name>.waits.
+held_release() {
+	mkdir -p "$lab/$1"
+	: >"$lab/$1.hold"
+	cat >"$lab/$1/go" <<EOF
+#!/bin/sh
+echo \$\$ >"$lab/$1.waits.new" && mv "$lab/$1.waits.new" "$lab/$1.waits"
+while [ -e "$lab/$1.hold" ]; do sleep 1; done
+PATH=\${PATH#*:}
+exec go "\$@"
+EOF
+	chmod +x "$lab/$1/go"
+	env PATH="$lab/$1:$PATH" RELEASE_REHEARSAL=1 sh scripts/release.sh dist 0.0.1 "$lab/out-$1" >"$lab/$1.log" 2>&1 &
+	held_pid=$!
+	held_pids="$held_pids $held_pid"
+	while [ ! -e "$lab/$1.waits" ]; do
+		if ! kill -0 "$held_pid" 2>/dev/null; then
+			cp "$lab/$1.log" "$log"
+			bad "release, leftovers: the run $1 ended before its folder"
+			show_log
+			return 1
+		fi
+		sleep 1
+	done
+}
+
+# sweeping_run: a release.sh that removes what others left and then fails at once, for lack of go.
+sweeping_run() {
+	env PATH="$lab/no-go:$PATH" RELEASE_REHEARSAL=1 sh scripts/release.sh dist 0.0.1 "$lab/out-none" >"$log" 2>&1 || true
+}
+
+case_release_leftovers() {
+	echo "selftest: release, the folders of killed runs"
+	rm -rf dist
+	lab=$work/lab
+	mkdir -p "$lab/no-go"
+	printf '#!/bin/sh\nexit 1\n' >"$lab/no-go/go"
+	chmod +x "$lab/no-go/go"
+	if ! release_dist 0 RELEASE_REHEARSAL=1; then
+		bad "release, leftovers: make dist failed"
+		show_log
+	fi
+	cp dist/rehearsal/SHA256SUMS "$work/sums-clean"
+
+	held_release killed || return 0
+	killed=$held_pid
+	held_release alive || return 0
+	alive=$held_pid
+	sweeping_run
+	if [ ! -d "$(echo .cache/release."$killed".*)" ] || [ ! -d "$(echo .cache/release."$alive".*)" ]; then
+		bad "release, leftovers: the folder of a run still going was removed"
+		show_log
+	else
+		ok "release, leftovers: the folders of two runs still going stay"
+	fi
+
+	kill -9 "$killed" "$(cat "$lab/killed.waits")"
+	wait "$killed" 2>/dev/null || true
+	# As the module cache: folders that cannot be written.
+	left=$(echo .cache/release."$killed".*)
+	mkdir "$left/read-only"
+	: >"$left/read-only/file"
+	chmod a-w "$left/read-only"
+	# A number that another program has by now, a name without a number, and a link.
+	sleep 600 &
+	other=$!
+	held_pids="$held_pids $other"
+	mkdir ".cache/release.$other.reused" .cache/release.no.number "$lab/target"
+	ln -s "$lab/target" ".cache/release.$killed.link"
+	sweeping_run
+	if [ -d "$left" ] || [ -d ".cache/release.$other.reused" ] || ! grep -qF "/$left, left by" "$log"; then
+		bad "release, leftovers: the folder of a killed run is still there"
+		find .cache -maxdepth 1 -name 'release.*' | sed 's/^/    | /'
+		show_log
+	elif [ ! -d "$(echo .cache/release."$alive".*)" ] || [ ! -d .cache/release.no.number ] || [ ! -d "$lab/target" ]; then
+		bad "release, leftovers: more than the folders of killed runs was removed"
+		find .cache -maxdepth 1 -name 'release.*' | sed 's/^/    | /'
+	else
+		ok "release, leftovers: the folder of a run ended by kill -9 is removed, and the one of a run still going stays"
+	fi
+	rm -rf .cache/release.no.number ".cache/release.$killed.link"
+	kill "$other" 2>/dev/null || true
+	wait "$other" 2>/dev/null || true
+
+	rm "$lab/alive.hold"
+	rc=0
+	wait "$alive" || rc=$?
+	if [ "$rc" -ne 0 ] || ! cmp -s "$lab/out-alive/rehearsal/SHA256SUMS" "$work/sums-clean"; then
+		cp "$lab/alive.log" "$log"
+		bad "release, leftovers: the run that was going all the time did not end with the right binaries (exit code $rc)"
+		show_log
+	elif [ -n "$(find .cache -maxdepth 1 -name 'release.*')" ]; then
+		bad "release, leftovers: something is left in .cache/"
+	else
+		ok "release, leftovers: the run that was going all the time ended with the right binaries"
+	fi
+	held_pids=
+	rm -rf "$lab" dist
+	reset_copy
+}
+
+# --- The image of a version takes nothing from the build cache of Docker (task 098) -------------
+# in_release_cache <command>: runs it where the Go build cache of the case is. With the id in the
+# command too: Docker does not look at the one of the cache to tell whether it already ran.
+in_release_cache() {
+	printf 'FROM %s\nRUN --mount=type=cache,id=%s,target=/tmp/gocache : %s; %s\n' \
+		"$(sed -n 's/^ARG GO_IMAGE=//p' "$copy/Dockerfile")" "$release_cache_id" "$release_cache_id" "$1" |
+		docker buildx build --builder "$(docker context show)" --progress plain --output type=cacheonly -
+}
+
+# image_binary <tag> <architecture> <file>: takes the binary out of the image of the case.
+image_binary() {
+	docker create --platform "linux/$2" --pull never --name "$release_image" "$release_image:$1" >/dev/null &&
+		docker cp -q "$release_image:/usr/local/bin/udns-server" "$3"
+	rc=$?
+	docker rm -f "$release_image" >/dev/null 2>&1 || true
+	return "$rc"
+}
+
+# image_is_clean <name> [VAR=value...]: make image gives binaries with the clean text and the sums
+# that it prints; those go to $work/image-sums.
+image_is_clean() {
+	name=$1
+	shift
+	if ! env RELEASE_REHEARSAL=1 "$@" make --no-print-directory image VERSION=0.0.1 IMAGE="$release_image" >"$log" 2>&1; then
+		bad "release image, $name: make image failed"
+		show_log
+		return
+	fi
+	sed -n 's/^  \([0-9a-f]\{64\}  linux\/a[a-z0-9]*\)$/\1/p' "$log" >"$work/image-sums"
+	for arch in amd64 arm64; do
+		if ! image_binary 0.0.1-rehearsal "$arch" "$lab/$arch" || ! has_text selftest-text-clean "$lab/$arch" ||
+			! has_text 0.0.1-rehearsal "$lab/$arch"; then
+			bad "release image, $name: the binary for $arch has not the text of the source"
+			return
+		fi
+		printf '%s  linux/%s\n' "$( (sha256sum "$lab/$arch" 2>/dev/null || shasum -a 256 "$lab/$arch") | cut -d ' ' -f 1)" "$arch"
+	done >"$lab/sums"
+	if ! cmp -s "$lab/sums" "$work/image-sums"; then
+		bad "release image, $name: the binaries of the image have not the sums that make image printed"
+	elif [ -n "$(find .cache -maxdepth 1 -name 'release.*')" ]; then
+		bad "release image, $name: make image left its folder in .cache/"
+	else
+		ok "release image, $name: the binaries have the text of the source and the sums that make image printed:"
+		sed 's/^/    | /' "$work/image-sums"
+	fi
+}
+
+# The Dockerfile of the copy names a cache of the case: nothing is planted in the one that the other
+# builds use. Its tests give place to a build, which fills that cache as they would. Root compiles:
+# Docker makes a cache with an owner from a folder, and another one, empty, when a build without its
+# cache (make containers) makes that folder again.
+case_release_image() {
+	echo "selftest: release, a changed entry in the build cache of Docker does not reach the image"
+	lab=$work/lab
+	mkdir -p "$lab"
+	release_image=udns-selftest-image-$$
+	release_cache_id=udns-selftest-image-$$-$(rand 8)
+	sed "s/type=cache,target=\/tmp\/gocache,uid=10001,gid=10001/type=cache,id=$release_cache_id,target=\/tmp\/gocache/
+		/^FROM source AS test/,/^FROM test/{/^USER/d;}
+		s/go vet .* && go test .*/go build -trimpath -o \/dev\/null .\/cmd\/udns-server/" Dockerfile >"$lab/Dockerfile"
+	if [ "$(grep -c "id=$release_cache_id,target=/tmp/gocache " "$lab/Dockerfile")" -ne "$(grep -c 'target=/tmp/gocache' Dockerfile)" ] ||
+		grep -q 'go test' "$lab/Dockerfile"; then
+		bad "release image: the Dockerfile has not the lines that this case changes"
+		reset_copy
+		return
+	fi
+	cp "$lab/Dockerfile" Dockerfile
+	text_in_the_binary
+
+	# plain_build <date>: docker build, with the version and the commit that make image gives.
+	plain_build() {
+		docker buildx build --builder "$(docker context show)" --progress plain --load \
+			--build-arg VERSION=0.0.1-rehearsal --build-arg COMMIT="$(git rev-parse HEAD)" --build-arg DATE="$1" \
+			-t "$release_image:plain" . >"$log" 2>&1
+	}
+	native=$(docker version --format '{{.Server.Arch}}')
+	if ! plain_build "$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" ||
+		! image_binary plain "$native" "$lab/plain-clean"; then
+		bad "release image: docker build failed before anything was changed"
+		show_log
+	fi
+	if ! in_release_cache "grep -rlaF selftest-text-clean /tmp/gocache | grep -- '-d\$' | xargs perl -pi -e s/selftest-text-clean/selftest-text-dirty/g && grep -rqaF selftest-text-dirty /tmp/gocache" \
+		>"$log" 2>&1; then
+		bad "release image: no entry of the build cache was changed"
+		show_log
+	fi
+	# Another date, so that it compiles again.
+	if ! plain_build 2000-01-01T00:00:00Z || ! image_binary plain "$native" "$lab/plain" || ! has_text selftest-text-dirty "$lab/plain"; then
+		bad "release image: the changed entry does not reach the image of docker build, so it proves nothing"
+		show_log
+	else
+		ok "release image: the changed entry reaches the image of docker build"
+		image_is_clean "changed entry in the build cache"
+		if cmp -s "$lab/plain-clean" "$lab/$native"; then
+			ok "release image: the binary for $native is the one that docker build made before the change"
+		else
+			bad "release image: the binary for $native is not the one of docker build; scripts/release.sh and the stage build of the Dockerfile do not compile in the same way"
+		fi
+		cp "$work/image-sums" "$work/image-sums-clean"
+		# shellcheck disable=SC2086 # One word for each variable.
+		image_is_clean "second run, with $changing_variables" $changing_variables
+		if [ -s "$work/image-sums" ] && cmp -s "$work/image-sums" "$work/image-sums-clean"; then
+			ok "release image: the two runs gave the same binaries"
+		else
+			bad "release image: the two runs gave different binaries"
+		fi
+	fi
+	release_image_cleanup
+	rm -rf "$lab"
+	reset_copy
+}
+
+# --- CDPATH (task 098) -------------------------------------------------------------------------
+case_cdpath() {
+	echo "selftest: CDPATH"
+	mkdir -p "$work/elsewhere/scripts"
+	if ! CDPATH="$work/elsewhere" make --no-print-directory tidy >"$log" 2>&1; then
+		bad "CDPATH: make tidy fails"
+		show_log
+	elif ! CDPATH="$work/elsewhere" sh scripts/check-cache.sh true >"$log" 2>&1; then
+		bad "CDPATH: scripts/check-cache.sh fails"
+		show_log
+	else
+		ok "CDPATH, make tidy and scripts/check-cache.sh work"
+	fi
+	rm -rf "$work/elsewhere"
 }
 
 # --- A folder with spaces in its name (task 094) -------------------------------------------

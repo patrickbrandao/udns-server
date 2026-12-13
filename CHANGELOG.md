@@ -94,6 +94,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - `make check-full` notices a server that has to be asked again, closes a connection too soon or too late, or sends an
   answer of a byte more or less than each limit, over IPv4 and IPv6; and a fuzz target whose processes take more than
   1 GiB of memory.
+- `make image` compiles the binaries as `make dist` does, outside the build cache of Docker, and prints the SHA-256 of
+  each one, read back from the image. No variable of the environment changes the binaries of `make dist` and `make image`
+  any more: only the ones that `make check` keeps reach them. The folder that a killed run left in `.cache/` is removed
+  by the next one.
 
 ## [0.0.1] - 2026-12-13
 

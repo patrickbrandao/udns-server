@@ -134,7 +134,7 @@ func (c *cache) open() (string, *os.File, error) {
 			}
 			// Where Go-1 and go-1 are the same name, the folder may be there and not in the list.
 			if now, err := c.last(); err != nil || now == 0 {
-				return "", nil, cmp.Or(err, fmt.Errorf("%s is there under another name: remove it", c.folder(n)))
+				return "", nil, cmp.Or(err, c.taken(n))
 			}
 		}
 		lock, err := lockFolder(c.folder(n), syscall.LOCK_SH)
@@ -204,6 +204,22 @@ func (c *cache) last() (int, error) {
 	return numbers[len(numbers)-1], nil
 }
 
+// taken returns the error for a folder n that is there and not in the list: where the case of a name
+// does not matter, Go-2 and go-2 are the same name. It says what to remove.
+func (c *cache) taken(n int) error {
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		return err
+	}
+	want := filepath.Base(c.folder(n))
+	for _, e := range entries {
+		if strings.EqualFold(e.Name(), want) {
+			return fmt.Errorf("%s is there under another name, %s: remove it", c.folder(n), filepath.Join(c.dir, e.Name()))
+		}
+	}
+	return fmt.Errorf("%s is there under another name: remove it", c.folder(n))
+}
+
 // next starts the folder after n, with the entries of n used last, up to half of the limit.
 func (c *cache) next(n int, size int64) error {
 	// The lock of the folder of the cache itself: one command at a time starts the next.
@@ -217,6 +233,10 @@ func (c *cache) next(n int, size int64) error {
 	}
 	if n == math.MaxInt {
 		return fmt.Errorf("%s is above the limit and no number comes after it: remove it", c.folder(n))
+	}
+	// No other command makes it, and it is not in the list: the name is taken.
+	if _, err := os.Lstat(c.folder(n + 1)); err == nil {
+		return c.taken(n + 1)
 	}
 	// Made under another name, so that it is the last folder only when it is complete. One that
 	// is already there comes from a command that was killed meanwhile.

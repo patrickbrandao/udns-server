@@ -192,9 +192,10 @@ the same time:
   until it ends, also when it is killed. While checks run, the cache can be above the limit by what they write, and by
   the old folder until the last of them leaves it; the next run after them brings it back.
 - A `go-<n>` that is not a folder, and anything in it that is neither a folder nor a regular file, such as a symbolic
-  link, stops the check with its name: what is behind a link would have no limit. `.cache/check-cache` itself may be a
-  link. The same holds for `fuzz/`, which needs no lock: nothing there is used in place, since each run works on a copy,
-  and an input that is missing or incomplete is only an input less.
+  link, stops the check with its name: what is behind a link would have no limit. So does a name that only differs in
+  case, such as `Go-2`, on a disk where it is the same as `go-2`. `.cache/check-cache` itself may be a link. The same
+  holds for `fuzz/`, which needs no lock: nothing there is used in place, since each run works on a copy, and an input
+  that is missing or incomplete is only an input less.
 - A cache never replaces a test: the tests run with `-count=1` and `-shuffle=on`, so `go test` runs all of them every
   time. What is reused is the compilation of the same source, and the result of `go vet` and golangci-lint for a package
   whose files and dependencies did not change. Neither keeps a failure as a success.
@@ -253,8 +254,8 @@ local"); the integration service of D-0033, still to be decided, is what would c
 - a deliberate change to [the caches](#the-caches-of-the-verification): the go command checks only the size of what it
   kept, not the content. Whoever can write to `.cache/check-cache/`, or to the Docker volume
   `udns-server-check-cache-<uid>`, changes what the steps compile, test and lint, for every working tree and for the
-  hook, without any file of the repository changing. The binaries of `make dist` do not come from there
-  ([below](#artifacts-of-a-version));
+  hook, without any file of the repository changing. The same holds for the build cache of Docker, for `image-test`.
+  The binaries of `make dist` and of `make image` come from neither ([below](#artifacts-of-a-version));
 - `-v` (`--version`) and, with GNU make 4, `-h` (`--help`), on the command line or in `MAKEFLAGS`: `make` handles them
   before it reads any makefile, so the `Makefile` never sees them. It prints its version or its usage and ends with
   exit code 0, without the line `check: all steps passed` (the pre-push hook requires the line, and starts `make`
@@ -708,19 +709,45 @@ Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.0.1` writes 
   in UTC ([command line](cli.md));
 - `SHA256SUMS`, checked with `sha256sum -c SHA256SUMS`.
 
-`make dist` uses no shared cache, so that an old or changed entry of one never reaches a version. It compiles
-everything, the standard library included, in folders of its own in `.cache/`, empty at the start and removed at the
-end, whatever `GOCACHE`, `GOCACHEPROG` and `go env -w` say; it takes a minute or more for that. The Go modules come
-from the zip files that the module cache of `HOME` downloaded, when they are there, and the go command checks each one
-against `go.sum`: a changed one ends `make dist` with `checksum mismatch`. The extracted folders of that cache, which
-nothing checks again, are not used. The same holds for the Go toolchain, when the Go installed is not at the version of
-`go.mod`: the go command checks it against the checksum database, which needs the network. When the web interface is
-built, its npm packages are downloaded again.
-
 `make image VERSION=0.0.1` builds `ghcr.io/patrickbrandao/udns-server:0.0.1` for Linux amd64 and arm64 with the same
 version, commit and date, and loads it into the local image store. `IMAGE` changes the name and `IMAGE_PLATFORMS` the
-platforms (a multi-platform load needs the containerd image store of Docker; otherwise set one platform). Unlike
-`make dist`, it uses the build cache of Docker, in which the Go build cache of earlier builds of the image is kept.
+platforms (`linux/amd64`, `linux/arm64` or both; a multi-platform load needs the containerd image store of Docker,
+otherwise set one platform). It ends with the SHA-256 of the binary of each platform, read back from the image that was
+loaded: keep these sums with the version, to check what is published.
+
+| Step of `make image` | What it uses |
+|---|---|
+| The tests: the stage `test` of the `Dockerfile`, as in `image-test` | the build cache of Docker; nothing that it compiles goes further |
+| The binaries | compiled as those of `make dist`, outside Docker |
+| The image: the last stage of the `Dockerfile`, with those binaries in the place of the stage `build` | the pinned base image, without the build cache of Docker |
+
+The binaries of the image are not the files of `make dist`, and their sums are not in `SHA256SUMS`: the defaults of the
+image (folders and ports) are chosen when the binary is compiled, with `-X main.profile=container`
+([Docker](docker.md#the-image)). While the binary does not have the web interface, as today, they are the ones that
+`docker build` makes from a clone of the repository, at the same commit and with the same `VERSION`, `COMMIT` and
+`DATE`, as long as the build cache of Docker is sound: `docker build` compiles with the Go build cache that Docker
+keeps there, where `image-test` writes too.
+
+Neither command uses a shared cache, so that an old or changed entry of one never reaches a version. They compile
+everything, the standard library included, in folders of their own in `.cache/`, empty at the start and removed at the
+end; it takes a minute or more for that. The Go modules come from the zip files that the module cache of `HOME`
+downloaded, when they are there, and the go command checks each one against `go.sum`: a changed one ends the command
+with `checksum mismatch`. The extracted folders of that cache, which nothing checks again, are not used. When the web
+interface is built, its npm packages are downloaded again, and npm uses neither its cache in `HOME` nor `~/.npmrc`.
+
+**The Go toolchain.** When the Go installed is not at the version of `go.mod`, the go command gets that version and
+checks it against the checksum database, which needs the network. When it is at that version, it is used as it is:
+nothing checks its files. Whoever publishes a version answers for the Go installed on the machine.
+
+**The environment.** Only the variables listed in `scripts/check-env.sh`, the ones that `make check` keeps, reach these
+commands, and `RELEASE_REHEARSAL`. Any other is dropped without a message: `GOAMD64`, `GOARM64`, `GOFIPS140`,
+`GOEXPERIMENT` or `NODE_ENV` would change the binaries, and `GOMODCACHE`, `GOCACHE` or `DOCKER_CONFIG` name other
+folders. The Git configuration of the user does not change the copy that they compile.
+
+**A run that was killed** (`kill -9`) leaves its folder, `.cache/release.<process>.<random>`, with hundreds of MB. The
+next run in the same working tree removes it, and leaves alone the one of a run still going. A folder named
+`.cache/release.<random>`, of an earlier form of the script, says nothing of its owner and stays: when no `make dist`
+runs, `chmod -R u+w` and `rm -rf` remove it.
 
 Both refuse a version outside `0.x.y`, a working tree with uncommitted changes or untracked files, and a `HEAD` that
 is not in `origin/main` (as last fetched: run `git fetch origin` first): a version is built only from a commit already

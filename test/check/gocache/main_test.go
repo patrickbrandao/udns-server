@@ -225,18 +225,36 @@ func TestOtherNamesOfANumber(t *testing.T) {
 	}
 }
 
-// On a disk where the case of a name does not matter (macOS), making go-1 finds Go-1.
+// On a disk where the case of a name does not matter (macOS), making go-1 finds Go-1, and the folder
+// after go-1 finds Go-2, with something in it or empty. The error says what to remove.
 func TestSameNameInAnotherCase(t *testing.T) {
-	c, _ := newCache(t, mib)
-	put(t, c.dir, "Go-1/aa/x-d", 10, 0)
-	_, err := os.Stat(filepath.Join(c.dir, "go-1"))
-	same := err == nil
-	folder, err := openOrHang(t, c)
-	if same && (err == nil || !strings.Contains(err.Error(), "under another name")) {
-		t.Errorf("folder %s (%v), want an error that names Go-1", folder, err)
-	}
-	if !same && err != nil {
-		t.Errorf("Go-1 is another folder here, and it got in the way: %v", err)
+	for _, tt := range []struct {
+		name, taken string
+		number      int
+		files       []string
+	}{
+		{"first folder", "Go-1", 1, []string{"Go-1/aa/x-d"}},
+		{"next folder", "Go-2", 2, []string{"go-1/aa/big-d", "Go-2/aa/x-d"}},
+		{"next folder, empty", "GO-2", 2, []string{"go-1/aa/big-d"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newCache(t, mib)
+			for _, name := range tt.files {
+				put(t, c.dir, name, 2<<20, 0)
+			}
+			if err := os.MkdirAll(filepath.Join(c.dir, tt.taken), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			_, err := os.Stat(c.folder(tt.number))
+			same := err == nil
+			folder, err := openOrHang(t, c)
+			if want := filepath.Join(c.dir, tt.taken) + ": remove it"; same && (err == nil || !strings.Contains(err.Error(), want)) {
+				t.Errorf("folder %s (%v), want an error with %q", folder, err, want)
+			}
+			if !same && (err != nil || folder != c.folder(tt.number)) {
+				t.Errorf("%s is another folder here, and it got in the way: folder %s (%v)", tt.taken, folder, err)
+			}
+		})
 	}
 }
 

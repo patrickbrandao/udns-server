@@ -21,6 +21,9 @@
 # gocache itself is built with the cache .cache/check-cache/tool/, which holds nothing else.
 set -eu
 
+# An exported CDPATH would make cd go to another folder, and print its name.
+unset CDPATH
+
 # In MiB. See "The caches of the verification" in docs/development.md.
 limit=4096
 

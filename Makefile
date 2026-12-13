@@ -257,6 +257,8 @@ WEB_DIR   := $(ROOT)/web
 # start: the name of that folder may have spaces.
 CACHED := sh scripts/check-cache.sh
 export NODE_DISABLE_COMPILE_CACHE := 1
+# With it, the cd of a recipe or of a script could go to another folder.
+unexport CDPATH
 
 # Pinned tool versions. Changing a version makes `make tools` install it again.
 GOLANGCI_LINT_VERSION := v2.16.0
@@ -561,10 +563,10 @@ dev-down:
 
 # --- Artifacts of a version (D-0050) ----------------------------------------------------
 
-# Built from a clean copy of HEAD, and dist without any shared cache (scripts/release.sh). The
-# working tree must have no changes and HEAD must be in origin/main (RELEASE_REHEARSAL=1 builds
-# anyway, for a local rehearsal, and says so: the version becomes <version>-rehearsal and dist
-# writes to dist/rehearsal/).
+# Built from a clean copy of HEAD, without any shared cache and with only the environment variables
+# of scripts/check-env.sh (scripts/release.sh). The working tree must have no changes and HEAD must
+# be in origin/main (RELEASE_REHEARSAL=1 builds anyway, for a local rehearsal, and says so: the
+# version becomes <version>-rehearsal and dist writes to dist/rehearsal/).
 # Nothing is published and the image name is never looked up in a registry (only the pinned
 # base images may be downloaded): the tag, the release and the push of the image are done by
 # hand.
