@@ -516,6 +516,34 @@ func stateOf(t *testing.T, c *net.TCPConn) (state int) {
 	return state
 }
 
+// fill writes to a connection until neither system takes more, and returns how many bytes there
+// were. Each write is tried, and says by itself that there is no room. With a deadline, one that
+// passes before the write looks the same as a system that is full.
+func fill(t *testing.T, c *net.TCPConn) (size int) {
+	t.Helper()
+	raw, err := c.SyscallConn()
+	must(t, err)
+	data := make([]byte, 64<<10) // of which the system takes what it has room for
+	for full := 0; full < 3; {   // the first system may still be giving bytes to the other one
+		var n int
+		var failed error
+		must(t, raw.Write(func(fd uintptr) bool {
+			n, failed = syscall.Write(int(fd), data)
+			return true
+		}))
+		switch {
+		case errors.Is(failed, syscall.EAGAIN):
+			full++
+			time.Sleep(50 * time.Millisecond)
+		case failed != nil:
+			t.Fatal(failed)
+		default:
+			size, full = size+n, 0
+		}
+	}
+	return size
+}
+
 // TestFinish ends connections whose client did not receive everything yet. The client never closes
 // its side, or does it before the server, or after it. Each of the three is another state of the
 // connection: FIN-WAIT-1, LAST-ACK and CLOSING.
@@ -529,15 +557,7 @@ func TestFinish(t *testing.T) {
 				tcp, err := ln.AcceptTCP()
 				must(t, err)
 				must(t, ln.Close())
-				size := 0
-				for quiet := 0; quiet < 3; { // until neither system takes more
-					must(t, tcp.SetWriteDeadline(time.Now().Add(50*time.Millisecond)))
-					n, err := tcp.Write(make([]byte, 1000))
-					size += n
-					if quiet++; n > 0 || err == nil {
-						quiet = 0
-					}
-				}
+				size := fill(t, tcp)
 				closer, ok := c.Conn.(*net.TCPConn)
 				if !ok {
 					t.Fatal("not TCP")
@@ -945,8 +965,8 @@ func TestSocketErrors(t *testing.T) {
 	}{"TCP": {&l.acceptErrors, 1}, "UDP": {&l.udpErrors, int64(max(minUDPReaders, runtime.GOMAXPROCS(0)))}} {
 		for done := false; !done; time.Sleep(time.Millisecond) {
 			n, elapsed := tt.kind.skipped.Load(), time.Since(start) // in this order
-			most, at := int64(0), time.Duration(0)                  // of one goroutine: pauses of 5, 10, 20 ms...
-			for pause := minBackoff; at <= elapsed; pause *= 2 {
+			most, at := int64(0), time.Duration(0)                  // of one goroutine: pauses of 5, 10, 20 ms... 1 s, 1 s
+			for pause := 5 * time.Millisecond; at <= elapsed; pause = min(2*pause, time.Second) {
 				most, at = most+1, at+pause
 			}
 			if n > most*tt.goroutines {
@@ -972,6 +992,41 @@ func TestSocketErrors(t *testing.T) {
 	must(t, l.tcp[0].SetDeadline(past))
 }
 
+// TestUDPBackoff sees that a message that arrives makes the pauses short again. One after another,
+// the first 7 errors have pauses of 5 to 320 ms, and the next one would have 640. So whoever does not
+// forget them never answers in less time after an error, and who does needs only be fast once.
+func TestUDPBackoff(t *testing.T) {
+	const errorsBefore, next = 7, 640 * time.Millisecond
+	socket, err := openUDP(t.Context(), netip.MustParseAddrPort("127.0.0.1:0"))
+	must(t, err)
+	r, _ := newResponder(testZones(t))
+	tun, now := testTuning(), time.Now()
+	tun.now = func() time.Time { return now } // only the first error is in the log
+	l := &Listener{handler: r.Respond, log: &logs{}, tuning: tun, limiter: newLimiter(0, 0, nil, tun.now), closing: make(chan struct{})}
+	l.producers.Go(func() { l.readUDP(socket) }) // a single one, whose pauses are the ones seen
+	defer func() {
+		close(l.closing)
+		must(t, socket.SetReadDeadline(past))
+		l.producers.Wait()
+		must(t, socket.Close())
+	}()
+	c := dialAddr(t, netip.MustParseAddrPort(socket.LocalAddr().String()), "udp")
+	fail := func(times int64) {
+		before := l.udpErrors.skipped.Load()
+		must(t, socket.SetReadDeadline(past))
+		eventually(t, "errors", func() bool { return l.udpErrors.skipped.Load() >= before+times })
+		must(t, socket.SetReadDeadline(time.Time{}))
+	}
+	fail(errorsBefore - 1) // and the first one, in the log
+	c.wantOpen("after the errors")
+	eventually(t, "a short pause", func() bool {
+		start := time.Now()
+		fail(1)
+		c.wantOpen("after one more error")
+		return time.Since(start) < next
+	})
+}
+
 // TestBackoff sees that an error that repeats itself does not take the CPU.
 func TestBackoff(t *testing.T) {
 	var b backoff
@@ -995,12 +1050,14 @@ func TestBackoff(t *testing.T) {
 	}
 }
 
-// TestShutdown stops with an answer in progress over each transport.
+// TestShutdown stops with an answer in progress over each transport. That the sockets no longer work
+// is not an error.
 func TestShutdown(t *testing.T) {
 	eachFamily(t, func(t *testing.T, address string) {
 		r, _ := newResponder(testZones(t))
 		started, finish := make(chan struct{}, 2), make(chan struct{})
-		l := startAt(t, Options{Address: address, Handler: func(buf []byte, q Query) Reply {
+		out := &logs{}
+		l := startAt(t, Options{Address: address, Logger: out, Handler: func(buf []byte, q Query) Reply {
 			started <- struct{}{}
 			<-finish
 			return r.Respond(buf, q)
@@ -1035,6 +1092,9 @@ func TestShutdown(t *testing.T) {
 		busy[1].wantClosed("after the answer")
 		must(t, <-stopped)
 		must(t, l.Shutdown(context.Background())) // again
+		if len(out.lines) > 0 {
+			t.Errorf("log: %q", out.lines)
+		}
 		if c, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", addr.String()); err == nil {
 			_ = c.Close()
 			t.Error("it still takes connections")

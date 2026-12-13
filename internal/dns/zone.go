@@ -342,7 +342,8 @@ func (r *Result) Target() Name {
 //
 // It stops at the first set that does not fit. With partial, for an answer that goes out also
 // without some of them, it goes on, and every set that fits after the ones before it is there. A
-// set that does not fit costs little, whatever its size, because it is not written.
+// set that does not fit is not written. So one of addresses costs little, whatever its size; for
+// SVCB and HTTPS, whose records have different lengths, the cost grows with how many there are.
 func (r *Result) AddAdditional(b *Builder, partial bool) error {
 	var missing error
 	for i := range r.extra {

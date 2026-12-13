@@ -32,10 +32,12 @@ with each feature.
 
 The DS records of a zone are in its parent zone, with the NS records of the delegation. When the server has both zones,
 the parent one answers a question for them. It does so only if it has the delegation, that is, the NS records at the
-name of the other zone. In these cases the zone itself answers that it has no DS (RFC 4035, section 3.1.4.1):
+name of the other zone. In these cases the zone itself answers that it has no DS:
 
-- the parent zone is not in this server;
-- the parent zone does not have the delegation: add its NS records there, next to the DS ones;
+- the parent zone is not in this server (RFC 4035, section 3.1.4.1);
+- the parent zone is here and does not have the delegation. The RFC does not tell this case, and the answer is a choice
+  of this server: `NXDOMAIN`, from the parent zone, would deny a zone that exists. Add the NS records to the parent
+  zone, next to the DS ones;
 - the parent zone delegates a name between the two. With `example.com` and `a.b.example.com` in the server, and a
   delegation of `b.example.com`, the DS records of `a.b.example.com` belong to the zone `b.example.com`, which is in
   other servers.
@@ -154,8 +156,10 @@ A client that sends one byte at a time, or that announces a message and does not
 when what arrives is not a query.
 
 The 10 seconds to take an answer are not a right of each one. The system also closes a connection when, for about 10
-seconds, the client has not made room for all that there is to send. So a client that always reads less than what waits
-for it is closed after about 10 seconds in total, however many answers it was taking.
+seconds, the client has not made room for the next part of what there is to send. So a client that reads too slowly to
+make that room is closed after about 10 seconds in total, however many answers it was taking. One that is slow but does
+make room goes on for as long as it needs. In one measurement, clients that read 1,000 and 2,500 bytes in a second were
+closed, and one that read 4,000 received everything in 28 seconds.
 
 A connection that ends counts in the limits until the client has received all the answers, for up to 10 seconds more.
 After that, the rest is thrown away, and the client sees the connection reset. So a client that asks and does not read
@@ -163,8 +167,10 @@ leaves no data in the system that is not counted. When the server stops, it wait
 
 What the limits do not count is the record, without data, that the system keeps of a connection that the server closed
 first and whose client has everything: for 10 seconds when the client does not close its side, and for 60 after it does
-(`TIME-WAIT`). With 200 such connections in a second, there are about 2,000 of them, or 12,000. Linux has its own limit
-for both kinds together, `net.ipv4.tcp_max_tw_buckets`, and keeps none above it.
+(`TIME-WAIT`). With 200 such connections in a second, there are about 2,000 of them when no client closes its side, and
+12,000 when each one does at once. The worst case is about 14,000, when each one closes its side at the end of the 10
+seconds and the 60 begin there. Linux has its own limit for both kinds together, `net.ipv4.tcp_max_tw_buckets`, and
+keeps none above it.
 
 The log has `too many TCP connections to the DNS service` at most once a minute.
 

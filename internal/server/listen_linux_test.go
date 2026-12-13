@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -76,7 +77,9 @@ func TestSubnetBroadcast(t *testing.T) {
 	}
 }
 
-// TestSocketOptions asks the system for what protects it.
+// TestSocketOptions asks the system for what protects it. The numbers of the options, and the
+// values, are written again here: with the constants of the code, a wrong one would be set and read
+// without a word.
 func TestSocketOptions(t *testing.T) {
 	eachFamily(t, func(t *testing.T, address string) {
 		l := startAt(t, Options{Address: address}, testTuning())
@@ -86,19 +89,19 @@ func TestSocketOptions(t *testing.T) {
 		l.conns.each(func(c *conn) { tcp = c.tcp })
 		l.conns.mu.Unlock()
 
-		level, discover := syscall.IPPROTO_IP, optMTUDiscover4
+		level, discover := syscall.IPPROTO_IP, 10
 		if l.Addrs()[0].Addr().Is6() {
-			level, discover = syscall.IPPROTO_IPV6, optMTUDiscover6
+			level, discover = syscall.IPPROTO_IPV6, 23
 		}
 		for what, tt := range map[string]struct {
 			c                   syscall.Conn
 			level, option, want int
 		}{
-			"TCP_USER_TIMEOUT": {tcp, syscall.IPPROTO_TCP, optUserTimeout, int(l.tuning.idle.Milliseconds())},
-			"TCP_LINGER2":      {tcp, syscall.IPPROTO_TCP, optLinger2, tcpFinWait},
-			"TCP SO_RCVBUF":    {tcp, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 2 * tcpReceiveBuffer},
-			"TCP SO_SNDBUF":    {tcp, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 2 * tcpSendBuffer},
-			"MTU_DISCOVER":     {l.udp[0], level, discover, mtuDiscoverOmit},
+			"TCP_USER_TIMEOUT": {tcp, syscall.IPPROTO_TCP, 18, int(l.tuning.idle.Milliseconds())},
+			"TCP_LINGER2":      {tcp, syscall.IPPROTO_TCP, 8, 10},
+			"TCP SO_RCVBUF":    {tcp, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 32 << 10},
+			"TCP SO_SNDBUF":    {tcp, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 32 << 10},
+			"MTU_DISCOVER":     {l.udp[0], level, discover, 5},
 		} {
 			raw, err := tt.c.SyscallConn()
 			must(t, err)
@@ -111,6 +114,65 @@ func TestSocketOptions(t *testing.T) {
 			}))
 		}
 	})
+}
+
+// TestFinWait sees what TCP_LINGER2 is for: how long the system keeps a connection that the server
+// closed and whose client, which has everything, does not close its side. It is the timer of the
+// connection, at most 10 seconds from when the server closed it, and not the 60 of the system.
+func TestFinWait(t *testing.T) {
+	const want = 10 * time.Second
+	eachFamily(t, func(t *testing.T, address string) {
+		l := startAt(t, Options{Address: address}, testTuning())
+		server := l.Addrs()[0].Port()
+		// A test that stops for longer than the timer finds nothing. Then there is another connection.
+		eventually(t, "a connection in FIN-WAIT-2", func() bool {
+			start := time.Now()
+			c := dial(t, l, "tcp")
+			defer func() { _ = c.Close() }()
+			_, err := c.Write(make([]byte, lengthLen+headerLen)) // a message of no bytes, which is not one
+			must(t, err)
+			c.wantClosed("not a message")
+			local, ok := c.LocalAddr().(*net.TCPAddr)
+			if !ok {
+				t.Fatal("not TCP")
+			}
+			for time.Since(start) < want {
+				left, ok := finWait(t, server, local.AddrPort().Port())
+				if !ok { // the server did not close it yet
+					time.Sleep(time.Millisecond)
+					continue
+				}
+				const tick = 100 * time.Millisecond // more than the clock of the system may leave out
+				if elapsed := time.Since(start); left > want || left < want-elapsed-tick {
+					t.Errorf("%v left, %v after the start of the connection, want %v in all", left, elapsed, want)
+				}
+				return true
+			}
+			return false
+		})
+	})
+}
+
+// finWait returns how long the system will still keep the connection between two ports of this
+// machine, if the first side has closed it and waits for the other one to do the same.
+func finWait(t *testing.T, local, remote uint16) (left time.Duration, ok bool) {
+	t.Helper()
+	const finWait2, closedTimer = "05", "03:"
+	for _, file := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		table, err := os.ReadFile(file)
+		must(t, err)
+		for line := range strings.Lines(string(table)) { // number, local address, remote address, state, queues, timer
+			f := strings.Fields(line)
+			if !strings.HasSuffix(f[1], fmt.Sprintf(":%04X", local)) || !strings.HasSuffix(f[2], fmt.Sprintf(":%04X", remote)) ||
+				f[3] != finWait2 || !strings.HasPrefix(f[5], closedTimer) {
+				continue
+			}
+			ticks, err := strconv.ParseInt(strings.TrimPrefix(f[5], closedTimer), 16, 64) // 100 in a second
+			must(t, err)
+			return time.Duration(ticks) * 10 * time.Millisecond, true
+		}
+	}
+	return 0, false
 }
 
 // unreadSize is of the answers to unread: more than the system of the client takes, and less than

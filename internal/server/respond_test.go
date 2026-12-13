@@ -108,6 +108,8 @@ func testZones(t testing.TB) source {
 www A 192.0.2.1
 www TXT "more bytes than the address"
 mail MX 10 www
+two MX 10 many
+two MX 20 www
 a.b.c A 192.0.2.2
 * TXT wildcard
 alias CNAME www
@@ -481,6 +483,30 @@ func TestLimits(t *testing.T) {
 	must(t, got.Unpack(respond(t, r, m.pack(t), UDP).Message))
 	if got.Header.Truncated || got.Len(dns.SectionAnswer) != 60 || got.Len(dns.SectionAdditional) != 0 {
 		t.Errorf("MX: TC %v, %d answers, %d addresses", got.Header.Truncated, got.Len(dns.SectionAnswer), got.Len(dns.SectionAdditional))
+	}
+}
+
+// TestAdditionalStops has a server with 60 addresses, which do not fit over UDP, before one with a
+// single address, which does. Over UDP no address goes along after the first ones that do not fit.
+func TestAdditionalStops(t *testing.T) {
+	r, _ := newResponder(testZones(t))
+	for _, tt := range []struct {
+		transport Transport
+		size      uint16
+		want      int
+	}{
+		{UDP, 512, 0},
+		{UDP, MaxUDPSize, 61}, // all fit: both servers do have addresses to send
+		{TCP, 512, 61},
+	} {
+		m := ask("two.example", dns.TypeMX)
+		m.edns = &dns.EDNS{UDPSize: tt.size}
+		var got dns.Message
+		must(t, got.Unpack(respond(t, r, m.pack(t), tt.transport).Message))
+		if n := got.Len(dns.SectionAdditional); got.Header.Truncated || got.Len(dns.SectionAnswer) != 2 || n != tt.want {
+			t.Errorf("transport %v, %d bytes: TC %v, %d answers, %d addresses, want %d", tt.transport, tt.size, got.Header.Truncated,
+				got.Len(dns.SectionAnswer), n, tt.want)
+		}
 	}
 }
 

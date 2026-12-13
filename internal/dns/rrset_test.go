@@ -204,8 +204,8 @@ func TestRRsetOwnsData(t *testing.T) {
 }
 
 // TestRRsetFits compares what fits says with what AddTo does, with one byte less than the set needs
-// and with all of them. The set begins before or after the last offset that a pointer reaches, and
-// its name is in the message whole, in part, or not at all.
+// and with all of them. The set begins before, at or after the last offset that a pointer reaches,
+// and its name is in the message whole, in part, or not at all.
 func TestRRsetFits(t *testing.T) {
 	set := func(owner Name, typ Type, text ...string) RRset {
 		s, err := ParseRRset(owner, typ, 1, text, Name{})
@@ -222,13 +222,16 @@ func TestRRsetFits(t *testing.T) {
 			set(owner, TypeA, "192.0.2.1"), set(owner, TypeA, many...), set(owner, TypeAAAA, "2001:db8::1", "2001:db8::2"),
 			set(owner, TypeHTTPS, "1 www.example.com.", "2 . port=443", "3 www.example.com. alpn=h2"),
 		} {
-			for _, before := range []int{0, 1000, maxPointer - 12, maxPointer - 11, maxPointer - 10, 2 * maxPointer} {
+			for _, before := range []int{0, 1000, maxPointer - 12, maxPointer - 11, maxPointer - 10, maxPointer, maxPointer + 1, 2 * maxPointer} {
 				start := func(size int) *Builder {
 					b := new(Builder)
 					b.Reset(make([]byte, size), Header{})
 					must(t, b.AddQuestion(Question{parent, TypeA, ClassIN}))
 					if filler := before - b.pos - 1 - recordFixedLen; filler > 0 {
 						must(t, b.AddRecord(SectionAnswer, Record{Type: TypeTXT, Class: ClassIN, Data: make([]byte, filler)}))
+					}
+					if before >= 1000 && b.pos != before {
+						t.Fatalf("the set begins at %d, want %d", b.pos, before)
 					}
 					return b
 				}
