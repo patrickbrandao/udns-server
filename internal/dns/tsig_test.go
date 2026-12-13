@@ -12,6 +12,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
 	"hash"
 	"math"
 	"os"
@@ -170,13 +174,33 @@ func TestTSIGVectors(t *testing.T) {
 			}
 		})
 	}
-	if found[0] != 6 || found[TSIGBadTime] != 2 || found[TSIGBadSig] != 2 || found[TSIGBadKey] != 3 {
+	if found[0] != 9 || found[TSIGBadTime] != 3 || found[TSIGBadSig] != 2 || found[TSIGBadKey] != 3 {
 		t.Errorf("vectors by error: %v", found)
 	}
 }
 
-// TestTSIGEveryByte changes each byte of a signed message to every other value, and with the
-// second algorithm, where only the MAC is another, to the ones that differ in one bit.
+// stampOf returns the stamp of an accepted message.
+func stampOf(t *testing.T, ts TSIG) TSIGStamp {
+	t.Helper()
+	stamp, ok := ts.Stamp()
+	if !ok {
+		t.Fatal("an accepted message has no stamp")
+	}
+	return stamp
+}
+
+// checkNoStamp checks that a message that was not accepted gives nothing to keep.
+func checkNoStamp(t *testing.T, name string, ts TSIG) {
+	t.Helper()
+	if stamp, ok := ts.Stamp(); ok || stamp != (TSIGStamp{}) {
+		t.Errorf("%s: a message that was not accepted has the stamp %v", name, stamp)
+	}
+}
+
+// TestTSIGEveryByte changes each byte of a signed message. The bytes that the MAC does not cover
+// as they are, where some changes are accepted, and the rest of the TSIG record but the MAC get
+// every other value. The others, which only the MAC protects, get the 8 values that differ in
+// one bit, and so does every byte with the second algorithm, where only the MAC is another.
 func TestTSIGEveryByte(t *testing.T) {
 	for _, tt := range []struct {
 		algorithm TSIGAlgorithm
@@ -184,7 +208,9 @@ func TestTSIGEveryByte(t *testing.T) {
 		// The messages accepted: any change in the 2 bytes of the ID, and the other case of
 		// the 18 letters of "host", "example", "hmac" and "sha".
 		accepted int
-	}{{TSIGHMACSHA256, false, 2*255 + 18}, {TSIGHMACSHA512, true, 2*8 + 18}} {
+		// The messages that Unpack reads, and so VerifyTSIG sees, at least.
+		read int
+	}{{TSIGHMACSHA256, false, 2*255 + 18, 10000}, {TSIGHMACSHA512, true, 2*8 + 18, 1000}} {
 		s, key := newSigner(t, tt.algorithm)
 		find := finder(key)
 		plain := updateMessage()
@@ -196,6 +222,10 @@ func TestTSIGEveryByte(t *testing.T) {
 		// sections 4.3.2 and 4.3.3).
 		nameOff := len(plain)
 		algorithmOff := nameOff + len(s.name) + recordFixedLen
+		macOff := algorithmOff + len(s.algorithm) + 10
+		everyValue := func(i int) bool {
+			return !tt.bits && (i < 2 || i >= nameOff && i < macOff || i >= macOff+tt.algorithm.Size())
+		}
 		same := func(i int, c byte) bool {
 			switch {
 			case i < 2:
@@ -209,7 +239,7 @@ func TestTSIGEveryByte(t *testing.T) {
 		changed, m := []byte(msg), new(Message)
 		for i := range changed {
 			for mask := 1; mask < 256; mask++ {
-				if tt.bits && mask&(mask-1) != 0 {
+				if mask&(mask-1) != 0 && !everyValue(i) {
 					continue
 				}
 				c := msg[i] ^ byte(mask)
@@ -220,7 +250,7 @@ func TestTSIGEveryByte(t *testing.T) {
 				read++
 				ts, err := m.VerifyTSIG(unixTime(tsigNow), find)
 				if same(i, c) {
-					if err != nil || !bytes.Equal(ts.Digest(), original.Digest()) {
+					if err != nil || stampOf(t, ts) != stampOf(t, original) {
 						t.Fatalf("byte %d changed to %#x: %v", i, c, err)
 					}
 					accepted++
@@ -230,7 +260,7 @@ func TestTSIGEveryByte(t *testing.T) {
 			}
 			changed[i] = msg[i]
 		}
-		if accepted != tt.accepted || read < 10*accepted {
+		if accepted != tt.accepted || read < tt.read {
 			t.Errorf("%v: %d messages accepted, want %d; %d read", tt.algorithm, accepted, tt.accepted, read)
 		}
 		for i := range len(msg) {
@@ -281,12 +311,15 @@ func TestTSIGTime(t *testing.T) {
 			if tt.bad != errors.Is(err, TSIGBadTime) || !tt.bad && err != nil {
 				t.Fatalf("VerifyTSIG: %v, want BADTIME %v", err, tt.bad)
 			}
-			if got := ts.Time().Unix(); got != int64(tt.signed&most) {
-				t.Errorf("Time = %d", got)
-			}
 			if !tt.bad {
+				stamp := stampOf(t, ts)
+				if stamp.Time.Unix() != int64(tt.signed&most) || stamp.Key != key.Name() {
+					t.Errorf("Stamp = %v", stamp)
+				}
 				return
 			}
+			// The time of a clock that is wrong must not be kept: it would block the key.
+			checkNoStamp(t, "BADTIME", ts)
 			// Signed, with the time and the tolerance of the client, and the time of the server.
 			s.err = uint16(TSIGBadTime)
 			s.other = string(binary.BigEndian.AppendUint64(nil, tt.answerServer)[2:])
@@ -322,24 +355,119 @@ func TestTSIGAnswer(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%v, MAC cut by %d: %v", a, cut, err)
 			}
+			// The MAC of the answer is cut as the one of the request, and covers that one as it
+			// came (RFC 8945, sections 5.2.2.1 and 7).
+			check := func(answer tsigSigner, rcode uint16, server int64) {
+				t.Helper()
+				want := answer.sign(request, emptyAnswer(rcode))
+				got, err := ts.Sign([]byte(emptyAnswer(rcode)), unixTime(server))
+				must(t, err)
+				if string(got) != want || len(got) != len(emptyAnswer(rcode))+ts.Len() {
+					t.Errorf("%v, MAC cut by %d: Len %d, answer\n%x, want\n%x", a, cut, ts.Len(), got, want)
+				}
+			}
 			answer := s
-			answer.cut, answer.time = 0, tsigNow+2
-			want := answer.sign(request, emptyAnswer(0))
-			got, err := ts.Sign([]byte(emptyAnswer(0)), unixTime(tsigNow+2))
-			must(t, err)
-			if string(got) != want {
-				t.Errorf("%v, MAC cut by %d: answer\n%x, want\n%x", a, cut, got, want)
+			answer.time = tsigNow + 2
+			check(answer, 0, tsigNow+2)
+			// BADTIME is signed too.
+			if err := ts.Repeated(); !errors.Is(err, TSIGBadTime) {
+				t.Fatalf("Repeated: %v", err)
+			}
+			answer.time, answer.err = tsigNow, uint16(TSIGBadTime)
+			answer.other = string(binary.BigEndian.AppendUint64(nil, tsigNow+3)[2:])
+			check(answer, 9, tsigNow+3)
+		}
+	}
+}
+
+// TestTSIGMACLength gives to the server a MAC of a length that is not allowed: shorter than half,
+// longer than whole, or empty. The key is checked before (RFC 8945, section 5.2).
+func TestTSIGMACLength(t *testing.T) {
+	for _, a := range []TSIGAlgorithm{TSIGHMACSHA256, TSIGHMACSHA512} {
+		s, key := newSigner(t, a)
+		_, same := newSigner(t, a) // the name of the key, and another secret
+		_, another := newSigner(t, TSIGHMACSHA256+TSIGHMACSHA512-a)
+		mac := s.mac("", updateMessage()) + strings.Repeat("\x00", 1000)
+		for _, size := range []int{0, 1, 9, 10, a.Size()/2 - 1, a.Size() + 1, 1000} {
+			name := fmt.Sprintf("%v, MAC of %d bytes", a, size)
+			msg := withRecord(updateMessage(), s.record("\x12\x34", mac[:size]))
+			checkMalformedTSIG(t, name, msg, key)
+			checkMalformedTSIG(t, name+", wrong secret", msg, same)
+			for _, find := range []func(Name) *TSIGKey{finder(), finder(another)} {
+				ts, err := unpack(t, msg).VerifyTSIG(unixTime(tsigNow), find)
+				if !errors.Is(err, TSIGBadKey) {
+					t.Errorf("%s, without the key: %v, want BADKEY", name, err)
+				}
+				checkNoStamp(t, name, ts)
+				got, err := ts.Sign([]byte(emptyAnswer(9)), unixTime(tsigNow))
+				must(t, err)
+				answer := s
+				answer.err = uint16(TSIGBadKey)
+				if want := withRecord(emptyAnswer(9), answer.record("\x12\x34", "")); string(got) != want {
+					t.Errorf("%s: answer\n%x, want\n%x", name, got, want)
+				}
 			}
 		}
-		// Shorter than half, longer than whole, and empty: malformed, and no TSIG in the answer.
-		for _, size := range []int{0, 1, 9, 10, half - 1, a.Size() + 1, 1000} {
-			if a == TSIGHMACSHA256 && size >= half && size <= a.Size() {
-				continue
+	}
+}
+
+// TestTSIGConstantTime reads the source of VerifyTSIG, because no behavior tells a comparison in
+// constant time from another, and a clock is not a reliable test. What the client sent as MAC and
+// what it should have sent are only compared with each other by hmac.Equal.
+func TestTSIGConstantTime(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "tsig.go", nil, 0)
+	must(t, err)
+	imported := false
+	for _, i := range file.Imports {
+		switch path, _ := strconv.Unquote(i.Path.Value); path {
+		case "crypto/hmac":
+			imported = i.Name == nil
+		case "bytes", "slices", "strings", "reflect":
+			t.Errorf("tsig.go imports %s, whose comparisons stop at the first difference", path)
+		}
+	}
+	if !imported {
+		t.Error("tsig.go does not import crypto/hmac by its name")
+	}
+	source := func(n ast.Node) string {
+		var b strings.Builder
+		must(t, printer.Fprint(&b, token.NewFileSet(), n))
+		return b.String()
+	}
+	// Every place of VerifyTSIG that has a MAC, by the innermost call around it.
+	uses := make(map[string]int)
+	for _, d := range file.Decls {
+		f, ok := d.(*ast.FuncDecl)
+		if !ok || f.Name.Name != "VerifyTSIG" {
+			continue
+		}
+		var path []ast.Node
+		ast.Inspect(f.Body, func(n ast.Node) bool {
+			if n == nil {
+				path = path[:len(path)-1]
+				return true
 			}
-			s.cut = 0
-			mac := s.mac("", updateMessage()) + strings.Repeat("\x00", 1000)
-			msg := withRecord(updateMessage(), s.record("\x12\x34", mac[:size]))
-			checkMalformedTSIG(t, fmt.Sprintf("%v, MAC of %d bytes", a, size), msg, key)
+			path = append(path, n)
+			if e, ok := n.(*ast.SelectorExpr); ok && (source(e) == "r.mac" || source(e) == "t.digest") {
+				use := "outside a call"
+				for _, around := range slices.Backward(path) {
+					if call, ok := around.(*ast.CallExpr); ok {
+						use = source(call)
+						break
+					}
+				}
+				uses[use]++
+			}
+			return true
+		})
+	}
+	const equal = "hmac.Equal(r.mac, t.digest[:len(r.mac)])"
+	if uses[equal] != 2 {
+		t.Errorf("VerifyTSIG does not compare with %s", equal)
+	}
+	for use := range uses {
+		if use != equal && use != "len(r.mac)" && !strings.HasPrefix(use, "key.sum(t.digest[:0], ") {
+			t.Errorf("VerifyTSIG uses a MAC in a way that this test does not know: %s", use)
 		}
 	}
 }
@@ -359,9 +487,10 @@ func checkNoTSIG(t *testing.T, name string, ts TSIG) {
 	t.Helper()
 	answer := []byte(emptyAnswer(1))
 	got, err := ts.Sign(bytes.Clone(answer), unixTime(tsigNow))
-	if err != nil || !bytes.Equal(got, answer) || ts.Len() != 0 || ts.Digest() != nil {
+	if err != nil || !bytes.Equal(got, answer) || ts.Len() != 0 {
 		t.Errorf("%s: Sign gives %x, %v, and Len %d; want no TSIG", name, got, err, ts.Len())
 	}
+	checkNoStamp(t, name, ts)
 }
 
 func TestTSIGMalformed(t *testing.T) {
@@ -467,7 +596,8 @@ func TestTSIGKeyCheck(t *testing.T) {
 				return
 			}
 			// Not signed, whatever the server does next.
-			if ts.Digest() != nil || ts.digest != [sha512.Size]byte{} || !errors.Is(ts.Repeated(), ErrNoTSIG) {
+			checkNoStamp(t, tt.name, ts)
+			if ts.digest != [sha512.Size]byte{} || !errors.Is(ts.Repeated(), ErrNoTSIG) {
 				t.Errorf("the right signature of a refused message is kept: %x", ts.digest)
 			}
 			got, err := ts.Sign([]byte(emptyAnswer(9)), unixTime(tsigNow+1))
@@ -512,28 +642,30 @@ func TestTSIGRepeated(t *testing.T) {
 		return ts
 	}
 	first := verify(msg)
-	if got := first.Digest(); string(got) != s.mac("", updateMessage()) {
-		t.Errorf("Digest = %x", got)
+	stamp := stampOf(t, first)
+	if want := (TSIGStamp{key.Name(), unixTime(tsigNow).UTC(), [64]byte([]byte(s.mac("", updateMessage())))}); stamp != want {
+		t.Errorf("Stamp = %v, want %v", stamp, want)
 	}
 	// The copies that anyone can make without the secret.
 	cut := withRecord(updateMessage(), s.record("\x12\x34", s.mac("", updateMessage())[:32]))
 	upper := withRecord(updateMessage(), strings.Replace(s.record("\x12\x34", s.mac("", updateMessage())), "host", "HosT", 1))
 	for name, again := range map[string]string{"same": msg, "ID": "\x00\x00" + msg[2:], "cut MAC": cut, "case": upper} {
 		ts := verify(again)
-		if !bytes.Equal(ts.Digest(), first.Digest()) {
-			t.Errorf("%s: another digest for a repeated message", name)
+		if stampOf(t, ts) != stamp {
+			t.Errorf("%s: another stamp for a repeated message", name)
 		}
 	}
 	later := s
 	later.time++
 	ts := verify(later.sign("", updateMessage()))
-	if bytes.Equal(ts.Digest(), first.Digest()) {
-		t.Error("the same digest for another message")
+	if got := stampOf(t, ts); got.Digest == stamp.Digest || !got.Time.After(stamp.Time) {
+		t.Errorf("another message, one second later, has the stamp %v", got)
 	}
 
 	if err := first.Repeated(); !errors.Is(err, TSIGBadTime) {
 		t.Errorf("Repeated: %v", err)
 	}
+	checkNoStamp(t, "repeated", first)
 	got, err := first.Sign([]byte(emptyAnswer(9)), unixTime(tsigNow+3))
 	must(t, err)
 	answer := s
@@ -771,6 +903,13 @@ func FuzzTSIG(f *testing.F) {
 				t.Fatalf("a message signed by the rules: %v\n%x", err, good)
 			}
 			checkTSIGAnswer(t, ts, err)
+			if cut <= 32 && ts.macLen != sha512.Size-int(cut) {
+				t.Fatalf("a MAC cut by %d, and the one of the answer has %d bytes", cut, ts.macLen)
+			}
+			// Without the key, the length of the MAC does not matter.
+			if _, err := m.VerifyTSIG(unixTime(tsigNow), finder()); !errors.Is(err, TSIGBadKey) {
+				t.Fatalf("with an unknown key and a MAC cut by %d: %v", cut, err)
+			}
 			msg = []byte(good)
 		}
 		// A buffer that changes after Unpack is a defect of the caller, not a reason to stop.
@@ -795,8 +934,11 @@ func checkTSIGAnswer(t *testing.T, ts TSIG, err error) {
 	if ok != (err == nil || refused) {
 		t.Fatalf("after %v, the answer has TSIG: %v", err, ok)
 	}
-	if signed := err == nil || code == TSIGBadTime; signed != (ts.Digest() != nil) {
-		t.Fatalf("after %v, the digest is %x", err, ts.Digest())
+	if _, stamped := ts.Stamp(); stamped != (err == nil) {
+		t.Fatalf("after %v, the message has a stamp: %v", err, stamped)
+	}
+	if signed := err == nil || code == TSIGBadTime; signed != (ts.key != nil) || signed != (ts.macLen > 0) {
+		t.Fatalf("after %v, the answer has a MAC of %d bytes", err, ts.macLen)
 	}
 	if ok && (r.Class != ClassANY || r.TTL != 0) {
 		t.Fatalf("record %+v", r)

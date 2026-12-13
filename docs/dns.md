@@ -189,16 +189,17 @@ same key. No operation uses it yet: DNS UPDATE will require it.
 | Algorithms | `hmac-sha256` (default) and `hmac-sha512`; each key has one |
 | Secret | at least 32 bytes for `hmac-sha256` and 64 for `hmac-sha512` |
 | Clock | the time of the client and of the server differ by up to 300 seconds, or less if the client asks for it (`fudge`) |
-| Truncated signature | accepted from half of its length on: 16 bytes for `hmac-sha256` and 32 for `hmac-sha512`; the answer always has a whole one |
+| Truncated signature | accepted from half of its length on: 16 bytes for `hmac-sha256` and 32 for `hmac-sha512`; the one of the answer has the same length as the one of the request |
 
-Names of keys and of algorithms ignore the case of letters.
+Names of keys and of algorithms ignore the case of letters. `dig` and `nsupdate` truncate the signature when the name of
+the algorithm in the key has a length in bits, such as `hmac-sha256-128`.
 
 | Problem | Answer | TSIG record of the answer |
 |---|---|---|
 | Unknown key, unknown algorithm, or a key used with another algorithm | `NOTAUTH` | `BADKEY`, not signed |
 | Signature that does not match | `NOTAUTH` | `BADSIG`, not signed |
 | Time too far from the one of the server | `NOTAUTH` | `BADTIME`, signed, with the time of the server |
-| TSIG record that is malformed or not the last one, or signature shorter than half | `FORMERR` | none |
+| TSIG record that is malformed or not the last one, or, with a known key, a signature shorter than half or longer than whole | `FORMERR` | none |
 
 `dig` and `nsupdate` show `BADTIME` as "clocks are unsynchronized": synchronize the clock of the client. `hmac-md5`,
 `hmac-sha1` and the other algorithms are not accepted, so `BADKEY` can also mean that the client uses the wrong one.

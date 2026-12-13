@@ -26,7 +26,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - `ech` (Encrypted ClientHello, RFC 9848) in SVCB and HTTPS records, in Base64. Parameters in an alias, with priority 0,
   are refused.
 - Verification and signing of messages with TSIG (RFC 8945), with `hmac-sha256` and `hmac-sha512` and a tolerance of 300
-  seconds between clocks. No operation uses it yet.
+  seconds between clocks. The answer to a truncated signature is truncated to the same length, as the clients of BIND
+  9.20 require. No operation uses it yet.
 - Web interface: prototype of every screen (sign-in, zones, records, reverse zones, DNSSEC, history, accounts, tokens,
   TSIG keys, servers and logs) with simulated data and a permanent notice that says so; it changes nothing in the server.
 - Protection against DNS messages made to take long to read: a limit of work proportional to the length of the message,

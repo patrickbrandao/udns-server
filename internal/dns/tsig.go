@@ -193,10 +193,11 @@ type TSIG struct {
 	fudge     uint16
 	err       TSIGError // zero when the message was accepted
 
-	// key is nil until the MAC is verified, and then the answer is not signed (RFC 8945,
+	// key is nil unless the MAC is right. Without it, the answer is not signed (RFC 8945,
 	// section 5.3.2).
 	key *TSIGKey
-	// digest is the whole MAC of the message, of which the first macLen bytes came in it.
+	// digest is the whole MAC of the message, of which the first macLen bytes came in it. The
+	// MAC of the answer has the same length. Both are zero when key is nil.
 	digest [sha512.Size]byte
 	macLen int
 }
@@ -214,8 +215,9 @@ type tsigRecord struct {
 }
 
 // VerifyTSIG verifies the TSIG record of a message that a client sent (RFC 8945, section 5.2).
-// It has to come before any use of the records of the message: it costs about as much as
-// Unpack, and Records, much more.
+// It has to come before any use of the records of the message. It is not cheap: for a DNS UPDATE
+// with one record it takes about ten times as long as Unpack, and the time grows with the length
+// of the message, all of which is signed. A limit on the messages of each client has to count it.
 //
 // find returns the key with a name, given in lower case, or nil. A key of another algorithm
 // is the same as none. now is the time of the server.
@@ -228,10 +230,11 @@ type tsigRecord struct {
 //   - a TSIGError: NOTAUTH, with the TSIG record that Sign makes: signed for TSIGBadTime, and
 //     with an empty MAC for the others.
 //
-// The time is the only protection against a repeated message here: see Time and Digest.
+// The time is the only protection against a repeated message here: see Stamp.
 //
-// The work is the same for a key that does not exist and for a wrong signature. The answer
-// tells one from the other all the same, as the RFC requires.
+// The work depends on the message, and not on whether the key exists: it is the same for a key
+// that does not exist and for a wrong signature. The answer tells one from the other all the
+// same, as the RFC requires.
 func (m *Message) VerifyTSIG(now time.Time, find func(name Name) *TSIGKey) (TSIG, error) {
 	if m.tsig == 0 {
 		return TSIG{}, ErrNoTSIG
@@ -245,19 +248,25 @@ func (m *Message) VerifyTSIG(now time.Time, find func(name Name) *TSIGKey) (TSIG
 	if a == 0 {
 		return t.refuse(TSIGBadKey)
 	}
-	// An empty MAC is only for answers (RFC 8945, section 5.2.2.1).
-	if len(r.mac) > a.Size() || len(r.mac) < max(minTSIGMAC, a.Size()/2) {
-		return TSIG{}, errTSIGFormat
-	}
 	name := r.name.Lower()
 	key := find(name)
 	known := key != nil && key.algorithm == a && key.name == name
+	// The key is checked before the MAC (RFC 8945, section 5.2). A length that is not allowed
+	// is refused without computing the MAC, with any key or none. An empty MAC is only for
+	// answers (RFC 8945, section 5.2.2.1).
+	if len(r.mac) > a.Size() || len(r.mac) < max(minTSIGMAC, a.Size()/2) {
+		if !known {
+			return t.refuse(TSIGBadKey)
+		}
+		return TSIG{}, errTSIGFormat
+	}
 	if !known {
 		key = &noTSIGKeys[a]
 	}
 	signed := m.raw[:m.tsig]
 	additional := binary.BigEndian.Uint16(signed[10:]) - 1
 	key.sum(t.digest[:0], nil, signed, additional, &r)
+	// In constant time: how long it takes must not tell how many bytes are right.
 	match := hmac.Equal(r.mac, t.digest[:len(r.mac)])
 	switch {
 	case !known:
@@ -350,28 +359,40 @@ func (k *TSIGKey) sum(dst, request, msg []byte, additional uint16, r *tsigRecord
 	return h.Sum(dst)
 }
 
-// Time returns when the client signed the message.
-//
-// A message can be repeated by who sees it, and is accepted again while its time is within the
-// tolerance. A server that refuses repetitions keeps, for each key, the latest time and the
-// digests of the messages with that time, and gives to Repeated a message with an earlier time
-// (RFC 8945, section 5.2.3) or with one of those digests. Only a message that VerifyTSIG
-// accepted may change what it keeps.
-func (t *TSIG) Time() time.Time { return time.Unix(int64(t.time&maxTSIGTime), 0).UTC() }
+// TSIGStamp tells an accepted message from the others of the same key. Two stamps are equal, with
+// ==, when one message is a repetition of the other.
+type TSIGStamp struct {
+	// Key is the name of the key, in lower case.
+	Key Name
+	// Time is when the client signed the message, in whole seconds and in UTC.
+	Time time.Time
+	// Digest is the whole MAC, computed here, with zeros after it if the algorithm gives less.
+	// It is the same for every repetition of the message. The ID of the message and the MAC
+	// that came in it are not, because a forwarder may change the ID, and anyone can cut the
+	// MAC.
+	Digest [sha512.Size]byte
+}
 
-// Digest returns the whole MAC of an authentic message, computed here, or nil. It is the same
-// for every repetition of the message: neither the ID of the message nor the bytes of the MAC
-// are, because a forwarder may change the ID, and anyone can cut the MAC.
-func (t *TSIG) Digest() []byte {
-	if t.key == nil {
-		return nil
+// Stamp returns what a server keeps to refuse repetitions, and true, only for a message that was
+// accepted. For any other, also one refused for its time, it returns the zero value and false:
+// if the time of a message from a clock that is ahead were kept, every message of the key would
+// be refused until then.
+//
+// A message can be repeated by who sees it, and VerifyTSIG accepts it again while its time is
+// within the tolerance. A server that refuses repetitions keeps, for each key, the latest time
+// and the digests of the messages with that time, and calls Repeated for a message with an
+// earlier time (RFC 8945, section 5.2.3) or with one of those digests.
+func (t *TSIG) Stamp() (TSIGStamp, bool) {
+	if t.key == nil || t.err != 0 {
+		return TSIGStamp{}, false
 	}
-	return append([]byte(nil), t.digest[:t.key.algorithm.Size()]...)
+	at := time.Unix(int64(t.time&maxTSIGTime), 0).UTC()
+	return TSIGStamp{Key: t.key.name, Time: at, Digest: t.digest}, true
 }
 
 // Repeated refuses a message that VerifyTSIG accepted, because the server has seen it before
 // or has seen a later one (RFC 8945, section 5.2.3). It returns TSIGBadTime, and the answer is
-// the one of that error.
+// the one of that error. From then on, the message has no Stamp.
 func (t *TSIG) Repeated() error {
 	if t.key == nil {
 		return ErrNoTSIG
@@ -380,15 +401,13 @@ func (t *TSIG) Repeated() error {
 	return TSIGBadTime
 }
 
-// Len returns the length of the TSIG record of the answer, for Builder.Reserve.
+// Len returns the length of the TSIG record that Sign adds, for Builder.Reserve. Repeated
+// changes it.
 func (t *TSIG) Len() int {
 	if !t.present {
 		return 0
 	}
-	n := t.name.Len() + recordFixedLen + t.algorithm.Len() + tsigFixedLen
-	if t.key != nil {
-		n += t.key.algorithm.Size()
-	}
+	n := t.name.Len() + recordFixedLen + t.algorithm.Len() + tsigFixedLen + t.macLen
 	if t.err == TSIGBadTime {
 		n += tsigTimeLen
 	}
@@ -398,8 +417,9 @@ func (t *TSIG) Len() int {
 // Sign appends the TSIG record to a finished answer to the message. now is the time of the
 // server. The answer cannot change after it.
 //
-// The MAC is whole, even if the one of the client was truncated (RFC 8945, section 7). After
-// TSIGBadKey and TSIGBadSig it is empty: the answer is not signed (RFC 8945, section 5.3.2).
+// The MAC is as long as the one of the message: RFC 8945, section 7, wants it at least that long,
+// and the clients of BIND 9.20 refuse it longer than their key says. After TSIGBadKey and
+// TSIGBadSig it is empty: the answer is not signed (RFC 8945, section 5.3.2).
 func (t *TSIG) Sign(msg []byte, now time.Time) ([]byte, error) {
 	if !t.present {
 		return msg, nil
@@ -420,7 +440,7 @@ func (t *TSIG) Sign(msg []byte, now time.Time) ([]byte, error) {
 	}
 	if t.key != nil {
 		var mac [sha512.Size]byte
-		r.mac = t.key.sum(mac[:0], t.digest[:t.macLen], msg, binary.BigEndian.Uint16(msg[10:]), &r)
+		r.mac = t.key.sum(mac[:0], t.digest[:t.macLen], msg, binary.BigEndian.Uint16(msg[10:]), &r)[:t.macLen]
 	}
 	return AppendRecord(msg, Record{Name: r.name, Type: TypeTSIG, Class: ClassANY, Data: r.data()})
 }
