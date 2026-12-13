@@ -7,6 +7,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- Storage engine, not used by `serve` yet: an SQLite database in the data folder, with each confirmed transaction on
+  disk, numbered migrations with a copy made before them, secrets encrypted with a local master key, and a single
+  process per data folder. After an input/output error while a change is being confirmed, its result is reported as
+  unknown and writes are refused until the server restarts; reads go on.
 - Reading and writing of DNS messages, with name compression, EDNS(0), records of unknown types and truncation to a
   size limit. The server does not answer queries yet.
 - Records in text and in binary, with checks that say which field is wrong and why: SOA, NS, A, AAAA, CNAME, MX, TXT,

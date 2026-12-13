@@ -22,6 +22,7 @@ Não têm prazo; só saem por ação de um usuário.
 | Chaves DNSSEC em uso | sim |
 | Lista de servidores do grupo | sim |
 | Configuração local e chave mestra | não |
+| Identidade do próprio servidor e verificador da chave mestra, no banco | não |
 
 ## Tabela de retenção
 
