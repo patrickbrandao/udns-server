@@ -1,0 +1,194 @@
+#!/bin/sh
+# Proves that the steps [compare] and [fuzz] of `make check-full` (task 079) fail, naming the
+# defect: [compare] when an answer of the product is wrong, or when the list of accepted
+# differences does not say what happens; [fuzz] when an input breaks a target, when one never
+# ends, and when a target would not run.
+#
+# Usage: sh test/check/selftest-compare.sh [<text>]   (also run by make check-selftest)
+#
+# With a text, runs only the cases whose name has it. Works on a scratch copy of the files Git
+# would version, in a folder under TMPDIR (or /tmp), so the repository is never touched. Each case
+# starts from a clean copy and plants one defect. The steps passing on the unchanged repository is
+# proven by `make check-full` itself. Needs Go, Git and Docker running; each case takes about a
+# minute, and the ones of [fuzz] up to two.
+#
+# A case that fails keeps the whole output of its run in a file, named in the message, in a
+# folder udns-selftest-compare-logs.<random> under TMPDIR (or /tmp).
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+only=${1-}
+work=$(mktemp -d "${TMPDIR:-/tmp}/udns-selftest-compare.XXXXXX")
+finished=
+on_exit() {
+	rc=$?
+	rm -rf "$work"
+	# After a syntax error sh exits with status 0 without running the cases after it.
+	if [ "$rc" -eq 0 ] && [ -z "$finished" ]; then
+		echo "selftest-compare: stopped before the last case" >&2
+		exit 1
+	fi
+}
+trap on_exit EXIT
+trap 'trap - EXIT; rm -rf "$work"; exit 130' INT TERM
+
+copy=$work/repo
+mkdir -p "$copy"
+echo "selftest-compare: copying the repository to $copy"
+cd "$root"
+git ls-files -z --cached --others --exclude-standard >"$work/files"
+xargs -0 sh -c 'for f do [ -f "$f" ] && printf "%s\n" "$f"; done; exit 0' sh <"$work/files" >"$work/list"
+[ -s "$work/list" ] || {
+	echo "selftest-compare: git listed no file" >&2
+	exit 1
+}
+while IFS= read -r f; do
+	mkdir -p "$copy/$(dirname "$f")"
+	cp -p "$f" "$copy/$f"
+done <"$work/list"
+
+cd "$copy"
+git init -q -b main
+# The Go cache of the verification, so that no case starts by building every package again. What
+# the planted defects teach the fuzzing stays here: a folder of its own, with a link to the rest.
+shared=$(sh "$root/scripts/check-cache.sh" sh -c 'printf "%s\n" "$GOCACHE"')
+mkdir -p .cache/check-cache
+ln -s "$shared" ".cache/check-cache/${shared##*/}"
+ln -s "${shared%/*}/tool" .cache/check-cache/tool
+git config user.name "selftest"
+git config user.email "selftest@example.invalid"
+git config commit.gpgsign false
+git add -A
+git commit -q -m "selftest baseline"
+base=$(git rev-parse HEAD)
+
+failures=0
+ran=0
+log=$work/run.log
+logs_dir=
+
+# expect_fail <case> <text> <command...>: the command must fail and its output contain each line
+# of the text (fixed strings).
+expect_fail() {
+	name=$1
+	text=$2
+	shift 2
+	ran=$((ran + 1))
+	why=
+	if "$@" >"$log" 2>&1; then
+		why="passed"
+	else
+		printf '%s\n' "$text" >"$work/wanted"
+		while IFS= read -r line; do
+			grep -qF -- "$line" "$log" || why="failed without \"$line\""
+		done <"$work/wanted"
+	fi
+	if [ -n "$why" ]; then
+		failures=$((failures + 1))
+		[ -n "$logs_dir" ] || logs_dir=$(mktemp -d "${TMPDIR:-/tmp}/udns-selftest-compare-logs.XXXXXX")
+		cp "$log" "$logs_dir/$failures.log"
+		echo "selftest-compare: FAIL $name: $* $why; whole output: $logs_dir/$failures.log"
+		tail -n 25 "$log" | cut -c1-300 | sed 's/^/    | /'
+	else
+		echo "selftest-compare: ok   $name:"
+		grep -F -- "$(printf '%s\n' "$text" | head -n 1)" "$log" | head -n 2 | cut -c1-200 | sed 's/^/    | /'
+	fi
+	git reset -q --hard "$base"
+	git clean -q -fd
+}
+
+# selected <case>: true when the case runs.
+selected() {
+	case $1 in *"$only"*) return 0 ;; esac
+	return 1
+}
+
+# edit <file> <sed expression> changes a file of the copy, and stops when nothing changed.
+edit() {
+	cp "$1" "$work/before"
+	sed "$2" "$work/before" >"$1"
+	if cmp -s "$1" "$work/before"; then
+		echo "selftest-compare: the expression $2 did not change $1" >&2
+		exit 1
+	fi
+}
+
+# compare_case <name> <text> <file> <sed expression>
+compare_case() {
+	selected "$1" || return 0
+	edit "$3" "$4"
+	expect_fail "$1" "$2
+FAIL [compare]" make --no-print-directory compare
+}
+
+zone=internal/dns/zone.go
+respond=internal/server/respond.go
+new="not in the list of accepted differences"
+
+# --- [compare]: defects of the product -----------------------------------------------------------
+compare_case "compare, AA in a referral" "bind: www.sub.example.: aa" \
+	"$respond" 's/Authoritative = r.Kind != dns.Referral/Authoritative = true/'
+compare_case "compare, NXDOMAIN at a name that has only names below it" "knot: parent.example.: rcode" \
+	"$zone" 's/p.exists = true \/\/ only as the parent.*/p.exists = false/'
+compare_case "compare, negative answer with the TTL of the SOA" "differs in authority" \
+	"$zone" 's/z.soa.TTL = min(s.TTL, soa.Minimum)/z.soa.TTL = max(s.TTL, soa.Minimum)/'
+compare_case "compare, referral without the addresses of its servers" "bind: www.sub.example.: additional" \
+	"$zone" 's/return Result{Kind: Referral, \(.*\), extra: s.extra, glue: s.glue}/return Result{Kind: Referral, \1}/'
+# The reader of the product would read it without a problem.
+compare_case "compare, name compressed in SRV" "$new" \
+	internal/dns/rdata.go 's/{prefix: 6, names: 1}/{prefix: 6, names: 1, compress: true}/'
+compare_case "compare, RCODE 0 for an alias whose target is not there" "$new" \
+	"$respond" 's/a.b.Header.RCode = dns.RCodeNXDomain .*/if a.b.Mark() == a.start {\
+			a.b.Header.RCode = dns.RCodeNXDomain\
+		}/'
+compare_case "compare, REFUSED for a class that is not IN" "nsd: class-hs message over udp: differs in rcode" \
+	"$respond" 's/q.Class != dns.ClassIN/false/'
+
+# --- [compare]: the list of accepted differences ---------------------------------------------------
+compare_case "compare, accepted difference that is not there" "nsd: www.example. A over udp: the answers are now equivalent
+no longer there" \
+	test/compare/accepted.go 's/^var acceptedDifferences = \[\]accepted{$/&\
+	{reason: "planted", servers: []string{"nsd"}, names: []string{"www.example."}, types: []string{"A"}, fields: "rcode", holds: always},/'
+compare_case "compare, accepted difference taken out of the list" "$new" \
+	test/compare/accepted.go 's/codes(5, 4)/codes(5, 9)/'
+
+# --- [fuzz] -----------------------------------------------------------------------------------------
+# The target alone, for the shortest time that the step gives to one.
+fuzz_one() { sh scripts/check-cache.sh sh scripts/check-fuzz.sh .cache/check 90 "$1"; }
+
+if selected "fuzz, input that breaks the product"; then
+	# An input that no seed is close to: the fuzzing has to find it.
+	edit internal/log/encode.go 's/^func appendJSONString(\(.*\)) \[\]byte {$/&\
+	if len(s) > 3 \&\& s[0] == 0x7f {\
+		panic("planted")\
+	}/'
+	expect_fail "fuzz, input that breaks the product" "internal/log/testdata/fuzz/FuzzAppendJSONString/
+fuzz: FAIL internal/log FuzzAppendJSONString" fuzz_one FuzzAppendJSONString
+fi
+if selected "fuzz, input that never ends"; then
+	# From 45 seconds after the first input: there is no time left for the go command to notice it.
+	printf '%s\n' 'package log' 'import ("os"; "time")' 'func planted() {' \
+		'	name := os.Getenv("TMPDIR") + "/planted"' \
+		'	if f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL, 0o600); err == nil { _ = f.Close() }' \
+		'	for i, err := os.Stat(name); err == nil && time.Since(i.ModTime()) > 45*time.Second; {}' '}' >internal/log/planted.go
+	edit internal/log/encode.go 's/^func appendJSONString(\(.*\)) \[\]byte {$/&\
+	planted()/'
+	expect_fail "fuzz, input that never ends" "stalled for the last
+no input ran at the end" fuzz_one FuzzAppendJSONString
+fi
+if selected "fuzz, target that this machine does not build"; then
+	printf '//go:build plan9\n\npackage log\n\nimport "testing"\n\nfunc FuzzPlanted(f *testing.F) {}\n' >internal/log/planted_test.go
+	expect_fail "fuzz, target that this machine does not build" "> internal/log FuzzPlanted
+FAIL [fuzz]" make --no-print-directory fuzz
+fi
+
+finished=1
+if [ "$ran" -eq 0 ]; then
+	echo "selftest-compare: no case has \"$only\" in its name" >&2
+	exit 2
+fi
+if [ "$failures" -ne 0 ]; then
+	echo "selftest-compare: $failures of $ran case(s) failed"
+	exit 1
+fi
+echo "selftest-compare: all $ran case(s) passed"

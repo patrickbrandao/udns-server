@@ -1,0 +1,9 @@
+; A reverse zone with a part delegated without using a whole label (RFC 2317).
+@ 3600 SOA ns1.example. admin.example. 1 7200 600 3600000 300
+@ 3600 NS ns1.example.
+1 300 PTR ns1.example.
+80 300 PTR www.example.
+80 300 PTR web.example.
+128/25 300 NS ns1.other.test.
+129 300 CNAME 129.128/25
+130 300 CNAME 130.128/25

@@ -1,0 +1,12 @@
+; The zone of RFC 4592, section 2.2.1, under another name.
+@ 3600 SOA ns.example.com. admin.example.com. 1 7200 600 3600000 300
+@ 3600 NS ns.example.com.
+@ 3600 NS ns.example.net.
+* 3600 TXT "this is a wildcard"
+* 3600 MX 10 host1
+sub.* 3600 TXT "this is not a wildcard"
+host1 3600 A 192.0.2.1
+_ssh._tcp.host1 3600 SRV 0 5 22 host1
+_ssh._tcp.host2 3600 SRV 0 5 22 host1
+subdel 3600 NS ns.example.com.
+subdel 3600 NS ns.example.net.

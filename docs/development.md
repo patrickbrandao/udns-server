@@ -10,13 +10,14 @@ macOS or Linux, with:
 - Go, at the version in `go.mod` (an older Go downloads it on its own through `GOTOOLCHAIN=auto`)
 - Node.js and npm, once the web interface exists in `web/`
 - Docker, running, with BuildKit (`docker buildx`): `make check` runs the Go tests on Linux in a container and builds
-  the test stage of the image, and `make check-full` builds the image and starts the development group. Without
-  Docker the check fails; it is never skipped. On Linux, your user must reach the Docker engine (the `docker` group, or
-  root)
+  the test stage of the image, and `make check-full` builds the image, starts the development group and runs other DNS
+  servers. Without Docker the check fails; it is never skipped. On Linux, your user must reach the Docker engine (the
+  `docker` group, or root)
 - Google Chrome, for `make check-full` (or `CHROME_PATH` pointing to Chrome or Chromium)
 - Git and network access: Go modules, npm packages, the Linux test image (first use only) and the vulnerability
   databases are downloaded; the `image-test` step also downloads, when the build cache of Docker is cold, the base
-  images of the `Dockerfile`, and runs `go mod download` and `npm ci` inside the build
+  images of the `Dockerfile`, and runs `go mod download` and `npm ci` inside the build; the `compare` step of
+  `make check-full` downloads then the packages of the other DNS servers (about 60 MB, from `snapshot.debian.org`)
 
 ## Commands
 
@@ -44,7 +45,8 @@ when it reaches its end: if it stops before (a syntax error, also from a change 
 with `stopped before the last case`. To run some of them: `sh test/check/selftest.sh --list` lists the cases, with
 what each proves, and `sh test/check/selftest.sh fmt hook-pass` runs only those, in the order of the list (the case
 `baseline`, a whole `make check` on the unchanged copy, runs only when named). The cases for the `containers` step
-also run alone, in about a minute: `sh test/check/selftest-containers.sh`.
+also run alone, in about a minute: `sh test/check/selftest-containers.sh`; and so do the ones for `compare` and `fuzz`,
+in about 10 minutes: `sh test/check/selftest-compare.sh`, or with a word of their names to run only some.
 
 ## What `make check` runs
 
@@ -90,9 +92,10 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `vuln-full` | `govulncheck -scan package`: a known vulnerability in any imported package fails, even when the code does not reach it (D-0053) |
 | `web-browser` | `npm run test:browser` in `web/`: the built interface in Google Chrome (content security policy, accessibility, layout, keyboard) |
 | `containers` | Builds the image and starts the three servers of `deploy/dev`, then proves the limits of specs/003 and the exit criterion of phase F0 by running them; see below |
+| `compare` | Asks our server and BIND, Knot and NSD the same questions, about the same zones: a difference that the list does not explain fails, and so does one of the list that is no longer there ([below](#comparison-with-other-dns-servers)) |
+| `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
-and prints `check-full: all steps passed`. Comparison with other DNS servers, long fuzzing, load and network faults
-join `make check-full` in later phases.
+and prints `check-full: all steps passed`. Load and network faults join `make check-full` in later phases.
 
 ### What may change the steps
 
@@ -171,6 +174,7 @@ goes to the caches of `HOME` or to `TMPDIR`.
 |---|---|---|
 | Go build cache and golangci-lint | `.cache/check-cache/` of the main working tree, ignored by Git | 4096 MiB (`limit` in `scripts/check-cache.sh`), plus about 40 MiB in `tool/`, for building the program that keeps the limit |
 | Go build cache of the Linux tests | the Docker volume `udns-server-check-cache-<uid>` | 4096 MiB (`volume_limit` in `scripts/check-tests.sh`) |
+| Inputs that the long fuzzing found | `.cache/check-cache/fuzz/` of the main working tree | for each target, 2000 files and 4 MiB (`keep_files` and `keep_bytes` in `scripts/check-fuzz.sh`); a target without a new input for 90 days starts again |
 | Compiled form of npm and of the web tools (Node.js) | none: the `Makefile` sets `NODE_DISABLE_COMPILE_CACHE=1` | none is kept |
 
 `scripts/check-cache.sh` runs the steps of `make check`, and each step that runs alone (`make lint`), with this cache.
@@ -362,6 +366,93 @@ after a failure or Ctrl-C, it removes the containers, network, volumes, images a
 `.cache/containers/` when no other run uses it, and fails if anything is left. It never prunes the build cache or
 anything else of Docker. A run with a warm build cache takes under a minute.
 
+### Comparison with other DNS servers
+
+`make compare` runs `test/compare`, a program for the tests only (D-0032): nothing of `test/` is part of the binary or
+of the image of the product, and no DNS library is used anywhere. `scripts/check-compare.sh` builds it, with an image
+that has BIND, Knot and NSD, and runs everything in one container without a network. It takes about one minute,
+and the first build of the image about one more. At the end it removes the container and the image; the next build
+comes from the cache of Docker, which it never prunes.
+
+- **The same zones for all.** `test/compare/zones/` has them, one record in each line: the program makes ours from them
+  with `internal/dns`, and gives the same files to the other servers. They have what each row of the table of answers of
+  specs/005 needs, plus the zone of RFC 4592. A zone without data yet exists only in ours.
+- **Ours is the code of the product:** `server.Listen` and `server.NewResponder`, in the process of the program, over real
+  sockets. The limit of equal answers is off, as in the others, and any line in its log fails.
+- **What is asked:** every name of the zones and the ones in `questions.txt`, with 18 types, in 4 ways: UDP without
+  EDNS, UDP with EDNS of 4096 and of 900 bytes, and TCP. Then the messages of `messages.go`, which are not ordinary
+  questions (other operations and classes, malformed ones), over UDP and TCP.
+- **What is compared:** whether there is an answer, the response code, each flag, the question, EDNS, and the records of
+  each section as a set, with their TTL and data; the order only where it means something (aliases); and the case of the
+  letters. An answer is in our favor only if it is equal, or if `accepted.go` has that very question.
+
+A defect of `internal/dns` cannot hide on both sides. The messages are written and read by `wire.go`, which imports
+nothing of the project and is tested with bytes written by hand; it expands compressed names only where the RFCs allow
+them, so a name compressed where it must not be is a difference. What `internal/dns` reads from the zone files is
+compared with what three other programs read from them. And `rules.go` checks our answers against specs/005 alone, for
+what the others do in another way: ANY, letters, truncation and the rows of the table.
+
+#### Accepted differences
+
+`test/compare/accepted.go` has each one, with its reason, the servers, names, types and ways of asking, the fields that
+differ, and a test of how they do. It is valid only for that: the same difference at another name fails, and so does
+another difference at the same name, and one of the list that no longer happens. In short:
+
+| Difference | Servers | Why ours is right |
+|---|---|---|
+| Chain of more than 8 CNAME: ours stops at 8, with NOERROR | BIND and NSD go further; Knot stops at 5 | specs/005; the client goes on from the last one (RFC 1034, section 5.2.2, sets no number) |
+| Loop of CNAME: NOERROR with the aliases | BIND: SERVFAIL | specs/005, as Knot and NSD |
+| Alias to a name in another zone of the same server: only the alias | NSD adds the target or the SOA of its zone; Knot the delegation, or NXDOMAIN when there is none | specs/005: only what is in the zone; the client trusts nothing else (RFC 2181, section 5.4.1) |
+| Name covered by a wildcard that only has names below it: NOERROR without data | BIND: NXDOMAIN | RFC 4592, sections 2.2.2 and 3.3.1 |
+| Delegation to a server that is in the zone and outside the delegation: with its addresses | BIND leaves them out | The addresses are there; only those inside are required (RFC 9471, section 2) |
+| Delegation whose addresses do not fit: `TC`, without any record | BIND and NSD send a part without `TC` | RFC 9471, section 3.1; without records in specs/005, so as not to amplify |
+| DS of a zone that is here and that the zone above does not delegate: the zone itself says that there is none | BIND and Knot: NXDOMAIN; NSD: the SOA of the zone above | Without the delegation there is no zone above to ask (RFC 4035, section 3.1.4.1), and NXDOMAIN would deny a zone that exists |
+| DS of a zone without data yet: SERVFAIL | BIND: REFUSED | specs/005 |
+| Which addresses go along with MX, SRV, SVCB and HTTPS | All | Optional data: ours adds what fits (RFC 1035, section 3.3.9; RFC 2782; RFC 9460, section 4.1); BIND has a limit of 13 names; NSD is set to add none |
+| ANY: the set with the shortest data, without addresses | BIND has all the sets; Knot and NSD choose another | RFC 8482, section 4.1, and specs/005 |
+| Case of the letters of some names | All | It means nothing (RFC 4343, section 4); ours repeats the ones of the question |
+| AXFR and IXFR: REFUSED | NOTAUTH, or NOTIMP over UDP | specs/005: there are no transfers |
+| NOTIFY, UPDATE and unknown operations: NOTIMP, with the question | BIND and Knot have the first two; BIND and NSD leave the question out | specs/005, until DNS UPDATE is there |
+| Classes other than IN: REFUSED | BIND has CH, and FORMERR for ANY; Knot and NSD answer ANY from IN | specs/005 |
+| Types OPT, TKEY, TSIG, MAILB and 0 in a question: types that the name does not have | BIND: FORMERR, or NOTIMP for MAILB; Knot: NOTIMP for 0 | No RFC asks for an error; as the other two in each case |
+| `CD` is not copied | BIND copies it | RFC 4035, section 3.1.6 |
+| Response code in a query: ignored | NSD: FORMERR | It has no meaning there (RFC 1035, section 4.1.1) |
+| Malformed EDNS: FORMERR with an OPT record | BIND, Knot and NSD leave out the record; Knot takes one with a name | RFC 6891, sections 6.1.2 and 7 |
+| `DO` copied in the answer with BADVERS | NSD does not copy it | RFC 3225, section 3 |
+| Records that a query should not have, bytes after the end, nothing after the header, messages over UDP above 1232 bytes: FORMERR | Each takes some of them, or does not answer | specs/005, and [what is read](dns.md#messages-that-are-read) |
+
+To change something:
+
+- **A new difference.** First find out which one is right, in the RFC and in specs/005. If ours is wrong, open a task for
+  the role of the code. If it is right, add an entry to `accepted.go` for those questions only, with the reason, and a
+  row here when it is of another kind.
+- **An accepted difference that is gone:** take its questions out of the list.
+- **A zone or a question more:** a line in `zones/` or in `questions.txt`.
+- **Other versions of the servers:** the instant and the versions in `test/compare/Dockerfile`, as written there. The
+  image is made of packages of Debian, since the official image of BIND 9.20 is only for amd64 and NSD has none. The
+  base image is pinned by digest, and the packages come from the archive of Debian at a fixed instant, so the servers
+  are the same whenever it is built.
+
+### Long fuzzing
+
+`make fuzz` runs `scripts/check-fuzz.sh`, which finds every `Fuzz*` function of the repository, without a list to keep:
+the ones that `go test -list` shows must be the ones in the source, so one that this machine does not build fails the
+step. In `make check` these functions run only with their seeds and with the inputs in `testdata/fuzz/`.
+
+- **For how long:** 900 seconds in all (`FUZZ_SECONDS` in the `Makefile`), shared equally, with two targets at a time:
+  138 seconds for each of the 13 targets of now. It is what `make check-full`, which a person waits for, can take; what
+  makes up for it is that each run starts from what the ones before found. Each target has one worker, and never
+  less than 90 seconds, since the go command takes 60 to give up on an input that never ends: from 21 targets on, the
+  step takes longer. For the hour without a failure that specs/005 asks for, before a version:
+  `sh scripts/check-cache.sh sh scripts/check-fuzz.sh .cache/check 3600`. With names of targets at the end of the line,
+  it runs only those.
+- **What is versioned:** for each target, a few small inputs in `testdata/fuzz/<target>/` of its package, chosen because
+  together they reach code that the seeds in the source do not. Every `go test` runs them.
+- **What is kept:** what each run found, in `.cache/check-cache/fuzz/`, with a limit
+  ([above](#the-caches-of-the-verification)). Removing it loses nothing but time.
+- **What fails:** an input that breaks the target, or that never ends. A target without any progress in its last 30
+  seconds fails too, since the go command says that it passed when the time is over while an input is running.
+
 ### Tests on Linux
 
 The product runs only on Linux, so the Go tests also run there, in a container of the image `GO_LINUX_IMAGE` set in
@@ -552,6 +643,7 @@ The versions are set at the top of the `Makefile`. Changing one makes the next r
 | govulncheck | v1.11.0 |
 | gitleaks | v8.30.1 |
 | Linux test image | `golang:1.27.5-trixie`, pinned by digest |
+| BIND, Knot and NSD (`compare`) | 9.20.30, 3.4.6 and 4.12.0, the packages of Debian 13 in `test/compare/Dockerfile`, on an image pinned by digest |
 
 gofmt comes with the Go toolchain of `go.mod`. Prettier, ESLint, TypeScript, the test runner and playwright-core are
 pinned in `web/package-lock.json`.
@@ -573,6 +665,11 @@ pinned in `web/package-lock.json`.
 - **web-browser:** install Google Chrome or set `CHROME_PATH`; otherwise, the output lists each problem found.
 - **containers:** each line of the failing part names the service and the item. To run the step alone:
   `make containers`.
+- **compare:** each difference shows both answers, and the summary has a line for each name. See
+  [Accepted differences](#accepted-differences). To run the step alone: `make compare`.
+- **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
+  with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
+  for longer, as the message says, so that the go command finds which input it is.
 - **ignored:** if the file must be versioned, add an exception with its full path at the end of `.gitignore` (with
   a leading slash) and of `.dockerignore` ([Docker](docker.md#building)), and add the line of `.dockerignore` to
   `wantDockerignore` ([The containers step](#the-containers-step)); inside a folder that Git ignores an exception

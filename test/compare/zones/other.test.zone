@@ -1,0 +1,9 @@
+; Another zone of the same server. The TTL of its SOA is lower than the last field of the SOA.
+@ 30 SOA ns admin 9 7200 600 3600000 300
+@ 300 NS ns
+ns 300 A 192.0.2.110
+www 300 A 192.0.2.111
+mail 300 A 192.0.2.112
+sip 300 A 192.0.2.113
+svc 300 A 192.0.2.114
+back 300 CNAME www.example.

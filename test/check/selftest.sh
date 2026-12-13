@@ -2,7 +2,8 @@
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
 # defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067 and 069), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
-# test/check/selftest-containers.sh, which also runs alone.
+# test/check/selftest-containers.sh, and the ones of the steps compare and fuzz in
+# test/check/selftest-compare.sh; both also run alone.
 #
 # Usage:
 #   make check-selftest                     every case, in order (the default)
@@ -97,7 +98,8 @@ cache-growth|make check writes nothing to the Go, golangci-lint and Node.js cach
 cache-defect|with the caches full of the passing results of a package, a new defect in its tests, on Linux only, in lint and in go vet fails, and fails again when run again
 cache-limit|a cache above its limit starts again with at most half of it, on this machine and in the Docker volume, and the tests still pass
 hook-env-list|the hook keeps the same environment variables as scripts/check-env.sh
-containers|the cases of test/check/selftest-containers.sh'
+containers|the cases of test/check/selftest-containers.sh
+compare-fuzz|the cases of test/check/selftest-compare.sh'
 
 all_cases=$(printf '%s\n' "$case_table" | cut -d'|' -f1)
 
@@ -2823,6 +2825,15 @@ case_containers() {
 	echo "selftest: containers step"
 	if ! sh "$root/test/check/selftest-containers.sh"; then
 		bad "containers step: see the cases above"
+	fi
+}
+
+# --- Steps compare and fuzz of make check-full (task 079) ------------------------------------
+# Also on a scratch copy of their own; see test/check/selftest-compare.sh.
+case_compare_fuzz() {
+	echo "selftest: compare and fuzz steps"
+	if ! sh "$root/test/check/selftest-compare.sh"; then
+		bad "compare and fuzz steps: see the cases above"
 	fi
 }
 

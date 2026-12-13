@@ -1,0 +1,73 @@
+; Names that are asked for besides the ones that exist in the zones, each with all the types and in
+; all the modes of questions.go.
+
+; Names that do not exist, near the ones that do (RFC 8020).
+nothing.example.
+nothing.at.all.example.
+nothing.below.www.example.
+nothing.below.deep.empty.parent.example.
+beside.empty.parent.example.
+nothing.many.example.
+0.example.
+zz.example.
+a.b.example.
+
+; Names covered by a wildcard, and names that a wildcard does not cover (RFC 4592).
+any.wild.example.
+any.thing.wild.example.
+nothing.there.wild.example.
+nothing.node.wild.example.
+any.toalias.example.
+any.deeper.toalias.example.
+any.lost.example.
+any.hollow.example.
+x.any.hollow.example.
+any.x.*.hollow.example.
+www.any.inside.example.
+nothing.*.wild.example.
+; The questions of RFC 4592, section 2.2.1, and section 4.
+host3.rfc4592.test.
+foo.bar.rfc4592.test.
+sub.any.rfc4592.test.
+_telnet._tcp.host1.rfc4592.test.
+host.subdel.rfc4592.test.
+ghost.*.rfc4592.test.
+
+; Names at and below delegations.
+www.sub.example.
+deeper.hidden.sub.example.
+www.signed.example.
+www.sibling.example.
+www.far.example.
+www.bare.example.
+any.grandchild.child.example.
+nothing.child.example.
+nothing.wide.example.
+nothing.orphan.example.
+
+; Letters in other cases (RFC 4343): the answer repeats them.
+WwW.eXaMpLe.
+MIXED.case.Example.
+aNy.WiLd.ExAmPlE.
+AlIaS.eXaMpLe.
+nOtHiNg.ExAmPlE.
+WwW.SuB.eXaMpLe.
+aNy.ToAlIaS.example.
+
+; The reverse zones (RFC 2317).
+2.2.0.192.in-addr.arpa.
+129.128/25.2.0.192.in-addr.arpa.
+2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.
+
+; Names of other zones: none of the servers has them.
+.
+test.
+elsewhere.invalid.
+www.elsewhere.invalid.
+xexample.
+example.example.net.
+0.192.in-addr.arpa.
+
+; A zone that has no data yet.
+pending.test.
+www.pending.test.

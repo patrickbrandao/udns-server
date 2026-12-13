@@ -65,6 +65,12 @@
 #   containers   builds the image and starts the three servers of deploy/dev under a
 #                Compose project of its own, then checks the limits of specs/003 and the
 #                exit criterion of F0 (test/containers); Docker must be running
+#   compare      asks our server and BIND, Knot and NSD the same questions about the same zones,
+#                in a container, and fails on any difference that is not explained in
+#                test/compare/accepted.go, or that is no longer there (specs/005; D-0032);
+#                Docker must be running
+#   fuzz         runs every fuzz target of the repository, FUZZ_SECONDS in all, and fails on an
+#                input that breaks one or that never ends (scripts/check-fuzz.sh)
 #
 # Scripts that web/package.json must define, used above: format:check, lint, typecheck,
 # test:coverage, build and test:browser. Dependencies are installed with
@@ -75,7 +81,8 @@
 # web-deps and the first run download Go modules and npm packages; test downloads
 # GO_LINUX_IMAGE the first time (the Linux tests themselves run without network); and
 # image-test, with a cold build cache, downloads the base images of the Dockerfile and runs
-# go mod download and npm ci inside the build.
+# go mod download and npm ci inside the build; compare, with a cold build cache, downloads the base
+# image and the packages of test/compare/Dockerfile.
 #
 # Nothing from outside may make check or check-full say they passed without running their
 # steps on the files of the repository (tasks 031, 046 and 052; D-0053, "Limite da verificação
@@ -207,12 +214,11 @@ $(error the command line of make could not be read (scripts/check-make-args.sh s
 endif
 endif
 
-# The steps of check and check-full, in order. Comparison with other DNS servers, long
-# fuzzing, load and network faults join CHECK_FULL_STEPS in the phases that create them
-# (specs/PLAN.md).
+# The steps of check and check-full, in order. Load and network faults join CHECK_FULL_STEPS in
+# the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored web-format web-lint web-types web-build web-budget compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full web-browser containers
+override CHECK_FULL_STEPS := vuln-full web-browser containers compare fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -280,7 +286,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean containers dist image dev-up dev-down \
+.PHONY: help tools hooks check check-full check-selftest clean containers compare fuzz dist image dev-up dev-down \
 	fmt fmt-fix tidy orphans ignored compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -420,6 +426,21 @@ containers:
 	@$(call banner,containers: limits of the containers and exit criterion of F0)
 	@$(CACHED) sh $(ROOT)/scripts/check-containers.sh $(CACHE_DIR) || \
 		$(call fail,containers,the containers do not meet specs/003 or the F0 exit criterion; see the output above)
+
+# Nothing of it enters the product (D-0032). See scripts/check-compare.sh.
+compare:
+	@$(call banner,compare: our answers and the ones of BIND Knot and NSD)
+	@$(CACHED) sh $(ROOT)/scripts/check-compare.sh $(CACHE_DIR) || \
+		$(call fail,compare,an answer is not equivalent to the other servers or the comparison could not run; see the output above)
+
+# Fixed here, for all the targets together: see "Long fuzzing" in docs/development.md for why it is
+# this long, and for how to run it longer.
+FUZZ_SECONDS := 900
+
+fuzz:
+	@$(call banner,fuzz: every fuzz target for $(FUZZ_SECONDS) seconds in all)
+	@$(CACHED) sh $(ROOT)/scripts/check-fuzz.sh $(CACHE_DIR) $(FUZZ_SECONDS) || \
+		$(call fail,fuzz,a fuzz target failed; commit the input that it wrote together with the fix)
 
 # D-0053: check-full also fails for a vulnerable package that is only imported.
 vuln-full: $(GOVULNCHECK)

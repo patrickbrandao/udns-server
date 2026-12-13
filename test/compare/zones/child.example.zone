@@ -1,0 +1,7 @@
+; A zone delegated in example. and that the same server has.
+@ 3600 SOA ns1.example. admin.example. 1 7200 600 3600000 300
+@ 3600 NS ns1.example.
+www 300 A 192.0.2.100
+up 300 CNAME www.example.
+grandchild 300 NS ns1.example.
+grandchild 300 DS 11111 13 2 d4b7d520e7bb5f0f67674a0cceb1e3e0614b93c4f9e99b8383f6a1e4469da50a

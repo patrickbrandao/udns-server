@@ -1,0 +1,4 @@
+; A zone below example. that the same server has, without a delegation in example.
+@ 3600 SOA ns1.example. admin.example. 1 7200 600 3600000 300
+@ 3600 NS ns1.example.
+www 300 A 192.0.2.101
