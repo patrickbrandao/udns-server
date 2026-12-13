@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 063 entregue (5ec9c68): os testes cobram as famílias de segredo, chave, banco, `.git` e `tmp/` pelo comportamento dos padrões, e os nomes mínimos do bloco de velocidade; `**/dist` não colide mais.
 - 2026-12-12: tarefa 064 entregue (ba2ec95): comandos com sucesso voltam a passar por `main()` nos testes de processo; `TestProcessVersion`. Só testes.
 - 2026-12-12: tarefa 060 entregue (19c6daf): `make hooks` grava o caminho absoluto do gancho da pasta principal; o gancho verifica todo commit que o remoto não tem, do mais antigo ao mais novo; `go.work` ignorado não alcança a cópia limpa; o autoteste guarda a saída inteira de um caso que falha.
 - 2026-12-12: tarefa 062 entregue (39dfc67): os testes de processo confirmam que falam com o próprio filho; o arquivo travado cobra os 5 s da spec e o aviso de perda com a quantidade; chaves que diferem só no meio. No produto, só um comentário.
@@ -76,15 +77,17 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 063 | revisor | em andamento (guardas do `.dockerignore` que a 059 afrouxou) |
+| 065 | revisor | em andamento (`make check` em uma máquina Linux) |
 
 ## Revisões pendentes
 
-- 060 (commit 19c6daf): a despachar quando o relatório do implementador chegar.
-- 064 (commit ba2ec95): revisão em andamento desde 2026-12-12.
+- 060 (commit 19c6daf): revisão em andamento desde 2026-12-12. `make hooks` já rodou no repositório (caminho absoluto).
+- 063 (commit 5ec9c68): revisão em andamento desde 2026-12-12.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 064: aprovada com 3 achados baixos, aceitos sem correção (ver abaixo). `make check` passou em `ba2ec95`; as trocas do código de saída e das saídas em `main()` reprovam em macOS e Linux; um servidor real de outro processo na mesma porta não engana o teste. Observação conferida pela sessão principal com o binário: ao iniciar, o servidor rotaciona o `service.log` anterior, sem perder registro. A tratar na F1, na tarefa do banco: dois processos na mesma pasta de dados não se recusam hoje.
 
 Revisão da 062: aprovada com 1 achado baixo (tarefa 064). Servidor real de outro processo na porta escolhida: com a proteção os testes passam, em macOS e Linux, inclusive com detector de corrida; sem ela, reprovam. Todas as mutações pedidas reprovam. `make check` passou em `39dfc67`. O achado: por `main()` não passa mais nenhum comando com sucesso, e um código de saída trocado escaparia.
 
@@ -220,10 +223,13 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
   elemento dentro de `<script>`, `<title>`, `<textarea>` ou valor de atributo. Justificativa: o `index.html` é escrito
   no próprio repositório, as duas páginas reais passam, e o teste em navegador (`make check-full`) falha quando o meta
   não funciona. Um analisador de HTML completo não compensa.
+- Revisão da 064, baixos: nenhum teste prova a comparação do PID, do endereço nem do corte da linha incompleta em
+  `loggedStarted`, nem a do conteúdo do arquivo de prontidão (`cmd/udns-server/process_test.go:247` e `:314`).
+  Justificativa: são ajudantes de teste, e perder uma dessas linhas causaria falha falsa, nunca um defeito escondido.
 
 ## Fila da fase
 
-063 em andamento; revisões 060 e 064. Na pasta principal, depois de atualizar: `make hooks`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+065 em andamento; revisões 060 e 063. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
