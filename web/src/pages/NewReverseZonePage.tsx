@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, fieldError } from "../api/client";
 import { isClassless, parseBlock, reverseZones } from "../dns/ip";
+import { contactName } from "../dns/mailbox";
 import { useAction } from "../hooks/useAction";
 import { Page } from "../layout/Page";
 import { ActionError } from "../ui/Async";
@@ -10,7 +11,7 @@ import { Notice } from "../ui/Notice";
 import { TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
-import { checkAuthority, fullName, splitNames } from "./authority";
+import { checkAuthority, splitNames } from "./authority";
 import { AuthorityFields } from "./AuthorityFields";
 import { zonePath } from "./zone/path";
 
@@ -35,7 +36,7 @@ export function NewReverseZonePage() {
       await api.createZone({
         name,
         nameservers: splitNames(nameservers),
-        contact: fullName(contact),
+        contact: contactName(contact),
       });
       setCreated((done) => [...done, name]);
     }

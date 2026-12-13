@@ -1,0 +1,19 @@
+[
+  { "address": "hostmaster@example.net", "name": "hostmaster.example.net." },
+  { "address": "first.last@example.net", "name": "first\\.last.example.net." },
+  { "address": "Action.domains@isi.edu", "name": "Action\\.domains.isi.edu." },
+  { "address": "a.b.c@sub.example.net", "name": "a\\.b\\.c.sub.example.net." },
+  { "address": "a\\b@example.net", "name": "a\\\\b.example.net." },
+  { "address": "a\\@example.net", "name": "a\\\\.example.net." },
+  { "address": "a\\.b@example.net", "name": "a\\\\\\.b.example.net." },
+  { "address": "a\\046b@example.net", "name": "a\\\\046b.example.net." },
+  { "address": "o\"neil@example.net", "name": "o\\\"neil.example.net." },
+  { "address": "\"john doe\"@example.net", "name": "\\\"john\\032doe\\\".example.net." },
+  { "address": "\"a@b\"@example.net", "name": "\\\"a\\@b\\\".example.net." },
+  { "address": "a;b(c)$d@example.net", "name": "a\\;b\\(c\\)\\$d.example.net." },
+  { "address": "o'neil+dns=1/2*@example.net", "name": "o'neil+dns=1/2*.example.net." },
+  { "address": "!#%&,-:<>?[]^_`{|}~@example.net", "name": "!#%&,-:<>?[]^_`{|}~.example.net." },
+  { "address": "joão@example.net", "name": "jo\\195\\163o.example.net." },
+  { "address": "046@example.net", "name": "046.example.net." },
+  { "address": "postmaster@net", "name": "postmaster.net." }
+]

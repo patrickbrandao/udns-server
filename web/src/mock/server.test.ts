@@ -127,6 +127,17 @@ describe("permissions", () => {
     for (const request of refused) expect((await failure(request)).status).toBe(403);
   });
 
+  it("takes the contact of a new zone only as the name of the SOA record", async () => {
+    await signIn("admin");
+    const zone = { name: "x.example", nameservers: ["ns1.example.net."] };
+    for (const contact of ["a.b@example.net", "a..b.", "hostmaster.example.net"]) {
+      const refused = await failure(api.createZone({ ...zone, contact }));
+      expect(refused.status).toBe(422);
+      expect(refused.problem.errors?.map((e) => e.field)).toEqual(["contact"]);
+    }
+    expect((await api.createZone({ ...zone, contact: "a\\.b.example.net." })).name).toBe(zone.name);
+  });
+
   it("does not let a token do more than its account", async () => {
     await signIn("editor");
     const token = {

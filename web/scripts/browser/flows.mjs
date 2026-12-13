@@ -88,8 +88,21 @@ async function zones({ context, base, check, label }) {
   await page.getByText("The zone example.net already exists.").waitFor();
   await check(page, "zone that exists");
   await page.getByLabel("Zone name").fill("new.example");
+  await page.getByLabel("Contact").fill(`${"x".repeat(64)}@example.net`);
+  await button(page, "Create zone").click();
+  await page.getByText('The part before the "@" has at most 63 bytes in a DNS name.').waitFor();
+  await check(page, "contact that does not fit");
+  await page.getByLabel("Contact").fill("first.last@example.net");
   await button(page, "Create zone").click();
   await heading(page, "new.example Records");
+  await page.getByText("ns1.example.net. first\\.last.example.net. ").waitFor();
+  await button(page, "Edit @ SOA").click();
+  const soa = dialogOf(page, "Edit @ SOA");
+  const contact = await soa.getByLabel("Contact").inputValue();
+  if (contact !== "first.last@example.net") fail(`${label}: the contact is "${contact}"`);
+  await soa.getByText("In the record: first\\.last.example.net.").waitFor();
+  await check(page, "contact of the SOA record");
+  await button(soa, "Cancel").click();
 
   await page.getByRole("link", { name: "Settings" }).click();
   await button(page, "Delete zone…").click();

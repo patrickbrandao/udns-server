@@ -1,12 +1,13 @@
-import { absolute, nameError } from "./names";
 import { parseIPv4, parseIPv6 } from "./ip";
+import { contactAddress, contactError, contactName } from "./mailbox";
+import { absolute, nameError } from "./names";
 
 /**
  * Record types that can be edited (D-0045) and the form of each one. The text form of a
  * record is the one of RFC 1035 and of the RFC of its type, the same used by the API.
  */
 
-type Kind = "text" | "number" | "name" | "select" | "long";
+type Kind = "text" | "number" | "name" | "mailbox" | "select" | "long";
 
 export interface Field {
   key: string;
@@ -259,7 +260,13 @@ export const recordTypes: readonly RecordType[] = [
     single: true,
     fields: [
       nameField("mname", "Primary name server"),
-      nameField("rname", "Contact", "Mailbox as a name: hostmaster.example.net."),
+      {
+        key: "rname",
+        label: "Contact",
+        kind: "mailbox",
+        hint: "An address, or the mailbox as a name: hostmaster.example.net.",
+        check: (v) => (v === "@" || v === "." ? undefined : contactError(v)),
+      },
       numberField("serial", "Serial", 4294967295, {
         readOnly: true,
         hint: "Set by the server at each change.",
@@ -284,9 +291,9 @@ export function emptyValues(type: string): Values {
   return Object.fromEntries(recordType(type).fields.map((f) => [f.key, f.initial ?? ""]));
 }
 
-/** Splits a record into words, with quoted strings joined to what touches them. */
+/** Splits a record into words, with quoted strings and escapes joined to what touches them. */
 function words(text: string): string[] {
-  return text.match(/(?:[^\s"]|"(?:[^"\\]|\\.)*")+/g) ?? [];
+  return text.match(/(?:\\.?|[^\s"\\]|"(?:[^"\\]|\\.)*")+/g) ?? [];
 }
 
 /** Bytes of a run of quoted or bare strings, as text (UTF-8). */
@@ -331,7 +338,8 @@ export function parseRecord(type: string, text: string): Values | undefined {
     // Hexadecimal data and service parameters may have spaces.
     const value = last ? parts.slice(i).join(field.kind === "long" ? "" : " ") : (parts[i] ?? "");
     if (value === "" && !field.optional) return undefined;
-    values[field.key] = field.key === "value" ? unquote(value) : value;
+    if (field.kind === "mailbox") values[field.key] = contactAddress(value);
+    else values[field.key] = field.key === "value" ? unquote(value) : value;
   }
   return values;
 }
@@ -343,6 +351,7 @@ export function formatRecord(type: string, values: Values, zone: string): string
     .fields.map((field) => {
       const value = (values[field.key] ?? "").trim();
       if (field.kind === "name") return value === "." ? "." : absolute(value, zone);
+      if (field.kind === "mailbox") return contactName(value, zone);
       if (field.key === "value") return quote(value);
       if (field.kind === "long") return value.replace(/\s+/g, "").toLowerCase();
       return value;

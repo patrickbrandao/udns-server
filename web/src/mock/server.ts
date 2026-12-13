@@ -16,6 +16,7 @@ import type {
   User,
   Zone,
 } from "../api/types";
+import { contactError, contactName } from "../dns/mailbox";
 import { compareNames, nameError } from "../dns/names";
 import { checkZone, passwordProblem } from "./rules";
 import { scenario } from "./scenario";
@@ -267,8 +268,12 @@ function zones(ctx: Context, user: StoredUser) {
     if (problem !== undefined) throw invalid("nameservers", `${server}: ${problem}`);
   }
   if (body.nameservers.length === 0) throw invalid("nameservers", "Enter a name server.");
-  const badContact = nameError(body.contact);
+  const badContact = contactError(body.contact);
   if (badContact !== undefined) throw invalid("contact", badContact);
+  // The API has the contact as it is in the SOA record: only people type an address.
+  if (contactName(body.contact) !== body.contact) {
+    throw invalid("contact", "Enter the contact as a name, such as hostmaster.example.net.");
+  }
   const zone = newZone(state, name, body.nameservers, body.contact, byWeb(user));
   audit(user, "zone.create", name);
   return viewZone(user, zone);

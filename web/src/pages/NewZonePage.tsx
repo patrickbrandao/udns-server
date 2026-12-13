@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, fieldError } from "../api/client";
+import { contactName } from "../dns/mailbox";
 import { nameError } from "../dns/names";
 import { useAction } from "../hooks/useAction";
 import { Page } from "../layout/Page";
@@ -9,7 +10,7 @@ import { Button } from "../ui/Button";
 import { TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
-import { checkAuthority, fullName, splitNames } from "./authority";
+import { checkAuthority, splitNames } from "./authority";
 import { AuthorityFields } from "./AuthorityFields";
 import { zonePath } from "./zone/path";
 
@@ -26,7 +27,7 @@ export function NewZonePage() {
     const zone = await api.createZone({
       name,
       nameservers: splitNames(nameservers),
-      contact: fullName(contact),
+      contact: contactName(contact),
     });
     notify(`Zone ${zone.name} created.`);
     forget();

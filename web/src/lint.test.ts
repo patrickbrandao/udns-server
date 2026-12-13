@@ -44,7 +44,10 @@ describe("lint", () => {
 
   it.each([
     ["src/ui/Diff.tsx", 'export const A = () => <p dangerouslySetInnerHTML={{ __html: "" }} />;\n'],
+    ["src/ui/Diff.tsx", 'export const props = { dangerouslySetInnerHTML: { __html: "" } };\n'],
     ["src/ui/focus.ts", 'document.body.innerHTML = "";\n'],
+    ["src/ui/focus.ts", 'document.body.outerHTML = "";\n'],
+    ["src/ui/focus.ts", 'document.createElement("iframe").srcdoc = "";\n'],
     ["src/mock/rules.ts", 'document.body.insertAdjacentHTML("beforeend", "");\n'],
   ])("refuses HTML made from text in %s", async (path, code) => {
     expect(await problems(path, code)).toEqual(["no-restricted-syntax"]);

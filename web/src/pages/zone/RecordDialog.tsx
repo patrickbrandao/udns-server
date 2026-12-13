@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Conflict, RRset } from "../../api/types";
+import { contactError, contactName } from "../../dns/mailbox";
 import { absolute, nameError, relative } from "../../dns/names";
 import {
   checkValues,
@@ -367,6 +368,9 @@ function RecordField({ field, zone, value, error, onChange }: RecordFieldProps) 
   if (kind === "name") {
     return <TextField code {...common} hint={nameHint(value, zone) ?? hint} />;
   }
+  if (kind === "mailbox") {
+    return <TextField code {...common} hint={contactHint(value, zone) ?? hint} />;
+  }
   return (
     <TextField
       code
@@ -376,6 +380,14 @@ function RecordField({ field, zone, value, error, onChange }: RecordFieldProps) 
       {...(kind === "number" ? { inputMode: "numeric" as const } : {})}
     />
   );
+}
+
+/** Shows the name that the record has for an address. */
+function contactHint(value: string, zone: string): string | undefined {
+  if (!value.includes("@")) return nameHint(value, zone);
+  return contactError(value) === undefined
+    ? `In the record: ${contactName(value, zone)}`
+    : undefined;
 }
 
 /** Shows where a name without the final dot really points, a common cause of mistakes. */

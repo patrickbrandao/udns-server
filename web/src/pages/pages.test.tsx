@@ -164,6 +164,32 @@ describe("zones", () => {
     expect(await screen.findByText(/^ns1.example.net. hostmaster.example.net. /)).toBeDefined();
   });
 
+  it("writes the contact as the SOA record needs it, and refuses one that does not fit", async () => {
+    const { user } = await renderAs("admin", "/zones/new");
+    await user.type(await field("Zone name"), "new.example");
+    await user.type(await field("Name servers"), "ns1.example.net ns2@example.net");
+    await user.type(await field("Contact"), `${"x".repeat(64)}@example.net`);
+    await user.click(await button("Create zone"));
+    const contact = await field("Contact");
+    expect(contact.getAttribute("aria-invalid")).toBe("true");
+    const described = contact.getAttribute("aria-describedby")?.split(" ") ?? [];
+    expect(described.map((id) => document.getElementById(id)?.textContent)).toContain(
+      'The part before the "@" has at most 63 bytes in a DNS name.',
+    );
+    expect(screen.getByText(/"ns2@example.net" is not a valid name/)).toBeDefined();
+    await user.clear(await field("Name servers"));
+    await user.type(await field("Name servers"), "ns1.example.net");
+    await user.clear(contact);
+    await user.type(contact, "first.last@example.net");
+    await user.click(await button("Create zone"));
+    await screen.findByRole("heading", { level: 1, name: "new.example Records" });
+    expect(
+      await screen.findByText((text) =>
+        text.startsWith("ns1.example.net. first\\.last.example.net. "),
+      ),
+    ).toBeDefined();
+  });
+
   it("creates the reverse zones of a block", async () => {
     const { user, router } = await renderAs("admin", "/zones/new-reverse");
     await user.type(await field("Block of addresses"), "198.51.100.1/24");

@@ -113,6 +113,35 @@ describe("records", () => {
     expect(dialog.getByText("There are no pending changes.")).toBeDefined();
   });
 
+  it("edits the contact of the SOA record as an address", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net");
+    await user.click(await button("Edit @ SOA"));
+    let dialog = await inDialog("Edit @ SOA");
+    let contact = dialog.getByLabelText("Contact");
+    expect(contact.getAttribute("value")).toBe("hostmaster@example.net");
+    await user.clear(contact);
+    await user.type(contact, "first last@example.net");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(dialog.getByText(/can only have spaces or another "@" in quotes/)).toBeDefined();
+    await user.clear(contact);
+    await user.type(contact, "first.last@example.net");
+    const name = "first\\.last.example.net.";
+    expect(dialog.getByText(`In the record: ${name}`)).toBeDefined();
+    await user.click(dialog.getByLabelText("Edit as text"));
+    const text = dialog.getByLabelText<HTMLTextAreaElement>("One record per line");
+    expect(text.value).toContain(` ${name} `);
+    await user.click(dialog.getByLabelText("Edit as text"));
+    contact = dialog.getByLabelText("Contact");
+    expect(contact.getAttribute("value")).toBe("first.last@example.net");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    await user.click(await button("Save changes"));
+    expect(await screen.findByText("1 change saved.")).toBeDefined();
+
+    await user.click(await button("Edit @ SOA"));
+    dialog = await inDialog("Edit @ SOA");
+    expect(dialog.getByLabelText("Contact").getAttribute("value")).toBe("first.last@example.net");
+  });
+
   it("explains the fields that are wrong in the form", async () => {
     const { user } = await renderAs("editor", "/zones/example.net");
     await user.click(await button("Add record set"));

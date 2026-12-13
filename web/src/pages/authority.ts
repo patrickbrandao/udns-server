@@ -1,8 +1,9 @@
+import { contactError } from "../dns/mailbox";
 import { nameError } from "../dns/names";
 
-/** Name with the final dot: in these fields every name is a full one. */
-export function fullName(text: string): string {
-  const name = text.trim().toLowerCase().replace("@", ".");
+/** Name with the final dot: in this field every name is a full one. */
+function fullName(text: string): string {
+  const name = text.trim().toLowerCase();
   return name.endsWith(".") ? name : `${name}.`;
 }
 
@@ -23,7 +24,7 @@ export function checkAuthority(nameservers: string, contact: string): Record<str
     const problem = nameError(name);
     if (problem !== undefined) problems.nameservers = problem;
   }
-  const bad = contact.trim() === "" ? "Enter a contact." : nameError(fullName(contact));
+  const bad = contact.trim() === "" ? "Enter a contact." : contactError(contact);
   if (bad !== undefined) problems.contact = bad;
   return problems;
 }
