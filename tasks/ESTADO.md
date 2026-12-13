@@ -11,6 +11,9 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 085 entregue (551647b): banco com versão de formato desconhecida é recusado no início, sem mudar o arquivo; espera pela trava termina com o contexto; operação nova durante `Close` recebe `ErrClosed` na hora; a exclusão que reativa um conjunto com problema leva a culpa e diz a saída. Os testes agora provam a transação de resultado desconhecido, com o `fsync` falhando por seccomp.
+- 2026-12-13: tarefa 079 entregue (9f8233d): `make compare` (BIND 9.20.30, Knot 3.4.6 e NSD 4.12.0, 16.560 perguntas) e `make fuzz` (13 alvos, 15 minutos ao todo), dentro do `make check-full`, que passa a levar cerca de 37 minutos. Nenhum defeito do produto achado. 4.986 diferenças, todas explicadas em `test/compare/accepted.go`. 12 defeitos plantados, todos acusados.
+- 2026-12-13: tarefa 091 entregue (fb0f226): testes que fixam o trabalho igual e a comparação do MAC, sem medir tempo; aviso sobre o dnspython em `docs/dns.md`.
 - 2026-12-13: tarefa 088 entregue (c1f9322): montar a zona de 50 mil conjuntos custa 22 ms na forma comum e até 0,17 s na pior forma medida em macOS (0,24 a 0,29 s em contêiner, com a máquina carregada; medir de novo com ela livre). Referência grande por TCP leva os NS e o glue que couber.
 - 2026-12-13: tarefa 089 entregue (b426b52): segredo ausente é marcado e nunca parece "não tem"; alteração feita sob uma criação anulada fica sem efeito; lote mais de 24 horas à frente espera sem travar os outros servidores. 27 mutações, todas detectadas (pelo implementador). Para a F2: ler o segredo só por `Reveal()`; `ErrPrivateMissing` significa não assinar e não autenticar.
 - 2026-12-13: tarefa 092 entregue (d9efd7c): a conexão conta nos limites até o cliente confirmar tudo (de 5.891 sockets órfãos para no máximo 3), teto de 200 respostas por segundo por rede (de 194 para 3,1 Mbit/s), `[::]` só IPv6. Para a F2: `Options.RateLimitNetwork`; `Shutdown` pode gastar o prazo inteiro se um cliente hostil segurar a resposta. Para o teste da F5: com mil conexões hostis de 200 origens, um cliente lento e legítimo foi despejado antes de receber tudo.
@@ -102,21 +105,25 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 079 | revisor | em andamento (comparação com outros servidores e fuzzing) |
-| 085 | dados | em andamento (ajustes do banco) |
+| 080 | revisor | em andamento (interrupção da gravação; `Makefile`, `scripts/` existentes e `docs/development.md` só depois da 094) |
 | 093 | web | em andamento (ajustes da interface) |
-| 091 | dns | em andamento (ajustes do TSIG) |
+| 094 | revisor | em andamento (ajustes dos caches) |
+| 095 | dns | em andamento (ajustes finais do DNS na F1) |
 
 ## Revisões pendentes
 
-- 092 (commit d9efd7c): revisão em andamento desde 2026-12-13.
+- 085 (commit 551647b): revisão em andamento desde 2026-12-13.
+- 079 (commit 9f8233d): revisão em andamento desde 2026-12-13.
 - 089 (commit b426b52): revisão em andamento desde 2026-12-13.
-- 088 (commit c1f9322): revisão em andamento desde 2026-12-13.
+- **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
 - **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
-- 069 (commit 9d07b6a): a despachar depois do relatório.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 091: aprovada com 3 baixos (tarefa 095). 32 mutações: só escaparam uma chave falsa com hash mais barato e uma comparação com desvio deliberado.
+
+Revisão da 092: aprovada com 5 baixos (tarefa 095). Nenhum ataque deixou resposta fora dos limites: 0 sockets órfãos e 0 bytes retidos em todas as execuções; contra uma vítima, de 159,6 para 7 Mbit/s, sem amplificação. Despejo continua por tempo sem uso: olhar o progresso da entrega custaria mais a cada despejo, e um atacante o simula. Para a F5: rodar a escuta em Debian 12 (kernel 6.1) e em amd64, e medir o despejo de clientes lentos na carga.
 
 Revisão da 069: aprovada com 1 médio e 6 baixos (tarefa 094). Nenhum caminho em que o cache aprove código com defeito; `cache-defect` passou 8 de 8 e `make check` inteiro passou em 9 minutos. O cache do usuário ainda cresce quando um agente roda `go` direto, fora do `make`.
 
@@ -129,6 +136,8 @@ Revisão da 074: reprovada, sem reverter, porque nada usa a escuta até a F2 (ta
 Revisão da 087: aprovada com 4 baixos (tarefa 091; o do roteiro da F3 já corrigido aqui). 800 mil mensagens adulteradas comparadas com um conferidor escrito pelo revisor, sem divergência; `dig`, `nsupdate` 9.20.30 e dnspython aceitaram as respostas. Tempo constante medido sem diferença visível, mas sem resolução para afirmá-lo, pela carga da máquina.
 
 Revisão da 077: aprovada com 1 alto (teste instável, repassado à 089 para correção imediata), 1 médio e 5 baixos (tarefa 085). Memória igual ao banco em 8 mundos de 3 servidores, com 1.864 reaberturas; 55 cenários de validação com o resultado esperado. O médio: uma edição em zona de 50 mil conjuntos ocupa a CPU por 90 a 330 ms; medir na F2, com DNSSEC e consultas ao mesmo tempo, e só então decidir se a montagem precisa ser incremental. Mudança em `internal/dns` (SOA fora do topo fica fora da zona) aceita pela sessão principal.
+
+Revisão da 088: aprovada com 1 médio e 4 baixos (tarefa 095). 42,8 milhões de consultas em 4.000 zonas aleatórias, com respostas iguais byte a byte às da versão anterior; mais 49.700 em delegações grandes, em que só mudou o que a tarefa pedia. 1.680 pânicos provocados em 23 pontos, nenhum saiu de `Respond`. O médio: a pior zona de 50 mil conjuntos custa 0,34 s em macOS e 0,42 a 0,47 s em contêiner, com a máquina carregada; o custo é linear, por alvo de registro. Memória de `NewZone` caiu de 23,8 para 11,8 MB na forma comum.
 
 Revisão da 086: aprovada com 4 baixos, de teste e comentário (tarefa 088). Pior mensagem medida pelo revisor: 0,99 ms em 64 KB e 18,3 µs em 1232 bytes. Cerca de 196 mil mensagens comparadas entre as duas leituras e a versão sem limite, sem diferença de conteúdo; 6.000 válidas, todas aceitas.
 
@@ -317,7 +326,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em paralelo: 079 (revisor), 085 (dados), 091 (dns) e 093 (web). Depois da 085, a 080 (revisor); depois da 079, a 094 (revisor), antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em paralelo: 080 e 094 (revisor), 093 (web) e 095 (dns). A 094 vem antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

@@ -1,8 +1,8 @@
 ---
 id: "080"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: revisor
+reservada-em: 2026-12-13
 papel: revisor
 fase: F1
 spec: specs/007-armazenamento.md
