@@ -11,7 +11,7 @@ import (
 )
 
 // zoneShapes has what may take long when a zone is made, by what it has. Each one makes a set from
-// its number: the name, below the zone, the type and the data.
+// its number: the name, below the zone, the type and the data, with a line for each record.
 var zoneShapes = map[string]func(i int) (owner string, t Type, text string){
 	"addresses": func(i int) (string, Type, string) {
 		return "host" + strconv.Itoa(i), TypeA, "192.0.2.1"
@@ -82,6 +82,15 @@ var zoneShapes = map[string]func(i int) (owner string, t Type, text string){
 		n := manyLabels(i*7919%50000, `\001`)
 		return n, TypeNS, n
 	},
+	"delegations to a sibling that does not exist, of 122 labels that take two": func(i int) (string, Type, string) {
+		return manyLabels(i*7919%50000, `\001`), TypeNS, missing(i)
+	},
+	"aliases of a sibling that does not exist, of 122 labels that take two": func(i int) (string, Type, string) {
+		return manyLabels(i*7919%50000, `\001`), TypeCNAME, missing(i)
+	},
+	"mail servers without address, of 122 labels that take two": func(i int) (string, Type, string) {
+		return manyLabels(i*7919%50000, `\001`), TypeMX, "10 " + missing(i)
+	},
 	"delegations of 122 labels": func(i int) (string, Type, string) {
 		n := manyLabels(i*7919%50000, "a")
 		return n, TypeNS, n
@@ -99,6 +108,19 @@ func manyLabels(i int, label string) string {
 	return strings.Join(strings.Split(strconv.Itoa(1000000+i), ""), ".") + strings.Repeat("."+label, 113)
 }
 
+// missing returns a name that is next to one of manyLabels, with labels that take two bytes in a
+// key, and does not exist.
+func missing(i int) string { return "x" + manyLabels(i*7919%50000, `\001`)[1:] }
+
+// tenMissing has sets of ten records, each with a name of its own, as in missing.
+func tenMissing(i int) (owner string, t Type, text string) {
+	var lines []string
+	for j := range 10 {
+		lines = append(lines, "10 "+missing(10*i+j))
+	}
+	return manyLabels(i*7919%50000, `\001`), TypeMX, strings.Join(lines, "\n")
+}
+
 var longLabels = strings.Repeat(strings.Repeat("l", 60)+".", 3) + strings.Repeat("l", 40)
 
 // setsOfShape makes the sets of a zone of one of zoneShapes.
@@ -108,7 +130,7 @@ func setsOfShape(t testing.TB, name Name, n int, shape func(i int) (string, Type
 		owner, typ, text := shape(i)
 		owned, err := ParseRelativeName(owner, name)
 		must(t, err)
-		s, err := ParseRRset(owned, typ, 300, []string{text}, name)
+		s, err := ParseRRset(owned, typ, 300, strings.Split(text, "\n"), name)
 		must(t, err)
 		sets = append(sets, s)
 	}
@@ -147,6 +169,7 @@ func BenchmarkNewZone(b *testing.B) {
 	}
 	name, sets := largeSets(b, 50000)
 	run("common", name, sets)
+	run("ten mail servers for each name, without address, of 122 labels that take two", name, setsOfShape(b, name, 5000, tenMissing))
 	for what, shape := range zoneShapes {
 		run(what, name, setsOfShape(b, name, 50000, shape))
 	}

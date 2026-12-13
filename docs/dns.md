@@ -75,7 +75,8 @@ without the others of its set, and the answer to a forged address is no longer t
 
 Over TCP there is one answer that may not fit: a delegation to many servers with many addresses each. The client has no
 larger transport to ask over, so the answer has all the NS records and the sets of addresses that fit, with `TC` because
-some are missing.
+some are missing. A set that does not fit does not keep out a smaller one after it. Over TCP this is also so for the
+addresses that only go along; over UDP, none goes after the first set that does not fit.
 
 ### Zones with problems
 
@@ -143,7 +144,7 @@ any number of networks.
 | Limit | Value | What happens |
 |---|---|---|
 | Time to receive a whole query, from the start of the connection or from the previous one | 10 seconds | the connection is closed |
-| Time for the client to take an answer | 10 seconds | the connection is closed |
+| Time for the client to take an answer | 10 seconds, or less: see below | the connection is closed |
 | Connections of one source: an IPv4 address or an IPv6 /56 | 50 | the new one is closed |
 | Connections in total, or as many as the file descriptors of the process allow | 1000 | the one that has been longest without use is closed, and the new one is accepted |
 | Memory for messages and answers, of all connections together | 8 MB | the connection that uses the most is closed |
@@ -152,9 +153,18 @@ A client that sends one byte at a time, or that announces a message and does not
 10 seconds do not start again. A connection is also closed after a malformed message, whose answer is `FORMERR`, and
 when what arrives is not a query.
 
+The 10 seconds to take an answer are not a right of each one. The system also closes a connection when, for about 10
+seconds, the client has not made room for all that there is to send. So a client that always reads less than what waits
+for it is closed after about 10 seconds in total, however many answers it was taking.
+
 A connection that ends counts in the limits until the client has received all the answers, for up to 10 seconds more.
 After that, the rest is thrown away, and the client sees the connection reset. So a client that asks and does not read
-leaves nothing in the system that is not counted. When the server stops, it waits for the clients in the same way.
+leaves no data in the system that is not counted. When the server stops, it waits for the clients in the same way.
+
+What the limits do not count is the record, without data, that the system keeps of a connection that the server closed
+first and whose client has everything: for 10 seconds when the client does not close its side, and for 60 after it does
+(`TIME-WAIT`). With 200 such connections in a second, there are about 2,000 of them, or 12,000. Linux has its own limit
+for both kinds together, `net.ipv4.tcp_max_tw_buckets`, and keeps none above it.
 
 The log has `too many TCP connections to the DNS service` at most once a minute.
 
@@ -227,7 +237,8 @@ the algorithm in the key has a length in bits, such as `hmac-sha256-128`, and st
 
 dnspython sends the name with the length instead: its `HMAC_SHA256_128` and `HMAC_SHA512_256` are algorithms of other
 names, `hmac-sha256-128` and `hmac-sha512-256`, which the server refuses with `BADKEY`. With dnspython, use
-`hmac-sha256` (`HMAC_SHA256`) or `hmac-sha512` (`HMAC_SHA512`).
+`hmac-sha256` (`HMAC_SHA256`) or `hmac-sha512` (`HMAC_SHA512`), whose signatures are always whole: there is no way to send
+a truncated signature to this server with dnspython.
 
 | Problem | Answer | TSIG record of the answer |
 |---|---|---|
@@ -362,6 +373,16 @@ These are only warnings, because the zone does what its records say:
 | Record other than an address at or below a delegation | never in an answer: it is of the other zone |
 | DS without NS records at the same name, or at the name of the zone | no use |
 | NS at a wildcard | it delegates nothing |
+
+The problems come in this order: the sets that have no place in the zone; the SOA or the NS that is missing; and then name
+by name, in the canonical order of DNSSEC (RFC 4034, section 6.1), whatever the order in which the sets were given. At
+each name, a CNAME together with other records comes first, and then the problems of each set, in the order of the numbers
+of the types: NS (2), CNAME (5), MX (15), SRV (33), DS (43).
+
+The time to check a zone, and to make it ready for answers, grows with its records, and not only with its sets, because
+the name that each record leads to is looked for. It also grows with the length of the names. A zone of 50,000 common sets
+takes about 0.03 seconds of CPU, and the worst that is known, 50,000 NS, CNAME or MX records between names of more than
+120 labels, about 0.3 (on an Apple M2).
 
 A problem says the name, the type and, when it is of one field, the field and the name in it:
 `example.com. MX exchange mail.example.com.: the name is an alias (CNAME) in this zone; use the name that the alias leads to`.

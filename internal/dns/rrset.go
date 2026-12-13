@@ -175,6 +175,37 @@ func (s *RRset) AddTo(b *Builder, section Section) error {
 	return nil
 }
 
+// fits reports whether AddTo has room for the whole set, without writing it. It is for sets whose
+// data has no name that a message compresses, as the ones of the additional section.
+func (s *RRset) fits(b *Builder) bool {
+	n, data := len(s.data), 0
+	if isAddress(s.Type) && n > 0 {
+		data = n * len(s.data[0]) // there may be many sets of many addresses
+	} else {
+		data = s.dataLen()
+	}
+	// The name may take less in the records after the first one.
+	size := func(first, others int) int { return first + (n-1)*others + n*recordFixedLen + data }
+	whole := s.Name.Len()
+	pointer := min(whole, 2)
+	switch free := b.free(); {
+	case size(whole, whole) <= free: // as nearly always
+		return true
+	case size(pointer, pointer) > free:
+		return false
+	}
+	start := b.pos
+	if !putName(b, s.Name.wire, true) {
+		return false
+	}
+	name := b.pos - start
+	b.cut(start)
+	if start <= maxPointer {
+		return size(name, pointer) <= b.free()
+	}
+	return size(name, name) <= b.free()
+}
+
 func (s *RRset) record(data []byte) Record {
 	return Record{Name: s.Name, Type: s.Type, Class: ClassIN, TTL: s.TTL, Data: data}
 }

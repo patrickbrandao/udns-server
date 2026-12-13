@@ -95,6 +95,7 @@ func TestSocketOptions(t *testing.T) {
 			level, option, want int
 		}{
 			"TCP_USER_TIMEOUT": {tcp, syscall.IPPROTO_TCP, optUserTimeout, int(l.tuning.idle.Milliseconds())},
+			"TCP_LINGER2":      {tcp, syscall.IPPROTO_TCP, optLinger2, tcpFinWait},
 			"TCP SO_RCVBUF":    {tcp, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 2 * tcpReceiveBuffer},
 			"TCP SO_SNDBUF":    {tcp, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 2 * tcpSendBuffer},
 			"MTU_DISCOVER":     {l.udp[0], level, discover, mtuDiscoverOmit},

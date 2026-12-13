@@ -76,8 +76,13 @@ type job struct {
 	buf  *buffer
 }
 
+// acceptor is what accept uses of a net.TCPListener.
+type acceptor interface {
+	AcceptTCP() (*net.TCPConn, error)
+}
+
 // accept takes the connections of a TCP socket.
-func (l *Listener) accept(ln *net.TCPListener) {
+func (l *Listener) accept(ln acceptor) {
 	var pause backoff
 	for {
 		c, err := ln.AcceptTCP()

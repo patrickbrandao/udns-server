@@ -422,7 +422,8 @@ func TestTSIGMACLength(t *testing.T) {
 //   - an argument of hmac.Equal, itself and not through a variable, in any position;
 //   - the argument of len, because the length is no secret;
 //   - on the left side of an assignment;
-//   - appended by the method data, which writes the record.
+//   - appended by the method data of tsigRecord, which writes the record. What that method returns
+//     has the MAC too, and this test does not follow it: it is for Sign, which compares nothing.
 //
 // Code that is right and written in another way fails too: write it in this way. The test goes
 // by the name of the field, whatever the variable before it is. It does not see who reads the MAC
@@ -455,7 +456,7 @@ func TestTSIGConstantTime(t *testing.T) {
 		}
 		for _, d := range file.Decls {
 			f, ok := d.(*ast.FuncDecl)
-			writes := ok && f.Recv != nil && f.Name.Name == "data"
+			writes := ok && f.Recv != nil && source(f.Recv.List[0].Type) == "*tsigRecord" && f.Name.Name == "data"
 			var path []ast.Node
 			ast.Inspect(d, func(n ast.Node) bool {
 				if n == nil {
@@ -508,6 +509,23 @@ func (h countedHash) Write(b []byte) (int, error) {
 func (h countedHash) Sum(b []byte) []byte {
 	*h.work = append(*h.work, "sum")
 	return h.Hash.Sum(b)
+}
+
+// TestTSIGNoKey fixes what takes the place of a key that does not exist: the HMAC of the same
+// algorithm, with a secret of zeros. TestTSIGSameWork sees what is written to a hash, and not how
+// long the hash takes: a cheaper one with the same size would pass there.
+func TestTSIGNoKey(t *testing.T) {
+	message := []byte("any message")
+	for a, start := range map[TSIGAlgorithm]func() hash.Hash{TSIGHMACSHA256: sha256.New, TSIGHMACSHA512: sha512.New} {
+		right := hmac.New(start, make([]byte, start().Size()))
+		right.Write(message)
+		k := &noTSIGKeys[a]
+		got := k.mac()
+		got.Write(message)
+		if k.algorithm != a || !bytes.Equal(got.Sum(nil), right.Sum(nil)) {
+			t.Errorf("%v: %x, of %v; want %x", a, got.Sum(nil), k.algorithm, right.Sum(nil))
+		}
+	}
 }
 
 // TestTSIGSameWork counts the work of VerifyTSIG, without a clock: a message with a key that does

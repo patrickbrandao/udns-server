@@ -504,11 +504,24 @@ func TestHeldLimit(t *testing.T) {
 	}
 }
 
-// TestFinish ends connections whose client did not receive everything yet, whether it already closed
-// its side or not.
+// stateOf returns the state of a connection, as tcpState.
+func stateOf(t *testing.T, c *net.TCPConn) (state int) {
+	t.Helper()
+	raw, err := c.SyscallConn()
+	must(t, err)
+	must(t, control(raw, func(fd int) (err error) {
+		state, err = tcpState(fd)
+		return err
+	}))
+	return state
+}
+
+// TestFinish ends connections whose client did not receive everything yet. The client never closes
+// its side, or does it before the server, or after it. Each of the three is another state of the
+// connection: FIN-WAIT-1, LAST-ACK and CLOSING.
 func TestFinish(t *testing.T) {
 	eachFamily(t, func(t *testing.T, address string) {
-		for _, half := range []bool{true, false} {
+		for _, closes := range []string{"never", "before", "after"} {
 			for _, reads := range []bool{true, false} {
 				ln, err := openTCP(t.Context(), netip.MustParseAddrPort(address), patience)
 				must(t, err)
@@ -525,8 +538,21 @@ func TestFinish(t *testing.T) {
 						quiet = 0
 					}
 				}
-				if closer, ok := c.Conn.(*net.TCPConn); half && ok {
+				closer, ok := c.Conn.(*net.TCPConn)
+				if !ok {
+					t.Fatal("not TCP")
+				}
+				switch closes {
+				case "before":
 					must(t, closer.CloseWrite())
+				case "after":
+					must(t, tcp.CloseWrite())
+					first := stateOf(t, tcp)
+					must(t, closer.CloseWrite())
+					eventually(t, "the end of the client", func() bool { return stateOf(t, tcp) != first })
+					if second := stateOf(t, tcp); !isSending(first) || !isSending(second) {
+						t.Errorf("states %d and %d: the client did not receive everything", first, second)
+					}
 				}
 
 				tun := testTuning()
@@ -538,7 +564,7 @@ func TestFinish(t *testing.T) {
 				l.conns.add(s)
 				done := make(chan struct{})
 				go func() { defer close(done); s.finish() }()
-				what := fmt.Sprintf("client that closed its side %v and reads %v", half, reads)
+				what := fmt.Sprintf("client that closes its side (%s) and reads %v", closes, reads)
 				if reads {
 					if n, err := io.Copy(io.Discard, c); err != nil || n != int64(size) {
 						t.Errorf("%s: %d of %d bytes, %v", what, n, size, err)
@@ -549,7 +575,7 @@ func TestFinish(t *testing.T) {
 				case <-time.After(patience):
 					t.Fatalf("%s: it does not end", what)
 				}
-				if !reads && (!half || runtime.GOOS == "linux") { // macOS forgets nothing when both sides are closed
+				if !reads && (closes == "never" || runtime.GOOS == "linux") { // macOS forgets nothing when both sides are closed
 					c.wantReset(what)
 				}
 				if len(l.conns.sources) != 0 || l.conns.conns.Len() != 0 {
@@ -835,6 +861,67 @@ func TestReportPanics(t *testing.T) {
 	l.report(&l.panics, 0, "") // there is no log at all
 }
 
+// script is a socket whose errors are known before.
+type script struct {
+	results []func() (*net.TCPConn, error)
+	calls   int
+}
+
+func (s *script) AcceptTCP() (*net.TCPConn, error) {
+	s.calls++
+	if s.calls > len(s.results) {
+		return nil, net.ErrClosed
+	}
+	return s.results[s.calls-1]()
+}
+
+// TestAcceptErrors has errors of the socket one after the other, and the server stops right after
+// the last one is reported. Who goes on at once then asks the socket again, and who waits does not.
+// So the number of times that it was asked tells one from the other, without a clock.
+func TestAcceptErrors(t *testing.T) {
+	ln, err := openTCP(t.Context(), netip.MustParseAddrPort("127.0.0.1:0"), patience)
+	must(t, err)
+	defer func() { _ = ln.Close() }()
+	connect := func() (*net.TCPConn, error) {
+		dialAddr(t, netip.MustParseAddrPort(ln.Addr().String()), "tcp")
+		return ln.AcceptTCP()
+	}
+	full := func() (*net.TCPConn, error) { return nil, os.NewSyscallError("accept", syscall.EMFILE) }
+	other := func() (*net.TCPConn, error) { return nil, os.NewSyscallError("accept", syscall.ECONNABORTED) }
+	type results = []func() (*net.TCPConn, error)
+	for what, tt := range map[string]struct {
+		results results
+		again   bool // at once, after the last one
+		evicted uint64
+	}{
+		"no descriptors, and a connection to close":         {results{connect, connect, full}, true, 1},
+		"no descriptors again, after closing one":           {results{connect, connect, connect, full, full}, false, 2},
+		"no descriptors, and nothing to close":              {results{full}, false, 0},
+		"no descriptors, after a connection that was taken": {results{connect, connect, full, connect, full}, true, 2},
+		"another error": {results{connect, other}, false, 0},
+	} {
+		s := &script{results: tt.results}
+		tun := testTuning()
+		l := &Listener{log: &logs{}, conns: newConnTable(tun), closing: make(chan struct{}), tuning: tun}
+		l.tuning.now = func() time.Time { // the report of an error asks for the time
+			if s.calls == len(s.results) {
+				close(l.closing)
+			}
+			return time.Now()
+		}
+		l.accept(s)
+		l.conns.abortAll()
+		l.producers.Wait()
+		want := len(tt.results)
+		if tt.again {
+			want++
+		}
+		if evicted := l.conns.stats().ConnectionsEvicted; s.calls != want || evicted != tt.evicted {
+			t.Errorf("%s: the socket was asked %d times, want %d; %d connections closed, want %d", what, s.calls, want, evicted, tt.evicted)
+		}
+	}
+}
+
 // TestSocketErrors makes the sockets fail for some time, and work again.
 func TestSocketErrors(t *testing.T) {
 	out := &logs{}
@@ -850,15 +937,26 @@ func TestSocketErrors(t *testing.T) {
 	must(t, l.udp[0].SetReadDeadline(past))
 	must(t, l.tcp[0].SetDeadline(past))
 	eventually(t, "both errors in the log", func() bool { return lines() == 2 })
-	// The errors go on, but not at full speed: between 6 of the same goroutine there are 5 pauses.
-	readers := int64(max(minUDPReaders, runtime.GOMAXPROCS(0)))
+	// The errors go on, but not at full speed: at each instant, whenever this goroutine runs, there
+	// are no more of each kind than the pauses let happen since the start.
 	for what, tt := range map[string]struct {
-		kind *occasional
-		n    int64 // besides the one in the log
-	}{"TCP": {&l.acceptErrors, 5}, "UDP": {&l.udpErrors, 5 * readers}} {
-		eventually(t, what, func() bool { return tt.kind.skipped.Load() >= tt.n })
-		if got, want := time.Since(start), (5+10+20+40+80)*time.Millisecond; got < want {
-			t.Errorf("%s: %d errors in %v, want at least %v", what, tt.n+1, got, want)
+		kind       *occasional
+		goroutines int64
+	}{"TCP": {&l.acceptErrors, 1}, "UDP": {&l.udpErrors, int64(max(minUDPReaders, runtime.GOMAXPROCS(0)))}} {
+		for done := false; !done; time.Sleep(time.Millisecond) {
+			n, elapsed := tt.kind.skipped.Load(), time.Since(start) // in this order
+			most, at := int64(0), time.Duration(0)                  // of one goroutine: pauses of 5, 10, 20 ms...
+			for pause := minBackoff; at <= elapsed; pause *= 2 {
+				most, at = most+1, at+pause
+			}
+			if n > most*tt.goroutines {
+				t.Errorf("%s: %d errors in %v, want at most %d", what, n, elapsed, most*tt.goroutines)
+				break
+			}
+			done = n >= 5*tt.goroutines && elapsed >= 300*time.Millisecond
+			if elapsed > patience {
+				t.Fatalf("%s: only %d errors", what, n)
+			}
 		}
 	}
 	must(t, l.udp[0].SetReadDeadline(time.Time{}))

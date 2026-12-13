@@ -203,6 +203,58 @@ func TestRRsetOwnsData(t *testing.T) {
 	}
 }
 
+// TestRRsetFits compares what fits says with what AddTo does, with one byte less than the set needs
+// and with all of them. The set begins before or after the last offset that a pointer reaches, and
+// its name is in the message whole, in part, or not at all.
+func TestRRsetFits(t *testing.T) {
+	set := func(owner Name, typ Type, text ...string) RRset {
+		s, err := ParseRRset(owner, typ, 1, text, Name{})
+		must(t, err)
+		return s
+	}
+	many := make([]string, 60)
+	for i := range many {
+		many[i] = "192.0.2." + strconv.Itoa(i)
+	}
+	parent := mustName(t, "Example.com")
+	for _, owner := range []Name{{}, mustName(t, "a"), parent, mustName(t, "www.Example.com"), mustName(t, "example.com"), mustName(t, longText(255))} {
+		for _, s := range []RRset{
+			set(owner, TypeA, "192.0.2.1"), set(owner, TypeA, many...), set(owner, TypeAAAA, "2001:db8::1", "2001:db8::2"),
+			set(owner, TypeHTTPS, "1 www.example.com.", "2 . port=443", "3 www.example.com. alpn=h2"),
+		} {
+			for _, before := range []int{0, 1000, maxPointer - 12, maxPointer - 11, maxPointer - 10, 2 * maxPointer} {
+				start := func(size int) *Builder {
+					b := new(Builder)
+					b.Reset(make([]byte, size), Header{})
+					must(t, b.AddQuestion(Question{parent, TypeA, ClassIN}))
+					if filler := before - b.pos - 1 - recordFixedLen; filler > 0 {
+						must(t, b.AddRecord(SectionAnswer, Record{Type: TypeTXT, Class: ClassIN, Data: make([]byte, filler)}))
+					}
+					return b
+				}
+				b := start(MaxMessageLen)
+				must(t, s.AddTo(b, SectionAdditional))
+				need := b.pos
+				for _, size := range []int{need - 1, need, need + 1, need + 300, MaxMessageLen, need - len(s.data), need - len(s.data)*owner.Len()/2} {
+					b, same := start(min(max(size, start(MaxMessageLen).pos), MaxMessageLen)), start(MaxMessageLen)
+					fits := s.fits(b)
+					for i := range b.names { // a place that cut made free keeps its hash, which nothing reads
+						if b.names[i].off == 0 {
+							b.names[i] = nameTable{}[0]
+						}
+					}
+					if b.pos != same.pos || b.names != same.names || b.counts != same.counts || b.Header != same.Header {
+						t.Fatalf("%s %s after %d bytes: the message changed", owner, s.Type, before)
+					}
+					if err := s.AddTo(b, SectionAdditional); fits != (err == nil) || fits != (size >= need) {
+						t.Errorf("%s, %d of type %s after %d bytes, %d of %d bytes: fits %v, and AddTo gives %v", owner, len(s.data), s.Type, before, size, need, fits, err)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestRRsetAddTo(t *testing.T) {
 	name := mustName(t, "www.example.com")
 	s, err := ParseRRset(name, TypeMX, 300, []string{"20 b", "10 a"}, name.Parent())

@@ -75,6 +75,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   OPT record; and names with thousands of types, chains of aliases and long names take much less time.
 - `make check-full` compares the answers of the server with the ones of BIND, Knot and NSD, and runs every fuzz target for
   15 minutes in all. `docs/development.md` has each difference that is accepted, with its reason.
+- A large delegation over TCP has every set of addresses that fits, also after one that does not. On Linux, a connection
+  whose client never closes its side is forgotten 10 seconds after the server closed it, instead of 60.
 
 ## [0.0.1] - 2026-12-13
 

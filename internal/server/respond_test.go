@@ -524,6 +524,8 @@ func TestLargeReferral(t *testing.T) {
 			fmt.Fprintf(&lines, "ns%d.sub A 10.%d.%d.%d\n", i, i, j>>8, j&255)
 		}
 	}
+	// The set of the fifth server does not fit, and this one, after it, does.
+	lines.WriteString("sub NS ns9.sub\nns9.sub A 192.0.2.9\n")
 	r, l := newResponder(zonesOf(zoneOf(t, "example", apex+lines.String())))
 	for _, edns := range []*dns.EDNS{nil, {UDPSize: 4096}} {
 		m := ask("www.sub.example", dns.TypeA)
@@ -535,13 +537,18 @@ func TestLargeReferral(t *testing.T) {
 			!got.HasQuestion || reply.Name != name(t, "sub.example") {
 			t.Errorf("over TCP: %+v, for %s", got.Header, reply.Name)
 		}
-		if n := got.Len(dns.SectionAuthority); n != servers || got.Len(dns.SectionAnswer) != 0 {
-			t.Errorf("over TCP: %d of %d servers", n, servers)
+		if n := got.Len(dns.SectionAuthority); n != servers+1 || got.Len(dns.SectionAnswer) != 0 {
+			t.Errorf("over TCP: %d of %d servers", n, servers+1)
 		}
 		// Each set is there whole or not at all.
 		count := map[dns.Name]int{}
 		for record := range got.Records(dns.SectionAdditional) {
 			count[record.Name]++
+		}
+		if last := name(t, "ns9.sub.example"); count[last] != 1 {
+			t.Errorf("over TCP: %d addresses of %s, want 1", count[last], last)
+		} else {
+			delete(count, last)
 		}
 		for server, n := range count {
 			if n != addresses {
@@ -642,6 +649,13 @@ func TestPanic(t *testing.T) {
 	if want := fmt.Sprint(log.Int64("", 1000)); !strings.Contains(l.lines[1], strings.Trim(want, "{} ")) {
 		t.Errorf("the second line does not have the 1000 that were not logged: %s", l.lines[1])
 	}
+	// The number begins again with each line: after the second one, there was a single panic more.
+	now = now.Add(logInterval)
+	send(1)
+	lines(3)
+	if want := fmt.Sprintf(" not_logged=%v ", log.Int64("not_logged", 1)); !strings.Contains(l.lines[2], want) {
+		t.Errorf("the third line does not have %q: %s", want, l.lines[2])
+	}
 	// The answer has what was read of the query.
 	for _, edns := range []*dns.EDNS{nil, {UDPSize: 4096, DO: true}} {
 		q := ask("wWw.example", dns.TypeMX)
@@ -670,6 +684,32 @@ func TestPanic(t *testing.T) {
 		}
 	}
 	lines(1)
+}
+
+// TestRecovered has what a panic leaves behind at each point of an answer.
+func TestRecovered(t *testing.T) {
+	q := ask("www.example", dns.TypeA)
+	q.header.ID, q.header.RecursionDesired = 0x1234, true
+	msg := q.pack(t)
+
+	// The zone had already been found: what went wrong is not an answer of it.
+	a := answer{buf: make([]byte, dns.MinUDPSize)}
+	must(t, a.query.Unpack(msg))
+	a.resolve(testZones(t)(), zoneOf(t, "example", apex+"www A 192.0.2.1"))
+	if a.reply.Zone == nil || a.reply.Name.IsRoot() {
+		t.Fatalf("the answer has not begun: %+v", a.reply)
+	}
+	reply := a.recovered(msg)
+	if got := show(t, reply.Message); got != "SERVFAIL RD" || reply.RCode != dns.RCodeServFail || reply.Zone != nil || !reply.Name.IsRoot() {
+		t.Errorf("%s, %+v", got, reply)
+	}
+
+	// Nothing of the query had been read: the header of the answer comes from its bytes.
+	a = answer{buf: make([]byte, dns.MinUDPSize)}
+	reply = a.recovered(msg)
+	if want := []byte{0x12, 0x34, 0x81, 2, 0, 0, 0, 0, 0, 0, 0, 0}; !bytes.Equal(reply.Message, want) || reply.RCode != dns.RCodeServFail {
+		t.Errorf("%x, want %x; %+v", reply.Message, want, reply)
+	}
 }
 
 // TestLogInterval checks that the time between two records of the log does not come from the clock

@@ -215,7 +215,7 @@ func additional(t testing.TB, z *Zone, name string, typ Type, size int) (names [
 	r := z.Lookup(mustName(t, name), typ)
 	var b Builder
 	b.Reset(make([]byte, size), Header{})
-	err = r.AddAdditional(&b)
+	err = r.AddAdditional(&b, false)
 	for r := range unpack(t, string(finish(t, &b))).Records(SectionAdditional) {
 		names = append(names, r.Name.String()+" "+r.Type.String())
 	}
@@ -245,6 +245,8 @@ svc HTTPS 0 www
 svc HTTPS 2 svc
 svc2 HTTPS 0 .
 svc2 A 192.0.2.4
+svc3 HTTPS 1 www alpn=h2 port=443
+svc3 SVCB 1 www.sub port=53
 sub NS ns.elsewhere
 sub NS ns.SUB
 sub NS sub
@@ -274,12 +276,22 @@ ns.elsewhere A 192.0.2.9
 		{"a.wild.example", TypeHTTPS, "a.wild.example. A"},
 		{"svc.example", TypeHTTPS, "www.example. A, www.example. A, www.example. AAAA, www.example. HTTPS"},
 		{"svc2.example", TypeHTTPS, ""},
+		{"svc3.example", TypeHTTPS, "www.example. A, www.example. A, www.example. AAAA, www.example. HTTPS"},
+		{"svc3.example", TypeSVCB, "www.sub.example. A"},
 		// In a referral, the servers that are inside come first (RFC 9471).
 		{"a.sub.example", TypeA, "ns.SUB.example. A, ns.SUB.example. AAAA, sub.example. A, ns.elsewhere.example. A, mail.other.example. A"},
 	} {
 		got, err := additional(t, z, tt.name, tt.typ, 4096)
 		if must(t, err); strings.Join(got, ", ") != tt.want {
 			t.Errorf("%s %s:\n got %s\nwant %s", tt.name, tt.typ, strings.Join(got, ", "), tt.want)
+		}
+	}
+
+	// At the root, the target that is a single dot is not taken for the name of the record.
+	root, _ := zoneOf(t, ".", "@ HTTPS 1 .\n@ SVCB 1 .\n@ A 192.0.2.1")
+	for _, typ := range []Type{TypeHTTPS, TypeSVCB} {
+		if got, err := additional(t, root, ".", typ, 512); err != nil || len(got) > 0 {
+			t.Errorf("%s of the root: %v, %v", typ, got, err)
 		}
 	}
 
@@ -313,6 +325,59 @@ ns.elsewhere A 192.0.2.9
 	}
 }
 
+// TestAdditionalRoom has sets that do not fit before others that do. The answer that goes out also
+// without some of them has all that fit; the other one, none after the first that does not.
+func TestAdditionalRoom(t *testing.T) {
+	lines := func(owner string, typ, n int) (s string) {
+		for i := range n {
+			s += owner + []string{" A 192.0.2.", " AAAA 2001:db8::"}[typ] + strconv.Itoa(i+1) + "\n"
+		}
+		return s
+	}
+	z, _ := zoneOf(t, "example", apex+"sub NS a.sub\nsub NS b.sub\nsub NS c.sub\nsub NS d\nmx MX 1 a.sub\nmx MX 2 b.sub\n"+
+		lines("a.sub", 0, 2)+lines("a.sub", 1, 9)+lines("b.sub", 0, 9)+lines("c.sub", 0, 1)+lines("d", 0, 1))
+	const a, b = "a.sub.example. A, a.sub.example. A", "c.sub.example. A"
+	for _, tt := range []struct {
+		name    string
+		typ     Type
+		size    int
+		partial bool
+		want    string
+		missing bool
+	}{
+		{"x.sub.example", TypeA, 200, false, a, true},
+		{"x.sub.example", TypeA, 200, true, a + ", " + b + ", d.example. A", true},
+		{"x.sub.example", TypeA, 90, true, a + ", " + b, true},
+		{"x.sub.example", TypeA, 30, true, "", true},
+		{"mx.example", TypeMX, 250, false, a, false},
+		{"mx.example", TypeMX, 250, true, a + strings.Repeat(", b.sub.example. A", 9), false},
+	} {
+		var m Builder
+		buf := make([]byte, tt.size)
+		for i := range buf {
+			buf[i] = 0xee
+		}
+		m.Reset(buf, Header{})
+		r := z.Lookup(mustName(t, tt.name), tt.typ)
+		err := r.AddAdditional(&m, tt.partial)
+		if errors.Is(err, ErrNoSpace) != tt.missing || err != nil && !tt.missing {
+			t.Errorf("%s in %d bytes, partial %v: %v", tt.name, tt.size, tt.partial, err)
+		}
+		msg := finish(t, &m)
+		var got []string
+		for r := range unpack(t, string(msg)).Records(SectionAdditional) {
+			got = append(got, r.Name.String()+" "+r.Type.String())
+		}
+		if got := strings.Join(got, ", "); got != tt.want {
+			t.Errorf("%s in %d bytes, partial %v:\n got %s\nwant %s", tt.name, tt.size, tt.partial, got, tt.want)
+		}
+		// What does not fit is not written, for its name at most: there may be thousands of sets.
+		if rest := buf[min(len(buf), len(msg)+len("\x01b\x03sub\x07example\x00")):]; len(bytes.Trim(rest, "\xee")) > 0 {
+			t.Errorf("%s in %d bytes, partial %v: the sets left out were written: %x", tt.name, tt.size, tt.partial, rest)
+		}
+	}
+}
+
 // TestBadDataInZone has a set that did not come from NewRRset: the zone is made all the same, and
 // the error is for who writes the message.
 func TestBadDataInZone(t *testing.T) {
@@ -338,7 +403,7 @@ func TestBadDataInZone(t *testing.T) {
 	}
 	r = z.Lookup(name, TypeMX)
 	r.extra = append(r.extra, extra{set: RRset{Type: TypeNS, data: [][]byte{{1}}}})
-	if err := r.AddAdditional(&b); !errors.Is(err, ErrData) {
+	if err := r.AddAdditional(&b, false); !errors.Is(err, ErrData) {
 		t.Errorf("malformed additional data: %v", err)
 	}
 }
@@ -385,6 +450,12 @@ func TestZoneProblems(t *testing.T) {
 		{apex + "*.a NS c.d.", []string{"warning: *.a.example. NS: a wildcard"}, []error{ErrWildcardNS}},
 		{apex + "a CNAME b", []string{"warning: a.example. CNAME target b.example.: the alias leads to"}, []error{ErrAliasEnd}},
 		{apex + "a CNAME b\nb CNAME A", []string{"warning: a.example. CNAME target b.example.: ", "warning: b.example. CNAME target A.example.: "}, []error{ErrAliasLoop, ErrAliasLoop}},
+		// What the zone does not know is no problem: a name of another zone, below a delegation or at
+		// it, and whether a name exists, without a SOA.
+		{apex + "sub NS c.d.\na CNAME x.sub", nil, nil},
+		{apex + "a CNAME sub\nsub NS c.d.\nsub CNAME a", []string{"sub.example. CNAME: a name with a CNAME", "warning: sub.example. CNAME: the name is delegated"},
+			[]error{ErrCNAMEAlone, ErrDelegated}},
+		{ns + "a CNAME b", []string{"example. SOA: the zone has no SOA record"}, []error{ErrNoSOA}},
 		{apex + "a CNAME a", []string{"warning: a.example. CNAME target a.example.: the alias is in a loop"}, []error{ErrAliasLoop}},
 		{apex + "1 CNAME 2\n2 CNAME 3\n3 CNAME 4\n4 CNAME 5\n5 CNAME 6\n6 CNAME 7\n7 CNAME 8\n8 CNAME 9\n9 A 192.0.2.1", nil, nil},
 		{apex + "0 CNAME 1\n1 CNAME 2\n2 CNAME 3\n3 CNAME 4\n4 CNAME 5\n5 CNAME 6\n6 CNAME 7\n7 CNAME 8\n8 CNAME 9\n9 A 192.0.2.1",

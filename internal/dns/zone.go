@@ -335,26 +335,41 @@ func (r *Result) Target() Name {
 }
 
 // AddAdditional adds to the additional section of the message in b what goes along with Set: the
-// addresses of the names that it leads to, when they are in the zone. It stops at the first set
-// that does not fit, which is left out whole, and the ones before it stay. The error is ErrNoSpace only when that is a set
-// that the answer is of no use without: an address, in a referral, of a server whose name is
-// inside the zone referred to (RFC 9471, section 3.1).
-func (r *Result) AddAdditional(b *Builder) error {
+// addresses of the names that it leads to, when they are in the zone. A set that does not fit is
+// left out whole. The error is ErrNoSpace only when that is a set that the answer is of no use
+// without: an address, in a referral, of a server whose name is inside the zone referred to (RFC
+// 9471, section 3.1).
+//
+// It stops at the first set that does not fit. With partial, for an answer that goes out also
+// without some of them, it goes on, and every set that fits after the ones before it is there. A
+// set that does not fit costs little, whatever its size, because it is not written.
+func (r *Result) AddAdditional(b *Builder, partial bool) error {
+	var missing error
 	for i := range r.extra {
 		s := r.extra[i].set
 		if r.extra[i].self {
 			s.Name = r.Set.Name
 		}
-		m := b.Mark()
-		if err := s.AddTo(b, SectionAdditional); err != nil {
-			b.Rollback(m)
-			if i >= r.glue && errors.Is(err, ErrNoSpace) {
-				return nil
+		err := ErrNoSpace
+		if s.fits(b) {
+			m := b.Mark()
+			if err = s.AddTo(b, SectionAdditional); err != nil {
+				b.Rollback(m)
 			}
+		}
+		switch {
+		case err == nil:
+			continue
+		case !errors.Is(err, ErrNoSpace):
 			return err
+		case i < r.glue:
+			missing = err
+		}
+		if !partial {
+			break
 		}
 	}
-	return nil
+	return missing
 }
 
 // place is where a name is in a zone.

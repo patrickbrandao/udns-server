@@ -21,6 +21,7 @@ const (
 	optMTUDiscover6 = 23 // IPV6_MTU_DISCOVER, on Linux
 	mtuDiscoverOmit = 5  // IP_PMTUDISC_OMIT and IPV6_PMTUDISC_OMIT, on Linux
 	optUserTimeout  = 18 // TCP_USER_TIMEOUT, on Linux
+	optLinger2      = 8  // TCP_LINGER2, on Linux
 )
 
 // optTCPInfo is TCP_INFO on Linux and TCP_CONNECTION_INFO on macOS. In both, the first byte is the
@@ -40,6 +41,9 @@ const (
 	// With its own default values, a client that reads nothing would take some megabytes.
 	tcpReceiveBuffer = 16 << 10
 	tcpSendBuffer    = 16 << 10
+	// tcpFinWait is how many seconds the system waits for the other side to close a connection that
+	// it has closed, after all was received: FIN-WAIT-2. Its own value is 60.
+	tcpFinWait = 10
 )
 
 // openUDP opens a UDP socket that tells to which address each message came.
@@ -77,12 +81,15 @@ func openUDP(ctx context.Context, addr netip.AddrPort) (*net.UDPConn, error) {
 // openTCP opens a TCP socket. Its connections have the same options, and no keep-alive, since none
 // is open without use for long. The system gives up a client that takes no data for the time of
 // unread: the limits of the connections end with the process, and without them the system would keep
-// the last answers for minutes.
+// the last answers for minutes. And it soon forgets a connection that the client never closes, which
+// has no data and is no longer in those limits. One that the client does close is in TIME-WAIT for 60
+// seconds, whatever the options.
 func openTCP(ctx context.Context, addr netip.AddrPort, unread time.Duration) (*net.TCPListener, error) {
 	lc := net.ListenConfig{KeepAlive: -1, Control: func(_, _ string, raw syscall.RawConn) error {
 		return control(raw, func(fd int) error {
 			if runtime.GOOS == "linux" {
 				_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, optUserTimeout, int(unread.Milliseconds()))
+				_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, optLinger2, tcpFinWait)
 			}
 			if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, tcpReceiveBuffer); err != nil {
 				return err
@@ -115,11 +122,17 @@ func sendRest(c *net.TCPConn) error {
 	}
 	var failed error
 	err = raw.Write(func(fd uintptr) bool {
-		var info int
-		info, failed = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, optTCPInfo)
-		return failed != nil || !isSending(info&0xff)
+		var state int
+		state, failed = tcpState(int(fd))
+		return failed != nil || !isSending(state)
 	})
 	return errors.Join(err, failed)
+}
+
+// tcpState returns the state of a connection, whose numbers are the ones of the system.
+func tcpState(fd int) (int, error) {
+	info, err := syscall.GetsockoptInt(fd, syscall.IPPROTO_TCP, optTCPInfo)
+	return info & 0xff, err
 }
 
 // isSending reports whether, in a state of a connection whose end was sent, the other side has not

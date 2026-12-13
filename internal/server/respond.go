@@ -264,7 +264,7 @@ func (a *answer) resolve(zones *dns.Zones, zone *dns.Zone) Reply {
 	if a.add(section, &r) {
 		return a.truncated()
 	}
-	switch err := r.AddAdditional(&a.b); {
+	switch err := r.AddAdditional(&a.b, a.tcp); {
 	case errors.Is(err, dns.ErrNoSpace) && a.tcp:
 		// The client has no larger transport to ask over, but it can go on with the servers and
 		// the addresses that fit. TC says that there are more (RFC 9471, section 3.1).
