@@ -57,7 +57,8 @@ Regras:
 - De 1 a 1000 itens e até 1 MB. Tem identidade do servidor de origem, número de sequência daquele servidor, autor,
   origem (web, API, MCP, DNS UPDATE, CLI), hora e itens com valor anterior e novo.
 - Todos os itens de um lote recebem a mesma versão.
-- Antes de gravar, o lote é validado como um todo contra a zona resultante.
+- Antes de gravar, o lote é validado como um todo contra a zona resultante. Ele é recusado só pelos problemas que
+  introduz; os que a zona já tinha, por edições simultâneas, viram aviso.
 - O histórico é formado pelos lotes guardados.
 
 ### Edição concorrente

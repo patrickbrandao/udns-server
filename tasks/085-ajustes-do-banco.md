@@ -6,7 +6,7 @@ reservada-em:
 papel: dados
 fase: F1
 spec: specs/007-armazenamento.md
-depende-de: ["076"]
+depende-de: ["077"]
 arquivos: [internal/store/, docs/storage.md, CHANGELOG.md]
 ---
 
@@ -14,7 +14,7 @@ arquivos: [internal/store/, docs/storage.md, CHANGELOG.md]
 
 ## O que fazer
 
-Achados baixos da revisão da 081 (`12bc8ab`, aprovada).
+Achados baixos da revisão da 081 (`12bc8ab`, aprovada):
 
 1. **Cabeçalho com versão de escrita ou leitura desconhecida** (bytes 18 e 19 diferentes de 1 e 2): o banco abre e só falha na
    primeira gravação. Recusar no início com `ErrCorrupt`, lendo o arquivo antes de existir conexão SQLite no processo.
@@ -31,7 +31,7 @@ Achados baixos da revisão da 081 (`12bc8ab`, aprovada).
    - `TestCommitSyncFails` nunca contém a transação: injetar a falha só no `fsync`, ou dizer a limitação no comentário;
    - conferir de novo o alvo do descritor logo antes de cada troca (`sync_linux_test.go:16`).
 
-Se a 076 já tiver mudado alguma dessas linhas, confira se o achado ainda vale.
+Se a 076 ou a 077 já tiver mudado alguma dessas linhas, confira se o achado ainda vale.
 
 ## Critérios de aceite
 

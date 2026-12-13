@@ -1,8 +1,8 @@
 ---
 id: "074"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agente dns (opus)
+reservada-em: 2026-12-13
 papel: dns
 fase: F1
 spec: specs/005-protocolo-dns.md
@@ -23,6 +23,8 @@ Escuta em IPv4 e IPv6 nos endereços da configuração, separada da resposta (qu
 - O custo de ler uma mensagem hostil conta como abuso: recusar cedo com a função da 082, antes de ler o corpo.
 - Buffers reaproveitados nunca mudam enquanto uma mensagem lida deles está em uso.
 - Encerramento dentro do prazo da specs/016. A ligação em `cmd/` é da F2.
+- A segunda leitura de uma mensagem cara usa uma tabela de 32 KB e faz a pilha da goroutine crescer para 64 KB. Com 1000
+  conexões hostis, são cerca de 64 MB. Ler em um número fixo de goroutines, ou limitar de outra forma (revisão da 082).
 
 ## Critérios de aceite
 

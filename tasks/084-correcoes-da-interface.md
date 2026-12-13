@@ -1,8 +1,8 @@
 ---
 id: "084"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agente web (opus)
+reservada-em: 2026-12-13
 papel: web
 fase: F1
 spec: specs/011-interface-web.md

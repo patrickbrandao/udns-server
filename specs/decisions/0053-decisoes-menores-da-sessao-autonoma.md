@@ -210,6 +210,17 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   dele a resposta é FORMERR. As RFCs não fixam isso. Motivo: sem limite, uma mensagem de 64 KB custava cerca de 14 ms de
   CPU. Nenhuma das cerca de 1.100 mensagens reais de BIND, NSD, Knot e PowerDNS testadas passou dele. Rever se uma
   mensagem legítima for recusada.
+- **Respostas (2026-12-13, tarefa 073):** no máximo 8 CNAME por resposta; `TC` sempre sem registros; RFC 9471 para o
+  glue; alvo de CNAME em outra zona hospedada aqui não é seguido. As RFCs deixam cada ponto em aberto ou o permitem. Rever
+  se a comparação com outros servidores mostrar cliente prejudicado.
+- **Edição em zona já inconsistente (2026-12-13, tarefa 073):** uma edição é recusada só pelos problemas que ela introduz
+  (specs/007). Motivo: edições simultâneas podem criar um problema, e a regra antiga travaria toda edição da zona,
+  inclusive a renovação de certificado. Rever na F2, com a API.
+- **TSIG (2026-12-13, tarefa 072):** a specs/013 lista só HMAC-SHA-256 e HMAC-SHA-512, e a RFC 8945 manda também ter
+  HMAC-SHA-1, cujo uso ela mesma desaconselha. Vale a spec: HMAC-SHA-1 recebe BADKEY. O segredo tem ao menos o tamanho do
+  hash, o que a RFC só recomenda. MAC truncado é aceito a partir da metade. Vale a menor tolerância entre a do cliente e
+  300 s. A resposta distingue chave desconhecida de assinatura errada, como a RFC manda, e isso permite descobrir nomes
+  de chave. Rever se um cliente ACME usado só tiver HMAC-SHA-1.
 - **Item recebido que não valida (2026-12-13, revisão da 083):** um lote de outro servidor nunca é recusado por causa da
   validação dos registros; o item é guardado, repassado e fica inativo, com aviso (specs/008). Motivo: versões vizinhas
   convivem no grupo (D-0034), e recusar faria os servidores divergirem. Rever se o teste de sincronização da F3 mostrar

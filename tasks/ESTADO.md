@@ -11,6 +11,10 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 076 entregue (4ca7734): itens com versão, lotes e histórico; mesmo estado final em 448 ordens de chegada nos testes entregues. Para a F2: hash de senha, hash de token e e-mail vão em `Private`, nunca em `Data`, que aparece no histórico; restauração com `History`, `ZoneAt` e `Commit`; decidir maiúsculas no nome da conta. Para a F4: a marca de exclusão só sai quando todos confirmarem.
+- 2026-12-13: tarefa 073 entregue (0fbbfbc): zona imutável em memória e resposta às consultas; busca em 50 mil registros em 0,43 µs de CPU, sem alocação (medido pelo implementador).
+- 2026-12-13: tarefa 069 no `main` (9d07b6a): cache do Go da verificação em `.cache/check-cache/` da pasta principal, com limite de 4 GiB. Falta o relatório.
+- 2026-12-13: tarefa 072 entregue (cbca3d3): TSIG conferido e assinado, com 13 trocas reais de `dig` e `nsupdate` como vetores.
 - 2026-12-13: tarefa 082 entregue (2055c1b): leitura de mensagem com limite de trabalho; a pior de 64 KB caiu de 15 ms para 1,1 ms de CPU (medido pelo implementador). `CheckHeader` recusa pelo cabeçalho.
 - 2026-12-13: tarefa 083 entregue (037e825): conjunto de registros imutável, `ech` aceito, só ASCII nos nomes de tipo. Os dados se leem por `Records()` ou `AddTo`.
 - 2026-12-13: tarefa 081 entregue (12bc8ab): a 075 voltou, corrigida. Nada o abre ainda: a ligação com `serve`, o registro de `Warnings()` e `WritesStopped()` na saúde são da F2, papel `api`. Achado a tratar: byte 18 do cabeçalho do banco acima de 2 só falha na primeira gravação, e deveria impedir o início.
@@ -89,16 +93,23 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 069 | revisor | em andamento (caches da verificação; prioridade) |
-| 073 | dns | em andamento (zona em memória e resposta às consultas) |
-| 076 | dados | em andamento (versões, lotes e histórico) |
-| 072 | dns | em andamento (TSIG) |
+| 074 | dns | em andamento (escuta UDP e TCP) |
+| 084 | web | em andamento (correções da interface) |
+| 077 | dados | em andamento (zonas em memória; validação única) |
+| 086 | dns | em andamento (ajustes do limite de leitura) |
 
 ## Revisões pendentes
 
-- 082 (commit 2055c1b): revisão em andamento desde 2026-12-13.
+- 073 (commit 0fbbfbc): revisão em andamento desde 2026-12-13.
+- 076 (commit 4ca7734): revisão em andamento desde 2026-12-13.
+- 069 (commit 9d07b6a): a despachar depois do relatório.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 072: aprovada com 1 médio e 4 baixos (tarefa 087). Nenhum forjamento em cerca de 40 casos por algoritmo, nem em 2,5 milhões de execuções de fuzzing com um assinador à parte; o segredo não apareceu em nenhuma saída. Interoperou com BIND 9.10.6, BIND 9.20.30 e dnspython nos dois sentidos, salvo MAC truncado com o 9.20.30 (o médio).
+
+Revisão da 082: aprovada com 1 médio e 4 baixos (tarefa 086; o da pilha foi para a 074). O médio: um UPDATE raro, mas válido, é recusado. Pior mensagem medida pelo revisor: 0,94 ms em 64 KB e 18,8 µs em 1232 bytes, de cerca de 60 formas próprias. Comparação com a versão anterior em 40 mil mensagens e 1,8 milhão de execuções de fuzzing, sem falha.
 
 Revisão da 083: aprovada com 5 baixos, repassados à 073, que altera os mesmos arquivos. 41 registros HTTPS reais com `ech` aceitos; 2,4 milhões de execuções de fuzzing sem falha.
 
@@ -277,7 +288,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Prioridade: 069 (caches). Em paralelo: 072 (dns, TSIG), 076 (dados) e 073 (dns), que veio antes da 084 por estar no caminho da 077 e da 080. Nas próximas vagas: 084 (web) e 074 (dns, livre, mas divide `internal/server` com a 073); depois da 076, a 085 (dados); as demais (077, 079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em paralelo: 074 (dns), 077 (dados), 084 (web) e 086 (dns). Na próxima vaga: 087 (dns). Depois da 077, a 085 (dados), com o que vier da revisão da 076; as demais (079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -305,6 +316,22 @@ Levantado pela 078. A tarefa do `openapi.yaml` decide cada ponto, como decisão 
 10. Convenções: `@` para o topo da zona, nomes relativos, alvos completos com ponto final, serial definido pelo servidor,
     papéis em inglês. Avisar quando um TXT sem aspas vira várias strings (revisão da 071).
 
+## Para a F3: DNS UPDATE com TSIG (da 072)
+
+- Ordem: `Unpack`, `VerifyTSIG`, e só então `Records`.
+- Repetição: `VerifyTSIG` não guarda estado. Guardar por chave a maior `Time()` e os `Digest()` daquele instante, e
+  responder BADTIME com `Repeated()`. Não usar o ID nem o MAC recebido, que podem mudar sem invalidar a mensagem. A
+  conferência e a gravação são atômicas por chave, e o número de `Digest()` por instante tem limite.
+- Decidir, sobre a repetição: pedidos legítimos fora de ordem (dois clientes com a mesma chave); reenvio do mesmo pacote
+  pelo `nsupdate`, que receberia BADTIME depois de a alteração ser aplicada (guardar a resposta por `Digest()`?); depois de
+  reiniciar, recusar horas anteriores ao início; mensagem capturada e enviada a outro servidor do grupo em até 300 s, que
+  pode refazer uma alteração desfeita. O último ponto é de segurança: não aceitar sem medir o efeito.
+- O custo de conferir é de 1,3 µs em 148 bytes e 47 a 84 µs em 64 KB; o limite de taxa deve contar com isso.
+- `Builder.Reserve(ts.Len())` logo depois de `Reset`. Se a resposta assinada não couber: só pergunta e TSIG, com `TC`. Com
+  nomes perto de 255 bytes nem isso cabe em 512 bytes; decidir o que omitir.
+- Consulta comum (QUERY) com TSIG hoje é respondida sem conferir nem assinar. Conferir e assinar também, como manda a RFC
+  8945.
+
 ## Pendências
 
 Ver [PENDENCIAS.md](PENDENCIAS.md).
@@ -319,6 +346,8 @@ Nenhuma ainda. O ciclo de auditoria começa depois da F7 (D-0052).
 
 ## Convenções da sessão
 
+- Agrupar os commits de `tasks/` e enviá-los quando nenhuma entrega estiver em envio: cada avanço do `main` obriga a entrega
+  a repetir o `make check` inteiro (a 072 repetiu 7 vezes).
 - Reserva: a sessão principal marca a tarefa `em-andamento`, faz commit e envia; depois despacha o sub-agente.
 - Implementador: `model: opus`, `effort: high`, worktree. Revisor: `model: fable`, `effort: medium`.
 - Entrega: `git fetch origin && git rebase origin/main`, `make check` inteiro, `git push origin $(git rev-parse HEAD):main`, sem criar commits enquanto o envio roda.

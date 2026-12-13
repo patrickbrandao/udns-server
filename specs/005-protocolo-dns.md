@@ -61,6 +61,9 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - `RA` fica sempre desligado, e `RD` é copiado da consulta.
 - As letras do nome na resposta repetem as da consulta.
 - Versão do software não é revelada por consulta DNS.
+- São seguidos até 8 CNAME por resposta. Em laço ou excesso, a resposta é NOERROR com o que já foi reunido.
+- Glue interno à delegação que não cabe liga `TC` (RFC 9471). Uma resposta com `TC` sai sem registros, o que reduz a
+  amplificação.
 - Também são malformadas: mais de uma pergunta (RFC 9619), bytes depois do último registro e nome com mais de 127
   ponteiros de compressão, OPT cujo dono não é a raiz escrita por extenso (RFC 6891) e mensagem cuja leitura passa do
   limite de trabalho, proporcional ao tamanho. O valor do limite está em `docs/dns.md`.
