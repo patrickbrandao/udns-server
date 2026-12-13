@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { errorMessage } from "../api/client";
+import { errorMessage, mayBeDone } from "../api/client";
 import type { Pages } from "../hooks/usePages";
 import type { Resource } from "../hooks/useResource";
 import { Data } from "./Data";
@@ -40,7 +40,7 @@ export function LoadError({
 export function ActionError({ title, error }: { title: string; error: unknown }) {
   if (error === undefined) return null;
   return (
-    <Notice tone="danger" alert title={title}>
+    <Notice tone="danger" alert title={mayBeDone(error) ? "It may have been done" : title}>
       <p>
         <Data sentence value={errorMessage(error)} />
       </p>

@@ -7,8 +7,8 @@ The light and dark themes follow the preference of the operating system. Times a
 with UTC beside them.
 
 > **The interface is a prototype.** Every screen works, but with simulated data: nothing you see is real, nothing you
-> change reaches a DNS server, and reloading the page starts again. A yellow notice says so at the top of every page, and
-> stays there when the page scrolls. It goes away when the screens use the API of the server.
+> change reaches a DNS server, and reloading the page starts again. A yellow notice says so at the top of every page. It
+> goes away when the screens use the API of the server.
 
 ## Trying the prototype
 
@@ -41,20 +41,26 @@ A page that your role does not open, or a zone that you cannot see, shows no dat
 found. This keeps the screens clear; what protects the data is the API, which checks each request.
 
 The state of the server appears at the top of every page when there is something to say: it does not answer, it is
-isolated, its data is late, or an administrator turned on query logging or debug mode. It also stays there when the page
-scrolls. What administrators turned on is folded in one line when there is another notice, so that all of them fit on a
-small phone: **Details** opens it, also with the keyboard.
+isolated, its data is late, or an administrator turned on query logging or debug mode. What administrators turned on is
+folded in one line when there is another notice, so that all of them fit on a small phone: **Details** opens it, also
+with the keyboard.
 
-On a screen with less than 400 pixels of height, as the one of a page enlarged to 400%, the notices and the bar of
-pending changes would leave no room for the page. There they stay in their places, at the top and at the end of the
-page, and scroll with it.
+The notices, and the bar of pending changes at the bottom, stay on the screen when the page scrolls, as long as they
+leave to the page at least 40% of the height of the screen, and never less than 192 pixels (more with larger letters).
+When they would leave less, as on a small phone with several notices and a change that waits, or on a page enlarged to
+400%, they scroll with the page: the notices are at its top and the bar is at its end. There the bar, and the review of
+the changes before they are saved, say in one line that the server is isolated or that its data is late.
 
 ### When something goes wrong
 
 An error appears in the page, beside what it is about, and what you typed stays in the form. That is also so for an
 answer that is not what the interface asked for, such as the page of a proxy or a list without its items. An error text
-longer than 1000 characters is cut. When the server refuses because there were too many requests, the message says when
-to try again, if the server told it.
+longer than 1000 characters is cut, and of a long list of errors only the first 100 appear, with how many are left. When
+the server refuses because there were too many requests, the message says when to try again, if the server told it.
+
+When the server accepts a change and its answer cannot be read, the page says that the change may have been made, and not
+that it was not: reload the page to see what is there before you try again. The secret of an API token or of a TSIG key
+created in that way is lost. Remove the token or the key, if it is there, and create another one.
 
 If a page cannot be shown at all, the menu, the notices and the pending changes of the zone stay, and **Try again**
 draws it once more.
@@ -139,8 +145,9 @@ also follows the main flows, with some of their errors. It fails on:
 
 - a content security policy violation, a console error or a request to another origin;
 - an accessibility violation found by axe-core, including color contrast, or a control smaller than 24 by 24 pixels;
-- horizontal scrolling, or a notice that leaves the screen when the page scrolls;
-- a notice or the bar of pending changes that takes room from the page on a screen of 320 by 256 or 320 by 200 pixels;
+- horizontal scrolling;
+- notices and a bar of pending changes that leave the screen when there is room for them, or that stay when there is not,
+  tried on eight screens from 320 by 200 to 360 by 800 pixels, or a message in the corner over that bar;
 - a control that the Tab key does not reach, whose focus cannot be seen, or that something covers while it has it;
 - a time without UTC beside it;
 - an action that is missing for who has it, or that the API would refuse to who sees it;
@@ -175,10 +182,18 @@ is an error of types, or of lint in a template or when it is added to a string. 
 
 `raw` gives the type `Raw`, which is neither a string nor something that React draws. A variable, another name in the
 import, `.trim()`, a condition or a sum do not change that: each of them is refused by the types or by ESLint.
-`JSON.stringify` of a value with such a text in it gives `Raw` too. `exact` gives a string, which nothing keeps off the
-page, so only the files listed in `web/eslint.config.js` may import it. These rules find mistakes; they do not stop who
-goes around them on purpose, with a type assertion or a computed name. `web/src/forms.test.ts` has the forms that are
-refused and the ones that are accepted.
+`JSON.stringify` and `String.raw` of a value with such a text in it give `Raw` too, `Object.values` and `Object.entries`
+keep the type of what is inside, and ESLint refuses `String` handed to another function, as in `map(String)`, and the
+windows of the browser, as `alert`. `exact` gives a string, which nothing keeps off the page, so only the files listed
+in `web/eslint.config.js` may import it. `web/src/forms.test.ts` has the forms that are refused and the ones that are
+accepted.
+
+These rules find mistakes; they do not stop who goes around them on purpose. Nothing refuses a text that goes through:
+
+- a type assertion, or a value of type `any` or `unknown`, also as JSON: `JSON.stringify(x as unknown)` is a string;
+- `String` called in another way, as `String.call(null, name)` or `globalThis.String(name)`;
+- a function of the language or of a library that takes any value and gives a string, as `Array.prototype.join.call`,
+  or that shows it outside the page, as `console.log`.
 
 When the types come from `openapi.yaml`, its free texts must keep the type `Untrusted`. What comes from the address of
 the page is a string for the compiler: show it with `<Data>` too.
@@ -191,8 +206,11 @@ of running it as code: `eval` and `new Function`.
 The type of an answer is only a promise until somebody checks it. `web/src/api/shapes.ts` has one check for each type of
 `web/src/api/types.ts`, and it is the only place that has them. Every function of `web/src/api/client.ts` names the
 check of its answer. One that does not pass it, such as `null`, a list without `items` or an empty answer where a list
-is expected, becomes the error `foreign_answer`, which the page shows like any other. The compiler refuses a check that
-forgets a field. What the interface does not know, besides the fields that it needs, is ignored.
+is expected, becomes the error `foreign_answer`, which the page shows like any other, or `unreadable_result` when it
+answers a change that the server accepted. A request that is not a `GET` and changes nothing says so with `harmless`.
+The compiler refuses a check that forgets a field. An instant is accepted only as RFC 3339 writes it, with its time
+zone, as in `2026-12-13T10:00:00Z` or `2026-12-13T07:00:00.5-03:00`, whatever else the browser would understand. What
+the interface does not know, besides the fields that it needs, is ignored.
 
 An error that escapes while a page is drawn stays inside the frame: see `contained` in `web/src/routes.tsx`.
 

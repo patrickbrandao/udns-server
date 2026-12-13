@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Navigate, Outlet, useLocation } from "react-router";
 import { NotFoundPage } from "../pages/NotFoundPage";
 import { useSession } from "../session/context";
@@ -9,6 +9,7 @@ import { UnsavedProvider } from "../ui/UnsavedProvider";
 import { AccountWait } from "./AccountWait";
 import { useIsGuarded, usePageHandle } from "./access";
 import { useExtras } from "./extras";
+import { Notices } from "./Notices";
 import { StatusSlotContext } from "./status";
 
 /**
@@ -45,7 +46,6 @@ export function Root() {
   const { pathname } = useLocation();
   const { bar } = useExtras();
   const previous = useRef(pathname);
-  const notices = useRef<HTMLDivElement>(null);
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   useFocusKeeper();
 
@@ -54,21 +54,6 @@ export function Root() {
     previous.current = pathname;
     pageTarget()?.focus();
   }, [pathname]);
-
-  // The notices take more or less lines: what has focus must never be behind them (styles.css).
-  useEffect(() => {
-    const element = notices.current;
-    if (element === null) return;
-    const root = document.documentElement;
-    const observer = new ResizeObserver(() => {
-      root.style.setProperty("--notices-height", `${String(element.offsetHeight)}px`);
-    });
-    observer.observe(element);
-    return () => {
-      observer.disconnect();
-      root.style.removeProperty("--notices-height");
-    };
-  }, []);
 
   return (
     <SessionProvider>
@@ -88,10 +73,10 @@ export function Root() {
           >
             Skip to content
           </a>
-          <div className="notices" ref={notices}>
+          <Notices>
             {bar}
             <div ref={setSlot} />
-          </div>
+          </Notices>
           <StatusSlotContext value={slot}>
             <Guard />
           </StatusSlotContext>

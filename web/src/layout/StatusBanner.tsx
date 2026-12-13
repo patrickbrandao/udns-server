@@ -8,8 +8,16 @@ import { Icon } from "../ui/Icon";
 import { Time } from "../ui/Timestamp";
 import { StatusSlotContext, useStatus } from "./status";
 
-/** What is wrong, in a sentence, and what it means. */
-function describe(status: Status): { problem: ReactNode; detail: string } | undefined {
+interface Description {
+  /** What is wrong, in a sentence. */
+  problem: ReactNode;
+  /** The same in a few words. */
+  brief: ReactNode;
+  /** What it means. */
+  detail: string;
+}
+
+function describe(status: Status): Description | undefined {
   const { state, peers_connected, peers_total, pending } = status;
   const server = <Data value={status.server} />;
   const batches = `${String(pending)} ${pending === 1 ? "batch" : "batches"}`;
@@ -21,6 +29,7 @@ function describe(status: Status): { problem: ReactNode; detail: string } | unde
             {server} is isolated: it reaches none of the other {peers_total} servers.
           </>
         ),
+        brief: <>{server} is isolated.</>,
         detail:
           "It still answers queries and accepts changes, which reach the others when the connection returns.",
       };
@@ -31,6 +40,7 @@ function describe(status: Status): { problem: ReactNode; detail: string } | unde
             {server} is delayed: {batches} to send or receive.
           </>
         ),
+        brief: <>{server} is delayed.</>,
         detail: "What you see may be older than on another server.",
       };
     case "partial":
@@ -40,11 +50,17 @@ function describe(status: Status): { problem: ReactNode; detail: string } | unde
             {server} reaches {peers_connected} of the other {peers_total} servers.
           </>
         ),
+        brief: (
+          <>
+            {server} reaches {peers_connected} of {peers_total} servers.
+          </>
+        ),
         detail: "Changes reach the missing ones later.",
       };
     case "waiting":
       return {
         problem: <>{server} is still making its first copy.</>,
+        brief: <>{server} is making its first copy.</>,
         detail: "It answers no queries until it ends.",
       };
     case "synchronized":
@@ -92,10 +108,32 @@ function Folded({ tone, icon, summary, children }: FoldedProps) {
 }
 
 /**
+ * The same in one line, beside what is about to be saved. Only for a screen where the notices
+ * scroll with the page, and may be out of it: the style sheet hides the line on the others.
+ */
+export function ServerState() {
+  const { status, failure } = useStatus();
+  const brief =
+    failure === "no_answer"
+      ? "The server is not answering."
+      : failure === "error"
+        ? "The server could not tell its state."
+        : status && describe(status)?.brief;
+  if (brief === undefined) return null;
+  const danger = failure !== undefined || status?.state === "isolated";
+  return (
+    <p className={`status server-state status-${danger ? "danger" : "warning"}`}>
+      <Icon name={failure === undefined ? "warning" : "danger"} />
+      <span>{brief}</span>
+    </p>
+  );
+}
+
+/**
  * Permanent notices about the server that answers (specs/011). They cannot be dismissed, and
- * stay on the screen at any width. What they mean is folded, to leave room for the page, and so
- * is what administrators turned on when there is anything else to say: on a small phone that
- * many notices would not fit, and the last one would be out of the screen.
+ * stay on the screen when it has room for them (see bars.ts). What they mean is folded, to leave
+ * room for the page, and so is what administrators turned on when there is anything else to say:
+ * on a small phone that many notices would not fit.
  */
 export function StatusBanner() {
   const { status, failure } = useStatus();

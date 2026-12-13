@@ -1,5 +1,6 @@
 import { isRouteErrorResponse, useRouteError } from "react-router";
 import { useExtras } from "../layout/extras";
+import { Notices } from "../layout/Notices";
 
 /**
  * Shown when the layout fails to render, or a page outside it: what fails inside is shown there
@@ -15,7 +16,7 @@ export function ErrorPage() {
   return (
     <>
       <title>Error · udns-server</title>
-      <div className="notices">{notice}</div>
+      <Notices>{notice}</Notices>
       <main id="main" className="site-main">
         <h1>Something went wrong</h1>
         <p>{detail}</p>

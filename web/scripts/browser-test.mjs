@@ -12,7 +12,7 @@
 //   - any content security policy violation, console error or request to another origin;
 //   - any accessibility violation found by axe-core, including color contrast (WCAG AA);
 //   - horizontal scrolling;
-//   - notices or pending changes that take room from the page on a very short screen;
+//   - notices and pending changes that leave the screen with room for them, or stay without it;
 //   - a control that Tab does not reach, that does not show its focus or that is covered;
 //   - an address, a person or a control without a rule in browser/screens.mjs, an action that
 //     is missing or one on the screen that the API would refuse to the account;

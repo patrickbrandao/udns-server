@@ -157,29 +157,75 @@ async function runAxe(page) {
   });
 }
 
-/** Below this height nothing is fixed on the screen: see `.notices` in src/styles.css. */
-const shortest = 400;
+/** What the page keeps of a screen of this height, at least, for the bars to stay: see styles.css. */
+const pageRoom = (height) => Math.max(192, 0.4 * height);
+
+/** What is wrong with the bars on a screen with room for them: they are on it, wherever the page is. */
+async function checkFixedBars(page) {
+  const found = await page.evaluate(() => {
+    const before = scrollY;
+    const bar = document.querySelector(".notices");
+    const open = bar.querySelector("details[open], [data-opened]") !== null;
+    const hidden = new Set();
+    for (const y of [document.documentElement.scrollHeight, 0]) {
+      scrollTo(0, y);
+      for (const element of document.querySelectorAll(
+        ".prototype strong, .notices .status, .pending button",
+      )) {
+        // What is opened may be longer than their part of the screen, which scrolls by itself.
+        if (open && bar.contains(element))
+          bar.scrollTop += element.getBoundingClientRect().top - bar.getBoundingClientRect().top;
+        const box = element.getBoundingClientRect();
+        const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        if (at === null || !(element.contains(at) || at.contains(element)))
+          hidden.add(element.textContent);
+      }
+    }
+    scrollTo(0, before);
+    bar.scrollTop = 0;
+    const height = (selector) =>
+      document.querySelector(selector)?.getBoundingClientRect().height ?? 0;
+    return {
+      hidden: [...hidden],
+      open,
+      notices: height(".notices"),
+      pending: height(".pending"),
+      repeated: document.querySelector(".server-state")?.checkVisibility() ?? false,
+    };
+  });
+  const { height } = page.viewportSize();
+  const problems = found.hidden.map((name) => `"${name}" leaves the screen`);
+  // More on the smallest phones, and when somebody opens the details, which fold again.
+  const limit = found.open ? 0.6 : height < 600 ? 0.45 : 0.35;
+  if (found.notices / height > limit)
+    problems.push(`the notices take ${Math.round((found.notices / height) * 100)}% of the screen`);
+  const free = height - found.notices - found.pending;
+  if (free < pageRoom(height) - 1) problems.push(`the bars leave only ${Math.round(free)}px`);
+  if (found.repeated) problems.push("the state of the server is twice on the screen");
+  return problems;
+}
 
 /**
- * On a very short screen, as the one of a page enlarged to 400%, the notices and the pending
- * changes scroll with the page: they are all there, and leave the whole screen to it.
+ * The same on a screen without room for them, as the one of a page enlarged to 400%: the notices
+ * and the pending changes scroll with the page, are all there, and leave the whole screen to it.
  */
-async function checkShortScreen(page, label) {
-  const problems = await page.evaluate(() => {
-    if (document.querySelector(".overlay") !== null) return [];
-    const found = [];
+async function checkScrollingBars(page) {
+  const found = await page.evaluate(() => {
+    const problems = [];
     const before = scrollY;
     const name = (element) => element.textContent.trim().slice(0, 40);
     const part = (element) => {
       const { top, bottom } = element.getBoundingClientRect();
       return Math.max(0, Math.min(bottom, innerHeight) - Math.max(top, 0)) / innerHeight;
     };
-    for (const element of document.querySelectorAll(".prototype strong, .notices .status")) {
+    for (const element of document.querySelectorAll(
+      ".prototype strong, .notices .status, .pending .status, .pending button",
+    )) {
       element.scrollIntoView({ block: "center" });
       const box = element.getBoundingClientRect();
       const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
       if (at === null || !(element.contains(at) || at.contains(element)))
-        found.push(`"${name(element)}" cannot be brought to the screen`);
+        problems.push(`"${name(element)}" cannot be brought to the screen`);
     }
     // The middle of the page, where none of them belongs.
     const main = document.getElementById("main").getBoundingClientRect();
@@ -187,45 +233,50 @@ async function checkShortScreen(page, label) {
       scrollTo(0, scrollY + main.top + main.height / 2);
       for (const element of document.querySelectorAll(".notices, .pending")) {
         if (part(element) > 0)
-          found.push(`"${name(element)}" takes ${Math.round(part(element) * 100)}% of the screen`);
+          problems.push(
+            `"${name(element)}" takes ${Math.round(part(element) * 100)}% of the screen`,
+          );
       }
     }
     scrollTo(0, before);
-    return found;
+    const height = (selector) =>
+      document.querySelector(selector)?.getBoundingClientRect().height ?? 0;
+    return {
+      problems,
+      open: document.querySelector(".notices details[open], [data-opened]") !== null,
+      bars: height(".notices") + height(".pending-bar"),
+    };
   });
-  for (const problem of problems) fail(`${label}: ${problem}`);
+  const { height } = page.viewportSize();
+  const free = height - found.bars;
+  if (!found.open && free > pageRoom(height) + 1)
+    found.problems.push(`the bars scroll, although they would leave ${Math.round(free)}px`);
+  return found.problems;
 }
 
-/** The notices are on the screen wherever the page is, and leave most of it to the page. */
-async function checkNotices(page, label) {
-  if (page.viewportSize().height < shortest) {
-    await checkShortScreen(page, label);
-    return;
-  }
-  const found = await page.evaluate(() => {
-    // Behind a dialog everything is dimmed, and on a phone the dialog takes the whole screen.
-    if (document.querySelector(".overlay") !== null) return null;
-    const before = scrollY;
-    scrollTo(0, document.documentElement.scrollHeight);
-    const hidden = [".prototype strong", ".notices .status"].flatMap((selector) =>
-      [...document.querySelectorAll(selector)].filter((element) => {
-        const box = element.getBoundingClientRect();
-        const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-        return at === null || !(element.contains(at) || at.contains(element));
-      }),
-    );
-    const { height } = document.querySelector(".notices").getBoundingClientRect();
-    const names = hidden.map((element) => element.textContent);
-    scrollTo(0, before);
-    const open = document.querySelector(".notices details[open]") !== null;
-    return { names, open, part: height / innerHeight };
-  });
-  for (const name of found?.names ?? []) fail(`${label}: "${name}" leaves the screen`);
-  // More on the smallest phones, and when somebody opens the details, which fold again.
-  const limit = found?.open ? 0.6 : page.viewportSize().height < 600 ? 0.45 : 0.35;
-  if (found !== null && found.part > limit) {
-    fail(`${label}: the notices take ${Math.round(found.part * 100)}% of the screen`);
-  }
+/** Waits until what depends on the size of the window, or of a part of the page, was drawn again. */
+export function drawn(page) {
+  return page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  );
+}
+
+/** Whether the bars stay on the screen, undefined behind a dialog, where everything is dimmed. */
+export function barsStay(page) {
+  return page.evaluate(() =>
+    document.querySelector(".overlay") === null
+      ? getComputedStyle(document.querySelector(".notices")).position === "sticky"
+      : undefined,
+  );
+}
+
+/** The notices and the pending changes are where they can be read, and leave room to the page. */
+export async function checkBars(page, label) {
+  await drawn(page);
+  const stay = await barsStay(page);
+  if (stay === undefined) return;
+  const problems = await (stay ? checkFixedBars(page) : checkScrollingBars(page));
+  for (const problem of problems) fail(`${label}: ${problem}`);
 }
 
 /** Every time is in the zone of the browser, with UTC beside it (specs/011). */
@@ -330,7 +381,7 @@ export async function inspect(page, label, { buttons = true } = {}) {
   if ((await page.getByText("Prototype with simulated data.").count()) !== 1) {
     fail(`${label}: the notice of simulated data is missing`);
   }
-  await checkNotices(page, label);
+  await checkBars(page, label);
   await checkTimes(page, label);
   await checkTargets(page, label);
 
@@ -359,6 +410,8 @@ export async function inspect(page, label, { buttons = true } = {}) {
  * show it, and not be covered by something else while it has it.
  */
 export async function checkTabOrder(page, label) {
+  // The window may have just got another size, and the bars move when the page is drawn again.
+  await drawn(page);
   await page.evaluate(() => {
     window.__reached = new Set();
     document.activeElement?.blur();

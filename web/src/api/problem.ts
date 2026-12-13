@@ -10,12 +10,16 @@ import type { Conflict, Problem, ProblemItem } from "./types";
 /** The longest text of an error that is shown: the rest would push the page out of the screen. */
 const longest = 1000;
 
+/** The most errors about the parts of a request that are read. */
+const most = 100;
+
 /** A text to show, not too long, or undefined when there is nothing in it to read. */
 function readText(value: unknown): Untrusted | undefined {
   if (!isText(value) || value.trim() === "") return undefined;
   if (value.length <= longest) return untrusted(value);
   // Not in the middle of a character, which would then look like something hidden.
-  return untrusted(`${value.slice(0, longest).replace(/[\p{M}\p{Cf}\p{Cs}\s]+$/u, "")}…`);
+  const start = value.slice(0, longest).replace(/[\p{M}\p{Cf}\p{Cs}\s]+$/u, "");
+  return start === "" ? undefined : untrusted(`${start}…`);
 }
 
 function readItem(value: unknown): ProblemItem[] {
@@ -24,6 +28,15 @@ function readItem(value: unknown): ProblemItem[] {
   const detail = readText(value.detail);
   if (detail === undefined) return [];
   return [{ index: isNumber(index) ? index : null, field: isText(field) ? field : null, detail }];
+}
+
+/** The first ones, and how many are not there: the next attempt brings them. */
+function readItems(values: unknown[]): ProblemItem[] {
+  const items = values.slice(0, most).flatMap(readItem);
+  const rest = values.length - most;
+  if (rest <= 0) return items;
+  const detail = untrusted(`Errors not shown here: ${String(rest)}.`);
+  return [...items, { index: null, field: null, detail }];
 }
 
 function readConflict(value: unknown): Conflict[] {
@@ -52,7 +65,7 @@ export function readProblem(body: unknown, status: number): Problem | undefined 
     ...(detail === undefined ? {} : { detail }),
     status,
     code: isText(code) ? code : "unknown",
-    ...(Array.isArray(errors) ? { errors: errors.flatMap(readItem) } : {}),
+    ...(Array.isArray(errors) ? { errors: readItems(errors) } : {}),
     ...(Array.isArray(conflicts) ? { conflicts: conflicts.flatMap(readConflict) } : {}),
   };
 }
@@ -60,6 +73,7 @@ export function readProblem(body: unknown, status: number): Problem | undefined 
 /** When to try again, in words, from the header `Retry-After`: seconds, or a date. */
 export function readRetry(headers: Headers): string | undefined {
   const value = headers.get("Retry-After")?.trim() ?? "";
+  if (!/^\d+$|^\w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d GMT$/.test(value)) return undefined;
   // A date is compared with the clock of who sent it, and not with the one of the browser.
   const sent = Date.parse(headers.get("Date") ?? "");
   const seconds = /^\d+$/.test(value)

@@ -14,6 +14,8 @@ import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff } from "../../ui/Diff";
 import { Checkbox, SelectField, TextField } from "../../ui/fields";
+import { followPending } from "../../layout/bars";
+import { ServerState } from "../../layout/StatusBanner";
 import { useNotify } from "../../ui/notifications";
 import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
@@ -356,25 +358,28 @@ export function RecordsPage() {
 
       {pending > 0 && (
         <section className="pending" aria-label="Pending changes">
-          <p role="status">
-            <strong>
-              {pending === 1 ? "1 pending change" : `${String(pending)} pending changes`}
-            </strong>
-          </p>
-          <div className="row">
-            <Button look="quiet" onPress={discardDrafts}>
-              Discard all
-            </Button>
-            <Button
-              onPress={() => {
-                setReviewing(true);
-              }}
-            >
-              Review
-            </Button>
-            <Button look="primary" isPending={save.pending} onPress={save.run}>
-              {save.pending ? "Saving…" : "Save changes"}
-            </Button>
+          <ServerState />
+          <div className="pending-bar" ref={followPending}>
+            <p role="status">
+              <strong>
+                {pending === 1 ? "1 pending change" : `${String(pending)} pending changes`}
+              </strong>
+            </p>
+            <div className="row">
+              <Button look="quiet" onPress={discardDrafts}>
+                Discard all
+              </Button>
+              <Button
+                onPress={() => {
+                  setReviewing(true);
+                }}
+              >
+                Review
+              </Button>
+              <Button look="primary" isPending={save.pending} onPress={save.run}>
+                {save.pending ? "Saving…" : "Save changes"}
+              </Button>
+            </div>
           </div>
         </section>
       )}

@@ -1,0 +1,75 @@
+/*
+ * The notices at the top and the pending changes at the bottom stay on the screen while the page
+ * scrolls, but only when they leave enough of it to the page. How much the two may take together
+ * is the height of `.bars-limit`, in styles.css, the only place that says it. Each part is
+ * followed from its `ref`, and everything else comes from the heights, whatever the width of the
+ * screen, the size of the letters and the notices that there are.
+ *
+ * What depends on the result is never part of what is measured, or the two would chase each other:
+ * the notices have their own height below, also when the screen shows only a part of them, and the
+ * line with the state of the server, which appears when they scroll, is outside the bar.
+ */
+
+type Part = "limit" | "notices" | "pending" | "message";
+
+const parts = new Map<Part, HTMLElement>();
+let observer: ResizeObserver | undefined;
+/** The height of the notices with nothing opened in them. */
+let folded = 0;
+
+function heightOf(element: Element | undefined): number {
+  return element?.getBoundingClientRect().height ?? 0;
+}
+
+/** What somebody opened in the notices. It goes away again, so it decides nothing. */
+const opened = "details[open] > :not(summary), [data-opened]";
+
+function arrange(): void {
+  const limit = heightOf(parts.get("limit"));
+  const notices = parts.get("notices");
+  const pending = heightOf(parts.get("pending"));
+  const whole = heightOf(notices);
+  const frame = notices?.parentElement;
+  // A scroll bar, there only while something is open, makes the lines shorter: it does not count.
+  if (frame?.clientWidth === frame?.offsetWidth) {
+    const extra = [...(notices?.querySelectorAll(opened) ?? [])].map(heightOf);
+    folded = extra.reduce((rest, height) => rest - height, whole);
+  }
+  const fixed = limit > 0 && folded + pending <= limit;
+  const most = limit - pending;
+  const root = document.documentElement;
+  root.toggleAttribute("data-fixed-bars", fixed);
+  const set = (name: string, height: number) => {
+    root.style.setProperty(name, `${String(height)}px`);
+  };
+  set("--notices-most", most);
+  set("--notices-height", fixed ? Math.min(whole, most) : 0);
+  set("--pending-height", fixed ? pending : 0);
+  set("--message-height", heightOf(parts.get("message")));
+}
+
+/** A `ref` that follows the height of this part while it is on the page. */
+function follow(part: Part) {
+  return (element: HTMLElement | null) => {
+    if (element === null) return;
+    observer ??= new ResizeObserver(arrange);
+    parts.set(part, element);
+    observer.observe(element);
+    // Now, and not in the next frame: nothing is drawn in the wrong place first.
+    arrange();
+    return () => {
+      observer?.unobserve(element);
+      if (parts.get(part) === element) parts.delete(part);
+      arrange();
+    };
+  };
+}
+
+/** Nothing to see: its height is the most that the bars may take. */
+export const followLimit = follow("limit");
+/** The content of the notices, inside of what scrolls. */
+export const followNotices = follow("notices");
+/** The bar with the pending changes. */
+export const followPending = follow("pending");
+/** The message in the corner, which goes above the bar. */
+export const followMessage = follow("message");

@@ -50,6 +50,17 @@ const hiddenImports = [
   },
 ];
 
+// Handed to somebody else to call, as in `map(String)`, it is not seen by the rule about what
+// becomes a string.
+const stringAsFunction = {
+  selector: [
+    "CallExpression > Identifier.arguments[name='String']",
+    "NewExpression > Identifier.arguments[name='String']",
+    "VariableDeclarator > Identifier.init[name='String']",
+  ].join(", "),
+  message: "Call it, as in (x) => String(x): the text of somebody else is refused there.",
+};
+
 export default defineConfig([
   globalIgnores(["dist", "coverage", "node_modules"]),
   {
@@ -73,7 +84,7 @@ export default defineConfig([
     // Text of records, names and errors comes from other people: it is never read as HTML.
     files: ["src/**/*.{ts,tsx}"],
     rules: {
-      "no-restricted-syntax": ["error", dataAsHtml],
+      "no-restricted-syntax": ["error", dataAsHtml, stringAsFunction],
     },
   },
   {
@@ -89,7 +100,7 @@ export default defineConfig([
     ],
     rules: {
       "@typescript-eslint/no-restricted-imports": ["error", { patterns: [simulated, exactText] }],
-      "no-restricted-syntax": ["error", dataAsHtml, ...hiddenImports],
+      "no-restricted-syntax": ["error", dataAsHtml, stringAsFunction, ...hiddenImports],
     },
   },
   {
@@ -111,6 +122,7 @@ export default defineConfig([
       "no-restricted-syntax": [
         "error",
         dataAsHtml,
+        stringAsFunction,
         ...hiddenImports,
         {
           selector: [
@@ -128,6 +140,11 @@ export default defineConfig([
   {
     // Text that becomes code: the policy of the page refuses it too, but only when it runs.
     rules: { "no-eval": "error", "no-new-func": "error" },
+  },
+  {
+    // The windows of the browser take any value, and write it without marks.
+    files: ["src/**/*.{ts,tsx}"],
+    rules: { "no-alert": "error" },
   },
   {
     files: ["**/*.{js,mjs}"],

@@ -46,9 +46,20 @@ export const isText = (value: unknown): value is string => typeof value === "str
 const isFree = (value: unknown): value is Untrusted => typeof value === "string";
 export const isNumber = (value: unknown): value is number => typeof value === "number";
 const isFlag = (value: unknown): value is boolean => typeof value === "boolean";
-/** An instant that the browser can read: the pages show it in two time zones. */
-const isInstant = (value: unknown): value is string =>
-  typeof value === "string" && !Number.isNaN(Date.parse(value));
+const instant =
+  /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3])(:[0-5]\d){2}(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+/**
+ * An instant of RFC 3339, with its time zone and on a day that exists. What else `Date` takes for
+ * one changes from browser to browser, and without the zone so does the instant. Without the
+ * second 60 and the small letters that the RFC also allows, which `Date` does not have to read.
+ */
+const isInstant = (value: unknown): value is string => {
+  if (typeof value !== "string") return false;
+  const [, year, month, day] = instant.exec(value) ?? [];
+  // The calendar repeats itself every 400 years, and `Date.UTC` takes the year 50 for 1950.
+  const last = new Date(Date.UTC(2000 + (Number(year) % 400), Number(month), 0)).getUTCDate();
+  return Number(day) <= last;
+};
 /** The answer of what has nothing to say (204). */
 export const isNothing = (value: unknown): value is undefined => value === undefined;
 

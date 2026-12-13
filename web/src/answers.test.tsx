@@ -27,6 +27,7 @@ function answer(matches: (path: string, method: string) => boolean, make: () => 
 }
 
 const unreadable = /What answered is not the API of this server/;
+const unknown = /The server accepted the change, but its answer cannot be read/;
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
 
 /** The page is still inside the frame of the interface. */
@@ -90,7 +91,9 @@ describe.each(malformed)("an answer that is not what was asked for, %s,", (_, ma
     }
     answer((_path, method) => method === "POST", make);
     await user.click(await button("Create zone"));
-    await screen.findByText(unreadable);
+    await screen.findByText(unknown);
+    expect(screen.getByText("It may have been done")).toBeDefined();
+    expect(screen.queryByText("Could not create the zone")).toBeNull();
     for (const [label, text] of Object.entries(texts)) {
       expect(screen.getByLabelText<HTMLInputElement>(label).value).toBe(text);
     }
@@ -105,19 +108,21 @@ describe.each(malformed)("an answer that is not what was asked for, %s,", (_, ma
     await paste(user, form.getByLabelText("Zone names"), "example.net");
     answer((_path, method) => method === "POST", make);
     await user.click(form.getByRole("button", { name: "Create token" }));
-    await form.findByText(unreadable);
+    await form.findByText(/the secret of the token is lost/);
+    expect(form.queryByText("Could not create the token")).toBeNull();
     expect(form.getByLabelText<HTMLInputElement>("Name").value).toBe("kept");
     expect(form.getByLabelText<HTMLInputElement>("Zone names").value).toBe("example.net");
   });
 
-  it("keeps the changes that were not saved", async () => {
+  it("keeps the changes, and does not say that nothing was saved", async () => {
     const { user } = await renderAs("editor", "/zones/example.net?name=www");
     await user.click(await button("Delete www AAAA"));
     answer((_path, method) => method === "POST", make);
     await user.click(await button("Save changes"));
     const review = within(await screen.findByRole("dialog", { name: "Review pending changes" }));
-    expect(review.getByText("Nothing was saved")).toBeDefined();
-    expect(review.getByText(unreadable)).toBeDefined();
+    expect(review.getByText("The changes may have been saved")).toBeDefined();
+    expect(review.queryByText(/Nothing was saved/)).toBeNull();
+    expect(review.getByText(unknown)).toBeDefined();
     expect(review.getByText("To be deleted")).toBeDefined();
   });
 
@@ -138,7 +143,7 @@ describe.each(malformed)("an answer that is not what was asked for, %s,", (_, ma
     await paste(user, screen.getByLabelText("Current password"), simulatedPassword);
     answer((path, method) => path === "/me/password" && method === "PUT", make);
     await user.click(await button("Change password"));
-    await screen.findByText(unreadable);
+    await screen.findByText(unknown);
     expect(screen.getByLabelText<HTMLInputElement>("New password").value).toBe(
       "a long phrase of mine",
     );

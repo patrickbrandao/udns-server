@@ -1,11 +1,16 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Outlet, Route, Routes } from "react-router";
 import { describe, expect, it, vi } from "vitest";
-import type { Change } from "../../api/types";
+import { api } from "../../api/client";
+import type { Change, RestoreTarget } from "../../api/types";
 import * as transportModule from "../../api/transport";
 import { scenario } from "../../mock/scenario";
+import { simulatedPassword } from "../../mock/state";
+import { SessionContext } from "../../session/context";
 import { seriousViolations } from "../../test/axe";
 import { paste, renderAs } from "../../test/render";
-import type { Trusted } from "../../untrusted";
+import { raw, type Trusted } from "../../untrusted";
+import { RestoreDialog } from "./RestoreDialog";
 
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
 const inDialog = async (name?: string) =>
@@ -367,7 +372,14 @@ describe("DNSSEC", () => {
     const { user } = await renderAs("admin", "/zones/example.org/dnssec");
     const writeText = vi.spyOn(navigator.clipboard, "writeText");
     await user.click(await button("Copy digest"));
-    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^[0-9a-f]{64}$/));
+    const [[digest] = [""]] = writeText.mock.calls;
+    expect(digest).toMatch(/^[0-9a-f]{64}$/);
+    const { signal } = new AbortController();
+    const [key] = (await api.dnssec("example.org", signal)).ds;
+    await user.click(await button("Copy full record"));
+    const record = `example.org. IN DS ${String(key?.key_tag)} 13 2 ${digest}`;
+    expect(writeText).toHaveBeenLastCalledWith(record);
+    expect(screen.getByText(record)).toBeDefined();
     await user.click(await button("Confirm the DS"));
     await user.click((await inDialog()).getByRole("button", { name: "The DS is published" }));
     expect(await screen.findByText("Signed, and the DS is confirmed")).toBeDefined();
@@ -433,6 +445,54 @@ describe("history", () => {
     );
     dialog = await inDialog("Compare with now");
     expect(await dialog.findByText("192.0.2.11")).toBeDefined();
+  });
+
+  it("compares again when what would be restored is another thing", async () => {
+    await api.login("editor", simulatedPassword);
+    const { signal } = new AbortController();
+    const zone = await api.zone("example.net", signal);
+    const batch = (await api.history("example.net", "", null, signal)).items.at(-1);
+    if (batch === undefined) throw new Error("no history");
+    const targets: RestoreTarget[] = [
+      { scope: "instant", batch: batch.id },
+      { scope: "batch", batch: batch.id },
+      { scope: "rrset", batch: batch.id, name: raw("www"), type: "A" },
+      { scope: "rrset", batch: batch.id, name: raw("www"), type: "AAAA" },
+      { scope: "rrset", batch: batch.id, name: raw("w\u200bww"), type: "AAAA" },
+      { scope: "rrset", batch: "other", name: raw("w\u200bww"), type: "AAAA" },
+    ];
+    const asked: unknown[] = [];
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (path.endsWith("/restore")) asked.push(JSON.parse(init.body as string));
+      return Promise.resolve(Response.json({ changes: [], version: "1" }));
+    });
+    const session = { account: null, error: undefined, epoch: 0, expired: false };
+    const actions = { setAccount: vi.fn(), refresh: vi.fn(), retry: vi.fn() };
+    const close = vi.fn();
+    const draw = (target: RestoreTarget) => (
+      <SessionContext value={{ ...session, ...actions }}>
+        <MemoryRouter>
+          <Routes>
+            <Route element={<Outlet context={{ zone, canEdit: true }} />}>
+              <Route
+                path="/"
+                element={
+                  <RestoreDialog target={target} batch={batch} onRestored={close} onClose={close} />
+                }
+              />
+            </Route>
+          </Routes>
+        </MemoryRouter>
+      </SessionContext>
+    );
+    const { rerender } = render(<></>);
+    for (const target of targets) {
+      rerender(draw(target));
+      await waitFor(() => {
+        expect(asked.at(-1)).toEqual({ ...target, dry_run: true });
+      });
+    }
+    expect(asked).toHaveLength(targets.length);
   });
 
   it("refuses to restore what makes the zone invalid, and compares again", async () => {

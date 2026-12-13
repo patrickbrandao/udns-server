@@ -86,6 +86,47 @@ const refused: [string, string, string][] = [
     "TS2322",
   ],
   [
+    "as JSON, with a function that chooses",
+    "export const A = () => <p>{JSON.stringify({ name }, (_, value) => value)}</p>;",
+    "TS2322",
+  ],
+  [
+    "as JSON, with a list that chooses",
+    'export const A = () => <p>{JSON.stringify({ name }, ["name"], "  ")}</p>;',
+    "TS2322",
+  ],
+  [
+    "by String, handed to a list",
+    "export const A = () => <p>{[name].map(String)}</p>;",
+    "no-restricted-syntax",
+  ],
+  [
+    "by String, handed to make a list",
+    "export const A = () => <p>{Array.from([name], String)}</p>;",
+    "no-restricted-syntax",
+  ],
+  [
+    "by String, with another name",
+    "const text = String;\nexport const A = () => <p>{text(name)}</p>;",
+    "no-restricted-syntax",
+  ],
+  [
+    "in a template without escapes",
+    "export const A = () => <p>{String.raw`The name ${name}`}</p>;",
+    "TS2322",
+  ],
+  [
+    "as the values of an object, put together",
+    'import type { Zone } from "./api/types";\nexport const A = ({ zone }: { zone: Zone }) => <p>{Object.values(zone).join()}</p>;',
+    "@typescript-eslint/no-base-to-string",
+  ],
+  [
+    "as the entries of an object, put together",
+    'import type { Zone } from "./api/types";\nexport const A = ({ zone }: { zone: Zone }) => <p>{Object.entries(zone).map(([, value]) => value).join()}</p>;',
+    "@typescript-eslint/no-base-to-string",
+  ],
+  ["in a window of the browser", "window.alert(name);", "no-alert"],
+  [
     "as the string that only some files may have",
     'import { exact } from "./untrusted";\nexport const A = () => <p>{exact(name)}</p>;',
     "@typescript-eslint/no-restricted-imports",
@@ -130,6 +171,10 @@ const accepted: [string, string][] = [
     'import { Data } from "./ui/Data";\nexport const A = () => <p><Data value={joined`${name}.`} /></p>;',
   ],
   ["in an attribute, with its marks", "export const A = () => <p title={plain(name)} />;"],
+  [
+    "numbers and codes, in every way that a text is not",
+    'export const A = () => <p>{[1].map((n) => String(n))}{String.raw`\\d${1}`}{Object.values({ a: 1 }).join()}{JSON.stringify([1], null, "  ")}</p>;',
+  ],
   [
     "JSON without any of them",
     'export const A = () => <p>{JSON.stringify({ type: "A", list: [1] })}</p>;',

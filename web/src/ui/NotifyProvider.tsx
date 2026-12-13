@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { followMessage } from "../layout/bars";
 import { Button } from "./Button";
 import { phrase, type Phrase } from "./Data";
 import { Icon } from "./Icon";
@@ -23,7 +24,7 @@ export function NotifyProvider({ children }: { children: ReactNode }) {
   return (
     <NotifyContext value={notify}>
       {children}
-      <div className="toasts">
+      <div className="toasts" ref={followMessage}>
         <div role="status">
           {message !== undefined && (
             <p key={message.id} className="toast">

@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider, type RouteObject } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "./api/client";
@@ -211,37 +211,19 @@ describe("the link to the own account", () => {
 });
 
 describe("the notices at the top", () => {
-  it("leave their height free above what receives the focus", async () => {
-    const observed = new Map<Element, () => void>();
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        readonly #changed: () => void;
-        constructor(changed: () => void) {
-          this.#changed = changed;
-        }
-        observe = (element: Element) => observed.set(element, this.#changed);
-        unobserve = (element: Element) => observed.delete(element);
-        disconnect = () => {
-          for (const [element, changed] of observed) {
-            if (changed === this.#changed) observed.delete(element);
-          }
-        };
-      },
-    );
-    const { container, unmount } = await renderAs("admin", "/zones");
-    const notices = container.querySelector<HTMLElement>(".notices");
-    if (notices === null) throw new Error("no notices");
+  it("leave their height free above what receives the focus, while they are there", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const height = this.matches(".bars-limit") ? 340 : this.matches(".notices > *") ? 120 : 0;
+      return { height } as DOMRect;
+    });
+    const { unmount } = await renderAs("admin", "/zones");
     const root = document.documentElement;
-    for (const height of [120, 48]) {
-      vi.spyOn(notices, "offsetHeight", "get").mockReturnValue(height);
-      act(() => {
-        observed.get(notices)?.();
-      });
-      expect(root.style.getPropertyValue("--notices-height")).toBe(`${String(height)}px`);
-    }
+    expect(root.hasAttribute("data-fixed-bars")).toBe(true);
+    expect(root.style.getPropertyValue("--notices-height")).toBe("120px");
     unmount();
-    expect(root.style.getPropertyValue("--notices-height")).toBe("");
-    expect(observed.has(notices)).toBe(false);
+    expect(root.hasAttribute("data-fixed-bars")).toBe(false);
+    expect(root.style.getPropertyValue("--notices-height")).toBe("0px");
   });
 });

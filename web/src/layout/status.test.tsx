@@ -113,6 +113,38 @@ describe("state of the server", () => {
     },
   );
 
+  it.each([
+    ["isolated", "ns1 is isolated."],
+    ["delayed", "ns1 is delayed."],
+    ["partial", "ns1 reaches 2 of 3 servers."],
+    ["waiting", "ns1 is making its first copy."],
+    ["synchronized", undefined],
+  ] as const)("is beside the changes before they are saved: %s", async (server, text) => {
+    scenario.set({ server });
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await screen.findByRole("button", { name: "Delete www AAAA" }));
+    const bar = await screen.findByRole("region", { name: "Pending changes" });
+    await user.click(within(bar).getByRole("button", { name: "Review" }));
+    const review = await screen.findByRole("dialog", { name: "Review pending changes" });
+    for (const place of [bar, review]) {
+      // The style sheet hides it where the notices stay on the screen: see the browser test.
+      expect(place.querySelector(".server-state")?.textContent).toBe(text);
+    }
+  });
+
+  it.each([
+    [502, "The server is not answering."],
+    [500, "The server could not tell its state."],
+  ])("is beside the changes also when nobody knows it: %s", async (status, text) => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await screen.findByRole("button", { name: "Delete www AAAA" }));
+    answerStatus(() => new Response("", { status }));
+    await user.click(screen.getByRole("button", { name: "Prototype controls" }));
+    await user.selectOptions(screen.getByLabelText("State of this server"), "isolated");
+    const bar = await screen.findByRole("region", { name: "Pending changes" });
+    await within(bar).findByText(text);
+  });
+
   it("keeps the notice of the server above the header, with what it means folded", async () => {
     scenario.set({ server: "isolated" });
     const { container, user } = await renderAs("viewer", "/zones");

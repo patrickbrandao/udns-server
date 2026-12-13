@@ -43,14 +43,26 @@ type HasUntrusted<T> = T extends Untrusted | Raw
       ? { [K in keyof T]-?: HasUntrusted<T[K]> }[keyof T]
       : false;
 
+/** What is made of these values as a string, and does not write out what cannot be seen. */
+type Made<T> = true extends HasUntrusted<T> ? Raw : string;
+
+/** The type of the values of an object, which the one of TypeScript gives up as `any`. */
+type ValueOf<T> = T extends readonly (infer Item)[] ? Item : T[keyof T];
+
 declare global {
   interface JSON {
-    /** JSON does not write out what cannot be seen: with such a text in it, it is one too. */
     stringify<T>(
       value: T,
-      replacer?: null,
-      space?: number,
-    ): true extends HasUntrusted<T> ? Raw : string;
+      replacer?: ((key: string, value: unknown) => unknown) | (string | number)[] | null,
+      space?: string | number,
+    ): Made<T>;
+  }
+  interface StringConstructor {
+    raw<T extends unknown[]>(template: { raw: readonly string[] }, ...parts: T): Made<T>;
+  }
+  interface ObjectConstructor {
+    values<T extends object>(object: T): ValueOf<T>[];
+    entries<T extends object>(object: T): [string, ValueOf<T>][];
   }
 }
 
@@ -91,7 +103,7 @@ export function addressPart(text: AnyText | Raw): string {
 
 /** Tag of a template with texts of other people. The whole is one of them too. */
 export function joined(strings: TemplateStringsArray, ...parts: (AnyText | number)[]): Untrusted {
-  return untrusted(String.raw({ raw: strings }, ...parts));
+  return untrusted(exact(String.raw({ raw: strings }, ...parts)));
 }
 
 /** A part of a text. `mark` names the characters of a part that cannot be seen. */

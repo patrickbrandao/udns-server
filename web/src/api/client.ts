@@ -43,6 +43,14 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Whether the server said yes to a change and nobody can read the rest of its answer: what was
+ * asked may be done, and the page must not say that it is not.
+ */
+export function mayBeDone(error: unknown): boolean {
+  return error instanceof ApiError && error.code === "unreadable_result";
+}
+
 /** Text to show for any error. */
 export function errorMessage(error: unknown): Untrusted {
   if (!(error instanceof ApiError)) return untrusted("An unexpected error stopped this request.");
@@ -69,6 +77,10 @@ interface Options {
   /** Version read before the change, sent in If-Match. */
   version?: string;
   signal?: AbortSignal;
+  /** A request that is not a GET and changes nothing of the zones or accounts. */
+  harmless?: boolean;
+  /** What the answer brings only once, as the secret of a new key. */
+  secret?: "token" | "key";
 }
 
 /** An error that the API did not describe. */
@@ -96,6 +108,18 @@ function foreignAnswer({ status, headers }: Response): ApiError {
     "Unreadable answer",
     `What answered is not the API of this server, or its answer is incomplete (HTTP status ${String(status)}). If there is a proxy on the way, check it, and try again.`,
     readRetry(headers),
+  );
+}
+
+/** The answer to a change that says that it was accepted, and cannot be read. */
+function unreadableResult({ status }: Response, secret: Options["secret"]): ApiError {
+  return ownError(
+    status,
+    "unreadable_result",
+    "Unreadable answer",
+    secret === undefined
+      ? "The server accepted the change, but its answer cannot be read. Reload the page to see what is there before you try again."
+      : `The server accepted the request, but its answer cannot be read, and the secret of the ${secret} is lost: it is sent only once. Reload the page, remove the ${secret} if it is there, and create another one.`,
   );
 }
 
@@ -135,18 +159,22 @@ async function call<T>(
       "The server did not answer. Check your connection and try again.",
     );
   }
+  const unreadable = () =>
+    response.ok && method !== "GET" && !options.harmless
+      ? unreadableResult(response, options.secret)
+      : foreignAnswer(response);
   let body: unknown;
   if (response.status !== 204) {
     try {
       body = await response.json();
     } catch (error) {
       if (options.signal?.aborted) throw error;
-      throw foreignAnswer(response);
+      throw unreadable();
     }
   }
   if (response.ok) {
     if (check(body)) return body;
-    throw foreignAnswer(response);
+    throw unreadable();
   }
   const problem = readProblem(body, response.status);
   if (problem === undefined) throw foreignAnswer(response);
@@ -174,8 +202,8 @@ export interface RRsetFilter {
 /** Every operation of the interface, by route of specs/009. */
 export const api = {
   login: (username: Sent, password: string) =>
-    call(shapes.isAccount, "POST", "/session", { body: { username, password } }),
-  logout: () => call(shapes.isNothing, "DELETE", "/session"),
+    call(shapes.isAccount, "POST", "/session", { body: { username, password }, harmless: true }),
+  logout: () => call(shapes.isNothing, "DELETE", "/session", { harmless: true }),
   me: (signal?: AbortSignal) => call(shapes.isAccount, "GET", "/me", signal ? { signal } : {}),
   changePassword: (current: string, password: string) =>
     call(shapes.isAccount, "PUT", "/me/password", { body: { current, password } }),
@@ -215,6 +243,7 @@ export const api = {
     call(shapes.isRestorePlan, "POST", `/zones/${addressPart(zone)}/restore`, {
       body: { ...target, dry_run: true },
       signal,
+      harmless: true,
     }),
   restore: (zone: AnyText, target: RestoreTarget, version: string) =>
     call(shapes.isBatch, "POST", `/zones/${addressPart(zone)}/restore`, { body: target, version }),
@@ -241,7 +270,10 @@ export const api = {
   tsigKeys: (zone: AnyText, signal: AbortSignal) =>
     call(shapes.isTsigKeys, "GET", `/zones/${addressPart(zone)}/tsig-keys`, { signal }),
   createTsigKey: (zone: AnyText, key: NewTsigKey) =>
-    call(shapes.isCreatedTsigKey, "POST", `/zones/${addressPart(zone)}/tsig-keys`, { body: key }),
+    call(shapes.isCreatedTsigKey, "POST", `/zones/${addressPart(zone)}/tsig-keys`, {
+      body: key,
+      secret: "key",
+    }),
   deleteTsigKey: (zone: AnyText, key: TsigKey) =>
     call(
       shapes.isNothing,
@@ -253,7 +285,8 @@ export const api = {
     ),
 
   tokens: (signal: AbortSignal) => call(shapes.isTokens, "GET", "/tokens", { signal }),
-  createToken: (token: NewToken) => call(shapes.isCreatedToken, "POST", "/tokens", { body: token }),
+  createToken: (token: NewToken) =>
+    call(shapes.isCreatedToken, "POST", "/tokens", { body: token, secret: "token" }),
   deleteToken: (token: Token) =>
     call(shapes.isNothing, "DELETE", `/tokens/${addressPart(token.id)}`, {
       version: token.version,

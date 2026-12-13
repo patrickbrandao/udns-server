@@ -61,6 +61,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   for too many attempts says when to try again. On very short screens, as with the page enlarged to 400%, the notices
   and the pending changes scroll with the page. A sign-in never leads to the pages that end the session or ask for it
   again, and more characters that cannot be seen appear with their codes.
+- Web interface: the notices and the pending changes stay on the screen only when they leave enough of it to the page,
+  whatever its width and height, and never cover what the keyboard reaches. When they scroll with the page, the bar of
+  pending changes and the review say that the server is isolated or late. A message in the corner no longer covers "Save
+  changes". A change that the server accepted with an answer that cannot be read is no longer shown as not made, and a
+  token or a key whose secret was lost in that way says so.
 - Protection against DNS messages made to take long to read: a limit of work proportional to the length of the message,
   which no message that follows the RFCs reaches, however its names are compressed, and a check of the header that
   refuses early the queries that no client sends. `docs/dns.md` has the rules.

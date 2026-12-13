@@ -52,7 +52,12 @@ export function PrototypeBar() {
           Prototype controls
         </Button>
       </div>
-      <div id="prototype-controls" className="prototype-controls" hidden={!open}>
+      <div
+        id="prototype-controls"
+        className="prototype-controls"
+        hidden={!open}
+        data-opened={open || undefined}
+      >
         <SelectField
           label="Answers of the API"
           value={current.responses}

@@ -117,6 +117,8 @@ describe("text that comes from other people", () => {
       "a b",
       "a\\0020b",
       "a\u200bb",
+      // The code of a space and these letters are the code of the character above.
+      "a 0bb",
       "ab",
       "a\ud800b",
       "a\ud801b",

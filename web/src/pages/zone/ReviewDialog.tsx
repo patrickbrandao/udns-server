@@ -1,5 +1,6 @@
-import { ApiError, errorMessage } from "../../api/client";
+import { ApiError, errorMessage, mayBeDone } from "../../api/client";
 import type { Conflict, ProblemItem } from "../../api/types";
+import { ServerState } from "../../layout/StatusBanner";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
@@ -69,8 +70,13 @@ export function ReviewDialog({
 
   return (
     <Dialog title="Review pending changes" onClose={onClose} wide>
+      <ServerState />
       {failure !== undefined && !hasConflicts(failure) && (
-        <Notice tone="danger" alert title="Nothing was saved">
+        <Notice
+          tone="danger"
+          alert
+          title={mayBeDone(failure.error) ? "The changes may have been saved" : "Nothing was saved"}
+        >
           <p>
             <Data sentence value={errorMessage(failure.error)} />
           </p>

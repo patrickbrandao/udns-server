@@ -266,6 +266,32 @@ describe("a name made to look like another one", () => {
     expect(marks.sort()).toEqual(["U+200B", undefined]);
   });
 
+  it("is the one of the account that signs in again, as it is", async () => {
+    const { transport } = transportModule;
+    const name = "ed\u200bitor";
+    const sent: unknown[] = [];
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (path === "/api/v1/session") sent.push(JSON.parse(init.body as string));
+      const response = await transport(path, init);
+      if (path !== "/api/v1/me" || !response.ok) return response;
+      return new Response(
+        (await response.text()).replace('"username":"editor"', `"username":"${name}"`),
+      );
+    });
+    const { user } = await renderAs("editor", "/account");
+    await user.click(screen.getByRole("button", { name: "Prototype controls" }));
+    await user.click(screen.getByRole("button", { name: "End my session" }));
+    const dialog = await screen.findByRole("dialog", { name: "Your session has ended" });
+    // Password managers look for the account by this field, which nobody sees.
+    const field = dialog.querySelector<HTMLInputElement>('input[autocomplete="username"]');
+    expect(field?.value).toBe(name);
+    expect(dialog.querySelector(".mark")?.getAttribute("data-mark")).toBe("U+200B");
+    await paste(user, within(dialog).getByLabelText("Password"), "x");
+    await user.keyboard("{Enter}");
+    await within(dialog).findByRole("alert");
+    expect(sent.at(-1)).toEqual({ username: name, password: "x" });
+  });
+
   it("is told to who types it", async () => {
     const { user } = await renderAs("editor", "/account");
     await user.click(await screen.findByRole("button", { name: "New token" }));

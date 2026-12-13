@@ -51,7 +51,6 @@
   font-family: var(--font-sans);
   font-size: 100%;
   line-height: 1.45;
-  scroll-padding-block: 1rem;
 }
 
 *,
@@ -310,40 +309,58 @@ a {
 }
 
 /*
- * They take their own room at the top of the page, and stay on the screen when it scrolls. So do
- * the pending changes, at the bottom. Not on a very short screen, as the one of a page enlarged
- * to 400%: there the two would leave no room to the page, and they scroll with it.
+ * The most that the notices and the pending changes may take of the screen together: the page
+ * keeps at least 40% of it, and never less than 12rem. With more than that, as on a small phone
+ * or with the page enlarged to 400%, they scroll with the page. bars.ts measures them, and this.
  */
-@media (min-height: 25rem) {
-  :root {
-    /* What has focus is never behind them. Root.tsx measures the notices. */
-    scroll-padding-block: calc(var(--notices-height, 4rem) + 1rem) 6rem;
-  }
-
-  .notices {
-    position: sticky;
-    top: 0;
-    z-index: 10;
-    max-height: 60dvh;
-    overflow-y: auto;
-  }
-
-  .pending {
-    position: sticky;
-    bottom: 0;
-    z-index: 5;
-  }
+.bars-limit {
+  position: absolute;
+  top: 0;
+  visibility: hidden;
+  width: 0;
+  height: calc(100svh - max(12rem, 40svh));
 }
 
-/* A message in the corner stays for some seconds: there, it does not cover what has focus. */
-@media (max-height: 24.99rem) {
-  :root:has(.toast) {
-    scroll-padding-bottom: 6rem;
-  }
+:root {
+  /* What has focus is never behind them, nor behind a message. */
+  scroll-padding-block: calc(var(--notices-height, 0px) + 1rem)
+    calc(var(--pending-height, 0px) + var(--message-room, 0px) + 1rem);
+}
 
-  :root:has(.toast) body {
-    padding-bottom: 6rem;
-  }
+/* A message in the corner stays for some seconds: there, the page can scroll above it. */
+:root:has(.toast) {
+  --message-room: calc(var(--message-height, 4rem) + var(--space-3));
+}
+
+body {
+  padding-bottom: var(--message-room, 0);
+}
+
+:root[data-fixed-bars] .notices {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  max-height: var(--notices-most);
+  overflow-y: auto;
+}
+
+/* The page is as long as it is with them in it, so that a scroll bar does not come and go. */
+:root[data-fixed-bars] .site-main:has(.pending) {
+  padding-bottom: calc(var(--space-5) + var(--space-3) + var(--pending-height));
+}
+
+:root[data-fixed-bars] .pending {
+  position: fixed;
+  inset-inline: 0;
+  bottom: 0;
+  z-index: 5;
+  width: calc(min(100%, 90rem) - 2 * var(--edge));
+  margin: 0 auto;
+}
+
+/* The notices already say it, on the screen. */
+:root[data-fixed-bars] .server-state {
+  display: none;
 }
 
 .status {
@@ -1005,7 +1022,7 @@ textarea.input {
 .toasts {
   position: fixed;
   right: var(--edge);
-  bottom: var(--space-3);
+  bottom: calc(var(--pending-height, 0px) + var(--space-3));
   z-index: 40;
   display: flex;
   align-items: center;
@@ -1129,21 +1146,20 @@ textarea.input {
 }
 
 .pending {
+  margin-top: var(--space-3);
+}
+
+.pending-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2) var(--space-3);
-  margin-top: var(--space-3);
   padding: var(--space-2) var(--space-3);
   background: var(--color-surface);
   border: 1px solid var(--color-control);
   border-radius: var(--radius);
   box-shadow: 0 -2px 12px rgb(0 0 0 / 12%);
-}
-
-.pending p {
-  margin: 0;
 }
 
 .timeline {

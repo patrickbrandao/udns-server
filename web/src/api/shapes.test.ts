@@ -172,6 +172,9 @@ async function codeOf(run: () => Promise<unknown>, answer: Response) {
   );
 }
 
+/** An answer that the pages do not get, to a reading or to a change. */
+const unread = /^(foreign_answer|unreadable_result)$/;
+
 type Step = string | number;
 
 /** Every place of a value, with one item of each list: the others have the same form. */
@@ -196,6 +199,40 @@ function altered(value: unknown, path: Step[], other: unknown): unknown {
 }
 
 const instant = /^\d{4}-\d\d-\d\dT/;
+
+/** What `Date` takes for an instant in some browser, or is one only with a guess. */
+const notInstants = [
+  "x",
+  "",
+  "7",
+  "2026-12-13",
+  "2026-12-13T10:00:00",
+  "2026-12-13T10:00Z",
+  "2026-12-13 10:00:00Z",
+  "2026-12-13T10:00:00+0300",
+  "2026-12-13T10:00:00+24:00",
+  "2026-12-13T10:00:00.Z",
+  "2026-12-13T24:00:00Z",
+  "2026-12-13T10:00:60Z",
+  "2026-13-01T10:00:00Z",
+  "2026-00-10T10:00:00Z",
+  "2026-04-31T10:00:00Z",
+  "2026-02-29T10:00:00Z",
+  "2100-02-29T10:00:00Z",
+  "+002026-12-13T10:00:00Z",
+  "Sun, 13 Dec 2026 10:00:00 GMT",
+  " 2026-12-13T10:00:00Z",
+  "2026-12-13T10:00:00Z\n",
+];
+const instants = [
+  "2026-12-13T10:00:00Z",
+  "2026-12-13T10:00:00.123456789Z",
+  "2026-12-13T23:59:59-03:00",
+  "2026-12-31T00:00:00+14:00",
+  "2028-02-29T10:00:00Z",
+  "2000-02-29T10:00:00Z",
+  "0001-01-01T00:00:00Z",
+];
 
 /** Values that cannot be in the place of this one. */
 function wrongOnes(value: unknown): unknown[] {
@@ -228,16 +265,16 @@ describe("the answer of every operation", () => {
     expect(await codeOf(run, Response.json({ ...(right as object), unknown: 1 }))).toBeUndefined();
     const bodies = [null, {}, { items: null }, { items: [null] }, { items: {} }, [], "x", 7, true];
     for (const body of bodies) {
-      expect(await codeOf(run, Response.json(body)), JSON.stringify(body)).toBe("foreign_answer");
+      expect(await codeOf(run, Response.json(body)), JSON.stringify(body)).toMatch(unread);
     }
-    expect(await codeOf(run, new Response(null, { status: 204 }))).toBe("foreign_answer");
+    expect(await codeOf(run, new Response(null, { status: 204 }))).toMatch(unread);
     const found = places(right);
     expect(found.length).toBeGreaterThan(0);
     for (const place of found) {
       for (const other of wrongOnes(at(right, place))) {
         const where = `${place.join(".")}: ${JSON.stringify(other)}`;
-        expect(await codeOf(run, Response.json(altered(right, place, other))), where).toBe(
-          "foreign_answer",
+        expect(await codeOf(run, Response.json(altered(right, place, other))), where).toMatch(
+          unread,
         );
       }
     }
@@ -248,7 +285,20 @@ describe("the answer of every operation", () => {
     if (run === undefined) throw new Error("no operation");
     expect(await codeOf(run, new Response(null, { status: 204 }))).toBeUndefined();
     for (const body of [null, {}, { items: [] }]) {
-      expect(await codeOf(run, Response.json(body))).toBe("foreign_answer");
+      expect(await codeOf(run, Response.json(body))).toMatch(unread);
+    }
+  });
+
+  it("has a role in a zone that can be given, which the one of an administrator is not", async () => {
+    const run = await operations.setPermission?.();
+    if (run === undefined) throw new Error("no operation");
+    const right = await answerOf(run);
+    for (const [role, code] of [
+      ["viewer", undefined],
+      ["editor", undefined],
+      ["administrator", "unreadable_result"],
+    ]) {
+      expect(await codeOf(run, Response.json(altered(right, ["role"], role)))).toBe(code);
     }
   });
 
@@ -271,8 +321,27 @@ describe("the answer of every operation", () => {
     const right = await answerOf(run);
     expect(typeof at(right, place)).toBe("string");
     for (const word of ["another", "constructor", ""]) {
-      expect(await codeOf(run, Response.json(altered(right, place, word)))).toBe("foreign_answer");
+      expect(await codeOf(run, Response.json(altered(right, place, word)))).toMatch(unread);
     }
+  });
+});
+
+describe("an instant", () => {
+  const take = (until: string) => {
+    vi.spyOn(transportModule, "transport").mockResolvedValue(Response.json({ until }));
+    return api.setDebug(1).then(
+      () => true,
+      () => false,
+    );
+  };
+
+  it.each(instants)("is of RFC 3339, with its time zone: %s", async (text) => {
+    expect(await take(text)).toBe(true);
+    expect(() => new Date(text).toISOString()).not.toThrow();
+  });
+
+  it.each(notInstants)("is nothing else, whatever the browser says: %j", async (text) => {
+    expect(await take(text)).toBe(false);
   });
 });
 

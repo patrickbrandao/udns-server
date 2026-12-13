@@ -1,7 +1,10 @@
 // The main flow of each screen of specs/011 and at least one error, with the checks of
 // `inspect` on the dialogs and states that only appear along the way.
 import {
+  barsStay,
+  checkBars,
   checkTabOrder,
+  drawn,
   expectErrors,
   fail,
   goTo,
@@ -483,7 +486,107 @@ async function notices({ context, base, check, label }) {
     await check(page, `every notice, ${screen}`);
     await checkTabOrder(page, `${label}, ${screen}`);
   }
+  // The order of focus is the same in both runs of the flow, and it takes most of the time.
+  if (size.width === 1280) await smallScreens({ page, label });
+  await reviewWithoutNotices({ page, check, label });
+  await messageAboveTheBar({ page, label });
   await page.setViewportSize(size);
+}
+
+/** Every notice and a change that waits: nothing with focus is behind them, whatever the screen. */
+async function smallScreens({ page, label }) {
+  const sizes = [
+    [320, 400, false],
+    [320, 450, false],
+    [320, 568, false],
+    [360, 400, false],
+    [360, 568, true],
+    [360, 800, true],
+  ];
+  // Some rows are enough to scroll, and each control is a press of Tab at each size.
+  await page.getByLabel("Type", { exact: true }).selectOption("A");
+  await page.getByText(/in total\.$/).waitFor();
+  for (const [width, height, stay] of sizes) {
+    const screen = `${label}, ${width} by ${height}`;
+    await countBarMoves(page);
+    await page.setViewportSize({ width, height });
+    await checkBars(page, screen);
+    if ((await barsStay(page)) !== stay) fail(`${screen}: the bars ${stay ? "scroll" : "stay"}`);
+    await checkTabOrder(page, screen);
+    // What somebody opens does not take away from the screen what was there.
+    const isolated = page.locator("summary", { hasText: "ns1 is isolated" });
+    await isolated.click();
+    await checkBars(page, `${screen}, with details`);
+    if ((await barsStay(page)) !== stay) fail(`${screen}: opening the details moves the bars`);
+    await isolated.click();
+    const moves = await page.evaluate(() => window.__barMoves);
+    if (moves > 1) fail(`${screen}: the bars change ${moves} times`);
+  }
+  await page.getByLabel("Type", { exact: true }).selectOption("");
+}
+
+/** Counts how many times the notices start or stop following the page, from now on. */
+async function countBarMoves(page) {
+  await page.evaluate(() => {
+    const notices = document.querySelector(".notices");
+    const position = () => getComputedStyle(notices).position;
+    window.__barMoves = 0;
+    let last = position();
+    window.__barObserver?.disconnect();
+    window.__barObserver = new MutationObserver(() => {
+      if (position() !== last) window.__barMoves++;
+      last = position();
+    });
+    window.__barObserver.observe(document.documentElement, { attributes: true });
+  });
+}
+
+/** Where the notices scroll with the page, what is about to be saved says the state too. */
+async function reviewWithoutNotices({ page, check, label }) {
+  for (const [height, repeats] of [
+    [400, true],
+    [800, false],
+  ]) {
+    const screen = `${label}, 360 by ${height}`;
+    await page.setViewportSize({ width: 360, height });
+    const bar = page.getByRole("region", { name: "Pending changes" });
+    await button(bar, "Review").click();
+    const review = dialogOf(page, "Review pending changes");
+    await review.waitFor();
+    await drawn(page);
+    for (const [where, scope] of Object.entries({ bar, review })) {
+      const line = scope.locator("p", { hasText: "ns1 is isolated." });
+      if ((await line.isVisible()) !== repeats)
+        fail(`${screen}: the ${where} ${repeats ? "does not say" : "repeats"} the state`);
+    }
+    if (repeats) await check(page, "review with the state of the server");
+    await button(review, "Close").click();
+    await review.waitFor({ state: "detached" });
+  }
+}
+
+/** A message in the corner does not cover what saves the changes. */
+async function messageAboveTheBar({ page, label }) {
+  for (const [width, height] of [
+    [1280, 800],
+    [360, 568],
+  ]) {
+    await page.setViewportSize({ width, height });
+    // It stays for some seconds only, so this looks for it since before it comes.
+    const gap = page.waitForFunction(() => {
+      const message = document.querySelector(".toast")?.getBoundingClientRect();
+      if (message === undefined) return undefined;
+      return {
+        of: document.querySelector(".pending").getBoundingClientRect().top - message.bottom,
+      };
+    });
+    await control(page, () => button(page, "End DNSSEC waiting periods").click());
+    if ((await (await gap).jsonValue()).of < 0)
+      fail(`${label}, ${width} by ${height}: a message covers the pending changes`);
+    // "Dismiss", when the message did not leave by itself yet.
+    await page.evaluate(() => document.querySelector(".toasts button")?.click());
+    await page.locator(".toast").waitFor({ state: "detached" });
+  }
 }
 
 /** Makes every page with an instant in it fail to be drawn, or work again. */

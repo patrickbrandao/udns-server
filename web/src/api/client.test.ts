@@ -1,6 +1,15 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { api, ApiError, errorMessage, fieldError, setUnauthorizedListener } from "./client";
+import {
+  api,
+  ApiError,
+  errorMessage,
+  fieldError,
+  mayBeDone,
+  setUnauthorizedListener,
+} from "./client";
+import { plain } from "../untrusted";
 import * as transportModule from "./transport";
+import type { NewToken, NewTsigKey } from "./types";
 
 const signal = new AbortController().signal;
 
@@ -132,6 +141,27 @@ describe("an answer that is an error", () => {
     expect(errorMessage(await failure(500, JSON.stringify({ detail: whole })))).toBe(whole);
   });
 
+  it("shows the title when the part of a long text that is left says nothing", async () => {
+    const detail = `${"\u200b \u0301".repeat(400)}Why.`;
+    const error = await failure(500, JSON.stringify({ title: "Failed", detail }));
+    expect(errorMessage(error)).toBe("Failed");
+    const body = { title: "Failed", errors: [{ index: 0, field: null, detail }] };
+    expect((await failure(500, JSON.stringify(body))).problem.errors).toEqual([]);
+  });
+
+  it("has a limit of errors about the parts of a request, and says how many are left", async () => {
+    const errors = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({ index, field: null, detail: "No." }));
+    const read = async (count: number) =>
+      (await failure(422, JSON.stringify({ title: "Invalid", errors: errors(count) }))).problem
+        .errors;
+    expect(await read(100)).toEqual(errors(100));
+    expect(await read(5000)).toEqual([
+      ...errors(100),
+      { index: null, field: null, detail: "Errors not shown here: 4900." },
+    ]);
+  });
+
   it("has no hidden character in what goes to the console", async () => {
     const { message } = await failure(500, '{"detail": "a\\u202eb"}');
     expect(message).toBe("a[U+202E]b");
@@ -145,7 +175,10 @@ describe("an answer that is an error", () => {
     ["100", "in 2 minutes"],
     ["900", "in 15 minutes"],
     ["901", "in 16 minutes"],
+    ["99", "in 99 seconds"],
+    ["5999", "in 100 minutes"],
     ["6000", "in 2 hours"],
+    ["864000", "in 240 hours"],
     // Compared with the clock of the server, whatever the one of the browser says.
     ["Sun, 13 Dec 2026 10:01:00 GMT", "in 60 seconds"],
   ])("says when to try again: Retry-After: %s", async (retry, when) => {
@@ -167,14 +200,23 @@ describe("an answer that is an error", () => {
     expect(errorMessage(error)).toBe("Too many requests. You can try again in 20 seconds.");
   });
 
-  it.each(["", "0", "-5", "soon", "99999999", "Sun, 13 Dec 2026 09:00:00 GMT"])(
-    "does not invent when to try again: Retry-After: %s",
-    async (retry) => {
-      const headers = { "Retry-After": retry, Date: served };
-      const error = await failure(429, '{"detail": "Too many requests."}', undefined, headers);
-      expect(errorMessage(error)).toBe("Too many requests.");
-    },
-  );
+  it.each([
+    "",
+    "0",
+    "-5",
+    "soon",
+    "30s",
+    "in 30",
+    "13 Dec 2026 10:01 GMT",
+    "2026-12-13T10:01:00Z",
+    "864001",
+    "99999999",
+    "Sun, 13 Dec 2026 09:00:00 GMT",
+  ])("does not invent when to try again: Retry-After: %s", async (retry) => {
+    const headers = { "Retry-After": retry, Date: served };
+    const error = await failure(429, '{"detail": "Too many requests."}', undefined, headers);
+    expect(errorMessage(error)).toBe("Too many requests.");
+  });
 
   it("ignores lists that are not lists", async () => {
     const body = { detail: "No.", errors: "x", conflicts: { 0: "x" } };
@@ -198,6 +240,73 @@ describe("an answer that is an error", () => {
     expect(error.code).toBe("foreign_answer");
     expect(errorMessage(error)).toContain("What answered is not the API of this server");
     expect(errorMessage(error)).toContain(`HTTP status ${String(status)}`);
+  });
+});
+
+describe("a change that the server accepted, with an answer that cannot be read", () => {
+  const token: NewToken = {
+    name: "x",
+    role: "viewer",
+    zones: null,
+    acme_only: false,
+    acme_name: null,
+    expires_at: null,
+  };
+  const key: NewTsigKey = {
+    name: "x",
+    algorithm: "hmac-sha256",
+    acme_only: false,
+    acme_name: null,
+    expires_at: null,
+  };
+  const target = { scope: "instant", batch: "1" } as const;
+
+  const answers = (make: () => Response) => {
+    vi.spyOn(transportModule, "transport").mockImplementation(() => Promise.resolve(make()));
+  };
+  const errorOf = async (run: () => Promise<unknown>) => {
+    const error = await run().then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    return { text: plain(errorMessage(error)), done: mayBeDone(error) };
+  };
+
+  it.each([
+    ["a page of a proxy", () => new Response("<html></html>")],
+    ["a cut answer", () => new Response('{"id": ')],
+    ["another form", () => Response.json({})],
+    ["nothing", () => new Response(null, { status: 204 })],
+  ])("may have been made: %s", async (_, make) => {
+    answers(make);
+    const { text, done } = await errorOf(() => api.saveBatch("example.net", []));
+    expect(done).toBe(true);
+    expect(text).toContain("The server accepted the change");
+    expect(text).toContain("Reload the page to see what is there before you try again.");
+  });
+
+  it.each([
+    ["token", () => api.createToken(token)],
+    ["key", () => api.createTsigKey("example.net", key)],
+  ])("has lost the secret that it shows only once: %s", async (what, run) => {
+    answers(() => Response.json({}));
+    const { text, done } = await errorOf(run);
+    expect(done).toBe(true);
+    expect(text).toContain(`the secret of the ${what} is lost`);
+    expect(text).toContain(`remove the ${what} if it is there, and create another one`);
+  });
+
+  it.each<[string, number, () => Promise<unknown>]>([
+    ["something that is only read", 200, () => api.me(signal)],
+    ["the plan of a restoration", 200, () => api.planRestore("example.net", target, signal)],
+    ["a sign-in", 200, () => api.login("admin", "x")],
+    ["a sign-out", 200, () => api.logout()],
+    ["a change that was refused", 502, () => api.createToken(token)],
+  ])("is not what is said of %s", async (_, status, run) => {
+    answers(() => new Response("<html></html>", { status }));
+    const { text, done } = await errorOf(run);
+    expect(done).toBe(false);
+    expect(text).toContain("What answered is not the API of this server");
   });
 });
 
