@@ -250,8 +250,9 @@ WEB_DIR   := $(ROOT)/web
 # working tree, which has a limit; every recipe that builds, loads or lints packages uses it.
 # make tools does not: the tools are the same in every working tree, and stay in the cache of HOME.
 # Node.js would keep the compiled form of npm and of the web tools in TMPDIR for each path that
-# they ever had, with no limit.
-CACHED := sh $(ROOT)/scripts/check-cache.sh
+# they ever had, with no limit. The path is relative to the folder of this file, where the recipes
+# start: the name of that folder may have spaces.
+CACHED := sh scripts/check-cache.sh
 export NODE_DISABLE_COMPILE_CACHE := 1
 
 # Pinned tool versions. Changing a version makes `make tools` install it again.
@@ -359,12 +360,12 @@ tidy:
 
 orphans:
 	@$(call banner,orphans: every Go file is built for a checked platform)
-	@$(CACHED) sh $(ROOT)/scripts/check-go-files.sh || \
+	@$(CACHED) sh scripts/check-go-files.sh || \
 		$(call fail,orphans,the Go files above are built by no checked platform or an exception is stale)
 
 ignored:
 	@$(call banner,ignored: no file that Git ignores in the source folders)
-	@sh $(ROOT)/scripts/check-ignored.sh || \
+	@sh scripts/check-ignored.sh || \
 		$(call fail,ignored,files that Git ignores are in the source folders (above); version them with an exception or move them out)
 
 # go build compiles every package, not only those that a main package imports; go vet
@@ -551,9 +552,10 @@ dev-down:
 
 # --- Artifacts of a version (D-0050) ----------------------------------------------------
 
-# Built from a clean copy of HEAD; the working tree must have no changes and HEAD must be in
-# origin/main (RELEASE_REHEARSAL=1 builds anyway, for a local rehearsal, and says so: the
-# version becomes <version>-rehearsal and dist writes to dist/rehearsal/).
+# Built from a clean copy of HEAD, and dist without any shared cache (scripts/release.sh). The
+# working tree must have no changes and HEAD must be in origin/main (RELEASE_REHEARSAL=1 builds
+# anyway, for a local rehearsal, and says so: the version becomes <version>-rehearsal and dist
+# writes to dist/rehearsal/).
 # Nothing is published and the image name is never looked up in a registry (only the pinned
 # base images may be downloaded): the tag, the release and the push of the image are done by
 # hand.

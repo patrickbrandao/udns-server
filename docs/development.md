@@ -190,6 +190,10 @@ the same time:
   to half of the limit, as hard links, and removes the old one when no run uses it: each run holds a lock on its folder
   until it ends, also when it is killed. While checks run, the cache can be above the limit by what they write, and by
   the old folder until the last of them leaves it; the next run after them brings it back.
+- A `go-<n>` that is not a folder, and anything in it that is neither a folder nor a regular file, such as a symbolic
+  link, stops the check with its name: what is behind a link would have no limit. `.cache/check-cache` itself may be a
+  link. The same holds for `fuzz/`, which needs no lock: nothing there is used in place, since each run works on a copy,
+  and an input that is missing or incomplete is only an input less.
 - A cache never replaces a test: the tests run with `-count=1` and `-shuffle=on`, so `go test` runs all of them every
   time. What is reused is the compilation of the same source, and the result of `go vet` and golangci-lint for a package
   whose files and dependencies did not change. Neither keeps a failure as a success.
@@ -198,9 +202,38 @@ Since paths are trimmed, `runtime.Caller` gives `github.com/patrickbrandao/udns-
 on the disk: a test that needs a file names it relative to the folder of its package, where `go test` runs it.
 
 To start over, when no check runs: `rm -rf .cache/check-cache` in the main working tree, and
-`docker volume rm udns-server-check-cache-<uid>`. The next run builds everything again. `make tools` and the Docker build
-(`image-test`) keep using the caches of `HOME` and of Docker: the tools have the same key in every working tree, and the
-build cache of Docker, shared with other projects, has a limit of its own in the settings of Docker.
+`docker volume rm udns-server-check-cache-<uid>`. The next run builds everything again. `make tools` and the Docker
+build (`image-test`) keep using the caches of `HOME` and of Docker: the tools have the same key in every working tree,
+and the build cache of Docker, shared with other projects, has a limit of its own in the settings of Docker.
+
+To run the go command by hand with this cache, instead of filling the one of `HOME`, put the script before it:
+
+```sh
+sh scripts/check-cache.sh go test ./internal/dns/
+```
+
+**An old folder that stays.** Every process that a check started holds the lock, also one that was left behind when the
+check was killed, such as a test that never ends. While it lives, its `go-<n>` is not removed, and takes up to the limit
+again. To see who holds it, with the number of the old folder, in the main working tree:
+
+```sh
+lsof .cache/check-cache/go-1
+```
+
+Each line is a process, with its number under `PID`. Look at what it is (`ps -o pid,ppid,lstart,command -p <pid>`): one
+of a check that still runs needs the folder; one that was left behind can be ended with `kill <pid>`, and the next run
+removes the folder. For the Docker volume, the containers that use it are in
+`docker ps --filter volume=udns-server-check-cache-<uid>`; the one left behind goes away with `docker rm -f <name>`.
+
+**What earlier versions left.** Until these caches existed, the checks wrote to places that nothing of the verification
+cleans now. All of it can be made again, but other projects use the first three too, and their next build is slower:
+
+| What | How to remove it |
+|---|---|
+| Go build cache of `HOME` (`~/Library/Caches/go-build` on macOS, `~/.cache/go-build` on Linux) | `go clean -cache` |
+| golangci-lint (`~/Library/Caches/golangci-lint`, or `~/.cache/golangci-lint`) | `rm -rf` of that folder |
+| Node.js (`node-compile-cache` in `TMPDIR`, or in `/tmp`) | `rm -rf "${TMPDIR:-/tmp}/node-compile-cache"` |
+| The old Docker volume, only of this project | `docker volume rm udns-server-check-gocache-$(id -u)` |
 
 #### What the check does not cover
 
@@ -216,6 +249,11 @@ local"); the integration service of D-0033, still to be decided, is what would c
 - configuration files in `HOME`: `~/.npmrc`, `~/.gitconfig`, `~/.docker`;
 - a deliberate change to the files that the verification uses and that do not come from the commit: the installed
   `.githooks/pre-push`, which is the one of the main working tree ([below](#the-pre-push-hook)), and `.tools/`;
+- a deliberate change to [the caches](#the-caches-of-the-verification): the go command checks only the size of what it
+  kept, not the content. Whoever can write to `.cache/check-cache/`, or to the Docker volume
+  `udns-server-check-cache-<uid>`, changes what the steps compile, test and lint, for every working tree and for the
+  hook, without any file of the repository changing. The binaries of `make dist` do not come from there
+  ([below](#artifacts-of-a-version));
 - `-v` (`--version`) and, with GNU make 4, `-h` (`--help`), on the command line or in `MAKEFLAGS`: `make` handles them
   before it reads any makefile, so the `Makefile` never sees them. It prints its version or its usage and ends with
   exit code 0, without the line `check: all steps passed` (the pre-push hook requires the line, and starts `make`
@@ -502,8 +540,8 @@ path of the `.githooks/` of the main working tree (the folder that holds `.git/`
   would send without the hook. A copy of the repository (`cp -R`) keeps the path of the original and runs its hook,
   which looks for the commits in the original and blocks those that only the copy has: run `make hooks` in the copy
   too. To see what is stored: `git config core.hooksPath`;
-- in a folder with spaces or a quote in its name, only `make hooks` was verified. The other targets, `make check`
-  included, were not: keep the repository in a folder without them.
+- in a folder with spaces or a quote in its name, only `make hooks`, `make tidy`, `make orphans` and `make ignored` were
+  verified. The other targets, `make check` included, were not: keep the repository in a folder without them.
 
 Push by hash, and do not worry about what else happens in the repository during the check:
 
@@ -610,9 +648,19 @@ Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.0.1` writes 
   in UTC ([command line](cli.md));
 - `SHA256SUMS`, checked with `sha256sum -c SHA256SUMS`.
 
+`make dist` uses no shared cache, so that an old or changed entry of one never reaches a version. It compiles
+everything, the standard library included, in folders of its own in `.cache/`, empty at the start and removed at the
+end, whatever `GOCACHE`, `GOCACHEPROG` and `go env -w` say; it takes a minute or more for that. The Go modules come
+from the zip files that the module cache of `HOME` downloaded, when they are there, and the go command checks each one
+against `go.sum`: a changed one ends `make dist` with `checksum mismatch`. The extracted folders of that cache, which
+nothing checks again, are not used. The same holds for the Go toolchain, when the Go installed is not at the version of
+`go.mod`: the go command checks it against the checksum database, which needs the network. When the web interface is
+built, its npm packages are downloaded again.
+
 `make image VERSION=0.0.1` builds `ghcr.io/patrickbrandao/udns-server:0.0.1` for Linux amd64 and arm64 with the same
 version, commit and date, and loads it into the local image store. `IMAGE` changes the name and `IMAGE_PLATFORMS` the
-platforms (a multi-platform load needs the containerd image store of Docker; otherwise set one platform).
+platforms (a multi-platform load needs the containerd image store of Docker; otherwise set one platform). Unlike
+`make dist`, it uses the build cache of Docker, in which the Go build cache of earlier builds of the image is kept.
 
 Both refuse a version outside `0.x.y`, a working tree with uncommitted changes or untracked files, and a `HEAD` that
 is not in `origin/main` (as last fetched: run `git fetch origin` first): a version is built only from a commit already

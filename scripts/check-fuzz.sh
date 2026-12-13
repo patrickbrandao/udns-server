@@ -116,6 +116,12 @@ case ${GOCACHE-} in
 	exit 2
 	;;
 esac
+# As test/check/gocache for the rest of the cache: what is behind a link would have no limit.
+odd=$(find "$shared" ! -type d ! -type f 2>/dev/null | head -n 1)
+if [ -n "$odd" ]; then
+	echo "fuzz: $odd is neither a folder nor a regular file: remove it" >&2
+	exit 1
+fi
 mkdir -p "$out" "$shared"
 work=$(mktemp -d "$(cd "$out" && pwd -P)/fuzz.XXXXXX")
 child=

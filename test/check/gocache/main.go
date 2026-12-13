@@ -21,6 +21,10 @@
 // holds a shared lock (flock) on its go-<n> until it and the processes it started end, also when
 // they are killed, so "nothing uses it" is never a guess.
 //
+// The size counts folders and regular files, which is all that the go command and golangci-lint
+// write. Anything else in a go-<n>, or a go-<n> that is not a folder, is refused by name: what is
+// behind a symbolic link would be used and never measured or removed.
+//
 // The size is checked when a command starts. So the folder is never above the limit by more
 // than what the commands that run write, plus the older folders that they still use.
 package main
@@ -32,6 +36,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -127,6 +132,10 @@ func (c *cache) open() (string, *os.File, error) {
 			if err := os.MkdirAll(c.folder(n), 0o750); err != nil {
 				return "", nil, err
 			}
+			// Where Go-1 and go-1 are the same name, the folder may be there and not in the list.
+			if now, err := c.last(); err != nil || now == 0 {
+				return "", nil, cmp.Or(err, fmt.Errorf("%s is there under another name: remove it", c.folder(n)))
+			}
 		}
 		lock, err := lockFolder(c.folder(n), syscall.LOCK_SH)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -163,7 +172,8 @@ func (c *cache) use(n int) (bool, error) {
 	return true, c.removeBefore(n)
 }
 
-// numbers returns the n of each folder go-<n>, from the lowest to the highest.
+// numbers returns the n of each folder go-<n>, from the lowest to the highest. Only the name that
+// folder gives to n counts: go-01 is not the folder 1.
 func (c *cache) numbers() ([]int, error) {
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
@@ -171,10 +181,15 @@ func (c *cache) numbers() ([]int, error) {
 	}
 	var out []int
 	for _, e := range entries {
-		name, ok := strings.CutPrefix(e.Name(), "go-")
-		if n, err := strconv.Atoi(name); ok && err == nil && n > 0 {
-			out = append(out, n)
+		name := filepath.Join(c.dir, e.Name())
+		n, err := strconv.Atoi(strings.TrimPrefix(e.Name(), "go-"))
+		if err != nil || n <= 0 || name != c.folder(n) {
+			continue
 		}
+		if !e.IsDir() {
+			return nil, fmt.Errorf("%s is not a folder: remove it", name)
+		}
+		out = append(out, n)
 	}
 	slices.Sort(out)
 	return out, nil
@@ -199,6 +214,9 @@ func (c *cache) next(n int, size int64) error {
 	defer func() { _ = lock.Close() }()
 	if now, err := c.last(); err != nil || now != n {
 		return err // Another command did it first.
+	}
+	if n == math.MaxInt {
+		return fmt.Errorf("%s is above the limit and no number comes after it: remove it", c.folder(n))
 	}
 	// Made under another name, so that it is the last folder only when it is complete. One that
 	// is already there comes from a command that was killed meanwhile.
@@ -278,7 +296,8 @@ type entry struct {
 	used time.Time
 }
 
-// entries returns the files under the folder, without those that a command removes meanwhile.
+// entries returns the files under the folder, without those that a command removes meanwhile. It
+// fails when there is something else, such as a symbolic link.
 func entries(folder string) ([]entry, error) {
 	var out []entry
 	err := filepath.WalkDir(folder, func(path string, d fs.DirEntry, err error) error {
@@ -294,6 +313,9 @@ func entries(folder string) ([]entry, error) {
 		}
 		if err != nil {
 			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is neither a folder nor a regular file: remove it", path)
 		}
 		size := info.Size()
 		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
@@ -319,9 +341,9 @@ func diskUsage(folder string) (int64, error) {
 }
 
 // linkLastUsed makes, in the folder to, a hard link to each entry of the folder from, starting
-// with the one used last, until the limit, and returns their size. The go command and
-// golangci-lint set the time of each entry that they use, at most once per hour. The files
-// directly in from (README, trim.txt) are not entries: the go command writes them again.
+// with the one used last and without those that would pass the limit, and returns their size. The
+// go command and golangci-lint set the time of each entry that they use, at most once per hour.
+// The files directly in from (README, trim.txt) are not entries: the go command writes them again.
 func linkLastUsed(from, to string, limit int64) (int64, error) {
 	files, err := entries(from)
 	if err != nil {
@@ -336,7 +358,7 @@ func linkLastUsed(from, to string, limit int64) (int64, error) {
 			continue
 		}
 		if total+e.size > limit {
-			break
+			continue // Those after it may still fit.
 		}
 		target := filepath.Join(to, e.path)
 		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {

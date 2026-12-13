@@ -65,6 +65,8 @@ make-old-file|make -o (also --old-file, --assume-old, after an argument that end
 tools-dir|TOOLS_DIR in the environment or on the command line is refused
 check-env|npm_config_script_shell, NODE_OPTIONS, GIT_DIR and GOFLAGS in the environment do not reach the steps
 release-main|make dist refuses a HEAD outside origin/main, builds it with RELEASE_REHEARSAL=1 and warns without the tag v<version>; a rehearsal carries the version <version>-rehearsal and goes to dist/rehearsal/
+release-cache|a changed entry in the Go build cache and a changed module in the module cache, both proved to reach a binary built with them, do not reach the binaries of make dist, which are the same each time; a changed zip file of a module fails
+folder-with-spaces|in a folder with spaces and a quote in its name, tidy, orphans and ignored pass, and tidy fails for a go.mod that is not tidy
 secret|a GitHub token fails [secrets]
 secret-history|a token committed and then deleted fails [secrets]
 allowlist|the allowlist of scripts/gitleaks.toml stays narrow
@@ -1485,6 +1487,172 @@ case_release_main() {
 	reset_copy
 }
 
+# --- The binaries of a version take nothing from a shared cache (task 094) --------------------
+# has_text <text> <file...>: true when each file has the text.
+has_text() {
+	text=$1
+	shift
+	for f in "$@"; do
+		LC_ALL=C grep -qaF -- "$text" "$f" || return 1
+	done
+}
+
+# rehearsal_is_clean <name> [VAR=value...]: a rehearsal whose files are those of $work/sums-clean
+# and that leaves no folder behind.
+rehearsal_is_clean() {
+	name=$1
+	shift
+	rm -rf dist
+	if ! release_dist 0 RELEASE_REHEARSAL=1 "$@"; then
+		bad "release, $name: make dist failed"
+		show_log
+	elif ! cmp -s dist/rehearsal/SHA256SUMS "$work/sums-clean"; then
+		bad "release, $name: make dist built other binaries"
+		diff "$work/sums-clean" dist/rehearsal/SHA256SUMS | sed 's/^/    | /'
+	elif ! has_text selftest-text-clean dist/rehearsal/udns-server_*; then
+		bad "release, $name: the binaries have not the text of the source"
+	elif [ -n "$(find .cache -maxdepth 1 -name 'release.*')" ]; then
+		bad "release, $name: make dist left its folder in .cache/"
+	else
+		ok "release, $name: make dist built the same binaries, with nothing of the caches"
+	fi
+}
+
+# The caches are of the case: nothing is planted in the ones of the verification or of the user.
+case_release_cache() {
+	echo "selftest: release, changed entries in the caches do not reach the binaries"
+	rm -rf dist
+	lab=$work/planted
+	mkdir -p "$lab" internal/zzselftest
+	module=$(go list -m)
+	# A variable: the text stays in the archive of its own package, which the cache keeps.
+	printf 'package zzselftest\n\n// Text is in the binary.\nvar Text = "selftest-text-clean"\n' >internal/zzselftest/text.go
+	printf 'package main\n\nimport (\n\t"os"\n\n\t"%s/internal/zzselftest"\n)\n\nfunc init() {\n\tif len(os.Args) == 0 {\n\t\tprintln(zzselftest.Text)\n\t}\n}\n' \
+		"$module" >cmd/udns-server/zzselftest.go
+	git add -A
+	git commit -q -m "selftest: a text in the binary"
+
+	if ! release_dist 0 RELEASE_REHEARSAL=1; then
+		bad "release, caches: make dist failed"
+		show_log
+		reset_copy
+		return
+	fi
+	cp dist/rehearsal/SHA256SUMS "$work/sums-clean"
+	rehearsal_is_clean "second run"
+
+	# planted_build <build cache> <output>: what make dist would do with the caches of the case.
+	from=file://$(go env GOMODCACHE)/cache/download,$(go env GOPROXY)
+	planted_build() {
+		env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-mod=readonly GOWORK=off GOPROXY="$from" \
+			GOCACHE="$lab/$1" GOMODCACHE="$lab/mod" go build -trimpath -ldflags "-s -w -buildid=" -o "$lab/$2" ./cmd/udns-server >"$log" 2>&1
+	}
+
+	# The same size: the go command checks nothing else.
+	planted_build build clean-binary || show_log
+	entries=$(LC_ALL=C grep -rlaF selftest-text-clean "$lab/build" | grep -- '-d$' || true)
+	for f in $entries; do
+		chmod u+w "$f"
+		LC_ALL=C perl -pi -e 's/selftest-text-clean/selftest-text-dirty/g' "$f"
+	done
+	if [ -z "$entries" ] || ! planted_build build dirty-binary || ! has_text selftest-text-dirty "$lab/dirty-binary"; then
+		bad "release, build cache: the changed entry does not reach a build that uses the cache, so it proves nothing"
+		show_log
+	else
+		rehearsal_is_clean "changed entry in the build cache" GOCACHE="$lab/build" GOMODCACHE="$lab/mod"
+	fi
+
+	# A file more in the folder of a module, which the go command does not check again.
+	dep=$(env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOPROXY="$from" GOCACHE="$lab/build" GOMODCACHE="$lab/mod" \
+		go list -deps -f '{{with .Module}}{{if not .Main}}{{$.Name}} {{$.Dir}}{{end}}{{end}}' ./cmd/udns-server | grep . | tail -n 1)
+	case $dep in
+	*" $lab/mod/"*)
+		chmod u+w "${dep#* }"
+		printf 'package %s\n\nvar zzselftest = "selftest-module-dirty"\n\nfunc init() {\n\tif len(zzselftest) == 0 {\n\t\tpanic(zzselftest)\n\t}\n}\n' \
+			"${dep%% *}" >"${dep#* }/zzselftest.go"
+		;;
+	esac
+	if ! planted_build build-module dirty-module || ! has_text selftest-module-dirty "$lab/dirty-module"; then
+		bad "release, module cache: the changed module ($dep) does not reach a build that uses the cache, so it proves nothing"
+		show_log
+	else
+		rehearsal_is_clean "changed module in the module cache" GOCACHE="$lab/build-module" GOMODCACHE="$lab/mod"
+	fi
+
+	# go.sum has the sum of the files in the zip file, so one of them has to change, not only a byte.
+	cat >"$lab/add.go" <<'EOF'
+package main
+
+import (
+	"archive/zip"
+	"io"
+	"os"
+)
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+// Writes a copy of the zip file, with one more file beside the first one.
+func main() {
+	in, err := zip.OpenReader(os.Args[1])
+	must(err)
+	file, err := os.Create(os.Args[2])
+	must(err)
+	out := zip.NewWriter(file)
+	for _, f := range in.File {
+		must(out.Copy(f))
+	}
+	w, err := out.Create(in.File[0].Name + ".selftest.txt")
+	must(err)
+	_, err = io.WriteString(w, "selftest")
+	must(err)
+	must(out.Close())
+	must(file.Close())
+}
+EOF
+	zip=${dep#* "$lab"/mod/}
+	zip=$lab/mod/cache/download/${zip%@*}/@v/${zip##*@}.zip
+	if ! sh scripts/check-cache.sh go run "$lab/add.go" "$zip" "$lab/changed.zip" >"$log" 2>&1 ||
+		! mv -f "$lab/changed.zip" "$zip"; then
+		bad "release, module cache: the zip file of the module was not changed, so it proves nothing"
+		show_log
+	fi
+	rm -rf dist
+	if ! release_dist fail RELEASE_REHEARSAL=1 GOMODCACHE="$lab/mod" || ! grep -q 'checksum mismatch' "$log" || [ -e dist ]; then
+		bad "release, module cache: make dist did not refuse a changed zip file"
+		show_log
+	else
+		ok "release, module cache: make dist refuses a changed zip file:"
+		grep -m 1 'checksum mismatch' "$log" | cut -c1-160 | sed 's/^/    | /'
+	fi
+	chmod -R u+w "$lab"
+	rm -rf "$lab" dist
+	reset_copy
+}
+
+# --- A folder with spaces in its name (task 094) -------------------------------------------
+case_folder_with_spaces() {
+	echo "selftest: a folder with spaces and a quote in its name"
+	odd="$work/it's another folder"
+	git clone -q --shared "$copy" "$odd"
+	mkdir -p "$odd/.cache"
+	ln -s "$shared_cache" "$odd/.cache/check-cache"
+	for step in tidy orphans ignored; do
+		if make --no-print-directory -C "$odd" "$step" >"$log" 2>&1; then
+			ok "folder with spaces, make $step passes"
+		else
+			bad "folder with spaces, make $step fails on the unchanged copy"
+			show_log
+		fi
+	done
+	sed '/go.yaml.in\/yaml\/v4/d' go.mod >"$odd/go.mod"
+	no_success "folder with spaces, go.mod that is not tidy" '^diff current/go.mod' make --no-print-directory -C "$odd" tidy
+	rm -rf "$odd"
+}
+
 # --- Secret ---------------------------------------------------------------------------
 case_secret() {
 	ignored_by_git "secret" deploy/selftest-secret.conf && return
@@ -2779,7 +2947,8 @@ case_cache_limit() {
 	case $names in
 	"go-1 "* | *"go-"*"go-"*) bad "caches, limit of 200 MiB: the cache holds $names, want one folder after go-1" ;;
 	*)
-		if [ "$size" -gt 100 ]; then
+		# The half is filled as far as entries fit, and du also counts the folders: 4 KiB each on Linux.
+		if [ "$size" -gt 105 ]; then
 			bad "caches, limit of 200 MiB: the cache started again with $size MiB, more than half"
 		else
 			ok "caches, above 200 MiB the cache started again with $size MiB, and the tests pass ($names)"

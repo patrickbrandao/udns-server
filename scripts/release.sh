@@ -28,6 +28,12 @@
 # They are static (CGO_ENABLED=0), built with -trimpath and with the Go toolchain of go.mod,
 # so two runs on the same commit give identical files. The image gets the same values as
 # build arguments of the Dockerfile.
+#
+# dist takes nothing from a shared cache (task 094): an entry that is old, or that someone changed,
+# must never reach a version, and the go command checks only the size of what it keeps. It compiles
+# everything, the standard library too, in folders of its own under .cache/release.<random>/, empty
+# at the start and removed at the end. The Go modules come from the module cache as the zip files
+# that it downloaded, when they are there, and the go command checks each one against go.sum.
 set -eu
 
 usage() {
@@ -137,15 +143,29 @@ case $out in
 	;;
 esac
 
+# The caches of this run only. A GOPROXY separates its items with commas and bars, and is a URL.
+mkdir "$work/go-build" "$work/go-mod" "$work/npm"
+downloaded=$(go env GOMODCACHE)/cache/download
+proxy=file://$(printf '%s' "$downloaded" | sed 's/%/%25/g; s/ /%20/g; s/,/%2C/g; s/|/%7C/g; s/#/%23/g; s/?/%3F/g'),$(go env GOPROXY)
+
+# go_release <arch> <arguments...>: the go command on the copy, with those caches. GOENV=off and the
+# empty GOCACHEPROG: neither go env -w nor the environment names another cache.
+go_release() {
+	arch=$1
+	shift
+	(cd "$src" && env CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOTOOLCHAIN="go$gomod" GOFLAGS=-mod=readonly GOWORK=off \
+		GOENV=off GOCACHEPROG='' GOCACHE="$work/go-build" GOMODCACHE="$work/go-mod" GOPROXY="$proxy" go "$@")
+}
+
 # The package web embeds web/dist. When the binary imports it, the interface is built in the
 # copy first, from package-lock.json, without install scripts; otherwise the build would be
 # lost work (today cmd/udns-server does not import it).
-module=$(cd "$src" && GOWORK=off go list -m) || fail "go list -m failed"
-deps=$(cd "$src" && env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN="go$gomod" GOFLAGS=-mod=readonly GOWORK=off \
-	go list -deps ./cmd/udns-server) || fail "go list -deps ./cmd/udns-server failed"
+module=$(go_release amd64 list -m) || fail "go list -m failed"
+deps=$(go_release amd64 list -deps ./cmd/udns-server) || fail "go list -deps ./cmd/udns-server failed"
 if printf '%s\n' "$deps" | grep -qxF "$module/web"; then
 	echo "$mode: the binary imports $module/web: building the web interface"
-	(cd "$src/web" && npm ci --ignore-scripts --prefer-offline --no-audit --no-fund >/dev/null && npm run build >/dev/null) ||
+	(cd "$src/web" && export NODE_DISABLE_COMPILE_CACHE=1 &&
+		npm ci --ignore-scripts --cache "$work/npm" --no-audit --no-fund >/dev/null && npm run build >/dev/null) ||
 		fail "the web interface did not build"
 	[ -f "$src/web/dist/index.html" ] || fail "web/dist/index.html is missing after npm run build"
 else
@@ -156,10 +176,9 @@ mkdir -p "$work/out"
 for arch in amd64 arm64; do
 	name=udns-server_${built}_linux_$arch
 	echo "$mode: building $name"
-	(cd "$src" && env CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOTOOLCHAIN="go$gomod" GOFLAGS=-mod=readonly GOWORK=off \
-		go build -trimpath \
+	go_release "$arch" build -trimpath \
 		-ldflags "-s -w -buildid= -X main.version=$built -X main.commit=$commit -X main.date=$date" \
-		-o "$work/out/$name" ./cmd/udns-server) || fail "compilation failed for linux/$arch"
+		-o "$work/out/$name" ./cmd/udns-server || fail "compilation failed for linux/$arch"
 done
 
 if command -v sha256sum >/dev/null 2>&1; then

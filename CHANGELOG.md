@@ -70,6 +70,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   in `HOME` and `TMPDIR` with every commit. The volume `udns-server-check-gocache-<uid>` of earlier versions is no
   longer used and can be removed. The output of the hook also hides bytes outside valid UTF-8 and every invisible
   character.
+- `make dist` compiles everything in folders of its own, empty at the start and removed at the end, and takes the Go
+  modules only from files that match `go.sum`: nothing old or changed in a cache reaches the binaries of a version.
 - Answers from zones in memory: a delegation whose addresses do not fit even over TCP is answered with its servers and
   the addresses that fit, with `TC`, and no longer without records; the `SERVFAIL` after a defect has the question and the
   OPT record; and names with thousands of types, chains of aliases and long names take much less time.

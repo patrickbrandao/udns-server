@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -159,6 +160,136 @@ func TestLeftoversOfKilledCommands(t *testing.T) {
 	want := []string{"go-4", "go-other"}
 	if got := list(t, c.dir); !slices.Equal(got, want) {
 		t.Errorf("the cache holds %v, want %v", got, want)
+	}
+}
+
+// What is kept does not end at the first entry that does not fit.
+func TestLargeEntryLeavesRoomForTheOthers(t *testing.T) {
+	c, _ := newCache(t, mib)
+	first, lock := open(t, c)
+	put(t, first, "aa/large-d", 900<<10, time.Minute)
+	put(t, first, "bb/small-d", 200<<10, time.Hour)
+	put(t, first, "cc/older-d", 200<<10, 48*time.Hour)
+	put(t, first, "dd/oldest-d", 200<<10, 72*time.Hour)
+	_ = lock.Close()
+
+	second, _ := open(t, c)
+	if got, want := list(t, second), []string{"bb", "cc"}; !slices.Equal(got, want) {
+		t.Errorf("kept %v, want %v", got, want)
+	}
+	if size, err := diskUsage(second); err != nil || size > c.limit/2 {
+		t.Errorf("the next folder starts with %d bytes (%v), more than half of %d", size, err, c.limit)
+	}
+}
+
+// openOrHang fails when open does not end. The time only counts when it never does.
+func openOrHang(t *testing.T, c *cache) (string, error) {
+	t.Helper()
+	type result struct {
+		folder string
+		lock   *os.File
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		folder, lock, err := c.open()
+		done <- result{folder, lock, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err == nil {
+			_ = r.lock.Close()
+		}
+		return r.folder, r.err
+	case <-time.After(2 * time.Minute):
+		t.Fatal("open does not end")
+		return "", nil
+	}
+}
+
+// A number written in another way is not a folder of the cache: the folder that it would be, go-1,
+// is another one, and open looked for it for ever.
+func TestOtherNamesOfANumber(t *testing.T) {
+	for _, name := range []string{"go-01", "go-+1", "go-0", "go--1", "go-1x", "go-", "1", "go-go-1", "go-99999999999999999999"} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := newCache(t, mib)
+			put(t, c.dir, name+"/aa/x-d", 2<<20, 0)
+			folder, err := openOrHang(t, c)
+			if want := filepath.Join(c.dir, "go-1"); err != nil || folder != want {
+				t.Errorf("folder %s (%v), want %s", folder, err, want)
+			}
+			if _, err := os.Stat(filepath.Join(c.dir, name, "aa/x-d")); err != nil {
+				t.Errorf("what is not of the cache was touched: %v", err)
+			}
+		})
+	}
+}
+
+// On a disk where the case of a name does not matter (macOS), making go-1 finds Go-1.
+func TestSameNameInAnotherCase(t *testing.T) {
+	c, _ := newCache(t, mib)
+	put(t, c.dir, "Go-1/aa/x-d", 10, 0)
+	_, err := os.Stat(filepath.Join(c.dir, "go-1"))
+	same := err == nil
+	folder, err := openOrHang(t, c)
+	if same && (err == nil || !strings.Contains(err.Error(), "under another name")) {
+		t.Errorf("folder %s (%v), want an error that names Go-1", folder, err)
+	}
+	if !same && err != nil {
+		t.Errorf("Go-1 is another folder here, and it got in the way: %v", err)
+	}
+}
+
+func TestLastNumber(t *testing.T) {
+	c, _ := newCache(t, mib)
+	put(t, c.folder(math.MaxInt), "aa/big-d", 2<<20, 0)
+	if folder, err := openOrHang(t, c); err == nil || !strings.Contains(err.Error(), "no number comes after it") {
+		t.Errorf("folder %s (%v), want an error", folder, err)
+	}
+}
+
+// What is behind a link would not be measured, so nothing that is not a folder or a regular file
+// is accepted.
+func TestLinksAreRefused(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		plant func(c *cache, outside string) error
+		text  string
+	}{
+		{"last folder", func(c *cache, outside string) error {
+			return os.Symlink(outside, c.folder(1))
+		}, "go-1 is not a folder"},
+		{"older folder", func(c *cache, outside string) error {
+			return errors.Join(os.Symlink(outside, c.folder(1)), os.Mkdir(c.folder(2), 0o750))
+		}, "go-1 is not a folder"},
+		{"file with the name of a folder", func(c *cache, _ string) error {
+			return os.WriteFile(c.folder(1), nil, 0o600)
+		}, "go-1 is not a folder"},
+		{"folder of entries", func(c *cache, outside string) error {
+			return errors.Join(os.Mkdir(c.folder(1), 0o750), os.Symlink(outside, filepath.Join(c.folder(1), "aa")))
+		}, "aa is neither a folder nor a regular file"},
+		{"entry", func(c *cache, outside string) error {
+			return errors.Join(os.MkdirAll(filepath.Join(c.folder(1), "aa"), 0o750),
+				os.Symlink(filepath.Join(outside, "bb/x-d"), filepath.Join(c.folder(1), "aa/x-d")))
+		}, "x-d is neither a folder nor a regular file"},
+		{"pipe", func(c *cache, _ string) error {
+			return errors.Join(os.Mkdir(c.folder(1), 0o750), syscall.Mkfifo(filepath.Join(c.folder(1), "x-d"), 0o600))
+		}, "x-d is neither a folder nor a regular file"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newCache(t, mib)
+			outside := t.TempDir()
+			put(t, outside, "bb/x-d", 2<<20, 0)
+			if err := errors.Join(os.Mkdir(c.dir, 0o750), tt.plant(c, outside)); err != nil {
+				t.Fatal(err)
+			}
+			if folder, err := openOrHang(t, c); err == nil || !strings.Contains(err.Error(), tt.text) {
+				t.Errorf("folder %s (%v), want an error with %q", folder, err, tt.text)
+			}
+			if _, err := os.Stat(filepath.Join(outside, "bb/x-d")); err != nil {
+				t.Errorf("a file outside the cache is gone: %v", err)
+			}
+		})
 	}
 }
 

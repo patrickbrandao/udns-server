@@ -2,7 +2,7 @@
 # Proves that the steps [compare] and [fuzz] of `make check-full` (task 079) fail, naming the
 # defect: [compare] when an answer of the product is wrong, or when the list of accepted
 # differences does not say what happens; [fuzz] when an input breaks a target, when one never
-# ends, and when a target would not run.
+# ends, and when a target would not run. Also that what [fuzz] keeps has a limit and no link.
 #
 # Usage: sh test/check/selftest-compare.sh [<text>]   (also run by make check-selftest)
 #
@@ -50,11 +50,15 @@ done <"$work/list"
 cd "$copy"
 git init -q -b main
 # The Go cache of the verification, so that no case starts by building every package again. What
-# the planted defects teach the fuzzing stays here: a folder of its own, with a link to the rest.
-shared=$(sh "$root/scripts/check-cache.sh" sh -c 'printf "%s\n" "$GOCACHE"')
+# the planted defects teach the fuzzing stays here: a folder of its own, with the same entries, by
+# hard links as test/check/gocache makes them, or copied when TMPDIR is in another disk. A link to
+# the folder is refused. The command holds the lock of the folder while it runs. An entry that goes
+# away meanwhile is only built again. trim.txt, which the go command writes in place, is not shared.
 mkdir -p .cache/check-cache
-ln -s "$shared" ".cache/check-cache/${shared##*/}"
-ln -s "${shared%/*}/tool" .cache/check-cache/tool
+sh "$root/scripts/check-cache.sh" sh -c '
+	ln -s "${GOCACHE%/*}/tool" "$1/tool"
+	cp -Rl "$GOCACHE" "$1/" 2>/dev/null || cp -Rp "$GOCACHE" "$1/" || true' sh "$copy/.cache/check-cache"
+find .cache/check-cache/go-* -name trim.txt -exec rm -f {} +
 git config user.name "selftest"
 git config user.email "selftest@example.invalid"
 git config commit.gpgsign false
@@ -180,6 +184,33 @@ if selected "fuzz, target that this machine does not build"; then
 	printf '//go:build plan9\n\npackage log\n\nimport "testing"\n\nfunc FuzzPlanted(f *testing.F) {}\n' >internal/log/planted_test.go
 	expect_fail "fuzz, target that this machine does not build" "> internal/log FuzzPlanted
 FAIL [fuzz]" make --no-print-directory fuzz
+fi
+
+corpus=.cache/check-cache/fuzz
+if selected "fuzz, link in what is kept"; then
+	rm -rf "$corpus"
+	mkdir -p "$work/elsewhere" "$corpus/internal-log"
+	ln -s "$work/elsewhere" "$corpus/internal-log/FuzzAppendJSONString"
+	expect_fail "fuzz, link in what is kept" \
+		"FuzzAppendJSONString is neither a folder nor a regular file" fuzz_one FuzzAppendJSONString
+	rm -rf "$corpus"
+fi
+if selected "fuzz, limit of what is kept"; then
+	ran=$((ran + 1))
+	kept=$corpus/internal-log/FuzzAppendJSONString
+	mkdir -p "$kept"
+	awk -v to="$kept" 'BEGIN { for (n = 1; n <= 2100; n++) { f = to "/" sprintf("%016x", n); printf "go test fuzz v1\nstring(\"%d\")\n", n >f; close(f) } }'
+	rc=0
+	fuzz_one FuzzAppendJSONString >"$log" 2>&1 || rc=$?
+	left=$(find "$kept" -type f | wc -l | tr -d ' ')
+	if [ "$rc" -ne 0 ] || [ "$left" -ne 2000 ]; then
+		failures=$((failures + 1))
+		echo "selftest-compare: FAIL fuzz, limit of what is kept: exit code $rc, $left inputs left of 2100, want 2000"
+		tail -n 25 "$log" | cut -c1-300 | sed 's/^/    | /'
+	else
+		echo "selftest-compare: ok   fuzz, limit of what is kept: $left inputs left of 2100"
+	fi
+	rm -rf "$corpus"
 fi
 
 finished=1
