@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 065 entregue (9960938): `make check` passa inteiro em Linux arm64 e em macOS; um arquivo Go que nenhum alvo Linux compila reprova nas duas máquinas. Nada executado em Linux amd64 nem com `make check-full` em Linux.
 - 2026-12-12: tarefa 063 entregue (5ec9c68): os testes cobram as famílias de segredo, chave, banco, `.git` e `tmp/` pelo comportamento dos padrões, e os nomes mínimos do bloco de velocidade; `**/dist` não colide mais.
 - 2026-12-12: tarefa 064 entregue (ba2ec95): comandos com sucesso voltam a passar por `main()` nos testes de processo; `TestProcessVersion`. Só testes.
 - 2026-12-12: tarefa 060 entregue (19c6daf): `make hooks` grava o caminho absoluto do gancho da pasta principal; o gancho verifica todo commit que o remoto não tem, do mais antigo ao mais novo; `go.work` ignorado não alcança a cópia limpa; o autoteste guarda a saída inteira de um caso que falha.
@@ -77,15 +78,17 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 065 | revisor | em andamento (`make check` em uma máquina Linux) |
+| 066 | revisor | em andamento (exemplos que faltam nas guardas do `.dockerignore`) |
 
 ## Revisões pendentes
 
 - 060 (commit 19c6daf): revisão em andamento desde 2026-12-12. `make hooks` já rodou no repositório (caminho absoluto).
-- 063 (commit 5ec9c68): revisão em andamento desde 2026-12-12.
+- 065 (commit 9960938): revisão em andamento desde 2026-12-12.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 063: aprovada com 5 achados baixos (tarefa 066). `make check`, `make containers` e `selftest-containers.sh` passaram em `5ec9c68`. A leitura dos padrões no teste bate com o BuildKit 0.35.1 em 55 variantes, salvo três sintaxes que o arquivo não usa. Com o arquivo real, nenhum nome protegido entra no contexto.
 
 Revisão da 064: aprovada com 3 achados baixos, aceitos sem correção (ver abaixo). `make check` passou em `ba2ec95`; as trocas do código de saída e das saídas em `main()` reprovam em macOS e Linux; um servidor real de outro processo na mesma porta não engana o teste. Observação conferida pela sessão principal com o binário: ao iniciar, o servidor rotaciona o `service.log` anterior, sem perder registro. A tratar na F1, na tarefa do banco: dois processos na mesma pasta de dados não se recusam hoje.
 
@@ -229,7 +232,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-065 em andamento; revisões 060 e 063. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+066 em andamento; revisões 060 e 065. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
