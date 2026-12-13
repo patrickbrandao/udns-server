@@ -15,6 +15,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   batches written whole or not at all, a version for each item that a wrong clock does not break, refusal of an edit
   over an old version with the current values, history with the previous values and without any secret, zones as they
   were at any instant of it, and the same result in every server whatever the order in which batches arrive.
+- Zones in memory made from the database, not used by `serve` yet: each change is in the answers whole or not at all,
+  right after it is on disk. An edit is refused only for the problems that it makes in the zone; the ones left by
+  simultaneous edits of other servers are returned as warnings.
 - Reading and writing of DNS messages, with name compression, EDNS(0), records of unknown types and truncation to a
   size limit. The server does not answer queries yet.
 - Records in text and in binary, with checks that say which field is wrong and why: SOA, NS, A, AAAA, CNAME, MX, TXT,

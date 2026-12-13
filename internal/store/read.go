@@ -57,6 +57,9 @@ func (k Key) query() Query {
 	return q
 }
 
+// setsQuery returns the query that finds the sets of a zone.
+func (k Key) setsQuery() Query { return Query{Kind: KindRRset, Zone: &k.Zone, View: k.View} }
+
 // Items lists the items of one kind that exist. The zones and accounts that they belong to exist
 // too: if the one asked for does not, there are none.
 func (s *Store) Items(ctx context.Context, q Query) (items []Item, err error) {
@@ -194,13 +197,19 @@ func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
 	return items, err
 }
 
-func (s *Store) listRRsets(t *txn, q Query) ([]Item, error) {
+func (s *Store) listRRsets(t *txn, q Query) (items []Item, err error) {
+	err = s.eachRRset(t, q, func(item Item) { items = append(items, item) })
+	return items, err
+}
+
+// eachRRset calls f for each set of records that the query asks for.
+func (s *Store) eachRRset(t *txn, q Query, f func(Item)) error {
 	zone := nameKey(*q.Zone)
 	var newest Version
 	found, err := t.get("SELECT newest FROM item WHERE kind = 'zone' AND zone = ? AND view = ? AND account = '' AND id = '' "+
 		"AND created <> zeroblob(16)", []any{zone, q.View}, &newest)
 	if err != nil || !found {
-		return nil, err
+		return err
 	}
 	var where condition
 	where.and("zone = ? AND view = ? AND value IS NOT NULL", zone, q.View)
@@ -214,23 +223,22 @@ func (s *Store) listRRsets(t *txn, q Query) ([]Item, error) {
 		where.and("(name, type) > (?, ?)", q.After.rrsetArgs()[2:]...)
 	}
 	query := where.limited("SELECT name, type, version, value, active FROM rrset", "name, type", q.Limit)
-	var items []Item
-	err = t.each(query, where.args, func(scan func(...any) error) error {
+	return t.each(query, where.args, func(scan func(...any) error) error {
 		item := Item{Key: Key{Kind: KindRRset, Zone: q.Zone.Lower(), View: q.View}}
 		var value []byte
 		if err := scan(nameColumn{&item.Key.Name}, &item.Key.Type, &item.Version, &value, &item.Active); err != nil {
 			return dbError("read a set of records", err)
 		}
-		var err error
-		item.Value, err = s.decode(item.Key, value)
+		if item.Value, err = s.decode(item.Key, value); err != nil {
+			return err
+		}
 		if item.Key.Type == dns.TypeSOA {
 			item.Value = s.withSerial(item.Key, item.Value, newest.Serial())
 		}
 		item.Active = item.Active && item.Value.Rejected == nil
-		items = append(items, item)
-		return err
+		f(item)
+		return nil
 	})
-	return items, err
 }
 
 // HistoryQuery says which part of the history to list.

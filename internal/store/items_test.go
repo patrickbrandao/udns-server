@@ -248,6 +248,7 @@ func (s *server) dumped(t *testing.T) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.checkZones(t)
 	return out
 }
 

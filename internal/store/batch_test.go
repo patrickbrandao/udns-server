@@ -42,7 +42,7 @@ func TestMalformedBatch(t *testing.T) {
 		}, ErrBatchSize},
 		"repeated":           {func(b *Batch) { b.Changes = append(b.Changes, b.Changes[1]) }, ErrRepeated},
 		"kind":               {func(b *Batch) { set(b).Key.Kind = "x" }, ErrKind},
-		"outside the zone":   {func(b *Batch) { set(b).Key.Zone = name("x.com.") }, ErrOutsideZone},
+		"outside the zone":   {func(b *Batch) { set(b).Key.Zone = name("x.com.") }, dns.ErrOutOfZone},
 		"operation":          {func(b *Batch) { set(b).Op = "x" }, ErrOperation},
 		"set created":        {func(b *Batch) { set(b).Op = OpCreate }, ErrOperation},
 		"put without value":  {func(b *Batch) { set(b).Value = Value{} }, ErrOperation},
@@ -125,7 +125,10 @@ func TestOtherVersion(t *testing.T) {
 			t.Error(diff)
 		}
 	}
-	older.accept = accept // the program was updated
+	older.accept = accept // the program was updated, and so it started again
+	if err := older.loadZones(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	expect(t, "after the update", older.show(t, testZone), newer.show(t, testZone))
 
 	// What no version accepts is kept too, whatever it is, and takes nothing away from the zone.

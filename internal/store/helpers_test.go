@@ -89,6 +89,7 @@ var children = map[string]func() error{
 	},
 	// limited writes until the limit of file size of the process stops it.
 	"limited": limitedChild,
+	"unknown": unknownChild,
 }
 
 // childCommand returns the command that runs this test binary, and nothing else, as another

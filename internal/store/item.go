@@ -153,7 +153,7 @@ func (k Key) check() (field string, err error) {
 	case !rrset:
 		return "", nil
 	case !k.Name.IsSubdomainOf(k.Zone):
-		return "name", ErrOutsideZone
+		return "name", dns.ErrOutOfZone
 	case k.Type == 0: // reserved; in Query, it means any type
 		return "type", dns.ErrRRsetType
 	}
@@ -193,20 +193,15 @@ type RawRRset struct {
 func (v Value) IsZero() bool { return v.RRset == nil && v.Raw == nil && v.Data == nil }
 
 // acceptRRset checks a set against the rules of this version of the program that concern the
-// set alone. Other versions may have others.
+// set alone, whatever else the zone has. Other versions may have others. The rules of the zone as
+// a whole are in dns.NewZone.
 func acceptRRset(k Key, raw RawRRset) (dns.RRset, error) {
-	atTop := k.Name.Equal(k.Zone)
 	switch k.Type {
 	case dns.TypeRRSIG, dns.TypeNSEC, dns.TypeDNSKEY, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
 		return dns.RRset{}, ErrTypeOfServer
-	case dns.TypeSOA:
-		if !atTop {
-			return dns.RRset{}, ErrSOAPlace
-		}
-	case dns.TypeCNAME:
-		if atTop {
-			return dns.RRset{}, ErrCNAMEAtTop
-		}
+	}
+	if err := dns.CheckPlace(k.Zone, k.Name, k.Type); err != nil {
+		return dns.RRset{}, err
 	}
 	return dns.NewRRset(k.Name, k.Type, raw.TTL, raw.Data)
 }

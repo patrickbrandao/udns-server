@@ -24,7 +24,7 @@ func (s *server) replay(t *testing.T, batches []Batch, check func(*txn)) {
 			if err != nil {
 				return err
 			}
-			if _, err := s.applyBatch(tx, b.BatchInfo, changes); err != nil {
+			if _, _, err := s.applyBatch(tx, b.BatchInfo, changes); err != nil {
 				return fmt.Errorf("batch %d of %s: %w", b.Seq, b.Origin, err)
 			}
 		}
@@ -311,6 +311,7 @@ func (w *world) future() {
 func (w *world) step() {
 	w.attempts++
 	s := w.servers[w.random.below(len(w.servers))]
+	defer s.checkZones(w.t)
 	s.after(time.Duration(w.random.below(3)) * time.Millisecond) // often the same one
 	if w.random.below(10) == 0 {
 		s.pull(w.t, w.servers[w.random.below(len(w.servers))])

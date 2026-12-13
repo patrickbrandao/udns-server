@@ -68,12 +68,60 @@ which the changes arrive. The other rules follow from this one:
   than all the others; if not, it is the one that becomes inactive. Inactive sets are kept, and come back when the
   active one is deleted. A single server refuses to create this.
 - **A set that this version of the program does not accept**, made by a server of another version, is kept and sent on
-  as it came. It is inactive here, with the reason, until a version that accepts it starts.
+  as it came. It is inactive here, with the reason, until a version that accepts it starts. See
+  [below](#sets-that-are-not-accepted).
 
 The serial of the SOA record is the time of the newest version of the zone, in seconds since 1970. It never goes back,
 also after the zone is deleted and created again. The one typed in the record is ignored.
 
 Names are kept in lower case.
+
+## Zones in memory
+
+The server reads all the zones when it starts, checks them and keeps them in memory, ready for the answers. Queries read
+them without waiting for anything, and go on when the database fails.
+
+Each batch takes their place whole, also when it changes several zones, right after the database confirms it: no query
+sees a part of it. When the database refuses a batch, or its result is unknown, the zones in memory stay as they were.
+
+An edit makes its whole zone again in memory, which takes longer the larger the zone is. Measured with 50,000 sets of
+records, without DNSSEC, in a container with one processor and 256 MB, on an Apple M2 busy with other work (a load above
+60 for 8 processors):
+
+| | 500 zones of 100 sets | 1 zone of 50,000 sets |
+|---|---|---|
+| Start | 0.8 s | 0.9 s |
+| Memory of the process after it | 46 MB | 46 MB |
+| An edit of one set, from the request to the answers: median | 14 ms | 90 ms |
+| The same: 99% of them | 78 ms | 230 ms |
+| Largest memory of the container during the edits | 64 MB | 89 MB |
+
+### Problems of a zone
+
+An edit is checked against the zone that it would leave, with the rules of [dns.md](dns.md#checks-of-a-zone), and
+refused only for the problems that it makes itself. The zone may already have others, left by edits made at the same time
+in different servers: an MX to a name that became an alias, for instance. They do not stop other edits, such as the
+renewal of a certificate. They come back with the result of each edit of the zone, as warnings, until someone repairs
+them. A new warning of `dns.md` comes back once, with the edit that caused it.
+
+An edit may cause a problem in a set that it does not touch. Deleting the records of a name may bring back an alias that
+had lost to them, where an MX leads: that edit is refused too.
+
+### Sets that are not accepted
+
+A set made by a newer version of the program, with something that this one does not know, is not used in the answers of
+this server: to who asks for it, it does not exist. The server reports it when it arrives and, with one warning for each
+zone, when it starts.
+
+If that set is the SOA or the NS of the zone, the zone goes on answering with its other records, because another server
+of the group may not be within reach:
+
+- without the SOA, what does not exist gets `SERVFAIL`, and so does a question for the SOA. The resolver then tries
+  another server, and keeps no false answer;
+- without the NS, a question for it gets an answer without records.
+
+Edits of the zone are accepted, with a warning. The way out is to update the program of this server. Writing the set over
+also works, but it replaces the set in every server.
 
 ## History
 

@@ -71,8 +71,6 @@ CREATE TABLE rrset (
     active INTEGER NOT NULL CHECK (active IN (0, 1)),
     PRIMARY KEY (zone, view, name, type)
 ) STRICT, WITHOUT ROWID;
--- NS, MX and SRV, whose targets may not have a CNAME.
-CREATE INDEX rrset_with_target ON rrset (zone, view) WHERE type IN (2, 15, 33);
 
 -- Sets that the deletion of their zone took away, for the history.
 CREATE TABLE dropped_rrset (

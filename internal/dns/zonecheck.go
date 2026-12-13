@@ -67,6 +67,21 @@ type checker struct {
 	problems []Problem
 }
 
+// CheckPlace returns why a set of this name and type has no place in a zone, whatever else the
+// zone has, or nil.
+func CheckPlace(zone, name Name, t Type) error {
+	atTop := name.Len() == zone.Len()
+	switch {
+	case !name.IsSubdomainOf(zone):
+		return ErrOutOfZone
+	case t == TypeSOA && !atTop:
+		return ErrSOAPlace
+	case t == TypeCNAME && atTop:
+		return ErrApexCNAME
+	}
+	return nil
+}
+
 func (c *checker) report(s *RRset, err error) {
 	c.problems = append(c.problems, Problem{Name: s.Name, Type: s.Type, Err: err})
 }
@@ -114,10 +129,6 @@ func (c *checker) checkSet(i int, s *zoneSet) {
 		return
 	}
 	switch s.Type {
-	case TypeSOA:
-		if c.z.keys[i] != "" {
-			c.report(&s.RRset, ErrSOAPlace)
-		}
 	case TypeDS:
 		if n.cut != i {
 			c.warn(&s.RRset, ErrLoneDS)

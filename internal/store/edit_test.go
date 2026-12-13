@@ -147,6 +147,7 @@ func TestInvalidEdit(t *testing.T) {
 	}
 	twoCNAMEs := &dns.RRset{Name: name("x." + testZone), Type: dns.TypeCNAME}
 
+	alone, leads := ".example.com. CNAME: "+dns.ErrCNAMEAlone.Error(), ".example.com.: "+dns.ErrTargetAlias.Error()
 	before := s.dumped(t)
 	for what, test := range map[string]struct {
 		items []EditItem
@@ -157,21 +158,21 @@ func TestInvalidEdit(t *testing.T) {
 		"too large":     {large, "-1 : " + ErrBatchSize.Error()},
 		"repeated":      {[]EditItem{rr(testZone, "x", dns.TypeA, "192.0.2.1"), rr(testZone, "X", dns.TypeA, "192.0.2.2")}, "1 : " + ErrRepeated.Error()},
 		"no zone":       {[]EditItem{rr("other.com.", "www", dns.TypeA, "192.0.2.1")}, "0 : " + ErrNoOwner.Error()},
-		"outside":       {[]EditItem{with(rr("other.com.", "www", dns.TypeA, "192.0.2.1"), func(i *EditItem) { i.Key.Zone = name(testZone) })}, "0 name: " + ErrOutsideZone.Error()},
+		"outside":       {[]EditItem{with(rr("other.com.", "www", dns.TypeA, "192.0.2.1"), func(i *EditItem) { i.Key.Zone = name(testZone) })}, "0 name: " + dns.ErrOutOfZone.Error()},
 		"without NS":    {newZone("other.com.")[:2], "0 : " + ErrZoneNeeds.Error()},
 		"without SOA":   {[]EditItem{newZone("other.com.")[0], newZone("other.com.")[2]}, "0 : " + ErrZoneNeeds.Error()},
 		"delete NS":     {[]EditItem{rr(testZone, "@", dns.TypeNS)}, "0 : " + ErrZoneNeeds.Error()},
 		"delete SOA":    {[]EditItem{rr(testZone, "@", dns.TypeSOA)}, "0 : " + ErrZoneNeeds.Error()},
-		"second SOA":    {[]EditItem{rr(testZone, "x", dns.TypeSOA, "ns1 admin 1 2 3 4 5")}, "0 type: " + ErrSOAPlace.Error()},
-		"CNAME at top":  {[]EditItem{rr(testZone, "@", dns.TypeCNAME, "www")}, "0 type: " + ErrCNAMEAtTop.Error()},
-		"CNAME with A":  {[]EditItem{rr(testZone, "www", dns.TypeCNAME, "x")}, "0 type: " + ErrWithCNAME.Error()},
-		"A with CNAME":  {[]EditItem{rr(testZone, "alias", dns.TypeA, "192.0.2.1")}, "0 type: " + ErrWithCNAME.Error()},
-		"both at once":  {[]EditItem{rr(testZone, "x", dns.TypeA, "192.0.2.1"), rr(testZone, "y", dns.TypeA, "192.0.2.1"), rr(testZone, "x", dns.TypeCNAME, "y")}, "0 type: " + ErrWithCNAME.Error() + "; 2 type: " + ErrWithCNAME.Error()},
-		"MX to CNAME":   {[]EditItem{rr(testZone, "x", dns.TypeMX, "10 mail", "20 Alias")}, "0 value: " + ErrTargetCNAME.Error()},
-		"NS to CNAME":   {[]EditItem{rr(testZone, "sub", dns.TypeNS, "alias")}, "0 value: " + ErrTargetCNAME.Error()},
-		"SRV to CNAME":  {[]EditItem{rr(testZone, "_x._tcp", dns.TypeSRV, "1 1 80 new"), rr(testZone, "new", dns.TypeCNAME, "www")}, "0 value: " + ErrTargetCNAME.Error() + "; 1 name: " + ErrTargetCNAME.Error()},
-		"CNAME with MX": {[]EditItem{rr(testZone, "mail", dns.TypeA), rr(testZone, "Mail", dns.TypeCNAME, "www")}[1:], "0 type: " + ErrWithCNAME.Error()},
-		"CNAME of NS":   {[]EditItem{rr(testZone, "ns1", dns.TypeCNAME, "www")}, "0 name: " + ErrTargetCNAME.Error()},
+		"second SOA":    {[]EditItem{rr(testZone, "x", dns.TypeSOA, "ns1 admin 1 2 3 4 5")}, "0 type: " + dns.ErrSOAPlace.Error()},
+		"CNAME at top":  {[]EditItem{rr(testZone, "@", dns.TypeCNAME, "www")}, "0 type: " + dns.ErrApexCNAME.Error()},
+		"CNAME with A":  {[]EditItem{rr(testZone, "www", dns.TypeCNAME, "x")}, "0 type: www" + alone},
+		"A with CNAME":  {[]EditItem{rr(testZone, "alias", dns.TypeA, "192.0.2.1")}, "0 type: alias" + alone},
+		"both at once":  {[]EditItem{rr(testZone, "x", dns.TypeA, "192.0.2.1"), rr(testZone, "y", dns.TypeA, "192.0.2.1"), rr(testZone, "x", dns.TypeCNAME, "y")}, "0 type: x" + alone + "; 2 type: x" + alone},
+		"MX to CNAME":   {[]EditItem{rr(testZone, "x", dns.TypeMX, "10 mail", "20 Alias")}, "0 value: x.example.com. MX exchange Alias" + leads},
+		"NS to CNAME":   {[]EditItem{rr(testZone, "sub", dns.TypeNS, "alias")}, "0 value: sub.example.com. NS name server alias" + leads},
+		"SRV to CNAME":  {[]EditItem{rr(testZone, "_x._tcp", dns.TypeSRV, "1 1 80 new"), rr(testZone, "new", dns.TypeCNAME, "www")}, "0 value: _x._tcp.example.com. SRV target new" + leads + "; 1 name: _x._tcp.example.com. SRV target new" + leads},
+		"CNAME with MX": {[]EditItem{rr(testZone, "mail", dns.TypeA), rr(testZone, "Mail", dns.TypeCNAME, "www")}[1:], "0 type: mail" + alone},
+		"CNAME of NS":   {[]EditItem{rr(testZone, "ns1", dns.TypeCNAME, "www")}, "0 name: example.com. NS name server ns1" + leads},
 		"type":          {[]EditItem{rr(testZone, "x", dns.TypeDNAME, `\# 1 00`)}, "0 type: " + ErrNotEditable.Error()},
 		"signature": {[]EditItem{with(rr(testZone, "x", dns.TypeA, "192.0.2.1"), func(i *EditItem) { i.Key.Type = dns.TypeRRSIG })},
 			"0 type: " + ErrNotEditable.Error()},
@@ -246,7 +247,7 @@ func TestRepairAfterMerge(t *testing.T) {
 	expect(t, "merged", a.show(t, testZone), merged)
 
 	// The one that lost does not take the place of the other in silence.
-	if _, err := a.after(2*time.Second).tryCommit(t.Context(), rr(testZone, "www", dns.TypeA, "192.0.2.2")); !errors.Is(err, ErrWithCNAME) {
+	if _, err := a.after(2*time.Second).tryCommit(t.Context(), rr(testZone, "www", dns.TypeA, "192.0.2.2")); !errors.Is(err, dns.ErrCNAMEAlone) {
 		t.Errorf("edit of the inactive set: %v", err)
 	}
 	// Other names are not stopped by what is wrong here.

@@ -62,6 +62,9 @@ type txn struct {
 	// statements has the queries already run. From the second time on, each one is kept
 	// prepared until the transaction ends: reading its text takes as long as running it.
 	statements map[string]*sql.Stmt
+	// confirmed, if there is one, runs once the transaction is committed, and before any other
+	// writing transaction begins. It does not run when the result of the commit is unknown.
+	confirmed func()
 }
 
 // runner is what runs a query: the transaction, or a statement that has its text.
@@ -233,5 +236,11 @@ func transact(ctx context.Context, db *sql.DB, ready func() error, fn func(*txn)
 	if t.failed != nil {
 		return t.failed
 	}
-	return commit(tx)
+	if err := commit(tx); err != nil {
+		return err
+	}
+	if t.confirmed != nil {
+		t.confirmed()
+	}
+	return nil
 }

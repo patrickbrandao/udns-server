@@ -23,6 +23,11 @@ type Result struct {
 	// are kept and go to the other servers, and are not used here; see Value.Rejected. The
 	// operator should know.
 	Rejected []ItemError
+	// Warnings has what the batch left wrong in the zones that it concerns, without a reason to
+	// refuse it. After Commit, the ones with Warning are new, and the others were there before
+	// the edit, left by simultaneous edits of other servers: the user should repair them. After
+	// Apply, all of them are new. Store.Problems has the rest.
+	Warnings []ZoneProblem
 	// Known: the batch had been received before, and nothing changed.
 	Known bool
 	// Ahead is how far the version of the batch is ahead of the local clock, when it is more
@@ -45,7 +50,17 @@ func (s *Store) Apply(ctx context.Context, b Batch) (Result, error) {
 	}
 	var result Result
 	err = s.update(ctx, func(t *txn) error {
-		result, err = s.applyBatch(t, b.BatchInfo, changes)
+		var a *applier
+		if result, a, err = s.applyBatch(t, b.BatchInfo, changes); err != nil || result.Known {
+			return err
+		}
+		zones, problems, err := s.renew(a, changes)
+		for _, p := range problems {
+			if p.isNew {
+				result.Warnings = append(result.Warnings, p.ZoneProblem)
+			}
+		}
+		t.confirmed = func() { s.publish(zones, result.Changed) }
 		return err
 	})
 	if err != nil {
@@ -54,7 +69,7 @@ func (s *Store) Apply(ctx context.Context, b Batch) (Result, error) {
 	return result, nil
 }
 
-func (s *Store) applyBatch(t *txn, b BatchInfo, changes []preparedChange) (Result, error) {
+func (s *Store) applyBatch(t *txn, b BatchInfo, changes []preparedChange) (Result, *applier, error) {
 	b.Time = b.Time.Truncate(time.Millisecond).UTC()
 	result := Result{BatchInfo: b}
 	if now := milliseconds(s.now()); b.Version.Time > now+aheadLimit {
@@ -62,20 +77,20 @@ func (s *Store) applyBatch(t *txn, b BatchInfo, changes []preparedChange) (Resul
 	}
 	state, err := readOrigin(t, b.Origin)
 	if err != nil {
-		return Result{}, err
+		return Result{}, nil, err
 	}
 	if result.Known, err = state.knows(t, b); err != nil || result.Known {
-		return result, err
+		return result, nil, err
 	}
 	a := newApplier(t, s.keys, b.Version)
 	if err := a.apply(changes); err != nil {
-		return Result{}, err
+		return Result{}, nil, err
 	}
 	if err := a.settle(); err != nil {
-		return Result{}, err
+		return Result{}, nil, err
 	}
 	result.Changed, result.Rejected = a.changed, a.rejected
-	return result, record(t, b, changes, state)
+	return result, a, record(t, b, changes, state)
 }
 
 // originState is what was received from a server: every batch from 1 to have, and none above
@@ -171,11 +186,15 @@ type applier struct {
 	// rejected has the sets that won and that this version of the program does not accept.
 	rejected []ItemError
 	seen     map[Key]struct{} // the ones in changed
+	// voided has the zones and accounts that lost everything that was older than the batch.
+	voided map[Key]struct{}
+	// lost has the sets that were active, or were put by the batch, and are not after settle.
+	lost []Key
 }
 
 func newApplier(t *txn, keys *keyring, version Version) *applier {
 	return &applier{t: t, keys: keys, version: version,
-		owners: map[Key]*row{}, names: map[Key]struct{}{}, seen: map[Key]struct{}{}}
+		owners: map[Key]*row{}, names: map[Key]struct{}{}, seen: map[Key]struct{}{}, voided: map[Key]struct{}{}}
 }
 
 func (a *applier) change(k Key) {
@@ -267,6 +286,7 @@ func (a *applier) applyOwner(c preparedChange) error {
 	existed := r.exists(c.Key)
 	if (c.Op == OpDelete || c.Op == OpRecreate) && r.floor.Less(a.version) {
 		r.floor = a.version
+		a.voided[c.Key] = struct{}{}
 		if err := a.void(c.Key); err != nil {
 			return err
 		}
@@ -344,7 +364,7 @@ func (a *applier) applyItem(c preparedChange) error {
 		a.names[name] = struct{}{}
 		a.order = append(a.order, name)
 	}
-	// It counts as active until settle, so that editor.check finds what this batch made wrong.
+	// It counts as active until settle, which so finds whether it loses: see applier.lost.
 	_, err = a.t.exec("INSERT INTO rrset (zone, view, name, type, version, value, active) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1) "+
 		"ON CONFLICT (zone, view, name, type) DO UPDATE SET version = ?5, value = ?6, active = 1",
 		append(c.Key.rrsetArgs(), a.version.bytes(), c.value)...)
@@ -397,6 +417,9 @@ func (a *applier) settleName(name Key) error {
 			return err
 		}
 		a.change(set.key)
+		if !active {
+			a.lost = append(a.lost, set.key)
+		}
 	}
 	return nil
 }

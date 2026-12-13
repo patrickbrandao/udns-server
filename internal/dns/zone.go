@@ -69,13 +69,12 @@ func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
 	)
 	for i := range sets {
 		s := &sets[i]
-		rel, ok := s.Name.relativeTo(name)
-		switch {
-		case !ok:
-			c.report(s, ErrOutOfZone)
-		case s.Type == TypeCNAME && rel == "":
-			c.report(s, ErrApexCNAME)
-		case len(s.data) > 0:
+		if err := CheckPlace(name, s.Name, s.Type); err != nil {
+			c.report(s, err)
+			continue
+		}
+		if len(s.data) > 0 {
+			rel, _ := s.Name.relativeTo(name)
 			start := len(arena)
 			arena = appendKey(arena, rel)
 			entries = append(entries, entry{start: start, end: len(arena), set: s})

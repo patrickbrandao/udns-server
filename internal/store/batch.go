@@ -40,14 +40,11 @@ var (
 	ErrRecordSize   = errors.New("the data of a record is longer than 65535 bytes")
 	ErrPrivate      = errors.New("this kind of item, or of change, has no private part")
 
-	ErrOutsideZone  = errors.New("the name is outside the zone")
 	ErrTypeOfServer = errors.New("records of this type are made by the server")
 	ErrNotEditable  = errors.New("records of this type cannot be created")
-	ErrSOAPlace     = errors.New("a zone has only one SOA, at its top")
-	ErrCNAMEAtTop   = errors.New("the top of the zone cannot have a CNAME")
-	ErrZoneNeeds    = errors.New("a zone needs a SOA and at least one NS at its top")
-	ErrWithCNAME    = errors.New("a name with a CNAME cannot have records of other types")
-	ErrTargetCNAME  = errors.New("the target of MX, NS and SRV cannot be a CNAME of the same zone")
+	// ErrZoneNeeds is a rule of the batch itself, which every server has to refuse or none: a
+	// zone comes with a SOA and an NS, and nobody deletes them.
+	ErrZoneNeeds = errors.New("a zone needs a SOA and at least one NS at its top")
 
 	ErrOwnerDeleted = errors.New("the zone or the account of the item is deleted in the same batch")
 	ErrNoOwner      = errors.New("the zone or the account of the item does not exist")
@@ -61,7 +58,8 @@ type ItemError struct {
 	// Field is the field of the item that is wrong: a field of Key in lower case, "value" or
 	// "private". It is empty when the error is not of one field.
 	Field string
-	// Err is one of the reasons above or an error of the package dns, such as *dns.RecordError.
+	// Err is one of the reasons above or an error of the package dns, such as *dns.RecordError,
+	// or *dns.Problem when the item is only wrong together with others of the zone.
 	Err error
 }
 
@@ -293,7 +291,7 @@ func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (fi
 // fieldOf returns the field of an item that is wrong, given why its value is refused.
 func fieldOf(err error) string {
 	switch {
-	case errors.Is(err, ErrTypeOfServer), errors.Is(err, ErrSOAPlace), errors.Is(err, ErrCNAMEAtTop), errors.Is(err, dns.ErrRRsetType):
+	case errors.Is(err, ErrTypeOfServer), errors.Is(err, dns.ErrSOAPlace), errors.Is(err, dns.ErrApexCNAME), errors.Is(err, dns.ErrRRsetType):
 		return "type"
 	default:
 		return "value"

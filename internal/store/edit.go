@@ -49,9 +49,10 @@ func (e *ConflictError) Error() string {
 }
 
 // Commit makes the changes of an edit in a new batch: all of them, or none. The zones that
-// result are checked (specs/005, "Validação de zonas"), but only for what the edit itself makes
-// wrong: what servers did at the same time may have left a zone that Commit would not accept,
-// and it must be possible to repair it step by step.
+// result are checked as a whole by dns.NewZone (specs/005, "Validação de zonas"), but the edit is
+// only refused for what it makes wrong itself: what servers did at the same time may have left a
+// zone with problems. They do not stop the other edits, such as the renewal of a certificate, and
+// can be repaired step by step. Result.Warnings has them.
 //
 // Errors:
 //   - *ConflictError: an item changed after it was read. It comes before any check of the values;
@@ -96,7 +97,15 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 		if err := ed.run(changes); err != nil {
 			return err
 		}
+		zones, problems, err := s.renew(ed.applier, changes)
+		if err != nil {
+			return err
+		}
 		result = Result{BatchInfo: batch.BatchInfo, Changed: ed.changed}
+		if result.Warnings, err = judge(changes, problems); err != nil {
+			return err
+		}
+		t.confirmed = func() { s.publish(zones, result.Changed) }
 		return record(t, batch.BatchInfo, changes, state)
 	})
 	if err != nil {
@@ -193,26 +202,13 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 	return out, errs.err()
 }
 
-// run applies the changes and checks what results.
+// run applies the changes, and checks that each item has where to be and that no set takes
+// another one, of an incompatible type, out of its name.
 func (e *editor) run(changes []preparedChange) error {
 	if err := e.apply(changes); err != nil {
 		return err
 	}
-	if err := e.checkNames(changes); err != nil {
-		return err
-	}
-	if err := e.settle(); err != nil {
-		return err
-	}
-	return e.checkTargets(changes)
-}
-
-// checkNames checks, between apply and settle, that each item has where to be and that no set
-// was put at a name with an incompatible one. A set that had already lost to another one does
-// not count: the name was like that before, and stays like that.
-func (e *editor) checkNames(changes []preparedChange) error {
 	var errs itemErrors
-	clash := map[Key]bool{}
 	for _, c := range changes {
 		_, ownersExist, err := e.ownersOf(c.Key)
 		if err != nil {
@@ -220,93 +216,74 @@ func (e *editor) checkNames(changes []preparedChange) error {
 		}
 		if !ownersExist {
 			errs.add(c, "", ErrNoOwner)
-			continue
 		}
-		if c.Key.Kind != KindRRset || c.Op == OpDelete {
-			continue
-		}
+	}
+	if len(errs) > 0 {
+		return errs.err()
+	}
+	if err := e.settle(); err != nil {
+		return err
+	}
+	// Between servers, the newest one takes the name (D-0017), and so the zone never has both: it
+	// is here, and not in the zone, that an edit of one server shows that it would do that. What
+	// was not active before does not count: the name was like that, and stays like that.
+	names := map[Key]struct{}{} // keys of sets without the type
+	for _, k := range e.lost {
+		k.Type = 0
+		names[k] = struct{}{}
+	}
+	for _, c := range changes {
 		name := c.Key
 		name.Type = 0
-		wrong, checked := clash[name]
-		if !checked {
-			sets, err := e.setsOf(name)
-			if err != nil {
-				return err
-			}
-			active := sets[:0]
-			for _, set := range sets {
-				if set.active {
-					active = append(active, set)
-				}
-			}
-			cname, others := newestOf(active)
-			wrong = !cname.IsZero() && !others.IsZero()
-			clash[name] = wrong
-		}
-		if wrong {
-			errs.add(c, "type", ErrWithCNAME)
+		if _, ok := names[name]; ok && c.Op != OpDelete {
+			errs.add(c, "type", &dns.Problem{Name: name.Name, Type: dns.TypeCNAME, Err: dns.ErrCNAMEAlone})
 		}
 	}
 	return errs.err()
 }
 
-// checkTargets checks that no NS, MX or SRV of the edit leads to a CNAME of its zone, and that
-// no CNAME of the edit is where one of them leads.
-func (e *editor) checkTargets(changes []preparedChange) error {
+// judge tells the problems that an edit is refused for from the ones that it returns as warnings.
+func judge(changes []preparedChange, problems []foundProblem) (warnings []ZoneProblem, err error) {
 	var errs itemErrors
-	aliases := map[Key]map[dns.Name]preparedChange{} // the CNAMEs put in each zone
+	byName := map[Key][]preparedChange{} // by the key of a set without the type
 	for _, c := range changes {
-		if c.Key.Kind != KindRRset || c.Op == OpDelete {
-			continue
-		}
-		switch zone := c.Key.zoneKey(); c.Key.Type {
-		case dns.TypeCNAME:
-			if aliases[zone] == nil {
-				aliases[zone] = map[dns.Name]preparedChange{}
-			}
-			aliases[zone][c.Key.Name] = c
-		case dns.TypeNS, dns.TypeMX, dns.TypeSRV:
-			for r := range c.Value.RRset.Records() {
-				target, _ := dns.DataTarget(c.Key.Type, r.Data)
-				if !target.IsSubdomainOf(c.Key.Zone) {
-					continue
-				}
-				alias := c.Key
-				alias.Name, alias.Type = target.Lower(), dns.TypeCNAME
-				found, err := e.t.get("SELECT 1 FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ? "+
-					"AND active = 1 AND value IS NOT NULL", alias.rrsetArgs(), new(int))
-				if err != nil {
-					return err
-				}
-				if found {
-					errs.add(c, "value", ErrTargetCNAME)
-					break
-				}
-			}
+		name := c.Key
+		name.Type = 0
+		byName[name] = append(byName[name], c)
+	}
+	for _, p := range problems {
+		switch {
+		case p.Warning && !p.isNew:
+		case p.Warning || !p.isNew || !errs.blame(byName, p):
+			warnings = append(warnings, p.ZoneProblem)
 		}
 	}
-	for zone, names := range aliases {
-		err := e.t.each("SELECT type, value FROM rrset INDEXED BY rrset_with_target WHERE zone = ? AND view = ? AND type IN (2, 15, 33) "+
-			"AND active = 1 AND value IS NOT NULL", []any{nameKey(zone.Zone), zone.View},
-			func(scan func(...any) error) error {
-				var t dns.Type
-				var value []byte
-				if err := scan(&t, &value); err != nil {
-					return err
-				}
-				raw, _ := splitRRset(value)
-				for _, d := range raw.Data {
-					target, hasTarget := dns.DataTarget(t, d)
-					if c, ok := names[target.Lower()]; ok && hasTarget {
-						errs.add(c, "name", ErrTargetCNAME)
-						delete(names, target.Lower()) // one error for each
-					}
-				}
-				return nil
-			})
-		if err != nil {
-			return err
+	return warnings, errs.err()
+}
+
+// blame adds the error of a new problem to each item that made it: the set that has it, and the
+// ones at the name that it leads to. When there are none, as when the deletion of a delegation or
+// a new wildcard uncovers an alias, the error is of the edit as a whole. It returns false if the
+// zone was created over sets that were waiting for it, and the problem was already in them.
+func (e *itemErrors) blame(byName map[Key][]preparedChange, p foundProblem) bool {
+	before := len(*e)
+	at := Key{Kind: KindRRset, Zone: p.Zone.Zone, View: p.Zone.View, Name: p.Name}
+	for _, c := range byName[at] {
+		if c.Key.Type == p.Type {
+			e.add(c, "value", &p.Problem)
 		}
 	}
-	return errs.err()
+	if at.Name = p.Target.Lower(); p.Field != "" && at.Name != p.Name {
+		for _, c := range byName[at] {
+			e.add(c, "name", &p.Problem)
+		}
+	}
+	if len(*e) > before {
+		return true
+	}
+	if p.created {
+		return false
+	}
+	*e = append(*e, &ItemError{Index: -1, Key: p.Zone, Err: &p.Problem})
+	return true
 }

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
@@ -112,4 +114,71 @@ func BenchmarkScale(b *testing.B) {
 			}
 		}
 	})
+}
+
+// BenchmarkZones measures the zones in memory with 50 thousand sets, in 500 zones and in a single
+// one: how long the server takes to start, what it keeps, and how long an edit takes to be in the
+// answers. `go test -run=- -bench=Zones ./internal/store`
+func BenchmarkZones(b *testing.B) {
+	for _, zones := range []int{500, 1} {
+		b.Run(fmt.Sprintf("%d zones", zones), func(b *testing.B) {
+			dir := b.TempDir()
+			s, err := Open(b.Context(), dir)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			srv := &server{Store: s, clock: testStart}
+			for z := range zones {
+				zone := fmt.Sprintf("zone%d.example.", z)
+				items := newZone(zone)
+				for i := range 50000/zones - 2 {
+					host := fmt.Sprintf("host%d", i/2)
+					if i%2 == 0 {
+						items = append(items, rr(zone, host, dns.TypeA, fmt.Sprintf("192.0.2.%d", i%256)))
+					} else {
+						items = append(items, rr(zone, host, dns.TypeMX, "10 "+host))
+					}
+				}
+				for part := range slices.Chunk(items, MaxBatchItems) {
+					if _, err := s.Commit(b.Context(), Edit{Author: "ana", Source: SourceAPI, Items: part}); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			b.Run("start", func(b *testing.B) {
+				var before, after runtime.MemStats
+				for range b.N {
+					if err := s.Close(); err != nil {
+						b.Fatal(err)
+					}
+					s.copies.Store(nil)
+					runtime.GC()
+					runtime.ReadMemStats(&before)
+					if s, err = Open(b.Context(), dir); err != nil {
+						b.Fatal(err)
+					}
+					srv.Store = s
+				}
+				b.StopTimer()
+				runtime.GC()
+				runtime.ReadMemStats(&after)
+				b.ReportMetric(float64(after.HeapAlloc-before.HeapAlloc)/(1<<20), "MiB-kept")
+			})
+			const zone = "zone0.example."
+			b.Run("edit", func(b *testing.B) {
+				for i := range b.N {
+					if _, err := srv.tryCommit(b.Context(), rr(zone, "www", dns.TypeA, fmt.Sprintf("192.0.2.%d", i%256))); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("edit, only the zones", func(b *testing.B) {
+				for range b.N {
+					old := s.copies.Load().zones[ZoneKey(name(zone))]
+					newZoneCopy(name(zone), old.sets, old.serial)
+				}
+			})
+		})
+	}
 }

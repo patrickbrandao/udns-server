@@ -6,6 +6,8 @@
 // time, and a few reading ones, which never wait for the writer. One process at a time uses
 // a data folder.
 //
+// The zones are also in memory, ready to answer queries from: see Store.Zones.
+//
 // Secrets are encrypted with a key derived from the master key, which is in a file of its
 // own, master.key, next to the database.
 package store
@@ -55,6 +57,12 @@ type Store struct {
 	writer *sql.DB // one connection
 	reader *sql.DB
 
+	// copies has the zones in memory. Only who holds the writing connection changes it.
+	copies atomic.Pointer[zoneCopies]
+
+	subscriptionsMu sync.Mutex
+	subscriptions   map[*Subscription]struct{}
+
 	// stopped holds the error of every write since a commit had an unknown result.
 	stopped atomic.Pointer[error]
 
@@ -66,7 +74,8 @@ type Store struct {
 
 // Open opens the database in the folder dir, creating what does not exist yet: the folder,
 // the master key, the database and the identity of the server. It brings the schema to the
-// version of this program, after copying the database. The caller must call Close.
+// version of this program, after copying the database, and reads the zones into memory. The
+// caller must call Close.
 //
 // The error wraps one of the errors of this package when the cause has one.
 func Open(ctx context.Context, dir string) (*Store, error) {
@@ -74,7 +83,15 @@ func Open(ctx context.Context, dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return open(ctx, dir, migrations)
+	s, err := open(ctx, dir, migrations)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.loadZones(ctx); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("data folder %s: read the zones: %w", s.dir.path, err)
+	}
+	return s, nil
 }
 
 func open(ctx context.Context, path string, migrations []migration) (*Store, error) {
@@ -82,7 +99,7 @@ func open(ctx context.Context, path string, migrations []migration) (*Store, err
 	if err != nil {
 		return nil, fmt.Errorf("data folder: %w", err)
 	}
-	s := &Store{now: time.Now, accept: acceptRRset}
+	s := &Store{now: time.Now, accept: acceptRRset, subscriptions: map[*Subscription]struct{}{}}
 	if s.dir, err = openFolder(path); err == nil {
 		if err = s.start(ctx, migrations); err != nil {
 			_ = s.release()
