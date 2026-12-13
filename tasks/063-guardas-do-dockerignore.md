@@ -1,12 +1,12 @@
 ---
 id: "063"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agente revisor (opus)
+reservada-em: 2026-12-12
 papel: revisor
 fase: F0
 spec: specs/003-infraestrutura-e-operacao.md
-depende-de: ["060"]
+depende-de: []
 arquivos: [test/containers/, docs/development.md]
 ---
 
