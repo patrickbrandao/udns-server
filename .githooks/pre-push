@@ -54,9 +54,11 @@
 # the same names, the same blobs (git hash-object --no-filters), the executable bit, and no
 # other file. make check then runs the Makefile and the scripts of the copy, that is, of the
 # commit; only the tools come from the working tree of the push (a link .tools to its .tools/,
-# never a folder taken from the environment, D-0053), with the Go caches and the npm cache of
+# never a folder taken from the environment, D-0053), with the Go modules and the npm cache of
 # HOME. That working tree is the one that holds the current folder, when it belongs to this
-# repository, and the one of this file otherwise (a push with GIT_DIR from elsewhere).
+# repository, and the one of this file otherwise (a push with GIT_DIR from elsewhere). The Go
+# build cache is the one of the verification, in the main working tree: a link
+# .cache/check-cache (scripts/check-cache.sh, task 069).
 # A commit passes only when make check ends with success and prints "check: all steps passed".
 #
 # What each kind of pushed ref gets:
@@ -125,18 +127,50 @@ zero=0000000000000000000000000000000000000000
 main_ref=refs/heads/main
 
 # printable: copies its input, line by line as it comes, with a "?" in the place of what a
-# terminal does not show as it is: control characters (C0 but tab and newline, DEL, C1), the
-# ones that change the direction of the text (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to
-# U+2069), the line separators U+2028 and U+2029, and the invisible ones (U+00AD, U+200B to
-# U+200D, U+2060 to U+206F, U+FEFF, U+E0000 to U+EFFFF). Byte by byte, in UTF-8. It replaces
-# instead of removing, so that what is around cannot join into another sequence.
-not_printable=$(printf '%b' 's/[\0001-\0010\0013-\0037\0177]/?/g
+# terminal does not show as it is:
+#   - the control characters: C0 (NUL too) but tab and newline, DEL and C1;
+#   - each byte that is not part of a character in valid UTF-8, such as a lone 0x9B, which some
+#     terminals take for the start of a sequence;
+#   - the characters that Unicode calls default ignorable (Default_Ignorable_Code_Point), which
+#     show nothing or change how the text around them is shown: U+00AD, U+034F, U+061C, U+115F,
+#     U+1160, U+17B4, U+17B5, U+180B to U+180F, U+200B to U+200F, U+202A to U+202E, U+2060 to
+#     U+206F, U+3164, U+FE00 to U+FE0F, U+FEFF, U+FFA0, U+FFF0 to U+FFF8, U+1BCA0 to U+1BCA3,
+#     U+1D173 to U+1D17A and U+E0000 to U+E0FFF;
+#   - the line separators U+2028 and U+2029, the marks U+FFF9 to U+FFFB, and the rest of the
+#     plane 14, U+E1000 to U+EFFFF, which has no character.
+# Any other character passes, also one that looks like a space or like another letter. It
+# replaces instead of removing, so that what is around cannot join into another sequence.
+#
+# sed works on bytes (LC_ALL=C). NUL is the only byte outside of 001 to 377. Once no C0 is left,
+# 002 marks each byte above 177; the characters in valid UTF-8 lose their marks, and what is
+# still marked is not valid.
+not_printable=$(printf '%b' 's/[^\0001-\0377]/?/g
+s/[\0001-\0010\0013-\0037\0177]/?/g
+s/[\0200-\0377]/\0002&/g
+s/\0002\([\0302-\0337]\)\0002\([\0200-\0277]\)/\\1\\2/g
+s/\0002\(\0340\)\0002\([\0240-\0277]\)\0002\([\0200-\0277]\)/\\1\\2\\3/g
+s/\0002\([\0341-\0354\0356\0357]\)\0002\([\0200-\0277]\)\0002\([\0200-\0277]\)/\\1\\2\\3/g
+s/\0002\(\0355\)\0002\([\0200-\0237]\)\0002\([\0200-\0277]\)/\\1\\2\\3/g
+s/\0002\(\0360\)\0002\([\0220-\0277]\)\0002\([\0200-\0277]\)\0002\([\0200-\0277]\)/\\1\\2\\3\\4/g
+s/\0002\([\0361-\0363]\)\0002\([\0200-\0277]\)\0002\([\0200-\0277]\)\0002\([\0200-\0277]\)/\\1\\2\\3\\4/g
+s/\0002\(\0364\)\0002\([\0200-\0217]\)\0002\([\0200-\0277]\)\0002\([\0200-\0277]\)/\\1\\2\\3\\4/g
+s/\0002[\0200-\0377]/?/g
 s/\0302[\0200-\0237\0255]/?/g
+s/\0315\0217/?/g
 s/\0330\0234/?/g
+s/\0341\0205[\0237\0240]/?/g
+s/\0341\0236[\0264\0265]/?/g
+s/\0341\0240[\0213-\0217]/?/g
 s/\0342\0200[\0213-\0217\0250-\0256]/?/g
 s/\0342\0201[\0240-\0257]/?/g
+s/\0343\0205\0244/?/g
+s/\0357\0270[\0200-\0217]/?/g
 s/\0357\0273\0277/?/g
-s/\0363\0240[\0200-\0277][\0200-\0277]/?/g')
+s/\0357\0276\0240/?/g
+s/\0357\0277[\0260-\0273]/?/g
+s/\0360\0233\0262[\0240-\0243]/?/g
+s/\0360\0235\0205[\0263-\0272]/?/g
+s/\0363[\0240-\0257][\0200-\0277][\0200-\0277]/?/g')
 printable() {
 	LC_ALL=C sed -u -e "$not_printable"
 }
@@ -154,6 +188,16 @@ block() {
 
 # The name of the remote, or the URL when the push gives one: without its user and password.
 remote=$(printf '%s\n' "$1" | sed 's|^\([A-Za-z][A-Za-z0-9+.-]*://\)[^/]*@|\1|')
+
+# How to get the main of the remote, and how to name it. Git passes a URL twice, as the name too:
+# there is no <url>/main.
+if [ "$1" = "$2" ]; then
+	fetch_main="git fetch $remote main"
+	main_of_remote="FETCH_HEAD"
+else
+	fetch_main="git fetch $remote"
+	main_of_remote="$remote/main"
+fi
 
 # The repository is the one of the folder above the one of this file: Git runs the hook as
 # <hooks path>/pre-push.
@@ -307,10 +351,10 @@ while IFS= read -r line || [ -n "$line" ]; do
 
 	if [ "$remote_ref" = "$main_ref" ] && [ "$remote_sha" != "$zero" ]; then
 		if ! git_root cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
-			block "$main_ref on $remote is at $remote_sha, which is not here; run git fetch $remote and rebase on $remote/main"
+			block "$main_ref on $remote is at $remote_sha, which is not here; run $fetch_main and rebase on $main_of_remote"
 		fi
 		if ! git_root merge-base --is-ancestor "$remote_sha" "$commit"; then
-			block "the push rewrites the history of $main_ref; rebase on $remote/main instead"
+			block "the push rewrites the history of $main_ref; run $fetch_main and rebase on $main_of_remote instead"
 		fi
 	fi
 
@@ -360,6 +404,13 @@ fi
 # The tools of the working tree of the push (D-0053).
 tools=$push_tree/.tools
 mkdir -p "$tools"
+
+# The Go cache of the verification, in the main working tree, as scripts/check-cache.sh finds it.
+case $common in
+*/.git) go_cache=${common%/.git}/.cache/check-cache ;;
+*) go_cache=$push_tree/.cache/check-cache ;;
+esac
+mkdir -p "$go_cache"
 
 # Inside the repository (.cache/ is ignored by Git and by ./...), the copy is visible to
 # Docker wherever the repository is; a system temporary folder may not be shared with it.
@@ -453,7 +504,12 @@ for commit in $commits; do
 	if [ -e "$copy/.tools" ] || [ -L "$copy/.tools" ]; then
 		block "$name versions .tools, the folder of the tools: remove it from the commit (git rm -r --cached .tools)"
 	fi
+	if [ -e "$copy/.cache" ] || [ -L "$copy/.cache" ]; then
+		block "$name versions .cache, the folder of the caches: remove it from the commit (git rm -r --cached .cache)"
+	fi
 	ln -s "$tools" "$copy/.tools"
+	mkdir "$copy/.cache"
+	ln -s "$go_cache" "$copy/.cache/check-cache"
 	mkdir -p "$copy/.git/info"
 	printf '/.tools\n' >>"$copy/.git/info/exclude"
 	# The output is shown as it comes and kept in a file: the push goes through only when

@@ -70,6 +70,9 @@ done <"$work/list"
 
 cd "$copy"
 git init -q -b main
+# The Go cache of the verification, so that no case starts by building every package again.
+mkdir .cache
+ln -s "$(sh "$root/scripts/check-cache.sh" sh -c 'dirname "$GOCACHE"')" .cache/check-cache
 git config user.name "selftest"
 git config user.email "selftest@example.invalid"
 git config commit.gpgsign false

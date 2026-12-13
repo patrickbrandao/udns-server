@@ -32,7 +32,7 @@ macOS or Linux, with:
 | `make dist VERSION=0.x.y` | Writes the release binaries for Linux amd64 and arm64 and `SHA256SUMS` to `dist/`, from a commit of `origin/main` |
 | `make image VERSION=0.x.y` | Builds the release image for Linux amd64 and arm64, from a commit of `origin/main`, and loads it into the local image store, without publishing it |
 | `make fmt-fix` | Formats the Go files with gofmt |
-| `make clean` | Removes `bin/` and `.cache/check/` |
+| `make clean` | Removes `bin/` and `.cache/check/`, not [the caches](#the-caches-of-the-verification) |
 
 `make check` installs missing tools by itself, so `make tools` is optional. The tools are always those of `.tools/` in
 the working tree: `TOOLS_DIR` is refused (see below). `make check-selftest` works on a scratch copy, in a folder under
@@ -71,7 +71,7 @@ reads the `Makefile`, which takes their standard output for itself. To keep it i
 | `web-budget` | `TestFirstLoadBudget` must run and pass: at most 500 KB compressed on the first access (specs/011, RNF-01). A skipped test fails the step |
 | `compile` | `go build ./...` and `go vet ./...` for Linux amd64 and arm64: every package compiles, including those that no `main` imports, and so do the tests |
 | `lint` | golangci-lint, configured in `.golangci.yml`, three times: for this machine, for Linux amd64 and for Linux arm64. A file built only on Linux (`*_linux.go`, `//go:build linux`) is linted too. Runs with `--allow-parallel-runners`, so another worktree linting at the same time does not fail the step |
-| `test` | `go test -race -shuffle=on` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]`, also when a test skips without an entry for that run in `scripts/test-skips.txt` and when a package with test files runs no test. See below |
+| `test` | `go test -race -shuffle=on -count=1` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]`, also when a test skips without an entry for that run in `scripts/test-skips.txt` and when a package with test files runs no test. See below |
 | `coverage` | minimum coverage per package, measured on Linux: 90% or 70%, see below |
 | `image-test` | `docker build --target test`: `go vet` and the Go tests run inside the image build, with only the files of the build context (`.dockerignore`). A test that reads a file the context leaves out passes in `test` and fails here, as it would fail `make image` and `make dev-up`. No image is created (`--output type=cacheonly`); see below |
 | `web-test` | `npm run test:coverage`, then at least 70% of statements in `web/coverage/coverage-summary.json` |
@@ -157,9 +157,46 @@ hook. Every other variable is dropped: `GOFLAGS` (with
 script with another program), `GIT_DIR` and the rest of `GIT_*` (which would point the steps at another repository),
 `DOCKER_CONFIG`, `BUILDX_*`, `COMPOSE_*`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS`, `UDNS_*`, `MAKEFLAGS` and the rest of
 `make`, and `SHELLOPTS` and `BASH_FUNC_*` (options and functions that bash, the `/bin/sh` of macOS, reads from the
-environment). The Go caches are the default ones in `HOME`. The script itself starts with the environment of whoever
+environment). The Go modules are those of the default folder in `HOME`, and the build cache is one that only the verification
+uses ([below](#the-caches-of-the-verification)). The script itself starts with the environment of whoever
 runs `make`, so it uses only what no variable can replace there: `set`, `exec`, parameter expansion and
 `/usr/bin/env` by its full path.
+
+### The caches of the verification
+
+What the steps build is kept for the next run, in caches that only the verification uses, with a limit. Nothing of it
+goes to the caches of `HOME` or to `TMPDIR`.
+
+| Cache | Where | Limit |
+|---|---|---|
+| Go build cache and golangci-lint | `.cache/check-cache/` of the main working tree, ignored by Git | 4096 MiB (`limit` in `scripts/check-cache.sh`), plus about 40 MiB in `tool/`, for building the program that keeps the limit |
+| Go build cache of the Linux tests | the Docker volume `udns-server-check-cache-<uid>` | 4096 MiB (`volume_limit` in `scripts/check-tests.sh`) |
+| Compiled form of npm and of the web tools (Node.js) | none: the `Makefile` sets `NODE_DISABLE_COMPILE_CACHE=1` | none is kept |
+
+`scripts/check-cache.sh` runs the steps of `make check`, and each step that runs alone (`make lint`), with this cache.
+All the working trees share it, and so do the clean copies of the pre-push hook, which get a link to it, and runs at
+the same time:
+
+- Every build runs with `-trimpath` (in `GOFLAGS`). Without it, the key of each package of the project holds the path
+  of its folder, and the hook, which checks each commit in a folder with a new name, wrote all of them again for each
+  commit: 119 MB for the code of phase F0, and 14 MB of Node.js. With it, the same files in another folder use the same
+  entries.
+- The go command deletes only what nothing used for five days. So `test/check/gocache`, which starts the steps,
+  measures the cache first. Above the limit, it starts another folder (`go-2`, `go-3`...) with the entries used last, up
+  to half of the limit, as hard links, and removes the old one when no run uses it: each run holds a lock on its folder
+  until it ends, also when it is killed. While checks run, the cache can be above the limit by what they write, and by
+  the old folder until the last of them leaves it; the next run after them brings it back.
+- A cache never replaces a test: the tests run with `-count=1` and `-shuffle=on`, so `go test` runs all of them every
+  time. What is reused is the compilation of the same source, and the result of `go vet` and golangci-lint for a package
+  whose files and dependencies did not change. Neither keeps a failure as a success.
+
+Since paths are trimmed, `runtime.Caller` gives `github.com/patrickbrandao/udns-server/internal/x/x_test.go`, not a path
+on the disk: a test that needs a file names it relative to the folder of its package, where `go test` runs it.
+
+To start over, when no check runs: `rm -rf .cache/check-cache` in the main working tree, and
+`docker volume rm udns-server-check-cache-<uid>`. The next run builds everything again. `make tools` and the Docker build
+(`image-test`) keep using the caches of `HOME` and of Docker: the tools have the same key in every working tree, and the
+build cache of Docker, shared with other projects, has a limit of its own in the settings of Docker.
 
 #### What the check does not cover
 
@@ -335,7 +372,8 @@ detector). The container:
   the other architecture is covered by the `compile` and `lint` steps;
 - mounts the repository read-only and the local Go module cache read-only, with `GOPROXY=off` and no network: the
   tests never download anything;
-- keeps the Go build cache in the Docker volume `udns-server-check-gocache-<uid>`, so later runs are fast;
+- keeps the Go build cache in the Docker volume `udns-server-check-cache-<uid>`, with a limit
+  ([above](#the-caches-of-the-verification)), so later runs are fast;
 - runs as an unprivileged user (your uid and gid), so tests of file permissions behave as in production;
 - mounts a tmpfs of 1 MiB on `/udns-full` and names it in `UDNS_TEST_FULL_DIR`, for the tests that fill a file system
   (`TestFileDiskFull` of `internal/log`); only the test binary of `internal/log` gets it (`scripts/test-exec.sh` tells
@@ -372,7 +410,9 @@ path of the `.githooks/` of the main working tree (the folder that holds `.git/`
 - after moving the repository to another folder, run `make hooks` again: the stored path would name nothing, and Git
   would send without the hook. A copy of the repository (`cp -R`) keeps the path of the original and runs its hook,
   which looks for the commits in the original and blocks those that only the copy has: run `make hooks` in the copy
-  too. To see what is stored: `git config core.hooksPath`.
+  too. To see what is stored: `git config core.hooksPath`;
+- in a folder with spaces or a quote in its name, only `make hooks` was verified. The other targets, `make check`
+  included, were not: keep the repository in a folder without them.
 
 Push by hash, and do not worry about what else happens in the repository during the check:
 
@@ -414,12 +454,17 @@ Before each push, the hook:
    --no-filters`), the same executable bit, and no other file. A difference blocks the push;
 5. links `.tools` in the copy to `.tools/` of the working tree from which you push, so the tools never come from the
    environment nor from the commit (a commit that versions `.tools` is blocked), and runs `make check` there: the
-   `Makefile` and the scripts of the copy, that is, of the commit, never those of the working tree;
+   `Makefile` and the scripts of the copy, that is, of the commit, never those of the working tree. A link
+   `.cache/check-cache` gives the copy [the cache of the verification](#the-caches-of-the-verification) (a commit that
+   versions `.cache` is blocked);
 6. blocks the push unless `make check` ends with success and prints `check: all steps passed`.
 
-What the hook shows, with the output of `make check`, has a `?` in the place of each control character and of each
-invisible character or one that changes the direction of the text, since titles, refs and file names come from the
-commits.
+What the hook shows, with the output of `make check`, has a `?` in the place of some characters, since titles, refs and
+file names come from the commits: the control characters (C0, NUL included, but tab and newline; DEL; C1), each byte
+that is not part of a character in valid UTF-8, the characters that Unicode calls default ignorable, which are
+invisible or change the direction of the text (`Default_Ignorable_Code_Point`, such as U+00AD, U+061C, U+200B, U+202E,
+U+3164, U+FE0F and U+FEFF), the line separators U+2028 and U+2029, U+FFF9 to U+FFFB and the whole range U+E0000 to
+U+EFFFF. Every other character is shown, also one that looks like a space or like another letter.
 
 So uncommitted changes and untracked files never make a push pass, not even a changed `scripts/check-env.sh` or
 `Makefile`: a commit that only compiles with a file you forgot to add is blocked. `git push origin other:main` checks

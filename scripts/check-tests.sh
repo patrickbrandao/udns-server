@@ -24,7 +24,9 @@
 #   - runs on the native architecture of the Docker engine;
 #   - mounts the repository read-only and the module cache of this machine read-only,
 #     with GOPROXY=off: the tests never reach the network;
-#   - keeps the Go build cache in the Docker volume udns-server-check-gocache-<uid>;
+#   - keeps the Go build cache in the Docker volume udns-server-check-cache-<uid>, shared by
+#     every working tree, with a limit (volume_limit) kept by test/check/gocache, as that of
+#     the cache of this machine (scripts/check-cache.sh; task 069);
 #   - runs as an unprivileged user (the uid and gid of the caller, or 65534 for root), so
 #     tests of file permissions behave as in production;
 #   - offers a tmpfs of 1 MiB on /udns-full to the tests that fill a file system: the test
@@ -51,6 +53,7 @@ linux_out=$out/test-linux.out
 linux_json=$out/test-linux.json
 linux_log=$out/test-linux.log
 reporter=$out/testreport
+container_gocache=$out/gocache-container
 skips=$root/scripts/test-skips.txt
 rm -f "$local_profile" "$linux_profile" "$local_json" "$local_err" "$linux_out" "$linux_json" "$linux_log" "$reporter"
 
@@ -89,6 +92,9 @@ modcache=$(go env GOMODCACHE)
 module=$(go list -m)
 [ -f "$skips" ] || fail_local "$skips is missing: it lists the tests allowed to skip"
 go build -o "$reporter" ./test/check/testreport || fail_local "test/check/testreport does not build"
+CGO_ENABLED=0 GOOS=linux GOARCH=$(docker version --format '{{.Server.Arch}}') \
+	go build -o "$container_gocache" ./test/check/gocache ||
+	fail_linux "test/check/gocache does not build for the container"
 
 uid=$(id -u)
 gid=$(id -g)
@@ -98,11 +104,14 @@ if [ "$uid" -eq 0 ]; then
 	uid=65534
 	gid=65534
 fi
-volume=udns-server-check-gocache-$uid
+volume=udns-server-check-cache-$uid
+volume_limit=4096 # MiB
 name=udns-server-check-test-$$
 hostos=$(go env GOOS)
 
-flags="-race -shuffle=on -covermode=atomic"
+# -count=1: go test never prints the result of an earlier run (-shuffle=on already sees to it),
+# so a full cache saves compilations, never a test.
+flags="-race -shuffle=on -count=1 -covermode=atomic"
 
 # The container writes the go test events to stdout and, after them, the coverage profile
 # (its first line is "mode: atomic"; every event is a line starting with "{"), so nothing is
@@ -111,7 +120,7 @@ flags="-race -shuffle=on -covermode=atomic"
 linux_script="if [ ! -f /src/go.mod ]; then echo 'test-linux: $root is not visible in the container; \
 share it with Docker (file sharing settings of Docker Desktop, mounts of Colima)' >&2; exit 3; fi; \
 chown $uid:$gid /gocache /udns-full && setpriv --reuid=$uid --regid=$gid --clear-groups \
-env HOME=/tmp go test -json -exec 'sh /src/scripts/test-exec.sh' $flags -coverprofile=/tmp/coverage.out ./...; rc=\$?; \
+env HOME=/tmp gocache -dir /gocache -limit $volume_limit go test -json -exec 'sh /src/scripts/test-exec.sh' $flags -coverprofile=/tmp/coverage.out ./...; rc=\$?; \
 if [ \$rc -eq 0 ]; then cat /tmp/coverage.out; fi; exit \$rc"
 
 stop() {
@@ -128,8 +137,9 @@ local_pid=$!
 
 docker run --rm --init --pull=never --name "$name" --network none \
 	-v "$root:/src:ro" -v "$modcache:/gomod:ro" -v "$volume:/gocache" \
+	-v "$container_gocache:/usr/local/bin/gocache:ro" \
 	--tmpfs /udns-full:rw,noexec,nosuid,nodev,size=1m \
-	-w /src -e GOCACHE=/gocache -e GOMODCACHE=/gomod -e GOPROXY=off -e GOTOOLCHAIN=local -e GOWORK=off \
+	-w /src -e GOMODCACHE=/gomod -e GOPROXY=off -e GOTOOLCHAIN=local -e GOWORK=off \
 	"$image" sh -c "$linux_script" >"$linux_out" 2>"$linux_log" &
 linux_pid=$!
 

@@ -11,6 +11,9 @@
 # MAKEOVERRIDES, MAKELEVEL, GOFLAGS, NODE_OPTIONS, GIT_*, TOOLS_DIR...). So `make -k check`
 # behaves as `make check`, and no option or variable makes a failing step pass.
 #
+# scripts/check-cache.sh starts that make with the Go cache of the verification, so that its limit
+# is checked once per group and the cache stays while any step uses it (task 069).
+#
 # After each group that passed it prints "<name>: all steps passed" (on its output, which the
 # Makefile sends to the error output). After the last group it writes the answer
 # "udns-check-steps-passed" to the descriptor 3, which the Makefile reads; the makes of the
@@ -44,7 +47,7 @@ while [ "$#" -gt 0 ]; do
 		exit 2
 	fi
 	# shellcheck disable=SC2086 # steps holds several words.
-	if ! "$make" --no-print-directory -C "$root" -f "$root/Makefile" $steps 3>&-; then
+	if ! sh "$root/scripts/check-cache.sh" "$make" --no-print-directory -C "$root" -f "$root/Makefile" $steps 3>&-; then
 		printf '\n%s: stopped at the first failing step (see above); the steps after it did not run\n' "$name"
 		exit 1
 	fi

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065 and 067), and that the
-# pre-push hook checks exactly the pushed commits. The cases of the containers step are in
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067 and 069), and that
+# the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, which also runs alone.
 #
 # Usage:
@@ -76,7 +76,7 @@ hook-untracked|the hook blocks a commit that only passes with an untracked file
 hook-not-head|the hook blocks a broken commit that is not HEAD (bad:main)
 hook-tag-unchecked|the hook checks a tag on a commit that is not in the main of the remote, also when origin/main of this repository was changed to have it
 hook-tag-in-main|the hook lets a tag on a commit already in main through without a new check
-hook-rewrite|the hook blocks a forced push that rewrites main
+hook-rewrite|the hook blocks a forced push that rewrites main; for a push to a URL, the message does not name <url>/main, which does not exist
 hook-delete-main|the hook blocks deleting main
 hook-delete-branch|the hook lets deleting another branch through
 hook-make-options|the hook clears MAKEFLAGS, MAKE and MAKEFILES of the shell
@@ -86,13 +86,16 @@ hook-install|make hooks, also from a linked worktree, stores the absolute path o
 hook-git-dir|the hook blocks a commit with a gofmt defect pushed with GIT_DIR or --git-dir from a subfolder and from outside the repository, and from a subfolder; a passing commit goes through from the root, a subfolder, a linked worktree and with GIT_DIR from outside
 hook-every-commit|the hook blocks a gofmt defect followed by the commit that repairs it, and names the first; it checks every commit that the remote lacks, parents first and once per push, in new, updated, forced and merged branches, tags and pushes to a URL, with refs/replace, with grafts and in a shallow clone; what the remote has comes from the remote, never from an origin/main changed here, and the commit of a branch is always checked; a remote that the hook cannot ask blocks
 hook-source-name|the hook takes the last three words of a line for the hash and the ref: a source whose text looks like a deletion is checked and blocked, an honest one with spaces goes through, a line out of the format blocks
-hook-source-moved|over HTTP, where Git resolves the source again after the hook, the hook blocks HEAD, a branch and an expression that another command changed during the check, also from a linked worktree; a push by hash goes through
-hook-output|no control character, written or raw, and none that changes the direction of the text reaches the output, from a title, a ref or the output of make check
+hook-source-moved|over HTTP, where Git resolves the source again after the hook, the hook blocks HEAD, a branch and an expression that another command changed during the check, also from a linked worktree, and a tag; it blocks a source that changed even with no commit to check; a push by hash goes through
+hook-output|no control character, written or raw, no invisible character, none that changes the direction of the text and no byte outside valid UTF-8 reaches the output, from a title, a ref or the output of make check
 hook-first-push|the first push of a main whose first commit has no make check is blocked, and the message never suggests to rewrite a published commit
 hook-go-work|a go.work file that Git ignores, at the root of the working tree, does not reach the clean copy: the push goes through
 hook-environment|the hook blocks a commit with a gofmt defect pushed with GIT_WORK_TREE naming a tree whose scripts only print the success line, with GIT_CONFIG_* adding a filter that formats Go files on checkout, and (run by hand, as Git runs it) with SHELLOPTS=noexec and functions in the environment
 hook-working-tree|the hook blocks a commit with a gofmt defect while scripts/check-env.sh, scripts/check-steps.sh or the Makefile of the working tree, changed and not committed, only print the success line; it also blocks from a linked worktree
-hook-copy|the hook blocks a commit whose clean copy differs from it (.gitattributes asking for CRLF line ends)
+hook-copy|the hook blocks a commit whose clean copy differs from it (.gitattributes asking for CRLF line ends), and a commit that versions .cache, where the copy gets the link to the cache of the verification
+cache-growth|make check writes nothing to the Go, golangci-lint and Node.js caches of HOME and TMPDIR; a second run on the same files, in another working tree and by the hook, adds at most 100 MB to the cache of the project
+cache-defect|with the caches full of the passing results of a package, a new defect in its tests, on Linux only, in lint and in go vet fails, and fails again when run again
+cache-limit|a cache above its limit starts again with at most half of it, on this machine and in the Docker volume, and the tests still pass
 hook-env-list|the hook keeps the same environment variables as scripts/check-env.sh
 containers|the cases of test/check/selftest-containers.sh'
 
@@ -149,7 +152,11 @@ gitleaks=$tools_dir/gitleaks-$(sed -n 's/^GITLEAKS_VERSION *:= *//p' "$root/Make
 work=$(mktemp -d "${TMPDIR:-/tmp}/udns-selftest.XXXXXX")
 keep=${SELFTEST_KEEP:-}
 http_pid=
+cache_volume=
 cleanup() {
+	if [ -n "$cache_volume" ]; then
+		docker volume rm -f "$cache_volume" >/dev/null 2>&1 || true
+	fi
 	if [ -n "$http_pid" ]; then
 		kill "$http_pid" 2>/dev/null || true
 		http_pid=
@@ -197,6 +204,11 @@ git init -q -b main
 # The tools of the repository, as the pre-push hook links them into its copy.
 ln -s "$tools_dir" .tools
 printf '/.tools\n' >>.git/info/exclude
+# The Go cache of the verification (scripts/check-cache.sh), as the hook links it: the cases run
+# with it full, and what they add stays under its limit.
+shared_cache=$(sh "$root/scripts/check-cache.sh" sh -c 'dirname "$GOCACHE"')
+mkdir .cache
+ln -s "$shared_cache" .cache/check-cache
 git config user.name "selftest"
 git config user.email "selftest@example.invalid"
 git config commit.gpgsign false
@@ -1773,7 +1785,11 @@ case_hook_rewrite() {
 	hook_setup
 	echo "selftest: hook, rewriting main must be blocked"
 	orphan=$(git commit-tree "$base^{tree}" -m "selftest: rewritten history")
-	expect_blocked "forced push that rewrites main" "rewrites the history" --force origin "$orphan:refs/heads/main"
+	expect_blocked "forced push that rewrites main" "run git fetch origin and rebase on origin/main instead" \
+		--force origin "$orphan:refs/heads/main"
+	expect_blocked "forced push that rewrites main, to a URL" \
+		"run git fetch $work/remote.git main and rebase on FETCH_HEAD instead" \
+		--force "$work/remote.git" "$orphan:refs/heads/main"
 	reset_copy
 }
 
@@ -2118,7 +2134,11 @@ case_hook_every_commit() {
 	expect_through "forced push over a commit that is not here, passing commits" "$a $b" --force origin "$b:refs/heads/x"
 	git -C "$other" push -q origin "+$strange:refs/heads/main"
 	# A tag compares with the main that the remote has now, fetched or not.
+	rm -f .git/FETCH_HEAD
 	expect_through "tag on a commit of main, with a main that is not here" "" origin "$stub:refs/tags/selftest-t"
+	if [ -e .git/FETCH_HEAD ]; then
+		bad "hook, tag with a main that is not here: the hook wrote FETCH_HEAD, which belongs to the fetches of the user"
+	fi
 	if [ "$(git rev-parse refs/remotes/origin/main)" != "$stub" ]; then
 		bad "hook, tag with a main that is not here: the hook changed origin/main of this repository"
 	fi
@@ -2128,6 +2148,8 @@ case_hook_every_commit() {
 	git -C "$other" push -q origin "+$strange:refs/heads/main"
 	expect_blocked "forced push of main over a commit that is not here" "which is not here; run git fetch" \
 		--force origin "$b:refs/heads/main"
+	expect_blocked "forced push of main to a URL, over a commit that is not here" \
+		"run git fetch $work/remote.git main and rebase on FETCH_HEAD" --force "$work/remote.git" "$b:refs/heads/main"
 	git --git-dir="$work/remote.git" update-ref -d refs/heads/x
 	git update-ref -d refs/remotes/origin/x
 	stub_base_again
@@ -2311,6 +2333,29 @@ case_hook_source_moved() {
 	moved "$copy" "$copy/.git" "an expression, over HTTP," "$http_url" 'HEAD@{0 minutes ago}'
 	moved "$copy" "$copy/.git" "HEAD, with a local remote," origin HEAD
 	moved "$linked" "$linked_dir" "HEAD of a linked worktree, over HTTP," "$http_url" HEAD
+	git tag -f selftest-moved "$a" >/dev/null
+	printf '#!/bin/sh\ngit --git-dir="%s" update-ref refs/tags/selftest-moved %s\n' "$copy/.git" "$later" >"$work/meanwhile"
+	expect_blocked "a tag, over HTTP, changed during the check" "refs/tags/selftest-moved now names $later" \
+		"$http_url" refs/tags/selftest-moved
+	if ! grep -q "running make check on $a" "$log"; then
+		bad "hook, a tag, over HTTP: blocked before the check, not for the change during it"
+	fi
+	if git --git-dir="$work/remote.git" rev-parse --verify --quiet refs/tags/selftest-moved >/dev/null; then
+		bad "hook, a tag, over HTTP: the tag reached the remote"
+	fi
+	# With no commit to check, a source that changed blocks all the same: here a tag that named a
+	# commit of main when Git started the hook, which runs by its path, with the refs on its input.
+	rc=0
+	printf 'refs/tags/selftest-moved %s refs/tags/selftest-moved 0000000000000000000000000000000000000000\n' "$stub" |
+		.githooks/pre-push origin "$work/remote.git" >"$log" 2>&1 || rc=$?
+	if [ "$rc" -ne 0 ] && grep -q "push blocked: refs/tags/selftest-moved now names $later" "$log" &&
+		! grep -q 'running make check' "$log"; then
+		ok "hook, source changed with no commit to check: push blocked"
+	else
+		bad "hook, source changed with no commit to check: exit code $rc, not blocked for the change"
+		show_log
+	fi
+	git tag -d selftest-moved >/dev/null
 	push_env="$push_env GIT_DIR=$linked_dir"
 	moved "$outside" "$linked_dir" "HEAD of a linked worktree, with GIT_DIR from outside," "$http_url" HEAD
 	push_env="no_proxy=127.0.0.1 NO_PROXY=127.0.0.1"
@@ -2341,7 +2386,8 @@ case_hook_source_moved() {
 # character nor one that changes the direction of the text (file: $log).
 clean_output() {
 	if LC_ALL=C grep -q -e "$(printf '[\001-\010\013-\037\177]')" -e "$(printf '\302[\200-\237]')" \
-		-e "$(printf '\342\200[\252-\256]')" -e "$(printf '\342\201[\246-\251]')" "$log"; then
+		-e "$(printf '\342\200[\252-\256]')" -e "$(printf '\342\201[\246-\251]')" "$log" ||
+		! LC_ALL=C tr -d '\000' <"$log" | cmp -s - "$log"; then
 		bad "hook, $1: a control character reached the output"
 		LC_ALL=C od -c "$log" | head -n 40 | sed 's/^/    | /'
 	elif ! grep -qF -- "$2" "$log"; then
@@ -2366,6 +2412,47 @@ case_hook_output() {
 	broken=$(stub_commit "$stub" "$raw" broken)
 	expect_blocked "title with control characters" "failed on $broken" origin "$broken:refs/heads/main"
 	clean_output "title with control characters" "$(printf 'c1 ? rlo ? lri ? \303\251 end')"
+	# One of each other kind: the first and the last of the ranges of characters, and a lone byte.
+	# U+EFFFD is the last one that Git takes as valid in a title.
+	shown=0
+	while read -r name bytes; do
+		broken=$(stub_commit "$stub" "$(printf '%b' "<$bytes>")" broken)
+		push origin "$broken:refs/heads/main" || true
+		if LC_ALL=C grep -qE "make check on $broken \(<[?]+>\)" "$log"; then
+			shown=$((shown + 1))
+		else
+			bad "hook, title with $name: shown as it is"
+			grep -m 1 "make check on $broken" "$log" | LC_ALL=C od -c | sed 's/^/    | /'
+		fi
+	done <<'EOF'
+U+00AD \0302\0255
+U+034F \0315\0217
+U+061C \0330\0234
+U+115F \0341\0205\0237
+U+1160 \0341\0205\0240
+U+17B4 \0341\0236\0264
+U+180B \0341\0240\0213
+U+180E \0341\0240\0216
+U+200B \0342\0200\0213
+U+200F \0342\0200\0217
+U+2028 \0342\0200\0250
+U+2060 \0342\0201\0240
+U+206F \0342\0201\0257
+U+3164 \0343\0205\0244
+U+FE00 \0357\0270\0200
+U+FE0F \0357\0270\0217
+U+FEFF \0357\0273\0277
+U+FFA0 \0357\0276\0240
+U+FFF9 \0357\0277\0271
+U+FFFB \0357\0277\0273
+U+1BCA0 \0360\0233\0262\0240
+U+1D173 \0360\0235\0205\0263
+U+E0001 \0363\0240\0200\0201
+U+E1000 \0363\0241\0200\0200
+U+EFFFD \0363\0257\0277\0275
+0x9B \0233
+EOF
+	ok "hook, $shown titles with one character each that a terminal does not show as it is: ? in its place"
 	# A ref: Git shows its name too, so only the lines of the hook count.
 	ref=$(printf 'refs/tags/a\342\200\256b')
 	if ! push origin "$stub:$ref"; then
@@ -2377,11 +2464,13 @@ case_hook_output() {
 	clean_output "ref with U+202E" "refs/tags/a?b"
 	git --git-dir="$work/remote.git" update-ref -d "$ref"
 	# The output of make check, which prints what the files of the commit hold.
-	printf '\t@printf "made \\033[31m \\302\\233 by the commit\\n"; exit 1\n' >>Makefile
+	printf '\t@printf "made \\033[31m \\302\\233 by the commit\\n"\n' >>Makefile
+	printf '\t@printf "lone <\\233> <\\342\\200> <\\355\\240\\200> <\\000> <\\303\\251>\\n"; exit 1\n' >>Makefile
 	git add Makefile
 	git commit -q -m "selftest: check that prints control characters"
 	expect_blocked "output of make check" "make check failed on" origin HEAD:main
 	clean_output "output of make check" "made ?[31m ? by the commit"
+	clean_output "bytes outside valid UTF-8, and NUL" "$(printf 'lone <?> <??> <???> <?> <\303\251>')"
 	reset_copy
 }
 
@@ -2548,6 +2637,161 @@ case_hook_copy() {
 	if grep -q 'running make check' "$log" && grep -q '^==> fmt' "$log"; then
 		bad "hook, copy that differs: make check ran before the comparison"
 	fi
+	reset_copy
+	mkdir .cache/selftest
+	printf 'x\n' >.cache/selftest/x
+	git add -f .cache/selftest/x
+	git commit -q -m "selftest: versions .cache"
+	expect_blocked "commit that versions .cache" "versions .cache" origin HEAD:main
+	reset_copy
+}
+
+# --- The caches of the verification (task 069) ------------------------------------------------
+# own_cache gives the copy an empty cache of its own; link_shared_cache gives the link back.
+own_cache() {
+	rm .cache/check-cache
+	mkdir .cache/check-cache
+}
+
+link_shared_cache() {
+	rm -rf .cache/check-cache
+	ln -s "$shared_cache" .cache/check-cache
+}
+
+mib_of() {
+	du -sk "$1" | awk '{ print int($1 / 1024) }'
+}
+
+# With HOME and TMPDIR of their own, to see all that a check writes there. What it needs of HOME
+# comes as links: the Go modules, the Docker context and the npm cache, whose content does not
+# depend on the folder of the working tree.
+case_cache_growth() {
+	hook_setup
+	echo "selftest: caches, what a second check of the same files adds"
+	own_cache
+	lab=$work/lab
+	mkdir -p "$lab/home/go/pkg" "$lab/tmp"
+	ln -s "$(go env GOMODCACHE)" "$lab/home/go/pkg/mod"
+	for f in .docker .npm; do
+		[ ! -e "$HOME/$f" ] || ln -s "$HOME/$f" "$lab/home/$f"
+	done
+	linked=$work/linked
+	git worktree add -q --detach "$linked" HEAD
+	ln -s "$tools_dir" "$linked/.tools"
+	git commit -q --allow-empty -m "selftest: the same files"
+	last=0
+	for where in first worktree hook; do
+		rc=0
+		case $where in
+		first) env HOME="$lab/home" TMPDIR="$lab/tmp" make --no-print-directory check >"$log" 2>&1 || rc=$? ;;
+		worktree) env HOME="$lab/home" TMPDIR="$lab/tmp" make --no-print-directory -C "$linked" check >"$log" 2>&1 || rc=$? ;;
+		hook) env HOME="$lab/home" TMPDIR="$lab/tmp" git push origin HEAD:main >"$log" 2>&1 || rc=$? ;;
+		esac
+		if [ "$rc" -ne 0 ] || ! grep -qx 'check: all steps passed' "$log"; then
+			bad "caches, make check ($where): exit code $rc"
+			show_log
+			break
+		fi
+		now=$(mib_of .cache/check-cache)
+		if [ "$last" -ne 0 ] && [ $((now - last)) -gt 100 ]; then
+			bad "caches, make check ($where) on the same files: the cache of the project went from $last to $now MiB"
+		else
+			ok "caches, make check ($where): the cache of the project went from $last to $now MiB"
+		fi
+		last=$now
+		found=$(find "$lab" \( -name go-build -o -name golangci-lint -o -name node-compile-cache \) -prune -print)
+		if [ -n "$found" ] || [ "$(mib_of "$lab")" -gt 1 ]; then
+			bad "caches, make check ($where) wrote $(mib_of "$lab") MiB to HOME and TMPDIR: $found"
+			find "$lab" -type f | head -n 20 | sed 's/^/    | /'
+		fi
+	done
+	git worktree remove --force "$linked"
+	rm -rf "$lab"
+	link_shared_cache
+	reset_copy
+}
+
+# The steps pass, so the caches hold the results of the package; then it gets a defect, and the
+# same steps must fail, and fail again: a failure is not kept as a result either.
+case_cache_defect() {
+	echo "selftest: caches, a new defect fails with the caches full"
+	zz_doc
+	zz_test_of 't.Log("selftest: passes")'
+	# web-build: without web/dist, the tests of web/ skip, and the step fails for it.
+	if ! make --no-print-directory web-build compile lint test >"$log" 2>&1; then
+		bad "caches, package without a defect: the steps fail, so nothing below would prove anything"
+		show_log
+		reset_copy
+		return
+	fi
+	if [ "$(go env GOOS)" = linux ]; then
+		linux_step="test"
+	else
+		linux_step=test-linux
+	fi
+	for n in 1 2; do
+		zz_test_of 't.Fatal("selftest: deliberate failure")'
+		no_success "caches, failing test, run $n" '^FAIL \[test\]' make --no-print-directory test
+		zz_test_of 'if runtime.GOOS == "linux" { t.Fatal("selftest: fails on Linux") }'
+		no_success "caches, test that fails on Linux, run $n" "^FAIL \[$linux_step\]" make --no-print-directory test
+		zz_test_of 't.Log("selftest: passes")'
+		printf '\nimport "os"\n\n// Remove ignores the error of os.Remove.\nfunc Remove(name string) {\n\tos.Remove(name)\n}\n' \
+			>>internal/zzselftest/doc.go
+		no_success "caches, unchecked error, run $n" '\(errcheck\)' make --no-print-directory lint
+		zz_doc
+		printf '\nimport "fmt"\n\n// Print has a verb without a value.\nfunc Print() { fmt.Printf("%%d\\n") }\n' \
+			>>internal/zzselftest/doc.go
+		no_success "caches, go vet, run $n" '^FAIL \[compile\]' make --no-print-directory compile
+		zz_doc
+	done
+	reset_copy
+}
+
+# zz_test_of <statement>: a test of the package zzselftest with that statement.
+zz_test_of() {
+	printf 'package zzselftest\n\nimport (\n\t"runtime"\n\t"testing"\n)\n\nfunc TestZz(t *testing.T) {\n\tt.Log(runtime.GOOS)\n\t%s\n}\n' \
+		"$1" >internal/zzselftest/zz_test.go
+}
+
+# The limits of the scripts, lowered, with a cache and a volume of their own.
+case_cache_limit() {
+	echo "selftest: caches, the limit"
+	own_cache
+	cache_volume=udns-selftest-cache-$$
+	sed 's/^limit=.*/limit=200/' scripts/check-cache.sh >"$work/changed"
+	cp "$work/changed" scripts/check-cache.sh
+	sed "s/^volume=.*/volume=$cache_volume/; s/^volume_limit=.*/volume_limit=100/" scripts/check-tests.sh >"$work/changed"
+	cp "$work/changed" scripts/check-tests.sh
+	rm "$work/changed"
+	image=$(sed -n 's/^GO_LINUX_IMAGE := //p' Makefile)
+	for n in 1 2; do
+		if ! make --no-print-directory web-build test >"$log" 2>&1; then
+			bad "caches, limit: run $n of the tests fails"
+			show_log
+		fi
+	done
+	# The limit holds when a command starts.
+	sh scripts/check-cache.sh true >"$log" 2>&1
+	names=$(ls .cache/check-cache | tr '\n' ' ')
+	size=$(mib_of "$(sh scripts/check-cache.sh sh -c 'echo "$GOCACHE"')")
+	case $names in
+	"go-1 "* | *"go-"*"go-"*) bad "caches, limit of 200 MiB: the cache holds $names, want one folder after go-1" ;;
+	*)
+		if [ "$size" -gt 100 ]; then
+			bad "caches, limit of 200 MiB: the cache started again with $size MiB, more than half"
+		else
+			ok "caches, above 200 MiB the cache started again with $size MiB, and the tests pass ($names)"
+		fi
+		;;
+	esac
+	names=$(docker run --rm --pull=never --network none -v "$cache_volume:/gocache:ro" "$image" ls /gocache | tr '\n' ' ')
+	case $names in
+	"go-1 "* | *"go-"*"go-"* | "") bad "caches, limit of 100 MiB in the volume: it holds $names, want one folder after go-1" ;;
+	*) ok "caches, above 100 MiB the cache in the volume started again, and the tests pass ($names)" ;;
+	esac
+	docker volume rm "$cache_volume" >/dev/null
+	cache_volume=
+	link_shared_cache
 	reset_copy
 }
 

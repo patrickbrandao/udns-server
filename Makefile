@@ -239,6 +239,15 @@ CACHE_DIR := $(ROOT)/.cache/check
 BIN_DIR   := $(ROOT)/bin
 WEB_DIR   := $(ROOT)/web
 
+# The caches of the steps (task 069; docs/development.md, "The caches of the verification").
+# CACHED runs a command with the Go cache of the verification, in .cache/check-cache/ of the main
+# working tree, which has a limit; every recipe that builds, loads or lints packages uses it.
+# make tools does not: the tools are the same in every working tree, and stay in the cache of HOME.
+# Node.js would keep the compiled form of npm and of the web tools in TMPDIR for each path that
+# they ever had, with no limit.
+CACHED := sh $(ROOT)/scripts/check-cache.sh
+export NODE_DISABLE_COMPILE_CACHE := 1
+
 # Pinned tool versions. Changing a version makes `make tools` install it again.
 GOLANGCI_LINT_VERSION := v2.16.0
 GOVULNCHECK_VERSION   := v1.11.0
@@ -340,11 +349,11 @@ fmt-fix:
 
 tidy:
 	@$(call banner,tidy: go mod tidy -diff)
-	@$(GO) mod tidy -diff || $(call fail,tidy,go.mod or go.sum is not tidy (diff above); run go mod tidy)
+	@$(CACHED) $(GO) mod tidy -diff || $(call fail,tidy,go.mod or go.sum is not tidy (diff above); run go mod tidy)
 
 orphans:
 	@$(call banner,orphans: every Go file is built for a checked platform)
-	@sh $(ROOT)/scripts/check-go-files.sh || \
+	@$(CACHED) sh $(ROOT)/scripts/check-go-files.sh || \
 		$(call fail,orphans,the Go files above are built by no checked platform or an exception is stale)
 
 ignored:
@@ -359,8 +368,8 @@ compile:
 	@for p in $(BUILD_PLATFORMS); do \
 		os=$${p%/*}; arch=$${p#*/}; \
 		echo "compile: $$os/$$arch"; \
-		{ CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build ./... && \
-			CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) vet ./...; } || \
+		{ CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(CACHED) $(GO) build ./... && \
+			CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(CACHED) $(GO) vet ./...; } || \
 			$(call fail,compile,packages or tests do not compile for $$os/$$arch); \
 	done
 
@@ -369,7 +378,7 @@ compile:
 # golangci-lint refuses to start while another instance holds $TMPDIR/golangci-lint.lock,
 # which fails the step when another worktree lints at the same time; the flag only skips
 # that lock, and what is checked stays the same.
-LINT_RUN := $(GOLANGCI_LINT) run --allow-parallel-runners
+LINT_RUN := $(CACHED) $(GOLANGCI_LINT) run --allow-parallel-runners
 
 lint: $(GOLANGCI_LINT)
 	@$(call banner,lint: golangci-lint $(GOLANGCI_LINT_VERSION) for this machine and $(BUILD_PLATFORMS))
@@ -386,7 +395,7 @@ lint: $(GOLANGCI_LINT)
 
 test:
 	@$(call banner,test: go test -race on this machine and on Linux)
-	@sh $(ROOT)/scripts/check-tests.sh $(CACHE_DIR) $(GO_LINUX_IMAGE)
+	@$(CACHED) sh $(ROOT)/scripts/check-tests.sh $(CACHE_DIR) $(GO_LINUX_IMAGE)
 
 coverage:
 	@$(call banner,coverage: minimum per package)
@@ -402,20 +411,20 @@ image-test:
 
 vuln: $(GOVULNCHECK)
 	@$(call banner,vuln: govulncheck $(GOVULNCHECK_VERSION))
-	@$(GOVULNCHECK) ./... || $(call fail,vuln,govulncheck found known vulnerabilities or could not run)
+	@$(CACHED) $(GOVULNCHECK) ./... || $(call fail,vuln,govulncheck found known vulnerabilities or could not run)
 
 # Builds the image of deploy/dev, starts the three servers under a Compose project of its
 # own and checks, by running them, the limits of specs/003 and the exit criterion of F0.
 # Removes what it created, also on failure or Ctrl-C. See scripts/check-containers.sh.
 containers:
 	@$(call banner,containers: limits of the containers and exit criterion of F0)
-	@sh $(ROOT)/scripts/check-containers.sh $(CACHE_DIR) || \
+	@$(CACHED) sh $(ROOT)/scripts/check-containers.sh $(CACHE_DIR) || \
 		$(call fail,containers,the containers do not meet specs/003 or the F0 exit criterion; see the output above)
 
 # D-0053: check-full also fails for a vulnerable package that is only imported.
 vuln-full: $(GOVULNCHECK)
 	@$(call banner,vuln-full: govulncheck $(GOVULNCHECK_VERSION) -scan package)
-	@$(GOVULNCHECK) -scan package ./... || \
+	@$(CACHED) $(GOVULNCHECK) -scan package ./... || \
 		$(call fail,vuln-full,an imported package has known vulnerabilities or govulncheck could not run)
 
 secrets: $(GITLEAKS)
@@ -428,7 +437,7 @@ build:
 		os=$${p%/*}; arch=$${p#*/}; \
 		echo "build: $$os/$$arch"; \
 		mkdir -p $(BIN_DIR)/$$os-$$arch; \
-		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -o $(BIN_DIR)/$$os-$$arch/ ./... || \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(CACHED) $(GO) build -trimpath -o $(BIN_DIR)/$$os-$$arch/ ./... || \
 			$(call fail,build,compilation failed for $$os/$$arch); \
 	done
 
@@ -477,7 +486,7 @@ web-build: web-deps
 web-budget:
 	@if [ -n "$(HAS_WEB)" ]; then \
 		$(call banner,web-budget: TestFirstLoadBudget); \
-		rc=0; out="$$($(GO) test -count=1 -v -run '^TestFirstLoadBudget$$' ./web 2>&1)" || rc=$$?; \
+		rc=0; out="$$($(CACHED) $(GO) test -count=1 -v -run '^TestFirstLoadBudget$$' ./web 2>&1)" || rc=$$?; \
 		printf '%s\n' "$$out"; \
 		[ "$$rc" -eq 0 ] || $(call fail,web-budget,TestFirstLoadBudget failed; see the output above); \
 		printf '%s\n' "$$out" | grep -q -- '--- PASS: TestFirstLoadBudget' || \

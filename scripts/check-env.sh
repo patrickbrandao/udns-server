@@ -8,10 +8,11 @@
 # `make check` and `make check-full`) and for scripts/check-make-args.sh. Every other variable
 # of the environment is dropped, so none can change what a step runs or make it pass without
 # running: GOFLAGS (-skip=... or -exec=... runs no test and go test still says ok; -tags=...),
-# GOENV, GOROOT, GOTOOLCHAIN, GOPATH, GOMODCACHE and GOCACHE (the default caches in HOME are
-# used), GOVULNDB, CGO_ENABLED, NODE_OPTIONS, npm_config_* (script-shell, dry-run...),
-# GITLEAKS_*, GOLANGCI_LINT_*, DOCKER_CONFIG and BUILDX_* (CLI plugins and builders),
-# COMPOSE_*, GIT_* (another repository, index or configuration), SSL_CERT_*,
+# GOENV, GOROOT, GOTOOLCHAIN, GOPATH, GOMODCACHE and GOCACHE (the modules are in the
+# default folder of HOME, and scripts/check-cache.sh chooses the build cache), GOVULNDB,
+# CGO_ENABLED, NODE_OPTIONS, npm_config_* (script-shell, dry-run...), GITLEAKS_*,
+# GOLANGCI_LINT_*, DOCKER_CONFIG and BUILDX_* (CLI plugins and builders), COMPOSE_*,
+# GIT_* (another repository, index or configuration), SSL_CERT_*,
 # NODE_EXTRA_CA_CERTS, UDNS_*, MAKEFLAGS and the rest of make, TOOLS_DIR, SHELLOPTS and
 # BASH_FUNC_* (options and functions that bash, the /bin/sh of macOS, reads from the
 # environment) and any other.

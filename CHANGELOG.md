@@ -26,6 +26,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   which no message of DNS software reaches, and a check of the header that refuses early the queries that no client
   sends. `docs/dns.md` has the rules.
 
+### Changed
+
+- Local verification: what `make check` and the `pre-push` hook build is kept in `.cache/check-cache/` of the main
+  working tree and in the Docker volume `udns-server-check-cache-<uid>`, each with a limit of 4 GiB, instead of growing
+  in `HOME` and `TMPDIR` with every commit. The volume `udns-server-check-gocache-<uid>` of earlier versions is no
+  longer used and can be removed. The output of the hook also hides bytes outside valid UTF-8 and every invisible
+  character.
+
 ## [0.0.1] - 2026-12-13
 
 Foundation (phase F0): the server starts, reads its configuration, writes logs and stops. It does not answer DNS
