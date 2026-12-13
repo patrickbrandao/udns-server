@@ -86,6 +86,7 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - TTL de 0 a 2147483647; padrão 3600.
 - Um conjunto de registros ocupa no máximo 32 KB, somando por registro o nome, 10 bytes e os dados, sem compressão.
 - CNAME e SOA têm um único registro por conjunto.
+- SVCB e HTTPS no modo alias (prioridade 0) não têm parâmetros. Em `ech`, só os comprimentos são conferidos.
 - Alvos de MX, NS e SRV não podem ser CNAME da mesma zona.
 
 ## Interfaces e contratos

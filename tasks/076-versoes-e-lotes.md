@@ -1,8 +1,8 @@
 ---
 id: "076"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agente dados (opus)
+reservada-em: 2026-12-13
 papel: dados
 fase: F1
 spec: specs/007-armazenamento.md
