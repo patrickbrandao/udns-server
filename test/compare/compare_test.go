@@ -136,19 +136,30 @@ func small(t *testing.T, keep string, change func(q server.Query, msg []byte) []
 	c.questions = slices.DeleteFunc(c.questions, func(q question) bool { return !re.MatchString(q.name) })
 	c.messages = slices.DeleteFunc(c.messages, func(m rawMessage) bool { return !re.MatchString(m.label) })
 	if change != nil {
-		made, err := buildZones(zones)
-		must(t, err)
-		whole := server.NewResponder(fixedZones{made}, c.logs).Respond
-		l, address, err := listenWith(t.Context(), func(buf []byte, q server.Query) server.Reply {
-			r := whole(buf, q)
+		answerWith(t, c, func(q server.Query, r server.Reply) server.Reply {
 			r.Message = change(q, r.Message)
 			return r
+		})
+	}
+	return c
+}
+
+// answerWith puts another server in the place of ours, whose answers are changed.
+func answerWith(t *testing.T, c *comparison, change func(server.Query, server.Reply) server.Reply) {
+	t.Helper()
+	zones, err := readZones()
+	must(t, err)
+	made, err := buildZones(zones)
+	must(t, err)
+	whole := server.NewResponder(fixedZones{made}, c.logs).Respond
+	for host, to := range map[string]*string{"127.0.0.1": &c.ours.address, "::1": &c.ours.six} {
+		l, address, err := listenWith(t.Context(), host, func(buf []byte, q server.Query) server.Reply {
+			return change(q, whole(buf, q))
 		}, c.logs)
 		must(t, err)
 		t.Cleanup(func() { _ = l.Shutdown(context.Background()) })
-		c.ours.address = address.String()
+		*to = address.String()
 	}
-	return c
 }
 
 // A defect in an answer is found, also when the list accepts another difference in the same
@@ -172,20 +183,22 @@ func TestPlantedDefects(t *testing.T) {
 		want   string // the fields that differ
 		rule   string // what is wrong by specs/005 alone, if it is
 	}{
-		"address":         {"^www.example.$", replace("\xc0\x00\x02\x50", "\xc0\x00\x02\x51"), "answer", ""},
-		"TTL":             {"^mail.example.$", replace("\x00\x00\x01\x2c", "\x00\x00\x01\x2d"), "answer", ""},
-		"negative TTL":    {"^nothing.example.$", replace("\x00\x00\x00\x3c\x00", "\x00\x00\x0e\x10\x00"), "authority", ""},
-		"NXDOMAIN":        {"^nothing.example.$", header(3, 0xf, 0), "rcode", ""},
-		"AA":              {"^www.sub.example.$", header(2, 0, 4), "aa", ""},
-		"RA":              {"^www.example.$", header(3, 0, 0x80), "ra", "with RA"},
-		"RD":              {"^www.example.$", header(2, 1, 0), "rd", "RD is not the one of the query"},
-		"letters":         {"^WwW.eXaMpLe.$", replace("\x03WwW\x07eXaMpLe", "\x03www\x07example"), "question", "letters included"},
-		"order of CNAME":  {"^alias.example.$", swapAnswers, "order", ""},
-		"missing glue":    {"^www.sub.example.$", dropLast, "additional", ""},
-		"size of EDNS":    {"^www.example.$", replace("\x00\x00\x29\x04\xd0", "\x00\x00\x29\x10\x00"), "edns", "EDNS"},
-		"pointer in SRV":  {"^_ssh._tcp.host1", shortenSRV, "answer", ""},
-		"raw message":     {"^notify$", header(3, 0xf, 5), "rcode", "REFUSED, and not NOTIMP"},
-		"nothing planted": {"^(www|alias).example.$|^notify$", func(_ server.Query, msg []byte) []byte { return msg }, "", ""},
+		"address":              {"^www.example.$", replace("\xc0\x00\x02\x50", "\xc0\x00\x02\x51"), "answer", ""},
+		"TTL":                  {"^mail.example.$", replace("\x00\x00\x01\x2c", "\x00\x00\x01\x2d"), "answer", ""},
+		"negative TTL":         {"^nothing.example.$", replace("\x00\x00\x00\x3c\x00", "\x00\x00\x0e\x10\x00"), "authority", ""},
+		"NXDOMAIN":             {"^nothing.example.$", header(3, 0xf, 0), "rcode", ""},
+		"AA":                   {"^www.sub.example.$", header(2, 0, 4), "aa", ""},
+		"RA":                   {"^www.example.$", header(3, 0, 0x80), "ra", "with RA"},
+		"RD":                   {"^www.example.$", header(2, 1, 0), "rd", "RD is not the one of the query"},
+		"letters":              {"^WwW.eXaMpLe.$", replace("\x03WwW\x07eXaMpLe", "\x03www\x07example"), "question", "letters included"},
+		"letters of the owner": {"^WwW.eXaMpLe.$", replace("\xc0\x0c\x00\x01", "\x03www\x07example\x00\x00\x01"), "letters", "does not have the letters of the question"},
+		"RD, header alone":     {"^record-in-answer-rd$", header(2, 1, 0), "rd", "RD is not the one of the query"},
+		"order of CNAME":       {"^alias.example.$", swapAnswers, "order", ""},
+		"missing glue":         {"^www.sub.example.$", dropLast, "additional", ""},
+		"size of EDNS":         {"^www.example.$", replace("\x00\x00\x29\x04\xd0", "\x00\x00\x29\x10\x00"), "edns", "EDNS"},
+		"pointer in SRV":       {"^_ssh._tcp.host1", shortenSRV, "answer", ""},
+		"raw message":          {"^notify$", header(3, 0xf, 5), "rcode", "REFUSED, and not NOTIMP"},
+		"nothing planted":      {"^(www|alias).example.$|^notify$", func(_ server.Query, msg []byte) []byte { return msg }, "", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -298,7 +311,7 @@ func TestReport(t *testing.T) {
 		msg[3] |= 0x80
 		return msg
 	})
-	c.questions = c.questions[:1]
+	c.questions = c.questions[:len(modes)]
 	c.logs.Log(0, 0, "a problem")
 	var out bytes.Buffer
 	if err := c.report(t.Context(), &out, pendingAccepted("other")); !errors.Is(err, errFailed) {
@@ -415,8 +428,168 @@ func TestNoAnswer(t *testing.T) {
 		}
 		return msg
 	})
-	c.patience, c.attempts = 50*time.Millisecond, 2
+	c.patience, c.ourPatience, c.attempts = 50*time.Millisecond, 50*time.Millisecond, 2
 	if err := c.report(t.Context(), &bytes.Buffer{}, nil); err == nil || !strings.Contains(err.Error(), "udns: www.example.") {
 		t.Errorf("got %v", err)
+	}
+}
+
+// A server that loses some of the messages answers everything, to who asks again.
+func TestLosses(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		change func(n int32, q server.Query, r server.Reply) server.Reply
+		want   string
+	}{
+		"one in three over UDP": {func(n int32, q server.Query, r server.Reply) server.Reply {
+			if q.Transport == server.UDP && n%3 == 0 {
+				return server.Reply{}
+			}
+			return r
+		}, "asked again over udp, 4 in all, and 3 is the most"},
+		"the connection after each answer": {func(_ int32, q server.Query, r server.Reply) server.Reply {
+			r.RCode = 1 // the listener closes the connection after FORMERR
+			return r
+		}, "asked again over tcp, 1 in all, and 0 is the most"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var n atomic.Int32
+			c2 := small(t, "^www.example.$", nil)
+			answerWith(t, c2, func(q server.Query, r server.Reply) server.Reply { return c.change(n.Add(1), q, r) })
+			c2.workers = 1
+			if c2.ourPatience = defaultPatience; strings.Contains(name, "UDP") {
+				c2.ourPatience = 200 * time.Millisecond
+			}
+			if r := c2.run(t.Context()); !errors.Is(r.failed, errLost) || !strings.Contains(r.failed.Error(), c.want) {
+				t.Errorf("got %v", r.failed)
+			}
+		})
+	}
+	// The first answer to a message that is not a question, which nothing else asks for again.
+	c := small(t, "^notify$", nil)
+	var n atomic.Int32
+	answerWith(t, c, func(q server.Query, r server.Reply) server.Reply {
+		if q.Message[2]>>3 == 4 && n.Add(1) == 1 {
+			return server.Reply{}
+		}
+		return r
+	})
+	c.workers, c.ourPatience = 1, time.Second
+	if r := c.run(t.Context()); r.failed != nil || c.lost.of("udp") != 1 {
+		t.Errorf("%d lost, %v", c.lost.of("udp"), r.failed)
+	}
+}
+
+// The connections that end too soon, too late, or with answers that are not the right ones.
+func TestConnections(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		change func(*comparison, server.Query, server.Reply) server.Reply
+		idle   time.Duration
+		want   string
+	}{
+		"right":                {func(_ *comparison, _ server.Query, r server.Reply) server.Reply { return r }, serverIdle, ""},
+		"closed too soon":      {func(_ *comparison, _ server.Query, r server.Reply) server.Reply { r.RCode = 1; return r }, serverIdle, "answers did not come"},
+		"closed for idle only": {func(_ *comparison, _ server.Query, r server.Reply) server.Reply { return r }, 0, "only after being idle"},
+		"another answer": {func(_ *comparison, _ server.Query, r server.Reply) server.Reply {
+			r.Message[3] ^= 3
+			return r
+		}, serverIdle, "differs from the same query alone in rcode"},
+		"another identifier": {func(_ *comparison, _ server.Query, r server.Reply) server.Reply {
+			r.Message[0] = 0xff
+			return r
+		}, serverIdle, "which no query that waits has"},
+		"not a message": {func(_ *comparison, _ server.Query, r server.Reply) server.Reply {
+			r.Message = r.Message[:len(r.Message)-1]
+			return r
+		}, serverIdle, "not a valid DNS message"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c2 := small(t, "^(www|huge|nothing).example.$", nil)
+			r := c2.run(t.Context())
+			must(t, r.failed)
+			answerWith(t, c2, func(q server.Query, r server.Reply) server.Reply { return c.change(c2, q, r) })
+			c2.idle = c.idle
+			if c.want != "" && c.idle > 0 {
+				c2.ourPatience = time.Second // some of these never have what they wait for
+			}
+			wrong, err := c2.connections(t.Context(), r.seen)
+			must(t, err)
+			if got := strings.Join(wrong, "\n"); c.want == "" && got != "" || !strings.Contains(got, c.want) {
+				t.Errorf("no %q in\n%.2000s", c.want, got)
+			}
+		})
+	}
+}
+
+// The rows that fix a size, which the other servers have in common with ours only if it is right.
+func TestSizes(t *testing.T) {
+	t.Parallel()
+	c := small(t, "^(fit|over)-|^edns-size-", nil)
+	r := c.run(t.Context())
+	must(t, r.failed)
+	n := 0
+	for _, row := range rows {
+		m := r.seen[subject{c.ours.name, row.name, row.typ, row.mode}]
+		if m == nil {
+			continue
+		}
+		n++
+		if !row.holds(m) {
+			t.Errorf("%s: %s", row.situation, m)
+		}
+		other := *m
+		other.flags ^= flagTC
+		other.size++
+		if row.holds(&other) {
+			t.Errorf("%s: also with the other TC", row.situation)
+		}
+	}
+	if n != 10 {
+		t.Errorf("%d rows about sizes", n)
+	}
+}
+
+// What an accepted difference in the additional section could hide.
+func TestAdditionalRules(t *testing.T) {
+	t.Parallel()
+	c := small(t, `^(all|svc|\*\.wild|www|mail|www\.sub).example.$|vast`, nil)
+	r := c.run(t.Context())
+	must(t, r.failed)
+	if got := additionalRules(r.seen, c.addresses); len(got) > 0 {
+		t.Errorf("got %s", got)
+	}
+	at := func(name, typ string) subject { return subject{c.ours.name, name, typ, "tcp"} }
+	address := r.seen[at("www.example.", "A")].sections[answer][0]
+	for name, change := range map[string]struct {
+		s      subject
+		change func([]record) []record
+		want   string
+	}{
+		"one more in a set": {at("*.wild.example.", "HTTPS"), func(a []record) []record {
+			other := address
+			other.name = wire(t, "*.wild.example.")
+			return append(a, other)
+		}, "*.wild.example. A: not the set that the server has, whole: 2 records, and not 1"},
+		"another name":  {at("*.wild.example.", "MX"), func(a []record) []record { return append(a, address) }, "www.example. A: no record of the answer leads to it"},
+		"a set cut":     {at("www.sub.vast.test.", "A"), func(a []record) []record { return a[1:] }, "n0.sub.vast.test. AAAA: not the set that the server has, whole: 739 records, and not 740"},
+		"a set made up": {at("www.sub.example.", "A"), func(a []record) []record { a[0].typ = typeMX; return a }, "MX: not the set that the server has, whole: 1 records, and not 0"},
+	} {
+		m := r.seen[change.s]
+		if m == nil {
+			t.Fatalf("%s was not asked", change.s)
+		}
+		changed := *m
+		changed.sections[additional] = change.change(slices.Clone(m.sections[additional]))
+		r.seen[change.s] = &changed
+		if got := strings.Join(additionalRules(r.seen, c.addresses), "\n"); !strings.Contains(got, change.want) {
+			t.Errorf("%s: no %q in\n%.1000s", name, change.want, got)
+		}
+		r.seen[change.s] = m
+	}
+	if vastRow(&message{flags: flagQR | flagTC}) {
+		t.Error("an answer without anything passes for the one of the vast delegation")
 	}
 }

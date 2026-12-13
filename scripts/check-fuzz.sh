@@ -10,6 +10,10 @@
 # less than min_time, so the step takes longer than asked when there are too many: the go command
 # gives up on an input that never ends after 60 seconds, and a shorter run would not see it.
 #
+# The memory of the processes of each target is measured while it runs, and one that takes more than
+# max_memory is stopped and fails: nothing that comes from the network may make the server keep
+# memory without a limit, and the machine has to survive a target that does.
+#
 # An input that fails is written by the go command to testdata/fuzz/<target>/ of its package,
 # and shown here. From then on every `go test` runs it: commit it together with the fix.
 #
@@ -24,6 +28,54 @@ stall_time=30      # seconds without progress, at the end, that count as a failu
 minimize_time=1s   # for making an input smaller; the default, 60 s, leaves little for the fuzzing
 keep_files=2000    # inputs kept for each target
 keep_bytes=4194304 # and their size
+max_memory=1024    # MiB of the processes of a target; see "Long fuzzing" in docs/development.md
+
+# The names that the go command gives to the inputs: nothing else is kept.
+input_name='[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+input_name=$input_name$input_name
+
+# memory <pid> prints the MiB that a process and its children have taken, each at its highest until
+# now: on Linux, what was in memory, and what is in the swap area; on macOS, the footprint, which
+# also counts what the system compressed (ps does not). It prints nothing when they ended.
+memory() {
+	if [ -r /proc/self/status ]; then
+		cat /proc/[0-9]*/status 2>/dev/null | awk -v top="$1" '
+			$1 == "Pid:" { pid = $2 }
+			$1 == "PPid:" { parent[pid] = $2 }
+			$1 == "VmHWM:" || $1 == "VmSwap:" { size[pid] += $2 }
+			END {
+				for (pid in size) if (pid == top || parent[pid] == top) sum += size[pid]
+				if (sum) print int(sum / 1024) + 1
+			}' || true
+	else
+		# shellcheck disable=SC2046 # one argument for each word
+		footprint -f bytes --noCategories $(ps -A -o pid= -o ppid= |
+			awk -v top="$1" '$1 == top || $2 == top { print "-p", $1 }') 2>/dev/null |
+			awk '$1 == "phys_footprint_peak:" { sum += $2 } END { if (sum) print int(sum / 1048576) + 1 }' || true
+	fi
+}
+
+# watch <pid> <file> keeps the most that memory printed in the file, and stops the process above
+# the limit.
+watch() {
+	most=0
+	while kill -0 "$1" 2>/dev/null; do
+		now=$(memory "$1")
+		if [ "${now:-0}" -gt "$most" ]; then
+			most=$now
+			echo "$most" >"$2"
+		fi
+		if [ "$most" -gt "$max_memory" ]; then
+			# As Ctrl-C, after which the go command writes no input; then by force.
+			kill -INT "$1" 2>/dev/null || true
+			sleep 10
+			children=$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v top="$1" '$2 == top { print $1 }') || true
+			kill -KILL "$1" $children 2>/dev/null || true
+			return 0
+		fi
+		sleep 2
+	done
+}
 
 # --- One target: $0 one <work> <root> <seconds> <package folder> <target> ------------------------
 # It runs in parallel with the other ones, so it writes to a file and prints it in the end.
@@ -44,8 +96,13 @@ if [ "${1-}" = one ]; then
 		-test.paniconexit0 >"$log" 2>&1 &
 	pid=$!
 	echo "$pid" >"$work/$key-$target.pid"
+	: >"$log.memory"
+	watch "$pid" "$log.memory" >/dev/null 2>&1 &
+	watcher=$!
 	rc=0
 	wait "$pid" || rc=$?
+	kill "$watcher" 2>/dev/null || true
+	wait "$watcher" 2>/dev/null || true
 	rm -f "$work/$key-$target.pid"
 	[ ! -e "$work/stop" ] || exit 1
 
@@ -66,13 +123,20 @@ if [ "${1-}" = one ]; then
 	if [ "$rc" -eq 0 ] && ! grep -q '^PASS$' "$log"; then
 		rc=4
 	fi
+	most=$(cat "$log.memory")
+	if [ "${most:-0}" -gt "$max_memory" ]; then
+		rc=5
+	elif [ -z "$most" ] && [ "$rc" -eq 0 ]; then
+		rc=6
+	fi
 	if [ "$rc" -eq 0 ]; then
-		echo "fuzz: ok   $folder $target: $summary in ${seconds} s"
+		echo "fuzz: ok   $folder $target: $summary in ${seconds} s, up to $most MiB"
 		mkdir -p "$known"
 		cp -Rp "$mine/$target/." "$known/" 2>/dev/null || true
-		# The ones found last stay. Their names are hashes.
-		ls -lt "$known" | awk -v files="$keep_files" -v bytes="$keep_bytes" \
-			'NF > 8 { size += $5; if (++n > files || size > bytes) print $NF }' |
+		touch "$known" # cp gave it the time of the copy, which is of the last new input
+		# The ones found last stay. Whatever is not an input was removed before the targets ran.
+		ls -lnt "$known" | awk -v files="$keep_files" -v bytes="$keep_bytes" \
+			'NF == 9 && $9 ~ /^[0-9a-f]+$/ { size += $5; if (++n > files || size > bytes) print $9 }' |
 			while IFS= read -r f; do rm -f "$known/$f"; done
 		exit 0
 	fi
@@ -89,6 +153,10 @@ if [ "${1-}" = one ]; then
 		if [ "$rc" -eq 3 ]; then
 			echo "fuzz: no input ran at the end: one that never ends, or that takes too long. The go command names it when"
 			echo "fuzz: it has more time: sh scripts/check-cache.sh sh scripts/check-fuzz.sh .cache/check 600 $target"
+		elif [ "$rc" -eq 5 ]; then
+			echo "fuzz: its processes took $most MiB, and $max_memory is the most: it keeps memory, or an input takes too much"
+		elif [ "$rc" -eq 6 ]; then
+			echo "fuzz: the memory of its processes could not be measured (/proc on Linux; footprint and ps on macOS)"
 		fi
 	} >"$log.report"
 	cat "$log.report"
@@ -139,8 +207,9 @@ trap 'trap - EXIT; clean; exit 130' INT TERM
 trap 'rc=$?; trap - EXIT; clean; exit "$rc"' EXIT
 mkdir "$work/tmp"
 ln -s "$shared" "$work/shared"
-# The ones of a target that is gone.
-find "$shared" -mindepth 2 -maxdepth 2 -type d -mtime +90 -exec rm -rf {} + 2>/dev/null || true
+# What the limit for each target would not see: anything that is not <package>/<target>/<input>.
+find "$shared" -mindepth 1 -maxdepth 2 -type f -exec rm -f {} +
+find "$shared" -mindepth 3 -maxdepth 3 \( -type d -o ! -name "$input_name" \) -exec rm -rf {} +
 
 # Every target, as the go command sees them: lines with names, and then the one of the package.
 module=$(go list -m)
@@ -163,6 +232,13 @@ if ! cmp -s "$work/targets" "$work/source"; then
 	diff "$work/targets" "$work/source" >&2 || true
 	exit 1
 fi
+# The inputs of a target that is gone, here and in the other working trees: each run touches the
+# folder of every target that it knows, also of those that it does not run.
+while read -r folder target; do
+	known=$shared/$(printf '%s' "$folder" | tr '/' '-')/$target
+	[ ! -d "$known" ] || touch "$known"
+done <"$work/targets"
+find "$shared" -mindepth 2 -maxdepth 2 -type d -mtime +90 -exec rm -rf {} + 2>/dev/null || true
 for target; do
 	grep -q " $target\$" "$work/targets" || {
 		echo "fuzz: no target is called $target" >&2

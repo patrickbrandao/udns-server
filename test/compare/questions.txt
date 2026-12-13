@@ -54,6 +54,14 @@ nOtHiNg.ExAmPlE.
 WwW.SuB.eXaMpLe.
 aNy.ToAlIaS.example.
 
+; Bytes that are not letters (RFC 4343, section 3), near the names that the zone has.
+a@b.example.
+a[b.example.
+a\\b.example.
+a]b.example.
+a^b.example.
+a_b.example.
+
 ; The reverse zones (RFC 2317).
 2.2.0.192.in-addr.arpa.
 129.128/25.2.0.192.in-addr.arpa.

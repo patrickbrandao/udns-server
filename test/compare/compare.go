@@ -36,6 +36,9 @@ type target struct {
 	// pending is the address for the questions about the zone without data, when it is not the
 	// same.
 	pending string
+	// six is the address over IPv6. Only ours has one: the answers of the others over IPv4 are
+	// enough to compare with.
+	six string
 }
 
 // comparison has what is asked, and to whom.
@@ -46,11 +49,16 @@ type comparison struct {
 	others    []target
 	questions []question
 	messages  []rawMessage
-	letters   map[string]bool // the names of the zones, as they are written there
+	letters   map[string]bool     // the names of the zones, as they are written there
+	addresses map[string][]string // the sets of addresses of the zones, as in zoneAddresses
+	lost      *losses
 	workers   int
 	patience  time.Duration
-	attempts  int
-	grace     time.Duration // for an answer that should not come
+	// ourPatience is the patience with our server.
+	ourPatience time.Duration
+	attempts    int
+	grace       time.Duration // for an answer that should not come
+	idle        time.Duration // serverIdle, for the connections of connections.go
 }
 
 // result is what a comparison found.
@@ -76,10 +84,14 @@ type worker struct {
 	out     func(func(*result))
 }
 
-func (w *worker) client(address string) *client {
+// client returns the one for an address of t.
+func (w *worker) client(t *target, address string) *client {
 	c := w.clients[address]
 	if c == nil {
 		c = &client{address: address, patience: w.c.patience, attempts: w.c.attempts}
+		if t == &w.c.ours {
+			c.patience, c.lost = w.c.ourPatience, w.c.lost
+		}
 		w.clients[address] = c
 	}
 	return c
@@ -142,12 +154,8 @@ func (c *comparison) question(q *question) job {
 		w.id++
 		msg := q.pack(w.id)
 		subj := subject{c.ours.name, q.name, typeText(q.typ), q.mode.name}
-		ask := func(t target) (*message, error) {
-			address := t.address
-			if t.pending != "" && isPending(q.name) {
-				address = t.pending
-			}
-			b, err := w.client(address).ask(ctx, q.mode.network, msg)
+		askAt := func(t *target, address string) (*message, error) {
+			b, err := w.client(t, address).ask(ctx, q.mode.network, msg)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %s: %w", t.name, q, err)
 			}
@@ -157,9 +165,27 @@ func (c *comparison) question(q *question) job {
 			}
 			return m, nil
 		}
-		ours, err := ask(c.ours)
+		ask := func(t *target) (*message, error) {
+			if t.pending != "" && isPending(q.name) {
+				return askAt(t, t.pending)
+			}
+			return askAt(t, t.address)
+		}
+		ours, err := ask(&c.ours)
 		if err != nil {
 			return err
+		}
+		if ours != nil && q.typ == typeA && !isPending(q.name) { // one type is enough for the sockets
+			six, err := askAt(&c.ours, c.ours.six)
+			if err != nil {
+				return fmt.Errorf("over IPv6: %w", err)
+			}
+			if six != nil && (six.size != ours.size || len(differences(ours, six)) > 0) {
+				w.out(func(r *result) {
+					r.broken = append(r.broken, fmt.Sprintf("%s: %s: not the same over IPv6\n%s  over IPv4:\n%s",
+						c.ours.name, q, indent(six.String()), indent(ours.String())))
+				})
+			}
 		}
 		if ours != nil {
 			wrong := questionRules(q, w.id, ours, c.letters)
@@ -171,7 +197,8 @@ func (c *comparison) question(q *question) job {
 				}
 			})
 		}
-		for _, t := range c.others {
+		for i := range c.others {
+			t := &c.others[i]
 			theirs, err := ask(t)
 			if err != nil {
 				return err
@@ -196,8 +223,12 @@ func (c *comparison) message(raw *rawMessage, network string) job {
 			return err
 		}
 		after := (&query{id: w.id, name: wire, typ: typeA, class: classIN}).pack()
-		ask := func(t target) (*message, error) {
-			b, err := w.client(t.address).probe(ctx, network, msg, after, c.grace)
+		ask := func(t *target) (*message, error) {
+			grace := c.grace
+			if t == &c.ours && raw.want != dropped {
+				grace = c.ourPatience // the answer is to come: a late one is not a lost one
+			}
+			b, err := w.client(t, t.address).probe(ctx, network, msg, after, grace)
 			if err != nil {
 				return nil, fmt.Errorf("%s: message %s: %w", t.name, raw.label, err)
 			}
@@ -212,7 +243,7 @@ func (c *comparison) message(raw *rawMessage, network string) job {
 			}
 			return m, nil
 		}
-		ours, err := ask(c.ours)
+		ours, err := ask(&c.ours)
 		if err != nil {
 			return err
 		}
@@ -224,7 +255,8 @@ func (c *comparison) message(raw *rawMessage, network string) job {
 				r.broken = append(r.broken, fmt.Sprintf("%s: message %s over %s: %s\n%s", c.ours.name, raw.label, network, s, indent(ours.String())))
 			}
 		})
-		for _, t := range c.others {
+		for i := range c.others {
+			t := &c.others[i]
 			theirs, err := ask(t)
 			if err != nil {
 				return err

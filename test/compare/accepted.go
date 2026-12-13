@@ -268,8 +268,24 @@ var acceptedDifferences = []accepted{
 		fields: "tc,authority,additional", holds: cutReferral,
 	},
 	{
-		reason: "DS of a zone of the same server that the zone above does not delegate: the zone itself says that it has no DS (RFC 4035, section 3.1.4.1, " +
-			"sends the question to the zone above only for a delegation). BIND and Knot answer NXDOMAIN from the zone above, which would deny a zone that exists",
+		reason: "delegation whose addresses do not fit in the 64 KB of TCP: ours, as Knot, has the sets that do, with TC because some are missing " +
+			"(specs/005; RFC 9471, section 3.1). BIND sends the same without TC",
+		servers: bind, names: []string{vastQuestion}, types: []string{"A"}, modes: []string{"tcp"}, fields: "tc",
+		holds: func(o, _ *message) bool { return vastRow(o) },
+	},
+	{
+		reason:  "the same delegation: NSD sends a part of a set, without TC. A set goes whole or not at all (RFC 2181, section 5)",
+		servers: nsd, names: []string{vastQuestion}, types: []string{"A"}, modes: []string{"tcp"}, fields: "tc,additional",
+		holds: func(o, t *message) bool { return vastRow(o) && t.flags&flagTC == 0 },
+	},
+	{
+		reason:  "the same delegation over UDP, where the addresses do not fit either: NSD sends what fits without TC",
+		servers: nsd, names: []string{vastQuestion}, types: []string{"A"}, modes: []string{"udp", "edns", "edns-900"},
+		fields: "tc,authority,additional", holds: cutReferral,
+	},
+	{
+		reason: "DS of a zone of the same server that the zone above does not delegate: the zone itself says that it has no DS. It is a choice of ours " +
+			"(docs/dns.md): RFC 4035, section 3.1.4.1, has the zone above answer, and does not tell this case. BIND and Knot do so, with NXDOMAIN, which denies a zone that exists",
 		servers: []string{"bind", "knot"}, names: []string{"orphan.example."}, types: []string{"DS"}, fields: "rcode,authority", holds: codes(0, 3),
 	},
 	{
@@ -304,6 +320,10 @@ var acceptedDifferences = []accepted{
 			"example.", "toapex.example.", "towild.example.", "*.wild.example.", "any.wild.example.", "any.thing.wild.example.",
 			"*.deeper.toalias.example.", "any.deeper.toalias.example.",
 		}, types: []string{"MX", "HTTPS"}, fields: "additional", holds: onlyOurs,
+	},
+	{
+		reason:  "the same addresses, of an HTTPS that is an alias (RFC 9460, section 4.1)",
+		servers: nsd, names: []string{"service.example."}, types: []string{"HTTPS"}, fields: "additional", holds: onlyOurs,
 	},
 	{
 		reason:  "the same addresses, in the zone of RFC 4592",
@@ -344,7 +364,7 @@ var acceptedDifferences = []accepted{
 	{
 		reason:  "ANY: specs/005 answers with a single set (RFC 8482, section 4.1); BIND is set to answer with all of them, so that ours is compared with what there is",
 		servers: bind, names: slices.Concat(numbered("mail-exchanger-%d.post.example.", 20), []string{
-			"example.", "www.example.", "WwW.eXaMpLe.", "mail.example.", "ns1.example.", "svc.example.", "null.example.", "MiXeD.CaSe.example.", "MIXED.case.Example.",
+			"example.", "www.example.", "WwW.eXaMpLe.", "mail.example.", "ns1.example.", "svc.example.", "null.example.", "noservice.example.", "MiXeD.CaSe.example.", "MIXED.case.Example.",
 			"*.wild.example.", "any.wild.example.", "any.thing.wild.example.", "aNy.WiLd.ExAmPlE.", "child.example.", "orphan.example.", "other.test.",
 			"2.0.192.in-addr.arpa.", "8.b.d.0.1.0.0.2.ip6.arpa.", "rfc4592.test.", "*.rfc4592.test.", "foo.bar.rfc4592.test.", "host3.rfc4592.test.", "sub.any.rfc4592.test.",
 		}), types: []string{"ANY"}, fields: "answer", holds: allSets,
@@ -363,6 +383,10 @@ var acceptedDifferences = []accepted{
 		servers: []string{"knot", "nsd"}, names: []string{"all.example."}, types: []string{"ANY"}, fields: "answer", holds: anotherSet,
 	},
 	{
+		reason:  "ANY at a name with an address and an HTTPS that says that there is no service: the data of the HTTPS is the shortest",
+		servers: []string{"knot", "nsd"}, names: []string{"noservice.example."}, types: []string{"ANY"}, fields: "answer", holds: anotherSet,
+	},
+	{
 		reason:  "ANY, with the choice of NSD at other names",
 		servers: nsd, names: []string{
 			"example.", "child.example.", "orphan.example.", "other.test.", "2.0.192.in-addr.arpa.", "8.b.d.0.1.0.0.2.ip6.arpa.", "rfc4592.test.",
@@ -376,7 +400,7 @@ var acceptedDifferences = []accepted{
 	},
 	{
 		reason:  "ANY: ours adds no addresses, to amplify less, and Knot does",
-		servers: knot, names: []string{"other.test.", "_ssh._tcp.host1.rfc4592.test.", "_ssh._tcp.host2.rfc4592.test."}, types: []string{"ANY"},
+		servers: knot, names: []string{"other.test.", "service.example.", "_ssh._tcp.host1.rfc4592.test.", "_ssh._tcp.host2.rfc4592.test."}, types: []string{"ANY"},
 		fields: "additional", holds: func(o, t *message) bool { return oneSet(o, t) && onlyOurs(t, o) },
 	},
 	{
@@ -492,6 +516,28 @@ var acceptedDifferences = []accepted{
 		reason: "the same, with UPDATE", servers: nsd, names: []string{"update"}, types: raw, fields: "question", holds: codes(4, 4),
 	},
 	{
+		reason: "operation that is not supported, with more records than ours reads: NOTIMP with a header alone, and RD as in the query, as in any answer " +
+			"(RFC 1035, section 4.1.1); BIND leaves RD out",
+		servers: bind, names: []string{"opcode-15-5-records"}, types: raw, fields: "rd", holds: codes(4, 4),
+	},
+	{
+		reason:  "the same: Knot repeats the question",
+		servers: knot, names: []string{"opcode-15-5-records"}, types: raw, fields: "question", holds: codes(4, 4),
+	},
+	{
+		reason: "operation that is not supported, whose message cannot be read as a query: NOTIMP whatever comes after the header, which may have another format " +
+			"(RFC 8906, section 3.1.4), as NSD answers; for BIND it is malformed",
+		servers: bind, names: []string{"opcode-15-5-records-missing", "opcode-15-cut"}, types: raw, fields: "rcode,rd", holds: codes(4, 1),
+	},
+	{
+		reason:  "the same: for Knot it is malformed, and has the question",
+		servers: knot, names: []string{"opcode-15-5-records-missing"}, types: raw, fields: "rcode,question", holds: codes(4, 1),
+	},
+	{
+		reason:  "the same: Knot does not answer when it cannot read the question",
+		servers: knot, names: []string{"opcode-15-cut"}, types: raw, fields: "answered", holds: func(o, t *message) bool { return o != nil && t == nil && o.rcode == 4 },
+	},
+	{
 		reason:  "class ANY: specs/005 refuses every class but IN; for BIND, it is malformed",
 		servers: bind, names: []string{"class-any"}, types: raw, fields: "rcode", holds: codes(5, 1),
 	},
@@ -517,8 +563,8 @@ var acceptedDifferences = []accepted{
 		servers: bind, names: []string{"type-opt", "type-tkey", "type-tsig"}, types: raw, fields: "rcode,aa,authority", holds: codes(0, 1),
 	},
 	{
-		reason:  "type MAILB, obsolete (RFC 1035, section 3.2.3): a type that the name does not have, as to Knot and NSD; BIND answers NOTIMP",
-		servers: bind, names: []string{"type-mailb"}, types: raw, fields: "rcode,aa,authority", holds: codes(0, 4),
+		reason:  "types MAILB and MAILA, obsolete (RFC 1035, section 3.2.3): types that the name does not have, as to Knot and NSD; BIND answers NOTIMP",
+		servers: bind, names: []string{"type-mailb", "type-maila"}, types: raw, fields: "rcode,aa,authority", holds: codes(0, 4),
 	},
 	{
 		reason:  "type 0, reserved (RFC 6895, section 3.1): a type that the name does not have, as to BIND and NSD; Knot answers NOTIMP",
@@ -536,6 +582,38 @@ var acceptedDifferences = []accepted{
 		reason:  "DO in the answer with BADVERS: ours copies it from the query (RFC 3225, section 3), and NSD does not",
 		servers: nsd, names: []string{"edns-version-255-do"}, types: raw, fields: "edns",
 		holds: func(o, t *message) bool { return o.edns != nil && t.edns != nil && o.edns.do && !t.edns.do },
+	},
+	{
+		reason:  "size of UDP from 1 to 511 in EDNS: it counts as 512 (RFC 6891, section 6.2.3), as for BIND and NSD. So it does for Knot with 511, and 1 is malformed",
+		servers: knot, names: []string{"edns-size-1"}, types: raw, fields: "rcode,aa,edns,answer", holds: codes(0, 1),
+	},
+	{
+		reason:  "the same, with an answer of 513 bytes, over TCP",
+		servers: knot, names: []string{"edns-size-1-over"}, types: raw, modes: []string{"tcp"}, fields: "rcode,aa,edns,answer", holds: codes(0, 1),
+	},
+	{
+		reason:  "the same, with an answer of 513 bytes, which over UDP has TC",
+		servers: knot, names: []string{"edns-size-1-over"}, types: raw, modes: []string{"udp"}, fields: "rcode,aa,tc,edns", holds: codes(0, 1),
+	},
+	{
+		reason:  "name that goes through 127 pointers: specs/005 takes it, as Knot does, and no RFC has a number; for BIND it is malformed",
+		servers: bind, names: []string{"pointers-127"}, types: raw, fields: "rcode,aa,edns,answer", holds: codes(0, 1),
+	},
+	{
+		reason:  "the same: for NSD, a query with a record like that one is malformed, whatever its name is",
+		servers: nsd, names: []string{"pointers-127"}, types: raw, fields: "rcode,aa,question,edns,answer", holds: codes(0, 1),
+	},
+	{
+		reason:  "name that goes through 128 pointers: malformed in specs/005, as for BIND, which leaves out the OPT record",
+		servers: bind, names: []string{"pointers-128"}, types: raw, fields: "edns", holds: codes(1, 1),
+	},
+	{
+		reason:  "the same: NSD leaves out the question too",
+		servers: nsd, names: []string{"pointers-128"}, types: raw, fields: "question,edns", holds: codes(1, 1),
+	},
+	{
+		reason:  "the same: Knot takes it. The limit of specs/005 is for a name not to take long to read",
+		servers: knot, names: []string{"pointers-128"}, types: raw, fields: "rcode,aa,answer", holds: codes(1, 0),
 	},
 	{
 		reason:  "malformed EDNS: ours answers FORMERR with an OPT record, which says that it has EDNS (RFC 6891, section 7); the others leave it out",
@@ -559,7 +637,7 @@ var acceptedDifferences = []accepted{
 	},
 	{
 		reason:  "query with a record in the answer section: FORMERR in specs/005, as in NSD; BIND and Knot ignore the record",
-		servers: []string{"bind", "knot"}, names: []string{"record-in-answer"}, types: raw, fields: "rcode,aa,question,answer", holds: codes(1, 0),
+		servers: []string{"bind", "knot"}, names: []string{"record-in-answer", "record-in-answer-rd"}, types: raw, fields: "rcode,aa,question,answer", holds: codes(1, 0),
 	},
 	{
 		reason:  "query with a record in the authority or in the additional section: specs/005 takes one, because of IXFR and TSIG, as BIND and Knot do; for NSD it is malformed",
@@ -579,16 +657,16 @@ var acceptedDifferences = []accepted{
 	},
 	{
 		reason:  "question that cannot be read: specs/005 answers FORMERR when the header can be, as BIND and NSD do; Knot does not answer",
-		servers: knot, names: []string{"two-questions", "question-missing", "question-cut", "pointer-to-itself", "pointer-forward", "label-type-01", "name-too-long"},
+		servers: knot, names: []string{"two-questions", "question-missing", "question-cut", "question-cut-rd", "pointer-to-itself", "pointer-forward", "label-type-01", "name-too-long"},
 		types: raw, fields: "answered", holds: silent,
 	},
 	{
 		reason:  "message with a header alone, over TCP: FORMERR in specs/005; NSD does not answer",
-		servers: nsd, names: []string{"no-question", "question-missing"}, types: raw, modes: []string{"tcp"}, fields: "answered", holds: silent,
+		servers: nsd, names: []string{"no-question", "no-question-rd", "question-missing"}, types: raw, modes: []string{"tcp"}, fields: "answered", holds: silent,
 	},
 	{
 		reason:  "message over UDP longer than the 1232 bytes that the server announces (RFC 6891, section 6.2.3): FORMERR with a header alone, without reading it (docs/dns.md); the others read it",
-		servers: every, names: []string{"over-1232-bytes"}, types: raw, modes: []string{"udp"}, fields: "rcode,aa,question,edns,answer", holds: codes(1, 0),
+		servers: every, names: []string{"over-1232-bytes", "over-1232-bytes-rd"}, types: raw, modes: []string{"udp"}, fields: "rcode,aa,question,edns,answer", holds: codes(1, 0),
 	},
 }
 

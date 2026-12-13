@@ -22,18 +22,14 @@ func TestZones(t *testing.T) {
 	if slices.Contains(names, "b.example.") {
 		t.Error("the dot inside a label divides it")
 	}
-	_, err = allQuestions(names)
+	questions, err := allQuestions(names)
 	must(t, err)
 
 	// What is asked, so that an accepted difference with a mistake in its name is noticed here.
 	asked := map[subject]bool{}
 	for _, d := range []string{"bind", "knot", "nsd"} {
-		for _, name := range names {
-			for _, typ := range typeNames {
-				for _, m := range modes {
-					asked[subject{d, name, typ.name, m.name}] = true
-				}
-			}
+		for _, q := range questions {
+			asked[subject{d, q.name, typeText(q.typ), q.mode.name}] = true
 		}
 		for _, raw := range rawMessages() {
 			asked[subject{d, raw.label, messageType, "udp"}] = true

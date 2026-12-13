@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -16,7 +17,50 @@ import (
 const (
 	defaultPatience = 5 * time.Second
 	defaultAttempts = 6
+	// ourPatience is for our server, whose late answers count as lost ones (losses).
+	ourPatience = 20 * time.Second
+	// serverIdle is when our server closes a connection that asks nothing (specs/005).
+	serverIdle = 10 * time.Second
 )
+
+// allowedLosses is how many times our server may be asked again, in the whole comparison. Over TCP
+// nothing is lost, so one time is a defect: a connection that it closed, or an answer that did not
+// come. Over UDP, inside one machine, the few are for a system without memory for the sockets.
+var allowedLosses = map[string]int{"tcp": 0, "udp": 3}
+
+// errLost means that our server was asked again more times than it may be.
+var errLost = errors.New("asked again")
+
+// losses counts the times that our server was asked again, of all the clients. Without it, a server
+// that closes every connection after one answer, or that loses some of the messages, would look
+// like any other, because the client asks again until it has an answer.
+type losses struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+// add counts one more, with its reason, and returns an error when there are too many.
+func (l *losses) add(network string, reason error) error {
+	if l == nil { // of another server, which may do as it wants
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.n == nil {
+		l.n = make(map[string]int)
+	}
+	l.n[network]++
+	if l.n[network] <= allowedLosses[network] {
+		return nil
+	}
+	return fmt.Errorf("%w over %s, %d in all, and %d is the most: %w", errLost, network, l.n[network], allowedLosses[network], reason)
+}
+
+func (l *losses) of(network string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.n[network]
+}
 
 // errNoAnswer means that a server did not answer a query, however many times it was asked.
 var errNoAnswer = errors.New("no answer")
@@ -26,8 +70,12 @@ type client struct {
 	address  string
 	patience time.Duration
 	attempts int
+	lost     *losses // of our server; nil for the others
 	udp, tcp net.Conn
-	buf      []byte
+	// sent is when the last message went over tcp, or when it was opened, and used is the same for
+	// the message before that one.
+	used, sent time.Time
+	buf        []byte
 }
 
 // buffer returns room for any message over UDP.
@@ -51,6 +99,10 @@ func (c *client) close() {
 func (c *client) conn(ctx context.Context, network string) (net.Conn, error) {
 	p := c.slot(network)
 	if *p == nil {
+		if network == "tcp" {
+			now := time.Now()
+			c.used, c.sent = now, now
+		}
 		d := net.Dialer{Timeout: c.patience}
 		conn, err := d.DialContext(ctx, network, c.address)
 		if err != nil {
@@ -78,7 +130,7 @@ func (c *client) drop(network string) {
 
 func send(conn net.Conn, network string, msg []byte) error {
 	if network == "tcp" {
-		msg = append(binary.BigEndian.AppendUint16(nil, uint16(len(msg)&0xffff)), msg...)
+		msg = appendFramed(nil, msg)
 	}
 	_, err := conn.Write(msg)
 	return err
@@ -106,8 +158,13 @@ func receive(conn net.Conn, network string, deadline time.Time, buf []byte) ([]b
 // answers reports whether b has the identifier of the query msg, as the answer to it has.
 func answers(b, msg []byte) bool { return len(b) >= 2 && bytes.Equal(b[:2], msg[:2]) }
 
+func isTimeout(err error) bool {
+	var timeout net.Error
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
 // ask sends a query and returns its answer. It asks again when nothing comes: over UDP, a message
-// may be lost.
+// may be lost, and a server may close a connection.
 func (c *client) ask(ctx context.Context, network string, msg []byte) ([]byte, error) {
 	var last error
 	for range c.attempts {
@@ -119,6 +176,15 @@ func (c *client) ask(ctx context.Context, network string, msg []byte) ([]byte, e
 			return nil, ctx.Err()
 		}
 		last = err
+		// The server may have closed the connection because nothing came for too long: the other
+		// servers are slow, or this machine stopped for a while. It counts from a moment after
+		// c.used, so it closes none before this.
+		idle := network == "tcp" && !isTimeout(err) && time.Since(c.used) >= serverIdle
+		if !idle {
+			if err := c.lost.add(network, err); err != nil {
+				return nil, err
+			}
+		}
 		c.drop(network)
 	}
 	return nil, fmt.Errorf("%w over %s after %d attempts: %w", errNoAnswer, network, c.attempts, last)
@@ -128,6 +194,9 @@ func (c *client) try(ctx context.Context, network string, msg []byte) ([]byte, e
 	conn, err := c.conn(ctx, network)
 	if err != nil {
 		return nil, err
+	}
+	if network == "tcp" {
+		c.used, c.sent = c.sent, time.Now()
 	}
 	if err := send(conn, network, msg); err != nil {
 		return nil, err
@@ -151,16 +220,22 @@ func (c *client) try(ctx context.Context, network string, msg []byte) ([]byte, e
 func (c *client) probe(ctx context.Context, network string, msg, after []byte, grace time.Duration) ([]byte, error) {
 	var last error
 	seen := 0
+	defer c.drop(network) // a server may close a connection, or keep it in a state of its own
 	for range c.attempts {
-		c.drop(network) // a server may close a connection, or keep it in a state of its own
+		c.drop(network)
 		b, closed, err := c.probeOnce(ctx, network, msg, after, grace)
 		switch {
+		case b != nil && seen > 0: // the first one was lost, or its answer was
+			return b, c.lost.add(network, errNoAnswer)
 		case b != nil:
 			return b, nil
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
 		case err != nil && !closed:
 			last = err
+			if err := c.lost.add(network, err); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if seen++; seen == 2 {
@@ -185,14 +260,13 @@ func (c *client) probeOnce(ctx context.Context, network string, msg, after []byt
 	deadline := time.Now().Add(c.patience)
 	for waiting := true; ; {
 		b, err := receive(conn, network, deadline, c.buffer())
-		var timeout net.Error
 		switch {
 		case err == nil && answers(b, msg):
 			return b, false, nil
 		case err == nil && answers(b, after):
 			waiting, deadline = false, time.Now().Add(grace)
 		case err == nil:
-		case errors.As(err, &timeout) && timeout.Timeout():
+		case isTimeout(err):
 			if waiting {
 				return nil, false, err
 			}

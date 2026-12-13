@@ -4,6 +4,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path"
 	"slices"
 	"strconv"
@@ -56,6 +57,7 @@ func readZoneFile(text string) ([]zoneLine, error) {
 // zone is a zone of the comparison.
 type zone struct {
 	name  string // with a dot at the end
+	text  string // the file
 	lines []zoneLine
 }
 
@@ -77,7 +79,7 @@ func readZones() ([]zone, error) {
 	if err != nil {
 		return nil, err
 	}
-	var zones []zone
+	zones := []zone{{name: vastZone, text: vastText()}}
 	for _, e := range entries {
 		text, err := zoneFiles.ReadFile(path.Join("zones", e.Name()))
 		if err != nil {
@@ -87,13 +89,40 @@ func readZones() ([]zone, error) {
 		if !ok {
 			return nil, fmt.Errorf("zones/%s: not the name of a zone file", e.Name())
 		}
-		lines, err := readZoneFile(string(text))
-		if err != nil {
-			return nil, fmt.Errorf("zones/%s: %w", e.Name(), err)
+		zones = append(zones, zone{name: name + ".", text: string(text)})
+	}
+	for i := range zones {
+		z := &zones[i]
+		if z.lines, err = readZoneFile(z.text); err != nil {
+			return nil, fmt.Errorf("zone %s: %w", z.name, err)
 		}
-		zones = append(zones, zone{name: name + ".", lines: lines})
 	}
 	return zones, nil
+}
+
+// vastZone is a zone with a delegation whose addresses take more than the 64 KB of a message over
+// TCP: the first three sets and the last one fit, and the fourth does not. It is made here, instead
+// of having a file with thousands of lines that are all alike. Only vastQuestion is about it.
+const (
+	vastZone     = "vast.test."
+	vastQuestion = "www.sub." + vastZone
+	vastSets     = 4
+	vastSet      = 740 // addresses, for close to the 32 KB of a set (specs/005)
+)
+
+func vastText() string {
+	var s strings.Builder
+	s.WriteString("@ 3600 SOA ns.other.test. admin.other.test. 1 7200 600 3600000 60\n@ 3600 NS ns.other.test.\n")
+	for n := range vastSets + 1 {
+		fmt.Fprintf(&s, "sub 300 NS n%d.sub\n", n)
+	}
+	for n := range vastSets {
+		for i := range vastSet {
+			fmt.Fprintf(&s, "n%d.sub 300 AAAA 2001:db8:%x::%x\n", n, n+1, i+1)
+		}
+	}
+	fmt.Fprintf(&s, "n%d.sub 300 A 192.0.2.120\n", vastSets)
+	return s.String()
 }
 
 // build makes the zone as the product does.
@@ -162,12 +191,49 @@ func buildZones(zones []zone) (*dns.Zones, error) {
 	return dns.NewZones(made), errors.Join(errs...)
 }
 
+// setKey returns what is the same for the records of a set, whatever the case of the name.
+func setKey(name []byte, typ uint16) string { return fmt.Sprintf("%x %d", lowerASCII(name), typ) }
+
+// zoneAddresses returns the sets of addresses of the zones, as recordKeys and by setKey. They are
+// read from the text without internal/dns, as an answer has to have them.
+func zoneAddresses(zones []zone) (map[string][]string, error) {
+	records := make(map[string][]record)
+	for i := range zones {
+		for _, l := range zones[i].lines {
+			typ := uint16(typeA)
+			if l.typ == "AAAA" {
+				typ = typeAAAA
+			} else if l.typ != "A" {
+				continue
+			}
+			name, err := packName(zones[i].absolute(l.owner))
+			if err != nil {
+				return nil, err
+			}
+			a, err := netip.ParseAddr(l.data)
+			if err != nil {
+				return nil, fmt.Errorf("zone %s: %w", zones[i].name, err)
+			}
+			key := setKey(name, typ)
+			records[key] = append(records[key], record{name: name, typ: typ, class: classIN, ttl: l.ttl, data: a.AsSlice()})
+		}
+	}
+	sets := make(map[string][]string, len(records))
+	for key, set := range records {
+		sets[key] = recordKeys(set, true)
+	}
+	return sets, nil
+}
+
 // zoneNames returns the names that exist in the zones: the owners of the records and the names
-// above them, up to the one of the zone.
+// above them, up to the one of the zone. The ones of vastZone are left out.
 func zoneNames(zones []zone) []string {
 	var names []string
 	for i := range zones {
 		z := &zones[i]
+		if z.name == vastZone {
+			continue
+		}
 		for _, l := range z.lines {
 			for name := z.absolute(l.owner); ; {
 				if slices.Contains(names, name) {

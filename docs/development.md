@@ -46,7 +46,7 @@ with `stopped before the last case`. To run some of them: `sh test/check/selftes
 what each proves, and `sh test/check/selftest.sh fmt hook-pass` runs only those, in the order of the list (the case
 `baseline`, a whole `make check` on the unchanged copy, runs only when named). The cases for the `containers` step
 also run alone, in about a minute: `sh test/check/selftest-containers.sh`; and so do the ones for `compare`, `crash`
-and `fuzz`, in about 10 minutes: `sh test/check/selftest-compare.sh`, or with a word of their names to run only some.
+and `fuzz`, in about 20 minutes: `sh test/check/selftest-compare.sh`, or with a word of their names to run only some.
 
 ## What `make check` runs
 
@@ -175,7 +175,7 @@ goes to the caches of `HOME` or to `TMPDIR`.
 |---|---|---|
 | Go build cache and golangci-lint | `.cache/check-cache/` of the main working tree, ignored by Git | 4096 MiB (`limit` in `scripts/check-cache.sh`), plus about 40 MiB in `tool/`, for building the program that keeps the limit |
 | Go build cache of the Linux tests | the Docker volume `udns-server-check-cache-<uid>` | 4096 MiB (`volume_limit` in `scripts/check-tests.sh`) |
-| Inputs that the long fuzzing found | `.cache/check-cache/fuzz/` of the main working tree | for each target, 2000 files and 4 MiB (`keep_files` and `keep_bytes` in `scripts/check-fuzz.sh`); a target without a new input for 90 days starts again |
+| Inputs that the long fuzzing found | `.cache/check-cache/fuzz/` of the main working tree | for each target, 2000 files and 4 MiB (`keep_files` and `keep_bytes` in `scripts/check-fuzz.sh`); the ones of a target that is gone are removed after 90 days, and anything else in the folder at the next run |
 | Compiled form of npm and of the web tools (Node.js) | none: the `Makefile` sets `NODE_DISABLE_COMPILE_CACHE=1` | none is kept |
 
 `scripts/check-cache.sh` runs the steps of `make check`, and each step that runs alone (`make lint`), with this cache.
@@ -420,7 +420,9 @@ comes from the cache of Docker, which it never prunes.
   sockets. The limit of equal answers is off, as in the others, and any line in its log fails.
 - **What is asked:** every name of the zones and the ones in `questions.txt`, with 18 types, in 4 ways: UDP without
   EDNS, UDP with EDNS of 4096 and of 900 bytes, and TCP. Then the messages of `messages.go`, which are not ordinary
-  questions (other operations and classes, malformed ones), over UDP and TCP.
+  questions (other operations and classes, malformed ones), over UDP and TCP. Ours is also asked for type A over IPv6
+  (`::1`), and the answer has to be the one over IPv4. One zone has no file, `vast.test`, whose delegation has more
+  addresses than a message over TCP takes: `zone.go` makes it.
 - **What is compared:** whether there is an answer, the response code, each flag, the question, EDNS, and the records of
   each section as a set, with their TTL and data; the order only where it means something (aliases); and the case of the
   letters. An answer is in our favor only if it is equal, or if `accepted.go` has that very question.
@@ -429,7 +431,16 @@ A defect of `internal/dns` cannot hide on both sides. The messages are written a
 nothing of the project and is tested with bytes written by hand; it expands compressed names only where the RFCs allow
 them, so a name compressed where it must not be is a difference. What `internal/dns` reads from the zone files is
 compared with what three other programs read from them. And `rules.go` checks our answers against specs/005 alone, for
-what the others do in another way: ANY, letters, truncation and the rows of the table.
+what the others do in another way: ANY, letters, truncation, the rows of the table, answers with exactly the bytes of
+each limit and with one more, and the additional section, where each set has to be whole, the one that the server has,
+and of a name that the answer leads to.
+
+**Our server has to answer the first time.** The client asks again when nothing comes, which would hide a server that
+loses messages or closes connections. So each time that ours is asked again counts: over TCP none may be, and over UDP
+up to 3 in the whole run (`allowedLosses` in `ask.go`). A late answer is waited for during 20 seconds, so a busy machine
+does not fail the step. Then `connections.go` sends many queries in one connection, one after the other and all at
+once, over IPv4 and IPv6: every answer has to come in it, and the server has to close it after `FORMERR`, and when the
+client has closed its side.
 
 #### Accepted differences
 
@@ -445,18 +456,22 @@ another difference at the same name, and one of the list that no longer happens.
 | Name covered by a wildcard that only has names below it: NOERROR without data | BIND: NXDOMAIN | RFC 4592, sections 2.2.2 and 3.3.1 |
 | Delegation to a server that is in the zone and outside the delegation: with its addresses | BIND leaves them out | The addresses are there; only those inside are required (RFC 9471, section 2) |
 | Delegation whose addresses do not fit: `TC`, without any record | BIND and NSD send a part without `TC` | RFC 9471, section 3.1; without records in specs/005, so as not to amplify |
-| DS of a zone that is here and that the zone above does not delegate: the zone itself says that there is none | BIND and Knot: NXDOMAIN; NSD: the SOA of the zone above | Without the delegation there is no zone above to ask (RFC 4035, section 3.1.4.1), and NXDOMAIN would deny a zone that exists |
+| Delegation whose addresses do not fit over TCP either: the sets that fit, with `TC` | BIND sends the same without `TC`; NSD a part of a set, without `TC` | specs/005; RFC 9471, section 3.1, and RFC 2181, section 5 |
+| DS of a zone that is here and that the zone above does not delegate: the zone itself says that there is none | BIND and Knot: NXDOMAIN; NSD: the SOA of the zone above | It is our choice, for a case that RFC 4035, section 3.1.4.1, does not tell: NXDOMAIN would deny a zone that exists |
 | DS of a zone without data yet: SERVFAIL | BIND: REFUSED | specs/005 |
 | Which addresses go along with MX, SRV, SVCB and HTTPS | All | Optional data: ours adds what fits (RFC 1035, section 3.3.9; RFC 2782; RFC 9460, section 4.1); BIND has a limit of 13 names; NSD is set to add none |
 | ANY: the set with the shortest data, without addresses | BIND has all the sets; Knot and NSD choose another | RFC 8482, section 4.1, and specs/005 |
 | Case of the letters of some names | All | It means nothing (RFC 4343, section 4); ours repeats the ones of the question |
 | AXFR and IXFR: REFUSED | NOTAUTH, or NOTIMP over UDP | specs/005: there are no transfers |
 | NOTIFY, UPDATE and unknown operations: NOTIMP, with the question | BIND and Knot have the first two; BIND and NSD leave the question out | specs/005, until DNS UPDATE is there |
+| Unknown operation whose message cannot be read: NOTIMP, with `RD` as in the query | BIND and Knot: FORMERR, or no answer; BIND leaves `RD` out | RFC 8906, section 3.1.4, and RFC 1035, section 4.1.1 |
 | Classes other than IN: REFUSED | BIND has CH, and FORMERR for ANY; Knot and NSD answer ANY from IN | specs/005 |
-| Types OPT, TKEY, TSIG, MAILB and 0 in a question: types that the name does not have | BIND: FORMERR, or NOTIMP for MAILB; Knot: NOTIMP for 0 | No RFC asks for an error; as the other two in each case |
+| Types OPT, TKEY, TSIG, MAILB, MAILA and 0 in a question: types that the name does not have | BIND: FORMERR, or NOTIMP for MAILB and MAILA; Knot: NOTIMP for 0 | No RFC asks for an error; as the other two in each case |
 | `CD` is not copied | BIND copies it | RFC 4035, section 3.1.6 |
 | Response code in a query: ignored | NSD: FORMERR | It has no meaning there (RFC 1035, section 4.1.1) |
 | Malformed EDNS: FORMERR with an OPT record | BIND, Knot and NSD leave out the record; Knot takes one with a name | RFC 6891, sections 6.1.2 and 7 |
+| UDP size of 1 in EDNS: it counts as 512 | Knot: FORMERR | RFC 6891, section 6.2.3 |
+| Name that goes through 127 pointers is read, and through 128 is malformed | BIND refuses both, and Knot takes both | specs/005: no RFC has a number |
 | `DO` copied in the answer with BADVERS | NSD does not copy it | RFC 3225, section 3 |
 | Records that a query should not have, bytes after the end, nothing after the header, messages over UDP above 1232 bytes: FORMERR | Each takes some of them, or does not answer | specs/005, and [what is read](dns.md#messages-that-are-read) |
 
@@ -517,7 +532,7 @@ the ones that `go test -list` shows must be the ones in the source, so one that 
 step. In `make check` these functions run only with their seeds and with the inputs in `testdata/fuzz/`.
 
 - **For how long:** 900 seconds in all (`FUZZ_SECONDS` in the `Makefile`), shared equally, with two targets at a time:
-  138 seconds for each of the 13 targets of now. It is what `make check-full`, which a person waits for, can take; what
+  over two minutes for each target of now. It is what `make check-full`, which a person waits for, can take; what
   makes up for it is that each run starts from what the ones before found. Each target has one worker, and never
   less than 90 seconds, since the go command takes 60 to give up on an input that never ends: from 21 targets on, the
   step takes longer. For the hour without a failure that specs/005 asks for, before a version:
@@ -529,6 +544,12 @@ step. In `make check` these functions run only with their seeds and with the inp
   ([above](#the-caches-of-the-verification)). Removing it loses nothing but time.
 - **What fails:** an input that breaks the target, or that never ends. A target without any progress in its last 30
   seconds fails too, since the go command says that it passed when the time is over while an input is running.
+- **Memory:** a target whose processes take more than 1024 MiB together (`max_memory` in the script) is stopped and
+  fails: either it keeps memory, or an input takes too much, and specs/005 asks for a limit. The line of each target has
+  the most that it took: from 60 to 430 MiB on macOS in the time of `make check-full`, and up to 470 in the one of an
+  hour. The larger part is of the fuzzing itself, and does not depend on how busy the machine is. It is measured every 2
+  seconds, with `/proc` on Linux and `footprint` on macOS; without a measure, the target fails. What grows by less than
+  about 5 MiB in a second does not get to the limit in the time of `make check-full`, and may in a longer run.
 
 ### Tests on Linux
 

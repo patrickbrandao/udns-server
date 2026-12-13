@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"slices"
 	"strings"
@@ -37,11 +38,15 @@ func questionRules(q *question, id uint16, m *message, letters map[string]bool) 
 		c.add(*m.edns != edns{size: 1232, do: q.mode.do}, "EDNS %+v", *m.edns)
 	}
 	records := len(m.sections[answer]) + len(m.sections[authority]) + len(m.sections[additional])
-	c.add(m.flags&flagTC != 0 && records > 0, "TC with %d records", records)
-	c.add(m.flags&flagTC != 0 && q.mode.network == "tcp", "TC over TCP")
+	// The exception of specs/005, which vastRow looks at.
+	partial := q.mode.network == "tcp" && q.name == vastQuestion
+	c.add(m.flags&flagTC != 0 && records > 0 && !partial, "TC with %d records", records)
+	c.add(m.flags&flagTC != 0 && q.mode.network == "tcp" && !partial, "TC over TCP")
 	for s, all := range m.sections {
 		for _, r := range all {
 			c.add(r.class != classIN, "%s: class %d", section(s), r.class)
+			c.add(bytes.Equal(lowerASCII(r.name), lowerASCII(q.wire)) && !bytes.Equal(r.name, q.wire),
+				"%s: the record of %s does not have the letters of the question", section(s), nameText(r.name))
 			names := [][]byte{r.name}
 			for _, n := range r.names {
 				names = append(names, r.data[n.start:n.end])
@@ -102,7 +107,7 @@ func zoneLetters(zones []zone) (map[string]bool, error) {
 func messageRules(raw *rawMessage, network string, m *message) []string {
 	var c complaints
 	want := raw.want
-	if raw.label == longMessage && network == "tcp" {
+	if strings.HasPrefix(raw.label, longMessage) && network == "tcp" {
 		want = 0 // it is too long only for UDP
 	}
 	if m == nil || want == dropped {
@@ -165,6 +170,58 @@ func dataLen(records []record) (n int) {
 	return n
 }
 
+// additionalRules returns what is wrong in the additional sections, where a server has a choice, so
+// that many of the accepted differences are there. Each set has to be whole, the same that the
+// server has for who asks for it (addresses has the ones below a delegation, which nobody can ask
+// for), and of a name that the records of the answer lead to.
+func additionalRules(seen map[subject]*message, addresses map[string][]string) []string {
+	direct := make(map[string][]string)
+	for s, m := range seen {
+		if s.mode != "tcp" || s.typ == messageType || m == nil || m.rcode != 0 || len(m.question) == 0 {
+			continue
+		}
+		name, typ := m.question[:len(m.question)-4], binary.BigEndian.Uint16(m.question[len(m.question)-4:])
+		set := slices.DeleteFunc(slices.Clone(m.sections[answer]), func(r record) bool {
+			return r.typ != typ || !bytes.Equal(lowerASCII(r.name), lowerASCII(name))
+		})
+		if len(set) > 0 {
+			direct[setKey(name, typ)] = recordKeys(set, true)
+		}
+	}
+	var c complaints
+	for s, m := range seen { // report sorts what it finds
+		if m == nil || len(m.sections[additional]) == 0 {
+			continue
+		}
+		cited := make(map[string]bool)
+		for _, r := range slices.Concat(m.sections[answer], m.sections[authority]) {
+			if name := r.target(); name != nil {
+				cited[string(lowerASCII(name))] = true
+			}
+		}
+		sets := make(map[string][]record)
+		var order []string
+		for _, r := range m.sections[additional] {
+			key := setKey(r.name, r.typ)
+			if sets[key] == nil {
+				order = append(order, key)
+			}
+			sets[key] = append(sets[key], r)
+		}
+		for _, key := range order {
+			set := sets[key]
+			what := fmt.Sprintf("%s: additional: %s %s", s, nameText(set[0].name), typeText(set[0].typ))
+			c.add(!cited[string(lowerASCII(set[0].name))], "%s: no record of the answer leads to it", what)
+			want, asked := direct[key]
+			if !asked {
+				want = addresses[key]
+			}
+			c.add(!slices.Equal(recordKeys(set, true), want), "%s: not the set that the server has, whole: %d records, and not %d", what, len(set), len(want))
+		}
+	}
+	return c
+}
+
 // row is a line of the table of answers of specs/005, and a question that shows it. The other
 // servers are asked the same: the difference, if there is any, is in acceptedDifferences.
 type row struct {
@@ -197,6 +254,30 @@ func code(rcode int) func(*message) bool {
 	}
 }
 
+// sized is for an answer without TC that has a given number of bytes.
+func sized(n int) func(*message) bool {
+	return func(m *message) bool { return m.size == n && m.flags&flagTC == 0 && len(m.sections[answer]) == 1 }
+}
+
+func truncated(m *message) bool { return m.rcode == 0 && m.flags&flagTC != 0 }
+
+// vastRow is for the delegation of vastZone over TCP: it has all the NS and, of the sets of
+// addresses, every one that fits, with TC because one does not.
+func vastRow(m *message) bool {
+	count := make(map[string]int)
+	for _, r := range m.sections[additional] {
+		count[setKey(r.name, r.typ)]++
+	}
+	whole := 0
+	for _, n := range count {
+		if n == vastSet {
+			whole++
+		}
+	}
+	return m.rcode == 0 && m.flags&(flagAA|flagTC) == flagTC && len(m.sections[answer]) == 0 && len(m.sections[authority]) == vastSets+1 &&
+		len(count) == vastSets && whole == vastSets-1
+}
+
 var rows = []row{
 	{"name and type that exist", "www.example.", "A", "udp", data(typeA)},
 	{"name that exists, without the type", "www.example.", "MX", "udp", noData},
@@ -218,6 +299,20 @@ var rows = []row{
 	{"unknown version of EDNS", "edns-version-1", messageType, "udp", code(16)},
 	{"class other than IN", "class-ch", messageType, "udp", code(5)},
 	{"ANY", "www.example.", "ANY", "udp", data(typeA)},
+	{"addresses of a delegation that do not fit over TCP", vastQuestion, "A", "tcp", vastRow},
+
+	// The section on sizes. The TXT of fit-<n> makes an answer of n bytes, and the one of over-<n> one
+	// of a byte more.
+	{"512 bytes without EDNS", "fit-512.example.", "TXT", "udp", sized(512)},
+	{"513 bytes without EDNS", "over-512.example.", "TXT", "udp", truncated},
+	{"900 bytes, for a client that takes 900", "fit-900.example.", "TXT", "edns-900", sized(900)},
+	{"901 bytes, for a client that takes 900", "over-900.example.", "TXT", "edns-900", truncated},
+	{"1232 bytes", "fit-1232.example.", "TXT", "edns", sized(1232)},
+	{"1233 bytes", "over-1232.example.", "TXT", "edns", truncated},
+	{"512 bytes, for a client that takes 1", "edns-size-1", messageType, "udp", sized(512)},
+	{"513 bytes, for a client that takes 1", "edns-size-1-over", messageType, "udp", truncated},
+	{"512 bytes, for a client that takes 511", "edns-size-511", messageType, "udp", sized(512)},
+	{"513 bytes, for a client that takes 511", "edns-size-511-over", messageType, "udp", truncated},
 }
 
 // rowRules returns the rows of the table that the answers do not show.

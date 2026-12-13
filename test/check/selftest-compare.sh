@@ -1,9 +1,10 @@
 #!/bin/sh
-# Proves that the steps [compare], [crash] and [fuzz] of `make check-full` (tasks 079 and 080)
+# Proves that the steps [compare], [crash] and [fuzz] of `make check-full` (tasks 079, 080 and 096)
 # fail, naming the defect: [compare] when an answer of the product is wrong, or when the list of accepted
 # differences does not say what happens; [crash] when a batch is written in two parts, is confirmed
 # too soon or moves the last version seen back; [fuzz] when an input breaks a target, when one never
-# ends, and when a target would not run. Also that what [fuzz] keeps has a limit and no link.
+# ends, when a target keeps memory, and when one would not run. Also that what [fuzz] keeps has a
+# limit and no link, and stays while its target exists.
 #
 # Usage: sh test/check/selftest-compare.sh [<text>]   (also run by make check-selftest)
 #
@@ -149,6 +150,52 @@ compare_case "compare, RCODE 0 for an alias whose target is not there" "$new" \
 compare_case "compare, REFUSED for a class that is not IN" "nsd: class-hs message over udp: differs in rcode" \
 	"$respond" 's/q.Class != dns.ClassIN/false/'
 
+# What the client does not show by itself, because it asks again until it has an answer.
+compare_case "compare, TCP connection closed after an answer" "asked again over tcp, 1 in all, and 0 is the most: " \
+	internal/server/tcp.go 's/if r.Message == nil || r.RCode == dns.RCodeFormErr {/if true {/'
+compare_case "compare, one in 500 messages over UDP without an answer" "asked again over udp, 4 in all, and 3 is the most: " \
+	"$respond" 's/^func (r \*Responder) Respond(.*{$/var planted atomic.Int64\
+\
+&\
+	if q.Transport == UDP \&\& planted.Add(1)%500 == 0 {\
+		return Reply{}\
+	}/'
+# Several defects in each run, which takes most of a minute: each of the lines is of one of them.
+if selected "compare, a byte less, RD and an operation that cannot be read"; then
+	edit "$respond" 's/min(len(buf), limit)/min(len(buf), limit-1)/'
+	edit "$respond" 's/const keep = 0x79/const keep = 0x78/'
+	edit "$respond" 's/if recordCount(q.Message) > maxRefusedRecords || m.Unpack/if m.Unpack/
+/m.Unpack(q.Message) != nil {/,/}/s/dns.RCodeNotImp/dns.RCodeNoError/'
+	expect_fail "compare, a byte less, RD and an operation that cannot be read" "knot: fit-512.example.: tc,answer: ANY TXT
+knot: fit-900.example.: tc,answer: ANY TXT
+udns: message opcode-15-cut over tcp: RD is not the one of the query
+nsd: opcode-15-cut: rcode
+FAIL [compare]" make --no-print-directory compare
+fi
+if selected "compare, a byte more, an address too many, bytes as letters and many records"; then
+	edit "$respond" 's/min(len(buf), limit)/min(cap(buf), limit+1)/'
+	edit "$zone" 's/^	return missing$/	if r.Set.Type == TypeHTTPS \&\& r.Set.Name.isWildcard() {\
+		s, err := ParseRRset(r.Set.Name, TypeA, 300, []string{"192.0.2.66"}, r.Set.Name)\
+		if err != nil {\
+			return err\
+		}\
+		_ = s.AddTo(b, SectionAdditional)\
+	}\
+&/'
+	edit internal/dns/name.go "s/if c >= 'A' \&\& c <= 'Z' {/if c >= '@' \&\& c <= '_' {/"
+	edit "$respond" 's/if recordCount(q.Message) > maxRefusedRecords || m.Unpack/if recordCount(q.Message) > maxRefusedRecords {\
+			return Reply{}\
+		}\
+		if m.Unpack/'
+	expect_fail "compare, a byte more, an address too many, bytes as letters and many records" "udns: *.wild.example. HTTPS over tcp: additional: *.wild.example. A: not the set that the server has
+knot: over-512.example.: tc,answer: ANY TXT
+knot: over-900.example.: tc,answer: ANY TXT
+knot: a@b.example.: rcode
+knot: a[b.example.: rcode
+nsd: opcode-15-5-records: answered
+FAIL [compare]" make --no-print-directory compare
+fi
+
 # --- [compare]: the list of accepted differences ---------------------------------------------------
 compare_case "compare, accepted difference that is not there" "nsd: www.example. A over udp: the answers are now equivalent
 no longer there" \
@@ -209,6 +256,14 @@ if selected "fuzz, input that never ends"; then
 	expect_fail "fuzz, input that never ends" "stalled for the last
 no input ran at the end" fuzz_one FuzzAppendJSONString
 fi
+if selected "fuzz, target that keeps memory"; then
+	edit internal/log/encode.go 's/^func appendJSONString(\(.*\)) \[\]byte {$/var planted [][]byte\
+\
+&\
+	planted = append(planted, []byte(strings.Repeat("kept", 16<<10)))/'
+	expect_fail "fuzz, target that keeps memory" "MiB, and 1024 is the most: it keeps memory
+fuzz: FAIL internal/log FuzzAppendJSONString" fuzz_one FuzzAppendJSONString
+fi
 if selected "fuzz, target that this machine does not build"; then
 	printf '//go:build plan9\n\npackage log\n\nimport "testing"\n\nfunc FuzzPlanted(f *testing.F) {}\n' >internal/log/planted_test.go
 	expect_fail "fuzz, target that this machine does not build" "> internal/log FuzzPlanted
@@ -228,13 +283,21 @@ if selected "fuzz, limit of what is kept"; then
 	ran=$((ran + 1))
 	kept=$corpus/internal-log/FuzzAppendJSONString
 	mkdir -p "$kept"
+	# What the limit did not see, and a name whose last word is the one of an input: both go away. The
+	# folder of a target that exists stays, whatever its date is, and the one of another goes away.
+	mkdir -p "$kept/0123456789abcdef" "$corpus/internal-log/FuzzGone"
+	echo hidden >"$kept/0123456789abcdef/0123456789abcdef"
+	echo odd >"$kept/odd 0000000000000001"
+	echo odd >"$corpus/internal-log/odd"
 	awk -v to="$kept" 'BEGIN { for (n = 1; n <= 2100; n++) { f = to "/" sprintf("%016x", n); printf "go test fuzz v1\nstring(\"%d\")\n", n >f; close(f) } }'
+	touch -t 202001010000 "$kept" "$corpus/internal-log/FuzzGone"
 	rc=0
 	fuzz_one FuzzAppendJSONString >"$log" 2>&1 || rc=$?
 	left=$(find "$kept" -type f | wc -l | tr -d ' ')
-	if [ "$rc" -ne 0 ] || [ "$left" -ne 2000 ]; then
+	odd=$(cd "$corpus/internal-log" && find . -name 'odd*' -o -name 'FuzzGone' -o -type d -name '0*' -o -type d -name 'Fuzz*' -mtime +1)
+	if [ "$rc" -ne 0 ] || [ "$left" -ne 2000 ] || [ -n "$odd" ]; then
 		failures=$((failures + 1))
-		echo "selftest-compare: FAIL fuzz, limit of what is kept: exit code $rc, $left inputs left of 2100, want 2000"
+		echo "selftest-compare: FAIL fuzz, limit of what is kept: exit code $rc, $left inputs left of 2100, want 2000, and left too: $odd"
 		tail -n 25 "$log" | cut -c1-300 | sed 's/^/    | /'
 	else
 		echo "selftest-compare: ok   fuzz, limit of what is kept: $left inputs left of 2100"

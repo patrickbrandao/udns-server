@@ -16,9 +16,9 @@ var typeNames = []struct {
 	number uint16
 	name   string
 }{
-	{typeA, "A"}, {28, "AAAA"}, {257, "CAA"}, {typeCNAME, "CNAME"}, {typeDS, "DS"}, {65, "HTTPS"},
-	{typeMX, "MX"}, {typeNS, "NS"}, {typePTR, "PTR"}, {typeSOA, "SOA"}, {33, "SRV"}, {44, "SSHFP"},
-	{64, "SVCB"}, {52, "TLSA"}, {16, "TXT"}, {48, "DNSKEY"}, {65400, "TYPE65400"},
+	{typeA, "A"}, {typeAAAA, "AAAA"}, {257, "CAA"}, {typeCNAME, "CNAME"}, {typeDS, "DS"}, {typeHTTPS, "HTTPS"},
+	{typeMX, "MX"}, {typeNS, "NS"}, {typePTR, "PTR"}, {typeSOA, "SOA"}, {typeSRV, "SRV"}, {44, "SSHFP"},
+	{typeSVCB, "SVCB"}, {52, "TLSA"}, {typeTXT, "TXT"}, {48, "DNSKEY"}, {65400, "TYPE65400"},
 	{typeANY, "ANY"},
 }
 
@@ -86,7 +86,8 @@ func questionNames(zones []zone, file string) ([]string, error) {
 	return names, nil
 }
 
-// allQuestions returns each name with each type in each mode.
+// allQuestions returns each name with each type in each mode, and then vastQuestion, whose answer is
+// too long to be asked for with every type.
 func allQuestions(names []string) ([]question, error) {
 	var questions []question
 	for _, name := range names {
@@ -99,6 +100,13 @@ func allQuestions(names []string) ([]question, error) {
 				questions = append(questions, question{name: name, wire: wire, typ: t.number, mode: &modes[i]})
 			}
 		}
+	}
+	wire, err := packName(vastQuestion)
+	if err != nil {
+		return nil, err
+	}
+	for i := range modes {
+		questions = append(questions, question{name: vastQuestion, wire: wire, typ: typeA, mode: &modes[i]})
 	}
 	return questions, nil
 }

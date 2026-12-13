@@ -168,12 +168,8 @@ func (l *lockedBuffer) String() string {
 // writeZones writes the zone files in dir.
 func writeZones(dir string, zones []zone) error {
 	for i := range zones {
-		text, err := zoneFiles.ReadFile("zones/" + zones[i].name + "zone")
-		if err != nil {
-			return err
-		}
-		text = append([]byte("$ORIGIN "+zones[i].name+"\n"), text...)
-		if err := os.WriteFile(filepath.Join(dir, zones[i].name+"zone"), text, 0o600); err != nil {
+		text := "$ORIGIN " + zones[i].name + "\n" + zones[i].text
+		if err := os.WriteFile(filepath.Join(dir, zones[i].name+"zone"), []byte(text), 0o600); err != nil {
 			return err
 		}
 	}
@@ -189,7 +185,7 @@ func (d *daemon) start(ctx context.Context, dir string, zones []zone) (*process,
 	if err := writeZones(dir, zones); err != nil {
 		return nil, err
 	}
-	port, err := freePort(ctx)
+	port, err := freePort(ctx, "127.0.0.1")
 	if err != nil {
 		return nil, err
 	}
@@ -232,10 +228,10 @@ func (d *daemon) versionOf(ctx context.Context) string {
 	return line
 }
 
-// freePort returns a port of 127.0.0.1 that is free over UDP and TCP. It is below the ones that the
+// freePort returns a port of an address of this machine that is free over UDP and TCP. It is below the ones that the
 // system gives to who does not choose one, such as the connections of the clients, which could
 // otherwise take it before the server does.
-func freePort(ctx context.Context) (string, error) {
+func freePort(ctx context.Context, host string) (string, error) {
 	const first, count = 10000, 20000
 	var (
 		lc   net.ListenConfig
@@ -247,12 +243,12 @@ func freePort(ctx context.Context) (string, error) {
 			return "", err
 		}
 		port := strconv.FormatInt(first+n.Int64(), 10)
-		l, err := lc.Listen(ctx, "tcp", "127.0.0.1:"+port)
+		l, err := lc.Listen(ctx, "tcp", net.JoinHostPort(host, port))
 		if err != nil {
 			last = err
 			continue
 		}
-		u, err := lc.ListenPacket(ctx, "udp", "127.0.0.1:"+port)
+		u, err := lc.ListenPacket(ctx, "udp", net.JoinHostPort(host, port))
 		_ = l.Close()
 		if err != nil {
 			last = err
@@ -328,17 +324,17 @@ func (p *problems) all() []string {
 
 // listenOurs starts the code of the product: what answers, and what has the sockets. The limit of
 // equal answers is off, as in the other servers.
-func listenOurs(ctx context.Context, zones *dns.Zones, logger server.Logger) (*server.Listener, netip.AddrPort, error) {
-	return listenWith(ctx, server.NewResponder(fixedZones{zones}, logger).Respond, logger)
+func listenOurs(ctx context.Context, host string, zones *dns.Zones, logger server.Logger) (*server.Listener, netip.AddrPort, error) {
+	return listenWith(ctx, host, server.NewResponder(fixedZones{zones}, logger).Respond, logger)
 }
 
-func listenWith(ctx context.Context, h server.Handler, logger server.Logger) (*server.Listener, netip.AddrPort, error) {
+func listenWith(ctx context.Context, host string, h server.Handler, logger server.Logger) (*server.Listener, netip.AddrPort, error) {
 	for attempt := 1; ; attempt++ {
-		port, err := freePort(ctx)
+		port, err := freePort(ctx, host)
 		if err != nil {
 			return nil, netip.AddrPort{}, err
 		}
-		l, err := server.Listen(ctx, server.Options{Address: "127.0.0.1:" + port, Handler: h, Logger: logger})
+		l, err := server.Listen(ctx, server.Options{Address: net.JoinHostPort(host, port), Handler: h, Logger: logger})
 		switch {
 		case err == nil:
 			return l, l.Addrs()[0], nil

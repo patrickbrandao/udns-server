@@ -21,6 +21,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/server"
 )
 
 const (
@@ -28,8 +31,10 @@ const (
 	startLimit = 2 * time.Minute
 	// runLimit is for everything, which takes less than a minute when nothing is wrong.
 	runLimit = 30 * time.Minute
-	// shownDifferences is how many differences are printed whole.
+	// shownDifferences is how many differences are printed whole. shownWrong is for the answers of
+	// ours that are wrong by themselves, which have no summary.
 	shownDifferences = 10
+	shownWrong       = 40
 	shownNames       = 200
 )
 
@@ -100,24 +105,39 @@ func prepare(ctx context.Context, zones []zone) (c *comparison, stop func(), err
 	if err != nil {
 		return nil, nil, err
 	}
-	logs := &problems{}
-	whole, address, err := listenOurs(ctx, made, logs)
+	addresses, err := zoneAddresses(zones)
 	if err != nil {
 		return nil, nil, err
 	}
-	empty, pending, err := listenOurs(ctx, nil, logs)
-	if err != nil {
-		_ = whole.Shutdown(ctx)
-		return nil, nil, err
+	c = &comparison{
+		ours: target{name: "udns"}, logs: &problems{}, lost: &losses{},
+		names: names, questions: questions, messages: rawMessages(), letters: letters, addresses: addresses,
+		workers: 8, patience: defaultPatience, ourPatience: ourPatience, attempts: defaultAttempts, grace: 2 * time.Second, idle: serverIdle,
 	}
-	return &comparison{
-		ours: target{name: "udns", address: address.String(), pending: pending.String()}, logs: logs,
-		names: names, questions: questions, messages: rawMessages(), letters: letters,
-		workers: 8, patience: defaultPatience, attempts: defaultAttempts, grace: 2 * time.Second,
-	}, func() {
-		_ = whole.Shutdown(ctx)
-		_ = empty.Shutdown(ctx)
-	}, nil
+	var listeners []*server.Listener
+	stop = func() {
+		for _, l := range listeners {
+			_ = l.Shutdown(ctx)
+		}
+	}
+	for _, s := range []struct {
+		host    string
+		zones   *dns.Zones
+		address *string
+	}{
+		{"127.0.0.1", made, &c.ours.address},
+		{"::1", made, &c.ours.six},
+		{"127.0.0.1", nil, &c.ours.pending},
+	} {
+		l, address, err := listenOurs(ctx, s.host, s.zones, c.logs)
+		if err != nil {
+			stop()
+			return nil, nil, fmt.Errorf("our server cannot listen on %s: %w", s.host, err)
+		}
+		listeners = append(listeners, l)
+		*s.address = address.String()
+	}
+	return c, stop, nil
 }
 
 // report does the comparison and writes what it found. The error is errFailed when it did not
@@ -135,6 +155,12 @@ func (c *comparison) report(ctx context.Context, out io.Writer, list []accepted)
 	}
 	r.broken = append(r.broken, anyRules(c.ours.name, c.names, r.seen)...)
 	r.broken = append(r.broken, rowRules(c.ours.name, r.seen)...)
+	r.broken = append(r.broken, slices.Sorted(slices.Values(additionalRules(r.seen, c.addresses)))...)
+	wrong, err := c.connections(ctx, r.seen)
+	if err != nil {
+		return err
+	}
+	r.broken = append(r.broken, wrong...)
 	logged := c.logs.all()
 
 	for i, n := range v.counts {
@@ -142,7 +168,7 @@ func (c *comparison) report(ctx context.Context, out io.Writer, list []accepted)
 		say("accepted, %d answers of %v, in %s: %s", n, a.servers, a.fields, a.reason)
 	}
 	show(out, "in the log of our server, which has nothing to say about these questions", shownNames, logged)
-	show(out, "wrong by specs/005, or not a DNS message", shownDifferences, r.broken)
+	show(out, "wrong by specs/005, or not a DNS message", shownWrong, r.broken)
 	var unexpected []string
 	for _, d := range v.unexpected {
 		unexpected = append(unexpected, fmt.Sprintf("%s: differs in %s\n  ours:\n%s  %s:\n%s",
@@ -153,6 +179,7 @@ func (c *comparison) report(ctx context.Context, out io.Writer, list []accepted)
 	show(out, "accepted differences that are no longer there: take them out of test/compare/accepted.go", shownNames, v.stale)
 	say("%d names, %d questions and %d messages over UDP and TCP, asked to ours and to %d servers in %v",
 		len(c.names), len(c.questions), len(c.messages), len(c.others), time.Since(start).Round(time.Second))
+	say("our server was asked again %d times over UDP and %d over TCP", c.lost.of("udp"), c.lost.of("tcp"))
 	say("%d differences, %d of them accepted, %d new, %d gone; %d answers wrong by themselves; %d lines in our log",
 		len(r.differences), len(r.differences)-len(v.unexpected), len(v.unexpected), len(v.stale), len(r.broken), len(logged))
 	if len(r.broken)+len(v.unexpected)+len(v.stale)+len(logged) > 0 {

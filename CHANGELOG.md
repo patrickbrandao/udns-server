@@ -91,6 +91,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   checks after each one that every batch is whole or absent, and that no confirmed one was lost.
 - A large delegation over TCP has every set of addresses that fits, also after one that does not. On Linux, a connection
   whose client never closes its side is forgotten 10 seconds after the server closed it, instead of 60.
+- `make check-full` notices a server that has to be asked again, closes a connection too soon or too late, or sends an
+  answer of a byte more or less than each limit, over IPv4 and IPv6; and a fuzz target whose processes take more than
+  1 GiB of memory.
 
 ## [0.0.1] - 2026-12-13
 

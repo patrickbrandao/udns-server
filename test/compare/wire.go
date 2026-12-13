@@ -22,8 +22,13 @@ const (
 	typeSOA   = 6
 	typePTR   = 12
 	typeMX    = 15
+	typeTXT   = 16
+	typeAAAA  = 28
+	typeSRV   = 33
 	typeOPT   = 41
 	typeDS    = 43
+	typeSVCB  = 64
+	typeHTTPS = 65
 	typeIXFR  = 251
 	typeAXFR  = 252
 	typeANY   = 255
@@ -291,6 +296,40 @@ func (r record) lower() record {
 		copy(r.data[s.start:], lowerASCII(r.data[s.start:s.end]))
 	}
 	return r
+}
+
+// target returns the name that the data of a record leads to, whose addresses may go along with it,
+// or nil when there is none. In SVCB and HTTPS, "." is the name of the record itself, except in an
+// alias, where it is no name at all (RFC 9460, section 2.5).
+func (r record) target() []byte {
+	before := 0
+	switch r.typ {
+	case typeNS:
+	case typeMX, typeSVCB, typeHTTPS:
+		before = 2
+	case typeSRV:
+		before = 6
+	default:
+		return nil
+	}
+	if len(r.data) <= before {
+		return nil
+	}
+	name := r.data[before:]
+	end := 0
+	for end < len(name) && name[end] != 0 {
+		end += 1 + int(name[end])
+	}
+	if end >= len(name) {
+		return nil
+	}
+	if end == 0 && (r.typ == typeSVCB || r.typ == typeHTTPS) {
+		if r.data[0]|r.data[1] == 0 {
+			return nil
+		}
+		return r.name
+	}
+	return name[:end+1]
 }
 
 // packName writes a name given in text, where a byte may be \DDD or after a backslash. It is how
