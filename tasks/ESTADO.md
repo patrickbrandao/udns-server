@@ -75,13 +75,16 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 060 | revisor | em andamento (instalação do gancho, todos os commits do envio, diagnóstico do autoteste) |
+| 064 | api | em andamento (comando com sucesso passando por `main()`) |
 
 ## Revisões pendentes
 
-- 062 (commit 39dfc67): revisão em andamento desde 2026-12-12.
+Nenhuma em andamento.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 062: aprovada com 1 achado baixo (tarefa 064). Servidor real de outro processo na porta escolhida: com a proteção os testes passam, em macOS e Linux, inclusive com detector de corrida; sem ela, reprovam. Todas as mutações pedidas reprovam. `make check` passou em `39dfc67`. O achado: por `main()` não passa mais nenhum comando com sucesso, e um código de saída trocado escaparia.
 
 Revisão da 061: aprovada com achados (2 médios, 2 baixos; tarefa 062). Nenhum defeito no produto: a ordem nova de `received` é correta; atraso em 5 pontos, `SIGTERM` de 0 a 300 ms da partida e dois sinais seguidos, sem nenhuma saída com código 0 sem aviso de perda. `make check` passou em `142004f`. Achado reproduzido: o teste aceita o `/readyz` de outro servidor na mesma porta, com o sintoma das falhas históricas. A causa original dessas falhas não pode ser provada, porque as saídas se perderam; com os dois caminhos fechados, uma nova ocorrência abre tarefa.
 
@@ -218,7 +221,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-060 em andamento; revisão 062 em andamento; fila: 063 (depois da 060). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+060 e 064 em andamento; fila: 063 (depois da 060). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
