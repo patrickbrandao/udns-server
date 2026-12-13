@@ -197,6 +197,8 @@ func TestPlantedDefects(t *testing.T) {
 		"missing glue":         {"^www.sub.example.$", dropLast, "additional", ""},
 		"size of EDNS":         {"^www.example.$", replace("\x00\x00\x29\x04\xd0", "\x00\x00\x29\x10\x00"), "edns", "EDNS"},
 		"pointer in SRV":       {"^_ssh._tcp.host1", shortenSRV, "answer", ""},
+		"DO":                   {"^www.example.$", flipDO, "edns", "do:false"},
+		"RRSIG":                {"^www.example.$", refuseRRSIG, "rcode", ""},
 		"raw message":          {"^notify$", header(3, 0xf, 5), "rcode", "REFUSED, and not NOTIMP"},
 		"nothing planted":      {"^(www|alias).example.$|^notify$", func(_ server.Query, msg []byte) []byte { return msg }, "", ""},
 	} {
@@ -240,6 +242,30 @@ func shortenSRV(_ server.Query, msg []byte) []byte {
 	out = append(out, msg[at+len(target):]...)
 	out[at-7] = 8 // the length of the data
 	return out
+}
+
+// flipDO takes DO out of the answers over TCP.
+func flipDO(q server.Query, msg []byte) []byte {
+	if m, err := readMessage(msg); q.Transport == server.TCP && err == nil && m.edns != nil {
+		msg[len(msg)-4] = 0 // there are no options after it
+	}
+	return msg
+}
+
+// refuseRRSIG has no answer for the type, as a server whose signatures are not a set of the zone.
+func refuseRRSIG(_ server.Query, msg []byte) []byte {
+	if m, err := readMessage(msg); err == nil && strings.HasSuffix(questionOf(msg), " RRSIG") {
+		out := append(bytes.Clone(msg[:headerLen]), m.question...)
+		out[2] &^= flagAA >> 8
+		out[3] |= 5
+		clear(out[6:headerLen])
+		if m.edns != nil {
+			out[11] = 1
+			out = append(out, msg[len(msg)-11:]...)
+		}
+		return out
+	}
+	return msg
 }
 
 // swapAnswers changes the order of the two records of an answer that begins with a CNAME whose
@@ -395,7 +421,7 @@ func TestAsk(t *testing.T) {
 			}
 		}
 	}()
-	c := &client{address: conn.LocalAddr().String(), patience: 200 * time.Millisecond, attempts: 50}
+	c := &client{address: conn.LocalAddr().String(), patience: 200 * time.Millisecond, attempts: 50, tally: &tally{}}
 	defer c.close()
 	if b, err := c.ask(t.Context(), "udp", []byte("id-one")); err != nil || string(b) != "id-one" {
 		t.Errorf("got %q, %v", b, err)
@@ -439,18 +465,18 @@ func TestLosses(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
 		change func(n int32, q server.Query, r server.Reply) server.Reply
-		want   string
+		want   []string
 	}{
 		"one in three over UDP": {func(n int32, q server.Query, r server.Reply) server.Reply {
 			if q.Transport == server.UDP && n%3 == 0 {
 				return server.Reply{}
 			}
 			return r
-		}, "asked again over udp, 4 in all, and 3 is the most"},
+		}, []string{"asked again over udp, 2 in all, and 1 is the most"}},
 		"the connection after each answer": {func(_ int32, q server.Query, r server.Reply) server.Reply {
 			r.RCode = 1 // the listener closes the connection after FORMERR
 			return r
-		}, "asked again over tcp, 1 in all, and 0 is the most"},
+		}, []string{"asked again over tcp, 1 in all, and 0 is the most: ", ", in a connection that had this answer before:\n    identifier "}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -461,8 +487,14 @@ func TestLosses(t *testing.T) {
 			if c2.ourPatience = defaultPatience; strings.Contains(name, "UDP") {
 				c2.ourPatience = 200 * time.Millisecond
 			}
-			if r := c2.run(t.Context()); !errors.Is(r.failed, errLost) || !strings.Contains(r.failed.Error(), c.want) {
-				t.Errorf("got %v", r.failed)
+			r := c2.run(t.Context())
+			if !errors.Is(r.failed, errLost) {
+				t.Fatalf("got %v", r.failed)
+			}
+			for _, want := range c.want {
+				if !strings.Contains(r.failed.Error(), want) {
+					t.Errorf("no %q in %v", want, r.failed)
+				}
 			}
 		})
 	}
@@ -476,8 +508,147 @@ func TestLosses(t *testing.T) {
 		return r
 	})
 	c.workers, c.ourPatience = 1, time.Second
-	if r := c.run(t.Context()); r.failed != nil || c.lost.of("udp") != 1 {
-		t.Errorf("%d lost, %v", c.lost.of("udp"), r.failed)
+	if r := c.run(t.Context()); r.failed != nil || c.tally.of("udp") != 1 {
+		t.Errorf("%d lost, %v", c.tally.of("udp"), r.failed)
+	}
+}
+
+// What the client would leave out: a second answer, one to nobody, and the ones that take long.
+func TestStraysAndSlowAnswers(t *testing.T) {
+	t.Parallel()
+	zones, err := readZones()
+	must(t, err)
+	made, err := buildZones(zones)
+	must(t, err)
+	for name, c := range map[string]struct {
+		keep string
+		do   func(n int32, send func([]byte), answer []byte)
+		slow time.Duration
+		want string
+		most int
+	}{
+		"right": {"^www.example.$|^plain$", func(_ int32, send func([]byte), answer []byte) { send(answer) }, time.Hour, "", 0},
+		"each answer twice": {"^www.example.$", func(_ int32, send func([]byte), answer []byte) {
+			send(answer)
+			send(answer)
+		}, time.Hour, "a message that no query waited for:\n    identifier ", 0},
+		"only the last one twice": {"^plain$", func(n int32, send func([]byte), answer []byte) {
+			if send(answer); n == 2 { // the query after the message
+				send(answer)
+			}
+		}, time.Hour, "www.example. A: NOERROR", 1},
+		"another identifier": {"^plain$", func(_ int32, send func([]byte), answer []byte) {
+			send(append([]byte{0xff, 0xff}, answer[2:]...))
+			send(answer)
+		}, time.Hour, "identifier 65535", 0},
+		"not a message": {"^plain$", func(_ int32, send func([]byte), answer []byte) {
+			send([]byte("odd"))
+			send(answer)
+		}, time.Hour, "not a valid DNS message: 3 bytes: 6f6464", 0},
+		"slow": {"^www.example.$", func(_ int32, send func([]byte), answer []byte) { send(answer) }, 0, " answers took 0s or more, and 16 is the most: 16, and the 0 of the other servers", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c2 := small(t, c.keep, nil)
+			c2.workers, c2.others, c2.slow = 1, nil, c.slow
+			c2.questions = slices.DeleteFunc(c2.questions, func(q question) bool { return q.mode.network != "udp" })
+			responder := server.NewResponder(fixedZones{made}, c2.logs)
+			var lc net.ListenConfig
+			for host, to := range map[string]*string{"127.0.0.1:0": &c2.ours.address, "[::1]:0": &c2.ours.six} {
+				conn, err := lc.ListenPacket(t.Context(), "udp", host)
+				must(t, err)
+				t.Cleanup(func() { _ = conn.Close() })
+				*to = conn.LocalAddr().String()
+				go func() {
+					in, out := make([]byte, 2048), make([]byte, server.MaxUDPSize)
+					for n := int32(1); ; n++ {
+						size, from, err := conn.ReadFrom(in)
+						if err != nil {
+							return
+						}
+						reply := responder.Respond(out, server.Query{Message: in[:size], Transport: server.UDP})
+						c.do(n, func(b []byte) { _, _ = conn.WriteTo(b, from) }, reply.Message)
+					}
+				}()
+			}
+			ctx := t.Context()
+			r := &result{seen: make(map[subject]*message)}
+			if len(c2.messages) > 0 { // only over UDP: there is no server over TCP here
+				w := &worker{c: c2, clients: make(map[string]*client), out: func(f func(*result)) { f(r) }}
+				must(t, c2.message(&c2.messages[0], "udp")(ctx, w))
+				for _, cl := range w.clients {
+					must(t, cl.finish(ctx, w.plain()))
+				}
+				r.broken = append(r.broken, c2.tally.strays...)
+			} else if r = c2.run(ctx); r.failed != nil {
+				t.Fatal(r.failed)
+			}
+			if got := strings.Join(r.broken, "\n"); c.want == "" && got != "" || !strings.Contains(got, c.want) || c.most > 0 && len(r.broken) > c.most {
+				t.Errorf("no %q, or more than it, in\n%.2000s", c.want, got)
+			}
+			if name == "right" && (c2.tally.longest <= 0 || !strings.Contains(c2.tally.slowest, " over udp")) {
+				t.Errorf("the longest wait is %v, of %s", c2.tally.longest, c2.tally.slowest)
+			}
+		})
+	}
+	// What another server does does not matter.
+	var others tally
+	others.stray("udp", []byte("odd"))
+	if err := others.lose("tcp", errNoAnswer); err != nil || len(others.strays) > 0 || others.of("tcp") > 0 {
+		t.Errorf("%v, %d strays and %d lost, of another server", err, len(others.strays), others.of("tcp"))
+	}
+}
+
+// When the server closes the connections that nobody uses.
+func TestIdleConnections(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		closeAfter  time.Duration // of the last thing that came
+		idle        time.Duration // what it should be
+		ourPatience time.Duration
+		extra       bool
+		want        string
+	}{
+		"right":           {300 * time.Millisecond, 200 * time.Millisecond, ourPatience, false, ""},
+		"too soon":        {0, time.Hour, ourPatience, false, ", and not 1h0m0s"},
+		"never":           {time.Hour, 0, defaultPatience, false, "still open after "},
+		"one more answer": {300 * time.Millisecond, 200 * time.Millisecond, ourPatience, true, "one more answer: 0102"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var lc net.ListenConfig
+			ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+			must(t, err)
+			t.Cleanup(func() { _ = ln.Close() })
+			go func() {
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer func() { _ = conn.Close() }()
+						for {
+							b, err := receive(conn, "tcp", time.Now().Add(c.closeAfter), nil)
+							if err != nil {
+								return
+							}
+							_, _ = conn.Write(appendFramed(nil, b))
+							if c.extra {
+								_, _ = conn.Write([]byte{0, 2, 1, 2})
+							}
+						}
+					}()
+				}
+			}()
+			address := ln.Addr().String()
+			c2 := &comparison{ours: target{name: "udns", address: address, six: address}, idle: c.idle, ourPatience: c.ourPatience}
+			wrong, err := c2.idleConnections(t.Context())
+			must(t, err)
+			if got := strings.Join(wrong, "\n"); c.want == "" && got != "" || !strings.Contains(got, c.want) {
+				t.Errorf("no %q in\n%s", c.want, got)
+			}
+		})
 	}
 }
 

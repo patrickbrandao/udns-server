@@ -136,8 +136,11 @@ func memoryMatches(ctx context.Context, s *store.Store) error {
 			return err
 		}
 		for j := range sets {
-			if !sets[j].Active || sets[j].Value.Raw == nil {
-				return fmt.Errorf("%s: the set is not in use", sets[j].Key)
+			if sets[j].Value.Raw == nil {
+				return fmt.Errorf("%s: the set has no value", sets[j].Key)
+			}
+			if !sets[j].Active {
+				continue // it must not be in memory
 			}
 			stored[keyOf(sets[j].Key)] = textOf(sets[j].Value.Raw.TTL, sets[j].Value.Raw.Data)
 		}
@@ -180,6 +183,11 @@ func possibleSets(zone key) []key {
 	for i := range namesPerZone {
 		for _, t := range setTypes {
 			out = append(out, zone.set(fmt.Sprintf("n%d.", i), t))
+		}
+	}
+	for i := range clashNames {
+		for _, t := range clashTypes {
+			out = append(out, zone.set(fmt.Sprintf("c%d.", i), t))
 		}
 	}
 	return out

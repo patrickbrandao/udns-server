@@ -151,6 +151,12 @@ func aliasOnly(o, t *message) bool {
 		len(o.sections[additional]) == 0 && hasAll(t.sections[answer], o.sections[answer])
 }
 
+// besideAlias is for the types that a name may have together with a CNAME: ours says that there is none, and the
+// other server answers with the alias.
+func besideAlias(o, t *message) bool {
+	return o.rcode == 0 && len(o.sections[answer]) == 0 && len(o.sections[authority]) == 1 && o.sections[authority][0].typ == typeSOA && aliases(t) > 0
+}
+
 func always(_, _ *message) bool { return true }
 
 var (
@@ -160,6 +166,8 @@ var (
 	every = []string{"bind", "knot", "nsd"}
 
 	mixed = []string{"WwW.eXaMpLe.", "MIXED.case.Example.", "aNy.WiLd.ExAmPlE."}
+
+	beside = []string{"RRSIG", "NSEC"} // a CNAME: see besideAlias
 
 	raw = []string{messageType} // the type of what rawMessages has
 )
@@ -178,14 +186,14 @@ var acceptedDifferences = []accepted{
 	},
 	{
 		reason:  "the same chain, with a type that its end does not have: only who gets there adds the SOA",
-		servers: []string{"bind", "nsd"}, names: numbered("c%d.example.", 3), except: []string{"A", "CNAME", "ANY"}, fields: "answer,authority",
+		servers: []string{"bind", "nsd"}, names: numbered("c%d.example.", 3), except: []string{"A", "CNAME", "ANY", "RRSIG", "NSEC"}, fields: "answer,authority",
 		holds: func(o, t *message) bool {
 			return aliases(o) == 8 && aliases(t) > 8 && hasAll(t.sections[answer], o.sections[answer]) && len(o.sections[authority]) == 0
 		},
 	},
 	{
 		reason:  "chain of more than 8 CNAME: Knot stops at 5",
-		servers: knot, names: numbered("c%d.example.", 3), except: []string{"CNAME", "ANY"}, fields: "answer", holds: chain(8, 5),
+		servers: knot, names: numbered("c%d.example.", 3), except: []string{"CNAME", "ANY", "RRSIG", "NSEC"}, fields: "answer", holds: chain(8, 5),
 	},
 	{
 		reason:  "chain of 6 to 8 CNAME: specs/005 follows up to 8, and Knot up to 5, so it does not get to the address at the end",
@@ -196,7 +204,7 @@ var acceptedDifferences = []accepted{
 	},
 	{
 		reason:  "the same chain, with a type that its end does not have: ours gets there, and adds the SOA",
-		servers: knot, names: []string{"c4.example.", "c5.example.", "c6.example."}, except: []string{"A", "CNAME", "ANY"}, fields: "answer,authority",
+		servers: knot, names: []string{"c4.example.", "c5.example.", "c6.example."}, except: []string{"A", "CNAME", "ANY", "RRSIG", "NSEC"}, fields: "answer,authority",
 		holds: func(o, t *message) bool {
 			return aliases(o) > 5 && aliases(t) == 5 && hasAll(o.sections[answer], t.sections[answer]) &&
 				len(o.sections[authority]) == 1 && len(t.sections[authority]) == 0
@@ -204,7 +212,7 @@ var acceptedDifferences = []accepted{
 	},
 	{
 		reason:  "loop of CNAME: specs/005 answers NOERROR with the aliases of the loop, as Knot and NSD do; BIND answers SERVFAIL with the same records",
-		servers: bind, names: []string{"loop1.example.", "loop2.example.", "self.example.", "toloop.example."}, except: []string{"CNAME", "ANY"},
+		servers: bind, names: []string{"loop1.example.", "loop2.example.", "self.example.", "toloop.example."}, except: []string{"CNAME", "ANY", "RRSIG", "NSEC"},
 		fields: "rcode", holds: codes(0, 2),
 	},
 	{
@@ -218,21 +226,57 @@ var acceptedDifferences = []accepted{
 	},
 	{
 		reason:  "target in another zone of the same server, without the type: NSD adds the SOA of that zone",
-		servers: nsd, names: []string{"neighbor.example.", "tochild.example.", "toorphan.example."}, except: []string{"A", "CNAME", "ANY"}, fields: "authority", holds: aliasOnly,
+		servers: nsd, names: []string{"neighbor.example.", "tochild.example.", "toorphan.example."}, except: []string{"A", "CNAME", "ANY", "RRSIG", "NSEC"}, fields: "authority", holds: aliasOnly,
 	},
 	{
 		reason:  "target in another zone of the same server, without the type, the other way around",
-		servers: nsd, names: []string{"back.other.test.", "up.child.example."}, except: []string{"A", "TXT", "CNAME", "ANY"}, fields: "authority", holds: aliasOnly,
+		servers: nsd, names: []string{"back.other.test.", "up.child.example."}, except: []string{"A", "TXT", "CNAME", "ANY", "RRSIG", "NSEC"}, fields: "authority", holds: aliasOnly,
 	},
 	{
 		reason:  "target in a zone of the same server that is delegated in the zone of the alias: ours stops, since the target is in another zone; Knot adds the delegation",
-		servers: knot, names: []string{"tochild.example."}, except: []string{"CNAME", "ANY"}, fields: "authority,additional", holds: aliasOnly,
+		servers: knot, names: []string{"tochild.example."}, except: []string{"CNAME", "ANY", "RRSIG", "NSEC"}, fields: "authority,additional", holds: aliasOnly,
 	},
 	{
 		reason: "target in a zone of the same server that the zone of the alias does not delegate: for Knot the name does not exist in the zone of the alias, " +
 			"while ours knows that another zone has it and stops",
-		servers: knot, names: []string{"toorphan.example."}, except: []string{"CNAME", "ANY"}, fields: "rcode,authority",
+		servers: knot, names: []string{"toorphan.example."}, except: []string{"CNAME", "ANY", "RRSIG", "NSEC"}, fields: "rcode,authority",
 		holds: func(o, t *message) bool { return o.rcode == 0 && t.rcode == 3 && aliasOnly(o, t) },
+	},
+
+	{
+		reason: "RRSIG and NSEC of a name that is an alias: they are beside the CNAME (RFC 4035, section 2.5), and are not looked for at its target, so the answer is that " +
+			"the name has none, as the ones of BIND and Knot; NSD answers with the alias. Here the end of the alias has no such type either, so both answers have the SOA",
+		servers: nsd, names: []string{
+			"*.deeper.toalias.example.", "*.toalias.example.", "aNy.ToAlIaS.example.", "alias.example.", "alias2.example.",
+			"any.deeper.toalias.example.", "any.toalias.example.", "c1.example.", "c10.example.", "c11.example.", "c2.example.", "c3.example.",
+			"c4.example.", "c5.example.", "c6.example.", "c7.example.", "c8.example.", "c9.example.", "nodata.example.", "toapex.example.",
+			"tohollow.example.", "towild.example.",
+		}, types: beside, fields: "answer", holds: besideAlias,
+	},
+	{
+		reason:  "the same types at other aliases: the alias leads to itself, or to another zone",
+		servers: nsd, names: []string{
+			"129.2.0.192.in-addr.arpa.", "130.2.0.192.in-addr.arpa.", "away.example.", "back.other.test.", "loop1.example.", "loop2.example.",
+			"neighbor.example.", "self.example.", "tochild.example.", "toloop.example.", "toorphan.example.", "up.child.example.",
+		}, types: beside, fields: "answer,authority", holds: besideAlias,
+	},
+	{
+		reason:  "the same types at other aliases: for NSD, a name that the alias leads to does not exist",
+		servers: nsd, names: []string{
+			"*.lost.example.", "any.lost.example.", "gone.example.", "gonefar.example.",
+		}, types: beside, fields: "rcode,answer", holds: besideAlias,
+	},
+	{
+		reason:  "the same types at other aliases: the alias leads to a delegation",
+		servers: nsd, names: []string{
+			"tocut.example.", "tosub.example.",
+		}, types: beside, fields: "answer,authority,additional", holds: besideAlias,
+	},
+	{
+		reason:  "the same types at other aliases: the name is asked for in other letters",
+		servers: nsd, names: []string{
+			"AlIaS.eXaMpLe.",
+		}, types: beside, fields: "answer,letters", holds: besideAlias,
 	},
 
 	// --- Wildcards ---
@@ -243,7 +287,7 @@ var acceptedDifferences = []accepted{
 	},
 	{
 		reason:  "alias to a name under the same wildcard without data",
-		servers: bind, names: []string{"tohollow.example."}, except: []string{"CNAME", "ANY"}, fields: "rcode", holds: codes(0, 3),
+		servers: bind, names: []string{"tohollow.example."}, except: []string{"CNAME", "ANY", "RRSIG", "NSEC"}, fields: "rcode", holds: codes(0, 3),
 	},
 
 	// --- Delegations ---
@@ -270,12 +314,12 @@ var acceptedDifferences = []accepted{
 	{
 		reason: "delegation whose addresses do not fit in the 64 KB of TCP: ours, as Knot, has the sets that do, with TC because some are missing " +
 			"(specs/005; RFC 9471, section 3.1). BIND sends the same without TC",
-		servers: bind, names: []string{vastQuestion}, types: []string{"A"}, modes: []string{"tcp"}, fields: "tc",
+		servers: bind, names: []string{vastQuestion}, types: []string{"A"}, modes: []string{"tcp", "tcp-do"}, fields: "tc",
 		holds: func(o, _ *message) bool { return vastRow(o) },
 	},
 	{
 		reason:  "the same delegation: NSD sends a part of a set, without TC. A set goes whole or not at all (RFC 2181, section 5)",
-		servers: nsd, names: []string{vastQuestion}, types: []string{"A"}, modes: []string{"tcp"}, fields: "tc,additional",
+		servers: nsd, names: []string{vastQuestion}, types: []string{"A"}, modes: []string{"tcp", "tcp-do"}, fields: "tc,additional",
 		holds: func(o, t *message) bool { return vastRow(o) && t.flags&flagTC == 0 },
 	},
 	{
@@ -301,7 +345,7 @@ var acceptedDifferences = []accepted{
 	{
 		reason: "more than 13 names in a set: BIND adds no address, as a limit of work (CVE-2024-11187); ours adds as many as fit. " +
 			"NSD is set to add none, since it can only add them together with the NS of the zone",
-		servers: []string{"bind", "nsd"}, names: []string{"post.example."}, types: []string{"MX"}, modes: []string{"edns", "edns-900", "tcp"},
+		servers: []string{"bind", "nsd"}, names: []string{"post.example."}, types: []string{"MX"}, modes: []string{"edns", "edns-900", "tcp", "tcp-do"},
 		fields: "additional", holds: onlyOurs,
 	},
 	{
@@ -371,7 +415,7 @@ var acceptedDifferences = []accepted{
 	},
 	{
 		reason:  "ANY at a name with every type",
-		servers: bind, names: []string{"all.example."}, types: []string{"ANY"}, modes: []string{"edns", "edns-900", "tcp"}, fields: "answer", holds: allSets,
+		servers: bind, names: []string{"all.example."}, types: []string{"ANY"}, modes: []string{"edns", "edns-900", "tcp", "tcp-do"}, fields: "answer", holds: allSets,
 	},
 	{
 		reason:  "ANY at a name with every type, over UDP without EDNS: all the sets do not fit, and one does",
@@ -405,7 +449,7 @@ var acceptedDifferences = []accepted{
 	},
 	{
 		reason:  "ANY at a name with a large MX, where the addresses of Knot do not fit over UDP without EDNS",
-		servers: knot, names: []string{"post.example."}, types: []string{"ANY"}, modes: []string{"edns", "edns-900", "tcp"},
+		servers: knot, names: []string{"post.example."}, types: []string{"ANY"}, modes: []string{"edns", "edns-900", "tcp", "tcp-do"},
 		fields: "additional", holds: func(o, t *message) bool { return oneSet(o, t) && onlyOurs(t, o) },
 	},
 
@@ -413,11 +457,19 @@ var acceptedDifferences = []accepted{
 	{
 		reason: "letters of names, which mean nothing (RFC 4343, section 4): ours writes the name of the question, and the ones above it, as the client did, " +
 			"and the rest as in the zone. The others write some of them differently, such as a name compressed with one in other letters",
-		servers: every, names: []string{"AlIaS.eXaMpLe.", "WwW.SuB.eXaMpLe.", "nOtHiNg.ExAmPlE."}, fields: "letters", holds: always,
+		servers: every, names: []string{"WwW.SuB.eXaMpLe.", "nOtHiNg.ExAmPlE."}, fields: "letters", holds: always,
+	},
+	{
+		reason:  "letters of an alias",
+		servers: []string{"bind", "knot"}, names: []string{"AlIaS.eXaMpLe."}, fields: "letters", holds: always,
+	},
+	{
+		reason:  "letters of an alias; the types that are beside it are above",
+		servers: nsd, names: []string{"AlIaS.eXaMpLe."}, except: beside, fields: "letters", holds: always,
 	},
 	{
 		reason:  "letters of a name in a wildcard with a CNAME: BIND writes the name of the question in lower case, and ours as the client did",
-		servers: bind, names: []string{"aNy.ToAlIaS.example."}, fields: "letters", holds: always,
+		servers: bind, names: []string{"aNy.ToAlIaS.example."}, except: beside, fields: "letters", holds: always,
 	},
 	{
 		reason:  "letters, at names that have more than aliases: the ones of the SOA, where there is one",

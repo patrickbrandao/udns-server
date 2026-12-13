@@ -10,16 +10,21 @@
 # less than min_time, so the step takes longer than asked when there are too many: the go command
 # gives up on an input that never ends after 60 seconds, and a shorter run would not see it.
 #
-# The memory of the processes of each target is measured while it runs, and one that takes more than
-# max_memory is stopped and fails: nothing that comes from the network may make the server keep
-# memory without a limit, and the machine has to survive a target that does.
+# Nothing that comes from the network may make the server keep memory without a limit. While a target
+# is fuzzed, the go command starts its process again at almost every new input, so what it keeps goes
+# away before it can be told from the rest. So, after that, all the inputs run again many times in a single
+# process, twice, the second time three times as many: what is still in use at the end may not grow with
+# the number of executions (max_kept). And at all times the processes of a target may not take more than
+# max_memory: above it they are stopped, because the machine has to survive a target like that.
 #
 # An input that fails is written by the go command to testdata/fuzz/<target>/ of its package,
-# and shown here. From then on every `go test` runs it: commit it together with the fix.
+# and shown here; so is the one that was running when the memory was over the limit. From then on every
+# `go test` runs it: commit it together with the fix.
 #
 # What a run learns (the inputs that reached new code) stays for the next ones in the cache of
 # the verification, .cache/check-cache/fuzz/ of the main working tree (scripts/check-cache.sh),
 # with a limit for each target. The go command would keep it in its own cache, without a limit.
+# Files are removed only there: with any other GOCACHE, nothing runs.
 # Each run works on a copy, so that runs at the same time do not get in the way of each other.
 set -eu
 
@@ -29,6 +34,9 @@ minimize_time=1s   # for making an input smaller; the default, 60 s, leaves litt
 keep_files=2000    # inputs kept for each target
 keep_bytes=4194304 # and their size
 max_memory=1024    # MiB of the processes of a target; see "Long fuzzing" in docs/development.md
+max_over=5         # times that its worker is ended above that, before the whole target is
+executions=1000    # at least, in the first of the two runs in a single process
+max_kept=128       # bytes still in use after them, for each execution more of the second one
 
 # The names that the go command gives to the inputs: nothing else is kept.
 input_name='[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
@@ -55,26 +63,131 @@ memory() {
 	fi
 }
 
-# watch <pid> <file> keeps the most that memory printed in the file, and stops the process above
-# the limit.
+# workers <pid> prints the processes that a process started.
+workers() { ps -A -o pid= -o ppid= 2>/dev/null | awk -v top="$1" '$2 == top { print $1 }' || true; }
+
+# watch <pid> <file> keeps the most that memory printed in the file, and ends the worker of the process above
+# the limit, or the process itself when it has none (alone). The nearer to it, the more often it looks: a
+# target may take hundreds of MiB in a second.
 watch() {
 	most=0
+	over=0
 	while kill -0 "$1" 2>/dev/null; do
+		# Before the measure: what is done between it and the signal gives the worker time to take more.
+		ending=${alone:+"$1"}
+		ending=${ending:-$(workers "$1")}
 		now=$(memory "$1")
 		if [ "${now:-0}" -gt "$most" ]; then
 			most=$now
 			echo "$most" >"$2"
 		fi
-		if [ "$most" -gt "$max_memory" ]; then
-			# As Ctrl-C, after which the go command writes no input; then by force.
-			kill -INT "$1" 2>/dev/null || true
-			sleep 10
-			children=$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v top="$1" '$2 == top { print $1 }') || true
-			kill -KILL "$1" $children 2>/dev/null || true
+		if [ "${now:-0}" -le $((max_memory / 4)) ]; then
+			sleep 0.5
+			continue
+		fi
+		# shellcheck disable=SC2086 # one argument for each process, here and below
+		if [ "$now" -le "$max_memory" ] || ! kill -ABRT $ending 2>/dev/null; then
+			sleep 0.1 # also when it is another worker by now
+			continue
+		fi
+		# The worker ends as if its input had broken it, with what it was doing, and the go command writes the
+		# input down and stops. But not when it was making another input smaller for longer than minimize_time:
+		# then it goes on with a new worker, and there may be a next time.
+		over=$((over + 1))
+		# In a busy machine the end of a process with this much memory takes seconds, and until the signal gets
+		# there it takes more. SIGKILL would not get there sooner: it is for what does not end.
+		sent=$(date +%s)
+		# shellcheck disable=SC2086
+		while kill -0 $ending 2>/dev/null && [ $(($(date +%s) - sent)) -lt 60 ]; do
+			now=$(memory "$1")
+			[ "${now:-0}" -le $((4 * max_memory)) ] || [ $(($(date +%s) - sent)) -le 3 ] || break
+			sleep 0.1
+		done
+		# shellcheck disable=SC2086
+		if [ "$over" -ge "$max_over" ] || kill -0 $ending 2>/dev/null; then
+			# shellcheck disable=SC2046
+			kill -KILL $(workers "$1") "$1" 2>/dev/null || true
 			return 0
 		fi
-		sleep 2
 	done
+}
+
+# watched <log> <program> [<argument>...] runs a program of the target with its output in the log, and
+# watches its memory. It leaves in rc its exit code, 5 when it took too much memory and 6 when that could not
+# be measured, and in most the MiB that it took.
+watched() {
+	watched_log=$1
+	shift
+	"$@" >"$watched_log" 2>&1 &
+	pid=$!
+	echo "$pid" >"$log.pid"
+	: >"$log.memory"
+	watch "$pid" "$log.memory" >/dev/null 2>&1 &
+	watcher=$!
+	rc=0
+	wait "$pid" || rc=$?
+	kill "$watcher" 2>/dev/null || true
+	wait "$watcher" 2>/dev/null || true
+	rm -f "$log.pid"
+	[ ! -e "$work/stop" ] || exit 1
+	most=$(cat "$log.memory")
+	if [ "${most:-0}" -gt "$max_memory" ]; then
+		rc=5
+	elif [ -z "$most" ] && [ "$rc" -eq 0 ]; then
+		rc=6
+	fi
+}
+
+# again runs all the inputs of the target many times in a single process, two times, in a folder that has
+# what the one of the package has. It leaves in kept the bytes that each execution keeps. rc is 7 when they are
+# too many, and 8 when an input failed or nothing could be measured.
+again() {
+	place=$work/again/$key-$target
+	inputs=$place/testdata/fuzz/$target
+	mkdir -p "$inputs"
+	for f in "$root/$folder"/* "$root/$folder"/testdata/*; do
+		case $f in
+		"$root/$folder/testdata" | "$root/$folder/testdata/fuzz" | *'*') ;;
+		"$root/$folder/testdata"/*) ln -s "$f" "$place/testdata/" ;;
+		*) ln -s "$f" "$place/" ;;
+		esac
+	done
+	for f in "$root/$folder/testdata/fuzz/$target" "$mine/$target"; do
+		[ ! -d "$f" ] || cp -Rp "$f/." "$inputs/"
+	done
+	number=$(find "$inputs" -type f | wc -l | tr -d ' ')
+	rounds=$((executions / (number + 1) + 1))
+	cd "$place"
+	: >"$place/figures"
+	alone=1
+	for times in "$rounds" $((3 * rounds)); do
+		TMPDIR=$work/tmp watched "$log.again" "$work/$key.test" -test.run "^$target\$" -test.count "$times" -test.v \
+			-test.paniconexit0 -test.timeout 20m -test.memprofile "$place/$times.mem" -test.memprofilerate 512
+		[ "$rc" -eq 0 ] || {
+			case $rc in
+			5) grep -v '^=== RUN\|^ *--- PASS' "$log.again" >>"$log" || true ;; # with what it was doing
+			6) ;;
+			*) rc=8 ;;
+			esac
+			return 0
+		}
+		go tool pprof -sample_index=inuse_space -unit=B -top "$place/$times.mem" >"$log.again.top" 2>&1 || true
+		# "Showing nodes accounting for 33159B, 100% of 33159B total"
+		printf '%s %s\n' "$(grep -c "^=== RUN   $target/" "$log.again")" \
+			"$(sed -n 's/^Showing nodes accounting for .* of \([0-9.e+]*\)B\{0,1\} total.*/\1/p' "$log.again.top")" >>"$place/figures"
+	done
+	kept=$(awk 'NF == 2 { run[NR] = $1; size[NR] = $2 }
+		END { if (run[1] > 0 && run[2] > run[1]) printf "%.0f", (size[2] - size[1]) / (run[2] - run[1]) }' "$place/figures")
+	if [ -z "$kept" ]; then
+		rc=8
+		cat "$log.again.top" >>"$log.again"
+	elif [ "$kept" -gt "$max_kept" ]; then
+		rc=7
+		go tool pprof -sample_index=inuse_space -top -nodecount=10 -diff_base "$place/$rounds.mem" "$place/$times.mem" \
+			>"$log.again" 2>&1 || true
+	else
+		rm -rf "$place"
+	fi
 }
 
 # --- One target: $0 one <work> <root> <seconds> <package folder> <target> ------------------------
@@ -91,20 +204,9 @@ if [ "${1-}" = one ]; then
 	fi
 	[ ! -e "$work/stop" ] || exit 1
 	cd "$root/$folder"
-	TMPDIR=$work/tmp "$work/$key.test" -test.run '^$' -test.fuzz "^$target\$" -test.fuzztime "${seconds}s" \
-		-test.fuzzminimizetime "$minimize_time" -test.fuzzcachedir "$mine" -test.parallel 1 \
-		-test.paniconexit0 >"$log" 2>&1 &
-	pid=$!
-	echo "$pid" >"$work/$key-$target.pid"
-	: >"$log.memory"
-	watch "$pid" "$log.memory" >/dev/null 2>&1 &
-	watcher=$!
-	rc=0
-	wait "$pid" || rc=$?
-	kill "$watcher" 2>/dev/null || true
-	wait "$watcher" 2>/dev/null || true
-	rm -f "$work/$key-$target.pid"
-	[ ! -e "$work/stop" ] || exit 1
+	alone=
+	TMPDIR=$work/tmp watched "$log" "$work/$key.test" -test.run '^$' -test.fuzz "^$target\$" -test.fuzztime "${seconds}s" \
+		-test.fuzzminimizetime "$minimize_time" -test.fuzzcachedir "$mine" -test.parallel 1 -test.paniconexit0
 
 	# The lines of progress: "fuzz: elapsed: 1m3s, execs: 1234 (56/sec), ...".
 	summary=$(awk -v stall="$stall_time" '
@@ -123,14 +225,13 @@ if [ "${1-}" = one ]; then
 	if [ "$rc" -eq 0 ] && ! grep -q '^PASS$' "$log"; then
 		rc=4
 	fi
-	most=$(cat "$log.memory")
-	if [ "${most:-0}" -gt "$max_memory" ]; then
-		rc=5
-	elif [ -z "$most" ] && [ "$rc" -eq 0 ]; then
-		rc=6
+	if [ "$rc" -eq 0 ]; then
+		took=$most
+		again
 	fi
 	if [ "$rc" -eq 0 ]; then
-		echo "fuzz: ok   $folder $target: $summary in ${seconds} s, up to $most MiB"
+		[ "$kept" -gt 0 ] || kept=0 # it ended with less than it began with
+		echo "fuzz: ok   $folder $target: $summary in ${seconds} s, up to $took MiB; $kept bytes kept by each execution"
 		mkdir -p "$known"
 		cp -Rp "$mine/$target/." "$known/" 2>/dev/null || true
 		touch "$known" # cp gave it the time of the copy, which is of the last new input
@@ -143,7 +244,9 @@ if [ "${1-}" = one ]; then
 	{
 		echo
 		echo "fuzz: FAIL $folder $target ($summary; exit code $rc)"
-		grep -v '^fuzz: elapsed: ' "$log" | sed 's/^/    | /'
+		# After a signal, the state of every goroutine is there.
+		grep -v '^fuzz: elapsed: ' "$log" | awk 'NR <= 100 { print } END { if (NR > 100) print "... " NR - 100 " lines more" }' |
+			sed 's/^/    | /'
 		# "Failing input written to testdata/fuzz/<target>/<hash>"
 		sed -n 's/^ *Failing input written to //p' "$log" | while IFS= read -r input; do
 			echo "fuzz: $folder/$input has the input; commit it with the fix. It begins with:"
@@ -154,9 +257,18 @@ if [ "${1-}" = one ]; then
 			echo "fuzz: no input ran at the end: one that never ends, or that takes too long. The go command names it when"
 			echo "fuzz: it has more time: sh scripts/check-cache.sh sh scripts/check-fuzz.sh .cache/check 600 $target"
 		elif [ "$rc" -eq 5 ]; then
-			echo "fuzz: its processes took $most MiB, and $max_memory is the most: it keeps memory, or an input takes too much"
+			echo "fuzz: its processes took $most MiB, and $max_memory is the most: it keeps memory, or an input takes too much."
+			echo "fuzz: The input above, if any, is the one that was running then. When it alone passes, what keeps memory is"
+			echo "fuzz: in the state of the goroutines, or in the executions before it"
 		elif [ "$rc" -eq 6 ]; then
 			echo "fuzz: the memory of its processes could not be measured (/proc on Linux; footprint and ps on macOS)"
+		elif [ "$rc" -eq 7 ]; then
+			echo "fuzz: each execution leaves $kept bytes in use, and $max_kept is the most: it keeps memory. Between $rounds and"
+			echo "fuzz: $times times all the inputs in one process, this is what grew:"
+			sed 's/^/    | /' "$log.again"
+		elif [ "$rc" -eq 8 ]; then
+			echo "fuzz: the inputs did not run again in a single process, $times times, or the memory was not measured:"
+			grep -v '^=== RUN\|^ *--- PASS' "$log.again" | tail -n 60 | sed 's/^/    | /'
 		fi
 	} >"$log.report"
 	cat "$log.report"
@@ -177,13 +289,19 @@ case $0 in
 *) root=$(cd .. && pwd -P) ;;
 esac
 cd "$root"
+# Everything removed below is in a folder of the cache that check-cache.sh chooses, whatever GOCACHE says;
+# with another GOCACHE, such as the one of the user, this is not the way it was meant to run.
+cache=$(sh "$root/scripts/check-cache.sh" -dir)
 case ${GOCACHE-} in
-*/go-*) shared=${GOCACHE%/go-*}/fuzz ;;
-*)
-	echo "fuzz: run it through scripts/check-cache.sh, which chooses the cache" >&2
-	exit 2
-	;;
+"$cache"/go-*/*) own= ;;
+"$cache"/go-*) own=1 ;;
+*) own= ;;
 esac
+if [ -z "$own" ]; then
+	echo "fuzz: run it through scripts/check-cache.sh: GOCACHE is ${GOCACHE:-empty}, and not a folder go-<n> of $cache" >&2
+	exit 2
+fi
+shared=$cache/fuzz
 # As test/check/gocache for the rest of the cache: what is behind a link would have no limit.
 odd=$(find "$shared" ! -type d ! -type f 2>/dev/null | head -n 1)
 if [ -n "$odd" ]; then

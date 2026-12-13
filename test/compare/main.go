@@ -110,9 +110,9 @@ func prepare(ctx context.Context, zones []zone) (c *comparison, stop func(), err
 		return nil, nil, err
 	}
 	c = &comparison{
-		ours: target{name: "udns"}, logs: &problems{}, lost: &losses{},
+		ours: target{name: "udns"}, logs: &problems{}, tally: &tally{limited: true}, theirs: &tally{},
 		names: names, questions: questions, messages: rawMessages(), letters: letters, addresses: addresses,
-		workers: 8, patience: defaultPatience, ourPatience: ourPatience, attempts: defaultAttempts, grace: 2 * time.Second, idle: serverIdle,
+		workers: 8, patience: defaultPatience, ourPatience: ourPatience, slow: slowAnswer, attempts: defaultAttempts, grace: 2 * time.Second, idle: serverIdle,
 	}
 	var listeners []*server.Listener
 	stop = func() {
@@ -145,6 +145,15 @@ func prepare(ctx context.Context, zones []zone) (c *comparison, stop func(), err
 func (c *comparison) report(ctx context.Context, out io.Writer, list []accepted) error {
 	say := func(format string, args ...any) { _, _ = fmt.Fprintf(out, "compare: "+format+"\n", args...) }
 	start := time.Now()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var idle []string // it waits most of the time, so it is done meanwhile
+	var idleErr error
+	idleDone := make(chan struct{})
+	go func() {
+		defer close(idleDone)
+		idle, idleErr = c.idleConnections(ctx)
+	}()
 	r := c.run(ctx)
 	if r.failed != nil {
 		return fmt.Errorf("the comparison was not done: %w", r.failed)
@@ -160,7 +169,11 @@ func (c *comparison) report(ctx context.Context, out io.Writer, list []accepted)
 	if err != nil {
 		return err
 	}
-	r.broken = append(r.broken, wrong...)
+	<-idleDone
+	if idleErr != nil {
+		return idleErr
+	}
+	r.broken = slices.Concat(r.broken, wrong, idle)
 	logged := c.logs.all()
 
 	for i, n := range v.counts {
@@ -179,7 +192,14 @@ func (c *comparison) report(ctx context.Context, out io.Writer, list []accepted)
 	show(out, "accepted differences that are no longer there: take them out of test/compare/accepted.go", shownNames, v.stale)
 	say("%d names, %d questions and %d messages over UDP and TCP, asked to ours and to %d servers in %v",
 		len(c.names), len(c.questions), len(c.messages), len(c.others), time.Since(start).Round(time.Second))
-	say("our server was asked again %d times over UDP and %d over TCP", c.lost.of("udp"), c.lost.of("tcp"))
+	say("our server was asked again %d times over UDP and %d over TCP, and sent %d messages that no query waited for",
+		c.tally.of("udp"), c.tally.of("tcp"), len(c.tally.strays))
+	for _, t := range []struct {
+		name string
+		*tally
+	}{{"our server", c.tally}, {"the others", c.theirs}} {
+		say("the longest wait for an answer of %s was %v (%s); %d took %v or more", t.name, t.longest.Round(time.Millisecond), t.slowest, t.slow, c.slow)
+	}
 	say("%d differences, %d of them accepted, %d new, %d gone; %d answers wrong by themselves; %d lines in our log",
 		len(r.differences), len(r.differences)-len(v.unexpected), len(v.unexpected), len(v.stale), len(r.broken), len(logged))
 	if len(r.broken)+len(v.unexpected)+len(v.stale)+len(logged) > 0 {

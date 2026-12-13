@@ -1,11 +1,13 @@
 #!/bin/sh
-# Proves that the steps [compare], [crash] and [fuzz] of `make check-full` (tasks 079, 080, 096 and 101)
-# fail, naming the defect: [compare] when an answer of the product is wrong, or when the list of accepted
-# differences does not say what happens; [crash] when a batch is written in two parts, is confirmed
-# too soon or never written, or moves the last version seen back, when one that was there already
-# changes something, and when a table lacks what only a later batch needs (task 101); [fuzz] when an
-# input breaks a target, when one never ends, when a target keeps memory, and when one would not run.
-# Also that what [fuzz] keeps has a limit and no link, and stays while its target exists.
+# Proves that the steps [compare], [crash] and [fuzz] of `make check-full` (tasks 079, 080, 096, 101
+# and 105) fail, naming the defect: [compare] when an answer of the product is wrong, comes twice or late,
+# when a connection without use is closed too soon or too late, or when the list of accepted differences
+# does not say what happens; [crash] when a batch is written in two parts, is confirmed too soon or never
+# written, or moves the last version seen back, when one that was there already changes something, when a
+# deletion leaves something behind, when a table lacks what only a later batch needs, and when the history
+# does not have what was recorded; [fuzz] when an input breaks a target, when one never ends or takes too much
+# memory, when a target keeps memory, and when one would not run. Also that what [fuzz] keeps has a limit
+# and no link, and stays while its target exists, and that nothing outside the cache of the verification goes away.
 #
 # Usage: sh test/check/selftest-compare.sh [<text>]   (also run by make check-selftest)
 #
@@ -154,13 +156,32 @@ compare_case "compare, REFUSED for a class that is not IN" "nsd: class-hs messag
 # What the client does not show by itself, because it asks again until it has an answer.
 compare_case "compare, TCP connection closed after an answer" "asked again over tcp, 1 in all, and 0 is the most: " \
 	internal/server/tcp.go 's/if r.Message == nil || r.RCode == dns.RCodeFormErr {/if true {/'
-compare_case "compare, one in 500 messages over UDP without an answer" "asked again over udp, 4 in all, and 3 is the most: " \
+compare_case "compare, one in 500 messages over UDP without an answer" "asked again over udp, 2 in all, and 1 is the most: " \
 	"$respond" 's/^func (r \*Responder) Respond(.*{$/var planted atomic.Int64\
 \
 &\
 	if q.Transport == UDP \&\& planted.Add(1)%500 == 0 {\
 		return Reply{}\
 	}/'
+# The client looks for the answer of its query, and would leave out any other message.
+compare_case "compare, each answer over UDP sent twice" "over udp, a message that no query waited for:" \
+	internal/server/listen.go 's/^		_, _, _ = c.WriteMsgUDPAddrPort(reply.Message, source, from)$/&\
+&/'
+compare_case "compare, answers that take long" "answers took 2s or more, and " \
+	"$respond" 's/^func (r \*Responder) Respond(.*{$/var planted atomic.Int64\
+\
+&\
+	if planted.Add(1)%200 == 0 {\
+		time.Sleep(2500 * time.Millisecond)\
+	}/'
+compare_case "compare, idle connection closed too soon" ": a connection without use, " \
+	internal/server/listen.go 's/idle: 10 \* time.Second/idle: 8 * time.Second/'
+compare_case "compare, idle connection closed too late" ": still open after " \
+	internal/server/listen.go 's/idle: 10 \* time.Second/idle: 60 * time.Second/'
+compare_case "compare, DO missing from the answers over TCP" "udns: *.deeper.toalias.example. A over tcp-do: EDNS {size:1232 version:0 do:false" \
+	"$respond" 's/DO: a.query.EDNS.DO}/DO: a.query.EDNS.DO \&\& !a.tcp}/'
+compare_case "compare, REFUSED for RRSIG" "bind: *.wild.example.: rcode,aa,authority: RRSIG over edns edns-900 tcp tcp-do udp" \
+	"$respond" 's/q.Type == dns.TypeAXFR/q.Type == dns.TypeRRSIG, &/'
 # Several defects in each run, which takes most of a minute: each of the lines is of one of them.
 if selected "compare, a byte less, RD and an operation that cannot be read"; then
 	edit "$respond" 's/min(len(buf), limit)/min(len(buf), limit-1)/'
@@ -257,6 +278,28 @@ crash_case "crash, sets of a deleted zone that are not in the history" "the tabl
 crash_case "crash, zone or account that does not know of its deletion" "the table item has another floor" \
 	internal/store/apply.go 's/r.floor.bytes(), r.created.bytes()/Version{}.bytes(), r.created.bytes()/'
 
+# What stays in reserve by mistake is seen there, or where it comes back to, whichever the script gets to first.
+crash_case "crash, deletion of a zone that does not clean the reserve" "(differences in the tables: " \
+	internal/store/apply.go '/DELETE FROM reserve WHERE "+scope+" AND zone_created < ?"/d'
+crash_case "crash, deletion of an account that does not clean the reserve" "(differences in the tables: " \
+	internal/store/apply.go '/DELETE FROM reserve WHERE "+scope+" AND account_created < ?"/d'
+crash_case "crash, deletion of a zone that leaves its TSIG keys and permissions" "the table item has" \
+	internal/store/apply.go "s/DELETE FROM item WHERE kind IN ('dnssec-key', 'tsig-key', 'permission')/DELETE FROM item WHERE kind IN ('dnssec-key')/"
+crash_case "crash, full reserve that is not filled again" "the table reserve does not have" \
+	internal/store/apply.go 's/range full {/range full[:0] {/'
+# What only the history and the synchronization read.
+crash_case "crash, batch of another source" "its source is" \
+	internal/store/apply.go 's/string(b.Source), b.Time.UnixMilli())/"other", b.Time.UnixMilli())/'
+crash_case "crash, batch of another time" "its time is" \
+	internal/store/apply.go 's/string(b.Source), b.Time.UnixMilli())/string(b.Source), b.Time.UnixMilli()+1)/'
+crash_case "crash, change without the previous value" "has the previous value nothing, not" \
+	internal/store/apply.go 's/c.value, c.previous, c.PreviousVersion/c.value, []byte(nil), c.PreviousVersion/'
+crash_case "crash, deletion of a zone without the newest version seen" "newest version seen of the zone was 00000000000000000000000000000000, not" \
+	internal/store/apply.go 's/c.PrivateOmitted, c.Seen.bytes()/c.PrivateOmitted, Version{}.bytes()/'
+crash_case "crash, every change marked as out of a full reserve" "(displaced), and it did" \
+	internal/store/apply.go 's/^	_, _ = t.exec("UPDATE clock SET last = max(last, ?)", version)$/	_, _ = t.exec("UPDATE change SET displaced = 1 WHERE version = ?", version)\
+&/'
+
 # --- [fuzz] -----------------------------------------------------------------------------------------
 # The target alone, for the shortest time that the step gives to one.
 fuzz_one() { sh scripts/check-cache.sh sh scripts/check-fuzz.sh .cache/check 90 "$1"; }
@@ -286,13 +329,57 @@ if selected "fuzz, target that keeps memory"; then
 \
 &\
 	planted = append(planted, []byte(strings.Repeat("kept", 16<<10)))/'
-	expect_fail "fuzz, target that keeps memory" "MiB, and 1024 is the most: it keeps memory
+	# Over the limit while it is fuzzed, or in the runs after it, where the process is always the same.
+	expect_fail "fuzz, target that keeps memory" "it keeps memory
 fuzz: FAIL internal/log FuzzAppendJSONString" fuzz_one FuzzAppendJSONString
+fi
+if selected "fuzz, target that keeps little memory"; then
+	edit internal/log/encode.go 's/^func appendJSONString(\(.*\)) \[\]byte {$/var planted []*[512]byte\
+\
+&\
+	planted = append(planted, new([512]byte))/'
+	expect_fail "fuzz, target that keeps little memory" "fuzz: FAIL internal/log FuzzAppendJSONString
+it keeps memory
+this is what grew:" fuzz_one FuzzAppendJSONString
+fi
+if selected "fuzz, input that takes too much memory"; then
+	edit internal/log/encode.go 's/^func appendJSONString(\(.*\)) \[\]byte {$/&\
+	for kept := [][]byte{}; len(s) > 3 \&\& s[0] == 0x7f; {\
+		kept = append(kept, []byte(strings.Repeat("kept", 64<<10)))\
+		time.Sleep(time.Millisecond)\
+	}/'
+	expect_fail "fuzz, input that takes too much memory" "MiB, and 1024 is the most
+fuzz: internal/log/testdata/fuzz/FuzzAppendJSONString/
+string(\"\\x7f" fuzz_one FuzzAppendJSONString
 fi
 if selected "fuzz, target that this machine does not build"; then
 	printf '//go:build plan9\n\npackage log\n\nimport "testing"\n\nfunc FuzzPlanted(f *testing.F) {}\n' >internal/log/planted_test.go
 	expect_fail "fuzz, target that this machine does not build" "> internal/log FuzzPlanted
 FAIL [fuzz]" make --no-print-directory fuzz
+fi
+
+if selected "fuzz, GOCACHE of another folder"; then
+	ran=$((ran + 1))
+	# As the caches of a user, and one whose name only begins as the one of the verification.
+	caches=$work/home/Library/Caches
+	mkdir -p "$caches/go-build" "$caches/fuzz/internal-log/FuzzGone" "$caches/fuzz/one/two/three"
+	for f in odd internal-log/odd internal-log/FuzzGone/odd one/two/three/0123456789abcdef; do echo kept >"$caches/fuzz/$f"; done
+	touch -t 202001010000 "$caches/fuzz/internal-log/FuzzGone"
+	(cd "$caches" && find . | LC_ALL=C sort) >"$work/there"
+	why=
+	for other in "$caches/go-build" "$copy/.cache/check-cache/go-1/../../../../home/Library/Caches/go-build" ''; do
+		rc=0
+		GOCACHE=$other sh scripts/check-fuzz.sh .cache/check 90 FuzzAppendJSONString >"$log" 2>&1 || rc=$?
+		[ "$rc" -eq 2 ] && grep -q '^fuzz: run it through scripts/check-cache.sh: GOCACHE is ' "$log" || why="$why; $other: exit code $rc"
+	done
+	(cd "$caches" && find . | LC_ALL=C sort) | cmp -s - "$work/there" || why="$why; the files changed"
+	if [ -n "$why" ]; then
+		failures=$((failures + 1))
+		echo "selftest-compare: FAIL fuzz, GOCACHE of another folder$why"
+		tail -n 25 "$log" | cut -c1-300 | sed 's/^/    | /'
+	else
+		echo "selftest-compare: ok   fuzz, GOCACHE of another folder: refused, and nothing was removed"
+	fi
 fi
 
 corpus=.cache/check-cache/fuzz

@@ -191,17 +191,17 @@ func TestScriptRepeats(t *testing.T) {
 func TestScriptPaths(t *testing.T) {
 	for seed := range uint64(2) {
 		r := &runner{}
-		for life := range 6 {
+		for life := range 10 {
 			m := newModel()
-			for range 60 {
-				s := nextStep(seed, life, m)
-				if s.Refused != "" {
-					r.paths[refusedEdit]++
-				} else {
-					r.take(m, s)
-				}
-				simulate(m, s)
+			if startsCrowded(life) {
+				m = crowdModel(1)
+			}
+			for range 100 {
+				simulate(m, nextStep(seed, life, m))
 				r.look(m)
+			}
+			for p, n := range m.paths {
+				r.paths[p] += n
 			}
 		}
 		for p, n := range r.paths[:partOfTransaction] {
@@ -324,21 +324,32 @@ func execute(t *testing.T, dir, query string, args ...any) {
 	}
 }
 
+// defectsFit reports whether a database has something for each defect below.
+func defectsFit(m *model) bool {
+	missing, kept := map[string]bool{}, false // in which tables, and in reserve
+	for k := range m.facts {
+		for _, f := range m.reserve(k) {
+			missing["reserve"] = missing["reserve"] || f.missing
+			kept = kept || f.Value.Private != nil && !f.missing
+		}
+		missing["item"] = missing["item"] || m.current(k).missing
+	}
+	there := func(kind store.Kind) bool { return len(m.keys(func(k key) bool { return k.Kind == kind })) > 0 }
+	lost := m.keys(func(k key) bool { return k.Kind == store.KindRRset && !m.active(k) })
+	changed := m.keys(func(k key) bool { return k.Kind == store.KindZone && m.current(k).version != m.created[k] })
+	saw := slices.ContainsFunc(m.done, func(s applied) bool { // the deletion of a zone
+		return slices.ContainsFunc(s.Changes, func(c change) bool { return !c.Seen.IsZero() })
+	})
+	return saw && len(changed) > 0 && len(lost) > 0 && there(store.KindDNSSECKey) && there(store.KindToken) &&
+		there(store.KindPermission) && there(store.KindTSIGKey) && there(store.KindServer) &&
+		len(m.received) == 5 && len(m.floor) > 0 && len(m.dropped) > 0 && missing["item"] && missing["reserve"] && kept &&
+		len(m.keys(func(k key) bool { return k.Type == dns.TypeTXT })) > 50
+}
+
 // Each defect is planted in a good database, by hand, and the check has to name it.
 func TestCheckFindsDefects(t *testing.T) {
 	// A seed that gets there soon.
-	good, m, local := history(t, 141, func(m *model) bool {
-		missing, kept := map[string]bool{}, false // in which tables, and in reserve
-		for k := range m.facts {
-			for _, f := range m.reserve(k) {
-				missing["reserve"] = missing["reserve"] || f.missing
-				kept = kept || f.Value.Private != nil && !f.missing
-			}
-			missing["item"] = missing["item"] || m.current(k).missing
-		}
-		return len(m.received) == 5 && len(m.floor) > 0 && len(m.dropped) > 0 && missing["item"] && missing["reserve"] && kept &&
-			len(m.keys(func(k key) bool { return k.Type == dns.TypeTXT })) > 50
-	})
+	good, m, local := history(t, 2006, defectsFit)
 	last := m.done[len(m.done)-1]
 	for _, c := range []struct {
 		name, query, want string
@@ -356,7 +367,7 @@ func TestCheckFindsDefects(t *testing.T) {
 		{"an item has the value of another one", "UPDATE item SET value = CAST('{}' AS BLOB) WHERE kind = 'zone' AND value IS NOT NULL", "has {}, not", false},
 		{"an item has an older version", "UPDATE item SET version = x'00000000000000000000000000000001' WHERE kind = 'zone' AND value IS NOT NULL", "has version", false},
 		{"the newest version of a zone went back", "UPDATE item SET newest = created WHERE kind = 'zone'", "newest version is", false},
-		{"a set that should be in use is not", "UPDATE rrset SET active = 0 WHERE type = 16", "the set is not in use", false},
+		{"a set that should be in use is not", "UPDATE rrset SET active = 0 WHERE type = 16", "is in use: false, not true", false},
 		{"the last version seen went back", "UPDATE clock SET last = x'" + m.done[0].Version.String() + "'", "the last version seen went back", false},
 		{"the last version seen is of no batch", "UPDATE clock SET last = x'0fffffffffffffffffffffffffffffff'", "and no batch is newer", false},
 		{"a batch counts as not received", "UPDATE origin SET have = have - 1 WHERE have > 0", "count as received", false},
@@ -372,6 +383,17 @@ func TestCheckFindsDefects(t *testing.T) {
 			"zone_created, account_created, value, private FROM item WHERE kind = 'zone' AND value IS NOT NULL", "the table reserve has zone", true},
 		{"a private part that did not arrive is not marked", "UPDATE item SET private_missing = 0", "its private part has still to arrive: false, not true", false},
 		{"nor one in reserve", "UPDATE reserve SET private_missing = 0", "the table reserve has another private_missing for", true},
+		{"the previous value of a change is not there", "UPDATE change SET previous = NULL WHERE previous IS NOT NULL", "has the previous value nothing, not", false},
+		{"a change has another previous version", "UPDATE change SET previous_version = zeroblob(16) WHERE kind <> 'rrset'", "has the previous version 00000000000000000000000000000000, not", false},
+		{"the deletion of a zone saw nothing", "UPDATE change SET seen = zeroblob(16) WHERE kind = 'zone' AND op = 'delete'", "newest version seen of the zone was 00000000000000000000000000000000, not", false},
+		{"every change has the mark of a full reserve", "UPDATE change SET displaced = 1", "has the mark of the ones that did not fit the reserve", true},
+		{"a batch has another source", "UPDATE batch SET source = 'other'", `its source is "other", not "`, false},
+		{"a batch has another time", "UPDATE batch SET time = time + 1", "its time is ", false},
+		{"a set that lost is in use", "UPDATE rrset SET active = 1", "is in use: true, not false", false},
+		{"nor the row of it says so", "UPDATE rrset SET active = 1", "the table rrset has another active for ", true},
+		{"a permission is not there", "DELETE FROM item WHERE kind = 'permission' AND value IS NOT NULL", "does not exist", false},
+		{"a TSIG key is not there", "DELETE FROM item WHERE kind = 'tsig-key' AND value IS NOT NULL", "does not exist", false},
+		{"a server of the group is another one", "UPDATE item SET value = CAST('{}' AS BLOB) WHERE kind = 'server' AND value IS NOT NULL", "has {}, not", false},
 		{"a private part in reserve is another one", "UPDATE reserve SET private = randomblob(60) WHERE private IS NOT NULL", "a secret of the database is damaged", false},
 		{"the sets of a deleted zone are not in the history", "DELETE FROM dropped_rrset", "the table dropped_rrset does not have", true},
 		{"a zone does not know of its deletion", "UPDATE item SET floor = zeroblob(16) WHERE kind = 'zone'", "the table item has another floor for zone", true},
@@ -454,7 +476,7 @@ func TestCheckPendingStep(t *testing.T) {
 
 	dir, m, local := history(t, 10, func(m *model) bool { return m.steps == 20 })
 	zone := m.keys(func(k key) bool { return k.Kind == store.KindZone })[0]
-	pending := &step{Author: "the one in progress", Changes: []change{
+	pending := &step{Author: "the one in progress", Source: store.SourceWeb, Changes: []change{
 		{Key: zone, Op: store.OpPut, Value: value{Object: `{"a":1}`}, Base: m.base(zone)},
 		{Key: zone.set("n1.", dns.TypeA), Op: store.OpPut, Value: value{TTL: 60, Data: [][]byte{{1, 2, 3, 4}}}, Base: m.base(zone.set("n1.", dns.TypeA))},
 	}}
@@ -478,7 +500,7 @@ func TestCheckPendingStep(t *testing.T) {
 	dir, m, local = history(t, 10, func(m *model) bool { return m.steps == 5 })
 	account, token := key{Kind: store.KindAccount, Account: "other"}, key{Kind: store.KindToken, Account: "other", ID: "token"}
 	version := store.Version{Time: newer(m.last, m.lastOf[ahead]).Time + 100_000, Server: ahead}
-	batch := &step{Author: "without private parts", Origin: ahead, Seq: m.made[ahead] + 1, Version: version, Changes: []change{
+	batch := &step{Author: "without private parts", Origin: ahead, Seq: m.made[ahead] + 1, Version: version, Source: store.SourceMCP, Time: 1, Changes: []change{
 		{Key: account, Op: store.OpCreate, Value: value{Object: "{}", Private: []byte("a")}, Omitted: true, Created: store.Creations{Account: version}},
 		{Key: token, Op: store.OpPut, Value: value{Object: "{}", Private: []byte("b")}, Omitted: true, Created: store.Creations{Account: version}},
 	}}
@@ -543,7 +565,7 @@ func TestWriter(t *testing.T) {
 		t.Errorf("the marks are %q, not %q", got, want)
 	}
 
-	wrong := step{Author: "wrong", Changes: []change{{Key: next.Changes[0].Key, Op: store.OpDelete}}}
+	wrong := step{Author: "wrong", Source: store.SourceWeb, Changes: []change{{Key: next.Changes[0].Key, Op: store.OpDelete}}}
 	refused, other := wrong, wrong
 	refused.Refused, other.Refused = "does not exist", "something else"
 	for _, c := range []struct {
@@ -554,7 +576,7 @@ func TestWriter(t *testing.T) {
 		{"the store refuses it", wrong, "the item does not exist"},
 		{"it had to be refused", refused, ""},
 		{"it had to be refused for another reason", other, `has no "something else"`},
-		{"it had to be refused, and is right", step{Author: "right", Changes: next.Changes, Refused: "something"}, "the store accepted it"},
+		{"it had to be refused, and is right", step{Author: "right", Source: store.SourceWeb, Changes: next.Changes, Refused: "something"}, "the store accepted it"},
 	} {
 		if err := commands.Encode(command{Step: &c.step}); err != nil {
 			t.Fatal(err)
@@ -699,10 +721,129 @@ func TestStartPoint(t *testing.T) {
 	}
 }
 
+// In the second half of a run, the interruptions look for what is missing, where the life can get to it.
+func TestSeek(t *testing.T) {
+	r := &runner{wanted: 10, perPoint: 1, total: 10, plan: rand.New(rand.NewPCG(1, 1))} //nolint:gosec // G404: any numbers serve
+	for p := range r.paths {
+		r.paths[p] = 1
+	}
+	for _, c := range []struct {
+		name string
+		life life
+		want []point
+	}{
+		{"a new folder", life{}, []point{firstStart, firstSchema}},
+		{"an old one", life{old: true}, []point{upgradeCopy, upgradeMigration}},
+		{"after a stop", life{started: true, stopped: true}, []point{cleanStart, betweenWrites, beforeCommit, duringCommit, afterRecord, writeCheckpoint, closeStart, closeCheckpoint}},
+		{"after an interruption", life{started: true}, []point{recoveryBefore, recoveryAfter, betweenWrites, beforeCommit, duringCommit, afterRecord, writeCheckpoint, closeStart, closeCheckpoint}},
+	} {
+		found := map[point]bool{}
+		for range 300 {
+			if p, ok := r.seek(&c.life); ok {
+				found[p] = true
+			}
+		}
+		if got := slices.Sorted(maps.Keys(found)); !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v, not %v", c.name, got, c.want)
+		}
+	}
+	for p := range r.points {
+		r.points[p] = 1
+	}
+	if _, ok := r.seek(&life{}); ok || r.needsNewLife() || !r.enough() {
+		t.Error("something is missing, and nothing is")
+	}
+	r.points[firstSchema] = 0
+	if !r.needsNewLife() || r.enough() {
+		t.Error("only a new folder has a first start")
+	}
+	r.points[firstSchema], r.paths[partOfTransaction] = 1, 0
+	if p, ok := r.seek(&life{started: true}); !ok || p != duringCommit {
+		t.Errorf("a part of a transaction is looked for at %s: %t", pointNames[p], ok)
+	}
+	r.total = 4
+	if _, ok := r.seek(&life{started: true}); ok {
+		t.Error("the first half looks for points too")
+	}
+}
+
+// The time of an edit is the one of its version, when the clock of the server gave it, and near to when it
+// was asked for otherwise.
+func TestCompareTime(t *testing.T) {
+	const hour = 3_600_000
+	for _, c := range []struct {
+		got               int64
+		time, asked, last uint64
+		wrong             bool
+	}{
+		{5, 5, 0, 9, false}, {6, 5, 0, 9, true}, {4, 5, 0, 9, true},
+		{9 * hour, 0, 9 * hour, 10 * hour, false}, {9*hour + 60_000, 0, 9 * hour, 10 * hour, false},
+		{8 * hour, 0, 9 * hour, 10 * hour, true}, {11 * hour, 0, 11 * hour, 10 * hour, true}, {0, 0, 9 * hour, 10 * hour, true},
+	} {
+		err := compareTime(c.got, &step{Time: c.time, Asked: c.asked, Version: store.Version{Time: c.last}})
+		if (err != nil) != c.wrong {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+}
+
+// A reserve over its limit, and the marks of the changes that did not fit it.
+func TestCrowd(t *testing.T) {
+	m := crowdModel(1)
+	if n := len(m.done); n != crowdFirst || len(m.reserve(crowdSet)) != maxReserve || len(m.displaced(crowdSet)) != crowdFirst-1-maxReserve {
+		t.Fatalf("%d changes, %d in reserve and %d out of it", n, len(m.reserve(crowdSet)), len(m.displaced(crowdSet)))
+	}
+	marked := map[rowID]bool{}
+	mark := func(f fact) rowID { return rowID{"change", crowdSet, f.version.String()} }
+	for _, f := range m.displaced(crowdSet) {
+		marked[mark(f)] = true
+	}
+	if err := m.checkDisplaced(marked); err != nil {
+		t.Error(err)
+	}
+	for name, id := range map[string]rowID{
+		"in reserve": mark(m.reserve(crowdSet)[0]), "the one that counts": mark(*m.current(crowdSet)), "of another item": {"change", zoneKey(0), "00"},
+	} {
+		marked[id] = true
+		if err := m.checkDisplaced(marked); err == nil || !strings.Contains(err.Error(), "and it did") {
+			t.Errorf("%s: %v", name, err)
+		}
+		delete(marked, id)
+	}
+	delete(marked, mark(m.displaced(crowdSet)[0]))
+	if err := m.checkDisplaced(marked); err == nil || !strings.Contains(err.Error(), "has no mark of it") {
+		t.Errorf("without one of the marks: %v", err)
+	}
+	// All the changes and deletions, to the end.
+	for life := 4; ; {
+		s := (&author{Rand: rand.New(rand.NewPCG(1, uint64(m.steps))), m: m, life: life}).crowd() //nolint:gosec // G115, G404: small, and any numbers serve
+		if s == nil {
+			break
+		}
+		simulate(m, s)
+	}
+	if len(m.received[crowdServer]) != crowdCount || len(m.received[crowdVoider]) != crowdVoids || m.paths[crowding] < 5 || m.paths[refilling] < 5 {
+		t.Errorf("%d changes and %d deletions: %d over the limit, %d with room again",
+			len(m.received[crowdServer]), len(m.received[crowdVoider]), m.paths[crowding], m.paths[refilling])
+	}
+}
+
 func TestTooFewInterruptionsInAPoint(t *testing.T) {
-	r := &runner{out: io.Discard, wanted: 5, perPoint: 1, total: 10}
-	if err := r.run(t.Context()); err == nil || !strings.Contains(err.Error(), "some point or path has less than 1") {
+	var out strings.Builder
+	r := &runner{out: &out, wanted: 5, perPoint: 1, total: 10}
+	if err := r.run(t.Context()); err == nil || !strings.Contains(err.Error(), "after 10 interruptions, some path has less than 1") {
 		t.Errorf("the error is %v", err)
+	}
+	// Of the points and of the parts of a transaction, which are up to the machine, it only tells.
+	for p := range partOfTransaction {
+		r.paths[p] = 1
+	}
+	out.Reset()
+	if err := r.run(t.Context()); err != nil {
+		t.Errorf("the error is %v", err)
+	}
+	if got, want := strings.Count(out.String(), "NOTE: 1 interruptions were looked for"), int(pointCount)-len(brief); got != want {
+		t.Errorf("%d points are told, and not %d:\n%s", got, want, out.String())
 	}
 	start := time.Now()
 	if pause(3 * time.Millisecond); time.Since(start) < 3*time.Millisecond {

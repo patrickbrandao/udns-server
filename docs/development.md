@@ -37,8 +37,8 @@ macOS or Linux, with:
 
 `make check` installs missing tools by itself, so `make tools` is optional. The tools are always those of `.tools/` in
 the working tree: `TOOLS_DIR` is refused (see below). `make check-selftest` works on a scratch copy, in a folder under
-`TMPDIR`, and never changes the repository; all its cases take about 50 minutes on an idle machine, and well over an
-hour on a loaded one (83 minutes measured). A case that fails prints the steps and the tests that failed (`FAIL
+`TMPDIR`, and never changes the repository; all its cases take well over an hour, and much more on a loaded
+machine. A case that fails prints the steps and the tests that failed (`FAIL
 [step]`, `--- FAIL`, `panic`) and the last lines of the output, and keeps the whole output in a file that it names, in
 a folder `udns-selftest-logs.<random>` under `TMPDIR` (or `/tmp`), which it never removes. The selftest passes only
 when it reaches its end: if it stops before (a syntax error, also from a change to the script while it runs), it fails
@@ -46,7 +46,7 @@ with `stopped before the last case`. To run some of them: `sh test/check/selftes
 what each proves, and `sh test/check/selftest.sh fmt hook-pass` runs only those, in the order of the list (the case
 `baseline`, a whole `make check` on the unchanged copy, runs only when named). The cases for the `containers` step
 also run alone, in about a minute: `sh test/check/selftest-containers.sh`; and so do the ones for `compare`, `crash`
-and `fuzz`, in about 20 minutes: `sh test/check/selftest-compare.sh`, or with a word of their names to run only some.
+and `fuzz`, in about 45 minutes: `sh test/check/selftest-compare.sh`, or with a word of their names to run only some.
 
 ## What `make check` runs
 
@@ -420,11 +420,11 @@ comes from the cache of Docker, which it never prunes.
   specs/005 needs, plus the zone of RFC 4592. A zone without data yet exists only in ours.
 - **Ours is the code of the product:** `server.Listen` and `server.NewResponder`, in the process of the program, over real
   sockets. The limit of equal answers is off, as in the others, and any line in its log fails.
-- **What is asked:** every name of the zones and the ones in `questions.txt`, with 18 types, in 4 ways: UDP without
-  EDNS, UDP with EDNS of 4096 and of 900 bytes, and TCP. Then the messages of `messages.go`, which are not ordinary
-  questions (other operations and classes, malformed ones), over UDP and TCP. Ours is also asked for type A over IPv6
-  (`::1`), and the answer has to be the one over IPv4. One zone has no file, `vast.test`, whose delegation has more
-  addresses than a message over TCP takes: `zone.go` makes it.
+- **What is asked:** every name of the zones and the ones in `questions.txt`, with 20 types, in 5 ways: UDP without
+  EDNS, UDP with EDNS of 4096 and of 900 bytes, TCP, and TCP with EDNS and `DO`. Then the messages of `messages.go`,
+  which are not ordinary questions (other operations and classes, malformed ones), over UDP and TCP. Ours is also
+  asked for type A over IPv6 (`::1`), and the answer has to be the one over IPv4. One zone has no file, `vast.test`,
+  whose delegation has more addresses than a message over TCP takes: `zone.go` makes it.
 - **What is compared:** whether there is an answer, the response code, each flag, the question, EDNS, and the records of
   each section as a set, with their TTL and data; the order only where it means something (aliases); and the case of the
   letters. An answer is in our favor only if it is equal, or if `accepted.go` has that very question.
@@ -437,12 +437,21 @@ what the others do in another way: ANY, letters, truncation, the rows of the tab
 each limit and with one more, and the additional section, where each set has to be whole, the one that the server has,
 and of a name that the answer leads to.
 
-**Our server has to answer the first time.** The client asks again when nothing comes, which would hide a server that
-loses messages or closes connections. So each time that ours is asked again counts: over TCP none may be, and over UDP
-up to 3 in the whole run (`allowedLosses` in `ask.go`). A late answer is waited for during 20 seconds, so a busy machine
-does not fail the step. Then `connections.go` sends many queries in one connection, one after the other and all at
-once, over IPv4 and IPv6: every answer has to come in it, and the server has to close it after `FORMERR`, and when the
-client has closed its side.
+**Our server has to answer the first time, once, and soon.** The client asks again when nothing comes, and leaves out a
+message that answers nothing that it waits for, which would hide a server that loses messages, closes connections or
+answers twice. So `ask.go` counts, for ours:
+
+- each time that it is asked again: none over TCP, and one over UDP in the whole run (`allowedLosses`), which no run
+  without a defect has needed. Over TCP, the message shows the answer that came before the connection was closed;
+- each message that no query waited for: there may be none;
+- the answers that take 2 seconds or more: up to 16 in the whole run, plus as many as the other servers had together
+  (`allowedSlow`), since in a busy machine they are slow too. One that takes 20 seconds counts as lost. The summary has
+  the longest wait of ours and of the others, and for which question.
+
+A connection without use has to be closed after 10 seconds, and not before: one with nothing sent, one after an
+answer, and one with a part of a query, over IPv4 and IPv6, while the questions go on. Then `connections.go` sends
+many queries in one connection, one after the other and all at once, over IPv4 and IPv6: every answer has to come in
+it, and the server has to close it after `FORMERR`, and when the client has closed its side.
 
 #### Accepted differences
 
@@ -455,6 +464,7 @@ another difference at the same name, and one of the list that no longer happens.
 | Chain of more than 8 CNAME: ours stops at 8, with NOERROR | BIND and NSD go further; Knot stops at 5 | specs/005; the client goes on from the last one (RFC 1034, section 5.2.2, sets no number) |
 | Loop of CNAME: NOERROR with the aliases | BIND: SERVFAIL | specs/005, as Knot and NSD |
 | Alias to a name in another zone of the same server: only the alias | NSD adds the target or the SOA of its zone; Knot the delegation, or NXDOMAIN when there is none | specs/005: only what is in the zone; the client trusts nothing else (RFC 2181, section 5.4.1) |
+| RRSIG and NSEC of a name that is an alias: the name has none | NSD answers with the alias, and follows it | RFC 4035, section 2.5: they are beside the CNAME; as BIND and Knot |
 | Name covered by a wildcard that only has names below it: NOERROR without data | BIND: NXDOMAIN | RFC 4592, sections 2.2.2 and 3.3.1 |
 | Delegation to a server that is in the zone and outside the delegation: with its addresses | BIND leaves them out | The addresses are there; only those inside are required (RFC 9471, section 2) |
 | Delegation whose addresses do not fit: `TC`, without any record | BIND and NSD send a part without `TC` | RFC 9471, section 3.1; without records in specs/005, so as not to amplify |
@@ -498,36 +508,53 @@ volume and the image at the end.
 
 The program starts another process, which opens a data folder and writes batches with `internal/store`, as the product
 does. It kills that process with `SIGKILL`, checks what is left, and starts the next one over the same folder, at least
-600 times. After 15 interruptions it goes on with a new folder; one in two begins with a database of schema version 1,
-which the first start has to copy and migrate.
+600 times. After 15 interruptions it goes on with a new folder; one in five begins with a full reserve, and half of the
+others with a database of schema version 1, which the first start has to copy and migrate.
 
 - **What is written:** edits of this server and batches of four others; sets of records of several zones at once, large
-  batches, zones, keys, accounts and tokens created, deleted and created again. The process also closes the store and
-  opens it again. The batches of the other servers include:
+  batches; zones, DNSSEC and TSIG keys, accounts, tokens and permissions created, deleted and created again; and servers
+  of the group. The process also closes the store and opens it again. The batches of the other servers include:
   - changes that lose to later ones, and batches that arrive after a later one of the same server;
   - the same zone or account created in two servers that did not know of each other, changed in a third one, and deleted
     in a fourth one, in any order: the changes that lost stay in reserve until the deletion comes;
+  - deletions and new creations of a zone, and of an account, with changes in reserve, which are void from then on;
+  - a CNAME with other sets at the same name, of which only the CNAME or the others are in use;
   - batches without a private part, and the same ones with it;
   - batches that are there already: old ones, and, after each interruption, the one that was being written.
-- **What is refused:** edits with right changes and a wrong one at the end, which must leave nothing behind.
+- **The full reserve:** an item keeps at most 256 changes in reserve, and the ones that do not fit are marked in the
+  history, to come back when a deletion makes room. The folders that begin like that go on with more changes of that item
+  and with those deletions (`crowd.go`).
+- **What is refused:** edits with right changes and a wrong one at the end, which must leave nothing behind. Only the
+  ones whose last item belongs to a zone that does not exist are refused after a part of them was written.
 - **What counts as confirmed:** the process says where it is through a pipe, and says that a batch is done only after
   `Commit` or `Apply` returned without an error. One that is done without any transaction committed fails the run, and so
   does a process that says nothing for 3 minutes.
 - **What is checked after each interruption,** in a copy, so that the next process starts over what the interruption
-  left: the store opens, with the same identity; each confirmed batch is in the history, with all its changes; the batch
-  in progress is there whole or not at all; the items, their versions, values and private parts are the ones that the
-  batches give, worked out by the program itself and not by the product (`test/crash/model.go`, from specs/007 and
-  specs/008); the tables have exactly the rows that the same rules give, also what only a later batch would show: the
-  changes in reserve, the private parts still to arrive, the last deletion of each zone and account, and the sets of
-  deleted zones; the last version seen is the one of the newest batch, so it did not go back; the zones in memory have
-  exactly what the database has; and `PRAGMA integrity_check` and `foreign_key_check` find nothing. The running process
+  left: the store opens, with the same identity; each confirmed batch is in the history; the batch in progress is
+  there whole or not at all; the items, their versions, values and private parts are the ones that the batches give,
+  worked out by the program itself and not by the product (`test/crash/model.go`, from specs/007 and specs/008); the
+  tables have exactly the rows that the same rules give, also what only a later batch would show: the changes in
+  reserve, the private parts still to arrive, the last deletion of each zone and account, and the sets of deleted
+  zones; the last version seen is the one of the newest batch, so it did not go back; the zones in memory have exactly
+  what the database has; and `PRAGMA integrity_check` and `foreign_key_check` find nothing. The running process
   compares its zones in memory with the database too, now and then.
+- **What is compared of the history:** of a batch, the server, the number, the version, the author, the source and the
+  time; of each change, in order, the operation, the item, the value, whether it has a private part, the creations of
+  the zone and the account, the previous value and version, and, in the deletion of a zone, the newest version seen of
+  it. The mark of the changes that did not fit the reserve has to be in all the ones that would be in a larger one, and
+  in none that is in the reserve or counts. The program does not know the clock of an edit of this server when the version
+  does not have it: then the time may be up to 10 minutes from when the edit was asked for.
 - **Where the process died:** the moment is drawn, and where it fell is measured afterwards: from the last thing that
   the process said, from the write-ahead log, from the state of the checkpoint and of the index of the log in
   `udns.db-shm`, and, during a start, from the copy of the database and the version of the schema. The summary has how
-  many interruptions fell in each point, and how many times each of the paths above was taken. With less than 5 in one
-  of them, the run goes on up to twice as many interruptions, and then fails; only three points that last
-  for a moment have no minimum: the recovery of the log, the end of a migration, and the end of the close.
+  many interruptions fell in each point, and how many times each of the paths above was taken, with one line for each
+  reason of a refusal.
+- **How many of each:** at least 5. In the second half of the run, the interruptions look for the points that have
+  less, and the run goes on up to twice as many interruptions until all have them. After that, a path with less than 5
+  fails the run, because the script alone decides it. A point does not, because it depends on how the machine shares
+  its time: the summary has a line `NOTE` for it, and for the interruptions that left a part of a transaction in the
+  log. Three points that last for a moment are not looked for: the recovery of the log, the end of a migration, and
+  the end of the close.
 - **The seed** is in the first line. `-seed` makes the same batches again, in the same order; the moments of the
   interruptions depend on the machine too. For 2000 interruptions:
   `sh scripts/check-cache.sh sh scripts/check-crash.sh .cache/check -n 2000`. On this machine, without Docker:
@@ -557,12 +584,21 @@ step. In `make check` these functions run only with their seeds and with the inp
   ([above](#the-caches-of-the-verification)). Removing it loses nothing but time.
 - **What fails:** an input that breaks the target, or that never ends. A target without any progress in its last 30
   seconds fails too, since the go command says that it passed when the time is over while an input is running.
-- **Memory:** a target whose processes take more than 1024 MiB together (`max_memory` in the script) is stopped and
-  fails: either it keeps memory, or an input takes too much, and specs/005 asks for a limit. The line of each target has
-  the most that it took: from 60 to 430 MiB on macOS in the time of `make check-full`, and up to 470 in the one of an
-  hour. The larger part is of the fuzzing itself, and does not depend on how busy the machine is. It is measured every 2
-  seconds, with `/proc` on Linux and `footprint` on macOS; without a measure, the target fails. What grows by less than
-  about 5 MiB in a second does not get to the limit in the time of `make check-full`, and may in a longer run.
+- **Memory that is kept:** after the time of each target, all its inputs run again in a single process, at least 1000
+  executions and then three times as many, and the heap in use at the end of both is compared, with the profile of
+  memory of Go. It may not grow by more than 128 bytes for each execution more (`max_kept` in the script); the line of each
+  target has the number: from 1 to 24 until now. While the target is fuzzed this cannot be seen, because the go command
+  starts its process again at each new input, and what it kept goes away with it. Only what the inputs reach, and what
+  Go allocates, is seen.
+- **Memory that is taken:** a target whose processes take more than 1024 MiB together (`max_memory`) fails: an input
+  takes too much, or it keeps a lot, and specs/005 asks for a limit. Its worker is ended in a way that makes the go
+  command save the input that was running, as any other that fails; when it was making another input smaller, it does
+  not, and the target goes on until the next time, up to 5 (`max_over`). The line of each target has the most that it
+  took: from 60 to 430 MiB on macOS in the time of `make check-full`, and up to 470 in the one of an hour. The larger
+  part is of the fuzzing itself, and does not depend on how busy the machine is. It is measured every half a second,
+  and more often above a quarter of the limit, with `/proc` on Linux and `footprint` on macOS; without a measure, the
+  target fails. A target that takes memory very fast goes over the limit by what it takes between two measures, which
+  is more in a busy machine.
 
 ### Tests on Linux
 
@@ -827,7 +863,8 @@ pinned in `web/package-lock.json`.
   [Interrupted writes](#interrupted-writes).
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
-  for longer, as the message says, so that the go command finds which input it is.
+  for longer, as the message says, so that the go command finds which input it is. When it keeps memory, the output has the
+  functions whose memory grew.
 - **ignored:** if the file must be versioned, add an exception with its full path at the end of `.gitignore` (with
   a leading slash) and of `.dockerignore` ([Docker](docker.md#building)), and add the line of `.dockerignore` to
   `wantDockerignore` ([The containers step](#the-containers-step)); inside a folder that Git ignores an exception

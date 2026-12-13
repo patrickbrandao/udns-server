@@ -65,7 +65,7 @@ func crash(ctx context.Context, args []string, out io.Writer, newCommand func(co
 	flags := flag.NewFlagSet("crash", flag.ContinueOnError)
 	flags.SetOutput(out)
 	flags.IntVar(&r.wanted, "n", 600, "how many `interruptions`")
-	flags.IntVar(&r.perPoint, "min", 5, "the least `times` for each point and each path of the summary; there are up to twice as many interruptions to get there")
+	flags.IntVar(&r.perPoint, "min", 5, "the least `times` for each point and each path of the summary; there are up to twice as many interruptions to get there, and only a path with less fails")
 	flags.Uint64Var(&r.seed, "seed", 0, "the `seed` of the steps and of the delays; 0 draws one")
 	dir := flags.String("dir", "", "the `folder` for the data folders (default: the one for temporary files)")
 	flags.StringVar(&r.keep, "keep", "", "the `folder` that gets the data folder of a failure")

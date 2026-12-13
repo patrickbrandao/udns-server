@@ -109,6 +109,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - `make check-full` notices a server that has to be asked again, closes a connection too soon or too late, or sends an
   answer of a byte more or less than each limit, over IPv4 and IPv6; and a fuzz target whose processes take more than
   1 GiB of memory.
+- It also notices a server that answers twice or takes long to answer, `DO` missing over TCP, and a fuzz target that keeps
+  a little memory at each execution; and it compares, after each interrupted write, the source, the time and the previous
+  values in the history, permissions, TSIG keys, servers of the group, sets without effect and a full reserve. Long
+  fuzzing refuses to run with a Go cache that is not the one of the verification, instead of removing files there.
 - `make image` compiles the binaries as `make dist` does, outside the build cache of Docker, and prints the SHA-256 of
   each one, read back from the image. No variable of the environment changes the binaries of `make dist` and `make image`
   any more: only the ones that `make check` keeps reach them. The folder that a killed run left in `.cache/` is removed

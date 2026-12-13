@@ -33,6 +33,9 @@ var tables = []table{
 	{"dropped_rrset", "'rrset', zone, name, type, '', ''", true, []string{"value", "zone_created", "dropped"}},
 }
 
+// marks reads the changes of the history with the mark of checkDisplaced.
+var marks = table{"change", "kind, zone, name, type, account, id", true, []string{"displaced"}}
+
 // rowID says which row of a table it is. The version is empty when an item has only one row.
 type rowID struct {
 	table   string
@@ -63,7 +66,7 @@ func (m *model) rows() map[rowID][]string {
 	for k := range m.facts {
 		f := m.current(k)
 		if k.Kind == store.KindRRset {
-			out[rowID{"rrset", k, ""}] = []string{f.version.String(), f.Value.stored(), f.Created.Zone.String(), "1"}
+			out[rowID{"rrset", k, ""}] = []string{f.version.String(), f.Value.stored(), f.Created.Zone.String(), flag(m.active(k))}
 		} else {
 			items[k] = true
 		}
@@ -176,7 +179,7 @@ func (t *table) read(ctx context.Context, db *sql.DB) (map[rowID][]string, error
 		texts := make([]string, len(columns))
 		for i, name := range t.columns {
 			switch name {
-			case "value", "private_missing", "private IS NOT NULL", "active":
+			case "value", "private_missing", "private IS NOT NULL", "active", "displaced":
 				texts[i] = string(columns[i])
 			default: // a version
 				texts[i] = fmt.Sprintf("%x", []byte(columns[i]))
@@ -193,6 +196,19 @@ func nameOf(b []byte) string {
 	labels := strings.Split(string(b), "\x00")
 	slices.Reverse(labels)
 	return strings.Join(labels[1:], ".") + strings.Repeat(".", min(1, len(b)))
+}
+
+func compareDisplaced(ctx context.Context, db *sql.DB, m *model) error {
+	rows, err := marks.read(ctx, db)
+	if err != nil {
+		return fmt.Errorf("read the table change: %w", err)
+	}
+	maps.DeleteFunc(rows, func(_ rowID, columns []string) bool { return columns[0] == "0" })
+	marked := map[rowID]bool{}
+	for id := range rows {
+		marked[id] = true
+	}
+	return m.checkDisplaced(marked)
 }
 
 // compareOrigins compares what counts as received from each server: the summary, and the number of the

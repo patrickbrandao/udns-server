@@ -10,7 +10,7 @@ import (
 //go:embed questions.txt
 var questionFile string
 
-// typeNames has the types that are asked for: the ones that users can edit, one that the server
+// typeNames has the types that are asked for: the ones that users can edit, some that the server
 // makes, a number without a name and ANY.
 var typeNames = []struct {
 	number uint16
@@ -18,8 +18,8 @@ var typeNames = []struct {
 }{
 	{typeA, "A"}, {typeAAAA, "AAAA"}, {257, "CAA"}, {typeCNAME, "CNAME"}, {typeDS, "DS"}, {typeHTTPS, "HTTPS"},
 	{typeMX, "MX"}, {typeNS, "NS"}, {typePTR, "PTR"}, {typeSOA, "SOA"}, {typeSRV, "SRV"}, {44, "SSHFP"},
-	{typeSVCB, "SVCB"}, {52, "TLSA"}, {typeTXT, "TXT"}, {48, "DNSKEY"}, {65400, "TYPE65400"},
-	{typeANY, "ANY"},
+	{typeSVCB, "SVCB"}, {52, "TLSA"}, {typeTXT, "TXT"}, {46, "RRSIG"}, {47, "NSEC"}, {48, "DNSKEY"},
+	{65400, "TYPE65400"}, {typeANY, "ANY"},
 }
 
 func typeText(t uint16) string {
@@ -47,6 +47,7 @@ var modes = []mode{
 	{name: "edns", network: "udp", flags: flagRD, edns: true, size: 4096, do: true, most: 1232},
 	{name: "edns-900", network: "udp", edns: true, size: 900, most: 900},
 	{name: "tcp", network: "tcp", edns: true, size: 1232, most: 65535},
+	{name: "tcp-do", network: "tcp", flags: flagRD, edns: true, size: 4096, do: true, most: 65535},
 }
 
 // question is a question in one mode.

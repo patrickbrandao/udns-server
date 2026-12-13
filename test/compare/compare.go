@@ -51,11 +51,13 @@ type comparison struct {
 	messages  []rawMessage
 	letters   map[string]bool     // the names of the zones, as they are written there
 	addresses map[string][]string // the sets of addresses of the zones, as in zoneAddresses
-	lost      *losses
+	tally     *tally              // of our server
+	theirs    *tally              // of the others
 	workers   int
 	patience  time.Duration
 	// ourPatience is the patience with our server.
 	ourPatience time.Duration
+	slow        time.Duration // slowAnswer
 	attempts    int
 	grace       time.Duration // for an answer that should not come
 	idle        time.Duration // serverIdle, for the connections of connections.go
@@ -88,13 +90,19 @@ type worker struct {
 func (w *worker) client(t *target, address string) *client {
 	c := w.clients[address]
 	if c == nil {
-		c = &client{address: address, patience: w.c.patience, attempts: w.c.attempts}
+		c = &client{address: address, patience: w.c.patience, attempts: w.c.attempts, slow: w.c.slow, tally: w.c.theirs}
 		if t == &w.c.ours {
-			c.patience, c.lost = w.c.ourPatience, w.c.lost
+			c.patience, c.tally = w.c.ourPatience, w.c.tally
 		}
 		w.clients[address] = c
 	}
 	return c
+}
+
+// plain returns a query that every server answers.
+func (w *worker) plain() []byte {
+	w.id++
+	return (&query{id: w.id, name: []byte("\x03www\x07example\x00"), typ: typeA, class: classIN}).pack()
 }
 
 // run does the comparison. It stops at the first server that does not answer a question: one that
@@ -115,14 +123,14 @@ func (c *comparison) run(ctx context.Context) *result {
 				defer mu.Unlock()
 				f(res)
 			}}
-			defer func() {
-				for _, cl := range w.clients {
-					cl.close()
-				}
-			}()
 			for j := range jobs {
 				if err := j(ctx, w); err != nil {
 					cancel(err)
+				}
+			}
+			for address, cl := range w.clients {
+				if err := cl.finish(ctx, w.plain()); err != nil {
+					cancel(fmt.Errorf("the server at %s: %w", address, err))
 				}
 			}
 		})
@@ -145,6 +153,13 @@ func (c *comparison) run(ctx context.Context) *result {
 	slices.SortStableFunc(res.differences, func(a, b difference) int {
 		return strings.Compare(a.String(), b.String())
 	})
+	for _, text := range c.tally.strays {
+		res.broken = append(res.broken, c.ours.name+": "+text)
+	}
+	if most := allowedSlow + c.theirs.slow; c.tally.slow > most {
+		res.broken = append(res.broken, fmt.Sprintf("%s: %d answers took %v or more, and %d is the most: %d, and the %d of the other servers",
+			c.ours.name, c.tally.slow, c.slow, most, allowedSlow, c.theirs.slow))
+	}
 	slices.Sort(res.broken)
 	return res
 }
@@ -217,12 +232,7 @@ func (c *comparison) message(raw *rawMessage, network string) job {
 		w.id++
 		msg := slices.Clone(raw.bytes)
 		binary.BigEndian.PutUint16(msg, w.id)
-		w.id++
-		wire, err := packName("www.example.")
-		if err != nil {
-			return err
-		}
-		after := (&query{id: w.id, name: wire, typ: typeA, class: classIN}).pack()
+		after := w.plain()
 		ask := func(t *target) (*message, error) {
 			grace := c.grace
 			if t == &c.ours && raw.want != dropped {

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
+	"sync"
 	"time"
 )
 
@@ -167,4 +169,94 @@ func (c *comparison) checkAnswer(wrong *complaints, b []byte, waiting map[uint16
 // appendFramed adds a message with its length, as TCP has it.
 func appendFramed(out, msg []byte) []byte {
 	return append(binary.BigEndian.AppendUint16(out, uint16(len(msg)&0xffff)), msg...)
+}
+
+// pause is a connection whose client stops, in which the server closes it for that alone.
+type pause struct {
+	name string
+	// queries are asked, and answered, before it, and then comes rest, which is not a whole message.
+	queries int
+	rest    []byte
+}
+
+// pauses has the connections that get to the limit of time of the server in the ways that a client may stop: a
+// byte now and then does not start the time again.
+func pauses(msg []byte) []pause {
+	framed := appendFramed(nil, msg)
+	return []pause{
+		{name: "nothing sent"},
+		{name: "a query answered", queries: 1},
+		{name: "a query answered, and a part of another one", queries: 1, rest: framed[:len(framed)/2]},
+	}
+}
+
+// idleConnections stops asking in some connections with our server, over IPv4 and IPv6, and returns what
+// is wrong: the server has to close each one after being idle for serverIdle, and not before.
+func (c *comparison) idleConnections(ctx context.Context) ([]string, error) {
+	msg := (&query{id: 1, name: []byte("\x03www\x07example\x00"), typ: typeA, class: classIN}).pack()
+	var (
+		mu     sync.Mutex
+		wg     sync.WaitGroup
+		broken []string
+		failed error
+	)
+	for _, p := range pauses(msg) {
+		for _, address := range []string{c.ours.address, c.ours.six} {
+			wg.Go(func() {
+				wrong, err := c.pause(ctx, &p, address, msg)
+				mu.Lock()
+				defer mu.Unlock()
+				where := fmt.Sprintf("%s: a connection without use, %s, at %s", c.ours.name, p.name, address)
+				if err != nil {
+					failed = fmt.Errorf("%s: %w", where, err)
+				}
+				for _, w := range wrong {
+					broken = append(broken, where+": "+w)
+				}
+			})
+		}
+	}
+	wg.Wait()
+	slices.Sort(broken)
+	return broken, failed
+}
+
+func (c *comparison) pause(ctx context.Context, p *pause, address string, msg []byte) ([]string, error) {
+	d := net.Dialer{Timeout: c.ourPatience}
+	// The server counts from a moment after this one, so it closes nothing sooner.
+	start := time.Now()
+	conn, err := d.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.Close() }()
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
+
+	var wrong complaints
+	for range p.queries {
+		start = time.Now()
+		if err = send(conn, "tcp", msg); err == nil {
+			_, err = receive(conn, "tcp", start.Add(c.ourPatience), nil)
+		}
+		if err != nil {
+			wrong.add(true, "no answer: %v", err)
+			return wrong, ctx.Err()
+		}
+	}
+	if len(p.rest) > 0 {
+		if _, err := conn.Write(p.rest); err != nil {
+			return nil, err
+		}
+	}
+	b, err := receive(conn, "tcp", start.Add(c.idle+c.ourPatience), nil)
+	took := time.Since(start)
+	switch {
+	case err == nil:
+		wrong.add(true, "one more answer: %x", b)
+	case isTimeout(err):
+		wrong.add(true, "still open after %v, and the server closes it after %v", took.Round(time.Millisecond), c.idle)
+	default:
+		wrong.add(took < c.idle, "closed after %v, and not %v", took.Round(time.Millisecond), c.idle)
+	}
+	return wrong, ctx.Err()
 }

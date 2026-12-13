@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -68,17 +69,27 @@ var pointNames = [pointCount]string{
 var brief = map[point]bool{upgradeEnd: true, recoveryDuring: true, closeEnd: true}
 
 // path is something that the script makes happen, or that an interruption finds, and that has to be
-// there as often as each point: without it, a part of the product is not tested.
+// there as often as each point: without it, a part of the product is not tested. All but the last one depend on
+// the script alone, and a run without enough of them fails.
 type path int
 
 const (
 	receivedAgain path = iota
 	broughtPrivate
-	refusedEdit
 	outOfOrder
+	editOld
+	editWaiting
+	editLate
+	zoneReserve
+	accountReserve
+	zoneWithLinks
+	accountWithLinks
+	crowding
+	refilling
 	withReserve
 	withMissing
 	withDropped
+	withoutEffect
 	partOfTransaction
 	pathCount
 )
@@ -86,13 +97,25 @@ const (
 var pathNames = [pathCount]string{
 	receivedAgain:     "batches received again",
 	broughtPrivate:    "of them, with a private part that was missing",
-	refusedEdit:       "edits refused, as they had to be",
 	outOfOrder:        "batches that arrived after a later one of the same server",
+	editOld:           "edits refused because an item changed after it was read",
+	editWaiting:       "edits refused because a private part had not arrived",
+	editLate:          "edits refused after a part of them was written",
+	zoneReserve:       "deletions or new creations of a zone that voided changes in reserve",
+	accountReserve:    "the same, of an account",
+	zoneWithLinks:     "deletions or new creations of a zone with TSIG keys or permissions",
+	accountWithLinks:  "the same, of an account",
+	crowding:          "batches with a change of an item whose reserve had no more room",
+	refilling:         "deletions that made room in a full reserve, with changes to come back to it",
 	withReserve:       "interruptions with changes in reserve in the database",
 	withMissing:       "interruptions with a private part still to arrive",
 	withDropped:       "interruptions with sets of deleted zones in the history",
+	withoutEffect:     "interruptions with a set that lost to an incompatible one of its name",
 	partOfTransaction: "interruptions that left a part of a transaction in the write-ahead log",
 }
+
+// refusals has the path of each reason for refusing an edit.
+var refusals = map[string]path{refusedOld: editOld, refusedWaiting: editWaiting, refusedLate: editLate}
 
 // target is what an interruption aims at; see runner.drive.
 type target int
@@ -107,8 +130,16 @@ const (
 	targetCount
 )
 
-// oldEvery is how often a data folder begins with a database of an older schema.
-const oldEvery = 2
+// oldEvery is how often a data folder begins with a database of an older schema, and crowdEvery how often it begins
+// with a full reserve, which is never one of those: see makeCrowd.
+const (
+	oldEvery   = 2
+	crowdEvery = 5
+)
+
+func startsOld(number int) bool { return number%oldEvery == 0 && !startsCrowded(number) }
+
+func startsCrowded(number int) bool { return number%crowdEvery == crowdEvery-1 }
 
 // maxCheckpointSteps is how many steps may go by until one of them makes SQLite take the log to
 // the database; after that, the one of the close serves.
@@ -123,7 +154,7 @@ type runner struct {
 	keep       string                                  // gets the data folder of a failure, when not empty
 	seed       uint64
 	wanted     int           // interruptions
-	perPoint   int           // the least in each point and each path, or the run fails
+	perPoint   int           // the least in each path, or the run fails, and in each point: see lacking
 	perLife    int           // interruptions of the same data folder
 	patience   time.Duration // the one of the writers, when not zero
 
@@ -134,6 +165,7 @@ type runner struct {
 	total   int
 	stops   int // clean ones
 	steps   int
+	crowdID store.ServerID // of the folder of makeCrowd, when it was made
 }
 
 // life is a data folder, from its creation on.
@@ -159,10 +191,9 @@ func (r *runner) run(ctx context.Context) error {
 	r.typical = map[string]time.Duration{}
 	for number := 1; !r.enough(); number++ {
 		if r.total >= 2*r.wanted {
-			r.report(time.Since(start))
-			return fmt.Errorf("after %d interruptions, some point or path has less than %d; see above", r.total, r.perPoint)
+			break
 		}
-		l := &life{number: number, dir: filepath.Join(r.dir, fmt.Sprintf("life-%d", number)), m: newModel(), seen: map[string]bool{}, old: number%oldEvery == 0}
+		l := &life{number: number, dir: filepath.Join(r.dir, fmt.Sprintf("life-%d", number)), m: newModel(), seen: map[string]bool{}, old: startsOld(number)}
 		err := r.live(ctx, l)
 		if ctx.Err() != nil {
 			// What was going on failed because of that, and the folder has nothing to look for.
@@ -171,22 +202,93 @@ func (r *runner) run(ctx context.Context) error {
 		if err != nil {
 			return r.failure(l, err)
 		}
+		for p, n := range l.m.paths {
+			r.paths[p] += n
+		}
 		if err := os.RemoveAll(l.dir); err != nil {
 			return err
 		}
 	}
 	r.report(time.Since(start))
+	if slices.Min(r.paths[:partOfTransaction]) < r.perPoint {
+		return fmt.Errorf("after %d interruptions, some path has less than %d; see above", r.total, r.perPoint)
+	}
 	return nil
 }
 
 // enough reports whether there were interruptions enough, in all, in each point and of each path.
 func (r *runner) enough() bool {
+	return r.total >= r.wanted && slices.Min(r.paths[:]) >= r.perPoint && len(r.lacking()) == 0
+}
+
+// lacking returns the points with too few interruptions, and partOfTransaction as the one where it happens. How many
+// there are depends on how the machine shares its time, so in the second half of a run the interruptions
+// look for them (seek), and when they are not found the report says it and the run passes: a point that
+// was not reached is no defect of the product.
+func (r *runner) lacking() (out []point) {
 	for i, n := range r.points {
-		if n < r.perPoint && !brief[point(i)] {
-			return false
+		if p := point(i); n < r.perPoint && !brief[p] || p == duringCommit && r.paths[partOfTransaction] < r.perPoint {
+			out = append(out, p)
 		}
 	}
-	return r.total >= r.wanted && slices.Min(r.paths[:]) >= r.perPoint
+	return out
+}
+
+// aims says how to get to each point: the target and, for the ones of a start, the part of it.
+var aims = [pointCount]struct {
+	target     target
+	from, upTo float64
+}{
+	firstStart:       {aimStart, 0, 0.5},
+	firstSchema:      {aimStart, 0.3, 1},
+	upgradeCopy:      {aimStart, 0, 0.5},
+	upgradeMigration: {aimStart, 0.4, 1},
+	upgradeEnd:       {aimStart, 0.7, 1},
+	recoveryBefore:   {aimStart, 0, 0.2},
+	recoveryDuring:   {aimStart, 0.2, 0.8},
+	recoveryAfter:    {aimStart, 0.6, 1},
+	cleanStart:       {aimStart, 0, 1},
+	betweenWrites:    {target: aimIdle},
+	beforeCommit:     {target: aimWrite},
+	duringCommit:     {target: aimCommit},
+	afterRecord:      {target: aimCommit},
+	writeCheckpoint:  {target: aimCheckpoint},
+	closeStart:       {target: aimClose},
+	closeCheckpoint:  {target: aimClose},
+	closeEnd:         {target: aimClose},
+}
+
+// reachable reports whether the next interruption of a life may be at a point.
+func (l *life) reachable(p point) bool {
+	switch p {
+	case firstStart, firstSchema:
+		return !l.started && !l.old
+	case upgradeCopy, upgradeMigration, upgradeEnd:
+		return !l.started && l.old
+	case recoveryBefore, recoveryDuring, recoveryAfter:
+		return l.started && !l.stopped
+	case cleanStart:
+		return l.stopped
+	}
+	return l.started
+}
+
+// seek returns a point to look for, if there is any that the life can get to.
+func (r *runner) seek(l *life) (p point, ok bool) {
+	if r.total < r.wanted/2 || r.total < r.wanted && r.plan.IntN(2) == 0 {
+		return 0, false
+	}
+	points := slices.DeleteFunc(r.lacking(), func(p point) bool { return !l.reachable(p) })
+	if len(points) == 0 {
+		return 0, false
+	}
+	return points[r.plan.IntN(len(points))], true
+}
+
+// needsNewLife reports whether all that is missing is in the first start of a folder.
+func (r *runner) needsNewLife() bool {
+	lacking := r.lacking()
+	return r.total >= r.wanted && len(lacking) > 0 && slices.Max(lacking) <= upgradeEnd && slices.Min(r.paths[:]) >= r.perPoint
 }
 
 // live makes the interruptions of a life, each one over what the one before left.
@@ -200,7 +302,15 @@ func (r *runner) live(ctx context.Context, l *life) error {
 			return fmt.Errorf("make a database of the older schema: %w", err)
 		}
 	}
-	for before := r.total; r.total < before+min(r.perLife, r.wanted); {
+	if startsCrowded(l.number) {
+		var err error
+		if l.local, err = r.makeCrowd(ctx, l.dir); err != nil {
+			return fmt.Errorf("make a database with a full reserve: %w", err)
+		}
+		l.m, l.started, l.stopped = crowdModel(l.local), true, true
+		l.checked = len(l.m.done)
+	}
+	for before := r.total; r.total < before+min(r.perLife, r.wanted) && (r.total == before || !r.needsNewLife()); {
 		if err := r.round(ctx, l); err != nil {
 			return err
 		}
@@ -272,17 +382,23 @@ func (r *runner) look(m *model) {
 
 // has returns the paths that can be seen in what the database has to have.
 func (m *model) has() (out []path) {
-	for k := range m.facts {
-		if len(m.reserve(k)) > 0 {
-			out = append(out, withReserve)
-			break
-		}
+	if len(m.reserved()) > 0 {
+		out = append(out, withReserve)
 	}
 	if len(m.waiting()) > 0 {
 		out = append(out, withMissing)
 	}
-	if len(m.dropped) > 0 {
-		out = append(out, withDropped)
+	for id := range m.dropped {
+		if id.key.Zone != crowdSet.Zone {
+			out = append(out, withDropped)
+			break
+		}
+	}
+	for k := range m.facts {
+		if k.Type == dns.TypeCNAME && !m.allActive(k) {
+			out = append(out, withoutEffect)
+			break
+		}
 	}
 	return out
 }
@@ -370,6 +486,10 @@ func (r *runner) drive(ctx context.Context, p *process, l *life) error {
 	if l.stopped || !l.started && r.plan.IntN(10) > 0 {
 		aim = aimStart // there are few starts of these kinds
 	}
+	sought, seeking := r.seek(l)
+	if seeking {
+		aim = aims[sought].target
+	}
 	if _, known := r.typical[startName(l)]; !known && aim == aimStart {
 		aim = aimIdle // to know how long it takes
 	}
@@ -384,6 +504,9 @@ func (r *runner) drive(ctx context.Context, p *process, l *life) error {
 			part = math.Pow(part, 6)
 		case 1:
 			part = (1 + part) / 2
+		}
+		if seeking {
+			part = aims[sought].from + r.plan.Float64()*(aims[sought].upTo-aims[sought].from)
 		}
 		r.wait(startName(l), part)
 		return p.kill(each)
@@ -467,6 +590,7 @@ func (r *runner) ask(p *process, l *life, mark string, each func(event) error) e
 		}
 		if l.pending.Origin == 0 {
 			l.m.passed()
+			l.pending.Asked = uint64(time.Now().UnixMilli())
 		}
 		if err := p.send(command{Step: l.pending}); err != nil {
 			return err
@@ -537,7 +661,6 @@ func (r *runner) heard(p *process, l *life, e event) error {
 		l.m.apply(l.pending, store.Version{}, l.local)
 		l.pending = nil
 		r.steps++
-		r.paths[refusedEdit]++
 	case markDone:
 		if !p.asked {
 			return fmt.Errorf("the store confirmed %s, and no transaction was committed for it", l.pending.what())
@@ -559,7 +682,6 @@ func (r *runner) heard(p *process, l *life, e event) error {
 		if !p.checkpointAt.IsZero() {
 			r.learn("checkpoint", e.at.Sub(p.checkpointAt))
 		}
-		r.take(l.m, l.pending)
 		l.m.apply(l.pending, version, l.local)
 		l.pending = nil
 		r.steps++
@@ -568,18 +690,6 @@ func (r *runner) heard(p *process, l *life, e event) error {
 	}
 	p.since = e.at
 	return nil
-}
-
-// take counts the paths of a step that is about to be in the model.
-func (r *runner) take(m *model, s *step) {
-	if s.Again {
-		r.paths[receivedAgain]++
-		if m.brings(s) != nil {
-			r.paths[broughtPrivate]++
-		}
-	} else if _, highest := m.summary(s.Origin); s.Seq != 0 && s.Seq < highest {
-		r.paths[outOfOrder]++
-	}
 }
 
 // startName is the name of the next start of a life, for learn: they take different times.
@@ -666,6 +776,9 @@ func (r *runner) report(took time.Duration) {
 	}
 	for i, n := range r.paths {
 		say("%5d  %s", n, pathNames[i])
+	}
+	for _, p := range r.lacking() {
+		say("NOTE: %d interruptions were looked for, and did not come, here: %s", r.perPoint, pointNames[p])
 	}
 }
 

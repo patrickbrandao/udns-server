@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -25,42 +26,103 @@ const (
 
 // allowedLosses is how many times our server may be asked again, in the whole comparison. Over TCP
 // nothing is lost, so one time is a defect: a connection that it closed, or an answer that did not
-// come. Over UDP, inside one machine, the few are for a system without memory for the sockets.
-var allowedLosses = map[string]int{"tcp": 0, "udp": 3}
+// come. Over UDP, inside one machine, the one is for a system without memory for the sockets: no run
+// without a defect has needed it.
+var allowedLosses = map[string]int{"tcp": 0, "udp": 1}
+
+// An answer that takes more than slowAnswer is a slow one. Of ours there may be allowedSlow, two for each
+// worker, since all of them wait when the machine stops for a while, and as many more as the other servers
+// had together: in a machine that is busy all the time, they are slow too.
+const (
+	slowAnswer  = 2 * time.Second
+	allowedSlow = 16
+)
 
 // errLost means that our server was asked again more times than it may be.
 var errLost = errors.New("asked again")
 
-// losses counts the times that our server was asked again, of all the clients. Without it, a server
-// that closes every connection after one answer, or that loses some of the messages, would look
-// like any other, because the client asks again until it has an answer.
-type losses struct {
-	mu sync.Mutex
-	n  map[string]int
+// tally counts what the answers do not show, of all the clients of our server, or of all the ones of the
+// others. Without it, a server that closes every connection after one answer, that loses some of
+// the messages, or that answers twice, would look like any other, because the client asks again
+// until it has an answer, and looks for the one of its query.
+type tally struct {
+	limited bool // of our server: the others may do as they want
+
+	mu      sync.Mutex
+	lost    map[string]int // times that a server was asked again, by network
+	strays  []string       // the messages that no query waited for
+	slow    int
+	longest time.Duration
+	slowest string // what took the longest
 }
 
-// add counts one more, with its reason, and returns an error when there are too many.
-func (l *losses) add(network string, reason error) error {
-	if l == nil { // of another server, which may do as it wants
+// lose counts one more, with its reason, and returns an error when there are too many.
+func (t *tally) lose(network string, reason error) error {
+	if !t.limited {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.n == nil {
-		l.n = make(map[string]int)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.lost == nil {
+		t.lost = make(map[string]int)
 	}
-	l.n[network]++
-	if l.n[network] <= allowedLosses[network] {
+	t.lost[network]++
+	if t.lost[network] <= allowedLosses[network] {
 		return nil
 	}
-	return fmt.Errorf("%w over %s, %d in all, and %d is the most: %w", errLost, network, l.n[network], allowedLosses[network], reason)
+	return fmt.Errorf("%w over %s, %d in all, and %d is the most: %w", errLost, network, t.lost[network], allowedLosses[network], reason)
 }
 
-func (l *losses) of(network string) int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.n[network]
+// stray counts a message that came and answers nothing that was waited for: the second answer to the same
+// query, or one that has another identifier.
+func (t *tally) stray(network string, b []byte) {
+	if !t.limited {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.strays = append(t.strays, fmt.Sprintf("over %s, a message that no query waited for:\n%s", network, indent(textOf(b))))
 }
+
+// waited counts the time that an answer took.
+func (t *tally) waited(took, slow time.Duration, network string, b []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if took >= slow {
+		t.slow++
+	}
+	if took > t.longest {
+		t.longest, t.slowest = took, questionOf(b)+" over "+network
+	}
+}
+
+func (t *tally) of(network string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lost[network]
+}
+
+// textOf returns a message in text, or in hexadecimal when it cannot be read.
+func textOf(b []byte) string {
+	m, err := readMessage(b)
+	if err != nil {
+		return fmt.Sprintf("%v: %x", err, b)
+	}
+	return fmt.Sprintf("identifier %d, %s: %s", m.id, questionOf(b), m)
+}
+
+// questionOf returns the name and the type of the question of a message.
+func questionOf(b []byte) string {
+	m, err := readMessage(b)
+	if err != nil || len(m.question) < 5 {
+		return "a message without a question"
+	}
+	end := len(m.question) - 4
+	return nameText(m.question[:end]) + " " + typeText(binary.BigEndian.Uint16(m.question[end:]))
+}
+
+// formErr is the response code after which our server closes a connection (specs/005).
+const formErr = 1
 
 // errNoAnswer means that a server did not answer a query, however many times it was asked.
 var errNoAnswer = errors.New("no answer")
@@ -70,11 +132,13 @@ type client struct {
 	address  string
 	patience time.Duration
 	attempts int
-	lost     *losses // of our server; nil for the others
+	slow     time.Duration // slowAnswer
+	tally    *tally
 	udp, tcp net.Conn
 	// sent is when the last message went over tcp, or when it was opened, and used is the same for
 	// the message before that one.
 	used, sent time.Time
+	last       []byte // the last answer in the connection over TCP
 	buf        []byte
 }
 
@@ -101,7 +165,7 @@ func (c *client) conn(ctx context.Context, network string) (net.Conn, error) {
 	if *p == nil {
 		if network == "tcp" {
 			now := time.Now()
-			c.used, c.sent = now, now
+			c.used, c.sent, c.last = now, now, nil
 		}
 		d := net.Dialer{Timeout: c.patience}
 		conn, err := d.DialContext(ctx, network, c.address)
@@ -181,7 +245,10 @@ func (c *client) ask(ctx context.Context, network string, msg []byte) ([]byte, e
 		// c.used, so it closes none before this.
 		idle := network == "tcp" && !isTimeout(err) && time.Since(c.used) >= serverIdle
 		if !idle {
-			if err := c.lost.add(network, err); err != nil {
+			if network == "tcp" && !isTimeout(err) && c.last != nil {
+				err = fmt.Errorf("%w, in a connection that had this answer before:\n%s", err, indent(textOf(c.last)))
+			}
+			if err := c.tally.lose(network, err); err != nil {
 				return nil, err
 			}
 		}
@@ -198,81 +265,142 @@ func (c *client) try(ctx context.Context, network string, msg []byte) ([]byte, e
 	if network == "tcp" {
 		c.used, c.sent = c.sent, time.Now()
 	}
+	start := time.Now()
 	if err := send(conn, network, msg); err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(c.patience)
+	deadline := start.Add(c.patience)
 	for {
 		b, err := receive(conn, network, deadline, c.buffer())
 		if err != nil {
 			return nil, err
 		}
 		if answers(b, msg) {
+			c.tally.waited(time.Since(start), c.slow, network, b)
+			if network == "tcp" {
+				c.last = b
+			}
 			return b, nil
 		}
+		c.tally.stray(network, b)
 	}
+}
+
+// settle asks one more query, which always has an answer, so that a second answer to the one before
+// it is seen. It is msg with another identifier.
+func (c *client) settle(ctx context.Context, network string, msg []byte) error {
+	msg = bytes.Clone(msg)
+	msg[0] ^= 0x80
+	_, err := c.ask(ctx, network, msg)
+	return err
+}
+
+// finish settles every connection that is open, and closes them.
+func (c *client) finish(ctx context.Context, msg []byte) (err error) {
+	for _, network := range []string{"udp", "tcp"} {
+		if *c.slot(network) != nil && c.tally.limited && err == nil {
+			err = c.settle(ctx, network, msg)
+		}
+	}
+	c.close()
+	return err
 }
 
 // probe sends a message that a server may not answer, and returns nil when it does not. After it
 // goes probe, a query that always has an answer: with that one, the server has seen the message,
 // and only then is there a wait for an answer that is late. It is done several times before
-// saying that there is none.
+// saying that there is none. Our server has to answer both, and only once, or to close the connection
+// after FORMERR (specs/005).
 func (c *client) probe(ctx context.Context, network string, msg, after []byte, grace time.Duration) ([]byte, error) {
 	var last error
-	seen := 0
+	// How many times there was no answer, and how many of them may be of this side: what the server did not read
+	// makes its system break the connection, and then the one of this side may throw away an answer that came before.
+	seen, broken := 0, 0
 	defer c.drop(network) // a server may close a connection, or keep it in a state of its own
 	for range c.attempts {
 		c.drop(network)
 		b, closed, err := c.probeOnce(ctx, network, msg, after, grace)
 		switch {
-		case b != nil && seen > 0: // the first one was lost, or its answer was
-			return b, c.lost.add(network, errNoAnswer)
-		case b != nil:
+		case b != nil && seen > broken: // the first one was lost, or its answer was
+			return b, c.tally.lose(network, errNoAnswer)
+		case b != nil && closed && !ends(network, b):
+			return b, c.tally.lose(network, fmt.Errorf("the connection was closed after an answer that is not FORMERR: %w", err))
+		case b != nil && (closed || !c.tally.limited):
 			return b, nil
+		case b != nil && ends(network, b):
+			return b, c.tally.lose(network, fmt.Errorf("the connection was not closed after FORMERR: %w", err))
+		case b != nil && err != nil:
+			return b, c.tally.lose(network, fmt.Errorf("the query after the message: %w", err))
+		case b != nil:
+			return b, c.settle(ctx, network, after)
 		case ctx.Err() != nil:
 			return nil, ctx.Err()
 		case err != nil && !closed:
 			last = err
-			if err := c.lost.add(network, err); err != nil {
+			if err := c.tally.lose(network, err); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		if seen++; seen == 2 {
+		if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+			broken++
+		}
+		if seen++; seen-broken == 2 {
 			return nil, nil
 		}
+	}
+	if seen > 0 && last == nil {
+		return nil, nil
 	}
 	return nil, fmt.Errorf("%w over %s to the query after it: %w", errNoAnswer, network, last)
 }
 
-// probeOnce returns the answer, if there is one. With closed, the server closed the connection.
+// ends reports whether b is an answer after which our server closes the connection.
+func ends(network string, b []byte) bool {
+	return network == "tcp" && len(b) > 3 && b[3]&0xf == formErr
+}
+
+// probeOnce returns the answer, if there is one. With closed, the server closed the connection. From our
+// server, it waits for both answers, and an error with an answer is of the other one.
 func (c *client) probeOnce(ctx context.Context, network string, msg, after []byte, grace time.Duration) (b []byte, closed bool, err error) {
 	conn, err := c.conn(ctx, network)
 	if err != nil {
 		return nil, false, err
 	}
+	start := time.Now()
 	for _, m := range [][]byte{msg, after} {
 		if err := send(conn, network, m); err != nil {
 			// The server may have closed the connection right after the first message.
 			break
 		}
 	}
-	deadline := time.Now().Add(c.patience)
+	deadline := start.Add(c.patience)
 	for waiting := true; ; {
-		b, err := receive(conn, network, deadline, c.buffer())
+		m, err := receive(conn, network, deadline, c.buffer())
 		switch {
-		case err == nil && answers(b, msg):
-			return b, false, nil
-		case err == nil && answers(b, after):
-			waiting, deadline = false, time.Now().Add(grace)
+		case err == nil && b == nil && answers(m, msg):
+			c.tally.waited(time.Since(start), c.slow, network, m)
+			if b = m; !c.tally.limited || !waiting && !ends(network, b) {
+				return b, false, nil
+			}
+			deadline = time.Now().Add(c.patience) // for the other answer, or for the end of the connection
+		case err == nil && waiting && answers(m, after):
+			waiting = false
+			switch {
+			case b == nil:
+				deadline = time.Now().Add(grace)
+			case !ends(network, b):
+				return b, false, nil
+			}
 		case err == nil:
+			c.tally.stray(network, m)
 		case isTimeout(err):
-			if waiting {
-				return nil, false, err
+			if waiting || b != nil {
+				return b, false, err
 			}
 			return nil, false, nil
 		default:
-			return nil, network == "tcp", err
+			return b, network == "tcp", err
 		}
 	}
 }

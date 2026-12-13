@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -164,8 +165,13 @@ func compareBatch(b *store.Batch, want *step) error {
 		return fmt.Errorf("its author is %q, not %q", b.Author, want.Author)
 	case b.Version != want.Version:
 		return fmt.Errorf("its version is %s, not %s", b.Version, want.Version)
+	case b.Source != want.Source:
+		return fmt.Errorf("its source is %q, not %q", b.Source, want.Source)
 	case len(b.Changes) != len(want.Changes):
 		return fmt.Errorf("it has %d changes, not %d", len(b.Changes), len(want.Changes))
+	}
+	if err := compareTime(b.Time.UnixMilli(), want); err != nil {
+		return err
 	}
 	for i := range b.Changes {
 		got, want := &b.Changes[i], &want.Changes[i]
@@ -181,6 +187,33 @@ func compareBatch(b *store.Batch, want *step) error {
 		if a, b := contentOf(got.Value), want.Value.content(store.Version{}, want.Key); a != b {
 			return fmt.Errorf("change %d, of %s, has %s, not %s", i+1, want.Key, short(a), short(b))
 		}
+		if a, b := contentOf(got.Previous), want.Previous.content(store.Version{}, want.Key); a != b {
+			return fmt.Errorf("change %d, of %s, has the previous value %s, not %s", i+1, want.Key, short(a), short(b))
+		}
+		if got.PreviousVersion != want.PreviousVersion {
+			return fmt.Errorf("change %d, of %s, has the previous version %s, not %s", i+1, want.Key, got.PreviousVersion, want.PreviousVersion)
+		}
+		if got.Seen != want.Seen {
+			return fmt.Errorf("change %d, of %s, says that the newest version seen of the zone was %s, not %s", i+1, want.Key, got.Seen, want.Seen)
+		}
+	}
+	return nil
+}
+
+// clockSlack is how far the time of an edit may be from the moment when it was asked for, when nothing else tells it:
+// the machine may be very busy, and its clock may be set meanwhile.
+const clockSlack = 10 * time.Minute
+
+// compareTime compares the time of a batch, in milliseconds.
+func compareTime(got int64, want *step) error {
+	asked := int64(want.Asked) //nolint:gosec // G115: milliseconds of this century, as the ones below
+	switch {
+	case want.Time != 0 && got != int64(want.Time): //nolint:gosec // G115
+		return fmt.Errorf("its time is %d, not %d", got, want.Time)
+	case want.Time == 0 && got > int64(want.Version.Time): //nolint:gosec // G115
+		return fmt.Errorf("its time is %d, after its version, of %d", got, want.Version.Time)
+	case want.Time == 0 && asked != 0 && time.Duration(max(got-asked, asked-got))*time.Millisecond > clockSlack:
+		return fmt.Errorf("its time is %d, and it was asked for at %d", got, asked)
 	}
 	return nil
 }
@@ -213,7 +246,8 @@ func contentOf(v store.Value) string {
 // compareItems compares every item of the database with the model, in both directions.
 func compareItems(ctx context.Context, s *store.Store, m *model) error {
 	var items []store.Item
-	for _, kind := range []store.Kind{store.KindZone, store.KindDNSSECKey, store.KindAccount, store.KindToken} {
+	for _, kind := range []store.Kind{store.KindZone, store.KindDNSSECKey, store.KindAccount, store.KindToken,
+		store.KindPermission, store.KindTSIGKey, store.KindServer} {
 		found, err := s.Items(ctx, store.Query{Kind: kind})
 		if err != nil {
 			return err
@@ -242,6 +276,9 @@ func compareItems(ctx context.Context, s *store.Store, m *model) error {
 		}
 		if got, want := contentOf(item.Value), want.Value.content(m.newest[k.Zone], k); got != want {
 			return fmt.Errorf("%s has %s, not %s", k, short(got), short(want))
+		}
+		if want := k.Kind != store.KindRRset || m.active(k); item.Active != want {
+			return fmt.Errorf("%s is in use: %t, not %t", k, item.Active, want)
 		}
 		if k.Kind == store.KindZone && item.Newest != m.newest[k.Zone] {
 			return fmt.Errorf("%s: its newest version is %s, not %s", k, item.Newest, m.newest[k.Zone])
@@ -300,7 +337,7 @@ func checkDatabase(ctx context.Context, path string, m *model) error {
 	if batches != len(m.done) || changes != m.changes {
 		return fmt.Errorf("the history has %d batches with %d changes, not %d with %d", batches, changes, len(m.done), m.changes)
 	}
-	return errors.Join(compareTables(ctx, db, m), compareOrigins(ctx, db, m))
+	return errors.Join(compareTables(ctx, db, m), compareOrigins(ctx, db, m), compareDisplaced(ctx, db, m))
 }
 
 func checkIntegrity(ctx context.Context, db *sql.DB) error {

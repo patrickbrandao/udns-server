@@ -2,6 +2,7 @@
 # Runs a command with the Go cache of the verification (task 069):
 #
 #   sh scripts/check-cache.sh <command> [arguments...]
+#   sh scripts/check-cache.sh -dir     only prints the folder, for who has to know it
 #
 # make check and make check-full run all their steps through it, and each step runs the go
 # command, golangci-lint and govulncheck through it, for when it runs alone (make lint). So
@@ -28,7 +29,7 @@ unset CDPATH
 limit=4096
 
 if [ "$#" -eq 0 ]; then
-	echo "usage: $0 <command> [arguments...]" >&2
+	echo "usage: $0 <command> [arguments...], or $0 -dir" >&2
 	exit 2
 fi
 
@@ -49,6 +50,10 @@ if [ ! -d "$cache" ]; then
 	mkdir -p "$cache"
 fi
 cache=$(cd "$cache" && pwd -P)
+if [ "$1" = -dir ]; then
+	printf '%s\n' "$cache"
+	exit 0
+fi
 
 # A step of make check: scripts/check-steps.sh started its make through this script already.
 case ${GOCACHE-} in

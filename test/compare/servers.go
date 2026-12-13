@@ -268,7 +268,7 @@ func waitReady(ctx context.Context, address, name string, done <-chan struct{}, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	c := &client{address: address, patience: time.Second, attempts: 1}
+	c := &client{address: address, patience: time.Second, attempts: 1, tally: &tally{}}
 	defer c.close()
 	last := errNoAnswer
 	for _, network := range []string{"udp", "tcp"} {

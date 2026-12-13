@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -37,7 +38,13 @@ type model struct {
 	changes        int     // in done
 	lastStep       string  // what the last step that ended was
 	lastAgain      bool    // it was a batch received again
+	// crowded has the items that had more changes for the reserve than its limit.
+	crowded map[key]bool
+	paths   [pathCount]int // how many times each one was taken
 }
+
+// maxReserve is how many changes of an item may be in reserve (specs/007, "Lote").
+const maxReserve = 256
 
 // applied is a batch that is in the database, as another server would get it from this one: also of
 // an edit, it has the origin, the number, the version and what each change turned out to be.
@@ -46,7 +53,7 @@ type applied struct{ *step }
 func newModel() *model {
 	return &model{facts: map[key][]fact{}, floor: map[key]store.Version{}, created: map[key]store.Version{},
 		newest: map[string]store.Version{}, dropped: map[rowID][]string{}, lastOf: map[store.ServerID]store.Version{},
-		made: map[store.ServerID]uint64{}, received: map[store.ServerID]map[uint64]bool{}}
+		made: map[store.ServerID]uint64{}, received: map[store.ServerID]map[uint64]bool{}, crowded: map[key]bool{}}
 }
 
 func newer(a, b store.Version) store.Version {
@@ -71,8 +78,20 @@ func (m *model) current(k key) *fact {
 }
 
 // reserve returns the changes of an item that lost, and that a deletion that did not arrive yet could
-// bring back, because it would void every newer one and not them.
+// bring back, because it would void every newer one and not them: the newest ones, when they are more than
+// the limit.
 func (m *model) reserve(k key) []fact {
+	all := m.candidates(k)
+	return all[max(0, len(all)-maxReserve):]
+}
+
+// displaced returns the ones that the limit leaves out.
+func (m *model) displaced(k key) []fact {
+	all := m.candidates(k)
+	return all[:max(0, len(all)-maxReserve)]
+}
+
+func (m *model) candidates(k key) []fact {
 	var out []fact
 	facts := m.facts[k]
 	for i, f := range facts {
@@ -83,6 +102,67 @@ func (m *model) reserve(k key) []fact {
 		}
 	}
 	return out
+}
+
+// reserved returns the zones and accounts with changes in reserve, of their own or of what belongs to them. The
+// zone of crowd is apart.
+func (m *model) reserved() []key {
+	found := map[key]bool{}
+	for k := range m.facts {
+		if k.Zone == crowdSet.Zone || len(m.reserve(k)) == 0 {
+			continue
+		}
+		for _, owner := range []key{k.zone(), k.account()} {
+			if owner.Zone != "" || owner.Account != "" {
+				found[owner] = true
+			}
+		}
+	}
+	return slices.SortedFunc(maps.Keys(found), compareKeys)
+}
+
+// active reports whether a set is in use (specs/008, "Quem vence"): a CNAME only when it is newer than every other
+// set of its name, and the others only when it is not. A deletion counts as in use.
+func (m *model) active(k key) bool {
+	if m.current(k).Op == store.OpDelete {
+		return true
+	}
+	var cname, others store.Version
+	for _, t := range clashTypes {
+		other := k
+		other.Type = t
+		f := m.current(other)
+		switch {
+		case f == nil || f.Op == store.OpDelete:
+		case t == dns.TypeCNAME:
+			cname = f.version
+		default:
+			others = newer(others, f.version)
+		}
+	}
+	return cname.IsZero() || others.IsZero() || (k.Type == dns.TypeCNAME) == others.Less(cname)
+}
+
+// allActive reports whether every set of the name of k is in use.
+func (m *model) allActive(k key) bool {
+	return !slices.ContainsFunc(clashTypes, func(t dns.Type) bool {
+		k.Type = t
+		return m.current(k) != nil && !m.active(k)
+	})
+}
+
+// knew returns what a server that knows all that is here says of an item in a change of it: its value, and
+// the last version that says something of it, also when that one deleted it or what it belonged to.
+func (m *model) knew(k key) (previous value, version store.Version) {
+	version = newer(m.floor[k.zone()], m.floor[k.account()])
+	if k.owner() {
+		version = newer(version, m.created[k])
+	}
+	if f := m.current(k); f != nil {
+		version = newer(version, f.version)
+		previous = value{TTL: f.Value.TTL, Data: f.Value.Data, Object: f.Value.Object}
+	}
+	return previous, version
 }
 
 // exists reports whether an item exists, and so also what it belongs to.
@@ -173,8 +253,13 @@ func (m *model) apply(s *step, version store.Version, local store.ServerID) {
 	m.lastStep, m.lastAgain = s.what(), s.Again
 	switch {
 	case s.Refused != "":
+		m.paths[refusals[s.Refused]]++
 		return
 	case s.Again:
+		m.paths[receivedAgain]++
+		if m.brings(s) != nil {
+			m.paths[broughtPrivate]++
+		}
 		for _, c := range s.Changes {
 			for i, f := range m.facts[c.Key] {
 				if f.version == s.Version && c.Value.Private != nil && !c.Omitted {
@@ -185,6 +270,9 @@ func (m *model) apply(s *step, version store.Version, local store.ServerID) {
 		return
 	case s.Origin == 0:
 		s = m.resolve(s, version, local)
+	}
+	if _, highest := m.summary(s.Origin); s.Seq < highest && s.Origin != crowdServer {
+		m.paths[outOfOrder]++
 	}
 	// What the zones and the accounts become says which of the other changes are void.
 	for _, owners := range []bool{true, false} {
@@ -204,6 +292,10 @@ func (m *model) apply(s *step, version store.Version, local store.ServerID) {
 				facts = append(facts, fact{change: c, version: version, missing: c.Omitted})
 				slices.SortFunc(facts, func(a, b fact) int { return compareVersions(a.version, b.version) })
 				m.facts[c.Key] = facts
+				if len(m.displaced(c.Key)) > 0 {
+					m.crowded[c.Key] = true
+					m.paths[crowding]++
+				}
 			}
 			switch c.Key.Kind {
 			case store.KindZone, store.KindRRset, store.KindDNSSECKey: // the serial counts also what lost
@@ -229,6 +321,9 @@ func (m *model) apply(s *step, version store.Version, local store.ServerID) {
 func (m *model) resolve(s *step, version store.Version, local store.ServerID) *step {
 	b := *s
 	b.Origin, b.Seq, b.Version = local, m.made[local]+1, version
+	if m.last.Time < version.Time { // the version has the clock of the server, and not the last one seen
+		b.Time = version.Time
+	}
 	b.Changes = slices.Clone(s.Changes)
 	creation := func(has bool, owner key) store.Version {
 		switch {
@@ -251,6 +346,9 @@ func (m *model) resolve(s *step, version store.Version, local store.ServerID) *s
 		default:
 			c.Op = store.OpRecreate
 		}
+		if c.Previous, c.PreviousVersion = m.knew(c.Key); c.Op == store.OpDelete && c.Key.Kind == store.KindZone {
+			c.Seen = m.newest[c.Key.Zone]
+		}
 		if c.Op == store.OpPut && c.Value.Private == nil && m.exists(c.Key) {
 			c.Value.Private = m.current(c.Key).Value.Private // it stays
 		}
@@ -261,6 +359,32 @@ func (m *model) resolve(s *step, version store.Version, local store.ServerID) *s
 // raise voids what was made under a creation of a zone or an account older than the version, which is
 // the one of its deletion or of its new creation.
 func (m *model) raise(owner key, version store.Version) {
+	links, reserved, room := false, false, false // what goes away
+	for k := range m.facts {
+		if k.zone() != owner && k.account() != owner {
+			continue
+		}
+		links = links || (k.Kind == store.KindTSIGKey || k.Kind == store.KindPermission) && m.exists(k)
+		gone := func(f fact) bool {
+			return k.zone() == owner && f.Created.Zone.Less(version) || k.account() == owner && f.Created.Account.Less(version)
+		}
+		if slices.ContainsFunc(m.reserve(k), gone) {
+			reserved, room = true, room || len(m.displaced(k)) > 0
+		}
+	}
+	for _, p := range []struct {
+		taken         bool
+		zone, account path
+	}{{links, zoneWithLinks, accountWithLinks}, {reserved && owner.Zone != crowdSet.Zone, zoneReserve, accountReserve}, {room, refilling, refilling}} {
+		switch {
+		case !p.taken:
+		case owner.Kind == store.KindZone:
+			m.paths[p.zone]++
+		default:
+			m.paths[p.account]++
+		}
+	}
+
 	m.floor[owner] = version
 	if m.created[owner].Less(version) {
 		delete(m.created, owner)
