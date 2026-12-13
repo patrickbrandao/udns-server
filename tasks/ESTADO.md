@@ -11,6 +11,9 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 104 entregue (555a5be): a imagem leva o mesmo binário da release, com a mesma soma nas duas arquiteturas (D-0027). Os padrões da imagem vêm do arquivo `/.udns-server-image`, que só root escreve; com conteúdo errado, todo comando falha. `make containers` e os casos `release-*` do autoteste passaram antes do último rebase, e não em `555a5be`: repetir no fim da fase.
+- 2026-12-13: tarefa 106 entregue (0bc06fa): avisos e barra de pendências só ficam fixos se deixam à página 40% da altura; nos seis tamanhos testados, o foco nunca fica encoberto (antes, até 124 falhas de Tab em 320x400). Gravação com resposta ilegível diz que pode ter sido feita. Só instante RFC 3339 válido é aceito da API. Firefox, Safari, celular e leitor de tela reais não testados. Gravação sem resposta nenhuma: tarefa 108.
+- 2026-12-13: tarefa 103 entregue (7539547): o limite de tempo dos testes passa de 10 para 30 minutos por pacote. O trabalho de `internal/store` é de cerca de 85 s de CPU; o resto é a carga da máquina. Um teste travado continua reprovando, com nome e pilha. Etapa nova no `make check-full`: `store-norace`. Nada foi medido com a máquina livre. Uma correção do autoteste ficou para a 107.
 - 2026-12-13: tarefa 101 entregue (0559d29): os cinco defeitos que passavam ou travavam `make crash` são acusados em até 6 s, com a causa. O teste compara as tabelas linha a linha com um modelo próprio e cobre lote reenviado, reserva, parte privada ausente, lotes fora de ordem e edição recusada: 600 interrupções em 2m23s, nenhum defeito do produto. O primeiro envio foi recusado por tempo (`internal/store` passou de 10 minutos no macOS, com a máquina carregada): tarefa 103. A coluna `change.displaced`, da 102, não é comparada.
 - 2026-12-13: tarefa 102 entregue (b0dda12): o histórico não marca mais como perdidas chaves TSIG e permissões que o autor da exclusão conhecia; a reposição da reserva tem custo limitado; disco cheio e arquivo sem escrita são recusados na abertura com a causa; com `-race`, o teste aleatório perde um servidor. 18 mutações, todas reprovadas. A migração 0002 foi alterada no lugar: banco de desenvolvimento já criado com ela precisa ser recriado.
 - 2026-12-13: tarefa 098 entregue (efba160): `make dist` e `make image` compilam sem cache compartilhado e ignoram variáveis como `GOAMD64` e `NODE_ENV`, que antes mudavam o binário em silêncio. Cada binário da imagem é lido de volta e comparado. Mostrou que a imagem levava outro binário, contra D-0027: tarefa 104.
@@ -116,21 +119,27 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 103 | revisor | em andamento (tempo dos testes do banco; adiantada: 589 s de 600 no último gancho) |
-| 104 | api | em andamento (mesmo binário na imagem e na release) |
+| 107 | revisor | em andamento (proteção da versão publicada) |
+| 109 | dados | em andamento (lacunas dos testes do banco) |
 | 105 | revisor | em andamento (vigilância da comparação, do fuzzing e da interrupção) |
-| 106 | web | em andamento (telas estreitas e erros da interface) |
 
 ## Revisões pendentes
 
 - **Para a primeira tarefa de DNS da F2:** `TestUDPBackoff` (`listen_test.go:1021-1026` em `10e66c2`) não nota uma pausa que volta pela metade em vez de zerar, e, com a pausa presa, reprova com a mensagem errada (revisão da 099).
-- 102 (commit b0dda12): revisão em andamento desde 2026-12-13.
-- 098 (commit efba160): revisão em andamento desde 2026-12-13.
+- 104 (commit 555a5be): revisão em andamento desde 2026-12-13.
+- 106 (commit 0bc06fa): revisão em andamento desde 2026-12-13.
+- **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
 - **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 102: aprovada com 1 médio e 5 baixos (tarefa 109). Nenhum defeito do produto, e nada em `internal/store` impede fechar a F1. Modelo próprio do revisor, conferido depois de cada lote: mais de 2.000 grupos, sem divergência. Disco cheio de verdade e sistema só de leitura são recusados sem alterar os arquivos. De 32 defeitos plantados, 26 reprovam com `-race`.
+
+Revisão da 103: aprovada com 3 baixos (juntados à tarefa 107). O limite maior não esconde defeito: `internal/store` gasta cerca de 100 s de CPU em 354 s de relógio, um teste por vez, sem espera relevante. Um teste travado reprova com nome e pilha, e `store-norace` para o `make check-full` quando falha.
+
+Revisão da 098: aprovada com 4 médios e 6 baixos (tarefa 107). Com cerca de 45 variáveis hostis, arquivos de configuração e módulo adulterado, as somas não mudaram; imagem e `make dist` dão o mesmo binário em duas execuções e em pasta com espaço, aspas e link. Antes da 0.0.2: duas chamadas de `go env` executam, sem conferir, o toolchain extraído no cache do usuário; ele não chega ao binário. De 14 defeitos plantados no script, 6 reprovados e 8 passam: lacunas do autoteste.
 
 Revisão da 101: aprovada com 2 médios e 4 baixos, todos do teste (juntados à tarefa 105). Nenhum defeito do produto. Para o revisor, a parte "inteiro ou nada" do critério de saída da F1 está provada para morte do processo; queda de energia fica fora. De 9 defeitos plantados, 7 acusados; passaram a exclusão de conta que não limpa a reserva e os erros nas colunas do histórico. A specs/007 agora diz que duas criações simultâneas de um nome novo juntam os itens.
 
@@ -361,7 +370,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em paralelo: 103 e 105 (revisor), 104 (api) e 106 (web). Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em paralelo: 105 e 107 (revisor) e 109 (dados). Depois da revisão da 106, a 108 (web). Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

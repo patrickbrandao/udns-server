@@ -20,6 +20,8 @@ Só o que é próprio de cada servidor fica na configuração. Zonas, contas e p
 
 - Arquivo: opção `--config`, depois `UDNS_CONFIG`, depois `/etc/udns/server/config.yaml`. Na imagem Docker, o padrão
   é `/data/config.yaml`.
+- Os padrões da imagem valem quando existe o arquivo `/.udns-server-image`, que só a imagem traz. Com outro conteúdo, todo
+  comando falha e cita o arquivo.
 - O arquivo é opcional se as variáveis bastarem.
 - Todo segredo aceita a forma com `_file` (ou `_FILE`), que aponta um arquivo. Definir as duas formas é erro.
 - Arquivo com segredo e permissão aberta a outros usuários gera aviso.
