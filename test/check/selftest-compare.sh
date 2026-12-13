@@ -1,10 +1,11 @@
 #!/bin/sh
-# Proves that the steps [compare], [crash] and [fuzz] of `make check-full` (tasks 079, 080 and 096)
+# Proves that the steps [compare], [crash] and [fuzz] of `make check-full` (tasks 079, 080, 096 and 101)
 # fail, naming the defect: [compare] when an answer of the product is wrong, or when the list of accepted
 # differences does not say what happens; [crash] when a batch is written in two parts, is confirmed
-# too soon or moves the last version seen back; [fuzz] when an input breaks a target, when one never
-# ends, when a target keeps memory, and when one would not run. Also that what [fuzz] keeps has a
-# limit and no link, and stays while its target exists.
+# too soon or never written, or moves the last version seen back, when one that was there already
+# changes something, and when a table lacks what only a later batch needs (task 101); [fuzz] when an
+# input breaks a target, when one never ends, when a target keeps memory, and when one would not run.
+# Also that what [fuzz] keeps has a limit and no link, and stays while its target exists.
 #
 # Usage: sh test/check/selftest-compare.sh [<text>]   (also run by make check-selftest)
 #
@@ -216,7 +217,7 @@ FAIL [crash]" make --no-print-directory crash
 crash_case "crash, batch divided in two transactions" "is not recorded, and yet a part of it is there" \
 	internal/store/apply.go 's/^func (a \*applier) settle() error {$/&\
 	_, _ = a.t.exec("COMMIT; BEGIN IMMEDIATE")/'
-crash_case "crash, batch confirmed before it is written" "is not in the database" \
+crash_case "crash, batch confirmed before it is written" "no transaction was committed for it" \
 	internal/store/store.go 's/^	return s.write(ctx, fn)$/	result := make(chan error, 2)\
 	go func() {\
 		result <- s.write(context.WithoutCancel(ctx), func(t *txn) error {\
@@ -231,6 +232,30 @@ crash_case "crash, batch confirmed before it is written" "is not in the database
 	return <-result/'
 crash_case "crash, last version seen that goes back" "the last version seen went back" \
 	internal/store/apply.go 's/SET last = max(last, ?)/SET last = ?/'
+crash_case "crash, batch confirmed and undone" "no transaction was committed for it" \
+	internal/store/txn.go 's/^\/\/ write runs fn in a transaction/var planted int\
+\
+&/
+	s/^		return s.commit(tx)$/		if s.copies.Load() != nil {\
+			if planted++; planted % 15 == 0 {\
+				return tx.Rollback()\
+			}\
+		}\
+&/'
+crash_case "crash, batch received again that deletes the sets" "the table rrset does not have" \
+	internal/store/apply.go 's/^	if result.Known {$/&\
+		_, _ = t.exec("DELETE FROM rrset")/'
+crash_case "crash, change that is not kept in reserve" "the table reserve does not have" \
+	internal/store/apply.go 's/^func (a \*applier) keepReserve(.*{$/&\
+	if len(k.View) == 0 {\
+		return nil\
+	}/'
+crash_case "crash, private part that did not arrive and is not marked" "the table item has another private_missing" \
+	internal/store/apply.go 's/r.private, r.missing, r.on.Zone/r.private, false, r.on.Zone/'
+crash_case "crash, sets of a deleted zone that are not in the history" "the table dropped_rrset does not have" \
+	internal/store/apply.go 's/ AND version < ?3 AND value IS NOT NULL"/ AND version < ?3 AND value IS NOT NULL AND 0"/'
+crash_case "crash, zone or account that does not know of its deletion" "the table item has another floor" \
+	internal/store/apply.go 's/r.floor.bytes(), r.created.bytes()/Version{}.bytes(), r.created.bytes()/'
 
 # --- [fuzz] -----------------------------------------------------------------------------------------
 # The target alone, for the shortest time that the step gives to one.

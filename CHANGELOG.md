@@ -92,6 +92,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   15 minutes in all. `docs/development.md` has each difference that is accepted, with its reason.
 - `make check-full` kills a process that writes to the database with `SIGKILL`, at least 600 times at random moments, and
   checks after each one that every batch is whole or absent, and that no confirmed one was lost.
+- The same test also sends batches again, out of order and without their private parts, and edits that have to be refused,
+  and compares what the database keeps for later batches: changes in reserve, deletions and the sets of deleted zones.
 - A large delegation over TCP has every set of addresses that fits, also after one that does not. On Linux, a connection
   whose client never closes its side is forgotten 10 seconds after the server closed it, instead of 60.
 - `make check-full` notices a server that has to be asked again, closes a connection too soon or too late, or sends an

@@ -7,7 +7,8 @@
 # Builds test/crash for Linux, where the product runs, and runs it in a container without a
 # network, with the data folders in a volume, as the ones of the product. To repeat the steps of
 # a run: -seed <seed>, which every run prints. The data folder that a failed run leaves stays in
-# <output dir>/crash-failure.<random>, as the killed process left it.
+# <output dir>/crash-failure.<random>, as the killed process left it. A run that is interrupted, or
+# that has no time left, fails too, and leaves none.
 #
 # The container, its volume, the image and the files have names of this run, and are removed when
 # it ends, also after a failure or Ctrl-C.
@@ -44,14 +45,16 @@ clean() {
 		wait "$child" 2>/dev/null || true
 	fi
 	if [ -n "$(docker ps -aq --filter "name=^$name\$")" ]; then
+		# The copy belongs to who runs this, with the modes of the container: the user of the container
+		# is nobody of this machine, and could not give a folder that this user removes.
+		if docker cp "$name:/data/failure" "$work/failure" >/dev/null 2>&1; then
+			mv "$work/failure" "$out/crash-failure.$id"
+			echo "crash: the data folder of the failure is in $out/crash-failure.$id" >&2
+		fi
 		docker rm -f -v "$name" >/dev/null || left=1
 	fi
 	if [ -n "$(docker image ls -q "$image")" ]; then
 		docker image rm "$image" >/dev/null || left=1
-	fi
-	if [ -d "$work/keep/data" ]; then
-		mv "$work/keep" "$out/crash-failure.$id"
-		echo "crash: the data folder of the failure is in $out/crash-failure.$id" >&2
 	fi
 	rm -rf "$work"
 	[ "$left" -eq 0 ] || echo "crash: could not remove the container $name or the image $image" >&2
@@ -71,11 +74,10 @@ run() {
 }
 
 arch=$(docker version --format '{{.Server.Arch}}')
-mkdir -p "$work/image/data" "$work/keep"
+mkdir -p "$work/image/data"
 CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$work/image/crash" ./test/crash
 chmod 0755 "$work" "$work/image/crash"
 chmod 0700 "$work/image/data"
-chmod 0777 "$work/keep" # the user of the container is nobody of this machine
 
 docker_build() { exec docker build --progress plain --load -t "$image" -f test/crash/Dockerfile "$work/image" >"$work/build.log" 2>&1; }
 if ! run docker_build; then
@@ -86,9 +88,10 @@ fi
 
 cpus=$(docker info --format '{{.NCPU}}')
 [ "$cpus" -le 4 ] || cpus=4
-run docker run --rm --init --pull never --name "$name" --network none --ipc none \
+# Without --rm: clean takes the data folder of a failure out of the container, and removes it.
+run docker run --init --pull never --name "$name" --network none --ipc none \
 	--user 65534:65534 --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
 	--cap-drop ALL --security-opt no-new-privileges \
 	--cpus "$cpus" --memory 1g --memory-swap 1g --pids-limit 512 --ulimit nofile=4096:8192 \
-	--log-driver none -v /data -v "$work/keep:/keep" "$image" /crash -dir /data -keep /keep "$@"
+	--log-driver none -v /data "$image" /crash -dir /data -keep /data/failure "$@"
 echo "crash: passed"

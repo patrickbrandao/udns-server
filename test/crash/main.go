@@ -61,11 +61,11 @@ func writerProcess(ctx context.Context, dir string) *exec.Cmd {
 
 // crash reads the arguments and does everything.
 func crash(ctx context.Context, args []string, out io.Writer, newCommand func(context.Context, string) *exec.Cmd) (err error) {
-	r := &runner{out: out, newCommand: newCommand, perLife: 20}
+	r := &runner{out: out, newCommand: newCommand, perLife: 15}
 	flags := flag.NewFlagSet("crash", flag.ContinueOnError)
 	flags.SetOutput(out)
 	flags.IntVar(&r.wanted, "n", 600, "how many `interruptions`")
-	flags.IntVar(&r.perPoint, "min", 5, "the least `interruptions` in each point; there are up to twice as many to get there")
+	flags.IntVar(&r.perPoint, "min", 5, "the least `times` for each point and each path of the summary; there are up to twice as many interruptions to get there")
 	flags.Uint64Var(&r.seed, "seed", 0, "the `seed` of the steps and of the delays; 0 draws one")
 	dir := flags.String("dir", "", "the `folder` for the data folders (default: the one for temporary files)")
 	flags.StringVar(&r.keep, "keep", "", "the `folder` that gets the data folder of a failure")
@@ -74,6 +74,9 @@ func crash(ctx context.Context, args []string, out io.Writer, newCommand func(co
 	}
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	if r.wanted < 1 || r.perPoint < 0 {
+		return fmt.Errorf("-n is %d and -min is %d: there has to be at least one interruption, and the minimum is not negative", r.wanted, r.perPoint)
 	}
 	for r.seed == 0 {
 		var b [8]byte

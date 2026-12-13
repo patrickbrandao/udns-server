@@ -11,21 +11,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-// point is where the process was when it died. It is measured, from the last mark that it wrote,
-// from the write-ahead log and from the shared memory file that it left: where it was meant to be
-// killed counts for nothing.
+// point is where the process was when it died. It is measured, from the last mark that it wrote and from
+// the files that it left: where it was meant to be killed counts for nothing.
 type point int
 
 const (
 	firstStart point = iota
-	upgradeStart
-	laterStart
+	firstSchema
+	upgradeCopy
+	upgradeMigration
+	upgradeEnd
+	recoveryBefore
+	recoveryDuring
+	recoveryAfter
+	cleanStart
 	betweenWrites
 	beforeCommit
 	duringCommit
@@ -33,22 +40,58 @@ const (
 	writeCheckpoint
 	closeStart
 	closeCheckpoint
-	closeEnd // the last one: see runner.enough
+	closeEnd
 	pointCount
 )
 
 var pointNames = [pointCount]string{
-	firstStart:      "first start, with the creation of the database",
-	upgradeStart:    "start that migrates a database of an older schema",
-	laterStart:      "start after an interruption, with the recovery of the log, or after a stop",
-	betweenWrites:   "between two writes, or right after a start",
-	beforeCommit:    "write, before the commit began",
-	duringCommit:    "commit, before its record was in the log",
-	afterRecord:     "commit, with its record in the log, before the confirmation",
-	writeCheckpoint: "checkpoint at the end of a commit",
-	closeStart:      "close, before the checkpoint",
-	closeCheckpoint: "close, during the checkpoint",
-	closeEnd:        "close, after the checkpoint",
+	firstStart:       "first start, before the database had tables",
+	firstSchema:      "first start, with the tables made, or a part of them",
+	upgradeCopy:      "start that migrates a database of an older schema, before its copy was whole",
+	upgradeMigration: "the same, with the copy, before the migration",
+	upgradeEnd:       "the same, after the migration",
+	recoveryBefore:   "start after an interruption, before the recovery of the log",
+	recoveryDuring:   "the same, during the recovery of the log",
+	recoveryAfter:    "the same, after the recovery of the log",
+	cleanStart:       "start after a stop, without a log",
+	betweenWrites:    "between two writes, or right after a start",
+	beforeCommit:     "write, before the commit began",
+	duringCommit:     "commit, before its record was in the log",
+	afterRecord:      "commit, with its record in the log, before the confirmation",
+	writeCheckpoint:  "checkpoint at the end of a commit",
+	closeStart:       "close, before the checkpoint",
+	closeCheckpoint:  "close, during the checkpoint",
+	closeEnd:         "close, after the checkpoint",
+}
+
+// brief has the points that are over so soon that no minimum is required: what they get is shown.
+var brief = map[point]bool{upgradeEnd: true, recoveryDuring: true, closeEnd: true}
+
+// path is something that the script makes happen, or that an interruption finds, and that has to be
+// there as often as each point: without it, a part of the product is not tested.
+type path int
+
+const (
+	receivedAgain path = iota
+	broughtPrivate
+	refusedEdit
+	outOfOrder
+	withReserve
+	withMissing
+	withDropped
+	partOfTransaction
+	pathCount
+)
+
+var pathNames = [pathCount]string{
+	receivedAgain:     "batches received again",
+	broughtPrivate:    "of them, with a private part that was missing",
+	refusedEdit:       "edits refused, as they had to be",
+	outOfOrder:        "batches that arrived after a later one of the same server",
+	withReserve:       "interruptions with changes in reserve in the database",
+	withMissing:       "interruptions with a private part still to arrive",
+	withDropped:       "interruptions with sets of deleted zones in the history",
+	partOfTransaction: "interruptions that left a part of a transaction in the write-ahead log",
 }
 
 // target is what an interruption aims at; see runner.drive.
@@ -64,6 +107,9 @@ const (
 	targetCount
 )
 
+// oldEvery is how often a data folder begins with a database of an older schema.
+const oldEvery = 2
+
 // maxCheckpointSteps is how many steps may go by until one of them makes SQLite take the log to
 // the database; after that, the one of the close serves.
 const maxCheckpointSteps = 25
@@ -76,14 +122,15 @@ type runner struct {
 	copies     string                                  // has the copy that each check opens
 	keep       string                                  // gets the data folder of a failure, when not empty
 	seed       uint64
-	wanted     int // interruptions
-	perPoint   int // the least in each point of the list, or the run fails
-	perLife    int // interruptions of the same data folder
+	wanted     int           // interruptions
+	perPoint   int           // the least in each point and each path, or the run fails
+	perLife    int           // interruptions of the same data folder
+	patience   time.Duration // the one of the writers, when not zero
 
 	plan    *rand.Rand               // the targets and the delays
 	typical map[string]time.Duration // how long each thing takes here
 	points  [pointCount]int
-	partial int // interruptions that left a part of a transaction in the log
+	paths   [pathCount]int
 	total   int
 	stops   int // clean ones
 	steps   int
@@ -97,8 +144,13 @@ type life struct {
 	local   store.ServerID // zero until it is known
 	old     bool           // it began with a database of an older schema
 	started bool           // a start ended already
+	stopped bool           // the last writer closed the store
 	pending *step
-	checked int // the steps of the model whose batches were compared whole
+	again   *step // to send next: see runner.ask
+	// recorded: the last check found the step in progress in the database.
+	recorded bool
+	checked  int             // the steps of the model whose batches were compared whole
+	seen     map[string]bool // see runner.inspect
 }
 
 func (r *runner) run(ctx context.Context) error {
@@ -108,10 +160,15 @@ func (r *runner) run(ctx context.Context) error {
 	for number := 1; !r.enough(); number++ {
 		if r.total >= 2*r.wanted {
 			r.report(time.Since(start))
-			return fmt.Errorf("after %d interruptions, some point has less than %d; see above", r.total, r.perPoint)
+			return fmt.Errorf("after %d interruptions, some point or path has less than %d; see above", r.total, r.perPoint)
 		}
-		l := &life{number: number, dir: filepath.Join(r.dir, fmt.Sprintf("life-%d", number)), m: newModel(), old: number%4 == 0}
-		if err := r.live(ctx, l); err != nil {
+		l := &life{number: number, dir: filepath.Join(r.dir, fmt.Sprintf("life-%d", number)), m: newModel(), seen: map[string]bool{}, old: number%oldEvery == 0}
+		err := r.live(ctx, l)
+		if ctx.Err() != nil {
+			// What was going on failed because of that, and the folder has nothing to look for.
+			return fmt.Errorf("stopped before the end, after %d interruptions with nothing wrong: %w", r.total, context.Cause(ctx))
+		}
+		if err != nil {
 			return r.failure(l, err)
 		}
 		if err := os.RemoveAll(l.dir); err != nil {
@@ -122,15 +179,14 @@ func (r *runner) run(ctx context.Context) error {
 	return nil
 }
 
-// enough reports whether there were interruptions enough, in all and in each point. The last point
-// lasts for the removal of two files: what it gets is shown, and not required.
+// enough reports whether there were interruptions enough, in all, in each point and of each path.
 func (r *runner) enough() bool {
-	for _, n := range r.points[:closeEnd] {
-		if n < r.perPoint {
+	for i, n := range r.points {
+		if n < r.perPoint && !brief[point(i)] {
 			return false
 		}
 	}
-	return r.total >= r.wanted
+	return r.total >= r.wanted && slices.Min(r.paths[:]) >= r.perPoint
 }
 
 // live makes the interruptions of a life, each one over what the one before left.
@@ -144,10 +200,7 @@ func (r *runner) live(ctx context.Context, l *life) error {
 			return fmt.Errorf("make a database of the older schema: %w", err)
 		}
 	}
-	for before := r.total; r.total < before+r.perLife; {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
+	for before := r.total; r.total < before+min(r.perLife, r.wanted); {
 		if err := r.round(ctx, l); err != nil {
 			return err
 		}
@@ -159,26 +212,34 @@ func (r *runner) live(ctx context.Context, l *life) error {
 // round starts a writer, kills it somewhere and checks what it left.
 func (r *runner) round(ctx context.Context, l *life) error {
 	first := !l.started
+	before, err := readLeft(l.dir)
+	if err != nil {
+		return err
+	}
 	p, err := startWriter(ctx, r.newCommand, l.dir)
 	if err != nil {
 		return err
 	}
+	if r.patience > 0 {
+		p.patience = r.patience
+	}
 	defer p.abandon()
-	err = r.drive(p, l)
+	err = r.drive(ctx, p, l)
 	killed := false
 	if err == nil {
 		killed, err = p.interrupted()
 	}
 	if err != nil {
 		p.abandon()
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
+		// What is in the database may say why, if it is not what the error is of already.
+		if found := r.verify(ctx, l); found != nil && found.Error() != err.Error() {
+			err = errors.Join(err, found)
 		}
-		// What is in the database may say why.
-		return errors.Join(err, r.verify(ctx, l))
+		return err
 	}
 	if !killed {
 		r.stops++
+		l.stopped = true
 		return r.verify(ctx, l)
 	}
 	r.total++
@@ -188,23 +249,93 @@ func (r *runner) round(ctx context.Context, l *life) error {
 		return err
 	}
 	if left.wal.loose > 0 {
-		r.partial++
+		r.paths[partOfTransaction]++
 	}
-	steps := len(l.m.done)
 	if err := r.verify(ctx, l); err != nil {
 		return err
 	}
-	switch {
-	case p.opened:
-		r.points[where(p.last.mark, len(l.m.done) > steps, left, p.openedWith)]++
-	case !first:
-		r.points[laterStart]++
-	case l.old:
-		r.points[upgradeStart]++
-	default:
-		r.points[firstStart]++
+	if p.opened {
+		r.points[where(p.last.mark, l.recorded, left, p.openedWith)]++
+	} else {
+		r.points[startPoint(first, l.old, before, left)]++
 	}
+	r.look(l.m)
 	return nil
+}
+
+// look counts what the database has after an interruption.
+func (r *runner) look(m *model) {
+	for _, p := range m.has() {
+		r.paths[p]++
+	}
+}
+
+// has returns the paths that can be seen in what the database has to have.
+func (m *model) has() (out []path) {
+	for k := range m.facts {
+		if len(m.reserve(k)) > 0 {
+			out = append(out, withReserve)
+			break
+		}
+	}
+	if len(m.waiting()) > 0 {
+		out = append(out, withMissing)
+	}
+	if len(m.dropped) > 0 {
+		out = append(out, withDropped)
+	}
+	return out
+}
+
+// inspect checks what the writer has done, without an interruption, the first time in a life that
+// the database has something of has, that a zone or an account is deleted, or that a batch is received
+// again. A later step may hide what went wrong, or show only a consequence of it. The writer does
+// nothing until the next command, so that a copy of the files is whole.
+func (r *runner) inspect(ctx context.Context, l *life) error {
+	var has []string
+	for _, p := range l.m.has() {
+		has = append(has, pathNames[p])
+	}
+	if l.m.lastAgain {
+		has = append(has, pathNames[receivedAgain])
+	}
+	for owner := range l.m.floor {
+		has = append(has, string(owner.Kind))
+	}
+	first := false
+	for _, what := range has {
+		first = first || !l.seen[what]
+		l.seen[what] = true
+	}
+	if !first {
+		return nil
+	}
+	return r.verify(ctx, l)
+}
+
+// startPoint tells the point of a process whose start had not ended, from what was there before it and
+// from what it left. first says that no start of the folder had ended, and old that the folder began with a
+// database of schema version 1.
+func startPoint(first, old bool, before, left leftovers) point {
+	switch {
+	case first && old && !left.copied:
+		return upgradeCopy
+	case first && old && left.schema <= 1:
+		return upgradeMigration
+	case first && old:
+		return upgradeEnd
+	case first && left.schema == 0:
+		return firstStart
+	case first:
+		return firstSchema
+	case !before.hasLog:
+		return cleanStart
+	case before.indexTime.Equal(left.indexTime):
+		return recoveryBefore
+	case !left.indexed:
+		return recoveryDuring
+	}
+	return recoveryAfter
 }
 
 // where tells the point of a process whose start had ended, from its last mark, from whether the
@@ -233,17 +364,28 @@ func where(mark string, recorded bool, left leftovers, opened checkpoint) point 
 // drive takes a writer to the point that it draws, and kills it there. The delays are drawn too, up to a
 // little more than what each thing has taken so far: so the signal may come at any moment of
 // it, and also after it. One writer in a few is left to close the store.
-func (r *runner) drive(p *process, l *life) error {
+func (r *runner) drive(ctx context.Context, p *process, l *life) error {
 	each := func(e event) error { return r.heard(p, l, e) }
 	aim := target(r.plan.IntN(int(targetCount)))
-	if !l.started && r.plan.IntN(3) > 0 {
-		aim = aimStart
+	if l.stopped || !l.started && r.plan.IntN(10) > 0 {
+		aim = aimStart // there are few starts of these kinds
 	}
+	if _, known := r.typical[startName(l)]; !known && aim == aimStart {
+		aim = aimIdle // to know how long it takes
+	}
+	l.stopped = false
 	if err := p.until(markStart, each); err != nil {
 		return err
 	}
 	if aim == aimStart {
-		r.wait(startName(l), r.plan.Float64())
+		part := r.plan.Float64()
+		switch r.plan.IntN(3) { // the beginning and the end are the parts that are over the soonest
+		case 0:
+			part = math.Pow(part, 6)
+		case 1:
+			part = (1 + part) / 2
+		}
+		r.wait(startName(l), part)
 		return p.kill(each)
 	}
 	if err := p.until(markOpened, each); err != nil {
@@ -251,6 +393,9 @@ func (r *runner) drive(p *process, l *life) error {
 	}
 	for range r.plan.IntN(4) {
 		if err := r.ask(p, l, markDone, each); err != nil {
+			return err
+		}
+		if err := r.inspect(ctx, l); err != nil {
 			return err
 		}
 	}
@@ -275,7 +420,7 @@ func (r *runner) drive(p *process, l *life) error {
 			return err
 		}
 		// The log is written at the beginning, and most of the time goes to waiting for the disk.
-		r.wait("commit "+l.pending.size(), math.Pow(r.plan.Float64(), 3))
+		r.wait("commit "+l.pending.size(), math.Pow(r.plan.Float64(), 5))
 		return p.kill(each)
 	case aimCheckpoint:
 		for range maxCheckpointSteps {
@@ -291,30 +436,53 @@ func (r *runner) drive(p *process, l *life) error {
 				r.wait("checkpoint", r.plan.Float64())
 				return p.kill(each)
 			}
+			if err := r.inspect(ctx, l); err != nil {
+				return err
+			}
 		}
 	}
 	if err := errors.Join(p.stdin.Close(), p.until(markClosing, each)); err != nil {
 		return err
 	}
-	if r.plan.IntN(6) == 0 {
+	if r.plan.IntN(3) == 0 {
 		return p.drain(each)
 	}
-	r.wait("close", r.plan.Float64())
+	part := r.plan.Float64()
+	if r.plan.IntN(3) == 0 { // the checkpoint begins soon
+		part = math.Pow(part, 5)
+	}
+	r.wait("close", part)
 	return p.kill(each)
 }
 
-// ask sends the next step of the script, and waits for a mark of it.
+// ask sends the next step of the script, and waits for a mark of it. An edit to refuse is never
+// confirmed: to wait for a commit, it goes on to the next step.
+//
+// After an interruption that left a batch of another server in the database, that server does not know
+// of it, and sends the same batch again before any other step.
 func (r *runner) ask(p *process, l *life, mark string, each func(event) error) error {
-	l.pending = nextStep(r.seed, l.number, l.m)
-	if err := p.send(command{Step: l.pending}); err != nil {
-		return err
+	for {
+		if l.pending, l.again = l.again, nil; l.pending == nil {
+			l.pending = nextStep(r.seed, l.number, l.m)
+		}
+		if l.pending.Origin == 0 {
+			l.m.passed()
+		}
+		if err := p.send(command{Step: l.pending}); err != nil {
+			return err
+		}
+		if l.pending.Refused == "" || mark == markBegin {
+			return p.until(mark, each)
+		}
+		if err := p.until(markRefused, each); err != nil || mark == markDone {
+			return err
+		}
 	}
-	return p.until(mark, each)
 }
 
 // sawCheckpoint waits until SQLite begins to take the log to the database, or the step ends.
 func (r *runner) sawCheckpoint(p *process, l *life, each func(event) error) (bool, error) {
-	for {
+	for deadline := time.Now().Add(p.patience); ; {
 		select {
 		case e, ok := <-p.events:
 			if !ok {
@@ -328,6 +496,9 @@ func (r *runner) sawCheckpoint(p *process, l *life, each func(event) error) (boo
 			c, err := readCheckpoint(filepath.Join(l.dir, shmFile))
 			if err != nil || c.running(p.openedWith) {
 				return err == nil, err
+			}
+			if time.Now().After(deadline) {
+				return false, p.silence()
 			}
 			time.Sleep(50 * time.Microsecond)
 		}
@@ -351,23 +522,44 @@ func (r *runner) heard(p *process, l *life, e event) error {
 		if p.openedWith, err = readCheckpoint(filepath.Join(l.dir, shmFile)); err != nil {
 			return err
 		}
+	case markBegin:
+		p.asked = false
 	case markCommit:
 		if !p.opened {
 			return nil // of a migration: the start goes on
 		}
+		if l.pending == nil {
+			return fmt.Errorf("the store committed a transaction after %s, and nothing was asked for", l.m.lastStep)
+		}
+		p.asked = true
 		r.learn("prepare "+l.pending.size(), e.at.Sub(p.since))
+	case markRefused:
+		l.m.apply(l.pending, store.Version{}, l.local)
+		l.pending = nil
+		r.steps++
+		r.paths[refusedEdit]++
 	case markDone:
-		version, err := store.ParseVersion(e.text)
+		if !p.asked {
+			return fmt.Errorf("the store confirmed %s, and no transaction was committed for it", l.pending.what())
+		}
+		text, known, _ := strings.Cut(e.text, " ")
+		version, err := store.ParseVersion(text)
 		if err != nil {
 			return err
 		}
-		if l.pending.Origin == 0 && !l.m.last.Less(version) {
-			return fmt.Errorf("the last version seen went back: %s got version %s, and %s was there already", l.pending.Author, e.text, l.m.last)
+		switch {
+		case l.pending.Origin == 0 && !l.m.last.Less(version):
+			return fmt.Errorf("the last version seen went back: %s got version %s, and %s was there already", l.pending.what(), text, l.m.last)
+		case l.pending.Origin != 0 && version != l.pending.Version:
+			return fmt.Errorf("%s got version %s, not %s", l.pending.what(), text, l.pending.Version)
+		case known != strconv.FormatBool(l.pending.Again):
+			return fmt.Errorf("%s: for the store, the batch was there already: %s", l.pending.what(), known)
 		}
 		r.learn("commit "+l.pending.size(), e.at.Sub(p.since))
 		if !p.checkpointAt.IsZero() {
 			r.learn("checkpoint", e.at.Sub(p.checkpointAt))
 		}
+		r.take(l.m, l.pending)
 		l.m.apply(l.pending, version, l.local)
 		l.pending = nil
 		r.steps++
@@ -376,6 +568,18 @@ func (r *runner) heard(p *process, l *life, e event) error {
 	}
 	p.since = e.at
 	return nil
+}
+
+// take counts the paths of a step that is about to be in the model.
+func (r *runner) take(m *model, s *step) {
+	if s.Again {
+		r.paths[receivedAgain]++
+		if m.brings(s) != nil {
+			r.paths[broughtPrivate]++
+		}
+	} else if _, highest := m.summary(s.Origin); s.Seq != 0 && s.Seq < highest {
+		r.paths[outOfOrder]++
+	}
 }
 
 // startName is the name of the next start of a life, for learn: they take different times.
@@ -439,10 +643,15 @@ func (r *runner) verify(ctx context.Context, l *life) error {
 	if err := copyFolder(l.dir, r.copies); err != nil {
 		return err
 	}
-	if _, err := check(ctx, r.copies, l.m, l.local, l.pending, l.checked); err != nil {
+	recorded, err := check(ctx, r.copies, l.m, l.local, l.pending, l.checked)
+	if err != nil {
 		return err
 	}
-	l.pending, l.checked = nil, len(l.m.done)
+	if recorded && l.pending.Origin != 0 {
+		l.again = l.pending.again()
+		l.again.extra = true
+	}
+	l.pending, l.checked, l.recorded = nil, len(l.m.done), recorded
 	if l.old {
 		return checkSchemaCopy(ctx, r.copies)
 	}
@@ -455,7 +664,9 @@ func (r *runner) report(took time.Duration) {
 	for i, n := range r.points {
 		say("%5d  %s", n, pointNames[i])
 	}
-	say("%d of them left a part of a transaction in the write-ahead log", r.partial)
+	for i, n := range r.paths {
+		say("%5d  %s", n, pathNames[i])
+	}
 }
 
 // failure adds to an error what is needed to look into it.

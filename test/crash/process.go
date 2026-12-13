@@ -20,6 +20,10 @@ type event struct {
 	at         time.Time
 }
 
+// patience is how long the writer may take from one mark to the next, also in a machine that is very
+// busy: after it, something is wrong.
+const patience = 3 * time.Minute
+
 // process is a writer in progress, seen from the process that kills it.
 type process struct {
 	cmd    *exec.Cmd
@@ -29,6 +33,9 @@ type process struct {
 	last   event
 	killed bool
 	opened bool
+	// asked: SQLite was asked to confirm the step in progress.
+	asked    bool
+	patience time.Duration
 	// openedWith is the state of the checkpoint right after the start.
 	openedWith checkpoint
 	// since is when the last mark came, and checkpointAt when a checkpoint was seen, if it was.
@@ -40,7 +47,7 @@ type process struct {
 
 // startWriter starts a writer over the data folder dir.
 func startWriter(ctx context.Context, newCommand func(context.Context, string) *exec.Cmd, dir string) (*process, error) {
-	p := &process{cmd: newCommand(ctx, dir), events: make(chan event, 64)}
+	p := &process{cmd: newCommand(ctx, dir), events: make(chan event, 64), patience: patience}
 	p.cmd.Stderr = &p.stderr
 	var err error
 	if p.stdin, err = p.cmd.StdinPipe(); err != nil {
@@ -73,17 +80,34 @@ func (p *process) send(c command) error {
 }
 
 // next waits for the next mark. It returns false when the process ended.
-func (p *process) next() bool {
-	e, ok := <-p.events
-	if ok {
-		p.last = e
+func (p *process) next() (bool, error) {
+	limit := time.NewTimer(p.patience)
+	defer limit.Stop()
+	select {
+	case e, ok := <-p.events:
+		if ok {
+			p.last = e
+		}
+		return ok, nil
+	case <-limit.C:
+		return false, p.silence()
 	}
-	return ok
+}
+
+func (p *process) silence() error {
+	return fmt.Errorf("no word from the writer for %v, after %s %s", p.patience, p.last.mark, p.last.text)
 }
 
 // until waits for a mark, and calls each for it and for the ones before it.
 func (p *process) until(mark string, each func(event) error) error {
-	for p.next() {
+	for {
+		ok, err := p.next()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return p.unexpectedEnd(mark)
+		}
 		if err := each(p.last); err != nil {
 			return err
 		}
@@ -91,7 +115,6 @@ func (p *process) until(mark string, each func(event) error) error {
 			return nil
 		}
 	}
-	return p.unexpectedEnd(mark)
 }
 
 // kill sends SIGKILL and returns once the process is gone, with what it still said.
@@ -103,13 +126,19 @@ func (p *process) kill(each func(event) error) error {
 
 // drain reads what the process says until it ends.
 func (p *process) drain(each func(event) error) error {
-	for p.next() {
+	for {
+		ok, err := p.next()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			p.wait()
+			return nil
+		}
 		if err := each(p.last); err != nil {
 			return err
 		}
 	}
-	p.wait()
-	return nil
 }
 
 func (p *process) wait() {

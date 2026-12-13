@@ -26,7 +26,8 @@ const (
 	markOpened  = "opened"  // and the identity of the server
 	markBegin   = "begin"   // before Commit or Apply
 	markCommit  = "commit"  // SQLite is about to confirm a transaction; also during store.Open
-	markDone    = "done"    // Commit or Apply returned without an error; and the version
+	markDone    = "done"    // Commit or Apply returned without an error; the version, and whether the batch was there
+	markRefused = "refused" // Commit refused the edit, as it had to
 	markChecked = "checked" // the zones in memory match the database
 	markClosing = "closing" // before Close
 	markClosed  = "closed"
@@ -82,16 +83,15 @@ func write(ctx context.Context, dir string, in io.Reader, out io.Writer) error {
 			continue
 		}
 		say(markBegin)
-		var result store.Result
-		if c.Step.Origin == 0 {
-			result, err = s.Commit(ctx, c.Step.edit())
-		} else {
-			result, err = s.Apply(ctx, c.Step.batch())
-		}
+		result, err := c.Step.run(ctx, s)
 		if err != nil {
-			return fmt.Errorf("%s: %w", c.Step.Author, err)
+			return err
 		}
-		say(markDone, result.Version)
+		if c.Step.Refused != "" {
+			say(markRefused)
+			continue
+		}
+		say(markDone, result.Version, result.Known)
 	}
 	say(markClosing)
 	if err := s.Close(); err != nil {
@@ -99,6 +99,26 @@ func write(ctx context.Context, dir string, in io.Reader, out io.Writer) error {
 	}
 	say(markClosed)
 	return nil
+}
+
+// run does a step. The error is nil also when the store refused an edit as it had to.
+func (s *step) run(ctx context.Context, db *store.Store) (result store.Result, err error) {
+	if s.Origin == 0 {
+		result, err = db.Commit(ctx, s.edit())
+	} else {
+		result, err = db.Apply(ctx, s.batch())
+	}
+	switch {
+	case s.Refused != "" && err == nil:
+		return result, fmt.Errorf("%s: the store accepted it", s.what())
+	case s.Refused != "" && strings.Contains(err.Error(), s.Refused):
+		return store.Result{}, nil
+	case s.Refused != "":
+		return result, fmt.Errorf("%s: the error has no %q: %w", s.what(), s.Refused, err)
+	case err != nil:
+		return result, fmt.Errorf("%s: %w", s.what(), err)
+	}
+	return result, nil
 }
 
 // memoryMatches compares the zones in memory, as the answers use them, with the sets of records

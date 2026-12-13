@@ -1,9 +1,8 @@
 package main
 
 import (
-	"cmp"
+	"encoding/binary"
 	"fmt"
-	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -24,12 +23,14 @@ const (
 
 var setTypes = []dns.Type{dns.TypeA, dns.TypeTXT, dns.TypeAAAA}
 
-// The two other servers whose batches arrive. What ahead sends is newer than all that was seen,
-// and moves the last version seen; what behind sends is only newer than the creation of the zones,
-// and so loses to every later change.
+// The other servers whose batches arrive. What ahead sends is newer than all that was seen, and moves
+// the last version seen; what behind sends is only newer than the creation of the zones, and so loses
+// to every later change. The other two take part in author.twins.
 const (
 	ahead  store.ServerID = 0xa0a0a0a0a0a0a0a0
 	behind store.ServerID = 0xb0b0b0b0b0b0b0b0
+	apart  store.ServerID = 0xc0c0c0c0c0c0c0c0
+	gone   store.ServerID = 0xd0d0d0d0d0d0d0d0
 )
 
 // key is a store.Key that JSON can carry.
@@ -48,6 +49,15 @@ func accountKey(i int) key { return key{Kind: store.KindAccount, Account: fmt.Sp
 func (k key) set(name string, t dns.Type) key {
 	return key{Kind: store.KindRRset, Zone: k.Zone, Name: name + k.Zone, Type: t}
 }
+
+// owner reports whether other items belong to this one.
+func (k key) owner() bool { return k.Kind == store.KindZone || k.Kind == store.KindAccount }
+
+// zone and account return the keys of what the item belongs to, or is; see the fields for which of
+// the two it has.
+func (k key) zone() key { return key{Kind: store.KindZone, Zone: k.Zone} }
+
+func (k key) account() key { return key{Kind: store.KindAccount, Account: k.Account} }
 
 func (k key) String() string {
 	if k.Kind == store.KindRRset {
@@ -94,9 +104,11 @@ type value struct {
 // change is what a step does to an item.
 type change struct {
 	Key   key
-	Op    store.Op // of a step of this server, only whether it is OpDelete counts
+	Op    store.Op // of an edit, only whether it is OpDelete counts: see model.resolve
 	Value value
-	// Base is for the steps of this server, and Created for the ones of the others.
+	// Omitted: the server that sends the batch does not have the private part, and says so.
+	Omitted bool `json:",omitempty"`
+	// Base is for the edits, and Created for the batches of the other servers.
 	Base    store.Version
 	Created store.Creations
 }
@@ -112,14 +124,41 @@ func (c *change) value() store.Value {
 	}
 }
 
-// step is a batch that the script asks for: an edit made in this server, or, when Origin is not
-// zero, a batch received from another one.
+// step is what the script asks for: an edit made in this server, or, when Origin is not zero, a batch
+// received from another one.
 type step struct {
-	Author  string // no other step of the script has it
+	Author  string // no other batch of the script has it
 	Origin  store.ServerID
 	Seq     uint64
 	Version store.Version
 	Changes []change
+	// Again: the batch is in the database already. It may only bring private parts that are missing.
+	Again bool `json:",omitempty"`
+	// Refused, when not empty, is in the error of the edit, which has to be refused.
+	Refused string `json:",omitempty"`
+
+	// later has the batches that other servers made together with this one, and that arrive after it.
+	later []*step
+	// extra: it is not of the script, and the next step is the same as without it.
+	extra bool
+}
+
+// what says, for the messages, which step it is.
+func (s *step) what() string {
+	switch {
+	case s.Again:
+		return fmt.Sprintf("batch %d of server %s (%s), received again", s.Seq, s.Origin, s.Author)
+	case s.Refused != "":
+		return s.Author + ", an edit to refuse"
+	}
+	return s.Author
+}
+
+// again returns a batch as another server sends it after it was recorded.
+func (s *step) again() *step {
+	b := *s
+	b.Again, b.later, b.Changes = true, nil, slices.Clone(s.Changes)
+	return &b
 }
 
 func (s *step) edit() store.Edit {
@@ -136,110 +175,13 @@ func (s *step) batch() store.Batch {
 		Source: store.SourceWeb, Time: time.UnixMilli(int64(s.Version.Time)).UTC()}} //nolint:gosec // G115: milliseconds of this century
 	for i := range s.Changes {
 		c := &s.Changes[i]
-		b.Changes = append(b.Changes, store.Change{Key: c.Key.store(), Op: c.Op, Value: c.value(), Created: c.Created, Private: c.Value.Private})
+		change := store.Change{Key: c.Key.store(), Op: c.Op, Value: c.value(), Created: c.Created, Private: c.Value.Private}
+		if c.Omitted {
+			change.Private, change.PrivateOmitted = nil, true
+		}
+		b.Changes = append(b.Changes, change)
 	}
 	return b
-}
-
-// entry is an item in the model.
-type entry struct {
-	value
-	version store.Version
-}
-
-// model is what the database has to have after some steps of the script, worked out without the
-// product: every step was made after the ones before it arrived, so the rules of specs/007 that
-// matter here are few. The newest version of an item stays, and a zone or an account takes with
-// it all that it had.
-type model struct {
-	items   map[key]entry
-	created map[key]store.Version // of the zones and accounts that exist
-	deleted map[key]bool          // the ones that were deleted once
-	newest  map[string]store.Version
-	last    store.Version // the newest of all
-	lastOf  map[store.ServerID]store.Version
-	seq     map[store.ServerID]uint64
-	done    []applied
-	changes int
-}
-
-// applied is a step that is in the database, with the version that it got.
-type applied struct {
-	*step
-	origin  store.ServerID // also of the steps of this server
-	seq     uint64
-	version store.Version
-}
-
-func newModel() *model {
-	return &model{items: map[key]entry{}, created: map[key]store.Version{}, deleted: map[key]bool{},
-		newest: map[string]store.Version{}, lastOf: map[store.ServerID]store.Version{}, seq: map[store.ServerID]uint64{}}
-}
-
-func newer(a, b store.Version) store.Version {
-	if a.Less(b) {
-		return b
-	}
-	return a
-}
-
-// apply counts a step as done. local is the identity of the server under test.
-func (m *model) apply(s *step, version store.Version, local store.ServerID) {
-	origin := s.Origin
-	if origin == 0 {
-		origin = local
-	}
-	for _, owners := range []bool{true, false} {
-		for i := range s.Changes {
-			c := &s.Changes[i]
-			if owner := c.Key.Kind == store.KindZone || c.Key.Kind == store.KindAccount; owner == owners {
-				m.change(c, version, owner)
-			}
-			if c.Key.Kind == store.KindZone || c.Key.Kind == store.KindRRset || c.Key.Kind == store.KindDNSSECKey {
-				m.newest[c.Key.Zone] = newer(m.newest[c.Key.Zone], version)
-			}
-		}
-	}
-	m.last = newer(m.last, version)
-	m.lastOf[origin] = version
-	m.seq[origin]++
-	m.changes += len(s.Changes)
-	m.done = append(m.done, applied{step: s, origin: origin, seq: m.seq[origin], version: version})
-}
-
-func (m *model) change(c *change, version store.Version, owner bool) {
-	_, exists := m.items[c.Key]
-	switch {
-	case m.items[c.Key].version != (store.Version{}) && version.Less(m.items[c.Key].version):
-	case c.Op != store.OpDelete:
-		if owner && !exists {
-			m.created[c.Key] = version
-		}
-		m.items[c.Key] = entry{value: c.Value, version: version}
-	case owner:
-		maps.DeleteFunc(m.items, func(k key, _ entry) bool {
-			return c.Key.Zone != "" && k.Zone == c.Key.Zone || c.Key.Account != "" && k.Account == c.Key.Account
-		})
-		delete(m.created, c.Key)
-		m.deleted[c.Key] = true
-	default:
-		delete(m.items, c.Key)
-	}
-}
-
-// keys returns the items that keep accepts, in an order that does not change between runs.
-func (m *model) keys(keep func(key) bool) []key {
-	var out []key
-	for k := range m.items {
-		if keep(k) {
-			out = append(out, k)
-		}
-	}
-	slices.SortFunc(out, func(a, b key) int {
-		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Zone, b.Zone), cmp.Compare(a.Name, b.Name),
-			cmp.Compare(a.Type, b.Type), cmp.Compare(a.Account, b.Account), cmp.Compare(a.ID, b.ID))
-	})
-	return out
 }
 
 // author makes the next step of the script. What it draws depends only on the seed, on the number
@@ -247,84 +189,150 @@ func (m *model) keys(keep func(key) bool) []key {
 // interruption that lost a step, the same one is made again, with the same content.
 type author struct {
 	*rand.Rand
-	m      *model
-	remote bool
-	s      *step
-	in     map[key]bool // in the step already
+	m    *model
+	life int
+	made []*step // now, by other servers
+	// Of the step in progress.
+	s  *step
+	in map[key]bool
 }
 
 func nextStep(seed uint64, life int, m *model) *step {
-	number := len(m.done)
-	source := rand.NewPCG(seed, uint64(life)<<32|uint64(number)) //nolint:gosec // G115: small and positive
-	a := &author{Rand: rand.New(source), m: m,                   //nolint:gosec // G404: the test needs numbers that repeat
-		s: &step{Author: fmt.Sprintf("life %d step %d", life, number)}, in: map[key]bool{}}
-	a.write(life)
-	return a.s
+	source := rand.NewPCG(seed, uint64(life)<<32|uint64(m.steps)) //nolint:gosec // G115: small and positive
+	a := &author{Rand: rand.New(source), m: m, life: life}        //nolint:gosec // G404: the test needs numbers that repeat
+	return a.next()
 }
 
-func (a *author) write(life int) {
+func (a *author) next() *step {
+	if len(a.m.later) > 0 && a.IntN(2) == 0 {
+		// The deletion of author.twins takes longer: until it comes, there are changes in reserve.
+		if s := pick(a, a.m.later); s.Origin != gone || a.IntN(3) == 0 {
+			return s
+		}
+	}
 	zones := a.m.keys(func(k key) bool { return k.Kind == store.KindZone })
-	kind := a.IntN(20)
+	kind := a.IntN(28)
 	switch {
 	case len(zones) == 0:
-		a.createZone()
+		return a.batch(0, nil, a.createZone)
 	case kind < 3 && len(zones) < zoneCount:
-		a.remote = kind == 2
-		a.createZone()
-	case kind < 6 && len(zones) > 2:
-		a.remote = kind == 5
-		a.put(pick(a, zones), store.OpDelete, value{})
-	case kind < 9:
-		a.accounts()
-	case kind < 12:
-		a.behind(zones)
-	case kind < 16: // enough for the write-ahead log to fill up and go to the database now and then
-		a.remote = kind == 15
+		return a.batch(a.origin(kind == 2), nil, a.createZone)
+	case kind < 5 && len(zones) > 2:
+		return a.batch(a.origin(kind == 4), nil, func() { a.put(pick(a, zones), store.OpDelete, value{}) })
+	case kind < 8:
+		return a.batch(a.origin(a.IntN(2) == 0), nil, a.accounts)
+	case kind < 10:
+		return a.batch(behind, nil, func() { a.old(zones) })
+	case kind < 15: // enough for the write-ahead log to fill up and go to the database now and then
 		zone := pick(a, zones)
-		for range 100 + a.IntN(60) {
-			a.set(zone, a.IntN(namesPerZone), dns.TypeTXT, bigSet)
-		}
+		return a.batch(a.origin(kind == 14), nil, func() { a.big(zone) })
+	case kind < 19:
+		return a.batch(a.origin(kind == 18), nil, func() { a.small(zones) })
+	case kind < 22:
+		return a.twins()
+	case kind < 23:
+		return a.swapped(zones)
+	case kind < 26 && len(a.m.done) > 0:
+		return a.again()
 	default:
-		a.remote = kind == 19
-		for range 1 + a.IntN(12) { // of any zone: a batch is whole also when it is of several
-			a.set(pick(a, zones), a.IntN(namesPerZone), pick(a, setTypes), 20)
+		return a.refused(zones)
+	}
+}
+
+// origin returns the server that makes a batch: this one, or ahead.
+func (a *author) origin(remote bool) store.ServerID {
+	if remote {
+		return ahead
+	}
+	return 0
+}
+
+// batch makes a batch of a server, with the changes that write puts in it. known has the creations that
+// the server knows instead of the ones that count here.
+func (a *author) batch(origin store.ServerID, known map[key]store.Version, write func()) *step {
+	s := &step{Author: fmt.Sprintf("life %d step %d", a.life, a.m.steps), Origin: origin}
+	if len(a.made) > 0 {
+		s.Author += fmt.Sprintf(" batch %d", len(a.made)+1)
+	}
+	if origin != 0 {
+		s.Seq, s.Version = a.m.made[origin]+1, a.version(origin)
+		for _, b := range a.made {
+			if b.Origin == origin {
+				s.Seq++
+			}
 		}
 	}
-	if a.remote && a.s.Origin == 0 {
-		a.s.Origin, a.s.Version = ahead, a.m.last
-		a.s.Version.Server = ahead
-		a.s.Version.Counter = 0
-		if life%2 == 0 { // in the other lives, the clock of this server stays ahead of the versions
-			a.s.Version.Time += a.Uint64N(5000)
-		}
-		a.s.Version.Time++
+	a.s, a.in = s, map[key]bool{}
+	write()
+	if origin == 0 {
+		return s
 	}
-	if a.s.Origin != 0 {
-		a.s.Seq = a.m.seq[a.s.Origin] + 1
-		for i := range a.s.Changes {
-			c := &a.s.Changes[i]
-			c.Created = a.creations(c.Key)
-		}
+	for i := range s.Changes {
+		c := &s.Changes[i]
+		c.Created = a.creations(c.Key, known)
+		c.Omitted = c.Value.Private != nil && a.IntN(3) == 0
 	}
+	a.made = append(a.made, s)
+	return s
+}
+
+// version returns the one of a new batch of another server.
+func (a *author) version(origin store.ServerID) store.Version {
+	if origin == behind {
+		v := a.m.lastOf[behind]
+		for _, created := range a.m.created {
+			v = newer(v, created)
+		}
+		v.Server = behind
+		v.Counter++
+		return v
+	}
+	v := a.m.last // newer than everything, also than what did not arrive yet
+	for _, last := range a.m.lastOf {
+		v = newer(v, last)
+	}
+	for _, b := range a.made {
+		v = newer(v, b.Version)
+	}
+	v = store.Version{Time: v.Time + 1, Server: origin}
+	if a.life%2 == 0 { // in the other lives, the clock of this server stays ahead of the versions
+		// So far that no life lasts as long: which one of two versions is the newer depends only on the seed.
+		v.Time += 60_000 + a.Uint64N(5000)
+	}
+	return v
 }
 
 func pick[T any](a *author, from []T) T { return from[a.IntN(len(from))] }
 
-// creations returns the ones under which a change of the step is made.
-func (a *author) creations(k key) (c store.Creations) {
+// creations returns the ones under which a change of a batch of another server is made.
+func (a *author) creations(k key, known map[key]store.Version) (c store.Creations) {
 	created := func(owner key) store.Version {
-		if v, ok := a.m.created[owner]; ok {
+		for _, other := range a.s.Changes {
+			if other.Key == owner && (other.Op == store.OpCreate || other.Op == store.OpRecreate) {
+				return a.s.Version
+			}
+		}
+		if v, ok := known[owner]; ok {
 			return v
 		}
-		return a.s.Version
+		return a.m.created[owner]
 	}
 	if k.Zone != "" {
-		c.Zone = created(key{Kind: store.KindZone, Zone: k.Zone})
+		c.Zone = created(k.zone())
 	}
 	if k.Account != "" {
-		c.Account = created(key{Kind: store.KindAccount, Account: k.Account})
+		c.Account = created(k.account())
 	}
 	return c
+}
+
+// creation returns the operation that creates a zone or an account, by a server that knows what this
+// one does.
+func (a *author) creation(owner key) store.Op {
+	if a.m.floor[owner].IsZero() {
+		return store.OpCreate
+	}
+	return store.OpRecreate
 }
 
 // put adds a change, unless the step has the item already.
@@ -333,16 +341,13 @@ func (a *author) put(k key, op store.Op, v value) {
 		return
 	}
 	a.in[k] = true
-	if _, exists := a.m.items[k]; !exists && op == store.OpCreate && a.m.deleted[k] {
-		op = store.OpRecreate
-	}
-	a.s.Changes = append(a.s.Changes, change{Key: k, Op: op, Value: v, Base: a.m.items[k].version})
+	a.s.Changes = append(a.s.Changes, change{Key: k, Op: op, Value: v, Base: a.m.base(k)})
 }
 
 // set puts a set of records, or now and then deletes it if it is there.
 func (a *author) set(zone key, name int, t dns.Type, size int) {
 	k := zone.set(fmt.Sprintf("n%d.", name), t)
-	if _, exists := a.m.items[k]; exists && a.IntN(4) == 0 {
+	if a.m.exists(k) && a.IntN(4) == 0 {
 		a.put(k, store.OpDelete, value{})
 		return
 	}
@@ -365,30 +370,53 @@ func (a *author) records(t dns.Type, size int) [][]byte {
 }
 
 func (a *author) bytes(n int) []byte {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = byte(a.IntN(256)) //nolint:gosec // G115: at most 255
+	b := make([]byte, 0, n+7)
+	for len(b) < n {
+		b = binary.LittleEndian.AppendUint64(b, a.Uint64())
 	}
-	return b
+	return b[:n:n]
 }
 
+// big puts many sets with much data in a zone.
+func (a *author) big(zone key) {
+	for range 100 + a.IntN(60) {
+		a.set(zone, a.IntN(namesPerZone), dns.TypeTXT, bigSet)
+	}
+}
+
+// small puts a few sets in any zone: a batch is whole also when it is of several.
+func (a *author) small(zones []key) {
+	for range 1 + a.IntN(12) {
+		a.set(pick(a, zones), a.IntN(namesPerZone), pick(a, setTypes), 20)
+	}
+}
+
+// createZone creates a zone that does not exist.
 func (a *author) createZone() {
 	var free []key
 	for i := range zoneCount {
-		if _, exists := a.m.items[zoneKey(i)]; !exists {
+		if !a.m.exists(zoneKey(i)) {
 			free = append(free, zoneKey(i))
 		}
 	}
 	zone := pick(a, free)
-	a.put(zone, store.OpCreate, value{Object: a.object()})
+	a.zone(zone, a.creation(zone))
+}
+
+// zone creates a zone with what it needs, a key and some sets.
+func (a *author) zone(zone key, op store.Op) {
+	a.put(zone, op, value{Object: a.object()})
 	a.put(zone.set("", dns.TypeSOA), store.OpPut, value{TTL: 3600, Data: wireOf(zone, dns.TypeSOA,
 		"ns1.example. admin.example. 0 7200 900 1209600 300")})
 	a.put(zone.set("", dns.TypeNS), store.OpPut, value{TTL: 3600, Data: wireOf(zone, dns.TypeNS, "ns1.example.", "ns2.example.")})
-	a.put(key{Kind: store.KindDNSSECKey, Zone: zone.Zone, ID: "key"}, store.OpPut, value{Object: a.object(), Private: a.bytes(32)})
+	a.put(key{Kind: store.KindDNSSECKey, Zone: zone.Zone, ID: "key"}, store.OpPut, a.secret())
 	for range a.IntN(40) {
 		a.set(zone, a.IntN(namesPerZone), pick(a, setTypes), 100)
 	}
 }
+
+// secret returns a value with a private part.
+func (a *author) secret() value { return value{Object: a.object(), Private: a.bytes(32)} }
 
 func wireOf(zone key, t dns.Type, texts ...string) [][]byte {
 	set, err := dns.ParseRRset(mustName(zone.Zone), t, 3600, texts, mustName(zone.Zone))
@@ -407,22 +435,26 @@ func (a *author) object() string { return fmt.Sprintf(`{"note":"%x"}`, a.bytes(8
 // accounts creates an account with its tokens, changes them or deletes it.
 func (a *author) accounts() {
 	account := accountKey(a.IntN(accountCount))
-	a.remote = a.IntN(2) == 0
-	if _, exists := a.m.items[account]; exists && a.IntN(3) == 0 {
+	switch exists := a.m.exists(account); {
+	case exists && a.IntN(3) == 0:
 		a.put(account, store.OpDelete, value{})
 		return
-	} else if !exists {
-		a.put(account, store.OpCreate, value{Object: a.object(), Private: a.bytes(60)})
+	case !exists:
+		a.put(account, a.creation(account), a.secret())
+	case a.s.Origin == 0 && !a.m.current(account).missing && a.IntN(2) == 0:
+		a.put(account, store.OpPut, value{Object: a.object()}) // the private part stays
 	}
-	for i := range 1 + a.IntN(4) {
-		a.put(key{Kind: store.KindToken, Account: account.Account, ID: fmt.Sprintf("token%d", i)}, store.OpPut,
-			value{Object: a.object(), Private: a.bytes(32)})
+	a.tokens(account, 1+a.IntN(4))
+}
+
+func (a *author) tokens(account key, n int) {
+	for i := range n {
+		a.put(key{Kind: store.KindToken, Account: account.Account, ID: fmt.Sprintf("token%d", i)}, store.OpPut, a.secret())
 	}
 }
 
-// behind is a batch that another server made long ago, on sets that exist: some of its changes lose.
-func (a *author) behind(zones []key) {
-	a.s.Origin, a.s.Version = behind, a.m.lastOf[behind]
+// old is what a server made long ago, on sets that exist: some of its changes lose.
+func (a *author) old(zones []key) {
 	sets := a.m.keys(func(k key) bool { return k.Kind == store.KindRRset && strings.HasPrefix(k.Name, "n") })
 	for range 1 + a.IntN(10) {
 		if len(sets) > 0 {
@@ -431,9 +463,130 @@ func (a *author) behind(zones []key) {
 		}
 	}
 	a.put(pick(a, zones), store.OpPut, value{Object: a.object()})
-	for _, c := range a.s.Changes {
-		a.s.Version = newer(a.s.Version, a.creations(c.Key).Zone)
+}
+
+// twins is what three servers that were apart did to a zone, or an account, that exists: ahead
+// created it too, or created it again after a deletion that nobody else knew of; then apart, which only
+// knows the creation that was here, changed the same items; and gone deleted that one, before the
+// new creation. The batches arrive in any order. As long as the deletion does not, the changes of apart
+// win, and the ones of ahead are in reserve: they were made under a newer creation.
+func (a *author) twins() *step {
+	owner := pick(a, a.m.keys(key.owner))
+	known := map[key]store.Version{owner: a.m.created[owner]}
+	deletion := a.batch(gone, known, func() { a.put(owner, store.OpDelete, value{}) })
+	creation := a.batch(ahead, nil, func() {
+		op := store.OpCreate
+		if a.IntN(5) == 0 {
+			op = store.OpRecreate
+		}
+		if owner.Kind == store.KindZone {
+			a.zone(owner, op)
+		} else {
+			a.put(owner, op, a.secret())
+			a.tokens(owner, 4)
+		}
+	})
+	changes := a.batch(apart, known, func() {
+		for _, c := range creation.Changes {
+			switch {
+			case c.Key.Type == dns.TypeSOA || c.Key.Type == dns.TypeNS || a.IntN(4) == 0:
+			case !c.Key.owner() && a.IntN(4) == 0:
+				a.put(c.Key, store.OpDelete, value{})
+			case c.Key.Kind == store.KindRRset:
+				a.put(c.Key, store.OpPut, value{TTL: 60, Data: a.records(c.Key.Type, 60)})
+			case c.Key.Kind == store.KindZone:
+				a.put(c.Key, store.OpPut, value{Object: a.object()})
+			default:
+				a.put(c.Key, store.OpPut, a.secret())
+			}
+		}
+		if owner.Kind == store.KindZone {
+			a.set(owner, a.IntN(namesPerZone), dns.TypeA, 0)
+		} else {
+			a.put(owner, store.OpPut, a.secret())
+		}
+	})
+	return a.arrive(creation, changes, deletion)
+}
+
+// swapped is two batches of the same server, where the second one arrives first. When there is room
+// for a zone, the first one creates it.
+func (a *author) swapped(zones []key) *step {
+	var first *step
+	zone := pick(a, zones)
+	if len(zones) < zoneCount {
+		first = a.batch(ahead, nil, a.createZone)
+		zone = first.Changes[0].Key
+	} else {
+		first = a.batch(ahead, nil, func() { a.small(zones) })
 	}
-	a.s.Version.Server = behind
-	a.s.Version.Counter++
+	known := map[key]store.Version{}
+	if first.Changes[0].Key == zone {
+		known[zone] = first.Version
+	}
+	second := a.batch(ahead, known, func() {
+		for _, c := range first.Changes {
+			if c.Key.Kind == store.KindRRset && c.Key.zone() == zone && c.Key.Type != dns.TypeSOA && c.Key.Type != dns.TypeNS {
+				a.put(c.Key, store.OpPut, value{TTL: 90, Data: a.records(c.Key.Type, 60)})
+			}
+		}
+		a.put(zone, store.OpPut, value{Object: a.object()})
+	})
+	second.later = []*step{first}
+	return second
+}
+
+// arrive returns the batch that arrives first, with the others for later.
+func (a *author) arrive(batches ...*step) *step {
+	a.Shuffle(len(batches), func(i, j int) { batches[i], batches[j] = batches[j], batches[i] })
+	batches[0].later = batches[1:]
+	return batches[0]
+}
+
+// again is a batch that this server has already, from another one that does not know it. More often than
+// not it is one that has what is missing here, or a part of it.
+func (a *author) again() *step {
+	waiting := a.m.waiting()
+	if len(waiting) == 0 || a.IntN(4) == 0 {
+		b := pick(a, a.m.done).again()
+		for i := range b.Changes {
+			c := &b.Changes[i] // the server that sends it may not have the private part any more
+			c.Omitted = c.Value.Private != nil && (c.Omitted || a.IntN(2) == 0)
+		}
+		return b
+	}
+	version := pick(a, waiting)
+	b := a.m.done[slices.IndexFunc(a.m.done, func(b applied) bool { return b.Version == version })].again()
+	for i := range b.Changes {
+		if c := &b.Changes[i]; c.Omitted {
+			c.Omitted = a.IntN(4) == 0
+		}
+	}
+	return b
+}
+
+// refused is an edit with right changes, and a wrong one at the end: the store has written the others
+// when it finds out that the zone of that one does not exist.
+func (a *author) refused(zones []key) *step {
+	reason := a.IntN(4)
+	return a.batch(0, nil, func() {
+		if a.IntN(3) == 0 {
+			a.big(pick(a, zones))
+		} else {
+			a.small(zones)
+		}
+		waiting := a.m.keys(func(k key) bool { return a.m.current(k).missing })
+		switch {
+		case reason == 0:
+			a.put(pick(a, zones), store.OpPut, value{Object: a.object()})
+			a.s.Changes[len(a.s.Changes)-1].Base = store.Version{Time: 1} // an old one
+			a.s.Refused = "changed after it was read"
+		case reason == 1 && len(waiting) > 0:
+			a.put(pick(a, waiting), store.OpPut, value{Object: a.object()})
+			a.s.Refused = "has not arrived"
+		default:
+			a.set(zoneKey(zoneCount), 0, dns.TypeA, 0) // there is never such a zone
+			a.s.Refused = "does not exist"
+		}
+	})
 }

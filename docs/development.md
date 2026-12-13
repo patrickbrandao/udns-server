@@ -492,30 +492,41 @@ To change something:
 
 `make crash` runs `test/crash`, a program for the tests only: nothing of it is part of the binary or of the image of the
 product. `scripts/check-crash.sh` builds it and runs it in one container without a network, with the data folders in a
-volume, as in the product. It takes from one to three minutes, downloads nothing, and removes the container, its
+volume, as in the product. It takes from one to four minutes, downloads nothing, and removes the container, its
 volume and the image at the end.
 
 The program starts another process, which opens a data folder and writes batches with `internal/store`, as the product
 does. It kills that process with `SIGKILL`, checks what is left, and starts the next one over the same folder, at least
-600 times. After 20 interruptions it goes on with a new folder; one in four begins with a database of schema version 1,
+600 times. After 15 interruptions it goes on with a new folder; one in two begins with a database of schema version 1,
 which the first start has to copy and migrate.
 
-- **What is written:** edits of this server and batches of two others, one whose versions are always the newest and one
-  whose changes lose to the later ones; sets of records of several zones at once, large batches, zones, keys, accounts
-  and tokens created, deleted and created again. The process also closes the store and opens it again.
+- **What is written:** edits of this server and batches of four others; sets of records of several zones at once, large
+  batches, zones, keys, accounts and tokens created, deleted and created again. The process also closes the store and
+  opens it again. The batches of the other servers include:
+  - changes that lose to later ones, and batches that arrive after a later one of the same server;
+  - the same zone or account created in two servers that did not know of each other, changed in a third one, and deleted
+    in a fourth one, in any order: the changes that lost stay in reserve until the deletion comes;
+  - batches without a private part, and the same ones with it;
+  - batches that are there already: old ones, and, after each interruption, the one that was being written.
+- **What is refused:** edits with right changes and a wrong one at the end, which must leave nothing behind.
 - **What counts as confirmed:** the process says where it is through a pipe, and says that a batch is done only after
-  `Commit` or `Apply` returned without an error.
+  `Commit` or `Apply` returned without an error. One that is done without any transaction committed fails the run, and so
+  does a process that says nothing for 3 minutes.
 - **What is checked after each interruption,** in a copy, so that the next process starts over what the interruption
   left: the store opens, with the same identity; each confirmed batch is in the history, with all its changes; the batch
   in progress is there whole or not at all; the items, their versions, values and private parts are the ones that the
-  batches give, worked out by the program itself and not by the product; the last version seen is the one of the newest
-  batch, so it did not go back; the zones in memory have exactly what the database has; and `PRAGMA integrity_check`
-  and `foreign_key_check` find nothing. The running process compares its zones in memory with the database too, now and
-  then.
+  batches give, worked out by the program itself and not by the product (`test/crash/model.go`, from specs/007 and
+  specs/008); the tables have exactly the rows that the same rules give, also what only a later batch would show: the
+  changes in reserve, the private parts still to arrive, the last deletion of each zone and account, and the sets of
+  deleted zones; the last version seen is the one of the newest batch, so it did not go back; the zones in memory have
+  exactly what the database has; and `PRAGMA integrity_check` and `foreign_key_check` find nothing. The running process
+  compares its zones in memory with the database too, now and then.
 - **Where the process died:** the moment is drawn, and where it fell is measured afterwards: from the last thing that
-  the process said, from the write-ahead log, and from the state of the checkpoint in `udns.db-shm`. The summary has how
-  many interruptions fell in each point. With less than 5 in one of them, the run goes on up to twice as many, and then
-  fails; only the end of the close, which lasts for the removal of two files, has no minimum.
+  the process said, from the write-ahead log, from the state of the checkpoint and of the index of the log in
+  `udns.db-shm`, and, during a start, from the copy of the database and the version of the schema. The summary has how
+  many interruptions fell in each point, and how many times each of the paths above was taken. With less than 5 in one
+  of them, the run goes on up to twice as many interruptions, and then fails; only three points that last
+  for a moment have no minimum: the recovery of the log, the end of a migration, and the end of the close.
 - **The seed** is in the first line. `-seed` makes the same batches again, in the same order; the moments of the
   interruptions depend on the machine too. For 2000 interruptions:
   `sh scripts/check-cache.sh sh scripts/check-crash.sh .cache/check -n 2000`. On this machine, without Docker:
@@ -802,9 +813,11 @@ pinned in `web/package-lock.json`.
   `make containers`.
 - **compare:** each difference shows both answers, and the summary has a line for each name. See
   [Accepted differences](#accepted-differences). To run the step alone: `make compare`.
-- **crash:** the message says which batch, and what was expected. The data folder, as the killed process left it, is in
-  `.cache/check/crash-failure.<random>` until `make clean`: open a copy of it. The seed repeats the batches, not the
-  moment: run it a few times, or with a larger `-n`. To run the step alone: `make crash`. See
+- **crash:** the message says which batch, and what was expected. When it has two lines, the one of the database is
+  often nearer to the cause. The data folder, as the killed process left it, is in
+  `.cache/check/crash-failure.<random>` until `make clean`: open a copy of it. `stopped before the end` is no failure of
+  the product: the run was interrupted, or took more than 30 minutes, and there is no folder. The seed repeats the
+  batches, not the moment: run it a few times, or with a larger `-n`. To run the step alone: `make crash`. See
   [Interrupted writes](#interrupted-writes).
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target

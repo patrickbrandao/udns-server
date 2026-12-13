@@ -8,13 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -42,7 +46,7 @@ func testWriter(ctx context.Context, dir string) *exec.Cmd {
 func TestInterruptions(t *testing.T) {
 	var out bytes.Buffer
 	r := &runner{out: &out, newCommand: testWriter, dir: t.TempDir(), copies: filepath.Join(t.TempDir(), "copy"),
-		keep: t.TempDir(), seed: 80, wanted: 12, perLife: 3}
+		keep: t.TempDir(), seed: 80, wanted: 9, perLife: 3}
 	if err := r.run(t.Context()); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
@@ -50,7 +54,7 @@ func TestInterruptions(t *testing.T) {
 	for _, n := range r.points {
 		sum += n
 	}
-	if r.total != 12 || sum != r.total || !strings.Contains(out.String(), "crash: 12 interruptions, ") {
+	if r.total != 9 || sum != r.total || !strings.Contains(out.String(), "crash: 9 interruptions, ") {
 		t.Errorf("%d interruptions, %d in the points:\n%s", r.total, sum, out.String())
 	}
 }
@@ -58,13 +62,13 @@ func TestInterruptions(t *testing.T) {
 func TestArguments(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	var out bytes.Buffer
-	if err := crash(t.Context(), []string{"-n", "0", "-min", "0", "-seed", "7"}, &out, testWriter); err != nil {
+	if err := crash(t.Context(), []string{"-n", "1", "-min", "0", "-seed", "7"}, &out, testWriter); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "crash: seed 7 ") {
 		t.Errorf("the seed is not shown:\n%s", out.String())
 	}
-	for _, args := range [][]string{{"-nothing"}, {"more"}, {"-dir", "/nowhere/at/all"}} {
+	for _, args := range [][]string{{"-nothing"}, {"more"}, {"-dir", "/nowhere/at/all"}, {"-n", "0"}, {"-n", "-1"}, {"-min", "-1"}} {
 		if err := crash(t.Context(), args, io.Discard, testWriter); err == nil {
 			t.Errorf("%v: accepted", args)
 		}
@@ -77,9 +81,13 @@ func TestWriterFailure(t *testing.T) {
 	const growing = "$(printf %032d $n)"
 	answer := func(identity, version string) string {
 		return "echo start; echo opened " + identity + "; n=100; while read command; do n=$((n + 1)); case $command in *Check*) echo checked ;; " +
-			"*) echo begin; echo commit; echo done " + version + " ;; esac; done; echo closing; echo closed"
+			"*) echo begin; echo commit; echo done " + version + " false ;; esac; done; echo closing; echo closed"
 	}
 	for _, c := range []struct{ name, script, want string }{
+		{"it confirms without a commit", strings.ReplaceAll(answer("$identity", growing), "echo commit; ", ""), "no transaction was committed for it"},
+		{"it stops in the middle of a commit", "echo start; echo opened $identity; while read command; do case $command in *Check*) echo checked ;; *) echo begin; echo commit; exec sleep 600 ;; esac; done; exec sleep 600", "no word from the writer for 2s"},
+		{"it never starts", "exec sleep 600", "no word from the writer for 2s"},
+		{"it has a new batch already", strings.ReplaceAll(answer("$identity", growing), " false ", " true "), "the batch was there already: true"},
 		{"it fails at the start", "echo start; echo no luck >&2; exit 3", "no luck"},
 		{"it ends without a word", "exit 0", "ended before start"},
 		{"another one killed it", "echo start; kill -9 $$", "signal: killed"},
@@ -92,6 +100,9 @@ func TestWriterFailure(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := &runner{out: io.Discard, dir: t.TempDir(), copies: filepath.Join(t.TempDir(), "copy"), keep: t.TempDir(),
 				seed: 1, wanted: 200, perLife: 200}
+			if strings.Contains(c.want, "no word") { // the others may take long, in a busy machine
+				r.patience = 2 * time.Second
+			}
 			r.newCommand = func(ctx context.Context, dir string) *exec.Cmd {
 				s, err := store.Open(ctx, dir) // a good database, without any batch
 				if err != nil {
@@ -115,6 +126,36 @@ func TestWriterFailure(t *testing.T) {
 	}
 }
 
+// A run that is told to stop, or that has no time left, is no failure of the product.
+func TestStopped(t *testing.T) {
+	ctx, stop := context.WithCancelCause(t.Context())
+	defer stop(nil)
+	started := 0
+	r := &runner{out: io.Discard, dir: t.TempDir(), copies: filepath.Join(t.TempDir(), "copy"), keep: t.TempDir(), seed: 2, wanted: 200, perLife: 200}
+	r.newCommand = func(ctx context.Context, dir string) *exec.Cmd {
+		if started++; started == 4 {
+			time.AfterFunc(20*time.Millisecond, func() { stop(errors.New("no time left")) })
+		}
+		return testWriter(ctx, dir)
+	}
+	err := r.run(ctx)
+	if err == nil || !strings.HasPrefix(err.Error(), "stopped before the end, after ") || !strings.HasSuffix(err.Error(), " interruptions with nothing wrong: no time left") {
+		t.Errorf("the error is %v", err)
+	}
+	if kept, err := os.ReadDir(r.keep); err != nil || len(kept) > 0 {
+		t.Errorf("the data folder was kept: %v, %v", kept, err)
+	}
+}
+
+// simulate counts a step as done, with the version that it would get.
+func simulate(m *model, s *step) {
+	version := s.Version
+	if s.Origin == 0 {
+		version = store.Version{Time: newer(m.last, store.Version{Time: 1 << 40}).Time + 1, Server: 1}
+	}
+	m.apply(s, version, 1)
+}
+
 // What is asked for depends on the seed, not on the number of times that a step is made again.
 func TestScriptRepeats(t *testing.T) {
 	encode := func(s *step) []byte {
@@ -127,17 +168,13 @@ func TestScriptRepeats(t *testing.T) {
 	script := func(seed uint64) string {
 		m := newModel()
 		var out strings.Builder
-		for number := range 30 {
+		for number := range 60 {
 			first := nextStep(seed, 2, m)
 			if !bytes.Equal(encode(first), encode(nextStep(seed, 2, m))) {
 				t.Fatalf("step %d changed", number)
 			}
 			out.Write(encode(first))
-			version := first.Version
-			if first.Origin == 0 {
-				version = store.Version{Time: newer(m.last, store.Version{Time: 1 << 40}).Time + 1, Server: 1}
-			}
-			m.apply(first, version, 1)
+			simulate(m, first)
 		}
 		return out.String()
 	}
@@ -150,8 +187,94 @@ func TestScriptRepeats(t *testing.T) {
 	}
 }
 
-// history is a data folder with the first steps of a script, made without interruption.
-func history(t *testing.T, steps int) (dir string, m *model, local store.ServerID) {
+// The script takes every path, whatever the seed.
+func TestScriptPaths(t *testing.T) {
+	for seed := range uint64(2) {
+		r := &runner{}
+		for life := range 6 {
+			m := newModel()
+			for range 60 {
+				s := nextStep(seed, life, m)
+				if s.Refused != "" {
+					r.paths[refusedEdit]++
+				} else {
+					r.take(m, s)
+				}
+				simulate(m, s)
+				r.look(m)
+			}
+		}
+		for p, n := range r.paths[:partOfTransaction] {
+			if n < 5 {
+				t.Errorf("seed %d: %d %s", seed, n, pathNames[p])
+			}
+		}
+	}
+}
+
+// The rules of specs/007 and specs/008, on the changes that decide them.
+func TestModel(t *testing.T) {
+	zone := zoneKey(0)
+	set := zone.set("n1.", dns.TypeA)
+	at := func(time uint64, server store.ServerID) store.Version {
+		return store.Version{Time: time, Server: server}
+	}
+	first, second := at(10, 2), at(30, 3)
+	put := func(version store.Version, created store.Version) *step {
+		return &step{Author: version.String(), Origin: version.Server, Version: version, Changes: []change{{Key: set, Op: store.OpPut,
+			Value: value{Data: [][]byte{{192, 0, 2, 1}}}, Created: store.Creations{Zone: created}}}}
+	}
+	owner := func(version, created store.Version, op store.Op) *step {
+		return &step{Origin: version.Server, Version: version, Changes: []change{{Key: zone, Op: op, Value: value{Object: "{}"}, Created: store.Creations{Zone: created}}}}
+	}
+	batches := []*step{
+		owner(first, first, store.OpCreate), put(at(11, 2), first), put(at(40, 4), first),
+		owner(second, second, store.OpCreate), put(at(31, 3), second), put(at(32, 3), second),
+		owner(at(20, 5), first, store.OpDelete),
+	}
+	run := func(order []int) *model {
+		m := newModel()
+		for _, i := range order {
+			b := *batches[i]
+			b.Seq = b.Version.Time // the numbers do not matter here
+			m.apply(&b, b.Version, 1)
+		}
+		return m
+	}
+	before := run([]int{0, 1, 2, 3, 4, 5})
+	if f := before.current(set); f.version != at(40, 4) {
+		t.Errorf("before the deletion, the set has version %s", f.version)
+	}
+	if kept := before.reserve(set); len(kept) != 1 || kept[0].version != at(32, 3) {
+		t.Errorf("before the deletion, the reserve has %v", kept)
+	}
+	after := run([]int{0, 1, 2, 3, 4, 5, 6})
+	if f := after.current(set); f.version != at(32, 3) || len(after.reserve(set)) != 0 || after.floor[zone] != at(20, 5) || after.created[zone] != second {
+		t.Errorf("after the deletion, the set has version %s, %d in reserve, floor %s, created %s",
+			f.version, len(after.reserve(set)), after.floor[zone], after.created[zone])
+	}
+	// The set that the deletion found is in the history, and the one newer than it is not.
+	if dropped := run([]int{0, 1, 6}).dropped; len(dropped) != 1 {
+		t.Errorf("dropped: %v", dropped)
+	}
+	if len(after.dropped) != 0 {
+		t.Errorf("dropped: %v", after.dropped)
+	}
+	want := after.rows()
+	random := rand.New(rand.NewPCG(1, 1)) //nolint:gosec // G404: any order serves, and the same ones each time
+	for range 20 {
+		order := random.Perm(len(batches))
+		got := run(order).rows()
+		maps.DeleteFunc(got, func(id rowID, _ []string) bool { return id.table == "dropped_rrset" }) // it depends on the order
+		if !maps.EqualFunc(got, want, slices.Equal) {
+			t.Fatalf("in the order %v: %v, not %v", order, got, want)
+		}
+	}
+}
+
+// history is a data folder with the first steps of a script, made without interruption, until the model
+// has what enough asks for.
+func history(t *testing.T, seed uint64, enough func(*model) bool) (dir string, m *model, local store.ServerID) {
 	t.Helper()
 	dir, m = t.TempDir(), newModel()
 	s, err := store.Open(t.Context(), dir)
@@ -163,23 +286,20 @@ func history(t *testing.T, steps int) (dir string, m *model, local store.ServerI
 			t.Error(err)
 		}
 	}()
-	for range steps {
-		perform(t, s, m, nextStep(10, 2, m))
+	for !enough(m) {
+		if m.steps > 300 {
+			t.Fatal("the script of this seed does not get there")
+		}
+		perform(t, s, m, nextStep(seed, 2, m))
 	}
 	return dir, m, s.ServerID()
 }
 
 func perform(t *testing.T, s *store.Store, m *model, next *step) {
 	t.Helper()
-	var result store.Result
-	var err error
-	if next.Origin == 0 {
-		result, err = s.Commit(t.Context(), next.edit())
-	} else {
-		result, err = s.Apply(t.Context(), next.batch())
-	}
+	result, err := next.run(t.Context(), s)
 	if err != nil {
-		t.Fatalf("%s: %v", next.Author, err)
+		t.Fatal(err)
 	}
 	m.apply(next, result.Version, s.ServerID())
 }
@@ -206,35 +326,56 @@ func execute(t *testing.T, dir, query string, args ...any) {
 
 // Each defect is planted in a good database, by hand, and the check has to name it.
 func TestCheckFindsDefects(t *testing.T) {
-	const steps = 25
-	good, m, local := history(t, steps)
-	if len(m.seq) != 3 || m.seq[local] == 0 || len(m.deleted) == 0 || len(m.items) < 50 {
-		t.Fatalf("the script of this seed does not have everything: %v, %d deleted, %d items", m.seq, len(m.deleted), len(m.items))
-	}
-	last := m.done[steps-1]
+	// A seed that gets there soon.
+	good, m, local := history(t, 141, func(m *model) bool {
+		missing, kept := map[string]bool{}, false // in which tables, and in reserve
+		for k := range m.facts {
+			for _, f := range m.reserve(k) {
+				missing["reserve"] = missing["reserve"] || f.missing
+				kept = kept || f.Value.Private != nil && !f.missing
+			}
+			missing["item"] = missing["item"] || m.current(k).missing
+		}
+		return len(m.received) == 5 && len(m.floor) > 0 && len(m.dropped) > 0 && missing["item"] && missing["reserve"] && kept &&
+			len(m.keys(func(k key) bool { return k.Type == dns.TypeTXT })) > 50
+	})
+	last := m.done[len(m.done)-1]
 	for _, c := range []struct {
 		name, query, want string
-		database          bool // the batches were compared before: what reads the file has to find it
+		database          bool // only what reads the file, without the store
 	}{
 		{"nothing", "", "", false},
-		{"a confirmed batch is not there", "PRAGMA foreign_keys = OFF; DELETE FROM batch WHERE origin = x'" + last.origin.String() +
-			"' AND seq = " + fmt.Sprint(last.seq), "the confirmed batch " + fmt.Sprint(last.seq) + " of server " + last.origin.String(), false},
-		{"a confirmed batch has less changes", "DELETE FROM change WHERE version = x'" + last.version.String() + "' AND position = 0",
+		{"a confirmed batch is not there", "PRAGMA foreign_keys = OFF; DELETE FROM batch WHERE origin = x'" + last.Origin.String() +
+			"' AND seq = " + fmt.Sprint(last.Seq), "the confirmed batch " + fmt.Sprint(last.Seq) + " of server " + last.Origin.String(), false},
+		{"a confirmed batch has less changes", "DELETE FROM change WHERE version = x'" + last.Version.String() + "' AND position = 0",
 			"changes, not", false},
 		{"a change of a confirmed batch has another value", "UPDATE change SET value = CAST(value || x'0003666f6f' AS BLOB) WHERE kind = 'rrset' AND value IS NOT NULL", "change ", false},
 		{"a set is not there", "DELETE FROM rrset WHERE type = 16 AND name = (SELECT max(name) FROM rrset WHERE value IS NOT NULL AND type = 16)", "does not exist", false},
 		{"a token that nobody made", "INSERT INTO item SELECT kind, zone, view, account, 'other', version, value, private, private_missing, " +
 			"zone_created, account_created, floor, created, newest FROM item WHERE kind = 'dnssec-key' AND value IS NOT NULL LIMIT 1", "exists, with version", false},
 		{"an item has the value of another one", "UPDATE item SET value = CAST('{}' AS BLOB) WHERE kind = 'zone' AND value IS NOT NULL", "has {}, not", false},
-		{"an item has an older version", "UPDATE item SET version = created WHERE kind = 'zone'", "has version", false},
+		{"an item has an older version", "UPDATE item SET version = x'00000000000000000000000000000001' WHERE kind = 'zone' AND value IS NOT NULL", "has version", false},
 		{"the newest version of a zone went back", "UPDATE item SET newest = created WHERE kind = 'zone'", "newest version is", false},
 		{"a set that should be in use is not", "UPDATE rrset SET active = 0 WHERE type = 16", "the set is not in use", false},
-		{"the last version seen went back", "UPDATE clock SET last = x'" + m.done[0].version.String() + "'", "the last version seen went back", false},
+		{"the last version seen went back", "UPDATE clock SET last = x'" + m.done[0].Version.String() + "'", "the last version seen went back", false},
 		{"the last version seen is of no batch", "UPDATE clock SET last = x'0fffffffffffffffffffffffffffffff'", "and no batch is newer", false},
-		{"a batch counts as not received", "UPDATE origin SET have = have - 1", "count as received", false},
+		{"a batch counts as not received", "UPDATE origin SET have = have - 1 WHERE have > 0", "count as received", false},
 		{"an old batch is not there", "PRAGMA foreign_keys = ON; DELETE FROM batch WHERE version = (SELECT min(version) FROM batch)", "the history has", true},
 		{"a change without its batch", "PRAGMA foreign_keys = OFF; UPDATE change SET version = x'00000000000000000000000000000001' WHERE version = (SELECT min(version) FROM batch)",
 			"foreign_key_check", true},
+		{"a change of a confirmed batch has another operation", "UPDATE change SET op = 'put' WHERE op = 'create'", "is put of", false},
+		{"a change of a confirmed batch is under another creation", "UPDATE change SET zone_created = version WHERE kind = 'rrset'", "is under the creations", false},
+		{"a change of a confirmed batch has no private part", "UPDATE change SET private = 0 WHERE kind = 'token'", "it has a private part: false", false},
+		{"the last batch of a server is another one", "UPDATE origin SET highest = highest + 1", "count as received and the last one is", true},
+		{"the reserve is empty", "DELETE FROM reserve", "the table reserve does not have", false},
+		{"the reserve has the change that counts", "INSERT INTO reserve SELECT kind, zone, view, x'', 0, account, id, version, private_missing, " +
+			"zone_created, account_created, value, private FROM item WHERE kind = 'zone' AND value IS NOT NULL", "the table reserve has zone", true},
+		{"a private part that did not arrive is not marked", "UPDATE item SET private_missing = 0", "its private part has still to arrive: false, not true", false},
+		{"nor one in reserve", "UPDATE reserve SET private_missing = 0", "the table reserve has another private_missing for", true},
+		{"a private part in reserve is another one", "UPDATE reserve SET private = randomblob(60) WHERE private IS NOT NULL", "a secret of the database is damaged", false},
+		{"the sets of a deleted zone are not in the history", "DELETE FROM dropped_rrset", "the table dropped_rrset does not have", true},
+		{"a zone does not know of its deletion", "UPDATE item SET floor = zeroblob(16) WHERE kind = 'zone'", "the table item has another floor for zone", true},
+		{"the creation of a zone is another one", "UPDATE item SET created = version WHERE kind = 'zone' AND value IS NOT NULL", "the table item has another created for zone", true},
 		{"the identity is another one", "UPDATE server SET identity = x'0000000000000001'", "the identity of the server changed", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -245,11 +386,12 @@ func TestCheckFindsDefects(t *testing.T) {
 			if c.query != "" {
 				execute(t, dir, c.query)
 			}
-			checked := 0
+			var err error
 			if c.database {
-				checked = steps
+				err = checkDatabase(t.Context(), filepath.Join(dir, databaseFile), m)
+			} else {
+				_, err = check(t.Context(), dir, m, local, nil, 0)
 			}
-			_, err := check(t.Context(), dir, m, local, nil, checked)
 			if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
 				t.Errorf("the error is %v, without %q", err, c.want)
 			}
@@ -279,37 +421,76 @@ func TestCheckFindsDefects(t *testing.T) {
 
 // The step in progress may be there whole, or not at all.
 func TestCheckPendingStep(t *testing.T) {
-	dir, m, local := history(t, 20)
-	pending := &step{Author: "the one in progress", Changes: nextStep(10, 2, m).Changes}
-	before := filepath.Join(t.TempDir(), "before")
-	if err := copyFolder(dir, before); err != nil {
-		t.Fatal(err)
+	copied := func(dir string) string {
+		to := filepath.Join(t.TempDir(), "data")
+		if err := copyFolder(dir, to); err != nil {
+			t.Fatal(err)
+		}
+		return to
 	}
-	if recorded, err := check(t.Context(), before, m, local, pending, 0); recorded || err != nil {
-		t.Errorf("without it: %t, %v", recorded, err)
+	// do makes a step, which the model does not know of, and returns the folder as it was before.
+	do := func(dir string, s *step) (before string) {
+		before = copied(dir)
+		db, err := store.Open(t.Context(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.run(t.Context(), db); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return before
+	}
+	// want checks a copy, and needs a text in the error, or that there is none.
+	want := func(name, dir string, m *model, local store.ServerID, pending *step, recorded bool, text string) {
+		t.Helper()
+		got, err := check(t.Context(), copied(dir), m, local, pending, 0)
+		if text == "" && (err != nil || got != recorded) || text != "" && (err == nil || !strings.Contains(err.Error(), text)) {
+			t.Errorf("%s: recorded %t, %v; want %t, %q", name, got, err, recorded, text)
+		}
 	}
 
-	s, err := store.Open(t.Context(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Commit(t.Context(), pending.edit()); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	partial := filepath.Join(t.TempDir(), "partial")
-	if err := copyFolder(dir, partial); err != nil {
-		t.Fatal(err)
-	}
+	dir, m, local := history(t, 10, func(m *model) bool { return m.steps == 20 })
+	zone := m.keys(func(k key) bool { return k.Kind == store.KindZone })[0]
+	pending := &step{Author: "the one in progress", Changes: []change{
+		{Key: zone, Op: store.OpPut, Value: value{Object: `{"a":1}`}, Base: m.base(zone)},
+		{Key: zone.set("n1.", dns.TypeA), Op: store.OpPut, Value: value{TTL: 60, Data: [][]byte{{1, 2, 3, 4}}}, Base: m.base(zone.set("n1.", dns.TypeA))},
+	}}
+	before := do(dir, pending)
+	want("without it", before, m, local, pending, false, "")
+	partial := copied(dir)
 	execute(t, partial, "DELETE FROM batch WHERE version = (SELECT last FROM clock)")
-	if _, err := check(t.Context(), partial, m, local, pending, 0); err == nil || !strings.Contains(err.Error(), "is not recorded, and yet a part of it is there") {
-		t.Errorf("a part of it: %v", err)
+	want("a part of it", partial, m, local, pending, false, "is not recorded, and yet a part of it is there")
+	toRefuse := *pending
+	toRefuse.Refused = "something"
+	want("an edit to refuse", dir, m, local, &toRefuse, false, "an edit to refuse")
+	old := copied(dir)
+	execute(t, old, "PRAGMA foreign_keys = OFF; UPDATE batch SET version = x'00000000000100000000000000000001' WHERE version = (SELECT last FROM clock)")
+	want("an older version", old, m, local, pending, false, "the last version seen went back: the batch in progress")
+	done := len(m.done)
+	if want("with it", dir, m, local, pending, true, ""); len(m.done) != done+1 {
+		t.Errorf("the model has %d batches, and had %d", len(m.done), done)
 	}
-	if recorded, err := check(t.Context(), dir, m, local, pending, 0); !recorded || err != nil || len(m.done) != 21 {
-		t.Errorf("with it: %t, %v", recorded, err)
-	}
+
+	// A batch that brings two private parts that are missing.
+	dir, m, local = history(t, 10, func(m *model) bool { return m.steps == 5 })
+	account, token := key{Kind: store.KindAccount, Account: "other"}, key{Kind: store.KindToken, Account: "other", ID: "token"}
+	version := store.Version{Time: newer(m.last, m.lastOf[ahead]).Time + 100_000, Server: ahead}
+	batch := &step{Author: "without private parts", Origin: ahead, Seq: m.made[ahead] + 1, Version: version, Changes: []change{
+		{Key: account, Op: store.OpCreate, Value: value{Object: "{}", Private: []byte("a")}, Omitted: true, Created: store.Creations{Account: version}},
+		{Key: token, Op: store.OpPut, Value: value{Object: "{}", Private: []byte("b")}, Omitted: true, Created: store.Creations{Account: version}},
+	}}
+	do(dir, batch)
+	m.apply(batch, version, local)
+	again := batch.again()
+	again.Changes[0].Omitted, again.Changes[1].Omitted = false, false
+	before = do(dir, again)
+	want("before the private parts", before, m, local, again, false, "")
+	partial = copied(dir)
+	execute(t, partial, "UPDATE item SET private = NULL, private_missing = 1 WHERE kind = 'token'")
+	want("one of the private parts", partial, m, local, again, true, "received again) is recorded, but not whole")
 }
 
 func TestOldDatabase(t *testing.T) {
@@ -362,13 +543,26 @@ func TestWriter(t *testing.T) {
 		t.Errorf("the marks are %q, not %q", got, want)
 	}
 
-	wrong := &step{Author: "wrong", Changes: []change{{Key: next.Changes[0].Key, Op: store.OpDelete}}}
-	if err := commands.Encode(command{Step: wrong}); err != nil {
-		t.Fatal(err)
-	}
-	var invalid *store.InvalidError
-	if err := write(t.Context(), t.TempDir(), &in, io.Discard); !errors.As(err, &invalid) {
-		t.Errorf("a step that the store refuses: %v", err)
+	wrong := step{Author: "wrong", Changes: []change{{Key: next.Changes[0].Key, Op: store.OpDelete}}}
+	refused, other := wrong, wrong
+	refused.Refused, other.Refused = "does not exist", "something else"
+	for _, c := range []struct {
+		name string
+		step step
+		want string
+	}{
+		{"the store refuses it", wrong, "the item does not exist"},
+		{"it had to be refused", refused, ""},
+		{"it had to be refused for another reason", other, `has no "something else"`},
+		{"it had to be refused, and is right", step{Author: "right", Changes: next.Changes, Refused: "something"}, "the store accepted it"},
+	} {
+		if err := commands.Encode(command{Step: &c.step}); err != nil {
+			t.Fatal(err)
+		}
+		err := write(t.Context(), t.TempDir(), &in, io.Discard)
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s: %v", c.name, err)
+		}
 	}
 	if err := write(t.Context(), t.TempDir(), strings.NewReader("{"), io.Discard); err == nil {
 		t.Error("half a command: no error")
@@ -381,7 +575,7 @@ func TestWriter(t *testing.T) {
 // The state of the log and of the checkpoint is the one that SQLite itself gives.
 func TestLeftovers(t *testing.T) {
 	dir := t.TempDir()
-	if left, err := readLeft(dir); err != nil || left != (leftovers{}) {
+	if left, err := readLeft(dir); err != nil || left != (leftovers{wal: walState{schema: -1}}) {
 		t.Fatalf("an empty folder has %+v, %v", left, err)
 	}
 	db, err := sql.Open("sqlite", filepath.Join(dir, databaseFile)+"?_pragma=journal_mode(WAL)")
@@ -397,7 +591,7 @@ func TestLeftovers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	run("CREATE TABLE t (b BLOB)")
+	run("CREATE TABLE t (b BLOB); PRAGMA user_version = 7")
 	whole, err := readLeft(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -406,6 +600,9 @@ func TestLeftovers(t *testing.T) {
 	left, err := readLeft(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if whole.schema != 7 || left.schema != 7 || !left.indexed || left.indexTime.IsZero() || left.copied {
+		t.Errorf("the schema and the index are %+v, after %+v", left, whole)
 	}
 	if !left.hasLog || left.checkpoint.running(checkpoint{}) || left.wal.loose != 0 || left.wal.frames <= whole.wal.frames {
 		t.Errorf("before the checkpoint: %+v, after %+v", left, whole)
@@ -436,6 +633,9 @@ func TestLeftovers(t *testing.T) {
 	after, err := readLeft(dir)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if after.schema != 7 {
+		t.Errorf("the schema has version %d", after.schema)
 	}
 	if busy != 0 || after.wal.frames != frames || after.checkpoint != (checkpoint{attempted: moved, done: moved}) {
 		t.Errorf("SQLite says %d frames and %d moved, and the files say %+v", frames, moved, after)
@@ -473,9 +673,35 @@ func TestWhere(t *testing.T) {
 	}
 }
 
+func TestStartPoint(t *testing.T) {
+	log := leftovers{hasLog: true, indexTime: time.Unix(1, 0), indexed: true}
+	recovered, emptied := log, log
+	recovered.indexTime = time.Unix(2, 0)
+	emptied.indexTime, emptied.indexed = time.Unix(2, 0), false
+	for _, c := range []struct {
+		first, old   bool
+		before, left leftovers
+		want         point
+	}{
+		{true, false, leftovers{}, leftovers{}, firstStart},
+		{true, false, leftovers{}, leftovers{schema: 1}, firstSchema},
+		{true, true, leftovers{schema: 1}, leftovers{schema: 1}, upgradeCopy},
+		{true, true, leftovers{schema: 1}, leftovers{schema: 1, copied: true}, upgradeMigration},
+		{true, true, leftovers{schema: 1}, leftovers{schema: 2, copied: true}, upgradeEnd},
+		{false, false, log, log, recoveryBefore},
+		{false, false, log, emptied, recoveryDuring},
+		{false, true, log, recovered, recoveryAfter},
+		{false, true, leftovers{}, recovered, cleanStart},
+	} {
+		if got := startPoint(c.first, c.old, c.before, c.left); got != c.want {
+			t.Errorf("%+v: %s; want %s", c, pointNames[got], pointNames[c.want])
+		}
+	}
+}
+
 func TestTooFewInterruptionsInAPoint(t *testing.T) {
 	r := &runner{out: io.Discard, wanted: 5, perPoint: 1, total: 10}
-	if err := r.run(t.Context()); err == nil || !strings.Contains(err.Error(), "some point has less than 1") {
+	if err := r.run(t.Context()); err == nil || !strings.Contains(err.Error(), "some point or path has less than 1") {
 		t.Errorf("the error is %v", err)
 	}
 	start := time.Now()

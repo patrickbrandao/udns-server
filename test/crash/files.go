@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Files of the data folder (docs/storage.md).
@@ -25,10 +26,13 @@ const (
 type walState struct {
 	frames int // up to the last one that confirms a transaction
 	loose  int // the valid ones after it, of a transaction that was never confirmed
+	// schema is the version of the schema in the last copy of the first page, or -1 if there is none.
+	schema int
 }
 
 // readWAL reads a log as a recovery does: up to the first frame that is not of it.
 func readWAL(path string) (s walState, err error) {
+	s.schema = -1
 	b, err := os.ReadFile(path) //nolint:gosec // G304: in the folder of this test
 	if errors.Is(err, fs.ErrNotExist) || err == nil && len(b) < 32 {
 		return s, nil
@@ -56,6 +60,7 @@ func readWAL(path string) (s walState, err error) {
 	if !valid(b[24:]) {
 		return s, nil
 	}
+	schema := -1 // of the transaction being read
 	salt, size := b[16:24], 24+int(binary.BigEndian.Uint32(b[8:]))
 	for rest := b[32:]; len(rest) >= size && size > 24; rest = rest[size:] {
 		sum(rest[:8])
@@ -64,11 +69,23 @@ func readWAL(path string) (s walState, err error) {
 			break
 		}
 		s.loose++
+		if binary.BigEndian.Uint32(rest) == 1 {
+			schema = schemaOf(rest[24:])
+		}
 		if binary.BigEndian.Uint32(rest[4:]) != 0 { // the size of the database, in the last frame of a transaction
-			s.frames, s.loose = s.frames+s.loose, 0
+			s.frames, s.loose, s.schema = s.frames+s.loose, 0, schema
 		}
 	}
 	return s, nil
+}
+
+// schemaOf reads the version of the schema in the first page of a database; 0 is the one of a database
+// without tables.
+func schemaOf(page []byte) int {
+	if len(page) < 64 {
+		return 0
+	}
+	return int(binary.BigEndian.Uint32(page[60:]))
 }
 
 // checkpoint is how far the content of the log went to the database, from the shared memory file
@@ -101,11 +118,17 @@ func readCheckpoint(path string) (c checkpoint, err error) {
 // process opened the database: a recovery sets attempted without any checkpoint.
 func (c checkpoint) running(opened checkpoint) bool { return c.attempted > c.done && c != opened }
 
-// leftovers is what a killed process left, for where.
+// leftovers is what a killed process left, for where and startPoint.
 type leftovers struct {
 	wal        walState
 	checkpoint checkpoint
 	hasLog     bool
+	schema     int  // the version of the schema, with what is in the log
+	copied     bool // the copy of the database of schema version 1 is there, whole
+	// Of the shared memory file, which has the index of the log: when it changed, and whether the index
+	// is there. A start that finds a log empties the file and makes the index again.
+	indexTime time.Time
+	indexed   bool
 }
 
 func readLeft(dir string) (l leftovers, err error) {
@@ -115,12 +138,49 @@ func readLeft(dir string) (l leftovers, err error) {
 	if l.checkpoint, err = readCheckpoint(filepath.Join(dir, shmFile)); err != nil {
 		return l, err
 	}
-	_, err = os.Stat(filepath.Join(dir, walFile))
-	l.hasLog = err == nil
-	if errors.Is(err, fs.ErrNotExist) {
-		err = nil
+	sizes := map[string]int64{}
+	for _, name := range []string{walFile, shmFile, schemaCopy} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return l, err
+		}
+		sizes[name] = info.Size()
+		if name == shmFile {
+			l.indexTime = info.ModTime()
+		}
 	}
-	return l, err
+	_, l.hasLog = sizes[walFile]
+	_, l.copied = sizes[schemaCopy]
+	// isInit of WalIndexHdr.
+	b, err := beginning(filepath.Join(dir, shmFile), 13)
+	if err != nil {
+		return l, err
+	}
+	l.indexed = len(b) == 13 && b[12] != 0
+	if l.schema = l.wal.schema; l.schema < 0 {
+		page, err := beginning(filepath.Join(dir, databaseFile), 64)
+		if err != nil {
+			return l, err
+		}
+		l.schema = schemaOf(page)
+	}
+	return l, nil
+}
+
+// beginning reads up to n bytes of a file; none, when it does not exist.
+func beginning(path string, n int64) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // G304: in the folder of this test
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(io.LimitReader(f, n))
 }
 
 // copyFolder copies the files of a data folder to a new one.
