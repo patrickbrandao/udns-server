@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Donald\\032E\\.\\032Eastlake\\0323rd.example.")

@@ -12,3 +12,4 @@ There is nothing to install yet. Pages are added along with each feature.
 - [Metrics and health](metrics.md)
 - [Docker](docker.md)
 - [Storage](storage.md)
+- [DNS protocol](dns.md)

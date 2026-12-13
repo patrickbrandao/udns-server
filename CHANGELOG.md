@@ -10,6 +10,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Storage engine, not used by `serve` yet: an SQLite database in the data folder, with each confirmed transaction on
   disk, numbered migrations with a copy made before them, secrets encrypted with a local master key, and a single
   process per data folder.
+- Reading and writing of DNS messages, with name compression, EDNS(0), records of unknown types and truncation to a
+  size limit. The server does not answer queries yet.
 
 ## [0.0.1] - 2026-12-13
 
