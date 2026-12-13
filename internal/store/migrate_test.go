@@ -1,0 +1,278 @@
+package store
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+)
+
+func TestProgramMigrations(t *testing.T) {
+	migrations, err := loadMigrations(migrationFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range migrations {
+		// Each one runs inside a transaction of the program, which also sets the version.
+		for _, word := range []string{"COMMIT", "ROLLBACK", "PRAGMA", "ATTACH", "VACUUM"} {
+			if strings.Contains(strings.ToUpper(m.sql), word) {
+				t.Errorf("migration %04d_%s uses %s", m.version, m.name, word)
+			}
+		}
+	}
+
+	for name, files := range map[string]fs.FS{
+		"none":     fstest.MapFS{},
+		"gap":      fstest.MapFS{"migrations/0001_a.sql": {}, "migrations/0003_b.sql": {}},
+		"repeated": fstest.MapFS{"migrations/0001_a.sql": {}, "migrations/0001_b.sql": {}},
+		"name":     fstest.MapFS{"migrations/1_a.sql": {}},
+		"folder":   fstest.MapFS{"migrations/0001_a.sql": {Mode: fs.ModeDir}},
+	} {
+		if _, err := loadMigrations(files); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestMigrationCopiesFirst(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, dir, 2)
+	id := s.ServerID()
+	mustExec(t, s, "INSERT INTO item (id, value) VALUES (5000, 'kept')")
+	closeTest(t, s)
+	if entries, err := filepath.Glob(filepath.Join(dir, databaseFile+".*")); err != nil || len(entries) > 0 {
+		t.Errorf("a new database was copied: %v %v", entries, err)
+	}
+
+	s = openTest(t, dir, 3)
+	if s.ServerID() != id || queryInt(t, s, "SELECT size FROM item WHERE id = 5000") != 4 {
+		t.Error("the migration lost data")
+	}
+	closeTest(t, s)
+	if info, err := os.Stat(filepath.Join(dir, copyFile(2))); err != nil || info.Mode() != 0o600 {
+		t.Fatalf("copy: %v %v", info, err)
+	}
+
+	// The program of the version before refuses the database and opens the copy, as the
+	// operator does to go back (D-0043).
+	_, err := open(t.Context(), dir, testMigrations(2))
+	if !errors.Is(err, ErrNewerSchema) || !strings.Contains(err.Error(), databaseFile+".schema-2") {
+		t.Errorf("program older than the database: %v", err)
+	}
+	writeFile(t, filepath.Join(dir, databaseFile), readFile(t, filepath.Join(dir, copyFile(2))))
+	s = openTest(t, dir, 2)
+	if s.ServerID() != id || queryInt(t, s, "SELECT count(*) FROM item WHERE id = 5000") != 1 {
+		t.Error("the copy lost data")
+	}
+}
+
+// A migration that fails at every start keeps the database, its one copy and the older ones.
+func TestFailingMigration(t *testing.T) {
+	dir := t.TempDir()
+	closeTest(t, openTest(t, dir, 2))
+	old := []string{filepath.Join(dir, copyFile(7)), filepath.Join(dir, copyFile(8)), filepath.Join(dir, copyFile(9))}
+	for i, path := range old {
+		writeFile(t, path, []byte("older copy"))
+		when := time.Now().Add(time.Duration(i-10) * time.Hour)
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	broken := testMigrations(3)
+	broken[2].sql += "INSERT INTO nowhere VALUES (1);"
+	for range 3 {
+		if _, err := open(t.Context(), dir, broken); err == nil || !strings.Contains(err.Error(), "0003_rebuild") {
+			t.Fatalf("broken migration: %v", err)
+		}
+	}
+	for _, path := range append(old, filepath.Join(dir, copyFile(2))) {
+		if !exists(t, path) {
+			t.Errorf("%s was lost", path)
+		}
+	}
+	s := openTest(t, dir, 2)
+	if got := queryInt(t, s, "SELECT count(*) FROM item"); got != 2000 {
+		t.Errorf("%d rows after the failures", got)
+	}
+	closeTest(t, s)
+
+	// When it succeeds, two copies stay: the one just made and the newest of the others.
+	closeTest(t, openTest(t, dir, 3))
+	for path, want := range map[string]bool{old[0]: false, old[1]: false, old[2]: true, filepath.Join(dir, copyFile(2)): true} {
+		if exists(t, path) != want {
+			t.Errorf("%s exists: %v, want %v", filepath.Base(path), !want, want)
+		}
+	}
+}
+
+// Copies that cannot be removed do not stop a server whose migration succeeded.
+func TestOldCopiesNotRemoved(t *testing.T) {
+	dir := t.TempDir()
+	closeTest(t, openTest(t, dir, 2))
+	for _, version := range []int{7, 8} {
+		if err := os.MkdirAll(filepath.Join(filepath.Join(dir, copyFile(version)), "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := openTest(t, dir, 3)
+	if got := s.Warnings(); len(got) != 1 || !strings.Contains(got[0], "old copies") {
+		t.Errorf("warnings: %q", got)
+	}
+}
+
+// A database with a damaged page, which the start alone does not read, is not migrated.
+func TestDamagedDatabaseIsNotMigrated(t *testing.T) {
+	dir := t.TempDir()
+	closeTest(t, openTest(t, dir, 2))
+	path := filepath.Join(dir, databaseFile)
+	content := readFile(t, path)
+	copy(content[len(content)-4096:], make([]byte, 4096))
+	writeFile(t, path, content)
+	if _, err := open(t.Context(), dir, testMigrations(3)); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("damaged page: %v", err)
+	}
+	if exists(t, filepath.Join(dir, copyFile(2))) || exists(t, filepath.Join(dir, copyFile(2))+tmpSuffix) {
+		t.Error("a damaged copy was left")
+	}
+	closeTest(t, openTest(t, dir, 2)) // still at the version before
+}
+
+func TestMigrationWithoutCopyIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	closeTest(t, openTest(t, dir, 2))
+	// Nothing can take the name of the copy.
+	if err := os.MkdirAll(filepath.Join(filepath.Join(dir, copyFile(2)), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := open(t.Context(), dir, testMigrations(3)); !errors.Is(err, ErrIO) {
+		t.Errorf("migration without a copy: %v", err)
+	}
+	if got := queryInt(t, openTest(t, dir, 2), "SELECT count(*) FROM item"); got != 2000 {
+		t.Errorf("%d rows", got)
+	}
+}
+
+// checkInterrupted opens the folder that a migration from version 2 to 3 left when its
+// process was killed: first as it is, with the program of the version before or the new one
+// (whichever the database allows), then migrating again. It returns the version found.
+func checkInterrupted(t *testing.T, dir string, id ServerID) int {
+	t.Helper()
+	version := 2
+	s, err := open(t.Context(), dir, testMigrations(2))
+	if errors.Is(err, ErrNewerSchema) {
+		version = 3
+		s, err = open(t.Context(), dir, testMigrations(3))
+	}
+	if err != nil {
+		t.Fatalf("after the interruption: %v", err)
+	}
+	sum := "SELECT sum(length(value)) FROM item"
+	if version == 3 {
+		sum = "SELECT sum(size) FROM item"
+	}
+	const total = 2000*6 + 9 + 90*2 + 900*3 + 1001*4 // 'value ' and the number
+	if got := queryInt(t, s, sum); got != total || s.ServerID() != id {
+		t.Errorf("version %d: data %d, want %d; identity %v, want %v", version, got, total, s.ServerID(), id)
+	}
+	if got := (pool{s.reader}).run(t, "PRAGMA integrity_check"); got != "ok" {
+		t.Errorf("version %d: %s", version, got)
+	}
+	closeTest(t, s)
+
+	s = openTest(t, dir, 3)
+	if got := queryInt(t, s, "SELECT sum(size) FROM item"); got != total {
+		t.Errorf("after migrating again: data %d, want %d", got, total)
+	}
+	closeTest(t, s)
+	entries, err := filepath.Glob(filepath.Join(dir, "*"+tmpSuffix+"*"))
+	if err != nil || len(entries) > 0 {
+		t.Errorf("left behind: %v %v", entries, err)
+	}
+	return version
+}
+
+// Criterion of the task: a migration interrupted at any point leaves a usable database. The
+// process is killed between all the statements of a migration, and then at random moments
+// of the whole start: copy, migration, commit and close.
+func TestInterruptedMigration(t *testing.T) {
+	base := t.TempDir()
+	s := openTest(t, base, 2)
+	id := s.ServerID()
+	closeTest(t, s)
+
+	const pointsOfMigration3 = 5
+	for point := 1; point <= pointsOfMigration3; point++ {
+		dir := copyFiles(t, base)
+		if out, err := childCommand(t, "migrate", dir, point).CombinedOutput(); err == nil ||
+			!strings.Contains(err.Error(), "killed") {
+			t.Fatalf("point %d: the process was not killed: %v %s", point, err, out)
+		}
+		if version := checkInterrupted(t, dir, id); version != 2 {
+			t.Errorf("point %d: the version is %d before the commit", point, version)
+		}
+	}
+
+	start := time.Now()
+	if out, err := childCommand(t, "migrate", copyFiles(t, base), 0).CombinedOutput(); err != nil {
+		t.Fatalf("migration without interruption: %v %s", err, out)
+	}
+	whole := time.Since(start)
+	seed := newSeed()
+	t.Logf("seed %d; the whole process takes %v", seed, whole)
+	random := sequence{seed: seed}
+	found := map[int]int{}
+	for range 20 {
+		dir := copyFiles(t, base)
+		cmd := childCommand(t, "migrate", dir, 0)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Duration(random.below(int(whole))))
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		found[checkInterrupted(t, dir, id)]++
+	}
+	t.Logf("killed before the commit: %d; after: %d", found[2], found[3])
+}
+
+// A power failure may keep only part of what was being written to the log. Whatever the
+// part, the migration is there whole or not at all.
+func TestTornLog(t *testing.T) {
+	base := t.TempDir()
+	s := openTest(t, base, 2)
+	id := s.ServerID()
+	closeTest(t, s)
+
+	s = openTest(t, base, 3)
+	torn := copyFiles(t, base) // with the store open: the log holds the migration
+	closeTest(t, s)
+	log := readFile(t, filepath.Join(torn, databaseFile+"-wal"))
+	if err := os.Remove(filepath.Join(torn, databaseFile+"-shm")); err != nil {
+		t.Fatal(err)
+	}
+	seed := newSeed()
+	t.Logf("seed %d; log of %d bytes", seed, len(log))
+	random := sequence{seed: seed}
+	found := map[int]int{}
+	for i := range 12 {
+		size := random.below(len(log))
+		if i == 0 {
+			size = len(log)
+		}
+		dir := copyFiles(t, torn)
+		writeFile(t, filepath.Join(dir, databaseFile+"-wal"), log[:size])
+		version := checkInterrupted(t, dir, id)
+		if i == 0 && version != 3 {
+			t.Error("the whole log did not bring the migration back")
+		}
+		found[version]++
+	}
+	t.Logf("before the migration: %d; after: %d", found[2], found[3])
+	if found[2] == 0 {
+		t.Error("no cut undid the migration: the test proves nothing")
+	}
+}

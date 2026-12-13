@@ -5,6 +5,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Added
+
+- Storage engine, not used by `serve` yet: an SQLite database in the data folder, with each confirmed transaction on
+  disk, numbered migrations with a copy made before them, secrets encrypted with a local master key, and a single
+  process per data folder.
+
 ## [0.0.1] - 2026-12-13
 
 Foundation (phase F0): the server starts, reads its configuration, writes logs and stops. It does not answer DNS
