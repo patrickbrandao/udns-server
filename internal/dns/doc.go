@@ -37,4 +37,10 @@
 //
 // Name.Compare, AppendCanonicalData and RRset.AppendCanonical give the canonical order and form
 // that DNSSEC signs (RFC 4034, section 6).
+//
+// # Signed messages
+//
+// Message.VerifyTSIG verifies the signature of a request, before any use of its records, and
+// returns what signs the answer: TSIG.Len is the space to reserve in the Builder, and TSIG.Sign
+// adds the record to the finished message. A TSIGKey never shows its secret.
 package dns

@@ -1,0 +1,450 @@
+package dns
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/binary"
+	"errors"
+	"hash"
+	"time"
+)
+
+const (
+	// TSIGTolerance is how far the time of a signed message may be from the time of the
+	// server (specs/013; the value that RFC 8945, section 10, recommends).
+	TSIGTolerance = 300 * time.Second
+
+	// tsigFudge is the tolerance, in the field of the record.
+	tsigFudge = uint16(TSIGTolerance / time.Second)
+	// tsigFixedLen is the length of the data of a TSIG record without the name of the
+	// algorithm, the MAC and the other data (RFC 8945, section 4.2).
+	tsigFixedLen = 16
+	// tsigTimeLen is the length of a time in a TSIG record.
+	tsigTimeLen = 6
+	// maxTSIGTime is the largest time that fits in it.
+	maxTSIGTime = 1<<(8*tsigTimeLen) - 1
+	// minTSIGMAC is the smallest length of a truncated MAC, when half of the whole MAC is
+	// not larger (RFC 8945, section 5.2.2.1).
+	minTSIGMAC = 10
+)
+
+const errTSIGFormat = formatError("TSIG record that does not fit its format")
+
+// Errors of TSIG that are not in an answer.
+var (
+	// ErrNoTSIG means that the message is not signed.
+	ErrNoTSIG = errors.New("dns: message without TSIG")
+	// ErrTSIGAlgorithm means that the algorithm is not one of those of TSIGAlgorithm.
+	ErrTSIGAlgorithm = errors.New("unknown TSIG algorithm; use hmac-sha256 or hmac-sha512")
+	// ErrTSIGSecret means that the secret is shorter than what the algorithm gives
+	// (RFC 8945, section 8).
+	ErrTSIGSecret = errors.New("the TSIG secret is too short; it needs 32 bytes for hmac-sha256 and 64 for hmac-sha512")
+)
+
+// TSIGError is the reason why a signature was refused. It goes in the TSIG record of the
+// answer, whose response code is RCodeNotAuth. The numbers are in the same registry as those
+// of RCode, but 16 has two meanings: BADSIG here, BADVERS there.
+type TSIGError uint16
+
+// Errors of RFC 8945, section 3. There is no BADTRUNC: every length of MAC that the RFC allows
+// is accepted.
+const (
+	TSIGBadSig  TSIGError = 16
+	TSIGBadKey  TSIGError = 17
+	TSIGBadTime TSIGError = 18
+)
+
+// Error returns the name of the error. It says nothing about the message or the key.
+func (e TSIGError) Error() string {
+	switch e {
+	case TSIGBadSig:
+		return "dns: TSIG refused: BADSIG, the signature does not match"
+	case TSIGBadKey:
+		return "dns: TSIG refused: BADKEY, unknown key or algorithm"
+	case TSIGBadTime:
+		return "dns: TSIG refused: BADTIME, signed at a time that is not accepted"
+	default:
+		return "dns: TSIG refused"
+	}
+}
+
+// TSIGAlgorithm is an algorithm of TSIG. The zero value is none.
+type TSIGAlgorithm uint8
+
+// Algorithms that the server accepts (specs/013).
+const (
+	TSIGHMACSHA256 TSIGAlgorithm = iota + 1
+	TSIGHMACSHA512
+)
+
+// tsigAlgorithms describes each algorithm: its name (RFC 8945, section 6), and its hash.
+var tsigAlgorithms = [...]struct {
+	text string
+	name Name
+	size int
+	hash func() hash.Hash
+}{
+	TSIGHMACSHA256: {"hmac-sha256", Name{wire: "\x0bhmac-sha256"}, sha256.Size, sha256.New},
+	TSIGHMACSHA512: {"hmac-sha512", Name{wire: "\x0bhmac-sha512"}, sha512.Size, sha512.New},
+}
+
+func (a TSIGAlgorithm) valid() bool { return a > 0 && int(a) < len(tsigAlgorithms) }
+
+// String returns the name of the algorithm, without a dot at the end.
+func (a TSIGAlgorithm) String() string {
+	if !a.valid() {
+		return "unknown"
+	}
+	return tsigAlgorithms[a].text
+}
+
+// Size returns the length of a whole MAC, which is also the smallest length of a secret.
+func (a TSIGAlgorithm) Size() int {
+	if !a.valid() {
+		return 0
+	}
+	return tsigAlgorithms[a].size
+}
+
+// ParseTSIGAlgorithm reads what TSIGAlgorithm.String writes, in any case of ASCII letters.
+func ParseTSIGAlgorithm(s string) (TSIGAlgorithm, error) {
+	for i := range tsigAlgorithms {
+		if a := TSIGAlgorithm(i & 0xff); a.valid() && equalFold(s, tsigAlgorithms[i].text) {
+			return a, nil
+		}
+	}
+	return 0, ErrTSIGAlgorithm
+}
+
+// tsigAlgorithmOf returns the algorithm with that name in a message, or zero.
+func tsigAlgorithmOf(n Name) TSIGAlgorithm {
+	for i := range tsigAlgorithms {
+		if a := TSIGAlgorithm(i & 0xff); a.valid() && n.Equal(tsigAlgorithms[i].name) {
+			return a
+		}
+	}
+	return 0
+}
+
+// TSIGKey is a key of TSIG: a secret that the server shares with a client. It is immutable,
+// and never shows its secret: not in text, whatever the verb of fmt, and not in JSON.
+type TSIGKey struct {
+	name      Name // in lower case
+	algorithm TSIGAlgorithm
+	// mac starts a MAC with the secret, which is nowhere else. It is a function because fmt
+	// does not call the methods of a value in a field that is not exported: it prints what
+	// is there, also behind a pointer with some verbs, but of a function only the address.
+	mac func() hash.Hash
+}
+
+// macOf returns the mac of a key. It copies the secret.
+func macOf(a TSIGAlgorithm, secret []byte) func() hash.Hash {
+	secret = append([]byte(nil), secret...)
+	return func() hash.Hash { return hmac.New(tsigAlgorithms[a].hash, secret) }
+}
+
+// NewTSIGKey returns the key with that name, which is used with that algorithm only (RFC 8945,
+// section 10). It copies the secret.
+func NewTSIGKey(name Name, a TSIGAlgorithm, secret []byte) (*TSIGKey, error) {
+	if !a.valid() {
+		return nil, ErrTSIGAlgorithm
+	}
+	if len(secret) < a.Size() {
+		return nil, ErrTSIGSecret
+	}
+	return &TSIGKey{name: name.Lower(), algorithm: a, mac: macOf(a, secret)}, nil
+}
+
+// Name returns the name of the key, in lower case.
+func (k TSIGKey) Name() Name { return k.name }
+
+// Algorithm returns the algorithm of the key.
+func (k TSIGKey) Algorithm() TSIGAlgorithm { return k.algorithm }
+
+// String returns the name and the algorithm of the key.
+func (k TSIGKey) String() string {
+	return "TSIG key " + k.name.String() + " (" + k.algorithm.String() + ")"
+}
+
+// GoString is String, for the verb %#v.
+func (k TSIGKey) GoString() string { return k.String() }
+
+// noTSIGKeys has, for each algorithm, the key that takes the place of one that does not exist.
+var noTSIGKeys = func() (keys [len(tsigAlgorithms)]TSIGKey) {
+	for i := range keys {
+		a := TSIGAlgorithm(i & 0xff)
+		keys[i] = TSIGKey{algorithm: a, mac: macOf(a, make([]byte, a.Size()))}
+	}
+	return keys
+}()
+
+// TSIG is what the answer to a signed message needs of it. VerifyTSIG makes it. It keeps
+// nothing of the buffer of the message.
+//
+// The zero value is the one of a message without TSIG, or with one that cannot be read, whose
+// answer has none either (RFC 8945, section 5.3): Len is zero and Sign does nothing.
+type TSIG struct {
+	present   bool
+	name      Name // of the key, as it came
+	algorithm Name
+	id        uint16 // of the message, before any forwarder changed it
+	time      uint64 // when the message was signed
+	fudge     uint16
+	err       TSIGError // zero when the message was accepted
+
+	// key is nil until the MAC is verified, and then the answer is not signed (RFC 8945,
+	// section 5.3.2).
+	key *TSIGKey
+	// digest is the whole MAC of the message, of which the first macLen bytes came in it.
+	digest [sha512.Size]byte
+	macLen int
+}
+
+// tsigRecord is a TSIG record that was read. Its slices are part of the message.
+type tsigRecord struct {
+	name      Name
+	algorithm Name
+	time      uint64
+	fudge     uint16
+	mac       []byte
+	id        uint16
+	err       uint16
+	other     []byte
+}
+
+// VerifyTSIG verifies the TSIG record of a message that a client sent (RFC 8945, section 5.2).
+// It has to come before any use of the records of the message: it costs about as much as
+// Unpack, and Records, much more.
+//
+// find returns the key with a name, given in lower case, or nil. A key of another algorithm
+// is the same as none. now is the time of the server.
+//
+// What to answer depends on the error:
+//
+//   - nil: the message is authentic, and the answer is signed;
+//   - ErrNoTSIG: the message is not signed, and neither is the answer;
+//   - an error that matches ErrFormat: FORMERR, without TSIG;
+//   - a TSIGError: NOTAUTH, with the TSIG record that Sign makes: signed for TSIGBadTime, and
+//     with an empty MAC for the others.
+//
+// The time is the only protection against a repeated message here: see Time and Digest.
+//
+// The work is the same for a key that does not exist and for a wrong signature. The answer
+// tells one from the other all the same, as the RFC requires.
+func (m *Message) VerifyTSIG(now time.Time, find func(name Name) *TSIGKey) (TSIG, error) {
+	if m.tsig == 0 {
+		return TSIG{}, ErrNoTSIG
+	}
+	r, ok := m.readTSIG()
+	if !ok {
+		return TSIG{}, errTSIGFormat
+	}
+	a := tsigAlgorithmOf(r.algorithm)
+	t := TSIG{present: true, name: r.name, algorithm: r.algorithm, id: r.id, time: r.time, fudge: r.fudge}
+	if a == 0 {
+		return t.refuse(TSIGBadKey)
+	}
+	// An empty MAC is only for answers (RFC 8945, section 5.2.2.1).
+	if len(r.mac) > a.Size() || len(r.mac) < max(minTSIGMAC, a.Size()/2) {
+		return TSIG{}, errTSIGFormat
+	}
+	name := r.name.Lower()
+	key := find(name)
+	known := key != nil && key.algorithm == a && key.name == name
+	if !known {
+		key = &noTSIGKeys[a]
+	}
+	signed := m.raw[:m.tsig]
+	additional := binary.BigEndian.Uint16(signed[10:]) - 1
+	key.sum(t.digest[:0], nil, signed, additional, &r)
+	match := hmac.Equal(r.mac, t.digest[:len(r.mac)])
+	switch {
+	case !known:
+		return t.refuse(TSIGBadKey)
+	case !match:
+		return t.refuse(TSIGBadSig)
+	}
+	t.key, t.macLen = key, len(r.mac)
+	// The client may ask for less tolerance than the server has, not for more.
+	server := tsigTime(now)
+	if max(server, t.time)-min(server, t.time) > uint64(min(t.fudge, tsigFudge)) {
+		return t.refuse(TSIGBadTime)
+	}
+	return t, nil
+}
+
+// refuse returns t with the error. It clears the digest of a message that is not authentic: it
+// is the signature that the message should have, which nobody else may know.
+func (t TSIG) refuse(err TSIGError) (TSIG, error) {
+	t.err = err
+	if t.key == nil {
+		t.digest = [sha512.Size]byte{}
+	}
+	return t, err
+}
+
+// readTSIG reads the TSIG record, or returns false when its format is wrong (RFC 8945, section
+// 4.2). The class and the TTL have a single value, and the name of the algorithm cannot be
+// compressed. The record goes to the end of the message.
+func (m *Message) readTSIG() (r tsigRecord, ok bool) {
+	var buf nameBuffer
+	n, off, err := readName(m.raw, m.tsig, len(m.raw), &buf, nil)
+	if err != nil {
+		return r, false
+	}
+	r.name = Name{wire: string(buf[:n])}
+	f, err := readFixed(m.raw, off)
+	if err != nil || f.class != ClassANY || f.ttl != 0 {
+		return r, false
+	}
+	data := m.raw[f.off:f.end]
+	if n, ok = plainName(data); !ok || len(data)-(n+1) < tsigFixedLen {
+		return r, false
+	}
+	r.algorithm = Name{wire: string(data[:n])}
+	data = data[n+1:]
+	r.time = uint64(binary.BigEndian.Uint16(data))<<32 | uint64(binary.BigEndian.Uint32(data[2:]))
+	r.fudge = binary.BigEndian.Uint16(data[6:])
+	size := int(binary.BigEndian.Uint16(data[8:]))
+	if size > len(data)-tsigFixedLen {
+		return r, false
+	}
+	r.mac = data[10 : 10+size]
+	data = data[10+size:]
+	r.id = binary.BigEndian.Uint16(data)
+	r.err = binary.BigEndian.Uint16(data[2:])
+	r.other = data[6:]
+	// A request has no error (RFC 8945, section 4.2).
+	return r, r.err == 0 && int(binary.BigEndian.Uint16(data[4:])) == len(r.other)
+}
+
+// sum appends to dst the MAC of a message (RFC 8945, section 4.3). msg is the message without
+// the TSIG record, additional is what its count of additional records is without it, and
+// request is the MAC of the message that it answers, if it is an answer. The ID that counts is
+// the one in r.
+func (k *TSIGKey) sum(dst, request, msg []byte, additional uint16, r *tsigRecord) []byte {
+	h := k.mac()
+	var buf [2*MaxNameLen + 32]byte
+	b := buf[:0]
+	if len(request) > 0 {
+		b = binary.BigEndian.AppendUint16(b, uint16(len(request)&0xffff))
+		b = append(b, request...)
+	}
+	b = binary.BigEndian.AppendUint16(b, r.id)
+	b = append(b, msg[2:headerLen-2]...)
+	b = binary.BigEndian.AppendUint16(b, additional)
+	h.Write(b)
+	h.Write(msg[headerLen:])
+
+	b = append(r.name.appendLower(buf[:0]), 0)
+	b = binary.BigEndian.AppendUint16(b, uint16(ClassANY))
+	b = binary.BigEndian.AppendUint32(b, 0) // TTL
+	b = append(r.algorithm.appendLower(b), 0)
+	b = appendTSIGTime(b, r.time)
+	b = binary.BigEndian.AppendUint16(b, r.fudge)
+	b = binary.BigEndian.AppendUint16(b, r.err)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(r.other)&0xffff))
+	h.Write(b)
+	h.Write(r.other)
+	return h.Sum(dst)
+}
+
+// Time returns when the client signed the message.
+//
+// A message can be repeated by who sees it, and is accepted again while its time is within the
+// tolerance. A server that refuses repetitions keeps, for each key, the latest time and the
+// digests of the messages with that time, and gives to Repeated a message with an earlier time
+// (RFC 8945, section 5.2.3) or with one of those digests. Only a message that VerifyTSIG
+// accepted may change what it keeps.
+func (t *TSIG) Time() time.Time { return time.Unix(int64(t.time&maxTSIGTime), 0).UTC() }
+
+// Digest returns the whole MAC of an authentic message, computed here, or nil. It is the same
+// for every repetition of the message: neither the ID of the message nor the bytes of the MAC
+// are, because a forwarder may change the ID, and anyone can cut the MAC.
+func (t *TSIG) Digest() []byte {
+	if t.key == nil {
+		return nil
+	}
+	return append([]byte(nil), t.digest[:t.key.algorithm.Size()]...)
+}
+
+// Repeated refuses a message that VerifyTSIG accepted, because the server has seen it before
+// or has seen a later one (RFC 8945, section 5.2.3). It returns TSIGBadTime, and the answer is
+// the one of that error.
+func (t *TSIG) Repeated() error {
+	if t.key == nil {
+		return ErrNoTSIG
+	}
+	t.err = TSIGBadTime
+	return TSIGBadTime
+}
+
+// Len returns the length of the TSIG record of the answer, for Builder.Reserve.
+func (t *TSIG) Len() int {
+	if !t.present {
+		return 0
+	}
+	n := t.name.Len() + recordFixedLen + t.algorithm.Len() + tsigFixedLen
+	if t.key != nil {
+		n += t.key.algorithm.Size()
+	}
+	if t.err == TSIGBadTime {
+		n += tsigTimeLen
+	}
+	return n
+}
+
+// Sign appends the TSIG record to a finished answer to the message. now is the time of the
+// server. The answer cannot change after it.
+//
+// The MAC is whole, even if the one of the client was truncated (RFC 8945, section 7). After
+// TSIGBadKey and TSIGBadSig it is empty: the answer is not signed (RFC 8945, section 5.3.2).
+func (t *TSIG) Sign(msg []byte, now time.Time) ([]byte, error) {
+	if !t.present {
+		return msg, nil
+	}
+	if len(msg) < headerLen {
+		return msg, ErrHeader
+	}
+	r := tsigRecord{
+		name: t.name, algorithm: t.algorithm, id: t.id, err: uint16(t.err),
+		time: tsigTime(now), fudge: tsigFudge,
+	}
+	if t.err == TSIGBadTime {
+		// The time of the client, so that it accepts the answer, and the one of the server,
+		// so that it knows what is wrong (RFC 8945, section 5.2.3).
+		var server [tsigTimeLen]byte
+		r.other = appendTSIGTime(server[:0], r.time)
+		r.time, r.fudge = t.time, t.fudge
+	}
+	if t.key != nil {
+		var mac [sha512.Size]byte
+		r.mac = t.key.sum(mac[:0], t.digest[:t.macLen], msg, binary.BigEndian.Uint16(msg[10:]), &r)
+	}
+	return AppendRecord(msg, Record{Name: r.name, Type: TypeTSIG, Class: ClassANY, Data: r.data()})
+}
+
+// data returns the data of the record.
+func (r *tsigRecord) data() []byte {
+	b := make([]byte, 0, r.algorithm.Len()+tsigFixedLen+len(r.mac)+len(r.other))
+	b = r.algorithm.AppendWire(b)
+	b = appendTSIGTime(b, r.time)
+	b = binary.BigEndian.AppendUint16(b, r.fudge)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(r.mac)&0xffff))
+	b = append(b, r.mac...)
+	b = binary.BigEndian.AppendUint16(b, r.id)
+	b = binary.BigEndian.AppendUint16(b, r.err)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(r.other)&0xffff))
+	return append(b, r.other...)
+}
+
+// tsigTime returns the time in the form of a TSIG record: seconds since 1970, in 48 bits.
+func tsigTime(t time.Time) uint64 {
+	return uint64(min(max(t.Unix(), 0), maxTSIGTime))
+}
+
+func appendTSIGTime(b []byte, t uint64) []byte {
+	b = binary.BigEndian.AppendUint16(b, uint16(t>>32&0xffff))
+	return binary.BigEndian.AppendUint32(b, uint32(t&0xffffffff))
+}
