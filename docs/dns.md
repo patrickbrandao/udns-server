@@ -8,6 +8,8 @@ messages are read and written, and grows with each feature.
 | Message | What happens |
 |---|---|
 | Shorter than the 12-byte header | dropped: there is nothing to answer |
+| Response (`QR` flag) | dropped: an answer to it could start a loop between two servers |
+| Query with records that only other messages have | `FORMERR`, without reading the rest |
 | Malformed after the header | `FORMERR` |
 | Operation that the server does not support | `NOTIMP`, whatever the rest of the message looks like |
 | EDNS version other than 0 | `BADVERS` |
@@ -18,11 +20,27 @@ A message is malformed when, for example:
 - it has more than one question (RFC 9619);
 - a name is longer than 255 bytes, a label is longer than 63, or a compression pointer does not point back to a
   name that ends before the one being read, or a name goes through more than 127 pointers;
-- it has more than one OPT record, or one outside the additional section, or EDNS options that are cut;
-- it has a TSIG record that is not the last one.
+- it has more than one OPT record, or one outside the additional section or whose name is not a single zero byte, or
+  EDNS options that are cut;
+- it has a TSIG record that is not the last one;
+- its compressed names are made to take long to read: see below.
+
+A query is also malformed, from its header alone, when it has an answer, more than one record in the authority section
+(an IXFR has one) or more than two in the additional section (OPT and TSIG).
 
 EDNS options that the server does not know are ignored. A UDP size below 512 bytes counts as 512. A TTL above
 2147483647 counts as zero (RFC 2181).
+
+### Limit of work for each message
+
+A compressed name may take 2 bytes of a message and more than 250 steps to read, each step being a label or a pointer.
+The server reads all the names of a message in at most one and a half steps for each byte of the message, whatever the
+message has, and answers `FORMERR` to one that needs more.
+
+Messages from DNS software do not get there. A name that repeats the end of another one, or all of it, takes a single
+step for the repeated part, so a message takes less than half a step for each byte, with any number of records, names
+of any length and as much compression as possible. Only a message whose pointers lead to places with no name of a
+record, question or known type of data can reach the limit, and nearly all of it has to be such pointers.
 
 ## Messages that are written
 

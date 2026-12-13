@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"encoding/binary"
 	"strings"
 )
 
@@ -221,58 +222,136 @@ type nameBuffer [maxWire]byte
 // no loop. The number of jumps is limited as well, because a chain of pointers to pointers
 // would otherwise cost thousands of steps per name: a name that has a label per jump never
 // reaches the limit.
-func readName(msg []byte, off, end int, buf *nameBuffer) (n, next int, err error) {
-	start := off // of the labels being read
-	jumps := 0
+//
+// With cost, the steps are counted, and limited for all the names of the message together.
+func readName(msg []byte, off, end int, buf *nameBuffer, cost *nameCost) (n, next int, err error) {
+	begin := off
+	first := 0 // where the first pointer leads to
+	steps, jumps := 0, 0
 	for {
+		start := off // of the labels being read
+		for off < end && isLabel(msg[off]) {
+			off += 1 + int(msg[off])
+			steps++
+		}
 		if off >= end {
 			if jumps > 0 {
 				return 0, 0, errPointer
 			}
 			return 0, 0, errShort
 		}
-		c := msg[off]
-		switch c >> 6 {
-		case 0:
-			size := 1 + int(c)
-			if c == 0 {
-				if jumps == 0 {
-					next = off + 1
-				}
-				return n, next, nil
-			}
-			if size > end-off {
-				if jumps > 0 {
-					return 0, 0, errPointer
-				}
-				return 0, 0, errShort
-			}
-			if size > maxWire-n {
-				return 0, 0, errNameLen
-			}
-			if buf != nil {
-				copy(buf[n:], msg[off:off+size])
-			}
-			n += size
-			off += size
-		case 3:
-			if off+1 >= end {
-				return 0, 0, errShort
-			}
-			if jumps == 0 {
-				next = off + 2
-			}
-			if jumps++; jumps > maxLabels {
-				return 0, 0, errPointers
-			}
-			target := int(c&0x3f)<<8 | int(msg[off+1])
-			if target < headerLen || target >= start {
-				return 0, 0, errPointer
-			}
-			off, start, end = target, target, start
-		default: // 01 and 10: never assigned, or deprecated (RFC 6891, section 5)
-			return 0, 0, errLabelType
+		if n += off - start; n > maxWire {
+			return 0, 0, errNameLen
 		}
+		if buf != nil {
+			copy(buf[n-(off-start):], msg[start:off])
+		}
+		switch c := msg[off]; {
+		case c == 0:
+			if jumps == 0 {
+				next = off + 1
+			}
+			return n, next, cost.add(msg, begin, first, n, jumps, steps)
+		case c < 0xc0: // 01 and 10: never assigned, or deprecated (RFC 6891, section 5)
+			return 0, 0, errLabelType
+		case off+1 >= end:
+			return 0, 0, errShort
+		}
+		target := int(binary.BigEndian.Uint16(msg[off:]) & maxPointer)
+		steps++
+		if jumps++; jumps > maxLabels {
+			return 0, 0, errPointers
+		}
+		if target < headerLen || target >= start {
+			return 0, 0, errPointer
+		}
+		if jumps == 1 {
+			first, next = target, off+2
+			if size, more, ok := cost.find(target); ok {
+				if n += size; n > maxWire {
+					return 0, 0, errNameLen
+				}
+				if jumps += more; jumps > maxLabels {
+					return 0, 0, errPointers
+				}
+				return n, next, cost.add(msg, begin, first, n, jumps, steps)
+			}
+		}
+		off, end = target, start
+	}
+}
+
+// isLabel reports whether c is the length byte of a label, and not of the root.
+func isLabel(c byte) bool { return c-1 < MaxLabelLen }
+
+// nameCost limits the work of checking the names of a message: without it, each 2 bytes of a
+// hostile message can be a pointer that costs 254 steps. A step is a label or a pointer that
+// is looked at.
+//
+// A message is first read without known, with up to half a step per byte, which is more than
+// most take. One that needs more is read again with known, which remembers what each label and
+// pointer of the names already read leads to. The limit is then one step per byte, and no
+// message that a program writes reaches it:
+//
+//   - A pointer to a name that the message has before, where Unpack looks for names (an owner,
+//     the question, or the data of the types in layoutOf), costs one step. So a name costs as
+//     many steps as it has labels and pointers written in it, and each takes 2 bytes or more:
+//     all the names together cost less than half a step per byte, however long they are and
+//     however they were compressed.
+//   - A pointer to any other place, such as a name in the data of a type that is not in
+//     layoutOf, costs the labels that are there, but only once for each place. Some programs
+//     may do that. To go from half a step to one step per byte, though, nearly all the message
+//     would have to be pointers, each to a place of its own with many labels.
+//
+// The methods do nothing on a nil nameCost.
+type nameCost struct {
+	left  int         // steps
+	known *knownNames // may be nil
+}
+
+// knownNames has what was read at each offset that a pointer reaches: the length of the labels
+// from there to the end of the name, and the number of pointers. Both are zero when it is not
+// known, and at the root, where there is nothing to save.
+//
+// The names have to be read in the order of the message. So the name that leads to an entry is
+// after the one that made the entry, which was after all that the entry stands for.
+type knownNames [maxPointer + 1]struct{ size, jumps uint8 }
+
+// find returns what is known of the name at target, or false.
+func (c *nameCost) find(target int) (size, jumps int, ok bool) {
+	if c == nil || c.known == nil {
+		return 0, 0, false
+	}
+	e := c.known[target]
+	return int(e.size), int(e.jumps), e.size != 0 || e.jumps != 0
+}
+
+// add counts the steps of the name read at msg[begin:], of n bytes, whose first pointer, if
+// jumps is not zero, leads to first. It returns errSteps when they are more than those left.
+func (c *nameCost) add(msg []byte, begin, first, n, jumps, steps int) error {
+	if c == nil {
+		return nil
+	}
+	if c.left -= steps; c.left < 0 {
+		return errSteps
+	}
+	if c.known == nil {
+		return nil
+	}
+	off := begin
+	for ; isLabel(msg[off]); off += 1 + int(msg[off]) {
+		c.known.set(off, n-(off-begin), jumps)
+	}
+	if jumps > 0 {
+		c.known.set(off, n-(off-begin), jumps)
+		c.known.set(first, n-(off-begin), jumps-1)
+	}
+	return nil
+}
+
+func (t *knownNames) set(off, size, jumps int) {
+	if off < len(t) {
+		t[off].size, t[off].jumps = uint8(size&0xff), uint8(jumps&0xff)
 	}
 }
 

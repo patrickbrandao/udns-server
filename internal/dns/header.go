@@ -56,6 +56,35 @@ func readHeader(msg []byte) Header {
 	}
 }
 
+// CheckHeader tells from the header alone whether a message that came to a server is worth
+// reading, before anything that costs: Unpack, keys, zones. The header is returned for the
+// answer. What to do with the message depends on the error:
+//
+//   - ErrHeader and ErrResponse: drop it, without an answer;
+//   - an error that matches ErrFormat: answer FORMERR, with the header and no question;
+//   - nil: go on, with NOTIMP for an operation that the server does not know, and Unpack for
+//     the others.
+//
+// Only a QUERY is refused for its counts. No client sends one with answers, and the additional
+// section has at most the OPT and the TSIG record. The authority section may have one record,
+// the SOA of an IXFR (RFC 1995, section 3): the answer to that one is not FORMERR. So a QUERY
+// that passes has at most 3 records for Unpack to read.
+func CheckHeader(msg []byte) (Header, error) {
+	if len(msg) < headerLen {
+		return Header{}, ErrHeader
+	}
+	h := readHeader(msg)
+	switch {
+	case h.Response:
+		return h, ErrResponse
+	case h.Opcode == OpcodeQuery && (binary.BigEndian.Uint16(msg[6:]) > 0 ||
+		binary.BigEndian.Uint16(msg[8:]) > 1 || binary.BigEndian.Uint16(msg[10:]) > 2):
+		return h, errQueryCounts
+	default:
+		return h, nil
+	}
+}
+
 // put writes the header, with the lower bits of the response code, at the start of msg. It
 // leaves the counts alone.
 func (h *Header) put(msg []byte) {

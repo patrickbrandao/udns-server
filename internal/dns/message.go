@@ -2,6 +2,7 @@ package dns
 
 import (
 	"encoding/binary"
+	"errors"
 	"iter"
 )
 
@@ -41,8 +42,9 @@ const (
 )
 
 // Message is a message that was read. It is a view of the bytes given to Unpack, which must
-// not change while it is in use. The zero value is ready for Unpack, and the same Message can
-// be used again for another message.
+// not change while it is in use: if they do, there is no panic, but the records and the
+// options are whatever the bytes then mean, up to the first one that means nothing. The zero
+// value is ready for Unpack, and the same Message can be used again for another message.
 //
 // Neither OPT nor TSIG is a common record: OPT is in EDNS, TSIG is returned by its own
 // method, and Records and Len leave both out.
@@ -66,7 +68,9 @@ type Message struct {
 }
 
 // Unpack reads msg into m, checking all of it: names, the place of each OPT and TSIG record,
-// and the names inside the data of the records. It allocates only the name of the question.
+// and the names inside the data of the records. It allocates only the name of the question,
+// and takes a time proportional to the length of msg, whatever is in it. A server calls
+// CheckHeader before.
 //
 // When the error is ErrHeader there is no header and the message can only be dropped. With
 // any other error, which matches ErrFormat, the message deserves a FORMERR and m holds what
@@ -100,6 +104,33 @@ func (m *Message) unpackBody(msg []byte) error {
 	if err != nil {
 		return err
 	}
+	if err = m.unpackRecords(msg, off, &nameCost{left: len(msg) / 2}); errors.Is(err, errSteps) {
+		return m.unpackCostly(msg, off)
+	}
+	return err
+}
+
+// unpackCostly reads the records again, from the beginning, when their names need more steps
+// than usual: see nameCost. It is a function of its own so that only these messages pay for
+// the 32 KB of the table, which is on the stack.
+//
+//go:noinline
+func (m *Message) unpackCostly(msg []byte, off int) error {
+	// What else the first reading left is the same in this one, which goes at least as far.
+	m.HasEDNS, m.tsig = false, 0
+	clear(m.sect[:])
+	var known knownNames
+	cost := &nameCost{left: len(msg), known: &known}
+	if m.HasQuestion {
+		if _, _, err := readName(msg, headerLen, off, nil, cost); err != nil {
+			return err
+		}
+	}
+	return m.unpackRecords(msg, off, cost)
+}
+
+// unpackRecords reads the records, which begin at off, and what comes after them.
+func (m *Message) unpackRecords(msg []byte, off int, cost *nameCost) (err error) {
 	for s := range m.sect {
 		sect := &m.sect[s]
 		sect.off = off
@@ -107,7 +138,7 @@ func (m *Message) unpackBody(msg []byte) error {
 		// the first record that is not there.
 		sect.total = int(binary.BigEndian.Uint16(msg[6+2*s:]))
 		for range sect.total {
-			if off, err = m.checkRecord(msg, off, Section(s)); err != nil {
+			if off, err = m.checkRecord(msg, off, Section(s), cost); err != nil {
 				return err
 			}
 		}
@@ -127,7 +158,7 @@ func (m *Message) unpackQuestion(msg []byte) (next int, err error) {
 		return 0, errQuestions
 	}
 	var buf nameBuffer
-	n, off, err := readName(msg, headerLen, len(msg), &buf)
+	n, off, err := readName(msg, headerLen, len(msg), &buf, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -170,11 +201,11 @@ func readFixed(msg []byte, off int) (fixedPart, error) {
 }
 
 // checkRecord checks the record at off and returns the offset of the next one.
-func (m *Message) checkRecord(msg []byte, off int, s Section) (next int, err error) {
+func (m *Message) checkRecord(msg []byte, off int, s Section, cost *nameCost) (next int, err error) {
 	if m.tsig != 0 { // RFC 8945, section 5.1: TSIG is the last record of the message
 		return 0, errTSIGPlace
 	}
-	n, after, err := readName(msg, off, len(msg), nil)
+	_, after, err := readName(msg, off, len(msg), nil, cost)
 	if err != nil {
 		return 0, err
 	}
@@ -184,7 +215,7 @@ func (m *Message) checkRecord(msg []byte, off int, s Section) (next int, err err
 	}
 	switch f.typ {
 	case TypeOPT:
-		return f.end, m.unpackOPT(msg, n, f, s)
+		return f.end, m.unpackOPT(msg, msg[off] == 0, f, s)
 	case TypeTSIG:
 		if s != SectionAdditional {
 			return 0, errTSIGPlace
@@ -193,12 +224,13 @@ func (m *Message) checkRecord(msg []byte, off int, s Section) (next int, err err
 		return f.end, nil
 	default:
 		m.sect[s].common++
-		return f.end, checkData(msg, f.off, f.end, f.typ)
+		return f.end, checkData(msg, f.off, f.end, f.typ, cost)
 	}
 }
 
-// unpackOPT reads an OPT record whose name has nameLen bytes of labels.
-func (m *Message) unpackOPT(msg []byte, nameLen int, f fixedPart, s Section) error {
+// unpackOPT reads an OPT record. Its name "MUST be 0 (root domain)" (RFC 6891, section 6.1.2):
+// root tells whether it is, and a pointer to a zero is not.
+func (m *Message) unpackOPT(msg []byte, root bool, f fixedPart, s Section) error {
 	again := m.HasEDNS
 	m.HasEDNS = true
 	switch {
@@ -206,7 +238,7 @@ func (m *Message) unpackOPT(msg []byte, nameLen int, f fixedPart, s Section) err
 		return errOPTPlace
 	case again:
 		return errOPTTwice
-	case nameLen != 0:
+	case !root:
 		return errOPTName
 	}
 	// The TTL has the upper bits of the response code, the version and the flags.
@@ -237,9 +269,11 @@ func (m *Message) Len(s Section) int {
 }
 
 // Records goes through the records of a section, without OPT and TSIG, in order. The records
-// are copies, and can be kept. Each one takes at most 1 KB more than in the message, for the
-// names that came compressed: a caller that keeps the records of a message that it has not
-// authenticated has to account for that.
+// are copies, and can be kept.
+//
+// The names that came compressed are whole in the copies: the records of a message may take 51
+// times its length in memory, and a time to match, which the limit of Unpack does not cover. A
+// server that receives a DNS UPDATE must check its TSIG record before calling Records.
 func (m *Message) Records(s Section) iter.Seq[Record] {
 	return func(yield func(Record) bool) {
 		if int(s) >= numSections {
@@ -264,19 +298,23 @@ func (m *Message) Records(s Section) iter.Seq[Record] {
 
 // TSIG returns the TSIG record of the message and the offset where it begins, if it has one.
 // What was signed is the message up to that offset, without the record in the count of the
-// additional section (RFC 8945, section 4.3.2). Its data is not checked.
+// additional section (RFC 8945, section 4.3.2). Its data is not checked. Unlike Records, it
+// costs little, whatever the message.
 func (m *Message) TSIG() (r Record, off int, ok bool) {
 	if m.tsig == 0 {
 		return Record{}, 0, false
 	}
-	r, _, ok = m.record(m.tsig)
-	return r, m.tsig, ok
+	if r, _, ok = m.record(m.tsig); !ok || r.Type != TypeTSIG {
+		return Record{}, 0, false
+	}
+	return r, m.tsig, true
 }
 
-// record returns the record at off, which Unpack has checked.
+// record returns the record at off. Unpack has checked it, so it is only not ok when the bytes
+// have changed since. That is why it is checked again.
 func (m *Message) record(off int) (r Record, next int, ok bool) {
 	var buf nameBuffer
-	n, off, err := readName(m.raw, off, len(m.raw), &buf)
+	n, off, err := readName(m.raw, off, len(m.raw), &buf, nil)
 	if err != nil {
 		return Record{}, 0, false
 	}
@@ -284,12 +322,16 @@ func (m *Message) record(off int) (r Record, next int, ok bool) {
 	if err != nil {
 		return Record{}, 0, false
 	}
+	data, ok := expandData(m.raw, f.off, f.end, f.typ)
+	if !ok {
+		return Record{}, 0, false
+	}
 	return Record{
 		Name:  Name{wire: string(buf[:n])},
 		Type:  f.typ,
 		Class: f.class,
 		TTL:   validTTL(f.ttl),
-		Data:  expandData(m.raw, f.off, f.end, f.typ),
+		Data:  data,
 	}, f.end, true
 }
 

@@ -70,7 +70,7 @@ func (l nameLayout) suffixFits(n int) bool { return l.suffix == anyLength || l.s
 
 // checkData checks the names in the data of a record of type t, at msg[off:end]. Empty data
 // is valid for any type: it is how DNS UPDATE names a whole set (RFC 2136, section 2.4).
-func checkData(msg []byte, off, end int, t Type) error {
+func checkData(msg []byte, off, end int, t Type, cost *nameCost) error {
 	l, ok := layoutOf(t)
 	if !ok || off == end {
 		return nil
@@ -80,7 +80,7 @@ func checkData(msg []byte, off, end int, t Type) error {
 	}
 	for range l.names {
 		var err error
-		if _, off, err = readName(msg, off, end, nil); err != nil {
+		if _, off, err = readName(msg, off, end, nil, cost); err != nil {
 			return err
 		}
 	}
@@ -90,27 +90,29 @@ func checkData(msg []byte, off, end int, t Type) error {
 	return nil
 }
 
-// expandData returns a copy of the data that checkData accepted, with its names
-// uncompressed.
-func expandData(msg []byte, off, end int, t Type) []byte {
-	data := make([]byte, 0, end-off)
+// expandData returns a copy of the data at msg[off:end], with its names uncompressed, or false
+// when it is not data that checkData accepts.
+func expandData(msg []byte, off, end int, t Type) ([]byte, bool) {
 	l, ok := layoutOf(t)
 	if !ok || off == end {
-		return append(data, msg[off:end]...)
+		return append(make([]byte, 0, end-off), msg[off:end]...), true
 	}
-	first, _ := l.firstName(msg, off, end)
-	data = append(data, msg[off:first]...)
+	first, ok := l.firstName(msg, off, end)
+	if !ok {
+		return nil, false
+	}
+	data := append(make([]byte, 0, end-off), msg[off:first]...)
 	var buf nameBuffer
 	off = first
 	for range l.names {
-		n, next, err := readName(msg, off, end, &buf)
-		if err != nil { // checkData has read the same name
-			return nil
+		n, next, err := readName(msg, off, end, &buf, nil)
+		if err != nil {
+			return nil, false
 		}
 		data = append(append(data, buf[:n]...), 0)
 		off = next
 	}
-	return append(data, msg[off:end]...)
+	return append(data, msg[off:end]...), l.suffixFits(end - off)
 }
 
 // AppendUnknownData appends data to dst in the text form that fits any type (RFC 3597,

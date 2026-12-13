@@ -1,0 +1,396 @@
+package dns
+
+import (
+	"encoding/binary"
+	"errors"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// noLimit is more steps than any message may take.
+const noLimit = 1 << 30
+
+// steps reads the records of msg, with a table of known names or not, without a limit. It
+// returns what was read and the number of steps.
+func steps(msg []byte, known *knownNames) (m Message, used int, err error) {
+	cost := nameCost{left: noLimit, known: known}
+	off, err := m.unpackQuestion(msg)
+	if err != nil {
+		return m, 0, err
+	}
+	if m.HasQuestion {
+		if _, _, err := readName(msg, headerLen, len(msg), nil, &cost); err != nil {
+			return m, 0, err
+		}
+	}
+	err = m.unpackRecords(msg, off, &cost)
+	return m, noLimit - cost.left, err
+}
+
+// checkKnownNames checks that a message reads the same with a table of known names as without.
+func checkKnownNames(t testing.TB, msg []byte) {
+	t.Helper()
+	if len(msg) < headerLen {
+		return
+	}
+	plain, _, plainErr := steps(msg, nil)
+	known, _, knownErr := steps(msg, new(knownNames))
+	if (plainErr == nil) != (knownErr == nil) {
+		t.Fatalf("%v without known names, %v with them", plainErr, knownErr)
+	}
+	if plainErr == nil && !reflect.DeepEqual(plain, known) {
+		t.Fatalf("without known names %+v\nwith them %+v", plain, known)
+	}
+}
+
+// compressor writes messages with the most compression that RFC 1035 allows: every name
+// becomes a pointer to the longest end of it that is already there. It is not the one of
+// Builder, which remembers a limited number of names.
+type compressor struct {
+	msg   []byte
+	names map[string]int
+	count uint16
+}
+
+// name writes a name. One that may not be compressed is whole, but others may point to it.
+func (c *compressor) name(n Name, compress bool) {
+	for ; !n.IsRoot(); n = n.Parent() {
+		off, ok := c.names[n.wire]
+		if ok && compress {
+			c.msg = append(c.msg, pointerTo(off)...)
+			return
+		}
+		if !ok && len(c.msg) <= maxPointer {
+			c.names[n.wire] = len(c.msg)
+		}
+		c.msg = append(c.msg, n.wire[:1+int(n.wire[0])]...)
+	}
+	c.msg = append(c.msg, 0)
+}
+
+// add adds a record whose data is prefix, names and suffix, or returns false if it does not
+// fit 64 KB.
+func (c *compressor) add(owner Name, t Type, prefix, suffix string, names ...Name) bool {
+	size := len(c.msg)
+	c.name(owner, true)
+	c.msg = append(c.msg, rr("", t, ClassIN, 60, prefix)...)
+	start := len(c.msg) - len(prefix)
+	_, compress := layoutOf(t)
+	for _, n := range names {
+		c.name(n, compress)
+	}
+	c.msg = append(c.msg, suffix...)
+	if len(c.msg) > MaxMessageLen {
+		c.msg = c.msg[:size]
+		return false
+	}
+	binary.BigEndian.PutUint16(c.msg[start-2:], uint16((len(c.msg)-start)&0xffff))
+	c.count++
+	binary.BigEndian.PutUint16(c.msg[6:], c.count)
+	return true
+}
+
+// pointerTo returns a compression pointer.
+func pointerTo(off int) string {
+	return string([]byte{0xc0 | byte(off>>8&0x3f), byte(off & 0xff)})
+}
+
+// legitimate returns messages of 64 KB with the longest names and the most compression, which
+// a server has to accept, by what they have.
+func legitimate(t testing.TB) map[string]*compressor {
+	address := "\x01\x02\x03\x04"
+	ip6 := func(i uint32) Name { // 34 labels
+		var b strings.Builder
+		for range 4 {
+			b.WriteString(strconv.FormatUint(uint64(i&15), 16) + ".")
+			i >>= 4
+		}
+		return mustName(t, b.String()+strings.Repeat("0.", 20)+"8.b.d.0.1.0.0.2.ip6.arpa")
+	}
+	// Names of up to 127 labels, most of them one label below the one before.
+	tree := func(rnd *random, n int) []Name {
+		names := make([]Name, 1, n+1)
+		for i := range n {
+			parent := names[len(names)-1]
+			for parent.NumLabels() == maxLabels {
+				parent = names[rnd.IntN(len(names))]
+			}
+			names = append(names, Name{wire: "\x01" + string(rune('a'+i%26)) + parent.wire})
+		}
+		return names
+	}
+
+	messages := map[string]*compressor{}
+	write := func(what string, f func(c *compressor, rnd *random)) {
+		c, rnd := &compressor{msg: []byte(header(0x2800)), names: map[string]int{}}, random(1)
+		f(c, &rnd)
+		messages[what] = c
+	}
+	write("a set of addresses, with a name of 127 labels", func(c *compressor, _ *random) {
+		for c.add(mustName(t, strings.Repeat("a.", 127)), TypeA, address, "") {
+		}
+	})
+	write("names of 255 bytes", func(c *compressor, _ *random) {
+		long := func(i int) Name { return mustName(t, strconv.Itoa(1e6+i)+longText(255)[7:]) }
+		for i := 0; c.add(long(i), TypePTR, "", "", long(i+1)); i++ {
+		}
+	})
+	write("reverse names that lead to each other", func(c *compressor, rnd *random) {
+		for c.add(ip6(rnd.Uint32N(1<<12)), TypeCNAME, "", "", ip6(rnd.Uint32N(1<<12))) {
+		}
+	})
+	write("sets that a DNS UPDATE removes", func(c *compressor, rnd *random) {
+		for c.add(ip6(rnd.Uint32N(1<<12)), TypePTR, "", "") {
+		}
+	})
+	write("900 name servers and their addresses", func(c *compressor, _ *random) {
+		zone := mustName(t, strings.Repeat("z.", 120))
+		server := func(i int) Name { return Name{wire: "\x04" + strconv.Itoa(1000+i%900) + zone.wire} }
+		for i := range 900 {
+			c.add(zone, TypeNS, "", "", server(i))
+		}
+		for i := 0; c.add(server(i), TypeA, address, ""); i++ {
+		}
+	})
+	write("every level of a name of 127 labels", func(c *compressor, rnd *random) {
+		names := tree(rnd, maxLabels)
+		slices.Reverse(names) // the first one is written whole
+		for i := 0; c.add(names[i%127], TypeMINFO, "", "", names[(i+42)%127], names[(i+85)%127]); i++ {
+		}
+	})
+	write("owners that are a pointer to the one before", func(c *compressor, _ *random) {
+		// No program is known to do this, but RFC 1035 allows it, up to the limit of pointers.
+		name := string(mustName(t, strings.Repeat("a.", 100)).AppendWire(nil))
+		for i := 0; len(c.msg) < MaxMessageLen-255; i++ {
+			owner := name
+			if i%maxLabels > 0 {
+				owner = pointerTo(len(c.msg) - 2 - recordFixedLen - len(address))
+				if i%maxLabels == 1 {
+					owner = pointerTo(len(c.msg) - len(name) - recordFixedLen - len(address))
+				}
+			}
+			if len(c.msg) > maxPointer {
+				owner = pointerTo(headerLen)
+			}
+			c.msg = append(c.msg, rr(owner, TypeA, ClassIN, 60, address)...)
+			c.count++
+		}
+		binary.BigEndian.PutUint16(c.msg[6:], c.count)
+	})
+	write("3000 names of up to 127 labels", func(c *compressor, rnd *random) {
+		names := tree(rnd, 3000)
+		pick := func() Name { return names[rnd.IntN(len(names))] }
+		for c.add(pick(), TypeMX, "\x00\x01", "", pick()) {
+		}
+	})
+	write("names that begin in data that is not looked into", func(c *compressor, rnd *random) {
+		for i := range uint32(64) {
+			c.add(ip6(i), TypeSVCB, "\x00\x01", "\x00\x03\x00\x02\x01\xbb", ip6(1<<15|i<<6))
+		}
+		for c.add(ip6(1<<15|rnd.Uint32N(64)<<6), TypeNS, "", "", ip6(1<<15|rnd.Uint32N(64)<<6)) {
+		}
+	})
+	return messages
+}
+
+// TestUnpackLegitimate checks that the limit of steps is far from the messages that a program
+// would write: see nameCost.
+func TestUnpackLegitimate(t *testing.T) {
+	m := new(Message)
+	for what, c := range legitimate(t) {
+		if err := m.Unpack(c.msg); err != nil || m.Len(SectionAnswer) != int(c.count) || len(c.msg) < MaxMessageLen-255 {
+			t.Errorf("%s: %d bytes, %d records of %d, %v", what, len(c.msg), m.Len(SectionAnswer), c.count, err)
+		}
+		_, used, err := steps(c.msg, new(knownNames))
+		if err != nil || used > len(c.msg)/2 {
+			t.Errorf("%s: %d steps for %d bytes (%v), more than half a step per byte", what, used, len(c.msg), err)
+		}
+		t.Logf("%s: %d records, %.2f steps per byte", what, c.count, float64(used)/float64(len(c.msg)))
+	}
+}
+
+// hostileMessages returns messages of at most size bytes whose names cost as much as possible.
+func hostileMessages(size int) map[string][]byte {
+	const first = headerLen + 1 + recordFixedLen // the data of the first record
+	rnd := random(1)
+	// message has names in the data of the first record, which is not looked into, and then
+	// records with three names, each one a pointer that next gives.
+	message := func(names string, next func() string) []byte {
+		msg := header(0x2800) + rr("\x00", Type(731), ClassIN, 0, names)
+		count := (size - len(msg)) / (recordFixedLen + 6)
+		b := []byte(msg)
+		for range count {
+			b = append(b, rr(next(), TypeMINFO, ClassIN, 0, next()+next())...)
+		}
+		binary.BigEndian.PutUint16(b[6:], uint16(count&0xffff)+1)
+		return b
+	}
+	room := min(size, maxPointer) / 3
+
+	// Every name goes through as many pointers as a name can have.
+	chain, last := "\x00", first
+	for range maxLabels - 1 {
+		next := first + len(chain)
+		chain += "\x01a" + pointerTo(last)
+		last = next
+	}
+	// Pointers to pointers, and no label.
+	pointers := "\x00" + pointerTo(first)
+	for i := range maxLabels - 2 {
+		pointers += pointerTo(first + 1 + 2*i)
+	}
+	// Names that go to many others, in places that are not known.
+	forest, trees := "\x00", []int{first}
+	labels := []int{0}
+	for len(forest) < room {
+		i := len(trees) - 1 - rnd.IntN(min(len(trees), 4))
+		n := rnd.IntN(4)
+		if labels[i]+n >= maxLabels {
+			i, n = 0, 1
+		}
+		trees, labels = append(trees, first+len(forest)), append(labels, labels[i]+n)
+		forest += strings.Repeat("\x01a", n) + pointerTo(trees[i])
+	}
+	return map[string][]byte{
+		"chain":    message(chain, func() string { return pointerTo(last) }),
+		"pointers": message(pointers, func() string { return pointerTo(first + 2*maxLabels - 3) }),
+		"short chains of pointers": message(pointers, func() string {
+			return pointerTo(first + 1 + 2*rnd.IntN(8))
+		}),
+		"forest": message(forest, func() string { return pointerTo(trees[len(trees)-1-rnd.IntN(len(trees)/2)]) }),
+	}
+}
+
+// TestUnpackHostile checks that the messages that cost the most are refused, or read in few
+// steps, and that the steps are the ones expected.
+func TestUnpackHostile(t *testing.T) {
+	for what, msg := range hostileMessages(1232) {
+		_, plain, err := steps(msg, nil)
+		if err != nil || plain <= len(msg)/2 {
+			t.Errorf("%s: %d steps in %d bytes (%v): not a hostile message", what, plain, len(msg), err)
+		}
+	}
+	for _, size := range []int{1232, MaxMessageLen} {
+		for what, msg := range hostileMessages(size) {
+			_, known, err := steps(msg, new(knownNames))
+			must(t, err)
+			err = new(Message).Unpack(msg)
+			if want := known > len(msg); errors.Is(err, errSteps) != want || !want && err != nil {
+				t.Errorf("%s, %d bytes, %d steps with known names: %v", what, len(msg), known, err)
+			}
+			t.Logf("%s, %d bytes: %d steps with known names, %v", what, len(msg), known, err)
+		}
+	}
+}
+
+// TestKnownNames checks that a name that leads to a known one has the same limits.
+func TestKnownNames(t *testing.T) {
+	owner := func(name string) string { return rr(name, TypeA, ClassIN, 0, "") }
+	// The first name has size bytes, and the second one label more.
+	long := func(size int) []byte {
+		name := string(mustName(t, longText(size)).AppendWire(nil))
+		return []byte(header(0, 0, 3) + owner(name) + owner(pointerTo(headerLen)) + owner("\x01a"+pointerTo(headerLen)))
+	}
+	// Each name is a pointer to the one before.
+	pointers := func(count int) []byte {
+		msg := header(0, 0, uint16((count+1)&0xffff)) + owner("\x01a\x00")
+		last := headerLen
+		for range count {
+			next := len(msg)
+			msg += owner(pointerTo(last))
+			last = next
+		}
+		return []byte(msg)
+	}
+	for _, tt := range []struct {
+		msg   []byte
+		known error
+	}{
+		{long(253), nil},
+		{long(254), errNameLen},
+		{pointers(maxLabels), nil},
+		{pointers(maxLabels + 1), errPointers},
+	} {
+		if _, _, err := steps(tt.msg, new(knownNames)); !errors.Is(err, tt.known) {
+			t.Errorf("%d bytes: %v, want %v", len(tt.msg), err, tt.known)
+		}
+		checkKnownNames(t, tt.msg)
+	}
+	for _, msg := range hostileMessages(1232) {
+		checkKnownNames(t, msg)
+	}
+}
+
+// TestUnpackStepLimit checks what is left of a message refused for the steps, which is read
+// twice: the same as of any other malformed message.
+func TestUnpackStepLimit(t *testing.T) {
+	// Each record at the end leads to a place of its own, through up to 126 pointers.
+	const first = headerLen + len(question) + optFixedLen + 1 + recordFixedLen
+	pointers := "\x00" + pointerTo(first)
+	for i := range maxLabels - 2 {
+		pointers += pointerTo(first + 1 + 2*i)
+	}
+	msg := func(count int) []byte {
+		s := header(0x0001, 1, 0, 0, uint16((count+2)&0xffff)) + question + opt(1232, 0xab01_8000, "") +
+			rr("\x00", Type(731), ClassIN, 0, pointers)
+		for i := range count {
+			s += rr(pointerTo(first+2*(maxLabels-i)-3), TypeA, ClassIN, 0, "")
+		}
+		return []byte(s)
+	}
+	accepted := 0
+	for count := range 10 {
+		b := msg(count)
+		_, used, err := steps(b, new(knownNames))
+		must(t, err)
+		m := new(Message)
+		err = m.Unpack(b)
+		if used <= len(b) {
+			accepted++
+			if err != nil || m.Len(SectionAdditional) != count+1 {
+				t.Errorf("%d steps, %d bytes: %d records, %v", used, len(b), m.Len(SectionAdditional), err)
+			}
+			continue
+		}
+		if !errors.Is(err, errSteps) || !errors.Is(err, ErrFormat) {
+			t.Fatalf("%d steps, %d bytes: %v", used, len(b), err)
+		}
+		want := Message{Header: readHeader(b), Question: Question{mustName(t, "example.com"), TypeA, ClassIN}, HasQuestion: true,
+			HasEDNS: true, EDNS: EDNS{UDPSize: 1232, Version: 1, DO: true}}
+		want.Header.RCode = 0xab1
+		if !reflect.DeepEqual(*m, want) {
+			t.Errorf("refused message: %+v", m)
+		}
+	}
+	if accepted < 2 || accepted > 8 {
+		t.Errorf("%d messages accepted, want some of each", accepted)
+	}
+}
+
+func benchmarkUnpack(b *testing.B, msg []byte) {
+	m := new(Message)
+	b.SetBytes(int64(len(msg)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := m.Unpack(msg); err != nil && !errors.Is(err, errSteps) {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkUnpackHostile(b *testing.B) {
+	for _, size := range []int{1232, MaxMessageLen} {
+		for what, msg := range hostileMessages(size) {
+			b.Run(what+"/"+strconv.Itoa(size), func(b *testing.B) { benchmarkUnpack(b, msg) })
+		}
+	}
+}
+
+func BenchmarkUnpackLegitimate(b *testing.B) {
+	for what, c := range legitimate(b) {
+		b.Run(what, func(b *testing.B) { benchmarkUnpack(b, c.msg) })
+	}
+}

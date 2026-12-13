@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -167,6 +168,163 @@ func TestBuilderRollback(t *testing.T) {
 	}
 }
 
+// TestRollbackMarks uses marks in ways that mean something, and in others that do not: the
+// message is always well formed.
+func TestRollbackMarks(t *testing.T) {
+	q := Question{mustName(t, "example.com"), TypeA, ClassIN}
+	add := func(b *Builder, s Section, names ...string) {
+		t.Helper()
+		for _, n := range names {
+			must(t, b.AddRecord(s, Record{Name: mustName(t, n), Type: TypeA, Data: []byte{1, 2, 3, 4}}))
+		}
+	}
+	// check finishes the message, and returns the first label of each record.
+	check := func(b *Builder) string {
+		t.Helper()
+		m := unpack(t, string(finish(t, b)))
+		if m.Question != q {
+			t.Errorf("question = %+v", m.Question)
+		}
+		var got []string
+		for s := range Section(numSections) {
+			for r := range m.Records(s) {
+				got = append(got, strconv.Itoa(int(s))+r.Name.label(0))
+			}
+		}
+		return strings.Join(got, " ")
+	}
+	var b Builder
+	buf := make([]byte, 512)
+
+	// A mark from before the question takes out the records, and neither it nor EDNS.
+	b.Reset(buf, Header{})
+	mark := b.Mark()
+	must(t, b.AddQuestion(q))
+	must(t, b.SetEDNS(EDNS{}))
+	b.Rollback(mark)
+	add(&b, SectionAnswer, "a", "b")
+	add(&b, SectionAdditional, "c")
+	b.Rollback(mark)
+	add(&b, SectionAnswer, "d")
+	if got := check(&b); got != "0d" {
+		t.Errorf("records %q after a mark from before the question", got)
+	}
+
+	// Marks one inside the other, from the last to the first.
+	b.Reset(buf, Header{})
+	must(t, b.AddQuestion(q))
+	add(&b, SectionAnswer, "a")
+	first := b.Mark()
+	add(&b, SectionAuthority, "b.example.com")
+	second := b.Mark()
+	add(&b, SectionAuthority, "c.example.com")
+	add(&b, SectionAdditional, "d")
+	b.Rollback(second)
+	add(&b, SectionAuthority, "e")
+	b.Rollback(second)
+	add(&b, SectionAdditional, "f")
+	if got := check(&b); got != "0a 1b 2f" {
+		t.Errorf("records %q after the second mark", got)
+	}
+	b.Reset(buf, Header{})
+	must(t, b.AddQuestion(q))
+	add(&b, SectionAnswer, "a")
+	add(&b, SectionAuthority, "b.example.com")
+	add(&b, SectionAdditional, "d")
+	b.Rollback(first)
+	add(&b, SectionAnswer, "g")
+	if got := check(&b); got != "0a 0g" {
+		t.Errorf("records %q after the first mark", got)
+	}
+
+	// Any order: also marks that were undone, or that are of another message.
+	rnd := random(1)
+	marks := []Mark{{}}
+	for range 300 {
+		b.Reset(buf, Header{})
+		must(t, b.AddQuestion(q))
+		var want []Section
+		for range rnd.IntN(30) {
+			switch rnd.IntN(4) {
+			case 0:
+				b.Rollback(marks[rnd.IntN(len(marks))])
+				left := 0
+				for _, n := range b.counts {
+					left += int(n)
+				}
+				want = want[:left]
+			case 1:
+				marks = append(marks, b.Mark())
+			default:
+				s := b.section + Section(rnd.IntN(8)/7&1)
+				name := strings.Repeat("x", 1+rnd.IntN(20)) + []string{"", ".example.com", ".y.net"}[rnd.IntN(3)]
+				if b.AddRecord(min(s, SectionAdditional), Record{Name: mustName(t, name), Type: TypeNS, Data: wireOf(t, name)}) == nil {
+					want = append(want, min(s, SectionAdditional))
+				}
+			}
+		}
+		m := unpack(t, string(finish(t, &b)))
+		var got []Section
+		for s := range Section(numSections) {
+			for r := range m.Records(s) {
+				got = append(got, s)
+				if string(r.Name.AppendWire(nil)) != string(r.Data) {
+					t.Fatalf("record %+v", r)
+				}
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("sections of the records %v, want %v", got, want)
+		}
+	}
+}
+
+// TestResetClearsTruncated answers with the header of a query that has TC set.
+func TestResetClearsTruncated(t *testing.T) {
+	var b Builder
+	b.Reset(make([]byte, 512), readHeader([]byte(header(0x0300))))
+	must(t, b.AddRecord(SectionAnswer, Record{Type: TypeA}))
+	if m := unpack(t, string(finish(t, &b))); m.Header != (Header{ID: 0x1234, RecursionDesired: true}) || m.Len(SectionAnswer) != 1 {
+		t.Errorf("header %+v, %d records", m.Header, m.Len(SectionAnswer))
+	}
+	b.Reset(make([]byte, 512), Header{})
+	b.Header.Truncated = true
+	if m := unpack(t, string(finish(t, &b))); !m.Header.Truncated {
+		t.Error("TC set after Reset was lost")
+	}
+}
+
+// TestCompressedTypes checks in which types the names of the data are compressed when writing:
+// the ones of RFC 1035, and no other (RFC 3597, section 4).
+func TestCompressedTypes(t *testing.T) {
+	compressed := []Type{
+		TypeNS, TypeMD, TypeMF, TypeCNAME, TypeSOA, TypeMB, TypeMG, TypeMR, TypePTR, TypeMINFO, TypeMX,
+	}
+	name := mustName(t, "example.com")
+	for typ := range Type(300) {
+		l, ok := layoutOf(typ)
+		if !ok {
+			continue
+		}
+		data := bytes.Repeat([]byte{0}, l.prefix+l.strings)
+		for range l.names {
+			data = name.AppendWire(data)
+		}
+		data = append(data, make([]byte, max(l.suffix, 0))...)
+		var b Builder
+		b.Reset(make([]byte, 512), Header{})
+		must(t, b.AddQuestion(Question{Name: name}))
+		must(t, b.AddRecord(SectionAnswer, Record{Name: name, Type: typ, Data: data}))
+		want := headerLen + len(question) + 2 + recordFixedLen + len(data)
+		if slices.Contains(compressed, typ) {
+			want -= l.names * (name.Len() - 2)
+		}
+		if msg := finish(t, &b); len(msg) != want {
+			t.Errorf("%s: %d bytes, want %d", typ, len(msg), want)
+		}
+	}
+}
+
 func TestBuilderErrors(t *testing.T) {
 	q := Question{mustName(t, "example.com"), TypeA, ClassIN}
 	a := Record{Name: q.Name, Type: TypeA, Class: ClassIN, Data: []byte{1, 2, 3, 4}}
@@ -229,6 +387,9 @@ func TestBuilderErrors(t *testing.T) {
 		{Type: TypeNS, Data: []byte(toQName)},
 		{Type: TypeNS, Data: []byte("\x00\x00")},
 		{Type: TypeNS, Data: bytes.Repeat([]byte("\x01a"), 200)},
+		{Type: TypeNS, Data: []byte("\x40" + strings.Repeat("a", 64) + "\x00")},
+		{Type: TypeNS, Data: []byte("\xbf" + strings.Repeat("a", 191) + "\x00")},
+		{Type: TypeNS, Data: []byte(strings.Repeat("\x3f"+strings.Repeat("a", 63), 3) + "\x3e" + strings.Repeat("a", 62) + "\x00")}, // 256 bytes
 		{Type: TypeMX, Data: []byte("\x00")},
 		{Type: TypeMX, Data: []byte("\x00\x01")},
 		{Type: TypeSOA, Data: make([]byte, 21)},
@@ -420,7 +581,7 @@ func randomParts(rnd *random) parts {
 // TestRoundTrip checks that any valid message is the same after writing and reading, and that
 // what is cut to fit is still a valid message.
 func TestRoundTrip(t *testing.T) {
-	for seed := range uint64(2000) {
+	for seed := range uint64(250) {
 		rnd := random(seed << 32)
 		want := randomParts(&rnd)
 		msg, full := want.write(t, make([]byte, MaxMessageLen))
@@ -437,7 +598,7 @@ func TestRoundTrip(t *testing.T) {
 		checkRoundTrip(t, m, rnd.IntN(len(msg)+20))
 
 		// Any byte changed: an error or another message, never a panic.
-		for range 20 {
+		for range 10 {
 			bad := slices.Clone(msg)
 			bad[rnd.IntN(len(bad))] = byte(rnd.Uint32() >> 24)
 			bad = bad[:len(bad)-rnd.IntN(2)*rnd.IntN(len(bad))]

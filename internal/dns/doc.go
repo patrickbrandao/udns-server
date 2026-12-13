@@ -11,6 +11,10 @@
 //   - ErrHeader: there is no readable header, so the message can only be dropped;
 //   - any other error matches ErrFormat: Message.Header is set, and the answer is FORMERR.
 //
+// A server calls CheckHeader before, which refuses from the header alone the queries that no
+// client sends. Message.Records, which copies the records with their names whole, is for a
+// message that the server trusts: in a DNS UPDATE, only after the TSIG record is checked.
+//
 // # Writing
 //
 // Builder writes into a buffer of the caller, whose length is the size limit, and does not

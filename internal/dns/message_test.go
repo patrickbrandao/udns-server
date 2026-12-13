@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 // header returns a header with the given flags and counts.
@@ -231,11 +232,15 @@ func TestUnpackErrors(t *testing.T) {
 		{"NS with bytes left", header(0, 1, 1) + question + rr(toQName, TypeNS, ClassIN, 0, toQName+"\x00"), errRDataFormat, true, false},
 		{"SOA with 19 bytes", header(0, 1, 1) + question + rr(toQName, TypeSOA, ClassIN, 0, toQName+toQName+strings.Repeat("\x00", 19)), errRDataFormat, true, false},
 		// The name would go on into the next record.
+		// The second byte of the pointer would be the first one of the next record. The data of
+		// NXT may have any bytes after the name, so nothing else refuses it.
+		{"pointer cut by the end of the data", header(0, 1, 2) + question + rr(toQName, TypeNXT, ClassIN, 0, "\xc0") + rr("\x0caaaaaaaaaaaa\x00", TypeA, ClassIN, 0, ""), errShort, true, false},
 		{"NS longer than its data", header(0, 1, 2) + question + rr(toQName, TypeNS, ClassIN, 0, "\x05a") + a, errShort, true, false},
 		{"OPT as an answer", header(0, 1, 1) + question + opt(512, 0, ""), errOPTPlace, true, true},
 		{"OPT as authority", header(0, 1, 0, 1) + question + opt(512, 0, ""), errOPTPlace, true, true},
 		{"two OPT", header(0, 1, 0, 0, 2) + question + opt(512, 0, "") + opt(512, 0, ""), errOPTTwice, true, true},
 		{"OPT with a name", header(0, 1, 0, 0, 1) + question + rr(toQName, TypeOPT, 512, 0, ""), errOPTName, true, true},
+		{"OPT with a pointer to the root", header(0, 1, 0, 0, 1) + question + rr("\xc0\x18", TypeOPT, 512, 0, ""), errOPTName, true, true},
 		{"option header cut", header(0, 1, 0, 0, 1) + question + opt(512, 0, "\x00\x0a\x00"), errOPTOptions, true, true},
 		{"option data cut", header(0, 1, 0, 0, 1) + question + opt(512, 0, "\x00\x0a\x00\x02a"), errOPTOptions, true, true},
 		{"TSIG as an answer", header(0, 1, 1) + question + tsig, errTSIGPlace, true, false},
@@ -269,6 +274,50 @@ func TestUnpackErrors(t *testing.T) {
 				t.Errorf("error without the package: %v", err)
 			}
 		})
+	}
+}
+
+func TestCheckHeader(t *testing.T) {
+	const response, query, notify, update = 0x8000, 0x0110, 0x2000, 0x2800
+	tests := []struct {
+		name string
+		msg  string
+		err  error
+	}{
+		{"empty", "", ErrHeader},
+		{"11 bytes", header(query)[:11], ErrHeader},
+		{"query", header(query, 1), nil},
+		{"query with OPT and TSIG", header(query, 1, 0, 0, 2), nil},
+		{"query with 3 additional records", header(query, 1, 0, 0, 3), errQueryCounts},
+		{"query with 65535 additional records", header(query, 1, 0, 0, 0xffff), errQueryCounts},
+		{"query with 256 additional records", header(query, 1, 0, 0, 0x100), errQueryCounts},
+		{"query with an answer", header(query, 1, 1), errQueryCounts},
+		{"query with 256 answers", header(query, 1, 0x100), errQueryCounts},
+		{"IXFR", header(query, 1, 0, 1, 2), nil}, // RFC 1995, section 3
+		{"query with 2 authority records", header(query, 1, 0, 2), errQueryCounts},
+		{"query with 256 authority records", header(query, 1, 0, 0x100), errQueryCounts},
+		{"query without a question", header(query, 0, 0, 0, 1), nil}, // RFC 7873, section 5.4
+		// The answer to these is not FORMERR, or does not depend on the counts.
+		{"NOTIFY", header(notify, 1, 1), nil},
+		{"DNS UPDATE", header(update, 1, 500, 500, 500), nil},
+		{"unknown operation", header(0x7800, 9, 9, 9, 9), nil},
+		{"response", header(response, 1, 1, 1, 1), ErrResponse},
+		{"response with bad counts", header(response, 1, 9, 9, 9), ErrResponse},
+		{"response to DNS UPDATE", header(response | update), ErrResponse},
+	}
+	for _, tt := range tests {
+		h, err := CheckHeader([]byte(tt.msg))
+		if !errors.Is(err, tt.err) {
+			t.Errorf("%s: %v, want %v", tt.name, err, tt.err)
+		}
+		// One of the three: drop it, answer FORMERR, go on.
+		drop := errors.Is(err, ErrHeader) || errors.Is(err, ErrResponse)
+		if err != nil && drop == errors.Is(err, ErrFormat) {
+			t.Errorf("%s: %v does not say what to do", tt.name, err)
+		}
+		if len(tt.msg) >= headerLen && h != readHeader([]byte(tt.msg)) {
+			t.Errorf("%s: header %+v", tt.name, h)
+		}
 	}
 }
 
@@ -333,19 +382,19 @@ func bomb(t testing.TB) []byte {
 // for what it expands to, and that the records of the worst message stay within the factor
 // that the documentation gives.
 func TestUnpackMemory(t *testing.T) {
-	tests := map[string][]byte{
-		"query":        []byte(header(0x0100, 1, 0, 0, 1) + question + opt(1232, 0, "\x00\x0a\x00\x01a")),
-		"false counts": []byte(header(0, 1, 0xffff, 0xffff, 0xffff) + question),
-		"bomb":         bomb(t),
-	}
+	tests := hostileMessages(MaxMessageLen)
+	tests["query"] = []byte(header(0x0100, 1, 0, 0, 1) + question + opt(1232, 0, "\x00\x0a\x00\x01a"))
+	tests["false counts"] = []byte(header(0, 1, 0xffff, 0xffff, 0xffff) + question)
+	tests["bomb"] = bomb(t)
+	m := new(Message)
 	for name, msg := range tests {
-		m := new(Message)
-		if n := testing.AllocsPerRun(100, func() { _ = m.Unpack(msg) }); n > 1 {
+		// The number does not change from one time to another: a few are enough to tell an
+		// allocation of Unpack from one of something else in the process.
+		if n := testing.AllocsPerRun(3, func() { _ = m.Unpack(msg) }); n > 1 {
 			t.Errorf("%s: Unpack makes %v allocations, want 1, the name of the question", name, n)
 		}
 	}
 
-	m := new(Message)
 	if err := m.Unpack(tests["bomb"]); err != nil {
 		t.Fatal(err)
 	}
@@ -358,6 +407,15 @@ func TestUnpackMemory(t *testing.T) {
 	}
 	if used, limit := after.TotalAlloc-before.TotalAlloc, uint64(16<<20); used > limit {
 		t.Errorf("the records of a message of 64 KB took %d bytes, limit %d", used, limit)
+	}
+	// What stays in memory: the records, and their names and data, in the sizes of the
+	// allocator.
+	kept := 0
+	for _, r := range records {
+		kept += int(unsafe.Sizeof(r)) + (len(r.Name.wire)+15)/16*16 + cap(r.Data)
+	}
+	if factor := (kept + len(tests["bomb"]) - 1) / len(tests["bomb"]); factor != 51 {
+		t.Errorf("the records take %d times the length of the message, not the 51 of the documentation", factor)
 	}
 }
 
@@ -453,11 +511,15 @@ func (p *parts) plainLen() int {
 	return n
 }
 
+// scratch has the buffers of checkRoundTrip, with what the last call left there: with the race
+// detector, new ones of 64 KB would cost more than all the rest.
+var scratch [2][MaxMessageLen]byte
+
 // checkRoundTrip writes what m holds and reads it again, whole and cut at limit.
 func checkRoundTrip(t testing.TB, m *Message, limit int) {
 	t.Helper()
 	want := partsOf(m)
-	msg, full := want.write(t, make([]byte, MaxMessageLen))
+	msg, full := want.write(t, scratch[0][:])
 	if !full {
 		if n := want.plainLen(); n <= MaxMessageLen {
 			t.Fatalf("a message of %d bytes without compression does not fit 65535", n)
@@ -475,7 +537,7 @@ func checkRoundTrip(t testing.TB, m *Message, limit int) {
 		}
 	}
 
-	short, _ := want.write(t, make([]byte, limit))
+	short, _ := want.write(t, scratch[1][:min(limit, MaxMessageLen)])
 	if short == nil {
 		return
 	}
@@ -516,12 +578,21 @@ func checkRoundTrip(t testing.TB, m *Message, limit int) {
 
 func FuzzMessage(f *testing.F) {
 	f.Add([]byte(header(0x0100, 1, 0, 0, 1)+question+opt(1232, 1<<15, "\x00\x0a\x00\x01a")), uint16(512))
+	for _, msg := range hostileMessages(700) {
+		f.Add(msg, uint16(512))
+	}
 	f.Fuzz(func(t *testing.T, msg []byte, limit uint16) {
 		given := bytes.Clone(msg)
 		m := new(Message)
 		err := m.Unpack(msg)
 		if !bytes.Equal(msg, given) {
 			t.Fatal("Unpack changed the message")
+		}
+		if !errors.Is(err, ErrHeader) && len(msg) <= MaxMessageLen {
+			checkKnownNames(t, msg)
+		}
+		if _, err := CheckHeader(msg); (len(msg) < headerLen) != errors.Is(err, ErrHeader) {
+			t.Fatalf("CheckHeader of %d bytes: %v", len(msg), err)
 		}
 		if (len(msg) < headerLen) != errors.Is(err, ErrHeader) {
 			t.Fatalf("%d bytes: %v", len(msg), err)
@@ -541,47 +612,106 @@ func FuzzMessage(f *testing.F) {
 	})
 }
 
+// readAll calls everything that reads a message.
+func readAll(m *Message) (records int) {
+	for s := range Section(numSections + 1) {
+		records += m.Len(s)
+		for r := range m.Records(s) {
+			_ = ValidateData(r.Type, r.Data)
+			_, _ = DataTarget(r.Type, r.Data)
+			_ = r.Name.String()
+		}
+	}
+	if r, off, ok := m.TSIG(); ok && (r.Type != TypeTSIG || off < headerLen) {
+		panic("TSIG returned something else")
+	}
+	for range m.EDNS.Options.All() {
+		records++
+	}
+	_ = m.EDNS.MaxUDP()
+	var b Builder
+	b.Reset(make([]byte, MinUDPSize), m.Header)
+	_ = b.AddQuestion(m.Question)
+	_ = b.SetEDNS(m.EDNS) // refuses options that are no longer valid
+	_, _ = b.Finish()
+	return records
+}
+
+// everyLayout returns a message with each way that names may be in the data of a record, the
+// three sections, EDNS and TSIG.
+func everyLayout() string {
+	return header(0x2800, 1, 4, 3, 4) + question +
+		rr(toQName, TypeNS, ClassIN, 1, "\x01a"+toQName) +
+		rr(toQName, TypeSOA, ClassIN, 1, toQName+toQName+strings.Repeat("\x00", 20)) +
+		rr(toQName, TypeNAPTR, ClassIN, 1, "\x00\x00\x00\x00\x01a\x00\x02bc"+toQName) +
+		rr(toQName, TypeNXT, ClassIN, 1, toQName+"\x00\x01") +
+		rr("\x01b"+toQName, TypeSIG, ClassIN, 1, strings.Repeat("\x00", 18)+toQName+"sig") +
+		rr(toQName, TypePX, ClassIN, 1, "\x00\x01"+toQName+"\x01c"+toQName) +
+		rr(toQName, TypeSVCB, ClassIN, 1, "\x00\x01\x01a\x00") +
+		rr(toQName, TypeSRV, ClassIN, 1, "\x00\x01\x00\x01\x00\x01"+qname) +
+		rr(toQName, TypeA, ClassANY, 0, "") +
+		opt(1232, 1<<15, "\x00\x0a\x00\x02ab\xff\xf0\x00\x00") +
+		rr("\x03key\x00", TypeTSIG, ClassANY, 0, "opaque")
+}
+
+// TestChangedBuffer changes each byte of a message after Unpack, as a server that uses a
+// buffer again too early would. What comes out means nothing, but the process must go on.
+func TestChangedBuffer(t *testing.T) {
+	msg := []byte(everyLayout())
+	m := new(Message)
+	must(t, m.Unpack(msg))
+	if n := readAll(m); n != 11 { // 9 common records and 2 options
+		t.Fatalf("%d records and options", n)
+	}
+	for i, old := range msg {
+		for _, c := range []byte{0, 1, 2, 12, old + 1, old - 1, 63, 64, 0xc0, 0xff} {
+			msg[i] = c
+			readAll(m)
+		}
+		msg[i] = old
+	}
+	// The same for the whole of it.
+	for i := range 256 {
+		for j := range msg {
+			msg[j] = byte(i)
+		}
+		readAll(m)
+	}
+	// Records stops at the first record that Unpack would refuse: here, the data of NXT may end
+	// in any bytes, and that of NS may not.
+	msg = []byte(everyLayout())
+	must(t, m.Unpack(msg))
+	nxt := bytes.Index(msg, []byte(rr("", TypeNXT, ClassIN, 1, "")[:8]))
+	msg[nxt+1] = byte(TypeNS)
+	if n := len(slices.Collect(m.Records(SectionAnswer))); n != 3 {
+		t.Errorf("%d records before the one that changed, want 3", n)
+	}
+	// A record that becomes another one is not taken for the TSIG record.
+	msg = []byte(everyLayout())
+	must(t, m.Unpack(msg))
+	_, off, ok := m.TSIG()
+	msg[off+6] = 0 // the lower half of the type, after the 5 bytes of the name
+	if r, _, now := m.TSIG(); !ok || now {
+		t.Errorf("TSIG returned %+v", r)
+	}
+}
+
+// FuzzChangedBuffer reads a message whose buffer was changed, from an offset on, after Unpack.
+func FuzzChangedBuffer(f *testing.F) {
+	f.Add([]byte(everyLayout()), []byte("\xff\xff"), uint16(60))
+	f.Add([]byte(everyLayout()), []byte(everyLayout()), uint16(1))
+	f.Fuzz(func(t *testing.T, msg, change []byte, off uint16) {
+		m := new(Message)
+		if m.Unpack(msg) != nil {
+			return
+		}
+		copy(msg[min(int(off), len(msg)):], change)
+		readAll(m)
+	})
+}
+
 func BenchmarkUnpackQuery(b *testing.B) {
 	msg := []byte(header(0x0100, 1, 0, 0, 1) + question + opt(1232, 1<<15, "\x00\x0a\x00\x08abcdefgh"))
-	m := new(Message)
-	b.ReportAllocs()
-	for b.Loop() {
-		if err := m.Unpack(msg); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// hostile returns the 64 KB that cost the most to read: every name goes through as many
-// pointers as a name can have.
-func hostile() []byte {
-	const first = headerLen + 1 + recordFixedLen // the data of the first record, with the names
-	pointer := func(off int) string { return string(binary.BigEndian.AppendUint16(nil, uint16((0xc000|off)&0xffff))) }
-	names, last := "\x00", first
-	for range maxLabels - 1 {
-		next := first + len(names)
-		names += "\x01a" + pointer(last)
-		last = next
-	}
-	record := rr(pointer(last), TypeMINFO, ClassIN, 0, pointer(last)+pointer(last))
-	msg := header(0x2800) + rr("\x00", Type(731), ClassIN, 0, names)
-	count := (MaxMessageLen - len(msg)) / len(record)
-	b := []byte(msg + strings.Repeat(record, count))
-	binary.BigEndian.PutUint16(b[6:], uint16(count&0xffff)+1)
-	return b
-}
-
-func TestUnpackHostile(t *testing.T) {
-	m := unpack(t, string(hostile()))
-	for r := range m.Records(SectionAnswer) {
-		if r.Type == TypeMINFO && (r.Name.NumLabels() != maxLabels-1 || len(r.Data) != 2*r.Name.Len()) {
-			t.Fatalf("%d labels, %d bytes of data", r.Name.NumLabels(), len(r.Data))
-		}
-	}
-}
-
-func BenchmarkUnpackHostile(b *testing.B) {
-	msg := hostile()
 	m := new(Message)
 	b.ReportAllocs()
 	for b.Loop() {

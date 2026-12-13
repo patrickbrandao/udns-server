@@ -2,13 +2,17 @@ package dns
 
 import "errors"
 
-// Errors of Message.Unpack. ErrHeader means that the message has no readable header and can
+// Errors of CheckHeader and Message.Unpack. ErrHeader means that the message has no readable header and can
 // only be dropped. Every other error matches ErrFormat (errors.Is): the header was read, and
 // the message deserves a FORMERR.
 var (
 	ErrHeader = errors.New("dns: message shorter than its header")
 	ErrFormat = errors.New("dns: malformed message")
 )
+
+// ErrResponse is the error of CheckHeader for a message that is a response. A server drops it:
+// an answer to an answer could go on forever between two servers.
+var ErrResponse = errors.New("dns: the message is a response")
 
 // formatError is a reason for a message to be malformed. It is a string constant, so that
 // refusing a hostile message allocates nothing.
@@ -26,7 +30,9 @@ const (
 	errLabelType   = formatError("unknown label type")
 	errPointer     = formatError("compression pointer that does not point back to a name")
 	errPointers    = formatError("too many compression pointers in a name")
+	errSteps       = formatError("compressed names that take too long to read")
 	errNameLen     = formatError("name longer than 255 bytes")
+	errQueryCounts = formatError("query with records that only other messages have")
 	errQuestions   = formatError("more than one question")
 	errRDataFormat = formatError("record data that does not fit its type")
 	errOPTPlace    = formatError("OPT record outside the additional section")

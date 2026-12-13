@@ -23,6 +23,7 @@ type Builder struct {
 	ednsLen  int // space kept for the OPT record; zero without EDNS
 	reserved int
 	question bool
+	body     int // where the records begin
 	section  Section
 	counts   [numSections]uint16
 	names    nameTable
@@ -30,8 +31,13 @@ type Builder struct {
 
 // Reset starts a message with header h in buf. The length of buf is the limit of the message,
 // up to MaxMessageLen; its content does not matter.
+//
+// Header.Truncated begins as false, whatever it is in h: it says something about this message,
+// and in a header copied from a query it would make AddRecord refuse every record. To send a
+// message that is cut on purpose, set it after Reset.
 func (b *Builder) Reset(buf []byte, h Header) {
-	*b = Builder{Header: h, buf: buf[:min(len(buf), MaxMessageLen)], pos: headerLen}
+	h.Truncated = false
+	*b = Builder{Header: h, buf: buf[:min(len(buf), MaxMessageLen)], pos: headerLen, body: headerLen}
 }
 
 // free returns how many bytes are left for questions and records. It is negative when the
@@ -85,6 +91,7 @@ func (b *Builder) AddQuestion(q Question) error {
 	b.put16(uint16(q.Type))
 	b.put16(uint16(q.Class))
 	b.question = true
+	b.body = b.pos
 	return nil
 }
 
@@ -121,24 +128,49 @@ func (b *Builder) AddRecord(s Section, r Record) error {
 }
 
 // Mark is a point of a message being written.
-type Mark struct {
-	pos     int
-	section Section
-	counts  [numSections]uint16
-}
+type Mark struct{ pos int }
 
 // Mark returns the current point of the message, for Rollback.
-func (b *Builder) Mark() Mark { return Mark{b.pos, b.section, b.counts} }
+func (b *Builder) Mark() Mark { return Mark{b.pos} }
 
-// Rollback removes the records added since m was taken from this message. It leaves Header
-// alone: if Truncated was set because a set that could be left out did not fit, the caller
-// clears it.
+// Rollback removes the records added since m was taken from this message. The question, EDNS
+// and what was reserved stay, also when they are newer than m. It leaves Header alone: if
+// Truncated was set because a set that could be left out did not fit, the caller clears it.
+//
+// A mark means nothing after a Rollback to an older one, or after Reset. With such a mark the
+// message is still well formed, but which records are left is not defined.
 func (b *Builder) Rollback(m Mark) {
-	if m.pos < headerLen || m.pos >= b.pos { // nothing to remove, or a mark of nowhere
+	if m.pos >= b.pos {
 		return
 	}
-	b.cut(m.pos)
-	b.section, b.counts = m.section, m.counts
+	// The records that end at the mark or before it stay. They are read again, instead of
+	// trusting the mark, because a mark that means nothing may be in the middle of a record.
+	pos, section := b.body, Section(0)
+	var counts [numSections]uint16
+	for s := range counts {
+		for range b.counts[s] {
+			end := b.recordEnd(pos)
+			if end > m.pos {
+				b.cut(pos)
+				b.section, b.counts = section, counts
+				return
+			}
+			pos, section = end, Section(s&3)
+			counts[s]++
+		}
+	}
+}
+
+// recordEnd returns where the record that begins at pos ends.
+func (b *Builder) recordEnd(pos int) int {
+	for isLabel(b.buf[pos]) {
+		pos += 1 + int(b.buf[pos])
+	}
+	if b.buf[pos] != 0 {
+		pos++ // a pointer has two bytes
+	}
+	pos += 1 + recordFixedLen
+	return pos + int(binary.BigEndian.Uint16(b.buf[pos-2:]))
 }
 
 // Finish writes the OPT record and the header, and returns the message, which is the start of

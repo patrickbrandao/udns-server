@@ -126,6 +126,18 @@ func TestNameRelations(t *testing.T) {
 		t.Error("Equal folds bytes that are not ASCII letters")
 	}
 
+	// Each letter folds, and nothing else does.
+	for c := range 256 {
+		n := Name{wire: "\x01" + string([]byte{byte(c & 0xff)})}
+		want := n
+		if i := strings.IndexByte("ABCDEFGHIJKLMNOPQRSTUVWXYZ", byte(c&0xff)); i >= 0 {
+			want = Name{wire: "\x01" + "abcdefghijklmnopqrstuvwxyz"[i:i+1]}
+		}
+		if n.Lower() != want || !n.Equal(want) {
+			t.Errorf("%s in lower case is %s, want %s", n, n.Lower(), want)
+		}
+	}
+
 	tests := []struct {
 		name, parent string
 		want         bool
@@ -233,7 +245,7 @@ func TestReadName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf nameBuffer
-			n, next, err := readName(tt.msg, tt.off, len(tt.msg), &buf)
+			n, next, err := readName(tt.msg, tt.off, len(tt.msg), &buf, nil)
 			if !errors.Is(err, tt.err) {
 				t.Fatalf("error = %v, want %v", err, tt.err)
 			}
@@ -286,7 +298,7 @@ func FuzzReadName(f *testing.F) {
 			return
 		}
 		var buf nameBuffer
-		n, next, err := readName(msg, int(off), len(msg), &buf)
+		n, next, err := readName(msg, int(off), len(msg), &buf, nil)
 		if err != nil {
 			if !errors.Is(err, ErrFormat) {
 				t.Fatalf("unexpected error %v", err)
