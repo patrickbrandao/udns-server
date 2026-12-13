@@ -65,7 +65,7 @@ type ItemError struct {
 	// "private". It is empty when the error is not of one field.
 	Field string
 	// Err is one of the reasons above or an error of the package dns, such as *dns.RecordError,
-	// or *dns.Problem when the item is only wrong together with others of the zone.
+	// or *dns.Problem, maybe wrapped, when the item is only wrong together with others of the zone.
 	Err error
 }
 

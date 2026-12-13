@@ -208,10 +208,11 @@ func (s *Store) commit(tx *sql.Tx) error {
 // ready may refuse the transaction before it starts; it runs when no other transaction is in
 // progress on the same connection.
 //
-// ctx limits the wait for the connection and the statements; the transaction itself does not
-// depend on it. Otherwise database/sql would roll it back on its own when ctx ends, and the
-// caller would get, depending on who comes first, an error that does not say why; and the
-// driver would give the error of ctx in place of the one of a commit that failed meanwhile.
+// ctx limits the waits for the connection and for the lock of the database, and the statements;
+// once the transaction began, it does not depend on ctx. Otherwise database/sql would roll it back
+// on its own when ctx ends, and the caller would get, depending on who comes first, an error that
+// does not say why; and the driver would give the error of ctx in place of the one of a commit that
+// failed meanwhile.
 func transact(ctx context.Context, db *sql.DB, ready func() error, fn func(*txn) error, commit func(*sql.Tx) error) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -221,7 +222,17 @@ func transact(ctx context.Context, db *sql.DB, ready func() error, fn func(*txn)
 	if err := ready(); err != nil {
 		return err
 	}
-	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	// own is the context of the transaction. It follows ctx only until unlink.
+	own, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel() // after the transaction ended
+	unlink := context.AfterFunc(ctx, cancel)
+	tx, err := conn.BeginTx(own, nil)
+	if !unlink() && (err == nil || errors.Is(err, context.Canceled)) {
+		if err == nil { // ctx ended right after it began
+			_ = tx.Rollback()
+		}
+		err = ctx.Err() // which says whether it was the deadline
+	}
 	if err != nil {
 		return dbError("begin a transaction", err)
 	}

@@ -21,6 +21,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Zones in memory made from the database, not used by `serve` yet: each change is in the answers whole or not at all,
   right after it is on disk. An edit is refused only for the problems that it makes in the zone; the ones left by
   simultaneous edits of other servers are returned as warnings.
+- Storage, not used by `serve` yet: a database whose header has an unknown version of the file format is refused at the
+  start, and not at the first change; a change whose time is over stops waiting for another program that holds the
+  database; and the refusal of a deletion that would bring back inactive records says so, and how to delete them too.
 - Reading and writing of DNS messages, with name compression, EDNS(0), records of unknown types and truncation to a
   size limit. The server does not answer queries yet.
 - Records in text and in binary, with checks that say which field is wrong and why: SOA, NS, A, AAAA, CNAME, MX, TXT,

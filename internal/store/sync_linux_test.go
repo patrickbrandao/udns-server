@@ -4,22 +4,25 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"syscall"
 	"testing"
+	"unsafe"
 )
 
-// replaceLog makes the only open descriptor of the write-ahead log, the one of the writing
-// connection, lead to a device, and returns the function that undoes it. SQLite does not
+// fillLog makes the only open descriptor of the write-ahead log, the one of the writing connection,
+// lead to a disk that is always full, and returns the function that undoes it. SQLite does not
 // notice: the errors that it gets are real ones of the system. The readers, which open the log
 // later, get the file.
-func replaceLog(t *testing.T, dir, device string) (undo func()) {
+func fillLog(t *testing.T, dir string) (undo func()) {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	const open = "/proc/self/fd"
+	const open, full = "/proc/self/fd", "/dev/full"
+	log := filepath.Join(dir, databaseFile+"-wal")
 	entries, err := os.ReadDir(open)
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +31,7 @@ func replaceLog(t *testing.T, dir, device string) (undo func()) {
 	for _, e := range entries {
 		// One of them was the descriptor of the list itself, and is closed now.
 		target, err := os.Readlink(filepath.Join(open, e.Name()))
-		if err == nil && target == filepath.Join(dir, databaseFile+"-wal") {
+		if err == nil && target == log {
 			fd, err := strconv.Atoi(e.Name())
 			if err != nil {
 				t.Fatal(err)
@@ -39,11 +42,12 @@ func replaceLog(t *testing.T, dir, device string) (undo func()) {
 	if len(found) != 1 {
 		t.Fatalf("%d open descriptors of the log, want the one of the writer", len(found))
 	}
-	saved, err := syscall.Dup(found[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	replace := func(from int) {
+	// replace makes the descriptor, which still leads to target, lead to where from does. Another
+	// one closed and opened meanwhile with the same number would be a file of something else.
+	replace := func(from int, target string) {
+		if now, err := os.Readlink(filepath.Join(open, strconv.Itoa(found[0]))); err != nil || now != target {
+			t.Fatalf("the descriptor of the log leads to %s, want %s: %v", now, target, err)
+		}
 		if err := syscall.Dup3(from, found[0], syscall.O_CLOEXEC); err != nil {
 			t.Fatal(err)
 		}
@@ -51,12 +55,55 @@ func replaceLog(t *testing.T, dir, device string) (undo func()) {
 			t.Fatal(err)
 		}
 	}
-	fd, err := syscall.Open(device, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	device, err := syscall.Open(full, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	replace(fd)
-	return func() { replace(saved) }
+	saved, err := syscall.Dup(found[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	replace(device, log)
+	return func() { replace(saved, full) }
+}
+
+// withoutSync runs f in a thread where the system refuses every fsync, with an input/output error,
+// and does all the rest: what f writes is in the files.
+func withoutSync(t *testing.T, f func()) {
+	t.Helper()
+	// From linux/prctl.h, linux/seccomp.h and linux/filter.h.
+	const (
+		setNoNewPrivs, setSeccomp, modeFilter = 38, 22, 2
+		load, jumpIfEqual, answer             = 0x20, 0x15, 0x06
+		refuse, allow                         = 0x00050000, 0x7fff0000
+	)
+	filter := [...]syscall.SockFilter{
+		{Code: load, K: 0}, // the number of the system call
+		{Code: jumpIfEqual, K: syscall.SYS_FSYNC, Jt: 1},
+		{Code: jumpIfEqual, K: syscall.SYS_FDATASYNC, Jf: 1},
+		{Code: answer, K: refuse | uint32(syscall.EIO)},
+		{Code: answer, K: allow},
+	}
+	program := syscall.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
+	failed := make(chan error)
+	go func() {
+		defer close(failed)
+		// Never unlocked, so the thread ends with this function, and the filter with it.
+		runtime.LockOSThread()
+		_, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, setNoNewPrivs, 1, 0, 0, 0, 0)
+		if errno == 0 {
+			_, _, errno = syscall.RawSyscall(syscall.SYS_PRCTL, setSeccomp, modeFilter,
+				uintptr(unsafe.Pointer(&program))) //nolint:gosec // G103: the system call takes the address of the program
+		}
+		if errno != 0 {
+			failed <- errno
+			return
+		}
+		f()
+	}()
+	if err := <-failed; err != nil {
+		t.Fatalf("the system does not accept a filter of system calls: %v", err)
+	}
 }
 
 func insertMany(tx *txn) error {
@@ -64,8 +111,9 @@ func insertMany(tx *txn) error {
 	return err
 }
 
-// Criterion of task 081: the sync of a commit fails, so nobody knows whether the transaction
-// is on disk. /dev/null takes the writes and refuses the sync.
+// The sync of a commit fails, so nobody knows whether the transaction is on disk. Here it is, whole,
+// in the log: a crash brings it back, and a clean close, which follows what SQLite has in memory,
+// throws it away.
 func TestCommitSyncFails(t *testing.T) {
 	dir := t.TempDir()
 	s := openTest(t, dir, 2)
@@ -73,9 +121,8 @@ func TestCommitSyncFails(t *testing.T) {
 	const confirmed = "SELECT count(*) FROM item WHERE id = 5000"
 	const unknown = "SELECT count(*) FROM item WHERE id > 10000"
 
-	undo := replaceLog(t, dir, "/dev/null")
-	err := s.update(t.Context(), insertMany)
-	undo()
+	var err error
+	withoutSync(t, func() { err = s.update(t.Context(), insertMany) })
 	if !errors.Is(err, ErrCommitUnknown) || !errors.Is(err, ErrIO) || errors.Is(err, ErrWritesStopped) {
 		t.Fatalf("commit whose sync failed: %v", err)
 	}
@@ -89,10 +136,13 @@ func TestCommitSyncFails(t *testing.T) {
 
 	crashed := copyFiles(t, dir)
 	closeTest(t, s)
-	for how, dir := range map[string]string{"closed": dir, "crashed": crashed} {
-		s := openTest(t, dir, 2)
-		if a, b := queryInt(t, s, confirmed), queryInt(t, s, unknown); a != 1 || (b != 0 && b != 2000) {
-			t.Errorf("%s and opened again: %d confirmed, %d of the failed transaction", how, a, b)
+	for how, test := range map[string]struct {
+		dir  string
+		want int
+	}{"closed": {dir, 0}, "crashed": {crashed, 2000}} {
+		s := openTest(t, test.dir, 2)
+		if a, b := queryInt(t, s, confirmed), queryInt(t, s, unknown); a != 1 || b != test.want {
+			t.Errorf("%s and opened again: %d confirmed, %d of the failed transaction, want %d", how, a, b, test.want)
 		}
 		if s.WritesStopped() != nil {
 			t.Errorf("%s and opened again: %v", how, s.WritesStopped())
@@ -110,7 +160,7 @@ func TestCommitDiskFull(t *testing.T) {
 	if _, err := s.writer.ExecContext(t.Context(), "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
 		t.Fatal(err)
 	}
-	undo := replaceLog(t, dir, "/dev/full")
+	undo := fillLog(t, dir)
 	err := s.update(t.Context(), insertMany)
 	undo()
 	if !errors.Is(err, ErrFull) || errors.Is(err, ErrCommitUnknown) || s.WritesStopped() != nil {

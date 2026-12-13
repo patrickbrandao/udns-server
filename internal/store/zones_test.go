@@ -317,8 +317,26 @@ func TestProblemMadeElsewhere(t *testing.T) {
 	a.pull(t, b)
 	a.commit(t, rr(testZone, "z", dns.TypeMX, "1 m"), rr(testZone, "@", dns.TypeMX, "10 z"))
 	a.commit(t, rr(testZone, "z", dns.TypeMX))
-	fails("item 1: name: "+leads("z"), rr(testZone, "z", dns.TypeA))
-	a.commit(t, rr(testZone, "z", dns.TypeA), rr(testZone, "z", dns.TypeCNAME))
+	back := func(typ string) string {
+		return "name: the deletion would bring back the inactive " + typ + " records of this name; delete them in the same edit, or solve this first: "
+	}
+	fails("item 1: "+back("CNAME")+leads("z"), rr(testZone, "z", dns.TypeA))
+	if _, err := a.tryCommit(t.Context(), rr(testZone, "z", dns.TypeA)); !errors.Is(err, dns.ErrTargetAlias) {
+		t.Errorf("the reason is not in the error: %v", err)
+	}
+	a.commit(t, rr(testZone, "z", dns.TypeA), rr(testZone, "z", dns.TypeCNAME)) // the way out that the error says
+
+	// The other way around: an MX that had lost to an alias comes back when the alias is deleted.
+	b.pull(t, a)
+	a.commit(t, rr(testZone, "y", dns.TypeMX, "1 t"), rr(testZone, "y", dns.TypeA, "192.0.2.1"))
+	b.after(time.Hour).commit(t, rr(testZone, "y", dns.TypeCNAME, "m"), rr(testZone, "t", dns.TypeCNAME, "m"))
+	a.pull(t, b)
+	toAlias := "y.example.com. MX exchange t.example.com.: " + dns.ErrTargetAlias.Error()
+	fails("item 1: "+back("MX")+toAlias, rr(testZone, "y", dns.TypeCNAME))
+	fails("item 2: "+back("MX")+toAlias, rr(testZone, "y", dns.TypeA), rr(testZone, "y", dns.TypeCNAME))
+	fails("item 2: value: "+toAlias, rr(testZone, "y", dns.TypeCNAME), rr(testZone, "y", dns.TypeMX, "2 t"))
+	fails("item 1: "+back("MX")+toAlias+" (and 1 more)", rr(testZone, "y", dns.TypeCNAME), rr(testZone, "t", dns.TypeCNAME, "x.w"))
+	a.commit(t, rr(testZone, "y", dns.TypeMX), rr(testZone, "y", dns.TypeCNAME))
 
 	// Sets that arrived before their zone, with a problem: who creates the zone did not make it,
 	// and cannot even see it.
@@ -603,6 +621,21 @@ func TestSubscription(t *testing.T) {
 	}
 	if got := slow.Take(); !got.Missed || len(got.Keys) != 0 {
 		t.Errorf("too many changes: %v", got)
+	}
+	// The limit itself, and one more.
+	keys := make([]Key, 4097)
+	for i := range keys {
+		keys[i] = Key{Kind: KindServer, ID: strconv.Itoa(i)}
+	}
+	sub.add(keys[:4096])
+	sub.add(keys[:4096])
+	if got := sub.Take(); got.Missed || len(got.Keys) != 4096 {
+		t.Errorf("4096 keys: %d, missed: %v", len(got.Keys), got.Missed)
+	}
+	sub.add(keys[:4096])
+	sub.add(keys[4096:])
+	if got := sub.Take(); !got.Missed || len(got.Keys) != 0 {
+		t.Errorf("4097 keys: %d, missed: %v", len(got.Keys), got.Missed)
 	}
 	s.commit(t, www)
 	if got := slow.Take(); got.Missed || !slices.Equal(got.Keys, []Key{www.Key}) {

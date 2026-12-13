@@ -66,10 +66,11 @@ type Store struct {
 	// stopped holds the error of every write since a commit had an unknown result.
 	stopped atomic.Pointer[error]
 
-	// mu is held for reading during each operation and for writing by Close, which so
-	// releases the data folder only after the last operation ended.
-	mu     sync.RWMutex
-	closed bool
+	// Close sets closed, which refuses new operations, and then waits for the ones in progress.
+	mu         sync.Mutex // of closed, and held to add to operations
+	closed     bool
+	operations sync.WaitGroup
+	closing    sync.Once
 }
 
 // Open opens the database in the folder dir, creating what does not exist yet: the folder,
@@ -162,8 +163,9 @@ var leftoverName = regexp.MustCompile(`^(` + regexp.QuoteMeta(masterKeyFile) + `
 // database exists, is a regular file and is closed to other users. SQLite gives the files it
 // creates next to the database the mode of the database.
 //
-// The files of the database are examined by name and never opened here: on POSIX systems,
-// closing any descriptor of a file drops the locks that SQLite holds on it in this process.
+// No connection to the database may exist yet, as checkHeader opens the file: on POSIX systems,
+// closing any descriptor of a file drops the locks that SQLite holds on it in this process. The
+// lock of the folder sees to it that no other Store of this process has one either.
 func (s *Store) prepareFiles() error {
 	entries, err := s.dir.list()
 	if err != nil {
@@ -208,7 +210,7 @@ func (s *Store) prepareFiles() error {
 			"put the database back, or move %[3]s away to start without data", ErrCorrupt, databaseFile, wal)
 	}
 	if sizes[databaseFile] >= 0 {
-		return nil
+		return s.dir.checkHeader()
 	}
 	if err := s.dir.create(databaseFile, nil); err != nil {
 		return err
@@ -338,25 +340,36 @@ func (s *Store) Warnings() []string { return append([]string(nil), s.warnings...
 // ServerID returns the identity of this server.
 func (s *Store) ServerID() ServerID { return s.id }
 
+// operation lets an operation run until done is called, unless the store was closed.
+func (s *Store) operation() (done func(), err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	s.operations.Add(1)
+	return s.operations.Done, nil
+}
+
 // view runs fn in a transaction that reads a single state of the database, at the same time
 // as other readers and the writer. fn must not call the store.
 func (s *Store) view(ctx context.Context, fn func(*txn) error) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return ErrClosed
+	done, err := s.operation()
+	if err != nil {
+		return err
 	}
+	defer done()
 	return view(ctx, s.reader, fn)
 }
 
 // update runs fn in the only writing transaction and commits it. See write for what an error
 // means. fn must not call the store.
 func (s *Store) update(ctx context.Context, fn func(*txn) error) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return ErrClosed
+	done, err := s.operation()
+	if err != nil {
+		return err
 	}
+	defer done()
 	return s.write(ctx, fn)
 }
 
@@ -371,15 +384,17 @@ func (s *Store) WritesStopped() error {
 }
 
 // Close waits for the operations in progress, closes the database and releases the data
-// folder. Later operations fail with ErrClosed; closing again does nothing.
-func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	return s.release()
+// folder. From the moment it is called, new operations fail with ErrClosed, without waiting.
+// Closing again only waits for the first call to end.
+func (s *Store) Close() (err error) {
+	s.closing.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		s.operations.Wait()
+		err = s.release()
+	})
+	return err
 }
 
 // release closes what is open, the data folder last. Closing the last connection moves the

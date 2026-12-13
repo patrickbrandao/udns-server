@@ -2,6 +2,8 @@ package store
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"syscall"
@@ -111,6 +113,36 @@ func (d *folder) replace(tmp, name string) error {
 		return fileError("rename a file", err)
 	}
 	return d.sync()
+}
+
+// sqliteMagic begins every SQLite database.
+const sqliteMagic = "SQLite format 3\x00"
+
+// checkHeader refuses a database whose format has a version that SQLite does not have, as after a
+// byte changed on the disk. SQLite itself opens it only for reading, says nothing, and fails at the
+// first write. Anything else that is wrong is for SQLite to find, also a file without a header: it
+// is empty before the first write, and a power failure during that one may leave part of a page.
+func (d *folder) checkHeader() error {
+	f, err := d.root.Open(databaseFile)
+	if err != nil {
+		return fileError("open the database", err)
+	}
+	defer func() { _ = f.Close() }()
+	header := make([]byte, 20)
+	switch _, err := io.ReadFull(f, header); {
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return nil
+	case err != nil:
+		return fileError("read the header of the database", err)
+	case string(header[:len(sqliteMagic)]) != sqliteMagic:
+		return nil
+	}
+	// SQLite has the versions 1, without the write-ahead log, and 2, with it.
+	if write, read := header[18], header[19]; write < 1 || write > 2 || read < 1 || read > 2 {
+		return fmt.Errorf("%w: the header of %s has an unknown version of the file format (%d to write, %d to read). "+
+			"No data was changed", ErrCorrupt, databaseFile, write, read)
+	}
+	return nil
 }
 
 // remove removes a file.

@@ -20,7 +20,8 @@ var (
 	ErrNewerSchema = errors.New("the database was written by a newer version of udns-server")
 	// ErrNotOurs: the file is an SQLite database of some other program.
 	ErrNotOurs = errors.New("the file is not a udns-server database")
-	// ErrCorrupt: the database file is damaged, or is not an SQLite database.
+	// ErrCorrupt: the database file is damaged, or is not an SQLite database. SQLite also says so
+	// when the system fails to read the file (EIO), and the file itself may be good.
 	ErrCorrupt = errors.New("the database is damaged")
 	// ErrKeyMissing: the database has a master key, and the key file is not there.
 	ErrKeyMissing = errors.New("the master key is missing")

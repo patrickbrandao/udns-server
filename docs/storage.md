@@ -133,6 +133,15 @@ records, without DNSSEC, in a container with one processor and 256 MB, on an App
 | The same: 99% of them | 78 ms | 230 ms |
 | Largest memory of the container during the edits | 64 MB | 89 MB |
 
+The worst case is a zone of 50,000 sets where every one has a warning, because each edit compares all of them with the
+ones that were there before. Measured apart:
+
+| An edit of one set, in 1 zone of 50,000 sets, all with a warning | |
+|---|---|
+| Median | 309 ms |
+| The slowest one | 516 ms |
+| Largest memory | 123 MB |
+
 ### Problems of a zone
 
 An edit is checked against the zone that it would leave, with the rules of [dns.md](dns.md#checks-of-a-zone), and
@@ -142,13 +151,23 @@ renewal of a certificate. They come back with the result of each edit of the zon
 them. A new warning of `dns.md` comes back once, with the edit that caused it.
 
 An edit may cause a problem in a set that it does not touch. Deleting the records of a name may bring back an alias that
-had lost to them, where an MX leads: that edit is refused too.
+had lost to them, where an MX leads: that edit is refused too. So is the deletion of an alias that brings back an MX that
+leads to another alias. The error is of the deletion, and says which records would come back and why they cannot:
+
+```
+item 1: name: the deletion would bring back the inactive CNAME records of this name; delete them in the same edit, or
+solve this first: example.com. MX exchange mail.example.com.: the name is an alias (CNAME) in this zone; use the name
+that the alias leads to
+```
+
+To get rid of both, delete both in the same edit.
 
 ### Sets that are not accepted
 
 A set made by a newer version of the program, with something that this one does not know, is not used in the answers of
-this server: to who asks for it, it does not exist. The server reports it when it arrives and, with one warning for each
-zone, when it starts.
+this server: to who asks for it, it does not exist. When the server starts, it gives one warning for each zone that has
+such sets. When one arrives, the store only returns it in the result of `Apply`: writing it to the log is up to the caller
+of `Apply`, the synchronization, which does not exist yet.
 
 If that set is the SOA or the NS of the zone, the zone goes on answering with its other records, because another server
 of the group may not be within reach:
@@ -197,7 +216,12 @@ replaces the key of a database that has data. It refuses to start, changes no da
 | `the master key is missing` | restore the `master.key` that goes with this database |
 | `the master key is not the one of this database` | the key is valid, but of another server, and the database is not damaged: restore the right key |
 | `the master key file is not valid` | the file is cut short, is not hexadecimal or is not a regular file: restore it |
-| `the database is damaged` | the problem is in the database, not in the key: restore the database |
+| `the database is damaged` | the problem is in the database, not in the key. Before restoring it, check the disk: see below |
+
+`the database is damaged` also appears when the disk fails to read the file, and then the file itself may be good. Look
+for input/output errors in the system log, and check the disk. If it is failing, stop the server and move the data
+folder, with `udns.db-wal` if it is there, to another disk. Restore the database only if the message goes on with a disk
+that works, or if the file cannot be read whole any more.
 
 When `master.key` is there and `udns.db` is missing or empty, the server starts without data, keeps the key and reports a
 warning. An interrupted first start leaves the folder like that, and so does the loss of the database: in this case, stop

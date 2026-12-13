@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func TestOpenNewAndReopen(t *testing.T) {
@@ -210,17 +212,32 @@ func TestOpenDamagedDatabase(t *testing.T) {
 			copy(b[4096:], randomBytes(len(b)-4096))
 			return b
 		},
-		"truncated": func(b []byte) []byte { return b[:4096] },
+		"truncated":    func(b []byte) []byte { return b[:4096] },
+		"short header": func(b []byte) []byte { return b[:19] },
 		"unknown format in the header": func(b []byte) []byte {
 			b[47]++ // the lowest byte of the schema format number, 4 at most
 			return b
 		},
 	}
+	// SQLite would open the database with most of these, only to read it or as if it were right.
+	for _, versions := range [][2]byte{{3, 2}, {3, 1}, {255, 2}, {0, 2}, {2, 3}, {2, 0}, {0, 0}} {
+		damages[fmt.Sprintf("versions of the format %v", versions)] = func(b []byte) []byte {
+			copy(b[18:], versions[:])
+			return b
+		}
+	}
 	for name, damage := range damages {
-		writeFile(t, path, damage(append([]byte(nil), good...)))
-		_, err := open(t.Context(), dir, testMigrations(3))
+		damaged := damage(append([]byte(nil), good...))
+		writeFile(t, path, damaged)
+		s, err := open(t.Context(), dir, testMigrations(3))
 		if !errors.Is(err, ErrCorrupt) || errors.Is(err, ErrKeyMismatch) {
 			t.Errorf("%s: %v", name, err)
+		}
+		if err == nil {
+			closeTest(t, s)
+		}
+		if strings.HasPrefix(name, "versions") && string(readFile(t, path)) != string(damaged) {
+			t.Errorf("%s: the database was changed", name)
 		}
 	}
 
@@ -376,6 +393,116 @@ func TestCanceledUpdate(t *testing.T) {
 	mustExec(t, s, "INSERT INTO item (value) VALUES ('after')")
 }
 
+// heldByOther gives the lock of the database to another connection, as another program would have it,
+// until release is called.
+func heldByOther(t *testing.T, s *Store) (release func()) {
+	t.Helper()
+	other, err := openPool(filepath.Join(s.dir.path, databaseFile), 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	tx, err := other.BeginTx(context.WithoutCancel(t.Context()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := errors.Join(tx.Rollback(), other.Close()); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// The wait for a lock that another program holds ends with the context, and says so.
+func TestContextLimitsWaitForLock(t *testing.T) {
+	s := openTest(t, t.TempDir(), 2)
+	release := heldByOther(t, s)
+	update := func(ctx context.Context) error {
+		return s.update(ctx, func(*txn) error {
+			t.Error("the function ran without the lock")
+			return nil
+		})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := update(ctx); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrIO) {
+		t.Errorf("with a deadline: %v", err)
+	}
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if err := update(ctx); !errors.Is(err, context.Canceled) || errors.Is(err, ErrIO) {
+		t.Errorf("canceled: %v", err)
+	}
+	if err := s.WritesStopped(); err != nil {
+		t.Error(err)
+	}
+	release()
+	mustExec(t, s, "INSERT INTO item (value) VALUES ('after')")
+}
+
+// The lock to write is taken when the transaction begins. Taken later, after something was read,
+// it could be refused at once, with no wait, because another program wrote meanwhile.
+func TestUpdateLocksFirst(t *testing.T) {
+	s := openTest(t, t.TempDir(), 2)
+	other, err := sql.Open("sqlite", filepath.Join(s.dir.path, databaseFile)) // which does not wait
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	write := func() error {
+		_, err := other.ExecContext(t.Context(), "INSERT INTO item (value) VALUES ('other')")
+		return err
+	}
+	if err := s.update(t.Context(), func(*txn) error {
+		if err := write(); primaryCode(err) != sqlite3.SQLITE_BUSY {
+			t.Errorf("a write by another program during a transaction: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Error(err)
+	}
+	if err := write(); err != nil {
+		t.Errorf("after the transaction: %v", err)
+	}
+}
+
+// Whenever the context ends, what update says is what happened: a transaction whose error is the
+// one of the context left nothing, and one without error is there.
+func TestCanceledAtAnyMoment(t *testing.T) {
+	s := openTest(t, t.TempDir(), 2)
+	const count = "SELECT count(*) FROM item"
+	random := sequence{seed: newSeed(t)}
+	rows, canceled := queryInt(t, s, count), 0
+	whole := time.Millisecond // how long one takes
+	for i := range 150 {
+		ctx, cancel := context.WithCancel(t.Context())
+		// In the commit, which takes almost all the time, and as often in what comes before it.
+		limit := int(whole) >> random.below(12)
+		start := time.Now()
+		timer := time.AfterFunc(time.Duration(random.below(limit)), cancel)
+		err := s.update(ctx, func(tx *txn) error {
+			_, err := tx.exec("INSERT INTO item (value) VALUES ('x')")
+			return err
+		})
+		timer.Stop()
+		cancel()
+		switch {
+		case err == nil:
+			rows++
+			whole = min(max(time.Since(start), 10*time.Microsecond), time.Second)
+		case errors.Is(err, context.Canceled) && !errors.Is(err, ErrCommitUnknown):
+			canceled++
+		default:
+			t.Fatalf("round %d: %v", i, err)
+		}
+		if got := queryInt(t, s, count); got != rows {
+			t.Fatalf("round %d: %d rows, want %d, after: %v", i, got, rows, err)
+		}
+	}
+	t.Logf("%d canceled of 150", canceled)
+}
+
 // Writers take turns, and a reader sees one state from its first query to its last.
 func TestConcurrentReadersAndWriters(t *testing.T) {
 	s := openTest(t, t.TempDir(), 2)
@@ -453,17 +580,40 @@ func TestCloseWaitsForOperations(t *testing.T) {
 		t.Fatalf("closed during a transaction: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
+	// New operations do not wait for the one in progress, which Close waits for.
+	nothing := func(*txn) error { return nil }
+	refused := make(chan error, 1)
+	go func() {
+		refused <- errors.Join(s.update(context.Background(), nothing), s.view(context.Background(), nothing))
+	}()
+	select {
+	case err := <-refused:
+		if want := ErrClosed.Error() + "\n" + ErrClosed.Error(); err == nil || err.Error() != want {
+			t.Errorf("operations while it closes: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Error("operations wait while it closes")
+	}
+	again := make(chan error, 1)
+	go func() { again <- s.Close() }()
 	if _, err := Open(t.Context(), dir); !errors.Is(err, ErrInUse) {
 		t.Errorf("the folder was released during a transaction: %v", err)
 	}
+	select {
+	case err := <-again:
+		t.Errorf("the second Close did not wait for the first: %v", err)
+	default:
+	}
 	close(finish)
+	if err := <-again; err != nil {
+		t.Errorf("second Close: %v", err)
+	}
 	if err := <-result; err != nil {
 		t.Errorf("transaction in progress: %v", err)
 	}
 	if err := <-closed; err != nil {
 		t.Errorf("close: %v", err)
 	}
-	nothing := func(*txn) error { return nil }
 	if err := s.update(t.Context(), nothing); !errors.Is(err, ErrClosed) {
 		t.Errorf("update after close: %v", err)
 	}

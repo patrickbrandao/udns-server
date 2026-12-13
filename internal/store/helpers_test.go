@@ -116,7 +116,7 @@ func childCommand(t *testing.T, action, dir string, killPoint int) *exec.Cmd {
 
 // testMigrations returns the first n of three migrations: the one of the program, one that
 // creates a table with data, and one that rebuilds it, with points where a test may kill
-// the process between the statements.
+// the process between the statements. The last one, applied twice, would leave other data.
 func testMigrations(n int) []migration {
 	program, err := loadMigrations(migrationFiles)
 	if err != nil {
@@ -134,7 +134,7 @@ func testMigrations(n int) []migration {
 			SELECT test_point();
 			CREATE TABLE item2 (id INTEGER PRIMARY KEY, value TEXT NOT NULL, size INTEGER NOT NULL) STRICT;
 			SELECT test_point();
-			INSERT INTO item2 SELECT id, value, length(value) FROM item;
+			INSERT INTO item2 SELECT id, value || '!', length(value) FROM item;
 			SELECT test_point();
 			DROP TABLE item;
 			SELECT test_point();

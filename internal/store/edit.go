@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
@@ -108,7 +109,7 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 			return err
 		}
 		result = Result{BatchInfo: batch.BatchInfo, Changed: ed.changed, Ahead: ahead(version, now)}
-		if result.Warnings, err = judge(changes, problems); err != nil {
+		if result.Warnings, err = judge(ed.applier, changes, problems); err != nil {
 			return err
 		}
 		t.confirmed = func() { s.publish(zones, result.Changed) }
@@ -269,47 +270,83 @@ func (e *editor) run(changes []preparedChange) error {
 }
 
 // judge tells the problems that an edit is refused for from the ones that it returns as warnings.
-func judge(changes []preparedChange, problems []foundProblem) (warnings []ZoneProblem, err error) {
+func judge(a *applier, changes []preparedChange, problems []foundProblem) (warnings []ZoneProblem, err error) {
 	var errs itemErrors
-	byName := map[Key][]preparedChange{} // by the key of a set without the type
+	b := blamer{applier: a, byName: map[Key][]preparedChange{}}
 	for _, c := range changes {
 		name := c.Key
 		name.Type = 0
-		byName[name] = append(byName[name], c)
+		b.byName[name] = append(b.byName[name], c)
 	}
 	for _, p := range problems {
 		switch {
 		case p.Warning && !p.isNew:
-		case p.Warning || !p.isNew || !errs.blame(byName, p):
+		case p.Warning || !p.isNew || !b.blame(&errs, p):
 			warnings = append(warnings, p.ZoneProblem)
 		}
 	}
 	return warnings, errs.err()
 }
 
-// blame adds the error of a new problem to each item that made it: the set that has it, and the
-// ones at the name that it leads to. When there are none, as when the deletion of a delegation or
-// a new wildcard uncovers an alias, the error is of the edit as a whole. It returns false if the
-// zone was created over sets that were waiting for it, and the problem was already in them.
-func (e *itemErrors) blame(byName map[Key][]preparedChange, p foundProblem) bool {
-	before := len(*e)
+// blamer finds the items of an edit that made a problem.
+type blamer struct {
+	*applier
+	byName map[Key][]preparedChange // by the key of a set without the type
+}
+
+// blame adds the error of a new problem to each item that made it: the set that has it, or the
+// deletion that brought that set back, and the ones at the name that it leads to. When there are
+// none, as when the deletion of a delegation or a new wildcard uncovers an alias, the error is of
+// the edit as a whole. It returns false if the zone was created over sets that were waiting for it,
+// and the problem was already in them.
+func (b *blamer) blame(errs *itemErrors, p foundProblem) bool {
+	before := len(*errs)
 	at := Key{Kind: KindRRset, Zone: p.Zone.Zone, View: p.Zone.View, Name: p.Name}
-	for _, c := range byName[at] {
+	for _, c := range b.byName[at] {
 		if c.Key.Type == p.Type {
-			e.add(c, "value", &p.Problem)
+			errs.add(c, "value", &p.Problem)
+		} else if b.revived(c, p.Type) {
+			errs.add(c, "name", revivalError(p.Type, &p.Problem))
 		}
 	}
 	if at.Name = p.Target.Lower(); p.Field != "" && at.Name != p.Name {
-		for _, c := range byName[at] {
-			e.add(c, "name", &p.Problem)
+		for _, c := range b.byName[at] {
+			if b.revived(c, dns.TypeCNAME) {
+				errs.add(c, "name", revivalError(dns.TypeCNAME, &p.Problem))
+			} else {
+				errs.add(c, "name", &p.Problem)
+			}
 		}
 	}
-	if len(*e) > before {
+	if len(*errs) > before {
 		return true
 	}
 	if p.created {
 		return false
 	}
-	*e = append(*e, &ItemError{Index: -1, Key: p.Zone, Err: &p.Problem})
+	*errs = append(*errs, &ItemError{Index: -1, Key: p.Zone, Err: &p.Problem})
 	return true
+}
+
+// revived reports whether the change c, a deletion, brought back the set of type t at the same
+// name, which was inactive: a CNAME comes back when the others go, and the others when it goes. A
+// set that changed and is not in the edit can only have come back: run refuses an edit that makes
+// one inactive.
+func (b *blamer) revived(c preparedChange, t dns.Type) bool {
+	if c.Op != OpDelete || (c.Key.Type == dns.TypeCNAME) == (t == dns.TypeCNAME) {
+		return false
+	}
+	set, name := c.Key, c.Key
+	set.Type, name.Type = t, 0
+	if slices.ContainsFunc(b.byName[name], func(other preparedChange) bool { return other.Key == set }) {
+		return false
+	}
+	_, changed := b.seen[set]
+	return changed
+}
+
+// revivalError tells who deletes a set, and sees no other at the name, where the problem comes from.
+func revivalError(t dns.Type, p *dns.Problem) error {
+	return fmt.Errorf("the deletion would bring back the inactive %s records of this name; delete them in the same edit, "+
+		"or solve this first: %w", t, p)
 }
