@@ -1,12 +1,12 @@
 ---
 id: "079"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agente revisor (opus)
+reservada-em: 2026-12-13
 papel: revisor
 fase: F1
 spec: specs/005-protocolo-dns.md
-depende-de: ["073", "074"]
+depende-de: []
 arquivos: [test/, scripts/, Makefile, docs/development.md, CHANGELOG.md]
 ---
 
@@ -19,6 +19,9 @@ arquivos: [test/, scripts/, Makefile, docs/development.md, CHANGELOG.md]
 - Zonas de teste que cobrem cada linha da tabela de respostas; cada diferença aceita tem motivo escrito, e uma
   diferença nova reprova.
 - `make check-full` ganha a comparação e o fuzzing longo, com duração definida e corpus versionado.
+- Diferenças já explicadas na revisão da 073, a declarar como aceitas com o motivo: letras da resposta, ANY, cadeia acima
+  de 8 CNAME, laço de CNAME (BIND responde SERVFAIL), curinga vazio (BIND responde NXDOMAIN), alvo em outra zona daqui, `TC`
+  sem registros, DS de zona filha hospedada sem a delegação na pai.
 
 ## Critérios de aceite
 

@@ -73,6 +73,15 @@ Um servidor pode receber um item que a versão dele não aceita, porque a valida
 não é recusado: o item é guardado e repassado como chegou, conta para as duas regras acima, fica inativo naquele
 servidor e gera aviso. Ele é conferido de novo quando o software é atualizado.
 
+Um lote recebido só é recusado por: estrutura ilegível, tamanho acima do limite, item repetido, identidade, sequência ou
+versão inválida, e tipo de item ou operação desconhecidos. O conteúdo da zona ou da conta nunca é motivo. Um lote com a
+identidade do próprio servidor e sequência que ele não criou indica identidade duplicada ou cópia antiga restaurada, e
+gera erro próprio.
+
+O resumo para antes do primeiro lote cuja parte sigilosa falta, para que outro servidor o reenvie inteiro. Por isso, o
+resumo diz o que falta enviar, e não prova que o servidor não tem um lote. A cópia completa leva as versões de criação, a
+marca de segredo ausente e a reserva ([007](007-armazenamento.md)).
+
 Um lote é aplicado em uma transação, mas um item dele pode perder para uma versão mais nova do mesmo item. Isso
 aparece no histórico.
 

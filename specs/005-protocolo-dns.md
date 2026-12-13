@@ -63,7 +63,8 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - Versão do software não é revelada por consulta DNS.
 - São seguidos até 8 CNAME por resposta. Em laço ou excesso, a resposta é NOERROR com o que já foi reunido.
 - Glue interno à delegação que não cabe liga `TC` (RFC 9471). Uma resposta com `TC` sai sem registros, o que reduz a
-  amplificação.
+  amplificação. Exceção: por TCP não há como repetir, e a referência leva todos os NS e os conjuntos de glue inteiros que
+  couberem, com `TC`.
 - Também são malformadas: mais de uma pergunta (RFC 9619), bytes depois do último registro e nome com mais de 127
   ponteiros de compressão, OPT cujo dono não é a raiz escrita por extenso (RFC 6891) e mensagem cuja leitura passa do
   limite de trabalho, proporcional ao tamanho. O valor do limite está em `docs/dns.md`.
@@ -75,13 +76,21 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - UDP: até 1232 bytes, ou o valor anunciado pelo cliente, se menor. Sem EDNS(0), até 512 bytes.
 - Resposta que não cabe: `TC` ligado, para o cliente repetir por TCP.
 - TCP: várias consultas por conexão, respostas fora de ordem permitidas, encerramento após 10 s sem uso, no máximo
-  1000 conexões no total e 50 por origem.
+  1000 conexões no total e 50 por origem. A origem é um endereço IPv4 ou uma rede IPv6 /56. No limite total, sai a
+  conexão há mais tempo sem uso. Os buffers de todas as conexões somam até 8 MB, e cada uma tem até 16 consultas
+  pendentes. Uma conexão conta nos limites até o sistema operacional não guardar mais nada dela: fechar não deixa
+  resposta não lida fora das contas.
+- Mensagem UDP acima de 1232 bytes, ou malformada em TCP, recebe FORMERR; em TCP, a conexão é encerrada.
+- `0.0.0.0` e `[::]` valem só para a própria família; sem endereço, como em `:53`, valem as duas.
 
 ### Proteção contra abuso
 
 - Limite de respostas iguais por rede de origem (IPv4 /24, IPv6 /56): 20 por segundo. Acima disso, metade é
   descartada e metade volta com `TC`, para que um cliente legítimo tente por TCP.
-- Redes podem ser isentas na configuração.
+- Limite das respostas UDP por rede de origem, sem olhar o nome: 200 por segundo, com o mesmo tratamento acima disso. Conta
+  só o que passou pelo limite anterior, para que a inundação de um nome não gaste a cota dos outros. Sem ele, quem conhece
+  muitos nomes soma tráfego contra uma vítima.
+- Redes podem ser isentas dos dois limites na configuração.
 - Consultas com `QR` ligado são descartadas, para evitar ciclos entre servidores.
 
 ### Validação de zonas

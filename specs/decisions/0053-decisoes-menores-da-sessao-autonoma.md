@@ -168,8 +168,8 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   Ficam fora, por serem equivalentes a não rodar a verificação: `git push --no-verify` e `core.hooksPath`,
   `make -f` e um `GNUmakefile` não versionado, programa falso no `PATH`, arquivos de configuração em `HOME`
   (`~/.npmrc`, `~/.gitconfig`, `~/.docker`), e a alteração deliberada de arquivos não versionados que a
-  verificação usa (`.githooks/pre-push` instalado e `.tools/`). O gancho usa os scripts do commit verificado, não
-  os da árvore de trabalho. Também ficam fora (tarefa 052): `-v`, `--version` e `-h`, com que o make termina com
+  verificação usa (`.githooks/pre-push` instalado, `.tools/`, `.cache/check-cache/` e o volume Docker de cache).
+  O gancho usa os scripts do commit verificado, não os da árvore de trabalho. Também ficam fora (tarefa 052): `-v`, `--version` e `-h`, com que o make termina com
   código 0 sem ler o `Makefile` e sem a linha de sucesso, que o gancho exige; `git send-pack`, que
   não executa gancho (revisão da 060); pasta principal em um commit sem o gancho, ou com ele alterado, e cópia do
   repositório com `cp -R`, que usa o gancho do original (tarefa 067); e texto que `--eval` ou `MAKEFILES` imprimam
@@ -210,8 +210,23 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   dele a resposta é FORMERR. As RFCs não fixam isso. Motivo: sem limite, uma mensagem de 64 KB custava cerca de 14 ms de
   CPU. Nenhuma das cerca de 1.100 mensagens reais de BIND, NSD, Knot e PowerDNS testadas passou dele. Rever se uma
   mensagem legítima for recusada.
-- **Respostas (2026-12-13, tarefa 073):** no máximo 8 CNAME por resposta; `TC` sempre sem registros; RFC 9471 para o
-  glue; alvo de CNAME em outra zona hospedada aqui não é seguido. As RFCs deixam cada ponto em aberto ou o permitem. Rever
+- **Escuta DNS (2026-12-13, tarefa 074):** limites que a specs/005 não tinha: 8 MB de buffers para todas as conexões TCP, 16
+  consultas pendentes por conexão, origem IPv6 por /56 e, no limite total, saída da conexão há mais tempo sem uso.
+  Motivo: sem eles, mil conexões hostis gastariam memória sem limite. Rever no teste de carga da F5.
+- **Teto de respostas por rede (2026-12-13, revisão da 074):** além do limite por resposta igual, 200 respostas UDP por segundo por
+  rede de origem (`dns.rate_limit_network`), com metade em `TC`. Aplica o limite "por origem" de D-0043. Motivo: com 2 mil
+  nomes conhecidos, o revisor mediu 341 Mbit/s contra uma só rede, com amplificação de 26 vezes. Rever se um resolvedor
+  grande for limitado no teste com domínio real.
+- **Reserva e segredo ausente (2026-12-13, tarefa 089):** o banco guarda em reserva a alteração perdedora que uma exclusão
+  atrasada pode tornar vencedora; o resumo para antes do primeiro lote com segredo ausente; duas recriações simultâneas
+  depois de uma exclusão não se juntam, vence a mais nova inteira. Motivo: resultado igual em qualquer ordem de chegada,
+  sem perder segredo. Rever na análise de segurança da F3.
+- **Conciliação (2026-12-13, revisão da 076):** três regras novas em specs/007. Versão mais de 24 horas à frente do relógio
+  local espera, em vez de ser aceita. Item de zona ou conta leva a versão de criação do dono, para não valer na recriada.
+  Lote repassado sem o segredo diz isso. Motivos: um servidor com defeito prenderia o grupo; um token antigo autenticaria
+  como a conta nova; uma chave poderia sumir de todos os servidores. Rever com os testes de sincronização da F3.
+- **Respostas (2026-12-13, tarefa 073):** no máximo 8 CNAME por resposta; `TC` sem registros, salvo a referência por
+  TCP cujo glue não cabe (tarefa 088); RFC 9471 para o glue; alvo de CNAME em outra zona hospedada aqui não é seguido. As RFCs deixam cada ponto em aberto ou o permitem. Rever
   se a comparação com outros servidores mostrar cliente prejudicado.
 - **Edição em zona já inconsistente (2026-12-13, tarefa 073):** uma edição é recusada só pelos problemas que ela introduz
   (specs/007). Motivo: edições simultâneas podem criar um problema, e a regra antiga travaria toda edição da zona,

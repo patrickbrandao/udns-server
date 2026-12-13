@@ -34,6 +34,7 @@ Só o que é próprio de cada servidor fica na configuração. Zonas, contas e p
 | `data_dir` | `UDNS_DATA_DIR` | `/var/lib/udns/server`; `/data` na imagem |
 | `dns.listen` | `UDNS_DNS_LISTEN` | `:53`; `:2053` na imagem |
 | `dns.rate_limit` | `UDNS_DNS_RATE_LIMIT` | `20` |
+| `dns.rate_limit_network` | `UDNS_DNS_RATE_LIMIT_NETWORK` | `200` |
 | `dns.rate_limit_exempt` | `UDNS_DNS_RATE_LIMIT_EXEMPT` | vazio |
 | `http.listen` | `UDNS_HTTP_LISTEN` | `:80`; `:2080` na imagem |
 | `http.trusted_proxies` | `UDNS_TRUSTED_PROXIES` | vazio |

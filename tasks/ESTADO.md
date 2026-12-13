@@ -11,6 +11,16 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 088 entregue (c1f9322): montar a zona de 50 mil conjuntos custa 22 ms na forma comum e até 0,17 s na pior forma medida em macOS (0,24 a 0,29 s em contêiner, com a máquina carregada; medir de novo com ela livre). Referência grande por TCP leva os NS e o glue que couber.
+- 2026-12-13: tarefa 089 entregue (b426b52): segredo ausente é marcado e nunca parece "não tem"; alteração feita sob uma criação anulada fica sem efeito; lote mais de 24 horas à frente espera sem travar os outros servidores. 27 mutações, todas detectadas (pelo implementador). Para a F2: ler o segredo só por `Reveal()`; `ErrPrivateMissing` significa não assinar e não autenticar.
+- 2026-12-13: tarefa 092 entregue (d9efd7c): a conexão conta nos limites até o cliente confirmar tudo (de 5.891 sockets órfãos para no máximo 3), teto de 200 respostas por segundo por rede (de 194 para 3,1 Mbit/s), `[::]` só IPv6. Para a F2: `Options.RateLimitNetwork`; `Shutdown` pode gastar o prazo inteiro se um cliente hostil segurar a resposta. Para o teste da F5: com mil conexões hostis de 200 origens, um cliente lento e legítimo foi despejado antes de receber tudo.
+- 2026-12-13: tarefa 090 entregue (18c38d6 e 498cbfb): teste de lint sem carregar o projeto (10,6 s para 1,4 s com carga) e contato do SOA escapado, com a mesma lista de casos lida em Go e em TypeScript. Para a F2: o `openapi.yaml` define se o contato vai como nome ou como endereço (hoje, nome).
+- 2026-12-13: tarefa 069 entregue (9d07b6a): caches da verificação em `.cache/check-cache/` da pasta principal, com limite de 4 GiB, e nada mais fora do projeto. Rodada do selftest encerrada pela sessão principal depois de 3h20: 45 dos 69 casos passaram no commit entregue e 24 não rodaram nele.
+- 2026-12-13: tarefa 084 entregue (934de6a): cada página declara os papéis que a abrem, foco sem temporizador, aviso de dados simulados fixo, um só diálogo para texto não salvo. Nome do cabeçalho `X-UDNS-Request` e código `forged_request` provisórios, até o contrato da F2. Nenhum leitor de tela testado.
+- 2026-12-13: tarefa 087 entregue (2093b64): resposta TSIG com o MAC do tamanho do pedido, aceita por `dig` e `nsupdate` 9.20.30; `Stamp()` só existe em mensagem aceita.
+- 2026-12-13: tarefa 074 entregue (fea95b3): escuta UDP e TCP com limites. 1000 clientes hostis: até 75 MB, e um cliente legítimo sem falhas (medido pelo implementador). Para a F2: `Shutdown` com prazo menor que os 10 s da specs/016; falta a porta de origem em `Query`, para o registro de consultas; a escuta HTTP do Go trata `[::]` como as duas famílias, e a DNS não. Para a F3: o DNS UPDATE não pode gravar em disco dentro do `Handler`, que tem 16 goroutines para todo o TCP, e a resposta cortada pelo limitador perde a assinatura TSIG.
+- 2026-12-13: tarefa 077 entregue (153671a): zonas em memória ligadas ao banco e validação única. Com 1 CPU e 256 MB, 50 mil registros: início em menos de 1 s, 46 MB, edição no pior caso em 230 ms no 99% (medido pelo implementador, sem DNSSEC, arm64). Para a F2: quem chama `Open` registra `Warnings()`, e quem chama `Apply` registra `Result.Rejected`.
+- 2026-12-13: tarefa 086 entregue (9e92774): UPDATE com muitos níveis de um nome longo aceito; pior mensagem em 1,17 ms (64 KB) e 17 µs (1232 bytes), medido pelo implementador.
 - 2026-12-13: tarefa 076 entregue (4ca7734): itens com versão, lotes e histórico; mesmo estado final em 448 ordens de chegada nos testes entregues. Para a F2: hash de senha, hash de token e e-mail vão em `Private`, nunca em `Data`, que aparece no histórico; restauração com `History`, `ZoneAt` e `Commit`; decidir maiúsculas no nome da conta. Para a F4: a marca de exclusão só sai quando todos confirmarem.
 - 2026-12-13: tarefa 073 entregue (0fbbfbc): zona imutável em memória e resposta às consultas; busca em 50 mil registros em 0,43 µs de CPU, sem alocação (medido pelo implementador).
 - 2026-12-13: tarefa 069 no `main` (9d07b6a): cache do Go da verificação em `.cache/check-cache/` da pasta principal, com limite de 4 GiB. Falta o relatório.
@@ -92,20 +102,39 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 069 | revisor | em andamento (caches da verificação; prioridade) |
-| 074 | dns | em andamento (escuta UDP e TCP) |
-| 084 | web | em andamento (correções da interface) |
-| 077 | dados | em andamento (zonas em memória; validação única) |
-| 086 | dns | em andamento (ajustes do limite de leitura) |
+| 079 | revisor | em andamento (comparação com outros servidores e fuzzing) |
+| 085 | dados | em andamento (ajustes do banco) |
+| 093 | web | em andamento (ajustes da interface) |
+| 091 | dns | em andamento (ajustes do TSIG) |
 
 ## Revisões pendentes
 
-- 073 (commit 0fbbfbc): revisão em andamento desde 2026-12-13.
-- 076 (commit 4ca7734): revisão em andamento desde 2026-12-13.
+- 092 (commit d9efd7c): revisão em andamento desde 2026-12-13.
+- 089 (commit b426b52): revisão em andamento desde 2026-12-13.
+- 088 (commit c1f9322): revisão em andamento desde 2026-12-13.
+- **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
 - 069 (commit 9d07b6a): a despachar depois do relatório.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 069: aprovada com 1 médio e 6 baixos (tarefa 094). Nenhum caminho em que o cache aprove código com defeito; `cache-defect` passou 8 de 8 e `make check` inteiro passou em 9 minutos. O cache do usuário ainda cresce quando um agente roda `go` direto, fora do `make`.
+
+Revisão da 090: aprovada com 4 baixos, repassados à 093. 40 mil endereços e 20 mil nomes conferidos contra `internal/dns`, sem dois endereços com o mesmo nome; 16 enfraquecimentos do lint, todos acusados.
+
+Revisão da 084: aprovada com 3 médios e 7 baixos (tarefa 093). O alto da 078 está corrigido: 28 endereços para quatro papéis e 30 sem sessão, nenhuma página aberta indevidamente. `make web-browser` passou 3 de 3. Para a F2: conta e papel só são relidos em novo login ou recarga; decidir o que a página faz quando outro administrador muda o papel.
+
+Revisão da 074: reprovada, sem reverter, porque nada usa a escuta até a F2 (tarefa 092, prioridade máxima). 1 alto: resposta não lida fica no sistema fora dos limites (3.909 sockets e 100 MB a partir de um só endereço). 2 médios: `[::]:53` escuta também em IPv4; e quem conhece muitos nomes soma 341 Mbit/s contra uma rede, resolvido com o teto por rede (D-0053). Resistiu a todos os outros ataques, com o cliente legítimo atendido em todos por TCP. Para a F2: chave `dns.rate_limit_network` (papel `api`), `Shutdown` com prazo menor que 10 s, e `LimitNOFILE` na unidade systemd ou conferência ao iniciar.
+
+Revisão da 087: aprovada com 4 baixos (tarefa 091; o do roteiro da F3 já corrigido aqui). 800 mil mensagens adulteradas comparadas com um conferidor escrito pelo revisor, sem divergência; `dig`, `nsupdate` 9.20.30 e dnspython aceitaram as respostas. Tempo constante medido sem diferença visível, mas sem resolução para afirmá-lo, pela carga da máquina.
+
+Revisão da 077: aprovada com 1 alto (teste instável, repassado à 089 para correção imediata), 1 médio e 5 baixos (tarefa 085). Memória igual ao banco em 8 mundos de 3 servidores, com 1.864 reaberturas; 55 cenários de validação com o resultado esperado. O médio: uma edição em zona de 50 mil conjuntos ocupa a CPU por 90 a 330 ms; medir na F2, com DNSSEC e consultas ao mesmo tempo, e só então decidir se a montagem precisa ser incremental. Mudança em `internal/dns` (SOA fora do topo fica fora da zona) aceita pela sessão principal.
+
+Revisão da 086: aprovada com 4 baixos, de teste e comentário (tarefa 088). Pior mensagem medida pelo revisor: 0,99 ms em 64 KB e 18,3 µs em 1232 bytes. Cerca de 196 mil mensagens comparadas entre as duas leituras e a versão sem limite, sem diferença de conteúdo; 6.000 válidas, todas aceitas.
+
+Revisão da 076: aprovada sem reverter, com 1 alto, 2 médios e 7 baixos (tarefa 089, prioridade máxima, logo depois da 077). O alto: a parte privada de uma chave pode sumir de todos os servidores. Um dos médios é de segurança: token antigo vale na conta recriada. Nada disso está ligado a um servidor ainda. Convergência confirmada com modelo próprio do revisor: 62 grupos de 3 a 5 servidores, 5.389 lotes, estado igual em todos. Para a F2: validar nomes de conta (caracteres invisíveis e de direção) e paginar o histórico. Para a F3: alarme de identidade duplicada.
+
+Revisão da 073: aprovada com 2 médios e 5 baixos (o da chave do limitador foi para a 074; os demais, tarefa 088). Comparada com BIND 9.20.31, Knot 3.4.11 e NSD 4.15.4 em 1695 consultas por modo: cerca de 1265 idênticas aos três, e as demais explicadas, com ao menos um dos três do nosso lado ou por escolha da spec. Amplificação em UDP: 40 vezes com EDNS; o limitador da 074 é a proteção.
 
 Revisão da 072: aprovada com 1 médio e 4 baixos (tarefa 087). Nenhum forjamento em cerca de 40 casos por algoritmo, nem em 2,5 milhões de execuções de fuzzing com um assinador à parte; o segredo não apareceu em nenhuma saída. Interoperou com BIND 9.10.6, BIND 9.20.30 e dnspython nos dois sentidos, salvo MAC truncado com o 9.20.30 (o médio).
 
@@ -288,7 +317,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em paralelo: 074 (dns), 077 (dados), 084 (web) e 086 (dns). Na próxima vaga: 087 (dns). Depois da 077, a 085 (dados), com o que vier da revisão da 076; as demais (079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em paralelo: 079 (revisor), 085 (dados), 091 (dns) e 093 (web). Depois da 085, a 080 (revisor); depois da 079, a 094 (revisor), antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -316,14 +345,24 @@ Levantado pela 078. A tarefa do `openapi.yaml` decide cada ponto, como decisão 
 10. Convenções: `@` para o topo da zona, nomes relativos, alvos completos com ponto final, serial definido pelo servidor,
     papéis em inglês. Avisar quando um TXT sem aspas vira várias strings (revisão da 071).
 
+## Para a F3: sincronização (da 076 e da 077)
+
+- O banco devolve as zonas que tem: guardar o estado "em espera" e responder SERVFAIL até a primeira cópia terminar.
+- Cada lote recebido remonta a zona. Para recuperar milhares de lotes, aplicar vários por transação.
+- Alarme de identidade duplicada e de cópia antiga restaurada (specs/008 e specs/015).
+- Transmitir `Created` e `PrivateOmitted`, e serializar a parte sigilosa de propósito: o JSON dela a esconde e se recusa a
+  lê-la. A cópia completa leva criações, marca de segredo ausente e reserva.
+- A limpeza por prazo não apaga o lote em que `Received` parou, nem o que está na reserva e ainda pode valer.
+- Lote adiado por versão à frente (`Result.Ahead`, `ErrTooFarAhead`): tentar de novo e avisar.
+
 ## Para a F3: DNS UPDATE com TSIG (da 072)
 
 - Ordem: `Unpack`, `VerifyTSIG`, e só então `Records`.
-- Repetição: `VerifyTSIG` não guarda estado. Guardar por chave a maior `Time()` e os `Digest()` daquele instante, e
-  responder BADTIME com `Repeated()`. Não usar o ID nem o MAC recebido, que podem mudar sem invalidar a mensagem. A
-  conferência e a gravação são atômicas por chave, e o número de `Digest()` por instante tem limite.
+- Repetição: `VerifyTSIG` não guarda estado. Depois de aceita, `Stamp()` dá chave, hora e resumo da mensagem. Em uma só
+  operação atômica por chave, comparar com a maior hora e os resumos daquele instante, e gravar ou chamar `Repeated()`,
+  que responde BADTIME e aumenta `Len()` em 6 bytes: chamar antes de `Reserve`. O número de resumos por instante tem limite.
 - Decidir, sobre a repetição: pedidos legítimos fora de ordem (dois clientes com a mesma chave); reenvio do mesmo pacote
-  pelo `nsupdate`, que receberia BADTIME depois de a alteração ser aplicada (guardar a resposta por `Digest()`?); depois de
+  pelo `nsupdate`, que receberia BADTIME depois de a alteração ser aplicada (guardar a resposta por resumo?); depois de
   reiniciar, recusar horas anteriores ao início; mensagem capturada e enviada a outro servidor do grupo em até 300 s, que
   pode refazer uma alteração desfeita. O último ponto é de segurança: não aceitar sem medir o efeito.
 - O custo de conferir é de 1,3 µs em 148 bytes e 47 a 84 µs em 64 KB; o limite de taxa deve contar com isso.

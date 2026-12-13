@@ -34,6 +34,8 @@ Regras:
 - Ao receber: a última versão vista passa a ser a maior entre a local e a recebida.
 - A última versão vista é gravada no banco, para não regredir após reinício.
 - Uma versão recebida mais de 10 segundos à frente do relógio local é aceita e gera sinal de relógio divergente.
+- Uma versão recebida mais de 24 horas à frente não é aplicada por ora: gera aviso, e o lote é tentado de novo depois. Sem
+  esse limite, uma única versão absurda prenderia o relógio de todo o grupo para sempre.
 
 ### Itens versionados
 
@@ -49,7 +51,9 @@ Regras:
 
 - No MVP, a view é sempre a padrão.
 - Excluir grava uma marca de exclusão com versão nova.
-- Excluir uma zona torna sem efeito todos os itens dela com versão menor. Recriá-la não traz de volta os antigos.
+- Excluir uma zona ou conta torna sem efeito todos os itens dela. Recriá-la não traz de volta os antigos, nem os que
+  outro servidor gravar depois sem saber da exclusão: cada alteração leva a versão de criação da zona ou conta que a
+  origem conhecia.
 - O nome de uma conta não muda depois de criado.
 
 ### Lote
@@ -57,6 +61,12 @@ Regras:
 - De 1 a 1000 itens e até 1 MB. Tem identidade do servidor de origem, número de sequência daquele servidor, autor,
   origem (web, API, MCP, DNS UPDATE, CLI), hora e itens com valor anterior e novo.
 - Todos os itens de um lote recebem a mesma versão.
+- Os segredos não ficam no histórico. Um lote antigo repassado sem o segredo diz isso, e o item fica marcado até chegar a
+  versão mais nova, ou o mesmo lote vindo de quem o tem inteiro. Enquanto isso, ele não é usado para assinar nem
+  autenticar, e só é editado informando o segredo.
+- Um item ocupa no máximo 511 KB.
+- Uma alteração que perdeu, mas que uma exclusão ainda não recebida tornaria vencedora, fica guardada em reserva. Sem ela,
+  o resultado dependeria da ordem de chegada.
 - Antes de gravar, o lote é validado como um todo contra a zona resultante. Ele é recusado só pelos problemas que
   introduz; os que a zona já tinha, por edições simultâneas, viram aviso.
 - O histórico é formado pelos lotes guardados.
