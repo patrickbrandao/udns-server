@@ -65,10 +65,14 @@ CREATE TABLE change (
     -- In the deletion of a zone: the newest change of its content that the origin knew, which tells
     -- what was lost without it knowing. Never, in the others.
     seen BLOB NOT NULL CHECK (length(seen) = 16),
+    -- 1: the change had no room in the table reserve, and may have to come back to it. Only of this
+    -- server, and never in what it sends: which ones have the mark depends on the order of the batches.
+    displaced INTEGER NOT NULL DEFAULT 0 CHECK (displaced IN (0, 1)),
     PRIMARY KEY (version, position)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX change_by_zone ON change (zone, view, version, kind);
 CREATE INDEX change_by_item ON change (zone, view, name, type, kind, account, id, version);
+CREATE INDEX change_displaced ON change (zone, view, name, type, kind, account, id, version) WHERE displaced = 1;
 
 -- Sets of records. They may be here before their zone, when they arrive first.
 CREATE TABLE rrset (

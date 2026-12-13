@@ -142,7 +142,7 @@ func (s *Store) applyBatch(t *txn, b BatchInfo, changes []preparedChange) (Resul
 		return Result{}, nil, err
 	}
 	result.Changed, result.Rejected, result.Undone, result.Crowded = a.changed, a.rejected, a.undone, a.crowded
-	return result, a, record(t, b, changes, state)
+	return result, a, a.record(b, changes, state)
 }
 
 // ahead returns Result.Ahead.
@@ -181,8 +181,9 @@ func (o originState) knows(t *txn, b BatchInfo) (bool, error) {
 	return same != nil || b.Seq <= o.have, nil
 }
 
-// record stores a batch, moves the clock to its version and counts it as received.
-func record(t *txn, b BatchInfo, changes []preparedChange, state originState) error {
+// record stores the batch that was applied, moves the clock to its version and counts it as received.
+func (a *applier) record(b BatchInfo, changes []preparedChange, state originState) error {
+	t := a.t
 	version := b.Version.bytes()
 	_, _ = t.exec("INSERT INTO batch (version, origin, seq, author, source, time) VALUES (?, ?, ?, ?, ?, ?)",
 		version, b.Origin.bytes(), int64(b.Seq), b.Author, string(b.Source), b.Time.UnixMilli()) //nolint:gosec // G115: at most maxSequence
@@ -193,6 +194,9 @@ func record(t *txn, b BatchInfo, changes []preparedChange, state originState) er
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			append(args, c.value, c.previous, c.PreviousVersion.bytes(), c.Created.Zone.bytes(), c.Created.Account.bytes(),
 				len(c.Private) > 0 || c.PrivateOmitted, c.Seen.bytes())...)
+	}
+	for _, d := range a.displaced {
+		_, _ = t.exec("UPDATE change SET displaced = 1"+ofItem+" AND version = ?8", append(d.key.changeArgs(), d.version.bytes())...)
 	}
 	_, _ = t.exec("UPDATE clock SET last = max(last, ?)", version)
 
@@ -263,9 +267,17 @@ type applier struct {
 	// undone and crowded are the ones of Result.
 	undone  []Undone
 	crowded []Key
+	// displaced has the changes that left the reserve for lack of room, for record to mark them: one of
+	// them may be of the batch itself.
+	displaced []displaced
 	// noReserve: the table reserve is known to be empty, as it almost always is.
 	noReserve, reserveRead bool
 	maxReserve             int
+}
+
+type displaced struct {
+	key     Key
+	version Version
 }
 
 func (s *Store) newApplier(t *txn, version Version) *applier {
@@ -415,8 +427,8 @@ func (r *row) ownFloor(k Key) Creations {
 // so one of servers that worked apart, and it is fifty times the group of specs/000. It bounds what each
 // change costs, and the space taken, when a server has a defect.
 //
-// Beyond it, the oldest ones leave the reserve, and come back from the batches once there is room: so
-// the result still does not depend on the order, as long as the batches are kept.
+// Beyond it, the oldest ones leave the reserve, with a mark in their batches, and come back from there
+// once there is room: so the result still does not depend on the order, as long as the batches are kept.
 const maxReserve = 256
 
 // offer puts a change that is not void in the place of the content of its item, if it is newer. The
@@ -466,8 +478,12 @@ func (a *applier) offer(c preparedChange, r *row) (won bool, err error) {
 	}
 	switch {
 	case after > a.maxReserve:
-		a.crowded = append(a.crowded, c.Key)
-		_, err = a.t.exec("DELETE"+fromReserve+" AND version = (SELECT min(version)"+fromReserve+")", c.Key.changeArgs()...)
+		oldest := displaced{key: c.Key}
+		if _, err := a.t.get("SELECT min(version)"+fromReserve, c.Key.changeArgs(), &oldest.version); err != nil {
+			return false, err
+		}
+		a.crowded, a.displaced = append(a.crowded, c.Key), append(a.displaced, oldest)
+		_, err = a.t.exec("DELETE"+fromReserve+" AND version = ?8", append(c.Key.changeArgs(), oldest.version.bytes())...)
 	case before >= a.maxReserve && after < a.maxReserve:
 		err = a.refill(c.Key, r)
 	}
@@ -475,8 +491,10 @@ func (a *applier) offer(c preparedChange, r *row) (won bool, err error) {
 }
 
 const (
-	fromReserve = " FROM reserve WHERE zone = ?1 AND view = ?2 AND name = ?3 AND type = ?4 AND kind = ?5 AND account = ?6 AND id = ?7"
-	fromChange  = " FROM change WHERE zone = ?1 AND view = ?2 AND name = ?3 AND type = ?4 AND kind = ?5 AND account = ?6 AND id = ?7"
+	// ofItem takes Key.changeArgs.
+	ofItem      = " WHERE zone = ?1 AND view = ?2 AND name = ?3 AND type = ?4 AND kind = ?5 AND account = ?6 AND id = ?7"
+	fromReserve = " FROM reserve" + ofItem
+	fromChange  = " FROM change" + ofItem
 
 	contentColumns = "version, value, private, private_missing, zone_created, account_created"
 )
@@ -516,9 +534,13 @@ func (a *applier) takeReserve(k Key) (c content, err error) {
 }
 
 // refill brings back to the reserve of an item, which was full and no longer is, what had not fit it:
-// the newest ones of its changes, in the batches, that may still take its place. All of them are
-// older than the ones that stayed. The deletions of a zone or an account, which are no value of it, are
-// not there: each one voids itself. The private parts are gone, and have to come again. r is the item.
+// the newest ones of the changes marked in the batches that may still take its place. All of them are
+// older than the ones that stayed. The private parts are gone, and have to come again. r is the item.
+//
+// A change that is not here and has no mark is void, or a newer one that is here, or has a mark, was made
+// under creations as new as its own: it never takes the place of the item again. The same is true of the
+// marked ones that do not come back. So the marks of all the changes read go away, and each one is read
+// once for each time that it leaves the reserve: the cost does not grow with the history of the item.
 func (a *applier) refill(k Key, r *row) error {
 	floor := r.ownFloor(k)
 	if !kinds[k.Kind].owner {
@@ -527,39 +549,38 @@ func (a *applier) refill(k Key, r *row) error {
 			return err
 		}
 	}
-	oldest := Version{Time: 1<<48 - 1}
 	var there []Creations // of the content and of the reserve
 	if !r.version.IsZero() && !r.on.void(floor) {
-		oldest, there = r.version, append(there, r.on)
+		there = append(there, r.on)
 	}
-	err := a.t.each("SELECT version, zone_created, account_created"+fromReserve+" ORDER BY version DESC", k.changeArgs(),
-		func(scan func(...any) error) error {
-			var on Creations
-			err := scan(&oldest, &on.Zone, &on.Account)
-			there = append(there, on)
-			return err
-		})
+	err := a.t.each("SELECT zone_created, account_created"+fromReserve, k.changeArgs(), func(scan func(...any) error) error {
+		var on Creations
+		err := scan(&on.Zone, &on.Account)
+		there = append(there, on)
+		return err
+	})
 	if err != nil {
 		return err
 	}
+	var last Version // read
 	var back []Version
-	err = a.t.each("SELECT version, zone_created, account_created"+fromChange+" AND version < ?8 AND zone_created >= ?9 "+
-		"AND account_created >= ?10 ORDER BY version DESC",
-		append(k.changeArgs(), oldest.bytes(), floor.Zone.bytes(), floor.Account.bytes()),
-		func(scan func(...any) error) error {
-			if len(there) > a.maxReserve {
-				return errStop
-			}
-			var version Version
-			var on Creations
-			err := scan(&version, &on.Zone, &on.Account)
-			if err == nil && !slices.ContainsFunc(there, on.within) {
-				there, back = append(there, on), append(back, version)
-			}
-			return err
-		})
+	err = a.t.each("SELECT version, zone_created, account_created FROM change INDEXED BY change_displaced"+ofItem+
+		" AND displaced = 1 ORDER BY version DESC", k.changeArgs(), func(scan func(...any) error) error {
+		if len(there) > a.maxReserve {
+			return errStop
+		}
+		var on Creations
+		err := scan(&last, &on.Zone, &on.Account)
+		if err == nil && !on.void(floor) && !slices.ContainsFunc(there, on.within) {
+			there, back = append(there, on), append(back, last)
+		}
+		return err
+	})
 	if err != nil && !errors.Is(err, errStop) {
 		return err
+	}
+	if last.IsZero() {
+		return nil
 	}
 	for _, version := range back {
 		if _, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+contentColumns+") "+
@@ -568,7 +589,9 @@ func (a *applier) refill(k Key, r *row) error {
 			return err
 		}
 	}
-	return nil
+	_, err = a.t.exec("UPDATE change INDEXED BY change_displaced SET displaced = 0"+ofItem+" AND displaced = 1 AND version >= ?8",
+		append(k.changeArgs(), last.bytes())...)
+	return err
 }
 
 // void deletes what was made under a creation of a zone or an account before its new floor, the

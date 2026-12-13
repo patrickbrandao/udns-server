@@ -29,6 +29,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   knowing of them, and the history marks the sets lost in that way; the changes kept in reserve for each item have a
   limit. After a crash, a damaged `udns.db` whose damaged part is whole in `udns.db-wal` is recovered, and a refusal
   leaves both files as they were.
+- Storage, not used by `serve` yet: the server refuses to start when it cannot write its database, instead of failing at
+  the first change, and says when the disk is full at the start after a crash. The history no longer marks as lost the
+  TSIG keys and permissions that the deletion of their zone knew of.
 - Reading and writing of DNS messages, with name compression, EDNS(0), records of unknown types and truncation to a
   size limit. The server does not answer queries yet.
 - Records in text and in binary, with checks that say which field is wrong and why: SOA, NS, A, AAAA, CNAME, MX, TXT,

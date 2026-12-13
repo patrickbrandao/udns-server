@@ -107,6 +107,7 @@ func open(ctx context.Context, path string, migrations []migration) (*Store, err
 	s := &Store{now: time.Now, accept: acceptRRset, maxReserve: maxReserve, subscriptions: map[*Subscription]struct{}{}}
 	if s.dir, err = openFolder(path); err == nil {
 		if err = s.start(ctx, migrations); err != nil {
+			err = s.dir.explain(err)
 			_ = s.release()
 		}
 	}
@@ -206,19 +207,43 @@ func (s *Store) inspectLogged(ctx context.Context, path string, files map[string
 }
 
 // leftoverName matches the files that only an interrupted start leaves behind: a key or a
-// copy of the database still being written, and what SQLite may keep next to the copy.
+// copy of the database still being written, what SQLite may keep next to the copy, and the file
+// of explain.
 var leftoverName = regexp.MustCompile(`^(` + regexp.QuoteMeta(masterKeyFile) + `|` + regexp.QuoteMeta(databaseFile) +
-	`\.schema-[0-9]+)` + regexp.QuoteMeta(tmpSuffix) + `(-journal|-wal|-shm)?$`)
+	`\.schema-[0-9]+|` + regexp.QuoteMeta(probeFile) + `)` + regexp.QuoteMeta(tmpSuffix) + `(-journal|-wal|-shm)?$`)
+
+// databaseFiles are the files of the database, in the order in which they are examined.
+var databaseFiles = []string{databaseFile, walFile, shmFile}
 
 // prepareFiles removes what an interrupted start left half written and makes sure that the
-// database exists, is a regular file and is closed to other users. SQLite gives the files it
-// creates next to the database the mode of the database. It returns the size of each file of the
-// database that was there.
+// database exists, is a regular file that can be written and is closed to other users. SQLite
+// gives the files it creates next to the database the mode of the database. It returns the size
+// of each file of the database that was there.
 //
 // No connection to the database may exist yet, as readHeader opens the file: on POSIX systems,
 // closing any descriptor of a file drops the locks that SQLite holds on it in this process. The
 // lock of the folder sees to it that no other Store of this process has one either.
 func (s *Store) prepareFiles() (map[string]int64, error) {
+	// What refuses a file comes before the first change to any of them.
+	files, sizes := map[string]fs.FileInfo{}, map[string]int64{}
+	for _, name := range databaseFiles {
+		info, err := s.dir.root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fileError("examine a file", err)
+		}
+		// The lock is on this folder: a link would lead to a database that it does not protect.
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: %s is not a regular file", ErrIO, name)
+		}
+		if err := s.dir.checkWritable(name, info); err != nil {
+			return nil, err
+		}
+		files[name], sizes[name] = info, info.Size()
+	}
+
 	entries, err := s.dir.list()
 	if err != nil {
 		return nil, err
@@ -233,21 +258,11 @@ func (s *Store) prepareFiles() (map[string]int64, error) {
 			s.restrictCopy(entry)
 		}
 	}
-
-	sizes := map[string]int64{}
-	for _, name := range []string{databaseFile, walFile, shmFile} {
-		info, err := s.dir.root.Lstat(name)
-		if errors.Is(err, fs.ErrNotExist) {
+	for _, name := range databaseFiles {
+		info, found := files[name]
+		if !found {
 			continue
 		}
-		if err != nil {
-			return nil, fileError("examine a file", err)
-		}
-		// The lock is on this folder: a link would lead to a database that it does not protect.
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("%w: %s is not a regular file", ErrIO, name)
-		}
-		sizes[name] = info.Size()
 		opened, err := s.dir.restrict(name, info)
 		if err != nil {
 			return nil, err

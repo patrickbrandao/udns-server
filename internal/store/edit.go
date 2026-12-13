@@ -108,12 +108,14 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 		if err != nil {
 			return err
 		}
-		result = Result{BatchInfo: batch.BatchInfo, Changed: ed.changed, Ahead: ahead(version, now)}
+		// Rejected and Undone have nothing: an edit has no value that this version does not accept, and
+		// is made on the creations that are here.
+		result = Result{BatchInfo: batch.BatchInfo, Changed: ed.changed, Crowded: ed.crowded, Ahead: ahead(version, now)}
 		if result.Warnings, err = judge(ed.applier, changes, problems); err != nil {
 			return err
 		}
 		t.confirmed = func() { s.publish(zones, result.Changed) }
-		return record(t, batch.BatchInfo, changes, state)
+		return ed.record(batch.BatchInfo, changes, state)
 	})
 	if err != nil {
 		return Result{}, err

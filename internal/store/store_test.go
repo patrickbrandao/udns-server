@@ -152,6 +152,72 @@ func TestOpenRefusesFolder(t *testing.T) {
 	}
 }
 
+// SQLite opens what it cannot write only to read, and the first edit would fail. The start is refused
+// with the reason, and changes nothing.
+func TestOpenRefusesWhatItCannotWrite(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, dir, 2)
+	crashed := copyFiles(t, dir) // with the log and its index
+	closeTest(t, s)
+	const leftover = masterKeyFile + tmpSuffix // which a start removes
+	for _, test := range []struct{ from, name string }{{dir, databaseFile}, {crashed, databaseFile}, {crashed, walFile}, {crashed, shmFile}, {dir, "."}} {
+		from := copyFiles(t, test.from)
+		if test.name != "." {
+			writeFile(t, filepath.Join(from, leftover), []byte("x"))
+			if err := os.Chmod(filepath.Join(from, masterKeyFile), 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := filepath.Join(from, test.name)
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := folderModes(t, from)
+		if err := os.Chmod(path, info.Mode().Perm()&^0o222); err != nil {
+			t.Fatal(err)
+		}
+		opened, err := open(t.Context(), from, testMigrations(2))
+		if err == nil {
+			closeTest(t, opened)
+		}
+		if chmodErr := os.Chmod(path, info.Mode().Perm()); chmodErr != nil {
+			t.Fatal(chmodErr)
+		}
+		if os.Geteuid() == 0 { // who may write everything
+			if err != nil {
+				t.Errorf("%s as root: %v", test.name, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrIO) || !errors.Is(err, os.ErrPermission) || test.name != "." && !strings.Contains(err.Error(), "must be able to write "+test.name) {
+			t.Errorf("%s without permission to write: %v", test.name, err)
+		}
+		if got := folderModes(t, from); got != before {
+			t.Errorf("%s: the folder changed:\n%s\nwas\n%s", test.name, got, before)
+		}
+		closeTest(t, openTest(t, from, 2))
+	}
+}
+
+// folderModes is folderText with the modes.
+func folderModes(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := folderText(t, dir)
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out += fmt.Sprintln(e.Name(), info.Mode())
+	}
+	return out
+}
+
 func TestOpenRestrictsModes(t *testing.T) {
 	dir := t.TempDir()
 	closeTest(t, openTest(t, dir, 1))

@@ -154,6 +154,14 @@ func (c *condition) limited(selection, order string, limit int) string {
 	return selection + " WHERE " + c.text.String()
 }
 
+// rowLimit returns what LIMIT takes for a limit of this package, where zero means all the rows.
+func rowLimit(limit int) int {
+	if limit <= 0 {
+		return -1
+	}
+	return limit
+}
+
 const (
 	zoneExists = "EXISTS (SELECT 1 FROM item AS o WHERE o.kind = 'zone' AND o.zone = i.zone AND o.view = i.view " +
 		"AND o.account = '' AND o.id = '' AND o.created <> zeroblob(16))"
@@ -281,7 +289,8 @@ type HistoryChange struct {
 	Change
 	// Overridden: the change lost to one made in a server that did not know of it yet. It is a newer
 	// one of the same item, or the deletion, or new creation, of the zone or the account that it was
-	// made on.
+	// made on. Nothing says whether who deleted a zone knew of its TSIG keys and permissions, nor who
+	// deleted an account of what belongs to it: these are only marked for other reasons.
 	Overridden bool
 }
 
@@ -411,11 +420,12 @@ func (o *overriding) ofOwners(k Key) (zone, account []voiding, err error) {
 
 // late reports whether a change was made under a creation that was already void, so that it never
 // had an effect, and blind whether who voided the creation did not know of it, or of the change.
-func late(version, created Version, voids []voiding) (late, blind bool) {
+// content says that the change is one of the content of the zone, the only ones that voiding.seen counts.
+func late(version, created Version, voids []voiding, content bool) (late, blind bool) {
 	for _, v := range voids {
 		if created.Less(v.version) {
 			late = late || v.version.Less(version)
-			blind = blind || v.knew.Less(created) || !v.seen.IsZero() && v.seen.Less(version)
+			blind = blind || v.knew.Less(created) || content && !v.seen.IsZero() && v.seen.Less(version)
 		}
 	}
 	return late, blind
@@ -426,11 +436,12 @@ func (o *overriding) overridden(version Version, c Change) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	content := kinds[c.Key.Kind].content
 	// A deletion of a zone or an account has an effect whatever the creation it was made under.
 	always := func(op Op) bool { return op == OpDelete && kinds[c.Key.Kind].owner }
 	if !always(c.Op) {
-		zoneLate, zoneBlind := late(version, c.Created.Zone, zone)
-		accountLate, accountBlind := late(version, c.Created.Account, account)
+		zoneLate, zoneBlind := late(version, c.Created.Zone, zone, content)
+		accountLate, accountBlind := late(version, c.Created.Account, account, content)
 		if zoneLate || zoneBlind || accountLate || accountBlind {
 			return true, nil
 		}
@@ -447,8 +458,8 @@ func (o *overriding) overridden(version Version, c Change) (bool, error) {
 			if err := scan(&next, &known, &on.Zone, &on.Account, &op); err != nil {
 				return err
 			}
-			zoneLate, _ := late(next, on.Zone, zone)
-			accountLate, _ := late(next, on.Account, account)
+			zoneLate, _ := late(next, on.Zone, zone, content)
+			accountLate, _ := late(next, on.Account, account, content)
 			if (zoneLate || accountLate) && !always(op) {
 				return nil
 			}
@@ -539,9 +550,9 @@ func received(t *txn) (map[ServerID]uint64, error) {
 // to BatchWithPrivate; Apply then takes the batch, and each item of it that was waiting leaves the
 // list. So it does when a newer version of the item comes.
 //
-// It returns the ones after a version, "never" for the first ones, and at most limit of them. When
-// there are more, ask for them too: the first ones may never be answered, if the only server that had
-// their private parts is gone.
+// It returns the ones after a version, "never" for the first ones, and at most limit of them; zero
+// means all of them. When there are more, ask for them too: the first ones may never be answered, if
+// the only server that had their private parts is gone.
 func (s *Store) MissingPrivate(ctx context.Context, after Version, limit int) (batches []Version, err error) {
 	err = s.view(ctx, func(t *txn) error {
 		batches, err = missingPrivate(t, after, limit)
@@ -553,7 +564,7 @@ func (s *Store) MissingPrivate(ctx context.Context, after Version, limit int) (b
 func missingPrivate(t *txn, after Version, limit int) (batches []Version, err error) {
 	err = t.each("SELECT version FROM item WHERE private_missing = 1 AND version > ?1 "+
 		"UNION SELECT version FROM reserve WHERE private_missing = 1 AND version > ?1 ORDER BY version LIMIT ?2",
-		[]any{after.bytes(), limit}, func(scan func(...any) error) error {
+		[]any{after.bytes(), rowLimit(limit)}, func(scan func(...any) error) error {
 			var v Version
 			err := scan(&v)
 			batches = append(batches, v)
@@ -606,13 +617,13 @@ func (s *Store) BatchWithPrivate(ctx context.Context, version Version) (batch Ba
 }
 
 // Batches returns the batches of a server whose numbers are above after, in order, to send to
-// another server: at most limit of them. If the first one is not after+1, the ones before it are
-// no longer kept. The changes have their private parts, or Change.PrivateOmitted.
+// another server: at most limit of them; zero means all of them. If the first one is not after+1, the
+// ones before it are no longer kept. The changes have their private parts, or Change.PrivateOmitted.
 func (s *Store) Batches(ctx context.Context, origin ServerID, after uint64, limit int) (batches []Batch, err error) {
 	err = s.view(ctx, func(t *txn) error {
 		var versions []Version
 		err := t.each("SELECT version FROM batch WHERE origin = ? AND seq > ? ORDER BY seq LIMIT ?",
-			[]any{origin.bytes(), int64(min(after, maxSequence)), limit},
+			[]any{origin.bytes(), int64(min(after, maxSequence)), rowLimit(limit)},
 			func(scan func(...any) error) error {
 				var v Version
 				err := scan(&v)

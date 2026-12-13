@@ -180,8 +180,9 @@ type Change struct {
 	Previous        Value
 	PreviousVersion Version
 	// Seen is only in the deletion of a zone: the newest version that the origin knew among
-	// everything that changed the content of the zone, as in Item.Newest. Whatever is newer in the
-	// zone was lost without the origin knowing of it, and the history says so.
+	// everything that changed the content of the zone, as in Item.Newest. Whatever content of the zone
+	// is newer was lost without the origin knowing of it, and the history says so. It says nothing of
+	// the TSIG keys and the permissions, which are not content.
 	Seen Version
 }
 

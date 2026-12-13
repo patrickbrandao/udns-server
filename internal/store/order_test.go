@@ -495,9 +495,14 @@ func futureBatch(seq uint64, at time.Time, changes ...Change) Batch {
 
 // future sends to a random server a batch that only a later version of the program would make.
 func (w *world) future() {
-	w.futures++
 	s := w.servers[w.random.below(len(w.servers))]
 	zone := name(w.pick("a.test.", "b.test."))
+	w.futureIn(s, zone, dns.Name{})
+}
+
+// futureIn does it for a zone, and for a name of it or, without one, for random ones.
+func (w *world) futureIn(s *server, zone, at dns.Name) {
+	w.futures++
 	b := futureBatch(w.futures, testStart.Add(futureAhead+time.Duration(w.attempts)*time.Second))
 	created := s.created(w.t, ZoneKey(zone))
 	if created.Zone.IsZero() || !created.Zone.Less(b.Version) {
@@ -508,6 +513,9 @@ func (w *world) future() {
 		owner := name(w.pick("www.", "mail.", "x.y.") + zone.String())
 		if w.random.below(4) == 0 {
 			owner = zone
+		}
+		if at != (dns.Name{}) {
+			owner = at
 		}
 		b.Changes = append(b.Changes, Change{Key: RRsetKey(zone, owner, typ), Op: OpPut, Created: created,
 			Value: Value{Raw: &RawRRset{TTL: 1 << 31, Data: [][]byte{[]byte("b"), []byte("a")}}}})
@@ -626,6 +634,19 @@ func (w *world) lose(s *server) {
 	}
 }
 
+// cases makes, in zones that nothing else touches, the cases that many random edits bring.
+func (w *world) cases() {
+	a, b := w.servers[0], w.servers[1]
+	key := Key{Kind: KindDNSSECKey, Zone: name("c.test."), ID: "k1"}
+	w.commit(a, append(newZone("c.test.", rr("c.test.", "gone", dns.TypeA, "192.0.2.1"), data(key, `{}`, "kept")), newZone("d.test.")...)...)
+	b.take(w.t, a, a.ServerID())
+	w.commit(a, rr("c.test.", "www", dns.TypeA, "192.0.2.1"), rr("c.test.", "gone", dns.TypeA), data(key, `{"c":1}`, ""))
+	w.commit(b, rr("c.test.", "www", dns.TypeCNAME, "web"))
+	w.commit(a, data(ZoneKey(name("d.test.")), "", ""))
+	w.attempts++
+	w.futureIn(a, name("c.test."), name("x.c.test."))
+}
+
 // step makes a random edit in a random server, or takes what another one has.
 func (w *world) step() {
 	w.attempts++
@@ -698,16 +719,18 @@ func (w *world) step() {
 // two of them are of other versions of the program. In half of the groups a server is lost for good,
 // with what only it had. No edit loses a private part in silence.
 func TestRandomOrder(t *testing.T) {
-	worlds, steps, orders := 4, 160, 40
+	// What each group has: see world.open, world.deletions and world.lose.
+	type group struct{ apart, behind, deletions, loses bool }
+	groups, steps, orders := []group{{true, true, true, false}, {false, true, false, false}, {true, false, true, true}, {true, true, false, true}}, 160, 40
 	if raceEnabled {
-		worlds, steps, orders = 1, 50, 2
+		groups, steps, orders = []group{{true, true, true, true}}, 40, 2
 	}
 	seed := newSeed(t)
 	fresh := newServer(t)
 	found := map[string]int{}
 	total := 0
-	for i := range uint64(worlds) {
-		w := &world{t: t, random: sequence{seed: seed + i}, refused: map[string]int{}, private: map[Key]map[Version]string{}, found: found}
+	for i, g := range groups {
+		w := &world{t: t, random: sequence{seed: seed + uint64(i)}, deletions: g.deletions, refused: map[string]int{}, private: map[Key]map[Version]string{}, found: found}
 		for j := range 4 {
 			w.servers = append(w.servers, newServer(t).after([]time.Duration{0, time.Second, 23 * time.Hour, -time.Minute}[j]))
 			w.servers[j].id = ServerID(w.random.below(1<<30) + 1) //nolint:gosec // G115: positive; the same for the same seed
@@ -720,13 +743,15 @@ func TestRandomOrder(t *testing.T) {
 			}
 			return acceptRRset(k, raw)
 		}
-		w.open(i%4 != 1, i%4 != 2)
-		w.deletions = i%2 == 0
+		w.open(g.apart, g.behind)
 		for j := range steps {
 			w.step()
-			if i%4 >= 2 && j == steps*3/4 {
+			if g.loses && j == steps*3/4 {
 				w.lose(w.servers[[]int{0, 2, 3}[w.random.below(3)]])
 			}
+		}
+		if raceEnabled { // a few steps may not bring every case
+			w.cases()
 		}
 		total += len(w.batches)
 		for range 2 {
@@ -773,7 +798,7 @@ func TestRandomOrder(t *testing.T) {
 		}
 		for _, s := range append(w.servers, late) {
 			lost := s.marks(t)
-			if i%4 < 2 && lost != [2]int{} || i%4 >= 2 && lost[0] == 0 || lost != late.marks(t) {
+			if !g.loses && lost != [2]int{} || g.loses && lost[0] == 0 || lost != late.marks(t) {
 				t.Errorf("world %d: server %v misses %v private parts", i, s.ServerID(), lost)
 			}
 			found["private parts lost for good"] += lost[0] + lost[1]
@@ -794,18 +819,18 @@ func TestRandomOrder(t *testing.T) {
 			found["refused: "+what] += n
 		}
 	}
-	t.Logf("%d orders of %d batches in %d groups", worlds*orders, total, worlds)
+	t.Logf("%d orders of %d batches in %d groups", len(groups)*orders, total, len(groups))
 	for _, what := range slices.Sorted(maps.Keys(found)) {
 		t.Logf("%s: %d", what, found[what])
 	}
 	if found["changes in reserve"] == 0 || found["private parts that came later"] == 0 || found["items without their private part"] == 0 {
 		t.Error("no change was in reserve, or no private part came after its item")
 	}
-	if !raceEnabled && found["private parts lost for good"] == 0 {
-		t.Error("no private part was lost with its server")
+	if found["private parts lost for good"] == 0 || found["batches lost for good"] == 0 {
+		t.Error("no private part, or no batch, was lost with its server")
 	}
-	if !raceEnabled && (found["sets inactive"] == 0 || found["sets not accepted"] == 0 || found["sets voided with their zone"] == 0 || found["marks of deletion"] == 0 || found["items with a private part"] == 0 ||
-		found["edits that kept a private part"] == 0) {
+	if found["sets inactive"] == 0 || found["sets not accepted"] == 0 || found["sets voided with their zone"] == 0 || found["marks of deletion"] == 0 || found["items with a private part"] == 0 ||
+		found["edits that kept a private part"] == 0 {
 		t.Error("the random edits did not reach the cases that matter")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -71,20 +72,25 @@ func fillLog(t *testing.T, dir string) (undo func()) {
 // and does all the rest: what f writes is in the files.
 func withoutSync(t *testing.T, f func()) {
 	t.Helper()
+	refusing(t, syscall.EIO, []uint32{syscall.SYS_FSYNC, syscall.SYS_FDATASYNC}, f)
+}
+
+// refusing runs f in a thread where the system answers some calls only with an error.
+func refusing(t *testing.T, refusal syscall.Errno, calls []uint32, f func()) {
+	t.Helper()
 	// From linux/prctl.h, linux/seccomp.h and linux/filter.h.
 	const (
 		setNoNewPrivs, setSeccomp, modeFilter = 38, 22, 2
 		load, jumpIfEqual, answer             = 0x20, 0x15, 0x06
 		refuse, allow                         = 0x00050000, 0x7fff0000
 	)
-	filter := [...]syscall.SockFilter{
-		{Code: load, K: 0}, // the number of the system call
-		{Code: jumpIfEqual, K: syscall.SYS_FSYNC, Jt: 1},
-		{Code: jumpIfEqual, K: syscall.SYS_FDATASYNC, Jf: 1},
-		{Code: answer, K: refuse | uint32(syscall.EIO)},
-		{Code: answer, K: allow},
+	filter := []syscall.SockFilter{{Code: load, K: 0}} // the number of the system call
+	for _, call := range calls {
+		filter = append(filter, syscall.SockFilter{Code: jumpIfEqual, K: call, Jf: 1},
+			syscall.SockFilter{Code: answer, K: refuse | uint32(refusal)}) //nolint:gosec // G115: the number of an error
 	}
-	program := syscall.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
+	filter = append(filter, syscall.SockFilter{Code: answer, K: allow})
+	program := syscall.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]} //nolint:gosec // G115: a few
 	failed := make(chan error)
 	go func() {
 		defer close(failed)
@@ -175,6 +181,43 @@ func TestCommitDiskFull(t *testing.T) {
 	}
 	if got := queryInt(t, s, rows); got != 2000 {
 		t.Errorf("%d rows, want 2000", got)
+	}
+}
+
+// A crash left the log and not its index, which SQLite makes again when it opens the database. It does
+// not say that it could not for lack of space: the store does, and only then.
+func TestOpenOnFullDisk(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, dir, 2)
+	mustExec(t, s, "INSERT INTO item (id, value) VALUES (5000, 'last')")
+	crashed := copyFiles(t, dir, shmFile)
+	before := folderText(t, crashed)
+	// How Go and SQLite write in files.
+	writes := []uint32{syscall.SYS_WRITE, syscall.SYS_PWRITE64}
+	try := func(refusal syscall.Errno, calls []uint32) (err error) {
+		refusing(t, refusal, calls, func() {
+			var opened *Store
+			if opened, err = open(t.Context(), crashed, testMigrations(2)); err == nil {
+				_ = opened.Close()
+			}
+		})
+		if got := folderText(t, crashed); got != before {
+			t.Errorf("%v: the folder changed:\n%s\nwas\n%s", refusal, got, before)
+		}
+		return err
+	}
+	if err := try(syscall.ENOSPC, writes); !errors.Is(err, ErrFull) || !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("full disk: %v", err)
+	}
+	if err := try(syscall.EIO, writes); !errors.Is(err, ErrIO) || errors.Is(err, ErrFull) || !errors.Is(err, syscall.EIO) {
+		t.Errorf("disk that fails: %v", err)
+	}
+	// When the write of the store goes in, only what SQLite says is known.
+	if err := try(syscall.ENOSPC, writes[1:]); !errors.Is(err, ErrIO) || errors.Is(err, ErrFull) || strings.Contains(err.Error(), probeFile) {
+		t.Errorf("a disk that is no longer full: %v", err)
+	}
+	if got := queryInt(t, openTest(t, crashed, 2), "SELECT count(*) FROM item WHERE id = 5000"); got != 1 {
+		t.Errorf("after there is space again: %d rows", got)
 	}
 }
 

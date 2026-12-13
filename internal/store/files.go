@@ -7,12 +7,16 @@ import (
 	"io/fs"
 	"os"
 	"syscall"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
 	// fileMode is the mode of every file of the store: the key, the secrets, the password
 	// hashes and the personal data are for the service user only (specs/003).
 	fileMode = 0o600
+	// othersMode has the permissions of everyone else.
+	othersMode = 0o077
 	// dirMode is the mode of the data folder, when the store has to create it.
 	dirMode = 0o750
 )
@@ -164,10 +168,44 @@ func (d *folder) list() ([]fs.DirEntry, error) {
 	return entries, fileError("list the folder", err)
 }
 
+// checkWritable refuses a file of the database that this process cannot write. SQLite would open it
+// only to read, say nothing, and fail at the first change. It leaves out a file that restrict will
+// give the mode fileMode, or refuse. Like readHeader, it opens the file: see prepareFiles.
+func (d *folder) checkWritable(name string, info fs.FileInfo) error {
+	if info.Mode().Perm()&othersMode != 0 {
+		return nil
+	}
+	f, err := d.root.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("%w; the user of the service must be able to write %s. No data was changed",
+			fileError("open a file to write", err), name)
+	}
+	return fileError("close a file", f.Close())
+}
+
+// probeFile is the file that explain writes. Its name ends in tmpSuffix.
+const probeFile = databaseFile + ".probe"
+
+// explain adds to an error that SQLite gave for a file, when the store could not open, the one that the
+// system gives to who writes in the folder now. The text of SQLite has only a number, also when the
+// disk is full: it is so when there is no room for the index of the write-ahead log, its first write.
+func (d *folder) explain(err error) error {
+	if primaryCode(err) == sqlite3.SQLITE_OK || !errors.Is(err, ErrIO) {
+		return err
+	}
+	const name, size = probeFile + tmpSuffix, 32 << 10 // the size of that index
+	cause := d.create(name, make([]byte, size))
+	_ = d.root.Remove(name)
+	if cause == nil {
+		return err // the cause is another one
+	}
+	return fmt.Errorf("a test write in the data folder failed too: %w; the first error was: %w", cause, err)
+}
+
 // restrict gives a file of the store the mode fileMode if the group or the other users have
 // any access to it, and returns whether they had.
 func (d *folder) restrict(name string, info fs.FileInfo) (bool, error) {
-	if info.Mode().Perm()&0o077 == 0 {
+	if info.Mode().Perm()&othersMode == 0 {
 		return false, nil
 	}
 	if err := d.root.Chmod(name, fileMode); err != nil {

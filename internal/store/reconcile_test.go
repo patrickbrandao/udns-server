@@ -621,30 +621,38 @@ func madeBatch(version Version, seq uint64, changes ...Change) Batch {
 	return Batch{BatchInfo: BatchInfo{Origin: version.Server, Seq: seq, Author: "x", Source: "x", Time: testStart, Version: version}, Changes: changes}
 }
 
-// A server with a defect makes each change of an item under an older creation than the one before, so
-// that none takes the place of another. The reserve stops at its limit, and says so; nothing is
-// refused, and every order leaves the same, also after deletions void the newest ones.
-func TestReserveHasLimit(t *testing.T) {
-	const changes = maxReserve + 100
-	zone := name(testZone)
-	key := RRsetKey(zone, name("www."+testZone), dns.TypeA)
+// crossedChanges returns changes of one set, each newer than the one before and under an older
+// creation of the zone, so that none takes the place of another: only a server with a defect makes them.
+func crossedChanges(changes int) (out []Batch) {
 	start := milliseconds(testStart)
-	var all []Batch
-	for i := range uint64(changes) {
-		all = append(all, madeBatch(Version{Time: start + i, Server: 5}, i+1, Change{Key: key, Op: OpPut, Created: Creations{Zone: Version{Time: start - 10 - i, Server: 5}},
-			Value: Value{Raw: &RawRRset{TTL: uint32(i), Data: [][]byte{{192, 0, 2, 1}}}}}))
+	for i := range uint64(changes) { //nolint:gosec // G115: positive
+		out = append(out, crossedChange(i+1, start-10-i))
 	}
-	// The first deletion voids the three newest ones, and the second one all but the ten oldest, which
-	// had no place in the reserve.
-	for i, kept := range []uint64{changes - 3, 10} {
-		all = append(all, madeBatch(Version{Time: start - 9 - kept, Server: 6}, uint64(i)+1,
-			Change{Key: ZoneKey(zone), Op: OpDelete, Created: Creations{Zone: Version{Time: 1, Server: 6}}}))
-	}
+	return out
+}
 
+// crossedChange is the change number n, the time of its version being n-1 after the start.
+func crossedChange(n, created uint64) Batch {
+	key := RRsetKey(name(testZone), name("www."+testZone), dns.TypeA)
+	return madeBatch(Version{Time: milliseconds(testStart) + n - 1, Server: 5}, n, Change{Key: key, Op: OpPut, Created: Creations{Zone: Version{Time: created, Server: 5}},
+		Value: Value{Raw: &RawRRset{TTL: uint32(n), Data: [][]byte{{192, 0, 2, 1}}}}}) //nolint:gosec // G115: a few
+}
+
+// deletionKeeping is a deletion that voids all the crossed changes but the oldest ones, which are so many.
+func deletionKeeping(seq, kept uint64) Batch {
+	return madeBatch(Version{Time: milliseconds(testStart) - 9 - kept, Server: 6}, seq,
+		Change{Key: ZoneKey(name(testZone)), Op: OpDelete, Created: Creations{Zone: Version{Time: 1, Server: 6}}})
+}
+
+// The reserve stops at its limit, and says so; nothing is refused, and every order leaves the same, also
+// after deletions void the newest changes.
+func TestReserveHasLimit(t *testing.T) {
 	s := newServer(t)
+	// With the limit of the program, once.
+	const changes = maxReserve + 3
 	crowded := 0
-	s.replayed(t, all[:changes], func(_ *txn, r Result) {
-		if len(r.Crowded) > 1 || len(r.Crowded) == 1 && r.Crowded[0] != key {
+	s.replayed(t, crossedChanges(changes), func(_ *txn, r Result) {
+		if len(r.Crowded) > 1 || len(r.Crowded) == 1 && r.Crowded[0] != RRsetKey(name(testZone), name("www."+testZone), dns.TypeA) {
 			t.Errorf("batch %d: %v", r.Seq, r.Crowded)
 		}
 		crowded += len(r.Crowded)
@@ -657,36 +665,31 @@ func TestReserveHasLimit(t *testing.T) {
 	if crowded != changes-maxReserve-1 {
 		t.Errorf("%d warnings", crowded)
 	}
+
+	// The first deletion voids the three newest ones, and the second one all but the ten oldest, which
+	// had no place in the reserve.
+	s.maxReserve = 12
+	const few = 30
+	all := append(crossedChanges(few), deletionKeeping(1, few-3), deletionKeeping(2, 10))
 	random := sequence{seed: newSeed(t)}
 	for _, deletions := range []int{0, 1, 2} {
-		group := all[:changes+deletions]
-		want := expected(t, group, maxReserve)
+		group := all[:few+deletions]
+		want := expected(t, group, s.maxReserve)
 		reversed, shuffled := slices.Clone(group), slices.Clone(group)
 		slices.Reverse(reversed)
 		random.shuffle(shuffled)
 		for what, order := range map[string][]Batch{"in order": group, "reversed": reversed, "shuffled": shuffled} {
-			s.replay(t, order, func(tx *txn) {
-				got, err := s.dump(tx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if diff := difference(state(got), want); diff != "" {
-					t.Errorf("%d deletions, %s: %s", deletions, what, diff[:min(len(diff), 2000)])
-				}
-			})
+			s.replayIs(t, fmt.Sprintf("%d deletions, %s", deletions, what), order, want)
 		}
 	}
 
 	// What comes back no longer has its private part, and asks for it.
 	s.maxReserve = 1
-	secret := Key{Kind: KindDNSSECKey, Zone: zone, ID: "k1"}
-	var made []Batch
-	for i := range uint64(3) {
-		made = append(made, madeBatch(Version{Time: start + i, Server: 7}, i+1, Change{Key: secret, Op: OpPut, Value: Value{Data: []byte(`{}`)},
-			Created: Creations{Zone: Version{Time: start - 10 - i, Server: 7}}, Private: Private(fmt.Sprint("key ", i))}))
-	}
+	start := milliseconds(testStart)
+	secret := Key{Kind: KindDNSSECKey, Zone: name(testZone), ID: "k1"}
+	made := crossedSecrets(secret)
 	s.receive(t, made...)
-	if r := s.receive(t, all[changes+1], madeBatch(Version{Time: start - 10, Server: 4}, 1, Change{Key: ZoneKey(zone), Op: OpDelete, Created: Creations{Zone: Version{Time: 1}}})); len(r.Crowded) > 0 {
+	if r := s.receive(t, all[few+1], madeBatch(Version{Time: start - 10, Server: 4}, 1, Change{Key: ZoneKey(name(testZone)), Op: OpDelete, Created: Creations{Zone: Version{Time: 1}}})); len(r.Crowded) > 0 {
 		t.Errorf("after the deletion: %v", r.Crowded)
 	}
 	if got := s.missing(t); !slices.Equal(got, []Version{made[0].Version}) || s.marks(t) != [2]int{1, 0} {
@@ -694,6 +697,132 @@ func TestReserveHasLimit(t *testing.T) {
 	}
 	if r := s.receive(t, made[0]); !r.Known || !slices.Equal(r.Changed, []Key{secret}) || len(s.missing(t)) != 0 {
 		t.Errorf("the batch again: %+v", r)
+	}
+}
+
+// replayIs fails unless the batches, in this order, leave what the rules say.
+func (s *server) replayIs(t *testing.T, what string, order []Batch, want map[string]string) {
+	t.Helper()
+	s.replay(t, order, func(tx *txn) {
+		got, err := s.dump(tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := difference(state(got), want); diff != "" {
+			t.Errorf("%s: %s", what, diff[:min(len(diff), 2000)])
+		}
+	})
+}
+
+// crossedSecrets returns three changes as the ones of crossedChanges, of an item with a private part.
+func crossedSecrets(k Key) (out []Batch) {
+	start := milliseconds(testStart)
+	for i := range uint64(3) {
+		out = append(out, madeBatch(Version{Time: start + i, Server: 7}, i+1, Change{Key: k, Op: OpPut, Value: Value{Data: []byte(`{}`)},
+			Created: Creations{Zone: Version{Time: start - 10 - i, Server: 7}}, Private: Private(fmt.Sprint("key ", i+1))}))
+	}
+	return out
+}
+
+// A change that takes the place of some in a full reserve leaves room in it, and what had not fit comes
+// back, without reading the rest of the history of the item.
+func TestReserveRefilledByChange(t *testing.T) {
+	s := newServer(t)
+	s.maxReserve = 2
+	start := milliseconds(testStart)
+	// The reserve has the fourth and the third; the second and the first do not fit. The one in late is
+	// between these two, and under the same creation as the second, so that it never has an effect, but only
+	// who reads the second one knows. The last one takes the place of the third, the fourth and the fifth.
+	all := crossedChanges(5)
+	late := madeBatch(Version{Time: start + 1, Server: 4}, 1, all[1].Changes[0])
+	last := crossedChange(6, start-12)
+	all = append(all, late, last)
+	want := expected(t, all, s.maxReserve)
+	for _, b := range all[:2] {
+		if key := "reserve " + b.Changes[0].Key.String() + " " + b.Version.String(); want[key] == "" {
+			t.Fatalf("the case is another one: %v is not in reserve", b.Version)
+		}
+	}
+	reversed := slices.Clone(all)
+	slices.Reverse(reversed)
+	s.replayIs(t, "in order", all, want)
+	s.replayIs(t, "reversed", reversed, want)
+
+	displaced := func(want int) {
+		t.Helper()
+		if got := queryInt(t, s.Store, "SELECT count(*) FROM change WHERE displaced = 1"); got != want {
+			t.Errorf("%d changes may have to come back, want %d", got, want)
+		}
+	}
+	s.receive(t, all[:6]...)
+	displaced(3)
+	copied := newServer(t)
+	copied.maxReserve = s.maxReserve
+	copied.receive(t, all[:6]...)
+	s.receive(t, last)
+	displaced(0) // none of them is read again
+	if got := queryInt(t, s.Store, "SELECT count(*) FROM reserve"); got != 2 {
+		t.Errorf("%d in reserve", got)
+	}
+	// Only the ones with the mark are read, however long the history is.
+	mustExec(t, copied.Store, "UPDATE change SET displaced = 0")
+	copied.receive(t, last)
+	if got := queryInt(t, copied.Store, "SELECT count(*) FROM reserve"); got != 0 {
+		t.Errorf("%d came back from changes without the mark", got)
+	}
+}
+
+// A batch that comes again with its private parts gives them to what it put, and not to the older and
+// the newer versions of the same item that wait for their own.
+func TestPrivateGoesToItsVersion(t *testing.T) {
+	s := newServer(t)
+	key := Key{Kind: KindDNSSECKey, Zone: name(testZone), ID: "k1"}
+	whole := crossedSecrets(key) // the last one is the value of the item, and the others are in reserve
+	for _, b := range whole {
+		b.Changes = slices.Clone(b.Changes)
+		b.Changes[0].Private, b.Changes[0].PrivateOmitted = nil, true
+		s.receive(t, b)
+	}
+	waiting := []Version{whole[0].Version, whole[1].Version, whole[2].Version}
+	for _, i := range []int{1, 0, 2} {
+		if r := s.receive(t, whole[i]); !r.Known || !slices.Equal(r.Changed, []Key{key}) {
+			t.Errorf("batch %d again: %+v", i, r)
+		}
+		waiting = slices.DeleteFunc(waiting, func(v Version) bool { return v == whole[i].Version })
+		// Zero is no limit, as in the other lists.
+		if got, err := s.MissingPrivate(t.Context(), Version{}, 0); err != nil || !slices.Equal(got, waiting) {
+			t.Errorf("after batch %d, missing %v, want %v: %v", i, got, waiting, err)
+		}
+	}
+	sent, err := s.Batches(t.Context(), whole[0].Origin, 0, 0)
+	if err != nil || len(sent) != len(whole) {
+		t.Fatalf("%d batches: %v", len(sent), err)
+	}
+	for i, b := range sent {
+		if got, want := b.Changes[0].Private.Reveal(), whole[i].Changes[0].Private.Reveal(); string(got) != string(want) {
+			t.Errorf("batch %d has the private part of another one", i)
+		}
+	}
+}
+
+// An edit may also leave more in reserve than fits, when the zone here is older than the one of the
+// changes that came.
+func TestEditSaysCrowded(t *testing.T) {
+	s := newServer(t)
+	s.commit(t, newZone(testZone)...)
+	s.maxReserve = 1
+	at := milliseconds(testStart)
+	www := rr(testZone, "www", dns.TypeA, "192.0.2.1")
+	for i := range uint64(2) { // of a creation of the zone that did not come yet
+		s.receive(t, madeBatch(Version{Time: at + 100 + i, Server: 5}, i+1, Change{Key: www.Key, Op: OpPut, Value: www.Value,
+			Created: Creations{Zone: Version{Time: at + 50 - i, Server: 5}}}))
+	}
+	r, err := s.after(time.Second).tryCommit(t.Context(), www)
+	if err != nil || !slices.Equal(r.Crowded, []Key{www.Key}) {
+		t.Errorf("crowded: %v %v", r.Crowded, err)
+	}
+	if r, err = s.tryCommit(t.Context(), www); err != nil || len(r.Crowded) != 0 {
+		t.Errorf("crowded again: %v %v", r.Crowded, err)
 	}
 }
 
@@ -713,7 +842,8 @@ func TestSmallReserveInEveryOrder(t *testing.T) {
 		return Version{Time: milliseconds(testStart) + uint64(n), Server: ServerID(1 + random.below(3))} //nolint:gosec // G115: positive
 	}
 	crowded := 0
-	for group := range groups {
+	// More groups, if chance did not fill any reserve in these.
+	for group := 0; group < groups || crowded == 0 && group < 10*groups; group++ {
 		s.maxReserve = 1 + random.below(3)
 		size := 12 + random.below(14)
 		var all []Batch
@@ -783,7 +913,7 @@ func TestSmallReserveInEveryOrder(t *testing.T) {
 		}
 	}
 	t.Logf("%d groups: %d changes beyond the limit", groups, crowded)
-	if !raceEnabled && crowded == 0 {
+	if crowded == 0 {
 		t.Error("no reserve was full")
 	}
 }
@@ -840,6 +970,17 @@ func TestUndone(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("an edit", r, "")
+
+	// A deletion does not void a creation newer than it, whoever knew of which.
+	f, g := newServer(t), newServer(t)
+	old := create(f)
+	g.receive(t, old)
+	newest = create(newServer(t).after(time.Minute))
+	f.receive(t, newest)
+	check("a deletion older than the creation", f.receive(t, remove(g.after(time.Second))), "")
+	if got := f.created(t, Key{Kind: KindPermission, Zone: zone.Zone, Account: "ana"}); got != (Creations{newest.Version, newest.Version}) {
+		t.Errorf("the creations after it: %v", got)
+	}
 }
 
 // A set that the deletion of its zone took away is marked in the history if who deleted the zone did not
@@ -874,6 +1015,19 @@ ana web [put rrset known.example.com. is 192.0.2.1]`
 			t.Fatal(err)
 		}
 		expect(t, "history", historyText(history), want)
+	}
+	// What it had seen counts only the content of the zone, and so nothing says whether it knew of the
+	// TSIG keys and the permissions. No mark is better than one on what it knew.
+	single := newServer(t)
+	account := Key{Kind: KindAccount, Account: "ana"}
+	tsig, permission := Key{Kind: KindTSIGKey, Zone: zone.Zone, Account: "ana", ID: "k1"}, Key{Kind: KindPermission, Zone: zone.Zone, Account: "ana"}
+	single.commit(t, append(newZone(testZone), data(account, `{}`, ""))...)
+	single.after(time.Second).commit(t, host("known", 1))
+	single.after(time.Second).commit(t, data(tsig, `{}`, "x"), data(permission, `{}`, ""))
+	single.after(time.Second).commit(t, data(zone, "", ""))
+	known, err := single.History(t.Context(), HistoryQuery{Kinds: []Kind{KindZone, KindRRset, KindTSIGKey, KindPermission}, Zone: zone.Zone})
+	if err != nil || len(known) != 4 || strings.Contains(historyText(known), "overridden") {
+		t.Errorf("what the deletion knew: %s %v", historyText(known), err)
 	}
 	// A server of a version that does not say what it had seen: nothing is marked for it.
 	mustExec(t, b.Store, "UPDATE change SET seen = zeroblob(16)")

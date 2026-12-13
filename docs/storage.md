@@ -22,6 +22,9 @@ folder itself may be one.
 The data folder must be on a local file system. Network file systems often lack the locks and the shared memory files
 that SQLite needs, and the server refuses to start when it notices that.
 
+The server must be able to write these files and the folder. If it cannot write `udns.db`, `udns.db-wal` or
+`udns.db-shm`, it refuses to start, says which one and why (`permission denied`, for instance), and changes nothing.
+
 ## Durability
 
 A change is confirmed only after it is on disk: the database uses the write-ahead log of SQLite with
@@ -31,6 +34,11 @@ transaction whole or absent, and confirmed ones are kept, as long as the disk ho
 When the disk is full, the change is refused with an error and nothing of it is kept, what was confirmed stays readable,
 and writing works again once there is space, without a restart. A migration whose copy does not fit is refused before it
 changes the database.
+
+When the server cannot start because SQLite could not use a file, the store tries to write a small file in the data
+folder, removes it, and adds the error of the system, if there is one. `no space left for the database` then means that
+the disk, or the quota of the user, is full: after a crash, even reading needs 32 KB for the index of the log. Free some
+space and start the server again: nothing was lost.
 
 When the disk fails while a change is being confirmed (an input/output error, also in the `fsync`), nobody can tell
 whether the change is on disk:
@@ -96,8 +104,9 @@ which the changes arrive. The other rules follow from this one:
 
 A change that lost is kept in reserve while a deletion that has not arrived yet could void the one that won, and not it.
 Servers that work well need at most one for each server that changed the item. The limit is 256 for each item; beyond it
-the oldest ones leave, the result of the batch says which item it was, and nothing is refused. It means that a server of
-the group has a defect: the author and the origin in the history of the item tell which one.
+the oldest ones leave, the result of the batch or of the edit says which item it was, and nothing is refused. They come
+back from the batches kept once there is room. It means that a server of the group has a defect: the author and the
+origin in the history of the item tell which one.
 
 The serial of the SOA record is the time of the newest version of the zone, in seconds since 1970. It never goes back,
 also after the zone is deleted and created again. The one typed in the record is ignored.
@@ -201,10 +210,13 @@ also works, but it replaces the set in every server.
 
 The batches kept are the history: who made each change, where from, when, the value before and the one after. A change
 that lost to one made elsewhere at the same time is marked, also when that one is the deletion, or the new creation, of
-its zone or account. The deletion of a zone says what was the newest change of the zone that its server knew, and what
-is newer than that is marked. An older change that had not reached that server either is not: the history cannot tell it
-from the ones that it knew. Restoring is a new change with an old value, so the history is never rewritten. The sets of a
-deleted zone are kept too, to show or restore the zone as it was.
+its zone or account. The deletion of a zone says what was the newest change of its content (the zone itself, its sets of
+records and its DNSSEC keys) that its server knew, and the content that is newer than that is marked. An older change
+that had not reached that server either is not: the history cannot tell it from the ones that it knew. Nor can it for
+TSIG keys and permissions, which are not content and so have no such mark: if a zone was deleted while other servers
+were apart, look in the history for the ones made in them. They are marked when the zone or the account that they were
+made in was created without that server knowing of it, or deleted before. Restoring is a new change with an old value,
+so the history is never rewritten. The sets of a deleted zone are kept too, to show or restore the zone as it was.
 
 Keys, hashes of passwords and tokens, and e-mail addresses are never in the history, not even encrypted: they are only
 in the item, encrypted with the master key, and go away with it. They cannot be restored from the history.
