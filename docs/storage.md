@@ -46,13 +46,24 @@ look before making it again.
 ## Changes, versions and batches
 
 Every change, from any interface, is made in a batch: from 1 to 1000 items and at most 1 MB, counting the previous
-values. All of it is written, or nothing. Each item has a version of its own: a zone, a set of records with the same
-name and type, an account, a permission, a token, a key, a server.
+values. An item alone has at most 511 KB, so that an edit of it always fits. All of a batch is written, or nothing. Each
+item has a version of its own: a zone, a set of records with the same name and type, an account, a permission, a token,
+a key, a server.
 
 A version is the time of the change, a counter and the identity of the server that made it, and it is always newer than
 any version that this server has seen. So a server whose clock is wrong does not make later changes be ignored, but keep
-the clocks right with NTP: signatures depend on them. A batch received from a server more than 10 seconds ahead is
-accepted and reported.
+the clocks right with NTP: signatures depend on them.
+
+| Version of a batch received, against the clock of this server | What happens |
+|---|---|
+| up to 10 seconds ahead, or behind | it is applied |
+| more than 10 seconds ahead | it is applied and reported |
+| more than 24 hours ahead | it waits, and is reported: `the batch is more than 24 hours ahead of the clock of this server` |
+
+While a batch waits, the next ones made in the same server wait too, and the ones of the other servers do not. Nothing
+is lost: correct the clock that is wrong. If it is the one of this server, the batches go in as soon as it is right. If
+it is the one of the other server, what that server made meanwhile has a wrong version that no correction changes: if
+it is years ahead, remove that server from the group and let it start again without data, as a new one.
 
 An edit says which version of each item it was made over. If one of them changed meanwhile, the whole edit is refused,
 with the current values.
@@ -60,10 +71,14 @@ with the current values.
 When servers change the same item apart from each other, the newest version stays in all of them, whatever the order in
 which the changes arrive. The other rules follow from this one:
 
-- **Deleting a zone or an account** deletes what belongs to it and is older. A change of the zone itself, made in a
-  server that did not know of the deletion yet, does not bring it back. Creating it again starts from nothing, also
-  when changes of the old one arrive later. When two servers create the same zone at the same time, the sets of both
-  stay.
+- **Deleting a zone or an account** deletes what belongs to it. Each change says on which creation of the zone and of
+  the account it was made, so what a server does on the old one without knowing of the deletion, however late, has no
+  effect: it does not bring a deleted zone back, and a token made for a deleted account is worth nothing in a new
+  account of the same name.
+- **Creating it again** starts from nothing. If two servers do it at the same time, the newest of the two new ones stays,
+  whole, and the other one goes.
+- **Two servers that create the same zone at the same time**, when it was never deleted: the sets of both stay. The same
+  goes for accounts.
 - **A CNAME and other types at the same name**, created in different servers: the CNAME stays active if it is newer
   than all the others; if not, it is the one that becomes inactive. Inactive sets are kept, and come back when the
   active one is deleted. A single server refuses to create this.
@@ -75,6 +90,28 @@ The serial of the SOA record is the time of the newest version of the zone, in s
 also after the zone is deleted and created again. The one typed in the record is ignored.
 
 Names are kept in lower case.
+
+### Private parts on the way
+
+The keys, the hashes of passwords and tokens, and the e-mail addresses go from server to server in the batches, but each
+server only keeps the ones of the current version of each item. So a server that passes on an old batch of another one
+may not have them any more. The batch then says that they were left out, and the server that receives it knows that the
+item has a private part that has not arrived: it does not use the item to sign or to authenticate, and refuses to edit
+it, unless the edit gives a new private part or deletes the item:
+
+```
+the private part of the item has not arrived from the other servers yet; wait for it, or give a new one
+```
+
+This ends by itself as soon as the newer version of the item arrives, or the same batch from a server that still has the
+private part. If it lasts while all the servers are connected, no server has it any more: give a new one.
+
+### Two servers with one identity
+
+The error `another server has batches with the identity of this one` means that two servers run with the same identity,
+or that the data folder of this one is an old copy put back by hand. The server goes on answering and taking edits, but
+the others refuse what it does. Stop it, move its data folder away and let it start again without data: it gets a new
+identity, and the data from the other servers. Never copy a data folder to make another server.
 
 ## Zones in memory
 
@@ -126,8 +163,9 @@ also works, but it replaces the set in every server.
 ## History
 
 The batches kept are the history: who made each change, where from, when, the value before and the one after. A change
-that lost to one made elsewhere at the same time is marked. Restoring is a new change with an old value, so the
-history is never rewritten. The sets of a deleted zone are kept too, to show or restore the zone as it was.
+that lost to one made elsewhere at the same time is marked, also when that one is the deletion, or the new creation, of
+its zone or account. Restoring is a new change with an old value, so the history is never rewritten. The sets of a
+deleted zone are kept too, to show or restore the zone as it was.
 
 Keys, hashes of passwords and tokens, and e-mail addresses are never in the history, not even encrypted: they are only
 in the item, encrypted with the master key, and go away with it. They cannot be restored from the history.

@@ -14,7 +14,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Storage of zones, sets of records, accounts, permissions, tokens, keys and servers, not used by `serve` yet: changes in
   batches written whole or not at all, a version for each item that a wrong clock does not break, refusal of an edit
   over an old version with the current values, history with the previous values and without any secret, zones as they
-  were at any instant of it, and the same result in every server whatever the order in which batches arrive.
+  were at any instant of it, and the same result in every server whatever the order in which batches arrive. What is done
+  on a zone or an account that another server has deleted has no effect on a new one of the same name. A key or the hash
+  of a password that is still on the way from another server is known to be missing, and no edit loses it. A batch more
+  than 24 hours ahead of the clock waits. `docs/storage.md` has the rules.
 - Zones in memory made from the database, not used by `serve` yet: each change is in the answers whole or not at all,
   right after it is on disk. An edit is refused only for the problems that it makes in the zone; the ones left by
   simultaneous edits of other servers are returned as warnings.

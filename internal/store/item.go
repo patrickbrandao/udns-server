@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"regexp"
 	"strings"
@@ -91,8 +93,11 @@ func (k Key) String() string {
 	return strings.Join(parts, " ")
 }
 
-// zoneKey returns the key of the zone that the item belongs to, or is.
+// zoneKey returns the key of the zone that the item belongs to, or is, and accountKey the one of
+// the account.
 func (k Key) zoneKey() Key { return Key{Kind: KindZone, Zone: k.Zone, View: k.View} }
+
+func (k Key) accountKey() Key { return Key{Kind: KindAccount, Account: k.Account} }
 
 // owners returns the keys of the items that this one belongs to.
 func (k Key) owners() []Key {
@@ -105,7 +110,7 @@ func (k Key) owners() []Key {
 		out = append(out, k.zoneKey())
 	}
 	if f.account {
-		out = append(out, Key{Kind: KindAccount, Account: k.Account})
+		out = append(out, k.accountKey())
 	}
 	return out
 }
@@ -331,11 +336,30 @@ func splitRRset(b []byte) (raw RawRRset, ok bool) {
 }
 
 // Private is the part of an item that must never be in the history, in an answer or in a log:
-// the key of TSIG or DNSSEC, the hash of a password or of a token, an e-mail address.
+// the key of TSIG or DNSSEC, the hash of a password or of a token, an e-mail address. However it is
+// printed or encoded, also inside another value, what comes out is hiddenPrivate. Only Reveal gives
+// the content.
 type Private []byte
 
+const hiddenPrivate = "[private]"
+
+// Reveal returns the content, for who uses it and for the messages to the other servers, which go
+// in an encrypted channel (specs/008). It must go nowhere else.
+func (p Private) Reveal() []byte { return p }
+
 // Format writes the same for every private part, whatever the verb.
-func (Private) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte("[private]")) }
+func (Private) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(hiddenPrivate)) }
+
+// LogValue does the same in log/slog.
+func (Private) LogValue() slog.Value { return slog.StringValue(hiddenPrivate) }
+
+// MarshalText does the same in JSON and in the other encodings that take a text.
+func (Private) MarshalText() ([]byte, error) { return []byte(hiddenPrivate), nil }
+
+// UnmarshalText always fails: otherwise what MarshalText wrote would be read as a private part.
+func (*Private) UnmarshalText([]byte) error {
+	return errors.New("a private part is not read from a text; see Private.Reveal")
+}
 
 // privateRef ties the encrypted private part to its item.
 func (k Key) privateRef() secretRef {

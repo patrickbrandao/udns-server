@@ -17,6 +17,9 @@ const (
 	// MaxBatchSize is the largest size of a batch: of the keys, the new values, the private
 	// parts and the previous values of all its changes, in the form the database keeps.
 	MaxBatchSize = 1 << 20
+	// MaxItemSize is the largest size of the value of an item with its private part. An edit of the
+	// item has two of them, the new one and the previous one, and always fits a batch.
+	MaxItemSize = 511 << 10
 
 	// maxSequence is the last number that JSON carries exactly in every language.
 	maxSequence = 1<<53 - 1
@@ -28,6 +31,7 @@ var (
 	ErrNoItems      = errors.New("the batch has no items")
 	ErrTooManyItems = fmt.Errorf("the batch has more than %d items", MaxBatchItems)
 	ErrBatchSize    = errors.New("the batch is larger than 1 MB; split it into smaller ones")
+	ErrItemSize     = errors.New("the item is larger than 511 KB")
 	ErrRepeated     = errors.New("the same item is twice in the batch")
 	ErrKind         = errors.New("unknown kind of item")
 	ErrKeyFields    = errors.New("the identifier has a field that this kind of item does not have")
@@ -39,11 +43,13 @@ var (
 	ErrData         = errors.New("the value is not a JSON object")
 	ErrRecordSize   = errors.New("the data of a record is longer than 65535 bytes")
 	ErrPrivate      = errors.New("this kind of item, or of change, has no private part")
+	// ErrPrivateMissing is not only of an edit: see Store.Private.
+	ErrPrivateMissing = errors.New("the private part of the item has not arrived from the other servers yet; " +
+		"wait for it, or give a new one")
 
 	ErrTypeOfServer = errors.New("records of this type are made by the server")
 	ErrNotEditable  = errors.New("records of this type cannot be created")
-	// ErrZoneNeeds is a rule of the batch itself, which every server has to refuse or none: a
-	// zone comes with a SOA and an NS, and nobody deletes them.
+	// ErrZoneNeeds: an edit creates a zone with its SOA and its NS, and never deletes them.
 	ErrZoneNeeds = errors.New("a zone needs a SOA and at least one NS at its top")
 
 	ErrOwnerDeleted = errors.New("the zone or the account of the item is deleted in the same batch")
@@ -160,9 +166,15 @@ type Change struct {
 	Key   Key
 	Op    Op
 	Value Value // zero in OpDelete
-	// Private is empty when the item has none, and in the batches of Store.Batches when a newer
-	// change of the same item is known: whoever has this batch will have that one too.
+	// Created says on which creation of its zone and of its account the origin made the change. In
+	// the creation of one of them, and of what comes with it, it is the version of the batch itself.
+	Created Creations
 	Private Private
+	// PrivateOmitted means that the change has a private part that is not in Private. It is never
+	// in the history; in the batches of Store.Batches, it is left out when this server no longer has
+	// it, because it knows of a newer change, or never had it. It must go on to the other servers:
+	// without it, they would take the item for one without a private part.
+	PrivateOmitted bool
 	// Previous is the value that the item had in the origin, and PreviousVersion the last version
 	// that the origin knew of it, also when that one deleted it, or deleted what it belonged to.
 	Previous        Value
@@ -183,10 +195,11 @@ type preparedChange struct {
 }
 
 // prepare checks a batch, in itself only: every server has to come to the same answer about a
-// batch of another one, whatever it holds. In a batch of another server, it refuses only what no
-// version of the program makes. A set that this version does not accept is no reason to refuse
-// the batch, which would keep the servers apart: see Value.Rejected. For an edit of this server,
-// it is.
+// batch of another one, whatever it holds. In a batch of another server, it refuses only what
+// specs/008 lists, "Quem vence": what cannot be read, sizes, repeated items, an invalid identity,
+// sequence or version, and unknown kinds and operations. What the batch would leave in a zone or
+// an account is no reason, which would keep the servers apart: a set that this version does not
+// accept, for instance, has Value.Rejected. For an edit of this server, it is.
 func (s *Store) prepare(b Batch, edit bool) ([]preparedChange, error) {
 	switch {
 	case len(b.Changes) == 0:
@@ -219,17 +232,23 @@ func (s *Store) prepare(b Batch, edit bool) ([]preparedChange, error) {
 			len(p.value) + len(p.Private) + len(p.previous)
 		out[i] = p
 	}
-	if size > MaxBatchSize {
+	if size > MaxBatchSize && !errors.Is(errs.err(), ErrItemSize) { // splitting the batch would not help
 		return nil, invalidBatch(ErrBatchSize)
 	}
 	for _, p := range out {
+		if !edit {
+			if !p.Created.valid(p.Key, p.Op, b.Version, ops) {
+				errs.add(p, "", ErrHeader)
+			}
+			continue
+		}
 		for _, owner := range p.Key.owners() {
 			if ops[owner] == OpDelete {
 				errs.add(p, "", ErrOwnerDeleted)
 				break
 			}
 		}
-		if p.Key.Kind == KindZone && (p.Op == OpCreate || p.Op == OpRecreate) {
+		if p.Key.Kind == KindZone && p.Op.creates() {
 			top := p.Key
 			top.Kind, top.Name = KindRRset, top.Zone
 			soa, ns := top, top
@@ -242,8 +261,29 @@ func (s *Store) prepare(b Batch, edit bool) ([]preparedChange, error) {
 	return out, errs.err()
 }
 
+func (op Op) creates() bool { return op == OpCreate || op == OpRecreate }
+
+// valid reports whether a server could have made, in a batch with this version and these
+// operations, a change of the item k under the creations c: they are older than the batch, unless
+// they are in it.
+func (c Creations) valid(k Key, op Op, version Version, ops map[Key]Op) bool {
+	one := func(has bool, created Version, owner Key) bool {
+		switch {
+		case !has:
+			return created.IsZero()
+		case k == owner && op.creates():
+			return created == version
+		case created == version:
+			return ops[owner].creates()
+		default:
+			return !created.IsZero() && created.Less(version)
+		}
+	}
+	return one(kinds[k.Kind].zone, c.Zone, k.zoneKey()) && one(kinds[k.Kind].account, c.Account, k.accountKey())
+}
+
 // changeFixedSize stands for the fields of a change that are always there.
-const changeFixedSize = 64
+const changeFixedSize = 96
 
 // prepareChange checks one change, and fills what the database keeps of it.
 func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (field string, err error) {
@@ -263,13 +303,14 @@ func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (fi
 	if (p.Op == OpDelete) != p.Value.IsZero() {
 		return "value", ErrOperation
 	}
-	if len(p.Private) > 0 && (p.Op == OpDelete || p.Key.Kind == KindRRset) {
+	if (len(p.Private) > 0 || p.PrivateOmitted) && (p.Op == OpDelete || p.Key.Kind == KindRRset) ||
+		len(p.Private) > 0 && p.PrivateOmitted {
 		return "private", ErrPrivate
 	}
 	if !p.PreviousVersion.Less(version) {
 		return "", ErrHeader
 	}
-	if p.Op == OpDelete && p.Key.Kind == KindRRset && p.Key.Name.Equal(p.Key.Zone) &&
+	if edit && p.Op == OpDelete && p.Key.Kind == KindRRset && p.Key.Name.Equal(p.Key.Zone) &&
 		(p.Key.Type == dns.TypeSOA || p.Key.Type == dns.TypeNS) {
 		return "", ErrZoneNeeds
 	}
@@ -280,6 +321,9 @@ func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (fi
 	}
 	if p.value, err = p.Value.encode(p.Key); err != nil {
 		return "value", err
+	}
+	if len(p.value)+len(p.Private) > MaxItemSize {
+		return "value", ErrItemSize
 	}
 	if p.previous, err = p.Previous.encode(p.Key); err != nil {
 		return "previous", err

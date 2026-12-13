@@ -13,6 +13,19 @@ import (
 // identity is in use twice, as after an old copy of its data folder is put back by hand.
 var ErrSequence = errors.New("two batches of the same server do not agree; its identity may be in use twice")
 
+// ErrIdentity: another server has a batch with the identity of this one that this one did not make.
+// Two servers have the same identity, or the data folder of this one is an old copy put back by
+// hand. Nothing is mixed, and the edits made here go on; but the other servers may refuse them with
+// ErrSequence until this server starts again without data, with a new identity, and gets a copy from them.
+var ErrIdentity = errors.New("another server has batches with the identity of this one; its identity is in use twice, " +
+	"or its data folder is an old copy")
+
+// ErrTooFarAhead: the batch is right, but its version is more than 24 hours ahead of the clock of
+// this server. It is not applied for now, and changes nothing: the caller tells the operator and
+// tries again later. The next ones of the same server are after it, and wait too; the ones of other
+// servers do not. The clock of one of the two servers is wrong.
+var ErrTooFarAhead = errors.New("the batch is more than 24 hours ahead of the clock of this server, and has to wait")
+
 // Result says what a batch changed in this server.
 type Result struct {
 	BatchInfo
@@ -28,7 +41,8 @@ type Result struct {
 	// the edit, left by simultaneous edits of other servers: the user should repair them. After
 	// Apply, all of them are new. Store.Problems has the rest.
 	Warnings []ZoneProblem
-	// Known: the batch had been received before, and nothing changed.
+	// Known: the batch had been received before. It changes nothing, unless it brings a private part
+	// that had been left out; see Change.PrivateOmitted. Changed has the items that were waiting for it.
 	Known bool
 	// Ahead is how far the version of the batch is ahead of the local clock, when it is more
 	// than 10 seconds: the clock of one of the servers is wrong. Otherwise it is zero.
@@ -37,12 +51,14 @@ type Result struct {
 
 // Apply records a batch made by another server, whole or not at all. What remains after a group
 // of batches depends neither on their order nor on how many times each one comes: for each item,
-// the newest version stays, and what belongs to a zone or an account is void if older than its
-// deletion. An item of the batch may so lose to a newer version already here.
+// the newest version stays, among the ones made on a zone and an account that were not deleted
+// nor created again since: see Change.Created. An item of the batch may so lose to a newer version
+// already here.
 //
 // Nothing that this server has makes it refuse a valid batch. The errors are *InvalidError, for
-// a batch that no version of the program makes; ErrSequence; and the ones of the database, as in
-// Commit.
+// a batch that no version of the program makes; ErrTooFarAhead, for one that has to wait;
+// ErrSequence and ErrIdentity; and the ones of the database, as in Commit. After any of them,
+// nothing changed, as in Commit.
 func (s *Store) Apply(ctx context.Context, b Batch) (Result, error) {
 	changes, err := s.prepare(b, false)
 	if err != nil {
@@ -51,8 +67,14 @@ func (s *Store) Apply(ctx context.Context, b Batch) (Result, error) {
 	var result Result
 	err = s.update(ctx, func(t *txn) error {
 		var a *applier
-		if result, a, err = s.applyBatch(t, b.BatchInfo, changes); err != nil || result.Known {
+		if result, a, err = s.applyBatch(t, b.BatchInfo, changes); err != nil {
 			return err
+		}
+		if result.Known {
+			if len(result.Changed) > 0 {
+				t.confirmed = func() { s.publish(s.copies.Load(), result.Changed) }
+			}
+			return nil
 		}
 		zones, problems, err := s.renew(a, changes)
 		for _, p := range problems {
@@ -71,18 +93,28 @@ func (s *Store) Apply(ctx context.Context, b Batch) (Result, error) {
 
 func (s *Store) applyBatch(t *txn, b BatchInfo, changes []preparedChange) (Result, *applier, error) {
 	b.Time = b.Time.Truncate(time.Millisecond).UTC()
-	result := Result{BatchInfo: b}
-	if now := milliseconds(s.now()); b.Version.Time > now+aheadLimit {
-		result.Ahead = time.Duration(b.Version.Time-now) * time.Millisecond //nolint:gosec // G115: at most maxVersionTime
-	}
+	now := s.now()
+	result := Result{BatchInfo: b, Ahead: ahead(b.Version, now)}
 	state, err := readOrigin(t, b.Origin)
 	if err != nil {
 		return Result{}, nil, err
 	}
-	if result.Known, err = state.knows(t, b); err != nil || result.Known {
-		return result, nil, err
+	result.Known, err = state.knows(t, b)
+	if b.Origin == s.id && (errors.Is(err, ErrSequence) || err == nil && !result.Known) {
+		return Result{}, nil, fmt.Errorf("batch %d of server %s: %w", b.Seq, b.Origin, ErrIdentity)
+	}
+	if err != nil {
+		return Result{}, nil, err
 	}
 	a := newApplier(t, s.keys, b.Version)
+	if result.Known {
+		err = a.fill(changes)
+		result.Changed = a.changed
+		return result, a, err
+	}
+	if b.Version.Time > milliseconds(now)+maxAhead {
+		return Result{}, nil, fmt.Errorf("batch %d of server %s, %s ahead: %w", b.Seq, b.Origin, result.Ahead, ErrTooFarAhead)
+	}
 	if err := a.apply(changes); err != nil {
 		return Result{}, nil, err
 	}
@@ -91,6 +123,14 @@ func (s *Store) applyBatch(t *txn, b BatchInfo, changes []preparedChange) (Resul
 	}
 	result.Changed, result.Rejected = a.changed, a.rejected
 	return result, a, record(t, b, changes, state)
+}
+
+// ahead returns Result.Ahead.
+func ahead(v Version, now time.Time) time.Duration {
+	if now := milliseconds(now); v.Time > now+aheadLimit {
+		return time.Duration(v.Time-now) * time.Millisecond //nolint:gosec // G115: at most maxVersionTime
+	}
+	return 0
 }
 
 // originState is what was received from a server: every batch from 1 to have, and none above
@@ -129,8 +169,10 @@ func record(t *txn, b BatchInfo, changes []preparedChange, state originState) er
 	for _, c := range changes {
 		args := append([]any{version, c.index, string(c.Op)}, c.Key.changeArgs()...)
 		_, _ = t.exec(`INSERT INTO change (version, position, op, zone, view, name, type, kind, account, id,
-			value, previous, previous_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			append(args, c.value, c.previous, c.PreviousVersion.bytes())...)
+			value, previous, previous_version, zone_created, account_created, private)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			append(args, c.value, c.previous, c.PreviousVersion.bytes(), c.Created.Zone.bytes(), c.Created.Account.bytes(),
+				len(c.Private) > 0 || c.PrivateOmitted)...)
 	}
 	_, _ = t.exec("UPDATE clock SET last = max(last, ?)", version)
 
@@ -149,10 +191,18 @@ func record(t *txn, b BatchInfo, changes []preparedChange, state originState) er
 	return err
 }
 
+// content is what a change left in an item. The zero value is the one of an item that no change
+// that is here left.
+type content struct {
+	version        Version
+	on             Creations // see Change.Created
+	value, private []byte
+	missing        bool // it has a private part that did not arrive
+}
+
 // row is an item as it is in the database. One that is not there has the zero value.
 type row struct {
-	version        Version
-	value, private []byte
+	content
 
 	// Only for zones and accounts; see the table item.
 	floor, created, newest Version
@@ -186,10 +236,12 @@ type applier struct {
 	// rejected has the sets that won and that this version of the program does not accept.
 	rejected []ItemError
 	seen     map[Key]struct{} // the ones in changed
-	// voided has the zones and accounts that lost everything that was older than the batch.
+	// voided has the zones and accounts that lost what was made under a creation before the batch.
 	voided map[Key]struct{}
 	// lost has the sets that were active, or were put by the batch, and are not after settle.
 	lost []Key
+	// noReserve: the table reserve is known to be empty, as it almost always is.
+	noReserve, reserveRead bool
 }
 
 func newApplier(t *txn, keys *keyring, version Version) *applier {
@@ -211,29 +263,32 @@ func (a *applier) load(k Key) (*row, error) {
 	}
 	r := &row{}
 	if k.Kind == KindRRset {
-		_, err := a.t.get("SELECT version, value FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
-			k.rrsetArgs(), &r.version, &r.value)
+		_, err := a.t.get("SELECT version, value, zone_created FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
+			k.rrsetArgs(), &r.version, &r.value, &r.on.Zone)
 		return r, err
 	}
-	_, err := a.t.get("SELECT version, value, private, floor, created, newest FROM item "+
+	_, err := a.t.get("SELECT version, value, private, private_missing, zone_created, account_created, floor, created, newest FROM item "+
 		"WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
-		k.itemArgs(), &r.version, &r.value, &r.private, &r.floor, &r.created, &r.newest)
+		k.itemArgs(), &r.version, &r.value, &r.private, &r.missing, &r.on.Zone, &r.on.Account, &r.floor, &r.created, &r.newest)
 	if kinds[k.Kind].owner {
 		a.owners[k] = r
 	}
 	return r, err
 }
 
-// ownersOf returns the version below which an item is void, and whether all that it belongs to
-// exists.
-func (a *applier) ownersOf(k Key) (floor Version, exist bool, err error) {
+// ownersOf returns the floors of what an item belongs to, and whether all of it exists.
+func (a *applier) ownersOf(k Key) (floor Creations, exist bool, err error) {
 	exist = true
 	for _, owner := range k.owners() {
 		r, err := a.load(owner)
 		if err != nil {
-			return Version{}, false, err
+			return Creations{}, false, err
 		}
-		floor = newer(floor, r.floor)
+		if owner.Kind == KindZone {
+			floor.Zone = r.floor
+		} else {
+			floor.Account = r.floor
+		}
 		exist = exist && r.exists(owner)
 	}
 	return floor, exist, nil
@@ -276,8 +331,7 @@ func (a *applier) touchZone(k Key) error {
 
 // applyOwner changes a zone or an account. What remains is a function of the whole group of
 // changes of the item, in any order: floor is the newest deletion or OpRecreate; created is the
-// newest creation, unless it is older than floor; the value is the newest one, with the same
-// exception.
+// newest creation, unless it is older than floor; the value is the newest one that is not void.
 func (a *applier) applyOwner(c preparedChange) error {
 	r, err := a.load(c.Key)
 	if err != nil {
@@ -293,17 +347,22 @@ func (a *applier) applyOwner(c preparedChange) error {
 		if r.created.Less(r.floor) {
 			r.created = Version{}
 		}
-		if r.version.Less(r.floor) {
-			r.version, r.value, r.private = Version{}, nil, nil
+		if r.on.void(r.ownFloor(c.Key)) {
+			if r.content, err = a.takeReserve(c.Key); err != nil {
+				return err
+			}
 		}
 		a.change(c.Key)
 	}
-	if c.Op != OpDelete && !a.version.Less(r.floor) {
-		if c.Op != OpPut {
+	if c.Op != OpDelete && !c.Created.void(r.ownFloor(c.Key)) {
+		if c.Op.creates() {
 			r.created = newer(r.created, a.version)
 		}
-		if r.version.Less(a.version) {
-			r.version, r.value, r.private = a.version, c.value, a.seal(c)
+		won, err := a.offer(c, r)
+		if err != nil {
+			return err
+		}
+		if won {
 			a.change(c.Key)
 		}
 	}
@@ -314,68 +373,258 @@ func (a *applier) applyOwner(c preparedChange) error {
 	return nil
 }
 
-// void deletes what belongs to a zone or an account and is older than its floor. It leaves
-// nothing to do for the names of the sets that stay: each set that won over a voided one is
-// newer than the floor, so it stays and still wins over the same ones.
-func (a *applier) void(k Key) error {
-	floor := a.version.bytes()
-	if k.Kind == KindAccount {
-		_, err := a.t.exec("DELETE FROM item WHERE account = ? AND account <> '' AND kind <> 'account' AND version < ?",
-			k.Account, floor)
-		return err
+// ownFloor returns what voids the changes of a zone or an account itself.
+func (r *row) ownFloor(k Key) Creations {
+	if k.Kind == KindZone {
+		return Creations{Zone: r.floor}
 	}
-	zone := nameKey(k.Zone)
-	_, _ = a.t.exec("INSERT INTO dropped_rrset (zone, view, name, type, version, value, dropped) "+
-		"SELECT zone, view, name, type, version, value, ?3 FROM rrset "+
-		"WHERE zone = ?1 AND view = ?2 AND version < ?3 AND value IS NOT NULL", zone, k.View, floor)
-	_, _ = a.t.exec("DELETE FROM rrset WHERE zone = ? AND view = ? AND version < ?", zone, k.View, floor)
-	_, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'tsig-key', 'permission') "+
-		"AND zone = ? AND view = ? AND version < ?", zone, k.View, floor)
+	return Creations{Account: r.floor}
+}
+
+// offer puts a change that is not void in the place of the content of its item, if it is newer. The
+// older one of the two goes to the reserve if a deletion that did not arrive yet may void the newer
+// one and not the older one. The reserve so has, of each item, what may still take its place: for
+// any two changes of it, the older one was made under a newer creation. This, and not only the
+// newest one, makes the result the same for every order.
+func (a *applier) offer(c preparedChange, r *row) (won bool, err error) {
+	reserve, err := a.reserveOf(c.Key)
+	if err != nil {
+		return false, err
+	}
+	for _, o := range append(reserve, r.content) {
+		if a.version.Less(o.version) && c.Created.within(o.on) {
+			return false, nil
+		}
+	}
+	for _, o := range reserve {
+		if o.version.Less(a.version) && o.on.within(c.Created) {
+			if err := a.dropReserve(c.Key, o.version); err != nil {
+				return false, err
+			}
+		}
+	}
+	offered := content{version: a.version, on: c.Created, value: c.value, missing: c.PrivateOmitted}
+	if len(c.Private) > 0 {
+		offered.private = a.keys.seal(c.Key.privateRef(), c.Private)
+	}
+	if a.version.Less(r.version) {
+		return false, a.keepReserve(c.Key, offered)
+	}
+	old := r.content
+	r.content = offered
+	if !old.version.IsZero() && !old.on.within(c.Created) {
+		return true, a.keepReserve(c.Key, old)
+	}
+	return true, nil
+}
+
+const (
+	whereReserve   = " FROM reserve WHERE zone = ? AND view = ? AND name = ? AND type = ? AND kind = ? AND account = ? AND id = ?"
+	contentColumns = "version, value, private, private_missing, zone_created, account_created"
+)
+
+// reserveEmpty reports whether there is no reserve at all.
+func (a *applier) reserveEmpty() (bool, error) {
+	if !a.reserveRead {
+		found, err := a.t.get("SELECT 1 FROM reserve LIMIT 1", nil, new(int))
+		if err != nil {
+			return false, err
+		}
+		a.reserveRead, a.noReserve = true, !found
+	}
+	return a.noReserve, nil
+}
+
+// reserveOf returns the reserve of an item, from the newest to the oldest.
+func (a *applier) reserveOf(k Key) (out []content, err error) {
+	if empty, err := a.reserveEmpty(); err != nil || empty {
+		return nil, err
+	}
+	err = a.t.each("SELECT "+contentColumns+whereReserve+" ORDER BY version DESC", k.changeArgs(), func(scan func(...any) error) error {
+		var c content
+		err := scan(&c.version, &c.value, &c.private, &c.missing, &c.on.Zone, &c.on.Account)
+		out = append(out, c)
+		return err
+	})
+	return out, err
+}
+
+func (a *applier) keepReserve(k Key, c content) error {
+	a.reserveRead, a.noReserve = true, false
+	_, err := a.t.exec("INSERT INTO reserve (zone, view, name, type, kind, account, id, "+contentColumns+") "+
+		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		append(k.changeArgs(), c.version.bytes(), c.value, c.private, c.missing, c.on.Zone.bytes(), c.on.Account.bytes())...)
 	return err
 }
 
-func (a *applier) seal(c preparedChange) []byte {
-	if len(c.Private) == 0 {
-		return nil
+func (a *applier) dropReserve(k Key, version Version) error {
+	_, err := a.t.exec("DELETE"+whereReserve+" AND version = ?", append(k.changeArgs(), version.bytes())...)
+	return err
+}
+
+// takeReserve takes the newest of the reserve of an item, or the zero value if there is none.
+func (a *applier) takeReserve(k Key) (content, error) {
+	reserve, err := a.reserveOf(k)
+	if err != nil || len(reserve) == 0 {
+		return content{}, err
 	}
-	return a.keys.seal(c.Key.privateRef(), c.Private)
+	return reserve[0], a.dropReserve(k, reserve[0].version)
+}
+
+// void deletes what was made under a creation of a zone or an account before its new floor, the
+// version of the batch, and puts in its place what the reserve has.
+func (a *applier) void(k Key) error {
+	floor := a.version.bytes()
+	var scope string // of the reserve
+	var args []any
+	if k.Kind == KindAccount {
+		scope, args = "account = ?", []any{k.Account}
+		_, _ = a.t.exec("DELETE FROM reserve WHERE account = ? AND account_created < ?", k.Account, floor)
+		if _, err := a.t.exec("DELETE FROM item WHERE account = ? AND account <> '' AND kind <> 'account' AND account_created < ?",
+			k.Account, floor); err != nil {
+			return err
+		}
+	} else {
+		zone := nameKey(k.Zone)
+		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'tsig-key', 'permission') AND zone = ? AND view = ?", []any{zone, k.View}
+		// A set newer than the deletion was never in the zone: it is only in its batch.
+		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
+			_, _ = a.t.exec("INSERT INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
+				"SELECT zone, view, name, type, version, value, zone_created, ?3 FROM "+from+
+				" zone = ?1 AND view = ?2 AND zone_created < ?3 AND version < ?3 AND value IS NOT NULL", zone, k.View, floor)
+		}
+		_, _ = a.t.exec("DELETE FROM reserve WHERE "+scope+" AND zone_created < ?", zone, k.View, floor)
+		_, _ = a.t.exec("DELETE FROM rrset WHERE zone = ? AND view = ? AND zone_created < ?", zone, k.View, floor)
+		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'tsig-key', 'permission') "+
+			"AND zone = ? AND view = ? AND zone_created < ?", zone, k.View, floor); err != nil {
+			return err
+		}
+		// What stays may have been inactive because of what goes.
+		err := a.t.each("SELECT DISTINCT name FROM rrset WHERE zone = ? AND view = ? AND active = 0", args,
+			func(scan func(...any) error) error {
+				set := Key{Kind: KindRRset, Zone: k.Zone, View: k.View}
+				err := scan(nameColumn{&set.Name})
+				a.touchName(set)
+				return err
+			})
+		if err != nil {
+			return err
+		}
+	}
+	if empty, err := a.reserveEmpty(); err != nil || empty {
+		return err
+	}
+	var waiting []Key
+	err := a.t.each("SELECT DISTINCT zone, view, name, type, kind, account, id FROM reserve WHERE "+scope, args,
+		func(scan func(...any) error) error {
+			var w Key
+			err := scan(nameColumn{&w.Zone}, &w.View, nameColumn{&w.Name}, &w.Type, &w.Kind, &w.Account, &w.ID)
+			waiting = append(waiting, w)
+			return err
+		})
+	if err != nil {
+		return err
+	}
+	for _, w := range waiting {
+		if kinds[w.Kind].owner {
+			continue // applyOwner does it
+		}
+		r, err := a.load(w)
+		if err != nil {
+			return err
+		}
+		if !r.version.IsZero() {
+			continue
+		}
+		if r.content, err = a.takeReserve(w); err != nil {
+			return err
+		}
+		if err := a.put(w, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// fill gives to the items of a batch that came before without its private parts the ones that it
+// has now.
+func (a *applier) fill(changes []preparedChange) error {
+	for _, c := range changes {
+		if len(c.Private) == 0 {
+			continue
+		}
+		private := a.keys.seal(c.Key.privateRef(), c.Private)
+		const waiting = " AND version = ? AND private_missing = 1"
+		for _, u := range []struct {
+			query string
+			key   []any
+		}{
+			{"UPDATE item SET private = ?, private_missing = 0 WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?" + waiting,
+				c.Key.itemArgs()},
+			{"UPDATE reserve SET private = ?, private_missing = 0 WHERE zone = ? AND view = ? AND name = ? AND type = ? AND kind = ? " +
+				"AND account = ? AND id = ?" + waiting, c.Key.changeArgs()},
+		} {
+			filled, err := a.t.exec(u.query, append(append([]any{private}, u.key...), a.version.bytes())...)
+			if err != nil {
+				return err
+			}
+			if n, err := filled.RowsAffected(); err != nil {
+				return err
+			} else if n > 0 {
+				a.change(c.Key)
+			}
+		}
+	}
+	return nil
 }
 
 // applyItem changes an item that is not a zone or an account.
 func (a *applier) applyItem(c preparedChange) error {
 	floor, _, err := a.ownersOf(c.Key)
-	if err != nil || a.version.Less(floor) {
+	if err != nil || c.Created.void(floor) {
 		return err
 	}
 	r, err := a.load(c.Key)
-	if err != nil || !r.version.Less(a.version) {
+	if err != nil {
+		return err
+	}
+	if won, err := a.offer(c, r); err != nil || !won {
 		return err
 	}
 	a.change(c.Key)
-	if c.Key.Kind != KindRRset {
-		return a.write(c.Key, &row{version: a.version, value: c.value, private: a.seal(c)})
-	}
 	if c.Value.Rejected != nil {
 		a.rejected = append(a.rejected, ItemError{Index: c.index, Key: c.Key, Field: fieldOf(c.Value.Rejected), Err: c.Value.Rejected})
 	}
-	name := c.Key
+	return a.put(c.Key, r)
+}
+
+// touchName says that the sets of a name changed. The type of the key does not matter.
+func (a *applier) touchName(name Key) {
 	name.Type = 0
 	if _, ok := a.names[name]; !ok {
 		a.names[name] = struct{}{}
 		a.order = append(a.order, name)
 	}
-	// It counts as active until settle, which so finds whether it loses: see applier.lost.
-	_, err = a.t.exec("INSERT INTO rrset (zone, view, name, type, version, value, active) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1) "+
-		"ON CONFLICT (zone, view, name, type) DO UPDATE SET version = ?5, value = ?6, active = 1",
-		append(c.Key.rrsetArgs(), a.version.bytes(), c.value)...)
-	return err
 }
 
-func (a *applier) write(k Key, r *row) error {
-	_, err := a.t.exec("INSERT INTO item (kind, zone, view, account, id, version, value, private, floor, created, newest) "+
-		"VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT (kind, zone, view, account, id) "+
-		"DO UPDATE SET version = ?6, value = ?7, private = ?8, floor = ?9, created = ?10, newest = ?11",
-		append(k.itemArgs(), r.version.bytes(), r.value, r.private, r.floor.bytes(), r.created.bytes(), r.newest.bytes())...)
+// put writes an item.
+func (a *applier) put(k Key, r *row) error {
+	if k.Kind == KindRRset {
+		a.touchName(k)
+		// It counts as active until settle, which so finds whether it loses: see applier.lost.
+		_, err := a.t.exec("INSERT INTO rrset (zone, view, name, type, version, value, zone_created, active) "+
+			"VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1) "+
+			"ON CONFLICT (zone, view, name, type) DO UPDATE SET version = ?5, value = ?6, zone_created = ?7, active = 1",
+			append(k.rrsetArgs(), r.version.bytes(), r.value, r.on.Zone.bytes())...)
+		return err
+	}
+	_, err := a.t.exec("INSERT INTO item (kind, zone, view, account, id, version, value, private, private_missing, "+
+		"zone_created, account_created, floor, created, newest) "+
+		"VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) ON CONFLICT (kind, zone, view, account, id) "+
+		"DO UPDATE SET version = ?6, value = ?7, private = ?8, private_missing = ?9, zone_created = ?10, account_created = ?11, "+
+		"floor = ?12, created = ?13, newest = ?14",
+		append(k.itemArgs(), r.version.bytes(), r.value, r.private, r.missing, r.on.Zone.bytes(), r.on.Account.bytes(),
+			r.floor.bytes(), r.created.bytes(), r.newest.bytes())...)
 	return err
 }
 
@@ -387,7 +636,7 @@ func (a *applier) settle() error {
 			continue
 		}
 		written[k] = struct{}{}
-		if err := a.write(k, a.owners[k]); err != nil {
+		if err := a.put(k, a.owners[k]); err != nil {
 			return err
 		}
 	}

@@ -27,6 +27,9 @@ type Item struct {
 	// Newest, of a zone, is the newest version among everything that changed its content, also
 	// what was deleted. Its Serial is the one of the zone.
 	Newest Version
+	// PrivateMissing means that the item has a private part that has not arrived here yet: see
+	// Store.Private. An item whose private part did not arrive authenticates nobody and signs nothing.
+	PrivateMissing bool
 }
 
 // Query says which items to list. They come in the order of their keys: the names in the
@@ -91,7 +94,10 @@ func (s *Store) Item(ctx context.Context, k Key) (Item, error) {
 	return items[0], nil
 }
 
-// Private returns the private part of an item, nil if it has none, or ErrNotFound.
+// Private returns the private part of an item, or nil if it has none. The error is ErrNotFound if
+// there is no such item, and ErrPrivateMissing if the item has a private part that has not arrived
+// yet, because its batch came through a server that had a newer version of the item already. This
+// only lasts until that version comes, or the same batch from a server that has it whole.
 func (s *Store) Private(ctx context.Context, k Key) (private Private, err error) {
 	if _, err := k.check(); err != nil {
 		return nil, err
@@ -109,6 +115,9 @@ func (s *Store) Private(ctx context.Context, k Key) (private Private, err error)
 		}
 		if !ownersExist || !r.exists(k) {
 			return fmt.Errorf("%s: %w", k, ErrNotFound)
+		}
+		if r.missing {
+			return fmt.Errorf("%s: %w", k, ErrPrivateMissing)
 		}
 		if r.private != nil {
 			private, err = s.keys.open(k.privateRef(), r.private)
@@ -180,14 +189,14 @@ func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
 	if q.After != nil {
 		where.and("(i.zone, i.view, i.account, i.id) > (?, ?, ?, ?)", q.After.itemArgs()[1:]...)
 	}
-	query := where.limited("SELECT i.zone, i.view, i.account, i.id, i.version, i.value, i.newest FROM item AS i",
+	query := where.limited("SELECT i.zone, i.view, i.account, i.id, i.version, i.value, i.newest, i.private_missing FROM item AS i",
 		"i.zone, i.view, i.account, i.id", q.Limit)
 	var items []Item
 	err := t.each(query, where.args, func(scan func(...any) error) error {
 		item := Item{Key: Key{Kind: q.Kind}, Active: true}
 		k := &item.Key
 		var value []byte
-		if err := scan(nameColumn{&k.Zone}, &k.View, &k.Account, &k.ID, &item.Version, &value, &item.Newest); err != nil {
+		if err := scan(nameColumn{&k.Zone}, &k.View, &k.Account, &k.ID, &item.Version, &value, &item.Newest, &item.PrivateMissing); err != nil {
 			return dbError("read an item", err)
 		}
 		item.Value = Value{Data: value}
@@ -268,7 +277,9 @@ type HistoryBatch struct {
 // HistoryChange is a change in the history. It never has the private part.
 type HistoryChange struct {
 	Change
-	// Overridden: the change lost to a newer one, made in a server that did not know of it yet.
+	// Overridden: the change lost to one made in a server that did not know of it yet. It is a newer
+	// one of the same item, or the deletion, or new creation, of the zone or the account that it was
+	// made on.
 	Overridden bool
 }
 
@@ -312,6 +323,7 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 		if err != nil {
 			return err
 		}
+		o := overriding{t: t, voids: map[Key][]voiding{}}
 		for i := range batches {
 			b := &batches[i]
 			if b.BatchInfo, err = readInfo(t, b.Version); err != nil {
@@ -322,7 +334,7 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 				return err
 			}
 			for _, c := range changes {
-				overridden, err := isOverridden(t, b.Version, c.Key)
+				overridden, err := o.overridden(b.Version, c)
 				if err != nil {
 					return err
 				}
@@ -337,14 +349,125 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 	return batches, nil
 }
 
-// isOverridden looks at the next change of the same item: whoever made it knew, or not, of this
-// one. Every server that has both comes to the same answer.
-func isOverridden(t *txn, version Version, k Key) (bool, error) {
+// voiding is the deletion, or the new creation, of a zone or an account. known is the last version
+// that its origin knew of it.
+type voiding struct{ version, known Version }
+
+// overriding answers for HistoryChange.Overridden. Every server that has the same batches comes to
+// the same answers.
+type overriding struct {
+	t     *txn
+	voids map[Key][]voiding // of each zone and account, once read
+}
+
+func (o *overriding) voidsOf(owner Key) ([]voiding, error) {
+	if out, ok := o.voids[owner]; ok {
+		return out, nil
+	}
+	var out []voiding
+	err := o.t.each("SELECT version, previous_version FROM change WHERE zone = ? AND view = ? AND name = ? AND type = ? "+
+		"AND kind = ? AND account = ? AND id = ? AND op IN ('delete', 'recreate')", owner.changeArgs(),
+		func(scan func(...any) error) error {
+			var v voiding
+			err := scan(&v.version, &v.known)
+			out = append(out, v)
+			return err
+		})
+	if err != nil {
+		return nil, err
+	}
+	// The batch of the last one may no longer be in the history.
+	var floor Version
+	if _, err := o.t.get("SELECT floor FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
+		owner.itemArgs(), &floor); err != nil {
+		return nil, err
+	}
+	if !floor.IsZero() {
+		out = append(out, voiding{floor, floor})
+	}
+	o.voids[owner] = out
+	return out, nil
+}
+
+// ofOwners returns the deletions and new creations of what an item belongs to, or is.
+func (o *overriding) ofOwners(k Key) (zone, account []voiding, err error) {
+	if kinds[k.Kind].zone {
+		if zone, err = o.voidsOf(k.zoneKey()); err != nil {
+			return nil, nil, err
+		}
+	}
+	if kinds[k.Kind].account {
+		account, err = o.voidsOf(k.accountKey())
+	}
+	return zone, account, err
+}
+
+// late reports whether a change was made under a creation that was already void, so that it never
+// had an effect, and blind whether who voided the creation did not know of it.
+func late(version, created Version, voids []voiding) (late, blind bool) {
+	for _, v := range voids {
+		if created.Less(v.version) {
+			late = late || v.version.Less(version)
+			blind = blind || v.known.Less(created)
+		}
+	}
+	return late, blind
+}
+
+func (o *overriding) overridden(version Version, c Change) (bool, error) {
+	zone, account, err := o.ofOwners(c.Key)
+	if err != nil {
+		return false, err
+	}
+	// A deletion of a zone or an account has an effect whatever the creation it was made under.
+	always := func(op Op) bool { return op == OpDelete && kinds[c.Key.Kind].owner }
+	if !always(c.Op) {
+		zoneLate, zoneBlind := late(version, c.Created.Zone, zone)
+		accountLate, accountBlind := late(version, c.Created.Account, account)
+		if zoneLate || zoneBlind || accountLate || accountBlind {
+			return true, nil
+		}
+	}
+	// Whoever made the next change of the same item that had an effect knew, or not, of this one.
 	var known Version
-	found, err := t.get("SELECT previous_version FROM change WHERE zone = ? AND view = ? AND name = ? AND type = ? "+
-		"AND kind = ? AND account = ? AND id = ? AND version > ? ORDER BY version LIMIT 1",
-		append(k.changeArgs(), version.bytes()), &known)
-	return found && known.Less(version), err
+	found := false
+	err = o.t.each("SELECT version, previous_version, zone_created, account_created, op FROM change WHERE zone = ? AND view = ? "+
+		"AND name = ? AND type = ? AND kind = ? AND account = ? AND id = ? AND version > ? ORDER BY version",
+		append(c.Key.changeArgs(), version.bytes()), func(scan func(...any) error) error {
+			var next Version
+			var on Creations
+			var op Op
+			if err := scan(&next, &known, &on.Zone, &on.Account, &op); err != nil {
+				return err
+			}
+			zoneLate, _ := late(next, on.Zone, zone)
+			accountLate, _ := late(next, on.Account, account)
+			if (zoneLate || accountLate) && !always(op) {
+				return nil
+			}
+			found = true
+			return errStop
+		})
+	if err != nil && !errors.Is(err, errStop) {
+		return false, err
+	}
+	return found && known.Less(version), nil
+}
+
+// privateAt returns the private part that a version of an item has here, encrypted, or nil if it
+// is not here.
+func (a *applier) privateAt(k Key, version Version) ([]byte, error) {
+	r, err := a.load(k)
+	if err != nil || r.version == version {
+		return r.private, err
+	}
+	reserve, err := a.reserveOf(k)
+	for _, c := range reserve {
+		if c.version == version {
+			return c.private, err
+		}
+	}
+	return nil, err
 }
 
 func readInfo(t *txn, version Version) (b BatchInfo, err error) {
@@ -359,14 +482,15 @@ func readInfo(t *txn, version Version) (b BatchInfo, err error) {
 // readChanges reads the changes of a batch that fit the filter, without the private parts.
 func (s *Store) readChanges(t *txn, version Version, filter string, args []any) ([]Change, error) {
 	var changes []Change
-	err := t.each("SELECT op, kind, zone, view, name, type, account, id, value, previous, previous_version "+
+	err := t.each("SELECT op, kind, zone, view, name, type, account, id, value, previous, previous_version, "+
+		"zone_created, account_created, private "+
 		"FROM change WHERE "+filter+" AND version = ? ORDER BY position", append(args[:len(args):len(args)], version.bytes()),
 		func(scan func(...any) error) error {
 			var c Change
 			k := &c.Key
 			var value, previous []byte
 			err := scan(&c.Op, &k.Kind, nameColumn{&k.Zone}, &k.View, nameColumn{&k.Name}, &k.Type, &k.Account, &k.ID,
-				&value, &previous, &c.PreviousVersion)
+				&value, &previous, &c.PreviousVersion, &c.Created.Zone, &c.Created.Account, &c.PrivateOmitted)
 			if err != nil {
 				return dbError("read a change", err)
 			}
@@ -381,11 +505,16 @@ func (s *Store) readChanges(t *txn, version Version, filter string, args []any) 
 }
 
 // Received returns, for each server from which there are batches, up to which number all of them
-// were received, this server included: its summary (specs/008).
+// were received, this server included: its summary (specs/008). A batch that came without a
+// private part that is still needed does not count, nor the ones after it: the other servers so
+// send it again, and one that has the private part gives it, also if the one that has the newer
+// version is never reached again. Until then nobody may delete the batch.
 func (s *Store) Received(ctx context.Context) (map[ServerID]uint64, error) {
 	out := map[ServerID]uint64{}
 	err := s.view(ctx, func(t *txn) error {
-		return t.each("SELECT server, have FROM origin", nil, func(scan func(...any) error) error {
+		return t.each("SELECT server, min(have, coalesce((SELECT min(seq) - 1 FROM batch WHERE origin = server AND version IN "+
+			"(SELECT version FROM item WHERE private_missing = 1 UNION ALL SELECT version FROM reserve WHERE private_missing = 1)), have)) "+
+			"FROM origin", nil, func(scan func(...any) error) error {
 			var server ServerID
 			var have uint64
 			err := scan(&server, &have)
@@ -398,7 +527,7 @@ func (s *Store) Received(ctx context.Context) (map[ServerID]uint64, error) {
 
 // Batches returns the batches of a server whose numbers are above after, in order, to send to
 // another server: at most limit of them. If the first one is not after+1, the ones before it are
-// no longer kept. The changes have their private parts; see Change.Private.
+// no longer kept. The changes have their private parts, or Change.PrivateOmitted.
 func (s *Store) Batches(ctx context.Context, origin ServerID, after uint64, limit int) (batches []Batch, err error) {
 	err = s.view(ctx, func(t *txn) error {
 		err := t.each("SELECT version FROM batch WHERE origin = ? AND seq > ? ORDER BY seq LIMIT ?",
@@ -423,15 +552,16 @@ func (s *Store) Batches(ctx context.Context, origin ServerID, after uint64, limi
 			}
 			for j := range b.Changes {
 				c := &b.Changes[j]
-				if c.Key.Kind == KindRRset || c.Op == OpDelete {
+				if !c.PrivateOmitted {
 					continue
 				}
-				r, err := a.load(c.Key)
+				private, err := a.privateAt(c.Key, b.Version)
 				if err != nil {
 					return err
 				}
-				if r.version == b.Version && r.private != nil {
-					if c.Private, err = s.keys.open(c.Key.privateRef(), r.private); err != nil {
+				if private != nil {
+					c.PrivateOmitted = false
+					if c.Private, err = s.keys.open(c.Key.privateRef(), private); err != nil {
 						return err
 					}
 				}
@@ -459,22 +589,34 @@ func (s *Store) ZoneAt(ctx context.Context, zone Key, at Version) (value Value, 
 	zone = zone.normalized()
 	name := nameKey(zone.Zone)
 	err = s.view(ctx, func(t *txn) error {
-		// Of the zone: its newest value, its last creation and its last deletion, until then.
+		// Of the zone: its last creation and its last deletion until then, and its newest value that
+		// is not void.
 		var data []byte
 		var created, floor Version
 		_, err := t.get(`
-			WITH past (version, value, op) AS (
-				SELECT version, value, op FROM change WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT previous_version, previous, 'put' FROM change WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT version, value, 'put' FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT created, NULL, 'create' FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT floor, NULL, 'delete' FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT dropped, NULL, 'delete' FROM dropped_rrset WHERE zone = ?1 AND view = ?2
+			WITH past (version, op) AS (
+				SELECT version, op FROM change WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+				UNION ALL SELECT created, 'create' FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+				UNION ALL SELECT floor, 'delete' FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+				UNION ALL SELECT dropped, 'delete' FROM dropped_rrset WHERE zone = ?1 AND view = ?2
 			)
-			SELECT (SELECT value FROM past WHERE version <= ?3 AND value IS NOT NULL ORDER BY version DESC LIMIT 1),
-				coalesce((SELECT max(version) FROM past WHERE version <= ?3 AND op IN ('create', 'recreate')), zeroblob(16)),
+			SELECT coalesce((SELECT max(version) FROM past WHERE version <= ?3 AND op IN ('create', 'recreate')), zeroblob(16)),
 				coalesce((SELECT max(version) FROM past WHERE version <= ?3 AND op IN ('delete', 'recreate')), zeroblob(16))`,
-			[]any{name, zone.View, at.bytes()}, &data, &created, &floor)
+			[]any{name, zone.View, at.bytes()}, &created, &floor)
+		if err != nil {
+			return err
+		}
+		// The creation that a previous value was made under is not known, but it is not newer than the
+		// value, nor than the one of the change that replaced it.
+		_, err = t.get(`
+			WITH past (version, value, zone_created) AS (
+				SELECT version, value, zone_created FROM change WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+				UNION ALL SELECT previous_version, previous, min(previous_version, zone_created) FROM change
+					WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+				UNION ALL SELECT version, value, zone_created FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+			)
+			SELECT value FROM past WHERE version <= ?3 AND zone_created >= ?4 AND value IS NOT NULL ORDER BY version DESC LIMIT 1`,
+			[]any{name, zone.View, at.bytes(), floor.bytes()}, &data)
 		if err != nil {
 			return err
 		}
@@ -484,16 +626,16 @@ func (s *Store) ZoneAt(ctx context.Context, zone Key, at Version) (value Value, 
 		}
 		value = Value{Data: data}
 
-		// Of each set: the newest of its versions until then, unless it was deleted or void.
+		// The same for each set.
 		err = t.each(`
-			WITH past (name, type, version, value) AS (
-				SELECT name, type, version, value FROM rrset WHERE zone = ?1 AND view = ?2
-				UNION ALL SELECT name, type, version, value FROM dropped_rrset WHERE zone = ?1 AND view = ?2
-				UNION ALL SELECT name, type, version, value FROM change WHERE kind = 'rrset' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT name, type, previous_version, previous FROM change
+			WITH past (name, type, version, value, zone_created) AS (
+				SELECT name, type, version, value, zone_created FROM rrset WHERE zone = ?1 AND view = ?2
+				UNION ALL SELECT name, type, version, value, zone_created FROM dropped_rrset WHERE zone = ?1 AND view = ?2
+				UNION ALL SELECT name, type, version, value, zone_created FROM change WHERE kind = 'rrset' AND zone = ?1 AND view = ?2
+				UNION ALL SELECT name, type, previous_version, previous, min(previous_version, zone_created) FROM change
 					WHERE kind = 'rrset' AND zone = ?1 AND view = ?2
 			)
-			SELECT name, type, max(version), value FROM past WHERE version <= ?3 AND version >= ?4
+			SELECT name, type, max(version), value FROM past WHERE version <= ?3 AND zone_created >= ?4
 			GROUP BY name, type ORDER BY name, type`,
 			[]any{name, zone.View, at.bytes(), floor.bytes()},
 			func(scan func(...any) error) error {

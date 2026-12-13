@@ -39,31 +39,41 @@ func TestMalformedBatch(t *testing.T) {
 		"too many changes":   {func(b *Batch) { b.Changes = slices.Repeat(b.Changes, 400) }, ErrTooManyItems},
 		"too large": {func(b *Batch) {
 			b.Changes = append(b.Changes, Change{Key: token, Op: OpPut, Value: Value{Data: []byte(`{}`)}, Private: make(Private, MaxBatchSize)})
+		}, ErrItemSize},
+		"too large together": {func(b *Batch) {
+			for _, id := range []string{"a", "b", "c"} {
+				b.Changes = append(b.Changes, Change{Key: Key{Kind: KindServer, ID: id}, Op: OpPut, Value: Value{Data: []byte(`{}`)}, Private: make(Private, MaxItemSize-2)})
+			}
 		}, ErrBatchSize},
-		"repeated":           {func(b *Batch) { b.Changes = append(b.Changes, b.Changes[1]) }, ErrRepeated},
-		"kind":               {func(b *Batch) { set(b).Key.Kind = "x" }, ErrKind},
-		"outside the zone":   {func(b *Batch) { set(b).Key.Zone = name("x.com.") }, dns.ErrOutOfZone},
-		"operation":          {func(b *Batch) { set(b).Op = "x" }, ErrOperation},
-		"set created":        {func(b *Batch) { set(b).Op = OpCreate }, ErrOperation},
-		"put without value":  {func(b *Batch) { set(b).Value = Value{} }, ErrOperation},
-		"delete with value":  {func(b *Batch) { set(b).Op = OpDelete }, ErrOperation},
-		"other name":         {func(b *Batch) { set(b).Value = rr(testZone, "y", dns.TypeA, "192.0.2.1").Value }, ErrValueKey},
-		"type 0":             {func(b *Batch) { set(b).Key.Type = 0 }, dns.ErrRRsetType},
-		"record of 64 KB":    {func(b *Batch) { set(b).Value.Raw = &RawRRset{Data: [][]byte{make([]byte, 65536)}} }, ErrRecordSize},
-		"two kinds of value": {func(b *Batch) { set(b).Value.Data = []byte(`{}`) }, ErrValueKind},
-		"previous value":     {func(b *Batch) { set(b).Previous = Value{Data: []byte(`{}`)} }, ErrValueKind},
-		"previous version":   {func(b *Batch) { set(b).PreviousVersion = b.Version }, ErrHeader},
-		"private of a set":   {func(b *Batch) { set(b).Private = Private("x") }, ErrPrivate},
-		"apex without NS": {func(b *Batch) {
-			b.Changes = []Change{{Key: RRsetKey(name(testZone), name(testZone), dns.TypeNS), Op: OpDelete}}
-		}, ErrZoneNeeds},
-		"zone without SOA": {func(b *Batch) {
-			b.Changes = []Change{{Key: ZoneKey(name("y.com.")), Op: OpCreate, Value: Value{Data: []byte(`{}`)}}}
-		}, ErrZoneNeeds},
-		"in a deleted zone": {func(b *Batch) {
-			b.Changes = append(b.Changes, Change{Key: ZoneKey(name(testZone)), Op: OpDelete})
-		}, ErrOwnerDeleted},
-		"not JSON": {func(b *Batch) { b.Changes[2].Value.Data = []byte("{\"a\":\"\xff\"}") }, ErrData},
+		"repeated":                   {func(b *Batch) { b.Changes = append(b.Changes, b.Changes[1]) }, ErrRepeated},
+		"kind":                       {func(b *Batch) { set(b).Key.Kind = "x" }, ErrKind},
+		"outside the zone":           {func(b *Batch) { set(b).Key.Zone = name("x.com.") }, dns.ErrOutOfZone},
+		"operation":                  {func(b *Batch) { set(b).Op = "x" }, ErrOperation},
+		"set created":                {func(b *Batch) { set(b).Op = OpCreate }, ErrOperation},
+		"put without value":          {func(b *Batch) { set(b).Value = Value{} }, ErrOperation},
+		"delete with value":          {func(b *Batch) { set(b).Op = OpDelete }, ErrOperation},
+		"other name":                 {func(b *Batch) { set(b).Value = rr(testZone, "y", dns.TypeA, "192.0.2.1").Value }, ErrValueKey},
+		"type 0":                     {func(b *Batch) { set(b).Key.Type = 0 }, dns.ErrRRsetType},
+		"record of 64 KB":            {func(b *Batch) { set(b).Value.Raw = &RawRRset{Data: [][]byte{make([]byte, 65536)}} }, ErrRecordSize},
+		"two kinds of value":         {func(b *Batch) { set(b).Value.Data = []byte(`{}`) }, ErrValueKind},
+		"previous value":             {func(b *Batch) { set(b).Previous = Value{Data: []byte(`{}`)} }, ErrValueKind},
+		"previous version":           {func(b *Batch) { set(b).PreviousVersion = b.Version }, ErrHeader},
+		"private of a set":           {func(b *Batch) { set(b).Private = Private("x") }, ErrPrivate},
+		"no creation of the zone":    {func(b *Batch) { set(b).Created = Creations{} }, ErrHeader},
+		"creation of no account":     {func(b *Batch) { set(b).Created.Account = zone.Version }, ErrHeader},
+		"creation of no zone":        {func(b *Batch) { b.Changes[2].Created.Zone = zone.Version }, ErrHeader},
+		"creation after the batch":   {func(b *Batch) { set(b).Created.Zone.Time = b.Version.Time + 1 }, ErrHeader},
+		"creation that is not there": {func(b *Batch) { set(b).Created.Zone = b.Version }, ErrHeader},
+		"creation older than the zone": {func(b *Batch) {
+			b.Changes = append(b.Changes, Change{Key: ZoneKey(name("y.com.")), Op: OpCreate, Value: Value{Data: []byte(`{}`)}, Created: Creations{Zone: zone.Version}})
+		}, ErrHeader},
+		"no creation of an account": {func(b *Batch) { b.Changes = append(b.Changes, Change{Key: token, Op: OpDelete}) }, ErrHeader},
+		"private left out of a set": {func(b *Batch) { set(b).PrivateOmitted = true }, ErrPrivate},
+		"private left out of a deletion": {func(b *Batch) {
+			b.Changes[2].Op, b.Changes[2].Value, b.Changes[2].PrivateOmitted = OpDelete, Value{}, true
+		}, ErrPrivate},
+		"private and left out": {func(b *Batch) { b.Changes[2].Private, b.Changes[2].PrivateOmitted = Private("x"), true }, ErrPrivate},
+		"not JSON":             {func(b *Batch) { b.Changes[2].Value.Data = []byte("{\"a\":\"\xff\"}") }, ErrData},
 	} {
 		bad := good
 		bad.Changes = slices.Clone(good.Changes)
@@ -137,6 +147,7 @@ func TestOtherVersion(t *testing.T) {
 		for _, d := range data {
 			c.Value.Raw.Data = append(c.Value.Raw.Data, []byte(d))
 		}
+		c.Created = older.created(t, k)
 		return c
 	}
 	top := name(testZone)
@@ -152,7 +163,7 @@ func TestOtherVersion(t *testing.T) {
 	rejected := len(strange.Changes)
 	// No server makes these two together, but the rule says which one is active: not the CNAME.
 	for _, item := range []EditItem{rr(testZone, "tie", dns.TypeCNAME, "www"), rr(testZone, "tie", dns.TypeA, "192.0.2.1")} {
-		strange.Changes = append(strange.Changes, Change{Key: item.Key, Op: OpPut, Value: item.Value})
+		strange.Changes = append(strange.Changes, Change{Key: item.Key, Op: OpPut, Value: item.Value, Created: older.created(t, item.Key)})
 	}
 	if r := older.receive(t, strange); len(r.Rejected) != rejected {
 		t.Errorf("rejected: %v", r.Rejected)
@@ -219,12 +230,59 @@ func TestSequenceUsedTwice(t *testing.T) {
 		t.Errorf("received without a hole: %v %v", have, err)
 	}
 
-	// An old copy of a data folder: the server gets its own batches back, and goes on after them.
-	back := newServer(t)
-	back.id = from.id
-	back.receive(t, batches...)
-	if next := back.commit(t, rr(testZone, "x", dns.TypeA, "192.0.2.1")); next.Seq != 6 || !batches[4].Version.Less(next.Version) {
-		t.Errorf("batch %d with version %v after its own ones", next.Seq, next.Version)
+}
+
+// Batches with the identity of this server that this one did not make are refused with an error of
+// their own, change nothing, and do not stop its edits.
+func TestIdentityUsedTwice(t *testing.T) {
+	from, to := newServer(t), newServer(t)
+	from.commit(t, newZone(testZone)...)
+	from.commit(t, rr(testZone, "a", dns.TypeA, "192.0.2.1"))
+	to.pull(t, from)
+	closeTest(t, from.Store)
+	old := &server{clock: testStart.Add(time.Minute)} // a copy of its data folder, put back later
+	for s, dir := range map[*server]string{from: from.dir.path, old: copyFiles(t, from.dir.path)} {
+		again, err := Open(t.Context(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { closeTest(t, again) })
+		s.Store = again
+		s.now = func() time.Time { return s.clock }
+	}
+	from.after(time.Second).commit(t, rr(testZone, "b", dns.TypeA, "192.0.2.1"))
+	to.pull(t, from)
+	batches, err := to.Batches(t.Context(), from.ServerID(), 0, 10)
+	if err != nil || len(batches) != 3 {
+		t.Fatal(batches, err)
+	}
+	old.receive(t, batches[:2]...)
+	forged := batches[2]
+	forged.Seq = maxSequence
+	refuses := func(what string, b Batch) {
+		t.Helper()
+		old.unchanged(t, what, func() {
+			if _, err := old.Apply(t.Context(), b); !errors.Is(err, ErrIdentity) || errors.Is(err, ErrSequence) {
+				t.Errorf("%s: %v", what, err)
+			}
+		})
+	}
+	refuses("a batch that this server no longer has", batches[2])
+	refuses("the last number", forged)
+	made := old.commit(t, rr(testZone, "c", dns.TypeA, "192.0.2.1"))
+	if made.Seq != 3 {
+		t.Errorf("batch %d after what the others sent", made.Seq)
+	}
+	refuses("another batch with the same number", batches[2])
+	if _, err := to.Apply(t.Context(), made); !errors.Is(err, ErrSequence) {
+		t.Errorf("its batch in another server: %v", err)
+	}
+	// No number is left: it is not the edit that is wrong.
+	mustExec(t, old.Store, "UPDATE origin SET highest = ?", int64(maxSequence))
+	_, err = old.tryCommit(t.Context(), rr(testZone, "d", dns.TypeA, "192.0.2.1"))
+	var invalid *InvalidError
+	if !errors.Is(err, ErrIdentity) || errors.As(err, &invalid) {
+		t.Errorf("without numbers: %v", err)
 	}
 }
 

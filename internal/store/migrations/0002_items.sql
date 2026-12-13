@@ -35,6 +35,11 @@ CREATE TABLE batch (
     UNIQUE (origin, seq)
 ) STRICT, WITHOUT ROWID;
 
+-- The creations of an item, in the tables below: zone_created and account_created are the versions
+-- of the creation of the zone and of the account that the item belongs to, or is, as the server
+-- that made the change knew them; never, for the kinds without one. A change is void when one of
+-- them is older than the floor of that zone or account.
+
 -- The changes of each batch. The private part of an item is never here, not even encrypted: it
 -- is only in the item, and goes away with it.
 CREATE TABLE change (
@@ -53,6 +58,10 @@ CREATE TABLE change (
     value BLOB,
     previous BLOB,
     previous_version BLOB NOT NULL CHECK (length(previous_version) = 16),
+    zone_created BLOB NOT NULL CHECK (length(zone_created) = 16),
+    account_created BLOB NOT NULL CHECK (length(account_created) = 16),
+    -- 1: the change has a private part, whether or not this server has or had it.
+    private INTEGER NOT NULL CHECK (private IN (0, 1)),
     PRIMARY KEY (version, position)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX change_by_zone ON change (zone, view, version, kind);
@@ -67,12 +76,15 @@ CREATE TABLE rrset (
     version BLOB NOT NULL CHECK (length(version) = 16),
     -- NULL: deleted. The row stays, so that an older version that arrives later is ignored.
     value BLOB,
+    zone_created BLOB NOT NULL CHECK (length(zone_created) = 16),
     -- 0: the set lost to an incompatible one of the same name (D-0017).
     active INTEGER NOT NULL CHECK (active IN (0, 1)),
     PRIMARY KEY (zone, view, name, type)
 ) STRICT, WITHOUT ROWID;
 
--- Sets that the deletion of their zone took away, for the history.
+-- Sets that the deletion of their zone took away, for the history: they may be older than every
+-- batch kept. Which ones are here depends on the order in which the batches came: a set that comes
+-- after the deletion is only in its batch. Store.ZoneAt uses both, and so does not depend on it.
 CREATE TABLE dropped_rrset (
     zone BLOB NOT NULL,
     view TEXT NOT NULL,
@@ -80,6 +92,7 @@ CREATE TABLE dropped_rrset (
     type INTEGER NOT NULL,
     version BLOB NOT NULL CHECK (length(version) = 16),
     value BLOB NOT NULL,
+    zone_created BLOB NOT NULL CHECK (length(zone_created) = 16),
     -- Version of the deletion.
     dropped BLOB NOT NULL CHECK (length(dropped) = 16),
     PRIMARY KEY (zone, view, name, type, version)
@@ -97,8 +110,13 @@ CREATE TABLE item (
     value BLOB,
     -- What must never be in the history (keys, hashes of passwords), encrypted with the master key.
     private BLOB,
-    -- Only for zones and accounts, which have other items. What belongs to them and is older than
-    -- floor is void: it is the version of the last deletion, or of a creation after one.
+    -- 1: there is a private part that did not come, because who sent the batch had a newer version
+    -- already. It comes with that version, or in the same batch from another server.
+    private_missing INTEGER NOT NULL CHECK (private_missing IN (0, 1)),
+    zone_created BLOB NOT NULL CHECK (length(zone_created) = 16),
+    account_created BLOB NOT NULL CHECK (length(account_created) = 16),
+    -- Only for zones and accounts, which have other items: the version of the last deletion, or of
+    -- a creation after one. It voids every creation before it, and what was made under them.
     floor BLOB NOT NULL CHECK (length(floor) = 16),
     -- Version of the last creation, or never if the zone or the account does not exist.
     created BLOB NOT NULL CHECK (length(created) = 16),
@@ -108,3 +126,27 @@ CREATE TABLE item (
     PRIMARY KEY (kind, zone, view, account, id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX item_by_account ON item (account, kind) WHERE account <> '';
+CREATE INDEX item_missing ON item (version) WHERE private_missing = 1;
+
+-- Changes that lost to a newer one of the same item, which a deletion that did not arrive yet may
+-- void without voiding them: they were made under a newer creation of the zone or of the account.
+-- Then the newest one of them takes the place of the item. It takes two creations of the same zone
+-- or account in different servers for one to be here.
+CREATE TABLE reserve (
+    -- The same columns of the table change.
+    kind TEXT NOT NULL,
+    zone BLOB NOT NULL,
+    view TEXT NOT NULL,
+    name BLOB NOT NULL,
+    type INTEGER NOT NULL,
+    account TEXT NOT NULL,
+    id TEXT NOT NULL,
+    -- The same columns of the table item.
+    version BLOB NOT NULL CHECK (length(version) = 16),
+    value BLOB,
+    private BLOB,
+    private_missing INTEGER NOT NULL CHECK (private_missing IN (0, 1)),
+    zone_created BLOB NOT NULL CHECK (length(zone_created) = 16),
+    account_created BLOB NOT NULL CHECK (length(account_created) = 16),
+    PRIMARY KEY (zone, view, name, type, kind, account, id, version)
+) STRICT, WITHOUT ROWID;

@@ -21,6 +21,11 @@ const maxVersionTime = 1000<<32 - 1
 // are reported as divergent (specs/007).
 const aheadLimit = 10_000
 
+// maxAhead is how far ahead of the local clock, in milliseconds, a received version may be to be
+// applied now (specs/007). Every server would give versions after it from then on: a single absurd
+// one would leave the whole group without versions to give.
+const maxAhead = 24 * 60 * 60 * 1000
+
 // ErrClock: no version can be made, because the clock of this server, or the one of the server
 // that made the last version seen, is past 2106.
 var ErrClock = errors.New("the clock of a server is past the year 2106")
@@ -93,6 +98,22 @@ func (v *Version) Scan(src any) error {
 	}
 	*v = versionOf(b)
 	return nil
+}
+
+// Creations has the version of the creation of the zone, and the one of the account, that an item
+// belongs to, or is. The one that its kind does not have is "never". Who made a change did it on
+// the zone and the account of these creations: on another one of the same name, it has no effect.
+type Creations struct{ Zone, Account Version }
+
+// void reports whether what was made under c has no effect, given the floors of its zone and of
+// its account.
+func (c Creations) void(floor Creations) bool {
+	return c.Zone.Less(floor.Zone) || c.Account.Less(floor.Account)
+}
+
+// within reports whether every floor that makes o void makes c void too.
+func (c Creations) within(o Creations) bool {
+	return !o.Zone.Less(c.Zone) && !o.Account.Less(c.Account)
 }
 
 func (id ServerID) bytes() []byte { return binary.BigEndian.AppendUint64(nil, uint64(id)) }

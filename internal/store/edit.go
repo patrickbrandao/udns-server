@@ -23,8 +23,8 @@ type EditItem struct {
 	Base Version
 	// Value is the new value. The zero value deletes the item.
 	Value Value
-	// Private is the new private part. Nil keeps the one that the item has; an empty one that is
-	// not nil removes it.
+	// Private is the new private part. Nil keeps the one that the item has, and the edit is refused
+	// with ErrPrivateMissing while that one has not arrived; an empty one that is not nil removes it.
 	Private Private
 }
 
@@ -59,8 +59,11 @@ func (e *ConflictError) Error() string {
 //   - *InvalidError: the edit has something wrong, by item and field;
 //   - ErrCommitUnknown: the edit may be there, whole, after the server restarts. Whoever asked
 //     for it must be told;
-//   - any other, such as ErrFull, ErrWritesStopped and ErrClock: the edit is right and could not
-//     be written.
+//   - any other, such as ErrFull, ErrWritesStopped, ErrClock and ErrIdentity: the edit is right and
+//     could not be written.
+//
+// When Result.Ahead is more than 24 hours, the other servers only take the batch once their clocks
+// are that near to it: this server has seen, or its clock had, a time that is wrong.
 //
 // Except with ErrCommitUnknown, after an error nothing changed.
 func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
@@ -82,6 +85,9 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 		if err != nil {
 			return err
 		}
+		if state.highest >= maxSequence {
+			return fmt.Errorf("this server has used its last number of batch: %w", ErrIdentity)
+		}
 		ed := editor{applier: newApplier(t, s.keys, version), store: s}
 		batch := Batch{BatchInfo: BatchInfo{
 			Origin: s.id, Seq: state.highest + 1, Version: version, Author: e.Author, Source: e.Source,
@@ -101,7 +107,7 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 		if err != nil {
 			return err
 		}
-		result = Result{BatchInfo: batch.BatchInfo, Changed: ed.changed}
+		result = Result{BatchInfo: batch.BatchInfo, Changed: ed.changed, Ahead: ahead(version, now)}
 		if result.Warnings, err = judge(changes, problems); err != nil {
 			return err
 		}
@@ -145,6 +151,18 @@ type editor struct {
 // changes compares the versions read with the current ones, and makes the changes of the batch.
 func (e *editor) changes(items []EditItem) ([]Change, error) {
 	out := make([]Change, len(items))
+	// created returns the creation of a zone or an account under which this batch is made: if it
+	// does not exist, the batch has to create it.
+	created := func(has bool, owner Key) (Version, error) {
+		if !has {
+			return Version{}, nil
+		}
+		r, err := e.load(owner)
+		if err == nil && !r.exists(owner) {
+			return e.version, nil
+		}
+		return r.created, err
+	}
 	var conflicts []Conflict
 	var errs itemErrors
 	for i, item := range items {
@@ -175,7 +193,13 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 			continue
 		}
 
-		c := Change{Key: key, Op: OpPut, Value: item.Value, Private: item.Private, PreviousVersion: r.known(floor)}
+		c := Change{Key: key, Op: OpPut, Value: item.Value, Private: item.Private, PreviousVersion: r.known(newer(floor.Zone, floor.Account))}
+		if c.Created.Zone, err = created(kinds[key.Kind].zone, key.zoneKey()); err != nil {
+			return nil, err
+		}
+		if c.Created.Account, err = created(kinds[key.Kind].account, key.accountKey()); err != nil {
+			return nil, err
+		}
 		switch {
 		case item.Value.IsZero():
 			c.Op = OpDelete
@@ -186,6 +210,8 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 			c.Op = OpCreate
 		case kinds[key.Kind].owner && !exists:
 			c.Op = OpRecreate
+		case item.Private == nil && exists && r.missing:
+			errs.add(preparedChange{index: i, Change: c}, "private", ErrPrivateMissing)
 		case item.Private == nil && exists && r.private != nil:
 			if c.Private, err = e.keys.open(key.privateRef(), r.private); err != nil {
 				return nil, err

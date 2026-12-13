@@ -326,7 +326,8 @@ func TestProblemMadeElsewhere(t *testing.T) {
 	early := b.after(time.Hour).commit(t, rr(testZone, "early", dns.TypeA, "192.0.2.1"))
 	early.Seq = 1
 	mx, alias := rr(testZone, "early", dns.TypeMX, "10 alias"), rr(testZone, "alias", dns.TypeCNAME, "early")
-	early.Changes = []Change{{Key: mx.Key, Op: OpPut, Value: mx.Value}, {Key: alias.Key, Op: OpPut, Value: alias.Value}}
+	early.Changes = []Change{{Key: mx.Key, Op: OpPut, Value: mx.Value, Created: early.Changes[0].Created},
+		{Key: alias.Key, Op: OpPut, Value: alias.Value, Created: early.Changes[0].Created}}
 	c.receive(t, early)
 	if got := answer(c.Zones(), "early."+testZone, dns.TypeMX); got != "no zone" {
 		t.Errorf("a set without its zone: %s", got)
@@ -363,7 +364,7 @@ func TestZoneWithRejectedSets(t *testing.T) {
 	strange := Batch{BatchInfo: BatchInfo{Origin: 7, Seq: 1, Version: Version{Time: milliseconds(testStart.Add(time.Second)), Server: 7},
 		Author: "x", Source: "web", Time: testStart}}
 	for _, k := range []Key{RRsetKey(top, top, dns.TypeSOA), RRsetKey(top, top, dns.TypeNS), RRsetKey(top, name("www."+testZone), dns.TypeTXT)} {
-		strange.Changes = append(strange.Changes, Change{Key: k, Op: OpPut, Value: Value{Raw: &RawRRset{Data: [][]byte{{200, 1}}}}})
+		strange.Changes = append(strange.Changes, Change{Key: k, Op: OpPut, Value: Value{Raw: &RawRRset{Data: [][]byte{{200, 1}}}}, Created: s.created(t, k)})
 	}
 	r := s.receive(t, strange)
 	expect(t, "sets not used", fmt.Sprint(len(r.Rejected)), "3")

@@ -43,7 +43,8 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Modo debug | no máximo 72 h ligado | desligamento automático | tela, API ou CLI |
 | Lotes guardados para reenvio | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Marcas de exclusão | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
-| Item alterado em outro servidor depois de excluída a zona ou a conta dele, sem efeito e com a parte sigilosa cifrada | o da marca de exclusão da zona ou da conta | limpeza diária, junto com a marca | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
+| Alteração guardada sem efeito, com a parte sigilosa cifrada: chegou antes da zona ou da conta dela, ou perdeu para uma mais nova que uma exclusão ainda não recebida pode anular | o da marca de exclusão da zona ou da conta | limpeza diária, junto com a marca | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
+| Marca de que a parte sigilosa de um item ainda não chegou | até ela, ou uma versão mais nova do item, chegar | a própria gravação do item | fixo |
 | Cookie e sessão web | 30 min sem uso; 24 h no máximo | expiração no servidor e `Max-Age` | `auth.session_idle`, `auth.session_max` |
 | Tokens de API e chaves TSIG | sem prazo; data de expiração opcional | expiração ou revogação | tela ou API |
 | Contagem de tentativas de login | 24 h | memória do processo | fixo |

@@ -117,6 +117,31 @@ func (s *server) batch(t *testing.T, r Result) Batch {
 	return b[0]
 }
 
+// created returns the creations of the zone and of the account of an item that this server knows:
+// the ones of a change made here now.
+func (s *server) created(t *testing.T, k Key) (c Creations) {
+	t.Helper()
+	err := s.view(t.Context(), func(tx *txn) error {
+		a := newApplier(tx, s.keys, Version{})
+		for _, owner := range []Key{k.zoneKey(), k.accountKey()} {
+			r, err := a.load(owner)
+			if err != nil {
+				return err
+			}
+			if owner.Kind == KindZone && kinds[k.Kind].zone {
+				c.Zone = r.created
+			} else if owner.Kind == KindAccount && kinds[k.Kind].account {
+				c.Account = r.created
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
 func (s *server) receive(t *testing.T, batches ...Batch) Result {
 	t.Helper()
 	var r Result
@@ -133,22 +158,36 @@ func (s *server) receive(t *testing.T, batches ...Batch) Result {
 func (s *server) pull(t *testing.T, others ...*server) {
 	t.Helper()
 	for _, from := range others {
-		mine, err := s.Received(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		theirs, err := from.Received(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		for origin := range theirs {
-			b, err := from.Batches(t.Context(), origin, mine[origin], 1000)
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.receive(t, b...)
+		if from != s {
+			s.take(t, from, from.origins(t)...)
 		}
 	}
+}
+
+// take takes from another server only the batches of some origins.
+func (s *server) take(t *testing.T, from *server, origins ...ServerID) {
+	t.Helper()
+	mine, err := s.Received(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, origin := range origins {
+		b, err := from.Batches(t.Context(), origin, mine[origin], 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.receive(t, b...)
+	}
+}
+
+// origins returns the servers from which a server has batches, always in the same order.
+func (s *server) origins(t *testing.T) []ServerID {
+	t.Helper()
+	have, err := s.Received(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.Sorted(maps.Keys(have))
 }
 
 // show lists the sets of a zone as text, with a mark on the ones that are not active.
@@ -192,16 +231,18 @@ func expect(t *testing.T, what, got, want string) {
 }
 
 // dump returns everything that has to be the same in every server that has the same batches,
-// one line for each row, with the private parts decrypted.
+// one line for each row, with the private parts decrypted. The table dropped_rrset is not here:
+// see samePast.
 func (s *Store) dump(t *txn) (map[string]string, error) {
 	out := map[string]string{}
 	for table, query := range map[string]string{
-		"rrset":  "SELECT hex(zone) || ' ' || view || ' ' || hex(name) || ' ' || type, hex(version) || ' ' || iif(value IS NULL, '-', hex(value)) || ' ' || active FROM rrset",
+		"rrset":  "SELECT hex(zone) || ' ' || view || ' ' || hex(name) || ' ' || type, hex(version) || ' ' || iif(value IS NULL, '-', hex(value)) || ' ' || hex(zone_created) || ' ' || active FROM rrset",
 		"origin": "SELECT hex(server), have || ' ' || highest FROM origin",
 		"clock":  "SELECT '', hex(last) FROM clock",
 		"batch":  "SELECT hex(version), hex(origin) || ' ' || seq || ' ' || author || ' ' || source || ' ' || time FROM batch",
 		"change": "SELECT hex(version) || ' ' || position, op || ' ' || kind || ' ' || hex(zone) || ' ' || view || ' ' || hex(name) || ' ' || " +
-			"type || ' ' || account || ' ' || id || ' ' || iif(value IS NULL, '-', hex(value)) || ' ' || iif(previous IS NULL, '-', hex(previous)) || ' ' || hex(previous_version) FROM change",
+			"type || ' ' || account || ' ' || id || ' ' || iif(value IS NULL, '-', hex(value)) || ' ' || iif(previous IS NULL, '-', hex(previous)) || ' ' || hex(previous_version) " +
+			"|| ' ' || hex(zone_created) || ' ' || hex(account_created) || ' ' || private FROM change",
 	} {
 		err := t.each(query, nil, func(scan func(...any) error) error {
 			var key, value string
@@ -213,29 +254,47 @@ func (s *Store) dump(t *txn) (map[string]string, error) {
 			return nil, err
 		}
 	}
-	err := t.each("SELECT kind, zone, view, account, id, version, value, private, floor, created, newest FROM item", nil,
-		func(scan func(...any) error) error {
+	line := func(k Key, r row) (string, error) {
+		private := []byte("-")
+		if r.private != nil {
+			var err error
+			if private, err = s.keys.open(k.privateRef(), r.private); err != nil {
+				return "", err
+			}
+		}
+		return itemLine(r, private), nil
+	}
+	err := t.each("SELECT kind, zone, view, account, id, floor, created, newest, "+contentColumns+" FROM item", nil,
+		func(scan func(...any) error) (err error) {
 			var k Key
 			var r row
-			if err := scan(&k.Kind, nameColumn{&k.Zone}, &k.View, &k.Account, &k.ID, &r.version, &r.value, &r.private,
-				&r.floor, &r.created, &r.newest); err != nil {
+			if err := scan(&k.Kind, nameColumn{&k.Zone}, &k.View, &k.Account, &k.ID, &r.floor, &r.created, &r.newest,
+				&r.version, &r.value, &r.private, &r.missing, &r.on.Zone, &r.on.Account); err != nil {
 				return err
 			}
-			private := []byte("-")
-			if r.private != nil {
-				var err error
-				if private, err = s.keys.open(k.privateRef(), r.private); err != nil {
-					return err
-				}
+			out["item "+k.String()], err = line(k, r)
+			return err
+		})
+	if err != nil {
+		return nil, err
+	}
+	err = t.each("SELECT kind, zone, view, name, type, account, id, "+contentColumns+" FROM reserve", nil,
+		func(scan func(...any) error) (err error) {
+			var k Key
+			var r row
+			if err := scan(&k.Kind, nameColumn{&k.Zone}, &k.View, nameColumn{&k.Name}, &k.Type, &k.Account, &k.ID,
+				&r.version, &r.value, &r.private, &r.missing, &r.on.Zone, &r.on.Account); err != nil {
+				return err
 			}
-			out["item "+k.String()] = itemLine(r, private)
-			return nil
+			out["reserve "+k.String()+" "+r.version.String()], err = line(k, r)
+			return err
 		})
 	return out, err
 }
 
 func itemLine(r row, private []byte) string {
-	return fmt.Sprintf("%v %s private %s floor %v created %v newest %v", r.version, r.value, private, r.floor, r.created, r.newest)
+	return fmt.Sprintf("%v %x private %s missing %v on %v floor %v created %v newest %v", r.version, r.value, private, r.missing, r.on,
+		r.floor, r.created, r.newest)
 }
 
 func (s *server) dumped(t *testing.T) map[string]string {
@@ -273,8 +332,8 @@ func difference(got, want map[string]string) string {
 	return b.String()
 }
 
-// expected computes what a group of batches must leave in the tables rrset and item, straight
-// from the rules of specs/007 and specs/008, with all the batches at hand.
+// expected computes what a group of batches must leave in the tables rrset, item and reserve,
+// straight from the rules of specs/007 and specs/008, with all the batches at hand.
 func expected(t *testing.T, batches []Batch) map[string]string {
 	t.Helper()
 	owners := map[Key]*row{} // of the zones and accounts
@@ -303,25 +362,19 @@ func expected(t *testing.T, batches []Batch) map[string]string {
 			}
 		}
 	}
-	// The newest change of each item, among the ones that are not void.
+	// The changes of each item that are not void.
 	type change struct {
 		version Version
 		Change
 	}
-	last := map[Key]change{}
+	all := map[Key][]change{}
 	for _, b := range batches {
 		for _, c := range b.Changes {
-			void := false
-			for _, k := range append(c.Key.owners(), c.Key) {
-				if r := owners[k]; r != nil && b.Version.Less(r.floor) {
-					void = true
-				}
-			}
-			if kinds[c.Key.Kind].owner && c.Op == OpDelete {
-				void = true // it is the floor
-			}
-			if !void && last[c.Key].version.Less(b.Version) {
-				last[c.Key] = change{b.Version, c}
+			zone, account := owners[c.Key.zoneKey()], owners[c.Key.accountKey()]
+			void := zone != nil && kinds[c.Key.Kind].zone && c.Created.Zone.Less(zone.floor) ||
+				account != nil && kinds[c.Key.Kind].account && c.Created.Account.Less(account.floor)
+			if !void && (c.Op != OpDelete || !kinds[c.Key.Kind].owner) {
+				all[c.Key] = append(all[c.Key], change{b.Version, c})
 			}
 		}
 	}
@@ -332,6 +385,31 @@ func expected(t *testing.T, batches []Batch) map[string]string {
 			r.created = Version{}
 		}
 		out["item "+k.String()] = itemLine(*r, []byte("-"))
+	}
+	rowOf := func(c change) (row, []byte) {
+		private := []byte("-")
+		if len(c.Private) > 0 {
+			private = c.Private
+		}
+		return row{content: content{version: c.version, on: c.Created, value: encoded(t, c.Key, c.Value)}}, private
+	}
+	// The newest one of each item has its place. Of the others, the reserve has the ones that some
+	// later deletion could leave as the newest: no newer one is under creations as new as theirs.
+	last := map[Key]change{}
+	for k, changes := range all {
+		for _, c := range changes {
+			if last[k].version.Less(c.version) {
+				last[k] = c
+			}
+		}
+		for _, c := range changes {
+			if c.version != last[k].version && !slices.ContainsFunc(changes, func(o change) bool {
+				return c.version.Less(o.version) && !o.Created.Zone.Less(c.Created.Zone) && !o.Created.Account.Less(c.Created.Account)
+			}) {
+				r, private := rowOf(c)
+				out["reserve "+k.String()+" "+c.version.String()] = itemLine(r, private)
+			}
+		}
 	}
 	cnames, others := map[Key]Version{}, map[Key]Version{} // the newest of each name
 	for k, c := range last {
@@ -346,36 +424,31 @@ func expected(t *testing.T, batches []Batch) map[string]string {
 		group[k] = newer(group[k], c.version)
 	}
 	for k, c := range last {
-		private := []byte("-")
-		if len(c.Private) > 0 {
-			private = c.Private
+		r, private := rowOf(c)
+		if kinds[k.Kind].owner {
+			r.floor, r.created, r.newest = owners[k].floor, owners[k].created, owners[k].newest
 		}
-		switch {
-		case k.Kind == KindRRset:
-			value, active := "-", 1
-			if c.Op != OpDelete {
-				value = strings.ToUpper(hex.EncodeToString(encoded(t, k, c.Value)))
-				name := k
-				name.Type = 0
-				cname, other := cnames[name], others[name]
-				isCNAME := k.Type == dns.TypeCNAME
-				if k.Name == k.Zone { // a CNAME is never there
-					if isCNAME {
-						active = 0
-					}
-				} else if !cname.IsZero() && !other.IsZero() && other.Less(cname) != isCNAME { // specs/008, "Quem vence"
+		if k.Kind != KindRRset {
+			out["item "+k.String()] = itemLine(r, private)
+			continue
+		}
+		value, active := "-", 1
+		if c.Op != OpDelete {
+			value = strings.ToUpper(hex.EncodeToString(r.value))
+			name := k
+			name.Type = 0
+			cname, other := cnames[name], others[name]
+			isCNAME := k.Type == dns.TypeCNAME
+			if k.Name == k.Zone { // a CNAME is never there
+				if isCNAME {
 					active = 0
 				}
+			} else if !cname.IsZero() && !other.IsZero() && other.Less(cname) != isCNAME { // specs/008, "Quem vence"
+				active = 0
 			}
-			out[fmt.Sprintf("rrset %X %s %X %d", nameKey(k.Zone), k.View, nameKey(k.Name), k.Type)] =
-				fmt.Sprintf("%s %s %d", strings.ToUpper(c.version.String()), value, active)
-		case kinds[k.Kind].owner:
-			r := *owners[k]
-			r.version, r.value = c.version, c.Value.Data
-			out["item "+k.String()] = itemLine(r, private)
-		default:
-			out["item "+k.String()] = itemLine(row{version: c.version, value: c.Value.Data}, private)
 		}
+		out[fmt.Sprintf("rrset %X %s %X %d", nameKey(k.Zone), k.View, nameKey(k.Name), k.Type)] =
+			fmt.Sprintf("%X %s %X %d", c.version.bytes(), value, c.Created.Zone.bytes(), active)
 	}
 	return out
 }
@@ -393,7 +466,7 @@ func encoded(t *testing.T, k Key, v Value) []byte {
 func state(dump map[string]string) map[string]string {
 	out := map[string]string{}
 	for k, v := range dump {
-		if strings.HasPrefix(k, "rrset ") || strings.HasPrefix(k, "item ") {
+		if strings.HasPrefix(k, "rrset ") || strings.HasPrefix(k, "item ") || strings.HasPrefix(k, "reserve ") {
 			out[k] = v
 		}
 	}
