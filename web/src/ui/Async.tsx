@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { errorMessage } from "../api/client";
 import type { Pages } from "../hooks/usePages";
 import type { Resource } from "../hooks/useResource";
+import { Data } from "./Data";
 import { Button } from "./Button";
 import { Notice } from "./Notice";
 
@@ -25,7 +26,9 @@ export function LoadError({
 }) {
   return (
     <Notice tone="danger" alert title={`Could not load ${what}`}>
-      <p>{errorMessage(error)}</p>
+      <p>
+        <Data sentence value={errorMessage(error)} />
+      </p>
       <Button small onPress={onRetry}>
         Try again
       </Button>
@@ -38,7 +41,9 @@ export function ActionError({ title, error }: { title: string; error: unknown })
   if (error === undefined) return null;
   return (
     <Notice tone="danger" alert title={title}>
-      <p>{errorMessage(error)}</p>
+      <p>
+        <Data sentence value={errorMessage(error)} />
+      </p>
     </Notice>
   );
 }

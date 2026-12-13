@@ -2,9 +2,11 @@ import { ApiError, errorMessage } from "../../api/client";
 import type { Conflict, ProblemItem } from "../../api/types";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
+import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff, Value } from "../../ui/Diff";
 import { Notice } from "../../ui/Notice";
+import { plain, raw } from "../../untrusted";
 import { draftKey, type Draft, type Drafts } from "./drafts";
 
 /** Why the last attempt to save failed, tied to the changes it was about. */
@@ -19,6 +21,11 @@ function problemsOf(failure: SaveFailure | undefined, key: string): ProblemItem[
   return (failure.error.problem.errors ?? []).filter(
     (e) => e.index !== null && failure.keys[e.index] === key,
   );
+}
+
+/** Whether the API said which changes are in conflict: each one explains itself on the list. */
+function hasConflicts({ error }: SaveFailure): boolean {
+  return error instanceof ApiError && (error.problem.conflicts ?? []).length > 0;
 }
 
 /** The conflict of a change, until it starts from the version that is on the server now. */
@@ -62,15 +69,18 @@ export function ReviewDialog({
 
   return (
     <Dialog title="Review pending changes" onClose={onClose} wide>
-      {failure !== undefined &&
-        !(failure.error instanceof ApiError && failure.error.status === 412) && (
-          <Notice tone="danger" alert title="Nothing was saved">
-            <p>{errorMessage(failure.error)}</p>
-            {general.map((e) => (
-              <p key={e.detail}>{e.detail}</p>
-            ))}
-          </Notice>
-        )}
+      {failure !== undefined && !hasConflicts(failure) && (
+        <Notice tone="danger" alert title="Nothing was saved">
+          <p>
+            <Data sentence value={errorMessage(failure.error)} />
+          </p>
+          {general.map((e) => (
+            <p key={raw(e.detail)}>
+              <Data sentence value={e.detail} />
+            </p>
+          ))}
+        </Notice>
+      )}
       {open > 0 && (
         <Notice tone="warning" alert title="Nothing was saved: somebody changed the same records">
           <p>
@@ -86,18 +96,20 @@ export function ReviewDialog({
           const conflict = openConflict(failure, draft);
           const problems = problemsOf(failure, key);
           const again = reactivated(draft);
-          const label = `${draft.name} ${draft.type}`;
+          const label = `${plain(draft.name)} ${draft.type}`;
           return (
             <li key={key} className="review-item">
               <div className="review-head">
                 <h3>
-                  <span className="code">{label}</span>
+                  <span className="code">
+                    <Data value={draft.name} /> {draft.type}
+                  </span>
                 </h3>
                 <ChangeBadge draft={draft} />
               </div>
               {problems.map((p) => (
-                <p key={p.detail} className="field-error">
-                  {p.detail}
+                <p key={raw(p.detail)} className="field-error">
+                  <Data sentence value={p.detail} />
                 </p>
               ))}
               {again.length > 0 && (
@@ -138,7 +150,11 @@ export function ReviewDialog({
                   <section aria-label={`Current value of ${label}`}>
                     <h4>
                       Current value
-                      {conflict.current && `, by ${conflict.current.updated_by}`}
+                      {conflict.current && (
+                        <>
+                          , by <Data value={conflict.current.updated_by} />
+                        </>
+                      )}
                     </h4>
                     <Value value={conflict.current} />
                     <Button

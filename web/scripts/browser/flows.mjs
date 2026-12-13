@@ -36,6 +36,13 @@ async function expectFocusKept(page, when, label) {
     .catch(() => fail(`${label}: ${when}, the focus is lost`));
 }
 
+/** The focus is on the control with this name. */
+async function expectFocusOn(page, name, when, label) {
+  await page
+    .waitForFunction((want) => document.activeElement?.textContent.trim() === want, name)
+    .catch(() => fail(`${label}: ${when}, the focus is not on "${name}"`));
+}
+
 async function heading(page, name) {
   await page.getByRole("heading", { level: 1, name, exact: true }).waitFor();
   await settle(page);
@@ -315,6 +322,51 @@ async function accounts({ context, base, check, label }) {
   await check(page, "last administrator");
 }
 
+/** A name with what cannot be seen: the page shows it, and a copy of it is still the same name. */
+async function disguisedName({ page, check, label }) {
+  const name = "safe\u202egnp\u200b.exe";
+  await button(page, "New token").click();
+  const form = dialogOf(page, "New API token");
+  await form.getByLabel("Name", { exact: true }).fill(name);
+  await form.getByText("It has characters that cannot be seen:").waitFor();
+  await check(page, "name with hidden characters");
+  await form.getByLabel("Zone names").fill("example.net");
+  await button(form, "Create token").click();
+  await button(page.getByRole("dialog"), "I have copied it").click();
+  const shown = page.locator("th bdi");
+  await shown.waitFor();
+  const seen = await shown.evaluate((element) => {
+    const marks = [...element.querySelectorAll(".mark")];
+    const letters = [...element.childNodes].map((node) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const { left, top, bottom } = range.getClientRects()[0];
+      return { left, middle: (top + bottom) / 2, bottom };
+    });
+    getSelection().selectAllChildren(element);
+    document.execCommand("copy");
+    getSelection().removeAllRanges();
+    return {
+      names: marks.map((mark) => getComputedStyle(mark, "::before").content),
+      visible: marks.every((mark) => mark.getBoundingClientRect().width > 20),
+      // Each part starts after the one before it, or on the next line: nothing turned the line around.
+      ordered: letters.every(
+        (at, i) => i === 0 || at.middle > letters[i - 1].bottom || at.left >= letters[i - 1].left,
+      ),
+    };
+  });
+  if (seen.names.join() !== '"U+202E","U+200B"' || !seen.visible)
+    fail(`${label}: the marks of the hidden characters are ${seen.names.join()}`);
+  if (!seen.ordered) fail(`${label}: a name changes the order of its own letters`);
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  if (copied !== name)
+    fail(`${label}: copied ${JSON.stringify(copied)}, want ${JSON.stringify(name)}`);
+  await button(page, "Revoke safe[U+202E]gnp[U+200B].exe").click();
+  await check(page, "question about a name with hidden characters");
+  await button(dialogOf(page, "Revoke token"), "Revoke token").click();
+  await shown.waitFor({ state: "detached" });
+}
+
 async function tokensAndKeys({ context, base, check, label }) {
   const page = await openAs(context, base, "editor", "/account", label);
   await button(page, "New token").click();
@@ -333,9 +385,11 @@ async function tokensAndKeys({ context, base, check, label }) {
   await page.keyboard.press("Escape");
   if (!(await secret.isVisible())) fail(`${label}: Escape closed the only view of the token`);
   await button(secret, "I have copied it").click();
+  await expectFocusOn(page, "New token", "after the token was shown", label);
   await button(page, "Revoke lego").click();
   await button(dialogOf(page, "Revoke token"), "Revoke token").click();
   await page.getByText("Token lego revoked.").waitFor();
+  await disguisedName({ page, check, label });
 
   await goTo(page, "/zones/example.net/tsig-keys", "example.net TSIG keys");
   await button(page, "New key").click();
@@ -347,6 +401,7 @@ async function tokensAndKeys({ context, base, check, label }) {
   await key.getByLabel("Name", { exact: true }).fill("certbot-web2");
   await button(key, "Create key").click();
   await button(dialogOf(page, "Key certbot-web2 created"), "I have copied it").click();
+  await expectFocusOn(page, "New key", "after the key was shown", label);
   await button(page, "Delete certbot-web2").waitFor();
 }
 
@@ -386,6 +441,38 @@ async function notices({ context, base, check, label }) {
   await page.getByText(/ns1 is isolated/).click();
   await page.getByText(/It still answers queries/).waitFor();
   await check(page, "isolated server, with details");
+
+  // Every notice at once, on the smallest phone: each is on the screen, or opens with the keyboard.
+  await page.getByText(/ns1 is isolated/).click();
+  await goTo(page, "/logs", "Query logging and debug");
+  await button(page, "Turn query logging on").click();
+  const turnedOn = page.getByText("Query logging and debug mode are on.");
+  await turnedOn.waitFor();
+  await goTo(page, "/zones/example.net", "example.net Records");
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: 568 });
+  for (const text of ["Prototype with simulated data.", /ns1 is isolated/, turnedOn]) {
+    const notice = typeof text === "object" && "isVisible" in text ? text : page.getByText(text);
+    const box = await notice.boundingBox();
+    if (box === null || box.y < 0 || box.y + box.height > 568)
+      fail(`${label}: "${await notice.innerText()}" is out of a small screen`);
+  }
+  await check(page, "every notice on a small phone");
+  await turnedOn.locator("xpath=ancestor::summary").focus();
+  await page.keyboard.press("Enter");
+  const links = ["Change query logging", "Change debug mode"];
+  for (const name of links) {
+    await page.keyboard.press("Tab");
+    await expectFocusOn(page, name, "with the notices open", label);
+    const box = await page.getByRole("link", { name }).boundingBox();
+    if (box === null || box.y < 0 || box.y + box.height > 568)
+      fail(`${label}: "${name}" is out of a small screen`);
+  }
+  // They are longer than their part of the screen, which scrolls by itself.
+  await page.evaluate(() => document.querySelector(".notices").scrollTo(0, 0));
+  await check(page, "every notice on a small phone, with details");
+  await checkTabOrder(page, `${label}, small phone`);
+  await page.setViewportSize(size);
 }
 
 /** A page that fails to be drawn, still with the notice that the data is simulated. */
@@ -412,7 +499,9 @@ async function logs({ context, base, check, label }) {
   await button(page, "Turn debug mode on").click();
   await page.getByText(/Debug mode is on until/).waitFor();
   await button(page, "Turn query logging on").click();
+  await page.getByText("Query logging and debug mode are on.").click();
   await page.getByText(/Every query to this server is being logged/).waitFor();
+  await page.getByText(/Debug mode is on until/).waitFor();
   await check(page, "logging on");
   await page.getByRole("link", { name: "Audit" }).click();
   await heading(page, "Audit");

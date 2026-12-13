@@ -1,13 +1,15 @@
+import type { Untrusted } from "../untrusted";
 import { Button } from "./Button";
 import { CopyButton } from "./CopyButton";
+import { Data, type Phrase } from "./Data";
 import { Dialog } from "./Dialog";
 import { Notice } from "./Notice";
 
 interface SecretDialogProps {
-  title: string;
+  title: Phrase;
   /** "token" or "secret". */
   what: string;
-  value: string;
+  value: Untrusted;
   onClose: () => void;
 }
 
@@ -19,7 +21,9 @@ export function SecretDialog({ title, what, value, onClose }: SecretDialogProps)
         <p>It is shown only this time. If you lose it, create another one and revoke this one.</p>
       </Notice>
       <div className="secret">
-        <code>{value}</code>
+        <code>
+          <Data value={value} />
+        </code>
         <CopyButton what={what} text={value} />
       </div>
       <div className="dialog-actions">

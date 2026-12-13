@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
 import type { Change, RRset, RRsetValue } from "../../api/types";
+import { raw, type AnyText, type Untrusted } from "../../untrusted";
 
 /** A change to a record set that was not sent yet. */
 export interface Draft {
-  name: string;
+  name: Untrusted;
   type: string;
   /** The set as it was read, or null when it is new. */
   base: RRset | null;
@@ -11,8 +12,8 @@ export interface Draft {
   value: RRsetValue | null;
 }
 
-export function draftKey(item: { name: string; type: string }): string {
-  return `${item.name} ${item.type}`;
+export function draftKey(item: { name: AnyText; type: string }): string {
+  return `${raw(item.name)} ${item.type}`;
 }
 
 export function sameValue(a: RRsetValue | null, b: RRsetValue | null): boolean {
@@ -27,10 +28,12 @@ export function sameValue(a: RRsetValue | null, b: RRsetValue | null): boolean {
 export function toChange(draft: Draft): Change {
   return {
     op: draft.value === null ? "delete" : "put",
-    name: draft.name,
+    name: raw(draft.name),
     type: draft.type,
     version: draft.base?.version ?? null,
-    ...(draft.value === null ? {} : { ttl: draft.value.ttl, records: draft.value.records }),
+    ...(draft.value === null
+      ? {}
+      : { ttl: draft.value.ttl, records: draft.value.records.map(raw) }),
   };
 }
 

@@ -1,11 +1,11 @@
-import type { Change, ProblemItem } from "../api/types";
+import type { Change, ProblemItem } from "./shapes";
 import { absolute, nameError, relative } from "../dns/names";
 import { checkValues, parseRecord, recordTypes, ttlError } from "../dns/records";
 import { setKey, viewSet, type StoredZone } from "./state";
 
 const editable = new Set(recordTypes.map((t) => t.type));
 
-function checkChange(change: Change, index: number): ProblemItem[] {
+function checkChange(zone: string, change: Change, index: number): ProblemItem[] {
   const at = (field: string, detail: string): ProblemItem => ({ index, field, detail });
   if (!editable.has(change.type)) return [at("type", `${change.type} cannot be edited.`)];
   const problems: ProblemItem[] = [];
@@ -22,7 +22,9 @@ function checkChange(change: Change, index: number): ProblemItem[] {
   for (const record of records) {
     const values = parseRecord(change.type, record);
     const problem =
-      values === undefined ? "incomplete" : Object.values(checkValues(change.type, values))[0];
+      values === undefined
+        ? "incomplete"
+        : Object.values(checkValues(change.type, values, zone))[0];
     if (problem !== undefined) problems.push(at("records", `"${record}": ${problem}`));
   }
   return problems;
@@ -30,7 +32,7 @@ function checkChange(change: Change, index: number): ProblemItem[] {
 
 /** Applies the zone rules of specs/005 to the zone that would result from the changes. */
 export function checkZone(zone: StoredZone, changes: Change[]): ProblemItem[] {
-  const problems = changes.flatMap(checkChange);
+  const problems = changes.flatMap((change, i) => checkChange(zone.name, change, i));
   if (problems.length > 0) return problems;
 
   const active = new Map<

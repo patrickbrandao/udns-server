@@ -4,9 +4,11 @@ import { useAction } from "../../hooks/useAction";
 import { useResource } from "../../hooks/useResource";
 import { ActionError, ResourceView } from "../../ui/Async";
 import { Button } from "../../ui/Button";
+import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff } from "../../ui/Diff";
 import { Time } from "../../ui/Timestamp";
+import { raw } from "../../untrusted";
 import { useZone } from "./context";
 
 interface RestoreDialogProps {
@@ -25,7 +27,7 @@ const titles: Record<RestoreTarget["scope"], string> = {
 /** Shows what a restoration changes before it is done. Readers only compare. */
 export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDialogProps) {
   const { zone, canEdit } = useZone();
-  const plan = useResource(`restore/${zone.name}/${JSON.stringify(target)}`, (signal) =>
+  const plan = useResource(`restore/${raw(zone.name)}/${JSON.stringify(target)}`, (signal) =>
     api.planRestore(zone.name, target, signal),
   );
   const version = plan.data?.version;
@@ -50,9 +52,9 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
           ) : (
             <ul className="review">
               {changes.map((change) => (
-                <li key={`${change.name} ${change.type}`} className="review-item">
+                <li key={`${raw(change.name)} ${change.type}`} className="review-item">
                   <h3 className="code">
-                    {change.name} {change.type}
+                    <Data value={change.name} /> {change.type}
                   </h3>
                   <Diff before={change.before} after={change.after} />
                 </li>

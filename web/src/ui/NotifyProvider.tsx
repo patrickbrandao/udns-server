@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Button } from "./Button";
+import { phrase, type Phrase } from "./Data";
 import { Icon } from "./Icon";
 import { NotifyContext } from "./notifications";
 
 export function NotifyProvider({ children }: { children: ReactNode }) {
-  const [message, setMessage] = useState<{ text: string; id: number }>();
-  const notify = useCallback((text: string) => {
+  const [message, setMessage] = useState<{ text: Phrase; id: number }>();
+  const notify = useCallback((text: Phrase) => {
     setMessage((previous) => ({ text, id: (previous?.id ?? 0) + 1 }));
   }, []);
 
@@ -27,7 +28,7 @@ export function NotifyProvider({ children }: { children: ReactNode }) {
           {message !== undefined && (
             <p key={message.id} className="toast">
               <Icon name="ok" />
-              {message.text}
+              {phrase(message.text)}
             </p>
           )}
         </div>

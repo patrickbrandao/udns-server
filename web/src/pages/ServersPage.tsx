@@ -6,10 +6,12 @@ import { Page } from "../layout/Page";
 import { PagesView } from "../ui/Async";
 import { Badge, type Tone } from "../ui/Badge";
 import { Button } from "../ui/Button";
+import { Data, DataList } from "../ui/Data";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { Notice } from "../ui/Notice";
 import { useNotify } from "../ui/notifications";
 import { Time } from "../ui/Timestamp";
+import { plain, raw } from "../untrusted";
 
 const states: Record<SyncState, { tone: Tone; label: string }> = {
   waiting: { tone: "info", label: "Making its first copy" },
@@ -34,7 +36,11 @@ export function ServersPage() {
         </Button>
       }
     >
-      {self && <p>As seen by {self.name}, the server you are using.</p>}
+      {self && (
+        <p>
+          As seen by <Data value={self.name} />, the server you are using.
+        </p>
+      )}
       <PagesView what="servers" pages={pages} empty={<p>No servers.</p>}>
         {(servers) => (
           <ul className="servers">
@@ -42,7 +48,7 @@ export function ServersPage() {
               <li key={server.id} className="card">
                 <div className="review-head">
                   <h2>
-                    {server.name}
+                    <Data value={server.name} />
                     {server.self && <span className="muted"> (this server)</span>}
                   </h2>
                   {server.self || server.connected ? (
@@ -54,7 +60,9 @@ export function ServersPage() {
                 <dl className="pairs">
                   <div>
                     <dt>Addresses</dt>
-                    <dd className="code">{server.addresses.join(", ")}</dd>
+                    <dd className="code">
+                      <DataList values={server.addresses} />
+                    </dd>
                   </div>
                   {!server.self && (
                     <>
@@ -89,23 +97,29 @@ export function ServersPage() {
                   )}
                   <div>
                     <dt>Version</dt>
-                    <dd>{server.software}</dd>
+                    <dd>
+                      <Data value={server.software} />
+                    </dd>
                   </div>
                   <div>
                     <dt>Identity</dt>
-                    <dd className="code">{server.id}</dd>
+                    <dd className="code">
+                      <Data value={server.id} />
+                    </dd>
                   </div>
                 </dl>
                 {server.warnings.map((warning) => (
-                  <Notice key={warning} tone="warning">
-                    <p>{warning}</p>
+                  <Notice key={raw(warning)} tone="warning">
+                    <p>
+                      <Data sentence value={warning} />
+                    </p>
                   </Notice>
                 ))}
                 {!server.self && (
                   <div className="row">
                     <Button
                       small
-                      aria-label={`Retire ${server.name}`}
+                      aria-label={`Retire ${plain(server.name)}`}
                       onPress={() => {
                         setRetiring(server);
                       }}
@@ -124,20 +138,28 @@ export function ServersPage() {
           title="Retire server"
           action="Retire server"
           failure="Could not retire the server"
-          typed={{ label: `Type ${retiring.name} to confirm`, value: retiring.name }}
+          typed={retiring.name}
           onClose={() => {
             setRetiring(undefined);
           }}
           onConfirm={async () => {
             await api.retireServer(retiring);
             setRetiring(undefined);
-            notify(`${retiring.name} is no longer part of the group.`);
+            notify(
+              <>
+                <Data value={retiring.name} /> is no longer part of the group.
+              </>,
+            );
             pages.reload();
           }}
         >
           <p>
-            The other servers stop accepting <strong>{retiring.name}</strong>, and what is kept for
-            it is discarded. Changes made only there, and not sent yet, are lost.
+            The other servers stop accepting{" "}
+            <strong>
+              <Data value={retiring.name} />
+            </strong>
+            , and what is kept for it is discarded. Changes made only there, and not sent yet, are
+            lost.
           </p>
           <Notice tone="warning" title="It still knows the secret of the group">
             <p>

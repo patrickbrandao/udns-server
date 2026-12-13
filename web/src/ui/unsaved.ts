@@ -5,8 +5,10 @@ import { useLocation } from "react-router";
 export interface Unsaved {
   /** What would be lost, in words: "2 changes to example.net". */
   what: string;
-  /** Address where it lives: going to it, or to a page below it, loses nothing. */
-  within: string;
+  /** The page where it is typed: going to any other one loses it. */
+  page: string;
+  /** It is kept for a whole part of the interface: going to any page at or below it loses nothing. */
+  keptBelow?: string | undefined;
 }
 
 export interface UnsavedRegistry {
@@ -32,13 +34,20 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
   event.preventDefault();
 }
 
+/** Whether going to the address loses what was typed. */
+export function isLost({ page, keptBelow }: Unsaved, pathname: string): boolean {
+  if (keptBelow === undefined) return pathname !== page;
+  return pathname !== keptBelow && !pathname.startsWith(`${keptBelow}/`);
+}
+
 /**
  * Protects what is on a form. While `what` is not undefined, leaving the page asks first, and
- * so does closing the tab.
+ * so does closing the tab. A form lives only in its own page; `keptBelow` is for what outlives it,
+ * as the pending changes of a zone, which its sections share.
  */
 export function useUnsaved(
   what: string | undefined,
-  within?: string,
+  keptBelow?: string,
 ): {
   /** Runs what loses it, after asking when there is something to lose. */
   guard: (discard: () => void) => void;
@@ -46,17 +55,16 @@ export function useUnsaved(
 } {
   const { add, ask, forget } = useUnsavedRegistry();
   const { pathname } = useLocation();
-  const home = within ?? pathname;
   // Before anything else that the same change of the page causes, as a redirection.
   useLayoutEffect(() => {
     if (what === undefined) return;
-    const remove = add({ what, within: home });
+    const remove = add({ what, page: pathname, keptBelow });
     window.addEventListener("beforeunload", warnBeforeUnload);
     return () => {
       remove();
       window.removeEventListener("beforeunload", warnBeforeUnload);
     };
-  }, [add, what, home]);
+  }, [add, what, pathname, keptBelow]);
   return {
     guard: (discard) => {
       if (what === undefined) discard();

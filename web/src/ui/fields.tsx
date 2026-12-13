@@ -1,12 +1,16 @@
 import { useId, useState, type ComponentProps, type ReactNode } from "react";
+import { hasHidden, plain } from "../untrusted";
+import { Data, phrase, type Phrase } from "./Data";
 
 interface FieldProps {
-  label: string;
-  hint?: ReactNode;
-  error?: string | undefined;
+  label: Phrase;
+  hint?: Phrase;
+  error?: Phrase;
 }
 
 interface FrameProps extends FieldProps {
+  /** What is typed, when it can be read on the screen. */
+  value?: string | undefined;
   children: (ids: {
     id: string;
     "aria-describedby": string | undefined;
@@ -15,14 +19,20 @@ interface FrameProps extends FieldProps {
 }
 
 /** Label, hint and error of a field, tied to the control for screen readers. */
-function Frame({ label, hint, error, children }: FrameProps) {
+function Frame({ label, hint, error, value = "", children }: FrameProps) {
   const id = useId();
-  const described = [hint !== undefined && `${id}-hint`, error !== undefined && `${id}-error`]
+  // An input draws what it has as it is: this says what cannot be seen in it.
+  const hidden = hasHidden(value);
+  const described = [
+    hint !== undefined && `${id}-hint`,
+    error !== undefined && `${id}-error`,
+    hidden && `${id}-hidden`,
+  ]
     .filter(Boolean)
     .join(" ");
   return (
     <div className="field">
-      <label htmlFor={id}>{label}</label>
+      <label htmlFor={id}>{phrase(label)}</label>
       {children({
         id,
         "aria-describedby": described === "" ? undefined : described,
@@ -30,12 +40,17 @@ function Frame({ label, hint, error, children }: FrameProps) {
       })}
       {error !== undefined && (
         <p id={`${id}-error`} className="field-error">
-          {error}
+          {phrase(error)}
+        </p>
+      )}
+      {hidden && (
+        <p id={`${id}-hidden`} className="field-hint">
+          It has characters that cannot be seen: <Data value={value} />
         </p>
       )}
       {hint !== undefined && (
         <p id={`${id}-hint`} className="field-hint">
-          {hint}
+          {phrase(hint)}
         </p>
       )}
     </div>
@@ -54,7 +69,12 @@ const noCorrections = { autoCapitalize: "none", autoCorrect: "off", spellCheck: 
 
 export function TextField({ label, hint, error, value, onChange, code, ...input }: InputProps) {
   return (
-    <Frame label={label} hint={hint} error={error}>
+    <Frame
+      label={label}
+      hint={hint}
+      error={error}
+      value={input.type === "password" ? undefined : value}
+    >
       {(ids) => (
         <input
           type="text"
@@ -80,7 +100,7 @@ type TextAreaProps = FieldProps &
 
 export function TextAreaField({ label, hint, error, value, onChange, ...input }: TextAreaProps) {
   return (
-    <Frame label={label} hint={hint} error={error}>
+    <Frame label={label} hint={hint} error={error} value={value}>
       {(ids) => (
         <textarea
           rows={3}
@@ -132,7 +152,7 @@ export function SelectField({
         >
           {all.map((o) => (
             <option key={o.value} value={o.value}>
-              {o.label}
+              {plain(o.label)}
             </option>
           ))}
         </select>
@@ -142,8 +162,8 @@ export function SelectField({
 }
 
 interface CheckboxProps {
-  label: ReactNode;
-  hint?: string;
+  label: Phrase;
+  hint?: Phrase;
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
@@ -163,10 +183,10 @@ export function Checkbox({ label, hint, checked, onChange, disabled }: CheckboxP
           onChange(e.target.checked);
         }}
       />
-      <label htmlFor={id}>{label}</label>
+      <label htmlFor={id}>{phrase(label)}</label>
       {hint !== undefined && (
         <p id={`${id}-hint`} className="field-hint">
-          {hint}
+          {phrase(hint)}
         </p>
       )}
     </div>

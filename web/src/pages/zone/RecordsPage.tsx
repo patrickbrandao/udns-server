@@ -10,12 +10,14 @@ import { usePages } from "../../hooks/usePages";
 import { PagesView } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
+import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff } from "../../ui/Diff";
 import { Checkbox, SelectField, TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
 import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
+import { plain, raw, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
 import { draftKey, toChange, type Draft } from "./drafts";
 import { RecordDialog } from "./RecordDialog";
@@ -28,8 +30,8 @@ import {
 } from "./ReviewDialog";
 
 /** Whether the API accepts deleting the set: a zone always keeps its SOA and NS records. */
-function canDelete(set: { name: string; type: string }): boolean {
-  return !(set.name === "@" && (set.type === "SOA" || set.type === "NS"));
+function canDelete(set: { name: Untrusted; type: string }): boolean {
+  return !(raw(set.name) === "@" && (set.type === "SOA" || set.type === "NS"));
 }
 
 /** Records of a zone, with filters. Changes wait on the screen and are saved as one batch. */
@@ -42,7 +44,7 @@ export function RecordsPage() {
   const inactive = params.get("inactive") === "true";
   const settledName = useDebounced(name.trim());
   const pages = usePages(
-    `rrsets/${zone.name}/${type}/${String(inactive)}/${settledName}`,
+    `rrsets/${raw(zone.name)}/${type}/${String(inactive)}/${settledName}`,
     (cursor, signal) =>
       api.rrsets(zone.name, { name: settledName, type, inactive }, cursor, signal),
   );
@@ -156,7 +158,9 @@ export function RecordsPage() {
           <Table label="New record sets" columns={["Name", "Type", "TTL", "Records", "Actions"]}>
             {added.map((draft) => (
               <Row key={draftKey(draft)} mark="new">
-                <HeaderCell className="code">{draft.name}</HeaderCell>
+                <HeaderCell className="code">
+                  <Data value={draft.name} />
+                </HeaderCell>
                 <Cell label="Type" className="code cell-short">
                   {draft.type}
                 </Cell>
@@ -169,7 +173,7 @@ export function RecordsPage() {
                 <Cell className="cell-actions">
                   <Button
                     small
-                    aria-label={`Edit ${draft.name} ${draft.type}`}
+                    aria-label={`Edit ${plain(draft.name)} ${draft.type}`}
                     onPress={() => {
                       setEditing({ draft });
                     }}
@@ -178,7 +182,7 @@ export function RecordsPage() {
                   </Button>
                   <Button
                     small
-                    aria-label={`Undo the new ${draft.name} ${draft.type}`}
+                    aria-label={`Undo the new ${plain(draft.name)} ${draft.type}`}
                     onPress={() => {
                       drafts.remove(draftKey(draft));
                     }}
@@ -245,7 +249,7 @@ export function RecordsPage() {
             {sets.map((set) => {
               const key = draftKey(set);
               const draft = drafts.get(key);
-              const label = `${set.name} ${set.type}`;
+              const label = `${plain(set.name)} ${set.type}`;
               return (
                 <Row
                   key={key}
@@ -269,7 +273,9 @@ export function RecordsPage() {
                     </Cell>
                   )}
                   <HeaderCell className="code">
-                    <span title={displayName(set.name, zone.name)}>{set.name}</span>
+                    <span title={plain(displayName(raw(set.name), raw(zone.name)))}>
+                      <Data value={set.name} />
+                    </span>
                   </HeaderCell>
                   <Cell label="Type" className="code cell-short">
                     {set.type}
@@ -375,7 +381,7 @@ export function RecordsPage() {
 
       {editing && (
         <RecordDialog
-          zone={zone.name}
+          zone={raw(zone.name)}
           draft={editing.draft}
           conflict={editing.draft && openConflict(failure, editing.draft)}
           isTaken={(key) => drafts.get(key) !== undefined || items.some((s) => draftKey(s) === key)}
@@ -426,14 +432,16 @@ export function RecordsPage() {
 const shown = 6;
 
 /** Records of a set, one per line. Long sets start folded. */
-function RecordList({ records }: { records: string[] }) {
+function RecordList({ records }: { records: Untrusted[] }) {
   const [all, setAll] = useState(false);
   const visible = all ? records : records.slice(0, shown);
   return (
     <>
       <ul className="code-list">
         {visible.map((record) => (
-          <li key={record}>{record}</li>
+          <li key={raw(record)}>
+            <Data value={record} />
+          </li>
         ))}
       </ul>
       {records.length > shown && !all && (

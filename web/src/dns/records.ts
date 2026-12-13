@@ -1,6 +1,6 @@
 import { parseIPv4, parseIPv6 } from "./ip";
 import { contactAddress, contactError, contactName } from "./mailbox";
-import { absolute, nameError } from "./names";
+import { absolute, nameErrorIn } from "./names";
 
 /**
  * Record types that can be edited (D-0045) and the form of each one. The text form of a
@@ -20,7 +20,8 @@ export interface Field {
   optional?: boolean;
   /** Filled in by the server. */
   readOnly?: boolean;
-  check?: (value: string) => string | undefined;
+  /** `zone` is the one where the record is: names without a final dot are inside it. */
+  check?: (value: string, zone: string) => string | undefined;
 }
 
 export type Values = Record<string, string>;
@@ -52,7 +53,7 @@ function nameField(key: string, label: string, hint?: string): Field {
     label,
     kind: "name",
     ...(hint ? { hint } : {}),
-    check: (v) => (v === "@" || v === "." ? undefined : nameError(v)),
+    check: (v, zone) => (v === "@" || v === "." ? undefined : nameErrorIn(zone, v)),
   };
 }
 
@@ -265,7 +266,7 @@ export const recordTypes: readonly RecordType[] = [
         label: "Contact",
         kind: "mailbox",
         hint: "An address, or the mailbox as a name: hostmaster.example.net.",
-        check: (v) => (v === "@" || v === "." ? undefined : contactError(v)),
+        check: (v, zone) => (v === "@" || v === "." ? undefined : contactError(v, zone)),
       },
       numberField("serial", "Serial", 4294967295, {
         readOnly: true,
@@ -325,30 +326,85 @@ function quote(text: string): string {
   return strings.join(" ");
 }
 
+/** What the text of a record has at the place of each field, as it is written there. */
+function fieldTexts(type: string, text: string): Values {
+  const trimmed = text.trim();
+  if (type === "TXT") return { text: trimmed };
+  const { fields } = recordType(type);
+  const parts = words(trimmed);
+  return Object.fromEntries(
+    // Hexadecimal data and service parameters, always at the end, may have spaces.
+    fields.map(({ key }, i) => [
+      key,
+      i === fields.length - 1 ? parts.slice(i).join(" ") : (parts[i] ?? ""),
+    ]),
+  );
+}
+
 /** Reads the text of a record into the fields of its form, or returns undefined. */
 export function parseRecord(type: string, text: string): Values | undefined {
-  const { fields } = recordType(type);
-  const trimmed = text.trim();
-  if (trimmed === "") return undefined;
-  if (type === "TXT") return { text: unquote(trimmed) };
-  const parts = words(trimmed);
+  if (text.trim() === "") return undefined;
+  const texts = fieldTexts(type, text);
   const values: Values = {};
-  for (const [i, field] of fields.entries()) {
-    const last = i === fields.length - 1;
-    // Hexadecimal data and service parameters may have spaces.
-    const value = last ? parts.slice(i).join(field.kind === "long" ? "" : " ") : (parts[i] ?? "");
+  for (const field of recordType(type).fields) {
+    const value = texts[field.key] ?? "";
     if (value === "" && !field.optional) return undefined;
     if (field.kind === "mailbox") values[field.key] = contactAddress(value);
-    else values[field.key] = field.key === "value" ? unquote(value) : value;
+    else if (type === "TXT" || field.key === "value") values[field.key] = unquote(value);
+    else values[field.key] = field.kind === "long" ? value.replaceAll(" ", "") : value;
   }
   return values;
 }
 
-/** Writes the fields of a form as the text of a record, with every name in full. */
-export function formatRecord(type: string, values: Values, zone: string): string {
-  if (type === "TXT") return quote(values.text ?? "");
+/** The records of a stored set, and every text that they have in each field. */
+export interface Stored {
+  records: ReadonlySet<string>;
+  fields: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+export function readStored(type: string, records: readonly string[]): Stored {
+  const texts = records.map((record) => fieldTexts(type, record));
+  const fields = recordType(type).fields.map(
+    ({ key }) => [key, new Set(texts.map((t) => t[key] ?? ""))] as const,
+  );
+  return { records: new Set(records), fields: new Map(fields) };
+}
+
+/**
+ * Fields that nobody touched, with the text that they have in the stored records: they are
+ * stored again exactly like that, and what is already stored is not refused in a change to
+ * something else. `source` is the text that the values were read from.
+ */
+export function untouchedFields(
+  type: string,
+  values: Values,
+  source: string | undefined,
+  stored: Stored,
+): Values {
+  const read = source === undefined ? undefined : parseRecord(type, source);
+  if (source === undefined || read === undefined) return {};
+  return Object.fromEntries(
+    Object.entries(fieldTexts(type, source)).filter(
+      ([key, text]) => read[key] === values[key] && stored.fields.get(key)?.has(text),
+    ),
+  );
+}
+
+/**
+ * Writes the fields of a form as the text of a record, with every name in full. The untouched
+ * ones are written as they were.
+ */
+export function formatRecord(
+  type: string,
+  values: Values,
+  zone: string,
+  untouched: Values = {},
+): string {
+  if (type === "TXT") return untouched.text ?? quote(values.text ?? "");
   return recordType(type)
     .fields.map((field) => {
+      const stored = untouched[field.key];
+      if (stored !== undefined) return stored;
       const value = (values[field.key] ?? "").trim();
       if (field.kind === "name") return value === "." ? "." : absolute(value, zone);
       if (field.kind === "mailbox") return contactName(value, zone);
@@ -360,17 +416,22 @@ export function formatRecord(type: string, values: Values, zone: string): string
     .join(" ");
 }
 
-/** Problems of a form, by field. */
-export function checkValues(type: string, values: Values): Record<string, string> {
+/** Problems of a form, by field. What nobody touched is not looked at. */
+export function checkValues(
+  type: string,
+  values: Values,
+  zone: string,
+  untouched: Values = {},
+): Record<string, string> {
   const errors: Record<string, string> = {};
   for (const field of recordType(type).fields) {
-    if (field.readOnly) continue;
+    if (field.readOnly || untouched[field.key] !== undefined) continue;
     const value = (values[field.key] ?? "").trim();
     if (value === "") {
       if (!field.optional) errors[field.key] = `${field.label} is required.`;
       continue;
     }
-    const problem = field.check?.(value);
+    const problem = field.check?.(value, zone);
     if (problem !== undefined) errors[field.key] = problem;
   }
   return errors;

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../api/client";
 import { useAction } from "../hooks/useAction";
@@ -6,11 +6,13 @@ import { usePages } from "../hooks/usePages";
 import { useStatus } from "../layout/status";
 import { ActionError, Loading, PagesView } from "../ui/Async";
 import { Button } from "../ui/Button";
+import { Data } from "../ui/Data";
 import { SelectField } from "../ui/fields";
 import { Notice } from "../ui/Notice";
 import { useNotify } from "../ui/notifications";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
+import { raw } from "../untrusted";
 import { zonePath } from "./zone/path";
 
 /** Query logging of this server and by zone, and the debug mode (specs/014). */
@@ -33,7 +35,11 @@ export function LoggingPage() {
         <>
           <Switch
             id="server-log"
-            title={`Every query to ${status.server}`}
+            title={
+              <>
+                Every query to <Data value={status.server} />
+              </>
+            }
             description="Writes each query that this server answers, for every zone, in its query log. The log keeps the address of who asks. It applies only to this server."
             name="query logging"
             until={status.query_log_until}
@@ -55,9 +61,11 @@ export function LoggingPage() {
               {(items) => (
                 <Table label="Zones being logged" columns={["Zone", "Until"]}>
                   {items.map((zone) => (
-                    <Row key={zone.name}>
+                    <Row key={raw(zone.name)}>
                       <HeaderCell className="code">
-                        <Link to={zonePath(zone.name, "settings")}>{zone.name}</Link>
+                        <Link to={zonePath(zone.name, "settings")}>
+                          <Data value={zone.name} />
+                        </Link>
                       </HeaderCell>
                       <Cell label="Until">
                         {zone.query_log.until === null ? (
@@ -74,7 +82,11 @@ export function LoggingPage() {
           </section>
           <Switch
             id="debug"
-            title={`Debug mode of ${status.server}`}
+            title={
+              <>
+                Debug mode of <Data value={status.server} />
+              </>
+            }
             description="Writes every DNS request and answer in full, and the ones of the API without passwords, tokens or secrets. It is a lot of data: use it for a short time."
             name="debug mode"
             until={status.debug_until}
@@ -91,7 +103,7 @@ export function LoggingPage() {
 
 interface SwitchProps {
   id: string;
-  title: string;
+  title: ReactNode;
   description: string;
   name: string;
   until: string | null;

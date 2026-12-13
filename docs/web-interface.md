@@ -41,13 +41,26 @@ A page that your role does not open, or a zone that you cannot see, shows no dat
 found. This keeps the screens clear; what protects the data is the API, which checks each request.
 
 The state of the server appears at the top of every page when there is something to say: it does not answer, it is
-isolated, its data is late or its debug mode is on. It also stays there when the page scrolls.
+isolated, its data is late, or an administrator turned on query logging or debug mode. It also stays there when the page
+scrolls. What administrators turned on is folded in one line when there is another notice, so that all of them fit on a
+small phone: **Details** opens it, also with the keyboard.
+
+### Names that look like others
+
+A name may have characters that cannot be seen, or that turn around the text after them, and so look like the name of
+something else. The interface writes their codes in the middle of the text, as in `ad[U+200B]min`, and keeps the
+direction of each text apart from the sentence where it appears. A field says it too, while you type or after you paste.
+Accents, emoji and names in Arabic, Hebrew or any other script appear as usual. Selecting a text and copying it gives
+the text as it is, without the codes.
+
+Letters that look the same in different scripts, such as the Latin and the Cyrillic "a", are not told apart.
 
 ### Leaving with something not saved
 
 Closing a form, leaving a page, discarding pending changes or choosing another account asks first, and lists what would
-be lost. It asks only when there is something typed or changed. Closing the tab or reloading the page shows the question
-of the browser itself. Searches, filters and the names typed to confirm a deletion are not asked about.
+be lost. It asks only when there is something typed or changed, and also when you go back in the browser. Closing the
+tab or reloading the page shows the question of the browser itself. Searches, filters and the names typed to confirm a
+deletion are not asked about.
 
 ### Changing records
 
@@ -57,6 +70,9 @@ beside the current one: keep the current value, use yours or edit it. The pendin
 between its sections.
 
 A name without a final dot is inside the zone, as in zone files. The form shows the full name that it means.
+
+The contact of a zone is typed as an address, and the form shows the name that goes into the SOA record. A field that
+you do not touch is saved exactly as it was, even if the form would not accept it now.
 
 A record set marked **Inactive** is stored but not answered: two servers accepted incompatible records at the same name,
 such as CNAME and A, and the newest one won. Deleting the winner makes the other active again, and the interface says so
@@ -96,31 +112,54 @@ that explains how to build it.
 It serves the built interface with the real Go handler, through the small program in `web/scripts/serve`, which is
 checked by `make check` like the rest of the code and is not part of the `udns-server` binary.
 It opens every address of `web/src/routes.tsx` as an administrator, an editor, a reader and an editor in a zone that
-they only read, in the light and dark themes, at 1280 and 360 pixels of width. It also follows the main flows, with some
-of their errors. It fails on:
+they only read, in the light and dark themes, at 1280 and 360 pixels of width, and once more with nobody signed in. It
+also follows the main flows, with some of their errors. It fails on:
 
 - a content security policy violation, a console error or a request to another origin;
 - an accessibility violation found by axe-core, including color contrast, or a control smaller than 24 by 24 pixels;
 - horizontal scrolling, or a notice that leaves the screen when the page scrolls;
 - a control that the Tab key does not reach, or whose focus cannot be seen;
 - a time without UTC beside it;
-- an action that is missing for who has it, or that the API would refuse to who sees it.
+- an action that is missing for who has it, or that the API would refuse to who sees it;
+- an address that, with nobody signed in, shows anything other than the sign-in page.
 
 It does not replace trying a new screen with a screen reader. It takes a few minutes and is not part of
 `npm run test:coverage`. To run only some flows, build the interface and pass part of the name:
-`node scripts/browser-test.mjs dnssec`.
+`node scripts/browser-test.mjs dnssec`. `CPU_THROTTLE=6` makes the pages run six times slower, as on a busy machine:
+nothing may fail because of it.
 
 A new page needs two declarations: who may open it, in `web/src/routes.tsx`, without which nobody sees it; and what it
 offers to each person, in `web/scripts/browser/screens.mjs`, without which the browser test fails.
+
+In the unit tests, `paste` of `web/src/test/render.tsx` fills a field at once. Typing key by key draws the page again at
+each one, which takes most of the time of a long test on a busy machine: keep it for tests about typing.
+
+### Text from other people
+
+Every text of the API that somebody else may have chosen, such as a name, a record or an error message, has the type
+`Untrusted` of `web/src/untrusted.ts`, which is not a string. Putting it in the page, in an attribute or in a sentence
+is an error of types, or of lint in a template. The ways out are:
+
+| Use | For |
+|---|---|
+| `<Data value={name} />` | the page: isolates the direction and marks what cannot be seen |
+| `plain(name)` | where only a string fits: `aria-label`, the title of the window, an option of a list |
+| `raw(name)` | comparing, sending back, copying or putting in an address; never for showing, which ESLint refuses |
+
+When the types come from `openapi.yaml`, its free texts must keep the type `Untrusted`. What comes from the address of
+the page is a string for the compiler: show it with `<Data>` too.
+
+ESLint also refuses every way of reading a text as HTML, such as `innerHTML`, `srcdoc` or `dangerouslySetInnerHTML`.
 
 ### Simulated data
 
 The screens call only the functions of `web/src/api/client.ts`, one for each route of the API, with the types of
 `web/src/api/types.ts`. They all go through `web/src/api/transport.ts`, which has the same form as `fetch` and today
-points to `web/src/mock/`, an API in memory that follows the permissions, versions and errors of the specifications. Only
-the transport and the entry point, `web/src/main.tsx`, import it, besides the tests, and ESLint refuses it anywhere
-else. The entry point hands its notice and the list of accounts to the pages. To use the real API, the transport becomes
-`fetch`, the entry point stops handing them, `web/src/mock/` is removed and the types come from `openapi.yaml`.
+points to `web/src/mock/`, an API in memory that follows the permissions, versions and errors of the specifications.
+Only the transport and the entry point, `web/src/main.tsx`, import it, besides the tests, and ESLint refuses it anywhere
+else, as it does `import.meta`, the files of the tests and any other export of the transport. The entry point hands its
+notice and the list of accounts to the pages. To use the real API, the transport becomes `fetch`, the entry point stops
+handing them, `web/src/mock/` is removed and the types come from `openapi.yaml`.
 
 Every request that changes something carries the header `X-UDNS-Request: web`, which a page of another site cannot add,
 as a protection against forged requests. The simulated API refuses a change without it. The name is provisional until
@@ -149,10 +188,12 @@ the contract of the real API defines it.
 The interface aims at level AA of WCAG 2.2 and works from 360 pixels of width. Every page starts with a "Skip to
 content" link. After moving to another page, the keyboard focus goes to the heading of the new page, so that screen
 readers announce it. Dialogs keep the focus inside them, close with Escape and give the focus back to what opened them,
-or to the heading when that is gone. The ones that show a secret once close only with their button, and the one of a
-session that ended does not close with Escape. States always have words, never only a color. On narrow screens each row
-of a table becomes a card.
+also when one takes the place of another, or to the heading when that is gone. The ones that show a secret once close
+only with their button, and the one of a session that ended does not close with Escape. States always have words, never
+only a color. On narrow screens each row of a table becomes a card.
 
 Data, such as the text of a TXT record, is always shown as text and never as HTML.
+
+It needs Chrome or Edge 112, Firefox 116, Safari 17 or a later version of them.
 
 The interface stores nothing in the browser: no token, no data of a zone.

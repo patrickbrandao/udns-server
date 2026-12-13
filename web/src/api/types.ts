@@ -1,7 +1,13 @@
 /**
  * Shapes of the API described in specs/009. They are written by hand only until the contract
  * exists: in phase F2 this file is generated from `openapi.yaml`.
+ *
+ * A string that a person can choose, or that the interface only shows, is `Untrusted` (see
+ * untrusted.ts): the generated file must say the same of every string of an answer without a
+ * format or a list of values. `string` is for identifiers, versions, instants and codes.
  */
+
+import type { Untrusted } from "../untrusted";
 
 /** Role of an account in a zone, or of a token. */
 export type Role = "administrator" | "editor" | "viewer";
@@ -16,9 +22,9 @@ export interface Page<T> {
 /** Error body (RFC 9457, `application/problem+json`). */
 export interface Problem {
   type: string;
-  title: string;
+  title: Untrusted;
   status: number;
-  detail?: string;
+  detail?: Untrusted;
   /** Stable code for programs. */
   code: string;
   /** 422: what is wrong, item by item. */
@@ -32,20 +38,20 @@ export interface ProblemItem {
   index: number | null;
   /** Name of the field, when the error is about one. */
   field: string | null;
-  detail: string;
+  detail: Untrusted;
 }
 
 export interface Conflict {
   index: number;
-  name: string;
+  name: Untrusted;
   type: string;
   /** Value stored now, or null when the record set no longer exists. */
   current: RRset | null;
 }
 
 export interface Account {
-  username: string;
-  email: string | null;
+  username: Untrusted;
+  email: Untrusted | null;
   administrator: boolean;
   must_change_password: boolean;
 }
@@ -58,7 +64,7 @@ export interface User extends Account {
 }
 
 export interface Permission {
-  zone: string;
+  zone: Untrusted;
   role: "editor" | "viewer";
   version: string;
 }
@@ -67,7 +73,7 @@ export type SyncState = "waiting" | "synchronized" | "delayed" | "partial" | "is
 
 /** State of the server that answers, shown on every screen. */
 export interface Status {
-  server: string;
+  server: Untrusted;
   state: SyncState;
   /** Since when the server is in this state. */
   since: string;
@@ -85,7 +91,7 @@ export type DnssecState = "unsigned" | "awaiting_ds" | "active" | "rolling" | "d
 export type Denial = "nsec3" | "nsec";
 
 export interface Zone {
-  name: string;
+  name: Untrusted;
   /** Role of the current account in this zone. */
   role: Role;
   rrsets: number;
@@ -96,7 +102,7 @@ export interface Zone {
   dnssec: DnssecState;
   query_log: { enabled: boolean; until: string | null };
   /** Names with ACME challenges older than 24 hours (specs/013). */
-  stale_challenges: string[];
+  stale_challenges: Untrusted[];
   version: string;
 }
 
@@ -108,14 +114,14 @@ export interface NewZone {
 
 export interface RRset {
   /** Relative to the zone; "@" is the zone itself. */
-  name: string;
+  name: Untrusted;
   type: string;
   ttl: number;
-  records: string[];
+  records: Untrusted[];
   active: boolean;
   version: string;
   updated_at: string;
-  updated_by: string;
+  updated_by: Untrusted;
   /** Types at the same name that made this set inactive. */
   superseded_by: string[];
   /** Types at the same name that become active again if this set is deleted. */
@@ -136,11 +142,11 @@ export type Origin = "web" | "api" | "mcp" | "dns_update" | "cli";
 
 export interface RRsetValue {
   ttl: number;
-  records: string[];
+  records: Untrusted[];
 }
 
 export interface HistoryChange {
-  name: string;
+  name: Untrusted;
   type: string;
   before: RRsetValue | null;
   after: RRsetValue | null;
@@ -151,9 +157,9 @@ export interface HistoryChange {
 export interface Batch {
   id: string;
   time: string;
-  author: string;
+  author: Untrusted;
   origin: Origin;
-  server: string;
+  server: Untrusted;
   changes: HistoryChange[];
 }
 
@@ -173,7 +179,7 @@ export interface DsRecord {
   key_tag: number;
   algorithm: number;
   digest_type: number;
-  digest: string;
+  digest: Untrusted;
   /** Whether the registrar must already have it, or receives it in a key change. */
   use: "current" | "new";
 }
@@ -181,7 +187,7 @@ export interface DsRecord {
 export interface Dnssec {
   state: DnssecState;
   denial: Denial | null;
-  keys: { key_tag: number; algorithm: number; state: string; created_at: string }[];
+  keys: { key_tag: number; algorithm: number; state: Untrusted; created_at: string }[];
   ds: DsRecord[];
   /** Step of the key change, from 1 to 5 (specs/006), or null outside it. */
   step: number | null;
@@ -196,17 +202,21 @@ export type DnssecAction =
 
 export interface Token {
   id: string;
-  name: string;
+  name: Untrusted;
   role: Role;
   /** Zones the token reaches, or null for every zone of the account. */
-  zones: string[] | null;
+  zones: Untrusted[] | null;
   acme_only: boolean;
-  acme_name: string | null;
+  acme_name: Untrusted | null;
   created_at: string;
   expires_at: string | null;
   last_used_at: string | null;
   version: string;
 }
+
+/** A new token or key, with the value that is shown once. */
+export type CreatedToken = Token & { token: Untrusted };
+export type CreatedTsigKey = TsigKey & { secret: Untrusted };
 
 export interface NewToken {
   name: string;
@@ -219,11 +229,11 @@ export interface NewToken {
 
 export interface TsigKey {
   id: string;
-  name: string;
+  name: Untrusted;
   algorithm: "hmac-sha256" | "hmac-sha512";
-  owner: string;
+  owner: Untrusted;
   acme_only: boolean;
-  acme_name: string | null;
+  acme_name: Untrusted | null;
   created_at: string;
   expires_at: string | null;
   version: string;
@@ -239,12 +249,12 @@ export interface NewTsigKey {
 
 export interface Server {
   id: string;
-  name: string;
+  name: Untrusted;
   /** True for the server that answers this request. */
   self: boolean;
   state: SyncState;
-  addresses: string[];
-  software: string;
+  addresses: Untrusted[];
+  software: Untrusted;
   connected: boolean;
   /** Start of the current connection, or of the disconnection. */
   since: string;
@@ -252,7 +262,7 @@ export interface Server {
   pending: number;
   /** Delay of the last batches, in milliseconds. */
   lag_ms: number | null;
-  warnings: string[];
+  warnings: Untrusted[];
   version: string;
 }
 
@@ -263,19 +273,19 @@ export interface Debug {
 export interface AuditEntry {
   id: string;
   time: string;
-  account: string;
-  ip: string;
-  action: string;
-  target: string;
-  detail: string | null;
+  account: Untrusted;
+  ip: Untrusted;
+  action: Untrusted;
+  target: Untrusted;
+  detail: Untrusted | null;
 }
 
 export interface AccessEntry {
   id: string;
   time: string;
-  account: string | null;
-  ip: string;
-  method: string;
-  route: string;
+  account: Untrusted | null;
+  ip: Untrusted;
+  method: Untrusted;
+  route: Untrusted;
   status: number;
 }

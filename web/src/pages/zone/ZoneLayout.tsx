@@ -1,13 +1,15 @@
-import { Link, NavLink, Outlet, useLocation, useParams } from "react-router";
+import { Link, Outlet, useParams } from "react-router";
 import { api, ApiError } from "../../api/client";
 import { useResource } from "../../hooks/useResource";
-import { roleMayOpen, useAccess } from "../../layout/access";
+import { roleMayOpen, usePageHandle } from "../../layout/access";
 import { Page } from "../../layout/Page";
 import { ResourceView } from "../../ui/Async";
+import { Data } from "../../ui/Data";
 import { DnssecBadge } from "../../ui/DnssecBadge";
 import { Notice } from "../../ui/Notice";
 import { Time } from "../../ui/Timestamp";
 import { useUnsaved } from "../../ui/unsaved";
+import { plain } from "../../untrusted";
 import { NotFoundPage } from "../NotFoundPage";
 import type { ZoneOutlet } from "./context";
 import { useDrafts } from "./drafts";
@@ -29,19 +31,17 @@ export function ZoneLayout() {
 }
 
 function ZoneFrame({ name }: { name: string }) {
-  const { pathname } = useLocation();
-  const access = useAccess();
+  const { access, path } = usePageHandle();
   const resource = useResource(`zone/${name}`, (signal) => api.zone(name, signal));
   const drafts = useDrafts();
   const pending = drafts.list.length;
   const base = zonePath(name);
-  const section =
-    sections.find((s) => s.path !== "" && pathname.endsWith(`/${s.path}`)) ?? sections[0];
+  const section = sections.find((s) => s.path === path) ?? sections[0];
 
   const { guard } = useUnsaved(
     pending === 0
       ? undefined
-      : `${pending === 1 ? "1 change" : `${String(pending)} changes`} to ${name}`,
+      : `${pending === 1 ? "1 change" : `${String(pending)} changes`} to ${plain(name)}`,
     base,
   );
 
@@ -49,7 +49,11 @@ function ZoneFrame({ name }: { name: string }) {
     return (
       <Page title="Zone not found">
         <p>
-          There is no zone <code>{name}</code>, or your account cannot see it.
+          There is no zone{" "}
+          <code>
+            <Data value={name} />
+          </code>
+          , or your account cannot see it.
         </p>
         <p>
           <Link to="/zones">Go to the zones</Link>
@@ -68,10 +72,13 @@ function ZoneFrame({ name }: { name: string }) {
   const visible = sections.filter((s) => roleMayOpen(s.access, role ?? "viewer"));
   return (
     <Page
-      title={label === "" ? name : `${name} ${label}`}
+      title={label === "" ? plain(name) : `${plain(name)} ${label}`}
       heading={
         <>
-          <span className="code">{name}</span> <span className="h1-section">{label}</span>
+          <span className="code">
+            <Data value={name} />
+          </span>{" "}
+          <span className="h1-section">{label}</span>
         </>
       }
     >
@@ -79,10 +86,14 @@ function ZoneFrame({ name }: { name: string }) {
         <ul className="tabs">
           {visible.map((s) => (
             <li key={s.path}>
-              <NavLink to={zonePath(name, s.path)} end className="tab">
+              <Link
+                to={zonePath(name, s.path)}
+                className="tab"
+                aria-current={s === section ? "page" : undefined}
+              >
                 {s.label}
                 {s.path === "" && pending > 0 && ` (${String(pending)} pending)`}
-              </NavLink>
+              </Link>
             </li>
           ))}
         </ul>

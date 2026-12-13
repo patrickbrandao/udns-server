@@ -2,29 +2,21 @@ import { Link, Navigate, NavLink, Outlet, useLocation } from "react-router";
 import { navItems } from "../navigation";
 import { NotFoundPage } from "../pages/NotFoundPage";
 import { useSession } from "../session/context";
-import { LoadError, Loading } from "../ui/Async";
-import { accountMayOpen, useAccess } from "./access";
+import { Data } from "../ui/Data";
+import { plain } from "../untrusted";
+import { AccountWait } from "./AccountWait";
+import { accountMayOpen, usePageHandle } from "./access";
 import { SessionExpired } from "./SessionExpired";
 import { StatusBanner } from "./StatusBanner";
 import { StatusProvider } from "./StatusProvider";
 
 /** Frame of the pages that need an account: header, main navigation and server state. */
 export function Layout() {
-  const { account, error, retry, expired } = useSession();
+  const { account, expired } = useSession();
   const location = useLocation();
-  const access = useAccess();
+  const { access } = usePageHandle();
 
-  if (account === undefined) {
-    return (
-      <main id="main" tabIndex={-1} className="site-main">
-        {error === undefined ? (
-          <Loading what="your account" />
-        ) : (
-          <LoadError what="your account" error={error} onRetry={retry} />
-        )}
-      </main>
-    );
-  }
+  if (account === undefined) return <AccountWait />;
   if (account === null) {
     return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
   }
@@ -54,9 +46,9 @@ export function Layout() {
           <NavLink
             to="/account"
             className="nav-link"
-            aria-label={`Your account, ${account.username}`}
+            aria-label={`Your account, ${plain(account.username)}`}
           >
-            {account.username}
+            <Data value={account.username} />
           </NavLink>
           <Link to="/sign-out" className="button button-plain button-small">
             Sign out

@@ -1,8 +1,10 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import type { Change } from "../../api/types";
+import * as transportModule from "../../api/transport";
 import { scenario } from "../../mock/scenario";
 import { seriousViolations } from "../../test/axe";
-import { renderAs } from "../../test/render";
+import { paste, renderAs } from "../../test/render";
 
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
 const inDialog = async (name?: string) =>
@@ -50,7 +52,7 @@ describe("records", () => {
 
     await user.click(await button("Add record set"));
     dialog = await inDialog("New record set");
-    await user.type(dialog.getByLabelText("Name"), "mail");
+    await paste(user, dialog.getByLabelText("Name"), "mail");
     await user.selectOptions(dialog.getByLabelText("Type"), "CNAME");
     await user.type(dialog.getByLabelText("Target"), "www");
     expect(dialog.getByText("Means www.example.net.")).toBeDefined();
@@ -85,7 +87,7 @@ describe("records", () => {
     const theirs = within(dialog.getByRole("region", { name: "Current value of www A" }));
     expect(mine.getByText(/TTL 120/)).toBeDefined();
     expect(theirs.getByText(/TTL 900/)).toBeDefined();
-    expect(await seriousViolations(document.body)).toEqual([]);
+    expect(await seriousViolations(screen.getByRole("dialog"))).toEqual([]);
 
     await user.click(dialog.getByRole("button", { name: "Keep the current value of docs CNAME" }));
     await user.click(mine.getByRole("button", { name: "Edit your value of www A" }));
@@ -102,8 +104,8 @@ describe("records", () => {
     const { user } = await renderAs("editor", "/zones/example.net");
     await user.click(await button("Add record set"));
     const form = await inDialog();
-    await user.type(form.getByLabelText("Name"), "docs");
-    await user.type(form.getByLabelText("IPv4 address"), "192.0.2.7");
+    await paste(user, form.getByLabelText("Name"), "docs");
+    await paste(user, form.getByLabelText("IPv4 address"), "192.0.2.7");
     await user.click(form.getByRole("button", { name: "Add to pending changes" }));
     await user.click(await button("Save changes"));
     const dialog = await inDialog("Review pending changes");
@@ -120,11 +122,11 @@ describe("records", () => {
     let contact = dialog.getByLabelText("Contact");
     expect(contact.getAttribute("value")).toBe("hostmaster@example.net");
     await user.clear(contact);
-    await user.type(contact, "first last@example.net");
+    await paste(user, contact, "first last@example.net");
     await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
     expect(dialog.getByText(/can only have spaces or another "@" in quotes/)).toBeDefined();
     await user.clear(contact);
-    await user.type(contact, "first.last@example.net");
+    await paste(user, contact, "first.last@example.net");
     const name = "first\\.last.example.net.";
     expect(dialog.getByText(`In the record: ${name}`)).toBeDefined();
     await user.click(dialog.getByLabelText("Edit as text"));
@@ -142,6 +144,100 @@ describe("records", () => {
     expect(dialog.getByLabelText("Contact").getAttribute("value")).toBe("first.last@example.net");
   });
 
+  /**
+   * A zone whose stored contact is this one, which the simulated server would not let in, and
+   * the changes that the interface sends.
+   */
+  function storeContact(contact: string) {
+    const sent: Change[] = [];
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (init.method === "POST" && path.endsWith("/batches")) {
+        sent.push(...(JSON.parse(init.body as string) as { changes: Change[] }).changes);
+      }
+      const response = await transport(path, init);
+      if (!path.includes("/rrsets")) return response;
+      const text = await response.text();
+      const stored = JSON.stringify(` ${contact} `).slice(1, -1);
+      return new Response(
+        text.replaceAll(" hostmaster.example.net. ", () => stored),
+        {
+          status: response.status,
+          headers: response.headers,
+        },
+      );
+    });
+    return sent;
+  }
+
+  it.each([
+    ["Admin.Example.NET.", "Admin@Example.NET"],
+    ["a.b\\.c.example.net.", "a.b\\.c.example.net."],
+    ["x.-bad.example.", "x.-bad.example."],
+  ])("changes the SOA record without touching its contact: %s", async (stored, shown) => {
+    const sent = storeContact(stored);
+    const { user } = await renderAs("editor", "/zones/example.net?type=SOA");
+    await user.click(await button("Edit @ SOA"));
+    const dialog = await inDialog("Edit @ SOA");
+    const contact = dialog.getByLabelText<HTMLInputElement>("Contact");
+    expect(contact.value).toBe(shown);
+    if (shown.includes("@")) expect(dialog.getByText(`In the record: ${stored}`)).toBeDefined();
+    await user.clear(dialog.getByLabelText("Refresh"));
+    await paste(user, dialog.getByLabelText("Refresh"), "1234");
+    // Also through the form of text and back.
+    await user.click(dialog.getByLabelText("Edit as text"));
+    await user.click(dialog.getByLabelText("Edit as text"));
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect(
+      screen.getByText((text) => text.includes(` ${stored} `) && text.includes(" 1234 ")),
+    ).toBeDefined();
+    await user.click(await button("Save changes"));
+    await waitFor(() => {
+      expect(sent).toHaveLength(1);
+    });
+    const [record = ""] = sent[0]?.records ?? [];
+    expect(record.split(" ")[1]).toBe(stored);
+    expect(record).toContain(" 1234 ");
+  });
+
+  it("checks the contact again as soon as somebody changes it", async () => {
+    storeContact("x.-bad.example.");
+    const { user } = await renderAs("editor", "/zones/example.net?type=SOA");
+    await user.click(await button("Edit @ SOA"));
+    const dialog = await inDialog("Edit @ SOA");
+    const contact = dialog.getByLabelText("Contact");
+    await user.clear(contact);
+    await paste(user, contact, "a\\@example.net.");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(dialog.getByText(/Type the address itself/)).toBeDefined();
+    await user.clear(contact);
+    await paste(user, contact, Array(4).fill("x".repeat(60)).join("."));
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(dialog.getByText("The contact has at most 253 bytes in a DNS name.")).toBeDefined();
+    expect(contact.getAttribute("aria-invalid")).toBe("true");
+  });
+
+  it("says that nothing was saved also when the answer does not say which change it is", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Delete www AAAA"));
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) =>
+      path.endsWith("/batches")
+        ? Promise.resolve(
+            new Response(JSON.stringify({ title: "Changed", detail: "It changed meanwhile." }), {
+              status: 412,
+            }),
+          )
+        : transport(path, init),
+    );
+    await user.click(await button("Save changes"));
+    const dialog = await inDialog("Review pending changes");
+    expect(await dialog.findByText("It changed meanwhile.")).toBeDefined();
+  });
+
   it("explains the fields that are wrong in the form", async () => {
     const { user } = await renderAs("editor", "/zones/example.net");
     await user.click(await button("Add record set"));
@@ -151,10 +247,10 @@ describe("records", () => {
     expect(dialog.getByText(/www already has A records/)).toBeDefined();
     expect(dialog.getByText("IPv4 address is required.")).toBeDefined();
     await user.clear(dialog.getByLabelText("Name"));
-    await user.type(dialog.getByLabelText("Name"), "www.example.org.");
+    await paste(user, dialog.getByLabelText("Name"), "www.example.org.");
     await user.click(dialog.getByRole("button", { name: "Add another record" }));
     for (const input of dialog.getAllByLabelText("IPv4 address")) {
-      await user.type(input, "192.0.2.1");
+      await paste(user, input, "192.0.2.1");
     }
     await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
     expect(dialog.getByText("This name is outside example.net.")).toBeDefined();
@@ -369,13 +465,16 @@ describe("TSIG keys", () => {
     const form = await inDialog();
     await user.click(form.getByRole("button", { name: "Create key" }));
     await form.findByText("Enter a name.");
-    await user.type(form.getByLabelText("Name"), "web2");
+    await paste(user, form.getByLabelText("Name"), "web2");
     await user.selectOptions(form.getByLabelText("Algorithm"), "hmac-sha512");
-    await user.type(form.getByLabelText("At or below the name"), "web2");
+    await paste(user, form.getByLabelText("At or below the name"), "web2");
     await user.click(form.getByRole("button", { name: "Create key" }));
     const secret = await inDialog("Key web2 created");
     expect(secret.getByText(/^simulated-/)).toBeDefined();
     await user.click(secret.getByRole("button", { name: "I have copied it" }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "New key" }));
+    });
     await user.click(await button("Delete web2"));
     await user.click((await inDialog()).getByRole("button", { name: "Delete key" }));
     expect(await screen.findByText("Key web2 deleted.")).toBeDefined();
@@ -401,11 +500,12 @@ describe("settings", () => {
     await user.click(screen.getByRole("link", { name: "Settings" }));
     await user.click(await button("Delete zone…"));
     const dialog = await inDialog("Delete zone");
-    await user.type(dialog.getByRole("textbox"), "example.net");
+    await paste(user, dialog.getByRole("textbox"), "example.net");
     await user.click(dialog.getByRole("button", { name: "Delete zone" }));
     expect(dialog.getByText("Type example.org exactly to continue.")).toBeDefined();
     await user.clear(dialog.getByRole("textbox"));
-    await user.type(dialog.getByRole("textbox"), "example.org{Enter}");
+    await paste(user, dialog.getByRole("textbox"), "example.org");
+    await user.keyboard("{Enter}");
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/zones");
     });

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router";
 import { api, fieldError } from "../api/client";
-import type { NewToken, Role, Token } from "../api/types";
+import type { CreatedToken, NewToken, Role, Token } from "../api/types";
 import { useAction } from "../hooks/useAction";
 import { usePages } from "../hooks/usePages";
 import { Page } from "../layout/Page";
@@ -9,6 +9,7 @@ import { useAccount } from "../session/context";
 import { ActionError, PagesView } from "../ui/Async";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
+import { Data, DataList } from "../ui/Data";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { Dialog } from "../ui/Dialog";
 import { endOfDay, expiryHint } from "../ui/expiry";
@@ -18,6 +19,7 @@ import { useUnsaved } from "../ui/unsaved";
 import { SecretDialog } from "../ui/SecretDialog";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
+import { plain } from "../untrusted";
 import { AcmeFields, Reach } from "./zone/TsigKeysPage";
 
 /** The account in use: its data, password and API tokens. */
@@ -26,18 +28,20 @@ export function AccountPage() {
   const notify = useNotify();
   const pages = usePages("tokens", (_, signal) => api.tokens(signal));
   const [creating, setCreating] = useState(false);
-  const [created, setCreated] = useState<Token & { token: string }>();
+  const [created, setCreated] = useState<CreatedToken>();
   const [deleting, setDeleting] = useState<Token>();
   return (
     <Page title="Your account">
       <dl className="facts">
         <div>
           <dt>User name</dt>
-          <dd>{account.username}</dd>
+          <dd>
+            <Data value={account.username} />
+          </dd>
         </div>
         <div>
           <dt>Email</dt>
-          <dd>{account.email ?? "None"}</dd>
+          <dd>{account.email === null ? "None" : <Data value={account.email} />}</dd>
         </div>
         <div>
           <dt>Role</dt>
@@ -75,10 +79,12 @@ export function AccountPage() {
             >
               {tokens.map((token) => (
                 <Row key={token.id}>
-                  <HeaderCell className="code">{token.name}</HeaderCell>
+                  <HeaderCell className="code">
+                    <Data value={token.name} />
+                  </HeaderCell>
                   <Cell label="Role">{token.role}</Cell>
                   <Cell label="Zones" className="code">
-                    {token.zones === null ? "All of yours" : token.zones.join(", ")}
+                    {token.zones === null ? "All of yours" : <DataList values={token.zones} />}
                   </Cell>
                   <Cell label="Can change">
                     {token.role === "viewer" ? (
@@ -100,7 +106,7 @@ export function AccountPage() {
                   <Cell className="cell-actions">
                     <Button
                       small
-                      aria-label={`Revoke ${token.name}`}
+                      aria-label={`Revoke ${plain(token.name)}`}
                       onPress={() => {
                         setDeleting(token);
                       }}
@@ -128,7 +134,11 @@ export function AccountPage() {
       )}
       {created && (
         <SecretDialog
-          title={`Token ${created.name} created`}
+          title={
+            <>
+              Token <Data value={created.name} /> created
+            </>
+          }
           what="token"
           value={created.token}
           onClose={() => {
@@ -147,12 +157,20 @@ export function AccountPage() {
           onConfirm={async () => {
             await api.deleteToken(deleting);
             setDeleting(undefined);
-            notify(`Token ${deleting.name} revoked.`);
+            notify(
+              <>
+                Token <Data value={deleting.name} /> revoked.
+              </>,
+            );
             pages.reload();
           }}
         >
           <p>
-            Programs that use <code>{deleting.name}</code> lose access at once.
+            Programs that use{" "}
+            <code>
+              <Data value={deleting.name} />
+            </code>{" "}
+            lose access at once.
           </p>
         </ConfirmDialog>
       )}
@@ -167,7 +185,7 @@ const roles: Record<Role, string> = {
 };
 
 interface NewTokenDialogProps {
-  onCreated: (token: Token & { token: string }) => void;
+  onCreated: (token: CreatedToken) => void;
   onClose: () => void;
 }
 

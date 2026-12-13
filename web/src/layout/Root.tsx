@@ -1,11 +1,39 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Outlet, useLocation } from "react-router";
+import { Navigate, Outlet, useLocation } from "react-router";
+import { NotFoundPage } from "../pages/NotFoundPage";
+import { useSession } from "../session/context";
 import { SessionProvider } from "../session/SessionProvider";
 import { pageTarget, useFocusKeeper } from "../ui/focus";
 import { NotifyProvider } from "../ui/NotifyProvider";
 import { UnsavedProvider } from "../ui/UnsavedProvider";
+import { AccountWait } from "./AccountWait";
+import { useIsGuarded, usePageHandle } from "./access";
 import { useExtras } from "./extras";
 import { StatusSlotContext } from "./status";
+
+/**
+ * Keeps a page outside `Layout` from who may not open it: one added there and forgotten must not
+ * be open to anybody. The role in a zone is only known inside the zone, so a page that asks for
+ * one is refused here.
+ */
+function Guard() {
+  const guarded = useIsGuarded();
+  const { access } = usePageHandle();
+  const { account } = useSession();
+  const { pathname } = useLocation();
+  // The pages for any account are about the session itself, and know what to do without one.
+  if (guarded || access === "anyone" || access === "account") return <Outlet />;
+  if (access === "administrator") {
+    if (account === undefined) return <AccountWait />;
+    if (account === null) return <Navigate to="/login" replace state={{ from: pathname }} />;
+    if (account.administrator) return <Outlet />;
+  }
+  return (
+    <main id="main" tabIndex={-1} className="site-main">
+      <NotFoundPage />
+    </main>
+  );
+}
 
 /** Space between the notices fixed at the top and what receives focus below them. */
 const margin = 16;
@@ -67,7 +95,7 @@ export function Root() {
             <div ref={setSlot} />
           </div>
           <StatusSlotContext value={slot}>
-            <Outlet />
+            <Guard />
           </StatusSlotContext>
         </UnsavedProvider>
       </NotifyProvider>

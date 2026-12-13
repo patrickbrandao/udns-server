@@ -1,9 +1,11 @@
 import type { RRsetValue } from "../api/types";
 import { describeTtl } from "../dns/records";
+import { raw, type AnyText } from "../untrusted";
+import { Data } from "./Data";
 
 interface Line {
   sign: "+" | "−" | " ";
-  text: string;
+  text: AnyText;
 }
 
 function compare(before: RRsetValue | null, after: RRsetValue | null): Line[] {
@@ -34,7 +36,9 @@ export function Diff({ before, after }: { before: RRsetValue | null; after: RRse
         return (
           <li key={i} data-sign={sign}>
             <span className="sr-only">{spoken[sign]}</span>
-            <Tag>{text}</Tag>
+            <Tag>
+              <Data value={text} />
+            </Tag>
           </li>
         );
       })}
@@ -52,7 +56,9 @@ export function Value({ value }: { value: RRsetValue | null }) {
       </p>
       <ul className="code-list">
         {value.records.map((record) => (
-          <li key={record}>{record}</li>
+          <li key={raw(record)}>
+            <Data value={record} />
+          </li>
         ))}
       </ul>
     </div>

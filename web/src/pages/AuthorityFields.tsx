@@ -1,3 +1,5 @@
+import { contactPreview } from "../dns/mailbox";
+import { phrase, type Phrase } from "../ui/Data";
 import { TextAreaField, TextField } from "../ui/fields";
 
 interface AuthorityFieldsProps {
@@ -5,7 +7,7 @@ interface AuthorityFieldsProps {
   contact: string;
   onNameservers: (value: string) => void;
   onContact: (value: string) => void;
-  problem: (field: string) => string | undefined;
+  problem: (field: string) => Phrase;
 }
 
 /** Name servers and contact, which every zone needs for its NS and SOA records. */
@@ -16,6 +18,7 @@ export function AuthorityFields({
   onContact,
   problem,
 }: AuthorityFieldsProps) {
+  const preview = contactPreview(contact);
   return (
     <>
       <TextAreaField
@@ -35,7 +38,17 @@ export function AuthorityFields({
         value={contact}
         onChange={onContact}
         error={problem("contact")}
-        hint="Mailbox of who answers for the zone. It is public."
+        hint={
+          <>
+            Mailbox of who answers for the zone. It is public.
+            {preview !== undefined && (
+              <>
+                {" "}
+                <span>{phrase(`In the record: ${preview}`)}</span>
+              </>
+            )}
+          </>
+        }
       />
     </>
   );

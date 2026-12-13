@@ -4,6 +4,7 @@ import { api } from "../../api/client";
 import { useAction } from "../../hooks/useAction";
 import { ActionError } from "../../ui/Async";
 import { Button } from "../../ui/Button";
+import { Data } from "../../ui/Data";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { SelectField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
@@ -74,7 +75,7 @@ export function SettingsPage() {
           title="Delete zone"
           action="Delete zone"
           failure="Could not delete the zone"
-          typed={{ label: `Type ${zone.name} to confirm`, value: zone.name }}
+          typed={zone.name}
           onClose={() => {
             setDeleting(false);
           }}
@@ -82,13 +83,19 @@ export function SettingsPage() {
             await api.deleteZone(zone);
             // Leaving must not ask about changes to a zone that no longer exists.
             forget();
-            notify(`Zone ${zone.name} deleted.`);
+            notify(
+              <>
+                Zone <Data value={zone.name} /> deleted.
+              </>,
+            );
             await navigate("/zones");
           }}
         >
           <p>
-            <code>{zone.name}</code> and its {zone.rrsets} record sets are deleted from every
-            server. This cannot be undone.
+            <code>
+              <Data value={zone.name} />
+            </code>{" "}
+            and its {zone.rrsets} record sets are deleted from every server. This cannot be undone.
           </p>
         </ConfirmDialog>
       )}

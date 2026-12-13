@@ -5,6 +5,7 @@
 //   - opens every address of src/routes.tsx as an administrator, an editor, a reader and an
 //     editor in a zone that they only read, in the light and dark themes and at 1280 and 360
 //     pixels of width, and goes through the page with the Tab key;
+//   - opens every address with nobody signed in, which asks to sign in and shows nothing else;
 //   - follows the main flow of each screen and at least one error (browser/flows.mjs);
 //   - edits and saves records using only the keyboard.
 // It fails on:
@@ -20,6 +21,7 @@
 // Needs Go, a built interface (npm run build) and Google Chrome. Set CHROME_PATH to use
 // another Chrome or Chromium executable. An argument runs only the flows with that text in
 // the name: node scripts/browser-test.mjs dnssec
+// CPU_THROTTLE=6 makes the pages run six times slower, as on a busy machine.
 import { chromium } from "playwright-core";
 import { flows, runFlow } from "./browser/flows.mjs";
 import {
@@ -33,10 +35,11 @@ import {
   open,
   openAs,
   password,
+  patience,
   startServer,
 } from "./browser/harness.mjs";
 import { readRoutes } from "./browser/routes.mjs";
-import { free, people, restricted, visits } from "./browser/screens.mjs";
+import { addressOf, groupsOf, people, visits } from "./browser/screens.mjs";
 
 const themes = ["light", "dark"];
 const widths = [1280, 360];
@@ -45,13 +48,11 @@ const widths = [1280, 360];
 async function checkControls(page, can, label) {
   const found = new Set();
   for (const name of await controls(page)) {
-    const groups = Object.keys(restricted).filter((group) => restricted[group].test(name));
-    for (const group of groups) {
+    const groups = groupsOf(name);
+    if (groups === undefined) fail(`${label}: "${name}" has no rule in browser/screens.mjs`);
+    for (const group of groups ?? []) {
       if (!can.includes(group)) fail(`${label}: shows "${name}", which the API would refuse`);
       found.add(group);
-    }
-    if (groups.length === 0 && !free.some((pattern) => pattern.test(name))) {
-      fail(`${label}: "${name}" has no rule in browser/screens.mjs`);
     }
   }
   for (const group of can) {
@@ -98,6 +99,40 @@ async function checkSignIn(browser, base, theme, width) {
   await context.close();
 }
 
+/**
+ * With nobody signed in every address shows the sign-in page, and nothing of the page that is
+ * there: not even for a moment in which something of it could be pressed.
+ */
+async function checkNobody(browser, base, routes, width) {
+  const context = await newContext(browser, "light", width);
+  for (const route of routes) {
+    const path = addressOf(route, "example.net");
+    const label = `${path} with nobody signed in (${width}px)`;
+    const page = await open(context, base + path, label);
+    const title = page.getByRole("heading", { level: 1, name: "Sign in", exact: true });
+    const found = await title.waitFor().then(
+      () => true,
+      () => false,
+    );
+    const at = new URL(page.url()).pathname;
+    const names = await controls(page);
+    if (!found || at !== "/login") fail(`${label}: ends in ${at}, without the sign-in page`);
+    else if (names.join() !== "Sign in") fail(`${label}: shows "${names.join('", "')}"`);
+    else console.log(`ok ${label}: asks to sign in`);
+    await page.close();
+  }
+  await context.close();
+}
+
+/** Negative control: an action that is new here has to say whose it is. */
+function checkRules() {
+  const known = ["delete", "export", "purge-all", "Purge", "Sign in as admin"].filter(
+    (name) => groupsOf(name) !== undefined,
+  );
+  if (known.length > 0) fail(`control: "${known.join('", "')}" should have no rule`);
+  else console.log("ok control: an action without a rule is noticed");
+}
+
 /** Signs in, opens a zone, edits a record, saves it and leaves without touching the mouse. */
 async function checkKeyboard(browser, base, width) {
   const label = `keyboard (${width}px)`;
@@ -117,7 +152,7 @@ async function checkKeyboard(browser, base, width) {
           return name.replace(/\s+/g, " ").trim() === text;
         },
         want,
-        { timeout: 10_000 },
+        { timeout: patience },
       )
       .catch(() => null);
     if (found === null) fail(`${label}: ${when}, focus is on "${await focused()}", want "${want}"`);
@@ -207,16 +242,17 @@ async function checkLateFrames(browser, base) {
 async function checkPolicyEnforced(browser, base) {
   const context = await browser.newContext();
   const page = await context.newPage();
-  await page.goto(`${base}/`, { waitUntil: "networkidle" });
+  await page.goto(`${base}/`, { timeout: patience });
   const blocked = await page.evaluate(
-    () =>
+    (patience) =>
       new Promise((resolve) => {
         document.addEventListener("securitypolicyviolation", () => resolve(true), { once: true });
         const style = document.createElement("style");
         style.textContent = "body { color: red; }";
         document.head.append(style);
-        setTimeout(() => resolve(false), 2000);
+        setTimeout(() => resolve(false), patience);
       }),
+    patience,
   );
   if (!blocked) fail("control: a <style> without the nonce was not blocked");
   else console.log("ok control: a <style> without the nonce is blocked");
@@ -256,7 +292,11 @@ try {
         }
       }
     }
-    for (const width of widths) tasks.push(() => checkKeyboard(browser, server.url, width));
+    for (const width of widths) {
+      tasks.push(() => checkNobody(browser, server.url, routes, width));
+      tasks.push(() => checkKeyboard(browser, server.url, width));
+    }
+    tasks.push(checkRules);
     tasks.push(() => checkLateFrames(browser, server.url));
     tasks.push(() => checkPolicyEnforced(browser, server.url));
   }

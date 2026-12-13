@@ -10,6 +10,13 @@ const axeSource = readFileSync(
   "utf8",
 );
 
+/**
+ * How long to wait for what has to happen, in milliseconds. Only a failure waits that long, so it
+ * does not depend on how fast the machine is: with every processor in use, the first page alone
+ * may take more than ten seconds.
+ */
+export const patience = 90_000;
+
 /** Password of the simulated accounts (src/mock/state.ts). */
 export const password = "prototype-only";
 
@@ -59,7 +66,13 @@ export const expectErrors = (page, pattern) => expected.set(page, pattern);
 /** Opens a page and records every CSP violation, console error and failed request. */
 export async function open(context, url, label) {
   const page = await context.newPage();
-  page.setDefaultTimeout(10_000);
+  page.setDefaultTimeout(patience);
+  if (process.env.CPU_THROTTLE !== undefined) {
+    const session = await context.newCDPSession(page);
+    await session.send("Emulation.setCPUThrottlingRate", {
+      rate: Number(process.env.CPU_THROTTLE),
+    });
+  }
   page.on("console", (msg) => {
     if (expected.get(page)?.test(msg.text())) return;
     if (msg.type() === "error" || msg.type() === "warning") {
@@ -84,7 +97,9 @@ export async function open(context, url, label) {
       window.__cspViolations.push(`${e.violatedDirective} blocked ${e.blockedURI || "inline"}`);
     });
   });
-  await page.goto(url, { waitUntil: "networkidle" });
+  await page.goto(url);
+  // Drawn only when the interface knows who is signed in.
+  await page.locator("h1").waitFor();
   return page;
 }
 
@@ -163,8 +178,9 @@ async function checkNotices(page, label) {
     return { names, open, part: height / innerHeight };
   });
   for (const name of found?.names ?? []) fail(`${label}: "${name}" leaves the screen`);
-  // More only when somebody opens the details, which fold again.
-  if (found !== null && found.part > (found.open ? 0.6 : 0.35)) {
+  // More on the smallest phones, and when somebody opens the details, which fold again.
+  const limit = found?.open ? 0.6 : page.viewportSize().height < 600 ? 0.45 : 0.35;
+  if (found !== null && found.part > limit) {
     fail(`${label}: the notices take ${Math.round(found.part * 100)}% of the screen`);
   }
 }
@@ -310,7 +326,7 @@ export async function checkTabOrder(page, label) {
   });
   const expected = await page.evaluate(
     () =>
-      [...document.querySelectorAll("a[href], button, input, select, textarea")].filter(
+      [...document.querySelectorAll("a[href], button, input, select, textarea, summary")].filter(
         (el) => el.checkVisibility() && !el.disabled && !(el.type === "radio" && !el.checked),
       ).length,
   );
@@ -335,7 +351,7 @@ export async function checkTabOrder(page, label) {
     if (problem !== null) fail(`${label}: with the keyboard, ${problem}`);
   }
   const missed = await page.evaluate(() =>
-    [...document.querySelectorAll("a[href], button, input, select, textarea")]
+    [...document.querySelectorAll("a[href], button, input, select, textarea, summary")]
       .filter((el) => el.checkVisibility() && !el.disabled && !(el.type === "radio" && !el.checked))
       .filter((el) => !window.__reached.has(el))
       .map((el) => el.getAttribute("aria-label") ?? (el.textContent.trim() || el.id)),

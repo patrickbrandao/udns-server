@@ -66,13 +66,39 @@ function addressError(text: string): string | undefined {
   return nameError(box.domain ?? "") ?? sizeError(box, 'The part before the "@"');
 }
 
-/** Reason why the text is neither an address nor a mailbox as a name, or undefined. */
-export function contactError(text: string): string | undefined {
+/**
+ * Whether the first label of a name has an "@" that an address could only have in quotes. It
+ * comes from an address with a backslash and a final dot: a\@example.net. is not a@example.net,
+ * but the mailbox "a@example" at net.
+ */
+function hasLooseAt({ local }: Mailbox): boolean {
+  const quoted = local.length > 2 && local[0] === 34 && local.at(-1) === 34;
+  return local.includes(64) && !quoted;
+}
+
+/**
+ * Reason why the text is neither an address nor a mailbox as a name, or undefined. A name
+ * without the final dot also has the zone, when there is one.
+ */
+export function contactError(text: string, zone?: string): string | undefined {
   const typed = text.trim();
   if (isAddress(typed)) return addressError(typed);
   const box = splitName(typed);
   if (box === undefined) return nameError(typed);
-  return (box.domain ? nameError(box.domain) : undefined) ?? sizeError(box, "The first part");
+  const problem = box.domain ? nameError(box.domain) : undefined;
+  if (problem !== undefined) return problem;
+  if (hasLooseAt(box)) {
+    return 'An "@" with a backslash is part of the name. Type the address itself, as in hostmaster@example.net.';
+  }
+  const full = box.domain === "" || box.domain?.endsWith(".");
+  if (full || zone === undefined) return sizeError(box, "The first part");
+  const domain = box.domain === undefined ? zone : `${box.domain}.${zone}`;
+  return sizeError({ local: box.local, domain }, "The first part");
+}
+
+/** The name that the SOA record gets, to show while the contact is typed. */
+export function contactPreview(text: string, zone?: string): string | undefined {
+  return contactError(text, zone) === undefined ? contactName(text, zone) : undefined;
 }
 
 /**

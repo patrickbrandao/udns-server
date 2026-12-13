@@ -34,8 +34,30 @@ export function roleMayOpen(access: Access | undefined, role: Role): boolean {
   return access !== undefined && (zoneRoles[access]?.includes(role) ?? false);
 }
 
-/** What the page of the current address declares. */
-export function useAccess(): Access | undefined {
-  const handle = useMatches().at(-1)?.handle as { access?: Access } | undefined;
-  return handle?.access;
+/** What `routes.tsx` declares about a page. */
+export interface PageHandle {
+  access: Access;
+  /** Its path below the route around it, "" for the address of that route itself. */
+  path: string;
+}
+
+/**
+ * What the page of the current address declares. The router decides which page that is: the
+ * address may also have other letter case, escapes or a slash at the end.
+ */
+export function usePageHandle(): Partial<PageHandle> {
+  return (useMatches().at(-1)?.handle as PageHandle | undefined) ?? {};
+}
+
+/**
+ * The route of `Layout` declares this: it refuses by itself the pages that the account cannot
+ * open, inside its frame. `Root` does it for the pages of every other route.
+ */
+export interface FrameHandle {
+  guards: true;
+}
+
+/** Whether a route around the page decides who opens it. */
+export function useIsGuarded(): boolean {
+  return useMatches().some(({ handle }) => (handle as FrameHandle | undefined)?.guards === true);
 }

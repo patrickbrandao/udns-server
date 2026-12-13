@@ -13,7 +13,7 @@ import type {
   Token,
   TsigKey,
   User,
-} from "../api/types";
+} from "./shapes";
 
 /** Password of every simulated account. It opens nothing outside this prototype. */
 export const simulatedPassword = "prototype-only";

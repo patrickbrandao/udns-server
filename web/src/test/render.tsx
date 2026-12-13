@@ -1,5 +1,5 @@
 import { render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { api } from "../api/client";
 import { ExtrasContext } from "../layout/extras";
@@ -27,4 +27,14 @@ export async function renderAs(username: "admin" | "editor" | "viewer" | "newcom
   const result = renderAt(path);
   await screen.findByRole("heading", { level: 1 });
   return result;
+}
+
+/**
+ * Adds a text to a field at once. Each key that `user.type` presses is four events, a wait and
+ * a new drawing of the page, which add up to most of the time of a long flow: it is only for
+ * the tests about typing itself.
+ */
+export async function paste(user: UserEvent, field: HTMLElement, text: string): Promise<void> {
+  await user.click(field);
+  await user.paste(text);
 }

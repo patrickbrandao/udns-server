@@ -1,24 +1,25 @@
-import { NavLink, Outlet, useLocation } from "react-router";
+import { Link, Outlet } from "react-router";
+import { usePageHandle } from "../layout/access";
 import { Page } from "../layout/Page";
 
 const sections = [
-  { to: "/logs", label: "Query logging and debug" },
-  { to: "/logs/audit", label: "Audit" },
-  { to: "/logs/access", label: "Access" },
+  { path: "", to: "/logs", label: "Query logging and debug" },
+  { path: "audit", to: "/logs/audit", label: "Audit" },
+  { path: "access", to: "/logs/access", label: "Access" },
 ];
 
 export function LogsLayout() {
-  const { pathname } = useLocation();
-  const current = sections.find((s) => s.to === pathname)?.label ?? "Logs";
+  const { path } = usePageHandle();
+  const section = sections.find((s) => s.path === path);
   return (
-    <Page title={current}>
+    <Page title={section?.label ?? "Logs"}>
       <nav aria-label="Log sections">
         <ul className="tabs">
           {sections.map((s) => (
             <li key={s.to}>
-              <NavLink to={s.to} end className="tab">
+              <Link to={s.to} className="tab" aria-current={s === section ? "page" : undefined}>
                 {s.label}
-              </NavLink>
+              </Link>
             </li>
           ))}
         </ul>

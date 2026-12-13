@@ -24,6 +24,19 @@ export function nameError(text: string, options: { wildcard?: boolean } = {}): s
   return undefined;
 }
 
+/** The same for a name typed inside a zone: without a final dot, the zone counts in its length. */
+export function nameErrorIn(
+  zone: string,
+  text: string,
+  options: { wildcard?: boolean } = {},
+): string | undefined {
+  const problem = nameError(text, options);
+  if (problem !== undefined || text.endsWith(".")) return problem;
+  return `${text}.${zone}`.length > 253
+    ? "With the zone at its end, the name has more than 253 characters."
+    : undefined;
+}
+
 /** Full name, with a final dot, of a name typed inside a zone. */
 export function absolute(text: string, zone: string): string {
   const name = text.trim().toLowerCase();

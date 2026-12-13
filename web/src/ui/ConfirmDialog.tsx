@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from "react";
 import { useAction } from "../hooks/useAction";
+import { raw, type AnyText } from "../untrusted";
 import { ActionError } from "./Async";
 import { Button } from "./Button";
+import { Data } from "./Data";
 import { Dialog } from "./Dialog";
 import { TextField } from "./fields";
 
@@ -12,7 +14,7 @@ interface ConfirmDialogProps {
   /** Title of the error when it does not work: "Could not delete the zone". */
   failure: string;
   /** Text that must be typed before the action, for what cannot be undone. */
-  typed?: { label: string; value: string };
+  typed?: AnyText;
   look?: "danger" | "primary";
   onConfirm: () => Promise<void>;
   onClose: () => void;
@@ -38,7 +40,7 @@ export function ConfirmDialog({
         noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          const wrong = typed !== undefined && text.trim() !== typed.value;
+          const wrong = typed !== undefined && ![text, text.trim()].includes(raw(typed));
           setMismatch(wrong);
           if (!wrong) confirm.run();
         }}
@@ -47,13 +49,23 @@ export function ConfirmDialog({
         {typed !== undefined && (
           <TextField
             code
-            label={typed.label}
+            label={
+              <>
+                Type <Data value={typed} /> to confirm
+              </>
+            }
             value={text}
             onChange={(value) => {
               setText(value);
               setMismatch(false);
             }}
-            error={mismatch ? `Type ${typed.value} exactly to continue.` : undefined}
+            error={
+              mismatch ? (
+                <>
+                  Type <Data value={typed} /> exactly to continue.
+                </>
+              ) : undefined
+            }
           />
         )}
         <ActionError title={failure} error={confirm.error} />

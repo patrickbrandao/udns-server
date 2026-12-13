@@ -7,15 +7,17 @@ import { Page } from "../layout/Page";
 import { ActionError, PagesView } from "../ui/Async";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
+import { Data } from "../ui/Data";
 import { Dialog } from "../ui/Dialog";
 import { Checkbox, TemporaryPasswordField, TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
+import { raw, type AnyText } from "../untrusted";
 
-export function userPath(username: string): string {
-  return `/users/${encodeURIComponent(username)}`;
+export function userPath(username: AnyText): string {
+  return `/users/${encodeURIComponent(raw(username))}`;
 }
 
 /** Every account of the installation. Only administrators get here. */
@@ -40,11 +42,19 @@ export function UsersPage() {
         {(users) => (
           <Table label="Accounts" columns={["User name", "Email", "Role", "State", "Last sign-in"]}>
             {users.map((user) => (
-              <Row key={user.username}>
+              <Row key={raw(user.username)}>
                 <HeaderCell>
-                  <Link to={userPath(user.username)}>{user.username}</Link>
+                  <Link to={userPath(user.username)}>
+                    <Data value={user.username} />
+                  </Link>
                 </HeaderCell>
-                <Cell label="Email">{user.email ?? <span className="muted">None</span>}</Cell>
+                <Cell label="Email">
+                  {user.email === null ? (
+                    <span className="muted">None</span>
+                  ) : (
+                    <Data value={user.email} />
+                  )}
+                </Cell>
                 <Cell label="Role">{user.administrator ? "administrator" : "by zone"}</Cell>
                 <Cell label="State">
                   {!user.active ? (
@@ -94,7 +104,11 @@ function NewUserDialog({ onClose }: { onClose: () => void }) {
       password,
     });
     forget();
-    notify(`Account ${user.username} created.`);
+    notify(
+      <>
+        Account <Data value={user.username} /> created.
+      </>,
+    );
     await navigate(userPath(user.username));
   });
   const problem = (field: string) => fieldError(create.error, field);

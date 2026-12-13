@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { useSearchParams } from "react-router";
 import { api } from "../../api/client";
 import type { Batch, Origin, RestoreTarget } from "../../api/types";
@@ -7,11 +7,13 @@ import { usePages } from "../../hooks/usePages";
 import { PagesView } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
+import { Data } from "../../ui/Data";
 import { Diff } from "../../ui/Diff";
 import { TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
 import { fullTime } from "../../ui/time";
 import { Time } from "../../ui/Timestamp";
+import { plain, raw } from "../../untrusted";
 import { useZone } from "./context";
 import { RestoreDialog } from "./RestoreDialog";
 
@@ -30,7 +32,7 @@ export function HistoryPage() {
   const [params, setParams] = useSearchParams();
   const name = params.get("name") ?? "";
   const settled = useDebounced(name.trim());
-  const pages = usePages(`history/${zone.name}/${settled}`, (cursor, signal) =>
+  const pages = usePages(`history/${raw(zone.name)}/${settled}`, (cursor, signal) =>
     api.history(zone.name, settled, cursor, signal),
   );
   const [target, setTarget] = useState<{ target: RestoreTarget; batch: Batch }>();
@@ -103,7 +105,6 @@ function BatchItem({ batch, newest, onRestore }: BatchItemProps) {
   const { canEdit } = useZone();
   const [open, setOpen] = useState(false);
   const count = batch.changes.length;
-  const names = batch.changes.slice(0, 3).map((c) => `${c.name} ${c.type}`);
   const when = fullTime(new Date(batch.time));
   const lost = batch.changes.filter((c) => !c.applied).length;
   const label = `${open ? "Hide" : "Show"} ${count === 1 ? "1 change" : `${String(count)} changes`}`;
@@ -115,13 +116,20 @@ function BatchItem({ batch, newest, onRestore }: BatchItemProps) {
           <Time value={batch.time} />
         </h2>
         <p>
-          <strong>{batch.author}</strong>{" "}
+          <strong>
+            <Data value={batch.author} />
+          </strong>{" "}
           <span className="muted">
-            via {origins[batch.origin]}, on {batch.server}
+            via {origins[batch.origin]}, on <Data value={batch.server} />
           </span>
         </p>
         <p className="code">
-          {names.join(", ")}
+          {batch.changes.slice(0, 3).map((c, i) => (
+            <Fragment key={i}>
+              {i > 0 && ", "}
+              <Data value={c.name} /> {c.type}
+            </Fragment>
+          ))}
           {count > 3 && <span className="muted"> and {count - 3} more</span>}
         </p>
         {lost > 0 && (
@@ -166,10 +174,10 @@ function BatchItem({ batch, newest, onRestore }: BatchItemProps) {
       <ul id={listId} className="review" hidden={!open}>
         {open &&
           batch.changes.map((change) => (
-            <li key={`${change.name} ${change.type}`} className="review-item">
+            <li key={`${raw(change.name)} ${change.type}`} className="review-item">
               <div className="review-head">
                 <h3 className="code">
-                  {change.name} {change.type}
+                  <Data value={change.name} /> {change.type}
                 </h3>
                 {!change.applied && <Badge tone="warning">Not applied</Badge>}
               </div>
@@ -180,12 +188,12 @@ function BatchItem({ batch, newest, onRestore }: BatchItemProps) {
               {canEdit && change.applied && (
                 <Button
                   small
-                  aria-label={`Restore the previous value of ${change.name} ${change.type}, before ${when}`}
+                  aria-label={`Restore the previous value of ${plain(change.name)} ${change.type}, before ${when}`}
                   onPress={() => {
                     onRestore({
                       scope: "rrset",
                       batch: batch.id,
-                      name: change.name,
+                      name: raw(change.name),
                       type: change.type,
                     });
                   }}

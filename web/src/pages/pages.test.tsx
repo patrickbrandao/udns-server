@@ -4,7 +4,7 @@ import { api } from "../api/client";
 import { scenario } from "../mock/scenario";
 import { simulatedPassword } from "../mock/state";
 import { seriousViolations } from "../test/axe";
-import { renderAs } from "../test/render";
+import { paste, renderAs } from "../test/render";
 
 const field = (name: string) => screen.findByLabelText(name);
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
@@ -131,7 +131,7 @@ describe("zones", () => {
     const { user, router } = await renderAs("admin", "/zones");
     await user.click(await button("Load more"));
     expect(await screen.findByRole("link", { name: "tenant-110.example.net" })).toBeDefined();
-    await user.type(await field("Find a zone"), "corp");
+    await paste(user, await field("Find a zone"), "corp");
     await waitFor(() => {
       expect(screen.queryByRole("link", { name: "example.net" })).toBeNull();
     });
@@ -152,13 +152,13 @@ describe("zones", () => {
     await user.click(await button("Create zone"));
     expect(screen.getByText("Enter at least one name server.")).toBeDefined();
     expect(screen.getByText("Enter a contact.")).toBeDefined();
-    await user.type(await field("Zone name"), "example.net");
-    await user.type(await field("Name servers"), "ns1.example.net, ns2.example.net");
-    await user.type(await field("Contact"), "hostmaster@example.net");
+    await paste(user, await field("Zone name"), "example.net");
+    await paste(user, await field("Name servers"), "ns1.example.net, ns2.example.net");
+    await paste(user, await field("Contact"), "hostmaster@example.net");
     await user.click(await button("Create zone"));
     expect(await screen.findByText("The zone example.net already exists.")).toBeDefined();
     await user.clear(await field("Zone name"));
-    await user.type(await field("Zone name"), "new.example");
+    await paste(user, await field("Zone name"), "new.example");
     await user.click(await button("Create zone"));
     await screen.findByRole("heading", { level: 1, name: "new.example Records" });
     expect(await screen.findByText(/^ns1.example.net. hostmaster.example.net. /)).toBeDefined();
@@ -166,9 +166,9 @@ describe("zones", () => {
 
   it("writes the contact as the SOA record needs it, and refuses one that does not fit", async () => {
     const { user } = await renderAs("admin", "/zones/new");
-    await user.type(await field("Zone name"), "new.example");
-    await user.type(await field("Name servers"), "ns1.example.net ns2@example.net");
-    await user.type(await field("Contact"), `${"x".repeat(64)}@example.net`);
+    await paste(user, await field("Zone name"), "new.example");
+    await paste(user, await field("Name servers"), "ns1.example.net ns2@example.net");
+    await paste(user, await field("Contact"), `${"x".repeat(64)}@example.net`);
     await user.click(await button("Create zone"));
     const contact = await field("Contact");
     expect(contact.getAttribute("aria-invalid")).toBe("true");
@@ -178,9 +178,13 @@ describe("zones", () => {
     );
     expect(screen.getByText(/"ns2@example.net" is not a valid name/)).toBeDefined();
     await user.clear(await field("Name servers"));
-    await user.type(await field("Name servers"), "ns1.example.net");
+    await paste(user, await field("Name servers"), "ns1.example.net");
     await user.clear(contact);
-    await user.type(contact, "first.last@example.net");
+    await paste(user, contact, "first.last@example.net");
+    const hints = contact.getAttribute("aria-describedby")?.split(" ") ?? [];
+    expect(hints.map((id) => document.getElementById(id)?.textContent)).toContain(
+      "Mailbox of who answers for the zone. It is public. In the record: first\\.last.example.net.",
+    );
     await user.click(await button("Create zone"));
     await screen.findByRole("heading", { level: 1, name: "new.example Records" });
     expect(
@@ -192,14 +196,14 @@ describe("zones", () => {
 
   it("creates the reverse zones of a block", async () => {
     const { user, router } = await renderAs("admin", "/zones/new-reverse");
-    await user.type(await field("Block of addresses"), "198.51.100.1/24");
+    await paste(user, await field("Block of addresses"), "198.51.100.1/24");
     await user.click(await button("Create zone"));
     expect(screen.getByText(/is not the first address/)).toBeDefined();
     await user.clear(await field("Block of addresses"));
-    await user.type(await field("Block of addresses"), "198.18.0.0/23");
+    await paste(user, await field("Block of addresses"), "198.18.0.0/23");
     expect(screen.getByText("1.18.198.in-addr.arpa")).toBeDefined();
-    await user.type(await field("Name servers"), "ns1.example.net");
-    await user.type(await field("Contact"), "hostmaster@example.net");
+    await paste(user, await field("Name servers"), "ns1.example.net");
+    await paste(user, await field("Contact"), "hostmaster@example.net");
     await user.click(await button("Create 2 zones"));
     await screen.findByRole("heading", { level: 1, name: "Zones" });
     expect(router.state.location.search).toBe("?search=.arpa");
@@ -207,10 +211,12 @@ describe("zones", () => {
 
   it("opens a zone smaller than /24, with a slash in its name", async () => {
     const { user } = await renderAs("admin", "/zones/new-reverse");
-    await user.type(await field("Block of addresses"), "198.51.100.64/26");
+    await paste(user, await field("Block of addresses"), "198.51.100.64/26");
     expect(screen.getByText("This block is smaller than /24")).toBeDefined();
-    await user.type(await field("Name servers"), "ns1.example.net");
-    await user.type(await field("Contact"), "hostmaster@example.net");
+    await paste(user, await field("Name servers"), "ns1.example.net");
+    expect(screen.queryByText(/In the record:/)).toBeNull();
+    await paste(user, await field("Contact"), "hostmaster@example.net");
+    expect(screen.getByText("In the record: hostmaster.example.net.")).toBeDefined();
     await user.click(await button("Create zone"));
     const name = "64/26.100.51.198.in-addr.arpa";
     await screen.findByRole("heading", { level: 1, name: `${name} Records` });
@@ -222,9 +228,9 @@ describe("zones", () => {
     const { user } = await renderAs("admin", "/zones/new-reverse");
     const taken = { nameservers: ["ns1.example.net."], contact: "hostmaster.example.net." };
     await api.createZone({ name: "2.18.198.in-addr.arpa", ...taken });
-    await user.type(await field("Block of addresses"), "198.18.0.0/22");
-    await user.type(await field("Name servers"), "ns1.example.net");
-    await user.type(await field("Contact"), "hostmaster@example.net");
+    await paste(user, await field("Block of addresses"), "198.18.0.0/22");
+    await paste(user, await field("Name servers"), "ns1.example.net");
+    await paste(user, await field("Contact"), "hostmaster@example.net");
     await user.click(await button("Create 4 zones"));
     expect(await screen.findByText("Created 2 of 4 zones, then it stopped")).toBeDefined();
   });
@@ -236,17 +242,17 @@ describe("account", () => {
     const writeText = vi.spyOn(navigator.clipboard, "writeText");
     await user.click(await button("New token"));
     let dialog = await inDialog();
-    await user.type(dialog.getByLabelText("Name"), "deploy-pipeline");
+    await paste(user, dialog.getByLabelText("Name"), "deploy-pipeline");
     await user.click(dialog.getByRole("button", { name: "Create token" }));
     expect(dialog.getByText("Enter at least one zone.")).toBeDefined();
-    await user.type(dialog.getByLabelText("Zone names"), "example.net");
+    await paste(user, dialog.getByLabelText("Zone names"), "example.net");
     await user.selectOptions(dialog.getByLabelText("Role"), "editor");
     await user.click(dialog.getByLabelText("Only ACME challenges"));
     await user.type(dialog.getByLabelText("At or below the name"), "www");
     await user.click(dialog.getByRole("button", { name: "Create token" }));
     await dialog.findByText("You already have a token with this name.");
     await user.clear(dialog.getByLabelText("Name"));
-    await user.type(dialog.getByLabelText("Name"), "lego");
+    await paste(user, dialog.getByLabelText("Name"), "lego");
     await user.click(dialog.getByRole("button", { name: "Create token" }));
 
     dialog = within(await screen.findByRole("dialog", { name: "Token lego created" }));
@@ -254,6 +260,9 @@ describe("account", () => {
     expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^simulated-/));
     await user.click(dialog.getByRole("button", { name: "I have copied it" }));
     expect(screen.queryByText(/^simulated-/)).toBeNull();
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "New token" }));
+    });
 
     await user.click(await button("Revoke lego"));
     await user.click((await inDialog()).getByRole("button", { name: "Revoke token" }));
@@ -275,26 +284,26 @@ describe("accounts", () => {
     const { user } = await renderAs("admin", "/users");
     await user.click(await button("New account"));
     const dialog = await inDialog();
-    await user.type(dialog.getByLabelText("User name"), "Grace");
+    await paste(user, dialog.getByLabelText("User name"), "Grace");
     const password = dialog.getByLabelText<HTMLInputElement>("Temporary password");
     expect(password.type).toBe("password");
-    await user.type(password, "short");
+    await paste(user, password, "short");
     await user.click(dialog.getByLabelText("Show the password"));
     expect(password.type).toBe("text");
     expect(password.value).toBe("short");
     await user.click(dialog.getByRole("button", { name: "Create account" }));
     await dialog.findByText("A password has from 12 to 128 characters.");
-    await user.type(dialog.getByLabelText("Temporary password"), " but now longer");
+    await paste(user, dialog.getByLabelText("Temporary password"), " but now longer");
     await user.click(dialog.getByRole("button", { name: "Create account" }));
 
     await screen.findByRole("heading", { level: 1, name: "Account grace" });
     await user.click(await button("Give access"));
     expect(screen.getByText("Enter the name of a zone.")).toBeDefined();
-    await user.type(await field("Give access to the zone"), "nothing.example");
+    await paste(user, await field("Give access to the zone"), "nothing.example");
     await user.click(await button("Give access"));
     await screen.findByText("There is no zone nothing.example.");
     await user.clear(await field("Give access to the zone"));
-    await user.type(await field("Give access to the zone"), "example.net");
+    await paste(user, await field("Give access to the zone"), "example.net");
     await user.click(await button("Give access"));
     await user.click(await button("Make editor in example.net"));
     await user.click(await button("Make viewer in example.net"));
@@ -306,18 +315,18 @@ describe("accounts", () => {
     const { user, router } = await renderAs("admin", "/users/viewer");
     await user.click(await button("Reset password…"));
     const reset = await inDialog();
-    await user.type(reset.getByLabelText("Temporary password"), "viewer-12345678");
+    await paste(user, reset.getByLabelText("Temporary password"), "viewer-12345678");
     await user.click(reset.getByRole("button", { name: "Reset password" }));
     await reset.findByText("The password cannot contain the user name.");
     await user.clear(reset.getByLabelText("Temporary password"));
-    await user.type(reset.getByLabelText("Temporary password"), "another phrase");
+    await paste(user, reset.getByLabelText("Temporary password"), "another phrase");
     await user.click(reset.getByRole("button", { name: "Reset password" }));
     await screen.findByText("Password of viewer reset.");
     await user.click(await button("Deactivate"));
     await button("Activate");
     await user.click(await button("Delete account…"));
     const dialog = await inDialog();
-    await user.type(dialog.getByLabelText("Type viewer to confirm"), "viewer");
+    await paste(user, dialog.getByLabelText("Type viewer to confirm"), "viewer");
     await user.click(dialog.getByRole("button", { name: "Delete account" }));
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/users");
@@ -336,7 +345,7 @@ describe("accounts", () => {
     const { user } = await renderAs("admin", "/users/viewer");
     const email = await field("Email");
     await user.clear(email);
-    await user.type(email, "mine@example.net");
+    await paste(user, email, "mine@example.net");
     const stored = await api.user("viewer", new AbortController().signal);
     await api.updateUser(stored, { email: "theirs@example.net" });
     await user.click(await button("Save"));
@@ -362,7 +371,7 @@ describe("an action that does not work", () => {
     const { user } = await renderAs("admin", path);
     await user.click(await button(opener));
     const dialog = await inDialog();
-    await user.type(dialog.getByRole("textbox"), name);
+    await paste(user, dialog.getByRole("textbox"), name);
     scenario.set({ responses: "failing" });
     await user.keyboard("{Enter}");
     expect(await dialog.findByText(title)).toBeDefined();
@@ -377,7 +386,7 @@ describe("servers", () => {
     await user.type(dialog.getByRole("textbox"), "ns4");
     await user.click(dialog.getByRole("button", { name: "Retire server" }));
     expect(dialog.getByText("Type ns4-old exactly to continue.")).toBeDefined();
-    await user.type(dialog.getByRole("textbox"), "-old");
+    await paste(user, dialog.getByRole("textbox"), "-old");
     await user.click(dialog.getByRole("button", { name: "Retire server" }));
     await waitFor(() => {
       expect(screen.queryByText("ns4-old")).toBeNull();
@@ -412,7 +421,7 @@ describe("logs", () => {
   it.each(["/logs/audit", "/logs/access"])("filters %s by account", async (path) => {
     const { user } = await renderAs("admin", path);
     await screen.findByRole("table");
-    await user.type(await field("Account"), "nobody");
+    await paste(user, await field("Account"), "nobody");
     expect(await screen.findByText("Nothing was recorded for this account.")).toBeDefined();
   });
 });

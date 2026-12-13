@@ -1,15 +1,30 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Dialog as AriaDialog, Heading, Modal, ModalOverlay } from "react-aria-components";
+import { phrase, type Phrase } from "./Data";
 import { returnFocus } from "./focus";
 
 interface DialogProps {
-  title: string;
+  title: Phrase;
   onClose: () => void;
   /** Wide dialogs hold comparisons and forms with several columns. */
   wide?: boolean;
   /** The person must answer: Escape does not close it. */
   blocking?: boolean;
   children: ReactNode;
+}
+
+/** What had the focus before each dialog, from the nearest to the farthest. */
+const openers = new WeakMap<Element, HTMLElement[]>();
+
+/**
+ * What has the focus now and, when it is inside another dialog, what opened that one: a dialog
+ * that takes the place of another, as the one of a new token, is closed over the page.
+ */
+function findOpeners(): HTMLElement[] {
+  const at = document.activeElement;
+  if (!(at instanceof HTMLElement) || at === document.body) return [];
+  const around = at.closest('[role="dialog"]');
+  return [at, ...((around && openers.get(around)) ?? [])];
 }
 
 /**
@@ -21,6 +36,7 @@ interface DialogProps {
  * frame, which takes long to come on a busy machine.
  */
 export function Dialog({ title, onClose, wide = false, blocking = false, children }: DialogProps) {
+  const [opened] = useState(findOpeners);
   return (
     <ModalOverlay
       isOpen
@@ -29,15 +45,22 @@ export function Dialog({ title, onClose, wide = false, blocking = false, childre
         if (!open) onClose();
       }}
       restoreFocus={({ defaultTarget }) => {
-        returnFocus(defaultTarget instanceof HTMLElement ? defaultTarget : null);
+        // The body has the focus when nothing else has: it is no place to go back to.
+        const places = [defaultTarget, ...opened].filter((p) => p instanceof HTMLElement);
+        returnFocus(places.find((p) => p !== document.body && p.isConnected) ?? null);
         return null;
       }}
       className="overlay"
     >
       <Modal className={wide ? "modal modal-wide" : "modal"}>
-        <AriaDialog className="dialog">
+        <AriaDialog
+          className="dialog"
+          ref={(element) => {
+            if (element !== null) openers.set(element, opened);
+          }}
+        >
           <Heading slot="title" className="dialog-title">
-            {title}
+            {phrase(title)}
           </Heading>
           {children}
         </AriaDialog>

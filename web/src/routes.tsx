@@ -1,6 +1,6 @@
 import type { ReactElement } from "react";
 import { Navigate, type RouteObject } from "react-router";
-import type { Access } from "./layout/access";
+import type { Access, FrameHandle, PageHandle } from "./layout/access";
 import { Layout } from "./layout/Layout";
 import { Root } from "./layout/Root";
 import { AccountPage } from "./pages/AccountPage";
@@ -27,7 +27,8 @@ import { ZonesPage } from "./pages/ZonesPage";
 
 /** A page and who it is for. An empty path is the address of the parent route. */
 function page(path: string, access: Access, element: ReactElement): RouteObject {
-  return { ...(path === "" ? { index: true } : { path }), element, handle: { access } };
+  const handle: PageHandle = { access, path };
+  return { ...(path === "" ? { index: true } : { path }), element, handle };
 }
 
 /**
@@ -45,6 +46,7 @@ export const routes: RouteObject[] = [
       {
         path: "/",
         element: <Layout />,
+        handle: { guards: true } satisfies FrameHandle,
         children: [
           page("", "account", <Navigate to="/zones" replace />),
           page("zones", "account", <ZonesPage />),

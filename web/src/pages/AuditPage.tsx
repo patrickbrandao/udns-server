@@ -4,6 +4,7 @@ import { useDebounced } from "../hooks/useDebounced";
 import { usePages } from "../hooks/usePages";
 import { PagesView } from "../ui/Async";
 import { Badge } from "../ui/Badge";
+import { Data } from "../ui/Data";
 import { TextField } from "../ui/fields";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
@@ -48,16 +49,25 @@ export function AuditPage() {
                 <HeaderCell>
                   <Time value={entry.time} />
                 </HeaderCell>
-                <Cell label="Account">{entry.account}</Cell>
+                <Cell label="Account">
+                  <Data value={entry.account} />
+                </Cell>
                 <Cell label="Action" className="code">
-                  {entry.action}
+                  <Data value={entry.action} />
                 </Cell>
                 <Cell label="Target">
-                  <span className="code">{entry.target}</span>
-                  {entry.detail !== null && <span className="muted"> {entry.detail}</span>}
+                  <span className="code">
+                    <Data value={entry.target} />
+                  </span>
+                  {entry.detail !== null && (
+                    <span className="muted">
+                      {" "}
+                      <Data value={entry.detail} />
+                    </span>
+                  )}
                 </Cell>
                 <Cell label="Address" className="code">
-                  {entry.ip}
+                  <Data value={entry.ip} />
                 </Cell>
               </Row>
             ))}
@@ -86,13 +96,19 @@ export function AccessPage() {
                   <Time value={entry.time} />
                 </HeaderCell>
                 <Cell label="Account">
-                  {entry.account ?? <span className="muted">Nobody signed in</span>}
+                  {entry.account === null ? (
+                    <span className="muted">Nobody signed in</span>
+                  ) : (
+                    <Data value={entry.account} />
+                  )}
                 </Cell>
                 <Cell label="Address" className="code">
-                  {entry.ip}
+                  <Data value={entry.ip} />
                 </Cell>
                 <Cell label="Request" className="code">
-                  {entry.method} {entry.route}
+                  <span>
+                    <Data value={entry.method} /> <Data value={entry.route} />
+                  </span>
                 </Cell>
                 <Cell label="Result">
                   <Badge tone={entry.status < 400 ? "ok" : "danger"}>{entry.status}</Badge>

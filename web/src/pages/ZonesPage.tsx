@@ -6,10 +6,12 @@ import { Page } from "../layout/Page";
 import { useAccount } from "../session/context";
 import { PagesView } from "../ui/Async";
 import { Badge } from "../ui/Badge";
+import { Data } from "../ui/Data";
 import { DnssecBadge } from "../ui/DnssecBadge";
 import { TextField } from "../ui/fields";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
+import { raw } from "../untrusted";
 import { zonePath } from "./zone/path";
 
 /** Zones the account can see, with search. */
@@ -56,7 +58,11 @@ export function ZonesPage() {
         empty={
           settled !== "" ? (
             <p>
-              No zone has <code>{settled}</code> in its name.
+              No zone has{" "}
+              <code>
+                <Data value={settled} />
+              </code>{" "}
+              in its name.
             </p>
           ) : administrator ? (
             <p>
@@ -70,9 +76,11 @@ export function ZonesPage() {
         {(zones) => (
           <Table label="Zones" columns={["Zone", "DNSSEC", "Record sets", "Your role", "Changed"]}>
             {zones.map((zone) => (
-              <Row key={zone.name}>
+              <Row key={raw(zone.name)}>
                 <HeaderCell className="code">
-                  <Link to={zonePath(zone.name)}>{zone.name}</Link>
+                  <Link to={zonePath(zone.name)}>
+                    <Data value={zone.name} />
+                  </Link>
                 </HeaderCell>
                 <Cell label="DNSSEC">
                   <DnssecBadge state={zone.dnssec} />

@@ -1,3 +1,5 @@
+import { raw, untrusted, type AnyText, type Untrusted } from "../untrusted";
+import { readProblem } from "./problem";
 import { transport } from "./transport";
 import type {
   AccessEntry,
@@ -5,6 +7,8 @@ import type {
   AuditEntry,
   Batch,
   Change,
+  CreatedToken,
+  CreatedTsigKey,
   Debug,
   Denial,
   Dnssec,
@@ -32,7 +36,7 @@ export class ApiError extends Error {
   readonly problem: Problem;
 
   constructor(problem: Problem) {
-    super(problem.detail ?? problem.title);
+    super(raw(problem.detail ?? problem.title));
     this.name = "ApiError";
     this.problem = problem;
   }
@@ -47,12 +51,14 @@ export class ApiError extends Error {
 }
 
 /** Text to show for any error. */
-export function errorMessage(error: unknown): string {
-  return error instanceof ApiError ? error.message : "An unexpected error stopped this request.";
+export function errorMessage(error: unknown): Untrusted {
+  return error instanceof ApiError
+    ? (error.problem.detail ?? error.problem.title)
+    : untrusted("An unexpected error stopped this request.");
 }
 
 /** Message of the first error of a 422 about the given field. */
-export function fieldError(error: unknown, field: string): string | undefined {
+export function fieldError(error: unknown, field: string): Untrusted | undefined {
   if (!(error instanceof ApiError)) return undefined;
   return error.problem.errors?.find((e) => e.field === field)?.detail;
 }
@@ -72,21 +78,25 @@ interface Options {
   signal?: AbortSignal;
 }
 
-async function readProblem(response: Response): Promise<Problem> {
-  const fallback: Problem = {
+/** An error that the API did not describe. */
+function ownError(status: number, code: string, title: string, detail: string): ApiError {
+  return new ApiError({
     type: "about:blank",
-    title: `The server answered with status ${String(response.status)}.`,
-    status: response.status,
-    code: "unknown",
-  };
-  if (!(response.headers.get("Content-Type") ?? "").startsWith("application/problem+json")) {
-    return fallback;
-  }
-  try {
-    return { ...fallback, ...((await response.json()) as Partial<Problem>) };
-  } catch {
-    return fallback;
-  }
+    title: untrusted(title),
+    detail: untrusted(detail),
+    status,
+    code,
+  });
+}
+
+/** Something on the way, such as a proxy, answered with a page of its own or cut the answer. */
+function foreignAnswer(status: number): ApiError {
+  return ownError(
+    status,
+    "foreign_answer",
+    "Unreadable answer",
+    `What answered is not the API of this server, or its answer is incomplete (HTTP status ${String(status)}). If there is a proxy on the way, check it, and try again.`,
+  );
 }
 
 /**
@@ -112,24 +122,29 @@ async function call<T>(method: string, path: string, options: Options = {}): Pro
     });
   } catch (error) {
     if (options.signal?.aborted) throw error;
-    throw new ApiError({
-      type: "about:blank",
-      title: "No answer",
-      detail: "The server did not answer. Check your connection and try again.",
-      status: 0,
-      code: "no_answer",
-    });
-  }
-  if (!response.ok) {
-    const problem = await readProblem(response);
-    if (problem.status === 401 && problem.code === "session_required") onUnauthorized?.();
-    throw new ApiError(problem);
+    throw ownError(
+      0,
+      "no_answer",
+      "No answer",
+      "The server did not answer. Check your connection and try again.",
+    );
   }
   if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    throw foreignAnswer(response.status);
+  }
+  if (response.ok) return body as T;
+  const problem = readProblem(body, response.status);
+  if (problem === undefined) throw foreignAnswer(response.status);
+  if (problem.status === 401 && problem.code === "session_required") onUnauthorized?.();
+  throw new ApiError(problem);
 }
 
-const enc = encodeURIComponent;
+const enc = (part: AnyText) => encodeURIComponent(raw(part));
 
 /** Adds the parameters that have a value to a path. */
 function query(path: string, params: Record<string, string | null | undefined>): string {
@@ -163,12 +178,13 @@ export const api = {
   /** Zones with query logging on. */
   zonesLogging: (cursor: string | null, signal: AbortSignal) =>
     call<Page<Zone>>("GET", query("/zones", { query_log: "true", cursor }), { signal }),
-  zone: (zone: string, signal: AbortSignal) => call<Zone>("GET", `/zones/${enc(zone)}`, { signal }),
+  zone: (zone: AnyText, signal: AbortSignal) =>
+    call<Zone>("GET", `/zones/${enc(zone)}`, { signal }),
   createZone: (zone: NewZone) => call<Zone>("POST", "/zones", { body: zone }),
   deleteZone: (zone: Zone) =>
     call<undefined>("DELETE", `/zones/${enc(zone.name)}`, { version: zone.version }),
 
-  rrsets: (zone: string, filter: RRsetFilter, cursor: string | null, signal: AbortSignal) =>
+  rrsets: (zone: AnyText, filter: RRsetFilter, cursor: string | null, signal: AbortSignal) =>
     call<Page<RRset>>(
       "GET",
       query(`/zones/${enc(zone)}/rrsets`, {
@@ -179,23 +195,23 @@ export const api = {
       }),
       { signal },
     ),
-  saveBatch: (zone: string, changes: Change[]) =>
+  saveBatch: (zone: AnyText, changes: Change[]) =>
     call<Batch>("POST", `/zones/${enc(zone)}/batches`, { body: { changes } }),
 
-  history: (zone: string, name: string, cursor: string | null, signal: AbortSignal) =>
+  history: (zone: AnyText, name: string, cursor: string | null, signal: AbortSignal) =>
     call<Page<Batch>>("GET", query(`/zones/${enc(zone)}/history`, { name, cursor }), { signal }),
-  planRestore: (zone: string, target: RestoreTarget, signal: AbortSignal) =>
+  planRestore: (zone: AnyText, target: RestoreTarget, signal: AbortSignal) =>
     call<RestorePlan>("POST", `/zones/${enc(zone)}/restore`, {
       body: { ...target, dry_run: true },
       signal,
     }),
-  restore: (zone: string, target: RestoreTarget, version: string) =>
+  restore: (zone: AnyText, target: RestoreTarget, version: string) =>
     call<Batch>("POST", `/zones/${enc(zone)}/restore`, { body: target, version }),
 
-  dnssec: (zone: string, signal: AbortSignal) =>
+  dnssec: (zone: AnyText, signal: AbortSignal) =>
     call<Dnssec>("GET", `/zones/${enc(zone)}/dnssec`, { signal }),
   dnssecAction: (
-    zone: string,
+    zone: AnyText,
     action: DnssecAction,
     version: string,
     body: { denial?: Denial; ds_ttl?: number } = {},
@@ -207,23 +223,22 @@ export const api = {
       version: zone.version,
     }),
 
-  tsigKeys: (zone: string, signal: AbortSignal) =>
+  tsigKeys: (zone: AnyText, signal: AbortSignal) =>
     call<Page<TsigKey>>("GET", `/zones/${enc(zone)}/tsig-keys`, { signal }),
-  createTsigKey: (zone: string, key: NewTsigKey) =>
-    call<TsigKey & { secret: string }>("POST", `/zones/${enc(zone)}/tsig-keys`, { body: key }),
-  deleteTsigKey: (zone: string, key: TsigKey) =>
+  createTsigKey: (zone: AnyText, key: NewTsigKey) =>
+    call<CreatedTsigKey>("POST", `/zones/${enc(zone)}/tsig-keys`, { body: key }),
+  deleteTsigKey: (zone: AnyText, key: TsigKey) =>
     call<undefined>("DELETE", `/zones/${enc(zone)}/tsig-keys/${enc(key.id)}`, {
       version: key.version,
     }),
 
   tokens: (signal: AbortSignal) => call<Page<Token>>("GET", "/tokens", { signal }),
-  createToken: (token: NewToken) =>
-    call<Token & { token: string }>("POST", "/tokens", { body: token }),
+  createToken: (token: NewToken) => call<CreatedToken>("POST", "/tokens", { body: token }),
   deleteToken: (token: Token) =>
     call<undefined>("DELETE", `/tokens/${enc(token.id)}`, { version: token.version }),
 
   users: (signal: AbortSignal) => call<Page<User>>("GET", "/users", { signal }),
-  user: (username: string, signal: AbortSignal) =>
+  user: (username: AnyText, signal: AbortSignal) =>
     call<User>("GET", `/users/${enc(username)}`, { signal }),
   createUser: (user: {
     username: string;
@@ -237,12 +252,12 @@ export const api = {
   ) => call<User>("PATCH", `/users/${enc(user.username)}`, { body: change, version: user.version }),
   deleteUser: (user: User) =>
     call<undefined>("DELETE", `/users/${enc(user.username)}`, { version: user.version }),
-  permissions: (username: string, signal: AbortSignal) =>
+  permissions: (username: AnyText, signal: AbortSignal) =>
     call<Page<Permission>>("GET", `/users/${enc(username)}/permissions`, { signal }),
   /** `current` is the permission being replaced, or null for a new one. */
   setPermission: (
-    username: string,
-    zone: string,
+    username: AnyText,
+    zone: AnyText,
     role: Exclude<Role, "administrator">,
     current: Permission | null,
   ) =>
@@ -250,7 +265,7 @@ export const api = {
       body: { role },
       ...(current ? { version: current.version } : {}),
     }),
-  deletePermission: (username: string, permission: Permission) =>
+  deletePermission: (username: AnyText, permission: Permission) =>
     call<undefined>("DELETE", `/users/${enc(username)}/permissions/${enc(permission.zone)}`, {
       version: permission.version,
     }),

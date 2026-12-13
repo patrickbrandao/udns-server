@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { api, fieldError } from "../../api/client";
-import type { TsigKey } from "../../api/types";
+import type { CreatedTsigKey, TsigKey } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { usePages } from "../../hooks/usePages";
 import { ActionError, PagesView } from "../../ui/Async";
 import { Button } from "../../ui/Button";
+import { Data } from "../../ui/Data";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
 import { endOfDay, expiryHint } from "../../ui/expiry";
@@ -14,15 +15,16 @@ import { useUnsaved } from "../../ui/unsaved";
 import { SecretDialog } from "../../ui/SecretDialog";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
+import { plain, raw, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
 
 /** Keys that sign DNS UPDATE messages to this zone (specs/013). */
 export function TsigKeysPage() {
   const { zone } = useZone();
   const notify = useNotify();
-  const pages = usePages(`tsig/${zone.name}`, (_, signal) => api.tsigKeys(zone.name, signal));
+  const pages = usePages(`tsig/${raw(zone.name)}`, (_, signal) => api.tsigKeys(zone.name, signal));
   const [creating, setCreating] = useState(false);
-  const [created, setCreated] = useState<TsigKey & { secret: string }>();
+  const [created, setCreated] = useState<CreatedTsigKey>();
   const [deleting, setDeleting] = useState<TsigKey>();
   return (
     <>
@@ -47,21 +49,25 @@ export function TsigKeysPage() {
           >
             {keys.map((key) => (
               <Row key={key.id}>
-                <HeaderCell className="code">{key.name}</HeaderCell>
+                <HeaderCell className="code">
+                  <Data value={key.name} />
+                </HeaderCell>
                 <Cell label="Algorithm" className="code">
                   {key.algorithm}
                 </Cell>
                 <Cell label="Can change">
                   <Reach acmeOnly={key.acme_only} acmeName={key.acme_name} />
                 </Cell>
-                <Cell label="Created by">{key.owner}</Cell>
+                <Cell label="Created by">
+                  <Data value={key.owner} />
+                </Cell>
                 <Cell label="Expires">
                   {key.expires_at === null ? "Never" : <Time value={key.expires_at} />}
                 </Cell>
                 <Cell className="cell-actions">
                   <Button
                     small
-                    aria-label={`Delete ${key.name}`}
+                    aria-label={`Delete ${plain(key.name)}`}
                     onPress={() => {
                       setDeleting(key);
                     }}
@@ -76,7 +82,7 @@ export function TsigKeysPage() {
       </PagesView>
       {creating && (
         <NewKeyDialog
-          zone={zone.name}
+          zone={raw(zone.name)}
           onClose={() => {
             setCreating(false);
           }}
@@ -89,7 +95,11 @@ export function TsigKeysPage() {
       )}
       {created && (
         <SecretDialog
-          title={`Key ${created.name} created`}
+          title={
+            <>
+              Key <Data value={created.name} /> created
+            </>
+          }
           what="secret"
           value={created.secret}
           onClose={() => {
@@ -108,12 +118,20 @@ export function TsigKeysPage() {
           onConfirm={async () => {
             await api.deleteTsigKey(zone.name, deleting);
             setDeleting(undefined);
-            notify(`Key ${deleting.name} deleted.`);
+            notify(
+              <>
+                Key <Data value={deleting.name} /> deleted.
+              </>,
+            );
             pages.reload();
           }}
         >
           <p>
-            Programs that use <code>{deleting.name}</code> stop changing this zone at once.
+            Programs that use{" "}
+            <code>
+              <Data value={deleting.name} />
+            </code>{" "}
+            stop changing this zone at once.
           </p>
         </ConfirmDialog>
       )}
@@ -122,7 +140,7 @@ export function TsigKeysPage() {
 }
 
 /** What a key or token may change. */
-export function Reach({ acmeOnly, acmeName }: { acmeOnly: boolean; acmeName: string | null }) {
+export function Reach({ acmeOnly, acmeName }: { acmeOnly: boolean; acmeName: Untrusted | null }) {
   if (!acmeOnly) return <>Every record</>;
   return (
     <>
@@ -130,7 +148,10 @@ export function Reach({ acmeOnly, acmeName }: { acmeOnly: boolean; acmeName: str
       {acmeName !== null && (
         <>
           {" "}
-          at or below <code>{acmeName}</code>
+          at or below{" "}
+          <code>
+            <Data value={acmeName} />
+          </code>
         </>
       )}
     </>
@@ -139,7 +160,7 @@ export function Reach({ acmeOnly, acmeName }: { acmeOnly: boolean; acmeName: str
 
 interface NewKeyDialogProps {
   zone: string;
-  onCreated: (key: TsigKey & { secret: string }) => void;
+  onCreated: (key: CreatedTsigKey) => void;
   onClose: () => void;
 }
 

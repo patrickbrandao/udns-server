@@ -7,6 +7,7 @@ import { useAction } from "../hooks/useAction";
 import { Page } from "../layout/Page";
 import { ActionError } from "../ui/Async";
 import { Button } from "../ui/Button";
+import { Data } from "../ui/Data";
 import { TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
@@ -29,7 +30,11 @@ export function NewZonePage() {
       nameservers: splitNames(nameservers),
       contact: contactName(contact),
     });
-    notify(`Zone ${zone.name} created.`);
+    notify(
+      <>
+        Zone <Data value={zone.name} /> created.
+      </>,
+    );
     forget();
     await navigate(zonePath(zone.name));
   });

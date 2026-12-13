@@ -1,7 +1,7 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { simulatedPassword } from "../mock/state";
-import { renderAs } from "../test/render";
+import { paste, renderAs } from "../test/render";
 
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
 const dialog = async (name: string) => within(await screen.findByRole("dialog", { name }));
@@ -38,7 +38,7 @@ describe("what was typed and not saved", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
 
       await user.click(await button(opener));
-      await user.type((await dialog(title)).getByLabelText(label), "typed");
+      await paste(user, (await dialog(title)).getByLabelText(label), "typed");
       await user.keyboard("{Escape}");
       expect((await question()).getByText(lost)).toBeDefined();
       await user.keyboard("{Escape}");
@@ -54,6 +54,82 @@ describe("what was typed and not saved", () => {
     },
   );
 
+  // Back goes to an address above or below the one of the form, which is lost all the same.
+  it.each([
+    [
+      "editor",
+      "/zones/example.net/history",
+      "Records",
+      [],
+      "Add record set",
+      "Name",
+      "The new record set",
+    ],
+    [
+      "editor",
+      "/zones/example.net/dnssec",
+      "Records",
+      ["Select www A"],
+      "Change TTL",
+      "New TTL of 1 record set",
+      "The new TTL",
+    ],
+    ["admin", "/users/editor", "Accounts", [], "New account", "User name", "The new account"],
+  ] as const)(
+    "is asked about when Back closes a dialog: %s from %s to %s",
+    async (username, before, link, choices, opener, label, lost) => {
+      const { user, router } = await renderAs(username, before);
+      await user.click(await screen.findByRole("link", { name: link }));
+      for (const name of choices) await user.click(await screen.findByRole("checkbox", { name }));
+      await user.click(await button(opener));
+      const field = within(await screen.findByRole("dialog")).getByLabelText<HTMLInputElement>(
+        label,
+      );
+      await paste(user, field, "77");
+      const typed = field.value;
+      const back = async () => {
+        await act(async () => {
+          await router.navigate(-1);
+        });
+      };
+      await back();
+      expect((await question()).getByText(lost)).toBeDefined();
+      await user.click((await question()).getByRole("button", { name: "Keep editing" }));
+      expect(field.isConnected).toBe(true);
+      expect(field.value).toBe(typed);
+      await back();
+      await user.click((await question()).getByRole("button", { name: "Discard" }));
+      await waitFor(() => {
+        expect(router.state.location.pathname).toBe(before);
+        expect(screen.queryByRole("dialog")).toBeNull();
+      });
+    },
+  );
+
+  it("is asked about before the new TTL of several sets is closed", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=api");
+    await user.click(await screen.findByRole("checkbox", { name: "Select api A" }));
+    await user.click(await button("Change TTL"));
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(await button("Change TTL"));
+    await paste(user, (await dialog("Change TTL")).getByRole("textbox"), "0");
+    await user.click((await dialog("Change TTL")).getByRole("button", { name: "Cancel" }));
+    expect((await question()).getByText("The new TTL")).toBeDefined();
+  });
+
+  it("is not asked about after the account was created", async () => {
+    const { user, router } = await renderAs("admin", "/users");
+    await user.click(await button("New account"));
+    const form = await dialog("New account");
+    await paste(user, form.getByLabelText("User name"), "grace");
+    await paste(user, form.getByLabelText("Temporary password"), "a temporary phrase");
+    await user.click(form.getByRole("button", { name: "Create account" }));
+    await screen.findByRole("heading", { level: 1, name: "Account grace" });
+    expect(router.state.location.pathname).toBe("/users/grace");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("is asked about in the form of a record only after a real change", async () => {
     const { user } = await renderAs("editor", "/zones/example.net");
     await user.click(await button("Edit @ TXT"));
@@ -62,7 +138,7 @@ describe("what was typed and not saved", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
 
     await user.click(await button("Edit @ TXT"));
-    await user.type((await dialog("Edit @ TXT")).getByLabelText("Text"), " more");
+    await paste(user, (await dialog("Edit @ TXT")).getByLabelText("Text"), " more");
     await user.keyboard("{Escape}");
     expect((await question()).getByText("What you typed for @ TXT")).toBeDefined();
   });
@@ -114,9 +190,9 @@ describe("what was typed and not saved", () => {
     window.dispatchEvent(leaving);
     expect(leaving.defaultPrevented).toBe(false);
 
-    await user.type(screen.getByLabelText("Current password"), simulatedPassword);
-    await user.type(screen.getByLabelText("New password"), "a long phrase of mine");
-    await user.type(screen.getByLabelText("Repeat the new password"), "a long phrase of mine");
+    await paste(user, screen.getByLabelText("Current password"), simulatedPassword);
+    await paste(user, screen.getByLabelText("New password"), "a long phrase of mine");
+    await paste(user, screen.getByLabelText("Repeat the new password"), "a long phrase of mine");
     await user.click(screen.getByRole("button", { name: "Change password" }));
     await screen.findByRole("heading", { level: 1, name: "Zones" });
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -127,7 +203,8 @@ describe("what was typed and not saved", () => {
     await user.type(await screen.findByLabelText("Email"), "x");
     await user.click(await button("Delete account…"));
     const form = await dialog("Delete account");
-    await user.type(form.getByRole("textbox"), "viewer{Enter}");
+    await paste(user, form.getByRole("textbox"), "viewer");
+    await user.keyboard("{Enter}");
     await screen.findByRole("heading", { level: 1, name: "Accounts" });
     expect(screen.queryByRole("dialog")).toBeNull();
   });

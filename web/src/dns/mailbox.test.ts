@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import contacts from "../../testdata/contacts.json";
-import { contactAddress, contactError, contactName } from "./mailbox";
-import { checkValues, formatRecord, parseRecord } from "./records";
+import { contactAddress, contactError, contactName, contactPreview } from "./mailbox";
+import { checkValues, formatRecord, parseRecord, readStored, untouchedFields } from "./records";
 
 const zone = "example.org";
 const sixtyThree = "x".repeat(63);
@@ -21,7 +21,7 @@ describe("contact of a zone", () => {
     const values = parseRecord("SOA", text);
     if (values === undefined) throw new Error("not read");
     expect(values).toMatchObject({ rname: address, serial: "5", minimum: "300" });
-    expect(checkValues("SOA", values)).toEqual({});
+    expect(checkValues("SOA", values, zone)).toEqual({});
     expect(formatRecord("SOA", values, zone)).toBe(text);
   });
 
@@ -100,9 +100,59 @@ describe("contact of a zone", () => {
     expect(contactError(text)).toContain(reason);
   });
 
+  it.each(["a\\@example.net.", "a\\@b.example.net.", "a\\064b.example.net."])(
+    'refuses a name with an "@" that looks like an address: %s',
+    (text) => {
+      expect(contactError(text)).toMatch(/Type the address itself/);
+      expect(contactPreview(text)).toBeUndefined();
+    },
+  );
+
+  it('accepts an "@" before the last one in quotes, also as a name', () => {
+    expect(contactPreview('"a@b"@example.net')).toBe('\\"a\\@b\\".example.net.');
+    expect(contactError('\\"a\\@b\\".example.net.')).toBeUndefined();
+  });
+
+  it("counts the zone in the size of a name that is relative to it", () => {
+    const local = `${sixtyThree}.${sixtyThree}.${sixtyThree}.`; // 192 bytes
+    const fits = `${local}${"x".repeat(253 - 192 - 1 - zone.length)}`;
+    expect(contactError(fits, zone)).toBeUndefined();
+    expect(contactError(`${fits}x`, zone)).toMatch(/at most 253 bytes/);
+    // The same text is a whole name where there is no zone, and an address never is relative.
+    expect(contactError(`${fits}x`)).toBeUndefined();
+    expect(contactError(`${fits}x.`, zone)).toBeUndefined();
+    expect(contactError(`me@${fits.slice(0, 250)}`, zone)).toBeUndefined();
+  });
+
   it("leaves what is not a contact as it was typed", () => {
     expect(contactName("john (doe).example.net")).toBe("john (doe).example.net");
     expect(contactName(".", zone)).toBe(".");
     expect(contactName("")).toBe("");
+  });
+});
+
+describe("a SOA record that changes in another field", () => {
+  const soa = (contact: string, refresh = "7200") =>
+    `ns1.example.net. ${contact} 5 ${refresh} 3600 1209600 300`;
+
+  it.each(["Admin.Example.NET.", "a.b\\.c.example.net.", "x.-bad.example.", "a\\@b.example.net."])(
+    "keeps the contact that nobody touched: %s",
+    (contact) => {
+      const source = soa(contact);
+      const values = parseRecord("SOA", source);
+      if (values === undefined) throw new Error("not read");
+      const changed = { ...values, refresh: "60" };
+      const untouched = untouchedFields("SOA", changed, source, readStored("SOA", [source]));
+      expect(Object.keys(untouched)).not.toContain("refresh");
+      expect(checkValues("SOA", changed, zone, untouched)).toEqual({});
+      expect(formatRecord("SOA", changed, zone, untouched)).toBe(soa(contact, "60"));
+    },
+  );
+
+  it("does not take for stored what was only typed", () => {
+    const typed = soa("a\\@b.example.net.");
+    const values = parseRecord("SOA", typed) ?? {};
+    const untouched = untouchedFields("SOA", values, typed, readStored("SOA", [soa("me")]));
+    expect(checkValues("SOA", values, zone, untouched)).toHaveProperty("rname");
   });
 });

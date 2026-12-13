@@ -20,7 +20,7 @@ export const people = {
 };
 
 /** Actions and pages that not everybody has, by the names of their controls. */
-export const restricted = {
+const restricted = {
   administration:
     /^(Accounts|Servers|Logs|Query logging and debug|Audit|Access|Go to the accounts|See the servers|Change (query logging|debug mode))$/,
   "TSIG keys": /^TSIG keys$/,
@@ -39,16 +39,24 @@ export const restricted = {
 };
 
 /** Controls for whoever sees the page: reading, moving around and the own account. */
-export const free = [
+const free = [
   /^(udns-server|Zones|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones)$/,
   /^(Records|DNSSEC|History)$/,
   /^(Load more|Show all \d+|Show it|Only inactive \(\d+\)|Copy .+)$/,
   /^(Show|Hide) \d+ changes? of .+$/,
   /^Compare with now .+$/,
   /^(Change password|New token|Revoke .+)$/,
-  // A zone or an account in a list.
-  /^[a-z0-9-]+(\.[a-z0-9-]+)*$/,
+  // A zone in a list, which always has a dot: a single word may be an action without a rule.
+  /^[a-z0-9-]+(\.[a-z0-9-]+)+$/,
+  // An account in a list, by the names of src/mock/state.ts.
+  /^(admin|editor|viewer|newcomer|former)$/,
 ];
+
+/** The groups of `restricted` that a control belongs to, or undefined when it has no rule. */
+export function groupsOf(name) {
+  const groups = Object.keys(restricted).filter((group) => restricted[group].test(name));
+  return groups.length > 0 || free.some((pattern) => pattern.test(name)) ? groups : undefined;
+}
 
 /** The page is not for this person, who sees the same as in an address that does not exist. */
 const refused = false;
@@ -138,6 +146,11 @@ export const states = [
   ...state,
 }));
 
+/** Address to open for a route: every parameter has data that exists. */
+export function addressOf(route, zone) {
+  return route.replace(":zone", zone).replace(":user", "editor").replace("*", "no/such");
+}
+
 /** Every address that a person opens, in order, with what must be there. */
 export function visits(name, routes) {
   const { zone, menu, tabs } = people[name];
@@ -146,7 +159,7 @@ export function visits(name, routes) {
     const rule = rules[route];
     const can = rule?.[name];
     if (can === undefined) throw new Error(`screens.mjs has no rule for ${route} as ${name}`);
-    const path = route.replace(":zone", zone).replace(":user", "editor").replace("*", "no/such");
+    const path = addressOf(route, zone);
     if (can === refused) list.push({ path, heading: "Page not found", can: menu, refused: true });
     else {
       list.push({

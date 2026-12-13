@@ -1,7 +1,9 @@
-import { act, screen } from "@testing-library/react";
+import { act, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import * as transportModule from "../api/transport";
 import { scenario } from "../mock/scenario";
+import { api } from "../api/client";
+import { simulatedPassword } from "../mock/state";
 import { renderAs } from "../test/render";
 
 /** Makes only the route of the server state answer this. */
@@ -49,6 +51,52 @@ describe("state of the server", () => {
     expect(screen.queryByText(unanswered)).toBeNull();
     expect(screen.queryByText(unknown)).toBeNull();
   });
+
+  /** Turns on what administrators can turn on, before the page opens. */
+  async function turnOn(...what: ("query log" | "debug")[]) {
+    await api.login("admin", simulatedPassword);
+    if (what.includes("query log")) await api.setServerQueryLog(24);
+    if (what.includes("debug")) await api.setDebug(4);
+  }
+  const logging = /Every query to this server is being logged/;
+  const debugging = /Debug mode is on until/;
+
+  it.each([
+    ["query log", logging],
+    ["debug", debugging],
+  ] as const)("says it all at once when there is only one thing on: %s", async (what, text) => {
+    await turnOn(what);
+    await renderAs("admin", "/zones");
+    expect((await screen.findByText(text)).closest("details")).toBeNull();
+  });
+
+  it.each([
+    ["isolated", ["query log", "debug"], "Query logging and debug mode are on."],
+    ["synchronized", ["query log", "debug"], "Query logging and debug mode are on."],
+    ["delayed", ["query log"], "Query logging is on."],
+    ["partial", ["debug"], "Debug mode is on."],
+  ] as const)(
+    "keeps every notice, and folds what was turned on: %s, %j",
+    async (server, what, summary) => {
+      scenario.set({ server });
+      await turnOn(...what);
+      const { user } = await renderAs("admin", "/zones");
+      const region = within(await screen.findByRole("status", { name: "Server state" }));
+      const folded = await region.findByText(summary);
+      const details = folded.closest("details");
+      // A `summary` opens with the keyboard, and screen readers announce it as what opens.
+      expect(folded.closest("summary")).not.toBeNull();
+      expect(details?.open).toBe(false);
+      expect(region.queryByText(logging) !== null).toBe(what.some((w) => w === "query log"));
+      expect(region.queryByText(debugging) !== null).toBe(what.some((w) => w === "debug"));
+      await user.click(folded);
+      expect(details?.open).toBe(true);
+      expect(details?.querySelectorAll('a[href="/logs"]')).toHaveLength(what.length);
+      const state = region.queryByText(/ns1 (is|reaches)/);
+      expect(state === null).toBe(server === "synchronized");
+      expect(state === null || !details?.contains(state)).toBe(true);
+    },
+  );
 
   it("keeps the notice of the server above the header, with what it means folded", async () => {
     scenario.set({ server: "isolated" });

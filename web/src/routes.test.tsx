@@ -1,12 +1,14 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider, type RouteObject } from "react-router";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { api } from "./api/client";
+import * as transportModule from "./api/transport";
 import { Layout } from "./layout/Layout";
+import type { Access } from "./layout/access";
 import { Root } from "./layout/Root";
 import { simulatedPassword } from "./mock/state";
 import { routes } from "./routes";
-import { renderAs } from "./test/render";
+import { renderAs, renderAt } from "./test/render";
 
 function pages(list: RouteObject[], parent = ""): { path: string; handle: unknown }[] {
   return list.flatMap((route) => {
@@ -43,6 +45,51 @@ describe("who each page is for", () => {
     expect(screen.queryByText("Forgotten")).toBeNull();
   });
 
+  /** A page outside the frame, as `/login`, with whoever signed in. */
+  async function openBare(access: Access | undefined, username?: string) {
+    if (username !== undefined) await api.login(username, simulatedPassword);
+    const bare: RouteObject = {
+      element: <Root />,
+      children: [
+        { path: "/login", element: <h1>Sign in</h1>, handle: { access: "anyone", path: "login" } },
+        {
+          path: "/bare",
+          element: <h1>Bare</h1>,
+          ...(access === undefined ? {} : { handle: { access, path: "bare" } }),
+        },
+      ],
+    };
+    render(<RouterProvider router={createMemoryRouter([bare], { initialEntries: ["/bare"] })} />);
+    return (await screen.findByRole("heading", { level: 1 })).textContent;
+  }
+
+  it.each([
+    ["admin", undefined, "Page not found"],
+    ["editor", "administrator", "Page not found"],
+    ["admin", "administrator", "Bare"],
+    [undefined, "administrator", "Sign in"],
+    // The role in a zone is not known here.
+    ["admin", "zone-viewer", "Page not found"],
+    ["admin", "zone-administrator", "Page not found"],
+    [undefined, "anyone", "Bare"],
+  ] as const)("is also checked outside the frame: %s in one for %s", async (who, access, title) => {
+    expect(await openBare(access, who)).toBe(title);
+  });
+
+  it("is known while the account is being read, and shows nothing of the page", async () => {
+    vi.spyOn(transportModule, "transport").mockReturnValue(new Promise(() => undefined));
+    void openBare("administrator");
+    await screen.findByText("Loading your account…");
+    expect(screen.queryByText("Bare")).toBeNull();
+  });
+
+  it("by role in a zone is only for pages of a zone", () => {
+    for (const { path, handle } of pages(routes)) {
+      const { access } = handle as { access: Access };
+      if (access.startsWith("zone-")) expect(path).toMatch(/^\/zones\/:zone(\/|$)/);
+    }
+  });
+
   // The editor edits example.net and only reads example.org.
   it.each([
     ["editor", "/zones/example.net/settings"],
@@ -69,5 +116,79 @@ describe("who each page is for", () => {
   ] as const)("opens what the role allows: %s in %s", async (username, path, name) => {
     await renderAs(username, path);
     await screen.findByRole("heading", { level: 1, name });
+  });
+});
+
+describe("the section of the page", () => {
+  it.each([
+    ["/zones/example.net/settings/", "example.net Settings", "Settings"],
+    ["/Zones/example.net/DNSSEC", "example.net DNSSEC", "DNSSEC"],
+    ["/zones/example.net/TSIG-keys/", "example.net TSIG keys", "TSIG keys"],
+    ["/zones/example.net/", "example.net Records", "Records"],
+    ["/logs/Audit/", "Audit", "Audit"],
+    ["/LOGS/", "Query logging and debug", "Query logging and debug"],
+  ])("is the one that the router opens: %s", async (path, name, tab) => {
+    await renderAs("admin", path);
+    await screen.findByRole("heading", { level: 1, name });
+    await waitFor(() => {
+      expect(document.title).toBe(`${name} · udns-server`);
+    });
+    expect((await screen.findByRole("link", { name: tab })).getAttribute("aria-current")).toBe(
+      "page",
+    );
+  });
+
+  it.each([
+    ["/zones/example.net/settings", "example.net"],
+    ["/zones/example.net/tsig-keys", "example.net"],
+    ["/zones/example.net/history", "example.net History"],
+  ])("is not announced before it is known who may open it: %s", async (path, name) => {
+    await api.login("viewer", simulatedPassword);
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation((address, init) =>
+      address === "/api/v1/zones/example.net"
+        ? new Promise(() => undefined)
+        : transport(address, init),
+    );
+    renderAt(path);
+    await screen.findByText("Loading the zone…");
+    expect(screen.getByRole("heading", { level: 1 }).textContent.trim()).toBe(name);
+    expect(document.title).toBe(`${name} · udns-server`);
+  });
+});
+
+describe("the notices at the top", () => {
+  it("leave their height free above what receives the focus", async () => {
+    const observed = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        readonly #changed: () => void;
+        constructor(changed: () => void) {
+          this.#changed = changed;
+        }
+        observe = (element: Element) => observed.set(element, this.#changed);
+        unobserve = (element: Element) => observed.delete(element);
+        disconnect = () => {
+          for (const [element, changed] of observed) {
+            if (changed === this.#changed) observed.delete(element);
+          }
+        };
+      },
+    );
+    const { container, unmount } = await renderAs("admin", "/zones");
+    const notices = container.querySelector<HTMLElement>(".notices");
+    if (notices === null) throw new Error("no notices");
+    const root = document.documentElement;
+    for (const height of [120, 48]) {
+      vi.spyOn(notices, "offsetHeight", "get").mockReturnValue(height);
+      act(() => {
+        observed.get(notices)?.();
+      });
+      expect(root.style.scrollPaddingTop).toBe(`${String(height + 16)}px`);
+    }
+    unmount();
+    expect(root.style.scrollPaddingTop).toBe("");
+    expect(observed.has(notices)).toBe(false);
   });
 });

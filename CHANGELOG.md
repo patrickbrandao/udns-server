@@ -41,7 +41,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   server that does not answer; a temporary password can be seen while it is typed.
 - Web interface: the contact of a zone is typed and shown as an address, also when the SOA record is edited. A dot before
   the `@` is escaped in the record, as RFC 1035 asks: `first.last@example.net` is `first\.last.example.net.`. An address
-  that does not fit in a DNS name is refused, with the reason.
+  that does not fit in a DNS name is refused, with the reason, and so is a name server with an `@`. The name that goes
+  into the record appears while the contact is typed, also when a zone is created, and a contact that nobody touches
+  stays as it was when another field of the record changes.
+- Web interface: characters that cannot be seen, or that turn a text around, appear with their codes in every name,
+  record and message, so that a name cannot pass for another; copying still gives the exact text. Going back in the
+  browser asks before losing what was typed. All the notices at the top fit on a small phone. An answer that is not from
+  the API, such as a page of a proxy, is explained. The focus returns to the button after a token or a key is shown.
 - Protection against DNS messages made to take long to read: a limit of work proportional to the length of the message,
   which no message that follows the RFCs reaches, however its names are compressed, and a check of the header that
   refuses early the queries that no client sends. `docs/dns.md` has the rules.

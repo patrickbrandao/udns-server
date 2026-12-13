@@ -3,6 +3,7 @@ import { api, ApiError } from "../api/client";
 import * as transportModule from "../api/transport";
 import type { Change, Dnssec, RRset } from "../api/types";
 import { scenario } from "./scenario";
+import { raw } from "../untrusted";
 import { simulation } from "./server";
 import { simulatedPassword } from "./state";
 
@@ -23,7 +24,7 @@ async function failure(promise: Promise<unknown>): Promise<ApiError> {
 
 async function readSet(name: string, type: string): Promise<RRset> {
   const page = await api.rrsets("example.net", { name, type }, null, signal);
-  const set = page.items.find((s) => s.name === name);
+  const set = page.items.find((s) => raw(s.name) === name);
   if (set === undefined) throw new Error(`no ${name} ${type}`);
   return set;
 }

@@ -131,7 +131,7 @@ describe("records", () => {
   ])("reads and writes %s", (type, text) => {
     const values = parseRecord(type, text);
     if (values === undefined) throw new Error("not read");
-    expect(checkValues(type, values)).toEqual({});
+    expect(checkValues(type, values, "example.net")).toEqual({});
     expect(formatRecord(type, values, zone)).toBe(text);
   });
 
@@ -144,6 +144,16 @@ describe("records", () => {
     expect(parseRecord("TXT", odd)).toEqual({ text: 'é "\\' });
   });
 
+  it("counts the zone in the size of a name that is relative to it", () => {
+    const part = "x".repeat(60);
+    const fits = `${part}.${part}.${part}.${"x".repeat(253 - 183 - 1 - "example.net".length)}`;
+    const check = (exchange: string) =>
+      checkValues("MX", { preference: "10", exchange }, "example.net");
+    expect(check(fits)).toEqual({});
+    expect(check(`${fits}x`).exchange).toMatch(/With the zone at its end/);
+    expect(check(`${fits}x.`)).toEqual({});
+  });
+
   it("joins data written with spaces", () => {
     expect(parseRecord("DS", "1 13 2 0A FF")).toMatchObject({ digest: "0AFF" });
   });
@@ -151,12 +161,14 @@ describe("records", () => {
   it("reports incomplete and invalid records", () => {
     expect(parseRecord("MX", "10")).toBeUndefined();
     expect(parseRecord("A", " ")).toBeUndefined();
-    expect(checkValues("A", { address: "x" })).toHaveProperty("address");
-    expect(checkValues("MX", { preference: "70000", exchange: "" })).toEqual({
+    expect(checkValues("A", { address: "x" }, "example.net")).toHaveProperty("address");
+    expect(checkValues("MX", { preference: "70000", exchange: "" }, "example.net")).toEqual({
       preference: "Preference must be a number from 0 to 65535.",
       exchange: "Mail server is required.",
     });
-    expect(checkValues("TLSA", { usage: "3", selector: "1", matching: "1", data: "abc" })).toEqual({
+    expect(
+      checkValues("TLSA", { usage: "3", selector: "1", matching: "1", data: "abc" }, "example.net"),
+    ).toEqual({
       data: "Enter an even number of hexadecimal digits.",
     });
   });

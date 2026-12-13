@@ -2,19 +2,15 @@ import { useState } from "react";
 import { Navigate, useLocation } from "react-router";
 import { api, errorMessage } from "../api/client";
 import { useAction } from "../hooks/useAction";
+import { destination } from "../layout/destination";
 import { useExtras } from "../layout/extras";
 import { Page } from "../layout/Page";
 import { useSession } from "../session/context";
 import { LoadError } from "../ui/Async";
 import { Button } from "../ui/Button";
+import { Data } from "../ui/Data";
 import { Notice } from "../ui/Notice";
 import { TextField } from "../ui/fields";
-
-/** Address asked for before the sign-in, kept by the router and never read from the URL. */
-function destination(state: unknown): string {
-  const from = (state as { from?: unknown } | null)?.from;
-  return typeof from === "string" ? from : "/zones";
-}
 
 export function LoginPage() {
   const { account, error, retry, setAccount } = useSession();
@@ -77,7 +73,9 @@ export function LoginPage() {
           )}
           {!missing && signIn.error !== undefined && (
             <Notice tone="danger" alert title="Could not sign in">
-              <p>{errorMessage(signIn.error)}</p>
+              <p>
+                <Data sentence value={errorMessage(signIn.error)} />
+              </p>
             </Notice>
           )}
           <div>

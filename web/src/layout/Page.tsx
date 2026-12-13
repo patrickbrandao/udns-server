@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
 interface PageProps {
-  /** Text of the heading, also used in the window title. */
+  /** Text of the heading, also used in the window title. A name in it goes through `plain`. */
   title: string;
   /** Heading with more than plain text. It must read the same as `title`. */
   heading?: ReactNode;

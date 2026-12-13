@@ -1,25 +1,30 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { Conflict, RRset } from "../../api/types";
-import { contactError, contactName } from "../../dns/mailbox";
-import { absolute, nameError, relative } from "../../dns/names";
+import { contactPreview } from "../../dns/mailbox";
+import { absolute, nameErrorIn, relative } from "../../dns/names";
 import {
   checkValues,
   describeTtl,
   emptyValues,
   formatRecord,
   parseRecord,
+  readStored,
   recordType,
   recordTypes,
   ttlError,
+  untouchedFields,
   type Field,
+  type Stored,
   type Values,
 } from "../../dns/records";
 import { Button } from "../../ui/Button";
+import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Value } from "../../ui/Diff";
 import { Notice } from "../../ui/Notice";
 import { Checkbox, SelectField, TextAreaField, TextField } from "../../ui/fields";
 import { useUnsaved, useUnsavedRegistry } from "../../ui/unsaved";
+import { plain, raw, untrusted } from "../../untrusted";
 import { draftKey, type Draft } from "./drafts";
 
 interface RecordDialogProps {
@@ -48,19 +53,33 @@ function entry(type: string, source?: string): Entry {
   return { id: lastId, values: values ?? emptyValues(type), source };
 }
 
-/** Text of an entry. One that says the same as its source keeps the source as it was. */
-function entryText(type: string, { values, source }: Entry, zone: string): string {
-  const original = source === undefined ? undefined : parseRecord(type, source);
-  const same =
-    original !== undefined && Object.entries(values).every(([key, v]) => original[key] === v);
-  return same && source !== undefined ? source : formatRecord(type, values, zone);
+/** Where the records of a form are, which says how its entries are read and written. */
+interface Place {
+  type: string;
+  zone: string;
+  /** Records that the set had when the form opened. */
+  stored: Stored;
+}
+
+function untouchedOf({ type, stored }: Place, { values, source }: Entry): Values {
+  return untouchedFields(type, values, source, stored);
+}
+
+/** Text of an entry. A stored record that nobody touched stays as it was. */
+function entryText(place: Place, e: Entry): string {
+  const { type, zone, stored } = place;
+  const untouched = untouchedOf(place, e);
+  const whole = Object.keys(e.values).every((key) => untouched[key] !== undefined);
+  return whole && e.source !== undefined && stored.records.has(e.source)
+    ? e.source
+    : formatRecord(type, e.values, zone, untouched);
 }
 
 /** Text of every entry that has something in it, one per line. */
-function entriesText(type: string, entries: Entry[], zone: string): string {
+function entriesText(place: Place, entries: Entry[]): string {
   return entries
     .filter((e) => Object.values(e.values).some((v) => v !== ""))
-    .map((e) => entryText(type, e, zone))
+    .map((e) => entryText(place, e))
     .join("\n");
 }
 
@@ -77,28 +96,30 @@ export function RecordDialog({
   const [name, setName] = useState("");
   const [type, setType] = useState(draft?.type ?? "A");
   const [ttl, setTtl] = useState(String(start?.ttl ?? 3600));
+  // The form shows what the set had when it opened, whatever happens to it meanwhile.
+  const [original] = useState(() => (start?.records ?? []).map(raw));
+  const stored = useMemo(() => readStored(type, draft ? original : []), [type, draft, original]);
   const [entries, setEntries] = useState<Entry[]>(() =>
-    start === null ? [entry("A")] : start.records.map((r) => entry(type, r)),
+    start === null ? [entry("A")] : original.map((r) => entry(type, r)),
   );
   const [text, setText] = useState<string>();
   const [problems, setProblems] = useState<Record<string, string>>({});
 
   const definition = recordType(type);
-  const finalName = draft?.name ?? relative(name, zone);
-  const title = draft ? `Edit ${draft.name} ${draft.type}` : "New record set";
+  const place: Place = { type, zone, stored };
+  const finalName = draft ? raw(draft.name) : relative(name, zone);
 
-  const toText = (): string => entriesText(type, entries, zone);
+  const toText = (): string => entriesText(place, entries);
 
   // What the form had when it opened. A new set starts with the usual values of its type.
-  const untouched =
-    start === null ? entriesText(type, [entry(type)], zone) : start.records.join("\n");
+  const untouched = start === null ? entriesText(place, [entry(type)]) : original.join("\n");
   const recordsTyped = (text ?? toText()).trim() !== untouched.trim();
   const otherTyped = name !== "" || ttl !== String(start?.ttl ?? 3600);
   const { guard } = useUnsaved(
     !recordsTyped && !otherTyped
       ? undefined
       : draft
-        ? `What you typed for ${draft.name} ${draft.type}`
+        ? `What you typed for ${plain(draft.name)} ${draft.type}`
         : "The new record set",
   );
   const { ask } = useUnsavedRegistry();
@@ -122,13 +143,15 @@ export function RecordDialog({
   const readText = (source: string): Entry[] | string => {
     const lines = source.split("\n").filter((l) => l.trim() !== "");
     if (lines.length === 0) return "Enter at least one record.";
-    for (const [i, line] of lines.entries()) {
-      const values = parseRecord(type, line);
+    const read = lines.map((line) => entry(type, line.trim()));
+    for (const [i, e] of read.entries()) {
       const problem =
-        values === undefined ? "it is incomplete." : Object.values(checkValues(type, values))[0];
+        parseRecord(type, e.source ?? "") === undefined
+          ? "it is incomplete."
+          : Object.values(checkValues(type, e.values, zone, untouchedOf(place, e)))[0];
       if (problem !== undefined) return `Record ${String(i + 1)}: ${problem}`;
     }
-    return lines.map((line) => entry(type, line.trim()));
+    return read;
   };
 
   const switchMode = (asText: boolean) => {
@@ -154,7 +177,7 @@ export function RecordDialog({
           ? `This name is outside ${zone}.`
           : finalName === "@"
             ? undefined
-            : nameError(finalName, { wildcard: true });
+            : nameErrorIn(zone, finalName, { wildcard: true });
       if (bad !== undefined) found.name = bad;
       else if (isTaken(draftKey({ name: finalName ?? "", type }))) {
         found.name = `${finalName ?? ""} already has ${type} records. Edit that set instead.`;
@@ -169,34 +192,43 @@ export function RecordDialog({
       else current = read;
     } else {
       for (const e of entries) {
-        for (const [key, problem] of Object.entries(checkValues(type, e.values))) {
+        for (const [key, problem] of Object.entries(
+          checkValues(type, e.values, zone, untouchedOf(place, e)),
+        )) {
           found[`${String(e.id)}.${key}`] = problem;
         }
       }
     }
-    const records = current.map((e) => {
-      // Typed names may be relative; what is stored is always the full name.
-      const source = e.source;
-      return text !== undefined && source !== undefined
-        ? formatRecord(type, parseRecord(type, source) ?? {}, zone)
-        : entryText(type, e, zone);
-    });
+    // Typed names may be relative; what is stored is always the full name.
+    const records = current.map((e) => entryText(place, e));
     if (Object.keys(found).length === 0 && new Set(records).size !== records.length) {
       found.records = "The same record appears twice.";
     }
     setProblems(found);
     if (Object.keys(found).length > 0 || finalName === undefined) return;
     onApply({
-      name: finalName,
+      name: untrusted(finalName),
       type,
       base: conflict ? conflict.current : (draft?.base ?? null),
-      value: { ttl: Number(ttl), records },
+      value: { ttl: Number(ttl), records: records.map(untrusted) },
     });
   };
 
   const problemCount = Object.keys(problems).length;
   return (
-    <Dialog title={title} onClose={close} wide>
+    <Dialog
+      title={
+        draft ? (
+          <>
+            Edit <Data value={draft.name} /> {draft.type}
+          </>
+        ) : (
+          "New record set"
+        )
+      }
+      onClose={close}
+      wide
+    >
       <form
         noValidate
         onSubmit={(e) => {
@@ -285,6 +317,7 @@ export function RecordDialog({
                       field={field}
                       zone={zone}
                       value={e.values[field.key] ?? ""}
+                      untouched={untouchedOf(place, e)[field.key]}
                       error={problems[`${String(e.id)}.${field.key}`]}
                       onChange={(value) => {
                         setEntries(
@@ -340,9 +373,13 @@ function ConflictNotice({ current }: { current: RRset | null }) {
   return (
     <Notice tone="warning" title="Somebody changed this record set after you read it">
       <p>
-        {current === null
-          ? "It was deleted."
-          : `Current value on the server, saved by ${current.updated_by}:`}
+        {current === null ? (
+          "It was deleted."
+        ) : (
+          <>
+            Current value on the server, saved by <Data value={current.updated_by} />:
+          </>
+        )}
       </p>
       {current !== null && <Value value={current} />}
       <p>Your text is below, as you typed it. Applying it replaces the current value.</p>
@@ -354,11 +391,13 @@ interface RecordFieldProps {
   field: Field;
   zone: string;
   value: string;
+  /** Its text in the stored record, while nobody touches it. */
+  untouched: string | undefined;
   error: string | undefined;
   onChange: (value: string) => void;
 }
 
-function RecordField({ field, zone, value, error, onChange }: RecordFieldProps) {
+function RecordField({ field, zone, value, untouched, error, onChange }: RecordFieldProps) {
   const { label, hint, kind } = field;
   const common = { label, value, error, onChange };
   if (kind === "select") {
@@ -369,7 +408,7 @@ function RecordField({ field, zone, value, error, onChange }: RecordFieldProps) 
     return <TextField code {...common} hint={nameHint(value, zone) ?? hint} />;
   }
   if (kind === "mailbox") {
-    return <TextField code {...common} hint={contactHint(value, zone) ?? hint} />;
+    return <TextField code {...common} hint={contactHint(value, zone, untouched) ?? hint} />;
   }
   return (
     <TextField
@@ -383,11 +422,10 @@ function RecordField({ field, zone, value, error, onChange }: RecordFieldProps) 
 }
 
 /** Shows the name that the record has for an address. */
-function contactHint(value: string, zone: string): string | undefined {
+function contactHint(value: string, zone: string, stored?: string): string | undefined {
   if (!value.includes("@")) return nameHint(value, zone);
-  return contactError(value) === undefined
-    ? `In the record: ${contactName(value, zone)}`
-    : undefined;
+  const name = stored ?? contactPreview(value, zone);
+  return name === undefined ? undefined : `In the record: ${name}`;
 }
 
 /** Shows where a name without the final dot really points, a common cause of mistakes. */

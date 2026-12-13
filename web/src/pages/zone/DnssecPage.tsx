@@ -4,6 +4,7 @@ import type { Denial, Dnssec, DnssecAction, DsRecord } from "../../api/types";
 import { useResource } from "../../hooks/useResource";
 import { ResourceView } from "../../ui/Async";
 import { Button } from "../../ui/Button";
+import { Data } from "../../ui/Data";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { CopyButton } from "../../ui/CopyButton";
 import { Radios, SelectField } from "../../ui/fields";
@@ -11,6 +12,7 @@ import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
+import { raw } from "../../untrusted";
 import { useZone } from "./context";
 
 const steps = [
@@ -52,7 +54,9 @@ interface Question {
 export function DnssecPage() {
   const { zone, canAdminister, reload } = useZone();
   const notify = useNotify();
-  const resource = useResource(`dnssec/${zone.name}`, (signal) => api.dnssec(zone.name, signal));
+  const resource = useResource(`dnssec/${raw(zone.name)}`, (signal) =>
+    api.dnssec(zone.name, signal),
+  );
   const [question, setQuestion] = useState<Question>();
   const [denial, setDenial] = useState<Denial>("nsec3");
   const [dsTtl, setDsTtl] = useState("86400");
@@ -70,7 +74,7 @@ export function DnssecPage() {
           <StateNotice state={state} />
           {canAdminister && <Actions state={state} onAsk={ask} />}
           {state.state === "rolling" && <Steps state={state} />}
-          {state.ds.length > 0 && <DsSection state={state} zone={zone.name} />}
+          {state.ds.length > 0 && <DsSection state={state} zone={raw(zone.name)} />}
           {state.keys.length > 0 && (
             <section aria-labelledby="keys">
               <h2 id="keys">Keys</h2>
@@ -79,7 +83,9 @@ export function DnssecPage() {
                   <Row key={key.key_tag}>
                     <HeaderCell className="code">{key.key_tag}</HeaderCell>
                     <Cell label="Algorithm">{key.algorithm} · ECDSA P-256/SHA-256</Cell>
-                    <Cell label="State">{key.state}</Cell>
+                    <Cell label="State">
+                      <Data value={key.state} />
+                    </Cell>
                     <Cell label="Created">
                       <Time value={key.created_at} />
                     </Cell>
@@ -378,7 +384,7 @@ function DsSection({ state, zone }: { state: Dnssec; zone: string }) {
 
 function DsCard({ ds, zone, title }: { ds: DsRecord; zone: string; title: string | undefined }) {
   const { key_tag, algorithm, digest_type, digest } = ds;
-  const record = `${zone}. IN DS ${String(key_tag)} ${String(algorithm)} ${String(digest_type)} ${digest}`;
+  const record = `${zone}. IN DS ${String(key_tag)} ${String(algorithm)} ${String(digest_type)} ${raw(digest)}`;
   const parts = [
     { label: "Key tag", value: String(key_tag) },
     { label: "Algorithm", value: String(algorithm), note: "ECDSA P-256/SHA-256" },
@@ -394,7 +400,10 @@ function DsCard({ ds, zone, title }: { ds: DsRecord; zone: string; title: string
           <div key={label}>
             <dt>{label}</dt>
             <dd>
-              <code>{value}</code> {note !== undefined && <span className="muted">{note}</span>}{" "}
+              <code>
+                <Data value={value} />
+              </code>{" "}
+              {note !== undefined && <span className="muted">{note}</span>}{" "}
               <CopyButton what={`${which}${label.toLowerCase()}`} text={value} />
             </dd>
           </div>
@@ -402,7 +411,10 @@ function DsCard({ ds, zone, title }: { ds: DsRecord; zone: string; title: string
         <div>
           <dt>Full record</dt>
           <dd>
-            <code>{record}</code> <CopyButton what={`${which}full record`} text={record} />
+            <code>
+              <Data value={record} />
+            </code>{" "}
+            <CopyButton what={`${which}full record`} text={record} />
           </dd>
         </div>
       </dl>

@@ -2,7 +2,7 @@ import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useBlocker } from "react-router";
 import { Button } from "./Button";
 import { Dialog } from "./Dialog";
-import { UnsavedContext, type Unsaved, type UnsavedRegistry } from "./unsaved";
+import { isLost, UnsavedContext, type Unsaved, type UnsavedRegistry } from "./unsaved";
 
 interface Question {
   lost: string[];
@@ -16,7 +16,7 @@ export function UnsavedProvider({ children }: { children: ReactNode }) {
   const [question, setQuestion] = useState<Question>();
   const blocker = useBlocker(({ nextLocation: { pathname } }) => {
     const lost = [...items.current]
-      .filter(({ within }) => pathname !== within && !pathname.startsWith(`${within}/`))
+      .filter((item) => isLost(item, pathname))
       .map(({ what }) => what);
     if (lost.length === 0) return false;
     setQuestion({ lost });

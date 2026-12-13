@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router";
 import { api, fieldError } from "../api/client";
 import { useAction } from "../hooks/useAction";
+import { destination } from "../layout/destination";
 import { Page } from "../layout/Page";
 import { useSession } from "../session/context";
 import { ActionError, Loading } from "../ui/Async";
@@ -10,6 +11,7 @@ import { Notice } from "../ui/Notice";
 import { TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved } from "../ui/unsaved";
+import { raw } from "../untrusted";
 
 /** Password change: required on the first access, and open to anybody signed in. */
 export function PasswordPage() {
@@ -29,11 +31,10 @@ export function PasswordPage() {
   const { forget } = useUnsaved(typed ? "The new password" : undefined);
   const change = useAction(async () => {
     const next = await api.changePassword(current, password);
-    const from = (location.state as { from?: unknown } | null)?.from;
     setAccount(next);
     notify("Password changed. Your other sessions have ended.");
     forget();
-    await navigate(typeof from === "string" ? from : "/zones", { replace: true });
+    await navigate(destination(location.state), { replace: true });
   });
 
   if (account === undefined) {
@@ -75,7 +76,7 @@ export function PasswordPage() {
             type="text"
             name="username"
             autoComplete="username"
-            value={account.username}
+            value={raw(account.username)}
             readOnly
             hidden
           />

@@ -15,7 +15,7 @@ import type {
   Status,
   User,
   Zone,
-} from "../api/types";
+} from "./shapes";
 import { contactError, contactName } from "../dns/mailbox";
 import { compareNames, nameError } from "../dns/names";
 import { checkZone, passwordProblem } from "./rules";

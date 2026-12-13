@@ -9,6 +9,7 @@ import { Page } from "../layout/Page";
 import { useAccount } from "../session/context";
 import { ActionError, PagesView, ResourceView } from "../ui/Async";
 import { Button } from "../ui/Button";
+import { Data } from "../ui/Data";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { Dialog } from "../ui/Dialog";
 import { Checkbox, SelectField, TemporaryPasswordField, TextField } from "../ui/fields";
@@ -16,6 +17,7 @@ import { Notice } from "../ui/Notice";
 import { useNotify } from "../ui/notifications";
 import { useUnsaved, useUnsavedRegistry } from "../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
+import { plain, raw } from "../untrusted";
 import { zonePath } from "./zone/path";
 
 /** One account: data, state, password and the zones it reaches. */
@@ -26,7 +28,11 @@ export function UserPage() {
     return (
       <Page title="Account not found">
         <p>
-          There is no account <code>{username}</code>.
+          There is no account{" "}
+          <code>
+            <Data value={username} />
+          </code>
+          .
         </p>
         <p>
           <Link to="/users">Go to the accounts</Link>
@@ -35,18 +41,25 @@ export function UserPage() {
     );
   }
   return (
-    <Page title={`Account ${username}`}>
+    <Page
+      title={`Account ${plain(username)}`}
+      heading={
+        <>
+          Account <Data value={username} />
+        </>
+      }
+    >
       <ResourceView what="the account" resource={resource}>
         {(user) => (
           <div className="stack-wide">
-            <Details key={user.username} user={user} resource={resource} />
+            <Details key={raw(user.username)} user={user} resource={resource} />
             {user.administrator ? (
               <section aria-labelledby="permissions">
                 <h2 id="permissions">Zones</h2>
                 <p>An administrator reaches every zone.</p>
               </section>
             ) : (
-              <Permissions username={user.username} />
+              <Permissions username={raw(user.username)} />
             )}
             <Danger user={user} resource={resource} />
           </div>
@@ -58,10 +71,11 @@ export function UserPage() {
 
 function Details({ user, resource }: { user: User; resource: Resource<User> }) {
   const notify = useNotify();
-  const [email, setEmail] = useState(user.email ?? "");
+  const stored = user.email === null ? "" : raw(user.email);
+  const [email, setEmail] = useState(stored);
   const [administrator, setAdministrator] = useState(user.administrator);
-  const changed = email.trim() !== (user.email ?? "") || administrator !== user.administrator;
-  useUnsaved(changed ? `The details of ${user.username}` : undefined);
+  const changed = email.trim() !== stored || administrator !== user.administrator;
+  useUnsaved(changed ? `The details of ${plain(user.username)}` : undefined);
   const save = useAction(async () => {
     const typed = email.trim();
     const next = await api.updateUser(user, {
@@ -69,7 +83,11 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
       administrator,
     });
     resource.replace(next);
-    notify(`Account ${user.username} saved.`);
+    notify(
+      <>
+        Account <Data value={user.username} /> saved.
+      </>,
+    );
   });
   const conflict = save.error instanceof ApiError && save.error.code === "version_conflict";
   return (
@@ -87,7 +105,15 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
           label="Email"
           type="email"
           autoComplete="off"
-          hint={conflict ? `Current value on the server: ${user.email ?? "none"}` : "Optional."}
+          hint={
+            conflict ? (
+              <>
+                Current value on the server: <Data value={user.email ?? "none"} />
+              </>
+            ) : (
+              "Optional."
+            )
+          }
           value={email}
           onChange={setEmail}
         />
@@ -135,17 +161,25 @@ function Permissions({ username }: { username: string }) {
   const [zone, setZone] = useState("");
   const [role, setRole] = useState<ZoneRole>("viewer");
   const [empty, setEmpty] = useState(false);
-  useUnsaved(zone.trim() === "" ? undefined : `The access to ${zone.trim()}`);
+  useUnsaved(zone.trim() === "" ? undefined : `The access to ${plain(zone.trim())}`);
 
   const set = useAction(async (name: string, next: ZoneRole, current: Permission | null) => {
     await api.setPermission(username, name, next, current);
     if (current === null) setZone("");
-    notify(`${username} is now ${next} in ${name}.`);
+    notify(
+      <>
+        <Data value={username} /> is now {next} in <Data value={name} />.
+      </>,
+    );
     pages.reload();
   });
   const remove = useAction(async (permission: Permission) => {
     await api.deletePermission(username, permission);
-    notify(`${username} no longer reaches ${permission.zone}.`);
+    notify(
+      <>
+        <Data value={username} /> no longer reaches <Data value={permission.zone} />.
+      </>,
+    );
     pages.reload();
   });
   const zoneProblem = empty ? "Enter the name of a zone." : fieldError(set.error, "zone");
@@ -163,24 +197,26 @@ function Permissions({ username }: { username: string }) {
             {permissions.map((permission) => {
               const other = permission.role === "editor" ? "viewer" : "editor";
               return (
-                <Row key={permission.zone}>
+                <Row key={raw(permission.zone)}>
                   <HeaderCell className="code">
-                    <Link to={zonePath(permission.zone)}>{permission.zone}</Link>
+                    <Link to={zonePath(permission.zone)}>
+                      <Data value={permission.zone} />
+                    </Link>
                   </HeaderCell>
                   <Cell label="Role">{permission.role}</Cell>
                   <Cell className="cell-actions">
                     <Button
                       small
-                      aria-label={`Make ${other} in ${permission.zone}`}
+                      aria-label={`Make ${other} in ${plain(permission.zone)}`}
                       onPress={() => {
-                        set.run(permission.zone, other, permission);
+                        set.run(raw(permission.zone), other, permission);
                       }}
                     >
                       Make {other}
                     </Button>
                     <Button
                       small
-                      aria-label={`Remove access to ${permission.zone}`}
+                      aria-label={`Remove access to ${plain(permission.zone)}`}
                       onPress={() => {
                         remove.run(permission);
                       }}
@@ -206,7 +242,7 @@ function Permissions({ username }: { username: string }) {
           const name = zone.trim().toLowerCase();
           setEmpty(name === "");
           if (name !== "") {
-            set.run(name, role, pages.items?.find((p) => p.zone === name) ?? null);
+            set.run(name, role, pages.items?.find((p) => raw(p.zone) === name) ?? null);
           }
         }}
       >
@@ -243,7 +279,11 @@ function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
   const [deleting, setDeleting] = useState(false);
   const toggle = useAction(async () => {
     resource.replace(await api.updateUser(user, { active: !user.active }));
-    notify(user.active ? `${user.username} can no longer sign in.` : `${user.username} is active.`);
+    notify(
+      <>
+        <Data value={user.username} /> {user.active ? "can no longer sign in" : "is active"}.
+      </>,
+    );
   });
   return (
     <section aria-labelledby="access">
@@ -283,7 +323,11 @@ function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
           onDone={(next) => {
             resource.replace(next);
             setResetting(false);
-            notify(`Password of ${user.username} reset.`);
+            notify(
+              <>
+                Password of <Data value={user.username} /> reset.
+              </>,
+            );
           }}
         />
       )}
@@ -292,7 +336,7 @@ function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
           title="Delete account"
           action="Delete account"
           failure="Could not delete the account"
-          typed={{ label: `Type ${user.username} to confirm`, value: user.username }}
+          typed={user.username}
           onClose={() => {
             setDeleting(false);
           }}
@@ -300,7 +344,11 @@ function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
             await api.deleteUser(user);
             // Leaving must not ask about changes to an account that no longer exists.
             forget();
-            notify(`Account ${user.username} deleted.`);
+            notify(
+              <>
+                Account <Data value={user.username} /> deleted.
+              </>,
+            );
             await navigate("/users");
           }}
         >
@@ -341,8 +389,11 @@ function ResetDialog({ user, onDone, onClose }: ResetDialogProps) {
         }}
       >
         <p>
-          The sessions of <strong>{user.username}</strong> end, and the person must choose another
-          password on the next sign-in.
+          The sessions of{" "}
+          <strong>
+            <Data value={user.username} />
+          </strong>{" "}
+          end, and the person must choose another password on the next sign-in.
         </p>
         <TemporaryPasswordField
           autoFocus
