@@ -1,0 +1,81 @@
+import { useState } from "react";
+import { Link, useNavigate } from "react-router";
+import { api, fieldError } from "../api/client";
+import { nameError } from "../dns/names";
+import { useAction } from "../hooks/useAction";
+import { Page } from "../layout/Page";
+import { ActionError } from "../ui/Async";
+import { Button } from "../ui/Button";
+import { TextField } from "../ui/fields";
+import { useNotify } from "../ui/notifications";
+import { checkAuthority, fullName, splitNames } from "./authority";
+import { AuthorityFields } from "./AuthorityFields";
+import { zonePath } from "./zone/path";
+
+export function NewZonePage() {
+  const navigate = useNavigate();
+  const notify = useNotify();
+  const [name, setName] = useState("");
+  const [nameservers, setNameservers] = useState("");
+  const [contact, setContact] = useState("");
+  const [problems, setProblems] = useState<Record<string, string>>({});
+  const create = useAction(async () => {
+    const zone = await api.createZone({
+      name,
+      nameservers: splitNames(nameservers),
+      contact: fullName(contact),
+    });
+    notify(`Zone ${zone.name} created.`);
+    await navigate(zonePath(zone.name));
+  });
+  const problem = (field: string) => problems[field] ?? fieldError(create.error, field);
+  const known = ["name", "nameservers", "contact"].some((f) => fieldError(create.error, f));
+
+  return (
+    <Page title="New zone">
+      <form
+        className="stack form-narrow"
+        noValidate
+        onSubmit={(e) => {
+          e.preventDefault();
+          const found = checkAuthority(nameservers, contact);
+          const badName = nameError(name.trim());
+          if (badName !== undefined) found.name = badName;
+          setProblems(found);
+          create.clear();
+          if (Object.keys(found).length === 0) create.run();
+        }}
+      >
+        <TextField
+          code
+          label="Zone name"
+          placeholder="example.net"
+          required
+          value={name}
+          onChange={setName}
+          error={problem("name")}
+          hint={
+            <>
+              For the names of a block of addresses, use{" "}
+              <Link to="/zones/new-reverse">New reverse zone</Link>.
+            </>
+          }
+        />
+        <AuthorityFields
+          nameservers={nameservers}
+          contact={contact}
+          onNameservers={setNameservers}
+          onContact={setContact}
+          problem={problem}
+        />
+        {!known && <ActionError title="Could not create the zone" error={create.error} />}
+        <div className="row">
+          <Button type="submit" look="primary" isPending={create.pending}>
+            Create zone
+          </Button>
+          <Link to="/zones">Cancel</Link>
+        </div>
+      </form>
+    </Page>
+  );
+}

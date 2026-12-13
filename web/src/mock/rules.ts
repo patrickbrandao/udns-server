@@ -1,0 +1,121 @@
+import type { Change, ProblemItem } from "../api/types";
+import { absolute, nameError, relative } from "../dns/names";
+import { checkValues, parseRecord, recordTypes, ttlError } from "../dns/records";
+import { setKey, viewSet, type StoredZone } from "./state";
+
+const editable = new Set(recordTypes.map((t) => t.type));
+
+function checkChange(change: Change, index: number): ProblemItem[] {
+  const at = (field: string, detail: string): ProblemItem => ({ index, field, detail });
+  if (!editable.has(change.type)) return [at("type", `${change.type} cannot be edited.`)];
+  const problems: ProblemItem[] = [];
+  const badName = change.name === "@" ? undefined : nameError(change.name, { wildcard: true });
+  if (badName !== undefined) problems.push(at("name", badName));
+  if (change.op === "delete") return problems;
+  const badTtl = ttlError(String(change.ttl ?? ""));
+  if (badTtl !== undefined) problems.push(at("ttl", badTtl));
+  const records = change.records ?? [];
+  if (records.length === 0) problems.push(at("records", "A record set has at least one record."));
+  if (new Set(records).size !== records.length) {
+    problems.push(at("records", "The same record appears twice."));
+  }
+  for (const record of records) {
+    const values = parseRecord(change.type, record);
+    const problem =
+      values === undefined ? "incomplete" : Object.values(checkValues(change.type, values))[0];
+    if (problem !== undefined) problems.push(at("records", `"${record}": ${problem}`));
+  }
+  return problems;
+}
+
+/** Applies the zone rules of specs/005 to the zone that would result from the changes. */
+export function checkZone(zone: StoredZone, changes: Change[]): ProblemItem[] {
+  const problems = changes.flatMap(checkChange);
+  if (problems.length > 0) return problems;
+
+  const active = new Map<
+    string,
+    { name: string; type: string; records: string[]; index: number }
+  >();
+  for (const set of zone.sets.values()) {
+    if (viewSet(zone, set).active) {
+      active.set(setKey(set.name, set.type), {
+        name: set.name,
+        type: set.type,
+        records: set.value.records,
+        index: -1,
+      });
+    }
+  }
+  for (const [index, change] of changes.entries()) {
+    const key = setKey(change.name, change.type);
+    if (change.op === "delete") active.delete(key);
+    else {
+      active.set(key, {
+        name: change.name,
+        type: change.type,
+        records: change.records ?? [],
+        index,
+      });
+    }
+  }
+  const whole = (detail: string): ProblemItem => ({
+    index: changes.findIndex((c) => c.op === "delete" && c.name === "@"),
+    field: null,
+    detail,
+  });
+  if (!active.has(setKey("@", "SOA"))) problems.push(whole("A zone needs its SOA record."));
+  if (!active.has(setKey("@", "NS"))) {
+    problems.push(whole("A zone needs at least one NS record at its own name."));
+  }
+  const aliases = new Set(
+    [...active.values()].filter((s) => s.type === "CNAME").map((s) => s.name),
+  );
+  for (const set of active.values()) {
+    const touched = [...active.values()].filter((s) => s.name === set.name && s.index >= 0);
+    if (set.type === "CNAME" && set.name === "@") {
+      problems.push({
+        index: set.index,
+        field: "type",
+        detail: "A CNAME is not allowed at the name of the zone.",
+      });
+    }
+    if (set.type !== "CNAME" && aliases.has(set.name) && touched.length > 0) {
+      problems.push({
+        index: touched[0]?.index ?? null,
+        field: "type",
+        detail: `"${set.name}" cannot have CNAME and ${set.type} at the same time.`,
+      });
+    }
+    if (["MX", "NS", "SRV"].includes(set.type) && set.index >= 0) {
+      for (const record of set.records) {
+        const target = record.split(" ").at(-1) ?? "";
+        const name = relative(absolute(target, zone.name), zone.name);
+        if (name !== undefined && aliases.has(name)) {
+          problems.push({
+            index: set.index,
+            field: "records",
+            detail: `${target} is a CNAME, and ${set.type} cannot point to one.`,
+          });
+        }
+      }
+    }
+  }
+  return problems;
+}
+
+const commonPasswords = new Set(["password1234", "123456789012", "qwertyuiop12", "administrator"]);
+
+/** Password rules of specs/010. */
+export function passwordProblem(username: string, password: string): string | undefined {
+  if (password.length < 12 || password.length > 128) {
+    return "A password has from 12 to 128 characters.";
+  }
+  if (password.toLowerCase().includes(username.toLowerCase())) {
+    return "The password cannot contain the user name.";
+  }
+  if (commonPasswords.has(password.toLowerCase())) {
+    return "This password is too common.";
+  }
+  return undefined;
+}

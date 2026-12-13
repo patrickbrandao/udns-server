@@ -1,17 +1,24 @@
 import type { ReactNode } from "react";
 
 interface PageProps {
-  /** Heading of the page, also used in the window title. */
+  /** Text of the heading, also used in the window title. */
   title: string;
+  /** Heading with more than plain text. It must read the same as `title`. */
+  heading?: ReactNode;
+  /** Main actions of the page, beside the heading. */
+  actions?: ReactNode;
   children?: ReactNode;
 }
 
 /** Title and heading of a page. The heading receives focus after a navigation. */
-export function Page({ title, children }: PageProps) {
+export function Page({ title, heading, actions, children }: PageProps) {
   return (
     <>
       <title>{`${title} · udns-server`}</title>
-      <h1 tabIndex={-1}>{title}</h1>
+      <div className="page-head">
+        <h1 tabIndex={-1}>{heading ?? title}</h1>
+        {actions !== undefined && <div className="page-actions">{actions}</div>}
+      </div>
       {children}
     </>
   );

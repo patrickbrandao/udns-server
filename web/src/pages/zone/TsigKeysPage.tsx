@@ -1,0 +1,249 @@
+import { useState } from "react";
+import { api, fieldError } from "../../api/client";
+import type { TsigKey } from "../../api/types";
+import { useAction } from "../../hooks/useAction";
+import { usePages } from "../../hooks/usePages";
+import { ActionError, PagesView } from "../../ui/Async";
+import { Button } from "../../ui/Button";
+import { ConfirmDialog } from "../../ui/ConfirmDialog";
+import { Dialog } from "../../ui/Dialog";
+import { endOfDay, expiryHint } from "../../ui/expiry";
+import { Checkbox, SelectField, TextField } from "../../ui/fields";
+import { useNotify } from "../../ui/notifications";
+import { SecretDialog } from "../../ui/SecretDialog";
+import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
+import { Time } from "../../ui/Timestamp";
+import { useZone } from "./context";
+
+/** Keys that sign DNS UPDATE messages to this zone (specs/013). */
+export function TsigKeysPage() {
+  const { zone } = useZone();
+  const notify = useNotify();
+  const pages = usePages(`tsig/${zone.name}`, (_, signal) => api.tsigKeys(zone.name, signal));
+  const [creating, setCreating] = useState(false);
+  const [created, setCreated] = useState<TsigKey & { secret: string }>();
+  const [deleting, setDeleting] = useState<TsigKey>();
+  return (
+    <>
+      <div className="toolbar">
+        <p className="toolbar-text">
+          Keys for programs that change this zone by DNS UPDATE (RFC 2136), such as ACME clients.
+        </p>
+        <Button
+          look="primary"
+          onPress={() => {
+            setCreating(true);
+          }}
+        >
+          New key
+        </Button>
+      </div>
+      <PagesView what="keys" pages={pages} empty={<p>This zone has no TSIG keys.</p>}>
+        {(keys) => (
+          <Table
+            label="TSIG keys"
+            columns={["Name", "Algorithm", "Can change", "Created by", "Expires", "Actions"]}
+          >
+            {keys.map((key) => (
+              <Row key={key.id}>
+                <HeaderCell className="code">{key.name}</HeaderCell>
+                <Cell label="Algorithm" className="code">
+                  {key.algorithm}
+                </Cell>
+                <Cell label="Can change">
+                  <Reach acmeOnly={key.acme_only} acmeName={key.acme_name} />
+                </Cell>
+                <Cell label="Created by">{key.owner}</Cell>
+                <Cell label="Expires">
+                  {key.expires_at === null ? "Never" : <Time value={key.expires_at} />}
+                </Cell>
+                <Cell className="cell-actions">
+                  <Button
+                    small
+                    aria-label={`Delete ${key.name}`}
+                    onPress={() => {
+                      setDeleting(key);
+                    }}
+                  >
+                    Delete
+                  </Button>
+                </Cell>
+              </Row>
+            ))}
+          </Table>
+        )}
+      </PagesView>
+      {creating && (
+        <NewKeyDialog
+          zone={zone.name}
+          onClose={() => {
+            setCreating(false);
+          }}
+          onCreated={(key) => {
+            setCreating(false);
+            setCreated(key);
+            pages.reload();
+          }}
+        />
+      )}
+      {created && (
+        <SecretDialog
+          title={`Key ${created.name} created`}
+          what="secret"
+          value={created.secret}
+          onClose={() => {
+            setCreated(undefined);
+          }}
+        />
+      )}
+      {deleting && (
+        <ConfirmDialog
+          title="Delete TSIG key"
+          action="Delete key"
+          onClose={() => {
+            setDeleting(undefined);
+          }}
+          onConfirm={async () => {
+            await api.deleteTsigKey(zone.name, deleting);
+            setDeleting(undefined);
+            notify(`Key ${deleting.name} deleted.`);
+            pages.reload();
+          }}
+        >
+          <p>
+            Programs that use <code>{deleting.name}</code> stop changing this zone at once.
+          </p>
+        </ConfirmDialog>
+      )}
+    </>
+  );
+}
+
+/** What a key or token may change. */
+export function Reach({ acmeOnly, acmeName }: { acmeOnly: boolean; acmeName: string | null }) {
+  if (!acmeOnly) return <>Every record</>;
+  return (
+    <>
+      Only ACME challenges
+      {acmeName !== null && (
+        <>
+          {" "}
+          at or below <code>{acmeName}</code>
+        </>
+      )}
+    </>
+  );
+}
+
+interface NewKeyDialogProps {
+  zone: string;
+  onCreated: (key: TsigKey & { secret: string }) => void;
+  onClose: () => void;
+}
+
+function NewKeyDialog({ zone, onCreated, onClose }: NewKeyDialogProps) {
+  const [name, setName] = useState("");
+  const [algorithm, setAlgorithm] = useState<TsigKey["algorithm"]>("hmac-sha256");
+  const [acmeOnly, setAcmeOnly] = useState(true);
+  const [acmeName, setAcmeName] = useState("");
+  const [expires, setExpires] = useState("");
+  const create = useAction(async () => {
+    const below = acmeName.trim();
+    onCreated(
+      await api.createTsigKey(zone, {
+        name: name.trim(),
+        algorithm,
+        acme_only: acmeOnly,
+        acme_name: acmeOnly && below !== "" ? below : null,
+        expires_at: endOfDay(expires),
+      }),
+    );
+  });
+  const nameProblem = fieldError(create.error, "name");
+  return (
+    <Dialog title="New TSIG key" onClose={onClose}>
+      <form
+        noValidate
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          create.run();
+        }}
+      >
+        <TextField
+          code
+          autoFocus
+          label="Name"
+          hint="The client sends this name with each message."
+          value={name}
+          onChange={setName}
+          error={nameProblem}
+        />
+        <SelectField
+          label="Algorithm"
+          value={algorithm}
+          options={[
+            { value: "hmac-sha256", label: "HMAC-SHA-256" },
+            { value: "hmac-sha512", label: "HMAC-SHA-512" },
+          ]}
+          onChange={(value) => {
+            setAlgorithm(value as TsigKey["algorithm"]);
+          }}
+        />
+        <AcmeFields
+          acmeOnly={acmeOnly}
+          acmeName={acmeName}
+          onAcmeOnly={setAcmeOnly}
+          onAcmeName={setAcmeName}
+        />
+        <TextField
+          label="Expires"
+          type="date"
+          hint={expiryHint}
+          value={expires}
+          onChange={setExpires}
+        />
+        {nameProblem === undefined && (
+          <ActionError title="Could not create the key" error={create.error} />
+        )}
+        <div className="dialog-actions">
+          <Button onPress={onClose}>Cancel</Button>
+          <Button type="submit" look="primary" isPending={create.pending}>
+            Create key
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+interface AcmeFieldsProps {
+  acmeOnly: boolean;
+  acmeName: string;
+  onAcmeOnly: (value: boolean) => void;
+  onAcmeName: (value: string) => void;
+}
+
+/** The ACME restriction, the same for keys and tokens (specs/013). */
+export function AcmeFields({ acmeOnly, acmeName, onAcmeOnly, onAcmeName }: AcmeFieldsProps) {
+  return (
+    <>
+      <Checkbox
+        label="Only ACME challenges"
+        hint="It changes only TXT records in _acme-challenge."
+        checked={acmeOnly}
+        onChange={onAcmeOnly}
+      />
+      {acmeOnly && (
+        <TextField
+          code
+          label="At or below the name"
+          placeholder="www"
+          hint="Optional. Empty means any name of the zone."
+          value={acmeName}
+          onChange={onAcmeName}
+        />
+      )}
+    </>
+  );
+}

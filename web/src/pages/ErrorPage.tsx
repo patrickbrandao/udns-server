@@ -16,9 +16,7 @@ export function ErrorPage() {
       <h1>Something went wrong</h1>
       <p>{detail}</p>
       <p>
-        <a href="/" className="text-link">
-          Reload the interface
-        </a>
+        <a href="/">Reload the interface</a>
       </p>
     </main>
   );

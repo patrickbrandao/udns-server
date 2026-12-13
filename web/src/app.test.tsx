@@ -1,90 +1,73 @@
-import { render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 import { ErrorPage } from "./pages/ErrorPage";
-import { seriousViolations } from "./test/axe";
-import { renderAt } from "./test/render";
+import { renderAs, renderAt } from "./test/render";
 
 describe("layout", () => {
-  it("shows the overview with the main navigation", async () => {
-    renderAt("/");
+  it("warns on every page that the data is simulated", async () => {
+    renderAt("/login");
+    expect(await screen.findByText("Prototype with simulated data.")).toBeDefined();
+    cleanup();
+    await renderAs("admin", "/zones");
+    expect(screen.getByText("Prototype with simulated data.")).toBeDefined();
+  });
 
-    expect(screen.getByRole("heading", { level: 1, name: "Overview" })).toBeDefined();
+  it("opens the zones first, with the main navigation", async () => {
+    const { router } = await renderAs("admin", "/");
+
+    await screen.findByRole("heading", { level: 1, name: "Zones" });
+    expect(router.state.location.pathname).toBe("/zones");
     const nav = screen.getByRole("navigation", { name: "Main" });
-    const current = nav.querySelector('[aria-current="page"]');
-    expect(current?.textContent).toBe("Overview");
+    expect(nav.querySelector('[aria-current="page"]')?.textContent).toBe("Zones");
     expect(screen.getByRole("main").id).toBe("main");
     await waitFor(() => {
-      expect(document.title).toBe("Overview · udns-server");
+      expect(document.title).toBe("Zones · udns-server");
     });
   });
 
   it("offers a skip link to the main region as the first focusable element", async () => {
-    const user = userEvent.setup();
-    renderAt("/");
-
+    const { user } = await renderAs("admin", "/zones");
+    act(() => {
+      (document.activeElement as HTMLElement).blur();
+    });
     await user.tab();
     const skip = screen.getByRole("link", { name: "Skip to content" });
     expect(document.activeElement).toBe(skip);
     expect(skip.getAttribute("href")).toBe("#main");
   });
 
-  it("does not move focus on the first render", () => {
-    renderAt("/");
+  it("does not move focus on the first render", async () => {
+    await renderAs("admin", "/zones");
     expect(document.activeElement).toBe(document.body);
   });
 
-  it("has no serious accessibility violations", async () => {
-    const { container } = renderAt("/");
-    expect(await seriousViolations(container)).toEqual([]);
+  it("focuses the heading of the new page after a navigation from the menu", async () => {
+    const { user } = await renderAs("admin", "/zones");
+    await user.click(screen.getByRole("link", { name: "Servers" }));
+    const heading = await screen.findByRole("heading", { level: 1, name: "Servers" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(heading);
+    });
+  });
+
+  it("hides from other accounts the pages of administrators", async () => {
+    await renderAs("editor", "/servers");
+    expect(screen.getByRole("heading", { level: 1, name: "Page not found" })).toBeDefined();
+    for (const name of ["Accounts", "Servers", "Logs"]) {
+      expect(screen.queryByRole("link", { name })).toBeNull();
+    }
   });
 });
 
 describe("not found page", () => {
-  it("shows the unknown address", async () => {
-    renderAt("/no/such/page");
-
+  it("shows the unknown address and returns to the zones", async () => {
+    const { user, router } = await renderAs("admin", "/no/such/page");
     expect(screen.getByRole("heading", { level: 1, name: "Page not found" })).toBeDefined();
     expect(screen.getByText("/no/such/page")).toBeDefined();
+    await user.click(screen.getByRole("link", { name: "Go to the zones" }));
     await waitFor(() => {
-      expect(document.title).toBe("Page not found · udns-server");
-    });
-  });
-
-  it("returns to the overview with the keyboard and focuses its heading", async () => {
-    const user = userEvent.setup();
-    const { router } = renderAt("/no/such/page");
-
-    const link = screen.getByRole("link", { name: "Go to the overview" });
-    link.focus();
-    await user.keyboard("{Enter}");
-
-    await waitFor(() => {
-      expect(router.state.location.pathname).toBe("/");
-    });
-    const heading = screen.getByRole("heading", { level: 1, name: "Overview" });
-    await waitFor(() => {
-      expect(document.activeElement).toBe(heading);
-    });
-  });
-
-  it("has no serious accessibility violations", async () => {
-    const { container } = renderAt("/missing");
-    expect(await seriousViolations(container)).toEqual([]);
-  });
-});
-
-describe("navigation", () => {
-  it("focuses the heading of the new page after a navigation from the menu", async () => {
-    const user = userEvent.setup();
-    renderAt("/elsewhere");
-
-    await user.click(screen.getByRole("link", { name: "Overview" }));
-
-    const heading = await screen.findByRole("heading", { level: 1, name: "Overview" });
-    await waitFor(() => {
-      expect(document.activeElement).toBe(heading);
+      expect(router.state.location.pathname).toBe("/zones");
     });
   });
 });

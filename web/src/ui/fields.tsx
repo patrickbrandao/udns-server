@@ -1,0 +1,213 @@
+import { useId, type ComponentProps, type ReactNode } from "react";
+
+interface FieldProps {
+  label: string;
+  hint?: ReactNode;
+  error?: string | undefined;
+}
+
+interface FrameProps extends FieldProps {
+  children: (ids: {
+    id: string;
+    "aria-describedby": string | undefined;
+    "aria-invalid": true | undefined;
+  }) => ReactNode;
+}
+
+/** Label, hint and error of a field, tied to the control for screen readers. */
+function Frame({ label, hint, error, children }: FrameProps) {
+  const id = useId();
+  const described = [hint !== undefined && `${id}-hint`, error !== undefined && `${id}-error`]
+    .filter(Boolean)
+    .join(" ");
+  return (
+    <div className="field">
+      <label htmlFor={id}>{label}</label>
+      {children({
+        id,
+        "aria-describedby": described === "" ? undefined : described,
+        "aria-invalid": error === undefined ? undefined : true,
+      })}
+      {error !== undefined && (
+        <p id={`${id}-error`} className="field-error">
+          {error}
+        </p>
+      )}
+      {hint !== undefined && (
+        <p id={`${id}-hint`} className="field-hint">
+          {hint}
+        </p>
+      )}
+    </div>
+  );
+}
+
+type InputProps = FieldProps &
+  Omit<ComponentProps<"input">, "onChange" | "value" | "id"> & {
+    value: string;
+    onChange: (value: string) => void;
+    /** DNS data: fixed width, and no corrections by the browser. */
+    code?: boolean;
+  };
+
+const noCorrections = { autoCapitalize: "none", autoCorrect: "off", spellCheck: false } as const;
+
+export function TextField({ label, hint, error, value, onChange, code, ...input }: InputProps) {
+  return (
+    <Frame label={label} hint={hint} error={error}>
+      {(ids) => (
+        <input
+          type="text"
+          {...(code ? { ...noCorrections, autoComplete: "off" } : {})}
+          {...input}
+          {...ids}
+          className={code ? "input input-code" : "input"}
+          value={value}
+          onChange={(e) => {
+            onChange(e.target.value);
+          }}
+        />
+      )}
+    </Frame>
+  );
+}
+
+type TextAreaProps = FieldProps &
+  Omit<ComponentProps<"textarea">, "onChange" | "value" | "id"> & {
+    value: string;
+    onChange: (value: string) => void;
+  };
+
+export function TextAreaField({ label, hint, error, value, onChange, ...input }: TextAreaProps) {
+  return (
+    <Frame label={label} hint={hint} error={error}>
+      {(ids) => (
+        <textarea
+          rows={3}
+          {...noCorrections}
+          {...input}
+          {...ids}
+          className="input input-code"
+          value={value}
+          onChange={(e) => {
+            onChange(e.target.value);
+          }}
+        />
+      )}
+    </Frame>
+  );
+}
+
+interface SelectProps extends FieldProps {
+  value: string;
+  onChange: (value: string) => void;
+  options: readonly { value: string; label: string }[];
+  disabled?: boolean;
+}
+
+export function SelectField({
+  label,
+  hint,
+  error,
+  value,
+  onChange,
+  options,
+  disabled,
+}: SelectProps) {
+  // A value the interface does not know is kept as it is.
+  const all = options.some((o) => o.value === value)
+    ? options
+    : [...options, { value, label: value }];
+  return (
+    <Frame label={label} hint={hint} error={error}>
+      {(ids) => (
+        <select
+          {...ids}
+          className="input"
+          value={value}
+          disabled={disabled}
+          onChange={(e) => {
+            onChange(e.target.value);
+          }}
+        >
+          {all.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+      )}
+    </Frame>
+  );
+}
+
+interface CheckboxProps {
+  label: ReactNode;
+  hint?: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled?: boolean;
+}
+
+export function Checkbox({ label, hint, checked, onChange, disabled }: CheckboxProps) {
+  const id = useId();
+  return (
+    <div className="check">
+      <input
+        type="checkbox"
+        id={id}
+        checked={checked}
+        disabled={disabled}
+        aria-describedby={hint === undefined ? undefined : `${id}-hint`}
+        onChange={(e) => {
+          onChange(e.target.checked);
+        }}
+      />
+      <label htmlFor={id}>{label}</label>
+      {hint !== undefined && (
+        <p id={`${id}-hint`} className="field-hint">
+          {hint}
+        </p>
+      )}
+    </div>
+  );
+}
+
+interface RadiosProps {
+  legend: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: readonly { value: string; label: string; hint?: string }[];
+}
+
+export function Radios({ legend, value, onChange, options }: RadiosProps) {
+  const name = useId();
+  return (
+    <fieldset className="radios">
+      <legend>{legend}</legend>
+      {options.map((o) => {
+        const id = `${name}-${o.value}`;
+        return (
+          <div className="check" key={o.value}>
+            <input
+              type="radio"
+              id={id}
+              name={name}
+              checked={o.value === value}
+              aria-describedby={o.hint === undefined ? undefined : `${id}-hint`}
+              onChange={() => {
+                onChange(o.value);
+              }}
+            />
+            <label htmlFor={id}>{o.label}</label>
+            {o.hint !== undefined && (
+              <p id={`${id}-hint`} className="field-hint">
+                {o.hint}
+              </p>
+            )}
+          </div>
+        );
+      })}
+    </fieldset>
+  );
+}

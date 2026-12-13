@@ -1,0 +1,33 @@
+import { createContext, use } from "react";
+import type { Account } from "../api/types";
+
+export interface SessionValue {
+  /** The account in use, null when nobody is signed in, undefined while it is being read. */
+  account: Account | null | undefined;
+  /** Why the account could not be read. */
+  error: unknown;
+  /** Changes at each sign-in, so that what is on screen is read again. */
+  epoch: number;
+  /** The session ended while a screen was open. */
+  expired: boolean;
+  setAccount: (account: Account | null) => void;
+  /** Reads everything on screen again. */
+  refresh: () => void;
+  /** Tries to read the account again, after an error. */
+  retry: () => void;
+}
+
+export const SessionContext = createContext<SessionValue | null>(null);
+
+export function useSession(): SessionValue {
+  const value = use(SessionContext);
+  if (value === null) throw new Error("useSession needs a SessionProvider");
+  return value;
+}
+
+/** The signed-in account. Only for screens inside the layout, which requires one. */
+export function useAccount(): Account {
+  const { account } = useSession();
+  if (!account) throw new Error("useAccount needs a signed-in account");
+  return account;
+}

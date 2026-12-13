@@ -1,0 +1,402 @@
+// The main flow of each screen of specs/011 and at least one error, with the checks of
+// `inspect` on the dialogs and states that only appear along the way.
+import { fail, goTo, inspect, openAs, open, password, settle } from "./harness.mjs";
+
+const button = (scope, name) => scope.getByRole("button", { name, exact: true });
+const dialogOf = (page, name) => page.getByRole("dialog", { name, exact: true });
+
+/** Opens the prototype controls, changes them and closes them. */
+async function control(page, change) {
+  await button(page, "Prototype controls").click();
+  await change(page);
+  await button(page, "Prototype controls").click();
+}
+const answers = (page, value) =>
+  control(page, () => page.getByLabel("Answers of the API").selectOption(value));
+const serverState = (page, value) =>
+  control(page, () => page.getByLabel("State of this server").selectOption(value));
+
+async function heading(page, name) {
+  await page.getByRole("heading", { level: 1, name, exact: true }).waitFor();
+  await settle(page);
+}
+
+async function signInAndPassword({ context, base, check, label }) {
+  const page = await open(context, `${base}/zones/example.net`, label);
+  await heading(page, "Sign in");
+  await page.getByLabel("User name").fill("admin");
+  await page.getByLabel("Password").fill("wrong");
+  await button(page, "Sign in").click();
+  await page.getByText("The user name or the password is wrong.").waitFor();
+  await check(page, "sign-in refused");
+  await page.getByLabel("User name").fill("newcomer");
+  await page.getByLabel("Password").fill(password);
+  await button(page, "Sign in").click();
+
+  await heading(page, "Change password");
+  await page.getByLabel("Current password").fill(password);
+  await page.getByLabel("New password", { exact: true }).fill("newcomer-1234");
+  await page.getByLabel("Repeat the new password").fill("newcomer-1234");
+  await button(page, "Change password").click();
+  await page.getByText("The password cannot contain the user name.").waitFor();
+  await check(page, "password refused");
+  await page.getByLabel("New password", { exact: true }).fill("a long phrase of mine");
+  await page.getByLabel("Repeat the new password").fill("a long phrase of mine");
+  await button(page, "Change password").click();
+  // The address asked for at the start belongs to a zone this account cannot see.
+  await heading(page, "Zone not found");
+  await goTo(page, "/zones");
+  await page.getByText("No zone was assigned to your account yet.").waitFor();
+  await check(page, "no zones");
+  const stored = await page.evaluate(() => localStorage.length + sessionStorage.length);
+  if (stored !== 0) fail(`${label}: the interface stored something in the browser`);
+}
+
+async function zones({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/zones", label);
+  await button(page, "Load more").click();
+  await page.getByRole("link", { name: "tenant-110.example.net" }).waitFor();
+  await page.getByLabel("Find a zone").fill("shop");
+  await page.getByText("1 in total.").waitFor();
+
+  await page.getByRole("link", { name: "New zone", exact: true }).click();
+  await heading(page, "New zone");
+  await page.getByLabel("Zone name").fill("example.net");
+  await page.getByLabel("Name servers").fill("ns1.example.net\nns2.example.net");
+  await page.getByLabel("Contact").fill("hostmaster@example.net");
+  await button(page, "Create zone").click();
+  await page.getByText("The zone example.net already exists.").waitFor();
+  await check(page, "zone that exists");
+  await page.getByLabel("Zone name").fill("new.example");
+  await button(page, "Create zone").click();
+  await heading(page, "new.example Records");
+
+  await page.getByRole("link", { name: "Settings" }).click();
+  await button(page, "Delete zone…").click();
+  const dialog = dialogOf(page, "Delete zone");
+  await dialog.getByLabel("Type new.example to confirm").fill("new");
+  await button(dialog, "Delete zone").click();
+  await dialog.getByText("Type new.example exactly to continue.").waitFor();
+  await check(page, "deletion without the name");
+  await dialog.getByLabel("Type new.example to confirm").fill("new.example");
+  await button(dialog, "Delete zone").click();
+  await heading(page, "Zones");
+
+  await answers(page, "failing");
+  await page.getByText("Could not load zones").waitFor();
+  await check(page, "list that fails");
+  await answers(page, "empty");
+  await page.getByText("There are no zones yet.").waitFor();
+  await check(page, "empty list");
+  await answers(page, "slow");
+  await page.getByRole("link", { name: "Accounts" }).click();
+  await page.getByText("Loading accounts…").waitFor();
+  await check(page, "list being loaded");
+}
+
+async function records({ context, base, check, label }) {
+  const page = await openAs(context, base, "editor", "/zones/example.net", label);
+  await page.getByText(/A at this name was saved later/).waitFor();
+
+  await button(page, "Delete status CNAME").click();
+  await button(page, "Edit www A").click();
+  const form = dialogOf(page, "Edit www A");
+  await check(page, "record form");
+  await form.getByLabel("TTL").fill("120");
+  await button(form, "Add another record").click();
+  await button(form, "Add to pending changes").click();
+  await form.getByText("IPv4 address is required.").waitFor();
+  await check(page, "record form with an error");
+  await form.getByLabel("IPv4 address").last().fill("192.0.2.12");
+  await button(form, "Add to pending changes").click();
+  await page.getByText("2 pending changes", { exact: true }).waitFor();
+  await check(page, "pending changes");
+
+  await control(page, () => page.getByLabel(/^Somebody else changes/).check());
+  await button(page, "Save changes").click();
+  const review = dialogOf(page, "Review pending changes");
+  await review.getByText("2 changes need a decision.").waitFor();
+  await check(page, "conflict");
+  const mine = review.getByRole("region", { name: "Your value of www A" });
+  const current = review.getByRole("region", { name: "Current value of www A" });
+  if (!(await mine.innerText()).includes("192.0.2.12"))
+    fail(`${label}: the typed value was lost in the conflict`);
+  if (!(await current.innerText()).includes("TTL 900"))
+    fail(`${label}: the conflict does not show the current value`);
+  await button(mine, "Use your value of www A").click();
+  await button(review, "Keep the current value of status CNAME").click();
+  await button(review, "Save 1 change").click();
+  await page.getByText("1 change saved.").waitFor();
+  await page.getByText("192.0.2.12").waitFor();
+
+  await button(page, "Add record set").click();
+  const added = dialogOf(page, "New record set");
+  for (const type of await added
+    .getByLabel("Type", { exact: true })
+    .locator("option")
+    .allInnerTexts()) {
+    await added.getByLabel("Type", { exact: true }).selectOption({ label: type });
+    await check(page, `form of ${type.split(" ")[0]}`);
+  }
+  await added.getByLabel("Type", { exact: true }).selectOption("CNAME");
+  await added.getByLabel("Name").fill("www");
+  await added.getByLabel("Target").fill("www.example.org.");
+  await button(added, "Add to pending changes").click();
+  await button(page, "Save changes").click();
+  await review
+    .getByText(/cannot have CNAME and/)
+    .first()
+    .waitFor();
+  await check(page, "invalid zone");
+  await button(review, "Close").click();
+  await page.getByRole("link", { name: "Zones", exact: true }).click();
+  await button(dialogOf(page, "Leave without saving?"), "Discard and leave").click();
+  await heading(page, "Zones");
+}
+
+async function reverseZone({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/zones/new-reverse", label);
+  const block = page.getByLabel("Block of addresses");
+  await page.getByLabel("Name servers").fill("ns1.example.net");
+  await page.getByLabel("Contact").fill("hostmaster@example.net");
+  await block.fill("2001:db8::1/32");
+  await button(page, "Create zone").click();
+  await page.getByText(/is not the first address/).waitFor();
+  await check(page, "invalid block");
+  await block.fill("198.51.100.0/22");
+  await page.getByText("103.51.198.in-addr.arpa").waitFor();
+  await block.fill("198.51.100.128/25");
+  await page.getByText("This block is smaller than /24").waitFor();
+  await check(page, "small block");
+  await button(page, "Create zone").click();
+  await heading(page, "128/25.100.51.198.in-addr.arpa Records");
+}
+
+async function dnssec({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/zones/example.org/dnssec", label);
+  const digest = await page
+    .locator("dt", { hasText: /^Digest$/ })
+    .locator("+ dd code")
+    .innerText();
+  await button(page, "Copy digest").click();
+  await page.getByText("Copied: digest.").waitFor();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  if (copied !== digest) fail(`${label}: copied "${copied}", want "${digest}"`);
+
+  await button(page, "Confirm the DS").click();
+  const dialog = dialogOf(page, "Confirm the DS");
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await check(page, "question");
+  await button(dialog, "Cancel").click();
+  await answers(page, "failing");
+  await button(page, "Confirm the DS").click();
+  await button(dialog, "The DS is published").click();
+  await dialog.getByText("The server could not read its database.").waitFor();
+  await check(page, "refused action");
+  await button(dialog, "Cancel").click();
+  await answers(page, "normal");
+  await button(page, "Confirm the DS").click();
+  await button(dialog, "The DS is published").click();
+  await page.getByText("Signed, and the DS is confirmed").waitFor();
+
+  await button(page, "Change the key").click();
+  await button(dialogOf(page, "Change the key"), "Start the change").click();
+  await page.getByText("Changing the key: step 2 of 5").waitFor();
+  await control(page, () => button(page, "End DNSSEC waiting periods").click());
+  await page.getByText("Changing the key: step 3 of 5").waitFor();
+  await button(page, "Confirm the new DS").click();
+  await check(page, "question with the TTL");
+  await button(dialogOf(page, "Confirm the new DS"), "The new DS is published").click();
+  await page.getByText("Changing the key: step 4 of 5").waitFor();
+}
+
+async function history({ context, base, check, label }) {
+  const page = await openAs(context, base, "editor", "/zones/example.net/history", label);
+  await page
+    .getByRole("button", { name: /^Show \d+ change/ })
+    .first()
+    .click();
+  await check(page, "open batch");
+  await page.getByRole("button", { name: /^Restore the previous value of www A/ }).click();
+  const restore = dialogOf(page, "Restore a record set");
+  await button(restore, "Restore 1 set").waitFor();
+  await check(page, "restoration");
+  await button(restore, "Restore 1 set").click();
+  await page.getByText("Restored as a new change.").waitFor();
+
+  await page
+    .getByRole("button", { name: /^Undo this batch/ })
+    .last()
+    .click();
+  const undo = dialogOf(page, "Undo a batch");
+  await button(undo, "Restore 2 sets").click();
+  await undo.getByText("A zone needs its SOA record.").waitFor();
+  await check(page, "refused restoration");
+}
+
+async function accounts({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/users", label);
+  await button(page, "New account").click();
+  const form = dialogOf(page, "New account");
+  await form.getByLabel("User name").fill("viewer");
+  await form.getByLabel("Temporary password").fill("a temporary phrase");
+  await button(form, "Create account").click();
+  await form.getByText("The account viewer already exists.").waitFor();
+  await check(page, "account that exists");
+  await form.getByLabel("User name").fill("grace");
+  await button(form, "Create account").click();
+  await heading(page, "Account grace");
+  await page.getByLabel("Give access to the zone").fill("example.net");
+  await page.getByLabel("As", { exact: true }).selectOption("editor");
+  await button(page, "Give access").click();
+  await button(page, "Make viewer in example.net").waitFor();
+  await check(page, "account with a zone");
+
+  await goTo(page, "/users/admin");
+  await page.getByLabel("Administrator").uncheck();
+  await button(page, "Save").click();
+  await page.getByText(/This is the last active administrator/).waitFor();
+  await check(page, "last administrator");
+}
+
+async function tokensAndKeys({ context, base, check, label }) {
+  const page = await openAs(context, base, "editor", "/account", label);
+  await button(page, "New token").click();
+  const form = dialogOf(page, "New API token");
+  await form.getByLabel("Name", { exact: true }).fill("lego");
+  await form.getByLabel("Role").selectOption("editor");
+  await form.getByLabel("Zone names").fill("example.org");
+  await button(form, "Create token").click();
+  await form.getByText(/cannot do more than your account/).waitFor();
+  await check(page, "token above the account");
+  await form.getByLabel("Zone names").fill("example.net");
+  await button(form, "Create token").click();
+  const secret = dialogOf(page, "Token lego created");
+  await secret.waitFor();
+  await check(page, "token shown once");
+  await page.keyboard.press("Escape");
+  if (!(await secret.isVisible())) fail(`${label}: Escape closed the only view of the token`);
+  await button(secret, "I have copied it").click();
+  await button(page, "Revoke lego").click();
+  await button(dialogOf(page, "Revoke token"), "Revoke token").click();
+  await page.getByText("Token lego revoked.").waitFor();
+
+  await goTo(page, "/zones/example.net/tsig-keys");
+  await button(page, "New key").click();
+  const key = dialogOf(page, "New TSIG key");
+  await key.getByLabel("Name", { exact: true }).fill("certbot-web1");
+  await button(key, "Create key").click();
+  await key.getByText("This zone already has a key with this name.").waitFor();
+  await check(page, "key that exists");
+  await key.getByLabel("Name", { exact: true }).fill("certbot-web2");
+  await button(key, "Create key").click();
+  await button(dialogOf(page, "Key certbot-web2 created"), "I have copied it").click();
+  await button(page, "Delete certbot-web2").waitFor();
+}
+
+async function servers({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/servers", label);
+  for (const [state, text] of [
+    ["delayed", /ns1 is delayed/],
+    ["partial", /ns1 reaches 2 of the other 3/],
+    ["waiting", /still making its first copy/],
+    ["isolated", /ns1 is isolated/],
+  ]) {
+    await serverState(page, state);
+    await page.getByText(text).waitFor();
+    await check(page, `server ${state}`);
+  }
+  await button(page, "Retire ns4-old").click();
+  const dialog = dialogOf(page, "Retire server");
+  await button(dialog, "Retire server").click();
+  await dialog.getByText("Type ns4-old exactly to continue.").waitFor();
+  await check(page, "retirement without the name");
+  await dialog.getByLabel("Type ns4-old to confirm").fill("ns4-old");
+  await button(dialog, "Retire server").click();
+  await page.getByText("ns4-old is no longer part of the group.").waitFor();
+}
+
+async function logs({ context, base, check, label }) {
+  const page = await openAs(context, base, "admin", "/logs", label);
+  await page.getByLabel("Keep debug mode on for").selectOption("4");
+  await button(page, "Turn debug mode on").click();
+  await page.getByText(/Debug mode is on until/).waitFor();
+  await button(page, "Turn query logging on").click();
+  await page.getByText(/Every query to this server is being logged/).waitFor();
+  await check(page, "logging on");
+  await page.getByRole("link", { name: "Audit" }).click();
+  await heading(page, "Audit");
+  await page.getByText("debug.enable").waitFor();
+  await page.getByLabel("Account", { exact: true }).fill("editor");
+  await page.getByText("2 in total.").waitFor();
+  await page.getByRole("link", { name: "Access" }).click();
+  await heading(page, "Access");
+  await button(page, "Load more").click();
+  await page.getByText("130 in total.").waitFor();
+  await answers(page, "failing");
+  await page.getByText("Could not load the access log").waitFor();
+  await check(page, "access log that fails");
+  await page.getByRole("link", { name: "Audit" }).click();
+  await page.getByText("Could not load the audit log").waitFor();
+  await check(page, "audit log that fails");
+  await answers(page, "normal");
+  await goTo(page, "/logs");
+  await answers(page, "failing");
+  await page.getByText("The server could not read its database.").first().waitFor();
+  await check(page, "logging that fails");
+}
+
+/** The session ends in the middle of an edit, and nothing typed is lost. */
+async function endOfSession({ context, base, check, label }) {
+  const page = await openAs(context, base, "editor", "/zones/example.net", label);
+  await button(page, "Delete docs CNAME").click();
+  await button(page, "Prototype controls").click();
+  await button(page, "End my session").click();
+  const dialog = dialogOf(page, "Your session has ended");
+  await dialog.getByLabel("Password").fill("wrong");
+  await button(dialog, "Sign in").click();
+  await dialog.getByText("The user name or the password is wrong.").waitFor();
+  await check(page, "session that ended");
+  await dialog.getByLabel("Password").fill(password);
+  await button(dialog, "Sign in").click();
+  await dialog.waitFor({ state: "detached" });
+  await settle(page);
+  await page.getByText("1 pending change", { exact: true }).waitFor();
+}
+
+export const flows = {
+  "sign-in and password": signInAndPassword,
+  zones,
+  records,
+  "reverse zone": reverseZone,
+  DNSSEC: dnssec,
+  history,
+  accounts,
+  "tokens and TSIG keys": tokensAndKeys,
+  servers,
+  logs,
+  "end of the session": endOfSession,
+};
+
+/** Runs a flow in a context of its own and returns how many states were inspected. */
+export async function runFlow(browser, base, name, theme, width) {
+  const label = `flow ${name} (${theme}, ${width}px)`;
+  const context = await browser.newContext({
+    colorScheme: theme,
+    viewport: { width, height: 800 },
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  let inspected = 0;
+  const check = async (page, state) => {
+    inspected++;
+    await inspect(page, `${label}, ${state}`);
+  };
+  try {
+    await flows[name]({ context, base, check, label });
+    console.log(`ok ${label}: ${inspected} states inspected`);
+  } catch (error) {
+    fail(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    await context.close();
+  }
+}

@@ -1,197 +1,160 @@
-// Browser test of the web interface (task 009, specs/011).
+// Browser test of the web interface (specs/011).
 //
-// Serves the built interface with the real web.Handler (scripts/serve) and opens every
-// page in Google Chrome, in the light and dark themes and at 1280 and 360 pixels of width.
+// Serves the built interface with the real web.Handler (scripts/serve) and, in Google
+// Chrome, with a disposable profile:
+//   - opens every page with each account that sees it, in the light and dark themes and at
+//     1280 and 360 pixels of width, and goes through it with the Tab key;
+//   - follows the main flow of each screen and at least one error (browser/flows.mjs);
+//   - edits and saves records using only the keyboard.
 // It fails on:
-//   - any content security policy violation or console error;
+//   - any content security policy violation, console error or request to another origin;
 //   - any accessibility violation found by axe-core, including color contrast (WCAG AA);
-//   - horizontal scrolling at 360 pixels of width;
-//   - keyboard navigation that does not reach the content.
+//   - horizontal scrolling;
+//   - a control that Tab does not reach, that does not show its focus or that is covered;
+//   - an action on the screen that the API would refuse to the account;
+//   - a page without the notice that the data is simulated.
 //
 // Needs Go, a built interface (npm run build) and Google Chrome. Set CHROME_PATH to use
-// another Chrome or Chromium executable.
-import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { createInterface } from "node:readline";
+// another Chrome or Chromium executable. An argument runs only the flows with that text in
+// the name: node scripts/browser-test.mjs dnssec
 import { chromium } from "playwright-core";
-
-/** Pages to visit: every route of src/routes.tsx, and addresses that fall back to "page not found". */
-const pages = [
-  { path: "/", heading: "Overview" },
-  { path: "/no/such/page", heading: "Page not found" },
-  { path: "/zones/example.com", heading: "Page not found" },
-];
+import { flows, runFlow } from "./browser/flows.mjs";
+import {
+  checkTabOrder,
+  fail,
+  failureCount,
+  goTo,
+  inspect,
+  open,
+  openAs,
+  password,
+  startServer,
+} from "./browser/harness.mjs";
+import { screens } from "./browser/screens.mjs";
 
 const themes = ["light", "dark"];
 const widths = [1280, 360];
 
-const axeSource = readFileSync(
-  createRequire(import.meta.url).resolve("axe-core/axe.min.js"),
-  "utf8",
-);
-
-const failures = [];
-const fail = (message) => {
-  failures.push(message);
-  console.error(`FAIL ${message}`);
-};
-
-/** Starts scripts/serve and returns its address and a function that stops it. */
-async function startServer() {
-  const child = spawn("go", ["run", "./scripts/serve"], { stdio: ["pipe", "pipe", "inherit"] });
-  const exited = new Promise((_, reject) => {
-    child.on("exit", (code) => reject(new Error(`scripts/serve exited with code ${code}`)));
-    child.on("error", reject);
-  });
-  const lines = createInterface({ input: child.stdout });
-  const firstLine = new Promise((resolve) => lines.once("line", resolve));
-  const url = await Promise.race([firstLine, exited]);
-  exited.catch(() => {});
-  return {
-    url,
-    stop: () => {
-      child.stdin.end();
-    },
-  };
-}
-
-/** Opens a page and records every CSP violation, console error and failed request. */
-async function open(context, url, label) {
-  const page = await context.newPage();
-  page.on("console", (msg) => {
-    if (msg.type() === "error" || msg.type() === "warning") {
-      fail(`${label}: console ${msg.type()}: ${msg.text()}`);
-    }
-  });
-  page.on("pageerror", (error) => fail(`${label}: page error: ${error.message}`));
-  page.on("requestfailed", (req) => fail(`${label}: request failed: ${req.url()}`));
-  page.on("response", (res) => {
-    if (res.status() >= 400) fail(`${label}: ${res.status()} for ${res.url()}`);
-  });
-  await page.addInitScript(() => {
-    window.__cspViolations = [];
-    document.addEventListener("securitypolicyviolation", (e) => {
-      window.__cspViolations.push(`${e.violatedDirective} blocked ${e.blockedURI || "inline"}`);
-    });
-  });
-  await page.goto(url, { waitUntil: "networkidle" });
-  return page;
-}
-
-async function cspViolations(page) {
-  return page.evaluate(() => window.__cspViolations);
-}
-
-/** Runs axe-core with the WCAG 2.2 A and AA rules. */
-async function runAxe(page) {
-  await page.evaluate(axeSource);
-  return page.evaluate(async () => {
-    const result = await window.axe.run(document, {
-      runOnly: {
-        type: "tag",
-        values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"],
-      },
-    });
-    const contrast = (list) => list.find((r) => r.id === "color-contrast")?.nodes.length ?? 0;
-    return {
-      violations: result.violations.map(
-        (v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`,
-      ),
-      contrastPasses: contrast(result.passes),
-      contrastIncomplete: contrast(result.incomplete),
-    };
-  });
-}
-
-async function checkPage(browser, base, { path, heading }, theme, width) {
-  const label = `${path} (${theme}, ${width}px)`;
+/** Opens every page of one account, one after the other, in the same session. */
+async function checkScreens(browser, base, account, theme, width) {
   const context = await browser.newContext({
     colorScheme: theme,
     viewport: { width, height: 800 },
   });
-  const page = await open(context, base + path, label);
-
-  const h1 = await page.locator("h1").textContent();
-  if (h1 !== heading) fail(`${label}: heading is "${h1}", want "${heading}"`);
-
-  for (const v of await cspViolations(page)) fail(`${label}: CSP violation: ${v}`);
-
-  // The style that react-aria creates must be loaded, carry the nonce and apply.
-  const pressable = await page.evaluate(() => {
-    const style = document.getElementById("react-aria-pressable-style");
-    const el = document.querySelector("[data-react-aria-pressable]");
-    return {
-      style: (style?.sheet?.cssRules.length ?? 0) > 0,
-      nonce:
-        style?.nonce !== "" &&
-        style?.nonce === document.querySelector('meta[name="csp-nonce"]')?.nonce,
-      touchAction: el ? getComputedStyle(el).touchAction : null,
-    };
-  });
-  if (pressable.touchAction !== null) {
-    if (!pressable.style || !pressable.nonce)
-      fail(`${label}: react-aria style missing or without the nonce`);
-    // Chrome reports "pan-x pan-y pinch-zoom" by its equivalent, "manipulation".
-    if (!["manipulation", "pan-x pan-y pinch-zoom"].includes(pressable.touchAction)) {
-      fail(`${label}: react-aria style not applied (touch-action: ${pressable.touchAction})`);
+  const page = await openAs(context, base, account, "/zones", `${account} (${theme}, ${width}px)`);
+  for (const { path, heading, absent = [] } of screens[account]) {
+    const label = `${path} as ${account} (${theme}, ${width}px)`;
+    await goTo(page, path);
+    const h1 = await page.locator("h1").innerText();
+    if (h1.replace(/\s+/g, " ") !== heading)
+      fail(`${label}: heading is "${h1}", want "${heading}"`);
+    const contrast = await inspect(page, label);
+    for (const name of absent) {
+      for (const role of ["button", "link", "checkbox"]) {
+        for (const found of await page.getByRole(role, { name }).all()) {
+          fail(`${label}: shows "${await found.innerText()}", which the API would refuse`);
+        }
+      }
     }
+    // The order of focus does not depend on the theme.
+    const controls = theme === "light" ? await checkTabOrder(page, label) : null;
+    console.log(
+      `ok ${label}: contrast AA on ${contrast} elements` +
+        (controls === null ? "" : `, ${controls} controls reached with Tab`),
+    );
   }
-
-  const overflow = await page.evaluate(
-    () => document.documentElement.scrollWidth - window.innerWidth,
-  );
-  if (overflow > 0) fail(`${label}: scrolls horizontally by ${overflow}px`);
-
-  const axe = await runAxe(page);
-  for (const v of axe.violations) fail(`${label}: axe ${v}`);
-  if (axe.contrastIncomplete > 0)
-    fail(`${label}: axe could not decide the contrast of ${axe.contrastIncomplete} elements`);
-  if (axe.contrastPasses === 0) fail(`${label}: axe checked the contrast of no element`);
-
-  console.log(
-    `ok ${label}: ${axe.violations.length} axe violations, contrast AA on ${axe.contrastPasses} elements, ` +
-      `react-aria style ${pressable.touchAction === null ? "not used" : "applied with nonce"}, ` +
-      `horizontal overflow ${Math.max(overflow, 0)}px`,
-  );
   await context.close();
 }
 
-/** Keyboard: the skip link comes first and moves focus to the content; links navigate and focus the heading. */
-async function checkKeyboard(browser, base) {
-  const label = "keyboard";
-  const context = await browser.newContext({ viewport: { width: 360, height: 800 } });
-  const page = await open(context, `${base}/no/such/page`, label);
-  const active = () => page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+/** The sign-in page, which has no session to keep. */
+async function checkSignIn(browser, base, theme, width) {
+  const label = `/login (${theme}, ${width}px)`;
+  const context = await browser.newContext({
+    colorScheme: theme,
+    viewport: { width, height: 800 },
+  });
+  const page = await open(context, `${base}/login`, label);
+  await page.getByRole("heading", { level: 1, name: "Sign in" }).waitFor();
+  await inspect(page, label);
+  await checkTabOrder(page, label);
+  console.log(`ok ${label}`);
+  await context.close();
+}
 
+/** Signs in, opens a zone, edits a record, saves it and leaves without touching the mouse. */
+async function checkKeyboard(browser, base, width) {
+  const label = `keyboard (${width}px)`;
+  const context = await browser.newContext({ viewport: { width, height: 800 } });
+  const page = await open(context, `${base}/`, label);
+  const focused = () =>
+    page.evaluate(() => {
+      const el = document.activeElement;
+      return (el?.getAttribute("aria-label") ?? el?.innerText ?? "").replace(/\s+/g, " ").trim();
+    });
+  const expectFocus = async (want, when) => {
+    const found = await page
+      .waitForFunction(
+        (text) => {
+          const el = document.activeElement;
+          const name = el?.getAttribute("aria-label") ?? el?.innerText ?? "";
+          return name.replace(/\s+/g, " ").trim() === text;
+        },
+        want,
+        { timeout: 10_000 },
+      )
+      .catch(() => null);
+    if (found === null) fail(`${label}: ${when}, focus is on "${await focused()}", want "${want}"`);
+  };
+  const tabTo = async (want) => {
+    for (let i = 0; i < 250; i++) {
+      await page.keyboard.press("Tab");
+      if ((await focused()) === want) return;
+    }
+    throw new Error(`${label}: Tab never reaches "${want}"`);
+  };
+
+  // The sign-in page gives focus to the first field.
+  await page.waitForFunction(() => document.activeElement?.getAttribute("name") === "username");
+  await page.keyboard.type("editor");
   await page.keyboard.press("Tab");
-  if ((await active()) !== "Skip to content")
-    fail(`${label}: first Tab focuses "${await active()}"`);
+  await page.keyboard.type(password);
+  await page.keyboard.press("Enter");
+  await expectFocus("Zones", "after the sign-in");
+
+  await page.keyboard.press("Shift+Tab");
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.locator(".skip-link").focus();
   await page.keyboard.press("Enter");
   const inMain = await page.evaluate(() =>
     document.getElementById("main")?.contains(document.activeElement),
   );
   if (!inMain) fail(`${label}: the skip link does not move focus to the content`);
 
-  let reached = false;
-  for (let i = 0; i < 10 && !reached; i++) {
-    await page.keyboard.press("Tab");
-    reached = (await active()) === "Go to the overview";
-  }
-  if (!reached) fail(`${label}: Tab never reaches "Go to the overview"`);
+  await tabTo("example.net");
   await page.keyboard.press("Enter");
-  await page.waitForURL(`${base}/`);
-  await page.locator("h1", { hasText: "Overview" }).waitFor();
-  await page
-    .waitForFunction(() => document.activeElement?.tagName === "H1", null, { timeout: 2000 })
-    .catch(() => {});
-  const focused = await page.evaluate(
-    () => document.activeElement?.tagName + " " + document.activeElement?.textContent,
-  );
-  if (focused !== "H1 Overview")
-    fail(`${label}: after navigating, focus is on "${focused}", want the heading`);
-  for (const v of await cspViolations(page)) fail(`${label}: CSP violation: ${v}`);
-  console.log(`ok ${label}: skip link, Tab order and focus after navigation`);
+  await expectFocus("example.net Records", "after opening the zone");
+
+  await tabTo("Edit www AAAA");
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Edit www AAAA" });
+  await dialog.waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  await expectFocus("Edit www AAAA", "after Escape in the dialog");
+  await page.keyboard.press("Enter");
+  await dialog.waitFor();
+  const inField = await page.evaluate(() => document.activeElement?.tagName);
+  if (inField !== "INPUT") fail(`${label}: the dialog does not give focus to its first field`);
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.type("600");
+  await page.keyboard.press("Enter");
+  await dialog.waitFor({ state: "detached" });
+  await expectFocus("Edit www AAAA", "after adding the change");
+  await tabTo("Save changes");
+  await page.keyboard.press("Enter");
+  await page.getByText("1 change saved.").waitFor();
+  await page.getByRole("region", { name: "Pending changes" }).waitFor({ state: "detached" });
+  console.log(`ok ${label}: sign-in, zone, edit, Escape and save`);
   await context.close();
 }
 
@@ -215,6 +178,21 @@ async function checkPolicyEnforced(browser, base) {
   await context.close();
 }
 
+/** Runs the tasks, a few at a time. One that fails does not stop the others. */
+async function runAll(tasks, limit = 4) {
+  const worker = async () => {
+    for (let task = tasks.shift(); task !== undefined; task = tasks.shift()) {
+      try {
+        await task();
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, worker));
+}
+
+const only = process.argv[2]?.toLowerCase();
 const server = await startServer();
 let browser;
 try {
@@ -222,15 +200,29 @@ try {
     process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" },
   );
   console.log(`Chrome ${browser.version()}, server ${server.url}`);
-  for (const p of pages) {
+  const tasks = [];
+  if (only === undefined) {
     for (const theme of themes) {
       for (const width of widths) {
-        await checkPage(browser, server.url, p, theme, width);
+        tasks.push(() => checkSignIn(browser, server.url, theme, width));
+        for (const account of Object.keys(screens)) {
+          tasks.push(() => checkScreens(browser, server.url, account, theme, width));
+        }
       }
     }
+    for (const width of widths) tasks.push(() => checkKeyboard(browser, server.url, width));
+    tasks.push(() => checkPolicyEnforced(browser, server.url));
   }
-  await checkKeyboard(browser, server.url);
-  await checkPolicyEnforced(browser, server.url);
+  for (const name of Object.keys(flows)) {
+    if (only !== undefined && !name.toLowerCase().includes(only)) continue;
+    // One after the other: the clipboard is the same for every page.
+    tasks.push(async () => {
+      await runFlow(browser, server.url, name, "light", 1280);
+      await runFlow(browser, server.url, name, "dark", 360);
+    });
+  }
+  if (tasks.length === 0) fail(`no flow has "${only}" in its name`);
+  await runAll(tasks);
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error));
 } finally {
@@ -238,8 +230,8 @@ try {
   server.stop();
 }
 
-if (failures.length > 0) {
-  console.error(`\n${failures.length} problem(s) found.`);
+if (failureCount() > 0) {
+  console.error(`\n${failureCount()} problem(s) found.`);
   process.exit(1);
 }
 console.log("\nNo problems found.");

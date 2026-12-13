@@ -1,0 +1,636 @@
+import type {
+  AccessEntry,
+  AuditEntry,
+  Batch,
+  Denial,
+  DnssecState,
+  HistoryChange,
+  Origin,
+  Permission,
+  RRset,
+  RRsetValue,
+  Server,
+  Token,
+  TsigKey,
+  User,
+} from "../api/types";
+
+/** Password of every simulated account. It opens nothing outside this prototype. */
+export const simulatedPassword = "prototype-only";
+
+export const simulatedAccounts = [
+  { username: "admin", description: "administrator" },
+  { username: "editor", description: "edits some zones" },
+  { username: "viewer", description: "only reads" },
+  { username: "newcomer", description: "first access, no zones" },
+] as const;
+
+export interface StoredSet {
+  name: string;
+  type: string;
+  value: RRsetValue;
+  /** Position in the order of changes: the greater, the newer. */
+  order: number;
+  updated_at: string;
+  updated_by: string;
+}
+
+export interface StoredKey {
+  key_tag: number;
+  algorithm: number;
+  digest: string;
+  state: string;
+  created_at: string;
+}
+
+export interface StoredZone {
+  name: string;
+  version: number;
+  updated_at: string;
+  sets: Map<string, StoredSet>;
+  history: Batch[];
+  queryLog: { enabled: boolean; until: string | null };
+  tsigKeys: TsigKey[];
+  dnssec: {
+    state: DnssecState;
+    denial: Denial | null;
+    keys: StoredKey[];
+    step: number | null;
+    wait_until: string | null;
+    version: number;
+  };
+}
+
+export interface StoredUser extends User {
+  password: string;
+  permissions: Permission[];
+  tokens: Token[];
+}
+
+export interface State {
+  order: number;
+  session: string | null;
+  failures: number;
+  zones: Map<string, StoredZone>;
+  users: Map<string, StoredUser>;
+  servers: Server[];
+  audit: AuditEntry[];
+  access: AccessEntry[];
+  queryLogUntil: string | null;
+  debugUntil: string | null;
+}
+
+const minute = 60_000;
+const hour = 60 * minute;
+const day = 24 * hour;
+
+export function isoAt(offset: number): string {
+  return new Date(Date.now() + offset).toISOString();
+}
+
+export function setKey(name: string, type: string): string {
+  return `${name} ${type}`;
+}
+
+export function nextVersion(state: State): number {
+  state.order += 1;
+  return state.order;
+}
+
+/** Digest that only looks like one: the prototype signs nothing. */
+export function fakeHex(seed: string, length: number): string {
+  let hash = 2166136261;
+  const mix = (value: number) => {
+    hash = Math.imul(hash ^ value, 16777619) >>> 0;
+    hash = (hash ^ (hash >>> 13)) >>> 0;
+  };
+  for (const char of seed) mix(char.charCodeAt(0));
+  let out = "";
+  while (out.length < length) {
+    mix(out.length + 1);
+    out += hash.toString(16).padStart(8, "0");
+  }
+  return out.slice(0, length);
+}
+
+export interface BatchInfo {
+  time: string;
+  author: string;
+  origin: Origin;
+  server: string;
+}
+
+export interface StoredChange {
+  name: string;
+  type: string;
+  value: RRsetValue | null;
+}
+
+/** Writes a batch that was already validated, and its history. */
+export function applyBatch(
+  state: State,
+  zone: StoredZone,
+  info: BatchInfo,
+  changes: StoredChange[],
+): Batch {
+  const order = nextVersion(state);
+  const items: HistoryChange[] = changes.map(({ name, type, value }) => {
+    const key = setKey(name, type);
+    const before = zone.sets.get(key)?.value ?? null;
+    if (value === null) zone.sets.delete(key);
+    else {
+      zone.sets.set(key, {
+        name,
+        type,
+        value,
+        order,
+        updated_at: info.time,
+        updated_by: info.author,
+      });
+    }
+    return { name, type, before, after: value, applied: true };
+  });
+  const batch: Batch = { id: `b${String(order)}`, ...info, changes: items };
+  zone.history.unshift(batch);
+  zone.version = order;
+  zone.updated_at = info.time;
+  return batch;
+}
+
+/** The sets of a zone as the API shows them, with the incompatibility rule of specs/008. */
+export function viewSet(zone: StoredZone, set: StoredSet): RRset {
+  const peers = [...zone.sets.values()].filter((s) => s.name === set.name);
+  const alias = peers.find((s) => s.type === "CNAME");
+  const others = peers.filter((s) => s.type !== "CNAME");
+  let supersededBy: string[] = [];
+  let supersedes: string[] = [];
+  if (alias !== undefined && others.length > 0) {
+    const aliasWins = alias.order > Math.max(...others.map((s) => s.order));
+    const otherTypes = others.map((s) => s.type).sort();
+    if (set.type === "CNAME") {
+      if (aliasWins) supersedes = otherTypes;
+      else supersededBy = otherTypes;
+    } else if (aliasWins) supersededBy = ["CNAME"];
+    else supersedes = ["CNAME"];
+  }
+  return {
+    name: set.name,
+    type: set.type,
+    ttl: set.value.ttl,
+    records: set.value.records,
+    active: supersededBy.length === 0,
+    version: String(set.order),
+    updated_at: set.updated_at,
+    updated_by: set.updated_by,
+    superseded_by: supersededBy,
+    supersedes,
+  };
+}
+
+export function newZone(
+  state: State,
+  name: string,
+  nameservers: string[],
+  contact: string,
+  info: BatchInfo,
+): StoredZone {
+  const zone: StoredZone = {
+    name,
+    version: 0,
+    updated_at: info.time,
+    sets: new Map(),
+    history: [],
+    queryLog: { enabled: false, until: null },
+    tsigKeys: [],
+    dnssec: {
+      state: "unsigned",
+      denial: null,
+      keys: [],
+      step: null,
+      wait_until: null,
+      version: 0,
+    },
+  };
+  const primary = nameservers[0] ?? "ns1.example.net.";
+  applyBatch(state, zone, info, [
+    {
+      name: "@",
+      type: "SOA",
+      value: { ttl: 3600, records: [`${primary} ${contact} 0 7200 3600 1209600 300`] },
+    },
+    { name: "@", type: "NS", value: { ttl: 3600, records: nameservers } },
+  ]);
+  zone.dnssec.version = nextVersion(state);
+  state.zones.set(name, zone);
+  return zone;
+}
+
+export function newKey(zone: string, seed: string, stateName: string, time: string): StoredKey {
+  return {
+    key_tag: parseInt(fakeHex(`${zone}${seed}`, 4), 16),
+    algorithm: 13,
+    digest: fakeHex(`${seed}${zone}`, 64),
+    state: stateName,
+    created_at: time,
+  };
+}
+
+const nameservers = ["ns1.example.net.", "ns2.example.net.", "ns3.example.net."];
+const contact = "hostmaster.example.net.";
+
+function seedMainZone(state: State): void {
+  const zone = newZone(state, "example.net", nameservers, contact, {
+    time: isoAt(-80 * day),
+    author: "admin",
+    origin: "web",
+    server: "ns1",
+  });
+  const add = (
+    age: number,
+    author: string,
+    origin: Origin,
+    server: string,
+    changes: [string, string, number, string[] | null][],
+  ) =>
+    applyBatch(
+      state,
+      zone,
+      { time: isoAt(-age), author, origin, server },
+      changes.map(([name, type, ttl, records]) => ({
+        name,
+        type,
+        value: records === null ? null : { ttl, records },
+      })),
+    );
+
+  add(80 * day - 20 * minute, "admin", "web", "ns1", [
+    ["ns1", "A", 3600, ["192.0.2.53"]],
+    ["ns1", "AAAA", 3600, ["2001:db8:1::53"]],
+    ["ns2", "A", 3600, ["198.51.100.53"]],
+    ["ns2", "AAAA", 3600, ["2001:db8:2::53"]],
+    ["ns3", "A", 3600, ["203.0.113.53"]],
+  ]);
+  add(74 * day, "admin", "web", "ns1", [
+    ["@", "A", 300, ["192.0.2.10"]],
+    ["@", "AAAA", 300, ["2001:db8:1::10"]],
+    ["www", "A", 300, ["192.0.2.10"]],
+    ["www", "AAAA", 300, ["2001:db8:1::10"]],
+    ["@", "HTTPS", 300, ["1 . alpn=h2,h3"]],
+  ]);
+  add(73 * day, "admin", "cli", "ns1", [
+    ["@", "MX", 3600, ["10 mx1.example.net.", "20 mx2.example.net."]],
+    ["mx1", "A", 3600, ["192.0.2.25"]],
+    ["mx2", "A", 3600, ["198.51.100.25"]],
+    ["@", "TXT", 3600, ['"v=spf1 mx -all"']],
+    ["_dmarc", "TXT", 3600, ['"v=DMARC1; p=quarantine; rua=mailto:postmaster@example.net"']],
+    [
+      "s1._domainkey",
+      "TXT",
+      3600,
+      [`"v=DKIM1; k=ed25519; p=${fakeHex("dkim", 44)}" "; n=simulated key"`],
+    ],
+  ]);
+  add(60 * day, "admin", "web", "ns2", [
+    ["@", "CAA", 3600, ['0 issue "ca.example.org"', '0 iodef "mailto:security@example.net"']],
+    ["_443._tcp.www", "TLSA", 3600, [`3 1 1 ${fakeHex("tlsa", 64)}`]],
+    ["ssh", "A", 3600, ["192.0.2.22"]],
+    ["ssh", "SSHFP", 3600, [`4 2 ${fakeHex("sshfp", 64)}`]],
+    ["_sip._tcp", "SRV", 3600, ["10 60 5060 sip1.example.net.", "20 40 5060 sip2.example.net."]],
+    ["sip1", "A", 3600, ["192.0.2.60"]],
+    ["sip2", "A", 3600, ["198.51.100.60"]],
+  ]);
+  add(41 * day, "editor", "web", "ns1", [
+    ["docs", "CNAME", 3600, ["www.example.net."]],
+    ["status", "CNAME", 300, ["status.example.org."]],
+    ["lab", "NS", 3600, ["ns1.lab.example.net.", "ns2.lab.example.net."]],
+    ["lab", "DS", 3600, [`40211 13 2 ${fakeHex("lab", 64)}`]],
+    ["ns1.lab", "A", 3600, ["192.0.2.153"]],
+    ["ns2.lab", "A", 3600, ["198.51.100.153"]],
+  ]);
+  add(12 * day, "editor", "web", "ns3", [
+    ["api", "A", 60, ["192.0.2.80"]],
+    ["api", "AAAA", 60, ["2001:db8:1::80", "2001:db8:1::81"]],
+    ["_dns.resolver", "SVCB", 3600, ["1 resolver.example.net. alpn=dot port=853"]],
+    ["resolver", "A", 3600, ["192.0.2.54"]],
+    ["*.apps", "A", 300, ["192.0.2.90"]],
+  ]);
+  // Two servers edited the same name while they could not reach each other (D-0017).
+  add(3 * day, "editor", "api", "ns2", [["blog", "CNAME", 300, ["blogs.example.org."]]]);
+  add(3 * day - 2 * minute, "admin", "web", "ns1", [["blog", "A", 300, ["192.0.2.44"]]]);
+  add(2 * day, "admin", "web", "ns1", [["api", "A", 60, ["192.0.2.80", "192.0.2.81"]]]);
+  // This older batch arrived later, from a server that was apart, and did not win.
+  zone.history.splice(1, 0, {
+    id: "b-late",
+    time: isoAt(-2 * day - minute),
+    author: "editor",
+    origin: "mcp",
+    server: "ns3",
+    changes: [
+      {
+        name: "api",
+        type: "A",
+        before: { ttl: 60, records: ["192.0.2.80"] },
+        after: { ttl: 60, records: ["192.0.2.82"] },
+        applied: false,
+      },
+    ],
+  });
+  add(30 * hour, "certbot-web1", "dns_update", "ns1", [
+    ["_acme-challenge.www", "TXT", 60, [`"${fakeHex("acme", 43)}"`]],
+  ]);
+  add(3 * hour, "editor", "web", "ns1", [
+    ["www", "A", 300, ["192.0.2.10", "192.0.2.11"]],
+    ["@", "A", 300, ["192.0.2.10", "192.0.2.11"]],
+  ]);
+
+  zone.dnssec.state = "active";
+  zone.dnssec.denial = "nsec3";
+  zone.dnssec.keys = [newKey(zone.name, "k1", "active", isoAt(-72 * day))];
+  zone.tsigKeys = [
+    {
+      id: "tsig1",
+      name: "certbot-web1",
+      algorithm: "hmac-sha256",
+      owner: "editor",
+      acme_only: true,
+      acme_name: null,
+      created_at: isoAt(-40 * day),
+      expires_at: null,
+      version: "1",
+    },
+    {
+      id: "tsig2",
+      name: "dhcp-updates",
+      algorithm: "hmac-sha512",
+      owner: "admin",
+      acme_only: false,
+      acme_name: null,
+      created_at: isoAt(-20 * day),
+      expires_at: isoAt(70 * day),
+      version: "1",
+    },
+  ];
+}
+
+function seedOtherZones(state: State): void {
+  const add = (name: string, age: number) =>
+    newZone(state, name, nameservers, contact, {
+      time: isoAt(-age),
+      author: "admin",
+      origin: "web",
+      server: "ns1",
+    });
+
+  const waiting = add("example.org", 5 * day);
+  waiting.dnssec.state = "awaiting_ds";
+  waiting.dnssec.denial = "nsec3";
+  waiting.dnssec.keys = [newKey(waiting.name, "k1", "active", isoAt(-4 * hour))];
+
+  const rolling = add("example.com", 70 * day);
+  Object.assign(rolling.dnssec, {
+    state: "rolling",
+    denial: "nsec3",
+    step: 2,
+    wait_until: isoAt(40 * minute),
+    keys: [
+      newKey(rolling.name, "k1", "being replaced", isoAt(-69 * day)),
+      newKey(rolling.name, "k2", "new", isoAt(-20 * minute)),
+    ],
+  });
+
+  const confirm = add("corp.example.net", 50 * day);
+  Object.assign(confirm.dnssec, {
+    state: "rolling",
+    denial: "nsec",
+    step: 3,
+    keys: [
+      newKey(confirm.name, "k1", "being replaced", isoAt(-49 * day)),
+      newKey(confirm.name, "k2", "new", isoAt(-5 * hour)),
+    ],
+  });
+
+  const leaving = add("old.example.org", 78 * day);
+  leaving.dnssec.state = "disabling";
+  leaving.dnssec.denial = "nsec3";
+  leaving.dnssec.keys = [newKey(leaving.name, "k1", "active", isoAt(-77 * day))];
+
+  const shop = add("shop.example.com", 30 * day);
+  shop.queryLog = { enabled: true, until: null };
+
+  const big = add("big.example.net", 25 * day);
+  applyBatch(
+    state,
+    big,
+    { time: isoAt(-24 * day), author: "admin", origin: "api", server: "ns1" },
+    Array.from({ length: 260 }, (_, i) => ({
+      name: `host-${String(i + 1).padStart(3, "0")}`,
+      type: "A",
+      value: { ttl: 3600, records: [`198.51.100.${String((i % 254) + 1)}`] },
+    })),
+  );
+
+  const reverse = add("2.0.192.in-addr.arpa", 79 * day);
+  applyBatch(
+    state,
+    reverse,
+    { time: isoAt(-78 * day), author: "admin", origin: "web", server: "ns1" },
+    [
+      ["10", "www.example.net."],
+      ["25", "mx1.example.net."],
+      ["53", "ns1.example.net."],
+    ].map(([name = "", target = ""]) => ({
+      name,
+      type: "PTR",
+      value: { ttl: 3600, records: [target] },
+    })),
+  );
+  add("1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa", 79 * day);
+
+  for (let i = 1; i <= 110; i++) {
+    add(`tenant-${String(i).padStart(3, "0")}.example.net`, (i % 60) * day + hour);
+  }
+}
+
+function seedUsers(state: State): void {
+  const add = (
+    username: string,
+    administrator: boolean,
+    permissions: [string, "editor" | "viewer"][],
+    extra: Partial<StoredUser> = {},
+  ) => {
+    state.users.set(username, {
+      username,
+      email: `${username}@example.net`,
+      administrator,
+      active: true,
+      must_change_password: false,
+      created_at: isoAt(-80 * day),
+      last_login_at: isoAt(-5 * hour),
+      version: String(nextVersion(state)),
+      password: simulatedPassword,
+      permissions: permissions.map(([zone, role]) => ({
+        zone,
+        role,
+        version: String(nextVersion(state)),
+      })),
+      tokens: [],
+      ...extra,
+    });
+  };
+  add("admin", true, []);
+  add("editor", false, [
+    ["example.net", "editor"],
+    ["example.org", "viewer"],
+    ["shop.example.com", "editor"],
+    ["2.0.192.in-addr.arpa", "editor"],
+  ]);
+  add("viewer", false, [
+    ["example.net", "viewer"],
+    ["example.org", "viewer"],
+  ]);
+  add("newcomer", false, [], { must_change_password: true, last_login_at: null, email: null });
+  add("former", false, [], { active: false, last_login_at: isoAt(-58 * day) });
+
+  const editor = state.users.get("editor");
+  if (editor) {
+    editor.tokens = [
+      {
+        id: "tok1",
+        name: "deploy-pipeline",
+        role: "editor",
+        zones: ["shop.example.com"],
+        acme_only: false,
+        acme_name: null,
+        created_at: isoAt(-30 * day),
+        expires_at: isoAt(60 * day),
+        last_used_at: isoAt(-12 * minute),
+        version: "1",
+      },
+      {
+        id: "tok2",
+        name: "lego-www",
+        role: "editor",
+        zones: ["example.net"],
+        acme_only: true,
+        acme_name: "www",
+        created_at: isoAt(-90 * day),
+        expires_at: null,
+        last_used_at: isoAt(-6 * day),
+        version: "1",
+      },
+    ];
+  }
+}
+
+function seedServers(state: State): void {
+  const server = (n: number, change: Partial<Server>): Server => ({
+    id: fakeHex(`server${String(n)}`, 16),
+    name: `ns${String(n)}`,
+    self: false,
+    state: "synchronized",
+    addresses: [],
+    software: "0.0.2",
+    connected: true,
+    since: isoAt(-9 * day),
+    last_confirmed_at: isoAt(-2000),
+    pending: 0,
+    lag_ms: 38,
+    warnings: [],
+    version: "1",
+    ...change,
+  });
+  state.servers = [
+    server(1, {
+      self: true,
+      addresses: ["192.0.2.53", "2001:db8:1::53"],
+      lag_ms: null,
+      last_confirmed_at: null,
+    }),
+    server(2, { addresses: ["198.51.100.53", "2001:db8:2::53"] }),
+    server(3, {
+      addresses: ["203.0.113.53"],
+      lag_ms: 112,
+      since: isoAt(-26 * hour),
+      warnings: ["Its clock is 14 seconds ahead of this server. Check its time service."],
+    }),
+    server(4, {
+      name: "ns4-old",
+      addresses: ["203.0.113.99"],
+      state: "delayed",
+      connected: false,
+      since: isoAt(-19 * day),
+      last_confirmed_at: isoAt(-19 * day),
+      pending: 46,
+      lag_ms: null,
+      warnings: [
+        "Not confirming for 19 days: 46 batches and their deletion marks are kept for it. Retire it if it will not return.",
+      ],
+    }),
+  ];
+}
+
+function seedLogs(state: State): void {
+  const audit: [number, string, string, string, string | null][] = [
+    [2 * hour, "admin", "zone.query_log.enable", "shop.example.com", "without an end"],
+    [5 * hour, "admin", "dnssec.roll_key", "corp.example.net", null],
+    [9 * hour, "admin", "user.password_reset", "newcomer", null],
+    [26 * hour, "admin", "user.create", "newcomer", null],
+    [3 * day, "editor", "token.create", "deploy-pipeline", "editor in shop.example.com"],
+    [5 * day, "admin", "zone.create", "example.org", null],
+    [8 * day, "admin", "permission.set", "viewer", "viewer in example.org"],
+    [40 * day, "editor", "tsig_key.create", "certbot-web1", "only _acme-challenge, example.net"],
+    [58 * day, "admin", "user.deactivate", "former", null],
+  ];
+  state.audit = audit.map(([age, account, action, target, detail], i) => ({
+    id: `a${String(i)}`,
+    time: isoAt(-age),
+    account,
+    ip: "192.0.2.200",
+    action,
+    target,
+    detail,
+  }));
+  const routes: [string, string, number][] = [
+    ["GET", "/zones", 200],
+    ["GET", "/zones/example.net/rrsets", 200],
+    ["POST", "/zones/example.net/batches", 200],
+    ["GET", "/zones/example.net/history", 200],
+    ["POST", "/zones/example.net/batches", 412],
+    ["POST", "/session", 401],
+    ["POST", "/session", 200],
+    ["GET", "/zones/example.org/dnssec", 200],
+  ];
+  state.access = Array.from({ length: 130 }, (_, i) => {
+    const [method, route, status] = routes[i % routes.length] ?? ["GET", "/me", 200];
+    return {
+      id: `x${String(i)}`,
+      time: isoAt(-(i * 7 + 1) * minute),
+      account: status === 401 ? null : i % 3 === 0 ? "admin" : "editor",
+      ip: i % 3 === 0 ? "192.0.2.200" : "2001:db8:9::17",
+      method,
+      route,
+      status,
+    };
+  });
+}
+
+export function createState(): State {
+  const state: State = {
+    order: 0,
+    session: null,
+    failures: 0,
+    zones: new Map(),
+    users: new Map(),
+    servers: [],
+    audit: [],
+    access: [],
+    queryLogUntil: null,
+    debugUntil: null,
+  };
+  seedMainZone(state);
+  seedOtherZones(state);
+  seedUsers(state);
+  seedServers(state);
+  seedLogs(state);
+  return state;
+}

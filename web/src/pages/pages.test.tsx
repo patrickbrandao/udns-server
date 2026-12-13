@@ -1,0 +1,344 @@
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { api } from "../api/client";
+import { scenario } from "../mock/scenario";
+import { simulatedPassword } from "../mock/state";
+import { seriousViolations } from "../test/axe";
+import { renderAs } from "../test/render";
+
+const field = (name: string) => screen.findByLabelText(name);
+const button = (name: string | RegExp) => screen.findByRole("button", { name });
+const inDialog = async () => within(await screen.findByRole("dialog"));
+
+describe("every page", () => {
+  it.each([
+    ["admin", "/zones"],
+    ["admin", "/zones/new"],
+    ["admin", "/zones/new-reverse"],
+    ["admin", "/account"],
+    ["admin", "/users"],
+    ["admin", "/users/editor"],
+    ["admin", "/servers"],
+    ["admin", "/logs"],
+    ["admin", "/logs/audit"],
+    ["admin", "/logs/access"],
+    ["viewer", "/zones/example.net"],
+    ["editor", "/zones/example.net/history"],
+    ["admin", "/zones/corp.example.net/dnssec"],
+    ["admin", "/zones/example.net/tsig-keys"],
+    ["admin", "/zones/example.net/settings"],
+  ] as const)("has no serious accessibility problem: %s in %s", async (username, path) => {
+    const { container } = await renderAs(username, path);
+    await waitFor(() => {
+      expect(container.querySelector(".loading")).toBeNull();
+    });
+    expect(await seriousViolations(container)).toEqual([]);
+  });
+
+  it.each([
+    "/zones",
+    "/zones/example.net",
+    "/zones/example.net/dnssec",
+    "/zones/example.net/history",
+    "/zones/example.net/tsig-keys",
+    "/account",
+    "/users",
+    "/users/editor",
+    "/servers",
+    "/logs",
+    "/logs/audit",
+    "/logs/access",
+  ])("explains an error and recovers: %s", async (path) => {
+    scenario.set({ responses: "failing" });
+    const { user } = await renderAs("admin", path);
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "The server could not read its database.",
+    );
+    scenario.set({ responses: "normal" });
+    await user.click(await button("Try again"));
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+  });
+
+  it.each([
+    ["/zones", "There are no zones yet."],
+    ["/zones/example.net", "No record sets."],
+    ["/zones/example.net/history", "No change is kept"],
+    ["/zones/example.net/tsig-keys", "This zone has no TSIG keys."],
+    ["/account", "You have no API tokens."],
+    ["/users", "No accounts."],
+    ["/servers", "No servers."],
+    ["/logs", "No zone is being logged."],
+    ["/logs/audit", "Nothing was recorded yet."],
+    ["/logs/access", "Nothing was recorded yet."],
+  ])("says when there is nothing: %s", async (path, text) => {
+    scenario.set({ responses: "empty" });
+    await renderAs("admin", path);
+    expect(await screen.findByText(text, { exact: false })).toBeDefined();
+  });
+});
+
+describe("zones", () => {
+  it("searches and loads more", async () => {
+    const { user, router } = await renderAs("admin", "/zones");
+    await user.click(await button("Load more"));
+    expect(await screen.findByRole("link", { name: "tenant-110.example.net" })).toBeDefined();
+    await user.type(await field("Find a zone"), "corp");
+    await waitFor(() => {
+      expect(screen.queryByRole("link", { name: "example.net" })).toBeNull();
+    });
+    expect(await screen.findByRole("link", { name: "corp.example.net" })).toBeDefined();
+    expect(router.state.location.search).toBe("?search=corp");
+    await user.type(await field("Find a zone"), "zzz");
+    expect(await screen.findByText(/No zone has/)).toBeDefined();
+  });
+
+  it("offers creation only to administrators", async () => {
+    await renderAs("editor", "/zones");
+    await screen.findByRole("link", { name: "example.net" });
+    expect(screen.queryByRole("link", { name: "New zone" })).toBeNull();
+  });
+
+  it("creates a zone, after explaining what is wrong", async () => {
+    const { user } = await renderAs("admin", "/zones/new");
+    await user.click(await button("Create zone"));
+    expect(screen.getByText("Enter at least one name server.")).toBeDefined();
+    expect(screen.getByText("Enter a contact.")).toBeDefined();
+    await user.type(await field("Zone name"), "example.net");
+    await user.type(await field("Name servers"), "ns1.example.net, ns2.example.net");
+    await user.type(await field("Contact"), "hostmaster@example.net");
+    await user.click(await button("Create zone"));
+    expect(await screen.findByText("The zone example.net already exists.")).toBeDefined();
+    await user.clear(await field("Zone name"));
+    await user.type(await field("Zone name"), "new.example");
+    await user.click(await button("Create zone"));
+    await screen.findByRole("heading", { level: 1, name: "new.example Records" });
+    expect(await screen.findByText(/^ns1.example.net. hostmaster.example.net. /)).toBeDefined();
+  });
+
+  it("creates the reverse zones of a block", async () => {
+    const { user, router } = await renderAs("admin", "/zones/new-reverse");
+    await user.type(await field("Block of addresses"), "198.51.100.1/24");
+    await user.click(await button("Create zone"));
+    expect(screen.getByText(/is not the first address/)).toBeDefined();
+    await user.clear(await field("Block of addresses"));
+    await user.type(await field("Block of addresses"), "198.51.100.0/23");
+    expect(screen.getByText("101.51.198.in-addr.arpa")).toBeDefined();
+    await user.type(await field("Name servers"), "ns1.example.net");
+    await user.type(await field("Contact"), "hostmaster@example.net");
+    await user.click(await button("Create 2 zones"));
+    await screen.findByRole("heading", { level: 1, name: "Zones" });
+    expect(router.state.location.search).toBe("?search=.arpa");
+  });
+
+  it("opens a zone smaller than /24, with a slash in its name", async () => {
+    const { user } = await renderAs("admin", "/zones/new-reverse");
+    await user.type(await field("Block of addresses"), "198.51.100.64/26");
+    expect(screen.getByText("This block is smaller than /24")).toBeDefined();
+    await user.type(await field("Name servers"), "ns1.example.net");
+    await user.type(await field("Contact"), "hostmaster@example.net");
+    await user.click(await button("Create zone"));
+    const name = "64/26.100.51.198.in-addr.arpa";
+    await screen.findByRole("heading", { level: 1, name: `${name} Records` });
+    await user.click(await screen.findByRole("link", { name: "History" }));
+    await screen.findByRole("heading", { level: 1, name: `${name} History` });
+  });
+
+  it("stops at the first reverse zone that fails and says how many were created", async () => {
+    const { user } = await renderAs("admin", "/zones/new-reverse");
+    await user.type(await field("Block of addresses"), "192.0.0.0/22");
+    await user.type(await field("Name servers"), "ns1.example.net");
+    await user.type(await field("Contact"), "hostmaster@example.net");
+    await user.click(await button("Create 4 zones"));
+    expect(await screen.findByText("Created 2 of 4 zones, then it stopped")).toBeDefined();
+  });
+});
+
+describe("account", () => {
+  it("creates a token, shows it once and revokes it", async () => {
+    const { user } = await renderAs("editor", "/account");
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    await user.click(await button("New token"));
+    let dialog = await inDialog();
+    await user.type(dialog.getByLabelText("Name"), "deploy-pipeline");
+    await user.click(dialog.getByRole("button", { name: "Create token" }));
+    expect(dialog.getByText("Enter at least one zone.")).toBeDefined();
+    await user.type(dialog.getByLabelText("Zone names"), "example.net");
+    await user.selectOptions(dialog.getByLabelText("Role"), "editor");
+    await user.click(dialog.getByLabelText("Only ACME challenges"));
+    await user.type(dialog.getByLabelText("At or below the name"), "www");
+    await user.click(dialog.getByRole("button", { name: "Create token" }));
+    await dialog.findByText("You already have a token with this name.");
+    await user.clear(dialog.getByLabelText("Name"));
+    await user.type(dialog.getByLabelText("Name"), "lego");
+    await user.click(dialog.getByRole("button", { name: "Create token" }));
+
+    dialog = within(await screen.findByRole("dialog", { name: "Token lego created" }));
+    await user.click(dialog.getByRole("button", { name: "Copy token" }));
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^simulated-/));
+    await user.click(dialog.getByRole("button", { name: "I have copied it" }));
+    expect(screen.queryByText(/^simulated-/)).toBeNull();
+
+    await user.click(await button("Revoke lego"));
+    await user.click((await inDialog()).getByRole("button", { name: "Revoke token" }));
+    await waitFor(() => {
+      expect(screen.queryByText("lego")).toBeNull();
+    });
+  });
+
+  it("offers a viewer only reading tokens", async () => {
+    const { user } = await renderAs("viewer", "/account");
+    await user.click(await button("New token"));
+    const roles = within((await inDialog()).getByLabelText("Role")).getAllByRole("option");
+    expect(roles.map((o) => o.textContent)).toEqual(["Viewer: only reads"]);
+  });
+});
+
+describe("accounts", () => {
+  it("creates an account and gives it a zone", async () => {
+    const { user } = await renderAs("admin", "/users");
+    await user.click(await button("New account"));
+    const dialog = await inDialog();
+    await user.type(dialog.getByLabelText("User name"), "Grace");
+    await user.type(dialog.getByLabelText("Temporary password"), "short");
+    await user.click(dialog.getByRole("button", { name: "Create account" }));
+    await dialog.findByText("A password has from 12 to 128 characters.");
+    await user.type(dialog.getByLabelText("Temporary password"), " but now longer");
+    await user.click(dialog.getByRole("button", { name: "Create account" }));
+
+    await screen.findByRole("heading", { level: 1, name: "Account grace" });
+    await user.click(await button("Give access"));
+    expect(screen.getByText("Enter the name of a zone.")).toBeDefined();
+    await user.type(await field("Give access to the zone"), "nothing.example");
+    await user.click(await button("Give access"));
+    await screen.findByText("There is no zone nothing.example.");
+    await user.clear(await field("Give access to the zone"));
+    await user.type(await field("Give access to the zone"), "example.net");
+    await user.click(await button("Give access"));
+    await user.click(await button("Make editor in example.net"));
+    await user.click(await button("Make viewer in example.net"));
+    await user.click(await button("Remove access to example.net"));
+    expect(await screen.findByText(/This account reaches no zone yet/)).toBeDefined();
+  });
+
+  it("resets, deactivates and deletes an account", async () => {
+    const { user, router } = await renderAs("admin", "/users/viewer");
+    await user.click(await button("Reset password…"));
+    const reset = await inDialog();
+    await user.type(reset.getByLabelText("Temporary password"), "viewer-12345678");
+    await user.click(reset.getByRole("button", { name: "Reset password" }));
+    await reset.findByText("The password cannot contain the user name.");
+    await user.clear(reset.getByLabelText("Temporary password"));
+    await user.type(reset.getByLabelText("Temporary password"), "another phrase");
+    await user.click(reset.getByRole("button", { name: "Reset password" }));
+    await screen.findByText("Password of viewer reset.");
+    await user.click(await button("Deactivate"));
+    await button("Activate");
+    await user.click(await button("Delete account…"));
+    const dialog = await inDialog();
+    await user.type(dialog.getByLabelText("Type viewer to confirm"), "viewer");
+    await user.click(dialog.getByRole("button", { name: "Delete account" }));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/users");
+    });
+  });
+
+  it("keeps the last administrator and shows why", async () => {
+    const { user } = await renderAs("admin", "/users/admin");
+    expect(screen.queryByRole("button", { name: "Deactivate" })).toBeNull();
+    await user.click(await field("Administrator"));
+    await user.click(await button("Save"));
+    expect(await screen.findByText(/This is the last active administrator/)).toBeDefined();
+  });
+
+  it("shows the current value beside what was typed when somebody else saved first", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    const email = await field("Email");
+    await user.clear(email);
+    await user.type(email, "mine@example.net");
+    const stored = await api.user("viewer", new AbortController().signal);
+    await api.updateUser(stored, { email: "theirs@example.net" });
+    await user.click(await button("Save"));
+    await user.click(await button("Read the current values"));
+    await screen.findByText("Current value on the server: theirs@example.net");
+    expect((await field("Email")).getAttribute("value")).toBe("mine@example.net");
+    await user.click(await button("Save"));
+    expect(await screen.findByText("Account viewer saved.")).toBeDefined();
+  });
+
+  it("says when the account does not exist", async () => {
+    await renderAs("admin", "/users/nobody");
+    await screen.findByRole("heading", { level: 1, name: "Account not found" });
+  });
+});
+
+describe("servers", () => {
+  it("retires a server only after its name is typed", async () => {
+    const { user } = await renderAs("admin", "/servers");
+    await user.click(await button("Retire ns4-old"));
+    const dialog = await inDialog();
+    await user.type(dialog.getByRole("textbox"), "ns4");
+    await user.click(dialog.getByRole("button", { name: "Retire server" }));
+    expect(dialog.getByText("Type ns4-old exactly to continue.")).toBeDefined();
+    await user.type(dialog.getByRole("textbox"), "-old");
+    await user.click(dialog.getByRole("button", { name: "Retire server" }));
+    await waitFor(() => {
+      expect(screen.queryByText("ns4-old")).toBeNull();
+    });
+  });
+
+  it.each([
+    ["isolated", /ns1 is isolated/],
+    ["delayed", /ns1 is delayed/],
+    ["partial", /ns1 reaches 2 of the other 3/],
+    ["waiting", /still making its first copy/],
+  ] as const)("warns every account when the server is %s", async (state, text) => {
+    scenario.set({ server: state });
+    await renderAs("viewer", "/zones");
+    expect(await screen.findByText(text)).toBeDefined();
+    expect(screen.queryByRole("link", { name: "See the servers" })).toBeNull();
+  });
+});
+
+describe("logs", () => {
+  it("turns query logging and the debug mode on and off, with a warning meanwhile", async () => {
+    const { user } = await renderAs("admin", "/logs");
+    await user.selectOptions(await field("Keep debug mode on for"), "72");
+    await user.click(await button("Turn debug mode on"));
+    expect(await screen.findByText(/Debug mode is on until/)).toBeDefined();
+    await user.click(await button("Turn debug mode off"));
+    await button("Turn debug mode on");
+    await user.click(await button("Turn query logging on"));
+    expect(await screen.findByText(/Every query to this server is being logged/)).toBeDefined();
+  });
+
+  it.each(["/logs/audit", "/logs/access"])("filters %s by account", async (path) => {
+    const { user } = await renderAs("admin", path);
+    await screen.findByRole("table");
+    await user.type(await field("Account"), "nobody");
+    expect(await screen.findByText("Nothing was recorded for this account.")).toBeDefined();
+  });
+});
+
+describe("prototype controls", () => {
+  it("change the server state on the page at once", async () => {
+    const { user } = await renderAs("admin", "/servers");
+    await user.click(await button("Prototype controls"));
+    await user.selectOptions(await field("State of this server"), "isolated");
+    expect(await screen.findByText(/ns1 is isolated/)).toBeDefined();
+    await user.selectOptions(await field("Answers of the API"), "failing");
+    expect(await screen.findByText("Could not load servers")).toBeDefined();
+  });
+
+  it("show the loading state while the answers are slow", async () => {
+    await api.login("admin", simulatedPassword);
+    const { user } = await renderAs("admin", "/zones");
+    await screen.findByRole("table");
+    act(() => {
+      scenario.set({ responses: "slow" });
+    });
+    await user.click(screen.getByRole("link", { name: "Accounts" }));
+    expect(await screen.findByText("Loading accounts…")).toBeDefined();
+  });
+});

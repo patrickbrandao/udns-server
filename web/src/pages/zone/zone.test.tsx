@@ -1,0 +1,352 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { scenario } from "../../mock/scenario";
+import { seriousViolations } from "../../test/axe";
+import { renderAs } from "../../test/render";
+
+const button = (name: string | RegExp) => screen.findByRole("button", { name });
+const inDialog = async (name?: string) =>
+  within(await screen.findByRole("dialog", name === undefined ? {} : { name }));
+const row = (name: string) => {
+  const found = screen.getByRole("checkbox", { name: `Select ${name}` }).closest("tr");
+  if (found === null) throw new Error(`no row ${name}`);
+  return within(found);
+};
+
+describe("records", () => {
+  it("shows a reader the records, the inactive ones with the reason, and no action", async () => {
+    await renderAs("viewer", "/zones/example.net");
+    expect(await screen.findByText(/A at this name was saved later/)).toBeDefined();
+    expect(screen.queryByRole("button", { name: /Edit|Delete|Add/ })).toBeNull();
+    expect(screen.queryByRole("link", { name: /TSIG|Settings/ })).toBeNull();
+  });
+
+  it("filters by name, type and state", async () => {
+    const { user, router } = await renderAs("editor", "/zones/example.net?type=MX");
+    await screen.findByText("10 mx1.example.net.");
+    expect(screen.queryByText("status.example.org.")).toBeNull();
+    await user.selectOptions(screen.getByLabelText("Type"), "");
+    await user.click(screen.getByLabelText("Only inactive (1)"));
+    await screen.findByText("1 in total.");
+    await user.click(screen.getByLabelText("Only inactive (1)"));
+    await user.type(screen.getByLabelText("Name"), "zzz");
+    await screen.findByText("No record set matches this filter.");
+    expect(router.state.location.search).toBe("?name=zzz");
+  });
+
+  it("saves several changes as one batch", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net");
+    await user.click(await button("Delete status CNAME"));
+    expect(row("status CNAME").getByText("To be deleted")).toBeDefined();
+
+    await user.click(await button("Edit @ MX"));
+    let dialog = await inDialog("Edit @ MX");
+    const [preference] = dialog.getAllByLabelText("Preference");
+    if (!preference) throw new Error("no field");
+    await user.clear(preference);
+    await user.type(preference, "5");
+    await user.click(dialog.getByRole("button", { name: "Remove record 2" }));
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    await user.click(await button("Add record set"));
+    dialog = await inDialog("New record set");
+    await user.type(dialog.getByLabelText("Name"), "mail");
+    await user.selectOptions(dialog.getByLabelText("Type"), "CNAME");
+    await user.type(dialog.getByLabelText("Target"), "www");
+    expect(dialog.getByText("Means www.example.net.")).toBeDefined();
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+
+    expect(await screen.findByText("3 pending changes")).toBeDefined();
+    await user.click(await button("Review"));
+    dialog = await inDialog("Review pending changes");
+    expect(dialog.getByText("5 mx1.example.net.")).toBeDefined();
+    await user.click(dialog.getByRole("button", { name: "Save 3 changes" }));
+    expect(await screen.findByText("3 changes saved.")).toBeDefined();
+    await waitFor(() => {
+      expect(row("mail CNAME").getByText("www.example.net.")).toBeDefined();
+    });
+    expect(screen.queryByRole("button", { name: "Edit status CNAME" })).toBeNull();
+  });
+
+  it("shows the current value beside the typed one when somebody else saved first", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net");
+    await user.click(await button("Edit www A"));
+    let dialog = await inDialog();
+    await user.clear(dialog.getByLabelText("TTL"));
+    await user.type(dialog.getByLabelText("TTL"), "120");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    await user.click(await button("Delete docs CNAME"));
+    scenario.set({ conflictNext: true });
+    await user.click(await button("Save changes"));
+
+    dialog = await inDialog("Review pending changes");
+    expect(dialog.getByText("2 changes need a decision. Your values are kept.")).toBeDefined();
+    const mine = within(dialog.getByRole("region", { name: "Your value of www A" }));
+    const theirs = within(dialog.getByRole("region", { name: "Current value of www A" }));
+    expect(mine.getByText(/TTL 120/)).toBeDefined();
+    expect(theirs.getByText(/TTL 900/)).toBeDefined();
+    expect(await seriousViolations(document.body)).toEqual([]);
+
+    await user.click(dialog.getByRole("button", { name: "Keep the current value of docs CNAME" }));
+    await user.click(mine.getByRole("button", { name: "Edit your value of www A" }));
+    dialog = await inDialog("Edit www A");
+    expect(dialog.getByText(/saved by maria/)).toBeDefined();
+    expect(dialog.getByLabelText("TTL").getAttribute("value")).toBe("120");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    dialog = await inDialog("Review pending changes");
+    await user.click(dialog.getByRole("button", { name: "Save 1 change" }));
+    expect(await screen.findByText("1 change saved.")).toBeDefined();
+  });
+
+  it("keeps the changes when the zone would not be valid, and says which one is wrong", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net");
+    await user.click(await button("Add record set"));
+    const form = await inDialog();
+    await user.type(form.getByLabelText("Name"), "docs");
+    await user.type(form.getByLabelText("IPv4 address"), "192.0.2.7");
+    await user.click(form.getByRole("button", { name: "Add to pending changes" }));
+    await user.click(await button("Save changes"));
+    const dialog = await inDialog("Review pending changes");
+    expect(dialog.getByText("Nothing was saved")).toBeDefined();
+    expect(dialog.getByText(/cannot have CNAME and A/)).toBeDefined();
+    await user.click(dialog.getByRole("button", { name: "Undo the change to docs A" }));
+    expect(dialog.getByText("There are no pending changes.")).toBeDefined();
+  });
+
+  it("explains the fields that are wrong in the form", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net");
+    await user.click(await button("Add record set"));
+    const dialog = await inDialog();
+    await user.type(dialog.getByLabelText("Name"), "www");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(dialog.getByText(/www already has A records/)).toBeDefined();
+    expect(dialog.getByText("IPv4 address is required.")).toBeDefined();
+    await user.clear(dialog.getByLabelText("Name"));
+    await user.type(dialog.getByLabelText("Name"), "www.example.org.");
+    await user.click(dialog.getByRole("button", { name: "Add another record" }));
+    for (const input of dialog.getAllByLabelText("IPv4 address")) {
+      await user.type(input, "192.0.2.1");
+    }
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(dialog.getByText("This name is outside example.net.")).toBeDefined();
+    await user.clear(dialog.getByLabelText("Name"));
+    await user.type(dialog.getByLabelText("Name"), "new");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(dialog.getByText("The same record appears twice.")).toBeDefined();
+  });
+
+  it("edits the records as text", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net");
+    await user.click(await button("Edit @ MX"));
+    const dialog = await inDialog();
+    await user.click(dialog.getByLabelText("Edit as text"));
+    const text = dialog.getByLabelText<HTMLTextAreaElement>("One record per line");
+    expect(text.value).toBe("10 mx1.example.net.\n20 mx2.example.net.");
+    await user.clear(text);
+    await user.type(text, "10");
+    await user.click(dialog.getByLabelText("Edit as text"));
+    expect(dialog.getByText("Record 1: it is incomplete.")).toBeDefined();
+    await user.type(text, " mx1{Enter}30 mx3.example.org.");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(await screen.findByText("30 mx3.example.org.")).toBeDefined();
+    expect(row("@ MX").getByText("10 mx1.example.net.")).toBeDefined();
+  });
+
+  it("changes several sets at once and undoes them", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=api");
+    await user.click(await screen.findByRole("checkbox", { name: "Select api A" }));
+    await user.click(screen.getByRole("checkbox", { name: "Select api AAAA" }));
+    await user.click(await button("Change TTL"));
+    const dialog = await inDialog();
+    await user.clear(dialog.getByLabelText("New TTL of 2 record sets"));
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    expect(dialog.getByText(/The TTL is a number/)).toBeDefined();
+    await user.type(dialog.getByLabelText("New TTL of 2 record sets"), "600");
+    await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    await screen.findByText("2 pending changes");
+    await user.click(await button("Undo the change to api A"));
+    await screen.findByText("1 pending change");
+    await user.click(screen.getByRole("checkbox", { name: "Select api A" }));
+    await user.click(await button("Delete"));
+    await screen.findByText("2 pending changes");
+    await user.click(await button("Discard all"));
+    expect(screen.queryByRole("region", { name: "Pending changes" })).toBeNull();
+  });
+
+  it("warns that deleting a set makes another active again", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=blog");
+    await user.click(await button("Delete blog A"));
+    expect(screen.getByText(/Active again after it: CNAME/)).toBeDefined();
+    await user.click(await button("Review"));
+    expect((await inDialog()).getByText(/makes another type at this name active/)).toBeDefined();
+  });
+
+  it("asks before leaving the zone with pending changes, but not between its sections", async () => {
+    const { user, router } = await renderAs("editor", "/zones/example.net");
+    await user.click(await button("Delete www AAAA"));
+    await user.click(screen.getByRole("link", { name: "History" }));
+    await screen.findByRole("link", { name: "Records (1 pending)" });
+    await user.click(screen.getByRole("link", { name: "Sign out" }));
+    let dialog = await inDialog("Leave without saving?");
+    await user.click(dialog.getByRole("button", { name: "Stay here" }));
+    expect(router.state.location.pathname).toBe("/zones/example.net/history");
+    await user.click(screen.getByRole("link", { name: "Zones" }));
+    dialog = await inDialog("Leave without saving?");
+    await user.click(dialog.getByRole("button", { name: "Discard and leave" }));
+    await screen.findByRole("heading", { level: 1, name: "Zones" });
+  });
+
+  it("says when the zone does not exist or cannot be seen", async () => {
+    await renderAs("viewer", "/zones/example.com");
+    await screen.findByRole("heading", { level: 1, name: "Zone not found" });
+  });
+});
+
+describe("DNSSEC", () => {
+  it("shows the DS to copy and confirms it", async () => {
+    const { user } = await renderAs("admin", "/zones/example.org/dnssec");
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    await user.click(await button("Copy digest"));
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^[0-9a-f]{64}$/));
+    await user.click(await button("Confirm the DS"));
+    await user.click((await inDialog()).getByRole("button", { name: "The DS is published" }));
+    expect(await screen.findByText("Signed, and the DS is confirmed")).toBeDefined();
+    await user.click(await button("Change the proof of nonexistence"));
+    expect((await inDialog()).getByLabelText<HTMLInputElement>("NSEC").checked).toBe(true);
+    await user.click((await inDialog()).getByRole("button", { name: "Change" }));
+    expect(await screen.findByText(/does not exist: NSEC\./)).toBeDefined();
+  });
+
+  it("guides a key change through the waits", async () => {
+    const { user } = await renderAs("admin", "/zones/example.com/dnssec");
+    expect(await screen.findByText("Changing the key: step 2 of 5")).toBeDefined();
+    expect(screen.queryByText(/New DS/)).toBeNull();
+    await user.click(await button("Prototype controls"));
+    await user.click(await button("End DNSSEC waiting periods"));
+    expect(await screen.findByText(/New DS/)).toBeDefined();
+    await user.click(await button("Confirm the new DS"));
+    const dialog = await inDialog();
+    await user.selectOptions(dialog.getByLabelText("TTL of the DS in the parent zone"), "3600");
+    await user.click(dialog.getByRole("button", { name: "The new DS is published" }));
+    expect(await screen.findByText("Changing the key: step 4 of 5")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Cancel the key change" })).toBeNull();
+  });
+
+  it("signs a zone, and explains a refusal", async () => {
+    const { user } = await renderAs("admin", "/zones/shop.example.com/dnssec");
+    await user.click(await button("Turn DNSSEC on"));
+    const dialog = await inDialog();
+    scenario.set({ responses: "failing" });
+    await user.click(dialog.getByRole("button", { name: "Sign the zone" }));
+    await dialog.findByText("The server could not read its database.");
+    scenario.set({ responses: "normal" });
+    await user.click(dialog.getByRole("button", { name: "Sign the zone" }));
+    expect(await screen.findByText("Signed, waiting for the DS at the registrar")).toBeDefined();
+  });
+
+  it("shows how turning it off works", async () => {
+    const { user } = await renderAs("admin", "/zones/old.example.org/dnssec");
+    await user.click(await button("Confirm that the DS was removed"));
+    await user.click((await inDialog()).getByRole("button", { name: "The DS was removed" }));
+    expect(await screen.findByText(/The signatures are removed after/)).toBeDefined();
+  });
+
+  it("offers no action to an editor", async () => {
+    await renderAs("editor", "/zones/example.net/dnssec");
+    await screen.findByText("Signed, and the DS is confirmed");
+    expect(screen.queryByRole("button", { name: /^(Turn|Change|Confirm|Cancel)/ })).toBeNull();
+  });
+});
+
+describe("history", () => {
+  it("compares with now and restores", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net/history");
+    await user.click(
+      (await screen.findAllByRole("button", { name: /^Show \d+ change/ }))[0] as Element,
+    );
+    await user.click(await button(/^Restore the previous value of www A/));
+    let dialog = await inDialog("Restore a record set");
+    await user.click(await dialog.findByRole("button", { name: "Restore 1 set" }));
+    expect(await screen.findByText("Restored as a new change.")).toBeDefined();
+    await user.click(
+      (await screen.findAllByRole("button", { name: /^Compare with now/ }))[0] as Element,
+    );
+    dialog = await inDialog("Compare with now");
+    expect(await dialog.findByText("192.0.2.11")).toBeDefined();
+  });
+
+  it("refuses to restore what makes the zone invalid, and compares again", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net/history");
+    const undo = await screen.findAllByRole("button", { name: /^Undo this batch/ });
+    await user.click(undo.at(-1) as Element);
+    const dialog = await inDialog("Undo a batch");
+    await user.click(await dialog.findByRole("button", { name: "Restore 2 sets" }));
+    expect(await dialog.findByText("Nothing was restored")).toBeDefined();
+    await user.click(dialog.getByRole("button", { name: "Compare again" }));
+    await waitFor(() => {
+      expect(dialog.queryByText("Nothing was restored")).toBeNull();
+    });
+  });
+
+  it("only lets a reader compare, and marks what another server won", async () => {
+    const { user } = await renderAs("viewer", "/zones/example.net/history");
+    await user.type(await screen.findByLabelText("Changes to the name"), "api");
+    await screen.findByText("3 in total.");
+    expect(screen.getByText("Not applied")).toBeDefined();
+    expect(screen.queryByRole("button", { name: /Undo|Restore/ })).toBeNull();
+    await user.click((await screen.findAllByRole("button", { name: /^Compare/ }))[0] as Element);
+    const dialog = await inDialog();
+    expect(dialog.queryByRole("button", { name: /^Restore/ })).toBeNull();
+  });
+});
+
+describe("TSIG keys", () => {
+  it("creates a key, shows the secret once and deletes it", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net/tsig-keys");
+    await user.click(await button("New key"));
+    const form = await inDialog();
+    await user.click(form.getByRole("button", { name: "Create key" }));
+    await form.findByText("Enter a name.");
+    await user.type(form.getByLabelText("Name"), "web2");
+    await user.selectOptions(form.getByLabelText("Algorithm"), "hmac-sha512");
+    await user.type(form.getByLabelText("At or below the name"), "web2");
+    await user.click(form.getByRole("button", { name: "Create key" }));
+    const secret = await inDialog("Key web2 created");
+    expect(secret.getByText(/^simulated-/)).toBeDefined();
+    await user.click(secret.getByRole("button", { name: "I have copied it" }));
+    await user.click(await button("Delete web2"));
+    await user.click((await inDialog()).getByRole("button", { name: "Delete key" }));
+    expect(await screen.findByText("Key web2 deleted.")).toBeDefined();
+  });
+});
+
+describe("settings", () => {
+  it("turns query logging on, with a warning in the zone", async () => {
+    const { user } = await renderAs("admin", "/zones/example.org/settings");
+    await user.selectOptions(await screen.findByLabelText("For how long"), "72");
+    await user.click(await button("Turn query logging on"));
+    expect(await screen.findByText("The queries to this zone are being logged")).toBeDefined();
+    await user.click(await button("Turn query logging off"));
+    await button("Turn query logging on");
+  });
+
+  it("deletes the zone only with its name typed, even with pending changes", async () => {
+    const { user, router } = await renderAs("admin", "/zones/example.org?type=NS");
+    await user.click(await screen.findByRole("checkbox", { name: "Select @ NS" }));
+    await user.click(await button("Change TTL"));
+    await user.clear((await inDialog()).getByRole("textbox"));
+    await user.type((await inDialog()).getByRole("textbox"), "60{Enter}");
+    await user.click(screen.getByRole("link", { name: "Settings" }));
+    await user.click(await button("Delete zone…"));
+    const dialog = await inDialog("Delete zone");
+    await user.type(dialog.getByRole("textbox"), "example.net");
+    await user.click(dialog.getByRole("button", { name: "Delete zone" }));
+    expect(dialog.getByText("Type example.org exactly to continue.")).toBeDefined();
+    await user.clear(dialog.getByRole("textbox"));
+    await user.type(dialog.getByRole("textbox"), "example.org{Enter}");
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/zones");
+    });
+    expect(await screen.findByText("Zone example.org deleted.")).toBeDefined();
+  });
+});

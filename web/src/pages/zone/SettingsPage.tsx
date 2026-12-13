@@ -1,0 +1,95 @@
+import { useState } from "react";
+import { flushSync } from "react-dom";
+import { useNavigate } from "react-router";
+import { api } from "../../api/client";
+import { useAction } from "../../hooks/useAction";
+import { ActionError } from "../../ui/Async";
+import { Button } from "../../ui/Button";
+import { ConfirmDialog } from "../../ui/ConfirmDialog";
+import { SelectField } from "../../ui/fields";
+import { useNotify } from "../../ui/notifications";
+import { useZone } from "./context";
+
+/** What only administrators change in a zone: query logging and deletion. */
+export function SettingsPage() {
+  const { zone, replace, drafts } = useZone();
+  const navigate = useNavigate();
+  const notify = useNotify();
+  const [hours, setHours] = useState("24");
+  const [deleting, setDeleting] = useState(false);
+  const { enabled } = zone.query_log;
+  const toggle = useAction(async () => {
+    const end = hours === "" ? null : Number(hours);
+    replace(await api.setZoneQueryLog(zone, !enabled, enabled ? null : end));
+    notify(enabled ? "Query logging is off." : "Query logging is on.");
+  });
+
+  return (
+    <div className="stack-wide form-narrow">
+      <section aria-labelledby="query-log">
+        <h2 id="query-log">Query logging</h2>
+        <p>
+          {enabled
+            ? "On for this zone, in every server."
+            : "Off. When on, every server writes each query to this zone in its query log, with the address of who asks."}
+        </p>
+        {!enabled && (
+          <SelectField
+            label="For how long"
+            value={hours}
+            options={[
+              { value: "1", label: "1 hour" },
+              { value: "24", label: "24 hours" },
+              { value: "72", label: "72 hours" },
+              { value: "", label: "Until I turn it off" },
+            ]}
+            onChange={setHours}
+          />
+        )}
+        <ActionError title="Could not change query logging" error={toggle.error} />
+        <p>
+          <Button isPending={toggle.pending} onPress={toggle.run}>
+            {enabled ? "Turn query logging off" : "Turn query logging on"}
+          </Button>
+        </p>
+      </section>
+      <section aria-labelledby="delete-zone">
+        <h2 id="delete-zone">Delete the zone</h2>
+        <p>
+          Every server stops answering for it, and its records, keys and history are lost. Creating
+          it again does not bring them back.
+        </p>
+        <Button
+          look="danger"
+          onPress={() => {
+            setDeleting(true);
+          }}
+        >
+          Delete zone…
+        </Button>
+      </section>
+      {deleting && (
+        <ConfirmDialog
+          title="Delete zone"
+          action="Delete zone"
+          typed={{ label: `Type ${zone.name} to confirm`, value: zone.name }}
+          onClose={() => {
+            setDeleting(false);
+          }}
+          onConfirm={async () => {
+            await api.deleteZone(zone);
+            // Leaving must not ask about changes to a zone that no longer exists.
+            flushSync(drafts.clear);
+            notify(`Zone ${zone.name} deleted.`);
+            await navigate("/zones");
+          }}
+        >
+          <p>
+            <code>{zone.name}</code> and its {zone.rrsets} record sets are deleted from every
+            server. This cannot be undone.
+          </p>
+        </ConfirmDialog>
+      )}
+    </div>
+  );
+}

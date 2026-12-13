@@ -1,0 +1,33 @@
+import { useState } from "react";
+import { Button } from "./Button";
+import { useNotify } from "./notifications";
+
+/** Copies a text. `what` completes the accessible name: "Copy digest". */
+export function CopyButton({ what, text }: { what: string; text: string }) {
+  const notify = useNotify();
+  const [failed, setFailed] = useState(false);
+  return (
+    <>
+      <Button
+        small
+        aria-label={`Copy ${what}`}
+        onPress={() => {
+          // Without HTTPS the browser offers no clipboard.
+          const clipboard = navigator.clipboard as Clipboard | undefined;
+          (clipboard?.writeText(text) ?? Promise.reject(new Error("no clipboard"))).then(
+            () => {
+              setFailed(false);
+              notify(`Copied: ${what}.`);
+            },
+            () => {
+              setFailed(true);
+            },
+          );
+        }}
+      >
+        Copy
+      </Button>
+      {failed && <span role="alert">Select the text and copy it by hand.</span>}
+    </>
+  );
+}

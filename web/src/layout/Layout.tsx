@@ -1,58 +1,70 @@
-import { useEffect, useRef } from "react";
-import { RouterProvider } from "react-aria-components";
-import { NavLink, Outlet, useHref, useLocation, useNavigate } from "react-router";
+import { Link, Navigate, NavLink, Outlet, useLocation } from "react-router";
 import { navItems } from "../navigation";
+import { useSession } from "../session/context";
+import { LoadError, Loading } from "../ui/Async";
+import { SessionExpired } from "./SessionExpired";
+import { StatusBanner } from "./StatusBanner";
+import { StatusProvider } from "./StatusProvider";
 
-/**
- * Frame of every page: skip link, header with the main navigation and the main region.
- * After each navigation, focus moves to the heading of the new page, so that screen
- * readers announce it.
- */
+/** Frame of the pages that need an account: header, main navigation and server state. */
 export function Layout() {
-  const navigate = useNavigate();
-  const { pathname } = useLocation();
-  const mainRef = useRef<HTMLElement>(null);
-  const firstRender = useRef(true);
+  const { account, error, retry, expired } = useSession();
+  const location = useLocation();
 
-  useEffect(() => {
-    if (firstRender.current) {
-      firstRender.current = false;
-      return;
-    }
-    const main = mainRef.current;
-    const heading = main?.querySelector<HTMLElement>("h1");
-    (heading ?? main)?.focus();
-  }, [pathname]);
-
+  if (account === undefined) {
+    return (
+      <main id="main" tabIndex={-1} className="site-main">
+        {error === undefined ? (
+          <Loading what="your account" />
+        ) : (
+          <LoadError what="your account" error={error} onRetry={retry} />
+        )}
+      </main>
+    );
+  }
+  if (account === null) {
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
+  }
+  if (account.must_change_password) {
+    return <Navigate to="/password" replace />;
+  }
   return (
-    <RouterProvider
-      navigate={(to) => {
-        void navigate(to);
-      }}
-      useHref={useHref}
-    >
-      <a className="skip-link" href="#main">
-        Skip to content
-      </a>
+    <StatusProvider>
       <header className="site-header">
-        <NavLink to="/" className="brand" end>
+        <NavLink to="/zones" className="brand">
           udns-server
         </NavLink>
         <nav aria-label="Main">
           <ul className="nav-list">
-            {navItems.map((item) => (
-              <li key={item.to}>
-                <NavLink to={item.to} className="nav-link" end={item.to === "/"}>
-                  {item.label}
-                </NavLink>
-              </li>
-            ))}
+            {navItems
+              .filter((item) => !item.administrator || account.administrator)
+              .map((item) => (
+                <li key={item.to}>
+                  <NavLink to={item.to} className="nav-link">
+                    {item.label}
+                  </NavLink>
+                </li>
+              ))}
           </ul>
         </nav>
+        <div className="site-account">
+          <NavLink
+            to="/account"
+            className="nav-link"
+            aria-label={`Your account, ${account.username}`}
+          >
+            {account.username}
+          </NavLink>
+          <Link to="/sign-out" className="button button-plain button-small">
+            Sign out
+          </Link>
+        </div>
       </header>
-      <main id="main" ref={mainRef} tabIndex={-1} className="site-main">
+      <StatusBanner />
+      <main id="main" tabIndex={-1} className="site-main">
         <Outlet />
       </main>
-    </RouterProvider>
+      {expired && <SessionExpired account={account} />}
+    </StatusProvider>
   );
 }

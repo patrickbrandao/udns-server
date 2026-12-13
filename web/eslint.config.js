@@ -33,7 +33,7 @@ export default defineConfig([
   },
   {
     // Functions passed to page.evaluate run in the browser.
-    files: ["scripts/browser-test.mjs"],
+    files: ["scripts/browser-test.mjs", "scripts/browser/*.mjs"],
     languageOptions: {
       globals: { ...globals.node, ...globals.browser },
     },

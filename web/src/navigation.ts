@@ -4,7 +4,13 @@ export interface NavItem {
   label: string;
   /** Path inside the interface. */
   to: string;
+  /** Only administrators see it: the API refuses these routes to the others (specs/010). */
+  administrator?: boolean;
 }
 
-/** Entries of the main navigation. Each screen of specs/011 adds its entry when it is built. */
-export const navItems: readonly NavItem[] = [{ label: "Overview", to: "/" }];
+export const navItems: readonly NavItem[] = [
+  { label: "Zones", to: "/zones" },
+  { label: "Accounts", to: "/users", administrator: true },
+  { label: "Servers", to: "/servers", administrator: true },
+  { label: "Logs", to: "/logs", administrator: true },
+];
