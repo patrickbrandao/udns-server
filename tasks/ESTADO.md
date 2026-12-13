@@ -11,6 +11,7 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-12: tarefa 062 entregue (39dfc67): os testes de processo confirmam que falam com o próprio filho; o arquivo travado cobra os 5 s da spec e o aviso de perda com a quantidade; chaves que diferem só no meio. No produto, só um comentário.
 - 2026-12-12: tarefa 061 entregue (142004f): os dois testes que falhavam sob carga eram defeito dos testes (FIFO legível por outro processo, pipe dado por cheio pelo prazo, `received` contado antes da fila); uma linha de produto em `internal/log/output.go`. O que disparou as falhas históricas do `StuckFile` não foi confirmado, porque as saídas se perderam.
 - 2026-12-12: tarefa 059 entregue (a6d0c5f): exceção nova no `.dockerignore` passa mudando só ele e `wantDockerignore`; diretiva do Dockerfile com espaço Unicode é recusada; `TestRepositoryFiles` exige o caso dos arquivos reais.
 - 2026-12-12: tarefa 058 entregue (a330338): testes de maiúsculas de qualquer alfabeto e da tabela de vereditos com a chave inteira, e folga de cerca de 9 vezes no `TestLargeRecordStack`. Só testes; nada executado em amd64.
@@ -74,11 +75,10 @@ F0 — Fundação. Próxima versão: 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 060 | revisor | em andamento (instalação do gancho, todos os commits do envio, diagnóstico do autoteste) |
-| 062 | dados | em andamento (lacunas nos testes de log e de processo; achados da 058 e da 061) |
 
 ## Revisões pendentes
 
-Nenhuma em andamento.
+- 062 (commit 39dfc67): revisão em andamento desde 2026-12-12.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
@@ -218,7 +218,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-060 e 062 em andamento; fila: 063 (depois da 060). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+060 em andamento; revisão 062 em andamento; fila: 063 (depois da 060). Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
