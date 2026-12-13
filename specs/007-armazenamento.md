@@ -54,6 +54,9 @@ Regras:
 - Excluir uma zona ou conta torna sem efeito todos os itens dela. Recriá-la não traz de volta os antigos, nem os que
   outro servidor gravar depois sem saber da exclusão: cada alteração leva a versão de criação da zona ou conta que a
   origem conhecia.
+- Uma zona ou conta segue a regra da maior versão: uma exclusão mais nova que a recriação vale, mesmo feita por quem
+  ainda não sabia dela. Entre duas recriações simultâneas, vence a mais nova inteira. Nos dois casos, o histórico mostra o
+  que perdeu e o resultado da gravação avisa, para que se possa restaurar.
 - O nome de uma conta não muda depois de criado.
 
 ### Lote

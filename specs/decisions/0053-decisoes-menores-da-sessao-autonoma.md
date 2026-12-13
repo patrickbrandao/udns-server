@@ -218,9 +218,15 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   nomes conhecidos, o revisor mediu 341 Mbit/s contra uma só rede, com amplificação de 26 vezes. Rever se um resolvedor
   grande for limitado no teste com domínio real.
 - **Reserva e segredo ausente (2026-12-13, tarefa 089):** o banco guarda em reserva a alteração perdedora que uma exclusão
-  atrasada pode tornar vencedora; o resumo para antes do primeiro lote com segredo ausente; duas recriações simultâneas
-  depois de uma exclusão não se juntam, vence a mais nova inteira. Motivo: resultado igual em qualquer ordem de chegada,
-  sem perder segredo. Rever na análise de segurança da F3.
+  atrasada pode tornar vencedora; duas recriações simultâneas depois de uma exclusão não se juntam, vence a mais nova
+  inteira. A reserva sai quando todos os servidores confirmam os lotes até o que a venceu, em no mínimo 7 dias
+  (specs/004). Motivo: resultado igual em qualquer ordem de chegada, sem perder segredo nem guardá-lo sem prazo. Rever na análise de segurança da F3.
+- **Pedido de segredo ausente (2026-12-13, revisão da 089):** o resumo conta todo lote gravado, e os lotes com parte
+  sigilosa ausente vão em uma lista à parte da mensagem `have` (specs/008). Antes, o resumo parava no primeiro deles.
+  Motivo: se o único servidor que tinha o segredo se perde, o resumo ficaria preso para sempre, com reenvio de todos os
+  lotes seguintes a cada conexão, limpeza parada e estado nunca "Sincronizado". Rever nos testes da F3.
+- **Exclusão mais nova que a recriação (2026-12-13, revisão da 089):** vale a maior versão, mesmo de quem não sabia da
+  recriação (specs/007). Motivo: é a regra geral de D-0009, e o histórico permite restaurar. Rever se ocorrer na prática.
 - **Conciliação (2026-12-13, revisão da 076):** três regras novas em specs/007. Versão mais de 24 horas à frente do relógio
   local espera, em vez de ser aceita. Item de zona ou conta leva a versão de criação do dono, para não valer na recriada.
   Lote repassado sem o segredo diz isso. Motivos: um servidor com defeito prenderia o grupo; um token antigo autenticaria
@@ -250,6 +256,9 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   é aceito em SVCB e HTTPS (RFC 9848), por ser comum em zonas reais, e outros parâmetros fora da RFC 9460 só pelo número
   (`key7`); SVCB e HTTPS em modo alias com parâmetros são recusados; a RFC 6594 entra no núcleo por causa do SHA-256 de SSHFP. Registros de um conjunto ficam em ordem canônica.
   Revisar se uma zona real for recusada por isso.
+- **Corpus de fuzzing do revisor (2026-12-13, revisão da 079):** o papel `revisor` pode acrescentar entradas em
+  `internal/**/testdata/fuzz/`, mesmo em pasta de outro papel. Motivo: são dados de teste, e o Go exige esse lugar. O
+  código do produto continua fora do alcance dele. Revisar se o corpus passar de alguns megabytes.
 
 ## Motivo
 

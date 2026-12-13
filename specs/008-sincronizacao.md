@@ -78,9 +78,16 @@ versão inválida, e tipo de item ou operação desconhecidos. O conteúdo da zo
 identidade do próprio servidor e sequência que ele não criou indica identidade duplicada ou cópia antiga restaurada, e
 gera erro próprio.
 
-O resumo para antes do primeiro lote cuja parte sigilosa falta, para que outro servidor o reenvie inteiro. Por isso, o
-resumo diz o que falta enviar, e não prova que o servidor não tem um lote. A cópia completa leva as versões de criação, a
-marca de segredo ausente e a reserva ([007](007-armazenamento.md)).
+O resumo conta todo lote gravado, mesmo aquele cuja parte sigilosa falta. Os lotes com parte sigilosa ausente vão em uma
+lista à parte, o pedido de reenvio, junto com o resumo. Quem tem a parte sigilosa envia o lote inteiro de novo, uma vez por
+conexão; quem não a tem ignora o pedido. Um pedido sem resposta não atrasa os outros lotes nem muda o estado do servidor,
+mas fica visível: a interface e as métricas mostram quantos itens esperam a parte sigilosa, e um administrador resolve
+informando uma nova.
+
+A cópia completa leva as versões de criação, a marca de segredo ausente e a reserva ([007](007-armazenamento.md)).
+
+Um lote pode precisar esperar por ter versão muito à frente do relógio local, seja qual for a origem: o relógio lógico
+leva a versão adiantada de um servidor para os lotes dos outros. A espera de uma origem não atrasa as demais.
 
 Um lote é aplicado em uma transação, mas um item dele pode perder para uma versão mais nova do mesmo item. Isso
 aparece no histórico.
@@ -122,7 +129,7 @@ Mensagens em JSON UTF-8, cada uma precedida do tamanho em 4 bytes, com limite de
 |---|---|
 | `hello` | versões do protocolo, identidade do grupo e do servidor, versão do software, hora |
 | `auth` | HMAC da sessão |
-| `have` | resumo: maior sequência por origem |
+| `have` | resumo (maior sequência por origem) e lotes com parte sigilosa ausente |
 | `batch` | um lote |
 | `snapshot` | parte de uma cópia completa, com marca de início e de fim |
 | `ping` | hora local |

@@ -79,7 +79,8 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
   1000 conexões no total e 50 por origem. A origem é um endereço IPv4 ou uma rede IPv6 /56. No limite total, sai a
   conexão há mais tempo sem uso. Os buffers de todas as conexões somam até 8 MB, e cada uma tem até 16 consultas
   pendentes. Uma conexão conta nos limites até o sistema operacional não guardar mais nada dela: fechar não deixa
-  resposta não lida fora das contas.
+  resposta não lida fora das contas. Ficam fora só os registros sem dados que o sistema guarda de conexões encerradas:
+  10 s se o cliente não fecha o seu lado, 60 s (TIME-WAIT) se fecha.
 - Mensagem UDP acima de 1232 bytes, ou malformada em TCP, recebe FORMERR; em TCP, a conexão é encerrada.
 - `0.0.0.0` e `[::]` valem só para a própria família; sem endereço, como em `:53`, valem as duas.
 

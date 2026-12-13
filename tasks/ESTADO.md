@@ -11,6 +11,8 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 095 entregue (f9c6db8): referência por TCP leva todo conjunto de glue que couber, com o tamanho calculado antes de escrever (de 594 para 3,7 ms no pior caso); conexão que o cliente não fecha some em 10 s; testes com as lacunas das três revisões. A zona de 50 mil conjuntos na pior forma fica em cerca de 0,3 s de CPU, sem otimização: está em `docs/dns.md`.
+- 2026-12-13: tarefa 093 entregue (e44ca65): texto livre da API tem tipo próprio e sai com os caracteres invisíveis à mostra; texto digitado não se perde ao voltar; avisos cabem em 320x568. Navegadores a partir de Chrome 112, Firefox 116 e Safari 17 (Firefox e Safari não testados). Para a F2: os tipos gerados do `openapi.yaml` mantêm `Untrusted` nos textos livres.
 - 2026-12-13: tarefa 085 entregue (551647b): banco com versão de formato desconhecida é recusado no início, sem mudar o arquivo; espera pela trava termina com o contexto; operação nova durante `Close` recebe `ErrClosed` na hora; a exclusão que reativa um conjunto com problema leva a culpa e diz a saída. Os testes agora provam a transação de resultado desconhecido, com o `fsync` falhando por seccomp.
 - 2026-12-13: tarefa 079 entregue (9f8233d): `make compare` (BIND 9.20.30, Knot 3.4.6 e NSD 4.12.0, 16.560 perguntas) e `make fuzz` (13 alvos, 15 minutos ao todo), dentro do `make check-full`, que passa a levar cerca de 37 minutos. Nenhum defeito do produto achado. 4.986 diferenças, todas explicadas em `test/compare/accepted.go`. 12 defeitos plantados, todos acusados.
 - 2026-12-13: tarefa 091 entregue (fb0f226): testes que fixam o trabalho igual e a comparação do MAC, sem medir tempo; aviso sobre o dnspython em `docs/dns.md`.
@@ -106,20 +108,22 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 080 | revisor | em andamento (interrupção da gravação; `Makefile`, `scripts/` existentes e `docs/development.md` só depois da 094) |
-| 093 | web | em andamento (ajustes da interface) |
 | 094 | revisor | em andamento (ajustes dos caches) |
-| 095 | dns | em andamento (ajustes finais do DNS na F1) |
 
 ## Revisões pendentes
 
+- 095 (commit f9c6db8): revisão em andamento desde 2026-12-13.
+- 093 (commit e44ca65): revisão em andamento desde 2026-12-13.
 - 085 (commit 551647b): revisão em andamento desde 2026-12-13.
-- 079 (commit 9f8233d): revisão em andamento desde 2026-12-13.
-- 089 (commit b426b52): revisão em andamento desde 2026-12-13.
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
 - **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 089: aprovada com 2 médios e 7 baixos (tarefa 097). Modelo próprio do revisor: 4.500 histórias aleatórias de 3 a 5 servidores, 1.024 delas com perda definitiva de um servidor, todas convergentes; 15 mutações, todas mortas; o segredo não apareceu em 311 KB de textos gerados nem nos arquivos do banco. O médio principal: o resumo parava para sempre se o único servidor com um segredo se perdesse; a regra de specs/008 mudou (D-0053).
+
+Revisão da 079: aprovada com 3 médios e 7 baixos, todos do teste (tarefa 096). Nenhum defeito do produto, e nenhuma exceção em que o erro seja nosso (RFCs conferidas de memória). De 12 defeitos plantados, 7 passaram: transporte TCP, limite de tamanho errado em 1 byte, seção adicional, letras e respostas só com cabeçalho. O fuzzing não mede memória.
 
 Revisão da 091: aprovada com 3 baixos (tarefa 095). 32 mutações: só escaparam uma chave falsa com hash mais barato e uma comparação com desvio deliberado.
 
@@ -326,7 +330,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em paralelo: 080 e 094 (revisor), 093 (web) e 095 (dns). A 094 vem antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em paralelo: 080 e 094 (revisor). Depois da revisão da 085, a 097 (dados); depois de 080 e 094, a 096 (revisor). A 094 vem antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -361,7 +365,9 @@ Levantado pela 078. A tarefa do `openapi.yaml` decide cada ponto, como decisão 
 - Alarme de identidade duplicada e de cópia antiga restaurada (specs/008 e specs/015).
 - Transmitir `Created` e `PrivateOmitted`, e serializar a parte sigilosa de propósito: o JSON dela a esconde e se recusa a
   lê-la. A cópia completa leva criações, marca de segredo ausente e reserva.
-- A limpeza por prazo não apaga o lote em que `Received` parou, nem o que está na reserva e ainda pode valer.
+- A limpeza por prazo não apaga o lote que um servidor da lista ainda pede por segredo ausente, nem o que está na reserva e
+  ainda pode valer (prazo em specs/004). Só esses lotes ficam; os seguintes são apagados.
+- O pedido de segredo ausente é atendido uma vez por lote e por conexão: sem isso, vira laço de reenvio.
 - Lote adiado por versão à frente (`Result.Ahead`, `ErrTooFarAhead`): tentar de novo e avisar.
 
 ## Para a F3: DNS UPDATE com TSIG (da 072)
