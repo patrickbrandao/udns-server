@@ -11,6 +11,7 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 078 entregue (6aab37b): protótipo de todas as telas da specs/011 com dados simulados; primeiro acesso de 165 KB; 194 testes e 11 fluxos no navegador, sem falha de acessibilidade acusada.
 - 2026-12-13: tarefa 071 entregue (6b70c96): 20 tipos de registro em texto e em binário, conjuntos e forma canônica para o DNSSEC. Para a F2: a interface põe aspas em TXT e mostra o nome completo quando o digitado não termina em ponto.
 - 2026-12-13: tarefa 070 entregue (f2b783e): mensagens DNS e EDNS(0), sem alocação na escrita e uma na leitura; cerca de 82 milhões de execuções de fuzzing sem falha.
 - 2026-12-13: tarefa 075 entregue (d6fee92): banco SQLite com migrações, chave mestra e trava da pasta. Nada o abre ainda: a ligação com `serve` (e o registro de `Warnings()`) é da F2, papel `api`.
@@ -87,14 +88,16 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 | 069 | revisor | em andamento (caches da verificação; prioridade) |
 | 082 | dns | em andamento (leitura de mensagens hostis; segurança) |
 | 081 | dados | em andamento (devolve a 075, revertida, com as correções da revisão; prioridade máxima) |
-| 078 | web | em andamento (protótipo da interface) |
+| 072 | dns | em andamento (TSIG) |
 
 ## Revisões pendentes
 
-- 071 (commit 6b70c96): revisão em andamento desde 2026-12-13.
+- 078 (commit 6aab37b): revisão em andamento desde 2026-12-13.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 071: aprovada com 7 achados baixos e 4 lacunas de teste (tarefa 083, depois da 082; o dos tipos sem nome na tabela foi aceito, porque só o servidor gera esses registros). 9.301 registros com binário idêntico ao de uma biblioteca independente, usada fora do projeto; 2.467 assinaturas verificadas sobre a forma canônica; 3,5 milhões de execuções de fuzzing; `make check` passou em `6b70c96`.
 
 Revisão da 070: aprovada com 3 médios e 3 baixos (tarefa 082, que vem antes da 074 e da 073). Os médios: custo de CPU da leitura de mensagem hostil (13,8 ms em 64 KB), pânico em `Records` se o buffer mudar depois de `Unpack` e testes lentos. Passaram: 48 casos de conformidade, fuzzing próprio (4,6 milhões de execuções), troca com `dig` e com o resolvedor do sistema, 41 de 50 mutações e `make check` em `f2b783e`.
 
@@ -265,7 +268,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Prioridade: 069 (caches). Em paralelo: 078 (web), 081 (dados, prioridade máxima) e 082 (dns, segurança da leitura), que libera 073 e 074. Na próxima vaga: 072; as demais (073, 076, 077, 079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Prioridade: 069 (caches). Em paralelo: 072 (dns, TSIG), 081 (dados, prioridade máxima) e 082 (dns, segurança da leitura), que libera 074 e 083; a 083 libera 073 e 076. Na próxima vaga: a primeira que ficar livre; as demais (073, 076, 077, 079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -274,6 +277,24 @@ depois do commit estar no `origin/main`.
 Exemplos copiados de relatórios para `tasks/` não podem ter valores com cara de segredo (o gitleaks barra o envio, como deve): usar `<M>`.
 
 Máquina compartilhada: não pedir laços de carga aos agentes; cada agente usa uma subpasta própria no scratchpad (um revisor apagou pastas de nome genérico na raiz); com load acima de ~45 os envios ficam lentos.
+
+## Para a F2: o que a interface pede e a specs/009 não diz
+
+Levantado pela 078. A tarefa do `openapi.yaml` decide cada ponto, como decisão provisória.
+
+1. `GET /status` para todos os papéis (servidor, pendências, fim do debug); a consulta periódica não renova a sessão.
+2. `version` em cada item de lista e `null` para criar; no 412, os valores atuais de cada conflito; no 422, erros por item
+   e campo; lista de códigos de erro.
+3. Registro inativo: qual conjunto o venceu, o inverso no vencedor e filtro de inativos.
+4. Zona: papel da conta, total de inativos, serial, desafios ACME antigos, registro de consultas, DNSSEC na lista; filtros
+   `search` e `query_log`.
+5. `POST /zones` com servidores de nomes e contato; várias zonas reversas de uma vez; barra da RFC 2317 na URL.
+6. Restauração: simulação prévia e `If-Match` da zona; "restaurar um lote" volta aos valores anteriores a ele.
+7. DNSSEC: cancelar a troca de chave, confirmar a remoção do DS, escolher NSEC ou NSEC3, informar o TTL do DS.
+8. Registro de consultas: rota para o servidor inteiro e rota de leitura do log.
+9. Contas: alterar conta, permissão por zona, redefinir senha; filtrar auditoria e acessos por conta.
+10. Convenções: `@` para o topo da zona, nomes relativos, alvos completos com ponto final, serial definido pelo servidor,
+    papéis em inglês. Avisar quando um TXT sem aspas vira várias strings (revisão da 071).
 
 ## Pendências
 

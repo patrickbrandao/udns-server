@@ -27,7 +27,7 @@ possa ser testado contra outros servidores.
 | TCP | 7766, 9210 |
 | Tamanho de UDP | 9715 |
 | ANY | 8482 |
-| Registros | 3596 (AAAA), 2782 (SRV), 8659 (CAA), 6698 (TLSA), 4255 e 6594 (SSHFP), 9460 (SVCB e HTTPS) |
+| Registros | 3596 (AAAA), 2782 (SRV), 8659 (CAA), 6698 (TLSA), 4255 e 6594 (SSHFP), 9460 e 9848 (SVCB e HTTPS) |
 | DNS reverso | 1035, 3596, 2317 |
 | DNSSEC | ver [006](006-dnssec.md) |
 | TSIG e DNS UPDATE | ver [013](013-acme-e-dns-update.md) |
