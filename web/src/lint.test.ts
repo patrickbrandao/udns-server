@@ -1,10 +1,20 @@
 // @vitest-environment node
 import { ESLint } from "eslint";
+import tseslint from "typescript-eslint";
 import { describe, expect, it } from "vitest";
+
+/**
+ * The real configuration without the part that needs types: loading the whole project takes
+ * longer than a case may take on a busy machine, and none of the rules tried here reads types.
+ * The rules that need them are off here only; `npm run lint` still applies them.
+ */
+const eslint = new ESLint({
+  cwd: process.cwd(),
+  overrideConfig: tseslint.configs.disableTypeChecked,
+});
 
 /** Rules that the code must never break, tried on code that does not exist. */
 async function problems(filePath: string, code: string): Promise<string[]> {
-  const eslint = new ESLint({ cwd: process.cwd() });
   const [result] = await eslint.lintText(code, { filePath });
   return (result?.messages ?? []).map((m) => m.ruleId ?? m.message);
 }
