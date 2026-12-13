@@ -1,8 +1,8 @@
 ---
 id: "074"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agente dns (opus)
+reservada-em: 2026-12-13
 papel: dns
 fase: F1
 spec: specs/005-protocolo-dns.md

@@ -6,7 +6,7 @@ reservada-em:
 papel: dados
 fase: F1
 spec: specs/007-armazenamento.md
-depende-de: ["071", "075"]
+depende-de: ["071", "081"]
 arquivos: [internal/store/, specs/004-dados-e-retencao.md, CHANGELOG.md]
 ---
 

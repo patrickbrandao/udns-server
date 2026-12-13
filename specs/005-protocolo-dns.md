@@ -20,7 +20,7 @@ possa ser testado contra outros servidores.
 
 | Assunto | RFCs |
 |---|---|
-| Base | 1034, 1035, 2181, 4343 (maiúsculas e minúsculas), 4592 (curingas) |
+| Base | 1034, 1035, 2181, 4343 (maiúsculas e minúsculas), 4592 (curingas), 9619 (uma pergunta por mensagem) |
 | Negação e cache negativo | 2308, 8020 |
 | Tipos desconhecidos | 3597 |
 | EDNS(0) | 6891 |
@@ -61,6 +61,8 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - `RA` fica sempre desligado, e `RD` é copiado da consulta.
 - As letras do nome na resposta repetem as da consulta.
 - Versão do software não é revelada por consulta DNS.
+- Também são malformadas: mais de uma pergunta (RFC 9619), bytes depois do último registro e nome com mais de 127
+  ponteiros de compressão.
 
 ### Tamanho e transporte
 

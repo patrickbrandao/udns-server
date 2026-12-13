@@ -84,11 +84,22 @@ não traz problema porque não há transferência de zona. O serial nunca diminu
 
 - Chaves DNSSEC e TSIG são cifradas com AES-256-GCM e a chave mestra.
 - Sem a chave mestra correta, o processo não inicia e explica o motivo.
+- O banco guarda um verificador da chave, que distingue chave errada de banco danificado. Uma chave ausente só é
+  criada quando ainda não há banco.
+
+### Pasta de dados
+
+- Um só processo por pasta de dados: a trava é da própria pasta (`flock`) e some com o processo. O segundo é recusado.
+- Uma transação só é confirmada depois de gravada em disco (`fsync`).
+- Se essa gravação falhar, o resultado é desconhecido: o erro diz isso, e o banco recusa novas gravações até o processo
+  reiniciar. As consultas continuam a ser respondidas. Depois do reinício, o lote está inteiro ou ausente.
+- `udns.db` e `master.key` não podem ser links simbólicos.
 
 ### Migrações
 
 - Numeradas e aplicadas no início, cada uma em uma transação.
-- Antes de aplicar, o servidor copia o banco.
+- Antes de aplicar, o servidor copia o banco para `udns.db.schema-<n>`, com `<n>` da versão de origem. As duas cópias
+  mais novas ficam.
 - Banco de versão mais nova que o programa impede o início.
 
 ## Interfaces e contratos

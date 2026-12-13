@@ -11,6 +11,8 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 070 entregue (f2b783e): mensagens DNS e EDNS(0), sem alocação na escrita e uma na leitura; cerca de 82 milhões de execuções de fuzzing sem falha.
+- 2026-12-13: tarefa 075 entregue (d6fee92): banco SQLite com migrações, chave mestra e trava da pasta. Nada o abre ainda: a ligação com `serve` (e o registro de `Warnings()`) é da F2, papel `api`.
 - 2026-12-13: tarefa 067 entregue (a378213): o gancho lê origem com espaços, não repete caracteres de controle no terminal, pergunta ao remoto qual é o `main` e barra se a origem muda durante a verificação; a hipótese do commit trocado por HTTPS foi confirmada. Autoteste inteiro com 66 casos, em macOS.
 - 2026-12-13: tarefa 068 entregue (284b94c): `make containers` não deixa mais volume nem processo `docker events`; um volume da execução que sobre reprova o teste com o nome dele. A sessão removeu as sobras antigas dos testes: 161 volumes vazios, o volume `udns-server-check-gocache` (nome anterior, sem o UID) e 31 processos `docker events` sem pai.
 - 2026-12-13: tarefa 066 entregue (190799e): exemplos que só o padrão da família cobre, também direto em `cmd/`, `internal/`, `web/` e `web/src/`; recusa das sintaxes que o teste lê diferente do Docker; pacote de volta a cerca de 1,2 vez o tempo anterior à 063; testes de `scan` do probe.
@@ -82,16 +84,19 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 069 | revisor | em andamento (caches da verificação; prioridade) |
-| 070 | dns | em andamento (mensagens DNS e EDNS(0)) |
-| 075 | dados | em andamento (banco, migrações e chave mestra) |
+| 071 | dns | em andamento (tipos de registro) |
+| 081 | dados | em andamento (devolve a 075, revertida, com as correções da revisão; prioridade máxima) |
+| 074 | dns | em andamento (escuta UDP e TCP) |
 | 078 | web | em andamento (protótipo da interface) |
 
 ## Revisões pendentes
 
-Nenhuma em andamento.
+- 070 (commit f2b783e): revisão em andamento desde 2026-12-13.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 075: REPROVADA (1 alto, 2 médios, 7 baixos; tarefa 081). O alto é um teste instável em macOS, que derruba o `make check` em cerca de 1 de cada 8 execuções; depois, um segundo teste instável (`TestUpdateIsAllOrNothing`, em Linux) bloqueou um envio, e a entrega foi REVERTIDA no `main` em 2026-12-13; a 081 a devolve já corrigida. Passaram: SIGKILL em transações, migrações, chave e cifra, um só processo, concorrência, dependências e 25 de 32 mutações.
 
 Revisão da 067: aprovada com 6 achados baixos (5 na tarefa 069; o dos limites em D-0053 já estava registrado em `eb7f115`). Nenhum envio comum levou ao `main` um commit não verificado, e nenhum envio legítimo foi barrado; a janela por HTTP mede 12 a 30 ms e não existe no envio pelo hash. `make check` passou em `a378213`. O autoteste inteiro do revisor foi interrompido por falta de disco (133 verificações ok, nenhuma falha); o do implementador terminou, com 66 casos, no mesmo commit.
 
@@ -258,7 +263,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Prioridade: 069 (caches). Em paralelo: 070 (dns), 075 (dados) e 078 (web); as demais (071 a 074, 076, 077, 079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Prioridade: 069 (caches). Em paralelo: 071 e 074 (dns) e 078 (web); próxima livre: 072; as demais (073, 076, 077, 079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -278,7 +283,7 @@ Nenhuma ainda. O ciclo de auditoria começa depois da F7 (D-0052).
 
 ## Versões publicadas
 
-Nenhuma.
+- 0.0.1 (2026-12-13, commit 6de2d2d, pré-lançamento): binários amd64 e arm64 e `SHA256SUMS` na release `v0.0.1`, sem assinatura; os dois executaram `version` em contêiner Linux (amd64 por emulação). Imagem não publicada (P-05).
 
 ## Convenções da sessão
 

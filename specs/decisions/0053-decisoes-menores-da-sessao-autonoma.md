@@ -198,6 +198,18 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   texto esperado ser atualizado no mesmo commit, o que torna a mudança visível na revisão da entrega. Ela não
   tenta provar, para um `Dockerfile` arbitrário, que os testes rodaram: protege contra a neutralização acidental
   ou despercebida do estágio de testes, não contra quem altera o `Dockerfile` e o texto esperado juntos.
+- **Banco e chave mestra (2026-12-13, tarefa 075):** diário WAL com `synchronous=FULL`; `master.key` com 64 dígitos
+  hexadecimais; permissão aberta nos arquivos do banco e da chave é corrigida para 0600, com aviso, em vez de impedir
+  o início; sistema de arquivos sem trava ou sem WAL é recusado. Consequência aceita: a chave mestra não pode vir de
+  um segredo do Docker por link simbólico. Revisar se um operador precisar disso.
+- **Mensagens DNS (2026-12-13, tarefa 070):** a RFC 9619 entra no núcleo de D-0004, e vale para toda operação. Bytes
+  depois do último registro e nome com mais de 127 ponteiros de compressão são FORMERR; as RFCs não fixam isso, e o
+  limite protege a CPU. A compressão só reaproveita nomes com as mesmas maiúsculas, para preservar as letras. Com EDNS
+  de versão desconhecida, as opções não são lidas, para a resposta ser BADVERS.
+- **Falha de disco na confirmação (2026-12-13, revisão da 075):** depois de um erro de E/S no commit, o banco recusa
+  gravações até o processo reiniciar, e a resposta ao usuário diz que o resultado é desconhecido. Motivo: o SQLite pode
+  reapresentar a transação depois de uma queda, e seguir gravando esconderia isso. As consultas continuam, porque a
+  zona em memória é válida. Revisar se os operadores preferirem o encerramento do processo.
 
 ## Motivo
 
