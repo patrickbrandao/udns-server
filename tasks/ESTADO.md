@@ -11,6 +11,8 @@ F0 — Fundação. Próxima versão: 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 067 entregue (a378213): o gancho lê origem com espaços, não repete caracteres de controle no terminal, pergunta ao remoto qual é o `main` e barra se a origem muda durante a verificação; a hipótese do commit trocado por HTTPS foi confirmada. Autoteste inteiro com 66 casos, em macOS.
+- 2026-12-13: tarefa 068 entregue (284b94c): `make containers` não deixa mais volume nem processo `docker events`; um volume da execução que sobre reprova o teste com o nome dele. A sessão removeu as sobras antigas dos testes: 161 volumes vazios, o volume `udns-server-check-gocache` (nome anterior, sem o UID) e 31 processos `docker events` sem pai.
 - 2026-12-13: tarefa 066 entregue (190799e): exemplos que só o padrão da família cobre, também direto em `cmd/`, `internal/`, `web/` e `web/src/`; recusa das sintaxes que o teste lê diferente do Docker; pacote de volta a cerca de 1,2 vez o tempo anterior à 063; testes de `scan` do probe.
 - 2026-12-12: tarefa 065 entregue (9960938): `make check` passa inteiro em Linux arm64 e em macOS; um arquivo Go que nenhum alvo Linux compila reprova nas duas máquinas. Nada executado em Linux amd64 nem com `make check-full` em Linux.
 - 2026-12-12: tarefa 063 entregue (5ec9c68): os testes cobram as famílias de segredo, chave, banco, `.git` e `tmp/` pelo comportamento dos padrões, e os nomes mínimos do bloco de velocidade; `**/dist` não colide mais.
@@ -79,15 +81,15 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 067 | revisor | em andamento (furos que sobraram no gancho de envio; prioridade) |
-| 068 | revisor | em andamento (volume anônimo que `make containers` deixa) |
 
 ## Revisões pendentes
 
-Nenhuma em andamento.
+- 067 (commit a378213): revisão em andamento desde 2026-12-13.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 068: aprovada com 3 achados baixos, aceitos sem correção (ver abaixo). O revisor rodou `make containers` passando, falhando no meio, interrompido e com um `docker events` que não morre: 80 volumes antes e 80 depois; o selftest de contêineres passou com 45 casos, e três volumes de isca, com etiquetas de outra execução, ficaram intactos.
 
 Revisão da 066: aprovada com 2 achados baixos, aceitos sem correção (ver abaixo); com ela se encerra o assunto do `.dockerignore`. `make check` e `make containers` passaram em `190799e`; o leitor novo dá o mesmo resultado do anterior em 59 variantes sobre 7.929 caminhos e o mesmo do BuildKit em 16 variantes; pacote a cerca de 1,3 vez o tempo anterior à 063.
 
@@ -243,10 +245,14 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
   não prova mais nada (`test/containers/dockerignore_unit_test.go:155`). Justificativa: a exceção exige a mesma linha,
   de propósito, em dois arquivos; se um arquivo ignorado pelo Git existir ali, `make containers` o acusa; e o segundo
   só causaria falha falsa.
+- Revisão da 068, baixos: um `docker create` futuro escrito sem `ownContainer` e apagado sem `-v` voltaria a deixar um
+  volume sem acusação; o comentário dessa função (`test/containers/run_test.go:288`) não cita o uso com a imagem do
+  estágio `source`; e, depois de Ctrl-C, a mensagem sobre o volume pode ser imprecisa. Justificativa: a sobra seria um
+  volume vazio na máquina de desenvolvimento, e os outros dois só afetam texto.
 
 ## Fila da fase
 
-067 (prioridade) e 068 em andamento. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+Nenhuma tarefa aberta; revisão da 067 em andamento. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -272,4 +278,4 @@ Nenhuma.
 
 - Reserva: a sessão principal marca a tarefa `em-andamento`, faz commit e envia; depois despacha o sub-agente.
 - Implementador: `model: opus`, `effort: high`, worktree. Revisor: `model: fable`, `effort: medium`.
-- Entrega: `git fetch origin && git rebase origin/main`, `make check` inteiro, `git push origin HEAD:main`.
+- Entrega: `git fetch origin && git rebase origin/main`, `make check` inteiro, `git push origin $(git rev-parse HEAD):main`, sem criar commits enquanto o envio roda.

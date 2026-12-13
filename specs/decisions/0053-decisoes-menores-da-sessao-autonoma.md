@@ -171,9 +171,15 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   verificação usa (`.githooks/pre-push` instalado e `.tools/`). O gancho usa os scripts do commit verificado, não
   os da árvore de trabalho. Também ficam fora (tarefa 052): `-v`, `--version` e `-h`, com que o make termina com
   código 0 sem ler o `Makefile` e sem a linha de sucesso, que o gancho exige; `git send-pack`, que
-  não executa gancho (revisão da 060); e texto que `--eval` ou `MAKEFILES` imprimam
+  não executa gancho (revisão da 060); pasta principal em um commit sem o gancho, ou com ele alterado, e cópia do
+  repositório com `cp -R`, que usa o gancho do original (tarefa 067); e texto que `--eval` ou `MAKEFILES` imprimam
   antes da recusa. A documentação lista esses limites, e a integração contínua (D-0033, pendência do usuário) é o
   que os cobre.
+- **Commit trocado durante o envio (2026-12-13, tarefa 067):** o gancho confere a origem do envio antes de cada
+  `make check` e no fim, e barra se ela mudou, em qualquer tipo de remoto. Também barra etiqueta e branch quando o
+  remoto não informa qual é o `main` dele. Motivo: por HTTP, o Git resolve `HEAD` de novo depois do gancho, e um
+  commit não verificado chegou ao `main` assim. Sobra um instante entre o fim do gancho e o envio, que só o envio
+  pelo hash elimina. Revisar se barrar atrapalhar o uso normal.
 - **Arquivo Go que só outro sistema compila (2026-12-12, tarefa 065):** `make check` recusa, em qualquer máquina, um
   arquivo Go que nenhum alvo Linux compila, como `*_darwin.go`. Antes ele passava em macOS e reprovava em Linux,
   onde a verificação não terminava. Motivo: o produto roda só em Linux (D-0027), e o veredito não pode depender da

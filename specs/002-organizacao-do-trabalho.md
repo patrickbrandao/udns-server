@@ -55,7 +55,8 @@ Protocolo de reserva:
 
 O remoto é `github.com/patrickbrandao/udns-server`, privado (D-0049). Na sessão autônoma (D-0048), a sessão
 principal faz a reserva, na pasta principal, e só então despacha o sub-agente, que trabalha em worktree própria e
-envia a entrega com `git push origin HEAD:main`.
+envia a entrega com `git push origin $(git rev-parse HEAD):main`. O envio é pelo hash: por HTTPS, o Git resolve o
+nome `HEAD` de novo depois do gancho, e um commit gravado nesse meio-tempo iria sem verificação.
 
 Arquivos de controle da sessão autônoma, mantidos pela sessão principal:
 
