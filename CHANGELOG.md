@@ -5,6 +5,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.0.1] - 2026-12-13
+
+Foundation (phase F0): the server starts, reads its configuration, writes logs and stops. It does not answer DNS
+queries yet. The binaries are not signed.
+
 ### Added
 
 - Initial specifications, decisions and plan.

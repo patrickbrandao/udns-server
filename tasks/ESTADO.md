@@ -4,7 +4,7 @@ Mantido pela sessão principal (D-0048). Atualizado a cada passo, para retomar d
 
 ## Fase atual
 
-F0 — Fundação. Próxima versão: 0.0.1.
+F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 ## Feito
 
@@ -81,13 +81,19 @@ F0 — Fundação. Próxima versão: 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
+| 069 | revisor | em andamento (caches da verificação; prioridade) |
+| 070 | dns | em andamento (mensagens DNS e EDNS(0)) |
+| 075 | dados | em andamento (banco, migrações e chave mestra) |
+| 078 | web | em andamento (protótipo da interface) |
 
 ## Revisões pendentes
 
-- 067 (commit a378213): revisão em andamento desde 2026-12-13.
+Nenhuma em andamento.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 067: aprovada com 6 achados baixos (5 na tarefa 069; o dos limites em D-0053 já estava registrado em `eb7f115`). Nenhum envio comum levou ao `main` um commit não verificado, e nenhum envio legítimo foi barrado; a janela por HTTP mede 12 a 30 ms e não existe no envio pelo hash. `make check` passou em `a378213`. O autoteste inteiro do revisor foi interrompido por falta de disco (133 verificações ok, nenhuma falha); o do implementador terminou, com 66 casos, no mesmo commit.
 
 Revisão da 068: aprovada com 3 achados baixos, aceitos sem correção (ver abaixo). O revisor rodou `make containers` passando, falhando no meio, interrompido e com um `docker events` que não morre: 80 volumes antes e 80 depois; o selftest de contêineres passou com 45 casos, e três volumes de isca, com etiquetas de outra execução, ficaram intactos.
 
@@ -252,7 +258,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Nenhuma tarefa aberta; revisão da 067 em andamento. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`. Depois: revisões, tarefas dos achados e fechamento da F0 (`make check-full`, critério de saída, v0.0.1).
+Fase atual: F1. Prioridade: 069 (caches). Em paralelo: 070 (dns), 075 (dados) e 078 (web); as demais (071 a 074, 076, 077, 079, 080) seguem as dependências. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
