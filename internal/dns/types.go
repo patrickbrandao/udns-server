@@ -175,13 +175,24 @@ func nameOf[T ~uint8 | ~uint16](names map[T]string, v T, prefix string) string {
 	return prefix + strconv.FormatUint(uint64(v), 10)
 }
 
+// upper maps only the ASCII letters: strings.ToUpper would turn others into them too, such as
+// the long s (U+017F) into S.
+func upper(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' {
+			return r + 'A' - 'a'
+		}
+		return r
+	}, s)
+}
+
 func valueOf[T ~uint16](values map[string]T, s, prefix string) (T, bool) {
 	// No name is longer than this, and neither is a prefix with a 16-bit number: a longer
 	// input is not worth folding.
 	if len(s) > 16 {
 		return 0, false
 	}
-	s = strings.ToUpper(s)
+	s = upper(s)
 	if v, ok := values[s]; ok {
 		return v, true
 	}

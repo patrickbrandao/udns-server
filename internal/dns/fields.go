@@ -244,7 +244,7 @@ func (p *dataParser) field(dst []byte, k fieldKind) ([]byte, error) {
 		return appendTime(dst, s)
 	case kindAlgorithm:
 		if len(s) <= maxAlgorithmName {
-			if v, ok := algorithms[strings.ToUpper(s)]; ok {
+			if v, ok := algorithms[upper(s)]; ok {
 				return append(dst, v), nil
 			}
 		}
@@ -371,7 +371,7 @@ func appendHash(dst []byte, s string) ([]byte, error) {
 	if len(s) > base32Hex.EncodedLen(255) {
 		return nil, errHash
 	}
-	s = strings.ToUpper(s)
+	s = upper(s)
 	hash, err := base32Hex.DecodeString(s)
 	// The decoder ignores the bits that are left over: they have to be zero.
 	if err != nil || len(hash) == 0 || base32Hex.EncodeToString(hash) != s {

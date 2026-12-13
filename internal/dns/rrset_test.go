@@ -148,6 +148,91 @@ func TestRRset(t *testing.T) {
 	}
 }
 
+// TestRRsetOwnsData changes the slices of who makes a set and of who reads it.
+func TestRRsetOwnsData(t *testing.T) {
+	name := mustName(t, "example.com")
+	buf := []byte("\x02bb\x02aa\x02cc")
+	data := [][]byte{buf[0:3], buf[3:6], buf[6:9]} // each with room for what comes after it
+	s, err := NewRRset(name, TypeTXT, 1, data)
+	must(t, err)
+	want := "\x02aa\x02bb\x02cc"
+	check := func(what string) {
+		t.Helper()
+		var got []byte
+		for r := range s.Records() {
+			got = append(got, r.Data...)
+		}
+		if string(got) != want {
+			t.Errorf("%s changed the set to %q", what, got)
+		}
+	}
+	check("nothing")
+	clear(buf)
+	clear(data)
+	check("who made it")
+	shared := s
+	for r := range shared.Records() {
+		_ = append(r.Data, "xyz"...)
+		clear(r.Data)
+	}
+	check("who read it")
+	// A name of its own is of the copy only.
+	shared.Name = mustName(t, "other.example")
+	if s.Name != name {
+		t.Errorf("the name became %s", s.Name)
+	}
+	// What was read stays as it was while the next ones are read.
+	var read [][]byte
+	for r := range s.Records() {
+		read = append(read, r.Data)
+	}
+	if got := string(slices.Concat(read...)); got != want {
+		t.Errorf("records kept: %q", got)
+	}
+	// Data without bytes is data too.
+	if empty, err := NewRRset(name, 731, 1, [][]byte{nil}); err != nil || len(slices.Collect(empty.Records())) != 1 {
+		t.Errorf("record without data: %v", err)
+	}
+}
+
+func TestRRsetAddTo(t *testing.T) {
+	name := mustName(t, "www.example.com")
+	s, err := ParseRRset(name, TypeMX, 300, []string{"20 b", "10 a"}, name.Parent())
+	must(t, err)
+	var b Builder
+	buf := make([]byte, 512)
+	b.Reset(buf, Header{})
+	must(t, s.AddTo(&b, SectionAnswer))
+	if err := s.AddTo(&b, SectionAdditional); err != nil {
+		t.Errorf("another section: %v", err)
+	}
+	if err := s.AddTo(&b, SectionAnswer); !errors.Is(err, ErrOrder) {
+		t.Errorf("a section before: %v", err)
+	}
+	m := unpack(t, string(finish(t, &b)))
+	for _, section := range []Section{SectionAnswer, SectionAdditional} {
+		if got, want := slices.Collect(m.Records(section)), slices.Collect(s.Records()); !reflect.DeepEqual(got, want) {
+			t.Errorf("section %d\n got %+v\nwant %+v", section, got, want)
+		}
+	}
+	// Room for the first record: 17 bytes of the name, 10, and "10 a" compressed in 6.
+	b.Reset(buf[:headerLen+17+recordFixedLen+6], Header{})
+	if err := s.AddTo(&b, SectionAnswer); !errors.Is(err, ErrNoSpace) || !b.Header.Truncated {
+		t.Errorf("short message: %v, truncated %v", err, b.Header.Truncated)
+	}
+	if m := unpack(t, string(finish(t, &b))); len(slices.Collect(m.Records(SectionAnswer))) != 1 {
+		t.Error("the record that fits is not there")
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		b.Reset(buf, Header{})
+		if s.AddTo(&b, SectionAnswer) != nil {
+			t.Error("the set does not fit")
+		}
+	}); n != 0 {
+		t.Errorf("%v allocations", n)
+	}
+}
+
 func TestRRsetErrors(t *testing.T) {
 	name := mustName(t, "example.com")
 	tests := []struct {

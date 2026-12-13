@@ -53,15 +53,17 @@ type DuplicateError struct {
 func (e *DuplicateError) Error() string { return "the same as record " + strconv.Itoa(e.Index+1) }
 
 // RRset is a set of records of class IN with the same name, type and TTL (RFC 2181, section 5).
-// Use NewRRset or ParseRRset to make one, and do not change it afterwards.
+// Use NewRRset or ParseRRset to make one. Its data cannot be changed afterwards, so copies of a
+// set may share it, in any goroutine. The other fields belong to each copy: to answer with the
+// name of the question, as a wildcard does, copy the set and change Name.
 type RRset struct {
 	Name Name
 	Type Type
 	TTL  uint32
-	// Data has the data of each record, as in Record.Data, in the canonical order of DNSSEC
+	// data has the data of each record, as in Record.Data, in the canonical order of DNSSEC
 	// (RFC 4034, section 6.3). So the same records always make the same set, whatever the
-	// order in which they came.
-	Data [][]byte
+	// order in which they came. It never leaves the package: who gets it could change it.
+	data [][]byte
 }
 
 // NewRRset makes a set of records, checking all of it: the data of each one, as in
@@ -69,32 +71,36 @@ type RRset struct {
 // and SOA (RFC 1034, section 3.6.2; RFC 2181, section 6.1). It accepts any type that a zone may
 // have: the ones that users can edit are told by Type.Editable.
 //
-// The error of a record is a *RecordError. The set keeps the slices of data, which must not be
-// changed, but not the list.
+// The error of a record is a *RecordError. The set has its own copy of data.
 func NewRRset(name Name, t Type, ttl uint32, data [][]byte) (RRset, error) {
 	if err := checkRRset(t, ttl, len(data)); err != nil {
 		return RRset{}, err
 	}
-	size := 0
+	size, dataSize := 0, 0
 	for _, d := range data {
+		dataSize += len(d)
 		if size += recordLen(name, d); size > MaxRRsetLen {
 			return RRset{}, ErrRRsetLen
 		}
 	}
 	records := make([]canonicalRecord, len(data))
+	own := make([]byte, 0, dataSize) // of all the records
 	for i, d := range data {
+		start := len(own)
+		own = append(own, d...)
+		d = own[start:] // what is checked is what the set keeps
 		if err := ValidateData(t, d); err != nil {
 			return RRset{}, &RecordError{Index: i, Err: err}
 		}
 		records[i] = canonicalRecord{i, d, AppendCanonicalData(nil, t, d)}
 	}
 	slices.SortStableFunc(records, compareRecords)
-	s := RRset{Name: name, Type: t, TTL: ttl, Data: make([][]byte, len(data))}
+	s := RRset{Name: name, Type: t, TTL: ttl, data: make([][]byte, len(data))}
 	for i, r := range records {
 		if i > 0 && compareRecords(records[i-1], r) == 0 {
 			return RRset{}, &RecordError{Index: r.index, Err: &DuplicateError{Index: records[i-1].index}}
 		}
-		s.Data[i] = r.data
+		s.data[i] = r.data
 	}
 	return s, nil
 }
@@ -138,11 +144,28 @@ func checkRRset(t Type, ttl uint32, count int) error {
 
 func recordLen(name Name, data []byte) int { return name.Len() + recordFixedLen + len(data) }
 
-// Records goes through the records of the set, for Builder.AddRecord.
+// AddTo adds the records of the set to a section of the message in b, in order and without
+// allocating. It stops at the first one that Builder.AddRecord refuses and returns that error:
+// the ones before stay in the message, unless the caller uses Builder.Mark and Rollback.
+func (s *RRset) AddTo(b *Builder, section Section) error {
+	for _, d := range s.data {
+		if err := b.AddRecord(section, s.record(d)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *RRset) record(data []byte) Record {
+	return Record{Name: s.Name, Type: s.Type, Class: ClassIN, TTL: s.TTL, Data: data}
+}
+
+// Records goes through the records of the set. The data of each one is a copy, which the caller
+// may keep and change; to write a message, AddTo makes none.
 func (s *RRset) Records() iter.Seq[Record] {
 	return func(yield func(Record) bool) {
-		for _, d := range s.Data {
-			if !yield(Record{Name: s.Name, Type: s.Type, Class: ClassIN, TTL: s.TTL, Data: d}) {
+		for _, d := range s.data {
+			if !yield(s.record(bytes.Clone(d))) {
 				return
 			}
 		}

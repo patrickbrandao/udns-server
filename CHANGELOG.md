@@ -16,6 +16,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Records in text and in binary, with checks that say which field is wrong and why: SOA, NS, A, AAAA, CNAME, MX, TXT,
   PTR, SRV, CAA, DS, TLSA, SSHFP, SVCB, HTTPS and the DNSSEC types that the server makes. `docs/dns.md` has the format
   of each one.
+- `ech` (Encrypted ClientHello, RFC 9848) in SVCB and HTTPS records, in Base64. Parameters in an alias, with priority 0,
+  are refused.
 - Web interface: prototype of every screen (sign-in, zones, records, reverse zones, DNSSEC, history, accounts, tokens,
   TSIG keys, servers and logs) with simulated data and a permanent notice that says so; it changes nothing in the server.
 

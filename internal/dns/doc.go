@@ -26,7 +26,8 @@
 //
 // ParseData and AppendData convert the RDATA of a record from and to text, in the form of the
 // RFC of its type, and ValidateData checks it. NewRRset and ParseRRset make a set of records,
-// and their errors say which record and which field is wrong, without repeating the input.
+// and their errors say which record and which field is wrong, without repeating the input. The
+// data of a set never changes: it is copied on the way in, and by RRset.Records on the way out.
 // Message.Unpack does not do those checks: what comes from the network and is going to be
 // stored has to go through ValidateData or NewRRset.
 //

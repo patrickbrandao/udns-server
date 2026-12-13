@@ -23,7 +23,8 @@ func TestTypesInText(t *testing.T) {
 			t.Errorf("ParseType(%q) = %d, %v, want %d", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"", "TYPE", "TYPE65536", "TYPE-1", "TYPE+1", "TYPE1_0", "TYPEA", "FOO", "1", "CLASS1", "TYPE000000000000001"} {
+	for _, in := range []string{"", "TYPE", "TYPE65536", "TYPE-1", "TYPE+1", "TYPE1_0", "TYPEA", "FOO", "1", "CLASS1", "TYPE000000000000001",
+		"ſOA", "DſS", "DNſKEY", "TYPE\u0661"} { // strings.ToUpper makes an S of the long s
 		if got, err := ParseType(in); !errors.Is(err, ErrType) {
 			t.Errorf("ParseType(%q) = %d, %v, want ErrType", in, got, err)
 		}
@@ -34,6 +35,9 @@ func TestTypesInText(t *testing.T) {
 		}
 	}
 	if _, err := ParseClass("TYPE1"); !errors.Is(err, ErrClass) {
+		t.Errorf("ParseClass: %v, want ErrClass", err)
+	}
+	if _, err := ParseClass("ın"); !errors.Is(err, ErrClass) { // and an I of the dotless i
 		t.Errorf("ParseClass: %v, want ErrClass", err)
 	}
 	got := fmt.Sprint(Type(731), Class(32), ClassIN, OpcodeUpdate, Opcode(15), RCodeBadVers, RCode(4095))

@@ -1,26 +1,29 @@
 package dns
 
 import (
+	"encoding/base64"
 	"encoding/binary"
 	"slices"
 	"strconv"
 	"strings"
 )
 
-// Parameters of SVCB and HTTPS that have a format (RFC 9460, section 14.3.2). The other ones,
-// such as ech, are written as key and their number, with the bytes of the value.
+// Parameters of SVCB and HTTPS that have a format (RFC 9460, section 14.3.2, and RFC 9848 for
+// ech). The other ones, such as dohpath, are written as key and their number, with the bytes of
+// the value.
 const (
 	paramMandatory     = 0
 	paramALPN          = 1
 	paramNoDefaultALPN = 2
 	paramPort          = 3
 	paramIPv4Hint      = 4
+	paramECH           = 5
 	paramIPv6Hint      = 6
 )
 
 var paramNames = map[uint16]string{
 	paramMandatory: "mandatory", paramALPN: "alpn", paramNoDefaultALPN: "no-default-alpn", paramPort: "port",
-	paramIPv4Hint: "ipv4hint", paramIPv6Hint: "ipv6hint",
+	paramIPv4Hint: "ipv4hint", paramECH: "ech", paramIPv6Hint: "ipv6hint",
 }
 
 var paramKeys = invert(paramNames)
@@ -40,6 +43,8 @@ const (
 	errMandatorySelf  = reason("the list cannot have mandatory itself")
 	errMandatoryGone  = reason("a parameter of the list is not in the record")
 	errNeedsALPN      = reason("needs the parameter alpn too")
+	errECH            = reason("must be a whole list of ECH configurations (ECHConfigList), with its length")
+	errAliasParams    = reason("a record with priority 0 is an alias, and an alias has no parameters")
 )
 
 // paramName returns how the parameter is written.
@@ -115,13 +120,20 @@ func (p *dataParser) params(dst []byte) ([]byte, error) {
 // with its name, has its bytes as they are in the message.
 func parseParamValue(key uint16, text string, named bool) ([]byte, error) {
 	if named && key != paramALPN && strings.Contains(text, `\`) {
-		return nil, errParamEscape // RFC 9460, sections 7.2, 7.3 and 8
+		return nil, errParamEscape // RFC 9460, sections 7.2, 7.3 and 8; RFC 9848, section 3
 	}
 	if !named || key == paramNoDefaultALPN {
 		return appendDecoded(nil, text)
 	}
 	if key == paramPort {
 		return appendUint16Text(nil, text)
+	}
+	if key == paramECH {
+		value, err := base64.StdEncoding.Strict().DecodeString(text)
+		if err != nil {
+			return nil, errBase64
+		}
+		return value, nil
 	}
 	if key == paramALPN {
 		value, err := appendDecoded(nil, text)
@@ -267,6 +279,8 @@ func checkParamValue(key uint16, value []byte) error {
 		if len(value) == 0 || len(value)%4 != 0 {
 			return errIPv4
 		}
+	case paramECH:
+		return checkECH(value)
 	case paramIPv6Hint:
 		if len(value) == 0 || len(value)%16 != 0 {
 			return errIPv6
@@ -275,9 +289,29 @@ func checkParamValue(key uint16, value []byte) error {
 	return nil
 }
 
+// checkECH checks the lengths in an ECHConfigList (RFC 9849, section 4): the one of the list,
+// which is part of the value (RFC 9848, section 3), and the one of each configuration. So a value
+// that was cut, or that has a configuration without its list, is refused. The contents of a
+// configuration are not looked into: they depend on its version, a client skips the versions
+// that it does not know, and nothing here tells whether the servers have the key.
+func checkECH(value []byte) error {
+	if len(value) < 6 || int(binary.BigEndian.Uint16(value)) != len(value)-2 {
+		return errECH
+	}
+	for list := value[2:]; len(list) > 0; {
+		// A configuration has the layout of a parameter: two bytes, its length and the rest.
+		_, _, rest, ok := nextParam(list)
+		if !ok {
+			return errECH
+		}
+		list = rest
+	}
+	return nil
+}
+
 // checkParamsTogether checks that the parameters of a record in ServiceMode, already checked
-// one by one, have what each other needs (RFC 9460, sections 2.4.3, 7.1.1 and 8). In AliasMode
-// they mean nothing.
+// one by one, have what each other needs (RFC 9460, sections 2.4.3, 7.1.1 and 8). One in
+// AliasMode has none.
 func checkParamsTogether(data []byte) error {
 	var mandatory []byte // the part of the list that was not found yet; both are in order
 	hasALPN := false
@@ -331,6 +365,10 @@ func appendParamsText(dst, data []byte) []byte {
 			continue
 		case paramALPN:
 			dst = appendQuoted(dst, alpnList(value))
+			continue
+		case paramECH:
+			dst = base64.StdEncoding.AppendEncode(append(dst, '"'), value)
+			dst = append(dst, '"')
 			continue
 		case paramMandatory:
 			size = 2

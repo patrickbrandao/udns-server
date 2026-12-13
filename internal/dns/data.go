@@ -7,9 +7,11 @@ import (
 	"strings"
 )
 
-// maxDataText is the largest length of the text of the data of one record. It is more than
-// any data needs: a byte takes at most 8 characters, escaped twice in a list of SVCB.
-const maxDataText = 8 * (MaxMessageLen + 1)
+// maxDataText is the largest length of the text of the data of one record. It is more than any
+// data needs, however it is escaped. The longest texts are the one of NSEC and NSEC3 with every
+// type, as TYPE65535 and a space for each bit, after at most 8 KB of the other fields; and the
+// one of a list of protocols in SVCB, with 8 characters for each byte, escaped twice.
+const maxDataText = max(len("TYPE65535 ")<<16, 8*MaxMessageLen) + 8<<10
 
 // DataError says what is wrong with the data of a record: in which field, and why. It never
 // repeats the input, and its text is for the user of the API.
@@ -317,8 +319,13 @@ func checkFields(t Type, parts *dataParts) (field int, err error) {
 			return 1, errMissing
 		}
 	case TypeSVCB, TypeHTTPS:
-		if priority := binary.BigEndian.Uint16(parts[0]); priority != 0 {
+		if binary.BigEndian.Uint16(parts[0]) != 0 {
 			return 2, checkParamsTogether(parts[2])
+		}
+		// Who receives an alias ignores its parameters (RFC 9460, section 2.4.2): one that has
+		// them does not do what was meant.
+		if len(parts[2]) > 0 {
+			return 2, errAliasParams
 		}
 	}
 	return 0, nil

@@ -101,11 +101,18 @@ DNSKEY, RRSIG, NSEC, NSEC3 and NSEC3PARAM have a text form too, but only the ser
 | `no-default-alpn` | none; needs `alpn` too |
 | `port` | number from 0 to 65535 |
 | `ipv4hint`, `ipv6hint` | list of addresses |
+| `ech` | keys of Encrypted ClientHello (RFC 9848): the ECHConfigList that the TLS server gives, in Base64, without spaces or escapes |
 | `key` and a number, such as `key65280` | any bytes, written as a string |
 
 Items of a list are separated by commas. The parameters may come in any order, each one once, and are stored and shown
-in the order of their numbers. A parameter that RFC 9460 does not define, such as `ech`, is written with its number:
-`key5`.
+in the order of their numbers. A parameter that is not in the table, such as `dohpath`, is written with its number:
+`key7`.
+
+A record with priority 0 is an alias and has no parameters: clients ignore them (RFC 9460), so they are refused instead
+of being stored without effect.
+
+Of `ech`, only the lengths are checked: that the list is whole, and each configuration in it. Nothing tells whether the
+servers have the key: with a wrong one, clients may fail to connect.
 
 ### Checks
 
@@ -113,6 +120,7 @@ Besides the format of each field, the server refuses:
 
 - a digest or fingerprint whose length does not match its type, when the type is known: SHA-1, SHA-256, SHA-384 or
   SHA-512;
+- an `ech` that is cut, or that has a configuration without the list around it, and parameters in an alias;
 - a CAA flag other than 0 and 128 (RFC 8659), and a DNSKEY protocol other than 3 (RFC 4034);
 - a name compressed inside the data.
 

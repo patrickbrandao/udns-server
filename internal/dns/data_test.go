@@ -19,6 +19,13 @@ func unhex(t testing.TB, s string) []byte {
 	return b
 }
 
+// The ECHConfigList of RFC 9848, figure 1.
+const (
+	echExample    = "AEj+DQBEAQAgACAdd+scUi0IYFsXnUIU7ko2Nd9+F8M26pAGZVpz/KrWPgAEAAEAAWQVZWNoLXNpdGVzLmV4YW1wbGUubmV0AAA="
+	echExampleHex = "0048 fe0d 0044 01 0020 0020 1d77eb1c522d08605b179d4214ee4a3635df7e17c336ea9006655a73fcaad63e" +
+		"0004 0001 0001 64 15 6563682d73697465732e6578616d706c652e6e6574 0000"
+)
+
 // dataExamples has valid text of each type. Data is in hexadecimal, and out is the text that
 // comes back, when it is not the same.
 var dataExamples = []struct {
@@ -66,10 +73,12 @@ var dataExamples = []struct {
 	{TypeCAA, `0 iodef mailto:security@example.com`, "", `0 iodef "mailto:security@example.com"`},
 	{TypeCAA, `128 tbs "Unknown"`, "80 03 746273 556e6b6e6f776e", ""},
 	{TypeCAA, `0 Issue ""`, "00 05 4973737565", ""},
+	{TypeCAA, "0 " + strings.Repeat("a", 255) + ` "x"`, "00 ff" + strings.Repeat("61", 255) + "78", ""},
 	// RFC 4034, section 5.4, and a name of an algorithm.
 	{TypeDS, "60485 5 1 ( 2BB183AF5F22588179A53B0A\n 98631FAD1A292118 )", "ec45 05 01 2bb183af5f22588179a53b0a98631fad1a292118",
 		"60485 5 1 2bb183af5f22588179a53b0a98631fad1a292118"},
 	{TypeDS, "1 ecdsap256sha256 9 0 0", "0001 0d 09 00", "1 13 9 00"},
+	{TypeDS, "1 14 4 " + strings.Repeat("ab", 48), "0001 0e 04" + strings.Repeat("ab", 48), ""}, // RFC 6605, section 2
 	// RFC 6698, section 2.3.
 	{TypeTLSA, "(0 0 1 d2abde240d7cd3ee6b4b28c54df034b9\n7983a1d16e8a410e4561cb106618e971 )",
 		"00 00 01 d2abde240d7cd3ee6b4b28c54df034b97983a1d16e8a410e4561cb106618e971",
@@ -138,10 +147,15 @@ var dataExamples = []struct {
 	{TypeSVCB, `16 foo.example.org. alpn=f\\\092oo\092,bar,h2`,
 		"0010 03666f6f 076578616d706c65 036f7267 00 0001 000c 08 665c6f6f2c626172 02 6832",
 		`16 foo.example.org. alpn="f\\\\oo\\,bar,h2"`},
-	{TypeHTTPS, `1 . no-default-alpn="" key1=\002h2 key3=\001\187 key5="" key65535`, "0001 00 0001 0003 026832 0002 0000 0003 0002 01bb 0005 0000 ffff 0000",
-		`1 . alpn="h2" no-default-alpn port=443 key5 key65535`},
-	// In AliasMode, the parameters mean nothing, and only their form is checked.
-	{TypeHTTPS, "0 svc no-default-alpn mandatory=key9", "", "0 svc.ISI.EDU. mandatory=key9 no-default-alpn"},
+	{TypeHTTPS, `1 . no-default-alpn="" key1=\002h2 key3=\001\187 key7="" key65535`, "0001 00 0001 0003 026832 0002 0000 0003 0002 01bb 0007 0000 ffff 0000",
+		`1 . alpn="h2" no-default-alpn port=443 key7 key65535`},
+	// RFC 9848: figure 1, and figure 5 with its list.
+	{TypeHTTPS, `1 . ech="` + echExample + `"`, "0001 00 0005 004a" + echExampleHex, ""},
+	{TypeSVCB, "1 backend ech=" + echExample + " mandatory=ech", "0001 076261636b656e64 03495349 03454455 00 0000 0002 0005 0005 004a" + echExampleHex,
+		`1 backend.ISI.EDU. mandatory=ech ech="` + echExample + `"`},
+	// Two configurations of versions that nobody knows, the first one empty; and by its number.
+	{TypeHTTPS, "1 . ech=AAkAAQAAAAIAAf8=", "0001 00 0005 000b 0009 0001 0000 0002 0001 ff", `1 . ech="AAkAAQAAAAIAAf8="`},
+	{TypeHTTPS, `1 . key5=\000\004\254\013\000\000`, "0001 00 0005 0006 0004 fe0d 0000", `1 . ech="AAT+DQAA"`},
 }
 
 func TestDataExamples(t *testing.T) {
@@ -295,6 +309,8 @@ func TestParseDataErrors(t *testing.T) {
 		{TypeCAA, "256 issue x", " flags: " + string(errUint8)},
 		{TypeCAA, "0 is-sue x", " tag: " + string(errTag)},
 		{TypeCAA, "0 " + strings.Repeat("a", 256) + " x", " tag: " + string(errTag)},
+		{TypeCAA, "0 " + strings.Repeat("a", 257) + " x", " tag: " + string(errTag)}, // 257 is 1 in a byte
+		{TypeCAA, "0 iſsue x", " tag: " + string(errTag)},
 		{TypeCAA, "0 issue", " value: missing"},
 		{TypeCAA, `0 issue "\25"`, " value: " + string(errEscape)},
 		{TypeCAA, "0 issue ca.example; x=y", ": " + string(errComment)},
@@ -305,12 +321,16 @@ func TestParseDataErrors(t *testing.T) {
 		{TypeDS, "1 13 2 00", " digest: " + string(errHashLength)},
 		{TypeDS, "1 13 1 " + strings.Repeat("00", 32), " digest: " + string(errHashLength)},
 		{TypeDS, "1 13 4 " + strings.Repeat("00", 32), " digest: " + string(errHashLength)},
+		{TypeDS, "1 13 4 " + strings.Repeat("00", 47), " digest: " + string(errHashLength)},
+		{TypeDS, "1 13 4 " + strings.Repeat("00", 49), " digest: " + string(errHashLength)},
 		{TypeDS, "1 13 9", " digest: missing"},
 		{TypeDS, "1 13 9 0", " digest: " + string(errHex)},
 		{TypeDS, "1 13 9 0g", " digest: " + string(errHex)},
 		{TypeDS, `1 13 9 00 "00"`, " digest: " + string(errQuoted)},
 		{TypeDS, `1 13 9 00 (`, " digest: " + string(errParens)},
 		{TypeDS, "1 SHA256 2 00", " algorithm: " + string(errAlgorithm)},
+		{TypeDS, "1 rsaſha256 9 00", " algorithm: " + string(errAlgorithm)}, // the long s is S in strings.ToUpper
+		{TypeDS, "1 ındirect 9 00", " algorithm: " + string(errAlgorithm)},  // and the dotless i is I
 		{TypeDS, "1 " + long + " 2 00", " algorithm: " + string(errAlgorithm)},
 		{TypeDS, `\# 4 00010d09`, " digest: " + string(errDataShort)},
 		{TypeTLSA, "3 1 1 00", " certificate association data: " + string(errHashLength)},
@@ -331,6 +351,7 @@ func TestParseDataErrors(t *testing.T) {
 		{TypeRRSIG, "A 5 3 1 2003032217310x 1 1 . AAAA", " signature expiration: " + string(errTime)},
 		{TypeNSEC, "a.", " types: missing"},
 		{TypeNSEC, "a. FOO", " types: " + ErrType.Error()},
+		{TypeNSEC, "a. ſOA", " types: " + ErrType.Error()},
 		{TypeNSEC, `a. "A"`, " types: " + string(errQuoted)},
 		{TypeNSEC, "a. A ;", " types: " + string(errComment)},
 		{TypeNSEC, "a. TYPE0", " types: " + string(errMetaType)},
@@ -348,6 +369,8 @@ func TestParseDataErrors(t *testing.T) {
 		{TypeNSEC, `\# 7 00 000140 000140`, " types: " + string(errBitmap)},
 		{TypeNSEC3, "1 0 0 - 00", " next hashed owner name: " + string(errHashLength)},
 		{TypeNSEC3, "2 0 0 - 01", " next hashed owner name: " + string(errHash)},
+		{TypeNSEC3, "2 0 0 - 0000000ſ", " next hashed owner name: " + string(errHash)},
+		{TypeNSEC3, "2 0 0 - 0000000ı", " next hashed owner name: " + string(errHash)},
 		{TypeNSEC3, "2 0 0 - 0", " next hashed owner name: " + string(errHash)},
 		{TypeNSEC3, "2 0 0 - 00======", " next hashed owner name: " + string(errHash)},
 		{TypeNSEC3, "2 0 0 - " + strings.Repeat("0", 416), " next hashed owner name: " + string(errHash)},
@@ -378,7 +401,34 @@ func TestParseDataErrors(t *testing.T) {
 		{TypeHTTPS, "1 . no-default-alpn", " no-default-alpn: " + string(errNeedsALPN)},
 		{TypeHTTPS, "1 . key1=\\002h2 alpn=h3", " alpn: " + string(errParamTwice)},
 		{TypeHTTPS, "1 . ALPN=h2", " parameter 1: " + string(errParamKey)},
-		{TypeHTTPS, "1 . port=1 ech=AAAA", " parameter 2: " + string(errParamKey)},
+		{TypeHTTPS, "1 . port=1 dohpath=/q{?dns}", " parameter 2: " + string(errParamKey)},
+		// RFC 9848, section 3, and RFC 9849, section 4.
+		{TypeHTTPS, "1 . ech", " ech: " + string(errECH)},
+		{TypeHTTPS, `1 . ech=""`, " ech: " + string(errECH)},
+		{TypeHTTPS, "1 . key5", " ech: " + string(errECH)},
+		{TypeHTTPS, `1 . key5=\000`, " ech: " + string(errECH)},
+		{TypeHTTPS, "1 . ech=ABC...", " ech: " + string(errBase64)},
+		{TypeHTTPS, "1 . ech=AAT+DQA", " ech: " + string(errBase64)},          // without padding
+		{TypeHTTPS, "1 . ech=AAkAAQAAAAIAAf9=", " ech: " + string(errBase64)}, // bits left over
+		{TypeHTTPS, "1 . ech=AAT-DQAA", " ech: " + string(errBase64)},         // the alphabet of URLs
+		{TypeHTTPS, `1 . ech="AAT+ DQAA"`, " ech: " + string(errBase64)},
+		{TypeHTTPS, `1 . ech="AAT\+DQAA"`, " ech: " + string(errParamEscape)},
+		{TypeHTTPS, "1 . ech=AAA=", " ech: " + string(errECH)}, // an empty list
+		{TypeHTTPS, "1 . ech=" + echExample[4:], " ech: " + string(errECH)},
+		{TypeHTTPS, "1 . ech=" + echExample[:96], " ech: " + string(errECH)}, // cut
+		{TypeHTTPS, "1 . ech=/g0AAA==", " ech: " + string(errECH)},           // a configuration without its list
+		{TypeHTTPS, "1 . ech=AAP+DQA=", " ech: " + string(errECH)},           // it ends in the length
+		{TypeHTTPS, "1 . ech=AAT+DQAB", " ech: " + string(errECH)},           // and in the contents
+		{TypeHTTPS, "1 . ech=AAX+DQAA", " ech: " + string(errECH)},           // a longer list than the value
+		{TypeHTTPS, "1 . ech=AAT+DQAAAA==", " ech: " + string(errECH)},       // and a shorter one
+		{TypeHTTPS, "1 . ech=" + strings.Repeat("AAAA", 21846), " ech: " + string(errParamLong)},
+		{TypeHTTPS, "1 . ech=AAT+DQAA key5=a", " ech: " + string(errParamTwice)},
+		{TypeHTTPS, "1 . mandatory=ech", " mandatory: " + string(errMandatoryGone)},
+		// An alias, in text and in binary.
+		{TypeHTTPS, "0 svc alpn=h2", " parameters: " + string(errAliasParams)},
+		{TypeSVCB, "0 svc port=53", " parameters: " + string(errAliasParams)},
+		{TypeSVCB, "0 svc key9", " parameters: " + string(errAliasParams)},
+		{TypeSVCB, `\# 7 0000 00 00090000`, " parameters: " + string(errAliasParams)},
 		{TypeHTTPS, "1 . key", " parameter 1: " + string(errParamKey)},
 		{TypeHTTPS, "1 . key01", " parameter 1: " + string(errParamKey)},
 		{TypeHTTPS, "1 . key65536", " parameter 1: " + string(errParamKey)},
@@ -401,6 +451,8 @@ func TestParseDataErrors(t *testing.T) {
 		{TypeHTTPS, `1 . key3=a`, " port: " + string(errUint16)},
 		{TypeHTTPS, `1 . ipv4hint=1.2.3.4,::1`, " ipv4hint: " + string(errIPv4)},
 		{TypeHTTPS, `1 . ipv6hint=::1,1.2.3.4`, " ipv6hint: " + string(errIPv6)},
+		{TypeHTTPS, `\# 7 0001 00 00040000`, " ipv4hint: " + string(errIPv4)},
+		{TypeHTTPS, `\# 7 0001 00 00060000`, " ipv6hint: " + string(errIPv6)},
 		{TypeHTTPS, `1 . key4=abc`, " ipv4hint: " + string(errIPv4)},
 		{TypeHTTPS, `1 . key6=abcd`, " ipv6hint: " + string(errIPv6)},
 		{TypeHTTPS, `1 . key0`, " mandatory: " + string(errMandatory)},
@@ -468,6 +520,37 @@ func TestValidateDataCut(t *testing.T) {
 	err := ValidateData(731, make([]byte, MaxMessageLen+1))
 	if !errors.Is(err, errDataLong) {
 		t.Errorf("long data: %v", err)
+	}
+}
+
+// TestLongestText has the longest texts that data has: they are within maxDataText.
+func TestLongestText(t *testing.T) {
+	// The longest name, with each byte escaped, and every type.
+	var data []byte
+	for _, size := range []uint8{63, 63, 63, 61} {
+		data = append(append(data, size), bytes.Repeat([]byte{0xff}, int(size))...)
+	}
+	data = append(data, 0)
+	for window := range 256 {
+		bitmap := bytes.Repeat([]byte{0xff}, bitmapLen)
+		if window == 0 { // without the ones that isMeta tells
+			bitmap = bitmap[:16]
+			bitmap[0], bitmap[TypeOPT/8] = 0x7f, 0xff&^(0x80>>(TypeOPT%8))
+		}
+		data = append(append(data, uint8(window), uint8(len(bitmap)&0xff)), bitmap...)
+	}
+	must(t, ValidateData(TypeNSEC, data))
+	text := string(AppendData(nil, TypeNSEC, data))
+	if len(text) <= 8*MaxMessageLen {
+		t.Errorf("the text of NSEC has only %d bytes: %.20s", len(text), text)
+	}
+	if back, err := ParseData(TypeNSEC, text, Name{}); err != nil || !bytes.Equal(back, data) {
+		t.Errorf("%d bytes of text became %d of data, not %d: %v", len(text), len(back), len(data), err)
+	}
+	// As much as fits after "1 ." in lists of protocols, of commas escaped twice.
+	protocols := strings.Repeat(","+strings.Repeat(`\092\044`, 255), (MaxMessageLen-3-4)/256)[1:]
+	if data, err := ParseData(TypeSVCB, `1 . alpn="`+protocols+`"`, Name{}); err != nil || len(data) < MaxMessageLen-256 {
+		t.Errorf("list of protocols: %d bytes, %v", len(data), err)
 	}
 }
 

@@ -126,7 +126,7 @@ func AppendCanonicalData(dst []byte, t Type, data []byte) []byte {
 // data of the RRSIG record (RFC 4034, section 3.1.8.1). The set has to come from NewRRset.
 func (s *RRset) AppendCanonical(dst []byte) []byte {
 	owner := s.Name.Lower()
-	for _, data := range s.Data {
+	for _, data := range s.data {
 		dst = owner.AppendWire(dst)
 		dst = binary.BigEndian.AppendUint16(dst, uint16(s.Type))
 		dst = binary.BigEndian.AppendUint16(dst, uint16(ClassIN))
