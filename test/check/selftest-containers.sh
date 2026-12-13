@@ -1,6 +1,7 @@
 #!/bin/sh
-# Proves that the step [containers] of `make check-full` (tasks 022, 039, 046, 049 and 055) fails,
-# naming the defect, when a limit or a protection of the containers is removed or changed.
+# Proves that the step [containers] of `make check-full` (tasks 022, 039, 046, 049, 055 and 068) fails,
+# naming the defect, when a limit or a protection of the containers is removed or changed, and
+# when the test itself leaves a volume behind.
 #
 # Usage: sh test/check/selftest-containers.sh   (also run by make check-selftest)
 #
@@ -349,6 +350,11 @@ expect_fail "**/*_test.go at the end of .dockerignore" "the build context lacks"
 insert_both "$source_last" "RUN mkdir -p /tmp/.config/go && printf 'GOFL%s=-run=^\$\\n' AGS > /tmp/.config/go/env"
 expect_fail "GOFLAGS=-run=^\$ in the go env file, with wantDockerfile changed too (the stage test runs no test)" \
 	"[no tests to run]\" for github.com/patrickbrandao/udns-server/cmd/udns-server: its tests compiled and none ran"
+
+# --- Task 068: what the test itself leaves in Docker ---
+
+edit test/containers/run_test.go 's|"rm", "-f", "-v", name)|"rm", "-f", name)|'
+expect_fail "the test removes a container without its anonymous volume" "the cleanup removes what was left: volume "
 
 if [ "$failures" -ne 0 ]; then
 	echo "selftest-containers: $failures case(s) failed"

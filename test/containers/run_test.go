@@ -115,7 +115,7 @@ type run struct {
 	image   string            // DEV_IMAGE of the run
 	tag     string            // DEV_IMAGE_TAG of the run
 	source  string            // tag of the image of the source stage (build context test)
-	label   string            // label of the containers started outside Compose
+	label   string            // label of the containers started outside Compose, and of their volumes
 	tmp     string            // temporary folder outside the repository: secrets, build context copy
 	secrets string            // env file with the generated secrets
 	shared  string            // folder under .cache/, visible to Docker: the probe binary
@@ -123,8 +123,9 @@ type run struct {
 	arch    string            // architecture of the image
 	cgroup2 bool              // the Docker engine uses cgroup v2
 
-	mu     sync.Mutex
-	events []event // container events of the project
+	mu      sync.Mutex
+	events  []event       // container events of the project
+	watched chan struct{} // closed when the `docker events` of watchEvents is gone; nil before it
 
 	containers map[string]string // service -> container ID
 }
@@ -166,20 +167,29 @@ func newRun(t *testing.T) *run {
 	r.tag = r.project
 	r.dotenv = readDotenv(t, filepath.Join(root, ".env"))
 
-	r.tmp, err = os.MkdirTemp("", "udns-containers-")
-	if err != nil {
-		t.Fatal(err)
-	}
 	r.shared = filepath.Join(root, ".cache", "containers", r.project)
-	if err := os.MkdirAll(r.shared, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	// Registered before anything is created, so that it runs after any failure.
 	t.Cleanup(func() {
 		r.cleanup(t)
 		finished.Store(true)
 		cancel()
+		// cancel only asks for the end of `docker events`: without the wait, this process could
+		// exit first and leave it running for ever, with no event to make it notice.
+		if r.watched != nil {
+			select {
+			case <-r.watched:
+			case <-time.After(10 * time.Second):
+				t.Error("cleanup left: the process docker events")
+			}
+		}
 	})
+	r.tmp, err = os.MkdirTemp("", "udns-containers-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(r.shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	r.secrets = filepath.Join(r.tmp, "secrets.env")
 	var b strings.Builder
@@ -273,6 +283,17 @@ func (r *run) composeEnv() []string {
 
 func (r *run) compose(args ...string) result {
 	return r.cmd(r.composeEnv(), nil, "docker", append([]string{"compose", "-p", r.project}, args...)...)
+}
+
+// ownContainer runs `docker run` or `docker create` (command) with a local image and the label of
+// the run, so that the cleanup finds the container. The image of the server declares
+// VOLUME /data, for which Docker creates a volume with a random name and no trace of who created
+// it; asking for the same volume here puts the label of the run on it too. It is still an
+// anonymous volume: it goes away with --rm or `docker rm -v`, and the cleanup fails the test when
+// one is left.
+func (r *run) ownContainer(command string, args ...string) result {
+	return r.cmd(nil, nil, "docker", append([]string{command, "--pull=never", "--label", r.label,
+		"--mount", "type=volume,dst=/data,volume-label=" + r.label}, args...)...)
 }
 
 // --- Static checks ------------------------------------------------------------------------------
@@ -509,8 +530,7 @@ func (r *run) checkBuildContext(t *testing.T) {
 	if build.err != nil {
 		t.Fatal(build.err)
 	}
-	list := r.cmd(nil, nil, "docker", "run", "--rm", "--pull=never", "--network", "none", "--label", r.label, r.source,
-		"find", "/src", "-type", "f")
+	list := r.ownContainer("run", "--rm", "--network", "none", r.source, "find", "/src", "-type", "f")
 	if list.err != nil {
 		t.Fatal(list.err)
 	}
@@ -692,10 +712,10 @@ func (r *run) checkImage(t *testing.T) {
 	}
 
 	name := r.project + "-export"
-	if res := r.cmd(nil, nil, "docker", "create", "--pull=never", "--name", name, "--label", r.label, r.imageRef()); res.err != nil {
+	if res := r.ownContainer("create", "--name", name, r.imageRef()); res.err != nil {
 		t.Fatal(res.err)
 	}
-	defer func() { _ = r.cmdCtx(context.Background(), nil, nil, "docker", "rm", "-f", name) }()
+	defer func() { _ = r.cmdCtx(context.Background(), nil, nil, "docker", "rm", "-f", "-v", name) }()
 	var tarball bytes.Buffer
 	if res := r.cmd(nil, &tarball, "docker", "export", name); res.err != nil {
 		t.Fatal(res.err)
@@ -722,7 +742,7 @@ func (r *run) checkImage(t *testing.T) {
 // checkConfigCheck: the variables of .env, which only Compose reads, do not make the
 // server refuse the environment.
 func (r *run) checkConfigCheck(t *testing.T) {
-	res := r.cmd(nil, nil, "docker", "run", "--rm", "--pull=never", "--network", "none", "--label", r.label,
+	res := r.ownContainer("run", "--rm", "--network", "none",
 		"--env-file", filepath.Join(r.root, ".env"), r.imageRef(), "config", "check")
 	out := res.stdout + res.stderr
 	if res.err != nil {
@@ -818,7 +838,7 @@ func (r *run) checkInspect(t *testing.T) {
 // process runs as 10001, without capabilities, with no_new_privs and a read-only root.
 func (r *run) checkProcess(t *testing.T) {
 	for _, svc := range sortedKeys(r.containers) {
-		res := r.cmd(nil, nil, "docker", "run", "--rm", "--pull=never", "--label", r.label, "--name", r.project+"-proc-"+svc,
+		res := r.ownContainer("run", "--rm", "--name", r.project+"-proc-"+svc,
 			"--pid", "container:"+r.containers[svc], "--network", "none", "--user", serviceUser, "--read-only",
 			"--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
 			"-v", r.probe+":/probe:ro", "--entrypoint", "/probe", r.imageRef(), "proc", "1")
@@ -1044,7 +1064,9 @@ func (r *run) watchEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	ready := make(chan struct{})
+	r.watched = make(chan struct{})
 	go func() {
+		defer close(r.watched)
 		sc := bufio.NewScanner(out)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
 		close(ready)
@@ -1107,13 +1129,30 @@ func (r *run) cleanup(t *testing.T) {
 		"--rmi", "all", "--timeout", "10"); res.err != nil {
 		t.Logf("cleanup: %v", res.err)
 	}
-	projectLabel := "label=com.docker.compose.project=" + r.project
-	for _, filter := range []string{projectLabel, "label=" + r.label} {
+	projectLabel, runLabel := "label=com.docker.compose.project="+r.project, "label="+r.label
+	for _, filter := range []string{projectLabel, runLabel} {
 		if ids := lines(do(nil, "ps", "-a", "-q", "--filter", filter)); len(ids) > 0 {
 			_ = do(nil, append([]string{"rm", "-f", "-v"}, ids...)...)
 		}
 	}
 	if ids := lines(do(nil, "volume", "ls", "-q", "--filter", projectLabel)); len(ids) > 0 {
+		_ = do(nil, append([]string{"volume", "rm", "-f"}, ids...)...)
+	}
+	// Every container is gone, and its anonymous volume should have gone with it: a volume still
+	// here was left by the test. It fails the run, and is removed all the same. After Ctrl-C,
+	// Docker may still be removing a container of `docker run --rm`: it gets a moment to finish.
+	orphans := func() result { return do(nil, "volume", "ls", "-q", "--filter", runLabel) }
+	res := orphans()
+	for i := 0; i < 12 && res.err == nil && len(lines(res)) > 0; i++ {
+		time.Sleep(250 * time.Millisecond)
+		res = orphans()
+	}
+	if res.err != nil {
+		t.Errorf("cleanup: the volumes of the run are unknown: %v", res.err)
+	}
+	if ids := lines(res); len(ids) > 0 {
+		t.Errorf("the test removed a container without its anonymous volume (docker rm without -v?); "+
+			"the cleanup removes what was left: volume %s", strings.Join(ids, ", volume "))
 		_ = do(nil, append([]string{"volume", "rm", "-f"}, ids...)...)
 	}
 	if ids := lines(do(nil, "network", "ls", "-q", "--filter", projectLabel)); len(ids) > 0 {
@@ -1137,10 +1176,10 @@ func (r *run) cleanup(t *testing.T) {
 
 	// What is left fails the test.
 	var left []string
-	for _, filter := range []string{projectLabel, "label=" + r.label} {
+	for _, filter := range []string{projectLabel, runLabel} {
 		left = append(left, prefixed("container ", lines(do(nil, "ps", "-a", "-q", "--filter", filter)))...)
+		left = append(left, prefixed("volume ", lines(do(nil, "volume", "ls", "-q", "--filter", filter)))...)
 	}
-	left = append(left, prefixed("volume ", lines(do(nil, "volume", "ls", "-q", "--filter", projectLabel)))...)
 	left = append(left, prefixed("network ", lines(do(nil, "network", "ls", "-q", "--filter", projectLabel)))...)
 	for _, img := range []string{r.imageRef(), r.source} {
 		if do(nil, "image", "inspect", img).err == nil {
