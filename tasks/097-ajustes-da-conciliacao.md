@@ -1,8 +1,8 @@
 ---
 id: "097"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: dados
+reservada-em: 2026-12-13
 papel: dados
 fase: F1
 spec: specs/008-sincronizacao.md
@@ -10,9 +10,9 @@ depende-de: []
 arquivos: [internal/store/, docs/storage.md, CHANGELOG.md]
 ---
 
-# Ajustes da conciliação
+# Ajustes da conciliação e da abertura do banco
 
-Achados da revisão da 089 (`b426b52`, aprovada). Despachar depois da revisão da 085, que mexe nos mesmos arquivos.
+Achados das revisões da 089 (`b426b52`, aprovada; itens 1 a 8) e da 085 (`551647b`, aprovada; itens 9 a 13).
 
 ## O que fazer
 
@@ -35,7 +35,20 @@ Achados da revisão da 089 (`b426b52`, aprovada). Despachar depois da revisão d
 8. **Baixa, `docs/storage.md`:** um lote de qualquer origem pode ter de esperar, porque o relógio lógico leva a versão adiantada
    adiante; e a exclusão mais nova que a recriação vale, mesmo de quem não sabia dela (specs/007).
 
-As linhas citadas são do commit revisado.
+9. **Baixa, abertura com `-wal`** (`files.go:141`, `store.go:213`): o cabeçalho ruim é recusado mesmo quando o `-wal` tem a página 1 boa
+   e o SQLite recuperaria o banco (20 de 52 combinações medidas). Com `udns.db-wal` maior que zero, deixar a recuperação decidir e
+   conferir o cabeçalho depois dela. Uma queda real não chega a esse caso, mas recusar levaria o operador a restaurar e perder o que
+   estava no log.
+10. **Baixa, testes do cabeçalho** (`store_test.go:202`): primeira página zerada, com `-wal` íntegro, abre com os dados. Dois defeitos
+    plantados nessa checagem passam hoje.
+11. **Baixa, arquivo de 1 a 15 bytes com `-wal` cheio** (`store.go:208`): parte sem dados e com identidade nova. Tratar como o arquivo
+    vazio com `-wal`, que é recusado, ou recuperar.
+12. **Baixa, testes do contexto e de `Close`** (`txn.go:230-235`, `store.go:356-363`): caso determinístico do contexto que acaba logo depois
+    do `BEGIN`, e `Close` que espera uma leitura em curso.
+13. **Baixa, prazo curto** (`store_test.go:577-597`): `TestCloseWaitsForOperations` supõe que 50 ms bastam. Esperar até uma operação nova
+    devolver `ErrClosed`.
+
+As linhas citadas são dos commits revisados.
 
 ## Critérios de aceite
 

@@ -125,6 +125,9 @@ A partir da 0.1.0, cada versão é instalada e testada com domínio real (D-0051
 
 Para atualizar um grupo: um servidor por vez, esperando que ele volte a ficar sincronizado antes do próximo.
 
+O que é publicado, binário ou imagem, é compilado sem nenhum cache compartilhado. Módulos e toolchain só entram depois de
+conferidos pelo `go.sum` ou pelo banco de somas do Go.
+
 ### Ameaças principais
 
 | Ameaça | Resposta |

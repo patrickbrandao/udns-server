@@ -11,6 +11,7 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 094 entregue (4e3d7d4): `make dist` compila com caches próprios e vazios; antes, usava um toolchain já extraído que ninguém conferia de novo. Mesmas somas em duas execuções. Corrigidos três laços infinitos no cuidado com os caches. `make image` ainda usa o cache do Docker: tarefa 098.
 - 2026-12-13: tarefa 095 entregue (f9c6db8): referência por TCP leva todo conjunto de glue que couber, com o tamanho calculado antes de escrever (de 594 para 3,7 ms no pior caso); conexão que o cliente não fecha some em 10 s; testes com as lacunas das três revisões. A zona de 50 mil conjuntos na pior forma fica em cerca de 0,3 s de CPU, sem otimização: está em `docs/dns.md`.
 - 2026-12-13: tarefa 093 entregue (e44ca65): texto livre da API tem tipo próprio e sai com os caracteres invisíveis à mostra; texto digitado não se perde ao voltar; avisos cabem em 320x568. Navegadores a partir de Chrome 112, Firefox 116 e Safari 17 (Firefox e Safari não testados). Para a F2: os tipos gerados do `openapi.yaml` mantêm `Untrusted` nos textos livres.
 - 2026-12-13: tarefa 085 entregue (551647b): banco com versão de formato desconhecida é recusado no início, sem mudar o arquivo; espera pela trava termina com o contexto; operação nova durante `Close` recebe `ErrClosed` na hora; a exclusão que reativa um conjunto com problema leva a culpa e diz a saída. Os testes agora provam a transação de resultado desconhecido, com o `fsync` falhando por seccomp.
@@ -107,19 +108,21 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 080 | revisor | em andamento (interrupção da gravação; `Makefile`, `scripts/` existentes e `docs/development.md` só depois da 094) |
-| 094 | revisor | em andamento (ajustes dos caches) |
+| 097 | dados | em andamento (ajustes da conciliação e da abertura do banco) |
+| 080 | revisor | em andamento (interrupção da gravação) |
 
 ## Revisões pendentes
 
+- 094 (commit 4e3d7d4): revisão em andamento desde 2026-12-13.
 - 095 (commit f9c6db8): revisão em andamento desde 2026-12-13.
 - 093 (commit e44ca65): revisão em andamento desde 2026-12-13.
-- 085 (commit 551647b): revisão em andamento desde 2026-12-13.
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
 - **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 085: aprovada com 6 baixos (tarefa 097). Página 1 pela metade em checkpoint interrompido abre nos 18 casos; 2.200 cancelamentos em momento aleatório, sem erro de contexto com gravação nem sucesso sem ela; 41 mutações, 33 mortas.
 
 Revisão da 089: aprovada com 2 médios e 7 baixos (tarefa 097). Modelo próprio do revisor: 4.500 histórias aleatórias de 3 a 5 servidores, 1.024 delas com perda definitiva de um servidor, todas convergentes; 15 mutações, todas mortas; o segredo não apareceu em 311 KB de textos gerados nem nos arquivos do banco. O médio principal: o resumo parava para sempre se o único servidor com um segredo se perdesse; a regra de specs/008 mudou (D-0053).
 
@@ -330,7 +333,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em paralelo: 080 e 094 (revisor). Depois da revisão da 085, a 097 (dados); depois de 080 e 094, a 096 (revisor). A 094 vem antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em paralelo: 080 (revisor) e 097 (dados). Depois da 080, a 096 (revisor) e a 098 (api), antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só

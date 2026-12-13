@@ -6,7 +6,7 @@ reservada-em:
 papel: revisor
 fase: F1
 spec: specs/005-protocolo-dns.md
-depende-de: ["080", "094"]
+depende-de: ["080"]
 arquivos: [test/compare/, test/check/, scripts/check-fuzz.sh, docs/development.md, CHANGELOG.md]
 ---
 
