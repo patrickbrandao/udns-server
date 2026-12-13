@@ -19,6 +19,7 @@ import (
 	"hash"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -411,63 +412,161 @@ func TestTSIGMACLength(t *testing.T) {
 	}
 }
 
-// TestTSIGConstantTime reads the source of VerifyTSIG, because no behavior tells a comparison in
-// constant time from another, and a clock is not a reliable test. What the client sent as MAC and
-// what it should have sent are only compared with each other by hmac.Equal.
+// TestTSIGConstantTime reads the source of the package, because no behavior tells a comparison in
+// constant time from another, and a clock is not a reliable test.
+//
+// It follows the MAC that came in a message, the field mac of tsigRecord: without it there is
+// nothing to compare. What it asks of the code is that the field is never copied, sliced,
+// indexed, pointed to or given to another function, in any file. It can only be:
+//
+//   - an argument of hmac.Equal, itself and not through a variable, in any position;
+//   - the argument of len, because the length is no secret;
+//   - on the left side of an assignment;
+//   - appended by the method data, which writes the record.
+//
+// Code that is right and written in another way fails too: write it in this way. The test goes
+// by the name of the field, whatever the variable before it is. It does not see who reads the MAC
+// from the message again, without the field.
 func TestTSIGConstantTime(t *testing.T) {
-	file, err := parser.ParseFile(token.NewFileSet(), "tsig.go", nil, 0)
+	files, err := filepath.Glob("*.go")
 	must(t, err)
-	imported := false
-	for _, i := range file.Imports {
-		switch path, _ := strconv.Unquote(i.Path.Value); path {
-		case "crypto/hmac":
-			imported = i.Name == nil
-		case "bytes", "slices", "strings", "reflect":
-			t.Errorf("tsig.go imports %s, whose comparisons stop at the first difference", path)
-		}
-	}
-	if !imported {
-		t.Error("tsig.go does not import crypto/hmac by its name")
-	}
 	source := func(n ast.Node) string {
 		var b strings.Builder
 		must(t, printer.Fprint(&b, token.NewFileSet(), n))
 		return b.String()
 	}
-	// Every place of VerifyTSIG that has a MAC, by the innermost call around it.
-	uses := make(map[string]int)
-	for _, d := range file.Decls {
-		f, ok := d.(*ast.FuncDecl)
-		if !ok || f.Name.Name != "VerifyTSIG" {
+	compared := 0
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		var path []ast.Node
-		ast.Inspect(f.Body, func(n ast.Node) bool {
-			if n == nil {
-				path = path[:len(path)-1]
-				return true
-			}
-			path = append(path, n)
-			if e, ok := n.(*ast.SelectorExpr); ok && (source(e) == "r.mac" || source(e) == "t.digest") {
-				use := "outside a call"
-				for _, around := range slices.Backward(path) {
-					if call, ok := around.(*ast.CallExpr); ok {
-						use = source(call)
-						break
-					}
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		must(t, err)
+		imported := false // crypto/hmac, by its name
+		for _, i := range file.Imports {
+			switch path, _ := strconv.Unquote(i.Path.Value); path {
+			case "crypto/hmac":
+				imported = i.Name == nil
+			case "bytes", "slices", "strings", "reflect":
+				if name == "tsig.go" {
+					t.Errorf("tsig.go imports %s, whose comparisons stop at the first difference", path)
 				}
-				uses[use]++
 			}
-			return true
-		})
+		}
+		for _, d := range file.Decls {
+			f, ok := d.(*ast.FuncDecl)
+			writes := ok && f.Recv != nil && f.Name.Name == "data"
+			var path []ast.Node
+			ast.Inspect(d, func(n ast.Node) bool {
+				if n == nil {
+					path = path[:len(path)-1]
+					return true
+				}
+				path = append(path, n)
+				e, ok := n.(*ast.SelectorExpr)
+				if !ok || e.Sel.Name != "mac" {
+					return true
+				}
+				around := path[len(path)-2]
+				switch around := around.(type) {
+				case *ast.AssignStmt:
+					ok = slices.Contains(around.Lhs, ast.Expr(e))
+				case *ast.CallExpr:
+					called := source(around.Fun)
+					equal := called == "hmac.Equal" && imported
+					if equal {
+						compared++
+					}
+					// The field mac of TSIGKey is a function: to call it is something else.
+					ok = equal || called == "len" || called == "append" && writes || around.Fun == ast.Expr(e)
+				default:
+					ok = false
+				}
+				if !ok {
+					t.Errorf("%s uses the MAC of a message in a way that this test does not allow: %s", name, source(around))
+				}
+				return true
+			})
+		}
 	}
-	const equal = "hmac.Equal(r.mac, t.digest[:len(r.mac)])"
-	if uses[equal] != 2 {
-		t.Errorf("VerifyTSIG does not compare with %s", equal)
+	if compared == 0 {
+		t.Error("no MAC is compared with hmac.Equal")
 	}
-	for use := range uses {
-		if use != equal && use != "len(r.mac)" && !strings.HasPrefix(use, "key.sum(t.digest[:0], ") {
-			t.Errorf("VerifyTSIG uses a MAC in a way that this test does not know: %s", use)
+}
+
+// countedHash writes down what is done with a hash.
+type countedHash struct {
+	hash.Hash
+	work *[]string
+}
+
+func (h countedHash) Write(b []byte) (int, error) {
+	*h.work = append(*h.work, fmt.Sprintf("write %d", len(b)))
+	return h.Hash.Write(b)
+}
+
+func (h countedHash) Sum(b []byte) []byte {
+	*h.work = append(*h.work, "sum")
+	return h.Hash.Sum(b)
+}
+
+// TestTSIGSameWork counts the work of VerifyTSIG, without a clock: a message with a key that does
+// not exist takes the same MAC as one with a wrong signature, which takes the same as a right one.
+func TestTSIGSameWork(t *testing.T) {
+	var work []string
+	counted := func(k TSIGKey) TSIGKey {
+		start := k.mac
+		k.mac = func() hash.Hash {
+			h := start()
+			work = append(work, fmt.Sprintf("start %d", h.Size()))
+			return countedHash{h, &work}
+		}
+		return k
+	}
+	saved := noTSIGKeys
+	t.Cleanup(func() { noTSIGKeys = saved })
+	for i, k := range noTSIGKeys {
+		noTSIGKeys[i] = counted(k)
+	}
+	for _, a := range []TSIGAlgorithm{TSIGHMACSHA256, TSIGHMACSHA512} {
+		s, right := newSigner(t, a)
+		_, wrong := newSigner(t, a) // the name of the key, and another secret
+		_, another := newSigner(t, TSIGHMACSHA256+TSIGHMACSHA512-a)
+		renamed := *right
+		renamed.name = mustName(t, "other.example")
+		for _, cut := range []int{0, a.Size() / 2} {
+			s.cut = cut
+			m := unpack(t, s.sign("", updateMessage()))
+			verify := func(key *TSIGKey, want error) []string {
+				t.Helper()
+				if key != nil {
+					k := counted(*key)
+					key = &k
+				}
+				work = nil
+				if _, err := m.VerifyTSIG(unixTime(tsigNow), func(Name) *TSIGKey { return key }); !errors.Is(err, want) {
+					t.Fatalf("%v, MAC cut by %d: %v, want %v", a, cut, err, want)
+				}
+				return work
+			}
+			want := verify(right, nil)
+			if !slices.Contains(want, "sum") {
+				t.Fatalf("%v: the work is not counted: %q", a, want)
+			}
+			for _, tt := range []struct {
+				name string
+				key  *TSIGKey
+				err  error
+			}{
+				{"wrong signature", wrong, TSIGBadSig},
+				{"unknown key", nil, TSIGBadKey},
+				{"key of another algorithm", another, TSIGBadKey},
+				{"key with another name", &renamed, TSIGBadKey},
+			} {
+				if got := verify(tt.key, tt.err); !slices.Equal(got, want) {
+					t.Errorf("%v, MAC cut by %d, %s: the work is %q, want %q", a, cut, tt.name, got, want)
+				}
+			}
 		}
 	}
 }
@@ -554,6 +653,8 @@ func TestTSIGKeyCheck(t *testing.T) {
 	}
 	zero := with(func(s *tsigSigner) { s.name, s.secret = "\x04none\x00", make([]byte, 32) })
 	root := with(func(s *tsigSigner) { s.name = "\x00" })
+	short512 := other
+	short512.algorithm, short512.cut = "\x0fhmac-sha512-256\x00", 32
 	tests := []struct {
 		name   string
 		signer tsigSigner
@@ -576,6 +677,10 @@ func TestTSIGKeyCheck(t *testing.T) {
 		{"key of another algorithm, same secret", with(func(s *tsigSigner) { s.secret = other.secret }),
 			finder(key512), TSIGBadKey},
 		{"unknown algorithm", with(func(s *tsigSigner) { s.algorithm = "\x09hmac-sha1\x00" }), finder(key), TSIGBadKey},
+		// The names of HMAC_SHA256_128 and HMAC_SHA512_256 in dnspython (docs/dns.md).
+		{"hmac-sha256-128", with(func(s *tsigSigner) { s.algorithm, s.cut = "\x0fhmac-sha256-128\x00", 16 }),
+			finder(key), TSIGBadKey},
+		{"hmac-sha512-256", short512, finder(key512), TSIGBadKey},
 		{"algorithm is the root", with(func(s *tsigSigner) { s.algorithm = "\x00" }), finder(key), TSIGBadKey},
 		{"algorithm with two labels", with(func(s *tsigSigner) { s.algorithm = "\x0bhmac-sha256\x01a\x00" }),
 			finder(key), TSIGBadKey},

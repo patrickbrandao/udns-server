@@ -223,7 +223,11 @@ same key. No operation uses it yet: DNS UPDATE will require it.
 | Truncated signature | accepted from half of its length on: 16 bytes for `hmac-sha256` and 32 for `hmac-sha512`; the one of the answer has the same length as the one of the request |
 
 Names of keys and of algorithms ignore the case of letters. `dig` and `nsupdate` truncate the signature when the name of
-the algorithm in the key has a length in bits, such as `hmac-sha256-128`.
+the algorithm in the key has a length in bits, such as `hmac-sha256-128`, and still send the name `hmac-sha256`.
+
+dnspython sends the name with the length instead: its `HMAC_SHA256_128` and `HMAC_SHA512_256` are algorithms of other
+names, `hmac-sha256-128` and `hmac-sha512-256`, which the server refuses with `BADKEY`. With dnspython, use
+`hmac-sha256` (`HMAC_SHA256`) or `hmac-sha512` (`HMAC_SHA512`).
 
 | Problem | Answer | TSIG record of the answer |
 |---|---|---|
