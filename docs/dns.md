@@ -1,7 +1,76 @@
 # DNS protocol
 
-The server has its own implementation of the DNS protocol. It does not answer queries yet: this page describes how
-messages are read and written, and grows with each feature.
+The server has its own implementation of the DNS protocol. It does not listen for queries yet: this page describes how
+it answers them, how messages are read and written, and how records are written in text. It grows with each feature.
+
+## Answers
+
+| Question | Answer |
+|---|---|
+| Name and type that exist | the records, with `AA` |
+| Name that exists, without that type | no records, with the SOA of the zone in the authority section |
+| Name that only exists as the parent of another one | the same: not `NXDOMAIN` |
+| Name that does not exist | `NXDOMAIN`, with the SOA |
+| Name that a wildcard covers | the records of the wildcard, with the name of the question |
+| Name at or below a delegation | the NS records, and the addresses of the servers that the zone has, without `AA` |
+| DS of a delegation | the records of the parent zone, also when the server has the other zone too |
+| Name that is an alias (CNAME) | the CNAME and, when the target is in the same zone, the answer for the target |
+| Zone that the server does not have | `REFUSED` |
+| Any, in a server that has not received its first whole copy | `SERVFAIL` |
+| Type `ANY` | a single set of the name: the one with the shortest data (RFC 8482) |
+| Type `AXFR` or `IXFR`, or a class other than `IN` | `REFUSED` |
+
+- The server never offers recursion: `RA` is always off, and `RD` is copied from the query.
+- The names of an answer repeat the letters of the question, in the same case.
+- The TTL of the SOA in a negative answer is the lowest of its own and of its last field, the minimum (RFC 2308). It is
+  how long a resolver remembers that the name does not exist.
+- The version of the server is not given to anyone: a question for `version.bind` is of class `CH`, and gets `REFUSED`.
+- A query that is signed with TSIG is answered as any other, without a signature.
+
+### Aliases
+
+An answer follows up to 8 aliases. It stops before that at a loop, and at a target that is in another zone, even one of
+the same server. The resolver goes on from the last alias with another query. When the last name does not exist, the
+answer is `NXDOMAIN`, with the aliases (RFC 6604).
+
+### Wildcards
+
+Wildcards follow RFC 4592, which is not always what one expects:
+
+- a wildcard covers the names that do not exist, at any depth: `*.example.com` answers for `a.b.example.com`;
+- a name that exists is not covered, whatever its types: with a TXT record at `www.example.com`, a question for its
+  address has no answer, even if `*.example.com` has an A record;
+- neither are the names below one that exists: with the same record, `a.www.example.com` does not exist;
+- NS records at a wildcard delegate nothing.
+
+### Addresses that go along
+
+The answer for NS, MX, SRV, SVCB or HTTPS has the addresses of the names that the records lead to, when they are in the
+same zone. They are left out when there is no room. In a delegation, though, the addresses of the servers whose names
+are inside the delegated zone are needed: without room for them, the answer has `TC` (RFC 9471).
+
+### Size
+
+| Transport | Largest answer |
+|---|---|
+| UDP, query without EDNS | 512 bytes |
+| UDP, query with EDNS | the size that the client takes, from 512 to 1232 bytes |
+| TCP | 65535 bytes |
+
+An answer that does not fit has `TC` and no records, so that the client asks again over TCP. A record is never sent
+without the others of its set, and the answer to a forged address is no longer than needed.
+
+### Zones with problems
+
+Two servers can accept, at the same time, edits that are only good one without the other. The zone that results is
+answered as it is: an MX record that leads to an alias is served, and so on. A zone without a SOA answers with the
+records that it has, and with `SERVFAIL` where the answer would be negative.
+
+### Defects
+
+If an answer fails because of a defect in the server, the client receives `SERVFAIL`, the server goes on, and the log
+has `panic while answering a DNS message`, with the name asked for and where it happened, at most once a minute. The
+field `not_logged` counts the other ones. The address of the client is not in the log.
 
 ## Messages that are read
 
@@ -179,3 +248,26 @@ The records with the same name and type form a set, with a single TTL from 0 to 
   data is compared byte by byte (RFC 3597);
 - has up to 32 KB, counting for each record its name, 10 bytes and its data, without compression;
 - is stored in the canonical order of DNSSEC, not in the order in which it was typed.
+
+## Checks of a zone
+
+A zone is checked as a whole, after the sets. These problems refuse an edit:
+
+- the zone has no SOA, or no NS at its own name;
+- a set whose name is not in the zone, or that is there twice, or a SOA at another name;
+- a CNAME together with records of another type, or at the name of the zone;
+- an MX, NS or SRV that leads to an alias of the same zone. SVCB and HTTPS may.
+
+These are only warnings, because the zone does what its records say:
+
+| Warning | What happens |
+|---|---|
+| NS, MX or SRV that leads to a name of the zone without an address | mail or service unreachable; in a delegation, the zone below may be too |
+| Alias that leads to a name of the zone that does not exist | `NXDOMAIN` |
+| Alias in a loop, or in a chain of more than 8 | the name may never have an answer |
+| Record other than an address at or below a delegation | never in an answer: it is of the other zone |
+| DS without NS records at the same name, or at the name of the zone | no use |
+| NS at a wildcard | it delegates nothing |
+
+A problem says the name, the type and, when it is of one field, the field and the name in it:
+`example.com. MX exchange mail.example.com.: the name is an alias (CNAME) in this zone; use the name that the alias leads to`.

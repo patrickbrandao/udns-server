@@ -105,7 +105,11 @@ func (b *Builder) AddQuestion(q Question) error {
 // addresses in a referral are, the caller sets Header.Truncated.
 //
 // To leave out a whole set of records when one does not fit, use Mark and Rollback.
-func (b *Builder) AddRecord(s Section, r Record) error {
+func (b *Builder) AddRecord(s Section, r Record) error { return b.addRecord(s, r, 0) }
+
+// addRecord is AddRecord for a record whose name is the one that begins at offset owner of the
+// message, or is not known to be there, with zero.
+func (b *Builder) addRecord(s Section, r Record, owner int) error {
 	switch {
 	case s < b.section || int(s) >= numSections:
 		return ErrOrder
@@ -115,7 +119,7 @@ func (b *Builder) AddRecord(s Section, r Record) error {
 		return ErrNoSpace
 	}
 	start := b.pos
-	if err := b.putRecord(r); err != nil {
+	if err := b.putRecord(r, owner); err != nil {
 		b.cut(start)
 		if errors.Is(err, ErrNoSpace) && s != SectionAdditional {
 			b.Header.Truncated = true
@@ -210,8 +214,8 @@ func (b *Builder) Finish() ([]byte, error) {
 }
 
 // putRecord writes a record. When it fails, the caller removes what it wrote.
-func (b *Builder) putRecord(r Record) error {
-	if !putName(b, r.Name.wire, true) || b.free() < recordFixedLen {
+func (b *Builder) putRecord(r Record, owner int) error {
+	if !b.putOwner(r.Name, owner) || b.free() < recordFixedLen {
 		return ErrNoSpace
 	}
 	b.put16(uint16(r.Type))
@@ -225,6 +229,24 @@ func (b *Builder) putRecord(r Record) error {
 	// The length is at most the one of the message.
 	binary.BigEndian.PutUint16(b.buf[start-2:], uint16((b.pos-start)&0xffff))
 	return nil
+}
+
+// putOwner writes the name of a record, which begins at offset owner of the message if that is not
+// zero. Names of two bytes or less are written again: a pointer to them saves nothing.
+func (b *Builder) putOwner(name Name, owner int) bool {
+	isPointer := owner != 0 && b.buf[owner] > MaxLabelLen
+	if owner == 0 || owner > maxPointer && !isPointer || name.Len() <= 2 {
+		return putName(b, name.wire, true)
+	}
+	if b.free() < 2 {
+		return false
+	}
+	if isPointer {
+		b.pos += copy(b.buf[b.pos:], b.buf[owner:owner+2])
+	} else {
+		b.put16(uint16(owner&maxPointer) | 0xc000)
+	}
+	return true
 }
 
 // putData writes the data of a record of type t, checking and compressing its names.

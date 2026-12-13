@@ -54,8 +54,10 @@ func (e *DuplicateError) Error() string { return "the same as record " + strconv
 
 // RRset is a set of records of class IN with the same name, type and TTL (RFC 2181, section 5).
 // Use NewRRset or ParseRRset to make one. Its data cannot be changed afterwards, so copies of a
-// set may share it, in any goroutine. The other fields belong to each copy: to answer with the
-// name of the question, as a wildcard does, copy the set and change Name.
+// set may share it, in any goroutine.
+//
+// The fields are to be read, not changed: what NewRRset checked is true only of the three of
+// them together with the data. The one change that has a use is the name, and WithName makes it.
 type RRset struct {
 	Name Name
 	Type Type
@@ -88,7 +90,9 @@ func NewRRset(name Name, t Type, ttl uint32, data [][]byte) (RRset, error) {
 	for i, d := range data {
 		start := len(own)
 		own = append(own, d...)
-		d = own[start:] // what is checked is what the set keeps
+		// What is checked is what the set keeps. Without room after it, an append to one record
+		// never writes on the next one.
+		d = own[start:len(own):len(own)]
 		if err := ValidateData(t, d); err != nil {
 			return RRset{}, &RecordError{Index: i, Err: err}
 		}
@@ -142,16 +146,29 @@ func checkRRset(t Type, ttl uint32, count int) error {
 	}
 }
 
+// WithName returns the same records with another name, sharing the data: the one of the question,
+// to answer from a wildcard or to repeat its letters. The result is for a message only. A longer
+// name takes it past MaxRRsetLen, and a signature is made of the set as it is in the zone (RFC
+// 4035, section 5.3.2).
+func (s *RRset) WithName(name Name) RRset {
+	return RRset{Name: name, Type: s.Type, TTL: s.TTL, data: s.data}
+}
+
 func recordLen(name Name, data []byte) int { return name.Len() + recordFixedLen + len(data) }
 
 // AddTo adds the records of the set to a section of the message in b, in order and without
 // allocating. It stops at the first one that Builder.AddRecord refuses and returns that error:
 // the ones before stay in the message, unless the caller uses Builder.Mark and Rollback.
+//
+// It writes the same bytes as AddRecord, or fewer: the name of the first record is all that the
+// others need, however long it is and however many names the message has.
 func (s *RRset) AddTo(b *Builder, section Section) error {
+	first, owner := b.pos, 0
 	for _, d := range s.data {
-		if err := b.AddRecord(section, s.record(d)); err != nil {
+		if err := b.addRecord(section, s.record(d), owner); err != nil {
 			return err
 		}
+		owner = first
 	}
 	return nil
 }

@@ -421,6 +421,8 @@ func TestParseDataErrors(t *testing.T) {
 		{TypeHTTPS, "1 . ech=AAT+DQAB", " ech: " + string(errECH)},           // and in the contents
 		{TypeHTTPS, "1 . ech=AAX+DQAA", " ech: " + string(errECH)},           // a longer list than the value
 		{TypeHTTPS, "1 . ech=AAT+DQAAAA==", " ech: " + string(errECH)},       // and a shorter one
+		// The list says 4 bytes, and there is a whole configuration after it.
+		{TypeHTTPS, `\# 17 0001 00 0005 000a 0004 fe0d0000 fe0d0000`, " ech: " + string(errECH)},
 		{TypeHTTPS, "1 . ech=" + strings.Repeat("AAAA", 21846), " ech: " + string(errParamLong)},
 		{TypeHTTPS, "1 . ech=AAT+DQAA key5=a", " ech: " + string(errParamTwice)},
 		{TypeHTTPS, "1 . mandatory=ech", " mandatory: " + string(errMandatoryGone)},

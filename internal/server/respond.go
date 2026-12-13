@@ -1,0 +1,327 @@
+package server
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net/netip"
+	"runtime/debug"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/log"
+)
+
+const (
+	// MaxUDPSize is the largest answer over UDP, and the size of UDP message that the server
+	// says it takes (specs/005; RFC 9715).
+	MaxUDPSize = 1232
+	// headerLen is the length of the header of a message.
+	headerLen = 12
+	// maxRefusedRecords is the number of records above which a message whose operation the
+	// server does not know is not read: the answer then has only the header. A NOTIFY has up to
+	// three: SOA, OPT and TSIG.
+	maxRefusedRecords = 4
+	// panicLogInterval is the shortest time between two records of a panic in the log.
+	panicLogInterval = time.Minute
+)
+
+// Source is where the zones come from.
+type Source interface {
+	// Zones returns the zones as they are now, or nil when the server does not have its first
+	// whole copy yet (specs/008). An answer uses only what one call returns, so an edit of
+	// several sets is seen whole or not at all.
+	Zones() *dns.Zones
+}
+
+// Logger is the part of log.Logger that is used here.
+type Logger interface {
+	Log(t log.Type, level log.Level, msg string, fields ...log.Field)
+}
+
+// Transport is how a message came.
+type Transport uint8
+
+// Transports.
+const (
+	UDP Transport = iota
+	TCP
+)
+
+// Query is a message that came to the server.
+type Query struct {
+	// Message must not change during Respond, which does not keep it.
+	Message   []byte
+	Source    netip.Addr // who sent it
+	Transport Transport
+}
+
+// Reply is what to do with a message.
+type Reply struct {
+	// Message is the answer, or nil to send none.
+	Message []byte
+	// RCode is the whole response code of the answer.
+	RCode dns.RCode
+	// Zone is the zone that answered, or nil.
+	Zone *dns.Zone
+	// Name tells the answers that are the same to who receives them, for the limit of answers:
+	// it is the name of the question, unless the answer is the same for a whole part of the
+	// zone. It is then the delegation, the name above the ones that a wildcard covers, or the
+	// zone, for names that do not exist. It is in the letters of the question.
+	Name dns.Name
+}
+
+// Responder answers queries. It may be used by any number of goroutines.
+type Responder struct {
+	source Source
+	log    Logger
+	now    func() time.Time
+
+	lastPanic atomic.Int64 // when one was logged, in nanoseconds since 1970
+	panics    atomic.Int64 // since then, that were not logged
+}
+
+// NewResponder returns a Responder for the zones of source.
+func NewResponder(source Source, logger Logger) *Responder {
+	return &Responder{source: source, log: logger, now: time.Now}
+}
+
+// Respond answers a message. The answer is written in buf, whose length is its limit: MaxUDPSize
+// over UDP, where the client may ask for less, and dns.MaxMessageLen over TCP. It must have at
+// least dns.MinUDPSize bytes, and no part of the message.
+//
+// A panic does not go past it: the answer is SERVFAIL, and the log says why (specs/005, RF-03).
+func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
+	a := answer{buf: buf} // it holds the message, so that neither is on the heap
+	m := &a.query
+	defer func() {
+		if v := recover(); v != nil {
+			r.logPanic(v, m)
+			reply = bare(buf, q.Message, dns.RCodeServFail)
+		}
+	}()
+	h, err := dns.CheckHeader(q.Message)
+	switch {
+	case errors.Is(err, dns.ErrFormat):
+		return bare(buf, q.Message, dns.RCodeFormErr)
+	case err != nil: // too short, or itself an answer: one to it could go on forever
+		return Reply{}
+	}
+	if h.Opcode != dns.OpcodeQuery {
+		// The messages of an operation that is not known may have another format (RFC 8906,
+		// section 3.1.4). So what cannot be read does not matter.
+		if recordCount(q.Message) > maxRefusedRecords || m.Unpack(q.Message) != nil {
+			return bare(buf, q.Message, dns.RCodeNotImp)
+		}
+		return a.fail(dns.RCodeNotImp)
+	}
+	if err := m.Unpack(q.Message); err != nil {
+		return a.fail(dns.RCodeFormErr)
+	}
+	if q.Transport == UDP {
+		limit := dns.MinUDPSize
+		if m.HasEDNS {
+			limit = m.EDNS.MaxUDP()
+		}
+		a.buf = buf[:min(len(buf), limit)]
+	}
+	return r.respond(&a)
+}
+
+// respond answers a message that could be read.
+func (r *Responder) respond(a *answer) Reply {
+	q := &a.query.Question
+	switch {
+	case a.query.HasEDNS && a.query.EDNS.Version != 0:
+		return a.fail(dns.RCodeBadVers) // RFC 6891, section 6.1.3
+	case !a.query.HasQuestion:
+		return a.fail(dns.RCodeFormErr)
+	case q.Class != dns.ClassIN, q.Type == dns.TypeAXFR, q.Type == dns.TypeIXFR:
+		return a.fail(dns.RCodeRefused)
+	}
+	zones := r.source.Zones()
+	if zones == nil {
+		return a.fail(dns.RCodeServFail)
+	}
+	zone := zones.Find(q.Name, q.Type)
+	if zone == nil {
+		return a.fail(dns.RCodeRefused)
+	}
+	return a.resolve(zones, zone)
+}
+
+// answer is an answer being written.
+type answer struct {
+	buf   []byte
+	query dns.Message
+	b     dns.Builder
+	start dns.Mark // of the records
+	reply Reply
+}
+
+// begin starts the answer, which repeats the question and has the OPT record if the query has
+// one (RFC 6891, sections 6.1.1 and 7). Of the header, only the identifier, the operation and RD
+// come from the query (RFC 1035, section 4.1.1; for CD, RFC 4035, section 3.1.6).
+func (a *answer) begin(rcode dns.RCode) error {
+	h := &a.query.Header
+	a.b.Reset(a.buf, dns.Header{
+		ID: h.ID, Response: true, Opcode: h.Opcode, RecursionDesired: h.RecursionDesired, RCode: rcode,
+	})
+	if a.query.HasQuestion {
+		if err := a.b.AddQuestion(a.query.Question); err != nil {
+			return err
+		}
+	}
+	a.start = a.b.Mark()
+	if !a.query.HasEDNS {
+		return nil
+	}
+	return a.b.SetEDNS(dns.EDNS{UDPSize: MaxUDPSize, DO: a.query.EDNS.DO}) // RFC 3225, section 3
+}
+
+// fail returns an answer that has only a response code.
+func (a *answer) fail(rcode dns.RCode) Reply {
+	a.reply.RCode, a.reply.Name = rcode, a.query.Question.Name
+	if err := a.begin(rcode); err != nil {
+		return a.broken(err)
+	}
+	return a.finish()
+}
+
+func (a *answer) finish() Reply {
+	msg, err := a.b.Finish()
+	if err != nil {
+		return a.broken(err)
+	}
+	a.reply.Message = msg
+	return a.reply
+}
+
+// broken is for what only a defect of the program brings about: a buffer that is too small, or
+// records that are not valid. Respond handles it like any other panic.
+func (a *answer) broken(err error) Reply { panic(err) }
+
+// resolve answers the question from zone (RFC 1034, section 4.3.2, steps 3 and 6).
+func (a *answer) resolve(zones *dns.Zones, zone *dns.Zone) Reply {
+	if err := a.begin(dns.RCodeNoError); err != nil {
+		return a.broken(err)
+	}
+	q := &a.query.Question
+	a.reply.Zone = zone
+	r := zone.Lookup(q.Name, q.Type)
+	a.reply.Name = sameAnswer(q.Name, &r)
+	// It is about the first name, whatever comes after an alias (RFC 6604, section 2.1).
+	a.b.Header.Authoritative = r.Kind != dns.Referral
+	var followed [dns.MaxAliases]dns.Name
+	for i := 0; r.Kind == dns.Alias; i++ {
+		// Where the answer stops, the client goes on with another query: after too many
+		// aliases, at one that is already there, and at a name of another zone.
+		if i == len(followed) || slices.ContainsFunc(followed[:i], r.Set.Name.Equal) {
+			return a.finish()
+		}
+		followed[i] = r.Set.Name
+		if a.add(dns.SectionAnswer, &r) {
+			return a.truncated()
+		}
+		target := r.Target()
+		if zones.Find(target, q.Type) != zone {
+			return a.finish()
+		}
+		r = zone.Lookup(target, q.Type)
+	}
+
+	section := dns.SectionAuthority
+	switch r.Kind {
+	case dns.Found:
+		section = dns.SectionAnswer
+	case dns.NoName:
+		a.b.Header.RCode = dns.RCodeNXDomain // of the last name (RFC 6604, section 3)
+	case dns.NoSOA, dns.NotInZone:
+		return a.fail(dns.RCodeServFail)
+	}
+	a.reply.RCode = a.b.Header.RCode
+	if a.add(section, &r) {
+		return a.truncated()
+	}
+	switch err := r.AddAdditional(&a.b); {
+	case errors.Is(err, dns.ErrNoSpace):
+		return a.truncated() // RFC 9471, section 3.1
+	case err != nil:
+		return a.broken(err)
+	}
+	return a.finish()
+}
+
+// add adds the set of r to a section, and reports whether it did not fit.
+func (a *answer) add(s dns.Section, r *dns.Result) (full bool) {
+	err := r.Set.AddTo(&a.b, s)
+	if err != nil && !errors.Is(err, dns.ErrNoSpace) {
+		a.broken(err)
+	}
+	return err != nil
+}
+
+// truncated returns the answer without any record and with TC. The client ignores what is there
+// and asks again over TCP (RFC 2181, section 9), so there is no use in sending more bytes than
+// the query had to an address that may be forged.
+func (a *answer) truncated() Reply {
+	a.b.Rollback(a.start)
+	a.b.Header.Truncated = true
+	return a.finish()
+}
+
+// sameAnswer returns what goes in Reply.Name.
+func sameAnswer(name dns.Name, r *dns.Result) dns.Name {
+	switch {
+	case r.Kind == dns.NoName, r.Kind == dns.Referral:
+		return r.Set.Name // of the SOA, which is the one of the zone, or of the NS
+	case r.Wildcard:
+		return r.Encloser
+	default:
+		return name
+	}
+}
+
+// bare returns an answer that has only a header, for when the rest of the message was not read,
+// or is what went wrong. It uses nothing that can fail.
+func bare(buf, msg []byte, rcode dns.RCode) Reply {
+	if len(buf) < headerLen || len(msg) < headerLen {
+		return Reply{}
+	}
+	buf = buf[:headerLen]
+	clear(buf)
+	copy(buf, msg[:2])
+	const keep = 0x79 // the operation and RD
+	buf[2] = 0x80 | msg[2]&keep
+	buf[3] = byte(rcode & 0xf)
+	return Reply{Message: buf, RCode: rcode}
+}
+
+// recordCount returns how many records the header of msg declares.
+func recordCount(msg []byte) (n int) {
+	for i := 6; i < headerLen; i += 2 {
+		n += int(binary.BigEndian.Uint16(msg[i:]))
+	}
+	return n
+}
+
+// logPanic writes a panic to the log, unless another one was written a short time ago: a client
+// that found a message that causes one can send it as many times as it wants. The address of the
+// client is not there, because it is personal data that does not help to find the defect.
+func (r *Responder) logPanic(v any, m *dns.Message) {
+	defer func() { _ = recover() }() // it runs after the recover of Respond: nothing else would stop a panic here
+	now := r.now().UnixNano()
+	last := r.lastPanic.Load()
+	if last != 0 && now-last < int64(panicLogInterval) || !r.lastPanic.CompareAndSwap(last, now) {
+		r.panics.Add(1)
+		return
+	}
+	r.log.Log(log.TypeService, log.LevelError, "panic while answering a DNS message",
+		log.String("panic", fmt.Sprint(v)),
+		log.String("name", m.Question.Name.String()),
+		log.String("record_type", m.Question.Type.String()),
+		log.Int64("not_logged", r.panics.Swap(0)),
+		log.String("stack", string(debug.Stack())))
+}

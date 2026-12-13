@@ -35,6 +35,15 @@
 // Message.Unpack does not do those checks: what comes from the network and is going to be
 // stored has to go through ValidateData or NewRRset.
 //
+// # Zones
+//
+// NewZone makes a zone from its sets, ready to be looked up by any number of goroutines, and says
+// what is wrong with it. NewZones puts the zones of a server together. Neither ever changes.
+// Zone.Lookup tells what answers a question, and not how the message is: that is in
+// internal/server.
+//
+// # Canonical form
+//
 // Name.Compare, AppendCanonicalData and RRset.AppendCanonical give the canonical order and form
 // that DNSSEC signs (RFC 4034, section 6).
 //

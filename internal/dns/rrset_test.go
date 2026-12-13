@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -176,11 +177,18 @@ func TestRRsetOwnsData(t *testing.T) {
 		clear(r.Data)
 	}
 	check("who read it")
-	// A name of its own is of the copy only.
-	shared.Name = mustName(t, "other.example")
-	if s.Name != name {
-		t.Errorf("the name became %s", s.Name)
+	// Another name is of the copy only.
+	other := mustName(t, "other.example")
+	renamed := s.WithName(other)
+	if s.Name != name || renamed.Name != other || renamed.Type != s.Type || renamed.TTL != s.TTL ||
+		!reflect.DeepEqual(renamed.data, s.data) {
+		t.Errorf("%+v became %+v", s, renamed)
 	}
+	// An append to a record inside the package does not reach the next one.
+	for _, d := range s.data {
+		_ = append(d, "xyz"...)
+	}
+	check("an append")
 	// What was read stays as it was while the next ones are read.
 	var read [][]byte
 	for r := range s.Records() {
@@ -233,6 +241,43 @@ func TestRRsetAddTo(t *testing.T) {
 	}
 }
 
+// TestRRsetAddToNames writes sets in messages where the name is new, has a part that is new, is
+// all there, or is past the last offset that a pointer holds.
+func TestRRsetAddToNames(t *testing.T) {
+	long := strings.Repeat("a.", 118) + "example.com"
+	for _, owner := range []string{".", "a", "example.com", "www.example.com", long} {
+		for _, before := range []int{0, 100, maxPointer - headerLen - 30, 20000} {
+			s, err := ParseRRset(mustName(t, owner), TypeMX, 300, []string{"1 a", "2 b." + strings.TrimPrefix(owner, "."), "3 c", "4 d"}, Name{})
+			must(t, err)
+			s2 := s.WithName(mustName(t, "x.example.com"))
+			var b Builder
+			b.Reset(make([]byte, MaxMessageLen), Header{})
+			must(t, b.AddQuestion(Question{Name: mustName(t, "example.com"), Type: TypeMX, Class: ClassIN}))
+			var want []Record
+			// Enough names to fill the table of the ones that are known.
+			for i := 0; b.pos < before; i++ {
+				r := Record{Name: mustName(t, strconv.Itoa(i)+".net"), Type: TypeTXT, Class: ClassIN, Data: []byte("\x01a")}
+				must(t, b.AddRecord(SectionAnswer, r))
+				want = append(want, r)
+			}
+			for _, s := range []RRset{s, s2, s} {
+				start := b.pos
+				must(t, s.AddTo(&b, SectionAnswer))
+				want = slices.AppendSeq(want, s.Records())
+				// The name of the set once, the one that its data has once, and then 2 bytes for
+				// each record. The data has 6 or 7 bytes.
+				if size, limit := b.pos-start, 2*len(long)+4*(2+recordFixedLen+7); start <= maxPointer && size > limit {
+					t.Errorf("%s after %d bytes: %d bytes, more than %d", owner, start, size, limit)
+				}
+			}
+			m := unpack(t, string(finish(t, &b)))
+			if got := slices.Collect(m.Records(SectionAnswer)); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s after %d bytes: other records came out", owner, before)
+			}
+		}
+	}
+}
+
 func TestRRsetErrors(t *testing.T) {
 	name := mustName(t, "example.com")
 	tests := []struct {
@@ -271,12 +316,46 @@ func TestRRsetErrors(t *testing.T) {
 	if !errors.As(err, &record) || record.Index != 1 || !errors.As(err, &duplicate) || duplicate.Index != 0 {
 		t.Errorf("duplicate: %v", err)
 	}
+	// What is wrong with the set as a whole is checked by NewRRset too, and not only before it.
+	a, alias := []byte{10, 0, 0, 1}, []byte("\x01a\x00")
+	for _, tt := range []struct {
+		t    Type
+		ttl  uint32
+		data [][]byte
+		want error
+	}{
+		{TypeA, 1, nil, ErrRRsetEmpty},
+		{TypeA, MaxTTL + 1, [][]byte{a}, ErrTTL},
+		{TypeCNAME, 1, [][]byte{alias, []byte("\x01b\x00")}, ErrRRsetSingle},
+		{TypeOPT, 1, [][]byte{nil}, ErrRRsetType},
+	} {
+		if _, err := NewRRset(name, tt.t, tt.ttl, tt.data); !errors.Is(err, tt.want) {
+			t.Errorf("NewRRset of %s: %v, want %v", tt.t, err, tt.want)
+		}
+	}
 	// SVCB is compared byte by byte (RFC 3597, section 6).
 	if _, err := ParseRRset(name, TypeSVCB, 1, []string{"1 a", "1 A"}, name); err != nil {
 		t.Errorf("SVCB in two cases: %v", err)
 	}
 	if _, err := ParseRRset(name, TypeCNAME, 0, []string{"a"}, name); err != nil {
 		t.Errorf("CNAME: %v", err)
+	}
+}
+
+// TestRRsetAllocations has one allocation for the data of all the records. The other ones are the
+// canonical form of each record, the list of them and the list in the set.
+func TestRRsetAllocations(t *testing.T) {
+	name := mustName(t, "example.com")
+	var data [][]byte
+	for i := range 100 {
+		data = append(data, append([]byte{99, byte(i)}, make([]byte, 98)...))
+	}
+	if n := testing.AllocsPerRun(20, func() {
+		if _, err := NewRRset(name, TypeTXT, 1, data); err != nil {
+			t.Error(err)
+		}
+	}); n != 100+3 {
+		t.Errorf("%v allocations for 100 records", n)
 	}
 }
 

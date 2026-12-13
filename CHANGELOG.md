@@ -25,6 +25,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Protection against DNS messages made to take long to read: a limit of work proportional to the length of the message,
   which no message of DNS software reaches, and a check of the header that refuses early the queries that no client
   sends. `docs/dns.md` has the rules.
+- Answers from zones in memory, not used by `serve` yet: wildcards, delegations with their addresses, aliases, negative
+  answers and truncation, without DNSSEC; and the checks of a zone as a whole, which tell what refuses an edit from what
+  is only a warning. `docs/dns.md` has both lists.
 
 ### Changed
 
