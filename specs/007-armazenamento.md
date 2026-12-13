@@ -57,6 +57,7 @@ Regras:
 - Uma zona ou conta segue a regra da maior versão: uma exclusão mais nova que a recriação vale, mesmo feita por quem
   ainda não sabia dela. Entre duas recriações simultâneas, vence a mais nova inteira. Nos dois casos, o histórico mostra o
   que perdeu e o resultado da gravação avisa, para que se possa restaurar.
+- Duas criações simultâneas de um nome que nunca existiu juntam os itens das duas, pela mesma regra de cada item (D-0008).
 - O nome de uma conta não muda depois de criado.
 
 ### Lote
@@ -73,7 +74,8 @@ Regras:
   servidor. Passar do limite gera aviso e indica servidor com defeito: a mais antiga sai, e volta a partir dos lotes
   guardados quando houver lugar.
 - A exclusão de uma zona leva a versão da alteração mais nova da zona que a origem conhecia. O histórico marca como perdido
-  o que for mais novo que ela.
+  o conteúdo da zona (a zona, os conjuntos e as chaves DNSSEC) que for mais novo que ela. Para chaves TSIG e permissões, o
+  lote não diz se a origem as conhecia, e elas não recebem essa marca.
 - Antes de gravar, o lote é validado como um todo contra a zona resultante. Ele é recusado só pelos problemas que
   introduz; os que a zona já tinha, por edições simultâneas, viram aviso.
 - O histórico é formado pelos lotes guardados.

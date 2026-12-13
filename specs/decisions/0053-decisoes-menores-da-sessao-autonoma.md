@@ -30,8 +30,9 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - `sync.advertise` e `sync.peers` são listas de `host:porta`;
   - ACME sem `accept_terms`, ou sem porta HTTPS, é erro, e não ACME desligado em silêncio;
   - `sync.group_secret` tem no mínimo 32 caracteres; `admin.password`, de 12 a 128;
-  - os padrões da imagem Docker vêm de um perfil escolhido na compilação, e não de variáveis `ENV`, que passariam por
-    cima do arquivo de configuração.
+  - os padrões da imagem Docker vêm de um arquivo marcador que só a imagem traz, e não de variáveis `ENV`, que passariam
+    por cima do arquivo de configuração. Corrigido em 2026-12-13: antes, o perfil era escolhido na compilação, o que
+    dava à imagem outro binário e contrariava D-0027.
 - **Ajustes da validação (2026-12-11, revisão da tarefa 003):** uma variável de ambiente vazia conta como não
   definida, como já valia para a forma `_FILE`, exceto nas chaves de escuta, em que o valor vazio desliga o serviço,
   como manda specs/016. Chave pontilhada no nível de topo do YAML (`dns.listen: ...`) é
@@ -72,7 +73,7 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - `group secret` imprime 64 dígitos hexadecimais;
   - `healthcheck` consulta `/readyz` na porta de métricas, enquanto não existir o soquete local de specs/016; com
     `metrics.listen` vazio, falha;
-  - o perfil da imagem é escolhido na compilação, com `-X main.profile=container`;
+  - o perfil da imagem é reconhecido na execução, pelo arquivo marcador;
   - as métricas são escritas no formato de texto do Prometheus sem biblioteca externa, com nomes iniciados por
     `udns_`;
   - `SIGHUP` relê a configuração, aplica o que specs/016 permite e avisa quais chaves alteradas exigem reinício.

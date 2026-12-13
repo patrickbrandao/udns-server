@@ -11,6 +11,11 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 101 entregue (0559d29): os cinco defeitos que passavam ou travavam `make crash` são acusados em até 6 s, com a causa. O teste compara as tabelas linha a linha com um modelo próprio e cobre lote reenviado, reserva, parte privada ausente, lotes fora de ordem e edição recusada: 600 interrupções em 2m23s, nenhum defeito do produto. O primeiro envio foi recusado por tempo (`internal/store` passou de 10 minutos no macOS, com a máquina carregada): tarefa 103. A coluna `change.displaced`, da 102, não é comparada.
+- 2026-12-13: tarefa 102 entregue (b0dda12): o histórico não marca mais como perdidas chaves TSIG e permissões que o autor da exclusão conhecia; a reposição da reserva tem custo limitado; disco cheio e arquivo sem escrita são recusados na abertura com a causa; com `-race`, o teste aleatório perde um servidor. 18 mutações, todas reprovadas. A migração 0002 foi alterada no lugar: banco de desenvolvimento já criado com ela precisa ser recriado.
+- 2026-12-13: tarefa 098 entregue (efba160): `make dist` e `make image` compilam sem cache compartilhado e ignoram variáveis como `GOAMD64` e `NODE_ENV`, que antes mudavam o binário em silêncio. Cada binário da imagem é lido de volta e comparado. Mostrou que a imagem levava outro binário, contra D-0027: tarefa 104.
+- 2026-12-13: tarefa 099 entregue (10e66c2): testes do DNS que não dependem de prazo e cobrem as lacunas da revisão da 095; textos corrigidos, inclusive o DS de zona filha não delegada, que é escolha nossa. O produto não muda.
+- 2026-12-13: tarefa 096 entregue (893ef4b): a comparação acusa os sete defeitos que passavam e cobre IPv6, várias consultas por conexão, tamanhos exatos e respostas só com cabeçalho: 18.148 perguntas e 68 mensagens, sem diferença sem explicação. O fuzzing para um alvo que passa de 1024 MiB (14 alvos em 900 s, de 62 a 425 MiB). Nenhum defeito do produto.
 - 2026-12-13: tarefa 100 entregue (cf87c29): resposta malformada da API aparece como erro dentro da página, sem perder o que foi digitado; a conferência fica só em `web/src/api/shapes.ts`; o texto exato de um nome tem tipo opaco (`Raw`); avisos rolam com a página em telas baixas; `Retry-After` respeitado. As 15 mutações da revisão da 093 reprovam.
 - 2026-12-13: tarefa 080 entregue (4b9957b): `make crash`, no `make check-full`: 600 mortes do processo por SIGKILL em pontos medidos da gravação, da abertura, do checkpoint e do fechamento, sem lote pela metade, lote confirmado perdido nem versão que regride; 1 a 3 minutos. Três defeitos plantados, todos acusados. Não cobre queda de energia. Nenhum pacote fora de `test/` pode importar `test/`.
 - 2026-12-13: tarefa 097 entregue (89f8ccf): o resumo conta todo lote gravado, e o pedido de segredo ausente é uma lista à parte (`MissingPrivate`, `BatchWithPrivate`, `CountMissingPrivate`); custo igual com mil e com dez mil lotes; reserva com teto de 256 por item; `Result.Undone` avisa o que foi anulado; banco com log é conferido só com leitura antes de abrir. 40 mutações reprovadas. Mudou a migração 0002 no lugar: refazer bancos de desenvolvimento.
@@ -111,21 +116,31 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 101 | revisor | em andamento (lacunas do teste de interrupção) |
-| 099 | dns | em andamento (retoques do DNS) |
-| 096 | revisor | em andamento (pontos cegos da comparação e do fuzzing) |
-| 098 | revisor | em andamento (versões publicadas sem cache nem ambiente) |
+| 103 | revisor | em andamento (tempo dos testes do banco; adiantada: 589 s de 600 no último gancho) |
+| 104 | api | em andamento (mesmo binário na imagem e na release) |
+| 105 | revisor | em andamento (vigilância da comparação, do fuzzing e da interrupção) |
+| 106 | web | em andamento (telas estreitas e erros da interface) |
 
 ## Revisões pendentes
 
-- 100 (commit cf87c29): revisão em andamento desde 2026-12-13.
-- 097 (commit 89f8ccf): revisão em andamento desde 2026-12-13.
-- **Tempo dos testes do banco:** com `-race`, `internal/store` levou de 197 a 326 s no gancho, com a máquina carregada; o limite do Go é de 10 minutos por pacote. Reduzir antes da F2, que acrescenta testes.
+- **Para a primeira tarefa de DNS da F2:** `TestUDPBackoff` (`listen_test.go:1021-1026` em `10e66c2`) não nota uma pausa que volta pela metade em vez de zerar, e, com a pausa presa, reprova com a mensagem errada (revisão da 099).
+- 102 (commit b0dda12): revisão em andamento desde 2026-12-13.
+- 098 (commit efba160): revisão em andamento desde 2026-12-13.
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
 - **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 101: aprovada com 2 médios e 4 baixos, todos do teste (juntados à tarefa 105). Nenhum defeito do produto. Para o revisor, a parte "inteiro ou nada" do critério de saída da F1 está provada para morte do processo; queda de energia fica fora. De 9 defeitos plantados, 7 acusados; passaram a exclusão de conta que não limpa a reserva e os erros nas colunas do histórico. A specs/007 agora diz que duas criações simultâneas de um nome novo juntam os itens.
+
+Revisão da 100: aprovada com 3 médios e 8 baixos (tarefa 106). Nada em `web/` impede fechar a F1. 849 testes de unidade e 451 conferências no Chrome passam; a senha não aparece em texto, atributo, histórico nem console; 255 páginas com respostas alteradas continuam de pé; 81 de 95 mutações válidas mortas. O médio mais antigo: em 360 px de largura, o foco fica atrás da barra de pendências.
+
+Revisão da 096: aprovada com 3 médios e 9 baixos, todos do teste (tarefa 105). Para o revisor, a parte da comparação do critério de saída da F1 está provada: em `893ef4b`, 18.148 perguntas e 68 mensagens, com as 5.049 diferenças em 108 grupos de motivo escrito. Ele conferiu os 63 grupos novos contra as respostas reais de BIND, Knot e NSD. De 18 defeitos válidos plantados, 12 foram acusados; os 6 que passaram são de transporte ou de perguntas ainda não feitas.
+
+Revisão da 099: aprovada com 3 baixos (dois de teste, anotados para a F2, e um de spec, resolvido em specs/005). Nenhuma mudança no produto. Os testes passaram com paradas de 60 ms a 11 s em dezenas de posições, em macOS e Linux, e 20 das 21 mutações reprovaram.
+
+Revisão da 097: aprovada com 2 médios e 7 baixos (tarefas 102 e 103). Nada em `internal/store` impede fechar a F1. Modelo próprio do revisor: 2.000 grupos com servidor defeituoso, em 9 ordens cada, e 64 mundos corretos, 32 com perda definitiva, sem divergência; com a reserva cheia, o que volta dos lotes vem sem a parte sigilosa, e o pedido de reenvio resolve. 19 quedas reais, com todas as edições confirmadas de volta. 42 mutações, 39 mortas. O médio principal: o histórico marca como perdidas chaves TSIG e permissões que o autor da exclusão conhecia.
 
 Revisão da 080: aprovada com 1 alto, 2 médios e 6 baixos (tarefa 101), todos do teste. Nenhum defeito do produto. De 13 defeitos plantados, 7 acusados, 1 travou o teste, 4 passaram (lote reenviado, reserva, segredo ausente, marcas de exclusão) e 1 é o limite já documentado (`synchronous=OFF`). "Inteiro ou nada" está provado para edições locais e lotes em sequência; falta provar para esses quatro caminhos antes de fechar a F1.
 
@@ -346,7 +361,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em paralelo: 096, 098 e 101 (revisor) e 099 (dns), todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em paralelo: 103 e 105 (revisor), 104 (api) e 106 (web). Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -375,6 +390,7 @@ Levantado pela 078. A tarefa do `openapi.yaml` decide cada ponto, como decisão 
     papéis em inglês. Avisar quando um TXT sem aspas vira várias strings (revisão da 071).
 11. Um tipo de registro sem formulário (DNSKEY, tipo desconhecido) ainda falha ao abrir "Edit": mostrar só leitura. As
     exclusões respondem 204 sem corpo, e o 429 leva `Retry-After` (tarefa 100).
+12. Números das respostas: inteiros, com faixa, e listas de até 1.000 itens, conferidos pela interface (revisão da 100).
 
 ## Para a F3: sincronização (da 076 e da 077)
 
@@ -385,6 +401,7 @@ Levantado pela 078. A tarefa do `openapi.yaml` decide cada ponto, como decisão 
   lê-la. A cópia completa leva criações, marca de segredo ausente e reserva.
 - A limpeza por prazo não apaga o lote que um servidor da lista ainda pede por segredo ausente, nem o que está na reserva e
   ainda pode valer (prazo em specs/004). Só esses lotes ficam; os seguintes são apagados.
+- Um lote inválido deixa o resumo da origem parado, e os seguintes entram: o servidor precisa mostrar isso ao operador.
 - Depois que um lote é apagado por prazo, ninguém responde ao pedido dele, e o que saiu da reserva por teto não volta.
 - O pedido de segredo ausente é atendido uma vez por lote e por conexão: sem isso, vira laço de reenvio.
 - Lote adiado por versão à frente (`Result.Ahead`, `ErrTooFarAhead`): tentar de novo e avisar.

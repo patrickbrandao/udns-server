@@ -84,7 +84,9 @@ conexão; quem não a tem ignora o pedido. Um pedido sem resposta não atrasa os
 mas fica visível: a interface e as métricas mostram quantos itens esperam a parte sigilosa, e um administrador resolve
 informando uma nova.
 
-A cópia completa leva as versões de criação, a marca de segredo ausente e a reserva ([007](007-armazenamento.md)).
+A cópia completa leva as versões de criação, a marca de segredo ausente e a reserva ([007](007-armazenamento.md)). A marca
+das alterações que não couberam na reserva não é enviada: quem recebe marca todas as alterações dos itens com a reserva
+cheia, e marcar a mais não muda o resultado.
 
 Um lote pode precisar esperar por ter versão muito à frente do relógio local, seja qual for a origem: o relógio lógico
 leva a versão adiantada de um servidor para os lotes dos outros. A espera de uma origem não atrasa as demais.

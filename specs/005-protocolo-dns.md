@@ -47,7 +47,7 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 | Nome só existe como pai de outro | sem dados, não NXDOMAIN |
 | Curinga cobre o nome | dados sintetizados |
 | Nome abaixo de uma delegação | referência com NS e os endereços (glue), sem `AA` |
-| DS no ponto de delegação | respondido pela zona pai |
+| DS no ponto de delegação | respondido pela zona pai; se ela está aqui e não delega o nome, ou não está aqui, pela zona filha |
 | CNAME | CNAME e, se o alvo estiver na mesma zona, os dados do alvo |
 | Zona não hospedada | REFUSED |
 | Servidor sem a primeira cópia completa | SERVFAIL |

@@ -41,7 +41,7 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Logs de contêiner nos exemplos | 3 arquivos de 10 MB | driver `local` do Docker | `deploy/` |
 | Registro de consultas ligado por prazo | no máximo 72 h ligado | desligamento automático | tela, API ou CLI |
 | Modo debug | no máximo 72 h ligado | desligamento automático | tela, API ou CLI |
-| Lotes guardados para reenvio | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
+| Lotes guardados para reenvio, com a marca local das alterações que não couberam na reserva | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Marcas de exclusão | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Alteração guardada sem efeito, com a parte sigilosa cifrada: chegou antes da zona ou da conta dela, ou perdeu para uma mais nova que uma exclusão ainda não recebida pode anular | até todos os servidores confirmarem os lotes até o que a venceu, e no mínimo 7 dias; nunca além da marca de exclusão da zona ou da conta, se houver | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Marca de que a parte sigilosa de um item ainda não chegou | até ela, ou uma versão mais nova do item, chegar | a própria gravação do item | fixo |
