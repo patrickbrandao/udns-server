@@ -7,6 +7,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -56,7 +57,8 @@ const childLoadsEnv = "GO_TEST_UDNS_SERVER_LOADS"
 
 // childReadyEnv names a file that a child writes once it is ready, with childReadyLine.
 // The file belongs to that child alone, so it tells that the child itself is ready, which
-// an answer of /readyz does not: another server may hold the port (task 062).
+// an answer of /readyz does not: another server may hold the port (task 062). Only a child
+// that does not run main() gets it: see tryStartChild.
 const childReadyEnv = "GO_TEST_UDNS_SERVER_READY"
 
 // childReadyLine returns the content of the file of childReadyEnv: the process that wrote
@@ -182,6 +184,11 @@ func childEnviron(t *testing.T, dataDir, port string, vars map[string]string) []
 // 200. A nil stdout or stderr is collected in child.stdout or child.stderr. When the port
 // chosen by freePort was taken in the meantime, even by another udns-server, it starts
 // another child on another port.
+//
+// The child runs main(), as the real process does, unless vars ask for a change of its
+// system (childSystem). The log of a child that runs main() must have the level info, or
+// debug, and go to the collected standard output or to service.log, where its started record
+// tells that it is ready (task 064).
 func startChild(t *testing.T, vars map[string]string, stdout, stderr *os.File) *child {
 	t.Helper()
 	return startChildOn(t, freePort, vars, stdout, stderr)
@@ -210,16 +217,40 @@ func startChildOn(t *testing.T, choosePort func(*testing.T) int, vars map[string
 func (c *child) portTaken(t *testing.T) bool {
 	t.Helper()
 	out := c.stderrText()
+	for _, log := range c.logs() {
+		out += log
+	}
+	return portTaken(out)
+}
+
+// logs returns what the child logged so far to a collected standard output and to a
+// service.log that is a regular file: see portTaken.
+func (c *child) logs() []string {
+	var list []string
 	if c.stdout != nil {
-		out += c.stdout.String()
+		list = append(list, c.stdout.String())
 	}
 	path := filepath.Join(c.dataDir, "logs", "service.log")
 	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
 		if data, err := os.ReadFile(path); err == nil {
-			out += string(data)
+			list = append(list, string(data))
 		}
 	}
-	return portTaken(out)
+	return list
+}
+
+// loggedStarted reports whether the child itself, and not another process, logged that it
+// is ready on addr. A last line still being written is left out.
+func (c *child) loggedStarted(t *testing.T, addr string) bool {
+	t.Helper()
+	for _, log := range c.logs() {
+		for _, r := range records(t, log[:strings.LastIndexByte(log, '\n')+1]) {
+			if r["msg"] == "started" && r["pid"] == float64(c.cmd.Process.Pid) && r["metrics"] == addr {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // tryStartChild starts one child on port, as startChild does. ok is false when the child
@@ -229,8 +260,15 @@ func tryStartChild(t *testing.T, port int, vars map[string]string, stdout, stder
 	c = &child{dataDir: t.TempDir(), done: make(chan struct{})}
 	addr := "127.0.0.1:" + strconv.Itoa(port)
 	c.url = "http://" + addr
-	ready := filepath.Join(t.TempDir(), "ready")
-	env := append(childEnviron(t, c.dataDir, strconv.Itoa(port), vars), childReadyEnv+"="+ready)
+	env := childEnviron(t, c.dataDir, strconv.Itoa(port), vars)
+	// A child whose system the test changes cannot run main(), and writes a file once it is
+	// ready. Any other child runs main(), which has no hook for that file, and tells it by its
+	// started record (task 064).
+	ready := ""
+	if vars[childSubscribedEnv] != "" || vars[childStderrWaitEnv] != "" || vars[childLoadsEnv] != "" {
+		ready = filepath.Join(t.TempDir(), "ready")
+		env = append(env, childReadyEnv+"="+ready)
+	}
 	if dir, ok := vars["UDNS_DATA_DIR"]; ok {
 		c.dataDir = dir
 	}
@@ -268,12 +306,19 @@ func tryStartChild(t *testing.T, port int, vars map[string]string, stdout, stder
 	// then found the child before it handled signals, which ended it at once (task 062). So
 	// the child itself says first that it is ready, which it is once it handles signals and
 	// holds the port; only then is the port asked.
-	want := childReadyLine(c.cmd.Process.Pid, addr)
+	isReady := func() bool { return c.loggedStarted(t, addr) }
+	if ready != "" {
+		want := childReadyLine(c.cmd.Process.Pid, addr)
+		isReady = func() bool {
+			data, err := os.ReadFile(ready)
+			return err == nil && string(data) == want
+		}
+	}
 	waitFor(t, startTimeout, "the child to be ready", func() bool {
 		if c.exited() {
 			return true
 		}
-		if data, err := os.ReadFile(ready); err != nil || string(data) != want {
+		if !isReady() {
 			return false
 		}
 		code, _, err := httpGet(t, c.url+"/readyz")
@@ -346,34 +391,70 @@ func (c *child) serviceLog(t *testing.T) string {
 // TestStartChildForeignServer reproduces the review of task 061: the port chosen for a
 // child belongs to another server, which answers 200 to /readyz as the child would. That
 // answer is not taken for the one of the child, which is started again on another port,
-// and gets SIGTERM only once it handles it.
+// and gets SIGTERM only once it handles it. Both ways of a child to tell that it is ready
+// are checked (task 064).
 func TestStartChildForeignServer(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		vars map[string]string
+	}{
+		{"started record", map[string]string{"UDNS_LOG_SERVICE": "stdout"}},
+		{"ready file", map[string]string{"UDNS_LOG_SERVICE": "stdout", childStderrWaitEnv: "8s"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var asked atomic.Int32
+			foreign := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { asked.Add(1) }))
+			defer foreign.Close()
+			taken, ok := foreign.Listener.Addr().(*net.TCPAddr)
+			if !ok {
+				t.Fatalf("address of the other server: %v", foreign.Listener.Addr())
+			}
+			ports := 0
+			c := startChildOn(t, func(t *testing.T) int {
+				t.Helper()
+				if ports++; ports == 1 {
+					return taken.Port
+				}
+				return freePort(t)
+			}, tt.vars, nil, nil)
+			if c.url == foreign.URL || ports < 2 || asked.Load() != 0 {
+				t.Errorf("the child is at %s after %d ports, and the other server, at %s, was asked %d times", c.url, ports,
+					foreign.URL, asked.Load())
+			}
+			if code, _ := c.stop(t, syscall.SIGTERM); code != exitOK {
+				t.Errorf("exit code %d (%v), stderr %q", code, c.waitErr, c.stderrText())
+			}
+			out := c.stdout.String()
+			if r := record(t, out, "started"); r == nil || r["pid"] != float64(c.cmd.Process.Pid) || !hasRecord(t, out, "stopped") {
+				t.Errorf("want the started record of process %d and a stopped record:\n%s", c.cmd.Process.Pid, out)
+			}
+		})
+	}
+}
+
+// TestProcessVersion runs a command that ends with success through main(), as the real
+// process does: the exit code is 0, the text goes to the standard output and nothing to the
+// standard error (task 064).
+func TestProcessVersion(t *testing.T) {
 	t.Parallel()
-	var asked atomic.Int32
-	foreign := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { asked.Add(1) }))
-	defer foreign.Close()
-	taken, ok := foreign.Listener.Addr().(*net.TCPAddr)
-	if !ok {
-		t.Fatalf("address of the other server: %v", foreign.Listener.Addr())
+	var stdout, stderr, want bytes.Buffer
+	//nolint:gosec // runs the test binary itself, with fixed arguments
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "version")
+	cmd.Env = childEnviron(t, t.TempDir(), "2055", nil)
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
 	}
-	ports := 0
-	c := startChildOn(t, func(t *testing.T) int {
-		t.Helper()
-		if ports++; ports == 1 {
-			return taken.Port
-		}
-		return freePort(t)
-	}, map[string]string{"UDNS_LOG_SERVICE": "stdout"}, nil, nil)
-	if c.url == foreign.URL || ports < 2 || asked.Load() != 0 {
-		t.Errorf("the child is at %s after %d ports, and the other server, at %s, was asked %d times", c.url, ports,
-			foreign.URL, asked.Load())
+	if code := exitCodeOf(t, waitCmd(t, cmd)); code != exitOK {
+		t.Errorf("exit code %d, want %d", code, exitOK)
 	}
-	if code, _ := c.stop(t, syscall.SIGTERM); code != exitOK {
-		t.Errorf("exit code %d (%v), stderr %q", code, c.waitErr, c.stderrText())
+	// The child is the same binary, with the same version.
+	if err := writeVersion(&want, currentVersion(), false); err != nil {
+		t.Fatal(err)
 	}
-	out := c.stdout.String()
-	if r := record(t, out, "started"); r == nil || r["pid"] != float64(c.cmd.Process.Pid) || !hasRecord(t, out, "stopped") {
-		t.Errorf("want the started record of process %d and a stopped record:\n%s", c.cmd.Process.Pid, out)
+	if stdout.String() != want.String() || stderr.Len() != 0 {
+		t.Errorf("stdout %q, want %q; stderr %q, want none", stdout.String(), want.String(), stderr.String())
 	}
 }
 
