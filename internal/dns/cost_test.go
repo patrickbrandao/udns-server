@@ -2,6 +2,7 @@ package dns
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"reflect"
 	"slices"
@@ -21,11 +22,6 @@ func steps(msg []byte, known *knownNames) (m Message, used int, err error) {
 	if err != nil {
 		return m, 0, err
 	}
-	if m.HasQuestion {
-		if _, _, err := readName(msg, headerLen, len(msg), nil, &cost); err != nil {
-			return m, 0, err
-		}
-	}
 	err = m.unpackRecords(msg, off, &cost)
 	return m, noLimit - cost.left, err
 }
@@ -36,13 +32,22 @@ func checkKnownNames(t testing.TB, msg []byte) {
 	if len(msg) < headerLen {
 		return
 	}
+	table := new(knownNames)
 	plain, _, plainErr := steps(msg, nil)
-	known, _, knownErr := steps(msg, new(knownNames))
-	if (plainErr == nil) != (knownErr == nil) {
+	known, _, knownErr := steps(msg, table)
+	if !errors.Is(knownErr, plainErr) {
 		t.Fatalf("%v without known names, %v with them", plainErr, knownErr)
 	}
 	if plainErr == nil && !reflect.DeepEqual(plain, known) {
 		t.Fatalf("without known names %+v\nwith them %+v", plain, known)
+	}
+	for off, e := range table[:min(len(msg), len(table))] {
+		if e.size == 0 && e.jumps == 0 {
+			continue
+		}
+		if n, _, err := readName(msg, off, len(msg), nil, nil); err != nil || n != int(e.size) {
+			t.Fatalf("the name at %d is known to have %d bytes: %d, %v", off, e.size, n, err)
+		}
 	}
 }
 
@@ -193,7 +198,85 @@ func legitimate(t testing.TB) map[string]*compressor {
 		for c.add(ip6(1<<15|rnd.Uint32N(64)<<6), TypeNS, "", "", ip6(1<<15|rnd.Uint32N(64)<<6)) {
 		}
 	})
+	write("every level of targets that are not looked into, from the shortest", func(c *compressor, _ *random) {
+		zone := mustName(t, "example.org")
+		for i := 0; ; i++ {
+			target := mustName(t, strings.Repeat("a.", 122)+strconv.Itoa(100+i))
+			if !c.add(zone, TypeHTTPS, "\x00\x01", "", target) {
+				return
+			}
+			for _, n := range levels(target, 123, len(c.msg) < maxPointer) {
+				c.add(n, TypeA, "", "")
+			}
+		}
+	})
 	return messages
+}
+
+// levels returns a name and the ones above it, count in all, from the shortest one or from the
+// longest one.
+func levels(n Name, count int, shortest bool) []Name {
+	names := make([]Name, count)
+	for i := range names {
+		names[i], n = n, n.Parent()
+	}
+	if shortest {
+		slices.Reverse(names)
+	}
+	return names
+}
+
+// TestUnpackUpdate checks that the server accepts an UPDATE whose names are compressed with the
+// levels of a target that had to be whole. It is how miekg/dns compresses the UPDATE of a
+// client that adds an HTTPS record and removes sets at names above its target.
+func TestUnpackUpdate(t *testing.T) {
+	zone, target := mustName(t, "example.org"), mustName(t, strings.Repeat("a.", 33))
+	m := new(Message)
+	for _, typ := range []Type{TypeHTTPS, TypeSVCB} {
+		for count := range 34 {
+			for _, shortest := range []bool{false, true} {
+				c := &compressor{msg: []byte(header(0x2800, 1)), names: map[string]int{}}
+				c.name(zone, true)
+				c.msg = append(c.msg, "\x00\x06\x00\x01"...)
+				c.add(zone, typ, "\x00\x01", "", target)
+				for _, n := range levels(target, count, shortest) {
+					c.add(n, TypeA, "", "")
+				}
+				// The records of an UPDATE are in the second section.
+				binary.BigEndian.PutUint16(c.msg[6:], 0)
+				binary.BigEndian.PutUint16(c.msg[8:], c.count)
+				if err := m.Unpack(c.msg); err != nil || m.Len(SectionAuthority) != count+1 {
+					t.Errorf("%s, %d levels, the shortest first: %t: %v", typ, count, shortest, err)
+				}
+				_, used, err := steps(c.msg, new(knownNames))
+				if err != nil || used > len(c.msg)/2 {
+					t.Errorf("%s, %d levels: %d steps for %d bytes, %v", typ, count, used, len(c.msg), err)
+				}
+				checkKnownNames(t, c.msg)
+			}
+		}
+	}
+}
+
+// TestUnpackQuestionLevels checks that names compressed with the levels of the question are read
+// once too. The question is read without counting its steps, before the records.
+func TestUnpackQuestionLevels(t *testing.T) {
+	name := mustName(t, strings.Repeat("a.", maxLabels))
+	for _, shortest := range []bool{false, true} {
+		c := &compressor{msg: []byte(header(0x2800, 1)), names: map[string]int{}}
+		c.name(name, true)
+		c.msg = append(c.msg, "\x00\x06\x00\x01"...)
+		for _, n := range levels(name, maxLabels, shortest) {
+			c.add(n, TypeA, "", "")
+		}
+		if err := new(Message).Unpack(c.msg); err != nil {
+			t.Errorf("the shortest first: %t: %v", shortest, err)
+		}
+		if _, used, err := steps(c.msg, new(knownNames)); err != nil || used > 3*maxLabels {
+			t.Errorf("the shortest first: %t: %d steps for %d names, %v", shortest, used, maxLabels, err)
+		}
+		checkKnownNames(t, c.msg)
+	}
 }
 
 // TestUnpackLegitimate checks that the limit of steps is far from the messages that a program
@@ -254,7 +337,21 @@ func hostileMessages(size int) map[string][]byte {
 		trees, labels = append(trees, first+len(forest)), append(labels, labels[i]+n)
 		forest += strings.Repeat("\x01a", n) + pointerTo(trees[i])
 	}
+	// Every level of names that end in a pointer, from the shortest one: each costs its labels.
+	runs, starts := "\x00", []int{}
+	for len(runs) < room {
+		run := first + len(runs)
+		for i := range 100 {
+			starts = append(starts, run+2*(99-i))
+		}
+		runs += strings.Repeat("\x01a", 100) + pointerTo(first)
+	}
+	level := -1
 	return map[string][]byte{
+		"levels": message(runs, func() string {
+			level = (level + 1) % len(starts)
+			return pointerTo(starts[level])
+		}),
 		"chain":    message(chain, func() string { return pointerTo(last) }),
 		"pointers": message(pointers, func() string { return pointerTo(first + 2*maxLabels - 3) }),
 		"short chains of pointers": message(pointers, func() string {
@@ -321,6 +418,118 @@ func TestKnownNames(t *testing.T) {
 	}
 	for _, msg := range hostileMessages(1232) {
 		checkKnownNames(t, msg)
+	}
+}
+
+// TestKnownNamesErrors checks that a message refused with known names is refused for the same
+// reason as without them.
+func TestKnownNamesErrors(t *testing.T) {
+	owner := func(name string) string { return rr(name, TypeA, ClassIN, 0, "") }
+	// The last name goes over both limits, of pointers and of length: it has 100 bytes, and a
+	// pointer to 127 pointers, with 200 bytes before all of them or after.
+	both := func(before bool) []byte {
+		labels := strings.Repeat("\x01a", 100)
+		msg, last := header(0, 0, maxLabels+2), headerLen
+		if before {
+			msg += owner("\x00")
+		} else {
+			msg += owner(labels + "\x00")
+		}
+		for i := range maxLabels {
+			next := len(msg)
+			if before && i == maxLabels-1 {
+				msg += labels
+			}
+			msg, last = msg+rr(pointerTo(last), TypeA, ClassIN, 0, ""), next
+		}
+		return []byte(msg + owner(strings.Repeat("\x01b", 50)+pointerTo(last)))
+	}
+	// The second pointer of a name leads to a known one that ends after that pointer. Found by
+	// a random search.
+	overrun, err := hex.DecodeString("1234080b0001000a00000000017101710000010001c01000400001000000000000c01500010001000000000000" +
+		"c00e000e000100000000000bc02d03787878027878c039c02100100001000000000000c00c00110001000000000004c010c02dc01500110001" +
+		"000000000004c044c021c06c004000010000000000020101c039000e0001000000000004c021c044c08c00020001000000000002c039c02200" +
+		"0e0001000000000004c03fc09c")
+	must(t, err)
+	for _, tt := range []struct {
+		what string
+		msg  []byte
+		want error
+	}{
+		{"over both limits, the one of pointers first", both(false), errPointers},
+		{"over both limits, the one of length first", both(true), errNameLen},
+		{"known name that runs over the pointer to it", overrun, errShort},
+	} {
+		if _, _, err := steps(tt.msg, new(knownNames)); !errors.Is(err, tt.want) {
+			t.Errorf("%s: %v, want %v", tt.what, err, tt.want)
+		}
+		checkKnownNames(t, tt.msg)
+	}
+}
+
+// TestKnownNamesRandom compares the two readings of many small messages, with and without
+// errors, whose pointers lead mostly to labels and to other pointers.
+func TestKnownNamesRandom(t *testing.T) {
+	rnd := random(1)
+	results := map[error]int{}
+	for range 1500 {
+		msg := []byte(header(0x2800, 1) + "\x01q\x01q\x00\x00\x01\x00\x01")
+		places := []int{headerLen, headerLen + 2, headerLen + 4}
+		name := func() {
+			before := len(places)
+			for range rnd.IntN(4) {
+				places = append(places, len(msg))
+				// The bytes of a label are labels too, for a pointer to its middle.
+				label := []string{"\x01a", "\x02\x01a", "\x03\x01a\x00", "\x01\x00", "\x3f" + strings.Repeat("\x01", 63)}[rnd.IntN(5)]
+				msg = append(msg, label...)
+			}
+			if rnd.IntN(4) == 0 {
+				msg = append(msg, 0)
+				return
+			}
+			places = append(places, len(msg))
+			if rnd.IntN(64) == 0 {
+				before = len(places) // also the labels of the same name
+			}
+			target := places[before-1-rnd.IntN(min(before, 12))]
+			if rnd.IntN(16) == 0 {
+				target += rnd.IntN(3)
+			}
+			msg = append(msg, pointerTo(target)...)
+		}
+		count := 4 + rnd.IntN(12)
+		for range count {
+			name()
+			typ := []Type{Type(731), TypeNS, TypeMINFO}[rnd.IntN(3)]
+			msg = append(msg, rr("", typ, ClassIN, 0, "")...)
+			start := len(msg)
+			for range int(1 + typ/TypeMINFO%2) {
+				name()
+			}
+			binary.BigEndian.PutUint16(msg[start-2:], uint16((len(msg)-start)&0xffff))
+		}
+		binary.BigEndian.PutUint16(msg[6:], uint16(count&0xffff))
+		checkKnownNames(t, msg)
+		_, _, err := steps(msg, nil)
+		results[err]++
+	}
+	if results[nil] < 500 || results[errPointer] < 50 || results[errNameLen] < 50 {
+		t.Errorf("too few messages of some result: %v", results)
+	}
+	t.Log(results)
+}
+
+// TestKnownNamesSet checks that remembering a name goes no further than the first label that is
+// known. What is after it was not paid for: a hostile message could have 127 labels remembered
+// again by each pointer of 2 bytes.
+func TestKnownNamesSet(t *testing.T) {
+	msg := []byte("\x01a\x01b\x01c\x01d\x00")
+	var known, want knownNames
+	known[4].size = 4
+	known.set(msg, 0, 8, 0)
+	want[0].size, want[2].size, want[4].size = 8, 6, 4
+	if known != want {
+		t.Errorf("known names: %v", known[:len(msg)])
 	}
 }
 

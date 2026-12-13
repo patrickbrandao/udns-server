@@ -226,13 +226,21 @@ type nameBuffer [maxWire]byte
 // With cost, the steps are counted, and limited for all the names of the message together.
 func readName(msg []byte, off, end int, buf *nameBuffer, cost *nameCost) (n, next int, err error) {
 	begin := off
-	first := 0 // where the first pointer leads to
+	first, own := 0, 0 // where the first pointer leads to, and the length of the labels before it
 	steps, jumps := 0, 0
+	known := cost.table()
+	var ends *knownNames // known, only for the labels that the first pointer leads to
 	for {
 		start := off // of the labels being read
 		for off < end && isLabel(msg[off]) {
-			off += 1 + int(msg[off])
 			steps++
+			if ends != nil {
+				if size := ends.zero(off); size > 0 {
+					off += size
+					break
+				}
+			}
+			off += 1 + int(msg[off])
 		}
 		if off >= end {
 			if jumps > 0 {
@@ -251,7 +259,7 @@ func readName(msg []byte, off, end int, buf *nameBuffer, cost *nameCost) (n, nex
 			if jumps == 0 {
 				next = off + 1
 			}
-			return n, next, cost.add(msg, begin, first, n, jumps, steps)
+			return n, next, cost.add(msg, begin, first, own, n, jumps, steps)
 		case c < 0xc0: // 01 and 10: never assigned, or deprecated (RFC 6891, section 5)
 			return 0, 0, errLabelType
 		case off+1 >= end:
@@ -265,17 +273,14 @@ func readName(msg []byte, off, end int, buf *nameBuffer, cost *nameCost) (n, nex
 		if target < headerLen || target >= start {
 			return 0, 0, errPointer
 		}
+		ends = nil
 		if jumps == 1 {
-			first, next = target, off+2
-			if size, more, ok := cost.find(target); ok {
-				if n += size; n > maxWire {
-					return 0, 0, errNameLen
-				}
-				if jumps += more; jumps > maxLabels {
-					return 0, 0, errPointers
-				}
-				return n, next, cost.add(msg, begin, first, n, jumps, steps)
+			first, own, next = target, n, off+2
+			// A name over a limit is read to the end, which tells which limit comes first.
+			if size, more := known.find(target); n+size <= maxWire && jumps+more <= maxLabels && size+more > 0 {
+				return n + size, next, cost.add(msg, begin, first, own, n+size, jumps+more, steps)
 			}
+			ends = known
 		}
 		off, end = target, start
 	}
@@ -289,19 +294,22 @@ func isLabel(c byte) bool { return c-1 < MaxLabelLen }
 // is looked at.
 //
 // A message is first read without known, with up to half a step per byte, which is more than
-// most take. One that needs more is read again with known, which remembers what each label and
-// pointer of the names already read leads to. The limit is then one step per byte, and no
-// message that a program writes reaches it:
+// most take. One that needs more is read again with known, which remembers what the labels and
+// pointers already read lead to. The limit is then one step per byte, and no message that
+// follows the RFCs reaches it, because each label and pointer, of 2 bytes or more, costs one
+// step, however many names lead to it:
 //
 //   - A pointer to a name that the message has before, where Unpack looks for names (an owner,
-//     the question, or the data of the types in layoutOf), costs one step. So a name costs as
-//     many steps as it has labels and pointers written in it, and each takes 2 bytes or more:
-//     all the names together cost less than half a step per byte, however long they are and
-//     however they were compressed.
-//   - A pointer to any other place, such as a name in the data of a type that is not in
-//     layoutOf, costs the labels that are there, but only once for each place. Some programs
-//     may do that. To go from half a step to one step per byte, though, nearly all the message
-//     would have to be pointers, each to a place of its own with many labels.
+//     or the data of the types in layoutOf), costs one step, and nothing for what it leads to.
+//   - A pointer to a name in another place, such as the question or the target of an SVCB
+//     record, costs the labels from there to the first one that is known, or to the end, and
+//     one step for that one. All of them are known from then on. This holds for a name that is
+//     whole, as RFC 3597, section 4, and RFC 9460, section 2.2, ask in that data, whatever the
+//     order in which its levels are used.
+//
+// So all the names together cost half a step per byte at most. What costs more is a pointer to
+// data that is not looked into and that has pointers itself: only the labels up to the first
+// of these are remembered.
 //
 // The methods do nothing on a nil nameCost.
 type nameCost struct {
@@ -311,24 +319,46 @@ type nameCost struct {
 
 // knownNames has what was read at each offset that a pointer reaches: the length of the labels
 // from there to the end of the name, and the number of pointers. Both are zero when it is not
-// known, and at the root, where there is nothing to save.
+// known, and at the root, where there is nothing to save. It has a place for every offset, so
+// it is never full.
 //
 // The names have to be read in the order of the message. So the name that leads to an entry is
 // after the one that made the entry, which was after all that the entry stands for.
+//
+// When a label is known, so are the ones after it, up to the pointer or the zero.
 type knownNames [maxPointer + 1]struct{ size, jumps uint8 }
 
-// find returns what is known of the name at target, or false.
-func (c *nameCost) find(target int) (size, jumps int, ok bool) {
-	if c == nil || c.known == nil {
-		return 0, 0, false
+// table returns the known names, which may be nil.
+func (c *nameCost) table() *knownNames {
+	if c == nil {
+		return nil
 	}
-	e := c.known[target]
-	return int(e.size), int(e.jumps), e.size != 0 || e.jumps != 0
+	return c.known
+}
+
+// find returns what is known of the name at target, or zeros. It is only for the first pointer
+// of a name. What the next ones lead to has to end before the labels that came before them, and
+// an entry does not tell where its pointers go.
+func (t *knownNames) find(target int) (size, jumps int) {
+	if t == nil {
+		return 0, 0
+	}
+	return int(t[target].size), int(t[target].jumps)
+}
+
+// zero returns the length of the labels from off to the zero that ends them, or zero when it
+// is not known or they end in a pointer. It is the same for any name that goes through off.
+func (t *knownNames) zero(off int) int {
+	if off < len(t) && t[off].jumps == 0 {
+		return int(t[off].size)
+	}
+	return 0
 }
 
 // add counts the steps of the name read at msg[begin:], of n bytes, whose first pointer, if
-// jumps is not zero, leads to first. It returns errSteps when they are more than those left.
-func (c *nameCost) add(msg []byte, begin, first, n, jumps, steps int) error {
+// jumps is not zero, comes after own bytes and leads to first. It returns errSteps when they
+// are more than those left.
+func (c *nameCost) add(msg []byte, begin, first, own, n, jumps, steps int) error {
 	if c == nil {
 		return nil
 	}
@@ -338,20 +368,24 @@ func (c *nameCost) add(msg []byte, begin, first, n, jumps, steps int) error {
 	if c.known == nil {
 		return nil
 	}
-	off := begin
-	for ; isLabel(msg[off]); off += 1 + int(msg[off]) {
-		c.known.set(off, n-(off-begin), jumps)
-	}
+	c.known.set(msg, begin, n, jumps)
 	if jumps > 0 {
-		c.known.set(off, n-(off-begin), jumps)
-		c.known.set(first, n-(off-begin), jumps-1)
+		c.known.set(msg, first, n-own, jumps-1)
 	}
 	return nil
 }
 
-func (t *knownNames) set(off, size, jumps int) {
-	if off < len(t) {
+// set remembers the labels at msg[off:] and the pointer after them, which lead to size bytes
+// through jumps pointers. It stops at the first one that is known, so it goes no further than
+// what was paid for.
+func (t *knownNames) set(msg []byte, off, size, jumps int) {
+	for off < len(t) && t[off].size == 0 && t[off].jumps == 0 {
 		t[off].size, t[off].jumps = uint8(size&0xff), uint8(jumps&0xff)
+		if !isLabel(msg[off]) {
+			return
+		}
+		size -= 1 + int(msg[off])
+		off += 1 + int(msg[off])
 	}
 }
 

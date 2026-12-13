@@ -106,10 +106,12 @@ A compressed name may take 2 bytes of a message and more than 250 steps to read,
 The server reads all the names of a message in at most one and a half steps for each byte of the message, whatever the
 message has, and answers `FORMERR` to one that needs more.
 
-Messages from DNS software do not get there. A name that repeats the end of another one, or all of it, takes a single
-step for the repeated part, so a message takes less than half a step for each byte, with any number of records, names
-of any length and as much compression as possible. Only a message whose pointers lead to places with no name of a
-record, question or known type of data can reach the limit, and nearly all of it has to be such pointers.
+A message that follows the RFCs does not get there. The labels of a name count once, where they are written, however
+many names are compressed with them and in whatever order, so a message takes at most half a step for each byte, with
+any number of records, names of any length and as much compression as possible. This includes names compressed with the
+question, or with a name in data that the server does not look into, such as the target of an HTTPS record in a DNS
+UPDATE, because those names are written whole (RFC 3597 and RFC 9460). Only a message with many pointers to compressed
+names inside such data can reach the limit.
 
 ## Messages that are written
 

@@ -120,13 +120,7 @@ func (m *Message) unpackCostly(msg []byte, off int) error {
 	m.HasEDNS, m.tsig = false, 0
 	clear(m.sect[:])
 	var known knownNames
-	cost := &nameCost{left: len(msg), known: &known}
-	if m.HasQuestion {
-		if _, _, err := readName(msg, headerLen, off, nil, cost); err != nil {
-			return err
-		}
-	}
-	return m.unpackRecords(msg, off, cost)
+	return m.unpackRecords(msg, off, &nameCost{left: len(msg), known: &known})
 }
 
 // unpackRecords reads the records, which begin at off, and what comes after them.
