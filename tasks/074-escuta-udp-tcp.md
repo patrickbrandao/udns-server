@@ -1,12 +1,12 @@
 ---
 id: "074"
-status: em-andamento
-responsavel: agente dns (opus)
-reservada-em: 2026-12-13
+status: aberta
+responsavel:
+reservada-em:
 papel: dns
 fase: F1
 spec: specs/005-protocolo-dns.md
-depende-de: ["070"]
+depende-de: ["082"]
 arquivos: [internal/server/, docs/, CHANGELOG.md]
 ---
 
@@ -20,6 +20,8 @@ Escuta em IPv4 e IPv6 nos endereços da configuração, separada da resposta (qu
 - TCP: várias consultas por conexão, respostas fora de ordem, 10 s sem uso, 1000 conexões no total e 50 por origem;
   cliente lento não prende recursos além do limite.
 - Limite de respostas por rede de origem, com memória limitada e redes isentas; `QR` ligado é descartado.
+- O custo de ler uma mensagem hostil conta como abuso: recusar cedo com a função da 082, antes de ler o corpo.
+- Buffers reaproveitados nunca mudam enquanto uma mensagem lida deles está em uso.
 - Encerramento dentro do prazo da specs/016. A ligação em `cmd/` é da F2.
 
 ## Critérios de aceite

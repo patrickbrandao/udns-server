@@ -27,7 +27,7 @@ possa ser testado contra outros servidores.
 | TCP | 7766, 9210 |
 | Tamanho de UDP | 9715 |
 | ANY | 8482 |
-| Registros | 3596 (AAAA), 2782 (SRV), 8659 (CAA), 6698 (TLSA), 4255 (SSHFP), 9460 (SVCB e HTTPS) |
+| Registros | 3596 (AAAA), 2782 (SRV), 8659 (CAA), 6698 (TLSA), 4255 e 6594 (SSHFP), 9460 (SVCB e HTTPS) |
 | DNS reverso | 1035, 3596, 2317 |
 | DNSSEC | ver [006](006-dnssec.md) |
 | TSIG e DNS UPDATE | ver [013](013-acme-e-dns-update.md) |
@@ -84,13 +84,16 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - CNAME não convive com outro tipo no mesmo nome, e não é aceito na raiz da zona.
 - Nome completo de até 255 bytes; cada parte, até 63.
 - TTL de 0 a 2147483647; padrão 3600.
-- Um conjunto de registros ocupa no máximo 32 KB.
+- Um conjunto de registros ocupa no máximo 32 KB, somando por registro o nome, 10 bytes e os dados, sem compressão.
+- CNAME e SOA têm um único registro por conjunto.
 - Alvos de MX, NS e SRV não podem ser CNAME da mesma zona.
 
 ## Interfaces e contratos
 
 - `internal/dns` expõe: ler e escrever mensagens, ler e escrever cada tipo em texto e em binário.
 - O formato de texto dos registros segue a RFC 1035 e as RFCs de cada tipo. É o mesmo usado na API e na interface.
+- Nos dados de um registro, um nome sem ponto final é relativo à zona, e `@` é a própria zona.
+- Ponto e vírgula fora de aspas é recusado, e não tratado como comentário, para não cortar um valor em silêncio.
 
 ## Dados
 

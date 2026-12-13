@@ -210,6 +210,11 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   gravações até o processo reiniciar, e a resposta ao usuário diz que o resultado é desconhecido. Motivo: o SQLite pode
   reapresentar a transação depois de uma queda, e seguir gravando esconderia isso. As consultas continuam, porque a
   zona em memória é válida. Revisar se os operadores preferirem o encerramento do processo.
+- **Texto dos registros (2026-12-13, tarefa 071):** nome sem ponto final é relativo à zona (RFC 1035), e a interface
+  mostra o nome completo antes de gravar; ponto e vírgula e quebra de linha dentro de um valor são recusados, e não
+  interpretados; CAA só aceita as flags 0 e 128; parâmetros de SVCB fora da RFC 9460, como `ech`, só pelo número
+  (`key5`); a RFC 6594 entra no núcleo por causa do SHA-256 de SSHFP. Registros de um conjunto ficam em ordem canônica.
+  Revisar se uma zona real for recusada por isso.
 
 ## Motivo
 

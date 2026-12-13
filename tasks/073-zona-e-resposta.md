@@ -6,7 +6,7 @@ reservada-em:
 papel: dns
 fase: F1
 spec: specs/005-protocolo-dns.md
-depende-de: ["071"]
+depende-de: ["071", "082"]
 arquivos: [internal/dns/, internal/server/, CHANGELOG.md]
 ---
 
