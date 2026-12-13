@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -925,6 +926,170 @@ func dockerignoreProblems(dockerignore string) []string {
 	return problems
 }
 
+// ignoreRule is a pattern of a .dockerignore, ready to match paths.
+type ignoreRule struct {
+	parts     []string // the pattern, split at each /
+	exception bool     // the pattern starts with !
+}
+
+// ignoreRules reads the patterns of a .dockerignore. A ** next to other text in a name (a**b), which
+// Docker reads in its own way, is refused.
+func ignoreRules(dockerignore string) ([]ignoreRule, error) {
+	var rules []ignoreRule
+	for _, in := range ignorePatterns(dockerignore) {
+		p, exception := strings.CutPrefix(strings.TrimSpace(in.text()), "!")
+		p = strings.TrimPrefix(path.Clean(strings.TrimSpace(p)), "/")
+		parts := strings.Split(p, "/")
+		for _, part := range parts {
+			if _, err := path.Match(part, ""); err != nil || (part != "**" && strings.Contains(part, "**")) {
+				return nil, fmt.Errorf("pattern %q of .dockerignore: %q is not understood", in.text(), part)
+			}
+		}
+		rules = append(rules, ignoreRule{parts, exception})
+	}
+	return rules, nil
+}
+
+// matchParts reports whether a pattern matches a whole path, both split at each /: ** stands for any
+// number of names, also none when more of the pattern follows it.
+func matchParts(pattern, names []string) bool {
+	for i, part := range pattern {
+		if part == "**" {
+			rest := pattern[i+1:]
+			if len(rest) == 0 {
+				return len(names) > 0
+			}
+			first := 0
+			if !slices.Contains(rest, "**") { // only as many names as rest has can match it
+				first = max(0, len(names)-len(rest))
+			}
+			for j := first; j < len(names); j++ {
+				if matchParts(rest, names[j:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(names) == 0 {
+			return false
+		}
+		if ok, err := path.Match(part, names[0]); err != nil || !ok {
+			return false
+		}
+		names = names[1:]
+	}
+	return len(names) == 0
+}
+
+// leftOut reports whether Docker leaves a file out of the build context, as the package
+// patternmatcher of Moby (v0.6.1) does. The last pattern that matches the file or a folder above it
+// wins; Docker walks the folders from the root, and a pattern that would change nothing in a folder
+// is not tried there, so it does not count for the files in it.
+func leftOut(rules []ignoreRule, file string) bool {
+	names := strings.Split(file, "/")
+	matched := make([]bool, len(rules)) // by a folder above, then also by this one
+	out := false
+	for n := 1; n <= len(names); n++ {
+		out = false
+		for r, rule := range rules {
+			if !matched[r] && rule.exception == out {
+				matched[r] = matchParts(rule.parts, names[:n])
+			}
+			if matched[r] {
+				out = !rule.exception
+			}
+		}
+	}
+	return out
+}
+
+// protectedFamily is a kind of file that must never reach the build context.
+type protectedFamily struct {
+	name  string
+	files []string
+}
+
+// protectedSources are examples of the files that .dockerignore leaves out of cmd/, internal/ and
+// web/, by family (specs/003, "Arquivos fora do Git"; task 063). They are not a copy of its list: a
+// new pattern needs no example here, and removing one name of a family that keeps the others may
+// pass. A name with a / is checked as it is; any other one also as a folder with a code file in it.
+var protectedSources = []protectedFamily{
+	{"local configuration", []string{".env", ".env.local", "prod.env"}},
+	{"secrets and credentials", []string{"secrets/prod.txt", "secrets.yaml", "credentials.json", "api.token", ".netrc"}},
+	{"private keys", []string{"server.key", "server.key.bak", "server.pem", "server.p12", "vault.kdbx",
+		"Kexample.com.+013+12345.private", "id_rsa", "id_ed25519"}},
+	{"certificates", []string{"server.crt"}},
+	{"databases", []string{"udns.db", "udns.db-wal", "udns.db.old", "udns.sqlite", "udns.sqlite3", "country.mmdb"}},
+	{"dumps and backups", []string{"udns.dump", "udns.sql.gz", "udns.bak", "backup.tar.gz", "backup.json.enc"}},
+	{"logs", []string{"service.log", "logs/service.txt"}},
+	{"Git", []string{".git"}},
+}
+
+// protectedPaths are tried as they are written: the .env.local files that the project uses, and
+// examples of what the allowlist keeps out in the root of the repository; for the local data and
+// tmp/, it is the only protection. The .env of the root is not here, because it is versioned and
+// holds no secret.
+var protectedPaths = []protectedFamily{
+	{"local configuration", []string{".env.local", "web/.env.local", "deploy/dev/.env.local"}},
+	{"private keys", []string{"master.key"}},
+	{"local data", []string{"data/config.yaml", "volumes/udns1/config.yaml", "backups/config.yaml"}},
+	{"Git", []string{".git/config"}},
+	{"local material", []string{"tmp/notes.md"}},
+}
+
+// protectedFolders are the folders where the files of protectedSources are tried: one that does not
+// exist in each folder let in, with and without the exceptions for code files, so that the exception
+// of a test file, with its full path, never names one of them.
+var protectedFolders = []string{"cmd/leak-check/", "internal/leak-check/", "web/leak-check/", "web/src/leak-check/"}
+
+// protectedProblems reports the families of files that the patterns of a .dockerignore no longer
+// leave out (task 063), with the name of each file that would reach the build context, whatever the
+// reason: a pattern removed, its folder line removed, or an exception too wide.
+func protectedProblems(dockerignore string) ([]string, error) {
+	rules, err := ignoreRules(dockerignore)
+	if err != nil {
+		return nil, err
+	}
+	var p []string
+	check := func(family, name string, files []string) {
+		var in []string
+		for _, f := range files {
+			if !leftOut(rules, f) {
+				in = append(in, f)
+			}
+		}
+		if len(in) > 0 {
+			p = append(p, fmt.Sprintf("%s: the patterns no longer leave %s out of the build context: %s would get in (%d of "+
+				"the %d paths tried). Put back the pattern that left it out, also as a folder (<pattern>/**), or make the "+
+				"exception that lets it in narrower", family, name, in[0], len(in), len(files)))
+		}
+	}
+	for _, f := range protectedPaths {
+		for _, n := range f.files {
+			check(f.name, n, []string{n})
+		}
+	}
+	for _, f := range protectedSources {
+		for _, n := range f.files {
+			names := []string{n}
+			if f.name != "Git" { // Git itself reads only .git
+				names = append(names, strings.ToUpper(n))
+			}
+			var files []string
+			for _, d := range protectedFolders {
+				for _, n := range names {
+					files = append(files, d+n)
+					if !strings.Contains(n, "/") {
+						files = append(files, d+n+"/bait.go")
+					}
+				}
+			}
+			check(f.name, n, files)
+		}
+	}
+	return p, nil
+}
+
 // ignoreFileProblems checks which files with exclusions the root of the repository, the context of
 // every build, has (task 057): a regular file .dockerignore and no other. BuildKit reads
 // <Dockerfile>.dockerignore, next to the Dockerfile, instead of .dockerignore, and excludes nothing
@@ -1393,7 +1558,8 @@ func mustBeIgnored(paths []string) []string {
 var speedBaitBases = []string{"cmd", "internal", "web", "web/src"}
 
 // speedBaitFolders are the names of the speed block of .dockerignore, written here, not read
-// from it: in each base, a folder with each of them is planted.
+// from it: in each base, a folder with each of them is planted. TestBaits holds the names that must
+// be here.
 var speedBaitFolders = []string{"node_modules", ".cache", ".git"}
 
 // speedBaitFixed are folders of output that stay out by their path only (web/dist, web/coverage);

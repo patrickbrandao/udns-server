@@ -3,6 +3,7 @@ package containers
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -12,13 +13,147 @@ import (
 // the repository and compares it with wantDockerignore: no other test may expect a pattern of either
 // at a given place, or an exception added as docs/development.md says would fail (task 059).
 
-// TestWantDockerignore: no pattern that leaves files out names Go test files. An exception may:
+// TestWantDockerignore: the patterns still leave out every family of protectedSources and
+// protectedPaths (task 063), and none that leaves files out names Go test files. An exception may:
 // !internal/x/testdata/server_test.key lets a file in.
 func TestWantDockerignore(t *testing.T) {
+	problems, err := protectedProblems(wantDockerignore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range problems {
+		t.Errorf("wantDockerignore: %s", p)
+	}
 	for _, in := range ignorePatterns(wantDockerignore) {
 		if strings.Contains(in.text(), "_test") && !strings.HasPrefix(in.text(), "!") {
 			t.Errorf("wantDockerignore has %q: no pattern may leave out Go test files", in.text())
 		}
+	}
+}
+
+// TestLeftOut: the patterns are read as Docker reads them. The expected values are what
+// docker buildx build exported for the same .dockerignore and files (BuildKit 0.35.1).
+func TestLeftOut(t *testing.T) {
+	rules, err := ignoreRules(`*
+!go.mod
+!cmd
+!/web/
+# !tmp
+**/[sS]ecrets
+**/*.[kK]ey
+ **/x?.txt 
+!cmd/**/[0-9a-z]*.go
+web/dist
+**/node_modules
+**/*.[kK]ey/**
+**/a+b/**
+!cmd/testdata/server.key
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, want := range map[string]bool{
+		"go.mod":                          false,
+		"go.sum":                          true,
+		"tmp/go.mod":                      true,
+		"cmd/main.go":                     false,
+		"cmd/a/b/notes.txt":               false,
+		"web/index.html":                  false,
+		"cmd/server.key":                  true,
+		"cmd/a/b/server.Key":              true,
+		"cmd/server.KEY":                  false,
+		"cmd/serverxkey":                  false,
+		"cmd/server.key.bak":              false,
+		"cmd/dd.key/main.go":              true,
+		"cmd/x1.txt":                      true,
+		"cmd/x12.txt":                     false,
+		"cmd/secrets/prod.txt":            true,
+		"cmd/secrets/main.go":             false,
+		"web/secrets/main.go":             true,
+		"web/dist/index.html":             true,
+		"web/src/dist/index.html":         false,
+		"cmd/a+b/x.txt":                   true,
+		"cmd/aab/x.txt":                   false,
+		"cmd/testdata/server.key":         false,
+		"cmd/testdata/a/server.key":       true,
+		"cmd/node_modules/x/main.js":      true,
+		"cmd/node_modules/x/main.go":      true,
+		"cmd/secrets/node_modules/x/a.go": false, // why the folder lines (<name>/**) exist
+	} {
+		if got := leftOut(rules, file); got != want {
+			t.Errorf("leftOut(%s) = %v, want %v", file, got, want)
+		}
+	}
+	for _, p := range []string{"**/*.[k", "**/x**y"} {
+		if _, err := ignoreRules("*\n" + p + "\n"); err == nil || !strings.Contains(err.Error(), p) {
+			t.Errorf("the pattern %s: error %v, want one that names it", p, err)
+		}
+	}
+}
+
+// TestProtectedProblems: a family taken out of wantDockerignore, or let in by an exception, is
+// reported by name; the exceptions that docs/development.md describes are not. No case depends on
+// the place of a pattern.
+func TestProtectedProblems(t *testing.T) {
+	without := func(drop func(pattern string) bool) string {
+		var b strings.Builder
+		for _, in := range ignorePatterns(wantDockerignore) {
+			if !drop(in.text()) {
+				b.WriteString(in.text() + "\n")
+			}
+		}
+		return b.String()
+	}
+	has := func(s string) func(string) bool {
+		return func(p string) bool { return strings.Contains(p, s) }
+	}
+	all := without(func(string) bool { return false })
+	// A letter in both cases, as the patterns of secrets, databases and keys write it.
+	anyCase := regexp.MustCompile(`\[[a-z][A-Z]\]`)
+	var families []string
+	for _, f := range protectedSources {
+		if f.name != "Git" {
+			for _, n := range f.files {
+				families = append(families, f.name+": the patterns no longer leave "+n+" out")
+			}
+		}
+	}
+	for _, c := range []struct {
+		name, di string
+		want     []string // none for no problem
+	}{
+		{"every pattern in any case removed", without(anyCase.MatchString), families},
+		{"keys removed", without(has(".[kK][eE][yY]")), []string{"private keys: the patterns no longer leave server.key out"}},
+		{"databases removed", without(has(".[dD][bB]")), []string{"databases: the patterns no longer leave udns.db out"}},
+		{"keys in lower case only", strings.ReplaceAll(all, ".[kK][eE][yY]", ".key"), []string{"cmd/leak-check/SERVER.KEY would get in"}},
+		{"folder lines removed", without(func(p string) bool { return strings.HasSuffix(p, "/**") }),
+			[]string{"cmd/leak-check/server.key/bait.go would get in"}},
+		{".git removed", without(has("/.git")), []string{"Git: the patterns no longer leave .git out"}},
+		{"no allowlist", without(func(p string) bool { return p == "*" }), []string{"leave tmp/notes.md out", "leave data/config.yaml out"}},
+		{"tmp let in", strings.Replace(all, "*\n", "*\n!tmp\n", 1), []string{"local material: the patterns no longer leave tmp/notes.md out"}},
+		{"wide exception", all + "!internal/**/*.db\n", []string{"internal/leak-check/udns.db would get in"}},
+		{"local secret let in", all + "!web/.env.local\n", []string{"leave web/.env.local out"}},
+
+		{"exception of a test file at the end", all + "!internal/config/testdata/server.key\n", nil},
+		{"exception in the list at the top", strings.Replace(all, "*\n", "*\n!docs/docker.md\n", 1), nil},
+		{"the versioned .env", all + "!.env\n", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			problems, err := protectedProblems(c.di)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := strings.Join(problems, "\n")
+			if len(c.want) == 0 && p != "" {
+				t.Errorf("problems %q, want none", p)
+			}
+			for _, want := range c.want {
+				if !strings.Contains(p, want) {
+					t.Errorf("problems %q, want one with %q", p, want)
+				}
+			}
+		})
 	}
 }
 

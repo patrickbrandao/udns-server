@@ -502,12 +502,36 @@ func TestBaits(t *testing.T) {
 		t.Errorf("plantBaits overwrote %d files", len(again))
 	}
 	speed := plantSpeedBaits(t, dir, "m")
-	if want := (len(speedBaitBases)*len(speedBaitFolders) + len(speedBaitFixed)) * len(speedBaitNames); len(speed) != want {
+	// A name of the block may give a folder of speedBaitFixed (dist gives web/dist), planted once.
+	folders := map[string]bool{}
+	for _, f := range speedBaitFixed {
+		folders[f] = true
+	}
+	for _, b := range speedBaitBases {
+		for _, f := range speedBaitFolders {
+			folders[b+"/"+f] = true
+		}
+	}
+	if want := len(folders) * len(speedBaitNames); len(speed) != want {
 		t.Errorf("planted %d speed baits, want %d", len(speed), want)
 	}
-	first, last := speedBaitFolders[0], speedBaitFolders[len(speedBaitFolders)-1]
-	for _, want := range []string{"cmd/" + first + "/bait.go", "web/src/" + last + "/pkg/sub/x.pem.go",
-		"internal/" + first + "/id_rsa.pub", "web/dist/x.key.go", "web/coverage/pkg/id_ed25519.pub"} {
+	// The names that the speed block must have, written again (task 063): a minimum, so that a new
+	// name changes nothing here, and one taken out of .dockerignore, of wantDockerignore and of
+	// speedBaitFolders still fails.
+	for _, name := range []string{"node_modules", ".cache", ".git"} {
+		if !contains(speedBaitFolders, name) {
+			t.Errorf("speedBaitFolders lacks %s: the speed block of .dockerignore must have **/%s, and its folder line "+
+				"**/%s/**, or the files of such a folder in cmd/, internal/ or web/ could reach the build context", name, name, name)
+			continue
+		}
+		for _, base := range []string{"cmd", "internal", "web", "web/src"} {
+			if want := base + "/" + name + "/bait.go"; !contains(speed, want) {
+				t.Errorf("speed baits lack %s", want)
+			}
+		}
+	}
+	for _, want := range []string{"web/dist/id_rsa.pub", "web/dist/x.key.go", "web/dist/bait.ts", "web/coverage/pkg/bait.go",
+		"web/coverage/pkg/id_ed25519.pub", "web/coverage/pkg/sub/x.pem.go"} {
 		if !contains(speed, want) {
 			t.Errorf("speed baits lack %s", want)
 		}

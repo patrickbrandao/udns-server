@@ -71,6 +71,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Local verification: an exception added to `.dockerignore` and to `wantDockerignore`, anywhere in the file, passes
   `make check` with no other change; a parser directive of the `Dockerfile` with a space outside ASCII after the `#`,
   which Docker reads, is refused.
+- Local verification: `make check` fails, naming what is missing, when `.dockerignore` and the tests no longer keep a
+  family of secrets, keys, certificates, databases, backups or logs, `.git` or `tmp/` out of the build context.
 - Local verification: `make hooks` stores the absolute path of `.githooks/` of the main working tree, for all its
   worktrees, so a push with `GIT_DIR` or `--git-dir` from another folder no longer skips the `pre-push` hook (run
   `make hooks` again in existing clones); the hook checks every commit that the remote does not have, oldest first,

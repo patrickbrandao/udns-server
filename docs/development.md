@@ -276,17 +276,33 @@ which would still pass. To change `.dockerignore`:
    commit: the failure of `TestRepositoryFiles` names each line that differs. This includes the exception of a test
    file named like a secret, at the end of the file. Comments and blank lines are free, but only a line that starts
    with `#` in the first column is a comment for Docker.
-2. A name added to the speed block, or taken out of it, also changes `speedBaitFolders` in
-   `test/containers/checks_test.go`; a file let in from outside `cmd/`, `internal/` and `web/` also changes
-   `contextOutside` there.
+2. A name added to the speed block (`**/dist`, with its folder line `**/dist/**` after the last exception with a
+   wildcard) also changes `speedBaitFolders` in `test/containers/checks_test.go`; a file let in from outside `cmd/`,
+   `internal/` and `web/` also changes `contextOutside` there.
 3. Run `make containers`, which checks what reaches the build context; `make check` does not.
+
+Taking a protection out needs more than these steps, on purpose: the tests also hold what the file must keep leaving
+out, and the failure names what is missing.
+
+- `TestBaits` holds the names that the speed block must have: `node_modules`, `.cache` and `.git`. It is a minimum: a
+  new name does not change it.
+- `TestWantDockerignore` reads `wantDockerignore` as Docker does, and tries examples of each family of files that must
+  stay out: local configuration (`.env`), secrets and credentials, private keys, certificates, databases, dumps and
+  backups, logs (these in lower and upper case) and `.git` in `cmd/`, `internal/` and `web/`, also as folders with code
+  files in them; `.env.local`, `master.key`, `data/`, `volumes/`, `backups/`, `.git/` and `tmp/` in the root; and the
+  `.env.local` of `web/` and `deploy/dev/`. A family taken out fails it, and so does an exception for one of those
+  paths or too wide (`!tmp`, `!cmd/**/*.key`); the exception of a test file, by its full path, does not. The examples
+  (`protectedSources` and `protectedPaths` in `test/containers/checks_test.go`) stand for each family and are not a
+  second copy of the list: a new pattern needs none, and removing a less common name of a family (`*.pk8`) shows only
+  in the review of `wantDockerignore`.
 
 No other file with exclusions may be in the root of the repository, versioned or not: Docker reads
 `Dockerfile.dockerignore` instead of `.dockerignore`. `TestRepositoryFiles` refuses any name that ends in
 `.dockerignore`, and a `.dockerignore` that is a link.
 
-In `make check`, only `TestRepositoryFiles` reads the `.dockerignore` of the repository. The other tests use a text of
-their own (`sampleDockerignore`), so that a change to the file never needs more than the steps above.
+In `make check`, only `TestRepositoryFiles` reads the `.dockerignore` of the repository. The tests of its fixed form
+and of the speed block use a text of their own (`sampleDockerignore`), and no test expects a pattern at a given place,
+so that a pattern, a name or the exception of a test file added to it never needs more than the steps above.
 
 The step uses its own names, so it never touches a development group that is running, nor another run of the step:
 the Compose project `udnscheck<random>`, the image `udns-server-check:<project>`, ports on `127.0.0.1` chosen by
