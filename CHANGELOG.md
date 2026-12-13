@@ -24,6 +24,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Storage, not used by `serve` yet: a database whose header has an unknown version of the file format is refused at the
   start, and not at the first change; a change whose time is over stops waiting for another program that holds the
   database; and the refusal of a deletion that would bring back inactive records says so, and how to delete them too.
+- Storage, not used by `serve` yet: a private part that no server has any more holds back no other change, and the store
+  says how many items wait for one; the result of a batch says which zones and accounts it took away without its server
+  knowing of them, and the history marks the sets lost in that way; the changes kept in reserve for each item have a
+  limit. After a crash, a damaged `udns.db` whose damaged part is whole in `udns.db-wal` is recovered, and a refusal
+  leaves both files as they were.
 - Reading and writing of DNS messages, with name compression, EDNS(0), records of unknown types and truncation to a
   size limit. The server does not answer queries yet.
 - Records in text and in binary, with checks that say which field is wrong and why: SOA, NS, A, AAAA, CNAME, MX, TXT,

@@ -62,6 +62,9 @@ CREATE TABLE change (
     account_created BLOB NOT NULL CHECK (length(account_created) = 16),
     -- 1: the change has a private part, whether or not this server has or had it.
     private INTEGER NOT NULL CHECK (private IN (0, 1)),
+    -- In the deletion of a zone: the newest change of its content that the origin knew, which tells
+    -- what was lost without it knowing. Never, in the others.
+    seen BLOB NOT NULL CHECK (length(seen) = 16),
     PRIMARY KEY (version, position)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX change_by_zone ON change (zone, view, version, kind);
@@ -143,10 +146,12 @@ CREATE TABLE reserve (
     id TEXT NOT NULL,
     -- The same columns of the table item.
     version BLOB NOT NULL CHECK (length(version) = 16),
-    value BLOB,
-    private BLOB,
     private_missing INTEGER NOT NULL CHECK (private_missing IN (0, 1)),
     zone_created BLOB NOT NULL CHECK (length(zone_created) = 16),
     account_created BLOB NOT NULL CHECK (length(account_created) = 16),
+    -- Last, because they may be large: what is before them is read without going through them.
+    value BLOB,
+    private BLOB,
     PRIMARY KEY (zone, view, name, type, kind, account, id, version)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX reserve_missing ON reserve (version) WHERE private_missing = 1;

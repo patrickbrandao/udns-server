@@ -89,7 +89,7 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 		if state.highest >= maxSequence {
 			return fmt.Errorf("this server has used its last number of batch: %w", ErrIdentity)
 		}
-		ed := editor{applier: newApplier(t, s.keys, version), store: s}
+		ed := editor{applier: s.newApplier(t, version), store: s}
 		batch := Batch{BatchInfo: BatchInfo{
 			Origin: s.id, Seq: state.highest + 1, Version: version, Author: e.Author, Source: e.Source,
 			Time: time.UnixMilli(int64(milliseconds(now))).UTC(), //nolint:gosec // G115: at most maxVersionTime
@@ -204,6 +204,9 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 		switch {
 		case item.Value.IsZero():
 			c.Op = OpDelete
+			if key.Kind == KindZone {
+				c.Seen = r.newest
+			}
 			if !exists {
 				errs.add(preparedChange{index: i, Change: c}, "", ErrNotExist)
 			}

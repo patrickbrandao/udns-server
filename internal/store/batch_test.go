@@ -42,7 +42,8 @@ func TestMalformedBatch(t *testing.T) {
 		}, ErrItemSize},
 		"too large together": {func(b *Batch) {
 			for _, id := range []string{"a", "b", "c"} {
-				b.Changes = append(b.Changes, Change{Key: Key{Kind: KindServer, ID: id}, Op: OpPut, Value: Value{Data: []byte(`{}`)}, Private: make(Private, MaxItemSize-2)})
+				b.Changes = append(b.Changes, Change{Key: Key{Kind: KindAccount, Account: id}, Op: OpCreate, Value: Value{Data: []byte(`{}`)},
+					Created: Creations{Account: b.Version}, Private: make(Private, MaxItemSize-2)})
 			}
 		}, ErrBatchSize},
 		"repeated":                   {func(b *Batch) { b.Changes = append(b.Changes, b.Changes[1]) }, ErrRepeated},
@@ -69,11 +70,30 @@ func TestMalformedBatch(t *testing.T) {
 		}, ErrHeader},
 		"no creation of an account": {func(b *Batch) { b.Changes = append(b.Changes, Change{Key: token, Op: OpDelete}) }, ErrHeader},
 		"private left out of a set": {func(b *Batch) { set(b).PrivateOmitted = true }, ErrPrivate},
+		"private left out of a zone": {func(b *Batch) {
+			b.Changes = append(b.Changes, Change{Key: ZoneKey(name(testZone)), Op: OpPut, Value: Value{Data: []byte(`{}`)}, Created: set(b).Created, PrivateOmitted: true})
+		}, ErrPrivate},
+		"private left out of a permission": {func(b *Batch) {
+			b.Changes = append(b.Changes, Change{Key: Key{Kind: KindPermission, Zone: name(testZone), Account: "ana"}, Op: OpPut, Value: Value{Data: []byte(`{}`)},
+				Created: Creations{Zone: zone.Version, Account: zone.Version}, PrivateOmitted: true})
+		}, ErrPrivate},
+		"private left out of a server": {func(b *Batch) { b.Changes[2].PrivateOmitted = true }, ErrPrivate},
+		"private of a server":          {func(b *Batch) { b.Changes[2].Private = Private("x") }, ErrPrivate},
+		"seen in an edit":              {func(b *Batch) { set(b).Seen = zone.Version }, ErrHeader},
+		"seen by who deletes a set": {func(b *Batch) {
+			set(b).Op, set(b).Value, set(b).Seen = OpDelete, Value{}, zone.Version
+		}, ErrHeader},
+		"seen after the deletion": {func(b *Batch) {
+			b.Changes = append(b.Changes, Change{Key: ZoneKey(name(testZone)), Op: OpDelete, Created: set(b).Created, Seen: b.Version})
+		}, ErrHeader},
 		"private left out of a deletion": {func(b *Batch) {
 			b.Changes[2].Op, b.Changes[2].Value, b.Changes[2].PrivateOmitted = OpDelete, Value{}, true
 		}, ErrPrivate},
-		"private and left out": {func(b *Batch) { b.Changes[2].Private, b.Changes[2].PrivateOmitted = Private("x"), true }, ErrPrivate},
-		"not JSON":             {func(b *Batch) { b.Changes[2].Value.Data = []byte("{\"a\":\"\xff\"}") }, ErrData},
+		"private and left out": {func(b *Batch) {
+			b.Changes = append(b.Changes, Change{Key: Key{Kind: KindAccount, Account: "ana"}, Op: OpCreate, Value: Value{Data: []byte(`{}`)},
+				Created: Creations{Account: b.Version}, Private: Private("x"), PrivateOmitted: true})
+		}, ErrPrivate},
+		"not JSON": {func(b *Batch) { b.Changes[2].Value.Data = []byte("{\"a\":\"\xff\"}") }, ErrData},
 	} {
 		bad := good
 		bad.Changes = slices.Clone(good.Changes)

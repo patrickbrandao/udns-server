@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
@@ -11,8 +12,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
@@ -199,6 +202,9 @@ func TestOpenNotOurDatabase(t *testing.T) {
 	}
 }
 
+// badVersions are versions of the file format, to write and to read, that SQLite does not have.
+var badVersions = [][2]byte{{3, 2}, {3, 1}, {255, 2}, {0, 2}, {2, 3}, {2, 0}, {0, 0}}
+
 func TestOpenDamagedDatabase(t *testing.T) {
 	dir := t.TempDir()
 	s := openTest(t, dir, 2)
@@ -220,7 +226,7 @@ func TestOpenDamagedDatabase(t *testing.T) {
 		},
 	}
 	// SQLite would open the database with most of these, only to read it or as if it were right.
-	for _, versions := range [][2]byte{{3, 2}, {3, 1}, {255, 2}, {0, 2}, {2, 3}, {2, 0}, {0, 0}} {
+	for _, versions := range badVersions {
 		damages[fmt.Sprintf("versions of the format %v", versions)] = func(b []byte) []byte {
 			copy(b[18:], versions[:])
 			return b
@@ -559,68 +565,237 @@ func TestConcurrentReadersAndWriters(t *testing.T) {
 	}
 }
 
+// The operation runs, and Close waits for it, in a bubble of synctest: synctest.Wait returns once Close
+// either ended or can do nothing but wait, whatever the speed of the machine.
 func TestCloseWaitsForOperations(t *testing.T) {
+	nothing := func(*txn) error { return nil }
+	for what, operation := range map[string]func(*Store, context.Context, func(*txn) error) error{"write": (*Store).update, "read": (*Store).view} {
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			s := openTest(t, dir, 2)
+			started, finish := make(chan struct{}), make(chan struct{})
+			result := make(chan error, 1)
+			go func() {
+				result <- operation(s, context.Background(), func(tx *txn) error {
+					close(started)
+					<-finish
+					if what == "write" {
+						_, err := tx.exec("INSERT INTO item (id, value) VALUES (5000, 'last')")
+						return err
+					}
+					found, err := tx.get("SELECT 1 FROM item WHERE id = 1", nil, new(int))
+					if !found {
+						t.Error("the read did not go on")
+					}
+					return err
+				})
+			}()
+			<-started
+			closed, again, refused := make(chan error, 1), make(chan error, 1), make(chan error, 1)
+			go func() { closed <- s.Close() }()
+			synctest.Wait()
+			// New operations do not wait for the one in progress, which Close waits for.
+			go func() {
+				refused <- errors.Join(s.update(context.Background(), nothing), s.view(context.Background(), nothing))
+			}()
+			synctest.Wait()
+			select {
+			case err := <-refused:
+				if want := ErrClosed.Error() + "\n" + ErrClosed.Error(); err == nil || err.Error() != want {
+					t.Errorf("%s: operations while it closes: %v", what, err)
+				}
+			default:
+				t.Errorf("%s: operations wait while it closes", what)
+			}
+			select {
+			case err := <-closed:
+				t.Errorf("closed during a %s: %v", what, err)
+				closed <- err
+			default:
+			}
+			// It waits in a sync.Once, which synctest does not take for a wait that can last.
+			go func() {
+				err := s.Close()
+				d, inUse := openFolder(dir)
+				if inUse == nil {
+					inUse = d.close()
+				}
+				again <- errors.Join(err, inUse)
+			}()
+			if _, err := Open(t.Context(), dir); !errors.Is(err, ErrInUse) {
+				t.Errorf("the folder was released during a %s: %v", what, err)
+			}
+			close(finish)
+			for call, err := range map[string]error{"operation in progress": <-result, "close": <-closed, "second Close": <-again} {
+				if err != nil {
+					t.Errorf("%s: %s: %v", what, call, err)
+				}
+			}
+			for call, err := range map[string]error{"update": s.update(t.Context(), nothing), "view": s.view(t.Context(), nothing)} {
+				if !errors.Is(err, ErrClosed) {
+					t.Errorf("%s after close: %v", call, err)
+				}
+			}
+		})
+		if got := queryInt(t, openTest(t, dir, 2), "SELECT count(*) FROM item WHERE id = 5000"); got != map[string]int{"write": 1}[what] {
+			t.Errorf("%s: %d rows after it", what, got)
+		}
+	}
+}
+
+// slowDriver gives connections of SQLite that call began right after a transaction begins.
+type slowDriver struct {
+	sqlite sqlite.Driver
+	dsn    string
+	began  func()
+}
+
+type sqliteConn interface {
+	driver.Conn
+	driver.ConnBeginTx
+	driver.ExecerContext
+	driver.QueryerContext
+}
+
+type slowConn struct {
+	sqliteConn
+	began func()
+}
+
+func (d *slowDriver) Driver() driver.Driver { return &d.sqlite }
+
+func (d *slowDriver) Connect(context.Context) (driver.Conn, error) {
+	conn, err := d.sqlite.Open(d.dsn)
+	if err != nil {
+		return nil, err
+	}
+	inner, ok := conn.(sqliteConn)
+	if !ok {
+		return nil, errors.New("the driver of SQLite has other methods")
+	}
+	return slowConn{inner, d.began}, nil
+}
+
+func (c slowConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.sqliteConn.BeginTx(ctx, opts)
+	c.began()
+	return tx, err
+}
+
+// The context ends when the transaction has just begun, and nobody has used it yet: it is undone,
+// nothing runs in it, and the error says how the context ended. The time is the one of synctest.
+func TestContextEndsAfterBegin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.db")
+	for what, want := range map[string]error{"canceled": context.Canceled, "its time is over": context.DeadlineExceeded} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			slow := true
+			db := sql.OpenDB(&slowDriver{dsn: path, began: func() {
+				switch {
+				case !slow:
+				case errors.Is(want, context.Canceled):
+					cancel()
+				default:
+					time.Sleep(2 * time.Minute)
+				}
+			}})
+			defer func() { _ = db.Close() }()
+			db.SetMaxOpenConns(1)
+			run := func(ctx context.Context) (ran, committed bool, err error) {
+				err = transact(ctx, db, func() error { return nil }, func(t *txn) error {
+					ran = true
+					_, err := t.exec("CREATE TABLE IF NOT EXISTS x (a)")
+					return err
+				}, func(tx *sql.Tx) error {
+					committed = true
+					return tx.Commit()
+				})
+				return ran, committed, err
+			}
+			if ran, committed, err := run(ctx); ran || committed || !errors.Is(err, want) {
+				t.Errorf("%s: ran %v, committed %v: %v", what, ran, committed, err)
+			}
+			slow = false
+			if _, committed, err := run(t.Context()); !committed || err != nil {
+				t.Errorf("%s: the next one: %v", what, err)
+			}
+		})
+	}
+}
+
+// A crash leaves the last changes in the write-ahead log. What the header of the file says does not
+// matter when the log has a newer first page: SQLite recovers the database, with every change. When the
+// log does not have that page, the damage is real, and the refusal leaves every file as it was, for
+// who can repair them. No case starts without data.
+func TestOpenWithLog(t *testing.T) {
 	dir := t.TempDir()
 	s := openTest(t, dir, 2)
-	started, finish := make(chan struct{}), make(chan struct{})
-	result := make(chan error, 1)
-	go func() {
-		result <- s.update(context.Background(), func(tx *txn) error {
-			close(started)
-			<-finish
-			_, err := tx.exec("INSERT INTO item (id, value) VALUES (5000, 'last')")
-			return err
-		})
-	}()
-	<-started
-	closed := make(chan error, 1)
-	go func() { closed <- s.Close() }()
-	select {
-	case err := <-closed:
-		t.Fatalf("closed during a transaction: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	id := s.ServerID()
+	mustExec(t, s, "INSERT INTO item (id, value) VALUES (5000, 'last')")
+	whole := copyFiles(t, dir, shmFile) // everything is in the log
+	closeTest(t, s)
+	s = openTest(t, dir, 2)
+	mustExec(t, s, "UPDATE item SET value = 'changed' WHERE id = 5000")
+	part := copyFiles(t, dir, shmFile) // the log does not have the first page
+	closeTest(t, s)
+
+	type damage struct {
+		name    string
+		do      func([]byte) []byte
+		refused error // also with the first page in the log
 	}
-	// New operations do not wait for the one in progress, which Close waits for.
-	nothing := func(*txn) error { return nil }
-	refused := make(chan error, 1)
-	go func() {
-		refused <- errors.Join(s.update(context.Background(), nothing), s.view(context.Background(), nothing))
-	}()
-	select {
-	case err := <-refused:
-		if want := ErrClosed.Error() + "\n" + ErrClosed.Error(); err == nil || err.Error() != want {
-			t.Errorf("operations while it closes: %v", err)
+	damages := []damage{
+		{"first page zeroed", func(b []byte) []byte { clear(b[:4096]); return b }, nil},
+		{"first page of something else", func(b []byte) []byte { copy(b, randomBytes(4096)); return b }, nil},
+	}
+	for _, versions := range append([][2]byte{{3, 3}}, badVersions...) {
+		damages = append(damages, damage{fmt.Sprintf("versions of the format %v", versions), func(b []byte) []byte { copy(b[18:], versions[:]); return b }, nil})
+	}
+	for _, size := range []int{0, 1, 2, 3, 8, 14, 15, 16, 17, 19, 20, 24, 100, 512, 4095} {
+		d := damage{name: fmt.Sprintf("%d bytes", size), do: func(b []byte) []byte { return b[:size] }}
+		if size <= 1 {
+			d.refused = ErrCorrupt
 		}
-	case <-time.After(time.Minute):
-		t.Error("operations wait while it closes")
+		damages = append(damages, d)
 	}
-	again := make(chan error, 1)
-	go func() { again <- s.Close() }()
-	if _, err := Open(t.Context(), dir); !errors.Is(err, ErrInUse) {
-		t.Errorf("the folder was released during a transaction: %v", err)
+	for _, d := range damages {
+		for name, from := range map[string]string{"whole": whole, "part": part} {
+			what := d.name + ", log with " + name + " of it"
+			dir := copyFiles(t, from)
+			path := filepath.Join(dir, databaseFile)
+			writeFile(t, path, d.do(readFile(t, path)))
+			before := folderText(t, dir)
+			s, err := open(t.Context(), dir, testMigrations(2))
+			if name == "part" || d.refused != nil {
+				if !errors.Is(err, ErrCorrupt) || errors.Is(err, ErrKeyMismatch) {
+					t.Errorf("%s: %v", what, err)
+				}
+				if folderText(t, dir) != before {
+					t.Errorf("%s: the files changed", what)
+				}
+				if err == nil {
+					closeTest(t, s)
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("%s: %v", what, err)
+				continue
+			}
+			mustExec(t, s, "INSERT INTO item (id, value) VALUES (5001, 'after')")
+			closeTest(t, s)
+			s = openTest(t, dir, 2)
+			if got := queryInt(t, s, "SELECT count(*) FROM item WHERE id >= 5000"); got != 2 || s.ServerID() != id || len(s.Warnings()) != 0 {
+				t.Errorf("%s: %d rows, server %v, %q", what, got, s.ServerID(), s.Warnings())
+			}
+		}
 	}
-	select {
-	case err := <-again:
-		t.Errorf("the second Close did not wait for the first: %v", err)
-	default:
-	}
-	close(finish)
-	if err := <-again; err != nil {
-		t.Errorf("second Close: %v", err)
-	}
-	if err := <-result; err != nil {
-		t.Errorf("transaction in progress: %v", err)
-	}
-	if err := <-closed; err != nil {
-		t.Errorf("close: %v", err)
-	}
-	if err := s.update(t.Context(), nothing); !errors.Is(err, ErrClosed) {
-		t.Errorf("update after close: %v", err)
-	}
-	if err := s.view(t.Context(), nothing); !errors.Is(err, ErrClosed) {
-		t.Errorf("view after close: %v", err)
-	}
-	if got := queryInt(t, openTest(t, dir, 2), "SELECT count(*) FROM item WHERE id = 5000"); got != 1 {
-		t.Error("the last transaction was lost")
+	// Nothing is wrong with the file: both open with the last change.
+	for value, from := range map[string]string{"last": whole, "changed": part} {
+		s := openTest(t, copyFiles(t, from), 2)
+		if got := queryInt(t, s, "SELECT count(*) FROM item WHERE id = 5000 AND value = ?", value); got != 1 || s.ServerID() != id {
+			t.Errorf("%s: %d rows, server %v", value, got, s.ServerID())
+		}
 	}
 }

@@ -11,7 +11,8 @@ import (
 )
 
 // openPool returns connections to the database at path, at most conns at a time. The file
-// must exist. Every connection gets the same settings, also one opened again later.
+// must exist. Every connection gets the same settings, also one opened again later. The ones that are
+// not of a writer change nothing in the database, nor when they close: they leave the log as it is.
 func openPool(path string, conns int, writer bool) (*sql.DB, error) {
 	pragmas := []string{
 		// Nothing but this process should hold the file; a person with the sqlite3 tool may.
@@ -29,7 +30,7 @@ func openPool(path string, conns int, writer bool) (*sql.DB, error) {
 		"cell_size_check(ON)",
 	}
 	query := url.Values{
-		"mode":       {"rw"}, // never create the file: its mode would not be ours
+		"mode":       {"ro"},
 		"_defensive": {"1"},
 		"_dqs":       {"0"},
 		"_error_rc":  {"1"},
@@ -37,6 +38,7 @@ func openPool(path string, conns int, writer bool) (*sql.DB, error) {
 	if writer {
 		// Take the write lock at BEGIN, never halfway through.
 		query.Set("_txlock", "immediate")
+		query.Set("mode", "rw") // never create the file: its mode would not be ours
 	} else {
 		pragmas = append(pragmas, "query_only(ON)")
 	}

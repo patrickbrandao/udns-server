@@ -214,6 +214,13 @@ func (s *sequence) below(limit int) int {
 	return int(binary.BigEndian.Uint32(sum[:])) * limit >> 32
 }
 
+func (s *sequence) shuffle(batches []Batch) {
+	for i := range batches {
+		j := i + s.below(len(batches)-i)
+		batches[i], batches[j] = batches[j], batches[i]
+	}
+}
+
 func randomBytes(n int) []byte {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
@@ -263,6 +270,20 @@ next:
 		writeFile(t, filepath.Join(to, e.Name()), readFile(t, filepath.Join(from, e.Name())))
 	}
 	return to
+}
+
+// folderText has the name, the mode and the content of each file of a folder.
+func folderText(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	for _, e := range entries {
+		fmt.Fprintf(&out, "%s %v %x\n", e.Name(), e.Type(), sha256.Sum256(readFile(t, filepath.Join(dir, e.Name()))))
+	}
+	return out.String()
 }
 
 // findBytes returns the files of dir that hold the secret, as it is or in a usual encoding.

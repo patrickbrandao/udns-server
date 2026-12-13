@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -97,14 +98,15 @@ func (s *Store) Item(ctx context.Context, k Key) (Item, error) {
 // Private returns the private part of an item, or nil if it has none. The error is ErrNotFound if
 // there is no such item, and ErrPrivateMissing if the item has a private part that has not arrived
 // yet, because its batch came through a server that had a newer version of the item already. This
-// only lasts until that version comes, or the same batch from a server that has it whole.
+// lasts until that version comes, or the same batch from a server that has it whole: for good, if no
+// server has it any more. See MissingPrivate.
 func (s *Store) Private(ctx context.Context, k Key) (private Private, err error) {
 	if _, err := k.check(); err != nil {
 		return nil, err
 	}
 	k = k.normalized()
 	err = s.view(ctx, func(t *txn) error {
-		a := newApplier(t, s.keys, Version{})
+		a := s.newApplier(t, Version{})
 		_, ownersExist, err := a.ownersOf(k)
 		if err != nil {
 			return err
@@ -349,9 +351,12 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 	return batches, nil
 }
 
-// voiding is the deletion, or the new creation, of a zone or an account. known is the last version
-// that its origin knew of it.
-type voiding struct{ version, known Version }
+// voiding is the deletion, or the new creation, of a zone or an account.
+type voiding struct {
+	version Version
+	knew    Version // see Change.knew
+	seen    Version // see Change.Seen
+}
 
 // overriding answers for HistoryChange.Overridden. Every server that has the same batches comes to
 // the same answers.
@@ -365,11 +370,13 @@ func (o *overriding) voidsOf(owner Key) ([]voiding, error) {
 		return out, nil
 	}
 	var out []voiding
-	err := o.t.each("SELECT version, previous_version FROM change WHERE zone = ? AND view = ? AND name = ? AND type = ? "+
-		"AND kind = ? AND account = ? AND id = ? AND op IN ('delete', 'recreate')", owner.changeArgs(),
+	err := o.t.each("SELECT version, op, previous_version, zone_created, account_created, seen"+fromChange+
+		" AND op IN ('delete', 'recreate')", owner.changeArgs(),
 		func(scan func(...any) error) error {
+			var c Change
 			var v voiding
-			err := scan(&v.version, &v.known)
+			err := scan(&v.version, &c.Op, &c.PreviousVersion, &c.Created.Zone, &c.Created.Account, &v.seen)
+			v.knew = c.knew()
 			out = append(out, v)
 			return err
 		})
@@ -383,7 +390,7 @@ func (o *overriding) voidsOf(owner Key) ([]voiding, error) {
 		return nil, err
 	}
 	if !floor.IsZero() {
-		out = append(out, voiding{floor, floor})
+		out = append(out, voiding{version: floor, knew: floor})
 	}
 	o.voids[owner] = out
 	return out, nil
@@ -403,12 +410,12 @@ func (o *overriding) ofOwners(k Key) (zone, account []voiding, err error) {
 }
 
 // late reports whether a change was made under a creation that was already void, so that it never
-// had an effect, and blind whether who voided the creation did not know of it.
+// had an effect, and blind whether who voided the creation did not know of it, or of the change.
 func late(version, created Version, voids []voiding) (late, blind bool) {
 	for _, v := range voids {
 		if created.Less(v.version) {
 			late = late || v.version.Less(version)
-			blind = blind || v.known.Less(created)
+			blind = blind || v.knew.Less(created) || !v.seen.IsZero() && v.seen.Less(version)
 		}
 	}
 	return late, blind
@@ -456,18 +463,16 @@ func (o *overriding) overridden(version Version, c Change) (bool, error) {
 
 // privateAt returns the private part that a version of an item has here, encrypted, or nil if it
 // is not here.
-func (a *applier) privateAt(k Key, version Version) ([]byte, error) {
+func (a *applier) privateAt(k Key, version Version) (private []byte, err error) {
 	r, err := a.load(k)
 	if err != nil || r.version == version {
 		return r.private, err
 	}
-	reserve, err := a.reserveOf(k)
-	for _, c := range reserve {
-		if c.version == version {
-			return c.private, err
-		}
+	if empty, err := a.reserveEmpty(); err != nil || empty {
+		return nil, err
 	}
-	return nil, err
+	_, err = a.t.get("SELECT private"+fromReserve+" AND version = ?8", append(k.changeArgs(), version.bytes()), &private)
+	return private, err
 }
 
 func readInfo(t *txn, version Version) (b BatchInfo, err error) {
@@ -483,14 +488,14 @@ func readInfo(t *txn, version Version) (b BatchInfo, err error) {
 func (s *Store) readChanges(t *txn, version Version, filter string, args []any) ([]Change, error) {
 	var changes []Change
 	err := t.each("SELECT op, kind, zone, view, name, type, account, id, value, previous, previous_version, "+
-		"zone_created, account_created, private "+
+		"zone_created, account_created, private, seen "+
 		"FROM change WHERE "+filter+" AND version = ? ORDER BY position", append(args[:len(args):len(args)], version.bytes()),
 		func(scan func(...any) error) error {
 			var c Change
 			k := &c.Key
 			var value, previous []byte
 			err := scan(&c.Op, &k.Kind, nameColumn{&k.Zone}, &k.View, nameColumn{&k.Name}, &k.Type, &k.Account, &k.ID,
-				&value, &previous, &c.PreviousVersion, &c.Created.Zone, &c.Created.Account, &c.PrivateOmitted)
+				&value, &previous, &c.PreviousVersion, &c.Created.Zone, &c.Created.Account, &c.PrivateOmitted, &c.Seen)
 			if err != nil {
 				return dbError("read a change", err)
 			}
@@ -505,24 +510,99 @@ func (s *Store) readChanges(t *txn, version Version, filter string, args []any) 
 }
 
 // Received returns, for each server from which there are batches, up to which number all of them
-// were received, this server included: its summary (specs/008). A batch that came without a
-// private part that is still needed does not count, nor the ones after it: the other servers so
-// send it again, and one that has the private part gives it, also if the one that has the newer
-// version is never reached again. Until then nobody may delete the batch.
-func (s *Store) Received(ctx context.Context) (map[ServerID]uint64, error) {
-	out := map[ServerID]uint64{}
-	err := s.view(ctx, func(t *txn) error {
-		return t.each("SELECT server, min(have, coalesce((SELECT min(seq) - 1 FROM batch WHERE origin = server AND version IN "+
-			"(SELECT version FROM item WHERE private_missing = 1 UNION ALL SELECT version FROM reserve WHERE private_missing = 1)), have)) "+
-			"FROM origin", nil, func(scan func(...any) error) error {
-			var server ServerID
-			var have uint64
-			err := scan(&server, &have)
-			out[server] = have
-			return err
-		})
+// were received, this server included: its summary (specs/008). It counts every batch that was
+// recorded, also the ones that came without a private part: no batch holds back the ones after it.
+// What is still missing of them is in MissingPrivate, and never in the summary.
+func (s *Store) Received(ctx context.Context) (out map[ServerID]uint64, err error) {
+	err = s.view(ctx, func(t *txn) error {
+		out, err = received(t)
+		return err
 	})
 	return out, err
+}
+
+func received(t *txn) (map[ServerID]uint64, error) {
+	out := map[ServerID]uint64{}
+	err := t.each("SELECT server, have FROM origin", nil, func(scan func(...any) error) error {
+		var server ServerID
+		var have uint64
+		err := scan(&server, &have)
+		out[server] = have
+		return err
+	})
+	return out, err
+}
+
+// MissingPrivate returns the batches, received and recorded, that came without a private part that
+// this server still needs, in the order of their versions: the request to send them again (specs/008).
+// It is apart from Received, and nothing waits for it. Whoever has the private part gives the version
+// to BatchWithPrivate; Apply then takes the batch, and each item of it that was waiting leaves the
+// list. So it does when a newer version of the item comes.
+//
+// It returns the ones after a version, "never" for the first ones, and at most limit of them. When
+// there are more, ask for them too: the first ones may never be answered, if the only server that had
+// their private parts is gone.
+func (s *Store) MissingPrivate(ctx context.Context, after Version, limit int) (batches []Version, err error) {
+	err = s.view(ctx, func(t *txn) error {
+		batches, err = missingPrivate(t, after, limit)
+		return err
+	})
+	return batches, err
+}
+
+func missingPrivate(t *txn, after Version, limit int) (batches []Version, err error) {
+	err = t.each("SELECT version FROM item WHERE private_missing = 1 AND version > ?1 "+
+		"UNION SELECT version FROM reserve WHERE private_missing = 1 AND version > ?1 ORDER BY version LIMIT ?2",
+		[]any{after.bytes(), limit}, func(scan func(...any) error) error {
+			var v Version
+			err := scan(&v)
+			batches = append(batches, v)
+			return err
+		})
+	return batches, err
+}
+
+// CountMissingPrivate returns how many items have a private part that has not arrived, for who
+// operates the server: an administrator ends the wait by giving a new one. reserved is how many more
+// wait in changes that lost to a newer one, and that a deletion could bring back: nobody can edit
+// these, and they go away with the periods of retention.
+func (s *Store) CountMissingPrivate(ctx context.Context) (items, reserved int, err error) {
+	err = s.view(ctx, func(t *txn) error {
+		items, reserved, err = countMissingPrivate(t)
+		return err
+	})
+	return items, reserved, err
+}
+
+func countMissingPrivate(t *txn) (items, reserved int, err error) {
+	_, err = t.get("SELECT (SELECT count(*) FROM item WHERE private_missing = 1), (SELECT count(*) FROM reserve WHERE private_missing = 1)",
+		nil, &items, &reserved)
+	return items, reserved, err
+}
+
+// BatchWithPrivate returns the batch of a version that another server asked for, as Batches does. The
+// error is ErrNotFound if this server does not have the batch, or has none of its private parts: then
+// there is nothing to send, and the request is ignored.
+func (s *Store) BatchWithPrivate(ctx context.Context, version Version) (batch Batch, err error) {
+	err = s.view(ctx, func(t *txn) error {
+		found, err := t.get("SELECT 1 FROM batch WHERE version = ?", []any{version.bytes()}, new(int))
+		if err != nil {
+			return err
+		}
+		if found {
+			if batch, err = s.readBatch(s.newApplier(t, Version{}), version); err != nil {
+				return err
+			}
+		}
+		if !slices.ContainsFunc(batch.Changes, func(c Change) bool { return len(c.Private) > 0 }) {
+			return fmt.Errorf("batch %s with a private part: %w", version, ErrNotFound)
+		}
+		return nil
+	})
+	if err != nil {
+		return Batch{}, err
+	}
+	return batch, nil
 }
 
 // Batches returns the batches of a server whose numbers are above after, in order, to send to
@@ -530,42 +610,25 @@ func (s *Store) Received(ctx context.Context) (map[ServerID]uint64, error) {
 // no longer kept. The changes have their private parts, or Change.PrivateOmitted.
 func (s *Store) Batches(ctx context.Context, origin ServerID, after uint64, limit int) (batches []Batch, err error) {
 	err = s.view(ctx, func(t *txn) error {
+		var versions []Version
 		err := t.each("SELECT version FROM batch WHERE origin = ? AND seq > ? ORDER BY seq LIMIT ?",
 			[]any{origin.bytes(), int64(min(after, maxSequence)), limit},
 			func(scan func(...any) error) error {
-				var b Batch
-				err := scan(&b.Version)
-				batches = append(batches, b)
+				var v Version
+				err := scan(&v)
+				versions = append(versions, v)
 				return err
 			})
 		if err != nil {
 			return err
 		}
-		a := newApplier(t, s.keys, Version{})
-		for i := range batches {
-			b := &batches[i]
-			if b.BatchInfo, err = readInfo(t, b.Version); err != nil {
+		a := s.newApplier(t, Version{})
+		for _, v := range versions {
+			b, err := s.readBatch(a, v)
+			if err != nil {
 				return err
 			}
-			if b.Changes, err = s.readChanges(t, b.Version, "TRUE", nil); err != nil {
-				return err
-			}
-			for j := range b.Changes {
-				c := &b.Changes[j]
-				if !c.PrivateOmitted {
-					continue
-				}
-				private, err := a.privateAt(c.Key, b.Version)
-				if err != nil {
-					return err
-				}
-				if private != nil {
-					c.PrivateOmitted = false
-					if c.Private, err = s.keys.open(c.Key.privateRef(), private); err != nil {
-						return err
-					}
-				}
-			}
+			batches = append(batches, b)
 		}
 		return nil
 	})
@@ -573,6 +636,33 @@ func (s *Store) Batches(ctx context.Context, origin ServerID, after uint64, limi
 		return nil, err
 	}
 	return batches, nil
+}
+
+// readBatch reads a batch that is here, with the private parts that are here.
+func (s *Store) readBatch(a *applier, version Version) (b Batch, err error) {
+	if b.BatchInfo, err = readInfo(a.t, version); err != nil {
+		return Batch{}, err
+	}
+	if b.Changes, err = s.readChanges(a.t, version, "TRUE", nil); err != nil {
+		return Batch{}, err
+	}
+	for i := range b.Changes {
+		c := &b.Changes[i]
+		if !c.PrivateOmitted {
+			continue
+		}
+		private, err := a.privateAt(c.Key, version)
+		if err != nil {
+			return Batch{}, err
+		}
+		if private != nil {
+			c.PrivateOmitted = false
+			if c.Private, err = s.keys.open(c.Key.privateRef(), private); err != nil {
+				return Batch{}, err
+			}
+		}
+	}
+	return b, nil
 }
 
 // ZoneAt returns a zone as it was at a version, which may be VersionAt of an instant: its value

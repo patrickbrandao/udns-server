@@ -141,24 +141,25 @@ func TestKeyWithoutDatabase(t *testing.T) {
 	}
 }
 
-// With a write-ahead log, closing the refused database moves the log into its file: the data
-// stays the same, the file does not, and the message must not say otherwise.
+// A refusal changes no file, also when a crash left a write-ahead log, which the last connection that
+// can write moves into the database.
 func TestRefusedKeyWithLog(t *testing.T) {
 	base := t.TempDir()
 	s := openTest(t, base, 2)
 	mustExec(t, s, "INSERT INTO item (id, value) VALUES (5000, 'in the log')")
 	const missing = "missing"
 	for name, want := range map[string]error{missing: ErrKeyMissing, "of another server": ErrKeyMismatch} {
-		dir := copyFiles(t, base, masterKeyFile, databaseFile+"-shm")
+		dir := copyFiles(t, base, masterKeyFile, shmFile)
 		if name != missing {
 			writeFile(t, filepath.Join(dir, masterKeyFile), hexKey())
 		}
+		before := folderText(t, dir)
 		_, err := open(t.Context(), dir, testMigrations(2))
 		if !errors.Is(err, want) {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if bytes.Equal(readFile(t, filepath.Join(dir, databaseFile)), readFile(t, filepath.Join(base, databaseFile))) {
-			t.Errorf("%s: the file did not change: the test proves nothing", name)
+		if folderText(t, dir) != before {
+			t.Errorf("%s: the files changed", name)
 		}
 		if !strings.Contains(strings.ToLower(err.Error()), "no data was changed") {
 			t.Errorf("%s: %v", name, err)

@@ -38,16 +38,19 @@ type kindFields struct {
 	owner bool
 	// content: it changes what the zone answers, and so its serial.
 	content bool
+	// private: it may have a private part. If a later version gave one to another kind, the servers of
+	// the version before would refuse its batches.
+	private bool
 }
 
 var kinds = map[Kind]kindFields{
 	KindZone:       {zone: true, owner: true, content: true},
 	KindRRset:      {zone: true, content: true},
-	KindDNSSECKey:  {zone: true, id: true, content: true},
-	KindTSIGKey:    {zone: true, account: true, id: true},
+	KindDNSSECKey:  {zone: true, id: true, content: true, private: true},
+	KindTSIGKey:    {zone: true, account: true, id: true, private: true},
 	KindPermission: {zone: true, account: true},
-	KindAccount:    {account: true, owner: true},
-	KindToken:      {account: true, id: true},
+	KindAccount:    {account: true, owner: true, private: true},
+	KindToken:      {account: true, id: true, private: true},
 	KindServer:     {id: true},
 }
 

@@ -115,26 +115,36 @@ func (d *folder) replace(tmp, name string) error {
 	return d.sync()
 }
 
-// sqliteMagic begins every SQLite database.
-const sqliteMagic = "SQLite format 3\x00"
+const (
+	sqliteMagic = "SQLite format 3\x00" // begins every SQLite database
+
+	// headerSize is how much checkHeader needs of the beginning of the database.
+	headerSize = len(sqliteMagic) + 4
+)
+
+// readHeader reads the beginning of the database, or nothing if it is shorter than that.
+func (d *folder) readHeader() ([]byte, error) {
+	f, err := d.root.Open(databaseFile)
+	if err != nil {
+		return nil, fileError("open the database", err)
+	}
+	defer func() { _ = f.Close() }()
+	header := make([]byte, headerSize)
+	switch _, err := io.ReadFull(f, header); {
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return nil, nil
+	case err != nil:
+		return nil, fileError("read the header of the database", err)
+	}
+	return header, nil
+}
 
 // checkHeader refuses a database whose format has a version that SQLite does not have, as after a
 // byte changed on the disk. SQLite itself opens it only for reading, says nothing, and fails at the
 // first write. Anything else that is wrong is for SQLite to find, also a file without a header: it
 // is empty before the first write, and a power failure during that one may leave part of a page.
-func (d *folder) checkHeader() error {
-	f, err := d.root.Open(databaseFile)
-	if err != nil {
-		return fileError("open the database", err)
-	}
-	defer func() { _ = f.Close() }()
-	header := make([]byte, 20)
-	switch _, err := io.ReadFull(f, header); {
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		return nil
-	case err != nil:
-		return fileError("read the header of the database", err)
-	case string(header[:len(sqliteMagic)]) != sqliteMagic:
+func checkHeader(header []byte) error {
+	if len(header) < headerSize || string(header[:len(sqliteMagic)]) != sqliteMagic {
 		return nil
 	}
 	// SQLite has the versions 1, without the write-ahead log, and 2, with it.

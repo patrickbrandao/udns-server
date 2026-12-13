@@ -31,6 +31,8 @@ import (
 
 const (
 	databaseFile = "udns.db"
+	walFile      = databaseFile + "-wal" // the names are of SQLite
+	shmFile      = databaseFile + "-shm"
 
 	// readers is the number of reading connections. Each one may keep 2 MiB of pages in
 	// memory; DNS answers never use them (specs/001, RF-03).
@@ -50,9 +52,11 @@ type Store struct {
 	keys     *keyring
 	warnings []string
 
-	// What tests replace: the clock, and the rules of acceptRRset, to be of another version.
-	now    func() time.Time
-	accept func(Key, RawRRset) (dns.RRset, error)
+	// What tests replace: the clock, the rules of acceptRRset, to be of another version, and the
+	// limit maxReserve.
+	now        func() time.Time
+	accept     func(Key, RawRRset) (dns.RRset, error)
+	maxReserve int
 
 	writer *sql.DB // one connection
 	reader *sql.DB
@@ -100,7 +104,7 @@ func open(ctx context.Context, path string, migrations []migration) (*Store, err
 	if err != nil {
 		return nil, fmt.Errorf("data folder: %w", err)
 	}
-	s := &Store{now: time.Now, accept: acceptRRset, subscriptions: map[*Subscription]struct{}{}}
+	s := &Store{now: time.Now, accept: acceptRRset, maxReserve: maxReserve, subscriptions: map[*Subscription]struct{}{}}
 	if s.dir, err = openFolder(path); err == nil {
 		if err = s.start(ctx, migrations); err != nil {
 			_ = s.release()
@@ -113,23 +117,24 @@ func open(ctx context.Context, path string, migrations []migration) (*Store, err
 }
 
 func (s *Store) start(ctx context.Context, migrations []migration) error {
-	if err := s.prepareFiles(); err != nil {
+	files, err := s.prepareFiles()
+	if err != nil {
 		return err
 	}
+	// Everything that may refuse the database comes before the first change to it.
 	path := filepath.Join(s.dir.path, databaseFile)
-	var err error
+	var version int
+	var initialized bool
+	if files[walFile] > 0 {
+		if version, initialized, err = s.inspectLogged(ctx, path, files, len(migrations)); err != nil {
+			return err
+		}
+	}
 	if s.writer, err = openPool(path, 1, true); err != nil {
 		return err
 	}
-
-	// Everything that may refuse the database comes before the first change to it.
-	version, err := schemaVersion(ctx, s.writer, len(migrations))
-	if err != nil {
-		return fmt.Errorf("%s: %w", databaseFile, err)
-	}
-	initialized := false
-	if version > 0 {
-		if initialized, err = s.loadServer(ctx); err != nil {
+	if files[walFile] <= 0 {
+		if version, initialized, err = s.inspect(ctx, s.writer, len(migrations)); err != nil {
 			return err
 		}
 	}
@@ -154,6 +159,52 @@ func (s *Store) start(ctx context.Context, migrations []migration) error {
 	return err
 }
 
+// inspect reads the version of the schema, the identity of the server and the check of the master key,
+// and refuses a database that is not for this program or for this key. It returns whether the
+// first start of the server had ended. known is the last version of the schema that the program has.
+func (s *Store) inspect(ctx context.Context, db *sql.DB, known int) (version int, initialized bool, err error) {
+	if version, err = schemaVersion(ctx, db, known); err != nil {
+		return 0, false, fmt.Errorf("%s: %w", databaseFile, err)
+	}
+	if version > 0 {
+		initialized, err = s.loadServer(ctx, db)
+	}
+	return version, initialized, err
+}
+
+// inspectLogged does the same when a crash left the write-ahead log behind. SQLite recovers the log,
+// which may have pages that are newer than the ones of the file, or that are no longer good there:
+// the database is what comes out of it, and the header to check is that one.
+//
+// It only reads. The last connection that can write moves the log into the file when it closes, so
+// that a refusal would leave a damaged file without its log.
+func (s *Store) inspectLogged(ctx context.Context, path string, files map[string]int64, known int) (version int, initialized bool, err error) {
+	db, err := openPool(path, 1, false)
+	if err != nil {
+		return 0, false, err
+	}
+	var header []byte
+	err = view(ctx, db, func(t *txn) error {
+		_, err := t.get("SELECT substr(data, 1, ?) FROM sqlite_dbpage WHERE pgno = 1", []any{headerSize}, &header)
+		return err
+	})
+	if err != nil {
+		err = fmt.Errorf("%s, with %s: %w", databaseFile, walFile, err)
+	} else {
+		err = checkHeader(header)
+	}
+	if err == nil {
+		version, initialized, err = s.inspect(ctx, db, known)
+	}
+	if closed := dbError("close the database", db.Close()); err == nil {
+		err = closed
+	}
+	if _, before := files[shmFile]; err != nil && !before {
+		_ = s.dir.remove(shmFile) // the index of the log, made again each time the log is recovered
+	}
+	return version, initialized, err
+}
+
 // leftoverName matches the files that only an interrupted start leaves behind: a key or a
 // copy of the database still being written, and what SQLite may keep next to the copy.
 var leftoverName = regexp.MustCompile(`^(` + regexp.QuoteMeta(masterKeyFile) + `|` + regexp.QuoteMeta(databaseFile) +
@@ -161,20 +212,21 @@ var leftoverName = regexp.MustCompile(`^(` + regexp.QuoteMeta(masterKeyFile) + `
 
 // prepareFiles removes what an interrupted start left half written and makes sure that the
 // database exists, is a regular file and is closed to other users. SQLite gives the files it
-// creates next to the database the mode of the database.
+// creates next to the database the mode of the database. It returns the size of each file of the
+// database that was there.
 //
-// No connection to the database may exist yet, as checkHeader opens the file: on POSIX systems,
+// No connection to the database may exist yet, as readHeader opens the file: on POSIX systems,
 // closing any descriptor of a file drops the locks that SQLite holds on it in this process. The
 // lock of the folder sees to it that no other Store of this process has one either.
-func (s *Store) prepareFiles() error {
+func (s *Store) prepareFiles() (map[string]int64, error) {
 	entries, err := s.dir.list()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, entry := range entries {
 		if leftoverName.MatchString(entry.Name()) {
 			if err := s.dir.remove(entry.Name()); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if copyName.MatchString(entry.Name()) {
@@ -182,40 +234,46 @@ func (s *Store) prepareFiles() error {
 		}
 	}
 
-	const wal, shm = databaseFile + "-wal", databaseFile + "-shm"
-	sizes := map[string]int64{databaseFile: -1}
-	for _, name := range []string{databaseFile, wal, shm} {
+	sizes := map[string]int64{}
+	for _, name := range []string{databaseFile, walFile, shmFile} {
 		info, err := s.dir.root.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return fileError("examine a file", err)
+			return nil, fileError("examine a file", err)
 		}
 		// The lock is on this folder: a link would lead to a database that it does not protect.
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: %s is not a regular file", ErrIO, name)
+			return nil, fmt.Errorf("%w: %s is not a regular file", ErrIO, name)
 		}
 		sizes[name] = info.Size()
 		opened, err := s.dir.restrict(name, info)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if opened {
 			s.warnOpened(name)
 		}
 	}
-	if sizes[databaseFile] <= 0 && sizes[wal] > 0 {
-		return fmt.Errorf("%w: %s is missing or empty, but %s, with its last changes, is there; "+
-			"put the database back, or move %[3]s away to start without data", ErrCorrupt, databaseFile, wal)
+	switch _, found := sizes[databaseFile]; {
+	// SQLite takes a file of one byte for an empty one, and deletes the log of an empty database.
+	case sizes[databaseFile] <= 1 && sizes[walFile] > 0:
+		return nil, fmt.Errorf("%w: %s is missing or empty, but %s, with its last changes, is there; "+
+			"put the database back, or move %[3]s away to start without data", ErrCorrupt, databaseFile, walFile)
+	case !found:
+		if err := s.dir.create(databaseFile, nil); err != nil {
+			return nil, err
+		}
+		return sizes, s.dir.sync()
+	case sizes[walFile] > 0:
+		return sizes, nil // see inspectLogged
 	}
-	if sizes[databaseFile] >= 0 {
-		return s.dir.checkHeader()
+	header, err := s.dir.readHeader()
+	if err != nil {
+		return nil, err
 	}
-	if err := s.dir.create(databaseFile, nil); err != nil {
-		return err
-	}
-	return s.dir.sync()
+	return sizes, checkHeader(header)
 }
 
 // restrictCopy closes to other users a copy made before a migration, which holds as much as
@@ -239,10 +297,10 @@ func (s *Store) warnOpened(name string) {
 
 // loadServer reads the identity of the server and checks the master key against the
 // database. It returns false if the first start stopped before writing them.
-func (s *Store) loadServer(ctx context.Context) (bool, error) {
+func (s *Store) loadServer(ctx context.Context, db *sql.DB) (bool, error) {
 	var identity, check []byte
 	var found bool
-	err := view(ctx, s.writer, func(t *txn) (err error) {
+	err := view(ctx, db, func(t *txn) (err error) {
 		found, err = t.get("SELECT identity, key_check FROM server", nil, &identity, &check)
 		return err
 	})

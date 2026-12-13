@@ -18,15 +18,23 @@ var errUndo = errors.New("undo")
 // everything, so that trying many orders does not wait for the disk.
 func (s *server) replay(t *testing.T, batches []Batch, check func(*txn)) {
 	t.Helper()
+	s.replayed(t, batches, func(*txn, Result) {}, check)
+}
+
+// replayed also calls each with the result of each batch.
+func (s *server) replayed(t *testing.T, batches []Batch, each func(*txn, Result), check func(*txn)) {
+	t.Helper()
 	err := s.update(t.Context(), func(tx *txn) error {
 		for _, b := range batches {
 			changes, err := s.prepare(b, false)
 			if err != nil {
 				return err
 			}
-			if _, _, err := s.applyBatch(tx, b.BatchInfo, changes); err != nil {
+			r, _, err := s.applyBatch(tx, b.BatchInfo, changes)
+			if err != nil {
 				return fmt.Errorf("batch %d of %s: %w", b.Seq, b.Origin, err)
 			}
+			each(tx, r)
 		}
 		check(tx)
 		return errUndo
@@ -300,7 +308,7 @@ func TestEveryOrder(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
-			if diff := difference(state(want), expected(t, all)); diff != "" {
+			if diff := difference(state(want), expected(t, all, maxReserve)); diff != "" {
 				t.Fatalf("against the rules: %s", diff)
 			}
 			orders, skipped, every := 0, 0, 1
@@ -373,8 +381,7 @@ type world struct {
 	deletions bool
 	// private has the private part that each version of each item has, whoever may read it.
 	private map[Key]map[Version]string
-	carried int // edits that kept a private part without saying it
-	missing int // items seen without the private part that they have
+	found   map[string]int // how many times each case that matters happened
 }
 
 // checkMissing fails if a server does not know which of its private parts did not arrive.
@@ -393,7 +400,7 @@ func (w *world) checkMissing(s *server) {
 				}
 				continue
 			}
-			w.missing++
+			w.found["items without their private part"]++
 			_, editErr := s.tryCommit(w.t.Context(), data(item.Key, `{}`, ""))
 			if want == "" || !errors.Is(err, ErrPrivateMissing) || !errors.Is(editErr, ErrPrivateMissing) {
 				w.t.Errorf("%s without its private part of %d bytes: %v; edited: %v", item.Key, len(want), err, editErr)
@@ -408,7 +415,7 @@ func (w *world) edited(items []EditItem, bases map[Key]Version, b Batch) {
 		want := ""
 		if c.Op == OpPut && items[i].Private == nil {
 			if want = w.private[c.Key][bases[c.Key]]; want != "" {
-				w.carried++
+				w.found["edits that kept a private part"]++
 			}
 		} else if c.Op != OpDelete {
 			want = string(items[i].Private)
@@ -509,6 +516,116 @@ func (w *world) future() {
 	w.batches = append(w.batches, b)
 }
 
+// commit makes an edit that cannot fail.
+func (w *world) commit(s *server, items ...EditItem) {
+	w.t.Helper()
+	bases := map[Key]Version{}
+	for _, item := range items {
+		if found, err := s.Item(w.t.Context(), item.Key); err == nil {
+			bases[item.Key] = found.Version
+		}
+	}
+	b := s.commit(w.t, items...)
+	w.edited(items, bases, b)
+	w.batches = append(w.batches, b)
+}
+
+// open starts a world with two zones and two accounts, and with the cases that chance alone may not
+// bring, whatever the seed: a private part that comes after its item, and a change in reserve.
+func (w *world) open(apart, behind bool) {
+	first, relay, other, holder := w.servers[0], w.servers[1], w.servers[2], w.servers[3]
+	start := append(append(newZone("a.test."), newZone("b.test.")...),
+		data(Key{Kind: KindAccount, Account: "ana"}, `{}`, "private"), data(Key{Kind: KindAccount, Account: "bob"}, `{}`, ""))
+	key := Key{Kind: KindDNSSECKey, Zone: name("a.test."), ID: "k1"}
+	if apart { // two servers create the same zones and accounts apart
+		if behind { // and the one whose clock is ahead later made them before
+			other.after(-24 * time.Hour)
+		}
+		w.commit(other, start...)
+		if behind {
+			other.after(24 * time.Hour)
+		}
+		w.commit(other, data(key, `{"other":1}`, "other"))
+	}
+	w.commit(first, start...)
+	for _, s := range w.servers[1:] {
+		if s != other || !apart {
+			s.pull(w.t, first)
+		}
+	}
+	// The connection of relay ends before the second version of the key, and the private part of the
+	// first one is in holder only.
+	w.commit(first, data(key, `{"first":1}`, "first"))
+	holder.pull(w.t, first)
+	w.commit(first, data(key, `{"first":2}`, "first, again"))
+	w.cut(relay, first)
+	w.checkMissing(relay)
+	if apart && behind {
+		relay.take(w.t, other, other.ServerID())
+		w.found["changes in reserve"] += queryInt(w.t, relay.Store, "SELECT count(*) FROM reserve")
+	}
+	w.request(relay, holder)
+}
+
+// cut gives to a server the batches that another one made, less the last: the connection ended.
+func (w *world) cut(s, from *server) {
+	have, err := s.Received(w.t.Context())
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	made, err := from.Batches(w.t.Context(), from.ServerID(), have[from.ServerID()], 1000)
+	if err != nil || len(made) == 0 {
+		w.t.Fatal(made, err)
+	}
+	s.receive(w.t, made[:len(made)-1]...)
+}
+
+func (w *world) request(s, from *server) {
+	w.found["private parts that came later"] += s.request(w.t, from)
+}
+
+// lose takes a server away for good, with what only it had: batches, and private parts.
+func (w *world) lose(s *server) {
+	account := Key{Kind: KindAccount, Account: "lost"}
+	for i := range 2 {
+		w.commit(s, data(account, `{}`, fmt.Sprint("lost ", i)))
+	}
+	w.servers = slices.DeleteFunc(w.servers, func(o *server) bool { return o == s })
+	w.cut(w.servers[w.random.below(len(w.servers))], s)
+
+	// From now on, there is only what the others have.
+	kept := map[Version]bool{}
+	held := func(k Key, v Version) (held bool) {
+		for _, o := range w.servers {
+			if err := o.view(w.t.Context(), func(tx *txn) error {
+				private, err := o.newApplier(tx, Version{}).privateAt(k, v)
+				held = held || private != nil
+				return err
+			}); err != nil {
+				w.t.Fatal(err)
+			}
+		}
+		return held
+	}
+	for _, o := range w.servers {
+		for _, b := range o.allBatches(w.t) {
+			kept[b.Version] = true
+		}
+	}
+	before := len(w.batches)
+	w.batches = slices.DeleteFunc(w.batches, func(b Batch) bool { return !kept[b.Version] })
+	w.found["batches lost for good"] += before - len(w.batches)
+	for i := range w.batches {
+		b := &w.batches[i]
+		b.Changes = slices.Clone(b.Changes)
+		for j := range b.Changes {
+			if c := &b.Changes[j]; c.Private != nil && !held(c.Key, b.Version) {
+				c.Private, c.PrivateOmitted = nil, true
+			}
+		}
+	}
+}
+
 // step makes a random edit in a random server, or takes what another one has.
 func (w *world) step() {
 	w.attempts++
@@ -518,11 +635,15 @@ func (w *world) step() {
 	if w.random.below(6) == 0 {
 		from := w.servers[w.random.below(len(w.servers))]
 		if origins := from.origins(w.t); w.random.below(3) == 0 || len(origins) == 0 {
-			s.pull(w.t, from)
+			s.take(w.t, from, origins...)
+			if from != s {
+				w.request(s, from)
+			}
 		} else { // the connection ended after the batches of one origin
 			s.take(w.t, from, origins[w.random.below(len(origins))])
 			w.checkMissing(s)
 		}
+		w.found["changes in reserve"] += queryInt(w.t, s.Store, "SELECT count(*) FROM reserve")
 		return
 	}
 	if w.random.below(20) == 0 {
@@ -574,7 +695,8 @@ func (w *world) step() {
 
 // Criterion of the task: the same batches, in random orders and with repetitions, leave the
 // same. They come from servers that worked apart, with clocks up to 23 hours from each other, and
-// two of them are of other versions of the program. No edit loses a private part in silence.
+// two of them are of other versions of the program. In half of the groups a server is lost for good,
+// with what only it had. No edit loses a private part in silence.
 func TestRandomOrder(t *testing.T) {
 	worlds, steps, orders := 4, 160, 40
 	if raceEnabled {
@@ -585,33 +707,26 @@ func TestRandomOrder(t *testing.T) {
 	found := map[string]int{}
 	total := 0
 	for i := range uint64(worlds) {
-		w := &world{t: t, random: sequence{seed: seed + i}, refused: map[string]int{}, private: map[Key]map[Version]string{}}
+		w := &world{t: t, random: sequence{seed: seed + i}, refused: map[string]int{}, private: map[Key]map[Version]string{}, found: found}
 		for j := range 4 {
 			w.servers = append(w.servers, newServer(t).after([]time.Duration{0, time.Second, 23 * time.Hour, -time.Minute}[j]))
 			w.servers[j].id = ServerID(w.random.below(1<<30) + 1) //nolint:gosec // G115: positive; the same for the same seed
 		}
 		// One of them is of a version that does not accept MX.
-		w.servers[1].accept = func(k Key, raw RawRRset) (dns.RRset, error) {
+		older := w.servers[1]
+		older.accept = func(k Key, raw RawRRset) (dns.RRset, error) {
 			if k.Type == dns.TypeMX {
 				return dns.RRset{}, errors.New("no MX in this version")
 			}
 			return acceptRRset(k, raw)
 		}
-		first := w.servers[0]
-		start := append(append(newZone("a.test."), newZone("b.test.")...),
-			data(Key{Kind: KindAccount, Account: "ana"}, `{}`, "private"), data(Key{Kind: KindAccount, Account: "bob"}, `{}`, ""))
-		for j, s := range w.servers {
-			if j == 0 || j == 2 && i%4 != 1 { // two servers create the same zones and accounts apart
-				b := s.commit(t, start...)
-				w.batches = append(w.batches, b)
-				w.edited(start, nil, b)
-			} else {
-				s.pull(t, first)
-			}
-		}
+		w.open(i%4 != 1, i%4 != 2)
 		w.deletions = i%2 == 0
-		for range steps {
+		for j := range steps {
 			w.step()
+			if i%4 >= 2 && j == steps*3/4 {
+				w.lose(w.servers[[]int{0, 2, 3}[w.random.below(3)]])
+			}
 		}
 		total += len(w.batches)
 		for range 2 {
@@ -620,7 +735,7 @@ func TestRandomOrder(t *testing.T) {
 			}
 		}
 		want := w.servers[0].dumped(t)
-		if diff := difference(state(want), expected(t, w.batches)); diff != "" {
+		if diff := difference(state(want), expected(t, w.batches, maxReserve)); diff != "" {
 			t.Fatalf("world %d against the rules: %s", i, diff)
 		}
 		for _, s := range w.servers[1:] {
@@ -641,32 +756,31 @@ func TestRandomOrder(t *testing.T) {
 			for range len(order) / 2 {
 				order = append(order, passed[w.random.below(len(passed))])
 			}
-			for k := range order {
-				j := k + w.random.below(len(order)-k)
-				order[k], order[j] = order[j], order[k]
-			}
+			w.random.shuffle(order)
 			fresh.checkOrder(t, order, want)
 		}
 
 		// What the servers kept, with private parts already left out of the changes that lost,
 		// is enough for a new server.
 		late := newServer(t)
-		late.pull(t, w.servers[i%4])
+		late.pull(t, w.servers[w.random.below(len(w.servers))])
 		if diff := difference(late.dumped(t), want); diff != "" {
 			t.Errorf("world %d: a new server is not like the others: %s", i, diff)
 		}
-		for _, s := range w.servers[1:] {
-			if s != w.servers[1] { // the second one does not accept what the others do
-				s.samePast(t, w.servers[0])
-			}
+		alike := slices.DeleteFunc(slices.Clone(w.servers), func(s *server) bool { return s == older }) // which does not accept what the others do
+		for _, s := range append(alike[1:], late) {
+			s.samePast(t, alike[0])
 		}
-		late.samePast(t, w.servers[0])
-		found["edits that kept a private part"] += w.carried
-		found["private parts that came later"] += w.missing
+		for _, s := range append(w.servers, late) {
+			lost := s.marks(t)
+			if i%4 < 2 && lost != [2]int{} || i%4 >= 2 && lost[0] == 0 || lost != late.marks(t) {
+				t.Errorf("world %d: server %v misses %v private parts", i, s.ServerID(), lost)
+			}
+			found["private parts lost for good"] += lost[0] + lost[1]
+		}
 
 		for what, query := range map[string]string{
 			"sets inactive":                "SELECT count(*) FROM rrset WHERE active = 0",
-			"older changes in reserve":     "SELECT count(*) FROM reserve",
 			"sets voided with their zone":  "SELECT count(*) FROM dropped_rrset",
 			"sets not accepted":            "SELECT count(*) FROM rrset WHERE hex(substr(value, 1, 4)) = '80000000'",
 			"zones recreated":              "SELECT count(*) FROM change WHERE kind = 'zone' AND op = 'recreate'",
@@ -683,6 +797,12 @@ func TestRandomOrder(t *testing.T) {
 	t.Logf("%d orders of %d batches in %d groups", worlds*orders, total, worlds)
 	for _, what := range slices.Sorted(maps.Keys(found)) {
 		t.Logf("%s: %d", what, found[what])
+	}
+	if found["changes in reserve"] == 0 || found["private parts that came later"] == 0 || found["items without their private part"] == 0 {
+		t.Error("no change was in reserve, or no private part came after its item")
+	}
+	if !raceEnabled && found["private parts lost for good"] == 0 {
+		t.Error("no private part was lost with its server")
 	}
 	if !raceEnabled && (found["sets inactive"] == 0 || found["sets not accepted"] == 0 || found["sets voided with their zone"] == 0 || found["marks of deletion"] == 0 || found["items with a private part"] == 0 ||
 		found["edits that kept a private part"] == 0) {

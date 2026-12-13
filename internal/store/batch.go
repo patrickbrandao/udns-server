@@ -179,6 +179,19 @@ type Change struct {
 	// that the origin knew of it, also when that one deleted it, or deleted what it belonged to.
 	Previous        Value
 	PreviousVersion Version
+	// Seen is only in the deletion of a zone: the newest version that the origin knew among
+	// everything that changed the content of the zone, as in Item.Newest. Whatever is newer in the
+	// zone was lost without the origin knowing of it, and the history says so.
+	Seen Version
+}
+
+// knew returns the newest creation of a zone or an account that the origin of a change that voids it,
+// an OpDelete or an OpRecreate, knew, or a later version: it did not know of any creation after it.
+func (c *Change) knew() Version {
+	if c.Op == OpDelete {
+		return newer(c.Created.Zone, c.Created.Account) // the kind has only one of them
+	}
+	return c.PreviousVersion
 }
 
 // Batch is a group of changes made together: every server has all of them or none.
@@ -303,11 +316,12 @@ func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (fi
 	if (p.Op == OpDelete) != p.Value.IsZero() {
 		return "value", ErrOperation
 	}
-	if (len(p.Private) > 0 || p.PrivateOmitted) && (p.Op == OpDelete || p.Key.Kind == KindRRset) ||
+	if (len(p.Private) > 0 || p.PrivateOmitted) && (p.Op == OpDelete || !fields.private) ||
 		len(p.Private) > 0 && p.PrivateOmitted {
 		return "private", ErrPrivate
 	}
-	if !p.PreviousVersion.Less(version) {
+	if !p.PreviousVersion.Less(version) || !p.Seen.Less(version) ||
+		!p.Seen.IsZero() && (p.Op != OpDelete || p.Key.Kind != KindZone) {
 		return "", ErrHeader
 	}
 	if edit && p.Op == OpDelete && p.Key.Kind == KindRRset && p.Key.Name.Equal(p.Key.Zone) &&

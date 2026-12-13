@@ -60,10 +60,14 @@ the clocks right with NTP: signatures depend on them.
 | more than 10 seconds ahead | it is applied and reported |
 | more than 24 hours ahead | it waits, and is reported: `the batch is more than 24 hours ahead of the clock of this server` |
 
-While a batch waits, the next ones made in the same server wait too, and the ones of the other servers do not. Nothing
-is lost: correct the clock that is wrong. If it is the one of this server, the batches go in as soon as it is right. If
-it is the one of the other server, what that server made meanwhile has a wrong version that no correction changes: if
-it is years ahead, remove that server from the group and let it start again without data, as a new one.
+While a batch waits, the next ones made in the same server wait too, and the ones of the other servers do not. A batch of
+any server may have to wait, also of one whose clock is right: a version is newer than any other that its server has
+seen, so that the server that takes a version from a clock far ahead gives its next changes a later one. Look for the
+wrong clock in the whole group, and not only in the server of the batch that waits.
+
+Nothing is lost: correct the clock that is wrong. If it is the one of this server, the batches go in as soon as it is
+right. If it is the one of the other server, what that server made meanwhile has a wrong version that no correction
+changes: if it is years ahead, remove that server from the group and let it start again without data, as a new one.
 
 An edit says which version of each item it was made over. If one of them changed meanwhile, the whole edit is refused,
 with the current values.
@@ -75,8 +79,12 @@ which the changes arrive. The other rules follow from this one:
   the account it was made, so what a server does on the old one without knowing of the deletion, however late, has no
   effect: it does not bring a deleted zone back, and a token made for a deleted account is worth nothing in a new
   account of the same name.
+- **A deletion newer than a new creation** deletes it too, also when the server that made the deletion did not know that
+  the zone or the account had been created again.
 - **Creating it again** starts from nothing. If two servers do it at the same time, the newest of the two new ones stays,
   whole, and the other one goes.
+- In both cases, the result of the batch says, in a server that had what was lost, which zone or account it was and which
+  batch had created it, and the [history](#history) marks it: what was lost can be restored from there.
 - **Two servers that create the same zone at the same time**, when it was never deleted: the sets of both stay. The same
   goes for accounts.
 - **A CNAME and other types at the same name**, created in different servers: the CNAME stays active if it is newer
@@ -85,6 +93,11 @@ which the changes arrive. The other rules follow from this one:
 - **A set that this version of the program does not accept**, made by a server of another version, is kept and sent on
   as it came. It is inactive here, with the reason, until a version that accepts it starts. See
   [below](#sets-that-are-not-accepted).
+
+A change that lost is kept in reserve while a deletion that has not arrived yet could void the one that won, and not it.
+Servers that work well need at most one for each server that changed the item. The limit is 256 for each item; beyond it
+the oldest ones leave, the result of the batch says which item it was, and nothing is refused. It means that a server of
+the group has a defect: the author and the origin in the history of the item tell which one.
 
 The serial of the SOA record is the time of the newest version of the zone, in seconds since 1970. It never goes back,
 also after the zone is deleted and created again. The one typed in the record is ignored.
@@ -104,7 +117,12 @@ the private part of the item has not arrived from the other servers yet; wait fo
 ```
 
 This ends by itself as soon as the newer version of the item arrives, or the same batch from a server that still has the
-private part. If it lasts while all the servers are connected, no server has it any more: give a new one.
+private part. The server asks for these batches again, apart from what it tells the others that it has received: a
+private part that does not come holds back no other change. The store says how many items wait, and in which batches.
+
+If it lasts while all the servers are connected, no server has it any more, as when the only one that had it is lost:
+an administrator ends it by giving a new one. A change in reserve may wait for its private part too. It is counted apart,
+because there is nothing to edit in it.
 
 ### Two servers with one identity
 
@@ -183,7 +201,9 @@ also works, but it replaces the set in every server.
 
 The batches kept are the history: who made each change, where from, when, the value before and the one after. A change
 that lost to one made elsewhere at the same time is marked, also when that one is the deletion, or the new creation, of
-its zone or account. Restoring is a new change with an old value, so the history is never rewritten. The sets of a
+its zone or account. The deletion of a zone says what was the newest change of the zone that its server knew, and what
+is newer than that is marked. An older change that had not reached that server either is not: the history cannot tell it
+from the ones that it knew. Restoring is a new change with an old value, so the history is never rewritten. The sets of a
 deleted zone are kept too, to show or restore the zone as it was.
 
 Keys, hashes of passwords and tokens, and e-mail addresses are never in the history, not even encrypted: they are only
@@ -199,6 +219,15 @@ and ends with the process, even after `SIGKILL`: there is no lock file to delete
 
 Copy the database by hand only with the server stopped, and take `udns.db-wal` along if it is there.
 
+## Start after a crash
+
+A crash leaves `udns.db-wal`, with the last changes. The next start recovers the database from both files, and only then
+looks at what is wrong with it: damage in a part of `udns.db` that the log has whole does no harm. When the database is
+refused for its header, its schema or its master key, both files stay as they were: `udns.db-wal` is only moved into
+`udns.db` after these checks.
+
+If `udns.db` is missing or empty and `udns.db-wal` is there, the server refuses to start, rather than start without data.
+
 ## Master key
 
 Secrets in the database (DNSSEC and TSIG keys, hashes of passwords and tokens) are encrypted with AES-256-GCM and a key
@@ -208,8 +237,8 @@ of them; it does show everything else, such as zones and account names.
 Each encrypted secret is tied to its item: copied to another item, it does not open.
 
 Keep a copy of `master.key` apart from the copies of the database: without it, the secrets are lost. The server never
-replaces the key of a database that has data. It refuses to start, changes no data, and says which case it is. The file
-`udns.db` may still change: if `udns.db-wal` is there, its content is moved into it.
+replaces the key of a database that has data. It refuses to start, changes neither `udns.db` nor `udns.db-wal`, and says
+which case it is.
 
 | Message | What to do |
 |---|---|

@@ -68,8 +68,16 @@ func TestPrivateLeftOut(t *testing.T) {
 		from, to := way[0], way[1]
 		to.take(t, from, x.ServerID())
 		missing("from another server", to, keys...)
-		if got := received(to); got != 0 {
-			t.Errorf("received up to batch %d, whose private parts are missing", got)
+		// The summary goes on, and the list says what to ask for.
+		if got := received(to); got != 2 {
+			t.Errorf("received up to batch %d", got)
+		}
+		if got := to.missing(t); !slices.Equal(got, []Version{whole.Version}) || to.marks(t) != [2]int{4, 0} {
+			t.Errorf("the request is of %v, for %v items", got, to.marks(t))
+		}
+		// Who does not have them has nothing to send.
+		if _, err := from.BatchWithPrivate(t.Context(), whole.Version); !errors.Is(err, ErrNotFound) {
+			t.Errorf("from who no longer has any: %v", err)
 		}
 	}
 	// Nothing is missing in a zone that does not have them.
@@ -108,8 +116,8 @@ func TestPrivateLeftOut(t *testing.T) {
 		t.Error("the zones changed")
 	}
 	missing("after they came", y)
-	if got := received(y); got != 2 {
-		t.Errorf("received up to batch %d", got)
+	if got := received(y); got != 2 || len(y.missing(t)) != 0 || y.marks(t) != [2]int{} {
+		t.Errorf("received up to batch %d, and still missing: %v", got, y.missing(t))
 	}
 	if r := y.receive(t, whole); !r.Known || len(r.Changed) != 0 {
 		t.Errorf("once more: %+v", r)
@@ -160,11 +168,14 @@ func TestPrivateLeftOutOfReserve(t *testing.T) {
 	if got := secretOf(t, s, account); got != "a" {
 		t.Errorf("private part of the newest: %q", got)
 	}
-	if have, err := s.Received(t.Context()); err != nil || have[b.ServerID()] != 0 || have[a.ServerID()] != newest.Seq {
+	if have, err := s.Received(t.Context()); err != nil || have[b.ServerID()] != 1 || have[a.ServerID()] != newest.Seq {
 		t.Errorf("received: %v %v", have, err)
 	}
-	if r := s.receive(t, whole); !r.Known || len(r.Changed) != 1 {
-		t.Errorf("the batch again: %+v", r)
+	if got := s.missing(t); !slices.Equal(got, []Version{whole.Version}) || s.marks(t) != [2]int{0, 1} {
+		t.Errorf("the request is of %v, for %v", got, s.marks(t))
+	}
+	if n := s.request(t, b); n != 1 || len(s.missing(t)) != 0 || s.marks(t) != [2]int{} {
+		t.Errorf("%d batches came again, and still missing: %v", n, s.missing(t))
 	}
 	// Both servers can send it, though it is not the value of the item. Then C deletes the account
 	// of A, made before the one of B.
@@ -416,5 +427,458 @@ ana web [create zone] [put rrset www.example.com. is 192.0.2.1]`
 	expect(t, "without the deletions", historyText(late), `ana web [put rrset late.example.com. is 192.0.2.1 overridden]`)
 	if err != nil {
 		t.Error(err)
+	}
+}
+
+// Criterion of the task: the only server that had a private part is gone for good. The others still
+// become the same, count every batch as received, and say which items wait, until someone gives a new
+// private part.
+func TestLostServer(t *testing.T) {
+	lost, a, b := newServer(t), newServer(t), newServer(t)
+	ana, bob := Key{Kind: KindAccount, Account: "ana"}, Key{Kind: KindAccount, Account: "bob"}
+	token := Key{Kind: KindToken, Account: "ana", ID: "t1"}
+	b.after(time.Hour).commit(t, data(bob, `{"b":1}`, "bob of b")) // which nothing of the others brings down
+
+	first := lost.commit(t, data(ana, `{}`, "gone 1"), data(token, `{}`, "gone 2"), data(Key{Kind: KindServer, ID: "s"}, `{}`, ""))
+	lost.commit(t, data(bob, `{"lost":1}`, "gone 3"))
+	lost.commit(t, rr(testZone, "x", dns.TypeA, "192.0.2.1"), data(ZoneKey(name(testZone)), `{}`, ""), newZone(testZone)[1], newZone(testZone)[2])
+	last := lost.commit(t, data(ana, `{}`, "kept 1"), data(token, `{}`, "kept 2"), data(bob, `{}`, "kept 3"))
+	// The connection ends before the last batch, which nobody else ever sees.
+	sent, err := lost.Batches(t.Context(), lost.ServerID(), 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.receive(t, sent[:len(sent)-1]...)
+
+	for range 2 {
+		a.pull(t, b)
+		b.pull(t, a)
+	}
+	c := newServer(t) // and a new one
+	c.pull(t, b)
+	group := []*server{a, b, c}
+	for i, s := range group {
+		have, err := s.Received(t.Context())
+		if err != nil || have[lost.ServerID()] != last.Seq-1 || have[b.ServerID()] != 1 {
+			t.Errorf("server %d received up to %v: %v", i, have, err)
+		}
+		if got := s.missing(t); !slices.Equal(got, []Version{first.Version}) || s.marks(t) != [2]int{2, 0} {
+			t.Errorf("server %d misses %v, in %v items", i, got, s.marks(t))
+		}
+		if diff := difference(s.dumped(t), a.dumped(t)); diff != "" {
+			t.Errorf("server %d: %s", i, diff)
+		}
+		for _, k := range []Key{ana, token} {
+			if item := s.item(t, k); !item.PrivateMissing {
+				t.Errorf("server %d: %s does not say what it misses", i, k)
+			}
+		}
+	}
+	// Newer edits go on, and arrive. A new private part ends the wait.
+	a.after(2*time.Hour).commit(t, rr(testZone, "after", dns.TypeA, "192.0.2.1"), data(ana, `{}`, "new"))
+	b.pull(t, a)
+	if got := b.marks(t); got != [2]int{1, 0} || secretOf(t, b, ana) != "new" {
+		t.Errorf("after one is replaced: %v", got)
+	}
+	b.after(2*time.Hour).commit(t, data(token, "", ""))
+	for i, s := range group {
+		s.pull(t, b)
+		if got := s.missing(t); len(got) != 0 || s.marks(t) != [2]int{} {
+			t.Errorf("server %d still misses %v", i, got)
+		}
+		if diff := difference(s.dumped(t), b.dumped(t)); diff != "" {
+			t.Errorf("server %d in the end: %s", i, diff)
+		}
+	}
+
+}
+
+// The same in the reserve, where the item does not show it, until a deletion brings the change back.
+func TestLostServerInReserve(t *testing.T) {
+	lost, a, b := newServer(t), newServer(t), newServer(t)
+	account := Key{Kind: KindAccount, Account: "ana"}
+	a.commit(t, data(account, `{"a":1}`, "a"))
+	b.pull(t, a)
+	first := lost.after(10*time.Second).commit(t, data(account, `{"lost":1}`, "gone"))
+	lost.after(time.Second).commit(t, data(account, `{"lost":2}`, "never seen"))
+	sent, err := lost.Batches(t.Context(), lost.ServerID(), 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.after(time.Minute).commit(t, data(account, `{"a":2}`, ""))
+	a.receive(t, sent...)
+	if got := a.missing(t); !slices.Equal(got, []Version{first.Version}) || a.marks(t) != [2]int{0, 1} || a.item(t, account).PrivateMissing {
+		t.Errorf("in reserve: %v, for %v", got, a.marks(t))
+	}
+	b.after(5*time.Second).commit(t, data(account, "", "")) // of the one of a, the only one that b knows
+	for _, s := range []*server{a, b} {
+		s.pull(t, a, b)
+		if got := s.missing(t); !slices.Equal(got, []Version{first.Version}) || s.marks(t) != [2]int{1, 0} || !s.item(t, account).PrivateMissing {
+			t.Errorf("after the deletion: %v, for %v", got, s.marks(t))
+		}
+	}
+	if diff := difference(a.dumped(t), b.dumped(t)); diff != "" {
+		t.Error(diff)
+	}
+}
+
+// Criterion of the task: the summary reads one row for each server, and the list of what is missing
+// only the items with a mark, however many batches and items are kept. It is the plan of every query
+// that they run that says so.
+func TestCostOfSummary(t *testing.T) {
+	s := newServer(t)
+	s.commit(t, newZone(testZone)...)
+	// A plan may depend on the statistics of the tables, if there are any.
+	fill := func(batches int) {
+		mustExec(t, s.Store, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+			INSERT OR IGNORE INTO batch SELECT unhex(printf('%012x00000000000000000007', i)), unhex('0000000000000007'), i, 'a', 'web', 0 FROM n`, batches)
+		for table, columns := range map[string]string{"item": "kind, zone, view, account, id", "reserve": "kind, zone, view, name, type, account, id"} {
+			values := "'server', x'', '', '', 'i' || seq"
+			if table == "reserve" {
+				values = "'server', x'', '', x'', 0, '', 'i' || seq"
+			} else {
+				columns += ", floor, created, newest"
+				values += ", zeroblob(16), zeroblob(16), zeroblob(16)"
+			}
+			mustExec(t, s.Store, "INSERT OR IGNORE INTO "+table+" ("+columns+", version, private_missing, zone_created, account_created) "+
+				"SELECT "+values+", version, seq % 500 = 0, zeroblob(16), zeroblob(16) FROM batch WHERE origin = unhex('0000000000000007')")
+		}
+		mustExec(t, s.Store, "INSERT OR REPLACE INTO origin VALUES (unhex('0000000000000007'), ?1, ?1)", batches)
+		mustExec(t, s.Store, "ANALYZE")
+	}
+	const want = `SCAN origin
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SCAN item USING COVERING INDEX item_missing
+SCALAR SUBQUERY 2
+SCAN reserve USING COVERING INDEX reserve_missing
+MERGE (UNION)
+LEFT
+SEARCH item USING COVERING INDEX item_missing (version>?)
+RIGHT
+SEARCH reserve USING COVERING INDEX reserve_missing (version>?)`
+	for _, batches := range []int{1000, 10000} {
+		fill(batches)
+		var plan []string
+		err := s.view(t.Context(), func(tx *txn) error {
+			for _, read := range []func(*txn) error{
+				func(tx *txn) error {
+					have, err := received(tx)
+					if len(have) != 2 || have[7] != uint64(batches) { //nolint:gosec // G115: positive
+						t.Errorf("received: %v", have)
+					}
+					return err
+				},
+				func(tx *txn) error {
+					items, reserved, err := countMissingPrivate(tx)
+					if items != batches/500 || reserved != items {
+						t.Errorf("%d batches: %d and %d marks", batches, items, reserved)
+					}
+					return err
+				},
+				func(tx *txn) error {
+					all, err := missingPrivate(tx, Version{}, batches)
+					if len(all) != batches/500 || !slices.IsSortedFunc(all, func(a, b Version) int { return strings.Compare(a.String(), b.String()) }) {
+						t.Errorf("%d batches: missing %v", batches, all)
+					}
+					return err
+				},
+			} {
+				one := &txn{ctx: tx.ctx, tx: tx.tx} // to have only the queries of this one
+				if err := read(one); err != nil {
+					return err
+				}
+				for query := range one.statements {
+					args := make([]any, strings.Count(query, "?1")/2+strings.Count(query, "?2"))
+					for i := range args {
+						args[i] = 0
+					}
+					if err := tx.each("EXPLAIN QUERY PLAN "+query, args, func(scan func(...any) error) error {
+						var id, parent, unused int
+						var detail string
+						err := scan(&id, &parent, &unused, &detail)
+						plan = append(plan, detail)
+						return err
+					}); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		expect(t, fmt.Sprintf("the plan with %d batches", batches), strings.Join(plan, "\n"), want)
+		if pages := s.missing(t); len(pages) != batches/500 {
+			t.Errorf("%d batches, by pages: %v", batches, pages)
+		}
+	}
+}
+
+// madeBatch is a batch of a server with a defect, or of another version, which no server of the test makes.
+func madeBatch(version Version, seq uint64, changes ...Change) Batch {
+	return Batch{BatchInfo: BatchInfo{Origin: version.Server, Seq: seq, Author: "x", Source: "x", Time: testStart, Version: version}, Changes: changes}
+}
+
+// A server with a defect makes each change of an item under an older creation than the one before, so
+// that none takes the place of another. The reserve stops at its limit, and says so; nothing is
+// refused, and every order leaves the same, also after deletions void the newest ones.
+func TestReserveHasLimit(t *testing.T) {
+	const changes = maxReserve + 100
+	zone := name(testZone)
+	key := RRsetKey(zone, name("www."+testZone), dns.TypeA)
+	start := milliseconds(testStart)
+	var all []Batch
+	for i := range uint64(changes) {
+		all = append(all, madeBatch(Version{Time: start + i, Server: 5}, i+1, Change{Key: key, Op: OpPut, Created: Creations{Zone: Version{Time: start - 10 - i, Server: 5}},
+			Value: Value{Raw: &RawRRset{TTL: uint32(i), Data: [][]byte{{192, 0, 2, 1}}}}}))
+	}
+	// The first deletion voids the three newest ones, and the second one all but the ten oldest, which
+	// had no place in the reserve.
+	for i, kept := range []uint64{changes - 3, 10} {
+		all = append(all, madeBatch(Version{Time: start - 9 - kept, Server: 6}, uint64(i)+1,
+			Change{Key: ZoneKey(zone), Op: OpDelete, Created: Creations{Zone: Version{Time: 1, Server: 6}}}))
+	}
+
+	s := newServer(t)
+	crowded := 0
+	s.replayed(t, all[:changes], func(_ *txn, r Result) {
+		if len(r.Crowded) > 1 || len(r.Crowded) == 1 && r.Crowded[0] != key {
+			t.Errorf("batch %d: %v", r.Seq, r.Crowded)
+		}
+		crowded += len(r.Crowded)
+	}, func(tx *txn) {
+		var rows int
+		if _, err := tx.get("SELECT count(*) FROM reserve", nil, &rows); err != nil || rows != maxReserve {
+			t.Errorf("%d in reserve: %v", rows, err)
+		}
+	})
+	if crowded != changes-maxReserve-1 {
+		t.Errorf("%d warnings", crowded)
+	}
+	random := sequence{seed: newSeed(t)}
+	for _, deletions := range []int{0, 1, 2} {
+		group := all[:changes+deletions]
+		want := expected(t, group, maxReserve)
+		reversed, shuffled := slices.Clone(group), slices.Clone(group)
+		slices.Reverse(reversed)
+		random.shuffle(shuffled)
+		for what, order := range map[string][]Batch{"in order": group, "reversed": reversed, "shuffled": shuffled} {
+			s.replay(t, order, func(tx *txn) {
+				got, err := s.dump(tx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if diff := difference(state(got), want); diff != "" {
+					t.Errorf("%d deletions, %s: %s", deletions, what, diff[:min(len(diff), 2000)])
+				}
+			})
+		}
+	}
+
+	// What comes back no longer has its private part, and asks for it.
+	s.maxReserve = 1
+	secret := Key{Kind: KindDNSSECKey, Zone: zone, ID: "k1"}
+	var made []Batch
+	for i := range uint64(3) {
+		made = append(made, madeBatch(Version{Time: start + i, Server: 7}, i+1, Change{Key: secret, Op: OpPut, Value: Value{Data: []byte(`{}`)},
+			Created: Creations{Zone: Version{Time: start - 10 - i, Server: 7}}, Private: Private(fmt.Sprint("key ", i))}))
+	}
+	s.receive(t, made...)
+	if r := s.receive(t, all[changes+1], madeBatch(Version{Time: start - 10, Server: 4}, 1, Change{Key: ZoneKey(zone), Op: OpDelete, Created: Creations{Zone: Version{Time: 1}}})); len(r.Crowded) > 0 {
+		t.Errorf("after the deletion: %v", r.Crowded)
+	}
+	if got := s.missing(t); !slices.Equal(got, []Version{made[0].Version}) || s.marks(t) != [2]int{1, 0} {
+		t.Errorf("missing after it came back: %v, for %v", got, s.marks(t))
+	}
+	if r := s.receive(t, made[0]); !r.Known || !slices.Equal(r.Changed, []Key{secret}) || len(s.missing(t)) != 0 {
+		t.Errorf("the batch again: %+v", r)
+	}
+}
+
+// With reserves so small that they are often full, random batches that only servers with defects make
+// leave in every order what the rules say: what did not fit comes back when there is room.
+func TestSmallReserveInEveryOrder(t *testing.T) {
+	groups, orders := 60, 8
+	if raceEnabled {
+		groups, orders = 6, 2
+	}
+	random := sequence{seed: newSeed(t)}
+	s := newServer(t)
+	zone := name(testZone)
+	www := rr(testZone, "www", dns.TypeA, "192.0.2.1")
+	object := Value{Data: []byte(`{}`)}
+	at := func(n int) Version {
+		return Version{Time: milliseconds(testStart) + uint64(n), Server: ServerID(1 + random.below(3))} //nolint:gosec // G115: positive
+	}
+	crowded := 0
+	for group := range groups {
+		s.maxReserve = 1 + random.below(3)
+		size := 12 + random.below(14)
+		var all []Batch
+		seqs := map[ServerID]uint64{}
+		add := func(version Version, c Change) {
+			seqs[version.Server]++
+			all = append(all, madeBatch(version, seqs[version.Server], c))
+		}
+		for i := range size {
+			zoneOrAccount := Change{Key: ZoneKey(zone), Op: OpPut, Value: object}
+			if random.below(3) == 0 {
+				zoneOrAccount.Key = Key{Kind: KindAccount, Account: "ana"}
+			}
+			created := func(v Version) (c Creations) {
+				if zoneOrAccount.Key.Kind == KindZone {
+					return Creations{Zone: v}
+				}
+				return Creations{Account: v}
+			}
+			if random.below(4) == 0 { // one server creates and deletes, in the time of the creations below
+				version := at(i + 1)
+				version.Server = 4
+				c := zoneOrAccount
+				c.Op = []Op{OpDelete, OpDelete, OpRecreate, OpCreate}[random.below(4)]
+				if c.Created = created(version); c.Op == OpDelete {
+					c.Value, c.Created = Value{}, created(at(0))
+				}
+				add(version, c)
+				continue
+			}
+			// The others come later, most of them under an older creation than the one before.
+			older := func() Version {
+				if random.below(4) == 0 {
+					return at(random.below(size))
+				}
+				return at(size - i + random.below(2))
+			}
+			c := Change{Op: OpPut, Value: object, Created: Creations{Zone: older(), Account: older()}}
+			switch random.below(6) {
+			case 0, 1:
+				c.Key, c.Value, c.Created.Account = www.Key, www.Value, Version{}
+				if random.below(5) == 0 {
+					c.Op, c.Value = OpDelete, Value{}
+				}
+			case 2, 3:
+				c.Key = Key{Kind: KindTSIGKey, Zone: zone, Account: "ana", ID: "k1"}
+			default:
+				c = zoneOrAccount
+				c.Created = created(older())
+			}
+			add(at(100+i), c)
+		}
+		var want map[string]string
+		s.replayed(t, all, func(_ *txn, r Result) { crowded += len(r.Crowded) }, func(tx *txn) {
+			var err error
+			if want, err = s.dump(tx); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if diff := difference(state(want), expected(t, all, s.maxReserve)); diff != "" {
+			t.Fatalf("group %d, reserve of %d, against the rules: %s", group, s.maxReserve, diff)
+		}
+		for range orders {
+			order := append(slices.Clone(all), all[random.below(len(all))])
+			random.shuffle(order)
+			s.checkOrder(t, order, want)
+		}
+	}
+	t.Logf("%d groups: %d changes beyond the limit", groups, crowded)
+	if !raceEnabled && crowded == 0 {
+		t.Error("no reserve was full")
+	}
+}
+
+// The result says which zones and accounts the batch voided without its origin knowing of them, and only
+// then.
+func TestUndone(t *testing.T) {
+	a, b, c := newServer(t), newServer(t), newServer(t)
+	zone, account := ZoneKey(name(testZone)), Key{Kind: KindAccount, Account: "ana"}
+	check := func(what string, r Result, by Op, lost ...Version) {
+		t.Helper()
+		var want []Undone
+		for i, v := range lost {
+			want = append(want, Undone{Key: []Key{zone, account}[i], Created: v, By: by})
+		}
+		if !slices.Equal(r.Undone, want) {
+			t.Errorf("%s: %v, want %v", what, r.Undone, want)
+		}
+	}
+	create := func(s *server) Batch { return s.commit(t, append(newZone(testZone), data(account, `{}`, "x"))...) }
+	remove := func(s *server) Batch { return s.commit(t, data(zone, "", ""), data(account, "", "")) }
+
+	first := create(a)
+	check("the first creation", b.receive(t, first), "")
+	c.receive(t, first)
+	deleted := remove(a.after(time.Second))
+	check("a deletion by who knew", c.receive(t, deleted), "")
+	// Two recreations at the same time: the one of c is the newer one.
+	older, newest := create(a.after(time.Second)), create(c.after(5*time.Second))
+	check("the recreation that lost", c.receive(t, older), "")
+	check("the one that won", a.receive(t, newest), OpRecreate, older.Version, older.Version)
+	// Only the first creation was known to b, which then edits it: what it knew last is newer than the
+	// creation that it never saw.
+	b.after(time.Minute).commit(t, data(zone, `{"b":1}`, ""), data(account, `{"b":1}`, "x"))
+	last := remove(b.after(time.Second))
+	for _, s := range []*server{a, c} {
+		s.take(t, b, b.ServerID())
+	}
+	fresh := newServer(t)
+	fresh.receive(t, first, deleted, older)
+	check("a deletion by who did not know", fresh.receive(t, last), OpDelete, older.Version, older.Version)
+	check("what came too late", fresh.receive(t, newest), "")
+	check("the same batch again", fresh.receive(t, last), "")
+	if _, err := a.Item(t.Context(), zone); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the zone after it: %v", err)
+	}
+	// A creation that nobody deleted before, made apart, goes too.
+	d, e := newServer(t), newServer(t)
+	made := create(d.after(time.Second))
+	create(e)
+	check("the other of two creations", d.receive(t, remove(e.after(time.Minute))), OpDelete, made.Version, made.Version)
+	r, err := d.tryCommit(t.Context(), append(newZone(testZone), data(account, `{}`, "x"))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("an edit", r, "")
+}
+
+// A set that the deletion of its zone took away is marked in the history if who deleted the zone did not
+// know of it, and not if it did.
+func TestOverriddenByUnawareDeletion(t *testing.T) {
+	a, b := newServer(t), newServer(t)
+	zone := ZoneKey(name(testZone))
+	host := func(owner string, n int) EditItem {
+		return rr(testZone, owner, dns.TypeA, fmt.Sprintf("192.0.2.%d", n))
+	}
+	a.commit(t, newZone(testZone)...)
+	b.pull(t, a)
+	b.after(time.Second).commit(t, host("known", 1))
+	a.pull(t, b)
+	a.after(2*time.Second).commit(t, host("own", 2))
+	b.after(2*time.Second).commit(t, host("known", 3))
+	b.after(time.Second).commit(t, host("new", 4), data(Key{Kind: KindDNSSECKey, Zone: zone.Zone, ID: "k1"}, `{}`, "x"))
+	a.after(time.Minute).commit(t, data(zone, "", ""))
+	const want = `ana web [delete zone]
+ana web [put rrset new.example.com. is 192.0.2.4 overridden] [put dnssec-key overridden]
+ana web [put rrset known.example.com. was 192.0.2.1 is 192.0.2.3 overridden]
+ana web [put rrset own.example.com. is 192.0.2.2]
+ana web [put rrset known.example.com. is 192.0.2.1]`
+	query := HistoryQuery{Kinds: []Kind{KindZone, KindRRset, KindDNSSECKey}, Zone: zone.Zone, Limit: 5}
+	b.pull(t, a)
+	a.pull(t, b)
+	passed := newServer(t) // the deletion comes first
+	passed.pull(t, a)
+	for _, s := range []*server{a, b, passed} {
+		history, err := s.History(t.Context(), query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expect(t, "history", historyText(history), want)
+	}
+	// A server of a version that does not say what it had seen: nothing is marked for it.
+	mustExec(t, b.Store, "UPDATE change SET seen = zeroblob(16)")
+	history, err := b.History(t.Context(), query)
+	if err != nil || strings.Contains(historyText(history), "overridden") {
+		t.Errorf("without what the origin had seen: %s %v", historyText(history), err)
 	}
 }

@@ -122,7 +122,7 @@ func (s *server) batch(t *testing.T, r Result) Batch {
 func (s *server) created(t *testing.T, k Key) (c Creations) {
 	t.Helper()
 	err := s.view(t.Context(), func(tx *txn) error {
-		a := newApplier(tx, s.keys, Version{})
+		a := s.newApplier(tx, Version{})
 		for _, owner := range []Key{k.zoneKey(), k.accountKey()} {
 			r, err := a.load(owner)
 			if err != nil {
@@ -160,8 +160,58 @@ func (s *server) pull(t *testing.T, others ...*server) {
 	for _, from := range others {
 		if from != s {
 			s.take(t, from, from.origins(t)...)
+			s.request(t, from)
 		}
 	}
+}
+
+// missing returns the whole list of batches without a private part that is needed, read in pages.
+func (s *server) missing(t *testing.T) (all []Version) {
+	t.Helper()
+	const page = 2
+	for after := (Version{}); ; after = all[len(all)-1] {
+		versions, err := s.MissingPrivate(t.Context(), after, page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, versions...)
+		if len(versions) < page {
+			return all
+		}
+	}
+}
+
+// request asks another server for the private parts that are missing, once, and returns how many of
+// the batches brought some that was needed.
+func (s *server) request(t *testing.T, from *server) (useful int) {
+	t.Helper()
+	for _, version := range s.missing(t) {
+		b, err := from.BatchWithPrivate(t.Context(), version)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := s.receive(t, b)
+		if !r.Known {
+			t.Fatalf("batch %v was asked for again, and was not here", version)
+		}
+		if len(r.Changed) > 0 {
+			useful++
+		}
+	}
+	return useful
+}
+
+// marks returns how many private parts are missing, in the items and in the reserve.
+func (s *server) marks(t *testing.T) [2]int {
+	t.Helper()
+	items, reserved, err := s.CountMissingPrivate(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return [2]int{items, reserved}
 }
 
 // take takes from another server only the batches of some origins.
@@ -242,7 +292,7 @@ func (s *Store) dump(t *txn) (map[string]string, error) {
 		"batch":  "SELECT hex(version), hex(origin) || ' ' || seq || ' ' || author || ' ' || source || ' ' || time FROM batch",
 		"change": "SELECT hex(version) || ' ' || position, op || ' ' || kind || ' ' || hex(zone) || ' ' || view || ' ' || hex(name) || ' ' || " +
 			"type || ' ' || account || ' ' || id || ' ' || iif(value IS NULL, '-', hex(value)) || ' ' || iif(previous IS NULL, '-', hex(previous)) || ' ' || hex(previous_version) " +
-			"|| ' ' || hex(zone_created) || ' ' || hex(account_created) || ' ' || private FROM change",
+			"|| ' ' || hex(zone_created) || ' ' || hex(account_created) || ' ' || private || ' ' || hex(seen) FROM change",
 	} {
 		err := t.each(query, nil, func(scan func(...any) error) error {
 			var key, value string
@@ -333,8 +383,9 @@ func difference(got, want map[string]string) string {
 }
 
 // expected computes what a group of batches must leave in the tables rrset, item and reserve,
-// straight from the rules of specs/007 and specs/008, with all the batches at hand.
-func expected(t *testing.T, batches []Batch) map[string]string {
+// straight from the rules of specs/007 and specs/008, with all the batches at hand. reserve is the
+// limit maxReserve.
+func expected(t *testing.T, batches []Batch, reserve int) map[string]string {
 	t.Helper()
 	owners := map[Key]*row{} // of the zones and accounts
 	owner := func(k Key) *row {
@@ -391,7 +442,7 @@ func expected(t *testing.T, batches []Batch) map[string]string {
 		if len(c.Private) > 0 {
 			private = c.Private
 		}
-		return row{content: content{version: c.version, on: c.Created, value: encoded(t, c.Key, c.Value)}}, private
+		return row{content: content{version: c.version, on: c.Created, value: encoded(t, c.Key, c.Value), missing: c.PrivateOmitted}}, private
 	}
 	// The newest one of each item has its place. Of the others, the reserve has the ones that some
 	// later deletion could leave as the newest: no newer one is under creations as new as theirs.
@@ -402,10 +453,13 @@ func expected(t *testing.T, batches []Batch) map[string]string {
 				last[k] = c
 			}
 		}
+		slices.SortFunc(changes, func(a, b change) int { return bytes.Compare(b.version.bytes(), a.version.bytes()) })
+		kept := 0
 		for _, c := range changes {
-			if c.version != last[k].version && !slices.ContainsFunc(changes, func(o change) bool {
+			if kept < reserve && c.version != last[k].version && !slices.ContainsFunc(changes, func(o change) bool {
 				return c.version.Less(o.version) && !o.Created.Zone.Less(c.Created.Zone) && !o.Created.Account.Less(c.Created.Account)
 			}) {
+				kept++
 				r, private := rowOf(c)
 				out["reserve "+k.String()+" "+c.version.String()] = itemLine(r, private)
 			}
