@@ -1,0 +1,412 @@
+package server
+
+import (
+	"container/list"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/log"
+)
+
+const lengthLen = 2 // of the length before each message (RFC 1035, section 4.2.2)
+
+// buffer has a message that came, or an answer to send. It belongs to a single message at a time,
+// from connTable.take to connTable.give, so what is in it does not change while it is in use.
+type buffer struct {
+	data  []byte
+	class int // index in buffers
+}
+
+// buffers has the memory to use again, by size; a set of records with 32 KB fits the one of 33. With a new block for each message, who sends long
+// ones all the time would make the memory grow faster than it is collected.
+var buffers = [...]struct {
+	size int
+	pool sync.Pool
+}{{size: 1 << 10}, {size: 4 << 10}, {size: 16 << 10}, {size: 33 << 10}, {size: lengthLen + dns.MaxMessageLen}}
+
+// bufferFor returns the index in buffers of what has room for n bytes.
+func bufferFor(n int) int {
+	i := 0
+	for buffers[i].size < n {
+		i++
+	}
+	return i
+}
+
+func newBuffer(class int) *buffer {
+	if b, ok := buffers[class].pool.Get().(*buffer); ok {
+		return b
+	}
+	return &buffer{data: make([]byte, buffers[class].size), class: class}
+}
+
+// conn is a TCP connection. A goroutine reads its messages, one at a time, the workers answer them,
+// and another goroutine, that only exists when there are answers, sends them.
+type conn struct {
+	l      *Listener
+	tcp    *net.TCPConn
+	stream net.Conn // what carries the messages: it is tcp, until there is TLS over it (specs/018)
+	source netip.Addr
+	head   [lengthLen + headerLen]byte
+	// slots has an item for each query until its answer is sent. When it is full, the reading
+	// stops, and TCP makes the client wait.
+	slots    chan struct{}
+	stopping atomic.Bool // no more messages are read
+
+	mu      sync.Mutex
+	answers []job // to send
+	sending bool
+
+	// These are of connTable.
+	place *list.Element // nil when the connection is no longer there
+	held  int
+}
+
+// job is a message of a connection to be answered, or an answer to be sent.
+type job struct {
+	conn *conn
+	msg  []byte // in buf
+	buf  *buffer
+}
+
+// accept takes the connections of a TCP socket.
+func (l *Listener) accept(ln *net.TCPListener) {
+	var pause backoff
+	for {
+		c, err := ln.AcceptTCP()
+		if err != nil {
+			if l.isClosing() {
+				return
+			}
+			l.report(&l.acceptErrors, log.LevelError, "cannot accept DNS connections over TCP; trying again", log.Err(err))
+			if !pause.wait(l.closing) {
+				return
+			}
+			continue
+		}
+		pause = 0
+		l.admit(c)
+	}
+}
+
+// admit starts to read a connection, or closes it at once when its source has too many.
+func (l *Listener) admit(tcp *net.TCPConn) {
+	c := &conn{l: l, tcp: tcp, stream: tcp, slots: make(chan struct{}, l.tuning.pipeline)}
+	if a, ok := tcp.RemoteAddr().(*net.TCPAddr); ok {
+		c.source = plainAddr(a.AddrPort().Addr())
+	}
+	added, evicted := l.conns.add(c)
+	if !added {
+		c.abort()
+		return
+	}
+	if evicted {
+		l.report(&l.full, log.LevelWarn, "too many TCP connections to the DNS service; closing those longest without use",
+			log.Int("limit", l.tuning.conns))
+	}
+	l.producers.Go(c.serve)
+}
+
+// serve reads messages until the client closes the connection, takes too long, or sends something
+// that is not a query. The answers to what was read are still sent.
+func (c *conn) serve() {
+	for {
+		// The limit is for the whole message: it does not start again with each byte.
+		_ = c.stream.SetReadDeadline(time.Now().Add(c.l.tuning.idle))
+		if c.stopping.Load() { // after the line above, which undoes what stopReading does
+			break
+		}
+		j, ok := c.read()
+		if !ok {
+			break
+		}
+		c.l.conns.used(c)
+		c.slots <- struct{}{}
+		c.l.jobs <- j
+	}
+	for range cap(c.slots) { // until every answer is sent
+		c.slots <- struct{}{}
+	}
+	c.l.conns.remove(c)
+	_ = c.stream.Close()
+}
+
+// stopReading makes serve end as soon as the answers are sent.
+func (c *conn) stopReading() {
+	c.stopping.Store(true)
+	_ = c.stream.SetReadDeadline(past)
+}
+
+// abort closes the connection without waiting for anything. The system forgets what was not sent:
+// for a client that does not read, it would otherwise keep it for minutes.
+func (c *conn) abort() {
+	_ = c.tcp.SetLinger(0)
+	_ = c.tcp.Close()
+}
+
+// read reads a message. Only after its header is known to be worth it there is memory for the rest.
+func (c *conn) read() (j job, ok bool) {
+	if _, err := io.ReadFull(c.stream, c.head[:]); err != nil {
+		return job{}, false
+	}
+	size, header := int(binary.BigEndian.Uint16(c.head[:])), c.head[lengthLen:]
+	if size < headerLen {
+		return job{}, false
+	}
+	j.conn = c
+	_, err := dns.CheckHeader(header)
+	switch {
+	case errors.Is(err, dns.ErrFormat):
+		// The header is enough for the answer. The rest is read because closing a connection
+		// that has something to read may take the answer away from the client.
+		if !c.discard(size - headerLen) {
+			return job{}, false
+		}
+		size = headerLen
+	case err != nil:
+		return job{}, false
+	}
+	if j.buf = c.l.conns.take(c, size); j.buf == nil {
+		return job{}, false
+	}
+	j.msg = j.buf.data[:size]
+	copy(j.msg, header)
+	if _, err := io.ReadFull(c.stream, j.msg[headerLen:]); err != nil {
+		c.l.conns.give(c, j.buf)
+		return job{}, false
+	}
+	return j, true
+}
+
+func (c *conn) discard(n int) bool {
+	_, err := io.CopyN(io.Discard, c.stream, int64(n))
+	return err == nil
+}
+
+// work answers the messages of all connections. It never waits for a client.
+func (l *Listener) work() {
+	buf := make([]byte, dns.MaxMessageLen)
+	for j := range l.jobs {
+		reply := l.respond(buf, Query{Message: j.msg, Source: j.conn.source, Transport: TCP})
+		j.conn.reply(reply)
+		l.conns.give(j.conn, j.buf) // not before: the reply may still refer to the message
+	}
+}
+
+// reply gives an answer to be sent.
+func (c *conn) reply(r Reply) {
+	// After something that is not a query, nothing good is to be expected, and each malformed
+	// message costs the client a new connection.
+	if r.Message == nil || r.RCode == dns.RCodeFormErr {
+		c.stopReading()
+	}
+	a := job{conn: c}
+	if size := lengthLen + len(r.Message); r.Message != nil && len(r.Message) <= dns.MaxMessageLen {
+		a.buf = c.l.conns.take(c, size)
+	}
+	if a.buf == nil {
+		<-c.slots
+		return
+	}
+	a.msg = binary.BigEndian.AppendUint16(a.buf.data[:0], uint16(len(r.Message))) //nolint:gosec // it was compared above
+	a.msg = append(a.msg, r.Message...)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.answers = append(c.answers, a)
+	if !c.sending {
+		c.sending = true
+		go c.send() // serve waits for it
+	}
+}
+
+// send sends the answers, each with its length in a single segment (RFC 7766, section 8), until
+// there are none.
+func (c *conn) send() {
+	for {
+		c.mu.Lock()
+		if len(c.answers) == 0 {
+			c.answers, c.sending = nil, false
+			c.mu.Unlock()
+			return
+		}
+		a := c.answers[0]
+		c.answers = c.answers[1:]
+		c.mu.Unlock()
+
+		_ = c.stream.SetWriteDeadline(time.Now().Add(c.l.tuning.idle))
+		if _, err := c.stream.Write(a.msg); err != nil {
+			c.l.conns.remove(c)
+			c.abort() // the other answers fail at once
+		}
+		c.l.conns.give(c, a.buf)
+		<-c.slots
+	}
+}
+
+// connTable has the open connections and the memory that they take. Who holds connections open does
+// not keep the others out (RFC 7766, section 6.2.3): without room for a new one, the one that
+// sent no whole message for the longest is closed. Without memory, it is the one that takes the
+// most.
+type connTable struct {
+	tuning tuning
+
+	mu      sync.Mutex
+	conns   list.List // of *conn, the longest without use first
+	sources map[netip.Prefix]int
+	held    int
+	stopped bool
+	refused uint64
+	evicted uint64
+}
+
+func newConnTable(t tuning) *connTable {
+	return &connTable{tuning: t, sources: make(map[netip.Prefix]int)}
+}
+
+// connSource returns what counts as one source of connections. Many clients may share an IPv4 /24,
+// and each address has its own limit. One client has a whole network of IPv6 addresses.
+func connSource(a netip.Addr) netip.Prefix { return sourceNetwork(a, 32) }
+
+// add puts a connection in the table, closing another one if there is no room.
+func (t *connTable) add(c *conn) (added, evicted bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	source := connSource(c.source)
+	if t.stopped {
+		return false, false
+	}
+	if t.sources[source] >= t.tuning.perSource {
+		t.refused++
+		return false, false
+	}
+	if t.conns.Len() >= t.tuning.conns {
+		evicted = t.evict(t.conns.Front())
+	}
+	t.sources[source]++
+	c.place = t.conns.PushBack(c)
+	return true, evicted
+}
+
+// evict closes a connection of the table. It does not block.
+func (t *connTable) evict(e *list.Element) bool {
+	if e == nil {
+		return false
+	}
+	if c, ok := e.Value.(*conn); ok {
+		t.drop(c)
+		c.abort()
+		t.evicted++
+	}
+	return true
+}
+
+// largest returns the connection that takes the most memory; of several, the longest without use.
+func (t *connTable) largest() (found *list.Element) {
+	most := 0
+	for e := t.conns.Front(); e != nil; e = e.Next() {
+		if c, ok := e.Value.(*conn); ok && c.held > most {
+			found, most = e, c.held
+		}
+	}
+	return found
+}
+
+// drop takes a connection that is in the table out of it.
+func (t *connTable) drop(c *conn) {
+	t.conns.Remove(c.place)
+	c.place = nil
+	t.held -= c.held
+	c.held = 0
+	source := connSource(c.source)
+	if t.sources[source]--; t.sources[source] == 0 {
+		delete(t.sources, source)
+	}
+}
+
+func (t *connTable) remove(c *conn) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if c.place != nil {
+		t.drop(c)
+	}
+}
+
+// used says that a whole message came, which is what counts as use.
+func (t *connTable) used(c *conn) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if c.place != nil {
+		t.conns.MoveToBack(c.place)
+	}
+}
+
+// take returns a buffer for n bytes of a connection, or nil if the connection is closed. It closes
+// others when the buffers of all have too many bytes.
+func (t *connTable) take(c *conn, n int) *buffer {
+	class := bufferFor(n)
+	if !t.hold(c, buffers[class].size) {
+		return nil
+	}
+	return newBuffer(class)
+}
+
+func (t *connTable) hold(c *conn, n int) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if c.place == nil {
+		return false
+	}
+	c.held += n
+	t.held += n
+	for t.held > t.tuning.held && t.evict(t.largest()) {
+	}
+	return c.place != nil
+}
+
+// give takes a buffer back. Nothing may use it after that.
+func (t *connTable) give(c *conn, b *buffer) {
+	t.mu.Lock()
+	if c.place != nil {
+		c.held -= len(b.data)
+		t.held -= len(b.data)
+	}
+	t.mu.Unlock()
+	buffers[b.class].pool.Put(b)
+}
+
+// stop makes every connection end after the answers in progress, and refuses new ones.
+func (t *connTable) stop() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.stopped = true
+	t.each((*conn).stopReading)
+}
+
+// abortAll closes every connection.
+func (t *connTable) abortAll() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.each((*conn).abort)
+}
+
+func (t *connTable) each(f func(*conn)) {
+	for e := t.conns.Front(); e != nil; e = e.Next() {
+		if c, ok := e.Value.(*conn); ok {
+			f(c)
+		}
+	}
+}
+
+func (t *connTable) stats() Stats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return Stats{Connections: t.conns.Len(), ConnectionsRefused: t.refused, ConnectionsEvicted: t.evicted}
+}

@@ -1,0 +1,835 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+)
+
+// patience is how long a client waits for what has to come. It is only reached by a defect: no
+// test depends on the speed of the machine.
+const patience = time.Minute
+
+// testTuning has the real limits, but for the time without use: in these tests a connection is only
+// closed by what they do, however slow the machine is.
+func testTuning() tuning {
+	t := defaultTuning()
+	t.idle = 10 * patience
+	return t
+}
+
+// families has the loopback address of each version of IP.
+var families = map[string]string{"IPv4": "127.0.0.1:0", "IPv6": "[::1]:0"}
+
+func eachFamily(t *testing.T, f func(t *testing.T, address string)) {
+	for name, address := range families {
+		t.Run(name, func(t *testing.T) { f(t, address) })
+	}
+}
+
+// startAt starts a Listener that stops with the test. With port 0 the system chooses a port for
+// UDP, which may be taken over TCP: then there is another one.
+func startAt(t testing.TB, o Options, tun tuning) *Listener {
+	t.Helper()
+	if o.Logger == nil {
+		o.Logger = &logs{}
+	}
+	if o.Handler == nil {
+		r, _ := newResponder(testZones(t))
+		o.Handler = r.Respond
+	}
+	for try := 0; ; try++ {
+		l, err := listen(t.Context(), o, tun)
+		if errors.Is(err, syscall.EADDRINUSE) && try < 100 {
+			continue
+		}
+		must(t, err)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), patience)
+			defer cancel()
+			if err := l.Shutdown(ctx); err != nil {
+				t.Errorf("Shutdown: %v", err)
+			}
+		})
+		return l
+	}
+}
+
+// client is a real client of a Listener, over UDP or TCP.
+type client struct {
+	t testing.TB
+	net.Conn
+}
+
+func dial(t testing.TB, l *Listener, network string) client {
+	t.Helper()
+	return dialAddr(t, l.Addrs()[0], network)
+}
+
+func dialAddr(t testing.TB, addr netip.AddrPort, network string) client {
+	t.Helper()
+	var d net.Dialer
+	c, err := d.DialContext(t.Context(), network, addr.String())
+	must(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	must(t, c.SetDeadline(time.Now().Add(patience)))
+	return client{t, c}
+}
+
+func (c client) tcp() bool { return c.RemoteAddr().Network() == "tcp" }
+
+func (c client) send(msg []byte) {
+	c.t.Helper()
+	if c.tcp() {
+		msg = framed(len(msg), msg)
+	}
+	_, err := c.Write(msg)
+	must(c.t, err)
+}
+
+func (c client) receive() []byte {
+	c.t.Helper()
+	buf := make([]byte, dns.MaxMessageLen)
+	if !c.tcp() {
+		n, err := c.Read(buf)
+		must(c.t, err)
+		return buf[:n]
+	}
+	_, err := io.ReadFull(c, buf[:2])
+	must(c.t, err)
+	buf = buf[:binary.BigEndian.Uint16(buf)]
+	_, err = io.ReadFull(c, buf)
+	must(c.t, err)
+	return buf
+}
+
+func (c client) ask(msg []byte) []byte {
+	c.t.Helper()
+	c.send(msg)
+	return c.receive()
+}
+
+// wantClosed waits for the server to close the connection, without anything else to read.
+func (c client) wantClosed(what string) {
+	c.t.Helper()
+	n, err := io.Copy(io.Discard, c)
+	var timeout net.Error
+	if n > 0 || errors.As(err, &timeout) && timeout.Timeout() {
+		c.t.Errorf("%s: the connection is not closed: %d bytes, %v", what, n, err)
+	}
+}
+
+// wantOpen sees that the connection still has answers.
+func (c client) wantOpen(what string) {
+	c.t.Helper()
+	if got := show(c.t, c.ask(ask("www.example", dns.TypeA).pack(c.t))); !strings.HasPrefix(got, "NOERROR AA") {
+		c.t.Errorf("%s: %s", what, got)
+	}
+}
+
+func eventually(t testing.TB, what string, f func() bool) {
+	t.Helper()
+	for end := time.Now().Add(patience); !f(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%s: it never happened", what)
+		}
+	}
+}
+
+// framed puts before a message the length that TCP has, which may not be the one of msg.
+func framed(size int, msg []byte) []byte {
+	return append(binary.BigEndian.AppendUint16(nil, uint16(size)), msg...) //nolint:gosec // sizes of the tests
+}
+
+func withID(msg []byte, id int) []byte {
+	msg = bytes.Clone(msg)
+	binary.BigEndian.PutUint16(msg, uint16(id)) //nolint:gosec // numbers of the tests
+	return msg
+}
+
+func TestDefaults(t *testing.T) { // of specs/005
+	d := defaultTuning()
+	if d.held < 64*(lengthLen+dns.MaxMessageLen) {
+		t.Errorf("room for %d bytes", d.held)
+	}
+	if d.conns != 1000 || d.perSource != 50 || d.idle != 10*time.Second {
+		t.Errorf("%+v", d)
+	}
+}
+
+// TestSizes asks for answers of many sizes over both transports.
+func TestSizes(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		lines := apex + "www A 192.0.2.1\n"
+		for i := range 60 {
+			lines += fmt.Sprintf("many A 10.0.0.%d\nhuge TXT %d%s\n", i, i, strings.Repeat("x", 200))
+		}
+		r, _ := newResponder(zonesOf(zoneOf(t, "example", lines)))
+		l := startAt(t, Options{Address: address, Handler: r.Respond}, testTuning())
+		udp, tcp := dial(t, l, "udp"), dial(t, l, "tcp")
+		small, big := ask("www.example", dns.TypeA), ask("many.example", dns.TypeA)
+		for _, tt := range []struct {
+			m        *message
+			edns     int // size that the client takes, or zero for no EDNS
+			c        client
+			min, max int
+			tc       bool
+		}{
+			{small, 0, udp, 40, 60, false},
+			{small, 0, tcp, 40, 60, false},
+			{big, 0, udp, 12, 60, true},
+			{big, 700, udp, 12, 60, true},
+			{big, 4096, udp, 960, MaxUDPSize, false},
+			{big, 0, tcp, 960, MaxUDPSize, false},
+			{ask("huge.example", dns.TypeTXT), 4096, udp, 12, 60, true},
+			{ask("huge.example", dns.TypeTXT), 0, tcp, 60 * 200, 60 * 240, false},
+		} {
+			tt.m.edns = nil
+			if tt.edns > 0 {
+				tt.m.edns = &dns.EDNS{UDPSize: uint16(tt.edns)} //nolint:gosec // sizes of the test
+			}
+			msg := tt.c.ask(tt.m.pack(t))
+			var m dns.Message
+			must(t, m.Unpack(msg))
+			if len(msg) < tt.min || len(msg) > tt.max || m.Header.Truncated != tt.tc {
+				t.Errorf("%s over %s with EDNS of %d: %d bytes, TC %v", tt.m.name, tt.c.RemoteAddr().Network(), tt.edns, len(msg), m.Header.Truncated)
+			}
+		}
+
+		// Over UDP, a longer message than the server takes is malformed, and an answer is dropped.
+		if got := show(t, udp.ask(append(small.pack(t), make([]byte, 2000)...))); got != "FORMERR" {
+			t.Errorf("long message: %s", got)
+		}
+		answer := ask("www.example", dns.TypeA)
+		answer.header.Response = true
+		udp.send(answer.pack(t))
+		udp.send([]byte("short"))
+		udp.send(nil)
+		if got := udp.ask(withID(small.pack(t), 77)); binary.BigEndian.Uint16(got) != 77 {
+			t.Errorf("answer %x, to what is not a query", got)
+		}
+	})
+}
+
+// TestLocalhost listens on more than one address when the host has them.
+func TestLocalhost(t *testing.T) {
+	l := startAt(t, Options{Address: "localhost:0"}, testTuning())
+	for _, addr := range l.Addrs() {
+		for _, network := range []string{"udp", "tcp"} {
+			dialAddr(t, addr, network).wantOpen(network + " " + addr.String())
+		}
+	}
+}
+
+// TestOutOfOrder has a slow answer that does not delay the next one.
+func TestOutOfOrder(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		r, _ := newResponder(testZones(t))
+		slow := make(chan struct{})
+		l := startAt(t, Options{Address: address, Handler: func(buf []byte, q Query) Reply {
+			if binary.BigEndian.Uint16(q.Message) == 1 {
+				<-slow
+			}
+			return r.Respond(buf, q)
+		}}, testTuning())
+		c := dial(t, l, "tcp")
+		msg := ask("www.example", dns.TypeA).pack(t)
+		c.send(withID(msg, 1))
+		c.send(withID(msg, 2))
+		if id := binary.BigEndian.Uint16(c.receive()); id != 2 {
+			t.Errorf("answer %d first", id)
+		}
+		close(slow)
+		if id := binary.BigEndian.Uint16(c.receive()); id != 1 {
+			t.Errorf("answer %d after", id)
+		}
+	})
+}
+
+// TestHalfClosed sends everything at once and closes its side: every answer still comes.
+func TestHalfClosed(t *testing.T) {
+	l := startAt(t, Options{Address: "127.0.0.1:0"}, testTuning())
+	c := dial(t, l, "tcp")
+	const n = 200
+	var all []byte
+	for id := range n {
+		msg := withID(ask("www.example", dns.TypeA).pack(t), id)
+		all = append(all, framed(len(msg), msg)...)
+	}
+	_, err := c.Write(all)
+	must(t, err)
+	tcp, ok := c.Conn.(*net.TCPConn)
+	if !ok {
+		t.Fatal("not TCP")
+	}
+	must(t, tcp.CloseWrite())
+	seen := map[uint16]bool{}
+	for range n {
+		seen[binary.BigEndian.Uint16(c.receive())] = true
+	}
+	if len(seen) != n {
+		t.Errorf("%d answers, want %d", len(seen), n)
+	}
+	c.wantClosed("after the last answer")
+}
+
+// TestNotQueries closes the connections of who does not speak DNS.
+func TestNotQueries(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		l := startAt(t, Options{Address: address}, testTuning())
+		answer := ask("www.example", dns.TypeA)
+		answer.header.Response = true
+		for what, data := range map[string][]byte{
+			"response":       framed(29, answer.pack(t)),
+			"empty message":  framed(0, make([]byte, 20)),
+			"short message":  framed(11, make([]byte, 20)),
+			"response, long": framed(60000, answer.pack(t)),
+		} {
+			c := dial(t, l, "tcp")
+			_, err := c.Write(data)
+			must(t, err)
+			c.wantClosed(what)
+		}
+
+		// What is malformed has an answer before, whether the header tells it or only the rest.
+		header := make([]byte, 60000)
+		copy(header, []byte{0x12, 0x34, 1, 0, 0, 1, 0xff, 0xff})
+		for what, msg := range map[string][]byte{
+			"header": header, "body": append(ask("www.example", dns.TypeA).pack(t), 1), "long body": make([]byte, 3000),
+		} {
+			c := dial(t, l, "tcp")
+			if got := show(t, c.ask(msg)); got != "FORMERR" && got != "FORMERR RD" {
+				t.Errorf("%s: %s", what, got)
+			}
+			c.wantClosed(what)
+		}
+	})
+}
+
+// TestSlowClients has clients that hold a connection without using it. None stays.
+func TestSlowClients(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		tun := testTuning()
+		tun.idle = 50 * time.Millisecond
+		l := startAt(t, Options{Address: address, Handler: func(buf []byte, q Query) Reply {
+			return Reply{Message: buf[:copy(buf, q.Message)+50000]}
+		}}, tun)
+		query := ask("www.example", dns.TypeA).pack(t)
+
+		dial(t, l, "tcp").wantClosed("nothing sent")
+
+		c := dial(t, l, "tcp")
+		_, err := c.Write(append([]byte{0xff, 0xff}, query...))
+		must(t, err)
+		c.wantClosed("a long message that never comes")
+
+		header := make([]byte, 14)
+		copy(header, []byte{0xff, 0xff, 0, 0, 0, 0, 0, 1, 0xff})
+		c = dial(t, l, "tcp")
+		_, err = c.Write(header)
+		must(t, err)
+		c.wantClosed("a malformed one that never comes")
+
+		// A byte at a time, each before the limit: the message would take minutes.
+		c = dial(t, l, "tcp")
+		_, err = c.Write([]byte{0xff, 0xff})
+		for n := 0; err == nil; n++ {
+			if n > 60000 {
+				t.Fatal("the connection is not closed")
+			}
+			time.Sleep(time.Millisecond)
+			_, err = c.Write([]byte{0})
+		}
+
+		// Queries whose answers are never read.
+		c = dial(t, l, "tcp")
+		must(t, c.SetDeadline(time.Now().Add(patience)))
+		msg := framed(len(query), query)
+		for n := 0; err == nil || n == 0; n++ {
+			if n > 1<<20 {
+				t.Fatal("the connection is not closed")
+			}
+			_, err = c.Write(msg)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Error("the connection is not closed")
+		}
+		eventually(t, "no connections", func() bool { return l.Stats().Connections == 0 })
+		l.conns.mu.Lock()
+		defer l.conns.mu.Unlock()
+		if l.conns.held != 0 || len(l.conns.sources) != 0 {
+			t.Errorf("%d bytes and %d sources left", l.conns.held, len(l.conns.sources))
+		}
+	})
+}
+
+// TestSourceLimit opens as many connections as one source may have, and one more.
+func TestSourceLimit(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		l := startAt(t, Options{Address: address}, testTuning())
+		var all []client
+		for i := range 50 {
+			c := dial(t, l, "tcp")
+			c.wantOpen(fmt.Sprint(i))
+			all = append(all, c)
+		}
+		var d net.Dialer
+		if c, err := d.DialContext(t.Context(), "tcp", l.Addrs()[0].String()); err == nil { // it may fail already here
+			must(t, c.SetDeadline(time.Now().Add(patience)))
+			client{t, c}.wantClosed("connection 51")
+			_ = c.Close()
+		}
+		if s := l.Stats(); s.Connections != 50 || s.ConnectionsRefused != 1 || s.ConnectionsEvicted != 0 {
+			t.Errorf("%+v", s)
+		}
+		_ = all[0].Close()
+		eventually(t, "room", func() bool { return l.Stats().Connections == 49 })
+		dial(t, l, "tcp").wantOpen("after one left")
+		all[1].wantOpen("one that was there")
+	})
+}
+
+// TestTotalLimit fills the table. A new connection takes the place of the one that has been longest
+// without use, and not of one that has just been used.
+func TestTotalLimit(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		tun := testTuning()
+		tun.conns = 3
+		out := &logs{}
+		l := startAt(t, Options{Address: address, Logger: out}, tun)
+		var all []client
+		for i := range 3 {
+			c := dial(t, l, "tcp")
+			c.wantOpen(fmt.Sprint(i))
+			all = append(all, c)
+		}
+		all[0].wantOpen("the first one, used again")
+		for range 2 { // each one takes a place
+			all = append(all, dial(t, l, "tcp"))
+			all[len(all)-1].wantOpen("a new one")
+		}
+		all[1].wantClosed("the longest without use")
+		all[2].wantClosed("the next one")
+		all[0].wantOpen("one in use")
+		if s := l.Stats(); s.Connections != 3 || s.ConnectionsRefused != 0 || s.ConnectionsEvicted != 2 {
+			t.Errorf("%+v", s)
+		}
+		out.mu.Lock()
+		defer out.mu.Unlock()
+		if len(out.lines) != 1 || !strings.Contains(out.lines[0], "warn too many TCP connections") {
+			t.Errorf("log: %q", out.lines)
+		}
+	})
+}
+
+// TestHeldLimit has messages that are announced and never come, with more bytes than all the
+// connections may hold.
+func TestHeldLimit(t *testing.T) {
+	tun := testTuning()
+	tun.held = 150_000
+	l := startAt(t, Options{Address: "127.0.0.1:0"}, tun)
+	idle := dial(t, l, "tcp")
+	idle.wantOpen("without bytes held")
+	var all []client
+	for i := range 3 {
+		c := dial(t, l, "tcp")
+		_, err := c.Write(append([]byte{0xea, 0x60}, make([]byte, headerLen)...)) // 60000 bytes
+		must(t, err)
+		eventually(t, "room for the message", func() bool {
+			l.conns.mu.Lock()
+			defer l.conns.mu.Unlock()
+			return l.conns.held == (2+dns.MaxMessageLen)*min(i+1, 2) && l.conns.evicted == uint64(max(0, i-1))
+		})
+		all = append(all, c)
+	}
+	all[0].wantClosed("the first one that held bytes")
+	idle.wantOpen("without bytes held, and older")
+	_, err := all[2].Write(make([]byte, 60000-headerLen)) // the message is malformed, but it comes whole
+	must(t, err)
+	if got := show(t, all[2].receive()); got != "FORMERR" {
+		t.Error(got)
+	}
+}
+
+// TestRateLimitUDP sends more queries than the limit, at the same instant.
+func TestRateLimitUDP(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		tun := testTuning()
+		now := time.Now()
+		tun.now = func() time.Time { return now }
+		msg := ask("www.example", dns.TypeA)
+		msg.edns = &dns.EDNS{UDPSize: 1232, DO: true}
+		query := msg.pack(t)
+		count := func(l *Listener, want int) (full, short int) {
+			c := dial(t, l, "udp")
+			for i := range 30 {
+				c.send(withID(query, i))
+			}
+			for range want {
+				switch got := show(t, c.receive()); got {
+				case "NOERROR AA OPT | www.example. A 192.0.2.1;":
+					full++
+				case "NOERROR AA TC OPT":
+					short++
+				default:
+					t.Errorf("answer %s", got)
+				}
+			}
+			return full, short
+		}
+		l := startAt(t, Options{Address: address, RateLimit: 20}, tun)
+		if full, short := count(l, 25); full != 20 || short != 5 {
+			t.Errorf("%d whole answers and %d with TC", full, short)
+		}
+		eventually(t, "5 with TC and 5 not sent", func() bool {
+			s := l.Stats()
+			return s.AnswersTruncated == 5 && s.AnswersDropped == 5
+		})
+		dial(t, l, "tcp").wantOpen("over TCP")
+
+		exempt := []netip.Prefix{netip.PrefixFrom(l.Addrs()[0].Addr(), l.Addrs()[0].Addr().BitLen())}
+		for what, o := range map[string]Options{"exempt": {RateLimit: 20, RateLimitExempt: exempt}, "off": {}} {
+			o.Address = address
+			if full, _ := count(startAt(t, o, tun), 30); full != 30 {
+				t.Errorf("%s: %d whole answers", what, full)
+			}
+		}
+	})
+}
+
+// TestHandlerDefects has a handler that does what it should not. The Listener goes on.
+func TestHandlerDefects(t *testing.T) {
+	out := &logs{}
+	r, _ := newResponder(testZones(t))
+	l := startAt(t, Options{Address: "127.0.0.1:0", Logger: out, RateLimit: 1, Handler: func(buf []byte, q Query) Reply {
+		switch binary.BigEndian.Uint16(q.Message) {
+		case 1:
+			panic("a defect")
+		case 2:
+			return Reply{Message: make([]byte, dns.MaxMessageLen+1)}
+		case 3:
+			return Reply{Message: []byte("not a message")}
+		}
+		return r.Respond(buf, q)
+	}}, testTuning())
+	query := ask("www.example", dns.TypeA).pack(t)
+	for id := 1; id <= 2; id++ {
+		c := dial(t, l, "tcp")
+		c.send(withID(query, id))
+		if id == 1 {
+			c.wantClosed("panic")
+		}
+	}
+	udp := dial(t, l, "udp")
+	for _, id := range []int{1, 1, 1, 2, 3, 3, 3, 3, 3} {
+		udp.send(withID(query, id))
+	}
+	udp.send(withID(query, 9))
+	for binary.BigEndian.Uint16(udp.receive()) != 9 { // a message without sense may go out, for the first ones
+	}
+	dial(t, l, "tcp").wantOpen("after the defects")
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if len(out.lines) != 1 || !strings.Contains(out.lines[0], "panic while handling a DNS message") || !strings.Contains(out.lines[0], "a defect") {
+		t.Errorf("log: %q", out.lines)
+	}
+}
+
+// TestReportPanics has a log that fails: it does not stop the server either.
+func TestReportPanics(t *testing.T) {
+	l := &Listener{tuning: testTuning()}
+	l.report(&l.panics, 0, "") // there is no log at all
+}
+
+// TestSocketErrors makes the sockets fail for some time, and work again.
+func TestSocketErrors(t *testing.T) {
+	out := &logs{}
+	l := startAt(t, Options{Address: "127.0.0.1:0", Logger: out}, testTuning())
+	lines := func() int {
+		out.mu.Lock()
+		defer out.mu.Unlock()
+		return len(out.lines)
+	}
+	must(t, l.udp[0].SetReadDeadline(past))
+	must(t, l.tcp[0].SetDeadline(past))
+	eventually(t, "both errors in the log", func() bool { return lines() == 2 })
+	must(t, l.udp[0].SetReadDeadline(time.Time{}))
+	must(t, l.tcp[0].SetDeadline(time.Time{}))
+	dial(t, l, "udp").wantOpen("UDP")
+	dial(t, l, "tcp").wantOpen("TCP")
+	if n := lines(); n != 2 {
+		t.Errorf("%d lines in the log", n)
+	}
+
+	// And stopping does not wait for the end of a pause.
+	must(t, l.udp[0].SetReadDeadline(past))
+	must(t, l.tcp[0].SetDeadline(past))
+}
+
+// TestBackoff sees that an error that repeats itself does not take the CPU.
+func TestBackoff(t *testing.T) {
+	var b backoff
+	start := time.Now()
+	for range 5 {
+		if !b.wait(nil) {
+			t.Fatal("stopped")
+		}
+	}
+	if got, want := time.Since(start), (5+10+20+40+80)*time.Millisecond; got < want {
+		t.Errorf("5 errors in %v, want at least %v", got, want)
+	}
+	stop := make(chan struct{})
+	close(stop)
+	b = backoff(time.Hour)
+	if b.wait(stop) {
+		t.Error("it goes on after the end")
+	}
+	if time.Duration(b) != maxBackoff {
+		t.Errorf("a pause of %v", time.Duration(b))
+	}
+}
+
+// TestShutdown stops with an answer in progress over each transport.
+func TestShutdown(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		r, _ := newResponder(testZones(t))
+		started, finish := make(chan struct{}, 2), make(chan struct{})
+		l := startAt(t, Options{Address: address, Handler: func(buf []byte, q Query) Reply {
+			started <- struct{}{}
+			<-finish
+			return r.Respond(buf, q)
+		}}, testTuning())
+		query := ask("www.example", dns.TypeA).pack(t)
+		idle, half := dial(t, l, "tcp"), dial(t, l, "tcp")
+		_, err := half.Write([]byte{0, 40, 1, 2, 3})
+		must(t, err)
+		eventually(t, "connections", func() bool { return l.Stats().Connections == 2 })
+		busy := []client{dial(t, l, "udp"), dial(t, l, "tcp")}
+		for _, c := range busy {
+			c.send(query)
+			<-started
+		}
+		addr := l.Addrs()[0]
+
+		stopped := make(chan error, 1)
+		go func() { stopped <- l.Shutdown(context.Background()) }()
+		idle.wantClosed("without use")
+		half.wantClosed("in the middle of a message")
+		select {
+		case err := <-stopped:
+			t.Fatalf("it stopped before the answers: %v", err)
+		default:
+		}
+		close(finish)
+		for _, c := range busy {
+			if got := show(t, c.receive()); !strings.HasPrefix(got, "NOERROR AA") {
+				t.Errorf("%s: %s", c.RemoteAddr().Network(), got)
+			}
+		}
+		busy[1].wantClosed("after the answer")
+		must(t, <-stopped)
+		must(t, l.Shutdown(context.Background())) // again
+		if c, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", addr.String()); err == nil {
+			_ = c.Close()
+			t.Error("it still takes connections")
+		}
+		startAt(t, Options{Address: addr.String()}, testTuning()) // nothing is left open
+	})
+}
+
+// TestShutdownLimit does not wait for a handler longer than it was told.
+func TestShutdownLimit(t *testing.T) {
+	started, finish := make(chan struct{}), make(chan struct{})
+	l := startAt(t, Options{Address: "127.0.0.1:0", Handler: func([]byte, Query) Reply {
+		close(started)
+		<-finish
+		return Reply{}
+	}}, testTuning())
+	c := dial(t, l, "tcp")
+	c.send(ask("www.example", dns.TypeA).pack(t))
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := l.Shutdown(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Shutdown: %v", err)
+	}
+	c.wantClosed("at the limit")
+	close(finish) // the end of the test waits for everything else
+}
+
+// TestLateConnection arrives while the server stops.
+func TestLateConnection(t *testing.T) {
+	table := newConnTable(testTuning())
+	table.stop()
+	if added, _ := table.add(&conn{source: netip.MustParseAddr("192.0.2.1")}); added {
+		t.Error("it was taken")
+	}
+}
+
+func TestListenErrors(t *testing.T) {
+	l := startAt(t, Options{Address: "127.0.0.1:0"}, testTuning())
+	for address, want := range map[string]string{
+		l.Addrs()[0].String():      "in use",
+		"127.0.0.1":                "listening address",
+		"127.0.0.1:dns":            "listening address: port",
+		"127.0.0.1:65536":          "listening address: port",
+		"no such host.invalid.:53": "listening address",
+		"192.0.2.1:0":              "assign",
+	} {
+		_, err := Listen(t.Context(), Options{Address: address, Logger: &logs{}})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", address, err, want)
+		}
+	}
+
+	// The port is free over UDP and not over TCP: the UDP socket does not stay.
+	only, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	must(t, err)
+	defer func() { _ = only.Close() }()
+	for range 2 {
+		if _, err := Listen(t.Context(), Options{Address: only.Addr().String()}); !errors.Is(err, syscall.EADDRINUSE) || !strings.Contains(err.Error(), "tcp") {
+			t.Errorf("%v", err)
+		}
+	}
+}
+
+// TestManyClients has clients of both transports at the same time, each with its own question, so
+// that a buffer used by two of them shows.
+func TestManyClients(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		l := startAt(t, Options{Address: address}, testTuning())
+		var wg sync.WaitGroup
+		for i := range 12 {
+			network := []string{"udp", "tcp"}[i%2]
+			c := dial(t, l, network)
+			m := ask(fmt.Sprintf("client-%d.%s.example", i, strings.Repeat("x", 4*i+1)), dns.TypeTXT)
+			query := m.pack(t)
+			wg.Go(func() {
+				for n := range 15 {
+					c.send(withID(query, n))
+				}
+				for range 15 {
+					msg := c.receive()
+					var a dns.Message
+					if err := a.Unpack(msg); err != nil || !a.HasQuestion || a.Question.Name.String() != m.name+"." {
+						t.Errorf("client %d: %v in %x", i, err, msg)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
+
+func TestReplyControl(t *testing.T) {
+	packet := func(size int, parts ...[]byte) []byte {
+		b := make([]byte, syscall.CmsgSpace(size))
+		copy(b[syscall.CmsgLen(0):], bytes.Join(parts, nil))
+		return b
+	}
+	index, none := binary.NativeEndian.AppendUint32(nil, 7), make([]byte, 4)
+	local, other := []byte{192, 0, 2, 1}, []byte{192, 0, 2, 255}
+	v6 := func(s string) []byte { return netip.MustParseAddr(s).AsSlice() }
+	const four, six = syscall.SizeofInet4Pktinfo, syscall.SizeofInet6Pktinfo
+	for what, tt := range map[string]struct {
+		in, want []byte
+		ok       bool
+	}{
+		"none":            {nil, nil, true},
+		"cut":             {make([]byte, 5), nil, true},
+		"IPv4":            {packet(four, index, local, other), packet(four, none, local, other), true},
+		"IPv4, macOS":     {packet(four, index, none, local), packet(four, none, local, local), true},
+		"IPv4, multicast": {packet(four, index, local, []byte{224, 0, 0, 1}), nil, false},
+		"IPv4, broadcast": {packet(four, index, local, []byte{255, 255, 255, 255}), nil, false},
+		"IPv6":            {packet(six, v6("2001:db8::1"), index), packet(six, v6("2001:db8::1"), none), true},
+		"IPv6, link":      {packet(six, v6("fe80::1"), index), packet(six, v6("fe80::1"), index), true},
+		"IPv6, multicast": {packet(six, v6("ff02::1"), index), nil, false},
+	} {
+		if got, ok := replyControl(tt.in); ok != tt.ok || !bytes.Equal(got, tt.want) {
+			t.Errorf("%s: %x %v, want %x", what, got, ok, tt.want)
+		}
+	}
+}
+
+func TestNoFamily(t *testing.T) {
+	if !isNoFamily(fmt.Errorf("listen: %w", syscall.EAFNOSUPPORT)) || isNoFamily(syscall.EADDRINUSE) {
+		t.Error("the errors are mixed up")
+	}
+}
+
+// stream is a connection that has what a client sent, and then ends.
+type stream struct {
+	net.Conn
+	*bytes.Reader
+}
+
+func (s stream) Read(b []byte) (int, error) { return s.Reader.Read(b) }
+
+// FuzzStream reads what a client may send over TCP. A message comes out as it went in, and nothing
+// is held at the end.
+func FuzzStream(f *testing.F) {
+	query := ask("www.example", dns.TypeA).pack(f)
+	one := framed(len(query), query)
+	f.Add(one)
+	f.Add(append(bytes.Repeat(one, 3), 0, 11))
+	f.Add(append([]byte{8, 0}, make([]byte, 2048)...))
+	f.Add([]byte("GET / HTTP/1.1\r\nHost: example\r\n\r\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		l := &Listener{conns: newConnTable(testTuning())}
+		c := &conn{l: l, stream: stream{Reader: bytes.NewReader(data)}}
+		l.conns.add(c)
+		rest := data
+		for {
+			j, ok := c.read()
+			if !ok {
+				break
+			}
+			size := int(binary.BigEndian.Uint16(rest))
+			_, err := dns.CheckHeader(j.msg)
+			want := rest[2 : 2+size]
+			if errors.Is(err, dns.ErrFormat) {
+				want = want[:headerLen]
+			}
+			if !bytes.Equal(j.msg, want) {
+				t.Fatalf("message %x, want %x", j.msg, want)
+			}
+			rest = rest[2+size:]
+			l.conns.give(c, j.buf)
+		}
+		if l.conns.held != 0 || c.held != 0 {
+			t.Fatalf("%d bytes held", l.conns.held)
+		}
+	})
+}
+
+// FuzzDatagram handles what may come with a UDP message, and cuts any answer.
+func FuzzDatagram(f *testing.F) {
+	f.Add(make([]byte, syscall.CmsgSpace(syscall.SizeofInet4Pktinfo)), ask("www.example", dns.TypeA).pack(f))
+	f.Add(make([]byte, syscall.CmsgSpace(syscall.SizeofInet6Pktinfo)), make([]byte, headerLen))
+	f.Fuzz(func(t *testing.T, control, msg []byte) {
+		replyControl(control)
+		var before, after dns.Message
+		out := truncateAnswer(make([]byte, MaxUDPSize), msg)
+		if out == nil || before.Unpack(msg) != nil {
+			return
+		}
+		must(t, after.Unpack(out))
+		if !after.Header.Truncated || after.Header.ID != before.Header.ID || after.Question != before.Question ||
+			after.HasEDNS != before.HasEDNS || after.Len(dns.SectionAnswer)+after.Len(dns.SectionAuthority) > 0 {
+			t.Fatalf("%x became %x", msg, out)
+		}
+	})
+}

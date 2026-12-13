@@ -1,7 +1,8 @@
 # DNS protocol
 
-The server has its own implementation of the DNS protocol. It does not listen for queries yet: this page describes how
-it answers them, how messages are read and written, and how records are written in text. It grows with each feature.
+The server has its own implementation of the DNS protocol. `serve` does not answer queries yet: this page describes how
+queries will be received and answered, how messages are read and written, and how records are written in text. It grows
+with each feature.
 
 ## Answers
 
@@ -72,11 +73,66 @@ If an answer fails because of a defect in the server, the client receives `SERVF
 has `panic while answering a DNS message`, with the name asked for and where it happened, at most once a minute. The
 field `not_logged` counts the other ones. The address of the client is not in the log.
 
+## Addresses and transports
+
+`dns.listen` is a single address, for both UDP and TCP:
+
+| Value | Where it listens |
+|---|---|
+| `:53` | every address, over IPv4 and IPv6. If the machine has only one of them, the log has a warning and the server goes on |
+| `0.0.0.0:53` | every IPv4 address, and no IPv6 one |
+| `[::]:53` | every IPv6 address, and no IPv4 one |
+| `192.0.2.1:53`, `[2001:db8::1]:53` | that address |
+| `ns1.example.net:53` | every address of the name, when the server starts |
+
+The answer to a UDP query leaves from the address that the query was sent to, also when the machine has several. Queries
+sent to a multicast or broadcast address are ignored.
+
+Over TCP, a client may send several queries without waiting for the answers, up to 16 at a time, and has to look at the
+identifier of each answer, because they may come in another order (RFC 7766).
+
+## Limits against abuse
+
+Only the limit of equal answers can be changed, with `dns.rate_limit` and `dns.rate_limit_exempt`.
+
+### Equal answers over UDP
+
+The address of a UDP query may be forged, to have the answers sent to a victim. So each network, an IPv4 /24 or an IPv6
+/56, receives up to 20 equal answers in a second. Above that, half of them are not sent, and half have `TC` and no
+records: they are no longer than the query, and a real client asks again over TCP, which has no such limit.
+
+Equal answers have the same response code and the same name, in any case of letters and whatever the type. These also
+count as equal:
+
+- the answers for all names that do not exist in a zone;
+- the ones for all names that the same wildcard covers, or that are below the same delegation;
+- all that only have a response code, such as `REFUSED`, `FORMERR`, `NOTIMP` and `SERVFAIL`, whatever the name is.
+
+Exempt the networks of resolvers that ask a lot, or of a monitoring system. The limit uses about 1.6 MB of memory, with
+any number of networks.
+
+### TCP connections
+
+| Limit | Value | What happens |
+|---|---|---|
+| Time to receive a whole query, from the start of the connection or from the previous one | 10 seconds | the connection is closed |
+| Time for the client to take an answer | 10 seconds | the connection is closed |
+| Connections of one source: an IPv4 address or an IPv6 /56 | 50 | the new one is closed |
+| Connections in total | 1000 | the one that has been longest without use is closed, and the new one is accepted |
+| Memory for messages and answers, of all connections together | 8 MB | the connection that uses the most is closed |
+
+A client that sends one byte at a time, or that announces a message and does not send it, is not using the connection: the
+10 seconds do not start again. A connection is also closed after a malformed message, whose answer is `FORMERR`, and
+when what arrives is not a query.
+
+The log has `too many TCP connections to the DNS service` at most once a minute.
+
 ## Messages that are read
 
 | Message | What happens |
 |---|---|
 | Shorter than the 12-byte header | dropped: there is nothing to answer |
+| Longer than 1232 bytes, over UDP | `FORMERR`: it is the size that the server announces |
 | Response (`QR` flag) | dropped: an answer to it could start a loop between two servers |
 | Query with records that only other messages have | `FORMERR`, without reading the rest |
 | Malformed after the header | `FORMERR` |

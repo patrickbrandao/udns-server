@@ -24,8 +24,8 @@ const (
 	// server does not know is not read: the answer then has only the header. A NOTIFY has up to
 	// three: SOA, OPT and TSIG.
 	maxRefusedRecords = 4
-	// panicLogInterval is the shortest time between two records of a panic in the log.
-	panicLogInterval = time.Minute
+	// logInterval is the shortest time between two records of the same kind in the log.
+	logInterval = time.Minute
 )
 
 // Source is where the zones come from.
@@ -66,10 +66,13 @@ type Reply struct {
 	RCode dns.RCode
 	// Zone is the zone that answered, or nil.
 	Zone *dns.Zone
-	// Name tells the answers that are the same to who receives them, for the limit of answers:
-	// it is the name of the question, unless the answer is the same for a whole part of the
-	// zone. It is then the delegation, the name above the ones that a wildcard covers, or the
-	// zone, for names that do not exist. It is in the letters of the question.
+	// Name and RCode tell the answers that are the same to who receives them, for the limit of
+	// answers. Name is the name of the question, unless the answer is the same for a whole part
+	// of the zone. It is then the delegation, the name above the ones that a wildcard covers, or
+	// the zone, for names that do not exist. It is empty in an answer that has only a response
+	// code, which is the same whatever the name is. So who asks for random names gets a number
+	// of different ones that does not go past the names of the zones. It may be in the letters
+	// of the question: compare it without regard to case.
 	Name dns.Name
 }
 
@@ -79,8 +82,7 @@ type Responder struct {
 	log    Logger
 	now    func() time.Time
 
-	lastPanic atomic.Int64 // when one was logged, in nanoseconds since 1970
-	panics    atomic.Int64 // since then, that were not logged
+	panics occasional
 }
 
 // NewResponder returns a Responder for the zones of source.
@@ -183,7 +185,7 @@ func (a *answer) begin(rcode dns.RCode) error {
 
 // fail returns an answer that has only a response code.
 func (a *answer) fail(rcode dns.RCode) Reply {
-	a.reply.RCode, a.reply.Name = rcode, a.query.Question.Name
+	a.reply.RCode, a.reply.Name = rcode, dns.Name{}
 	if err := a.begin(rcode); err != nil {
 		return a.broken(err)
 	}
@@ -307,21 +309,35 @@ func recordCount(msg []byte) (n int) {
 	return n
 }
 
-// logPanic writes a panic to the log, unless another one was written a short time ago: a client
-// that found a message that causes one can send it as many times as it wants. The address of the
-// client is not there, because it is personal data that does not help to find the defect.
+// logPanic writes a panic to the log. The address of the client is not there, because it is
+// personal data that does not help to find the defect.
 func (r *Responder) logPanic(v any, m *dns.Message) {
 	defer func() { _ = recover() }() // it runs after the recover of Respond: nothing else would stop a panic here
-	now := r.now().UnixNano()
-	last := r.lastPanic.Load()
-	if last != 0 && now-last < int64(panicLogInterval) || !r.lastPanic.CompareAndSwap(last, now) {
-		r.panics.Add(1)
+	skipped, ok := r.panics.allow(r.now())
+	if !ok {
 		return
 	}
 	r.log.Log(log.TypeService, log.LevelError, "panic while answering a DNS message",
 		log.String("panic", fmt.Sprint(v)),
 		log.String("name", m.Question.Name.String()),
 		log.String("record_type", m.Question.Type.String()),
-		log.Int64("not_logged", r.panics.Swap(0)),
+		log.Int64("not_logged", skipped),
 		log.String("stack", string(debug.Stack())))
+}
+
+// occasional limits the records of one kind in the log: a client that found what causes one can do
+// it as many times as it wants.
+type occasional struct {
+	last    atomic.Int64 // when one was logged, in nanoseconds since 1970
+	skipped atomic.Int64 // since then, that were not logged
+}
+
+// allow reports whether to log another one, and how many were left out since the last one.
+func (o *occasional) allow(now time.Time) (skipped int64, ok bool) {
+	t, last := now.UnixNano(), o.last.Load()
+	if last != 0 && t-last < int64(logInterval) || !o.last.CompareAndSwap(last, t) {
+		o.skipped.Add(1)
+		return 0, false
+	}
+	return o.skipped.Swap(0), true
 }

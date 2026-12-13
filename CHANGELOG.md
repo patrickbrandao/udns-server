@@ -35,6 +35,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Answers from zones in memory, not used by `serve` yet: wildcards, delegations with their addresses, aliases, negative
   answers and truncation, without DNSSEC; and the checks of a zone as a whole, which tell what refuses an edit from what
   is only a warning. `docs/dns.md` has both lists.
+- Listening for DNS queries over UDP and TCP, on IPv4 and IPv6, not used by `serve` yet: answers leave from the address
+  that was asked, connections take several queries at a time, and there are limits for equal answers to the same
+  network, for connections (1000, and 50 for each source), for their time without use (10 seconds) and for their memory.
+  `docs/dns.md` has all of them.
 
 ### Changed
 

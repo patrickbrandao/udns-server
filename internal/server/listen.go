@@ -1,0 +1,372 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"runtime"
+	"runtime/debug"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/log"
+)
+
+const (
+	// tcpWorkers is the number of goroutines that read and answer the messages of every TCP
+	// connection. Reading a message may take 64 KB of stack, and a goroutine keeps what its
+	// stack grew to: with a fixed number of them, 1000 hostile connections do not take 64 MB.
+	tcpWorkers = 16
+	// minUDPReaders is the smallest number of goroutines for each UDP socket.
+	minUDPReaders = 4
+)
+
+// Handler answers a message as Responder.Respond does: the answer is written in buf, whose length
+// is its limit, and a Reply without a message sends none. It is called by a fixed number of
+// goroutines, so one that waits for something delays the other queries.
+type Handler func(buf []byte, q Query) Reply
+
+// Options is what a Listener takes from the configuration (specs/016).
+type Options struct {
+	// Address is the host:port of dns.listen, for both UDP and TCP. Without a host, it is every
+	// address of the machine, over IPv4 and IPv6.
+	Address string
+	// Handler answers the messages.
+	Handler Handler
+	// Logger receives the problems of the sockets.
+	Logger Logger
+	// RateLimit is the number of equal answers over UDP to the same network in a second. Zero
+	// turns the limit off.
+	RateLimit int
+	// RateLimitExempt has the networks without that limit.
+	RateLimitExempt []netip.Prefix
+}
+
+// tuning has the limits that specs/005 fixes and the clock, which the tests change.
+type tuning struct {
+	conns     int           // TCP connections, of everyone
+	perSource int           // TCP connections of one source
+	pipeline  int           // queries of one connection whose answers were not sent yet
+	held      int           // bytes of the buffers of all connections
+	idle      time.Duration // to receive a whole message, and to send an answer
+	now       func() time.Time
+}
+
+func defaultTuning() tuning {
+	return tuning{conns: 1000, perSource: 50, pipeline: 16, held: 8 << 20, idle: 10 * time.Second, now: time.Now}
+}
+
+// Listener receives queries over UDP and TCP and sends their answers (specs/005). Nothing that
+// comes from the network stops it, nor takes more than a fixed amount of memory, goroutines,
+// connections or lines in the log.
+type Listener struct {
+	handler Handler
+	log     Logger
+	tuning  tuning
+	limiter *limiter
+	conns   *connTable
+	jobs    chan job
+
+	udp   []*net.UDPConn
+	tcp   []*net.TCPListener
+	addrs []netip.AddrPort
+
+	stop      sync.Once
+	closing   chan struct{} // closed when Shutdown begins
+	done      chan struct{} // closed when nothing is running
+	producers sync.WaitGroup
+	workers   sync.WaitGroup
+
+	panics, udpErrors, acceptErrors, full occasional
+}
+
+// Stats has the counters of a Listener since it started, except for Connections.
+type Stats struct {
+	Connections        int    // TCP connections that are open now
+	ConnectionsRefused uint64 // over the limit of their source
+	ConnectionsEvicted uint64 // closed to make room for another one, or for its memory
+	AnswersTruncated   uint64 // sent with TC because of the limit of equal answers
+	AnswersDropped     uint64 // not sent because of that limit
+}
+
+// Listen opens the sockets and starts to answer. When it fails, nothing is left open. The context
+// is only for opening; to stop, call Shutdown.
+func Listen(ctx context.Context, o Options) (*Listener, error) {
+	return listen(ctx, o, defaultTuning())
+}
+
+func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
+	l := &Listener{
+		handler: o.Handler, log: o.Logger, tuning: t,
+		limiter: newLimiter(o.RateLimit, o.RateLimitExempt, t.now),
+		conns:   newConnTable(t),
+		jobs:    make(chan job),
+		closing: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	if err := l.open(ctx, o.Address); err != nil {
+		l.closeSockets()
+		return nil, err
+	}
+	for range tcpWorkers {
+		l.workers.Go(l.work)
+	}
+	for _, c := range l.udp {
+		for range max(minUDPReaders, runtime.GOMAXPROCS(0)) {
+			l.producers.Go(func() { l.readUDP(c) })
+		}
+	}
+	for _, ln := range l.tcp {
+		l.producers.Go(func() { l.accept(ln) })
+	}
+	return l, nil
+}
+
+// open opens a UDP and a TCP socket for each address.
+func (l *Listener) open(ctx context.Context, address string) error {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("listening address: %w", err)
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		return fmt.Errorf("listening address: port: %w", err)
+	}
+	// Each family has its own sockets, so an IPv4 address never comes as an IPv6 one.
+	ips := []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}
+	if host != "" {
+		if ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host); err != nil {
+			return fmt.Errorf("listening address: %w", err)
+		}
+	}
+	var missing error
+	for _, ip := range ips {
+		addr := netip.AddrPortFrom(ip.Unmap(), uint16(port))
+		switch err := l.openAddr(ctx, addr); {
+		case err == nil:
+			port = uint64(l.addrs[0].Port()) // the same one for all, when the system chose it
+		case host == "" && isNoFamily(err):
+			missing = err
+		default:
+			return err
+		}
+	}
+	if len(l.addrs) == 0 {
+		return missing
+	}
+	if missing != nil {
+		l.log.Log(log.TypeService, log.LevelWarn, "DNS answers over a single IP version, because this machine does not have the other one",
+			log.Err(missing))
+	}
+	return nil
+}
+
+// isNoFamily reports whether err means that the system does not have IPv4, or IPv6.
+func isNoFamily(err error) bool {
+	return errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL)
+}
+
+func (l *Listener) openAddr(ctx context.Context, addr netip.AddrPort) error {
+	u, err := openUDP(ctx, addr)
+	if err != nil {
+		return err
+	}
+	l.udp = append(l.udp, u)
+	if a, ok := u.LocalAddr().(*net.UDPAddr); ok {
+		addr = netip.AddrPortFrom(addr.Addr(), a.AddrPort().Port())
+	}
+	t, err := openTCP(ctx, addr, l.tuning.idle)
+	if err != nil {
+		return err
+	}
+	l.tcp = append(l.tcp, t)
+	l.addrs = append(l.addrs, addr)
+	return nil
+}
+
+// family returns the suffix of the networks of package net for the version of addr.
+func family(addr netip.AddrPort) string {
+	if addr.Addr().Is4() {
+		return "4"
+	}
+	return "6"
+}
+
+// Addrs returns the addresses that are being listened on, over both UDP and TCP.
+func (l *Listener) Addrs() []netip.AddrPort { return append([]netip.AddrPort(nil), l.addrs...) }
+
+// Stats returns the counters.
+func (l *Listener) Stats() Stats {
+	s := l.conns.stats()
+	s.AnswersTruncated, s.AnswersDropped = l.limiter.truncated.Load(), l.limiter.dropped.Load()
+	return s
+}
+
+// Shutdown stops receiving, sends the answers to the messages that were already received, and
+// closes everything. When ctx ends first, it closes the connections as they are and returns the
+// error of ctx; a Handler that is still running is left behind. It can be called more than once.
+func (l *Listener) Shutdown(ctx context.Context) error {
+	l.stop.Do(func() {
+		close(l.closing)
+		for _, c := range l.udp {
+			_ = c.SetReadDeadline(past) // the answer in progress is still sent
+		}
+		for _, ln := range l.tcp {
+			_ = ln.Close()
+		}
+		l.conns.stop()
+		go func() {
+			l.producers.Wait()
+			close(l.jobs)
+			l.workers.Wait()
+			l.closeSockets()
+			close(l.done)
+		}()
+	})
+	select {
+	case <-l.done:
+		return nil
+	case <-ctx.Done():
+	}
+	l.closeSockets()
+	l.conns.abortAll()
+	return ctx.Err()
+}
+
+// past is a deadline that makes a blocked read return.
+var past = time.Unix(1, 0)
+
+func (l *Listener) closeSockets() {
+	for _, c := range l.udp {
+		_ = c.Close()
+	}
+	for _, ln := range l.tcp {
+		_ = ln.Close()
+	}
+}
+
+func (l *Listener) isClosing() bool {
+	select {
+	case <-l.closing:
+		return true
+	default:
+		return false
+	}
+}
+
+// respond calls the handler. If it panics, there is no answer, and the server goes on (specs/005,
+// RF-03). The Responder has its own protection, with a better answer.
+func (l *Listener) respond(buf []byte, q Query) (reply Reply) {
+	defer func() {
+		if v := recover(); v != nil {
+			reply = Reply{}
+			l.report(&l.panics, log.LevelError, "panic while handling a DNS message",
+				log.String("panic", fmt.Sprint(v)), log.String("stack", string(debug.Stack())))
+		}
+	}()
+	return l.handler(buf, q)
+}
+
+// report writes a record to the log, unless there was one of the same kind a short time ago.
+func (l *Listener) report(kind *occasional, level log.Level, msg string, fields ...log.Field) {
+	defer func() { _ = recover() }() // it also runs where nothing else would stop a panic
+	if n, ok := kind.allow(l.tuning.now()); ok {
+		l.log.Log(log.TypeService, level, msg, append(fields, log.Int64("not_logged", n))...)
+	}
+}
+
+// backoff is how long to wait after an error that may repeat itself at once, such as having no
+// file descriptors left: without a pause, it would take a whole CPU.
+type backoff time.Duration
+
+const (
+	minBackoff = 5 * time.Millisecond
+	maxBackoff = time.Second
+)
+
+// wait waits, longer each time, and reports whether to go on: not after stop is closed.
+func (b *backoff) wait(stop <-chan struct{}) bool {
+	*b = min(max(*b*2, backoff(minBackoff)), backoff(maxBackoff))
+	timer := time.NewTimer(time.Duration(*b))
+	defer timer.Stop()
+	select {
+	case <-stop:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// readUDP answers the messages of a UDP socket, one at a time.
+func (l *Listener) readUDP(c *net.UDPConn) {
+	var (
+		pause backoff
+		// One byte more than the limit: a message that is longer comes cut, and so malformed.
+		msg       = make([]byte, MaxUDPSize+1)
+		control   = make([]byte, controlLen)
+		answer    = make([]byte, MaxUDPSize)
+		truncated = make([]byte, MaxUDPSize)
+	)
+	for {
+		n, controlN, _, from, err := c.ReadMsgUDPAddrPort(msg, control)
+		if err != nil {
+			if l.isClosing() {
+				return
+			}
+			l.report(&l.udpErrors, log.LevelError, "cannot receive DNS messages over UDP; trying again", log.Err(err))
+			if !pause.wait(l.closing) {
+				return
+			}
+			continue
+		}
+		pause = 0
+		source, ok := replyControl(control[:controlN])
+		if !ok {
+			continue
+		}
+		q := Query{Message: msg[:n], Source: plainAddr(from.Addr()), Transport: UDP}
+		reply := l.respond(answer, q)
+		if reply.Message == nil {
+			continue
+		}
+		switch l.limiter.check(q.Source, &reply) {
+		case drop:
+			continue
+		case truncate:
+			if reply.Message = truncateAnswer(truncated, reply.Message); reply.Message == nil {
+				continue
+			}
+		}
+		// An error is of this client: its address has no route, or a firewall refuses it.
+		_, _, _ = c.WriteMsgUDPAddrPort(reply.Message, source, from)
+	}
+}
+
+// plainAddr returns an address as the limits compare it: an IPv4 one as such, and without the
+// interface of a link-local one, which no network has.
+func plainAddr(a netip.Addr) netip.Addr { return a.Unmap().WithZone("") }
+
+// truncateAnswer writes in buf the answer msg without its records and with TC, so that the client
+// asks again over TCP. It returns nil when msg cannot be read.
+func truncateAnswer(buf, msg []byte) []byte {
+	var m dns.Message
+	if m.Unpack(msg) != nil {
+		return nil
+	}
+	var b dns.Builder
+	b.Reset(buf, m.Header)
+	b.Header.Truncated = true
+	if m.HasQuestion && b.AddQuestion(m.Question) != nil || m.HasEDNS && b.SetEDNS(m.EDNS) != nil {
+		return nil
+	}
+	out, err := b.Finish()
+	if err != nil {
+		return nil
+	}
+	return out
+}

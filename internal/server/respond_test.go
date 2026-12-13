@@ -503,7 +503,7 @@ func TestReplyName(t *testing.T) {
 		{"a1.www.Example", dns.TypeA, "Example.", "example."},
 		{"a1.b2.Wild.example", dns.TypeA, "Wild.example.", "example."},
 		{"a1.b2.sub.example", dns.TypeA, "sub.example.", "example."},
-		{"a1.b2.example.com", dns.TypeA, "a1.b2.example.com.", ""},
+		{"a1.b2.example.com", dns.TypeA, ".", ""},
 		{"www.child.example", dns.TypeA, "www.child.example.", "child.example."},
 	} {
 		reply := respond(t, r, ask(tt.name, tt.typ).pack(t), UDP)
@@ -547,7 +547,7 @@ func TestPanic(t *testing.T) {
 	if strings.Contains(l.lines[0], "192.0.2.99") {
 		t.Error("the log has the address of the client")
 	}
-	now = now.Add(panicLogInterval - 1)
+	now = now.Add(logInterval - 1)
 	send(1)
 	lines(1)
 	now = now.Add(1)
