@@ -9,6 +9,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 - Reading and writing of DNS messages, with name compression, EDNS(0), records of unknown types and truncation to a
   size limit. The server does not answer queries yet.
+- Records in text and in binary, with checks that say which field is wrong and why: SOA, NS, A, AAAA, CNAME, MX, TXT,
+  PTR, SRV, CAA, DS, TLSA, SSHFP, SVCB, HTTPS and the DNSSEC types that the server makes. `docs/dns.md` has the format
+  of each one.
 
 ## [0.0.1] - 2026-12-13
 

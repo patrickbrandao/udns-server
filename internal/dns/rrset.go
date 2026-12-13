@@ -1,0 +1,206 @@
+package dns
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"iter"
+	"slices"
+	"strconv"
+)
+
+const (
+	// MaxRRsetLen is the largest length of a set of records (specs/005): of its records as
+	// they are in a message, with their names, uncompressed. So a set always fits a message
+	// over TCP, with its signature.
+	MaxRRsetLen = 32 << 10
+	// MaxTTL is the largest TTL (RFC 2181, section 8).
+	MaxTTL = maxTTL
+)
+
+// Errors of NewRRset that are of the set and not of one record. Their text is for the user of
+// the API.
+var (
+	ErrRRsetEmpty  = errors.New("the set has no records")
+	ErrRRsetLen    = errors.New("the set of records is longer than 32 KB")
+	ErrRRsetType   = errors.New("the type is not of records that a zone has")
+	ErrRRsetSingle = errors.New("a name has at most one record of this type")
+	ErrTTL         = errors.New("the TTL must be from 0 to 2147483647")
+)
+
+// RecordError says which record of a set is wrong.
+type RecordError struct {
+	Index int // from zero, in the list given
+	// Err is a *DataError or, when the record is the same as a previous one, a
+	// *DuplicateError.
+	Err error
+}
+
+// The number in the text begins at 1.
+func (e *RecordError) Error() string {
+	return "record " + strconv.Itoa(e.Index+1) + ": " + e.Err.Error()
+}
+
+// Unwrap returns the reason.
+func (e *RecordError) Unwrap() error { return e.Err }
+
+// DuplicateError means that a record is the same as another one of the set: names in the data
+// of the types of RFC 4034, section 6.2, are the same in any case.
+type DuplicateError struct {
+	Index int // of the other record, from zero
+}
+
+func (e *DuplicateError) Error() string { return "the same as record " + strconv.Itoa(e.Index+1) }
+
+// RRset is a set of records of class IN with the same name, type and TTL (RFC 2181, section 5).
+// Use NewRRset or ParseRRset to make one, and do not change it afterwards.
+type RRset struct {
+	Name Name
+	Type Type
+	TTL  uint32
+	// Data has the data of each record, as in Record.Data, in the canonical order of DNSSEC
+	// (RFC 4034, section 6.3). So the same records always make the same set, whatever the
+	// order in which they came.
+	Data [][]byte
+}
+
+// NewRRset makes a set of records, checking all of it: the data of each one, as in
+// ValidateData; duplicates; its length; the TTL; and that there is a single record for CNAME
+// and SOA (RFC 1034, section 3.6.2; RFC 2181, section 6.1). It accepts any type that a zone may
+// have: the ones that users can edit are told by Type.Editable.
+//
+// The error of a record is a *RecordError. The set keeps the slices of data, which must not be
+// changed, but not the list.
+func NewRRset(name Name, t Type, ttl uint32, data [][]byte) (RRset, error) {
+	if err := checkRRset(t, ttl, len(data)); err != nil {
+		return RRset{}, err
+	}
+	size := 0
+	for _, d := range data {
+		if size += recordLen(name, d); size > MaxRRsetLen {
+			return RRset{}, ErrRRsetLen
+		}
+	}
+	records := make([]canonicalRecord, len(data))
+	for i, d := range data {
+		if err := ValidateData(t, d); err != nil {
+			return RRset{}, &RecordError{Index: i, Err: err}
+		}
+		records[i] = canonicalRecord{i, d, AppendCanonicalData(nil, t, d)}
+	}
+	slices.SortStableFunc(records, compareRecords)
+	s := RRset{Name: name, Type: t, TTL: ttl, Data: make([][]byte, len(data))}
+	for i, r := range records {
+		if i > 0 && compareRecords(records[i-1], r) == 0 {
+			return RRset{}, &RecordError{Index: r.index, Err: &DuplicateError{Index: records[i-1].index}}
+		}
+		s.Data[i] = r.data
+	}
+	return s, nil
+}
+
+// ParseRRset makes a set from the text of the data of each record, read as in ParseData, with
+// the same checks as NewRRset.
+func ParseRRset(name Name, t Type, ttl uint32, texts []string, origin Name) (RRset, error) {
+	if err := checkRRset(t, ttl, len(texts)); err != nil {
+		return RRset{}, err
+	}
+	var data [][]byte
+	size := 0
+	for i, text := range texts {
+		d, err := ParseData(t, text, origin)
+		if err != nil {
+			return RRset{}, &RecordError{Index: i, Err: err}
+		}
+		// Checked here too, so that a long list is not read to the end.
+		if size += recordLen(name, d); size > MaxRRsetLen {
+			return RRset{}, ErrRRsetLen
+		}
+		data = append(data, d)
+	}
+	return NewRRset(name, t, ttl, data)
+}
+
+func checkRRset(t Type, ttl uint32, count int) error {
+	switch {
+	case isMeta(t):
+		return ErrRRsetType
+	case ttl > MaxTTL:
+		return ErrTTL
+	case count == 0:
+		return ErrRRsetEmpty
+	case count > 1 && (t == TypeCNAME || t == TypeSOA):
+		return ErrRRsetSingle
+	default:
+		return nil
+	}
+}
+
+func recordLen(name Name, data []byte) int { return name.Len() + recordFixedLen + len(data) }
+
+// Records goes through the records of the set, for Builder.AddRecord.
+func (s *RRset) Records() iter.Seq[Record] {
+	return func(yield func(Record) bool) {
+		for _, d := range s.Data {
+			if !yield(Record{Name: s.Name, Type: s.Type, Class: ClassIN, TTL: s.TTL, Data: d}) {
+				return
+			}
+		}
+	}
+}
+
+// DataTarget returns the name that the data of an NS, CNAME, PTR, MX, SRV, SVCB or HTTPS record
+// leads to: its addresses may go in the additional section. It returns false for other types,
+// and for data that ValidateData would refuse because of that name.
+func DataTarget(t Type, data []byte) (Name, bool) {
+	prefix := 0
+	switch t {
+	case TypeNS, TypeCNAME, TypePTR:
+	case TypeMX, TypeSVCB, TypeHTTPS:
+		prefix = 2
+	case TypeSRV:
+		prefix = 6
+	default:
+		return Name{}, false
+	}
+	if len(data) < prefix {
+		return Name{}, false
+	}
+	var buf [MaxNameLen]byte // what is checked is what goes in the name
+	size := copy(buf[:], data[prefix:])
+	n, ok := plainName(buf[:size])
+	return Name{wire: string(buf[:n])}, ok
+}
+
+// SOA is the data of a SOA record (RFC 1035, section 3.3.13).
+type SOA struct {
+	MName, RName                            Name
+	Serial, Refresh, Retry, Expire, Minimum uint32
+}
+
+// ReadSOA reads the data of a SOA record. The error is a *DataError.
+func ReadSOA(data []byte) (SOA, error) {
+	data = bytes.Clone(data)
+	if err := ValidateData(TypeSOA, data); err != nil {
+		return SOA{}, err
+	}
+	var s SOA
+	for _, name := range []*Name{&s.MName, &s.RName} {
+		n, _ := plainName(data)
+		*name = Name{wire: string(data[:n])}
+		data = data[n+1:]
+	}
+	for i, v := range []*uint32{&s.Serial, &s.Refresh, &s.Retry, &s.Expire, &s.Minimum} {
+		*v = binary.BigEndian.Uint32(data[4*i:])
+	}
+	return s, nil
+}
+
+// AppendData appends to dst the data of the SOA record, as in Record.Data.
+func (s *SOA) AppendData(dst []byte) []byte {
+	dst = s.RName.AppendWire(s.MName.AppendWire(dst))
+	for _, v := range []uint32{s.Serial, s.Refresh, s.Retry, s.Expire, s.Minimum} {
+		dst = binary.BigEndian.AppendUint32(dst, v)
+	}
+	return dst
+}

@@ -44,9 +44,87 @@ are compared (RFC 4343).
 | `"`, `(`, `)`, `;`, `@`, `\`, or a dot that is part of a label | after a backslash: `\.`, `\@` |
 | Space, control character or byte outside ASCII | `\DDD`, its value in three decimal digits: `\032` |
 
+In the data of a record, names follow the rule of zone files instead: without a dot at the end, a name is relative to
+the zone, so `mail` in the zone `example.com` is `mail.example.com.`, and `mail.example.com` is
+`mail.example.com.example.com.`. A single `@` is the zone itself. Data is always shown with complete names.
+
 A `$` is accepted as it is, and shown as `\$`. An internationalized name is written in its ASCII form (`xn--...`).
 
 ## Types without a name
 
 A type, a class or the data of a record that the server has no name for is written as in RFC 3597: `TYPE731`,
 `CLASS32`, and the data as `\#`, its length in bytes and its bytes in hexadecimal, such as `\# 4 0a000001`.
+
+The data of a known type can be given in that form too: it is checked, and shown, as the type.
+
+## Data of records in text
+
+The data of a record is written as in a zone file, with its fields separated by spaces. These are the types that can be
+edited:
+
+| Type | Fields | Example |
+|---|---|---|
+| A | IPv4 address | `192.0.2.1` |
+| AAAA | IPv6 address | `2001:db8::1` |
+| CAA | flags (0, or 128 for critical), tag, value | `0 issue "ca.example.net"` |
+| CNAME | target | `www.example.net.` |
+| DS | key tag, algorithm, digest type, digest in hexadecimal | `60485 13 2 d4b7...` |
+| HTTPS, SVCB | priority (0 for an alias), target, parameters | `1 . alpn="h2,h3" ipv4hint=192.0.2.1` |
+| MX | preference, mail server | `10 mail.example.net.` |
+| NS | name server | `ns1.example.net.` |
+| PTR | target | `host.example.net.` |
+| SOA | primary server, mailbox, serial, refresh, retry, expire, minimum | `ns1.example.net. admin.example.net. 1 7200 600 3600000 60` |
+| SRV | priority, weight, port, target | `0 5 5060 sip.example.net.` |
+| SSHFP | algorithm, fingerprint type, fingerprint in hexadecimal | `4 2 9a7d...` |
+| TLSA | usage, selector, matching type, data in hexadecimal | `3 1 1 0b9f...` |
+| TXT | one or more strings | `"v=spf1 mx -all"` |
+
+DNSKEY, RRSIG, NSEC, NSEC3 and NSEC3PARAM have a text form too, but only the server makes them.
+
+### Strings
+
+- Put a string in quotes when it has spaces, semicolons or parentheses. Without quotes, each word is a string of its
+  own, and who reads a TXT record joins its strings without a space between them: `v=spf1 mx -all` would become
+  `v=spf1mx-all`.
+- A string has up to 255 bytes. A longer value, such as a DKIM key, is split into several: `"first part" "second part"`.
+- Inside a string, `"` and `\` are written as `\"` and `\\`, and any other byte may be written as `\DDD`, in decimal.
+  Text outside ASCII is accepted, stored in UTF-8 and shown as `\DDD`. Control characters need the escape.
+- The data may go over several lines only inside parentheses, as registrars show DS records.
+- Comments are refused, not ignored: a semicolon out of quotes is nearly always part of the value.
+
+### Parameters of SVCB and HTTPS
+
+| Parameter | Value |
+|---|---|
+| `mandatory` | list of parameters that the client has to know; each one must be in the record |
+| `alpn` | list of protocols; a comma inside a name is written as `\\,` in quotes |
+| `no-default-alpn` | none; needs `alpn` too |
+| `port` | number from 0 to 65535 |
+| `ipv4hint`, `ipv6hint` | list of addresses |
+| `key` and a number, such as `key65280` | any bytes, written as a string |
+
+Items of a list are separated by commas. The parameters may come in any order, each one once, and are stored and shown
+in the order of their numbers. A parameter that RFC 9460 does not define, such as `ech`, is written with its number:
+`key5`.
+
+### Checks
+
+Besides the format of each field, the server refuses:
+
+- a digest or fingerprint whose length does not match its type, when the type is known: SHA-1, SHA-256, SHA-384 or
+  SHA-512;
+- a CAA flag other than 0 and 128 (RFC 8659), and a DNSKEY protocol other than 3 (RFC 4034);
+- a name compressed inside the data.
+
+An error says the record, the field and the reason, and does not repeat what was typed:
+`record 2: MX preference: must be a number from 0 to 65535`.
+
+## Sets of records
+
+The records with the same name and type form a set, with a single TTL from 0 to 2147483647. A set:
+
+- has at least one record, and only one for CNAME and SOA;
+- has no duplicates: `MAIL.example.com.` and `mail.example.com.` are the same target, except in SVCB and HTTPS, whose
+  data is compared byte by byte (RFC 3597);
+- has up to 32 KB, counting for each record its name, 10 bytes and its data, without compression;
+- is stored in the canonical order of DNSSEC, not in the order in which it was typed.

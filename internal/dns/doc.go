@@ -21,4 +21,15 @@
 // Record.Data holds the RDATA with its names uncompressed, so that it means the same outside
 // the message it came from. Only the types in which RFC 3597, section 4, lets a name be
 // compressed are looked into; the RDATA of any other type is kept as it came.
+//
+// # Data of records
+//
+// ParseData and AppendData convert the RDATA of a record from and to text, in the form of the
+// RFC of its type, and ValidateData checks it. NewRRset and ParseRRset make a set of records,
+// and their errors say which record and which field is wrong, without repeating the input.
+// Message.Unpack does not do those checks: what comes from the network and is going to be
+// stored has to go through ValidateData or NewRRset.
+//
+// Name.Compare, AppendCanonicalData and RRset.AppendCanonical give the canonical order and form
+// that DNSSEC signs (RFC 4034, section 6).
 package dns
