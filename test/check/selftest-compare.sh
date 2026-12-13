@@ -1,7 +1,8 @@
 #!/bin/sh
-# Proves that the steps [compare] and [fuzz] of `make check-full` (task 079) fail, naming the
-# defect: [compare] when an answer of the product is wrong, or when the list of accepted
-# differences does not say what happens; [fuzz] when an input breaks a target, when one never
+# Proves that the steps [compare], [crash] and [fuzz] of `make check-full` (tasks 079 and 080)
+# fail, naming the defect: [compare] when an answer of the product is wrong, or when the list of accepted
+# differences does not say what happens; [crash] when a batch is written in two parts, is confirmed
+# too soon or moves the last version seen back; [fuzz] when an input breaks a target, when one never
 # ends, and when a target would not run. Also that what [fuzz] keeps has a limit and no link.
 #
 # Usage: sh test/check/selftest-compare.sh [<text>]   (also run by make check-selftest)
@@ -155,6 +156,34 @@ no longer there" \
 	{reason: "planted", servers: []string{"nsd"}, names: []string{"www.example."}, types: []string{"A"}, fields: "rcode", holds: always},/'
 compare_case "compare, accepted difference taken out of the list" "$new" \
 	test/compare/accepted.go 's/codes(5, 4)/codes(5, 9)/'
+
+# --- [crash] ----------------------------------------------------------------------------------------
+# crash_case <name> <text> <file> <sed expression>: the defects of writing that a killed process shows.
+crash_case() {
+	selected "$1" || return 0
+	edit "$3" "$4"
+	expect_fail "$1" "$2
+FAIL [crash]" make --no-print-directory crash
+}
+
+crash_case "crash, batch divided in two transactions" "is not recorded, and yet a part of it is there" \
+	internal/store/apply.go 's/^func (a \*applier) settle() error {$/&\
+	_, _ = a.t.exec("COMMIT; BEGIN IMMEDIATE")/'
+crash_case "crash, batch confirmed before it is written" "is not in the database" \
+	internal/store/store.go 's/^	return s.write(ctx, fn)$/	result := make(chan error, 2)\
+	go func() {\
+		result <- s.write(context.WithoutCancel(ctx), func(t *txn) error {\
+			err := fn(t)\
+			if err == nil {\
+				result <- nil\
+				time.Sleep(time.Second)\
+			}\
+			return err\
+		})\
+	}()\
+	return <-result/'
+crash_case "crash, last version seen that goes back" "the last version seen went back" \
+	internal/store/apply.go 's/SET last = max(last, ?)/SET last = ?/'
 
 # --- [fuzz] -----------------------------------------------------------------------------------------
 # The target alone, for the shortest time that the step gives to one.

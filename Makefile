@@ -69,6 +69,9 @@
 #                in a container, and fails on any difference that is not explained in
 #                test/compare/accepted.go, or that is no longer there (specs/005; D-0032);
 #                Docker must be running
+#   crash        kills a process that writes batches with SIGKILL, 600 times or more, at random
+#                moments, in a container, and fails when a batch is not whole or absent after the
+#                restart (specs/007; test/crash); Docker must be running
 #   fuzz         runs every fuzz target of the repository, FUZZ_SECONDS in all, and fails on an
 #                input that breaks one or that never ends (scripts/check-fuzz.sh)
 #
@@ -218,7 +221,7 @@ endif
 # the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored web-format web-lint web-types web-build web-budget compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full web-browser containers compare fuzz
+override CHECK_FULL_STEPS := vuln-full web-browser containers compare crash fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -287,7 +290,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean containers compare fuzz dist image dev-up dev-down \
+.PHONY: help tools hooks check check-full check-selftest clean containers compare crash fuzz dist image dev-up dev-down \
 	fmt fmt-fix tidy orphans ignored compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -433,6 +436,12 @@ compare:
 	@$(call banner,compare: our answers and the ones of BIND Knot and NSD)
 	@$(CACHED) sh $(ROOT)/scripts/check-compare.sh $(CACHE_DIR) || \
 		$(call fail,compare,an answer is not equivalent to the other servers or the comparison could not run; see the output above)
+
+# Nothing of it enters the product. See scripts/check-crash.sh.
+crash:
+	@$(call banner,crash: writes interrupted by SIGKILL)
+	@$(CACHED) sh $(ROOT)/scripts/check-crash.sh $(CACHE_DIR) || \
+		$(call fail,crash,an interrupted write left something wrong or the interruptions could not be made; see the output above)
 
 # Fixed here, for all the targets together: see "Long fuzzing" in docs/development.md for why it is
 # this long, and for how to run it longer.

@@ -56,6 +56,14 @@ var stdlibOnly = []string{"internal/dns", "internal/dnssec"}
 // databaseOwner is the only package that accesses the database (specs/001, "Dados").
 const databaseOwner = "internal/store"
 
+// databaseChecker is the only exception (specs/001, D-0053): a program for the tests only
+// (make crash), which reads without the store the database that a killed process left. The
+// exception is of this exact package, and no package outside testFolder may import it.
+const databaseChecker = "test/crash"
+
+// testFolder has the programs of the tests. The product never imports anything of it.
+const testFolder = "test"
+
 // databaseImports are the import paths that give direct access to the database.
 var databaseImports = []string{"database/sql", "modernc.org/sqlite"}
 
@@ -178,8 +186,10 @@ func checkImports(module string, std map[string]bool, pkgs map[string][]string) 
 				report(pkg, imp, "cgo is not allowed, binaries are built with CGO_ENABLED=0 (specs/001)")
 			case hasAnyPrefix(imp, forbiddenImports):
 				report(pkg, imp, "DNS libraries are not allowed (D-0024)")
-			case hasAnyPrefix(imp, databaseImports) && !hasPathPrefix(rel, databaseOwner):
+			case hasAnyPrefix(imp, databaseImports) && !hasPathPrefix(rel, databaseOwner) && rel != databaseChecker:
 				report(pkg, imp, "only "+databaseOwner+" accesses the database (specs/001)")
+			case hasPathPrefix(imp, module+"/"+testFolder) && !hasPathPrefix(rel, testFolder):
+				report(pkg, imp, "only packages of "+testFolder+"/ import the ones of "+testFolder+"/ (specs/001)")
 			case hasPathPrefix(imp, module):
 				impComp := component(strings.TrimPrefix(strings.TrimPrefix(imp, module), "/"))
 				if isLayered && impComp != comp && !hasAnyPrefix(impComp, allowedInternal) {
@@ -615,6 +625,14 @@ func TestCheckImports(t *testing.T) {
 		{name: "store imports sync", pkg: m + "/internal/store", imports: []string{m + "/internal/sync"}, wantErr: "internal/store may import only"},
 		{name: "store uses sqlite", pkg: m + "/internal/store/sqlite", imports: []string{"database/sql", "modernc.org/sqlite"}},
 		{name: "api uses database", pkg: m + "/internal/api", imports: []string{"database/sql"}, wantErr: "only internal/store accesses the database"},
+		{name: "crash test uses the database", pkg: m + "/test/crash", imports: []string{"database/sql", "modernc.org/sqlite"}},
+		{name: "another test uses the database", pkg: m + "/test/compare", imports: []string{"database/sql"}, wantErr: "only internal/store accesses the database"},
+		{name: "package inside the crash test uses the database", pkg: m + "/test/crash/sub", imports: []string{"modernc.org/sqlite"}, wantErr: "only internal/store accesses the database"},
+		{name: "api imports the crash test", pkg: m + "/internal/api", imports: []string{m + "/test/crash"}, wantErr: "only packages of test/ import"},
+		{name: "dns imports a test package", pkg: m + "/internal/dns", imports: []string{m + "/test/compare/sub"}, wantErr: "only packages of test/ import"},
+		{name: "cmd imports a test package", pkg: m + "/cmd/udns-server", imports: []string{m + "/test/crash/sub"}, wantErr: "only packages of test/ import"},
+		{name: "web imports a test package", pkg: m + "/web", imports: []string{m + "/test/crash"}, wantErr: "only packages of test/ import"},
+		{name: "test package imports another one", pkg: m + "/test/containers", imports: []string{m + "/test/containers/probe"}},
 		{name: "api imports store", pkg: m + "/internal/api", imports: []string{m + "/internal/store", m + "/internal/auth"}},
 		{name: "cmd imports everything", pkg: m + "/cmd/udns-server", imports: []string{m + "/internal/server", m + "/internal/api"}},
 		{name: "miekg dns", pkg: m + "/internal/server", imports: []string{"github.com/miekg/dns"}, wantErr: "DNS libraries are not allowed"},

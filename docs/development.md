@@ -10,9 +10,9 @@ macOS or Linux, with:
 - Go, at the version in `go.mod` (an older Go downloads it on its own through `GOTOOLCHAIN=auto`)
 - Node.js and npm, once the web interface exists in `web/`
 - Docker, running, with BuildKit (`docker buildx`): `make check` runs the Go tests on Linux in a container and builds
-  the test stage of the image, and `make check-full` builds the image, starts the development group and runs other DNS
-  servers. Without Docker the check fails; it is never skipped. On Linux, your user must reach the Docker engine (the
-  `docker` group, or root)
+  the test stage of the image, and `make check-full` builds the image, starts the development group, runs other DNS
+  servers and kills processes that write. Without Docker the check fails; it is never skipped. On Linux, your user must
+  reach the Docker engine (the `docker` group, or root)
 - Google Chrome, for `make check-full` (or `CHROME_PATH` pointing to Chrome or Chromium)
 - Git and network access: Go modules, npm packages, the Linux test image (first use only) and the vulnerability
   databases are downloaded; the `image-test` step also downloads, when the build cache of Docker is cold, the base
@@ -45,8 +45,8 @@ when it reaches its end: if it stops before (a syntax error, also from a change 
 with `stopped before the last case`. To run some of them: `sh test/check/selftest.sh --list` lists the cases, with
 what each proves, and `sh test/check/selftest.sh fmt hook-pass` runs only those, in the order of the list (the case
 `baseline`, a whole `make check` on the unchanged copy, runs only when named). The cases for the `containers` step
-also run alone, in about a minute: `sh test/check/selftest-containers.sh`; and so do the ones for `compare` and `fuzz`,
-in about 10 minutes: `sh test/check/selftest-compare.sh`, or with a word of their names to run only some.
+also run alone, in about a minute: `sh test/check/selftest-containers.sh`; and so do the ones for `compare`, `crash`
+and `fuzz`, in about 10 minutes: `sh test/check/selftest-compare.sh`, or with a word of their names to run only some.
 
 ## What `make check` runs
 
@@ -93,6 +93,7 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `web-browser` | `npm run test:browser` in `web/`: the built interface in Google Chrome (content security policy, accessibility, layout, keyboard) |
 | `containers` | Builds the image and starts the three servers of `deploy/dev`, then proves the limits of specs/003 and the exit criterion of phase F0 by running them; see below |
 | `compare` | Asks our server and BIND, Knot and NSD the same questions, about the same zones: a difference that the list does not explain fails, and so does one of the list that is no longer there ([below](#comparison-with-other-dns-servers)) |
+| `crash` | Kills a process that writes batches, hundreds of times, at random moments: each batch has to be whole or absent after the restart ([below](#interrupted-writes)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
 and prints `check-full: all steps passed`. Load and network faults join `make check-full` in later phases.
@@ -471,6 +472,44 @@ To change something:
   base image is pinned by digest, and the packages come from the archive of Debian at a fixed instant, so the servers
   are the same whenever it is built.
 
+### Interrupted writes
+
+`make crash` runs `test/crash`, a program for the tests only: nothing of it is part of the binary or of the image of the
+product. `scripts/check-crash.sh` builds it and runs it in one container without a network, with the data folders in a
+volume, as in the product. It takes from one to three minutes, downloads nothing, and removes the container, its
+volume and the image at the end.
+
+The program starts another process, which opens a data folder and writes batches with `internal/store`, as the product
+does. It kills that process with `SIGKILL`, checks what is left, and starts the next one over the same folder, at least
+600 times. After 20 interruptions it goes on with a new folder; one in four begins with a database of schema version 1,
+which the first start has to copy and migrate.
+
+- **What is written:** edits of this server and batches of two others, one whose versions are always the newest and one
+  whose changes lose to the later ones; sets of records of several zones at once, large batches, zones, keys, accounts
+  and tokens created, deleted and created again. The process also closes the store and opens it again.
+- **What counts as confirmed:** the process says where it is through a pipe, and says that a batch is done only after
+  `Commit` or `Apply` returned without an error.
+- **What is checked after each interruption,** in a copy, so that the next process starts over what the interruption
+  left: the store opens, with the same identity; each confirmed batch is in the history, with all its changes; the batch
+  in progress is there whole or not at all; the items, their versions, values and private parts are the ones that the
+  batches give, worked out by the program itself and not by the product; the last version seen is the one of the newest
+  batch, so it did not go back; the zones in memory have exactly what the database has; and `PRAGMA integrity_check`
+  and `foreign_key_check` find nothing. The running process compares its zones in memory with the database too, now and
+  then.
+- **Where the process died:** the moment is drawn, and where it fell is measured afterwards: from the last thing that
+  the process said, from the write-ahead log, and from the state of the checkpoint in `udns.db-shm`. The summary has how
+  many interruptions fell in each point. With less than 5 in one of them, the run goes on up to twice as many, and then
+  fails; only the end of the close, which lasts for the removal of two files, has no minimum.
+- **The seed** is in the first line. `-seed` makes the same batches again, in the same order; the moments of the
+  interruptions depend on the machine too. For 2000 interruptions:
+  `sh scripts/check-cache.sh sh scripts/check-crash.sh .cache/check -n 2000`. On this machine, without Docker:
+  `sh scripts/check-cache.sh go run ./test/crash`, with the same options.
+
+`SIGKILL` ends the process, not the system: what the process had already written stays, whether it was on the disk or
+only in the memory of the system. So this is about the death of the process, at the moments that each run reaches, and
+says nothing about a power failure, which depends on each `fsync` and on the disk: a store that never called `fsync`
+passes too (tried, with `synchronous=OFF`).
+
 ### Long fuzzing
 
 `make fuzz` runs `scripts/check-fuzz.sh`, which finds every `Fuzz*` function of the repository, without a list to keep:
@@ -715,6 +754,10 @@ pinned in `web/package-lock.json`.
   `make containers`.
 - **compare:** each difference shows both answers, and the summary has a line for each name. See
   [Accepted differences](#accepted-differences). To run the step alone: `make compare`.
+- **crash:** the message says which batch, and what was expected. The data folder, as the killed process left it, is in
+  `.cache/check/crash-failure.<random>` until `make clean`: open a copy of it. The seed repeats the batches, not the
+  moment: run it a few times, or with a larger `-n`. To run the step alone: `make crash`. See
+  [Interrupted writes](#interrupted-writes).
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
   for longer, as the message says, so that the go command finds which input it is.

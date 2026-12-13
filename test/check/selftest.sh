@@ -2,7 +2,7 @@
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
 # defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067 and 069), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
-# test/check/selftest-containers.sh, and the ones of the steps compare and fuzz in
+# test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
 #
 # Usage:
@@ -2997,12 +2997,12 @@ case_containers() {
 	fi
 }
 
-# --- Steps compare and fuzz of make check-full (task 079) ------------------------------------
+# --- Steps compare, crash and fuzz of make check-full (tasks 079 and 080) -------------------
 # Also on a scratch copy of their own; see test/check/selftest-compare.sh.
 case_compare_fuzz() {
-	echo "selftest: compare and fuzz steps"
+	echo "selftest: compare, crash and fuzz steps"
 	if ! sh "$root/test/check/selftest-compare.sh"; then
-		bad "compare and fuzz steps: see the cases above"
+		bad "compare, crash and fuzz steps: see the cases above"
 	fi
 }
 
