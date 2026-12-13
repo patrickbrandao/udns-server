@@ -181,14 +181,14 @@ func TestOpenRefusesWhatItCannotWrite(t *testing.T) {
 		if err == nil {
 			closeTest(t, opened)
 		}
-		if chmodErr := os.Chmod(path, info.Mode().Perm()); chmodErr != nil {
-			t.Fatal(chmodErr)
-		}
-		if os.Geteuid() == 0 { // who may write everything
+		if os.Geteuid() == 0 { // who may write everything; the log and its index are gone after the close
 			if err != nil {
 				t.Errorf("%s as root: %v", test.name, err)
 			}
 			continue
+		}
+		if err := os.Chmod(path, info.Mode().Perm()); err != nil {
+			t.Fatal(err)
 		}
 		if !errors.Is(err, ErrIO) || !errors.Is(err, os.ErrPermission) || test.name != "." && !strings.Contains(err.Error(), "must be able to write "+test.name) {
 			t.Errorf("%s without permission to write: %v", test.name, err)
@@ -222,7 +222,8 @@ func TestOpenRestrictsModes(t *testing.T) {
 	dir := t.TempDir()
 	closeTest(t, openTest(t, dir, 1))
 	closeTest(t, openTest(t, dir, 2)) // makes a copy of version 1
-	names := map[string]os.FileMode{databaseFile: 0o644, masterKeyFile: 0o640, copyFile(1): 0o755}
+	// Who may write the database is not asked when others may read it: the new mode answers.
+	names := map[string]os.FileMode{databaseFile: 0o444, masterKeyFile: 0o640, copyFile(1): 0o755}
 	for name, mode := range names {
 		if err := os.Chmod(filepath.Join(dir, name), mode); err != nil {
 			t.Fatal(err)

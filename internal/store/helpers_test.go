@@ -89,6 +89,7 @@ var children = map[string]func() error{
 	},
 	// limited writes until the limit of file size of the process stops it.
 	"limited": limitedChild,
+	"explain": explainChild,
 	"unknown": unknownChild,
 }
 

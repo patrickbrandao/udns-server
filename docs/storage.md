@@ -24,6 +24,8 @@ that SQLite needs, and the server refuses to start when it notices that.
 
 The server must be able to write these files and the folder. If it cannot write `udns.db`, `udns.db-wal` or
 `udns.db-shm`, it refuses to start, says which one and why (`permission denied`, for instance), and changes nothing.
+The exception is a read-only file that is also open to other users, with mode 0444 for instance: as above, the server
+sets its mode to 0600, reports the warning and starts.
 
 ## Durability
 

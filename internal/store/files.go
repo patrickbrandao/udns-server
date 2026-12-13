@@ -98,7 +98,8 @@ func (d *folder) syncFile(name string) error {
 	return fileError("sync", f.Sync())
 }
 
-// create creates a file, which must not exist, with the content, and syncs it.
+// create creates a file, which must not exist, with the content, and syncs it. When it fails, it removes
+// what it made, and only that.
 func (d *folder) create(name string, content []byte) error {
 	f, err := d.root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileMode)
 	if err != nil {
@@ -108,7 +109,10 @@ func (d *folder) create(name string, content []byte) error {
 	if err == nil {
 		err = f.Sync()
 	}
-	return fileError("create a file", errors.Join(err, f.Close()))
+	if err = errors.Join(err, f.Close()); err != nil {
+		_ = d.root.Remove(name)
+	}
+	return fileError("create a file", err)
 }
 
 // replace gives a finished file its final name, durably.
@@ -194,12 +198,15 @@ func (d *folder) explain(err error) error {
 		return err
 	}
 	const name, size = probeFile + tmpSuffix, 32 << 10 // the size of that index
-	cause := d.create(name, make([]byte, size))
-	_ = d.root.Remove(name)
-	if cause == nil {
+	switch cause := d.create(name, make([]byte, size)); {
+	case cause == nil:
+		_ = d.root.Remove(name)
 		return err // the cause is another one
+	case errors.Is(cause, fs.ErrExist):
+		return err // the file is of someone else, and says nothing of the cause
+	default:
+		return fmt.Errorf("a test write in the data folder failed too: %w; the first error was: %w", cause, err)
 	}
-	return fmt.Errorf("a test write in the data folder failed too: %w; the first error was: %w", cause, err)
 }
 
 // restrict gives a file of the store the mode fileMode if the group or the other users have

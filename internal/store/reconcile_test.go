@@ -772,6 +772,35 @@ func TestReserveRefilledByChange(t *testing.T) {
 	}
 }
 
+// The content of a zone or of an account that its own deletion voids takes no place among what stays: all
+// that the reserve has room for comes back.
+func TestVoidContentLeavesRoom(t *testing.T) {
+	s := newServer(t)
+	s.maxReserve = 1
+	start := milliseconds(testStart)
+	for _, key := range []Key{ZoneKey(name(testZone)), {Kind: KindAccount, Account: "ana"}} {
+		change := func(op Op, value Value, created Version) Change {
+			c := Change{Key: key, Op: op, Value: value, Created: Creations{Zone: created}}
+			if key.Kind == KindAccount {
+				c.Created = Creations{Account: created}
+			}
+			return c
+		}
+		// As in crossedChanges: the first one does not fit in the reserve, and the last one is the content.
+		var all []Batch
+		for i := range uint64(3) {
+			all = append(all, madeBatch(Version{Time: start + i, Server: 5}, i+1,
+				change(OpPut, Value{Data: []byte(`{}`)}, Version{Time: start - 10 - i, Server: 5})))
+		}
+		all = append(all, madeBatch(Version{Time: start - 12, Server: 6}, 1, change(OpDelete, Value{}, Version{Time: 1, Server: 6})))
+		want := expected(t, all, s.maxReserve)
+		if want["reserve "+key.String()+" "+all[0].Version.String()] == "" {
+			t.Fatalf("the case is another one: %v", want)
+		}
+		s.replayIs(t, key.String(), all, want)
+	}
+}
+
 // A batch that comes again with its private parts gives them to what it put, and not to the older and
 // the newer versions of the same item that wait for their own.
 func TestPrivateGoesToItsVersion(t *testing.T) {
@@ -806,7 +835,7 @@ func TestPrivateGoesToItsVersion(t *testing.T) {
 }
 
 // An edit may also leave more in reserve than fits, when the zone here is older than the one of the
-// changes that came.
+// changes that came. What did not fit comes back as in a server that only received the same batches.
 func TestEditSaysCrowded(t *testing.T) {
 	s := newServer(t)
 	s.commit(t, newZone(testZone)...)
@@ -824,6 +853,21 @@ func TestEditSaysCrowded(t *testing.T) {
 	if r, err = s.tryCommit(t.Context(), www); err != nil || len(r.Crowded) != 0 {
 		t.Errorf("crowded again: %v %v", r.Crowded, err)
 	}
+
+	// The deletion voids the edits and the second change, and not the first one, which had left the reserve.
+	s.receive(t, madeBatch(Version{Time: at + 49, Server: 6}, 1,
+		Change{Key: ZoneKey(name(testZone)), Op: OpDelete, Created: Creations{Zone: Version{Time: 1, Server: 6}}}))
+	all := s.allBatches(t)
+	want := expected(t, all, s.maxReserve)
+	if !strings.Contains(fmt.Sprint(want), fmt.Sprintf("%X", Version{Time: at + 100, Server: 5}.bytes())) {
+		t.Fatalf("the case is another one: %v", want)
+	}
+	if diff := difference(state(s.dumped(t)), want); diff != "" {
+		t.Errorf("the server that edited: %s", diff)
+	}
+	other := newServer(t)
+	other.maxReserve = s.maxReserve
+	other.replayIs(t, "a server that received", all, want)
 }
 
 // With reserves so small that they are often full, random batches that only servers with defects make

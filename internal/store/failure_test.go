@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -191,6 +192,79 @@ func TestWriteErrorOfTheSystem(t *testing.T) {
 	s := openTest(t, dir, 2)
 	if got := queryInt(t, s, "SELECT count(*) FROM item WHERE id > 2000"); got != confirmed {
 		t.Errorf("%d rows after the restart, %d confirmed", got, confirmed)
+	}
+}
+
+// explainChild opens stores where each file may have one byte less than the index of the log, so that
+// the system refuses to SQLite, and to the store, only the end of that index. It prints the name of the
+// file that the store tried to write.
+func explainChild() error {
+	const limit = 32<<10 - 1
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: limit, Max: limit}); err != nil {
+		return err
+	}
+	// What is wrong with these is known without a test write: SQLite found the damage, and the store the link.
+	for _, dir := range []string{"damaged", "link"} {
+		if _, err := open(context.Background(), dir, testMigrations(2)); err == nil || errors.Is(err, syscall.EFBIG) {
+			return fmt.Errorf("%s: %w", dir, err)
+		}
+	}
+	_, first := open(context.Background(), "crashed", testMigrations(2))
+	var refused *fs.PathError
+	if !errors.Is(first, ErrIO) || !errors.Is(first, syscall.EFBIG) || !errors.As(first, &refused) {
+		return fmt.Errorf("no room for the index of the log: %w", first)
+	}
+	// A file that was there with that name is not the cause, and stays.
+	name := filepath.Base(refused.Path)
+	if err := os.WriteFile(filepath.Join("taken", name), []byte("mine"), fileMode); err != nil {
+		return err
+	}
+	d, err := openFolder("taken")
+	if err != nil {
+		return err
+	}
+	if err := d.explain(first); err != first { //nolint:errorlint // the very same error is expected
+		return fmt.Errorf("name already taken: %w", err)
+	}
+	if content, err := os.ReadFile(filepath.Join("taken", name)); err != nil || string(content) != "mine" {
+		return fmt.Errorf("the file that was there has %q: %w", content, err)
+	}
+	fmt.Println(name)
+	return d.close()
+}
+
+// The system, and not the test, refuses the write that explains why the store did not open. The file of
+// that write does not stay; if the process dies before removing it, the next start does.
+func TestExplain(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, filepath.Join(dir, "data"), 2)
+	crashed := filepath.Join(dir, "crashed")
+	if err := os.Rename(copyFiles(t, s.dir.path, shmFile), crashed); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"damaged", "link", "taken"} {
+		if err := os.Mkdir(filepath.Join(dir, name), dirMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(dir, "damaged", databaseFile), randomBytes(8192))
+	if err := os.Symlink("other.db", filepath.Join(dir, "link", databaseFile)); err != nil {
+		t.Fatal(err)
+	}
+	before := folderText(t, crashed)
+	out, err := childCommand(t, "explain", dir, 0).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if got := folderText(t, crashed); got != before {
+		t.Errorf("the folder changed:\n%s\nwas\n%s", got, before)
+	}
+	name, _, _ := strings.Cut(string(out), "\n")
+	leftover := filepath.Join(crashed, name)
+	writeFile(t, leftover, []byte("x"))
+	openTest(t, crashed, 2)
+	if exists(t, leftover) {
+		t.Errorf("%s is still there after a start", leftover)
 	}
 }
 
