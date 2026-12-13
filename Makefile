@@ -60,6 +60,8 @@
 #
 #   vuln-full    govulncheck -scan package: known vulnerabilities in any imported package,
 #                reached or not (D-0053)
+#   store-norace the tests of internal/store without -race: the ones with random or exhaustive
+#                orders are larger in this mode, and each run starts from other seeds
 #   web-browser  npm run test:browser in web/: the built interface in Google Chrome
 #                (CHROME_PATH selects another Chrome or Chromium)
 #   containers   builds the image and starts the three servers of deploy/dev under a
@@ -221,7 +223,7 @@ endif
 # the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored web-format web-lint web-types web-build web-budget compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full web-browser containers compare crash fuzz
+override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare crash fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -292,8 +294,8 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean containers compare crash fuzz dist image dev-up dev-down \
-	fmt fmt-fix tidy orphans ignored compile lint test coverage image-test vuln vuln-full secrets build \
+.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare crash fuzz \
+	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
 help:
@@ -408,6 +410,15 @@ lint: $(GOLANGCI_LINT)
 test:
 	@$(call banner,test: go test -race on this machine and on Linux)
 	@$(CACHED) sh $(ROOT)/scripts/check-tests.sh $(CACHE_DIR) $(GO_LINUX_IMAGE)
+
+# The race detector makes SQLite many times slower, so the tests of internal/store try fewer orders
+# and steps with it (raceEnabled); here they try all of them, on this machine. The step image-test
+# also runs them in this mode, on Linux, but not when the build cache of Docker has its result.
+# -timeout as in scripts/check-tests.sh, which says why.
+store-norace:
+	@$(call banner,store-norace: go test of internal/store without -race)
+	@$(CACHED) $(GO) test -shuffle=on -count=1 -timeout=30m ./internal/store || \
+		$(call fail,store-norace,the tests of internal/store failed without the race detector; see the output above)
 
 coverage:
 	@$(call banner,coverage: minimum per package)

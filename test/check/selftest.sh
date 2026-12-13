@@ -48,6 +48,7 @@ test-skip|a test that skips without an entry in scripts/test-skips.txt fails [te
 test-skip-linux|a test that skips only on Linux, without an entry, fails [test-linux]
 test-skip-stale|an entry of scripts/test-skips.txt whose test does not skip fails [test]
 test-no-tests|a package whose TestMain exits 0 without calling m.Run fails [test]
+test-stuck|a test that never ends is stopped at the limit of scripts/check-tests.sh and fails [test], with its name and where it waits
 test-exec|scripts/test-exec.sh gives UDNS_TEST_FULL_DIR to the tests of internal/log only, not to those of another package named log
 docker-down|Docker not running fails [test-linux]
 coverage|83% in a package that needs 90% fails [coverage]
@@ -742,6 +743,43 @@ func TestNeverRuns(t *testing.T) {
 }
 EOF
 	expect_fail "TestMain that exits without m.Run" test "NO TESTS internal/zzselftest"
+}
+
+# --- A test that never ends (task 103) --------------------------------------------------------
+# The limit is long, so that a loaded machine does not fail good tests. Here it is 20 seconds: other
+# packages may reach it too, so the name of this test and the line where it waits are looked for.
+case_test_stuck() {
+	mkdir -p internal/zzselftest
+	cat >internal/zzselftest/zz_test.go <<'EOF'
+package zzselftest
+
+import "testing"
+
+func TestDeliberatelyStuck(t *testing.T) {
+	zzWait(make(chan int))
+}
+
+func zzWait(c chan int) { <-c }
+EOF
+	sed 's/^test_timeout=.*/test_timeout=20s/' scripts/check-tests.sh >"$work/changed"
+	if cmp -s "$work/changed" scripts/check-tests.sh; then
+		bad "test that never ends: scripts/check-tests.sh has no line test_timeout="
+		reset_copy
+		return
+	fi
+	cp "$work/changed" scripts/check-tests.sh
+	if run_target check; then
+		bad "test that never ends: make check passed, expected FAIL [test]"
+		show_log
+	elif grep -q "^FAIL \[test\]" "$log" && grep -q "^panic: test timed out after 20s" "$log" &&
+		grep -q "TestDeliberatelyStuck (" "$log" && grep -q "zzselftest\.zzWait(" "$log"; then
+		ok "test that never ends: make check failed at [test], with the name of the test and its stack:"
+		grep -E "^FAIL \[test\]|TestDeliberatelyStuck \(|zzselftest\.zzWait\(" "$log" | sort -u | cut -c1-200 | sed 's/^/    | /'
+	else
+		bad "test that never ends: the output lacks FAIL [test], the name of the test or its stack"
+		show_log
+	fi
+	reset_copy
 }
 
 # --- The variable of the full file system goes to internal/log only (task 049, item 5) --------

@@ -109,9 +109,19 @@ volume_limit=4096 # MiB
 name=udns-server-check-test-$$
 hostos=$(go env GOOS)
 
+# The limit of go test for the tests of one package, only to stop a test that never ends: go test
+# then fails, with the name of the test and the stack of every goroutine. The default, 10 minutes,
+# was too close on a machine that runs the checks of several working trees (task 103). The tests of
+# internal/store run one at a time and take about 85 s of CPU. On 8 cores, that took 213 s in this
+# script with a load of 26; 265 s with no other package beside it, with a load of 40 to 90; and
+# 589 s in a pre-push hook. What stretches them is mostly the rest of the machine, so running this
+# machine and Linux in turn, or fewer packages at a time (-p 4), would not take the risk away; the
+# first took longer in all, and the second as long. 30 minutes is three times the longest time seen.
+test_timeout=30m
+
 # -count=1: go test never prints the result of an earlier run (-shuffle=on already sees to it),
 # so a full cache saves compilations, never a test.
-flags="-race -shuffle=on -count=1 -covermode=atomic"
+flags="-race -shuffle=on -count=1 -covermode=atomic -timeout=$test_timeout"
 
 # The container writes the go test events to stdout and, after them, the coverage profile
 # (its first line is "mode: atomic"; every event is a line starting with "{"), so nothing is

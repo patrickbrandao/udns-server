@@ -73,7 +73,7 @@ reads the `Makefile`, which takes their standard output for itself. To keep it i
 | `web-budget` | `TestFirstLoadBudget` must run and pass: at most 500 KB compressed on the first access (specs/011, RNF-01). A skipped test fails the step |
 | `compile` | `go build ./...` and `go vet ./...` for Linux amd64 and arm64: every package compiles, including those that no `main` imports, and so do the tests |
 | `lint` | golangci-lint, configured in `.golangci.yml`, three times: for this machine, for Linux amd64 and for Linux arm64. A file built only on Linux (`*_linux.go`, `//go:build linux`) is linted too. Runs with `--allow-parallel-runners`, so another worktree linting at the same time does not fail the step |
-| `test` | `go test -race -shuffle=on -count=1` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]`, also when a test skips without an entry for that run in `scripts/test-skips.txt` and when a package with test files runs no test. See below |
+| `test` | `go test -race -shuffle=on -count=1` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]`, also when a test skips without an entry for that run in `scripts/test-skips.txt` and when a package with test files runs no test. A test that never ends is stopped after 30 minutes (`test_timeout` in `scripts/check-tests.sh`), and the output has its name and where it waits: the limit of Go, 10 minutes for each package, was too close on a machine that runs several checks. See below |
 | `coverage` | minimum coverage per package, measured on Linux: 90% or 70%, see below |
 | `image-test` | `docker build --target test`: `go vet` and the Go tests run inside the image build, with only the files of the build context (`.dockerignore`). A test that reads a file the context leaves out passes in `test` and fails here, as it would fail `make image` and `make dev-up`. No image is created (`--output type=cacheonly`); see below |
 | `web-test` | `npm run test:coverage`, then at least 70% of statements in `web/coverage/coverage-summary.json` |
@@ -90,6 +90,7 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | Step | Checks |
 |---|---|
 | `vuln-full` | `govulncheck -scan package`: a known vulnerability in any imported package fails, even when the code does not reach it (D-0053) |
+| `store-norace` | the tests of `internal/store` without `-race`, on this machine: without it, the ones with random or exhaustive orders try many more of them |
 | `web-browser` | `npm run test:browser` in `web/`: the built interface in Google Chrome (content security policy, accessibility, layout, keyboard) |
 | `containers` | Builds the image and starts the three servers of `deploy/dev`, then proves the limits of specs/003 and the exit criterion of phase F0 by running them; see below |
 | `compare` | Asks our server and BIND, Knot and NSD the same questions, about the same zones: a difference that the list does not explain fails, and so does one of the list that is no longer there ([below](#comparison-with-other-dns-servers)) |
