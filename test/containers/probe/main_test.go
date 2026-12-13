@@ -462,13 +462,18 @@ func TestResolveRecord(t *testing.T) {
 	}
 }
 
+// On Linux the probe must really try each call: a record that says "not tested" would pass for
+// a refusal in the containers step.
 func TestMqueueRecord(t *testing.T) {
-	r := mqueueRecord()
+	if r := mqueueRecord(nil); r.Check != "mqueue" || r.OK || !strings.HasPrefix(r.Detail, notTested) {
+		t.Errorf("without the check of Linux: %+v", r)
+	}
+	r := mqueueRecord(linuxIPC.mqueue)
 	if r.Check != "mqueue" {
 		t.Fatalf("mqueueRecord = %+v", r)
 	}
-	if runtime.GOOS != "linux" && r.OK {
-		t.Errorf("message queues tested outside Linux: %+v", r)
+	if tested := !strings.HasPrefix(r.Detail, notTested); tested != (runtime.GOOS == "linux") {
+		t.Errorf("message queues tested on %s = %v: %+v", runtime.GOOS, tested, r)
 	}
 	if !r.OK && r.Detail == "" {
 		t.Errorf("failure without detail: %+v", r)
@@ -476,7 +481,10 @@ func TestMqueueRecord(t *testing.T) {
 }
 
 func TestSysvRecords(t *testing.T) {
-	recs := sysvRecords()
+	if recs := sysvRecords(nil); len(recs) != 1 || recs[0].Check != "sysv" || recs[0].OK || !strings.HasPrefix(recs[0].Detail, notTested) {
+		t.Errorf("without the checks of Linux: %+v", recs)
+	}
+	recs := sysvRecords(linuxIPC.sysv)
 	if runtime.GOOS != "linux" {
 		if len(recs) != 1 || recs[0].OK {
 			t.Errorf("System V IPC tested outside Linux: %+v", recs)

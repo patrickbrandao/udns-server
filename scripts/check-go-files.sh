@@ -1,22 +1,26 @@
 #!/bin/sh
-# Step [orphans] of `make check` (task 031): every Go file that Git would version must be
-# built by at least one of the platforms that make check builds, lints and tests. A file
-# that none of them builds (behind //go:build integration, named *_freebsd.go, *_windows.go,
-# or under a !unix constraint) is never compiled, linted, tested nor measured, so a defect in
-# it passes every other step. The product runs only on Linux (D-0027).
+# Step [orphans] of `make check` (tasks 031 and 065): every Go file that Git would version
+# must be built by at least one of the Linux platforms that make check builds, lints and tests.
+# A file that none of them builds (behind //go:build integration or !linux, named
+# *_freebsd.go, *_windows.go or *_darwin.go) is never compiled, linted, tested nor measured
+# by make check on a Linux machine, so a defect in it passes every other step there. The
+# product runs only on Linux (D-0027).
 #
 # Usage: scripts/check-go-files.sh
 #
-# The platforms, as the other steps build them:
-#   - this machine, with its default cgo setting: lint for this machine and the local tests;
-#   - this machine with the race build tag: the local tests run with -race;
+# The platforms, as the other steps build them on every machine:
 #   - linux/amd64 and linux/arm64 with CGO_ENABLED=0: compile, lint and build;
 #   - linux on the architecture of this machine, with cgo and the race build tag: the Linux
 #     tests run with -race in a container that uses the architecture of the Docker engine,
 #     normally the one of this machine.
-# For each one, `go list ./...` gives the Go files of each package and of its tests
+# What only this machine builds (its own lint and tests, with its default cgo setting, with
+# and without -race) does not count, whatever its system is: such a file would pass here and
+# fail on a machine with another system. It is listed only to say so in the message. Code for
+# another system goes in a file that Linux builds too (see test/containers/probe/ipc.go).
+#
+# For each platform, `go list ./...` gives the Go files of each package and of its tests
 # (GoFiles, CgoFiles, TestGoFiles, XTestGoFiles). A versioned file in none of the lists
-# fails the step, which prints it and, when go list reports it, says that a build
+# fails the step, which prints it and says whether only this machine builds it or a build
 # constraint excludes it everywhere. Folders that ./... skips (testdata, names starting with
 # . or _, nested modules) are reported too: nothing in them is checked.
 #
@@ -83,9 +87,8 @@ list() {
 
 : >"$work/built.abs"
 : >"$work/ignored.abs"
+: >"$work/here.abs"
 for spec in \
-	"$hostos/$hostarch (this machine)|go list" \
-	"$hostos/$hostarch with -race (local tests)|go list -tags=race" \
 	"linux/amd64|GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go list" \
 	"linux/arm64|GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go list" \
 	"linux/$hostarch with -race (Linux tests)|GOOS=linux GOARCH=$hostarch CGO_ENABLED=1 go list -tags=race"; do
@@ -96,6 +99,8 @@ for spec in \
 	list "$label" "$ignored" "$work/ignored.abs" ${spec#*|}
 	echo "orphans: listed the files built for $label"
 done
+list "$hostos/$hostarch (this machine)" "$built" "$work/here.abs" go list
+list "$hostos/$hostarch with -race (local tests)" "$built" "$work/here.abs" go list -tags=race
 
 # go list prints absolute paths; the paths of Git are relative to the root.
 to_relative() {
@@ -110,6 +115,7 @@ to_relative() {
 	done
 }
 to_relative <"$work/built.abs" | LC_ALL=C sort -u >"$work/built"
+to_relative <"$work/here.abs" | LC_ALL=C sort -u >"$work/here"
 to_relative <"$work/ignored.abs" | LC_ALL=C sort -u >"$work/ignored"
 
 printf '%s\n' "$exceptions" | sed '/^$/d' | LC_ALL=C sort -u >"$work/exceptions"
@@ -120,15 +126,17 @@ LC_ALL=C comm -13 "$work/orphans" "$work/exceptions" >"$work/stale"
 
 rc=0
 if [ -s "$work/unexpected" ]; then
-	echo "orphans: these Go files are built by none of the checked platforms, so no step compiles, lints or tests them:" >&2
+	echo "orphans: these Go files are built by none of the checked Linux platforms:" >&2
 	while IFS= read -r f; do
-		if grep -qxF -- "$f" "$work/ignored"; then
+		if grep -qxF -- "$f" "$work/here"; then
+			echo "  $f (only this machine, $hostos/$hostarch, builds it)" >&2
+		elif grep -qxF -- "$f" "$work/ignored"; then
 			echo "  $f (a build constraint excludes it on every checked platform)" >&2
 		else
 			echo "  $f (go list ./... does not see its folder)" >&2
 		fi
 	done <"$work/unexpected"
-	echo "orphans: the product runs only on Linux (D-0027): build each file for Linux or this machine, or remove it" >&2
+	echo "orphans: the product runs only on Linux (D-0027): build each file for Linux, or remove it" >&2
 	rc=1
 fi
 if [ -s "$work/stale" ]; then
@@ -143,4 +151,4 @@ if [ -s "$work/exceptions" ]; then
 	echo "orphans: built by no checked platform, accepted until their task is done:"
 	sed 's/^/  /' "$work/exceptions"
 fi
-echo "orphans: every other Go file is built for a checked platform ($(wc -l <"$work/versioned" | tr -d ' ') files)"
+echo "orphans: every other Go file is built for a checked Linux platform ($(wc -l <"$work/versioned" | tr -d ' ') files)"

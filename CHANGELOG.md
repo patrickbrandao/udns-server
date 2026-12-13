@@ -78,6 +78,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `make hooks` again in existing clones); the hook checks every commit that the remote does not have, oldest first,
   not only the last one; a `go.work` that Git ignores no longer reaches the check; a failing case of
   `test/check/selftest.sh` keeps its whole output in a file.
+- Local verification: `make check` runs from start to end on a Linux machine too, and a Go file that only macOS builds
+  (`*_darwin.go`, `//go:build !linux`) is refused on macOS too.
 
 ### Fixed
 

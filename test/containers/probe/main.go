@@ -163,8 +163,8 @@ func scan(e env, names []string) []record {
 	for _, f := range cgroupFiles {
 		recs = append(recs, cgroupRecord(e.cgroup, f))
 	}
-	recs = append(recs, mqueueRecord())
-	recs = append(recs, sysvRecords()...)
+	recs = append(recs, mqueueRecord(linuxIPC.mqueue))
+	recs = append(recs, sysvRecords(linuxIPC.sysv)...)
 
 	mounts := readMounts(filepath.Join(e.proc, "self", "mountinfo"))
 	writes := walkWrites(e.root, skipWalk, maxEntries)

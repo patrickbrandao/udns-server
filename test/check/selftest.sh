@@ -1,7 +1,7 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052 and 060), and that the pre-push
-# hook checks exactly the pushed commits. The cases of the containers step are in
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060 and 065), and that the
+# pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, which also runs alone.
 #
 # Usage:
@@ -34,6 +34,7 @@ fmt|a file not formatted by gofmt fails [fmt]
 tidy|go.mod not tidy fails [tidy]
 orphan-tag|a file behind //go:build integration, with compile and lint errors, fails [orphans]
 orphan-os|a *_freebsd.go file in a folder of its own fails [orphans]
+orphan-other|a file for every system but Linux (//go:build !linux), next to its *_linux.go, fails [orphans] on macOS, which builds it, as on Linux
 orphan-stale|an exception of scripts/check-go-files.sh that is no longer needed fails [orphans]
 ignored|a file that Git ignores in web/src/pages/logs/ fails [ignored]; with an exception by path the step passes; tool folders and output names at any depth (coverage/, .cache/, node_modules/, *.test, coverage.out, *~) fail too, .DS_Store passes
 compile-arm64|a compilation error only on linux/arm64 fails [compile]
@@ -382,6 +383,32 @@ package zzfreebsd
 func Broken() int { return undefinedSymbol }
 EOF
 	expect_fail "*_freebsd.go in a folder of its own" orphans "internal/zzfreebsd/sock_freebsd.go"
+}
+
+# The usual pair: without the step, the file for the other systems passes make check on macOS,
+# where the local lint and tests build it, and nothing checks it on a Linux machine (task 065).
+case_orphan_other() {
+	zz_doc
+	cat >internal/zzselftest/sock_linux.go <<'EOF'
+package zzselftest
+
+// System names the system of the sockets.
+func System() string { return "linux" }
+EOF
+	cat >internal/zzselftest/sock_other.go <<'EOF'
+//go:build !linux
+
+package zzselftest
+
+// System names the system of the sockets.
+func System() string { return "other" }
+EOF
+	if [ "$(go env GOOS)" = linux ]; then
+		reason="a build constraint excludes it"
+	else
+		reason="only this machine, "
+	fi
+	expect_fail "file behind //go:build !linux" orphans "internal/zzselftest/sock_other.go ($reason"
 }
 
 case_orphan_stale() {

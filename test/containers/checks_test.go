@@ -2024,8 +2024,11 @@ func probeProblems(recs []record, peers []string, l limits, cgroup2 bool) []stri
 	if r := find(recs, "write", "/data/config.yaml"); r.Check == "" {
 		p = append(p, "the probe did not try /data/config.yaml")
 	}
+	// A probe built without its checks of Linux says "not tested", which proves nothing.
 	if r := find(recs, "mqueue", ""); r.OK || r.Check == "" {
 		p = append(p, fmt.Sprintf("a POSIX message queue could be created (%s)", r.Detail))
+	} else if strings.HasPrefix(r.Detail, "not tested") {
+		p = append(p, "the probe did not try to create a POSIX message queue")
 	}
 	for _, call := range []string{"shmget", "msgget", "semget"} {
 		if r := find(recs, "sysv", call); r.OK || r.Check == "" {

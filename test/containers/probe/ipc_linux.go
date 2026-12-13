@@ -7,9 +7,14 @@ import (
 	"unsafe"
 )
 
-// mqueueRecord tries to create a POSIX message queue with mq_open(2), as a program would
+func init() {
+	linuxIPC.mqueue = createMqueue
+	linuxIPC.sysv = createSysv
+}
+
+// createMqueue tries to create a POSIX message queue with mq_open(2), as a program would
 // without /dev/mqueue, and removes it at once.
-func mqueueRecord() record {
+func createMqueue() record {
 	name, err := syscall.BytePtrFromString(fmt.Sprintf("udns-probe-%d", os.Getpid()))
 	if err != nil {
 		return record{Check: "mqueue", Detail: err.Error()}
@@ -35,9 +40,9 @@ const (
 	ipcRmid    = 0
 )
 
-// sysvRecords tries to create System V shared memory, a message queue and a semaphore set
+// createSysv tries to create System V shared memory, a message queue and a semaphore set
 // (shmget, msgget and semget with IPC_PRIVATE), and removes what it created.
-func sysvRecords() []record {
+func createSysv() []record {
 	type call struct {
 		name   string
 		get    func() (uintptr, syscall.Errno)

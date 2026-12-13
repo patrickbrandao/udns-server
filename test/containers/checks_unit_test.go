@@ -790,6 +790,7 @@ func TestProbeProblems(t *testing.T) {
 		"no /data":       set("write", "/data", func(r *record) { r.OK = false }),
 		"walk stopped":   add(record{Check: "walk", Detail: "stopped"}),
 		"message queue":  set("mqueue", "", func(r *record) { r.OK = true }),
+		"no mqueue test": set("mqueue", "", func(r *record) { r.Detail = "not tested: Linux only" }),
 		"shared memory":  set("sysv", "shmget", func(r *record) { r.OK = true }),
 		"semaphores":     set("sysv", "semget", func(r *record) { r.OK = true }),
 		"exec in /tmp":   set("exec", "/tmp", func(r *record) { r.OK = true }),

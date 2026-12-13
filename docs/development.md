@@ -5,11 +5,14 @@ a Git hook runs it on every commit of a push before it is sent.
 
 ## Requirements
 
+macOS or Linux, with:
+
 - Go, at the version in `go.mod` (an older Go downloads it on its own through `GOTOOLCHAIN=auto`)
 - Node.js and npm, once the web interface exists in `web/`
 - Docker, running, with BuildKit (`docker buildx`): `make check` runs the Go tests on Linux in a container and builds
   the test stage of the image, and `make check-full` builds the image and starts the development group. Without
-  Docker the check fails; it is never skipped
+  Docker the check fails; it is never skipped. On Linux, your user must reach the Docker engine (the `docker` group, or
+  root)
 - Google Chrome, for `make check-full` (or `CHROME_PATH` pointing to Chrome or Chromium)
 - Git and network access: Go modules, npm packages, the Linux test image (first use only) and the vulnerability
   databases are downloaded; the `image-test` step also downloads, when the build cache of Docker is cold, the base
@@ -59,7 +62,7 @@ reads the `Makefile`, which takes their standard output for itself. To keep it i
 |---|---|
 | `fmt` | gofmt on every Go file that Git would version |
 | `tidy` | `go mod tidy -diff`: `go.mod` and `go.sum` must already be tidy |
-| `orphans` | every Go file that Git would version is built by one of the platforms that the other steps build: this machine (with and without the race tag), Linux amd64 and arm64, with their tests. A file that none of them builds, such as one behind `//go:build integration` or named `*_freebsd.go`, would never be compiled, linted or tested; the step lists it. See below |
+| `orphans` | every Go file that Git would version is built by one of the Linux platforms that the other steps build: amd64 and arm64, with their tests, with and without the race tag. A file that none of them builds, such as one behind `//go:build integration` or `!linux`, or named `*_freebsd.go` or `*_darwin.go`, would never be compiled, linted or tested on a Linux machine; the step lists it. See below |
 | `ignored` | no file that Git ignores is in `cmd/`, `internal/`, `web/src/` or `test/`, other than `.DS_Store`: `git add -A` would leave it out without a word. See below |
 | `web-format` | `npm run format:check` (Prettier) |
 | `web-lint` | `npm run lint` (ESLint) |
@@ -185,11 +188,17 @@ A commit that removes a step from the list is not a change from outside: only
 ### Go files built by no checked platform
 
 `scripts/check-go-files.sh` lists, with `go list ./...`, the Go files of every package and of its tests for each
-platform that the steps build: this machine with its default cgo setting and with the race tag (local tests),
-`linux/amd64` and `linux/arm64` without cgo (`compile`, `lint`, `build`), and Linux on the architecture of this machine
-with cgo and the race tag (the Linux tests, in a container on the architecture of the Docker engine). A Go file that
-Git would version and that is in none of these lists fails the step, which says whether a build constraint excludes
-it everywhere or `go list ./...` does not see its folder (`testdata`, names starting with `.` or `_`, a nested module).
+platform that the steps build on every machine: `linux/amd64` and `linux/arm64` without cgo (`compile`, `lint`,
+`build`), and Linux on the architecture of this machine with cgo and the race tag (the Linux tests, in a container on
+the architecture of the Docker engine). A Go file that Git would version and that is in none of these lists fails the
+step, which says whether only this machine builds it, a build constraint excludes it everywhere or `go list ./...` does
+not see its folder (`testdata`, names starting with `.` or `_`, a nested module).
+
+A file that only macOS builds (`*_darwin.go`, or the `*_other.go` behind `//go:build !linux` that often goes with a
+`*_linux.go`) fails on macOS too, although the local lint and tests build it there: on a Linux machine no step would,
+and the product runs only on Linux (D-0027). When code for Linux has to compile on macOS for the local tests, put what
+the other systems do in a file without a build constraint, and let the `*_linux.go` file replace it: in
+`test/containers/probe`, `ipc.go` says that the checks did not run unless `ipc_linux.go` set them.
 
 The script holds a short list of exceptions: files that no checked platform builds, each with its reason, accepted
 only until the task that removes them is done. Today the list is empty. An exception that is no longer needed (the file is built
@@ -489,8 +498,9 @@ pinned in `web/package-lock.json`.
   does not work, so rename the folder. Otherwise move the file out of the repository or delete it.
 - **test** or **test-linux**, with `UNKNOWN` skipped tests: make the test run there; when it cannot, add an entry to
   `scripts/test-skips.txt` with the reason. For an entry whose test did not skip, remove the run from the entry.
-- **orphans:** build the file for Linux or for this machine, or remove it. A file meant for another system has no
-  place in the repository: the product runs only on Linux (D-0027).
+- **orphans:** build the file for Linux, or remove it. A file meant for another system has no place in the repository:
+  the product runs only on Linux (D-0027). See [above](#go-files-built-by-no-checked-platform) for a `*_linux.go` file
+  whose package must also compile on macOS.
 - **image-test:** the output of the build is printed. A test that passes in `test` and fails here usually reads a file
   that `.dockerignore` or the `COPY` lines of the `Dockerfile` leave out: read it from `testdata/` in its package, or
   add the file to the build context in the task that changes those files.
