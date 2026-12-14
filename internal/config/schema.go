@@ -22,6 +22,15 @@ const (
 	ProfileContainer
 )
 
+// String returns the name of the set of defaults, as shown to the operator: "host" or
+// "image".
+func (p Profile) String() string {
+	if p == ProfileContainer {
+		return "image"
+	}
+	return "host"
+}
+
 // DefaultPath returns the configuration file read when neither --config nor
 // UDNS_CONFIG is given.
 func (p Profile) DefaultPath() string {
@@ -351,6 +360,8 @@ var fields = []field{
 	listenField("dns.listen", "UDNS_DNS_LISTEN", func(d defaults) string { return d.pick(":53", ":2053") },
 		func(c *Config) *string { return &c.DNS.Listen }),
 	intField("dns.rate_limit", "UDNS_DNS_RATE_LIMIT", "20", 0, 1000000, func(c *Config) *int { return &c.DNS.RateLimit }),
+	intField("dns.rate_limit_network", "UDNS_DNS_RATE_LIMIT_NETWORK", "200", 0, 1000000,
+		func(c *Config) *int { return &c.DNS.RateLimitNetwork }),
 	prefixListField("dns.rate_limit_exempt", "UDNS_DNS_RATE_LIMIT_EXEMPT",
 		func(c *Config) *[]netip.Prefix { return &c.DNS.RateLimitExempt }),
 

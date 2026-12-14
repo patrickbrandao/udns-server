@@ -13,8 +13,20 @@ authentication: keep it on the loopback address, or restrict it in the firewall.
 `metrics.listen` is reachable from other machines. An empty `metrics.listen` turns the endpoint off, and with it
 `udns-server healthcheck`.
 
-The server is ready once it has started, and stops being ready as soon as it begins to shut down. Later versions will
-also wait for the DNS service to answer with a complete copy of the zones.
+The server is ready once the zones are in memory and its ports are open, and stops being ready as soon as it begins to
+shut down. The endpoint itself opens first, so that both paths answer while the zones are read.
+
+After a disk error, the database may refuse every change until the server restarts ([Storage](storage.md#durability)).
+DNS queries are still answered from memory, so the server is still ready, with the code 200, and the answer of `/readyz`
+has one more line:
+
+```text
+ready
+writes stopped: the database accepts no changes until the server restarts; see the service log
+```
+
+A restart by itself helps only when the disk is good again, so `healthcheck` passes in this state: watch
+`udns_database_writes_stopped`.
 
 `udns-server healthcheck` asks `/readyz` and exits with 0 or 1; see [Command line](cli.md#healthcheck).
 
@@ -39,6 +51,7 @@ as U+FFFD (`�`).
 |---|---|---|
 | `udns_build_info{version,commit,go}` | gauge | always 1; the labels identify the binary |
 | `udns_ready` | gauge | 1 when `/readyz` answers ready, 0 otherwise |
+| `udns_database_writes_stopped` | gauge | 1 when the database refuses every change until the server restarts, 0 otherwise |
 | `udns_process_start_time_seconds` | gauge | start time, in seconds since the Unix epoch |
 | `udns_process_cpu_seconds_total` | counter | user and system CPU time, in seconds |
 | `udns_process_resident_memory_bytes` | gauge | resident memory, in bytes (Linux only) |
@@ -48,6 +61,18 @@ as U+FFFD (`�`).
 | `udns_go_memory_bytes` | gauge | memory mapped by the Go runtime, in bytes |
 | `udns_go_heap_objects_bytes` | gauge | memory of live and not yet freed heap objects, in bytes |
 | `udns_go_gc_cycles_total` | counter | completed garbage collection cycles |
+
+### DNS service
+
+[DNS protocol](dns.md#limits-against-abuse) has the limits that these metrics count. They are absent when `dns.listen`
+is empty.
+
+| Metric | Type | Content |
+|---|---|---|
+| `udns_dns_tcp_connections` | gauge | open TCP connections |
+| `udns_dns_tcp_connections_refused_total` | counter | TCP connections closed at once, because their source had too many |
+| `udns_dns_tcp_connections_evicted_total` | counter | TCP connections closed to make room for another one, or for its memory |
+| `udns_dns_limited_answers_total{action}` | counter | answers over UDP above the limits for a network: `truncated`, sent without records and with `TC`, or `dropped`, not sent |
 
 ### Logs
 
@@ -67,5 +92,5 @@ The queues and destinations are described in [Logging](logging.md). `queue` is `
 
 A growing `dropped` or `failed` count means that a destination is too slow or unreachable.
 
-Metrics for DNS queries, synchronization, edits, signatures, the certificate and backups are added with each of those
-parts.
+Metrics for the number and the time of DNS queries, synchronization, edits, signatures, the certificate and backups are
+added in later versions.

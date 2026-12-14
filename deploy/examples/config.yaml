@@ -36,7 +36,9 @@ dns:
   # Identical responses per second and source network (IPv4 /24, IPv6 /56)
   # before responses are limited; 0 turns the limit off.
   rate_limit: 20
-  # Source networks exempt from the limit, as IP addresses or CIDR networks.
+  # Responses per second and source network, identical or not; 0 turns the limit off.
+  rate_limit_network: 200
+  # Source networks exempt from both limits, as IP addresses or CIDR networks.
   rate_limit_exempt: []
   #   - 192.0.2.0/24
 

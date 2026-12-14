@@ -17,6 +17,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/config"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
 )
 
 // Exit codes shared by every command (specs/016).
@@ -73,6 +74,10 @@ type system struct {
 	// listen opens a listening socket, as net.ListenConfig.Listen: ctx ends the wait,
 	// such as for the resolution of a host name.
 	listen func(ctx context.Context, network, address string) (net.Listener, error)
+	// openStore opens the database, as store.Open.
+	openStore func(ctx context.Context, dir string) (database, error)
+	// listenDNS opens the DNS service, as dnsserver.Listen.
+	listenDNS func(ctx context.Context, o dnsserver.Options) (*dnsserver.Listener, error)
 	// started, when not nil, is called by serve once it is ready, with the address of
 	// the metrics endpoint ("" when it is off).
 	started func(metricsAddr string)
@@ -104,6 +109,8 @@ func newSystem(stdout, stderr io.Writer) *system {
 			var lc net.ListenConfig
 			return lc.Listen(ctx, network, address)
 		},
+		openStore: openStore,
+		listenDNS: dnsserver.Listen,
 	}
 }
 

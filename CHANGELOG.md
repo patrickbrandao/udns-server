@@ -9,6 +9,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 - Contract of the HTTP API, `openapi.yaml`: every route, field, limit and error code, with examples and the least role
   of each route. No route answers yet. `docs/api.md` explains it, and `make check` verifies it (step `contract`).
+- `udns-server serve` opens the database and answers DNS queries from its zones on `dns.listen`, over UDP and TCP, without
+  DNSSEC. It is ready once the zones are in memory and the ports are open, finishes the answers in progress when it
+  stops, and does not start, with the reason, when the database or the port cannot be opened. `dns.rate_limit_network`
+  sets the limit of all the answers to a network. `/metrics` has the connections and the answers held back, and
+  `/readyz`, `/metrics` and the log say when a disk error has stopped the changes. A metrics endpoint that stops by itself
+  no longer ends the server.
+- `config check`, also with `--json`, and the `started` record say which set of defaults applies: the one of a host or
+  the one of the Docker image.
 
 ## [0.0.2] - 2026-12-14
 

@@ -23,7 +23,7 @@ func tableWithTabwriter(res configCheckResult) string {
 		file = "none (defaults and environment variables only)"
 	}
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintf(tw, "Configuration file: %s\n\n", file)
+	_, _ = fmt.Fprintf(tw, "Configuration file: %s\nDefaults: %s\n\n", file, profileNames[res.Defaults])
 	_, _ = fmt.Fprintf(tw, "KEY\tVALUE\tSOURCE\n")
 	for _, e := range res.Keys {
 		value := e.Value
@@ -50,7 +50,7 @@ func checkResult(t *testing.T, o config.Options) configCheckResult {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return configCheckResult{Valid: true, File: cfg.Path, Warnings: cfg.Warnings(), Keys: cfg.Entries()}
+	return configCheckResult{Valid: true, File: cfg.Path, Defaults: o.Profile.String(), Warnings: cfg.Warnings(), Keys: cfg.Entries()}
 }
 
 func options(path string, profile config.Profile, vars map[string]string) config.Options {

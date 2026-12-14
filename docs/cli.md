@@ -48,11 +48,37 @@ invalid configuration: UDNS_CONFIG: the path of the configuration file holds a c
 udns-server serve [--config <file>]
 ```
 
-Starts the server in the foreground. It reads and validates the configuration, starts the logs, opens the metrics and
-health endpoint on `metrics.listen`, and logs a `started` record with the version, the configuration file and the
-metrics address. An invalid configuration, a log destination that cannot be opened, or a metrics address already in
-use stops it at once with exit code 1 and a message on the standard error; an unknown option or an extra argument
-stops it with exit code 2 and the usage. A failure of the start is one even when `SIGTERM` or `SIGINT` arrived while
+Starts the server in the foreground, in this order:
+
+1. reads and validates the configuration, and starts the logs;
+2. opens the metrics and health endpoint on `metrics.listen`: from here on, `/readyz` answers `not ready`;
+3. opens the [database](storage.md) in `data_dir`, and reads the zones into memory;
+4. opens the [DNS service](dns.md) on `dns.listen`, over UDP and TCP;
+5. is ready, and logs a `started` record.
+
+An empty `metrics.listen` or `dns.listen` leaves that service off. The fields of `started` say what is running:
+
+| Field | Content |
+|---|---|
+| `version`, `commit` | the binary |
+| `config` | the configuration file read, or empty |
+| `defaults` | the set of [defaults](configuration.md) that applies: `host`, or `image` in the Docker image |
+| `dns` | the addresses of the DNS service, separated by commas; empty when it is off |
+| `metrics` | the address of the metrics endpoint; empty when it is off |
+| `pid` | the process |
+
+An invalid configuration, a log destination that cannot be opened, an address already in use, a database that is
+damaged or in use by another process, or a master key that is missing or is not the one of the database stops the
+server at once, with exit code 1 and a message on the standard error. What had already started is closed. An unknown
+option or an extra argument stops it with exit code 2 and the usage. The message, and the `error` record with the same
+text, name the key to look at, never its value:
+
+```text
+udns-server serve: cannot start the DNS service: dns.listen: listen udp4: bind: address already in use
+udns-server serve: cannot open the database: data_dir: the master key is missing: udns.db has data and master.key is not there; restore the key file that goes with this database. No data was changed
+```
+
+A failure of the start is one even when `SIGTERM` or `SIGINT` arrived while
 the server was starting: the exit code, the message and, once the logs are up, the `error` record are the same. That
 message is the only report of a failed start, so the server waits up to 5 seconds for a slow standard error to take
 it, such as a journal that catches up or a pipe reader that comes back late. `SIGTERM` or `SIGINT` cuts that wait
@@ -63,7 +89,12 @@ wait, for up to 5 seconds, and the records lost are then reported as on shutdown
 With the standard output and the standard error both stuck, a failed start ends in about 5 seconds, or about
 5.7 seconds when the logs had started (measured: 5.0 and 5.7 seconds).
 
-Configuration warnings, such as a missing `backup.key`, are logged as `warn` records and do not stop the server.
+Configuration warnings, such as a missing `backup.key`, and what the database finds when it opens, such as a file that
+other users could read, are logged as `warn` records and do not stop the server.
+
+While the server runs, a failure of one service does not stop the others: if the metrics endpoint stops by itself, the
+log has an `error` record, `the metrics endpoint stopped`, and DNS queries go on being answered. The same is so when the
+disk fails and the database stops taking changes: see [Storage](storage.md#durability).
 
 | Signal | Effect |
 |---|---|
@@ -94,7 +125,7 @@ Linux, even with a small configuration file, whose reading is short. In every ca
 keeps its limits, and there is no reload after `stopping`.
 
 `SIGTERM` or `SIGINT` that arrives while the server is still starting ends every wait of the start, such as the
-lookup of a host name in `metrics.listen` on a DNS server that does not answer: the server does not log `started`,
+reading of the zones, or the lookup of a host name in `metrics.listen` on a DNS server that does not answer: the server does not log `started`,
 logs `stopping` and `stopped` once its logs are up, and ends with exit code 0, as a shutdown requested while running,
 within the same limits. Exit code 0 means that the start was interrupted by the request, or had not failed; a start
 that failed for a reason of its own, such as a metrics address already in use, ends with exit code 1, as above.
@@ -102,8 +133,17 @@ that failed for a reason of its own, such as a metrics address already in use, e
 still running make a single new reload after it, and never delay a `SIGTERM` or `SIGINT`: a shutdown request is
 handled as soon as the reading of the configuration under way ends, and that reading is dropped.
 
-On `SIGTERM` or `SIGINT`, the server reports itself not ready, stops the metrics endpoint, logs `stopping` and
-`stopped`, and writes the log records still queued for up to 5 seconds. A log destination that is stuck, such as a
+On `SIGTERM` or `SIGINT`, the server:
+
+1. logs `stopping` and reports itself not ready;
+2. stops receiving in every service at the same time, and finishes the answers in progress, for up to 2 seconds. Over
+   TCP, it waits in that time for the clients to take their answers. A service that needs longer is closed as it is,
+   and the log has a `warn` record;
+3. closes the database, for up to 1 second. If the disk takes longer, the process ends without it, the log has a `warn`
+   record, and nothing confirmed is lost: the next start recovers the database, as after a crash;
+4. logs `stopped`, and writes the log records still queued for up to 5 seconds.
+
+A log destination that is stuck, such as a
 standard output that nobody reads, cannot delay the shutdown past that limit: its remaining records are dropped and
 counted. Shutdown ends with exit code 0.
 
@@ -133,10 +173,10 @@ no record was lost.
 Messages on the standard error during the shutdown are best effort. When the standard error is stuck too, as with
 `serve 2>&1 | ...` and a reader that stops reading, the server waits at most 0.5 seconds for its message and ends
 without it: the shutdown still ends in about 5.7 seconds (5 for the logs, 0.2 for the destinations that stay blocked
-to give up, and 0.5 for the message), with exit code 0. A request to the metrics endpoint still open at that moment
-adds up to 2 seconds to finish it, for about 7.7 seconds in all (measured: 5.70 and 7.72 seconds). If the shutdown
-ever took longer than 9.5 seconds, the process would end at once with exit code 1, waiting at most 0.25 seconds for
-its message, so always within 10 seconds.
+to give up, and 0.5 for the message), with exit code 0. A DNS answer or a request to the metrics endpoint still in
+progress at that moment adds up to 2 seconds, and a disk that does not answer 1 more, for about 8.7 seconds in all. If
+the shutdown ever took longer than 9.5 seconds, also when it was requested during the start, the process would end at
+once with exit code 1, waiting at most 0.25 seconds for its message, so always within 10 seconds.
 
 The server ignores `SIGPIPE`. When the reader of its standard output or standard error goes away, such as
 `serve | head -1`, the writes fail, the records sent to that output are lost, counted in
@@ -168,11 +208,13 @@ Validates the configuration and shows every key with its value and where the val
 `file <file:line:column>`, with the line and column of the key, or `env <variable>`. Secrets are always shown as
 `[redacted]`, and an empty value as `""`. Warnings follow the table. The columns are aligned on the widest value of
 up to 80 characters: a longer value, such as a long list of addresses, is written whole on its line, with its source
-after it, and leaves the other lines as they are.
+after it, and leaves the other lines as they are. `Defaults` says which set of defaults applies: `host installation`, or
+`Docker image` when the file `/.udns-server-image` exists.
 
 ```console
 $ udns-server config check --config /etc/udns/server/config.yaml
 Configuration file: /etc/udns/server/config.yaml
+Defaults: host installation
 
 KEY                         VALUE                      SOURCE
 server.name                 ns1.example.net            file /etc/udns/server/config.yaml:3:3
@@ -206,6 +248,7 @@ With `--json`, the result is one line of JSON on the standard output, valid or n
 {
   "valid": true,
   "file": "/etc/udns/server/config.yaml",
+  "defaults": "host",
   "problems": [],
   "omitted": 0,
   "warnings": ["backup.key is not set: there are no automatic backups"],
@@ -220,6 +263,7 @@ With `--json`, the result is one line of JSON on the standard output, valid or n
 |---|---|
 | `valid` | whether the configuration is valid |
 | `file` | the configuration file read; when invalid, the file looked for; `""` when no file was read |
+| `defaults` | the set of defaults that applies, valid or not: `host` or `image` |
 | `problems` | each problem as `where`, `key` and `message`; empty when valid |
 | `omitted` | problems found beyond the first 50, not listed |
 | `warnings` | warnings, as text; empty when invalid |

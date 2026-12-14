@@ -3,8 +3,8 @@
 Each server keeps everything that must survive a restart in one SQLite database, in its data folder (`data_dir`). There
 is no external database. DNS answers come from memory and never read it.
 
-This page describes the storage engine. `udns-server serve` does not open the database yet: it will once zones are
-answered from it.
+`udns-server serve` opens the database when it starts, and does not start without it: the message says the
+reason. The API, the web interface and the other ways to change zones come in later versions.
 
 ## Files
 
@@ -48,7 +48,9 @@ whether the change is on disk:
 - the error says `the result of the write is unknown until the server restarts`;
 - from then on the server refuses every write with `the database accepts no writes until the server restarts`, followed
   by the cause. These writes change nothing;
-- reading goes on and does not show the change.
+- reading goes on and does not show the change, and DNS queries are still answered;
+- within about a second, the log has an `error` record, `the database stopped taking changes`, with the cause; `/readyz`
+  says `writes stopped`, still with the code 200; and the metric `udns_database_writes_stopped` is 1.
 
 Check the disk and the system log, then restart the server. After the restart the change is there whole or not at all:
 look before making it again.

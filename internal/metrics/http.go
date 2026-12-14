@@ -10,11 +10,12 @@ import (
 // Health holds the state reported by /healthz and /readyz. The zero value is alive and
 // not ready. Its methods are safe for concurrent use.
 type Health struct {
-	ready atomic.Bool
+	ready         atomic.Bool
+	writesStopped atomic.Bool
 }
 
-// SetReady sets whether the server is ready to answer. The server sets it once it has
-// started, and clears it when it begins to shut down.
+// SetReady sets whether the server is ready to answer. The server sets it once the zones
+// are in memory and the ports are open, and clears it when it begins to shut down.
 func (h *Health) SetReady(ready bool) {
 	h.ready.Store(ready)
 }
@@ -24,14 +25,31 @@ func (h *Health) Ready() bool {
 	return h.ready.Load()
 }
 
-// Collect writes udns_ready.
+// SetWritesStopped sets whether the database refuses every change until the server
+// restarts (specs/007). The server goes on answering from memory, so it is still ready.
+func (h *Health) SetWritesStopped(stopped bool) {
+	h.writesStopped.Store(stopped)
+}
+
+// WritesStopped reports whether the database refuses every change.
+func (h *Health) WritesStopped() bool {
+	return h.writesStopped.Load()
+}
+
+// Collect writes udns_ready and udns_database_writes_stopped.
 func (h *Health) Collect(w *Writer) {
 	w.Family("udns_ready", "Whether the server is ready to answer (1) or not (0), as reported by /readyz.", Gauge)
-	v := 0.0
-	if h.Ready() {
-		v = 1
+	w.Sample(boolValue(h.Ready()))
+	w.Family("udns_database_writes_stopped",
+		"Whether the database refuses every change until the server restarts (1) or not (0), after a disk error.", Gauge)
+	w.Sample(boolValue(h.WritesStopped()))
+}
+
+func boolValue(b bool) float64 {
+	if b {
+		return 1
 	}
-	w.Sample(v)
+	return 0
 }
 
 // Paths served by Handler.
@@ -46,13 +64,16 @@ const (
 	BodyOK       = "ok"
 	BodyReady    = "ready"
 	BodyNotReady = "not ready"
+	// BodyWritesStopped is a second line of /readyz, after either of the two above.
+	BodyWritesStopped = "writes stopped: the database accepts no changes until the server restarts; see the service log"
 )
 
 // Handler serves the metrics of reg at /metrics, and the state of health at /healthz
 // and /readyz:
 //
 //   - /healthz answers 200 while the process is running;
-//   - /readyz answers 200 when the server is ready, and 503 otherwise.
+//   - /readyz answers 200 when the server is ready, and 503 otherwise. A second line says
+//     when the database refuses changes, which alone does not make the server not ready.
 //
 // Only GET and HEAD are accepted. Any other path answers 404.
 func Handler(reg *Registry, health *Health) http.Handler {
@@ -81,11 +102,14 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case PathHealthz:
 		writeText(w, r, http.StatusOK, BodyOK)
 	case PathReadyz:
+		status, body := http.StatusServiceUnavailable, BodyNotReady
 		if h.health.Ready() {
-			writeText(w, r, http.StatusOK, BodyReady)
-		} else {
-			writeText(w, r, http.StatusServiceUnavailable, BodyNotReady)
+			status, body = http.StatusOK, BodyReady
 		}
+		if h.health.WritesStopped() {
+			body += "\n" + BodyWritesStopped
+		}
+		writeText(w, r, status, body)
 	default:
 		h.serveMetrics(w, r)
 	}

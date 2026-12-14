@@ -207,7 +207,8 @@ Defaults marked "image" apply in the Docker image.
 | `data_dir` | `UDNS_DATA_DIR` | `/var/lib/udns/server`; image: `/data` | database, master key, logs and local backups |
 | `dns.listen` | `UDNS_DNS_LISTEN` | `:53`; image: `:2053` | UDP and TCP address of the DNS service |
 | `dns.rate_limit` | `UDNS_DNS_RATE_LIMIT` | `20` | identical responses per second and network; `0` turns it off |
-| `dns.rate_limit_exempt` | `UDNS_DNS_RATE_LIMIT_EXEMPT` | empty | networks exempt from the limit |
+| `dns.rate_limit_network` | `UDNS_DNS_RATE_LIMIT_NETWORK` | `200` | responses per second and network, identical or not; `0` turns it off |
+| `dns.rate_limit_exempt` | `UDNS_DNS_RATE_LIMIT_EXEMPT` | empty | networks exempt from both limits |
 | `http.listen` | `UDNS_HTTP_LISTEN` | `:80`; image: `:2080` | HTTP address |
 | `http.trusted_proxies` | `UDNS_TRUSTED_PROXIES` | empty | proxies whose `X-Forwarded-*` headers are trusted |
 | `https.listen` | `UDNS_HTTPS_LISTEN` | `:443`; image: `:2443` | HTTPS address |

@@ -76,6 +76,13 @@ Compose reads; the `UDNS_*` prefix is kept for the variables that the server rea
 | `udns2` | 22053 | 22080 |
 | `udns3` | 32053 | 32080 |
 
+The servers start without zones, so each one answers `REFUSED` to every question:
+
+```console
+$ dig @127.0.0.1 -p 12053 www.example.com +noall +comments | grep status
+;; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 30921
+```
+
 HTTPS (2443) is not published: it starts only with a certificate. Synchronization (2054) stays on the internal
 network of the group. Metrics and health (2055) listen on `127.0.0.1` inside each container, where the health check
 reads them.

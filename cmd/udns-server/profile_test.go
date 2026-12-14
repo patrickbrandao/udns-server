@@ -86,11 +86,11 @@ func TestImageMarker(t *testing.T) {
 func TestRunProfileDefaults(t *testing.T) {
 	keys := []string{"data_dir", "dns.listen", "http.listen", "https.listen"}
 	for _, tt := range []struct {
-		name, marker string
-		want         []string
+		name, marker, text string
+		want               []string
 	}{
-		{"host", filepath.Join(t.TempDir(), "missing"), []string{"/var/lib/udns/server", ":53", ":80", ":443"}},
-		{"image", markerFile(t, imageMarkerText), []string{"/data", ":2053", ":2080", ":2443"}},
+		{"host", filepath.Join(t.TempDir(), "missing"), "host installation", []string{"/var/lib/udns/server", ":53", ":80", ":443"}},
+		{"image", markerFile(t, imageMarkerText), "Docker image", []string{"/data", ":2053", ":2080", ":2443"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			args := []string{"config", "check", "--json"}
@@ -107,11 +107,27 @@ func TestRunProfileDefaults(t *testing.T) {
 					t.Fatalf("exit code %d: %s", code, e.stderr.String())
 				}
 				res := decodeCheck(t, e.stdout.String())
+				if res.Defaults != tt.name {
+					t.Errorf("defaults %q, want %q", res.Defaults, tt.name)
+				}
 				for i, k := range keys {
 					if got := entry(t, res, k).Value; got != want[i] {
 						t.Errorf("%s = %v, want %s", k, got, want[i])
 					}
 				}
+			}
+
+			e := newTestEnv(t, nil)
+			e.sys.imageMarker = tt.marker
+			if code := runSystem(e.sys, args[:2]); code != exitOK || !strings.Contains(e.stdout.String(), "\nDefaults: "+tt.text+"\n") {
+				t.Errorf("exit code %d, stderr %q, text:\n%s", code, e.stderr.String(), e.stdout.String())
+			}
+
+			// An invalid configuration says it too: it may be why the file was not found.
+			e = newTestEnv(t, map[string]string{"UDNS_LOG_LEVEL": "loud"})
+			e.sys.imageMarker = tt.marker
+			if code := runSystem(e.sys, args); code != exitFailure || decodeCheck(t, e.stdout.String()).Defaults != tt.name {
+				t.Errorf("invalid configuration: exit code %d, %s", code, e.stdout.String())
 			}
 		})
 	}

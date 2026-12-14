@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	stdlog "log"
-	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -23,9 +21,12 @@ import (
 
 // Shutdown limits (specs/016: the process ends within 10 seconds of SIGTERM or SIGINT).
 const (
-	// httpShutdownTimeout bounds the wait for open requests to the metrics endpoint.
-	httpShutdownTimeout = 2 * time.Second
-	// shutdownLimit bounds the whole shutdown. It covers httpShutdownTimeout,
+	// listenersTimeout bounds the wait for the answers in progress, of all the services that
+	// receive requests together.
+	listenersTimeout = 2 * time.Second
+	// databaseTimeout bounds the wait for the database to close, after them.
+	databaseTimeout = time.Second
+	// shutdownLimit bounds the whole shutdown. It covers listenersTimeout, databaseTimeout,
 	// ulog.FlushTimeout and stderrWait with room to spare, and, with watchdogWait, ends
 	// the process before 10 seconds even if a step does not respect its own limit.
 	shutdownLimit = 9500 * time.Millisecond
@@ -53,6 +54,9 @@ const (
 	metricsMaxHeaderBytes    = 16 << 10
 )
 
+// writesCheckInterval is how often the server looks whether the database still takes changes.
+const writesCheckInterval = time.Second
+
 // reloadableKeys are the keys that SIGHUP applies without a restart (specs/016).
 // Today only log.level has an effect; certificates and trusted proxies take effect when
 // the HTTPS service and the API exist, and are listed so that changing them is not
@@ -73,8 +77,8 @@ func runServe(sys *system, args []string) int {
 	defer sigs.release()
 
 	fs := newFlagSet("serve", "[--config <file>]",
-		"Start the server in the foreground. It stops on SIGTERM or SIGINT, within 10 seconds,\n"+
-			"and reloads the log level on SIGHUP.")
+		"Start the server in the foreground: open the database and answer DNS queries.\n"+
+			"It stops on SIGTERM or SIGINT, within 10 seconds, and reloads the log level on SIGHUP.")
 	fs.bounded = true
 	fs.stop = sigs.ctx.Done()
 	path := fs.configFlag()
@@ -105,6 +109,15 @@ type server struct {
 	health metrics.Health
 	// sigs is the subscription to signals of runServe.
 	sigs *signals
+
+	// What startParts started.
+	registry    metrics.Registry
+	listeners   []listener
+	metrics     *http.Server // nil when metrics.listen is empty
+	metricsAddr string
+	metricsErr  <-chan error // receives the error when the metrics endpoint stops by itself
+	db          database
+	dnsAddrs    []string
 }
 
 // logLevel converts the configured log level to the level of the logger.
@@ -169,60 +182,69 @@ func (s *server) run(ctx context.Context) int {
 		s.logger.Warn("configuration warning", ulog.String("warning", w))
 	}
 
-	srv, addr, serveErr, err := s.startMetrics(ctx)
-	if err != nil && !interrupted(ctx, err) {
+	defer s.guardStart(ctx)()
+	if failed, err := s.startParts(ctx); failed != nil {
 		// A real failure, such as an address in use, is one even when a shutdown was
 		// requested meanwhile: the exit code, the message and the record say so (D-0053).
-		s.logger.Error("cannot start the metrics endpoint", ulog.String("error", err.Error()))
-		// The logs are written while the message waits for the standard error, not after
-		// it, so that a failed start with both outputs stuck ends after one wait, not two.
-		// A signal that ends the wait for the message still leaves the logs their own
-		// flush limit, well within the 10 seconds of a shutdown.
-		flushed := make(chan struct{})
+		reason := failed.key + ": " + s.reason(err)
+		s.logger.Error(failed.failure, ulog.String("error", reason))
+		// What had started stops, and the logs are written, while the message waits for the
+		// standard error, not after it, so that a failed start with both outputs stuck ends
+		// after one wait, not two. A signal that ends the wait for the message still leaves
+		// them their own limits, within the 10 seconds of a shutdown.
+		stopped := make(chan struct{})
 		go func() {
-			defer close(flushed)
+			defer close(stopped)
+			s.stop(base)
 			s.flushLogs(base)
 		}()
-		sys.startErrorf(ctx.Done(), "%s serve: cannot start the metrics endpoint: %v\n", programName, err)
-		<-flushed
+		sys.startErrorf(ctx.Done(), "%s serve: %s: %s\n", programName, failed.failure, reason)
+		<-stopped
 		return exitFailure
 	}
 
 	// A shutdown requested during the start, such as while the host name of
-	// metrics.listen was being resolved, skips the wait: err, if any, only says that
-	// the start was interrupted.
-	code := exitOK
+	// metrics.listen was being resolved, skips the wait.
 	sig := s.sigs.endStart()
 	if sig == nil {
 		s.health.SetReady(true)
 		v := currentVersion()
 		s.logger.Info("started", ulog.String("version", v.Version), ulog.String("commit", v.Commit),
-			ulog.String("config", s.cfg.Path), ulog.String("metrics", addr), ulog.Int("pid", os.Getpid()))
+			ulog.String("config", s.cfg.Path), ulog.String("defaults", s.opts.Profile.String()),
+			ulog.String("dns", strings.Join(s.dnsAddrs, ",")), ulog.String("metrics", s.metricsAddr),
+			ulog.Int("pid", os.Getpid()))
 		if sys.started != nil {
-			sys.started(addr)
+			sys.started(s.metricsAddr)
 		}
-		sig, code = s.wait(serveErr)
+		sig = s.wait()
 	}
-	if code == exitOK {
-		s.logger.Info("stopping", ulog.String("signal", signalName(sig)))
-	}
+	s.logger.Info("stopping", ulog.String("signal", signalName(sig)))
 
 	stopping := sys.now()
 	watchdog := startWatchdog(sys, sys.shutdownLimit)
 	defer watchdog.Stop()
 
-	s.health.SetReady(false)
-	if srv != nil {
-		hctx, cancel := context.WithTimeout(base, httpShutdownTimeout)
-		if err := srv.Shutdown(hctx); err != nil {
-			_ = srv.Close()
-		}
-		cancel()
-	}
+	s.stop(base)
 	s.logger.Info("stopped", ulog.Duration("shutdown_ms", sys.now().Sub(stopping)),
 		ulog.Duration("uptime_ms", sys.now().Sub(s.start)))
 	s.flushLogs(base)
-	return code
+	return exitOK
+}
+
+// guardStart starts the watchdog when a shutdown is requested during the start, so that a part
+// that takes no notice of it, such as a database on a disk that does not answer, does not
+// hold the process. The function that it returns ends the guard.
+func (s *server) guardStart(ctx context.Context) func() {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			defer startWatchdog(s.sys, s.sys.shutdownLimit).Stop()
+			<-done
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
 }
 
 // interrupted reports whether err only says that the start was interrupted by the
@@ -232,19 +254,26 @@ func interrupted(ctx context.Context, err error) bool {
 	return ctx.Err() != nil && errors.Is(err, context.Canceled)
 }
 
-// wait serves until SIGTERM or SIGINT, which it returns with exitOK, or until the
-// metrics endpoint stops, with exitFailure. It applies SIGHUP meanwhile. A shutdown
-// request comes first: one that is waiting when a SIGHUP is taken stops the server
-// without a reload, and one that arrives during the reading of the configuration
-// drops that reading, unapplied and unreported, and stops the server (task 047).
-func (s *server) wait(serveErr <-chan error) (os.Signal, int) {
+// wait serves until SIGTERM or SIGINT, which it returns. It applies SIGHUP meanwhile, and
+// looks whether the database still takes changes. A shutdown request comes first: one that
+// is waiting when a SIGHUP is taken stops the server without a reload, and one that arrives
+// during the reading of the configuration drops that reading, unapplied and unreported, and
+// stops the server (task 047).
+//
+// A metrics endpoint that stops by itself is reported, and the DNS service goes on: the
+// failure of a service never ends the answers (specs/001, RF-02).
+func (s *server) wait() os.Signal {
+	writes := time.NewTicker(writesCheckInterval)
+	defer writes.Stop()
 	for {
 		if sig, ok := s.stopRequested(); ok {
-			return sig, exitOK
+			return sig
 		}
 		select {
 		case sig := <-s.sigs.stop:
-			return sig, exitOK
+			return sig
+		case <-writes.C:
+			s.checkWrites()
 		case <-s.sigs.reload:
 			// The system may hand SIGHUP over before a SIGTERM or SIGINT sent just before
 			// it, such as by the order of their numbers: the request is looked for again
@@ -253,59 +282,18 @@ func (s *server) wait(serveErr <-chan error) (os.Signal, int) {
 				s.sys.hupTaken()
 			}
 			if sig, ok := s.stopRequested(); ok {
-				return sig, exitOK
+				return sig
 			}
 			cfg, err := s.sys.load(s.opts)
 			if sig, ok := s.stopRequested(); ok {
-				return sig, exitOK
+				return sig
 			}
 			s.reload(cfg, err)
-		case err := <-serveErr:
-			s.logger.Error("the metrics endpoint stopped", ulog.String("error", err.Error()))
-			s.sys.warnf(s.sys.stderrWait, "%s serve: the metrics endpoint stopped: %v\n", programName, err)
-			return nil, exitFailure
+		case err := <-s.metricsErr:
+			s.logger.Error("the metrics endpoint stopped; restart the server to have it back",
+				ulog.String("error", s.reason(err)))
 		}
 	}
-}
-
-// startMetrics opens the metrics and health endpoint, unless metrics.listen is empty.
-// It returns the server, the address it listens on and a channel that receives the
-// error if it stops serving. ctx ends the wait to open it, such as for the resolution
-// of a host name in metrics.listen; it does not end the requests.
-func (s *server) startMetrics(ctx context.Context) (*http.Server, string, <-chan error, error) {
-	if s.cfg.Metrics.Listen == "" {
-		return nil, "", nil, nil
-	}
-	reg := metrics.NewRegistry()
-	v := currentVersion()
-	reg.Register(
-		metrics.BuildInfo(v.Version, v.Commit),
-		metrics.ProcessCollector(s.start),
-		&s.health,
-		metrics.LogCollector(s.logger.Stats),
-	)
-
-	ln, err := s.sys.listen(ctx, "tcp", s.cfg.Metrics.Listen)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	srv := &http.Server{
-		Handler:           metrics.Handler(reg, &s.health),
-		ReadHeaderTimeout: metricsReadHeaderTimeout,
-		ReadTimeout:       metricsReadTimeout,
-		WriteTimeout:      metricsWriteTimeout,
-		IdleTimeout:       metricsIdleTimeout,
-		MaxHeaderBytes:    metricsMaxHeaderBytes,
-		ErrorLog:          stdlog.New(httpErrorLog{s.logger}, "", 0),
-		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
-	}
-	serveErr := make(chan error, 1)
-	go func() {
-		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
-			serveErr <- err
-		}
-	}()
-	return srv, ln.Addr().String(), serveErr, nil
 }
 
 // flushLogs writes the records still queued, for up to ulog.FlushTimeout. Then it

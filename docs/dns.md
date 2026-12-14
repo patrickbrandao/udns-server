@@ -1,8 +1,10 @@
 # DNS protocol
 
-The server has its own implementation of the DNS protocol. `serve` does not answer queries yet: this page describes how
-queries will be received and answered, how messages are read and written, and how records are written in text. It grows
-with each feature.
+The server has its own implementation of the DNS protocol. This page describes how queries are received and answered, how
+messages are read and written, and how records are written in text. It grows with each feature.
+
+`serve` answers with the zones of its [database](storage.md), kept in memory: a change is in the answers right after it is
+on disk, without a restart.
 
 ## Answers
 
@@ -114,8 +116,9 @@ identifier of each answer, because they may come in another order (RFC 7766).
 
 ## Limits against abuse
 
-Only the limit of equal answers can be changed, with `dns.rate_limit`, and `dns.rate_limit_exempt` has the networks
-without any limit over UDP.
+Only the limits of answers over UDP can be changed, with `dns.rate_limit` (equal answers) and `dns.rate_limit_network`
+(all answers), and `dns.rate_limit_exempt` has the networks without any limit over UDP. [Metrics](metrics.md#dns-service)
+count what the limits held back.
 
 ### Answers over UDP
 

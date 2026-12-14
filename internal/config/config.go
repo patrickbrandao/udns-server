@@ -50,7 +50,10 @@ type DNS struct {
 	// RateLimit is the number of identical responses per second and source network;
 	// 0 turns the limit off.
 	RateLimit int
-	// RateLimitExempt lists the source networks exempt from the limit.
+	// RateLimitNetwork is the number of responses, identical or not, per second and source
+	// network; 0 turns the limit off.
+	RateLimitNetwork int
+	// RateLimitExempt lists the source networks exempt from both limits.
 	RateLimitExempt []netip.Prefix
 }
 

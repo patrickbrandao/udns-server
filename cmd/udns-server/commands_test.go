@@ -87,7 +87,7 @@ func TestConfigCheckText(t *testing.T) {
 	}
 	out := e.stdout.String()
 	for _, want := range []string{
-		"Configuration file: none (defaults and environment variables only)\n",
+		"Configuration file: none (defaults and environment variables only)\nDefaults: host installation\n",
 		"KEY ", "VALUE ", "SOURCE\n",
 		"server.name ", "ns1.test ", "default\n",
 		"sync.group_secret ", "[redacted]", "env UDNS_SYNC_GROUP_SECRET\n",
@@ -125,7 +125,7 @@ func TestConfigCheckJSON(t *testing.T) {
 		t.Errorf("source of a secret file: %q", got.Source)
 	}
 	// Fields of the contract, in this order.
-	for _, field := range []string{`{"valid":true,"file":"","problems":[],"omitted":0,"warnings":[`, `"keys":[{"key":"server.name","env":"UDNS_SERVER_NAME","value":"ns1.test","source":"default","secret":false}`} {
+	for _, field := range []string{`{"valid":true,"file":"","defaults":"host","problems":[],"omitted":0,"warnings":[`, `"keys":[{"key":"server.name","env":"UDNS_SERVER_NAME","value":"ns1.test","source":"default","secret":false}`} {
 		if !strings.Contains(out, field) {
 			t.Errorf("JSON does not contain %s:\n%s", field, out)
 		}

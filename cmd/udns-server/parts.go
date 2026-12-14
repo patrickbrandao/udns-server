@@ -1,0 +1,238 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	stdlog "log"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/metrics"
+	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+// part is something that the server keeps open while it runs.
+type part struct {
+	// failure says what could not be done, when start fails, and key is the configuration
+	// key to look at.
+	failure, key string
+	// start opens the part. ctx ends the wait to open it, not the part. A part that receives
+	// requests adds itself to server.listeners.
+	start func(ctx context.Context) error
+}
+
+// parts returns the parts of the server, in the order in which they start. The server stops
+// in the opposite sense: what receives requests first, all at the same time, and then the
+// database (stop).
+func (s *server) parts() []part {
+	return []part{
+		// Before the others, so that /healthz and /readyz answer while the zones are read.
+		{"cannot start the metrics endpoint", "metrics.listen", s.startMetrics},
+		{"cannot open the database", "data_dir", s.openDatabase},
+		// After the database, what answers from it.
+		{"cannot start the DNS service", "dns.listen", s.startDNS},
+	}
+}
+
+// listener is a part that receives requests.
+type listener struct {
+	name string
+	// stop stops receiving, waits for the answers in progress until ctx ends, and then closes
+	// everything as it is and returns an error.
+	stop func(ctx context.Context) error
+}
+
+// database is what serve uses of store.Store.
+type database interface {
+	dnsserver.Source
+	Warnings() []string
+	WritesStopped() error
+	Close() error
+}
+
+// openStore opens the database, as store.Open.
+func openStore(ctx context.Context, dir string) (database, error) {
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		return nil, err // not db: a nil *store.Store is not a nil database
+	}
+	return db, nil
+}
+
+// startMetrics opens the metrics and health endpoint, unless metrics.listen is empty.
+// ctx ends the wait to open it, such as for the resolution of a host name in
+// metrics.listen; it does not end the requests.
+func (s *server) startMetrics(ctx context.Context) error {
+	v := currentVersion()
+	s.registry.Register(
+		metrics.BuildInfo(v.Version, v.Commit),
+		metrics.ProcessCollector(s.start),
+		&s.health,
+		metrics.LogCollector(s.logger.Stats),
+	)
+	if s.cfg.Metrics.Listen == "" {
+		return nil
+	}
+
+	ln, err := s.sys.listen(ctx, "tcp", s.cfg.Metrics.Listen)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Handler:           metrics.Handler(&s.registry, &s.health),
+		ReadHeaderTimeout: metricsReadHeaderTimeout,
+		ReadTimeout:       metricsReadTimeout,
+		WriteTimeout:      metricsWriteTimeout,
+		IdleTimeout:       metricsIdleTimeout,
+		MaxHeaderBytes:    metricsMaxHeaderBytes,
+		ErrorLog:          stdlog.New(httpErrorLog{s.logger}, "", 0),
+		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
+	}
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+		}
+	}()
+	s.metrics, s.metricsAddr, s.metricsErr = srv, ln.Addr().String(), serveErr
+	s.listeners = append(s.listeners, listener{"metrics endpoint", func(ctx context.Context) error {
+		err := srv.Shutdown(ctx)
+		if err != nil {
+			_ = srv.Close()
+		}
+		return err
+	}})
+	return nil
+}
+
+// openDatabase opens the database and reads the zones into memory.
+func (s *server) openDatabase(ctx context.Context) error {
+	db, err := s.sys.openStore(ctx, s.cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	s.db = db
+	for _, w := range db.Warnings() {
+		s.logger.Warn("database warning", ulog.String("warning", w))
+	}
+	return nil
+}
+
+// startDNS opens the DNS service, over UDP and TCP, unless dns.listen is empty.
+func (s *server) startDNS(ctx context.Context) error {
+	if s.cfg.DNS.Listen == "" {
+		return nil
+	}
+	l, err := s.sys.listenDNS(ctx, dnsserver.Options{
+		Address:          s.cfg.DNS.Listen,
+		Handler:          dnsserver.NewResponder(s.db, s.logger).Respond,
+		Logger:           s.logger,
+		RateLimit:        s.cfg.DNS.RateLimit,
+		RateLimitNetwork: s.cfg.DNS.RateLimitNetwork,
+		RateLimitExempt:  s.cfg.DNS.RateLimitExempt,
+	})
+	if err != nil {
+		return err
+	}
+	for _, a := range l.Addrs() {
+		s.dnsAddrs = append(s.dnsAddrs, a.String())
+	}
+	s.registry.Register(metrics.DNSCollector(l.Stats))
+	s.listeners = append(s.listeners, listener{"DNS service", l.Shutdown})
+	return nil
+}
+
+// startParts starts the parts, in order. It returns the one that failed, with the error, or
+// nil when the server may go on: all of them started, or a shutdown request cut the start of
+// one short.
+func (s *server) startParts(ctx context.Context) (*part, error) {
+	for _, p := range s.parts() {
+		if err := p.start(ctx); err != nil {
+			if interrupted(ctx, err) {
+				return nil, nil //nolint:nilnil // neither a failure nor a part that failed
+			}
+			return &p, err
+		}
+	}
+	return nil, nil //nolint:nilnil // neither a failure nor a part that failed
+}
+
+// stop stops what startParts started: the server is no longer ready, every listener stops
+// receiving and sends the answers in progress, and only then the database is closed. ctx
+// only has values: each step has a limit of its own.
+func (s *server) stop(ctx context.Context) {
+	s.health.SetReady(false)
+	lctx, cancel := context.WithTimeout(ctx, listenersTimeout)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, l := range s.listeners {
+		wg.Go(func() {
+			if err := l.stop(lctx); err != nil {
+				s.logger.Warn("a service did not finish its answers in time, and was closed", ulog.String("service", l.name),
+					ulog.String("error", s.reason(err)))
+			}
+		})
+	}
+	wg.Wait()
+	if s.db == nil {
+		return
+	}
+
+	// Close has no limit, and may have to wait for the disk. Without it, or with it half done,
+	// nothing is lost: the next start recovers the database, as after a crash.
+	closed := make(chan error, 1)
+	go func() { closed <- s.db.Close() }()
+	timer := time.NewTimer(databaseTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-closed:
+		if err != nil {
+			s.logger.Warn("the database was not closed well; the next start recovers it", ulog.String("error", s.reason(err)))
+		}
+	case <-timer.C:
+		s.logger.Warn("the database did not close in time; the next start recovers it")
+	}
+}
+
+// checkWrites tells, once, when the database stops taking changes (specs/007): in the log, in
+// /readyz and in the metrics. Queries go on being answered from memory.
+func (s *server) checkWrites() {
+	if s.db == nil || s.health.WritesStopped() {
+		return
+	}
+	if err := s.db.WritesStopped(); err != nil {
+		s.health.SetWritesStopped(true)
+		s.logger.Error("the database stopped taking changes; DNS queries are still answered; check the disk and "+
+			"restart the server", ulog.String("error", s.reason(err)))
+	}
+}
+
+// reason returns the text of an error of a part without the values of the configuration that
+// it repeats (D-0053): the address of a listener, a host name or the data folder. The message
+// names the key instead.
+func (s *server) reason(err error) string {
+	text := err.Error()
+	if dir, aerr := filepath.Abs(s.cfg.DataDir); aerr == nil {
+		text = strings.TrimPrefix(text, "data folder "+dir+": ")
+	}
+	if e, ok := errors.AsType[*fs.PathError](err); ok && filepath.IsAbs(e.Path) {
+		text = strings.Replace(text, e.Error(), e.Op+": "+e.Err.Error(), 1)
+	}
+	if e, ok := errors.AsType[*net.OpError](err); ok {
+		text = strings.Replace(text, e.Error(), e.Op+" "+e.Net+": "+e.Err.Error(), 1)
+	}
+	if e, ok := errors.AsType[*net.DNSError](err); ok {
+		text = strings.Replace(text, e.Error(), "lookup: "+e.Err, 1)
+	}
+	if e, ok := errors.AsType[*net.AddrError](err); ok {
+		text = strings.Replace(text, e.Error(), e.Err, 1)
+	}
+	return text
+}

@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
 )
 
 // syncBuffer is a bytes.Buffer safe for the concurrent writes of the logger and the
@@ -52,12 +56,18 @@ type testEnv struct {
 	// "notify SIGTERM,SIGINT", "stop SIGTERM,SIGINT" or "ignore SIGPIPE".
 	events []string
 	exits  []int
+	// dnsAddress is the address of the DNS service, "" for the one of the configuration, and
+	// dnsAddrs the ones that it got in the last start.
+	dnsAddress string
+	dnsAddrs   []netip.AddrPort
 	// freeListen is set when UDNS_METRICS_LISTEN comes from freePort.
 	freeListen bool
 }
 
 // newTestEnv returns a system with only the given UDNS_* variables, a data folder in a
-// temporary directory and the metrics endpoint on a free loopback port.
+// temporary directory and the metrics endpoint on a free loopback port. The DNS service is
+// on a free port of 127.0.0.1 too, whatever the configuration says, unless vars has
+// UDNS_DNS_LISTEN.
 func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 	t.Helper()
 	e := &testEnv{t: t, stdout: &syncBuffer{}, stderr: &syncBuffer{}, subs: map[chan<- os.Signal][]os.Signal{}, vars: map[string]string{
@@ -101,6 +111,27 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 		defer e.mu.Unlock()
 		e.ignored = append(e.ignored, sig...)
 		e.events = append(e.events, "ignore "+signalNames(sig))
+	}
+	if _, given := vars["UDNS_DNS_LISTEN"]; !given {
+		e.dnsAddress = "127.0.0.1:0"
+	}
+	sys.listenDNS = func(ctx context.Context, o dnsserver.Options) (*dnsserver.Listener, error) {
+		if e.dnsAddress != "" {
+			o.Address = e.dnsAddress
+		}
+		for attempt := 1; ; attempt++ {
+			l, err := dnsserver.Listen(ctx, o)
+			if err == nil {
+				e.mu.Lock()
+				defer e.mu.Unlock()
+				e.dnsAddrs = l.Addrs()
+				return l, nil
+			}
+			// The system chose a free UDP port, and the TCP one of that number may be taken.
+			if e.dnsAddress == "" || attempt == portAttempts || !errors.Is(err, syscall.EADDRINUSE) {
+				return nil, err
+			}
+		}
 	}
 	sys.exit = func(code int) {
 		e.mu.Lock()
@@ -234,20 +265,13 @@ func (e *testEnv) within(limit time.Duration, args []string, f func() int) int {
 // endLimit (task 051): a defect that loses or never takes a shutdown request holds wait
 // for ever. SIGTERM is then put in the channel of the shutdown, if there is room, so
 // that the wait does not outlive the test.
-func waitWithin(t *testing.T, s *server, serveErr <-chan error) (os.Signal, int) {
+func waitWithin(t *testing.T, s *server) os.Signal {
 	t.Helper()
-	type result struct {
-		sig  os.Signal
-		code int
-	}
-	done := make(chan result, 1)
-	go func() {
-		sig, code := s.wait(serveErr)
-		done <- result{sig, code}
-	}()
+	done := make(chan os.Signal, 1)
+	go func() { done <- s.wait() }()
 	select {
-	case r := <-done:
-		return r.sig, r.code
+	case sig := <-done:
+		return sig
 	case <-time.After(endLimit):
 	}
 	select {
@@ -255,7 +279,7 @@ func waitWithin(t *testing.T, s *server, serveErr <-chan error) (os.Signal, int)
 	default:
 	}
 	t.Fatalf("wait did not return within %v: the shutdown request was lost or never taken", endLimit)
-	return nil, -1
+	return nil
 }
 
 // signalNames joins the names of signals with commas.

@@ -53,6 +53,8 @@ var keyCases = []keyCase{
 		envVal: "127.0.0.2:5300", envWant: "127.0.0.2:5300", invalid: ":99999", invalidMsg: "port must be a number"},
 	{key: "dns.rate_limit", def: "20", fileYAML: "50", fileWant: "50", envVal: "0", envWant: "0",
 		invalid: "-1", invalidMsg: "out of range"},
+	{key: "dns.rate_limit_network", def: "200", fileYAML: "500", fileWant: "500", envVal: "0", envWant: "0",
+		invalid: "many", invalidMsg: "invalid number"},
 	{key: "dns.rate_limit_exempt", def: "", fileYAML: "[192.0.2.0/24, 2001:db8::1]", fileWant: "192.0.2.0/24,2001:db8::1/128",
 		envVal: "198.51.100.7/24, 10.0.0.1", envWant: "198.51.100.0/24,10.0.0.1/32", invalid: "300.1.1.1", invalidMsg: "invalid network"},
 	{key: "http.listen", def: ":80", defContainer: ":2080", fileYAML: `"[::1]:8080"`, fileWant: "[::1]:8080",

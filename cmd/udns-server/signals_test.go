@@ -183,10 +183,9 @@ func TestWaitStopFirst(t *testing.T) {
 		// (task 047).
 		serveErr := make(chan error, 1)
 		serveErr <- errors.New("the endpoint stopped")
-		s := &server{sys: e.sys, logger: logger, sigs: sg}
-		sig, code := waitWithin(t, s, serveErr)
-		if sig != syscall.SIGTERM || code != exitOK {
-			t.Fatalf("wait returned %v, %d", sig, code)
+		s := &server{sys: e.sys, cfg: &config.Config{}, logger: logger, sigs: sg, metricsErr: serveErr}
+		if sig := waitWithin(t, s); sig != syscall.SIGTERM || len(serveErr) != 1 {
+			t.Fatalf("wait returned %v, error of the endpoint left: %v", sig, len(serveErr) == 1)
 		}
 	}
 	if reloads != 0 {
@@ -244,13 +243,12 @@ func TestWaitStopOvertakesReload(t *testing.T) {
 				}
 				sg.reload <- syscall.SIGHUP
 				s := &server{sys: e.sys, opts: e.sys.configOptions(""), cfg: cfg, logger: logger, sigs: sg}
-				got, code := waitWithin(t, s, nil)
+				got := waitWithin(t, s)
 				if err := logger.Shutdown(context.Background()); err != nil {
 					t.Fatal(err)
 				}
-				if got != sig || code != exitOK || readings != tt.readings {
-					t.Errorf("wait returned %v, %d after %d readings; want %v, 0 after %d", got, code, readings, sig,
-						tt.readings)
+				if got != sig || readings != tt.readings {
+					t.Errorf("wait returned %v after %d readings; want %v after %d", got, readings, sig, tt.readings)
 				}
 				if logger.Level() != ulog.LevelInfo || out.String() != "" {
 					t.Errorf("the reading was applied: level %v, records:\n%s", logger.Level(), out.String())
@@ -278,10 +276,7 @@ func TestWaitStopOvertakesReload(t *testing.T) {
 	sg.reload <- syscall.SIGHUP
 	s := &server{sys: e.sys, opts: e.sys.configOptions(""), cfg: cfg, logger: logger, sigs: sg}
 	done := make(chan os.Signal, 1)
-	go func() {
-		sig, _ := s.wait(nil)
-		done <- sig
-	}()
+	go func() { done <- s.wait() }()
 	waitRecord(t, out.String, "configuration reloaded")
 	sg.stop <- syscall.SIGTERM
 	select {
@@ -374,13 +369,12 @@ func TestMetricsRequestsOutliveTheStart(t *testing.T) {
 	e.listenAnywhere()
 	s := &server{sys: e.sys, cfg: cfg, logger: logger, start: time.Now()}
 	ctx, cancel := context.WithCancel(t.Context())
-	srv, _, _, err := s.startMetrics(ctx)
-	if err != nil {
+	if err := s.startMetrics(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = srv.Close() }()
+	defer func() { _ = s.metrics.Close() }()
 	cancel()
-	if err := srv.BaseContext(nil).Err(); err != nil {
+	if err := s.metrics.BaseContext(nil).Err(); err != nil {
 		t.Errorf("the context of the requests ended with the start: %v", err)
 	}
 }
@@ -470,7 +464,7 @@ var systemFields = map[string]string{
 	"hostname": "dependency", "notify": "dependency", "stopNotify": "dependency", "ignore": "dependency",
 	"exit": "dependency", "now": "dependency", "newTimer": "dependency", "shutdownLimit": "dependency",
 	"startWait": "dependency", "stderrWait": "dependency", "load": "dependency", "newLogger": "dependency",
-	"listen": "dependency", "imageMarker": "dependency",
+	"listen": "dependency", "openStore": "dependency", "listenDNS": "dependency", "imageMarker": "dependency",
 	// State of the process: zero in newSystem, set as the commands run (profile by
 	// runSystem, park by parked).
 	"profile": "state", "stderrMu": "state", "stdoutMu": "state", "park": "state", "parkOnce": "state",

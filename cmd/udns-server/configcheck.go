@@ -16,7 +16,9 @@ type configCheckResult struct {
 	Valid bool `json:"valid"`
 	// File is the configuration file that was read, or the one looked for when the
 	// configuration is invalid; "" when no file was read.
-	File     string          `json:"file"`
+	File string `json:"file"`
+	// Defaults is the set of defaults that applies: "host", or "image" in the Docker image.
+	Defaults string          `json:"defaults"`
 	Problems []configProblem `json:"problems"`
 	Omitted  int             `json:"omitted"`
 	Warnings []string        `json:"warnings"`
@@ -42,7 +44,7 @@ func runConfigCheck(sys *system, args []string) int {
 	}
 
 	cfg, opts, err := sys.loadConfig(*path)
-	res := configCheckResult{Problems: []configProblem{}, Warnings: []string{}, Keys: []config.Entry{}}
+	res := configCheckResult{Defaults: opts.Profile.String(), Problems: []configProblem{}, Warnings: []string{}, Keys: []config.Entry{}}
 	if err != nil {
 		var cerr *config.Error
 		if !errors.As(err, &cerr) {
@@ -89,7 +91,13 @@ const maxAlignedValue = 80
 // tableGap is the space between two columns of the table.
 const tableGap = 2
 
-// writeConfigCheck writes a valid result as text: the file, a table of the keys, the
+// profileNames describes, in the text of config check, the sets of defaults.
+var profileNames = map[string]string{
+	config.ProfileHost.String():      "host installation",
+	config.ProfileContainer.String(): "Docker image",
+}
+
+// writeConfigCheck writes a valid result as text: the file, the set of defaults, a table of the keys, the
 // warnings and a last line saying that the configuration is valid. The text goes
 // through a buffer, written to w at the end.
 func writeConfigCheck(w io.Writer, res configCheckResult) error {
@@ -98,7 +106,7 @@ func writeConfigCheck(w io.Writer, res configCheckResult) error {
 		file = "none (defaults and environment variables only)"
 	}
 	bw := bufio.NewWriter(w)
-	printf(bw, "Configuration file: %s\n\n", file)
+	printf(bw, "Configuration file: %s\nDefaults: %s\n\n", file, profileNames[res.Defaults])
 	rows := make([][3]string, 0, len(res.Keys)+1)
 	rows = append(rows, [3]string{"KEY", "VALUE", "SOURCE"})
 	for _, e := range res.Keys {

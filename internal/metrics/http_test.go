@@ -70,6 +70,26 @@ func TestHandler(t *testing.T) {
 		})
 	}
 
+	// A database that refuses changes does not make the server not ready.
+	for _, ready := range []bool{true, false} {
+		health.SetReady(ready)
+		health.SetWritesStopped(true)
+		wantStatus, first := http.StatusServiceUnavailable, "not ready\n"
+		if ready {
+			wantStatus, first = http.StatusOK, "ready\n"
+		}
+		if status, _, body := get(http.MethodGet, "/readyz"); status != wantStatus || body != first+BodyWritesStopped+"\n" {
+			t.Errorf("readyz, ready %v, with the writes stopped: %d %q", ready, status, body)
+		}
+		if _, _, body := get(http.MethodGet, "/metrics"); !strings.Contains(body, "\nudns_database_writes_stopped 1\n") {
+			t.Errorf("metrics with the writes stopped:\n%s", body)
+		}
+		health.SetWritesStopped(false)
+		if _, _, body := get(http.MethodGet, "/metrics"); !strings.Contains(body, "\nudns_database_writes_stopped 0\n") {
+			t.Errorf("metrics with the writes going on:\n%s", body)
+		}
+	}
+
 	// A misuse by a collector answers 500 and names the problem.
 	reg.Register(CollectorFunc(func(w *Writer) { w.Family("bad", "", Gauge) }))
 	status, _, body := get(http.MethodGet, "/metrics")
