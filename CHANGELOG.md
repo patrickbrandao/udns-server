@@ -129,6 +129,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   tests take more than 5 minutes is named in a warning; and a test that skips fails `store-norace` too.
 - `make image` of a version stops when `dist/` has no `SHA256SUMS`, or when it lacks the sum of a binary, and reads both
   forms of that file. `make crash` leaves nothing in the build cache of Docker.
+- `make dist` and `make image` calculate the name of every Git object of the commit and of its history again, and stop when
+  one has another content or is missing, as in a shallow clone. They run no program named in the configuration of Git,
+  nor any `node` or module from a `node_modules` in a folder above the repository.
 
 ## [0.0.1] - 2026-12-13
 

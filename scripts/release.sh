@@ -17,7 +17,7 @@
 # their names, is <version>-rehearsal (udns-server_0.0.1-rehearsal_linux_amd64, the image
 # <image name>:0.0.1-rehearsal), and dist writes them to <output dir>/rehearsal/, never over
 # the artifacts of a version. Without a tag v<version> on HEAD, both warn and go on. They
-# build from a clean copy of HEAD (a shared clone under .cache/), so that ignored files of the
+# build from a clean copy of HEAD (a repository of its own under .cache/), so that ignored files of the
 # working tree (go.work, web/dist, .env.local) never take part. Nothing here looks the image
 # name up in a registry (only the pinned base images of the Dockerfile may be downloaded):
 # image loads the result into the local image store only.
@@ -35,6 +35,11 @@
 # Go modules come from the module cache as the zip files that it downloaded, when they are there, and
 # the go command checks each one against go.sum.
 #
+# Every Git object of the commit has its hash calculated again on the way to the copy, and the Git
+# commands that could run a program named in a configuration do not read the one of the repository nor of
+# the user (task 115): see "The copy", below. Node.js looks for modules, and npm for programs, in the
+# node_modules of every folder above: the interface is built where there is none.
+#
 # The image has the same binaries as dist (D-0027), with the sums of SHA256SUMS: a file of the image
 # tells them to use its defaults (D-0053). The image is the last stage of the Dockerfile, in which
 # the stage build, which would compile with the build cache of Docker, gives place to the binaries
@@ -47,8 +52,10 @@
 # Nothing of the environment but the variables of scripts/check-env.sh and RELEASE_REHEARSAL gets
 # here (task 098): GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, NODE_ENV and others would change the
 # binaries without a word. As in that script, only special built-ins run before that. The first
-# argument tells the second start from the first. It has the number of the process, which exec keeps:
-# whoever starts this script does not know it, so nobody skips this by writing the argument.
+# argument tells the second start from the first. It has the number of the process, which exec keeps,
+# so no argument written by mistake, or copied, skips this. Whoever wants to skip it can: a shell that
+# writes its own number there and then gives its place to this script (exec) keeps its environment, as
+# does whoever changes this file.
 case ${1-} in
 "--clean-environment=$$") shift ;;
 *)
@@ -104,15 +111,17 @@ if ! printf '%s\n' "$version" | grep -Eq '^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 	fail "VERSION=$version is not of the form 0.x.y (for example VERSION=0.0.1)"
 fi
 
+# The repository of the user. rev-parse and config run no program, whatever the configuration says.
+# Every other Git command here works on the copy, with the configuration of git_clean.
 root=$(git rev-parse --show-toplevel)
 cd "$root"
-dirty=$(git status --porcelain --untracked-files=normal)
-if [ -n "$dirty" ]; then
-	printf '%s\n' "$dirty" >&2
-	fail "the working tree has uncommitted changes or untracked files (above); commit or remove them first"
-fi
-
-commit=$(git rev-parse HEAD)
+commit=$(git rev-parse --verify HEAD)
+main=$(git rev-parse --verify --quiet refs/remotes/origin/main) || main=
+tag=$(git rev-parse --verify --quiet "refs/tags/v$version") || tag=
+user_objects=$(git rev-parse --path-format=absolute --git-path objects)
+user_index=$(git rev-parse --path-format=absolute --git-path index)
+user_exclude=$(git rev-parse --path-format=absolute --git-path info/exclude)
+user_ignore=$(git config --type=path --get core.excludesFile) || user_ignore=
 
 # Only a commit of origin/main is released. origin/main is the last fetched state: run git
 # fetch origin first.
@@ -122,23 +131,6 @@ case ${RELEASE_REHEARSAL:-} in
 1) rehearsal=1 ;;
 *) fail "RELEASE_REHEARSAL=${RELEASE_REHEARSAL} must be 1 or unset" ;;
 esac
-if [ -n "$rehearsal" ]; then
-	echo "$mode: REHEARSAL: HEAD ($commit) is built whether or not it is in origin/main, because RELEASE_REHEARSAL=1;" \
-		"the artifacts carry the version $version-rehearsal. Never publish them"
-elif git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null &&
-	git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
-	echo "$mode: HEAD ($commit) is in origin/main"
-else
-	fail "HEAD ($commit) is not in origin/main (or origin/main is unknown): a version is built only from a commit already sent to main. Run git fetch origin and check out a commit of main; for a local rehearsal whose artifacts are never published, set RELEASE_REHEARSAL=1"
-fi
-if ! git tag --points-at "$commit" | grep -qxF "v$version"; then
-	echo "$mode: warning: HEAD has no tag v$version; create it on this commit before publishing (D-0050)" >&2
-fi
-# The version written into the artifacts and their names.
-built=$version${rehearsal:+-rehearsal}
-date=$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd HEAD)
-gomod=$(sed -n 's/^go \([0-9][0-9.]*\)$/\1/p' go.mod)
-[ -n "$gomod" ] || fail "go.mod has no go line"
 
 # owner_runs <process>: true when that process is a run of this script. The number alone may be, by
 # now, the one of any other program.
@@ -153,6 +145,19 @@ owner_runs() {
 remove_folder() {
 	chmod -R u+w "$1" 2>/dev/null || true
 	rm -rf "$1" 2>/dev/null || true
+}
+
+# interface_folder <process>.<random>: where that run builds the interface when it cannot be in .cache/.
+interface_folder() {
+	printf '%s/udns-release.%s' "${TMPDIR:-/tmp}" "$1"
+}
+
+# remove_interface <process>.<random>
+remove_interface() {
+	built_in=$(interface_folder "$1")
+	if [ -d "$built_in" ] && [ ! -L "$built_in" ]; then
+		remove_folder "$built_in"
+	fi
 }
 
 # remove_unchecked <process>.<random>: the image of that run that has not the name of a version, and
@@ -178,6 +183,7 @@ if owner_runs "$$"; then
 		fi
 		echo "$mode: removing $old, left by a run that did not end by itself"
 		remove_folder "$old"
+		remove_interface "${old##*/release.}"
 		remove_unchecked "${old##*/release.}"
 	done
 fi
@@ -189,22 +195,93 @@ cleanup() {
 	if [ -n "$unchecked" ]; then
 		remove_unchecked "$run"
 	fi
+	remove_interface "$run"
 	remove_folder "$work"
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
 
+# --- The copy ---
 # Git without the configuration of the user and of the system, whose filters, attributes and line
-# ends would change the files of the copy.
+# ends would change the files of the copy, and whose programs would run (core.fsmonitor, hooks,
+# pager.<command>, gpg.program). The repositories below are new: their configuration has nothing of the
+# one of the user.
 git_settings="GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1"
 git_clean() {
 	# shellcheck disable=SC2086 # One word for each variable.
-	env $git_settings git -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null "$@"
+	env $git_settings git --no-pager -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null "$@"
 }
 
+# copy_commit: the commit, with its history, in $src. Git trusts the objects of a repository: it does
+# not calculate the hash of a file or of a tree that it reads there, nor in a copy that borrows them or
+# takes their files (clone --shared, clone of a folder). A fetch does: the side that receives gets the
+# contents without their names, gives each one its hash, and fails when one that the commit, a tree or
+# the history names did not come. The side that sends is a repository that has only the objects of the
+# user, and no refs/replace, info/grafts, shallow or configuration, which would change the history. The
+# commit of origin/main and the tag come too, so that the rules below read nothing else.
 src=$work/src
-git_clean clone -q --shared --no-checkout "$(git rev-parse --path-format=absolute --git-common-dir)" "$src"
-git_clean -C "$src" checkout -q --detach "$commit"
+copy_commit() {
+	git_clean init -q --bare -b main --template= "$work/sender" &&
+		mkdir -p "$work/sender/objects/info" &&
+		printf '%s\n' "$user_objects" >"$work/sender/objects/info/alternates" &&
+		git_clean -C "$work/sender" update-ref refs/release/commit "$commit" || return 1
+	if [ -z "$rehearsal" ] && [ -n "$main" ]; then
+		git_clean -C "$work/sender" update-ref refs/release/main "$main" || return 1
+	fi
+	if [ -n "$tag" ]; then
+		git_clean -C "$work/sender" update-ref refs/release/tag "$tag" || return 1
+	fi
+	git_clean init -q -b main --template= "$src" &&
+		git_clean -C "$src" -c transfer.fsckObjects=true fetch -q --no-tags --no-auto-maintenance \
+			--no-write-fetch-head "$work/sender" 'refs/release/*:refs/release/*' &&
+		git_clean -C "$src" checkout -q --detach "$commit"
+}
+copy_commit || fail "cannot copy the commit $commit and its history: an object is missing in the repository, or its content is not the one of its name (message above). Run git fsck --full; in a shallow clone, git fetch --unshallow"
+
+# git_tree <arguments...>: Git on the working tree, with a copy of its index, compared with the copy of
+# the commit. Only the lists of ignored files are the ones of the user.
+git_tree() {
+	(
+		export GIT_DIR="$src/.git" GIT_WORK_TREE="$root" GIT_INDEX_FILE="$src/.git/index.tree"
+		if [ -n "$user_ignore" ]; then
+			git_clean -c core.excludesFile="$user_ignore" "$@"
+		else
+			git_clean "$@"
+		fi
+	)
+}
+mkdir -p "$src/.git/info"
+[ ! -f "$user_exclude" ] || cp "$user_exclude" "$src/.git/info/exclude"
+[ ! -f "$user_index" ] || cp "$user_index" "$src/.git/index.tree"
+# With core.splitIndex, the index is in two files.
+for shared in "${user_index%/*}"/sharedindex.*; do
+	[ ! -f "$shared" ] || cp "$shared" "$src/.git/"
+done
+# A submodule has a configuration of its own, so Git does not look for changes in one. Without renames:
+# Git would read the content of files that are in the index only.
+dirty=$(git_tree status --porcelain --untracked-files=normal --ignore-submodules=dirty --no-renames)
+if [ -n "$dirty" ]; then
+	printf '%s\n' "$dirty" >&2
+	fail "the working tree has uncommitted changes or untracked files (above); commit or remove them first"
+fi
+
+if [ -n "$rehearsal" ]; then
+	echo "$mode: REHEARSAL: HEAD ($commit) is built whether or not it is in origin/main, because RELEASE_REHEARSAL=1;" \
+		"the artifacts carry the version $version-rehearsal. Never publish them"
+elif [ -n "$main" ] && git_clean -C "$src" merge-base --is-ancestor "$commit" "$main"; then
+	echo "$mode: HEAD ($commit) is in origin/main"
+else
+	fail "HEAD ($commit) is not in origin/main (or origin/main is unknown): a version is built only from a commit already sent to main. Run git fetch origin and check out a commit of main; for a local rehearsal whose artifacts are never published, set RELEASE_REHEARSAL=1"
+fi
+if [ -z "$tag" ] || [ "$(git_clean -C "$src" rev-parse --verify --quiet "$tag^{commit}")" != "$commit" ]; then
+	echo "$mode: warning: HEAD has no tag v$version; create it on this commit before publishing (D-0050)" >&2
+fi
+
+# The version written into the artifacts and their names.
+built=$version${rehearsal:+-rehearsal}
+date=$(TZ=UTC0 git_clean -C "$src" log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd "$commit")
+gomod=$(sed -n 's/^go \([0-9][0-9.]*\)$/\1/p' "$src/go.mod")
+[ -n "$gomod" ] || fail "go.mod has no go line"
 
 echo "$mode: version $built, commit $commit, date $date"
 
@@ -218,12 +295,14 @@ fi
 # outside the repository: when go.mod has another version, the go command would run the one that it
 # extracted to the module cache some day, which nothing checks again.
 user_go() {
-	(cd / && env GOTOOLCHAIN=local go env "$1")
+	(cd / && env GOTOOLCHAIN=local go env "$1") ||
+		fail "go env $1 failed (exit code $?): check the Go installed on this machine, with go version"
 }
 
 # The caches of this run only. A GOPROXY separates its items with commas and bars, and is a URL.
 mkdir "$work/go-build" "$work/go-mod" "$work/npm" "$work/out"
-downloaded=$(user_go GOMODCACHE)/cache/download
+downloaded=$(user_go GOMODCACHE)
+downloaded=$downloaded/cache/download
 user_proxy=$(user_go GOPROXY)
 proxy=file://$(printf '%s' "$downloaded" | sed 's/%/%25/g; s/ /%20/g; s/,/%2C/g; s/|/%7C/g; s/#/%23/g; s/?/%3F/g'),$user_proxy
 
@@ -236,13 +315,14 @@ go_release() {
 		GOCACHE="$work/go-build" GOMODCACHE="$work/go-mod" GOPROXY="$proxy" go "$@")
 }
 
-# npm_release <arguments...>: npm on the interface of the copy, with a cache of this run for every
-# command (npm run writes there too) and without the .npmrc of the user and of the system.
+# npm_release <arguments...>: npm on the interface, in $web, with a cache of this run for every
+# command (npm run writes there too) and without the .npmrc of the user and of the system. HOME is a
+# folder of this run: Node.js also looks for modules in .node_modules and .node_libraries there.
 # --no-workspaces: a package.json in a folder above, also outside the repository, could take this one
 # as a workspace, and npm would install what that one and its package-lock.json ask for. Only the
 # command line turns that off.
 npm_release() {
-	(cd "$src/web" && env NODE_DISABLE_COMPILE_CACHE=1 npm_config_cache="$work/npm/cache" \
+	(cd "$web" && env HOME="$work/npm" NODE_DISABLE_COMPILE_CACHE=1 npm_config_cache="$work/npm/cache" \
 		npm_config_userconfig="$work/npm/user" npm_config_globalconfig="$work/npm/global" npm --no-workspaces "$@" >/dev/null)
 }
 
@@ -274,6 +354,21 @@ sum_in() {
 		END { if (found != 1 || sum !~ /^[0-9a-f]+$/) exit 1; print sum }' "$1"
 }
 
+# modules_above <folder>: the first node_modules in this folder or in one above it, or nothing. npm run
+# puts the programs of each one before the ones of PATH, node included, and Node.js, TypeScript and Vite
+# take from there the modules that web/node_modules has not.
+modules_above() {
+	above=$(cd "$1" && pwd -P) || fail "there is no folder $1"
+	while :; do
+		if [ -e "$above/node_modules" ] || [ -L "$above/node_modules" ]; then
+			printf '%s' "$above/node_modules"
+			return
+		fi
+		[ -n "$above" ] || return 0
+		above=${above%/*}
+	done
+}
+
 # build_interface: the package web embeds web/dist. When the binary imports it, the interface is
 # built in the copy first, from package-lock.json, without install scripts; otherwise the build would
 # be lost work (today cmd/udns-server does not import it).
@@ -282,12 +377,30 @@ build_interface() {
 	deps=$(go_release amd64 list -deps ./cmd/udns-server) || fail "go list -deps ./cmd/udns-server failed"
 	if printf '%s\n' "$deps" | grep -qxF "$module/web"; then
 		echo "$mode: the binary imports $module/web: building the web interface"
+		# In .cache/, or in the folder of temporary files when there is a node_modules above the first. In
+		# a folder of its own: the interface needs nothing of the rest of the repository.
+		place=$work/interface
+		found=$(modules_above "$work")
+		if [ -n "$found" ]; then
+			place=$(interface_folder "$run")
+			echo "$mode: there is $found, where Node.js would look for programs and modules: building the interface in $place"
+			found=$(modules_above "${place%/*}")
+			[ -z "$found" ] || fail "there is $found too, outside the commit: set TMPDIR to a folder with no node_modules in it nor in the folders above"
+		fi
+		mkdir -m 700 "$place" || fail "cannot make the folder $place"
+		web=$place/web
+		cp -R "$src/web" "$web"
 		# Vite runs the PostCSS configuration of the folders above, up to the root of a workspace. With
 		# this file, the root is here.
-		: >"$src/web/pnpm-workspace.yaml"
+		: >"$web/pnpm-workspace.yaml"
 		npm_release ci --ignore-scripts --no-audit --no-fund && npm_release run build ||
 			fail "the web interface did not build"
-		[ -f "$src/web/dist/index.html" ] || fail "web/dist/index.html is missing after npm run build"
+		[ -f "$web/dist/index.html" ] || fail "web/dist/index.html is missing after npm run build"
+		# The folder of temporary files may be one where others write.
+		found=$(modules_above "$place")
+		[ -z "$found" ] || fail "$found appeared while the interface was being built"
+		rm -rf "$src/web/dist"
+		cp -R "$web/dist" "$src/web/dist"
 	else
 		echo "$mode: the binary does not import $module/web: the web interface is not built"
 	fi
@@ -389,7 +502,7 @@ fi
 # would find untracked files and refuse to build.
 case $out in
 "$root"/*)
-	git check-ignore -q -- "${out#"$root"/}/SHA256SUMS" ||
+	git_tree check-ignore -q -- "${out#"$root"/}/SHA256SUMS" ||
 		fail "the output folder ${out#"$root"/} is not ignored by Git; write the artifacts to dist/ or outside the repository"
 	;;
 esac

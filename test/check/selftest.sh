@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107 and 110), and that
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110 and 115), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
@@ -70,9 +70,12 @@ release-main|make dist refuses a HEAD outside origin/main, builds it with RELEAS
 release-cache|a changed entry in the Go build cache and a changed module in the module cache, both proved to reach a binary built with them, do not reach the binaries of make dist, which are the same each time; a changed zip file of a module fails
 release-toolchain|with a Go older than the one of go.mod, make dist and make image do not run the toolchain that is extracted in the module cache, where one was planted and proved to run; the binaries are the same
 release-environment|GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, GOFLAGS, NODE_ENV, the .npmrc and the Git configuration of HOME, and an npm workspace in a folder above do not change the binaries of make dist, with the web interface in them; npm writes nothing to the cache of the user, and no argument of scripts/release.sh skips the cleaning of the environment
-release-leftovers|make dist removes the folders of runs that were killed, and nothing else: the one of a run still going stays, which then ends with the right binaries, and so do a link and, when ps shows nothing, every folder
+release-objects|make dist refuses a commit when a file, a tree or the commit itself has another content under its name in the objects of Git, loose, in a pack or in a folder that the repository borrows from, the first two proved to reach a shared clone; refs/replace, info/grafts and a changed shallow file do not put a commit in origin/main
+release-git-programs|no program named in the configuration of Git of HOME or of the repository (core.fsmonitor, filters, gpg.program and others), in its hooks or in the configuration of a submodule runs in make dist, each proved to run with git status, git log or git checkout
+release-node|a node and modules planted in node_modules of a folder above the repository and in HOME, proved to run in a build of the interface, do not run in make dist, which gives the same binaries; when the folder of temporary files has one above it too, make dist says so and stops
+release-leftovers|make dist removes the folders and the images of runs that were killed, and nothing else: the ones of a run still going stay, which then ends with the right binaries, and so do a link and, when ps shows nothing, every folder; a run that gets SIGTERM or SIGINT leaves nothing, and one whose go command fails says so
 release-image|changed entries in the build cache of Docker, proved to reach the image of docker build for both architectures, do not reach the one of make image, where Docker compiles nothing and takes no layer of an earlier build; its binaries have the sums that it prints, the same each time and with GOAMD64 and the others in the environment; they are the ones of SHA256SUMS of make dist and of docker build for both architectures, and make image refuses a SHA256SUMS that has others, one without the sum of a binary and, for a version, none
-release-image-failure|make image gives no image, and leaves the one of the same name as it was, when a test of the image fails, also when the same files passed before, and when the binary read back from the image is another one
+release-image-failure|make image gives no image, and leaves the one of the same name as it was, when a test of the image fails, also when the same files passed before, when the output has no result of a test, and when the binary read back from the image is another one
 release-spaces|make dist and make image work in a folder with spaces and a quote in its name
 release-defaults|the binary of make dist uses the defaults of the image in the image, whatever the entry point, and the ones of a host outside it; only root can write the marker of the image, and a marker with another content, or that is not a regular file, stops every command with a clear message
 cdpath|with CDPATH exported, make tidy and scripts/check-cache.sh work
@@ -170,6 +173,7 @@ cache_volume=
 held_pids=
 release_image=
 release_cache_id=
+leftover_runs=
 kill_held() {
 	for p in $held_pids; do
 		kill -9 "$p" 2>/dev/null || true
@@ -178,6 +182,7 @@ kill_held() {
 }
 cleanup() {
 	kill_held
+	remove_leftover_runs
 	release_image_cleanup
 	if [ -n "$cache_volume" ]; then
 		docker volume rm -f "$cache_volume" >/dev/null 2>&1 || true
@@ -821,6 +826,13 @@ case_test_norace() {
 		show_log
 	fi
 	reset_copy
+	# The limit of time of the script, and not the one of go test, reaches the tests.
+	norace_test ' t.Fatal("selftest: the limit is", flag.Lookup("test.timeout").Value) '
+	sed 's/^import "testing"$/import (\n"flag"\n"testing"\n)/' internal/store/zz_test.go >"$work/changed"
+	cp "$work/changed" internal/store/zz_test.go
+	sed 's/^test_timeout=.*/test_timeout=77m/' scripts/check-tests.sh >"$work/changed"
+	cp "$work/changed" scripts/check-tests.sh
+	expect_fail_in store-norace "limit of time without the race detector" store-norace "selftest: the limit is 1h17m0s"
 	norace_test ' t.Skip("selftest: deliberate skip") '
 	expect_fail_in store-norace "test skipped without the race detector" store-norace "UNKNOWN internal/store TestZZ"
 	norace_test ' t.Fatal("selftest: deliberate failure") '
@@ -1863,12 +1875,12 @@ case_release_environment() {
 
 	# A workspace above the repository, which takes the interface of the copy of make dist, with another
 	# lock file and code that Vite would run.
-	printf '{"name":"above","private":true,"workspaces":["repo/.cache/*/src/web"],"dependencies":{"react":"18.0.0"}}\n' >"$work/package.json"
+	printf '{"name":"above","private":true,"workspaces":["repo/.cache/*/interface/web"],"dependencies":{"react":"18.0.0"}}\n' >"$work/package.json"
 	printf '{"name":"above","lockfileVersion":3,"requires":true,"packages":{}}\n' >"$work/package-lock.json"
 	printf 'require("fs").writeFileSync("%s", "");\nmodule.exports = { plugins: [] };\n' "$work/postcss-ran" >"$work/postcss.config.cjs"
-	mkdir -p .cache/selftest/src/web
-	cp web/package.json .cache/selftest/src/web/
-	if [ "$(cd .cache/selftest/src/web && env -i PATH="$PATH" HOME="$lab/home" npm prefix 2>/dev/null)" != "$(cd "$work" && pwd -P)" ]; then
+	mkdir -p .cache/selftest/interface/web
+	cp web/package.json .cache/selftest/interface/web/
+	if [ "$(cd .cache/selftest/interface/web && env -i PATH="$PATH" HOME="$lab/home" npm prefix 2>/dev/null)" != "$(cd "$work" && pwd -P)" ]; then
 		bad "release, environment: npm does not see the workspace of the case, so it proves nothing"
 	fi
 	rm -rf .cache/selftest "${lab:?}/home/.npm"
@@ -1898,6 +1910,296 @@ case_release_environment() {
 	reset_copy
 }
 
+# --- The objects of a version have the content of their names (task 115) -------------------------
+# plant_object <name> <other name> <loose | pack | alternates>: in the repository of the current folder,
+# whose objects are all loose, the first object gets the content of the second, which keeps its own.
+plant_object() {
+	loose=.git/objects/$(printf '%s' "$1" | sed 's,^..,&/,')
+	other=.git/objects/$(printf '%s' "$2" | sed 's,^..,&/,')
+	chmod u+w "$loose"
+	case $3 in
+	pack)
+		# A pack with the second only, whose index gives it the name of the first: the header, the count
+		# for each first byte, the name, 8 bytes, the sum of the pack and the one of the index.
+		rm -f "$loose"
+		sum=$(printf '%s\n' "$2" | git pack-objects -q "$lab/pack")
+		chmod u+w "$lab/pack-$sum.idx"
+		perl -MDigest::SHA=sha1 -0777 -pi -e 'BEGIN { $name = pack("H*", shift) }
+			$_ = substr($_, 0, 8) . pack("N*", map { $_ >= ord($name) ? 1 : 0 } 0 .. 255) . $name . substr($_, 1052, 28);
+			$_ .= sha1($_)' "$1" "$lab/pack-$sum.idx"
+		mkdir -p .git/objects/pack
+		mv "$lab/pack-$sum".* .git/objects/pack/
+		;;
+	alternates)
+		cp "$other" "$loose"
+		mv .git/objects "$lab/borrowed-objects"
+		mkdir -p .git/objects/info .git/objects/pack
+		printf '%s\n' "$lab/borrowed-objects" >.git/objects/info/alternates
+		;;
+	*) cp "$other" "$loose" ;;
+	esac
+}
+
+# repository_of_the_case: a repository of its own in $lab/repo, with loose objects only, and goes there.
+# It has another commit, $other_commit, whose binary has a planted text, and HEAD is the one before it.
+repository_of_the_case() {
+	cd "$copy"
+	rm -rf "$lab/repo" "$lab/borrowed-objects" "$lab/shared"
+	# Git would pack the objects in the background, after a commit, with the right content.
+	git clone -q --no-hardlinks -c maintenance.auto=false -c gc.auto=0 "$copy" "$lab/repo"
+	cd "$lab/repo"
+	git checkout -q --detach "$base"
+	mkdir "$lab/packs"
+	find .git/objects/pack -name '*.pack' -exec mv {} "$lab/packs/" \;
+	rm -rf .git/objects/pack
+	for f in "$lab"/packs/*.pack; do
+		[ ! -f "$f" ] || git unpack-objects -q <"$f"
+	done
+	rm -rf "$lab/packs"
+	printf '\nvar planted = "selftest-text-planted"\n\nfunc init() {\n\tif len(planted) == 0 {\n\t\tpanic(planted)\n\t}\n}\n' >>cmd/udns-server/main.go
+	git -c user.name=selftest -c user.email=selftest@example.invalid commit -q -a -m "selftest: planted"
+	other_commit=$(git rev-parse HEAD)
+	git reset -q --hard "$base"
+}
+
+case_release_objects() {
+	echo "selftest: release, objects of Git with another content"
+	lab=$(cd "$work" && pwd -P)/lab
+	mkdir -p "$lab"
+	for store in loose pack alternates; do
+		for object in :cmd/udns-server/main.go :cmd/udns-server ''; do
+			name="objects, $store, ${object:-the commit}"
+			repository_of_the_case
+			plant_object "$(git rev-parse "$base$object")" "$(git rev-parse "$other_commit$object")" "$store"
+			# Git refuses a changed commit by itself in some commands, and not in others.
+			if [ -n "$object" ] && { [ -n "$(git status --porcelain)" ] || ! git clone -q --shared . "$lab/shared" >"$log" 2>&1 ||
+				! has_text selftest-text-planted "$lab/shared/cmd/udns-server/main.go"; }; then
+				bad "release, $name: the other content does not reach a shared clone, so it proves nothing"
+				show_log
+			elif ! release_dist fail RELEASE_REHEARSAL=1 || ! grep -q 'cannot copy the commit' "$log" || [ -e dist ] ||
+				[ -n "$(find .cache -maxdepth 1 -name 'release.*')" ]; then
+				bad "release, $name: make dist did not refuse another content"
+				show_log
+			else
+				ok "release, $name: make dist refuses another content:"
+				grep -m 1 '^fatal: \|^error: ' "$log" | cut -c1-160 | sed 's/^/    | /'
+			fi
+		done
+	done
+
+	# HEAD and origin/main come after the same commit, and the first two say that HEAD is the parent of the other.
+	for how in replace grafts shallow; do
+		repository_of_the_case
+		main_commit=$(git -c user.name=selftest -c user.email=selftest@example.invalid commit-tree -p "$base" -m "selftest: main" "$base^{tree}")
+		git update-ref refs/remotes/origin/main "$main_commit"
+		git reset -q --hard "$other_commit"
+		expected='is not in origin/main'
+		case $how in
+		replace) git replace --graft "$main_commit" "$other_commit" ;;
+		grafts) printf '%s %s\n' "$main_commit" "$other_commit" >.git/info/grafts ;;
+		shallow)
+			# The parent of HEAD is gone, as in a shallow clone.
+			printf '%s\n' "$other_commit" >.git/shallow
+			git update-ref -d refs/remotes/origin/main
+			rm -f ".git/objects/$(printf '%s' "$base" | sed 's,^..,&/,')"
+			expected='git fetch --unshallow'
+			;;
+		esac
+		if [ "$how" != shallow ] && ! git merge-base --is-ancestor HEAD refs/remotes/origin/main 2>"$log"; then
+			bad "release, $how: Git does not see HEAD in origin/main, so it proves nothing"
+		elif ! release_dist fail RELEASE_REHEARSAL= || ! grep -q "$expected" "$log" || [ -e dist ]; then
+			bad "release, $how: make dist did not refuse a HEAD outside origin/main"
+			show_log
+		else
+			ok "release, $how: make dist refuses a HEAD outside origin/main"
+		fi
+	done
+	cd "$copy"
+	chmod -R u+w "$lab"
+	rm -rf "$lab"
+	reset_copy
+}
+
+# --- No program of the configuration of Git runs (task 115) ---------------------------------------
+case_release_git_programs() {
+	echo "selftest: release, programs named in the configuration of Git"
+	lab=$(cd "$work" && pwd -P)/lab
+	mkdir -p "$lab/home/go/pkg" "$lab/hooks"
+	ln -s "$(go env GOMODCACHE)" "$lab/home/go/pkg/mod"
+	text_in_the_binary
+	# A signature, for gpg.program: log.showSignature looks only at commits that have one.
+	git cat-file commit HEAD | sed '/^committer /a\
+gpgsig -----BEGIN PGP SIGNATURE-----\
+\ \
+\ selftest\
+\ -----END PGP SIGNATURE-----
+' >"$lab/signed"
+	git reset -q --hard "$(git hash-object -t commit -w "$lab/signed")"
+	main_before=$(git rev-parse --verify --quiet refs/remotes/origin/main || true)
+	git update-ref refs/remotes/origin/main HEAD
+
+	# Each one says its name and the first argument, and fails. Not the hooks: one would stop git checkout.
+	printf '#!/bin/sh\necho "${0##*/} $1" >>"%s"\nexit 1\n' "$lab/ran" >"$lab/program"
+	chmod +x "$lab/program"
+	for hook in post-index-change post-checkout reference-transaction pre-auto-gc; do
+		sed 's/^exit 1$/exit 0/' "$lab/program" >"$lab/hooks/$hook"
+		chmod +x "$lab/hooks/$hook"
+	done
+	cat >"$lab/config" <<EOF
+[core]
+	fsmonitor = $lab/program fsmonitor
+	hooksPath = $lab/hooks
+	attributesFile = $lab/attributes
+	pager = $lab/program pager
+	sshCommand = $lab/program ssh
+	alternateRefsCommand = $lab/program alternate
+	askPass = $lab/program
+[filter "zz"]
+	clean = $lab/program clean
+	smudge = $lab/program smudge
+[diff]
+	external = $lab/program diff
+[gpg]
+	program = $lab/program
+[log]
+	showSignature = true
+[uploadpack]
+	packObjectsHook = $lab/program pack
+[credential]
+	helper = $lab/program credential
+EOF
+	printf '*.md filter=zz\n' >"$lab/attributes"
+	for where in HOME repository; do
+		: >"$lab/ran"
+		if [ "$where" = HOME ]; then
+			cp "$lab/config" "$lab/home/.gitconfig"
+		else
+			rm -f "$lab/home/.gitconfig"
+			cp .git/config "$lab/config-before"
+			cat "$lab/config" >>.git/config
+			mkdir -p .git/info
+			cp "$lab/attributes" .git/info/attributes
+		fi
+		# Git reads the content of a file whose time is another one.
+		touch -t 200001010000 README.md
+		# As scripts/release.sh did.
+		HOME="$lab/home" git status --porcelain >"$log" 2>&1 || true
+		HOME="$lab/home" git log -1 --format=%cd >>"$log" 2>&1 || true
+		HOME="$lab/home" git checkout -q --detach HEAD >>"$log" 2>&1 || true
+		for each in 'program fsmonitor' 'program clean' 'program --' 'post-checkout '; do
+			grep -q "^$each" "$lab/ran" || bad "release, programs in $where: \"$each\" does not run with Git, so it proves nothing"
+		done
+		HOME=$lab/nowhere git checkout -q main >/dev/null 2>&1 || true
+		touch -t 200001010000 README.md
+		rm -rf dist "$lab/ran"
+		if ! release_dist 0 RELEASE_REHEARSAL= HOME="$lab/home" || ! has_text selftest-text-clean dist/udns-server_*; then
+			bad "release, programs in $where: make dist failed"
+			show_log
+		elif [ -e "$lab/ran" ]; then
+			bad "release, programs in $where: make dist ran programs of the configuration of Git:"
+			sort "$lab/ran" | uniq -c | cut -c1-120 | sed 's/^/    | /'
+		else
+			ok "release, programs in $where: make dist ran none"
+		fi
+	done
+	cp "$lab/config-before" .git/config
+	rm -f .git/info/attributes
+
+	# A submodule has a configuration of its own.
+	git init -q zzselftest-module
+	git -C zzselftest-module -c user.name=selftest -c user.email=selftest@example.invalid commit -q --allow-empty -m selftest
+	git -C zzselftest-module config core.fsmonitor "$lab/program module"
+	git -c advice.addEmbeddedRepo=false add zzselftest-module
+	git status --porcelain >/dev/null 2>&1 || true
+	if [ ! -e "$lab/ran" ]; then
+		bad "release, programs of a submodule: git status runs none, so it proves nothing"
+	fi
+	rm -f "$lab/ran"
+	if ! release_dist fail RELEASE_REHEARSAL=1 || ! grep -q '^A  zzselftest-module$' "$log" || [ -e "$lab/ran" ]; then
+		bad "release, programs of a submodule: make dist ran one, or did not refuse the change"
+		show_log
+	else
+		ok "release, programs of a submodule: make dist runs none, and refuses the change"
+	fi
+	rm -rf zzselftest-module
+	if [ -n "$main_before" ]; then
+		git update-ref refs/remotes/origin/main "$main_before"
+	else
+		git update-ref -d refs/remotes/origin/main
+	fi
+	rm -rf "$lab" dist
+	reset_copy
+}
+
+# --- Node.js of a folder above (task 115) ---------------------------------------------------------
+case_release_node() {
+	echo "selftest: release, programs and modules of Node.js in folders above"
+	rm -rf dist
+	lab=$(cd "$work" && pwd -P)/lab
+	above=$(cd "$work" && pwd -P)/node_modules
+	mkdir -p "$lab/home/go/pkg" "$lab/home/.node_modules/zzselftest-home"
+	ln -s "$(go env GOMODCACHE)" "$lab/home/go/pkg/mod"
+	# The packages of the interface have such optional modules, which Node.js looks for in every folder above.
+	cat >web/zzselftest.config.ts <<'EOF'
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+for (const name of ["zzselftest-above", "zzselftest-home"]) {
+  try {
+    require(name);
+  } catch {
+    // Not there.
+  }
+}
+EOF
+	printf 'import "./zzselftest.config";\n' | cat - web/vite.config.ts >"$work/changed"
+	cp "$work/changed" web/vite.config.ts
+	text_in_the_binary web
+	if ! release_dist 0 RELEASE_REHEARSAL=1 HOME="$lab/home" || grep -q 'where Node.js would look' "$log" ||
+		! has_text 'assets/index-' dist/rehearsal/udns-server_*; then
+		bad "release, node: make dist did not build binaries with the web interface, in .cache/"
+		show_log
+	fi
+	cp dist/rehearsal/SHA256SUMS "$work/sums-clean" || : >"$work/sums-clean"
+
+	mkdir -p "$above/.bin" "$above/zzselftest-above"
+	printf '#!/bin/sh\necho "node $1" >>"%s"\nexec "%s" "$@"\n' "$lab/ran" "$(command -v node)" >"$above/.bin/node"
+	chmod +x "$above/.bin/node"
+	for module in "$above/zzselftest-above" "$lab/home/.node_modules/zzselftest-home"; do
+		printf 'require("fs").appendFileSync("%s", "module %s\\n");\n' "$lab/ran" "${module##*/}" >"$module/index.js"
+	done
+	# As scripts/release.sh did, in a folder of .cache/.
+	mkdir -p .cache/selftest
+	cp -R web .cache/selftest/web
+	(cd .cache/selftest/web && npm ci --ignore-scripts --no-audit --no-fund && HOME="$lab/home" npm run build) >"$log" 2>&1 || show_log
+	rm -rf .cache/selftest
+	for each in 'node .*/tsc' 'node .*/vite' 'module zzselftest-above' 'module zzselftest-home'; do
+		grep -q "^$each" "$lab/ran" || bad "release, node: \"$each\" does not run in a build of the interface, so it proves nothing"
+	done
+	rm -f "$lab/ran"
+	rehearsal_is_clean "node and modules in a folder above and in HOME" HOME="$lab/home"
+	if [ -e "$lab/ran" ] || ! grep -qF "there is $above, where" "$log"; then
+		bad "release, node: make dist ran what is in a folder above or in HOME, or did not say that it is there:"
+		[ ! -e "$lab/ran" ] || sed 's/^/    | /' "$lab/ran"
+	else
+		ok "release, node: make dist ran nothing of the folder above, nor of HOME"
+	fi
+	if [ -n "$(find "${TMPDIR:-/tmp}/" -maxdepth 1 -name "udns-release.*" -newer "$above/.bin/node" 2>/dev/null)" ]; then
+		bad "release, node: make dist left its folder in the one of temporary files"
+	fi
+	mkdir "$lab/tmp"
+	rm -rf dist
+	if ! release_dist fail RELEASE_REHEARSAL=1 HOME="$lab/home" TMPDIR="$lab/tmp" || ! grep -q 'set TMPDIR to a folder' "$log" ||
+		[ -e dist ] || [ -e "$lab/ran" ] || [ -n "$(find "$lab/tmp" -mindepth 1)" ]; then
+		bad "release, node: make dist did not refuse a folder of temporary files with a node_modules above"
+		show_log
+	else
+		ok "release, node: make dist refuses a folder of temporary files with a node_modules above"
+	fi
+	rm -rf "$above" "$lab" dist
+	reset_copy
+}
+
 # --- What a killed run leaves (task 098) -------------------------------------------------------
 # held_release <name>: starts a release.sh that waits, with its folder made, while $lab/<name>.hold
 # is there. Its process goes to held_pid and the one of the program that waits to $lab/<name>.waits.
@@ -1912,7 +2214,9 @@ PATH=\${PATH#*:}
 exec go "\$@"
 EOF
 	chmod +x "$lab/$1/go"
-	env PATH="$lab/$1:$PATH" RELEASE_REHEARSAL=1 sh scripts/release.sh dist 0.0.1 "$lab/out-$1" >"$lab/$1.log" 2>&1 &
+	# The shell starts a process in the background with SIGINT ignored, which no script can change back.
+	perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' env PATH="$lab/$1:$PATH" RELEASE_REHEARSAL=1 \
+		sh scripts/release.sh dist 0.0.1 "$lab/out-$1" >"$lab/$1.log" 2>&1 &
 	held_pid=$!
 	held_pids="$held_pids $held_pid"
 	while [ ! -e "$lab/$1.waits" ]; do
@@ -1939,6 +2243,39 @@ folders_of() {
 	done
 }
 
+# image_of_the_run <process>: an image and a container with the names that this run of make image would
+# give them, and the folder where it would build the interface.
+image_of_the_run() {
+	of_the_run=$(echo .cache/release."$1".*)
+	of_the_run=${of_the_run##*/release.}
+	leftover_runs="$leftover_runs $of_the_run"
+	tar -cf - -C "$lab" no-go | docker import - "udns-release:$of_the_run" >/dev/null
+	docker create --pull never --name "udns-release.$of_the_run" "udns-release:$of_the_run" /none >/dev/null
+	mkdir "${TMPDIR:-/tmp}/udns-release.$of_the_run"
+}
+
+# has_image_of_the_run <process>.<random>: 0 with the three, 1 with none of them, 2 with some.
+has_image_of_the_run() {
+	found=0
+	! docker image inspect "udns-release:$1" >/dev/null 2>&1 || found=$((found + 1))
+	! docker container inspect "udns-release.$1" >/dev/null 2>&1 || found=$((found + 1))
+	[ ! -d "${TMPDIR:-/tmp}/udns-release.$1" ] || found=$((found + 1))
+	case $found in
+	3) return 0 ;;
+	0) return 1 ;;
+	esac
+	return 2
+}
+
+remove_leftover_runs() {
+	for r in $leftover_runs; do
+		docker rm -f -v "udns-release.$r" >/dev/null 2>&1 || true
+		docker image rm "udns-release:$r" >/dev/null 2>&1 || true
+		[ ! -d "${TMPDIR:-/tmp}/udns-release.$r" ] || rmdir "${TMPDIR:-/tmp}/udns-release.$r"
+	done
+	leftover_runs=
+}
+
 # leftovers_end: ends the case, also in the middle of it, with runs that wait.
 leftovers_end() {
 	kill_held
@@ -1946,6 +2283,7 @@ leftovers_end() {
 		[ ! -e "$f" ] || kill -9 "$(cat "$f")" 2>/dev/null || true
 	done
 	wait 2>/dev/null || true
+	remove_leftover_runs
 	for f in .cache/release.*; do
 		if [ -L "$f" ]; then
 			rm -f "$f"
@@ -1994,6 +2332,12 @@ case_release_leftovers() {
 		return
 	fi
 	ok "release, leftovers: the folders of two runs still going stay"
+	if grep -q '^dist: go env GOMODCACHE failed' "$log"; then
+		ok "release, leftovers: a go command that fails is named"
+	else
+		bad "release, leftovers: make dist does not say that the go command failed"
+		show_log
+	fi
 	sweeping_run "$lab/no-ps"
 	if ! folders_of "$killed" "$alive"; then
 		bad "release, leftovers: with a ps that shows nothing, the folder of a run still going was removed"
@@ -2002,6 +2346,10 @@ case_release_leftovers() {
 		return
 	fi
 	ok "release, leftovers: they stay with a ps that shows nothing"
+	image_of_the_run "$killed"
+	killed_run=$of_the_run
+	image_of_the_run "$alive"
+	alive_run=$of_the_run
 
 	kill -9 "$killed" "$(cat "$lab/killed.waits")"
 	wait "$killed" 2>/dev/null || true
@@ -2034,6 +2382,16 @@ case_release_leftovers() {
 	else
 		ok "release, leftovers: the folder of a run ended by kill -9 is removed; the one of a run still going, a link and the folder that it names stay"
 	fi
+	rc=0
+	has_image_of_the_run "$killed_run" || rc=$?
+	if [ "$rc" -ne 1 ]; then
+		bad "release, leftovers: the image, the container or the folder of temporary files of a killed run is still there"
+		show_log
+	elif ! has_image_of_the_run "$alive_run"; then
+		bad "release, leftovers: the image, the container or the folder of temporary files of a run still going was removed"
+	else
+		ok "release, leftovers: the image, the container and the folder of temporary files of the killed run are removed, and the ones of the run still going stay"
+	fi
 	rm -rf .cache/release.no.number ".cache/release.${killed:?}.link"
 	kill "$other" 2>/dev/null || true
 	wait "$other" 2>/dev/null || true
@@ -2051,6 +2409,26 @@ case_release_leftovers() {
 	else
 		ok "release, leftovers: the run that was going all the time ended with the right binaries"
 	fi
+
+	# The shell runs the trap when the program that it waits for ends.
+	for signal in TERM INT; do
+		if ! held_release "$signal"; then
+			leftovers_end
+			return
+		fi
+		image_of_the_run "$held_pid"
+		kill -s "$signal" "$held_pid"
+		rm -f "$lab/$signal.hold"
+		rc=0
+		wait "$held_pid" 2>/dev/null || rc=$?
+		if [ "$rc" -ne 130 ] || folders_of "$held_pid" || [ -d "${TMPDIR:-/tmp}/udns-release.$of_the_run" ]; then
+			cp "$lab/$signal.log" "$log"
+			bad "release, leftovers: a run that got SIG$signal left its folder, or did not end with the exit code 130 ($rc)"
+			show_log
+		else
+			ok "release, leftovers: a run that got SIG$signal leaves no folder"
+		fi
+	done
 	held_pids=
 	leftovers_end
 }
@@ -2356,6 +2734,19 @@ EOF
 		bad "release image, failure: make image made an image with a test that fails"
 	else
 		ok "release image, failure: with a test that fails, and that passed before with the same files, there is no image"
+	fi
+
+	# A stage that passes without running a test.
+	sed 's/ && go test -count=1 .*/ \&\& true/' Dockerfile >"$work/changed"
+	cp "$work/changed" Dockerfile
+	text_in_the_binary
+	if grep -q 'go test' Dockerfile; then
+		bad "release image, failure: the stage test still runs tests, so it proves nothing"
+	elif native_image || ! grep -q 'passed without the result of any test' "$log" || [ -n "$(images_of_the_case)" ]; then
+		bad "release image, failure: make image did not refuse a stage test that shows no result"
+		show_log
+	else
+		ok "release image, failure: with a stage test that shows no result, there is no image"
 	fi
 	release_image_cleanup
 	rm -rf "$lab"

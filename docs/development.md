@@ -806,6 +806,25 @@ with `checksum mismatch`. The extracted folders of that cache, which nothing che
 interface is built, its npm packages are downloaded again, and npm uses neither its cache in `HOME` nor `~/.npmrc`. A
 `package.json` with `workspaces`, in a folder above the repository, changes nothing: neither npm nor Vite looks at it.
 
+**The commit.** Git trusts what it finds in `.git/objects`: a file put there with another content, under the name of the
+right one, passes `git status` and reaches a copy of the commit. So the copy is made by a fetch into an empty repository,
+in which Git calculates the name of every object from its content: the files, the folders, the commit and its whole
+history. When one is missing or has another content, the command stops and says `cannot copy the commit`; `git fsck --full`
+shows which. A shallow clone stops there too: run `git fetch --unshallow`. `refs/replace` and `info/grafts` do not count,
+so neither puts a commit in `origin/main`. The ref `origin/main` itself is the one of the repository, as last fetched.
+
+**The configuration of Git.** A `.gitconfig`, or the `.git/config` of the repository, may name programs that Git runs:
+`core.fsmonitor` in `git status`, filters, `gpg.program`, hooks. None runs here: the commands that could run one use the
+configuration of the copy, which has nothing of the others but the list of ignored files. So the files of the working
+tree are compared as they are, without filters and without changing line ends.
+
+**Folders above the repository.** `npm run` takes programs, `node` included, from `node_modules/.bin` of every folder
+above, and Node.js takes modules from `node_modules` there and from `~/.node_modules`. The interface is built in `.cache/`
+only when no folder above has a `node_modules`. Otherwise it is built in a folder `udns-release.<process>.<random>` of
+`TMPDIR` (or `/tmp`), removed at the end, and the output says so; when that one has a `node_modules` above it too, the
+command stops and asks for another `TMPDIR`. Node.js and npm themselves are the ones of `PATH`: whoever publishes a
+version answers for them, as for the Go installed.
+
 **The Go toolchain.** When the Go installed is not at the version of `go.mod`, the go command gets that version and
 checks it against the checksum database, which needs the network. One that is already extracted in the module cache of
 `HOME` (`golang.org/toolchain@...`) does not run, since nothing checks it again. When the Go installed is at that version,
@@ -815,12 +834,13 @@ publishes a version answers for the Go installed on the machine.
 **The environment.** Only the variables listed in `scripts/check-env.sh`, the ones that `make check` keeps, reach these
 commands, and `RELEASE_REHEARSAL`. Any other is dropped without a message: `GOAMD64`, `GOARM64`, `GOFIPS140`,
 `GOEXPERIMENT` or `NODE_ENV` would change the binaries, and `GOMODCACHE`, `GOCACHE` or `DOCKER_CONFIG` name other
-folders. The Git configuration of the user does not change the copy that they compile. The same holds for
-`sh scripts/release.sh`, whatever its arguments.
+folders. The same holds for `sh scripts/release.sh`: no argument written by mistake, or copied, skips it. It is no barrier
+against whoever runs the script and wants to skip it, with an `exec` that gives it the number of its own process: the same
+person can change the script.
 
 **A run that was killed** (`kill -9`) leaves its folder, `.cache/release.<process>.<random>`, with hundreds of MB. The
-next run in the same working tree removes it, with the image that the run had not finished, and leaves alone the one of
-a run still going. A folder named `.cache/release.<random>`, of an earlier form of the script, says nothing of its
+next run in the same working tree removes it, with the image that the run had not finished and the folder in `TMPDIR` where
+it was building the interface, and leaves alone the ones of a run still going. A folder named `.cache/release.<random>`, of an earlier form of the script, says nothing of its
 owner and stays: when no `make dist` runs, `chmod -R u+w` and `rm -rf` remove it.
 
 Both refuse a version outside `0.x.y`, a working tree with uncommitted changes or untracked files, and a `HEAD` that
