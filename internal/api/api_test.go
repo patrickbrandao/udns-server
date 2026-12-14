@@ -1,0 +1,96 @@
+package api
+
+import (
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/patrickbrandao/udns-server/internal/api/contract"
+)
+
+// specRoutes is the table of specs/009, with the role written there (— is none, qualquer is any) and the
+// methods that a route without one in the table needs. The routes added to it are at the end.
+const specRoutes = `
+POST /session none
+DELETE /session none
+GET /me any
+PUT /me/password any
+GET /zones viewer
+POST /zones administrator
+DELETE /zones/{zone} administrator
+GET /zones/{zone} viewer
+GET /zones/{zone}/rrsets viewer
+PUT /zones/{zone}/rrsets/{name}/{type} editor
+DELETE /zones/{zone}/rrsets/{name}/{type} editor
+POST /zones/{zone}/batches editor
+GET /zones/{zone}/history viewer
+POST /zones/{zone}/restore editor
+GET /zones/{zone}/dnssec viewer
+POST /zones/{zone}/dnssec/{action} administrator
+PUT /zones/{zone}/query-log administrator
+GET /zones/{zone}/tsig-keys editor
+POST /zones/{zone}/tsig-keys editor
+DELETE /zones/{zone}/tsig-keys/{key} editor
+GET /tokens any
+POST /tokens any
+DELETE /tokens/{token} any
+GET /users administrator
+POST /users administrator
+GET /users/{user} administrator
+PATCH /users/{user} administrator
+DELETE /users/{user} administrator
+GET /users/{user}/permissions administrator
+PUT /users/{user}/permissions/{zone} administrator
+DELETE /users/{user}/permissions/{zone} administrator
+GET /servers administrator
+DELETE /servers/{server} administrator
+GET /debug administrator
+PUT /debug administrator
+GET /audit administrator
+GET /access-log administrator
+GET /openapi.json none
+GET /status any
+GET /zones/{zone}/rrsets/{name}/{type} viewer
+GET /query-log administrator
+PUT /query-log administrator
+GET /query-log/entries administrator
+`
+
+func TestContractHasTheRoutesOfTheSpec(t *testing.T) {
+	c, err := contract.Load(Contract())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, len(c.Operations))
+	for i, o := range c.Operations {
+		got[i] = fmt.Sprintf("%s %s %s", o.Method, o.Path, o.MinimumRole)
+	}
+	want := strings.Split(strings.TrimSpace(specRoutes), "\n")
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// Examples never have the name or the address of somebody (RFC 2606, RFC 5737 and RFC 3849).
+func TestContractHasOnlyReservedNames(t *testing.T) {
+	text := string(Contract())
+	for _, address := range regexp.MustCompile(`\b\d{1,3}(\.\d{1,3}){3}\b`).FindAllString(text, -1) {
+		if !regexp.MustCompile(`^(192\.0\.2|198\.51\.100|203\.0\.113|25\.2\.0)\.`).MatchString(address) {
+			t.Errorf("the address %s is not reserved for examples", address)
+		}
+	}
+	for _, name := range regexp.MustCompile(`(?i)\b([a-z0-9-]+)\.(com|net|org|io|dev|br)\b`).FindAllString(text, -1) {
+		if !strings.HasPrefix(strings.ToLower(name), "example.") {
+			t.Errorf("the name %s is not reserved for examples", name)
+		}
+	}
+	for _, address := range regexp.MustCompile(`\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,7}`).FindAllString(text, -1) {
+		if !strings.HasPrefix(address, "2001:db8:") && !regexp.MustCompile(`^\d\d:\d\d:\d\d$`).MatchString(address) {
+			t.Errorf("the address %s is not reserved for examples", address)
+		}
+	}
+}

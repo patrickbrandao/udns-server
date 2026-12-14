@@ -5,6 +5,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Added
+
+- Contract of the HTTP API, `openapi.yaml`: every route, field, limit and error code, with examples and the least role
+  of each route. No route answers yet. `docs/api.md` explains it, and `make check` verifies it (step `contract`).
+
 ## [0.0.2] - 2026-12-14
 
 ### Added

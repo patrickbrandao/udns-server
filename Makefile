@@ -2,6 +2,7 @@
 # and artifacts of a version (specs/003; D-0050).
 #
 #   make tools       install the pinned tools into .tools/ (nothing outside the repository)
+#   make contract-write  write internal/api/openapi.json after a change to openapi.yaml
 #   make hooks       enable the Git hooks in .githooks/ of the main working tree, for all the
 #                    worktrees (pre-push runs `make check` on every commit that the remote
 #                    does not have, in a clean copy; scripts/install-hooks.sh)
@@ -27,6 +28,9 @@
 #   ignored      no file that Git ignores in cmd/, internal/, web/src/ or test/, except
 #                .DS_Store: git add -A would leave it out without a word; see
 #                scripts/check-ignored.sh (always passes in the clean copy of the hook)
+#   contract     openapi.yaml: syntax, references, codes of errors, examples against their
+#                schemas and the rules of specs/009, and internal/api/openapi.json, which the
+#                server embeds, has the same content (internal/api/contract)
 #   web-format   npm run format:check   (Prettier)            only if web/package.json exists
 #   web-lint     npm run lint           (ESLint)              only if web/package.json exists
 #   web-types    npm run typecheck      (tsc --noEmit)        only if web/package.json exists
@@ -222,7 +226,7 @@ endif
 
 # The steps of check and check-full, in order. Load and network faults join CHECK_FULL_STEPS in
 # the phases that create them (specs/PLAN.md).
-override CHECK_STEPS := fmt tidy orphans ignored web-format web-lint web-types web-build web-budget compile lint \
+override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
 override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare crash fuzz
 
@@ -296,7 +300,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 .NOTPARALLEL:
 
 .PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare crash fuzz \
-	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored compile lint test coverage image-test vuln vuln-full secrets build \
+	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
 help:
@@ -375,6 +379,15 @@ ignored:
 	@$(call banner,ignored: no file that Git ignores in the source folders)
 	@sh scripts/check-ignored.sh || \
 		$(call fail,ignored,files that Git ignores are in the source folders (above); version them with an exception or move them out)
+
+contract:
+	@$(call banner,contract: openapi.yaml and the JSON that the server embeds)
+	@$(CACHED) $(GO) run ./internal/api/contract/contractcheck openapi.yaml internal/api/openapi.json || \
+		$(call fail,contract,the contract of the API is not right (above); see docs/api.md)
+
+# Checks openapi.yaml and writes the JSON that the server embeds.
+contract-write:
+	@$(CACHED) $(GO) run ./internal/api/contract/contractcheck -write openapi.yaml internal/api/openapi.json
 
 # go build compiles every package, not only those that a main package imports; go vet
 # type-checks the tests too. Both for each target platform, whatever this machine is.

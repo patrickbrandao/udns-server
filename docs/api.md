@@ -1,0 +1,189 @@
+# API
+
+The HTTP API administers everything that the [web interface](web-interface.md) does, which has no other way in. Its
+contract is [`openapi.yaml`](../openapi.yaml), in OpenAPI 3.1: every route, field, limit and error is there, with
+examples. A running server gives the contract of its own version, in JSON, at `/api/v1/openapi.json`, without a
+credential.
+
+> **No route answers yet.** The contract comes first. `x-phase` says in which phase of the [plan](../specs/PLAN.md)
+> each route arrives; until then it answers 404 with the code `route_not_found`.
+
+## The first request
+
+Create a token in **Your account**, in the web interface, and send it in `Authorization`:
+
+```sh
+curl -H "Authorization: Bearer $UDNS_TOKEN" https://ns1.example.net/api/v1/zones
+```
+
+- A token may have a role lower than the one of its account, a list of zones and an end. It never does more than its
+  account can do at that moment.
+- A token restricted to ACME challenges reads the zones of its list and changes only the TXT records of the challenge
+  ([routes](#what-each-route-asks-for) with `x-acme-token`).
+- Tokens and the password are managed only from a session, not with a token.
+- The limit is 20 requests per second for each token or session. Beyond it the answer is 429, with the seconds to wait
+  in `Retry-After`.
+
+The browser uses a session instead: `POST /session` gives the cookie `__Host-udns-session`. Requests with the cookie
+that change something need the header `X-UDNS-Request: web`, which a page of another site cannot send. When a request
+has a token and a cookie, only the token counts.
+
+## Names and values
+
+- The name of a record set is relative to its zone: `www`, or `@` for the zone itself. The other names are complete.
+- Inside the data of a record, as in `MX` or `CNAME`, a complete name **ends in a dot**: `10 mail.example.com.`.
+  Without it, the name is relative to the zone, as in a zone file. Answers always have the dot. [DNS protocol](dns.md)
+  has the format of each type.
+- The name servers and the contact of a new zone need the final dot. The contact is the mailbox as a name:
+  `first.last@example.net` is written `first\.last.example.net.`.
+- The slash of a zone such as `0/25.2.0.192.in-addr.arpa` goes in the address as `%2F`. Behind a proxy that refuses
+  it, use `%5C047`, the same slash in the escape of DNS.
+- The server sets the serial of the SOA record. The one that you send is ignored.
+- Instants are in UTC: `2026-01-31T12:00:00Z`.
+- A field without a value is `null`, and is never left out. A field or a parameter that the contract does not have is
+  refused, so a typing mistake is never ignored.
+
+## Changing without overwriting others
+
+Every item has a `version`. Read the item, and send its version back with the change:
+
+```sh
+curl -X PUT https://ns1.example.net/api/v1/zones/example.com/rrsets/www/A \
+  -H "Authorization: Bearer $UDNS_TOKEN" -H 'Content-Type: application/json' \
+  -H 'If-Match: "019c14182c00000000a1b2c3d4e5f607"' \
+  -d '{"ttl": 300, "records": ["192.0.2.1"]}'
+```
+
+| To | Send | If somebody was first |
+|---|---|---|
+| change or delete an item | `If-Match` with its version, in quotes (the header `ETag` of the answer) | 412, with the current value in `current` |
+| create a record set or a permission with `PUT` | `If-None-Match: *` | 412, with the value that exists in `current` |
+| change several record sets at once | in each change of `POST /zones/{zone}/batches`, its `version`, or `null` for a new set | 412, with the list `conflicts`; nothing is written |
+| restore | `If-Match` with the `content_version` that the dry run gave | 412, with the zone in `current` |
+
+Without a version the answer is 428. A zone has two versions: `version` is of the zone itself, and `content_version`
+changes with anything in it.
+
+`dry_run=true`, in batches and restorations, writes nothing and says what would change and, in `problems`, what would
+refuse it. The result of a change also has `warnings`, which refuse nothing.
+
+## Errors
+
+Errors follow RFC 9457 (`application/problem+json`). Programs decide by `code`; `detail` is for people, and may
+change:
+
+```json
+{
+  "type": "about:blank",
+  "title": "Unprocessable Entity",
+  "status": 422,
+  "code": "invalid_request",
+  "detail": "One value is not accepted.",
+  "errors": [{ "index": null, "field": "ttl", "name": null, "type": null, "detail": "The TTL must be 2147483647 or less." }]
+}
+```
+
+The codes are a closed list, `x-problem-codes` in the contract, with the status, the meaning and the other fields of
+each one. Three rules are worth knowing:
+
+- **An error with a `code` means that nothing was done**, with one exception, `result_unknown`.
+- A zone that your account, or your token, does not see gets the same answer as one that does not exist.
+- No error repeats the password, the token or the secret that you sent.
+
+### When you do not know whether a change was made
+
+It happens with the code `result_unknown` (status 500: the disk failed while the change was being confirmed), and when
+no answer comes: the connection broke, the time ended, or a proxy answered by itself, without a `code`. The API never
+answers 502 nor 504: these come from whoever is in the middle. After `result_unknown`, the server refuses changes with
+`writes_stopped` until it restarts, and then the change is there, whole, or not at all.
+
+Read the item again, or repeat the same request:
+
+| Request | What repeating it does |
+|---|---|
+| with `If-Match` or a `version` | 412 if the first one worked: `current` has the new value |
+| `PUT` with `If-None-Match: *` | 412 if the first one worked. If somebody deleted the item meanwhile, it is created again |
+| `DELETE` | 404 if the first one worked |
+| `POST /zones`, `POST /users` | 409 (`zone_exists`, `user_exists`) if the first one worked |
+| `POST /tokens`, `POST` of a TSIG key | 409 (`name_in_use`) if the first one worked. Its secret is lost: delete it and create another one |
+| `PUT /me/password` | 422 in the field `current_password` if the first one worked |
+
+## Lists
+
+A list has `items` and `next_cursor`. Send the cursor back, with the same filters, to get the next page:
+
+```sh
+curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zones/example.com/rrsets?limit=1000&cursor=...'
+```
+
+- Pages have 100 items, or `limit`, up to 1000. A page may be shorter than asked. **Only `next_cursor: null` is the
+  end.**
+- Filters compare the whole value, without regard to the case of letters. Only `search` finds a part of a name.
+
+## Limits
+
+| What | Limit |
+|---|---|
+| body of a request | 1 MB |
+| requests | 20 per second for each token or session, or for each address without a credential |
+| items in a page | 1000 |
+| changes in a batch, and in a restoration | 1000 |
+| zones created at once | 256 |
+| tokens of an account, TSIG keys of a zone | 100 |
+| query logging of the server, debug mode | up to 72 hours |
+
+## What each route asks for
+
+These fields of the contract are for programs, such as the tests that check every route with every role:
+
+| Field | In | Meaning |
+|---|---|---|
+| `x-minimum-role` | operation | the least role: `none` (no credential), `any` (any account), `viewer`, `editor` or `administrator` |
+| `security` | operation | `session`, `token` or both; empty with the role `none` |
+| `x-acme-token` | operation | a token restricted to ACME challenges may use it |
+| `x-temporary-password` | operation | open to a session that still has to change its temporary password |
+| `x-renews-session` | operation | `false` when it does not count as use of the session |
+| `x-shows-secret` | operation | the answer has a secret, shown only once |
+| `x-phase` | operation | phase of the plan that brings it |
+| `x-codes` | response | the codes that the error may have |
+| `x-problem-codes` | contract | the list of codes; `done: unknown` marks the one that does not mean that nothing was done |
+| `x-free-text` | schema | any text: whoever shows it must not trust it |
+| `x-secret` | schema | never logged, and never repeated in an answer |
+
+In a path that starts with `/zones/{zone}`, the role is the one in that zone. In the others, `administrator` is an
+administrator, or a token of one with that role and without a list of zones. `GET /zones` is open to any account,
+which gets only the zones that it sees.
+
+## Changing the contract
+
+The contract is public: routes, fields and codes change only with the approval that the
+[specifications](../specs/002-organizacao-do-trabalho.md) ask for. After a change to `openapi.yaml`:
+
+```sh
+make contract-write
+```
+
+It checks the file and writes `internal/api/openapi.json`, which the server embeds; commit both. `make check` does the
+same check in the step `contract`, and fails when the two files differ. Each error has the place and the reason.
+
+The checker (`internal/api/contract`) accepts only what it checks, and refuses any other keyword: a rule that nobody
+checks would be a promise that nobody keeps.
+
+- **YAML:** one document, without anchors, repeated keys, dates or fractions without quotes.
+- **References:** `$ref` to `#/components/...` of the same file, and only `description` beside it. Nothing may be left
+  without use.
+- **JSON Schema:** `type` (one, or a list of one and `null`), `enum`, `const` (a text), `default`, `oneOf`, `allOf`
+  (only to add fields to an object), `properties`, `required`, `additionalProperties` (`true` or `false`), `items`,
+  `pattern`, `format` (only `date-time`, in UTC) and the limits `minLength`, `maxLength`, `minimum`, `maximum`,
+  `minItems`, `maxItems` and `minProperties`.
+- **Every value has a limit:** texts have `maxLength` and one of `enum`, `const`, `format`, `pattern` and
+  `x-free-text`; numbers have `minimum` and `maximum`; lists have `maxItems`.
+- **Requests** refuse unknown fields (`additionalProperties: false`). **Answers** do not say so in the contract, so
+  that a later version may add fields, but the tests refuse a field that the contract does not have.
+- **Operations:** the answers that each kind needs (401 and 403 with a credential, 404 with a parameter in the path,
+  412 and 428 with `If-Match`, 413, 415 and 422 with a body, and 400, 429, 500 and 503 always), the headers of each
+  one, and one answer of success. A `DELETE` answers 204.
+- **Examples:** every body has at least one, which follows its schema. An error has a code of its own answer.
+
+Tests of the API use the same package against the real answers: `Contract.Find` gives the operation of a request,
+`Contract.Check` compares the answer with the contract, and `Operation.Refusal` says what each role must get.

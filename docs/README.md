@@ -6,6 +6,7 @@ There is nothing to install yet. Pages are added along with each feature.
 
 - [Command line](cli.md)
 - [Web interface](web-interface.md)
+- [API](api.md)
 - [Configuration](configuration.md)
 - [Development checks](development.md)
 - [Logging](logging.md)

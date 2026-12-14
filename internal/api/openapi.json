@@ -1,0 +1,7868 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "udns-server API",
+  "version": "1",
+  "license": {
+   "name": "Apache 2.0",
+   "identifier": "Apache-2.0"
+  },
+  "description": "Administration of an authoritative DNS server. The web interface and the MCP server follow the same rules.\n\n**Format.** JSON in UTF-8. Names of fields and values of lists are in `snake_case`. Instants are in UTC,\nsuch as `2026-01-31T12:00:00Z`. A field that has no value is `null`, never absent. A request with a\nfield or a parameter that is not here is refused. Later versions may add routes, fields to answers and\nvalues to lists of words in answers: a client ignores the fields that it does not know.\n\n**Authentication.** `Authorization: Bearer <token>`, or the cookie of a session. When a request has both, the\ntoken counts and the cookie is ignored. A request with the cookie that is not a GET also needs the header\n`X-UDNS-Request: web`, and so do signing in and signing out: a page of another site cannot send it.\n\n**Permission.** Checked in this order: the credential (401), the header above, the temporary password and the kind\nof credential (403), whether the account sees the zone (404), and its role (403). A zone that the account, or\nthe token, does not see gets the same answer as one that does not exist. `x-minimum-role` has the least\nrole of each operation:\n\n- `none`: no credential is needed;\n- `any`: any account;\n- `viewer`, `editor`, `administrator`: in the zone, in a path that starts with `/zones/{zone}`;\n- `administrator` in any other path: an administrator, and a token of one, with that role and without a list of zones;\n- `viewer` in `GET /zones`: any account, which gets the zones that it sees, maybe none.\n\n**Versions.** Each item has a `version`, an opaque text. A single item also has it in the header `ETag`, in quotes.\nA change sends in `If-Match` the version that was read: without it the answer is 428, and with one that is\nnot the current one, 412 with the current value. To create a record set or a permission with `PUT`, send\n`If-None-Match: *` instead. Lists and weak tags are refused. What is created with `POST`, the session and the\nown password (where the current password takes its place) have no version to send.\n\n**Errors.** RFC 9457, as `application/problem+json`, with a `code` from the closed list `x-problem-codes`. An\nerror with a `code` means that nothing was done, whatever its status, except `result_unknown`: the disk failed\nat the confirmation, and the change is there, whole, or not at all, after the server restarts. The API never\nanswers 502 nor 504. No error repeats a password, a token or a secret of the request.\n\n**Lists.** Pages of 100 items, or of `limit`, up to 1000. A page may have fewer items than asked, so that the\nanswer is not too long: only `next_cursor: null` means the end. A cursor is opaque and valid only with the same\nfilters. A filter compares the whole value, without regard to the case of letters; only `search` looks for a part.\n\n**Limits.** Bodies of up to 1 MB, and 20 requests per second for each token or session, or for each address when\nthere is none.\n"
+ },
+ "servers": [
+  {
+   "url": "/api/v1",
+   "description": "The server that has this contract"
+  }
+ ],
+ "tags": [
+  {
+   "name": "Session",
+   "description": "Signing in, the own account and its password."
+  },
+  {
+   "name": "Server",
+   "description": "State of this server and its contract."
+  },
+  {
+   "name": "Zones",
+   "description": "Zones that the account sees."
+  },
+  {
+   "name": "Records",
+   "description": "Sets of records with the same name and type."
+  },
+  {
+   "name": "History",
+   "description": "Batches of a zone, and the way back to older values."
+  },
+  {
+   "name": "DNSSEC",
+   "description": "State, DS records and change of the key."
+  },
+  {
+   "name": "TSIG keys",
+   "description": "Keys of a zone for DNS UPDATE."
+  },
+  {
+   "name": "Tokens",
+   "description": "API tokens of the own account."
+  },
+  {
+   "name": "Accounts",
+   "description": "Accounts and their roles in each zone."
+  },
+  {
+   "name": "Servers",
+   "description": "Servers of the group."
+  },
+  {
+   "name": "Logs",
+   "description": "Query logging, debug mode, audit and accesses."
+  }
+ ],
+ "x-problem-codes": [
+  {
+   "code": "malformed_request",
+   "status": 400,
+   "done": "nothing",
+   "meaning": "The body is not JSON, or a parameter or a header is unknown, repeated or not in its format."
+  },
+  {
+   "code": "invalid_cursor",
+   "status": 400,
+   "done": "nothing",
+   "meaning": "The cursor is not of this list with these filters. Read the list from its start."
+  },
+  {
+   "code": "authentication_required",
+   "status": 401,
+   "done": "nothing",
+   "meaning": "The request has no credential, or its session has ended. Sign in."
+  },
+  {
+   "code": "invalid_token",
+   "status": 401,
+   "done": "nothing",
+   "meaning": "The token does not exist, has expired or was revoked, or its account is not active. The answer does not say which."
+  },
+  {
+   "code": "invalid_credentials",
+   "status": 401,
+   "done": "nothing",
+   "meaning": "Wrong user name or password, or an account that is not active. The answer is the same in all cases, also in the time that it takes."
+  },
+  {
+   "code": "forbidden",
+   "status": 403,
+   "done": "nothing",
+   "meaning": "The role of the account, or of the token, does not allow this operation."
+  },
+  {
+   "code": "credential_not_accepted",
+   "status": 403,
+   "done": "nothing",
+   "meaning": "The operation needs a session, or the token is restricted to ACME challenges and this is something else."
+  },
+  {
+   "code": "password_change_required",
+   "status": 403,
+   "done": "nothing",
+   "meaning": "The password is temporary. Until it is changed, the session only reads the account, changes the password and ends."
+  },
+  {
+   "code": "forged_request",
+   "status": 403,
+   "done": "nothing",
+   "meaning": "A change with the cookie of a session came without the header X-UDNS-Request."
+  },
+  {
+   "code": "insecure_connection",
+   "status": 403,
+   "done": "nothing",
+   "meaning": "Signing in is refused over HTTP without encryption, except from this machine or through a trusted proxy that reports HTTPS."
+  },
+  {
+   "code": "not_found",
+   "status": 404,
+   "done": "nothing",
+   "meaning": "The item does not exist, or the account does not see it. The answer does not say which."
+  },
+  {
+   "code": "route_not_found",
+   "status": 404,
+   "done": "nothing",
+   "meaning": "The API has no such path in this version."
+  },
+  {
+   "code": "method_not_allowed",
+   "status": 405,
+   "done": "nothing",
+   "meaning": "The path exists, with other methods. The header Allow lists them."
+  },
+  {
+   "code": "zone_exists",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "One of the zones to create already exists.",
+   "fields": [
+    "errors"
+   ]
+  },
+  {
+   "code": "user_exists",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "There is already an account with this user name.",
+   "fields": [
+    "errors"
+   ]
+  },
+  {
+   "code": "name_in_use",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "The account already has a token, or the zone a TSIG key, with this name. If it came from an attempt without an answer, delete it and create another one.",
+   "fields": [
+    "errors"
+   ]
+  },
+  {
+   "code": "limit_reached",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "The account already has 100 tokens, or the zone 100 TSIG keys.",
+   "fields": [
+    "errors"
+   ]
+  },
+  {
+   "code": "last_administrator",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "The change would leave the group without an active administrator."
+  },
+  {
+   "code": "own_server",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "A server does not remove itself from the group. Ask another one."
+  },
+  {
+   "code": "dnssec_wrong_state",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "The action does not apply to the present state of the zone. allowed_actions has the ones that do."
+  },
+  {
+   "code": "dnssec_waiting",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "The action applies only after a waiting period, which ends at available_at.",
+   "fields": [
+    "available_at"
+   ]
+  },
+  {
+   "code": "secret_missing",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "The secret part of the item has not arrived from the other servers yet. Wait, or give a new one."
+  },
+  {
+   "code": "log_unavailable",
+   "status": 409,
+   "done": "nothing",
+   "meaning": "The queries are not logged to a file of this server, so the API cannot read them."
+  },
+  {
+   "code": "version_conflict",
+   "status": 412,
+   "done": "nothing",
+   "meaning": "The item changed after it was read, or exists and was to be created. The error has the current value.",
+   "fields": [
+    "current",
+    "conflicts"
+   ]
+  },
+  {
+   "code": "body_too_large",
+   "status": 413,
+   "done": "nothing",
+   "meaning": "The body has more than 1 MB."
+  },
+  {
+   "code": "unsupported_media_type",
+   "status": 415,
+   "done": "nothing",
+   "meaning": "The body must be application/json in UTF-8, without compression."
+  },
+  {
+   "code": "invalid_request",
+   "status": 422,
+   "done": "nothing",
+   "meaning": "A value is not accepted. errors says which ones and why.",
+   "fields": [
+    "errors"
+   ]
+  },
+  {
+   "code": "invalid_zone",
+   "status": 422,
+   "done": "nothing",
+   "meaning": "The zone would break a rule of DNS with this change. errors says where.",
+   "fields": [
+    "errors"
+   ]
+  },
+  {
+   "code": "version_required",
+   "status": 428,
+   "done": "nothing",
+   "meaning": "The change came without If-Match, and is not a creation with If-None-Match."
+  },
+  {
+   "code": "rate_limited",
+   "status": 429,
+   "done": "nothing",
+   "meaning": "More than 20 requests in a second. Retry-After says when to try again."
+  },
+  {
+   "code": "too_many_attempts",
+   "status": 429,
+   "done": "nothing",
+   "meaning": "Too many failed attempts to sign in, with this user name or from this address. The answer is the same for a user name that does not exist."
+  },
+  {
+   "code": "internal_error",
+   "status": 500,
+   "done": "nothing",
+   "meaning": "A defect of the server. Everything was undone, and the service log has the cause."
+  },
+  {
+   "code": "result_unknown",
+   "status": 500,
+   "done": "unknown",
+   "meaning": "The disk failed while the change was being confirmed. It is there, whole, or not at all, after the server restarts. Until then no change is accepted."
+  },
+  {
+   "code": "not_ready",
+   "status": 503,
+   "done": "nothing",
+   "meaning": "The server does not have its first complete copy of the data yet, or is stopping."
+  },
+  {
+   "code": "overloaded",
+   "status": 503,
+   "done": "nothing",
+   "meaning": "Too many requests are waiting. Retry-After says when to try again."
+  },
+  {
+   "code": "storage_unavailable",
+   "status": 503,
+   "done": "nothing",
+   "meaning": "The database could not be read or written."
+  },
+  {
+   "code": "storage_full",
+   "status": 503,
+   "done": "nothing",
+   "meaning": "There is no space left on the disk of the server."
+  },
+  {
+   "code": "writes_stopped",
+   "status": 503,
+   "done": "nothing",
+   "meaning": "The database accepts no change until the server restarts, because an earlier one ended in result_unknown."
+  }
+ ],
+ "paths": {
+  "/openapi.json": {
+   "get": {
+    "operationId": "getContract",
+    "tags": [
+     "Server"
+    ],
+    "summary": "This contract, in JSON",
+    "security": [],
+    "x-minimum-role": "none",
+    "x-phase": "F2",
+    "responses": {
+     "200": {
+      "description": "The contract of the version that is running.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "additionalProperties": true
+        },
+        "example": {
+         "openapi": "3.1.0"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/session": {
+   "post": {
+    "operationId": "signIn",
+    "tags": [
+     "Session"
+    ],
+    "summary": "Sign in",
+    "description": "Starts a session, valid only in this server, for 30 minutes without use and 24 hours at most (configurable). An\nunknown account, a wrong password, an account that is not active and a value that no account could have get the\nsame answer. After 5 failures in 15 minutes for the same user name and address, or 50 in an hour for the\naddress, attempts are refused for 15 minutes or an hour.\n",
+    "security": [],
+    "x-minimum-role": "none",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Credentials"
+       },
+       "example": {
+        "username": "alice",
+        "password": "example-password"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The account that signed in.",
+      "headers": {
+       "Set-Cookie": {
+        "$ref": "#/components/headers/SetCookie"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Account"
+        },
+        "example": {
+         "username": "alice",
+         "email": "alice@example.com",
+         "administrator": false,
+         "must_change_password": false
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "description": "Not signed in.",
+      "headers": {
+       "WWW-Authenticate": {
+        "$ref": "#/components/headers/WWWAuthenticate"
+       }
+      },
+      "x-codes": [
+       "invalid_credentials"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Unauthorized",
+         "status": 401,
+         "code": "invalid_credentials",
+         "detail": "The user name or the password is wrong."
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "Refused before the password is looked at.",
+      "x-codes": [
+       "insecure_connection",
+       "forged_request"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Forbidden",
+         "status": 403,
+         "code": "insecure_connection",
+         "detail": "This connection is not encrypted. Use HTTPS to sign in."
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "description": "Too many attempts, or too many requests.",
+      "headers": {
+       "Retry-After": {
+        "$ref": "#/components/headers/RetryAfter"
+       }
+      },
+      "x-codes": [
+       "too_many_attempts",
+       "rate_limited"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Too Many Requests",
+         "status": 429,
+         "code": "too_many_attempts",
+         "detail": "Too many failed attempts to sign in."
+        }
+       }
+      }
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "signOut",
+    "tags": [
+     "Session"
+    ],
+    "summary": "Sign out",
+    "description": "Ends the session of the cookie. The answer is the same when there is none.",
+    "security": [],
+    "x-minimum-role": "none",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "There is no session any more, and the cookie is removed.",
+      "headers": {
+       "Set-Cookie": {
+        "$ref": "#/components/headers/SetCookie"
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "403": {
+      "description": "The request may come from another site.",
+      "x-codes": [
+       "forged_request"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Forbidden",
+         "status": 403,
+         "code": "forged_request",
+         "detail": "The header X-UDNS-Request: web is missing."
+        }
+       }
+      }
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/me": {
+   "get": {
+    "operationId": "getMe",
+    "tags": [
+     "Session"
+    ],
+    "summary": "The own account",
+    "description": "The account of the session or of the token. A token may do less than its account.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "any",
+    "x-phase": "F2",
+    "x-temporary-password": true,
+    "responses": {
+     "200": {
+      "description": "The account.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Account"
+        },
+        "example": {
+         "username": "alice",
+         "email": null,
+         "administrator": false,
+         "must_change_password": true
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/me/password": {
+   "put": {
+    "operationId": "changeOwnPassword",
+    "tags": [
+     "Session"
+    ],
+    "summary": "Change the own password",
+    "description": "Ends the other sessions of the account; this one goes on. A wrong current password is refused with `invalid_request`,\nin the field `current_password`, and counts as a failed attempt to sign in. It takes the place of `If-Match`: after\nan attempt without an answer, a new one that gets this error means that the first one worked.\n",
+    "security": [
+     {
+      "session": []
+     }
+    ],
+    "x-minimum-role": "any",
+    "x-phase": "F2",
+    "x-temporary-password": true,
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/PasswordChange"
+       },
+       "example": {
+        "current_password": "example-password",
+        "new_password": "another-example-password"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The account, with its new password.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Account"
+        },
+        "example": {
+         "username": "alice",
+         "email": null,
+         "administrator": false,
+         "must_change_password": false
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "409": {
+      "$ref": "#/components/responses/SecretMissing"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "description": "Too many attempts with a wrong current password, or too many requests.",
+      "headers": {
+       "Retry-After": {
+        "$ref": "#/components/headers/RetryAfter"
+       }
+      },
+      "x-codes": [
+       "too_many_attempts",
+       "rate_limited"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Too Many Requests",
+         "status": 429,
+         "code": "too_many_attempts",
+         "detail": "Too many failed attempts."
+        }
+       }
+      }
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/status": {
+   "get": {
+    "operationId": "getStatus",
+    "tags": [
+     "Server"
+    ],
+    "summary": "State of this server",
+    "description": "Made to be read every few seconds. It does not count as use of the session, which still ends after 30 minutes.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "any",
+    "x-phase": "F2",
+    "x-renews-session": false,
+    "responses": {
+     "200": {
+      "description": "The state now.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Status"
+        },
+        "example": {
+         "server": "ns1",
+         "state": "partial",
+         "since": "2026-01-31T12:00:00Z",
+         "peers_total": 2,
+         "peers_connected": 1,
+         "pending_batches": 3,
+         "missing_secrets": 0,
+         "query_log": {
+          "enabled": true,
+          "until": "2026-01-31T18:00:00Z"
+         },
+         "debug": {
+          "enabled": false,
+          "until": null
+         },
+         "warnings": [
+          {
+           "code": "clock_skew",
+           "detail": "The clock of ns2 is 14 seconds ahead."
+          }
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/zones": {
+   "get": {
+    "operationId": "listZones",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "Zones that the account sees",
+    "description": "In the canonical order of DNS names.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F2",
+    "x-acme-token": true,
+    "parameters": [
+     {
+      "name": "search",
+      "in": "query",
+      "description": "Only the zones that have this text in the name.",
+      "schema": {
+       "$ref": "#/components/schemas/SearchText"
+      }
+     },
+     {
+      "name": "query_log",
+      "in": "query",
+      "description": "Only the zones with the query logging on, or off.",
+      "schema": {
+       "type": "boolean"
+      }
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of zones.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ZonePage"
+        },
+        "example": {
+         "items": [
+          {
+           "name": "example.com",
+           "role": "editor",
+           "rrset_count": 12,
+           "inactive_rrset_count": 1,
+           "serial": 1769860800,
+           "updated_at": "2026-01-31T12:00:00Z",
+           "dnssec": "active",
+           "query_log": {
+            "enabled": false,
+            "until": null
+           },
+           "stale_challenges": [
+            "_acme-challenge.www"
+           ],
+           "content_version": "019c14182c00000000a1b2c3d4e5f607",
+           "version": "019bf9c58800000000a1b2c3d4e5f607"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "post": {
+    "operationId": "createZones",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "Create one or more zones",
+    "description": "Creates all the zones, or none, each with its SOA and NS records. The list is for the reverse zones of a block of\naddresses. A zone created again does not get back what the deleted one had; its history is still there, and only\nan administrator sees the part from before the new creation.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NewZones"
+       },
+       "examples": {
+        "one": {
+         "summary": "One zone",
+         "value": {
+          "names": [
+           "example.com"
+          ],
+          "nameservers": [
+           "ns1.example.net.",
+           "ns2.example.net."
+          ],
+          "contact": "hostmaster.example.net."
+         }
+        },
+        "reverse": {
+         "summary": "The reverse zones of 192.0.2.0/25 and 198.51.100.0/24",
+         "value": {
+          "names": [
+           "0/25.2.0.192.in-addr.arpa",
+           "100.51.198.in-addr.arpa"
+          ],
+          "nameservers": [
+           "ns1.example.net."
+          ],
+          "contact": "first\\.last.example.net."
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "The new zones, in the order of the request.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/CreatedZones"
+        },
+        "example": {
+         "items": [
+          {
+           "name": "example.com",
+           "role": "administrator",
+           "rrset_count": 2,
+           "inactive_rrset_count": 0,
+           "serial": 1769860800,
+           "updated_at": "2026-01-31T12:00:00Z",
+           "dnssec": "unsigned",
+           "query_log": {
+            "enabled": false,
+            "until": null
+           },
+           "stale_challenges": [],
+           "content_version": "019c14182c00000000a1b2c3d4e5f607",
+           "version": "019c14182c00000000a1b2c3d4e5f607"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "409": {
+      "description": "One of the zones exists. None was created.",
+      "x-codes": [
+       "zone_exists"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/ProblemWithErrors"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "zone_exists",
+         "detail": "One of the zones already exists.",
+         "errors": [
+          {
+           "index": 0,
+           "field": "names",
+           "name": null,
+           "type": null,
+           "detail": "The zone example.com already exists."
+          }
+         ]
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "get": {
+    "operationId": "getZone",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "One zone",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F2",
+    "x-acme-token": true,
+    "responses": {
+     "200": {
+      "description": "The zone.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Zone"
+        },
+        "example": {
+         "name": "example.com",
+         "role": "viewer",
+         "rrset_count": 12,
+         "inactive_rrset_count": 0,
+         "serial": 1769860800,
+         "updated_at": "2026-01-31T12:00:00Z",
+         "dnssec": "unsigned",
+         "query_log": {
+          "enabled": false,
+          "until": null
+         },
+         "stale_challenges": [],
+         "content_version": "019c14182c00000000a1b2c3d4e5f607",
+         "version": "019bf9c58800000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "deleteZone",
+    "tags": [
+     "Zones"
+    ],
+    "summary": "Delete a zone",
+    "description": "Deletes the zone with its records, its keys and the permissions in it, in all the servers.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "The zone is deleted."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "$ref": "#/components/responses/ZoneChanged"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/rrsets": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "get": {
+    "operationId": "listRRsets",
+    "tags": [
+     "Records"
+    ],
+    "summary": "Records of a zone",
+    "description": "In the canonical order of DNS names, also the inactive sets. With a token restricted to ACME challenges, only the sets\nthat it may change.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F2",
+    "x-acme-token": true,
+    "parameters": [
+     {
+      "name": "name",
+      "in": "query",
+      "description": "Only the sets of this name, relative to the zone.",
+      "schema": {
+       "$ref": "#/components/schemas/RelativeName"
+      }
+     },
+     {
+      "name": "type",
+      "in": "query",
+      "description": "Only the sets of this type.",
+      "schema": {
+       "$ref": "#/components/schemas/RRType"
+      }
+     },
+     {
+      "name": "search",
+      "in": "query",
+      "description": "Only the sets that have this text in the name, relative to the zone.",
+      "schema": {
+       "$ref": "#/components/schemas/SearchText"
+      }
+     },
+     {
+      "name": "active",
+      "in": "query",
+      "description": "Only the sets that are in the answers, or only the ones that are not.",
+      "schema": {
+       "type": "boolean"
+      }
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of sets.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RRsetPage"
+        },
+        "example": {
+         "items": [
+          {
+           "name": "www",
+           "type": "CNAME",
+           "ttl": 300,
+           "records": [
+            "web.example.net."
+           ],
+           "active": true,
+           "editable": true,
+           "inactive_reason": null,
+           "superseded_by": [],
+           "supersedes": [
+            "A"
+           ],
+           "updated_at": "2026-01-31T12:00:00Z",
+           "updated_by": "alice",
+           "version": "019c14182c00000000a1b2c3d4e5f607"
+          },
+          {
+           "name": "www",
+           "type": "A",
+           "ttl": 300,
+           "records": [
+            "192.0.2.1",
+            "192.0.2.2"
+           ],
+           "active": false,
+           "editable": true,
+           "inactive_reason": "superseded",
+           "superseded_by": [
+            "CNAME"
+           ],
+           "supersedes": [],
+           "updated_at": "2026-01-30T12:00:00Z",
+           "updated_by": null,
+           "version": "019c0ef1d000000000a1b2c3d4e5f607"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/rrsets/{name}/{type}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    },
+    {
+     "$ref": "#/components/parameters/RRsetName"
+    },
+    {
+     "$ref": "#/components/parameters/RRsetType"
+    }
+   ],
+   "get": {
+    "operationId": "getRRset",
+    "tags": [
+     "Records"
+    ],
+    "summary": "One set of records",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F2",
+    "x-acme-token": true,
+    "responses": {
+     "200": {
+      "description": "The set.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/RRset"
+        },
+        "example": {
+         "name": "@",
+         "type": "MX",
+         "ttl": 3600,
+         "records": [
+          "10 mail.example.com."
+         ],
+         "active": true,
+         "editable": true,
+         "inactive_reason": null,
+         "superseded_by": [],
+         "supersedes": [],
+         "updated_at": "2026-01-31T12:00:00Z",
+         "updated_by": "alice",
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "put": {
+    "operationId": "putRRset",
+    "tags": [
+     "Records"
+    ],
+    "summary": "Create or replace a set of records",
+    "description": "`If-Match` to replace the set that was read, or `If-None-Match: *` to create one. Retrying a creation that had no\nanswer is safe, with one exception: if the first attempt worked and somebody deleted the set meanwhile, the set\nis created again. The history of the zone tells.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F2",
+    "x-acme-token": true,
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatchOrNew"
+     },
+     {
+      "$ref": "#/components/parameters/IfNoneMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RRsetInput"
+       },
+       "example": {
+        "ttl": 300,
+        "records": [
+         "192.0.2.1",
+         "192.0.2.2"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The result. `ETag` has the new version of the set.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/EditResult"
+        },
+        "example": {
+         "batch": "019c14182c00000000a1b2c3d4e5f607",
+         "changes": [
+          {
+           "item": "rrset",
+           "action": "created",
+           "name": "www",
+           "type": "A",
+           "before": null,
+           "after": {
+            "ttl": 300,
+            "records": [
+             "192.0.2.1",
+             "192.0.2.2"
+            ]
+           },
+           "applied": true
+          }
+         ],
+         "problems": [],
+         "warnings": [],
+         "content_version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "$ref": "#/components/responses/RRsetChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidZone"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "deleteRRset",
+    "tags": [
+     "Records"
+    ],
+    "summary": "Delete a set of records",
+    "description": "The sets of the same name that had lost to this one, in `supersedes`, become active again.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F2",
+    "x-acme-token": true,
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "The set is deleted."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "$ref": "#/components/responses/RRsetChanged"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidZone"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/batches": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "post": {
+    "operationId": "createBatch",
+    "tags": [
+     "Records"
+    ],
+    "summary": "Make several changes at once",
+    "description": "Makes all the changes, or none. Each one has the version that was read of its set, or `null` when the set is new, and\nthis takes the place of `If-Match`. With `dry_run=true` nothing is written: the answer has what would change, and in\n`problems` what would refuse it.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F2",
+    "x-acme-token": true,
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/DryRun"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NewBatch"
+       },
+       "example": {
+        "changes": [
+         {
+          "op": "put",
+          "name": "www",
+          "type": "A",
+          "ttl": 300,
+          "records": [
+           "192.0.2.1"
+          ],
+          "version": null
+         },
+         {
+          "op": "delete",
+          "name": "old",
+          "type": "TXT",
+          "version": "019c0ef1d000000000a1b2c3d4e5f607"
+         }
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The result, or the one that there would be.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/EditResult"
+        },
+        "example": {
+         "batch": "019c14182c00000000a1b2c3d4e5f607",
+         "changes": [
+          {
+           "item": "rrset",
+           "action": "changed",
+           "name": "@",
+           "type": "TXT",
+           "before": {
+            "ttl": 300,
+            "records": [
+             "\"v=spf1 -all\""
+            ]
+           },
+           "after": {
+            "ttl": 300,
+            "records": [
+             "\"v=spf1\" \"mx\" \"-all\""
+            ]
+           },
+           "applied": true
+          }
+         ],
+         "problems": [],
+         "warnings": [
+          {
+           "index": 0,
+           "field": "records",
+           "name": "@",
+           "type": "TXT",
+           "detail": "Without quotes, the value became 3 strings, which are read together without spaces."
+          }
+         ],
+         "content_version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "description": "Sets changed after they were read. Nothing was written.",
+      "x-codes": [
+       "version_conflict"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/BatchConflict"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "Some sets changed after they were read.",
+         "conflicts": [
+          {
+           "index": 0,
+           "name": "www",
+           "type": "A",
+           "current": null
+          }
+         ]
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidZone"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/history": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "get": {
+    "operationId": "listHistory",
+    "tags": [
+     "History"
+    ],
+    "summary": "History of a zone",
+    "description": "The batches that changed the zone, from the newest to the oldest, each with its changes in this zone that pass the\nfilters. Kept for 90 days, and 7 for `_acme-challenge` (configurable). It never has a secret. Batches from before the\ncreation of the zone, when it was deleted and created again, are only for administrators.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "name": "name",
+      "in": "query",
+      "description": "Only the changes of the sets of this name, relative to the zone.",
+      "schema": {
+       "$ref": "#/components/schemas/RelativeName"
+      }
+     },
+     {
+      "name": "type",
+      "in": "query",
+      "description": "Only the changes of the sets of this type.",
+      "schema": {
+       "$ref": "#/components/schemas/RRType"
+      }
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of batches.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/BatchPage"
+        },
+        "example": {
+         "items": [
+          {
+           "id": "019c14182c00000000a1b2c3d4e5f607",
+           "time": "2026-01-31T12:00:00Z",
+           "author": "alice",
+           "origin": "web",
+           "server": "ns1",
+           "changes": [
+            {
+             "item": "rrset",
+             "action": "deleted",
+             "name": "www",
+             "type": "A",
+             "before": {
+              "ttl": 300,
+              "records": [
+               "192.0.2.1"
+              ]
+             },
+             "after": null,
+             "applied": false
+            }
+           ]
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/restore": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "post": {
+    "operationId": "restoreZone",
+    "tags": [
+     "History"
+    ],
+    "summary": "Go back to older values",
+    "description": "Makes a new batch with older values of the records; the history is never rewritten. First ask with `dry_run=true`: nothing\nis written, and the answer has what would change, in `problems` what would refuse it, and in `ETag` the version of the content\nof the zone. Then send the same body with that version in `If-Match`: if anything in the zone changed meanwhile, the\nanswer is 412. Keys, passwords and tokens do not come back. To restore a deleted zone, create it again first.\nA restoration is one batch: one that changes more than 1000 sets, or has more than 1 MB, is refused with `invalid_request`.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/DryRun"
+     },
+     {
+      "$ref": "#/components/parameters/IfMatchUnlessDryRun"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/RestoreTarget"
+       },
+       "examples": {
+        "rrset": {
+         "summary": "One set, as it was before a batch",
+         "value": {
+          "scope": "rrset",
+          "batch": "019c14182c00000000a1b2c3d4e5f607",
+          "name": "www",
+          "type": "A"
+         }
+        },
+        "batch": {
+         "summary": "What a batch wrote and lost to another one",
+         "value": {
+          "scope": "batch",
+          "batch": "019c14182c00000000a1b2c3d4e5f607",
+          "value": "after"
+         }
+        },
+        "instant": {
+         "summary": "The whole zone, as it was right after a batch",
+         "value": {
+          "scope": "instant",
+          "batch": "019c14182c00000000a1b2c3d4e5f607"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The result, or the one that there would be. `ETag` has `content_version`.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/EditResult"
+        },
+        "example": {
+         "batch": null,
+         "changes": [
+          {
+           "item": "rrset",
+           "action": "changed",
+           "name": "mail",
+           "type": "CNAME",
+           "before": null,
+           "after": {
+            "ttl": 300,
+            "records": [
+             "www.example.com."
+            ]
+           },
+           "applied": true
+          }
+         ],
+         "problems": [
+          {
+           "index": 0,
+           "field": "name",
+           "name": "mail",
+           "type": "CNAME",
+           "detail": "An MX record of the zone leads to this name, which cannot be an alias."
+          }
+         ],
+         "warnings": [],
+         "content_version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "$ref": "#/components/responses/ZoneChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidZone"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/dnssec": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "get": {
+    "operationId": "getDnssec",
+    "tags": [
+     "DNSSEC"
+    ],
+    "summary": "State of DNSSEC and DS records",
+    "description": "Never has the private part of a key.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "viewer",
+    "x-phase": "F2",
+    "responses": {
+     "200": {
+      "description": "The state.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Dnssec"
+        },
+        "example": {
+         "state": "rolling",
+         "denial": "nsec3",
+         "next_denial": null,
+         "next_step": "replace_ds",
+         "wait_until": null,
+         "allowed_actions": [
+          "confirm-ds",
+          "cancel"
+         ],
+         "keys": [
+          {
+           "key_tag": 60485,
+           "state": "outgoing",
+           "created_at": "2025-01-31T12:00:00Z",
+           "dnskey": "257 3 13 ZXhhbXBsZQ=="
+          },
+          {
+           "key_tag": 12345,
+           "state": "incoming",
+           "created_at": "2026-01-31T12:00:00Z",
+           "dnskey": "257 3 13 ZXhhbXBsZTI="
+          }
+         ],
+         "ds": [
+          {
+           "key_tag": 12345,
+           "algorithm": 13,
+           "digest_type": 2,
+           "digest": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+           "use": "new",
+           "record": "12345 13 2 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+          }
+         ],
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/dnssec/{action}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    },
+    {
+     "name": "action",
+     "in": "path",
+     "required": true,
+     "description": "One of `allowed_actions`.",
+     "schema": {
+      "$ref": "#/components/schemas/DnssecAction"
+     }
+    }
+   ],
+   "post": {
+    "operationId": "actOnDnssec",
+    "tags": [
+     "DNSSEC"
+    ],
+    "summary": "Take a step in DNSSEC",
+    "description": "| Action | What it does | Body |\n|---|---|---|\n| `enable` | makes a key and signs the zone | `denial` |\n| `confirm-ds` | says that the DS is at the registrar, or that the new one took the place of the old one | `ds_ttl`, in a change of key |\n| `roll-key` | starts a change of key | |\n| `cancel` | gives up a change of key, until its new DS is confirmed, or the disabling, until the removal of the DS is confirmed | |\n| `disable` | starts the end of DNSSEC. The zone goes on signed until the DS is out of the registrar | |\n| `confirm-ds-removed` | says that the DS is out of the registrar. If it is not, whoever validates loses the zone | `ds_ttl` |\n| `set-denial` | changes between NSEC3 and NSEC | `denial`, required |\n\nThe server does not look at the registrar: what is confirmed is taken for true. A member that the action does not\ntake is refused with 422.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/DnssecOptions"
+       },
+       "examples": {
+        "confirm": {
+         "summary": "confirm-ds or confirm-ds-removed",
+         "value": {
+          "ds_ttl": 86400
+         }
+        },
+        "denial": {
+         "summary": "enable or set-denial",
+         "value": {
+          "denial": "nsec"
+         }
+        },
+        "other": {
+         "summary": "Any other action",
+         "value": {}
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The new state.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Dnssec"
+        },
+        "example": {
+         "state": "disabling",
+         "denial": "nsec3",
+         "next_denial": null,
+         "next_step": "wait_ds_ttl",
+         "wait_until": "2026-02-01T12:00:00Z",
+         "allowed_actions": [],
+         "keys": [],
+         "ds": [],
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "description": "The action does not apply now.",
+      "x-codes": [
+       "dnssec_wrong_state",
+       "dnssec_waiting",
+       "secret_missing"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/WaitingProblem"
+        },
+        "examples": {
+         "state": {
+          "summary": "Never in this state",
+          "value": {
+           "type": "about:blank",
+           "title": "Conflict",
+           "status": 409,
+           "code": "dnssec_wrong_state",
+           "detail": "The zone already has DNSSEC."
+          }
+         },
+         "waiting": {
+          "summary": "Later",
+          "value": {
+           "type": "about:blank",
+           "title": "Conflict",
+           "status": 409,
+           "code": "dnssec_waiting",
+           "detail": "Resolvers may still have the old keys.",
+           "available_at": "2026-01-31T13:00:00Z"
+          }
+         }
+        }
+       }
+      }
+     },
+     "412": {
+      "description": "The state changed after it was read.",
+      "x-codes": [
+       "version_conflict"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/DnssecConflict"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "The state changed after it was read.",
+         "current": {
+          "state": "unsigned",
+          "denial": null,
+          "next_denial": null,
+          "next_step": null,
+          "wait_until": null,
+          "allowed_actions": [
+           "enable"
+          ],
+          "keys": [],
+          "ds": [],
+          "version": "019c14182c00000000a1b2c3d4e5f607"
+         }
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/query-log": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "put": {
+    "operationId": "setZoneQueryLog",
+    "tags": [
+     "Logs"
+    ],
+    "summary": "Turn the query logging of a zone on or off",
+    "description": "In all the servers, with no end or for up to 72 hours. The log has the addresses of who asks. `If-Match` takes the\nversion of the zone.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F4",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ZoneSwitchChange"
+       },
+       "example": {
+        "enabled": true,
+        "hours": null
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The zone.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Zone"
+        },
+        "example": {
+         "name": "example.com",
+         "role": "administrator",
+         "rrset_count": 12,
+         "inactive_rrset_count": 0,
+         "serial": 1769860800,
+         "updated_at": "2026-01-31T12:00:00Z",
+         "dnssec": "unsigned",
+         "query_log": {
+          "enabled": true,
+          "until": null
+         },
+         "stale_challenges": [],
+         "content_version": "019c14182c00000000a1b2c3d4e5f607",
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "$ref": "#/components/responses/ZoneChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/tsig-keys": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "get": {
+    "operationId": "listTsigKeys",
+    "tags": [
+     "TSIG keys"
+    ],
+    "summary": "TSIG keys of a zone",
+    "description": "In the order of their names. Never has a secret.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F3",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of keys.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TsigKeyPage"
+        },
+        "example": {
+         "items": [
+          {
+           "id": "k7f3a9",
+           "name": "certbot",
+           "key_name": "certbot.example.com",
+           "algorithm": "hmac-sha256",
+           "owner": "alice",
+           "acme_only": true,
+           "acme_name": null,
+           "created_at": "2026-01-31T12:00:00Z",
+           "expires_at": null,
+           "version": "019c14182c00000000a1b2c3d4e5f607"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "post": {
+    "operationId": "createTsigKey",
+    "tags": [
+     "TSIG keys"
+    ],
+    "summary": "Create a TSIG key",
+    "description": "The answer has the secret, which is shown only this time. Without an answer, look for the name in the list: if it is\nthere, delete that key and create another one.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F3",
+    "x-shows-secret": true,
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NewTsigKey"
+       },
+       "example": {
+        "name": "certbot",
+        "algorithm": "hmac-sha256",
+        "acme_only": true,
+        "acme_name": null,
+        "expires_at": null
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "The key, with its secret.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/CreatedTsigKey"
+        },
+        "example": {
+         "tsig_key": {
+          "id": "k7f3a9",
+          "name": "certbot",
+          "key_name": "certbot.example.com",
+          "algorithm": "hmac-sha256",
+          "owner": "alice",
+          "acme_only": true,
+          "acme_name": null,
+          "created_at": "2026-01-31T12:00:00Z",
+          "expires_at": null,
+          "version": "019c14182c00000000a1b2c3d4e5f607"
+         },
+         "secret": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "$ref": "#/components/responses/NameInUse"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/zones/{zone}/tsig-keys/{key}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/Zone"
+    },
+    {
+     "name": "key",
+     "in": "path",
+     "required": true,
+     "description": "The `id` of the key.",
+     "schema": {
+      "$ref": "#/components/schemas/Id"
+     }
+    }
+   ],
+   "delete": {
+    "operationId": "deleteTsigKey",
+    "tags": [
+     "TSIG keys"
+    ],
+    "summary": "Delete a TSIG key",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "editor",
+    "x-phase": "F3",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "The key is worth nothing any more."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "description": "The key changed after it was read.",
+      "x-codes": [
+       "version_conflict"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/TsigKeyConflict"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "The key changed after it was read.",
+         "current": {
+          "id": "k7f3a9",
+          "name": "certbot",
+          "key_name": "certbot.example.com",
+          "algorithm": "hmac-sha256",
+          "owner": "alice",
+          "acme_only": true,
+          "acme_name": "app.example.com",
+          "created_at": "2026-01-31T12:00:00Z",
+          "expires_at": null,
+          "version": "019c14182c00000000a1b2c3d4e5f607"
+         }
+        }
+       }
+      }
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/tokens": {
+   "get": {
+    "operationId": "listTokens",
+    "tags": [
+     "Tokens"
+    ],
+    "summary": "Tokens of the own account",
+    "description": "In the order of their names. Never has the value of a token. Only with a session, as everything about tokens.",
+    "security": [
+     {
+      "session": []
+     }
+    ],
+    "x-minimum-role": "any",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of tokens.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TokenPage"
+        },
+        "example": {
+         "items": [
+          {
+           "id": "t5e1c2",
+           "name": "backup script",
+           "role": "viewer",
+           "zones": [
+            "example.com"
+           ],
+           "acme_only": false,
+           "acme_name": null,
+           "created_at": "2026-01-31T12:00:00Z",
+           "expires_at": "2027-01-31T12:00:00Z",
+           "last_used_at": null,
+           "version": "019c14182c00000000a1b2c3d4e5f607"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "post": {
+    "operationId": "createToken",
+    "tags": [
+     "Tokens"
+    ],
+    "summary": "Create a token",
+    "description": "The answer has the value of the token, which is shown only this time. Without an answer, look for the name in the list:\nif it is there, delete that token and create another one. A token never does more than its account: losing a permission\ntakes it from the token at once. Only with a session, so that a token that leaks does not make others.\n",
+    "security": [
+     {
+      "session": []
+     }
+    ],
+    "x-minimum-role": "any",
+    "x-phase": "F2",
+    "x-shows-secret": true,
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NewToken"
+       },
+       "example": {
+        "name": "backup script",
+        "role": "viewer",
+        "zones": [
+         "example.com"
+        ],
+        "acme_only": false,
+        "acme_name": null,
+        "expires_at": "2027-01-31T12:00:00Z"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "The token, with its value.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/CreatedToken"
+        },
+        "example": {
+         "token": {
+          "id": "t5e1c2",
+          "name": "backup script",
+          "role": "viewer",
+          "zones": [
+           "example.com"
+          ],
+          "acme_only": false,
+          "acme_name": null,
+          "created_at": "2026-01-31T12:00:00Z",
+          "expires_at": "2027-01-31T12:00:00Z",
+          "last_used_at": null,
+          "version": "019c14182c00000000a1b2c3d4e5f607"
+         },
+         "secret": "shown-only-once"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "409": {
+      "$ref": "#/components/responses/NameInUse"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/tokens/{token}": {
+   "parameters": [
+    {
+     "name": "token",
+     "in": "path",
+     "required": true,
+     "description": "The `id` of the token, never its value.",
+     "schema": {
+      "$ref": "#/components/schemas/Id"
+     }
+    }
+   ],
+   "delete": {
+    "operationId": "deleteToken",
+    "tags": [
+     "Tokens"
+    ],
+    "summary": "Revoke a token",
+    "security": [
+     {
+      "session": []
+     }
+    ],
+    "x-minimum-role": "any",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "The token is worth nothing any more."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "description": "The token changed after it was read.",
+      "x-codes": [
+       "version_conflict"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/TokenConflict"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "The token changed after it was read.",
+         "current": {
+          "id": "t5e1c2",
+          "name": "backup script",
+          "role": "viewer",
+          "zones": null,
+          "acme_only": false,
+          "acme_name": null,
+          "created_at": "2026-01-31T12:00:00Z",
+          "expires_at": null,
+          "last_used_at": "2026-01-31T12:30:00Z",
+          "version": "019c14182c00000000a1b2c3d4e5f607"
+         }
+        }
+       }
+      }
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/users": {
+   "get": {
+    "operationId": "listUsers",
+    "tags": [
+     "Accounts"
+    ],
+    "summary": "Accounts",
+    "description": "In the order of their user names.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of accounts.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/UserPage"
+        },
+        "example": {
+         "items": [
+          {
+           "username": "alice",
+           "email": null,
+           "administrator": true,
+           "must_change_password": false,
+           "active": true,
+           "created_at": "2026-01-31T12:00:00Z",
+           "last_sign_in_at": "2026-01-31T12:30:00Z",
+           "version": "019c14182c00000000a1b2c3d4e5f607"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "post": {
+    "operationId": "createUser",
+    "tags": [
+     "Accounts"
+    ],
+    "summary": "Create an account",
+    "description": "The password is temporary; whoever signs in with it has to change it first.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NewUser"
+       },
+       "example": {
+        "username": "bob",
+        "email": "bob@example.com",
+        "administrator": false,
+        "password": "temporary-example"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "The account.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/User"
+        },
+        "example": {
+         "username": "bob",
+         "email": "bob@example.com",
+         "administrator": false,
+         "must_change_password": true,
+         "active": true,
+         "created_at": "2026-01-31T12:00:00Z",
+         "last_sign_in_at": null,
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "409": {
+      "description": "The user name is taken.",
+      "x-codes": [
+       "user_exists"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/ProblemWithErrors"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "user_exists",
+         "detail": "There is already an account with this user name.",
+         "errors": [
+          {
+           "index": null,
+           "field": "username",
+           "name": null,
+           "type": null,
+           "detail": "The account bob already exists."
+          }
+         ]
+        }
+       }
+      }
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/users/{user}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/User"
+    }
+   ],
+   "get": {
+    "operationId": "getUser",
+    "tags": [
+     "Accounts"
+    ],
+    "summary": "One account",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "responses": {
+     "200": {
+      "description": "The account.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/User"
+        },
+        "example": {
+         "username": "bob",
+         "email": null,
+         "administrator": false,
+         "must_change_password": false,
+         "active": false,
+         "created_at": "2026-01-31T12:00:00Z",
+         "last_sign_in_at": null,
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "patch": {
+    "operationId": "updateUser",
+    "tags": [
+     "Accounts"
+    ],
+    "summary": "Change an account, or reset its password",
+    "description": "Changes only the members that are sent. A new password is temporary. It, and `active: false`, end the sessions of the\naccount in this server at once, and in the others when the change gets there. The user name does not change.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/UserChange"
+       },
+       "examples": {
+        "reset": {
+         "summary": "Reset the password",
+         "value": {
+          "password": "temporary-example"
+         }
+        },
+        "role": {
+         "summary": "Make the account an administrator",
+         "value": {
+          "administrator": true
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The account after the change.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/User"
+        },
+        "example": {
+         "username": "bob",
+         "email": null,
+         "administrator": true,
+         "must_change_password": false,
+         "active": true,
+         "created_at": "2026-01-31T12:00:00Z",
+         "last_sign_in_at": null,
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "description": "The account cannot change like this now.",
+      "x-codes": [
+       "last_administrator",
+       "secret_missing"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "last_administrator",
+         "detail": "This is the last active administrator. Make another account an administrator first."
+        }
+       }
+      }
+     },
+     "412": {
+      "$ref": "#/components/responses/UserChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "deleteUser",
+    "tags": [
+     "Accounts"
+    ],
+    "summary": "Delete an account",
+    "description": "With its password, e-mail, tokens, TSIG keys and permissions. The user name stays in the history and in the audit.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "The account is deleted."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "description": "The account cannot be deleted.",
+      "x-codes": [
+       "last_administrator"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "last_administrator",
+         "detail": "This is the last active administrator. Make another account an administrator first."
+        }
+       }
+      }
+     },
+     "412": {
+      "$ref": "#/components/responses/UserChanged"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/users/{user}/permissions": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/User"
+    }
+   ],
+   "get": {
+    "operationId": "listPermissions",
+    "tags": [
+     "Accounts"
+    ],
+    "summary": "Permissions of an account",
+    "description": "In the canonical order of the names of the zones. An administrator needs none.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of permissions.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/PermissionPage"
+        },
+        "example": {
+         "items": [
+          {
+           "zone": "example.com",
+           "role": "editor",
+           "version": "019c14182c00000000a1b2c3d4e5f607"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/users/{user}/permissions/{zone}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/User"
+    },
+    {
+     "$ref": "#/components/parameters/Zone"
+    }
+   ],
+   "put": {
+    "operationId": "putPermission",
+    "tags": [
+     "Accounts"
+    ],
+    "summary": "Give a role in a zone",
+    "description": "`If-Match` to change the permission that was read, or `If-None-Match: *` to give a new one.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatchOrNew"
+     },
+     {
+      "$ref": "#/components/parameters/IfNoneMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/PermissionInput"
+       },
+       "example": {
+        "role": "editor"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The permission.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Permission"
+        },
+        "example": {
+         "zone": "example.com",
+         "role": "editor",
+         "version": "019c14182c00000000a1b2c3d4e5f607"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "$ref": "#/components/responses/PermissionChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "deletePermission",
+    "tags": [
+     "Accounts"
+    ],
+    "summary": "Take the role in a zone away",
+    "description": "The tokens and the TSIG keys of the account lose the zone at once.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "The account does not see the zone any more."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "412": {
+      "$ref": "#/components/responses/PermissionChanged"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/servers": {
+   "get": {
+    "operationId": "listServers",
+    "tags": [
+     "Servers"
+    ],
+    "summary": "Servers of the group",
+    "description": "As this server sees them, in the order of their names.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F3",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of servers.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ServerPage"
+        },
+        "example": {
+         "items": [
+          {
+           "id": "a1b2c3d4e5f60708",
+           "name": "ns2",
+           "self": false,
+           "state": null,
+           "addresses": [
+            "192.0.2.2:2054",
+            "[2001:db8::2]:2054"
+           ],
+           "software": "0.0.4",
+           "connected": false,
+           "since": "2026-01-31T12:00:00Z",
+           "last_confirmed_at": "2026-01-31T11:59:58Z",
+           "pending_batches": 3,
+           "lag_ms": null,
+           "warnings": [],
+           "version": "019c14182c00000000a1b2c3d4e5f607"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/servers/{server}": {
+   "parameters": [
+    {
+     "name": "server",
+     "in": "path",
+     "required": true,
+     "description": "The `id` of the server.",
+     "schema": {
+      "$ref": "#/components/schemas/Id"
+     }
+    }
+   ],
+   "delete": {
+    "operationId": "removeServer",
+    "tags": [
+     "Servers"
+    ],
+    "summary": "Remove a server from the group",
+    "description": "The others stop accepting it. It still knows the secret of the group: if it may be in other hands, change the secret in all\nthe servers.\n",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F3",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "The server is out of the group."
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "404": {
+      "$ref": "#/components/responses/NotFound"
+     },
+     "409": {
+      "description": "It is the server that answers.",
+      "x-codes": [
+       "own_server"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "own_server",
+         "detail": "A server does not remove itself. Use another one."
+        }
+       }
+      }
+     },
+     "412": {
+      "description": "The server changed after it was read.",
+      "x-codes": [
+       "version_conflict"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/ServerConflict"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "The server changed after it was read.",
+         "current": {
+          "id": "a1b2c3d4e5f60708",
+          "name": "ns2",
+          "self": false,
+          "state": "synchronized",
+          "addresses": [
+           "192.0.2.2:2054"
+          ],
+          "software": "0.0.4",
+          "connected": true,
+          "since": "2026-01-31T12:00:00Z",
+          "last_confirmed_at": "2026-01-31T12:00:01Z",
+          "pending_batches": 0,
+          "lag_ms": 40,
+          "warnings": [],
+          "version": "019c14182c00000000a1b2c3d4e5f607"
+         }
+        }
+       }
+      }
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/query-log": {
+   "get": {
+    "operationId": "getQueryLog",
+    "tags": [
+     "Logs"
+    ],
+    "summary": "Whether this server logs every query",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F4",
+    "responses": {
+     "200": {
+      "description": "The state.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ServerSwitch"
+        },
+        "example": {
+         "enabled": false,
+         "until": null,
+         "version": "0"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "put": {
+    "operationId": "setQueryLog",
+    "tags": [
+     "Logs"
+    ],
+    "summary": "Turn the logging of every query on or off",
+    "description": "Only in this server, for up to 72 hours. The log has the addresses of who asks.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F4",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ServerSwitchChange"
+       },
+       "example": {
+        "enabled": true,
+        "hours": 6
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The new state.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ServerSwitch"
+        },
+        "example": {
+         "enabled": true,
+         "until": "2026-01-31T18:00:00Z",
+         "version": "1"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "412": {
+      "$ref": "#/components/responses/SwitchChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/query-log/entries": {
+   "get": {
+    "operationId": "listQueries",
+    "tags": [
+     "Logs"
+    ],
+    "summary": "Logged queries",
+    "description": "The queries that the files of this server still have, from the newest to the oldest.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F4",
+    "parameters": [
+     {
+      "name": "zone",
+      "in": "query",
+      "description": "Only the queries for names of this zone.",
+      "schema": {
+       "$ref": "#/components/schemas/DnsName"
+      }
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of queries.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/QueryPage"
+        },
+        "example": {
+         "items": [
+          {
+           "time": "2026-01-31T12:00:00.123Z",
+           "server": "ns1",
+           "client": "203.0.113.9",
+           "port": 49152,
+           "transport": "udp",
+           "zone": "example.com",
+           "name": "www.example.com",
+           "type": "AAAA",
+           "rcode": "NOERROR",
+           "size": 78,
+           "duration_us": 41,
+           "view": null
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "409": {
+      "description": "There is no file to read.",
+      "x-codes": [
+       "log_unavailable"
+      ],
+      "content": {
+       "application/problem+json": {
+        "schema": {
+         "$ref": "#/components/schemas/Problem"
+        },
+        "example": {
+         "type": "about:blank",
+         "title": "Conflict",
+         "status": 409,
+         "code": "log_unavailable",
+         "detail": "The queries go to syslog. Read them there."
+        }
+       }
+      }
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/debug": {
+   "get": {
+    "operationId": "getDebug",
+    "tags": [
+     "Logs"
+    ],
+    "summary": "Whether the debug mode is on",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F4",
+    "responses": {
+     "200": {
+      "description": "The state.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ServerSwitch"
+        },
+        "example": {
+         "enabled": false,
+         "until": null,
+         "version": "0"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   },
+   "put": {
+    "operationId": "setDebug",
+    "tags": [
+     "Logs"
+    ],
+    "summary": "Turn the debug mode on or off",
+    "description": "Only in this server, for up to 72 hours. It logs every request and answer of DNS and of the API, without secrets.",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F4",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/IfMatch"
+     },
+     {
+      "$ref": "#/components/parameters/RequestOrigin"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/ServerSwitchChange"
+       },
+       "example": {
+        "enabled": false,
+        "hours": null
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The new state.",
+      "headers": {
+       "ETag": {
+        "$ref": "#/components/headers/ETag"
+       }
+      },
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ServerSwitch"
+        },
+        "example": {
+         "enabled": false,
+         "until": null,
+         "version": "2"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadRequest"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenWrite"
+     },
+     "412": {
+      "$ref": "#/components/responses/SwitchChanged"
+     },
+     "413": {
+      "$ref": "#/components/responses/BodyTooLarge"
+     },
+     "415": {
+      "$ref": "#/components/responses/UnsupportedMediaType"
+     },
+     "422": {
+      "$ref": "#/components/responses/InvalidRequest"
+     },
+     "428": {
+      "$ref": "#/components/responses/VersionRequired"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/WriteFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/WriteUnavailable"
+     }
+    }
+   }
+  },
+  "/audit": {
+   "get": {
+    "operationId": "listAudit",
+    "tags": [
+     "Logs"
+    ],
+    "summary": "What was done on accounts, keys, zones and servers",
+    "description": "In this server, from the newest to the oldest. Kept for 1 year (configurable).",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F4",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/AccountFilter"
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of records.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/AuditPage"
+        },
+        "example": {
+         "items": [
+          {
+           "id": "1042",
+           "time": "2026-01-31T12:00:00Z",
+           "account": "alice",
+           "ip": "192.0.2.200",
+           "origin": "web",
+           "action": "permission.set",
+           "target": "bob",
+           "detail": "editor in example.com"
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  },
+  "/access-log": {
+   "get": {
+    "operationId": "listAccesses",
+    "tags": [
+     "Logs"
+    ],
+    "summary": "Requests to the API",
+    "description": "To this server, from the newest to the oldest, without their bodies. Kept for 1 year (configurable).",
+    "security": [
+     {
+      "session": []
+     },
+     {
+      "token": []
+     }
+    ],
+    "x-minimum-role": "administrator",
+    "x-phase": "F4",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/AccountFilter"
+     },
+     {
+      "$ref": "#/components/parameters/Cursor"
+     },
+     {
+      "$ref": "#/components/parameters/Limit"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "A page of requests.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/AccessPage"
+        },
+        "example": {
+         "items": [
+          {
+           "id": "90817",
+           "time": "2026-01-31T12:00:00Z",
+           "account": null,
+           "ip": "198.51.100.7",
+           "method": "POST",
+           "route": "/session",
+           "status": 401
+          }
+         ],
+         "next_cursor": null
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/BadList"
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/ForbiddenRead"
+     },
+     "429": {
+      "$ref": "#/components/responses/TooManyRequests"
+     },
+     "500": {
+      "$ref": "#/components/responses/ReadFailed"
+     },
+     "503": {
+      "$ref": "#/components/responses/ReadUnavailable"
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "session": {
+    "type": "apiKey",
+    "in": "cookie",
+    "name": "__Host-udns-session",
+    "description": "Cookie of POST /session, valid only in the server that gave it. HttpOnly, Secure and SameSite=Strict."
+   },
+   "token": {
+    "type": "http",
+    "scheme": "bearer",
+    "description": "Token of POST /tokens, valid in all the servers of the group."
+   }
+  },
+  "parameters": {
+   "Zone": {
+    "name": "zone",
+    "in": "path",
+    "required": true,
+    "description": "Name of the zone. The slash of a name such as `0/25.2.0.192.in-addr.arpa` (RFC 2317) goes as `%2F`, or as `%5C047` (the\nescape `\\047` of DNS) when a proxy on the way refuses `%2F`.\n",
+    "schema": {
+     "$ref": "#/components/schemas/DnsName"
+    }
+   },
+   "RRsetName": {
+    "name": "name",
+    "in": "path",
+    "required": true,
+    "description": "Name of the set, relative to the zone. `@` is the zone itself.",
+    "schema": {
+     "$ref": "#/components/schemas/RelativeName"
+    }
+   },
+   "RRsetType": {
+    "name": "type",
+    "in": "path",
+    "required": true,
+    "description": "Type of the set.",
+    "schema": {
+     "$ref": "#/components/schemas/RRType"
+    }
+   },
+   "User": {
+    "name": "user",
+    "in": "path",
+    "required": true,
+    "description": "User name of the account.",
+    "schema": {
+     "$ref": "#/components/schemas/Username"
+    }
+   },
+   "Cursor": {
+    "name": "cursor",
+    "in": "query",
+    "description": "The `next_cursor` of the page before.",
+    "schema": {
+     "$ref": "#/components/schemas/Cursor"
+    }
+   },
+   "Limit": {
+    "name": "limit",
+    "in": "query",
+    "description": "The most items in the page.",
+    "schema": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 1000,
+     "default": 100
+    }
+   },
+   "DryRun": {
+    "name": "dry_run",
+    "in": "query",
+    "description": "Only says what would happen.",
+    "schema": {
+     "type": "boolean",
+     "default": false
+    }
+   },
+   "AccountFilter": {
+    "name": "account",
+    "in": "query",
+    "description": "Only what this account did.",
+    "schema": {
+     "$ref": "#/components/schemas/Username"
+    }
+   },
+   "IfMatch": {
+    "name": "If-Match",
+    "in": "header",
+    "required": true,
+    "description": "The version that was read, in quotes.",
+    "schema": {
+     "$ref": "#/components/schemas/EntityTag"
+    }
+   },
+   "IfMatchOrNew": {
+    "name": "If-Match",
+    "in": "header",
+    "description": "The version that was read, in quotes. Required, unless `If-None-Match` is there; never both.",
+    "schema": {
+     "$ref": "#/components/schemas/EntityTag"
+    }
+   },
+   "IfMatchUnlessDryRun": {
+    "name": "If-Match",
+    "in": "header",
+    "description": "The `content_version` of the zone, in quotes, as in `ETag` of the dry run. Required without `dry_run=true`.",
+    "schema": {
+     "$ref": "#/components/schemas/EntityTag"
+    }
+   },
+   "IfNoneMatch": {
+    "name": "If-None-Match",
+    "in": "header",
+    "description": "Always `*`, to create what does not exist.",
+    "schema": {
+     "const": "*"
+    }
+   },
+   "RequestOrigin": {
+    "name": "X-UDNS-Request",
+    "in": "header",
+    "description": "Always `web`. Required with the cookie of a session, and to sign in and out; not needed with a token.",
+    "schema": {
+     "const": "web"
+    }
+   }
+  },
+  "headers": {
+   "ETag": {
+    "required": true,
+    "description": "The version of the item, in quotes.",
+    "schema": {
+     "$ref": "#/components/schemas/EntityTag"
+    }
+   },
+   "RetryAfter": {
+    "required": true,
+    "description": "Seconds to wait before another attempt.",
+    "schema": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 3600
+    }
+   },
+   "SetCookie": {
+    "required": true,
+    "description": "The cookie `__Host-udns-session`, new or removed.",
+    "schema": {
+     "type": "string",
+     "maxLength": 500,
+     "pattern": "^__Host-udns-session="
+    }
+   },
+   "WWWAuthenticate": {
+    "required": true,
+    "description": "How to authenticate with a token.",
+    "schema": {
+     "const": "Bearer"
+    }
+   },
+   "Allow": {
+    "required": true,
+    "description": "The methods of the path.",
+    "schema": {
+     "type": "string",
+     "maxLength": 100,
+     "pattern": "^[A-Z]+(, [A-Z]+)*$"
+    }
+   }
+  },
+  "responses": {
+   "BadRequest": {
+    "description": "The request cannot be read.",
+    "x-codes": [
+     "malformed_request"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Bad Request",
+       "status": 400,
+       "code": "malformed_request",
+       "detail": "The body is not valid JSON."
+      }
+     }
+    }
+   },
+   "BadList": {
+    "description": "The request cannot be read, or its cursor is not valid.",
+    "x-codes": [
+     "malformed_request",
+     "invalid_cursor"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Bad Request",
+       "status": 400,
+       "code": "invalid_cursor",
+       "detail": "The cursor is not of this list. Read it from the start."
+      }
+     }
+    }
+   },
+   "Unauthorized": {
+    "description": "There is no valid credential.",
+    "headers": {
+     "WWW-Authenticate": {
+      "$ref": "#/components/headers/WWWAuthenticate"
+     }
+    },
+    "x-codes": [
+     "authentication_required",
+     "invalid_token"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Unauthorized",
+       "status": 401,
+       "code": "authentication_required",
+       "detail": "Your session has ended. Sign in again."
+      }
+     }
+    }
+   },
+   "ForbiddenRead": {
+    "description": "The credential is valid and does not allow this.",
+    "x-codes": [
+     "forbidden",
+     "credential_not_accepted",
+     "password_change_required"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Forbidden",
+       "status": 403,
+       "code": "password_change_required",
+       "detail": "Change your temporary password first."
+      }
+     }
+    }
+   },
+   "ForbiddenWrite": {
+    "description": "The credential is valid and does not allow this, or the request may come from another site.",
+    "x-codes": [
+     "forbidden",
+     "credential_not_accepted",
+     "password_change_required",
+     "forged_request"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Forbidden",
+       "status": 403,
+       "code": "forbidden",
+       "detail": "Your role in this zone only allows reading."
+      }
+     }
+    }
+   },
+   "NotFound": {
+    "description": "The item does not exist, or the account does not see it.",
+    "x-codes": [
+     "not_found"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Not Found",
+       "status": 404,
+       "code": "not_found",
+       "detail": "This does not exist, or your account does not see it."
+      }
+     }
+    }
+   },
+   "RouteNotFound": {
+    "description": "Answer of any path that is not in this contract, or whose phase is not here yet.",
+    "x-codes": [
+     "route_not_found"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Not Found",
+       "status": 404,
+       "code": "route_not_found",
+       "detail": "The API has no such path."
+      }
+     }
+    }
+   },
+   "MethodNotAllowed": {
+    "description": "Answer of a path to a method that it does not have.",
+    "headers": {
+     "Allow": {
+      "$ref": "#/components/headers/Allow"
+     }
+    },
+    "x-codes": [
+     "method_not_allowed"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Method Not Allowed",
+       "status": 405,
+       "code": "method_not_allowed",
+       "detail": "This path does not take this method."
+      }
+     }
+    }
+   },
+   "NameInUse": {
+    "description": "The name is taken, or there are too many.",
+    "x-codes": [
+     "name_in_use",
+     "limit_reached"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/ProblemWithErrors"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Conflict",
+       "status": 409,
+       "code": "name_in_use",
+       "detail": "This name is already in use.",
+       "errors": [
+        {
+         "index": null,
+         "field": "name",
+         "name": null,
+         "type": null,
+         "detail": "This name is already in use."
+        }
+       ]
+      }
+     }
+    }
+   },
+   "SecretMissing": {
+    "description": "The password of the account has not arrived from the other servers yet.",
+    "x-codes": [
+     "secret_missing"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Conflict",
+       "status": 409,
+       "code": "secret_missing",
+       "detail": "The password of this account has not arrived from the other servers yet."
+      }
+     }
+    }
+   },
+   "ZoneChanged": {
+    "description": "The zone changed after it was read.",
+    "x-codes": [
+     "version_conflict"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/ZoneConflict"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Precondition Failed",
+       "status": 412,
+       "code": "version_conflict",
+       "detail": "The zone changed after it was read.",
+       "current": {
+        "name": "example.com",
+        "role": "administrator",
+        "rrset_count": 12,
+        "inactive_rrset_count": 0,
+        "serial": 1769860800,
+        "updated_at": "2026-01-31T12:00:00Z",
+        "dnssec": "unsigned",
+        "query_log": {
+         "enabled": false,
+         "until": null
+        },
+        "stale_challenges": [],
+        "content_version": "019c14182c00000000a1b2c3d4e5f607",
+        "version": "019c14182c00000000a1b2c3d4e5f607"
+       }
+      }
+     }
+    }
+   },
+   "RRsetChanged": {
+    "description": "The set changed after it was read, or exists and was to be created, or does not exist any more.",
+    "x-codes": [
+     "version_conflict"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/RRsetConflict"
+      },
+      "examples": {
+       "changed": {
+        "summary": "The set has another value",
+        "value": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "The set changed after it was read.",
+         "current": {
+          "name": "www",
+          "type": "A",
+          "ttl": 300,
+          "records": [
+           "192.0.2.3"
+          ],
+          "active": true,
+          "editable": true,
+          "inactive_reason": null,
+          "superseded_by": [],
+          "supersedes": [],
+          "updated_at": "2026-01-31T12:00:00Z",
+          "updated_by": "bob",
+          "version": "019c14182c00000000a1b2c3d4e5f607"
+         }
+        }
+       },
+       "deleted": {
+        "summary": "The set does not exist",
+        "value": {
+         "type": "about:blank",
+         "title": "Precondition Failed",
+         "status": 412,
+         "code": "version_conflict",
+         "detail": "The set was deleted after it was read.",
+         "current": null
+        }
+       }
+      }
+     }
+    }
+   },
+   "UserChanged": {
+    "description": "The account changed after it was read.",
+    "x-codes": [
+     "version_conflict"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/UserConflict"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Precondition Failed",
+       "status": 412,
+       "code": "version_conflict",
+       "detail": "The account changed after it was read.",
+       "current": {
+        "username": "bob",
+        "email": null,
+        "administrator": false,
+        "must_change_password": true,
+        "active": true,
+        "created_at": "2026-01-31T12:00:00Z",
+        "last_sign_in_at": null,
+        "version": "019c14182c00000000a1b2c3d4e5f607"
+       }
+      }
+     }
+    }
+   },
+   "PermissionChanged": {
+    "description": "The permission changed after it was read, or exists and was to be given, or does not exist any more.",
+    "x-codes": [
+     "version_conflict"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/PermissionConflict"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Precondition Failed",
+       "status": 412,
+       "code": "version_conflict",
+       "detail": "The permission changed after it was read.",
+       "current": {
+        "zone": "example.com",
+        "role": "viewer",
+        "version": "019c14182c00000000a1b2c3d4e5f607"
+       }
+      }
+     }
+    }
+   },
+   "SwitchChanged": {
+    "description": "Somebody turned it on or off after it was read.",
+    "x-codes": [
+     "version_conflict"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/SwitchConflict"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Precondition Failed",
+       "status": 412,
+       "code": "version_conflict",
+       "detail": "The state changed after it was read.",
+       "current": {
+        "enabled": true,
+        "until": "2026-01-31T18:00:00Z",
+        "version": "1"
+       }
+      }
+     }
+    }
+   },
+   "BodyTooLarge": {
+    "description": "The body has more than 1 MB.",
+    "x-codes": [
+     "body_too_large"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Request Entity Too Large",
+       "status": 413,
+       "code": "body_too_large",
+       "detail": "The body has more than 1 MB. Split the batch."
+      }
+     }
+    }
+   },
+   "UnsupportedMediaType": {
+    "description": "The body is not JSON.",
+    "x-codes": [
+     "unsupported_media_type"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Unsupported Media Type",
+       "status": 415,
+       "code": "unsupported_media_type",
+       "detail": "Send the body as application/json."
+      }
+     }
+    }
+   },
+   "InvalidRequest": {
+    "description": "A value is not accepted.",
+    "x-codes": [
+     "invalid_request"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/ProblemWithErrors"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Unprocessable Entity",
+       "status": 422,
+       "code": "invalid_request",
+       "detail": "One value is not accepted.",
+       "errors": [
+        {
+         "index": null,
+         "field": "hours",
+         "name": null,
+         "type": null,
+         "detail": "Must be from 1 to 72."
+        }
+       ]
+      }
+     }
+    }
+   },
+   "InvalidZone": {
+    "description": "A value is not accepted, or the zone would break a rule of DNS.",
+    "x-codes": [
+     "invalid_request",
+     "invalid_zone"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/ProblemWithErrors"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Unprocessable Entity",
+       "status": 422,
+       "code": "invalid_zone",
+       "detail": "The zone would not be valid with these changes.",
+       "errors": [
+        {
+         "index": 0,
+         "field": "type",
+         "name": "www",
+         "type": "CNAME",
+         "detail": "A name with a CNAME record cannot have records of other types."
+        }
+       ]
+      }
+     }
+    }
+   },
+   "VersionRequired": {
+    "description": "The version that was read is missing.",
+    "x-codes": [
+     "version_required"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Precondition Required",
+       "status": 428,
+       "code": "version_required",
+       "detail": "Send the version that you read in If-Match."
+      }
+     }
+    }
+   },
+   "TooManyRequests": {
+    "description": "Too many requests.",
+    "headers": {
+     "Retry-After": {
+      "$ref": "#/components/headers/RetryAfter"
+     }
+    },
+    "x-codes": [
+     "rate_limited"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Too Many Requests",
+       "status": 429,
+       "code": "rate_limited",
+       "detail": "More than 20 requests in a second."
+      }
+     }
+    }
+   },
+   "ReadFailed": {
+    "description": "A defect of the server.",
+    "x-codes": [
+     "internal_error"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Internal Server Error",
+       "status": 500,
+       "code": "internal_error",
+       "detail": "The server failed. The service log has the cause."
+      }
+     }
+    }
+   },
+   "WriteFailed": {
+    "description": "A defect of the server, with everything undone, or a failure of the disk, with an unknown result.",
+    "x-codes": [
+     "internal_error",
+     "result_unknown"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Internal Server Error",
+       "status": 500,
+       "code": "result_unknown",
+       "detail": "The disk failed while the change was being confirmed. After the server restarts, look whether it is there."
+      }
+     }
+    }
+   },
+   "ReadUnavailable": {
+    "description": "The server cannot answer now.",
+    "headers": {
+     "Retry-After": {
+      "description": "Seconds to wait before another attempt, when the server can tell.",
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 3600
+      }
+     }
+    },
+    "x-codes": [
+     "not_ready",
+     "overloaded",
+     "storage_unavailable"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Service Unavailable",
+       "status": 503,
+       "code": "not_ready",
+       "detail": "The server is still receiving its first copy of the data."
+      }
+     }
+    }
+   },
+   "WriteUnavailable": {
+    "description": "The server cannot make the change now. Nothing was done.",
+    "headers": {
+     "Retry-After": {
+      "description": "Seconds to wait before another attempt, when the server can tell.",
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 3600
+      }
+     }
+    },
+    "x-codes": [
+     "not_ready",
+     "overloaded",
+     "storage_unavailable",
+     "storage_full",
+     "writes_stopped"
+    ],
+    "content": {
+     "application/problem+json": {
+      "schema": {
+       "$ref": "#/components/schemas/Problem"
+      },
+      "example": {
+       "type": "about:blank",
+       "title": "Service Unavailable",
+       "status": 503,
+       "code": "writes_stopped",
+       "detail": "The database accepts no change until the server restarts."
+      }
+     }
+    }
+   }
+  },
+  "schemas": {
+   "Version": {
+    "description": "Opaque version of an item. Equal only when nothing changed.",
+    "type": "string",
+    "maxLength": 64,
+    "pattern": "^[0-9A-Za-z_-]+$"
+   },
+   "EntityTag": {
+    "description": "A version in quotes.",
+    "type": "string",
+    "maxLength": 66,
+    "pattern": "^\"[0-9A-Za-z_-]+\"$"
+   },
+   "Id": {
+    "description": "Opaque identifier, given by the server.",
+    "type": "string",
+    "maxLength": 64,
+    "pattern": "^[0-9A-Za-z_-]+$"
+   },
+   "Cursor": {
+    "description": "Opaque place in a list.",
+    "type": "string",
+    "maxLength": 1024,
+    "pattern": "^[0-9A-Za-z_-]+$"
+   },
+   "Instant": {
+    "description": "Instant in UTC, as in RFC 3339, always with `Z`.",
+    "type": "string",
+    "format": "date-time"
+   },
+   "SearchText": {
+    "description": "Part of a name.",
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 255,
+    "x-free-text": true
+   },
+   "DnsName": {
+    "description": "Complete DNS name, in lower case and without the final dot in answers. A request may have capital letters and the\nfinal dot. Bytes that are not printable ASCII are written as `\\DDD`.\n",
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 1010,
+    "x-free-text": true
+   },
+   "RelativeName": {
+    "description": "DNS name relative to the zone, without the final dot, such as `www`. `@` is the zone itself.",
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 1010,
+    "x-free-text": true
+   },
+   "RecordName": {
+    "description": "Complete DNS name as in the data of a record, where the final dot is required. Without it the name is refused, because\nin a zone file it would be relative to the zone.\n",
+    "type": "string",
+    "maxLength": 1010,
+    "pattern": "[^.]\\.$"
+   },
+   "RRType": {
+    "description": "Type of record in capital letters. A type without a name is `TYPE` and its number.",
+    "type": "string",
+    "maxLength": 16,
+    "pattern": "^[A-Z][A-Z0-9-]*$"
+   },
+   "RecordData": {
+    "description": "Data of a record as in a zone file, in the format of docs/dns.md. In a request, a name without the final dot is relative\nto the zone; answers always have complete names, with the final dot. The serial of a SOA record in a request is ignored:\nthe server sets it.\n",
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 140000,
+    "x-free-text": true
+   },
+   "RecordList": {
+    "description": "The records of a set, without repetition. Together they have up to 32 KB, so the number of records depends on their\nsize. In answers, they are in the canonical order of DNSSEC.\n",
+    "type": "array",
+    "minItems": 1,
+    "maxItems": 2500,
+    "items": {
+     "$ref": "#/components/schemas/RecordData"
+    }
+   },
+   "Ttl": {
+    "description": "Seconds that a resolver may keep the records.",
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 2147483647
+   },
+   "DsTtl": {
+    "description": "Seconds of the TTL of the DS at the parent zone, which the server waits for.",
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 2592000
+   },
+   "Username": {
+    "description": "User name of an account, without spaces.",
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 64,
+    "x-free-text": true
+   },
+   "Email": {
+    "description": "E-mail address, only to know whose the account is. The server sends nothing to it.",
+    "type": "string",
+    "minLength": 3,
+    "maxLength": 254,
+    "x-free-text": true
+   },
+   "Password": {
+    "description": "Password of 12 to 128 characters, without the user name in it and not a common one.",
+    "type": "string",
+    "minLength": 12,
+    "maxLength": 128,
+    "x-free-text": true,
+    "x-secret": true
+   },
+   "IpAddress": {
+    "description": "IPv4 or IPv6 address.",
+    "type": "string",
+    "maxLength": 45,
+    "pattern": "^[0-9a-f.:]+$"
+   },
+   "ServerName": {
+    "description": "Name of a server, from its configuration.",
+    "type": "string",
+    "maxLength": 255,
+    "x-free-text": true
+   },
+   "LabelName": {
+    "description": "Name that a person gave.",
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 64,
+    "x-free-text": true
+   },
+   "Detail": {
+    "description": "Text for people. It may change at any time.",
+    "type": "string",
+    "maxLength": 2000,
+    "x-free-text": true
+   },
+   "Count": {
+    "description": "How many there are.",
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 9007199254740991
+   },
+   "Role": {
+    "type": "string",
+    "enum": [
+     "administrator",
+     "editor",
+     "viewer"
+    ]
+   },
+   "ZoneRole": {
+    "type": "string",
+    "enum": [
+     "editor",
+     "viewer"
+    ]
+   },
+   "SyncState": {
+    "description": "`waiting`: the first copy is not complete, and the server does not answer queries. `synchronized`: it has the same as all\nthe others. `delayed`: connected, with batches to receive or to send. `partial`: without connection to some servers.\n`isolated`: without connection to any.\n",
+    "type": "string",
+    "enum": [
+     "waiting",
+     "synchronized",
+     "delayed",
+     "partial",
+     "isolated"
+    ]
+   },
+   "DnssecState": {
+    "description": "`unsigned`: no DNSSEC. `awaiting_ds`: signed, and the DS is not at the registrar yet. `active`: complete.\n`rolling`: the key is being changed. `disabling`: still signed, until the DS is gone.\n",
+    "type": "string",
+    "enum": [
+     "unsigned",
+     "awaiting_ds",
+     "active",
+     "rolling",
+     "disabling"
+    ]
+   },
+   "DnssecAction": {
+    "type": "string",
+    "enum": [
+     "enable",
+     "confirm-ds",
+     "roll-key",
+     "cancel",
+     "disable",
+     "confirm-ds-removed",
+     "set-denial"
+    ]
+   },
+   "Denial": {
+    "type": "string",
+    "enum": [
+     "nsec3",
+     "nsec"
+    ]
+   },
+   "Origin": {
+    "description": "Where a change came from. `web` is a session, and `api` a token.",
+    "type": "string",
+    "enum": [
+     "web",
+     "api",
+     "mcp",
+     "dns_update",
+     "cli"
+    ]
+   },
+   "TsigAlgorithm": {
+    "type": "string",
+    "enum": [
+     "hmac-sha256",
+     "hmac-sha512"
+    ]
+   },
+   "ProblemCode": {
+    "description": "Stable code for programs. x-problem-codes has the meaning of each one.",
+    "type": "string",
+    "enum": [
+     "malformed_request",
+     "invalid_cursor",
+     "authentication_required",
+     "invalid_token",
+     "invalid_credentials",
+     "forbidden",
+     "credential_not_accepted",
+     "password_change_required",
+     "forged_request",
+     "insecure_connection",
+     "not_found",
+     "route_not_found",
+     "method_not_allowed",
+     "zone_exists",
+     "user_exists",
+     "name_in_use",
+     "limit_reached",
+     "last_administrator",
+     "own_server",
+     "dnssec_wrong_state",
+     "dnssec_waiting",
+     "secret_missing",
+     "log_unavailable",
+     "version_conflict",
+     "body_too_large",
+     "unsupported_media_type",
+     "invalid_request",
+     "invalid_zone",
+     "version_required",
+     "rate_limited",
+     "too_many_attempts",
+     "internal_error",
+     "result_unknown",
+     "not_ready",
+     "overloaded",
+     "storage_unavailable",
+     "storage_full",
+     "writes_stopped"
+    ]
+   },
+   "Problem": {
+    "description": "Error, as in RFC 9457.",
+    "type": "object",
+    "required": [
+     "type",
+     "title",
+     "status",
+     "code",
+     "detail"
+    ],
+    "properties": {
+     "type": {
+      "const": "about:blank"
+     },
+     "title": {
+      "description": "The name of the status, always the same one.",
+      "type": "string",
+      "maxLength": 100,
+      "x-free-text": true
+     },
+     "status": {
+      "type": "integer",
+      "minimum": 400,
+      "maximum": 503
+     },
+     "code": {
+      "$ref": "#/components/schemas/ProblemCode"
+     },
+     "detail": {
+      "$ref": "#/components/schemas/Detail"
+     }
+    }
+   },
+   "ProblemWithErrors": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "errors"
+      ],
+      "properties": {
+       "errors": {
+        "description": "What is wrong, item by item and field by field; the first 1000.",
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 1000,
+        "items": {
+         "$ref": "#/components/schemas/Finding"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "WaitingProblem": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "available_at": {
+        "description": "When the action starts to apply. Only with the code `dnssec_waiting`.",
+        "$ref": "#/components/schemas/Instant"
+       }
+      }
+     }
+    ]
+   },
+   "BatchConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "conflicts"
+      ],
+      "properties": {
+       "conflicts": {
+        "description": "All the changes of the batch whose set is not in the version that was read.",
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 1000,
+        "items": {
+         "$ref": "#/components/schemas/Conflict"
+        }
+       }
+      }
+     }
+    ]
+   },
+   "Conflict": {
+    "type": "object",
+    "required": [
+     "index",
+     "name",
+     "type",
+     "current"
+    ],
+    "properties": {
+     "index": {
+      "$ref": "#/components/schemas/Index"
+     },
+     "name": {
+      "$ref": "#/components/schemas/RelativeName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "current": {
+      "description": "The set as it is now, or `null` when it does not exist.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RRset"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "RRsetConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "description": "The set as it is now, or `null` when it does not exist.",
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/RRset"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "PermissionConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "description": "The permission as it is now, or `null` when it does not exist.",
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/Permission"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "ZoneConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "$ref": "#/components/schemas/Zone"
+       }
+      }
+     }
+    ]
+   },
+   "DnssecConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "$ref": "#/components/schemas/Dnssec"
+       }
+      }
+     }
+    ]
+   },
+   "TsigKeyConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "$ref": "#/components/schemas/TsigKey"
+       }
+      }
+     }
+    ]
+   },
+   "TokenConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "$ref": "#/components/schemas/Token"
+       }
+      }
+     }
+    ]
+   },
+   "UserConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "$ref": "#/components/schemas/User"
+       }
+      }
+     }
+    ]
+   },
+   "ServerConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "$ref": "#/components/schemas/Server"
+       }
+      }
+     }
+    ]
+   },
+   "SwitchConflict": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Problem"
+     },
+     {
+      "type": "object",
+      "required": [
+       "current"
+      ],
+      "properties": {
+       "current": {
+        "$ref": "#/components/schemas/ServerSwitch"
+       }
+      }
+     }
+    ]
+   },
+   "Index": {
+    "description": "Position in a list, from 0.",
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 999
+   },
+   "Finding": {
+    "description": "Something wrong, or something to look at.",
+    "type": "object",
+    "required": [
+     "index",
+     "field",
+     "name",
+     "type",
+     "detail"
+    ],
+    "properties": {
+     "index": {
+      "description": "Position in the list of the request (`changes`, `names` or `zones`) or, in a restoration, in `changes` of the same answer.\n`null` when it is not about one item.\n",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Index"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "field": {
+      "description": "Field of the request that it is about, or `null`.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 64,
+      "pattern": "^[a-z_]+$"
+     },
+     "name": {
+      "description": "Name of the set that it is about, or `null`.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RelativeName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "type": {
+      "description": "Type of the set that it is about, or `null`.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RRType"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "detail": {
+      "$ref": "#/components/schemas/Detail"
+     }
+    }
+   },
+   "Credentials": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "username",
+     "password"
+    ],
+    "properties": {
+     "username": {
+      "type": "string",
+      "maxLength": 1000,
+      "x-free-text": true
+     },
+     "password": {
+      "type": "string",
+      "maxLength": 1000,
+      "x-free-text": true,
+      "x-secret": true
+     }
+    }
+   },
+   "PasswordChange": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "current_password",
+     "new_password"
+    ],
+    "properties": {
+     "current_password": {
+      "type": "string",
+      "maxLength": 1000,
+      "x-free-text": true,
+      "x-secret": true
+     },
+     "new_password": {
+      "$ref": "#/components/schemas/Password"
+     }
+    }
+   },
+   "Account": {
+    "type": "object",
+    "required": [
+     "username",
+     "email",
+     "administrator",
+     "must_change_password"
+    ],
+    "properties": {
+     "username": {
+      "$ref": "#/components/schemas/Username"
+     },
+     "email": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Email"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "administrator": {
+      "type": "boolean"
+     },
+     "must_change_password": {
+      "description": "The password is temporary.",
+      "type": "boolean"
+     }
+    }
+   },
+   "Status": {
+    "type": "object",
+    "required": [
+     "server",
+     "state",
+     "since",
+     "peers_total",
+     "peers_connected",
+     "pending_batches",
+     "missing_secrets",
+     "query_log",
+     "debug",
+     "warnings"
+    ],
+    "properties": {
+     "server": {
+      "$ref": "#/components/schemas/ServerName"
+     },
+     "state": {
+      "$ref": "#/components/schemas/SyncState"
+     },
+     "since": {
+      "description": "Since when it is in this state.",
+      "$ref": "#/components/schemas/Instant"
+     },
+     "peers_total": {
+      "description": "The other servers of the group.",
+      "$ref": "#/components/schemas/Count"
+     },
+     "peers_connected": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "pending_batches": {
+      "description": "Batches to receive and to send.",
+      "$ref": "#/components/schemas/Count"
+     },
+     "missing_secrets": {
+      "description": "Items whose secret part has not arrived from the other servers.",
+      "$ref": "#/components/schemas/Count"
+     },
+     "query_log": {
+      "description": "Logging of every query in this server.",
+      "$ref": "#/components/schemas/Switch"
+     },
+     "debug": {
+      "description": "Debug mode of this server.",
+      "$ref": "#/components/schemas/Switch"
+     },
+     "warnings": {
+      "$ref": "#/components/schemas/WarningList"
+     }
+    }
+   },
+   "WarningList": {
+    "type": "array",
+    "maxItems": 100,
+    "items": {
+     "$ref": "#/components/schemas/Warning"
+    }
+   },
+   "Warning": {
+    "description": "A state of a server that asks for an administrator.",
+    "type": "object",
+    "required": [
+     "code",
+     "detail"
+    ],
+    "properties": {
+     "code": {
+      "type": "string",
+      "enum": [
+       "clock_skew",
+       "incompatible_version",
+       "duplicate_identity",
+       "writes_stopped",
+       "certificate_not_renewed",
+       "backup_disabled",
+       "backup_failed"
+      ]
+     },
+     "detail": {
+      "$ref": "#/components/schemas/Detail"
+     }
+    }
+   },
+   "Switch": {
+    "description": "Something that logs more than usual, and turns itself off at `until`.",
+    "type": "object",
+    "required": [
+     "enabled",
+     "until"
+    ],
+    "properties": {
+     "enabled": {
+      "type": "boolean"
+     },
+     "until": {
+      "description": "When it turns itself off, or `null` when it is off or has no end.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "ServerSwitch": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Switch"
+     },
+     {
+      "type": "object",
+      "required": [
+       "version"
+      ],
+      "properties": {
+       "version": {
+        "$ref": "#/components/schemas/Version"
+       }
+      }
+     }
+    ]
+   },
+   "ServerSwitchChange": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "enabled",
+     "hours"
+    ],
+    "properties": {
+     "enabled": {
+      "type": "boolean"
+     },
+     "hours": {
+      "description": "For how long. Required to turn it on, and `null` to turn it off.",
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 1,
+      "maximum": 72
+     }
+    }
+   },
+   "ZoneSwitchChange": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "enabled",
+     "hours"
+    ],
+    "properties": {
+     "enabled": {
+      "type": "boolean"
+     },
+     "hours": {
+      "description": "For how long, or `null` for no end and to turn it off.",
+      "type": [
+       "integer",
+       "null"
+      ],
+      "minimum": 1,
+      "maximum": 72
+     }
+    }
+   },
+   "NewZones": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "names",
+     "nameservers",
+     "contact"
+    ],
+    "properties": {
+     "names": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+       "$ref": "#/components/schemas/DnsName"
+      }
+     },
+     "nameservers": {
+      "description": "Targets of the NS records. The first one is also the primary server of the SOA record.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "items": {
+       "$ref": "#/components/schemas/RecordName"
+      }
+     },
+     "contact": {
+      "description": "Mailbox of the SOA record, as a name: `first.last@example.net` is `first\\.last.example.net.`. An address with `@` is\nrefused.\n",
+      "$ref": "#/components/schemas/RecordName"
+     }
+    }
+   },
+   "CreatedZones": {
+    "type": "object",
+    "required": [
+     "items"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+       "$ref": "#/components/schemas/Zone"
+      }
+     }
+    }
+   },
+   "Zone": {
+    "type": "object",
+    "required": [
+     "name",
+     "role",
+     "rrset_count",
+     "inactive_rrset_count",
+     "serial",
+     "updated_at",
+     "dnssec",
+     "query_log",
+     "stale_challenges",
+     "content_version",
+     "version"
+    ],
+    "properties": {
+     "name": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "role": {
+      "description": "Role of the account in this zone, or of the token when it is less.",
+      "$ref": "#/components/schemas/Role"
+     },
+     "rrset_count": {
+      "$ref": "#/components/schemas/Count"
+     },
+     "inactive_rrset_count": {
+      "description": "Sets that are not in the answers.",
+      "$ref": "#/components/schemas/Count"
+     },
+     "serial": {
+      "description": "Serial of the SOA record, set by the server.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+     },
+     "updated_at": {
+      "description": "When anything in the zone last changed.",
+      "$ref": "#/components/schemas/Instant"
+     },
+     "dnssec": {
+      "$ref": "#/components/schemas/DnssecState"
+     },
+     "query_log": {
+      "description": "Logging of the queries for this zone, in all the servers.",
+      "$ref": "#/components/schemas/Switch"
+     },
+     "stale_challenges": {
+      "description": "Names with a TXT of ACME older than 24 hours, the first 100. Nothing deletes them.",
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+       "$ref": "#/components/schemas/RelativeName"
+      }
+     },
+     "content_version": {
+      "description": "Version of the newest change of anything in the zone. It is what a restoration sends in `If-Match`.",
+      "$ref": "#/components/schemas/Version"
+     },
+     "version": {
+      "description": "Version of the zone itself, which a change of its records does not change.",
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "ZonePage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/Zone"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "NextCursor": {
+    "description": "The `cursor` of the next page, or `null` at the end of the list.",
+    "type": [
+     "string",
+     "null"
+    ],
+    "maxLength": 1024,
+    "pattern": "^[0-9A-Za-z_-]+$"
+   },
+   "RRset": {
+    "description": "The records with the same name and type.",
+    "type": "object",
+    "required": [
+     "name",
+     "type",
+     "ttl",
+     "records",
+     "active",
+     "editable",
+     "inactive_reason",
+     "superseded_by",
+     "supersedes",
+     "updated_at",
+     "updated_by",
+     "version"
+    ],
+    "properties": {
+     "name": {
+      "$ref": "#/components/schemas/RelativeName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "ttl": {
+      "$ref": "#/components/schemas/Ttl"
+     },
+     "records": {
+      "$ref": "#/components/schemas/RecordList"
+     },
+     "active": {
+      "description": "Whether the set is in the answers.",
+      "type": "boolean"
+     },
+     "editable": {
+      "description": "Whether the API changes sets of this type. One that is not can still be deleted, unless the server makes it.",
+      "type": "boolean"
+     },
+     "inactive_reason": {
+      "description": "`superseded`: a CNAME and other types were created at this name in different servers, and the newest stays.\n`not_accepted`: it came from a server of another version, and this one does not know how to use it.\n",
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "superseded",
+       "not_accepted",
+       null
+      ]
+     },
+     "superseded_by": {
+      "description": "Types of the sets of the same name that took the place of this one.",
+      "$ref": "#/components/schemas/RRTypeList"
+     },
+     "supersedes": {
+      "description": "Types of the sets of the same name that become active again if this one is deleted.",
+      "$ref": "#/components/schemas/RRTypeList"
+     },
+     "updated_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "updated_by": {
+      "description": "Who made the last change, or `null` when it is no longer in the history.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Author"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "version": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "RRTypeList": {
+    "type": "array",
+    "maxItems": 100,
+    "items": {
+     "$ref": "#/components/schemas/RRType"
+    }
+   },
+   "RRsetPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/RRset"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "RRsetInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "records"
+    ],
+    "properties": {
+     "ttl": {
+      "$ref": "#/components/schemas/InputTtl"
+     },
+     "records": {
+      "$ref": "#/components/schemas/RecordList"
+     }
+    }
+   },
+   "InputTtl": {
+    "description": "Seconds that a resolver may keep the records.",
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 2147483647,
+    "default": 3600
+   },
+   "NewBatch": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "changes"
+    ],
+    "properties": {
+     "changes": {
+      "description": "At most one change for each set. Together, with the values before them, they have up to 1 MB.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": {
+       "oneOf": [
+        {
+         "$ref": "#/components/schemas/PutChange"
+        },
+        {
+         "$ref": "#/components/schemas/DeleteChange"
+        }
+       ]
+      }
+     }
+    }
+   },
+   "PutChange": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "op",
+     "name",
+     "type",
+     "records",
+     "version"
+    ],
+    "properties": {
+     "op": {
+      "const": "put"
+     },
+     "name": {
+      "$ref": "#/components/schemas/RelativeName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "ttl": {
+      "$ref": "#/components/schemas/InputTtl"
+     },
+     "records": {
+      "$ref": "#/components/schemas/RecordList"
+     },
+     "version": {
+      "description": "The version that was read, or `null` to create the set.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Version"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "DeleteChange": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "op",
+     "name",
+     "type",
+     "version"
+    ],
+    "properties": {
+     "op": {
+      "const": "delete"
+     },
+     "name": {
+      "$ref": "#/components/schemas/RelativeName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "version": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "EditResult": {
+    "type": "object",
+    "required": [
+     "batch",
+     "changes",
+     "problems",
+     "warnings",
+     "content_version"
+    ],
+    "properties": {
+     "batch": {
+      "description": "The `id` of the batch, which is also the new version of each set that it changed. `null` in a dry run.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Version"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "changes": {
+      "$ref": "#/components/schemas/ChangeList"
+     },
+     "problems": {
+      "description": "Only in a dry run, what would refuse the change (`invalid_zone`). Empty when it would be accepted.",
+      "$ref": "#/components/schemas/FindingList"
+     },
+     "warnings": {
+      "description": "What to look at, and does not refuse the change: in what was sent, such as a TXT without quotes that became several\nstrings, and in the zone, also what was there before.\n",
+      "$ref": "#/components/schemas/FindingList"
+     },
+     "content_version": {
+      "description": "The `content_version` of the zone after the change or, in a dry run, now.",
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "FindingList": {
+    "type": "array",
+    "maxItems": 1000,
+    "items": {
+     "$ref": "#/components/schemas/Finding"
+    }
+   },
+   "Author": {
+    "description": "Account that made a change, or what acted for it.",
+    "type": "string",
+    "maxLength": 255,
+    "x-free-text": true
+   },
+   "RRsetValue": {
+    "type": "object",
+    "required": [
+     "ttl",
+     "records"
+    ],
+    "properties": {
+     "ttl": {
+      "$ref": "#/components/schemas/Ttl"
+     },
+     "records": {
+      "$ref": "#/components/schemas/RecordList"
+     }
+    }
+   },
+   "ChangeList": {
+    "type": "array",
+    "maxItems": 1000,
+    "items": {
+     "$ref": "#/components/schemas/HistoryChange"
+    }
+   },
+   "HistoryChange": {
+    "type": "object",
+    "required": [
+     "item",
+     "action",
+     "name",
+     "type",
+     "before",
+     "after",
+     "applied"
+    ],
+    "properties": {
+     "item": {
+      "description": "What changed. Only a set of records (`rrset`) has name, type and values.",
+      "type": "string",
+      "enum": [
+       "rrset",
+       "zone",
+       "dnssec"
+      ]
+     },
+     "action": {
+      "type": "string",
+      "enum": [
+       "created",
+       "changed",
+       "deleted"
+      ]
+     },
+     "name": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RelativeName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "type": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RRType"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "before": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RRsetValue"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "after": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/RRsetValue"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "applied": {
+      "description": "False when the change lost to one made at the same time in another server. It can be restored.",
+      "type": "boolean"
+     }
+    }
+   },
+   "Batch": {
+    "description": "Changes made together.",
+    "type": "object",
+    "required": [
+     "id",
+     "time",
+     "author",
+     "origin",
+     "server",
+     "changes"
+    ],
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Version"
+     },
+     "time": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "author": {
+      "$ref": "#/components/schemas/Author"
+     },
+     "origin": {
+      "$ref": "#/components/schemas/Origin"
+     },
+     "server": {
+      "description": "Server where it was made.",
+      "$ref": "#/components/schemas/ServerName"
+     },
+     "changes": {
+      "$ref": "#/components/schemas/ChangeList"
+     }
+    }
+   },
+   "BatchPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/Batch"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "RestoreTarget": {
+    "oneOf": [
+     {
+      "$ref": "#/components/schemas/RestoreRRset"
+     },
+     {
+      "$ref": "#/components/schemas/RestoreBatch"
+     },
+     {
+      "$ref": "#/components/schemas/RestoreInstant"
+     }
+    ]
+   },
+   "RestoreValue": {
+    "description": "The value from before the batch, or the one that the batch wrote, for what lost to another change.",
+    "type": "string",
+    "enum": [
+     "before",
+     "after"
+    ],
+    "default": "before"
+   },
+   "RestoreRRset": {
+    "description": "One set of a batch.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "scope",
+     "batch",
+     "name",
+     "type"
+    ],
+    "properties": {
+     "scope": {
+      "const": "rrset"
+     },
+     "batch": {
+      "$ref": "#/components/schemas/Version"
+     },
+     "name": {
+      "$ref": "#/components/schemas/RelativeName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "value": {
+      "$ref": "#/components/schemas/RestoreValue"
+     }
+    }
+   },
+   "RestoreBatch": {
+    "description": "All the sets that a batch changed.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "scope",
+     "batch"
+    ],
+    "properties": {
+     "scope": {
+      "const": "batch"
+     },
+     "batch": {
+      "$ref": "#/components/schemas/Version"
+     },
+     "value": {
+      "$ref": "#/components/schemas/RestoreValue"
+     }
+    }
+   },
+   "RestoreInstant": {
+    "description": "All the sets of the zone, as they were right after a batch.",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "scope",
+     "batch"
+    ],
+    "properties": {
+     "scope": {
+      "const": "instant"
+     },
+     "batch": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "Dnssec": {
+    "type": "object",
+    "required": [
+     "state",
+     "denial",
+     "next_denial",
+     "next_step",
+     "wait_until",
+     "allowed_actions",
+     "keys",
+     "ds",
+     "version"
+    ],
+    "properties": {
+     "state": {
+      "$ref": "#/components/schemas/DnssecState"
+     },
+     "denial": {
+      "description": "How the zone proves that a name does not exist, or `null` without DNSSEC.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Denial"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "next_denial": {
+      "description": "The one that is being prepared, or `null`. It takes over when it is complete.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Denial"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "next_step": {
+      "description": "What is missing. `publish_ds`, `replace_ds` and `remove_ds` are for a person, at the registrar, who then confirms;\n`wait_zone_ttl` and `wait_ds_ttl` end by themselves, at `wait_until`.\n",
+      "type": [
+       "string",
+       "null"
+      ],
+      "enum": [
+       "publish_ds",
+       "wait_zone_ttl",
+       "replace_ds",
+       "wait_ds_ttl",
+       "remove_ds",
+       null
+      ]
+     },
+     "wait_until": {
+      "description": "The end of the waiting period, or `null`.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "allowed_actions": {
+      "description": "The actions that apply now, for an administrator.",
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+       "$ref": "#/components/schemas/DnssecAction"
+      }
+     },
+     "keys": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+       "$ref": "#/components/schemas/DnssecKey"
+      }
+     },
+     "ds": {
+      "description": "The DS records that the registrar has to have.",
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+       "$ref": "#/components/schemas/DsRecord"
+      }
+     },
+     "version": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "DnssecKey": {
+    "description": "A key, only with its public part.",
+    "type": "object",
+    "required": [
+     "key_tag",
+     "state",
+     "created_at",
+     "dnskey"
+    ],
+    "properties": {
+     "key_tag": {
+      "$ref": "#/components/schemas/KeyTag"
+     },
+     "state": {
+      "description": "`incoming` and `outgoing` are the new key and the old one during a change.",
+      "type": "string",
+      "enum": [
+       "active",
+       "incoming",
+       "outgoing"
+      ]
+     },
+     "created_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "dnskey": {
+      "description": "Data of the DNSKEY record, for the registrars that ask for it instead of the DS.",
+      "type": "string",
+      "maxLength": 200,
+      "pattern": "^[0-9]+ [0-9]+ [0-9]+ [0-9A-Za-z+/=]+$"
+     }
+    }
+   },
+   "KeyTag": {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 65535
+   },
+   "DsRecord": {
+    "type": "object",
+    "required": [
+     "key_tag",
+     "algorithm",
+     "digest_type",
+     "digest",
+     "use",
+     "record"
+    ],
+    "properties": {
+     "key_tag": {
+      "$ref": "#/components/schemas/KeyTag"
+     },
+     "algorithm": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+     },
+     "digest_type": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+     },
+     "digest": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[0-9a-f]+$"
+     },
+     "use": {
+      "description": "`new` is the one that takes the place of `current` in a change of key.",
+      "type": "string",
+      "enum": [
+       "current",
+       "new"
+      ]
+     },
+     "record": {
+      "description": "Data of the DS record, ready to copy.",
+      "type": "string",
+      "maxLength": 200,
+      "pattern": "^[0-9]+ [0-9]+ [0-9]+ [0-9a-f]+$"
+     }
+    }
+   },
+   "DnssecOptions": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "denial": {
+      "description": "Without it, `enable` uses `nsec3`.",
+      "$ref": "#/components/schemas/Denial"
+     },
+     "ds_ttl": {
+      "description": "Without it, the server waits for 86400 seconds.",
+      "$ref": "#/components/schemas/DsTtl"
+     }
+    }
+   },
+   "AcmeName": {
+    "description": "With `acme_only`, a complete name: only the challenges of it and of the names below it, such as\n`_acme-challenge.app.example.com` for `app.example.com`. `null` for every name of the zones.\n",
+    "type": [
+     "string",
+     "null"
+    ],
+    "minLength": 1,
+    "maxLength": 1010,
+    "x-free-text": true
+   },
+   "Token": {
+    "type": "object",
+    "required": [
+     "id",
+     "name",
+     "role",
+     "zones",
+     "acme_only",
+     "acme_name",
+     "created_at",
+     "expires_at",
+     "last_used_at",
+     "version"
+    ],
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "name": {
+      "$ref": "#/components/schemas/LabelName"
+     },
+     "role": {
+      "$ref": "#/components/schemas/Role"
+     },
+     "zones": {
+      "description": "The zones that it reaches, or `null` for every zone of the account, also the ones to come.",
+      "type": [
+       "array",
+       "null"
+      ],
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/DnsName"
+      }
+     },
+     "acme_only": {
+      "description": "It only reads and changes the TXT records of `_acme-challenge`.",
+      "type": "boolean"
+     },
+     "acme_name": {
+      "$ref": "#/components/schemas/AcmeName"
+     },
+     "created_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "expires_at": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "last_used_at": {
+      "description": "Last use in this server, or `null`.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "version": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "TokenPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/Token"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "NewToken": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name",
+     "role",
+     "zones",
+     "acme_only",
+     "acme_name",
+     "expires_at"
+    ],
+    "properties": {
+     "name": {
+      "description": "Unique among the tokens of the account.",
+      "$ref": "#/components/schemas/LabelName"
+     },
+     "role": {
+      "description": "At most the one of the account in each zone of the list. `acme_only` takes `editor`.",
+      "$ref": "#/components/schemas/Role"
+     },
+     "zones": {
+      "description": "`null` for every zone of the account. A zone that the account does not see is refused with the same error as one that\ndoes not exist.\n",
+      "type": [
+       "array",
+       "null"
+      ],
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/DnsName"
+      }
+     },
+     "acme_only": {
+      "type": "boolean"
+     },
+     "acme_name": {
+      "$ref": "#/components/schemas/AcmeName"
+     },
+     "expires_at": {
+      "description": "In the future, or `null` for no end.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "CreatedToken": {
+    "type": "object",
+    "required": [
+     "token",
+     "secret"
+    ],
+    "properties": {
+     "token": {
+      "$ref": "#/components/schemas/Token"
+     },
+     "secret": {
+      "description": "The value of the token, shown only now.",
+      "type": "string",
+      "maxLength": 200,
+      "pattern": "^[!-~]+$",
+      "x-secret": true
+     }
+    }
+   },
+   "TsigKey": {
+    "type": "object",
+    "required": [
+     "id",
+     "name",
+     "key_name",
+     "algorithm",
+     "owner",
+     "acme_only",
+     "acme_name",
+     "created_at",
+     "expires_at",
+     "version"
+    ],
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "name": {
+      "$ref": "#/components/schemas/KeyLabel"
+     },
+     "key_name": {
+      "description": "The name of the key for the client of DNS UPDATE, which is `name` and the name of the zone.",
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "algorithm": {
+      "$ref": "#/components/schemas/TsigAlgorithm"
+     },
+     "owner": {
+      "description": "The account that created it. If it loses the role in the zone, the key stops working.",
+      "$ref": "#/components/schemas/Username"
+     },
+     "acme_only": {
+      "description": "It only changes the TXT records of `_acme-challenge`.",
+      "type": "boolean"
+     },
+     "acme_name": {
+      "$ref": "#/components/schemas/AcmeName"
+     },
+     "created_at": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "expires_at": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "version": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "KeyLabel": {
+    "description": "One label of a DNS name, unique among the keys of the zone.",
+    "type": "string",
+    "maxLength": 63,
+    "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+   },
+   "TsigKeyPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/TsigKey"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "NewTsigKey": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name",
+     "algorithm",
+     "acme_only",
+     "acme_name",
+     "expires_at"
+    ],
+    "properties": {
+     "name": {
+      "$ref": "#/components/schemas/KeyLabel"
+     },
+     "algorithm": {
+      "$ref": "#/components/schemas/TsigAlgorithm"
+     },
+     "acme_only": {
+      "type": "boolean"
+     },
+     "acme_name": {
+      "$ref": "#/components/schemas/AcmeName"
+     },
+     "expires_at": {
+      "description": "In the future, or `null` for no end.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "CreatedTsigKey": {
+    "type": "object",
+    "required": [
+     "tsig_key",
+     "secret"
+    ],
+    "properties": {
+     "tsig_key": {
+      "$ref": "#/components/schemas/TsigKey"
+     },
+     "secret": {
+      "description": "The secret in Base64, shown only now.",
+      "type": "string",
+      "maxLength": 200,
+      "pattern": "^[0-9A-Za-z+/=]+$",
+      "x-secret": true
+     }
+    }
+   },
+   "User": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/Account"
+     },
+     {
+      "type": "object",
+      "required": [
+       "active",
+       "created_at",
+       "last_sign_in_at",
+       "version"
+      ],
+      "properties": {
+       "active": {
+        "description": "An account that is not active does not sign in, and its tokens and TSIG keys do not work.",
+        "type": "boolean"
+       },
+       "created_at": {
+        "$ref": "#/components/schemas/Instant"
+       },
+       "last_sign_in_at": {
+        "description": "Last time in this server, or `null`.",
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/Instant"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "version": {
+        "$ref": "#/components/schemas/Version"
+       }
+      }
+     }
+    ]
+   },
+   "UserPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/User"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "NewUser": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "username",
+     "email",
+     "administrator",
+     "password"
+    ],
+    "properties": {
+     "username": {
+      "$ref": "#/components/schemas/Username"
+     },
+     "email": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Email"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "administrator": {
+      "type": "boolean"
+     },
+     "password": {
+      "$ref": "#/components/schemas/Password"
+     }
+    }
+   },
+   "UserChange": {
+    "type": "object",
+    "additionalProperties": false,
+    "minProperties": 1,
+    "properties": {
+     "email": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Email"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "administrator": {
+      "type": "boolean"
+     },
+     "active": {
+      "type": "boolean"
+     },
+     "password": {
+      "$ref": "#/components/schemas/Password"
+     }
+    }
+   },
+   "Permission": {
+    "type": "object",
+    "required": [
+     "zone",
+     "role",
+     "version"
+    ],
+    "properties": {
+     "zone": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "role": {
+      "$ref": "#/components/schemas/ZoneRole"
+     },
+     "version": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "PermissionPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/Permission"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "PermissionInput": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "role"
+    ],
+    "properties": {
+     "role": {
+      "$ref": "#/components/schemas/ZoneRole"
+     }
+    }
+   },
+   "Server": {
+    "type": "object",
+    "required": [
+     "id",
+     "name",
+     "self",
+     "state",
+     "addresses",
+     "software",
+     "connected",
+     "since",
+     "last_confirmed_at",
+     "pending_batches",
+     "lag_ms",
+     "warnings",
+     "version"
+    ],
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "name": {
+      "$ref": "#/components/schemas/ServerName"
+     },
+     "self": {
+      "description": "It is the server that answers.",
+      "type": "boolean"
+     },
+     "state": {
+      "description": "Its state, or `null` when this server does not know it.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/SyncState"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "addresses": {
+      "description": "Where the others reach it, with the port.",
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+       "type": "string",
+       "maxLength": 300,
+       "x-free-text": true
+      }
+     },
+     "software": {
+      "description": "Version of the program.",
+      "type": "string",
+      "maxLength": 100,
+      "x-free-text": true
+     },
+     "connected": {
+      "type": "boolean"
+     },
+     "since": {
+      "description": "Start of the connection, or of the time without one.",
+      "$ref": "#/components/schemas/Instant"
+     },
+     "last_confirmed_at": {
+      "description": "Last time that it confirmed a batch, or `null`.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Instant"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "pending_batches": {
+      "description": "Batches that it has not confirmed.",
+      "$ref": "#/components/schemas/Count"
+     },
+     "lag_ms": {
+      "description": "Delay of the last batches, in milliseconds, or `null`.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Count"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "warnings": {
+      "$ref": "#/components/schemas/WarningList"
+     },
+     "version": {
+      "$ref": "#/components/schemas/Version"
+     }
+    }
+   },
+   "ServerPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/Server"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "QueryEntry": {
+    "type": "object",
+    "required": [
+     "time",
+     "server",
+     "client",
+     "port",
+     "transport",
+     "zone",
+     "name",
+     "type",
+     "rcode",
+     "size",
+     "duration_us",
+     "view"
+    ],
+    "properties": {
+     "time": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "server": {
+      "$ref": "#/components/schemas/ServerName"
+     },
+     "client": {
+      "$ref": "#/components/schemas/IpAddress"
+     },
+     "port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+     },
+     "transport": {
+      "type": "string",
+      "enum": [
+       "udp",
+       "tcp",
+       "dot",
+       "doh"
+      ]
+     },
+     "zone": {
+      "description": "The zone that answered, or `null` when the name is of none.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/DnsName"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "name": {
+      "$ref": "#/components/schemas/DnsName"
+     },
+     "type": {
+      "$ref": "#/components/schemas/RRType"
+     },
+     "rcode": {
+      "type": "string",
+      "maxLength": 20,
+      "pattern": "^[A-Z][A-Z0-9]*$"
+     },
+     "size": {
+      "description": "Bytes of the answer.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+     },
+     "duration_us": {
+      "description": "Microseconds to answer.",
+      "$ref": "#/components/schemas/Count"
+     },
+     "view": {
+      "description": "The view that answered, or `null` for the default one.",
+      "type": [
+       "string",
+       "null"
+      ],
+      "maxLength": 64,
+      "pattern": "^[a-z0-9_-]+$"
+     }
+    }
+   },
+   "QueryPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/QueryEntry"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "AuditEntry": {
+    "type": "object",
+    "required": [
+     "id",
+     "time",
+     "account",
+     "ip",
+     "origin",
+     "action",
+     "target",
+     "detail"
+    ],
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "time": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "account": {
+      "description": "Who did it, or `null` when nobody was identified.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Username"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "ip": {
+      "description": "From where, or `null` in the command line.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/IpAddress"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "origin": {
+      "$ref": "#/components/schemas/Origin"
+     },
+     "action": {
+      "description": "What was done, such as `user.create`.",
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z_]+(\\.[a-z_]+)*$"
+     },
+     "target": {
+      "description": "The account, the zone, the server or other item.",
+      "$ref": "#/components/schemas/Detail"
+     },
+     "detail": {
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Detail"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     }
+    }
+   },
+   "AuditPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/AuditEntry"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   },
+   "AccessEntry": {
+    "type": "object",
+    "required": [
+     "id",
+     "time",
+     "account",
+     "ip",
+     "method",
+     "route",
+     "status"
+    ],
+    "properties": {
+     "id": {
+      "$ref": "#/components/schemas/Id"
+     },
+     "time": {
+      "$ref": "#/components/schemas/Instant"
+     },
+     "account": {
+      "description": "Account of the credential, or `null` without a valid one.",
+      "oneOf": [
+       {
+        "$ref": "#/components/schemas/Username"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "ip": {
+      "$ref": "#/components/schemas/IpAddress"
+     },
+     "method": {
+      "type": "string",
+      "maxLength": 20,
+      "pattern": "^[A-Z]+$"
+     },
+     "route": {
+      "description": "Path of the request, without its query.",
+      "type": "string",
+      "maxLength": 2000,
+      "x-free-text": true
+     },
+     "status": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 599
+     }
+    }
+   },
+   "AccessPage": {
+    "type": "object",
+    "required": [
+     "items",
+     "next_cursor"
+    ],
+    "properties": {
+     "items": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+       "$ref": "#/components/schemas/AccessEntry"
+      }
+     },
+     "next_cursor": {
+      "$ref": "#/components/schemas/NextCursor"
+     }
+    }
+   }
+  }
+ }
+}

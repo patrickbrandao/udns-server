@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110 and 115), and that
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 115 and 119), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
@@ -38,6 +38,7 @@ orphan-os|a *_freebsd.go file in a folder of its own fails [orphans]
 orphan-other|a file for every system but Linux (//go:build !linux), next to its *_linux.go, fails [orphans] on macOS, which builds it, as on Linux
 orphan-stale|an exception of scripts/check-go-files.sh that is no longer needed fails [orphans]
 ignored|a file that Git ignores in web/src/pages/logs/ fails [ignored]; with an exception by path the step passes; tool folders and output names at any depth (coverage/, .cache/, node_modules/, *.test, coverage.out, *~) fail too, .DS_Store passes
+contract|a broken reference, a code of error out of the list, an example that does not follow its schema, an unknown keyword and a YAML that cannot be read in openapi.yaml fail [contract], and so does an internal/api/openapi.json that is not the same contract; make contract-write makes the last one pass
 compile-arm64|a compilation error only on linux/arm64 fails [compile]
 lint|an unchecked error fails [lint]
 lint-linux|the same defect in a file built only on Linux fails [lint]
@@ -570,6 +571,41 @@ internal/y/node_modules/evil/evil.go cmd/x/server.pem~"
 		echo "selftest: case ignored left ignored files in the source folders of the copy" >&2
 		exit 1
 	fi
+}
+
+# --- The contract of the API (task 119) ---------------------------------------------------
+# contract_defect <label> <sed expression> <text>: the expression must change openapi.yaml, and
+# make check must stop at [contract] with the text.
+contract_defect() {
+	sed "$2" openapi.yaml >openapi.yaml.new
+	mv openapi.yaml.new openapi.yaml
+	if git diff --quiet -- openapi.yaml; then
+		bad "contract, $1: the change was not made in openapi.yaml, so it proves nothing"
+		return
+	fi
+	expect_fail_in contract "contract, $1" contract "$3"
+}
+
+case_contract() {
+	sed 's|schemas/ZonePage"|schemas/ZonePages"|' openapi.yaml >openapi.yaml.new
+	mv openapi.yaml.new openapi.yaml
+	expect_fail "contract, broken reference" contract 'schemas/ZonePages" leads nowhere'
+	contract_defect "code out of the list" 's|x-codes: \[zone_exists\]|x-codes: [zone_is_there]|' \
+		'the code zone_is_there is not in x-problem-codes'
+	contract_defect "invalid example" 's|serial: 1769860800|serial: soon|' 'serial: is string, and not integer'
+	contract_defect "unknown keyword" 's|^      maxLength: 64$|      maxLenght: 64|' 'the keyword maxLenght is not one of those'
+	contract_defect "YAML that cannot be read" 's|^openapi: 3.1.0$|openapi: [|' 'cannot be read'
+	contract_defect "stale openapi.json" 's|title: udns-server API|title: Another API|' 'run make contract-write'
+
+	sed 's|title: udns-server API|title: Another API|' openapi.yaml >openapi.yaml.new
+	mv openapi.yaml.new openapi.yaml
+	if run_target contract-write && run_target contract && grep -q 'Another API' internal/api/openapi.json; then
+		ok "contract: after make contract-write, make contract passes"
+	else
+		bad "contract: make contract-write did not make make contract pass"
+		show_log
+	fi
+	reset_copy
 }
 
 # --- Compilation error only on linux/arm64, in a package that no main imports (item 2) --

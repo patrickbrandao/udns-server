@@ -32,6 +32,7 @@ macOS or Linux, with:
 | `make dev-down` | Stops the development group and removes its containers and network; `make dev-down DATA=1` also removes its data volumes |
 | `make dist VERSION=0.x.y` | Writes the release binaries for Linux amd64 and arm64 and `SHA256SUMS` to `dist/`, from a commit of `origin/main` |
 | `make image VERSION=0.x.y` | Builds the release image for Linux amd64 and arm64, from a commit of `origin/main`, and loads it into the local image store, without publishing it |
+| `make contract-write` | Checks `openapi.yaml`, the contract of the [API](api.md#changing-the-contract), and writes `internal/api/openapi.json`, which the server embeds |
 | `make fmt-fix` | Formats the Go files with gofmt |
 | `make clean` | Removes `bin/` and `.cache/check/`, not [the caches](#the-caches-of-the-verification) |
 
@@ -66,6 +67,7 @@ reads the `Makefile`, which takes their standard output for itself. To keep it i
 | `tidy` | `go mod tidy -diff`: `go.mod` and `go.sum` must already be tidy |
 | `orphans` | every Go file that Git would version is built by one of the Linux platforms that the other steps build: amd64 and arm64, with their tests, with and without the race tag. A file that none of them builds, such as one behind `//go:build integration` or `!linux`, or named `*_freebsd.go` or `*_darwin.go`, would never be compiled, linted or tested on a Linux machine; the step lists it. See below |
 | `ignored` | no file that Git ignores is in `cmd/`, `internal/`, `web/src/` or `test/`, other than `.DS_Store`: `git add -A` would leave it out without a word. See below |
+| `contract` | `openapi.yaml`, the contract of the API: syntax, references, codes of errors, examples against their schemas and the rules that every route follows; and `internal/api/openapi.json`, which the server embeds, has the same content. See [API](api.md#changing-the-contract) |
 | `web-format` | `npm run format:check` (Prettier) |
 | `web-lint` | `npm run lint` (ESLint) |
 | `web-types` | `npm run typecheck` (tsc) |
@@ -910,6 +912,8 @@ pinned in `web/package-lock.json`.
   a leading slash) and of `.dockerignore` ([Docker](docker.md#building)), and add the line of `.dockerignore` to
   `wantDockerignore` ([The containers step](#the-containers-step)); inside a folder that Git ignores an exception
   does not work, so rename the folder. Otherwise move the file out of the repository or delete it.
+- **contract:** each line has the place in `openapi.yaml` and what is wrong there. When the last line asks for it, run
+  `make contract-write` and commit `internal/api/openapi.json` too. See [API](api.md#changing-the-contract).
 - **test** or **test-linux**, with `UNKNOWN` skipped tests: make the test run there; when it cannot, add an entry to
   `scripts/test-skips.txt` with the reason. For an entry whose test did not skip, remove the run from the entry.
 - **orphans:** build the file for Linux, or remove it. A file meant for another system has no place in the repository:
