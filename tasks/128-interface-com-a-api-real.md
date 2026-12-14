@@ -6,7 +6,7 @@ reservada-em:
 papel: web
 fase: F2
 spec: specs/011-interface-web.md
-depende-de: ["136", "137", "140"]
+depende-de: ["137", "141"]
 arquivos: [web/, docs/web-interface.md, CHANGELOG.md]
 ---
 
@@ -25,6 +25,9 @@ Da 124: a origem `server` do histórico e a lista `conflicts` de um lote, que po
 
 Da 127: mostrar `warnings`, o erro `not_enough_memory` e `available_at` nulo (a espera não começou); `wait_until` pode oscilar alguns segundos até a 137 entrar;
 em `replace_ds`, a API devolve dois DS (`new` e `current`), e o simulador, só um.
+
+Da 140: formulário que relê dados usa `useEdits`; erro de mudança usa `<ChangeError onRead>`; arquivo novo em `web/src/mock/` precisa de marca em
+`web/simulated_test.go`; em `real.mjs`, "outra pessoa" usa sessão própria, por causa do limite de 20 requisições por segundo.
 
 ## Critérios de aceite
 

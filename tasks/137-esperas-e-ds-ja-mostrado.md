@@ -7,7 +7,7 @@ papel: dns
 fase: F2
 spec: specs/006-dnssec.md
 depende-de: ["134"]
-arquivos: [internal/server/, internal/dnssec/, internal/store/waits.go, internal/store/dnssec.go, internal/store/migrations/, internal/api/dnssec.go, docs/dnssec.md, docs/dns.md, docs/storage.md, CHANGELOG.md]
+arquivos: [internal/server/, internal/dns/, internal/dnssec/, internal/store/waits.go, internal/store/dnssec.go, internal/store/migrations/, internal/api/dnssec.go, docs/dnssec.md, docs/dns.md, docs/storage.md, CHANGELOG.md]
 ---
 
 # Esperas do DNSSEC e DS já mostrado — achados da revisão da 125 e da 126
@@ -46,12 +46,16 @@ Antes da 0.0.3. As linhas citadas são do commit d9fd03e.
    - em `wait_ds_ttl` com a espera cumprida e a zona ainda sem assinatura da chave nova, conferir se os instantes ficam nulos, e não "agora" (só lido).
 9. **Baixa, só teste, da revisão da 112:** reiniciar o prazo de 10 s no começo de `discard` (`internal/server/tcp.go:221`) passa em `TestReadDeadline`. Fazer o cabeçalho
    malformado chegar aos 9 s.
+10. **NS em curinga (D-0053, achado da 130):** recusar a edição que o cria ou muda (`ErrWildcardNS`, hoje só aviso, em `internal/dns/zonecheck.go`); o que já está gravado
+    segue com aviso. Reproduz com `test/compare/signed/cut.test.zone`.
+
+Da 130: rode `make validate` depois de mexer nas esperas; ela não cobre o reinício com o DS publicado e não confirmado. `make -n check-full` executa etapas: não use.
 
 ## Critérios de aceite
 
 - [ ] Cada reprodução dos itens 1, 2, 3, 5 e 7 vira teste, que falha no código atual e passa no novo.
 - [ ] Vida aleatória de uma zona, com relógio simulado também no banco, saltos do relógio, reinício com o DS publicado e não confirmado, assinatura à parte e falta de
       memória: um validador com caches de todas as idades nunca recusa a zona, e nunca recebe resposta sem assinatura com o DS publicado.
-- [ ] Defeito plantado em cada regra dos itens 1 a 9 reprova.
+- [ ] Defeito plantado em cada regra dos itens 1 a 10 reprova.
 - [ ] Banco da versão anterior é atualizado sem encurtar nenhuma espera em curso.
 - [ ] Definition of Done (specs/002) atendida

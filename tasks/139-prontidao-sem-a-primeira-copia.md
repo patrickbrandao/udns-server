@@ -6,8 +6,8 @@ reservada-em:
 papel: api
 fase: F2
 spec: specs/014-logs-e-metricas.md
-depende-de: []
-arquivos: [cmd/udns-server/, internal/config/, internal/metrics/, internal/log/, docs/dns.md, docs/storage.md, docs/metrics.md, docs/cli.md, docs/logging.md, CHANGELOG.md]
+depende-de: ["129"]
+arquivos: [cmd/udns-server/, internal/config/, internal/metrics/, internal/log/, internal/api/, docs/accounts.md, docs/api.md, docs/dns.md, docs/storage.md, docs/metrics.md, docs/cli.md, docs/logging.md, CHANGELOG.md]
 ---
 
 # Prontidão sem a primeira cópia — achados da revisão da 112 e da 118
@@ -25,9 +25,16 @@ arquivos: [cmd/udns-server/, internal/config/, internal/metrics/, internal/log/,
    - `docs/dns.md:169`: ao parar, o prazo dos clientes é de 2 s, e não 10 s;
    - `docs/cli.md`: falta, na ordem da partida, a assinatura das zonas, que mantém `/readyz` em 503; e a falha de destino de log cita o caminho e não a chave. Corrigir
      a mensagem para citar a chave, como as outras, e manter o caminho se ele ajudar, conforme `docs/logging.md`.
+4. **Da revisão da 135:**
+   - **média, só teste:** em `listHistory` (`internal/api/history.go`), parar no primeiro lote invisível em vez de pular passa em todos os testes, e esconderia do editor o
+     histórico anterior a um lote tardio da zona antiga. Testar com `Apply` de lotes acima do piso, alternando a zona antiga e a nova, e paginar como editor;
+   - baixa: sem teste para a NFC antes da minúscula em `admin.username` (`internal/config/schema.go`, `checkUsername`);
+   - baixa: `docs/accounts.md:155-156` diz que o token só de ACME precisa pedir os conjuntos por nome e tipo, e que só vê que a zona existe. Ele lista os que alcança, e vê a
+     contagem de conjuntos, o serial e o estado do DNSSEC;
+   - baixa: falta, na tabela de limites de `docs/api.md`, o prazo de escrita de 60 s.
 
 ## Critérios de aceite
 
 - [ ] Teste com o processo inteiro: pasta vazia e `sync.peers` dão SERVFAIL, 503 e métrica 0, e ao sinalizar o fim da cópia, tudo muda junto.
-- [ ] Cada regra dos itens 1 e 2, desfeita, reprova.
+- [ ] Cada regra dos itens 1, 2 e 4, desfeita, reprova.
 - [ ] Definition of Done (specs/002) atendida

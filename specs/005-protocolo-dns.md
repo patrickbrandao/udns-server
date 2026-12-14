@@ -105,6 +105,7 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 - CNAME e SOA têm um único registro por conjunto.
 - SVCB e HTTPS no modo alias (prioridade 0) não têm parâmetros. Em `ech`, só os comprimentos são conferidos.
 - Alvos de MX, NS e SRV não podem ser CNAME da mesma zona.
+- NS em nome com curinga é recusado (RFC 4592, 4.2; D-0053).
 
 ## Interfaces e contratos
 

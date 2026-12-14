@@ -1,13 +1,13 @@
 ---
 id: "111"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: revisor
+reservada-em: 2026-12-14
 papel: revisor
 fase: F2
 spec: specs/005-protocolo-dns.md
-depende-de: ["116"]
-arquivos: [scripts/check-fuzz.sh, test/compare/, test/crash/, test/check/, docs/development.md, CHANGELOG.md]
+depende-de: []
+arquivos: [scripts/check-fuzz.sh, scripts/check-image.sh, test/compare/, test/crash/, test/check/, docs/development.md, CHANGELOG.md]
 ---
 
 # Lacunas de memória e de transporte nos testes
@@ -27,6 +27,11 @@ linhas são desse commit.
    corrigir o comentário de `pauses()`. O teste de unidade é da 112.
 5. **Baixa, `make crash` passa com zero mortes durante escrita e commit** (`run.go:213`, `:228-235`, `:780-782`): reprovar com zero na soma desses pontos.
 6. **Baixa, roteiro do `crash`** (`script.go:520-540`): combinar conflito de CNAME com zona anulada, e CNAME no topo da zona.
+7. **Baixas, da revisão da 114** (`scripts/check-image.sh`, commit 635be9b):
+   - arquivo velho que quebra a construção antes dos testes reprova a árvore certa, e repetir não resolve (`:132-135`): sem as somas, tentar uma vez com outro nome;
+   - falha falsa quando outra worktree roda entre a falha dos testes e o cálculo das somas (`:129-137`);
+   - o autoteste não percebe somas que deixam de fora o que não está em `internal/` (`:88`): trocar também um arquivo de outra pasta, ou conferir que a lista cobre todas;
+   - em Linux com `dash`, conferir se um `SIGHUP` deixa a pasta da execução (suspeita).
 
 Também: `docs/development.md`, em "Interrupted writes", ainda não cita as restaurações que a 123 acrescentou; e medir por que `internal/store` leva cerca de 7 minutos com `-race`.
 

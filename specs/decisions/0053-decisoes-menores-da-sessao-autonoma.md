@@ -387,6 +387,28 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - nome de conta e senha em NFC, com a normalização escrita no projeto (Unicode 17), porque D-0024 não autoriza `golang.org/x/text`;
   - token em rota só de sessão responde 403 `credential_not_accepted`; a própria senha por `PATCH /users/{user}` é 422, e a CLI continua podendo redefini-la.
 
+- **Pasta da geração de versões (2026-12-14, tarefa 116):** detalhes em `docs/development.md`.
+  - a interface só é gerada em pasta em que nenhum outro usuário escreve, dela até a raiz; senão, o comando recusa e pede outro `TMPDIR`. Conferir antes e depois
+    não bastaria, porque um programa plantado já teria rodado;
+  - grupo com escrita só passa se for o grupo privado do usuário; o sticky bit de `/tmp` não basta;
+  - processo do mesmo usuário fica fora do alcance.
+
+- **Gravação na interface (2026-12-14, tarefa 140):** detalhes em `docs/web-interface.md`.
+  - o formulário envia só o que a pessoa mudou; o resto acompanha o servidor, e gravar sem diferença não envia nada;
+  - desfazer durante a gravação vira mudança pendente, e nunca é enviado sozinho;
+  - com conflito em aberto, gravar abre a revisão; depois de um 403, a interface relê a própria conta; quem deixa de ser administrador vai para `/account`.
+
+- **Avisos e recusas da API (2026-12-14, tarefa 135):**
+  - sem administrador ativo, a partida avisa só disso, e não das chaves `admin.*` ainda configuradas, porque elas servem para recuperar o acesso;
+  - um token só de ACME não recebe, em nenhum erro, o nome nem o tipo de conjunto que não vê; continua sabendo que o nome do próprio desafio é
+    um CNAME, mesmo inativo, e quantos conjuntos a zona tem.
+
+- **NS em curinga (2026-12-14, tarefa 130):** uma edição que cria ou muda NS em nome com curinga passa a ser recusada; antes, só havia aviso. A RFC 4592, seção 4.2, não
+  define o resultado, e em zona assinada o `unbound` responde SERVFAIL, e BIND e Knot recusam a zona inteira. Conjunto já gravado ou vindo de outro servidor
+  continua com aviso. Rever se um domínio real depender disso.
+- **Validadores independentes (2026-12-14, tarefa 130):** `delv`, `unbound`, `dnssec-verify`, `kzonecheck` e `ldns-verify-zone` rodam em `make check-full`, na
+  etapa `validate`, em contêiner sem rede. Os casos de memória levam mais de 10 minutos e ficam fora, no comando de `docs/development.md`.
+
 ## Motivo
 
 Escolhas coerentes com as specs e decisões existentes, feitas para não interromper o trabalho (D-0047).

@@ -1,13 +1,13 @@
 ---
 id: "129"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: api
+reservada-em: 2026-12-14
 papel: api
 fase: F2
 spec: specs/011-interface-web.md
 depende-de: ["116"]
-arquivos: [cmd/, internal/api/, web/*.go, scripts/release.sh, Dockerfile, test/containers/, docs/, README.md, CHANGELOG.md]
+arquivos: [cmd/, internal/api/, web/*.go, scripts/release.sh, Dockerfile, test/containers/, test/check/, docs/, README.md, CHANGELOG.md]
 ---
 
 # Interface embutida no binário
