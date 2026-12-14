@@ -247,13 +247,13 @@ expect_fail "all of docs/ in the build context" "docs/x.md reached the build con
 # --- Task 049: the stage test pinned, the second copy of the binary, the speed block of
 # .dockerignore and the timing of the health check ---
 
-edit_both "s|go test -count=1 ./...|go test -count=1 -run '^\$' ./...|"
+edit_both "s|go test -count=1 -timeout=30m ./...|go test -count=1 -timeout=30m -run '^\$' ./...|"
 expect_fail "the stage test runs go test -run '^\$' (no test)" "the stage test is"
 
-edit_both 's#go test -count=1 \./\.\.\.$#go test -count=1 ./... || true#'
+edit_both 's#go test -count=1 -timeout=30m \./\.\.\.$#go test -count=1 -timeout=30m ./... || true#'
 expect_fail "the stage test ends with || true" "the stage test is"
 
-edit_both 's#go vet \./\.\.\. && go test -count=1 \./\.\.\.$#go vet ./... \&\& go test -count=1 ./cmd/...#'
+edit_both 's#go vet \./\.\.\. && go test -count=1 -timeout=30m \./\.\.\.$#go vet ./... \&\& go test -count=1 -timeout=30m ./cmd/...#'
 expect_fail "the stage test tests ./cmd/... only" "the stage test is"
 
 insert_both 'FROM deps AS source' 'ENV GOFLAGS=-run=^$'
@@ -308,7 +308,7 @@ expect_fail "the binary copied from another stage (fixed form)" 'line 111: found
 replace_both 'USER 10001:10001' 'USER 10001:10001 \' ''
 expect_fail "USER, a continuation and a blank line before the RUN of the stage test" "continues on line 73, which is blank"
 
-replace_both '    go vet ./... && go test -count=1 ./...' '    go vet ./... && go test -count=1 ./... \' '# \' '    || true'
+replace_both '    go vet ./... && go test -count=1 -timeout=30m ./...' '    go vet ./... && go test -count=1 -timeout=30m ./... \' '# \' '    || true'
 expect_fail "a comment inside the RUN of the stage test" "continues on line 75, which is a comment"
 
 insert_both 'FROM deps AS source' 'ENV GO\' 'FLAGS=-run=^$'
@@ -323,7 +323,7 @@ expect_fail "ONBUILD in the stage source" "ONBUILD is not allowed in the Dockerf
 
 replace_both 'RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \' \
 	'RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 <<EOF'
-replace_both '    go vet ./... && go test -count=1 ./...' 'go vet ./... && go test -count=1 ./... || true' 'EOF'
+replace_both '    go vet ./... && go test -count=1 -timeout=30m ./...' 'go vet ./... && go test -count=1 -timeout=30m ./... || true' 'EOF'
 expect_fail "a heredoc in the stage test" "a heredoc (<<) is not allowed"
 
 prepend Dockerfile '# escape=`'
@@ -343,7 +343,7 @@ expect_fail "a second copy to the binary, with a backslash and r at the end of t
 crlf Dockerfile 'CMD ["serve"]'
 expect_fail "a carriage return at the end of a line" 'has the control character "\r"'
 
-replace_both '    go vet ./... && go test -count=1 ./...' "    go vet ./... && go test -count=1 ./...$(printf '\t')#x"
+replace_both '    go vet ./... && go test -count=1 -timeout=30m ./...' "    go vet ./... && go test -count=1 -timeout=30m ./...$(printf '\t')#x"
 expect_fail "a tab in the RUN of the stage test" "has a tab"
 
 # The test files reach the build context and the stage test runs them.

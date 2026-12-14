@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -27,8 +28,24 @@ func TestSpecValues(t *testing.T) {
 		t.Errorf("specHealthTiming = %s, want %s", specHealthTiming, want)
 	}
 	if got := strings.Join(testStage, "\n"); got != "FROM source AS test\nUSER 10001:10001\n"+
-		"RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 go vet ./... && go test -count=1 ./..." {
+		"RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 go vet ./... && go test -count=1 -timeout=30m ./..." {
 		t.Errorf("testStage = %q", testStage)
+	}
+}
+
+// TestStageTimeout: a test of the image has the time that make check gives it. The Dockerfile cannot
+// read it from the script, which is not in the build context.
+func TestStageTimeout(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join("..", "..", "scripts", "check-tests.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^test_timeout=(\S+)$`).FindStringSubmatch(string(script))
+	if m == nil {
+		t.Fatal("scripts/check-tests.sh has no line test_timeout=")
+	}
+	if run := testStage[len(testStage)-1]; !strings.Contains(run, " -timeout="+m[1]+" ") {
+		t.Errorf("the stage test is %q, without the -timeout=%s of scripts/check-tests.sh", run, m[1])
 	}
 }
 
@@ -66,7 +83,7 @@ func TestRepositoryFiles(t *testing.T) {
 		{"instruction added", "Dockerfile", "WORKDIR /src/web\n", "WORKDIR /src/web\nENV A=1\n",
 			`found "ENV A=1", which wantDockerfile does not have`},
 		{"base image by tag", "Dockerfile", "FROM scratch AS runtime", "FROM busybox:1 AS runtime", "busybox:1 is not pinned"},
-		{"stage test", "Dockerfile", "go test -count=1 ./...", "go test -count=1 ./cmd/...", "the stage test is"},
+		{"stage test", "Dockerfile", "go test -count=1 -timeout=30m ./...", "go test -count=1 -timeout=30m ./cmd/...", "the stage test is"},
 		{"health check", "Dockerfile", "--retries=3", "--retries=9", "Dockerfile health check timing"},
 
 		// dockerignoreProblems: dockerignoreFormProblems, speedBlockProblems and speedSetProblems.
@@ -169,7 +186,7 @@ COPY web/ web/
 FROM source AS test
 USER 10001:10001
 RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
-    go vet ./... && go test -count=1 ./...
+    go vet ./... && go test -count=1 -timeout=30m ./...
 FROM test AS build
 ARG VERSION=dev
 RUN go build -o /tmp/out/udns-server ./cmd/udns-server
@@ -195,19 +212,19 @@ func TestTestStageProblems(t *testing.T) {
 		// The defect of the review of task 022.
 		"build from source": {"FROM test AS build", "FROM source AS build", "FROM chain build <- source <- deps"},
 		"no test stage":     {"FROM source AS test", "FROM source AS check", "no stage named test"},
-		"no go test":        {"go test -count=1 ./...", "true", "want exactly"},
+		"no go test":        {"go test -count=1 -timeout=30m ./...", "true", "want exactly"},
 		"binary elsewhere":  {"--from=build --chown=0:0", "--from=source --chown=0:0", "comes from the stage source"},
 		"no binary copy":    {"/usr/local/bin/udns-server\nWORKDIR", "/usr/bin/x\nWORKDIR", "copies no /usr/local/bin/udns-server"},
 		// The defects of the review of task 039: the stage test neutralized.
-		"run nothing": {"go vet ./... && go test -count=1 ./...",
-			"go vet ./... && go test -count=1 -run '^$' ./cmd/...", "want exactly"},
-		"run filter":     {"go test -count=1 ./...", "go test -count=1 -run '^$' ./...", "want exactly"},
-		"or true":        {"go test -count=1 ./...", "go test -count=1 ./... || true", "want exactly"},
-		"cmd only":       {"go test -count=1 ./...", "go test -count=1 ./cmd/...", "want exactly"},
-		"short":          {"go test -count=1 ./...", "go test -short -count=1 ./...", "want exactly"},
-		"list":           {"go test -count=1 ./...", "go test -count=1 -list . ./...", "want exactly"},
-		"skip":           {"go test -count=1 ./...", "go test -count=1 -skip . ./...", "want exactly"},
-		"echo":           {"go test -count=1 ./...", "echo go test -count=1 ./...", "want exactly"},
+		"run nothing": {"go vet ./... && go test -count=1 -timeout=30m ./...",
+			"go vet ./... && go test -count=1 -timeout=30m -run '^$' ./cmd/...", "want exactly"},
+		"run filter":     {"go test -count=1 -timeout=30m ./...", "go test -count=1 -timeout=30m -run '^$' ./...", "want exactly"},
+		"or true":        {"go test -count=1 -timeout=30m ./...", "go test -count=1 -timeout=30m ./... || true", "want exactly"},
+		"cmd only":       {"go test -count=1 -timeout=30m ./...", "go test -count=1 -timeout=30m ./cmd/...", "want exactly"},
+		"short":          {"go test -count=1 -timeout=30m ./...", "go test -short -count=1 -timeout=30m ./...", "want exactly"},
+		"list":           {"go test -count=1 -timeout=30m ./...", "go test -count=1 -timeout=30m -list . ./...", "want exactly"},
+		"skip":           {"go test -count=1 -timeout=30m ./...", "go test -count=1 -timeout=30m -skip . ./...", "want exactly"},
+		"echo":           {"go test -count=1 -timeout=30m ./...", "echo go test -count=1 -timeout=30m ./...", "want exactly"},
 		"semicolon":      {"go vet ./... && go test", "go vet ./... ; go test", "want exactly"},
 		"second run":     {"FROM test AS build", "RUN true\nFROM test AS build", "want exactly"},
 		"env in test":    {"USER 10001:10001", "USER 10001:10001\nENV CGO_ENABLED=1", "want exactly"},

@@ -67,11 +67,11 @@ COPY --from=web /src/web/dist/ web/dist/
 # go vet and the Go tests of every package, on Linux, as an unprivileged user, so that the
 # permission tests see what the server sees in production. Nothing is excluded. The race
 # detector needs cgo and runs in `make check` instead. -count=1 always runs the tests,
-# even with a warm build cache.
+# even with a warm build cache; -timeout is the one of scripts/check-tests.sh, which says why.
 FROM source AS test
 USER 10001:10001
 RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
-    go vet ./... && go test -count=1 ./...
+    go vet ./... && go test -count=1 -timeout=30m ./...
 
 # --- Binary ----------------------------------------------------------------------------
 # Built on top of the test stage: no tests, no binary. COMMIT and DATE left empty are reported as

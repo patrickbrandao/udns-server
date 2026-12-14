@@ -5,7 +5,12 @@
 # this machine and in the Linux container of the step [test], which see the whole
 # repository, and fails here, as it would fail `make image` and `make dev-up`.
 #
-# Usage: scripts/check-image.sh <output dir>
+# Usage: scripts/check-image.sh <output dir> [always]
+#
+# With always, as scripts/release.sh asks for the image of a version, the stage runs even when the
+# build cache of Docker has its result, and must show the result of a test. Docker then gives it an
+# empty Go build cache, which is also the one of the builds after it: nothing that an earlier build
+# left there takes part, and the next one compiles more.
 #
 # The build uses the builder of the current Docker context, as scripts/release.sh does, and
 # exports nothing (--output type=cacheonly): no image is created, so nothing is named,
@@ -15,10 +20,15 @@
 # Docker must be running: without it the step fails, it is never skipped.
 set -eu
 
-if [ "$#" -ne 1 ]; then
-	echo "usage: $0 <output dir>" >&2
+again=
+case $#:${2-} in
+1:) ;;
+2:always) again="--no-cache-filter test" ;;
+*)
+	echo "usage: $0 <output dir> [always]" >&2
 	exit 2
-fi
+	;;
+esac
 out=$1
 
 root=$(git rev-parse --show-toplevel)
@@ -39,7 +49,8 @@ builder=$(docker context show)
 
 echo "image-test: docker build --target test with the builder $builder (output in $log)"
 start=$(date +%s)
-if ! docker buildx build --builder "$builder" --target test --output type=cacheonly \
+# shellcheck disable=SC2086 # again holds two words, or none.
+if ! docker buildx build --builder "$builder" --target test $again --output type=cacheonly \
 	--progress plain --file "$root/Dockerfile" "$root" >"$log" 2>&1; then
 	cat "$log"
 	echo "" >&2
@@ -49,11 +60,16 @@ if ! docker buildx build --builder "$builder" --target test --output type=cacheo
 fi
 # The result lines of go test, from the build output. When the build context and the
 # Dockerfile are the same as in an earlier build that passed, the stage comes from the
-# build cache and the tests do not run again.
+# build cache and the tests do not run again, unless always asks for it.
 results=$(grep -E '^#[0-9]+ [0-9.]+ (ok|---|FAIL|PASS)' "$log" || true)
 if [ -n "$results" ]; then
 	printf '%s\n' "$results" | sed 's/^#[0-9]* [0-9.]* /  /'
 	echo "image-test: the test stage was built in $(($(date +%s) - start)) s"
+elif [ -n "$again" ]; then
+	cat "$log"
+	echo "" >&2
+	echo "image-test: the test stage of the image passed without the result of any test (output above)" >&2
+	exit 1
 else
 	echo "image-test: the test stage passed, from the build cache: the same files passed before ($(($(date +%s) - start)) s)"
 fi

@@ -38,23 +38,25 @@
 # The image has the same binaries as dist (D-0027), with the sums of SHA256SUMS: a file of the image
 # tells them to use its defaults (D-0053). The image is the last stage of the Dockerfile, in which
 # the stage build, which would compile with the build cache of Docker, gives place to the binaries
-# compiled here. Its tests run before, as in docker build, and the sum of each binary is read back
-# from the image that was loaded. When dist/ has the SHA256SUMS of that version, its sums must be
-# the ones of these binaries.
+# compiled here. Its tests run before, every time, and each binary is read back from the image that
+# was loaded. Until then, the image has a name of this run only, udns-release:<process>.<random>: one
+# that is not right never takes the name of the version, nor the place of the one that has it. When
+# dist/ has the SHA256SUMS of that version, its sums must be the ones of these binaries.
 #
 # Nothing of the environment but the variables of scripts/check-env.sh and RELEASE_REHEARSAL gets
 # here (task 098): GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, NODE_ENV and others would change the
 # binaries without a word. As in that script, only special built-ins run before that. The first
-# argument tells the second start from the first.
+# argument tells the second start from the first. It has the number of the process, which exec keeps:
+# whoever starts this script does not know it, so nobody skips this by writing the argument.
 case ${1-} in
---clean-environment) shift ;;
+"--clean-environment=$$") shift ;;
 *)
 	case $0 in
 	*/*) ;;
 	*) exec /bin/sh "./$0" "$@" ;;
 	esac
 	exec /bin/sh "${0%/*}/check-env.sh" /usr/bin/env "RELEASE_REHEARSAL=${RELEASE_REHEARSAL-}" \
-		/bin/sh "$0" --clean-environment "$@"
+		/bin/sh "$0" "--clean-environment=$$" "$@"
 	;;
 esac
 set -eu
@@ -152,6 +154,13 @@ remove_folder() {
 	rm -rf "$1" 2>/dev/null || true
 }
 
+# remove_unchecked <process>.<random>: the image of that run that has not the name of a version, and
+# the container that read it, which comes with a volume for /data.
+remove_unchecked() {
+	docker rm -f -v "udns-release.$1" >/dev/null 2>&1 || true
+	docker image rm "udns-release:$1" >/dev/null 2>&1 || true
+}
+
 # A run ended by kill -9 leaves its folder, with hundreds of MB. Its name says whose it is, from the
 # moment it exists, so the one of a run still going is never touched. A ps that does not show even
 # this run proves nothing about the others.
@@ -168,14 +177,16 @@ if owner_runs "$$"; then
 		fi
 		echo "$mode: removing $old, left by a run that did not end by itself"
 		remove_folder "$old"
+		remove_unchecked "${old##*/release.}"
 	done
 fi
 
 work=$(mktemp -d "$root/.cache/release.$$.XXXXXX")
-container=
+run=${work##*/release.}
+unchecked=
 cleanup() {
-	if [ -n "$container" ]; then
-		docker rm -f "$container" >/dev/null 2>&1 || true
+	if [ -n "$unchecked" ]; then
+		remove_unchecked "$run"
 	fi
 	remove_folder "$work"
 }
@@ -202,10 +213,18 @@ else
 	sum="shasum -a 256"
 fi
 
+# user_go <variable>: what the go command of the user says of it. With the toolchain installed, and
+# outside the repository: when go.mod has another version, the go command would run the one that it
+# extracted to the module cache some day, which nothing checks again.
+user_go() {
+	(cd / && env GOTOOLCHAIN=local go env "$1")
+}
+
 # The caches of this run only. A GOPROXY separates its items with commas and bars, and is a URL.
 mkdir "$work/go-build" "$work/go-mod" "$work/npm" "$work/out"
-downloaded=$(go env GOMODCACHE)/cache/download
-proxy=file://$(printf '%s' "$downloaded" | sed 's/%/%25/g; s/ /%20/g; s/,/%2C/g; s/|/%7C/g; s/#/%23/g; s/?/%3F/g'),$(go env GOPROXY)
+downloaded=$(user_go GOMODCACHE)/cache/download
+user_proxy=$(user_go GOPROXY)
+proxy=file://$(printf '%s' "$downloaded" | sed 's/%/%25/g; s/ /%20/g; s/,/%2C/g; s/|/%7C/g; s/#/%23/g; s/?/%3F/g'),$user_proxy
 
 # go_release <arch> <arguments...>: the go command on the copy, with those caches.
 go_release() {
@@ -218,9 +237,12 @@ go_release() {
 
 # npm_release <arguments...>: npm on the interface of the copy, with a cache of this run for every
 # command (npm run writes there too) and without the .npmrc of the user and of the system.
+# --no-workspaces: a package.json in a folder above, also outside the repository, could take this one
+# as a workspace, and npm would install what that one and its package-lock.json ask for. Only the
+# command line turns that off.
 npm_release() {
 	(cd "$src/web" && env NODE_DISABLE_COMPILE_CACHE=1 npm_config_cache="$work/npm/cache" \
-		npm_config_userconfig="$work/npm/user" npm_config_globalconfig="$work/npm/global" npm "$@" >/dev/null)
+		npm_config_userconfig="$work/npm/user" npm_config_globalconfig="$work/npm/global" npm --no-workspaces "$@" >/dev/null)
 }
 
 # compile <arch>: the binary of the version, in $work/out. The stage build of the Dockerfile has the
@@ -251,6 +273,9 @@ build_interface() {
 	deps=$(go_release amd64 list -deps ./cmd/udns-server) || fail "go list -deps ./cmd/udns-server failed"
 	if printf '%s\n' "$deps" | grep -qxF "$module/web"; then
 		echo "$mode: the binary imports $module/web: building the web interface"
+		# Vite runs the PostCSS configuration of the folders above, up to the root of a workspace. With
+		# this file, the root is here.
+		: >"$src/web/pnpm-workspace.yaml"
 		npm_release ci --ignore-scripts --no-audit --no-fund && npm_release run build ||
 			fail "the web interface did not build"
 		[ -f "$src/web/dist/index.html" ] || fail "web/dist/index.html is missing after npm run build"
@@ -263,9 +288,9 @@ if [ "$mode" = image ]; then
 	# The builder of the current Docker context (docker driver) loads the result into the
 	# local image store; a multi-platform load needs the containerd image store.
 	builder=$(docker context show) || fail "docker context show failed"
-	# No tests, no image: the stage test of the Dockerfile, on the copy. What it compiles with the
-	# build cache of Docker stays there.
-	(cd "$src" && sh scripts/check-image.sh "$work/test") || fail "the tests of the image failed"
+	# No tests, no image: the stage test of the Dockerfile, on the copy, also when the same files passed
+	# before. What it compiles stays in the build cache of Docker.
+	(cd "$src" && sh scripts/check-image.sh "$work/test" always) || fail "the tests of the image failed"
 	build_interface
 	for arch in $arches; do
 		compile "$arch"
@@ -303,25 +328,27 @@ if [ "$mode" = image ]; then
       "contexts": {"build": "target:binaries"},
       "args": {"VERSION": "$built", "COMMIT": "$commit", "DATE": "$date"},
       "platforms": [$platforms_json],
-      "tags": ["$image:$built"],
+      "tags": ["udns-release:$run"],
       "no-cache": true
     }
   }
 }
 EOF
+	unchecked=udns-release:$run
 	(cd "$work" && docker buildx bake --builder "$builder" --load --file bake.json image) ||
 		fail "docker buildx bake failed; for one platform only, set IMAGE_PLATFORMS=linux/amd64 or linux/arm64"
 	# What the image has, and not what it should have.
 	for arch in $arches; do
-		container=udns-release-$$-$arch
-		docker create --platform "linux/$arch" --pull never --name "$container" "$image:$built" >/dev/null &&
-			docker cp -q "$container:/usr/local/bin/udns-server" "$work/loaded.$arch" ||
-			fail "cannot read the binary of $image:$built for linux/$arch"
-		docker rm "$container" >/dev/null || fail "cannot remove the container $container"
-		container=
+		docker create --platform "linux/$arch" --pull never --name "udns-release.$run" "$unchecked" >/dev/null &&
+			docker cp -q "udns-release.$run:/usr/local/bin/udns-server" "$work/loaded.$arch" ||
+			fail "cannot read the binary of the image for linux/$arch; $image:$built was not made"
+		docker rm -v "udns-release.$run" >/dev/null || fail "cannot remove the container udns-release.$run"
 		cmp -s "$work/out/$(binary_name "$arch")" "$work/loaded.$arch" ||
-			fail "the image $image:$built has, for linux/$arch, another binary than the one compiled here; do not publish it"
+			fail "the image has, for linux/$arch, another binary than the one compiled here; $image:$built was not made"
 	done
+	docker tag "$unchecked" "$image:$built" || fail "cannot name the image $image:$built"
+	docker image rm "$unchecked" >/dev/null || fail "cannot remove the name $unchecked of the image $image:$built"
+	unchecked=
 	echo "$mode: built $image:$built for $platforms, in the local image store only (not published)${rehearsal:+; REHEARSAL, never publish it}"
 	echo "$mode: SHA-256 of /usr/local/bin/udns-server in the image, by its name in SHA256SUMS:"
 	for arch in $arches; do

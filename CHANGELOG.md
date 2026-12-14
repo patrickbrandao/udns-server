@@ -121,6 +121,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   (`docs/docker.md` says how to check it). Its defaults come from the file `/.udns-server-image`, which only the image
   has, and no longer from `-X main.profile=container`, which does nothing now: an image of your own that copies only the
   binary has the defaults of a host. With another content in that file, every command fails with a message that names it.
+- `make dist` and `make image` never run a Go toolchain already extracted in the module cache, which nothing checks, and
+  take nothing from an npm workspace in a folder above the repository. `make image` runs the tests of the image every
+  time, gives the image its name only after it reads the binaries back, and leaves no image when it fails. Both work in
+  a folder with spaces in its name.
+- Local verification: the tests inside the image build have the limit of 30 minutes of `make check`; a package whose
+  tests take more than 5 minutes is named in a warning; and a test that skips fails `store-norace` too.
 
 ## [0.0.1] - 2026-12-13
 

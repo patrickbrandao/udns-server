@@ -369,7 +369,7 @@ func stages(dockerfile string) []stage {
 var testStage = []string{
 	"FROM source AS test",
 	"USER 10001:10001",
-	"RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 go vet ./... && go test -count=1 ./...",
+	"RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 go vet ./... && go test -count=1 -timeout=30m ./...",
 }
 
 // sourceCopies are the instructions of the stage source that bring in the code the stage test

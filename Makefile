@@ -61,7 +61,8 @@
 #   vuln-full    govulncheck -scan package: known vulnerabilities in any imported package,
 #                reached or not (D-0053)
 #   store-norace the tests of internal/store without -race: the ones with random or exhaustive
-#                orders are larger in this mode, and each run starts from other seeds
+#                orders are larger in this mode, and each run starts from other seeds; with the
+#                report of the step test, so that a test that skips fails
 #   web-browser  npm run test:browser in web/: the built interface in Google Chrome
 #                (CHROME_PATH selects another Chrome or Chromium)
 #   containers   builds the image and starts the three servers of deploy/dev under a
@@ -414,11 +415,9 @@ test:
 # The race detector makes SQLite many times slower, so the tests of internal/store try fewer orders
 # and steps with it (raceEnabled); here they try all of them, on this machine. The step image-test
 # also runs them in this mode, on Linux, but not when the build cache of Docker has its result.
-# -timeout as in scripts/check-tests.sh, which says why.
 store-norace:
 	@$(call banner,store-norace: go test of internal/store without -race)
-	@$(CACHED) $(GO) test -shuffle=on -count=1 -timeout=30m ./internal/store || \
-		$(call fail,store-norace,the tests of internal/store failed without the race detector; see the output above)
+	@$(CACHED) sh $(ROOT)/scripts/check-tests.sh $(CACHE_DIR) norace internal/store
 
 coverage:
 	@$(call banner,coverage: minimum per package)
@@ -580,15 +579,15 @@ dev-down:
 # version becomes <version>-rehearsal and dist writes to dist/rehearsal/).
 # Nothing is published and the image name is never looked up in a registry (only the pinned
 # base images may be downloaded): the tag, the release and the push of the image are done by
-# hand.
-DIST_DIR        := $(ROOT)/dist
+# hand. Quoted: the folder of the repository may have spaces in its name.
 IMAGE           ?= ghcr.io/patrickbrandao/udns-server
 IMAGE_PLATFORMS ?= linux/amd64,linux/arm64
 
 dist:
 	@$(call banner,dist: binaries of version $(VERSION) for Linux amd64 and arm64)
-	@RELEASE_REHEARSAL='$(RELEASE_REHEARSAL)' sh $(ROOT)/scripts/release.sh dist "$(VERSION)" $(DIST_DIR)
+	@RELEASE_REHEARSAL='$(RELEASE_REHEARSAL)' sh '$(subst ','\'',$(ROOT))/scripts/release.sh' dist '$(subst ','\'',$(VERSION))' dist
 
 image:
 	@$(call banner,image: $(IMAGE):$(VERSION) for $(IMAGE_PLATFORMS))
-	@RELEASE_REHEARSAL='$(RELEASE_REHEARSAL)' sh $(ROOT)/scripts/release.sh image "$(VERSION)" $(IMAGE) $(IMAGE_PLATFORMS)
+	@RELEASE_REHEARSAL='$(RELEASE_REHEARSAL)' sh '$(subst ','\'',$(ROOT))/scripts/release.sh' image '$(subst ','\'',$(VERSION))' \
+		'$(subst ','\'',$(IMAGE))' '$(subst ','\'',$(IMAGE_PLATFORMS))'

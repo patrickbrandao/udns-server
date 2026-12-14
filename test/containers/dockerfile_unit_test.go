@@ -42,10 +42,10 @@ func TestScanDockerfile(t *testing.T) {
 		{"f3 USER, continuation, blank line, RUN", "FROM source AS test\nUSER 10001:10001\n",
 			"FROM source AS test\nUSER 10001:10001 \\\n\nUSER 10001:10001\n", "line 31 continues on line 32, which is blank"},
 		{"blank line at the end of the file", `CMD ["serve"]` + "\n", `CMD ["serve"] \` + "\n", "which is blank"},
-		{"f4 comment inside a continuation", "    go vet ./... && go test -count=1 ./...\n",
-			"    go vet ./... && go test -count=1 ./... \\\n# \\\n    || true\n", "which is a comment"},
-		{"indented comment inside a continuation", "    go vet ./... && go test -count=1 ./...\n",
-			"    go vet ./... && go test -count=1 ./... \\\n    # x\n    || true\n", "which is a comment"},
+		{"f4 comment inside a continuation", "    go vet ./... && go test -count=1 -timeout=30m ./...\n",
+			"    go vet ./... && go test -count=1 -timeout=30m ./... \\\n# \\\n    || true\n", "which is a comment"},
+		{"indented comment inside a continuation", "    go vet ./... && go test -count=1 -timeout=30m ./...\n",
+			"    go vet ./... && go test -count=1 -timeout=30m ./... \\\n    # x\n    || true\n", "which is a comment"},
 		{"b2 ENV GO\\ + FLAGS", "FROM deps AS source\n", "FROM deps AS source\nENV GO\\\nFLAGS=-run=^$\n",
 			"ends with \\ without a space before it"},
 		{"backslash, spaces, next word", "FROM deps AS source\n", "FROM deps AS source\nENV GO\\  \nFLAGS=-run=^$\n",
@@ -56,8 +56,8 @@ func TestScanDockerfile(t *testing.T) {
 			"SHELL is not allowed"},
 		{"d4 ONBUILD", "FROM deps AS source\n", "FROM deps AS source\nONBUILD RUN find /src -name '*_test.go' -delete\n",
 			"ONBUILD is not allowed"},
-		{"f2 heredoc", "RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \\\n    go vet ./... && go test -count=1 ./...\n",
-			"RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 <<EOF\ngo vet ./... && go test -count=1 ./... || true\nEOF\n",
+		{"f2 heredoc", "RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \\\n    go vet ./... && go test -count=1 -timeout=30m ./...\n",
+			"RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 <<EOF\ngo vet ./... && go test -count=1 -timeout=30m ./... || true\nEOF\n",
 			"a heredoc (<<) is not allowed"},
 		{"g1 # escape=`", "ARG GO_IMAGE", "# escape=`\nARG GO_IMAGE", "looks like a parser directive"},
 		{"g2 # syntax=", "ARG GO_IMAGE", "# syntax=docker/dockerfile:1\nARG GO_IMAGE", "looks like a parser directive"},
@@ -81,7 +81,7 @@ func TestScanDockerfile(t *testing.T) {
 		{"carriage return", `CMD ["serve"]` + "\n", `CMD ["serve"]` + "\r\n", `has the control character "\r"`},
 		{"carriage return in a comment", "FROM deps AS source\n", "FROM deps AS source\n# x\r\n", "control character"},
 		{"other control character", "FROM deps AS source\n", "FROM deps AS source\nENV A=\x0b1\n", "control character"},
-		{"f7 tab", "    go vet ./... && go test -count=1 ./...\n", "    go vet ./... && go test -count=1 ./...\t#x\n",
+		{"f7 tab", "    go vet ./... && go test -count=1 -timeout=30m ./...\n", "    go vet ./... && go test -count=1 -timeout=30m ./...\t#x\n",
 			"has a tab"},
 		{"non-breaking space in an instruction", "FROM source AS test\nUSER 10001:10001\n",
 			"FROM source AS test\nUSER 10001:10001\n", "outside ASCII"},
@@ -218,7 +218,7 @@ func TestDockerfileForm(t *testing.T) {
 			`udns-server  `},
 		// Spaces are compared as written, even where Docker ignores them.
 		{"spaces after the backslash", "ENV CGO_ENABLED=0 \\\n", "ENV CGO_ENABLED=0 \\  \n", "line 4: found"},
-		{"other indentation", "    go vet ./... && go test -count=1 ./...\n", "  go vet ./... && go test -count=1 ./...\n", "line 32: found"},
+		{"other indentation", "    go vet ./... && go test -count=1 -timeout=30m ./...\n", "  go vet ./... && go test -count=1 -timeout=30m ./...\n", "line 32: found"},
 		{"instruction removed", "USER 10001:10001\nRUN --mount", "RUN --mount", `missing "USER 10001:10001" (wantDockerfile has it before line 31)`},
 		{"last instruction removed", "\nCMD [\"serve\"]\n", "\n", `missing "CMD [\"serve\"]" (wantDockerfile has it at the end)`},
 		{"digest changed", "@sha256:0927a69e", "@sha256:1927a69e", "line 1: found"},
@@ -294,7 +294,7 @@ func TestTestFileProblems(t *testing.T) {
 
 // goodTestOutput is the part of the output of `docker buildx build --progress plain` of the stage
 // test with the results of go test.
-const goodTestOutput = "#14 [test 1/1] RUN --mount=type=cache,target=/tmp/gocache go vet ./... && go test -count=1 ./...\n" +
+const goodTestOutput = "#14 [test 1/1] RUN --mount=type=cache,target=/tmp/gocache go vet ./... && go test -count=1 -timeout=30m ./...\n" +
 	"#14 41.20 ok  \texample.com/m/cmd/udns-server\t3.104s\n" +
 	"#14 45.01 ok  \texample.com/m/internal/config\t1.020s\n" +
 	"#14 45.02 ?   \texample.com/m/internal/none\t[no test files]\n" +

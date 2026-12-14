@@ -10,10 +10,12 @@
 //
 // Usage:
 //
-//	testreport -run <run> -skips <file> -module <module path> [-root] <go-test.json
+//	testreport -run <run> -skips <file> -module <module path> [-package <package>] [-slow <time>] [-root] <go-test.json
 //
 // <run> names the run: the GOOS of this machine (darwin, linux) for the local run, or
-// container for the Linux container. -root says that the tests ran as root.
+// container for the Linux container. -root says that the tests ran as root. -package says that
+// only that package ran, relative to the module: the entries of the others are not expected to
+// skip. -slow names each package that took longer than that time, and changes no exit code.
 //
 // Exit code: 0 when every skip is allowed, every entry required by this run skipped and every
 // package with test files ran a test; 3 when a skip or an entry is wrong; 4 when only a package
@@ -29,6 +31,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -50,11 +53,14 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	skipsPath := fs.String("skips", "", "list of known skips")
 	module := fs.String("module", "", "module path, removed from the package names")
 	root := fs.Bool("root", false, "the tests ran as root")
+	only := fs.String("package", "", "the only package of the run, relative to the module")
+	slow := fs.Duration("slow", 0, "name the packages that took longer than this; 0 names none")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
 	if *runName == "" || *skipsPath == "" || *module == "" || fs.NArg() != 0 {
-		_, _ = fmt.Fprintln(errOut, "usage: testreport -run <run> -skips <file> -module <module path> [-root] <go-test.json")
+		_, _ = fmt.Fprintln(errOut, "usage: testreport -run <run> -skips <file> -module <module path> "+
+			"[-package <package>] [-slow <time>] [-root] <go-test.json")
 		return exitUsage
 	}
 	if !validRun(*runName) || *runName == "root" {
@@ -72,6 +78,9 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 		_, _ = fmt.Fprintf(errOut, "testreport: %s: %v\n", *skipsPath, err)
 		return exitError
 	}
+	if *only != "" {
+		known = ofPackage(known, *only)
+	}
 	r := newReport(out, *module)
 	readErr := r.read(in)
 	if readErr != nil {
@@ -80,6 +89,7 @@ func run(args []string, in io.Reader, out, errOut io.Writer) int {
 	}
 	unknown, stale := compare(r.skips, known, *runName, *root)
 	r.summary(*skipsPath, *runName, unknown, stale)
+	r.warnSlow(*runName, *slow)
 	if len(unknown) > 0 || len(stale) > 0 {
 		return exitBadSkips
 	}
@@ -156,6 +166,17 @@ func (e entry) has(run string) bool {
 	return false
 }
 
+// ofPackage returns the entries of one package.
+func ofPackage(known []entry, pkg string) []entry {
+	var kept []entry
+	for _, e := range known {
+		if e.pkg == pkg {
+			kept = append(kept, e)
+		}
+	}
+	return kept
+}
+
 // skip is a test that skipped in this run.
 type skip struct {
 	pkg, test, reason string
@@ -191,11 +212,12 @@ func compare(skips []skip, known []entry, runName string, root bool) (unknown []
 // event is one line of `go test -json` (go doc test2json). build-output events carry the
 // compiler output, with ImportPath instead of Package.
 type event struct {
-	Action     string `json:"Action"`
-	Package    string `json:"Package"`
-	ImportPath string `json:"ImportPath"`
-	Test       string `json:"Test"`
-	Output     string `json:"Output"`
+	Action     string  `json:"Action"`
+	Package    string  `json:"Package"`
+	ImportPath string  `json:"ImportPath"`
+	Test       string  `json:"Test"`
+	Output     string  `json:"Output"`
+	Elapsed    float64 `json:"Elapsed"` // seconds
 }
 
 type pkgState struct {
@@ -206,11 +228,18 @@ type pkgState struct {
 	ran    int                  // tests (and subtests, examples, fuzz seeds) that started
 }
 
+// timing is how long the tests of a package took.
+type timing struct {
+	pkg  string
+	took time.Duration
+}
+
 type report struct {
 	out      io.Writer
 	module   string
 	pkgs     map[string]*pkgState
 	skips    []skip
+	times    []timing // packages that ended
 	empty    []string // packages with test files that passed without running a test
 	passed   int
 	failed   int
@@ -312,6 +341,9 @@ func (r *report) event(e event) {
 			p.end(e.Test)
 		}
 		return
+	}
+	if e.Action == "pass" || e.Action == "fail" {
+		r.times = append(r.times, timing{pkg: r.relative(e.Package), took: time.Duration(e.Elapsed * float64(time.Second))})
 	}
 	switch e.Action {
 	case "output":
@@ -469,6 +501,23 @@ func (r *report) summary(skipsPath, runName string, unknown []skip, stale []entr
 		for _, e := range stale {
 			r.print(fmt.Sprintf("  line %d: %s %s %s\n", e.line, strings.Join(e.runs, ","), e.pkg, e.test))
 		}
+	}
+}
+
+// warnSlow names the packages whose tests took longer than limit, the slowest first (task 107).
+func (r *report) warnSlow(runName string, limit time.Duration) {
+	if limit <= 0 {
+		return
+	}
+	times := append([]timing(nil), r.times...)
+	sort.SliceStable(times, func(i, j int) bool { return times[i].took > times[j].took })
+	for _, t := range times {
+		if t.took <= limit {
+			return
+		}
+		r.print(fmt.Sprintf("testreport: warning: the tests of %s took %s on the run %s, more than %s; nothing fails for "+
+			"it. If they take as long with nothing else running, they grew: make them cheaper\n",
+			t.pkg, t.took.Round(time.Second/10), runName, limit))
 	}
 }
 

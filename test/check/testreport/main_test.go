@@ -355,3 +355,49 @@ func TestReportPackageWithoutTestsRun(t *testing.T) {
 		t.Errorf("unknown skip and a package without tests: run = %d, want %d", code, exitBadSkips)
 	}
 }
+
+func TestRunOnePackage(t *testing.T) {
+	// The entry of the package a did not skip, but only b ran. The one of b has to skip.
+	list := writeSkips(t, "darwin a TestDarwin r\ndarwin b TestSkip r\n")
+	var out, errOut bytes.Buffer
+	args := []string{"-run", "darwin", "-skips", list, "-module", module, "-package", "b"}
+	if code := run(args, strings.NewReader(sample(t)), &out, &errOut); code != exitOK {
+		t.Errorf("run = %d, want %d\n%s", code, exitOK, out.String())
+	}
+	args[len(args)-1] = "a"
+	if code := run(args, strings.NewReader(sample(t)), &out, &errOut); code != exitBadSkips {
+		t.Errorf("another package: run = %d, want %d\n%s", code, exitBadSkips, out.String())
+	}
+}
+
+func TestRunSlowPackages(t *testing.T) {
+	in := `{"Action":"run","Package":"example.com/m/a","Test":"TestA"}
+{"Action":"pass","Package":"example.com/m/a","Test":"TestA","Elapsed":900}
+{"Action":"pass","Package":"example.com/m/a","Elapsed":300}
+{"Action":"run","Package":"example.com/m/b","Test":"TestB"}
+{"Action":"pass","Package":"example.com/m/b","Elapsed":300.12}
+{"Action":"run","Package":"example.com/m/c","Test":"TestC"}
+{"Action":"fail","Package":"example.com/m/c","Elapsed":1200}
+`
+	for limit, want := range map[string][]string{"": nil, "5m": {"c took 20m0s", "b took 5m0.1s"}, "1h": nil} {
+		args := []string{"-run", "darwin", "-skips", writeSkips(t, ""), "-module", module}
+		if limit != "" {
+			args = append(args, "-slow", limit)
+		}
+		var out, errOut bytes.Buffer
+		if code := run(args, strings.NewReader(in), &out, &errOut); code != exitOK {
+			t.Errorf("-slow %q: run = %d, want %d: %s", limit, code, exitOK, errOut.String())
+		}
+		text := out.String()
+		if n := strings.Count(text, "testreport: warning: "); n != len(want) {
+			t.Errorf("-slow %q: %d warnings, want %d:\n%s", limit, n, len(want), text)
+		}
+		for _, w := range want { // in this order
+			_, rest, ok := strings.Cut(text, "the tests of "+w+" on the run darwin, more than 5m0s")
+			if !ok {
+				t.Errorf("-slow %q: the output lacks %q, or has it too early:\n%s", limit, w, out.String())
+			}
+			text = rest
+		}
+	}
+}

@@ -73,7 +73,7 @@ reads the `Makefile`, which takes their standard output for itself. To keep it i
 | `web-budget` | `TestFirstLoadBudget` must run and pass: at most 500 KB compressed on the first access (specs/011, RNF-01). A skipped test fails the step |
 | `compile` | `go build ./...` and `go vet ./...` for Linux amd64 and arm64: every package compiles, including those that no `main` imports, and so do the tests |
 | `lint` | golangci-lint, configured in `.golangci.yml`, three times: for this machine, for Linux amd64 and for Linux arm64. A file built only on Linux (`*_linux.go`, `//go:build linux`) is linted too. Runs with `--allow-parallel-runners`, so another worktree linting at the same time does not fail the step |
-| `test` | `go test -race -shuffle=on -count=1` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]`, also when a test skips without an entry for that run in `scripts/test-skips.txt` and when a package with test files runs no test. A test that never ends is stopped after 30 minutes (`test_timeout` in `scripts/check-tests.sh`), and the output has its name and where it waits: the limit of Go, 10 minutes for each package, was too close on a machine that runs several checks. See below |
+| `test` | `go test -race -shuffle=on -count=1` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]`, also when a test skips without an entry for that run in `scripts/test-skips.txt` and when a package with test files runs no test. A test that never ends is stopped after 30 minutes (`test_timeout` in `scripts/check-tests.sh`), and the output has its name and where it waits: the limit of Go, 10 minutes for each package, was too close on a machine that runs several checks. A package that takes longer than 5 minutes (`test_slow`) is named in a warning, and nothing fails: if it takes as long with nothing else running, its tests grew. See below |
 | `coverage` | minimum coverage per package, measured on Linux: 90% or 70%, see below |
 | `image-test` | `docker build --target test`: `go vet` and the Go tests run inside the image build, with only the files of the build context (`.dockerignore`). A test that reads a file the context leaves out passes in `test` and fails here, as it would fail `make image` and `make dev-up`. No image is created (`--output type=cacheonly`); see below |
 | `web-test` | `npm run test:coverage`, then at least 70% of statements in `web/coverage/coverage-summary.json` |
@@ -90,7 +90,7 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | Step | Checks |
 |---|---|
 | `vuln-full` | `govulncheck -scan package`: a known vulnerability in any imported package fails, even when the code does not reach it (D-0053) |
-| `store-norace` | the tests of `internal/store` without `-race`, on this machine: without it, the ones with random or exhaustive orders try many more of them |
+| `store-norace` | the tests of `internal/store` without `-race`, on this machine: without it, the ones with random or exhaustive orders try many more of them. With the report of the step `test`: a test that skips without an entry fails the step, and a slow package is named |
 | `web-browser` | `npm run test:browser` in `web/`: the built interface in Google Chrome (content security policy, accessibility, layout, keyboard) |
 | `containers` | Builds the image and starts the three servers of `deploy/dev`, then proves the limits of specs/003 and the exit criterion of phase F0 by running them; see below |
 | `compare` | Asks our server and BIND, Knot and NSD the same questions, about the same zones: a difference that the list does not explain fails, and so does one of the list that is no longer there ([below](#comparison-with-other-dns-servers)) |
@@ -330,7 +330,8 @@ and `--output type=cacheonly`: the result stays only in the build cache of Docke
 no name and never collides with another run at the same time. Nothing prunes the cache. The build output is kept in
 `.cache/check/image-test.log` and printed when the build fails. When the build context and the `Dockerfile` are the
 same as in an earlier build that passed, the stage comes from the cache and the tests do not run again (about 10
-seconds); after a change to the Go code or the tests they run again (about a minute on a loaded machine).
+seconds); after a change to the Go code or the tests they run again (about a minute on a loaded machine). `make image`
+asks for them every time, and fails when the output has no result of a test.
 
 ### The containers step
 
@@ -339,7 +340,7 @@ skips it). The step fails if any item fails for any service:
 
 | Part | Checks |
 |---|---|
-| Static | The `Dockerfile` has no parser directive (`# escape=`, `# syntax=`, `# check=` or any comment of that shape at the top of the file, where Docker reads them: the first lines, up to the first one that has not that shape; a space outside ASCII after the `#`, such as U+00A0, counts as a space, as it does for Docker), `SHELL`, `ONBUILD`, heredoc, continuation followed by a blank line or a comment, backslash at the end of a line without a space before it, quote or backslash in the paths of `COPY` and `ADD`, tab, control character, or character outside ASCII outside comments; its instructions are exactly those of `wantDockerfile` (`test/containers/dockerfile_want_test.go`), line by line and spaces included (only comments and blank lines between instructions may differ); every base image of the `Dockerfile` is pinned by digest; the stage `test` is exactly `FROM source AS test`, `USER 10001:10001` and the `RUN` of `go vet ./... && go test -count=1 ./...` written in the test (no `-run`, `-short`, `-skip`, `-list`, package list, `\|\| true`, `;` or `echo`), the stage `source` copies `cmd/`, `internal/` and `web/`, and no instruction sets `GOFLAGS` or `GOENV` or runs `go env -w`; every `COPY` of the last stage to the binary or its folder comes from a stage built on top of the stage `test` with no `COPY` or `ADD` after it, and the binary is the last thing written there; the last stage has one `HEALTHCHECK`, `CMD ["/usr/local/bin/udns-server", "healthcheck"]`, with `--interval=10s --timeout=5s --start-period=10s --start-interval=1s --retries=3`; each line of the speed block of `.dockerignore` (the paragraph after the allowlist: `**/node_modules`, `**/.cache`, `**/.git`, in any order) has its folder line (`**/node_modules/**`) after the last exception with a wildcard, and the allowlist paragraph holds only `*` and exceptions; no secret has a value in `.env`; the `DEV_*` limits of `.env` are the values of specs/003; every secret variable of the Compose files is `${VAR:?message}`, and without each of the three secrets `docker compose config` fails and names it; `docker compose config` gives every service the limits of specs/003 (1 CPU, 256 MB equal to the memory with swap, 256 processes, 4096 and 8192 open files), no health check other than the one of specs/003 and no other timing, a read-only root, user `10001:10001`, `cap_drop: [ALL]`, `no-new-privileges`, `ipc: none`, tmpfs `/run` and `/tmp` with `noexec,nosuid,nodev`, the `local` log driver with 3 files of 10 MB, and ports only on `127.0.0.1`, above 1024 |
+| Static | The `Dockerfile` has no parser directive (`# escape=`, `# syntax=`, `# check=` or any comment of that shape at the top of the file, where Docker reads them: the first lines, up to the first one that has not that shape; a space outside ASCII after the `#`, such as U+00A0, counts as a space, as it does for Docker), `SHELL`, `ONBUILD`, heredoc, continuation followed by a blank line or a comment, backslash at the end of a line without a space before it, quote or backslash in the paths of `COPY` and `ADD`, tab, control character, or character outside ASCII outside comments; its instructions are exactly those of `wantDockerfile` (`test/containers/dockerfile_want_test.go`), line by line and spaces included (only comments and blank lines between instructions may differ); every base image of the `Dockerfile` is pinned by digest; the stage `test` is exactly `FROM source AS test`, `USER 10001:10001` and the `RUN` of `go vet ./... && go test -count=1 -timeout=30m ./...` written in the test (no `-run`, `-short`, `-skip`, `-list`, package list, `\|\| true`, `;` or `echo`), the stage `source` copies `cmd/`, `internal/` and `web/`, and no instruction sets `GOFLAGS` or `GOENV` or runs `go env -w`; every `COPY` of the last stage to the binary or its folder comes from a stage built on top of the stage `test` with no `COPY` or `ADD` after it, and the binary is the last thing written there; the last stage has one `HEALTHCHECK`, `CMD ["/usr/local/bin/udns-server", "healthcheck"]`, with `--interval=10s --timeout=5s --start-period=10s --start-interval=1s --retries=3`; each line of the speed block of `.dockerignore` (the paragraph after the allowlist: `**/node_modules`, `**/.cache`, `**/.git`, in any order) has its folder line (`**/node_modules/**`) after the last exception with a wildcard, and the allowlist paragraph holds only `*` and exceptions; no secret has a value in `.env`; the `DEV_*` limits of `.env` are the values of specs/003; every secret variable of the Compose files is `${VAR:?message}`, and without each of the three secrets `docker compose config` fails and names it; `docker compose config` gives every service the limits of specs/003 (1 CPU, 256 MB equal to the memory with swap, 256 processes, 4096 and 8192 open files), no health check other than the one of specs/003 and no other timing, a read-only root, user `10001:10001`, `cap_drop: [ALL]`, `no-new-privileges`, `ipc: none`, tmpfs `/run` and `/tmp` with `noexec,nosuid,nodev`, the `local` log driver with 3 files of 10 MB, and ports only on `127.0.0.1`, above 1024 |
 | Build context | In a copy of the repository, files that Git ignores (keys, certificates, `.env.local`, databases, `logs/`, `.grill/`, `.netrc`, SSH keys and others, also in upper case and with a suffix such as `.old`) and files that Git versions (`x.md`, `x.yaml`) are planted in `cmd/`, `internal/`, `internal/config/`, `web/`, `web/src/`, `docs/`, `docs/sub/`, `deploy/`, `deploy/dev/` and `deploy/examples/`; files that an exception of `.dockerignore` would let back in (`id_rsa.pub`, `bait.go`, `x.key.go`, also deeper) are planted in `node_modules/`, `.cache/` and `.git/` of `cmd/`, `internal/`, `web/` and `web/src/`, and in `web/dist/` and `web/coverage/`. The whole build context is exported to a folder (`docker buildx build --output type=local` of a Dockerfile that only copies it, no image) and the `source` stage of the `Dockerfile` is listed: no file that Git ignores, and none of those folders, may reach either, and outside `cmd/`, `internal/` and `web/` both must hold exactly `go.mod`, `go.sum`, `deploy/dev/config.yaml`, `deploy/examples/config.yaml` and `docs/logging.md`; both hold every Go test file that Git lists in `cmd/`, `internal/` and `web/` |
 | Test stage | The stage `test` is built again without the build cache of that stage (`docker buildx build --target test --no-cache-filter test --output type=cacheonly`, no image): every package of `cmd/`, `internal/` and `web/` that has tests for Linux (`go list`) prints `ok`, with no `[no tests to run]` and no `[no test files]`. The step image-test of `make check` does not see these lines when the stage comes from the cache |
 | Image | `Config.User` is `10001:10001` and `Config.Healthcheck` runs `udns-server healthcheck` with the timing above; `docker export` shows no shell, no program other than the binary, the binary `0555` and owned by root, and `/data` owned by the service user; `udns-server config check` with `--env-file .env` accepts the environment |
@@ -763,9 +764,12 @@ platforms (`linux/amd64`, `linux/arm64` or both; a multi-platform load needs the
 otherwise set one platform). It ends with the SHA-256 of the binary of each platform, read back from the image that was
 loaded, by its name in `SHA256SUMS`.
 
+The image gets its name only after that. Until then it is `udns-release:<process>.<random>`, and a run that fails
+removes it: no image with the name of the version is new, and the one that had the name before stays as it was.
+
 | Step of `make image` | What it uses |
 |---|---|
-| The tests: the stage `test` of the `Dockerfile`, as in `image-test` | the build cache of Docker; nothing that it compiles goes further |
+| The tests: the stage `test` of the `Dockerfile`, as in `image-test`, but every time, also when the same files passed before and in a rehearsal | an empty Go build cache, which Docker then keeps for its next builds; nothing that the tests compile goes further |
 | The binaries | compiled with the command of `make dist`, outside Docker: the same files |
 | The image: the last stage of the `Dockerfile`, with those binaries in the place of the stage `build` | the pinned base image, without the build cache of Docker |
 
@@ -773,34 +777,40 @@ The image has the files of `make dist`, with the sums of `SHA256SUMS` (D-0027): 
 file that only the image has ([Docker image defaults](cli.md#docker-image-defaults)). Run `make dist` first: `make image`
 compiles the binaries again, compares them with the `SHA256SUMS` of that version in `dist/` (`dist/rehearsal/` for a
 rehearsal), and stops before the image when a sum is another one, as when `dist/` is of another commit. Without that
-file, it says so, and the sums are yours to compare. To check an image that is already published, see
+file, it says so, and the sums are yours to compare. Only the binary is the same each time: the image has the time when
+its layers were made, so its digest changes in every run, also on the same commit. To compare an image with the release,
+or with another image, use the sum of the binary, not the digest. To check an image that is already published, see
 [Checking the binary](docker.md#checking-the-binary).
 
 `docker build` from a clone of the repository makes the same files too, at the same commit and with the same `VERSION`,
 `COMMIT` and `DATE`, as long as the build cache of Docker is sound: it compiles with the Go build cache that Docker
 keeps there, where `image-test` writes too. This is checked while the binary does not have the web interface, as today.
-`sh test/check/selftest.sh release-image release-defaults` proves it, for both platforms.
+`sh test/check/selftest.sh release-image release-image-failure release-defaults` proves it, for both platforms.
 
 Neither command uses a shared cache, so that an old or changed entry of one never reaches a version. They compile
 everything, the standard library included, in folders of their own in `.cache/`, empty at the start and removed at the
 end; it takes a minute or more for that. The Go modules come from the zip files that the module cache of `HOME`
 downloaded, when they are there, and the go command checks each one against `go.sum`: a changed one ends the command
 with `checksum mismatch`. The extracted folders of that cache, which nothing checks again, are not used. When the web
-interface is built, its npm packages are downloaded again, and npm uses neither its cache in `HOME` nor `~/.npmrc`.
+interface is built, its npm packages are downloaded again, and npm uses neither its cache in `HOME` nor `~/.npmrc`. A
+`package.json` with `workspaces`, in a folder above the repository, changes nothing: neither npm nor Vite looks at it.
 
 **The Go toolchain.** When the Go installed is not at the version of `go.mod`, the go command gets that version and
-checks it against the checksum database, which needs the network. When it is at that version, it is used as it is:
-nothing checks its files. Whoever publishes a version answers for the Go installed on the machine.
+checks it against the checksum database, which needs the network. One that is already extracted in the module cache of
+`HOME` (`golang.org/toolchain@...`) does not run, since nothing checks it again. When the Go installed is at that version,
+or `PATH` has a program named after it, such as `go1.27.5`, that one is used as it is: nothing checks its files. Whoever
+publishes a version answers for the Go installed on the machine.
 
 **The environment.** Only the variables listed in `scripts/check-env.sh`, the ones that `make check` keeps, reach these
 commands, and `RELEASE_REHEARSAL`. Any other is dropped without a message: `GOAMD64`, `GOARM64`, `GOFIPS140`,
 `GOEXPERIMENT` or `NODE_ENV` would change the binaries, and `GOMODCACHE`, `GOCACHE` or `DOCKER_CONFIG` name other
-folders. The Git configuration of the user does not change the copy that they compile.
+folders. The Git configuration of the user does not change the copy that they compile. The same holds for
+`sh scripts/release.sh`, whatever its arguments.
 
 **A run that was killed** (`kill -9`) leaves its folder, `.cache/release.<process>.<random>`, with hundreds of MB. The
-next run in the same working tree removes it, and leaves alone the one of a run still going. A folder named
-`.cache/release.<random>`, of an earlier form of the script, says nothing of its owner and stays: when no `make dist`
-runs, `chmod -R u+w` and `rm -rf` remove it.
+next run in the same working tree removes it, with the image that the run had not finished, and leaves alone the one of
+a run still going. A folder named `.cache/release.<random>`, of an earlier form of the script, says nothing of its
+owner and stays: when no `make dist` runs, `chmod -R u+w` and `rm -rf` remove it.
 
 Both refuse a version outside `0.x.y`, a working tree with uncommitted changes or untracked files, and a `HEAD` that
 is not in `origin/main` (as last fetched: run `git fetch origin` first): a version is built only from a commit already
@@ -812,7 +822,7 @@ version: they carry the version `0.0.1-rehearsal`, in the binary (`udns-server v
 `v<version>`, both warn and go on. They build from a clean copy of `HEAD`, so ignored files of the working tree never
 take part. The web interface is built in that copy, from `web/package-lock.json`, only when the binary imports the
 package `web` (`go list -deps ./cmd/udns-server`); today it does not, and the output says so. Two runs on the same
-commit give identical files.
+commit give identical binaries.
 
 Nothing is published and the image name is never looked up in a registry (only the pinned base images of the
 `Dockerfile` may be downloaded): the tag, the release and the push of the image are separate steps.
