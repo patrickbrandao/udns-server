@@ -336,6 +336,45 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - chave de reserva assina por 24 horas e depois só fica publicada;
   - o limite de respostas conta respostas, e não bytes; com DNSSEC, são até 200 de 1232 bytes por segundo e por rede.
 
+- **Zonas, registros e histórico na API (2026-12-14, tarefa 124):** detalhes em `docs/api.md`. O que vale como contrato:
+  - na simulação, erro do próprio pedido também é 422; só o que ficaria errado na zona vai em `problems`;
+  - conjunto que não existe: `DELETE` responde 404, e `PUT` com `If-Match` responde 412 com `current: null`;
+  - tipos só em maiúsculas, e nome com ponto final é recusado em conjuntos;
+  - token só de ACME: conjunto fora do alcance responde 403 antes de dizer se existe, e um só deles recusa o lote inteiro;
+  - o histórico não mostra TSIG nem permissões; o que é de antes da recriação da zona só aparece para administrador;
+  - restaurar exige um lote visível no histórico de quem pede; senão, 404;
+  - até 4 pedidos grandes ao mesmo tempo no servidor; quem esperou tem zona e papel conferidos de novo;
+  - zona nova nasce com SOA `7200 3600 1209600 300` e TTL 3600, e a raiz é recusada;
+  - zona que não pôde ser assinada a tempo responde 503 `overloaded`, e nada muda.
+
+- **Esperas e renovação do DNSSEC (2026-12-14, tarefa 126):** detalhes em `docs/dnssec.md`.
+  - desativar espera o TTL do DS somado ao do DNSKEY: só com o do DS, um resolvedor `unbound` real recusou a zona;
+  - as esperas contam só o tempo ligado, gravado a cada minuto; o DS novo fica oculto até passar o maior TTL da zona;
+  - renovação espalhada em 2 dias, e urgente com menos de 4 dias para o fim;
+  - chave de reserva sai após 30 dias de tempo ligado; com DS confirmado, só pelo processo de retirada;
+  - memória para assinar: 5/8 do contêiner, com 1/5 a mais para zona que já estava assinada. Trocar a chave do pior caso medido (`ip6.arpa` de 50 mil com
+    NSEC3) não cabe em 384 MB e cabe em 640 MB;
+  - relógio suspeito (salto de 1 minuto, 25 horas atrás do último lote ou 366 dias à frente) gera aviso ou erro no log, e o servidor segue assinando;
+  - o contrato ganha o papel de chave `spare`, para a chave de reserva (tarefa 127).
+
+- **Interface ligada à API (2026-12-14, tarefa 133):** detalhes em `docs/web-interface.md`.
+  - a interface entregue não contém o simulador: misturar os dois mostraria zonas falsas a uma conta real. Tela cuja rota ainda não existe diz que não
+    conseguiu carregar, e na F2 sai do menu (tarefa 128);
+  - comparar o histórico com o estado atual só aparece para quem edita, porque usa a simulação da restauração. Revisar na F3, com a tela de histórico;
+  - avisos do servidor e segredos que faltam só aparecem para administradores;
+  - os testes em navegador com o servidor real rodam em `make check-full`.
+
+- **DNSSEC na API (2026-12-14, tarefa 127):** detalhes em `docs/api.md` e `docs/dnssec.md`. O que vale como contrato:
+  - falta de memória para assinar responde 409 `not_enough_memory` em conjuntos, lotes, restauração e ações de DNSSEC, e não 503, que manda tentar de novo;
+  - o papel de chave `spare` e a lista `warnings`, que diz por que a zona não está assinada como deveria e avisa sobre NSEC3 em `ip6.arpa`;
+  - `available_at` e `wait_until` nulos enquanto a zona é assinada e a espera não começou; os instantes são arredondados para cima, ao segundo;
+  - as confirmações são passos próprios, `confirm-ds` e `confirm-ds-removed`, sem campo extra; ação que só depende do fim da espera responde `dnssec_waiting`;
+  - ação desconhecida é 404, e campo que a ação não aceita é 422.
+
+- **Token não gerencia acesso (2026-12-14, revisão da 120):** um token de administrador podia redefinir a senha da conta, entrar com ela e sobreviver à própria
+  exclusão. Token nenhum cria, altera ou exclui contas, permissões, tokens e chaves TSIG; a leitura continua. O MCP já excluía essas ações (specs/012), e nenhum comando
+  da CLI depende delas. Rever se um operador precisar automatizar a criação de contas.
+
 ## Motivo
 
 Escolhas coerentes com as specs e decisões existentes, feitas para não interromper o trabalho (D-0047).

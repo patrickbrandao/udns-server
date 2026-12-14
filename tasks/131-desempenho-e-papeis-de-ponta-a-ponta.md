@@ -6,7 +6,7 @@ reservada-em:
 papel: revisor
 fase: F2
 spec: specs/000-visao-geral.md
-depende-de: ["124", "126"]
+depende-de: ["134"]
 arquivos: [test/, scripts/, Makefile, docs/development.md, docs/performance.md, docs/README.md, CHANGELOG.md]
 ---
 
@@ -19,6 +19,8 @@ arquivos: [test/, scripts/, Makefile, docs/development.md, docs/performance.md, 
 2. API: 99% das leituras em até 100 ms e das gravações em até 300 ms, na mesma escala.
 3. Matriz de papéis contra o servidor real, pela rede, com a lista de rotas tirada do `openapi.yaml`.
 4. A medida diz a máquina e não reprova por lentidão de fora: comparar com uma referência medida na mesma execução.
+
+Da 124: cenário de uma zona só com 49 mil conjuntos, com DNSSEC, além das 500 zonas. Sem DNSSEC, ele não cumpria as metas antes da 134. Com `%2F` na URL atrás de proxy.
 
 Da 122, não exercitado: proxy real na frente, login pela porta publicada do Docker (deve ser recusado) e 100 logins simultâneos com o limite de memória automático.
 

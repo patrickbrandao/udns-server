@@ -11,6 +11,10 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-14: tarefa 127 entregue (a6caf3c): estado e passos do DNSSEC pela API; processo inteiro testado com relógio simulado e o assinador real, e matriz de papéis completa para todas as rotas do contrato. Nenhuma chave privada apareceu em resposta nem em log. De 23 defeitos plantados, dois escaparam na primeira rodada e ganharam teste ou foram refeitos. Não verificado: carga e validação por resolvedor externo do processo feito pela API.
+- 2026-12-14: tarefa 133 entregue (d9fd03e): tipos gerados do contrato, e login, contas, permissões e tokens contra o servidor real, em Chrome. Alteração feita durante uma gravação não se perde mais. Selecionar uma linha entre 5.000 caiu de 470–700 para 18–70 ms. **Depois de mudar o `openapi.yaml`:** `make contract-write` e `go test ./web -run Contract -update-contract`. Não verificado: leitor de tela real, Firefox e Safari.
+- 2026-12-14: tarefa 126 entregue (b4826f5 e 9b1c3f2): **o defeito da falta de memória foi corrigido**: em 1 CPU e 256 MB, nenhum caso encerrou o processo; o que não cabe é recusado ou fica em SERVFAIL, com aviso. Renovação, troca de chave e desativação prontas, com 60 dias simulados e dois ciclos completos em 5 `unbound` reais, sem falha. O `unbound` achou um defeito na espera da desativação, corrigido. A renovação leva o p99 das consultas de 6 para 41 ms: tarefa 134. Não verificado: TTL real de 24 horas e processo real morto em cada passo.
+- 2026-12-14: tarefa 124 entregue (a62a9a4): rotas de zonas, conjuntos, lotes, histórico e restauração, com a matriz de papéis nas 11 rotas. Com 500 zonas de 100 conjuntos, p99 de até 23 ms nas leituras e 67 ms nas gravações. **Com 49 mil conjuntos em uma só zona, a meta falha** em 2 de 3 rodadas (leituras até 254 ms, gravações até 472 ms, DNS até 58 ms): tarefa 134. Sem DNSSEC e com a máquina carregada. 32 defeitos plantados; 5 escaparam no começo e ganharam teste.
 - 2026-12-14: tarefa 113 entregue (f3a8293): na revisão antes de gravar, o estado do servidor fica à vista até o "Save", nos sete tamanhos; digitar no filtro com 5.000 linhas passa de até 1,7 s para até 50 ms por letra; a lista de códigos de erro vem do contrato; redirecionamento é recusado. Testado só no Chrome.
 - 2026-12-14: tarefa 125 entregue (5893b45): `serve` responde com DNSSEC, com NSEC3 e NSEC, e assina a cada edição (16 ms na mediana em zona de 10 mil registros). 50 mil registros assinados: pronto em 6,4 s, pico de 94 MiB; 89 mil consultas por segundo com `DO`. **Defeito aberto:** o pior caso (reversa IPv6 de 50 mil com NSEC3) estoura os 256 MB e encerra o processo; é o primeiro item da 126. Nada renova as assinaturas ainda. Não validado por resolvedor real.
 - 2026-12-14: tarefa 114 entregue (a7a6187): `image-test` confere a soma dos arquivos que testou com a da árvore, e reconstrói ou reprova se diferem; execuções simultâneas passam. Nenhum cache apagado; cada conteúdo novo acrescenta cerca de 0,13 MB. Autoteste inteiro não rodou; `release-image` não rodou depois da última edição: repetir no fim da fase.
@@ -136,24 +140,26 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 126 | dns | em andamento (limite de memória ao assinar; renovação e troca de chave) |
-| 133 | web | em andamento (interface no contrato, com login, contas e tokens reais) |
-| 124 | api | em andamento (rotas de zonas, registros e restauração) |
+| 136 | api | em andamento (falhas de acesso; segurança) |
+| 134 | dns | em andamento (edição em zona grande) |
+| 130 | revisor | em andamento (validadores independentes) |
 | 116 | revisor | em andamento (pasta da interface na versão; implementação) |
 
 ## Revisões pendentes
 
-- **Revisões paradas desde 2026-12-14 (P-07):** o limite de uso do Fable volta em 2026-12-19, às 17h. D-0048 fixa o modelo, e a troca é do usuário. As entregas seguem e entram nesta lista; a 0.0.3 não sai sem as revisões.
+- **Revisões com o Opus até 2026-12-19, às 17h**, por autorização do usuário em 2026-12-14 (D-0048), sempre por outra instância, com esforço médio. Depois, o Fable volta, e repassa as partes sensíveis (119 a 126) antes da 0.1.0. A 0.0.3 não sai sem as revisões.
+- **Falta na 122:** tentativa de abuso contra o servidor em execução (P-08), antes da 0.1.0.
+- Em curso: 125 com 126; 123 com 124. Em seguida: 112 com 118; 113 com 133; 114.
+- 127 (commit a6caf3c): à espera de revisor; parte sensível (chaves).
+- 133 (commit d9fd03e): à espera de revisor.
+- 126 (commits b4826f5 e 9b1c3f2): à espera de revisor; parte sensível (chaves e esperas).
+- 124 (commit a62a9a4): à espera de revisor; parte sensível (papéis e token só de ACME). Mexeu em `internal/store` sem ser do papel: conferir essa parte com atenção.
 - 118 (commit 440beea): à espera de revisor.
-- 121 (commit 3deaed2): à espera de revisor; parte sensível.
 - 112 (commit b94c957): à espera de revisor.
 - 113 (commit f3a8293): à espera de revisor.
 - 125 (commit 5893b45): à espera de revisor; parte sensível.
 - 114 (commit a7a6187): à espera de revisor, que não pode ser quem a fez.
-- 122 (commit c7f3a42): à espera de revisor; parte sensível, de segurança, e a primeira a expor HTTP.
 - 123 (commit 299c073): à espera de revisor; parte sensível.
-- 120 (commit e521db9): à espera de revisor; parte sensível, de segurança.
-- 119 (commit ff50e9c): revisão interrompida no começo; retomar o mesmo agente (`aec9832030f2e2ebd`, worktree `rev119`). Deve vir antes da 122, se der.
 - **Para a F2:** a tarefa que embutir a interface no binário depende da 116.
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
@@ -161,6 +167,12 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 120 (Opus): aprovada com 4 médios e 5 baixos (tarefa 136, **segurança, prioridade máxima**). Gravação autorizada entra depois de a permissão ser retirada; token de administrador vazado vira sessão; quem tem conta consegue ocupar a fila de login. Nenhum caminho de editor ou leitor para administrador, e o último administrador sobrou em todas as rodadas. De 27 defeitos plantados, 23 acusados.
+
+Revisão da 119 e da 122 (Opus, só conferência contra a spec): aprovadas com 2 médios e 5 baixos (tarefa 135). Nenhuma rota sem conferência de papel, de HTTPS ou de origem do cliente. Falta o aviso de senha do primeiro administrador ainda configurada. Muitas regras certas não têm teste que acuse a retirada: de 25 defeitos plantados, 9 acusados. Abuso e carga ficaram de fora (P-08).
+
+Revisão da 121 (Opus): aprovada com 1 médio e 2 baixos, repassados à 134. Nenhuma assinatura nem prova errada: 60 zonas aleatórias e as difíceis aprovadas por BIND 9.20.30, ldns e Knot, com duas diferenças explicadas do Knot, e 4 zonas estragadas recusadas. O médio é de teste: nada acusa a perda de um nome vazio intermediário ao apagar um nome. De 25 defeitos plantados, 22 acusados.
 
 Revisão da 117: aprovada, com 2 baixos fora dos caminhos usados hoje: raiz que é link com barra final dá resultado vazio nas duas funções de teste (aceito: nenhum chamador passa isso, e `TestPackageDependencies` acusa caminhada vazia), e um corte sem normalizar em `release.sh` (tarefa 116). Os defeitos plantados reprovam, e `go test ./...` passa inteiro com barra dupla.
 
@@ -415,7 +427,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F2. Ordem: 116, 124, 126 e 133 em paralelo; a 129 depois da 116; 125 depois de 112, 121 e 123; 124, 126 e 127 em seguida; 128, 129 e 132 (interface e licenças), 130 (validadores) e 131 (desempenho e papéis) fecham a fase. A 111 vem depois da 116.
+Fase atual: F2. Ordem: 116, 130 (validadores), 134 (edição em zona grande) e **136 (segurança)** em paralelo; 129 e 111 depois da 116; 135 (achados da API) depois da 136; 128 depois das duas; 132 (licenças) depois da 129; 131 (desempenho e papéis) depois da 134, fechando a fase.
 
 F1 fechada em `60d93a5` (2026-12-14): `make check-full` passou inteiro, e os dois casos do autoteste que tinham reprovado em `8620adc` (85 casos, 401 conferências aprovadas) passaram. Critério de saída provado também pelo revisor da 105. F0 fechada em `eb7f115` (2026-12-13), com `make dev-up`: três servidores saudáveis, encerramento em até 1 s com código 0. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 
@@ -427,6 +439,11 @@ Exemplos copiados de relatórios para `tasks/` não podem ter valores com cara d
 Máquina compartilhada: não pedir laços de carga aos agentes; cada agente usa uma subpasta própria no scratchpad (um revisor apagou pastas de nome genérico na raiz); com load acima de ~45 os envios ficam lentos.
 
 ## Para a F3: sincronização (da 076 e da 077)
+
+- Da 127: se a parte privada de uma chave com DS se perder em todos os servidores, `confirm-ds` e `confirm-ds-removed` respondem sempre `secret_missing`, e a zona não
+  sai do DNSSEC. `store.DNSSECChange.LostPrivate` existe, mas a API não o alcança: criar o caminho no contrato, só para administrador e com confirmação.
+
+- Implementar `server.Group` (`Received`, `Served`): a condição de "tudo recebido dos outros" antes de apagar chave. Pronta e testada com grupo simulado (126).
 
 - O banco devolve as zonas que tem: guardar o estado "em espera" e responder SERVFAIL até a primeira cópia terminar.
 - Cada lote recebido remonta a zona. Para recuperar milhares de lotes, aplicar vários por transação.

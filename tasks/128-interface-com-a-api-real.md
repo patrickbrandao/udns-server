@@ -6,7 +6,7 @@ reservada-em:
 papel: web
 fase: F2
 spec: specs/011-interface-web.md
-depende-de: ["127", "133"]
+depende-de: ["127", "136"]
 arquivos: [web/, docs/web-interface.md, CHANGELOG.md]
 ---
 
@@ -17,6 +17,14 @@ arquivos: [web/, docs/web-interface.md, CHANGELOG.md]
 1. Trocar o simulador pela API nas telas de zonas, registros, zona reversa, histórico, restauração e DNSSEC. Login, contas e tokens ficam prontos na 133.
 2. Telas da F3 e da F4 saem do menu até a API existir. O simulador fica só para testes e desenvolvimento, fora da compilação final.
 3. Simular antes de restaurar ou de gravar um lote, com os problemas ao lado de cada alteração.
+
+Da 133: zonas, registros e histórico já pedem à API real, mas só foram testados com o simulador; o teste com o servidor real fica em
+`web/scripts/browser/real.mjs`. O simulador ainda usa o autor `system`, e a API manda autor vazio. Os menus de F3 e F4 continuam visíveis.
+
+Da 124: a origem `server` do histórico e a lista `conflicts` de um lote, que pode vir só com os primeiros.
+
+Da 127: mostrar `warnings`, o erro `not_enough_memory` e `available_at` nulo (a espera não começou); `wait_until` pode avançar até 5 segundos logo depois da ação;
+em `replace_ds`, a API devolve dois DS (`new` e `current`), e o simulador, só um.
 
 ## Critérios de aceite
 

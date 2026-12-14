@@ -52,9 +52,11 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Chave DNSSEC de reserva, que sobra de troca cancelada ou de duas ações simultâneas | até o fim da próxima troca ou do DNSSEC, e no máximo 30 dias sem uso | remoção pelo servidor | fixo |
 | Último login de cada conta e último uso de cada token | até o processo reiniciar | memória do processo | fixo |
 | Contagem de requisições por credencial (só o resumo SHA-256) ou endereço | até o processo reiniciar, no máximo 10 mil entradas | memória do processo | fixo |
-| Requisições da API no log de serviço (endereço, conta, rota, zona, status e duração) | o dos logs em arquivo | rotação pelo próprio servidor | `log.file.max_age`, `log.file.max_size` |
+| Requisições da API no log de serviço (endereço, conta, rota, zona, status e duração), e criação e exclusão de zona (conta e zona) | o dos logs em arquivo | rotação pelo próprio servidor | `log.file.max_age`, `log.file.max_size` |
 | Soquete de administração `udns.sock`, sem dados | enquanto o servidor roda | remoção na parada e na partida seguinte | fixo |
+| Tempo já contado das esperas do DNSSEC, local e não sincronizado | até o fim da espera ou da zona | remoção pelo servidor | fixo |
 | Assinaturas e cadeias NSEC e NSEC3 | refeitas na partida e na renovação | memória do processo | fixo |
+| Versões, contagem e conjuntos inativos ou de desafio ACME de cada zona, sem valores | enquanto a zona existe | memória do processo | fixo |
 | Contagens de consultas por zona e tipo | desde o início do processo | memória do processo | fixo |
 | Backups locais | 7 cópias diárias | rotação pelo próprio servidor | `backup.local.keep` |
 | Backups no S3 | 30 dias | rotação pelo próprio servidor | `backup.s3.max_age` |

@@ -59,6 +59,12 @@ O último administrador ativo não pode ser excluído, desativado nem rebaixado.
 - Podem ser restritos a registros TXT em `_acme-challenge` ([013](013-acme-e-dns-update.md)).
 - O valor aparece uma única vez; o banco guarda só o resumo criptográfico.
 - Perder a permissão na zona reduz o token na mesma hora.
+- Um token não cria, altera nem exclui contas, permissões, tokens e chaves TSIG, nem muda senhas: só uma sessão faz isso. Assim, um token
+  vazado não deixa nada que sobreviva à exclusão dele (D-0053).
+
+### Permissão na gravação
+
+A permissão é conferida quando o pedido chega e, de novo, na vez de gravar. Quem a perdeu no intervalo tem o pedido recusado.
 
 ### Primeiro administrador
 

@@ -20,6 +20,8 @@ arquivos: [cmd/, internal/api/, web/*.go, scripts/release.sh, Dockerfile, test/c
 4. Decidir o HSTS, que a 122 deixou de fora: errado, ele tranca o operador que volta para HTTP.
 5. Atualizar `README.md`, que ainda descreve a F0.
 
+Da 133: `web.NewHandler(fs)` já existe; `web/scripts/serve` aceita `-dir` e `-api`.
+
 ## Critérios de aceite
 
 - [ ] A interface abre no binário e na imagem, nos três modos da specs/003.

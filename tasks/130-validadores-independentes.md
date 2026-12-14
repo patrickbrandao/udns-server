@@ -1,12 +1,12 @@
 ---
 id: "130"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: revisor
+reservada-em: 2026-12-14
 papel: revisor
 fase: F2
 spec: specs/006-dnssec.md
-depende-de: ["126"]
+depende-de: []
 arquivos: [test/compare/, test/check/, scripts/, Makefile, docs/development.md, CHANGELOG.md]
 ---
 
@@ -20,6 +20,9 @@ arquivos: [test/compare/, test/check/, scripts/, Makefile, docs/development.md, 
 3. Comparação das respostas assinadas com as de BIND, Knot e NSD, com cada diferença aceita e o motivo.
 4. Automatizar o que a 121 fez à mão: `dnssec-verify`, `kzonecheck`, `ldns-verify-zone`, `delv` e `unbound`, sobre zonas difíceis e zonas estragadas. Diferenças já
    conhecidas, que não são nossas: BIND em `a.hollow.example.com`, e NSD 4.12.0 em 4 nomes da zona NSEC com duas chaves (só um caso foi explicado; explicar os outros três).
+
+Da 126: o ciclo com 5 `unbound` 1.26.3 foi feito à mão; automatizar. Incluir processo real encerrado em cada passo da troca, e repetir os casos de memória de 256,
+384 e 640 MB no commit final.
 
 ## Critérios de aceite
 

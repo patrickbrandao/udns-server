@@ -46,18 +46,26 @@ assina as próprias respostas com a mesma chave da zona.
 | Assinada, sem DS | zona assinada; a tela mostra o DS para o registrador | administrador confirma que publicou o DS |
 | Ativa | funcionamento normal | — |
 | Trocando a chave | passos abaixo | — |
-| Desativando | aguarda a retirada do DS e o fim do TTL dele | remove assinaturas e chave |
+| Desativando | aguarda a retirada do DS e o fim do TTL dele, somado ao do DNSKEY | remove assinaturas e chave |
 
 ### Troca de chave
 
 1. O administrador inicia. A nova chave é publicada, e a zona passa a ser assinada pelas duas.
-2. O sistema espera o maior TTL da zona e mostra o novo DS.
+2. O sistema espera o maior TTL da zona, contando o que resta de conjuntos alterados antes, e só então mostra o novo DS.
 3. O administrador troca o DS no registrador e confirma.
 4. O sistema espera o TTL do DS, informado pelo administrador (padrão de 24 horas).
 5. A chave antiga e as assinaturas dela são removidas.
 
 O sistema não avança de passo sem as esperas. O processo pode ser cancelado até o passo 3.
 A desativação também pode, até a confirmação de que o DS foi retirado.
+
+As esperas contam só o tempo com o servidor ligado, e o relógio do sistema não as encurta. Em zona assinada à parte, contam do fim
+da assinatura.
+
+### Memória
+
+Antes de assinar, o servidor estima a memória. Ativação, troca ou edição que não cabe é recusada com o motivo. Na partida, a zona que
+não cabe fica sem responder (SERVFAIL), com aviso, e as outras seguem (D-0053).
 
 ## Interfaces e contratos
 
