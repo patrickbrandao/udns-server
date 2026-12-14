@@ -2037,6 +2037,10 @@ gpgsig -----BEGIN PGP SIGNATURE-----\
 	git reset -q --hard "$(git hash-object -t commit -w "$lab/signed")"
 	main_before=$(git rev-parse --verify --quiet refs/remotes/origin/main || true)
 	git update-ref refs/remotes/origin/main HEAD
+	# A case before this one may have run make hooks, whose core.hooksPath, in the configuration of the
+	# repository, would win over the one of HOME. It comes back at the end.
+	cp .git/config "$lab/config-before"
+	git config --local --unset-all core.hooksPath || [ "$?" -eq 5 ]
 
 	# Each one says its name and the first argument, and fails. Not the hooks: one would stop git checkout.
 	printf '#!/bin/sh\necho "${0##*/} $1" >>"%s"\nexit 1\n' "$lab/ran" >"$lab/program"
@@ -2075,7 +2079,6 @@ EOF
 			cp "$lab/config" "$lab/home/.gitconfig"
 		else
 			rm -f "$lab/home/.gitconfig"
-			cp .git/config "$lab/config-before"
 			cat "$lab/config" >>.git/config
 			mkdir -p .git/info
 			cp "$lab/attributes" .git/info/attributes
@@ -2087,7 +2090,10 @@ EOF
 		HOME="$lab/home" git log -1 --format=%cd >>"$log" 2>&1 || true
 		HOME="$lab/home" git checkout -q --detach HEAD >>"$log" 2>&1 || true
 		for each in 'program fsmonitor' 'program clean' 'program --' 'post-checkout '; do
-			grep -q "^$each" "$lab/ran" || bad "release, programs in $where: \"$each\" does not run with Git, so it proves nothing"
+			if ! grep -q "^$each" "$lab/ran"; then
+				bad "release, programs in $where: \"$each\" does not run with Git, so it proves nothing; what ran:"
+				sort "$lab/ran" | uniq -c | cut -c1-120 | sed 's/^/    | /'
+			fi
 		done
 		HOME=$lab/nowhere git checkout -q main >/dev/null 2>&1 || true
 		touch -t 200001010000 README.md

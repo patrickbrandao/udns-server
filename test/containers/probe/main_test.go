@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -296,6 +297,14 @@ func TestWalkWrites(t *testing.T) {
 	}
 	if len(entries) != 2 {
 		t.Errorf("the walk left files behind: %v", entries)
+	}
+
+	// The same folder by other names: TMPDIR may end in a slash, or have two together.
+	parent, name := filepath.Split(root)
+	for _, other := range []string{root + "/", parent + "/" + name, parent + "./" + name, root + "/../" + name} {
+		if again := walkWrites(other, []string{"/skip"}, 100); !reflect.DeepEqual(again, recs) {
+			t.Errorf("root %s: %+v, want %+v", other, again, recs)
+		}
 	}
 
 	limited := walkWrites(root, nil, 2)

@@ -132,6 +132,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - `make dist` and `make image` calculate the name of every Git object of the commit and of its history again, and stop when
   one has another content or is missing, as in a shallow clone. They run no program named in the configuration of Git,
   nor any `node` or module from a `node_modules` in a folder above the repository.
+- `make check` passes when `TMPDIR` has two slashes together, or when a script adds one to a `TMPDIR` that ends in one, as
+  on macOS.
 
 ## [0.0.1] - 2026-12-13
 

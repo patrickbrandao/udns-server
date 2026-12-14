@@ -31,6 +31,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -357,6 +358,8 @@ type walk struct {
 // symbolic links. The packages of a nested module are not part of this module and are
 // not parsed.
 func loadImports(root, module string) (*walk, error) {
+	// WalkDir gives clean paths below the root, which skipDir compares with it.
+	root = filepath.Clean(root)
 	w := &walk{
 		root: root, module: module, fset: token.NewFileSet(),
 		pkgs: map[string][]string{}, native: map[string][]string{}, tried: map[string]bool{},
@@ -777,6 +780,18 @@ func TestLoadImports(t *testing.T) {
 	}
 	if p := w.problems(); len(p) != 0 {
 		t.Errorf("problems = %q, want none: native files outside Go packages are not built", p)
+	}
+
+	// The same folder by other names: TMPDIR may end in a slash, or have two together.
+	parent, name := filepath.Split(root)
+	for _, other := range []string{root + "/", parent + "/" + name, parent + "./" + name, root + "/../" + name} {
+		again, err := loadImports(other, module)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(again.pkgs, w.pkgs) || !slices.Equal(again.nested, w.nested) {
+			t.Errorf("root %s: packages = %v, nested = %v, want %v and %v", other, again.pkgs, again.nested, w.pkgs, w.nested)
+		}
 	}
 
 	if _, err := readModulePath(filepath.Join(root, "README.md")); err == nil {

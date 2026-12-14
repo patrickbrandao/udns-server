@@ -444,6 +444,8 @@ func probeName(kind string) string {
 // folder and to open every regular file for writing. Symbolic links, devices, sockets and
 // pipes are left alone. At most limit entries are tried; reaching the limit is reported.
 func walkWrites(root string, skip []string, limit int) []record {
+	// WalkDir gives clean paths below the root, whose name would not be their prefix otherwise.
+	root = filepath.Clean(root)
 	var recs []record
 	n := 0
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
