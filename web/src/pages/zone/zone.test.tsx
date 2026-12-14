@@ -176,6 +176,124 @@ describe("records", () => {
     expect((await stored("AAAA"))?.ttl).toBe(777);
   });
 
+  /** Somebody else saves the same that is about to be saved, and not who saves it now. */
+  const otherDoesTheSame = async (type: string, ttl: number) => {
+    const set = await stored(type);
+    if (set === undefined) throw new Error(`no ${type}`);
+    const { name, version, records } = set;
+    await api.saveBatch("example.net", [
+      { op: "put", name: raw(name), type, version, ttl, records: records.map(raw) },
+    ]);
+  };
+  const somebody = "Nothing was saved: somebody changed the same records";
+  type User = Awaited<ReturnType<typeof renderAs>>["user"];
+  /** Gives www A another TTL, which waits in the bar. */
+  const changeTtl = async (user: User, ttl: string) => {
+    await user.click(await button("Edit www A"));
+    const form = await inDialog();
+    await user.clear(form.getByLabelText("TTL"));
+    await paste(user, form.getByLabelText("TTL"), ttl);
+    await user.click(form.getByRole("button", { name: "Add to pending changes" }));
+    await screen.findByRole("region", { name: "Pending changes" });
+  };
+  /** The same value was saved by somebody else: it was not this attempt. */
+  const expectConflict = async () => {
+    const review = await inDialog("Review pending changes");
+    await review.findByText(somebody);
+    expect(review.getByText("One change needs a decision. Your values are kept.")).toBeDefined();
+    expect(review.queryByText(/already saved/)).toBeNull();
+    return review;
+  };
+
+  it("does not say that a change that was never sent was already saved", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await changeTtl(user, "120");
+    await otherDoesTheSame("A", 120);
+    await user.click(await button("Save changes"));
+    await expectConflict();
+  });
+
+  it("forgets the attempt without an answer when the changes are discarded", async () => {
+    const { user, review } = await saveWithoutAnswer();
+    await user.click(review.getByRole("button", { name: "Close" }));
+    await user.click(await button("Discard all"));
+    await user.click(
+      (await inDialog("Discard what was not saved?")).getByRole("button", { name: "Discard" }),
+    );
+    await screen.findByText("120");
+    await changeTtl(user, "240");
+    await user.click(await button("Review"));
+    const again = await inDialog("Review pending changes");
+    expect(again.queryByText(/may have been saved|still here/)).toBeNull();
+    await otherDoesTheSame("A", 240);
+    await user.click(again.getByRole("button", { name: "Save 1 change" }));
+    await expectConflict();
+  });
+
+  it.each<[string, (user: User, review: Awaited<ReturnType<typeof inDialog>>) => Promise<void>]>([
+    [
+      "it turns out that it was saved",
+      async (user, review) => {
+        await user.click(review.getByRole("button", { name: "Save 2 changes" }));
+        await screen.findByText("They were already saved.");
+      },
+    ],
+    [
+      "a later one works",
+      async (user, review) => {
+        // The conflict tells what is there, and then it is saved over it.
+        await interfere("A", 777);
+        await interfere("AAAA", 777);
+        await user.click(review.getByRole("button", { name: "Save 2 changes" }));
+        await user.click(await review.findByRole("button", { name: "Use your value of www A" }));
+        await user.click(review.getByRole("button", { name: "Use your value of www AAAA" }));
+        await user.click(review.getByRole("button", { name: "Save 2 changes" }));
+        await screen.findByText("2 changes saved.");
+      },
+    ],
+  ])("forgets the attempt without an answer when %s", async (_, settle) => {
+    const { user, review } = await saveWithoutAnswer();
+    await settle(user, review);
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Edit www AAAA" })).toBeNull();
+    });
+    await changeTtl(user, "240");
+    await otherDoesTheSame("A", 240);
+    await user.click(await button("Save changes"));
+    await expectConflict();
+  });
+
+  it("forgets the attempt without an answer when the server says what there is", async () => {
+    const { user, review } = await saveWithoutAnswer();
+    await interfere("A", 777);
+    await user.click(review.getByRole("button", { name: "Save 2 changes" }));
+    await user.click(await review.findByRole("button", { name: "Use your value of www A" }));
+    // Now it is of somebody else, whatever became of the first attempt.
+    await otherDoesTheSame("A", 120);
+    await user.click(review.getByRole("button", { name: "Save 1 change" }));
+    await expectConflict();
+  });
+
+  it("reads the list again after an attempt without an answer, and says what to do", async () => {
+    const { review } = await saveWithoutAnswer();
+    expect(review.getByText(/^Your changes are still here\. Save them again/)).toBeDefined();
+    // The row of the set that was deleted, behind the review.
+    await waitFor(() => {
+      expect(screen.queryByRole("checkbox", { name: "Select www AAAA", hidden: true })).toBeNull();
+    });
+    expect(screen.getByText("2 pending changes")).toBeDefined();
+  });
+
+  it("does not say that the changes are still here when it is known that nothing was saved", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Delete www AAAA"));
+    scenario.set({ responses: "failing" });
+    await user.click(await button("Save changes"));
+    const review = await inDialog("Review pending changes");
+    await review.findByText("Nothing was saved");
+    expect(review.queryByText(/still here/)).toBeNull();
+  });
+
   it("keeps pending what was added after an attempt without an answer", async () => {
     const { user, review } = await saveWithoutAnswer();
     await user.click(review.getByRole("button", { name: "Close" }));
@@ -667,6 +785,51 @@ describe("history", () => {
     await user.click((await screen.findAllByRole("button", { name: /^Compare/ }))[0] as Element);
     const dialog = await inDialog();
     expect(dialog.queryByRole("button", { name: /^Restore/ })).toBeNull();
+  });
+});
+
+describe("what is read after an attempt without an answer", () => {
+  const earlier = "An earlier attempt may have been done";
+
+  it("tells what became of the query logging of the zone", async () => {
+    const { user } = await renderAs("admin", "/zones/example.org/settings");
+    scenario.set({ loseNext: true });
+    await user.click(await button("Turn query logging on"));
+    await screen.findByText("It may have been done");
+    await user.click(await button("Read what is there now"));
+    await button("Turn query logging off");
+    expect(screen.queryByText("It may have been done")).toBeNull();
+    // What is refused now is another change.
+    scenario.set({ responses: "failing" });
+    await user.click(await button("Turn query logging off"));
+    await screen.findByText("Could not change query logging");
+    expect(screen.queryByText(earlier)).toBeNull();
+  });
+
+  it("tells what became of a restoration", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net/history");
+    const [show] = await screen.findAllByRole("button", { name: /^Show \d+ change/ });
+    await user.click(show as Element);
+    await user.click(await button(/^Restore the previous value of www A/));
+    const dialog = await inDialog("Restore a record set");
+    const restore = () => dialog.findByRole("button", { name: "Restore 1 set" });
+    const { transport } = transportModule;
+    const spy = vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      const dry = typeof init.body === "string" && init.body.includes("dry_run");
+      if (init.method === "GET" || dry) return transport(path, init);
+      return Promise.reject(new TypeError("Failed to fetch"));
+    });
+    await user.click(await restore());
+    await dialog.findByText("It may have been done");
+    spy.mockRestore();
+    await user.click(dialog.getByRole("button", { name: "Compare again" }));
+    await waitFor(() => {
+      expect(dialog.queryByText("It may have been done")).toBeNull();
+    });
+    scenario.set({ responses: "failing" });
+    await user.click(await restore());
+    await dialog.findByText("Nothing was restored");
+    expect(dialog.queryByText(earlier)).toBeNull();
   });
 });
 

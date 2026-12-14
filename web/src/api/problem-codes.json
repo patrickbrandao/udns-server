@@ -1,0 +1,154 @@
+{
+  "authentication_required": {
+    "status": 401,
+    "done": "nothing"
+  },
+  "body_too_large": {
+    "status": 413,
+    "done": "nothing"
+  },
+  "credential_not_accepted": {
+    "status": 403,
+    "done": "nothing"
+  },
+  "dnssec_waiting": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "dnssec_wrong_state": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "forbidden": {
+    "status": 403,
+    "done": "nothing"
+  },
+  "forged_request": {
+    "status": 403,
+    "done": "nothing"
+  },
+  "insecure_connection": {
+    "status": 403,
+    "done": "nothing"
+  },
+  "internal_error": {
+    "status": 500,
+    "done": "nothing"
+  },
+  "invalid_credentials": {
+    "status": 401,
+    "done": "nothing"
+  },
+  "invalid_cursor": {
+    "status": 400,
+    "done": "nothing"
+  },
+  "invalid_request": {
+    "status": 422,
+    "done": "nothing"
+  },
+  "invalid_token": {
+    "status": 401,
+    "done": "nothing"
+  },
+  "invalid_zone": {
+    "status": 422,
+    "done": "nothing"
+  },
+  "last_administrator": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "limit_reached": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "log_unavailable": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "malformed_request": {
+    "status": 400,
+    "done": "nothing"
+  },
+  "method_not_allowed": {
+    "status": 405,
+    "done": "nothing"
+  },
+  "name_in_use": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "not_found": {
+    "status": 404,
+    "done": "nothing"
+  },
+  "not_ready": {
+    "status": 503,
+    "done": "nothing"
+  },
+  "overloaded": {
+    "status": 503,
+    "done": "nothing"
+  },
+  "own_server": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "password_change_required": {
+    "status": 403,
+    "done": "nothing"
+  },
+  "rate_limited": {
+    "status": 429,
+    "done": "nothing"
+  },
+  "result_unknown": {
+    "status": 500,
+    "done": "unknown"
+  },
+  "route_not_found": {
+    "status": 404,
+    "done": "nothing"
+  },
+  "secret_missing": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "storage_full": {
+    "status": 503,
+    "done": "nothing"
+  },
+  "storage_unavailable": {
+    "status": 503,
+    "done": "nothing"
+  },
+  "too_many_attempts": {
+    "status": 429,
+    "done": "nothing"
+  },
+  "unsupported_media_type": {
+    "status": 415,
+    "done": "nothing"
+  },
+  "user_exists": {
+    "status": 409,
+    "done": "nothing"
+  },
+  "version_conflict": {
+    "status": 412,
+    "done": "nothing"
+  },
+  "version_required": {
+    "status": 428,
+    "done": "nothing"
+  },
+  "writes_stopped": {
+    "status": 503,
+    "done": "nothing"
+  },
+  "zone_exists": {
+    "status": 409,
+    "done": "nothing"
+  }
+}

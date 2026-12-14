@@ -10,6 +10,9 @@ import {
 import { plain } from "../untrusted";
 import * as transportModule from "./transport";
 import type { NewToken, NewTsigKey } from "./types";
+import codes from "./problem-codes.json";
+
+const contract = Object.entries(codes).map(([code, facts]) => ({ code, ...facts }));
 
 const signal = new AbortController().signal;
 
@@ -48,11 +51,16 @@ describe("an answer that is an error", () => {
   it("has the status of the answer, and not the one of its body", async () => {
     const listener = vi.fn();
     setUnauthorizedListener(listener);
-    const body = { title: "Ended", status: 200, code: "session_required" };
+    const body = { title: "Ended", status: 200, code: "authentication_required" };
     expect((await failure(401, JSON.stringify(body))).status).toBe(401);
     expect(listener).toHaveBeenCalledTimes(1);
     const other = { ...body, status: 401 };
     expect((await failure(500, JSON.stringify(other))).status).toBe(500);
+    expect(listener).toHaveBeenCalledTimes(1);
+    // Others answer 401 too, and the API does it also for a wrong password.
+    for (const code of ["session_required", "invalid_credentials", ""]) {
+      expect((await failure(401, JSON.stringify({ ...body, code }))).status).toBe(401);
+    }
     expect(listener).toHaveBeenCalledTimes(1);
     setUnauthorizedListener(undefined);
   });
@@ -285,6 +293,23 @@ describe("a change without an answer of the API", () => {
   };
   const page = (status: number) => () => new Response("<html></html>", { status });
   const problem = (status: number, body: object) => () => Response.json(body, { status });
+  const gateway = (status: number, code: string) => problem(status, { title: "Stopped", code });
+  /** What `fetch` gives for an answer that asks to send the request to another address. */
+  const redirection = () => {
+    const response = Response.error();
+    Object.defineProperty(response, "type", { value: "opaqueredirect" });
+    return response;
+  };
+  const saved = () => {
+    const batch = { id: "1", time: set.updated_at, author: "admin", origin: "web", server: "ns1" };
+    return Response.json({ ...batch, changes: [] });
+  };
+  /** The answer of the other address, when somebody followed it. */
+  const followed = () => {
+    const response = saved();
+    Object.defineProperty(response, "redirected", { value: true });
+    return response;
+  };
 
   it.each<[string, () => Response]>([
     ["a page of a proxy", page(200)],
@@ -302,6 +327,10 @@ describe("a change without an answer of the API", () => {
     ["a problem with an empty code", problem(503, { title: "Stopped", code: "" })],
     ["a problem of a proxy (502)", problem(502, { title: "Bad gateway", code: "upstream" })],
     ["a problem of a proxy (504)", problem(504, { title: "Timeout", code: "upstream" })],
+    ["a problem of a proxy that refuses it (403)", problem(403, { title: "No", code: "blocked" })],
+    ["a code of the API with a status of somebody else", gateway(502, "storage_unavailable")],
+    ["a code that only looks like one of the list", gateway(500, "constructor")],
+    ["a disk that failed at the confirmation", gateway(500, "result_unknown")],
   ])("may have been made: %s", async (_, make) => {
     answers(make);
     const { text, done } = await errorOf(change);
@@ -313,24 +342,48 @@ describe("a change without an answer of the API", () => {
   it.each<[string, () => Response]>([
     ["no connection", fallen],
     ["a page of a proxy", page(502)],
+    ["a disk that failed at the confirmation", gateway(500, "result_unknown")],
+    ["a redirection", redirection],
+    ["a redirection that was followed", followed],
   ])("says so: %s", async (_, make) => {
     answers(make);
     expect((await errorOf(change)).text).toContain("What you asked may have been done, or not.");
   });
 
-  it.each([400, 401, 403, 409, 412, 413, 422, 428, 429, 500, 503])(
-    "was not made when the API says why: %s",
-    async (status) => {
-      answers(problem(status, { title: "No.", code: "some_code" }));
-      expect(await errorOf(change)).toEqual({ text: "No.", done: false, code: "some_code" });
-    },
-  );
+  it.each(contract)("is what the contract says of each code: $code", async (item) => {
+    const { code, status, done } = item;
+    answers(problem(status, { title: "No.", code }));
+    const error = await errorOf(change);
+    expect({ code: error.code, done: error.done }).toEqual({ code, done: done !== "nothing" });
+    if (done === "nothing") expect(error.text).toBe("No.");
+    // The same code with another status is of somebody else.
+    answers(problem(status === 500 ? 503 : 500, { title: "No.", code }));
+    expect((await errorOf(change)).done).toBe(true);
+  });
+
+  it("takes the answer of another address for nothing, also when it looks right", async () => {
+    answers(followed);
+    expect((await errorOf(change)).code).toBe("redirected");
+    answers(saved);
+    await expect(change()).resolves.toMatchObject({ id: "1" });
+  });
+
+  it("does not follow a redirection, which could turn it into a reading", async () => {
+    const spy = answers(() => new Response(null, { status: 204 }));
+    await api.logout();
+    expect(spy.mock.calls.map(([, init]) => init.redirect)).toEqual(["manual"]);
+    answers(redirection);
+    const { text, code } = await errorOf(change);
+    expect(code).toBe("redirected");
+    expect(text).toContain("it sent this request to another address");
+  });
 
   it.each([
     ["token", () => api.createToken(token)],
     ["key", () => api.createTsigKey("example.net", key)],
   ])("has lost the secret that it shows only once: %s", async (what, run) => {
-    for (const make of [() => Response.json({}), page(502), fallen]) {
+    const unsure = gateway(500, "result_unknown");
+    for (const make of [() => Response.json({}), page(502), fallen, redirection, unsure]) {
       answers(make);
       const { text, done } = await errorOf(run);
       expect(done).toBe(true);
@@ -352,6 +405,10 @@ describe("a change without an answer of the API", () => {
       expect(text).toContain("What answered is not the API of this server");
       expect(text).not.toContain("may have been done");
     }
+    answers(redirection);
+    const other = await errorOf(run);
+    expect(other.done).toBe(false);
+    expect(other.text).toContain("it sent this request to another address. If there is a proxy");
     answers(fallen);
     const { text, done } = await errorOf(run);
     expect(done).toBe(false);

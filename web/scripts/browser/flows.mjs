@@ -416,6 +416,18 @@ async function tokensAndKeys({ context, base, check, label }) {
   await button(dialogOf(page, "Key certbot-web2 created"), "I have copied it").click();
   await expectFocusOn(page, "New key", "after the key was shown", label);
   await button(page, "Delete certbot-web2").waitFor();
+
+  // The form covers the list on a phone: it says what is there, and keeps what was typed.
+  await control(page, () => page.getByLabel(/^The answer to my next change is lost/).check());
+  await button(page, "New key").click();
+  await key.getByLabel("Name", { exact: true }).fill("certbot-web3");
+  await button(key, "Create key").click();
+  await key.getByText("The list has the key certbot-web3, created on").waitFor();
+  await button(key, "Read what is there now").click();
+  await key.getByText("The list has the key certbot-web3, created on").waitFor();
+  await check(page, "key whose answer was lost");
+  if ((await key.getByLabel("Name", { exact: true }).inputValue()) !== "certbot-web3")
+    fail(`${label}: the name of the key was lost with its answer`);
 }
 
 async function servers({ context, base, check, label }) {
@@ -516,6 +528,9 @@ async function smallScreens({ page, label }) {
   ];
   // Some rows are enough to scroll, and each control is a press of Tab at each size.
   await page.getByLabel("Type", { exact: true }).selectOption("A");
+  // The total of the whole list is there until the other one comes.
+  const another = button(page, "Edit www AAAA").or(button(page, "Edit @ MX"));
+  await another.first().waitFor({ state: "detached" });
   await page.getByText(/in total\.$/).waitFor();
   for (const [width, height, stay] of sizes) {
     const screen = `${label}, ${width} by ${height}`;
@@ -534,6 +549,7 @@ async function smallScreens({ page, label }) {
     if (moves > 1) fail(`${screen}: the bars change ${moves} times`);
   }
   await page.getByLabel("Type", { exact: true }).selectOption("");
+  await another.first().waitFor();
 }
 
 /** Counts how many times the notices start or stop following the page, from now on. */
@@ -560,11 +576,65 @@ const isOnScreen = (locator) =>
     return at !== null && element.contains(at);
   });
 
+/** How many changes the review has here: many more than what fits on any of the screens. */
+const manyChanges = 12;
+
+/** Marks record sets to be deleted until there are that many changes. One waits already. */
+async function addChanges(page) {
+  const boxes = page.locator("tr:not([data-mark=deleted])", {
+    has: page.getByRole("cell", { name: "A", exact: true }),
+  });
+  for (let i = 0; i < manyChanges - 1; i++) await boxes.nth(i).getByRole("checkbox").check();
+  await button(page, "Delete").click();
+  await page.getByText(`${manyChanges} pending changes`, { exact: true }).waitFor();
+}
+
 /**
- * What is about to be saved says the state of the server, whatever the dialog covers. The bar says
- * it only where the notices scroll with the page.
+ * Goes through the review with the Tab key, until what saves, up again and back: the state of the
+ * server is on the screen all the way, and covers nothing that has the focus.
+ */
+async function stateInTheWay({ page, review, state, screen }) {
+  const save = button(review, `Save ${manyChanges} changes`);
+  const hasFocus = (at) => at.evaluate((element) => element === document.activeElement);
+  const press = async (key) => {
+    await page.keyboard.press(key);
+    const focused = page.locator(":focus");
+    const name = await focused.evaluate((e) => e.getAttribute("aria-label") ?? e.textContent);
+    if (!(await isOnScreen(focused))) fail(`${screen}: "${name}" is covered in the review`);
+    if (!(await isOnScreen(state)))
+      fail(`${screen}: the state is out of the screen with the focus on "${name}"`);
+  };
+  const goTo = async (key, at) => {
+    for (let steps = 0; !(await hasFocus(at)); steps++) {
+      if (steps > 4 * manyChanges) throw new Error(`${screen}: ${key} never reaches its end`);
+      await press(key);
+    }
+  };
+  await goTo("Tab", save);
+  await goTo("Shift+Tab", review.getByRole("button").first());
+  // From the first one, this goes around to the last one.
+  await press("Shift+Tab");
+  if (!(await hasFocus(save))) fail(`${screen}: what saves is not the last one`);
+  // What has the focus is whole on the screen, and not only its middle.
+  const [line, last] = [await state.boundingBox(), await save.boundingBox()];
+  if (
+    line.y < 0 ||
+    last.y < line.y + line.height ||
+    last.y + last.height > page.viewportSize().height
+  )
+    fail(`${screen}: the state and what saves are not on the screen together`);
+}
+
+/**
+ * What is about to be saved says the state of the server, whatever the dialog covers, from when it
+ * opens until the focus gets to what saves. The bar says it only where the notices scroll with the
+ * page.
  */
 async function reviewOverNotices({ page, check, label }) {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  // The one that says what was turned on goes over the dialogs for some seconds.
+  await dismissMessage(page);
+  await addChanges(page);
   for (const [width, height, repeats] of [
     [360, 400, true],
     [360, 568, false],
@@ -590,6 +660,7 @@ async function reviewOverNotices({ page, check, label }) {
       if ((await found.count()) !== 1 || !(await isOnScreen(found)))
         fail(`${screen}: the review does not show "${line.hasText}"`);
     }
+    await stateInTheWay({ page, review, state: review.locator("p", state), screen });
     if (width < 768) await check(page, `review over the notices, ${width} by ${height}`);
     await button(review, "Close").click();
     await review.waitFor({ state: "detached" });
@@ -618,6 +689,12 @@ async function noticeThatComes({ page, label }) {
   await serverState(page, "isolated");
 }
 
+/** Closes the message in the corner, when it did not leave by itself yet. */
+async function dismissMessage(page) {
+  await page.evaluate(() => document.querySelector(".toasts button")?.click());
+  await page.locator(".toast").waitFor({ state: "detached" });
+}
+
 /** A message in the corner does not cover what saves the changes. */
 async function messageAboveTheBar({ page, label }) {
   for (const [width, height] of [
@@ -636,9 +713,7 @@ async function messageAboveTheBar({ page, label }) {
     await control(page, () => button(page, "End DNSSEC waiting periods").click());
     if ((await (await gap).jsonValue()).of < 0)
       fail(`${label}, ${width} by ${height}: a message covers the pending changes`);
-    // "Dismiss", when the message did not leave by itself yet.
-    await page.evaluate(() => document.querySelector(".toasts button")?.click());
-    await page.locator(".toast").waitFor({ state: "detached" });
+    await dismissMessage(page);
   }
 }
 

@@ -1,3 +1,4 @@
+import { statusOf, type ProblemCode } from "../api/problem";
 import type { Transport } from "../api/transport";
 import type {
   Account,
@@ -71,21 +72,21 @@ const pageSize = 100;
 class Failure extends Error {
   readonly problem: Problem;
   constructor(
-    status: number,
-    code: string,
+    code: ProblemCode,
     detail: string,
     extra: Partial<Problem> = {},
     /** Seconds to wait before another attempt. */
     readonly wait?: number,
   ) {
     super(detail);
+    const status = statusOf(code);
     this.problem = { type: "about:blank", title: detail, status, code, detail, ...extra };
   }
 }
 
-const notFound = () => new Failure(404, "not_found", "Not found, or not visible to this account.");
+const notFound = () => new Failure("not_found", "Not found, or not visible to this account.");
 const invalid = (field: string, detail: string) =>
-  new Failure(422, "invalid", detail, { errors: [{ index: null, field, detail }] });
+  new Failure("invalid_request", detail, { errors: [{ index: null, field, detail }] });
 
 interface Context {
   method: string;
@@ -101,14 +102,14 @@ interface Context {
 function currentUser(): StoredUser {
   const user = state.session === null ? undefined : state.users.get(state.session);
   if (user === undefined) {
-    throw new Failure(401, "session_required", "Your session has ended. Sign in again.");
+    throw new Failure("authentication_required", "Your session has ended. Sign in again.");
   }
   return user;
 }
 
 function requireAdministrator(user: StoredUser): void {
   if (!user.administrator) {
-    throw new Failure(403, "forbidden", "Only administrators can do this.");
+    throw new Failure("forbidden", "Only administrators can do this.");
   }
 }
 
@@ -125,16 +126,16 @@ function visibleZone(user: StoredUser, name: string | undefined): StoredZone {
 
 function requireEditor(user: StoredUser, zone: StoredZone): void {
   if (roleIn(user, zone.name) === "viewer") {
-    throw new Failure(403, "forbidden", "Your role in this zone only allows reading.");
+    throw new Failure("forbidden", "Your role in this zone only allows reading.");
   }
 }
 
 function requireMatch(ctx: Context, version: number | string): void {
   if (ctx.ifMatch === null) {
-    throw new Failure(428, "version_required", "Send the version you read in If-Match.");
+    throw new Failure("version_required", "Send the version you read in If-Match.");
   }
   if (ctx.ifMatch !== `"${String(version)}"`) {
-    throw new Failure(412, "version_conflict", "It was changed after you read it.");
+    throw new Failure("version_conflict", "It was changed after you read it.");
   }
 }
 
@@ -219,12 +220,12 @@ function session(ctx: Context): Account | undefined {
   }
   const { username, password } = ctx.body as { username: string; password: string };
   if (state.failures >= 5) {
-    throw new Failure(429, "too_many_attempts", "Too many failed attempts.", {}, 900);
+    throw new Failure("too_many_attempts", "Too many failed attempts.", {}, 900);
   }
   const user = state.users.get(username.trim().toLowerCase());
   if (!user?.active || user.password !== password) {
     state.failures += 1;
-    throw new Failure(401, "invalid_credentials", "The user name or the password is wrong.");
+    throw new Failure("invalid_credentials", "The user name or the password is wrong.");
   }
   state.failures = 0;
   state.session = user.username;
@@ -262,7 +263,7 @@ function zones(ctx: Context, user: StoredUser) {
   const badName = nameError(name);
   if (badName !== undefined) throw invalid("name", badName);
   if (state.zones.has(name)) {
-    throw new Failure(409, "zone_exists", `The zone ${name} already exists.`, {
+    throw new Failure("zone_exists", `The zone ${name} already exists.`, {
       errors: [{ index: null, field: "name", detail: `The zone ${name} already exists.` }],
     });
   }
@@ -302,7 +303,7 @@ function batches(ctx: Context, user: StoredUser, zone: StoredZone) {
   requireEditor(user, zone);
   const { changes } = ctx.body as { changes: Change[] };
   if (changes.length < 1 || changes.length > 1000) {
-    throw new Failure(422, "invalid", "A batch has from 1 to 1000 changes.");
+    throw new Failure("invalid_request", "A batch has from 1 to 1000 changes.");
   }
   if (scenario.get().conflictNext) {
     scenario.set({ conflictNext: false });
@@ -314,13 +315,13 @@ function batches(ctx: Context, user: StoredUser, zone: StoredZone) {
     return [{ index, name: change.name, type: change.type, current }];
   });
   if (conflicts.length > 0) {
-    throw new Failure(412, "version_conflict", "Some records changed after you read them.", {
+    throw new Failure("version_conflict", "Some records changed after you read them.", {
       conflicts,
     });
   }
   const errors = checkZone(zone, changes);
   if (errors.length > 0) {
-    throw new Failure(422, "invalid_zone", "The zone would not be valid with these changes.", {
+    throw new Failure("invalid_zone", "The zone would not be valid with these changes.", {
       errors,
     });
   }
@@ -402,7 +403,7 @@ function restore(ctx: Context, user: StoredUser, zone: StoredZone) {
     })),
   );
   if (errors.length > 0) {
-    throw new Failure(422, "invalid_zone", errors[0]?.detail ?? "", { errors });
+    throw new Failure("invalid_zone", errors[0]?.detail ?? "", { errors });
   }
   return applyBatch(
     state,
@@ -474,7 +475,7 @@ function dnssec(ctx: Context, user: StoredUser, zone: StoredZone, action?: strin
   };
   if (!(action in allowed)) throw notFound();
   if (!allowed[action as DnssecAction]) {
-    throw new Failure(409, "wrong_state", "The zone is not in the right state for this action.");
+    throw new Failure("dnssec_wrong_state", "The zone is not in the right state for this action.");
   }
   const wait = isoAt((body.ds_ttl ?? 86400) * 1000);
   switch (action as DnssecAction) {
@@ -639,7 +640,6 @@ function users(ctx: Context, admin: StoredUser, rest: string[]) {
     ctx.method === "DELETE" || change.administrator === false || change.active === false;
   if (user.administrator && user.active && leaves && !others) {
     throw new Failure(
-      409,
       "last_administrator",
       "This is the last active administrator. Make another account an administrator first.",
     );
@@ -713,7 +713,7 @@ function servers(ctx: Context, user: StoredUser, id?: string) {
   const target = state.servers.find((s) => s.id === id);
   if (target === undefined) throw notFound();
   if (target.self) {
-    throw new Failure(409, "own_server", "A server cannot retire itself. Use another one.");
+    throw new Failure("own_server", "A server cannot retire itself. Use another one.");
   }
   requireMatch(ctx, target.version);
   state.servers = state.servers.filter((s) => s !== target);
@@ -790,18 +790,18 @@ function logPage<T extends { account: string | null }>(ctx: Context, user: Store
 function route(ctx: Context): unknown {
   const [first, second, ...rest] = ctx.path;
   if (ctx.method !== "GET" && !ctx.fromInterface) {
-    throw new Failure(403, "forged_request", "This request did not come from the interface.");
+    throw new Failure("forged_request", "This request did not come from the interface.");
   }
   if (first === "session") return session(ctx);
   const user = currentUser();
   if (first === "me") return me(ctx, user);
   if (user.must_change_password) {
-    throw new Failure(403, "password_change_required", "Change your password first.");
+    throw new Failure("password_change_required", "Change your password first.");
   }
   if (first === "status") return status();
   const { responses } = scenario.get();
   if (responses === "failing") {
-    throw new Failure(503, "storage_unavailable", "The server could not read its database.");
+    throw new Failure("storage_unavailable", "The server could not read its database.");
   }
   switch (first) {
     case "zones":

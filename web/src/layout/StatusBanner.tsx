@@ -1,4 +1,4 @@
-import { use, useLayoutEffect, useRef, type ReactNode } from "react";
+import { use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router";
 import type { Status } from "../api/types";
@@ -6,8 +6,8 @@ import { useAccount } from "../session/context";
 import { Data } from "../ui/Data";
 import { Icon } from "../ui/Icon";
 import { Time } from "../ui/Timestamp";
-import { revealNotice } from "./bars";
-import { StatusSlotContext, useStatus } from "./status";
+import { followReview, revealNotice } from "./bars";
+import { StatusSlotContext, useStatus, type StatusValue } from "./status";
 
 interface Description {
   /** What is wrong, in a sentence. */
@@ -122,20 +122,21 @@ function Folded({ what, tone, icon, summary, children }: FoldedProps) {
   );
 }
 
+function briefOf({ status, failure }: StatusValue): ReactNode {
+  if (failure === "no_answer") return "The server is not answering.";
+  if (failure === "error") return "The server could not tell its state.";
+  return status && describe(status)?.brief;
+}
+
 /**
- * The same in one line, beside what is about to be saved. The review always has it: its dialog
- * covers the notices on a narrow screen, and everywhere a screen reader does not leave it. In the
- * bar of the pending changes, only where the notices scroll with the page, and may be out of the
- * screen: the style sheet hides it there on the others.
+ * The same in one line, beside what is about to be saved: in the bar of the pending changes, only
+ * where the notices scroll with the page, and may be out of the screen. The style sheet hides it
+ * there on the others.
  */
 export function ServerState() {
-  const { status, failure } = useStatus();
-  const brief =
-    failure === "no_answer"
-      ? "The server is not answering."
-      : failure === "error"
-        ? "The server could not tell its state."
-        : status && describe(status)?.brief;
+  const current = useStatus();
+  const { status, failure } = current;
+  const brief = briefOf(current);
   if (brief === undefined) return null;
   const danger = failure !== undefined || status?.state === "isolated";
   return (
@@ -143,6 +144,33 @@ export function ServerState() {
       <Icon name={failure === undefined ? "warning" : "danger"} />
       <span>{brief}</span>
     </p>
+  );
+}
+
+/**
+ * The line in the review of what is about to be saved, which always has it: the dialog covers the
+ * notices on a narrow screen, and everywhere a screen reader does not leave it. So it also stays on
+ * the screen while the review scrolls, and what changes in it is read aloud, as in the notices:
+ * also that all is well again, for who heard that it was not.
+ */
+export function ReviewedServerState() {
+  const current = useStatus();
+  const { status } = current;
+  const wrong = briefOf(current) !== undefined;
+  const [warned, setWarned] = useState(wrong);
+  if (wrong && !warned) setWarned(true);
+  return (
+    <div role="status" className="review-state" ref={followReview}>
+      <ServerState />
+      {!wrong && warned && status && (
+        <p className="status server-state status-ok">
+          <Icon name="ok" />
+          <span>
+            <Data value={status.server} /> is synchronized.
+          </span>
+        </p>
+      )}
+    </div>
   );
 }
 

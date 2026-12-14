@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import * as transportModule from "../api/transport";
@@ -282,6 +282,145 @@ describe("zones", () => {
     );
     expect(sent).toEqual([first, second, second, second, third, fourth]);
     spy.mockRestore();
+  });
+
+  it("does not send again a reverse zone that was already there", async () => {
+    const { user } = await renderAs("admin", "/zones/new-reverse");
+    await paste(user, await field("Block of addresses"), "198.18.0.0/22");
+    await paste(user, await field("Name servers"), "ns1.example.net");
+    await paste(user, await field("Contact"), "hostmaster@example.net");
+    const { transport } = transportModule;
+    const sent: string[] = [];
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (init.method !== "POST") return transport(path, init);
+      sent.push((JSON.parse(init.body as string) as { name: string }).name.slice(0, 1));
+      // The answer about the second one is lost, and then the third one is refused.
+      if (sent.length === 4) {
+        const body = { title: "Stopped", code: "storage_unavailable" };
+        return Response.json(body, { status: 503 });
+      }
+      const response = await transport(path, init);
+      return sent.length === 2 ? new Response("<html></html>", { status: 504 }) : response;
+    });
+    await user.click(await button("Create 4 zones"));
+    await screen.findByText("It may have been done");
+    await user.click(await button("Create 4 zones"));
+    await screen.findByText("Already there: 1.18.198.in-addr.arpa.");
+    expect(screen.getByText("Not created: 2.18.198.in-addr.arpa.")).toBeDefined();
+    await user.click(await button("Create 4 zones"));
+    await screen.findByText("3 zones created, 1 already there.");
+    expect(sent.join("")).toBe("0112" + "23");
+  });
+});
+
+describe("a filter", () => {
+  it("is in the field at once, and in the address when it stops changing", async () => {
+    const { router } = await renderAs("editor", "/zones/example.net?type=A");
+    const name = await screen.findByLabelText<HTMLInputElement>("Name");
+    const moves = vi.fn();
+    router.subscribe(moves);
+    // No time passes between one letter and the next: not even a timer that is late can run.
+    for (const text of ["a", "ap", "api"]) {
+      fireEvent.change(name, { target: { value: text } });
+      expect(name.value).toBe(text);
+      await act(() => Promise.resolve());
+    }
+    expect(moves).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?type=A&name=api");
+    });
+    await screen.findByText("1 in total.");
+    expect(name.value).toBe("api");
+  });
+
+  it("follows the address when somebody else changes it", async () => {
+    const { user, router } = await renderAs("admin", "/zones?search=corp");
+    const search = await screen.findByLabelText<HTMLInputElement>("Find a zone");
+    expect(search.value).toBe("corp");
+    await user.clear(search);
+    await paste(user, search, "example.org");
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?search=example.org");
+    });
+    for (const text of ["corp", "example.org", ""]) {
+      await act(() => router.navigate(`/zones?search=${text}`));
+      expect(search.value).toBe(text);
+    }
+    await screen.findByRole("link", { name: "example.com" });
+  });
+
+  it("follows the address also when it goes back before the page is drawn", async () => {
+    const { user, router } = await renderAs("admin", "/zones?search=corp");
+    const search = await screen.findByLabelText<HTMLInputElement>("Find a zone");
+    const back = vi.fn(() => router.navigate("/zones?search=corp"));
+    router.subscribe(({ location }) => {
+      if (location.search === "?search=example.org") void back();
+    });
+    await user.clear(search);
+    await paste(user, search, "example.org");
+    await waitFor(() => {
+      expect(back).toHaveBeenCalledOnce();
+    });
+    await waitFor(() => {
+      expect(search.value).toBe("corp");
+    });
+    expect(router.state.location.search).toBe("?search=corp");
+  });
+});
+
+it("reads the accounts again when the answer about a new one is lost", async () => {
+  const { user } = await renderAs("admin", "/users");
+  await user.click(await button("New account"));
+  const form = await inDialog();
+  await paste(user, form.getByLabelText("User name"), "grace");
+  await paste(user, form.getByLabelText("Temporary password"), "a temporary phrase");
+  scenario.set({ loseNext: true });
+  await user.click(form.getByRole("button", { name: "Create account" }));
+  await form.findByText("It may have been done");
+  // On the list, behind the form.
+  await screen.findByRole("link", { name: "grace", hidden: true });
+});
+
+/** What somebody who sees only the form, as on a phone, has to know. */
+describe.each([
+  ["token", "/account", "New token", "Create token", "Revoke"],
+  ["key", "/zones/example.net/tsig-keys", "New key", "Create key", "Delete"],
+])("the form of a new %s whose answer is lost", (what, path, opener, create, remove) => {
+  it.each([true, false])("says whether it is on the list: %s", async (made) => {
+    const { user } = await renderAs("editor", path);
+    await user.click(await button(opener));
+    const form = await inDialog();
+    await paste(user, form.getByLabelText("Name"), "lego");
+    if (what === "token") await paste(user, form.getByLabelText("Zone names"), "example.net");
+    const { transport } = transportModule;
+    const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (asked, init) => {
+      if (init.method !== "POST") return transport(asked, init);
+      if (made) await transport(asked, init);
+      throw new TypeError("Failed to fetch");
+    });
+    await user.click(form.getByRole("button", { name: create }));
+    const found = new RegExp(`^The list has the ${what} lego, created on 20`);
+    const missing = `The list, read again, has no ${what} lego.`;
+    const says = (text: string | RegExp) =>
+      waitFor(() => {
+        const texts = [...form.getByRole("alert").querySelectorAll("p")].map((p) => p.textContent);
+        expect(texts).toContainEqual(typeof text === "string" ? text : expect.stringMatching(text));
+      });
+    await says(made ? found : missing);
+    // The list itself, behind the form.
+    const row = () => screen.queryByRole("button", { name: `${remove} lego`, hidden: true });
+    expect(row() !== null).toBe(made);
+    expect(form.getByLabelText<HTMLInputElement>("Name").value).toBe("lego");
+    spy.mockRestore();
+    if (made) return;
+
+    // Somebody may look again later: what was slow may be done by then.
+    scenario.set({ responses: "failing" });
+    await user.click(form.getByRole("button", { name: "Read what is there now" }));
+    await says(/^The list could not be read again: The server could not read its database/);
+    scenario.set({ responses: "normal" });
+    await user.click(form.getByRole("button", { name: "Read what is there now" }));
+    await says(missing);
   });
 });
 

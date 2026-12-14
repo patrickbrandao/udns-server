@@ -118,6 +118,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   over what is there: changes already saved leave the pending ones, and each reverse zone has its own result. The review
   of the changes always says that the server is isolated or late, also when it covers the notices, and a new notice is
   brought to the screen when another one is open.
+- Web interface: the review of the changes keeps the state of the server on the screen while it scrolls, and a screen
+  reader says when it changes. Only an error with a code of the contract says that nothing was saved, and a redirection
+  of a proxy is never followed. The form of a token or of a key whose answer was lost says whether it is on the list. A
+  filter no longer loses letters typed while a long list is drawn, and a change that was never sent is no longer said
+  to be already saved.
 - Protection against DNS messages made to take long to read: a limit of work proportional to the length of the message,
   which no message that follows the RFCs reaches, however its names are compressed, and a check of the header that
   refuses early the queries that no client sends. `docs/dns.md` has the rules.

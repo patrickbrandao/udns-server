@@ -1,6 +1,5 @@
 import { Link, useSearchParams } from "react-router";
 import { api } from "../api/client";
-import { useDebounced } from "../hooks/useDebounced";
 import { usePages } from "../hooks/usePages";
 import { Page } from "../layout/Page";
 import { useAccount } from "../session/context";
@@ -8,7 +7,7 @@ import { PagesView } from "../ui/Async";
 import { Badge } from "../ui/Badge";
 import { Data } from "../ui/Data";
 import { DnssecBadge } from "../ui/DnssecBadge";
-import { TextField } from "../ui/fields";
+import { SearchField } from "../ui/SearchField";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
 import { keyOf } from "../untrusted";
@@ -17,12 +16,9 @@ import { zonePath } from "./zone/path";
 /** Zones the account can see, with search. */
 export function ZonesPage() {
   const { administrator } = useAccount();
-  const [params, setParams] = useSearchParams();
+  const [params] = useSearchParams();
   const search = params.get("search") ?? "";
-  const settled = useDebounced(search);
-  const pages = usePages(`zones/${settled}`, (cursor, signal) =>
-    api.zones(settled, cursor, signal),
-  );
+  const pages = usePages(`zones/${search}`, (cursor, signal) => api.zones(search, cursor, signal));
 
   return (
     <Page
@@ -41,26 +37,17 @@ export function ZonesPage() {
       }
     >
       <div className="toolbar" role="search">
-        <TextField
-          code
-          type="search"
-          label="Find a zone"
-          placeholder="Part of the name"
-          value={search}
-          onChange={(value) => {
-            setParams(value === "" ? {} : { search: value }, { replace: true });
-          }}
-        />
+        <SearchField code param="search" label="Find a zone" placeholder="Part of the name" />
       </div>
       <PagesView
         what="zones"
         pages={pages}
         empty={
-          settled !== "" ? (
+          search !== "" ? (
             <p>
               No zone has{" "}
               <code>
-                <Data value={settled} />
+                <Data value={search} />
               </code>{" "}
               in its name.
             </p>

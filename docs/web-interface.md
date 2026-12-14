@@ -50,8 +50,9 @@ leave to the page at least 40% of the height of the screen, and never less than 
 When they would leave less, as on a small phone with several notices and a change that waits, or on a page enlarged to
 400%, they scroll with the page: the notices are at its top and the bar is at its end. There the bar says in one line
 that the server is isolated or that its data is late. The review of the changes before they are saved, which covers the
-notices on a narrow screen, always says it. A notice that comes while you have something open in the others is brought
-to the screen.
+notices on a narrow screen, always says it: the line stays on the screen while a long review scrolls, also beside
+**Save**, and a screen reader says what changes in it. A notice that comes while you have something open in the others
+is brought to the screen.
 
 ### When something goes wrong
 
@@ -61,9 +62,10 @@ longer than 1000 characters is cut, and of a long list of errors only the first 
 the server refuses because there were too many requests, the message says when to try again, if the server told it.
 
 A change may be made although its answer never comes: the connection falls, a proxy answers that the server did not (502
-or 504), or what comes cannot be read. Then the page says that it may have been done, and not that it was or that it was
-not. Only an error of the API itself, or a browser without any connection, says that nothing was done. What you typed
-stays, and you do not have to reload the page:
+or 504) or sends the request to another address, what comes cannot be read, or the disk of the server fails just as the
+change is confirmed. Then the page says that it may have been done, and not that it was or that it was not. Only an
+error whose code is in the contract of the API as one that did nothing, or a browser without any connection, says that
+nothing was done. What you typed stays, and you do not have to reload the page:
 
 - **Try again.** The server refuses a change to something that is not as you read it, so what was already done is not
   done over what is there. Records that are already as you sent them leave the pending changes, and the page says that
@@ -71,8 +73,9 @@ stays, and you do not have to reload the page:
 - **Read what is there now**, where the page offers it, or close the question: the page reads it again.
 - A zone or an account that was created is refused as one that already exists. Of several reverse zones, the page says
   which ones were created, which one may have been and how many were not sent, and goes on from there.
-- The secret of an API token or of a TSIG key created in that way is lost. Remove the token or the key, if it is on the
-  list, and create another one.
+- The secret of an API token or of a TSIG key created in that way is lost. The form says whether the token or the key is
+  on the list, without being closed, and **Read what is there now** looks again. Create another one with another name,
+  and then remove the one that is there.
 
 If a page cannot be shown at all, the menu, the notices and the pending changes of the zone stay, and **Try again**
 draws it once more.
@@ -160,8 +163,9 @@ also follows the main flows, with some of their errors. It fails on:
 - horizontal scrolling;
 - notices and a bar of pending changes that leave the screen when there is room for them, or that stay when there is
   not, tried on eight screens from 320 by 200 to 360 by 800 pixels, or a message in the corner over that bar;
-- a review of the changes that does not show the state of the server, tried on seven screens from 360 by 400 to 1280 by
-  800 pixels, or a new notice that comes out of the screen because another one is open;
+- a review of 12 changes that does not show the state of the server when it opens, and at each press of Tab until the
+  focus gets to **Save**, tried on seven screens from 360 by 400 to 1280 by 800 pixels, or a new notice that comes out
+  of the screen because another one is open;
 - a control that the Tab key does not reach, whose focus cannot be seen, or that something covers while it has it;
 - a time without UTC beside it;
 - an action that is missing for who has it, or that the API would refuse to who sees it;
@@ -176,7 +180,9 @@ A new page needs two declarations: who may open it, in `web/src/routes.tsx`, wit
 offers to each person, in `web/scripts/browser/screens.mjs`, without which the browser test fails.
 
 In the unit tests, `paste` of `web/src/test/render.tsx` fills a field at once. Typing key by key draws the page again at
-each one, which takes most of the time of a long test on a busy machine: keep it for tests about typing.
+each one, which takes most of the time of a long test on a busy machine: keep it for tests about typing. `findBy` and
+`waitFor` give up after 120 steps of 50 ms that the process had the time to take, and not by the clock: 6 seconds alone
+on the machine, and longer when it is busy. `web/src/test/setup.ts` says why.
 
 ### Text from other people
 
@@ -225,9 +231,19 @@ The type of an answer is only a promise until somebody checks it. `web/src/api/s
 check of its answer. One that does not pass it, such as `null`, a list without `items` or an empty answer where a list
 is expected, becomes the error `foreign_answer`. A request that is not a `GET` and changes nothing says so with
 `harmless`; every other one is a change, and its error says in `uncertain` whether it may have been made. That is so for
-every answer that is not a problem of the API: no answer, 502 and 504, and an error without a `code`. A page shows the
-error of a change with `<ChangeError>`, which needs to know how to find out what became of it, and
+every answer that is not a problem of the API that did nothing: no answer, a redirection, which is never followed, and
+an error whose `code` is not in the contract, comes with another status than there, or is `result_unknown`. A page shows
+the error of a change with `<ChangeError>`, which needs to know how to find out what became of it, and
 `web/src/changes.test.tsx` tries every change of `client.ts` without an answer: a new one fails there until it is added.
+
+The codes are in `web/src/api/problem-codes.json`, with the status of each one and what became of the request. They come
+from `x-problem-codes`, in `openapi.yaml`, and a Go test fails when they are not the same. After a change to them, and
+`make contract-write`, this writes the file:
+
+```console
+$ go test ./web -run TestProblemCodes -update-problem-codes
+```
+
 The compiler refuses a check that forgets a field. An instant is accepted only as RFC 3339 writes it, with its time
 zone, as in `2026-12-13T10:00:00Z` or `2026-12-13T07:00:00.5-03:00`, whatever else the browser would understand. What
 the interface does not know, besides the fields that it needs, is ignored.

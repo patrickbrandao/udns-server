@@ -1,7 +1,7 @@
 import { ApiError, errorMessage, mayBeDone } from "../../api/client";
 import type { Conflict, ProblemItem } from "../../api/types";
 import { useExtras } from "../../layout/extras";
-import { ServerState } from "../../layout/StatusBanner";
+import { ReviewedServerState } from "../../layout/StatusBanner";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
@@ -9,18 +9,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Diff, Value } from "../../ui/Diff";
 import { Notice } from "../../ui/Notice";
 import { plain } from "../../untrusted";
-import { draftKey, type Draft, type Drafts } from "./drafts";
-
-/** Why the last attempt to save failed, tied to the changes it was about. */
-export interface SaveFailure {
-  error: unknown;
-  /** Keys of the changes sent, in order: the API answers by position. */
-  keys: string[];
-  /** The attempt before this one ended without anybody saying whether they were saved. */
-  unsure: boolean;
-  /** How many of them the server already had, since that attempt: they are not pending anymore. */
-  there: number;
-}
+import { draftKey, type Draft, type Drafts, type SaveFailure } from "./drafts";
 
 function problemsOf(failure: SaveFailure | undefined, key: string): ProblemItem[] {
   if (!(failure?.error instanceof ApiError)) return [];
@@ -57,7 +46,6 @@ export function reactivated(draft: Draft): string[] {
 
 interface ReviewDialogProps {
   drafts: Drafts;
-  failure: SaveFailure | undefined;
   saving: boolean;
   onEdit: (draft: Draft) => void;
   onSave: () => void;
@@ -65,15 +53,8 @@ interface ReviewDialogProps {
 }
 
 /** Every pending change before it is saved, and what to do when the save was refused. */
-export function ReviewDialog({
-  drafts,
-  failure,
-  saving,
-  onEdit,
-  onSave,
-  onClose,
-}: ReviewDialogProps) {
-  const { list } = drafts;
+export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: ReviewDialogProps) {
+  const { list, failure } = drafts;
   const extras = useExtras();
   const open = list.filter((d) => openConflict(failure, d) !== undefined).length;
   const general =
@@ -83,7 +64,7 @@ export function ReviewDialog({
 
   return (
     <Dialog title="Review pending changes" onClose={onClose} wide>
-      <ServerState />
+      <ReviewedServerState />
       {extras.review}
       {failure !== undefined && !hasConflicts(failure) && (
         <Notice tone="danger" alert title={titleOf(failure)}>

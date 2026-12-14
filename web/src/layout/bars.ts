@@ -10,7 +10,7 @@
  * line with the state of the server, which appears when they scroll, is outside the bar.
  */
 
-type Part = "limit" | "notices" | "pending" | "message";
+type Part = "limit" | "notices" | "pending" | "message" | "review";
 
 const parts = new Map<Part, HTMLElement>();
 let observer: ResizeObserver | undefined;
@@ -46,6 +46,7 @@ function arrange(): void {
   set("--notices-height", fixed ? Math.min(whole, most) : 0);
   set("--pending-height", fixed ? pending : 0);
   set("--message-height", heightOf(parts.get("message")));
+  set("--review-state-height", heightOf(parts.get("review")));
 }
 
 /** A `ref` that follows the height of this part while it is on the page. */
@@ -73,6 +74,8 @@ export const followNotices = follow("notices");
 export const followPending = follow("pending");
 /** The message in the corner, which goes above the bar. */
 export const followMessage = follow("message");
+/** The state of the server in the review of the changes, which scrolls below it. */
+export const followReview = follow("review");
 
 /**
  * Scrolls the notices to one of them that has just come, when it is out of their part of the

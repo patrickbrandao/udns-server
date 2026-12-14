@@ -276,7 +276,7 @@ describe("DNSSEC", () => {
       return state;
     };
 
-    expect((await failure(act("roll-key"))).code).toBe("wrong_state");
+    expect((await failure(act("roll-key"))).code).toBe("dnssec_wrong_state");
     expect(await act("enable")).toMatchObject({ state: "awaiting_ds", denial: "nsec3" });
     expect((await act("confirm-ds")).state).toBe("active");
     const before = state.keys[0]?.key_tag;

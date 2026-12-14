@@ -381,9 +381,24 @@ body {
   margin-top: 0.125rem;
 }
 
-.dialog > .status {
+.dialog > .status,
+.review-state > .status {
   max-width: none;
   padding-inline: var(--space-3);
+}
+
+/*
+ * One line, over what scrolls in the review: it is there when the focus gets to what saves. A
+ * control that gets the focus is not left behind it.
+ */
+.review-state {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.modal:has(.review-state) {
+  scroll-padding-top: calc(var(--review-state-height, 0px) + 0.5rem);
 }
 
 .status a {
@@ -423,6 +438,11 @@ summary.status {
 .status-danger {
   background: var(--color-danger-bg);
   color: var(--color-danger);
+}
+
+.status-ok {
+  background: var(--color-ok-bg);
+  color: var(--color-ok);
 }
 
 /* Page parts */

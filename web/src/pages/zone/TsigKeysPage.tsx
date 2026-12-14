@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, fieldError } from "../../api/client";
 import type { CreatedTsigKey, TsigKey } from "../../api/types";
 import { unsureOf, useAction } from "../../hooks/useAction";
-import { usePages } from "../../hooks/usePages";
+import { usePages, type Pages } from "../../hooks/usePages";
 import { ChangeError, PagesView } from "../../ui/Async";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
@@ -11,6 +11,7 @@ import { Dialog } from "../../ui/Dialog";
 import { endOfDay, expiryHint } from "../../ui/expiry";
 import { Checkbox, SelectField, TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
+import { OnTheList } from "../../ui/OnTheList";
 import { useUnsaved } from "../../ui/unsaved";
 import { SecretDialog } from "../../ui/SecretDialog";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
@@ -88,7 +89,7 @@ export function TsigKeysPage() {
           onClose={() => {
             setCreating(false);
           }}
-          onUnsure={pages.reload}
+          pages={pages}
           onCreated={(key) => {
             setCreating(false);
             setCreated(key);
@@ -166,12 +167,13 @@ interface NewKeyDialogProps {
   zone: Untrusted;
   onCreated: (key: CreatedTsigKey) => void;
   onClose: () => void;
-  /** The key may be on the list now. */
-  onUnsure: () => void;
+  /** The list where it will be. */
+  pages: Pages<TsigKey>;
 }
 
-function NewKeyDialog({ zone, onCreated, onClose, onUnsure }: NewKeyDialogProps) {
+function NewKeyDialog({ zone, onCreated, onClose, pages }: NewKeyDialogProps) {
   const [name, setName] = useState("");
+  const [sent, setSent] = useState("");
   const [algorithm, setAlgorithm] = useState<TsigKey["algorithm"]>("hmac-sha256");
   const [acmeOnly, setAcmeOnly] = useState(true);
   const [acmeName, setAcmeName] = useState("");
@@ -183,17 +185,19 @@ function NewKeyDialog({ zone, onCreated, onClose, onUnsure }: NewKeyDialogProps)
     guard(onClose);
   };
   const create = useAction(async () => {
+    const label = name.trim();
     const below = acmeName.trim();
+    setSent(label);
     onCreated(
       await unsureOf(
         api.createTsigKey(zone, {
-          name: name.trim(),
+          name: label,
           algorithm,
           acme_only: acmeOnly,
           acme_name: acmeOnly && below !== "" ? below : null,
           expires_at: endOfDay(expires),
         }),
-        onUnsure,
+        pages.reload,
       ),
     );
   });
@@ -245,7 +249,8 @@ function NewKeyDialog({ zone, onCreated, onClose, onUnsure }: NewKeyDialogProps)
           title="Could not create the key"
           change={create}
           known={nameProblem !== undefined}
-          advice="Close this to see the list, which was read again."
+          advice={<OnTheList what="key" name={sent} pages={pages} />}
+          onRead={pages.reload}
         />
         <div className="dialog-actions">
           <Button onPress={close}>Cancel</Button>

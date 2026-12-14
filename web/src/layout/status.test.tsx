@@ -1,4 +1,4 @@
-import { act, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import * as transportModule from "../api/transport";
 import { scenario } from "../mock/scenario";
@@ -156,6 +156,33 @@ describe("state of the server", () => {
     const line = (await within(bar).findByText(text)).closest(".server-state");
     expect(line?.classList.contains(tones.danger)).toBe(true);
     expect(line?.classList.contains(tones.warning)).toBe(false);
+  });
+
+  it("is read aloud when it changes while somebody reviews the changes", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await screen.findByRole("button", { name: "Delete www AAAA" }));
+    await user.click(screen.getByRole("button", { name: "Review" }));
+    const review = within(await screen.findByRole("dialog", { name: "Review pending changes" }));
+    // A screen reader reads what comes into a region that was already there. The one at the top of
+    // the page is not for who is in the dialog.
+    const region = review.getByRole("status");
+    expect(region.textContent).toBe("");
+    const states = {
+      isolated: "ns1 is isolated.",
+      delayed: "ns1 is delayed.",
+      synchronized: "ns1 is synchronized.",
+      partial: "ns1 reaches 2 of 3 servers.",
+    } as const;
+    for (const [server, text] of Object.entries(states)) {
+      fireEvent.change(screen.getByLabelText("State of this server"), {
+        target: { value: server },
+      });
+      await waitFor(() => {
+        expect(region.textContent).toBe(text);
+      });
+      expect(review.getByRole("status")).toBe(region);
+      expect(region.querySelectorAll(".status-ok")).toHaveLength(server === "synchronized" ? 1 : 0);
+    }
   });
 
   it("keeps the notice of the server above the header, with what it means folded", async () => {

@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { api, fieldError } from "../api/client";
 import type { CreatedToken, NewToken, Role, Token } from "../api/types";
 import { unsureOf, useAction } from "../hooks/useAction";
-import { usePages } from "../hooks/usePages";
+import { usePages, type Pages } from "../hooks/usePages";
 import { Page } from "../layout/Page";
 import { useAccount } from "../session/context";
 import { ChangeError, PagesView } from "../ui/Async";
@@ -15,6 +15,7 @@ import { Dialog } from "../ui/Dialog";
 import { endOfDay, expiryHint } from "../ui/expiry";
 import { Radios, SelectField, TextAreaField, TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
+import { OnTheList } from "../ui/OnTheList";
 import { useUnsaved } from "../ui/unsaved";
 import { SecretDialog } from "../ui/SecretDialog";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
@@ -125,7 +126,7 @@ export function AccountPage() {
           onClose={() => {
             setCreating(false);
           }}
-          onUnsure={pages.reload}
+          pages={pages}
           onCreated={(token) => {
             setCreating(false);
             setCreated(token);
@@ -189,11 +190,11 @@ const roles: Record<Role, string> = {
 interface NewTokenDialogProps {
   onCreated: (token: CreatedToken) => void;
   onClose: () => void;
-  /** The token may be on the list now. */
-  onUnsure: () => void;
+  /** The list where it will be. */
+  pages: Pages<Token>;
 }
 
-function NewTokenDialog({ onCreated, onClose, onUnsure }: NewTokenDialogProps) {
+function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
   const { administrator } = useAccount();
   // The first page is enough to know what the account may do: only the role matters here.
   const own = usePages("own-zones", (cursor, signal) => api.zones("", cursor, signal));
@@ -205,6 +206,7 @@ function NewTokenDialog({ onCreated, onClose, onUnsure }: NewTokenDialogProps) {
       : ["viewer"];
 
   const [name, setName] = useState("");
+  const [sent, setSent] = useState("");
   const [role, setRole] = useState<Role>("viewer");
   const [scope, setScope] = useState("some");
   const [zones, setZones] = useState("");
@@ -231,7 +233,8 @@ function NewTokenDialog({ onCreated, onClose, onUnsure }: NewTokenDialogProps) {
       acme_name: acme && below !== "" ? below : null,
       expires_at: endOfDay(expires),
     };
-    onCreated(await unsureOf(api.createToken(token), onUnsure));
+    setSent(token.name);
+    onCreated(await unsureOf(api.createToken(token), pages.reload));
   });
   const problem = (field: string) => fieldError(create.error, field);
   const known = ["name", "role", "zones"].some((f) => problem(f) !== undefined);
@@ -305,7 +308,8 @@ function NewTokenDialog({ onCreated, onClose, onUnsure }: NewTokenDialogProps) {
           title="Could not create the token"
           change={create}
           known={known}
-          advice="Close this to see the list, which was read again."
+          advice={<OnTheList what="token" name={sent} pages={pages} />}
+          onRead={pages.reload}
         />
         <div className="dialog-actions">
           <Button onPress={close}>Cancel</Button>

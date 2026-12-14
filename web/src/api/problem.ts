@@ -1,4 +1,5 @@
 import { untrusted, type Untrusted } from "../untrusted";
+import codes from "./problem-codes.json";
 import { isNumber, isObject, isRRset, isText } from "./shapes";
 import type { Conflict, Problem, ProblemItem } from "./types";
 
@@ -11,7 +12,33 @@ import type { Conflict, Problem, ProblemItem } from "./types";
 const longest = 1000;
 
 /** The code of an error that does not have one. */
-export const unknownCode = "unknown";
+const unknownCode = "unknown";
+
+/**
+ * A code of `x-problem-codes`, in openapi.yaml. Each one has one status, and says whether the
+ * request did nothing. TestProblemCodes, in web/problemcodes_test.go, compares the file with the
+ * contract, and writes it.
+ */
+export type ProblemCode = keyof typeof codes;
+
+/** The status that the API gives with each code. */
+export const statusOf = (code: ProblemCode): number => codes[code].status;
+
+const isCode = (code: string): code is ProblemCode => Object.hasOwn(codes, code);
+
+/** Whether it is this problem of the API, and not one of somebody else with the same code. */
+export function isProblem({ code, status }: Problem, wanted: ProblemCode): boolean {
+  return code === wanted && status === statusOf(wanted);
+}
+
+/**
+ * Whether it is sure that the request did nothing. Only the contract says that, code by code: a
+ * code that is not there may be of who is in the middle, or of another version of the server.
+ */
+export function nothingDone(problem: Problem): boolean {
+  const { code } = problem;
+  return isCode(code) && isProblem(problem, code) && codes[code].done === "nothing";
+}
 
 /** The most errors about the parts of a request that are read. */
 const most = 100;

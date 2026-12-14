@@ -1,5 +1,5 @@
 import { addressPart, joined, plain, untrusted, type AnyText, type Untrusted } from "../untrusted";
-import { readProblem, readRetry, unknownCode } from "./problem";
+import { isProblem, nothingDone, readProblem, readRetry } from "./problem";
 import * as shapes from "./shapes";
 import { transport } from "./transport";
 import type {
@@ -24,6 +24,8 @@ import type {
 interface ErrorFacts {
   retry?: string | undefined;
   uncertain?: boolean;
+  /** What is known of the change, when it is not what the problem says. */
+  result?: string | undefined;
 }
 
 /** An answer of the API other than success, or no answer at all (status 0). */
@@ -33,13 +35,16 @@ export class ApiError extends Error {
   readonly retry: string | undefined;
   /** Nobody who knows said whether the change that was asked was made. */
   readonly uncertain: boolean;
+  /** What to say of that, besides the problem. */
+  readonly result: string | undefined;
 
-  constructor(problem: Problem, { retry, uncertain = false }: ErrorFacts = {}) {
+  constructor(problem: Problem, { retry, uncertain = false, result }: ErrorFacts = {}) {
     super(plain(problem.detail ?? problem.title));
     this.name = "ApiError";
     this.problem = problem;
     this.retry = retry;
     this.uncertain = uncertain;
+    this.result = result;
   }
 
   get status(): number {
@@ -63,8 +68,11 @@ export function mayBeDone(error: unknown): boolean {
 /** Text to show for any error. */
 export function errorMessage(error: unknown): Untrusted {
   if (!(error instanceof ApiError)) return untrusted("An unexpected error stopped this request.");
-  const text = error.problem.detail ?? error.problem.title;
-  return error.retry === undefined ? text : joined`${text} ${error.retry}`;
+  const { problem, result, retry } = error;
+  return [result, retry].reduce<Untrusted>(
+    (text, more) => (more === undefined ? text : joined`${text} ${more}`),
+    problem.detail ?? problem.title,
+  );
 }
 
 /** Message of the first error of a 422 about the given field. */
@@ -144,6 +152,25 @@ function isOffline(): boolean {
   );
 }
 
+/**
+ * Who answered wants the request sent to another address. The API never asks for that: it is a
+ * proxy, as one with a sign-in page of its own. The request does not follow: most redirections turn
+ * a change into a GET, whose answer may look like the one of a change that was made.
+ */
+function redirected(change: Asked): ApiError {
+  const who =
+    "What answered is not the API of this server: it sent this request to another address.";
+  return ownError(
+    0,
+    "redirected",
+    "Sent to another address",
+    change === undefined
+      ? `${who} If there is a proxy on the way, check it, and try again.`
+      : `${who} ${unknownResult(change.secret)}`,
+    { uncertain: change !== undefined },
+  );
+}
+
 /** Nothing answered. */
 function noAnswer(change: Asked, left: boolean): ApiError {
   if (!left) {
@@ -164,9 +191,6 @@ function noAnswer(change: Asked, left: boolean): ApiError {
     { uncertain: change !== undefined },
   );
 }
-
-/** The statuses of who is in the middle and got no good answer from the server. */
-const gateway = [502, 504];
 
 /**
  * Proof that a change comes from this interface (specs/010). A page of another site cannot
@@ -189,6 +213,8 @@ function prepare(method: string, { body, version, signal }: Options): RequestIni
       method,
       headers,
       credentials: "same-origin",
+      // Not followed: the answer says only that there was one.
+      redirect: "manual",
       body: body === undefined ? null : JSON.stringify(body),
       signal: signal ?? null,
     };
@@ -221,6 +247,7 @@ async function call<T>(
     if (signal?.aborted) throw error;
     throw noAnswer(change, !(offline && isOffline()));
   }
+  if (response.type === "opaqueredirect" || response.redirected) throw redirected(change);
   let body: unknown;
   if (response.status !== 204) {
     try {
@@ -236,12 +263,14 @@ async function call<T>(
   }
   const problem = readProblem(body, response.status);
   if (problem === undefined) throw foreignAnswer(response, change);
-  if (problem.status === 401 && problem.code === "session_required") onUnauthorized?.();
-  // Others describe their errors in this way too. The ones of the API have a code (specs/009).
-  const known = problem.code !== unknownCode && !gateway.includes(problem.status);
+  // Others describe their errors in this way too. Only the API has these codes, each with its status,
+  // and only the contract says which of them mean that nothing was done.
+  if (isProblem(problem, "authentication_required")) onUnauthorized?.();
+  const uncertain = change !== undefined && !nothingDone(problem);
   throw new ApiError(problem, {
     retry: readRetry(response.headers),
-    uncertain: change !== undefined && !known,
+    uncertain,
+    result: uncertain ? unknownResult(change.secret) : undefined,
   });
 }
 

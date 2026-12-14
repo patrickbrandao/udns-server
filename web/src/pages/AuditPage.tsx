@@ -1,31 +1,21 @@
 import { useSearchParams } from "react-router";
 import { api } from "../api/client";
-import { useDebounced } from "../hooks/useDebounced";
 import { usePages } from "../hooks/usePages";
 import { PagesView } from "../ui/Async";
 import { Badge } from "../ui/Badge";
 import { Data } from "../ui/Data";
-import { TextField } from "../ui/fields";
+import { SearchField } from "../ui/SearchField";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
 
 function useAccountFilter() {
-  const [params, setParams] = useSearchParams();
-  const account = params.get("account") ?? "";
+  const [params] = useSearchParams();
   const field = (
     <div className="toolbar" role="search">
-      <TextField
-        type="search"
-        label="Account"
-        placeholder="Part of the user name"
-        value={account}
-        onChange={(value) => {
-          setParams(value === "" ? {} : { account: value }, { replace: true });
-        }}
-      />
+      <SearchField param="account" label="Account" placeholder="Part of the user name" />
     </div>
   );
-  return { account: useDebounced(account.trim()), field };
+  return { account: (params.get("account") ?? "").trim(), field };
 }
 
 const nothing = (account: string) => (

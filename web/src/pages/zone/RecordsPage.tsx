@@ -5,7 +5,6 @@ import type { RRset } from "../../api/types";
 import { displayName } from "../../dns/names";
 import { describeTtl, recordTypes, ttlError } from "../../dns/records";
 import { useAction } from "../../hooks/useAction";
-import { useDebounced } from "../../hooks/useDebounced";
 import { usePages } from "../../hooks/usePages";
 import { PagesView } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
@@ -17,19 +16,14 @@ import { Checkbox, SelectField, TextField } from "../../ui/fields";
 import { followPending } from "../../layout/bars";
 import { ServerState } from "../../layout/StatusBanner";
 import { useNotify } from "../../ui/notifications";
+import { SearchField } from "../../ui/SearchField";
 import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { keyOf, plain, raw, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
 import { draftKey, isThere, toChange, type Draft } from "./drafts";
 import { RecordDialog } from "./RecordDialog";
-import {
-  ChangeBadge,
-  openConflict,
-  reactivated,
-  ReviewDialog,
-  type SaveFailure,
-} from "./ReviewDialog";
+import { ChangeBadge, openConflict, reactivated, ReviewDialog } from "./ReviewDialog";
 
 /** Whether the API accepts deleting the set: a zone always keeps its SOA and NS records. */
 function canDelete(set: { name: Untrusted; type: string }): boolean {
@@ -41,26 +35,21 @@ export function RecordsPage() {
   const { zone, reload, drafts, discardDrafts, canEdit } = useZone();
   const notify = useNotify();
   const [params, setParams] = useSearchParams();
-  const name = params.get("name") ?? "";
+  const name = (params.get("name") ?? "").trim();
   const type = params.get("type") ?? "";
   const inactive = params.get("inactive") === "true";
-  const settledName = useDebounced(name.trim());
   const pages = usePages(
-    `rrsets/${keyOf(zone.name)}/${type}/${String(inactive)}/${settledName}`,
-    (cursor, signal) =>
-      api.rrsets(zone.name, { name: settledName, type, inactive }, cursor, signal),
+    `rrsets/${keyOf(zone.name)}/${type}/${String(inactive)}/${name}`,
+    (cursor, signal) => api.rrsets(zone.name, { name, type, inactive }, cursor, signal),
   );
 
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [editing, setEditing] = useState<{ draft: Draft | undefined }>();
   const [reviewing, setReviewing] = useState(false);
   const [bulkTtl, setBulkTtl] = useState(false);
-  const [failure, setFailure] = useState<SaveFailure>();
 
   const saved = (text: string) => {
     drafts.clear();
-    drafts.setUnsure(false);
-    setFailure(undefined);
     setReviewing(false);
     setSelected(new Set());
     notify(text);
@@ -70,29 +59,28 @@ export function RecordsPage() {
   const save = useAction(async () => {
     const sent = drafts.list;
     const keys = sent.map(draftKey);
-    const { unsure } = drafts;
     try {
       await api.saveBatch(zone.name, sent.map(toChange));
     } catch (error) {
       const conflicts = error instanceof ApiError ? (error.problem.conflicts ?? []) : [];
       // The versions say that the sets changed. The ones with the value that was sent before,
       // without an answer, are not in conflict with anybody: there is nothing left to save.
-      const there = !unsure
-        ? []
-        : sent.filter((draft) => {
-            const conflict = conflicts.find((c) => draftKey(c) === draftKey(draft));
-            return conflict !== undefined && isThere(conflict.current, draft);
-          });
+      const there = sent.filter((draft) => {
+        if (!drafts.unsure.has(draftKey(draft))) return false;
+        const conflict = conflicts.find((c) => draftKey(c) === draftKey(draft));
+        return conflict !== undefined && isThere(conflict.current, draft);
+      });
       if (there.length > 0 && there.length === sent.length) {
         saved(there.length === 1 ? "The change was already saved." : "They were already saved.");
         return;
       }
       drafts.remove(...there.map(draftKey));
-      setFailure({ error, keys, unsure, there: there.length });
+      const unsure = keys.some((key) => drafts.unsure.has(key));
+      drafts.setFailure({ error, keys, unsure, there: there.length });
       setReviewing(true);
-      if (conflicts.length > 0) drafts.setUnsure(false);
+      if (conflicts.length > 0) drafts.setUnsure([]);
       else if (mayBeDone(error)) {
-        drafts.setUnsure(true);
+        drafts.setUnsure(keys);
         // The list behind the review shows what there is. The changes keep the version they had.
         pages.reload();
       }
@@ -130,23 +118,14 @@ export function RecordsPage() {
   const items = pages.items ?? [];
   const added = drafts.list.filter((d) => d.base === null);
   const chosen = items.filter((s) => selected.has(draftKey(s)));
-  const filtered = settledName !== "" || type !== "" || inactive;
+  const filtered = name !== "" || type !== "" || inactive;
   const pending = drafts.list.length;
 
   return (
     <>
       <div className="toolbar">
         <div className="toolbar-filters" role="search" aria-label="Filter records">
-          <TextField
-            code
-            type="search"
-            label="Name"
-            placeholder="Part of the name"
-            value={name}
-            onChange={(value) => {
-              setFilter("name", value);
-            }}
-          />
+          <SearchField code param="name" label="Name" placeholder="Part of the name" />
           <SelectField
             label="Type"
             value={type}
@@ -414,7 +393,7 @@ export function RecordsPage() {
         <RecordDialog
           zoneName={zone.name}
           draft={editing.draft}
-          conflict={editing.draft && openConflict(failure, editing.draft)}
+          conflict={editing.draft && openConflict(drafts.failure, editing.draft)}
           isTaken={(key) => drafts.get(key) !== undefined || items.some((s) => draftKey(s) === key)}
           onApply={(draft) => {
             drafts.put(draft);
@@ -428,7 +407,6 @@ export function RecordsPage() {
       {reviewing && !editing && (
         <ReviewDialog
           drafts={drafts}
-          failure={failure}
           saving={save.pending}
           onEdit={(draft) => {
             setEditing({ draft });

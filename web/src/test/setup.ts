@@ -2,10 +2,37 @@ import { cleanup, configure } from "@testing-library/react";
 import { afterEach, beforeEach, vi } from "vitest";
 import { simulation } from "../mock/server";
 
-// How long findBy and waitFor wait before they fail. The default, one second, is too short while
-// the other checks use every processor: one step of a flow takes almost that long alone. Only what
-// fails waits so much.
-configure({ asyncUtilTimeout: 60_000 });
+/*
+ * How long findBy and waitFor wait before they fail, in steps that this process had the time to
+ * take, and not by the clock. On a busy machine a process may stop for half a minute in the middle
+ * of a wait: by the clock, that is a failure of a test with nothing wrong in it, or a limit so long
+ * that a real one takes more than a minute to show.
+ *
+ * Measured with a load average of 33: the longest wait of all the tests took 6 steps, and 14 with
+ * this process held back by the system (`taskpolicy -b` of macOS), where one took 33 seconds by the
+ * clock. A step is never shorter than `step`, so a wait that fails takes 6 seconds alone on the
+ * machine. With the load between 26 and 91, tests that failed took 6.5 to 11.4 seconds, and one took
+ * 74 with the limit of a minute by the clock.
+ */
+const step = 50;
+const steps = 120;
+configure({ asyncUtilTimeout: step * steps });
+
+globalThis.setTimeout = new Proxy(globalThis.setTimeout, {
+  apply(target, self, args: Parameters<typeof setTimeout>) {
+    const [run, wait] = args;
+    // Only the limit of the testing library: no page waits exactly this long.
+    if (wait !== step * steps) return Reflect.apply(target, self, args) as unknown;
+    let left = steps;
+    const timer = setInterval(() => {
+      left--;
+      if (left > 0) return;
+      clearInterval(timer);
+      run();
+    }, step);
+    return timer;
+  },
+});
 
 // jsdom lays nothing out, so there is no size to observe.
 vi.stubGlobal(

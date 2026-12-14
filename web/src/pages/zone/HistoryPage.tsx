@@ -2,15 +2,14 @@ import { Fragment, useState } from "react";
 import { useSearchParams } from "react-router";
 import { api } from "../../api/client";
 import type { Batch, Origin, RestoreTarget } from "../../api/types";
-import { useDebounced } from "../../hooks/useDebounced";
 import { usePages } from "../../hooks/usePages";
 import { PagesView } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { Diff } from "../../ui/Diff";
-import { TextField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
+import { SearchField } from "../../ui/SearchField";
 import { fullTime } from "../../ui/time";
 import { Time } from "../../ui/Timestamp";
 import { keyOf, plain, raw } from "../../untrusted";
@@ -29,34 +28,24 @@ const origins: Record<Origin, string> = {
 export function HistoryPage() {
   const { zone, reload } = useZone();
   const notify = useNotify();
-  const [params, setParams] = useSearchParams();
-  const name = params.get("name") ?? "";
-  const settled = useDebounced(name.trim());
-  const pages = usePages(`history/${keyOf(zone.name)}/${settled}`, (cursor, signal) =>
-    api.history(zone.name, settled, cursor, signal),
+  const [params] = useSearchParams();
+  const name = (params.get("name") ?? "").trim();
+  const pages = usePages(`history/${keyOf(zone.name)}/${name}`, (cursor, signal) =>
+    api.history(zone.name, name, cursor, signal),
   );
   const [target, setTarget] = useState<{ target: RestoreTarget; batch: Batch }>();
 
   return (
     <>
       <div className="toolbar" role="search" aria-label="Filter history">
-        <TextField
-          code
-          type="search"
-          label="Changes to the name"
-          placeholder="Part of the name"
-          value={name}
-          onChange={(value) => {
-            setParams(value === "" ? {} : { name: value }, { replace: true });
-          }}
-        />
+        <SearchField code param="name" label="Changes to the name" placeholder="Part of the name" />
       </div>
       <PagesView
         what="the history"
         pages={pages}
         empty={
           <p>
-            {settled === ""
+            {name === ""
               ? "No change is kept for this zone. The history goes back 90 days, unless the server was set to another time."
               : "No change to a name like this is kept."}
           </p>
@@ -68,7 +57,7 @@ export function HistoryPage() {
               <BatchItem
                 key={batch.id}
                 batch={batch}
-                newest={i === 0 && settled === ""}
+                newest={i === 0 && name === ""}
                 onRestore={(next) => {
                   setTarget({ target: next, batch });
                 }}
