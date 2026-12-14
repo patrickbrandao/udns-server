@@ -11,6 +11,26 @@ with UTC beside them.
 > real server. The other screens ask for their part of the API too: one that this version of the server does not have
 > yet says that it could not load.
 
+## Opening it
+
+Open the address of any server of the group in the browser: `https://ns1.example.net/`. The interface is at `/` of the
+HTTP and HTTPS services, and the API that it uses is at `/api`, with the same [ways of
+listening](api.md#where-it-listens):
+
+| Installation | Address |
+|---|---|
+| HTTPS in the server itself, with a certificate | the one of `https.listen` |
+| Ports redirected, as Docker does | the port of the host that leads to `https.listen` (2443 in the image) |
+| Behind a reverse proxy | the one of the proxy, over HTTPS |
+
+Over HTTP the page opens, and **the sign-in is refused**. A password that was typed there has already crossed the network
+in the open: change it. The only exception is a browser in the machine of the server itself, at `http://127.0.0.1/`; a
+port published by Docker is not one, since the server sees the address of the Docker network. The server never sends a
+browser from HTTP to HTTPS: it does not know at which port, or through which proxy, its HTTPS is seen.
+
+No configuration turns off only the interface. An empty `http.listen` or `https.listen` turns off that service, with the
+API in it.
+
 ## Trying it with simulated data
 
 To see every screen without a server, run `npm ci` and `npm run dev` in `web/`. Nothing you see there is real, nothing
@@ -390,7 +410,13 @@ as a protection against forged requests. The real and the simulated API refuse a
 - Text files are sent compressed with gzip when the browser accepts it. The first access transfers less than 500 KB
   compressed.
 - Any address that is not a file opens the interface, which shows the page or its own "page not found". Addresses
-  under `/api/` never return the interface.
+  under `/api` never return the interface: the API answers them, and what it does not know is a problem in JSON. There
+  is no list of the files of a folder, and a file that is missing under `/assets/` is an error 404, which no cache keeps.
+- The server sends no `Strict-Transport-Security` (HSTS). A browser that got it would refuse HTTP at every port of that
+  name, for months, also after you turn HTTPS off in the server or lose its certificate, and nothing in the server could
+  undo it. If your HTTPS is there to stay, add the header in the reverse proxy.
+- The files are in the memory of the server, also compressed: less than 1 MB. The log and the counter of answers of the
+  API do not have the files of the interface, only the requests that it makes to the API.
 
 ## Accessibility
 

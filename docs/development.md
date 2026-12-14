@@ -8,7 +8,7 @@ a Git hook runs it on every commit of a push before it is sent.
 macOS or Linux, with:
 
 - Go, at the version in `go.mod` (an older Go downloads it on its own through `GOTOOLCHAIN=auto`)
-- Node.js and npm, once the web interface exists in `web/`
+- Node.js and npm, at the version in `web/.nvmrc`
 - Docker, running, with BuildKit (`docker buildx`): `make check` runs the Go tests on Linux in a container and builds
   the test stage of the image, and `make check-full` builds the image, starts the development group, runs other DNS
   servers and kills processes that write. Without Docker the check fails; it is never skipped. On Linux, your user must
@@ -50,9 +50,8 @@ what each proves, and `sh test/check/selftest.sh fmt hook-pass` runs only those,
 also run alone, in about a minute: `sh test/check/selftest-containers.sh`; and so do the ones for `compare`,
 `validate`, `crash` and `fuzz`, in more than an hour: `sh test/check/selftest-compare.sh`, or with a word of their names
 to run only some.
-The cases `release-environment`, `release-node` and `release-shared` build the web interface with `make dist`, which needs
-a `TMPDIR` where no other user writes ([below](#artifacts-of-a-version)): on Linux, set it to a folder of yours, since
-`/tmp` does not serve.
+The cases `release-*` build the web interface, as `make dist` and `make image` do, and need a `TMPDIR` where no other user
+writes ([below](#artifacts-of-a-version)): on Linux, set it to a folder of yours, since `/tmp` does not serve.
 
 ## What `make check` runs
 
@@ -382,6 +381,7 @@ skips it). The step fails if any item fails for any service:
 | Running group | The three servers become `healthy` within 30 seconds of their start; `docker inspect` shows the limits of specs/003 and the options in `HostConfig`, the health check of specs/003 with the timing above in `Config.Healthcheck` and ports only on `127.0.0.1`, above 1024 |
 | Process | From a helper container in the PID namespace of each server, `/proc/1/status` has Uid and Gid 10001, no capabilities (`CapEff`, `CapPrm`, `CapBnd`) and `NoNewPrivs` 1, the root is mounted `ro`, and `/proc/1/limits` has a hard limit of 8192 open files and a soft limit of 4096, or of 8191: the Go runtime raises the soft limit of a Go program to the hard limit minus one when it starts, so the hard limit is the one in force |
 | Probe | `test/containers/probe`, a static Go program of the tests, runs as the service `udns2`, with its options and in the network of the group (`docker compose run --no-deps --entrypoint /probe udns2 scan udns1 udns3`). It walks the file system and tries to create a file in every folder and to open every file for writing: only `/data`, `/run` and `/tmp` may accept, not `/dev/shm`, `/dev/mqueue` or `/data/config.yaml`; a POSIX message queue cannot be created, nor System V shared memory, message queues or semaphores; a copy of the probe cannot run from `/run` or `/tmp`; `/etc` and the binary are owned by root and not writable; the CA certificates are read and are exactly what `x509.SystemCertPool` loads; `/etc/resolv.conf` and `/etc/hosts` are read; the other servers resolve; the cgroup limits seen by the process (`cpu.max`, `memory.max`, `memory.swap.max`, `pids.max`) and the open files of `/proc/self/limits` (as for the server) are the values of specs/003 |
+| Web interface | The page of the image is the interface, and not the one that says that it was not built, at the HTTP port that Docker publishes, over HTTPS and from a proxy of `http.trusted_proxies`, with its files; what is unknown under `/api` is a problem in JSON; the administrator signs in over HTTPS and from that proxy, and is refused over HTTP, also with a forged `X-Forwarded-Proto` |
 | Exit criterion of F0 | Each server writes the line `started`, with the configuration file it read, to the standard output and to `/data/logs/service.log`; `docker compose stop` ends each one less than 10 seconds after SIGTERM, with exit code 0 and no SIGKILL. The times are printed |
 
 The values of specs/003 (the limits, the log driver and the health check) are written in the test, not read from
@@ -847,15 +847,16 @@ or with another image, use the sum of the binary, not the digest. To check an im
 
 `docker build` from a clone of the repository makes the same files too, at the same commit and with the same `VERSION`,
 `COMMIT` and `DATE`, as long as the build cache of Docker is sound: it compiles with the Go build cache that Docker
-keeps there, where `image-test` writes too. This is checked while the binary does not have the web interface, as today.
+keeps there, where `image-test` writes too. It builds the web interface with `npm run build`, on Linux, and `make dist`
+calls the same programs by their paths, on your machine: the files are the same.
 `sh test/check/selftest.sh release-image release-image-failure release-defaults` proves it, for both platforms.
 
 Neither command uses a shared cache, so that an old or changed entry of one never reaches a version. They compile
 everything, the standard library included, in folders of their own in `.cache/`, empty at the start and removed at the
 end; it takes a minute or more for that. The Go modules come from the zip files that the module cache of `HOME`
 downloaded, when they are there, and the go command checks each one against `go.sum`: a changed one ends the command
-with `checksum mismatch`. The extracted folders of that cache, which nothing checks again, are not used. When the web
-interface is built, its npm packages are downloaded again, and npm uses neither its cache in `HOME` nor `~/.npmrc`. A
+with `checksum mismatch`. The extracted folders of that cache, which nothing checks again, are not used. The npm packages of the web
+interface are downloaded again in each run, and npm uses neither its cache in `HOME` nor `~/.npmrc`. A
 `package.json` with `workspaces`, in a folder above the repository, changes nothing: neither npm nor Vite looks at it.
 
 **The commit.** Git trusts what it finds in `.git/objects`: a file put there with another content, under the name of the
@@ -925,10 +926,9 @@ version: they carry the version `0.0.1-rehearsal`, in the binary (`udns-server v
 (`udns-server_0.0.1-rehearsal_linux_amd64`, the image `...:0.0.1-rehearsal`), and `make dist` writes them to
 `dist/rehearsal/`, leaving the artifacts of a version in `dist/` as they were. When `HEAD` has no tag
 `v<version>`, both warn and go on. They build from a clean copy of `HEAD`, so ignored files of the working tree never
-take part. The web interface is built in that copy, from `web/package-lock.json`, only when the binary imports the
-package `web` (`go list -deps ./cmd/udns-server`); today it does not, and the output says so. Two runs on the same
-commit give identical binaries. An output folder inside the repository, however it is written, must be one that Git
-ignores, as `dist/` is.
+take part. The web interface is built from that copy, with `web/package-lock.json`, and goes inside the binaries: a
+`web/dist/` of the working tree does not. Two runs on the same commit give identical binaries. An output folder inside
+the repository, however it is written, must be one that Git ignores, as `dist/` is.
 
 Nothing is published and the image name is never looked up in a registry (only the pinned base images of the
 `Dockerfile` may be downloaded): the tag, the release and the push of the image are separate steps.

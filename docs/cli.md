@@ -57,7 +57,8 @@ Starts the server in the foreground, in this order:
 4. reads the [accounts](accounts.md) and, with `sync.new_group`, creates the first administrator when there is none.
    A warning in the log says when `admin.username` and `admin.password` are still set and of no use any more;
 5. opens the [DNS service](dns.md) on `dns.listen`, over UDP and TCP;
-6. opens the [HTTP API](api.md) on `http.listen` and, with a certificate, on `https.listen`;
+6. opens the [web interface](web-interface.md#opening-it) and the [HTTP API](api.md) on `http.listen` and, with a
+   certificate, on `https.listen`;
 7. opens the socket `udns.sock` in `data_dir`, only for [admin reset-password](#admin-reset-password);
 8. is ready, and logs a `started` record.
 

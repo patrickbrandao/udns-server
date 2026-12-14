@@ -7,6 +7,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- The web interface is inside the binary and the image: `udns-server serve` delivers it at `/` of `http.listen` and
+  `https.listen`, with the API at `/api`. Over HTTP the page opens and the sign-in is refused, except from the machine
+  itself. The server sends no `Strict-Transport-Security`. `docs/web-interface.md` says how to open it.
 - The web interface talks to the API of the server, in place of simulated data: signing in, the password, accounts,
   permissions, API tokens and the state of the server, with its warnings, work. A change made while another save is in
   progress is no longer lost. `npm run dev` shows every screen with simulated data. The binary does not have the

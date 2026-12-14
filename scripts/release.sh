@@ -427,42 +427,36 @@ interface_place() {
 	fail "there is no folder to build the web interface in: set TMPDIR to a folder with no node_modules, and where no other user writes, which must hold for the folders above too (docs/development.md)"
 }
 
-# build_interface: the package web embeds web/dist. When the binary imports it, the interface is
-# built in the copy first, from package-lock.json, without install scripts; otherwise the build would
-# be lost work (today cmd/udns-server does not import it).
+# build_interface: the package web, which the binary imports, embeds web/dist. It is built in the copy
+# first, from package-lock.json, without install scripts. The stage web of the Dockerfile does the same
+# with npm run build: both give the same files (test/check/selftest.sh release-image).
 build_interface() {
-	module=$(go_release amd64 list -m) || fail "go list -m failed"
-	deps=$(go_release amd64 list -deps ./cmd/udns-server) || fail "go list -deps ./cmd/udns-server failed"
-	if printf '%s\n' "$deps" | grep -qxF "$module/web"; then
-		echo "$mode: the binary imports $module/web: building the web interface"
-		# In a folder of its own: the interface needs nothing of the rest of the repository.
-		interface_place
-		web=$place/web
-		cp -R "$src/web" "$web"
-		# Vite runs the PostCSS configuration of the folders above, up to the root of a workspace. With
-		# this file, the root is here.
-		: >"$web/pnpm-workspace.yaml"
-		# The script build of package.json, without npm run, which would take programs, node included, from
-		# the node_modules/.bin of every folder above before the ones of PATH.
-		in_interface node -e 'const s = require("./package.json").scripts;
-			process.exit(s.build === "tsc --noEmit && vite build" && !s.prebuild && !s.postbuild ? 0 : 1)' ||
-			fail "the script build of web/package.json is not \"tsc --noEmit && vite build\" alone, which is what scripts/release.sh runs: change both"
-		# --no-workspaces: a package.json in a folder above, also outside the repository, could take this one
-		# as a workspace, and npm would install what that one and its package-lock.json ask for. Only the
-		# command line turns that off.
-		in_interface npm --no-workspaces ci --ignore-scripts --no-audit --no-fund &&
-			in_interface node node_modules/.bin/tsc --noEmit &&
-			in_interface node node_modules/.bin/vite build ||
-			fail "the web interface did not build"
-		[ -f "$web/dist/index.html" ] || fail "web/dist/index.html is missing after the build"
-		# Only this user and root could have made one.
-		found=$(modules_above "$place")
-		[ -z "$found" ] || fail "$found appeared while the interface was being built"
-		rm -rf "$src/web/dist"
-		cp -R "$web/dist" "$src/web/dist"
-	else
-		echo "$mode: the binary does not import $module/web: the web interface is not built"
-	fi
+	echo "$mode: building the web interface"
+	# In a folder of its own: the interface needs nothing of the rest of the repository.
+	interface_place
+	web=$place/web
+	cp -R "$src/web" "$web"
+	# Vite runs the PostCSS configuration of the folders above, up to the root of a workspace. With
+	# this file, the root is here.
+	: >"$web/pnpm-workspace.yaml"
+	# The script build of package.json, without npm run, which would take programs, node included, from
+	# the node_modules/.bin of every folder above before the ones of PATH.
+	in_interface node -e 'const s = require("./package.json").scripts;
+		process.exit(s.build === "tsc --noEmit && vite build" && !s.prebuild && !s.postbuild ? 0 : 1)' ||
+		fail "the script build of web/package.json is not \"tsc --noEmit && vite build\" alone, which is what scripts/release.sh runs: change both"
+	# --no-workspaces: a package.json in a folder above, also outside the repository, could take this one
+	# as a workspace, and npm would install what that one and its package-lock.json ask for. Only the
+	# command line turns that off.
+	in_interface npm --no-workspaces ci --ignore-scripts --no-audit --no-fund &&
+		in_interface node node_modules/.bin/tsc --noEmit &&
+		in_interface node node_modules/.bin/vite build ||
+		fail "the web interface did not build"
+	[ -f "$web/dist/index.html" ] || fail "web/dist/index.html is missing after the build"
+	# Only this user and root could have made one.
+	found=$(modules_above "$place")
+	[ -z "$found" ] || fail "$found appeared while the interface was being built"
+	rm -rf "$src/web/dist"
+	cp -R "$web/dist" "$src/web/dist"
 }
 
 if [ "$mode" = image ]; then

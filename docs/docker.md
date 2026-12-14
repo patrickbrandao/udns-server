@@ -75,6 +75,11 @@ docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privi
   ghcr.io/patrickbrandao/udns-server
 ```
 
+The command above publishes only the DNS port. For the [web interface](web-interface.md#opening-it) and the API, publish
+also `-p 443:2443`, with a certificate in the volume and `UDNS_HTTPS_CERT_FILE` and `UDNS_HTTPS_KEY_FILE`; or put the
+container in the network of a reverse proxy, which speaks HTTP to the port 2080, with the address of the proxy in
+`UDNS_TRUSTED_PROXIES`. At a published HTTP port the page opens and the sign-in is refused.
+
 ## Checking the binary
 
 From 0.0.2 on, the binary of the image is the one of the release, with the sum that `SHA256SUMS` has for it (the image
@@ -103,8 +108,8 @@ docker build -t udns-server:local .
 ```
 
 The build runs `go vet` and every Go test on Linux, as user 10001 and without network access to module proxies,
-before it compiles the binary: a failing test stops the build. The web interface is built with `npm ci` and
-`npm run build` and embedded in the binary.
+before it compiles the binary: a failing test stops the build. The web interface is built with `npm ci`, without the
+install scripts of the packages, and `npm run build`, and embedded in the binary.
 
 The build context is an allowlist, in `.dockerignore`: only `go.mod`, `go.sum`, `cmd/`, `internal/`, `web/`, two
 files of `deploy/` and one of `docs/` reach the build. The two files of `deploy/` are the configuration example,

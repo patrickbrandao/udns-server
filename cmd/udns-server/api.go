@@ -16,6 +16,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/config"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
+	"github.com/patrickbrandao/udns-server/web"
 )
 
 // certificateInterval is how often the server looks whether the files of the certificate changed.
@@ -132,8 +133,11 @@ func (s *server) serveAPI(ctx context.Context, name, address string, t *tls.Conf
 	if err != nil {
 		return err
 	}
+	if s.site == nil { // the interface takes memory, which a server without these services does not need
+		s.site = api.Site(s.api, web.Handler())
+	}
 	srv := api.Serve(ctx, ln, api.ServerOptions{
-		Handler: s.api, TLS: t, Trusted: s.api.IsProxy, ErrorLog: stdlog.New(httpErrorLog{s.logger, strings.ToUpper(name) + " service"}, "", 0),
+		Handler: s.site, TLS: t, Trusted: s.api.IsProxy, ErrorLog: stdlog.New(httpErrorLog{s.logger, strings.ToUpper(name) + " service"}, "", 0),
 		Failed: func(err error) { s.failures <- serviceFailure{strings.ToUpper(name) + " service", err} },
 	})
 	s.services = append(s.services, service{name, srv, ln.Addr().String()})

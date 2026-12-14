@@ -26,9 +26,9 @@
 # make check-full; all of them take about 50 minutes on an idle machine, and well over an
 # hour on a loaded one (83 minutes measured).
 #
-# The cases that build the web interface with make dist (release-environment, release-node and
-# release-shared) need a TMPDIR where no other user writes, nor in the folders above, which /tmp is
-# not: on Linux, set it to a folder of yours, with no node_modules in it nor above.
+# The cases release-* build the web interface, as make dist and make image do, and need a TMPDIR where
+# no other user writes, nor in the folders above, which /tmp is not: on Linux, set it to a folder of
+# yours, with no node_modules in it nor above.
 #
 # SELFTEST_KEEP=1 keeps the scratch copy.
 set -eu
@@ -1773,13 +1773,13 @@ case_release_main() {
 		ok "release: RELEASE_REHEARSAL=yes is refused"
 	fi
 	if ! release_dist 0 RELEASE_REHEARSAL=1 || ! grep -q 'REHEARSAL: HEAD' "$log" ||
-		! grep -q 'warning: HEAD has no tag v0.0.1' "$log" || ! grep -qE 'the binary (does not import|imports) ' "$log" ||
+		! grep -q 'warning: HEAD has no tag v0.0.1' "$log" || ! has_text 'assets/index-' dist/rehearsal/udns-server_* ||
 		! rehearsal_artifacts || [ -e dist/SHA256SUMS ]; then
 		bad "release: make dist RELEASE_REHEARSAL=1 did not build marked artifacts in dist/rehearsal/ with the rehearsal and tag warnings"
 		show_log
 	else
 		ok "release: RELEASE_REHEARSAL=1 builds and says so, the missing tag is warned, and the artifacts carry 0.0.1-rehearsal in dist/rehearsal/:"
-		grep -E 'REHEARSAL|warning:|the binary' "$log" | cut -c1-160 | sed 's/^/    | /'
+		grep -E 'REHEARSAL|warning:|web interface' "$log" | cut -c1-160 | sed 's/^/    | /'
 		sed 's/^/    | /' dist/rehearsal/SHA256SUMS
 	fi
 	git reset -q --hard "$base"
@@ -1839,7 +1839,7 @@ rehearsal_is_clean() {
 	fi
 }
 
-# text_in_the_binary [web]: commits a text that reaches the binary, and the web interface too.
+# text_in_the_binary: commits a text that reaches the binary.
 text_in_the_binary() {
 	mkdir -p internal/zzselftest
 	# A variable: the text stays in the archive of its own package, which the cache keeps. $Id$ is for
@@ -1848,11 +1848,6 @@ text_in_the_binary() {
 	printf 'package zzselftest\n\n// Text is in the binary.\nvar Text = "selftest-text-clean $Id$"\n' >internal/zzselftest/text.go
 	printf 'package main\n\nimport (\n\t"os"\n\n\t"%s/internal/zzselftest"\n)\n\nfunc init() {\n\tif len(os.Args) == 0 {\n\t\tprintln(zzselftest.Text)\n\t}\n}\n' \
 		"$(go list -m)" >cmd/udns-server/zzselftest.go
-	if [ "${1:-}" = web ]; then
-		# Used, and not only imported: otherwise the linker leaves the files out.
-		printf 'package main\n\nimport (\n\t"os"\n\n\t"%s/web"\n)\n\nfunc init() {\n\tif len(os.Args) == 0 {\n\t\tprintln(web.Handler())\n\t}\n}\n' \
-			"$(go list -m)" >cmd/udns-server/zzweb.go
-	fi
 	git add -A
 	git commit -q -m "selftest: a text in the binary $(rand 8)"
 	release_commit=$(git rev-parse HEAD)
@@ -2039,12 +2034,11 @@ case_release_toolchain() {
 # --- The environment and the npm cache of a version (task 098) ---------------------------------
 case_release_environment() {
 	echo "selftest: release, the environment does not change the binaries"
-	private_work || return 0
 	rm -rf dist
 	lab=$work/lab
 	mkdir -p "$lab/home/go/pkg"
 	ln -s "$(go env GOMODCACHE)" "$lab/home/go/pkg/mod"
-	text_in_the_binary web
+	text_in_the_binary
 	if ! release_dist 0 RELEASE_REHEARSAL=1 || ! grep -q 'building the web interface' "$log" ||
 		! has_text 'assets/index-' dist/rehearsal/udns-server_*; then
 		bad "release, environment: make dist did not build binaries with the web interface"
@@ -2462,8 +2456,8 @@ EOF
 }
 
 # --- Node.js of a folder above (task 115) ---------------------------------------------------------
-# interface_that_looks_above: a commit whose binary has the interface, and whose vite.config.ts takes
-# two modules that are not in web/node_modules.
+# interface_that_looks_above: a commit whose vite.config.ts takes two modules that are not in
+# web/node_modules.
 interface_that_looks_above() {
 	# The packages of the interface have such optional modules, which Node.js looks for in every folder above.
 	cat >web/zzselftest.config.ts <<'EOF'
@@ -2480,7 +2474,7 @@ for (const name of ["zzselftest-above", "zzselftest-home"]) {
 EOF
 	printf 'import "./zzselftest.config";\n' | cat - web/vite.config.ts >"$work/changed"
 	cp "$work/changed" web/vite.config.ts
-	text_in_the_binary web
+	text_in_the_binary
 }
 
 # private_work: true when no other user writes in the folders of the selftest, which make dist needs for
@@ -2496,7 +2490,6 @@ private_work() {
 
 case_release_node() {
 	echo "selftest: release, programs and modules of Node.js in folders above"
-	private_work || return 0
 	rm -rf dist
 	lab=$(cd "$work" && pwd -P)/lab
 	above=$(cd "$work" && pwd -P)/node_modules
@@ -2620,7 +2613,6 @@ folders_that_others_write() {
 
 case_release_shared() {
 	echo "selftest: release, the interface in a folder where others write"
-	private_work || return 0
 	rm -rf dist
 	above=$(cd "$work" && pwd -P)
 	lab=$above/lab
@@ -4796,8 +4788,11 @@ for c in $all_cases; do
 	if selected_case "$c"; then
 		current_case=$c
 		: >"$log"
-		"case_$(printf '%s' "$c" | tr '-' '_')"
 		ran=$((ran + 1))
+		case $c in
+		release-*) private_work || continue ;;
+		esac
+		"case_$(printf '%s' "$c" | tr '-' '_')"
 	fi
 done
 

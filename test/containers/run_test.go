@@ -96,6 +96,7 @@ func TestContainers(t *testing.T) {
 		{"process", r.checkProcess},
 		{"probe", r.checkProbe},
 		{"started", r.checkStarted},
+		{"interface", r.checkInterface},
 		{"stop", r.checkStop},
 	}
 	for _, s := range steps {

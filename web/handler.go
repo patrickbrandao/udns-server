@@ -53,7 +53,8 @@ const assetsDir = "assets/"
 const (
 	cacheImmutable  = "public, max-age=31536000, immutable"
 	cacheRevalidate = "no-cache"
-	// index.html changes in every response, because of its nonce: no cache may keep it.
+	// index.html changes in every response, because of its nonce: no cache may keep it. Nor an error: a
+	// file that is not in this version may be in another server of the group.
 	cacheNoStore = "no-store"
 	// Smaller files are not worth compressing.
 	minGzipSize = 512
@@ -119,8 +120,9 @@ type handler struct {
 //     must not be stored by any cache.
 //   - Paths under /api/ and missing files under /assets/ answer 404.
 //   - Only GET and HEAD are accepted.
-//   - Every response carries ContentSecurityPolicy (pagePolicy for index.html) and other
-//     protective headers.
+//   - Every response, errors and 304 included, carries ContentSecurityPolicy (pagePolicy for
+//     index.html) and other protective headers. None has Strict-Transport-Security: the browser
+//     would go on refusing HTTP, on every port of the host, after the operator went back to it.
 func Handler() http.Handler {
 	h, err := newHandler(FS())
 	if err != nil {
@@ -264,6 +266,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		header.Set("Allow", "GET, HEAD")
+		header.Set("Cache-Control", cacheNoStore)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -274,6 +277,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case ok:
 	case under(name, "api") || under(name, strings.TrimSuffix(assetsDir, "/")):
+		header.Set("Cache-Control", cacheNoStore)
 		http.NotFound(w, r)
 		return
 	default:

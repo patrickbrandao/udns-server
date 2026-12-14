@@ -141,12 +141,12 @@ func TestServeFiles(t *testing.T) {
 		{"/zones/example.com", 200, "text/html; charset=utf-8", cacheNoStore, "<title>app</title>"},
 		{"/no/such/page", 200, "text/html; charset=utf-8", cacheNoStore, "<title>app</title>"},
 		{"/../../etc/passwd", 200, "text/html; charset=utf-8", cacheNoStore, "<title>app</title>"},
-		{"/assets", 404, "text/plain; charset=utf-8", "", "404"},
-		{"/assets/", 404, "text/plain; charset=utf-8", "", "404"},
-		{"/assets/missing.js", 404, "text/plain; charset=utf-8", "", "404"},
-		{"/api", 404, "text/plain; charset=utf-8", "", "404"},
-		{"/api/", 404, "text/plain; charset=utf-8", "", "404"},
-		{"/api/v1/zones", 404, "text/plain; charset=utf-8", "", "404"},
+		{"/assets", 404, "text/plain; charset=utf-8", cacheNoStore, "404"},
+		{"/assets/", 404, "text/plain; charset=utf-8", cacheNoStore, "404"},
+		{"/assets/missing.js", 404, "text/plain; charset=utf-8", cacheNoStore, "404"},
+		{"/api", 404, "text/plain; charset=utf-8", cacheNoStore, "404"},
+		{"/api/", 404, "text/plain; charset=utf-8", cacheNoStore, "404"},
+		{"/api/v1/zones", 404, "text/plain; charset=utf-8", cacheNoStore, "404"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.target, func(t *testing.T) {
@@ -170,10 +170,48 @@ func TestServeFiles(t *testing.T) {
 			} else if policy != ContentSecurityPolicy {
 				t.Errorf("Content-Security-Policy = %q", policy)
 			}
-			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
-				t.Errorf("X-Content-Type-Options = %q", got)
-			}
 		})
+	}
+}
+
+// TestHeadersOfEveryResponse covers what is not a file too: an error page, or a 304, which
+// replaces the headers that the browser kept.
+func TestHeadersOfEveryResponse(t *testing.T) {
+	t.Parallel()
+	h := testHandler(t)
+	tag := get(t, h, "/assets/index-abc.js", nil).Header().Get("ETag")
+	for _, tt := range []struct {
+		method, target, ifNoneMatch string
+		want                        int
+	}{
+		{http.MethodGet, "/", "", 200},
+		{http.MethodGet, "/assets/index-abc.js", "", 200},
+		{http.MethodGet, "/assets/index-abc.js", tag, 304},
+		{http.MethodGet, "/assets/missing.js", "", 404},
+		{http.MethodPost, "/", "", 405},
+	} {
+		rec := do(t, h, tt.method, tt.target, map[string]string{"If-None-Match": tt.ifNoneMatch})
+		if rec.Code != tt.want {
+			t.Errorf("%s %s: status = %d, want %d", tt.method, tt.target, rec.Code, tt.want)
+		}
+		if !strings.HasPrefix(rec.Header().Get("Content-Security-Policy"), cspHead) {
+			t.Errorf("%d: Content-Security-Policy = %q", tt.want, rec.Header().Get("Content-Security-Policy"))
+		}
+		for name, want := range map[string]string{
+			"X-Content-Type-Options":       "nosniff",
+			"X-Frame-Options":              "DENY",
+			"Referrer-Policy":              "no-referrer",
+			"Cross-Origin-Opener-Policy":   "same-origin",
+			"Cross-Origin-Resource-Policy": "same-origin",
+			"Strict-Transport-Security":    "",
+		} {
+			if got := rec.Header().Get(name); got != want {
+				t.Errorf("%d: %s = %q, want %q", tt.want, name, got, want)
+			}
+		}
+		if rec.Code >= 400 && rec.Header().Get("Cache-Control") != cacheNoStore {
+			t.Errorf("%d: Cache-Control = %q", tt.want, rec.Header().Get("Cache-Control"))
+		}
 	}
 }
 

@@ -83,7 +83,8 @@ $ dig @127.0.0.1 -p 12053 www.example.com +noall +comments | grep status
 ;; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 30921
 ```
 
-The HTTP port has the [API](../../docs/api.md), at `/api/v1`. A login from your machine reaches the server from the address of
+The HTTP port has the [web interface](../../docs/web-interface.md), at `/`, and the [API](../../docs/api.md), at
+`/api/v1`. A login from your machine reaches the server from the address of
 the Docker network, over HTTP, and is refused: passwords and tokens need HTTPS, or a proxy in `http.trusted_proxies`.
 `udns2` and `udns3` have no accounts until the servers synchronize, and answer `not_ready`.
 

@@ -127,7 +127,8 @@ type server struct {
 	dnsAddrs    []string
 	auth        *auth.Manager
 	api         *api.API
-	services    []service // the ones in use; not changed once APICollector is registered
+	site        http.Handler // the API and the web interface; nil until a service needs it
+	services    []service    // the ones in use; not changed once APICollector is registered
 	failures    chan serviceFailure
 	certificate *cert.File    // nil without HTTPS
 	certCheck   chan struct{} // asks watchCertificate to look now
