@@ -7,6 +7,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- The DNS service counts the answers that it sends, by transport, type and response code, and how long they take. `/metrics`
+  does not show them yet; `docs/dns.md` says what the times include and what they cost.
 - Contract of the HTTP API, `openapi.yaml`: every route, field, limit and error code, with examples and the least role
   of each route. No route answers yet. `docs/api.md` explains it, and `make check` verifies it (step `contract`).
 - `udns-server serve` opens the database and answers DNS queries from its zones on `dns.listen`, over UDP and TCP, without

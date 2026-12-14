@@ -222,6 +222,9 @@ func respond(t testing.TB, r *Responder, msg []byte, transport Transport) Reply 
 	if m.Header.ID != binary.BigEndian.Uint16(msg) || m.Header.RCode != reply.RCode {
 		t.Errorf("identifier %x and code %s, in an answer that has %s", m.Header.ID, reply.RCode, m.Header.RCode)
 	}
+	if m.Question.Type != reply.Type { // zero without a question
+		t.Errorf("type %s, in an answer that has %s", reply.Type, m.Question.Type)
+	}
 	return reply
 }
 
@@ -897,7 +900,7 @@ func FuzzRespond(f *testing.F) {
 		if a.Header != want || reply.RCode == dns.RCodeServFail && a.HasQuestion && !q.Question.Name.IsSubdomainOf(name(t, "nosoa.example")) {
 			t.Fatalf("header %+v, want %+v", a.Header, want)
 		}
-		if a.HasQuestion && a.Question != q.Question || a.HasEDNS && !q.HasEDNS {
+		if a.Question.Type != reply.Type || a.HasQuestion && a.Question != q.Question || a.HasEDNS && !q.HasEDNS {
 			t.Fatalf("question %v, OPT %v", a.Question, a.HasEDNS)
 		}
 		size := dns.MinUDPSize

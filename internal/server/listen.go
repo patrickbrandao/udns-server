@@ -50,7 +50,8 @@ type Options struct {
 	RateLimitExempt []netip.Prefix
 }
 
-// tuning has the limits that specs/005 fixes and the clock, which the tests change.
+// tuning has the limits that specs/005 fixes and the clock, which the tests change. A Listener asks for
+// the time, and waits, only through now and sleep.
 type tuning struct {
 	conns     int           // TCP connections, of everyone
 	perSource int           // TCP connections of one source
@@ -58,10 +59,11 @@ type tuning struct {
 	held      int           // bytes of the buffers of all connections
 	idle      time.Duration // to receive a whole message, and to send an answer
 	now       func() time.Time
+	sleep     func(d time.Duration, stop <-chan struct{}) bool // as the function sleep
 }
 
 func defaultTuning() tuning {
-	return tuning{conns: 1000, perSource: 50, pipeline: 16, held: 8 << 20, idle: 10 * time.Second, now: time.Now}
+	return tuning{conns: 1000, perSource: 50, pipeline: 16, held: 8 << 20, idle: 10 * time.Second, now: time.Now, sleep: sleep}
 }
 
 // Listener receives queries over UDP and TCP and sends their answers (specs/005). Nothing that
@@ -74,6 +76,7 @@ type Listener struct {
 	limiter *limiter
 	conns   *connTable
 	jobs    chan job
+	tallies []*tally // one for each goroutine that answers; they do not change after the start
 
 	udp   []*net.UDPConn
 	tcp   []*net.TCPListener
@@ -86,15 +89,6 @@ type Listener struct {
 	workers   sync.WaitGroup
 
 	panics, udpErrors, acceptErrors, full occasional
-}
-
-// Stats has the counters of a Listener since it started, except for Connections.
-type Stats struct {
-	Connections        int    // TCP connections now, until the client has all that was sent
-	ConnectionsRefused uint64 // over the limit of their source
-	ConnectionsEvicted uint64 // closed to make room for another one, or for its memory
-	AnswersTruncated   uint64 // sent with TC because of the limits of answers to a network
-	AnswersDropped     uint64 // not sent because of those limits
 }
 
 // Listen opens the sockets and starts to answer. When it fails, nothing is left open. The context
@@ -117,11 +111,13 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		return nil, err
 	}
 	for range tcpWorkers {
-		l.workers.Go(l.work)
+		t := l.newTally(TCP)
+		l.workers.Go(func() { l.work(t) })
 	}
 	for _, c := range l.udp {
 		for range max(minUDPReaders, runtime.GOMAXPROCS(0)) {
-			l.producers.Go(func() { l.readUDP(c) })
+			t := l.newTally(UDP)
+			l.producers.Go(func() { l.readUDP(c, t) })
 		}
 	}
 	for _, ln := range l.tcp {
@@ -205,13 +201,6 @@ func family(addr netip.AddrPort) string {
 // Addrs returns the addresses that are being listened on, over both UDP and TCP.
 func (l *Listener) Addrs() []netip.AddrPort { return append([]netip.AddrPort(nil), l.addrs...) }
 
-// Stats returns the counters.
-func (l *Listener) Stats() Stats {
-	s := l.conns.stats()
-	s.AnswersTruncated, s.AnswersDropped = l.limiter.truncated.Load(), l.limiter.dropped.Load()
-	return s
-}
-
 // Shutdown stops receiving, sends the answers to the messages that were already received, waits for
 // the clients to have them, and closes everything. When ctx ends first, it closes the connections as they are and returns the
 // error of ctx; a Handler that is still running is left behind. It can be called more than once.
@@ -294,10 +283,15 @@ const (
 	maxBackoff = time.Second
 )
 
-// wait waits, longer each time, and reports whether to go on: not after stop is closed.
-func (b *backoff) wait(stop <-chan struct{}) bool {
+// wait waits, longer each time, and reports whether to go on: not after Shutdown begins.
+func (l *Listener) wait(b *backoff) bool {
 	*b = min(max(*b*2, backoff(minBackoff)), backoff(maxBackoff))
-	timer := time.NewTimer(time.Duration(*b))
+	return l.tuning.sleep(time.Duration(*b), l.closing)
+}
+
+// sleep waits for d, and reports whether stop was still open all that time.
+func sleep(d time.Duration, stop <-chan struct{}) bool {
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-stop:
@@ -307,8 +301,14 @@ func (b *backoff) wait(stop <-chan struct{}) bool {
 	}
 }
 
-// readUDP answers the messages of a UDP socket, one at a time.
-func (l *Listener) readUDP(c *net.UDPConn) {
+// datagrams is what readUDP uses of a net.UDPConn.
+type datagrams interface {
+	ReadMsgUDPAddrPort(b, oob []byte) (n, oobn, flags int, addr netip.AddrPort, err error)
+	WriteMsgUDPAddrPort(b, oob []byte, addr netip.AddrPort) (n, oobn int, err error)
+}
+
+// readUDP answers the messages of a UDP socket, one at a time, and counts the answers in t.
+func (l *Listener) readUDP(c datagrams, t *tally) {
 	var (
 		pause backoff
 		// One byte more than the limit, to tell a message that is longer.
@@ -324,12 +324,13 @@ func (l *Listener) readUDP(c *net.UDPConn) {
 				return
 			}
 			l.report(&l.udpErrors, log.LevelError, "cannot receive DNS messages over UDP; trying again", log.Err(err))
-			if !pause.wait(l.closing) {
+			if !l.wait(&pause) {
 				return
 			}
 			continue
 		}
 		pause = 0
+		start := l.tuning.now()
 		source, ok := replyControl(control[:controlN])
 		if !ok {
 			continue
@@ -353,7 +354,9 @@ func (l *Listener) readUDP(c *net.UDPConn) {
 			}
 		}
 		// An error is of this client: its address has no route, or a firewall refuses it.
-		_, _, _ = c.WriteMsgUDPAddrPort(reply.Message, source, from)
+		if _, _, err := c.WriteMsgUDPAddrPort(reply.Message, source, from); err == nil {
+			t.add(reply.Type, reply.RCode, l.tuning.now().Sub(start))
+		}
 	}
 }
 

@@ -48,7 +48,16 @@ type Transport uint8
 const (
 	UDP Transport = iota
 	TCP
+	transports = iota // how many there are
 )
+
+// String returns the name of the transport, in lower case.
+func (t Transport) String() string {
+	if t == UDP {
+		return "udp"
+	}
+	return "tcp"
+}
 
 // Query is a message that came to the server.
 type Query struct {
@@ -64,6 +73,9 @@ type Reply struct {
 	Message []byte
 	// RCode is the whole response code of the answer.
 	RCode dns.RCode
+	// Type is the type of the question that the answer repeats, or zero without one. It only serves
+	// to count the answers.
+	Type dns.Type
 	// Zone is the zone that answered, or nil.
 	Zone *dns.Zone
 	// Name and RCode tell the answers that are the same to who receives them, for the limit of
@@ -176,6 +188,7 @@ func (a *answer) begin(rcode dns.RCode) error {
 		if err := a.b.AddQuestion(a.query.Question); err != nil {
 			return err
 		}
+		a.reply.Type = a.query.Question.Type
 	}
 	a.start = a.b.Mark()
 	if !a.query.HasEDNS {

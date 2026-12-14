@@ -177,6 +177,49 @@ keeps none above it.
 
 The log has `too many TCP connections to the DNS service` at most once a minute.
 
+## Counts and times of the answers
+
+The server counts the answers that it sends, by transport, type and response code, and how long they take. `/metrics`
+does not show them yet.
+
+- An answer counts when the system takes it to send. One that the limits hold back, or that the system refuses because
+  the client has no route, does not count. One with `TC` does.
+- The types that a zone may have, the ones of DNSSEC and `ANY`, `AXFR` and `IXFR` have a counter each. Any other type of a
+  question counts as `other`, and an answer without a question, because it could not be read, as `none`. So there are at
+  most 650 counters, whatever the clients ask for.
+- The times are in ranges from 10 microseconds to one second, and one of the bounds is 5 milliseconds.
+
+| Part of the time | UDP | TCP |
+|---|---|---|
+| Waiting in the system until the server reads the message | no | no |
+| Receiving the rest of the message | there is none | no |
+| Waiting while the connection has 16 queries without an answer | there is none | no |
+| Waiting for the server to have a free worker | there is none | yes |
+| Reading the message, finding the answer and writing it | yes | yes |
+| The limits of answers | yes | there are none |
+| Giving the answer to the system | yes | no: it waits for a client that does not read, as do the answers after it |
+| The network | no | no |
+
+A server with more queries than it can answer leaves them waiting in the system, where these times do not see them: to know
+how long a client waits, measure it at the client.
+
+Each goroutine that answers has its own counters, of about 3 KB, so they do not wait for one another. To count an answer
+and take its time costs about 0.1 microseconds of CPU, which is 0.1% of one CPU with 10,000 queries in a second. These are
+the best of 40 to 60 short runs before and after the counters, in Linux on an Apple M2 that had other work too, so the last
+digits mean little:
+
+| Measurement, for one query | Before | After |
+|---|---|---|
+| UDP, without the system, one CPU | 0.53 µs | 0.66 µs |
+| UDP, without the system, 8 CPUs | 0.25 µs | 0.29 µs |
+| UDP with the client, over the loopback interface, one CPU | 5.6 µs | 5.8 µs |
+| UDP with the clients, over the loopback interface, 8 CPUs | 7.3 µs | 7.8 µs |
+| TCP with the client, over the loopback interface, one CPU | 7.0 µs | 7.5 µs |
+| TCP with the clients, over the loopback interface, 8 CPUs | 6.6 µs | 6.6 µs |
+
+With 8 CPUs, counting alone takes 0.02 µs for each answer, and would take 0.09 µs with the same counters for every
+goroutine. The measurements are `BenchmarkReadUDP`, `BenchmarkListener` and `BenchmarkTally`, in `internal/server`.
+
 ## Messages that are read
 
 | Message | What happens |

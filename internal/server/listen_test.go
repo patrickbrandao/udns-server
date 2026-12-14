@@ -11,10 +11,12 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
@@ -895,9 +897,20 @@ func (s *script) AcceptTCP() (*net.TCPConn, error) {
 	return s.results[s.calls-1]()
 }
 
-// TestAcceptErrors has errors of the socket one after the other, and the server stops right after
-// the last one is reported. Who goes on at once then asks the socket again, and who waits does not.
-// So the number of times that it was asked tells one from the other, without a clock.
+// pauses keeps the pauses that were asked for, in milliseconds, instead of making them. The last one
+// ends what makes them.
+type pauses struct {
+	made []int64
+	last func() bool
+}
+
+func (p *pauses) sleep(d time.Duration, _ <-chan struct{}) bool {
+	p.made = append(p.made, d.Milliseconds())
+	return !p.last()
+}
+
+// TestAcceptErrors has errors of the socket one after the other, until the first pause after the last
+// one. Who goes on at once then asks the socket again before it.
 func TestAcceptErrors(t *testing.T) {
 	ln, err := openTCP(t.Context(), netip.MustParseAddrPort("127.0.0.1:0"), patience)
 	must(t, err)
@@ -913,22 +926,20 @@ func TestAcceptErrors(t *testing.T) {
 		results results
 		again   bool // at once, after the last one
 		evicted uint64
+		pauses  []int64
 	}{
-		"no descriptors, and a connection to close":         {results{connect, connect, full}, true, 1},
-		"no descriptors again, after closing one":           {results{connect, connect, connect, full, full}, false, 2},
-		"no descriptors, and nothing to close":              {results{full}, false, 0},
-		"no descriptors, after a connection that was taken": {results{connect, connect, full, connect, full}, true, 2},
-		"another error": {results{connect, other}, false, 0},
+		"no descriptors, and a connection to close":         {results{connect, connect, full}, true, 1, []int64{10}},
+		"no descriptors again, after closing one":           {results{connect, connect, connect, full, full}, false, 2, []int64{10}},
+		"no descriptors, and nothing to close":              {results{full}, false, 0, []int64{5}},
+		"no descriptors, after a connection that was taken": {results{connect, connect, full, connect, full}, true, 2, []int64{10}},
+		"another error": {results{connect, other}, false, 0, []int64{5}},
+		"other errors, a connection, and one more": {results{other, other, other, connect, other}, false, 0, []int64{5, 10, 20, 5}},
 	} {
 		s := &script{results: tt.results}
+		p := &pauses{last: func() bool { return s.calls >= len(s.results) }}
 		tun := testTuning()
+		tun.sleep = p.sleep
 		l := &Listener{log: &logs{}, conns: newConnTable(tun), closing: make(chan struct{}), tuning: tun}
-		l.tuning.now = func() time.Time { // the report of an error asks for the time
-			if s.calls == len(s.results) {
-				close(l.closing)
-			}
-			return time.Now()
-		}
 		l.accept(s)
 		l.conns.abortAll()
 		l.producers.Wait()
@@ -938,6 +949,9 @@ func TestAcceptErrors(t *testing.T) {
 		}
 		if evicted := l.conns.stats().ConnectionsEvicted; s.calls != want || evicted != tt.evicted {
 			t.Errorf("%s: the socket was asked %d times, want %d; %d connections closed, want %d", what, s.calls, want, evicted, tt.evicted)
+		}
+		if !slices.Equal(p.made, tt.pauses) {
+			t.Errorf("%s: pauses of %v ms, want %v", what, p.made, tt.pauses)
 		}
 	}
 }
@@ -992,61 +1006,305 @@ func TestSocketErrors(t *testing.T) {
 	must(t, l.tcp[0].SetDeadline(past))
 }
 
-// TestUDPBackoff sees that a message that arrives makes the pauses short again. One after another,
-// the first 7 errors have pauses of 5 to 320 ms, and the next one would have 640. So whoever does not
-// forget them never answers in less time after an error, and who does needs only be fast once.
-func TestUDPBackoff(t *testing.T) {
-	const errorsBefore, next = 7, 640 * time.Millisecond
-	socket, err := openUDP(t.Context(), netip.MustParseAddrPort("127.0.0.1:0"))
-	must(t, err)
-	r, _ := newResponder(testZones(t))
-	tun, now := testTuning(), time.Now()
-	tun.now = func() time.Time { return now } // only the first error is in the log
-	l := &Listener{handler: r.Respond, log: &logs{}, tuning: tun, limiter: newLimiter(0, 0, nil, tun.now), closing: make(chan struct{})}
-	l.producers.Go(func() { l.readUDP(socket) }) // a single one, whose pauses are the ones seen
-	defer func() {
-		close(l.closing)
-		must(t, socket.SetReadDeadline(past))
-		l.producers.Wait()
-		must(t, socket.Close())
-	}()
-	c := dialAddr(t, netip.MustParseAddrPort(socket.LocalAddr().String()), "udp")
-	fail := func(times int64) {
-		before := l.udpErrors.skipped.Load()
-		must(t, socket.SetReadDeadline(past))
-		eventually(t, "errors", func() bool { return l.udpErrors.skipped.Load() >= before+times })
-		must(t, socket.SetReadDeadline(time.Time{}))
-	}
-	fail(errorsBefore - 1) // and the first one, in the log
-	c.wantOpen("after the errors")
-	eventually(t, "a short pause", func() bool {
-		start := time.Now()
-		fail(1)
-		c.wantOpen("after one more error")
-		return time.Since(start) < next
-	})
+// packets is a UDP socket that has some messages to receive, or an error in the place of one that is
+// nil, and then is closed. No system is in between.
+type packets struct {
+	in       [][]byte
+	sent     int
+	received func()       // called at each message, before it is there
+	sending  func() error // called at each answer
 }
 
-// TestBackoff sees that an error that repeats itself does not take the CPU.
-func TestBackoff(t *testing.T) {
-	var b backoff
-	start := time.Now()
-	for range 5 {
-		if !b.wait(nil) {
-			t.Fatal("stopped")
+func (p *packets) ReadMsgUDPAddrPort(b, _ []byte) (n, oobn, flags int, addr netip.AddrPort, err error) {
+	if len(p.in) == 0 {
+		return 0, 0, 0, netip.AddrPort{}, net.ErrClosed
+	}
+	msg := p.in[0]
+	p.in = p.in[1:]
+	if msg == nil {
+		return 0, 0, 0, netip.AddrPort{}, syscall.ENOBUFS
+	}
+	if p.received != nil {
+		p.received()
+	}
+	return copy(b, msg), 0, 0, netip.MustParseAddrPort("192.0.2.1:5300"), nil
+}
+
+func (p *packets) WriteMsgUDPAddrPort(b, _ []byte, _ netip.AddrPort) (n, oobn int, err error) {
+	if p.sending != nil {
+		if err := p.sending(); err != nil {
+			return 0, 0, err
 		}
 	}
-	if got, want := time.Since(start), (5+10+20+40+80)*time.Millisecond; got < want {
-		t.Errorf("5 errors in %v, want at least %v", got, want)
+	p.sent++
+	return len(b), 0, nil
+}
+
+// TestUDPBackoff has errors one after the other, a message, and more errors. The pauses go up to a
+// second, and the message makes them start again from the first one.
+func TestUDPBackoff(t *testing.T) {
+	query := ask("www.example", dns.TypeA).pack(t)
+	in := append(make([][]byte, 10), query)
+	in = append(in, make([][]byte, 2)...)
+	in = append(in, query, query, nil)
+	socket := &packets{in: in}
+	p := &pauses{last: func() bool { return len(socket.in) == 0 }}
+	tun := testTuning()
+	tun.sleep = p.sleep
+	r, _ := newResponder(testZones(t))
+	l := &Listener{handler: r.Respond, log: &logs{}, tuning: tun, limiter: newLimiter(0, 0, nil, tun.now), closing: make(chan struct{})}
+	l.readUDP(socket, l.newTally(UDP))
+	if want := []int64{5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000, 5, 10, 5}; !slices.Equal(p.made, want) {
+		t.Errorf("pauses of %v ms, want %v", p.made, want)
+	}
+	if socket.sent != 3 {
+		t.Errorf("%d answers, want 3", socket.sent)
+	}
+}
+
+// TestSleep waits for real, and stops at once when it is told to.
+func TestSleep(t *testing.T) {
+	start := time.Now()
+	if !sleep(minBackoff, nil) {
+		t.Error("stopped")
+	}
+	if got := time.Since(start); got < minBackoff {
+		t.Errorf("%v, want at least %v", got, minBackoff)
 	}
 	stop := make(chan struct{})
 	close(stop)
-	b = backoff(time.Hour)
-	if b.wait(stop) {
+	if sleep(time.Hour, stop) {
 		t.Error("it goes on after the end")
 	}
-	if time.Duration(b) != maxBackoff {
-		t.Errorf("a pause of %v", time.Duration(b))
+}
+
+// sharedClock is a time that only goes on when told, by any goroutine.
+type sharedClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *sharedClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *sharedClock) add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+// reach goes on for d, or only until the deadline, when it comes first.
+func (c *sharedClock) reach(d time.Duration, deadline time.Time) (err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	end := c.t.Add(d)
+	if !deadline.IsZero() && end.After(deadline) {
+		end, err = deadline, os.ErrDeadlineExceeded
+	}
+	if end.After(c.t) { // a deadline may be in the past
+		c.t = end
+	}
+	return err
+}
+
+// arrival is what a client sends some time after what it had sent before.
+type arrival struct {
+	after time.Duration
+	data  []byte
+}
+
+// slowClient is the side of the server of a connection with a client that takes its time, in a clock
+// that goes on with what it does. After what it has to send, it stays there, in silence, or closes its
+// side.
+type slowClient struct {
+	net.Conn
+	clock  *sharedClock
+	in     []arrival
+	closes bool
+	takes  []time.Duration // to take each answer
+
+	mu          sync.Mutex
+	read, write time.Time // deadlines
+	taken       int       // answers
+}
+
+func (s *slowClient) SetReadDeadline(t time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.read = t
+	return nil
+}
+
+func (s *slowClient) SetWriteDeadline(t time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.write = t
+	return nil
+}
+
+func (s *slowClient) Read(b []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.in) == 0 && s.closes {
+		return 0, io.EOF
+	} else if len(s.in) == 0 {
+		s.in = []arrival{{after: 1000 * time.Hour}}
+	}
+	a := &s.in[0]
+	if err := s.clock.reach(a.after, s.read); err != nil {
+		return 0, err
+	}
+	n := copy(b, a.data)
+	a.after, a.data = 0, a.data[n:]
+	if len(a.data) == 0 {
+		s.in = s.in[1:]
+	}
+	return n, nil
+}
+
+func (s *slowClient) Write(b []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.takes) == 0 {
+		return 0, net.ErrClosed
+	}
+	if err := s.clock.reach(s.takes[0], s.write); err != nil {
+		s.takes = nil
+		return 0, err
+	}
+	s.takes = s.takes[1:]
+	s.taken++
+	return len(b), nil
+}
+
+// serverSide returns a conn over s, whose real connection the client has already closed, so that
+// nothing has to wait for it.
+func serverSide(t *testing.T, l *Listener, s *slowClient) *conn {
+	t.Helper()
+	ln, err := openTCP(t.Context(), netip.MustParseAddrPort("127.0.0.1:0"), patience)
+	must(t, err)
+	defer func() { _ = ln.Close() }()
+	client := dialAddr(t, netip.MustParseAddrPort(ln.Addr().String()), "tcp")
+	tcp, err := ln.AcceptTCP()
+	must(t, err)
+	must(t, client.Close())
+	c := &conn{l: l, tcp: tcp, stream: s, source: netip.MustParseAddr("192.0.2.1"), slots: make(chan struct{}, l.tuning.pipeline)}
+	l.conns.add(c)
+	return c
+}
+
+// TestReadDeadline has clients that send each part before the limit, with the real limit and a clock
+// that goes on with them. The limit is for a whole message, and only another message starts it again.
+func TestReadDeadline(t *testing.T) {
+	const almost = 9 * time.Second
+	query := ask("www.example", dns.TypeA).pack(t)
+	one := framed(len(query), query)
+	malformed := framed(100, make([]byte, 100))
+	malformed[lengthLen+7] = 1 // answers, in a query: the header is enough to refuse it, and the rest is thrown away
+	// slowly sends data, whose first part comes at once and the rest a byte at a time.
+	slowly := func(data []byte, at int) (in []arrival) {
+		if at > 0 {
+			in = append(in, arrival{0, data[:at]})
+		}
+		for i := at; i < len(data); i++ {
+			in = append(in, arrival{almost, data[i : i+1]})
+		}
+		return in
+	}
+	const head = lengthLen + headerLen
+	for what, tt := range map[string]struct {
+		in       []arrival
+		messages int
+		closed   time.Duration
+	}{
+		"nothing":                            {nil, 0, 10 * time.Second},
+		"a header, slowly":                   {slowly(one, 0), 0, 10 * time.Second},
+		"the rest of a message, slowly":      {slowly(one, head), 0, 10 * time.Second},
+		"the rest of a malformed one":        {slowly(malformed, head), 0, 10 * time.Second},
+		"the last byte of each part, slowly": {[]arrival{{0, one[:head-1]}, {almost, one[head-1 : len(one)-1]}, {almost, one[len(one)-1:]}}, 0, 10 * time.Second},
+		"messages, each in time": {[]arrival{{almost, one}, {almost, one[:20]}, {0, one[20:]}, {almost, malformed}}, 3,
+			3*almost + 10*time.Second},
+		"a message in time and one that is not": {append([]arrival{{almost, one}}, slowly(one, 1)...), 1, almost + 10*time.Second},
+	} {
+		start := time.Now()
+		clock := &sharedClock{t: start}
+		tun := defaultTuning()
+		tun.now = clock.now
+		l := &Listener{log: &logs{}, tuning: tun, conns: newConnTable(tun), jobs: make(chan job)}
+		c := serverSide(t, l, &slowClient{clock: clock, in: tt.in})
+		messages := 0
+		l.workers.Go(func() { // who answers at once
+			for j := range l.jobs {
+				messages++
+				l.conns.give(c, j.buf)
+				<-c.slots
+			}
+		})
+		c.serve()
+		close(l.jobs)
+		l.workers.Wait()
+		if got := clock.now().Sub(start); got != tt.closed || messages != tt.messages {
+			t.Errorf("%s: closed after %v and %d messages, want %v and %d", what, got, messages, tt.closed, tt.messages)
+		}
+		if l.conns.conns.Len() != 0 || l.conns.held != 0 {
+			t.Errorf("%s: %d connections and %d bytes left", what, l.conns.conns.Len(), l.conns.held)
+		}
+	}
+}
+
+// TestStart has a connection with as many queries as it may have, because the client does not take the
+// answers. For the next query, the time to answer does not begin before there is room for it.
+func TestStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tun := defaultTuning()
+		tun.now, tun.pipeline = clock.now, 1
+		l := &Listener{tuning: tun, conns: newConnTable(tun), jobs: make(chan job)}
+		query := ask("www.example", dns.TypeA).pack(t)
+		c := serverSide(t, l, &slowClient{clock: clock, in: []arrival{{0, framed(len(query), query)}}, closes: true})
+		c.slots <- struct{}{}
+		l.producers.Go(c.serve)
+		synctest.Wait() // until it waits for room
+		clock.add(9 * time.Second)
+		<-c.slots
+		j := <-l.jobs
+		if late := clock.now().Sub(j.start); late != 0 {
+			t.Errorf("the time began %v before", late)
+		}
+		l.conns.give(c, j.buf)
+		<-c.slots
+		l.producers.Wait()
+	})
+}
+
+// TestWriteDeadline has a client that takes each answer before the limit, which is for each one, and
+// then one that it does not. The connection is closed, and only the answers that were sent count.
+func TestWriteDeadline(t *testing.T) {
+	start := time.Now()
+	clock := &sharedClock{t: start}
+	tun := defaultTuning()
+	tun.now = clock.now
+	l := &Listener{tuning: tun, conns: newConnTable(tun)}
+	client := &slowClient{clock: clock, takes: []time.Duration{9 * time.Second, 9 * time.Second, 9 * time.Second, time.Minute, 0}}
+	c := serverSide(t, l, client)
+	answers := l.newTally(TCP)
+	c.sending = true // it is called here, and not by reply
+	for range client.takes {
+		c.slots <- struct{}{}
+		c.reply(Reply{Message: make([]byte, headerLen)}, start, answers)
+	}
+	c.send()
+	if got := clock.now().Sub(start); got != 37*time.Second || client.taken != 3 {
+		t.Errorf("%d answers in %v, want 3 in 37s", client.taken, got)
+	}
+	if n := answers.answers[noType][dns.RCodeNoError].Load(); n != 3 {
+		t.Errorf("%d answers counted, want 3", n)
+	}
+	if l.conns.conns.Len() != 0 || len(c.slots) != 0 || c.sending {
+		t.Errorf("%d connections, %d answers to send, sending %v", l.conns.conns.Len(), len(c.slots), c.sending)
 	}
 }
 
@@ -1231,6 +1489,8 @@ type stream struct {
 	*bytes.Reader
 }
 
+func (s stream) SetReadDeadline(time.Time) error { return nil }
+
 func (s stream) Read(b []byte) (int, error) { return s.Reader.Read(b) }
 
 // FuzzStream reads what a client may send over TCP. A message comes out as it went in, and nothing
@@ -1243,7 +1503,8 @@ func FuzzStream(f *testing.F) {
 	f.Add(append([]byte{8, 0}, make([]byte, 2048)...))
 	f.Add([]byte("GET / HTTP/1.1\r\nHost: example\r\n\r\n"))
 	f.Fuzz(func(t *testing.T, data []byte) {
-		l := &Listener{conns: newConnTable(testTuning())}
+		tun := testTuning()
+		l := &Listener{tuning: tun, conns: newConnTable(tun)}
 		c := &conn{l: l, stream: stream{Reader: bytes.NewReader(data)}}
 		l.conns.add(c)
 		rest := data

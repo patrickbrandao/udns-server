@@ -71,9 +71,16 @@ type conn struct {
 
 // job is a message of a connection to be answered, or an answer to be sent.
 type job struct {
-	conn *conn
-	msg  []byte // in buf
-	buf  *buffer
+	conn  *conn
+	msg   []byte // in buf
+	buf   *buffer
+	start time.Time // of a message: when it was there to be answered
+
+	// These are of an answer, to count it once it is sent.
+	tally *tally
+	typ   dns.Type
+	rcode dns.RCode
+	took  time.Duration
 }
 
 // acceptor is what accept uses of a net.TCPListener.
@@ -97,7 +104,7 @@ func (l *Listener) accept(ln acceptor) {
 				pause = backoff(minBackoff)
 				continue
 			}
-			if !pause.wait(l.closing) {
+			if !l.wait(&pause) {
 				return
 			}
 			continue
@@ -130,7 +137,7 @@ func (l *Listener) admit(tcp *net.TCPConn) {
 func (c *conn) serve() {
 	for {
 		// The limit is for the whole message: it does not start again with each byte.
-		_ = c.stream.SetReadDeadline(time.Now().Add(c.l.tuning.idle))
+		_ = c.stream.SetReadDeadline(c.l.tuning.now().Add(c.l.tuning.idle))
 		if c.stopping.Load() { // after the line above, which undoes what stopReading does
 			break
 		}
@@ -140,6 +147,7 @@ func (c *conn) serve() {
 		}
 		c.l.conns.used(c)
 		c.slots <- struct{}{}
+		j.start = c.l.tuning.now() // not before: the line above may wait for the client to take answers
 		c.l.jobs <- j
 	}
 	for range cap(c.slots) { // until every answer is sent
@@ -153,7 +161,7 @@ func (c *conn) serve() {
 // do that. So the connection stays in the table until the client has everything, or until it took
 // longer than it may: then the system forgets the rest.
 func (c *conn) finish() {
-	_ = c.tcp.SetWriteDeadline(time.Now().Add(c.l.tuning.idle))
+	_ = c.tcp.SetWriteDeadline(c.l.tuning.now().Add(c.l.tuning.idle))
 	if err := sendRest(c.tcp); err != nil {
 		c.abort()
 	} else {
@@ -215,24 +223,25 @@ func (c *conn) discard(n int) bool {
 	return err == nil
 }
 
-// work answers the messages of all connections. It never waits for a client.
-func (l *Listener) work() {
+// work answers the messages of all connections. It never waits for a client. The answers count in t
+// when they are sent, which other goroutines do.
+func (l *Listener) work(t *tally) {
 	buf := make([]byte, dns.MaxMessageLen)
 	for j := range l.jobs {
 		reply := l.respond(buf, Query{Message: j.msg, Source: j.conn.source, Transport: TCP})
-		j.conn.reply(reply)
+		j.conn.reply(reply, j.start, t)
 		l.conns.give(j.conn, j.buf) // not before: the reply may still refer to the message
 	}
 }
 
-// reply gives an answer to be sent.
-func (c *conn) reply(r Reply) {
+// reply gives an answer to be sent, for a message that came at start.
+func (c *conn) reply(r Reply, start time.Time, t *tally) {
 	// After something that is not a query, nothing good is to be expected, and each malformed
 	// message costs the client a new connection.
 	if r.Message == nil || r.RCode == dns.RCodeFormErr {
 		c.stopReading()
 	}
-	a := job{conn: c}
+	a := job{conn: c, tally: t, typ: r.Type, rcode: r.RCode}
 	if size := lengthLen + len(r.Message); r.Message != nil && len(r.Message) <= dns.MaxMessageLen {
 		a.buf = c.l.conns.take(c, size)
 	}
@@ -242,6 +251,7 @@ func (c *conn) reply(r Reply) {
 	}
 	a.msg = binary.BigEndian.AppendUint16(a.buf.data[:0], uint16(len(r.Message))) //nolint:gosec // it was compared above
 	a.msg = append(a.msg, r.Message...)
+	a.took = c.l.tuning.now().Sub(start)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -266,10 +276,12 @@ func (c *conn) send() {
 		c.answers = c.answers[1:]
 		c.mu.Unlock()
 
-		_ = c.stream.SetWriteDeadline(time.Now().Add(c.l.tuning.idle))
+		_ = c.stream.SetWriteDeadline(c.l.tuning.now().Add(c.l.tuning.idle))
 		if _, err := c.stream.Write(a.msg); err != nil {
 			c.abort() // the other answers fail at once
 			c.l.conns.remove(c)
+		} else {
+			a.tally.add(a.typ, a.rcode, a.took)
 		}
 		c.l.conns.give(c, a.buf)
 		<-c.slots
