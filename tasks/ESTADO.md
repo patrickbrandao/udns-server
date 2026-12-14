@@ -11,6 +11,7 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 110 entregue (6f5b2b4), sem apagar cache: `make crash` faz a imagem com `docker import` e não acrescenta registro ao cache do Docker (2.255 antes e depois de duas execuções); o contexto de `image-test` tem nome fixo; `make image` de uma versão exige o `SHA256SUMS` com a soma de cada binário. Uma mudança em `internal/` e outra em `web/` acrescentam cerca de 22 MB por `make check`. `make image` ainda troca o cache de Go compartilhado do Docker por um vazio. A limpeza automática ficou na P-06.
 - 2026-12-13: tarefa 107 entregue (e1aa86e): `make dist` e `make image` não executam mais o toolchain extraído sem conferência, nem configuração de pastas acima do repositório (o Vite rodava um `postcss.config.cjs` de fora); a imagem só recebe o nome final depois de conferida, e os testes dela rodam sempre. Os defeitos plantados da lista reprovam, um a um. O Go instalado nesta máquina é o 1.27.4: o risco existia aqui. Nem `make check-full` nem `make check-selftest` rodaram inteiros.
 - 2026-12-13: tarefa 105 entregue (81c617c): a comparação acusa resposta repetida, resposta lenta, conexão sem uso fechada fora do prazo, `DO` por TCP e RRSIG (25.205 perguntas, sem diferença sem explicação); o fuzzing acusa vazamento de 64 KiB por execução em 5 de 5, no macOS e em Linux; `make crash` confere as colunas do histórico e a reserva anulada por exclusão (três execuções seguidas, de 114 a 130 s). Nenhum defeito do produto. `selftest-compare.sh` rodou em grupos, não de uma vez: repetir ao fechar a F1. Um alvo muito rápido ainda passa do limite de memória entre duas medições.
 - 2026-12-13: tarefa 108 entregue (147be9a): a tela só diz que nada foi salvo quando a API diz, com um código de erro, ou quando o pedido não saiu. As 23 alterações foram testadas com rede caída, 502, 504 e respostas ilegíveis, e com a alteração feita e a resposta perdida; a nova tentativa não grava por cima em silêncio. A revisão antes de gravar mostra sempre o estado do servidor. Limites: pedido que nunca termina não tem prazo, e fechar um diálogo durante o envio perde o aviso de falha.
@@ -123,20 +124,21 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 110 | revisor | em andamento (cache do Docker deixado pelas verificações) |
 
 ## Revisões pendentes
 
+- 110 (commit 6f5b2b4): revisão em andamento desde 2026-12-13.
 - 107 (commit e1aa86e): revisão em andamento desde 2026-12-13.
-- 105 (commit 81c617c): revisão em andamento desde 2026-12-13.
-- 108 (commit 147be9a): revisão em andamento desde 2026-12-13.
-- **Para a primeira tarefa de DNS da F2:** `TestUDPBackoff` (`listen_test.go:1021-1026` em `10e66c2`) não nota uma pausa que volta pela metade em vez de zerar, e, com a pausa presa, reprova com a mensagem errada (revisão da 099).
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
 - **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 108: aprovada com 1 médio e 4 baixos (tarefa 113, da F2). Nenhuma tela afirma o que não sabe nem grava por cima em silêncio. 1017 testes passam. De 28 defeitos plantados, 15 acusados pelos testes; os do item 8 da tarefa reprovam todos.
+
+Revisão da 105: aprovada com 4 médios e 2 baixos, todos dos testes (tarefas 111 e 112, da F2). Nenhum defeito do produto. **Para o revisor, o critério de saída da F1 está provado em `81c617c`:** comparação com 25.205 perguntas e nenhuma diferença nova, e 600 interrupções em macOS e 600 em Linux sem lote pela metade. De 18 defeitos plantados, 13 acusados; passaram dois de memória, dois de prazo de conexão e um do roteiro (contado em dois plantios, que os testes do banco acusam).
 
 Revisão da 106: aprovada com 1 médio e 6 baixos (juntados à tarefa 108). Nenhum foco encoberto em 20 tamanhos de tela, nem com texto a 200%; a regra das barras não oscila. O médio: em celular comum, a revisão antes de gravar cobre o aviso de servidor isolado. De 55 defeitos plantados com resultado, 46 acusados.
 
@@ -379,7 +381,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em andamento: 110 (revisor). Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Nenhuma tarefa da F1 em andamento; faltam as revisões da 107 e da 110 e o fechamento da fase. As tarefas 111, 112 e 113 são da F2: não seguram a 0.0.2. Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -414,6 +416,7 @@ Resultado incerto de uma gravação (tarefa 108), para o `openapi.yaml`:
 
 - todo problema da API tem `code` estável e significa que nada foi feito; um código próprio para resultado desconhecido, como erro de disco
   na confirmação; a API não usa 502 nem 504;
+- um erro com `code` garante que tudo foi desfeito, também em 5xx; nome de token e de chave TSIG é único (revisão da 108);
 - `zone_exists` e `version_conflict` entram no contrato;
 - criar token ou chave TSIG não tem versão: recusar nome repetido ou aceitar um identificador do pedido;
 - registro de consultas, debug, senha e permissão nova não têm `If-Match`;
