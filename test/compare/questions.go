@@ -18,7 +18,7 @@ var typeNames = []struct {
 }{
 	{typeA, "A"}, {typeAAAA, "AAAA"}, {257, "CAA"}, {typeCNAME, "CNAME"}, {typeDS, "DS"}, {typeHTTPS, "HTTPS"},
 	{typeMX, "MX"}, {typeNS, "NS"}, {typePTR, "PTR"}, {typeSOA, "SOA"}, {typeSRV, "SRV"}, {44, "SSHFP"},
-	{typeSVCB, "SVCB"}, {52, "TLSA"}, {typeTXT, "TXT"}, {46, "RRSIG"}, {47, "NSEC"}, {48, "DNSKEY"},
+	{typeSVCB, "SVCB"}, {52, "TLSA"}, {typeTXT, "TXT"}, {typeRRSIG, "RRSIG"}, {typeNSEC, "NSEC"}, {typeDNSKEY, "DNSKEY"},
 	{65400, "TYPE65400"}, {typeANY, "ANY"},
 }
 
@@ -27,6 +27,12 @@ func typeText(t uint16) string {
 		if n.number == t {
 			return n.name
 		}
+	}
+	switch t {
+	case typeNSEC3:
+		return "NSEC3"
+	case typeNSEC3PARAM:
+		return "NSEC3PARAM"
 	}
 	return fmt.Sprintf("TYPE%d", t)
 }

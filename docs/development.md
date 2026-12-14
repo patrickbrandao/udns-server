@@ -16,8 +16,9 @@ macOS or Linux, with:
 - Google Chrome, for `make check-full` (or `CHROME_PATH` pointing to Chrome or Chromium)
 - Git and network access: Go modules, npm packages, the Linux test image (first use only) and the vulnerability
   databases are downloaded; the `image-test` step also downloads, when the build cache of Docker is cold, the base
-  images of the `Dockerfile`, and runs `go mod download` and `npm ci` inside the build; the `compare` step of
-  `make check-full` downloads then the packages of the other DNS servers (about 60 MB, from `snapshot.debian.org`)
+  images of the `Dockerfile`, and runs `go mod download` and `npm ci` inside the build; the `compare` and
+  `validate` steps of `make check-full` download then the packages of the other DNS servers and of the validators (about
+  60 MB for `compare`, from `snapshot.debian.org`)
 
 ## Commands
 
@@ -46,8 +47,9 @@ when it reaches its end: if it stops before (a syntax error, also from a change 
 with `stopped before the last case`. To run some of them: `sh test/check/selftest.sh --list` lists the cases, with
 what each proves, and `sh test/check/selftest.sh fmt hook-pass` runs only those, in the order of the list (the case
 `baseline`, a whole `make check` on the unchanged copy, runs only when named). The cases for the `containers` step
-also run alone, in about a minute: `sh test/check/selftest-containers.sh`; and so do the ones for `compare`, `crash`
-and `fuzz`, in about 45 minutes: `sh test/check/selftest-compare.sh`, or with a word of their names to run only some.
+also run alone, in about a minute: `sh test/check/selftest-containers.sh`; and so do the ones for `compare`,
+`validate`, `crash` and `fuzz`, in more than an hour: `sh test/check/selftest-compare.sh`, or with a word of their names
+to run only some.
 The cases `release-environment`, `release-node` and `release-shared` build the web interface with `make dist`, which needs
 a `TMPDIR` where no other user writes ([below](#artifacts-of-a-version)): on Linux, set it to a folder of yours, since
 `/tmp` does not serve.
@@ -99,6 +101,7 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `web-browser` | `npm run test:browser` in `web/`: the built interface in Google Chrome (content security policy, accessibility, layout, keyboard) |
 | `containers` | Builds the image and starts the three servers of `deploy/dev`, then proves the limits of specs/003 and the exit criterion of phase F0 by running them; see below |
 | `compare` | Asks our server and BIND, Knot and NSD the same questions, about the same zones: a difference that the list does not explain fails, and so does one of the list that is no longer there ([below](#comparison-with-other-dns-servers)) |
+| `validate` | Gives our signed zones, over the network, to validators of three other projects: each has to approve them, and to refuse the same zones with one defect ([below](#validators-of-dnssec)) |
 | `crash` | Kills a process that writes batches, hundreds of times, at random moments: each batch has to be whole or absent after the restart ([below](#interrupted-writes)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
@@ -532,6 +535,33 @@ To change something:
   base image is pinned by digest, and the packages come from the archive of Debian at a fixed instant, so the servers
   are the same whenever it is built.
 
+### Validators of DNSSEC
+
+`make validate` runs `udns-server serve` with signed zones, in a container without a network, and programs of other
+projects that check DNSSEC. It takes less than three minutes, most of them for the waits of the last part, and has to end in 30. The
+image is the one of `compare` with the validators added. `test/compare/validate.go` is where it begins.
+
+| Part | What it does |
+|---|---|
+| Whole zones | Puts each zone together from the answers, by the chain, and gives it to `dnssec-verify` (BIND), `kzonecheck` (Knot) and `ldns-verify-zone` |
+| Answers | Asks `delv` (BIND) and `unbound` for data, names that do not exist, types that do not exist, wildcards and delegations, over UDP and TCP |
+| Defects | Changes one thing between the server and the validators, such as a signature, a proof, a name of the chain, a date or the DS, and signs the rest again: each has to be refused, for that reason |
+| Other servers | BIND, Knot and NSD get the zones that ours signed, and have to send the same signatures and proofs |
+| The life of a zone | Five `unbound` ask all the time while two zones get DNSSEC, give up a change of key, make one and end DNSSEC. The server is killed at each step and in the middle of each wait. At each step one of the five has just got everything, and another asks a cache that has only what that wait is for: a wait that is too short fails every time, and not by luck. No answer may be refused |
+
+All but the last are done four times: with NSEC3 and NSEC, with one key and during a change of key. The zones are the
+ones of `compare`, plus `test/compare/signed/`.
+
+- **What a validator does not look for** is not asked of it: `dnssec-verify` and `kzonecheck` do not look at the DS, and
+  `ldns-verify-zone` not at the types in the chain (`defects.go`). None of the three sees a signature of a wildcard that
+  says the wrong number of labels: only the answers show it.
+- **What a validator refuses without a defect of ours** is in `refusals` (`online.go`): NS records at a wildcard, which they
+  take for a delegation, and the order that `kzonecheck` gives to names with bytes zero. The differences from the other
+  servers are in `allowedDifferences` (`peers.go`). One that is no longer there fails.
+- **Memory:** `sh scripts/check-cache.sh sh scripts/check-validate.sh .cache/check --memory` proves what
+  [dns.md](dns.md#when-the-memory-is-not-enough) says of a reverse zone of 50,000 addresses, in containers of 256, 384 and 640
+  MB. It is not part of `make check-full`. Run it after a change to how much memory the signatures take.
+
 ### Interrupted writes
 
 `make crash` runs `test/crash`, a program for the tests only: nothing of it is part of the binary or of the image of the
@@ -918,6 +948,7 @@ The versions are set at the top of the `Makefile`. Changing one makes the next r
 | gitleaks | v8.30.1 |
 | Linux test image | `golang:1.27.5-trixie`, pinned by digest |
 | BIND, Knot and NSD (`compare`) | 9.20.30, 3.4.6 and 4.12.0, the packages of Debian 13 in `test/compare/Dockerfile`, on an image pinned by digest |
+| unbound and ldns (`validate`) | 1.26.2 and 1.8.4, the packages of Debian 13 in the same file. The other validators are the ones of BIND and Knot |
 
 gofmt comes with the Go toolchain of `go.mod`. Prettier, ESLint, TypeScript, the test runner and playwright-core are
 pinned in `web/package-lock.json`.
@@ -941,6 +972,7 @@ pinned in `web/package-lock.json`.
   `make containers`.
 - **compare:** each difference shows both answers, and the summary has a line for each name. See
   [Accepted differences](#accepted-differences). To run the step alone: `make compare`.
+- **validate:** each line has the validator, the kind of answer and what it said. To run the step alone: `make validate`.
 - **crash:** the message says which batch, and what was expected. When it has two lines, the one of the database is
   often nearer to the cause. The data folder, as the killed process left it, is in
   `.cache/check/crash-failure.<random>` until `make clean`: open a copy of it. `stopped before the end` is no failure of

@@ -1,0 +1,40 @@
+; A zone with what tends to go wrong with DNSSEC: the one of internal/dnssec/zone_test.go, for the programs
+; of other projects (task 130). Only the step [validate] has it, and not [compare].
+@ 3600 SOA ns1 admin 1 7200 600 3600000 60
+@ 3600 NS ns1
+@ 3600 NS NS2.Example.NET.
+@ 3600 MX 10 Mail
+@ 3600 CAA 0 issue "ca.example.net"
+ns1 3600 A 192.0.2.1
+Mail 300 A 192.0.2.25
+Mail 300 A 192.0.2.5
+Mail 60 AAAA 2001:db8::25
+a.b.c.d.Deep 3600 TXT "four names above it have no records"
+x.d.deep 3600 TXT "one of them has two names below"
+*.wild 3600 A 192.0.2.3
+*.wild 3600 MX 10 mail
+there.wild 3600 TXT "not covered"
+x.*.hollow 3600 A 192.0.2.4
+a.*.inside 3600 A 192.0.2.4
+*.toalias 3600 CNAME www.wild
+alias 3600 CNAME Mail
+chain 3600 CNAME alias
+lost 3600 CNAME nothing
+out 3600 CNAME www.example.net.
+loop 3600 CNAME loop
+unsigned 3600 NS ns.unsigned
+unsigned 3600 NS ns.example.net.
+ns.unsigned 3600 A 192.0.2.6
+ns.unsigned 3600 AAAA 2001:db8::6
+signed 3600 NS ns1
+signed 3600 DS 12345 13 2 d4b7d520e7bb5f0f67674a0cceb1e3e0614b93c4f9e99b8383f6a1e4469da50a
+signed 3600 A 192.0.2.7
+below.nothing.cut 3600 NS ns1
+\000 3600 A 192.0.2.8
+\000.\001 3600 A 192.0.2.8
+a\000 3600 A 192.0.2.8
+\255\200 3600 A 192.0.2.9
+\@\. 3600 A 192.0.2.9
+zerottl 0 A 192.0.2.10
+longttl 2147483647 A 192.0.2.11
+z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z 3600 A 192.0.2.12

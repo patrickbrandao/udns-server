@@ -3,10 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/big"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -15,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -144,6 +144,7 @@ type process struct {
 	address string
 	log     lockedBuffer
 	stop    func()
+	signal  func(os.Signal)
 	done    chan struct{} // closed when it ends
 }
 
@@ -197,19 +198,25 @@ func (d *daemon) start(ctx context.Context, dir string, zones []zone) (*process,
 	if err := os.WriteFile(config, []byte(d.config(dir, port, append(names, pendingZone))), 0o600); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(ctx)
 	args := make([]string, len(d.run))
 	for i, a := range d.run {
 		args[i] = strings.ReplaceAll(a, "%s", config)
 	}
+	return startProcess(ctx, d.name, dir, net.JoinHostPort("127.0.0.1", port), args)
+}
+
+// startProcess starts a server that listens on address, in the folder dir.
+func startProcess(ctx context.Context, name, dir, address string, args []string) (*process, error) {
+	ctx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...) //nolint:gosec // a fixed command, with the name of a file made here
 	cmd.Dir = dir
-	p := &process{name: d.name, address: net.JoinHostPort("127.0.0.1", port), done: make(chan struct{})}
+	p := &process{name: name, address: address, done: make(chan struct{})}
 	cmd.Stdout, cmd.Stderr = &p.log, &p.log
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return nil, err
 	}
+	p.signal = func(s os.Signal) { _ = cmd.Process.Signal(s) } // the error is that it ended
 	p.stop = func() {
 		cancel()
 		<-p.done
@@ -228,21 +235,25 @@ func (d *daemon) versionOf(ctx context.Context) string {
 	return line
 }
 
+// The ports of the servers.
+const firstPort, portCount = 10000, 20000
+
+var (
+	portsUsed atomic.Uint32
+	// portsFrom is any place, for another run of this program at the same time.
+	portsFrom = rand.Uint32N(portCount) //nolint:gosec // G404: any place will do
+)
+
 // freePort returns a port of an address of this machine that is free over UDP and TCP. It is below the ones that the
 // system gives to who does not choose one, such as the connections of the clients, which could
-// otherwise take it before the server does.
+// otherwise take it before the server does, and the next call returns another one.
 func freePort(ctx context.Context, host string) (string, error) {
-	const first, count = 10000, 20000
 	var (
 		lc   net.ListenConfig
 		last error
 	)
 	for range 100 {
-		n, err := rand.Int(rand.Reader, big.NewInt(count))
-		if err != nil {
-			return "", err
-		}
-		port := strconv.FormatInt(first+n.Int64(), 10)
+		port := strconv.FormatUint(uint64(firstPort+(portsFrom+portsUsed.Add(1))%portCount), 10)
 		l, err := lc.Listen(ctx, "tcp", net.JoinHostPort(host, port))
 		if err != nil {
 			last = err

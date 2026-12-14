@@ -1,0 +1,4 @@
+; NS records at a wildcard, which delegate nothing (RFC 4592, section 4.2) and are signed.
+@ 3600 SOA ns1.example. admin.example. 1 7200 600 3600000 300
+@ 3600 NS ns1.example.
+*.w 300 NS ns1.example.

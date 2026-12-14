@@ -71,7 +71,7 @@ chmod 0755 "$work" "$work/compare"
 
 echo "compare: building the image of the other servers (its output is shown only when it fails)"
 # From the standard input: there is no build context, so nothing of the repository goes in.
-docker_build() { exec docker build --progress plain --load -t "$image" - <test/compare/Dockerfile >"$work/build.log" 2>&1; }
+docker_build() { exec docker build --progress plain --load --target servers -t "$image" - <test/compare/Dockerfile >"$work/build.log" 2>&1; }
 if ! run docker_build; then
 	cat "$work/build.log" >&2
 	echo "compare: the image of test/compare/Dockerfile could not be built" >&2

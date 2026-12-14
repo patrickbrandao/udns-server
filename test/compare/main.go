@@ -24,6 +24,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/server"
+	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
 const (
@@ -40,12 +41,36 @@ const (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := compare(ctx, "", os.Stdout, daemons, acceptedDifferences)
+	step, err := run(ctx, os.Args[1:], os.Stdout)
 	stop()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "compare: %v\n", err)
+		fmt.Fprintf(os.Stderr, "%s: %v\n", step, err)
 		os.Exit(1)
 	}
+}
+
+// run does what the arguments say: without any, the comparison.
+//
+//	validate <our server> [its arguments]
+//	memory-make <data folder>
+//	memory-check <nsec or nsec3> <what fits> <password> <addresses of DNS, of the metrics and of the API>
+func run(ctx context.Context, args []string, out io.Writer) (step string, err error) {
+	if len(args) == 0 {
+		return "compare", compare(ctx, "", out, daemons, acceptedDifferences)
+	}
+	switch {
+	case args[0] == "validate" && len(args) > 1:
+		return args[0], validate(ctx, args[1:], "", out)
+	case args[0] == "memory-make" && len(args) == 2:
+		return args[0], memoryMake(ctx, args[1], memoryRecords)
+	case args[0] == "memory-check" && len(args) == 7:
+		c := memoryCase{
+			ours: &ourServer{address: args[4], metrics: args[5]}, api: args[6], denial: store.Denial(args[1]), fits: args[2],
+			records: memoryRecords, samples: 20, out: out,
+		}
+		return args[0], c.check(ctx, args[3])
+	}
+	return "compare", fmt.Errorf("unknown arguments: %q", args)
 }
 
 // errFailed means that the comparison was done and did not pass.

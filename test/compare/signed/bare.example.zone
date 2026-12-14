@@ -1,0 +1,4 @@
+; The zone that example. delegates without a DS record: it is not signed.
+@ 3600 SOA ns1.example. admin.example. 1 7200 600 3600000 300
+@ 3600 NS ns1.example.
+www 300 A 192.0.2.102

@@ -19,6 +19,11 @@ import (
 //go:embed zones
 var zoneFiles embed.FS
 
+// The zones that only validate has.
+//
+//go:embed signed
+var signedFiles embed.FS
+
 const zoneSuffix = ".zone"
 
 // pendingZone is a zone that the other servers have in their configuration without a file, and
@@ -66,28 +71,41 @@ func (z *zone) absolute(owner string) string {
 	switch {
 	case owner == "@":
 		return z.name
-	case strings.HasSuffix(owner, "."):
+	case strings.HasSuffix(owner, ".") && !strings.HasSuffix(owner, `\.`):
 		return owner
 	default:
 		return owner + "." + z.name
 	}
 }
 
-// readZones reads the embedded zone files.
+// readZones reads the zones that every server has.
 func readZones() ([]zone, error) {
-	entries, err := zoneFiles.ReadDir("zones")
+	zones, err := readFolder(zoneFiles, "zones")
 	if err != nil {
 		return nil, err
 	}
-	zones := []zone{{name: vastZone, text: vastText()}}
+	vast := zone{name: vastZone, text: vastText()}
+	if vast.lines, err = readZoneFile(vast.text); err != nil {
+		return nil, err
+	}
+	return append([]zone{vast}, zones...), nil
+}
+
+// readFolder reads the zone files of an embedded folder.
+func readFolder(files embed.FS, folder string) ([]zone, error) {
+	entries, err := files.ReadDir(folder)
+	if err != nil {
+		return nil, err
+	}
+	var zones []zone
 	for _, e := range entries {
-		text, err := zoneFiles.ReadFile(path.Join("zones", e.Name()))
+		text, err := files.ReadFile(path.Join(folder, e.Name()))
 		if err != nil {
 			return nil, err
 		}
 		name, ok := strings.CutSuffix(e.Name(), zoneSuffix)
 		if !ok {
-			return nil, fmt.Errorf("zones/%s: not the name of a zone file", e.Name())
+			return nil, fmt.Errorf("%s/%s: not the name of a zone file", folder, e.Name())
 		}
 		zones = append(zones, zone{name: name + ".", text: string(text)})
 	}
@@ -131,6 +149,25 @@ func (z *zone) build() (*dns.Zone, error) {
 	if err != nil {
 		return nil, err
 	}
+	rrsets, err := z.sets()
+	if err != nil {
+		return nil, err
+	}
+	made, problems := dns.NewZone(origin, rrsets)
+	for i := range problems {
+		if !problems[i].Warning {
+			return nil, &problems[i]
+		}
+	}
+	return made, nil
+}
+
+// sets returns the sets of records of the zone as the product reads them.
+func (z *zone) sets() ([]dns.RRset, error) {
+	origin, err := dns.ParseName(z.name)
+	if err != nil {
+		return nil, err
+	}
 	type key struct{ owner, typ string }
 	type set struct {
 		ttl   uint32
@@ -167,13 +204,7 @@ func (z *zone) build() (*dns.Zone, error) {
 		}
 		rrsets = append(rrsets, s)
 	}
-	made, problems := dns.NewZone(origin, rrsets)
-	for i := range problems {
-		if !problems[i].Warning {
-			return nil, &problems[i]
-		}
-	}
-	return made, nil
+	return rrsets, nil
 }
 
 // buildZones makes all the zones as the product does.

@@ -459,6 +459,43 @@ func flagsText(flags uint16) string {
 	return s
 }
 
+// pack writes the message, without compression.
+func (m *message) pack() []byte {
+	b := make([]byte, headerLen, m.size+512)
+	binary.BigEndian.PutUint16(b, m.id)
+	binary.BigEndian.PutUint16(b[2:], m.flags|uint16(m.opcode&0xf)<<11|uint16(m.rcode&0xf))
+	count := func(i, n int) { binary.BigEndian.PutUint16(b[4+2*i:], uint16(n&0xffff)) }
+	if len(m.question) > 0 {
+		count(0, 1)
+		b = append(b, m.question...)
+	}
+	for s, records := range m.sections {
+		n := len(records)
+		for _, r := range records {
+			b = append(b, r.name...)
+			b = binary.BigEndian.AppendUint16(b, r.typ)
+			b = binary.BigEndian.AppendUint16(b, r.class)
+			b = binary.BigEndian.AppendUint32(b, r.ttl)
+			b = binary.BigEndian.AppendUint16(b, uint16(len(r.data)&0xffff))
+			b = append(b, r.data...)
+		}
+		if section(s) == additional && m.edns != nil {
+			n++
+			flags := m.edns.z
+			if m.edns.do {
+				flags |= 0x8000
+			}
+			b = append(b, 0, 0, typeOPT)
+			b = binary.BigEndian.AppendUint16(b, m.edns.size)
+			b = append(b, byte(m.rcode>>4&0xff), m.edns.version)
+			b = binary.BigEndian.AppendUint16(b, flags)
+			b = append(b, 0, 0)
+		}
+		count(1+s, n)
+	}
+	return b
+}
+
 // query is a query to be written.
 type query struct {
 	id      uint16

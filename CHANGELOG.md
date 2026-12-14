@@ -193,6 +193,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Answers from zones in memory: a delegation whose addresses do not fit even over TCP is answered with its servers and
   the addresses that fit, with `TC`, and no longer without records; the `SERVFAIL` after a defect has the question and the
   OPT record; and names with thousands of types, chains of aliases and long names take much less time.
+- `make check-full` gives the signed zones of the server to `dnssec-verify`, `kzonecheck`, `ldns-verify-zone`, `delv` and
+  `unbound`, with and without defects, and follows with five resolvers a zone that gets DNSSEC, changes its key and ends
+  it, while the server is killed at each step (step `validate`).
 - `make check-full` compares the answers of the server with the ones of BIND, Knot and NSD, and runs every fuzz target for
   15 minutes in all. `docs/development.md` has each difference that is accepted, with its reason.
 - `make check-full` kills a process that writes to the database with `SIGKILL`, at least 600 times at random moments, and

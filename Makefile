@@ -76,6 +76,10 @@
 #                in a container, and fails on any difference that is not explained in
 #                test/compare/accepted.go, or that is no longer there (specs/005; D-0032);
 #                Docker must be running
+#   validate     gives signed zones, answered by the binary of the server, to programs of other
+#                projects that check DNSSEC, compares the signed answers with the ones of BIND, Knot
+#                and NSD, and follows a zone with five resolvers from before DNSSEC to after it, in
+#                a container without a network (specs/006); Docker must be running
 #   crash        kills a process that writes batches with SIGKILL, 600 times or more, at random
 #                moments, in a container, and fails when a batch is not whole or absent after the
 #                restart (specs/007; test/crash); Docker must be running
@@ -91,8 +95,8 @@
 # web-deps and the first run download Go modules and npm packages; test downloads
 # GO_LINUX_IMAGE the first time (the Linux tests themselves run without network); and
 # image-test, with a cold build cache, downloads the base images of the Dockerfile and runs
-# go mod download and npm ci inside the build; compare, with a cold build cache, downloads the base
-# image and the packages of test/compare/Dockerfile.
+# go mod download and npm ci inside the build; compare and validate, with a cold build cache, download the
+# base image and the packages of test/compare/Dockerfile.
 #
 # Nothing from outside may make check or check-full say they passed without running their
 # steps on the files of the repository (tasks 031, 046 and 052; D-0053, "Limite da verificação
@@ -228,7 +232,7 @@ endif
 # the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare crash fuzz
+override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -299,7 +303,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare crash fuzz \
+.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash fuzz \
 	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -461,6 +465,12 @@ compare:
 	@$(call banner,compare: our answers and the ones of BIND Knot and NSD)
 	@$(CACHED) sh $(ROOT)/scripts/check-compare.sh $(CACHE_DIR) || \
 		$(call fail,compare,an answer is not equivalent to the other servers or the comparison could not run; see the output above)
+
+# Nothing of it enters the product. See scripts/check-validate.sh, also for the cases of memory.
+validate:
+	@$(call banner,validate: signed zones and validators of other projects)
+	@$(CACHED) sh $(ROOT)/scripts/check-validate.sh $(CACHE_DIR) || \
+		$(call fail,validate,a validator does not see the signed zones as it should or the step could not run; see the output above)
 
 # Nothing of it enters the product. See scripts/check-crash.sh.
 crash:

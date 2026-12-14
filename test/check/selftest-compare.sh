@@ -1,8 +1,9 @@
 #!/bin/sh
-# Proves that the steps [compare], [crash] and [fuzz] of `make check-full` (tasks 079, 080, 096, 101,
-# 105 and 114) fail, naming the defect: [compare] when an answer of the product is wrong, comes twice or late,
-# when a connection without use is closed too soon or too late, or when the list of accepted differences
-# does not say what happens; [crash] when a batch is written in two parts, is confirmed too soon or never
+# Proves that the steps [compare], [validate], [crash] and [fuzz] of `make check-full` (tasks 079, 080, 096,
+# 101, 105, 114 and 130) fail, naming the defect: [compare] when an answer of the product is wrong, comes twice
+# or late, when a connection without use is closed too soon or too late, or when the list of accepted differences
+# does not say what happens; [validate] when a signature, a proof or the chain is wrong, or a wait of a change of
+# key or of the end of DNSSEC is too short; [crash] when a batch is written in two parts, is confirmed too soon or never
 # written, or moves the last version seen back, when one that was there already changes something, when a
 # deletion leaves something behind, when a table lacks what only a later batch needs, and when the history
 # does not have what was recorded; [fuzz] when an input breaks a target, when one never ends or takes too much
@@ -226,6 +227,40 @@ no longer there" \
 	{reason: "planted", servers: []string{"nsd"}, names: []string{"www.example."}, types: []string{"A"}, fields: "rcode", holds: always},/'
 compare_case "compare, accepted difference taken out of the list" "$new" \
 	test/compare/accepted.go 's/codes(5, 4)/codes(5, 9)/'
+
+# --- [validate] -------------------------------------------------------------------------------------
+# validate_case <name> <text> <file> <sed expression>: what programs of other projects have to find.
+validate_case() {
+	selected "$1" || return 0
+	edit "$3" "$4"
+	expect_fail "$1" "$2
+FAIL [validate]" make --no-print-directory validate
+}
+
+validate_case "validate, signature of a wildcard that counts the asterisk" "unbound udp: wildcard: any.wild.example. A: SERVFAIL
+delv tcp: wildcard: any.wild.example. A: " \
+	internal/dnssec/signature.go 's/^		n--$/		n -= 0/'
+validate_case "validate, signature that is not good yet" "ldns-verify-zone: whole zones: example.: refused
+DNSSEC signature not incepted yet" \
+	internal/dnssec/signature.go 's/now.Add(-Backdate)/now.Add(72*time.Hour)/'
+validate_case "validate, NXDOMAIN without the proof of the wildcard" "unbound udp: NXDOMAIN: 0.hard.test. A: SERVFAIL
+the defect could not be planted" \
+	internal/server/proof.go 's/ || a.prove(wildcardOf(r))$//'
+validate_case "validate, chain without a name" "kzonecheck: whole zones: example.: refused
+ldns-verify-zone: whole zones: example.: refused" \
+	internal/dnssec/chain.go 's/^func (b \*chainBuilder) add(name dns.Name, types \[\]dns.Type) {$/&\
+	if strings.HasPrefix(name.String(), "mail.") {\
+		return\
+	}/'
+validate_case "validate, DS that does not wait for the TTL of the zone" "wrong answers during the life of a zone
+validation failure" \
+	internal/server/waits.go 's/wait{total: duration(k.ZoneTTL), /wait{total: 0, /'
+validate_case "validate, change of key that does not wait for the TTL of the DS" "wrong answers during the life of a zone
+validation failure" \
+	internal/store/dnssec.go 's/return time.Duration(f.TTL)\*time.Second + time.Duration(f.KeyTTL)\*time.Second/return time.Duration(f.KeyTTL) * time.Second/'
+validate_case "validate, end of DNSSEC that does not wait for the TTL of the keys" "wrong answers during the life of a zone
+validation failure" \
+	internal/store/dnssec.go 's/return time.Duration(f.TTL)\*time.Second + time.Duration(f.KeyTTL)\*time.Second/return time.Duration(f.TTL) * time.Second/'
 
 # --- [crash] ----------------------------------------------------------------------------------------
 # crash_case <name> <text> <file> <sed expression>: the defects of writing that a killed process shows.

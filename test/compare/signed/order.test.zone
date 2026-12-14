@@ -1,0 +1,10 @@
+; Names whose canonical order is easy to get wrong (RFC 4034, section 6.1), and letters next to the others in ASCII.
+@ 3600 SOA ns1.example. admin.example. 1 7200 600 3600000 300
+@ 3600 NS ns1.example.
+\000 300 A 192.0.2.1
+\000\000 300 A 192.0.2.1
+\001\000.\000 300 A 192.0.2.1
+\001 300 A 192.0.2.1
+[x] 300 A 192.0.2.1
+Z{ 300 A 192.0.2.1
+z 300 A 192.0.2.1

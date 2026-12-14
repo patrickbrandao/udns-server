@@ -25,8 +25,19 @@ import (
 const fakeDaemon = "UDNS_COMPARE_FAKE_DAEMON"
 
 func TestMain(m *testing.M) {
+	if name := os.Getenv(fakeTool); name != "" {
+		if err := fakeToolMain(name, os.Args[1:]); err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		return
+	}
 	if os.Getenv(fakeDaemon) == "" {
-		os.Exit(m.Run())
+		code := m.Run()
+		if programDir != "" {
+			_ = os.RemoveAll(programDir)
+		}
+		os.Exit(code)
 	}
 	if err := serveFake(os.Args[len(os.Args)-1]); err != nil {
 		fmt.Println(err)
