@@ -1,0 +1,303 @@
+package auth
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/netip"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/config"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+// Options of a Manager. The zero value has the defaults.
+type Options struct {
+	SessionIdle time.Duration // auth.session_idle; 30 minutes
+	SessionMax  time.Duration // auth.session_max; 24 hours
+}
+
+// Manager has the accounts of a store and the sessions of this server. Its methods may be called
+// concurrently.
+type Manager struct {
+	store    *store.Store
+	reader   *reader
+	options  Options
+	limiter  *limiter
+	gate     *gate
+	sessions sessions
+	decoy    config.Secret // the verifier of no password
+
+	// What tests replace.
+	now    func() time.Time
+	derive kdf
+
+	// writes is held from before the accounts are read until a change of them is in the database, so that
+	// two changes cannot each count on the administrator that the other one takes away.
+	writes sync.Mutex
+}
+
+// New returns a Manager. The caller must call its Close, before the one of the store.
+func New(s *store.Store, o Options) *Manager { return newManager(s, o, time.Now, argon2id) }
+
+func newManager(s *store.Store, o Options, now func() time.Time, derive kdf) *Manager {
+	if o.SessionIdle <= 0 {
+		o.SessionIdle = 30 * time.Minute
+	}
+	if o.SessionMax <= 0 {
+		o.SessionMax = 24 * time.Hour
+	}
+	return &Manager{store: s, reader: newReader(s), options: o, limiter: newLimiter(now), gate: newGate(), decoy: config.NewSecret(decoy().encode()),
+		sessions: sessions{live: map[[sha256.Size]byte]*session{}}, now: now, derive: derive}
+}
+
+// Close stops following the store.
+func (m *Manager) Close() { m.reader.changes.Close() }
+
+// sessionsOfAccount is how many sessions an account may have in this server. Another login ends the one
+// that has been without use for the longest time.
+const sessionsOfAccount = 100
+
+// sessions are the web sessions of this server, by the SHA-256 of their values.
+type sessions struct {
+	mu   sync.Mutex
+	live map[[sha256.Size]byte]*session
+}
+
+type session struct {
+	account       string
+	created, used time.Time
+	// epoch is the one of the account when the session began. While the session changes the password,
+	// next is the one that the account will have.
+	epoch, next string
+}
+
+// over reports whether the session no longer counts. Who calls it holds sessions.mu.
+func (m *Manager) over(s *session, a *account) bool {
+	now := m.now()
+	return now.Sub(s.used) >= m.options.SessionIdle || now.Sub(s.created) >= m.options.SessionMax ||
+		a == nil || !a.Active || a.epoch != s.epoch && (s.next == "" || a.epoch != s.next)
+}
+
+// Session is a session that has just begun.
+type Session struct {
+	// Value goes in the cookie, and nowhere else. This server does not keep it.
+	Value   config.Secret
+	Account Account
+	Expires time.Time // used or not
+}
+
+// Login checks a password and begins a session. The address is the one of the client, as specs/003
+// tells it apart from the proxies. The errors:
+//
+//   - *LoginError: wrong name or password, or an account that is not active. Nothing tells which: not
+//     the text, nor the time, since a password is always checked, against a decoy if need be;
+//   - *WaitError and ErrBusy: nothing was checked, and the account was not looked up either;
+//   - the one of ctx, or of the store.
+func (m *Manager) Login(ctx context.Context, username string, password config.Secret, address netip.Addr) (Session, error) {
+	name := accountName(username)
+	a, err := m.checkPassword(ctx, name, password, address)
+	if err != nil {
+		return Session{}, err
+	}
+	value := config.NewSecret(hex.EncodeToString(random(32)))
+	now := m.now()
+	s := &session{account: name, created: now, used: now, epoch: a.epoch}
+
+	m.sessions.mu.Lock()
+	defer m.sessions.mu.Unlock()
+	count, oldest := 0, [sha256.Size]byte{}
+	for key, other := range m.sessions.live {
+		switch {
+		case now.Sub(other.used) >= m.options.SessionIdle, now.Sub(other.created) >= m.options.SessionMax:
+			delete(m.sessions.live, key)
+		case other.account == name:
+			if count == 0 || other.used.Before(m.sessions.live[oldest].used) {
+				oldest = key
+			}
+			count++
+		}
+	}
+	if count >= sessionsOfAccount {
+		delete(m.sessions.live, oldest)
+	}
+	m.sessions.live[digestOf(value)] = s
+	return Session{Value: value, Account: a.Account, Expires: now.Add(m.options.SessionMax)}, nil
+}
+
+// checkPassword returns the account if the password is the right one. Every failure counts.
+func (m *Manager) checkPassword(ctx context.Context, name string, password config.Secret, address netip.Addr) (*account, error) {
+	attempt, err := m.limiter.begin(name, address)
+	if err != nil {
+		return nil, err
+	}
+	failed := false
+	defer func() { attempt.end(failed) }()
+
+	if len(password.Reveal()) > maxPassword*4 { // in bytes: it is of no account, and would only take time
+		password = config.Secret{}
+	}
+	var before *account
+	var matches bool
+	var unread error
+	err = m.gate.run(ctx, func() {
+		var d *directory
+		if d, unread = m.reader.get(ctx); unread != nil {
+			return
+		}
+		expected := m.decoy
+		if before = d.accounts[name]; before != nil && before.usable {
+			expected = before.password
+		}
+		matches = parseVerifier(expected.Reveal()).matches(m.derive, password) && expected != m.decoy
+	})
+	if err == nil {
+		err = unread
+	}
+	if err != nil {
+		return nil, err
+	}
+	// The account may have changed while the password was being checked.
+	d, err := m.reader.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	a := d.accounts[name]
+	if !matches || a == nil || !a.Active || a.epoch != before.epoch {
+		failed = true
+		e := &LoginError{}
+		if before != nil {
+			e.Account = name
+		}
+		return nil, e
+	}
+	return a, nil
+}
+
+// Session returns the caller of a session, given the value of its cookie, and counts as use of it.
+// The error is ErrUnauthenticated if it does not count any more.
+func (m *Manager) Session(ctx context.Context, value config.Secret) (*Caller, error) {
+	return m.session(ctx, value, true)
+}
+
+// PeekSession is the same, for the requests that the page makes by itself: they do not keep alive
+// the session of somebody who left.
+func (m *Manager) PeekSession(ctx context.Context, value config.Secret) (*Caller, error) {
+	return m.session(ctx, value, false)
+}
+
+func (m *Manager) session(ctx context.Context, value config.Secret, use bool) (*Caller, error) {
+	key := digestOf(value)
+	d, err := m.reader.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resolve := func(d *directory) (*grant, error) {
+		m.sessions.mu.Lock()
+		defer m.sessions.mu.Unlock()
+		s := m.sessions.live[key]
+		if s == nil {
+			return nil, ErrUnauthenticated
+		}
+		a := d.accounts[s.account]
+		if m.over(s, a) {
+			delete(m.sessions.live, key)
+			return nil, ErrUnauthenticated
+		}
+		if use {
+			s.used, use = m.now(), false
+		}
+		return &grant{account: a, scope: Scope{Role: Administrator, AllZones: true}, session: true}, nil
+	}
+	g, err := resolve(d)
+	if err != nil {
+		return nil, err
+	}
+	return &Caller{manager: m, source: store.SourceWeb, author: g.account.Name, resolve: resolve}, nil
+}
+
+// EndSession ends a session, if it exists.
+func (m *Manager) EndSession(value config.Secret) {
+	m.sessions.mu.Lock()
+	defer m.sessions.mu.Unlock()
+	delete(m.sessions.live, digestOf(value))
+}
+
+// digestOf returns what is kept of a token or of the value of a session. They are random, and long
+// enough for nobody to find them from it.
+func digestOf(value config.Secret) [sha256.Size]byte { return sha256.Sum256([]byte(value.Reveal())) }
+
+// The value of a token is tokenPrefix, its identifier, "_" and 64 random hexadecimal digits. The
+// prefix lets a program that looks for leaked secrets find it, and the identifier says which one to delete.
+const (
+	tokenPrefix = "udns_"
+	tokenIDSize = 16
+	tokenSize   = len(tokenPrefix) + tokenIDSize + 1 + 64
+)
+
+// newTokenValue draws a token.
+func newTokenValue() (id string, value config.Secret) {
+	id = hex.EncodeToString(random(tokenIDSize / 2))
+	return id, config.NewSecret(tokenPrefix + id + "_" + hex.EncodeToString(random(32)))
+}
+
+// tokenID returns the identifier in the value of a token, or "" if it is not one.
+func tokenID(value config.Secret) string {
+	text := value.Reveal()
+	if len(text) != tokenSize || !strings.HasPrefix(text, tokenPrefix) {
+		return ""
+	}
+	return text[len(tokenPrefix):][:tokenIDSize]
+}
+
+// Token returns the caller of an API token. The source says where it came: store.SourceAPI or
+// store.SourceMCP. The error is ErrUnauthenticated if the token is not good, for whatever reason.
+func (m *Manager) Token(ctx context.Context, value config.Secret, source store.Source) (*Caller, error) {
+	id, digest := tokenID(value), digestOf(value)
+	d, err := m.reader.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resolve := func(d *directory) (*grant, error) {
+		t := d.tokens[id]
+		if t == nil || !t.digest.Equal(config.NewSecret(string(digest[:]))) || !t.Expires.IsZero() && !m.now().Before(t.Expires) {
+			return nil, ErrUnauthenticated
+		}
+		return grantOf(d, t.account, t.Scope)
+	}
+	g, err := resolve(d)
+	if err != nil {
+		return nil, err
+	}
+	return &Caller{manager: m, source: source, author: g.account.Name, resolve: resolve}, nil
+}
+
+// grantOf returns what an account has within a scope.
+func grantOf(d *directory, name string, scope Scope) (*grant, error) {
+	a := d.accounts[name]
+	if a == nil || !a.Active {
+		return nil, ErrUnauthenticated
+	}
+	return &grant{account: a, scope: scope}, nil
+}
+
+// Key returns the caller of a TSIG key: whoever checked the signature says which account made
+// the key, and its scope, with the zone of the key alone (specs/013).
+func (m *Manager) Key(account string, scope Scope) *Caller {
+	return &Caller{manager: m, source: store.SourceDNSUpdate, author: account, resolve: func(d *directory) (*grant, error) {
+		return grantOf(d, account, scope)
+	}}
+}
+
+// Operator returns the caller of the command line: who has the data folder of the server may do
+// everything that an administrator does.
+func (m *Manager) Operator() *Caller { return m.local(store.SourceCLI, "local operator") }
+
+// local returns a caller that is of this server and has no account. The names of accounts have no
+// spaces: the history cannot take one for the other.
+func (m *Manager) local(source store.Source, author string) *Caller {
+	g := &grant{account: &account{Account: Account{Administrator: true, Active: true}}, scope: Scope{Role: Administrator, AllZones: true}}
+	return &Caller{manager: m, source: source, author: author, resolve: func(*directory) (*grant, error) { return g, nil }}
+}

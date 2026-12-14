@@ -21,6 +21,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   what a zone does not have with NSEC3 or NSEC. An edit makes only the signatures of what changed, a zone can be
   signed and renewed in parts, and two keys can sign at the same time while one takes the place of the other.
   `docs/dns.md` has the rules, the time and the memory.
+- Accounts, passwords, web sessions, API tokens and permissions, not used by `serve` yet: an administrator for everything,
+  and editors and viewers for each zone; passwords kept with Argon2id, checked one at a time so that no number of logins
+  takes the memory or the processor away from DNS; limits of failed logins by account and by address; tokens limited by
+  role, zones, ACME challenges and expiration. What changes in any server of the group counts at the next use.
+  `docs/accounts.md` has the rules.
 
 ## [0.0.2] - 2026-12-14
 
