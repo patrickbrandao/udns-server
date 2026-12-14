@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
 )
 
 // What the zone has of DNSSEC (specs/006) is in several items, so that simultaneous steps in different servers
@@ -110,6 +112,15 @@ type DSFact struct {
 	At    time.Time `json:"at,omitzero"`
 	// TTL, when the DS was removed, is for how many seconds the resolvers may still have it.
 	TTL uint32 `json:"ttl,omitempty"`
+	// KeyTTL, when the DS of every key was removed, is for how many seconds they may still have the DNSKEY records. One
+	// that checked them with the DS a moment before it was gone asks for signatures until these are gone too. When
+	// another DS takes the place of the old one it does not matter: they have both keys.
+	KeyTTL uint32 `json:"key_ttl,omitempty"`
+}
+
+// Lasts returns for how long, from At, a resolver may act on a DS that was removed.
+func (f DSFact) Lasts() time.Duration {
+	return time.Duration(f.TTL)*time.Second + time.Duration(f.KeyTTL)*time.Second
 }
 
 // DefaultDSTTL is for how many seconds a DS may be in the resolvers when the administrator does not say it.
@@ -171,12 +182,17 @@ func (s *Store) DNSSEC(zone Key) (DNSSEC, error) {
 	if c == nil {
 		return DNSSEC{}, fmt.Errorf("%s: %w", zone, ErrNotFound)
 	}
-	d := c.dnssec
-	d.Keys = slices.Clone(d.Keys)
-	for i := range d.Keys {
-		d.Keys[i].sealed = nil
+	return c.dnssec.public(), nil
+}
+
+// public returns a copy without the private parts.
+func (d *DNSSEC) public() DNSSEC {
+	out := *d
+	out.Keys = slices.Clone(d.Keys)
+	for i := range out.Keys {
+		out.Keys[i].sealed = nil
 	}
-	return d, nil
+	return out
 }
 
 // loadDNSSEC reads the state of a zone that exists.
@@ -289,7 +305,7 @@ func (d *DNSSEC) resolve(plan planValue) {
 		}
 		if k.removed() && (d.disable || k.ID != main.ID) {
 			others = true
-			if end := addSeconds(k.DS.At, k.DS.TTL); end.After(out) {
+			if end := k.DS.At.Add(k.DS.Lasts()); end.After(out) {
 				out = end
 			}
 		}
@@ -381,12 +397,15 @@ type DNSSECChange struct {
 	// taken out. Zero is DefaultDSTTL.
 	DSTTL uint32
 	// ZoneTTL is for EnableDNSSEC and RollDNSSECKey: for how many seconds a resolver may have what the zone
-	// answered before. The store takes the largest TTL that the zone has now if that is more.
+	// answered before. The store takes the largest TTL that the zone has now if that is more, or what is left of the
+	// one of a set that was changed or deleted before.
 	ZoneTTL uint32
 	// LostPrivate is for ConfirmDS and ConfirmDSRemoved, which are refused with ErrPrivateMissing while the private
 	// part of a key that they concern has not arrived. With it, they go on, and the key has no private part from
 	// then on, in any server: only for when no server has it any more.
 	LostPrivate bool
+
+	keyTTL uint32 // DSFact.KeyTTL
 }
 
 // NewDNSSECKey is a key just made. The store gives it an identifier that no other server gives.
@@ -437,6 +456,24 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 		sets := s.copies.Load().zones[zone].sets // the zone is there: nobody else writes now
 		for i := range sets {
 			c.ZoneTTL = max(c.ZoneTTL, sets[i].TTL)
+		}
+		switch c.Action {
+		case EnableDNSSEC, RollDNSSECKey:
+			old, err := remembered(e.t, zone, 0, c.At)
+			if err != nil {
+				return nil, err
+			}
+			c.ZoneTTL = max(c.ZoneTTL, old)
+		case ConfirmDSRemoved:
+			// The DNSKEY records have the TTL of the SOA one.
+			if c.keyTTL, err = remembered(e.t, zone, dns.TypeSOA, c.At); err != nil {
+				return nil, err
+			}
+			for i := range sets {
+				if sets[i].Type == dns.TypeSOA {
+					c.keyTTL = max(c.keyTTL, sets[i].TTL)
+				}
+			}
 		}
 		return d.edit(zone, c, e.version.String())
 	})
@@ -530,6 +567,7 @@ func (d *DNSSEC) edit(zone Key, c DNSSECChange, id string) (items []EditItem, er
 			}
 		}
 	case ConfirmDSRemoved:
+		removed.KeyTTL = c.keyTTL
 		for i := range d.Keys {
 			if k := &d.Keys[i]; !k.removed() {
 				ds(k, removed)

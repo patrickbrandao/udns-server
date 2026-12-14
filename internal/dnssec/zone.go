@@ -3,6 +3,7 @@ package dnssec
 import (
 	"bytes"
 	"cmp"
+	queue "container/heap"
 	"crypto/sha256"
 	"errors"
 	"slices"
@@ -154,7 +155,7 @@ type Signing struct {
 // key, are kept: old is the same zone as it was signed before, or nil. The zone has to have the
 // sets of ApexSets.
 //
-// Start does not look at the time. It is Renew that makes again what ends soon.
+// Start does not look at the time: see Renew.
 func Start(zone *dns.Zone, c Config, old *Zone) (*Signing, error) {
 	return start(zone, c, old, hashName)
 }
@@ -334,34 +335,53 @@ func (s *Signing) Sign(now time.Time, limit int) error {
 	return nil
 }
 
-// Renew makes again the signatures that will not be good for as long as within, up to limit of them,
-// beginning by the ones that end first. It returns how many are left. The ones that are missing
-// are not for Renew.
-func (s *Signing) Renew(now time.Time, within time.Duration, limit int) (left int, err error) {
-	type due struct {
-		left time.Duration
-		at   int
-	}
-	var list []due
+// Renew leaves to be made again, by Sign, the signatures that will not be good for as long as within, up to limit of
+// them: the ones that end first or, of the ones that end together, the first ones. It returns how many of
+// these are left. The ones that are missing already are not counted.
+func (s *Signing) Renew(now time.Time, within time.Duration, limit int) (left int) {
+	first := make(dueHeap, 0, min(limit, len(s.z.signatures.at)))
 	for i := range s.z.signatures.at {
-		if sig := s.z.signatures.get(i); sig != nil && sig.TimeLeft(now) < within {
-			list = append(list, due{sig.TimeLeft(now), i})
+		sig := s.z.signatures.get(i)
+		if sig == nil {
+			continue
 		}
-	}
-	if len(list) > limit {
-		slices.SortFunc(list, func(a, b due) int { return cmp.Or(cmp.Compare(a.left, b.left), a.at-b.at) })
-	}
-	s.add.want = min(len(list), limit)
-	for i, d := range list {
-		if i >= limit {
-			return len(list) - i, nil
+		d := due{sig.TimeLeft(now), i}
+		switch {
+		case d.left >= within:
+			continue
+		case len(first) < limit:
+			queue.Push(&first, d)
+		case limit > 0 && first[0].after(d):
+			first[0] = d
+			queue.Fix(&first, 0)
 		}
-		if err := s.sign(d.at, now); err != nil {
-			return len(list) - i, err
-		}
+		left++
 	}
-	return 0, nil
+	for _, d := range first {
+		s.z.signatures.at[d.at] = 0
+		s.next = min(s.next, d.at)
+	}
+	s.missing += len(first)
+	s.add.want = s.missing
+	return left - len(first)
 }
+
+// due is a signature that has to be made again.
+type due struct {
+	left time.Duration
+	at   int
+}
+
+func (d due) after(o due) bool { return d.left > o.left || d.left == o.left && d.at > o.at }
+
+// dueHeap is a queue.Interface with the last one in the first place.
+type dueHeap []due
+
+func (h dueHeap) Len() int           { return len(h) }
+func (h dueHeap) Less(i, j int) bool { return h[i].after(h[j]) }
+func (h dueHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *dueHeap) Push(d any)        { *h = append(*h, d.(due)) } //nolint:errcheck,forcetypeassert // only Renew uses it
+func (h *dueHeap) Pop() any          { return nil }               // never used
 
 // sign makes a signature (RFC 4034, section 3.1.8.1; RFC 6605, section 4).
 func (s *Signing) sign(at int, now time.Time) error {

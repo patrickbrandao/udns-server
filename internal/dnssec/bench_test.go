@@ -97,8 +97,7 @@ func BenchmarkLargeZone(b *testing.B) {
 				for b.Loop() {
 					s, err := Start(zone, c, z)
 					must(b, err)
-					_, err = s.Renew(testNow, time.Hour, 100)
-					must(b, err)
+					s.Renew(testNow, time.Hour, 100)
 				}
 			})
 		}

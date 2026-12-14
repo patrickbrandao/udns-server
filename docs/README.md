@@ -14,4 +14,5 @@ There is nothing to install yet. Pages are added along with each feature.
 - [Docker](docker.md)
 - [Storage](storage.md)
 - [DNS protocol](dns.md)
+- [DNSSEC: keys, waits and renewal](dnssec.md)
 - [Accounts and access](accounts.md)

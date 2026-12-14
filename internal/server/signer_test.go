@@ -26,6 +26,7 @@ type signing struct {
 	dir   string
 	log   *logs
 	clock sharedClock
+	ran   atomic.Int64 // nanoseconds that the server ran: see pass
 	// slices is how many more slices may be signed with a pause after them, which is what is signed apart
 	// and the edits.
 	slices atomic.Int64
@@ -65,6 +66,8 @@ func (s *signing) restart(tun signerTuning) {
 func (s *signing) tuning() signerTuning {
 	tun := defaultSignerTuning()
 	tun.now = s.clock.now
+	tun.running = func() time.Duration { return time.Duration(s.ran.Load()) }
+	tun.tick = time.Hour // the tests call tend and renew
 	tun.sleep = func(_ time.Duration, stop <-chan struct{}) bool {
 		for s.slices.Add(-1) < 0 {
 			s.slices.Add(1)
@@ -75,6 +78,13 @@ func (s *signing) tuning() signerTuning {
 		return true
 	}
 	return tun
+}
+
+// pass lets time pass, and does what the server does meanwhile.
+func (s *signing) pass(d time.Duration) {
+	s.clock.add(d)
+	s.ran.Add(int64(d))
+	s.tend(s.t.Context())
 }
 
 func (s *signing) start(tun signerTuning) {
@@ -409,12 +419,15 @@ func TestSignerStart(t *testing.T) {
 	}
 
 	// A DS that went away long ago is in no resolver.
-	z := &store.ZoneToSign{Zone: s.Zones().Find(name(t, "a.test"), dns.TypeSOA)}
-	z.DNSSEC.Keys = []store.DNSSECKey{{DS: store.DSFact{State: store.DSRemoved, At: s.clock.now(), TTL: 60}}}
+	zones := s.SecureZones()
+	c := zones[slices.IndexFunc(zones, func(z store.SecureZone) bool { return z.Key.Zone.Equal(name(t, "c.test")) })]
+	z := &store.ZoneToSign{Key: c.Key, Zone: c.Zone, DNSSEC: c.DNSSEC}
+	s.group = apartGroup{}                                     // or the zone would lose its key
+	s.pass(store.DefaultDSTTL*time.Second + 5*time.Minute - 1) // and the TTL of the DNSKEY records
 	if s.meanwhile(z) == nil {
-		t.Error("a DS that was just removed counts for nothing")
+		t.Error("a DS that was removed a day ago counts for nothing")
 	}
-	s.clock.add(time.Minute)
+	s.pass(1)
 	if s.meanwhile(z) != nil {
 		t.Error("a DS that nobody has counts")
 	}
@@ -499,10 +512,12 @@ func TestSpareKey(t *testing.T) {
 		s.step("example", action)
 	}
 	s.want("canceled", s.ask("n0.example", 1, 2), "positive")
-	s.clock.add(store.DefaultDSTTL*time.Second + time.Hour) // the store has a clock of its own
-	s.set("example", "@", dns.TypeTXT, "x")                 // the DNSKEY set is the same
-	_, err := s.Resign(t.Context(), store.ZoneKey(name(t, "example")))
-	must(t, err)
+	s.pass(0)
+	s.clock.add(100 * 24 * time.Hour) // a clock that jumps counts for nothing
+	s.clock.add(-100 * 24 * time.Hour)
+	s.pass(spareSigns - 1)
+	s.want("a moment before a day", s.ask("n0.example", 1, 2), "positive")
+	s.pass(1)
 	s.want("the key of the zone, a day later", s.ask("n0.example", 1), "positive")
 	if got := s.ask("n0.example", 2); got == "positive" {
 		t.Error("the other key still signs")
@@ -524,10 +539,27 @@ type fakeStore struct {
 	setSigner func(store.Signer) error
 	resign    func() error
 	notSigned []store.NotSigned
+	secure    []store.SecureZone
+	last      store.Version
+	err       error // of the others
 }
 
-func (f *fakeStore) Zones() *dns.Zones            { return f.zones }
-func (f *fakeStore) NotSigned() []store.NotSigned { return f.notSigned }
+// apartGroup is a group that this server cannot reach.
+type apartGroup struct{}
+
+func (apartGroup) Received(time.Duration) bool            { return false }
+func (apartGroup) Served(store.Key, string) time.Duration { return 0 }
+
+func (f *fakeStore) Zones() *dns.Zones                                  { return f.zones }
+func (f *fakeStore) NotSigned() []store.NotSigned                       { return f.notSigned }
+func (f *fakeStore) SecureZones() []store.SecureZone                    { return f.secure }
+func (f *fakeStore) DNSSEC(store.Key) (store.DNSSEC, error)             { return store.DNSSEC{}, f.err }
+func (f *fakeStore) Waits(context.Context) ([]store.Wait, error)        { return nil, f.err }
+func (f *fakeStore) SaveWaits(context.Context, []store.Wait) error      { return f.err }
+func (f *fakeStore) LastVersion(context.Context) (store.Version, error) { return f.last, f.err }
+func (f *fakeStore) ChangeDNSSEC(context.Context, store.DNSSECChange) (store.Result, error) {
+	return store.Result{}, f.err
+}
 func (f *fakeStore) SetSigner(_ context.Context, s store.Signer) ([]store.NotSigned, error) {
 	return nil, f.setSigner(s)
 }

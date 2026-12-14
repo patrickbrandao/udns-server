@@ -119,6 +119,8 @@ const (
 	SourceMCP       Source = "mcp"
 	SourceDNSUpdate Source = "dns-update"
 	SourceCLI       Source = "cli"
+	// SourceServer is the server by itself, such as at the end of a wait of DNSSEC. There is no Author.
+	SourceServer Source = "server"
 )
 
 // A later version of the program may send others.
@@ -126,7 +128,7 @@ var sourcePattern = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 
 func (s Source) known() bool {
 	switch s {
-	case SourceWeb, SourceAPI, SourceMCP, SourceDNSUpdate, SourceCLI:
+	case SourceWeb, SourceAPI, SourceMCP, SourceDNSUpdate, SourceCLI, SourceServer:
 		return true
 	}
 	return false
@@ -156,7 +158,7 @@ type BatchInfo struct {
 	Seq    uint64   // its number among the batches of that server, from 1
 	// Version is the one of every item of the batch. No other batch has it.
 	Version Version
-	Author  string
+	Author  string // empty with SourceServer
 	Source  Source
 	Time    time.Time // of the clock of the origin, in UTC, with milliseconds
 }
@@ -223,7 +225,7 @@ func (s *Store) prepare(b Batch, edit bool) ([]preparedChange, error) {
 	case b.Origin == 0 || b.Version.Server != b.Origin || b.Seq == 0 || b.Seq > maxSequence ||
 		b.Version.Time > maxVersionTime || b.Time.UnixMilli() < 0 || b.Time.UnixMilli() > maxVersionTime:
 		return nil, invalidBatch(ErrHeader)
-	case !plainText(b.Author):
+	case !plainText(b.Author) && (b.Author != "" || b.Source != SourceServer):
 		return nil, invalidBatch(fmt.Errorf("author: %w", ErrText))
 	case !sourcePattern.MatchString(string(b.Source)):
 		return nil, invalidBatch(fmt.Errorf("source: %w", ErrText))

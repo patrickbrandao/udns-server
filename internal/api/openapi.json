@@ -6593,7 +6593,7 @@
     }
    },
    "Author": {
-    "description": "Account that made a change, or what acted for it.",
+    "description": "Account that made a change, or what acted for it. Empty when a server did it by itself, such as the end of a change of key.",
     "type": "string",
     "maxLength": 255,
     "x-free-text": true

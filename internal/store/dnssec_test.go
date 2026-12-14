@@ -118,7 +118,7 @@ func TestDNSSECProcess(t *testing.T) {
 		{DisableDNSSEC, nil, "disabling remove_ds nsec; 1 active published", time.Time{}, "[cancel confirm-ds-removed]"},
 		{CancelDNSSEC, nil, "active nsec; 1 active published", time.Time{}, "[roll-key disable set-denial]"},
 		{DisableDNSSEC, nil, "disabling remove_ds nsec; 1 active published", time.Time{}, "[cancel confirm-ds-removed]"},
-		{ConfirmDSRemoved, func(c *DNSSECChange) { c.At = at(hour) }, "disabling wait_ds_ttl nsec; 1 active removed", at(day + hour), "[finish]"},
+		{ConfirmDSRemoved, func(c *DNSSECChange) { c.At = at(hour) }, "disabling wait_ds_ttl nsec; 1 active removed", at(day + hour + 300*time.Second), "[finish]"},
 		{FinishDNSSEC, nil, "unsigned", time.Time{}, "[enable]"},
 		{EnableDNSSEC, func(c *DNSSECChange) { c.At, c.Denial = at(0), DenialNSEC }, "awaiting_ds publish_ds nsec; 1 active", at(300 * time.Second), "[confirm-ds disable set-denial]"},
 		{DisableDNSSEC, nil, "disabling remove_ds nsec; 1 active", time.Time{}, "[cancel confirm-ds-removed]"},

@@ -50,6 +50,26 @@ func (x *tester) enable(zone string) {
 		Base: must[store.DNSSEC](x.t)(x.store.DNSSEC(store.ZoneKey(mustName(zone)))).Version, Action: store.EnableDNSSEC, NewKey: store.NewDNSSECKey{Algorithm: 13, PublicKey: []byte(strings.Repeat("p", 68)), Private: store.Private("not a real key")}}))
 }
 
+// TestHistoryOfServer has the steps of DNSSEC that end by themselves: of nobody, and in the history as the others.
+func TestHistoryOfServer(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	x.enable("example.com")
+	zone := store.ZoneKey(mustName("example.com"))
+	for _, step := range []store.DNSSECChange{
+		{Author: "ana", Source: store.SourceWeb, Action: store.DisableDNSSEC},
+		{Author: "ana", Source: store.SourceWeb, Action: store.ConfirmDSRemoved},
+		{Source: store.SourceServer, Action: store.FinishDNSSEC},
+	} {
+		step.Zone, step.Base = zone, must[store.DNSSEC](t)(x.store.DNSSEC(zone)).Version
+		must[store.Result](t)(x.store.ChangeDNSSEC(t.Context(), step))
+	}
+	got := x.do(call{method: get, path: "/zones/example.com/history?limit=2", session: x.signedIn("admin", true, false)}).want(200, "")
+	if text, want := historyText(got), " server ns1: (dnssec changed true)\nana web ns1: (dnssec changed true)\n"; text != want {
+		t.Errorf("got:\n%s\nwant:\n%s", text, want)
+	}
+}
+
 func TestHistory(t *testing.T) {
 	x := newTester(t)
 	x.addZone("example.com")

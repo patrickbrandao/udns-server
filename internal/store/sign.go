@@ -245,9 +245,9 @@ func (s *Store) resign(ctx context.Context, what func(*zoneCopies) (Signer, []Ke
 	return failed, nil
 }
 
-func compareNotSigned(a, b NotSigned) int {
-	return cmp.Or(a.Zone.Zone.Compare(b.Zone.Zone), cmp.Compare(a.Zone.View, b.Zone.View))
-}
+func compareNotSigned(a, b NotSigned) int { return compareZones(a.Zone, b.Zone) }
+
+func compareZones(a, b Key) int { return cmp.Or(a.Zone.Compare(b.Zone), cmp.Compare(a.View, b.View)) }
 
 // NotSigned returns the zones that are in the answers as the Signer left them before, or without signatures,
 // because it could not sign them since, or has not ended yet (ErrSigningApart): for who operates the server, and

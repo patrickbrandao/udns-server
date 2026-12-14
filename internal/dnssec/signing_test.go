@@ -102,7 +102,8 @@ func TestSignInParts(t *testing.T) {
 		// What is left after Finish cannot change the zone.
 		before := z.all()
 		must(t, s.Sign(testNow.Add(time.Hour), 1000))
-		if _, err := s.Renew(testNow.Add(time.Hour), Validity, 1000); err != nil || !slices.Equal(before, z.all()) {
+		s.Renew(testNow.Add(time.Hour), Validity, 1000)
+		if err := s.Sign(testNow.Add(time.Hour), 1000); err != nil || !slices.Equal(before, z.all()) {
 			t.Errorf("the zone changed after Finish: %v", err)
 		}
 	}
@@ -259,8 +260,13 @@ func TestRenew(t *testing.T) {
 		{Validity, 1, 0, Validity},               // none again
 		{Validity + time.Second, 1, 9, Validity}, // all
 	} {
-		left, err := s.Renew(now, c.within, c.limit)
-		must(t, err)
+		left := s.Renew(now, c.within, c.limit)
+		if s.Missing() > 0 {
+			if _, err := s.Finish(); !errors.Is(err, ErrUnfinished) {
+				t.Errorf("Finish with %d signatures missing: %v", s.Missing(), err)
+			}
+		}
+		must(t, s.Sign(now, c.limit))
 		good := Validity
 		for _, sig := range s.z.all() {
 			good = min(good, sig.TimeLeft(now))
@@ -283,9 +289,10 @@ func TestRenew(t *testing.T) {
 	before := testNow.Add(-365 * day)
 	s, err = Start(zone, config, z)
 	must(t, err)
-	if left, err := s.Renew(before, 7*day, 100); left != 0 || err != nil {
-		t.Errorf("%d left, %v", left, err)
+	if left := s.Renew(before, 7*day, 100); left != 0 || s.Missing() != 10 {
+		t.Errorf("%d left and %d missing", left, s.Missing())
 	}
+	must(t, s.Sign(before, 100))
 	z, err = s.Finish()
 	must(t, err)
 	checkZone(t, z, before)
@@ -312,11 +319,12 @@ func TestSignErrors(t *testing.T) {
 	works = 2
 	must(t, s.Sign(testNow, 100))
 	works = 1
-	if left, err := s.Renew(testNow.Add(Validity), time.Second, 100); left != 4 || !errors.Is(err, failure) {
-		t.Errorf("Renew: %d left, %v", left, err)
+	s.Renew(testNow.Add(Validity), time.Second, 100)
+	if err := s.Sign(testNow.Add(Validity), 100); s.Missing() != 4 || !errors.Is(err, failure) {
+		t.Errorf("Renew: %d missing, %v", s.Missing(), err)
 	}
-	if left := s.z.signatures.get(4).TimeLeft(testNow); left != Validity {
-		t.Errorf("the signature that could not be renewed has %s left", left)
+	if _, err := s.Finish(); !errors.Is(err, ErrUnfinished) {
+		t.Errorf("Finish: %v", err)
 	}
 }
 
@@ -390,7 +398,8 @@ func TestConcurrentReads(t *testing.T) {
 	}()
 	s, err := Start(zone, config, z)
 	must(t, err)
-	if _, err := s.Renew(testNow.Add(24*time.Hour), Validity, 1000); err != nil {
+	s.Renew(testNow.Add(24*time.Hour), Validity, 1000)
+	if err := s.Sign(testNow.Add(24*time.Hour), 1000); err != nil {
 		t.Error(err)
 	}
 	<-done

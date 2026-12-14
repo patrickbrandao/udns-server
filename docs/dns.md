@@ -442,8 +442,8 @@ A problem says the name, the type and, when it is of one field, the field and th
 ## DNSSEC
 
 A zone with DNSSEC keys is signed in memory, by each server, before it is in the answers. A question only reads
-signatures that are ready. There is no route nor command to enable DNSSEC yet, and the signatures are not renewed yet:
-a later version does both.
+signatures that are ready. There is no route nor command to enable DNSSEC yet: a later version has them.
+[dnssec.md](dnssec.md) has the steps, the waits, and how the signatures are renewed.
 
 ### Answers
 
@@ -489,9 +489,10 @@ and do not restart all of them at the same time.
 
 The same happens with a zone that cannot be signed, such as when the private part of its key has not arrived from the
 server where it was made. The log has `a zone is not signed as it should be` with the reason, and the server tries again
-every minute. A signature out of its time is sent all the same, because the server cannot make another in its place by
-itself, and it is never in silence: the log has an error, again every hour, and [metrics](metrics.md#dnssec) count the zones
-in each state and the time that the signatures still have.
+every minute. What is in the answers meanwhile goes on being [renewed](dnssec.md#renewal-of-the-signatures). A signature
+out of its time, which only happens for a moment after the clock jumped or if the key is not there any more, is sent all the
+same, and never in silence: the log has an error, again every hour, and [metrics](metrics.md#dnssec) count the zones in each
+state and the time that the signatures still have.
 
 ### Key
 

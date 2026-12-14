@@ -1,0 +1,110 @@
+# DNSSEC: keys, waits and renewal
+
+How a zone gets DNSSEC, changes its key and leaves DNSSEC, and what the server does by itself meanwhile. What the answers
+have, how long it takes to sign a zone and how much memory that needs are in [dns.md](dns.md#dnssec).
+
+The routes to take these steps come in a later version. The names of the steps and of the actions below are the ones of the
+[API](api.md).
+
+## Steps
+
+| State | Step | Who | What |
+|---|---|---|---|
+| `unsigned` | | administrator | `enable` |
+| `awaiting_ds` | `wait_zone_ttl` | the server | waits for the resolvers to forget the zone without signatures |
+| | `publish_ds` | administrator | publishes the DS at the registrar, and then `confirm-ds` |
+| `active` | | | nothing is missing |
+| `rolling` | `wait_zone_ttl` | the server | waits for the resolvers to forget the zone without the new key |
+| | `replace_ds` | administrator | replaces the DS at the registrar, and then `confirm-ds` |
+| | `wait_ds_ttl` | the server | waits for the resolvers to forget the old DS, and then deletes the old key |
+| `disabling` | `remove_ds` | administrator | removes the DS at the registrar, and then `confirm-ds-removed` |
+| | `wait_ds_ttl` | the server | waits for the resolvers to forget the DS, and then deletes the keys and the signatures |
+
+- The server does not look at the registrar. What is confirmed is taken for true: confirm only what is already in the
+  answers of the zone above.
+- `cancel` gives up a change of key until the new DS is confirmed, and the end of DNSSEC until the removal of the DS is. If the new DS
+  is already at the registrar, put the old one back before.
+- The DS of a new key is only shown after `wait_zone_ttl`. Before that, a resolver could have the new DS and the old keys, and
+  refuse the zone.
+- The other kind of proof, NSEC or NSEC3, is prepared apart when the zone is large. The answers change to it at once, when all
+  of it is ready.
+- A step that ends by itself is in the history with the origin `server` and no account. The log has it too.
+
+## Waits
+
+| Wait | How long |
+|---|---|
+| `wait_zone_ttl` | the largest TTL of the zone or, if that is more, what is left of the TTL of a set that was changed or deleted before |
+| `wait_ds_ttl` | the TTL of the DS, which the administrator gives in seconds with the confirmation. Without it, 24 hours. At the end of DNSSEC, the TTL of the DNSKEY records (the one of the SOA) more |
+
+Too short a wait takes the zone away from everyone who checks DNSSEC, so the waits are strict:
+
+- **Each server counts its own,** from when its answers have the new key or, for the DS, from when it knew of the confirmation. A
+  zone that takes minutes to sign begins to wait after that. If the answers lose their signatures meanwhile, as they may after a
+  restart, the wait begins again.
+- **The clock of the system does not matter.** The server counts the time that passes while it runs. A clock that is put
+  right, or wrong, neither shortens a wait nor makes it longer.
+- **A restart does not begin a wait again.** The time that was counted is kept in the database every minute and when the
+  server stops. The time while the server is stopped does not count.
+- **The end of DNSSEC waits for the two TTLs, one after the other.** A resolver that checks the DNSKEY records with the DS, a
+  moment before that one is gone, goes on asking for signatures until the DNSKEY records are gone too.
+- The TTL of the DS is the one that the zone above gives, and not one of yours. `dig DS example.com` at a server of the zone above shows
+  it.
+
+To end a change sooner, lower the TTLs of the zone, wait for the old ones to pass, and begin then. Lowering them
+after the beginning does nothing.
+
+## Keys that are of no use
+
+A change of key that was given up leaves its key as a spare one, and so do two changes that two servers begin at the same
+time. It may be at the registrar without anybody having said so, and therefore:
+
+- it signs for 24 hours more, and stays in the DNSKEY records after that;
+- it is deleted 30 days later, by the server, or at the end of the next change of key;
+- a key whose DS was confirmed is never deleted before the removal, or the replacement, of that DS is confirmed and its
+  wait has passed.
+
+## Renewal of the signatures
+
+A signature is good for 14 days. The server makes a new one 7 days before the end, without anybody asking and without the
+other servers. The signatures of all the zones end together after a start, so the renewal is spread over 2 days: parts of a
+zone, the ones that end first before the others. From then on they end in as much time.
+
+After a start, all the signatures are new, and they are made before the first answer, as
+[dns.md](dns.md#while-a-zone-is-not-signed-as-it-should-be) says. When a signature has less than 4 days left, as when the machine was
+suspended or the clock jumped, the server no longer waits: it makes one part after another, and leaves half of the
+processor to the rest.
+
+A zone that cannot be signed as it is now, such as for lack of memory for a new key, goes on being renewed in the old way.
+
+Measured in a container with 1 CPU, on an Apple M2 busy with other work (a load between 40 and 90 for 8 processors), with a
+query every millisecond:
+
+| | Renewal, spread | Renewal that cannot wait |
+|---|---|---|
+| 4 zones of 50,000 addresses, 400,000 signatures, 256 MB | 400 signatures every 3 minutes | 1,250 a second, 5 minutes for all |
+| A query, meanwhile: median, 99%, worst | 0.9 ms, 41 ms, 129 ms | 1.3 ms, 41 ms, 131 ms |
+| The same with nothing to renew | 0.5 ms, 6 ms, 43 ms | |
+| An edit, meanwhile: median, worst | | 0.26 s, 2.6 s |
+
+A step of the renewal makes at most 2,500 signatures, and the edits of the server wait for it. The queries do not.
+
+## The clock of the server
+
+The signatures have dates in them. With a clock that is more than an hour behind or 14 days ahead, the resolvers refuse all of
+them, and the server cannot know it for sure. It compares its clock with the last change in the database and with the date of
+the program, when it starts and every hour, and says in the log:
+
+| Message | Level | Reason |
+|---|---|---|
+| `the clock of this server is behind what it already knows` | error | it is more than 25 hours before one of them. It was also told if the clock was ahead when that change was made |
+| `the clock of this server is more than a year after its last change` | warn | it may be wrong, or nothing changed for a year |
+| `the clock of the system jumped` | warn | it moved more than a minute by itself, and the signatures that need it are made again |
+
+Use a time service, such as `chrony` or `systemd-timesyncd`, and let the server start after the clock is right.
+
+## What to watch
+
+- [Metrics](metrics.md#dnssec): `udns_dnssec_signatures_left_seconds` stays above 4 days in a server that is well. Below that, something
+  keeps a zone from being signed, and the log says what.
+- `udns_dnssec_steps` with `publish_ds`, `replace_ds` or `remove_ds` is something that waits for a person.

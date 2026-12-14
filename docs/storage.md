@@ -247,8 +247,10 @@ server that has the same batches. A zone that has keys is signed, whatever the s
 | `disabling` | `remove_ds`: remove the DS at the registrar; then `wait_ds_ttl` |
 
 The state says from when each step may be taken: once the resolvers have forgotten what the zone answered before the new
-key, or, in `wait_ds_ttl`, the old DS. Without another value, a DS counts as forgotten after 24 hours. The store keeps
-the instants, and does not take the steps by itself.
+key, or, in `wait_ds_ttl`, the old DS. Without another value, a DS counts as forgotten after 24 hours; at the end of
+DNSSEC, the DNSKEY records that were checked with it have to be forgotten too. The store keeps
+the instants, and does not take the steps by itself: [dnssec.md](dnssec.md#waits) says who does, and when. What each server
+counted of its waits is in its own database, in the table `dnssec_wait`, and does not go to the others.
 
 Two steps taken at the same time in different servers leave one of the states above, the same in all of them:
 
@@ -262,7 +264,7 @@ Two steps taken at the same time in different servers leave one of the states ab
 | choose NSEC or NSEC3 | anything else | both |
 
 A spare key is one that is not wanted and whose DS nobody confirmed. It is kept, and is deleted at the end of the next
-change. Keys are deleted only at the end of a wait, after the DS was confirmed to be out, or when they are spare. A zone
+change, or [after 30 days](dnssec.md#keys-that-are-of-no-use). Keys are deleted only at the end of a wait, after the DS was confirmed to be out, or when they are spare. A zone
 has at most 10 keys: a change of key is refused above that.
 
 A confirmation is refused while the [private part](#private-parts-on-the-way) of a key that it concerns is on the way,

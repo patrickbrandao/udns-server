@@ -103,6 +103,9 @@ rate(udns_dns_answer_seconds_bucket{transport="udp",le="0.005"}[5m])
 | Metric | Type | Content |
 |---|---|---|
 | `udns_dnssec_zones{state}` | gauge | zones with DNSSEC, by what their answers are made from: `signed`, the zone as it is; `outdated`, the zone as it was signed before its last change; `unsigned`, the zone without signatures; `withheld`, nothing, and the answers are `SERVFAIL` |
+| `udns_dnssec_steps{step}` | gauge | zones with DNSSEC, by [what is missing](dnssec.md#steps) for their next state: `none`; `publish_ds`, `replace_ds` and `remove_ds`, which somebody does at the registrar; `wait_zone_ttl` and `wait_ds_ttl`, which end by themselves |
+| `udns_dnssec_longest_wait_seconds` | gauge | time left of the longest of these waits, or zero |
+| `udns_dnssec_signatures_made_total` | counter | signatures made since the start, for edits, renewals and changes of keys |
 | `udns_dnssec_expired_zones` | gauge | zones with a signature in their answers that is out of its time |
 | `udns_dnssec_pending_signatures` | gauge | signatures still to be made of the zones that take long to sign |
 | `udns_dnssec_signatures_left_seconds` | gauge | for how long every signature in the answers is still valid, up to 14 days; absent when no zone is signed |

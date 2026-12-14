@@ -11,7 +11,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   not exist, with NSEC3 or NSEC. The signatures are made when the server starts and at each edit, only for what changed. A
   zone that takes long is signed apart, while the edits and the queries go on, and one that has a DS record and is not
   signed yet answers `SERVFAIL`. The log and `/metrics` say when a zone is not signed as it should be, and when a
-  signature is out of its time. Enabling DNSSEC and renewing the signatures are not in `serve` yet.
+  signature is out of its time. Enabling DNSSEC is not in `serve` yet.
+- The signatures are renewed by each server, 7 days before their end and a little at a time. The waits of enabling DNSSEC, changing
+  the key and disabling it are counted in each server, whatever its clock says, and go on after a restart. A change of key ends by
+  itself, and keys that are of no use are deleted after 30 days. The log warns of a clock that cannot be right. See
+  `docs/dnssec.md`.
 - Zones and records through the HTTP API: list, search, create and delete zones, read and change sets of records, one by one
   or up to 1000 in a batch that is written whole or not at all, read the history and restore from it. Batches and
   restorations have a dry run. An edit of something that changed after it was read is refused, with the current value.

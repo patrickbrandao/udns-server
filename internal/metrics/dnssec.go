@@ -5,6 +5,13 @@ import "github.com/patrickbrandao/udns-server/internal/server"
 // signingStates are the values of the label state, in the order in which they are written.
 var signingStates = []server.SigningState{server.StateSigned, server.StateOutdated, server.StateUnsigned, server.StateWithheld}
 
+// steps are the values of the label step, in the order in which they are written.
+var steps = []struct {
+	label string
+	step  server.Step
+}{{"none", server.StepNone}, {"publish_ds", server.StepPublishDS}, {"wait_zone_ttl", server.StepWaitZone}, {"replace_ds", server.StepReplaceDS},
+	{"wait_ds_ttl", server.StepWaitDS}, {"remove_ds", server.StepRemoveDS}}
+
 // DNSSECCollector writes how the zones with DNSSEC are in the answers (specs/006). stats is called on
 // each scrape.
 func DNSSECCollector(stats func() server.SignerStats) Collector {
@@ -15,6 +22,15 @@ func DNSSECCollector(stats func() server.SignerStats) Collector {
 		for _, state := range signingStates {
 			w.Sample(float64(s.Zones[state]), L("state", string(state)))
 		}
+		w.Family("udns_dnssec_steps", "Zones with DNSSEC, by what is missing for their next state: nothing (none), something that the administrator "+
+			"does at the registrar (publish_ds, replace_ds, remove_ds), or time (wait_zone_ttl, wait_ds_ttl).", Gauge)
+		for _, step := range steps {
+			w.Sample(float64(s.Steps[step.step]), L("step", step.label))
+		}
+		w.Family("udns_dnssec_longest_wait_seconds", "Time left of the longest wait of a step of DNSSEC, or zero.", Gauge)
+		w.Sample(s.Wait.Seconds())
+		w.Family("udns_dnssec_signatures_made_total", "Signatures made, for edits, renewals and changes of keys.", Counter)
+		w.Sample(float64(s.Made))
 		w.Family("udns_dnssec_expired_zones", "Zones with a signature that is out of its time in their answers.", Gauge)
 		w.Sample(float64(s.Expired))
 		w.Family("udns_dnssec_pending_signatures", "Signatures still to be made of the zones that are being signed apart.", Gauge)

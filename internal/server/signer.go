@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
@@ -20,6 +21,12 @@ type ZoneStore interface {
 	SetSigner(ctx context.Context, signer store.Signer) ([]store.NotSigned, error)
 	Resign(ctx context.Context, zones ...store.Key) ([]store.NotSigned, error)
 	NotSigned() []store.NotSigned
+	SecureZones() []store.SecureZone
+	DNSSEC(zone store.Key) (store.DNSSEC, error)
+	Waits(ctx context.Context) ([]store.Wait, error)
+	SaveWaits(ctx context.Context, waits []store.Wait) error
+	ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (store.Result, error)
+	LastVersion(ctx context.Context) (store.Version, error)
 }
 
 // signerTuning has the limits of a Signer and its clock, which the tests change.
@@ -35,14 +42,19 @@ type signerTuning struct {
 	// start is how long the zones may take when the server starts, before it answers: what is left is
 	// signed apart (specs/007, RNF-01: the start takes up to 10 seconds).
 	start time.Duration
-	// check is how often the zones are looked at, and repeat how often the same warning is repeated.
-	check, repeat time.Duration
-	now           func() time.Time
-	sleep         func(d time.Duration, stop <-chan struct{}) bool
+	// check is how often the zones are looked at, repeat how often the same warning is repeated, and tick
+	// how often the waits are counted and the signatures that end soon are looked for.
+	check, repeat, tick time.Duration
+	// now is the clock of the system, and running one that only says how much time passed, and never jumps.
+	now     func() time.Time
+	running func() time.Duration
+	sleep   func(d time.Duration, stop <-chan struct{}) bool
 }
 
 func defaultSignerTuning() signerTuning {
-	return signerTuning{inline: 5000, wait: 5 * time.Second, slice: 16, start: 6 * time.Second, check: time.Minute, repeat: time.Hour, now: time.Now, sleep: sleep}
+	begin := time.Now()
+	return signerTuning{inline: 5000, wait: 5 * time.Second, slice: 16, start: 6 * time.Second, check: time.Minute, repeat: time.Hour,
+		tick: 5 * time.Second, now: time.Now, running: func() time.Duration { return time.Since(begin) }, sleep: sleep}
 }
 
 // Signer signs the zones of a store before they are in the answers (specs/006): all of them when the
@@ -61,6 +73,8 @@ type Signer struct {
 	log    Logger
 	tuning signerTuning
 	memory *memory
+	group  Group
+	built  time.Time
 
 	cancel context.CancelFunc
 	wake   chan struct{} // has room for one
@@ -71,12 +85,31 @@ type Signer struct {
 	apart map[store.Key]*apart
 	// waiting has the zones that were there when the server started, and have not been signed since.
 	waiting map[store.Key]bool
+	// waits has what was counted of each wait, until the time counted, and uncovered the zones that had answers
+	// without their key since then, with the largest TTL of these: see waits.go.
+	waits     map[waitKey]wait
+	counted   time.Duration
+	uncovered map[store.Key]time.Duration
+	renewal   *renewal // the one in progress
 
-	// What was already told in the log. Only check uses them.
+	made atomic.Uint64 // signatures
+
+	// The rest is only of the goroutine of run.
+
+	// saved is when the waits were kept in the database, and empty whether it has none.
+	saved time.Duration
+	empty bool
+	// nextRenewal is when the signatures may be renewed again, and retry when the zones that could not be may.
+	nextRenewal time.Duration
+	retry       map[store.Key]time.Duration
+	clock       clockState
+
+	// What was already told in the log.
 	told        map[store.Key]string
 	toldApart   bool
 	toldExpired time.Time
 	expired     int
+	failed      map[waitKey]string // the errors of fail
 }
 
 // target is a zone as it has to be signed.
@@ -104,6 +137,10 @@ type SignerOptions struct {
 	// Memory is how many bytes the heap may have, with the signatures. Zero is no limit. A zone whose signatures
 	// do not fit is not signed, and the edit or the step of DNSSEC that asks for them is refused.
 	Memory int64
+	// Group is for a server that is not alone.
+	Group Group
+	// Built is when the program was made, if it is known: no clock that is right is before it.
+	Built time.Time
 }
 
 // NewSigner returns a Signer, which does nothing before Start.
@@ -111,9 +148,10 @@ func NewSigner(o SignerOptions) *Signer { return newSigner(o, defaultSignerTunin
 
 func newSigner(o SignerOptions, t signerTuning) *Signer {
 	return &Signer{
-		store: o.Store, log: o.Logger, tuning: t, memory: newMemory(o.Memory, t.now),
+		store: o.Store, log: o.Logger, tuning: t, memory: newMemory(o.Memory, t.now), group: o.Group, built: o.Built,
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
-		apart: map[store.Key]*apart{}, waiting: map[store.Key]bool{}, told: map[store.Key]string{},
+		apart: map[store.Key]*apart{}, waiting: map[store.Key]bool{}, waits: map[waitKey]wait{}, uncovered: map[store.Key]time.Duration{},
+		retry: map[store.Key]time.Duration{}, told: map[store.Key]string{}, failed: map[waitKey]string{},
 	}
 }
 
@@ -121,6 +159,10 @@ func newSigner(o SignerOptions, t signerTuning) *Signer {
 // once, before the first answer. A zone that cannot be signed is no error: the log says why. ctx is
 // only for the start.
 func (s *Signer) Start(ctx context.Context) error {
+	if err := s.loadWaits(ctx); err != nil {
+		return err
+	}
+	s.checkClock(ctx)
 	s.until = s.tuning.now().Add(s.tuning.start)
 	if _, err := s.store.SetSigner(ctx, s.sign); err != nil {
 		return err
@@ -129,6 +171,7 @@ func (s *Signer) Start(ctx context.Context) error {
 	s.until = time.Time{}
 	s.mu.Unlock()
 	s.report()
+	s.tend(ctx) // before the first answer, for what the answers do not have yet
 	var running context.Context
 	running, s.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	go s.run(running)
@@ -153,16 +196,17 @@ func (s *Signer) sign(ctx context.Context, z store.ZoneToSign) (served *dns.Zone
 		if v := recover(); v != nil {
 			served, err = s.meanwhile(&z), fmt.Errorf("a defect: %v", v)
 		}
+		s.notice(&z, served)
 	}()
+	r := s.renewing(z.Key)
 	want, err := s.targetOf(&z, &z.DNSSEC)
-	if err != nil {
-		return s.meanwhile(&z), err
-	}
-	signed, err := s.signNow(ctx, &z, want)
 	if err == nil {
-		return want.zone.With(signed), nil
+		var signed *dnssec.Zone
+		if signed, err = s.signNow(ctx, &z, want, r); err == nil {
+			return want.zone.With(signed), nil
+		}
 	}
-	if served := s.signAsBefore(ctx, &z, want.config); served != nil {
+	if served := s.signAsBefore(ctx, &z, want.config, r); served != nil {
 		return served, err
 	}
 	return s.meanwhile(&z), err
@@ -171,7 +215,7 @@ func (s *Signer) sign(ctx context.Context, z store.ZoneToSign) (served *dns.Zone
 // meanwhile returns what the answers are made from when the zone is not signed: see Signer. Nil is for
 // the store to choose: the zone as it was last signed or, if it never was, without signatures.
 func (s *Signer) meanwhile(z *store.ZoneToSign) *dns.Zone {
-	if z.Signed == nil && slices.ContainsFunc(z.DNSSEC.Keys, func(k store.DNSSECKey) bool { return mayHaveDS(&k, s.tuning.now()) }) {
+	if z.Signed == nil && slices.ContainsFunc(z.DNSSEC.Keys, func(k store.DNSSECKey) bool { return s.mayHaveDS(z.Key, &k) }) {
 		return z.Zone.With(withheld{})
 	}
 	return nil
@@ -182,8 +226,8 @@ func (s *Signer) meanwhile(z *store.ZoneToSign) *dns.Zone {
 func hasDS(k *store.DNSSECKey) bool { return k.DS.State != "" && k.DS.State != store.DSRemoved }
 
 // mayHaveDS reports whether a resolver may have the DS of a key.
-func mayHaveDS(k *store.DNSSECKey, now time.Time) bool {
-	return hasDS(k) || k.DS.State == store.DSRemoved && now.Before(k.DS.At.Add(time.Duration(k.DS.TTL)*time.Second))
+func (s *Signer) mayHaveDS(zone store.Key, k *store.DNSSECKey) bool {
+	return hasDS(k) || k.DS.State == store.DSRemoved && s.waited(zone, dsWait(k)) < k.DS.Lasts()
 }
 
 // targetOf returns how a zone has to be signed in a state. Every key is published. They all sign, except for
@@ -195,7 +239,6 @@ func (s *Signer) targetOf(z *store.ZoneToSign, d *store.DNSSEC) (t target, err e
 		t.config.Denial = dnssec.NSEC
 	}
 	var published []dnssec.PublicKey
-	spare := s.tuning.now().Before(d.Since.Add(store.DefaultDSTTL * time.Second))
 	missing := dnssec.ErrNoKey
 	for i := range d.Keys {
 		k := &d.Keys[i]
@@ -205,7 +248,7 @@ func (s *Signer) targetOf(z *store.ZoneToSign, d *store.DNSSEC) (t target, err e
 				continue
 			}
 			published = append(published, public)
-			if k.Role == store.KeySpare && !spare {
+			if k.Role == store.KeySpare && !s.spareSigns(z.Key, d, k) {
 				continue
 			}
 		}
@@ -226,11 +269,7 @@ func (s *Signer) targetOf(z *store.ZoneToSign, d *store.DNSSEC) (t target, err e
 		return target{}, missing
 	}
 	// No more than the largest TTL of the zone, which is what the waits of a change of key count.
-	ttl := uint32(0)
-	if soa := z.Zone.Lookup(z.Zone.Name(), dns.TypeSOA); soa.Kind == dns.Found {
-		ttl = soa.Set.TTL
-	}
-	sets, err := dnssec.ApexSets(z.Zone.Name(), ttl, t.config.Denial, published...)
+	sets, err := dnssec.ApexSets(z.Zone.Name(), soaTTL(z.Zone), t.config.Denial, published...)
 	if err != nil {
 		return target{}, err
 	}
@@ -256,7 +295,7 @@ func privateKey(z *store.ZoneToSign, k *store.DNSSECKey, public dnssec.PublicKey
 }
 
 // signNow signs a zone while its edit waits, or leaves it to be signed apart and returns ErrSigningApart.
-func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target) (*dnssec.Zone, error) {
+func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target, r *renewal) (*dnssec.Zone, error) {
 	var base *dnssec.Zone
 	if z.Signed != nil {
 		base = signedZone(z.Signed)
@@ -299,6 +338,7 @@ func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target) 
 			return nil, err
 		}
 	}
+	renewed := r.mark(signing, s.tuning.now(), s.tuning.inline)
 	for signing.Missing() > 0 && (starting || signing.Missing() <= s.tuning.inline) && s.tuning.now().Before(until) {
 		if err := s.slice(ctx, signing, !starting); err != nil {
 			return nil, err
@@ -314,6 +354,7 @@ func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target) 
 		delete(s.waiting, z.Key)
 		s.mu.Unlock()
 		s.memory.keep(z.Key, editMemory(want.zone, size))
+		r.done(renewed)
 	}
 	return signed, err
 }
@@ -354,9 +395,10 @@ func (s *Signer) slice(ctx context.Context, signing *dnssec.Signing, pause bool)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	begin := s.tuning.now()
-	err := signing.Sign(begin, s.tuning.slice)
-	if err == nil && pause && signing.Missing() > 0 && !s.tuning.sleep(s.tuning.now().Sub(begin), ctx.Done()) {
+	begin, missing := s.tuning.running(), signing.Missing()
+	err := signing.Sign(s.tuning.now(), s.tuning.slice)
+	s.made.Add(uint64(missing - signing.Missing())) //nolint:gosec // G115: Sign only makes what is missing
+	if err == nil && pause && signing.Missing() > 0 && !s.tuning.sleep(s.tuning.running()-begin, ctx.Done()) {
 		return ctx.Err()
 	}
 	return err
@@ -365,18 +407,36 @@ func (s *Signer) slice(ctx context.Context, signing *dnssec.Signing, pause bool)
 // signAsBefore signs the zone with the keys and the denial that it was last signed with, when these are
 // what changed: so an edit, such as the one for a certificate, does not wait for a large zone to be
 // signed in another way. It returns nil when that is not the case, or would take long too.
-func (s *Signer) signAsBefore(ctx context.Context, z *store.ZoneToSign, now dnssec.Config) *dns.Zone {
+//
+// With a renewal, what is in the answers goes on being renewed for as long as the zone cannot be signed as it is
+// now, also when it is the zone from before a large edit.
+func (s *Signer) signAsBefore(ctx context.Context, z *store.ZoneToSign, now dnssec.Config, r *renewal) *dns.Zone {
 	if z.Signed == nil {
 		return nil
 	}
 	before, err := s.targetOf(z, &z.Before)
-	if err != nil || sameConfig(before.config, now) {
+	if err != nil {
 		return nil
 	}
-	signing, err := dnssec.Start(before.zone, before.config, signedZone(z.Signed))
+	if !sameConfig(before.config, now) {
+		if served := s.signOver(ctx, z.Signed, before, r); served != nil {
+			return served
+		}
+	}
+	if r == nil {
+		return nil
+	}
+	before.zone = signedZone(z.Signed).Zone()
+	return s.signOver(ctx, z.Signed, before, r)
+}
+
+// signOver signs a zone over the one that is in the answers, or returns nil when that would take long.
+func (s *Signer) signOver(ctx context.Context, over *dns.Zone, before target, r *renewal) *dns.Zone {
+	signing, err := dnssec.Start(before.zone, before.config, signedZone(over))
 	if err != nil || signing.Missing() > s.tuning.inline {
 		return nil
 	}
+	renewed := r.mark(signing, s.tuning.now(), s.tuning.inline)
 	for signing.Missing() > 0 {
 		if s.slice(ctx, signing, true) != nil {
 			return nil
@@ -386,6 +446,7 @@ func (s *Signer) signAsBefore(ctx context.Context, z *store.ZoneToSign, now dnss
 	if err != nil {
 		return nil
 	}
+	r.done(renewed)
 	return before.zone.With(signed)
 }
 
@@ -405,29 +466,48 @@ func (s *Signer) leave(a *apart) {
 	}
 }
 
-// run signs the zones that are left, and looks at all of them from time to time.
+// run signs the zones that are left and, from time to time, looks at all of them, counts the waits and renews
+// signatures.
 func (s *Signer) run(ctx context.Context) {
 	defer close(s.done)
-	ticker := time.NewTicker(s.tuning.check)
-	defer ticker.Stop()
+	defer s.protect(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveLimit)
+		defer cancel()
+		s.count(s.store.SecureZones())
+		s.save(ctx)
+	}, nil)
+	checks, ticks := time.NewTicker(s.tuning.check), time.NewTicker(s.tuning.tick)
+	defer checks.Stop()
+	defer ticks.Stop()
+	renew := false
 	for ctx.Err() == nil {
-		if a := s.next(); a != nil {
+		a := s.next()
+		if a != nil {
 			s.protect(func() { s.advance(ctx, a) }, a)
-			select {
-			case <-ticker.C:
-				s.protect(func() { s.check(ctx) }, nil)
-			default:
-			}
-			continue
+		}
+		if renew {
+			renew = false
+			s.protect(func() { renew = s.renew(ctx) }, nil)
+		}
+		busy := make(chan struct{})
+		if a != nil || renew {
+			close(busy)
 		}
 		select {
 		case <-ctx.Done():
 		case <-s.wake:
-		case <-ticker.C:
+		case <-checks.C:
 			s.protect(func() { s.check(ctx) }, nil)
+		case <-ticks.C:
+			s.protect(func() { s.tend(ctx) }, nil)
+			renew = true
+		case <-busy:
 		}
 	}
 }
+
+// saveLimit is how long the last record of the waits may take, when the server stops.
+const saveLimit = time.Second
 
 // protect keeps a defect in f from ending the server. The zone that it was about, if any, is left as it is
 // until check tries it again.
@@ -510,6 +590,7 @@ func (s *Signer) advance(ctx context.Context, a *apart) {
 
 // check tries again to sign what could not be signed, and tells what is wrong.
 func (s *Signer) check(ctx context.Context) {
+	s.checkClock(ctx)
 	var again []store.Key
 	for _, n := range s.store.NotSigned() {
 		s.mu.Lock()
@@ -635,11 +716,17 @@ type SignerStats struct {
 	Left time.Duration
 	// Pending is how many signatures there are to make of the zones that are being signed apart.
 	Pending int
+	// Made is how many signatures were made since the server started.
+	Made uint64
+	// Steps is how many zones are in each state of DNSSEC, by what is missing for the next one.
+	Steps map[Step]int
+	// Wait is the longest wait of a step that has not ended.
+	Wait time.Duration
 }
 
 // Stats returns how the zones are. It takes little time, whatever their size.
 func (s *Signer) Stats() SignerStats {
-	stats := SignerStats{Zones: map[SigningState]int{StateSigned: 0, StateOutdated: 0, StateUnsigned: 0, StateWithheld: 0}, Left: dnssec.Validity}
+	stats := SignerStats{Zones: map[SigningState]int{StateSigned: 0, StateOutdated: 0, StateUnsigned: 0, StateWithheld: 0}, Left: dnssec.Validity, Made: s.made.Load(), Steps: map[Step]int{}}
 	zones, now := s.store.Zones(), s.tuning.now()
 	for zone := range zones.All() {
 		z := signedZone(zone)
@@ -659,6 +746,12 @@ func (s *Signer) Stats() SignerStats {
 		if state == StateOutdated {
 			stats.Zones[StateSigned]--
 		}
+	}
+	secure := s.store.SecureZones()
+	for i := range secure {
+		step, left, _ := s.stepOf(&secure[i])
+		stats.Steps[step]++
+		stats.Wait = max(stats.Wait, left)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
