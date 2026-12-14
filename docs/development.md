@@ -77,7 +77,7 @@ reads the `Makefile`, which takes their standard output for itself. To keep it i
 | `lint` | golangci-lint, configured in `.golangci.yml`, three times: for this machine, for Linux amd64 and for Linux arm64. A file built only on Linux (`*_linux.go`, `//go:build linux`) is linted too. Runs with `--allow-parallel-runners`, so another worktree linting at the same time does not fail the step |
 | `test` | `go test -race -shuffle=on -count=1` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]`, also when a test skips without an entry for that run in `scripts/test-skips.txt` and when a package with test files runs no test. A test that never ends is stopped after 30 minutes (`test_timeout` in `scripts/check-tests.sh`), and the output has its name and where it waits: the limit of Go, 10 minutes for each package, was too close on a machine that runs several checks. A package that takes longer than 5 minutes (`test_slow`) is named in a warning, and nothing fails: if it takes as long with nothing else running, its tests grew. See below |
 | `coverage` | minimum coverage per package, measured on Linux: 90% or 70%, see below |
-| `image-test` | `docker build --target test`: `go vet` and the Go tests run inside the image build, with only the files of the build context (`.dockerignore`). A test that reads a file the context leaves out passes in `test` and fails here, as it would fail `make image` and `make dev-up`. No image is created (`--output type=cacheonly`); see below |
+| `image-test` | `docker build --target test`: `go vet` and the Go tests run inside the image build, with only the files of the build context (`.dockerignore`). A test that reads a file the context leaves out passes in `test` and fails here, as it would fail `make image` and `make dev-up`. It fails too when the files that the tests saw are not the ones of this working tree. No image is created; see [below](#the-test-stage-of-the-image) |
 | `web-test` | `npm run test:coverage`, then at least 70% of statements in `web/coverage/coverage-summary.json` |
 | `vuln` | govulncheck: known vulnerabilities in code paths that the project calls |
 | `web-audit` | `npm audit`: a vulnerability of any severity fails |
@@ -218,8 +218,9 @@ is up to whoever operates the machine, who knows what the other projects there n
 is. Two steps avoid adding to it:
 
 - `crash` makes its image with `docker import`, without a build, since each run compiles another program.
-- `image-test` always gives the build context under the same folder name, a link in `.cache/check/`. Docker keeps a copy
-  of the context for each name, and the clean copies of the hook have a new one each time.
+- `image-test` always gives the build context under the same folder name, a link in a folder of each run. Docker keeps a
+  copy of the context for each name, and the clean copies of the hook have a new one each time. Only when that copy has a
+  file of another tree does it use a second name ([below](#the-test-stage-of-the-image)).
 
 To run the go command by hand with this cache, instead of filling the one of `HOME`, put the script before it:
 
@@ -337,13 +338,29 @@ only benchmarks. `go test` prints `ok` for such a package; `testreport` sees tha
 
 ### The test stage of the image
 
-`scripts/check-image.sh` builds the stage `test` of the `Dockerfile` with the builder of the current Docker context
-and `--output type=cacheonly`: the result stays only in the build cache of Docker, so the step creates no image, needs
-no name and never collides with another run at the same time. Nothing prunes the cache. The build output is kept in
-`.cache/check/image-test.log` and printed when the build fails. When the build context and the `Dockerfile` are the
-same as in an earlier build that passed, the stage comes from the cache and the tests do not run again (about 10
-seconds); after a change to the Go code or the tests they run again (about a minute on a loaded machine). `make image`
-asks for them every time, and fails when the output has no result of a test.
+`scripts/check-image.sh` builds the stage `test` of the `Dockerfile` with the builder of the current Docker context. It
+creates no image: what the build gives is a list, in a folder of the run, with the SHA-256 of the files that the tests
+saw. Nothing prunes the build cache of Docker, where the result stays. The build output is kept in
+`.cache/check/image-test.log` when the step ends, and printed when the build fails. When the build context and the
+`Dockerfile` are the same as in an earlier build that passed, the stage comes from the cache and the tests do not run
+again (about 5 seconds); after a change to the Go code or the tests they run again (about a minute on a loaded
+machine). `make image` asks for them every time, and fails when the output has no result of a test.
+
+**The files of this working tree, and not of another one.** Docker keeps a copy of the build context for each name of its
+folder, and asks again only for a file whose path, size, date or mode changed. All the working trees share one name, so a
+file with another content and everything else equal would stay as it was in the other tree. The step compares the list
+of the build with the files here, also when the tests fail:
+
+- when they are the same, the result is the one of this working tree;
+- when they are not, it says so and builds once more, with a name that has the sum of these files: that copy never had
+  another content, and the same files always have the same name, so it adds one copy of the context (5 MB today) to the
+  build cache for each content where this happens;
+- when they are still not, a file changed during the step, which fails; and so it does, with the cause, when the sums
+  cannot be calculated, in the build or here.
+
+The link to the working tree, the list and the output are in a folder of each run, `.cache/check/image-test.<random>/`,
+removed at the end: runs at the same time in one working tree do not touch each other, and the log is the one of the
+last to end.
 
 ### The containers step
 
@@ -921,7 +938,9 @@ pinned in `web/package-lock.json`.
   whose package must also compile on macOS.
 - **image-test:** the output of the build is printed. A test that passes in `test` and fails here usually reads a file
   that `.dockerignore` or the `COPY` lines of the `Dockerfile` leave out: read it from `testdata/` in its package, or
-  add the file to the build context in the task that changes those files.
+  add the file to the build context in the task that changes those files. When the message is about the SHA-256 of the
+  files, the tests may have passed, but nothing says on which files
+  ([above](#the-test-stage-of-the-image)): when a file changed during the step, run it again.
 - **secrets:** remove the secret from the file and replace it, since it may already have leaked. If the finding is a
   false positive, add the fingerprint printed by gitleaks to `.gitleaksignore` (a common file, changed only by a task
   that lists it). An inline allow comment of gitleaks silences nothing: the scans run with `--ignore-gitleaks-allow`.

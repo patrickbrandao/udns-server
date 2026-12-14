@@ -40,6 +40,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   the DNSSEC state of each zone, which steps taken at the same time in two servers never leave without the key that the
   registrar points to; and a step that signs a zone before it takes the place of the one in the answers.
 
+### Changed
+
+- Local verification: `image-test` compares the files that the tests saw with the ones of the working tree, since Docker
+  could keep a file of another one, and can run more than once at the same time in one working tree.
+
 ## [0.0.2] - 2026-12-14
 
 ### Added

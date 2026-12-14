@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 115 and 119), and that
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 114, 115 and 119), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
@@ -57,6 +57,8 @@ coverage|83% in a package that needs 90% fails [coverage]
 coverage-linux-file|a file built only on Linux, without tests, fails [coverage]
 coverage-linux-package|a package built only on Linux, without tests, fails [coverage]
 image-context|a test that reads a file outside the build context fails [image-test]
+image-content|with a file of the same path, size, date and mode in two working trees, and another content, which Docker does not ask for again, image-test tells each one its own result, whichever passes; the context has the same folder name in both, and the second build, under a name made from the content, happens only then
+image-runs|three runs of image-test at the same time in one working tree pass, each with its own link and its output whole; a folder where the link used to be is not what is built; without the sums of the files, here or in the build, or with other ones twice, the step fails and says why
 budget|the first-access budget test skipped fails [web-budget]
 npm-scripts|make web-deps never runs an install script of npm
 vuln|a reached known vulnerability fails [vuln]
@@ -75,7 +77,7 @@ release-objects|make dist refuses a commit when a file, a tree or the commit its
 release-git-programs|no program named in the configuration of Git of HOME or of the repository (core.fsmonitor, filters, gpg.program and others), in its hooks or in the configuration of a submodule runs in make dist, each proved to run with git status, git log or git checkout
 release-node|a node and modules planted in node_modules of a folder above the repository and in HOME, proved to run in a build of the interface, do not run in make dist, which gives the same binaries; when the folder of temporary files has one above it too, make dist says so and stops
 release-leftovers|make dist removes the folders and the images of runs that were killed, and nothing else: the ones of a run still going stay, which then ends with the right binaries, and so do a link and, when ps shows nothing, every folder; a run that gets SIGTERM or SIGINT leaves nothing, and one whose go command fails says so
-release-image|changed entries in the build cache of Docker, proved to reach the image of docker build for both architectures, do not reach the one of make image, where Docker compiles nothing and takes no layer of an earlier build; its binaries have the sums that it prints, the same each time and with GOAMD64 and the others in the environment; they are the ones of SHA256SUMS of make dist and of docker build for both architectures, and make image refuses a SHA256SUMS that has others, one without the sum of a binary and, for a version, none
+release-image|changed entries in the build cache of Docker, proved to reach the image of docker build for both architectures, do not reach the one of make image, where Docker compiles nothing and takes no layer of an earlier build; its binaries have the sums that it prints, the same each time and with GOAMD64 and the others in the environment; they are the ones of SHA256SUMS of make dist and of docker build for both architectures, and make image refuses a SHA256SUMS that has others, also for a version, and, before the tests, one without the sum of a binary, one with two lines for it and, for a version, none
 release-image-failure|make image gives no image, and leaves the one of the same name as it was, when a test of the image fails, also when the same files passed before, when the output has no result of a test, and when the binary read back from the image is another one
 release-spaces|make dist and make image work in a folder with spaces and a quote in its name
 release-defaults|the binary of make dist uses the defaults of the image in the image, whatever the entry point, and the ones of a host outside it; only root can write the marker of the image, and a marker with another content, or that is not a regular file, stops every command with a clear message
@@ -208,7 +210,7 @@ release_image_cleanup() {
 		release_cache_id=
 	fi
 	if [ -n "$release_image" ]; then
-		docker image rm "$release_image:plain" "$release_image:0.0.1-rehearsal" >/dev/null 2>&1 || true
+		docker image rm "$release_image:plain" "$release_image:0.0.1-rehearsal" "$release_image:0.0.1" >/dev/null 2>&1 || true
 		nameless=$(images_of_the_case)
 		# shellcheck disable=SC2086 # One word for each image.
 		[ -z "$nameless" ] || docker image rm -f $nameless >/dev/null 2>&1 || true
@@ -1038,6 +1040,163 @@ func TestReadsOutsideTheBuildContext(t *testing.T) {
 }
 EOF
 	expect_fail "test that reads a file outside the build context" image-test "README.md"
+}
+
+# --- The content that the image tests (task 114) ---------------------------------------------------
+# zz_image_test <content> <file>: a test that passes only when the content is "right". Any two are of the
+# same size.
+zz_image_test() {
+	printf '%s\n' 'package zzselftest' '' 'import "testing"' '' 'func TestContent(t *testing.T) {' \
+		"	if content := \"$1\"; content != \"right\" {" '		t.Fatal("selftest: the content is " + content)' '	}' '}' >"$2"
+}
+
+# context_docker <folder>: a docker that writes the last argument of each build, the context, and the
+# folder that it is, to <folder>/contexts, and whose result goes through <folder>/after.
+context_docker() {
+	mkdir -p "$1/bin"
+	: >"$1/contexts"
+	printf ':\n' >"$1/after"
+	cat >"$1/bin/docker" <<EOF
+#!/bin/sh
+real="$(command -v docker)"
+[ "\$1" = buildx ] || exec "\$real" "\$@"
+for last; do :; done
+echo "\$(cd "\$last" && pwd -P) \$(cd "\$(dirname "\$last")" && pwd -P)/\$(basename "\$last")" >>"$1/contexts"
+"\$real" "\$@" || exit
+. "$1/after"
+EOF
+	chmod +x "$1/bin/docker"
+}
+
+case_image_content() {
+	echo "selftest: image-test, files of two working trees that Docker cannot tell apart"
+	lab=$work/lab
+	here=$(pwd -P)
+	twin=$(cd "$work" && pwd -P)/twin
+	context_docker "$lab"
+	quick_dockerfile
+	zz=internal/zzselftest/zz_test.go
+	for second in wrong right; do
+		[ "$second" = right ] && first=wrong || first=right
+		# The run of another working tree of this machine, between the two, would have its files sent again:
+		# then nothing was proved, and the pair is made again.
+		for try in 1 2 3; do
+			zz_image_test "$first" "$zz"
+			rm -rf "$twin"
+			mkdir "$twin"
+			git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf - | tar xpf - -C "$twin"
+			git -C "$twin" init -q -b main
+			zz_image_test "$second" "$twin/$zz"
+			touch -r "$zz" "$twin/$zz"
+			: >"$lab/contexts"
+			first_passed=1
+			run_target image-test || first_passed=
+			first_text=$(grep -o 'selftest: the content is [a-z]*' "$log" | head -n 1)
+			first_again=$(grep -c 'Building again as' "$log" || true)
+			second_passed=1
+			(cd "$twin" && PATH="$lab/bin:$PATH" && run_target image-test) || second_passed=
+			second_text=$(grep -o 'selftest: the content is [a-z]*' "$log" | head -n 1)
+			! grep -q 'Building again as udns-server-context-' "$log" || break
+		done
+		[ "$first" = right ] && want='1///selftest: the content is wrong' || want='/selftest: the content is wrong/1/'
+		if [ "$first_passed/$first_text/$second_passed/$second_text" != "$want" ]; then
+			bad "image content: with $first kept and $second here, image-test gave \"$first_passed/$first_text/$second_passed/$second_text\", want \"$want\""
+			show_log
+		elif [ "$first_again" -ne 0 ] || ! grep -q 'the build has another content in 1 file(s), such as ./internal/zzselftest/zz_test.go: ' "$log"; then
+			bad "image content: in $try tries, Docker did not keep the $first content for another working tree, so it proves nothing, or the first run built twice ($first_again)"
+			show_log
+		else
+			ok "image content: with $first kept and $second here, each working tree has its own result:"
+			grep 'Building again as' "$log" | cut -c1-330 | sed 's/^/    | /'
+		fi
+		[ "$second" = wrong ] || continue
+		# The same files again: no other name.
+		names=$(sed 's/.*\///' "$lab/contexts" | sort -u | tr '\n' ' ')
+		(cd "$twin" && PATH="$lab/bin:$PATH" && run_target image-test) || true
+		if [ "$(sed 's/.*\///' "$lab/contexts" | sort -u | tr '\n' ' ')" = "$names" ] &&
+			echo "$names" | grep -Eq '^udns-server-context udns-server-context-[0-9a-f]{64} $' && [ "$(sed 's/ .*//' "$lab/contexts" | sort -u)" = "$twin" ]; then
+			ok "image content: the second run in the same working tree makes no copy with another name"
+		else
+			bad "image content: the contexts of the two runs are not the ones of $twin, with one name and another from the content:"
+			sort -u "$lab/contexts" | sed 's/^/    | /'
+		fi
+	done
+	release_image_cleanup
+	rm -rf "$lab" "$twin"
+	reset_copy
+}
+
+case_image_runs() {
+	echo "selftest: image-test, runs at the same time and sums that fail"
+	lab=$work/lab
+	here=$(pwd -P)
+	context_docker "$lab"
+	quick_dockerfile
+	zz=internal/zzselftest/zz_test.go
+
+	# Where the link used to be, a folder with files that fail.
+	zz_image_test wrong "$zz"
+	old=.cache/check/udns-server-context
+	rm -rf "$old"
+	mkdir -p "$old"
+	git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf - | tar xpf - -C "$old"
+	zz_image_test right "$zz"
+	if run_target image-test; then
+		ok "image runs: a folder in the place of the link is not what is built"
+	else
+		bad "image runs: with a folder in the place of the link, image-test did not test the working tree"
+		show_log
+	fi
+	rm -rf "$old"
+
+	runs=
+	for n in 1 2 3; do
+		PATH="$lab/bin:$PATH" make --no-print-directory image-test >"$lab/run-$n" 2>&1 &
+		runs="$runs $!"
+	done
+	failed=0
+	for p in $runs; do
+		wait "$p" || failed=$((failed + 1))
+	done
+	cat "$lab"/run-? >"$log"
+	if [ "$failed" -ne 0 ] || [ "$(grep -c 'image-test: the test stage ' "$log")" -ne 3 ]; then
+		bad "image runs: $failed of three runs at the same time failed"
+		show_log
+	elif [ "$(sort -u "$lab/contexts" | wc -l)" -ne 3 ] || [ "$(sed 's/ .*//' "$lab/contexts" | sort -u)" != "$here" ] ||
+		[ "$(sed 's/.*\///' "$lab/contexts" | sort -u)" != udns-server-context ]; then
+		bad "image runs: the three runs do not have three links to $here, each in a folder of its own, all with the same name:"
+		sed 's/^/    | /' "$lab/contexts"
+	elif [ -n "$(find .cache/check -name 'image-test.*' ! -name image-test.log)" ] || [ "$(grep -c ' \[internal\] load build definition from ' .cache/check/image-test.log)" -ne 1 ] ||
+		! grep -q 'exporting to client directory' .cache/check/image-test.log; then
+		bad "image runs: the runs left a folder in .cache/check/, or not the whole output of one of them"
+		find .cache/check -name 'image-test*' | sed 's/^/    | /'
+	else
+		ok "image runs: three runs at the same time in one working tree pass, with three links and one name"
+	fi
+
+	# refused_content <name> <message>: image-test fails with the message.
+	refused_content() {
+		if (PATH="$lab/bin:$PATH" && run_target image-test) || ! grep -q "$2" "$log" || grep -q 'the test stage passed' "$log"; then
+			bad "image runs: image-test did not refuse $1"
+			show_log
+		else
+			ok "image runs: image-test refuses $1:"
+			grep -m 1 "$2" "$log" | cut -c1-250 | sed 's/^/    | /'
+		fi
+	}
+	printf ': >files/image-test.sums\n' >"$lab/after"
+	refused_content "a build without sums" 'the build gave no sums of its files'
+	printf 'sed "1s/^......../00000000/" files/image-test.sums >changed && mv changed files/image-test.sums\n' >"$lab/after"
+	refused_content "a build that has other sums twice" 'still have another content in 1 file(s), such as ./'
+	printf ':\n' >"$lab/after"
+	for program in sha256sum shasum; do
+		printf '#!/bin/sh\necho "selftest: no sums today" >&2\nexit 1\n' >"$lab/bin/$program"
+		chmod +x "$lab/bin/$program"
+	done
+	refused_content "a machine that cannot calculate them" 'cannot calculate the SHA-256 of the files of this working tree.*selftest: no sums today'
+	release_image_cleanup
+	rm -rf "$lab"
+	reset_copy
 }
 
 # --- Budget of the first access not checked (item 8) ------------------------------------
@@ -2650,15 +2809,22 @@ case_release_image() {
 		done
 	fi
 	docker image rm "$release_image:0.0.1-rehearsal" >/dev/null 2>&1 || true
-	# refused_sums <name> <message> [VAR=value...]: make image stops with the message, before the image.
+	# refused_sums <name> <when> <message> [VAR=value...]: make image stops with the message, before the
+	# image and, when <when> is early, before the tests, which take minutes; with late, after them.
 	refused_sums() {
 		name=$1
-		message=$2
-		shift 2
+		when=$2
+		message=$3
+		shift 3
 		if env "$@" make --no-print-directory image VERSION=0.0.1 IMAGE="$release_image" >"$log" 2>&1 ||
 			! grep -qF "$message" "$log" || docker image inspect "$release_image:0.0.1" >/dev/null 2>&1 ||
 			docker image inspect "$release_image:0.0.1-rehearsal" >/dev/null 2>&1; then
 			bad "release image: make image did not refuse, before the image, $name"
+			show_log
+			# Not seen by the next one.
+			docker image rm "$release_image:0.0.1" "$release_image:0.0.1-rehearsal" >/dev/null 2>&1 || true
+		elif [ "$when" = early ] && grep -q '^image-test: ' "$log" || { [ "$when" = late ] && ! grep -q '^image-test: ' "$log"; }; then
+			bad "release image: make image refuses $name, but not where it should, which is $when"
 			show_log
 		else
 			ok "release image: make image refuses $name, and makes no image"
@@ -2668,16 +2834,29 @@ case_release_image() {
 	cp dist/rehearsal/SHA256SUMS "$lab/sums-right"
 	for form in '  ' ' *'; do
 		sed "s/ [ *]/$form/; /_arm64\$/s/^......../00000000/" "$lab/sums-right" >dist/rehearsal/SHA256SUMS
-		refused_sums "a SHA256SUMS that has another binary (\"<sum>$form<name>\")" \
+		refused_sums "a SHA256SUMS that has another binary (\"<sum>$form<name>\")" late \
 			'SHA256SUMS has another sum for udns-server_0.0.1-rehearsal_linux_arm64' RELEASE_REHEARSAL=1
 	done
 	sed '/_arm64$/d' "$lab/sums-right" >dist/rehearsal/SHA256SUMS
-	refused_sums "a SHA256SUMS without one of the binaries" \
+	refused_sums "a SHA256SUMS without one of the binaries" early \
 		'SHA256SUMS has not exactly one line with the sum of udns-server_0.0.1-rehearsal_linux_arm64' RELEASE_REHEARSAL=1
+	# Twice, with the right sum, and the first line of the file.
+	for arch in arm64 amd64; do
+		{
+			cat "$lab/sums-right"
+			grep "_$arch\$" "$lab/sums-right"
+		} >dist/rehearsal/SHA256SUMS
+		refused_sums "a SHA256SUMS with two lines for $arch" early \
+			"SHA256SUMS has not exactly one line with the sum of udns-server_0.0.1-rehearsal_linux_$arch" RELEASE_REHEARSAL=1
+	done
 	# A version, and not a rehearsal, whose commit is in main. dist/ has only the file of the rehearsal.
 	main_before=$(git rev-parse --verify --quiet refs/remotes/origin/main || true)
 	git update-ref refs/remotes/origin/main HEAD
-	refused_sums "a version without the SHA256SUMS of make dist" 'there is no dist/SHA256SUMS' RELEASE_REHEARSAL=
+	refused_sums "a version without the SHA256SUMS of make dist" early 'there is no dist/SHA256SUMS' RELEASE_REHEARSAL=
+	# The binaries of the rehearsal have other sums, since they carry another version.
+	sed 's/-rehearsal//' "$lab/sums-right" >dist/SHA256SUMS
+	refused_sums "a version whose SHA256SUMS has other binaries" late \
+		'dist/SHA256SUMS has another sum for udns-server_0.0.1_linux_' RELEASE_REHEARSAL=
 	if [ -n "$main_before" ]; then
 		git update-ref refs/remotes/origin/main "$main_before"
 	else

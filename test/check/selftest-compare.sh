@@ -1,12 +1,13 @@
 #!/bin/sh
-# Proves that the steps [compare], [crash] and [fuzz] of `make check-full` (tasks 079, 080, 096, 101
-# and 105) fail, naming the defect: [compare] when an answer of the product is wrong, comes twice or late,
+# Proves that the steps [compare], [crash] and [fuzz] of `make check-full` (tasks 079, 080, 096, 101,
+# 105 and 114) fail, naming the defect: [compare] when an answer of the product is wrong, comes twice or late,
 # when a connection without use is closed too soon or too late, or when the list of accepted differences
 # does not say what happens; [crash] when a batch is written in two parts, is confirmed too soon or never
 # written, or moves the last version seen back, when one that was there already changes something, when a
 # deletion leaves something behind, when a table lacks what only a later batch needs, and when the history
 # does not have what was recorded; [fuzz] when an input breaks a target, when one never ends or takes too much
-# memory, when a target keeps memory, and when one would not run. Also that what [fuzz] keeps has a limit
+# memory, when a target keeps memory, and when one would not run. Also that [crash] makes
+# its image without a build and leaves only the data folder of a failure, that what [fuzz] keeps has a limit
 # and no link, and stays while its target exists, and that nothing outside the cache of the verification goes away.
 #
 # Usage: sh test/check/selftest-compare.sh [<text>]   (also run by make check-selftest)
@@ -299,6 +300,75 @@ crash_case "crash, deletion of a zone without the newest version seen" "newest v
 crash_case "crash, every change marked as out of a full reserve" "(displaced), and it did" \
 	internal/store/apply.go 's/^	_, _ = t.exec("UPDATE clock SET last = max(last, ?)", version)$/	_, _ = t.exec("UPDATE change SET displaced = 1 WHERE version = ?", version)\
 &/'
+
+# What the step itself leaves, with a batch divided in two, so that there is a data folder of a failure:
+# a docker that writes down what it is asked for, and the files that the image is made from.
+if selected "crash, what it leaves"; then
+	ran=$((ran + 1))
+	edit internal/store/apply.go 's/^func (a \*applier) settle() error {$/&\
+	_, _ = a.t.exec("COMMIT; BEGIN IMMEDIATE")/'
+	lab=$work/lab
+	mkdir -p "$lab/bin"
+	: >"$lab/asked"
+	: >"$lab/files"
+	: >"$lab/volumes"
+	cat >"$lab/bin/docker" <<EOF
+#!/bin/sh
+real="$(command -v docker)"
+echo "\$*" >>"$lab/asked"
+case \$1 in
+import) tar --numeric-owner -tvf "\$2" >"$lab/files" ;;
+rm)
+	for last; do :; done
+	"\$real" inspect --format '{{range .Mounts}}{{println .Name}}{{end}}' "\$last" >>"$lab/volumes"
+	;;
+esac
+exec "\$real" "\$@"
+EOF
+	chmod +x "$lab/bin/docker"
+	rm -rf .cache/check/crash-failure.*
+	why=
+	# With a mask that gives other modes than the ones of the image to whatever is not set.
+	if (umask 027 && PATH="$lab/bin:$PATH" && sh scripts/check-cache.sh sh scripts/check-crash.sh .cache/check) >"$log" 2>&1 ||
+		! grep -qF "is not recorded, and yet a part of it is there" "$log"; then
+		why="$why; it did not fail with the planted defect"
+	fi
+	image=$(sed -n 's/^import .* \(udns-server-crash:[^ ]*\)$/\1/p' "$lab/asked")
+	if [ -z "$image" ] || grep -Eq '^(build|buildx|image build|builder|compose) ' "$lab/asked"; then
+		why="$why; the image is not made with docker import, but with a build, which fills the build cache of Docker"
+	fi
+	name=udns-server-crash-${image#*:}
+	[ -z "$image" ] || [ -z "$(docker image ls -aq "$image")" ] || why="$why; the image $image is still there"
+	[ -z "$image" ] || [ -z "$(docker ps -aq --filter "name=^$name\$")" ] || why="$why; the container $name is still there"
+	volume=$(head -n 1 "$lab/volumes")
+	if [ -z "$volume" ] || docker volume inspect "$volume" >/dev/null 2>&1; then
+		why="$why; the volume \"$volume\" of the container is still there, or the case did not see it"
+	fi
+	if [ "$(wc -l <"$lab/files")" -ne 2 ] || ! grep -Eq '^-rwxr-xr-x[^0-9]+([0-9]+ +)?65534[ /]+65534 .* crash$' "$lab/files" ||
+		! grep -Eq '^drwx------[^0-9]+([0-9]+ +)?65534[ /]+65534 .* data/$' "$lab/files"; then
+		why="$why; the image has not only the program, 0755, and the folder of the data, 0700, of the user of the container: $(cat "$lab/files")"
+	fi
+	left=$(cd .cache/check && find . -path './crash*' -prune | sort | tr '\n' ' ')
+	if [ "$left" != "./crash-failure.${image#*:} " ] ||
+		[ "$(find ".cache/check/crash-failure.${image#*:}" -prune -type d -perm 700 -user "$(id -u)")" = "" ] ||
+		[ -z "$(find ".cache/check/crash-failure.${image#*:}" -name udns.db)" ]; then
+		why="$why; what stays in .cache/check/ is not the data folder of the failure alone, 0700, of who runs the step: $left"
+	fi
+	if [ -n "$why" ]; then
+		failures=$((failures + 1))
+		echo "selftest-compare: FAIL crash, what it leaves$why"
+		tail -n 25 "$log" | cut -c1-300 | sed 's/^/    | /'
+		[ -z "$image" ] || docker rm -f -v "$name" >/dev/null 2>&1 || true
+		[ -z "$image" ] || docker image rm "$image" >/dev/null 2>&1 || true
+		[ -z "$volume" ] || docker volume rm "$volume" >/dev/null 2>&1 || true
+	else
+		echo "selftest-compare: ok   crash, what it leaves: the data folder of the failure, and no image, container or volume; the image was made without a build:"
+		sed 's/^/    | /' "$lab/files"
+	fi
+	rm -rf .cache/check/crash-failure.* "$lab"
+	git reset -q --hard "$base"
+	git clean -q -fd
+fi
 
 # --- [fuzz] -----------------------------------------------------------------------------------------
 # The target alone, for the shortest time that the step gives to one.
