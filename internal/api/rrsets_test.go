@@ -15,6 +15,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -566,6 +567,7 @@ func TestSetFailures(t *testing.T) {
 		{fmt.Errorf("%w: %w", store.ErrCommitUnknown, store.ErrFull), 500, "result_unknown"}, {store.ErrFull, 503, "storage_full"},
 		{store.ErrIO, 503, "storage_unavailable"}, {store.ErrWritesStopped, 503, "writes_stopped"}, {errBroken, 500, "internal_error"},
 		{fmt.Errorf("%w: %w", store.ErrNotSigned, errors.New("too slow")), 503, "overloaded"},
+		{fmt.Errorf("%w: %w", store.ErrNotSigned, fmt.Errorf("%w: 5 MiB", server.ErrNoMemory)), 409, "not_enough_memory"},
 	} {
 		x.store.set(nil, c.err)
 		for _, r := range requests {

@@ -603,6 +603,7 @@ function viewDnssec(zone: StoredZone): Dnssec {
       use: wanted === "incoming" ? "new" : "current",
       record: `${String(key_tag)} 13 2 ${digest}`,
     })),
+    warnings: [],
     version,
   };
 }

@@ -74,7 +74,7 @@ type serviceFailure struct {
 // startHTTP opens the HTTP service, unless http.listen is empty.
 func (s *server) startHTTP(ctx context.Context) error {
 	s.api = api.New(api.Options{
-		Store: s.db, Auth: s.auth, Logger: s.logger, Server: s.cfg.Server.Name, Started: s.start,
+		Store: s.db, Signer: s.signer, Auth: s.auth, Logger: s.logger, Server: s.cfg.Server.Name, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies,
 	})
 	s.failures = make(chan serviceFailure, 2) // one for each service, so that nobody waits

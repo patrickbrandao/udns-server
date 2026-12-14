@@ -442,8 +442,8 @@ A problem says the name, the type and, when it is of one field, the field and th
 ## DNSSEC
 
 A zone with DNSSEC keys is signed in memory, by each server, before it is in the answers. A question only reads
-signatures that are ready. There is no route nor command to enable DNSSEC yet: a later version has them.
-[dnssec.md](dnssec.md) has the steps, the waits, and how the signatures are renewed.
+signatures that are ready. [dnssec.md](dnssec.md) has how to enable it, the steps, the waits, and how the signatures are
+renewed.
 
 ### Answers
 

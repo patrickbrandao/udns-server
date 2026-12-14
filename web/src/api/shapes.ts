@@ -275,7 +275,12 @@ export const isDnssec = objectOf<Dnssec>({
   keys: listOf(
     objectOf<DnssecKey>({
       key_tag: isNumber,
-      state: oneOf<DnssecKey["state"]>({ active: true, incoming: true, outgoing: true }),
+      state: oneOf<DnssecKey["state"]>({
+        active: true,
+        incoming: true,
+        outgoing: true,
+        spare: true,
+      }),
       created_at: isInstant,
       dnskey: isText,
     }),
@@ -290,6 +295,7 @@ export const isDnssec = objectOf<Dnssec>({
       record: isText,
     }),
   ),
+  warnings: listOf(isFinding),
   wait_until: orNull(isInstant),
   version: isText,
 });

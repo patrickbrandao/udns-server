@@ -20,6 +20,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/config"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
+	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
 )
 
 // Shutdown limits (specs/016: the process ends within 10 seconds of SIGTERM or SIGINT).
@@ -121,6 +122,7 @@ type server struct {
 	metricsErr  <-chan error // receives the error when the metrics endpoint stops by itself
 	signatures  int64        // memory for them (signatureMemory)
 	db          database
+	signer      *dnsserver.Signer
 	empty       bool // the database had nothing at the start
 	dnsAddrs    []string
 	auth        *auth.Manager

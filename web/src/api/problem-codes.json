@@ -79,6 +79,10 @@
     "status": 409,
     "done": "nothing"
   },
+  "not_enough_memory": {
+    "status": 409,
+    "done": "nothing"
+  },
   "not_found": {
     "status": 404,
     "done": "nothing"

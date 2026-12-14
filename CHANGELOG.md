@@ -11,6 +11,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   permissions, API tokens and the state of the server, with its warnings, work. A change made while another save is in
   progress is no longer lost. `npm run dev` shows every screen with simulated data. The binary does not have the
   interface yet.
+- DNSSEC through the HTTP API: the state of a zone, with the DS for the registrar, what is missing and until when the server
+  waits, and the steps to enable it, change the key, disable it and choose between NSEC3 and NSEC. The signatures only go
+  away after somebody confirms that the DS was removed, and its wait. A change whose signatures do not fit in the memory of the
+  server is refused with a code of its own, `not_enough_memory`, also in the edits of records. See `docs/dnssec.md`.
 - Answers with DNSSEC: with the flag `DO`, every answer of a zone with keys has its signatures, and the proof of what does
   not exist, with NSEC3 or NSEC. The signatures are made when the server starts and at each edit, only for what changed. A
   zone that takes long is signed apart, while the edits and the queries go on, and one that has a DS record and is not

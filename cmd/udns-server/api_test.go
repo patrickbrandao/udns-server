@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -154,6 +155,15 @@ func TestServeAPI(t *testing.T) {
 	if status, body := secure.do(http.MethodGet, "/status", nil, nil); status != 200 || body["server"] != "ns1.test" || body["state"] != "synchronized" {
 		t.Errorf("status: %d %v", status, body)
 	}
+	zone := map[string]any{"names": []string{"example.com"}, "nameservers": []string{"ns1.example.net."}, "contact": "admin.example.net."}
+	if status, body := secure.do(http.MethodPost, "/zones", zone, nil); status != 201 {
+		t.Fatalf("creating a zone: %d %v", status, body)
+	}
+	_, state := secure.do(http.MethodGet, "/zones/example.com/dnssec", nil, nil)
+	if status, body := secure.do(http.MethodPost, "/zones/example.com/dnssec/enable", map[string]string{},
+		map[string]string{"If-Match": fmt.Sprintf("%q", state["version"])}); status != 200 || body["next_step"] != "wait_zone_ttl" {
+		t.Errorf("enabling DNSSEC: %d %v", status, body)
+	}
 
 	// SIGHUP brings the new certificate and the list of proxies, without a restart.
 	if got := presented(t, address("https")); got != strconv.FormatInt(first.Unix(), 10) {
@@ -185,7 +195,7 @@ func TestServeAPI(t *testing.T) {
 	_, body, err := httpGet(t, "http://"+metricsAddr+"/metrics")
 	must(t, err)
 	for _, want := range []string{"\nudns_http_answers_total{status=\"200\"} ", "\nudns_http_connections{service=\"http\"} ", "\nudns_http_connections{service=\"https\"} ",
-		"\nudns_https_certificate_expiry_timestamp_seconds ", "\nudns_dns_answer_seconds_count{transport=\"udp\"} 0\n"} {
+		"\nudns_https_certificate_expiry_timestamp_seconds ", "\nudns_dns_answer_seconds_count{transport=\"udp\"} 0\n", "\nudns_dnssec_zones{state=\"signed\"} 1\n"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the metrics do not have %q", want)
 		}

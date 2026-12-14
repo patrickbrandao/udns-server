@@ -54,6 +54,7 @@ const keyStates: Record<DnssecKey["state"], string> = {
   active: "In use",
   incoming: "New",
   outgoing: "Being replaced",
+  spare: "Not in use",
 };
 
 /** State of the signatures of a zone, DS for the registrar and the guided processes. */

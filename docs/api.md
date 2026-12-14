@@ -5,7 +5,7 @@ contract is [`openapi.yaml`](../openapi.yaml), in OpenAPI 3.1: every route, fiel
 examples. A running server gives the contract of its own version, in JSON, at `/api/v1/openapi.json`, without a
 credential.
 
-> **Not every route answers yet.** The ones that do not are the ones of DNSSEC, TSIG keys, servers, query logging, debug
+> **Not every route answers yet.** The ones that do not are the ones of TSIG keys, servers, query logging, debug
 > mode, audit and accesses. They answer 404 with the code `route_not_found`; `x-phase` says in which phase of the
 > [plan](../specs/PLAN.md) each one arrives. Until then, `query_log` of a zone is always off.
 
@@ -117,6 +117,12 @@ curl -X POST 'https://ns1.example.net/api/v1/zones/example.com/restore?dry_run=t
 The warnings say which later changes it takes away, and what does not come back: keys, permissions and settings stay as
 they are. [Restoring](storage.md#restoring) has the rules.
 
+### DNSSEC
+
+`GET /zones/{zone}/dnssec` has the state, the DS for the registrar, what is missing (`next_step`), until when the server waits
+and the actions that apply now. `POST /zones/{zone}/dnssec/{action}` takes one of them, with the `version` of the state in
+`If-Match`, and is only for administrators. [DNSSEC](dnssec.md#with-the-api) has the whole process.
+
 ## Errors
 
 Errors follow RFC 9457 (`application/problem+json`). Programs decide by `code`; `detail` is for people, and may
@@ -140,6 +146,13 @@ each one. Three rules are worth knowing:
 - A zone that your account, or your token, does not see gets the same answer as one that does not exist.
 - No error repeats the password, the token or the secret that you sent.
 
+Two errors of DNSSEC do not go away by repeating the request at once:
+
+- `dnssec_waiting`: the action applies from `available_at` on, or that is `null` while the wait has not begun.
+- `not_enough_memory`: the signatures of the zone, with the change, do not fit in the
+  [memory of the server](dns.md#when-the-memory-is-not-enough). Give it more memory, use NSEC instead of NSEC3 or make the zone smaller. The
+  log of the server has the numbers. A dry run signs nothing, so it does not say it.
+
 ### When you do not know whether a change was made
 
 It happens with the code `result_unknown` (status 500: the disk failed while the change was being confirmed), and when
@@ -156,6 +169,7 @@ Read the item again, or repeat the same request:
 | `DELETE` | 404 if the first one worked |
 | `POST /zones`, `POST /users` | 409 (`zone_exists`, `user_exists`) if the first one worked |
 | `POST /tokens`, `POST` of a TSIG key | 409 (`name_in_use`) if the first one worked. Its secret is lost: delete it and create another one |
+| `POST /zones/{zone}/dnssec/{action}` | 412 if the first one worked: `current` has the new state |
 | `PUT /me/password` | 422 in the field `current_password` if the first one worked |
 
 ## Lists

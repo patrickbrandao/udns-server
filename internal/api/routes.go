@@ -38,6 +38,8 @@ func (a *API) allRoutes() []route {
 		{method: get, path: "/zones/{zone}/history", role: auth.Viewer, query: lists("name", "type"), handle: a.listHistory},
 		{method: post, path: "/zones/{zone}/restore", role: auth.Editor, query: []string{"dry_run"}, version: unlessDryRun,
 			body: maxBody, handle: a.restoreZone},
+		{method: get, path: "/zones/{zone}/dnssec", role: auth.Viewer, handle: a.getDNSSEC},
+		{method: post, path: "/zones/{zone}/dnssec/{action}", role: admin, version: needsVersion, body: maxBody, handle: a.actOnDNSSEC},
 
 		{method: get, path: "/tokens", credentials: sessionOnly, query: pageQuery, handle: a.listTokens},
 		{method: post, path: "/tokens", credentials: sessionOnly, body: maxBody, handle: a.createToken},

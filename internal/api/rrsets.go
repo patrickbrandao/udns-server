@@ -648,12 +648,7 @@ func (a *API) viewResult(r *request, result store.Result, warnings []finding) (*
 		}
 	}
 	if len(result.NotSigned) > 0 {
-		detail := "The change is recorded, and the zone could not be signed with it: the answers still have what they had before. " +
-			"The log of the server has the cause."
-		if errors.Is(result.NotSigned[0].Err, store.ErrSigningApart) {
-			detail = "The change is recorded, and the zone is being signed: the answers have all of it when that ends."
-		}
-		warnings = append(warnings, finding{Detail: detail})
+		warnings = append(warnings, finding{Detail: "The change is recorded. " + notSignedText(result.NotSigned[0].Err)})
 	}
 	if result.Ahead > aheadLimit {
 		warnings = append(warnings, finding{Detail: "The clock of this server is, or was, more than 24 hours ahead: the other servers " +

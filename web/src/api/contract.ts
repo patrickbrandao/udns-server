@@ -118,8 +118,9 @@ export interface Dnssec {
   allowed_actions: DnssecAction[];
   /** How the zone proves that a name does not exist, or `null` without DNSSEC. */
   denial: Denial | null;
-  /** The DS records that the registrar has to have. */
+  /** The DS records that the registrar has to have: in a change of key, `current` until `new` takes its place. The one of a new key is only here after `wait_zone_ttl`: with it before that, resolvers would refuse the zone. */
   ds: DsRecord[];
+  /** All the keys of the zone, the `active` or the `incoming` one first. */
   keys: DnssecKey[];
   /** The one that is being prepared, or `null`. It takes over when it is complete. */
   next_denial: Denial | null;
@@ -127,8 +128,10 @@ export interface Dnssec {
   next_step: "publish_ds" | "wait_zone_ttl" | "replace_ds" | "wait_ds_ttl" | "remove_ds" | null;
   state: DnssecState;
   version: string;
-  /** The end of the waiting period, or `null`. */
+  /** The end of the waiting period of `next_step`, by the clock of this server: each one counts its own, only while it runs. `null` without one, and while it has not begun, because the zone is still being signed with the new key. */
   wait_until: string | null;
+  /** What to look at: the answers do not have the zone signed as it should be, with the reason, or the zone is under `ip6.arpa` and uses, or would use, NSEC3, which takes much more memory there than NSEC (field `denial`). */
+  warnings: Finding[];
 }
 
 export type DnssecAction = "enable" | "confirm-ds" | "roll-key" | "cancel" | "disable" | "confirm-ds-removed" | "set-denial";
@@ -143,8 +146,8 @@ export interface DnssecKey {
   /** Data of the DNSKEY record, for the registrars that ask for it instead of the DS. */
   dnskey: string;
   key_tag: number;
-  /** `incoming` and `outgoing` are the new key and the old one during a change. */
-  state: "active" | "incoming" | "outgoing";
+  /** `incoming` and `outgoing` are the new key and the old one during a change. `spare` is a key that is not wanted, and whose DS was never confirmed, such as the one of a change that was cancelled: the server deletes it by itself. */
+  state: "active" | "incoming" | "outgoing" | "spare";
 }
 
 export interface DnssecOptions {
@@ -286,7 +289,7 @@ export interface Problem {
 }
 
 /** Stable code for programs. x-problem-codes has the meaning of each one. */
-export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "secret_missing" | "log_unavailable" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
+export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "not_enough_memory" | "secret_missing" | "log_unavailable" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
 
 export interface ProblemWithErrors extends Problem {
   /** What is wrong, item by item and field by field; the first 1000. */
@@ -552,8 +555,8 @@ export interface UserPage {
 }
 
 export interface WaitingProblem extends Problem {
-  /** When the action starts to apply. Only with the code `dnssec_waiting`. */
-  available_at?: string;
+  /** When the action starts to apply, or `null` while the wait for it has not begun: the zone is still being signed. Only with the code `dnssec_waiting`. */
+  available_at?: string | null;
 }
 
 /** A state of a server that asks for an administrator. */

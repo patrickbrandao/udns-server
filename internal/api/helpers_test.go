@@ -24,6 +24,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -95,6 +96,19 @@ func (s *failingStore) Commit(ctx context.Context, e store.Edit) (store.Result, 
 	return result, err
 }
 
+// ChangeDNSSEC is what the Signer calls. It has the hooks of Commit.
+func (s *failingStore) ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (store.Result, error) {
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	result, err := s.Store.ChangeDNSSEC(ctx, c)
+	if f := s.afterCommit; f != nil {
+		s.afterCommit = nil
+		f()
+	}
+	return result, err
+}
+
 func (s *failingStore) Restore(ctx context.Context, r store.Restore) (store.Restoration, error) {
 	if _, err := s.fails(); err != nil {
 		return store.Restoration{}, err
@@ -136,6 +150,8 @@ type tester struct {
 	// clock is the one of the limit of requests. Each call of do moves it, so that only the tests of the limit
 	// find it.
 	clock time.Time
+	// signer is the one of the API.
+	signer *server.Signer
 }
 
 type syncBuffer struct {
@@ -171,17 +187,40 @@ func newTester(t testing.TB) *tester {
 		return sum[:]
 	}})
 	x := &tester{t: t, store: s, log: out, clock: time.Now()}
-	x.API = New(Options{Store: s, Auth: manager, Logger: logger, Server: "ns1", Started: time.Now(), SessionMax: 24 * time.Hour,
+	x.sign(logger, 0)
+	x.API = New(Options{Store: s, Signer: x.signer, Auth: manager, Logger: logger, Server: "ns1", Started: time.Now(), SessionMax: 24 * time.Hour,
 		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}})
 	x.now = func() time.Time { return x.clock }
 	t.Cleanup(func() {
 		manager.Close()
+		if err := x.signer.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
 		_ = logger.Shutdown(context.Background())
 		if err := db.Close(); err != nil {
 			t.Error(err)
 		}
 	})
 	return x
+}
+
+// sign starts a Signer, as the server does, with so much memory, or any for zero.
+func (x *tester) sign(logger *ulog.Logger, memory int64) {
+	x.t.Helper()
+	x.signer = server.NewSigner(server.SignerOptions{Store: x.store, Logger: logger, Memory: memory})
+	if err := x.signer.Start(x.t.Context()); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+// resign is a server that starts again with so much memory: the zones stay signed.
+func (x *tester) resign(memory int64) {
+	x.t.Helper()
+	if err := x.signer.Shutdown(x.t.Context()); err != nil {
+		x.t.Fatal(err)
+	}
+	x.sign(x.Logger, memory)
+	x.Signer = x.signer
 }
 
 // logged returns the log once everything until now is in it.

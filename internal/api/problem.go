@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -36,6 +37,7 @@ var statuses = map[string]int{
 	"own_server":               http.StatusConflict,
 	"dnssec_wrong_state":       http.StatusConflict,
 	"dnssec_waiting":           http.StatusConflict,
+	"not_enough_memory":        http.StatusConflict,
 	"secret_missing":           http.StatusConflict,
 	"log_unavailable":          http.StatusConflict,
 	"version_conflict":         http.StatusPreconditionFailed,
@@ -153,6 +155,9 @@ func problemOf(err error, write bool) *problem {
 		// First, because the others may be the cause of it.
 		{store.ErrCommitUnknown, "result_unknown", "The disk failed while the change was being confirmed. Look whether it " +
 			"is there after the server restarts; until then, no change is accepted."},
+		// It comes inside the next one, and does not pass by itself.
+		{server.ErrNoMemory, "not_enough_memory", "The signatures of the zone do not fit in the memory of this server with this change, so nothing " +
+			"changed. " + memoryAdvice},
 		// Before what may have made it fail.
 		{store.ErrNotSigned, "overloaded", "The zone could not be signed with this change in time, so nothing changed. Try again in a " +
 			"few seconds. If it goes on, the log of the server has the cause."},

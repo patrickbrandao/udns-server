@@ -159,8 +159,12 @@ x-problem-codes:
   - code: dnssec_waiting
     status: 409
     done: nothing
-    meaning: The action applies only after a waiting period, which ends at available_at.
+    meaning: The action applies only after a waiting period, which ends at available_at, or has not begun yet when that is null.
     fields: [available_at]
+  - code: not_enough_memory
+    status: 409
+    done: nothing
+    meaning: The signatures that the change needs do not fit in the memory of the server, and the same request does not work later either. Give the server more memory, use NSEC instead of NSEC3 or make the zone smaller.
   - code: secret_missing
     status: 409
     done: nothing
@@ -815,6 +819,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenWrite" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotEnoughMemory" }
         "412": { $ref: "#/components/responses/RRsetChanged" }
         "413": { $ref: "#/components/responses/BodyTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
@@ -841,6 +846,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenWrite" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotEnoughMemory" }
         "412": { $ref: "#/components/responses/RRsetChanged" }
         "422": { $ref: "#/components/responses/InvalidZone" }
         "428": { $ref: "#/components/responses/VersionRequired" }
@@ -903,6 +909,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenWrite" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotEnoughMemory" }
         "412":
           description: Sets changed after they were read. Nothing was written.
           x-codes: [version_conflict]
@@ -1044,6 +1051,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenWrite" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotEnoughMemory" }
         "412": { $ref: "#/components/responses/ZoneChanged" }
         "413": { $ref: "#/components/responses/BodyTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
@@ -1095,6 +1103,7 @@ paths:
                     digest: 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
                     use: new
                     record: 12345 13 2 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
+                warnings: []
                 version: 019c14182c00000000a1b2c3d4e5f607
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -1120,14 +1129,15 @@ paths:
         | Action | What it does | Body |
         |---|---|---|
         | `enable` | makes a key and signs the zone | `denial` |
-        | `confirm-ds` | says that the DS is at the registrar, or that the new one took the place of the old one | `ds_ttl`, in a change of key |
+        | `confirm-ds` | says that the DS is at the registrar, or that the new one took the place of the old one | `ds_ttl`, of the DS that was taken out |
         | `roll-key` | starts a change of key | |
         | `cancel` | gives up a change of key, until its new DS is confirmed, or the disabling, until the removal of the DS is confirmed | |
-        | `disable` | starts the end of DNSSEC. The zone goes on signed until the DS is out of the registrar | |
+        | `disable` | starts the end of DNSSEC. The zone goes on signed until `confirm-ds-removed` and the wait after it | |
         | `confirm-ds-removed` | says that the DS is out of the registrar. If it is not, whoever validates loses the zone | `ds_ttl` |
         | `set-denial` | changes between NSEC3 and NSEC | `denial`, required |
 
-        The server does not look at the registrar: what is confirmed is taken for true. A member that the action does not
+        The server does not look at the registrar: what is confirmed is taken for true. A key whose DS was confirmed, and its
+        signatures, only go away after one of the two confirmations, and the wait after it. A member that the action does not
         take is refused with 422.
       security: [{ session: [] }, { token: [] }]
       x-minimum-role: administrator
@@ -1167,6 +1177,7 @@ paths:
                 allowed_actions: []
                 keys: []
                 ds: []
+                warnings: []
                 version: 019c14182c00000000a1b2c3d4e5f607
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -1174,7 +1185,7 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: The action does not apply now.
-          x-codes: [dnssec_wrong_state, dnssec_waiting, secret_missing]
+          x-codes: [dnssec_wrong_state, dnssec_waiting, secret_missing, not_enough_memory]
           content:
             application/problem+json:
               schema: { $ref: "#/components/schemas/WaitingProblem" }
@@ -1196,6 +1207,23 @@ paths:
                     code: dnssec_waiting
                     detail: Resolvers may still have the old keys.
                     available_at: "2026-01-31T13:00:00Z"
+                signing:
+                  summary: Later, and the wait has not begun
+                  value:
+                    type: about:blank
+                    title: Conflict
+                    status: 409
+                    code: dnssec_waiting
+                    detail: The zone is still being signed with the new key. The wait begins when that ends.
+                    available_at: null
+                memory:
+                  summary: Not in this server as it is
+                  value:
+                    type: about:blank
+                    title: Conflict
+                    status: 409
+                    code: not_enough_memory
+                    detail: The signatures of the zone do not fit in the memory of this server, so nothing changed. Give it more memory, or use NSEC.
         "412":
           description: The state changed after it was read.
           x-codes: [version_conflict]
@@ -1217,6 +1245,7 @@ paths:
                   allowed_actions: [enable]
                   keys: []
                   ds: []
+                  warnings: []
                   version: 019c14182c00000000a1b2c3d4e5f607
         "413": { $ref: "#/components/responses/BodyTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
@@ -2593,6 +2622,18 @@ components:
             code: version_conflict
             detail: The state changed after it was read.
             current: { enabled: true, until: "2026-01-31T18:00:00Z", version: "1" }
+    NotEnoughMemory:
+      description: The signatures of the zone would not fit in the memory of the server. A dry run does not sign, so it does not say it.
+      x-codes: [not_enough_memory]
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+          example:
+            type: about:blank
+            title: Conflict
+            status: 409
+            code: not_enough_memory
+            detail: The signatures of the zone do not fit in the memory of this server, so nothing changed. Give it more memory, or make the zone smaller.
     BodyTooLarge:
       description: The body has more than 1 MB.
       x-codes: [body_too_large]
@@ -2919,6 +2960,7 @@ components:
         - own_server
         - dnssec_wrong_state
         - dnssec_waiting
+        - not_enough_memory
         - secret_missing
         - log_unavailable
         - version_conflict
@@ -2968,8 +3010,10 @@ components:
         - type: object
           properties:
             available_at:
-              description: When the action starts to apply. Only with the code `dnssec_waiting`.
-              $ref: "#/components/schemas/Instant"
+              description: |
+                When the action starts to apply, or `null` while the wait for it has not begun: the zone is still being signed. Only with
+                the code `dnssec_waiting`.
+              oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
     BatchConflict:
       allOf:
         - $ref: "#/components/schemas/Problem"
@@ -3504,7 +3548,7 @@ components:
     # --- DNSSEC ------------------------------------------------------------------------------------
     Dnssec:
       type: object
-      required: [state, denial, next_denial, next_step, wait_until, allowed_actions, keys, ds, version]
+      required: [state, denial, next_denial, next_step, wait_until, allowed_actions, keys, ds, warnings, version]
       properties:
         state: { $ref: "#/components/schemas/DnssecState" }
         denial:
@@ -3520,7 +3564,9 @@ components:
           type: [string, "null"]
           enum: [publish_ds, wait_zone_ttl, replace_ds, wait_ds_ttl, remove_ds, null]
         wait_until:
-          description: The end of the waiting period, or `null`.
+          description: |
+            The end of the waiting period of `next_step`, by the clock of this server: each one counts its own, only while it runs. `null`
+            without one, and while it has not begun, because the zone is still being signed with the new key.
           oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
         allowed_actions:
           description: The actions that apply now, for an administrator.
@@ -3528,14 +3574,22 @@ components:
           maxItems: 10
           items: { $ref: "#/components/schemas/DnssecAction" }
         keys:
+          description: All the keys of the zone, the `active` or the `incoming` one first.
           type: array
           maxItems: 10
           items: { $ref: "#/components/schemas/DnssecKey" }
         ds:
-          description: The DS records that the registrar has to have.
+          description: |
+            The DS records that the registrar has to have: in a change of key, `current` until `new` takes its place. The one of a new key
+            is only here after `wait_zone_ttl`: with it before that, resolvers would refuse the zone.
           type: array
           maxItems: 10
           items: { $ref: "#/components/schemas/DsRecord" }
+        warnings:
+          description: |
+            What to look at: the answers do not have the zone signed as it should be, with the reason, or the zone is under `ip6.arpa`
+            and uses, or would use, NSEC3, which takes much more memory there than NSEC (field `denial`).
+          $ref: "#/components/schemas/FindingList"
         version: { $ref: "#/components/schemas/Version" }
     DnssecKey:
       description: A key, only with its public part.
@@ -3544,9 +3598,11 @@ components:
       properties:
         key_tag: { $ref: "#/components/schemas/KeyTag" }
         state:
-          description: "`incoming` and `outgoing` are the new key and the old one during a change."
+          description: |
+            `incoming` and `outgoing` are the new key and the old one during a change. `spare` is a key that is not wanted, and whose DS was
+            never confirmed, such as the one of a change that was cancelled: the server deletes it by itself.
           type: string
-          enum: [active, incoming, outgoing]
+          enum: [active, incoming, outgoing, spare]
         created_at: { $ref: "#/components/schemas/Instant" }
         dnskey:
           description: Data of the DNSKEY record, for the registrars that ask for it instead of the DS.

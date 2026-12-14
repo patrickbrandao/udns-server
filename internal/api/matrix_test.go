@@ -17,8 +17,6 @@ import (
 // pending has the operations of the contract that the server does not have yet, with the task, or the phase, that
 // brings them. Whoever adds a route takes it from here, and gives it a sample below.
 var pending = map[string]string{
-	"getDnssec": "task 127", "actOnDnssec": "task 127",
-
 	"listTsigKeys": "F3", "createTsigKey": "F3", "deleteTsigKey": "F3", "listServers": "F3", "removeServer": "F3",
 	"setZoneQueryLog": "F4", "getQueryLog": "F4", "setQueryLog": "F4", "listQueries": "F4", "getDebug": "F4", "setDebug": "F4",
 	"listAudit": "F4", "listAccesses": "F4",
@@ -79,6 +77,16 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 	"restoreZone": func(x *tester, _ actor, n int) call {
 		version := x.put("example.com", fmt.Sprint("restored", n), "A", "192.0.2.1").String()
 		return call{path: "/zones/example.com/restore", ifMatch: version, body: map[string]any{"scope": "batch", "batch": version}}
+	},
+	"getDnssec": func(*tester, actor, int) call { return call{path: "/zones/example.com/dnssec"} },
+	"actOnDnssec": func(x *tester, who actor, n int) call {
+		zone := "example.com"
+		if who.Role == contract.Administrator && !who.TemporaryPassword {
+			zone = fmt.Sprintf("secure%d.example", n)
+			x.addZone(zone)
+			x.act(zone, store.EnableDNSSEC)
+		}
+		return call{path: "/zones/" + zone + "/dnssec/set-denial", ifMatch: x.dnssec(zone).DNSSEC.Version.String(), body: map[string]any{"denial": "nsec"}}
 	},
 	"listTokens": func(*tester, actor, int) call { return call{path: "/tokens"} },
 	"createToken": func(_ *tester, who actor, n int) call {

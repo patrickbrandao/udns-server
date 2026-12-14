@@ -3,8 +3,7 @@
 How a zone gets DNSSEC, changes its key and leaves DNSSEC, and what the server does by itself meanwhile. What the answers
 have, how long it takes to sign a zone and how much memory that needs are in [dns.md](dns.md#dnssec).
 
-The routes to take these steps come in a later version. The names of the steps and of the actions below are the ones of the
-[API](api.md).
+The names of the steps and of the actions below are the ones of the [API](api.md).
 
 ## Steps
 
@@ -29,6 +28,37 @@ The routes to take these steps come in a later version. The names of the steps a
 - The other kind of proof, NSEC or NSEC3, is prepared apart when the zone is large. The answers change to it at once, when all
   of it is ready.
 - A step that ends by itself is in the history with the origin `server` and no account. The log has it too.
+
+## With the API
+
+Read the state, and send its `version` with each action. Only an administrator, or a token of one with that role, takes a
+step; whoever sees the zone reads its state.
+
+```sh
+curl -H "Authorization: Bearer $UDNS_TOKEN" https://ns1.example.net/api/v1/zones/example.com/dnssec
+curl -X POST https://ns1.example.net/api/v1/zones/example.com/dnssec/enable \
+  -H "Authorization: Bearer $UDNS_TOKEN" -H 'Content-Type: application/json' \
+  -H 'If-Match: "019c14182c00000000a1b2c3d4e5f607"' -d '{"denial": "nsec3"}'
+```
+
+| Field | What it has |
+|---|---|
+| `next_step` | what is missing, as in the table above |
+| `wait_until` | when the wait ends. `null` without one, and while the zone is still being signed with the new key: the wait begins after that |
+| `allowed_actions` | the actions that apply now |
+| `ds` | the DS for the registrar, whole in `record`. In a change of key, `new` takes the place of `current` |
+| `keys` | every key, with its public part in `dnskey` for the registrars that ask for it. The private part is never shown |
+| `denial`, `next_denial` | the kind of proof in the answers, and the one that is being prepared |
+| `warnings` | why the answers do not have the zone signed as it should be, and a kind of proof that is not the best one |
+
+- An action that does not apply is refused with `dnssec_wrong_state`. One that applies after a wait is refused with
+  `dnssec_waiting`, and `available_at` says when.
+- `disable` alone never takes the signatures away, however long it has been. They go away after `confirm-ds-removed` and its
+  wait. **If the DS is still at the registrar then, whoever checks DNSSEC loses the zone.**
+- Without `denial`, `enable` uses NSEC3. In a zone of `ip6.arpa`, choose NSEC: NSEC3 takes many times its memory there
+  ([how much](dns.md#time-and-memory)), and a warning says so.
+- The zone, its keys and its DS are the same in every server, but each one has [waits](#waits) of its own. Confirm a DS in the
+  server whose `ds` you copied.
 
 ## Waits
 

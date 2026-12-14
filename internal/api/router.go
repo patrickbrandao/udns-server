@@ -618,6 +618,10 @@ func (a *API) record(r *request, status int, p *problem, took time.Duration) {
 			level = ulog.LevelError
 			fields = append(fields, ulog.Err(p.cause))
 		}
+		if p.code == "not_enough_memory" { // the cause has the numbers, for who operates the server
+			level = ulog.LevelWarn
+			fields = append(fields, ulog.Err(p.cause))
+		}
 	} else if r.route.quiet {
 		level = ulog.LevelDebug // every page asks for it every few seconds
 	}

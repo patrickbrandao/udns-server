@@ -146,6 +146,7 @@ func (s *server) signZones(ctx context.Context) error {
 	if err := signer.Start(ctx); err != nil {
 		return err
 	}
+	s.signer = signer
 	s.registry.Register(metrics.DNSSECCollector(signer.Stats))
 	s.listeners = append(s.listeners, listener{"zone signer", signer.Shutdown})
 	return nil

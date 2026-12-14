@@ -47,8 +47,9 @@ type Store interface {
 
 // Options of an API.
 type Options struct {
-	Store Store
-	Auth  *auth.Manager
+	Store  Store
+	Signer Signer
+	Auth   *auth.Manager
 	// Logger gets a record of each request, without its body (specs/014).
 	Logger *ulog.Logger
 	// Server is server.name.

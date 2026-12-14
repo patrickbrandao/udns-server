@@ -43,18 +43,11 @@ func changesText(changes []any) string {
 	return out.String()
 }
 
-// enable signs a zone, with a key that is good for nothing.
-func (x *tester) enable(zone string) {
-	x.t.Helper()
-	must[store.Result](x.t)(x.store.ChangeDNSSEC(x.t.Context(), store.DNSSECChange{Author: "ana", Source: store.SourceWeb, Zone: store.ZoneKey(mustName(zone)),
-		Base: must[store.DNSSEC](x.t)(x.store.DNSSEC(store.ZoneKey(mustName(zone)))).Version, Action: store.EnableDNSSEC, NewKey: store.NewDNSSECKey{Algorithm: 13, PublicKey: []byte(strings.Repeat("p", 68)), Private: store.Private("not a real key")}}))
-}
-
 // TestHistoryOfServer has the steps of DNSSEC that end by themselves: of nobody, and in the history as the others.
 func TestHistoryOfServer(t *testing.T) {
 	x := newTester(t)
 	x.addZone("example.com")
-	x.enable("example.com")
+	x.act("example.com", store.EnableDNSSEC)
 	zone := store.ZoneKey(mustName("example.com"))
 	for _, step := range []store.DNSSECChange{
 		{Author: "ana", Source: store.SourceWeb, Action: store.DisableDNSSEC},
@@ -98,7 +91,7 @@ func TestHistory(t *testing.T) {
 		Changes: []store.Change{{Key: www, Op: store.OpPut, Value: store.Value{RRset: &set}, Created: store.Creations{Zone: first}}}}))
 	write(put, must[store.Item](t)(x.store.Store.Item(t.Context(), www)).Version.String(), object{"records": []string{"192.0.2.2"}})
 	write(del, must[store.Item](t)(x.store.Store.Item(t.Context(), www)).Version.String(), nil)
-	x.enable("example.com")
+	x.act("example.com", store.EnableDNSSEC)
 
 	list := func(query string) *answer {
 		return x.do(call{method: get, path: "/zones/example.com/history" + query, session: viewer}).want(200, "")
@@ -329,7 +322,7 @@ func TestRestore(t *testing.T) {
 	// Who does not see the permissions is not told of them.
 	x.put("example.com", "new", "A", "192.0.2.1")
 	x.permit("admin", "example.com", auth.Viewer)
-	x.enable("example.com")
+	x.act("example.com", store.EnableDNSSEC)
 	for session, want := range map[string][]string{
 		editor: {"DNSSEC stays as it is now: its state and its keys do not come back."},
 		admin:  {"DNSSEC stays as it is now: its state and its keys do not come back.", "The permissions in the zone stay as they are now."},

@@ -1,0 +1,556 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
+	"github.com/patrickbrandao/udns-server/internal/server"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+func (x *tester) dnssec(zone string) server.DNSSECStatus {
+	x.t.Helper()
+	return must[server.DNSSECStatus](x.t)(x.signer.Status(store.ZoneKey(mustName(zone))))
+}
+
+// act takes a step without the API, as ana.
+func (x *tester) act(zone string, action store.DNSSECAction) {
+	x.t.Helper()
+	must[store.Result](x.t)(x.signer.Change(x.t.Context(), store.DNSSECChange{Author: "ana", Source: store.SourceWeb,
+		Zone: store.ZoneKey(mustName(zone)), Base: x.dnssec(zone).DNSSEC.Version, Action: action}))
+}
+
+// step asks for a step of example.com, with the version that the zone has now.
+func (x *tester) step(token string, action store.DNSSECAction, body any) *answer {
+	x.t.Helper()
+	return x.do(call{method: post, path: "/zones/example.com/dnssec/" + string(action), token: token, body: body,
+		ifMatch: x.dnssec("example.com").DNSSEC.Version.String()})
+}
+
+// summary writes a state in a line: state, next step, proof, actions, keys and DS.
+func (a *answer) summary() string {
+	a.t.Helper()
+	out := fmt.Sprintf("%v %v %v", a.body["state"], a.body["next_step"], a.body["denial"])
+	if a.body["next_denial"] != nil {
+		out += fmt.Sprintf(">%v", a.body["next_denial"])
+	}
+	out += fmt.Sprintf(" %v", a.body["allowed_actions"])
+	for _, k := range arrayOf(a.body["keys"]) {
+		out += fmt.Sprintf(" %v", objectOf(k)["state"])
+		for _, ds := range arrayOf(a.body["ds"]) {
+			if objectOf(ds)["key_tag"] == objectOf(k)["key_tag"] {
+				out += fmt.Sprintf("+%v", objectOf(ds)["use"])
+			}
+		}
+	}
+	return out
+}
+
+func (a *answer) wantState(want string) *answer {
+	a.t.Helper()
+	if got := a.want(200, "").summary(); got != want {
+		a.t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	return a
+}
+
+// instant returns the instant of a field of an answer, or the zero value for null.
+func (a *answer) instant(name string) (t time.Time) {
+	a.t.Helper()
+	if text := a.text(name); text != "" {
+		t = must[time.Time](a.t)(time.Parse(time.RFC3339, text))
+	}
+	return t
+}
+
+// wantIn checks an instant that is so far from now, rounded up to the second. The server begins to count a wait in its next
+// look at the zones, up to 5 seconds later.
+func (a *answer) wantIn(name string, left time.Duration) *answer {
+	a.t.Helper()
+	if got := time.Until(a.instant(name)); got < left || got >= left+6*time.Second {
+		a.t.Fatalf("%s is %v from now, want %v: %s", name, got, left, a.raw)
+	}
+	return a
+}
+
+func (a *answer) warnings() (out []string) {
+	for _, w := range arrayOf(a.body["warnings"]) {
+		out = append(out, fmt.Sprint(objectOf(w)["field"], ": ", objectOf(w)["detail"]))
+	}
+	return out
+}
+
+// everyDNSSECAction has the ones of the contract.
+var everyDNSSECAction = []store.DNSSECAction{store.EnableDNSSEC, store.ConfirmDS, store.RollDNSSECKey, store.CancelDNSSEC, store.DisableDNSSEC,
+	store.ConfirmDSRemoved, store.SetDenial}
+
+// TestDNSSECLife enables DNSSEC, changes the key and disables it, only through the API, with a clock that the test moves. In
+// each state, every action is tried by everybody: it answers what it should, and changes nothing unless it applies.
+func TestDNSSECLife(t *testing.T) { synctest.Test(t, testDNSSECLife) }
+
+func testDNSSECLife(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com", "other.example") // with TTLs of 5 minutes
+	admin, editor, stranger := x.signedIn("admin", true, false), x.signedIn("editor", false, false), x.signedIn("stranger", false, false)
+	x.permit("editor", "example.com", auth.Editor)
+	x.permit("stranger", "other.example", auth.Viewer)
+	token := func(session string, s auth.Scope) string {
+		_, value := x.addToken(session, auth.NewToken{Name: fmt.Sprint(s), Scope: s})
+		return value
+	}
+	root := token(admin, auth.Scope{Role: auth.Administrator, AllZones: true})
+	refused := []struct {
+		token  string
+		status int
+		code   string
+	}{
+		{token(admin, auth.Scope{Role: auth.Editor, AllZones: true}), 403, "forbidden"},
+		{token(admin, auth.Scope{Role: auth.Administrator, Zones: []dns.Name{mustName("other.example")}}), 404, "not_found"},
+		{token(admin, auth.Scope{Role: auth.Editor, AllZones: true, ACMEOnly: true}), 403, "credential_not_accepted"},
+		{token(editor, auth.Scope{Role: auth.Editor, AllZones: true}), 403, "forbidden"},
+		{token(stranger, auth.Scope{Role: auth.Viewer, AllZones: true}), 404, "not_found"},
+	}
+	viewer := token(editor, auth.Scope{Role: auth.Viewer, AllZones: true})
+
+	var answers bytes.Buffer // all of them, to look for the keys
+	keep := func(a *answer) *answer {
+		answers.Write(a.raw)
+		fmt.Fprintln(&answers, a.header)
+		return a
+	}
+	var private [][]byte
+	var public []string
+	// state checks what is shown, and then each action: codes has the error of the ones that do not apply.
+	state := func(want string, codes map[store.DNSSECAction]string) *answer {
+		t.Helper()
+		got := keep(x.do(call{method: get, path: "/zones/example.com/dnssec", token: viewer})).wantState(want)
+		for _, k := range x.dnssec("example.com").DNSSEC.Keys {
+			secret := must[store.Private](t)(x.store.Private(t.Context(), k.Item(store.ZoneKey(mustName("example.com"))))).Reveal()
+			if !slices.ContainsFunc(private, func(p []byte) bool { return bytes.Equal(p, secret) }) {
+				private, public = append(private, secret), append(public, base64.StdEncoding.EncodeToString(k.PublicKey[4:]))
+			}
+		}
+		allowed := fmt.Sprint(got.body["allowed_actions"])
+		for _, action := range everyDNSSECAction {
+			body := object{}
+			if action == store.SetDenial {
+				body["denial"] = "nsec"
+			}
+			for _, who := range refused {
+				if a := keep(x.step(who.token, action, body)); a.status != who.status || a.code() != who.code {
+					t.Errorf("%s: %s of who may not: %d %s", want, action, a.status, a.raw)
+				}
+			}
+			applies := slices.Contains(strings.Fields(strings.Trim(allowed, "[]")), string(action))
+			if applies != (codes[action] == "") {
+				t.Errorf("%s: %s applies: %t, and the error is %q", want, action, applies, codes[action])
+			}
+			if !applies {
+				keep(x.step(root, action, body)).want(409, codes[action])
+			}
+		}
+		if after := x.do(call{method: get, path: "/zones/example.com/dnssec", token: root}); !bytes.Equal(after.raw, got.raw) {
+			t.Errorf("something changed:\n%s\n%s", got.raw, after.raw)
+		}
+		return got
+	}
+	act := func(action store.DNSSECAction, body object) *answer {
+		t.Helper()
+		return keep(x.step(root, action, body)).want(200, "")
+	}
+	// pass lets time go by, until just before and just after the end of a wait. The server looks at the waits every 5 seconds.
+	pass := func(d time.Duration) { time.Sleep(d); synctest.Wait() }
+	const look = 10 * time.Second
+	signed := func() bool {
+		zone := x.store.Zones().Find(mustName("example.com"), dns.TypeSOA)
+		return zone != nil && zone.Attached() != nil
+	}
+	const wrong, later = "dnssec_wrong_state", "dnssec_waiting"
+	const enable, confirm, roll, cancel, disable, removed, denial = store.EnableDNSSEC, store.ConfirmDS, store.RollDNSSECKey, store.CancelDNSSEC,
+		store.DisableDNSSEC, store.ConfirmDSRemoved, store.SetDenial
+
+	state("unsigned <nil> <nil> [enable]", map[store.DNSSECAction]string{confirm: wrong, roll: wrong, cancel: wrong, disable: wrong, removed: wrong, denial: wrong})
+	act(enable, object{"denial": "nsec"}).wantState("awaiting_ds wait_zone_ttl nsec [disable set-denial] active").wantIn("wait_until", 5*time.Minute)
+	first := map[store.DNSSECAction]string{enable: wrong, confirm: later, roll: wrong, cancel: wrong, removed: wrong}
+	state("awaiting_ds wait_zone_ttl nsec [disable set-denial] active", first)
+	pass(5*time.Minute - look)
+	state("awaiting_ds wait_zone_ttl nsec [disable set-denial] active", first).wantIn("wait_until", look)
+	x.step(root, confirm, object{}).want(409, later).wantIn("available_at", look)
+	pass(2 * look)
+	state("awaiting_ds publish_ds nsec [confirm-ds disable set-denial] active+current",
+		map[store.DNSSECAction]string{enable: wrong, roll: wrong, cancel: wrong, removed: wrong})
+	act(denial, object{"denial": "nsec3"}).wantState("awaiting_ds publish_ds nsec3 [confirm-ds disable set-denial] active+current")
+	active := map[store.DNSSECAction]string{enable: wrong, confirm: wrong, cancel: wrong, removed: wrong}
+	act(confirm, object{}).wantState("active <nil> nsec3 [roll-key disable set-denial] active+current")
+	state("active <nil> nsec3 [roll-key disable set-denial] active+current", active)
+
+	// A change of key that is given up, and another one to the end. The key of the first one stays as a spare one.
+	rolling := map[store.DNSSECAction]string{enable: wrong, confirm: later, roll: wrong, disable: wrong, removed: wrong, denial: wrong}
+	act(roll, object{}).wantState("rolling wait_zone_ttl nsec3 [cancel] incoming outgoing+current").wantIn("wait_until", 5*time.Minute)
+	state("rolling wait_zone_ttl nsec3 [cancel] incoming outgoing+current", rolling)
+	act(cancel, object{}).wantState("active <nil> nsec3 [roll-key disable set-denial] active+current spare")
+	state("active <nil> nsec3 [roll-key disable set-denial] active+current spare", active)
+	act(roll, object{}).wantState("rolling wait_zone_ttl nsec3 [cancel] incoming outgoing+current spare")
+	pass(5*time.Minute + look)
+	replace := map[store.DNSSECAction]string{enable: wrong, roll: wrong, disable: wrong, removed: wrong, denial: wrong}
+	state("rolling replace_ds nsec3 [confirm-ds cancel] incoming+new outgoing+current spare", replace)
+	act(confirm, object{"ds_ttl": 3600}).wantIn("wait_until", time.Hour)
+	ending := map[store.DNSSECAction]string{enable: wrong, confirm: wrong, roll: later, cancel: wrong, disable: later, removed: wrong, denial: later}
+	state("rolling wait_ds_ttl nsec3 [] incoming+current outgoing outgoing", ending)
+	pass(time.Hour - look)
+	state("rolling wait_ds_ttl nsec3 [] incoming+current outgoing outgoing", ending).wantIn("wait_until", look)
+	x.step(root, disable, object{}).want(409, later).wantIn("available_at", look)
+	pass(2 * look)
+	state("active <nil> nsec3 [roll-key disable set-denial] active+current", active)
+
+	// Nothing ends while the removal of the DS is not confirmed, and nobody else can say so.
+	act(disable, object{})
+	removing := map[store.DNSSECAction]string{enable: wrong, confirm: wrong, roll: wrong, disable: wrong, denial: wrong}
+	state("disabling remove_ds nsec3 [cancel confirm-ds-removed] active", removing)
+	pass(3 * time.Hour)
+	state("disabling remove_ds nsec3 [cancel confirm-ds-removed] active", removing)
+	if !signed() {
+		t.Error("the zone lost its signatures without a confirmation")
+	}
+	act(cancel, object{}).wantState("active <nil> nsec3 [roll-key disable set-denial] active+current")
+	act(disable, object{})
+	act(removed, object{"ds_ttl": 1800}).wantIn("wait_until", 35*time.Minute) // and the TTL of the DNSKEY records
+	last := map[store.DNSSECAction]string{enable: later, confirm: wrong, roll: wrong, cancel: wrong, disable: wrong, removed: wrong, denial: wrong}
+	state("disabling wait_ds_ttl nsec3 [] active", last)
+	pass(35*time.Minute - look)
+	state("disabling wait_ds_ttl nsec3 [] active", last).wantIn("wait_until", look)
+	if !signed() {
+		t.Error("the zone lost its signatures before the end of the wait")
+	}
+	pass(2 * look)
+	state("unsigned <nil> <nil> [enable]", map[store.DNSSECAction]string{confirm: wrong, roll: wrong, cancel: wrong, disable: wrong, removed: wrong, denial: wrong})
+	if signed() {
+		t.Error("the zone still has signatures")
+	}
+
+	// Every step is in the history, with who asked for it, and the ones that end by themselves with nobody.
+	history := keep(x.do(call{method: get, path: "/zones/example.com/history?limit=1000", token: viewer})).want(200, "")
+	origins := map[string]int{}
+	for _, b := range history.items() {
+		if objectOf(arrayOf(b["changes"])[0])["item"] == "dnssec" {
+			origins[fmt.Sprint(b["origin"], " ", b["author"])]++
+		}
+	}
+	if fmt.Sprint(origins) != "map[api admin:11 server :2]" {
+		t.Errorf("history: %v", origins)
+	}
+
+	// No private part is anywhere, in any form that somebody could write it in, and each public one is.
+	if len(private) != 3 {
+		t.Fatalf("%d keys", len(private))
+	}
+	log := x.logged()
+	for i, secret := range private {
+		if len(secret) < 32 || !strings.Contains(answers.String(), public[i]) {
+			t.Errorf("key %d: %d bytes, and the public part %s in the answers: %t", i, len(secret), public[i], strings.Contains(answers.String(), public[i]))
+		}
+		for _, text := range formsOf(secret) {
+			if strings.Contains(answers.String(), text) || strings.Contains(log, text) {
+				t.Errorf("the private part of key %d is in an answer, or in the log", i)
+			}
+		}
+	}
+	wantParts(t, log, `"msg":"DNSSEC of a zone changed"`, `"action":"confirm-ds-removed"`, `"by":"admin"`)
+}
+
+// formsOf returns the texts that bytes may be written as.
+func formsOf(b []byte) []string {
+	numbers := strings.Trim(fmt.Sprintf("%d", b), "[]")
+	return []string{string(b), hex.EncodeToString(b), strings.ToUpper(hex.EncodeToString(b)), base64.RawStdEncoding.EncodeToString(b),
+		base64.RawURLEncoding.EncodeToString(b), numbers, strings.ReplaceAll(numbers, " ", ","), strings.Trim(fmt.Sprintf("%q", b), `"`)}
+}
+
+// What is shown of the keys is what goes to the registrar, in the forms that they ask for.
+func TestDNSSECRecords(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	admin := x.signedIn("admin", true, false)
+	x.act("example.com", store.EnableDNSSEC)
+	x.Signer = changed{x.signer, func(st *server.DNSSECStatus) {
+		key := must[dnssec.PublicKey](t)(dnssec.ParsePublicKey(st.DNSSEC.Keys[0].PublicKey))
+		st.DS = []server.DSStatus{{Tag: key.Tag(), Data: key.DS(mustName("example.com"))}}
+		// The one of another version of the server.
+		st.Keys = append(st.Keys, server.KeyStatus{Role: store.KeyOutgoing, DNSKEY: []byte{1, 1, 3}})
+	}}
+	got := x.do(call{method: get, path: "/zones/example.com/dnssec", session: admin}).want(200, "")
+	keys, ds := arrayOf(got.body["keys"]), arrayOf(got.body["ds"])
+	if len(keys) != 1 || len(ds) != 1 {
+		t.Fatalf("%s", got.raw)
+	}
+	record := objectOf(ds[0])
+	whole := fmt.Sprintf("%v %v %v %v", record["key_tag"], record["algorithm"], record["digest_type"], record["digest"])
+	data := must[[]byte](t)(dns.ParseData(dns.TypeDS, fmt.Sprint(record["record"]), mustName("example.com")))
+	key := must[[]byte](t)(dns.ParseData(dns.TypeDNSKEY, fmt.Sprint(objectOf(keys[0])["dnskey"]), mustName("example.com")))
+	public := must[dnssec.PublicKey](t)(dnssec.ParsePublicKey(key))
+	if whole != record["record"] || !bytes.Equal(data, public.DS(mustName("example.com"))) || fmt.Sprint(objectOf(keys[0])["key_tag"]) != fmt.Sprint(public.Tag()) {
+		t.Errorf("%s", got.raw)
+	}
+	if created := must[time.Time](t)(time.Parse(time.RFC3339, fmt.Sprint(objectOf(keys[0])["created_at"]))); time.Since(created).Abs() > time.Hour {
+		t.Errorf("created at %v", created)
+	}
+}
+
+// The end of a wait is never shown before it is.
+func TestWholeSecond(t *testing.T) {
+	at := time.Date(2026, 1, 31, 12, 0, 0, 0, time.FixedZone("", 3600))
+	for add, want := range map[time.Duration]string{0: "2026-01-31 11:00:00 +0000 UTC", 1: "2026-01-31 11:00:01 +0000 UTC", time.Second - 1: "2026-01-31 11:00:01 +0000 UTC"} {
+		if got := wholeSecond(at.Add(add)).String(); got != want {
+			t.Errorf("%v later: %s, want %s", add, got, want)
+		}
+	}
+	if wholeSecond(time.Time{}) != nil {
+		t.Error("there is an end of no wait")
+	}
+}
+
+// changed is a Signer whose status is changed by a test.
+type changed struct {
+	Signer
+
+	change func(*server.DNSSECStatus)
+}
+
+func (c changed) Status(zone store.Key) (server.DNSSECStatus, error) {
+	st, err := c.Signer.Status(zone)
+	if err == nil {
+		c.change(&st)
+	}
+	return st, err
+}
+
+// refusing is a Signer that refuses every change.
+type refusing struct {
+	Signer
+
+	err error
+}
+
+func (c *refusing) Change(_ context.Context, _ store.DNSSECChange) (store.Result, error) {
+	return store.Result{}, c.err
+}
+
+func TestDNSSECOptions(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	admin := x.signedIn("admin", true, false)
+	before := x.dnssec("example.com").DNSSEC.Version
+	ask := func(action string, body any) *answer {
+		t.Helper()
+		return x.do(call{method: post, path: "/zones/example.com/dnssec/" + action, session: admin, body: body, ifMatch: before.String()})
+	}
+	for _, action := range []string{"finish", "Enable", "enable%20", "nothing", "confirm_ds", "%00"} {
+		ask(action, object{}).want(404, "not_found")
+	}
+	for _, c := range []struct {
+		action string
+		body   object
+		want   string
+	}{
+		{"enable", object{"ds_ttl": 3600}, "ds_ttl: The action enable does not take it."},
+		{"enable", object{"denial": "NSEC"}, "denial: Must be one of: nsec3, nsec."},
+		{"enable", object{"denial": nil}, "denial: Must be one of: nsec3, nsec."},
+		{"set-denial", object{}, "denial: Is missing."},
+		{"set-denial", object{"denial": "nsec", "ds_ttl": 1}, "ds_ttl: The action set-denial does not take it."},
+		{"confirm-ds", object{"denial": "nsec"}, "denial: The action confirm-ds does not take it."},
+		{"confirm-ds", object{"ds_ttl": 0}, "ds_ttl: Must be at least 1."},
+		{"confirm-ds-removed", object{"ds_ttl": maxDSTTL + 1}, "ds_ttl: Must be a whole number from 0 to 2592000."},
+		{"confirm-ds-removed", object{"ds_ttl": "3600"}, "ds_ttl: Must be a whole number from 0 to 2592000."},
+		{"roll-key", object{"denial": "nsec"}, "denial: The action roll-key does not take it."},
+		{"cancel", object{"ds_ttl": 1}, "ds_ttl: The action cancel does not take it."},
+		{"disable", object{"ds_ttl": 1}, "ds_ttl: The action disable does not take it."},
+		{"disable", object{"confirmed": true}, "<nil>: There is a field that does not exist. This request has: denial, ds_ttl."},
+	} {
+		if got := ask(c.action, c.body).want(422, "invalid_request").field(); got != c.want {
+			t.Errorf("%s %v: %q, want %q", c.action, c.body, got, c.want)
+		}
+	}
+	// The same zone with another letter case is the same one, and its state has an ETag that works.
+	got := x.do(call{method: get, path: "/zones/EXAMPLE.com/dnssec", session: admin}).wantState("unsigned <nil> <nil> [enable]")
+	if before != x.dnssec("example.com").DNSSEC.Version || got.text("version") != before.String() {
+		t.Error("the state changed")
+	}
+	next := ask("enable", object{}).wantState("awaiting_ds wait_zone_ttl nsec3 [disable set-denial] active")
+	// The same request again finds the new state.
+	current := objectOf(ask("enable", object{}).want(412, "version_conflict").body["current"])
+	if current["version"] != next.text("version") || current["state"] != "awaiting_ds" {
+		t.Errorf("current: %v", current)
+	}
+}
+
+func TestDNSSECRefusals(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	admin := x.signedIn("admin", true, false)
+	signer := &refusing{Signer: x.signer}
+	x.Signer = signer
+	enable := func() *answer {
+		t.Helper()
+		return x.do(call{method: post, path: "/zones/example.com/dnssec/enable", session: admin, body: object{},
+			ifMatch: x.dnssec("example.com").DNSSEC.Version.String()})
+	}
+	for _, c := range []struct {
+		err    error
+		status int
+		code   string
+		text   string
+	}{
+		{&server.WaitError{Left: time.Hour}, 409, "dnssec_waiting", "still being signed"},
+		{fmt.Errorf("x: %w", store.ErrTooManyKeys), 409, "dnssec_wrong_state", "already has 10 DNSSEC keys"},
+		{fmt.Errorf("x: %w", store.ErrPrivateMissing), 409, "secret_missing", "has not arrived"},
+		{fmt.Errorf("x: %w: %w", store.ErrNotSigned, store.ErrPrivateMissing), 503, "overloaded", "could not be signed"},
+		{fmt.Errorf("x: %w: %w", store.ErrNotSigned, server.ErrNoMemory), 409, "not_enough_memory", "more memory"},
+		{fmt.Errorf("%w: %w", store.ErrCommitUnknown, store.ErrIO), 500, "result_unknown", "disk"},
+		{store.ErrFull, 503, "storage_full", "space"},
+		{store.ErrNotFound, 404, "not_found", "does not exist"},
+		{errBroken, 500, "internal_error", "failed"},
+	} {
+		signer.err = c.err
+		got := enable().want(c.status, c.code)
+		wantParts(t, got.text("detail"), c.text)
+		if at, ok := got.body["available_at"]; ok != (c.code == "dnssec_waiting") || at != nil {
+			t.Errorf("%v: available_at is %v", c.err, at)
+		}
+	}
+	x.Signer = x.signer
+	// Deleted just after: the change was made, so it is no error.
+	x.store.afterCommit = func() {
+		z := store.ZoneKey(mustName("example.com"))
+		must[store.Result](t)(x.store.Store.Commit(t.Context(), x.Auth.Operator().Edit(store.EditItem{Key: z, Base: x.zone("example.com").Version})))
+	}
+	enable().wantState("unsigned <nil> <nil> []")
+	x.do(call{method: get, path: "/zones/example.com/dnssec", session: admin}).want(404, "not_found")
+
+	// Deleted while the request is there.
+	x.addZone("example.net")
+	x.Signer = &refusing{Signer: gone{x.signer}, err: store.ErrDNSSECState}
+	x.do(call{method: post, path: "/zones/example.net/dnssec/enable", session: admin, body: object{}, ifMatch: "a"}).want(404, "not_found")
+	x.do(call{method: get, path: "/zones/example.net/dnssec", session: admin}).want(404, "not_found")
+
+	// An administrator who stopped being one while the body was arriving.
+	x.Signer = x.signer
+	caller := must[*auth.Caller](t)(x.Auth.Session(t.Context(), secretOf(x.signedIn("editor", false, false))))
+	x.permit("editor", "example.net", auth.Editor)
+	r := &request{Context: t.Context(), caller: caller, params: []string{"example.net", "enable"}, body: []byte("{}"), zone: mustName("example.net"),
+		role: auth.Administrator, base: x.dnssec("example.net").DNSSEC.Version}
+	if _, err := x.actOnDNSSEC(r); !errors.Is(err, auth.ErrForbidden) || x.dnssec("example.net").DNSSEC.State != store.DNSSECUnsigned {
+		t.Errorf("not an administrator any more: %v", err)
+	}
+}
+
+// gone is a Signer of a zone that was deleted.
+type gone struct{ Signer }
+
+func (gone) Status(store.Key) (server.DNSSECStatus, error) {
+	return server.DNSSECStatus{}, store.ErrNotFound
+}
+
+// TestNoMemory has a server without memory for one more signature: what needs it is refused in every route, with what to
+// do about it and without a time to try again, and what does not goes on.
+func TestNoMemory(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com", "example.net")
+	admin := x.signedIn("admin", true, false)
+	_, token := x.addToken(admin, auth.NewToken{Name: "t", Scope: auth.Scope{Role: auth.Administrator, AllZones: true}})
+	old := x.put("example.com", "old", "A", "192.0.2.1")
+	x.put("example.com", "old", "A")
+	here := x.put("example.com", "here", "A", "192.0.2.1")
+	x.act("example.com", store.EnableDNSSEC)
+	x.resign(1 << 20) // less than the tests themselves use
+	if st := x.dnssec("example.com"); st.Answers != server.StateSigned {
+		t.Fatalf("%+v", st)
+	}
+	newest := x.zone("example.com").Newest
+	one := http.Header{"If-None-Match": {"*"}}
+	change := object{"op": "put", "name": "new", "type": "A", "records": []string{"192.0.2.1"}, "version": nil}
+	for _, c := range []call{
+		{method: put, path: "/zones/example.com/rrsets/new/A", header: one, body: object{"records": []string{"192.0.2.1"}}},
+		{method: post, path: "/zones/example.com/batches", body: object{"changes": []any{change}}},
+		{method: post, path: "/zones/example.com/restore", ifMatch: newest.String(), body: object{"scope": "batch", "batch": old.String(), "value": "after"}},
+		{method: post, path: "/zones/example.net/dnssec/enable", ifMatch: x.dnssec("example.net").DNSSEC.Version.String(), body: object{}},
+	} {
+		for _, who := range []call{{session: admin}, {token: token}} {
+			c.session, c.token = who.session, who.token
+			got := x.do(c).want(409, "not_enough_memory")
+			wantParts(t, got.text("detail"), "nothing changed", "more memory", "NSEC instead of NSEC3", "zone smaller")
+			if got.header.Get("Retry-After") != "" || strings.Contains(strings.ToLower(got.text("detail")), "again") {
+				t.Errorf("it says to try again: %s", got.raw)
+			}
+		}
+	}
+	if x.zone("example.com").Newest != newest || x.dnssec("example.net").DNSSEC.State != store.DNSSECUnsigned {
+		t.Error("something changed")
+	}
+	x.do(call{method: post, path: "/zones/example.com/batches?dry_run=true", session: admin, body: object{"changes": []any{change}}}).want(200, "")
+	x.do(call{method: del, path: "/zones/example.com/rrsets/here/A", session: admin, ifMatch: here.String()}).want(204, "")
+	wantParts(t, x.logged(), `"code":"not_enough_memory"`, "need more memory than the server has: they need ")
+}
+
+func TestDNSSECWarnings(t *testing.T) {
+	x := newTester(t)
+	const reverse = "8.b.d.0.1.0.0.2.ip6.arpa"
+	x.addZone("example.com", reverse)
+	admin := x.signedIn("admin", true, false)
+	act := func(zone, action string, body object) *answer {
+		t.Helper()
+		return x.do(call{method: post, path: "/zones/" + zone + "/dnssec/" + action, session: admin, body: body,
+			ifMatch: x.dnssec(zone).DNSSEC.Version.String()}).want(200, "")
+	}
+	show := func(zone string) *answer {
+		t.Helper()
+		return x.do(call{method: get, path: "/zones/" + zone + "/dnssec", session: admin}).want(200, "")
+	}
+	check := func(a *answer, want ...string) {
+		t.Helper()
+		got := a.warnings()
+		if len(got) != len(want) {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		for i := range got {
+			wantParts(t, got[i], want[i])
+		}
+	}
+	const advice = "denial: In a zone of ip6.arpa, NSEC3 takes many times the memory of NSEC. Use NSEC"
+	check(show("example.com"))
+	check(act("example.com", "enable", object{}))
+	check(show(reverse), advice) // before anybody enables it
+	check(act(reverse, "enable", object{}), advice)
+	check(act(reverse, "set-denial", object{"denial": "nsec"}))
+	check(act(reverse, "set-denial", object{"denial": "nsec3"}), advice)
+	check(show(reverse), advice)
+	check(act(reverse, "disable", object{})) // there is nothing to choose any more
+
+	// What keeps the answers from having the zone as it is.
+	for _, c := range []struct {
+		answers server.SigningState
+		err     error
+		want    string
+	}{
+		{server.StateUnsigned, store.ErrSigningApart, "<nil>: The zone is being signed: the answers have all of it when that ends."},
+		{server.StateWithheld, store.ErrSigningApart, "Until then, this server answers SERVFAIL for the zone."},
+		{server.StateOutdated, server.ErrNoMemory, "do not fit in the memory of this server"},
+		{server.StateOutdated, store.ErrPrivateMissing, "The log of the server has the cause."},
+	} {
+		x.Signer = changed{x.signer, func(st *server.DNSSECStatus) {
+			st.Answers, st.Err = c.answers, fmt.Errorf("%w: %w", store.ErrNotSigned, c.err)
+		}}
+		check(show("example.com"), c.want)
+	}
+}
