@@ -409,6 +409,21 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
 - **Validadores independentes (2026-12-14, tarefa 130):** `delv`, `unbound`, `dnssec-verify`, `kzonecheck` e `ldns-verify-zone` rodam em `make check-full`, na
   etapa `validate`, em contêiner sem rede. Os casos de memória levam mais de 10 minutos e ficam fora, no comando de `docs/development.md`.
 
+- **Sessão vencida e papel perdido na interface (2026-12-14, tarefa 141):** detalhes em `docs/web-interface.md`.
+  - uma janela por vez, com a de entrada na frente; a anterior volta com o que foi digitado;
+  - mudanças pendentes nunca são enviadas em nome de outra conta: se outra entra em outra aba, a página pede de novo a senha da própria. As abas se avisam só do nome
+    da conta, e nada fica guardado;
+  - papel perdido na zona: as mudanças pendentes ficam só para leitura; senha redefinida por um administrador: perdem-se, e a página diz quais eram.
+
+- **Interface no binário (2026-12-14, tarefa 129):** detalhes em `docs/web-interface.md` e `docs/api.md`.
+  - sem HSTS: ele vale para o nome inteiro, em todas as portas, e trancaria quem volta a HTTP ou perde o certificado. Quem quiser o põe no proxy;
+  - sem redirecionamento de HTTP para HTTPS, porque o servidor não conhece a porta externa; sem chave para desligar só a interface;
+  - caminho que só vira `/api` depois de normalizado recebe 404 da API; os arquivos da interface ficam fora do log de acessos e das métricas de respostas.
+
+- **Conta esperada na requisição (2026-12-14, revisão da 141, tarefa 144):** a interface diz, em um cabeçalho, de que conta é a página, e o servidor recusa a requisição se a
+  sessão for de outra. Com duas abas, o aviso entre elas não basta para impedir que uma mudança seja gravada em nome da conta errada. O cabeçalho é opcional para
+  outros clientes e não vale como credencial.
+
 ## Motivo
 
 Escolhas coerentes com as specs e decisões existentes, feitas para não interromper o trabalho (D-0047).

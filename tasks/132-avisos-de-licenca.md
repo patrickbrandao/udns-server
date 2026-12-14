@@ -1,8 +1,8 @@
 ---
 id: "132"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: api
+reservada-em: 2026-12-14
 papel: api
 fase: F2
 spec: specs/003-infraestrutura-e-operacao.md

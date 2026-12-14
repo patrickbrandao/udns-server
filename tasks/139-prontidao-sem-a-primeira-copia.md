@@ -1,13 +1,13 @@
 ---
 id: "139"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: api
+reservada-em: 2026-12-14
 papel: api
 fase: F2
 spec: specs/014-logs-e-metricas.md
 depende-de: ["129"]
-arquivos: [cmd/udns-server/, internal/config/, internal/metrics/, internal/log/, internal/api/, docs/accounts.md, docs/api.md, docs/dns.md, docs/storage.md, docs/metrics.md, docs/cli.md, docs/logging.md, CHANGELOG.md]
+arquivos: [cmd/udns-server/, internal/config/, internal/metrics/, internal/log/, internal/api/, docs/accounts.md, docs/api.md, docs/dns.md, docs/storage.md, docs/metrics.md, docs/cli.md, docs/logging.md, docs/README.md, CHANGELOG.md]
 ---
 
 # Prontidão sem a primeira cópia — achados da revisão da 112 e da 118
@@ -32,6 +32,8 @@ arquivos: [cmd/udns-server/, internal/config/, internal/metrics/, internal/log/,
    - baixa: `docs/accounts.md:155-156` diz que o token só de ACME precisa pedir os conjuntos por nome e tipo, e que só vê que a zona existe. Ele lista os que alcança, e vê a
      contagem de conjuntos, o serial e o estado do DNSSEC;
    - baixa: falta, na tabela de limites de `docs/api.md`, o prazo de escrita de 60 s.
+5. **Baixa, textos que deixaram de valer com a 129:** no `CHANGELOG.md`, na parte ainda não publicada, "The binary does not have the interface yet"; em `docs/README.md`,
+   "There is nothing to install yet". Corrigir os dois, e só eles, fora da regra de só acrescentar.
 
 ## Critérios de aceite
 

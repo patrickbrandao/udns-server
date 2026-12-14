@@ -6,7 +6,7 @@ reservada-em:
 papel: web
 fase: F2
 spec: specs/011-interface-web.md
-depende-de: ["137", "141"]
+depende-de: ["137", "144"]
 arquivos: [web/, docs/web-interface.md, CHANGELOG.md]
 ---
 
@@ -28,6 +28,12 @@ em `replace_ds`, a API devolve dois DS (`new` e `current`), e o simulador, só u
 
 Da 140: formulário que relê dados usa `useEdits`; erro de mudança usa `<ChangeError onRead>`; arquivo novo em `web/src/mock/` precisa de marca em
 `web/simulated_test.go`; em `real.mjs`, "outra pessoa" usa sessão própria, por causa do limite de 20 requisições por segundo.
+
+Da 141: janelas sempre por `<Dialog>`; listas de conjuntos passam por `drafts.current`; depois de uma mudança, `resource.replace(...)` com a resposta, ou `resource.drop()` se ela
+não veio. Falta teste próprio para o botão de DNSSEC retirado quando o papel se perde, e para duas abas reais no navegador.
+
+Da 129: por HTTP, a senha atravessa a rede antes de o servidor recusar o login. Antes de enviar, a tela de entrada avisa e não envia quando `window.isSecureContext` é falso.
+`web/scripts/browser/server.mjs` já pode usar o binário direto.
 
 ## Critérios de aceite
 

@@ -11,6 +11,8 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-14: tarefa 129 entregue (acf4054): **interface no binário**, por HTTP, HTTPS e proxy, no binário e na imagem, com Chrome. Binário amd64 de 16,6 MB (+0,7); memória parada de 25 a 27 MB (antes, 18 a 22). Dois `make dist` iguais e os 14 casos `release-*` aprovados, antes dos últimos rebases: repetir no fecho. 11 defeitos plantados, todos acusados. Não verificado: nginx ou Traefik reais, Firefox e Safari.
+- 2026-12-14: tarefa 141 entregue (cc002eb): gravar com a sessão vencida não trava mais a página nem perde as alterações; a linha mostra o que foi gravado; a zona para de oferecer ação a quem perdeu o papel. 1.207 testes e 453 verificações em navegador aprovados; 32 defeitos plantados, todos acusados no fim. Não verificado: duas abas reais.
 - 2026-12-14: tarefa 130 entregue (d60d811): **validadores independentes aprovam as zonas assinadas** (critério de saída da F2), com NSEC3 e NSEC, uma e duas chaves; as recusas conhecidas são de NS em curinga, decidido na D-0053, e as demais estão em `test/compare/peers.go`. 5 `unbound` seguiram todo o ciclo das chaves com 16 SIGKILL e nenhuma resposta errada em 7.355. Memória medida pela API, como `docs/dns.md` diz. 22 defeitos plantados, todos acusados no fim. Falta repetir tudo no `make check-full` do fecho.
 - 2026-12-14: tarefa 135 entregue (43efdfa): aviso de senha do administrador ainda configurada, e regras da API e do acesso presas por teste com o número da spec. Confirmado e corrigido: um token só de ACME podia receber, em um erro, o nome de outro conjunto. De 65 defeitos plantados, 64 acusados no fim, e 1 é equivalente ao código certo. `internal/api` levou 8 min no contêiner com a máquina carregada, e 95 s sozinho.
 - 2026-12-14: tarefa 140 entregue (9b93017): a interface envia só o que a pessoa mudou, e desfazer durante a gravação não se perde. 23 testes de tela falham no código antigo e passam no novo; 453 verificações em navegador aprovadas; 21 defeitos plantados, todos acusados no fim. O teste em navegador estava quebrado desde a 136 e foi corrigido: ele só roda em `make check-full`.
@@ -145,16 +147,17 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 141 | web | em andamento (sessão vencida e valor antigo na gravação) |
 | 134 | dns | em andamento (edição em zona grande) |
 | 111 | revisor | em andamento (lacunas de memória e de transporte nos testes) |
-| 129 | api | em andamento (interface no binário) |
+| 139 | api | em andamento (prontidão e achados) |
+| 132 | api | em andamento (avisos de licença) |
 
 ## Revisões pendentes
 
 - **Revisões com o Opus até 2026-12-19, às 17h**, por autorização do usuário em 2026-12-14 (D-0048), sempre por outra instância, com esforço médio. Depois, o Fable volta, e repassa as partes sensíveis (119 a 126) antes da 0.1.0. A 0.0.3 não sai sem as revisões.
+- **Falta na 129:** separação entre página e API com caminhos incomuns, e limites de conexão na interface (P-08): a proteção do modelo encerrou a primeira revisão. O resto da 129 está em revisão de conformidade.
 - **Falta na 122:** tentativa de abuso contra o servidor em execução (P-08), antes da 0.1.0.
-- Em curso: 116 e 130. Todas as outras entregas até a 140, e a 135, já foram revisadas.
+- Em curso: 129 (conformidade). Todas as outras entregas até a 141 já foram revisadas.
 - **Para a F2:** a tarefa que embutir a interface no binário depende da 116.
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
@@ -162,6 +165,12 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 141 (Opus): aprovada com 1 médio e 2 baixos (tarefa 144). O médio, em janelas estreitas com duas abas: mudança de uma conta gravada como de outra. Sessão vencida passou em todas as ações que gravam, no Chrome. De 51 defeitos plantados, 41 acusados.
+
+Revisão da 116 (Opus): aprovada com 2 médios, só de teste, e 5 baixos (tarefa 143). O programa plantado não executa. Em Linux rodaram 4 dos 5 casos que faltavam; `defaults` segue sem rodar ali. De 25 defeitos plantados, 19 acusados.
+
+Revisão da 130 (Opus): aprovada com 1 médio e 3 baixos, só de teste e documentação (tarefa 142). A prova é real: validadores falam com o processo, e as recusas conhecidas não escondem defeito nosso. Furo: dados assinados só com a chave antiga passam na etapa, embora os testes de unidade acusem. De 23 defeitos plantados, 21 acusados.
 
 Revisão da 135 (Opus): aprovada com 1 médio, só de teste, e 3 baixos (tarefa 139). Nenhum defeito no produto: o token só de ACME não recebe nome, tipo nem valor de conjunto alheio em nenhuma rota. De 35 defeitos plantados, 31 acusados.
 
@@ -440,7 +449,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F2. Ordem: 129 (interface no binário), 111 (lacunas de memória nos testes), 134 (edição em zona grande) e 141 (sessão vencida na interface) em paralelo; 139 (prontidão, depois da 129, por mexer em `serve.go`); 128 depois da 137 e da 141; 132 (licenças) depois da 129; 137 (esperas do DNSSEC) depois da 134; 138 (restauração) depois da 134 e da 136; 131 (desempenho e papéis) depois da 137, fechando a fase.
+Fase atual: F2. Ordem: 139 (prontidão), 132 (licenças), 111 (lacunas de memória nos testes), 134 (edição em zona grande) em paralelo; 144 (conta esperada na gravação) depois da 139; 128 depois da 137 e da 144; 137 (esperas do DNSSEC) depois da 134; 138 (restauração) depois da 134 e da 136; 142 (cache da troca de chave nos validadores) depois da 111; 143 (pasta da versão) depois da 132 e da 111; 131 (desempenho e papéis) depois da 137, fechando a fase.
 
 F1 fechada em `60d93a5` (2026-12-14): `make check-full` passou inteiro, e os dois casos do autoteste que tinham reprovado em `8620adc` (85 casos, 401 conferências aprovadas) passaram. Critério de saída provado também pelo revisor da 105. F0 fechada em `eb7f115` (2026-12-13), com `make dev-up`: três servidores saudáveis, encerramento em até 1 s com código 0. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 
