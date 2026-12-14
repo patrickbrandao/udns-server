@@ -5,6 +5,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-14
+
 ### Added
 
 - Storage engine, not used by `serve` yet: an SQLite database in the data folder, with each confirmed transaction on

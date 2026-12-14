@@ -11,6 +11,7 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-14: tarefa 117 entregue (161d9cc): `walkWrites` e `loadImports` normalizam a raiz; `release-git-programs` não depende mais do `core.hooksPath` que `release-main` deixa na cópia. As duas falhas do autoteste inteiro passam, a segunda também na ordem de `--list`.
 - 2026-12-13: tarefa 115 entregue (8620adc): a cópia de uma versão vem por `fetch` para um repositório vazio, que refaz o hash de cada objeto; os comandos Git usam a configuração da cópia; a interface é montada onde nenhuma pasta acima tem `node_modules`. Os roteiros da revisão da 107 reprovam ou não executam nada, e os binários são os mesmos bytes de antes. `make dist` recusa clone raso. Não fechado, por não ter como um script conferir a si mesmo: `Makefile` e `release.sh` da árvore de trabalho escondidos do `git status` (`assume-unchanged`, `info/exclude`). Casos rodados só em macOS.
 - 2026-12-13: tarefa 110 entregue (6f5b2b4), sem apagar cache: `make crash` faz a imagem com `docker import` e não acrescenta registro ao cache do Docker (2.255 antes e depois de duas execuções); o contexto de `image-test` tem nome fixo; `make image` de uma versão exige o `SHA256SUMS` com a soma de cada binário. Uma mudança em `internal/` e outra em `web/` acrescentam cerca de 22 MB por `make check`. `make image` ainda troca o cache de Go compartilhado do Docker por um vazio. A limpeza automática ficou na P-06.
 - 2026-12-13: tarefa 107 entregue (e1aa86e): `make dist` e `make image` não executam mais o toolchain extraído sem conferência, nem configuração de pastas acima do repositório (o Vite rodava um `postcss.config.cjs` de fora); a imagem só recebe o nome final depois de conferida, e os testes dela rodam sempre. Os defeitos plantados da lista reprovam, um a um. O Go instalado nesta máquina é o 1.27.4: o risco existia aqui. Nem `make check-full` nem `make check-selftest` rodaram inteiros.
@@ -125,10 +126,10 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 117 | revisor | em andamento (falhas do autoteste inteiro; antes da 0.0.2) |
 
 ## Revisões pendentes
 
+- 117 (commit 161d9cc): revisão em andamento desde 2026-12-14.
 - **Para a F2:** a tarefa que embutir a interface no binário depende da 116.
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
@@ -388,7 +389,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em andamento: 117 (revisor). O autoteste inteiro em `8620adc` (2026-12-14) reprovou dois pontos, ambos dos testes: seis testes com `TMPDIR` de barra dupla e a conferência de um gancho em `release-git-programs`. Depois dela: repetir os casos que reprovaram e `make check-full`. As tarefas 111 a 114 e a 116 são da F2: não seguram a 0.0.2. Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Nenhuma tarefa da F1 em andamento: o commit que prepara a 0.0.2 está em verificação final. O autoteste inteiro em `8620adc` (2026-12-14) terminou em 2 h 39 min com 401 conferências aprovadas e 2 reprovadas, em 85 casos, incluídos os de `selftest-compare` (46) e `selftest-containers`. As duas falhas são dos testes: seis testes com `TMPDIR` de barra dupla e a conferência de um gancho em `release-git-programs`. `make check-full` passou inteiro em `8620adc` (26 min, 26 etapas: 25.205 perguntas comparadas, 600 interrupções, 14 alvos de fuzzing). No commit da versão, repetem-se os dois casos que reprovaram e `make check-full`. As tarefas 111 a 114 e a 116 são da F2: não seguram a 0.0.2. Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
