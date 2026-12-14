@@ -176,7 +176,7 @@ func childEnviron(t *testing.T, dataDir, port string, vars map[string]string) []
 	// The DNS service is off unless vars turn it on: its default port may be taken, or only
 	// for the superuser.
 	env = append(env, "UDNS_DATA_DIR="+dataDir, "UDNS_METRICS_LISTEN=127.0.0.1:"+port, "UDNS_SERVER_NAME=child.test",
-		"UDNS_DNS_LISTEN=")
+		"UDNS_DNS_LISTEN=", "UDNS_HTTP_LISTEN=", "UDNS_SYNC_NEW_GROUP=true")
 	for k, v := range vars {
 		env = append(env, k+"="+v)
 	}

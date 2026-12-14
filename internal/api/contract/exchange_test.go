@@ -172,7 +172,7 @@ func TestCheck(t *testing.T) {
 		{"unknown result of a reading", "getMe", 500, nil, "", problem(500, "result_unknown", ""), nil, "the code result_unknown is not one of this answer"},
 
 		{"signed in", "signIn", 200, http.Header{"Set-Cookie": {"__Host-udns-session=x"}}, sent, account, nil, ""},
-		{"password in the body", "signIn", 200, http.Header{"Set-Cookie": {"__Host-udns-session=x"}}, sent, strings.Replace(account, "alice", "is a-long-secret", 1), nil, "it repeats a secret of the request"},
+		{"password in the body", "signIn", 200, http.Header{"Set-Cookie": {"__Host-udns-session=x"}}, sent, strings.Replace(account, "alice", "is-a-long-secret", 1), nil, "it repeats a secret of the request"},
 		{"password in a header", "signIn", 200, http.Header{"Set-Cookie": {"__Host-udns-session=a-long-secret"}}, sent, account, nil, "it repeats a secret of the request"},
 		{"password in an error", "signIn", 422, nil, sent, problem(422, "invalid_request", strings.Replace(errors, "Wrong", `a-long-secret`, 1)), nil, "it repeats a secret of the request"},
 		{"token in an error", "getMe", 404, nil, "", "", nil, "the contract has no answer 404"},

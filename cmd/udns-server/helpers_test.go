@@ -64,6 +64,13 @@ type testEnv struct {
 	freeListen bool
 }
 
+// anyPort is, in the configuration of a test, a free port that the system chooses: the port 0 is not valid there.
+// The two services cannot have the same one.
+const (
+	anyPort      = "127.0.0.1:1"
+	anyOtherPort = "127.0.0.1:2"
+)
+
 // newTestEnv returns a system with only the given UDNS_* variables, a data folder in a
 // temporary directory and the metrics endpoint on a free loopback port. The DNS service is
 // on a free port of 127.0.0.1 too, whatever the configuration says, unless vars has
@@ -73,6 +80,8 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 	e := &testEnv{t: t, stdout: &syncBuffer{}, stderr: &syncBuffer{}, subs: map[chan<- os.Signal][]os.Signal{}, vars: map[string]string{
 		"UDNS_DATA_DIR":       t.TempDir(),
 		"UDNS_METRICS_LISTEN": "127.0.0.1:" + strconv.Itoa(freePort(t)),
+		// A data folder without data starts only like this, and the default port may be in use.
+		"UDNS_SYNC_NEW_GROUP": "true", "UDNS_HTTP_LISTEN": "",
 	}}
 	for k, v := range vars {
 		e.vars[k] = v
@@ -132,6 +141,13 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 				return nil, err
 			}
 		}
+	}
+	listen := sys.listen
+	sys.listen = func(ctx context.Context, network, address string) (net.Listener, error) {
+		if address == anyPort || address == anyOtherPort {
+			address = "127.0.0.1:0"
+		}
+		return listen(ctx, network, address)
 	}
 	sys.exit = func(code int) {
 		e.mu.Lock()

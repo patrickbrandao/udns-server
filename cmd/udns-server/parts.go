@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/api"
+	"github.com/patrickbrandao/udns-server/internal/auth"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
@@ -36,8 +38,12 @@ func (s *server) parts() []part {
 		// Before the others, so that /healthz and /readyz answer while the zones are read.
 		{"cannot start the metrics endpoint", "metrics.listen", s.startMetrics},
 		{"cannot open the database", "data_dir", s.openDatabase},
+		{"cannot start", "sync.new_group", s.startAccounts},
 		// After the database, what answers from it.
 		{"cannot start the DNS service", "dns.listen", s.startDNS},
+		{"cannot start the HTTP service", "http.listen", s.startHTTP},
+		{"cannot start the HTTPS service", "https.listen", s.startHTTPS},
+		{"cannot open the local socket", "data_dir", s.startLocal},
 	}
 }
 
@@ -52,8 +58,9 @@ type listener struct {
 // database is what serve uses of store.Store.
 type database interface {
 	dnsserver.Source
+	auth.Store
+	api.Store
 	Warnings() []string
-	WritesStopped() error
 	Close() error
 }
 
@@ -92,7 +99,7 @@ func (s *server) startMetrics(ctx context.Context) error {
 		WriteTimeout:      metricsWriteTimeout,
 		IdleTimeout:       metricsIdleTimeout,
 		MaxHeaderBytes:    metricsMaxHeaderBytes,
-		ErrorLog:          stdlog.New(httpErrorLog{s.logger}, "", 0),
+		ErrorLog:          stdlog.New(httpErrorLog{s.logger, "metrics endpoint"}, "", 0),
 		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
 	}
 	serveErr := make(chan error, 1)
@@ -122,6 +129,11 @@ func (s *server) openDatabase(ctx context.Context) error {
 	for _, w := range db.Warnings() {
 		s.logger.Warn("database warning", ulog.String("warning", w))
 	}
+	received, err := db.Received(ctx)
+	if err != nil {
+		return err
+	}
+	s.empty = len(received) == 0
 	return nil
 }
 
@@ -183,6 +195,9 @@ func (s *server) stop(ctx context.Context) {
 	wg.Wait()
 	if s.db == nil {
 		return
+	}
+	if s.auth != nil {
+		s.auth.Close()
 	}
 
 	// Close has no limit, and may have to wait for the disk. Without it, or with it half done,

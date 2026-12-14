@@ -97,6 +97,7 @@ func TestRunProfileDefaults(t *testing.T) {
 			for _, dns := range []string{"", ":5353"} {
 				e := newTestEnv(t, nil)
 				delete(e.vars, "UDNS_DATA_DIR")
+				delete(e.vars, "UDNS_HTTP_LISTEN")
 				want := slices.Clone(tt.want)
 				if dns != "" {
 					e.vars["UDNS_DNS_LISTEN"] = dns

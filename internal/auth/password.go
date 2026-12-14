@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	_ "embed"
 	"encoding/base64"
 	"fmt"
 	"strings"
@@ -15,78 +14,30 @@ import (
 
 	"golang.org/x/crypto/argon2"
 
+	"github.com/patrickbrandao/udns-server/internal/auth/rules"
 	"github.com/patrickbrandao/udns-server/internal/config"
 )
 
-const (
-	minPassword = 12 // characters (specs/010)
-	maxPassword = 128
-
-	maxAccountName = 64
-)
-
-// commonPasswords has one password in each line, in lower case, all of them of 12 characters or
-// more. They are the ones among the 500,000 most common passwords of the list
-// Passwords/Common-Credentials/xato-net-10-million-passwords-1000000.txt of SecLists
-// (github.com/danielmiessler/SecLists, commit 5a98e2e46bb1d30269853325e3c10e3b9f37b785, MIT license,
-// in common_passwords.LICENSE.txt), less the few that look like an e-mail address.
-//
-//go:embed common_passwords.txt
-var commonPasswords string
-
 // checkPassword applies the rules of specs/010 to a new password.
 func checkPassword(username string, password config.Secret) error {
-	text := password.Reveal()
-	lower := strings.ToLower(text)
-	switch n := utf8.RuneCountInString(text); {
-	case n < minPassword || n > maxPassword:
-		return ErrPasswordLength
-	case strings.Contains(lower, username):
-		return ErrPasswordName
-	case strings.Contains("\n"+commonPasswords, "\n"+lower+"\n"):
-		return ErrPasswordCommon
-	}
-	return nil
-}
-
-// accountName returns a user name as it is kept: in lower case, and without spaces around it.
-func accountName(typed string) string { return strings.ToLower(strings.TrimSpace(typed)) }
-
-// checkAccountName accepts letters and digits of any script. What cannot be seen is refused, so that
-// a name cannot pass for another one with more characters.
-func checkAccountName(name string) error {
-	if n := utf8.RuneCountInString(name); n == 0 || n > maxAccountName || !utf8.ValidString(name) {
-		return ErrAccountName
-	}
-	for i, r := range name {
-		if !unicode.In(r, unicode.L, unicode.N) && (i == 0 || !unicode.Is(unicode.M, r) && !strings.ContainsRune("._-@+", r)) ||
-			invisible(r) {
-			return ErrAccountName
-		}
-	}
-	return nil
+	return rules.Password(username, password.Reveal())
 }
 
 // checkTokenName accepts a text that can be seen, in one line.
 func checkTokenName(name string) error {
 	n := utf8.RuneCountInString(name)
 	if n == 0 || n > maxTokenName || !utf8.ValidString(name) || strings.TrimSpace(name) != name ||
-		strings.ContainsFunc(name, func(r rune) bool { return r != ' ' && !unicode.IsGraphic(r) || invisible(r) }) {
+		strings.ContainsFunc(name, func(r rune) bool { return r != ' ' && !unicode.IsGraphic(r) || rules.Invisible(r) }) {
 		return ErrTokenName
 	}
 	return nil
-}
-
-// invisible reports whether Unicode leaves a letter, a mark or a symbol out of what is shown.
-func invisible(r rune) bool {
-	return unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
 // checkEmail only refuses what cannot be an address: whether it is one, only a message would tell.
 func checkEmail(email string) error {
 	at := strings.LastIndexByte(email, '@')
 	if at < 1 || at == len(email)-1 || len(email) > 254 || !utf8.ValidString(email) ||
-		strings.ContainsFunc(email, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsGraphic(r) || invisible(r) }) {
+		strings.ContainsFunc(email, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsGraphic(r) || rules.Invisible(r) }) {
 		return ErrEmail
 	}
 	return nil

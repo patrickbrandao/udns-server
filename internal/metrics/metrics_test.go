@@ -86,11 +86,19 @@ func TestWriterMisuse(t *testing.T) {
 		{"bad character", func(w *Writer) { w.Family("udns_a-b", "", Gauge) }, "invalid metric name"},
 		{"leading digit", func(w *Writer) { w.Family("9udns", "", Gauge) }, "invalid metric name"},
 		{"empty name", func(w *Writer) { w.Family("", "", Gauge) }, "invalid metric name"},
-		{"unknown type", func(w *Writer) { w.Family("udns_x", "", Type("histogram")) }, "unknown type"},
+		{"unknown type", func(w *Writer) { w.Family("udns_x", "", Type("summary")) }, "unknown type"},
 		{"counter suffix", func(w *Writer) { w.Family("udns_x", "", Counter) }, "must end in _total"},
 		{"family twice", func(w *Writer) {
 			w.Family("udns_x", "", Gauge)
 			w.Family("udns_x", "", Gauge)
+		}, "written twice"},
+		{"sample of a histogram", func(w *Writer) { w.Family("udns_x", "", Histogram); w.Sample(1) }, "has to be written with Distribution"},
+		{"distribution of a gauge", func(w *Writer) { w.Family("udns_x", "", Gauge); w.Distribution(nil, []uint64{1}, 1) }, "a distribution of"},
+		{"distribution without a count", func(w *Writer) { w.Family("udns_x", "", Histogram); w.Distribution([]float64{1}, []uint64{1}, 1) }, "a distribution of"},
+		{"distribution written twice", func(w *Writer) {
+			w.Family("udns_x", "", Histogram)
+			w.Distribution(nil, []uint64{1}, 1)
+			w.Distribution(nil, []uint64{1}, 1)
 		}, "written twice"},
 		{"sample first", func(w *Writer) { w.Sample(1) }, "before any family"},
 		{"negative counter", func(w *Writer) {
@@ -171,7 +179,7 @@ func TestRegistry(t *testing.T) {
 func validateExposition(t *testing.T, text string) {
 	t.Helper()
 	sc := bufio.NewScanner(strings.NewReader(text))
-	var family string
+	var family, typ string
 	families := map[string]bool{}
 	expect := ""
 	for sc.Scan() {
@@ -192,8 +200,8 @@ func validateExposition(t *testing.T, text string) {
 			if !strings.HasPrefix(line, expect) {
 				t.Errorf("TYPE line %q does not follow its HELP line", line)
 			}
-			typ := strings.TrimPrefix(line, expect)
-			if typ != string(Counter) && typ != string(Gauge) {
+			typ = strings.TrimPrefix(line, expect)
+			if typ != string(Counter) && typ != string(Gauge) && typ != string(Histogram) {
 				t.Errorf("unknown type in %q", line)
 			}
 			expect = ""
@@ -204,7 +212,11 @@ func validateExposition(t *testing.T, text string) {
 			if i := strings.IndexAny(line, "{ "); i >= 0 {
 				name = line[:i]
 			}
-			if name != family || expect != "" {
+			belongs := name == family
+			if typ == string(Histogram) {
+				belongs = name == family+"_bucket" || name == family+"_sum" || name == family+"_count"
+			}
+			if !belongs || expect != "" {
 				t.Errorf("sample %q outside of its family (%s)", line, family)
 			}
 			if !strings.HasPrefix(name, Prefix) || !validName(name) {

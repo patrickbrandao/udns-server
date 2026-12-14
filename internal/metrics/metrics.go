@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,8 +33,9 @@ type Type string
 
 // Metric types used by the server.
 const (
-	Counter Type = "counter"
-	Gauge   Type = "gauge"
+	Counter   Type = "counter"
+	Gauge     Type = "gauge"
+	Histogram Type = "histogram"
 )
 
 // Label is a label name and value of a sample.
@@ -96,7 +98,7 @@ func (w *Writer) Family(name, help string, typ Type) {
 	case !strings.HasPrefix(name, Prefix) || !validName(name):
 		w.fail("invalid metric name %q", name)
 		return
-	case typ != Counter && typ != Gauge:
+	case typ != Counter && typ != Gauge && typ != Histogram:
 		w.fail("metric %s: unknown type %q", name, typ)
 		return
 	case typ == Counter && !strings.HasSuffix(name, "_total"):
@@ -123,6 +125,37 @@ func (w *Writer) Family(name, help string, typ Type) {
 
 // Sample writes one sample of the current family.
 func (w *Writer) Sample(value float64, labels ...Label) {
+	if w.typ == Histogram {
+		w.fail("histogram %s: a sample has to be written with Distribution", w.family)
+	}
+	w.sample("", value, labels...)
+}
+
+// Distribution writes the samples of the current family, which is a Histogram, for a set of labels. counts has how
+// many values there were up to each of the bounds and above the one before, and at the end how many there were above
+// all of them.
+func (w *Writer) Distribution(bounds []float64, counts []uint64, sum float64, labels ...Label) {
+	if w.err != nil {
+		return
+	}
+	if w.typ != Histogram || len(counts) != len(bounds)+1 {
+		w.fail("metric %s: a distribution of %d bounds and %d counts", w.family, len(bounds), len(counts))
+		return
+	}
+	total := uint64(0)
+	for i, count := range counts {
+		total += count
+		bound := math.Inf(1)
+		if i < len(bounds) {
+			bound = bounds[i]
+		}
+		w.sample("_bucket", float64(total), append(slices.Clone(labels), L("le", formatValue(bound)))...)
+	}
+	w.sample("_sum", sum, labels...)
+	w.sample("_count", float64(total), labels...)
+}
+
+func (w *Writer) sample(suffix string, value float64, labels ...Label) {
 	if w.err != nil {
 		return
 	}
@@ -155,13 +188,14 @@ func (w *Writer) Sample(value float64, labels ...Label) {
 		set.WriteByte('"')
 	}
 	key := set.String()
-	if w.labels[key] {
+	if w.labels[suffix+"{"+key] {
 		w.fail("metric %s: sample {%s} written twice", w.family, key)
 		return
 	}
-	w.labels[key] = true
+	w.labels[suffix+"{"+key] = true
 
 	w.buf.WriteString(w.family)
+	w.buf.WriteString(suffix)
 	if key != "" {
 		w.buf.WriteByte('{')
 		w.buf.WriteString(key)

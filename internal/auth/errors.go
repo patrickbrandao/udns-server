@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/auth/rules"
 )
 
 // Errors of this package, for errors.Is. The errors of the store come as they are, wrapped or not:
@@ -31,28 +33,29 @@ var (
 
 // Reasons of a FieldError.
 var (
-	ErrPasswordLength = fmt.Errorf("a password has from %d to %d characters", minPassword, maxPassword)
-	ErrPasswordName   = errors.New("the password must not contain the user name")
-	ErrPasswordCommon = errors.New("this password is too common")
+	ErrPasswordLength = rules.ErrPasswordLength
+	ErrPasswordName   = rules.ErrPasswordName
+	ErrPasswordCommon = rules.ErrPasswordCommon
 	ErrPasswordSame   = errors.New("choose a password different from the current one")
 	ErrPasswordWrong  = errors.New("the current password is wrong")
-	ErrAccountName    = fmt.Errorf("a user name has up to %d letters, digits and the characters . _ - @ +, "+
-		"and begins with a letter or a digit", maxAccountName)
-	ErrTokenName  = fmt.Errorf("a name has from 1 to %d visible characters", maxTokenName)
-	ErrEmail      = errors.New("this is not an e-mail address")
-	ErrRole       = errors.New("unknown role")
-	ErrRoleAbove  = errors.New("a token cannot do more than its account in these zones")
-	ErrZones      = errors.New("choose at least one zone, or all of them")
-	ErrNoZone     = errors.New("there is no such zone, or it is not visible to this account")
-	ErrACMEName   = errors.New("the name is in none of the zones of the token")
-	ErrExpired    = errors.New("the expiration is in the past")
-	ErrTokenLimit = fmt.Errorf("an account has at most %d tokens; delete one first", maxTokens)
+	ErrAccountName    = rules.ErrAccountName
+	ErrTokenName      = fmt.Errorf("a name has from 1 to %d visible characters", maxTokenName)
+	ErrEmail          = errors.New("this is not an e-mail address")
+	ErrRole           = errors.New("unknown role")
+	ErrRoleAbove      = errors.New("a token cannot do more than its account in these zones")
+	ErrZones          = errors.New("choose at least one zone, or all of them")
+	ErrNoZone         = errors.New("there is no such zone, or it is not visible to this account")
+	ErrACMEName       = errors.New("the name is in none of the zones of the token")
+	ErrExpired        = errors.New("the expiration is in the past")
+	ErrTokenLimit     = fmt.Errorf("an account has at most %d tokens; delete one first", maxTokens)
 )
 
 // FieldError says which of the values given is not accepted, and why.
 type FieldError struct {
 	Field string // username, email, password, current, name, role, zones, zone, acme_name, expires_at
 	Err   error
+	// Index is the place in the list given, for zones; -1 when the error is not of one item of a list.
+	Index int
 }
 
 func (e *FieldError) Error() string { return e.Field + ": " + e.Err.Error() }
@@ -64,7 +67,7 @@ func field(name string, err error) error {
 	if err == nil {
 		return nil
 	}
-	return &FieldError{Field: name, Err: err}
+	return &FieldError{Field: name, Err: err, Index: -1}
 }
 
 // WaitError means that there were too many failures, and that nothing is checked until RetryAfter

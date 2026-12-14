@@ -4,6 +4,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+
+	"github.com/patrickbrandao/udns-server/internal/auth/rules"
 )
 
 // where returns the sources of the keys that were not left at their default, to
@@ -167,8 +169,9 @@ func (l *loader) validateAdmin() {
 	if a.Username == "" {
 		return
 	}
-	if strings.Contains(strings.ToLower(a.Password.Reveal()), strings.ToLower(a.Username)) {
-		l.combination("the password must not contain the user name", []string{"admin.password"})
+	// checkPassword has already looked at the length.
+	if err := rules.Password(a.Username, a.Password.Reveal()); err != nil {
+		l.combination("%s", []string{"admin.password"}, err)
 	}
 	if !l.cfg.Sync.NewGroup {
 		l.warn("admin.username and admin.password are used only on a server with sync.new_group; they are ignored here")

@@ -83,6 +83,10 @@ $ dig @127.0.0.1 -p 12053 www.example.com +noall +comments | grep status
 ;; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 30921
 ```
 
+The HTTP port has the [API](../../docs/api.md), at `/api/v1`. A login from your machine reaches the server from the address of
+the Docker network, over HTTP, and is refused: passwords and tokens need HTTPS, or a proxy in `http.trusted_proxies`.
+`udns2` and `udns3` have no accounts until the servers synchronize, and answer `not_ready`.
+
 HTTPS (2443) is not published: it starts only with a certificate. Synchronization (2054) stays on the internal
 network of the group. Metrics and health (2055) listen on `127.0.0.1` inside each container, where the health check
 reads them.

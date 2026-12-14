@@ -289,15 +289,6 @@ func TestPasswordRules(t *testing.T) {
 			}
 		}
 	}
-	lines := strings.Split(strings.TrimSuffix(commonPasswords, "\n"), "\n")
-	for _, password := range []string{lines[0], lines[len(lines)-1]} {
-		wantError(t, checkPassword("bob", secret(password)), ErrPasswordCommon)
-	}
-	for _, line := range lines {
-		if len([]rune(line)) < minPassword || line != strings.ToLower(line) {
-			t.Fatalf("the list has %q, that would never be found", line)
-		}
-	}
 }
 
 func TestVerifier(t *testing.T) {

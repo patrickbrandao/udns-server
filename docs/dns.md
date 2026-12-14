@@ -179,8 +179,8 @@ The log has `too many TCP connections to the DNS service` at most once a minute.
 
 ## Counts and times of the answers
 
-The server counts the answers that it sends, by transport, type and response code, and how long they take. `/metrics`
-does not show them yet.
+The server counts the answers that it sends, by transport, type and response code, and how long they take.
+[Metrics](metrics.md#dns-service) has the names.
 
 - An answer counts when the system takes it to send. One that the limits hold back, or that the system refuses because
   the client has no route, does not count. One with `TC` does.

@@ -1,0 +1,463 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+const adminPassword = "correct horse battery"
+
+// apiClient makes requests to the API of a server.
+type apiClient struct {
+	t       *testing.T
+	base    string
+	client  *http.Client
+	session string
+}
+
+func (c *apiClient) do(method, path string, body any, header map[string]string) (int, map[string]any) {
+	c.t.Helper()
+	data, err := json.Marshal(body)
+	must(c.t, err)
+	var reader io.Reader = http.NoBody
+	if body != nil {
+		reader = bytes.NewReader(data)
+	}
+	r, err := http.NewRequestWithContext(c.t.Context(), method, c.base+"/api/v1"+path, reader)
+	must(c.t, err)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-UDNS-Request", "web")
+	if c.session != "" {
+		r.Header.Set("Cookie", "__Host-udns-session="+c.session)
+	}
+	for name, value := range header {
+		r.Header.Set(name, value)
+	}
+	answer, err := c.client.Do(r)
+	must(c.t, err)
+	defer func() { _ = answer.Body.Close() }()
+	var out map[string]any
+	if err := json.NewDecoder(answer.Body).Decode(&out); err != nil && !errors.Is(err, io.EOF) {
+		c.t.Fatal(err)
+	}
+	for _, cookie := range answer.Cookies() {
+		c.session = cookie.Value
+	}
+	return answer.StatusCode, out
+}
+
+func (c *apiClient) signIn(user, password string, header map[string]string) int {
+	c.t.Helper()
+	status, _ := c.do(http.MethodPost, "/session", map[string]string{"username": user, "password": password}, header)
+	return status
+}
+
+// shortDir returns a data folder whose path fits the one of a Unix socket, which t.TempDir does not give in macOS.
+func shortDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "u") //nolint:usetesting // t.TempDir is too long
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+// certificate writes a certificate for 127.0.0.1 that ends at the given time.
+func certificate(t *testing.T, dir string, expires time.Time) (certFile, keyFile string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(t, err)
+	template := &x509.Certificate{SerialNumber: big.NewInt(expires.Unix()), NotBefore: time.Now().Add(-48 * time.Hour), NotAfter: expires,
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	must(t, err)
+	private, err := x509.MarshalPKCS8PrivateKey(key)
+	must(t, err)
+	certFile, keyFile = filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	must(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	must(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}), 0o600))
+	return certFile, keyFile
+}
+
+// presented returns the serial number of the certificate that a server presents.
+func presented(t *testing.T, address string) string {
+	t.Helper()
+	d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // G402: the test looks at the certificate itself
+	c, err := d.DialContext(t.Context(), "tcp", address)
+	must(t, err)
+	defer func() { _ = c.Close() }()
+	conn, ok := c.(*tls.Conn)
+	if !ok {
+		t.Fatal("the connection is not of TLS")
+	}
+	return conn.ConnectionState().PeerCertificates[0].SerialNumber.String()
+}
+
+// TestServeAPI goes from an empty data folder to an administrator that changed the password, over HTTP and HTTPS, with a
+// certificate that changes meanwhile.
+func TestServeAPI(t *testing.T) {
+	dir := shortDir(t)
+	first, second := time.Now().Add(time.Hour).Truncate(time.Second), time.Now().Add(2*time.Hour).Truncate(time.Second)
+	certFile, keyFile := certificate(t, dir, first)
+	e := newTestEnv(t, map[string]string{
+		"UDNS_DATA_DIR": dir, "UDNS_LOG_SERVICE": "stdout", "UDNS_ADMIN_USERNAME": "Alice", "UDNS_ADMIN_PASSWORD": adminPassword,
+		"UDNS_HTTP_LISTEN": anyPort, "UDNS_HTTPS_LISTEN": anyOtherPort, "UDNS_HTTPS_CERT_FILE": certFile, "UDNS_HTTPS_KEY_FILE": keyFile,
+	})
+	metricsAddr, done := startServe(t, e)
+	started := waitRecord(t, e.stdout.String, "started")
+	address := func(name string) string {
+		text, _ := started[name].(string)
+		return text
+	}
+	if _, ok := started["memory_limit_bytes"].(float64); !ok {
+		t.Errorf("started record %v", started)
+	}
+
+	plain := &apiClient{t: t, base: "http://" + address("http"), client: http.DefaultClient}
+	proxied := map[string]string{"X-Forwarded-For": "192.0.2.7", "X-Forwarded-Proto": "https"}
+	if got := plain.signIn("alice", adminPassword, proxied); got != http.StatusForbidden {
+		t.Errorf("signing in through a proxy that is not in the list: %d", got)
+	}
+	if got := plain.signIn("alice", adminPassword, nil); got != http.StatusOK {
+		t.Errorf("signing in from the machine itself: %d", got)
+	}
+	insecure := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}} //nolint:gosec // G402: the server has no certificate that anybody knows
+	defer insecure.CloseIdleConnections()
+	secure := &apiClient{t: t, base: "https://" + address("https"), client: insecure}
+	if got := secure.signIn("alice", adminPassword, nil); got != http.StatusOK {
+		t.Fatalf("signing in over HTTPS: %d", got)
+	}
+	const changed = "staple battery horse"
+	if status, body := secure.do(http.MethodPut, "/me/password", map[string]string{"current_password": adminPassword, "new_password": changed}, nil); status != 200 {
+		t.Fatalf("changing the password: %d %v", status, body)
+	}
+	if status, body := secure.do(http.MethodGet, "/status", nil, nil); status != 200 || body["server"] != "ns1.test" || body["state"] != "synchronized" {
+		t.Errorf("status: %d %v", status, body)
+	}
+
+	// SIGHUP brings the new certificate and the list of proxies, without a restart.
+	if got := presented(t, address("https")); got != strconv.FormatInt(first.Unix(), 10) {
+		t.Errorf("certificate %s", got)
+	}
+	certificate(t, dir, second)
+	e.vars["UDNS_TRUSTED_PROXIES"] = "127.0.0.0/8"
+	e.signal(syscall.SIGHUP)
+	waitRecord(t, e.stdout.String, "the certificate of HTTPS changed")
+	if got := presented(t, address("https")); got != strconv.FormatInt(second.Unix(), 10) {
+		t.Errorf("certificate after the change: %s", got)
+	}
+	if got := plain.signIn("alice", changed, proxied); got != http.StatusOK {
+		t.Errorf("signing in through a proxy of the list: %d", got)
+	}
+	if hasRecord(t, e.stdout.String(), "configuration changes need a restart to take effect") {
+		t.Error("the reload asks for a restart")
+	}
+	must(t, os.WriteFile(keyFile, []byte("not a key"), 0o600))
+	e.signal(syscall.SIGHUP)
+	waitRecord(t, e.stdout.String, "the certificate of HTTPS could not be read again; the one in use goes on")
+	delete(e.vars, "UDNS_HTTPS_CERT_FILE")
+	delete(e.vars, "UDNS_HTTPS_KEY_FILE")
+	e.signal(syscall.SIGHUP)
+	if r := waitRecord(t, e.stdout.String, "configuration changes need a restart to take effect"); r["settings"] != "https.cert_file,https.key_file" {
+		t.Errorf("record %v", r)
+	}
+
+	_, body, err := httpGet(t, "http://"+metricsAddr+"/metrics")
+	must(t, err)
+	for _, want := range []string{"\nudns_http_answers_total{status=\"200\"} ", "\nudns_http_connections{service=\"http\"} ", "\nudns_http_connections{service=\"https\"} ",
+		"\nudns_https_certificate_expiry_timestamp_seconds ", "\nudns_dns_answer_seconds_count{transport=\"udp\"} 0\n"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the metrics do not have %q", want)
+		}
+	}
+	stopServe(t, e, done)
+	out := e.stdout.String()
+	if strings.Contains(out, adminPassword) || strings.Contains(out, changed) || strings.Contains(out, secure.session) {
+		t.Error("the log has a password or a session")
+	}
+	if r := record(t, out, "first administrator created; remove admin.username and admin.password once the password is changed"); r["user"] != "alice" {
+		t.Errorf("record %v", r)
+	}
+}
+
+// startOnce runs serve until it is ready, stops it and returns its log.
+func startOnce(t *testing.T, vars map[string]string) string {
+	t.Helper()
+	vars["UDNS_LOG_SERVICE"] = "stdout"
+	e := newTestEnv(t, vars)
+	_, done := startServe(t, e)
+	stopServe(t, e, done)
+	return e.stdout.String()
+}
+
+// TestServeWithoutData: a server without data only starts when it is told where they come from.
+func TestServeWithoutData(t *testing.T) {
+	dir := t.TempDir()
+	e := newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_LOG_SERVICE": "stdout", "UDNS_SYNC_NEW_GROUP": "false"})
+	e.sys.started = func(string) { e.signal(syscall.SIGTERM) } // it must not get there
+	if code := e.run("serve"); code != exitFailure {
+		t.Errorf("exit code %d", code)
+	}
+	for _, want := range []string{"cannot start: sync.new_group: ", "set sync.new_group to true", "set sync.peers"} {
+		if !strings.Contains(e.stderr.String(), want) {
+			t.Errorf("%q is missing in %q", want, e.stderr.String())
+		}
+	}
+	if !hasRecord(t, e.stdout.String(), "cannot start") {
+		t.Errorf("stdout:\n%s", e.stdout.String())
+	}
+
+	const waits = "this server has no data, and waits for the ones of the servers in sync.peers; this version does not " +
+		"synchronize yet, so it answers no zone and nobody can sign in"
+	out := startOnce(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_SYNC_NEW_GROUP": "false", "UDNS_SYNC_PEERS": "192.0.2.1:2054",
+		"UDNS_SYNC_GROUP_SECRET": strings.Repeat("g", 32)})
+	if !hasRecord(t, out, waits) || hasRecord(t, out, "there is no active administrator") {
+		t.Errorf("with peers:\n%s", out)
+	}
+
+	// The failures before left nothing that counts as data.
+	out = startOnce(t, map[string]string{"UDNS_DATA_DIR": dir})
+	if !hasRecord(t, out, "there is no active administrator") {
+		t.Errorf("without an administrator:\n%s", out)
+	}
+	admin := map[string]string{"UDNS_DATA_DIR": dir, "UDNS_ADMIN_USERNAME": "alice", "UDNS_ADMIN_PASSWORD": adminPassword}
+	const created = "first administrator created; remove admin.username and admin.password once the password is changed"
+	if out = startOnce(t, admin); !hasRecord(t, out, created) || hasRecord(t, out, "there is no active administrator") {
+		t.Errorf("with an administrator:\n%s", out)
+	}
+	if out = startOnce(t, admin); hasRecord(t, out, created) {
+		t.Errorf("the administrator was created again:\n%s", out)
+	}
+	// With data, neither key is needed any more.
+	startOnce(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_SYNC_NEW_GROUP": "false"})
+}
+
+// TestServeAccountErrors: what stops the start of an empty server is only an error in the log of one with data.
+func TestServeAccountErrors(t *testing.T) {
+	dir := t.TempDir()
+	broken := errors.New("broken by the test")
+	run := func(vars map[string]string, d *fakeDatabase) (int, *testEnv) {
+		t.Helper()
+		vars["UDNS_DATA_DIR"], vars["UDNS_LOG_SERVICE"] = dir, "stdout"
+		e := newTestEnv(t, vars)
+		d.use(e)
+		e.sys.started = func(string) { e.signal(syscall.SIGTERM) }
+		return e.run("serve"), e
+	}
+	admin := func() map[string]string {
+		return map[string]string{"UDNS_ADMIN_USERNAME": "alice", "UDNS_ADMIN_PASSWORD": adminPassword}
+	}
+	if code, e := run(map[string]string{}, &fakeDatabase{received: broken}); code != exitFailure || !strings.Contains(e.stderr.String(), "cannot open the database: data_dir: broken by the test") {
+		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
+	}
+	if code, e := run(admin(), &fakeDatabase{commit: broken}); code != exitFailure ||
+		!strings.Contains(e.stderr.String(), "the first administrator was not created: broken by the test") {
+		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
+	}
+	if code, e := run(map[string]string{}, &fakeDatabase{items: broken}); code != exitFailure {
+		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
+	}
+	seedZone(t, dir)
+	if code, e := run(admin(), &fakeDatabase{commit: broken}); code != exitOK || !hasRecord(t, e.stdout.String(), "the administrator of admin.username was not created") {
+		t.Errorf("exit code %d, stdout %q", code, e.stdout.String())
+	}
+}
+
+// TestServeHTTPFailures checks the messages of what does not open, and of what is not in this version.
+func TestServeHTTPFailures(t *testing.T) {
+	dir := t.TempDir()
+	var lc net.ListenConfig
+	taken, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	must(t, err)
+	defer func() { _ = taken.Close() }()
+	certFile, keyFile := certificate(t, dir, time.Now().Add(-time.Hour))
+	for _, c := range []struct {
+		name string
+		vars map[string]string
+		want string
+	}{
+		{"HTTP port in use", map[string]string{"UDNS_HTTP_LISTEN": taken.Addr().String()}, "cannot start the HTTP service: http.listen: "},
+		{"HTTPS port in use", map[string]string{"UDNS_HTTPS_LISTEN": taken.Addr().String(), "UDNS_HTTPS_CERT_FILE": certFile, "UDNS_HTTPS_KEY_FILE": keyFile},
+			"cannot start the HTTPS service: https.listen: "},
+		{"not a certificate", map[string]string{"UDNS_HTTPS_LISTEN": anyOtherPort, "UDNS_HTTPS_CERT_FILE": keyFile, "UDNS_HTTPS_KEY_FILE": keyFile},
+			"cannot start the HTTPS service: https.listen: https.cert_file and https.key_file: tls: "},
+	} {
+		e := newTestEnv(t, c.vars)
+		if code := e.run("serve"); code != exitFailure || !strings.Contains(e.stderr.String(), c.want) || strings.Contains(e.stderr.String(), taken.Addr().String()) {
+			t.Errorf("%s: exit code %d, stderr %q", c.name, code, e.stderr.String())
+		}
+	}
+	if out := startOnce(t, map[string]string{"UDNS_HTTPS_LISTEN": anyOtherPort, "UDNS_HTTPS_CERT_FILE": certFile, "UDNS_HTTPS_KEY_FILE": keyFile}); !hasRecord(t, out, "the certificate of HTTPS has expired") {
+		t.Errorf("with an expired certificate:\n%s", out)
+	}
+	out := startOnce(t, map[string]string{"UDNS_HTTPS_LISTEN": anyOtherPort, "UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"})
+	if !hasRecord(t, out, "https.acme is not in this version yet: the HTTPS service is off; use https.cert_file and https.key_file") {
+		t.Errorf("with ACME:\n%s", out)
+	}
+}
+
+// TestServeServiceStops: a service that ends by itself is reported, and the server goes on.
+func TestServeServiceStops(t *testing.T) {
+	e := newTestEnv(t, map[string]string{"UDNS_LOG_SERVICE": "stdout", "UDNS_HTTP_LISTEN": anyPort})
+	var last net.Listener
+	listen := e.sys.listen
+	e.sys.listen = func(ctx context.Context, network, address string) (net.Listener, error) {
+		ln, err := listen(ctx, network, address)
+		last = ln
+		return ln, err
+	}
+	addr, done := startServe(t, e)
+	must(t, last.Close())
+	if r := waitRecord(t, e.stdout.String, "a service stopped; restart the server to have it back"); r["service"] != "HTTP service" {
+		t.Errorf("record %v", r)
+	}
+	if code, _, err := httpGet(t, "http://"+addr+"/readyz"); err != nil || code != http.StatusOK {
+		t.Errorf("readyz %d, %v", code, err)
+	}
+	stopServe(t, e, done)
+}
+
+func TestResetPassword(t *testing.T) {
+	dir := shortDir(t)
+	vars := map[string]string{"UDNS_DATA_DIR": dir, "UDNS_LOG_SERVICE": "stdout", "UDNS_ADMIN_USERNAME": "alice", "UDNS_ADMIN_PASSWORD": adminPassword,
+		"UDNS_HTTP_LISTEN": anyPort}
+	reset := func(t *testing.T, want int, args ...string) (resetResult, *testEnv) {
+		t.Helper()
+		e := newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir})
+		if code := e.run(append([]string{"admin", "reset-password"}, args...)...); code != want {
+			t.Fatalf("exit code %d, stdout %q, stderr %q", code, e.stdout.String(), e.stderr.String())
+		}
+		var r resetResult
+		_ = json.Unmarshal([]byte(e.stdout.String()), &r) // it is text without --json
+		return r, e
+	}
+	if r, _ := reset(t, exitFailure, "--json", "alice"); !strings.Contains(r.Error, "there is no database in the data folder") {
+		t.Errorf("without data: %+v", r)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) > 0 {
+		t.Errorf("the command created %v, %v", files, err)
+	}
+
+	// With the server running, and a socket that a server left behind when it was killed.
+	must(t, os.WriteFile(filepath.Join(dir, localSocket), nil, 0o600))
+	e := newTestEnv(t, vars)
+	_, done := startServe(t, e)
+	info, err := os.Stat(filepath.Join(dir, localSocket))
+	must(t, err)
+	if info.Mode() != fs0600Socket {
+		t.Errorf("the socket has the mode %v", info.Mode())
+	}
+	running, _ := reset(t, exitOK, "ALICE", "--json")
+	if running.User != "alice" || len(running.Password) != 23 || !running.Active || !running.Administrator || running.Error != "" {
+		t.Errorf("with the server running: %+v", running)
+	}
+	address, _ := waitRecord(t, e.stdout.String, "started")["http"].(string)
+	client := &apiClient{t: t, base: "http://" + address, client: http.DefaultClient}
+	if got := client.signIn("alice", running.Password, nil); got != http.StatusOK {
+		t.Errorf("signing in with the temporary password: %d", got)
+	}
+	if r, _ := reset(t, exitFailure, "--json", "nobody"); r.Error != "there is no account with this name" {
+		t.Errorf("of an account that does not exist: %+v", r)
+	}
+
+	// Something is listening, and it is not the server.
+	must(t, os.Rename(filepath.Join(dir, localSocket), filepath.Join(dir, "away")))
+	if r, _ := reset(t, exitFailure, "--json", "alice"); !strings.Contains(r.Error, "the server is running and has no local socket") {
+		t.Errorf("without the socket: %+v", r)
+	}
+	must(t, os.Rename(filepath.Join(dir, "away"), filepath.Join(dir, localSocket)))
+	stopServe(t, e, done)
+	if _, err := os.Stat(filepath.Join(dir, localSocket)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the socket after the server stopped: %v", err)
+	}
+	out := e.stdout.String()
+	if r := record(t, out, "temporary password given by the local operator"); r["user"] != "alice" || strings.Contains(out, running.Password) {
+		t.Errorf("stdout:\n%s", out)
+	}
+
+	// With the server stopped.
+	_, stopped := reset(t, exitOK, "alice")
+	if text := stopped.stdout.String(); !strings.HasPrefix(text, "Temporary password of alice: ") || strings.Contains(text, running.Password) {
+		t.Errorf("stdout %q", text)
+	}
+	other := newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir})
+	other.sys.euid = func() int { return os.Geteuid() + 1 }
+	if code := other.run("admin", "reset-password", "alice"); code != exitFailure || !strings.Contains(other.stderr.String(), "run this command as that user") {
+		t.Errorf("as another user: exit code %d, stderr %q", code, other.stderr.String())
+	}
+
+	// The last active administrator cannot be deactivated, so the account is changed in the database.
+	db, err := store.Open(t.Context(), dir)
+	must(t, err)
+	item, err := db.Item(t.Context(), store.Key{Kind: store.KindAccount, Account: "alice"})
+	must(t, err)
+	item.Value.Data = bytes.Replace(item.Value.Data, []byte(`"active":true`), []byte(`"active":false`), 1)
+	commitEdit(t, db, store.EditItem{Key: item.Key, Base: item.Version, Value: item.Value})
+	must(t, db.Close())
+	if _, e := reset(t, exitOK, "alice"); !strings.Contains(e.stdout.String(), "The account is not active") {
+		t.Errorf("stdout %q", e.stdout.String())
+	}
+}
+
+const fs0600Socket = os.ModeSocket | 0o600
+
+func TestResetPasswordUsage(t *testing.T) {
+	for _, args := range [][]string{{}, {"--json"}, {"a", "b"}, {"a", "--nothing"}} {
+		e := newTestEnv(t, nil)
+		if code := e.run(append([]string{"admin", "reset-password"}, args...)...); code != exitUsage || !strings.Contains(e.stderr.String(), "<account>") {
+			t.Errorf("%q: exit code %d, stderr %q", args, code, e.stderr.String())
+		}
+	}
+	e := newTestEnv(t, map[string]string{"UDNS_LOG_LEVEL": "loud"})
+	if code := e.run("admin", "reset-password", "a"); code != exitFailure {
+		t.Errorf("with an invalid configuration: exit code %d", code)
+	}
+}
+
+// TestLocalSocketOff: a path that does not fit a socket only takes the command away.
+func TestLocalSocketOff(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), strings.Repeat("long", 30))
+	must(t, os.Mkdir(dir, 0o700))
+	out := startOnce(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_ADMIN_USERNAME": "alice", "UDNS_ADMIN_PASSWORD": adminPassword})
+	if !hasRecord(t, out, "the local socket is off; \"admin reset-password\" will only work with the server stopped") || strings.Contains(out, dir) {
+		t.Errorf("stdout:\n%s", out)
+	}
+	e := newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir})
+	if code := e.run("admin", "reset-password", "alice"); code != exitOK {
+		t.Errorf("with the server stopped: exit code %d, stderr %q", code, e.stderr.String())
+	}
+}
+
+// TestLocalSocketOfAnother: what answers is not the server, and nobody knows what it did.
+func TestLocalSocketOfAnother(t *testing.T) {
+	dir := shortDir(t)
+	ln, err := listenLocal(dir)
+	must(t, err)
+	srv := &http.Server{Handler: http.NotFoundHandler(), ReadHeaderTimeout: startTimeout}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+	e := newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir})
+	if code := e.run("admin", "reset-password", "alice"); code != exitFailure || !strings.Contains(e.stderr.String(), "it answered 404 Not Found") {
+		t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
+	}
+}

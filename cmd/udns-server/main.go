@@ -7,9 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -76,6 +78,12 @@ type system struct {
 	listen func(ctx context.Context, network, address string) (net.Listener, error)
 	// openStore opens the database, as store.Open.
 	openStore func(ctx context.Context, dir string) (database, error)
+	// root is the root of the file system, where the limits of the container are.
+	root fs.FS
+	// setMemoryLimit sets the limit of memory of Go, as debug.SetMemoryLimit.
+	setMemoryLimit func(int64) int64
+	// euid returns the user of the process, as os.Geteuid.
+	euid func() int
 	// listenDNS opens the DNS service, as dnsserver.Listen.
 	listenDNS func(ctx context.Context, o dnsserver.Options) (*dnsserver.Listener, error)
 	// started, when not nil, is called by serve once it is ready, with the address of
@@ -111,6 +119,7 @@ func newSystem(stdout, stderr io.Writer) *system {
 		},
 		openStore: openStore,
 		listenDNS: dnsserver.Listen,
+		root:      os.DirFS("/"), setMemoryLimit: debug.SetMemoryLimit, euid: os.Geteuid,
 	}
 }
 
@@ -137,6 +146,9 @@ type command struct {
 // commands lists the available commands, in the order shown by the usage text.
 var commands = []command{
 	{name: "serve", summary: "start the server", run: runServe},
+	{name: "admin", sub: []command{
+		{name: "reset-password", summary: "give an account a temporary password", run: runResetPassword},
+	}},
 	{name: "config", sub: []command{
 		{name: "check", summary: "validate the configuration and show it, without secrets", run: runConfigCheck},
 	}},
@@ -258,6 +270,9 @@ type flagSet struct {
 	summary string // usage line after the command name, such as "[--json]"
 	about   string // what the command does, one sentence
 	options [][2]string
+	// argument is what the command calls the argument that it needs, such as "<account>"; "" when it takes none.
+	argument string
+	value    string // the argument
 	// bounded makes a usage error wait at most system.startWait for the standard error,
 	// and the help wait for the standard output only until stop is closed, as serve
 	// needs: it has subscribed to the signals, which then no longer end the process by
@@ -299,23 +314,31 @@ func (f *flagSet) usage(w io.Writer) {
 // here: after printing the help, or on incorrect usage.
 func (f *flagSet) parse(sys *system, args []string) (code int, done bool) {
 	var msg strings.Builder
-	if err := f.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			if f.bounded && f.stop != nil {
-				// A standard output that nobody reads, such as a full pipe, must not keep
-				// the process past SIGTERM or SIGINT (D-0053).
-				var b strings.Builder
-				f.usage(&b)
-				sys.writeTo(&sys.stdoutMu, sys.stdout, 0, f.stop, b.String())
-				return exitOK, true
-			}
-			f.usage(sys.stdout)
+	err := f.Parse(args)
+	if err == nil && f.argument != "" && f.NArg() > 0 {
+		// The options may come after it too.
+		f.value = f.Arg(0)
+		err = f.Parse(f.Args()[1:])
+	}
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		if f.bounded && f.stop != nil {
+			// A standard output that nobody reads, such as a full pipe, must not keep
+			// the process past SIGTERM or SIGINT (D-0053).
+			var b strings.Builder
+			f.usage(&b)
+			sys.writeTo(&sys.stdoutMu, sys.stdout, 0, f.stop, b.String())
 			return exitOK, true
 		}
+		f.usage(sys.stdout)
+		return exitOK, true
+	case err != nil:
 		printf(&msg, "%s %s: %v\n", programName, f.name, err)
-	} else if f.NArg() > 0 {
+	case f.argument != "" && f.value == "":
+		printf(&msg, "%s %s: %s is missing\n", programName, f.name, f.argument)
+	case f.NArg() > 0:
 		printf(&msg, "%s %s: unexpected argument %q\n", programName, f.name, f.Arg(0))
-	} else {
+	default:
 		return exitOK, false
 	}
 	return f.fail(sys, msg.String())

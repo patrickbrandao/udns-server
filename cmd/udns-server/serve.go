@@ -14,6 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/api"
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
@@ -58,9 +61,8 @@ const (
 const writesCheckInterval = time.Second
 
 // reloadableKeys are the keys that SIGHUP applies without a restart (specs/016).
-// Today only log.level has an effect; certificates and trusted proxies take effect when
-// the HTTPS service and the API exist, and are listed so that changing them is not
-// reported as needing a restart.
+// reloadAPI applies the ones that are not of the log, and says when a certificate needs a
+// restart after all.
 var reloadableKeys = []string{"log.level", "https.cert_file", "https.key_file", "http.trusted_proxies"}
 
 func runServe(sys *system, args []string) int {
@@ -77,8 +79,9 @@ func runServe(sys *system, args []string) int {
 	defer sigs.release()
 
 	fs := newFlagSet("serve", "[--config <file>]",
-		"Start the server in the foreground: open the database and answer DNS queries.\n"+
-			"It stops on SIGTERM or SIGINT, within 10 seconds, and reloads the log level on SIGHUP.")
+		"Start the server in the foreground: open the database, and answer DNS queries and the HTTP API.\n"+
+			"It stops on SIGTERM or SIGINT, within 10 seconds. SIGHUP reloads the log level, the trusted\n"+
+			"proxies and the certificate.")
 	fs.bounded = true
 	fs.stop = sigs.ctx.Done()
 	path := fs.configFlag()
@@ -117,7 +120,14 @@ type server struct {
 	metricsAddr string
 	metricsErr  <-chan error // receives the error when the metrics endpoint stops by itself
 	db          database
+	empty       bool // the database had nothing at the start
 	dnsAddrs    []string
+	auth        *auth.Manager
+	api         *api.API
+	services    []service // the ones in use; not changed once APICollector is registered
+	failures    chan serviceFailure
+	certificate *cert.File    // nil without HTTPS
+	certCheck   chan struct{} // asks watchCertificate to look now
 }
 
 // logLevel converts the configured log level to the level of the logger.
@@ -181,6 +191,7 @@ func (s *server) run(ctx context.Context) int {
 	for _, w := range s.cfg.Warnings() {
 		s.logger.Warn("configuration warning", ulog.String("warning", w))
 	}
+	memory := sys.limitMemory()
 
 	defer s.guardStart(ctx)()
 	if failed, err := s.startParts(ctx); failed != nil {
@@ -211,7 +222,8 @@ func (s *server) run(ctx context.Context) int {
 		v := currentVersion()
 		s.logger.Info("started", ulog.String("version", v.Version), ulog.String("commit", v.Commit),
 			ulog.String("config", s.cfg.Path), ulog.String("defaults", s.opts.Profile.String()),
-			ulog.String("dns", strings.Join(s.dnsAddrs, ",")), ulog.String("metrics", s.metricsAddr),
+			ulog.String("dns", strings.Join(s.dnsAddrs, ",")), ulog.String("http", s.address("http")),
+			ulog.String("https", s.address("https")), ulog.String("metrics", s.metricsAddr), ulog.Int64("memory_limit_bytes", memory),
 			ulog.Int("pid", os.Getpid()))
 		if sys.started != nil {
 			sys.started(s.metricsAddr)
@@ -289,6 +301,9 @@ func (s *server) wait() os.Signal {
 				return sig
 			}
 			s.reload(cfg, err)
+		case f := <-s.failures:
+			s.logger.Error("a service stopped; restart the server to have it back", ulog.String("service", f.service),
+				ulog.String("error", s.reason(f.err)))
 		case err := <-s.metricsErr:
 			s.logger.Error("the metrics endpoint stopped; restart the server to have it back",
 				ulog.String("error", s.reason(err)))
@@ -350,8 +365,8 @@ func (s *server) stopRequested() (os.Signal, bool) {
 }
 
 // reload applies cfg, a new reading of the configuration on SIGHUP, or reports err,
-// the reason it could not be read. Only the log level is applied; a change to any
-// other key is reported as needing a restart. An invalid configuration is reported and
+// the reason it could not be read. Only the keys of reloadableKeys are applied; a change to
+// any other key is reported as needing a restart. An invalid configuration is reported and
 // the current one is kept.
 func (s *server) reload(cfg *config.Config, err error) {
 	if err != nil {
@@ -379,7 +394,7 @@ func (s *server) reload(cfg *config.Config, err error) {
 	if !before {
 		reloaded()
 	}
-	if keys := restartKeys(s.cfg, cfg); len(keys) > 0 {
+	if keys := append(restartKeys(s.cfg, cfg), s.reloadAPI(cfg)...); len(keys) > 0 {
 		s.logger.Warn("configuration changes need a restart to take effect", ulog.String("settings", strings.Join(keys, ",")))
 	}
 }
@@ -545,13 +560,18 @@ func signalName(sig os.Signal) string {
 	return sig.String()
 }
 
-// httpErrorLog sends the errors of the HTTP server, such as a malformed request, to
+// httpErrorLog sends the errors of an HTTP server, such as a malformed request, to
 // the service log.
 type httpErrorLog struct {
-	logger *ulog.Logger
+	logger  *ulog.Logger
+	service string
 }
 
 func (h httpErrorLog) Write(p []byte) (int, error) {
-	h.logger.Warn("metrics endpoint error", ulog.String("error", strings.TrimSpace(string(p))))
+	level, text := ulog.LevelWarn, strings.TrimSpace(string(p))
+	if strings.Contains(text, "TLS handshake error") {
+		level = ulog.LevelDebug // anybody who tries the port makes one
+	}
+	h.logger.Log(ulog.TypeService, level, h.service+" error", ulog.String("error", text))
 	return len(p), nil
 }

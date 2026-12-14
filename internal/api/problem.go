@@ -1,0 +1,220 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+// statuses has the codes of the errors, as x-problem-codes of the contract.
+var statuses = map[string]int{
+	"malformed_request":        http.StatusBadRequest,
+	"invalid_cursor":           http.StatusBadRequest,
+	"authentication_required":  http.StatusUnauthorized,
+	"invalid_token":            http.StatusUnauthorized,
+	"invalid_credentials":      http.StatusUnauthorized,
+	"forbidden":                http.StatusForbidden,
+	"credential_not_accepted":  http.StatusForbidden,
+	"password_change_required": http.StatusForbidden,
+	"forged_request":           http.StatusForbidden,
+	"insecure_connection":      http.StatusForbidden,
+	"not_found":                http.StatusNotFound,
+	"route_not_found":          http.StatusNotFound,
+	"method_not_allowed":       http.StatusMethodNotAllowed,
+	"zone_exists":              http.StatusConflict,
+	"user_exists":              http.StatusConflict,
+	"name_in_use":              http.StatusConflict,
+	"limit_reached":            http.StatusConflict,
+	"last_administrator":       http.StatusConflict,
+	"own_server":               http.StatusConflict,
+	"dnssec_wrong_state":       http.StatusConflict,
+	"dnssec_waiting":           http.StatusConflict,
+	"secret_missing":           http.StatusConflict,
+	"log_unavailable":          http.StatusConflict,
+	"version_conflict":         http.StatusPreconditionFailed,
+	"body_too_large":           http.StatusRequestEntityTooLarge,
+	"unsupported_media_type":   http.StatusUnsupportedMediaType,
+	"invalid_request":          http.StatusUnprocessableEntity,
+	"invalid_zone":             http.StatusUnprocessableEntity,
+	"version_required":         http.StatusPreconditionRequired,
+	"rate_limited":             http.StatusTooManyRequests,
+	"too_many_attempts":        http.StatusTooManyRequests,
+	"internal_error":           http.StatusInternalServerError,
+	"result_unknown":           http.StatusInternalServerError,
+	"not_ready":                http.StatusServiceUnavailable,
+	"overloaded":               http.StatusServiceUnavailable,
+	"storage_unavailable":      http.StatusServiceUnavailable,
+	"storage_full":             http.StatusServiceUnavailable,
+	"writes_stopped":           http.StatusServiceUnavailable,
+}
+
+// problem is an error as the client gets it (RFC 9457). No text of a request goes in it: it may be a password
+// in the wrong field.
+type problem struct {
+	code, detail string
+	// extra has the other fields that the code has in the contract.
+	extra map[string]any
+	// wait goes in Retry-After, which every 429 and 503 has: at least a second.
+	wait  time.Duration
+	allow string // for a method that the path does not have
+	// cause is what the log says of a failure of the server.
+	cause error
+}
+
+func (p *problem) Error() string { return p.code + ": " + p.detail }
+
+func (p *problem) Unwrap() error { return p.cause }
+
+func newProblem(code, detail string) *problem { return &problem{code: code, detail: detail} }
+
+func malformed(detail string) *problem { return newProblem("malformed_request", detail) }
+
+func notFound() *problem {
+	return newProblem("not_found", "This does not exist, or your account does not see it.")
+}
+
+// body returns the object of the answer.
+func (p *problem) body() map[string]any {
+	status := statuses[p.code]
+	out := map[string]any{
+		"type": "about:blank", "title": http.StatusText(status), "status": status, "code": p.code, "detail": p.detail,
+	}
+	for name, v := range p.extra {
+		out[name] = v
+	}
+	return out
+}
+
+// finding is one thing that is wrong in a request.
+type finding struct {
+	Index  *int    `json:"index"`
+	Field  *string `json:"field"`
+	Name   *string `json:"name"`
+	Type   *string `json:"type"`
+	Detail string  `json:"detail"`
+}
+
+// maxFindings is how many an answer has at most.
+const maxFindings = 1000
+
+// invalid returns the problem of values that are not accepted.
+func invalid(code string, findings ...finding) *problem {
+	p := newProblem(code, "Some values are not accepted.")
+	if len(findings) == 1 {
+		p.detail = findings[0].Detail
+	}
+	p.extra = map[string]any{"errors": findings[:min(len(findings), maxFindings)]}
+	return p
+}
+
+func fieldFinding(field, detail string) finding { return finding{Field: &field, Detail: detail} }
+
+// conflict returns the problem of an item that changed after it was read, with the item as it is now.
+func conflict(what string, current any) *problem {
+	p := newProblem("version_conflict", "The "+what+" changed after it was read.")
+	if current == nil {
+		p.detail = "The " + what + " does not exist any more."
+	}
+	p.extra = map[string]any{"current": current}
+	return p
+}
+
+// sentence writes the text of an error as the one of a person.
+func sentence(err error) string {
+	text := err.Error()
+	first, size := utf8.DecodeRuneInString(text)
+	return strings.TrimSuffix(string(unicode.ToUpper(first))+text[size:], ".") + "."
+}
+
+// problemOf returns what the client gets for an error. write says that the request may change something.
+func problemOf(err error, write bool) *problem {
+	if p, ok := errors.AsType[*problem](err); ok {
+		return p
+	}
+	if e, ok := errors.AsType[*auth.FieldError](err); ok {
+		return fieldProblem(e)
+	}
+	if e, ok := errors.AsType[*auth.WaitError](err); ok {
+		p := newProblem("too_many_attempts", "Too many failed attempts. Wait before trying again.")
+		p.wait = e.RetryAfter
+		return p
+	}
+	for _, c := range []struct {
+		err          error
+		code, detail string
+	}{
+		// First, because the others may be the cause of it.
+		{store.ErrCommitUnknown, "result_unknown", "The disk failed while the change was being confirmed. Look whether it " +
+			"is there after the server restarts; until then, no change is accepted."},
+		{auth.ErrUnauthenticated, "authentication_required", "Your session has ended. Sign in again."},
+		{auth.ErrPasswordChange, "password_change_required", "Change your temporary password first."},
+		{auth.ErrForbidden, "forbidden", "Your role does not allow this."},
+		{auth.ErrNotFound, "not_found", notFound().detail},
+		{store.ErrNotFound, "not_found", notFound().detail},
+		{auth.ErrCredentials, "invalid_credentials", "The user name or the password is wrong."},
+		{auth.ErrLastAdministrator, "last_administrator", sentence(auth.ErrLastAdministrator)},
+		{auth.ErrBusy, "overloaded", "Too many passwords are being checked. Try again in a few seconds."},
+		{store.ErrPrivateMissing, "secret_missing", "The secret part of this item has not arrived from the other servers yet. " +
+			"Wait, or give a new one."},
+	} {
+		if errors.Is(err, c.err) {
+			return &problem{code: c.code, detail: c.detail, cause: err}
+		}
+	}
+	switch p := storageProblem(err); {
+	case p == nil:
+		return &problem{code: "internal_error", detail: "The server failed. Its log has the cause.", cause: err}
+	case !write && (p.code == "writes_stopped" || p.code == "storage_full"):
+		return &problem{code: "storage_unavailable", detail: "The database could not be read.", cause: err}
+	default:
+		p.cause = err
+		return p
+	}
+}
+
+func storageProblem(err error) *problem {
+	for _, c := range []struct {
+		err          error
+		code, detail string
+	}{
+		{store.ErrWritesStopped, "writes_stopped", "The database accepts no change until the server restarts."},
+		{store.ErrFull, "storage_full", "There is no space left on the disk of the server."},
+		{store.ErrIO, "storage_unavailable", "The database could not be read or written."},
+		{store.ErrCorrupt, "storage_unavailable", "The database could not be read or written."},
+		{store.ErrSecretDamaged, "storage_unavailable", "The database could not be read or written."},
+		{store.ErrClock, "storage_unavailable", "The clock of a server is wrong, and no change can be recorded."},
+		{store.ErrIdentity, "storage_unavailable", "This server cannot record changes. Its log has the cause."},
+		{store.ErrClosed, "not_ready", "The server is stopping."},
+		{context.Canceled, "not_ready", "The request was interrupted."},
+		{context.DeadlineExceeded, "overloaded", "The server took too long. Try again in a few seconds."},
+	} {
+		if errors.Is(err, c.err) {
+			return newProblem(c.code, c.detail)
+		}
+	}
+	return nil
+}
+
+// fieldProblem returns the problem of a value that package auth refused.
+func fieldProblem(e *auth.FieldError) *problem {
+	f := fieldFinding(e.Field, sentence(e.Err))
+	if e.Index >= 0 {
+		f.Index = &e.Index
+	}
+	code := "invalid_request"
+	if errors.Is(e.Err, auth.ErrExists) {
+		code = "name_in_use"
+		if e.Field == "username" {
+			code = "user_exists"
+		}
+		f.Detail = "This name is already in use."
+	}
+	return invalid(code, f)
+}

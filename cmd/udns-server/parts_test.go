@@ -323,6 +323,29 @@ type fakeDatabase struct {
 	zones   func()
 	stopped func() error
 	closing func() error
+	// Errors of the methods, when not nil.
+	received, items, commit error
+}
+
+func (d *fakeDatabase) Received(ctx context.Context) (map[store.ServerID]uint64, error) {
+	if d.received != nil {
+		return nil, d.received
+	}
+	return d.database.Received(ctx)
+}
+
+func (d *fakeDatabase) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
+	if d.items != nil {
+		return nil, d.items
+	}
+	return d.database.Items(ctx, q)
+}
+
+func (d *fakeDatabase) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
+	if d.commit != nil {
+		return store.Result{}, d.commit
+	}
+	return d.database.Commit(ctx, e)
 }
 
 func (d *fakeDatabase) Zones() *dns.Zones {

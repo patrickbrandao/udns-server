@@ -780,17 +780,24 @@ func TestHTTPErrorLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := httpErrorLog{l}.Write([]byte("http: TLS handshake error\n"))
-	if err != nil || n != 26 {
+	n, err := httpErrorLog{l, "metrics endpoint"}.Write([]byte("http: some error\n"))
+	if err != nil || n != 17 {
 		t.Errorf("Write = %d, %v", n, err)
+	}
+	// Anybody who tries the port of HTTPS makes one of these: only with the level debug.
+	if _, err := (httpErrorLog{l, "HTTPS service"}).Write([]byte("http: TLS handshake error from 192.0.2.1:5: EOF\n")); err != nil {
+		t.Error(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), ulog.FlushTimeout)
 	defer cancel()
 	if err := l.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if r := record(t, out.String(), "metrics endpoint error"); r == nil || r["error"] != "http: TLS handshake error" ||
+	if r := record(t, out.String(), "metrics endpoint error"); r == nil || r["error"] != "http: some error" ||
 		r["level"] != "warn" {
 		t.Errorf("record: %v", r)
+	}
+	if hasRecord(t, out.String(), "HTTPS service error") {
+		t.Error("the error of a client is in the log")
 	}
 }

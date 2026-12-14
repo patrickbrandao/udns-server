@@ -13,6 +13,7 @@ reason. The API, the web interface and the other ways to change zones come in la
 | `udns.db` | the database |
 | `udns.db-wal`, `udns.db-shm` | latest changes, not yet in `udns.db`, and their index; part of the database while the server runs and after a crash, gone after a clean stop |
 | `master.key` | master key: 64 hexadecimal digits and a line feed |
+| `udns.sock` | socket for [admin reset-password](cli.md#admin-reset-password), only while the server runs; not part of a backup |
 | `udns.db.schema-<n>` | copy of the database made before a migration from schema version `n` |
 
 All of them belong to the service user, with mode 0600. When the server starts and finds one of them open to other

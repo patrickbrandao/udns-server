@@ -33,6 +33,10 @@ func (r Role) rank() int {
 	return 0
 }
 
+// AtLeast reports whether the role does all that the other one does. A role that is not one of the three does
+// nothing.
+func (r Role) AtLeast(other Role) bool { return r.rank() > 0 && r.rank() >= other.rank() }
+
 // lower returns the role that does less.
 func lower(a, b Role) Role {
 	if a.rank() < b.rank() {
@@ -218,7 +222,25 @@ func (c *Caller) Account(ctx context.Context) (Account, error) {
 	if err != nil {
 		return Account{}, err
 	}
-	return g.account.Account, nil
+	return g.account.public(), nil
+}
+
+// Identity says who a caller is, and what kind of credential it has.
+type Identity struct {
+	Account Account
+	// Session: signed in with the password. The others are tokens, keys and the operator.
+	Session bool
+	// ACMEOnly: limited to the records of ACME challenges (Scope.ACMEOnly).
+	ACMEOnly bool
+}
+
+// Identity returns who the caller is, also when its password has to be changed first.
+func (c *Caller) Identity(ctx context.Context) (Identity, error) {
+	g, err := c.grant(ctx)
+	if err != nil {
+		return Identity{}, err
+	}
+	return Identity{Account: g.account.public(), Session: g.session, ACMEOnly: g.scope.ACMEOnly}, nil
 }
 
 // Edit returns an edit of the store with the author and the source of the caller. It does not check

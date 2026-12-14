@@ -1,0 +1,393 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/api/contract"
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/config"
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+var theContract = sync.OnceValues(func() (*contract.Contract, error) { return contract.Load(Contract()) })
+
+const (
+	testPassword = "correct horse battery"
+	newPassword  = "staple battery horse"
+	someone      = "192.0.2.1:1234"
+)
+
+// failingStore is a store whose methods may fail.
+type failingStore struct {
+	*store.Store
+
+	mu            sync.Mutex
+	read, commit  error
+	writesStopped error
+	// onCommit, when not nil, is called before each Commit, once.
+	onCommit func()
+}
+
+func (s *failingStore) set(read, commit error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.read, s.commit = read, commit
+}
+
+func (s *failingStore) fails() (read, commit error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.read, s.commit
+}
+
+func (s *failingStore) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
+	s.mu.Lock()
+	f := s.onCommit
+	s.onCommit = nil
+	s.mu.Unlock()
+	if f != nil {
+		f()
+	}
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	return s.Store.Commit(ctx, e)
+}
+
+func (s *failingStore) Received(ctx context.Context) (map[store.ServerID]uint64, error) {
+	if err, _ := s.fails(); err != nil {
+		return nil, err
+	}
+	return s.Store.Received(ctx)
+}
+
+func (s *failingStore) CountMissingPrivate(ctx context.Context) (items, reserved int, err error) {
+	if err, _ := s.fails(); err != nil {
+		return 0, 0, err
+	}
+	return s.Store.CountMissingPrivate(ctx)
+}
+
+func (s *failingStore) WritesStopped() error { return s.writesStopped }
+
+// tester is an API with a database of its own.
+type tester struct {
+	*API
+
+	t     *testing.T
+	store *failingStore
+	log   *syncBuffer
+	// clock is the one of the limit of requests. Each call of do moves it, so that only the tests of the limit
+	// find it.
+	clock time.Time
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+func newTester(t *testing.T) *tester {
+	t.Helper()
+	db, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, out := &failingStore{Store: db}, &syncBuffer{}
+	logger, err := ulog.New(ulog.Options{Server: "ns1", Level: ulog.LevelDebug, Service: []ulog.Destination{ulog.DestStdout}, Stdout: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := auth.New(s, auth.Options{Hash: func(password, salt []byte) []byte {
+		sum := sha256.Sum256(append(slices.Clone(salt), password...))
+		return sum[:]
+	}})
+	x := &tester{t: t, store: s, log: out, clock: time.Now()}
+	x.API = New(Options{Store: s, Auth: manager, Logger: logger, Server: "ns1", Started: time.Now(), SessionMax: 24 * time.Hour,
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}})
+	x.now = func() time.Time { return x.clock }
+	t.Cleanup(func() {
+		manager.Close()
+		_ = logger.Shutdown(context.Background())
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return x
+}
+
+// logged returns the log once everything until now is in it.
+func (x *tester) logged() string {
+	x.t.Helper()
+	if err := x.Logger.Shutdown(x.t.Context()); err != nil {
+		x.t.Fatal(err)
+	}
+	return x.log.String()
+}
+
+func must[T any](t *testing.T) func(v T, err error) T {
+	return func(v T, err error) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+}
+
+func mustName(s string) dns.Name {
+	n, err := dns.ParseName(s)
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
+
+// call is a request, with what is usual in it left out.
+type call struct {
+	method, path string
+	body         any // a string goes as it is
+	session      string
+	token        string
+	ifMatch      string // without the quotes
+	header       http.Header
+	remote       string
+	plain        bool // without TLS
+	noOrigin     bool // without X-UDNS-Request
+}
+
+// answer is an answer that follows the contract.
+type answer struct {
+	t      *testing.T
+	status int
+	header http.Header
+	raw    []byte
+	body   map[string]any
+}
+
+func (c *call) request(t *testing.T) *http.Request {
+	t.Helper()
+	var body []byte
+	switch v := c.body.(type) {
+	case nil:
+	case string:
+		body = []byte(v)
+	default:
+		body = must[[]byte](t)(json.Marshal(v))
+	}
+	h := httptest.NewRequestWithContext(t.Context(), c.method, "http://ns1.example.net"+basePath+c.path, bytes.NewReader(body))
+	if c.body == nil {
+		h.Body, h.ContentLength = http.NoBody, 0
+	} else {
+		h.Header.Set("Content-Type", "application/json")
+	}
+	h.RemoteAddr = someone
+	if c.remote != "" {
+		h.RemoteAddr = c.remote
+	}
+	if !c.plain {
+		h.TLS = &tls.ConnectionState{}
+	}
+	if !c.noOrigin {
+		h.Header.Set("X-UDNS-Request", "web")
+	}
+	if c.session != "" {
+		h.AddCookie(&http.Cookie{Name: sessionCookie, Value: c.session, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+	}
+	if c.token != "" {
+		h.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	if c.ifMatch != "" {
+		h.Header.Set("If-Match", `"`+c.ifMatch+`"`)
+	}
+	for name, values := range c.header {
+		h.Header[name] = values
+	}
+	return h
+}
+
+// do makes a request, and fails the test when the answer does not follow the contract.
+func (x *tester) do(c call) *answer {
+	x.t.Helper()
+	x.clock = x.clock.Add(time.Second)
+	return x.exchange(c)
+}
+
+func (x *tester) exchange(c call) *answer {
+	x.t.Helper()
+	h := c.request(x.t)
+	var sent []byte
+	if h.Body != nil {
+		sent = must[[]byte](x.t)(io.ReadAll(h.Body))
+		h.Body = io.NopCloser(bytes.NewReader(sent))
+	}
+	w := httptest.NewRecorder()
+	x.ServeHTTP(w, h)
+	answered := w.Result()
+	defer func() { _ = answered.Body.Close() }()
+	out := &answer{t: x.t, status: answered.StatusCode, header: answered.Header, raw: must[[]byte](x.t)(io.ReadAll(answered.Body))}
+	if len(out.raw) > 0 {
+		if err := json.Unmarshal(out.raw, &out.body); err != nil {
+			x.t.Fatalf("%s %s: %v: %s", c.method, c.path, err, out.raw)
+		}
+	}
+	for name, value := range headers {
+		if out.header.Get(name) != value {
+			x.t.Errorf("%s %s: %s is %q", c.method, c.path, name, out.header.Get(name))
+		}
+	}
+	var secrets []string
+	for _, secret := range []string{c.session, c.token} {
+		if secret != "" {
+			secrets = append(secrets, secret)
+		}
+	}
+	e := contract.Exchange{Query: h.URL.Query(), RequestBody: sent, Secrets: secrets, Status: out.status, Header: out.header, Body: out.raw}
+	all := must[*contract.Contract](x.t)(theContract())
+	o := all.Find(c.method, h.URL.EscapedPath())
+	if o == nil || pending[o.ID] != "" {
+		if err := all.CheckUnrouted(e); err != nil {
+			x.t.Errorf("%s %s: %v", c.method, c.path, err)
+		}
+	} else if err := all.Check(o, e); err != nil {
+		x.t.Errorf("%v\n%s", err, out.raw)
+	}
+	return out
+}
+
+// code returns the code of an error, or "".
+func (a *answer) code() string { return a.text("code") }
+
+func (a *answer) text(name string) string {
+	text, _ := a.body[name].(string)
+	return text
+}
+
+func (a *answer) want(status int, code string) *answer {
+	a.t.Helper()
+	if a.status != status || a.code() != code {
+		a.t.Fatalf("got %d %s, want %d %s: %s", a.status, a.code(), status, code, a.raw)
+	}
+	return a
+}
+
+// field returns the first finding of an error, as "field: detail", with the index when there is one.
+func (a *answer) field() string {
+	list, _ := a.body["errors"].([]any)
+	if len(list) == 0 {
+		return ""
+	}
+	first, _ := list[0].(map[string]any)
+	if first["index"] != nil {
+		return fmt.Sprintf("%v[%v]: %v", first["field"], first["index"], first["detail"])
+	}
+	return fmt.Sprintf("%v: %v", first["field"], first["detail"])
+}
+
+func (a *answer) items() []map[string]any {
+	a.t.Helper()
+	list, _ := a.body["items"].([]any)
+	var out []map[string]any
+	for _, v := range list {
+		item, _ := v.(map[string]any)
+		out = append(out, item)
+	}
+	return out
+}
+
+func secretOf(s string) config.Secret { return config.NewSecret(s) }
+
+// addAccount creates an account, whose password is temporary.
+func (x *tester) addAccount(name string, administrator bool) auth.Account {
+	x.t.Helper()
+	return must[auth.Account](x.t)(x.Auth.CreateAccount(x.t.Context(), x.Auth.Operator(),
+		auth.NewAccount{Name: name, Administrator: administrator, Password: secretOf(testPassword)}))
+}
+
+// signedIn returns a session of a new account. The password of an account that is not temporary is newPassword.
+func (x *tester) signedIn(name string, administrator, temporary bool) string {
+	x.t.Helper()
+	x.addAccount(name, administrator)
+	ctx, from := x.t.Context(), netip.MustParseAddr("192.0.2.200")
+	s := must[auth.Session](x.t)(x.Auth.Login(ctx, name, secretOf(testPassword), from))
+	if !temporary {
+		must[auth.Account](x.t)(x.Auth.ChangePassword(ctx, s.Value, from, secretOf(testPassword), secretOf(newPassword)))
+	}
+	return s.Value.Reveal()
+}
+
+func (x *tester) version(name string) string {
+	x.t.Helper()
+	return must[auth.Account](x.t)(x.Auth.Account(x.t.Context(), x.Auth.Operator(), name)).Version.String()
+}
+
+// addToken creates a token of the account of a session.
+func (x *tester) addToken(session string, n auth.NewToken) (auth.Token, string) {
+	x.t.Helper()
+	ctx := x.t.Context()
+	t, value, err := x.Auth.CreateToken(ctx, must[*auth.Caller](x.t)(x.Auth.Session(ctx, secretOf(session))), n)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	return t, value.Reveal()
+}
+
+func (x *tester) addZone(names ...string) {
+	x.t.Helper()
+	for _, name := range names {
+		zone := mustName(name)
+		record := func(typ dns.Type, text string) store.EditItem {
+			set := must[dns.RRset](x.t)(dns.NewRRset(zone, typ, 300, [][]byte{must[[]byte](x.t)(dns.ParseData(typ, text, zone))}))
+			return store.EditItem{Key: store.RRsetKey(zone, zone, typ), Value: store.Value{RRset: &set}}
+		}
+		must[store.Result](x.t)(x.store.Store.Commit(x.t.Context(), x.Auth.Operator().Edit(
+			store.EditItem{Key: store.ZoneKey(zone), Value: store.Value{Data: json.RawMessage(`{}`)}},
+			record(dns.TypeSOA, "ns.example.net. admin.example.net. 1 3600 600 86400 300"),
+			record(dns.TypeNS, "ns.example.net."))))
+	}
+}
+
+func (x *tester) permit(name, zone string, role auth.Role) auth.Permission {
+	x.t.Helper()
+	return must[auth.Permission](x.t)(x.Auth.SetPermission(x.t.Context(), x.Auth.Operator(), name, mustName(zone), role, store.Version{}))
+}
+
+var errBroken = errors.New("broken by the test")
+
+func wantParts(t *testing.T, text string, parts ...string) {
+	t.Helper()
+	for _, part := range parts {
+		if !strings.Contains(text, part) {
+			t.Errorf("%q is missing in:\n%s", part, text)
+		}
+	}
+}

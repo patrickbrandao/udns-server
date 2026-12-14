@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/config"
@@ -23,6 +24,8 @@ type Account struct {
 	Active             bool
 	MustChangePassword bool
 	Created            time.Time
+	// LastSignIn is the last time in this server, since it started; zero if there was none.
+	LastSignIn time.Time
 	// Version is what UpdateAccount and DeleteAccount take.
 	Version store.Version
 }
@@ -41,7 +44,9 @@ type Token struct {
 	Scope   Scope
 	Created time.Time
 	Expires time.Time // zero if it does not expire
-	Version store.Version
+	// LastUsed is the last time in this server, since it started; zero if there was none.
+	LastUsed time.Time
+	Version  store.Version
 }
 
 // accountData is the value of an account in the store. The history keeps and shows it: nothing
@@ -89,6 +94,7 @@ type account struct {
 	usable      bool          // this version can check the password
 	permissions map[dns.Name]Permission
 	tokens      int
+	used        *lastUse // the last time that it signed in; nil in an account that is not written yet
 
 	// What an edit has to keep, with the fields that only later versions of the program know.
 	data    json.RawMessage
@@ -100,6 +106,36 @@ type token struct {
 	Token
 	account string
 	digest  config.Secret // not set when nobody can use it
+	used    *lastUse
+}
+
+// lastUse is when an account signed in, or when a token was used. It is only in the memory of this server,
+// and the same one goes from a directory to the next while the item exists.
+type lastUse struct {
+	created time.Time // of the item: another one of the same name has another lastUse
+	at      atomic.Int64
+}
+
+func (u *lastUse) set(now time.Time) { u.at.Store(now.UnixMilli()) }
+
+func (u *lastUse) time() time.Time {
+	if u == nil || u.at.Load() == 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(u.at.Load()).UTC()
+}
+
+// public returns what everybody who may see the account sees.
+func (a *account) public() Account {
+	out := a.Account
+	out.LastSignIn = a.used.time()
+	return out
+}
+
+func (t *token) public() Token {
+	out := t.Token
+	out.LastUsed = t.used.time()
+	return out
 }
 
 // directory has the accounts, the permissions and the tokens of one moment. It never changes.
@@ -131,12 +167,13 @@ func (d *directory) canLose(a *account) error {
 // Commit or Apply returns; only then are the items read again, all of them: they change little, and
 // a zone or an account takes others along when it is deleted.
 type reader struct {
-	store *store.Store
+	store Store
 
 	mu       sync.Mutex // also held while the items are read: nobody gets an old directory
 	changes  *store.Subscription
 	last     *directory // nil when it has to be read again
 	privates map[store.Key]privatePart
+	uses     map[store.Key]*lastUse
 }
 
 type privatePart struct {
@@ -144,7 +181,17 @@ type privatePart struct {
 	content config.Secret
 }
 
-func newReader(s *store.Store) *reader { return &reader{store: s, changes: s.Subscribe()} }
+func newReader(s Store) *reader { return &reader{store: s, changes: s.Subscribe()} }
+
+// use returns the lastUse of an item, and keeps it for the next directory.
+func (r *reader) use(k store.Key, created time.Time, uses map[store.Key]*lastUse) *lastUse {
+	u := r.uses[k]
+	if u == nil || !u.created.Equal(created) {
+		u = &lastUse{created: created}
+	}
+	uses[k] = u
+	return u
+}
 
 func (r *reader) get(ctx context.Context) (*directory, error) {
 	r.mu.Lock()
@@ -178,7 +225,7 @@ func concerns(k store.Key) bool {
 // read reads all the items. One that this version of the program cannot read, made by another
 // server, gives access to nobody, and the others go on.
 func (r *reader) read(ctx context.Context) (*directory, error) {
-	privates := map[store.Key]privatePart{}
+	privates, uses := map[store.Key]privatePart{}, map[store.Key]*lastUse{}
 	d := &directory{accounts: map[string]*account{}, tokens: map[string]*token{}}
 	accounts, err := r.store.Items(ctx, store.Query{Kind: store.KindAccount})
 	if err != nil {
@@ -189,7 +236,9 @@ func (r *reader) read(ctx context.Context) (*directory, error) {
 		if err != nil {
 			return nil, err
 		}
-		d.accounts[item.Key.Account] = readAccount(item, private)
+		a := readAccount(item, private)
+		a.used = r.use(item.Key, a.Created, uses)
+		d.accounts[item.Key.Account] = a
 	}
 	permissions, err := r.store.Items(ctx, store.Query{Kind: store.KindPermission})
 	if err != nil {
@@ -218,9 +267,11 @@ func (r *reader) read(ctx context.Context) (*directory, error) {
 		}
 		a.tokens++
 		// The identifiers are random. If two accounts had the same one, the second would count.
-		d.tokens[item.Key.ID] = readToken(item, digest)
+		t := readToken(item, digest)
+		t.used = r.use(item.Key, t.Created, uses)
+		d.tokens[item.Key.ID] = t
 	}
-	r.privates = privates
+	r.privates, r.uses = privates, uses
 	return d, nil
 }
 

@@ -7,10 +7,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
-- The DNS service counts the answers that it sends, by transport, type and response code, and how long they take. `/metrics`
-  does not show them yet; `docs/dns.md` says what the times include and what they cost.
+- `udns-server serve` answers the first routes of the HTTP API, on `http.listen` and, with `https.cert_file` and
+  `https.key_file`, on `https.listen`: sign-in and session, the password of the account, status, accounts, permissions and
+  tokens. Passwords, sessions and tokens are refused over HTTP, except from the machine itself and from the proxies of
+  `http.trusted_proxies`. A new certificate, or a new list of proxies, needs no restart. `docs/api.md` has the limits.
+- `udns-server admin reset-password <account>` gives an account a temporary password, with the server running or stopped.
+- `/metrics` has the answers of the API, the connections of each HTTP service and the end of the certificate.
+- The log and `GET /status` say when there is no active administrator.
+- The DNS service counts the answers that it sends, by transport, type and response code, and how long they take.
+  `/metrics` shows them; `docs/dns.md` says what the times include and what they cost.
 - Contract of the HTTP API, `openapi.yaml`: every route, field, limit and error code, with examples and the least role
-  of each route. No route answers yet. `docs/api.md` explains it, and `make check` verifies it (step `contract`).
+  of each route. `docs/api.md` explains it, and `make check` verifies it (step `contract`).
 - `udns-server serve` opens the database and answers DNS queries from its zones on `dns.listen`, over UDP and TCP, without
   DNSSEC. It is ready once the zones are in memory and the ports are open, finishes the answers in progress when it
   stops, and does not start, with the reason, when the database or the port cannot be opened. `dns.rate_limit_network`

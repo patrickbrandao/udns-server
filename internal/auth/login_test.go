@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/auth/rules"
+	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
 func TestLogin(t *testing.T) {
@@ -54,7 +59,7 @@ func TestLoginTellsNothing(t *testing.T) {
 		if !errors.As(err, &wrong) || !errors.Is(err, ErrCredentials) || err.Error() != ErrCredentials.Error() || wrong.Account != c.account {
 			t.Errorf("case %d: %#v", i, err)
 		}
-		if n := x.derived.Load() - before; n != 1 || *x.lastParams.Load() != currentParams || x.lastSize.Load() > 4*maxPassword {
+		if n := x.derived.Load() - before; n != 1 || *x.lastParams.Load() != currentParams || x.lastSize.Load() > 4*rules.MaxPassword {
 			t.Errorf("case %d: %d hashes, the last one with %+v of %d bytes", i, n, *x.lastParams.Load(), x.lastSize.Load())
 		}
 	}
@@ -303,5 +308,122 @@ func TestGateRests(t *testing.T) {
 		}
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// What the API shows of the use of accounts and tokens is only of this server, since it started, and goes away with
+// the item.
+func TestLastUse(t *testing.T) {
+	x := newTester(t)
+	ctx := t.Context()
+	x.addAccount("ana", true)
+	account := func() Account { return must[Account](t)(x.Account(ctx, x.Operator(), "ana")) }
+	before := account().LastSignIn
+	x.clock.advance(time.Minute)
+	value := x.login("ana")
+	if got := account().LastSignIn; !got.Equal(x.clock.now()) || got.Equal(before) {
+		t.Errorf("last sign in %v, want %v", got, x.clock.now())
+	}
+	made, secretValue, err := x.CreateToken(ctx, x.caller(value), NewToken{Name: "one", Scope: Scope{Role: Viewer, AllZones: true}})
+	if err != nil || !made.LastUsed.IsZero() {
+		t.Fatalf("new token %+v, %v", made, err)
+	}
+	tokens := func() []Token {
+		return must[[]Token](t)(x.Tokens(t.Context(), x.caller(value)))
+	}
+	if got := tokens()[0].LastUsed; !got.IsZero() {
+		t.Errorf("a token never used has %v", got)
+	}
+	signedIn := account().LastSignIn
+	x.clock.advance(time.Minute)
+	must[*Caller](t)(x.Token(ctx, secretValue, store.SourceAPI))
+	if got := tokens()[0].LastUsed; !got.Equal(x.clock.now()) {
+		t.Errorf("last use %v, want %v", got, x.clock.now())
+	}
+	// A change of the account reads everything again.
+	email := "ana@example.com"
+	must[Account](t)(x.update("ana", AccountChange{Email: &email}))
+	if a := account(); !a.LastSignIn.Equal(signedIn) || a.Email != email || tokens()[0].LastUsed.IsZero() {
+		t.Errorf("after a change: %+v, %+v", a, tokens()[0])
+	}
+	// Another account of the same name does not have the past of the one that was deleted.
+	x.addAccount("bia", true)
+	if err := x.DeleteAccount(ctx, x.Operator(), "ana", account().Version); err != nil {
+		t.Fatal(err)
+	}
+	x.clock.advance(time.Minute)
+	again := must[Account](t)(x.CreateAccount(ctx, x.Operator(), NewAccount{Name: "ana", Password: secret(testPassword + "!")}))
+	if got := account(); !got.LastSignIn.IsZero() || got != again {
+		t.Errorf("the new account has %+v", got)
+	}
+}
+
+func TestIdentity(t *testing.T) {
+	x := newTester(t)
+	ctx := t.Context()
+	x.addZone(zoneA)
+	must[Account](t)(x.CreateAccount(ctx, x.Operator(), NewAccount{Name: "ana", Administrator: true, Password: secret(testPassword)}))
+	value := x.login("ana")
+	if got := must[Identity](t)(x.caller(value).Identity(ctx)); !got.Session || got.ACMEOnly || got.Account.Name != "ana" || !got.Account.MustChangePassword {
+		t.Errorf("session: %+v", got)
+	}
+	x.addAccount("bia", true)
+	for _, acme := range []bool{false, true} {
+		c, _, _ := x.token("bia", NewToken{Name: fmt.Sprint(acme), Scope: Scope{Role: Editor, AllZones: true, ACMEOnly: acme}})
+		if got := must[Identity](t)(c.Identity(ctx)); got.Session || got.ACMEOnly != acme || got.Account.Name != "bia" {
+			t.Errorf("token: %+v", got)
+		}
+	}
+	c := x.caller(value)
+	x.EndSession(value)
+	_, err := c.Identity(ctx)
+	wantError(t, err, ErrUnauthenticated)
+}
+
+func TestAtLeast(t *testing.T) {
+	roles := []Role{Viewer, Editor, Administrator}
+	for i, a := range roles {
+		for j, b := range roles {
+			if a.AtLeast(b) != (i >= j) {
+				t.Errorf("%s at least %s: %t", a, b, a.AtLeast(b))
+			}
+		}
+		if Role("").AtLeast(a) || Role("owner").AtLeast("owner") {
+			t.Error("an unknown role does something")
+		}
+	}
+}
+
+// Only the tests may take another hash in place of Argon2id.
+func TestNobodyReplacesTheHash(t *testing.T) {
+	if m := New(newTester(t).store, Options{}); len(m.derive([]byte("a"), []byte("12345678"), params{memory: 64, time: 1, threads: 1})) != hashSize {
+		t.Error("the default is not Argon2id")
+	} else {
+		m.Close()
+	}
+	m := New(newTester(t).store, Options{Hash: func(password, _ []byte) []byte { return password }})
+	defer m.Close()
+	if string(m.derive([]byte("a"), nil, params{})) != "a" {
+		t.Error("the hash of the options is not used")
+	}
+	root := os.DirFS("../..")
+	err := fs.WalkDir(root, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() && (entry.Name() == "node_modules" || len(entry.Name()) > 1 && entry.Name()[0] == '.') {
+			if err == nil {
+				err = fs.SkipDir
+			}
+			return err
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		text, err := fs.ReadFile(root, path)
+		if err == nil && strings.Contains(string(text), "auth.Options{") && strings.Contains(string(text), "Hash:") {
+			t.Errorf("%s gives a hash to package auth", path)
+		}
+		return err
+	})
+	if err != nil {
+		t.Error(err)
 	}
 }

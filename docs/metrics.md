@@ -73,6 +73,28 @@ is empty.
 | `udns_dns_tcp_connections_refused_total` | counter | TCP connections closed at once, because their source had too many |
 | `udns_dns_tcp_connections_evicted_total` | counter | TCP connections closed to make room for another one, or for its memory |
 | `udns_dns_limited_answers_total{action}` | counter | answers over UDP above the limits for a network: `truncated`, sent without records and with `TC`, or `dropped`, not sent |
+| `udns_dns_answers_total{transport,type,rcode}` | counter | answers sent, by transport (`udp` or `tcp`), type of the question and response code |
+| `udns_dns_answer_seconds{transport}` | histogram | time to answer, in seconds, by transport |
+
+[DNS protocol](dns.md#counts-and-times-of-the-answers) says what counts, and what the times include. A combination that
+never happened is not there. The part of the answers over UDP that took up to 5 ms in the last 5 minutes:
+
+```text
+rate(udns_dns_answer_seconds_bucket{transport="udp",le="0.005"}[5m])
+  / ignoring(le) rate(udns_dns_answer_seconds_count{transport="udp"}[5m])
+```
+
+### HTTP service
+
+`service` is `http` or `https`, for the ones in use. [API](api.md#limits) has the limits of connections.
+
+| Metric | Type | Content |
+|---|---|---|
+| `udns_http_answers_total{status}` | counter | answers of the API, by HTTP status |
+| `udns_http_connections{service}` | gauge | open connections |
+| `udns_http_connections_refused_total{service}` | counter | connections closed at once, because there were too many |
+| `udns_http_connections_evicted_total{service}` | counter | quiet connections closed to make room for another one |
+| `udns_https_certificate_expiry_timestamp_seconds` | gauge | end of the certificate in use, in seconds since the Unix epoch; absent without HTTPS |
 
 ### Logs
 
@@ -92,5 +114,4 @@ The queues and destinations are described in [Logging](logging.md). `queue` is `
 
 A growing `dropped` or `failed` count means that a destination is too slow or unreachable.
 
-Metrics for the number and the time of DNS queries, synchronization, edits, signatures, the certificate and backups are
-added in later versions.
+Metrics for synchronization, edits, signatures and backups are added in later versions.

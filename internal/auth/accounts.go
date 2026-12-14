@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/auth/rules"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -39,7 +40,7 @@ func (m *Manager) Accounts(ctx context.Context, c *Caller) ([]Account, error) {
 	}
 	out := make([]Account, 0, len(d.accounts))
 	for _, a := range d.accounts {
-		out = append(out, a.Account)
+		out = append(out, a.public())
 	}
 	slices.SortFunc(out, func(a, b Account) int { return cmp.Compare(a.Name, b.Name) })
 	return out, nil
@@ -51,7 +52,7 @@ func (m *Manager) Account(ctx context.Context, c *Caller, name string) (Account,
 	if err != nil {
 		return Account{}, err
 	}
-	return a.Account, nil
+	return a.public(), nil
 }
 
 func (m *Manager) account(ctx context.Context, c *Caller, name string) (*account, error) {
@@ -59,7 +60,7 @@ func (m *Manager) account(ctx context.Context, c *Caller, name string) (*account
 	if err != nil {
 		return nil, err
 	}
-	a := d.accounts[accountName(name)]
+	a := d.accounts[rules.Fold(name)]
 	if a == nil {
 		return nil, ErrNotFound
 	}
@@ -87,7 +88,7 @@ type NewAccount struct {
 
 // CreateAccount creates an account, active and without permissions.
 func (m *Manager) CreateAccount(ctx context.Context, c *Caller, n NewAccount) (Account, error) {
-	n.Name = accountName(n.Name)
+	n.Name = rules.Fold(n.Name)
 	if _, err := m.administer(ctx, c); err != nil {
 		return Account{}, err
 	}
@@ -106,7 +107,7 @@ func (m *Manager) CreateAccount(ctx context.Context, c *Caller, n NewAccount) (A
 
 // newAccount checks the fields of a new account and makes the verifier of its password.
 func (m *Manager) newAccount(ctx context.Context, n NewAccount) (*verifier, error) {
-	if err := field("username", checkAccountName(n.Name)); err != nil {
+	if err := field("username", rules.AccountName(n.Name)); err != nil {
 		return nil, err
 	}
 	if n.Email != "" {
@@ -158,7 +159,7 @@ func (m *Manager) write(ctx context.Context, c *Caller, a *account, private bool
 		return Account{}, err
 	}
 	a.Version = result.Version
-	return a.Account, nil
+	return a.public(), nil
 }
 
 func accountKey(name string) store.Key { return store.Key{Kind: store.KindAccount, Account: name} }
@@ -248,7 +249,7 @@ func (m *Manager) DeleteAccount(ctx context.Context, c *Caller, name string, bas
 	if err != nil {
 		return err
 	}
-	a := d.accounts[accountName(name)]
+	a := d.accounts[rules.Fold(name)]
 	if a == nil {
 		return ErrNotFound
 	}
@@ -354,7 +355,7 @@ func temporaryPassword() config.Secret {
 //
 // An account that already has this name is not changed: the error says that it exists.
 func (m *Manager) CreateFirstAdministrator(ctx context.Context, username string, password config.Secret) (bool, error) {
-	n := NewAccount{Name: accountName(username), Administrator: true, Password: password}
+	n := NewAccount{Name: rules.Fold(username), Administrator: true, Password: password}
 	m.writes.Lock()
 	defer m.writes.Unlock()
 	d, err := m.reader.get(ctx)
@@ -369,14 +370,14 @@ func (m *Manager) CreateFirstAdministrator(ctx context.Context, username string,
 	return err == nil, err
 }
 
-// Permissions returns the permissions of an account, by zone.
+// Permissions returns the permissions of an account, in the canonical order of the names of the zones.
 func (m *Manager) Permissions(ctx context.Context, c *Caller, name string) ([]Permission, error) {
 	a, err := m.account(ctx, c, name)
 	if err != nil {
 		return nil, err
 	}
 	return slices.SortedFunc(maps.Values(a.permissions), func(a, b Permission) int {
-		return cmp.Compare(a.Zone.String(), b.Zone.String())
+		return a.Zone.Compare(b.Zone)
 	}), nil
 }
 
@@ -452,7 +453,7 @@ func (m *Manager) Tokens(ctx context.Context, c *Caller) ([]Token, error) {
 	out := make([]Token, 0, a.tokens)
 	for _, t := range d.tokens {
 		if t.account == a.Name {
-			out = append(out, t.Token)
+			out = append(out, t.public())
 		}
 	}
 	slices.SortFunc(out, func(a, b Token) int { return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID)) })
@@ -561,14 +562,14 @@ func (m *Manager) checkScope(ctx context.Context, a *account, s Scope) error {
 		return field("zones", ErrZones)
 	}
 	named := !s.ACMEOnly || s.ACMEName.IsRoot()
-	for _, zone := range s.Zones {
+	for i, zone := range s.Zones {
 		role := all.role(zone)
 		if role == "" {
-			return field("zones", ErrNoZone)
+			return &FieldError{Field: "zones", Err: ErrNoZone, Index: i}
 		}
 		// An administrator has a role also in the zones that do not exist.
 		if _, err := m.store.Item(ctx, store.ZoneKey(zone)); errors.Is(err, store.ErrNotFound) {
-			return field("zones", ErrNoZone)
+			return &FieldError{Field: "zones", Err: ErrNoZone, Index: i}
 		} else if err != nil {
 			return err
 		}

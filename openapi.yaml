@@ -21,10 +21,12 @@ info:
 
     **Authentication.** `Authorization: Bearer <token>`, or the cookie of a session. When a request has both, the
     token counts and the cookie is ignored. A request with the cookie that is not a GET also needs the header
-    `X-UDNS-Request: web`, and so do signing in and signing out: a page of another site cannot send it.
+    `X-UDNS-Request: web`, and so do signing in and signing out: a page of another site cannot send it. Signing in and
+    every credential are refused with `insecure_connection` over HTTP without encryption, except from the machine of the
+    server itself or through a trusted proxy that reports HTTPS.
 
-    **Permission.** Checked in this order: the credential (401), the header above, the temporary password and the kind
-    of credential (403), whether the account sees the zone (404), and its role (403). A zone that the account, or
+    **Permission.** Checked in this order: the encryption (403), the credential (401), the header above, the temporary
+    password and the kind of credential (403), whether the account sees the zone (404), and its role (403). A zone that the account, or
     the token, does not see gets the same answer as one that does not exist. `x-minimum-role` has the least
     role of each operation:
 
@@ -49,8 +51,8 @@ info:
     answer is not too long: only `next_cursor: null` means the end. A cursor is opaque and valid only with the same
     filters. A filter compares the whole value, without regard to the case of letters; only `search` looks for a part.
 
-    **Limits.** Bodies of up to 1 MB, and 20 requests per second for each token or session, or for each address when
-    there is none.
+    **Limits.** Bodies of up to 1 MB, or 32 KB to sign in, and 20 requests per second for each token or session, or for
+    each address, or IPv6 /56 network, when there is no valid one.
 servers:
   - url: /api/v1
     description: The server that has this contract
@@ -109,7 +111,7 @@ x-problem-codes:
   - code: insecure_connection
     status: 403
     done: nothing
-    meaning: Signing in is refused over HTTP without encryption, except from this machine or through a trusted proxy that reports HTTPS.
+    meaning: Signing in, a session and a token are refused over HTTP without encryption, except from the machine of the server or through a trusted proxy that reports HTTPS. The credential was not looked at; if it was sent through a network, change it.
   - code: not_found
     status: 404
     done: nothing
@@ -175,7 +177,7 @@ x-problem-codes:
   - code: body_too_large
     status: 413
     done: nothing
-    meaning: The body has more than 1 MB.
+    meaning: The body has more than 1 MB, or more than 32 KB to sign in.
   - code: unsupported_media_type
     status: 415
     done: nothing
@@ -2397,7 +2399,7 @@ components:
             detail: Your session has ended. Sign in again.
     ForbiddenRead:
       description: The credential is valid and does not allow this.
-      x-codes: [forbidden, credential_not_accepted, password_change_required]
+      x-codes: [forbidden, credential_not_accepted, password_change_required, insecure_connection]
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -2409,7 +2411,7 @@ components:
             detail: Change your temporary password first.
     ForbiddenWrite:
       description: The credential is valid and does not allow this, or the request may come from another site.
-      x-codes: [forbidden, credential_not_accepted, password_change_required, forged_request]
+      x-codes: [forbidden, credential_not_accepted, password_change_required, forged_request, insecure_connection]
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -2809,11 +2811,13 @@ components:
       minimum: 1
       maximum: 2592000
     Username:
-      description: User name of an account, without spaces.
+      description: |
+        User name of an account: letters and digits of any script and `. _ - @ +`, beginning with a letter or a digit, in lower
+        case in answers. The server also refuses the few letters and marks that cannot be seen.
       type: string
       minLength: 1
       maxLength: 64
-      x-free-text: true
+      pattern: '^[\p{L}\p{N}][\p{L}\p{N}\p{M}._@+-]*$'
     Email:
       description: E-mail address, only to know whose the account is. The server sends nothing to it.
       type: string
@@ -3149,6 +3153,7 @@ components:
             - incompatible_version
             - duplicate_identity
             - writes_stopped
+            - no_administrator
             - certificate_not_renewed
             - backup_disabled
             - backup_failed
@@ -3607,7 +3612,7 @@ components:
         expires_at:
           oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
         last_used_at:
-          description: Last use in this server, or `null`.
+          description: Last use in this server since it started, or `null`.
           oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
         version: { $ref: "#/components/schemas/Version" }
     TokenPage:
@@ -3719,7 +3724,7 @@ components:
               type: boolean
             created_at: { $ref: "#/components/schemas/Instant" }
             last_sign_in_at:
-              description: Last time in this server, or `null`.
+              description: Last time in this server since it started, or `null`.
               oneOf: [{ $ref: "#/components/schemas/Instant" }, { type: "null" }]
             version: { $ref: "#/components/schemas/Version" }
     UserPage:

@@ -19,6 +19,7 @@ Run `udns-server help` for the list of commands, and `udns-server <command> -h` 
 | Command | What it does |
 |---|---|
 | `serve` | starts the server |
+| `admin reset-password` | gives an account a temporary password |
 | `config check` | validates the configuration and shows it, without secrets |
 | `group secret` | generates a new group secret |
 | `healthcheck` | exits with 0 if the running server is ready |
@@ -53,10 +54,20 @@ Starts the server in the foreground, in this order:
 1. reads and validates the configuration, and starts the logs;
 2. opens the metrics and health endpoint on `metrics.listen`: from here on, `/readyz` answers `not ready`;
 3. opens the [database](storage.md) in `data_dir`, and reads the zones into memory;
-4. opens the [DNS service](dns.md) on `dns.listen`, over UDP and TCP;
-5. is ready, and logs a `started` record.
+4. reads the [accounts](accounts.md) and, with `sync.new_group`, creates the first administrator when there is none;
+5. opens the [DNS service](dns.md) on `dns.listen`, over UDP and TCP;
+6. opens the [HTTP API](api.md) on `http.listen` and, with a certificate, on `https.listen`;
+7. opens the socket `udns.sock` in `data_dir`, only for [admin reset-password](#admin-reset-password);
+8. is ready, and logs a `started` record.
 
-An empty `metrics.listen` or `dns.listen` leaves that service off. The fields of `started` say what is running:
+A server without data does not know where they come from, and does not start without one of these:
+
+- `sync.new_group: true`, in the first server of a new group, with `admin.username` and `admin.password`. With data
+  in the folder, it is not needed any more;
+- `sync.peers`, in the others, with `sync.group_secret`. This version does not synchronize yet: such a server starts, and
+  has no zones nor accounts.
+
+An empty `metrics.listen`, `dns.listen`, `http.listen` or `https.listen` leaves that service off. The fields of `started` say what is running:
 
 | Field | Content |
 |---|---|
@@ -64,7 +75,9 @@ An empty `metrics.listen` or `dns.listen` leaves that service off. The fields of
 | `config` | the configuration file read, or empty |
 | `defaults` | the set of [defaults](configuration.md) that applies: `host`, or `image` in the Docker image |
 | `dns` | the addresses of the DNS service, separated by commas; empty when it is off |
+| `http`, `https` | the address of each one; empty when it is off |
 | `metrics` | the address of the metrics endpoint; empty when it is off |
+| `memory_limit_bytes` | the [limit of memory](accounts.md#cost-of-a-password) of Go, or 0 without one |
 | `pid` | the process |
 
 An invalid configuration, a log destination that cannot be opened, an address already in use, a database that is
@@ -93,13 +106,14 @@ Configuration warnings, such as a missing `backup.key`, and what the database fi
 other users could read, are logged as `warn` records and do not stop the server.
 
 While the server runs, a failure of one service does not stop the others: if the metrics endpoint stops by itself, the
-log has an `error` record, `the metrics endpoint stopped`, and DNS queries go on being answered. The same is so when the
+log has an `error` record, `the metrics endpoint stopped`, and DNS queries go on being answered. The record of the HTTP and
+HTTPS services is `a service stopped; restart the server to have it back`. The same is so when the
 disk fails and the database stops taking changes: see [Storage](storage.md#durability).
 
 | Signal | Effect |
 |---|---|
 | `SIGTERM`, `SIGINT` | stops the server, within 10 seconds |
-| `SIGHUP` | reads the configuration again and applies the new log level |
+| `SIGHUP` | reads the configuration again and applies the log level, the trusted proxies and the certificate |
 
 Subscribing to these signals is the first step of `serve`. Before it, in the first moments after the process starts,
 a signal still has its default effect: `SIGHUP`, like `SIGTERM` and `SIGINT`, ends the process at once, killed by the
@@ -195,8 +209,43 @@ ones changed, under the new level, in a `warn` record,
 A key changes when its value changes, or when it comes from somewhere else, such as a variable instead of the file; a
 key that only moved in the file, such as after a comment added on top, has not changed. A secret whose value changed,
 such as a new password in the file of `admin.password_file`, is listed by its key, `admin.password`, never with its
-value. Certificates and trusted proxies will be reloaded on `SIGHUP` too, once the HTTPS service and the API exist. If
-the configuration has become invalid, the server logs why and keeps the one it is running with.
+value. `http.trusted_proxies`, `https.cert_file` and `https.key_file` apply at once too, and the certificate is read again
+even when the keys are the same: the log has `the certificate of HTTPS changed`, or the reason why the one in use goes on.
+Turning HTTPS on or off needs a restart. If the configuration has become invalid, the server logs why and keeps the one it is running with.
+
+## admin reset-password
+
+```text
+udns-server admin reset-password [--config <file>] [--json] <account>
+```
+
+Gives an account a temporary password, for who lost the one of an administrator. The password has to be changed at the
+first access, and the sessions of the account end. Its tokens, its role and whether it is active stay as they are.
+
+```console
+$ udns-server admin reset-password alice
+Temporary password of alice: XXXXX-XXXXX-XXXXX-XXXXX
+It has to be changed at the first access. The sessions of the account have ended.
+```
+
+Run it in the machine of any server of the group, **as the user of the server**: `sudo -u udns udns-server ...`, or
+`docker exec udns udns-server ...`. The change goes to the other servers, and the history has it, as made by the command
+line.
+
+- **With the server running**, the command asks the server, over the Unix socket `udns.sock` in the data folder, which only
+  the user of the server and the superuser may open. The log has a `security` record, without the password.
+- **With the server stopped**, the command opens the database itself. It refuses to run as another user, whose files the
+  server could not open later.
+
+The path of a Unix socket has a limit, of 107 bytes in Linux. In a data folder with a longer one, the server logs a warning
+when it starts, and the command works only with the server stopped.
+
+With `--json`, the output is one line with the fields `user`, `password`, `active`, `administrator` and `error` (empty when
+the password was changed):
+
+```json
+{"user":"alice","password":"XXXXX-XXXXX-XXXXX-XXXXX","active":true,"administrator":true,"error":""}
+```
 
 ## config check
 

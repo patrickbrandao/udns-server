@@ -5,8 +5,31 @@ contract is [`openapi.yaml`](../openapi.yaml), in OpenAPI 3.1: every route, fiel
 examples. A running server gives the contract of its own version, in JSON, at `/api/v1/openapi.json`, without a
 credential.
 
-> **No route answers yet.** The contract comes first. `x-phase` says in which phase of the [plan](../specs/PLAN.md)
-> each route arrives; until then it answers 404 with the code `route_not_found`.
+> **Not every route answers yet.** The ones of this version are `/session`, `/me`, `/me/password`, `/status`, `/users`,
+> `/users/{user}/permissions`, `/tokens` and `/openapi.json`. The others answer 404 with the code `route_not_found`;
+> `x-phase` says in which phase of the [plan](../specs/PLAN.md) each one arrives.
+
+## Where it listens
+
+The API is on `http.listen` and, with a certificate, on `https.listen`:
+
+| Installation | Configuration |
+|---|---|
+| HTTPS in the server itself | `https.cert_file` and `https.key_file`. The server looks at the files every minute, and at once on `SIGHUP`: a new certificate needs no restart, and a wrong one leaves the one in use. `https.acme` is not in this version yet |
+| Behind a reverse proxy | `http.trusted_proxies` with the addresses of the proxy, which sends `X-Forwarded-For` and `X-Forwarded-Proto` |
+| HTTP only | for the machine itself |
+
+**Passwords, sessions and tokens need a connection that nobody can read.** Over HTTP they are refused with 403 and the
+code `insecure_connection`, before anything is checked, except from the machine itself (a loopback address without
+`X-Forwarded-*`) and from a proxy of the list that says that its client used HTTPS. A token that was sent like this has
+crossed the network in the open: delete it.
+
+The address of the client, which the limits, the log and the failed logins use, is the one of the connection. From a
+proxy of the list, it is the last address of `X-Forwarded-For` that is not of another proxy of the list. What comes from
+anybody else in these headers is ignored, and what cannot be read in them counts as the proxy itself, over HTTP.
+
+In Docker, a connection to a published port reaches the server from the address of the Docker network, and not from the
+machine itself. Use HTTPS or a proxy there too.
 
 ## The first request
 
@@ -22,7 +45,7 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" https://ns1.example.net/api/v1/zones
   ([routes](#what-each-route-asks-for) with `x-acme-token`).
 - Tokens and the password are managed only from a session, not with a token.
 - The limit is 20 requests per second for each token or session. Beyond it the answer is 429, with the seconds to wait
-  in `Retry-After`.
+  in `Retry-After`. Without a credential it is for each address, or for each /56 network in IPv6.
 
 The browser uses a session instead: `POST /session` gives the cookie `__Host-udns-session`. Requests with the cookie
 that change something need the header `X-UDNS-Request: web`, which a page of another site cannot send. When a request
@@ -124,7 +147,13 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zone
 
 | What | Limit |
 |---|---|
-| body of a request | 1 MB |
+| body of a request | 1 MB; 32 KB in `POST /session` |
+| headers of a request | 16 KB |
+| time to send the headers, and the whole request | 10 and 30 seconds |
+| time for the answer | 50 seconds |
+| connection without a request | 60 seconds |
+| connections to each service | 256, and 64 of the same address, except a proxy of the list. A new one takes the place of a quiet one |
+| requests at the same time | 20 for each token, session or address |
 | requests | 20 per second for each token or session, or for each address without a credential |
 | items in a page | 1000 |
 | changes in a batch, and in a restoration | 1000 |

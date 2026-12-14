@@ -4,8 +4,6 @@ Several people may use one installation, and each one sees only the zones that a
 Accounts, permissions and tokens are the same in every server of the group. Sessions and the count of failed logins
 are of each server.
 
-`udns-server serve` does not use the accounts yet: it will with the HTTP API.
-
 ## Roles
 
 An administrator has that role in the whole server. An editor or a viewer has it in each zone, with a permission.
@@ -35,8 +33,7 @@ Up to 64 letters, digits and the characters `. _ - @ +`, beginning with a letter
 accepted, and characters that cannot be seen are not. Upper and lower case are the same: names are kept in lower case.
 A name never changes.
 
-`admin.username` follows the same rule, which is stricter than the check of the [configuration](configuration.md): the
-account of a name such as `a/b` is not created.
+`admin.username` and `admin.password` follow the same rules, which `udns-server config check` applies.
 
 ## Passwords
 
@@ -45,7 +42,7 @@ account of a name such as `a/b` is not created.
 - Not one of the common passwords that the server carries: the 7,184 with 12 characters or more among the 500,000 most
   common of the list of ten million published by Mark Burnett, as it is in
   [SecLists](https://github.com/danielmiessler/SecLists) (MIT license, in
-  `internal/auth/common_passwords.LICENSE.txt`).
+  `internal/auth/rules/common_passwords.LICENSE.txt`).
 - A password given by an administrator, or by the command line, is temporary: until it is changed, the session is good
   for nothing else. The new one has to be different.
 - Changing the password ends all the other sessions of the account, and an administrator who resets it ends all of
@@ -54,6 +51,17 @@ account of a name such as `a/b` is not created.
 
 There is no second factor: who has the password of an account has its zones, and with the one of an administrator, all
 of them. Use a password manager and a different password for each site.
+
+### When the password of an administrator is lost
+
+In the machine of any server of the group, as the user of the server:
+
+```sh
+udns-server admin reset-password alice
+```
+
+It shows a temporary password and ends the sessions of the account, with the server running or stopped. See
+[Command line](cli.md#admin-reset-password).
 
 ## Failed logins
 
@@ -106,7 +114,9 @@ The pause matters. With another load that took 40% of the processor, in pieces o
 
 The 40 MiB are of a process that has little else in memory. Go lets the memory grow to twice what is in use before it
 cleans: with 80 MB in use, the 100 logins took the container to 241 MiB of the 256, and to 183 MiB with
-`GOMEMLIMIT=160MiB`, in the same time. Set `GOMEMLIMIT` in a container that is that full.
+`GOMEMLIMIT=160MiB`, in the same time. So the server sets this limit by itself, to five eighths of the memory that the
+container, or the systemd unit, may use: 160 MiB of 256. `GOMEMLIMIT` in the environment comes first. The record
+`started` of the log has the value, in `memory_limit_bytes`.
 
 Who has some 1,500 networks can keep the queue full, and the logins of the others out. The sessions and the tokens in
 use go on, and so does DNS. Keep the HTTP port closed to who does not need it.
@@ -116,6 +126,8 @@ use go on, and so does DNS. Keep the HTTP port closed to who does not need it.
 A session ends after 30 minutes without use (`auth.session_idle`) and 24 hours after the login (`auth.session_max`).
 What a page asks for by itself is no use. It is good only in the server where it began, and ends when that server
 restarts. An account has at most 100 in each server: one more ends the one that was used the longest time ago.
+
+The last login of an account, and the last use of a token, are also of each server, and only since it started.
 
 ## Tokens
 
@@ -144,6 +156,8 @@ On a server with `sync.new_group`, `admin.username` and `admin.password` create 
 no active one. The password is temporary. Remove both keys after the first access.
 
 An account that already has that name is not changed.
+
+While there is no active administrator, the server says so in the log when it starts, and in `GET /status`.
 
 ## A group without administrators
 

@@ -113,6 +113,18 @@ JSON. Destinations with a smaller limit, such as syslog over UDP, cut records th
 `log.level` (`info` by default) filters service records only. Query and debug records are turned on and off by
 themselves, and security records are always written: when `log.service` is empty, they go to the standard output.
 
+### Requests of the API
+
+Each request has a service record, `API request`, with `client` (the address), `route` (the one of the contract, and not
+the path that came), `status`, `duration_ms` and, when there is one, `account`, `zone` and the `code` of the error. A body,
+a password, a session, a token or a cookie is never in it. The status, which each page asks for by itself, has the level
+`debug`, and an error of the server has `error`. Of the requests of one client refused in a row for being too many, only the
+first has a record.
+
+Logins, changes of passwords, accounts, permissions and tokens have a security record too, with `client` and, in `by`, the
+account. A refused login has the name that was typed only when that account exists: a password typed in the place of the
+name does not get into the log.
+
 ## Destinations
 
 Each of `log.service`, `log.query` and `log.debug` takes a list of destinations: `file`, `syslog`,

@@ -142,7 +142,7 @@ Refused:
 | `https.acme.enabled` | not with certificate files; requires `https.acme.accept_terms: true` and `https.listen` |
 | `sync.peers` | requires `sync.group_secret` |
 | `sync.group_secret_previous` | requires `sync.group_secret`, and must differ from it |
-| `admin.username`, `admin.password` | both or neither; the password must not contain the user name |
+| `admin.username`, `admin.password` | both or neither; they follow the [rules of every account](accounts.md#user-names): the password must not contain the user name, nor be a common one |
 | `auth.session_idle` | not longer than `auth.session_max` |
 | `syslog-remote` destination | requires `log.syslog.address` |
 | `backup.s3.*` | any S3 key requires `endpoint`, `bucket`, `access_key` and `secret_key` |

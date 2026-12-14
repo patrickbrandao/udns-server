@@ -1,0 +1,596 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"mime"
+	"net/http"
+	"net/url"
+	"runtime"
+	"runtime/debug"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/config"
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+const (
+	basePath = "/api/v1"
+
+	// maxBody is the limit of specs/009. maxSignIn is the one for who has no credential yet: it fits a name and a
+	// password of the longest ones, with all their characters escaped.
+	maxBody   = 1 << 20
+	maxSignIn = 32 << 10
+
+	// requestTime bounds the whole work of a request, with the reading of its body (readTime).
+	requestTime = 50 * time.Second
+)
+
+// credentials are the ones that an operation takes.
+type credentials uint8
+
+const (
+	// sessionOrToken: a token restricted to ACME challenges is not accepted.
+	sessionOrToken credentials = iota
+	sessionOnly
+	// anyCredential: also a token restricted to ACME challenges. The handler checks each set of records.
+	anyCredential
+	// noCredential: the operation is open, and a credential that comes with it is not even looked at.
+	noCredential
+)
+
+// precondition is what an operation asks of If-Match and If-None-Match.
+type precondition uint8
+
+const (
+	noVersion    precondition = iota
+	needsVersion              // If-Match
+	versionOrNew              // If-Match, or If-None-Match: * to create
+)
+
+// route is an operation of the contract.
+type route struct {
+	method string
+	// path has the names of its parameters in braces. One that begins with /zones/{zone} is of a zone: the base
+	// answers 404 for the zones that the caller does not see.
+	path string
+	// role is the least one: in the zone, or of the whole server. "" is any account.
+	role        auth.Role
+	credentials credentials
+	// temporary: open to a session whose password has to be changed.
+	temporary bool
+	// quiet: asked by the page by itself, so it does not keep the session alive.
+	quiet bool
+	// signIn: the body has a credential, so it is as protected as one.
+	signIn  bool
+	query   []string
+	version precondition
+	body    int64 // the most bytes of the body; zero for no body at all
+	handle  func(*request) (reply, error)
+
+	segments []string
+}
+
+func (t *route) write() bool { return t.method != http.MethodGet }
+
+func (t *route) ofZone() bool {
+	return t.path == "/zones/{zone}" || strings.HasPrefix(t.path, "/zones/{zone}/")
+}
+
+// request is a request on its way through the base. A handler finds in it only what was checked.
+type request struct {
+	// Never replaced: the goroutines of the database go on reading it for a while.
+	context.Context
+
+	http   *http.Request
+	route  *route
+	client client
+	// params has the values of the parameters of the path, in order.
+	params []string
+	query  url.Values
+	body   []byte
+
+	// caller and identity are zero in an operation without credentials.
+	caller   *auth.Caller
+	identity auth.Identity
+	// zone and role are the ones of an operation on a zone.
+	zone dns.Name
+	role auth.Role
+
+	// base is the version of If-Match; zero with create, which is If-None-Match: *.
+	base   store.Version
+	create bool
+}
+
+// reply is an answer without error.
+type reply struct {
+	status int // zero is 200
+	body   any // nil for none
+	// version goes in ETag, unless it is zero.
+	version store.Version
+	cookie  *http.Cookie
+}
+
+// find returns the route of a request and the values of its parameters. The path is compared as it came, without
+// any correction: a proxy and this server must not read different things in it.
+func (a *API) find(method, escapedPath string) (*route, []string, *problem) {
+	path, ok := strings.CutPrefix(escapedPath, basePath+"/")
+	parts := strings.Split(path, "/")
+	var allowed []string
+	for i := range a.routes {
+		t := &a.routes[i]
+		params, match := t.match(parts)
+		if !ok || !match {
+			continue
+		}
+		if t.method == method {
+			return t, params, nil
+		}
+		allowed = append(allowed, t.method)
+	}
+	if allowed == nil {
+		return nil, nil, newProblem("route_not_found", "The API has no such path in this version.")
+	}
+	slices.Sort(allowed)
+	p := newProblem("method_not_allowed", "This path does not take this method.")
+	p.allow = strings.Join(allowed, ", ")
+	return nil, nil, p
+}
+
+func (t *route) match(parts []string) (params []string, ok bool) {
+	if len(parts) != len(t.segments) {
+		return nil, false
+	}
+	for i, segment := range t.segments {
+		if segment[0] != '{' {
+			if parts[i] != segment {
+				return nil, false
+			}
+			continue
+		}
+		value, err := url.PathUnescape(parts[i])
+		if err != nil || value == "" {
+			return nil, false
+		}
+		params = append(params, value)
+	}
+	return params, true
+}
+
+// ServeHTTP answers a request.
+func (a *API) ServeHTTP(w http.ResponseWriter, h *http.Request) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(h.Context(), requestTime)
+	defer cancel()
+	r := &request{Context: ctx, http: h, client: clientOf(h, *a.proxies.Load())}
+	answer, quiet, err := a.protect(r) //nolint:contextcheck // a request is a context itself
+	var p *problem
+	if err != nil {
+		p = problemOf(err, r.route != nil && r.route.write())
+		// Nobody but the client knows this route: it says which credential was not good.
+		if _, ok := bearerOf(h); ok && p.code == "authentication_required" {
+			p.code, p.detail = "invalid_token", "The token is not valid."
+		}
+	}
+	status := a.write(w, r, answer, p)
+	a.counts.add(status)
+	if !quiet {
+		a.record(r, status, p, time.Since(start))
+	}
+}
+
+// protect runs serve, and turns a panic into an error: one defect does not end the process.
+func (a *API) protect(r *request) (answer reply, quiet bool, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			// The value of a panic may have anything in it. The one of the runtime has only indexes and types.
+			cause := fmt.Errorf("panic of type %T", v)
+			if e, ok := v.(runtime.Error); ok {
+				cause = fmt.Errorf("panic: %w", e)
+			}
+			a.Logger.Error("defect in a request", ulog.String("route", r.name()), ulog.Err(cause), ulog.String("stack", string(debug.Stack())))
+			answer, quiet, err = reply{}, false, cause
+		}
+	}()
+	return a.serve(r)
+}
+
+// serve checks a request, in the order of the contract, and then has it done. quiet is for a request that is not
+// worth a record.
+func (a *API) serve(r *request) (answer reply, quiet bool, err error) {
+	t, params, p := a.find(r.http.Method, r.http.URL.EscapedPath())
+	if p != nil {
+		// It costs nothing, and the contract has no other answer for it. Only its records are limited.
+		v := a.rate.begin(addressKey(r.client.address))
+		if v.done != nil {
+			v.done()
+		}
+		return reply{}, v.done == nil && !v.first, p
+	}
+	r.route, r.params = t, params
+	err = a.authenticate(r)
+
+	key := addressKey(r.client.address)
+	if r.caller != nil {
+		_, value := credentialOf(r.http)
+		key = credentialKey(value.Reveal())
+	}
+	v := a.rate.begin(key)
+	switch {
+	case v.done == nil && v.wait == 0:
+		return reply{}, !v.first, newProblem("overloaded", "Too many requests of this client are in progress.")
+	case v.done == nil:
+		p := newProblem("rate_limited", "More than 20 requests in a second.")
+		p.wait = v.wait
+		return reply{}, !v.first, p
+	}
+	defer v.done()
+	if err != nil {
+		return reply{}, false, err
+	}
+
+	for _, check := range []func(*request) error{a.authorize, readParameters, readVersion} {
+		if err := check(r); err != nil {
+			return reply{}, false, err
+		}
+	}
+	free, err := a.readBody(r)
+	if err != nil {
+		return reply{}, false, err
+	}
+	defer free()
+	answer, err = t.handle(r)
+	return answer, false, err
+}
+
+// sessionCookie has the prefix that makes the browser refuse it without Secure, or from another host.
+const sessionCookie = "__Host-udns-session"
+
+type credentialKind uint8
+
+const (
+	nothing credentialKind = iota
+	session
+	token
+)
+
+// credentialOf returns the credential of a request. A token, which somebody put there on purpose, comes before
+// the cookie, which the browser puts in everything. Another scheme in Authorization is not for this server: some
+// proxies ask for a password of their own.
+func credentialOf(h *http.Request) (credentialKind, config.Secret) {
+	if value, ok := bearerOf(h); ok {
+		return token, config.NewSecret(value)
+	}
+	cookies := h.CookiesNamed(sessionCookie)
+	switch len(cookies) {
+	case 0:
+		return nothing, config.Secret{}
+	case 1:
+		return session, config.NewSecret(cookies[0].Value)
+	}
+	// No browser sends two with this prefix: neither is worth a look.
+	return session, config.Secret{}
+}
+
+// bearerOf returns the token of Authorization, which may be empty, and whether there is one.
+func bearerOf(h *http.Request) (value string, ok bool) {
+	scheme, value, _ := strings.Cut(h.Header.Get("Authorization"), " ")
+	return strings.TrimSpace(value), strings.EqualFold(scheme, "Bearer")
+}
+
+// authenticate finds out who makes a request.
+func (a *API) authenticate(r *request) error {
+	if len(r.http.Header["Authorization"]) > 1 {
+		return malformed("The header Authorization is repeated.")
+	}
+	kind, value := credentialOf(r.http)
+	open := r.route.credentials == noCredential
+	if !r.client.secure && (r.route.signIn || !open && kind != nothing) {
+		return newProblem("insecure_connection", "Passwords, sessions and tokens are only accepted over HTTPS. "+
+			"If this one went through a network, change it.")
+	}
+	if open {
+		return nil
+	}
+	if kind == nothing {
+		return newProblem("authentication_required", "Sign in, or send a token.")
+	}
+	if ready, err := a.hasData(r); err != nil {
+		return err
+	} else if !ready {
+		return noData()
+	}
+	caller, err := a.callerOf(r, kind, value)
+	if err != nil {
+		return err
+	}
+	identity, err := caller.Identity(r)
+	if err != nil {
+		return err
+	}
+	r.caller, r.identity = caller, identity
+	return nil
+}
+
+func (a *API) callerOf(r *request, kind credentialKind, value config.Secret) (*auth.Caller, error) {
+	switch {
+	case kind == token:
+		return a.Auth.Token(r, value, store.SourceAPI)
+	case r.route.quiet:
+		return a.Auth.PeekSession(r, value)
+	}
+	return a.Auth.Session(r, value)
+}
+
+// noData is the answer of a server that waits for its first copy of the data.
+func noData() *problem {
+	p := newProblem("not_ready", "This server has no data yet: it waits for the first copy from the other servers of the group.")
+	p.wait = 10 * time.Second
+	return p
+}
+
+// authorize checks whether who makes the request may do it.
+func (a *API) authorize(r *request) error {
+	t := r.route
+	// The session of a browser goes also in what another site makes it send. That site cannot add this header.
+	if t.write() && (t.credentials == noCredential || r.identity.Session) && !slices.Equal(r.http.Header["X-Udns-Request"], []string{"web"}) {
+		return newProblem("forged_request", "A change from a page needs the header X-UDNS-Request: web.")
+	}
+	if t.credentials == noCredential {
+		return nil
+	}
+	if r.identity.Session && r.identity.Account.MustChangePassword && !t.temporary {
+		return auth.ErrPasswordChange
+	}
+	if t.credentials == sessionOnly && !r.identity.Session || t.credentials != anyCredential && r.identity.ACMEOnly {
+		return newProblem("credential_not_accepted", "This needs a session, or a token without restriction to ACME challenges.")
+	}
+	if t.ofZone() {
+		return a.findZone(r)
+	}
+	// Each one sees the list of its own zones: anybody who signed in has the role of viewer, for that.
+	if t.role == "" || t.role == auth.Viewer {
+		return nil
+	}
+	return r.caller.Check(r, auth.Request{Action: auth.ManageServer})
+}
+
+// findZone finds the zone of the path, which is the first parameter. One that does not exist, one that the caller
+// does not see and what could not be the name of one have the same answer, also when the role would not be enough.
+func (a *API) findZone(r *request) error {
+	zone, err := dns.ParseName(r.params[0])
+	if err != nil {
+		return notFound()
+	}
+	role, err := r.caller.Role(r, zone)
+	if err != nil {
+		return err
+	}
+	if role == "" {
+		return notFound()
+	}
+	if _, err := a.Store.Item(r, store.ZoneKey(zone)); err != nil {
+		return err
+	}
+	if !role.AtLeast(r.route.role) {
+		return newProblem("forbidden", "Your role in this zone does not allow this.")
+	}
+	r.zone, r.role = zone.Lower(), role
+	return nil
+}
+
+// readParameters reads the query. What is not in the contract is refused, so that a mistake in the name of a filter
+// does not pass for a list without it.
+func readParameters(r *request) error {
+	query, err := url.ParseQuery(r.http.URL.RawQuery)
+	if err != nil {
+		return malformed("The parameters of the address cannot be read.")
+	}
+	for name, values := range query {
+		if !slices.Contains(r.route.query, name) {
+			if len(r.route.query) == 0 {
+				return malformed("This path takes no parameters in the address.")
+			}
+			return malformed("There is an unknown parameter in the address. This path takes: " + strings.Join(r.route.query, ", ") + ".")
+		}
+		if len(values) > 1 {
+			return malformed("The parameter " + name + " is repeated.")
+		}
+	}
+	r.query = query
+	return nil
+}
+
+// readVersion reads If-Match and If-None-Match.
+func readVersion(r *request) error {
+	match, none := r.http.Header["If-Match"], r.http.Header["If-None-Match"]
+	if r.route.version == noVersion {
+		return nil
+	}
+	if r.route.version == versionOrNew && len(none) > 0 {
+		if len(match) > 0 || len(none) > 1 || strings.TrimSpace(none[0]) != "*" {
+			return malformed("If-None-Match must be *, and without If-Match.")
+		}
+		r.create = true
+		return nil
+	}
+	if len(match) == 0 {
+		return newProblem("version_required", "Send the version that you read in If-Match.")
+	}
+	text, ok := unquote(match[0])
+	if len(match) > 1 || !ok {
+		return malformed("If-Match must be one version, in quotes.")
+	}
+	base, err := store.ParseVersion(text)
+	if err != nil || base.IsZero() {
+		// A version of something else, such as another server: it is of no item. Never zero, which creates.
+		base = store.Version{Server: math.MaxUint64}
+	}
+	r.base = base
+	return nil
+}
+
+// unquote returns the text of an entity tag of the contract.
+func unquote(tag string) (string, bool) {
+	tag = strings.TrimSpace(tag)
+	if len(tag) < 3 || len(tag) > 66 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return "", false
+	}
+	text := tag[1 : len(tag)-1]
+	return text, strings.IndexFunc(text, func(c rune) bool {
+		return (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '-' && c != '_'
+	}) < 0
+}
+
+// readBody reads the body, if the route has one. free gives back the memory that it takes.
+func (a *API) readBody(r *request) (free func(), err error) {
+	limit, length := r.route.body, r.http.ContentLength
+	if limit == 0 {
+		if length != 0 {
+			return nil, malformed("This request has no body.")
+		}
+		return func() {}, nil
+	}
+	kind, params, err := mime.ParseMediaType(r.http.Header.Get("Content-Type"))
+	charset, encodings := params["charset"], r.http.Header["Content-Encoding"]
+	if err != nil || len(r.http.Header["Content-Type"]) > 1 || kind != "application/json" ||
+		charset != "" && !strings.EqualFold(charset, "utf-8") || len(encodings) > 0 {
+		return nil, newProblem("unsupported_media_type", "Send the body as application/json, in UTF-8 and without compression.")
+	}
+	tooLarge := newProblem("body_too_large", fmt.Sprintf("The body has more than %d KB.", limit>>10))
+	if length > limit {
+		return nil, tooLarge
+	}
+	if length < 0 {
+		length = limit // it does not say
+	}
+	bodies := &a.bodies
+	if r.caller == nil {
+		bodies = &a.anonymous
+	}
+	free = bodies.take(length)
+	if free == nil {
+		return nil, newProblem("overloaded", "Too many requests are waiting. Try again in a few seconds.")
+	}
+	var data bytes.Buffer
+	if _, err := io.Copy(&data, io.LimitReader(r.http.Body, limit+1)); err != nil {
+		free()
+		return nil, malformed("The body did not arrive whole, or in time.")
+	}
+	if int64(data.Len()) > limit {
+		free()
+		return nil, tooLarge
+	}
+	r.body = data.Bytes()
+	return free, nil
+}
+
+// headers are the ones of every answer. Nothing of the API is to be kept, shown as a page or used by another site.
+var headers = map[string]string{
+	"Cache-Control":                "no-store",
+	"Content-Security-Policy":      "default-src 'none'; frame-ancestors 'none'",
+	"Cross-Origin-Resource-Policy": "same-origin",
+	"Referrer-Policy":              "no-referrer",
+	"X-Content-Type-Options":       "nosniff",
+	"X-Frame-Options":              "DENY",
+}
+
+// write writes an answer, or a problem when there is one, and returns its status.
+func (a *API) write(w http.ResponseWriter, r *request, answer reply, p *problem) int {
+	header, status, body, kind := w.Header(), answer.status, answer.body, "application/json"
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if p != nil {
+		status, body, kind = statuses[p.code], p.body(), "application/problem+json"
+		if p.allow != "" {
+			header.Set("Allow", p.allow)
+		}
+		switch status {
+		case http.StatusUnauthorized:
+			header.Set("WWW-Authenticate", "Bearer")
+		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			seconds := int(math.Ceil(p.wait.Seconds()))
+			header.Set("Retry-After", strconv.Itoa(min(max(seconds, 1), 3600)))
+		}
+	}
+	var data []byte
+	if raw, ok := body.([]byte); ok {
+		data = raw
+	} else if body != nil {
+		var err error
+		if data, err = json.Marshal(body); err != nil {
+			a.Logger.Error("an answer could not be written", ulog.Err(err))
+			status, kind = http.StatusInternalServerError, "application/problem+json"
+			data = []byte(`{"type":"about:blank","title":"Internal Server Error","status":500,"code":"internal_error","detail":"The server failed."}`)
+			answer = reply{}
+		}
+	}
+	for name, value := range headers {
+		header.Set(name, value)
+	}
+	if answer.cookie != nil {
+		http.SetCookie(w, answer.cookie)
+	}
+	if !answer.version.IsZero() {
+		header.Set("ETag", strconv.Quote(answer.version.String()))
+	}
+	// A body that was not read is not waited for either.
+	if r.http.ProtoMajor == 1 && r.http.ContentLength != 0 && r.body == nil {
+		header.Set("Connection", "close")
+		// Otherwise, net/http would read some of it after the answer, for as long as the client takes to send it.
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	}
+	if body != nil {
+		header.Set("Content-Type", kind)
+		header.Set("Content-Length", strconv.Itoa(len(data)))
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(data) // nobody is there to be told
+	return status
+}
+
+// name returns the operation of a request, without the values that are in its path: in a path that is wrong they
+// may be anything, also a token.
+func (r *request) name() string {
+	if r.route == nil {
+		return ""
+	}
+	return r.route.method + " " + basePath + r.route.path
+}
+
+// record writes the record of a request (specs/014).
+func (a *API) record(r *request, status int, p *problem, took time.Duration) {
+	fields := []ulog.Field{
+		ulog.IP("client", r.client.address), ulog.String("route", r.name()), ulog.Int("status", status),
+		ulog.Duration("duration_ms", took),
+	}
+	if r.identity.Account.Name != "" {
+		fields = append(fields, ulog.String("account", r.identity.Account.Name))
+	}
+	if !r.zone.IsRoot() {
+		fields = append(fields, ulog.String("zone", nameText(r.zone)))
+	}
+	level := ulog.LevelInfo
+	if p != nil {
+		fields = append(fields, ulog.String("code", p.code))
+		if status >= http.StatusInternalServerError && p.cause != nil && !errors.Is(p.cause, context.Canceled) {
+			level = ulog.LevelError
+			fields = append(fields, ulog.Err(p.cause))
+		}
+	} else if r.route.quiet {
+		level = ulog.LevelDebug // every page asks for it every few seconds
+	}
+	a.Logger.Log(ulog.TypeService, level, "API request", fields...)
+}

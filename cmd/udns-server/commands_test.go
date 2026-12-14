@@ -137,7 +137,7 @@ func TestConfigCheckWarnings(t *testing.T) {
 	if code := e.run("config", "check"); code != exitOK {
 		t.Fatalf("exit code %d, stderr %q", code, e.stderr.String())
 	}
-	if !strings.Contains(e.stdout.String(), "\nWarnings:\n  backup.key is not set") {
+	if out := e.stdout.String(); !strings.Contains(out, "\nWarnings:\n  ") || !strings.Contains(out, "\n  backup.key is not set") {
 		t.Errorf("warnings missing:\n%s", e.stdout.String())
 	}
 }

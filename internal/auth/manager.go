@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/auth/rules"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -17,12 +18,23 @@ import (
 type Options struct {
 	SessionIdle time.Duration // auth.session_idle; 30 minutes
 	SessionMax  time.Duration // auth.session_max; 24 hours
+	// Hash replaces Argon2id, which is nil. Only for the tests of other packages, which check hundreds of passwords.
+	Hash func(password, salt []byte) []byte
+}
+
+// Store is what this package uses of store.Store.
+type Store interface {
+	Item(ctx context.Context, k store.Key) (store.Item, error)
+	Items(ctx context.Context, q store.Query) ([]store.Item, error)
+	Private(ctx context.Context, k store.Key) (store.Private, error)
+	Commit(ctx context.Context, e store.Edit) (store.Result, error)
+	Subscribe() *store.Subscription
 }
 
 // Manager has the accounts of a store and the sessions of this server. Its methods may be called
 // concurrently.
 type Manager struct {
-	store    *store.Store
+	store    Store
 	reader   *reader
 	options  Options
 	limiter  *limiter
@@ -40,9 +52,15 @@ type Manager struct {
 }
 
 // New returns a Manager. The caller must call its Close, before the one of the store.
-func New(s *store.Store, o Options) *Manager { return newManager(s, o, time.Now, argon2id) }
+func New(s Store, o Options) *Manager {
+	derive := argon2id
+	if o.Hash != nil {
+		derive = func(password, salt []byte, _ params) []byte { return o.Hash(password, salt) }
+	}
+	return newManager(s, o, time.Now, derive)
+}
 
-func newManager(s *store.Store, o Options, now func() time.Time, derive kdf) *Manager {
+func newManager(s Store, o Options, now func() time.Time, derive kdf) *Manager {
 	if o.SessionIdle <= 0 {
 		o.SessionIdle = 30 * time.Minute
 	}
@@ -97,7 +115,7 @@ type Session struct {
 //   - *WaitError and ErrBusy: nothing was checked, and the account was not looked up either;
 //   - the one of ctx, or of the store.
 func (m *Manager) Login(ctx context.Context, username string, password config.Secret, address netip.Addr) (Session, error) {
-	name := accountName(username)
+	name := rules.Fold(username)
 	a, err := m.checkPassword(ctx, name, password, address)
 	if err != nil {
 		return Session{}, err
@@ -124,7 +142,8 @@ func (m *Manager) Login(ctx context.Context, username string, password config.Se
 		delete(m.sessions.live, oldest)
 	}
 	m.sessions.live[digestOf(value)] = s
-	return Session{Value: value, Account: a.Account, Expires: now.Add(m.options.SessionMax)}, nil
+	a.used.set(now)
+	return Session{Value: value, Account: a.public(), Expires: now.Add(m.options.SessionMax)}, nil
 }
 
 // checkPassword returns the account if the password is the right one. Every failure counts.
@@ -136,7 +155,7 @@ func (m *Manager) checkPassword(ctx context.Context, name string, password confi
 	failed := false
 	defer func() { attempt.end(failed) }()
 
-	if len(password.Reveal()) > maxPassword*4 { // in bytes: it is of no account, and would only take time
+	if len(password.Reveal()) > rules.MaxPassword*4 { // in bytes: it is of no account, and would only take time
 		password = config.Secret{}
 	}
 	var before *account
@@ -271,6 +290,7 @@ func (m *Manager) Token(ctx context.Context, value config.Secret, source store.S
 	if err != nil {
 		return nil, err
 	}
+	d.tokens[id].used.set(m.now())
 	return &Caller{manager: m, source: source, author: g.account.Name, resolve: resolve}, nil
 }
 

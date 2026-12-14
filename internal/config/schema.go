@@ -9,7 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
+
+	"github.com/patrickbrandao/udns-server/internal/auth/rules"
 )
 
 // Profile selects the defaults that differ between a host installation and the
@@ -282,20 +283,20 @@ func checkGroupSecret(s string) error {
 // when the account is created.
 func checkPassword(s string) error {
 	n := len([]rune(s))
-	if n < 12 || n > 128 {
-		return fmt.Errorf("the password has %d characters; it must have from 12 to 128", n)
+	if n < rules.MinPassword || n > rules.MaxPassword {
+		return fmt.Errorf("the password has %d characters; it must have from %d to %d", n, rules.MinPassword, rules.MaxPassword)
 	}
 	return nil
 }
 
+// checkUsername applies the rule of every account, so that the first administrator of a valid configuration
+// can always be created.
 func checkUsername(s string) (string, error) {
-	if len([]rune(s)) > 64 {
-		return "", errors.New("invalid user name: it has more than 64 characters")
+	if s == "" {
+		return s, nil
 	}
-	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return "", errors.New("invalid user name: it contains spaces or control characters")
-		}
+	if err := rules.AccountName(strings.ToLower(s)); err != nil {
+		return "", fmt.Errorf("invalid user name: %w", err)
 	}
 	return s, nil
 }
