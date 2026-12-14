@@ -17,8 +17,8 @@ reads) and `newcomer` (first access, must change the password). All use the pass
 nothing outside the prototype.
 
 **Prototype controls**, in the yellow notice, bring up what a real server shows only now and then: slow or failing
-answers, empty lists, a delayed or isolated server, somebody else changing the same records before your next save, the
-end of the DNSSEC waiting periods and the end of your session.
+answers, empty lists, a delayed or isolated server, somebody else changing the same records before your next save, an
+answer that is lost after the change is made, the end of the DNSSEC waiting periods and the end of your session.
 
 ## Screens
 
@@ -48,8 +48,10 @@ with the keyboard.
 The notices, and the bar of pending changes at the bottom, stay on the screen when the page scrolls, as long as they
 leave to the page at least 40% of the height of the screen, and never less than 192 pixels (more with larger letters).
 When they would leave less, as on a small phone with several notices and a change that waits, or on a page enlarged to
-400%, they scroll with the page: the notices are at its top and the bar is at its end. There the bar, and the review of
-the changes before they are saved, say in one line that the server is isolated or that its data is late.
+400%, they scroll with the page: the notices are at its top and the bar is at its end. There the bar says in one line
+that the server is isolated or that its data is late. The review of the changes before they are saved, which covers the
+notices on a narrow screen, always says it. A notice that comes while you have something open in the others is brought
+to the screen.
 
 ### When something goes wrong
 
@@ -58,9 +60,19 @@ answer that is not what the interface asked for, such as the page of a proxy or 
 longer than 1000 characters is cut, and of a long list of errors only the first 100 appear, with how many are left. When
 the server refuses because there were too many requests, the message says when to try again, if the server told it.
 
-When the server accepts a change and its answer cannot be read, the page says that the change may have been made, and not
-that it was not: reload the page to see what is there before you try again. The secret of an API token or of a TSIG key
-created in that way is lost. Remove the token or the key, if it is there, and create another one.
+A change may be made although its answer never comes: the connection falls, a proxy answers that the server did not (502
+or 504), or what comes cannot be read. Then the page says that it may have been done, and not that it was or that it was
+not. Only an error of the API itself, or a browser without any connection, says that nothing was done. What you typed
+stays, and you do not have to reload the page:
+
+- **Try again.** The server refuses a change to something that is not as you read it, so what was already done is not
+  done over what is there. Records that are already as you sent them leave the pending changes, and the page says that
+  they were already saved. If somebody else changed them meanwhile, you see both values.
+- **Read what is there now**, where the page offers it, or close the question: the page reads it again.
+- A zone or an account that was created is refused as one that already exists. Of several reverse zones, the page says
+  which ones were created, which one may have been and how many were not sent, and goes on from there.
+- The secret of an API token or of a TSIG key created in that way is lost. Remove the token or the key, if it is on the
+  list, and create another one.
 
 If a page cannot be shown at all, the menu, the notices and the pending changes of the zone stay, and **Try again**
 draws it once more.
@@ -95,7 +107,7 @@ deletion are not asked about.
 Changes wait on the screen, marked in the list, until you press **Save changes**. All of them are saved as one batch, or
 none is. If somebody changed the same records after you read them, nothing is saved and each conflict shows your value
 beside the current one: keep the current value, use yours or edit it. The pending changes of a zone stay while you move
-between its sections.
+between its sections. When a save ends without an answer, see [When something goes wrong](#when-something-goes-wrong).
 
 A name without a final dot is inside the zone, as in zone files. The form shows the full name that it means.
 
@@ -146,8 +158,10 @@ also follows the main flows, with some of their errors. It fails on:
 - a content security policy violation, a console error or a request to another origin;
 - an accessibility violation found by axe-core, including color contrast, or a control smaller than 24 by 24 pixels;
 - horizontal scrolling;
-- notices and a bar of pending changes that leave the screen when there is room for them, or that stay when there is not,
-  tried on eight screens from 320 by 200 to 360 by 800 pixels, or a message in the corner over that bar;
+- notices and a bar of pending changes that leave the screen when there is room for them, or that stay when there is
+  not, tried on eight screens from 320 by 200 to 360 by 800 pixels, or a message in the corner over that bar;
+- a review of the changes that does not show the state of the server, tried on seven screens from 360 by 400 to 1280 by
+  800 pixels, or a new notice that comes out of the screen because another one is open;
 - a control that the Tab key does not reach, whose focus cannot be seen, or that something covers while it has it;
 - a time without UTC beside it;
 - an action that is missing for who has it, or that the API would refuse to who sees it;
@@ -182,16 +196,19 @@ is an error of types, or of lint in a template or when it is added to a string. 
 
 `raw` gives the type `Raw`, which is neither a string nor something that React draws. A variable, another name in the
 import, `.trim()`, a condition or a sum do not change that: each of them is refused by the types or by ESLint.
-`JSON.stringify` and `String.raw` of a value with such a text in it give `Raw` too, `Object.values` and `Object.entries`
-keep the type of what is inside, and ESLint refuses `String` handed to another function, as in `map(String)`, and the
-windows of the browser, as `alert`. `exact` gives a string, which nothing keeps off the page, so only the files listed
-in `web/eslint.config.js` may import it. `web/src/forms.test.ts` has the forms that are refused and the ones that are
-accepted.
+`JSON.stringify` and `String.raw` of a value with such a text in it give `Raw` too, `Object.values` and
+`Object.entries` keep the type of what is inside, and ESLint refuses `String` written as an argument of another
+function, as in `map(String)`, or given another name with `const`, and the windows of the browser, as `alert`. `exact`
+gives a string, which nothing keeps off the page, so only the files listed in `web/eslint.config.js` may import it.
+`web/src/forms.test.ts` has the forms that are refused and the ones that are accepted.
 
 These rules find mistakes; they do not stop who goes around them on purpose. Nothing refuses a text that goes through:
 
 - a type assertion, or a value of type `any` or `unknown`, also as JSON: `JSON.stringify(x as unknown)` is a string;
 - `String` called in another way, as `String.call(null, name)` or `globalThis.String(name)`;
+- `String` handed on in another way than by its name alone: in a condition, as `map(on ? String : String)`, with a
+  type assertion, as `map(String as (value: unknown) => string)`, as a property of an object, as `{ text: String }`,
+  or as the default value of a parameter, as `(text = String) => text(name)`;
 - a function of the language or of a library that takes any value and gives a string, as `Array.prototype.join.call`,
   or that shows it outside the page, as `console.log`.
 
@@ -206,8 +223,11 @@ of running it as code: `eval` and `new Function`.
 The type of an answer is only a promise until somebody checks it. `web/src/api/shapes.ts` has one check for each type of
 `web/src/api/types.ts`, and it is the only place that has them. Every function of `web/src/api/client.ts` names the
 check of its answer. One that does not pass it, such as `null`, a list without `items` or an empty answer where a list
-is expected, becomes the error `foreign_answer`, which the page shows like any other, or `unreadable_result` when it
-answers a change that the server accepted. A request that is not a `GET` and changes nothing says so with `harmless`.
+is expected, becomes the error `foreign_answer`. A request that is not a `GET` and changes nothing says so with
+`harmless`; every other one is a change, and its error says in `uncertain` whether it may have been made. That is so for
+every answer that is not a problem of the API: no answer, 502 and 504, and an error without a `code`. A page shows the
+error of a change with `<ChangeError>`, which needs to know how to find out what became of it, and
+`web/src/changes.test.tsx` tries every change of `client.ts` without an answer: a new one fails there until it is added.
 The compiler refuses a check that forgets a field. An instant is accepted only as RFC 3339 writes it, with its time
 zone, as in `2026-12-13T10:00:00Z` or `2026-12-13T07:00:00.5-03:00`, whatever else the browser would understand. What
 the interface does not know, besides the fields that it needs, is ignored.

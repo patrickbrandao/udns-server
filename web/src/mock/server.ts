@@ -852,11 +852,23 @@ function answer(path: string, init: RequestInit): Response {
   }
 }
 
+/** Neither a reading, nor a session, nor the plan of a restoration. */
+function isChange(path: string, { method = "GET", body }: RequestInit): boolean {
+  if (method === "GET" || path.endsWith("/session")) return false;
+  return !(typeof body === "string" && body.includes('"dry_run":true'));
+}
+
 export const simulatedTransport: Transport = async (path, init) => {
   const delay = scenario.get().responses === "slow" ? 4000 : latency;
   if (delay > 0) {
     await new Promise((resolve) => setTimeout(resolve, delay));
   }
   init.signal?.throwIfAborted();
-  return answer(path, init);
+  const response = answer(path, init);
+  if (response.ok && scenario.get().loseNext && isChange(path, init)) {
+    scenario.set({ loseNext: false });
+    // What `fetch` says when the connection falls.
+    throw new TypeError("Failed to fetch");
+  }
+  return response;
 };

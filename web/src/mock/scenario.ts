@@ -6,9 +6,16 @@ export interface Scenario {
   server: SyncState;
   /** The next save finds that somebody else changed the same records. */
   conflictNext: boolean;
+  /** The next change is made, and its answer never comes. */
+  loseNext: boolean;
 }
 
-const initial: Scenario = { responses: "normal", server: "synchronized", conflictNext: false };
+const initial: Scenario = {
+  responses: "normal",
+  server: "synchronized",
+  conflictNext: false,
+  loseNext: false,
+};
 
 let current = initial;
 const listeners = new Set<() => void>();

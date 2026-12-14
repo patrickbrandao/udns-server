@@ -173,7 +173,7 @@ async function codeOf(run: () => Promise<unknown>, answer: Response) {
 }
 
 /** An answer that the pages do not get, to a reading or to a change. */
-const unread = /^(foreign_answer|unreadable_result)$/;
+const unread = /^foreign_answer$/;
 
 type Step = string | number;
 
@@ -211,6 +211,11 @@ const notInstants = [
   "2026-12-13 10:00:00Z",
   "2026-12-13T10:00:00+0300",
   "2026-12-13T10:00:00+24:00",
+  "2026-12-13T10:00:00+03:60",
+  "2026-12-13T10:00:00+03:75",
+  "2026-12-13T10:00:00-03:99",
+  "2026-12-13t10:00:00Z",
+  "2026-12-13T10:00:00z",
   "2026-12-13T10:00:00.Z",
   "2026-12-13T24:00:00Z",
   "2026-12-13T10:00:60Z",
@@ -296,7 +301,7 @@ describe("the answer of every operation", () => {
     for (const [role, code] of [
       ["viewer", undefined],
       ["editor", undefined],
-      ["administrator", "unreadable_result"],
+      ["administrator", "foreign_answer"],
     ]) {
       expect(await codeOf(run, Response.json(altered(right, ["role"], role)))).toBe(code);
     }

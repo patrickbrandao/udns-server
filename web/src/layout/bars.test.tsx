@@ -101,6 +101,42 @@ describe("the notices and the pending changes", () => {
     expect(stay()).toBe(false);
   });
 
+  it("scroll to a notice that comes while what was opened hides it", async () => {
+    const { revealNotice } = await import("./bars");
+    const { container } = render(
+      <div className="notices">
+        <p id="line" />
+      </div>,
+    );
+    const [frame, line] = [".notices", "#line"].map((s) => container.querySelector(s)) as [
+      HTMLElement,
+      HTMLElement,
+    ];
+    const place = (element: HTMLElement, top: number, height: number) => {
+      element.getBoundingClientRect = () => ({ top, bottom: top + height }) as DOMRect;
+    };
+    const size = { clientHeight: 200, scrollHeight: 500, clientTop: 1 };
+    for (const name of Object.keys(size) as (keyof typeof size)[]) {
+      vi.spyOn(frame, name, "get").mockImplementation(() => size[name]);
+    }
+    place(frame, 10, 202);
+    const after = (top: number, height: number) => {
+      frame.scrollTop = 100;
+      place(line, top, height);
+      revealNotice(line);
+      return frame.scrollTop;
+    };
+    // The frame shows from 11 to 211.
+    expect(after(171, 40)).toBe(100);
+    expect(after(231, 40)).toBe(160);
+    expect(after(11, 40)).toBe(100);
+    expect(after(-9, 40)).toBe(80);
+    // Longer than the frame: its start.
+    expect(after(61, 400)).toBe(150);
+    size.scrollHeight = 200;
+    expect(after(231, 40)).toBe(100);
+  });
+
   it("follow the height of a message, which takes nothing from them", async () => {
     await draw();
     resize({ message: 60 });

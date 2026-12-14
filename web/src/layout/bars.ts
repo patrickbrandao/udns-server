@@ -73,3 +73,19 @@ export const followNotices = follow("notices");
 export const followPending = follow("pending");
 /** The message in the corner, which goes above the bar. */
 export const followMessage = follow("message");
+
+/**
+ * Scrolls the notices to one of them that has just come, when it is out of their part of the
+ * screen: only what somebody opened makes them longer than it. The page itself does not move.
+ */
+export function revealNotice(element: HTMLElement): void {
+  const frame = element.closest<HTMLElement>(".notices");
+  if (frame === null || frame.scrollHeight <= frame.clientHeight) return;
+  const { top, bottom } = element.getBoundingClientRect();
+  const start = frame.getBoundingClientRect().top + frame.clientTop;
+  const below = bottom - (start + frame.clientHeight);
+  const above = top - start;
+  // The start of one that does not fit, and nothing when it is already there.
+  if (above < 0) frame.scrollTop += above;
+  else if (below > 0) frame.scrollTop += Math.min(below, above);
+}

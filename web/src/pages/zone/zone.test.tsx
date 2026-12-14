@@ -76,14 +76,16 @@ describe("records", () => {
     expect(screen.queryByRole("button", { name: "Edit status CNAME" })).toBeNull();
   });
 
+  // Only the sets that it needs: each step draws the whole list and looks for names in all of it,
+  // which with every set of the zone takes more than half of the time.
   it("shows the current value beside the typed one when somebody else saved first", async () => {
-    const { user } = await renderAs("editor", "/zones/example.net");
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
     await user.click(await button("Edit www A"));
     let dialog = await inDialog();
     await user.clear(dialog.getByLabelText("TTL"));
-    await user.type(dialog.getByLabelText("TTL"), "120");
+    await paste(user, dialog.getByLabelText("TTL"), "120");
     await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
-    await user.click(await button("Delete docs CNAME"));
+    await user.click(await button("Delete www AAAA"));
     scenario.set({ conflictNext: true });
     await user.click(await button("Save changes"));
 
@@ -95,7 +97,7 @@ describe("records", () => {
     expect(theirs.getByText(/TTL 900/)).toBeDefined();
     expect(await seriousViolations(screen.getByRole("dialog"))).toEqual([]);
 
-    await user.click(dialog.getByRole("button", { name: "Keep the current value of docs CNAME" }));
+    await user.click(dialog.getByRole("button", { name: "Keep the current value of www AAAA" }));
     await user.click(mine.getByRole("button", { name: "Edit your value of www A" }));
     dialog = await inDialog("Edit www A");
     expect(dialog.getByText(/saved by admin/)).toBeDefined();
@@ -104,6 +106,148 @@ describe("records", () => {
     dialog = await inDialog("Review pending changes");
     await user.click(dialog.getByRole("button", { name: "Save 1 change" }));
     expect(await screen.findByText("1 change saved.")).toBeDefined();
+  });
+
+  /** Deletes www AAAA and gives www A another TTL, and saves them with the answer lost. */
+  async function saveWithoutAnswer() {
+    const { user, router } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Delete www AAAA"));
+    await user.click(await button("Edit www A"));
+    const form = await inDialog();
+    await user.clear(form.getByLabelText("TTL"));
+    await paste(user, form.getByLabelText("TTL"), "120");
+    await user.click(form.getByRole("button", { name: "Add to pending changes" }));
+    scenario.set({ loseNext: true });
+    await user.click(await button("Save changes"));
+    const review = await inDialog("Review pending changes");
+    await review.findByText("The changes may have been saved");
+    return { user, router, review };
+  }
+  const { signal } = new AbortController();
+  const stored = async (type: string, name = "www") =>
+    (await api.rrsets("example.net", { name, type }, null, signal)).items[0];
+  /** What somebody else saves meanwhile. */
+  const interfere = async (type: string, ttl: number) => {
+    const set = await stored(type);
+    const version = set?.version ?? null;
+    const records = [raw(type === "A" ? "192.0.2.77" : "2001:db8::77")];
+    await api.saveBatch("example.net", [
+      { op: "put", name: raw("www"), type, version, ttl, records },
+    ]);
+  };
+
+  it("says that the changes were already saved when they are sent again", async () => {
+    const { user, review } = await saveWithoutAnswer();
+    const version = (await stored("A"))?.version;
+    await user.click(review.getByRole("button", { name: "Save 2 changes" }));
+    await screen.findByText("They were already saved.");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Pending changes" })).toBeNull();
+    expect((await stored("A"))?.version).toBe(version);
+  });
+
+  it("does not save over what somebody else did after an attempt without an answer", async () => {
+    const { user, review } = await saveWithoutAnswer();
+    await interfere("A", 777);
+    await user.click(review.getByRole("button", { name: "Save 2 changes" }));
+    // One of them is as it was sent: only the other one needs a decision.
+    await review.findByText("1 change was already saved");
+    expect(
+      review.getByText("Nothing was saved now: the same records changed after you read them"),
+    ).toBeDefined();
+    expect(review.getByText(/It may have been your earlier attempt/)).toBeDefined();
+    expect(review.queryByText(/somebody changed the same/)).toBeNull();
+    const mine = within(review.getByRole("region", { name: "Your value of www A" }));
+    const theirs = within(review.getByRole("region", { name: "Current value of www A" }));
+    expect(mine.getByText(/TTL 120/)).toBeDefined();
+    expect(theirs.getByText(/TTL 777/)).toBeDefined();
+    expect((await stored("A"))?.ttl).toBe(777);
+    await user.click(mine.getByRole("button", { name: "Use your value of www A" }));
+    await user.click(review.getByRole("button", { name: "Save 1 change" }));
+    await screen.findByText("1 change saved.");
+    expect((await stored("A"))?.ttl).toBe(120);
+  });
+
+  it("does not delete again what somebody else made after an attempt without an answer", async () => {
+    const { user, review } = await saveWithoutAnswer();
+    await interfere("AAAA", 777);
+    await user.click(review.getByRole("button", { name: "Save 2 changes" }));
+    await review.findByText("One change needs a decision. Your values are kept.");
+    expect((await stored("AAAA"))?.ttl).toBe(777);
+  });
+
+  it("keeps pending what was added after an attempt without an answer", async () => {
+    const { user, review } = await saveWithoutAnswer();
+    await user.click(review.getByRole("button", { name: "Close" }));
+    await user.clear(screen.getByLabelText("Name"));
+    await user.click(await button("Delete docs CNAME"));
+    await user.click(await button("Save changes"));
+    const again = await inDialog("Review pending changes");
+    await again.findByText("2 changes were already saved");
+    expect(again.getByText("What is below was not saved yet.")).toBeDefined();
+    expect(await stored("CNAME", "docs")).toBeDefined();
+    await user.click(again.getByRole("button", { name: "Save 1 change" }));
+    await screen.findByText("1 change saved.");
+    expect(await stored("CNAME", "docs")).toBeUndefined();
+  });
+
+  it("remembers an attempt without an answer in the other sections, and when the next one fails", async () => {
+    const { user, review } = await saveWithoutAnswer();
+    await user.click(review.getByRole("button", { name: "Close" }));
+    await user.click(screen.getByRole("link", { name: "History" }));
+    await user.click(await screen.findByRole("link", { name: "Records (2 pending)" }));
+    scenario.set({ responses: "failing" });
+    await user.click(await button("Save changes"));
+    const again = await inDialog("Review pending changes");
+    await again.findByText(
+      "Nothing was saved now, but the attempt before may have saved the changes",
+    );
+    expect(again.getByText("The server could not read its database.")).toBeDefined();
+    scenario.set({ responses: "normal" });
+    await user.click(again.getByRole("button", { name: "Save 2 changes" }));
+    await screen.findByText("They were already saved.");
+  });
+
+  it("knows its own SOA record, where the server writes another serial", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?type=SOA");
+    await user.click(await button("Edit @ SOA"));
+    const form = await inDialog();
+    await user.clear(form.getByLabelText("Refresh"));
+    await paste(user, form.getByLabelText("Refresh"), "1234");
+    await user.click(form.getByRole("button", { name: "Add to pending changes" }));
+    const { transport } = transportModule;
+    // A server that has already another serial, whatever the clock says.
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (response.status !== 412) return response;
+      const text = (await response.text()).replace(/(?<=hostmaster\S+ )\d+/, "4000000000");
+      return new Response(text, { status: 412 });
+    });
+    scenario.set({ loseNext: true });
+    await user.click(await button("Save changes"));
+    const review = await inDialog("Review pending changes");
+    await user.click(await review.findByRole("button", { name: "Save 1 change" }));
+    await screen.findByText("The change was already saved.");
+  });
+
+  it("shows every reason of a refusal, also when two of them are the same", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Delete www AAAA"));
+    const complaints = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { transport } = transportModule;
+    const same = { field: null, detail: "The same reason." };
+    const errors = [0, 0, null, null].map((index) => ({ ...same, index }));
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) =>
+      path.endsWith("/batches")
+        ? Promise.resolve(
+            Response.json({ title: "Invalid", code: "invalid_zone", errors }, { status: 422 }),
+          )
+        : transport(path, init),
+    );
+    await user.click(await button("Save changes"));
+    const review = await inDialog("Review pending changes");
+    expect(await review.findAllByText("The same reason.")).toHaveLength(4);
+    expect(complaints).not.toHaveBeenCalled();
   });
 
   it("keeps the changes when the zone would not be valid, and says which one is wrong", async () => {
@@ -234,15 +378,21 @@ describe("records", () => {
     vi.spyOn(transportModule, "transport").mockImplementation((path, init) =>
       path.endsWith("/batches")
         ? Promise.resolve(
-            new Response(JSON.stringify({ title: "Changed", detail: "It changed meanwhile." }), {
-              status: 412,
-            }),
+            new Response(
+              JSON.stringify({
+                title: "Changed",
+                code: "version_conflict",
+                detail: "It changed meanwhile.",
+              }),
+              { status: 412 },
+            ),
           )
         : transport(path, init),
     );
     await user.click(await button("Save changes"));
     const dialog = await inDialog("Review pending changes");
     expect(await dialog.findByText("It changed meanwhile.")).toBeDefined();
+    expect(dialog.getByText("Nothing was saved")).toBeDefined();
   });
 
   it("explains the fields that are wrong in the form", async () => {

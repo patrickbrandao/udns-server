@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
-import { api, fieldError } from "../api/client";
+import { api, ApiError, fieldError, mayBeDone } from "../api/client";
 import { isClassless, parseBlock, reverseZones } from "../dns/ip";
 import { contactName } from "../dns/mailbox";
 import { useAction } from "../hooks/useAction";
 import { Page } from "../layout/Page";
-import { ActionError } from "../ui/Async";
+import { ChangeError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
 import { TextField } from "../ui/fields";
@@ -14,6 +14,22 @@ import { useUnsaved } from "../ui/unsaved";
 import { checkAuthority, splitNames } from "./authority";
 import { AuthorityFields } from "./AuthorityFields";
 import { zonePath } from "./zone/path";
+
+/** What became of each zone of the block. The ones that are not here were not sent. */
+type Outcome =
+  | "created"
+  /** Nobody said whether it was created. */
+  | "unsure"
+  /** It existed when it was sent again: it may be from the attempt that had no answer. */
+  | "there"
+  | "refused";
+
+const outcomes: Record<Outcome, string> = {
+  created: "created",
+  unsure: "may have been created",
+  there: "was already there",
+  refused: "not created",
+};
 
 /** Creates the reverse zones that cover a block of addresses. */
 export function NewReverseZonePage() {
@@ -25,28 +41,57 @@ export function NewReverseZonePage() {
   const [problems, setProblems] = useState<Record<string, string>>({});
   const typed = text !== "" || nameservers !== "" || contact !== "";
   const { forget } = useUnsaved(typed ? "The new reverse zone" : undefined);
-  const [created, setCreated] = useState<string[]>([]);
+  const [results, setResults] = useState<ReadonlyMap<string, Outcome>>(new Map());
 
   const block = text.trim() === "" ? undefined : parseBlock(text);
   const valid = typeof block === "object" ? block : undefined;
   const zones = valid ? reverseZones(valid) : [];
 
   const create = useAction(async () => {
-    for (const name of zones.filter((z) => !created.includes(z))) {
-      await api.createZone({
-        name,
-        nameservers: splitNames(nameservers),
-        contact: contactName(contact),
-      });
-      setCreated((done) => [...done, name]);
+    const now = new Map(results);
+    const mark = (name: string, outcome: Outcome) => {
+      now.set(name, outcome);
+      setResults(new Map(now));
+    };
+    for (const name of zones) {
+      const before = now.get(name);
+      if (before === "created" || before === "there") continue;
+      try {
+        await api.createZone({
+          name,
+          nameservers: splitNames(nameservers),
+          contact: contactName(contact),
+        });
+        mark(name, "created");
+      } catch (error) {
+        const exists = error instanceof ApiError && error.code === "zone_exists";
+        if (before === "unsure" && exists) {
+          mark(name, "there");
+          continue;
+        }
+        if (mayBeDone(error)) mark(name, "unsure");
+        else if (before !== "unsure") mark(name, "refused");
+        throw error;
+      }
     }
     const [only] = zones;
-    notify(zones.length === 1 ? "Reverse zone created." : `${String(zones.length)} zones created.`);
+    const there = namesOf(now, "there").length;
+    if (zones.length === 1) {
+      notify(there === 0 ? "Reverse zone created." : "The reverse zone was already there.");
+    } else {
+      const text = `${String(zones.length - there)} zones created`;
+      notify(there === 0 ? `${text}.` : `${text}, ${String(there)} already there.`);
+    }
     forget();
     await navigate(
       zones.length === 1 && only !== undefined ? zonePath(only) : "/zones?search=.arpa",
     );
   });
+  const created = namesOf(results, "created").length;
+  const unsure = namesOf(results, "unsure");
+  const there = namesOf(results, "there");
+  const refused = namesOf(results, "refused");
+  const unsent = zones.filter((z) => !results.has(z)).length;
   const problem = (field: string) => problems[field] ?? fieldError(create.error, field);
 
   return (
@@ -73,7 +118,7 @@ export function NewReverseZonePage() {
           value={text}
           onChange={(value) => {
             setText(value);
-            setCreated([]);
+            setResults(new Map());
             setProblems({});
           }}
           error={problem("block") ?? problem("name")}
@@ -87,12 +132,15 @@ export function NewReverseZonePage() {
                   : `The prefix falls between two labels, so ${String(zones.length)} zones cover it:`}
               </p>
               <ul className="code-list">
-                {zones.slice(0, 8).map((z) => (
-                  <li key={z}>
-                    <code>{z}</code>
-                    {created.includes(z) && " (created)"}
-                  </li>
-                ))}
+                {zones.slice(0, 8).map((z) => {
+                  const outcome = results.get(z);
+                  return (
+                    <li key={z}>
+                      <code>{z}</code>
+                      {outcome !== undefined && ` (${outcomes[outcome]})`}
+                    </li>
+                  );
+                })}
               </ul>
               {zones.length > 8 && <p>and {zones.length - 8} more.</p>}
             </div>
@@ -113,14 +161,27 @@ export function NewReverseZonePage() {
           onContact={setContact}
           problem={problem}
         />
-        <ActionError
+        <ChangeError
           title={
-            created.length === 0
+            created === 0
               ? "Could not create the zone"
-              : `Created ${String(created.length)} of ${String(zones.length)} zones, then it stopped`
+              : `Created ${String(created)} of ${String(zones.length)} zones, then it stopped`
           }
-          error={create.error}
-        />
+          change={create}
+          advice="What you typed is kept. Try again: the zones that were created are not sent again, and one that is already there is left as it is."
+        >
+          {zones.length > 1 && (
+            <ul className="lost">
+              <li>
+                Created: {created} of {zones.length}.
+              </li>
+              {there.length > 0 && <li>Already there: {there.join(", ")}.</li>}
+              {unsure.length > 0 && <li>May have been created: {unsure.join(", ")}.</li>}
+              {refused.length > 0 && <li>Not created: {refused.join(", ")}.</li>}
+              <li>Not sent: {unsent}.</li>
+            </ul>
+          )}
+        </ChangeError>
         <div className="row">
           <Button type="submit" look="primary" isPending={create.pending}>
             {zones.length > 1 ? `Create ${String(zones.length)} zones` : "Create zone"}
@@ -130,4 +191,8 @@ export function NewReverseZonePage() {
       </form>
     </Page>
   );
+}
+
+function namesOf(results: ReadonlyMap<string, Outcome>, wanted: Outcome): string[] {
+  return [...results].filter(([, outcome]) => outcome === wanted).map(([name]) => name);
 }

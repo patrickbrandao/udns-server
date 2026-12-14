@@ -374,7 +374,7 @@ export function RecordDialog({
 
 function ConflictNotice({ current }: { current: RRset | null }) {
   return (
-    <Notice tone="warning" title="Somebody changed this record set after you read it">
+    <Notice tone="warning" title="This record set changed after you read it">
       <p>
         {current === null ? (
           "It was deleted."

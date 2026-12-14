@@ -1,10 +1,10 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, fieldError } from "../api/client";
-import { useAction } from "../hooks/useAction";
+import { unsureOf, useAction } from "../hooks/useAction";
 import { usePages } from "../hooks/usePages";
 import { Page } from "../layout/Page";
-import { ActionError, PagesView } from "../ui/Async";
+import { ChangeError, PagesView } from "../ui/Async";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
@@ -78,13 +78,20 @@ export function UsersPage() {
           onClose={() => {
             setCreating(false);
           }}
+          onUnsure={pages.reload}
         />
       )}
     </Page>
   );
 }
 
-function NewUserDialog({ onClose }: { onClose: () => void }) {
+interface NewUserDialogProps {
+  onClose: () => void;
+  /** The account may be on the list now. */
+  onUnsure: () => void;
+}
+
+function NewUserDialog({ onClose, onUnsure }: NewUserDialogProps) {
   const navigate = useNavigate();
   const notify = useNotify();
   const [username, setUsername] = useState("");
@@ -97,12 +104,15 @@ function NewUserDialog({ onClose }: { onClose: () => void }) {
     guard(onClose);
   };
   const create = useAction(async () => {
-    const user = await api.createUser({
-      username,
-      email: email.trim() === "" ? null : email.trim(),
-      administrator,
-      password,
-    });
+    const user = await unsureOf(
+      api.createUser({
+        username,
+        email: email.trim() === "" ? null : email.trim(),
+        administrator,
+        password,
+      }),
+      onUnsure,
+    );
     forget();
     notify(
       <>
@@ -154,7 +164,13 @@ function NewUserDialog({ onClose }: { onClose: () => void }) {
           checked={administrator}
           onChange={setAdministrator}
         />
-        {!known && <ActionError title="Could not create the account" error={create.error} />}
+        <ChangeError
+          title="Could not create the account"
+          change={create}
+          known={known}
+          advice="Try again: if the account was already created, the server says that it exists. It is then on the list, with the password you typed."
+          found="If the account is on the list, which was read again, close this and open it."
+        />
         <div className="dialog-actions">
           <Button onPress={close}>Cancel</Button>
           <Button type="submit" look="primary" isPending={create.pending}>

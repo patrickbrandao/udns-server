@@ -20,6 +20,11 @@ export function PrototypeNotice({ children }: { children?: ReactNode }) {
   );
 }
 
+/** The same in a few words, for where a dialog covers the notice. */
+export function PrototypeLine() {
+  return <p className="status prototype-brief">Simulated data: no server is changed.</p>;
+}
+
 function NoticeText() {
   return (
     <>
@@ -92,6 +97,13 @@ export function PrototypeBar() {
           checked={current.conflictNext}
           onChange={(conflictNext) => {
             scenario.set({ conflictNext });
+          }}
+        />
+        <Checkbox
+          label="The answer to my next change is lost, after the change is made"
+          checked={current.loseNext}
+          onChange={(loseNext) => {
+            scenario.set({ loseNext });
           }}
         />
         <div className="prototype-buttons">

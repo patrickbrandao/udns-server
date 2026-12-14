@@ -11,7 +11,7 @@ import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { Notice } from "../ui/Notice";
 import { useNotify } from "../ui/notifications";
 import { Time } from "../ui/Timestamp";
-import { keyOf, plain } from "../untrusted";
+import { plain } from "../untrusted";
 
 const states: Record<SyncState, { tone: Tone; label: string }> = {
   waiting: { tone: "info", label: "Making its first copy" },
@@ -108,8 +108,8 @@ export function ServersPage() {
                     </dd>
                   </div>
                 </dl>
-                {server.warnings.map((warning) => (
-                  <Notice key={keyOf(warning)} tone="warning">
+                {server.warnings.map((warning, i) => (
+                  <Notice key={i} tone="warning">
                     <p>
                       <Data sentence value={warning} />
                     </p>
@@ -142,6 +142,7 @@ export function ServersPage() {
           onClose={() => {
             setRetiring(undefined);
           }}
+          onRead={pages.reload}
           onConfirm={async () => {
             await api.retireServer(retiring);
             setRetiring(undefined);

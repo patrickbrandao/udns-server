@@ -5,7 +5,7 @@ import { contactName } from "../dns/mailbox";
 import { nameError } from "../dns/names";
 import { useAction } from "../hooks/useAction";
 import { Page } from "../layout/Page";
-import { ActionError } from "../ui/Async";
+import { ChangeError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
 import { TextField } from "../ui/fields";
@@ -78,7 +78,18 @@ export function NewZonePage() {
           onContact={setContact}
           problem={problem}
         />
-        {!known && <ActionError title="Could not create the zone" error={create.error} />}
+        <ChangeError
+          title="Could not create the zone"
+          change={create}
+          known={known}
+          advice="What you typed is kept. Try again: if the zone was already created, the server says that it exists, and changes nothing in it."
+          found={
+            <>
+              If the zone is there, <Link to={zonePath(name.trim())}>open it</Link> to see what it
+              has.
+            </>
+          }
+        />
         <div className="row">
           <Button type="submit" look="primary" isPending={create.pending}>
             Create zone

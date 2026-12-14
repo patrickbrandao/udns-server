@@ -7,7 +7,7 @@ import { usePages } from "../hooks/usePages";
 import { useResource, type Resource } from "../hooks/useResource";
 import { Page } from "../layout/Page";
 import { useAccount } from "../session/context";
-import { ActionError, PagesView, ResourceView } from "../ui/Async";
+import { ChangeError, PagesView, ResourceView } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
@@ -128,14 +128,27 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
           onChange={setAdministrator}
         />
         {conflict ? (
-          <Notice tone="warning" alert title="Nothing was saved: somebody changed this account">
+          <Notice
+            tone="warning"
+            alert
+            title={
+              save.unsure
+                ? "Nothing was saved now: this account changed after you read it"
+                : "Nothing was saved: somebody changed this account"
+            }
+          >
+            {save.unsure && <p>It may have been your earlier attempt, or somebody else.</p>}
             <p>What you typed is kept. Read the current values, and then save again.</p>
             <Button small onPress={resource.reload}>
               Read the current values
             </Button>
           </Notice>
         ) : (
-          <ActionError title="Could not save the account" error={save.error} />
+          <ChangeError
+            title="Could not save the account"
+            change={save}
+            advice="What you typed is kept. Save again: if it was already saved, the server refuses to do it twice, and you can compare."
+          />
         )}
         <div>
           <Button type="submit" look="primary" isPending={save.pending}>
@@ -182,6 +195,7 @@ function Permissions({ username }: { username: Untrusted }) {
     );
     pages.reload();
   });
+  const readZones = "The list above may be old: read it before you try again.";
   const zoneProblem = empty ? "Enter the name of a zone." : fieldError(set.error, "zone");
 
   return (
@@ -230,10 +244,25 @@ function Permissions({ username }: { username: Untrusted }) {
           </Table>
         )}
       </PagesView>
-      <ActionError title="Could not remove the access" error={remove.error} />
-      {zoneProblem === undefined && (
-        <ActionError title="Could not change the access" error={set.error} />
-      )}
+      <ChangeError
+        title="Could not remove the access"
+        change={remove}
+        advice={readZones}
+        onRead={() => {
+          remove.settle();
+          pages.reload();
+        }}
+      />
+      <ChangeError
+        title="Could not change the access"
+        change={set}
+        known={zoneProblem !== undefined}
+        advice={readZones}
+        onRead={() => {
+          set.settle();
+          pages.reload();
+        }}
+      />
       <form
         noValidate
         className="inline-form"
@@ -288,7 +317,15 @@ function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
   return (
     <section aria-labelledby="access">
       <h2 id="access">Access</h2>
-      <ActionError title="Could not change the account" error={toggle.error} />
+      <ChangeError
+        title="Could not change the account"
+        change={toggle}
+        advice="Read the account before you try again."
+        onRead={() => {
+          toggle.settle();
+          resource.reload();
+        }}
+      />
       <div className="row">
         <Button
           onPress={() => {
@@ -320,6 +357,7 @@ function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
           onClose={() => {
             setResetting(false);
           }}
+          onRead={resource.reload}
           onDone={(next) => {
             resource.replace(next);
             setResetting(false);
@@ -340,6 +378,7 @@ function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
           onClose={() => {
             setDeleting(false);
           }}
+          onRead={resource.reload}
           onConfirm={async () => {
             await api.deleteUser(user);
             // Leaving must not ask about changes to an account that no longer exists.
@@ -366,17 +405,22 @@ interface ResetDialogProps {
   user: User;
   onDone: (user: User) => void;
   onClose: () => void;
+  /** Reads the account again, after an attempt that failed. */
+  onRead: () => void;
 }
 
-function ResetDialog({ user, onDone, onClose }: ResetDialogProps) {
+function ResetDialog({ user, onDone, onClose, onRead }: ResetDialogProps) {
   const [password, setPassword] = useState("");
   const { guard } = useUnsaved(password === "" ? undefined : "The temporary password");
-  const close = () => {
-    guard(onClose);
-  };
   const reset = useAction(async () => {
     onDone(await api.updateUser(user, { password }));
   });
+  const close = () => {
+    guard(() => {
+      onClose();
+      if (reset.error !== undefined) onRead();
+    });
+  };
   const problem = fieldError(reset.error, "password");
   return (
     <Dialog title="Reset password" onClose={close}>
@@ -402,9 +446,12 @@ function ResetDialog({ user, onDone, onClose }: ResetDialogProps) {
           onChange={setPassword}
           error={problem}
         />
-        {problem === undefined && (
-          <ActionError title="Could not reset the password" error={reset.error} />
-        )}
+        <ChangeError
+          title="Could not reset the password"
+          change={reset}
+          known={problem !== undefined}
+          advice="If it was done, the password is the one you typed. Try again: the server refuses to do it twice, because the account changed. To choose another one after that, close this and open it again."
+        />
         <div className="dialog-actions">
           <Button onPress={close}>Cancel</Button>
           <Button type="submit" look="primary" isPending={reset.pending}>

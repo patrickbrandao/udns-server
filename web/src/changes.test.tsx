@@ -1,0 +1,356 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import type { UserEvent } from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { api } from "./api/client";
+import * as transportModule from "./api/transport";
+import { scenario } from "./mock/scenario";
+import { simulatedPassword } from "./mock/state";
+import { paste, renderAs } from "./test/render";
+
+/*
+ * Every change that the pages can ask for, when nobody says what became of it. The page must not
+ * say what it does not know, nor lose what was typed, and another attempt must not do it twice.
+ */
+
+type Scope = Pick<typeof screen, "findByRole" | "getByLabelText" | "findByLabelText">;
+
+interface Change {
+  /** The function of the API that it is about. */
+  operation: keyof typeof api;
+  path: string;
+  /** Fills what there is to fill, and returns where the button is. */
+  open?: (user: UserEvent) => Promise<Scope>;
+  button: string | RegExp;
+  /** What was typed, by the name of its field. */
+  typed?: Record<string, string>;
+  /** What the page says when it works. */
+  works: string | RegExp;
+  /** What it says of another attempt, when the first one was made and its answer was lost. */
+  again?: string | RegExp;
+  /** The contract has no version to refuse it with, and doing it again gives the same. */
+  repeats?: true;
+}
+
+const press = async (user: UserEvent, name: string | RegExp, scope: Scope = screen) => {
+  await user.click(await scope.findByRole("button", { name }));
+};
+const inDialog = async () => within(await screen.findByRole("dialog"));
+const fill = async (user: UserEvent, scope: Scope, texts: Record<string, string>) => {
+  for (const [label, text] of Object.entries(texts)) {
+    const field = await scope.findByLabelText(label);
+    await user.clear(field);
+    await paste(user, field, text);
+  }
+};
+
+const earlier = "An earlier attempt may have been done";
+const authority = { "Name servers": "ns1.example.net", Contact: "hostmaster@example.net" };
+
+/** A page with fields. */
+const page = (typed: Record<string, string>) => ({
+  typed,
+  open: async (user: UserEvent) => {
+    await fill(user, screen, typed);
+    return screen;
+  },
+});
+/** A dialog, with fields or only a question. */
+const dialog = (opener: string | RegExp, typed: Record<string, string> = {}) => ({
+  typed,
+  open: async (user: UserEvent) => {
+    await press(user, opener);
+    const scope = await inDialog();
+    await fill(user, scope, typed);
+    return scope;
+  },
+});
+
+const changes: Record<string, Change> = {
+  "a zone": {
+    operation: "createZone",
+    path: "/zones/new",
+    ...page({ "Zone name": "new.example", ...authority }),
+    button: "Create zone",
+    works: /^Zone new\.example created/,
+    again: "The zone new.example already exists.",
+  },
+  "a reverse zone": {
+    operation: "createZone",
+    path: "/zones/new-reverse",
+    ...page({ "Block of addresses": "198.51.100.0/24", ...authority }),
+    button: "Create zone",
+    works: "Reverse zone created.",
+    again: "The reverse zone was already there.",
+  },
+  "the deletion of a zone": {
+    operation: "deleteZone",
+    path: "/zones/example.org/settings",
+    ...dialog("Delete zone…", { "Type example.org to confirm": "example.org" }),
+    button: "Delete zone",
+    works: /^Zone example\.org deleted/,
+  },
+  "records, from the bar": {
+    operation: "saveBatch",
+    path: "/zones/example.net?name=www",
+    open: async (user) => {
+      await press(user, "Delete www AAAA");
+      return screen;
+    },
+    // In the bar, and then in the review, which opens by itself.
+    button: /^Save (changes|1 change)$/,
+    works: "1 change saved.",
+    again: "The change was already saved.",
+  },
+  "a restoration": {
+    operation: "restore",
+    path: "/zones/example.net/history",
+    open: async (user) => {
+      const [show] = await screen.findAllByRole("button", { name: /^Show \d+ change/ });
+      await user.click(show as Element);
+      await press(user, /^Restore the previous value of www A/);
+      return inDialog();
+    },
+    button: "Restore 1 set",
+    works: "Restored as a new change.",
+  },
+  "a step of DNSSEC": {
+    operation: "dnssecAction",
+    path: "/zones/example.org/dnssec",
+    ...dialog("Confirm the DS"),
+    button: "The DS is published",
+    works: "DS confirmed.",
+  },
+  "the query log of a zone": {
+    operation: "setZoneQueryLog",
+    path: "/zones/example.net/settings",
+    button: "Turn query logging on",
+    works: "Query logging is on.",
+  },
+  "a TSIG key": {
+    operation: "createTsigKey",
+    path: "/zones/example.net/tsig-keys",
+    ...dialog("New key", { Name: "web2", "At or below the name": "web2" }),
+    button: "Create key",
+    works: "Copy the secret now",
+  },
+  "the deletion of a TSIG key": {
+    operation: "deleteTsigKey",
+    path: "/zones/example.net/tsig-keys",
+    ...dialog("Delete certbot-web1"),
+    button: "Delete key",
+    works: /^Key certbot-web1 deleted/,
+  },
+  "a token": {
+    operation: "createToken",
+    path: "/account",
+    ...dialog("New token", { Name: "lego", "Zone names": "example.net" }),
+    button: "Create token",
+    works: "Copy the token now",
+  },
+  "the end of a token": {
+    operation: "deleteToken",
+    path: "/account",
+    ...dialog("Revoke old"),
+    button: "Revoke token",
+    works: /^Token old revoked/,
+  },
+  "an account": {
+    operation: "createUser",
+    path: "/users",
+    ...dialog("New account", { "User name": "grace", "Temporary password": "a temporary phrase" }),
+    button: "Create account",
+    works: /^Account grace created/,
+  },
+  "the details of an account": {
+    operation: "updateUser",
+    path: "/users/viewer",
+    ...page({ Email: "mine@example.net" }),
+    button: "Save",
+    works: /^Account viewer saved/,
+    again: "Nothing was saved now: this account changed after you read it",
+  },
+  "the end of the access of an account": {
+    operation: "updateUser",
+    path: "/users/viewer",
+    button: "Deactivate",
+    works: /can no longer sign in/,
+  },
+  "a temporary password": {
+    operation: "updateUser",
+    path: "/users/viewer",
+    ...dialog("Reset password…", { "Temporary password": "a temporary phrase" }),
+    button: "Reset password",
+    works: /^Password of viewer reset/,
+  },
+  "the deletion of an account": {
+    operation: "deleteUser",
+    path: "/users/viewer",
+    ...dialog("Delete account…", { "Type viewer to confirm": "viewer" }),
+    button: "Delete account",
+    works: /^Account viewer deleted/,
+  },
+  "the access to a zone": {
+    operation: "setPermission",
+    path: "/users/viewer",
+    ...page({ "Give access to the zone": "shop.example.com" }),
+    button: "Give access",
+    works: /is now viewer in/,
+  },
+  "another role in a zone": {
+    operation: "setPermission",
+    path: "/users/editor",
+    button: "Make viewer in example.net",
+    works: /is now viewer in/,
+  },
+  "the end of the access to a zone": {
+    operation: "deletePermission",
+    path: "/users/editor",
+    button: "Remove access to example.net",
+    works: /no longer reaches/,
+  },
+  "the end of a server": {
+    operation: "retireServer",
+    path: "/servers",
+    ...dialog("Retire ns4-old", { "Type ns4-old to confirm": "ns4-old" }),
+    button: "Retire server",
+    works: /is no longer part of the group/,
+  },
+  "the query log of a server": {
+    operation: "setServerQueryLog",
+    path: "/logs",
+    button: "Turn query logging on",
+    works: "Turned query logging on.",
+    repeats: true,
+  },
+  "the debug mode": {
+    operation: "setDebug",
+    path: "/logs",
+    button: "Turn debug mode on",
+    works: "Turned debug mode on.",
+    repeats: true,
+  },
+  "a password": {
+    operation: "changePassword",
+    path: "/password",
+    ...page({
+      "Current password": simulatedPassword,
+      "New password": "a long phrase of mine",
+      "Repeat the new password": "a long phrase of mine",
+    }),
+    button: "Change password",
+    works: /^Password changed/,
+    again: "The current password is wrong.",
+  },
+};
+
+/** What changes nothing of the zones or of the accounts. */
+const others = [
+  ...["login", "logout", "me", "status", "zones", "zonesLogging", "zone", "rrsets", "history"],
+  ...["planRestore", "dnssec", "tsigKeys", "tokens", "users", "user", "permissions", "servers"],
+  ...["audit", "accessLog"],
+];
+
+const { signal } = new AbortController();
+
+async function start({ path, open }: Change) {
+  await api.login("admin", simulatedPassword);
+  await api.createToken({
+    name: "old",
+    role: "viewer",
+    zones: null,
+    acme_only: false,
+    acme_name: null,
+    expires_at: null,
+  });
+  const { user } = await renderAs("admin", path);
+  return { user, scope: open ? await open(user) : screen };
+}
+
+/** The button, where it is now: the review of the records opens after the first attempt. */
+async function pressIn(user: UserEvent, scope: Scope, { button, operation }: Change) {
+  const at = operation === "saveBatch" && screen.queryByRole("dialog") ? await inDialog() : scope;
+  await press(user, button, at);
+}
+
+/** How many changes the server made, by its own records. */
+async function made(): Promise<string[]> {
+  const audit = await api.audit("", null, signal);
+  const history = await api.history("example.net", "", null, signal);
+  return [...audit.items, ...history.items].map(({ id }) => id);
+}
+
+it("are all here", () => {
+  const tried = Object.values(changes).map(({ operation }) => operation as string);
+  expect([...new Set([...tried, ...others])].sort()).toEqual(Object.keys(api).sort());
+});
+
+describe.each(Object.entries(changes))("%s", (_, change) => {
+  const failures: [string, () => Response][] = [
+    [
+      "The server did not answer.",
+      () => {
+        throw new TypeError("Failed to fetch");
+      },
+    ],
+    ...[502, 504, 500, 503, 200].map((status): [string, () => Response] => [
+      `HTTP status ${String(status)}`,
+      () => new Response("<html></html>", { status }),
+    ]),
+  ];
+
+  it("may have been made when there is no answer of the API, and nothing typed is lost", async () => {
+    const { user, scope } = await start(change);
+    const { transport } = transportModule;
+    let fail: (() => Response) | undefined;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const dry = typeof init.body === "string" && init.body.includes("dry_run");
+      return fail === undefined || init.method === "GET" || dry ? transport(path, init) : fail();
+    });
+    for (const [text, failure] of failures) {
+      fail = failure;
+      await pressIn(user, scope, change);
+      const message = await screen.findByText(
+        (content) => content.includes(text) && content.includes("may have been done, or not"),
+      );
+      const title = message.closest(".notice")?.querySelector(".notice-title")?.textContent;
+      expect(title).toMatch(/^(It may have been done|The changes may have been saved)$/);
+      expect(document.body.textContent).not.toMatch(
+        /Could not|Nothing was|was (not|refused)|accepted the change|already exists/,
+      );
+      for (const [label, value] of Object.entries(change.typed ?? {})) {
+        expect(scope.getByLabelText<HTMLInputElement>(label).value).toBe(value);
+      }
+    }
+    // The page is not a dead end: the same button does it as soon as the server answers.
+    fail = undefined;
+    await pressIn(user, scope, change);
+    expect(await screen.findByText((_text, element) => says(element, change.works))).toBeDefined();
+    expect(screen.queryByText(earlier)).toBeNull();
+  });
+
+  it("is not made twice when it was made and its answer was lost", async () => {
+    const { user, scope } = await start(change);
+    const before = await made();
+    scenario.set({ loseNext: true });
+    await pressIn(user, scope, change);
+    await screen.findByText(/^The server did not answer\. What you asked may have been done/);
+    expect(scenario.get().loseNext).toBe(false);
+    const once = await made();
+    expect(once.length).toBe(before.length + 1);
+    await pressIn(user, scope, change);
+    await screen.findByText(change.repeats ? change.works : (change.again ?? earlier));
+    await waitFor(async () => {
+      expect((await made()).length).toBe(once.length + (change.repeats ? 1 : 0));
+    });
+  });
+});
+
+/** A text that may have the name of something in an element of its own. */
+function says(element: Element | null, text: string | RegExp): boolean {
+  if (element === null) return false;
+  const matches = (node: Element) => {
+    const content = node.textContent.trim();
+    return typeof text === "string" ? content === text : text.test(content);
+  };
+  return matches(element) && ![...element.children].some(matches);
+}

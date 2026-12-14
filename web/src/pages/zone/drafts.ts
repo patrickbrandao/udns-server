@@ -25,6 +25,23 @@ export function sameValue(a: RRsetValue | null, b: RRsetValue | null): boolean {
   );
 }
 
+/**
+ * Whether the server has already the value of a change. The records of a set have no order, and the
+ * serial of an SOA record is of the server, which changes it at every save.
+ */
+export function isThere(current: RRsetValue | null, { type, value }: Draft): boolean {
+  if (current === null || value === null) return current === value;
+  const inOrder = ({ records }: RRsetValue) =>
+    records
+      .map((r) => (type === "SOA" ? keyOf(r).split(space).toSpliced(2, 1).join(space) : keyOf(r)))
+      .sort()
+      .join("\n");
+  return current.ttl === value.ttl && inOrder(current) === inOrder(value);
+}
+
+/** A space, as it is in a key. */
+const space = keyOf(" ");
+
 export function toChange(draft: Draft): Change {
   return {
     op: draft.value === null ? "delete" : "put",
@@ -42,13 +59,20 @@ export interface Drafts {
   get: (key: string) => Draft | undefined;
   /** Adds or replaces changes. One that leaves the set as it was is dropped. */
   put: (...drafts: Draft[]) => void;
-  remove: (key: string) => void;
+  remove: (...keys: string[]) => void;
   clear: () => void;
+  /**
+   * They were sent, and nobody said whether they were saved. It lives as long as they do, also
+   * when the page with the records gives its place to another section of the zone.
+   */
+  unsure: boolean;
+  setUnsure: (unsure: boolean) => void;
 }
 
 /** Changes waiting to be saved together, as one batch. */
 export function useDrafts(): Drafts {
   const [items, setItems] = useState<ReadonlyMap<string, Draft>>(new Map());
+  const [unsure, setUnsure] = useState(false);
   return useMemo(
     () => ({
       list: [...items.values()],
@@ -63,17 +87,19 @@ export function useDrafts(): Drafts {
           return next;
         });
       },
-      remove: (key) => {
+      remove: (...keys) => {
         setItems((previous) => {
           const next = new Map(previous);
-          next.delete(key);
+          for (const key of keys) next.delete(key);
           return next;
         });
       },
       clear: () => {
         setItems(new Map());
       },
+      unsure,
+      setUnsure,
     }),
-    [items],
+    [items, unsure],
   );
 }

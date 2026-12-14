@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useSearchParams } from "react-router";
-import { api } from "../../api/client";
+import { api, ApiError, mayBeDone } from "../../api/client";
 import type { RRset } from "../../api/types";
 import { displayName } from "../../dns/names";
 import { describeTtl, recordTypes, ttlError } from "../../dns/records";
@@ -21,7 +21,7 @@ import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { keyOf, plain, raw, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
-import { draftKey, toChange, type Draft } from "./drafts";
+import { draftKey, isThere, toChange, type Draft } from "./drafts";
 import { RecordDialog } from "./RecordDialog";
 import {
   ChangeBadge,
@@ -57,22 +57,48 @@ export function RecordsPage() {
   const [bulkTtl, setBulkTtl] = useState(false);
   const [failure, setFailure] = useState<SaveFailure>();
 
-  const save = useAction(async () => {
-    const sent = drafts.list;
-    try {
-      await api.saveBatch(zone.name, sent.map(toChange));
-    } catch (error) {
-      setFailure({ error, keys: sent.map(draftKey) });
-      setReviewing(true);
-      return;
-    }
+  const saved = (text: string) => {
     drafts.clear();
+    drafts.setUnsure(false);
     setFailure(undefined);
     setReviewing(false);
     setSelected(new Set());
-    notify(sent.length === 1 ? "1 change saved." : `${String(sent.length)} changes saved.`);
+    notify(text);
     pages.reload();
     reload();
+  };
+  const save = useAction(async () => {
+    const sent = drafts.list;
+    const keys = sent.map(draftKey);
+    const { unsure } = drafts;
+    try {
+      await api.saveBatch(zone.name, sent.map(toChange));
+    } catch (error) {
+      const conflicts = error instanceof ApiError ? (error.problem.conflicts ?? []) : [];
+      // The versions say that the sets changed. The ones with the value that was sent before,
+      // without an answer, are not in conflict with anybody: there is nothing left to save.
+      const there = !unsure
+        ? []
+        : sent.filter((draft) => {
+            const conflict = conflicts.find((c) => draftKey(c) === draftKey(draft));
+            return conflict !== undefined && isThere(conflict.current, draft);
+          });
+      if (there.length > 0 && there.length === sent.length) {
+        saved(there.length === 1 ? "The change was already saved." : "They were already saved.");
+        return;
+      }
+      drafts.remove(...there.map(draftKey));
+      setFailure({ error, keys, unsure, there: there.length });
+      setReviewing(true);
+      if (conflicts.length > 0) drafts.setUnsure(false);
+      else if (mayBeDone(error)) {
+        drafts.setUnsure(true);
+        // The list behind the review shows what there is. The changes keep the version they had.
+        pages.reload();
+      }
+      return;
+    }
+    saved(sent.length === 1 ? "1 change saved." : `${String(sent.length)} changes saved.`);
   });
 
   const setFilter = (key: string, value: string) => {

@@ -106,6 +106,11 @@ const refused: [string, string, string][] = [
     "no-restricted-syntax",
   ],
   [
+    "by String, handed to make an object",
+    "class Shown {\n  constructor(readonly text: (value: unknown) => string) {}\n}\nexport const A = () => <p>{new Shown(String).text(name)}</p>;",
+    "no-restricted-syntax",
+  ],
+  [
     "by String, with another name",
     "const text = String;\nexport const A = () => <p>{text(name)}</p>;",
     "no-restricted-syntax",

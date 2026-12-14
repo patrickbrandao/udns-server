@@ -22,8 +22,10 @@ export default defineConfig({
     setupFiles: ["src/test/setup.ts"],
     include: ["src/**/*.test.{ts,tsx}"],
     restoreMocks: true,
-    // Whole flows with a keyboard and a mouse take longer while other checks run.
-    testTimeout: 30_000,
+    // Only to notice a test that stopped. The slowest flow takes 3 seconds alone, and took more
+    // than 30 while other checks used every processor.
+    testTimeout: 300_000,
+    hookTimeout: 300_000,
     coverage: {
       provider: "v8",
       include: ["src/**/*.{ts,tsx}"],

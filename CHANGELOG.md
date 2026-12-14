@@ -66,6 +66,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   pending changes and the review say that the server is isolated or late. A message in the corner no longer covers "Save
   changes". A change that the server accepted with an answer that cannot be read is no longer shown as not made, and a
   token or a key whose secret was lost in that way says so.
+- Web interface: a change without an answer (the connection fell, a proxy answered 502 or 504, or the answer cannot be
+  read) is said to be possibly made, and never made or not made. What was typed stays, and another attempt does not save
+  over what is there: changes already saved leave the pending ones, and each reverse zone has its own result. The review
+  of the changes always says that the server is isolated or late, also when it covers the notices, and a new notice is
+  brought to the screen when another one is open.
 - Protection against DNS messages made to take long to read: a limit of work proportional to the length of the message,
   which no message that follows the RFCs reaches, however its names are compressed, and a check of the header that
   refuses early the queries that no client sends. `docs/dns.md` has the rules.

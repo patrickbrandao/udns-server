@@ -6,7 +6,7 @@ import { destination } from "../layout/destination";
 import { Page } from "../layout/Page";
 import { useSession } from "../session/context";
 import { AccountName } from "../ui/AccountName";
-import { ActionError, Loading } from "../ui/Async";
+import { ChangeError, Loading } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
 import { TextField } from "../ui/fields";
@@ -101,7 +101,18 @@ export function PasswordPage() {
             onChange={setRepeat}
             error={problems.repeat}
           />
-          {!known && <ActionError title="Could not change the password" error={change.error} />}
+          <ChangeError
+            title="Could not change the password"
+            change={change}
+            known={known}
+            advice={
+              <>
+                Try again: if the server says that the current password is wrong, the new one may be
+                already in use. To know it, <Link to="/sign-out">sign in again</Link> with the new
+                one.
+              </>
+            }
+          />
           <div className="row">
             <Button type="submit" look="primary" isPending={change.pending}>
               Change password

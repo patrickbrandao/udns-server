@@ -27,7 +27,7 @@ function answer(matches: (path: string, method: string) => boolean, make: () => 
 }
 
 const unreadable = /What answered is not the API of this server/;
-const unknown = /The server accepted the change, but its answer cannot be read/;
+const unknown = /What you asked may have been done, or not/;
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
 
 /** The page is still inside the frame of the interface. */

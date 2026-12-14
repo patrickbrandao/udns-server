@@ -1,4 +1,4 @@
-import { use, type ReactNode } from "react";
+import { use, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router";
 import type { Status } from "../api/types";
@@ -6,6 +6,7 @@ import { useAccount } from "../session/context";
 import { Data } from "../ui/Data";
 import { Icon } from "../ui/Icon";
 import { Time } from "../ui/Timestamp";
+import { revealNotice } from "./bars";
 import { StatusSlotContext, useStatus } from "./status";
 
 interface Description {
@@ -68,17 +69,29 @@ function describe(status: Status): Description | undefined {
   }
 }
 
-function Line({
-  tone,
-  icon,
-  children,
-}: {
+/**
+ * Brings to the screen what a notice starts to say, when it comes below what somebody opened in
+ * the others. `what` is the same while it says the same.
+ */
+function useRevealed<T extends HTMLElement>(what: string) {
+  const ref = useRef<T>(null);
+  useLayoutEffect(() => {
+    if (ref.current !== null) revealNotice(ref.current);
+  }, [what]);
+  return ref;
+}
+
+interface LineProps {
+  what: string;
   tone: "danger" | "warning";
   icon: "danger" | "info";
   children: ReactNode;
-}) {
+}
+
+function Line({ what, tone, icon, children }: LineProps) {
+  const ref = useRevealed<HTMLParagraphElement>(what);
   return (
-    <p className={`status status-${tone}`}>
+    <p ref={ref} className={`status status-${tone}`}>
       <Icon name={icon} />
       <span>{children}</span>
     </p>
@@ -86,6 +99,7 @@ function Line({
 }
 
 interface FoldedProps {
+  what: string;
   tone: "danger" | "warning";
   icon: "warning" | "info";
   summary: ReactNode;
@@ -93,10 +107,11 @@ interface FoldedProps {
 }
 
 /** A notice with more to say than what fits on every screen. */
-function Folded({ tone, icon, summary, children }: FoldedProps) {
+function Folded({ what, tone, icon, summary, children }: FoldedProps) {
+  const ref = useRevealed<HTMLElement>(what);
   return (
     <details className={`status-${tone}`}>
-      <summary className="status">
+      <summary ref={ref} className="status">
         <Icon name={icon} />
         <span>
           {summary} <span className="status-more">Details</span>
@@ -108,8 +123,10 @@ function Folded({ tone, icon, summary, children }: FoldedProps) {
 }
 
 /**
- * The same in one line, beside what is about to be saved. Only for a screen where the notices
- * scroll with the page, and may be out of it: the style sheet hides the line on the others.
+ * The same in one line, beside what is about to be saved. The review always has it: its dialog
+ * covers the notices on a narrow screen, and everywhere a screen reader does not leave it. In the
+ * bar of the pending changes, only where the notices scroll with the page, and may be out of the
+ * screen: the style sheet hides it there on the others.
  */
 export function ServerState() {
   const { status, failure } = useStatus();
@@ -158,22 +175,24 @@ export function StatusBanner() {
     ),
   ].filter((notice) => notice !== false);
   const [only] = turnedOn;
+  const on = `${queryLog === null ? "" : "query log"} ${debug === null ? "" : "debug"}`;
   const alone = turnedOn.length === 1 && failure === undefined && !found;
 
   return createPortal(
     <div role="status" aria-label="Server state">
       {failure === "no_answer" && (
-        <Line tone="danger" icon="danger">
+        <Line what={failure} tone="danger" icon="danger">
           The server is not answering. What is on screen may be out of date.
         </Line>
       )}
       {failure === "error" && (
-        <Line tone="danger" icon="danger">
+        <Line what={failure} tone="danger" icon="danger">
           The server could not tell its state. It may be isolated or delayed.
         </Line>
       )}
       {status && found && (
         <Folded
+          what={status.state}
           tone={status.state === "isolated" ? "danger" : "warning"}
           icon="warning"
           summary={found.problem}
@@ -185,12 +204,13 @@ export function StatusBanner() {
         </Folded>
       )}
       {alone && (
-        <Line tone="warning" icon="info">
+        <Line what={on} tone="warning" icon="info">
           {only}
         </Line>
       )}
       {turnedOn.length > 0 && !alone && (
         <Folded
+          what={on}
           tone="warning"
           icon="info"
           summary={

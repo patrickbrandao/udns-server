@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { errorMessage, mayBeDone } from "../api/client";
+import type { Action } from "../hooks/useAction";
 import type { Pages } from "../hooks/usePages";
 import type { Resource } from "../hooks/useResource";
 import { Data } from "./Data";
@@ -36,15 +37,83 @@ export function LoadError({
   );
 }
 
-/** The result of an action that failed. Nothing typed is lost: it stays on the form. */
+/** Something that failed and changes nothing, as a sign-in. */
 export function ActionError({ title, error }: { title: string; error: unknown }) {
   if (error === undefined) return null;
   return (
-    <Notice tone="danger" alert title={mayBeDone(error) ? "It may have been done" : title}>
+    <Notice tone="danger" alert title={title}>
       <p>
         <Data sentence value={errorMessage(error)} />
       </p>
     </Notice>
+  );
+}
+
+interface ChangeErrorProps {
+  /** What is said when it is known that the change was not made: "Could not create the zone". */
+  title: string;
+  change: Pick<Action<never>, "error" | "unsure">;
+  /** The form already says why, beside the field. */
+  known?: boolean;
+  /** How to know what became of it, when nobody said, without losing what was typed. */
+  advice: ReactNode;
+  /** The same when a later attempt is refused, as because the first one was done. */
+  found?: ReactNode;
+  /** Reads again what the change is about. */
+  onRead?: () => void;
+  /** What is known besides the error. */
+  children?: ReactNode;
+}
+
+/**
+ * A change that did not work, or of which nothing is known: without an answer of the API it may
+ * have been made. Nothing typed is lost: it stays on the form.
+ */
+export function ChangeError({
+  title,
+  change: { error, unsure },
+  known = false,
+  advice,
+  found = advice,
+  onRead,
+  children,
+}: ChangeErrorProps) {
+  if (error === undefined) return null;
+  const read = onRead && (
+    <Button small onPress={onRead}>
+      Read what is there now
+    </Button>
+  );
+  if (mayBeDone(error)) {
+    return (
+      <Notice tone="danger" alert title="It may have been done">
+        <p>
+          <Data sentence value={errorMessage(error)} />
+        </p>
+        {children}
+        <p>{advice}</p>
+        {read}
+      </Notice>
+    );
+  }
+  return (
+    <>
+      {!known && (
+        <Notice tone="danger" alert title={title}>
+          <p>
+            <Data sentence value={errorMessage(error)} />
+          </p>
+          {children}
+        </Notice>
+      )}
+      {unsure && (
+        <Notice tone="warning" alert title="An earlier attempt may have been done">
+          <p>Nobody said what became of it, and that may be why this one was refused.</p>
+          <p>{found}</p>
+          {read}
+        </Notice>
+      )}
+    </>
   );
 }
 

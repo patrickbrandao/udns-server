@@ -10,6 +10,9 @@ import type { Conflict, Problem, ProblemItem } from "./types";
 /** The longest text of an error that is shown: the rest would push the page out of the screen. */
 const longest = 1000;
 
+/** The code of an error that does not have one. */
+export const unknownCode = "unknown";
+
 /** The most errors about the parts of a request that are read. */
 const most = 100;
 
@@ -64,7 +67,7 @@ export function readProblem(body: unknown, status: number): Problem | undefined 
       ),
     ...(detail === undefined ? {} : { detail }),
     status,
-    code: isText(code) ? code : "unknown",
+    code: isText(code) && code !== "" ? code : unknownCode,
     ...(Array.isArray(errors) ? { errors: readItems(errors) } : {}),
     ...(Array.isArray(conflicts) ? { conflicts: conflicts.flatMap(readConflict) } : {}),
   };

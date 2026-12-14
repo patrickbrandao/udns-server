@@ -2,11 +2,11 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { api, fieldError } from "../api/client";
 import type { CreatedToken, NewToken, Role, Token } from "../api/types";
-import { useAction } from "../hooks/useAction";
+import { unsureOf, useAction } from "../hooks/useAction";
 import { usePages } from "../hooks/usePages";
 import { Page } from "../layout/Page";
 import { useAccount } from "../session/context";
-import { ActionError, PagesView } from "../ui/Async";
+import { ChangeError, PagesView } from "../ui/Async";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Data, DataList } from "../ui/Data";
@@ -125,6 +125,7 @@ export function AccountPage() {
           onClose={() => {
             setCreating(false);
           }}
+          onUnsure={pages.reload}
           onCreated={(token) => {
             setCreating(false);
             setCreated(token);
@@ -154,6 +155,7 @@ export function AccountPage() {
           onClose={() => {
             setDeleting(undefined);
           }}
+          onRead={pages.reload}
           onConfirm={async () => {
             await api.deleteToken(deleting);
             setDeleting(undefined);
@@ -187,9 +189,11 @@ const roles: Record<Role, string> = {
 interface NewTokenDialogProps {
   onCreated: (token: CreatedToken) => void;
   onClose: () => void;
+  /** The token may be on the list now. */
+  onUnsure: () => void;
 }
 
-function NewTokenDialog({ onCreated, onClose }: NewTokenDialogProps) {
+function NewTokenDialog({ onCreated, onClose, onUnsure }: NewTokenDialogProps) {
   const { administrator } = useAccount();
   // The first page is enough to know what the account may do: only the role matters here.
   const own = usePages("own-zones", (cursor, signal) => api.zones("", cursor, signal));
@@ -227,7 +231,7 @@ function NewTokenDialog({ onCreated, onClose }: NewTokenDialogProps) {
       acme_name: acme && below !== "" ? below : null,
       expires_at: endOfDay(expires),
     };
-    onCreated(await api.createToken(token));
+    onCreated(await unsureOf(api.createToken(token), onUnsure));
   });
   const problem = (field: string) => fieldError(create.error, field);
   const known = ["name", "role", "zones"].some((f) => problem(f) !== undefined);
@@ -297,7 +301,12 @@ function NewTokenDialog({ onCreated, onClose }: NewTokenDialogProps) {
           value={expires}
           onChange={setExpires}
         />
-        {!known && <ActionError title="Could not create the token" error={create.error} />}
+        <ChangeError
+          title="Could not create the token"
+          change={create}
+          known={known}
+          advice="Close this to see the list, which was read again."
+        />
         <div className="dialog-actions">
           <Button onPress={close}>Cancel</Button>
           <Button type="submit" look="primary" isPending={create.pending}>

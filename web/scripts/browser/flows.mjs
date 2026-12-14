@@ -180,6 +180,16 @@ async function records({ context, base, check, label }) {
   await page.getByText("192.0.2.12").waitFor();
   await expectFocusKept(page, "after saving", label);
 
+  // The answer is lost after the change is made: the page does not know it, and asks again.
+  await button(page, "Delete docs CNAME").click();
+  await control(page, () => page.getByLabel(/^The answer to my next change is lost/).check());
+  await button(page, "Save changes").click();
+  await review.getByText("The changes may have been saved").waitFor();
+  await check(page, "changes without an answer");
+  await button(review, "Save 1 change").click();
+  await page.getByText("The change was already saved.").waitFor();
+  await expectFocusKept(page, "after a change that was already saved", label);
+
   // Data that looks like HTML is only text.
   const markup = '<img data-hostile src="x" onerror="alert(1)">';
   const stored = `"${markup.replaceAll('"', '\\"')}"`;
@@ -488,7 +498,8 @@ async function notices({ context, base, check, label }) {
   }
   // The order of focus is the same in both runs of the flow, and it takes most of the time.
   if (size.width === 1280) await smallScreens({ page, label });
-  await reviewWithoutNotices({ page, check, label });
+  await reviewOverNotices({ page, check, label });
+  await noticeThatComes({ page, label });
   await messageAboveTheBar({ page, label });
   await page.setViewportSize(size);
 }
@@ -541,28 +552,70 @@ async function countBarMoves(page) {
   });
 }
 
-/** Where the notices scroll with the page, what is about to be saved says the state too. */
-async function reviewWithoutNotices({ page, check, label }) {
-  for (const [height, repeats] of [
-    [400, true],
-    [800, false],
+/** Whether the middle of an element is on the screen, and nothing is over it. */
+const isOnScreen = (locator) =>
+  locator.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    return at !== null && element.contains(at);
+  });
+
+/**
+ * What is about to be saved says the state of the server, whatever the dialog covers. The bar says
+ * it only where the notices scroll with the page.
+ */
+async function reviewOverNotices({ page, check, label }) {
+  for (const [width, height, repeats] of [
+    [360, 400, true],
+    [360, 568, false],
+    [360, 800, false],
+    [412, 915, false],
+    [767, 800, false],
+    [768, 800, false],
+    [1280, 800, false],
   ]) {
-    const screen = `${label}, 360 by ${height}`;
-    await page.setViewportSize({ width: 360, height });
+    const screen = `${label}, ${width} by ${height}`;
+    await page.setViewportSize({ width, height });
+    await drawn(page);
     const bar = page.getByRole("region", { name: "Pending changes" });
+    const state = { hasText: "ns1 is isolated." };
+    if ((await bar.locator("p", state).isVisible()) !== repeats)
+      fail(`${screen}: the bar ${repeats ? "does not say" : "repeats"} the state`);
     await button(bar, "Review").click();
     const review = dialogOf(page, "Review pending changes");
     await review.waitFor();
     await drawn(page);
-    for (const [where, scope] of Object.entries({ bar, review })) {
-      const line = scope.locator("p", { hasText: "ns1 is isolated." });
-      if ((await line.isVisible()) !== repeats)
-        fail(`${screen}: the ${where} ${repeats ? "does not say" : "repeats"} the state`);
+    for (const line of [state, { hasText: "Simulated data" }]) {
+      const found = review.locator("p", line);
+      if ((await found.count()) !== 1 || !(await isOnScreen(found)))
+        fail(`${screen}: the review does not show "${line.hasText}"`);
     }
-    if (repeats) await check(page, "review with the state of the server");
+    if (width < 768) await check(page, `review over the notices, ${width} by ${height}`);
     await button(review, "Close").click();
     await review.waitFor({ state: "detached" });
   }
+}
+
+/** A notice that comes while something is open in the others is on the screen at once. */
+async function noticeThatComes({ page, label }) {
+  await page.setViewportSize({ width: 360, height: 568 });
+  await serverState(page, "synchronized");
+  await page.locator("summary", { hasText: "ns1 is isolated" }).waitFor({ state: "detached" });
+  await button(page, "Prototype controls").click();
+  for (const [state, text] of [
+    ["isolated", "ns1 is isolated"],
+    ["delayed", "ns1 is delayed"],
+  ]) {
+    await page.evaluate(() => document.querySelector(".notices").scrollTo(0, 0));
+    await page.getByLabel("State of this server").selectOption(state);
+    const notice = page.locator("summary", { hasText: text });
+    await notice.waitFor();
+    await drawn(page);
+    if (!(await barsStay(page))) fail(`${label}: the open controls move the bars`);
+    if (!(await isOnScreen(notice))) fail(`${label}: "${text}" comes out of the screen`);
+  }
+  await button(page, "Prototype controls").click();
+  await serverState(page, "isolated");
 }
 
 /** A message in the corner does not cover what saves the changes. */

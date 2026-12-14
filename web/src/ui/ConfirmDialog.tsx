@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useAction } from "../hooks/useAction";
 import { raw, type AnyText } from "../untrusted";
-import { ActionError } from "./Async";
+import { ChangeError } from "./Async";
 import { Button } from "./Button";
 import { Data } from "./Data";
 import { Dialog } from "./Dialog";
@@ -18,6 +18,8 @@ interface ConfirmDialogProps {
   look?: "danger" | "primary";
   onConfirm: () => Promise<void>;
   onClose: () => void;
+  /** Reads again what the question is about: after an attempt that failed, the page may be old. */
+  onRead: () => void;
   children: ReactNode;
 }
 
@@ -29,13 +31,18 @@ export function ConfirmDialog({
   look = "danger",
   onConfirm,
   onClose,
+  onRead,
   children,
 }: ConfirmDialogProps) {
   const [text, setText] = useState("");
   const [mismatch, setMismatch] = useState(false);
   const confirm = useAction(onConfirm);
+  const close = () => {
+    onClose();
+    if (confirm.error !== undefined) onRead();
+  };
   return (
-    <Dialog title={title} onClose={onClose}>
+    <Dialog title={title} onClose={close}>
       <form
         noValidate
         onSubmit={(e) => {
@@ -68,9 +75,14 @@ export function ConfirmDialog({
             }
           />
         )}
-        <ActionError title={failure} error={confirm.error} />
+        <ChangeError
+          title={failure}
+          change={confirm}
+          advice="Close this to see what is there now, or try again: if it was already done, the server refuses to do it twice."
+          found="Close this to see what is there now."
+        />
         <div className="dialog-actions">
-          <Button onPress={onClose}>Cancel</Button>
+          <Button onPress={close}>{confirm.unsure ? "Close" : "Cancel"}</Button>
           <Button type="submit" look={look} isPending={confirm.pending}>
             {action}
           </Button>

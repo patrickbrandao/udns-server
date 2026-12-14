@@ -207,6 +207,11 @@ a {
   font-size: 0.875rem;
 }
 
+.prototype-brief {
+  background: var(--color-prototype);
+  color: var(--color-prototype-text);
+}
+
 .prototype-line {
   display: flex;
   align-items: center;
@@ -358,8 +363,8 @@ body {
   margin: 0 auto;
 }
 
-/* The notices already say it, on the screen. */
-:root[data-fixed-bars] .server-state {
+/* The notices already say it, on the screen. The review may cover them, and always says it. */
+:root[data-fixed-bars] .pending .server-state {
   display: none;
 }
 
@@ -374,6 +379,11 @@ body {
 
 .status .icon {
   margin-top: 0.125rem;
+}
+
+.dialog > .status {
+  max-width: none;
+  padding-inline: var(--space-3);
 }
 
 .status a {

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useNavigate } from "react-router";
 import { api } from "../../api/client";
 import { useAction } from "../../hooks/useAction";
-import { ActionError } from "../../ui/Async";
+import { ChangeError } from "../../ui/Async";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
@@ -13,7 +13,7 @@ import { useZone } from "./context";
 
 /** What only administrators change in a zone: query logging and deletion. */
 export function SettingsPage() {
-  const { zone, replace } = useZone();
+  const { zone, reload, replace } = useZone();
   const { forget } = useUnsavedRegistry();
   const navigate = useNavigate();
   const notify = useNotify();
@@ -48,7 +48,15 @@ export function SettingsPage() {
             onChange={setHours}
           />
         )}
-        <ActionError title="Could not change query logging" error={toggle.error} />
+        <ChangeError
+          title="Could not change query logging"
+          change={toggle}
+          advice="Read the zone before you try again."
+          onRead={() => {
+            toggle.settle();
+            reload();
+          }}
+        />
         <p>
           <Button isPending={toggle.pending} onPress={toggle.run}>
             {enabled ? "Turn query logging off" : "Turn query logging on"}
@@ -79,6 +87,7 @@ export function SettingsPage() {
           onClose={() => {
             setDeleting(false);
           }}
+          onRead={reload}
           onConfirm={async () => {
             await api.deleteZone(zone);
             // Leaving must not ask about changes to a zone that no longer exists.

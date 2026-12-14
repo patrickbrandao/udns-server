@@ -1,6 +1,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
+import * as transportModule from "../api/transport";
 import { scenario } from "../mock/scenario";
 import { simulatedPassword } from "../mock/state";
 import { seriousViolations } from "../test/axe";
@@ -233,6 +234,54 @@ describe("zones", () => {
     await paste(user, await field("Contact"), "hostmaster@example.net");
     await user.click(await button("Create 4 zones"));
     expect(await screen.findByText("Created 2 of 4 zones, then it stopped")).toBeDefined();
+    expect(screen.getByText("Not created: 2.18.198.in-addr.arpa.")).toBeDefined();
+    expect(screen.getByText("Not sent: 1.")).toBeDefined();
+  });
+
+  it("keeps what it knows of each reverse zone when the answer about one is lost", async () => {
+    const { user, router } = await renderAs("admin", "/zones/new-reverse");
+    await paste(user, await field("Block of addresses"), "198.18.0.0/22");
+    await paste(user, await field("Name servers"), "ns1.example.net");
+    await paste(user, await field("Contact"), "hostmaster@example.net");
+    const { transport } = transportModule;
+    const sent: string[] = [];
+    const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (init.method !== "POST") return response;
+      sent.push((JSON.parse(init.body as string) as { name: string }).name);
+      return sent.length === 2 ? new Response("<html></html>", { status: 504 }) : response;
+    });
+    await user.click(await button("Create 4 zones"));
+    expect(await screen.findByText("It may have been done")).toBeDefined();
+    const known = [
+      "Created: 1 of 4.",
+      "May have been created: 1.18.198.in-addr.arpa.",
+      "Not sent: 2.",
+    ];
+    for (const text of known) expect(screen.getByText(text)).toBeDefined();
+    const items = within(screen.getByText("0.18.198.in-addr.arpa").closest("ul") as HTMLElement);
+    expect(items.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "0.18.198.in-addr.arpa (created)",
+      "1.18.198.in-addr.arpa (may have been created)",
+      "2.18.198.in-addr.arpa",
+      "3.18.198.in-addr.arpa",
+    ]);
+    expect((await field("Name servers")).textContent).toBe("ns1.example.net");
+
+    // Another attempt that fails in another way does not make it known.
+    scenario.set({ responses: "failing" });
+    await user.click(await button("Create 4 zones"));
+    await screen.findByText("Created 1 of 4 zones, then it stopped");
+    for (const text of known) expect(screen.getByText(text)).toBeDefined();
+    scenario.set({ responses: "normal" });
+    await user.click(await button("Create 4 zones"));
+    await screen.findByText("3 zones created, 1 already there.");
+    expect(router.state.location.search).toBe("?search=.arpa");
+    const [first, second, third, fourth] = [0, 1, 2, 3].map(
+      (n) => `${String(n)}.18.198.in-addr.arpa`,
+    );
+    expect(sent).toEqual([first, second, second, second, third, fourth]);
+    spy.mockRestore();
   });
 });
 
@@ -427,6 +476,16 @@ describe("logs", () => {
 });
 
 describe("prototype controls", () => {
+  it("are what somebody opened in the notices, which does not count in their height", async () => {
+    const { user, container } = await renderAs("admin", "/zones");
+    const opened = () => container.querySelector(".notices [data-opened]");
+    expect(opened()).toBeNull();
+    await user.click(await button("Prototype controls"));
+    expect(opened()).toBe((await field("State of this server")).closest("#prototype-controls"));
+    await user.click(await button("Prototype controls"));
+    expect(opened()).toBeNull();
+  });
+
   it("change the server state on the page at once", async () => {
     const { user } = await renderAs("admin", "/servers");
     await user.click(await button("Prototype controls"));

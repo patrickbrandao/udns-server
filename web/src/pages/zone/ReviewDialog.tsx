@@ -1,5 +1,6 @@
 import { ApiError, errorMessage, mayBeDone } from "../../api/client";
 import type { Conflict, ProblemItem } from "../../api/types";
+import { useExtras } from "../../layout/extras";
 import { ServerState } from "../../layout/StatusBanner";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
@@ -7,7 +8,7 @@ import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff, Value } from "../../ui/Diff";
 import { Notice } from "../../ui/Notice";
-import { keyOf, plain } from "../../untrusted";
+import { plain } from "../../untrusted";
 import { draftKey, type Draft, type Drafts } from "./drafts";
 
 /** Why the last attempt to save failed, tied to the changes it was about. */
@@ -15,6 +16,10 @@ export interface SaveFailure {
   error: unknown;
   /** Keys of the changes sent, in order: the API answers by position. */
   keys: string[];
+  /** The attempt before this one ended without anybody saying whether they were saved. */
+  unsure: boolean;
+  /** How many of them the server already had, since that attempt: they are not pending anymore. */
+  there: number;
 }
 
 function problemsOf(failure: SaveFailure | undefined, key: string): ProblemItem[] {
@@ -27,6 +32,13 @@ function problemsOf(failure: SaveFailure | undefined, key: string): ProblemItem[
 /** Whether the API said which changes are in conflict: each one explains itself on the list. */
 function hasConflicts({ error }: SaveFailure): boolean {
   return error instanceof ApiError && (error.problem.conflicts ?? []).length > 0;
+}
+
+function titleOf({ error, unsure }: SaveFailure): string {
+  if (mayBeDone(error)) return "The changes may have been saved";
+  return unsure
+    ? "Nothing was saved now, but the attempt before may have saved the changes"
+    : "Nothing was saved";
 }
 
 /** The conflict of a change, until it starts from the version that is on the server now. */
@@ -62,6 +74,7 @@ export function ReviewDialog({
   onClose,
 }: ReviewDialogProps) {
   const { list } = drafts;
+  const extras = useExtras();
   const open = list.filter((d) => openConflict(failure, d) !== undefined).length;
   const general =
     failure?.error instanceof ApiError
@@ -71,24 +84,50 @@ export function ReviewDialog({
   return (
     <Dialog title="Review pending changes" onClose={onClose} wide>
       <ServerState />
+      {extras.review}
       {failure !== undefined && !hasConflicts(failure) && (
-        <Notice
-          tone="danger"
-          alert
-          title={mayBeDone(failure.error) ? "The changes may have been saved" : "Nothing was saved"}
-        >
+        <Notice tone="danger" alert title={titleOf(failure)}>
           <p>
             <Data sentence value={errorMessage(failure.error)} />
           </p>
-          {general.map((e) => (
-            <p key={keyOf(e.detail)}>
+          {general.map((e, i) => (
+            <p key={i}>
               <Data sentence value={e.detail} />
             </p>
           ))}
+          {(failure.unsure || mayBeDone(failure.error)) && (
+            <p>
+              Your changes are still here. Save them again: the server refuses what changed after
+              you read it, and this page then shows what it has.
+            </p>
+          )}
+        </Notice>
+      )}
+      {failure !== undefined && failure.there > 0 && (
+        <Notice
+          tone="ok"
+          title={
+            failure.there === 1
+              ? "1 change was already saved"
+              : `${String(failure.there)} changes were already saved`
+          }
+        >
+          <p>What is below was not saved yet.</p>
         </Notice>
       )}
       {open > 0 && (
-        <Notice tone="warning" alert title="Nothing was saved: somebody changed the same records">
+        <Notice
+          tone="warning"
+          alert
+          title={
+            failure?.unsure
+              ? "Nothing was saved now: the same records changed after you read them"
+              : "Nothing was saved: somebody changed the same records"
+          }
+        >
+          {failure?.unsure && (
+            <p>It may have been your earlier attempt, which had no answer, or somebody else.</p>
+          )}
           <p>
             {open === 1 ? "One change needs" : `${String(open)} changes need`} a decision. Your
             values are kept.
@@ -113,8 +152,8 @@ export function ReviewDialog({
                 </h3>
                 <ChangeBadge draft={draft} />
               </div>
-              {problems.map((p) => (
-                <p key={keyOf(p.detail)} className="field-error">
+              {problems.map((p, i) => (
+                <p key={i} className="field-error">
                   <Data sentence value={p.detail} />
                 </p>
               ))}

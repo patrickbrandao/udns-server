@@ -113,13 +113,15 @@ describe("state of the server", () => {
     },
   );
 
+  const tones = { danger: "status-danger", warning: "status-warning" };
+
   it.each([
-    ["isolated", "ns1 is isolated."],
-    ["delayed", "ns1 is delayed."],
-    ["partial", "ns1 reaches 2 of 3 servers."],
-    ["waiting", "ns1 is making its first copy."],
-    ["synchronized", undefined],
-  ] as const)("is beside the changes before they are saved: %s", async (server, text) => {
+    ["isolated", "ns1 is isolated.", "danger"],
+    ["delayed", "ns1 is delayed.", "warning"],
+    ["partial", "ns1 reaches 2 of 3 servers.", "warning"],
+    ["waiting", "ns1 is making its first copy.", "warning"],
+    ["synchronized", undefined, "warning"],
+  ] as const)("is beside the changes before they are saved: %s", async (server, text, tone) => {
     scenario.set({ server });
     const { user } = await renderAs("editor", "/zones/example.net?name=www");
     await user.click(await screen.findByRole("button", { name: "Delete www AAAA" }));
@@ -128,8 +130,17 @@ describe("state of the server", () => {
     const review = await screen.findByRole("dialog", { name: "Review pending changes" });
     for (const place of [bar, review]) {
       // The style sheet hides it where the notices stay on the screen: see the browser test.
-      expect(place.querySelector(".server-state")?.textContent).toBe(text);
+      const line = place.querySelector(".server-state");
+      expect(line?.textContent).toBe(text);
+      if (line === null) continue;
+      for (const [name, style] of Object.entries(tones)) {
+        expect(line.classList.contains(style)).toBe(name === tone);
+      }
+      // It depends on the height that is measured: inside of it, the two would chase each other.
+      expect(line.closest(".pending-bar")).toBeNull();
     }
+    expect(bar.querySelector(".pending-bar")).not.toBeNull();
+    expect(within(review).getByText("Simulated data: no server is changed.")).toBeDefined();
   });
 
   it.each([
@@ -142,7 +153,9 @@ describe("state of the server", () => {
     await user.click(screen.getByRole("button", { name: "Prototype controls" }));
     await user.selectOptions(screen.getByLabelText("State of this server"), "isolated");
     const bar = await screen.findByRole("region", { name: "Pending changes" });
-    await within(bar).findByText(text);
+    const line = (await within(bar).findByText(text)).closest(".server-state");
+    expect(line?.classList.contains(tones.danger)).toBe(true);
+    expect(line?.classList.contains(tones.warning)).toBe(false);
   });
 
   it("keeps the notice of the server above the header, with what it means folded", async () => {

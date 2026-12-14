@@ -243,7 +243,7 @@ describe("an answer that is an error", () => {
   });
 });
 
-describe("a change that the server accepted, with an answer that cannot be read", () => {
+describe("a change without an answer of the API", () => {
   const token: NewToken = {
     name: "x",
     role: "viewer",
@@ -260,53 +260,135 @@ describe("a change that the server accepted, with an answer that cannot be read"
     expires_at: null,
   };
   const target = { scope: "instant", batch: "1" } as const;
+  const change = () => api.saveBatch("example.net", []);
 
-  const answers = (make: () => Response) => {
-    vi.spyOn(transportModule, "transport").mockImplementation(() => Promise.resolve(make()));
-  };
+  const answers = (make: () => Response) =>
+    vi.spyOn(transportModule, "transport").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolve(make());
+        }),
+    );
   const errorOf = async (run: () => Promise<unknown>) => {
     const error = await run().then(
       () => undefined,
       (reason: unknown) => reason,
     );
-    return { text: plain(errorMessage(error)), done: mayBeDone(error) };
+    return {
+      text: plain(errorMessage(error)),
+      done: mayBeDone(error),
+      code: error instanceof ApiError ? error.code : undefined,
+    };
   };
+  const fallen = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  const page = (status: number) => () => new Response("<html></html>", { status });
+  const problem = (status: number, body: object) => () => Response.json(body, { status });
 
-  it.each([
-    ["a page of a proxy", () => new Response("<html></html>")],
+  it.each<[string, () => Response]>([
+    ["a page of a proxy", page(200)],
     ["a cut answer", () => new Response('{"id": ')],
     ["another form", () => Response.json({})],
-    ["nothing", () => new Response(null, { status: 204 })],
+    ["nothing inside", () => new Response(null, { status: 204 })],
+    ["no connection", fallen],
+    ["a proxy without the server (502)", page(502)],
+    ["a proxy that waited for the server (504)", page(504)],
+    ["an error without anything to read (500)", () => new Response("", { status: 500 })],
+    ["a page that says that the service stopped (503)", page(503)],
+    ["a page that refuses it, from who is in the middle (413)", page(413)],
+    ["JSON that is not a problem", problem(500, { error: "x" })],
+    ["a problem that is not of the API, without a code", problem(503, { title: "Stopped" })],
+    ["a problem with an empty code", problem(503, { title: "Stopped", code: "" })],
+    ["a problem of a proxy (502)", problem(502, { title: "Bad gateway", code: "upstream" })],
+    ["a problem of a proxy (504)", problem(504, { title: "Timeout", code: "upstream" })],
   ])("may have been made: %s", async (_, make) => {
     answers(make);
-    const { text, done } = await errorOf(() => api.saveBatch("example.net", []));
+    const { text, done } = await errorOf(change);
     expect(done).toBe(true);
-    expect(text).toContain("The server accepted the change");
-    expect(text).toContain("Reload the page to see what is there before you try again.");
+    // What is not known: that the server accepted it, or that it did not.
+    expect(text).not.toMatch(/accepted|refused|nothing was/i);
   });
+
+  it.each<[string, () => Response]>([
+    ["no connection", fallen],
+    ["a page of a proxy", page(502)],
+  ])("says so: %s", async (_, make) => {
+    answers(make);
+    expect((await errorOf(change)).text).toContain("What you asked may have been done, or not.");
+  });
+
+  it.each([400, 401, 403, 409, 412, 413, 422, 428, 429, 500, 503])(
+    "was not made when the API says why: %s",
+    async (status) => {
+      answers(problem(status, { title: "No.", code: "some_code" }));
+      expect(await errorOf(change)).toEqual({ text: "No.", done: false, code: "some_code" });
+    },
+  );
 
   it.each([
     ["token", () => api.createToken(token)],
     ["key", () => api.createTsigKey("example.net", key)],
   ])("has lost the secret that it shows only once: %s", async (what, run) => {
-    answers(() => Response.json({}));
-    const { text, done } = await errorOf(run);
-    expect(done).toBe(true);
-    expect(text).toContain(`the secret of the ${what} is lost`);
-    expect(text).toContain(`remove the ${what} if it is there, and create another one`);
+    for (const make of [() => Response.json({}), page(502), fallen]) {
+      answers(make);
+      const { text, done } = await errorOf(run);
+      expect(done).toBe(true);
+      expect(text).toContain(`If it was done, the secret of the ${what} is lost`);
+      expect(text).toContain(`Remove the ${what} if it is on the list, and create another one`);
+    }
   });
 
-  it.each<[string, number, () => Promise<unknown>]>([
-    ["something that is only read", 200, () => api.me(signal)],
-    ["the plan of a restoration", 200, () => api.planRestore("example.net", target, signal)],
-    ["a sign-in", 200, () => api.login("admin", "x")],
-    ["a sign-out", 200, () => api.logout()],
-    ["a change that was refused", 502, () => api.createToken(token)],
-  ])("is not what is said of %s", async (_, status, run) => {
-    answers(() => new Response("<html></html>", { status }));
+  it.each<[string, () => Promise<unknown>]>([
+    ["something that is only read", () => api.me(signal)],
+    ["the plan of a restoration", () => api.planRestore("example.net", target, signal)],
+    ["a sign-in", () => api.login("admin", "x")],
+    ["a sign-out", () => api.logout()],
+  ])("is not what is said of %s", async (_, run) => {
+    for (const status of [200, 502]) {
+      answers(page(status));
+      const { text, done } = await errorOf(run);
+      expect(done).toBe(false);
+      expect(text).toContain("What answered is not the API of this server");
+      expect(text).not.toContain("may have been done");
+    }
+    answers(fallen);
     const { text, done } = await errorOf(run);
     expect(done).toBe(false);
-    expect(text).toContain("What answered is not the API of this server");
+    expect(text).toBe("The server did not answer. Check your connection and try again.");
+  });
+
+  it("is known not to be made when it could not even be written", async () => {
+    const spy = answers(() => Response.json({}));
+    const { done, code } = await errorOf(() => api.restore("example.net", target, "\u2603"));
+    expect({ done, code }).toEqual({ done: false, code: "not_sent" });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, string, boolean[], boolean]>([
+    ["there was no network", "ns1.example.net", [false, false], false],
+    ["the network came back meanwhile", "ns1.example.net", [false, true], true],
+    ["the network fell after it was sent", "ns1.example.net", [true, false], true],
+    ["this machine is the server: localhost", "localhost", [false, false], true],
+    ["this machine is the server: 127.0.0.1", "127.0.0.1", [false, false], true],
+    ["this machine is the server: ::1", "[::1]", [false, false], true],
+    ["its name only looks like this machine", "localhost.example.net", [false, false], false],
+  ])("when %s", async (_, hostname, network, maybe) => {
+    vi.stubGlobal("location", { hostname });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    const online = vi.spyOn(navigator, "onLine", "get");
+    for (const now of network) online.mockReturnValueOnce(now);
+    answers(fallen);
+    const { text, done, code } = await errorOf(change);
+    expect(done).toBe(maybe);
+    expect(code).toBe(maybe ? "no_answer" : "not_sent");
+    if (!maybe) expect(text).toContain("this was not sent");
+  });
+
+  it("may have been made when an error of this program stops the rest", () => {
+    expect(mayBeDone(new TypeError("x"))).toBe(true);
   });
 });
 

@@ -4,7 +4,7 @@ import { api } from "../api/client";
 import { useAction } from "../hooks/useAction";
 import { usePages } from "../hooks/usePages";
 import { useStatus } from "../layout/status";
-import { ActionError, Loading, PagesView } from "../ui/Async";
+import { ChangeError, Loading, PagesView } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
 import { SelectField } from "../ui/fields";
@@ -43,6 +43,7 @@ export function LoggingPage() {
             description="Writes each query that this server answers, for every zone, in its query log. The log keeps the address of who asks. It applies only to this server."
             name="query logging"
             until={status.query_log_until}
+            onRead={refresh}
             onChange={async (hours) => {
               await api.setServerQueryLog(hours);
               refresh();
@@ -90,6 +91,7 @@ export function LoggingPage() {
             description="Writes every DNS request and answer in full, and the ones of the API without passwords, tokens or secrets. It is a lot of data: use it for a short time."
             name="debug mode"
             until={status.debug_until}
+            onRead={refresh}
             onChange={async (hours) => {
               await api.setDebug(hours);
               refresh();
@@ -108,10 +110,11 @@ interface SwitchProps {
   name: string;
   until: string | null;
   onChange: (hours: number | null) => Promise<void>;
+  onRead: () => void;
 }
 
 /** Something that stays on for at most 72 hours. */
-function Switch({ id, title, description, name, until, onChange }: SwitchProps) {
+function Switch({ id, title, description, name, until, onChange, onRead }: SwitchProps) {
   const notify = useNotify();
   const [hours, setHours] = useState("1");
   const on = until !== null;
@@ -138,7 +141,15 @@ function Switch({ id, title, description, name, until, onChange }: SwitchProps) 
           onChange={setHours}
         />
       )}
-      <ActionError title={`Could not change ${name}`} error={change.error} />
+      <ChangeError
+        title={`Could not change ${name}`}
+        change={change}
+        advice="Read the state of the server before you try again."
+        onRead={() => {
+          change.settle();
+          onRead();
+        }}
+      />
       <p>
         <Button isPending={change.pending} onPress={change.run}>
           {on ? `Turn ${name} off` : `Turn ${name} on`}

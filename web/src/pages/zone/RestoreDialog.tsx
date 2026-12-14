@@ -2,7 +2,7 @@ import { api } from "../../api/client";
 import type { Batch, RestoreTarget } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { useResource } from "../../hooks/useResource";
-import { ActionError, ResourceView } from "../../ui/Async";
+import { ChangeError, ResourceView } from "../../ui/Async";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
@@ -68,7 +68,11 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
           )
         }
       </ResourceView>
-      <ActionError title="Nothing was restored" error={restore.error} />
+      <ChangeError
+        title="Nothing was restored"
+        change={restore}
+        advice="Compare again: if it was done, there is nothing left to restore."
+      />
       <div className="dialog-actions">
         {canEdit && (
           <p className="muted">
@@ -79,7 +83,7 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
         {canEdit && restore.error !== undefined && (
           <Button
             onPress={() => {
-              restore.clear();
+              restore.settle();
               plan.reload();
             }}
           >

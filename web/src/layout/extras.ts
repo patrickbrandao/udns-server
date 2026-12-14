@@ -9,6 +9,8 @@ export interface Extras {
   bar?: ReactNode;
   /** The same on the error page, where nothing else of the interface can be used. */
   notice?: ReactNode;
+  /** One line in the review of what is about to be saved, which may cover the bar. */
+  review?: ReactNode;
   /** Below the sign-in form. */
   signIn?: ReactNode;
 }

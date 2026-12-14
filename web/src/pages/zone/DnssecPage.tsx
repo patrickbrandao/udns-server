@@ -106,6 +106,10 @@ export function DnssecPage() {
               onClose={() => {
                 setQuestion(undefined);
               }}
+              onRead={() => {
+                resource.reload();
+                reload();
+              }}
               onConfirm={async () => {
                 const next = await api.dnssecAction(zone.name, question.action, state.version, {
                   ...(question.asks === "denial" ? { denial } : {}),
