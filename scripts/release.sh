@@ -37,8 +37,8 @@
 #
 # Every Git object of the commit has its hash calculated again on the way to the copy, and the Git
 # commands that could run a program named in a configuration do not read the one of the repository nor of
-# the user (task 115): see "The copy", below. Node.js looks for modules, and npm for programs, in the
-# node_modules of every folder above: the interface is built where there is none.
+# the user (task 115): see "The copy", below. Node.js looks for modules in the node_modules of every
+# folder above: the interface is built where there is none and where no other user can make one (task 116).
 #
 # The image has the same binaries as dist (D-0027), with the sums of SHA256SUMS: a file of the image
 # tells them to use its defaults (D-0053). The image is the last stage of the Dockerfile, in which
@@ -113,7 +113,18 @@ fi
 
 # The repository of the user. rev-parse and config run no program, whatever the configuration says.
 # Every other Git command here works on the copy, with the configuration of git_clean.
-root=$(git rev-parse --show-toplevel)
+# real_path: the current folder, without links and, on macOS, with its name as it is on the disk, which
+# the pwd of the shell does not give.
+real_path() {
+	env pwd -P
+}
+root=$(git rev-parse --show-toplevel) || fail "this is not a working tree of Git (message above)"
+root=$(cd "$root" && real_path) || fail "cannot enter the working tree that Git names (message above)"
+# Another one when core.worktree, in the configuration of the repository, names it, or when the script is
+# called from another repository: the version would be the one of that repository.
+tree=$(cd "${0%/*}/.." && real_path)
+[ "$root" = "$tree" ] ||
+	fail "Git says that the working tree is $root, and this script is the one of $tree: run it from its own repository, and see git config --show-origin core.worktree"
 cd "$root"
 commit=$(git rev-parse --verify HEAD)
 main=$(git rev-parse --verify --quiet refs/remotes/origin/main) || main=
@@ -122,6 +133,8 @@ user_objects=$(git rev-parse --path-format=absolute --git-path objects)
 user_index=$(git rev-parse --path-format=absolute --git-path index)
 user_exclude=$(git rev-parse --path-format=absolute --git-path info/exclude)
 user_ignore=$(git config --type=path --get core.excludesFile) || user_ignore=
+shallow=$(git rev-parse --is-shallow-repository)
+partial=$(git config --get-regexp '^(extensions\.partialclone|remote\..*\.promisor)$') || partial=
 
 # Only a commit of origin/main is released. origin/main is the last fetched state: run git
 # fetch origin first.
@@ -147,14 +160,15 @@ remove_folder() {
 	rm -rf "$1" 2>/dev/null || true
 }
 
-# interface_folder <process>.<random>: where that run builds the interface when it cannot be in .cache/.
-interface_folder() {
-	printf '%s/udns-release.%s' "${TMPDIR:-/tmp}" "$1"
-}
-
-# remove_interface <process>.<random>
+# remove_interface <folder of a run>: the folder where that run built the interface, when it was not in its
+# own. The run wrote it down, since the next one may have another TMPDIR.
 remove_interface() {
-	built_in=$(interface_folder "$1")
+	[ -f "$1/interface.at" ] || return 0
+	built_in=$(cat "$1/interface.at")
+	case $built_in in
+	/*/udns-release."${1##*/release.}") ;;
+	*) return 0 ;;
+	esac
 	if [ -d "$built_in" ] && [ ! -L "$built_in" ]; then
 		remove_folder "$built_in"
 	fi
@@ -182,8 +196,8 @@ if owner_runs "$$"; then
 			continue
 		fi
 		echo "$mode: removing $old, left by a run that did not end by itself"
+		remove_interface "$old"
 		remove_folder "$old"
-		remove_interface "${old##*/release.}"
 		remove_unchecked "${old##*/release.}"
 	done
 fi
@@ -195,11 +209,13 @@ cleanup() {
 	if [ -n "$unchecked" ]; then
 		remove_unchecked "$run"
 	fi
-	remove_interface "$run"
+	remove_interface "$work"
 	remove_folder "$work"
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 131' QUIT
 
 # --- The copy ---
 # Git without the configuration of the user and of the system, whose filters, attributes and line
@@ -236,7 +252,22 @@ copy_commit() {
 			--no-write-fetch-head "$work/sender" 'refs/release/*:refs/release/*' &&
 		git_clean -C "$src" checkout -q --detach "$commit"
 }
-copy_commit || fail "cannot copy the commit $commit and its history: an object is missing in the repository, or its content is not the one of its name (message above). Run git fsck --full; in a shallow clone, git fetch --unshallow"
+copied=1
+copy_commit 2>"$work/copy.log" || copied=
+cat "$work/copy.log" >&2
+if [ -z "$copied" ]; then
+	# The words of git fsck, which the fetch runs on each object: the name of the object and the one of the rule.
+	if grep -Eq '^error: object [0-9a-f]+: [A-Za-z]+: |fsck error' "$work/copy.log"; then
+		why="an object has the content of its name, but git fsck refuses what it says (message above). No version is built from such a history"
+	elif [ "$shallow" = true ]; then
+		why="this is a shallow clone, which has not the whole history. Run git fetch --unshallow"
+	elif [ -n "$partial" ]; then
+		why="this is a partial clone (git clone --filter), which has not every object. Run git fetch --refetch --no-filter, or use a whole clone"
+	else
+		why="an object is missing in the repository, or its content is not the one of its name (message above). Run git fsck --full"
+	fi
+	fail "cannot copy the commit $commit and its history: $why"
+fi
 
 # git_tree <arguments...>: Git on the working tree, with a copy of its index, compared with the copy of
 # the commit. Only the lists of ignored files are the ones of the user.
@@ -273,8 +304,12 @@ elif [ -n "$main" ] && git_clean -C "$src" merge-base --is-ancestor "$commit" "$
 else
 	fail "HEAD ($commit) is not in origin/main (or origin/main is unknown): a version is built only from a commit already sent to main. Run git fetch origin and check out a commit of main; for a local rehearsal whose artifacts are never published, set RELEASE_REHEARSAL=1"
 fi
-if [ -z "$tag" ] || [ "$(git_clean -C "$src" rev-parse --verify --quiet "$tag^{commit}")" != "$commit" ]; then
+if [ -z "$tag" ]; then
 	echo "$mode: warning: HEAD has no tag v$version; create it on this commit before publishing (D-0050)" >&2
+elif ! tagged=$(git_clean -C "$src" rev-parse --verify --quiet "$tag^{commit}" 2>/dev/null); then
+	echo "$mode: warning: HEAD has no tag v$version: the one that exists names no commit. Never publish this with it (D-0050)" >&2
+elif [ "$tagged" != "$commit" ]; then
+	echo "$mode: warning: HEAD has no tag v$version: the one that exists names another commit, $tagged. Never publish this with it (D-0050)" >&2
 fi
 
 # The version written into the artifacts and their names.
@@ -315,15 +350,12 @@ go_release() {
 		GOCACHE="$work/go-build" GOMODCACHE="$work/go-mod" GOPROXY="$proxy" go "$@")
 }
 
-# npm_release <arguments...>: npm on the interface, in $web, with a cache of this run for every
-# command (npm run writes there too) and without the .npmrc of the user and of the system. HOME is a
-# folder of this run: Node.js also looks for modules in .node_modules and .node_libraries there.
-# --no-workspaces: a package.json in a folder above, also outside the repository, could take this one
-# as a workspace, and npm would install what that one and its package-lock.json ask for. Only the
-# command line turns that off.
-npm_release() {
+# in_interface <program> <arguments...>: npm or node on the interface, in $web, with a cache of this run for
+# npm and without the .npmrc of the user and of the system. HOME is a folder of this run: Node.js also
+# looks for modules in .node_modules and .node_libraries there.
+in_interface() {
 	(cd "$web" && env HOME="$work/npm" NODE_DISABLE_COMPILE_CACHE=1 npm_config_cache="$work/npm/cache" \
-		npm_config_userconfig="$work/npm/user" npm_config_globalconfig="$work/npm/global" npm --no-workspaces "$@" >/dev/null)
+		npm_config_userconfig="$work/npm/user" npm_config_globalconfig="$work/npm/global" "$@" >/dev/null)
 }
 
 # compile <arch>: the binary of the version, in $work/out. The stage build of the Dockerfile has the
@@ -354,11 +386,10 @@ sum_in() {
 		END { if (found != 1 || sum !~ /^[0-9a-f]+$/) exit 1; print sum }' "$1"
 }
 
-# modules_above <folder>: the first node_modules in this folder or in one above it, or nothing. npm run
-# puts the programs of each one before the ones of PATH, node included, and Node.js, TypeScript and Vite
-# take from there the modules that web/node_modules has not.
+# modules_above <folder>: the first node_modules in this folder or in one above it, or nothing. Node.js,
+# TypeScript and Vite take from there the modules that web/node_modules has not.
 modules_above() {
-	above=$(cd "$1" && pwd -P) || fail "there is no folder $1"
+	above=$1
 	while :; do
 		if [ -e "$above/node_modules" ] || [ -L "$above/node_modules" ]; then
 			printf '%s' "$above/node_modules"
@@ -369,6 +400,33 @@ modules_above() {
 	done
 }
 
+# interface_place: makes the folder where the interface is built, $place: in .cache/ or, when that one
+# does not serve, in the folder of temporary files. No other user can write there nor in a folder above,
+# so none can put a node_modules there later: that there is none now is true until the end.
+interface_place() {
+	for base in "$work" "${TMPDIR:-/tmp}"; do
+		# Without links, as everything below sees it: who can change a link is not checked.
+		at=$(cd "$base" && real_path) || fail "cannot enter the folder $base"
+		if others=$(sh "$src/scripts/check-folder.sh" "$at"); then
+			found=$(modules_above "$at")
+			if [ -z "$found" ]; then
+				place=$at/interface
+				if [ "$base" != "$work" ]; then
+					place=$at/udns-release.$run
+					echo "$mode: building the web interface in $place"
+					# For remove_interface, before the folder exists.
+					printf '%s\n' "$place" >"$work/interface.at"
+				fi
+				mkdir -m 700 "$place" || fail "cannot make the folder $place"
+				return
+			fi
+			others="there is $found, where Node.js would look for modules"
+		fi
+		echo "$mode: the web interface is not built in $at: $others"
+	done
+	fail "there is no folder to build the web interface in: set TMPDIR to a folder with no node_modules, and where no other user writes, which must hold for the folders above too (docs/development.md)"
+}
+
 # build_interface: the package web embeds web/dist. When the binary imports it, the interface is
 # built in the copy first, from package-lock.json, without install scripts; otherwise the build would
 # be lost work (today cmd/udns-server does not import it).
@@ -377,26 +435,27 @@ build_interface() {
 	deps=$(go_release amd64 list -deps ./cmd/udns-server) || fail "go list -deps ./cmd/udns-server failed"
 	if printf '%s\n' "$deps" | grep -qxF "$module/web"; then
 		echo "$mode: the binary imports $module/web: building the web interface"
-		# In .cache/, or in the folder of temporary files when there is a node_modules above the first. In
-		# a folder of its own: the interface needs nothing of the rest of the repository.
-		place=$work/interface
-		found=$(modules_above "$work")
-		if [ -n "$found" ]; then
-			place=$(interface_folder "$run")
-			echo "$mode: there is $found, where Node.js would look for programs and modules: building the interface in $place"
-			found=$(modules_above "${place%/*}")
-			[ -z "$found" ] || fail "there is $found too, outside the commit: set TMPDIR to a folder with no node_modules in it nor in the folders above"
-		fi
-		mkdir -m 700 "$place" || fail "cannot make the folder $place"
+		# In a folder of its own: the interface needs nothing of the rest of the repository.
+		interface_place
 		web=$place/web
 		cp -R "$src/web" "$web"
 		# Vite runs the PostCSS configuration of the folders above, up to the root of a workspace. With
 		# this file, the root is here.
 		: >"$web/pnpm-workspace.yaml"
-		npm_release ci --ignore-scripts --no-audit --no-fund && npm_release run build ||
+		# The script build of package.json, without npm run, which would take programs, node included, from
+		# the node_modules/.bin of every folder above before the ones of PATH.
+		in_interface node -e 'const s = require("./package.json").scripts;
+			process.exit(s.build === "tsc --noEmit && vite build" && !s.prebuild && !s.postbuild ? 0 : 1)' ||
+			fail "the script build of web/package.json is not \"tsc --noEmit && vite build\" alone, which is what scripts/release.sh runs: change both"
+		# --no-workspaces: a package.json in a folder above, also outside the repository, could take this one
+		# as a workspace, and npm would install what that one and its package-lock.json ask for. Only the
+		# command line turns that off.
+		in_interface npm --no-workspaces ci --ignore-scripts --no-audit --no-fund &&
+			in_interface node node_modules/.bin/tsc --noEmit &&
+			in_interface node node_modules/.bin/vite build ||
 			fail "the web interface did not build"
-		[ -f "$web/dist/index.html" ] || fail "web/dist/index.html is missing after npm run build"
-		# The folder of temporary files may be one where others write.
+		[ -f "$web/dist/index.html" ] || fail "web/dist/index.html is missing after the build"
+		# Only this user and root could have made one.
 		found=$(modules_above "$place")
 		[ -z "$found" ] || fail "$found appeared while the interface was being built"
 		rm -rf "$src/web/dist"
@@ -498,9 +557,24 @@ esac
 if [ -n "$rehearsal" ]; then
 	out=$out/rehearsal
 fi
+# Without links nor //, as $root is: the part that exists, and the rest after it, which dist will make.
+given=$out
+rest=
+while [ ! -e "$out" ] && [ ! -L "$out" ]; do
+	rest=/${out##*/}$rest
+	out=${out%/*}
+	[ -n "$out" ] || out=/
+done
+case $rest/ in
+*/../*) fail "the output folder $given has .. after a folder that does not exist" ;;
+esac
+exists=$(cd "$out" && real_path) || fail "the output folder $given cannot be made: $out is not a folder that this user can enter"
+out=${exists%/}$(printf '%s' "$rest" | tr -s /)
+out=${out%/}
 # Inside the repository, the output must be ignored by Git (dist/ is): otherwise the next run
 # would find untracked files and refuse to build.
 case $out in
+"$root") fail "the output folder is the repository itself; write the artifacts to dist/ or outside the repository" ;;
 "$root"/*)
 	git_tree check-ignore -q -- "${out#"$root"/}/SHA256SUMS" ||
 		fail "the output folder ${out#"$root"/} is not ignored by Git; write the artifacts to dist/ or outside the repository"

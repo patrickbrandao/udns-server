@@ -220,6 +220,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   nor any `node` or module from a `node_modules` in a folder above the repository.
 - `make check` passes when `TMPDIR` has two slashes together, or when a script adds one to a `TMPDIR` that ends in one, as
   on macOS.
+- `make dist` and `make image` build the web interface only in a folder where no other user can put a `node_modules`, also
+  during the build, nor in one above it: with a shared `TMPDIR` such as `/tmp`, and nowhere else to build, they stop and ask
+  for another one. They also refuse a `core.worktree` that names another repository and an output folder that Git does not
+  ignore, however it is written, tell a partial clone and a history that `git fsck` refuses from a missing object, and
+  leave nothing after `Ctrl+\`.
 
 ## [0.0.1] - 2026-12-13
 

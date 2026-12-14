@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 114, 115 and 119), and that
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 114, 115, 116 and 119), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
@@ -25,6 +25,10 @@
 # golang.org/x/crypto into the Go module cache. Slow: some cases run a whole make check or
 # make check-full; all of them take about 50 minutes on an idle machine, and well over an
 # hour on a loaded one (83 minutes measured).
+#
+# The cases that build the web interface with make dist (release-environment, release-node and
+# release-shared) need a TMPDIR where no other user writes, nor in the folders above, which /tmp is
+# not: on Linux, set it to a folder of yours, with no node_modules in it nor above.
 #
 # SELFTEST_KEEP=1 keeps the scratch copy.
 set -eu
@@ -73,10 +77,12 @@ release-main|make dist refuses a HEAD outside origin/main, builds it with RELEAS
 release-cache|a changed entry in the Go build cache and a changed module in the module cache, both proved to reach a binary built with them, do not reach the binaries of make dist, which are the same each time; a changed zip file of a module fails
 release-toolchain|with a Go older than the one of go.mod, make dist and make image do not run the toolchain that is extracted in the module cache, where one was planted and proved to run; the binaries are the same
 release-environment|GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, GOFLAGS, NODE_ENV, the .npmrc and the Git configuration of HOME, and an npm workspace in a folder above do not change the binaries of make dist, with the web interface in them; npm writes nothing to the cache of the user, and no argument of scripts/release.sh skips the cleaning of the environment
-release-objects|make dist refuses a commit when a file, a tree or the commit itself has another content under its name in the objects of Git, loose, in a pack or in a folder that the repository borrows from, the first two proved to reach a shared clone; refs/replace, info/grafts and a changed shallow file do not put a commit in origin/main
+release-objects|make dist refuses a commit when a file, a tree or the commit itself has another content under its name in the objects of Git, loose, in a pack or in a folder that the repository borrows from, the first two proved to reach a shared clone, and a commit that git fsck refuses, with a message of its own; in a partial clone, what the message says to run repairs it; refs/replace, info/grafts and a changed shallow file do not put a commit in origin/main
 release-git-programs|no program named in the configuration of Git of HOME or of the repository (core.fsmonitor, filters, gpg.program and others), in its hooks or in the configuration of a submodule runs in make dist, each proved to run with git status, git log or git checkout
 release-node|a node and modules planted in node_modules of a folder above the repository and in HOME, proved to run in a build of the interface, do not run in make dist, which gives the same binaries; when the folder of temporary files has one above it too, make dist says so and stops
-release-leftovers|make dist removes the folders and the images of runs that were killed, and nothing else: the ones of a run still going stay, which then ends with the right binaries, and so do a link and, when ps shows nothing, every folder; a run that gets SIGTERM or SIGINT leaves nothing, and one whose go command fails says so
+release-shared|a node and a module that another process puts in a folder above the interface while make dist builds it, proved to run in a build there, do not run: make dist does not build in a folder where other users write, nor below one, takes the one of temporary files or, when that one is shared too, stops; the folder of the interface is closed to others; a node_modules that appears in a folder of the user stops make dist, and its node does not run; scripts/check-folder.sh tells the folders where others write by the mode, the group, the owner of the folder above, links and, on macOS, the access control list
+release-paths|make dist refuses a core.worktree that names another repository, and to run from another one; an output folder inside the repository that Git does not ignore, written with //, through a link or as the repository itself, one with .. after a folder that does not exist and one below a file or a broken link; and it says what is wrong with a tag that names a tree or another commit
+release-leftovers|make dist removes the folders and the images of runs that were killed, and nothing else: the ones of a run still going stay, which then ends with the right binaries, and so do a link and, when ps shows nothing, every folder; a run that gets SIGTERM, SIGINT, SIGHUP or SIGQUIT leaves nothing, and one whose go command fails says so
 release-image|changed entries in the build cache of Docker, proved to reach the image of docker build for both architectures, do not reach the one of make image, where Docker compiles nothing and takes no layer of an earlier build; its binaries have the sums that it prints, the same each time and with GOAMD64 and the others in the environment; they are the ones of SHA256SUMS of make dist and of docker build for both architectures, and make image refuses a SHA256SUMS that has others, also for a version, and, before the tests, one without the sum of a binary, one with two lines for it and, for a version, none
 release-image-failure|make image gives no image, and leaves the one of the same name as it was, when a test of the image fails, also when the same files passed before, when the output has no result of a test, and when the binary read back from the image is another one
 release-spaces|make dist and make image work in a folder with spaces and a quote in its name
@@ -1949,8 +1955,10 @@ func main() {
 	must(file.Close())
 }
 EOF
+	# The package may be in a folder of its module, after the version.
 	zip=${dep#* "$lab"/mod/}
-	zip=$lab/mod/cache/download/${zip%@*}/@v/${zip##*@}.zip
+	zip_version=${zip##*@}
+	zip=$lab/mod/cache/download/${zip%@*}/@v/${zip_version%%/*}.zip
 	if ! sh scripts/check-cache.sh go run "$lab/add.go" "$zip" "$lab/changed.zip" >"$log" 2>&1 ||
 		! mv -f "$lab/changed.zip" "$zip"; then
 		bad "release, module cache: the zip file of the module was not changed, so it proves nothing"
@@ -2031,6 +2039,7 @@ case_release_toolchain() {
 # --- The environment and the npm cache of a version (task 098) ---------------------------------
 case_release_environment() {
 	echo "selftest: release, the environment does not change the binaries"
+	private_work || return 0
 	rm -rf dist
 	lab=$work/lab
 	mkdir -p "$lab/home/go/pkg"
@@ -2209,9 +2218,129 @@ case_release_objects() {
 			ok "release, $how: make dist refuses a HEAD outside origin/main"
 		fi
 	done
+
+	# The content of its name, and not what Git writes: an author without an address.
+	repository_of_the_case
+	git cat-file commit HEAD | sed 's/^author .*/author selftest 1700000000 +0000/' >"$lab/refused"
+	git reset -q --hard "$(git hash-object -t commit -w --stdin --literally <"$lab/refused")"
+	if ! git clone -q --no-local . "$lab/shared" >"$log" 2>&1; then
+		bad "release, fsck: Git does not copy the commit by itself, so it proves nothing"
+		show_log
+	elif ! release_dist fail RELEASE_REHEARSAL=1 || ! grep -q 'but git fsck refuses what it says' "$log" || [ -e dist ]; then
+		bad "release, fsck: make dist did not refuse a commit that git fsck refuses, or did not say so"
+		show_log
+	else
+		ok "release, fsck: make dist refuses a commit that git fsck refuses, and says so"
+	fi
+
+	# Without the file that only the history has. The second run stops later, at the output folder.
+	repository_of_the_case
+	git config uploadpack.allowFilter true
+	git reset -q --hard "$other_commit"
+	git clone -q --filter=blob:none "file://$lab/repo" "$lab/partial" >"$log" 2>&1 || show_log
+	cd "$lab/partial"
+	if ! release_dist fail RELEASE_REHEARSAL=1 || ! grep -q 'Run git fetch --refetch --no-filter' "$log" || [ -e dist ]; then
+		bad "release, partial clone: make dist did not refuse it, or did not say what it is"
+		show_log
+	elif ! git fetch -q --refetch --no-filter >"$log" 2>&1 || release_to zzselftest-out ||
+		! grep -q 'is not ignored by Git' "$log"; then
+		bad "release, partial clone: what make dist says to run does not repair it"
+		show_log
+	else
+		ok "release, partial clone: make dist refuses it, and what it says to run repairs it"
+	fi
 	cd "$copy"
 	chmod -R u+w "$lab"
 	rm -rf "$lab"
+	reset_copy
+}
+
+# --- The folders and the tag of a version (task 116) ----------------------------------------------
+# release_to <output folder>: scripts/release.sh, for a rehearsal.
+release_to() {
+	RELEASE_REHEARSAL=1 sh scripts/release.sh dist 0.0.1 "$1" >"$log" 2>&1
+}
+
+# refused_path <name> <message>: the last run stopped with that message and wrote nothing.
+refused_path() {
+	if grep -qF "$2" "$log" && [ ! -e dist ] && [ ! -e "$lab/other/dist" ] && [ ! -e zzselftest-out ] &&
+		[ ! -e SHA256SUMS ] && [ ! -e rehearsal ]; then
+		ok "release, $1: make dist refuses it:"
+		grep -F "$2" "$log" | cut -c1-160 | sed 's/^/    | /'
+	else
+		bad "release, $1: make dist did not refuse it, or not with the right message"
+		show_log
+	fi
+}
+
+case_release_paths() {
+	echo "selftest: release, the working tree, the output folder and the tag"
+	lab=$(cd "$work" && pwd -P)/lab
+	here=$(pwd -P)
+	rm -rf dist
+	mkdir -p "$lab/elsewhere"
+	git clone -q --shared "$copy" "$lab/other"
+	git -C "$lab/other" -c user.name=selftest -c user.email=selftest@example.invalid commit -q --allow-empty -m "selftest: another repository"
+	other_commit=$(git -C "$lab/other" rev-parse HEAD)
+	ln -s "$here" "$lab/link"
+
+	another="Git says that the working tree is $lab/other, and this script is the one of $here"
+	git config core.worktree "$lab/other"
+	if [ "$(git rev-parse --show-toplevel)" != "$lab/other" ]; then
+		bad "release, core.worktree: Git does not follow it, so it proves nothing"
+	fi
+	release_to dist || true
+	refused_path "core.worktree" "$another"
+	git config --unset core.worktree
+	(cd "$lab/other" && RELEASE_REHEARSAL=1 sh "$here/scripts/release.sh" dist 0.0.1 dist >"$log" 2>&1) || true
+	refused_path "called from another repository" "$another"
+
+	for path in zzselftest-out "$here//zzselftest-out" "$lab/link/zzselftest-out" "$lab/elsewhere/..//link/zzselftest-out/more/"; do
+		release_to "$path" || true
+		refused_path "output folder $path" "dist: the output folder zzselftest-out"
+	done
+	release_to dist/zz/../../zzselftest-out || true
+	refused_path "output folder with .. after one that does not exist" "has .. after a folder that does not exist"
+	for path in README.md/zz "$lab/nowhere/zz"; do
+		ln -sf "$lab/none" "$lab/nowhere"
+		release_to "$path" || true
+		refused_path "output folder $path" "${path%/zz} is not a folder that this user can enter"
+	done
+	# Of a version, which must be in origin/main: a rehearsal has a folder of its own there.
+	main_before=$(git rev-parse --verify --quiet refs/remotes/origin/main || true)
+	git update-ref refs/remotes/origin/main HEAD
+	sh scripts/release.sh dist 0.0.1 "$lab/link" >"$log" 2>&1 || true
+	refused_path "output folder of a version, the repository itself" "the output folder is the repository itself"
+	if [ -n "$main_before" ]; then
+		git update-ref refs/remotes/origin/main "$main_before"
+	else
+		git update-ref -d refs/remotes/origin/main
+	fi
+
+	# The warning about the tag comes before the output folder, which ends the run.
+	git fetch -q --no-tags "$lab/other" HEAD
+	git tag -d v0.0.1 >/dev/null 2>&1 || true
+	for tagged in "$(git rev-parse 'HEAD^{tree}')" "$other_commit"; do
+		git tag v0.0.1 "$tagged"
+		expected="the one that exists names another commit, $tagged"
+		[ "$tagged" = "$other_commit" ] || expected='the one that exists names no commit'
+		release_to zzselftest-out || true
+		if grep -qF "warning: HEAD has no tag v0.0.1: $expected" "$log" && ! grep -qE '^(error|fatal):' "$log"; then
+			ok "release, tag: $expected"
+		else
+			bad "release, tag: make dist does not say that $expected, or shows an error of Git"
+			show_log
+		fi
+		git tag -d v0.0.1 >/dev/null
+	done
+
+	if release_to "$lab/link//dist/more/" && [ -s dist/more/rehearsal/SHA256SUMS ]; then
+		ok "release, output folder: one that Git ignores serves, written with // and through a link"
+	else
+		bad "release, output folder: one that Git ignores does not serve"
+		show_log
+	fi
+	rm -rf "$lab" dist
 	reset_copy
 }
 
@@ -2333,13 +2462,9 @@ EOF
 }
 
 # --- Node.js of a folder above (task 115) ---------------------------------------------------------
-case_release_node() {
-	echo "selftest: release, programs and modules of Node.js in folders above"
-	rm -rf dist
-	lab=$(cd "$work" && pwd -P)/lab
-	above=$(cd "$work" && pwd -P)/node_modules
-	mkdir -p "$lab/home/go/pkg" "$lab/home/.node_modules/zzselftest-home"
-	ln -s "$(go env GOMODCACHE)" "$lab/home/go/pkg/mod"
+# interface_that_looks_above: a commit whose binary has the interface, and whose vite.config.ts takes
+# two modules that are not in web/node_modules.
+interface_that_looks_above() {
 	# The packages of the interface have such optional modules, which Node.js looks for in every folder above.
 	cat >web/zzselftest.config.ts <<'EOF'
 import { createRequire } from "node:module";
@@ -2356,6 +2481,28 @@ EOF
 	printf 'import "./zzselftest.config";\n' | cat - web/vite.config.ts >"$work/changed"
 	cp "$work/changed" web/vite.config.ts
 	text_in_the_binary web
+}
+
+# private_work: true when no other user writes in the folders of the selftest, which make dist needs for
+# the interface.
+private_work() {
+	for f in "$work" "${TMPDIR:-/tmp}"; do
+		if ! sh scripts/check-folder.sh "$f" >"$log"; then
+			bad "$current_case: $(cat "$log"): set TMPDIR to a folder of yours (see the start of this script)"
+			return 1
+		fi
+	done
+}
+
+case_release_node() {
+	echo "selftest: release, programs and modules of Node.js in folders above"
+	private_work || return 0
+	rm -rf dist
+	lab=$(cd "$work" && pwd -P)/lab
+	above=$(cd "$work" && pwd -P)/node_modules
+	mkdir -p "$lab/home/go/pkg" "$lab/home/.node_modules/zzselftest-home"
+	ln -s "$(go env GOMODCACHE)" "$lab/home/go/pkg/mod"
+	interface_that_looks_above
 	if ! release_dist 0 RELEASE_REHEARSAL=1 HOME="$lab/home" || grep -q 'where Node.js would look' "$log" ||
 		! has_text 'assets/index-' dist/rehearsal/udns-server_*; then
 		bad "release, node: make dist did not build binaries with the web interface, in .cache/"
@@ -2401,6 +2548,174 @@ EOF
 	reset_copy
 }
 
+# --- The interface in a folder where others write (task 116) ---------------------------------------
+# plant_node <folder> [node]: puts in the node_modules of that folder a node that says that it ran and,
+# without the second argument, a module that does too.
+plant_node() {
+	mkdir -p "$1/node_modules/.bin"
+	printf '#!/bin/sh\necho "node $1" >>"%s"\nexec "%s" "$@"\n' "$lab/ran" "$(command -v node)" >"$1/node_modules/.bin/node"
+	chmod +x "$1/node_modules/.bin/node"
+	[ -z "${2:-}" ] || return 0
+	mkdir -p "$1/node_modules/zzselftest-above"
+	printf 'require("fs").appendFileSync("%s", "module\\n");\n' "$lab/ran" >"$1/node_modules/zzselftest-above/index.js"
+}
+
+# folder_is <private | shared> <name> <folder>: what scripts/check-folder.sh says of it.
+folder_is() {
+	rc=0
+	sh scripts/check-folder.sh "$3" >"$log" 2>&1 || rc=$?
+	if { [ "$1" = private ] && [ "$rc" -eq 0 ] && [ ! -s "$log" ]; } ||
+		{ [ "$1" = shared ] && [ "$rc" -eq 1 ] && grep -q '^others can write in ' "$log"; }; then
+		ok "release, folder: $2: $1"
+	else
+		bad "release, folder: scripts/check-folder.sh does not say that it is $1: $2"
+		show_log
+	fi
+}
+
+# folders_that_others_write: scripts/check-folder.sh alone.
+folders_that_others_write() {
+	mkdir -p "$lab/folder/below"
+	chmod 700 "$lab/folder/below"
+	ln -s "$lab/folder/below" "$lab/link"
+	for mode in 700 755 711; do
+		chmod "$mode" "$lab/folder"
+		folder_is private "mode $mode of the folder above" "$lab/folder/below"
+	done
+	for mode in 1777 777 757 703; do
+		chmod "$mode" "$lab/folder"
+		folder_is shared "mode $mode of the folder above" "$lab/folder/below"
+	done
+	folder_is shared "mode 703 of the folder above, through a link" "$lab/link"
+	# A new folder of macOS has the group of the one above, not the one of the user.
+	chgrp "$(id -g)" "$lab/folder"
+	chmod 770 "$lab/folder"
+	if command -v getent >/dev/null 2>&1 && [ "$(id -gn)" = "$(id -un)" ]; then
+		folder_is private "mode 770, for the private group of the user" "$lab/folder"
+	else
+		folder_is shared "mode 770, for a group that is not the private one of the user" "$lab/folder"
+	fi
+	# Root may give it to any group, and any other user only to one of its own.
+	for group in $(id -G) 54321; do
+		if [ "$group" != "$(id -g)" ] && chgrp "$group" "$lab/folder" 2>/dev/null; then
+			folder_is shared "mode 770, for another group" "$lab/folder"
+			break
+		fi
+	done
+	chmod 755 "$lab/folder"
+	if [ "$(id -u)" -eq 0 ]; then
+		chown 54321 "$lab/folder"
+		folder_is shared "the folder above of another user" "$lab/folder/below"
+		chown 0 "$lab/folder"
+	fi
+	if [ "$(uname -s)" = Darwin ]; then
+		/bin/chmod +a "everyone allow add_subdirectory" "$lab/folder"
+		folder_is shared "mode 755 of the folder above, with an access control list" "$lab/folder/below"
+		/bin/chmod -N "$lab/folder"
+		/bin/chmod +a "everyone deny delete" "$lab/folder"
+		folder_is private "mode 755 of the folder above, with a list that only forbids" "$lab/folder/below"
+		/bin/chmod -N "$lab/folder"
+	fi
+}
+
+case_release_shared() {
+	echo "selftest: release, the interface in a folder where others write"
+	private_work || return 0
+	rm -rf dist
+	above=$(cd "$work" && pwd -P)
+	lab=$above/lab
+	mkdir -p "$lab/bin" "$lab/shared" "$lab/planted"
+	chmod 1777 "$lab/shared"
+	folders_that_others_write
+
+	# The other process. It acts at the same moment in every run: when npm has ended, before anything else
+	# of the interface runs. It also writes down the mode of the folder of the interface.
+	cat >"$lab/bin/npm" <<EOF
+#!/bin/sh
+"$(command -v npm)" "\$@" || exit
+ls -ld .. >>"$lab/place"
+while read -r folder; do
+	cp -R "$lab/planted/node_modules" "\$folder/node_modules" || exit
+done <"$lab/targets"
+EOF
+	chmod +x "$lab/bin/npm"
+	: >"$lab/targets"
+	plant_node "$lab/planted"
+	interface_that_looks_above
+	# So that a folder made without a mode is open to others.
+	umask_before=$(umask)
+	umask 022
+	if ! release_dist 0 RELEASE_REHEARSAL=1 PATH="$lab/bin:$PATH" || ! has_text 'assets/index-' dist/rehearsal/udns-server_* ||
+		grep -q 'is not built in' "$log"; then
+		bad "release, shared: make dist did not build binaries with the web interface, in .cache/"
+		show_log
+	fi
+	cp dist/rehearsal/SHA256SUMS "$work/sums-clean" || : >"$work/sums-clean"
+
+	# As scripts/release.sh did, below a folder that has no node_modules when the build begins.
+	mkdir -p "$lab/shared/build"
+	cp -R web "$lab/shared/build/web"
+	printf '%s\n' "$lab/shared" >"$lab/targets"
+	(cd "$lab/shared/build/web" && sh "$lab/bin/npm" ci --ignore-scripts --no-audit --no-fund && npm run build) >"$log" 2>&1 || show_log
+	for each in 'node .*/tsc' 'node .*/vite' 'module'; do
+		grep -q "^$each" "$lab/ran" || bad "release, shared: \"$each\" does not run in a build below that folder, so it proves nothing"
+	done
+	rm -rf "$lab/shared/build" "$lab/shared/node_modules" "$lab/ran"
+
+	# The repository below a folder where others write: the folder of temporary files serves.
+	chmod 1777 "$above"
+	: >"$lab/place"
+	printf '%s\n' "$above" >"$lab/targets"
+	rehearsal_is_clean "the repository below a folder where others write" PATH="$lab/bin:$PATH"
+	if [ -e "$lab/ran" ] || [ ! -e "$above/node_modules" ] || ! grep -qF "others can write in $above (mode drwxrwxrwt" "$log" ||
+		! grep -q 'building the web interface in .*/udns-release\.' "$log"; then
+		bad "release, shared: make dist ran what was put above the repository, or did not say where it builds:"
+		[ ! -e "$lab/ran" ] || sed 's/^/    | /' "$lab/ran"
+		show_log
+	else
+		ok "release, shared: make dist ran nothing of what was put above the repository during the build"
+	fi
+	if [ "$(grep -c '^drwx------' "$lab/place")" -eq 1 ] && [ "$(wc -l <"$lab/place")" -eq 1 ]; then
+		ok "release, shared: the folder of the interface is closed to other users"
+	else
+		bad "release, shared: the folder of the interface is not closed to other users:"
+		sed 's/^/    | /' "$lab/place"
+	fi
+	rm -rf "$above/node_modules" dist
+
+	# And when that one is shared too, there is nowhere.
+	printf '%s\n' "$above" "$lab/shared" >"$lab/targets"
+	if ! release_dist fail RELEASE_REHEARSAL=1 PATH="$lab/bin:$PATH" TMPDIR="$lab/shared" || [ -e "$lab/ran" ] || [ -e dist ] ||
+		! grep -qF "others can write in $lab/shared (mode drwxrwxrwt" "$log" || ! grep -q 'set TMPDIR to a folder' "$log" ||
+		[ -n "$(find "$lab/shared" -mindepth 1 -maxdepth 1 -name 'udns-release.*')" ]; then
+		bad "release, shared: make dist did not refuse a folder of temporary files where others write"
+		show_log
+	else
+		ok "release, shared: make dist refuses a folder of temporary files where others write"
+	fi
+	chmod 700 "$above"
+	rm -rf "$above/node_modules" "$lab/shared/node_modules" "$lab/ran" dist
+
+	# In a folder of this user, only a program of this user can do it, and make dist notices it at the end.
+	# With the node only: the module would run.
+	rm -rf "$lab/planted"
+	plant_node "$lab/planted" node
+	printf '%s\n' "$above" >"$lab/targets"
+	if ! release_dist fail RELEASE_REHEARSAL=1 PATH="$lab/bin:$PATH" || [ -e dist ] ||
+		! grep -qF "$above/node_modules appeared while the interface was being built" "$log"; then
+		bad "release, shared: make dist did not notice a node_modules that appeared during the build"
+		show_log
+	elif [ -e "$lab/ran" ]; then
+		bad "release, shared: make dist ran the node that appeared during the build:"
+		sed 's/^/    | /' "$lab/ran"
+	else
+		ok "release, shared: make dist stops when a node_modules appears during the build, and does not run its node"
+	fi
+	umask "$umask_before"
+	rm -rf "$above/node_modules" "$lab" dist
+	reset_copy
+}
+
 # --- What a killed run leaves (task 098) -------------------------------------------------------
 # held_release <name>: starts a release.sh that waits, with its folder made, while $lab/<name>.hold
 # is there. Its process goes to held_pid and the one of the program that waits to $lab/<name>.waits.
@@ -2415,8 +2730,9 @@ PATH=\${PATH#*:}
 exec go "\$@"
 EOF
 	chmod +x "$lab/$1/go"
-	# The shell starts a process in the background with SIGINT ignored, which no script can change back.
-	perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' env PATH="$lab/$1:$PATH" RELEASE_REHEARSAL=1 \
+	# The shell starts a process in the background with SIGINT and SIGQUIT ignored, which no script can
+	# change back.
+	perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec @ARGV' env PATH="$lab/$1:$PATH" RELEASE_REHEARSAL=1 \
 		sh scripts/release.sh dist 0.0.1 "$lab/out-$1" >"$lab/$1.log" 2>&1 &
 	held_pid=$!
 	held_pids="$held_pids $held_pid"
@@ -2445,14 +2761,16 @@ folders_of() {
 }
 
 # image_of_the_run <process>: an image and a container with the names that this run of make image would
-# give them, and the folder where it would build the interface.
+# give them, and the folder where it would build the interface, in another TMPDIR than the one of the next
+# run.
 image_of_the_run() {
 	of_the_run=$(echo .cache/release."$1".*)
 	of_the_run=${of_the_run##*/release.}
 	leftover_runs="$leftover_runs $of_the_run"
 	tar -cf - -C "$lab" no-go | docker import - "udns-release:$of_the_run" >/dev/null
 	docker create --pull never --name "udns-release.$of_the_run" "udns-release:$of_the_run" /none >/dev/null
-	mkdir "${TMPDIR:-/tmp}/udns-release.$of_the_run"
+	mkdir -p "$lab/tmp/udns-release.$of_the_run"
+	printf '%s\n' "$lab/tmp/udns-release.$of_the_run" >".cache/release.$of_the_run/interface.at"
 }
 
 # has_image_of_the_run <process>.<random>: 0 with the three, 1 with none of them, 2 with some.
@@ -2460,7 +2778,7 @@ has_image_of_the_run() {
 	found=0
 	! docker image inspect "udns-release:$1" >/dev/null 2>&1 || found=$((found + 1))
 	! docker container inspect "udns-release.$1" >/dev/null 2>&1 || found=$((found + 1))
-	[ ! -d "${TMPDIR:-/tmp}/udns-release.$1" ] || found=$((found + 1))
+	[ ! -d "$lab/tmp/udns-release.$1" ] || found=$((found + 1))
 	case $found in
 	3) return 0 ;;
 	0) return 1 ;;
@@ -2472,7 +2790,6 @@ remove_leftover_runs() {
 	for r in $leftover_runs; do
 		docker rm -f -v "udns-release.$r" >/dev/null 2>&1 || true
 		docker image rm "udns-release:$r" >/dev/null 2>&1 || true
-		[ ! -d "${TMPDIR:-/tmp}/udns-release.$r" ] || rmdir "${TMPDIR:-/tmp}/udns-release.$r"
 	done
 	leftover_runs=
 }
@@ -2612,7 +2929,12 @@ case_release_leftovers() {
 	fi
 
 	# The shell runs the trap when the program that it waits for ends.
-	for signal in TERM INT; do
+	for signal in TERM INT HUP QUIT; do
+		case $signal in
+		HUP) expected=129 ;;
+		QUIT) expected=131 ;;
+		*) expected=130 ;;
+		esac
 		if ! held_release "$signal"; then
 			leftovers_end
 			return
@@ -2622,9 +2944,9 @@ case_release_leftovers() {
 		rm -f "$lab/$signal.hold"
 		rc=0
 		wait "$held_pid" 2>/dev/null || rc=$?
-		if [ "$rc" -ne 130 ] || folders_of "$held_pid" || [ -d "${TMPDIR:-/tmp}/udns-release.$of_the_run" ]; then
+		if [ "$rc" -ne "$expected" ] || folders_of "$held_pid" || [ -d "$lab/tmp/udns-release.$of_the_run" ]; then
 			cp "$lab/$signal.log" "$log"
-			bad "release, leftovers: a run that got SIG$signal left its folder, or did not end with the exit code 130 ($rc)"
+			bad "release, leftovers: a run that got SIG$signal left its folder, or did not end with the exit code $expected ($rc)"
 			show_log
 		else
 			ok "release, leftovers: a run that got SIG$signal leaves no folder"

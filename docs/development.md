@@ -48,6 +48,9 @@ what each proves, and `sh test/check/selftest.sh fmt hook-pass` runs only those,
 `baseline`, a whole `make check` on the unchanged copy, runs only when named). The cases for the `containers` step
 also run alone, in about a minute: `sh test/check/selftest-containers.sh`; and so do the ones for `compare`, `crash`
 and `fuzz`, in about 45 minutes: `sh test/check/selftest-compare.sh`, or with a word of their names to run only some.
+The cases `release-environment`, `release-node` and `release-shared` build the web interface with `make dist`, which needs
+a `TMPDIR` where no other user writes ([below](#artifacts-of-a-version)): on Linux, set it to a folder of yours, since
+`/tmp` does not serve.
 
 ## What `make check` runs
 
@@ -829,20 +832,41 @@ interface is built, its npm packages are downloaded again, and npm uses neither 
 right one, passes `git status` and reaches a copy of the commit. So the copy is made by a fetch into an empty repository,
 in which Git calculates the name of every object from its content: the files, the folders, the commit and its whole
 history. When one is missing or has another content, the command stops and says `cannot copy the commit`; `git fsck --full`
-shows which. A shallow clone stops there too: run `git fetch --unshallow`. `refs/replace` and `info/grafts` do not count,
-so neither puts a commit in `origin/main`. The ref `origin/main` itself is the one of the repository, as last fetched.
+shows which. It stops there too, and the message says what to do, for:
+
+- a shallow clone: run `git fetch --unshallow`;
+- a partial clone (`git clone --filter`): run `git fetch --refetch --no-filter`;
+- an object that has the content of its name and that `git fsck` refuses, such as a commit without the address of its
+  author: no version is built from that history.
+
+`refs/replace` and `info/grafts` do not count, so neither puts a commit in `origin/main`. The ref `origin/main` itself is
+the one of the repository, as last fetched. The working tree must be the one of `scripts/release.sh`: with a
+`core.worktree` that names another one, or called from another repository, the command stops.
 
 **The configuration of Git.** A `.gitconfig`, or the `.git/config` of the repository, may name programs that Git runs:
 `core.fsmonitor` in `git status`, filters, `gpg.program`, hooks. None runs here: the commands that could run one use the
 configuration of the copy, which has nothing of the others but the list of ignored files. So the files of the working
 tree are compared as they are, without filters and without changing line ends.
 
-**Folders above the repository.** `npm run` takes programs, `node` included, from `node_modules/.bin` of every folder
-above, and Node.js takes modules from `node_modules` there and from `~/.node_modules`. The interface is built in `.cache/`
-only when no folder above has a `node_modules`. Otherwise it is built in a folder `udns-release.<process>.<random>` of
-`TMPDIR` (or `/tmp`), removed at the end, and the output says so; when that one has a `node_modules` above it too, the
-command stops and asks for another `TMPDIR`. Node.js and npm themselves are the ones of `PATH`: whoever publishes a
-version answers for them, as for the Go installed.
+**The folder of the web interface.** Node.js takes modules from the `node_modules` of every folder above the one where it
+works, and `npm run` takes programs from there, `node` included. So the interface is built only in a folder that has no
+`node_modules` above it and where no other user can make one, now or during the build: the folder and each one above it
+belong to you or to root, and nobody else writes in them. `sh scripts/check-folder.sh <folder>` tells. The group may write
+only when it is your private one, as many Linux systems give to each user. The sticky bit of `/tmp` does not help: others
+cannot remove your files there, and can create theirs.
+
+The first folder that serves is used, and the output says why one does not:
+
+1. the folder of the run, in `.cache/`;
+2. `udns-release.<process>.<random>` in `TMPDIR` (or `/tmp`), removed at the end.
+
+When neither serves, the command stops and asks for another `TMPDIR`. On Linux this happens with a `node_modules` in your
+home folder, or with the repository below `/tmp`: name a folder outside both, such as one that root makes with
+`install -d -m 700 -o <user> /var/lib/udns-build`. `/run/user/<uid>` serves too when it has some hundreds of MB free.
+
+TypeScript and Vite are called by their paths, and not by `npm run`: a change to the script `build` of `web/package.json`
+also changes `scripts/release.sh`, which otherwise stops. Node.js and npm themselves are the ones of `PATH`: whoever
+publishes a version answers for them, as for the Go installed, and for the programs that run as the same user.
 
 **The Go toolchain.** When the Go installed is not at the version of `go.mod`, the go command gets that version and
 checks it against the checksum database, which needs the network. One that is already extracted in the module cache of
@@ -858,8 +882,9 @@ against whoever runs the script and wants to skip it, with an `exec` that gives 
 person can change the script.
 
 **A run that was killed** (`kill -9`) leaves its folder, `.cache/release.<process>.<random>`, with hundreds of MB. The
-next run in the same working tree removes it, with the image that the run had not finished and the folder in `TMPDIR` where
-it was building the interface, and leaves alone the ones of a run still going. A folder named `.cache/release.<random>`, of an earlier form of the script, says nothing of its
+next run in the same working tree removes it, with the image that the run had not finished and the folder where it was
+building the interface, also when `TMPDIR` is another one by then, and leaves alone the ones of a run still going. One that
+ends by `Ctrl+C`, `Ctrl+\`, `SIGTERM` or a closed terminal removes them itself. A folder named `.cache/release.<random>`, of an earlier form of the script, says nothing of its
 owner and stays: when no `make dist` runs, `chmod -R u+w` and `rm -rf` remove it.
 
 Both refuse a version outside `0.x.y`, a working tree with uncommitted changes or untracked files, and a `HEAD` that
@@ -872,7 +897,8 @@ version: they carry the version `0.0.1-rehearsal`, in the binary (`udns-server v
 `v<version>`, both warn and go on. They build from a clean copy of `HEAD`, so ignored files of the working tree never
 take part. The web interface is built in that copy, from `web/package-lock.json`, only when the binary imports the
 package `web` (`go list -deps ./cmd/udns-server`); today it does not, and the output says so. Two runs on the same
-commit give identical binaries.
+commit give identical binaries. An output folder inside the repository, however it is written, must be one that Git
+ignores, as `dist/` is.
 
 Nothing is published and the image name is never looked up in a registry (only the pinned base images of the
 `Dockerfile` may be downloaded): the tag, the release and the push of the image are separate steps.
