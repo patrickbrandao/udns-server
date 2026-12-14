@@ -11,6 +11,7 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-14: tarefa 122 entregue (c7f3a42): HTTP e HTTPS nos três modos, login, contas, permissões, tokens, `/status` e `admin reset-password`. Testes de papel gerados do contrato, e toda resposta conferida contra ele. 25 defeitos plantados: 23 acusados, um ganhou teste e um ficou, sem efeito prático. Proxy e limite de memória em systemd reais não exercitados.
 - 2026-12-14: tarefa 123 entregue (299c073): restauração de conjunto, lote e zona em um instante, com simulação; estado do DNSSEC e etapa de assinatura antes da troca das zonas em memória. 1.062 ordens de ações simultâneas de DNSSEC chegam ao mesmo estado; `make crash` com 60 restaurações. Um vazamento da chave privada em texto de depuração achado e corrigido. A assinatura de verdade ainda não foi ligada (125).
 - 2026-12-14: tarefa 112 entregue (b94c957): prazos da escuta testados com relógio controlado, e contagem das respostas por transporte, tipo e código, com distribuição do tempo, a cerca de 0,1 µs por consulta. Falta expor em `/metrics` (122). Medido com a máquina ocupada.
 - 2026-12-14: tarefa 120 entregue (e521db9): `internal/auth`, com contas, senhas, sessões, tokens e permissões. 100 logins simultâneos gastam cerca de 40 MiB, com 32 conferidos e 68 recusados na hora. 64 defeitos plantados, 63 acusados e um equivalente. Dependência nova: `golang.org/x/crypto`; `golang.org/x/sys` subiu para v0.51.0. Ainda sem uso por HTTP (122).
@@ -134,7 +135,7 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 |---|---|---|
 | 125 | dns | em andamento (respostas assinadas) |
 | 113 | web | em andamento (ajustes da gravação na interface) |
-| 122 | api | em andamento (servidor HTTP, sessão e contas) |
+| 124 | api | em andamento (rotas de zonas, registros e restauração) |
 | 114 | revisor | em andamento (contexto da imagem de teste; implementação, não revisão) |
 
 ## Revisões pendentes
@@ -143,6 +144,7 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 - 118 (commit 440beea): à espera de revisor.
 - 121 (commit 3deaed2): à espera de revisor; parte sensível.
 - 112 (commit b94c957): à espera de revisor.
+- 122 (commit c7f3a42): à espera de revisor; parte sensível, de segurança, e a primeira a expor HTTP.
 - 123 (commit 299c073): à espera de revisor; parte sensível.
 - 120 (commit e521db9): à espera de revisor; parte sensível, de segurança.
 - 119 (commit ff50e9c): revisão interrompida no começo; retomar o mesmo agente (`aec9832030f2e2ebd`, worktree `rev119`). Deve vir antes da 122, se der.
@@ -407,7 +409,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F2. Ordem: 113, 114, 122 e 125 em paralelo; depois 116 (revisor), quando a 114 terminar; 125 depois de 112, 121 e 123; 124, 126 e 127 em seguida; 128, 129 e 132 (interface e licenças), 130 (validadores) e 131 (desempenho e papéis) fecham a fase. A 111 vem depois da 116.
+Fase atual: F2. Ordem: 113, 114, 124 e 125 em paralelo; depois 116 (revisor), quando a 114 terminar; 125 depois de 112, 121 e 123; 124, 126 e 127 em seguida; 128, 129 e 132 (interface e licenças), 130 (validadores) e 131 (desempenho e papéis) fecham a fase. A 111 vem depois da 116.
 
 F1 fechada em `60d93a5` (2026-12-14): `make check-full` passou inteiro, e os dois casos do autoteste que tinham reprovado em `8620adc` (85 casos, 401 conferências aprovadas) passaram. Critério de saída provado também pelo revisor da 105. F0 fechada em `eb7f115` (2026-12-13), com `make dev-up`: três servidores saudáveis, encerramento em até 1 s com código 0. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 

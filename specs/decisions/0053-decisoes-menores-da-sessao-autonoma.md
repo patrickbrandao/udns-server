@@ -319,6 +319,15 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - se a parte privada se perdeu em todos os servidores, o administrador pode confirmar o DS de outra chave;
   - passos automáticos do DNSSEC aparecem no histórico com a origem `server` e sem conta.
 
+- **Servidor HTTP (2026-12-14, tarefa 122):** detalhes em `docs/api.md` e `docs/cli.md`.
+  - `admin reset-password` pede a troca ao processo em execução por um soquete Unix na pasta de dados, só do usuário do servidor; com ele parado, abre o banco;
+  - limite de memória do Go em 5/8 do limite do contêiner ou da unidade systemd; `GOMEMLIMIT` prevalece;
+  - 256 conexões por serviço e 64 por endereço, salvo proxy listado; 20 requisições simultâneas por cliente, de até 50 s; corpo do login de até 32 KB;
+  - o login pela porta HTTP publicada pelo Docker é recusado, porque o cliente aparece com um endereço da rede do Docker: exige HTTPS ou proxy listado;
+  - servidor com `sync.peers` e sem dados inicia, e a API responde `not_ready`;
+  - `https.acme` só avisa e deixa o HTTPS desligado até a F4; ligar ou desligar HTTPS exige reinício;
+  - o contrato ganhou o aviso `no_administrator` e a regra do nome de conta.
+
 ## Motivo
 
 Escolhas coerentes com as specs e decisões existentes, feitas para não interromper o trabalho (D-0047).

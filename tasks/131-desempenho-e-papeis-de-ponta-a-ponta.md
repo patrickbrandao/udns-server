@@ -20,6 +20,8 @@ arquivos: [test/, scripts/, Makefile, docs/development.md, docs/performance.md, 
 3. Matriz de papéis contra o servidor real, pela rede, com a lista de rotas tirada do `openapi.yaml`.
 4. A medida diz a máquina e não reprova por lentidão de fora: comparar com uma referência medida na mesma execução.
 
+Da 122, não exercitado: proxy real na frente, login pela porta publicada do Docker (deve ser recusado) e 100 logins simultâneos com o limite de memória automático.
+
 ## Critérios de aceite
 
 - [ ] As metas passam em três execuções seguidas, com os números em `docs/performance.md`.

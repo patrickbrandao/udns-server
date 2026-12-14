@@ -1,12 +1,12 @@
 ---
 id: "124"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: api
+reservada-em: 2026-12-14
 papel: api
 fase: F2
 spec: specs/009-api-http.md
-depende-de: ["122", "123"]
+depende-de: []
 arquivos: [internal/api/, openapi.yaml, docs/, CHANGELOG.md]
 ---
 
