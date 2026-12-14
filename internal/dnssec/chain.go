@@ -1,0 +1,332 @@
+package dnssec
+
+import (
+	"bytes"
+	"crypto/sha1" //nolint:gosec // the only hash that NSEC3 has (RFC 5155, section 11); it hides names, and signs nothing
+	"encoding/base32"
+	"encoding/binary"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+)
+
+// Denial is how a zone proves what it does not have (D-0016).
+type Denial uint8
+
+// Kinds of denial. The zero value is the default.
+const (
+	// NSEC3 is RFC 5155, with the settings of RFC 9276: no iterations, no salt and no opt-out.
+	NSEC3 Denial = iota
+	// NSEC is RFC 4034, section 4. Anyone can list the names of the zone.
+	NSEC
+)
+
+// Type returns the type of the records of the chain.
+func (d Denial) Type() dns.Type {
+	if d == NSEC {
+		return dns.TypeNSEC
+	}
+	return dns.TypeNSEC3
+}
+
+// String returns the name of the type.
+func (d Denial) String() string { return d.Type().String() }
+
+const (
+	// hashSHA1 is the number of SHA-1 in an NSEC3 record.
+	hashSHA1 = 1
+	hashLen  = sha1.Size
+	// hashLabelLen is the length of a hash as the label of a name, in Base32.
+	hashLabelLen = 32
+	// maxNSEC3Zone is the largest length of the name of a zone that has NSEC3 records, whose names
+	// have one more label (RFC 5155, section 10.1).
+	maxNSEC3Zone = dns.MaxNameLen - 1 - hashLabelLen
+)
+
+// nsec3Param is the data of the NSEC3PARAM record (RFC 5155, section 4.2), and what the one of an
+// NSEC3 record begins with: the hash, no flags, no iterations, and a salt of length zero.
+var nsec3Param = []byte{hashSHA1, 0, 0, 0, 0}
+
+type hash [hashLen]byte
+
+// hashName returns the hash of a name with the settings of nsec3Param.
+func hashName(name dns.Name) hash { return iteratedHash(name, nil, 0) }
+
+// iteratedHash is the hash of RFC 5155, section 5.
+func iteratedHash(name dns.Name, salt []byte, iterations int) hash {
+	var buf [dns.MaxNameLen]byte
+	h := hash(sha1.Sum(append(name.Lower().AppendWire(buf[:0]), salt...))) //nolint:gosec // see the import
+	for range iterations {
+		h = sha1.Sum(append(append(buf[:0], h[:]...), salt...)) //nolint:gosec // the same
+	}
+	return h
+}
+
+// base32Hex is the form of a hash in a name (RFC 5155, section 3), in lower case as in the canonical
+// form of the name.
+var base32Hex = base32.NewEncoding("0123456789abcdefghijklmnopqrstuv").WithPadding(base32.NoPadding)
+
+// chain has the NSEC3 or the NSEC records of a zone, in order. Each one leads to the next, and the
+// last one to the first.
+type chain struct {
+	denial Denial
+	hashed []hashedLink // with NSEC3
+	named  []namedLink  // with NSEC
+	// bitmaps has the bit maps of types, each one once: most names have the same few.
+	bitmaps []string
+	ttl     uint32
+}
+
+// hashedLink has no pointer, so that a large zone gives the garbage collector nothing to look at.
+type hashedLink struct {
+	hash  hash
+	types uint32 // in bitmaps
+}
+
+type namedLink struct {
+	name  dns.Name // in lower case
+	types uint32
+}
+
+func (c *chain) len() int { return len(c.hashed) + len(c.named) }
+
+// types returns the bit maps of the record at i.
+func (c *chain) types(i int) string {
+	if c.denial == NSEC {
+		return c.bitmaps[c.named[i].types]
+	}
+	return c.bitmaps[c.hashed[i].types]
+}
+
+// appendData appends to dst the data of the record at i. In the one of an NSEC record, the name is in
+// lower case, although RFC 6840, section 5.1, lets it be in any: so it is the same for who
+// follows RFC 4034, which is the other way.
+func (c *chain) appendData(dst []byte, i int) []byte {
+	next := i + 1
+	if next == c.len() {
+		next = 0
+	}
+	if c.denial == NSEC {
+		dst = c.named[next].name.AppendWire(dst)
+	} else {
+		dst = append(append(dst, nsec3Param...), hashLen)
+		dst = append(dst, c.hashed[next].hash[:]...)
+	}
+	return append(dst, c.types(i)...)
+}
+
+// find returns the record that has the name (matches) or, when none does, the one that proves that
+// it does not have one: the one before the place where it would be (RFC 5155, section 1.3).
+func (c *chain) find(name dns.Name) (i int, matches bool) {
+	if c.denial == NSEC {
+		i, matches = sort.Find(len(c.named), func(i int) int { return name.Compare(c.named[i].name) })
+	} else {
+		h := hashName(name)
+		i, matches = sort.Find(len(c.hashed), func(i int) int { return bytes.Compare(h[:], c.hashed[i].hash[:]) })
+	}
+	switch {
+	case matches:
+		return i, true
+	case i == 0: // the last one goes around to the first
+		return c.len() - 1, false
+	default:
+		return i - 1, false
+	}
+}
+
+// layout is what a zone has to have signed.
+type layout struct {
+	// owned has the positions, in the zone, of the sets that are signed, in order: not the NS
+	// records of a delegation, nor what is below it (RFC 4035, section 2.2).
+	owned []int32
+	chain chain
+}
+
+// chainBuilder makes the chain of a zone while its names are looked at.
+type chainBuilder struct {
+	chain
+	hash  func(dns.Name) hash // hashName, but in a test
+	known map[string]uint32   // the place of each of bitmaps
+	buf   []byte
+}
+
+func newLayout(zone *dns.Zone, d Denial, hash func(dns.Name) hash) layout {
+	b := chainBuilder{chain: chain{denial: d}, hash: hash, known: map[string]uint32{}}
+	b.ttl, _ = zone.NegativeTTL()
+	owned := make([]int32, 0, zone.NumSets())
+	if d == NSEC {
+		b.named = make([]namedLink, 0, zone.NumNames())
+	} else {
+		size := 0 // exactly, because some zones have many more names without records than with them
+		for i := range zone.NumNames() {
+			if zone.NameAt(i).Place != dns.Delegated {
+				size += 1 + emptyAbove(zone, i)
+			}
+		}
+		b.hashed = make([]hashedLink, 0, size)
+	}
+	var types []dns.Type
+	for i := range zone.NumNames() {
+		n := zone.NameAt(i)
+		if n.Place == dns.Delegated {
+			continue
+		}
+		if d == NSEC3 {
+			above := n.Name
+			for range emptyAbove(zone, i) {
+				above = above.Parent()
+				b.add(above, nil)
+			}
+		}
+		types = types[:0]
+		signed := false
+		for j := range n.NumSets() {
+			t := n.Set(j).Type
+			switch {
+			case isDenial(t): // only the server makes these, and not in the zone
+				continue
+			case n.Place == dns.InZone || t == dns.TypeDS:
+				signed = true
+				owned = append(owned, int32((n.FirstSet+j)&0x7fffffff))
+			case t != dns.TypeNS: // an address of the delegated zone
+				continue
+			}
+			types = append(types, t)
+		}
+		if d == NSEC {
+			types = append(types, dns.TypeRRSIG, dns.TypeNSEC) // of the NSEC record itself
+		} else if signed {
+			types = append(types, dns.TypeRRSIG)
+		}
+		slices.Sort(types)
+		b.add(n.Name, types)
+	}
+	if d == NSEC3 {
+		b.sort()
+	}
+	return layout{owned: owned, chain: b.chain}
+}
+
+// emptyAbove returns how many names exist only as parents of the name at that position, without the
+// ones that are above the name before it too. Each one has an NSEC3 record (RFC 5155, section
+// 7.1).
+func emptyAbove(zone *dns.Zone, i int) int {
+	if i == 0 { // the name of the zone
+		return 0
+	}
+	return strings.Count(zone.NameAt(i).Order, "\x00") - 1 - zone.SharedLabels(i)
+}
+
+// isDenial reports whether t is of the records that go along with the ones of the zone. They are never
+// signed as if they were of the zone, nor said to be there by it.
+func isDenial(t dns.Type) bool {
+	return t == dns.TypeRRSIG || t == dns.TypeNSEC || t == dns.TypeNSEC3
+}
+
+// add adds the record of a name, out of order with NSEC3.
+func (b *chainBuilder) add(name dns.Name, types []dns.Type) {
+	b.buf = dns.AppendTypeBitmaps(b.buf[:0], types)
+	if b.denial == NSEC {
+		b.named = append(b.named, namedLink{name.Lower(), b.bitmap()})
+	} else {
+		b.hashed = append(b.hashed, hashedLink{b.hash(name), b.bitmap()})
+	}
+}
+
+// bitmap returns the place of the bit maps in buf.
+func (b *chainBuilder) bitmap() uint32 {
+	at, ok := b.known[string(b.buf)]
+	if !ok {
+		at = uint32(len(b.bitmaps) & 0xffffffff)
+		b.bitmaps = append(b.bitmaps, string(b.buf))
+		b.known[b.bitmaps[at]] = at
+	}
+	return at
+}
+
+// sort puts the NSEC3 records in order. Two names with the same hash have a single record, with the
+// types of both (RFC 5155, section 7.1, step 6). The RFC asks for another salt then, which this
+// server does not have (RFC 9276, section 3.1), but no two names like that are known. The zone still
+// works: at worst, each of them is said to have the types of the other.
+func (b *chainBuilder) sort() {
+	slices.SortFunc(b.hashed, func(a, b hashedLink) int { return bytes.Compare(a.hash[:], b.hash[:]) })
+	kept := b.hashed[:0]
+	for _, l := range b.hashed {
+		if n := len(kept); n > 0 && kept[n-1].hash == l.hash {
+			types := append(bitmapTypes(b.bitmaps[kept[n-1].types]), bitmapTypes(b.bitmaps[l.types])...)
+			slices.Sort(types)
+			b.buf = dns.AppendTypeBitmaps(b.buf[:0], slices.Compact(types))
+			kept[n-1].types = b.bitmap()
+			continue
+		}
+		kept = append(kept, l)
+	}
+	b.hashed = kept
+}
+
+// bitmapTypes returns the types in bit maps that AppendTypeBitmaps made.
+func bitmapTypes(bitmaps string) (types []dns.Type) {
+	for len(bitmaps) > 0 {
+		window, size := dns.Type(bitmaps[0])<<8, int(bitmaps[1])
+		for i := range 8 * size {
+			if bitmaps[2+i/8]&(0x80>>(i%8)) != 0 {
+				types = append(types, window|dns.Type(i&0xff))
+			}
+		}
+		bitmaps = bitmaps[2+size:]
+	}
+	return types
+}
+
+// appendLinkRecord appends to dst the record at i in the canonical form (RFC 4034, section 6.2).
+// zone is in lower case.
+func (c *chain) appendLinkRecord(dst []byte, zone dns.Name, i int) []byte {
+	if c.denial == NSEC {
+		dst = c.named[i].name.AppendWire(dst)
+	} else {
+		dst = append(dst, hashLabelLen)
+		dst = base32Hex.AppendEncode(dst, c.hashed[i].hash[:])
+		dst = zone.AppendWire(dst)
+	}
+	dst = binary.BigEndian.AppendUint16(dst, uint16(c.denial.Type()))
+	dst = binary.BigEndian.AppendUint16(dst, uint16(dns.ClassIN))
+	dst = binary.BigEndian.AppendUint32(dst, c.ttl)
+	at := len(dst)
+	dst = c.appendData(append(dst, 0, 0), i)
+	binary.BigEndian.PutUint16(dst[at:], uint16((len(dst)-at-2)&0xffff))
+	return dst
+}
+
+// name returns the name of the record at i.
+func (c *chain) name(zone dns.Name, i int) dns.Name {
+	if c.denial == NSEC {
+		return c.named[i].name
+	}
+	name, _ := zone.Child(base32Hex.EncodeToString(c.hashed[i].hash[:])) // which fits: see maxNSEC3Zone
+	return name
+}
+
+// sameLink reports whether the record at i is the same as the one of another chain at j.
+func (c *chain) sameLink(i int, o *chain, j int) bool {
+	next, other := (i+1)%c.len(), (j+1)%o.len()
+	if c.denial != o.denial || c.ttl != o.ttl || c.types(i) != o.types(j) {
+		return false
+	}
+	if c.denial == NSEC {
+		return c.named[i].name == o.named[j].name && c.named[next].name == o.named[other].name
+	}
+	return c.hashed[i].hash == o.hashed[j].hash && c.hashed[next].hash == o.hashed[other].hash
+}
+
+// compareLinks returns the order of the names of two records, of chains of the same kind.
+func (c *chain) compareLinks(i int, o *chain, j int) int {
+	if c.denial == NSEC {
+		if c.named[i].name == o.named[j].name {
+			return 0
+		}
+		return c.named[i].name.Compare(o.named[j].name)
+	}
+	return bytes.Compare(c.hashed[i].hash[:], o.hashed[j].hash[:])
+}

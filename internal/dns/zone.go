@@ -37,6 +37,8 @@ type node struct {
 	// short is the index of the shortest set, which is the answer to ANY: of those with the same
 	// length, the one of the lowest type.
 	short int32
+	// first is the position of its first set among the ones of the zone.
+	first int32
 }
 
 const none = -1
@@ -74,7 +76,7 @@ func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
 		n := len(z.keys) - 1
 		if n < 0 || z.keys[n] != e.key {
 			z.keys = append(z.keys, e.key)
-			z.nodes = append(z.nodes, node{})
+			z.nodes = append(z.nodes, node{first: int32(i)})
 			n++
 		}
 		first := i - len(z.nodes[n].sets)
@@ -595,7 +597,7 @@ func under[T, U string | []byte](other T, key U) bool {
 
 // commonKey returns the length of the key of the closest name that is above both, or is one of
 // them.
-func commonKey(key []byte, other string) (n int) {
+func commonKey[T string | []byte](key T, other string) (n int) {
 	for i := range min(len(key), len(other)) {
 		if key[i] != other[i] {
 			break

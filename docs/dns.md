@@ -395,3 +395,65 @@ takes about 0.03 seconds of CPU, and the worst that is known, 50,000 NS, CNAME o
 
 A problem says the name, the type and, when it is of one field, the field and the name in it:
 `example.com. MX exchange mail.example.com.: the name is an alias (CNAME) in this zone; use the name that the alias leads to`.
+
+## DNSSEC
+
+The package that signs zones is ready, and `serve` does not use it yet. This is what it does.
+
+### Key
+
+Each zone has a single key, of ECDSA P-256 with SHA-256 (algorithm 13), with the flags 257. The DS record for the registrar
+has a SHA-256 digest (type 2). While the key is changed, the zone has two, with different tags, and each one signs
+everything: who validates with any of the two finds all the signatures that it needs.
+
+All the servers sign their own copy of the zone with the same key. Their signatures are different, and all of them are
+good.
+
+### Signatures
+
+- A signature is good for 14 days from the moment when it is made, and from 1 hour before it, for who has a late
+  clock. An earlier or later date than that is refused by who validates, so the servers need the right time.
+- The times are compared as RFC 4034, section 3.1.5, says, so nothing happens in 2038 nor in 2106.
+- An edit makes only the signatures of what it changed: the set, the SOA and, when a name or a type appears or
+  disappears, one or two records of the proof. A new value of `minimum` in the SOA changes the TTL of all the proof, and so
+  makes all its signatures again.
+- The NS records of a delegation and the addresses below it have no signature, because they are of the other zone. The DS
+  ones do.
+- NS records at a wildcard delegate nothing, and are signed like any others.
+
+### Proof of what does not exist
+
+| | NSEC3 (default) | NSEC |
+|---|---|---|
+| Who can list the names of the zone | who breaks the hashes of the names, which is easy for common names | anyone |
+| Names with a record | the ones with records, and the ones that only have others below them | only the ones with records |
+| Longest name of the zone | 222 bytes | 255 bytes |
+
+NSEC3 has no iterations, no salt and no opt-out (RFC 9276). The TTL of the proof is the lowest of the TTL of the SOA and of
+its `minimum` (RFC 9077). The NSEC3PARAM record, which is only for servers that copy the zone, has a TTL of zero.
+
+Use NSEC for the reverse zones of IPv6 (`ip6.arpa`), whose names are public and follow from the addresses. Their names have
+many others above them that have no records: with NSEC3 each of those has a record and a signature, up to some twenty for
+each address.
+
+### Time and memory
+
+Zones of 50,000 records, each in a set of its own, signed by one key, with one core of an Apple M2 that was busy with other
+work:
+
+| | Names of hosts, NSEC3 | Names of hosts, NSEC | IPv6 reverse, NSEC3 | IPv6 reverse, NSEC |
+|---|---|---|---|---|
+| Signatures | 100,005 | 100,004 | 1,104,373 | 100,004 |
+| Signing all of it | 2.6 s | 3.3 s | 28 s | 3.4 s |
+| Memory, besides the records | 9.2 MiB | 9.2 MiB | 111 MiB | 9.2 MiB |
+| Making the proof, with no signature | 16 ms | 4 ms | 337 ms | 6 ms |
+| Signing again after one edit | 19 ms | 8 ms | 349 ms | 31 ms |
+
+- The reverse zone has addresses spread at random over a /32, which is the worst case. Addresses near one another share most
+  of the names above them.
+- A signature takes 82 bytes, and a record of the proof 24. A signature takes about 30 microseconds to make.
+- An edit makes a new copy of the signatures, and the old one goes away when no answer uses it. For a while both are in
+  memory.
+- With two keys, the signatures take twice the time and the memory.
+
+To measure it again: `go test -run '^$' -bench . -benchtime 3x -cpu 1 ./internal/dnssec`.

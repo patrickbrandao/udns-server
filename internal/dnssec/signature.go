@@ -1,0 +1,93 @@
+package dnssec
+
+import (
+	"encoding/binary"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+)
+
+// Times of a signature (specs/006).
+const (
+	// Validity is for how long a signature is good after it is made.
+	Validity = 14 * 24 * time.Hour
+	// Backdate is how long before that it begins to be good, for who has a clock behind the one of
+	// this server.
+	Backdate = time.Hour
+)
+
+// Places of the fields in a Signature (RFC 4034, section 3.1).
+const (
+	algorithmAt  = 2
+	labelsAt     = 3
+	ttlAt        = 4
+	expirationAt = 8
+	inceptionAt  = 12
+	tagAt        = 16
+	signerAt     = 18 // where the name of the signer goes, which is not there
+	signatureLen = signerAt + pointLen
+)
+
+// Signature is a signature of a set of records by the key of their zone: the data of its RRSIG
+// record, without the name of the signer, which is the one of the zone. So it takes 82 bytes of
+// memory, in a list, and no work of the garbage collector. The zero value is no signature.
+type Signature [signatureLen]byte
+
+// AppendData appends to dst the data of the RRSIG record. The rest of the record has the name and the
+// TTL of the set in the answer (RFC 4034, section 3): the ones of the question, with a wildcard,
+// and of a negative answer, with the SOA.
+func (s *Signature) AppendData(dst []byte, zone dns.Name) []byte {
+	dst = append(dst, s[:signerAt]...)
+	dst = zone.Lower().AppendWire(dst)
+	return append(dst, s[signerAt:]...)
+}
+
+// KeyTag returns the tag of the key that made it.
+func (s *Signature) KeyTag() uint16 { return binary.BigEndian.Uint16(s[tagAt:]) }
+
+// TimeLeft returns for how long the signature will still be good: zero when it no longer is, or is
+// not yet, which happens when the clock went back.
+//
+// The record has the times in 32 bits, which are compared as RFC 1982 says: what matters is the
+// distance, of up to 68 years, and not which number is larger. The numbers start again from zero in
+// 2106.
+func (s *Signature) TimeLeft(now time.Time) time.Duration {
+	if s.missing() {
+		return 0
+	}
+	at := seconds(now)
+	if int32(at-binary.BigEndian.Uint32(s[inceptionAt:])) < 0 { //nolint:gosec // serial number arithmetic: the sign is the answer
+		return 0
+	}
+	left := int32(binary.BigEndian.Uint32(s[expirationAt:]) - at) //nolint:gosec // the same
+	return time.Duration(max(left, 0)) * time.Second
+}
+
+func (s *Signature) missing() bool { return s[algorithmAt] == 0 }
+
+// seconds returns the time as a signature has it.
+func seconds(t time.Time) uint32 { return uint32(t.Unix() & 0xffffffff) }
+
+// newSignature returns what is signed together with the records: all but the signature. ttl is the
+// one of the set in the zone.
+func newSignature(t dns.Type, ttl uint32, labels int, now time.Time, tag uint16) (s Signature) {
+	binary.BigEndian.PutUint16(s[:], uint16(t))
+	s[algorithmAt] = Algorithm
+	s[labelsAt] = byte(labels & 0xff)
+	binary.BigEndian.PutUint32(s[ttlAt:], ttl)
+	binary.BigEndian.PutUint32(s[expirationAt:], seconds(now.Add(Validity)))
+	binary.BigEndian.PutUint32(s[inceptionAt:], seconds(now.Add(-Backdate)))
+	binary.BigEndian.PutUint16(s[tagAt:], tag)
+	return s
+}
+
+// signedLabels returns the number of labels that a signature says (RFC 4034, section 3.1.3): without
+// the root and, in a wildcard, without the asterisk, which is how who checks it knows that the
+// answer comes from one.
+func signedLabels(owner dns.Name) int {
+	n := owner.NumLabels()
+	if owner.IsWildcard() {
+		n--
+	}
+	return n
+}

@@ -17,6 +17,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   no longer ends the server.
 - `config check`, also with `--json`, and the `started` record say which set of defaults applies: the one of a host or
   the one of the Docker image.
+- DNSSEC, not used by `serve` yet: keys of ECDSA P-256 with SHA-256, DS records, signatures good for 14 days, and proof of
+  what a zone does not have with NSEC3 or NSEC. An edit makes only the signatures of what changed, a zone can be
+  signed and renewed in parts, and two keys can sign at the same time while one takes the place of the other.
+  `docs/dns.md` has the rules, the time and the memory.
 
 ## [0.0.2] - 2026-12-14
 

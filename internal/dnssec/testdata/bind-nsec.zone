@@ -1,0 +1,125 @@
+# A zone with names of every kind, signed by dnssec-signzone of BIND 9.20.30 with NSEC records, with
+# the key that testKey(t, 1) returns. One record for each line: name, TTL, type and data.
+example.com. 3600 SOA ns1.example.com. admin.example.com. 1 7200 600 3600000 60
+example.com. 3600 RRSIG SOA 13 2 3600 20270101000000 20261201000000 8933 example.com. 7Q7Wsrd/O+HNH9Jo1/ZSq9d7KIxoan9CO31gD/GLzWpgYP+OOasnQjHBeyu/46OK9t/ehqIRaDvVSFjU54yEvg==
+example.com. 3600 NS ns1.example.com.
+example.com. 3600 NS NS2.Example.NET.
+example.com. 3600 RRSIG NS 13 2 3600 20270101000000 20261201000000 8933 example.com. Mg66rApb1tKMm3JrIcjgX0O9QduDmYFUyUeldice7OdyIAcdaBAx43kWTzRxaYNT9iIQRoKvXzG1VgsJrtDklQ==
+example.com. 3600 MX 10 Mail.example.com.
+example.com. 3600 RRSIG MX 13 2 3600 20270101000000 20261201000000 8933 example.com. wxEDUbhH3P+w5wG3UgMbtyiDKcDMcW3LQ32bUY7yj/0FAQOBBhrzdmdnuJCDVWWAtETALNgLt+z9AaIVTEvnaA==
+example.com. 60 NSEC \000.example.com. NS SOA MX RRSIG NSEC DNSKEY CAA TYPE65400
+example.com. 60 RRSIG NSEC 13 2 60 20270101000000 20261201000000 8933 example.com. aWH7cVVjpxS3l/8jUVpB36y5H08exqvlIuj74PhHRm5N31GMiMELiibkq63qHAxnf2m0zJBt8Jm9hzW92kEFQA==
+example.com. 3600 DNSKEY 257 3 13 b/A7lJJBzh2t1DUZ5pYOCoW0GmmgXDKBA6orzhWUyhY8T3U6Vb8B3FP2wLDH7ueLQMb/fSWpbiKCuYnO9xwUSg==
+example.com. 3600 RRSIG DNSKEY 13 2 3600 20270101000000 20261201000000 8933 example.com. mVr1MHrU4zMeghoJGL9cMn5bcSKjPv+g7gCeNbYGHAYgA4P+xfjVw7ZYnocFDusEI7/5g076x2N3rU4u/QvTug==
+example.com. 3600 CAA 0 issue "ca.example.net"
+example.com. 3600 RRSIG CAA 13 2 3600 20270101000000 20261201000000 8933 example.com. IdVHmt/BsnmytpV2c/5ifQnfHYldNhe1iWlAqge2BksyeYOdbhdEtsQyxulT+QHnBoJexxOmPFloaTYgRWAUzw==
+example.com. 3600 TYPE65400 \# 1 00
+example.com. 3600 RRSIG TYPE65400 13 2 3600 20270101000000 20261201000000 8933 example.com. uUQJoTHoA0rhBvhkBwQykw/zkeJxEAOLC/+V50enzL2UifjxfzunCyFvpMTppT/3w58B62CQbpRtZYwz88EpHg==
+\000.example.com. 3600 A 192.0.2.8
+\000.example.com. 3600 RRSIG A 13 3 3600 20270101000000 20261201000000 8933 example.com. 4ur9SZ0R9NeonjBCt6v789w8MP+cfYTDZ9mdRu0G5347JxVS+qAfVWpgtfqFdD8fh2MiKPHO7P3NGWFw1W1u4g==
+\000.example.com. 60 NSEC \000.\001.example.com. A RRSIG NSEC
+\000.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. 1WURqFumCVKFTwnjJVBa1RPg9vAEPJ9V/FMagiAsaDnDirYuMckM+j5i8VzJfm6K305tF9iEcBx4mLa5JyGq6A==
+\000.\001.example.com. 3600 A 192.0.2.8
+\000.\001.example.com. 3600 RRSIG A 13 4 3600 20270101000000 20261201000000 8933 example.com. G0xUCzJs+VdMWjY0nStmDSe/ohK39LjDD1RYYLTG3b+ri1BEhPo3qjJYGvTMiUYBlUDx0yHjOOlALgxHYnS0oQ==
+\000.\001.example.com. 60 NSEC \@\..example.com. A RRSIG NSEC
+\000.\001.example.com. 60 RRSIG NSEC 13 4 60 20270101000000 20261201000000 8933 example.com. 8KEFQPKDiD6fwKKg718PRffkH81OCPDAIQUrrVFkxfmTgBnfiG3ntHC/J4JJamcwRY9JAXwkV8cGZ274UAalQQ==
+\@\..example.com. 3600 A 192.0.2.9
+\@\..example.com. 3600 RRSIG A 13 3 3600 20270101000000 20261201000000 8933 example.com. K6/Io9fX+h1GdIK/WmZZidYN7DKWz3Um4xpwLy1qCmhRfgcdpj37vVVaLPVhjZ76phMXVyQPL4MKJ9KzitU54Q==
+\@\..example.com. 60 NSEC a\000.example.com. A RRSIG NSEC
+\@\..example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. 9BQJWnZcxnuZ5QtxnAqaR+tE35YH0da+e7aVJErrgTF3pZ1spIhHhqFeLbkXrztuuXGp9lo7c8nrfHaqkQkUmQ==
+a\000.example.com. 3600 A 192.0.2.8
+a\000.example.com. 3600 RRSIG A 13 3 3600 20270101000000 20261201000000 8933 example.com. x1lMPfsnC0J17jsyiZAwc6Z1NspKjPVdMTtiNhH54gNDFIymLm+USRf5oNbpQNeez9zdWAD7hhxjX4+5yoNHRw==
+a\000.example.com. 60 NSEC alias.example.com. A RRSIG NSEC
+a\000.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. uqDmKo0mH0cnnT2UzAc0iBKasMsRC+4OPBKN1FcrnjMdI3jQ/VhyjyAFEsNEP7BSG+ONFHB6sAeDRzxBSh4WKw==
+alias.example.com. 3600 CNAME Mail.example.com.
+alias.example.com. 3600 RRSIG CNAME 13 3 3600 20270101000000 20261201000000 8933 example.com. pGhVHA6DaXGEHHtWi5eJzOzRGD9vkuuDmGabL0Nw/+l67bhunBc60pPvwvVNLnUJYPgGD2TbRe0u2+VHrsgJJg==
+alias.example.com. 60 NSEC chain.example.com. CNAME RRSIG NSEC
+alias.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. 5QZNH8NU09JSaEnWKTuH9DSombjSsuj7fvKE2DHKYY61If4LMweWiuJcBjEde73nCrWeAMHHD9mhJz15xIsYqA==
+chain.example.com. 3600 CNAME alias.example.com.
+chain.example.com. 3600 RRSIG CNAME 13 3 3600 20270101000000 20261201000000 8933 example.com. T5V8cdUUXhWMqk02L5zOXbFxSdvwTAGmCNJ+8k/wz3+U8FbkR74lchmBT6GMDktYN/TmsgDJboLC/NM6PXMw4w==
+chain.example.com. 60 NSEC below.nothing.cut.example.com. CNAME RRSIG NSEC
+chain.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. oz4jRAbafuWE2gS6WmcjwxYJVc5Y6mfVCtKqFUKcDYzaIfR+UJOUF0VULGvZviv9Nt0iRkRuBw+NjFtc7TWBIw==
+below.nothing.cut.example.com. 3600 NS ns1.example.com.
+below.nothing.cut.example.com. 60 NSEC a.b.c.d.Deep.example.com. NS RRSIG NSEC
+below.nothing.cut.example.com. 60 RRSIG NSEC 13 5 60 20270101000000 20261201000000 8933 example.com. pvoyVeqHU4v62JW7mwy8oXJHyjJEvbCcAqJkTSrpPMeskoZOqcPnmpXhtPRomkCJDjiIgXGcymzWeC0LTA10Rg==
+a.b.c.d.Deep.example.com. 3600 TXT "four names above it have no records"
+a.b.c.d.Deep.example.com. 3600 RRSIG TXT 13 7 3600 20270101000000 20261201000000 8933 example.com. C48nGa8eTUdBa8PFUwh4e7ZkIc+F5EUM0dwKCv+1UHC7luhc/OZiCJQ1sqvZrpAu2Mxo0glMfNEpMV53uQin9w==
+a.b.c.d.Deep.example.com. 60 NSEC x.d.deep.example.com. TXT RRSIG NSEC
+a.b.c.d.Deep.example.com. 60 RRSIG NSEC 13 7 60 20270101000000 20261201000000 8933 example.com. C7NxOm4oRuLJCNTaL4jGOaWEdo5UC2xY8rfnsCgmyTkXbnmdQzWlqSRJRW5sIrZo+qekTO/3wJAHUw2Un2nTQw==
+x.d.deep.example.com. 3600 TXT "one of them has two names below"
+x.d.deep.example.com. 3600 RRSIG TXT 13 5 3600 20270101000000 20261201000000 8933 example.com. E0rDB7MrcYP3Liah6W4P73DGpSQnrAOHD257eOCbIO/pTbYY4JlWpSpRvA4KdbW5N7qbAVuxxNkj8VjXJOYp8A==
+x.d.deep.example.com. 60 NSEC x.*.hollow.example.com. TXT RRSIG NSEC
+x.d.deep.example.com. 60 RRSIG NSEC 13 5 60 20270101000000 20261201000000 8933 example.com. CSMkRnuvNYV5+sWlFj1VpxYdqKKNqFy18xrpxplTWcSvHxbyQAKwK0KpvnW8na1QNEvl8FChabTx/PhzXDjzJg==
+x.*.hollow.example.com. 3600 A 192.0.2.4
+x.*.hollow.example.com. 3600 RRSIG A 13 5 3600 20270101000000 20261201000000 8933 example.com. 1TR+k5XNOyGbs8C+EY3mYfnr+u/G4oTBmiQNIzPXBESZ8xuKMkRYbvnCuRDBVrWQ5mi1ydQMBHpEcUjpXoIDGA==
+x.*.hollow.example.com. 60 NSEC a.*.inside.example.com. A RRSIG NSEC
+x.*.hollow.example.com. 60 RRSIG NSEC 13 5 60 20270101000000 20261201000000 8933 example.com. A/pCL0sQMjtcxxspoVRVd8eX35zpEoo1odgDEkY3TUw8guLt8GcLkD6bqusbZUQNqXIGR0t470FNKH8wYrm0zA==
+a.*.inside.example.com. 3600 A 192.0.2.4
+a.*.inside.example.com. 3600 RRSIG A 13 5 3600 20270101000000 20261201000000 8933 example.com. QzQKSkniMbozUW5HfRduq85tVkhNucaMu2WVT4ySvB/E0LwT/kQ1ybaKfNinP6hD/y7idWc6/aJQn0o+9/cPnw==
+a.*.inside.example.com. 60 NSEC longttl.example.com. A RRSIG NSEC
+a.*.inside.example.com. 60 RRSIG NSEC 13 5 60 20270101000000 20261201000000 8933 example.com. oTOCYFlwsYFjtmEMQJGzzTuM0BFSHCE61x580hlrEec8P1nxDct4PuOIf+5XNGeccNXIqT1aTgR0bwMYPnm44g==
+longttl.example.com. 2147483647 A 192.0.2.11
+longttl.example.com. 2678400 RRSIG A 13 3 2147483647 20270101000000 20261201000000 8933 example.com. H1oNozRm8OwzvMFYiKTdvTCmpX3aaq9KigbTd+t4+wkDnQtnOQdzNxpZaXnDndMVdQtCMeWFhu408KZm8yHOkw==
+longttl.example.com. 60 NSEC loop.example.com. A RRSIG NSEC
+longttl.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. d7iQbcZ9N4nUaNzDh7O/VHZIMB6N3LlsNIzsQMY+EyyCujuUqz8BADbTd7ZhWWrDLxMdYXetCIEQI6iDOrAkUQ==
+loop.example.com. 3600 CNAME loop.example.com.
+loop.example.com. 3600 RRSIG CNAME 13 3 3600 20270101000000 20261201000000 8933 example.com. Wc+5RieA7vdEnZsYlLwjwttE1YB6K6HWZzgNZUzGGpbQ7kpyvuGijq7eRoB0jVoZJXUC+V7NOIHIVheshCfJXQ==
+loop.example.com. 60 NSEC lost.example.com. CNAME RRSIG NSEC
+loop.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. jzvYCDneh3pwfodfsfntBUYsCwI0HFJvitFIvBCdOC4e+jEyaaDVbPOWi8EcKOVzU2Mr/VLDNINRPMc2+qGF1A==
+lost.example.com. 3600 CNAME nothing.example.com.
+lost.example.com. 3600 RRSIG CNAME 13 3 3600 20270101000000 20261201000000 8933 example.com. 5vlKjESJCwX3Iy4z8z9PVP1uI4AUg5wxvApwILO59GuTRfVTqeFA5Yg50Xm4Ukznjz6X9fzhtx2qBg2rKW7A5Q==
+lost.example.com. 60 NSEC Mail.example.com. CNAME RRSIG NSEC
+lost.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. uC17zb3rmxsVnTjmbSTeljzXMhtBZ/CgUEZ8SRPbObSTiWcOV9CZcSlSNI+Nq3TvCH32LjIGdyWGigSyrkqweQ==
+Mail.example.com. 300 A 192.0.2.5
+Mail.example.com. 300 A 192.0.2.25
+Mail.example.com. 300 RRSIG A 13 3 300 20270101000000 20261201000000 8933 example.com. M+X26Ipfw7/oBQtlbDGi0o+4OeEZ8LEXEo6iPCrFSCjyjWQEuKjeB769SNTONB08d1kUg7BLYB8G5fxgIwjnwA==
+Mail.example.com. 60 AAAA 2001:db8::25
+Mail.example.com. 60 RRSIG AAAA 13 3 60 20270101000000 20261201000000 8933 example.com. pwHivQleOoKdFCAC49nf5TA2aPU7bya4FESxMm7ZkIXVBZtKJAhA1xGgDYIoLjskZPPKFVIhnTvWF92ENoCPkg==
+Mail.example.com. 60 NSEC ns1.example.com. A AAAA RRSIG NSEC
+Mail.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. gZ7PC4WaBCbaMHouY+Nc/I2xwX8yyYDx6sFihVEnGB4e4KI/bUx1sGB+CJ8CRT7/Lbv3zpBZYLbf/ytSm9heQg==
+ns1.example.com. 3600 A 192.0.2.1
+ns1.example.com. 3600 RRSIG A 13 3 3600 20270101000000 20261201000000 8933 example.com. LFybVtz35RMuknQwx8KzIYVeU8x39ylgN9tJhR/jbs/8jW9Bf/e9ONO+j/cCZowPVSymd0vMVp4cXrIb9ewJNw==
+ns1.example.com. 60 NSEC out.example.com. A RRSIG NSEC
+ns1.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. IppoIgUJlTh9MvZDFI/FzWxd+DgL2cn9E/+m9ykMAl1Oy8Ana21Q+eCB3/emy9kGjMTlMGMz8u6oWNL1D4Tg0w==
+out.example.com. 3600 CNAME www.example.net.
+out.example.com. 3600 RRSIG CNAME 13 3 3600 20270101000000 20261201000000 8933 example.com. P2s0aDeuFnBCF8NwEgSin8bMIE8yu928m5wGFqpZVaqj8jm2gMttagcUtEQVIYr1ESxMNuBkzUBRD2MdyGlJ0w==
+out.example.com. 60 NSEC signed.example.com. CNAME RRSIG NSEC
+out.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. extjqtnB3CSKDHfuSsRIDtmsdhOq3kBqrxQs3WUEMfBCoY63IdwLOQICa2eponkGzE/xwTxjMM9JMWE/KOCWRg==
+signed.example.com. 3600 NS ns1.example.com.
+signed.example.com. 3600 A 192.0.2.7
+signed.example.com. 3600 DS 12345 13 2 D4B7D520E7BB5F0F67674A0CCEB1E3E0614B93C4F9E99B8383F6A1E4469DA50A
+signed.example.com. 3600 RRSIG DS 13 3 3600 20270101000000 20261201000000 8933 example.com. eFo8umoZ+MGItvWaVSh93D1r4vTG8oF9R19jXup21xvpShY3bv+CknR3NlWA/8UXNNpZcpgiFln42So4sne57g==
+signed.example.com. 60 NSEC *.toalias.example.com. NS DS RRSIG NSEC
+signed.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. 1ZGGrdQKGF/qfh0oN0D1tcwR3JkAmQifk2HE7rSY+eDhjECaLD6k1wMvs/FF+XjNFs16X72pI5jvZRNSknHCxA==
+*.toalias.example.com. 3600 CNAME www.wild.example.com.
+*.toalias.example.com. 3600 RRSIG CNAME 13 3 3600 20270101000000 20261201000000 8933 example.com. 5AX4PT9KrLz2fO3m5758JfLP9Vhl1VXEuSBIuO8IQMWwZGQl4XB4IQJdEQfylwXXd/dlbOjXGIBc2019cdSIzw==
+*.toalias.example.com. 60 NSEC unsigned.example.com. CNAME RRSIG NSEC
+*.toalias.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. MuQJ7izqujYZ7vF4Sf18P5/SxTblBtKkAqoLGntzvHcpcthtyPRXRzLYqOMJKSsTKAP6M0Q8wRY/WSCVuCeyKw==
+unsigned.example.com. 3600 NS ns.example.net.
+unsigned.example.com. 3600 NS ns.unsigned.example.com.
+unsigned.example.com. 60 NSEC *.wild.example.com. NS RRSIG NSEC
+unsigned.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. e3wL3rkaBOLhIlsVm+68z8DvfmkwLyQmTdj89MbWXhZtfsQHbQDb8thuXqBb7LnnLhS/6dryHIq2UEwJXqt3HA==
+ns.unsigned.example.com. 3600 A 192.0.2.6
+ns.unsigned.example.com. 3600 AAAA 2001:db8::6
+*.wild.example.com. 3600 A 192.0.2.3
+*.wild.example.com. 3600 RRSIG A 13 3 3600 20270101000000 20261201000000 8933 example.com. fbQrYDfSGCaGq7czxVxxQFxhXb2gbKNj0i41viAG0B/qx1beaHk2ERU8YRNQtjW4MzNylEAUcmRmGPQM3/qp5g==
+*.wild.example.com. 3600 MX 10 mail.example.com.
+*.wild.example.com. 3600 RRSIG MX 13 3 3600 20270101000000 20261201000000 8933 example.com. Brd4bRGpU5NVVBggU5e/8MFmdbQN+PLpbZf4iCletMjG4jPvP/lUoDaptrl/wXGag7sND1KiJdVYFqj6Sh8myA==
+*.wild.example.com. 60 NSEC there.wild.example.com. A MX RRSIG NSEC
+*.wild.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. 58b63K3lmOJv6B3yBQX2Twe6IKdu/B14zCL6SCRqAVM469hIpWBmT/u7j48NWnLnk0ohrIBnb8ccmqQDjfKDbA==
+there.wild.example.com. 3600 TXT "not covered"
+there.wild.example.com. 3600 RRSIG TXT 13 4 3600 20270101000000 20261201000000 8933 example.com. NqfFSWRgC4/qb7dd1IRqoSoRGnGQUAdUXPDwM6WClhFEmmc4CPecoKlciMrbSSWh9R1/ue8+MuPRRgHkkz75Qg==
+there.wild.example.com. 60 NSEC z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.example.com. TXT RRSIG NSEC
+there.wild.example.com. 60 RRSIG NSEC 13 4 60 20270101000000 20261201000000 8933 example.com. wZZOl7VSZYZX2WikZRo6l4AJl9fZvE2uxtRkyECiOzxAcXQaaWC05nUmb80rLsKcq8StuIwdQcQc0RDbZtQUIg==
+z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.example.com. 3600 A 192.0.2.12
+z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.example.com. 3600 RRSIG A 13 67 3600 20270101000000 20261201000000 8933 example.com. MNmhNvvbYDrqmAQafUQEI2sEPZzamqRH/aXztUH8G2yg5UqJs+2Qy465lzvo/tW5IvYrTO8EXmVpV1zW8S9AkQ==
+z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.example.com. 60 NSEC zerottl.example.com. A RRSIG NSEC
+z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.z.example.com. 60 RRSIG NSEC 13 67 60 20270101000000 20261201000000 8933 example.com. mYu1TBQgXHvkti+Ytj05Z1RRTatwwf2SshkUe681KAYRJ0eoVlAvgGO3UGawd/OVJ+B8y+dqVG2Uj34aC9GYKQ==
+zerottl.example.com. 0 A 192.0.2.10
+zerottl.example.com. 0 RRSIG A 13 3 0 20270101000000 20261201000000 8933 example.com. /7szngee/9UTVV4eiNmNPxQk9cvHn/PpM9ML+L1Yzug272rumbEXiu3Y13NXpWueX7cAT0SIptfxMH8/dahIjA==
+zerottl.example.com. 60 NSEC \255\200.example.com. A RRSIG NSEC
+zerottl.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. aXxM+IW/KcXVUr0Ngos3dB3DuLRmrYpUJiS1cbbKIDIyntOZFb4QSxQjxqDXUykVpY3vUlgVgYYHtu1PwDskVQ==
+\255\200.example.com. 3600 A 192.0.2.9
+\255\200.example.com. 3600 RRSIG A 13 3 3600 20270101000000 20261201000000 8933 example.com. cKNd3D5ES57Nmh67FPa00p5SxwWK5g6mcFK5BjSBEmhIwEDjkrWG0RaxWK/HQ7AVtRpdvZhH3oo2nzu3OCyvsA==
+\255\200.example.com. 60 NSEC example.com. A RRSIG NSEC
+\255\200.example.com. 60 RRSIG NSEC 13 3 60 20270101000000 20261201000000 8933 example.com. Op7tyGarMolERKbyWNa8LOVGJtgIbz5+JZz40Sh4OaEYo87ypUdISVaoXzpRoIaRWHvVSuSPD9rYA5/o6P1b1Q==

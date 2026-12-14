@@ -170,7 +170,7 @@ func (c *checker) checkSet(i int, s *zoneSet) {
 	case TypeNS, TypeMX, TypeSRV, TypeSVCB, TypeHTTPS:
 		c.addTargets(i, s)
 	}
-	if s.Type == TypeNS && cut == i && s.Name.isWildcard() {
+	if s.Type == TypeNS && cut == i && s.Name.IsWildcard() {
 		c.warn(&s.RRset, ErrWildcardNS)
 	}
 }
@@ -343,5 +343,5 @@ func isService(t Type) bool { return t == TypeSVCB || t == TypeHTTPS }
 
 func isAddress(t Type) bool { return t == TypeA || t == TypeAAAA }
 
-// isWildcard reports whether the first label of n is a single asterisk.
-func (n Name) isWildcard() bool { return len(n.wire) >= 2 && n.wire[:2] == "\x01*" }
+// IsWildcard reports whether the first label of n is a single asterisk.
+func (n Name) IsWildcard() bool { return len(n.wire) >= 2 && n.wire[:2] == "\x01*" }
