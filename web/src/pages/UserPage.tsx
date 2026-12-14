@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { api, ApiError, fieldError } from "../api/client";
+import { api, ApiError, currentUser, fieldError, mayBeDone } from "../api/client";
 import type { Permission, User, ZoneRole } from "../api/types";
 import { useAction } from "../hooks/useAction";
+import { useEdits } from "../hooks/useEdits";
 import { usePages } from "../hooks/usePages";
 import { useResource, type Resource } from "../hooks/useResource";
 import { Page } from "../layout/Page";
-import { useAccount } from "../session/context";
+import { useAccount, useSession } from "../session/context";
 import { ChangeError, PagesView, ResourceView } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
@@ -69,25 +70,78 @@ export function UserPage() {
   );
 }
 
+/** What the form of the details changes. The email is a text: empty when there is none. */
+interface DetailsValues {
+  email: string;
+  administrator: boolean;
+}
+
+const detailsOf = ({ email, administrator }: User): DetailsValues => ({
+  email: exact(email ?? ""),
+  administrator,
+});
+
+const fields = ["email", "administrator"] as const;
+
 function Details({ user, resource }: { user: User; resource: Resource<User> }) {
   const notify = useNotify();
-  const stored = exact(user.email ?? "");
-  const [email, setEmail] = useState(stored);
-  const [administrator, setAdministrator] = useState(user.administrator);
-  const changed = email.trim() !== stored || administrator !== user.administrator;
+  const navigate = useNavigate();
+  const { update } = useSession();
+  const { forget } = useUnsavedRegistry();
+  const self = raw(useAccount().username) === raw(user.username);
+  const edits = useEdits(detailsOf(user), user);
+  const { values, set, changes, isDisputed } = edits;
+  const changed = Object.keys(changes).length > 0;
   useUnsaved(changed ? `The details of ${plain(user.username)}` : undefined);
-  const save = useAction(async () => {
-    const typed = email.trim();
-    const next = await api.updateUser(user, {
-      email: typed === "" ? null : typed,
-      administrator,
-    });
+
+  const take = (next: User, sent: Partial<DetailsValues>) => {
     resource.replace(next);
-    notify(
-      <>
-        Account <Data value={user.username} /> saved.
-      </>,
-    );
+    edits.settle(sent, detailsOf(next));
+  };
+  const save = useAction(async () => {
+    const { email, ...others } = changes;
+    edits.start();
+    let next;
+    try {
+      next = await api.updateUser(user, {
+        ...others,
+        ...(email === undefined ? {} : { email: email === "" ? null : email }),
+      });
+    } catch (error) {
+      const current = currentUser(error);
+      if (current === undefined) {
+        edits.fail(mayBeDone(error));
+        throw error;
+      }
+      // The fields that nobody touched here follow it, and it is beside the ones that differ.
+      const there = detailsOf(current);
+      const done = fields.every((f) => changes[f] === undefined || changes[f] === there[f]);
+      take(current, done ? changes : {});
+      if (!done) throw error;
+      notify(
+        <>
+          Account <Data value={user.username} /> already has these values.
+        </>,
+      );
+      return;
+    }
+    if (self && !next.administrator) {
+      // This page is not for this account anymore. What was typed here since then cannot be saved.
+      forget();
+      notify("You are not an administrator anymore.");
+      await navigate("/account");
+    } else {
+      take(next, changes);
+      notify(
+        <>
+          Account <Data value={user.username} /> saved.
+        </>,
+      );
+    }
+    if (self) {
+      const { username, email: address, administrator, must_change_password } = next;
+      update({ username, email: address, administrator, must_change_password });
+    }
   });
   const conflict = save.error instanceof ApiError && save.error.code === "version_conflict";
   return (
@@ -98,7 +152,11 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
         className="stack"
         onSubmit={(e) => {
           e.preventDefault();
-          save.run();
+          if (changed) save.run();
+          else {
+            save.settle();
+            notify("There is nothing to save: no field is different.");
+          }
         }}
       >
         <TextField
@@ -106,7 +164,7 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
           type="email"
           autoComplete="off"
           hint={
-            conflict ? (
+            isDisputed("email") ? (
               <>
                 Current value on the server: <Data value={user.email ?? "none"} />
               </>
@@ -114,19 +172,19 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
               "Optional."
             )
           }
-          value={email}
-          onChange={setEmail}
+          value={values.email}
+          onChange={(value) => {
+            set("email", value);
+          }}
           error={fieldError(save.error, "email")}
         />
         <Checkbox
           label="Administrator"
-          hint={
-            conflict
-              ? `Current value on the server: ${user.administrator ? "yes" : "no"}`
-              : "Sees and changes every zone, account and server."
-          }
-          checked={administrator}
-          onChange={setAdministrator}
+          hint="Sees and changes every zone, account and server."
+          checked={values.administrator}
+          onChange={(value) => {
+            set("administrator", value);
+          }}
         />
         {conflict ? (
           <Notice
@@ -139,10 +197,25 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
             }
           >
             {save.unsure && <p>It may have been your earlier attempt, or somebody else.</p>}
-            <p>What you typed is kept. Read the current values, and then save again.</p>
-            <Button small onPress={resource.reload}>
-              Read the current values
-            </Button>
+            {currentUser(save.error) === undefined ? (
+              <>
+                <p>What you changed is kept. Read the current values, and then save again.</p>
+                <Button
+                  small
+                  onPress={() => {
+                    save.settle();
+                    resource.reload();
+                  }}
+                >
+                  Read the current values
+                </Button>
+              </>
+            ) : (
+              <p>
+                What you changed is kept, and the rest is now as the server has it. Look at it, and
+                then save again.
+              </p>
+            )}
           </Notice>
         ) : (
           <ChangeError
@@ -150,6 +223,10 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
             change={save}
             known={fieldError(save.error, "email") !== undefined}
             advice="What you typed is kept. Save again: if it was already saved, the server refuses to do it twice, and you can compare."
+            onRead={() => {
+              save.settle();
+              resource.reload();
+            }}
           />
         )}
         <div>
@@ -167,6 +244,9 @@ const zoneRoles = [
   { value: "editor", label: "Editor: changes records" },
 ] as const;
 
+/** The name of a zone, as it is sent. */
+const nameOf = (typed: string) => raw(typed.trim().toLowerCase());
+
 function Permissions({ username }: { username: Untrusted }) {
   const notify = useNotify();
   const pages = usePages(`permissions/${keyOf(username)}`, (cursor, signal) =>
@@ -182,7 +262,8 @@ function Permissions({ username }: { username: Untrusted }) {
   const set = useAction(async (name: AnyText, next: ZoneRole, current: Permission | null) => {
     setAdding(current === null);
     await api.setPermission(username, name, next, current);
-    if (current === null) setZone("");
+    // Another one may have been typed since then.
+    if (current === null) setZone((typed) => (nameOf(typed) === raw(name) ? "" : typed));
     notify(
       <>
         <Data value={username} /> is now {next} in <Data value={name} />.
@@ -279,7 +360,7 @@ function Permissions({ username }: { username: Untrusted }) {
         className="inline-form"
         onSubmit={(e) => {
           e.preventDefault();
-          const name = zone.trim().toLowerCase();
+          const name = exact(nameOf(zone));
           setEmpty(name === "");
           if (name !== "") {
             set.run(name, role, pages.items?.find((p) => raw(p.zone) === raw(name)) ?? null);
@@ -471,6 +552,8 @@ function ResetDialog({ user, onDone, onClose, onRead }: ResetDialogProps) {
           change={reset}
           known={problem !== undefined}
           advice="If it was done, the password is the one you typed. Try again: the server refuses to do it twice, because the account changed. To choose another one after that, close this and open it again."
+          // Not after an attempt without an answer: it is the old version that stops a second one.
+          {...(reset.unsure ? {} : { onRead })}
         />
         <div className="dialog-actions">
           <Button onPress={close}>Cancel</Button>

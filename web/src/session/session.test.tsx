@@ -246,6 +246,24 @@ describe("end of the session", () => {
     expect((await field("Zone name")).getAttribute("value")).toBe("kept.example");
   });
 
+  it("asks for the password also while the first one has to change", async () => {
+    const { user } = await renderAs("newcomer", "/password");
+    await paste(user, await field("Current password"), simulatedPassword);
+    await paste(user, await field("New password"), "a long phrase of mine");
+    await paste(user, await field("Repeat the new password"), "a long phrase of mine");
+    simulation.expireSession();
+    await user.click(screen.getByRole("button", { name: "Change password" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Your session has ended" }));
+    await paste(user, dialog.getByLabelText("Password"), simulatedPassword);
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect((await field("New password")).getAttribute("value")).toBe("a long phrase of mine");
+    await user.click(screen.getByRole("button", { name: "Change password" }));
+    await screen.findByRole("heading", { level: 1, name: "Zones" });
+  });
+
   it("asks before another account takes the place of what was typed", async () => {
     const { user } = await renderAs("admin", "/zones/new");
     await paste(user, await field("Zone name"), "kept.example");

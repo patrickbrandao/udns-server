@@ -62,6 +62,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   in a new batch and after a preview that says what changes and what does not come back; a preview of any other edit;
   the DNSSEC state of each zone, which steps taken at the same time in two servers never leave without the key that the
   registrar points to; and a step that signs a zone before it takes the place of the one in the answers.
+- The web interface saves what was asked for, and only that. Saving an account no longer brings back what another
+  administrator had just changed in it, such as a role that was taken away. A change of records that is undone, discarded or
+  typed back while it is being saved is no longer lost. Every change refused because somebody else came first shows the
+  current value or offers to read it, without loading the page again.
 
 ### Changed
 

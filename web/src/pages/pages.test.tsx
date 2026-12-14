@@ -2,11 +2,13 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import type { UserEvent } from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
+import type { UserChange } from "../api/types";
 import * as transportModule from "../api/transport";
 import { scenario } from "../mock/scenario";
 import { simulatedPassword } from "../mock/state";
 import { seriousViolations } from "../test/axe";
 import { paste, renderAs } from "../test/render";
+import { raw } from "../untrusted";
 
 const field = (name: string) => screen.findByLabelText(name);
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
@@ -448,11 +450,65 @@ describe("account", () => {
     });
   });
 
-  it("offers a viewer only reading tokens", async () => {
-    const { user } = await renderAs("viewer", "/account");
+  it.each([
+    ["viewer", ["Viewer: only reads"]],
+    ["editor", ["Viewer: only reads", "Editor: changes records"]],
+    ["admin", ["Viewer: only reads", "Editor: changes records", "Administrator: everything"]],
+  ] as const)("offers the %s only the roles that a token of theirs may have", async (who, want) => {
+    const { user } = await renderAs(who, "/account");
     await user.click(await button("New token"));
-    const roles = within((await inDialog()).getByLabelText("Role")).getAllByRole("option");
-    expect(roles.map((o) => o.textContent)).toEqual(["Viewer: only reads"]);
+    const role = (await inDialog()).getByLabelText("Role");
+    await waitFor(() => {
+      expect(
+        within(role)
+          .getAllByRole("option")
+          .map((o) => o.textContent),
+      ).toEqual(want);
+    });
+  });
+
+  it("creates the token with the zones and the expiration that were typed", async () => {
+    vi.stubEnv("TZ", "Asia/Tokyo");
+    const { user } = await renderAs("editor", "/account");
+    const { transport } = transportModule;
+    const sent: unknown[] = [];
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (init.method === "POST") sent.push(JSON.parse(init.body as string));
+      return transport(path, init);
+    });
+    const create = async (
+      name: string,
+      fill: (form: Awaited<ReturnType<typeof inDialog>>) => Promise<void>,
+    ) => {
+      await user.click(await button("New token"));
+      const form = await inDialog();
+      await paste(user, form.getByLabelText("Name"), name);
+      await fill(form);
+      await user.click(form.getByRole("button", { name: "Create token" }));
+      const shown = within(await screen.findByRole("dialog", { name: `Token ${name} created` }));
+      await user.click(shown.getByRole("button", { name: "I have copied it" }));
+    };
+    await create("some", async (form) => {
+      await paste(user, form.getByLabelText("Zone names"), "example.net, shop.example.com");
+      fireEvent.change(form.getByLabelText("Expires"), { target: { value: "2031-02-03" } });
+    });
+    await create("all", async (form) => {
+      await user.click(form.getByLabelText("All of yours"));
+    });
+    const token = { role: "viewer", acme_only: false, acme_name: null };
+    expect(sent).toEqual([
+      {
+        ...token,
+        name: "some",
+        zones: ["example.net", "shop.example.com"],
+        // The end of that day where the browser is.
+        expires_at: "2031-02-03T14:59:59.000Z",
+      },
+      { ...token, name: "all", zones: null, expires_at: null },
+    ]);
+    const tokenRow = within((await button("Revoke some")).closest("tr") as HTMLElement);
+    expect(tokenRow.getByText("shop.example.com", { exact: false })).toBeDefined();
+    expect(tokenRow.getByText(/2031-02-03 23:59:59/)).toBeDefined();
   });
 });
 
@@ -512,29 +568,272 @@ describe("accounts", () => {
 
   it("keeps the last administrator and shows why", async () => {
     const { user } = await renderAs("admin", "/users/admin");
-    expect(screen.queryByRole("button", { name: "Deactivate" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Reset password…" })).toBeNull();
+    // Only when the account is there can a button be missing.
     expect((await screen.findByRole("link", { name: "change it here" })).getAttribute("href")).toBe(
       "/password",
     );
+    for (const name of ["Deactivate", "Reset password…", "Delete account…"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
     await user.click(await field("Administrator"));
     await user.click(await button("Save"));
     expect(await screen.findByText(/This is the last active administrator/)).toBeDefined();
   });
 
+  const { signal } = new AbortController();
+  /** What another administrator does meanwhile. */
+  const meanwhile = async (username: string, change: UserChange) => {
+    await api.updateUser(await api.user(username, signal), change);
+  };
+  /** What the changes of accounts send. */
+  const watchUpdates = () => {
+    const { transport } = transportModule;
+    const sent: unknown[] = [];
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (init.method === "PATCH") sent.push(JSON.parse(init.body as string));
+      return transport(path, init);
+    });
+    return sent;
+  };
+  const retype = async (user: UserEvent, name: string, text: string) => {
+    const input = await field(name);
+    await user.clear(input);
+    await paste(user, input, text);
+  };
+  const isTicked = async (name: string) => ((await field(name)) as HTMLInputElement).checked;
+
   it("shows the current value beside what was typed when somebody else saved first", async () => {
     const { user } = await renderAs("admin", "/users/viewer");
-    const email = await field("Email");
-    await user.clear(email);
-    await paste(user, email, "mine@example.net");
-    const stored = await api.user("viewer", new AbortController().signal);
-    await api.updateUser(stored, { email: "theirs@example.net" });
+    await retype(user, "Email", "mine@example.net");
+    await meanwhile("viewer", { email: "theirs@example.net" });
+    await user.click(await button("Save"));
+    // At once: the refusal brings it.
+    await screen.findByText("Nothing was saved: somebody changed this account");
+    expect(screen.getByText("Current value on the server: theirs@example.net")).toBeDefined();
+    expect((await field("Email")).getAttribute("value")).toBe("mine@example.net");
+    await user.click(await button("Save"));
+    expect(await screen.findByText("Account viewer saved.")).toBeDefined();
+    expect((await api.user("viewer", signal)).email).toBe("mine@example.net");
+  });
+
+  it("offers to read the account again when the refusal does not bring it", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    await retype(user, "Email", "mine@example.net");
+    await meanwhile("viewer", { email: "theirs@example.net" });
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (response.status !== 412) return response;
+      const body = (await response.json()) as Record<string, unknown>;
+      return Response.json({ ...body, current: undefined }, { status: 412 });
+    });
     await user.click(await button("Save"));
     await user.click(await button("Read the current values"));
     await screen.findByText("Current value on the server: theirs@example.net");
     expect((await field("Email")).getAttribute("value")).toBe("mine@example.net");
     await user.click(await button("Save"));
-    expect(await screen.findByText("Account viewer saved.")).toBeDefined();
+    await screen.findByText("Account viewer saved.");
+  });
+
+  it("does not give back the role that another administrator took away", async () => {
+    await api.login("admin", simulatedPassword);
+    await meanwhile("editor", { administrator: true });
+    const { user } = await renderAs("admin", "/users/editor");
+    expect(await isTicked("Administrator")).toBe(true);
+    await retype(user, "Email", "mine@example.net");
+    await meanwhile("editor", { administrator: false });
+    const sent = watchUpdates();
+    await user.click(await button("Save"));
+    await screen.findByText("Nothing was saved: somebody changed this account");
+    expect(await isTicked("Administrator")).toBe(false);
+    await user.click(await button("Save"));
+    await screen.findByText("Account editor saved.");
+    expect(sent).toEqual([{ email: "mine@example.net" }, { email: "mine@example.net" }]);
+    expect((await api.user("editor", signal)).administrator).toBe(false);
+  });
+
+  it("sends only what was changed, and nothing when there is nothing", async () => {
+    const { user } = await renderAs("admin", "/users/editor");
+    const sent = watchUpdates();
+    await user.click(await button("Save"));
+    await screen.findByText("There is nothing to save: no field is different.");
+    await user.click(await field("Administrator"));
+    await user.click(await button("Save"));
+    await screen.findByText("Account editor saved.");
+    await user.clear(await field("Email"));
+    await user.click(await button("Save"));
+    await waitFor(() => {
+      expect(sent).toEqual([{ administrator: true }, { email: null }]);
+    });
+  });
+
+  it("keeps what is typed while the account is being saved, also what goes back", async () => {
+    const { user } = await renderAs("admin", "/users/editor");
+    const { transport } = transportModule;
+    let release = (): void => undefined;
+    const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (init.method === "PATCH") {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return response;
+    });
+    await user.click(await field("Administrator"));
+    await user.click(await button("Save"));
+    await waitFor(async () => {
+      expect((await api.user("editor", signal)).administrator).toBe(true);
+    });
+    await user.click(await field("Administrator"));
+    spy.mockRestore();
+    release();
+    await screen.findByText("Account editor saved.");
+    expect(await isTicked("Administrator")).toBe(false);
+    await user.click(await button("Save"));
+    await waitFor(async () => {
+      expect((await api.user("editor", signal)).administrator).toBe(false);
+    });
+  });
+
+  it("says that there is nothing left to save when somebody else did the same", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    await retype(user, "Email", "same@example.net");
+    await meanwhile("viewer", { email: "same@example.net" });
+    await user.click(await button("Save"));
+    await screen.findByText("Account viewer already has these values.");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  const stale = "This page shows it as it was. Read it before you try again.";
+
+  it("reads the account again when it cannot be deactivated because it changed", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    await button("Deactivate");
+    await meanwhile("viewer", { email: "theirs@example.net" });
+    await user.click(await button("Deactivate"));
+    await screen.findByText(stale);
+    await user.click(await button("Read what is there now"));
+    await waitFor(async () => {
+      expect((await field("Email")).getAttribute("value")).toBe("theirs@example.net");
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    await user.click(await button("Deactivate"));
+    await button("Activate");
+  });
+
+  it("reads the account again when it was deleted", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    await button("Deactivate");
+    await api.deleteUser(await api.user("viewer", signal));
+    await user.click(await button("Deactivate"));
+    await user.click(await button("Read what is there now"));
+    await screen.findByRole("heading", { level: 1, name: "Account not found" });
+  });
+
+  it.each([
+    ["Make viewer in example.net", "Make editor in example.net", "Could not change the access"],
+    ["Remove access to example.net", "Remove access to example.net", "Could not remove the access"],
+  ])("reads the zones again when a change is refused: %s", async (action, after, title) => {
+    const { user } = await renderAs("admin", "/users/editor");
+    await button(action);
+    const { items } = await api.permissions("editor", null, signal);
+    const current = items.find(({ zone }) => raw(zone) === raw("example.net"));
+    if (current === undefined) throw new Error("no permission");
+    await api.setPermission("editor", "example.net", "viewer", current);
+    await user.click(await button(action));
+    await screen.findByText(title);
+    await user.click(await button("Read what is there now"));
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    await button("Make editor in example.net");
+    await user.click(await button(after));
+    await waitFor(async () => {
+      const left = (await api.permissions("editor", null, signal)).items.find(
+        ({ zone }) => raw(zone) === raw("example.net"),
+      );
+      expect(left?.role).toBe(after.startsWith("Make") ? "editor" : undefined);
+    });
+  });
+
+  it("gives another password to an account that changed, without closing the form", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    await user.click(await button("Reset password…"));
+    const reset = await inDialog();
+    await paste(user, reset.getByLabelText("Temporary password"), "a temporary phrase");
+    await meanwhile("viewer", { email: "theirs@example.net" });
+    await user.click(reset.getByRole("button", { name: "Reset password" }));
+    await reset.findByText("Could not reset the password");
+    await user.click(reset.getByRole("button", { name: "Read what is there now" }));
+    await waitFor(() => {
+      expect(document.querySelector<HTMLInputElement>('input[type="email"]')?.value).toBe(
+        "theirs@example.net",
+      );
+    });
+    await user.click(reset.getByRole("button", { name: "Reset password" }));
+    await screen.findByText("Password of viewer reset.");
+  });
+
+  it("keeps the zone that is typed while another one is being given", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    await paste(user, await field("Give access to the zone"), "shop.example.com");
+    const { transport } = transportModule;
+    let release = (): void => undefined;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (init.method === "PUT") {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return response;
+    });
+    await user.click(await button("Give access"));
+    await waitFor(async () => {
+      expect(
+        (await api.permissions("viewer", null, signal)).items.map((p) => raw(p.zone)),
+      ).toContain("shop.example.com");
+    });
+    await retype(user, "Give access to the zone", "example.org");
+    release();
+    await button("Remove access to shop.example.com");
+    expect((await field("Give access to the zone")).getAttribute("value")).toBe("example.org");
+  });
+
+  it("stops offering what is of administrators to who leaves the role", async () => {
+    await api.login("admin", simulatedPassword);
+    await meanwhile("editor", { administrator: true });
+    const { user, router } = await renderAs("admin", "/users/admin");
+    await user.click(await field("Administrator"));
+    await user.click(await button("Save"));
+    await screen.findByRole("heading", { level: 1, name: "Your account" });
+    expect(await screen.findByText("You are not an administrator anymore.")).toBeDefined();
+    expect(router.state.location.pathname).toBe("/account");
+    expect(screen.getByText("by zone")).toBeDefined();
+    for (const name of ["Accounts", "Servers", "Logs"]) {
+      expect(screen.queryByRole("link", { name })).toBeNull();
+    }
+  });
+
+  it("stops offering it also to who lost the role to somebody else", async () => {
+    await api.login("admin", simulatedPassword);
+    await meanwhile("editor", { administrator: true });
+    const { user } = await renderAs("admin", "/users");
+    await screen.findByRole("link", { name: "editor" });
+    await meanwhile("admin", { administrator: false });
+    await user.click(screen.getByRole("link", { name: "editor" }));
+    await screen.findByRole("heading", { level: 1, name: "Page not found" });
+    expect(screen.queryByRole("link", { name: "Accounts" })).toBeNull();
+  });
+
+  it("shows the own email in the account as soon as it is saved", async () => {
+    const { user } = await renderAs("admin", "/users/admin");
+    await retype(user, "Email", "me@example.net");
+    await user.click(await button("Save"));
+    await screen.findByText("Account admin saved.");
+    await user.click(screen.getByRole("link", { name: "Your account, admin" }));
+    expect(await screen.findByText("me@example.net")).toBeDefined();
   });
 
   it("says when the account does not exist", async () => {

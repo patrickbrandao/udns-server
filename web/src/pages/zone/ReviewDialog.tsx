@@ -1,5 +1,5 @@
 import { ApiError, errorMessage, mayBeDone } from "../../api/client";
-import type { Conflict, Finding } from "../../api/types";
+import type { Finding } from "../../api/types";
 import { useExtras } from "../../layout/extras";
 import { ReviewedServerState } from "../../layout/StatusBanner";
 import { Badge } from "../../ui/Badge";
@@ -9,13 +9,21 @@ import { Dialog } from "../../ui/Dialog";
 import { Diff, Value } from "../../ui/Diff";
 import { Notice } from "../../ui/Notice";
 import { plain } from "../../untrusted";
-import { draftKey, type Draft, type Drafts, type SaveFailure } from "./drafts";
+import {
+  draftKey,
+  isBack,
+  openConflict,
+  type Draft,
+  type Drafts,
+  type SaveFailure,
+} from "./drafts";
 
 function problemsOf(failure: SaveFailure | undefined, key: string): Finding[] {
   if (!(failure?.error instanceof ApiError)) return [];
-  return (failure.error.problem.errors ?? []).filter(
-    (e) => e.index !== null && failure.keys[e.index] === key,
-  );
+  return (failure.error.problem.errors ?? []).filter((e) => {
+    const sent = failure.sent[e.index ?? -1];
+    return sent !== undefined && draftKey(sent) === key;
+  });
 }
 
 /** Whether the API said which changes are in conflict: each one explains itself on the list. */
@@ -28,15 +36,6 @@ function titleOf({ error, unsure }: SaveFailure): string {
   return unsure
     ? "Nothing was saved now, but the attempt before may have saved the changes"
     : "Nothing was saved";
-}
-
-/** The conflict of a change, until it starts from the version that is on the server now. */
-export function openConflict(failure: SaveFailure | undefined, draft: Draft): Conflict | undefined {
-  if (!(failure?.error instanceof ApiError)) return undefined;
-  const key = draftKey(draft);
-  const conflict = failure.error.problem.conflicts?.find((c) => draftKey(c) === key);
-  const solved = (draft.base?.version ?? null) === (conflict?.current?.version ?? null);
-  return solved ? undefined : conflict;
 }
 
 /** Sets that become active again when the draft deletes the one that had won (specs/008). */
@@ -205,7 +204,11 @@ export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: Review
                 </div>
               ) : (
                 <>
-                  <Diff before={draft.base} after={draft.value} />
+                  {draft.base === null && draft.value === null ? (
+                    <Value value={null} />
+                  ) : (
+                    <Diff before={draft.base} after={draft.value} />
+                  )}
                   <div className="row">
                     {draft.value !== null && (
                       <Button
@@ -251,6 +254,8 @@ export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: Review
 }
 
 export function ChangeBadge({ draft }: { draft: Draft }) {
+  // It may have been saved before the person gave it up: the change is now the way back.
+  if (draft.undone || isBack(draft)) return <Badge tone="info">Back to what it was</Badge>;
   if (draft.value === null) return <Badge tone="danger">To be deleted</Badge>;
   return draft.base === null ? <Badge tone="ok">New</Badge> : <Badge tone="info">Changed</Badge>;
 }

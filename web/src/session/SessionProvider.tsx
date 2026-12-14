@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { api, ApiError, setUnauthorizedListener } from "../api/client";
+import { api, ApiError, setSessionListener } from "../api/client";
 import type { Account } from "../api/types";
+import { raw } from "../untrusted";
 import { SessionContext, type SessionValue } from "./context";
 
 /** Reads who is signed in and notices when the session ends. */
@@ -29,11 +30,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [attempt]);
 
   useEffect(() => {
-    setUnauthorizedListener(() => {
-      setExpired(true);
+    const controller = new AbortController();
+    setSessionListener({
+      ended: () => {
+        setExpired(true);
+      },
+      // Somebody changed the role of the account: the pages stop offering what it lost.
+      forbidden: () => {
+        api.me(controller.signal).then(
+          (me) => {
+            if (controller.signal.aborted) return;
+            // Another account may have signed in, in another tab: that is not for this page to tell.
+            setCurrent((now) => (now && raw(now.username) === raw(me.username) ? me : now));
+          },
+          () => undefined,
+        );
+      },
     });
     return () => {
-      setUnauthorizedListener(undefined);
+      controller.abort();
+      setSessionListener(undefined);
     };
   }, []);
 
@@ -42,6 +58,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setError(undefined);
     setExpired(false);
     setEpoch((n) => n + 1);
+  }, []);
+  const update = useCallback((next: Account) => {
+    setCurrent(next);
   }, []);
   const refresh = useCallback(() => {
     setEpoch((n) => n + 1);
@@ -59,10 +78,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       epoch,
       expired: expired && account != null,
       setAccount,
+      update,
       refresh,
       retry,
     }),
-    [account, error, epoch, expired, setAccount, refresh, retry],
+    [account, error, epoch, expired, setAccount, update, refresh, retry],
   );
   return <SessionContext value={value}>{children}</SessionContext>;
 }

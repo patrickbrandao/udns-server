@@ -10,7 +10,10 @@ export interface SessionValue {
   epoch: number;
   /** The session ended while a screen was open. */
   expired: boolean;
+  /** Somebody signed in, or out. */
   setAccount: (account: Account | null) => void;
+  /** The account in use changed, in the same session. */
+  update: (account: Account) => void;
   /** Reads everything on screen again. */
   refresh: () => void;
   /** Tries to read the account again, after an error. */

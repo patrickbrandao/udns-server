@@ -53,6 +53,17 @@ describe("lint", () => {
   });
 
   it.each([
+    'localStorage.setItem("token", "x");\n',
+    'window.sessionStorage.setItem("token", "x");\n',
+    'window["localStorage"].setItem("token", "x");\n',
+    'export const open = () => indexedDB.open("zones");\n',
+    'export const kept = () => caches.open("zones");\n',
+    'document.cookie = "token=x";\n',
+  ])("refuses to keep something in the browser: %s", async (code) => {
+    expect(await problems("src/pages/AccountPage.tsx", code)).toEqual(["no-restricted-syntax"]);
+  });
+
+  it.each([
     'export const load = () => import("../mock/server");\n',
     'export const all = import.meta.glob("../mock/*.ts");\n',
     'export const all = import.meta["glob"]("../mock/*.ts");\n',

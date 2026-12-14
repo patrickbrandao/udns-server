@@ -58,6 +58,20 @@ const hiddenImports = [
   },
 ];
 
+/** Everything where a page keeps data in the browser after it is closed. */
+const storeNames = "/^(localStorage|sessionStorage|indexedDB|caches|cookieStore)$/";
+
+// Tokens and the data of zones never stay in the browser (specs/011). The session is in a cookie
+// that only the server writes.
+const keptInBrowser = {
+  selector: [
+    `Identifier[name=${storeNames}]`,
+    `Literal[value=${storeNames}]`,
+    "MemberExpression[object.name='document'][property.name='cookie']",
+  ].join(", "),
+  message: "Nothing is kept in the browser: ask the server again.",
+};
+
 // Handed to somebody else to call, as in `map(String)`, it is not seen by the rule about what
 // becomes a string.
 const stringAsFunction = {
@@ -105,7 +119,13 @@ export default defineConfig([
         "error",
         { patterns: [simulated, otherTransport, exactText] },
       ],
-      "no-restricted-syntax": ["error", dataAsHtml, stringAsFunction, ...hiddenImports],
+      "no-restricted-syntax": [
+        "error",
+        dataAsHtml,
+        stringAsFunction,
+        keptInBrowser,
+        ...hiddenImports,
+      ],
     },
   },
   {

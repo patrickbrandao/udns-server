@@ -2,10 +2,11 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   api,
   ApiError,
+  currentUser,
   errorMessage,
   fieldError,
   mayBeDone,
-  setUnauthorizedListener,
+  setSessionListener,
 } from "./client";
 import { plain, untrusted } from "../untrusted";
 import * as transportModule from "./transport";
@@ -52,7 +53,8 @@ const set = {
 describe("an answer that is an error", () => {
   it("has the status of the answer, and not the one of its body", async () => {
     const listener = vi.fn();
-    setUnauthorizedListener(listener);
+    const forbidden = vi.fn();
+    setSessionListener({ ended: listener, forbidden });
     const body = { title: "Ended", status: 200, code: "authentication_required" };
     expect((await failure(401, JSON.stringify(body))).status).toBe(401);
     expect(listener).toHaveBeenCalledTimes(1);
@@ -64,7 +66,17 @@ describe("an answer that is an error", () => {
       expect((await failure(401, JSON.stringify({ ...body, code }))).status).toBe(401);
     }
     expect(listener).toHaveBeenCalledTimes(1);
-    setUnauthorizedListener(undefined);
+    for (const [status, code] of [
+      [403, "forged_request"],
+      [403, "credential_not_accepted"],
+      [502, "forbidden"],
+    ] as const) {
+      expect((await failure(status, JSON.stringify({ ...body, code }))).status).toBe(status);
+    }
+    expect(forbidden).not.toHaveBeenCalled();
+    await failure(403, JSON.stringify({ ...body, code: "forbidden" }));
+    expect(forbidden).toHaveBeenCalledTimes(1);
+    setSessionListener(undefined);
   });
 
   it("keeps only what has the right types", async () => {
@@ -106,6 +118,32 @@ describe("an answer that is an error", () => {
       conflicts: [conflict, { ...conflict, current: null }],
     });
     expect(errorMessage(error)).toBe("Changed");
+  });
+
+  it("has the account as it is now, when it is one", async () => {
+    const user = {
+      username: "bob",
+      email: null,
+      administrator: false,
+      must_change_password: false,
+      active: true,
+      created_at: "2026-12-13T10:00:00Z",
+      last_sign_in_at: null,
+      version: "v2",
+    };
+    const refusal = (status: number, current: unknown, code = "version_conflict") =>
+      failure(status, JSON.stringify({ title: "Changed", code, current }));
+    expect(currentUser(await refusal(412, user))).toEqual(user);
+    for (const error of [
+      await refusal(412, null),
+      await refusal(412, { ...user, administrator: "no" }),
+      await refusal(412, undefined),
+      await refusal(500, user),
+      await refusal(409, user, "user_exists"),
+      new Error("x"),
+    ]) {
+      expect(currentUser(error)).toBeUndefined();
+    }
   });
 
   it.each([

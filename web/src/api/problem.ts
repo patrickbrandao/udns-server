@@ -105,6 +105,7 @@ export function readProblem(body: unknown, status: number): Problem | undefined 
     code: isText(code) && code !== "" ? code : unknownCode,
     ...(Array.isArray(errors) ? { errors: readItems(errors) } : {}),
     ...(Array.isArray(conflicts) ? { conflicts: conflicts.flatMap(readConflict) } : {}),
+    ...(isObject(body.current) ? { current: body.current } : {}),
   };
 }
 

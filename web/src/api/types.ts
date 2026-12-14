@@ -35,4 +35,6 @@ export interface Problem {
   errors?: Finding[];
   /** 412 on a batch: the items that changed, with their current value. */
   conflicts?: Conflict[];
+  /** 412 on anything else: the item as it is now. Nobody looked at it: see `currentUser`. */
+  current?: unknown;
 }

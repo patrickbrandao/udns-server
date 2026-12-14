@@ -32,14 +32,17 @@ it("forgets what was known of changes that are not pending anymore", () => {
   const { result } = renderHook(() => useDrafts());
   const [a, b] = [draft("A", value(300, "x")), draft("AAAA", value(300, "y"))];
   const now = () => result.current;
-  const failed = { error: new Error("x"), keys: [draftKey(a)], unsure: false, there: 0 };
+  const error = new Error("x");
   const fail = () => {
     act(() => {
       now().put(a, b);
     });
+    const { list } = now();
     act(() => {
-      now().setUnsure([draftKey(a), draftKey(b)]);
-      now().setFailure(failed);
+      now().start(list);
+    });
+    act(() => {
+      now().fail(list, error);
     });
   };
   fail();
@@ -47,7 +50,7 @@ it("forgets what was known of changes that are not pending anymore", () => {
     now().put({ ...a, value: value(600, "x") });
   });
   expect([...now().unsure]).toEqual([draftKey(a), draftKey(b)]);
-  expect(now().failure).toBe(failed);
+  expect(now().failure).toEqual({ error, sent: [a, b], unsure: false, there: 0 });
   act(() => {
     now().remove(draftKey(b));
   });
@@ -94,6 +97,9 @@ describe("a save that ends", () => {
     });
     const list = result.current.list;
     act(() => {
+      result.current.start(list);
+    });
+    act(() => {
       result.current.put(...meanwhile);
     });
     act(() => {
@@ -124,6 +130,12 @@ describe("a save that ends", () => {
       late.current.put(again);
     });
     expect(late.current.list).toEqual([{ ...again, base: after }]);
+  });
+
+  it("goes back to the value of a list that was older than what was sent", () => {
+    const back = edit(set("A", "0", 100), value(100, "x"));
+    const result = during([edit(before, value(600, "x"))], after, [back]);
+    expect(result.current.list).toEqual([{ ...back, base: after }]);
   });
 
   it("drops what is the same as what was saved", () => {

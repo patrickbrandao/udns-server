@@ -165,7 +165,7 @@ const changes: Record<string, Change> = {
     ...page({ Email: "mine@example.net" }),
     button: "Save",
     works: /^Account viewer saved/,
-    again: "Nothing was saved now: this account changed after you read it",
+    again: "Account viewer already has these values.",
   },
   "the end of the access of an account": {
     operation: "updateUser",

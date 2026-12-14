@@ -77,7 +77,8 @@ nothing was done. What you typed stays, and you do not have to reload the page:
 - **Try again.** The server refuses a change to something that is not as you read it, so what was already done is not
   done over what is there. Records that are already as you sent them leave the pending changes, and the page says that
   they were already saved. If somebody else changed them meanwhile, you see both values.
-- **Read what is there now**, where the page offers it, or close the question: the page reads it again.
+- **Read what is there now**, where the page offers it, or close the question: the page reads it again. It is there
+  also when a change is refused because somebody else changed or deleted the same thing: read it, and try again.
 - A zone or an account that was created is refused as one that already exists. Several reverse zones are created
   together, or none is: when the server says that all of them exist, the page knows that the first attempt created them.
 - The secret of an API token or of a TSIG key created in that way is lost. The form says whether the token or the key is
@@ -112,13 +113,29 @@ be lost. It asks only when there is something typed or changed, and also when yo
 tab or reloading the page shows the question of the browser itself. Searches, filters and the names typed to confirm a
 deletion are not asked about.
 
+### Two people in the same account
+
+**Save**, in the page of an account, sends only the fields that you changed. The others follow the server: when another
+administrator changes one of them, it changes on your page too, and saving yours does not bring the old one back. When
+both change the same field, nothing is saved: yours stays in the field, with **Current value on the server** beside it,
+and **Save** again puts yours there.
+
+When you lose the role of administrator, by your own hand or by somebody else's, the interface stops offering what is
+of administrators as soon as it knows, without loading the page again.
+
 ### Changing records
 
 Changes wait on the screen, marked in the list, until you press **Save changes**. All of them are saved as one batch, or
 none is. If somebody changed the same records after you read them, nothing is saved and each conflict shows your value
 beside the current one: keep the current value, use yours or edit it. The pending changes of a zone stay while you move
 between its sections. What you change while a save is in progress waits for the next one, and starts from what was
-saved. When a save ends without an answer, see [When something goes wrong](#when-something-goes-wrong).
+saved.
+
+Going back while a save is in progress does not stop it, whether you undo the change, discard everything or type the
+earlier value again. The bar says **Undone while it was being saved**. If the save works, the way back waits as one
+more change, marked **Back to what it was**: save it to have the earlier value again, or undo it to keep the new one.
+If the save is refused, there is nothing to go back from, and nothing waits. When a save ends
+without an answer, see [When something goes wrong](#when-something-goes-wrong).
 
 A name without a final dot is inside the zone, as in zone files. The form shows the full name that it means.
 
@@ -173,9 +190,10 @@ checked by `make check` like the rest of the code and is not part of the `udns-s
 
 Part of it tries the interface that the server delivers (`web/scripts/browser/real.mjs`). It compiles `udns-server` and
 starts it on a free port of `127.0.0.1`, with a data folder of its own that is deleted at the end: the first access, an
-account with a permission in a zone, a token that is created, used and revoked, the end of a session and a session whose
-time is over. It also checks that the session is in a cookie that no script reads, and that nothing else stays in the
-browser.
+account with a permission in a zone, two administrators who change that account at the same time, changes of records
+undone while they are being saved, a token that is created, used and revoked, the end of a session, also before the first
+password is chosen, and a session whose time is over. It also checks that the session is in
+a cookie that no script reads, and that nothing else stays in the browser.
 
 The rest tries every screen with simulated data, which is another build, in `web/node_modules/.cache/simulated`.
 It opens every address of `web/src/routes.tsx` as an administrator, an editor, a reader and an editor in a zone that
@@ -281,6 +299,18 @@ the interface does not know, besides the fields that it needs, is ignored.
 
 An error that escapes while a page is drawn stays inside the frame: see `contained` in `web/src/routes.tsx`.
 
+### Forms over data that somebody else may change
+
+A form that shows what the server has and sends it back uses `useEdits` (`web/src/hooks/useEdits.ts`). It keeps only
+what the person changed: the rest follows each new reading. `changes` has the fields to send, and `isDisputed` says where
+to show the current value beside what was typed. The pending changes of a zone (`web/src/pages/zone/drafts.ts`) follow
+the same idea. Both compare a change with what was sent, and not with what was read before, while a save has no certain
+answer. Their tests try 1500 random sequences of edits, with the answers at any moment: a failure says the seed and the
+steps.
+
+A refusal with the code `version_conflict` may bring the item as it is now, in `current`: `currentUser(error)` gives the
+account. Where a page has no use for it, `<ChangeError onRead={…}>` offers to read the item again.
+
 ### Simulated data
 
 The screens call only the functions of `web/src/api/client.ts`, one for each route of the API. They all go through
@@ -289,7 +319,11 @@ server delivers. `web/src/simulated.tsx` takes its place only when Vite runs wit
 `web/src/mock/` in the place of `fetch`, an API in memory that follows the permissions, versions and errors of the
 contract, and hands its notice and the list of accounts to the pages. Only this entry point and the tests may import
 `web/src/mock/` or change the transport: ESLint refuses it anywhere else, as it does `import.meta` and the files of the
-tests.
+tests. `web/simulated_test.go` looks for a text of each file of `web/src/mock/` in `web/dist/`, and fails if one is
+there: a new file needs its own.
+
+ESLint also refuses `localStorage`, `sessionStorage`, `indexedDB`, `caches` and `document.cookie`, and every unit test
+fails at its end if something was kept in the browser.
 
 The unit tests run with the simulated data. `web/src/test/contract.ts` checks every answer that it gives, and every
 request that it accepts, against the contract, with the same rules that `internal/api/contract` has for the real server:

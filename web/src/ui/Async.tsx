@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { errorMessage, mayBeDone } from "../api/client";
+import { errorMessage, isStale, mayBeDone } from "../api/client";
 import type { Action } from "../hooks/useAction";
 import type { Pages } from "../hooks/usePages";
 import type { Resource } from "../hooks/useResource";
@@ -104,6 +104,14 @@ export function ChangeError({
             <Data sentence value={errorMessage(error)} />
           </p>
           {children}
+          {isStale(error) && !unsure && (
+            <>
+              <p>
+                {onRead ? "This page shows it as it was. Read it before you try again." : found}
+              </p>
+              {read}
+            </>
+          )}
         </Notice>
       )}
       {unsure && (

@@ -84,18 +84,40 @@ export function errorMessage(error: unknown): Untrusted {
   );
 }
 
+/** Whether the change was refused because what it is about is not as it was read, or is gone. */
+export function isStale(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (isProblem(error.problem, "version_conflict") || isProblem(error.problem, "not_found"))
+  );
+}
+
+/** The account as it is now, when a change of it was refused because it is not as it was read. */
+export function currentUser(error: unknown): User | undefined {
+  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
+    return undefined;
+  }
+  const { current } = error.problem;
+  return shapes.isUser(current) ? current : undefined;
+}
+
 /** Message of the first error of a 422 about the given field. */
 export function fieldError(error: unknown, field: string): Untrusted | undefined {
   if (!(error instanceof ApiError)) return undefined;
   return error.problem.errors?.find((e) => e.field === field)?.detail;
 }
 
-type UnauthorizedListener = () => void;
-let onUnauthorized: UnauthorizedListener | undefined;
+interface SessionListener {
+  /** The session is no longer valid. */
+  ended: () => void;
+  /** The account may not do what was asked: its role may not be the one that is known here. */
+  forbidden: () => void;
+}
+let session: SessionListener | undefined;
 
-/** Registers what to do when the API answers that the session is no longer valid. */
-export function setUnauthorizedListener(listener: UnauthorizedListener | undefined): void {
-  onUnauthorized = listener;
+/** Registers what to do when an answer of the API says something about the session. */
+export function setSessionListener(listener: SessionListener | undefined): void {
+  session = listener;
 }
 
 interface Options {
@@ -275,7 +297,8 @@ async function call<T>(
   if (problem === undefined) throw foreignAnswer(response, change);
   // Others describe their errors in this way too. Only the API has these codes, each with its status,
   // and only the contract says which of them mean that nothing was done.
-  if (isProblem(problem, "authentication_required")) onUnauthorized?.();
+  if (isProblem(problem, "authentication_required")) session?.ended();
+  if (isProblem(problem, "forbidden")) session?.forbidden();
   const uncertain = change !== undefined && !nothingDone(problem);
   throw new ApiError(problem, {
     retry: readRetry(response.headers),

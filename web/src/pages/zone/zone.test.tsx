@@ -230,6 +230,172 @@ describe("records", () => {
       });
       expect(screen.queryByRole("dialog")).toBeNull();
     });
+
+    type User = Awaited<ReturnType<typeof renderAs>>["user"];
+    const { signal } = new AbortController();
+    const ttlOf = async (type: string) =>
+      (await api.rrsets("example.net", { search: "www", type }, null, signal)).items[0]?.ttl;
+    const bar = () => screen.queryByRole("region", { name: "Pending changes" });
+
+    /** Every way to go back to what there was, with one change (www A, TTL 300 to 120) on its way. */
+    it.each<[string, (user: User) => Promise<void>]>([
+      [
+        "types the value that there was",
+        async (user) => {
+          await user.click((await changeTtl(user, "300")).getByRole("button", { name: add }));
+        },
+      ],
+      [
+        "undoes the change",
+        async (user) => {
+          await user.click(await button("Undo the change to www A"));
+        },
+      ],
+      [
+        "undoes it in the review",
+        async (user) => {
+          await user.click(await button("Review"));
+          const review = await inDialog("Review pending changes");
+          await user.click(review.getByRole("button", { name: "Undo the change to www A" }));
+          await user.click(review.getByRole("button", { name: "Close" }));
+        },
+      ],
+      [
+        "discards everything",
+        async (user) => {
+          await user.click(await button("Discard all"));
+          const question = await inDialog("Discard what was not saved?");
+          await user.click(question.getByRole("button", { name: "Discard" }));
+        },
+      ],
+    ])("does not lose that the person %s", async (_, goBack) => {
+      const { user } = await renderAs("editor", "/zones/example.net?name=www");
+      expect(await ttlOf("A")).toBe(300);
+      const saves = holdSaves();
+      await user.click((await changeTtl(user, "120")).getByRole("button", { name: add }));
+      await user.click(await button("Save changes"));
+      await saves.held(1);
+      await goBack(user);
+      saves.release();
+      await screen.findByText("1 change saved.");
+      await screen.findByText("1 pending change");
+      // What is there, and what it goes back to.
+      expect(row("www A").getByText("TTL 120")).toBeDefined();
+      expect(row("www A").getByText("TTL 300")).toBeDefined();
+      await user.click(await button("Save changes"));
+      await saves.held(2);
+      saves.release();
+      await waitFor(() => {
+        expect(bar()).toBeNull();
+      });
+      expect(await ttlOf("A")).toBe(300);
+    });
+
+    it("says that what was undone waits, and asks before it is lost", async () => {
+      const { user } = await renderAs("editor", "/zones/example.net?name=www");
+      const saves = holdSaves();
+      await user.click((await changeTtl(user, "120")).getByRole("button", { name: add }));
+      await user.click(await button("Save changes"));
+      await saves.held(1);
+      await user.click(await button("Undo the change to www A"));
+      expect(screen.getByText("Undone while it was being saved")).toBeDefined();
+      expect(screen.queryByRole("button", { name: "Discard all" })).toBeNull();
+      await user.click(screen.getByRole("link", { name: "Zones" }));
+      const question = await inDialog("Discard what was not saved?");
+      expect(question.getByText("1 change to example.net")).toBeDefined();
+      await user.click(question.getByRole("button", { name: "Keep editing" }));
+      saves.release();
+      await screen.findByText("1 pending change");
+      expect(row("www A").getByText("Back to what it was")).toBeDefined();
+    });
+
+    it("forgets what was undone when the save is refused", async () => {
+      const { user } = await renderAs("editor", "/zones/example.net?name=www");
+      scenario.set({ conflictNext: true });
+      const saves = holdSaves();
+      await user.click((await changeTtl(user, "120")).getByRole("button", { name: add }));
+      await user.click(await button("Save changes"));
+      await saves.held(1);
+      await user.click(await button("Undo the change to www A"));
+      saves.release();
+      const review = await inDialog("Review pending changes");
+      expect(review.getByText("There are no pending changes.")).toBeDefined();
+      await user.click(review.getByRole("button", { name: "Close" }));
+      expect(bar()).toBeNull();
+      // The value of somebody else is on the list.
+      await waitFor(() => {
+        expect(row("www A").getByText("900")).toBeDefined();
+      });
+    });
+
+    it("takes back a new set that was made without an answer", async () => {
+      const { user } = await renderAs("editor", "/zones/example.net?name=fresh");
+      await user.click(await button("Add record set"));
+      const form = await inDialog("New record set");
+      await paste(user, form.getByLabelText("Name"), "fresh");
+      await paste(user, form.getByLabelText("IPv4 address"), "192.0.2.9");
+      await user.click(form.getByRole("button", { name: add }));
+      const { transport } = transportModule;
+      let lose: (() => void) | undefined;
+      const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+        const answer = await transport(path, init);
+        if (!path.endsWith("/batches")) return answer;
+        return new Promise((_resolve, reject) => {
+          lose = () => {
+            reject(new TypeError("Failed to fetch"));
+          };
+        });
+      });
+      await user.click(await button("Save changes"));
+      await waitFor(() => {
+        expect(lose).toBeDefined();
+      });
+      await user.click(await button("Undo the new fresh A"));
+      spy.mockRestore();
+      lose?.();
+      const review = await inDialog("Review pending changes");
+      await review.findByText("The changes may have been saved");
+      expect(review.getByText("Back to what it was")).toBeDefined();
+      expect(review.getByText("No record set")).toBeDefined();
+      await user.click(review.getByRole("button", { name: "Save 1 change" }));
+      const mine = within(await review.findByRole("region", { name: "Your value of fresh A" }));
+      expect(mine.getByText("Delete the record set")).toBeDefined();
+      await user.click(mine.getByRole("button", { name: "Use your value of fresh A" }));
+      await user.click(review.getByRole("button", { name: "Save 1 change" }));
+      await screen.findByText("1 change saved.");
+      const { items } = await api.rrsets("example.net", { search: "fresh" }, null, signal);
+      expect(items).toEqual([]);
+    });
+
+    it("is not sent twice from another visit to the page", async () => {
+      const { user } = await renderAs("editor", "/zones/example.net?name=www");
+      const saves = holdSaves();
+      await user.click((await changeTtl(user, "120")).getByRole("button", { name: add }));
+      await user.click(await button("Save changes"));
+      await saves.held(1);
+      await user.click(screen.getByRole("link", { name: "History" }));
+      await user.click(await screen.findByRole("link", { name: "Records (1 pending)" }));
+      await user.click(await button("Saving…"));
+      saves.release();
+      await waitFor(() => {
+        expect(bar()).toBeNull();
+      });
+      expect(saves.sent).toHaveLength(1);
+    });
+  });
+
+  it("asks for a decision before it sends again what is in conflict", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Delete www AAAA"));
+    scenario.set({ conflictNext: true });
+    await user.click(await button("Save changes"));
+    let review = await inDialog("Review pending changes");
+    await user.click(review.getByRole("button", { name: "Close" }));
+    const spy = vi.spyOn(transportModule, "transport");
+    await user.click(await button("Save changes"));
+    review = await inDialog("Review pending changes");
+    expect(review.getByRole("button", { name: "Use your value of www AAAA" })).toBeDefined();
+    expect(spy.mock.calls.filter(([path]) => path.endsWith("/batches"))).toEqual([]);
   });
 
   /** Deletes www AAAA and gives www A another TTL, and saves them with the answer lost. */
@@ -879,7 +1045,7 @@ describe("history", () => {
       return Promise.resolve(Response.json(plan));
     });
     const session = { account: null, error: undefined, epoch: 0, expired: false };
-    const actions = { setAccount: vi.fn(), refresh: vi.fn(), retry: vi.fn() };
+    const actions = { setAccount: vi.fn(), update: vi.fn(), refresh: vi.fn(), retry: vi.fn() };
     const close = vi.fn();
     const draw = (target: RestoreTarget) => (
       <SessionContext value={{ ...session, ...actions }}>

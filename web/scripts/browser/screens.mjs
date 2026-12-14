@@ -44,7 +44,7 @@ const free = [
   /^(Records|DNSSEC|History)$/,
   /^(Load more|Show all \d+|Show it|Only inactive \(\d+\)|Copy .+)$/,
   /^(Show|Hide) \d+ changes? of .+$/,
-  /^(Change password|New token|Revoke .+)$/,
+  /^(Change password|change it here|New token|Revoke .+)$/,
   // A zone in a list, which always has a dot: a single word may be an action without a rule.
   /^[a-z0-9-]+(\.[a-z0-9-]+)+$/,
   // An account in a list, by the names of src/mock/state.ts.

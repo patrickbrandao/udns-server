@@ -1,7 +1,7 @@
 import { memo, useCallback, useState } from "react";
 import { useSearchParams } from "react-router";
-import { api, ApiError, mayBeDone } from "../../api/client";
-import type { Conflict, RRset } from "../../api/types";
+import { api, isStale, mayBeDone } from "../../api/client";
+import type { RRset } from "../../api/types";
 import { displayName } from "../../dns/names";
 import { describeTtl, recordTypes, ttlError } from "../../dns/records";
 import { useAction } from "../../hooks/useAction";
@@ -21,9 +21,9 @@ import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { keyOf, plain, raw, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
-import { draftKey, isThere, setAfter, toChange, type Draft } from "./drafts";
+import { alreadyThere, draftKey, openConflict, setAfter, toChange, type Draft } from "./drafts";
 import { RecordDialog } from "./RecordDialog";
-import { ChangeBadge, openConflict, reactivated, ReviewDialog } from "./ReviewDialog";
+import { ChangeBadge, reactivated, ReviewDialog } from "./ReviewDialog";
 
 /** Whether the API accepts deleting the set: a zone always keeps its SOA and NS records. */
 function canDelete(set: { name: Untrusted; type: string }): boolean {
@@ -63,10 +63,9 @@ export function RecordsPage() {
   const [reviewing, setReviewing] = useState(false);
   const [bulkTtl, setBulkTtl] = useState(false);
 
-  /** Ends a save. What was added while it was in progress was not sent, and stays. */
-  const saved = (sent: Draft[], after: (draft: Draft) => RRset | null, text: string) => {
+  /** Ends a save that worked. */
+  const ended = (sent: Draft[], text: string) => {
     const keys = sent.map(draftKey);
-    drafts.settle(sent, after);
     setReviewing(false);
     setSelected((previous) => new Set([...previous].filter((key) => !keys.includes(key))));
     notify(text);
@@ -75,47 +74,31 @@ export function RecordsPage() {
   };
   const save = useAction(async () => {
     const sent = drafts.list;
-    const keys = sent.map(draftKey);
+    drafts.start(sent);
     let result;
     try {
       result = await api.saveBatch(zone.name, sent.map(toChange));
     } catch (error) {
-      const conflicts = error instanceof ApiError ? (error.problem.conflicts ?? []) : [];
-      const conflictOf = (draft: Draft): Conflict | undefined =>
-        conflicts.find((c) => draftKey(c) === draftKey(draft));
-      const current = (draft: Draft) => conflictOf(draft)?.current ?? null;
-      // The versions say that the sets changed. The ones with the value that was sent before,
-      // without an answer, are not in conflict with anybody: there is nothing left to save.
-      const there = sent.filter(
-        (draft) =>
-          drafts.unsure.has(draftKey(draft)) &&
-          conflictOf(draft) !== undefined &&
-          isThere(current(draft), draft),
-      );
-      if (there.length > 0 && there.length === sent.length) {
-        const text =
-          there.length === 1 ? "The change was already saved." : "They were already saved.";
-        saved(sent, current, text);
+      const there = alreadyThere(sent, drafts.unsure, error).length;
+      drafts.fail(sent, error);
+      if (there === sent.length) {
+        ended(sent, there === 1 ? "The change was already saved." : "They were already saved.");
         return;
       }
-      if (there.length > 0) drafts.settle(there, current);
-      const unsure = keys.some((key) => drafts.unsure.has(key));
-      drafts.setFailure({ error, keys, unsure, there: there.length });
       setReviewing(true);
-      if (conflicts.length > 0) {
-        // A batch is saved whole: if one of them is there, so is what the answer has no room for.
-        const rest = keys.filter((key) => !conflicts.some((c) => draftKey(c) === key));
-        drafts.setUnsure(there.length > 0 ? rest.filter((key) => drafts.unsure.has(key)) : []);
-      } else if (mayBeDone(error)) {
-        drafts.setUnsure(keys);
-        // The list behind the review shows what there is. The changes keep the version they had.
-        pages.reload();
-      }
+      // The list behind the review shows what there is. The changes keep the version they had.
+      if (mayBeDone(error) || there > 0 || isStale(error)) pages.reload();
       return;
     }
-    const text = sent.length === 1 ? "1 change saved." : `${String(sent.length)} changes saved.`;
-    saved(sent, (draft) => setAfter(draft, result), text);
+    drafts.settle(sent, (draft) => setAfter(draft, result));
+    ended(sent, sent.length === 1 ? "1 change saved." : `${String(sent.length)} changes saved.`);
   });
+  /** A save that has changes in conflict is always refused: each of them needs a decision first. */
+  const startSave = () => {
+    if (drafts.list.some((draft) => openConflict(drafts.failure, draft) !== undefined)) {
+      setReviewing(true);
+    } else if (!drafts.saving) save.run();
+  };
 
   const setFilter = (key: string, value: string) => {
     setParams(
@@ -203,18 +186,24 @@ export function RecordsPage() {
                   {draft.value?.ttl}
                 </Cell>
                 <Cell label="Records">
-                  <RecordList records={draft.value?.records ?? []} />
+                  {draft.value === null ? (
+                    <ChangeBadge draft={draft} />
+                  ) : (
+                    <RecordList records={draft.value.records} />
+                  )}
                 </Cell>
                 <Cell className="cell-actions">
-                  <Button
-                    small
-                    aria-label={`Edit ${plain(draft.name)} ${draft.type}`}
-                    onPress={() => {
-                      setEditing({ draft });
-                    }}
-                  >
-                    Edit
-                  </Button>
+                  {draft.value !== null && (
+                    <Button
+                      small
+                      aria-label={`Edit ${plain(draft.name)} ${draft.type}`}
+                      onPress={() => {
+                        setEditing({ draft });
+                      }}
+                    >
+                      Edit
+                    </Button>
+                  )}
                   <Button
                     small
                     aria-label={`Undo the new ${plain(draft.name)} ${draft.type}`}
@@ -302,28 +291,36 @@ export function RecordsPage() {
         )}
       </PagesView>
 
-      {pending > 0 && (
+      {(pending > 0 || drafts.undone > 0) && (
         <section className="pending" aria-label="Pending changes">
           <ServerState />
           <div className="pending-bar" ref={followPending}>
             <p role="status">
               <strong>
-                {pending === 1 ? "1 pending change" : `${String(pending)} pending changes`}
+                {pending === 0
+                  ? "Undone while it was being saved"
+                  : pending === 1
+                    ? "1 pending change"
+                    : `${String(pending)} pending changes`}
               </strong>
             </p>
             <div className="row">
-              <Button look="quiet" onPress={discardDrafts}>
-                Discard all
-              </Button>
-              <Button
-                onPress={() => {
-                  setReviewing(true);
-                }}
-              >
-                Review
-              </Button>
-              <Button look="primary" isPending={save.pending} onPress={save.run}>
-                {save.pending ? "Saving…" : "Save changes"}
+              {pending > 0 && (
+                <>
+                  <Button look="quiet" onPress={discardDrafts}>
+                    Discard all
+                  </Button>
+                  <Button
+                    onPress={() => {
+                      setReviewing(true);
+                    }}
+                  >
+                    Review
+                  </Button>
+                </>
+              )}
+              <Button look="primary" isPending={drafts.saving} onPress={startSave}>
+                {drafts.saving ? "Saving…" : "Save changes"}
               </Button>
             </div>
           </div>
@@ -348,11 +345,11 @@ export function RecordsPage() {
       {reviewing && !editing && (
         <ReviewDialog
           drafts={drafts}
-          saving={save.pending}
+          saving={drafts.saving}
           onEdit={(draft) => {
             setEditing({ draft });
           }}
-          onSave={save.run}
+          onSave={startSave}
           onClose={() => {
             setReviewing(false);
           }}
@@ -369,7 +366,9 @@ export function RecordsPage() {
               ...chosen
                 .filter((set) => set.editable)
                 .map((set) => get(draftKey(set)) ?? unchanged(set))
-                .flatMap((d) => (d.value ? [{ ...d, value: { ...d.value, ttl } }] : [])),
+                .flatMap(({ name, type, base, value }) =>
+                  value ? [{ name, type, base, value: { ...value, ttl } }] : [],
+                ),
             );
             setSelected(new Set());
             setBulkTtl(false);

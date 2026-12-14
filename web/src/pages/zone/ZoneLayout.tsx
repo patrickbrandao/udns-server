@@ -35,13 +35,15 @@ function ZoneFrame({ name }: { name: string }) {
   const resource = useResource(`zone/${name}`, (signal) => api.zone(name, signal));
   const drafts = useDrafts();
   const pending = drafts.list.length;
+  // What was undone too late also waits for another save.
+  const unsaved = pending + drafts.undone;
   const base = zonePath(name);
   const section = sections.find((s) => s.path === path) ?? sections[0];
 
   const { guard } = useUnsaved(
-    pending === 0
+    unsaved === 0
       ? undefined
-      : `${pending === 1 ? "1 change" : `${String(pending)} changes`} to ${plain(name)}`,
+      : `${unsaved === 1 ? "1 change" : `${String(unsaved)} changes`} to ${plain(name)}`,
     base,
   );
 

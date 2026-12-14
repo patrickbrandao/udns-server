@@ -56,6 +56,17 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllEnvs();
+  // Nothing of the API, and least of all a token, stays in the browser (specs/011).
+  if (typeof document !== "undefined") {
+    const kept = {
+      local: Object.keys(localStorage),
+      session: Object.keys(sessionStorage),
+      cookie: document.cookie,
+    };
+    localStorage.clear();
+    sessionStorage.clear();
+    expect(kept).toEqual({ local: [], session: [], cookie: "" });
+  }
   // Every answer of the simulated API, and every request that it accepts, follows the contract.
   expect(takeViolations()).toEqual([]);
 });

@@ -4,6 +4,7 @@ import { api, fieldError } from "../api/client";
 import { useAction } from "../hooks/useAction";
 import { destination } from "../layout/destination";
 import { Page } from "../layout/Page";
+import { SessionExpired } from "../layout/SessionExpired";
 import { useSession } from "../session/context";
 import { AccountName } from "../ui/AccountName";
 import { ChangeError, Loading } from "../ui/Async";
@@ -15,7 +16,7 @@ import { useUnsaved } from "../ui/unsaved";
 
 /** Password change: required on the first access, and open to anybody signed in. */
 export function PasswordPage() {
-  const { account, setAccount } = useSession();
+  const { account, expired, setAccount } = useSession();
   const location = useLocation();
   const navigate = useNavigate();
   const notify = useNotify();
@@ -126,6 +127,7 @@ export function PasswordPage() {
           </div>
         </form>
       </Page>
+      {expired && <SessionExpired account={account} />}
     </main>
   );
 }
