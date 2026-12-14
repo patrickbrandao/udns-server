@@ -564,8 +564,38 @@ With the database, in a Linux container with 1 CPU and 256 MB, on the same machi
 - While a zone was signed apart, and during the edits, half of the queries had an answer in 0.15 ms and 99% in up to 6 ms.
   None was lost.
 - A new key in the zone of 50,000 records was ready after 16 seconds, and took the process to 130 MiB.
-- The reverse zone with NSEC3 only fits in 256 MB when the process is told how much it may use: with `GOMEMLIMIT=200MiB` in
-  its environment it signed the zone and took the edits, and without it the system ended the process while the zone was
-  being signed. With a second key it does not fit at all. Use NSEC for it, or give the server 512 MB.
+- The reverse zone with NSEC3 does not fit in 256 MB together with what its edits need, so it is refused: see below.
 - With 16 clients in the same container, over UDP, the server answered 99,000 queries in a second without `DO` and 89,000
   with it.
+
+### When the memory is not enough
+
+The system ends a process that takes more memory than its container, or its machine, has, and that would take every zone out
+of service. So before the first signature of a zone, the server counts what the zone needs:
+
+- 86 bytes for each signature, which are as many as the keys for each set and each record of the proof, and 24 for each
+  record of the proof. During a change of key, or of the kind of proof, the zone needs both the old and the new ones;
+- what an edit takes for a moment, to make the zone again: some 400 bytes for each name, and the proof once more;
+- what the other zones that are being signed will still take.
+
+With what is already in use, that has to fit in five eighths of the memory of the container, or of the systemd unit, or of
+the machine when neither has a limit. It is the same part that Go gets (see [accounts.md](accounts.md#cost-of-a-password)): the rest is
+for the database, the files in cache and the network. `GOMEMLIMIT` counts when it is less than that.
+
+What does not fit is refused, and nothing changes: enabling DNSSEC, a new key, the other kind of proof, or an edit that makes the
+zone much larger. The error says how much is needed, how much is in use and the limit:
+
+```
+the signatures of the zone need more memory than the server has: they need 115 MiB, and the edits 54 MiB, with 37 MiB in use,
+and the limit is of 160 MiB; give the server more memory or, in a zone of ip6.arpa, use NSEC, which takes much less than NSEC3
+```
+
+An edit that makes the zone smaller, or leaves its size as it is, is never refused for this. The zones that were signed
+before may use a fifth more than the limit, for when the others have grown: so they are still signed after a restart. One
+that does not fit even so is not signed, the log says why, and its answers are the ones of
+[above](#while-a-zone-is-not-signed-as-it-should-be): `SERVFAIL` when a DS record may be at the registrar. The other zones go
+on. The server tries again every minute, so that the zone is signed as soon as there is room. A change made in another server
+of the group is always recorded here, and the zone goes on signed in the old way while the new one does not fit.
+
+Two ways out: NSEC instead of NSEC3, in the zones under `ip6.arpa`, or more memory. A reverse zone of 50,000 addresses spread
+at random needs a container of 384 MB with NSEC3, or 640 MB to change its key too. With NSEC, 256 MB is enough for both.

@@ -141,7 +141,7 @@ func (s *server) openDatabase(ctx context.Context) error {
 
 // signZones signs the zones with DNSSEC, and keeps them signed.
 func (s *server) signZones(ctx context.Context) error {
-	signer := dnsserver.NewSigner(s.db, s.logger)
+	signer := dnsserver.NewSigner(dnsserver.SignerOptions{Store: s.db, Logger: s.logger, Memory: s.signatures})
 	if err := signer.Start(ctx); err != nil {
 		return err
 	}

@@ -35,6 +35,36 @@ func TestContainerMemory(t *testing.T) {
 	}
 }
 
+func TestSignatureMemory(t *testing.T) {
+	const mib = 1 << 20
+	for _, c := range []struct {
+		name               string
+		container, meminfo string
+		goLimit            int64
+		want               int64
+	}{
+		{"nothing known", "", "", 0, 0},
+		{"container", "268435456\n", "MemTotal:       16384000 kB\n", 160 * mib, 160 * mib},
+		{"the operator gave Go more than is safe", "268435456\n", "", 250 * mib, 160 * mib},
+		{"the operator gave Go less", "268435456\n", "", 100 * mib, 100 * mib},
+		{"no container", "max\n", "MemFree: 5 kB\nMemTotal:       1024000 kB\nSwapTotal: 1 kB\n", 0, 625 * mib},
+		{"a machine with less than the limit", "1073741824\n", "MemTotal: 524288 kB\n", 640 * mib, 320 * mib},
+		{"not a number", "max\n", "MemTotal: many kB\n", 0, 0},
+		{"another unit", "max\n", "MemTotal: 5 MB\n", 0, 0},
+	} {
+		root := fstest.MapFS{"proc/self/cgroup": {Data: []byte("0::/\n")}}
+		if c.container != "" {
+			root["sys/fs/cgroup/memory.max"] = &fstest.MapFile{Data: []byte(c.container)}
+		}
+		if c.meminfo != "" {
+			root["proc/meminfo"] = &fstest.MapFile{Data: []byte(c.meminfo)}
+		}
+		if got := (&system{root: root}).signatureMemory(c.goLimit); got != c.want {
+			t.Errorf("%s: %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
 func TestLimitMemory(t *testing.T) {
 	container := fstest.MapFS{"proc/self/cgroup": {Data: []byte("0::/\n")}, "sys/fs/cgroup/memory.max": {Data: []byte("268435456\n")}}
 	for _, c := range []struct {

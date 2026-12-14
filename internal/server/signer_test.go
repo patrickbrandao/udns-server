@@ -23,24 +23,43 @@ type signing struct {
 	t testing.TB
 	*store.Store
 	*Signer
+	dir   string
 	log   *logs
 	clock sharedClock
 	// slices is how many more slices may be signed with a pause after them, which is what is signed apart
 	// and the edits.
 	slices atomic.Int64
 	keys   int
+	// limit is the one of the memory, if it is not zero, and used what is in use of it.
+	limit int64
+	used  atomic.Int64
 }
 
 const unlimited = 1 << 40
 
 func newSigning(t testing.TB) *signing {
 	t.Helper()
-	db, err := store.Open(t.Context(), t.TempDir())
-	must(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	s := &signing{t: t, Store: db, log: &logs{}, clock: sharedClock{t: time.Now()}}
+	s := &signing{t: t, dir: t.TempDir(), log: &logs{}, clock: sharedClock{t: time.Now()}}
 	s.slices.Store(unlimited)
+	s.open()
 	return s
+}
+
+func (s *signing) open() {
+	s.t.Helper()
+	db, err := store.Open(s.t.Context(), s.dir)
+	must(s.t, err)
+	s.t.Cleanup(func() { _ = db.Close() })
+	s.Store = db
+}
+
+// restart stops the server, and starts it again with the same database.
+func (s *signing) restart(tun signerTuning) {
+	s.t.Helper()
+	must(s.t, s.Shutdown(s.t.Context()))
+	must(s.t, s.Close())
+	s.open()
+	s.start(tun)
 }
 
 func (s *signing) tuning() signerTuning {
@@ -60,11 +79,15 @@ func (s *signing) tuning() signerTuning {
 
 func (s *signing) start(tun signerTuning) {
 	s.t.Helper()
-	s.Signer = newSigner(s.Store, s.log, tun)
+	signer := newSigner(SignerOptions{Store: s.Store, Logger: s.log, Memory: s.limit}, tun)
+	if s.limit != 0 {
+		signer.memory.inUse = func(bool) int64 { return s.used.Load() }
+	}
+	s.Signer = signer
 	must(s.t, s.Start(s.t.Context()))
 	s.t.Cleanup(func() {
 		s.slices.Store(unlimited)
-		must(s.t, s.Shutdown(context.Background()))
+		must(s.t, signer.Shutdown(context.Background()))
 	})
 }
 
@@ -81,8 +104,12 @@ func (s *signing) sets(zone string, all map[string][]string, typ dns.Type) {
 
 func (s *signing) commit(items ...store.EditItem) {
 	s.t.Helper()
+	must(s.t, s.try(items...))
+}
+
+func (s *signing) try(items ...store.EditItem) error {
 	_, err := s.Commit(s.t.Context(), store.Edit{Author: "ana", Source: store.SourceWeb, Items: items})
-	must(s.t, err)
+	return err
 }
 
 func (s *signing) items(zone string, all map[string][]string, typ dns.Type) (items []store.EditItem) {
@@ -119,6 +146,11 @@ func (s *signing) zone(zone string, addresses int) {
 
 func (s *signing) step(zone string, action store.DNSSECAction) {
 	s.t.Helper()
+	must(s.t, s.change(zone, action))
+}
+
+func (s *signing) change(zone string, action store.DNSSECAction) error {
+	s.t.Helper()
 	k := store.ZoneKey(name(s.t, zone))
 	d, err := s.DNSSEC(k)
 	must(s.t, err)
@@ -132,7 +164,7 @@ func (s *signing) step(zone string, action store.DNSSECAction) {
 		c.Denial = store.DenialNSEC
 	}
 	_, err = s.ChangeDNSSEC(s.t.Context(), c)
-	must(s.t, err)
+	return err
 }
 
 // ask asks for an address with DO, and checks the answer with each of some keys, by their numbers. It
@@ -369,7 +401,7 @@ func TestSignerStart(t *testing.T) {
 	tun = s.tuning()
 	tun.inline = 1
 	s.log = &logs{}
-	s.Signer = newSigner(s.Store, s.log, tun)
+	s.Signer = newSigner(SignerOptions{Store: s.Store, Logger: s.log}, tun)
 	must(t, s.Start(t.Context()))
 	s.want("a.test in the start", s.ask("n0.a.test", 1), "positive")
 	if len(s.NotSigned()) > 0 || len(s.log.lines) > 0 {
@@ -510,7 +542,7 @@ func TestSignerDefects(t *testing.T) {
 	var sign store.Signer
 	f := &fakeStore{zones: dns.NewZones([]*dns.Zone{zone}), setSigner: func(store.Signer) error { return broken }}
 	l := &logs{}
-	s := newSigner(f, l, defaultSignerTuning())
+	s := newSigner(SignerOptions{Store: f, Logger: l}, defaultSignerTuning())
 	if err := s.Start(t.Context()); !errors.Is(err, broken) {
 		t.Errorf("start: %v", err)
 	}
@@ -525,7 +557,7 @@ func TestSignerDefects(t *testing.T) {
 		}
 		return broken
 	}
-	s = newSigner(f, l, tun)
+	s = newSigner(SignerOptions{Store: f, Logger: l}, tun)
 	must(t, s.Start(t.Context()))
 	eventually(t, "tried again", func() bool { return asked.Load() > 2 })
 	must(t, s.Shutdown(t.Context()))
@@ -580,7 +612,7 @@ func TestSignerShutdown(t *testing.T) {
 	}
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
-	s.Signer = newSigner(s.Store, s.log, tun)
+	s.Signer = newSigner(SignerOptions{Store: s.Store, Logger: s.log}, tun)
 	s.cancel = func() {}
 	if err := s.Shutdown(ended); !errors.Is(err, context.Canceled) {
 		t.Errorf("a shutdown without time: %v", err)

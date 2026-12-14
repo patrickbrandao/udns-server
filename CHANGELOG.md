@@ -15,6 +15,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Zones and records through the HTTP API: list, search, create and delete zones, read and change sets of records, one by one
   or up to 1000 in a batch that is written whole or not at all, read the history and restore from it. Batches and
   restorations have a dry run. An edit of something that changed after it was read is refused, with the current value.
+- A zone whose signatures do not fit in the memory of the server is not signed, and what would need them is refused with the
+  reason: enabling DNSSEC, a new key, the other kind of proof of what does not exist, or a large edit. Before, the system
+  ended the process, again at each start, with all the other zones. `docs/dns.md` says how much each zone needs.
 - `udns-server serve` answers the first routes of the HTTP API, on `http.listen` and, with `https.cert_file` and
   `https.key_file`, on `https.listen`: sign-in and session, the password of the account, status, accounts, permissions and
   tokens. Passwords, sessions and tokens are refused over HTTP, except from the machine itself and from the proxies of

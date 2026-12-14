@@ -60,6 +60,7 @@ type Signer struct {
 	store  ZoneStore
 	log    Logger
 	tuning signerTuning
+	memory *memory
 
 	cancel context.CancelFunc
 	wake   chan struct{} // has room for one
@@ -68,6 +69,8 @@ type Signer struct {
 	mu    sync.Mutex
 	until time.Time // of the start, while it lasts
 	apart map[store.Key]*apart
+	// waiting has the zones that were there when the server started, and have not been signed since.
+	waiting map[store.Key]bool
 
 	// What was already told in the log. Only check uses them.
 	told        map[store.Key]string
@@ -88,22 +91,29 @@ type target struct {
 type apart struct {
 	key     store.Key
 	want    target
-	base    *dnssec.Zone    // what to begin from, without signing
 	signing *dnssec.Signing // nil before the first slice
-	left    int             // signatures, as far as is known
+	left    int             // signatures
 	ready   *dnssec.Zone    // the zone, when it is signed
+	pending int64           // memory that it was given, and does not use yet
+}
+
+// SignerOptions is what a Signer is made of.
+type SignerOptions struct {
+	Store  ZoneStore
+	Logger Logger
+	// Memory is how many bytes the heap may have, with the signatures. Zero is no limit. A zone whose signatures
+	// do not fit is not signed, and the edit or the step of DNSSEC that asks for them is refused.
+	Memory int64
 }
 
 // NewSigner returns a Signer, which does nothing before Start.
-func NewSigner(zones ZoneStore, logger Logger) *Signer {
-	return newSigner(zones, logger, defaultSignerTuning())
-}
+func NewSigner(o SignerOptions) *Signer { return newSigner(o, defaultSignerTuning()) }
 
-func newSigner(zones ZoneStore, logger Logger, t signerTuning) *Signer {
+func newSigner(o SignerOptions, t signerTuning) *Signer {
 	return &Signer{
-		store: zones, log: logger, tuning: t,
+		store: o.Store, log: o.Logger, tuning: t, memory: newMemory(o.Memory, t.now),
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
-		apart: map[store.Key]*apart{}, told: map[store.Key]string{},
+		apart: map[store.Key]*apart{}, waiting: map[store.Key]bool{}, told: map[store.Key]string{},
 	}
 }
 
@@ -152,10 +162,8 @@ func (s *Signer) sign(ctx context.Context, z store.ZoneToSign) (served *dns.Zone
 	if err == nil {
 		return want.zone.With(signed), nil
 	}
-	if errors.Is(err, store.ErrSigningApart) {
-		if served := s.signAsBefore(ctx, &z, want.config); served != nil {
-			return served, err
-		}
+	if served := s.signAsBefore(ctx, &z, want.config); served != nil {
+		return served, err
 	}
 	return s.meanwhile(&z), err
 }
@@ -255,6 +263,9 @@ func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target) 
 	}
 	s.mu.Lock()
 	until := s.until
+	if !until.IsZero() {
+		s.waiting[z.Key] = true
+	}
 	if a := s.apart[z.Key]; a != nil {
 		if a.ready == nil {
 			s.mu.Unlock()
@@ -268,14 +279,25 @@ func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target) 
 	if !starting {
 		until = s.tuning.now().Add(s.tuning.wait)
 	}
-	// Without anything to begin from, there is at least a signature for each set, or nearly.
-	if !s.tuning.now().Before(until) || !starting && base == nil && want.zone.NumSets() > s.tuning.inline {
-		s.leave(&apart{key: z.Key, want: want, base: base, left: 2 * want.zone.NumSets()})
+	size := dnssec.SizeOf(want.zone, want.config.Denial, len(want.config.Keys))
+	s.memory.makeRoom(editMemory(want.zone, size))
+	counted, err := s.reserve(z.Key, want.zone, size, base)
+	if err != nil {
+		return nil, err
+	}
+	if base == nil && (starting && !s.tuning.now().Before(until) || !starting && size.Signatures() > s.tuning.inline) {
+		s.leave(&apart{key: z.Key, want: want, left: size.Signatures(), pending: size.Memory()})
 		return nil, store.ErrSigningApart
 	}
 	signing, err := dnssec.Start(want.zone, want.config, base)
 	if err != nil {
 		return nil, err
+	}
+	// What is made again, such as all the chain when its TTL changes, is there twice until the end.
+	if again := int64(signing.Missing()-counted) * dnssec.SignatureSize; again > s.memory.limit/largePart {
+		if err := s.request(z.Key, want.zone, size, again, false); err != nil {
+			return nil, err
+		}
 	}
 	for signing.Missing() > 0 && (starting || signing.Missing() <= s.tuning.inline) && s.tuning.now().Before(until) {
 		if err := s.slice(ctx, signing, !starting); err != nil {
@@ -283,10 +305,48 @@ func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target) 
 		}
 	}
 	if left := signing.Missing(); left > 0 {
-		s.leave(&apart{key: z.Key, want: want, signing: signing, left: left})
+		s.leave(&apart{key: z.Key, want: want, signing: signing, left: left, pending: int64(left) * dnssec.SignatureSize})
 		return nil, store.ErrSigningApart
 	}
-	return signing.Finish()
+	signed, err := signing.Finish()
+	if err == nil {
+		s.mu.Lock()
+		delete(s.waiting, z.Key)
+		s.mu.Unlock()
+		s.memory.keep(z.Key, editMemory(want.zone, size))
+	}
+	return signed, err
+}
+
+// reserve sees to it that there is memory for a zone to be signed over base, which is nil if it was not signed. It
+// returns how many signatures it counted, at least. A zone that is not larger than before, with nothing that is
+// known to be new, is always accepted, because it may be what makes room.
+func (s *Signer) reserve(k store.Key, zone *dns.Zone, size dnssec.Size, base *dnssec.Zone) (signatures int, err error) {
+	var old dnssec.Size
+	if base != nil {
+		old = base.Size()
+	}
+	signatures = size.Beyond(old)
+	if base != nil && signatures == 0 && size.Memory() <= old.Memory() {
+		return 0, nil
+	}
+	more := int64(signatures) * dnssec.SignatureSize
+	s.mu.Lock()
+	keep := s.waiting[k] || base != nil && more <= s.memory.limit/largePart/4
+	s.mu.Unlock()
+	return signatures, s.request(k, zone, size, more+max(0, size.Index()-old.Index()), keep)
+}
+
+func (s *Signer) request(k store.Key, zone *dns.Zone, size dnssec.Size, more int64, keep bool) error {
+	r := request{zone: k, more: more, edit: editMemory(zone, size), keep: keep}
+	s.mu.Lock()
+	for other, a := range s.apart {
+		if other != k {
+			r.pending += a.pending
+		}
+	}
+	s.mu.Unlock()
+	return s.memory.take(r)
 }
 
 // slice makes some signatures. With pause, it then leaves the processor for as long as it took it.
@@ -335,6 +395,7 @@ func sameConfig(a, b dnssec.Config) bool {
 
 // leave leaves a zone to be signed apart.
 func (s *Signer) leave(a *apart) {
+	s.memory.add(-a.pending)
 	s.mu.Lock()
 	s.apart[a.key] = a
 	s.mu.Unlock()
@@ -406,8 +467,7 @@ func (s *Signer) drop(a *apart) {
 func (s *Signer) advance(ctx context.Context, a *apart) {
 	var err error
 	if a.signing == nil {
-		a.signing, err = dnssec.Start(a.want.zone, a.want.config, a.base)
-		a.base = nil
+		a.signing, err = dnssec.Start(a.want.zone, a.want.config, nil)
 	}
 	if err == nil && a.signing.Missing() > 0 {
 		err = s.slice(ctx, a.signing, true)
@@ -427,8 +487,10 @@ func (s *Signer) advance(ctx context.Context, a *apart) {
 		}
 		a.signing = nil
 	}
+	pending := int64(left) * dnssec.SignatureSize
+	s.memory.add(a.pending - pending)
 	s.mu.Lock()
-	a.left, a.ready = left, ready
+	a.left, a.ready, a.pending = left, ready, pending
 	s.mu.Unlock()
 	if ready == nil {
 		return
@@ -471,7 +533,8 @@ func (s *Signer) report() {
 	zones := s.store.Zones()
 	failed := map[store.Key]string{}
 	apart, withheld := 0, 0
-	for _, n := range s.store.NotSigned() {
+	notSigned := s.store.NotSigned()
+	for _, n := range notSigned {
 		if errors.Is(n.Err, store.ErrSigningApart) {
 			apart++
 			if signingState(zones, n.Zone) == StateWithheld {
@@ -493,6 +556,10 @@ func (s *Signer) report() {
 		}
 	}
 	s.told = failed
+	s.memory.forget(func(k store.Key) bool {
+		zone := findZone(zones, k)
+		return zone == nil || zone.Attached() == nil && !slices.ContainsFunc(notSigned, func(n store.NotSigned) bool { return n.Zone == k })
+	})
 	if apart > 0 && !s.toldApart {
 		s.log.Log(log.TypeService, log.LevelInfo, "there are zones that take long to sign, and enter the answers when they are ready",
 			log.Int("zones", apart), log.Int("withheld", withheld))

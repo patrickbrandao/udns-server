@@ -116,7 +116,8 @@ The 40 MiB are of a process that has little else in memory. Go lets the memory g
 cleans: with 80 MB in use, the 100 logins took the container to 241 MiB of the 256, and to 183 MiB with
 `GOMEMLIMIT=160MiB`, in the same time. So the server sets this limit by itself, to five eighths of the memory that the
 container, or the systemd unit, may use: 160 MiB of 256. `GOMEMLIMIT` in the environment comes first. The record
-`started` of the log has the value, in `memory_limit_bytes`.
+`started` of the log has the value, in `memory_limit_bytes`. The signatures of DNSSEC [are counted](dns.md#when-the-memory-is-not-enough)
+against it.
 
 Who has some 1,500 networks can keep the queue full, and the logins of the others out. The sessions and the tokens in
 use go on, and so does DNS. Keep the HTTP port closed to who does not need it.

@@ -119,6 +119,7 @@ type server struct {
 	metrics     *http.Server // nil when metrics.listen is empty
 	metricsAddr string
 	metricsErr  <-chan error // receives the error when the metrics endpoint stops by itself
+	signatures  int64        // memory for them (signatureMemory)
 	db          database
 	empty       bool // the database had nothing at the start
 	dnsAddrs    []string
@@ -192,6 +193,7 @@ func (s *server) run(ctx context.Context) int {
 		s.logger.Warn("configuration warning", ulog.String("warning", w))
 	}
 	memory := sys.limitMemory()
+	s.signatures = sys.signatureMemory(memory)
 
 	defer s.guardStart(ctx)()
 	if failed, err := s.startParts(ctx); failed != nil {

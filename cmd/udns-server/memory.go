@@ -26,6 +26,36 @@ func (s *system) limitMemory() int64 {
 	return 0
 }
 
+// signatureMemory returns how much the heap may have with the signatures of the zones (server.SignerOptions), or zero
+// when nothing says it. goLimit is what limitMemory returned: when the operator chose a larger one than it would,
+// that does not count, because the system ends the process all the same. Outside of a container, the limit comes from
+// the memory of the machine.
+func (s *system) signatureMemory(goLimit int64) int64 {
+	least := int64(0)
+	for _, limit := range []int64{goLimit, containerMemory(s.root) / 8 * 5, machineMemory(s.root) / 8 * 5} {
+		if limit > 0 && (least == 0 || limit < least) {
+			least = limit
+		}
+	}
+	return least
+}
+
+// machineMemory returns the memory of the machine, or zero outside of Linux.
+func machineMemory(root fs.FS) int64 {
+	text, err := fs.ReadFile(root, "proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	for line := range strings.Lines(string(text)) {
+		if f := strings.Fields(line); len(f) == 3 && f[0] == "MemTotal:" && f[2] == "kB" {
+			if n, err := strconv.ParseInt(f[1], 10, 64); err == nil && n > 0 && n < math.MaxInt64>>10 {
+				return n << 10
+			}
+		}
+	}
+	return 0
+}
+
 // containerMemory returns the limit of memory of the control group of the process, or of the nearest one above it that
 // has any, or zero. root is the root of the file system.
 func containerMemory(root fs.FS) int64 {
