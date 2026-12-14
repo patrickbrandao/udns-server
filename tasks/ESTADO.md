@@ -124,17 +124,20 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
+| 115 | revisor | em andamento (código sem conferência na geração de uma versão; antes da 0.0.2) |
 
 ## Revisões pendentes
 
-- 110 (commit 6f5b2b4): revisão em andamento desde 2026-12-13.
-- 107 (commit e1aa86e): revisão em andamento desde 2026-12-13.
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
 - **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 107: aprovada com 3 de segurança (2 médios, 1 baixo) e 3 baixos (tarefa 115, antes da 0.0.2). Um objeto Git regravado em `.git/objects` chega aos binários com o hash do commit conferido; um `node` plantado em `node_modules/.bin` de pasta acima roda em `make dist` quando o binário importar `web`; `core.fsmonitor` do usuário executa programa. Os 9 casos do autoteste passam, inclusive `release-image` e `release-defaults`. De 23 defeitos plantados, 4 passam.
+
+Revisão da 110: aprovada com 4 baixos (tarefa 114). Nada impede a 0.0.2: `make image` recusou todo `SHA256SUMS` malformado, e a imagem de `docker import` equivale à anterior. O nome fixo do contexto pode fazer o Docker testar um arquivo de outra árvore com mesmo tamanho e data; o revisor só conseguiu isso forçando a data, e a geração de versão usa clone novo. Não rodou `release-image`, por disco (chegou a 15 GB).
 
 Revisão da 108: aprovada com 1 médio e 4 baixos (tarefa 113, da F2). Nenhuma tela afirma o que não sabe nem grava por cima em silêncio. 1017 testes passam. De 28 defeitos plantados, 15 acusados pelos testes; os do item 8 da tarefa reprovam todos.
 
@@ -381,7 +384,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Nenhuma tarefa da F1 em andamento; faltam as revisões da 107 e da 110 e o fechamento da fase. As tarefas 111, 112 e 113 são da F2: não seguram a 0.0.2. Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em andamento: 115 (revisor), a última antes da 0.0.2; depois, o fechamento da fase. As tarefas 111 a 114 são da F2: não seguram a 0.0.2. Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
