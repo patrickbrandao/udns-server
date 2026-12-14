@@ -19,9 +19,9 @@ interface Description {
 }
 
 function describe(status: Status): Description | undefined {
-  const { state, peers_connected, peers_total, pending } = status;
+  const { state, peers_connected, peers_total, pending_batches } = status;
   const server = <Data value={status.server} />;
-  const batches = `${String(pending)} ${pending === 1 ? "batch" : "batches"}`;
+  const batches = `${String(pending_batches)} ${pending_batches === 1 ? "batch" : "batches"}`;
   switch (state) {
     case "isolated":
       return {
@@ -174,10 +174,80 @@ export function ReviewedServerState() {
   );
 }
 
+interface AdministratorNotice {
+  /** What it is about. It stays the same while the notice says the same. */
+  what: string;
+  /** In a few words, when it is on. The ones without it are only counted. */
+  brief?: string;
+  text: ReactNode;
+}
+
+const ends = (until: string | null) =>
+  until === null ? (
+    ""
+  ) : (
+    <>
+      {" "}
+      until <Time value={until} />
+    </>
+  );
+
+/** What administrators turned on, and what asks for one of them. */
+function administratorNotices(status: Status): AdministratorNotice[] {
+  const { query_log, debug, missing_secrets, warnings } = status;
+  const notices: AdministratorNotice[] = [];
+  if (query_log.enabled) {
+    notices.push({
+      what: "query-log",
+      brief: "Query logging is on.",
+      text: (
+        <>
+          Every query to this server is being logged, with the address of who asks
+          {ends(query_log.until)}. <Link to="/logs">Change query logging</Link>
+        </>
+      ),
+    });
+  }
+  if (debug.enabled) {
+    notices.push({
+      what: "debug",
+      brief: "Debug mode is on.",
+      text: (
+        <>
+          Debug mode is on{ends(debug.until)}. <Link to="/logs">Change debug mode</Link>
+        </>
+      ),
+    });
+  }
+  if (missing_secrets > 0) {
+    notices.push({
+      what: "secrets",
+      text: `The secret part of ${missing_secrets === 1 ? "1 item has" : `${String(missing_secrets)} items have`} not arrived from the other servers yet. What depends on it does not work here.`,
+    });
+  }
+  for (const { code, detail } of warnings) {
+    notices.push({ what: code, text: <Data sentence value={detail} /> });
+  }
+  return notices;
+}
+
+function summaryOf(notices: AdministratorNotice[]): string {
+  const briefs = notices.flatMap(({ brief }) => brief ?? []);
+  const others = notices.length - briefs.length;
+  if (others > 0) {
+    briefs.push(
+      others === 1
+        ? "1 warning for administrators."
+        : `${String(others)} warnings for administrators.`,
+    );
+  }
+  return briefs.join(" ");
+}
+
 /**
  * Permanent notices about the server that answers (specs/011). They cannot be dismissed, and
  * stay on the screen when it has room for them (see bars.ts). What they mean is folded, to leave
- * room for the page, and so is what administrators turned on when there is anything else to say:
+ * room for the page, and so is what is only for administrators when there is anything else to say:
  * on a small phone that many notices would not fit.
  */
 export function StatusBanner() {
@@ -185,26 +255,12 @@ export function StatusBanner() {
   const { administrator } = useAccount();
   const slot = use(StatusSlotContext);
   const found = status && describe(status);
-  const queryLog = administrator ? (status?.query_log_until ?? null) : null;
-  const debug = administrator ? (status?.debug_until ?? null) : null;
   if (slot === null) return null;
 
-  const turnedOn = [
-    queryLog !== null && (
-      <>
-        Every query to this server is being logged, with the address of who asks, until{" "}
-        <Time value={queryLog} />. <Link to="/logs">Change query logging</Link>
-      </>
-    ),
-    debug !== null && (
-      <>
-        Debug mode is on until <Time value={debug} />. <Link to="/logs">Change debug mode</Link>
-      </>
-    ),
-  ].filter((notice) => notice !== false);
-  const [only] = turnedOn;
-  const on = `${queryLog === null ? "" : "query log"} ${debug === null ? "" : "debug"}`;
-  const alone = turnedOn.length === 1 && failure === undefined && !found;
+  const forAdministrators = administrator && status ? administratorNotices(status) : [];
+  const what = forAdministrators.map((notice) => notice.what).join(" ");
+  const [only] = forAdministrators;
+  const alone = forAdministrators.length === 1 && failure === undefined && !found;
 
   return createPortal(
     <div role="status" aria-label="Server state">
@@ -231,27 +287,16 @@ export function StatusBanner() {
           </p>
         </Folded>
       )}
-      {alone && (
-        <Line what={on} tone="warning" icon="info">
-          {only}
+      {alone && only && (
+        <Line what={what} tone="warning" icon="info">
+          {only.text}
         </Line>
       )}
-      {turnedOn.length > 0 && !alone && (
-        <Folded
-          what={on}
-          tone="warning"
-          icon="info"
-          summary={
-            turnedOn.length === 2
-              ? "Query logging and debug mode are on."
-              : debug === null
-                ? "Query logging is on."
-                : "Debug mode is on."
-          }
-        >
-          {turnedOn.map((notice, i) => (
+      {forAdministrators.length > 0 && !alone && (
+        <Folded what={what} tone="warning" icon="info" summary={summaryOf(forAdministrators)}>
+          {forAdministrators.map((notice, i) => (
             <p key={i} className="status-detail">
-              {notice}
+              {notice.text}
             </p>
           ))}
         </Folded>

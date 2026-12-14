@@ -380,7 +380,13 @@ function ConflictNotice({ current }: { current: RRset | null }) {
           "It was deleted."
         ) : (
           <>
-            Current value on the server, saved by <Data value={current.updated_by} />:
+            Current value on the server
+            {current.updated_by !== null && (
+              <>
+                , saved by <Data value={current.updated_by} />
+              </>
+            )}
+            :
           </>
         )}
       </p>

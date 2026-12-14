@@ -21,9 +21,22 @@ const dialogOf = (page, name) => page.getByRole("dialog", { name, exact: true })
 
 /** Opens the prototype controls, changes them and closes them. */
 async function control(page, change) {
-  await button(page, "Prototype controls").click();
+  await showControls(page, true);
   await change(page);
-  await button(page, "Prototype controls").click();
+  await showControls(page, false);
+}
+
+/**
+ * A notice that comes moves the button, and a press that ends out of it does nothing: so this looks
+ * at what the button says, and not only at the press.
+ */
+async function showControls(page, open) {
+  const toggle = button(page, "Prototype controls");
+  for (let presses = 0; (await toggle.getAttribute("aria-expanded")) !== String(open); presses++) {
+    if (presses === 5) throw new Error(`the prototype controls do not ${open ? "open" : "close"}`);
+    await toggle.click();
+    await drawn(page);
+  }
 }
 const answers = (page, value) =>
   control(page, () => page.getByLabel("Answers of the API").selectOption(value));
@@ -305,9 +318,10 @@ async function history({ context, base, check, label }) {
     .last()
     .click();
   const undo = dialogOf(page, "Undo a batch");
-  await button(undo, "Restore 2 sets").click();
   await undo.getByText("A zone needs its SOA record.").waitFor();
-  await check(page, "refused restoration");
+  if (await button(undo, "Restore 2 sets").isEnabled())
+    fail(`${label}: offers a restoration that the server refuses`);
+  await check(page, "restoration that is not valid");
 }
 
 async function accounts({ context, base, check, label }) {
@@ -413,7 +427,7 @@ async function tokensAndKeys({ context, base, check, label }) {
   await check(page, "key that exists");
   await key.getByLabel("Name", { exact: true }).fill("certbot-web2");
   await button(key, "Create key").click();
-  await button(dialogOf(page, "Key certbot-web2 created"), "I have copied it").click();
+  await button(dialogOf(page, "Key certbot-web2.example.net created"), "I have copied it").click();
   await expectFocusOn(page, "New key", "after the key was shown", label);
   await button(page, "Delete certbot-web2").waitFor();
 
@@ -471,7 +485,7 @@ async function notices({ context, base, check, label }) {
   await page.getByText(/ns1 is isolated/).click();
   await goTo(page, "/logs", "Query logging and debug");
   await button(page, "Turn query logging on").click();
-  const turnedOn = page.getByText("Query logging and debug mode are on.");
+  const turnedOn = page.getByText("Query logging is on. Debug mode is on.");
   await turnedOn.waitFor();
   await goTo(page, "/zones/example.net", "example.net Records");
   const size = page.viewportSize();
@@ -758,7 +772,7 @@ async function logs({ context, base, check, label }) {
   await button(page, "Turn debug mode on").click();
   await page.getByText(/Debug mode is on until/).waitFor();
   await button(page, "Turn query logging on").click();
-  await page.getByText("Query logging and debug mode are on.").click();
+  await page.getByText("Query logging is on. Debug mode is on.").click();
   await page.getByText(/Every query to this server is being logged/).waitFor();
   await page.getByText(/Debug mode is on until/).waitFor();
   await check(page, "logging on");

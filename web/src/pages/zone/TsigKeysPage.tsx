@@ -16,15 +16,15 @@ import { useUnsaved } from "../../ui/unsaved";
 import { SecretDialog } from "../../ui/SecretDialog";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { Time } from "../../ui/Timestamp";
-import { keyOf, plain, type Untrusted } from "../../untrusted";
+import { joined, keyOf, plain, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
 
 /** Keys that sign DNS UPDATE messages to this zone (specs/013). */
 export function TsigKeysPage() {
   const { zone } = useZone();
   const notify = useNotify();
-  const pages = usePages(`tsig/${keyOf(zone.name)}`, (_, signal) =>
-    api.tsigKeys(zone.name, signal),
+  const pages = usePages(`tsig/${keyOf(zone.name)}`, (cursor, signal) =>
+    api.tsigKeys(zone.name, cursor, signal),
   );
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState<CreatedTsigKey>();
@@ -53,7 +53,7 @@ export function TsigKeysPage() {
             {keys.map((key) => (
               <Row key={key.id}>
                 <HeaderCell className="code">
-                  <Data value={key.name} />
+                  <Data value={key.key_name} />
                 </HeaderCell>
                 <Cell label="Algorithm" className="code">
                   {key.algorithm}
@@ -101,7 +101,7 @@ export function TsigKeysPage() {
         <SecretDialog
           title={
             <>
-              Key <Data value={created.name} /> created
+              Key <Data value={created.tsig_key.key_name} /> created
             </>
           }
           what="secret"
@@ -201,7 +201,8 @@ function NewKeyDialog({ zone, onCreated, onClose, pages }: NewKeyDialogProps) {
       ),
     );
   });
-  const nameProblem = fieldError(create.error, "name");
+  const problem = (field: string) => fieldError(create.error, field);
+  const known = ["name", "acme_name", "expires_at"].some((f) => problem(f) !== undefined);
   return (
     <Dialog title="New TSIG key" onClose={close}>
       <form
@@ -216,10 +217,15 @@ function NewKeyDialog({ zone, onCreated, onClose, pages }: NewKeyDialogProps) {
           code
           autoFocus
           label="Name"
-          hint="The client sends this name with each message."
+          hint={
+            <>
+              Small letters, digits and hyphens. For the client, the name of the key is this one
+              followed by <Data value={joined`.${zone}`} />.
+            </>
+          }
           value={name}
           onChange={setName}
-          error={nameProblem}
+          error={problem("name")}
         />
         <SelectField
           label="Algorithm"
@@ -237,6 +243,7 @@ function NewKeyDialog({ zone, onCreated, onClose, pages }: NewKeyDialogProps) {
           acmeName={acmeName}
           onAcmeOnly={setAcmeOnly}
           onAcmeName={setAcmeName}
+          error={problem("acme_name")}
         />
         <TextField
           label="Expires"
@@ -244,11 +251,12 @@ function NewKeyDialog({ zone, onCreated, onClose, pages }: NewKeyDialogProps) {
           hint={expiryHint}
           value={expires}
           onChange={setExpires}
+          error={problem("expires_at")}
         />
         <ChangeError
           title="Could not create the key"
           change={create}
-          known={nameProblem !== undefined}
+          known={known}
           advice={<OnTheList what="key" name={sent} pages={pages} />}
           onRead={pages.reload}
         />
@@ -268,10 +276,12 @@ interface AcmeFieldsProps {
   acmeName: string;
   onAcmeOnly: (value: boolean) => void;
   onAcmeName: (value: string) => void;
+  error: Untrusted | undefined;
 }
 
 /** The ACME restriction, the same for keys and tokens (specs/013). */
-export function AcmeFields({ acmeOnly, acmeName, onAcmeOnly, onAcmeName }: AcmeFieldsProps) {
+export function AcmeFields(props: AcmeFieldsProps) {
+  const { acmeOnly, acmeName, onAcmeOnly, onAcmeName, error } = props;
   return (
     <>
       <Checkbox
@@ -284,10 +294,11 @@ export function AcmeFields({ acmeOnly, acmeName, onAcmeOnly, onAcmeName }: AcmeF
         <TextField
           code
           label="At or below the name"
-          placeholder="www"
-          hint="Optional. Empty means any name of the zone."
+          placeholder="www.example.net"
+          hint="Optional, and complete. Empty means any name of the zone."
           value={acmeName}
           onChange={onAcmeName}
+          error={error}
         />
       )}
     </>

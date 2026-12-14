@@ -6,24 +6,34 @@ import type {
   Batch,
   CreatedToken,
   CreatedTsigKey,
-  Debug,
+  CreatedZones,
+  Denial,
   Dnssec,
+  DnssecAction,
+  DnssecKey,
   DnssecState,
   DsRecord,
+  EditResult,
+  Finding,
   HistoryChange,
+  Origin,
   Page,
   Permission,
-  RestorePlan,
   Role,
   RRset,
   RRsetValue,
   Server,
+  ServerSwitch,
   Status,
+  Switch,
   SyncState,
   Token,
+  TsigAlgorithm,
   TsigKey,
   User,
+  Warning,
   Zone,
+  ZoneRole,
 } from "./types";
 
 /*
@@ -32,8 +42,9 @@ import type {
  * whole page in the middle of drawing it. So nothing gets in without passing here: client.ts
  * refuses an answer that does not, and problem.ts leaves out that part of an error.
  *
- * The compiler asks for a check of each field of types.ts, with its type. In phase F2 both files
- * come from `openapi.yaml`. Fields that are not known are accepted: they are of a newer version.
+ * The compiler asks for a check of each field of contract.ts, with its type, and refuses one of a
+ * field that the contract does not have. Fields that come and are not known are accepted: they are
+ * of a newer version.
  */
 
 export type Check<T> = (value: unknown) => value is T;
@@ -42,7 +53,10 @@ type Fields = Record<string, unknown>;
 
 export const isObject = (value: unknown): value is Fields =>
   typeof value === "object" && value !== null && !Array.isArray(value);
-export const isText = (value: unknown): value is string => typeof value === "string";
+export const isString = (value: unknown): value is string => typeof value === "string";
+/** A text that the contract leaves only printable ASCII in: that is why its type is a string. */
+export const isText = (value: unknown): value is string =>
+  typeof value === "string" && /^[ -~]*$/.test(value);
 const isFree = (value: unknown): value is Untrusted => typeof value === "string";
 export const isNumber = (value: unknown): value is number => typeof value === "number";
 const isFlag = (value: unknown): value is boolean => typeof value === "boolean";
@@ -103,6 +117,14 @@ const isDnssecState = oneOf<DnssecState>({
   rolling: true,
   disabling: true,
 });
+const isOrigin = oneOf<Origin>({
+  web: true,
+  api: true,
+  mcp: true,
+  dns_update: true,
+  cli: true,
+  server: true,
+});
 
 const account = {
   username: isFree,
@@ -115,17 +137,34 @@ export const isUser = objectOf<User>({
   ...account,
   active: isFlag,
   created_at: isInstant,
-  last_login_at: orNull(isInstant),
+  last_sign_in_at: orNull(isInstant),
   version: isText,
 });
 export const isUsers = pageOf(isUser);
 
 export const isPermission = objectOf<Permission>({
   zone: isFree,
-  role: oneOf({ editor: true, viewer: true }),
+  role: oneOf<ZoneRole>({ editor: true, viewer: true }),
   version: isText,
 });
 export const isPermissions = pageOf(isPermission);
+
+const onOff = { enabled: isFlag, until: orNull(isInstant) };
+const isSwitch = objectOf<Switch>(onOff);
+export const isServerSwitch = objectOf<ServerSwitch>({ ...onOff, version: isText });
+const isWarning = objectOf<Warning>({
+  code: oneOf<Warning["code"]>({
+    clock_skew: true,
+    incompatible_version: true,
+    duplicate_identity: true,
+    writes_stopped: true,
+    no_administrator: true,
+    certificate_not_renewed: true,
+    backup_disabled: true,
+    backup_failed: true,
+  }),
+  detail: isFree,
+});
 
 export const isStatus = objectOf<Status>({
   server: isFree,
@@ -133,25 +172,28 @@ export const isStatus = objectOf<Status>({
   since: isInstant,
   peers_total: isNumber,
   peers_connected: isNumber,
-  pending: isNumber,
-  query_log_until: orNull(isInstant),
-  debug_until: orNull(isInstant),
+  pending_batches: isNumber,
+  missing_secrets: isNumber,
+  query_log: isSwitch,
+  debug: isSwitch,
+  warnings: listOf(isWarning),
 });
-export const isDebug = objectOf<Debug>({ until: orNull(isInstant) });
 
 export const isZone = objectOf<Zone>({
   name: isFree,
   role: isRole,
-  rrsets: isNumber,
-  inactive: isNumber,
+  rrset_count: isNumber,
+  inactive_rrset_count: isNumber,
   serial: isNumber,
   updated_at: isInstant,
   dnssec: isDnssecState,
-  query_log: objectOf<Zone["query_log"]>({ enabled: isFlag, until: orNull(isInstant) }),
+  query_log: isSwitch,
   stale_challenges: listOf(isFree),
+  content_version: isText,
   version: isText,
 });
 export const isZones = pageOf(isZone);
+export const isCreatedZones = objectOf<CreatedZones>({ items: listOf(isZone) });
 
 const value = { ttl: isNumber, records: listOf(isFree) };
 export const isRRset = objectOf<RRset>({
@@ -159,9 +201,13 @@ export const isRRset = objectOf<RRset>({
   name: isFree,
   type: isText,
   active: isFlag,
+  editable: isFlag,
+  inactive_reason: orNull(
+    oneOf<NonNullable<RRset["inactive_reason"]>>({ superseded: true, not_accepted: true }),
+  ),
   version: isText,
   updated_at: isInstant,
-  updated_by: isFree,
+  updated_by: orNull(isFree),
   superseded_by: listOf(isText),
   supersedes: listOf(isText),
 });
@@ -169,8 +215,10 @@ export const isRRsets = pageOf(isRRset);
 
 const isValue = objectOf<RRsetValue>(value);
 const isHistoryChange = objectOf<HistoryChange>({
-  name: isFree,
-  type: isText,
+  item: oneOf<HistoryChange["item"]>({ rrset: true, zone: true, dnssec: true }),
+  action: oneOf<HistoryChange["action"]>({ created: true, changed: true, deleted: true }),
+  name: orNull(isFree),
+  type: orNull(isText),
   before: orNull(isValue),
   after: orNull(isValue),
   applied: isFlag,
@@ -179,25 +227,57 @@ export const isBatch = objectOf<Batch>({
   id: isText,
   time: isInstant,
   author: isFree,
-  origin: oneOf({ web: true, api: true, mcp: true, dns_update: true, cli: true }),
+  origin: isOrigin,
   server: isFree,
   changes: listOf(isHistoryChange),
 });
 export const isBatches = pageOf(isBatch);
-export const isRestorePlan = objectOf<RestorePlan>({
+const isFinding = objectOf<Finding>({
+  index: orNull(isNumber),
+  field: orNull(isText),
+  name: orNull(isFree),
+  type: orNull(isText),
+  detail: isFree,
+});
+export const isEditResult = objectOf<EditResult>({
+  batch: orNull(isText),
   changes: listOf(isHistoryChange),
-  version: isText,
+  problems: listOf(isFinding),
+  warnings: listOf(isFinding),
+  content_version: isText,
 });
 
+const isDenial = oneOf<Denial>({ nsec3: true, nsec: true });
 export const isDnssec = objectOf<Dnssec>({
   state: isDnssecState,
-  denial: orNull(oneOf({ nsec3: true, nsec: true })),
+  denial: orNull(isDenial),
+  next_denial: orNull(isDenial),
+  next_step: orNull(
+    oneOf<NonNullable<Dnssec["next_step"]>>({
+      publish_ds: true,
+      wait_zone_ttl: true,
+      replace_ds: true,
+      wait_ds_ttl: true,
+      remove_ds: true,
+    }),
+  ),
+  allowed_actions: listOf(
+    oneOf<DnssecAction>({
+      enable: true,
+      "confirm-ds": true,
+      "roll-key": true,
+      cancel: true,
+      disable: true,
+      "confirm-ds-removed": true,
+      "set-denial": true,
+    }),
+  ),
   keys: listOf(
-    objectOf<Dnssec["keys"][number]>({
+    objectOf<DnssecKey>({
       key_tag: isNumber,
-      algorithm: isNumber,
-      state: isFree,
+      state: oneOf<DnssecKey["state"]>({ active: true, incoming: true, outgoing: true }),
       created_at: isInstant,
+      dnskey: isText,
     }),
   ),
   ds: listOf(
@@ -205,56 +285,57 @@ export const isDnssec = objectOf<Dnssec>({
       key_tag: isNumber,
       algorithm: isNumber,
       digest_type: isNumber,
-      digest: isFree,
-      use: oneOf({ current: true, new: true }),
+      digest: isText,
+      use: oneOf<DsRecord["use"]>({ current: true, new: true }),
+      record: isText,
     }),
   ),
-  step: orNull(isNumber),
   wait_until: orNull(isInstant),
-  can_cancel: isFlag,
   version: isText,
 });
 
 const credential = {
   id: isText,
-  name: isFree,
   acme_only: isFlag,
   acme_name: orNull(isFree),
   created_at: isInstant,
   expires_at: orNull(isInstant),
   version: isText,
 };
-const token = {
+const isToken = objectOf<Token>({
   ...credential,
+  name: isFree,
   role: isRole,
   zones: orNull(listOf(isFree)),
   last_used_at: orNull(isInstant),
-};
-export const isTokens = pageOf(objectOf<Token>(token));
-export const isCreatedToken = objectOf<CreatedToken>({ ...token, token: isFree });
+});
+export const isTokens = pageOf(isToken);
+export const isCreatedToken = objectOf<CreatedToken>({ token: isToken, secret: isFree });
 
-const tsigKey = {
+const isTsigKey = objectOf<TsigKey>({
   ...credential,
-  algorithm: oneOf<TsigKey["algorithm"]>({ "hmac-sha256": true, "hmac-sha512": true }),
+  name: isText,
+  key_name: isFree,
+  algorithm: oneOf<TsigAlgorithm>({ "hmac-sha256": true, "hmac-sha512": true }),
   owner: isFree,
-};
-export const isTsigKeys = pageOf(objectOf<TsigKey>(tsigKey));
-export const isCreatedTsigKey = objectOf<CreatedTsigKey>({ ...tsigKey, secret: isFree });
+});
+export const isTsigKeys = pageOf(isTsigKey);
+export const isCreatedTsigKey = objectOf<CreatedTsigKey>({ tsig_key: isTsigKey, secret: isFree });
 
 export const isServers = pageOf(
   objectOf<Server>({
     id: isText,
     name: isFree,
     self: isFlag,
-    state: isSyncState,
+    state: orNull(isSyncState),
     addresses: listOf(isFree),
     software: isFree,
     connected: isFlag,
     since: isInstant,
     last_confirmed_at: orNull(isInstant),
-    pending: isNumber,
+    pending_batches: isNumber,
     lag_ms: orNull(isNumber),
-    warnings: listOf(isFree),
+    warnings: listOf(isWarning),
     version: isText,
   }),
 );
@@ -263,9 +344,10 @@ export const isAudit = pageOf(
   objectOf<AuditEntry>({
     id: isText,
     time: isInstant,
-    account: isFree,
-    ip: isFree,
-    action: isFree,
+    account: orNull(isFree),
+    ip: orNull(isText),
+    origin: isOrigin,
+    action: isText,
     target: isFree,
     detail: orNull(isFree),
   }),
@@ -275,8 +357,8 @@ export const isAccessLog = pageOf(
     id: isText,
     time: isInstant,
     account: orNull(isFree),
-    ip: isFree,
-    method: isFree,
+    ip: isText,
+    method: isText,
     route: isFree,
     status: isNumber,
   }),

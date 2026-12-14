@@ -73,11 +73,11 @@ export function ZonesPage() {
                   <DnssecBadge state={zone.dnssec} />
                 </Cell>
                 <Cell label="Record sets" className="number">
-                  {zone.rrsets}
-                  {zone.inactive > 0 && (
+                  {zone.rrset_count}
+                  {zone.inactive_rrset_count > 0 && (
                     <>
                       {" "}
-                      <Badge tone="warning">{zone.inactive} inactive</Badge>
+                      <Badge tone="warning">{zone.inactive_rrset_count} inactive</Badge>
                     </>
                   )}
                 </Cell>

@@ -1,7 +1,10 @@
 // Browser test of the web interface (specs/011).
 //
-// Serves the built interface with the real web.Handler (scripts/serve) and, in Google
-// Chrome, with a disposable profile:
+// Serves the interface as the server does (scripts/serve) and, in Google Chrome, with a
+// disposable profile, goes through it twice. First the one that the server delivers (web/dist),
+// with a real udns-server behind it (browser/real.mjs): the first access, an account with a
+// permission in a zone, a token created, used and revoked, and a session that ends. Then the one
+// with simulated data, where every screen works:
 //   - opens every address of src/routes.tsx as an administrator, an editor, a reader and an
 //     editor in a zone that they only read, in the light and dark themes and at 1280 and 360
 //     pixels of width, and goes through the page with the Tab key;
@@ -16,12 +19,13 @@
 //   - a control that Tab does not reach, that does not show its focus or that is covered;
 //   - an address, a person or a control without a rule in browser/screens.mjs, an action that
 //     is missing or one on the screen that the API would refuse to the account;
-//   - a page without the notice that the data is simulated, also after scrolling;
+//   - a page without the notice that the data is simulated, also after scrolling, or with it
+//     when the data is of a real server;
 //   - a time without UTC beside it, or a control smaller than 24 by 24 pixels.
 //
-// Needs Go, a built interface (npm run build) and Google Chrome. Set CHROME_PATH to use
+// Needs Go, the two interfaces built (npm run test:browser does it) and Google Chrome. Set CHROME_PATH to use
 // another Chrome or Chromium executable. An argument runs only the flows with that text in
-// the name: node scripts/browser-test.mjs dnssec
+// the name: node scripts/browser-test.mjs dnssec. The one of the real server is "real server".
 // CPU_THROTTLE=6 makes the pages run six times slower, as on a busy machine.
 import { chromium } from "playwright-core";
 import { flows, runFlow } from "./browser/flows.mjs";
@@ -39,8 +43,10 @@ import {
   patience,
   startServer,
 } from "./browser/harness.mjs";
+import { realFlow } from "./browser/real.mjs";
 import { readRoutes } from "./browser/routes.mjs";
 import { addressOf, groupsOf, people, visits } from "./browser/screens.mjs";
+import { prepareProduct } from "./browser/server.mjs";
 
 const themes = ["light", "dark"];
 const widths = [1280, 360];
@@ -275,8 +281,10 @@ async function runAll(tasks, limit = 4) {
 }
 
 const only = process.argv[2]?.toLowerCase();
-const server = await startServer();
+// Where vite.config.ts writes the interface with simulated data.
+const server = await startServer(["-dir", "node_modules/.cache/simulated"]);
 let browser;
+let product;
 try {
   browser = await chromium.launch(
     process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" },
@@ -309,6 +317,11 @@ try {
       await runFlow(browser, server.url, name, "dark", 360);
     });
   }
+  if (only === undefined || "real server".includes(only)) {
+    product = await prepareProduct();
+    tasks.push(() => realFlow(browser, product, "light", 1280));
+    tasks.push(() => realFlow(browser, product, "dark", 360));
+  }
   if (tasks.length === 0) fail(`no flow has "${only}" in its name`);
   await runAll(tasks);
 } catch (error) {
@@ -316,6 +329,7 @@ try {
 } finally {
   await browser?.close();
   server.stop();
+  await product?.remove();
 }
 
 if (failureCount() > 0) {

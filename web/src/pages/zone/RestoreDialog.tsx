@@ -1,5 +1,5 @@
 import { api } from "../../api/client";
-import type { Batch, RestoreTarget } from "../../api/types";
+import type { Batch, Finding, RestoreTarget } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { useResource } from "../../hooks/useResource";
 import { ChangeError, ResourceView } from "../../ui/Async";
@@ -8,8 +8,10 @@ import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff } from "../../ui/Diff";
 import { Time } from "../../ui/Timestamp";
+import { Notice } from "../../ui/Notice";
 import { keyOf } from "../../untrusted";
 import { useZone } from "./context";
+import { ChangeName } from "./HistoryPage";
 
 interface RestoreDialogProps {
   target: RestoreTarget;
@@ -26,28 +28,35 @@ const titles: Record<RestoreTarget["scope"], string> = {
 
 function targetKey(target: RestoreTarget): string {
   const { scope, batch } = target;
-  return scope === "rrset" ? keyOf(scope, batch, target.name, target.type) : keyOf(scope, batch);
+  if (scope === "instant") return keyOf(scope, batch);
+  const value = target.value ?? "before";
+  return scope === "batch"
+    ? keyOf(scope, batch, value)
+    : keyOf(scope, batch, value, target.name, target.type);
 }
 
-/** Shows what a restoration changes before it is done. Readers only compare. */
+/** Shows what a restoration changes before it is done. It is only for who edits: the API too. */
 export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDialogProps) {
-  const { zone, canEdit } = useZone();
+  const { zone } = useZone();
   const plan = useResource(`restore/${keyOf(zone.name)}/${targetKey(target)}`, (signal) =>
     api.planRestore(zone.name, target, signal),
   );
-  const version = plan.data?.version;
+  const version = plan.data?.content_version;
   const restore = useAction(async () => {
     if (version === undefined) return;
     await api.restore(zone.name, target, version);
     onRestored();
   });
   const changes = plan.data?.changes ?? [];
+  const problems = plan.data?.problems ?? [];
   return (
     <Dialog title={titles[target.scope]} onClose={onClose} wide>
       <p>
         {target.scope === "instant"
           ? "What would change to bring the whole zone back to how it was after "
-          : "What would change to bring back the values from before "}
+          : target.value === "after"
+            ? "What would change to bring back the value that was not applied on "
+            : "What would change to bring back the values from before "}
         <Time value={batch.time} />:
       </p>
       <ResourceView what="the comparison" resource={plan}>
@@ -55,16 +64,24 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
           changes.length === 0 ? (
             <p className="empty">Nothing: the zone already has these values.</p>
           ) : (
-            <ul className="review">
-              {changes.map((change) => (
-                <li key={keyOf(change.name, change.type)} className="review-item">
-                  <h3 className="code">
-                    <Data value={change.name} /> {change.type}
-                  </h3>
-                  <Diff before={change.before} after={change.after} />
-                </li>
-              ))}
-            </ul>
+            <>
+              {problems.length > 0 && (
+                <Notice tone="danger" title="The zone would not be valid with these values">
+                  <Findings of={problems.filter((p) => changes[p.index ?? -1] === undefined)} />
+                </Notice>
+              )}
+              <ul className="review">
+                {changes.map((change, i) => (
+                  <li key={i} className="review-item">
+                    <h3 className="code">
+                      <ChangeName change={change} />
+                    </h3>
+                    <Findings of={problems.filter((p) => p.index === i)} />
+                    <Diff before={change.before} after={change.after} />
+                  </li>
+                ))}
+              </ul>
+            </>
           )
         }
       </ResourceView>
@@ -74,13 +91,11 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
         advice="Compare again: if it was done, there is nothing left to restore."
       />
       <div className="dialog-actions">
-        {canEdit && (
-          <p className="muted">
-            It becomes a new change, published at once. The history is never rewritten.
-          </p>
-        )}
-        <Button onPress={onClose}>{canEdit ? "Cancel" : "Close"}</Button>
-        {canEdit && restore.error !== undefined && (
+        <p className="muted">
+          It becomes a new change, published at once. The history is never rewritten.
+        </p>
+        <Button onPress={onClose}>Cancel</Button>
+        {restore.error !== undefined && (
           <Button
             onPress={() => {
               restore.settle();
@@ -90,17 +105,23 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
             Compare again
           </Button>
         )}
-        {canEdit && (
-          <Button
-            look="primary"
-            isDisabled={changes.length === 0}
-            isPending={restore.pending}
-            onPress={restore.run}
-          >
-            {changes.length === 1 ? "Restore 1 set" : `Restore ${String(changes.length)} sets`}
-          </Button>
-        )}
+        <Button
+          look="primary"
+          isDisabled={changes.length === 0 || problems.length > 0}
+          isPending={restore.pending}
+          onPress={restore.run}
+        >
+          {changes.length === 1 ? "Restore 1 set" : `Restore ${String(changes.length)} sets`}
+        </Button>
       </div>
     </Dialog>
   );
+}
+
+function Findings({ of: findings }: { of: Finding[] }) {
+  return findings.map((finding, i) => (
+    <p key={i} className="field-error">
+      <Data sentence value={finding.detail} />
+    </p>
+  ));
 }

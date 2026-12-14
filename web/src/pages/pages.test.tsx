@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import type { UserEvent } from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "../api/client";
 import * as transportModule from "../api/transport";
@@ -52,11 +53,15 @@ describe("every page", () => {
   ])("explains an error and recovers: %s", async (path) => {
     scenario.set({ responses: "failing" });
     const { user } = await renderAs("admin", path);
-    expect((await screen.findByRole("alert")).textContent).toContain(
-      "The server could not read its database.",
-    );
+    // The page of the logs has three parts, each with what it reads.
+    const alerts = await screen.findAllByRole("alert");
+    for (const { textContent } of alerts) {
+      expect(textContent).toContain("The server could not read its database.");
+    }
     scenario.set({ responses: "normal" });
-    await user.click(await button("Try again"));
+    for (const again of screen.getAllByRole("button", { name: "Try again" })) {
+      await user.click(again);
+    }
     await waitFor(() => {
       expect(screen.queryByRole("alert")).toBeNull();
     });
@@ -225,91 +230,75 @@ describe("zones", () => {
     await screen.findByRole("heading", { level: 1, name: `${name} History` });
   });
 
-  it("stops at the first reverse zone that fails and says how many were created", async () => {
-    const { user } = await renderAs("admin", "/zones/new-reverse");
-    const taken = { nameservers: ["ns1.example.net."], contact: "hostmaster.example.net." };
-    await api.createZone({ name: "2.18.198.in-addr.arpa", ...taken });
-    await paste(user, await field("Block of addresses"), "198.18.0.0/22");
+  const fillReverse = async (user: UserEvent, block: string) => {
+    await paste(user, await field("Block of addresses"), block);
     await paste(user, await field("Name servers"), "ns1.example.net");
     await paste(user, await field("Contact"), "hostmaster@example.net");
-    await user.click(await button("Create 4 zones"));
-    expect(await screen.findByText("Created 2 of 4 zones, then it stopped")).toBeDefined();
-    expect(screen.getByText("Not created: 2.18.198.in-addr.arpa.")).toBeDefined();
-    expect(screen.getByText("Not sent: 1.")).toBeDefined();
-  });
-
-  it("keeps what it knows of each reverse zone when the answer about one is lost", async () => {
-    const { user, router } = await renderAs("admin", "/zones/new-reverse");
-    await paste(user, await field("Block of addresses"), "198.18.0.0/22");
-    await paste(user, await field("Name servers"), "ns1.example.net");
-    await paste(user, await field("Contact"), "hostmaster@example.net");
+  };
+  /** The names of each request that creates zones. */
+  const watchCreations = (answer?: (count: number) => Response | undefined) => {
     const { transport } = transportModule;
-    const sent: string[] = [];
-    const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+    const sent: string[][] = [];
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
       const response = await transport(path, init);
       if (init.method !== "POST") return response;
-      sent.push((JSON.parse(init.body as string) as { name: string }).name);
-      return sent.length === 2 ? new Response("<html></html>", { status: 504 }) : response;
+      const { names } = JSON.parse(init.body as string) as { names: string[] };
+      sent.push(names);
+      return answer?.(sent.length) ?? response;
     });
-    await user.click(await button("Create 4 zones"));
-    expect(await screen.findByText("It may have been done")).toBeDefined();
-    const known = [
-      "Created: 1 of 4.",
-      "May have been created: 1.18.198.in-addr.arpa.",
-      "Not sent: 2.",
-    ];
-    for (const text of known) expect(screen.getByText(text)).toBeDefined();
-    const items = within(screen.getByText("0.18.198.in-addr.arpa").closest("ul") as HTMLElement);
-    expect(items.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-      "0.18.198.in-addr.arpa (created)",
-      "1.18.198.in-addr.arpa (may have been created)",
-      "2.18.198.in-addr.arpa",
-      "3.18.198.in-addr.arpa",
-    ]);
-    expect((await field("Name servers")).textContent).toBe("ns1.example.net");
+    return sent;
+  };
+  const four = [0, 1, 2, 3].map((n) => `${String(n)}.18.198.in-addr.arpa`);
 
-    // Another attempt that fails in another way does not make it known.
-    scenario.set({ responses: "failing" });
+  it("creates none of the reverse zones when one exists, and then only the others", async () => {
+    const { user, router } = await renderAs("admin", "/zones/new-reverse");
+    const taken = { nameservers: ["ns1.example.net."], contact: "hostmaster.example.net." };
+    await api.createZones({ names: ["2.18.198.in-addr.arpa"], ...taken });
+    const sent = watchCreations();
+    await fillReverse(user, "198.18.0.0/22");
     await user.click(await button("Create 4 zones"));
-    await screen.findByText("Created 1 of 4 zones, then it stopped");
-    for (const text of known) expect(screen.getByText(text)).toBeDefined();
-    scenario.set({ responses: "normal" });
-    await user.click(await button("Create 4 zones"));
-    await screen.findByText("3 zones created, 1 already there.");
+    expect(await screen.findByText("No zone was created")).toBeDefined();
+    expect(
+      screen.getByText(
+        (text) => text.startsWith("Already there") && text.includes("2.18.198.in-addr.arpa"),
+      ),
+    ).toBeDefined();
+    expect((await field("Name servers")).textContent).toBe("ns1.example.net");
+    await user.click(await button("Create only the other 3 zones"));
+    await screen.findByText("3 zones created.");
+    expect(sent).toEqual([four, four.filter((name) => !name.startsWith("2."))]);
     expect(router.state.location.search).toBe("?search=.arpa");
-    const [first, second, third, fourth] = [0, 1, 2, 3].map(
-      (n) => `${String(n)}.18.198.in-addr.arpa`,
-    );
-    expect(sent).toEqual([first, second, second, second, third, fourth]);
-    spy.mockRestore();
   });
 
-  it("does not send again a reverse zone that was already there", async () => {
-    const { user } = await renderAs("admin", "/zones/new-reverse");
-    await paste(user, await field("Block of addresses"), "198.18.0.0/22");
-    await paste(user, await field("Name servers"), "ns1.example.net");
-    await paste(user, await field("Contact"), "hostmaster@example.net");
-    const { transport } = transportModule;
-    const sent: string[] = [];
-    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
-      if (init.method !== "POST") return transport(path, init);
-      sent.push((JSON.parse(init.body as string) as { name: string }).name.slice(0, 1));
-      // The answer about the second one is lost, and then the third one is refused.
-      if (sent.length === 4) {
-        const body = { title: "Stopped", code: "storage_unavailable" };
-        return Response.json(body, { status: 503 });
-      }
-      const response = await transport(path, init);
-      return sent.length === 2 ? new Response("<html></html>", { status: 504 }) : response;
-    });
+  it("finds the reverse zones that a lost answer was about", async () => {
+    const { user, router } = await renderAs("admin", "/zones/new-reverse");
+    const sent = watchCreations((count) =>
+      count === 1 ? new Response("<html></html>", { status: 504 }) : undefined,
+    );
+    await fillReverse(user, "198.18.0.0/22");
     await user.click(await button("Create 4 zones"));
     await screen.findByText("It may have been done");
     await user.click(await button("Create 4 zones"));
-    await screen.findByText("Already there: 1.18.198.in-addr.arpa.");
-    expect(screen.getByText("Not created: 2.18.198.in-addr.arpa.")).toBeDefined();
-    await user.click(await button("Create 4 zones"));
-    await screen.findByText("3 zones created, 1 already there.");
-    expect(sent.join("")).toBe("0112" + "23");
+    await screen.findByText("The 4 zones were already there.");
+    expect(sent).toEqual([four, four]);
+    expect(router.state.location.search).toBe("?search=.arpa");
+  });
+
+  it("does not take the zones of another block for the ones of the lost answer", async () => {
+    const { user } = await renderAs("admin", "/zones/new-reverse");
+    const taken = { nameservers: ["ns1.example.net."], contact: "hostmaster.example.net." };
+    await api.createZones({ names: ["9.18.198.in-addr.arpa"], ...taken });
+    watchCreations((count) =>
+      count === 1 ? new Response("<html></html>", { status: 504 }) : undefined,
+    );
+    await fillReverse(user, "198.18.0.0/24");
+    await user.click(await button("Create zone"));
+    await screen.findByText("It may have been done");
+    await user.clear(await field("Block of addresses"));
+    await paste(user, await field("Block of addresses"), "198.18.9.0/24");
+    await user.click(await button("Create zone"));
+    await screen.findByText("Could not create the zone");
+    expect(screen.queryByText("The reverse zone was already there.")).toBeNull();
   });
 });
 
@@ -489,7 +478,7 @@ describe("accounts", () => {
     expect(screen.getByText("Enter the name of a zone.")).toBeDefined();
     await paste(user, await field("Give access to the zone"), "nothing.example");
     await user.click(await button("Give access"));
-    await screen.findByText("There is no zone nothing.example.");
+    await screen.findByText("There is no zone with this name, or the account was deleted.");
     await user.clear(await field("Give access to the zone"));
     await paste(user, await field("Give access to the zone"), "example.net");
     await user.click(await button("Give access"));

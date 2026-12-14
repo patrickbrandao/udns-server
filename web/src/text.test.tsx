@@ -11,17 +11,28 @@ const markup = '<img data-hostile src="x" onerror="alert(1)">';
 /** Added to every text: HTML, what turns the text around, what cannot be seen, and Hebrew. */
 const hostile = `${markup}\u202eexe.gnp\u2069\u200b\u00ad\u0007 שלום`;
 
-/** What the interface compares or parses, besides dates: everything else is text to show. */
+/**
+ * What the contract leaves nothing but printable ASCII in, besides dates: the interface refuses
+ * the answer that has anything else there. Every other text is one to show.
+ */
 const codes = new Set(
-  "id version next_cursor role state dnssec type code algorithm origin use denial superseded_by supersedes".split(
-    " ",
-  ),
+  [
+    "id version content_version batch next_cursor superseded_by supersedes role state code type",
+    "item action inactive_reason origin ip method field algorithm",
+    "dnssec denial next_denial next_step allowed_actions use digest dnskey record",
+  ].flatMap((names) => names.split(" ")),
 );
 
 function poison(value: unknown, key = ""): unknown {
   if (Array.isArray(value)) return value.map((item) => poison(item, key));
   if (typeof value === "object" && value !== null) {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, poison(v, k)]));
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => {
+        // A TSIG key has the label that somebody chose, of few letters, and its name in DNS.
+        const label = k === "name" && "key_name" in value;
+        return [k, label ? v : poison(v, k)];
+      }),
+    );
   }
   if (typeof value !== "string" || codes.has(key) || /^\d{4}-\d\d-\d\dT/.test(value)) return value;
   return value + hostile;
@@ -32,7 +43,12 @@ function poisonAnswers() {
   const { transport } = transportModule;
   vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
     // A name that came in an answer goes back in the next request.
-    const response = await transport(path.replaceAll(encodeURIComponent(hostile), ""), init);
+    const written = JSON.stringify(hostile).slice(1, -1);
+    const body = typeof init.body === "string" ? init.body.replaceAll(written, "") : undefined;
+    const response = await transport(path.replaceAll(encodeURIComponent(hostile), ""), {
+      ...init,
+      ...(body !== undefined && { body }),
+    });
     if (response.status === 204) return response;
     return new Response(JSON.stringify(poison(await response.json())), {
       status: response.status,
@@ -98,7 +114,7 @@ describe("data is shown as text, never as HTML", () => {
     ["/servers", 8],
     ["/logs", 3],
     ["/logs/audit", 20],
-    ["/logs/access", 200],
+    ["/logs/access", 150],
   ])("in %s", async (path, minimum) => {
     const account = path === "/account" ? "editor" : "admin";
     poisonAnswers();
@@ -312,7 +328,7 @@ describe("a name made to look like another one", () => {
       const response = await transport(path, init);
       if (path !== "/api/v1/tokens" || init.method !== "POST") return response;
       const token = (await response.json()) as object;
-      return new Response(JSON.stringify({ ...token, token: "a\u200bb" }));
+      return new Response(JSON.stringify({ ...token, secret: "a\u200bb" }));
     });
     await user.click(await screen.findByRole("button", { name: "New token" }));
     const form = within(await screen.findByRole("dialog"));

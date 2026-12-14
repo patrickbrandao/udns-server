@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { api, ApiError } from "../api/client";
 import * as transportModule from "../api/transport";
-import type { Change, Dnssec, RRset } from "../api/types";
+import type { Change, Dnssec, DnssecOptions, RRset } from "../api/types";
 import { scenario } from "./scenario";
 import { raw } from "../untrusted";
 import { simulation } from "./server";
@@ -11,6 +11,8 @@ const { transport } = transportModule;
 const { signal } = new AbortController();
 const fromInterface = { "X-UDNS-Request": "web" };
 const signIn = (username: string) => api.login(username, simulatedPassword);
+const changePassword = (password: string) =>
+  api.changePassword({ current_password: simulatedPassword, new_password: password });
 
 async function failure(promise: Promise<unknown>): Promise<ApiError> {
   try {
@@ -23,7 +25,7 @@ async function failure(promise: Promise<unknown>): Promise<ApiError> {
 }
 
 async function readSet(name: string, type: string): Promise<RRset> {
-  const page = await api.rrsets("example.net", { name, type }, null, signal);
+  const page = await api.rrsets("example.net", { search: name, type }, null, signal);
   const set = page.items.find((s) => raw(s.name) === raw(name));
   if (set === undefined) throw new Error(`no ${name} ${type}`);
   return set;
@@ -54,11 +56,11 @@ describe("session", () => {
   it("only lets a new account change its password", async () => {
     await signIn("newcomer");
     expect((await failure(api.zones("", null, signal))).code).toBe("password_change_required");
-    const reuse = await failure(api.changePassword(simulatedPassword, simulatedPassword));
+    const reuse = await failure(changePassword(simulatedPassword));
     expect(reuse.status).toBe(422);
-    await failure(api.changePassword(simulatedPassword, "the newcomer phrase"));
-    await failure(api.changePassword(simulatedPassword, "password1234"));
-    await api.changePassword(simulatedPassword, "a long phrase of mine");
+    await failure(changePassword("the newcomer phrase"));
+    await failure(changePassword("password1234"));
+    await changePassword("a long phrase of mine");
     expect((await api.zones("", null, signal)).items).toEqual([]);
   });
 });
@@ -106,11 +108,11 @@ describe("permissions", () => {
     const refused = [
       api.saveBatch("example.net", [put("www", "A", ["192.0.2.1"], set.version)]),
       api.restore("example.net", { scope: "batch", batch: "b1" }, "1"),
-      api.tsigKeys("example.net", signal),
-      api.users(signal),
-      api.servers(signal),
+      api.tsigKeys("example.net", null, signal),
+      api.users(null, signal),
+      api.servers(null, signal),
       api.audit("", null, signal),
-      api.setDebug(1),
+      api.serverSwitch("debug", signal),
     ];
     for (const request of refused) expect((await failure(request)).status).toBe(403);
   });
@@ -120,23 +122,24 @@ describe("permissions", () => {
     const zone = await api.zone("example.net", signal);
     const dnssec = await api.dnssec("example.net", signal);
     const refused = [
-      api.createZone({ name: "x.example", nameservers: ["ns1.example.net."], contact: "a.b." }),
+      api.createZones({ names: ["x.example"], nameservers: ["ns1.example.net."], contact: "a.b." }),
       api.deleteZone(zone),
       api.dnssecAction("example.net", "disable", dnssec.version),
-      api.setZoneQueryLog(zone, true, null),
+      api.setZoneQueryLog(zone, { enabled: true, hours: null }),
     ];
     for (const request of refused) expect((await failure(request)).status).toBe(403);
   });
 
   it("takes the contact of a new zone only as the name of the SOA record", async () => {
     await signIn("admin");
-    const zone = { name: "x.example", nameservers: ["ns1.example.net."] };
+    const zones = { names: ["x.example"], nameservers: ["ns1.example.net."] };
     for (const contact of ["a.b@example.net", "a..b.", "hostmaster.example.net"]) {
-      const refused = await failure(api.createZone({ ...zone, contact }));
+      const refused = await failure(api.createZones({ ...zones, contact }));
       expect(refused.status).toBe(422);
       expect(refused.problem.errors?.map((e) => e.field)).toEqual(["contact"]);
     }
-    expect((await api.createZone({ ...zone, contact: "a\\.b.example.net." })).name).toBe(zone.name);
+    const { items } = await api.createZones({ ...zones, contact: "a\\.b.example.net." });
+    expect(items.map((z) => z.name)).toEqual(zones.names);
   });
 
   it("does not let a token do more than its account", async () => {
@@ -149,7 +152,7 @@ describe("permissions", () => {
       expires_at: null,
     };
     expect((await failure(api.createToken({ ...token, zones: ["example.org"] }))).status).toBe(422);
-    expect((await api.createToken({ ...token, zones: ["example.net"] })).token).not.toBe("");
+    expect((await api.createToken({ ...token, zones: ["example.net"] })).secret).not.toBe("");
   });
 });
 
@@ -166,7 +169,7 @@ describe("batches", () => {
     const zone = await transport("/api/v1/zones/example.net/query-log", {
       method: "PUT",
       headers: fromInterface,
-      body: "{}",
+      body: JSON.stringify({ enabled: true, hours: null }),
     });
     expect(zone.status).toBe(403);
   });
@@ -242,11 +245,15 @@ describe("history", () => {
     const plan = await api.planRestore("example.net", instant, signal);
     expect(plan.changes.map((c) => c.name).sort()).toEqual(["new", "www"]);
     expect((await failure(api.restore("example.net", instant, "0"))).status).toBe(412);
-    await api.restore("example.net", { scope: "batch", batch: saved.id }, plan.version);
+    await api.restore(
+      "example.net",
+      { scope: "batch", batch: saved.batch ?? "" },
+      plan.content_version,
+    );
     expect((await readSet("www", "A")).records).toEqual(old.records);
     expect((await api.planRestore("example.net", instant, signal)).changes).toEqual([]);
 
-    const one = { scope: "rrset", batch: saved.id, name: "www", type: "A" } as const;
+    const one = { scope: "rrset", batch: saved.batch ?? "", name: "www", type: "A" } as const;
     expect((await api.planRestore("example.net", one, signal)).changes).toEqual([]);
     expect((await api.history("example.net", "new", null, signal)).items).toHaveLength(2);
     await failure(api.planRestore("example.net", { scope: "batch", batch: "none" }, signal));
@@ -256,8 +263,11 @@ describe("history", () => {
     await signIn("editor");
     const first = (await api.history("example.net", "", null, signal)).items.at(-1);
     const target = { scope: "batch", batch: first?.id ?? "" } as const;
-    const { version } = await api.planRestore("example.net", target, signal);
-    expect((await failure(api.restore("example.net", target, version))).status).toBe(422);
+    const plan = await api.planRestore("example.net", target, signal);
+    expect(plan.problems).not.toEqual([]);
+    expect((await failure(api.restore("example.net", target, plan.content_version))).status).toBe(
+      422,
+    );
   });
 });
 
@@ -266,7 +276,7 @@ describe("DNSSEC", () => {
     await signIn("admin");
     const name = "shop.example.com";
     let state: Dnssec = await api.dnssec(name, signal);
-    const act = async (...args: [Parameters<typeof api.dnssecAction>[1], { ds_ttl?: number }?]) => {
+    const act = async (...args: [Parameters<typeof api.dnssecAction>[1], DnssecOptions?]) => {
       state = await api.dnssecAction(name, args[0], state.version, args[1]);
       return state;
     };
@@ -280,18 +290,25 @@ describe("DNSSEC", () => {
     expect(await act("enable")).toMatchObject({ state: "awaiting_ds", denial: "nsec3" });
     expect((await act("confirm-ds")).state).toBe("active");
     const before = state.keys[0]?.key_tag;
-    expect(await act("roll-key")).toMatchObject({ state: "rolling", step: 2, can_cancel: true });
-    expect(await act("cancel")).toMatchObject({ state: "active", step: null });
+    expect(await act("roll-key")).toMatchObject({
+      state: "rolling",
+      next_step: "wait_zone_ttl",
+      allowed_actions: ["cancel"],
+    });
+    expect(await act("cancel")).toMatchObject({ state: "active", next_step: null });
     expect(state.keys.map((k) => k.key_tag)).toEqual([before]);
 
     await act("roll-key");
-    expect(await wait()).toMatchObject({ step: 3, wait_until: null });
-    expect(await act("confirm-ds", { ds_ttl: 3600 })).toMatchObject({ step: 4, can_cancel: false });
-    expect(await wait()).toMatchObject({ state: "active", step: null });
+    expect(await wait()).toMatchObject({ next_step: "replace_ds", wait_until: null });
+    expect(await act("confirm-ds", { ds_ttl: 3600 })).toMatchObject({
+      next_step: "wait_ds_ttl",
+      allowed_actions: [],
+    });
+    expect(await wait()).toMatchObject({ state: "active", next_step: null });
     expect(state.keys).toHaveLength(1);
     expect(state.keys[0]?.key_tag).not.toBe(before);
 
-    expect((await act("set-denial")).denial).toBe("nsec3");
+    expect((await act("set-denial", { denial: "nsec" })).denial).toBe("nsec");
     expect((await act("disable")).state).toBe("disabling");
     await act("confirm-ds-removed");
     expect(await wait()).toMatchObject({ state: "unsigned", keys: [], ds: [] });
@@ -313,16 +330,19 @@ describe("accounts and servers", () => {
 
   it("does not let a server retire itself", async () => {
     await signIn("admin");
-    const self = (await api.servers(signal)).items.find((s) => s.self);
+    const self = (await api.servers(null, signal)).items.find((s) => s.self);
     if (!self) throw new Error("no server");
     expect((await failure(api.retireServer(self))).code).toBe("own_server");
   });
 
   it("limits the debug mode to 72 hours", async () => {
     await signIn("admin");
-    expect((await failure(api.setDebug(73))).status).toBe(422);
-    expect((await api.setDebug(72)).until).not.toBeNull();
-    expect((await api.setDebug(null)).until).toBeNull();
+    const set = async (enabled: boolean, hours: number | null) =>
+      api.setServerSwitch("debug", await api.serverSwitch("debug", signal), { enabled, hours });
+    expect((await failure(set(true, 73))).status).toBe(422);
+    expect((await failure(set(true, null))).status).toBe(422);
+    expect(await set(true, 72)).toMatchObject({ enabled: true });
+    expect(await set(false, null)).toMatchObject({ enabled: false, until: null });
   });
 });
 

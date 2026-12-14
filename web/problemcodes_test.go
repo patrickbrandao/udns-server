@@ -2,23 +2,18 @@ package web
 
 import (
 	"encoding/json"
-	"flag"
 	"os"
 	"testing"
 )
 
-var updateProblemCodes = flag.Bool("update-problem-codes", false, "write src/api/problem-codes.json from the contract")
-
-// TestProblemCodes proves that the codes of errors that the interface knows are the ones of the
+// TestContractCodes proves that the codes of errors that the interface knows are the ones of the
 // contract, each with its status and with what became of the request: only some of them let a page
-// say that nothing was saved (src/api/client.ts). It reads the copy of openapi.yaml in JSON, which
-// is also there when the image is built. After a change to the contract:
+// say that nothing was saved (src/api/client.ts). After a change to the contract:
 //
-//	go test ./web -run TestProblemCodes -update-problem-codes
-func TestProblemCodes(t *testing.T) {
+//	go test ./web -run Contract -update-contract
+func TestContractCodes(t *testing.T) {
 	t.Parallel()
-	const file = "src/api/problem-codes.json"
-	data, err := os.ReadFile("../internal/api/openapi.json")
+	data, err := os.ReadFile(contractFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,17 +44,5 @@ func TestProblemCodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = append(want, '\n')
-	if *updateProblemCodes {
-		if err := os.WriteFile(file, want, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	got, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != string(want) {
-		t.Errorf("%s is not the list of the contract: run go test ./web -run TestProblemCodes -update-problem-codes", file)
-	}
+	compareGenerated(t, "problem-codes.json", string(want)+"\n")
 }

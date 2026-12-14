@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { api, ApiError, fieldError } from "../api/client";
-import type { Permission, User } from "../api/types";
+import type { Permission, User, ZoneRole } from "../api/types";
 import { useAction } from "../hooks/useAction";
 import { usePages } from "../hooks/usePages";
 import { useResource, type Resource } from "../hooks/useResource";
@@ -116,6 +116,7 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
           }
           value={email}
           onChange={setEmail}
+          error={fieldError(save.error, "email")}
         />
         <Checkbox
           label="Administrator"
@@ -147,6 +148,7 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
           <ChangeError
             title="Could not save the account"
             change={save}
+            known={fieldError(save.error, "email") !== undefined}
             advice="What you typed is kept. Save again: if it was already saved, the server refuses to do it twice, and you can compare."
           />
         )}
@@ -160,7 +162,6 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
   );
 }
 
-type ZoneRole = Permission["role"];
 const zoneRoles = [
   { value: "viewer", label: "Viewer: only reads" },
   { value: "editor", label: "Editor: changes records" },
@@ -168,15 +169,18 @@ const zoneRoles = [
 
 function Permissions({ username }: { username: Untrusted }) {
   const notify = useNotify();
-  const pages = usePages(`permissions/${keyOf(username)}`, (_, signal) =>
-    api.permissions(username, signal),
+  const pages = usePages(`permissions/${keyOf(username)}`, (cursor, signal) =>
+    api.permissions(username, cursor, signal),
   );
   const [zone, setZone] = useState("");
   const [role, setRole] = useState<ZoneRole>("viewer");
   const [empty, setEmpty] = useState(false);
   useUnsaved(zone.trim() === "" ? undefined : `The access to ${plain(zone.trim())}`);
 
+  /** Whether the last change was of a zone that is not on the list. */
+  const [adding, setAdding] = useState(false);
   const set = useAction(async (name: AnyText, next: ZoneRole, current: Permission | null) => {
+    setAdding(current === null);
     await api.setPermission(username, name, next, current);
     if (current === null) setZone("");
     notify(
@@ -195,8 +199,15 @@ function Permissions({ username }: { username: Untrusted }) {
     );
     pages.reload();
   });
-  const readZones = "The list above may be old: read it before you try again.";
-  const zoneProblem = empty ? "Enter the name of a zone." : fieldError(set.error, "zone");
+  const readZones = pages.hasMore
+    ? "The list above may be old, and does not have every zone: read it before you try again."
+    : "The list above may be old: read it before you try again.";
+  const noZone = adding && set.error instanceof ApiError && set.error.code === "not_found";
+  const zoneProblem = empty
+    ? "Enter the name of a zone."
+    : noZone
+      ? "There is no zone with this name, or the account was deleted."
+      : undefined;
 
   return (
     <section aria-labelledby="permissions">

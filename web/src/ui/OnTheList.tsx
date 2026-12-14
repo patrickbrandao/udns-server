@@ -1,6 +1,6 @@
 import { errorMessage } from "../api/client";
 import type { Pages } from "../hooks/usePages";
-import { raw, type Untrusted } from "../untrusted";
+import { raw, type AnyText } from "../untrusted";
 import { Data } from "./Data";
 import { Time } from "./Timestamp";
 
@@ -8,9 +8,9 @@ interface OnTheListProps {
   /** "token" or "key". */
   what: string;
   /** The name that was sent. */
-  name: string;
+  name: AnyText;
   /** The list, which is read again when the answer is lost. */
-  pages: Pages<{ name: Untrusted; created_at: string }>;
+  pages: Pages<{ name: AnyText; created_at: string }>;
 }
 
 /**

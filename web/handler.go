@@ -130,6 +130,16 @@ func Handler() http.Handler {
 	return h
 }
 
+// NewHandler is Handler with the interface of fsys, which is what `npm run build` writes: the
+// browser test serves one that is not in the binary.
+func NewHandler(fsys fs.FS) (http.Handler, error) {
+	h, err := newHandler(fsys)
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
 // newHandler reads every file of fsys into memory. fsys must have index.html at the root,
 // with the nonce marker (see splitIndex).
 func newHandler(fsys fs.FS) (*handler, error) {

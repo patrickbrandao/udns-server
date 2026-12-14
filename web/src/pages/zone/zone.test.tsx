@@ -9,6 +9,7 @@ import { simulatedPassword } from "../../mock/state";
 import { SessionContext } from "../../session/context";
 import { seriousViolations } from "../../test/axe";
 import { paste, renderAs } from "../../test/render";
+import * as untrustedModule from "../../untrusted";
 import { raw, type Trusted } from "../../untrusted";
 import { RestoreDialog } from "./RestoreDialog";
 
@@ -108,6 +109,129 @@ describe("records", () => {
     expect(await screen.findByText("1 change saved.")).toBeDefined();
   });
 
+  it("draws again only the row that is selected, as there may be thousands", async () => {
+    const { user } = await renderAs("admin", "/zones/big.example.net");
+    const first = await screen.findByRole("checkbox", { name: "Select host-001 A" });
+    const drawn = vi.spyOn(untrustedModule, "plain");
+    const names = () =>
+      new Set(drawn.mock.calls.flatMap(([name]) => /^host-\d+/.exec(raw(name) as never) ?? []));
+    await user.click(first);
+    await screen.findByText("1 selected");
+    expect([...names()]).toEqual(["host-001"]);
+    drawn.mockClear();
+    await user.click(await button("Delete host-002 A"));
+    await screen.findByText("1 pending change");
+    expect([...names()].filter((name) => name > "host-002")).toEqual([]);
+  });
+
+  describe("while a save is in progress", () => {
+    /** Holds the answer to each save, after the server made it, until the test releases it. */
+    function holdSaves() {
+      const { transport } = transportModule;
+      const sent: Trusted<Change>[][] = [];
+      let release = (): void => undefined;
+      vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+        const answer = await transport(path, init);
+        if (!path.endsWith("/batches")) return answer;
+        sent.push((JSON.parse(init.body as string) as { changes: Trusted<Change>[] }).changes);
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return answer;
+      });
+      const held = async (count: number) => {
+        await waitFor(() => {
+          expect(sent).toHaveLength(count);
+        });
+      };
+      return {
+        sent,
+        held,
+        release: () => {
+          release();
+        },
+      };
+    }
+    const changeTtl = async (user: Awaited<ReturnType<typeof renderAs>>["user"], ttl: string) => {
+      await user.click(await button("Edit www A"));
+      const dialog = await inDialog("Edit www A");
+      await user.clear(dialog.getByLabelText("TTL"));
+      await paste(user, dialog.getByLabelText("TTL"), ttl);
+      return dialog;
+    };
+    const add = "Add to pending changes";
+
+    it("keeps a change that was added meanwhile, and saves it next", async () => {
+      const { user } = await renderAs("editor", "/zones/example.net?name=www");
+      const saves = holdSaves();
+      await user.click((await changeTtl(user, "120")).getByRole("button", { name: add }));
+      await user.click(await button("Save changes"));
+      await saves.held(1);
+      await user.click(await button("Delete www AAAA"));
+      await screen.findByText("2 pending changes");
+      saves.release();
+      await screen.findByText("1 change saved.");
+      expect(screen.getByText("1 pending change")).toBeDefined();
+      expect(row("www AAAA").getByText("To be deleted")).toBeDefined();
+      expect(row("www A").queryByText("Changed")).toBeNull();
+      await user.click(await button("Save changes"));
+      await saves.held(2);
+      saves.release();
+      await waitFor(() => {
+        expect(screen.queryByText("1 pending change")).toBeNull();
+      });
+      expect(
+        saves.sent.map((changes) => changes.map((c) => `${c.op} ${c.name} ${c.type}`)),
+      ).toEqual([["put www A"], ["delete www AAAA"]]);
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: "Edit www AAAA" })).toBeNull();
+      });
+    });
+
+    it("keeps another value of the set that is being saved, without a conflict", async () => {
+      const { user } = await renderAs("editor", "/zones/example.net?name=www");
+      const saves = holdSaves();
+      await user.click((await changeTtl(user, "120")).getByRole("button", { name: add }));
+      await user.click(await button("Save changes"));
+      await saves.held(1);
+      await user.click((await changeTtl(user, "240")).getByRole("button", { name: add }));
+      saves.release();
+      await screen.findByText("1 change saved.");
+      expect(screen.getByText("1 pending change")).toBeDefined();
+      await user.click(await button("Save changes"));
+      await saves.held(2);
+      saves.release();
+      await waitFor(() => {
+        expect(screen.queryByText("1 pending change")).toBeNull();
+      });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      const { signal } = new AbortController();
+      const { items } = await api.rrsets("example.net", { search: "www", type: "A" }, null, signal);
+      expect(items[0]?.ttl).toBe(240);
+    });
+
+    it("keeps what is being typed in a form, which starts from what was saved", async () => {
+      const { user } = await renderAs("editor", "/zones/example.net?name=www");
+      const saves = holdSaves();
+      await user.click((await changeTtl(user, "120")).getByRole("button", { name: add }));
+      await user.click(await button("Save changes"));
+      await saves.held(1);
+      const form = await changeTtl(user, "240");
+      saves.release();
+      await screen.findByText("1 change saved.");
+      expect(form.getByLabelText("TTL").getAttribute("value")).toBe("240");
+      await user.click(form.getByRole("button", { name: add }));
+      await screen.findByText("1 pending change");
+      await user.click(await button("Save changes"));
+      await saves.held(2);
+      saves.release();
+      await waitFor(() => {
+        expect(screen.queryByText("1 pending change")).toBeNull();
+      });
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+  });
+
   /** Deletes www AAAA and gives www A another TTL, and saves them with the answer lost. */
   async function saveWithoutAnswer() {
     const { user, router } = await renderAs("editor", "/zones/example.net?name=www");
@@ -125,7 +249,7 @@ describe("records", () => {
   }
   const { signal } = new AbortController();
   const stored = async (type: string, name = "www") =>
-    (await api.rrsets("example.net", { name, type }, null, signal)).items[0];
+    (await api.rrsets("example.net", { search: name, type }, null, signal)).items[0];
   /** What somebody else saves meanwhile. */
   const interfere = async (type: string, ttl: number) => {
     const set = await stored(type);
@@ -320,10 +444,27 @@ describe("records", () => {
     await again.findByText(
       "Nothing was saved now, but the attempt before may have saved the changes",
     );
-    expect(again.getByText("The server could not read its database.")).toBeDefined();
+    expect(again.getByText(/^The server could not read its database\./)).toBeDefined();
     scenario.set({ responses: "normal" });
     await user.click(again.getByRole("button", { name: "Save 2 changes" }));
     await screen.findByText("They were already saved.");
+  });
+
+  it("finds what an earlier attempt saved also when the answer has only the first conflicts", async () => {
+    const { user, review } = await saveWithoutAnswer();
+    const { transport } = transportModule;
+    const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (response.status !== 412) return response;
+      const body = (await response.json()) as { conflicts: unknown[] };
+      expect(body.conflicts).toHaveLength(2);
+      return Response.json({ ...body, conflicts: body.conflicts.slice(0, 1) }, response);
+    });
+    await user.click(review.getByRole("button", { name: "Save 2 changes" }));
+    const again = await review.findByRole("button", { name: "Save 1 change" });
+    spy.mockRestore();
+    await user.click(again);
+    await screen.findByText("The change was already saved.");
   });
 
   it("knows its own SOA record, where the server writes another serial", async () => {
@@ -467,7 +608,8 @@ describe("records", () => {
     await waitFor(() => {
       expect(sent).toHaveLength(1);
     });
-    const [record = ""] = sent[0]?.records ?? [];
+    const [change] = sent;
+    const [record = ""] = change?.op === "put" ? change.records : [];
     expect(record.split(" ")[1]).toBe(stored);
     expect(record).toContain(" 1234 ");
   });
@@ -678,7 +820,7 @@ describe("DNSSEC", () => {
     const dialog = await inDialog();
     scenario.set({ responses: "failing" });
     await user.click(dialog.getByRole("button", { name: "Sign the zone" }));
-    await dialog.findByText("The server could not read its database.");
+    await dialog.findByText(/^The server could not read its database\./);
     scenario.set({ responses: "normal" });
     await user.click(dialog.getByRole("button", { name: "Sign the zone" }));
     expect(await screen.findByText("Signed, waiting for the DS at the registrar")).toBeDefined();
@@ -726,13 +868,15 @@ describe("history", () => {
       { scope: "batch", batch: batch.id },
       { scope: "rrset", batch: batch.id, name: raw("www"), type: "A" },
       { scope: "rrset", batch: batch.id, name: raw("www"), type: "AAAA" },
+      { scope: "rrset", batch: batch.id, name: raw("www"), type: "AAAA", value: "after" },
       { scope: "rrset", batch: batch.id, name: raw("w\u200bww"), type: "AAAA" },
       { scope: "rrset", batch: "other", name: raw("w\u200bww"), type: "AAAA" },
     ];
     const asked: unknown[] = [];
     vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
-      if (path.endsWith("/restore")) asked.push(JSON.parse(init.body as string));
-      return Promise.resolve(Response.json({ changes: [], version: "1" }));
+      if (path.endsWith("/restore?dry_run=true")) asked.push(JSON.parse(init.body as string));
+      const plan = { batch: null, changes: [], problems: [], warnings: [], content_version: "1" };
+      return Promise.resolve(Response.json(plan));
     });
     const session = { account: null, error: undefined, epoch: 0, expired: false };
     const actions = { setAccount: vi.fn(), refresh: vi.fn(), retry: vi.fn() };
@@ -757,34 +901,81 @@ describe("history", () => {
     for (const target of targets) {
       rerender(draw(target));
       await waitFor(() => {
-        expect(asked.at(-1)).toEqual({ ...target, dry_run: true });
+        expect(asked.at(-1)).toEqual(target);
       });
     }
     expect(asked).toHaveLength(targets.length);
   });
 
-  it("refuses to restore what makes the zone invalid, and compares again", async () => {
+  it("does not offer to restore what makes the zone invalid, and says why", async () => {
     const { user } = await renderAs("editor", "/zones/example.net/history");
     const undo = await screen.findAllByRole("button", { name: /^Undo this batch/ });
     await user.click(undo.at(-1) as Element);
     const dialog = await inDialog("Undo a batch");
-    await user.click(await dialog.findByRole("button", { name: "Restore 2 sets" }));
-    expect(await dialog.findByText("Nothing was restored")).toBeDefined();
-    await user.click(dialog.getByRole("button", { name: "Compare again" }));
-    await waitFor(() => {
-      expect(dialog.queryByText("Nothing was restored")).toBeNull();
-    });
+    await dialog.findByText("The zone would not be valid with these values");
+    expect(dialog.getAllByText("A zone needs its SOA record.")).toHaveLength(1);
+    const restore = dialog.getByRole<HTMLButtonElement>("button", { name: "Restore 2 sets" });
+    expect(restore.disabled).toBe(true);
   });
 
-  it("only lets a reader compare, and marks what another server won", async () => {
+  it("compares again when the zone changed after the comparison", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net/history");
+    const [show] = await screen.findAllByRole("button", { name: /^Show \d+ change/ });
+    await user.click(show as Element);
+    await user.click(await button(/^Restore the previous value of www A/));
+    const dialog = await inDialog("Restore a record set");
+    const restore = await dialog.findByRole("button", { name: "Restore 1 set" });
+    const { signal } = new AbortController();
+    const { items } = await api.rrsets("example.net", { search: "www", type: "A" }, null, signal);
+    const [set] = items;
+    await api.saveBatch("example.net", [
+      {
+        op: "put",
+        name: raw("www"),
+        type: "A",
+        version: set?.version ?? null,
+        ttl: 77,
+        records: [raw("192.0.2.77")],
+      },
+    ]);
+    await user.click(restore);
+    await dialog.findByText("Nothing was restored");
+    await user.click(dialog.getByRole("button", { name: "Compare again" }));
+    await dialog.findByText("192.0.2.77");
+    expect(dialog.queryByText("Nothing was restored")).toBeNull();
+    await user.click(dialog.getByRole("button", { name: "Restore 1 set" }));
+    await screen.findByText("Restored as a new change.");
+  });
+
+  it("only shows to a reader, and marks what another server won", async () => {
     const { user } = await renderAs("viewer", "/zones/example.net/history");
     await user.type(await screen.findByLabelText("Changes to the name"), "api");
     await screen.findByText("3 in total.");
     expect(screen.getByText("Not applied")).toBeDefined();
-    expect(screen.queryByRole("button", { name: /Undo|Restore/ })).toBeNull();
-    await user.click((await screen.findAllByRole("button", { name: /^Compare/ }))[0] as Element);
-    const dialog = await inDialog();
-    expect(dialog.queryByRole("button", { name: /^Restore/ })).toBeNull();
+    // The API asks for an editor, also to compare.
+    expect(screen.queryByRole("button", { name: /Undo|Restore|Compare/ })).toBeNull();
+  });
+
+  it("brings back the value that lost to another one", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net/history");
+    await user.type(await screen.findByLabelText("Changes to the name"), "api");
+    await screen.findByText("3 in total.");
+    const { transport } = transportModule;
+    const asked: unknown[] = [];
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (path.includes("/restore")) asked.push(JSON.parse(init.body as string));
+      return transport(path, init);
+    });
+    for (const show of screen.getAllByRole("button", { name: /^Show \d+ change/ })) {
+      await user.click(show);
+    }
+    await user.click(await button(/^Restore the value of api .+ that was not applied on/));
+    const dialog = await inDialog("Restore a record set");
+    await dialog.findByText(/the value that was not applied on/);
+    await waitFor(() => {
+      expect(dialog.getAllByRole("listitem").length).toBeGreaterThan(0);
+    });
+    expect(asked).toMatchObject([{ scope: "rrset", name: "api", value: "after" }]);
   });
 });
 
@@ -815,7 +1006,7 @@ describe("what is read after an attempt without an answer", () => {
     const restore = () => dialog.findByRole("button", { name: "Restore 1 set" });
     const { transport } = transportModule;
     const spy = vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
-      const dry = typeof init.body === "string" && init.body.includes("dry_run");
+      const dry = path.endsWith("?dry_run=true");
       if (init.method === "GET" || dry) return transport(path, init);
       return Promise.reject(new TypeError("Failed to fetch"));
     });
@@ -842,10 +1033,10 @@ describe("TSIG keys", () => {
     await form.findByText("Enter a name.");
     await paste(user, form.getByLabelText("Name"), "web2");
     await user.selectOptions(form.getByLabelText("Algorithm"), "hmac-sha512");
-    await paste(user, form.getByLabelText("At or below the name"), "web2");
+    await paste(user, form.getByLabelText("At or below the name"), "web2.example.net");
     await user.click(form.getByRole("button", { name: "Create key" }));
-    const secret = await inDialog("Key web2 created");
-    expect(secret.getByText(/^simulated-/)).toBeDefined();
+    const secret = await inDialog("Key web2.example.net created");
+    expect(secret.getByRole("button", { name: "Copy secret" })).toBeDefined();
     await user.click(secret.getByRole("button", { name: "I have copied it" }));
     await waitFor(() => {
       expect(document.activeElement).toBe(screen.getByRole("button", { name: "New key" }));

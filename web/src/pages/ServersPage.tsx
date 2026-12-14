@@ -21,10 +21,16 @@ const states: Record<SyncState, { tone: Tone; label: string }> = {
   isolated: { tone: "danger", label: "Isolated" },
 };
 
+function StateBadge({ server: { self, connected, state } }: { server: Server }) {
+  if (!self && !connected) return <Badge tone="danger">Not connected</Badge>;
+  if (state === null) return <Badge tone="neutral">State unknown</Badge>;
+  return <Badge tone={states[state].tone}>{states[state].label}</Badge>;
+}
+
 /** Every server of the group as this one sees it: state, delay, connection and warnings. */
 export function ServersPage() {
   const notify = useNotify();
-  const pages = usePages("servers", (_, signal) => api.servers(signal));
+  const pages = usePages("servers", (cursor, signal) => api.servers(cursor, signal));
   const [retiring, setRetiring] = useState<Server>();
   const self = pages.items?.find((s) => s.self);
   return (
@@ -51,11 +57,7 @@ export function ServersPage() {
                     <Data value={server.name} />
                     {server.self && <span className="muted"> (this server)</span>}
                   </h2>
-                  {server.self || server.connected ? (
-                    <Badge tone={states[server.state].tone}>{states[server.state].label}</Badge>
-                  ) : (
-                    <Badge tone="danger">Not connected</Badge>
-                  )}
+                  <StateBadge server={server} />
                 </div>
                 <dl className="pairs">
                   <div>
@@ -81,7 +83,7 @@ export function ServersPage() {
                       </div>
                       <div>
                         <dt>Batches waiting for it</dt>
-                        <dd>{server.pending}</dd>
+                        <dd>{server.pending_batches}</dd>
                       </div>
                       <div>
                         <dt>Last confirmation</dt>
@@ -111,7 +113,7 @@ export function ServersPage() {
                 {server.warnings.map((warning, i) => (
                   <Notice key={i} tone="warning">
                     <p>
-                      <Data sentence value={warning} />
+                      <Data sentence value={warning.detail} />
                     </p>
                   </Notice>
                 ))}

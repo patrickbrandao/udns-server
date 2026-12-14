@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { memo, useCallback, useState } from "react";
 import { useSearchParams } from "react-router";
 import { api, ApiError, mayBeDone } from "../../api/client";
-import type { RRset } from "../../api/types";
+import type { Conflict, RRset } from "../../api/types";
 import { displayName } from "../../dns/names";
 import { describeTtl, recordTypes, ttlError } from "../../dns/records";
 import { useAction } from "../../hooks/useAction";
@@ -21,7 +21,7 @@ import { useUnsaved } from "../../ui/unsaved";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { keyOf, plain, raw, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
-import { draftKey, isThere, toChange, type Draft } from "./drafts";
+import { draftKey, isThere, setAfter, toChange, type Draft } from "./drafts";
 import { RecordDialog } from "./RecordDialog";
 import { ChangeBadge, openConflict, reactivated, ReviewDialog } from "./ReviewDialog";
 
@@ -29,6 +29,21 @@ import { ChangeBadge, openConflict, reactivated, ReviewDialog } from "./ReviewDi
 function canDelete(set: { name: Untrusted; type: string }): boolean {
   return !(raw(set.name) === raw("@") && (set.type === "SOA" || set.type === "NS"));
 }
+
+/** Where the edition of a set starts. */
+const unchanged = (set: RRset): Draft => ({
+  name: set.name,
+  type: set.type,
+  base: set,
+  value: { ttl: set.ttl, records: set.records },
+});
+
+const deletion = (set: RRset, draft: Draft | undefined): Draft => ({
+  name: set.name,
+  type: set.type,
+  base: draft?.base ?? set,
+  value: null,
+});
 
 /** Records of a zone, with filters. Changes wait on the screen and are saved as one batch. */
 export function RecordsPage() {
@@ -40,7 +55,7 @@ export function RecordsPage() {
   const inactive = params.get("inactive") === "true";
   const pages = usePages(
     `rrsets/${keyOf(zone.name)}/${type}/${String(inactive)}/${name}`,
-    (cursor, signal) => api.rrsets(zone.name, { name, type, inactive }, cursor, signal),
+    (cursor, signal) => api.rrsets(zone.name, { search: name, type, inactive }, cursor, signal),
   );
 
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -48,10 +63,12 @@ export function RecordsPage() {
   const [reviewing, setReviewing] = useState(false);
   const [bulkTtl, setBulkTtl] = useState(false);
 
-  const saved = (text: string) => {
-    drafts.clear();
+  /** Ends a save. What was added while it was in progress was not sent, and stays. */
+  const saved = (sent: Draft[], after: (draft: Draft) => RRset | null, text: string) => {
+    const keys = sent.map(draftKey);
+    drafts.settle(sent, after);
     setReviewing(false);
-    setSelected(new Set());
+    setSelected((previous) => new Set([...previous].filter((key) => !keys.includes(key))));
     notify(text);
     pages.reload();
     reload();
@@ -59,34 +76,45 @@ export function RecordsPage() {
   const save = useAction(async () => {
     const sent = drafts.list;
     const keys = sent.map(draftKey);
+    let result;
     try {
-      await api.saveBatch(zone.name, sent.map(toChange));
+      result = await api.saveBatch(zone.name, sent.map(toChange));
     } catch (error) {
       const conflicts = error instanceof ApiError ? (error.problem.conflicts ?? []) : [];
+      const conflictOf = (draft: Draft): Conflict | undefined =>
+        conflicts.find((c) => draftKey(c) === draftKey(draft));
+      const current = (draft: Draft) => conflictOf(draft)?.current ?? null;
       // The versions say that the sets changed. The ones with the value that was sent before,
       // without an answer, are not in conflict with anybody: there is nothing left to save.
-      const there = sent.filter((draft) => {
-        if (!drafts.unsure.has(draftKey(draft))) return false;
-        const conflict = conflicts.find((c) => draftKey(c) === draftKey(draft));
-        return conflict !== undefined && isThere(conflict.current, draft);
-      });
+      const there = sent.filter(
+        (draft) =>
+          drafts.unsure.has(draftKey(draft)) &&
+          conflictOf(draft) !== undefined &&
+          isThere(current(draft), draft),
+      );
       if (there.length > 0 && there.length === sent.length) {
-        saved(there.length === 1 ? "The change was already saved." : "They were already saved.");
+        const text =
+          there.length === 1 ? "The change was already saved." : "They were already saved.";
+        saved(sent, current, text);
         return;
       }
-      drafts.remove(...there.map(draftKey));
+      if (there.length > 0) drafts.settle(there, current);
       const unsure = keys.some((key) => drafts.unsure.has(key));
       drafts.setFailure({ error, keys, unsure, there: there.length });
       setReviewing(true);
-      if (conflicts.length > 0) drafts.setUnsure([]);
-      else if (mayBeDone(error)) {
+      if (conflicts.length > 0) {
+        // A batch is saved whole: if one of them is there, so is what the answer has no room for.
+        const rest = keys.filter((key) => !conflicts.some((c) => draftKey(c) === key));
+        drafts.setUnsure(there.length > 0 ? rest.filter((key) => drafts.unsure.has(key)) : []);
+      } else if (mayBeDone(error)) {
         drafts.setUnsure(keys);
         // The list behind the review shows what there is. The changes keep the version they had.
         pages.reload();
       }
       return;
     }
-    saved(sent.length === 1 ? "1 change saved." : `${String(sent.length)} changes saved.`);
+    const text = sent.length === 1 ? "1 change saved." : `${String(sent.length)} changes saved.`;
+    saved(sent, (draft) => setAfter(draft, result), text);
   });
 
   const setFilter = (key: string, value: string) => {
@@ -101,19 +129,19 @@ export function RecordsPage() {
     );
   };
 
-  const draftOf = (set: RRset): Draft =>
-    drafts.get(draftKey(set)) ?? {
-      name: set.name,
-      type: set.type,
-      base: set,
-      value: { ttl: set.ttl, records: set.records },
-    };
-  const remove = (set: RRset): Draft => ({
-    name: set.name,
-    type: set.type,
-    base: drafts.get(draftKey(set))?.base ?? set,
-    value: null,
-  });
+  const { get, put, remove } = drafts;
+  // The rows are drawn again only when something of them changes: there may be thousands.
+  const select = useCallback((key: string, on: boolean) => {
+    setSelected((previous) => {
+      const next = new Set(previous);
+      if (on) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+  const edit = useCallback((draft: Draft) => {
+    setEditing({ draft });
+  }, []);
 
   const items = pages.items ?? [];
   const added = drafts.list.filter((d) => d.base === null);
@@ -137,9 +165,9 @@ export function RecordsPage() {
               setFilter("type", value);
             }}
           />
-          {(zone.inactive > 0 || inactive) && (
+          {(zone.inactive_rrset_count > 0 || inactive) && (
             <Checkbox
-              label={`Only inactive (${String(zone.inactive)})`}
+              label={`Only inactive (${String(zone.inactive_rrset_count)})`}
               checked={inactive}
               onChange={(checked) => {
                 setFilter("inactive", checked ? "true" : "");
@@ -218,7 +246,7 @@ export function RecordsPage() {
             small
             look="danger"
             onPress={() => {
-              drafts.put(...chosen.filter(canDelete).map(remove));
+              put(...chosen.filter(canDelete).map((set) => deletion(set, get(draftKey(set)))));
               setSelected(new Set());
             }}
           >
@@ -255,106 +283,19 @@ export function RecordsPage() {
           >
             {sets.map((set) => {
               const key = draftKey(set);
-              const draft = drafts.get(key);
-              const label = `${plain(set.name)} ${set.type}`;
               return (
-                <Row
+                <SetRow
                   key={key}
-                  mark={
-                    draft ? (draft.value ? "changed" : "deleted") : set.active ? "" : "inactive"
-                  }
-                >
-                  {canEdit && (
-                    <Cell className="cell-check">
-                      <input
-                        type="checkbox"
-                        aria-label={`Select ${label}`}
-                        checked={selected.has(key)}
-                        onChange={(e) => {
-                          const next = new Set(selected);
-                          if (e.target.checked) next.add(key);
-                          else next.delete(key);
-                          setSelected(next);
-                        }}
-                      />
-                    </Cell>
-                  )}
-                  <HeaderCell className="code">
-                    <span title={plain(displayName(set.name, zone.name))}>
-                      <Data value={set.name} />
-                    </span>
-                  </HeaderCell>
-                  <Cell label="Type" className="code cell-short">
-                    {set.type}
-                  </Cell>
-                  <Cell label="TTL" className="code cell-short">
-                    <span title={describeTtl(set.ttl)}>{draft?.value?.ttl ?? set.ttl}</span>
-                  </Cell>
-                  <Cell label="Records">
-                    {draft?.value ? (
-                      <Diff before={draft.base} after={draft.value} />
-                    ) : (
-                      <RecordList records={set.records} />
-                    )}
-                    {!set.active && (
-                      <p className="row-note">
-                        <Badge tone="warning">Inactive</Badge> Not answered:{" "}
-                        {set.superseded_by.join(", ")} at this name was saved later, and a CNAME
-                        cannot live with other types.
-                      </p>
-                    )}
-                    {set.supersedes.length > 0 && !draft && (
-                      <p className="row-note">
-                        Keeps {set.supersedes.join(", ")} at this name inactive.
-                      </p>
-                    )}
-                    {draft && (
-                      <p className="row-note">
-                        <ChangeBadge draft={draft} />
-                        {reactivated(draft).length > 0 &&
-                          ` Active again after it: ${reactivated(draft).join(", ")}.`}
-                      </p>
-                    )}
-                  </Cell>
-                  {canEdit && (
-                    <Cell className="cell-actions">
-                      {draft?.value !== null && (
-                        <Button
-                          small
-                          aria-label={`Edit ${label}`}
-                          onPress={() => {
-                            setEditing({ draft: draftOf(set) });
-                          }}
-                        >
-                          Edit
-                        </Button>
-                      )}
-                      {draft ? (
-                        <Button
-                          small
-                          aria-label={`Undo the change to ${label}`}
-                          onPress={() => {
-                            drafts.remove(key);
-                          }}
-                        >
-                          Undo
-                        </Button>
-                      ) : (
-                        canDelete(set) && (
-                          <Button
-                            small
-                            aria-label={`Delete ${label}`}
-                            onPress={() => {
-                              drafts.put(remove(set));
-                            }}
-                          >
-                            Delete
-                          </Button>
-                        )
-                      )}
-                    </Cell>
-                  )}
-                </Row>
+                  set={set}
+                  zone={zone.name}
+                  draft={get(key)}
+                  selected={selected.has(key)}
+                  canEdit={canEdit}
+                  onSelect={select}
+                  onEdit={edit}
+                  onPut={put}
+                  onUndo={remove}
+                />
               );
             })}
           </Table>
@@ -424,9 +365,10 @@ export function RecordsPage() {
             setBulkTtl(false);
           }}
           onApply={(ttl) => {
-            drafts.put(
+            put(
               ...chosen
-                .map(draftOf)
+                .filter((set) => set.editable)
+                .map((set) => get(draftKey(set)) ?? unchanged(set))
                 .flatMap((d) => (d.value ? [{ ...d, value: { ...d.value, ttl } }] : [])),
             );
             setSelected(new Set());
@@ -436,6 +378,118 @@ export function RecordsPage() {
       )}
     </>
   );
+}
+
+interface SetRowProps {
+  set: RRset;
+  zone: Untrusted;
+  /** The change to it that was not saved yet. */
+  draft: Draft | undefined;
+  selected: boolean;
+  canEdit: boolean;
+  onSelect: (key: string, on: boolean) => void;
+  onEdit: (draft: Draft) => void;
+  onPut: (draft: Draft) => void;
+  onUndo: (key: string) => void;
+}
+
+const SetRow = memo(function SetRow(props: SetRowProps) {
+  const { set, zone, draft, selected, canEdit, onSelect, onEdit, onPut, onUndo } = props;
+  const key = draftKey(set);
+  const label = `${plain(set.name)} ${set.type}`;
+  return (
+    <Row mark={draft ? (draft.value ? "changed" : "deleted") : set.active ? "" : "inactive"}>
+      {canEdit && (
+        <Cell className="cell-check">
+          <input
+            type="checkbox"
+            aria-label={`Select ${label}`}
+            checked={selected}
+            onChange={(e) => {
+              onSelect(key, e.target.checked);
+            }}
+          />
+        </Cell>
+      )}
+      <HeaderCell className="code">
+        <span title={plain(displayName(set.name, zone))}>
+          <Data value={set.name} />
+        </span>
+      </HeaderCell>
+      <Cell label="Type" className="code cell-short">
+        {set.type}
+      </Cell>
+      <Cell label="TTL" className="code cell-short">
+        <span title={describeTtl(set.ttl)}>{draft?.value?.ttl ?? set.ttl}</span>
+      </Cell>
+      <Cell label="Records">
+        {draft?.value ? (
+          <Diff before={draft.base} after={draft.value} />
+        ) : (
+          <RecordList records={set.records} />
+        )}
+        {!set.active && (
+          <p className="row-note">
+            <Badge tone="warning">Inactive</Badge> {whyInactive(set)}
+          </p>
+        )}
+        {set.supersedes.length > 0 && !draft && (
+          <p className="row-note">Keeps {set.supersedes.join(", ")} at this name inactive.</p>
+        )}
+        {draft && (
+          <p className="row-note">
+            <ChangeBadge draft={draft} />
+            {reactivated(draft).length > 0 &&
+              ` Active again after it: ${reactivated(draft).join(", ")}.`}
+          </p>
+        )}
+      </Cell>
+      {canEdit && (
+        <Cell className="cell-actions">
+          {set.editable && draft?.value !== null && (
+            <Button
+              small
+              aria-label={`Edit ${label}`}
+              onPress={() => {
+                onEdit(draft ?? unchanged(set));
+              }}
+            >
+              Edit
+            </Button>
+          )}
+          {draft ? (
+            <Button
+              small
+              aria-label={`Undo the change to ${label}`}
+              onPress={() => {
+                onUndo(key);
+              }}
+            >
+              Undo
+            </Button>
+          ) : (
+            canDelete(set) && (
+              <Button
+                small
+                aria-label={`Delete ${label}`}
+                onPress={() => {
+                  onPut(deletion(set, undefined));
+                }}
+              >
+                Delete
+              </Button>
+            )
+          )}
+        </Cell>
+      )}
+    </Row>
+  );
+});
+
+function whyInactive({ inactive_reason, superseded_by }: RRset): string {
+  return inactive_reason === "not_accepted"
+    ? "Not answered: it came from a server of another version, and this one does not know how to use it."
+    : `Not answered: ${superseded_by.join(", ")} at this name was saved later, and a CNAME cannot live with other types.`;
 }
 
 const shown = 6;

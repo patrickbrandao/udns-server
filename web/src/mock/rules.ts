@@ -1,20 +1,21 @@
-import type { Change, ProblemItem } from "./shapes";
+import type { Change, Finding } from "./shapes";
 import { absolute, nameError, relative } from "../dns/names";
 import { checkValues, parseRecord, recordTypes, ttlError } from "../dns/records";
 import { setKey, viewSet, type StoredZone } from "./state";
 
 const editable = new Set(recordTypes.map((t) => t.type));
 
-function checkChange(zone: string, change: Change, index: number): ProblemItem[] {
-  const at = (field: string, detail: string): ProblemItem => ({ index, field, detail });
+function checkChange(zone: string, change: Change, index: number): Finding[] {
+  const { name, type } = change;
+  const at = (field: string, detail: string): Finding => ({ index, field, name, type, detail });
   if (!editable.has(change.type)) return [at("type", `${change.type} cannot be edited.`)];
-  const problems: ProblemItem[] = [];
+  const problems: Finding[] = [];
   const badName = change.name === "@" ? undefined : nameError(change.name, { wildcard: true });
   if (badName !== undefined) problems.push(at("name", badName));
   if (change.op === "delete") return problems;
-  const badTtl = ttlError(String(change.ttl ?? ""));
+  const badTtl = ttlError(String(change.ttl ?? 3600));
   if (badTtl !== undefined) problems.push(at("ttl", badTtl));
-  const records = change.records ?? [];
+  const { records } = change;
   if (records.length === 0) problems.push(at("records", "A record set has at least one record."));
   if (new Set(records).size !== records.length) {
     problems.push(at("records", "The same record appears twice."));
@@ -31,7 +32,7 @@ function checkChange(zone: string, change: Change, index: number): ProblemItem[]
 }
 
 /** Applies the zone rules of specs/005 to the zone that would result from the changes. */
-export function checkZone(zone: StoredZone, changes: Change[]): ProblemItem[] {
+export function checkZone(zone: StoredZone, changes: Change[]): Finding[] {
   const problems = changes.flatMap((change, i) => checkChange(zone.name, change, i));
   if (problems.length > 0) return problems;
 
@@ -56,49 +57,48 @@ export function checkZone(zone: StoredZone, changes: Change[]): ProblemItem[] {
       active.set(key, {
         name: change.name,
         type: change.type,
-        records: change.records ?? [],
+        records: change.records,
         index,
       });
     }
   }
-  const whole = (detail: string): ProblemItem => ({
-    index: changes.findIndex((c) => c.op === "delete" && c.name === "@"),
-    field: null,
-    detail,
-  });
-  if (!active.has(setKey("@", "SOA"))) problems.push(whole("A zone needs its SOA record."));
+  const missing = (type: string, detail: string): Finding => {
+    const index = changes.findIndex((c) => c.op === "delete" && c.name === "@" && c.type === type);
+    return { index: index < 0 ? null : index, field: null, name: "@", type, detail };
+  };
+  if (!active.has(setKey("@", "SOA"))) {
+    problems.push(missing("SOA", "A zone needs its SOA record."));
+  }
   if (!active.has(setKey("@", "NS"))) {
-    problems.push(whole("A zone needs at least one NS record at its own name."));
+    problems.push(missing("NS", "A zone needs at least one NS record at its own name."));
   }
   const aliases = new Set(
     [...active.values()].filter((s) => s.type === "CNAME").map((s) => s.name),
   );
   for (const set of active.values()) {
+    const { name, type } = set;
+    const at = (index: number | undefined, field: string, detail: string): Finding => ({
+      index: index === undefined || index < 0 ? null : index,
+      field,
+      name,
+      type,
+      detail,
+    });
     const touched = [...active.values()].filter((s) => s.name === set.name && s.index >= 0);
     if (set.type === "CNAME" && set.name === "@") {
-      problems.push({
-        index: set.index,
-        field: "type",
-        detail: "A CNAME is not allowed at the name of the zone.",
-      });
+      problems.push(at(set.index, "type", "A CNAME is not allowed at the name of the zone."));
     }
     if (set.type !== "CNAME" && aliases.has(set.name) && touched.length > 0) {
-      problems.push({
-        index: touched[0]?.index ?? null,
-        field: "type",
-        detail: `"${set.name}" cannot have CNAME and ${set.type} at the same time.`,
-      });
+      const detail = `"${name}" cannot have CNAME and ${type} at the same time.`;
+      problems.push(at(touched[0]?.index, "type", detail));
     }
     if (["MX", "NS", "SRV"].includes(set.type) && set.index >= 0) {
       for (const record of set.records) {
         const target = record.split(" ").at(-1) ?? "";
-        const name = relative(absolute(target, zone.name), zone.name);
-        if (name !== undefined && aliases.has(name)) {
-          problems.push({
-            index: set.index,
-            field: "records",
-            detail: `${target} is a CNAME, and ${set.type} cannot point to one.`,
-          });
+        const inside = relative(absolute(target, zone.name), zone.name);
+        if (inside !== undefined && aliases.has(inside)) {
+          const detail = `${target} is a CNAME, and ${type} cannot point to one.`;
+          problems.push(at(set.index, "records", detail));
         }
       }
     }

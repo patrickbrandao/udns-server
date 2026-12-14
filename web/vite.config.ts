@@ -1,18 +1,33 @@
 import react from "@vitejs/plugin-react";
+import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 
-export default defineConfig({
-  plugins: [react()],
+/** Opens the page with simulated data, in place of the one that asks the server. */
+const simulatedEntry: Plugin = {
+  name: "simulated-entry",
+  transformIndexHtml: {
+    order: "pre",
+    handler: (html) => {
+      const page = html.replace("/src/main.tsx", "/src/simulated.tsx");
+      if (page === html) throw new Error("index.html does not load /src/main.tsx");
+      return page;
+    },
+  },
+};
+
+export default defineConfig(({ mode }) => ({
+  plugins: [react(), ...(mode === "simulated" ? [simulatedEntry] : [])],
   base: "/",
   build: {
-    outDir: "dist",
+    // The Go package web/ embeds dist/, and only it: the simulated data never goes there.
+    outDir: mode === "simulated" ? "node_modules/.cache/simulated" : "dist",
     emptyOutDir: true,
     // Assets are always separate files: the content security policy does not allow data: URLs.
     assetsInlineLimit: 0,
     sourcemap: false,
   },
   server: {
-    // During development, API calls go to a local server.
+    // Outside the mode "simulated", the calls of the API go to a local server.
     proxy: {
       "/api": "http://127.0.0.1:2080",
     },
@@ -29,7 +44,13 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       include: ["src/**/*.{ts,tsx}"],
-      exclude: ["src/**/*.test.{ts,tsx}", "src/test/**", "src/main.tsx", "src/vite-env.d.ts"],
+      exclude: [
+        "src/**/*.test.{ts,tsx}",
+        "src/test/**",
+        "src/main.tsx",
+        "src/simulated.tsx",
+        "src/vite-env.d.ts",
+      ],
       reporter: ["text", "html", "json-summary"],
       reportsDirectory: "coverage",
       thresholds: {
@@ -40,4 +61,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

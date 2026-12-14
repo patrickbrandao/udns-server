@@ -3,32 +3,52 @@ import type { Transport } from "../api/transport";
 import type {
   Account,
   Change,
+  CreatedToken,
+  CreatedTsigKey,
+  CreatedZones,
+  Credentials,
   DnssecAction,
+  DnssecOptions,
   Dnssec,
+  EditResult,
+  Finding,
   HistoryChange,
+  NewBatch,
   NewToken,
   NewTsigKey,
-  NewZone,
+  NewUser,
+  NewZones,
+  Origin,
   Page,
+  PasswordChange,
+  PermissionInput,
   Problem,
   RestoreTarget,
   Role,
+  ServerSwitch,
+  ServerSwitchChange,
   Status,
+  Switch,
   User,
+  UserChange,
   Zone,
+  ZoneSwitchChange,
 } from "./shapes";
 import { contactError, contactName } from "../dns/mailbox";
-import { compareNames, nameError } from "../dns/names";
+import { absolute, compareNames, nameError, relative } from "../dns/names";
 import { checkZone, passwordProblem } from "./rules";
 import { scenario } from "./scenario";
 import {
   applyBatch,
+  changeOf,
+  changeOfSet,
   createState,
   fakeHex,
   isoAt,
   newKey,
   newZone,
   nextVersion,
+  record,
   setKey,
   viewSet,
   type BatchInfo,
@@ -39,8 +59,9 @@ import {
 } from "./state";
 
 /**
- * A simulated API with the routes, permissions and errors of specs/009 and 010. Everything
- * lives in memory: reloading the page starts again.
+ * A simulated API with the operations that the interface uses. Its answers follow the contract, which
+ * every test checks (src/test/contract.ts). Everything lives in memory: reloading the page starts
+ * again.
  */
 
 let state: State = createState();
@@ -69,24 +90,72 @@ const hour = 3_600_000;
 const day = 24 * hour;
 const pageSize = 100;
 
+/** The names of the statuses, which the contract asks for in the title of an error. */
+const titles: Record<number, string> = {
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+  409: "Conflict",
+  412: "Precondition Failed",
+  422: "Unprocessable Entity",
+  428: "Precondition Required",
+  429: "Too Many Requests",
+  503: "Service Unavailable",
+};
+
+/** What some errors have besides the members of every one. */
+interface Extra {
+  errors?: Finding[];
+  conflicts?: NonNullable<Problem["conflicts"]>;
+  /** The item as it is now, or null when there is none. */
+  current?: unknown;
+  available_at?: string;
+}
+
 class Failure extends Error {
-  readonly problem: Problem;
+  readonly problem: Problem & Extra;
   constructor(
     code: ProblemCode,
     detail: string,
-    extra: Partial<Problem> = {},
+    extra: Extra = {},
     /** Seconds to wait before another attempt. */
-    readonly wait?: number,
+    readonly wait = 1,
   ) {
     super(detail);
     const status = statusOf(code);
-    this.problem = { type: "about:blank", title: detail, status, code, detail, ...extra };
+    const title = titles[status] ?? "";
+    this.problem = { type: "about:blank", title, status, code, detail, ...extra };
   }
 }
 
 const notFound = () => new Failure("not_found", "Not found, or not visible to this account.");
-const invalid = (field: string, detail: string) =>
-  new Failure("invalid_request", detail, { errors: [{ index: null, field, detail }] });
+const finding = (field: string | null, detail: string, index: number | null = null): Finding => ({
+  index,
+  field,
+  name: null,
+  type: null,
+  detail,
+});
+const invalid = (field: string, detail: string, index: number | null = null) =>
+  new Failure("invalid_request", detail, { errors: [finding(field, detail, index)] });
+
+/** An answer with more than a body and the status 200. */
+class Answer {
+  constructor(
+    readonly status: 200 | 201 | 204,
+    readonly body?: unknown,
+    readonly headers: Record<string, string> = {},
+  ) {}
+}
+
+/** The answer about an item, with its version in the header. */
+function withTag(item: { version: string } | { content_version: string }, status: 200 | 201 = 200) {
+  const version = "version" in item ? item.version : item.content_version;
+  return new Answer(status, item, { ETag: `"${version}"` });
+}
+const created = (body: CreatedZones | CreatedToken | CreatedTsigKey) => new Answer(201, body);
+const nothing = new Answer(204);
 
 interface Context {
   method: string;
@@ -95,6 +164,8 @@ interface Context {
   query: URLSearchParams;
   body: unknown;
   ifMatch: string | null;
+  /** The request is only for an item that does not exist. */
+  ifNone: boolean;
   /** It has the header that a page of another site cannot send. */
   fromInterface: boolean;
 }
@@ -130,14 +201,16 @@ function requireEditor(user: StoredUser, zone: StoredZone): void {
   }
 }
 
-function requireMatch(ctx: Context, version: number | string): void {
-  if (ctx.ifMatch === null) {
+/** Refuses a change of an item that is not the one that was read. `current` is null without one. */
+function requireMatch<T>(ctx: Context, current: T | null, versionOf: (item: T) => string): void {
+  if (ctx.ifMatch === null && !ctx.ifNone) {
     throw new Failure("version_required", "Send the version you read in If-Match.");
   }
-  if (ctx.ifMatch !== `"${String(version)}"`) {
-    throw new Failure("version_conflict", "It was changed after you read it.");
-  }
+  if (ctx.ifNone ? current !== null : current === null || ctx.ifMatch !== `"${versionOf(current)}"`)
+    throw new Failure("version_conflict", "It was changed after you read it.", { current });
 }
+
+const ownVersion = (item: { version: string }) => item.version;
 
 function paginate<T>(items: T[], ctx: Context): Page<T> {
   if (scenario.get().responses === "empty") return { items: [], next_cursor: null };
@@ -151,10 +224,11 @@ function paginate<T>(items: T[], ctx: Context): Page<T> {
 
 function audit(user: StoredUser, action: string, target: string, detail: string | null = null) {
   state.audit.unshift({
-    id: `a${String(nextVersion(state))}`,
+    id: nextVersion(state),
     time: isoAt(0),
     account: user.username,
     ip: "192.0.2.200",
+    origin: "web" satisfies Origin,
     action,
     target,
     detail,
@@ -174,8 +248,8 @@ function account(user: StoredUser): Account {
 }
 
 function publicUser(user: StoredUser): User {
-  const { active, created_at, last_login_at, version } = user;
-  return { ...account(user), active, created_at, last_login_at, version };
+  const { active, created_at, last_sign_in_at, version } = user;
+  return { ...account(user), active, created_at, last_sign_in_at, version };
 }
 
 function viewZone(user: StoredUser, zone: StoredZone): Zone {
@@ -189,14 +263,15 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
   return {
     name: zone.name,
     role: roleIn(user, zone.name) ?? "viewer",
-    rrsets: zone.sets.size,
-    inactive: [...zone.sets.values()].filter((s) => !viewSet(zone, s).active).length,
+    rrset_count: zone.sets.size,
+    inactive_rrset_count: [...zone.sets.values()].filter((s) => !viewSet(zone, s).active).length,
     serial: Math.floor(Date.parse(zone.updated_at) / 1000),
     updated_at: zone.updated_at,
     dnssec: zone.dnssec.state,
     query_log: zone.queryLog,
     stale_challenges: stale.map((s) => s.name),
-    version: String(zone.version),
+    content_version: zone.content,
+    version: zone.version,
   };
 }
 
@@ -213,12 +288,17 @@ function viewRRset(zone: StoredZone, name: string, type: string) {
   };
 }
 
-function session(ctx: Context): Account | undefined {
+/** The cookie of the session. A browser does not let a page read or write it. */
+const cookie = (value: string, seconds: number) => ({
+  "Set-Cookie": `__Host-udns-session=${value}; Path=/; Max-Age=${String(seconds)}; HttpOnly; Secure; SameSite=Strict`,
+});
+
+function session(ctx: Context): Answer {
   if (ctx.method === "DELETE") {
     state.session = null;
-    return undefined;
+    return new Answer(204, undefined, cookie("", 0));
   }
-  const { username, password } = ctx.body as { username: string; password: string };
+  const { username, password } = ctx.body as Credentials;
   if (state.failures >= 5) {
     throw new Failure("too_many_attempts", "Too many failed attempts.", {}, 900);
   }
@@ -229,18 +309,22 @@ function session(ctx: Context): Account | undefined {
   }
   state.failures = 0;
   state.session = user.username;
-  user.last_login_at = isoAt(0);
-  return account(user);
+  user.last_sign_in_at = isoAt(0);
+  return new Answer(200, account(user), cookie("simulated", 86_400));
 }
 
 function me(ctx: Context, user: StoredUser): Account {
-  if (ctx.method === "PUT") {
-    const { current, password } = ctx.body as { current: string; password: string };
-    if (current !== user.password) throw invalid("current", "The current password is wrong.");
-    const problem = passwordProblem(user.username, password);
-    if (problem !== undefined) throw invalid("password", problem);
-    if (password === current) throw invalid("password", "Choose a password you were not using.");
-    user.password = password;
+  if (ctx.path[1] === "password") {
+    const { current_password, new_password } = ctx.body as PasswordChange;
+    if (current_password !== user.password) {
+      throw invalid("current_password", "The current password is wrong.");
+    }
+    const problem = passwordProblem(user.username, new_password);
+    if (problem !== undefined) throw invalid("new_password", problem);
+    if (new_password === current_password) {
+      throw invalid("new_password", "Choose a password you were not using.");
+    }
+    user.password = new_password;
     user.must_change_password = false;
     audit(user, "password.change", user.username);
   }
@@ -258,29 +342,37 @@ function zones(ctx: Context, user: StoredUser) {
     return { ...page, items: page.items.map((z) => viewZone(user, z)) };
   }
   requireAdministrator(user);
-  const body = ctx.body as NewZone;
-  const name = body.name.trim().toLowerCase().replace(/\.$/, "");
-  const badName = nameError(name);
-  if (badName !== undefined) throw invalid("name", badName);
-  if (state.zones.has(name)) {
-    throw new Failure("zone_exists", `The zone ${name} already exists.`, {
-      errors: [{ index: null, field: "name", detail: `The zone ${name} already exists.` }],
-    });
+  return created({ items: createZones(ctx.body as NewZones, user) });
+}
+
+/** Creates all the zones, or none. */
+function createZones(body: NewZones, user: StoredUser): Zone[] {
+  const names = body.names.map((name) => name.trim().toLowerCase().replace(/\.$/, ""));
+  for (const [i, name] of names.entries()) {
+    const problem = nameError(name);
+    if (problem !== undefined) throw invalid("names", problem, i);
   }
-  for (const server of body.nameservers) {
+  for (const [i, server] of body.nameservers.entries()) {
     const problem = nameError(server);
-    if (problem !== undefined) throw invalid("nameservers", `${server}: ${problem}`);
+    if (problem !== undefined) throw invalid("nameservers", `${server}: ${problem}`, i);
   }
-  if (body.nameservers.length === 0) throw invalid("nameservers", "Enter a name server.");
   const badContact = contactError(body.contact);
   if (badContact !== undefined) throw invalid("contact", badContact);
   // The API has the contact as it is in the SOA record: only people type an address.
   if (contactName(body.contact) !== body.contact) {
     throw invalid("contact", "Enter the contact as a name, such as hostmaster.example.net.");
   }
-  const zone = newZone(state, name, body.nameservers, body.contact, byWeb(user));
-  audit(user, "zone.create", name);
-  return viewZone(user, zone);
+  const existing = names.flatMap((name, i) =>
+    state.zones.has(name) ? [finding("names", `The zone ${name} already exists.`, i)] : [],
+  );
+  if (existing[0] !== undefined) {
+    throw new Failure("zone_exists", existing[0].detail, { errors: existing });
+  }
+  return names.map((name) => {
+    const zone = newZone(state, name, body.nameservers, body.contact, byWeb(user));
+    audit(user, "zone.create", name);
+    return viewZone(user, zone);
+  });
 }
 
 /** Pretends that somebody else saved the same record sets a moment ago. */
@@ -291,19 +383,58 @@ function interfere(user: StoredUser, zone: StoredZone, changes: Change[]): void 
     state,
     zone,
     info,
-    changes.map(({ name, type, records }) => {
+    changes.map((change) => {
+      const { name, type } = change;
       const value = zone.sets.get(setKey(name, type))?.value;
       const ttl = value?.ttl === 900 ? 600 : 900;
-      return { name, type, value: { ttl, records: value?.records ?? records ?? [] } };
+      const own = change.op === "put" ? change.records : [];
+      return { name, type, value: { ttl, records: value?.records ?? own } };
     }),
   );
 }
 
-function batches(ctx: Context, user: StoredUser, zone: StoredZone) {
+const wasEqual = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** What sets would become, without what would stay as it is. */
+function changesOf(zone: StoredZone, wanted: Iterable<StoredChange>): HistoryChange[] {
+  return [...wanted].flatMap(({ name, type, value }) => {
+    const before = zone.sets.get(setKey(name, type))?.value ?? null;
+    return wasEqual(before, value) ? [] : [changeOfSet(name, type, before, value)];
+  });
+}
+
+/** Writes changes that were already checked, or says in a dry run what there would be. */
+function edit(
+  ctx: Context,
+  user: StoredUser,
+  zone: StoredZone,
+  changes: HistoryChange[],
+  problems: Finding[],
+): EditResult {
+  if (ctx.query.get("dry_run") === "true") {
+    return { batch: null, changes, problems, warnings: [], content_version: zone.content };
+  }
+  if (problems.length > 0) {
+    const detail = "The zone would not be valid with these changes.";
+    throw new Failure("invalid_zone", detail, { errors: problems });
+  }
+  if (changes.length === 0) {
+    return { batch: null, changes, problems, warnings: [], content_version: zone.content };
+  }
+  const { id } = applyBatch(
+    state,
+    zone,
+    byWeb(user),
+    changes.map((c) => ({ name: c.name ?? "", type: c.type ?? "", value: c.after })),
+  );
+  return { batch: id, changes, problems, warnings: [], content_version: zone.content };
+}
+
+function batches(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
   requireEditor(user, zone);
-  const { changes } = ctx.body as { changes: Change[] };
+  const { changes } = ctx.body as NewBatch;
   if (changes.length < 1 || changes.length > 1000) {
-    throw new Failure("invalid_request", "A batch has from 1 to 1000 changes.");
+    throw invalid("changes", "A batch has from 1 to 1000 changes.");
   }
   if (scenario.get().conflictNext) {
     scenario.set({ conflictNext: false });
@@ -319,29 +450,21 @@ function batches(ctx: Context, user: StoredUser, zone: StoredZone) {
       conflicts,
     });
   }
-  const errors = checkZone(zone, changes);
-  if (errors.length > 0) {
-    throw new Failure("invalid_zone", "The zone would not be valid with these changes.", {
-      errors,
-    });
-  }
-  return applyBatch(
-    state,
-    zone,
-    byWeb(user),
-    changes.map((c) => ({
-      name: c.name,
-      type: c.type,
-      value: c.op === "delete" ? null : { ttl: c.ttl ?? 3600, records: c.records ?? [] },
-    })),
-  );
+  const wanted = changes.map((c) => ({
+    name: c.name,
+    type: c.type,
+    value: c.op === "delete" ? null : { ttl: c.ttl ?? 3600, records: c.records },
+  }));
+  return edit(ctx, user, zone, changesOf(zone, wanted), checkZone(zone, changes));
 }
 
 function rrsets(ctx: Context, zone: StoredZone) {
-  const name = (ctx.query.get("name") ?? "").toLowerCase();
+  const name = ctx.query.get("name")?.toLowerCase();
+  const search = (ctx.query.get("search") ?? "").toLowerCase();
   const type = ctx.query.get("type") ?? "";
   const views = [...zone.sets.values()]
-    .filter((s) => s.name.includes(name) && (type === "" || s.type === type))
+    .filter((s) => name === undefined || s.name === name)
+    .filter((s) => s.name.includes(search) && (type === "" || s.type === type))
     .sort((a, b) => compareNames(a.name, b.name) || order(a.type) - order(b.type))
     .flatMap((s) => viewRRset(zone, s.name, s.type) ?? [])
     .filter((v) => ctx.query.get("active") !== "false" || !v.active);
@@ -354,63 +477,67 @@ function order(type: string): number {
   return index < 0 ? typeOrder.length + type.charCodeAt(0) : index;
 }
 
+/** The history has no serial, which each server sets. */
+function withoutSerial<T extends StoredChange["value"]>(type: string | null, value: T): T {
+  if (type !== "SOA" || value === null) return value;
+  return { ...value, records: value.records.map((r) => r.split(" ").with(2, "0").join(" ")) };
+}
+
 function history(ctx: Context, zone: StoredZone) {
-  const name = (ctx.query.get("name") ?? "").trim().toLowerCase();
-  const items = zone.history.filter(
-    (b) => name === "" || b.changes.some((c) => c.name.includes(name)),
-  );
+  const name = ctx.query.get("name")?.trim().toLowerCase();
+  const type = ctx.query.get("type");
+  const items = zone.history.flatMap((batch) => {
+    const changes = batch.changes.filter(
+      (c) => (name === undefined || c.name === name) && (type === null || c.type === type),
+    );
+    const shown = changes.map((c) => ({
+      ...c,
+      before: withoutSerial(c.type, c.before),
+      after: withoutSerial(c.type, c.after),
+    }));
+    return changes.length === 0 ? [] : [{ ...batch, changes: shown }];
+  });
   return paginate(items, ctx);
 }
 
-function restore(ctx: Context, user: StoredUser, zone: StoredZone) {
-  const body = ctx.body as RestoreTarget & { dry_run?: boolean };
-  if (!body.dry_run) {
-    requireEditor(user, zone);
-    requireMatch(ctx, zone.version);
-  }
+/** The values that a restoration asks for, by set. */
+function restored(zone: StoredZone, body: RestoreTarget): Map<string, StoredChange> {
   const position = zone.history.findIndex((b) => b.id === body.batch);
   const batch = zone.history[position];
   if (batch === undefined) throw notFound();
-
   const wanted = new Map<string, StoredChange>();
+  const want = ({ name, type }: HistoryChange, value: StoredChange["value"]) => {
+    if (name !== null && type !== null) wanted.set(setKey(name, type), { name, type, value });
+  };
   if (body.scope === "instant") {
     // Undo every later batch, from the newest to the oldest.
     for (const later of zone.history.slice(0, position)) {
-      for (const c of later.changes.filter((item) => item.applied)) {
-        wanted.set(setKey(c.name, c.type), { name: c.name, type: c.type, value: c.before });
-      }
+      for (const c of later.changes.filter((item) => item.applied)) want(c, c.before);
     }
-  } else {
-    for (const c of batch.changes.filter((item) => item.applied)) {
-      if (body.scope === "rrset" && (c.name !== body.name || c.type !== body.type)) continue;
-      wanted.set(setKey(c.name, c.type), { name: c.name, type: c.type, value: c.before });
-    }
+    return wanted;
   }
-  const changes: HistoryChange[] = [...wanted.values()].flatMap(({ name, type, value }) => {
-    const before = zone.sets.get(setKey(name, type))?.value ?? null;
-    if (JSON.stringify(before) === JSON.stringify(value)) return [];
-    return [{ name, type, before, after: value, applied: true }];
+  for (const c of batch.changes) {
+    if (body.scope === "rrset" && (c.name !== body.name || c.type !== body.type)) continue;
+    want(c, body.value === "after" ? c.after : c.before);
+  }
+  if (wanted.size === 0) throw notFound();
+  return wanted;
+}
+
+function restore(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
+  requireEditor(user, zone);
+  const body = ctx.body as RestoreTarget;
+  if (ctx.query.get("dry_run") !== "true") {
+    requireMatch(ctx, viewZone(user, zone), (z) => z.content_version);
+  }
+  const changes = changesOf(zone, restored(zone, body).values());
+  const asBatch = changes.map(({ name, type, after }): Change => {
+    const set = { name: name ?? "", type: type ?? "" };
+    return after === null
+      ? { op: "delete", ...set, version: "" }
+      : { op: "put", ...set, version: null, ...after };
   });
-  if (body.dry_run) return { changes, version: String(zone.version) };
-  const errors = checkZone(
-    zone,
-    changes.map((c) => ({
-      op: c.after === null ? "delete" : "put",
-      name: c.name,
-      type: c.type,
-      version: null,
-      ...c.after,
-    })),
-  );
-  if (errors.length > 0) {
-    throw new Failure("invalid_zone", errors[0]?.detail ?? "", { errors });
-  }
-  return applyBatch(
-    state,
-    zone,
-    byWeb(user),
-    changes.map((c) => ({ name: c.name, type: c.type, value: c.after })),
-  );
+  return edit(ctx, user, zone, changes, checkZone(zone, asBatch));
 }
 
 /** Moves the DNSSEC process forward when a waiting period has ended (specs/006). */
@@ -418,109 +545,148 @@ function advance(zone: StoredZone): void {
   const { dnssec } = zone;
   if (dnssec.wait_until === null || Date.parse(dnssec.wait_until) > Date.now()) return;
   dnssec.wait_until = null;
-  dnssec.version = nextVersion(state);
   if (dnssec.state === "disabling") {
-    Object.assign(dnssec, { state: "unsigned", denial: null, keys: [], step: null });
-  } else if (dnssec.step === 2) {
-    dnssec.step = 3;
-  } else if (dnssec.step === 4) {
+    Object.assign(dnssec, { state: "unsigned", denial: null, keys: [], next_step: null });
+  } else if (dnssec.next_step === "wait_zone_ttl") {
+    dnssec.next_step = "replace_ds";
+  } else {
     dnssec.state = "active";
-    dnssec.step = null;
+    dnssec.next_step = null;
     dnssec.keys = dnssec.keys.slice(1).map((k) => ({ ...k, state: "active" }));
+  }
+  const server = { time: isoAt(0), author: "system", origin: "server", server: "ns1" } as const;
+  dnssec.version = record(state, zone, server, [changeOf("dnssec", "changed")]).id;
+}
+
+/** What an administrator can do now: confirm only what is not waiting. */
+function allowedActions({ state: current, next_step }: StoredZone["dnssec"]): DnssecAction[] {
+  switch (current) {
+    case "unsigned":
+      return ["enable"];
+    case "awaiting_ds":
+      return ["confirm-ds", "set-denial", "disable"];
+    case "active":
+      return ["roll-key", "set-denial", "disable"];
+    case "rolling":
+      if (next_step === "replace_ds") return ["confirm-ds", "cancel"];
+      return next_step === "wait_zone_ttl" ? ["cancel"] : [];
+    case "disabling":
+      return next_step === "remove_ds" ? ["confirm-ds-removed", "cancel"] : [];
   }
 }
 
 function viewDnssec(zone: StoredZone): Dnssec {
   advance(zone);
-  const { state: current, denial, keys, step, wait_until, version } = zone.dnssec;
+  const { state: current, denial, keys, next_step, wait_until, version } = zone.dnssec;
+  // The one that the registrar has to have. Before the wait, a resolver could lack the new key.
+  const wanted =
+    current !== "rolling" ? "active" : next_step === "wait_zone_ttl" ? "outgoing" : "incoming";
+  const published = current === "disabling" ? [] : keys.filter((k) => k.state === wanted);
   return {
     state: current,
     denial,
-    keys: keys.map(({ key_tag, algorithm, state: keyState, created_at }) => ({
+    next_denial: null,
+    next_step,
+    wait_until,
+    allowed_actions: allowedActions(zone.dnssec),
+    keys: keys.map(({ key_tag, dnskey, state: keyState, created_at }) => ({
       key_tag,
-      algorithm,
+      dnskey,
       state: keyState,
       created_at,
     })),
-    ds: keys.map((k, i) => ({
-      key_tag: k.key_tag,
-      algorithm: k.algorithm,
+    ds: published.map(({ key_tag, digest }) => ({
+      key_tag,
+      algorithm: 13,
       digest_type: 2,
-      digest: k.digest,
-      use: i === 0 ? "current" : "new",
+      digest,
+      use: wanted === "incoming" ? "new" : "current",
+      record: `${String(key_tag)} 13 2 ${digest}`,
     })),
-    step,
-    wait_until,
-    can_cancel: current === "rolling" && (step ?? 0) <= 3,
-    version: String(version),
+    version,
   };
 }
 
 function dnssec(ctx: Context, user: StoredUser, zone: StoredZone, action?: string) {
   const view = viewDnssec(zone);
-  if (action === undefined) return view;
+  if (action === undefined) return withTag(view);
   requireAdministrator(user);
-  requireMatch(ctx, view.version);
-  const body = ctx.body as { denial?: "nsec" | "nsec3"; ds_ttl?: number };
+  requireMatch(ctx, view, ownVersion);
+  const body = ctx.body as DnssecOptions;
   const current = zone.dnssec;
-  const allowed: Record<DnssecAction, boolean> = {
-    enable: current.state === "unsigned",
-    "confirm-ds":
-      current.state === "awaiting_ds" || (current.state === "rolling" && current.step === 3),
-    "roll-key": current.state === "active",
-    cancel: view.can_cancel,
-    disable: current.state === "active" || current.state === "awaiting_ds",
-    "confirm-ds-removed": current.state === "disabling" && current.wait_until === null,
-    "set-denial": current.state === "active" || current.state === "awaiting_ds",
-  };
-  if (!(action in allowed)) throw notFound();
-  if (!allowed[action as DnssecAction]) {
+  if (!view.allowed_actions.some((a) => a === action)) {
+    const confirms = action === "confirm-ds" || action === "confirm-ds-removed";
+    if (confirms && current.wait_until !== null) {
+      throw new Failure("dnssec_waiting", "Resolvers may still have the old answers.", {
+        available_at: current.wait_until,
+      });
+    }
     throw new Failure("dnssec_wrong_state", "The zone is not in the right state for this action.");
   }
   const wait = isoAt((body.ds_ttl ?? 86400) * 1000);
   switch (action as DnssecAction) {
     case "enable":
       current.state = "awaiting_ds";
+      current.next_step = "publish_ds";
       current.denial = body.denial ?? "nsec3";
-      current.keys = [newKey(zone.name, String(nextVersion(state)), "active", isoAt(0))];
+      current.keys = [newKey(zone.name, nextVersion(state), "active", isoAt(0))];
       break;
     case "confirm-ds":
-      if (current.state === "awaiting_ds") current.state = "active";
-      else {
-        current.step = 4;
+      if (current.state === "awaiting_ds") {
+        current.state = "active";
+        current.next_step = null;
+      } else {
+        current.next_step = "wait_ds_ttl";
         current.wait_until = wait;
       }
       break;
     case "roll-key": {
       const longest = Math.max(...[...zone.sets.values()].map((s) => s.value.ttl));
       current.state = "rolling";
-      current.step = 2;
+      current.next_step = "wait_zone_ttl";
       current.wait_until = isoAt(longest * 1000);
       current.keys = [
-        ...current.keys.map((k) => ({ ...k, state: "being replaced" })),
-        newKey(zone.name, String(nextVersion(state)), "new", isoAt(0)),
+        ...current.keys.map((k) => ({ ...k, state: "outgoing" as const })),
+        newKey(zone.name, nextVersion(state), "incoming", isoAt(0)),
       ];
       break;
     }
     case "cancel":
       current.state = "active";
-      current.step = null;
+      current.next_step = null;
       current.wait_until = null;
       current.keys = current.keys.slice(0, 1).map((k) => ({ ...k, state: "active" }));
       break;
     case "disable":
       current.state = "disabling";
+      current.next_step = "remove_ds";
       break;
     case "confirm-ds-removed":
+      current.next_step = "wait_ds_ttl";
       current.wait_until = wait;
       break;
     case "set-denial":
-      current.denial = body.denial ?? "nsec3";
+      if (body.denial === undefined) throw invalid("denial", "Choose nsec3 or nsec.");
+      current.denial = body.denial;
       break;
   }
-  current.version = nextVersion(state);
+  const what = view.state === "unsigned" ? "created" : "changed";
+  current.version = record(state, zone, byWeb(user), [changeOf("dnssec", what)]).id;
   audit(user, `dnssec.${action.replaceAll("-", "_")}`, zone.name);
-  return viewDnssec(zone);
+  return withTag(viewDnssec(zone));
+}
+
+const listLimit = 100;
+
+/** What an account or a zone may have only once, and up to a limit. */
+function checkNewName(items: { name: string }[], name: string, taken: string): void {
+  if (items.some((item) => item.name === name)) {
+    throw new Failure("name_in_use", taken, { errors: [finding("name", taken)] });
+  }
+  if (items.length >= listLimit) {
+    const detail = "The limit of 100 was reached. Delete one first.";
+    throw new Failure("limit_reached", detail, { errors: [finding(null, detail)] });
+  }
 }
 
 function tsigKeys(ctx: Context, user: StoredUser, zone: StoredZone, id?: string) {
@@ -529,27 +695,35 @@ function tsigKeys(ctx: Context, user: StoredUser, zone: StoredZone, id?: string)
   if (ctx.method === "DELETE") {
     const key = zone.tsigKeys.find((k) => k.id === id);
     if (key === undefined) throw notFound();
-    requireMatch(ctx, key.version);
+    requireMatch(ctx, key, ownVersion);
     zone.tsigKeys = zone.tsigKeys.filter((k) => k !== key);
     audit(user, "tsig_key.delete", key.name);
-    return undefined;
+    return nothing;
   }
   const body = ctx.body as NewTsigKey;
   const problem = nameError(body.name);
   if (problem !== undefined) throw invalid("name", problem);
-  if (zone.tsigKeys.some((k) => k.name === body.name)) {
-    throw invalid("name", "This zone already has a key with this name.");
+  checkNewName(zone.tsigKeys, body.name, "This zone already has a key with this name.");
+  if (body.acme_name !== null && !isInside(body.acme_name, [zone.name])) {
+    throw invalid("acme_name", "Must be a name of this zone, or null.");
   }
   const key = {
     ...body,
-    id: `tsig${String(nextVersion(state))}`,
+    id: nextVersion(state),
+    key_name: `${body.name}.${zone.name}`,
     owner: user.username,
     created_at: isoAt(0),
-    version: "1",
+    version: nextVersion(state),
   };
   zone.tsigKeys = [...zone.tsigKeys, key];
   audit(user, "tsig_key.create", key.name);
-  return { ...key, secret: `simulated-${fakeHex(key.id, 32)}` };
+  return created({ tsig_key: key, secret: `simulated${fakeHex(key.id, 34)}=` });
+}
+
+/** Whether a complete name is of one of some zones. */
+function isInside(name: string, zoneNames: string[]): boolean {
+  const full = absolute(`${name}.`.replace(/\.\.$/, "."), "");
+  return zoneNames.some((zone) => relative(full, zone) !== undefined);
 }
 
 const rank: Record<Role, number> = { viewer: 0, editor: 1, administrator: 2 };
@@ -559,15 +733,23 @@ function tokens(ctx: Context, user: StoredUser, id?: string) {
   if (ctx.method === "DELETE") {
     const token = user.tokens.find((t) => t.id === id);
     if (token === undefined) throw notFound();
-    requireMatch(ctx, token.version);
+    requireMatch(ctx, token, ownVersion);
     user.tokens = user.tokens.filter((t) => t !== token);
     audit(user, "token.delete", token.name);
-    return undefined;
+    return nothing;
   }
   const body = ctx.body as NewToken;
   if (body.name.trim() === "") throw invalid("name", "Enter a name.");
-  if (user.tokens.some((t) => t.name === body.name)) {
-    throw invalid("name", "You already have a token with this name.");
+  checkNewName(user.tokens, body.name, "You already have a token with this name.");
+  const noZone = (body.zones ?? []).findIndex((zone) => roleIn(user, zone) === undefined);
+  if (noZone >= 0 || (body.zones ?? []).some((zone) => !state.zones.has(zone))) {
+    throw invalid("zones", "There is no such zone.", Math.max(noZone, 0));
+  }
+  if (body.acme_only && body.role !== "editor") {
+    throw invalid("role", "A token restricted to ACME challenges has the role editor.");
+  }
+  if (body.acme_name !== null && (!body.acme_only || nameError(body.acme_name) !== undefined)) {
+    throw invalid("acme_name", "Must be a complete name, or null.");
   }
   const reach =
     body.zones === null
@@ -580,14 +762,14 @@ function tokens(ctx: Context, user: StoredUser, id?: string) {
   }
   const token = {
     ...body,
-    id: `tok${String(nextVersion(state))}`,
+    id: nextVersion(state),
     created_at: isoAt(0),
     last_used_at: null,
-    version: "1",
+    version: nextVersion(state),
   };
   user.tokens = [...user.tokens, token];
   audit(user, "token.create", token.name);
-  return { ...token, token: `simulated-${fakeHex(token.id, 40)}` };
+  return created({ token, secret: `simulated-${fakeHex(token.id, 40)}` });
 }
 
 function users(ctx: Context, admin: StoredUser, rest: string[]) {
@@ -598,43 +780,41 @@ function users(ctx: Context, admin: StoredUser, rest: string[]) {
       const all = [...state.users.values()].sort((a, b) => a.username.localeCompare(b.username));
       return paginate(all.map(publicUser), ctx);
     }
-    const body = ctx.body as {
-      username: string;
-      email: string | null;
-      administrator: boolean;
-      password: string;
-    };
+    const body = ctx.body as NewUser;
     const name = body.username.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) {
       throw invalid("username", "Use letters, digits, dots, hyphens and underscores.");
     }
-    if (state.users.has(name)) throw invalid("username", `The account ${name} already exists.`);
+    if (state.users.has(name)) {
+      const detail = `The account ${name} already exists.`;
+      throw new Failure("user_exists", detail, { errors: [finding("username", detail)] });
+    }
     const problem = passwordProblem(name, body.password);
     if (problem !== undefined) throw invalid("password", problem);
-    const created: StoredUser = {
+    const added: StoredUser = {
       username: name,
       email: body.email,
       administrator: body.administrator,
       active: true,
       must_change_password: true,
       created_at: isoAt(0),
-      last_login_at: null,
-      version: String(nextVersion(state)),
+      last_sign_in_at: null,
+      version: nextVersion(state),
       password: body.password,
       permissions: [],
       tokens: [],
     };
-    state.users.set(name, created);
+    state.users.set(name, added);
     audit(admin, "user.create", name);
-    return publicUser(created);
+    return withTag(publicUser(added), 201);
   }
   const user = state.users.get(username);
   if (user === undefined) throw notFound();
   if (section === "permissions") return permissions(ctx, admin, user, zoneName);
-  if (ctx.method === "GET") return publicUser(user);
+  if (ctx.method === "GET") return withTag(publicUser(user));
 
-  requireMatch(ctx, user.version);
-  const change = (ctx.body ?? {}) as Partial<User> & { password?: string };
+  requireMatch(ctx, publicUser(user), ownVersion);
+  const change = (ctx.body ?? {}) as UserChange;
   const others = [...state.users.values()].some((u) => u !== user && u.administrator && u.active);
   const leaves =
     ctx.method === "DELETE" || change.administrator === false || change.active === false;
@@ -647,7 +827,7 @@ function users(ctx: Context, admin: StoredUser, rest: string[]) {
   if (ctx.method === "DELETE") {
     state.users.delete(user.username);
     audit(admin, "user.delete", user.username);
-    return undefined;
+    return nothing;
   }
   if (change.password !== undefined) {
     const problem = passwordProblem(user.username, change.password);
@@ -659,29 +839,34 @@ function users(ctx: Context, admin: StoredUser, rest: string[]) {
     Object.assign(user, change);
     audit(admin, "user.update", user.username);
   }
-  user.version = String(nextVersion(state));
-  return publicUser(user);
+  user.version = nextVersion(state);
+  return withTag(publicUser(user));
 }
 
 function permissions(ctx: Context, admin: StoredUser, user: StoredUser, zoneName?: string) {
   if (ctx.method === "GET") return paginate(user.permissions, ctx);
-  const current = user.permissions.find((p) => p.zone === zoneName);
-  if (current !== undefined) requireMatch(ctx, current.version);
+  if (zoneName === undefined || !state.zones.has(zoneName)) throw notFound();
+  const current = user.permissions.find((p) => p.zone === zoneName) ?? null;
   const others = user.permissions.filter((p) => p !== current);
   if (ctx.method === "DELETE") {
-    if (current === undefined) throw notFound();
+    if (current === null) throw notFound();
+    requireMatch(ctx, current, ownVersion);
     user.permissions = others;
     audit(admin, "permission.delete", user.username, current.zone);
-    return undefined;
+    return nothing;
   }
-  if (zoneName === undefined || !state.zones.has(zoneName)) {
-    throw invalid("zone", `There is no zone ${zoneName ?? ""}.`);
-  }
-  const { role } = ctx.body as { role: "editor" | "viewer" };
-  const permission = { zone: zoneName, role, version: String(nextVersion(state)) };
+  requireMatch(ctx, current, ownVersion);
+  const { role } = ctx.body as PermissionInput;
+  const permission = { zone: zoneName, role, version: nextVersion(state) };
   user.permissions = [...others, permission].sort((a, b) => a.zone.localeCompare(b.zone));
   audit(admin, "permission.set", user.username, `${role} in ${zoneName}`);
-  return permission;
+  return withTag(permission);
+}
+
+/** How something that turns itself off is now. */
+function viewSwitch({ enabled, until: end }: Switch): Switch {
+  const over = end !== null && Date.parse(end) <= Date.now();
+  return enabled && !over ? { enabled, until: end } : { enabled: false, until: null };
 }
 
 function status(): Status {
@@ -693,9 +878,13 @@ function status(): Status {
     since: isoAt(-25 * 60_000),
     peers_total: total,
     peers_connected: server === "isolated" ? 0 : server === "partial" ? total - 1 : total,
-    pending: server === "synchronized" ? 0 : 17,
-    query_log_until: state.queryLogUntil,
-    debug_until: state.debugUntil,
+    pending_batches: server === "synchronized" ? 0 : 17,
+    missing_secrets: 0,
+    query_log: viewSwitch(state.queryLog),
+    debug: viewSwitch(state.debug),
+    warnings: scenario.get().warning
+      ? [{ code: "backup_disabled", detail: "No copy of the data is being made." }]
+      : [],
   };
 }
 
@@ -706,7 +895,13 @@ function servers(ctx: Context, user: StoredUser, id?: string) {
     const list = state.servers.map((s) => {
       if (s.self) return { ...s, state: server };
       if (server !== "isolated" || !s.connected) return s;
-      return { ...s, state: "partial" as const, connected: false, lag_ms: null, pending: 17 };
+      return {
+        ...s,
+        state: "partial" as const,
+        connected: false,
+        lag_ms: null,
+        pending_batches: 17,
+      };
     });
     return paginate(list, ctx);
   }
@@ -715,10 +910,10 @@ function servers(ctx: Context, user: StoredUser, id?: string) {
   if (target.self) {
     throw new Failure("own_server", "A server cannot retire itself. Use another one.");
   }
-  requireMatch(ctx, target.version);
+  requireMatch(ctx, target, ownVersion);
   state.servers = state.servers.filter((s) => s !== target);
   audit(user, "server.retire", target.name);
-  return undefined;
+  return nothing;
 }
 
 /** End of something that stays on for at most 72 hours (specs/014). */
@@ -730,13 +925,22 @@ function until(hours: number | null): string | null {
   return isoAt(hours * hour);
 }
 
-function switchLog(ctx: Context, user: StoredUser, what: "debug" | "query_log") {
+function serverSwitch(ctx: Context, user: StoredUser, what: "debug" | "queryLog") {
   requireAdministrator(user);
-  const end = until((ctx.body as { hours: number | null }).hours);
-  if (what === "debug") state.debugUntil = end;
-  else state.queryLogUntil = end;
-  audit(user, `${what}.${end === null ? "disable" : "enable"}`, "ns1");
-  return what === "debug" ? { until: end } : status();
+  const view = (): ServerSwitch => ({ ...state[what], ...viewSwitch(state[what]) });
+  if (ctx.method === "PUT") {
+    requireMatch(ctx, view(), ownVersion);
+    const { enabled, hours } = ctx.body as ServerSwitchChange;
+    if (enabled && hours === null) throw invalid("hours", "Choose from 1 to 72 hours.");
+    state[what] = {
+      enabled,
+      until: enabled ? until(hours) : null,
+      version: nextVersion(state),
+    };
+    const action = what === "debug" ? "debug" : "query_log";
+    audit(user, `${action}.${enabled ? "enable" : "disable"}`, "ns1");
+  }
+  return withTag(view());
 }
 
 function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, rest: string[]) {
@@ -746,15 +950,15 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
     case undefined:
       if (ctx.method === "DELETE") {
         requireAdministrator(user);
-        requireMatch(ctx, zone.version);
+        requireMatch(ctx, viewZone(user, zone), ownVersion);
         state.zones.delete(zone.name);
         for (const u of state.users.values()) {
           u.permissions = u.permissions.filter((p) => p.zone !== zone.name);
         }
         audit(user, "zone.delete", zone.name);
-        return undefined;
+        return nothing;
       }
-      return viewZone(user, zone);
+      return withTag(viewZone(user, zone));
     case "rrsets":
       return rrsets(ctx, zone);
     case "batches":
@@ -762,29 +966,29 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
     case "history":
       return history(ctx, zone);
     case "restore":
-      return restore(ctx, user, zone);
+      return withTag(restore(ctx, user, zone));
     case "dnssec":
       return dnssec(ctx, user, zone, extra);
     case "tsig-keys":
       return tsigKeys(ctx, user, zone, extra);
     case "query-log": {
       requireAdministrator(user);
-      requireMatch(ctx, zone.version);
-      const { enabled, hours } = ctx.body as { enabled: boolean; hours: number | null };
+      requireMatch(ctx, viewZone(user, zone), ownVersion);
+      const { enabled, hours } = ctx.body as ZoneSwitchChange;
       zone.queryLog = { enabled, until: enabled ? until(hours) : null };
-      zone.version = nextVersion(state);
+      zone.version = record(state, zone, byWeb(user), [changeOf("zone", "changed")]).id;
       audit(user, `zone.query_log.${enabled ? "enable" : "disable"}`, zone.name);
-      return viewZone(user, zone);
+      return withTag(viewZone(user, zone));
     }
     default:
-      throw notFound();
+      throw new Failure("route_not_found", "The API has no such path.");
   }
 }
 
 function logPage<T extends { account: string | null }>(ctx: Context, user: StoredUser, all: T[]) {
   requireAdministrator(user);
   const name = (ctx.query.get("account") ?? "").trim().toLowerCase();
-  return paginate(name === "" ? all : all.filter((e) => e.account?.includes(name)), ctx);
+  return paginate(name === "" ? all : all.filter((e) => e.account === name), ctx);
 }
 
 function route(ctx: Context): unknown {
@@ -813,15 +1017,15 @@ function route(ctx: Context): unknown {
     case "servers":
       return servers(ctx, user, second);
     case "debug":
-      return switchLog(ctx, user, "debug");
+      return serverSwitch(ctx, user, "debug");
     case "query-log":
-      return switchLog(ctx, user, "query_log");
+      return serverSwitch(ctx, user, "queryLog");
     case "audit":
       return logPage(ctx, user, state.audit);
     case "access-log":
       return logPage(ctx, user, state.access);
     default:
-      throw notFound();
+      throw new Failure("route_not_found", "The API has no such path.");
   }
 }
 
@@ -835,27 +1039,35 @@ function answer(path: string, init: RequestInit): Response {
     query: url.searchParams,
     body,
     ifMatch: headers.get("If-Match"),
+    ifNone: headers.get("If-None-Match") === "*",
     fromInterface: headers.has("X-UDNS-Request"),
   };
   try {
     const result = route(ctx);
-    return result === undefined ? new Response(null, { status: 204 }) : Response.json(result);
+    const {
+      status: code,
+      body: content,
+      headers: more,
+    } = result instanceof Answer ? result : new Answer(200, result);
+    if (content === undefined) return new Response(null, { status: code, headers: more });
+    return Response.json(content, { status: code, headers: more });
   } catch (error) {
     if (!(error instanceof Failure)) throw error;
-    return new Response(JSON.stringify(error.problem), {
-      status: error.problem.status,
+    const { problem } = error;
+    return new Response(JSON.stringify(problem), {
+      status: problem.status,
       headers: {
         "Content-Type": "application/problem+json",
-        ...(error.wait === undefined ? {} : { "Retry-After": String(error.wait) }),
+        ...(problem.status === 401 ? { "WWW-Authenticate": "Bearer" } : {}),
+        ...([429, 503].includes(problem.status) ? { "Retry-After": String(error.wait) } : {}),
       },
     });
   }
 }
 
 /** Neither a reading, nor a session, nor the plan of a restoration. */
-function isChange(path: string, { method = "GET", body }: RequestInit): boolean {
-  if (method === "GET" || path.endsWith("/session")) return false;
-  return !(typeof body === "string" && body.includes('"dry_run":true'));
+function isChange(path: string, { method = "GET" }: RequestInit): boolean {
+  return method !== "GET" && !path.endsWith("/session") && !path.endsWith("?dry_run=true");
 }
 
 export const simulatedTransport: Transport = async (path, init) => {

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router";
-import { api, fieldError } from "../api/client";
+import { api, ApiError, fieldError } from "../api/client";
 import type { CreatedToken, NewToken, Role, Token } from "../api/types";
 import { unsureOf, useAction } from "../hooks/useAction";
 import { usePages, type Pages } from "../hooks/usePages";
@@ -20,14 +20,14 @@ import { useUnsaved } from "../ui/unsaved";
 import { SecretDialog } from "../ui/SecretDialog";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
-import { plain } from "../untrusted";
+import { joined, plain, type Untrusted } from "../untrusted";
 import { AcmeFields, Reach } from "./zone/TsigKeysPage";
 
 /** The account in use: its data, password and API tokens. */
 export function AccountPage() {
   const account = useAccount();
   const notify = useNotify();
-  const pages = usePages("tokens", (_, signal) => api.tokens(signal));
+  const pages = usePages("tokens", (cursor, signal) => api.tokens(cursor, signal));
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState<CreatedToken>();
   const [deleting, setDeleting] = useState<Token>();
@@ -95,7 +95,11 @@ export function AccountPage() {
                     )}
                   </Cell>
                   <Cell label="Last used">
-                    {token.last_used_at === null ? "Never" : <Time value={token.last_used_at} />}
+                    {token.last_used_at === null ? (
+                      "Not since this server started"
+                    ) : (
+                      <Time value={token.last_used_at} />
+                    )}
                   </Cell>
                   <Cell label="Expires">
                     {token.expires_at === null ? (
@@ -138,11 +142,11 @@ export function AccountPage() {
         <SecretDialog
           title={
             <>
-              Token <Data value={created.name} /> created
+              Token <Data value={created.token.name} /> created
             </>
           }
           what="token"
-          value={created.token}
+          value={created.secret}
           onClose={() => {
             setCreated(undefined);
           }}
@@ -196,9 +200,9 @@ interface NewTokenDialogProps {
 
 function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
   const { administrator } = useAccount();
-  // The first page is enough to know what the account may do: only the role matters here.
+  // What the account may do in its zones: one of a page that was not read may have another role.
   const own = usePages("own-zones", (cursor, signal) => api.zones("", cursor, signal));
-  const edits = administrator || (own.items ?? []).some((z) => z.role === "editor");
+  const edits = administrator || own.hasMore || (own.items ?? []).some((z) => z.role === "editor");
   const allowed: Role[] = administrator
     ? ["viewer", "editor", "administrator"]
     : edits
@@ -206,7 +210,7 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
       : ["viewer"];
 
   const [name, setName] = useState("");
-  const [sent, setSent] = useState("");
+  const [sent, setSent] = useState<{ name: string; zones: string[] }>({ name: "", zones: [] });
   const [role, setRole] = useState<Role>("viewer");
   const [scope, setScope] = useState("some");
   const [zones, setZones] = useState("");
@@ -233,11 +237,13 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
       acme_name: acme && below !== "" ? below : null,
       expires_at: endOfDay(expires),
     };
-    setSent(token.name);
+    setSent({ name: name.trim(), zones: list });
     onCreated(await unsureOf(api.createToken(token), pages.reload));
   });
   const problem = (field: string) => fieldError(create.error, field);
-  const known = ["name", "role", "zones"].some((f) => problem(f) !== undefined);
+  const known = ["name", "role", "zones", "acme_name", "expires_at"].some(
+    (f) => problem(f) !== undefined,
+  );
 
   return (
     <Dialog title="New API token" onClose={close}>
@@ -286,7 +292,7 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
             hint="One per line."
             value={zones}
             onChange={setZones}
-            error={noZones ? "Enter at least one zone." : problem("zones")}
+            error={noZones ? "Enter at least one zone." : zonesProblem(create.error, sent.zones)}
           />
         )}
         {role === "editor" && (
@@ -295,6 +301,7 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
             acmeName={acmeName}
             onAcmeOnly={setAcmeOnly}
             onAcmeName={setAcmeName}
+            error={problem("acme_name")}
           />
         )}
         <TextField
@@ -303,12 +310,13 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
           hint={expiryHint}
           value={expires}
           onChange={setExpires}
+          error={problem("expires_at")}
         />
         <ChangeError
           title="Could not create the token"
           change={create}
           known={known}
-          advice={<OnTheList what="token" name={sent} pages={pages} />}
+          advice={<OnTheList what="token" name={sent.name} pages={pages} />}
           onRead={pages.reload}
         />
         <div className="dialog-actions">
@@ -320,4 +328,12 @@ function NewTokenDialog({ onCreated, onClose, pages }: NewTokenDialogProps) {
       </form>
     </Dialog>
   );
+}
+
+/** What is wrong in the list of zones, with the name of the zone that it is about. */
+function zonesProblem(error: unknown, sent: string[]): Untrusted | undefined {
+  if (!(error instanceof ApiError)) return undefined;
+  const found = error.problem.errors?.find((e) => e.field === "zones");
+  const name = sent[found?.index ?? -1];
+  return found && name !== undefined ? joined`${name}: ${found.detail}` : found?.detail;
 }

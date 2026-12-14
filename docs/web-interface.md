@@ -6,19 +6,25 @@ the public API under `/api/v1`. It loads nothing from third parties: no fonts, C
 The light and dark themes follow the preference of the operating system. Times appear in the time zone of the browser,
 with UTC beside them.
 
-> **The interface is a prototype.** Every screen works, but with simulated data: nothing you see is real, nothing you
-> change reaches a DNS server, and reloading the page starts again. A yellow notice says so at the top of every page. It
-> goes away when the screens use the API of the server.
+> **Part of the interface waits for its routes.** The interface talks to the API of the server that it came from.
+> Signing in, the password, accounts, permissions, API tokens and the state of the server work, and are tested with a
+> real server. The other screens ask for their part of the API too: one that this version of the server does not have
+> yet says that it could not load.
 
-## Trying the prototype
+## Trying it with simulated data
+
+To see every screen without a server, run `npm ci` and `npm run dev` in `web/`. Nothing you see there is real, nothing
+you change reaches a DNS server, and reloading the page starts again. A yellow notice says so at the top of every page.
+The simulated data is not part of the binary.
 
 The sign-in page lists the simulated accounts: `admin` (administrator), `editor` (edits some zones), `viewer` (only
 reads) and `newcomer` (first access, must change the password). All use the password `prototype-only`, which opens
 nothing outside the prototype.
 
 **Prototype controls**, in the yellow notice, bring up what a real server shows only now and then: slow or failing
-answers, empty lists, a delayed or isolated server, somebody else changing the same records before your next save, an
-answer that is lost after the change is made, the end of the DNSSEC waiting periods and the end of your session.
+answers, empty lists, a delayed or isolated server, a warning of the server, somebody else changing the same records
+before your next save, an answer that is lost after the change is made, the end of the DNSSEC waiting periods and the
+end of your session.
 
 ## Screens
 
@@ -29,7 +35,7 @@ answer that is lost after the change is made, the end of the DNSSEC waiting peri
 | New reverse zone | administrators | creates the zones that cover a block such as `192.0.2.0/23`; explains the delegation of blocks smaller than /24 (RFC 2317) |
 | Records | everybody; editors change them | filter by name and type, a form for each record type or text, several changes saved together |
 | DNSSEC | everybody; administrators change it | state, DS to copy, guided key change and deactivation |
-| History | everybody; editors restore | who changed what and by which means, comparison with now, restoration of a set, a batch or the whole zone |
+| History | everybody; editors compare and restore | who changed what and by which means, comparison with now, restoration of a set, a batch or the whole zone |
 | TSIG keys | editors of the zone | keys for DNS UPDATE; the secret appears once |
 | Settings of a zone | administrators | query logging and deletion, which asks for the name of the zone |
 | Your account | everybody | password and API tokens; a token appears once |
@@ -41,9 +47,10 @@ A page that your role does not open, or a zone that you cannot see, shows no dat
 found. This keeps the screens clear; what protects the data is the API, which checks each request.
 
 The state of the server appears at the top of every page when there is something to say: it does not answer, it is
-isolated, its data is late, or an administrator turned on query logging or debug mode. What administrators turned on is
-folded in one line when there is another notice, so that all of them fit on a small phone: **Details** opens it, also
-with the keyboard.
+isolated, or its data is late. Administrators also see whether query logging or debug mode is on, whether secrets of
+other servers have not arrived yet, and what the server warns of, such as a certificate that was not renewed. What is
+only for administrators is folded in one line when there is another notice, so that all of them fit on a small phone:
+**Details** opens it, also with the keyboard.
 
 The notices, and the bar of pending changes at the bottom, stay on the screen when the page scrolls, as long as they
 leave to the page at least 40% of the height of the screen, and never less than 192 pixels (more with larger letters).
@@ -71,8 +78,8 @@ nothing was done. What you typed stays, and you do not have to reload the page:
   done over what is there. Records that are already as you sent them leave the pending changes, and the page says that
   they were already saved. If somebody else changed them meanwhile, you see both values.
 - **Read what is there now**, where the page offers it, or close the question: the page reads it again.
-- A zone or an account that was created is refused as one that already exists. Of several reverse zones, the page says
-  which ones were created, which one may have been and how many were not sent, and goes on from there.
+- A zone or an account that was created is refused as one that already exists. Several reverse zones are created
+  together, or none is: when the server says that all of them exist, the page knows that the first attempt created them.
 - The secret of an API token or of a TSIG key created in that way is lost. The form says whether the token or the key is
   on the list, without being closed, and **Read what is there now** looks again. Create another one with another name,
   and then remove the one that is there.
@@ -110,7 +117,8 @@ deletion are not asked about.
 Changes wait on the screen, marked in the list, until you press **Save changes**. All of them are saved as one batch, or
 none is. If somebody changed the same records after you read them, nothing is saved and each conflict shows your value
 beside the current one: keep the current value, use yours or edit it. The pending changes of a zone stay while you move
-between its sections. When a save ends without an answer, see [When something goes wrong](#when-something-goes-wrong).
+between its sections. What you change while a save is in progress waits for the next one, and starts from what was
+saved. When a save ends without an answer, see [When something goes wrong](#when-something-goes-wrong).
 
 A name without a final dot is inside the zone, as in zone files. The form shows the full name that it means.
 
@@ -120,6 +128,13 @@ you do not touch is saved exactly as it was, even if the form would not accept i
 A record set marked **Inactive** is stored but not answered: two servers accepted incompatible records at the same name,
 such as CNAME and A, and the newest one won. Deleting the winner makes the other active again, and the interface says so
 before you save.
+
+The history shows the changes that did not take effect too, marked **Not applied**: **Restore this value** brings back
+what one of them wrote. A restoration that would leave the zone invalid says why, and cannot be confirmed. In the
+history the serial of the SOA record is always 0, because each server sets its own.
+
+A block of addresses that needs several reverse zones creates all of them or none. If some already exist, the page says
+which, and offers to create only the others.
 
 ## Building the interface
 
@@ -142,18 +157,27 @@ that explains how to build it.
 
 | Command | What it does |
 |---|---|
-| `npm run dev` | development server with live reload; API calls go to `http://127.0.0.1:2080` |
+| `npm run dev` | development server with live reload and simulated data |
+| `npm run dev:server` | the same with a real server: API calls go to `http://127.0.0.1:2080` |
 | `npm run lint` | ESLint |
 | `npm run format:check` | Prettier, without changing files (`npm run format` fixes them) |
 | `npm run typecheck` | TypeScript type check |
 | `npm test` | unit tests |
 | `npm run test:coverage` | unit tests with coverage, failing below 70% |
 | `npm run build` | type check and production build into `web/dist/` |
-| `npm run test:browser` | build, then open every page in Google Chrome, served by the real Go handler |
+| `npm run test:browser` | build, then try the interface in Google Chrome, with a real server and with simulated data |
 
 `npm run test:browser` needs Go and Google Chrome; set `CHROME_PATH` to use another Chrome or Chromium executable.
-It serves the built interface with the real Go handler, through the small program in `web/scripts/serve`, which is
+It serves the interface with the real Go handler, through the small program in `web/scripts/serve`, which is
 checked by `make check` like the rest of the code and is not part of the `udns-server` binary.
+
+Part of it tries the interface that the server delivers (`web/scripts/browser/real.mjs`). It compiles `udns-server` and
+starts it on a free port of `127.0.0.1`, with a data folder of its own that is deleted at the end: the first access, an
+account with a permission in a zone, a token that is created, used and revoked, the end of a session and a session whose
+time is over. It also checks that the session is in a cookie that no script reads, and that nothing else stays in the
+browser.
+
+The rest tries every screen with simulated data, which is another build, in `web/node_modules/.cache/simulated`.
 It opens every address of `web/src/routes.tsx` as an administrator, an editor, a reader and an editor in a zone that
 they only read, in the light and dark themes, at 1280 and 360 pixels of width, and once more with nobody signed in. It
 also follows the main flows, with some of their errors. It fails on:
@@ -171,10 +195,10 @@ also follows the main flows, with some of their errors. It fails on:
 - an action that is missing for who has it, or that the API would refuse to who sees it;
 - an address that, with nobody signed in, shows anything other than the sign-in page.
 
-It does not replace trying a new screen with a screen reader. It takes a few minutes and is not part of
-`npm run test:coverage`. To run only some flows, build the interface and pass part of the name:
-`node scripts/browser-test.mjs dnssec`. `CPU_THROTTLE=6` makes the pages run six times slower, as on a busy machine:
-nothing may fail because of it.
+It does not replace trying a new screen with a screen reader. It takes a few minutes and is not part of `npm run
+test:coverage`. To run only some flows, run it once to have both builds, and then pass part of the name: `node
+scripts/browser-test.mjs dnssec`, or `"real server"` for the one with the real server. `CPU_THROTTLE=6` makes the pages
+run six times slower, as on a busy machine: nothing may fail because of it.
 
 A new page needs two declarations: who may open it, in `web/src/routes.tsx`, without which nobody sees it; and what it
 offers to each person, in `web/scripts/browser/screens.mjs`, without which the browser test fails.
@@ -218,16 +242,28 @@ These rules find mistakes; they do not stop who goes around them on purpose. Not
 - a function of the language or of a library that takes any value and gives a string, as `Array.prototype.join.call`,
   or that shows it outside the page, as `console.log`.
 
-When the types come from `openapi.yaml`, its free texts must keep the type `Untrusted`. What comes from the address of
-the page is a string for the compiler: show it with `<Data>` too.
+The generated types have `Untrusted` for every text of an answer, unless its format or its pattern in the contract
+leaves only printable ASCII in. In a request they have `Sent`: a string or `Raw`. What comes from the address of the
+page is a string for the compiler: show it with `<Data>` too.
 
 ESLint also refuses every way of reading a text as HTML, such as `innerHTML`, `srcdoc` or `dangerouslySetInnerHTML`, and
 of running it as code: `eval` and `new Function`.
 
 ### Answers of the API
 
-The type of an answer is only a promise until somebody checks it. `web/src/api/shapes.ts` has one check for each type of
-`web/src/api/types.ts`, and it is the only place that has them. Every function of `web/src/api/client.ts` names the
+The types of the API are in `web/src/api/contract.ts`, which a Go test writes from `openapi.yaml`. It fails when they
+are not the same, and so does `make check`. The file is never edited by hand. After a change to the contract, and `make
+contract-write`, this writes it, with the list of the error codes:
+
+```console
+$ go test ./web -run Contract -update-contract
+```
+
+A field that leaves the contract, or changes, then stops the compilation wherever the interface uses it.
+`web/src/api/types.ts` adds the little that is only of the interface.
+
+The type of an answer is only a promise until somebody checks it. `web/src/api/shapes.ts` has one check for each type,
+and it is the only place that has them. Every function of `web/src/api/client.ts` names the
 check of its answer. One that does not pass it, such as `null`, a list without `items` or an empty answer where a list
 is expected, becomes the error `foreign_answer`. A request that is not a `GET` and changes nothing says so with
 `harmless`; every other one is a change, and its error says in `uncertain` whether it may have been made. That is so for
@@ -237,12 +273,7 @@ the error of a change with `<ChangeError>`, which needs to know how to find out 
 `web/src/changes.test.tsx` tries every change of `client.ts` without an answer: a new one fails there until it is added.
 
 The codes are in `web/src/api/problem-codes.json`, with the status of each one and what became of the request. They come
-from `x-problem-codes`, in `openapi.yaml`, and a Go test fails when they are not the same. After a change to them, and
-`make contract-write`, this writes the file:
-
-```console
-$ go test ./web -run TestProblemCodes -update-problem-codes
-```
+from `x-problem-codes`, in `openapi.yaml`, in the same way as the types.
 
 The compiler refuses a check that forgets a field. An instant is accepted only as RFC 3339 writes it, with its time
 zone, as in `2026-12-13T10:00:00Z` or `2026-12-13T07:00:00.5-03:00`, whatever else the browser would understand. What
@@ -252,17 +283,20 @@ An error that escapes while a page is drawn stays inside the frame: see `contain
 
 ### Simulated data
 
-The screens call only the functions of `web/src/api/client.ts`, one for each route of the API, with the types of
-`web/src/api/types.ts`. They all go through `web/src/api/transport.ts`, which has the same form as `fetch` and today
-points to `web/src/mock/`, an API in memory that follows the permissions, versions and errors of the specifications.
-Only the transport and the entry point, `web/src/main.tsx`, import it, besides the tests, and ESLint refuses it anywhere
-else, as it does `import.meta`, the files of the tests and any other export of the transport. The entry point hands its
-notice and the list of accounts to the pages. To use the real API, the transport becomes `fetch`, the entry point stops
-handing them, `web/src/mock/` is removed and the types come from `openapi.yaml`.
+The screens call only the functions of `web/src/api/client.ts`, one for each route of the API. They all go through
+`web/src/api/transport.ts`, which is `fetch`. There are two entry points. `web/src/main.tsx` is the interface that the
+server delivers. `web/src/simulated.tsx` takes its place only when Vite runs with `--mode simulated`: it puts
+`web/src/mock/` in the place of `fetch`, an API in memory that follows the permissions, versions and errors of the
+contract, and hands its notice and the list of accounts to the pages. Only this entry point and the tests may import
+`web/src/mock/` or change the transport: ESLint refuses it anywhere else, as it does `import.meta` and the files of the
+tests.
+
+The unit tests run with the simulated data. `web/src/test/contract.ts` checks every answer that it gives, and every
+request that it accepts, against the contract, with the same rules that `internal/api/contract` has for the real server:
+the test where one of them is wrong fails at its end.
 
 Every request that changes something carries the header `X-UDNS-Request: web`, which a page of another site cannot add,
-as a protection against forged requests. The simulated API refuses a change without it. The name is provisional until
-the contract of the real API defines it.
+as a protection against forged requests. The real and the simulated API refuse a change without it.
 
 ## How the server delivers it
 

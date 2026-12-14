@@ -25,13 +25,13 @@ const restricted = {
     /^(Accounts|Servers|Logs|Query logging and debug|Audit|Access|Go to the accounts|See the servers|Change (query logging|debug mode))$/,
   "TSIG keys": /^TSIG keys$/,
   settings: /^(Settings|Change it)$/,
-  "create zones": /^(New zone|New reverse zone|Create (the first one|zone|\d+ zones))$/,
+  "create zones": /^(New zone|New reverse zone|Create (the first one|zone|\d+ zones|only .+))$/,
   "delete the zone": /^Delete zone…$/,
   "change records": /^(Add record set|(Edit|Delete|Select) \S+ [A-Z0-9]+)$/,
-  "restore records": /^(Undo this batch|Restore) /,
+  "restore records": /^(Undo this batch|Restore|Compare with now) /,
   "change TSIG keys": /^(New key|Delete [a-z0-9-]+)$/,
   "change DNSSEC":
-    /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key).*$/,
+    /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key|Keep DNSSEC on).*$/,
   "turn logs on and off": /^Turn (query logging|debug mode) (on|off)$/,
   "change accounts":
     /^(New account|Save|Administrator|Give access|Make (editor|viewer) in .+|Remove access to .+|Reset password…|Deactivate|Activate|Delete account…)$/,
@@ -44,7 +44,6 @@ const free = [
   /^(Records|DNSSEC|History)$/,
   /^(Load more|Show all \d+|Show it|Only inactive \(\d+\)|Copy .+)$/,
   /^(Show|Hide) \d+ changes? of .+$/,
-  /^Compare with now .+$/,
   /^(Change password|New token|Revoke .+)$/,
   // A zone in a list, which always has a dot: a single word may be an action without a rule.
   /^[a-z0-9-]+(\.[a-z0-9-]+)+$/,

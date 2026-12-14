@@ -1,8 +1,8 @@
 import { act, renderHook } from "@testing-library/react";
-import { expect, it } from "vitest";
-import type { RRset } from "../../api/types";
+import { describe, expect, it } from "vitest";
+import type { EditResult, RRset, RRsetValue } from "../../api/types";
 import { untrusted } from "../../untrusted";
-import { draftKey, isThere, useDrafts, type Draft } from "./drafts";
+import { draftKey, isThere, setAfter, useDrafts, type Draft } from "./drafts";
 
 const value = (ttl: number, ...records: string[]) => ({ ttl, records: records.map(untrusted) });
 const draft = (type: string, wanted: Draft["value"], base: RRset | null = null): Draft => ({
@@ -66,4 +66,108 @@ it("forgets what was known of changes that are not pending anymore", () => {
     now().clear();
   });
   expect([now().list.length, now().unsure.size, now().failure]).toEqual([0, 0, undefined]);
+});
+
+describe("a save that ends", () => {
+  const set = (type: string, version: string, ttl: number): RRset => ({
+    name: untrusted("www"),
+    type,
+    ...value(ttl, "x"),
+    active: true,
+    editable: true,
+    inactive_reason: null,
+    version,
+    updated_at: "2026-12-14T10:00:00Z",
+    updated_by: null,
+    superseded_by: [],
+    supersedes: [],
+  });
+  const edit = (base: RRset | null, next: RRsetValue | null, type = "A"): Draft => ({
+    ...draft(type, next),
+    base,
+  });
+  /** Sends the first changes, makes the others meanwhile, and ends the save. */
+  const during = (sent: Draft[], now: RRset | null, meanwhile: Draft[]) => {
+    const { result } = renderHook(() => useDrafts());
+    act(() => {
+      result.current.put(...sent);
+    });
+    const list = result.current.list;
+    act(() => {
+      result.current.put(...meanwhile);
+    });
+    act(() => {
+      result.current.settle(list, () => now);
+    });
+    return result;
+  };
+  const before = set("A", "1", 300);
+  const after = set("A", "2", 600);
+
+  it("leaves what was added meanwhile", () => {
+    const added = edit(set("AAAA", "1", 300), null, "AAAA");
+    const result = during([edit(before, value(600, "x"))], after, [added]);
+    expect(result.current.list).toEqual([added]);
+  });
+
+  it("gives another value of the same set what was saved to start from", () => {
+    const again = edit(before, value(900, "x"));
+    const result = during([edit(before, value(600, "x"))], after, [again]);
+    expect(result.current.list).toEqual([{ ...again, base: after }]);
+    // Also when it starts later, from a list that was not read again yet.
+    act(() => {
+      result.current.clear();
+    });
+    const late = during([edit(before, value(600, "x"))], after, []);
+    expect(late.current.list).toEqual([]);
+    act(() => {
+      late.current.put(again);
+    });
+    expect(late.current.list).toEqual([{ ...again, base: after }]);
+  });
+
+  it("drops what is the same as what was saved", () => {
+    const back = during([edit(before, null)], null, [edit(before, null)]);
+    expect(back.current.list).toEqual([]);
+  });
+
+  it("creates again a set that was deleted, and changes one that was created", () => {
+    const created = edit(before, value(900, "x"));
+    expect(during([edit(before, null)], null, [created]).current.list[0]?.base).toBeNull();
+    const changed = edit(null, value(900, "x"));
+    const result = during([edit(null, value(600, "x"))], after, [changed]);
+    expect(result.current.list[0]?.base).toBe(after);
+  });
+
+  it("knows each set after it", () => {
+    const result: EditResult = {
+      batch: "9",
+      changes: [
+        {
+          item: "rrset",
+          action: "changed",
+          name: untrusted("www"),
+          type: "A",
+          before: value(300, "x"),
+          after: value(600, "X"),
+          applied: true,
+        },
+      ],
+      problems: [],
+      warnings: [],
+      content_version: "9",
+    };
+    expect(setAfter(edit(before, value(600, "x")), result)).toMatchObject({
+      version: "9",
+      ...value(600, "X"),
+    });
+    expect(setAfter(edit(null, value(600, "x")), result)).toMatchObject({
+      version: "9",
+      active: true,
+    });
+    expect(setAfter(edit(before, null), result)).toBeNull();
+    // It had already this value, so nothing changed.
+    const same = edit(set("MX", "1", 300), value(300, "x"), "MX");
+    expect(setAfter(same, result)).toBe(same.base);
+  });
 });

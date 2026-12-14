@@ -25,21 +25,21 @@ export function NewZonePage() {
   const typed = name !== "" || nameservers !== "" || contact !== "";
   const { forget } = useUnsaved(typed ? "The new zone" : undefined);
   const create = useAction(async () => {
-    const zone = await api.createZone({
-      name,
+    const { items } = await api.createZones({
+      names: [name.trim()],
       nameservers: splitNames(nameservers),
       contact: contactName(contact),
     });
     notify(
       <>
-        Zone <Data value={zone.name} /> created.
+        Zone <Data value={items[0]?.name ?? name.trim()} /> created.
       </>,
     );
     forget();
-    await navigate(zonePath(zone.name));
+    await navigate(zonePath(items[0]?.name ?? name.trim()));
   });
   const problem = (field: string) => problems[field] ?? fieldError(create.error, field);
-  const known = ["name", "nameservers", "contact"].some((f) => fieldError(create.error, f));
+  const known = ["names", "nameservers", "contact"].some((f) => fieldError(create.error, f));
 
   return (
     <Page title="New zone">
@@ -50,7 +50,7 @@ export function NewZonePage() {
           e.preventDefault();
           const found = checkAuthority(nameservers, contact);
           const badName = nameError(name.trim());
-          if (badName !== undefined) found.name = badName;
+          if (badName !== undefined) found.names = badName;
           setProblems(found);
           create.clear();
           if (Object.keys(found).length === 0) create.run();
@@ -63,7 +63,7 @@ export function NewZonePage() {
           required
           value={name}
           onChange={setName}
-          error={problem("name")}
+          error={problem("names")}
           hint={
             <>
               For the names of a block of addresses, use{" "}

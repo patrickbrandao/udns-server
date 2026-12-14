@@ -1,0 +1,602 @@
+/*
+ * Written from openapi.yaml by web/contracttypes_test.go: do not change it by hand.
+ *
+ *     go test ./web -run Contract -update-contract
+ *
+ * A text of an answer is Untrusted (see untrusted.ts), unless its format or its pattern leaves only
+ * printable ASCII in it, and it is not a secret. One of a request is Sent.
+ */
+
+import type { Sent, Untrusted } from "../untrusted";
+
+export interface AccessEntry {
+  /** Account of the credential, or `null` without a valid one. */
+  account: Untrusted | null;
+  id: string;
+  ip: string;
+  method: string;
+  /** Path of the request, without its query. */
+  route: Untrusted;
+  status: number;
+  time: string;
+}
+
+export interface AccessPage {
+  items: AccessEntry[];
+  next_cursor: string | null;
+}
+
+export interface Account {
+  administrator: boolean;
+  email: Untrusted | null;
+  /** The password is temporary. */
+  must_change_password: boolean;
+  username: Untrusted;
+}
+
+export interface AuditEntry {
+  /** Who did it, or `null` when nobody was identified. */
+  account: Untrusted | null;
+  /** What was done, such as `user.create`. */
+  action: string;
+  detail: Untrusted | null;
+  id: string;
+  /** From where, or `null` in the command line. */
+  ip: string | null;
+  origin: Origin;
+  /** The account, the zone, the server or other item. */
+  target: Untrusted;
+  time: string;
+}
+
+export interface AuditPage {
+  items: AuditEntry[];
+  next_cursor: string | null;
+}
+
+/** Changes made together. */
+export interface Batch {
+  author: Untrusted;
+  changes: HistoryChange[];
+  id: string;
+  origin: Origin;
+  /** Server where it was made. */
+  server: Untrusted;
+  time: string;
+}
+
+export interface BatchConflict extends Problem {
+  /** The changes of the batch whose set is not in the version that was read: all of them, or the first ones when the sets have more than 1 MB together. */
+  conflicts: Conflict[];
+}
+
+export interface BatchPage {
+  items: Batch[];
+  next_cursor: string | null;
+}
+
+export interface Conflict {
+  /** The set as it is now, or `null` when it does not exist. */
+  current: RRset | null;
+  index: number;
+  name: Untrusted;
+  type: string;
+}
+
+export interface CreatedToken {
+  /** The value of the token, shown only now. */
+  secret: Untrusted;
+  token: Token;
+}
+
+export interface CreatedTsigKey {
+  /** The secret in Base64, shown only now. */
+  secret: Untrusted;
+  tsig_key: TsigKey;
+}
+
+export interface CreatedZones {
+  items: Zone[];
+}
+
+export interface Credentials {
+  password: Sent;
+  username: Sent;
+}
+
+export interface DeleteChange {
+  name: Sent;
+  op: "delete";
+  type: string;
+  version: string;
+}
+
+export type Denial = "nsec3" | "nsec";
+
+export interface Dnssec {
+  /** The actions that apply now, for an administrator. */
+  allowed_actions: DnssecAction[];
+  /** How the zone proves that a name does not exist, or `null` without DNSSEC. */
+  denial: Denial | null;
+  /** The DS records that the registrar has to have. */
+  ds: DsRecord[];
+  keys: DnssecKey[];
+  /** The one that is being prepared, or `null`. It takes over when it is complete. */
+  next_denial: Denial | null;
+  /** What is missing. `publish_ds`, `replace_ds` and `remove_ds` are for a person, at the registrar, who then confirms; `wait_zone_ttl` and `wait_ds_ttl` end by themselves, at `wait_until`. */
+  next_step: "publish_ds" | "wait_zone_ttl" | "replace_ds" | "wait_ds_ttl" | "remove_ds" | null;
+  state: DnssecState;
+  version: string;
+  /** The end of the waiting period, or `null`. */
+  wait_until: string | null;
+}
+
+export type DnssecAction = "enable" | "confirm-ds" | "roll-key" | "cancel" | "disable" | "confirm-ds-removed" | "set-denial";
+
+export interface DnssecConflict extends Problem {
+  current: Dnssec;
+}
+
+/** A key, only with its public part. */
+export interface DnssecKey {
+  created_at: string;
+  /** Data of the DNSKEY record, for the registrars that ask for it instead of the DS. */
+  dnskey: string;
+  key_tag: number;
+  /** `incoming` and `outgoing` are the new key and the old one during a change. */
+  state: "active" | "incoming" | "outgoing";
+}
+
+export interface DnssecOptions {
+  /** Without it, `enable` uses `nsec3`. */
+  denial?: Denial;
+  /** Without it, the server waits for 86400 seconds. */
+  ds_ttl?: number;
+}
+
+/** `unsigned`: no DNSSEC. `awaiting_ds`: signed, and the DS is not at the registrar yet. `active`: complete. `rolling`: the key is being changed. `disabling`: still signed, until the DS is gone. */
+export type DnssecState = "unsigned" | "awaiting_ds" | "active" | "rolling" | "disabling";
+
+export interface DsRecord {
+  algorithm: number;
+  digest: string;
+  digest_type: number;
+  key_tag: number;
+  /** Data of the DS record, ready to copy. */
+  record: string;
+  /** `new` is the one that takes the place of `current` in a change of key. */
+  use: "current" | "new";
+}
+
+export interface EditResult {
+  /** The `id` of the batch, which is also the new version of each set that it changed. `null` in a dry run. */
+  batch: string | null;
+  changes: HistoryChange[];
+  /** The `content_version` of the zone after the change or, in a dry run, now. */
+  content_version: string;
+  /** Only in a dry run, what would refuse the change (`invalid_zone`). Empty when it would be accepted. */
+  problems: Finding[];
+  /** What to look at, and does not refuse the change: in what was sent, such as a TXT without quotes that became several strings, and in the zone, also what was there before. */
+  warnings: Finding[];
+}
+
+/** Something wrong, or something to look at. */
+export interface Finding {
+  detail: Untrusted;
+  /** Field of the request that it is about, or `null`. */
+  field: string | null;
+  /** Position in the list of the request (`changes`, `names` or `zones`) or, in a restoration, in `changes` of the same answer. `null` when it is not about one item. */
+  index: number | null;
+  /** Name of the set that it is about, or `null`. */
+  name: Untrusted | null;
+  /** Type of the set that it is about, or `null`. */
+  type: string | null;
+}
+
+export interface HistoryChange {
+  action: "created" | "changed" | "deleted";
+  after: RRsetValue | null;
+  /** False when the change lost to one made at the same time in another server. It can be restored. */
+  applied: boolean;
+  before: RRsetValue | null;
+  /** What changed. Only a set of records (`rrset`) has name, type and values. */
+  item: "rrset" | "zone" | "dnssec";
+  name: Untrusted | null;
+  type: string | null;
+}
+
+export interface NewBatch {
+  /** At most one change for each set. Together, with the values before them, they have up to 1 MB. */
+  changes: (PutChange | DeleteChange)[];
+}
+
+export interface NewToken {
+  acme_name: Sent | null;
+  acme_only: boolean;
+  /** In the future, or `null` for no end. */
+  expires_at: string | null;
+  /** Unique among the tokens of the account. */
+  name: Sent;
+  /** At most the one of the account in each zone of the list. `acme_only` takes `editor`. */
+  role: Role;
+  /** `null` for every zone of the account. A zone that the account does not see is refused with the same error as one that does not exist. */
+  zones: Sent[] | null;
+}
+
+export interface NewTsigKey {
+  acme_name: Sent | null;
+  acme_only: boolean;
+  algorithm: TsigAlgorithm;
+  /** In the future, or `null` for no end. */
+  expires_at: string | null;
+  name: string;
+}
+
+export interface NewUser {
+  administrator: boolean;
+  email: Sent | null;
+  password: Sent;
+  username: Sent;
+}
+
+export interface NewZones {
+  /** Mailbox of the SOA record, as a name: `first.last@example.net` is `first\.last.example.net.`. An address with `@` is refused. */
+  contact: Sent;
+  names: Sent[];
+  /** Targets of the NS records. The first one is also the primary server of the SOA record. */
+  nameservers: Sent[];
+}
+
+/** Where a change came from. `web` is a session, `api` a token, and `server` what a server did by itself, or in a way that this version does not know. */
+export type Origin = "web" | "api" | "mcp" | "dns_update" | "cli" | "server";
+
+export interface PasswordChange {
+  current_password: Sent;
+  new_password: Sent;
+}
+
+export interface Permission {
+  role: ZoneRole;
+  version: string;
+  zone: Untrusted;
+}
+
+export interface PermissionConflict extends Problem {
+  /** The permission as it is now, or `null` when it does not exist. */
+  current: Permission | null;
+}
+
+export interface PermissionInput {
+  role: ZoneRole;
+}
+
+export interface PermissionPage {
+  items: Permission[];
+  next_cursor: string | null;
+}
+
+/** Error, as in RFC 9457. */
+export interface Problem {
+  code: ProblemCode;
+  detail: Untrusted;
+  status: number;
+  /** The name of the status, always the same one. */
+  title: Untrusted;
+  type: "about:blank";
+}
+
+/** Stable code for programs. x-problem-codes has the meaning of each one. */
+export type ProblemCode = "malformed_request" | "invalid_cursor" | "authentication_required" | "invalid_token" | "invalid_credentials" | "forbidden" | "credential_not_accepted" | "password_change_required" | "forged_request" | "insecure_connection" | "not_found" | "route_not_found" | "method_not_allowed" | "zone_exists" | "user_exists" | "name_in_use" | "limit_reached" | "last_administrator" | "own_server" | "dnssec_wrong_state" | "dnssec_waiting" | "secret_missing" | "log_unavailable" | "version_conflict" | "body_too_large" | "unsupported_media_type" | "invalid_request" | "invalid_zone" | "version_required" | "rate_limited" | "too_many_attempts" | "internal_error" | "result_unknown" | "not_ready" | "overloaded" | "storage_unavailable" | "storage_full" | "writes_stopped";
+
+export interface ProblemWithErrors extends Problem {
+  /** What is wrong, item by item and field by field; the first 1000. */
+  errors: Finding[];
+}
+
+export interface PutChange {
+  name: Sent;
+  op: "put";
+  records: Sent[];
+  ttl?: number;
+  type: string;
+  /** The version that was read, or `null` to create the set. */
+  version: string | null;
+}
+
+export interface QueryEntry {
+  client: string;
+  /** Microseconds to answer. */
+  duration_us: number;
+  name: Untrusted;
+  port: number;
+  rcode: string;
+  server: Untrusted;
+  /** Bytes of the answer. */
+  size: number;
+  time: string;
+  transport: "udp" | "tcp" | "dot" | "doh";
+  type: string;
+  /** The view that answered, or `null` for the default one. */
+  view: string | null;
+  /** The zone that answered, or `null` when the name is of none. */
+  zone: Untrusted | null;
+}
+
+export interface QueryPage {
+  items: QueryEntry[];
+  next_cursor: string | null;
+}
+
+/** The records with the same name and type. */
+export interface RRset {
+  /** Whether the set is in the answers. */
+  active: boolean;
+  /** Whether the API changes sets of this type. One that is not can still be deleted, unless the server makes it. */
+  editable: boolean;
+  /** `superseded`: a CNAME and other types were created at this name in different servers, and the newest stays. `not_accepted`: it came from a server of another version, and this one does not know how to use it. */
+  inactive_reason: "superseded" | "not_accepted" | null;
+  name: Untrusted;
+  records: Untrusted[];
+  /** Types of the sets of the same name that took the place of this one. */
+  superseded_by: string[];
+  /** Types of the sets of the same name that become active again if this one is deleted. */
+  supersedes: string[];
+  ttl: number;
+  type: string;
+  updated_at: string;
+  /** Who made the last change, or `null` when it is no longer in the history. */
+  updated_by: Untrusted | null;
+  version: string;
+}
+
+export interface RRsetConflict extends Problem {
+  /** The set as it is now, or `null` when it does not exist. */
+  current: RRset | null;
+}
+
+export interface RRsetInput {
+  records: Sent[];
+  ttl?: number;
+}
+
+export interface RRsetPage {
+  items: RRset[];
+  next_cursor: string | null;
+}
+
+export interface RRsetValue {
+  records: Untrusted[];
+  ttl: number;
+}
+
+/** All the sets that a batch changed. */
+export interface RestoreBatch {
+  batch: string;
+  scope: "batch";
+  value?: RestoreValue;
+}
+
+/** All the sets of the zone, as they were right after a batch. */
+export interface RestoreInstant {
+  batch: string;
+  scope: "instant";
+}
+
+/** One set of a batch. */
+export interface RestoreRRset {
+  batch: string;
+  name: Sent;
+  scope: "rrset";
+  type: string;
+  value?: RestoreValue;
+}
+
+export type RestoreTarget = RestoreRRset | RestoreBatch | RestoreInstant;
+
+/** The value from before the batch, or the one that the batch wrote, for what lost to another change. */
+export type RestoreValue = "before" | "after";
+
+export type Role = "administrator" | "editor" | "viewer";
+
+export interface Server {
+  /** Where the others reach it, with the port. */
+  addresses: Untrusted[];
+  connected: boolean;
+  id: string;
+  /** Delay of the last batches, in milliseconds, or `null`. */
+  lag_ms: number | null;
+  /** Last time that it confirmed a batch, or `null`. */
+  last_confirmed_at: string | null;
+  name: Untrusted;
+  /** Batches that it has not confirmed. */
+  pending_batches: number;
+  /** It is the server that answers. */
+  self: boolean;
+  /** Start of the connection, or of the time without one. */
+  since: string;
+  /** Version of the program. */
+  software: Untrusted;
+  /** Its state, or `null` when this server does not know it. */
+  state: SyncState | null;
+  version: string;
+  warnings: Warning[];
+}
+
+export interface ServerConflict extends Problem {
+  current: Server;
+}
+
+export interface ServerPage {
+  items: Server[];
+  next_cursor: string | null;
+}
+
+export interface ServerSwitch extends Switch {
+  version: string;
+}
+
+export interface ServerSwitchChange {
+  enabled: boolean;
+  /** For how long. Required to turn it on, and `null` to turn it off. */
+  hours: number | null;
+}
+
+export interface Status {
+  /** Debug mode of this server. */
+  debug: Switch;
+  /** Items whose secret part has not arrived from the other servers. */
+  missing_secrets: number;
+  peers_connected: number;
+  /** The other servers of the group. */
+  peers_total: number;
+  /** Batches to receive and to send. */
+  pending_batches: number;
+  /** Logging of every query in this server. */
+  query_log: Switch;
+  server: Untrusted;
+  /** Since when it is in this state. */
+  since: string;
+  state: SyncState;
+  warnings: Warning[];
+}
+
+/** Something that logs more than usual, and turns itself off at `until`. */
+export interface Switch {
+  enabled: boolean;
+  /** When it turns itself off, or `null` when it is off or has no end. */
+  until: string | null;
+}
+
+export interface SwitchConflict extends Problem {
+  current: ServerSwitch;
+}
+
+/** `waiting`: the first copy is not complete, and the server does not answer queries. `synchronized`: it has the same as all the others. `delayed`: connected, with batches to receive or to send. `partial`: without connection to some servers. `isolated`: without connection to any. */
+export type SyncState = "waiting" | "synchronized" | "delayed" | "partial" | "isolated";
+
+export interface Token {
+  acme_name: Untrusted | null;
+  /** It only reads and changes the TXT records of `_acme-challenge`. */
+  acme_only: boolean;
+  created_at: string;
+  expires_at: string | null;
+  id: string;
+  /** Last use in this server since it started, or `null`. */
+  last_used_at: string | null;
+  name: Untrusted;
+  role: Role;
+  version: string;
+  /** The zones that it reaches, or `null` for every zone of the account, also the ones to come. */
+  zones: Untrusted[] | null;
+}
+
+export interface TokenConflict extends Problem {
+  current: Token;
+}
+
+export interface TokenPage {
+  items: Token[];
+  next_cursor: string | null;
+}
+
+export type TsigAlgorithm = "hmac-sha256" | "hmac-sha512";
+
+export interface TsigKey {
+  acme_name: Untrusted | null;
+  /** It only changes the TXT records of `_acme-challenge`. */
+  acme_only: boolean;
+  algorithm: TsigAlgorithm;
+  created_at: string;
+  expires_at: string | null;
+  id: string;
+  /** The name of the key for the client of DNS UPDATE, which is `name` and the name of the zone. */
+  key_name: Untrusted;
+  name: string;
+  /** The account that created it. If it loses the role in the zone, the key stops working. */
+  owner: Untrusted;
+  version: string;
+}
+
+export interface TsigKeyConflict extends Problem {
+  current: TsigKey;
+}
+
+export interface TsigKeyPage {
+  items: TsigKey[];
+  next_cursor: string | null;
+}
+
+export interface User extends Account {
+  /** An account that is not active does not sign in, and its tokens and TSIG keys do not work. */
+  active: boolean;
+  created_at: string;
+  /** Last time in this server since it started, or `null`. */
+  last_sign_in_at: string | null;
+  version: string;
+}
+
+export interface UserChange {
+  active?: boolean;
+  administrator?: boolean;
+  email?: Sent | null;
+  password?: Sent;
+}
+
+export interface UserConflict extends Problem {
+  current: User;
+}
+
+export interface UserPage {
+  items: User[];
+  next_cursor: string | null;
+}
+
+export interface WaitingProblem extends Problem {
+  /** When the action starts to apply. Only with the code `dnssec_waiting`. */
+  available_at?: string;
+}
+
+/** A state of a server that asks for an administrator. */
+export interface Warning {
+  code: "clock_skew" | "incompatible_version" | "duplicate_identity" | "writes_stopped" | "no_administrator" | "certificate_not_renewed" | "backup_disabled" | "backup_failed";
+  detail: Untrusted;
+}
+
+export interface Zone {
+  /** Version of the newest change of anything in the zone. It is what a restoration sends in `If-Match`. */
+  content_version: string;
+  dnssec: DnssecState;
+  /** Sets that are not in the answers. */
+  inactive_rrset_count: number;
+  name: Untrusted;
+  /** Logging of the queries for this zone, in all the servers. */
+  query_log: Switch;
+  /** Role of the account in this zone, or of the token when it is less. */
+  role: Role;
+  rrset_count: number;
+  /** Serial of the SOA record, set by the server. */
+  serial: number;
+  /** Names with a TXT of ACME older than 24 hours, the first 100. Nothing deletes them. */
+  stale_challenges: Untrusted[];
+  /** When anything in the zone last changed. */
+  updated_at: string;
+  /** Version of the zone itself, which a change of its records does not change. */
+  version: string;
+}
+
+export interface ZoneConflict extends Problem {
+  current: Zone;
+}
+
+export interface ZonePage {
+  items: Zone[];
+  next_cursor: string | null;
+}
+
+export type ZoneRole = "editor" | "viewer";
+
+export interface ZoneSwitchChange {
+  enabled: boolean;
+  /** For how long, or `null` for no end and to turn it off. */
+  hours: number | null;
+}

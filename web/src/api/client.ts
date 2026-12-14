@@ -4,21 +4,30 @@ import * as shapes from "./shapes";
 import { transport } from "./transport";
 import type {
   Change,
-  Denial,
+  Credentials,
   DnssecAction,
+  DnssecOptions,
+  NewBatch,
   NewToken,
   NewTsigKey,
-  NewZone,
+  NewUser,
+  NewZones,
+  PasswordChange,
   Permission,
+  PermissionInput,
   Problem,
   RestoreTarget,
-  Role,
   Sent,
   Server,
+  ServerSwitch,
+  ServerSwitchChange,
   Token,
   TsigKey,
   User,
+  UserChange,
   Zone,
+  ZoneRole,
+  ZoneSwitchChange,
 } from "./types";
 
 interface ErrorFacts {
@@ -91,8 +100,8 @@ export function setUnauthorizedListener(listener: UnauthorizedListener | undefin
 
 interface Options {
   body?: unknown;
-  /** Version read before the change, sent in If-Match. */
-  version?: string;
+  /** Version read before the change, sent in If-Match, or null for what must not exist yet. */
+  version?: string | null;
   signal?: AbortSignal;
   /** A request that is not a GET and changes nothing of the zones or accounts. */
   harmless?: boolean;
@@ -208,7 +217,8 @@ function prepare(method: string, { body, version, signal }: Options): RequestIni
     }
     if (body !== undefined) headers.set("Content-Type", "application/json");
     // A version that no header can have, from a server that is not well, is refused here.
-    if (version !== undefined) headers.set("If-Match", `"${version}"`);
+    if (version === null) headers.set("If-None-Match", "*");
+    else if (version !== undefined) headers.set("If-Match", `"${version}"`);
     return {
       method,
       headers,
@@ -284,21 +294,31 @@ function query(path: string, params: Record<string, string | null | undefined>):
   return text === "" ? path : `${path}?${text}`;
 }
 
+/** The own switches of the server that answers, by their path: both work in the same way. */
+export type ServerSwitchName = "query-log" | "debug";
+
 export interface RRsetFilter {
-  name?: string;
+  /** Part of the name. */
+  search?: string;
   type?: string;
   /** Only the sets kept inactive. */
   inactive?: boolean;
 }
 
+const zonePath = (zone: AnyText) => `/zones/${addressPart(zone)}`;
+const userPath = (username: AnyText) => `/users/${addressPart(username)}`;
+
 /** Every operation of the interface, by route of specs/009. */
 export const api = {
   login: (username: Sent, password: string) =>
-    call(shapes.isAccount, "POST", "/session", { body: { username, password }, harmless: true }),
+    call(shapes.isAccount, "POST", "/session", {
+      body: { username, password } satisfies Credentials,
+      harmless: true,
+    }),
   logout: () => call(shapes.isNothing, "DELETE", "/session", { harmless: true }),
   me: (signal?: AbortSignal) => call(shapes.isAccount, "GET", "/me", signal ? { signal } : {}),
-  changePassword: (current: string, password: string) =>
-    call(shapes.isAccount, "PUT", "/me/password", { body: { current, password } }),
+  changePassword: (change: PasswordChange) =>
+    call(shapes.isAccount, "PUT", "/me/password", { body: change }),
   status: (signal: AbortSignal) => call(shapes.isStatus, "GET", "/status", { signal }),
 
   zones: (search: string, cursor: string | null, signal: AbortSignal) =>
@@ -307,17 +327,18 @@ export const api = {
   zonesLogging: (cursor: string | null, signal: AbortSignal) =>
     call(shapes.isZones, "GET", query("/zones", { query_log: "true", cursor }), { signal }),
   zone: (zone: AnyText, signal: AbortSignal) =>
-    call(shapes.isZone, "GET", `/zones/${addressPart(zone)}`, { signal }),
-  createZone: (zone: NewZone) => call(shapes.isZone, "POST", "/zones", { body: zone }),
+    call(shapes.isZone, "GET", zonePath(zone), { signal }),
+  /** Creates all of them, or none. */
+  createZones: (zones: NewZones) => call(shapes.isCreatedZones, "POST", "/zones", { body: zones }),
   deleteZone: (zone: Zone) =>
-    call(shapes.isNothing, "DELETE", `/zones/${addressPart(zone.name)}`, { version: zone.version }),
+    call(shapes.isNothing, "DELETE", zonePath(zone.name), { version: zone.version }),
 
   rrsets: (zone: AnyText, filter: RRsetFilter, cursor: string | null, signal: AbortSignal) =>
     call(
       shapes.isRRsets,
       "GET",
-      query(`/zones/${addressPart(zone)}/rrsets`, {
-        name: filter.name,
+      query(`${zonePath(zone)}/rrsets`, {
+        search: filter.search,
         type: filter.type,
         active: filter.inactive ? "false" : undefined,
         cursor,
@@ -325,58 +346,48 @@ export const api = {
       { signal },
     ),
   saveBatch: (zone: AnyText, changes: Change[]) =>
-    call(shapes.isBatch, "POST", `/zones/${addressPart(zone)}/batches`, { body: { changes } }),
-
-  history: (zone: AnyText, name: string, cursor: string | null, signal: AbortSignal) =>
-    call(shapes.isBatches, "GET", query(`/zones/${addressPart(zone)}/history`, { name, cursor }), {
-      signal,
+    call(shapes.isEditResult, "POST", `${zonePath(zone)}/batches`, {
+      body: { changes } satisfies NewBatch,
     }),
+
+  /** `name` is a whole one, or "" for every name. */
+  history: (zone: AnyText, name: string, cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isBatches, "GET", query(`${zonePath(zone)}/history`, { name, cursor }), { signal }),
   planRestore: (zone: AnyText, target: RestoreTarget, signal: AbortSignal) =>
-    call(shapes.isRestorePlan, "POST", `/zones/${addressPart(zone)}/restore`, {
-      body: { ...target, dry_run: true },
+    call(shapes.isEditResult, "POST", `${zonePath(zone)}/restore?dry_run=true`, {
+      body: target,
       signal,
       harmless: true,
     }),
+  /** `version` is the `content_version` of the plan. */
   restore: (zone: AnyText, target: RestoreTarget, version: string) =>
-    call(shapes.isBatch, "POST", `/zones/${addressPart(zone)}/restore`, { body: target, version }),
+    call(shapes.isEditResult, "POST", `${zonePath(zone)}/restore`, { body: target, version }),
 
   dnssec: (zone: AnyText, signal: AbortSignal) =>
-    call(shapes.isDnssec, "GET", `/zones/${addressPart(zone)}/dnssec`, { signal }),
-  dnssecAction: (
-    zone: AnyText,
-    action: DnssecAction,
-    version: string,
-    body: { denial?: Denial; ds_ttl?: number } = {},
-  ) =>
-    call(shapes.isDnssec, "POST", `/zones/${addressPart(zone)}/dnssec/${action}`, {
-      body,
-      version,
-    }),
+    call(shapes.isDnssec, "GET", `${zonePath(zone)}/dnssec`, { signal }),
+  dnssecAction: (zone: AnyText, action: DnssecAction, version: string, body: DnssecOptions = {}) =>
+    call(shapes.isDnssec, "POST", `${zonePath(zone)}/dnssec/${action}`, { body, version }),
 
-  setZoneQueryLog: (zone: Zone, enabled: boolean, hours: number | null) =>
-    call(shapes.isZone, "PUT", `/zones/${addressPart(zone.name)}/query-log`, {
-      body: { enabled, hours },
+  setZoneQueryLog: (zone: Zone, change: ZoneSwitchChange) =>
+    call(shapes.isZone, "PUT", `${zonePath(zone.name)}/query-log`, {
+      body: change,
       version: zone.version,
     }),
 
-  tsigKeys: (zone: AnyText, signal: AbortSignal) =>
-    call(shapes.isTsigKeys, "GET", `/zones/${addressPart(zone)}/tsig-keys`, { signal }),
+  tsigKeys: (zone: AnyText, cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isTsigKeys, "GET", query(`${zonePath(zone)}/tsig-keys`, { cursor }), { signal }),
   createTsigKey: (zone: AnyText, key: NewTsigKey) =>
-    call(shapes.isCreatedTsigKey, "POST", `/zones/${addressPart(zone)}/tsig-keys`, {
+    call(shapes.isCreatedTsigKey, "POST", `${zonePath(zone)}/tsig-keys`, {
       body: key,
       secret: "key",
     }),
   deleteTsigKey: (zone: AnyText, key: TsigKey) =>
-    call(
-      shapes.isNothing,
-      "DELETE",
-      `/zones/${addressPart(zone)}/tsig-keys/${addressPart(key.id)}`,
-      {
-        version: key.version,
-      },
-    ),
+    call(shapes.isNothing, "DELETE", `${zonePath(zone)}/tsig-keys/${addressPart(key.id)}`, {
+      version: key.version,
+    }),
 
-  tokens: (signal: AbortSignal) => call(shapes.isTokens, "GET", "/tokens", { signal }),
+  tokens: (cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isTokens, "GET", query("/tokens", { cursor }), { signal }),
   createToken: (token: NewToken) =>
     call(shapes.isCreatedToken, "POST", "/tokens", { body: token, secret: "token" }),
   deleteToken: (token: Token) =>
@@ -384,64 +395,45 @@ export const api = {
       version: token.version,
     }),
 
-  users: (signal: AbortSignal) => call(shapes.isUsers, "GET", "/users", { signal }),
+  users: (cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isUsers, "GET", query("/users", { cursor }), { signal }),
   user: (username: AnyText, signal: AbortSignal) =>
-    call(shapes.isUser, "GET", `/users/${addressPart(username)}`, { signal }),
-  createUser: (user: {
-    username: string;
-    email: string | null;
-    administrator: boolean;
-    password: string;
-  }) => call(shapes.isUser, "POST", "/users", { body: user }),
-  updateUser: (
-    user: User,
-    change: { email?: string | null; administrator?: boolean; active?: boolean; password?: string },
-  ) =>
-    call(shapes.isUser, "PATCH", `/users/${addressPart(user.username)}`, {
-      body: change,
-      version: user.version,
-    }),
+    call(shapes.isUser, "GET", userPath(username), { signal }),
+  createUser: (user: NewUser) => call(shapes.isUser, "POST", "/users", { body: user }),
+  updateUser: (user: User, change: UserChange) =>
+    call(shapes.isUser, "PATCH", userPath(user.username), { body: change, version: user.version }),
   deleteUser: (user: User) =>
-    call(shapes.isNothing, "DELETE", `/users/${addressPart(user.username)}`, {
-      version: user.version,
+    call(shapes.isNothing, "DELETE", userPath(user.username), { version: user.version }),
+  permissions: (username: AnyText, cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isPermissions, "GET", query(`${userPath(username)}/permissions`, { cursor }), {
+      signal,
     }),
-  permissions: (username: AnyText, signal: AbortSignal) =>
-    call(shapes.isPermissions, "GET", `/users/${addressPart(username)}/permissions`, { signal }),
   /** `current` is the permission being replaced, or null for a new one. */
-  setPermission: (
-    username: AnyText,
-    zone: AnyText,
-    role: Exclude<Role, "administrator">,
-    current: Permission | null,
-  ) =>
-    call(
-      shapes.isPermission,
-      "PUT",
-      `/users/${addressPart(username)}/permissions/${addressPart(zone)}`,
-      {
-        body: { role },
-        ...(current ? { version: current.version } : {}),
-      },
-    ),
+  setPermission: (username: AnyText, zone: AnyText, role: ZoneRole, current: Permission | null) =>
+    call(shapes.isPermission, "PUT", `${userPath(username)}/permissions/${addressPart(zone)}`, {
+      body: { role } satisfies PermissionInput,
+      version: current?.version ?? null,
+    }),
   deletePermission: (username: AnyText, permission: Permission) =>
     call(
       shapes.isNothing,
       "DELETE",
-      `/users/${addressPart(username)}/permissions/${addressPart(permission.zone)}`,
-      {
-        version: permission.version,
-      },
+      `${userPath(username)}/permissions/${addressPart(permission.zone)}`,
+      { version: permission.version },
     ),
 
-  servers: (signal: AbortSignal) => call(shapes.isServers, "GET", "/servers", { signal }),
+  servers: (cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isServers, "GET", query("/servers", { cursor }), { signal }),
   retireServer: (server: Server) =>
     call(shapes.isNothing, "DELETE", `/servers/${addressPart(server.id)}`, {
       version: server.version,
     }),
 
-  setServerQueryLog: (hours: number | null) =>
-    call(shapes.isStatus, "PUT", "/query-log", { body: { hours } }),
-  setDebug: (hours: number | null) => call(shapes.isDebug, "PUT", "/debug", { body: { hours } }),
+  serverSwitch: (name: ServerSwitchName, signal: AbortSignal) =>
+    call(shapes.isServerSwitch, "GET", `/${name}`, { signal }),
+  setServerSwitch: (name: ServerSwitchName, current: ServerSwitch, change: ServerSwitchChange) =>
+    call(shapes.isServerSwitch, "PUT", `/${name}`, { body: change, version: current.version }),
+  /** `account` is a whole user name, or "" for everybody. */
   audit: (account: string, cursor: string | null, signal: AbortSignal) =>
     call(shapes.isAudit, "GET", query("/audit", { account, cursor }), { signal }),
   accessLog: (account: string, cursor: string | null, signal: AbortSignal) =>

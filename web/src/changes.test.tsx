@@ -27,8 +27,6 @@ interface Change {
   works: string | RegExp;
   /** What it says of another attempt, when the first one was made and its answer was lost. */
   again?: string | RegExp;
-  /** The contract has no version to refuse it with, and doing it again gives the same. */
-  repeats?: true;
 }
 
 const press = async (user: UserEvent, name: string | RegExp, scope: Scope = screen) => {
@@ -67,7 +65,7 @@ const dialog = (opener: string | RegExp, typed: Record<string, string> = {}) => 
 
 const changes: Record<string, Change> = {
   "a zone": {
-    operation: "createZone",
+    operation: "createZones",
     path: "/zones/new",
     ...page({ "Zone name": "new.example", ...authority }),
     button: "Create zone",
@@ -75,7 +73,7 @@ const changes: Record<string, Change> = {
     again: "The zone new.example already exists.",
   },
   "a reverse zone": {
-    operation: "createZone",
+    operation: "createZones",
     path: "/zones/new-reverse",
     ...page({ "Block of addresses": "198.51.100.0/24", ...authority }),
     button: "Create zone",
@@ -129,7 +127,7 @@ const changes: Record<string, Change> = {
   "a TSIG key": {
     operation: "createTsigKey",
     path: "/zones/example.net/tsig-keys",
-    ...dialog("New key", { Name: "web2", "At or below the name": "web2" }),
+    ...dialog("New key", { Name: "web2", "At or below the name": "web2.example.net" }),
     button: "Create key",
     works: "Copy the secret now",
   },
@@ -216,18 +214,16 @@ const changes: Record<string, Change> = {
     works: /is no longer part of the group/,
   },
   "the query log of a server": {
-    operation: "setServerQueryLog",
+    operation: "setServerSwitch",
     path: "/logs",
     button: "Turn query logging on",
     works: "Turned query logging on.",
-    repeats: true,
   },
   "the debug mode": {
-    operation: "setDebug",
+    operation: "setServerSwitch",
     path: "/logs",
     button: "Turn debug mode on",
     works: "Turned debug mode on.",
-    repeats: true,
   },
   "a password": {
     operation: "changePassword",
@@ -247,7 +243,7 @@ const changes: Record<string, Change> = {
 const others = [
   ...["login", "logout", "me", "status", "zones", "zonesLogging", "zone", "rrsets", "history"],
   ...["planRestore", "dnssec", "tsigKeys", "tokens", "users", "user", "permissions", "servers"],
-  ...["audit", "accessLog"],
+  ...["audit", "accessLog", "serverSwitch"],
 ];
 
 const { signal } = new AbortController();
@@ -276,7 +272,9 @@ async function pressIn(user: UserEvent, scope: Scope, { button, operation }: Cha
 async function made(): Promise<string[]> {
   const audit = await api.audit("", null, signal);
   const history = await api.history("example.net", "", null, signal);
-  return [...audit.items, ...history.items].map(({ id }) => id);
+  // What changes a zone, and not its records, is in both.
+  const batches = history.items.filter(({ changes }) => changes.some((c) => c.item === "rrset"));
+  return [...audit.items, ...batches].map(({ id }) => id);
 }
 
 it("are all here", () => {
@@ -303,7 +301,7 @@ describe.each(Object.entries(changes))("%s", (_, change) => {
     const { transport } = transportModule;
     let fail: (() => Response) | undefined;
     vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
-      const dry = typeof init.body === "string" && init.body.includes("dry_run");
+      const dry = path.endsWith("?dry_run=true");
       return fail === undefined || init.method === "GET" || dry ? transport(path, init) : fail();
     });
     for (const [text, failure] of failures) {
@@ -338,9 +336,9 @@ describe.each(Object.entries(changes))("%s", (_, change) => {
     const once = await made();
     expect(once.length).toBe(before.length + 1);
     await pressIn(user, scope, change);
-    await screen.findByText(change.repeats ? change.works : (change.again ?? earlier));
+    await screen.findByText(change.again ?? earlier);
     await waitFor(async () => {
-      expect((await made()).length).toBe(once.length + (change.repeats ? 1 : 0));
+      expect((await made()).length).toBe(once.length);
     });
   });
 });

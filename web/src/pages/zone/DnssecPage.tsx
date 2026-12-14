@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { api } from "../../api/client";
-import type { Denial, Dnssec, DnssecAction, DsRecord } from "../../api/types";
+import type { Denial, Dnssec, DnssecAction, DnssecKey, DsRecord } from "../../api/types";
 import { useResource } from "../../hooks/useResource";
 import { ResourceView } from "../../ui/Async";
 import { Button } from "../../ui/Button";
@@ -50,6 +50,12 @@ interface Question {
   body: ReactNode;
 }
 
+const keyStates: Record<DnssecKey["state"], string> = {
+  active: "In use",
+  incoming: "New",
+  outgoing: "Being replaced",
+};
+
 /** State of the signatures of a zone, DS for the registrar and the guided processes. */
 export function DnssecPage() {
   const { zone, canAdminister, reload } = useZone();
@@ -78,22 +84,31 @@ export function DnssecPage() {
           {state.keys.length > 0 && (
             <section aria-labelledby="keys">
               <h2 id="keys">Keys</h2>
-              <Table label="Keys" columns={["Key tag", "Algorithm", "State", "Created"]}>
+              <Table label="Keys" columns={["Key tag", "State", "Created", "DNSKEY data"]}>
                 {state.keys.map((key) => (
                   <Row key={key.key_tag}>
                     <HeaderCell className="code">{key.key_tag}</HeaderCell>
-                    <Cell label="Algorithm">{key.algorithm} · ECDSA P-256/SHA-256</Cell>
-                    <Cell label="State">
-                      <Data value={key.state} />
-                    </Cell>
+                    <Cell label="State">{keyStates[key.state]}</Cell>
                     <Cell label="Created">
                       <Time value={key.created_at} />
+                    </Cell>
+                    <Cell label="DNSKEY data">
+                      <code>
+                        <Data value={key.dnskey} />
+                      </code>{" "}
+                      <CopyButton
+                        what={`DNSKEY data of the key ${String(key.key_tag)}`}
+                        text={key.dnskey}
+                      />
                     </Cell>
                   </Row>
                 ))}
               </Table>
               <p className="muted">
-                Proof that a name does not exist: {state.denial === "nsec" ? "NSEC" : "NSEC3"}.
+                Proof that a name does not exist: {state.denial === "nsec" ? "NSEC" : "NSEC3"}
+                {state.next_denial !== null &&
+                  `, until ${state.next_denial === "nsec" ? "NSEC" : "NSEC3"} is ready`}
+                . Some registrars ask for the DNSKEY data of a key instead of the DS.
               </p>
             </section>
           )}
@@ -174,7 +189,7 @@ function StateNotice({ state }: { state: Dnssec }) {
       );
     case "rolling":
       return (
-        <Notice tone="info" title={`Changing the key: step ${String(state.step)} of 5`}>
+        <Notice tone="info" title={`Changing the key: step ${String(stepOf(state))} of 5`}>
           {state.wait_until === null ? (
             <p>Replace the DS at the registrar with the new one, and then confirm it here.</p>
           ) : (
@@ -270,6 +285,19 @@ const questions = {
     asks: "denial",
     body: <p>The whole zone is signed again. The DS does not change.</p>,
   },
+  cancelDisable: {
+    action: "cancel",
+    title: "Keep DNSSEC on",
+    button: "Keep it on",
+    done: "DNSSEC stays on.",
+    look: "primary",
+    body: (
+      <p>
+        The zone stays signed as it is. If you already removed the DS at the registrar, add it there
+        again.
+      </p>
+    ),
+  },
   disable: {
     action: "disable",
     title: "Turn DNSSEC off",
@@ -299,26 +327,26 @@ const questions = {
   },
 } satisfies Record<string, Question>;
 
-function Actions({ state, onAsk }: { state: Dnssec; onAsk: (question: Question) => void }) {
-  const available: (keyof typeof questions)[] = [];
-  switch (state.state) {
-    case "unsigned":
-      available.push("enable");
-      break;
-    case "awaiting_ds":
-      available.push("confirmDs", "denial", "disable");
-      break;
-    case "active":
-      available.push("roll", "denial", "disable");
-      break;
-    case "rolling":
-      if (state.wait_until === null) available.push("confirmNewDs");
-      if (state.can_cancel) available.push("cancel");
-      break;
-    case "disabling":
-      if (state.wait_until === null) available.push("dsRemoved");
-      break;
+function questionFor(action: DnssecAction, { state }: Dnssec): keyof typeof questions {
+  switch (action) {
+    case "enable":
+    case "disable":
+      return action;
+    case "confirm-ds":
+      return state === "rolling" ? "confirmNewDs" : "confirmDs";
+    case "roll-key":
+      return "roll";
+    case "cancel":
+      return state === "disabling" ? "cancelDisable" : "cancel";
+    case "confirm-ds-removed":
+      return "dsRemoved";
+    case "set-denial":
+      return "denial";
   }
+}
+
+function Actions({ state, onAsk }: { state: Dnssec; onAsk: (question: Question) => void }) {
+  const available = state.allowed_actions.map((action) => questionFor(action, state));
   if (available.length === 0) return null;
   return (
     <div className="row">
@@ -337,8 +365,14 @@ function Actions({ state, onAsk }: { state: Dnssec; onAsk: (question: Question) 
   );
 }
 
+/** Where the change of key is, in the list of steps. */
+function stepOf({ next_step }: Dnssec): number {
+  if (next_step === "wait_zone_ttl") return 2;
+  return next_step === "replace_ds" ? 3 : 4;
+}
+
 function Steps({ state }: { state: Dnssec }) {
-  const current = state.step ?? 0;
+  const current = stepOf(state);
   return (
     <section aria-labelledby="steps">
       <h2 id="steps">Steps of the key change</h2>
@@ -363,12 +397,10 @@ function Steps({ state }: { state: Dnssec }) {
 }
 
 function DsSection({ state, zone }: { state: Dnssec; zone: Untrusted }) {
-  // Before step 3 a resolver could still lack the new key: publishing its DS would break the zone.
-  const shown = state.ds.filter((ds) => ds.use === "current" || (state.step ?? 0) >= 3);
   return (
     <section aria-labelledby="ds">
       <h2 id="ds">DS for the registrar</h2>
-      {shown.map((ds) => (
+      {state.ds.map((ds) => (
         <DsCard
           key={ds.key_tag}
           ds={ds}
@@ -378,7 +410,7 @@ function DsSection({ state, zone }: { state: Dnssec; zone: Untrusted }) {
               ? undefined
               : ds.use === "new"
                 ? "New DS: the one the registrar must have"
-                : "Old DS: in use until you replace it"
+                : "Present DS: it stays until the new one is shown here"
           }
         />
       ))}
@@ -388,14 +420,14 @@ function DsSection({ state, zone }: { state: Dnssec; zone: Untrusted }) {
 
 function DsCard({ ds, zone, title }: { ds: DsRecord; zone: Untrusted; title: string | undefined }) {
   const { key_tag, algorithm, digest_type, digest } = ds;
-  const record = joined`${zone}. IN DS ${key_tag} ${algorithm} ${digest_type} ${digest}`;
+  const record = joined`${zone}. IN DS ${ds.record}`;
   const parts = [
     { label: "Key tag", value: String(key_tag) },
     { label: "Algorithm", value: String(algorithm), note: "ECDSA P-256/SHA-256" },
     { label: "Digest type", value: String(digest_type), note: "SHA-256" },
     { label: "Digest", value: digest },
   ];
-  const which = title === undefined ? "" : ds.use === "new" ? "new " : "old ";
+  const which = title === undefined ? "" : ds.use === "new" ? "new " : "present ";
   return (
     <div className="card">
       {title !== undefined && <h3>{title}</h3>}

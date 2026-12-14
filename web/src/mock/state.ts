@@ -2,14 +2,16 @@ import type {
   AccessEntry,
   AuditEntry,
   Batch,
-  Denial,
-  DnssecState,
+  Dnssec,
+  DnssecKey,
   HistoryChange,
   Origin,
   Permission,
   RRset,
   RRsetValue,
   Server,
+  ServerSwitch,
+  Switch,
   Token,
   TsigKey,
   User,
@@ -31,33 +33,28 @@ export interface StoredSet {
   value: RRsetValue;
   /** Position in the order of changes: the greater, the newer. */
   order: number;
+  version: string;
   updated_at: string;
   updated_by: string;
 }
 
-export interface StoredKey {
-  key_tag: number;
-  algorithm: number;
+export interface StoredKey extends DnssecKey {
   digest: string;
-  state: string;
-  created_at: string;
 }
 
 export interface StoredZone {
   name: string;
-  version: number;
+  /** Of what is of the zone itself: its records are not. */
+  version: string;
+  /** Of the newest change of anything in the zone. */
+  content: string;
   updated_at: string;
   sets: Map<string, StoredSet>;
   history: Batch[];
-  queryLog: { enabled: boolean; until: string | null };
+  queryLog: Switch;
   tsigKeys: TsigKey[];
-  dnssec: {
-    state: DnssecState;
-    denial: Denial | null;
+  dnssec: Pick<Dnssec, "state" | "denial" | "next_step" | "wait_until" | "version"> & {
     keys: StoredKey[];
-    step: number | null;
-    wait_until: string | null;
-    version: number;
   };
 }
 
@@ -76,8 +73,8 @@ export interface State {
   servers: Server[];
   audit: AuditEntry[];
   access: AccessEntry[];
-  queryLogUntil: string | null;
-  debugUntil: string | null;
+  queryLog: ServerSwitch;
+  debug: ServerSwitch;
 }
 
 const minute = 60_000;
@@ -92,9 +89,41 @@ export function setKey(name: string, type: string): string {
   return `${name} ${type}`;
 }
 
-export function nextVersion(state: State): number {
+/** A new version, or the id of something new. The order of changes is the number at its end. */
+export function nextVersion(state: State): string {
   state.order += 1;
-  return state.order;
+  return `v${String(state.order)}`;
+}
+
+/** Writes in the history that something was done. */
+export function record(
+  state: State,
+  zone: StoredZone,
+  info: BatchInfo,
+  changes: HistoryChange[],
+): Batch {
+  const id = nextVersion(state);
+  const batch: Batch = { id, ...info, changes };
+  zone.history.unshift(batch);
+  zone.content = id;
+  zone.updated_at = info.time;
+  return batch;
+}
+
+/** What the history says of a change that is not of a set: only that there was one. */
+export function changeOf(item: "zone" | "dnssec", action: HistoryChange["action"]): HistoryChange {
+  return { item, action, name: null, type: null, before: null, after: null, applied: true };
+}
+
+export function changeOfSet(
+  name: string,
+  type: string,
+  before: RRsetValue | null,
+  after: RRsetValue | null,
+  applied = true,
+): HistoryChange {
+  const action = before === null ? "created" : after === null ? "deleted" : "changed";
+  return { item: "rrset", action, name, type, before, after, applied };
 }
 
 /** Digest that only looks like one: the prototype signs nothing. */
@@ -133,27 +162,23 @@ export function applyBatch(
   info: BatchInfo,
   changes: StoredChange[],
 ): Batch {
-  const order = nextVersion(state);
-  const items: HistoryChange[] = changes.map(({ name, type, value }) => {
-    const key = setKey(name, type);
-    const before = zone.sets.get(key)?.value ?? null;
-    if (value === null) zone.sets.delete(key);
+  const before = (c: StoredChange) => zone.sets.get(setKey(c.name, c.type))?.value ?? null;
+  const items = changes.map((c) => changeOfSet(c.name, c.type, before(c), c.value));
+  const batch = record(state, zone, info, items);
+  for (const { name, type, value } of changes) {
+    if (value === null) zone.sets.delete(setKey(name, type));
     else {
-      zone.sets.set(key, {
+      zone.sets.set(setKey(name, type), {
         name,
         type,
         value,
-        order,
+        order: state.order,
+        version: batch.id,
         updated_at: info.time,
         updated_by: info.author,
       });
     }
-    return { name, type, before, after: value, applied: true };
-  });
-  const batch: Batch = { id: `b${String(order)}`, ...info, changes: items };
-  zone.history.unshift(batch);
-  zone.version = order;
-  zone.updated_at = info.time;
+  }
   return batch;
 }
 
@@ -179,7 +204,9 @@ export function viewSet(zone: StoredZone, set: StoredSet): RRset {
     ttl: set.value.ttl,
     records: set.value.records,
     active: supersededBy.length === 0,
-    version: String(set.order),
+    editable: true,
+    inactive_reason: supersededBy.length === 0 ? null : "superseded",
+    version: set.version,
     updated_at: set.updated_at,
     updated_by: set.updated_by,
     superseded_by: supersededBy,
@@ -196,7 +223,8 @@ export function newZone(
 ): StoredZone {
   const zone: StoredZone = {
     name,
-    version: 0,
+    version: "",
+    content: "",
     updated_at: info.time,
     sets: new Map(),
     history: [],
@@ -206,9 +234,9 @@ export function newZone(
       state: "unsigned",
       denial: null,
       keys: [],
-      step: null,
+      next_step: null,
       wait_until: null,
-      version: 0,
+      version: "",
     },
   };
   const primary = nameservers[0] ?? "ns1.example.net.";
@@ -220,17 +248,24 @@ export function newZone(
     },
     { name: "@", type: "NS", value: { ttl: 3600, records: nameservers } },
   ]);
+  zone.history[0]?.changes.unshift(changeOf("zone", "created"));
+  zone.version = nextVersion(state);
   zone.dnssec.version = nextVersion(state);
   state.zones.set(name, zone);
   return zone;
 }
 
-export function newKey(zone: string, seed: string, stateName: string, time: string): StoredKey {
+export function newKey(
+  zone: string,
+  seed: string,
+  state: DnssecKey["state"],
+  time: string,
+): StoredKey {
   return {
     key_tag: parseInt(fakeHex(`${zone}${seed}`, 4), 16),
-    algorithm: 13,
     digest: fakeHex(`${seed}${zone}`, 64),
-    state: stateName,
+    dnskey: `257 3 13 ${fakeHex(`key${seed}${zone}`, 84)}==`,
+    state,
     created_at: time,
   };
 }
@@ -320,19 +355,19 @@ function seedMainZone(state: State): void {
   add(2 * day, "admin", "web", "ns1", [["api", "A", 60, ["192.0.2.80", "192.0.2.81"]]]);
   // This older batch arrived later, from a server that was apart, and did not win.
   zone.history.splice(1, 0, {
-    id: "b-late",
+    id: nextVersion(state),
     time: isoAt(-2 * day - minute),
     author: "editor",
     origin: "mcp",
     server: "ns3",
     changes: [
-      {
-        name: "api",
-        type: "A",
-        before: { ttl: 60, records: ["192.0.2.80"] },
-        after: { ttl: 60, records: ["192.0.2.82"] },
-        applied: false,
-      },
+      changeOfSet(
+        "api",
+        "A",
+        { ttl: 60, records: ["192.0.2.80"] },
+        { ttl: 60, records: ["192.0.2.82"] },
+        false,
+      ),
     ],
   });
   add(30 * hour, "certbot-web1", "dns_update", "ns1", [
@@ -350,6 +385,7 @@ function seedMainZone(state: State): void {
     {
       id: "tsig1",
       name: "certbot-web1",
+      key_name: "certbot-web1.example.net",
       algorithm: "hmac-sha256",
       owner: "editor",
       acme_only: true,
@@ -361,6 +397,7 @@ function seedMainZone(state: State): void {
     {
       id: "tsig2",
       name: "dhcp-updates",
+      key_name: "dhcp-updates.example.net",
       algorithm: "hmac-sha512",
       owner: "admin",
       acme_only: false,
@@ -384,17 +421,18 @@ function seedOtherZones(state: State): void {
   const waiting = add("example.org", 5 * day);
   waiting.dnssec.state = "awaiting_ds";
   waiting.dnssec.denial = "nsec3";
+  waiting.dnssec.next_step = "publish_ds";
   waiting.dnssec.keys = [newKey(waiting.name, "k1", "active", isoAt(-4 * hour))];
 
   const rolling = add("example.com", 70 * day);
   Object.assign(rolling.dnssec, {
     state: "rolling",
     denial: "nsec3",
-    step: 2,
+    next_step: "wait_zone_ttl",
     wait_until: isoAt(40 * minute),
     keys: [
-      newKey(rolling.name, "k1", "being replaced", isoAt(-69 * day)),
-      newKey(rolling.name, "k2", "new", isoAt(-20 * minute)),
+      newKey(rolling.name, "k1", "outgoing", isoAt(-69 * day)),
+      newKey(rolling.name, "k2", "incoming", isoAt(-20 * minute)),
     ],
   });
 
@@ -402,16 +440,17 @@ function seedOtherZones(state: State): void {
   Object.assign(confirm.dnssec, {
     state: "rolling",
     denial: "nsec",
-    step: 3,
+    next_step: "replace_ds",
     keys: [
-      newKey(confirm.name, "k1", "being replaced", isoAt(-49 * day)),
-      newKey(confirm.name, "k2", "new", isoAt(-5 * hour)),
+      newKey(confirm.name, "k1", "outgoing", isoAt(-49 * day)),
+      newKey(confirm.name, "k2", "incoming", isoAt(-5 * hour)),
     ],
   });
 
   const leaving = add("old.example.org", 78 * day);
   leaving.dnssec.state = "disabling";
   leaving.dnssec.denial = "nsec3";
+  leaving.dnssec.next_step = "remove_ds";
   leaving.dnssec.keys = [newKey(leaving.name, "k1", "active", isoAt(-77 * day))];
 
   const shop = add("shop.example.com", 30 * day);
@@ -465,13 +504,13 @@ function seedUsers(state: State): void {
       active: true,
       must_change_password: false,
       created_at: isoAt(-80 * day),
-      last_login_at: isoAt(-5 * hour),
-      version: String(nextVersion(state)),
+      last_sign_in_at: isoAt(-5 * hour),
+      version: nextVersion(state),
       password: simulatedPassword,
       permissions: permissions.map(([zone, role]) => ({
         zone,
         role,
-        version: String(nextVersion(state)),
+        version: nextVersion(state),
       })),
       tokens: [],
       ...extra,
@@ -488,8 +527,8 @@ function seedUsers(state: State): void {
     ["example.net", "viewer"],
     ["example.org", "viewer"],
   ]);
-  add("newcomer", false, [], { must_change_password: true, last_login_at: null, email: null });
-  add("former", false, [], { active: false, last_login_at: isoAt(-58 * day) });
+  add("newcomer", false, [], { must_change_password: true, last_sign_in_at: null, email: null });
+  add("former", false, [], { active: false, last_sign_in_at: isoAt(-58 * day) });
 
   const editor = state.users.get("editor");
   if (editor) {
@@ -512,7 +551,7 @@ function seedUsers(state: State): void {
         role: "editor",
         zones: ["example.net"],
         acme_only: true,
-        acme_name: "www",
+        acme_name: "www.example.net",
         created_at: isoAt(-90 * day),
         expires_at: null,
         last_used_at: isoAt(-6 * day),
@@ -533,7 +572,7 @@ function seedServers(state: State): void {
     connected: true,
     since: isoAt(-9 * day),
     last_confirmed_at: isoAt(-2000),
-    pending: 0,
+    pending_batches: 0,
     lag_ms: 38,
     warnings: [],
     version: "1",
@@ -542,29 +581,31 @@ function seedServers(state: State): void {
   state.servers = [
     server(1, {
       self: true,
-      addresses: ["192.0.2.53", "2001:db8:1::53"],
+      addresses: ["192.0.2.53:2054", "[2001:db8:1::53]:2054"],
       lag_ms: null,
       last_confirmed_at: null,
     }),
-    server(2, { addresses: ["198.51.100.53", "2001:db8:2::53"] }),
+    server(2, { addresses: ["198.51.100.53:2054", "[2001:db8:2::53]:2054"] }),
     server(3, {
-      addresses: ["203.0.113.53"],
+      addresses: ["203.0.113.53:2054"],
       lag_ms: 112,
       since: isoAt(-26 * hour),
-      warnings: ["Its clock is 14 seconds ahead of this server. Check its time service."],
+      warnings: [
+        {
+          code: "clock_skew",
+          detail: "Its clock is 14 seconds ahead of this server. Check its time service.",
+        },
+      ],
     }),
     server(4, {
       name: "ns4-old",
-      addresses: ["203.0.113.99"],
+      addresses: ["203.0.113.99:2054"],
       state: "delayed",
       connected: false,
       since: isoAt(-19 * day),
       last_confirmed_at: isoAt(-19 * day),
-      pending: 46,
+      pending_batches: 46,
       lag_ms: null,
-      warnings: [
-        "Not confirming for 19 days: 46 batches and their deletion marks are kept for it. Retire it if it will not return.",
-      ],
     }),
   ];
 }
@@ -586,6 +627,7 @@ function seedLogs(state: State): void {
     time: isoAt(-age),
     account,
     ip: "192.0.2.200",
+    origin: "web",
     action,
     target,
     detail,
@@ -624,8 +666,8 @@ export function createState(): State {
     servers: [],
     audit: [],
     access: [],
-    queryLogUntil: null,
-    debugUntil: null,
+    queryLog: { enabled: false, until: null, version: "v0" },
+    debug: { enabled: false, until: null, version: "v0" },
   };
   seedMainZone(state);
   seedOtherZones(state);

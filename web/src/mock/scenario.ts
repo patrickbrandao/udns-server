@@ -8,6 +8,8 @@ export interface Scenario {
   conflictNext: boolean;
   /** The next change is made, and its answer never comes. */
   loseNext: boolean;
+  /** The server has something that asks for an administrator. */
+  warning: boolean;
 }
 
 const initial: Scenario = {
@@ -15,6 +17,7 @@ const initial: Scenario = {
   server: "synchronized",
   conflictNext: false,
   loseNext: false,
+  warning: false,
 };
 
 let current = initial;

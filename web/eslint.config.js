@@ -21,12 +21,20 @@ const dataAsHtml = {
 };
 
 const simulatedMessage =
-  "Only src/api/transport.ts and src/main.tsx may import the simulated data, and nothing but them and the tests, what is made for the tests.";
+  "Only src/simulated.tsx may import the simulated data, and nothing but the tests, what is made for them.";
 
 /** What nothing may import but who controls it: the tests and their tools, and the entry point. */
 const simulated = {
   // With any extension, as the one of the file once compiled, and the options of Vite after "?".
-  regex: "(^|/)(mock|test)(/|$)|(\\.test|^\\.{1,2}/(.*/)?main)(\\.[cm]?[jt]sx?)?(\\?.*)?$",
+  regex:
+    "(^|/)(mock|test)(/|$)|(\\.test|^\\.{1,2}/(.*/)?(main|simulated))(\\.[cm]?[jt]sx?)?(\\?.*)?$",
+  message: simulatedMessage,
+};
+
+// What chooses between the server and the simulated data.
+const otherTransport = {
+  regex: "(^|/)transport(\\.[cm]?[jt]s)?$",
+  importNames: ["setTransport"],
   message: simulatedMessage,
 };
 
@@ -88,18 +96,15 @@ export default defineConfig([
     },
   },
   {
-    // The simulated data goes away in phase F2: the pages must not notice. Only the transport
-    // and the entry point know it, besides the tests, which control what it answers.
+    // The pages must not notice the simulated data, and the server does not deliver it. Only its
+    // own entry point knows it, besides the tests, which control what it answers.
     files: ["src/**/*.{ts,tsx}"],
-    ignores: [
-      "src/mock/**",
-      "src/api/transport.ts",
-      "src/main.tsx",
-      "src/test/**",
-      "src/**/*.test.{ts,tsx}",
-    ],
+    ignores: ["src/mock/**", "src/simulated.tsx", "src/test/**", "src/**/*.test.{ts,tsx}"],
     rules: {
-      "@typescript-eslint/no-restricted-imports": ["error", { patterns: [simulated, exactText] }],
+      "@typescript-eslint/no-restricted-imports": [
+        "error",
+        { patterns: [simulated, otherTransport, exactText] },
+      ],
       "no-restricted-syntax": ["error", dataAsHtml, stringAsFunction, ...hiddenImports],
     },
   },
@@ -112,28 +117,9 @@ export default defineConfig([
       "src/pages/zone/RecordDialog.tsx",
     ],
     rules: {
-      "@typescript-eslint/no-restricted-imports": ["error", { patterns: [simulated] }],
-    },
-  },
-  {
-    // The transport knows the simulated data, and must not hand it to who imports the transport.
-    files: ["src/api/transport.ts"],
-    rules: {
-      "no-restricted-syntax": [
+      "@typescript-eslint/no-restricted-imports": [
         "error",
-        dataAsHtml,
-        stringAsFunction,
-        ...hiddenImports,
-        {
-          selector: [
-            "ExportAllDeclaration",
-            "ExportDefaultDeclaration",
-            "ExportSpecifier",
-            "ExportNamedDeclaration > :not(VariableDeclaration, TSTypeAliasDeclaration)",
-            "ExportNamedDeclaration > VariableDeclaration > VariableDeclarator[id.name!='transport']",
-          ].join(", "),
-          message: "The transport exports only `Transport` and `transport`.",
-        },
+        { patterns: [simulated, otherTransport] },
       ],
     },
   },

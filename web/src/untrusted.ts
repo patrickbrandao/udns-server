@@ -27,6 +27,9 @@ export interface Raw {
   readonly [rawText]: true;
 }
 
+/** A text of a request: typed by the person, or one of an answer that goes back as it came. */
+export type Sent = string | Raw;
+
 /** The type of an answer of the API with plain strings, for who makes it up: the simulated one. */
 export type Trusted<T> = T extends Untrusted | Raw
   ? string

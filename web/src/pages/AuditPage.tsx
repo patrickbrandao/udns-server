@@ -4,6 +4,7 @@ import { usePages } from "../hooks/usePages";
 import { PagesView } from "../ui/Async";
 import { Badge } from "../ui/Badge";
 import { Data } from "../ui/Data";
+import { origins } from "../ui/origins";
 import { SearchField } from "../ui/SearchField";
 import { Cell, HeaderCell, Row, Table } from "../ui/Table";
 import { Time } from "../ui/Timestamp";
@@ -12,7 +13,7 @@ function useAccountFilter() {
   const [params] = useSearchParams();
   const field = (
     <div className="toolbar" role="search">
-      <SearchField param="account" label="Account" placeholder="Part of the user name" />
+      <SearchField param="account" label="Account" placeholder="Whole user name" />
     </div>
   );
   return { account: (params.get("account") ?? "").trim(), field };
@@ -33,14 +34,18 @@ export function AuditPage() {
       {field}
       <PagesView what="the audit log" pages={pages} empty={nothing(account)}>
         {(entries) => (
-          <Table label="Audit log" columns={["Time", "Account", "Action", "Target", "Address"]}>
+          <Table label="Audit log" columns={["Time", "Account", "Action", "Target", "From"]}>
             {entries.map((entry) => (
               <Row key={entry.id}>
                 <HeaderCell>
                   <Time value={entry.time} />
                 </HeaderCell>
                 <Cell label="Account">
-                  <Data value={entry.account} />
+                  {entry.account === null ? (
+                    <span className="muted">Not identified</span>
+                  ) : (
+                    <Data value={entry.account} />
+                  )}
                 </Cell>
                 <Cell label="Action" className="code">
                   <Data value={entry.action} />
@@ -56,8 +61,13 @@ export function AuditPage() {
                     </span>
                   )}
                 </Cell>
-                <Cell label="Address" className="code">
-                  <Data value={entry.ip} />
+                <Cell label="From">
+                  {entry.ip !== null && (
+                    <span className="code">
+                      <Data value={entry.ip} />{" "}
+                    </span>
+                  )}
+                  <span className="muted">{origins[entry.origin]}</span>
                 </Cell>
               </Row>
             ))}

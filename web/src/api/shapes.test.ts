@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { scenario } from "../mock/scenario";
 import { simulatedPassword } from "../mock/state";
 import { untrusted } from "../untrusted";
-import { api, ApiError } from "./client";
+import { api, ApiError, type ServerSwitchName } from "./client";
 import * as transportModule from "./transport";
 import type { NewToken } from "./types";
 
@@ -21,33 +22,44 @@ const first = <T>({ items }: { items: T[] }): T => {
   return items[0];
 };
 const www = async () => {
-  const { items } = await api.rrsets(zone, { name: "www", type: "AAAA" }, null, signal);
+  const { items } = await api.rrsets(zone, { search: "www", type: "AAAA" }, null, signal);
   return first({ items });
 };
 const lastBatch = async () => first(await api.history(zone, "", null, signal)).id;
+
+async function turnOn(name: ServerSwitchName) {
+  const current = await api.serverSwitch(name, signal);
+  await api.setServerSwitch(name, current, { enabled: true, hours: 1 });
+}
 
 /** Every operation that answers with something, and what has to be read before it. */
 const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
   login: () => Promise.resolve(() => api.login("admin", simulatedPassword)),
   me: () => Promise.resolve(() => api.me(signal)),
   changePassword: () =>
-    Promise.resolve(() => api.changePassword(simulatedPassword, "a long phrase of mine")),
+    Promise.resolve(() =>
+      api.changePassword({
+        current_password: simulatedPassword,
+        new_password: "a long phrase of mine",
+      }),
+    ),
   status: async () => {
-    await api.setDebug(1);
-    await api.setServerQueryLog(1);
+    await turnOn("debug");
+    await turnOn("query-log");
+    scenario.set({ warning: true });
     return () => api.status(signal);
   },
   zones: () => Promise.resolve(() => api.zones("", null, signal)),
   zonesLogging: async () => {
-    await api.setZoneQueryLog(await api.zone(zone, signal), true, 24);
+    await api.setZoneQueryLog(await api.zone(zone, signal), { enabled: true, hours: 24 });
     return () => api.zonesLogging(null, signal);
   },
   zone: () => Promise.resolve(() => api.zone("example.com", signal)),
-  createZone: () =>
+  createZones: () =>
     Promise.resolve(() =>
-      api.createZone({
-        name: "new.example",
-        nameservers: ["ns1.example.net"],
+      api.createZones({
+        names: ["new.example"],
+        nameservers: ["ns1.example.net."],
         contact: "hostmaster.example.net.",
       }),
     ),
@@ -65,8 +77,8 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
   },
   restore: async () => {
     const target = { scope: "batch", batch: await lastBatch() } as const;
-    const { version } = await api.planRestore(zone, target, signal);
-    return () => api.restore(zone, target, version);
+    const { content_version } = await api.planRestore(zone, target, signal);
+    return () => api.restore(zone, target, content_version);
   },
   dnssec: () => Promise.resolve(() => api.dnssec("example.org", signal)),
   dnssecAction: async () => {
@@ -75,25 +87,25 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
   },
   setZoneQueryLog: async () => {
     const read = await api.zone(zone, signal);
-    return () => api.setZoneQueryLog(read, true, 24);
+    return () => api.setZoneQueryLog(read, { enabled: true, hours: 24 });
   },
-  tsigKeys: () => Promise.resolve(() => api.tsigKeys(zone, signal)),
+  tsigKeys: () => Promise.resolve(() => api.tsigKeys(zone, null, signal)),
   createTsigKey: () =>
     Promise.resolve(() =>
       api.createTsigKey(zone, {
         name: "x",
         algorithm: "hmac-sha256",
         acme_only: true,
-        acme_name: "www",
+        acme_name: "www.example.net",
         expires_at: null,
       }),
     ),
   tokens: async () => {
     await api.createToken(newToken);
-    return () => api.tokens(signal);
+    return () => api.tokens(null, signal);
   },
   createToken: () => Promise.resolve(() => api.createToken(newToken)),
-  users: () => Promise.resolve(() => api.users(signal)),
+  users: () => Promise.resolve(() => api.users(null, signal)),
   user: () => Promise.resolve(() => api.user("editor", signal)),
   createUser: () =>
     Promise.resolve(() =>
@@ -108,12 +120,15 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
     const user = await api.user("editor", signal);
     return () => api.updateUser(user, { email: "x@example.net" });
   },
-  permissions: () => Promise.resolve(() => api.permissions("editor", signal)),
+  permissions: () => Promise.resolve(() => api.permissions("editor", null, signal)),
   setPermission: () =>
     Promise.resolve(() => api.setPermission("viewer", "example.com", "editor", null)),
-  servers: () => Promise.resolve(() => api.servers(signal)),
-  setServerQueryLog: () => Promise.resolve(() => api.setServerQueryLog(1)),
-  setDebug: () => Promise.resolve(() => api.setDebug(1)),
+  servers: () => Promise.resolve(() => api.servers(null, signal)),
+  serverSwitch: () => Promise.resolve(() => api.serverSwitch("query-log", signal)),
+  setServerSwitch: async () => {
+    const current = await api.serverSwitch("debug", signal);
+    return () => api.setServerSwitch("debug", current, { enabled: true, hours: 1 });
+  },
   audit: () => Promise.resolve(() => api.audit("", null, signal)),
   accessLog: () => Promise.resolve(() => api.accessLog("", null, signal)),
 };
@@ -126,11 +141,11 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
     return () => api.deleteZone(read);
   },
   deleteTsigKey: async () => {
-    const key = first(await api.tsigKeys(zone, signal));
+    const key = first(await api.tsigKeys(zone, null, signal));
     return () => api.deleteTsigKey(zone, key);
   },
   deleteToken: async () => {
-    const token = await api.createToken(newToken);
+    const { token } = await api.createToken(newToken);
     return () => api.deleteToken(token);
   },
   deleteUser: async () => {
@@ -138,11 +153,11 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
     return () => api.deleteUser(user);
   },
   deletePermission: async () => {
-    const permission = first(await api.permissions("editor", signal));
+    const permission = first(await api.permissions("editor", null, signal));
     return () => api.deletePermission("editor", permission);
   },
   retireServer: async () => {
-    const { items } = await api.servers(signal);
+    const { items } = await api.servers(null, signal);
     const server = items.find(({ self }) => !self);
     if (server === undefined) throw new Error("no other server");
     return () => api.retireServer(server);
@@ -312,10 +327,17 @@ describe("the answer of every operation", () => {
     ["zones", ["items", 0, "role"]],
     ["zones", ["items", 0, "dnssec"]],
     ["status", ["state"]],
+    ["status", ["warnings", 0, "code"]],
     ["servers", ["items", 0, "state"]],
     ["history", ["items", 0, "origin"]],
+    ["history", ["items", 0, "changes", 0, "item"]],
+    ["history", ["items", 0, "changes", 0, "action"]],
+    ["audit", ["items", 0, "origin"]],
     ["dnssec", ["state"]],
     ["dnssec", ["denial"]],
+    ["dnssec", ["next_step"]],
+    ["dnssec", ["allowed_actions", 0]],
+    ["dnssec", ["keys", 0, "state"]],
     ["dnssec", ["ds", 0, "use"]],
     ["tokens", ["items", 0, "role"]],
     ["tsigKeys", ["items", 0, "algorithm"]],
@@ -333,8 +355,10 @@ describe("the answer of every operation", () => {
 
 describe("an instant", () => {
   const take = (until: string) => {
-    vi.spyOn(transportModule, "transport").mockResolvedValue(Response.json({ until }));
-    return api.setDebug(1).then(
+    vi.spyOn(transportModule, "transport").mockResolvedValue(
+      Response.json({ enabled: true, until, version: "v1" }),
+    );
+    return api.serverSwitch("debug", signal).then(
       () => true,
       () => false,
     );

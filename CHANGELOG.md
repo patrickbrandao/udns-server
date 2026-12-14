@@ -7,6 +7,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- The web interface talks to the API of the server, in place of simulated data: signing in, the password, accounts,
+  permissions, API tokens and the state of the server, with its warnings, work. A change made while another save is in
+  progress is no longer lost. `npm run dev` shows every screen with simulated data. The binary does not have the
+  interface yet.
 - Answers with DNSSEC: with the flag `DO`, every answer of a zone with keys has its signatures, and the proof of what does
   not exist, with NSEC3 or NSEC. The signatures are made when the server starts and at each edit, only for what changed. A
   zone that takes long is signed apart, while the edits and the queries go on, and one that has a DS record and is not

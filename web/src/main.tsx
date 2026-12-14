@@ -1,21 +1,5 @@
-import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
-import { createBrowserRouter } from "react-router";
-import { RouterProvider } from "react-router/dom";
-import { ExtrasContext } from "./layout/extras";
-import { simulatedExtras } from "./mock/extras";
-import { routes } from "./routes";
-import "./styles.css";
+import { start } from "./start";
 
-const container = document.getElementById("root");
-if (container === null) {
-  throw new Error("The page has no #root element.");
-}
-
-createRoot(container).render(
-  <StrictMode>
-    <ExtrasContext value={simulatedExtras}>
-      <RouterProvider router={createBrowserRouter(routes)} />
-    </ExtrasContext>
-  </StrictMode>,
-);
+// The interface of the server that the page came from. The one with simulated data is another
+// entry: simulated.tsx.
+start();

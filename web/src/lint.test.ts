@@ -41,6 +41,12 @@ describe("lint", () => {
     ["src/routes.tsx", 'import "./main.tsx";\n'],
     ["src/routes.tsx", 'import "./main.mjs";\n'],
     ["src/ui/CopyButton.tsx", 'import "../main.js";\n'],
+    ["src/main.tsx", 'import "./simulated";\n'],
+    ["src/main.tsx", 'export { simulatedExtras } from "./mock/extras";\n'],
+    ["src/start.tsx", simulated],
+    ["src/api/transport.ts", simulated],
+    ["src/pages/ZonesPage.tsx", 'export { setTransport } from "../api/transport";\n'],
+    ["src/ui/CopyButton.tsx", 'export { setTransport } from "../api/transport.ts";\n'],
     ["src/ui/CopyButton.tsx", simulated],
   ])("refuses the simulated data in %s", async (path, code) => {
     expect(await problems(path, code)).toEqual(["@typescript-eslint/no-restricted-imports"]);
@@ -60,23 +66,12 @@ describe("lint", () => {
     expect(await problems("src/pages/ZonesPage.tsx", code)).toEqual([]);
   });
 
-  it("accepts it in the transport as it is", async () => {
-    const path = "src/api/transport.ts";
+  it("accepts it in its own entry", async () => {
+    const path = "src/simulated.tsx";
     const source = await readFile(path, "utf8");
-    expect(source).toContain("../mock/");
+    expect(source).toContain("./mock/");
+    expect(source).toContain("setTransport");
     expect(await problems(path, source)).toEqual([]);
-  });
-
-  it.each([
-    'export { simulation } from "../mock/server";\n',
-    'export * from "../mock/server";\n',
-    'export * as mock from "../mock/server";\n',
-    'import { simulation } from "../mock/server";\nexport { simulation };\n',
-    'import { simulation } from "../mock/server";\nexport default simulation;\n',
-    'import { simulation } from "../mock/server";\nexport const other = simulation;\n',
-    'import { simulation } from "../mock/server";\nexport function other() {\n  return simulation;\n}\n',
-  ])("refuses to hand it on from the transport: %s", async (code) => {
-    expect(await problems("src/api/transport.ts", code)).toEqual(["no-restricted-syntax"]);
   });
 });
 

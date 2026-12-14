@@ -22,7 +22,7 @@ export function userPath(username: AnyText): string {
 
 /** Every account of the installation. Only administrators get here. */
 export function UsersPage() {
-  const pages = usePages("users", (_, signal) => api.users(signal));
+  const pages = usePages("users", (cursor, signal) => api.users(cursor, signal));
   const [creating, setCreating] = useState(false);
   return (
     <Page
@@ -66,7 +66,11 @@ export function UsersPage() {
                   )}
                 </Cell>
                 <Cell label="Last sign-in">
-                  {user.last_login_at === null ? "Never" : <Time value={user.last_login_at} />}
+                  {user.last_sign_in_at === null ? (
+                    "Not since this server started"
+                  ) : (
+                    <Time value={user.last_sign_in_at} />
+                  )}
                 </Cell>
               </Row>
             ))}
@@ -106,7 +110,7 @@ function NewUserDialog({ onClose, onUnsure }: NewUserDialogProps) {
   const create = useAction(async () => {
     const user = await unsureOf(
       api.createUser({
-        username,
+        username: username.trim(),
         email: email.trim() === "" ? null : email.trim(),
         administrator,
         password,
@@ -122,7 +126,7 @@ function NewUserDialog({ onClose, onUnsure }: NewUserDialogProps) {
     await navigate(userPath(user.username));
   });
   const problem = (field: string) => fieldError(create.error, field);
-  const known = ["username", "password"].some((f) => problem(f) !== undefined);
+  const known = ["username", "email", "password"].some((f) => problem(f) !== undefined);
   return (
     <Dialog title="New account" onClose={close}>
       <form
@@ -151,6 +155,7 @@ function NewUserDialog({ onClose, onUnsure }: NewUserDialogProps) {
           hint="Optional. Only to know whose account it is."
           value={email}
           onChange={setEmail}
+          error={problem("email")}
         />
         <TemporaryPasswordField
           hint="At least 12 characters. The person must change it on the first sign-in."

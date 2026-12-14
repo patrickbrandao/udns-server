@@ -1,5 +1,5 @@
 import { ApiError, errorMessage, mayBeDone } from "../../api/client";
-import type { Conflict, ProblemItem } from "../../api/types";
+import type { Conflict, Finding } from "../../api/types";
 import { useExtras } from "../../layout/extras";
 import { ReviewedServerState } from "../../layout/StatusBanner";
 import { Badge } from "../../ui/Badge";
@@ -11,7 +11,7 @@ import { Notice } from "../../ui/Notice";
 import { plain } from "../../untrusted";
 import { draftKey, type Draft, type Drafts, type SaveFailure } from "./drafts";
 
-function problemsOf(failure: SaveFailure | undefined, key: string): ProblemItem[] {
+function problemsOf(failure: SaveFailure | undefined, key: string): Finding[] {
   if (!(failure?.error instanceof ApiError)) return [];
   return (failure.error.problem.errors ?? []).filter(
     (e) => e.index !== null && failure.keys[e.index] === key,
@@ -73,6 +73,14 @@ export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: Review
           </p>
           {general.map((e, i) => (
             <p key={i}>
+              {e.name !== null && e.type !== null && (
+                <>
+                  <code>
+                    <Data value={e.name} /> {e.type}
+                  </code>
+                  :{" "}
+                </>
+              )}
               <Data sentence value={e.detail} />
             </p>
           ))}
@@ -121,6 +129,7 @@ export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: Review
           const key = draftKey(draft);
           const conflict = openConflict(failure, draft);
           const problems = problemsOf(failure, key);
+          const author = conflict?.current?.updated_by ?? null;
           const again = reactivated(draft);
           const label = `${plain(draft.name)} ${draft.type}`;
           return (
@@ -176,9 +185,9 @@ export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: Review
                   <section aria-label={`Current value of ${label}`}>
                     <h4>
                       Current value
-                      {conflict.current && (
+                      {author !== null && (
                         <>
-                          , by <Data value={conflict.current.updated_by} />
+                          , by <Data value={author} />
                         </>
                       )}
                     </h4>

@@ -1,7 +1,7 @@
 import { untrusted, type Untrusted } from "../untrusted";
 import codes from "./problem-codes.json";
-import { isNumber, isObject, isRRset, isText } from "./shapes";
-import type { Conflict, Problem, ProblemItem } from "./types";
+import { isNumber, isObject, isRRset, isString, isText } from "./shapes";
+import type { Conflict, Finding, Problem } from "./types";
 
 /*
  * Reads the body of an error. What does not have the right form is left out: an error is
@@ -16,7 +16,7 @@ const unknownCode = "unknown";
 
 /**
  * A code of `x-problem-codes`, in openapi.yaml. Each one has one status, and says whether the
- * request did nothing. TestProblemCodes, in web/problemcodes_test.go, compares the file with the
+ * request did nothing. TestContractCodes, in web/problemcodes_test.go, compares the file with the
  * contract, and writes it.
  */
 export type ProblemCode = keyof typeof codes;
@@ -45,34 +45,42 @@ const most = 100;
 
 /** A text to show, not too long, or undefined when there is nothing in it to read. */
 function readText(value: unknown): Untrusted | undefined {
-  if (!isText(value) || value.trim() === "") return undefined;
+  if (!isString(value) || value.trim() === "") return undefined;
   if (value.length <= longest) return untrusted(value);
   // Not in the middle of a character, which would then look like something hidden.
   const start = value.slice(0, longest).replace(/[\p{M}\p{Cf}\p{Cs}\s]+$/u, "");
   return start === "" ? undefined : untrusted(`${start}…`);
 }
 
-function readItem(value: unknown): ProblemItem[] {
+function readItem(value: unknown): Finding[] {
   if (!isObject(value)) return [];
-  const { index, field } = value;
+  const { index, field, name, type } = value;
   const detail = readText(value.detail);
   if (detail === undefined) return [];
-  return [{ index: isNumber(index) ? index : null, field: isText(field) ? field : null, detail }];
+  return [
+    {
+      index: isNumber(index) ? index : null,
+      field: isText(field) ? field : null,
+      name: readText(name) ?? null,
+      type: isText(type) ? type : null,
+      detail,
+    },
+  ];
 }
 
 /** The first ones, and how many are not there: the next attempt brings them. */
-function readItems(values: unknown[]): ProblemItem[] {
+function readItems(values: unknown[]): Finding[] {
   const items = values.slice(0, most).flatMap(readItem);
   const rest = values.length - most;
   if (rest <= 0) return items;
   const detail = untrusted(`Errors not shown here: ${String(rest)}.`);
-  return [...items, { index: null, field: null, detail }];
+  return [...items, { index: null, field: null, name: null, type: null, detail }];
 }
 
 function readConflict(value: unknown): Conflict[] {
   if (!isObject(value)) return [];
   const { index, name, type, current } = value;
-  if (!isNumber(index) || !isText(name) || !isText(type)) return [];
+  if (!isNumber(index) || !isString(name) || !isText(type)) return [];
   if (current !== null && !isRRset(current)) return [];
   return [{ index, name: untrusted(name), type, current }];
 }
@@ -82,7 +90,7 @@ function readConflict(value: unknown): Conflict[] {
  * one. The status is always the one of the answer: the copy in the body may be wrong.
  */
 export function readProblem(body: unknown, status: number): Problem | undefined {
-  if (!isObject(body) || !(isText(body.detail) || isText(body.title))) return undefined;
+  if (!isObject(body) || !(isString(body.detail) || isString(body.title))) return undefined;
   const { type, code, errors, conflicts } = body;
   const detail = readText(body.detail);
   return {

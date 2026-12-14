@@ -28,8 +28,10 @@ export function fail(message) {
 }
 
 /** Starts scripts/serve and returns its address and a function that stops it. */
-export async function startServer() {
-  const child = spawn("go", ["run", "./scripts/serve"], { stdio: ["pipe", "pipe", "inherit"] });
+export async function startServer(args) {
+  const child = spawn("go", ["run", "./scripts/serve", ...args], {
+    stdio: ["pipe", "pipe", "inherit"],
+  });
   const exited = new Promise((_, reject) => {
     child.on("exit", (code) => reject(new Error(`scripts/serve exited with code ${code}`)));
     child.on("error", reject);
@@ -63,8 +65,11 @@ export function newContext(browser, theme, width, options = {}) {
 const expected = new WeakMap();
 export const expectErrors = (page, pattern) => expected.set(page, pattern);
 
-/** Opens a page and records every CSP violation, console error and failed request. */
-export async function open(context, url, label) {
+/**
+ * Opens a page and records every CSP violation, console error and failed request, besides the
+ * answers that `provoked` knows.
+ */
+export async function open(context, url, label, provoked) {
   const page = await context.newPage();
   page.setDefaultTimeout(patience);
   if (process.env.CPU_THROTTLE !== undefined) {
@@ -75,6 +80,8 @@ export async function open(context, url, label) {
   }
   page.on("console", (msg) => {
     if (expected.get(page)?.test(msg.text())) return;
+    // Chrome writes one for each answer that is an error, which is looked at below.
+    if (provoked !== undefined && msg.text().startsWith("Failed to load resource:")) return;
     if (msg.type() === "error" || msg.type() === "warning") {
       fail(`${label}: console ${msg.type()}: ${msg.text()}`);
     }
@@ -89,7 +96,7 @@ export async function open(context, url, label) {
     }
   });
   page.on("response", (res) => {
-    if (res.status() >= 400) fail(`${label}: ${res.status()} for ${res.url()}`);
+    if (res.status() >= 400 && !provoked?.(res)) fail(`${label}: ${res.status()} for ${res.url()}`);
   });
   await page.addInitScript(() => {
     window.__cspViolations = [];
@@ -103,9 +110,9 @@ export async function open(context, url, label) {
   return page;
 }
 
-/** Waits until nothing on the page is being loaded. */
+/** Waits until nothing on the page is being loaded, whatever the number of its parts. */
 export async function settle(page) {
-  await page.locator(".loading").waitFor({ state: "detached" });
+  await page.locator(".loading").first().waitFor({ state: "detached" });
 }
 
 /** Opens an address with an account signed in, through the sign-in page. */
@@ -341,9 +348,10 @@ async function waitForDialog(page, label) {
 
 /**
  * What every screen must satisfy, in any state: policy, width, accessibility, notices and
- * times. `buttons` is false for the one page that has none.
+ * times. `buttons` is false for the one page that has none, and `simulated` for the interface of
+ * a real server, which has no notice of simulated data.
  */
-export async function inspect(page, label, { buttons = true } = {}) {
+export async function inspect(page, label, { buttons = true, simulated = true } = {}) {
   await waitForDialog(page, label);
   for (const v of await page.evaluate(() => window.__cspViolations)) {
     fail(`${label}: CSP violation: ${v}`);
@@ -378,8 +386,9 @@ export async function inspect(page, label, { buttons = true } = {}) {
   });
   if (overflow > 0) fail(`${label}: scrolls horizontally by ${overflow}px`);
 
-  if ((await page.getByText("Prototype with simulated data.").count()) !== 1) {
-    fail(`${label}: the notice of simulated data is missing`);
+  const notices = await page.getByText("Prototype with simulated data.").count();
+  if (notices !== (simulated ? 1 : 0)) {
+    fail(`${label}: the notice of simulated data is ${simulated ? "missing" : "there"}`);
   }
   await checkBars(page, label);
   await checkTimes(page, label);

@@ -1,6 +1,8 @@
 import { cleanup, configure } from "@testing-library/react";
-import { afterEach, beforeEach, vi } from "vitest";
-import { simulation } from "../mock/server";
+import { afterEach, beforeEach, expect, vi } from "vitest";
+import { setTransport } from "../api/transport";
+import { simulatedTransport, simulation } from "../mock/server";
+import { checked, takeViolations } from "./contract";
 
 /*
  * How long findBy and waitFor wait before they fail, in steps that this process had the time to
@@ -44,6 +46,9 @@ vi.stubGlobal(
   },
 );
 
+// The tests run with the simulated data, as src/simulated.tsx does.
+setTransport(checked(simulatedTransport));
+
 beforeEach(() => {
   simulation.reset({ latency: 0 });
 });
@@ -51,4 +56,6 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllEnvs();
+  // Every answer of the simulated API, and every request that it accepts, follows the contract.
+  expect(takeViolations()).toEqual([]);
 });

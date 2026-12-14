@@ -30,7 +30,10 @@ export function PasswordPage() {
   const typed = current !== "" || password !== "" || repeat !== "";
   const { forget } = useUnsaved(typed ? "The new password" : undefined);
   const change = useAction(async () => {
-    const next = await api.changePassword(current, password);
+    const next = await api.changePassword({
+      current_password: current,
+      new_password: password,
+    });
     setAccount(next);
     notify("Password changed. Your other sessions have ended.");
     forget();
@@ -46,7 +49,9 @@ export function PasswordPage() {
   }
   if (account === null) return <Navigate to="/login" replace state={{ from: "/password" }} />;
 
-  const known = ["current", "password"].some((f) => fieldError(change.error, f) !== undefined);
+  const known = ["current_password", "new_password"].some(
+    (f) => fieldError(change.error, f) !== undefined,
+  );
   return (
     <main id="main" tabIndex={-1} className="site-main site-main-narrow">
       <Page title="Change password">
@@ -80,7 +85,7 @@ export function PasswordPage() {
             required
             value={current}
             onChange={setCurrent}
-            error={problems.current ?? fieldError(change.error, "current")}
+            error={problems.current ?? fieldError(change.error, "current_password")}
           />
           <TextField
             label="New password"
@@ -90,7 +95,7 @@ export function PasswordPage() {
             hint="From 12 to 128 characters, without your user name. A long phrase works well."
             value={password}
             onChange={setPassword}
-            error={problems.password ?? fieldError(change.error, "password")}
+            error={problems.password ?? fieldError(change.error, "new_password")}
           />
           <TextField
             label="Repeat the new password"

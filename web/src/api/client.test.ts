@@ -7,7 +7,7 @@ import {
   mayBeDone,
   setUnauthorizedListener,
 } from "./client";
-import { plain } from "../untrusted";
+import { plain, untrusted } from "../untrusted";
 import * as transportModule from "./transport";
 import type { NewToken, NewTsigKey } from "./types";
 import codes from "./problem-codes.json";
@@ -40,6 +40,8 @@ const set = {
   ttl: 300,
   records: ["192.0.2.1"],
   active: true,
+  editable: true,
+  inactive_reason: null,
   version: "7",
   updated_at: "2026-12-13T10:00:00Z",
   updated_by: "admin",
@@ -75,8 +77,8 @@ describe("an answer that is an error", () => {
         detail: ["x"],
         code: { x: 1 },
         errors: [
-          { index: 0, field: "ttl", detail: "Too long." },
-          { index: "0", field: 3, detail: "Of the whole." },
+          { index: 0, field: "ttl", name: "www", type: "A", detail: "Too long." },
+          { index: "0", field: 3, name: 4, type: {}, detail: "Of the whole." },
           { index: 1, field: "ttl" },
           null,
           "text",
@@ -98,8 +100,8 @@ describe("an answer that is an error", () => {
       status: 412,
       code: "unknown",
       errors: [
-        { index: 0, field: "ttl", detail: "Too long." },
-        { index: null, field: null, detail: "Of the whole." },
+        { index: 0, field: "ttl", name: "www", type: "A", detail: "Too long." },
+        { index: null, field: null, name: null, type: null, detail: "Of the whole." },
       ],
       conflicts: [conflict, { ...conflict, current: null }],
     });
@@ -159,14 +161,26 @@ describe("an answer that is an error", () => {
 
   it("has a limit of errors about the parts of a request, and says how many are left", async () => {
     const errors = (count: number) =>
-      Array.from({ length: count }, (_, index) => ({ index, field: null, detail: "No." }));
+      Array.from({ length: count }, (_, index) => ({
+        index,
+        field: null,
+        name: null,
+        type: null,
+        detail: "No.",
+      }));
     const read = async (count: number) =>
       (await failure(422, JSON.stringify({ title: "Invalid", errors: errors(count) }))).problem
         .errors;
     expect(await read(100)).toEqual(errors(100));
     expect(await read(5000)).toEqual([
       ...errors(100),
-      { index: null, field: null, detail: "Errors not shown here: 4900." },
+      {
+        index: null,
+        field: null,
+        name: null,
+        type: null,
+        detail: "Errors not shown here: 4900.",
+      },
     ]);
   });
 
@@ -301,8 +315,13 @@ describe("a change without an answer of the API", () => {
     return response;
   };
   const saved = () => {
-    const batch = { id: "1", time: set.updated_at, author: "admin", origin: "web", server: "ns1" };
-    return Response.json({ ...batch, changes: [] });
+    return Response.json({
+      batch: "1",
+      changes: [],
+      problems: [],
+      warnings: [],
+      content_version: "1",
+    });
   };
   /** The answer of the other address, when somebody followed it. */
   const followed = () => {
@@ -365,7 +384,7 @@ describe("a change without an answer of the API", () => {
     answers(followed);
     expect((await errorOf(change)).code).toBe("redirected");
     answers(saved);
-    await expect(change()).resolves.toMatchObject({ id: "1" });
+    await expect(change()).resolves.toMatchObject({ batch: "1" });
   });
 
   it("does not follow a redirection, which could turn it into a reading", async () => {
@@ -413,6 +432,23 @@ describe("a change without an answer of the API", () => {
     const { text, done } = await errorOf(run);
     expect(done).toBe(false);
     expect(text).toBe("The server did not answer. Check your connection and try again.");
+  });
+
+  it("says what it read before: a version, or nothing", async () => {
+    const spy = answers(() => Response.json({}));
+    const sent = async (run: () => Promise<unknown>) => {
+      await run().catch(() => undefined);
+      const headers = new Headers(spy.mock.calls.at(-1)?.[1].headers);
+      return [headers.get("If-Match"), headers.get("If-None-Match")];
+    };
+    const permission = { zone: untrusted("example.net"), role: "viewer", version: "7" } as const;
+    const give = (current: typeof permission | null) => () =>
+      api.setPermission("viewer", "example.net", "editor", current);
+    expect(await sent(give(null))).toEqual([null, "*"]);
+    expect(await sent(give(permission))).toEqual(['"7"', null]);
+    expect(await sent(() => api.restore("example.net", target, "9"))).toEqual(['"9"', null]);
+    expect(await sent(() => api.planRestore("example.net", target, signal))).toEqual([null, null]);
+    expect(await sent(change)).toEqual([null, null]);
   });
 
   it("is known not to be made when it could not even be written", async () => {

@@ -9,7 +9,8 @@
     "node": ">=26.0.0 <27.0.0"
   },
   "scripts": {
-    "dev": "vite",
+    "dev": "vite --mode simulated",
+    "dev:server": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "lint": "eslint --max-warnings=0 .",
@@ -18,7 +19,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "test:browser": "npm run build && node scripts/browser-test.mjs"
+    "test:browser": "npm run build && vite build --mode simulated && node scripts/browser-test.mjs"
   },
   "dependencies": {
     "react": "19.3.1",

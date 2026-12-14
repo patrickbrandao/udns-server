@@ -22,7 +22,7 @@ export function SettingsPage() {
   const { enabled } = zone.query_log;
   const toggle = useAction(async () => {
     const end = hours === "" ? null : Number(hours);
-    replace(await api.setZoneQueryLog(zone, !enabled, enabled ? null : end));
+    replace(await api.setZoneQueryLog(zone, { enabled: !enabled, hours: enabled ? null : end }));
     notify(enabled ? "Query logging is off." : "Query logging is on.");
   });
 
@@ -104,7 +104,8 @@ export function SettingsPage() {
             <code>
               <Data value={zone.name} />
             </code>{" "}
-            and its {zone.rrsets} record sets are deleted from every server. This cannot be undone.
+            and its {zone.rrset_count} record sets are deleted from every server. This cannot be
+            undone.
           </p>
         </ConfirmDialog>
       )}

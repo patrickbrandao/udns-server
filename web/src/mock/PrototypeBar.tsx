@@ -106,6 +106,14 @@ export function PrototypeBar() {
             scenario.set({ loseNext });
           }}
         />
+        <Checkbox
+          label="The server has something to warn of"
+          checked={current.warning}
+          onChange={(warning) => {
+            scenario.set({ warning });
+            refresh();
+          }}
+        />
         <div className="prototype-buttons">
           <Button
             small

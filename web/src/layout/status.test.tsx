@@ -55,8 +55,12 @@ describe("state of the server", () => {
   /** Turns on what administrators can turn on, before the page opens. */
   async function turnOn(...what: ("query log" | "debug")[]) {
     await api.login("admin", simulatedPassword);
-    if (what.includes("query log")) await api.setServerQueryLog(24);
-    if (what.includes("debug")) await api.setDebug(4);
+    const { signal } = new AbortController();
+    const change = { enabled: true, hours: 4 };
+    for (const name of what) {
+      const path = name === "debug" ? "debug" : "query-log";
+      await api.setServerSwitch(path, await api.serverSwitch(path, signal), change);
+    }
   }
   const logging = /Every query to this server is being logged/;
   const debugging = /Debug mode is on until/;
@@ -71,8 +75,8 @@ describe("state of the server", () => {
   });
 
   it.each([
-    ["isolated", ["query log", "debug"], "Query logging and debug mode are on."],
-    ["synchronized", ["query log", "debug"], "Query logging and debug mode are on."],
+    ["isolated", ["query log", "debug"], "Query logging is on. Debug mode is on."],
+    ["synchronized", ["query log", "debug"], "Query logging is on. Debug mode is on."],
     ["delayed", ["query log"], "Query logging is on."],
     ["partial", ["debug"], "Debug mode is on."],
   ] as const)(
@@ -112,6 +116,34 @@ describe("state of the server", () => {
       expect(region.queryByRole("link")).toBeNull();
     },
   );
+
+  it("tells an administrator, and nobody else, what the server warns of", async () => {
+    scenario.set({ warning: true });
+    const { unmount } = await renderAs("viewer", "/zones");
+    await screen.findByRole("status", { name: "Server state" });
+    await screen.findByRole("heading", { level: 1, name: "Zones" });
+    expect(screen.queryByText("No copy of the data is being made.")).toBeNull();
+    unmount();
+    await renderAs("admin", "/zones");
+    const warning = await screen.findByText("No copy of the data is being made.");
+    expect(warning.closest("details")).toBeNull();
+  });
+
+  it("counts what it has no short text for, and folds it with the rest", async () => {
+    const { transport } = transportModule;
+    const response = async (): Promise<Response> => {
+      const answer = await transport("/api/v1/status", { method: "GET" });
+      const warnings = [{ code: "backup_failed", detail: "The last copy failed." }];
+      return Response.json({ ...((await answer.json()) as object), missing_secrets: 2, warnings });
+    };
+    await api.login("admin", simulatedPassword);
+    const answer = await response();
+    answerStatus(() => answer.clone());
+    const { user } = await renderAs("admin", "/zones");
+    await user.click(await screen.findByText("2 warnings for administrators."));
+    expect(screen.getByText(/^The secret part of 2 items have not arrived/)).toBeDefined();
+    expect(screen.getByText("The last copy failed.").closest("details")?.open).toBe(true);
+  });
 
   const tones = { danger: "status-danger", warning: "status-warning" };
 
