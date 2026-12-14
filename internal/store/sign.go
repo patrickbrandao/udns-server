@@ -22,8 +22,10 @@ import (
 // queries do not. It must not call the store, except ZoneToSign.Private. The store gives up when ctx ends,
 // and ignores what comes later: then the Signer may be called again while the first call still runs.
 //
-// It may return, instead of making everything new, a zone made from ZoneToSign.Signed; what takes long is made
-// apart, and enters with Store.Resign.
+// What takes long is made apart, and enters with Store.Resign: the Signer returns ErrSigningApart meanwhile, and
+// the edit goes in. With that error, or any other, it may return what the answers are to be made from until then,
+// such as the new records signed in the old way. Without a zone, they are made from ZoneToSign.Signed or, if
+// there is none, from the zone without signatures.
 type Signer func(ctx context.Context, z ZoneToSign) (*dns.Zone, error)
 
 // ZoneToSign is a zone as it will be. Nothing of it may be changed.
@@ -61,8 +63,8 @@ func (z *ZoneToSign) Private(id string) (Private, error) {
 }
 
 // NotSigned is a zone that the Signer did not sign as it is in the database. The answers are made from what
-// the Signer had returned before for it, which may be older or, if there is nothing, from the zone without
-// signatures.
+// the Signer returned with the error or, if that is nothing, from what it had returned before, which is older,
+// or from the zone without signatures.
 type NotSigned struct {
 	Zone Key
 	Err  error // wraps ErrNotSigned
@@ -71,6 +73,10 @@ type NotSigned struct {
 // ErrNotSigned: the Signer failed, or took longer than signLimit. An edit that gives it is refused, and
 // changed nothing.
 var ErrNotSigned = errors.New("the zone could not be signed")
+
+// ErrSigningApart is for a Signer to return when a zone takes too long to sign while the other edits wait. It is
+// no failure: the edit is recorded, and Result.NotSigned and Store.NotSigned have the zone until Resign.
+var ErrSigningApart = errors.New("the zone is being signed; the answers change when it is ready")
 
 // signLimit is the longest that the Signer may take with the zones of a batch. It is far more than the edit
 // of a few sets needs, and little enough for the other edits of the server to wait.
@@ -95,7 +101,7 @@ func (s *Store) sign(ctx context.Context, r *renewal, refuse bool) (failed []Not
 		if err == nil {
 			continue
 		}
-		if refuse && (z.before == nil || z.before.notSigned == nil) {
+		if refuse && !errors.Is(err, ErrSigningApart) && (z.before == nil || z.before.notSigned == nil) {
 			return nil, err
 		}
 		failed = append(failed, NotSigned{Zone: z.key, Err: err})
@@ -129,6 +135,9 @@ func (s *Store) signZone(ctx context.Context, signer Signer, z renewedZone) erro
 	}
 	if in.Signed != nil {
 		after.served, after.signed, after.signedAs = in.Signed, true, in.Before
+	}
+	if signed != nil {
+		after.served = signed
 	}
 	after.notSigned = fmt.Errorf("%s: %w: %w", z.key, ErrNotSigned, err)
 	return after.notSigned
@@ -171,14 +180,18 @@ func runSigner(ctx context.Context, signer Signer, z ZoneToSign) (*dns.Zone, err
 // With a Signer:
 //   - an edit (Commit, Restore, ChangeDNSSEC) returns after its zones are signed and in the answers. If one
 //     cannot be signed in 10 seconds, the edit is refused with ErrNotSigned, and changed nothing. But if the
-//     zone was like that before the edit, the edit goes in, and Result.NotSigned says so;
+//     zone was like that before the edit, or is being signed apart (ErrSigningApart), the edit goes in, and
+//     Result.NotSigned says so;
 //   - Apply always records the batch, so that the servers stay alike, and Result.NotSigned says so.
 //
 // The zones that could not be signed now are returned, and are in Store.NotSigned until they are. The error
 // is of the store, or of ctx, which is the only limit of time: then nothing changed, and there is no Signer.
 func (s *Store) SetSigner(ctx context.Context, signer Signer) ([]NotSigned, error) {
 	return s.resign(ctx, func(current *zoneCopies) (Signer, []Key) {
-		return signer, slices.Collect(maps.Keys(current.zones))
+		// The small ones first: if the time of the start is not enough for all, the most of them are ready.
+		return signer, slices.SortedFunc(maps.Keys(current.zones), func(a, b Key) int {
+			return cmp.Or(cmp.Compare(len(current.zones[a].sets), len(current.zones[b].sets)), a.Zone.Compare(b.Zone), cmp.Compare(a.View, b.View))
+		})
 	})
 }
 
@@ -237,7 +250,8 @@ func compareNotSigned(a, b NotSigned) int {
 }
 
 // NotSigned returns the zones that are in the answers as the Signer left them before, or without signatures,
-// because it could not sign them since: for who operates the server, and to try again with Store.Resign.
+// because it could not sign them since, or has not ended yet (ErrSigningApart): for who operates the server, and
+// to try again with Store.Resign.
 func (s *Store) NotSigned() (out []NotSigned) {
 	for k, c := range s.copies.Load().zones {
 		if c.notSigned != nil {

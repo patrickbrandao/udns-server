@@ -16,7 +16,7 @@ import (
 var (
 	ErrZoneName   = errors.New("dnssec: the name of the zone is longer than 222 bytes, which leaves no room for the names of NSEC3 records; use NSEC")
 	ErrNoKey      = errors.New("dnssec: no key to sign with")
-	ErrSameTag    = errors.New("dnssec: two keys of the zone have the same tag")
+	ErrSameKey    = errors.New("dnssec: the same key twice")
 	ErrApex       = errors.New("dnssec: the zone does not have the DNSKEY records of its keys, or its NSEC3PARAM record does not match")
 	ErrUnfinished = errors.New("dnssec: the zone still has records without a signature")
 )
@@ -26,6 +26,10 @@ type Config struct {
 	Denial Denial
 	// Keys are the ones that sign, each one all that there is to sign: one or, while the key is
 	// changed, two. The zone may have DNSKEY records of other keys.
+	//
+	// Two of them may have the same tag, which GenerateKey avoids but two servers apart cannot. The
+	// signatures do not say then of which one they are, and who checks them tries both (RFC 4034,
+	// appendix B).
 	Keys []*PrivateKey
 }
 
@@ -64,7 +68,9 @@ type Zone struct {
 	keys []PublicKey
 	layout
 	// signatures has one of each key for each of owned, and then for each record of the chain.
-	signatures []Signature
+	signatures signatureStore
+	// All the signatures are good from begins to ends, as they have them.
+	begins, ends uint32
 }
 
 // Zone returns the zone that is signed.
@@ -76,34 +82,24 @@ func (z *Zone) Keys() []PublicKey { return slices.Clone(z.keys) }
 // Denial returns how the zone proves what it does not have.
 func (z *Zone) Denial() Denial { return z.chain.denial }
 
-// Signatures returns the signatures of the set at that position in the zone (dns.Zone.Set), one of
-// each key. They are not to be changed. There is none for what the zone has only to lead to other
-// servers: the NS records of a delegation, and what is at or below it, except for the DS ones.
-func (z *Zone) Signatures(set int) []Signature {
+// Signatures returns the signatures of the set at that position in the zone (dns.Zone.Set). There is
+// none for what the zone has only to lead to other servers: the NS records of a delegation, and
+// what is at or below it, except for the DS ones.
+func (z *Zone) Signatures(set int) Signatures {
 	i, ok := slices.BinarySearch(z.owned, int32(set&0x7fffffff))
 	if !ok {
-		return nil
+		return Signatures{}
 	}
-	return z.signaturesOf(i)
-}
-
-// signaturesOf returns the signatures of what is signed at position i: a set or, after all of them,
-// a record of the chain.
-func (z *Zone) signaturesOf(i int) []Signature {
-	n := len(z.keys)
-	return z.signatures[i*n : (i+1)*n : (i+1)*n]
+	return Signatures{z, i}
 }
 
 // items returns how many sets and records of the chain are signed.
 func (z *Zone) items() int { return len(z.owned) + z.chain.len() }
 
-// TimeLeft returns for how long all the signatures will still be good.
+// TimeLeft returns for how long all the signatures will still be good: zero when one of them no
+// longer is, or is not yet. It takes no time, whatever the size of the zone.
 func (z *Zone) TimeLeft(now time.Time) time.Duration {
-	least := Validity
-	for i := range z.signatures {
-		least = min(least, z.signatures[i].TimeLeft(now))
-	}
-	return least
+	return min(timeLeft(z.begins, z.ends, now), Validity)
 }
 
 // Find returns the record of the chain that has a name of the zone or, when none has it, the one that
@@ -138,13 +134,17 @@ func (l Link) TTL() uint32 { return l.z.chain.ttl }
 // AppendData appends to dst the data of the record.
 func (l Link) AppendData(dst []byte) []byte { return l.z.chain.appendData(dst, l.i) }
 
-// Signatures returns the signatures of the record, one of each key. They are not to be changed.
-func (l Link) Signatures() []Signature { return l.z.signaturesOf(len(l.z.owned) + l.i) }
+// Position returns the position that AppendSignature takes for the record.
+func (l Link) Position() int { return l.z.zone.NumSets() + l.i }
+
+// Signatures returns the signatures of the record.
+func (l Link) Signatures() Signatures { return Signatures{l.z, len(l.z.owned) + l.i} }
 
 // Signing is a zone that is being signed. It is for one goroutine at a time.
 type Signing struct {
 	z       *Zone
 	keys    []*PrivateKey
+	add     adder
 	missing int    // signatures
 	next    int    // the first signature that may be missing
 	buf     []byte // of what is signed
@@ -168,8 +168,8 @@ func (s *Signing) Restart(zone *dns.Zone, c Config) (*Signing, error) {
 func start(zone *dns.Zone, c Config, old *Zone, hash func(dns.Name) hash) (*Signing, error) {
 	z := &Zone{zone: zone, name: zone.Name().Lower()}
 	for _, k := range c.Keys {
-		if slices.ContainsFunc(z.keys, func(o PublicKey) bool { return o.tag == k.public.tag }) {
-			return nil, ErrSameTag
+		if slices.Contains(z.keys, k.public) {
+			return nil, ErrSameKey
 		}
 		z.keys = append(z.keys, k.public)
 	}
@@ -179,18 +179,19 @@ func start(zone *dns.Zone, c Config, old *Zone, hash func(dns.Name) hash) (*Sign
 	if old != nil && old.zone == zone && old.chain.denial == c.Denial {
 		z.layout = old.layout // to renew it, or to change the keys that sign
 	} else {
-		z.layout = newLayout(zone, c.Denial, hash)
+		z.layout = newLayout(zone, c.Denial, hash, old)
 	}
-	z.signatures = make([]Signature, z.items()*len(z.keys))
+	z.signatures.at = make([]uint32, z.items()*len(z.keys))
 	if old != nil && old.name == z.name {
 		z.keep(old)
 	}
 	s := &Signing{z: z, keys: slices.Clone(c.Keys)}
-	for i := range z.signatures {
-		if z.signatures[i].missing() {
+	for _, place := range z.signatures.at {
+		if place == 0 {
 			s.missing++
 		}
 	}
+	s.add = adder{&z.signatures, len(z.signatures.blocks), s.missing}
 	return s, nil
 }
 
@@ -244,10 +245,10 @@ func (z *Zone) keep(old *Zone) {
 	if len(keys) == 0 {
 		return
 	}
+	z.signatures.blocks = slices.Clone(old.signatures.blocks) // the list, and not what they have
 	take := func(i, j int) {
-		to, from := z.signaturesOf(i), old.signaturesOf(j)
 		for _, k := range keys {
-			to[k.key] = from[k.old]
+			z.signatures.at[i*len(z.keys)+k.key] = old.signatures.at[j*len(old.keys)+k.old]
 		}
 	}
 
@@ -320,8 +321,8 @@ func (s *Signing) Missing() int { return s.missing }
 // Sign makes the signatures that are missing, up to limit of them. It is all the time that signing a
 // zone takes, so a large zone is signed in parts, with what else there is to do between them.
 func (s *Signing) Sign(now time.Time, limit int) error {
-	for ; s.next < len(s.z.signatures) && limit > 0; s.next++ {
-		if !s.z.signatures[s.next].missing() {
+	for ; s.next < len(s.z.signatures.at) && limit > 0; s.next++ {
+		if s.z.signatures.at[s.next] != 0 {
 			continue
 		}
 		if err := s.sign(s.next, now); err != nil {
@@ -342,15 +343,15 @@ func (s *Signing) Renew(now time.Time, within time.Duration, limit int) (left in
 		at   int
 	}
 	var list []due
-	for i := range s.z.signatures {
-		sig := &s.z.signatures[i]
-		if left := sig.TimeLeft(now); left < within && !sig.missing() {
-			list = append(list, due{left, i})
+	for i := range s.z.signatures.at {
+		if sig := s.z.signatures.get(i); sig != nil && sig.TimeLeft(now) < within {
+			list = append(list, due{sig.TimeLeft(now), i})
 		}
 	}
 	if len(list) > limit {
 		slices.SortFunc(list, func(a, b due) int { return cmp.Or(cmp.Compare(a.left, b.left), a.at-b.at) })
 	}
+	s.add.want = min(len(list), limit)
 	for i, d := range list {
 		if i >= limit {
 			return len(list) - i, nil
@@ -388,7 +389,7 @@ func (s *Signing) sign(at int, now time.Time) error {
 		return err
 	}
 	copy(sig[signerAt:], value[:])
-	z.signatures[at] = sig
+	s.add.add(at, &sig)
 	return nil
 }
 
@@ -401,5 +402,7 @@ func (s *Signing) Finish() (*Zone, error) {
 	}
 	z := s.z
 	*s = Signing{z: &Zone{}}
+	z.signatures.tidy()
+	z.begins, z.ends = z.signatures.span()
 	return z, nil
 }

@@ -52,18 +52,22 @@ func (s *Signature) KeyTag() uint16 { return binary.BigEndian.Uint16(s[tagAt:]) 
 // distance, of up to 68 years, and not which number is larger. The numbers start again from zero in
 // 2106.
 func (s *Signature) TimeLeft(now time.Time) time.Duration {
-	if s.missing() {
+	if s[algorithmAt] == 0 {
 		return 0
 	}
-	at := seconds(now)
-	if int32(at-binary.BigEndian.Uint32(s[inceptionAt:])) < 0 { //nolint:gosec // serial number arithmetic: the sign is the answer
-		return 0
-	}
-	left := int32(binary.BigEndian.Uint32(s[expirationAt:]) - at) //nolint:gosec // the same
-	return time.Duration(max(left, 0)) * time.Second
+	return timeLeft(binary.BigEndian.Uint32(s[inceptionAt:]), binary.BigEndian.Uint32(s[expirationAt:]), now)
 }
 
-func (s *Signature) missing() bool { return s[algorithmAt] == 0 }
+func timeLeft(begins, ends uint32, now time.Time) time.Duration {
+	at := seconds(now)
+	if before(at, begins) || before(ends, at) {
+		return 0
+	}
+	return time.Duration(ends-at) * time.Second
+}
+
+// before reports whether the time a is before b, when they are at most 68 years apart.
+func before(a, b uint32) bool { return int32(a-b) < 0 } //nolint:gosec // serial number arithmetic: the sign is the answer
 
 // seconds returns the time as a signature has it.
 func seconds(t time.Time) uint32 { return uint32(t.Unix() & 0xffffffff) }

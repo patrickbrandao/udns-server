@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -11,9 +12,17 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/dns"
 )
 
+// all returns the signatures of the zone.
+func (z *Zone) all() (list []Signature) {
+	for i := range z.signatures.at {
+		list = append(list, *z.signatures.get(i))
+	}
+	return list
+}
+
 // times returns when each signature of the zone ends.
 func (z *Zone) times() (list []time.Time) {
-	for _, s := range z.signatures {
+	for _, s := range z.all() {
 		list = append(list, time.Unix(int64(binary.BigEndian.Uint32(s[expirationAt:])), 0).UTC())
 	}
 	return list
@@ -46,7 +55,7 @@ func TestTimes(t *testing.T) {
 			{60 * 365 * 24 * time.Hour, 0},
 		} {
 			at := now.Add(c.after)
-			if got := z.signatures[0].TimeLeft(at); got != c.want {
+			if got := z.all()[0].TimeLeft(at); got != c.want {
 				t.Errorf("signed at %s: %s is left %s later, want %s", now.UTC(), got, c.after, c.want)
 			}
 			if got := z.TimeLeft(at); got != min(c.want, Validity) {
@@ -91,9 +100,9 @@ func TestSignInParts(t *testing.T) {
 		checkZone(t, z, testNow)
 
 		// What is left after Finish cannot change the zone.
-		before := slices.Clone(z.signatures)
+		before := z.all()
 		must(t, s.Sign(testNow.Add(time.Hour), 1000))
-		if _, err := s.Renew(testNow.Add(time.Hour), Validity, 1000); err != nil || !slices.Equal(before, z.signatures) {
+		if _, err := s.Renew(testNow.Add(time.Hour), Validity, 1000); err != nil || !slices.Equal(before, z.all()) {
 			t.Errorf("the zone changed after Finish: %v", err)
 		}
 	}
@@ -173,8 +182,8 @@ func TestKeepSignatures(t *testing.T) {
 		checkZone(t, second, later)
 		last := Config{d, []*PrivateKey{b}}
 		third, made := signAll(t, newZone(t, name, setsOf(t, name, soaLine+lines), last), last, second, later)
-		if made != 1 || len(third.signatures) != all {
-			t.Errorf("%s: %d of %d signatures without the first key, want 1 of %d", d, made, len(third.signatures), all)
+		if made != 1 || len(third.all()) != all {
+			t.Errorf("%s: %d of %d signatures without the first key, want 1 of %d", d, made, len(third.all()), all)
 		}
 		checkZone(t, third, later)
 
@@ -200,8 +209,8 @@ func TestKeepSignatures(t *testing.T) {
 	parent := signedZone(t, "example", soaLine+pair, one[NSEC])
 	child := mustName(t, "a.example")
 	z, made := signAll(t, newZone(t, child, setsOf(t, child, soaLine+pair), one[NSEC]), one[NSEC], parent, testNow)
-	if made != len(z.signatures) {
-		t.Errorf("%d of %d signatures for a zone below", made, len(z.signatures))
+	if made != len(z.all()) {
+		t.Errorf("%d of %d signatures for a zone below", made, len(z.all()))
 	}
 	checkZone(t, z, testNow)
 
@@ -252,13 +261,20 @@ func TestRenew(t *testing.T) {
 	} {
 		left, err := s.Renew(now, c.within, c.limit)
 		must(t, err)
-		if good := s.z.TimeLeft(now); left != c.left || good != c.want {
+		good := Validity
+		for _, sig := range s.z.all() {
+			good = min(good, sig.TimeLeft(now))
+		}
+		if left != c.left || good != c.want {
 			t.Errorf("Renew(%s, %d): %d left and %s, want %d and %s", c.within, c.limit, left, good, c.left, c.want)
 		}
 	}
 	z, err := s.Finish()
 	must(t, err)
 	checkZone(t, z, now)
+	if z.TimeLeft(now) != Validity {
+		t.Errorf("the new zone has %s left", z.TimeLeft(now))
+	}
 	if first.TimeLeft(now) != 6*day-time.Hour {
 		t.Error("the zone from before changed")
 	}
@@ -299,7 +315,7 @@ func TestSignErrors(t *testing.T) {
 	if left, err := s.Renew(testNow.Add(Validity), time.Second, 100); left != 4 || !errors.Is(err, failure) {
 		t.Errorf("Renew: %d left, %v", left, err)
 	}
-	if left := s.z.signatures[4].TimeLeft(testNow); left != Validity {
+	if left := s.z.signatures.get(4).TimeLeft(testNow); left != Validity {
 		t.Errorf("the signature that could not be renewed has %s left", left)
 	}
 }
@@ -319,6 +335,45 @@ func TestZoneWithoutSOA(t *testing.T) {
 	}
 }
 
+// TestShared edits a zone many times: the signatures that stay are there only once, and the ones that are
+// out of use do not pile up.
+func TestShared(t *testing.T) {
+	name := mustName(t, "example")
+	config := Config{NSEC3, []*PrivateKey{testKey(t, 1)}}
+	lines := ""
+	for i := range 700 {
+		lines += fmt.Sprintf("h%d A 192.0.2.1\n", i)
+	}
+	fixed := setsOf(t, name, lines)
+	zone := func(i int) *dns.Zone {
+		top := fmt.Sprintf("@ SOA ns1 admin %d 7200 600 3600000 60\n", i)
+		return newZone(t, name, append(setsOf(t, name, top+fmt.Sprintf("new A 192.0.2.%d\n", i&255)), fixed...), config)
+	}
+	z, all := signAll(t, zone(0), config, nil, testNow)
+	for i := range 300 {
+		next, made := signAll(t, zone(1+i), config, z, testNow.Add(time.Duration(i)*time.Minute))
+		if made != 2 {
+			t.Fatalf("edit %d made %d signatures", i, made)
+		}
+		shared, kept := 0, 0
+		for _, b := range next.signatures.blocks {
+			kept += len(b)
+			if slices.ContainsFunc(z.signatures.blocks, func(o []Signature) bool { return &o[0] == &b[0] }) {
+				shared += len(b)
+			}
+		}
+		if shared < all-blockLen || kept > all*4/3 {
+			t.Fatalf("edit %d: %d signatures in memory and %d of them shared, of %d", i, kept, shared, all)
+		}
+		z = next
+	}
+	checkZone(t, z, testNow.Add(5*time.Hour))
+	// Half of the zone changes at once.
+	config.Denial = NSEC
+	next, _ := signAll(t, newZone(t, name, append(setsOf(t, name, soaLine), fixed...), config), config, z, testNow)
+	checkZone(t, next, testNow.Add(5*time.Hour))
+}
+
 // TestConcurrentReads uses a zone while the next one is made from it, for the race detector.
 func TestConcurrentReads(t *testing.T) {
 	name := mustName(t, "example.com")
@@ -330,7 +385,7 @@ func TestConcurrentReads(t *testing.T) {
 		defer close(done)
 		for i := range z.NumLinks() {
 			l, _ := z.Find(z.zone.NameAt(i % z.zone.NumNames()).Name)
-			l.AppendData(l.Signatures()[0].AppendData(nil, name))
+			l.AppendData(l.Signatures().At(0).AppendData(nil, name))
 		}
 	}()
 	s, err := Start(zone, config, z)

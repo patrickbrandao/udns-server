@@ -16,12 +16,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -320,9 +322,12 @@ func TestServeRateLimits(t *testing.T) {
 // fakeDatabase is a database with what a test replaces.
 type fakeDatabase struct {
 	database
-	zones   func()
-	stopped func() error
-	closing func() error
+	// zones is called before each query gets the zones, from when answering is true: the start, which signs
+	// them, gets them too.
+	zones     func()
+	answering atomic.Bool
+	stopped   func() error
+	closing   func() error
 	// Errors of the methods, when not nil.
 	received, items, commit error
 }
@@ -349,7 +354,7 @@ func (d *fakeDatabase) Commit(ctx context.Context, e store.Edit) (store.Result, 
 }
 
 func (d *fakeDatabase) Zones() *dns.Zones {
-	if d.zones != nil {
+	if d.zones != nil && d.answering.Load() {
 		d.zones()
 	}
 	return d.database.Zones()
@@ -397,11 +402,13 @@ func TestServeStopFinishesAnswers(t *testing.T) {
 		defer mu.Unlock()
 		events = append(events, what)
 	}
-	(&fakeDatabase{
+	db := &fakeDatabase{
 		zones:   func() { entered <- struct{}{}; <-release; event("answer") },
 		closing: func() error { event("close"); return nil },
-	}).use(e)
+	}
+	db.use(e)
 	_, done := startServe(t, e)
+	db.answering.Store(true)
 	addr := e.dnsAddrs[0]
 	udp, tcp := dialDNS(t, "udp", addr), dialDNS(t, "tcp", addr)
 	must(t, udp.send(query(t, 1, testHost, dns.TypeA)))
@@ -463,11 +470,13 @@ func TestServeStopLimits(t *testing.T) {
 	e := newTestEnv(t, map[string]string{"UDNS_LOG_SERVICE": "stdout"})
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	defer close(release)
-	(&fakeDatabase{
+	db := &fakeDatabase{
 		zones:   func() { entered <- struct{}{}; <-release },
 		closing: func() error { <-release; return nil },
-	}).use(e)
+	}
+	db.use(e)
 	_, done := startServe(t, e)
+	db.answering.Store(true)
 	must(t, dialDNS(t, "udp", e.dnsAddrs[0]).send(query(t, 1, testHost, dns.TypeA)))
 	received(t, entered, "a query")
 	begin := time.Now()
@@ -844,4 +853,48 @@ func TestReason(t *testing.T) {
 			t.Errorf("reason of %q: %q, want %q", tt.err, got, tt.want)
 		}
 	}
+}
+
+// TestServeSigns checks that a zone with DNSSEC has its signatures from the first answer, and that the
+// metrics count it.
+func TestServeSigns(t *testing.T) {
+	e := newTestEnv(t, nil)
+	seedZone(t, e.vars["UDNS_DATA_DIR"])
+	db, err := store.Open(t.Context(), e.vars["UDNS_DATA_DIR"])
+	must(t, err)
+	zone := store.ZoneKey(dnsName(t, testZone))
+	state, err := db.DNSSEC(zone)
+	must(t, err)
+	key, err := dnssec.GenerateKey()
+	must(t, err)
+	_, err = db.ChangeDNSSEC(t.Context(), store.DNSSECChange{Author: "test", Source: store.SourceCLI, Zone: zone, Base: state.Version,
+		Action: store.EnableDNSSEC, NewKey: store.NewDNSSECKey{Algorithm: dnssec.Algorithm, PublicKey: key.Public().AppendData(nil), Private: key.Secret()}})
+	must(t, err)
+	must(t, db.Close())
+
+	addr, done := startServe(t, e)
+	if msg := ask(t, "udp", e.dnsAddrs[0], testHost); msg != "NOERROR 192.0.2.1" {
+		t.Errorf("without DO: %s", msg)
+	}
+	c := dialDNS(t, "udp", e.dnsAddrs[0])
+	msg := query(t, 1, testHost, dns.TypeA)
+	msg[len(msg)-4] |= 0x80 // DO, in the OPT record, which is the last one and has no options
+	must(t, c.send(msg))
+	msg, err = c.receive()
+	must(t, err)
+	var m dns.Message
+	must(t, m.Unpack(msg))
+	var types []string
+	for r := range m.Records(dns.SectionAnswer) {
+		types = append(types, r.Type.String())
+	}
+	if !slices.Equal(types, []string{"A", "RRSIG"}) {
+		t.Errorf("with DO: %q", types)
+	}
+	_, body, err := httpGet(t, "http://"+addr+"/metrics")
+	must(t, err)
+	if !strings.Contains(body, "\nudns_dnssec_zones{state=\"signed\"} 1\n") {
+		t.Errorf("metrics:\n%s", body)
+	}
+	stopServe(t, e, done)
 }

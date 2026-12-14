@@ -79,7 +79,7 @@ func BenchmarkLargeZone(b *testing.B) {
 					before := heap()
 					z, _ = signAll(b, zone, c, nil, testNow)
 					b.ReportMetric(float64(heap()-before)/(1<<20), "MiB")
-					b.ReportMetric(float64(len(z.signatures)), "signatures")
+					b.ReportMetric(float64(len(z.all())), "signatures")
 					b.ReportMetric(float64(z.NumLinks()), "links")
 				}
 			})

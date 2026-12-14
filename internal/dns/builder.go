@@ -131,6 +131,53 @@ func (b *Builder) addRecord(s Section, r Record, owner int) error {
 	return nil
 }
 
+// Signatures has the signatures of a zone.
+type Signatures interface {
+	// NumSignatures returns how many there are of what is at that position of the zone, as in
+	// Zone.Set.
+	NumSignatures(position int) int
+	// AppendSignature appends to dst the data of one of them.
+	AppendSignature(dst []byte, position, i int) []byte
+}
+
+// AddSignatures adds the signatures of a set that is in the same section, or in one before it, with the
+// name and the TTL that the set has there (RFC 4034, section 3). The errors are the ones of
+// AddRecord. The signatures before one that does not fit stay, unless the caller uses Mark and
+// Rollback.
+func (b *Builder) AddSignatures(s Section, name Name, ttl uint32, position int, from Signatures) error {
+	n := from.NumSignatures(position)
+	if n > 0 && (s < b.section || int(s) >= numSections) {
+		return ErrOrder
+	}
+	for i := range n {
+		start := b.pos
+		fits := !b.Header.Truncated && putName(b, name.wire, true) && b.free() >= recordFixedLen
+		if fits {
+			b.put16(uint16(TypeRRSIG))
+			b.put16(uint16(ClassIN))
+			b.put32(validTTL(ttl))
+			b.pos += 2 // the length, below
+			// The name of the signer is never compressed (RFC 4034, section 3.1.7), so the data is
+			// written here at once. If it is longer than the buffer, it is somewhere else.
+			data := from.AppendSignature(b.buf[b.pos:b.pos], position, i)
+			if fits = len(data) <= b.free(); fits {
+				binary.BigEndian.PutUint16(b.buf[b.pos-2:], uint16(len(data)&0xffff))
+				b.pos += len(data)
+			}
+		}
+		if !fits {
+			b.cut(start)
+			if s != SectionAdditional {
+				b.Header.Truncated = true
+			}
+			return ErrNoSpace
+		}
+		b.section = s
+		b.counts[s]++
+	}
+	return nil
+}
+
 // Mark is a point of a message being written.
 type Mark struct{ pos int }
 

@@ -485,3 +485,90 @@ func TestSignedWithLatePrivate(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// A zone that is signed apart does not stop the edits, and the Signer says what is in the answers meanwhile.
+func TestSignedApart(t *testing.T) {
+	s := newServer(t)
+	s.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))...)
+	s.step(t, EnableDNSSEC)
+	keys := []string{strings.TrimPrefix(string(s.dnssec(t).Keys[0].PublicKey), "public ")}
+	signer := &testSigner{}
+	var meanwhile *dns.Zone
+	apart := func(ctx context.Context, z ZoneToSign) (*dns.Zone, error) {
+		signed, err := signer.sign(ctx, z)
+		if errors.Is(err, ErrSigningApart) {
+			signed = meanwhile
+		}
+		return signed, err
+	}
+	signer.setFailure(func(context.Context, ZoneToSign) error { return ErrSigningApart })
+	meanwhile, _ = dns.NewZone(name(testZone), nil)
+	if failed, err := s.SetSigner(t.Context(), apart); err != nil || len(failed) != 1 {
+		t.Fatal(failed, err)
+	}
+	if s.Zones().Find(name(testZone), dns.TypeSOA) != meanwhile || !errors.Is(s.NotSigned()[0].Err, ErrSigningApart) {
+		t.Errorf("a zone that was never signed: %v", s.NotSigned())
+	}
+	signer.setFailure(nil)
+	if failed, err := s.Resign(t.Context(), testZoneKey); err != nil || len(failed) > 0 {
+		t.Fatal(failed, err)
+	}
+	if err := whole(s.Zones(), keys); err != nil {
+		t.Error(err)
+	}
+	signed := s.Zones().Find(name(testZone), dns.TypeSOA)
+	signer.take()
+
+	// The edit that begins it is not refused, and the zone is the one of before.
+	signer.setFailure(func(context.Context, ZoneToSign) error { return ErrSigningApart })
+	meanwhile = nil
+	www := func(last int) EditItem { return rr(testZone, "www", dns.TypeA, fmt.Sprintf("192.0.2.%d", last)) }
+	if r, err := s.after(time.Second).tryCommit(t.Context(), www(2)); err != nil || len(r.NotSigned) != 1 || s.Zones().Find(name(testZone), dns.TypeSOA) != signed {
+		t.Errorf("an edit: %v, %v", r.NotSigned, err)
+	}
+	// Or the one that the Signer gives, which is what it begins from the next time.
+	meanwhile, _ = dns.NewZone(name(testZone), nil)
+	if r, err := s.after(time.Second).tryCommit(t.Context(), www(3)); err != nil || len(r.NotSigned) != 1 || s.Zones().Find(name(testZone), dns.TypeSOA) != meanwhile {
+		t.Errorf("another edit: %v, %v", r.NotSigned, err)
+	}
+	signer.setFailure(nil)
+	if failed, err := s.Resign(t.Context(), testZoneKey); err != nil || len(failed) > 0 || len(s.NotSigned()) > 0 {
+		t.Error(failed, err)
+	}
+	calls := signer.take()
+	if len(calls) != 3 || calls[1].Signed != signed || calls[2].Signed != meanwhile || len(calls[2].Before.Keys) != 1 || !calls[2].Whole {
+		t.Errorf("calls: %s", callText(calls))
+	}
+	if err := whole(s.Zones(), keys); err != nil {
+		t.Error(err)
+	}
+}
+
+// At the start the small zones are signed first.
+func TestSmallZonesFirst(t *testing.T) {
+	s := newServer(t)
+	var all []EditItem
+	for i, zone := range []string{"a.test.", "b.test.", "c.test.", "d.test."} {
+		var more []EditItem
+		for j := range []int{5, 1, 3, 1}[i] {
+			more = append(more, rr(zone, fmt.Sprintf("n%d", j), dns.TypeA, "192.0.2.1"))
+		}
+		all = append(all, newZone(zone, more...)...)
+	}
+	s.commit(t, all...)
+	for _, zone := range []string{"a.test.", "b.test.", "c.test.", "d.test."} {
+		d, err := s.DNSSEC(ZoneKey(name(zone)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ChangeDNSSEC(t.Context(), DNSSECChange{Author: "ana", Source: SourceWeb, Zone: ZoneKey(name(zone)), Base: d.Version, Action: EnableDNSSEC,
+			NewKey: NewDNSSECKey{Algorithm: 13, PublicKey: []byte("public " + zone), Private: Private("private " + zone)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	signer := &testSigner{}
+	if _, err := s.SetSigner(t.Context(), signer.sign); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "the order", callText(signer.take()), "b.test. whole []; d.test. whole []; c.test. whole []; a.test. whole []")
+}

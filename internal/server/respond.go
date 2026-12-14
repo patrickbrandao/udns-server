@@ -173,6 +173,7 @@ type answer struct {
 	query dns.Message
 	b     dns.Builder
 	start dns.Mark // of the records
+	proof proof
 	reply Reply
 }
 
@@ -242,42 +243,66 @@ func (a *answer) resolve(zones *dns.Zones, zone *dns.Zone) Reply {
 	}
 	q := &a.query.Question
 	a.reply.Zone = zone
-	r := zone.Lookup(q.Name, q.Type)
-	a.reply.Name = sameAnswer(q.Name, &r)
+	if isWithheld(zone) {
+		return a.fail(dns.RCodeServFail)
+	}
+	if a.query.HasEDNS && a.query.EDNS.DO {
+		a.proof.zone = signedZone(zone)
+	}
+	name := q.Name // that r is about
+	typ := lookedUp(zone, q.Type)
+	r := zone.Lookup(name, typ)
+	a.reply.Name = sameAnswer(name, &r)
 	// It is about the first name, whatever comes after an alias (RFC 6604, section 2.1).
 	a.b.Header.Authoritative = r.Kind != dns.Referral
+	if reply, ok := a.resolveOwn(zone, &r); ok {
+		return reply
+	}
 	var followed [dns.MaxAliases]dns.Name
 	for i := 0; r.Kind == dns.Alias; i++ {
 		// Where the answer stops, the client goes on with another query: after too many
 		// aliases, at one that is already there, and at a name of another zone.
 		if i == len(followed) || slices.ContainsFunc(followed[:i], r.Set.Name.Equal) {
-			return a.finish()
+			return a.finishAliases()
 		}
 		followed[i] = r.Set.Name
+		a.expanded(name, &r)
 		if a.add(dns.SectionAnswer, &r) {
 			return a.truncated()
 		}
-		target := r.Target()
-		if zones.Find(target, q.Type) != zone {
-			return a.finish()
+		name = r.Target()
+		if zones.Find(name, q.Type) != zone {
+			return a.finishAliases()
 		}
-		r = zone.Lookup(target, q.Type)
+		r = zone.Lookup(name, typ)
 	}
 
 	section := dns.SectionAuthority
 	switch r.Kind {
 	case dns.Found:
 		section = dns.SectionAnswer
+		a.expanded(name, &r)
 	case dns.NoName:
 		a.b.Header.RCode = dns.RCodeNXDomain // of the last name (RFC 6604, section 3)
 	case dns.NoSOA, dns.NotInZone:
 		return a.fail(dns.RCodeServFail)
 	}
 	a.reply.RCode = a.b.Header.RCode
-	if a.add(section, &r) {
+	full := a.add(section, &r)
+	switch r.Kind {
+	case dns.Referral:
+		full = full || a.proveDelegation(zone, r.Set.Name)
+	case dns.NoData, dns.NoName:
+		full = full || a.proveNegative(name, &r)
+	}
+	if full || a.proveExpanded() {
 		return a.truncated()
 	}
-	switch err := r.AddAdditional(&a.b, a.tcp); {
+	var signatures dns.Signatures
+	if a.proof.zone != nil {
+		signatures = a.proof.zone
+	}
+	switch err := r.AddAdditional(&a.b, a.tcp, signatures); {
 	case errors.Is(err, dns.ErrNoSpace) && a.tcp:
 		// The client has no larger transport to ask over, but it can go on with the servers and
 		// the addresses that fit. TC says that there are more (RFC 9471, section 3.1).
@@ -290,9 +315,26 @@ func (a *answer) resolve(zones *dns.Zones, zone *dns.Zone) Reply {
 	return a.finish()
 }
 
-// add adds the set of r to a section, and reports whether it did not fit.
+// finishAliases ends an answer that only has aliases.
+func (a *answer) finishAliases() Reply {
+	if a.proveExpanded() {
+		return a.truncated()
+	}
+	return a.finish()
+}
+
+// add adds the set of r to a section, with its signatures if the client asked for them, and reports
+// whether it did not all fit.
 func (a *answer) add(s dns.Section, r *dns.Result) (full bool) {
 	err := r.Set.AddTo(&a.b, s)
+	if err == nil && a.proof.zone != nil {
+		err = a.b.AddSignatures(s, r.Set.Name, r.Set.TTL, r.Position, a.proof.zone)
+	}
+	return a.isFull(err)
+}
+
+// isFull reports whether err says that something did not fit the answer. Any other one is a defect.
+func (a *answer) isFull(err error) bool {
 	if err != nil && !errors.Is(err, dns.ErrNoSpace) {
 		a.broken(err)
 	}

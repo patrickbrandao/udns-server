@@ -119,12 +119,12 @@ func signedZone(t testing.TB, origin, lines string, c Config) *Zone {
 }
 
 // withSignatures returns the records of a set, with another name and TTL, and their signatures.
-func (z *Zone) withSignatures(set dns.RRset, name dns.Name, signatures []Signature) []dns.Record {
+func (z *Zone) withSignatures(set dns.RRset, name dns.Name, signatures Signatures) []dns.Record {
 	set = set.WithName(name)
 	records := slices.Collect(set.Records())
-	for _, s := range signatures {
+	for i := range signatures.Len() {
 		records = append(records, dns.Record{
-			Name: name, Type: dns.TypeRRSIG, Class: dns.ClassIN, TTL: set.TTL, Data: s.AppendData(nil, z.zone.Name()),
+			Name: name, Type: dns.TypeRRSIG, Class: dns.ClassIN, TTL: set.TTL, Data: signatures.At(i).AppendData(nil, z.zone.Name()),
 		})
 	}
 	return records
@@ -183,14 +183,14 @@ func checkZone(t testing.TB, z *Zone, now time.Time) {
 // without the additional section.
 func (z *Zone) answer(t testing.TB, name dns.Name, typ dns.Type) (rcode dns.RCode, answer, authority []dns.Record) {
 	t.Helper()
-	signatures := func(owner dns.Name, typ dns.Type) []Signature {
+	signatures := func(owner dns.Name, typ dns.Type) Signatures {
 		for i := range z.zone.NumSets() {
 			if set := z.zone.Set(i); set.Type == typ && set.Name.Equal(owner) {
 				return z.Signatures(i)
 			}
 		}
 		t.Fatalf("no set %s %s", owner, typ)
-		return nil
+		return Signatures{}
 	}
 	used := map[Link]bool{}
 	prove := func(name dns.Name) (matches bool) {

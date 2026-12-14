@@ -39,6 +39,8 @@ func (s *server) parts() []part {
 		{"cannot start the metrics endpoint", "metrics.listen", s.startMetrics},
 		{"cannot open the database", "data_dir", s.openDatabase},
 		{"cannot start", "sync.new_group", s.startAccounts},
+		// Before the first answer, so that it has its signatures.
+		{"cannot sign the zones", "data_dir", s.signZones},
 		// After the database, what answers from it.
 		{"cannot start the DNS service", "dns.listen", s.startDNS},
 		{"cannot start the HTTP service", "http.listen", s.startHTTP},
@@ -47,7 +49,7 @@ func (s *server) parts() []part {
 	}
 }
 
-// listener is a part that receives requests.
+// listener is a part that receives requests, or that uses the database by itself.
 type listener struct {
 	name string
 	// stop stops receiving, waits for the answers in progress until ctx ends, and then closes
@@ -57,7 +59,7 @@ type listener struct {
 
 // database is what serve uses of store.Store.
 type database interface {
-	dnsserver.Source
+	dnsserver.ZoneStore
 	auth.Store
 	api.Store
 	Warnings() []string
@@ -134,6 +136,17 @@ func (s *server) openDatabase(ctx context.Context) error {
 		return err
 	}
 	s.empty = len(received) == 0
+	return nil
+}
+
+// signZones signs the zones with DNSSEC, and keeps them signed.
+func (s *server) signZones(ctx context.Context) error {
+	signer := dnsserver.NewSigner(s.db, s.logger)
+	if err := signer.Start(ctx); err != nil {
+		return err
+	}
+	s.registry.Register(metrics.DNSSECCollector(signer.Stats))
+	s.listeners = append(s.listeners, listener{"zone signer", signer.Shutdown})
 	return nil
 }
 

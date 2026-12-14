@@ -41,6 +41,9 @@ type ZoneName struct {
 // NumSets returns the number of sets of the name.
 func (n *ZoneName) NumSets() int { return len(n.sets) }
 
+// Type returns the type of a set of the name, in their order.
+func (n *ZoneName) Type(i int) Type { return n.sets[i].Type }
+
 // Set returns a set of the name, in the order of their types.
 func (n *ZoneName) Set(i int) RRset { return n.sets[i].RRset }
 

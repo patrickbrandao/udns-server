@@ -96,6 +96,21 @@ rate(udns_dns_answer_seconds_bucket{transport="udp",le="0.005"}[5m])
 | `udns_http_connections_evicted_total{service}` | counter | quiet connections closed to make room for another one |
 | `udns_https_certificate_expiry_timestamp_seconds` | gauge | end of the certificate in use, in seconds since the Unix epoch; absent without HTTPS |
 
+### DNSSEC
+
+[DNSSEC](dns.md#dnssec) says when a zone is in each state.
+
+| Metric | Type | Content |
+|---|---|---|
+| `udns_dnssec_zones{state}` | gauge | zones with DNSSEC, by what their answers are made from: `signed`, the zone as it is; `outdated`, the zone as it was signed before its last change; `unsigned`, the zone without signatures; `withheld`, nothing, and the answers are `SERVFAIL` |
+| `udns_dnssec_expired_zones` | gauge | zones with a signature in their answers that is out of its time |
+| `udns_dnssec_pending_signatures` | gauge | signatures still to be made of the zones that take long to sign |
+| `udns_dnssec_signatures_left_seconds` | gauge | for how long every signature in the answers is still valid, up to 14 days; absent when no zone is signed |
+
+Watch for `udns_dnssec_expired_zones` and the `withheld` zones above zero: resolvers that check DNSSEC do not get an
+answer that they accept. `outdated` and `unsigned` are expected for some seconds, or a few minutes in a large zone,
+after a change that takes long to sign.
+
 ### Logs
 
 The queues and destinations are described in [Logging](logging.md). `queue` is `general` or `security`;

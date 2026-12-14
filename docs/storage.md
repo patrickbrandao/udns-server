@@ -214,8 +214,10 @@ also works, but it replaces the set in every server.
 ### Signatures before the answers
 
 A zone with DNSSEC keys is signed before it takes the place of the one in memory. No query sees a zone half signed, and
-an edit is confirmed only once its signatures are in the answers. The server does not sign zones yet: a later version
-will use this step.
+an edit is confirmed only once its signatures are in the answers. The exception is an edit that needs more signatures than
+can be made while the other edits wait, such as a large import, or a new key in a large zone: it is confirmed at once, and
+the zone is signed apart. [DNSSEC](dns.md#while-a-zone-is-not-signed-as-it-should-be) says what the answers have until
+then.
 
 When the zones of an edit cannot be signed within 10 seconds, the edit is refused with `the zone could not be signed`,
 and neither the database nor the memory changes. Two cases go in all the same, with the failure in the result:
@@ -223,8 +225,9 @@ and neither the database nor the memory changes. Two cases go in all the same, w
 - a batch of another server, because all of them have to come to the same data;
 - an edit of a zone that already could not be signed before, because the edit may be what repairs it.
 
-The answers then go on with the zone as it was last signed or, if it never was, without signatures. The next edit of the
-zone signs it whole.
+The answers then go on with the zone as it was last signed. If it never was, they have no signatures or, when a DS record
+may be at the registrar, they are `SERVFAIL`. The next edit of the zone signs it whole, and the server tries again every
+minute.
 
 ## DNSSEC state
 

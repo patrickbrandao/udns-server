@@ -7,6 +7,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- Answers with DNSSEC: with the flag `DO`, every answer of a zone with keys has its signatures, and the proof of what does
+  not exist, with NSEC3 or NSEC. The signatures are made when the server starts and at each edit, only for what changed. A
+  zone that takes long is signed apart, while the edits and the queries go on, and one that has a DS record and is not
+  signed yet answers `SERVFAIL`. The log and `/metrics` say when a zone is not signed as it should be, and when a
+  signature is out of its time. Enabling DNSSEC and renewing the signatures are not in `serve` yet.
 - `udns-server serve` answers the first routes of the HTTP API, on `http.listen` and, with `https.cert_file` and
   `https.key_file`, on `https.listen`: sign-in and session, the password of the account, status, accounts, permissions and
   tokens. Passwords, sessions and tokens are refused over HTTP, except from the machine itself and from the proxies of
@@ -18,15 +23,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   `/metrics` shows them; `docs/dns.md` says what the times include and what they cost.
 - Contract of the HTTP API, `openapi.yaml`: every route, field, limit and error code, with examples and the least role
   of each route. `docs/api.md` explains it, and `make check` verifies it (step `contract`).
-- `udns-server serve` opens the database and answers DNS queries from its zones on `dns.listen`, over UDP and TCP, without
-  DNSSEC. It is ready once the zones are in memory and the ports are open, finishes the answers in progress when it
+- `udns-server serve` opens the database and answers DNS queries from its zones on `dns.listen`, over UDP and TCP. It is
+  ready once the zones are in memory and the ports are open, finishes the answers in progress when it
   stops, and does not start, with the reason, when the database or the port cannot be opened. `dns.rate_limit_network`
   sets the limit of all the answers to a network. `/metrics` has the connections and the answers held back, and
   `/readyz`, `/metrics` and the log say when a disk error has stopped the changes. A metrics endpoint that stops by itself
   no longer ends the server.
 - `config check`, also with `--json`, and the `started` record say which set of defaults applies: the one of a host or
   the one of the Docker image.
-- DNSSEC, not used by `serve` yet: keys of ECDSA P-256 with SHA-256, DS records, signatures good for 14 days, and proof of
+- DNSSEC: keys of ECDSA P-256 with SHA-256, DS records, signatures good for 14 days, and proof of
   what a zone does not have with NSEC3 or NSEC. An edit makes only the signatures of what changed, a zone can be
   signed and renewed in parts, and two keys can sign at the same time while one takes the place of the other.
   `docs/dns.md` has the rules, the time and the memory.

@@ -303,7 +303,7 @@ func (c *checker) addTargets(i int, s *zoneSet) {
 					continue
 				}
 				if a := n.set(t); a != nil {
-					found = append(found, extra{set: a.RRset, self: self})
+					found = append(found, extra{set: a.RRset, node: int32(p.node & 0x7fffffff), self: self})
 				}
 			}
 		}

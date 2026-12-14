@@ -441,13 +441,64 @@ A problem says the name, the type and, when it is of one field, the field and th
 
 ## DNSSEC
 
-The package that signs zones is ready, and `serve` does not use it yet. This is what it does.
+A zone with DNSSEC keys is signed in memory, by each server, before it is in the answers. A question only reads
+signatures that are ready. There is no route nor command to enable DNSSEC yet, and the signatures are not renewed yet:
+a later version does both.
+
+### Answers
+
+A query with the flag `DO` gets the signatures (RRSIG) of every set of the answer, and the proof of what does not exist.
+Without `DO`, or in a zone without DNSSEC, the answer is the one of always, byte by byte.
+
+| Answer | What `DO` adds |
+|---|---|
+| Records | their signatures |
+| No records of that type | signature of the SOA, and the proof for the name |
+| `NXDOMAIN` | signature of the SOA, and the proof that neither the name nor a wildcard for it exists |
+| Records of a wildcard | their signatures, and the proof that the name itself does not exist |
+| Aliases | the signatures of each one, and what the last name needs |
+| Delegation | the DS records with their signatures, or the proof that there are none. The NS records and the addresses have no signature |
+| Addresses that go along | their signatures. An address that does not fit with its signatures is left out |
+
+- An answer that does not fit with all its signatures and proofs has `TC` and no records, and the client asks again over
+  TCP. A set is never sent without its signatures unless the answer has `TC`.
+- Answers with signatures are longer. With names of usual lengths, an address takes some 160 bytes instead of 60, and an
+  `NXDOMAIN` some 750 bytes with NSEC3 and 350 with NSEC, instead of 100. The [limits](#answers-over-udp) count answers,
+  and not bytes: with the largest answers, a network gets at most 200 of 1232 bytes in a second.
+- The DNSKEY records have the TTL of the SOA. A question of type `ANY` never gets them, so that it gets the same with and
+  without DNSSEC.
+- A question for RRSIG gets the signatures of a single set, the one that `ANY` would get (RFC 8482, section 7). A question
+  for NSEC gets the record of the name, in a zone that uses NSEC. Both do so without `DO` too.
+
+### While a zone is not signed as it should be
+
+The zones are signed when the server starts, for up to 6 seconds, the small ones first, and then at each edit. One that
+needs more than 5,000 signatures at once, or more than 5 seconds, is signed apart: a little at a time, with half of one
+processor, while the edits and the queries go on. The edit is accepted, and its answers come when the zone is ready.
+
+| The zone | Until it is ready, answers come from |
+|---|---|
+| was signed, and what changed is the key or the kind of proof | the zone with the last edits, signed as before |
+| was signed, and an edit changed a lot of it | the zone as it was before the edit |
+| was never signed since the server started, and no DS record may be known | the zone, without signatures |
+| the same, and a DS record was published, or was removed for less than its TTL | nothing: `SERVFAIL` |
+
+With a DS record at the registrar, a resolver that checks DNSSEC takes an answer without signatures as forged. With
+`SERVFAIL`, it asks another server of the zone, which may have it signed. So give a zone with DNSSEC more than one server,
+and do not restart all of them at the same time.
+
+The same happens with a zone that cannot be signed, such as when the private part of its key has not arrived from the
+server where it was made. The log has `a zone is not signed as it should be` with the reason, and the server tries again
+every minute. A signature out of its time is sent all the same, because the server cannot make another in its place by
+itself, and it is never in silence: the log has an error, again every hour, and [metrics](metrics.md#dnssec) count the zones
+in each state and the time that the signatures still have.
 
 ### Key
 
 Each zone has a single key, of ECDSA P-256 with SHA-256 (algorithm 13), with the flags 257. The DS record for the registrar
-has a SHA-256 digest (type 2). While the key is changed, the zone has two, with different tags, and each one signs
-everything: who validates with any of the two finds all the signatures that it needs.
+has a SHA-256 digest (type 2). While the key is changed, the zone has two, and each one signs everything: who validates with
+any of the two finds all the signatures that it needs. Two servers that enable DNSSEC at the same time may make two keys
+with the same tag. Both sign, and who validates tries the signatures with each one.
 
 All the servers sign their own copy of the zone with the same key. Their signatures are different, and all of them are
 good.
@@ -488,15 +539,33 @@ work:
 |---|---|---|---|---|
 | Signatures | 100,005 | 100,004 | 1,104,373 | 100,004 |
 | Signing all of it | 2.6 s | 3.3 s | 28 s | 3.4 s |
-| Memory, besides the records | 9.2 MiB | 9.2 MiB | 111 MiB | 9.2 MiB |
+| Memory, besides the records | 9.6 MiB | 9.6 MiB | 115 MiB | 9.6 MiB |
 | Making the proof, with no signature | 16 ms | 4 ms | 337 ms | 6 ms |
-| Signing again after one edit | 19 ms | 8 ms | 349 ms | 31 ms |
+| Signing again after one edit | 9 ms | 13 ms | 117 ms | 49 ms |
 
 - The reverse zone has addresses spread at random over a /32, which is the worst case. Addresses near one another share most
   of the names above them.
 - A signature takes 82 bytes, and a record of the proof 24. A signature takes about 30 microseconds to make.
-- An edit makes a new copy of the signatures, and the old one goes away when no answer uses it. For a while both are in
-  memory.
+- An edit shares with the zone of before the signatures that did not change. With NSEC3, it only hashes the names that are
+  new.
 - With two keys, the signatures take twice the time and the memory.
 
 To measure it again: `go test -run '^$' -bench . -benchtime 3x -cpu 1 ./internal/dnssec`.
+
+With the database, in a Linux container with 1 CPU and 256 MB, on the same machine, and 30 edits of one record each:
+
+| | 1 zone of 10,000 | 1 zone of 50,000 | 500 zones of 100 | IPv6 reverse of 50,000, NSEC | IPv6 reverse of 50,000, NSEC3 |
+|---|---|---|---|---|---|
+| Ready for queries after | 1.7 s | 6.4 s | 6 to 7 s | 7.2 s | 8.6 s |
+| All signed after | 1.7 s | 8.3 s | 8 to 9 s | 13.8 s | 3 minutes |
+| An edit, from the request until it is in the answers: median, worst | 16 ms, 41 ms | 38 ms, 56 ms | 3 ms, 11 ms | 64 ms, 83 ms | 134 ms, 232 ms |
+| Largest memory of the process | 35 MiB | 94 MiB | 77 MiB | 116 MiB | 210 MiB, see below |
+
+- While a zone was signed apart, and during the edits, half of the queries had an answer in 0.15 ms and 99% in up to 6 ms.
+  None was lost.
+- A new key in the zone of 50,000 records was ready after 16 seconds, and took the process to 130 MiB.
+- The reverse zone with NSEC3 only fits in 256 MB when the process is told how much it may use: with `GOMEMLIMIT=200MiB` in
+  its environment it signed the zone and took the edits, and without it the system ended the process while the zone was
+  being signed. With a second key it does not fit at all. Use NSEC for it, or give the server 512 MB.
+- With 16 clients in the same container, over UDP, the server answered 99,000 queries in a second without `DO` and 89,000
+  with it.

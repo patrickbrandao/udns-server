@@ -77,6 +77,7 @@ type chain struct {
 	// bitmaps has the bit maps of types, each one once: most names have the same few.
 	bitmaps []string
 	ttl     uint32
+	merged  bool // two names have the same hash
 }
 
 // hashedLink has no pointer, so that a large zone gives the garbage collector nothing to look at.
@@ -150,10 +151,20 @@ type chainBuilder struct {
 	hash  func(dns.Name) hash // hashName, but in a test
 	known map[string]uint32   // the place of each of bitmaps
 	buf   []byte
+	types []dns.Type
+	gone  []hash // of the records that the chain before has, and this one does not
 }
 
-func newLayout(zone *dns.Zone, d Denial, hash func(dns.Name) hash) layout {
-	b := chainBuilder{chain: chain{denial: d}, hash: hash, known: map[string]uint32{}}
+// newLayout looks at a zone. old is the same zone as it was before, or nil: with NSEC3, only the names
+// that are not the same are hashed, and the rest of the chain is copied. A large zone is ready some
+// twenty times sooner.
+func newLayout(zone *dns.Zone, d Denial, hashOf func(dns.Name) hash, old *Zone) layout {
+	if old != nil && d == NSEC3 && old.chain.denial == NSEC3 && !old.chain.merged && old.name == zone.Name().Lower() {
+		if l, ok := patchLayout(zone, hashOf, old); ok {
+			return l
+		}
+	}
+	b := chainBuilder{chain: chain{denial: d}, hash: hashOf, known: map[string]uint32{}}
 	b.ttl, _ = zone.NegativeTTL()
 	owned := make([]int32, 0, zone.NumSets())
 	if d == NSEC {
@@ -167,46 +178,166 @@ func newLayout(zone *dns.Zone, d Denial, hash func(dns.Name) hash) layout {
 		}
 		b.hashed = make([]hashedLink, 0, size)
 	}
-	var types []dns.Type
 	for i := range zone.NumNames() {
 		n := zone.NameAt(i)
-		if n.Place == dns.Delegated {
-			continue
-		}
-		if d == NSEC3 {
-			above := n.Name
-			for range emptyAbove(zone, i) {
-				above = above.Parent()
-				b.add(above, nil)
-			}
-		}
-		types = types[:0]
-		signed := false
-		for j := range n.NumSets() {
-			t := n.Set(j).Type
-			switch {
-			case isDenial(t): // only the server makes these, and not in the zone
-				continue
-			case n.Place == dns.InZone || t == dns.TypeDS:
-				signed = true
-				owned = append(owned, int32((n.FirstSet+j)&0x7fffffff))
-			case t != dns.TypeNS: // an address of the delegated zone
-				continue
-			}
-			types = append(types, t)
-		}
-		if d == NSEC {
-			types = append(types, dns.TypeRRSIG, dns.TypeNSEC) // of the NSEC record itself
-		} else if signed {
-			types = append(types, dns.TypeRRSIG)
-		}
-		slices.Sort(types)
-		b.add(n.Name, types)
+		owned = appendOwned(owned, &n)
+		b.addName(zone, i, &n)
 	}
 	if d == NSEC3 {
-		b.sort()
+		slices.SortFunc(b.hashed, compareHashes)
+		b.merge()
 	}
 	return layout{owned: owned, chain: b.chain}
+}
+
+// patchLayout makes the layout of a zone from the one that it had before. It is false when two names
+// have the same hash, which is for newLayout to solve.
+func patchLayout(zone *dns.Zone, hashOf func(dns.Name) hash, old *Zone) (layout, bool) {
+	b := chainBuilder{chain: chain{denial: NSEC3, bitmaps: slices.Clip(old.chain.bitmaps)}, hash: hashOf, known: map[string]uint32{}}
+	for i, types := range b.bitmaps {
+		b.known[types] = uint32(i & 0xffffffff)
+	}
+	b.ttl, _ = zone.NegativeTTL()
+	owned := make([]int32, 0, zone.NumSets())
+	j := 0 // in the names of old
+	for i := range zone.NumNames() {
+		n := zone.NameAt(i)
+		owned = appendOwned(owned, &n)
+		same := false
+		for ; j < old.zone.NumNames(); j++ {
+			o := old.zone.NameAt(j)
+			if o.Order > n.Order {
+				break
+			}
+			if o.Order == n.Order && sameTypes(&n, &o) && emptyAbove(zone, i) == emptyAbove(old.zone, j) {
+				same = true
+				j++
+				break
+			}
+			b.remove(old.zone, j, &o)
+		}
+		if !same {
+			b.addName(zone, i, &n)
+		}
+	}
+	for ; j < old.zone.NumNames(); j++ {
+		o := old.zone.NameAt(j)
+		b.remove(old.zone, j, &o)
+	}
+
+	added := b.hashed
+	if len(added)+len(b.gone) == 0 {
+		b.hashed = old.chain.hashed
+		return layout{owned: owned, chain: b.chain}, true
+	}
+	slices.SortFunc(added, compareHashes)
+	slices.SortFunc(b.gone, func(a, b hash) int { return bytes.Compare(a[:], b[:]) })
+	b.hashed = make([]hashedLink, 0, max(0, len(old.chain.hashed)-len(b.gone)+len(added)))
+	gone := b.gone
+	put := func(l hashedLink) bool {
+		if n := len(b.hashed); n > 0 && b.hashed[n-1].hash == l.hash {
+			return false
+		}
+		b.hashed = append(b.hashed, l)
+		return true
+	}
+	for _, l := range old.chain.hashed {
+		if len(gone) > 0 && gone[0] == l.hash {
+			gone = gone[1:]
+			continue
+		}
+		for len(added) > 0 && bytes.Compare(added[0].hash[:], l.hash[:]) < 0 {
+			if !put(added[0]) {
+				return layout{}, false
+			}
+			added = added[1:]
+		}
+		if !put(l) {
+			return layout{}, false
+		}
+	}
+	for _, l := range added {
+		if !put(l) {
+			return layout{}, false
+		}
+	}
+	return layout{owned: owned, chain: b.chain}, len(gone) == 0
+}
+
+// sameTypes reports whether a name has the same types of records, of the same zone, at two times.
+func sameTypes(a, b *dns.ZoneName) bool {
+	if a.Place != b.Place || a.NumSets() != b.NumSets() {
+		return false
+	}
+	for i := range a.NumSets() {
+		if a.Type(i) != b.Type(i) {
+			return false
+		}
+	}
+	return true
+}
+
+// isSigned reports whether the zone signs its records of type t at a name.
+func isSigned(n *dns.ZoneName, t dns.Type) bool {
+	// Only the server makes the records of the chain, and not in the zone.
+	return !isDenial(t) && (n.Place == dns.InZone || n.Place == dns.Delegation && t == dns.TypeDS)
+}
+
+// appendOwned appends to owned the sets of a name that are signed.
+func appendOwned(owned []int32, n *dns.ZoneName) []int32 {
+	for i := range n.NumSets() {
+		if isSigned(n, n.Type(i)) {
+			owned = append(owned, int32((n.FirstSet+i)&0x7fffffff))
+		}
+	}
+	return owned
+}
+
+// addName adds the records of the name at position i of the zone and, with NSEC3, the ones of the names
+// above it that have no others.
+func (b *chainBuilder) addName(zone *dns.Zone, i int, n *dns.ZoneName) {
+	if n.Place == dns.Delegated {
+		return
+	}
+	if b.denial == NSEC3 {
+		above := n.Name
+		for range emptyAbove(zone, i) {
+			above = above.Parent()
+			b.add(above, nil)
+		}
+	}
+	types := b.types[:0]
+	signed := false
+	for j := range n.NumSets() {
+		t := n.Type(j)
+		switch {
+		case isSigned(n, t):
+			signed = true
+		case isDenial(t) || t != dns.TypeNS: // the last ones are addresses of the delegated zone
+			continue
+		}
+		types = append(types, t)
+	}
+	if b.denial == NSEC {
+		types = append(types, dns.TypeRRSIG, dns.TypeNSEC) // of the NSEC record itself
+	} else if signed {
+		types = append(types, dns.TypeRRSIG)
+	}
+	slices.Sort(types)
+	b.add(n.Name, types)
+	b.types = types
+}
+
+// remove takes away the same that addName adds.
+func (b *chainBuilder) remove(zone *dns.Zone, i int, n *dns.ZoneName) {
+	if n.Place == dns.Delegated {
+		return
+	}
+	name := n.Name
+	for range 1 + emptyAbove(zone, i) {
+		b.gone = append(b.gone, b.hash(name))
+		name = name.Parent()
+	}
 }
 
 // emptyAbove returns how many names exist only as parents of the name at that position, without the
@@ -246,15 +377,17 @@ func (b *chainBuilder) bitmap() uint32 {
 	return at
 }
 
-// sort puts the NSEC3 records in order. Two names with the same hash have a single record, with the
-// types of both (RFC 5155, section 7.1, step 6). The RFC asks for another salt then, which this
-// server does not have (RFC 9276, section 3.1), but no two names like that are known. The zone still
-// works: at worst, each of them is said to have the types of the other.
-func (b *chainBuilder) sort() {
-	slices.SortFunc(b.hashed, func(a, b hashedLink) int { return bytes.Compare(a.hash[:], b.hash[:]) })
+func compareHashes(a, b hashedLink) int { return bytes.Compare(a.hash[:], b.hash[:]) }
+
+// merge leaves a single NSEC3 record for two names with the same hash, with the types of both (RFC
+// 5155, section 7.1, step 6). The RFC asks for another salt then, which this server does not have
+// (RFC 9276, section 3.1), but no two names like that are known. The zone still works: at worst,
+// each of them is said to have the types of the other.
+func (b *chainBuilder) merge() {
 	kept := b.hashed[:0]
 	for _, l := range b.hashed {
 		if n := len(kept); n > 0 && kept[n-1].hash == l.hash {
+			b.merged = true
 			types := append(bitmapTypes(b.bitmaps[kept[n-1].types]), bitmapTypes(b.bitmaps[l.types])...)
 			slices.Sort(types)
 			b.buf = dns.AppendTypeBitmaps(b.buf[:0], slices.Compact(types))
@@ -304,7 +437,9 @@ func (c *chain) name(zone dns.Name, i int) dns.Name {
 	if c.denial == NSEC {
 		return c.named[i].name
 	}
-	name, _ := zone.Child(base32Hex.EncodeToString(c.hashed[i].hash[:])) // which fits: see maxNSEC3Zone
+	var label [hashLabelLen]byte
+	base32Hex.Encode(label[:], c.hashed[i].hash[:])
+	name, _ := zone.Child(string(label[:])) // which fits: see maxNSEC3Zone
 	return name
 }
 

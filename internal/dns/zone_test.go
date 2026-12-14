@@ -215,7 +215,7 @@ func additional(t testing.TB, z *Zone, name string, typ Type, size int) (names [
 	r := z.Lookup(mustName(t, name), typ)
 	var b Builder
 	b.Reset(make([]byte, size), Header{})
-	err = r.AddAdditional(&b, false)
+	err = r.AddAdditional(&b, false, nil)
 	for r := range unpack(t, string(finish(t, &b))).Records(SectionAdditional) {
 		names = append(names, r.Name.String()+" "+r.Type.String())
 	}
@@ -359,7 +359,7 @@ func TestAdditionalRoom(t *testing.T) {
 		}
 		m.Reset(buf, Header{})
 		r := z.Lookup(mustName(t, tt.name), tt.typ)
-		err := r.AddAdditional(&m, tt.partial)
+		err := r.AddAdditional(&m, tt.partial, nil)
 		if errors.Is(err, ErrNoSpace) != tt.missing || err != nil && !tt.missing {
 			t.Errorf("%s in %d bytes, partial %v: %v", tt.name, tt.size, tt.partial, err)
 		}
@@ -403,7 +403,7 @@ func TestBadDataInZone(t *testing.T) {
 	}
 	r = z.Lookup(name, TypeMX)
 	r.extra = append(r.extra, extra{set: RRset{Type: TypeNS, data: [][]byte{{1}}}})
-	if err := r.AddAdditional(&b, false); !errors.Is(err, ErrData) {
+	if err := r.AddAdditional(&b, false, nil); !errors.Is(err, ErrData) {
 		t.Errorf("malformed additional data: %v", err)
 	}
 }

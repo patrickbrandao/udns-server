@@ -3,6 +3,7 @@ package dns
 import (
 	"cmp"
 	"errors"
+	"iter"
 	"math"
 	"slices"
 	"strings"
@@ -26,6 +27,8 @@ type Zone struct {
 	keys  []string // of the names that have records, without the part of the zone
 	nodes []node   // in the same order
 	soa   RRset    // as it goes in a negative answer; without Type when there is none
+
+	attached any // see With
 }
 
 // node is a name that has records.
@@ -43,8 +46,7 @@ type node struct {
 
 const none = -1
 
-// zoneSet is a set of records of a zone, with what goes along with it in an answer. It is the
-// place for its signature too.
+// zoneSet is a set of records of a zone, with what goes along with it in an answer.
 type zoneSet struct {
 	RRset
 	extra []extra
@@ -54,7 +56,8 @@ type zoneSet struct {
 // extra is a set for the additional section.
 type extra struct {
 	set  RRset
-	self bool // its name is the one of the set it goes along with
+	node int32 // where it is in the zone
+	self bool  // its name is the one of the set it goes along with
 }
 
 // NewZone makes the zone called name from its sets of records, which have to come from NewRRset.
@@ -180,16 +183,79 @@ func (c *checker) sortSets(sets []RRset) (entries []keyedSet, names int) {
 // Name returns the name of the zone.
 func (z *Zone) Name() Name { return z.name }
 
+// With returns the same zone with something attached to it, in the place of what it had: its
+// signatures, for instance. This package does not look at it.
+func (z *Zone) With(attached any) *Zone {
+	c := *z
+	c.attached = attached
+	return &c
+}
+
+// Attached returns what With attached to the zone, or nil.
+func (z *Zone) Attached() any { return z.attached }
+
+// WithApexSets returns the zone with more sets at its own name, each one in the place of the one of
+// the same type, if there is one. They must be the ones that a zone has because it is signed,
+// DNSKEY and NSEC3PARAM, which change nothing in the rest of it: so nearly all of the memory is
+// the one of z, and none of the checks is made again. Nothing is attached to it.
+func (z *Zone) WithApexSets(sets ...RRset) *Zone {
+	if z.apexNode() == nil { // a zone without SOA and NS records, after edits in two servers
+		all := slices.Clone(sets)
+		for i := range z.nodes {
+			for j := range z.nodes[i].sets {
+				all = append(all, z.nodes[i].sets[j].RRset)
+			}
+		}
+		made, _ := NewZone(z.name, all)
+		return made
+	}
+	c := *z
+	c.attached = nil
+	c.nodes = slices.Clone(z.nodes)
+	top := &c.nodes[0]
+	top.sets = slices.Clone(top.sets)
+	for _, s := range sets {
+		i, found := top.search(s.Type)
+		if found {
+			top.sets[i] = zoneSet{RRset: s}
+		} else {
+			top.sets = slices.Insert(top.sets, i, zoneSet{RRset: s})
+		}
+	}
+	top.short = top.shortest()
+	more := int32((len(top.sets) - len(z.nodes[0].sets)) & 0x7fffffff)
+	for i := range c.nodes[1:] {
+		c.nodes[1+i].first += more
+	}
+	return &c
+}
+
 // apex returns a set of the name of the zone, or nil.
 func (z *Zone) apex(t Type) *zoneSet {
+	if n := z.apexNode(); n != nil {
+		return n.set(t)
+	}
+	return nil
+}
+
+// apexNode returns the node of the name of the zone, or nil.
+func (z *Zone) apexNode() *node {
 	if len(z.keys) == 0 || z.keys[0] != "" {
 		return nil
 	}
-	return z.nodes[0].set(t)
+	return &z.nodes[0]
 }
 
 // set returns the set of type t, or nil.
 func (n *node) set(t Type) *zoneSet {
+	if i, found := n.search(t); found {
+		return &n.sets[i]
+	}
+	return nil
+}
+
+// search returns the index of the set of type t, or the one where it would be.
+func (n *node) search(t Type) (i int, found bool) {
 	i, end := 0, len(n.sets)
 	for i < end {
 		m := int(uint(i+end) / 2)
@@ -199,19 +265,20 @@ func (n *node) set(t Type) *zoneSet {
 			end = m
 		}
 	}
-	if i < len(n.sets) && n.sets[i].Type == t {
-		return &n.sets[i]
-	}
-	return nil
+	return i, i < len(n.sets) && n.sets[i].Type == t
 }
 
-// shortest returns what goes in short.
+// shortest returns what goes in short. The sets that the name of the zone only has because it is
+// signed do not count: who asks for ANY gets the same with DNSSEC and without it.
 func (n *node) shortest() (short int32) {
 	if len(n.sets) == 1 { // as nearly always, and then there is no need to look at the data
 		return 0
 	}
 	least := math.MaxInt
 	for i := range n.sets {
+		if t := n.sets[i].Type; t == TypeDNSKEY || t == TypeNSEC3PARAM {
+			continue
+		}
 		if size := n.sets[i].dataLen(); size < least {
 			short, least = int32(i), size
 		}
@@ -219,17 +286,18 @@ func (n *node) shortest() (short int32) {
 	return short
 }
 
-// answer returns the set that answers a question of type t, or nil. With alias, it is a CNAME,
+// answer returns the index of the set that answers a question of type t. With alias, it is a CNAME,
 // and the question goes on with its target. A CNAME takes the place of every other type (RFC
 // 1034, section 4.3.2, step 3a), also when there are others at the name, which should not be.
-func (n *node) answer(t Type) (s *zoneSet, alias bool) {
-	if s = n.set(TypeCNAME); s != nil && !besideCNAME(t) {
-		return s, t != TypeCNAME && t != TypeANY
+func (n *node) answer(t Type) (i int, found, alias bool) {
+	if i, found = n.search(TypeCNAME); found && !besideCNAME(t) {
+		return i, true, t != TypeCNAME && t != TypeANY
 	}
 	if t == TypeANY { // RFC 8482, section 4.1: one set, the shortest
-		return &n.sets[n.short], false
+		return int(n.short), true, false
 	}
-	return n.set(t), false
+	i, found = n.search(t)
+	return i, found, false
 }
 
 // besideCNAME reports whether a name may have a set of type t together with a CNAME (RFC 4034,
@@ -275,6 +343,8 @@ type Result struct {
 	Kind Kind
 	// Set has its name in the letters of the question.
 	Set RRset
+	// Position is the one of Set in the zone, as in Zone.Set, for its signatures.
+	Position int
 	// Encloser is the longest name that exists among the one of the question and the ones above
 	// it (RFC 4592, section 3.3.1), in the letters of the question. It is not set in a Referral:
 	// the zone does not know the names there.
@@ -283,6 +353,7 @@ type Result struct {
 	// Encloser.
 	Wildcard bool
 
+	zone  *Zone
 	extra []extra
 	glue  int
 }
@@ -298,16 +369,20 @@ func (z *Zone) Lookup(name Name, t Type) Result {
 	}
 	p := z.find(key)
 	if p.cut != none && (t != TypeDS || p.cut != p.node) { // RFC 4035, section 3.1.4.1: the DS is of this zone
-		s := z.nodes[p.cut].set(TypeNS)
-		return Result{Kind: Referral, Set: s.WithName(name.suffixAs(s.Name)), extra: s.extra, glue: s.glue}
+		n := &z.nodes[p.cut]
+		i, _ := n.search(TypeNS)
+		s := &n.sets[i]
+		return Result{Kind: Referral, Set: s.WithName(name.suffixAs(s.Name)), Position: int(n.first) + i, zone: z, extra: s.extra, glue: s.glue}
 	}
-	r := Result{Encloser: name, Wildcard: p.wildcard}
+	r := Result{Encloser: name, Wildcard: p.wildcard, zone: z}
 	for range p.below {
 		r.Encloser = r.Encloser.Parent()
 	}
 	if p.node != none {
-		if s, alias := z.nodes[p.node].answer(t); s != nil {
-			r.Kind, r.Set = Found, s.WithName(name)
+		n := &z.nodes[p.node]
+		if i, found, alias := n.answer(t); found {
+			s := &n.sets[i]
+			r.Kind, r.Set, r.Position = Found, s.WithName(name), int(n.first)+i
 			switch {
 			case alias:
 				r.Kind = Alias
@@ -327,6 +402,7 @@ func (z *Zone) Lookup(name Name, t Type) Result {
 		r.Kind = NoName
 	}
 	r.Set = z.soa.WithName(name.suffixAs(z.name))
+	r.Position, _ = z.nodes[0].search(TypeSOA)
 	return r
 }
 
@@ -346,7 +422,10 @@ func (r *Result) Target() Name {
 // without some of them, it goes on, and every set that fits after the ones before it is there. A
 // set that does not fit is not written. So one of addresses costs little, whatever its size; for
 // SVCB and HTTPS, whose records have different lengths, the cost grows with how many there are.
-func (r *Result) AddAdditional(b *Builder, partial bool) error {
+//
+// With signatures, which may be nil, a set goes with its own or not at all. RFC 4035, section 3.1.1,
+// lets it go without them when only they do not fit, but who checks could not use it.
+func (r *Result) AddAdditional(b *Builder, partial bool, signatures Signatures) error {
 	var missing error
 	for i := range r.extra {
 		s := r.extra[i].set
@@ -356,7 +435,10 @@ func (r *Result) AddAdditional(b *Builder, partial bool) error {
 		err := ErrNoSpace
 		if s.fits(b) {
 			m := b.Mark()
-			if err = s.AddTo(b, SectionAdditional); err != nil {
+			if err = s.AddTo(b, SectionAdditional); err == nil && signatures != nil {
+				err = b.AddSignatures(SectionAdditional, s.Name, s.TTL, r.zone.position(r.extra[i].node, s.Type), signatures)
+			}
+			if err != nil {
 				b.Rollback(m)
 			}
 		}
@@ -373,6 +455,13 @@ func (r *Result) AddAdditional(b *Builder, partial bool) error {
 		}
 	}
 	return missing
+}
+
+// position returns the position in the zone of a set that a node has.
+func (z *Zone) position(node int32, t Type) int {
+	n := &z.nodes[node]
+	i, _ := n.search(t)
+	return int(n.first) + i
 }
 
 // place is where a name is in a zone.
@@ -462,6 +551,9 @@ func NewZones(zones []*Zone) *Zones {
 	}
 	return z
 }
+
+// All goes through the zones, in the canonical order of their names.
+func (z *Zones) All() iter.Seq[*Zone] { return slices.Values(z.zones) }
 
 // Find returns the zone that answers a question: the closest one to the name, or nil when there
 // is none. The DS of a delegation is in the zone above it (RFC 4035, section 3.1.4.1), if this
@@ -611,3 +703,25 @@ func commonKey[T string | []byte](key T, other string) (n int) {
 
 // suffixAs returns the name above, in the letters of n.
 func (n Name) suffixAs(above Name) Name { return Name{n.wire[len(n.wire)-len(above.wire):]} }
+
+// InLettersOf returns the same name with the labels that it has in common with o, from the last one,
+// in the letters of o. A message that already has o then only needs a pointer for them. It only
+// allocates when the letters are not the same.
+func (n Name) InLettersOf(o Name) Name {
+	same := 0 // bytes from the end, in any case
+	for same < min(len(n.wire), len(o.wire)) && lower(n.wire[len(n.wire)-1-same]) == lower(o.wire[len(o.wire)-1-same]) {
+		same++
+	}
+	a, b := n, o // without the first labels, until what is left is the same
+	for len(a.wire) != len(b.wire) || len(a.wire) > same {
+		if len(a.wire) >= len(b.wire) {
+			a = a.Parent()
+		} else {
+			b = b.Parent()
+		}
+	}
+	if a.wire == b.wire {
+		return n
+	}
+	return Name{n.wire[:len(n.wire)-len(a.wire)] + b.wire}
+}

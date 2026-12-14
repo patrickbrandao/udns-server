@@ -180,8 +180,8 @@ func TestNotSigned(t *testing.T) {
 	for _, d := range denials() {
 		z := signedZone(t, "example", lines, Config{d, []*PrivateKey{testKey(t, 1)}})
 		for i := range z.zone.NumSets() {
-			if set := z.zone.Set(i); isDenial(set.Type) != (len(z.Signatures(i)) == 0) {
-				t.Errorf("%s %s has %d signatures", set.Name, set.Type, len(z.Signatures(i)))
+			if set := z.zone.Set(i); isDenial(set.Type) != (z.Signatures(i).Len() == 0) {
+				t.Errorf("%s %s has %d signatures", set.Name, set.Type, z.Signatures(i).Len())
 			}
 		}
 		for name, want := range map[string][2]string{"a.example": {"1 0 0 - HASH A RRSIG", "b.example. A RRSIG NSEC"}, "b.example": {"1 0 0 - HASH", "example. RRSIG NSEC"}} {
@@ -303,7 +303,7 @@ func TestStartErrors(t *testing.T) {
 		{"NSEC3PARAM with a salt", salted, Config{NSEC3, []*PrivateKey{a}}, ErrApex},
 		{"a zone without records", empty, Config{NSEC, []*PrivateKey{a}}, ErrApex},
 		{"a zone without records at its name", topless, Config{NSEC, []*PrivateKey{a}}, ErrApex},
-		{"the same key twice", withA(NSEC), Config{NSEC, []*PrivateKey{a, a}}, ErrSameTag},
+		{"the same key twice", withA(NSEC), Config{NSEC, []*PrivateKey{a, a}}, ErrSameKey},
 		{"a long name, with NSEC3", newZone(t, long, nil, Config{NSEC, []*PrivateKey{a}}), Config{NSEC3, []*PrivateKey{a}}, ErrZoneName},
 	} {
 		if s, err := Start(c.zone, c.config, nil); !errors.Is(err, c.want) || s != nil {

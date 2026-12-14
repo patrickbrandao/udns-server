@@ -156,7 +156,7 @@ func TestChainOfRFC(t *testing.T) {
 			return isDenial(r.Type) || c.denial == NSEC3 && r.Name.IsSubdomainOf(mustName(t, "c.example"))
 		})
 		zone, _ := dns.NewZone(mustName(t, "example"), newSets(t, plain))
-		compareChains(t, c.file, zone, newLayout(zone, c.denial, c.hash), records, c.change)
+		compareChains(t, c.file, zone, newLayout(zone, c.denial, c.hash, nil), records, c.change)
 	}
 }
 

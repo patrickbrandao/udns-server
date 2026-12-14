@@ -1,0 +1,602 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
+	"github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+// ZoneStore is the part of store.Store that a Signer uses.
+type ZoneStore interface {
+	Source
+	SetSigner(ctx context.Context, signer store.Signer) ([]store.NotSigned, error)
+	Resign(ctx context.Context, zones ...store.Key) ([]store.NotSigned, error)
+	NotSigned() []store.NotSigned
+}
+
+// signerTuning has the limits of a Signer and its clock, which the tests change.
+type signerTuning struct {
+	// inline is how many signatures of a zone are made while the edit, and all the others, wait. The
+	// edit of a thousand sets needs some three thousand. A zone that needs more is signed apart, and so is
+	// one that takes longer than wait, which leaves time before the limit of the store.
+	inline int
+	wait   time.Duration
+	// slice is how many are made at a time. After each slice, the processor is left for the queries for
+	// as long as it took.
+	slice int
+	// start is how long the zones may take when the server starts, before it answers: what is left is
+	// signed apart (specs/007, RNF-01: the start takes up to 10 seconds).
+	start time.Duration
+	// check is how often the zones are looked at, and repeat how often the same warning is repeated.
+	check, repeat time.Duration
+	now           func() time.Time
+	sleep         func(d time.Duration, stop <-chan struct{}) bool
+}
+
+func defaultSignerTuning() signerTuning {
+	return signerTuning{inline: 5000, wait: 5 * time.Second, slice: 16, start: 6 * time.Second, check: time.Minute, repeat: time.Hour, now: time.Now, sleep: sleep}
+}
+
+// Signer signs the zones of a store before they are in the answers (specs/006): all of them when the
+// server starts, and then each one that an edit changes, where it makes only the signatures of what
+// changed. A zone that takes long is signed apart, a little at a time, while the edits and the
+// queries go on.
+//
+// What the answers have while a zone cannot be signed as it is in the store:
+//   - the zone as it was last signed, if it was. When only the way of signing changed, such as by a new
+//     key, the edits are there too, signed in the old way;
+//   - SERVFAIL, if it never was, and a DS record may be in the zone above. A resolver that checks takes
+//     an answer without signatures as forged, and with SERVFAIL it asks another server of the zone;
+//   - otherwise, the zone without signatures, which is right for everyone.
+type Signer struct {
+	store  ZoneStore
+	log    Logger
+	tuning signerTuning
+
+	cancel context.CancelFunc
+	wake   chan struct{} // has room for one
+	done   chan struct{}
+
+	mu    sync.Mutex
+	until time.Time // of the start, while it lasts
+	apart map[store.Key]*apart
+
+	// What was already told in the log. Only check uses them.
+	told        map[store.Key]string
+	toldApart   bool
+	toldExpired time.Time
+	expired     int
+}
+
+// target is a zone as it has to be signed.
+type target struct {
+	zone   *dns.Zone // with the sets of dnssec.ApexSets
+	config dnssec.Config
+}
+
+// apart is a zone that is being signed apart, as it was when that began. What is edited meanwhile is signed
+// over it in the end, where nearly all the signatures are the same. Only the goroutine of the Signer uses
+// signing.
+type apart struct {
+	key     store.Key
+	want    target
+	base    *dnssec.Zone    // what to begin from, without signing
+	signing *dnssec.Signing // nil before the first slice
+	left    int             // signatures, as far as is known
+	ready   *dnssec.Zone    // the zone, when it is signed
+}
+
+// NewSigner returns a Signer, which does nothing before Start.
+func NewSigner(zones ZoneStore, logger Logger) *Signer {
+	return newSigner(zones, logger, defaultSignerTuning())
+}
+
+func newSigner(zones ZoneStore, logger Logger, t signerTuning) *Signer {
+	return &Signer{
+		store: zones, log: logger, tuning: t,
+		wake: make(chan struct{}, 1), done: make(chan struct{}),
+		apart: map[store.Key]*apart{}, told: map[store.Key]string{},
+	}
+}
+
+// Start signs the zones of the store, and goes on signing the ones that change until Shutdown. Call it
+// once, before the first answer. A zone that cannot be signed is no error: the log says why. ctx is
+// only for the start.
+func (s *Signer) Start(ctx context.Context) error {
+	s.until = s.tuning.now().Add(s.tuning.start)
+	if _, err := s.store.SetSigner(ctx, s.sign); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.until = time.Time{}
+	s.mu.Unlock()
+	s.report()
+	var running context.Context
+	running, s.cancel = context.WithCancel(context.WithoutCancel(ctx))
+	go s.run(running)
+	return nil
+}
+
+// Shutdown, after Start, stops what is being signed apart, which begins again in the next start. The store still signs
+// what is edited. It returns the error of ctx if it ends first.
+func (s *Signer) Shutdown(ctx context.Context) error {
+	s.cancel()
+	select {
+	case <-s.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// sign is the store.Signer.
+func (s *Signer) sign(ctx context.Context, z store.ZoneToSign) (served *dns.Zone, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			served, err = s.meanwhile(&z), fmt.Errorf("a defect: %v", v)
+		}
+	}()
+	want, err := s.targetOf(&z, &z.DNSSEC)
+	if err != nil {
+		return s.meanwhile(&z), err
+	}
+	signed, err := s.signNow(ctx, &z, want)
+	if err == nil {
+		return want.zone.With(signed), nil
+	}
+	if errors.Is(err, store.ErrSigningApart) {
+		if served := s.signAsBefore(ctx, &z, want.config); served != nil {
+			return served, err
+		}
+	}
+	return s.meanwhile(&z), err
+}
+
+// meanwhile returns what the answers are made from when the zone is not signed: see Signer. Nil is for
+// the store to choose: the zone as it was last signed or, if it never was, without signatures.
+func (s *Signer) meanwhile(z *store.ZoneToSign) *dns.Zone {
+	if z.Signed == nil && slices.ContainsFunc(z.DNSSEC.Keys, func(k store.DNSSECKey) bool { return mayHaveDS(&k, s.tuning.now()) }) {
+		return z.Zone.With(withheld{})
+	}
+	return nil
+}
+
+// hasDS reports whether the DS of a key is at the registrar, as far as is known. What another version of
+// the program says, and this one does not know, counts as yes.
+func hasDS(k *store.DNSSECKey) bool { return k.DS.State != "" && k.DS.State != store.DSRemoved }
+
+// mayHaveDS reports whether a resolver may have the DS of a key.
+func mayHaveDS(k *store.DNSSECKey, now time.Time) bool {
+	return hasDS(k) || k.DS.State == store.DSRemoved && now.Before(k.DS.At.Add(time.Duration(k.DS.TTL)*time.Second))
+}
+
+// targetOf returns how a zone has to be signed in a state. Every key is published. They all sign, except for
+// the spare ones after the time that a DS may be in the resolvers (store.DNSSEC.Keys), and for the ones
+// whose private part is not here. Without the one of a key whose DS is published, nothing that the
+// others sign would be of use, so it is an error.
+func (s *Signer) targetOf(z *store.ZoneToSign, d *store.DNSSEC) (t target, err error) {
+	if d.Denial == store.DenialNSEC {
+		t.config.Denial = dnssec.NSEC
+	}
+	var published []dnssec.PublicKey
+	spare := s.tuning.now().Before(d.Since.Add(store.DefaultDSTTL * time.Second))
+	missing := dnssec.ErrNoKey
+	for i := range d.Keys {
+		k := &d.Keys[i]
+		public, err := dnssec.ParsePublicKey(k.PublicKey)
+		if err == nil {
+			if slices.Contains(published, public) {
+				continue
+			}
+			published = append(published, public)
+			if k.Role == store.KeySpare && !spare {
+				continue
+			}
+		}
+		var private *dnssec.PrivateKey
+		if err == nil {
+			private, err = privateKey(z, k, public)
+		}
+		switch {
+		case err == nil:
+			t.config.Keys = append(t.config.Keys, private)
+		case hasDS(k):
+			return target{}, err
+		default:
+			missing = err
+		}
+	}
+	if len(t.config.Keys) == 0 {
+		return target{}, missing
+	}
+	// No more than the largest TTL of the zone, which is what the waits of a change of key count.
+	ttl := uint32(0)
+	if soa := z.Zone.Lookup(z.Zone.Name(), dns.TypeSOA); soa.Kind == dns.Found {
+		ttl = soa.Set.TTL
+	}
+	sets, err := dnssec.ApexSets(z.Zone.Name(), ttl, t.config.Denial, published...)
+	if err != nil {
+		return target{}, err
+	}
+	t.zone = z.Zone.WithApexSets(sets...)
+	return t, nil
+}
+
+var errOtherPrivate = errors.New("the private part is of another key")
+
+func privateKey(z *store.ZoneToSign, k *store.DNSSECKey, public dnssec.PublicKey) (*dnssec.PrivateKey, error) {
+	secret, err := z.Private(k.ID)
+	if err != nil {
+		return nil, err
+	}
+	private, err := dnssec.ParsePrivateKey(secret.Reveal())
+	if err != nil {
+		return nil, err
+	}
+	if private.Public() != public {
+		return nil, errOtherPrivate
+	}
+	return private, nil
+}
+
+// signNow signs a zone while its edit waits, or leaves it to be signed apart and returns ErrSigningApart.
+func (s *Signer) signNow(ctx context.Context, z *store.ZoneToSign, want target) (*dnssec.Zone, error) {
+	var base *dnssec.Zone
+	if z.Signed != nil {
+		base = signedZone(z.Signed)
+	}
+	s.mu.Lock()
+	until := s.until
+	if a := s.apart[z.Key]; a != nil {
+		if a.ready == nil {
+			s.mu.Unlock()
+			return nil, store.ErrSigningApart
+		}
+		base = a.ready
+	}
+	s.mu.Unlock()
+
+	starting := !until.IsZero()
+	if !starting {
+		until = s.tuning.now().Add(s.tuning.wait)
+	}
+	// Without anything to begin from, there is at least a signature for each set, or nearly.
+	if !s.tuning.now().Before(until) || !starting && base == nil && want.zone.NumSets() > s.tuning.inline {
+		s.leave(&apart{key: z.Key, want: want, base: base, left: 2 * want.zone.NumSets()})
+		return nil, store.ErrSigningApart
+	}
+	signing, err := dnssec.Start(want.zone, want.config, base)
+	if err != nil {
+		return nil, err
+	}
+	for signing.Missing() > 0 && (starting || signing.Missing() <= s.tuning.inline) && s.tuning.now().Before(until) {
+		if err := s.slice(ctx, signing, !starting); err != nil {
+			return nil, err
+		}
+	}
+	if left := signing.Missing(); left > 0 {
+		s.leave(&apart{key: z.Key, want: want, signing: signing, left: left})
+		return nil, store.ErrSigningApart
+	}
+	return signing.Finish()
+}
+
+// slice makes some signatures. With pause, it then leaves the processor for as long as it took it.
+func (s *Signer) slice(ctx context.Context, signing *dnssec.Signing, pause bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	begin := s.tuning.now()
+	err := signing.Sign(begin, s.tuning.slice)
+	if err == nil && pause && signing.Missing() > 0 && !s.tuning.sleep(s.tuning.now().Sub(begin), ctx.Done()) {
+		return ctx.Err()
+	}
+	return err
+}
+
+// signAsBefore signs the zone with the keys and the denial that it was last signed with, when these are
+// what changed: so an edit, such as the one for a certificate, does not wait for a large zone to be
+// signed in another way. It returns nil when that is not the case, or would take long too.
+func (s *Signer) signAsBefore(ctx context.Context, z *store.ZoneToSign, now dnssec.Config) *dns.Zone {
+	if z.Signed == nil {
+		return nil
+	}
+	before, err := s.targetOf(z, &z.Before)
+	if err != nil || sameConfig(before.config, now) {
+		return nil
+	}
+	signing, err := dnssec.Start(before.zone, before.config, signedZone(z.Signed))
+	if err != nil || signing.Missing() > s.tuning.inline {
+		return nil
+	}
+	for signing.Missing() > 0 {
+		if s.slice(ctx, signing, true) != nil {
+			return nil
+		}
+	}
+	signed, err := signing.Finish()
+	if err != nil {
+		return nil
+	}
+	return before.zone.With(signed)
+}
+
+func sameConfig(a, b dnssec.Config) bool {
+	return a.Denial == b.Denial && slices.EqualFunc(a.Keys, b.Keys, func(a, b *dnssec.PrivateKey) bool { return a.Public() == b.Public() })
+}
+
+// leave leaves a zone to be signed apart.
+func (s *Signer) leave(a *apart) {
+	s.mu.Lock()
+	s.apart[a.key] = a
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// run signs the zones that are left, and looks at all of them from time to time.
+func (s *Signer) run(ctx context.Context) {
+	defer close(s.done)
+	ticker := time.NewTicker(s.tuning.check)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if a := s.next(); a != nil {
+			s.protect(func() { s.advance(ctx, a) }, a)
+			select {
+			case <-ticker.C:
+				s.protect(func() { s.check(ctx) }, nil)
+			default:
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+		case <-s.wake:
+		case <-ticker.C:
+			s.protect(func() { s.check(ctx) }, nil)
+		}
+	}
+}
+
+// protect keeps a defect in f from ending the server. The zone that it was about, if any, is left as it is
+// until check tries it again.
+func (s *Signer) protect(f func(), a *apart) {
+	defer func() {
+		if v := recover(); v != nil {
+			s.log.Log(log.TypeService, log.LevelError, "panic while signing zones", log.String("panic", fmt.Sprint(v)))
+			if a != nil {
+				s.drop(a)
+			}
+		}
+	}()
+	f()
+}
+
+// next returns the zone with the fewest signatures left, or nil.
+func (s *Signer) next() (next *apart) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.apart {
+		if next == nil || a.left < next.left {
+			next = a
+		}
+	}
+	return next
+}
+
+func (s *Signer) drop(a *apart) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.apart[a.key] == a {
+		delete(s.apart, a.key)
+	}
+}
+
+// advance makes some signatures of a zone and, with the last one, puts it in the answers.
+func (s *Signer) advance(ctx context.Context, a *apart) {
+	var err error
+	if a.signing == nil {
+		a.signing, err = dnssec.Start(a.want.zone, a.want.config, a.base)
+		a.base = nil
+	}
+	if err == nil && a.signing.Missing() > 0 {
+		err = s.slice(ctx, a.signing, true)
+	}
+	if err != nil {
+		if ctx.Err() == nil { // check tells it, and tries again
+			s.log.Log(log.TypeService, log.LevelError, "cannot sign a zone", log.String("zone", a.key.Zone.String()), log.Err(err))
+		}
+		s.drop(a)
+		return
+	}
+	left := a.signing.Missing()
+	var ready *dnssec.Zone
+	if left == 0 {
+		if ready, err = a.signing.Finish(); err != nil {
+			panic(err) // nothing is missing
+		}
+		a.signing = nil
+	}
+	s.mu.Lock()
+	a.left, a.ready = left, ready
+	s.mu.Unlock()
+	if ready == nil {
+		return
+	}
+
+	// From here on, Sign may put another one in the place of a, when there is again a lot to sign.
+	_, err = s.store.Resign(ctx, a.key)
+	s.drop(a)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.Log(log.TypeService, log.LevelError, "cannot put a signed zone in the answers", log.String("zone", a.key.Zone.String()), log.Err(err))
+		}
+		return
+	}
+	s.report()
+}
+
+// check tries again to sign what could not be signed, and tells what is wrong.
+func (s *Signer) check(ctx context.Context) {
+	var again []store.Key
+	for _, n := range s.store.NotSigned() {
+		s.mu.Lock()
+		if s.apart[n.Zone] == nil {
+			again = append(again, n.Zone)
+		}
+		s.mu.Unlock()
+	}
+	if len(again) > 0 {
+		if _, err := s.store.Resign(ctx, again...); err != nil && ctx.Err() == nil {
+			s.log.Log(log.TypeService, log.LevelError, "cannot sign the zones again", log.Err(err))
+		}
+	}
+	s.report()
+}
+
+// report writes to the log what changed since the last time: each zone that cannot be signed, with the
+// reason, and the ones that can again; and that there are zones being signed apart, all in one line, because at
+// the start they may be hundreds. Signatures out of their time are told again every hour.
+func (s *Signer) report() {
+	zones := s.store.Zones()
+	failed := map[store.Key]string{}
+	apart, withheld := 0, 0
+	for _, n := range s.store.NotSigned() {
+		if errors.Is(n.Err, store.ErrSigningApart) {
+			apart++
+			if signingState(zones, n.Zone) == StateWithheld {
+				withheld++
+			}
+			continue
+		}
+		reason := n.Err.Error()
+		failed[n.Zone] = reason
+		if s.told[n.Zone] == reason {
+			continue
+		}
+		s.log.Log(log.TypeService, log.LevelError, "a zone is not signed as it should be", log.String("zone", n.Zone.Zone.String()),
+			log.String("answers", string(signingState(zones, n.Zone))), log.Err(n.Err))
+	}
+	for k := range s.told {
+		if _, still := failed[k]; !still && findZone(zones, k) != nil {
+			s.log.Log(log.TypeService, log.LevelInfo, "a zone is signed as it should be", log.String("zone", k.Zone.String()))
+		}
+	}
+	s.told = failed
+	if apart > 0 && !s.toldApart {
+		s.log.Log(log.TypeService, log.LevelInfo, "there are zones that take long to sign, and enter the answers when they are ready",
+			log.Int("zones", apart), log.Int("withheld", withheld))
+	} else if apart == 0 && s.toldApart {
+		s.log.Log(log.TypeService, log.LevelInfo, "the zones that took long to sign are ready")
+	}
+	s.toldApart = apart > 0
+
+	now := s.tuning.now()
+	var first dns.Name
+	expired := 0
+	for zone := range zones.All() {
+		if z := signedZone(zone); z != nil && z.TimeLeft(now) == 0 {
+			if expired == 0 {
+				first = zone.Name()
+			}
+			expired++
+		}
+	}
+	if expired > 0 && (expired > s.expired || now.Sub(s.toldExpired).Abs() >= s.tuning.repeat) {
+		s.log.Log(log.TypeService, log.LevelError, "answers have signatures that are out of their time, and resolvers that check them refuse these "+
+			"zones; check the clock of this server", log.Int("zones", expired), log.String("zone", first.String()))
+		s.toldExpired = now
+	}
+	s.expired = expired
+}
+
+// SigningState is what the answers of a zone with DNSSEC are made from.
+type SigningState string
+
+// States.
+const (
+	// StateSigned: the zone as it is in the store, signed.
+	StateSigned SigningState = "signed"
+	// StateOutdated: a signed zone, without the last edits or without the last change of keys or denial.
+	StateOutdated SigningState = "outdated"
+	// StateUnsigned: the zone without signatures, which is right because no DS record of it was published.
+	StateUnsigned SigningState = "unsigned"
+	// StateWithheld: none. They are SERVFAIL.
+	StateWithheld SigningState = "withheld"
+)
+
+// findZone returns a zone, or nil if it does not exist.
+func findZone(zones *dns.Zones, k store.Key) *dns.Zone {
+	if zone := zones.Find(k.Zone, dns.TypeSOA); zone != nil && zone.Name().Equal(k.Zone) {
+		return zone
+	}
+	return nil
+}
+
+// signingState returns the state of a zone that the store says that is not signed.
+func signingState(zones *dns.Zones, k store.Key) SigningState {
+	zone := findZone(zones, k)
+	switch {
+	case zone == nil:
+		return StateUnsigned // it was deleted a moment ago
+	case isWithheld(zone):
+		return StateWithheld
+	case signedZone(zone) != nil:
+		return StateOutdated
+	default:
+		return StateUnsigned
+	}
+}
+
+// SignerStats is how the zones with DNSSEC are now.
+type SignerStats struct {
+	Zones map[SigningState]int
+	// Expired is how many zones have in their answers a signature that is out of its time.
+	Expired int
+	// Left is for how long all the signatures of all the zones are still good. It only has a meaning when
+	// some zone is signed, in StateSigned or StateOutdated.
+	Left time.Duration
+	// Pending is how many signatures there are to make of the zones that are being signed apart.
+	Pending int
+}
+
+// Stats returns how the zones are. It takes little time, whatever their size.
+func (s *Signer) Stats() SignerStats {
+	stats := SignerStats{Zones: map[SigningState]int{StateSigned: 0, StateOutdated: 0, StateUnsigned: 0, StateWithheld: 0}, Left: dnssec.Validity}
+	zones, now := s.store.Zones(), s.tuning.now()
+	for zone := range zones.All() {
+		z := signedZone(zone)
+		if z == nil {
+			continue
+		}
+		stats.Zones[StateSigned]++
+		left := z.TimeLeft(now)
+		stats.Left = min(stats.Left, left)
+		if left == 0 {
+			stats.Expired++
+		}
+	}
+	for _, n := range s.store.NotSigned() {
+		state := signingState(zones, n.Zone)
+		stats.Zones[state]++
+		if state == StateOutdated {
+			stats.Zones[StateSigned]--
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.apart {
+		stats.Pending += a.left
+	}
+	return stats
+}

@@ -66,13 +66,14 @@ func checkRandom(t testing.TB, data []byte) {
 	for range c.next() % 24 {
 		sets = append(sets, c.set(t, name))
 	}
-	var old *Zone
+	var old, weak *Zone
 	for round := 0; round == 0 || c.more() && round < 6; round++ {
 		zone := newZone(t, name, sets, config)
 		z, made := signAll(t, zone, config, old, testNow)
 		checkZone(t, z, testNow)
 		// What is kept is all that did not change, and is as good as new.
 		if old != nil {
+			checkPatch(t, zone, old, hashName)
 			want := 0
 			before := map[string]bool{}
 			for _, l := range signedTexts(t, old) {
@@ -102,6 +103,13 @@ func checkRandom(t testing.TB, data []byte) {
 			}
 		}
 		old = z
+		// The same with a hash that gives many names the same one.
+		if config.Denial == NSEC3 {
+			if weak != nil {
+				checkPatch(t, zone, weak, weakHash)
+			}
+			weak = &Zone{zone: zone, name: name.Lower(), layout: newLayout(zone, NSEC3, weakHash, nil)}
+		}
 		switch c.next() % 4 {
 		case 0:
 			sets = append(sets, c.set(t, name))
@@ -121,13 +129,34 @@ func checkRandom(t testing.TB, data []byte) {
 	}
 }
 
+// weakHash has only 32 values.
+func weakHash(n dns.Name) (h hash) {
+	h[0] = hashName(n)[0] & 31
+	return h
+}
+
+// checkPatch checks that the chain made from the one that the zone had before is the same as one made
+// from nothing.
+func checkPatch(t testing.TB, zone *dns.Zone, old *Zone, hashOf func(dns.Name) hash) {
+	t.Helper()
+	got, want := newLayout(zone, old.chain.denial, hashOf, old), newLayout(zone, old.chain.denial, hashOf, nil)
+	if got.chain.len() != want.chain.len() || got.chain.ttl != want.chain.ttl || got.chain.merged != want.chain.merged || !slices.Equal(got.owned, want.owned) {
+		t.Fatalf("%d records in the chain, want %d; %d signed sets, want %d", got.chain.len(), want.chain.len(), len(got.owned), len(want.owned))
+	}
+	for i := range want.chain.len() {
+		if !got.chain.sameLink(i, &want.chain, i) {
+			t.Fatalf("record %d of the chain is %x, want %x", i, got.chain.appendData(nil, i), want.chain.appendData(nil, i))
+		}
+	}
+}
+
 // signedTexts returns each set and each record of the chain that is signed, in text.
 func signedTexts(t testing.TB, z *Zone) (list []string) {
 	t.Helper()
 	for i := range z.zone.NumSets() {
-		if len(z.Signatures(i)) > 0 {
+		if z.Signatures(i).Len() > 0 {
 			set := z.zone.Set(i)
-			list = append(list, textOf(z.withSignatures(set, set.Name.Lower(), nil)))
+			list = append(list, textOf(z.withSignatures(set, set.Name.Lower(), Signatures{})))
 		}
 	}
 	for i := range z.NumLinks() {
