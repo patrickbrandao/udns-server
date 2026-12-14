@@ -53,16 +53,18 @@ type Store struct {
 	warnings []string
 
 	// What tests replace: the clock, the rules of acceptRRset, to be of another version, and the
-	// limit maxReserve.
+	// limits maxReserve and signLimit.
 	now        func() time.Time
 	accept     func(Key, RawRRset) (dns.RRset, error)
 	maxReserve int
+	signLimit  time.Duration
 
 	writer *sql.DB // one connection
 	reader *sql.DB
 
 	// copies has the zones in memory. Only who holds the writing connection changes it.
 	copies atomic.Pointer[zoneCopies]
+	signer Signer // may be nil; only who holds the writing connection uses it
 
 	subscriptionsMu sync.Mutex
 	subscriptions   map[*Subscription]struct{}
@@ -104,7 +106,7 @@ func open(ctx context.Context, path string, migrations []migration) (*Store, err
 	if err != nil {
 		return nil, fmt.Errorf("data folder: %w", err)
 	}
-	s := &Store{now: time.Now, accept: acceptRRset, maxReserve: maxReserve, subscriptions: map[*Subscription]struct{}{}}
+	s := &Store{now: time.Now, accept: acceptRRset, maxReserve: maxReserve, signLimit: signLimit, subscriptions: map[*Subscription]struct{}{}}
 	if s.dir, err = openFolder(path); err == nil {
 		if err = s.start(ctx, migrations); err != nil {
 			err = s.dir.explain(err)
@@ -444,6 +446,17 @@ func (s *Store) update(ctx context.Context, fn func(*txn) error) error {
 	}
 	defer done()
 	return s.write(ctx, fn)
+}
+
+// rehearse runs fn in the only writing transaction, as update does, and then undoes it. It is refused with the
+// writes: what fn writes may reach the write-ahead log, where a commit of unknown result may be.
+func (s *Store) rehearse(ctx context.Context, fn func(*txn) error) error {
+	done, err := s.operation()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return transact(ctx, s.writer, s.WritesStopped, fn, func(*sql.Tx) error { return nil })
 }
 
 // WritesStopped returns nil while the store accepts writes. After a commit of unknown result

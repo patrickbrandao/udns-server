@@ -159,11 +159,21 @@ type step struct {
 	Again bool `json:",omitempty"`
 	// Refused, when not empty, is in the error of the edit, which has to be refused.
 	Refused string `json:",omitempty"`
+	// Restore, when there is one, is what the store is asked for instead of Changes, which are the ones that it
+	// has to come to.
+	Restore *restoration `json:",omitempty"`
 
 	// later has the batches that other servers made together with this one, and that arrive after it.
 	later []*step
 	// extra: it is not of the script, and the next step is the same as without it.
 	extra bool
+}
+
+// restoration is of the sets of a batch in a zone.
+type restoration struct {
+	Zone  string
+	Batch store.Version
+	After bool
 }
 
 // what says, for the messages, which step it is.
@@ -243,7 +253,7 @@ func (a *author) next() *step {
 		return s
 	}
 	zones := a.m.keys(func(k key) bool { return k.Kind == store.KindZone })
-	kind := a.IntN(40)
+	kind := a.IntN(43)
 	switch {
 	case len(zones) == 0:
 		return a.batch(0, nil, a.createZone)
@@ -272,6 +282,11 @@ func (a *author) next() *step {
 		return a.batch(a.origin(a.IntN(2) == 0), nil, a.servers)
 	case kind < 36:
 		return a.clash(zones)
+	case kind < 39:
+		if s := a.restore(zones); s != nil {
+			return s
+		}
+		return a.refused(zones)
 	default:
 		return a.refused(zones)
 	}
@@ -718,6 +733,31 @@ func (a *author) again() *step {
 		}
 	}
 	return b
+}
+
+// restore brings back what a batch changed in a zone, or what it wrote there. It is nil when there is none that
+// would change anything. The names with a CNAME, and what the zone needs, are left to the tests of the store.
+func (a *author) restore(zones []key) *step {
+	zone := pick(a, zones)
+	after := a.IntN(3) == 0
+	var found []*restoration
+	for _, b := range a.m.done {
+		if len(a.m.restored(zone, b.step, after)) > 0 {
+			found = append(found, &restoration{Zone: zone.Zone, Batch: b.Version, After: after})
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	r := pick(a, found)
+	b := a.m.done[slices.IndexFunc(a.m.done, func(b applied) bool { return b.Version == r.Batch })]
+	s := a.batch(0, nil, func() {
+		for _, c := range a.m.restored(zone, b.step, after) {
+			a.put(c.Key, c.Op, c.Value)
+		}
+	})
+	s.Restore = r
+	return s
 }
 
 // Why an edit is refused, as its error says. Only for refusedLate has the store written the other changes

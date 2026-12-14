@@ -80,6 +80,7 @@ const (
 	editOld
 	editWaiting
 	editLate
+	restored
 	zoneReserve
 	accountReserve
 	zoneWithLinks
@@ -101,6 +102,7 @@ var pathNames = [pathCount]string{
 	editOld:           "edits refused because an item changed after it was read",
 	editWaiting:       "edits refused because a private part had not arrived",
 	editLate:          "edits refused after a part of them was written",
+	restored:          "restorations of a batch",
 	zoneReserve:       "deletions or new creations of a zone that voided changes in reserve",
 	accountReserve:    "the same, of an account",
 	zoneWithLinks:     "deletions or new creations of a zone with TSIG keys or permissions",

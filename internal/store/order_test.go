@@ -263,6 +263,49 @@ func TestEveryOrder(t *testing.T) {
 			c.commit(t, data(zoneKey, `{"n":2}`, ""))
 		}, private: map[Key]string{account: "hash", dnssecKey: "key", tsigKey: "secret"}},
 
+		// B gives up the change of key without knowing that A confirmed the new DS, and is later: the plan is the
+		// one of B, and the keys say what is at the registrar.
+		{name: "a change of key confirmed and given up", run: func(t *testing.T, a, b, c *server) {
+			a.commit(t, newZone(zone)...)
+			a.step(t, EnableDNSSEC, ConfirmDS, RollDNSSECKey)
+			b.pull(t, a)
+			c.pull(t, a)
+			a.after(second).step(t, ConfirmDS)
+			b.after(2*second).step(t, CancelDNSSEC)
+		}, items: []Key{{Kind: KindDNSSEC, Zone: name(zone), ID: dnssecPlan}, {Kind: KindDNSSEC, Zone: name(zone), ID: dnssecDenial}}},
+
+		// What C does is of the zone that B deleted, also the DNSSEC of it.
+		{name: "DNSSEC of a zone created again", run: func(t *testing.T, a, b, c *server) {
+			a.commit(t, newZone(zone)...)
+			a.step(t, EnableDNSSEC)
+			b.pull(t, a)
+			c.pull(t, a)
+			b.after(second).commit(t, data(zoneKey, "", ""))
+			b.commit(t, newZone(zone)...)
+			c.after(10*second).step(t, ConfirmDS, SetDenial)
+		}, gone: []Key{{Kind: KindDNSSEC, Zone: name(zone), ID: dnssecPlan}, {Kind: KindDNSSEC, Zone: name(zone), ID: dnssecDenial}}},
+
+		// A restoration is an edit as any other: its version is the one of now, and not the one of the value.
+		{name: "a restoration with other edits", run: func(t *testing.T, a, b, c *server) {
+			a.commit(t, newZone(zone, rr(zone, "www", dns.TypeA, "192.0.2.1"), rr(zone, "x", dns.TypeA, "192.0.2.1"))...)
+			a.after(second).commit(t, rr(zone, "www", dns.TypeA), rr(zone, "x", dns.TypeA, "192.0.2.2"), rr(zone, "y", dns.TypeA, "192.0.2.2"))
+			b.pull(t, a)
+			c.pull(t, a)
+			a.after(10 * second).restoreLast(t)
+			b.after(5*second).commit(t, rr(zone, "www", dns.TypeCNAME, "x"), rr(zone, "y", dns.TypeA, "192.0.2.3"))
+			c.after(15*second).commit(t, rr(zone, "x", dns.TypeA, "192.0.2.4"))
+		}, want: "www.example.com. 300 A 192.0.2.1; www.example.com. 300 CNAME x.example.com. (inactive); x.example.com. 300 A 192.0.2.4"},
+
+		{name: "a restoration of a zone deleted meanwhile", run: func(t *testing.T, a, b, c *server) {
+			a.commit(t, newZone(zone, rr(zone, "www", dns.TypeA, "192.0.2.1"))...)
+			a.after(second).commit(t, rr(zone, "www", dns.TypeA, "192.0.2.2"))
+			b.pull(t, a)
+			c.pull(t, a)
+			b.after(second).commit(t, data(zoneKey, "", ""))
+			b.commit(t, newZone(zone, rr(zone, "b", dns.TypeA, "192.0.2.1"))...)
+			c.after(10 * second).restoreLast(t)
+		}, want: "b.example.com. 300 A 192.0.2.1", gone: []Key{www}},
+
 		// The edits and the rules of this version never let a CNAME at the top of a zone.
 		{name: "a CNAME at the top", run: func(t *testing.T, a, _, _ *server) {
 			a.commit(t, newZone(zone, rr(zone, "www", dns.TypeA, "192.0.2.1"))...)
@@ -468,6 +511,8 @@ func (w *world) item() []EditItem {
 		return one(Key{Kind: KindDNSSECKey, Zone: z, ID: w.pick("k1", "k2")}, w.pick("", "", secret))
 	case 9:
 		return one(Key{Kind: KindServer, ID: w.pick("s1", "s2")}, "")
+	case 14:
+		return one(Key{Kind: KindDNSSEC, Zone: z, ID: w.pick(dnssecPlan, dnssecDenial, "other")}, "")
 	}
 	owner := w.pick("www", "mail", "x.y")
 	typ := []dns.Type{dns.TypeA, dns.TypeTXT, dns.TypeCNAME, dns.TypeCNAME, dns.TypeMX}[w.random.below(5)]
@@ -671,6 +716,14 @@ func (w *world) step() {
 		w.future()
 		return
 	}
+	switch zone := ZoneKey(name(w.pick("a.test.", "b.test."))); w.random.below(12) {
+	case 0:
+		w.restore(s, zone)
+		return
+	case 1:
+		w.dnssec(s, zone)
+		return
+	}
 	var items []EditItem
 	seen := map[Key]bool{}
 	for range 1 + w.random.below(3) {
@@ -712,6 +765,84 @@ func (w *world) step() {
 			}
 		}
 	}
+}
+
+// restore restores something of a zone, if it can be done.
+func (w *world) restore(s *server, zone Key) {
+	history, err := s.History(w.t.Context(), HistoryQuery{Kinds: []Kind{KindZone, KindRRset, KindDNSSECKey}, Zone: zone.Zone})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if len(history) == 0 {
+		return
+	}
+	r := Restore{Author: "ana", Source: SourceWeb, Zone: zone, Batch: history[w.random.below(len(history))].Version,
+		Scope: []RestoreScope{RestoreBatch, RestoreInstant}[w.random.below(2)], After: w.random.below(3) == 0}
+	seen, err := s.PreviewRestore(w.t.Context(), r)
+	if errors.Is(err, ErrNotFound) {
+		return
+	}
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	r.Newest = seen.Newest
+	done, err := s.Restore(w.t.Context(), r)
+	var invalid *InvalidError
+	switch {
+	case err == nil && len(seen.Problems) == 0:
+		w.found["restorations"]++
+		w.batches = append(w.batches, s.batch(w.t, done.Result))
+	case errors.As(err, &invalid) && len(seen.Problems) > 0:
+		for _, p := range invalid.Items {
+			w.refused[p.Err.Error()]++
+		}
+	default:
+		w.t.Fatalf("restored with %v, after %v", err, seen.Problems)
+	}
+}
+
+// dnssec takes any step of DNSSEC in a zone.
+func (w *world) dnssec(s *server, zone Key) {
+	d, err := s.DNSSEC(zone)
+	if errors.Is(err, ErrNotFound) {
+		return
+	}
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	actions := d.allowed()
+	if len(actions) == 0 {
+		return
+	}
+	secret := fmt.Sprintf("private %d", w.attempts)
+	r, err := s.ChangeDNSSEC(w.t.Context(), DNSSECChange{Author: "ana", Source: SourceWeb, Zone: zone, Base: d.Version,
+		Action: actions[w.random.below(len(actions))], Denial: DenialNSEC, NewKey: NewDNSSECKey{Algorithm: 13, PublicKey: []byte{1}, Private: Private(secret)}})
+	if errors.Is(err, ErrPrivateMissing) {
+		w.found["steps of DNSSEC that wait for a private part"]++
+		return
+	}
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.found["steps of DNSSEC"]++
+	b := s.batch(w.t, r)
+	for _, c := range b.Changes {
+		if c.Key.Kind != KindDNSSECKey || c.Op == OpDelete {
+			continue
+		}
+		want := secret // of a new key
+		if !c.Previous.IsZero() {
+			want = w.private[c.Key][c.PreviousVersion]
+		}
+		if got := string(c.Private.Reveal()); got != want || c.PrivateOmitted {
+			w.t.Errorf("step of DNSSEC over %v: private part of %d bytes, want %d", c.Key, len(got), len(want))
+		}
+		if w.private[c.Key] == nil {
+			w.private[c.Key] = map[Version]string{}
+		}
+		w.private[c.Key][b.Version] = want
+	}
+	w.batches = append(w.batches, b)
 }
 
 // Criterion of the task: the same batches, in random orders and with repetitions, leave the
@@ -830,7 +961,7 @@ func TestRandomOrder(t *testing.T) {
 		t.Error("no private part, or no batch, was lost with its server")
 	}
 	if found["sets inactive"] == 0 || found["sets not accepted"] == 0 || found["sets voided with their zone"] == 0 || found["marks of deletion"] == 0 || found["items with a private part"] == 0 ||
-		found["edits that kept a private part"] == 0 {
+		found["edits that kept a private part"] == 0 || !raceEnabled && (found["restorations"] == 0 || found["steps of DNSSEC"] == 0) {
 		t.Error("the random edits did not reach the cases that matter")
 	}
 }

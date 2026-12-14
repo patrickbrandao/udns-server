@@ -1,0 +1,555 @@
+package store
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// What the zone has of DNSSEC (specs/006) is in several items, so that simultaneous steps in different servers
+// leave a state from which the process goes on, and never one without the key that the registrar points to:
+//
+//   - each key is an item, KindDNSSECKey, and says what was last confirmed of its DS at the registrar. Only a
+//     confirmation writes it: a cancellation that did not know of one does not undo it;
+//   - what the administrator wants is the item dnssecPlan of KindDNSSEC: which key is to be the one of the zone,
+//     and whether DNSSEC is to end. Between two simultaneous wishes, the newest one stays;
+//   - the denial of existence is another one, dnssecDenial, so that it does not undo a wish.
+//
+// The state is worked out from all of them, and is not written anywhere: see DNSSEC.resolve. A zone with keys
+// is signed, whatever the rest says. A key is deleted only by FinishDNSSEC, after its DS was confirmed to be out,
+// or if it never had one confirmed.
+const (
+	dnssecPlan   = "plan"
+	dnssecDenial = "denial"
+)
+
+type planValue struct {
+	Key     string    `json:"key"`
+	Disable bool      `json:"disable,omitempty"`
+	At      time.Time `json:"at"`
+}
+
+type denialValue struct {
+	Denial Denial `json:"denial"`
+}
+
+type keyValue struct {
+	Algorithm uint8     `json:"algorithm"`
+	PublicKey []byte    `json:"public_key"`
+	Created   time.Time `json:"created"`
+	ZoneTTL   uint32    `json:"zone_ttl"`
+	DS        DSFact    `json:"ds"`
+}
+
+// DNSSECState is the state of a zone (specs/006, "Estados da zona").
+type DNSSECState string
+
+// States. The zone is signed in all of them but the first one.
+const (
+	DNSSECUnsigned   DNSSECState = "unsigned"
+	DNSSECAwaitingDS DNSSECState = "awaiting_ds"
+	DNSSECActive     DNSSECState = "active"
+	DNSSECRolling    DNSSECState = "rolling"
+	DNSSECDisabling  DNSSECState = "disabling"
+)
+
+// DNSSECStep is what is missing for the next state.
+type DNSSECStep string
+
+// Steps. The administrator takes the first three at the registrar, and then confirms.
+const (
+	StepNone      DNSSECStep = ""
+	StepPublishDS DNSSECStep = "publish_ds"
+	StepReplaceDS DNSSECStep = "replace_ds"
+	StepRemoveDS  DNSSECStep = "remove_ds"
+	// StepWaitDS ends by itself: FinishDNSSEC, once DNSSEC.NotBefore has passed.
+	StepWaitDS DNSSECStep = "wait_ds_ttl" //nolint:gosec // G101: it is the name of a step
+)
+
+// Denial is how a zone proves that a name does not exist.
+type Denial string
+
+// Denials.
+const (
+	DenialNSEC3 Denial = "nsec3"
+	DenialNSEC  Denial = "nsec"
+)
+
+// KeyRole is what a key is in the state of its zone.
+type KeyRole string
+
+// Roles.
+const (
+	KeyActive KeyRole = "active"
+	// KeyIncoming and KeyOutgoing are the new key and the old ones during a change of key. Outgoing is also one
+	// whose DS may still be somewhere.
+	KeyIncoming KeyRole = "incoming"
+	KeyOutgoing KeyRole = "outgoing"
+	// KeySpare is a key whose DS was never confirmed and that is not wanted: the one of a change of key that was
+	// given up, or of the one of two simultaneous steps that lost. A server that does not see the others
+	// now may have confirmed its DS.
+	KeySpare KeyRole = "spare"
+)
+
+// DSState is what was last confirmed of the DS of a key at the registrar.
+type DSState string
+
+// States of a DS. The zero value means that nothing was ever confirmed.
+const (
+	DSPublished DSState = "published"
+	DSRemoved   DSState = "removed"
+)
+
+// DSFact is a confirmation of the administrator.
+type DSFact struct {
+	State DSState   `json:"state,omitempty"`
+	At    time.Time `json:"at,omitzero"`
+	// TTL, when the DS was removed, is for how many seconds the resolvers may still have it.
+	TTL uint32 `json:"ttl,omitempty"`
+}
+
+// DefaultDSTTL is for how many seconds a DS may be in the resolvers when the administrator does not say it.
+const DefaultDSTTL = 24 * 60 * 60
+
+// MaxDNSSECKeys is how many keys a zone may have: a change of key is refused when there are as many.
+const MaxDNSSECKeys = 10
+
+// DNSSEC is the state of a zone. The instants are of the clock of the server where each step was taken. Who
+// decides that a wait ended is who calls: the store does not look at the clock.
+type DNSSEC struct {
+	State DNSSECState
+	Step  DNSSECStep
+	// NotBefore is when Step may be taken. For StepPublishDS and StepReplaceDS, until then a resolver may have
+	// records of the zone from before the new key; for StepWaitDS, the old DS. It is zero in the others.
+	NotBefore time.Time
+	// Denial is the one to use. Changing to it is up to the Signer.
+	Denial Denial // empty when the zone is not signed
+	// Keys are all the keys of the zone, the active or the incoming one first. The zone has to be signed with
+	// each one that is not KeySpare, and to have its DNSKEY. The spare ones too, at least until the TTL of a DS
+	// has passed since Since: their DS may have been published without anybody saying so.
+	Keys []DNSSECKey
+	// Since is when the administrator last said what is wanted: the start of the last change of key or
+	// cancellation, for instance. It is zero when the zone is not signed.
+	Since time.Time
+	// Version changes with each step, and is what DNSSECChange.Base takes.
+	Version Version
+
+	plan, denial Version // of the two items; zero when they do not exist
+	disable      bool
+}
+
+// DNSSECKey is a key, without its private part: see Store.Private and ZoneToSign.Private.
+type DNSSECKey struct {
+	ID        string
+	Role      KeyRole
+	Algorithm uint8
+	PublicKey []byte // the data of its DNSKEY record: what dnssec.PublicKey.AppendData gives
+	Created   time.Time
+	// ZoneTTL is for how many seconds, from Created, a resolver may have records of the zone without this key.
+	ZoneTTL uint32
+	DS      DSFact
+	// PrivateMissing: the private part has not arrived, and this server cannot sign with the key.
+	PrivateMissing bool
+	Version        Version
+
+	sealed []byte // the private part, encrypted
+}
+
+// Item returns the key of the item, for Store.Private.
+func (k *DNSSECKey) Item(zone Key) Key {
+	return Key{Kind: KindDNSSECKey, Zone: zone.Zone, View: zone.View, ID: k.ID}
+}
+
+// DNSSEC returns the state of DNSSEC of a zone, as the answers have it. It does not read the database. The
+// error is ErrNotFound when there is no such zone.
+func (s *Store) DNSSEC(zone Key) (DNSSEC, error) {
+	c := s.copies.Load().zones[zone.normalized()]
+	if c == nil {
+		return DNSSEC{}, fmt.Errorf("%s: %w", zone, ErrNotFound)
+	}
+	d := c.dnssec
+	d.Keys = slices.Clone(d.Keys)
+	for i := range d.Keys {
+		d.Keys[i].sealed = nil
+	}
+	return d, nil
+}
+
+// loadDNSSEC reads the state of a zone that exists.
+func loadDNSSEC(t *txn, zone Key) (d DNSSEC, err error) {
+	if _, err := t.get("SELECT created FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
+		zone.itemArgs(), &d.Version); err != nil {
+		return DNSSEC{}, err
+	}
+	var plan planValue
+	denial := denialValue{Denial: DenialNSEC3}
+	err = t.each("SELECT kind, id, version, value, private, private_missing FROM item WHERE kind IN ('dnssec', 'dnssec-key') AND zone = ? AND view = ?",
+		[]any{nameKey(zone.Zone), zone.View}, func(scan func(...any) error) error {
+			var kind Kind
+			var id string
+			var version Version
+			var value, private []byte
+			var missing bool
+			if err := scan(&kind, &id, &version, &value, &private, &missing); err != nil {
+				return dbError("read the state of DNSSEC", err)
+			}
+			d.Version = newer(d.Version, version)
+			if value == nil {
+				return nil
+			}
+			// What a server of another version wrote may have more, or may not be read here: what is not read stays
+			// with its zero value, and each one has a meaning that takes no key away.
+			switch {
+			case kind == KindDNSSECKey:
+				var k keyValue
+				if json.Unmarshal(value, &k) != nil {
+					k.DS.State = DSPublished
+				}
+				d.Keys = append(d.Keys, DNSSECKey{ID: id, Algorithm: k.Algorithm, PublicKey: k.PublicKey, Created: k.Created, ZoneTTL: k.ZoneTTL,
+					DS: k.DS, PrivateMissing: missing, Version: version, sealed: private})
+			case id == dnssecPlan:
+				d.plan = version
+				_ = json.Unmarshal(value, &plan)
+			case id == dnssecDenial:
+				d.denial = version
+				_ = json.Unmarshal(value, &denial)
+			}
+			return nil
+		})
+	if err != nil {
+		return DNSSEC{}, err
+	}
+	if denial.Denial == DenialNSEC {
+		d.Denial = DenialNSEC
+	} else {
+		d.Denial = DenialNSEC3
+	}
+	d.resolve(plan)
+	return d, nil
+}
+
+func addSeconds(t time.Time, n uint32) time.Time { return t.Add(time.Duration(n) * time.Second) }
+
+// never reports whether nobody ever confirmed the DS of the key. What another version may say of it, and this
+// one does not know, counts as published: the key stays.
+func (k *DNSSECKey) never() bool { return k.DS.State == "" }
+
+func (k *DNSSECKey) removed() bool { return k.DS.State == DSRemoved }
+
+func (k *DNSSECKey) published() bool { return !k.never() && !k.removed() }
+
+// main returns the key that is, or is to be, the one of the zone, given the one that is wanted. What was
+// confirmed at the registrar comes before what is wanted: a key whose DS is out gives its place to one whose DS
+// is there.
+func (d *DNSSEC) main(wanted string) *DNSSECKey {
+	var chosen, published *DNSSECKey
+	for i := range d.Keys {
+		k := &d.Keys[i]
+		if k.ID == wanted {
+			chosen = k
+		}
+		if k.published() && (published == nil || cmp.Or(k.DS.At.Compare(published.DS.At), cmp.Compare(k.ID, published.ID)) > 0) {
+			published = k
+		}
+	}
+	if published != nil && (chosen == nil || chosen.removed()) {
+		return published
+	}
+	if chosen == nil { // the item of the plan is not here, or is of a key that is not
+		newest := slices.MaxFunc(d.Keys, func(a, b DNSSECKey) int { return cmp.Or(a.Created.Compare(b.Created), cmp.Compare(a.ID, b.ID)) })
+		chosen = &d.Keys[slices.IndexFunc(d.Keys, func(k DNSSECKey) bool { return k.ID == newest.ID })]
+	}
+	return chosen
+}
+
+// resolve works out the state, for any combination of keys and plan: two servers that have the same items see
+// the same state, and no step that the state asks for takes away the DS, or the key, that the zone needs.
+func (d *DNSSEC) resolve(plan planValue) {
+	if len(d.Keys) == 0 {
+		d.State, d.Denial = DNSSECUnsigned, ""
+		return
+	}
+	d.Since, d.disable = plan.At, plan.Disable
+	main := d.main(plan.Key)
+	published, in := false, false // a DS of another key is at the registrar, or of any
+	var out time.Time             // when the last DS that was removed is out of the resolvers
+	others := false               // some other key had its DS removed
+	for i := range d.Keys {
+		k := &d.Keys[i]
+		in = in || !k.removed()
+		k.Role = KeyOutgoing
+		if k.ID == main.ID {
+			k.Role = KeyActive
+		} else if k.never() {
+			k.Role = KeySpare
+		}
+		if k.removed() && (d.disable || k.ID != main.ID) {
+			others = true
+			if end := addSeconds(k.DS.At, k.DS.TTL); end.After(out) {
+				out = end
+			}
+		}
+		published = published || k.ID != main.ID && k.published()
+	}
+	switch {
+	case d.disable && in:
+		d.State, d.Step = DNSSECDisabling, StepRemoveDS
+	case d.disable:
+		d.State, d.Step, d.NotBefore = DNSSECDisabling, StepWaitDS, out
+	case published:
+		d.State, d.Step, d.NotBefore = DNSSECRolling, StepReplaceDS, addSeconds(main.Created, main.ZoneTTL)
+	case !main.published():
+		d.State, d.Step, d.NotBefore = DNSSECAwaitingDS, StepPublishDS, addSeconds(main.Created, main.ZoneTTL)
+	case others:
+		d.State, d.Step, d.NotBefore = DNSSECRolling, StepWaitDS, out
+	default:
+		d.State = DNSSECActive
+	}
+	if d.State == DNSSECRolling {
+		main.Role = KeyIncoming
+	}
+	slices.SortStableFunc(d.Keys, func(a, b DNSSECKey) int {
+		return cmp.Or(cmp.Compare(roleOrder[a.Role], roleOrder[b.Role]), b.Created.Compare(a.Created), cmp.Compare(a.ID, b.ID))
+	})
+}
+
+var roleOrder = map[KeyRole]int{KeyActive: 0, KeyIncoming: 0, KeyOutgoing: 1, KeySpare: 2}
+
+// DNSSECAction is a step that somebody takes.
+type DNSSECAction string
+
+// Actions. All but the last one are of an administrator, with the names of the API.
+const (
+	EnableDNSSEC     DNSSECAction = "enable"
+	ConfirmDS        DNSSECAction = "confirm-ds"
+	RollDNSSECKey    DNSSECAction = "roll-key"
+	CancelDNSSEC     DNSSECAction = "cancel"
+	DisableDNSSEC    DNSSECAction = "disable"
+	ConfirmDSRemoved DNSSECAction = "confirm-ds-removed"
+	SetDenial        DNSSECAction = "set-denial"
+	// FinishDNSSEC deletes what is no longer needed: after a change of key, the old key; after the end of DNSSEC,
+	// everything; and in an active zone the spare keys. It is the only one that deletes keys, and nothing brings
+	// them back.
+	//
+	// The caller must have waited until DNSSEC.NotBefore. In a group, it should also have received what every
+	// server made until then: one that was apart may have confirmed the DS of a key that this one sees as
+	// outgoing or spare. The zone answers well while it waits.
+	FinishDNSSEC DNSSECAction = "finish"
+)
+
+// Allows reports whether an action applies to the state. It does not look at NotBefore.
+func (d *DNSSEC) Allows(action DNSSECAction) bool {
+	switch action {
+	case EnableDNSSEC:
+		return d.State == DNSSECUnsigned
+	case ConfirmDS:
+		return d.Step == StepPublishDS || d.Step == StepReplaceDS
+	case RollDNSSECKey:
+		return d.State == DNSSECActive
+	case CancelDNSSEC:
+		return d.Step == StepRemoveDS || d.Step == StepReplaceDS && d.Keys[0].never()
+	case DisableDNSSEC, SetDenial:
+		return d.State == DNSSECActive || d.State == DNSSECAwaitingDS
+	case ConfirmDSRemoved:
+		return d.Step == StepRemoveDS
+	case FinishDNSSEC:
+		return d.Step == StepWaitDS || d.State == DNSSECActive && d.Keys[len(d.Keys)-1].Role == KeySpare
+	}
+	return false
+}
+
+// DNSSECChange asks for an action on a zone.
+type DNSSECChange struct {
+	Author string
+	Source Source
+	Zone   Key
+	// Base is DNSSEC.Version as it was read.
+	Base   Version
+	Action DNSSECAction
+	// At is the instant of the action, from which the waits count. Zero is now.
+	At time.Time
+	// NewKey is only for EnableDNSSEC and RollDNSSECKey. It is not a pointer: fmt would write the bytes of the
+	// private part of one in an error about the verb, without asking Private.
+	NewKey NewDNSSECKey
+	// Denial is for EnableDNSSEC, where empty is DenialNSEC3, and for SetDenial.
+	Denial Denial
+	// DSTTL is for ConfirmDS and ConfirmDSRemoved: for how many seconds the resolvers may have the DS that was
+	// taken out. Zero is DefaultDSTTL.
+	DSTTL uint32
+	// ZoneTTL is for EnableDNSSEC and RollDNSSECKey: for how many seconds a resolver may have what the zone
+	// answered before. The store takes the largest TTL that the zone has now if that is more.
+	ZoneTTL uint32
+	// LostPrivate is for ConfirmDS and ConfirmDSRemoved, which are refused with ErrPrivateMissing while the private
+	// part of a key that they concern has not arrived. With it, they go on, and the key has no private part from
+	// then on, in any server: only for when no server has it any more.
+	LostPrivate bool
+}
+
+// NewDNSSECKey is a key just made. The store gives it an identifier that no other server gives.
+type NewDNSSECKey struct {
+	Algorithm uint8
+	PublicKey []byte  // the data of its DNSKEY record: what dnssec.PublicKey.AppendData gives
+	Private   Private // what dnssec.PrivateKey.Secret gives
+}
+
+// Errors of ChangeDNSSEC.
+var (
+	// ErrDNSSECState: the action does not apply to the state of the zone, which is in the text.
+	ErrDNSSECState  = errors.New("the action does not apply now")
+	ErrDNSSECAction = errors.New("unknown action, or one without what it needs")
+	ErrTooManyKeys  = fmt.Errorf("the zone already has %d DNSSEC keys; wait until the old ones are deleted", MaxDNSSECKeys)
+)
+
+// ChangeDNSSEC takes a step of DNSSEC in a zone. It is an edit like the others, and its errors are the ones of
+// Commit. A *ConflictError has the zone, with the index -1, when Base is not the current version; the caller reads
+// Store.DNSSEC again. The others are ErrDNSSECState, ErrDNSSECAction, ErrTooManyKeys and ErrNotFound.
+func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error) {
+	zone := c.Zone.normalized()
+	if _, err := zone.check(); err != nil || zone.Kind != KindZone {
+		return Result{}, errors.Join(ErrKind, err)
+	}
+	return s.edit(ctx, c.Author, c.Source, false, func(e *editor) ([]EditItem, error) {
+		r, err := e.load(zone)
+		if err != nil {
+			return nil, err
+		}
+		if !r.exists(zone) {
+			return nil, fmt.Errorf("%s: %w", zone, ErrNotFound)
+		}
+		d, err := loadDNSSEC(e.t, zone)
+		if err != nil {
+			return nil, err
+		}
+		if c.Base != d.Version {
+			return nil, e.zoneConflict(zone)
+		}
+		if !d.Allows(c.Action) {
+			return nil, fmt.Errorf("%s: %s in the state %s, step %q: %w", zone, c.Action, d.State, d.Step, ErrDNSSECState)
+		}
+		if c.At.IsZero() {
+			c.At = s.now()
+		}
+		c.At = c.At.UTC().Truncate(time.Millisecond)
+		sets := s.copies.Load().zones[zone].sets // the zone is there: nobody else writes now
+		for i := range sets {
+			c.ZoneTTL = max(c.ZoneTTL, sets[i].TTL)
+		}
+		return d.edit(zone, c, e.version.String())
+	})
+}
+
+// zoneConflict says that something of a zone changed after it was read.
+func (e *editor) zoneConflict(zone Key) error {
+	found, err := e.store.listItems(e.t, zone.query())
+	if err != nil {
+		return err
+	}
+	return &ConflictError{Items: []Conflict{{Index: -1, Key: zone, Current: &found[0]}}}
+}
+
+// edit returns what an action that the state allows changes. id is the identifier of a new key.
+//
+// Which items each action writes is what makes any two simultaneous ones safe: a wish writes the plan, a
+// confirmation writes keys, and only FinishDNSSEC deletes.
+func (d *DNSSEC) edit(zone Key, c DNSSECChange, id string) (items []EditItem, err error) {
+	var unwritten error
+	put := func(kind Kind, id string, base Version, value any, private Private) {
+		k := zone
+		k.Kind, k.ID = kind, id
+		item := EditItem{Key: k, Base: base, Private: private}
+		if value != nil {
+			data, err := json.Marshal(value)
+			item.Value.Data, unwritten = data, errors.Join(unwritten, err)
+		}
+		items = append(items, item)
+	}
+	plan := func(key string, disable bool) {
+		put(KindDNSSEC, dnssecPlan, d.plan, planValue{Key: key, Disable: disable, At: c.At}, nil)
+	}
+	denial := func() error {
+		if c.Denial != DenialNSEC3 && c.Denial != DenialNSEC {
+			return ErrDNSSECAction
+		}
+		put(KindDNSSEC, dnssecDenial, d.denial, denialValue{c.Denial}, nil)
+		return nil
+	}
+	newKey := func() error {
+		if c.NewKey.Algorithm == 0 || len(c.NewKey.PublicKey) == 0 || len(c.NewKey.Private) == 0 {
+			return ErrDNSSECAction
+		}
+		if len(d.Keys) >= MaxDNSSECKeys {
+			return ErrTooManyKeys
+		}
+		put(KindDNSSECKey, id, Version{}, keyValue{Algorithm: c.NewKey.Algorithm, PublicKey: c.NewKey.PublicKey, Created: c.At, ZoneTTL: c.ZoneTTL},
+			c.NewKey.Private)
+		plan(id, false)
+		return nil
+	}
+	ds := func(k *DNSSECKey, fact DSFact) {
+		var private Private // the one that it has
+		if k.PrivateMissing && c.LostPrivate {
+			private = Private{}
+		}
+		put(KindDNSSECKey, k.ID, k.Version, keyValue{Algorithm: k.Algorithm, PublicKey: k.PublicKey, Created: k.Created, ZoneTTL: k.ZoneTTL, DS: fact}, private)
+	}
+	removed := DSFact{State: DSRemoved, At: c.At, TTL: cmp.Or(c.DSTTL, DefaultDSTTL)}
+
+	switch c.Action {
+	case EnableDNSSEC:
+		c.Denial = cmp.Or(c.Denial, DenialNSEC3)
+		if err := newKey(); err != nil {
+			return nil, err
+		}
+		err = denial()
+	case SetDenial:
+		err = denial()
+	case RollDNSSECKey:
+		err = newKey()
+	case DisableDNSSEC:
+		plan(d.Keys[0].ID, true)
+	case CancelDNSSEC:
+		if d.disable {
+			plan(d.Keys[0].ID, false)
+			break
+		}
+		others := DNSSEC{Keys: d.Keys[1:]} // without the incoming key
+		plan(others.main("").ID, false)
+	case ConfirmDS:
+		// The DS of every other key was taken out, also the one of a key that nobody confirmed: it may have been
+		// there. The one of the zone is written again even if it was there: another server may have said meanwhile
+		// that it was taken out.
+		for i := range d.Keys {
+			if k := &d.Keys[i]; i == 0 {
+				ds(k, DSFact{State: DSPublished, At: c.At})
+			} else if !k.removed() {
+				ds(k, removed)
+			}
+		}
+	case ConfirmDSRemoved:
+		for i := range d.Keys {
+			if k := &d.Keys[i]; !k.removed() {
+				ds(k, removed)
+			}
+		}
+	case FinishDNSSEC:
+		for i := range d.Keys {
+			k := &d.Keys[i]
+			if d.disable || i > 0 && (k.removed() || d.State == DNSSECActive) {
+				put(KindDNSSECKey, k.ID, k.Version, nil, nil)
+			}
+		}
+		if d.disable {
+			if !d.plan.IsZero() {
+				put(KindDNSSEC, dnssecPlan, d.plan, nil, nil)
+			}
+			if !d.denial.IsZero() {
+				put(KindDNSSEC, dnssecDenial, d.denial, nil, nil)
+			}
+		}
+	}
+	return items, errors.Join(err, unwritten)
+}

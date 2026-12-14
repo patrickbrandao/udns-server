@@ -24,6 +24,7 @@ const (
 	KindZone       Kind = "zone"       // Zone, View
 	KindRRset      Kind = "rrset"      // Zone, View, Name, Type
 	KindDNSSECKey  Kind = "dnssec-key" // Zone, View, ID
+	KindDNSSEC     Kind = "dnssec"     // Zone, View, ID: what is wanted of DNSSEC in the zone; see Store.ChangeDNSSEC
 	KindTSIGKey    Kind = "tsig-key"   // Zone, View, Account (who created it), ID
 	KindPermission Kind = "permission" // Zone, View, Account
 	KindAccount    Kind = "account"    // Account
@@ -47,6 +48,7 @@ var kinds = map[Kind]kindFields{
 	KindZone:       {zone: true, owner: true, content: true},
 	KindRRset:      {zone: true, content: true},
 	KindDNSSECKey:  {zone: true, id: true, content: true, private: true},
+	KindDNSSEC:     {zone: true, id: true, content: true},
 	KindTSIGKey:    {zone: true, account: true, id: true, private: true},
 	KindPermission: {zone: true, account: true},
 	KindAccount:    {account: true, owner: true, private: true},

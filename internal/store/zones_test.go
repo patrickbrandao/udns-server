@@ -27,7 +27,17 @@ func (s *Store) staleZones(ctx context.Context) error {
 		return err
 	}
 	got, want := s.copies.Load(), fresh.copies.Load()
-	if !reflect.DeepEqual(got.served, want.served) {
+	if !reflect.DeepEqual(got.served, newZoneCopies(got.zones).served) {
+		return errors.New("the zones in the answers are not the ones in memory")
+	}
+	unsigned := map[Key]*zoneCopy{} // without what the Signer returned
+	for k, c := range got.zones {
+		if !c.signed && c.served != c.zone {
+			return fmt.Errorf("%s is in the answers with the signatures of nobody", k)
+		}
+		unsigned[k] = &zoneCopy{served: c.zone}
+	}
+	if !reflect.DeepEqual(newZoneCopies(unsigned).served, want.served) {
 		return errors.New("the zones in memory are not the ones of the database")
 	}
 	if len(got.zones) != len(want.zones) {
@@ -36,7 +46,7 @@ func (s *Store) staleZones(ctx context.Context) error {
 	for k, w := range want.zones {
 		g := got.zones[k]
 		if g == nil || !reflect.DeepEqual(g.zone, w.zone) || !slices.Equal(g.problems, w.problems) ||
-			g.serial != w.serial || len(g.sets) != len(w.sets) {
+			g.serial != w.serial || len(g.sets) != len(w.sets) || !reflect.DeepEqual(g.dnssec, w.dnssec) {
 			return fmt.Errorf("%s in memory is not as in the database", k)
 		}
 	}

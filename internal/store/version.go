@@ -146,6 +146,12 @@ func nextVersion(last Version, now time.Time, server ServerID) (Version, error) 
 	return v, nil
 }
 
+// before returns the last version that is older than v, which is one that a server made.
+func (v Version) before() Version {
+	v.Server-- // it is never zero
+	return v
+}
+
 func newer(a, b Version) Version {
 	if a.Less(b) {
 		return b

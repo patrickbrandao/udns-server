@@ -688,87 +688,111 @@ func (s *Store) ZoneAt(ctx context.Context, zone Key, at Version) (value Value, 
 		return Value{}, nil, errors.Join(ErrKind, err)
 	}
 	zone = zone.normalized()
-	name := nameKey(zone.Zone)
 	err = s.view(ctx, func(t *txn) error {
-		// Of the zone: its last creation and its last deletion until then, and its newest value that
-		// is not void.
-		var data []byte
-		var created, floor Version
-		_, err := t.get(`
-			WITH past (version, op) AS (
-				SELECT version, op FROM change WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT created, 'create' FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT floor, 'delete' FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT dropped, 'delete' FROM dropped_rrset WHERE zone = ?1 AND view = ?2
-			)
-			SELECT coalesce((SELECT max(version) FROM past WHERE version <= ?3 AND op IN ('create', 'recreate')), zeroblob(16)),
-				coalesce((SELECT max(version) FROM past WHERE version <= ?3 AND op IN ('delete', 'recreate')), zeroblob(16))`,
-			[]any{name, zone.View, at.bytes()}, &created, &floor)
-		if err != nil {
-			return err
-		}
-		// The creation that a previous value was made under is not known, but it is not newer than the
-		// value, nor than the one of the change that replaced it.
-		_, err = t.get(`
-			WITH past (version, value, zone_created) AS (
-				SELECT version, value, zone_created FROM change WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT previous_version, previous, min(previous_version, zone_created) FROM change
-					WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT version, value, zone_created FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
-			)
-			SELECT value FROM past WHERE version <= ?3 AND zone_created >= ?4 AND value IS NOT NULL ORDER BY version DESC LIMIT 1`,
-			[]any{name, zone.View, at.bytes(), floor.bytes()}, &data)
-		if err != nil {
-			return err
-		}
-		// A zone that exists and was never deleted may be older than the history.
-		if data == nil || created.Less(floor) {
-			return fmt.Errorf("%s: %w", zone, ErrNotFound)
-		}
-		value = Value{Data: data}
-
-		// The same for each set.
-		err = t.each(`
-			WITH past (name, type, version, value, zone_created) AS (
-				SELECT name, type, version, value, zone_created FROM rrset WHERE zone = ?1 AND view = ?2
-				UNION ALL SELECT name, type, version, value, zone_created FROM dropped_rrset WHERE zone = ?1 AND view = ?2
-				UNION ALL SELECT name, type, version, value, zone_created FROM change WHERE kind = 'rrset' AND zone = ?1 AND view = ?2
-				UNION ALL SELECT name, type, previous_version, previous, min(previous_version, zone_created) FROM change
-					WHERE kind = 'rrset' AND zone = ?1 AND view = ?2
-			)
-			SELECT name, type, max(version), value FROM past WHERE version <= ?3 AND zone_created >= ?4
-			GROUP BY name, type ORDER BY name, type`,
-			[]any{name, zone.View, at.bytes(), floor.bytes()},
-			func(scan func(...any) error) error {
-				item := Item{Key: Key{Kind: KindRRset, Zone: zone.Zone, View: zone.View}}
-				var b []byte
-				if err := scan(nameColumn{&item.Key.Name}, &item.Key.Type, &item.Version, &b); err != nil || b == nil {
-					return err
-				}
-				v, err := s.decode(item.Key, b)
-				item.Value = v
-				sets = append(sets, item)
-				return err
-			})
-		for start := 0; start < len(sets); { // each name
-			var states []setState
-			for _, item := range sets[start:] {
-				if item.Key.Name != sets[start].Key.Name {
-					break
-				}
-				states = append(states, setState{key: item.Key, version: item.Version})
-			}
-			cname, others := newestOf(states)
-			for i := range states {
-				item := &sets[start+i]
-				item.Active = wins(item.Key, cname, others) && item.Value.Rejected == nil
-			}
-			start += len(states)
+		var past []pastSet
+		value, past, err = s.zoneAt(t, zone, at, nil)
+		for _, set := range past {
+			set.Active = set.wins && set.Value.Rejected == nil
+			sets = append(sets, set.Item)
 		}
 		return err
 	})
 	if err != nil {
 		return Value{}, nil, err
+	}
+	return value, sets, nil
+}
+
+// pastSet is a set of a zone at some version. Its Item.Active is not filled.
+type pastSet struct {
+	Item
+	wins bool // see the function wins
+}
+
+// zoneAt is ZoneAt, for the sets of one name only when there is one.
+func (s *Store) zoneAt(t *txn, zone Key, at Version, only *dns.Name) (value Value, sets []pastSet, err error) {
+	name := nameKey(zone.Zone)
+	// Of the zone: its last creation and its last deletion until then, and its newest value that
+	// is not void.
+	var data []byte
+	var created, floor Version
+	_, err = t.get(`
+		WITH past (version, op) AS (
+			SELECT version, op FROM change WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+			UNION ALL SELECT created, 'create' FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+			UNION ALL SELECT floor, 'delete' FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+			UNION ALL SELECT dropped, 'delete' FROM dropped_rrset WHERE zone = ?1 AND view = ?2
+		)
+		SELECT coalesce((SELECT max(version) FROM past WHERE version <= ?3 AND op IN ('create', 'recreate')), zeroblob(16)),
+			coalesce((SELECT max(version) FROM past WHERE version <= ?3 AND op IN ('delete', 'recreate')), zeroblob(16))`,
+		[]any{name, zone.View, at.bytes()}, &created, &floor)
+	if err != nil {
+		return Value{}, nil, err
+	}
+	// The creation that a previous value was made under is not known, but it is not newer than the
+	// value, nor than the one of the change that replaced it.
+	_, err = t.get(`
+		WITH past (version, value, zone_created) AS (
+			SELECT version, value, zone_created FROM change WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+			UNION ALL SELECT previous_version, previous, min(previous_version, zone_created) FROM change
+				WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+			UNION ALL SELECT version, value, zone_created FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
+		)
+		SELECT value FROM past WHERE version <= ?3 AND zone_created >= ?4 AND value IS NOT NULL ORDER BY version DESC LIMIT 1`,
+		[]any{name, zone.View, at.bytes(), floor.bytes()}, &data)
+	if err != nil {
+		return Value{}, nil, err
+	}
+	// A zone that exists and was never deleted may be older than the history.
+	if data == nil || created.Less(floor) {
+		return Value{}, nil, fmt.Errorf("%s: %w", zone, ErrNotFound)
+	}
+	value = Value{Data: data}
+
+	// The same for each set.
+	args := []any{name, zone.View, at.bytes(), floor.bytes()}
+	one := ""
+	if only != nil {
+		one = " AND name = ?5"
+		args = append(args, nameKey(*only))
+	}
+	err = t.each(`
+		WITH past (name, type, version, value, zone_created) AS (
+			SELECT name, type, version, value, zone_created FROM rrset WHERE zone = ?1 AND view = ?2`+one+`
+			UNION ALL SELECT name, type, version, value, zone_created FROM dropped_rrset WHERE zone = ?1 AND view = ?2`+one+`
+			UNION ALL SELECT name, type, version, value, zone_created FROM change WHERE kind = 'rrset' AND zone = ?1 AND view = ?2`+one+`
+			UNION ALL SELECT name, type, previous_version, previous, min(previous_version, zone_created) FROM change
+				WHERE kind = 'rrset' AND zone = ?1 AND view = ?2`+one+`
+		)
+		SELECT name, type, max(version), value FROM past WHERE version <= ?3 AND zone_created >= ?4
+		GROUP BY name, type ORDER BY name, type`,
+		args, func(scan func(...any) error) error {
+			item := Item{Key: Key{Kind: KindRRset, Zone: zone.Zone, View: zone.View}}
+			var b []byte
+			if err := scan(nameColumn{&item.Key.Name}, &item.Key.Type, &item.Version, &b); err != nil || b == nil {
+				return err
+			}
+			v, err := s.decode(item.Key, b)
+			item.Value = v
+			sets = append(sets, pastSet{Item: item})
+			return err
+		})
+	if err != nil {
+		return Value{}, nil, err
+	}
+	for start := 0; start < len(sets); { // each name
+		var states []setState
+		for _, set := range sets[start:] {
+			if set.Key.Name != sets[start].Key.Name {
+				break
+			}
+			states = append(states, setState{key: set.Key, version: set.Version})
+		}
+		cname, others := newestOf(states)
+		for i := range states {
+			sets[start+i].wins = wins(states[i].key, cname, others)
+		}
+		start += len(states)
 	}
 	return value, sets, nil
 }

@@ -210,22 +210,101 @@ of the group may not be within reach:
 Edits of the zone are accepted, with a warning. The way out is to update the program of this server. Writing the set over
 also works, but it replaces the set in every server.
 
+### Signatures before the answers
+
+A zone with DNSSEC keys is signed before it takes the place of the one in memory. No query sees a zone half signed, and
+an edit is confirmed only once its signatures are in the answers. The server does not sign zones yet: a later version
+will use this step.
+
+When the zones of an edit cannot be signed within 10 seconds, the edit is refused with `the zone could not be signed`,
+and neither the database nor the memory changes. Two cases go in all the same, with the failure in the result:
+
+- a batch of another server, because all of them have to come to the same data;
+- an edit of a zone that already could not be signed before, because the edit may be what repairs it.
+
+The answers then go on with the zone as it was last signed or, if it never was, without signatures. The next edit of the
+zone signs it whole.
+
+## DNSSEC state
+
+The store keeps the keys of each zone, what was last confirmed of the DS of each key at the registrar, what the
+administrator wants, and the kind of denial of existence. The state comes from all of them, and is the same in every
+server that has the same batches. A zone that has keys is signed, whatever the state.
+
+| State | Next step |
+|---|---|
+| `unsigned` | none: the zone has no keys |
+| `awaiting_ds` | `publish_ds`: publish the DS at the registrar |
+| `active` | none |
+| `rolling` | `replace_ds`: replace the DS of the old key; then `wait_ds_ttl` |
+| `disabling` | `remove_ds`: remove the DS at the registrar; then `wait_ds_ttl` |
+
+The state says from when each step may be taken: once the resolvers have forgotten what the zone answered before the new
+key, or, in `wait_ds_ttl`, the old DS. Without another value, a DS counts as forgotten after 24 hours. The store keeps
+the instants, and does not take the steps by itself.
+
+Two steps taken at the same time in different servers leave one of the states above, the same in all of them:
+
+| In one server | In another one | What stays |
+|---|---|---|
+| enable | enable | both keys sign; the newest one is the one of the zone, and the other one is spare |
+| change the key | change the key | the same, over the key whose DS is published |
+| change the key | disable | what was asked for last; the key whose DS is published stays |
+| confirm the new DS | cancel the change of key, or disable | the confirmation counts, whichever came first: the key whose DS is published is not deleted |
+| confirm that the DS was removed | cancel the end of DNSSEC | the zone stays signed, and waits for its DS again |
+| choose NSEC or NSEC3 | anything else | both |
+
+A spare key is one that is not wanted and whose DS nobody confirmed. It is kept, and is deleted at the end of the next
+change. Keys are deleted only at the end of a wait, after the DS was confirmed to be out, or when they are spare. A zone
+has at most 10 keys: a change of key is refused above that.
+
+A confirmation is refused while the [private part](#private-parts-on-the-way) of a key that it concerns is on the way,
+unless the administrator says that no server has it any more.
+
 ## History
 
 The batches kept are the history: who made each change, where from, when, the value before and the one after. A change
 that lost to one made elsewhere at the same time is marked, also when that one is the deletion, or the new creation, of
 its zone or account. The deletion of a zone says what was the newest change of its content (the zone itself, its sets of
-records and its DNSSEC keys) that its server knew, and the content that is newer than that is marked. An older change
+records, its DNSSEC keys and their state) that its server knew, and the content that is newer than that is marked. An older change
 that had not reached that server either is not: the history cannot tell it from the ones that it knew. Nor can it for
 TSIG keys and permissions, which are not content and so have no such mark: if a zone was deleted while other servers
 were apart, look in the history for the ones made in them. They are marked when the zone or the account that they were
-made in was created without that server knowing of it, or deleted before. Restoring is a new change with an old value,
-so the history is never rewritten. The sets of a deleted zone are kept too, to show or restore the zone as it was.
+made in was created without that server knowing of it, or deleted before. [Restoring](#restoring) is a new change with
+an old value, so the history is never rewritten. The sets of a deleted zone are kept too, to show or restore the zone as
+it was.
 
 Keys, hashes of passwords and tokens, and e-mail addresses are never in the history, not even encrypted: they are only
 in the item, encrypted with the master key, and go away with it. They cannot be restored from the history.
 
 Nothing is removed from the history yet: the periods of retention will be applied by a later version.
+
+### Restoring
+
+The records of a zone can be restored from the history: one set of a batch, all the ones that a batch changed, or the
+whole zone as it was at an instant. Of a batch, the values are the ones from before it or, for what lost to another
+change, the ones that it wrote. The result is one new batch, checked as any other edit, and restoring that batch in turn
+undoes it.
+
+- **A preview comes first.** It does the same and then undoes it: it says what would change, and what is wrong with it.
+  The restoration is refused if anything of the zone changed since the preview, so that nobody writes what nobody saw.
+- **Changes made after the batch are lost.** The preview has the sets that changed after it. The restoration of an
+  instant takes away everything that came later.
+- **Only records come back,** as the zone had them in its answers. Keys, secrets, permissions and settings stay as they
+  are now, and the result lists them, with the sets that were [inactive](#changes-versions-and-batches) then.
+- **A deleted zone has to be created again first.** Then restore the batch that deleted it, or an instant before it.
+  Its DNSSEC keys do not come back: if the DS is still at the registrar, remove it there before the zone answers.
+- **It has to fit one batch.** Above 1000 sets or 1 MB nothing is written, and the error says how many sets there are:
+
+  ```
+  the restoration would change 1200 sets of records: a batch has at most 1000 items; restore smaller parts, such as one
+  batch at a time
+  ```
+
+- **A state with problems does not come back.** Simultaneous edits of different servers may have left the zone with
+  [problems](#problems-of-a-zone) that no edit may make: the restoration is refused, with the reason for each item.
+
+Any other edit can have a preview too.
 
 ## One process per data folder
 

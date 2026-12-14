@@ -1,0 +1,790 @@
+package store
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+)
+
+var testZoneKey = ZoneKey(name(testZone))
+
+// dnssec returns the state of the test zone, after checking that the database gives the same.
+func (s *server) dnssec(t *testing.T) DNSSEC {
+	t.Helper()
+	d, err := s.DNSSEC(testZoneKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.checkZones(t)
+	return d
+}
+
+// tryStep takes a step over the state as it is now, with a key made for it, and with what change does to it.
+func (s *server) tryStep(t *testing.T, action DNSSECAction, change func(*DNSSECChange)) (Result, error) {
+	t.Helper()
+	d, err := s.DNSSEC(testZoneKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := DNSSECChange{Author: "ana", Source: SourceWeb, Zone: testZoneKey, Base: d.Version, Action: action}
+	switch action {
+	case EnableDNSSEC, RollDNSSECKey:
+		text := fmt.Sprintf("%v %d", s.ServerID(), queryInt(t, s.Store, "SELECT count(*) FROM batch"))
+		c.NewKey = NewDNSSECKey{Algorithm: 13, PublicKey: []byte("public " + text), Private: Private("private " + text)}
+	case SetDenial:
+		c.Denial = DenialNSEC
+	}
+	if change != nil {
+		change(&c)
+	}
+	return s.ChangeDNSSEC(t.Context(), c)
+}
+
+func (s *server) step(t *testing.T, actions ...DNSSECAction) {
+	t.Helper()
+	for _, action := range actions {
+		if _, err := s.tryStep(t, action, nil); err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+	}
+}
+
+// stateText writes a state, with the keys numbered in the order in which they were made.
+func stateText(d DNSSEC) string {
+	made := slices.SortedFunc(slices.Values(d.Keys), func(a, b DNSSECKey) int { return strings.Compare(a.ID, b.ID) })
+	out := string(d.State)
+	if d.Step != StepNone {
+		out += " " + string(d.Step)
+	}
+	if d.Denial != "" {
+		out += " " + string(d.Denial)
+	}
+	for i, k := range made {
+		out += fmt.Sprintf("; %d %s", i+1, k.Role)
+		if k.DS.State != "" {
+			out += " " + string(k.DS.State)
+		}
+	}
+	return out
+}
+
+func (s *server) expectState(t *testing.T, what, want string) {
+	t.Helper()
+	expect(t, what, stateText(s.dnssec(t)), want)
+}
+
+var allActions = []DNSSECAction{EnableDNSSEC, ConfirmDS, RollDNSSECKey, CancelDNSSEC, DisableDNSSEC, ConfirmDSRemoved, SetDenial, FinishDNSSEC}
+
+func (d *DNSSEC) allowed() (out []DNSSECAction) {
+	for _, action := range allActions {
+		if d.Allows(action) {
+			out = append(out, action)
+		}
+	}
+	return out
+}
+
+// The whole process of specs/006, with the instants that each step waits for.
+func TestDNSSECProcess(t *testing.T) {
+	s := newServer(t)
+	s.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))...)
+	at := testStart.Add
+	const day, hour = 24 * time.Hour, time.Hour
+	for i, test := range []struct {
+		action    DNSSECAction
+		change    func(*DNSSECChange)
+		want      string
+		notBefore time.Time
+		allowed   string
+	}{
+		{EnableDNSSEC, func(c *DNSSECChange) { c.At = at(0) }, "awaiting_ds publish_ds nsec3; 1 active", at(300 * time.Second), "[confirm-ds disable set-denial]"},
+		{SetDenial, nil, "awaiting_ds publish_ds nsec; 1 active", at(300 * time.Second), "[confirm-ds disable set-denial]"},
+		{ConfirmDS, nil, "active nsec; 1 active published", time.Time{}, "[roll-key disable set-denial]"},
+		{RollDNSSECKey, func(c *DNSSECChange) { c.At, c.ZoneTTL = at(hour), 7200 }, "rolling replace_ds nsec; 1 outgoing published; 2 incoming", at(3 * hour), "[confirm-ds cancel]"},
+		{CancelDNSSEC, func(c *DNSSECChange) { c.At = at(2 * hour) }, "active nsec; 1 active published; 2 spare", time.Time{}, "[roll-key disable set-denial finish]"},
+		{FinishDNSSEC, nil, "active nsec; 1 active published", time.Time{}, "[roll-key disable set-denial]"},
+		{RollDNSSECKey, func(c *DNSSECChange) { c.At = at(0) }, "rolling replace_ds nsec; 1 outgoing published; 2 incoming", at(300 * time.Second), "[confirm-ds cancel]"},
+		{ConfirmDS, func(c *DNSSECChange) { c.At, c.DSTTL = at(hour), 3600 }, "rolling wait_ds_ttl nsec; 1 outgoing removed; 2 incoming published", at(2 * hour), "[finish]"},
+		{FinishDNSSEC, nil, "active nsec; 1 active published", time.Time{}, "[roll-key disable set-denial]"},
+		{DisableDNSSEC, nil, "disabling remove_ds nsec; 1 active published", time.Time{}, "[cancel confirm-ds-removed]"},
+		{CancelDNSSEC, nil, "active nsec; 1 active published", time.Time{}, "[roll-key disable set-denial]"},
+		{DisableDNSSEC, nil, "disabling remove_ds nsec; 1 active published", time.Time{}, "[cancel confirm-ds-removed]"},
+		{ConfirmDSRemoved, func(c *DNSSECChange) { c.At = at(hour) }, "disabling wait_ds_ttl nsec; 1 active removed", at(day + hour), "[finish]"},
+		{FinishDNSSEC, nil, "unsigned", time.Time{}, "[enable]"},
+		{EnableDNSSEC, func(c *DNSSECChange) { c.At, c.Denial = at(0), DenialNSEC }, "awaiting_ds publish_ds nsec; 1 active", at(300 * time.Second), "[confirm-ds disable set-denial]"},
+		{DisableDNSSEC, nil, "disabling remove_ds nsec; 1 active", time.Time{}, "[cancel confirm-ds-removed]"},
+	} {
+		what := fmt.Sprintf("step %d, %s", i+1, test.action)
+		before := s.dnssec(t)
+		r, err := s.after(time.Second).tryStep(t, test.action, test.change)
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		d := s.dnssec(t)
+		s.expectState(t, what, test.want)
+		if !d.NotBefore.Equal(test.notBefore) {
+			t.Errorf("%s: not before %v, want %v", what, d.NotBefore, test.notBefore)
+		}
+		expect(t, what+": allowed", fmt.Sprint(d.allowed()), test.allowed)
+		if d.Version != r.Version || !before.Version.Less(d.Version) {
+			t.Errorf("%s: version %v after %v, in batch %v", what, d.Version, before.Version, r.Version)
+		}
+		// What does not apply is refused, whatever it is, and so is what was asked for over the state before.
+		s.unchanged(t, what, func() {
+			for _, action := range append(slices.Clone(allActions), "other") {
+				if d.Allows(action) {
+					continue
+				}
+				if _, err := s.tryStep(t, action, nil); !errors.Is(err, ErrDNSSECState) || !strings.Contains(err.Error(), string(d.State)) {
+					t.Errorf("%s, then %s: %v", what, action, err)
+				}
+			}
+			_, err := s.tryStep(t, d.allowed()[0], func(c *DNSSECChange) { c.Base = before.Version })
+			var conflict *ConflictError
+			if !errors.As(err, &conflict) || conflict.Items[0].Index != -1 || conflict.Items[0].Key != testZoneKey || conflict.Items[0].Current.Newest != r.Version {
+				t.Errorf("%s: over the state before: %v", what, err)
+			}
+		})
+		for _, k := range d.Keys {
+			private, err := s.Private(t.Context(), k.Item(testZoneKey))
+			if err != nil || "private"+strings.TrimPrefix(string(k.PublicKey), "public") != string(private.Reveal()) || k.Algorithm != 13 {
+				t.Errorf("%s: key %s lost a part of it: %v", what, k.ID, err)
+			}
+		}
+	}
+	// The state is not only in memory.
+	dir := s.dir.path
+	want := s.dnssec(t)
+	closeTest(t, s.Store)
+	again, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTest(t, again)
+	if got, err := again.DNSSEC(testZoneKey); err != nil || stateText(got) != stateText(want) || got.Version != want.Version || !got.Since.Equal(want.Since) {
+		t.Errorf("after a restart: %s, %v", stateText(got), err)
+	}
+}
+
+func TestDNSSECRefused(t *testing.T) {
+	s := newServer(t)
+	s.commit(t, newZone(testZone)...)
+	if _, err := s.DNSSEC(ZoneKey(name("other.test."))); !errors.Is(err, ErrNotFound) {
+		t.Errorf("state of a zone that does not exist: %v", err)
+	}
+	key := func(change func(*NewDNSSECKey)) func(*DNSSECChange) {
+		return func(c *DNSSECChange) { change(&c.NewKey) }
+	}
+	s.unchanged(t, "a wrong step", func() {
+		for what, test := range map[string]struct {
+			change func(*DNSSECChange)
+			want   error
+		}{
+			"another zone":       {func(c *DNSSECChange) { c.Zone = ZoneKey(name("other.test.")) }, ErrNotFound},
+			"not a zone":         {func(c *DNSSECChange) { c.Zone.Kind = KindServer }, ErrKind},
+			"without a key":      {func(c *DNSSECChange) { c.NewKey = NewDNSSECKey{} }, ErrDNSSECAction},
+			"without private":    {key(func(k *NewDNSSECKey) { k.Private = nil }), ErrDNSSECAction},
+			"without public":     {key(func(k *NewDNSSECKey) { k.PublicKey = nil }), ErrDNSSECAction},
+			"without algorithm":  {key(func(k *NewDNSSECKey) { k.Algorithm = 0 }), ErrDNSSECAction},
+			"of another denial":  {func(c *DNSSECChange) { c.Denial = "other" }, ErrDNSSECAction},
+			"of another source":  {func(c *DNSSECChange) { c.Source = "other" }, ErrText},
+			"without an author":  {func(c *DNSSECChange) { c.Author = "" }, ErrText},
+			"a key far too long": {key(func(k *NewDNSSECKey) { k.PublicKey = make([]byte, MaxItemSize) }), ErrItemSize},
+		} {
+			if _, err := s.tryStep(t, EnableDNSSEC, test.change); !errors.Is(err, test.want) || strings.Contains(err.Error(), "private ") {
+				t.Errorf("%s: %v, want %v", what, err, test.want)
+			}
+		}
+	})
+	s.step(t, EnableDNSSEC, ConfirmDS)
+	for range MaxDNSSECKeys - 1 {
+		s.step(t, RollDNSSECKey, CancelDNSSEC)
+	}
+	if _, err := s.tryStep(t, RollDNSSECKey, nil); !errors.Is(err, ErrTooManyKeys) {
+		t.Errorf("one key more than the limit: %v", err)
+	}
+	s.step(t, FinishDNSSEC, RollDNSSECKey, ConfirmDS, FinishDNSSEC, DisableDNSSEC, ConfirmDSRemoved)
+	closeTest(t, s.Store)
+	if _, err := s.tryStep(t, FinishDNSSEC, nil); !errors.Is(err, ErrClosed) {
+		t.Errorf("closed: %v", err)
+	}
+}
+
+// allBatchesOf returns the batches that each server made.
+func allBatchesOf(t *testing.T, servers ...*server) (all []Batch) {
+	t.Helper()
+	for _, s := range servers {
+		made, err := s.Batches(t.Context(), s.ServerID(), 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, made...)
+	}
+	return all
+}
+
+// passed returns the batches of other servers as this one passes them on.
+func (s *server) passed(t *testing.T, origins ...*server) (all []Batch) {
+	t.Helper()
+	for _, from := range origins {
+		batches, err := s.Batches(t.Context(), from.ServerID(), 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, batches...)
+	}
+	return all
+}
+
+// checkPublished fails unless the keys whose DS is at the registrar, if what was confirmed last is right, are
+// there, whole.
+func (s *server) checkPublished(t *testing.T, what string, at map[string]bool) {
+	t.Helper()
+	d := s.dnssec(t)
+	for id := range at {
+		i := slices.IndexFunc(d.Keys, func(k DNSSECKey) bool { return k.ID == id })
+		if i < 0 {
+			t.Errorf("%s: the key %s was deleted, and its DS is at the registrar: %s", what, id, stateText(d))
+			continue
+		}
+		if k := d.Keys[i]; k.Role == KeySpare || !k.published() || k.PrivateMissing {
+			t.Errorf("%s: the key %s is %s, and its DS is at the registrar: %s", what, id, k.Role, stateText(d))
+		}
+	}
+}
+
+// registrar returns what is at the registrar after a step that says the truth, given what was there. Nil means
+// that the step does not say.
+func registrar(d DNSSEC, action DNSSECAction) map[string]bool {
+	switch action {
+	case ConfirmDS:
+		return map[string]bool{d.Keys[0].ID: true}
+	case ConfirmDSRemoved:
+		return map[string]bool{}
+	}
+	return nil
+}
+
+// Criterion of the task: from every state, every two steps taken at the same time in two servers leave the
+// same, in every order of arrival, and a state that goes on. The table says which one, and the test fails if
+// a pair is not in it.
+func TestSimultaneousDNSSEC(t *testing.T) {
+	var (
+		toAwaiting = []DNSSECAction{EnableDNSSEC}
+		toActive   = []DNSSECAction{EnableDNSSEC, ConfirmDS}
+		toSpare    = append(slices.Clone(toActive), RollDNSSECKey, CancelDNSSEC)
+		toRolling  = append(slices.Clone(toActive), RollDNSSECKey)
+		toRollWait = append(slices.Clone(toRolling), ConfirmDS)
+		toDisable  = append(slices.Clone(toActive), DisableDNSSEC)
+		toWait     = append(slices.Clone(toDisable), ConfirmDSRemoved)
+	)
+	fresh := newServer(t)
+	orders := 0
+	for _, from := range []struct {
+		name  string
+		steps []DNSSECAction
+		// want has the state after two steps, the second one with the newer version. With one name only, both
+		// orders leave the same.
+		want map[string]string
+	}{
+		{"unsigned", nil, map[string]string{
+			"enable + enable": "awaiting_ds publish_ds nsec3; 1 spare; 2 active",
+		}},
+		{"awaiting_ds", toAwaiting, map[string]string{
+			"confirm-ds + confirm-ds": "active nsec3; 1 active published",
+			"confirm-ds + disable":    "disabling remove_ds nsec3; 1 active published",
+			"confirm-ds + set-denial": "active nsec; 1 active published",
+			"disable + disable":       "disabling remove_ds nsec3; 1 active",
+			"disable + set-denial":    "disabling remove_ds nsec; 1 active",
+			"set-denial + set-denial": "awaiting_ds publish_ds nsec; 1 active",
+		}},
+		{"active", toActive, map[string]string{
+			"roll-key + roll-key":     "rolling replace_ds nsec3; 1 outgoing published; 2 spare; 3 incoming",
+			"roll-key > disable":      "disabling remove_ds nsec3; 1 active published; 2 spare",
+			"disable > roll-key":      "rolling replace_ds nsec3; 1 outgoing published; 2 incoming",
+			"roll-key + set-denial":   "rolling replace_ds nsec; 1 outgoing published; 2 incoming",
+			"disable + disable":       "disabling remove_ds nsec3; 1 active published",
+			"disable + set-denial":    "disabling remove_ds nsec; 1 active published",
+			"set-denial + set-denial": "active nsec; 1 active published",
+		}},
+		{"active, with a spare key", toSpare, map[string]string{
+			"roll-key + roll-key":     "rolling replace_ds nsec3; 1 outgoing published; 2 spare; 3 spare; 4 incoming",
+			"roll-key > disable":      "disabling remove_ds nsec3; 1 active published; 2 spare; 3 spare",
+			"disable > roll-key":      "rolling replace_ds nsec3; 1 outgoing published; 2 spare; 3 incoming",
+			"roll-key + set-denial":   "rolling replace_ds nsec; 1 outgoing published; 2 spare; 3 incoming",
+			"disable + disable":       "disabling remove_ds nsec3; 1 active published; 2 spare",
+			"disable + set-denial":    "disabling remove_ds nsec; 1 active published; 2 spare",
+			"set-denial + set-denial": "active nsec; 1 active published; 2 spare",
+			"roll-key + finish":       "rolling replace_ds nsec3; 1 outgoing published; 2 incoming",
+			"disable + finish":        "disabling remove_ds nsec3; 1 active published",
+			"set-denial + finish":     "active nsec; 1 active published",
+			"finish + finish":         "active nsec3; 1 active published",
+		}},
+		{"rolling", toRolling, map[string]string{
+			"confirm-ds + confirm-ds": "rolling wait_ds_ttl nsec3; 1 outgoing removed; 2 incoming published",
+			"confirm-ds + cancel":     "rolling wait_ds_ttl nsec3; 1 outgoing removed; 2 incoming published",
+			"cancel + cancel":         "active nsec3; 1 active published; 2 spare",
+		}},
+		{"rolling, new DS confirmed", toRollWait, map[string]string{
+			"finish + finish": "active nsec3; 1 active published",
+		}},
+		{"disabling", toDisable, map[string]string{
+			"cancel + cancel":                         "active nsec3; 1 active published",
+			"cancel + confirm-ds-removed":             "awaiting_ds publish_ds nsec3; 1 active removed",
+			"confirm-ds-removed + confirm-ds-removed": "disabling wait_ds_ttl nsec3; 1 active removed",
+		}},
+		{"disabling, DS removed", toWait, map[string]string{
+			"finish + finish": "unsigned",
+		}},
+	} {
+		t.Run(from.name, func(t *testing.T) {
+			a := newServer(t)
+			a.commit(t, newZone(testZone)...)
+			a.after(time.Second).step(t, from.steps...)
+			start, d := allBatchesOf(t, a), a.dnssec(t)
+			used := map[string]bool{}
+			for _, first := range d.allowed() {
+				for _, second := range d.allowed() {
+					what := string(first) + " > " + string(second)
+					want, found := from.want[what]
+					for _, both := range []string{string(first) + " + " + string(second), string(second) + " + " + string(first)} {
+						if !found {
+							if want, found = from.want[both]; found {
+								what = both
+							}
+						}
+					}
+					if !found {
+						t.Errorf("%s at the same time as %s: not in the table", second, first)
+						continue
+					}
+					used[what] = true
+					b, c := newServer(t), newServer(t)
+					b.receive(t, start...)
+					c.receive(t, start...)
+					b.after(time.Minute).step(t, first)
+					c.after(2*time.Minute).step(t, second)
+					at := registrar(d, first)
+					if later := registrar(d, second); later != nil {
+						at = later
+					}
+					all := slices.Concat(start, allBatchesOf(t, b, c))
+					b.pull(t, c)
+					c.pull(t, b)
+					b.expectState(t, string(first)+", then "+string(second), want)
+					c.checkPublished(t, what, at)
+					dump := b.dumped(t)
+					if diff := difference(state(dump), expected(t, all, maxReserve)); diff != "" {
+						t.Errorf("%s against the rules: %s", what, diff)
+					}
+					if diff := difference(c.dumped(t), dump); diff != "" {
+						t.Errorf("%s: the servers are not the same: %s", what, diff)
+					}
+					// The two batches among themselves and with the last ones before them, in every order.
+					common := max(0, len(start)-2)
+					permutations(slices.Clone(all[common:]), func(order []Batch) {
+						orders++
+						fresh.checkOrder(t, append(slices.Clone(all[:common]), order...), dump)
+					})
+				}
+			}
+			for what := range from.want {
+				if !used[what] {
+					t.Errorf("%s is in the table, and does not happen", what)
+				}
+			}
+		})
+	}
+	t.Logf("%d orders", orders)
+}
+
+// Servers that worked apart, with more than one step each, never lose the key whose DS is at the registrar, as
+// long as keys are only deleted by who has received everything: what FinishDNSSEC asks for.
+func TestDNSSECApart(t *testing.T) {
+	groups, steps := 12, 60
+	if raceEnabled {
+		groups, steps = 2, 30
+	}
+	seed := newSeed(t)
+	taken := map[DNSSECAction]int{}
+	reached := map[string]int{}
+	for g := range groups {
+		random := sequence{seed: seed + uint64(g)}
+		servers := []*server{newServer(t), newServer(t), newServer(t)}
+		servers[0].commit(t, newZone(testZone)...)
+		at := map[string]bool{} // the registrar
+		sync := func() {
+			for range 2 {
+				for _, s := range servers {
+					s.pull(t, servers...)
+				}
+			}
+		}
+		sync()
+		for n := range steps {
+			for _, s := range servers { // the clocks are right
+				s.after(time.Second)
+			}
+			s := servers[random.below(len(servers))]
+			switch random.below(8) {
+			case 0:
+				s.pull(t, servers[random.below(len(servers))])
+				continue
+			case 1:
+				sync()
+				want := s.dumped(t)
+				for _, other := range servers {
+					if diff := difference(other.dumped(t), want); diff != "" {
+						t.Fatalf("the servers are not the same: %s", diff)
+					}
+					other.checkPublished(t, fmt.Sprintf("group %d, step %d", g, n), at)
+				}
+				if d := s.dnssec(t); d.Allows(FinishDNSSEC) {
+					s.step(t, FinishDNSSEC)
+					taken[FinishDNSSEC]++
+					s.checkPublished(t, fmt.Sprintf("group %d, step %d, after finish", g, n), at)
+					sync()
+				}
+				continue
+			}
+			d := s.dnssec(t)
+			reached[fmt.Sprint(d.State, " ", d.Step)]++
+			actions := slices.DeleteFunc(d.allowed(), func(a DNSSECAction) bool { return a == FinishDNSSEC })
+			if len(actions) == 0 {
+				continue
+			}
+			action := actions[random.below(len(actions))]
+			if _, err := s.tryStep(t, action, nil); errors.Is(err, ErrTooManyKeys) {
+				continue
+			} else if err != nil {
+				t.Fatalf("%s: %v", action, err)
+			}
+			taken[action]++
+			if now := registrar(d, action); now != nil {
+				at = now
+			}
+		}
+	}
+	t.Logf("steps taken: %v; states: %v", taken, reached)
+	for _, action := range allActions {
+		if taken[action] == 0 && !raceEnabled {
+			t.Errorf("%s was never taken", action)
+		}
+	}
+}
+
+// The newest confirmation counts whole: it says that the DS of one key is there, and the ones of all the others
+// are not, also when that is what was known before.
+func TestNewestConfirmationCounts(t *testing.T) {
+	a, b, c := newServer(t), newServer(t), newServer(t)
+	a.commit(t, newZone(testZone)...)
+	a.step(t, EnableDNSSEC)
+	b.pull(t, a)
+	c.pull(t, a)
+	// B changes the key and deletes the old one, and C, which knows of nothing, says later that the DS of that one
+	// is there.
+	b.after(time.Minute).step(t, ConfirmDS, RollDNSSECKey, ConfirmDS, FinishDNSSEC)
+	second := b.dnssec(t).Keys[0].ID
+	c.after(2*time.Minute).step(t, ConfirmDS)
+	a.pull(t, b, c)
+	a.expectState(t, "two confirmed keys", "rolling replace_ds nsec3; 1 outgoing published; 2 incoming published")
+	// B says that the DS was removed, and later A, without knowing it, that the one of the second key is there.
+	b.after(2*time.Minute).step(t, DisableDNSSEC, ConfirmDSRemoved)
+	a.after(time.Hour).step(t, ConfirmDS)
+	a.pull(t, b)
+	b.pull(t, a, c)
+	for _, s := range []*server{a, b} {
+		s.expectState(t, "after both", "disabling remove_ds nsec3; 1 outgoing removed; 2 active published")
+		s.checkPublished(t, "after both", map[string]bool{second: true})
+	}
+
+	// Also the spare keys: whoever made the change that lost may have published their DS.
+	s := newServer(t)
+	s.commit(t, newZone(testZone)...)
+	s.step(t, EnableDNSSEC, ConfirmDS, RollDNSSECKey, CancelDNSSEC, RollDNSSECKey, ConfirmDS)
+	s.expectState(t, "with a spare key", "rolling wait_ds_ttl nsec3; 1 outgoing removed; 2 outgoing removed; 3 incoming published")
+	s.step(t, FinishDNSSEC)
+	s.expectState(t, "with a spare key, at the end", "active nsec3; 1 active published")
+}
+
+// Every combination of up to three keys and of a plan, also the ones that no server of this version makes,
+// gives a state where nothing that is deleted may still be needed, and from which an administrator gets to the
+// two ends.
+func TestEveryDNSSECState(t *testing.T) {
+	facts := []DSFact{{}, {State: DSPublished, At: testStart}, {State: DSPublished, At: testStart.Add(time.Hour)}, {State: DSRemoved, At: testStart, TTL: 60}, {State: "other"}}
+	ids := []string{"a", "b", "c"}
+	count := 0
+	for n := range len(ids) + 1 {
+		combinations := 1
+		for range n {
+			combinations *= len(facts)
+		}
+		for combination := range combinations {
+			for _, wanted := range []string{"", "a", "b", "c", "gone"} {
+				for _, disable := range []bool{false, true} {
+					d := DNSSEC{Denial: DenialNSEC3, plan: Version{Time: 1}, denial: Version{Time: 1}}
+					for i, rest := 0, combination; i < n; i, rest = i+1, rest/len(facts) {
+						d.Keys = append(d.Keys, DNSSECKey{ID: ids[i], Algorithm: 13, PublicKey: []byte{1}, Version: Version{Time: 1},
+							Created: testStart.Add(time.Duration(i%2) * time.Hour), DS: facts[rest%len(facts)]})
+					}
+					plan := planValue{Key: wanted, Disable: disable, At: testStart}
+					d.resolve(plan)
+					count++
+					checkState(t, d, plan)
+				}
+			}
+		}
+	}
+	t.Logf("%d states", count)
+}
+
+func checkState(t *testing.T, d DNSSEC, plan planValue) {
+	t.Helper()
+	what := fmt.Sprintf("%s, wanted %+v", stateText(d), plan)
+	if (d.State == DNSSECUnsigned) != (len(d.Keys) == 0) {
+		t.Errorf("%s: signed with %d keys", what, len(d.Keys))
+	}
+	if plan.Disable != (d.State == DNSSECDisabling) && len(d.Keys) > 0 {
+		t.Errorf("%s: not what the plan says", what)
+	}
+	anyPublished := slices.ContainsFunc(d.Keys, func(k DNSSECKey) bool { return k.published() })
+	for i, k := range d.Keys {
+		if i == 0 != (k.Role == KeyActive || k.Role == KeyIncoming) {
+			t.Errorf("%s: key %d is %s", what, i, k.Role)
+		}
+		if (k.Role == KeySpare) != (i > 0 && k.never()) {
+			t.Errorf("%s: key %s is %s", what, k.ID, k.Role)
+		}
+		if i == 0 && k.removed() && anyPublished {
+			t.Errorf("%s: the key of the zone has its DS out, and another one in", what)
+		}
+	}
+	if d.Allows(FinishDNSSEC) {
+		for _, item := range steps(t, d, FinishDNSSEC) {
+			i := slices.IndexFunc(d.Keys, func(k DNSSECKey) bool { return k.ID == item.Key.ID })
+			if !item.Value.IsZero() || i >= 0 && (d.Keys[i].published() || d.Keys[i].never() && d.State != DNSSECActive || i == 0 && !plan.Disable) {
+				t.Errorf("%s: finish takes the key %s", what, item.Key.ID)
+			}
+		}
+	}
+	for _, action := range d.allowed() {
+		if len(steps(t, d, action)) == 0 {
+			t.Errorf("%s: %s changes nothing", what, action)
+		}
+	}
+	// The way to each end, always with the step that is asked for.
+	for _, end := range []DNSSECState{DNSSECActive, DNSSECUnsigned} {
+		for now, n := d, 0; now.State != end || end == DNSSECActive && now.Allows(FinishDNSSEC); n++ {
+			if n > 8 {
+				t.Errorf("%s: no way to %s, now %s", what, end, stateText(now))
+				break
+			}
+			var action DNSSECAction
+			for _, a := range []DNSSECAction{FinishDNSSEC, map[bool]DNSSECAction{true: DisableDNSSEC, false: CancelDNSSEC}[end == DNSSECUnsigned], ConfirmDS, ConfirmDSRemoved, EnableDNSSEC} {
+				if now.Allows(a) {
+					action = a
+					break
+				}
+			}
+			now = taken(t, now, action)
+		}
+	}
+}
+
+func steps(t *testing.T, d DNSSEC, action DNSSECAction) []EditItem {
+	t.Helper()
+	d.Keys = slices.Clone(d.Keys)
+	items, err := d.edit(testZoneKey, DNSSECChange{Action: action, At: testStart.Add(2 * time.Hour), Denial: DenialNSEC,
+		NewKey: NewDNSSECKey{Algorithm: 13, PublicKey: []byte{2}, Private: Private("x")}}, "new")
+	if err != nil {
+		t.Fatalf("%s in %s: %v", action, stateText(d), err)
+	}
+	return items
+}
+
+// taken returns the state after a step, without a store.
+func taken(t *testing.T, d DNSSEC, action DNSSECAction) DNSSEC {
+	t.Helper()
+	next := DNSSEC{Denial: d.Denial, plan: d.plan, denial: d.denial}
+	plan := planValue{Disable: d.disable, At: d.Since}
+	if len(d.Keys) > 0 {
+		plan.Key = d.Keys[0].ID
+	}
+	keys := map[string]DNSSECKey{}
+	for _, k := range d.Keys {
+		keys[k.ID] = k
+	}
+	for _, item := range steps(t, d, action) {
+		switch {
+		case item.Key.Kind == KindDNSSECKey && item.Value.IsZero():
+			delete(keys, item.Key.ID)
+		case item.Key.Kind == KindDNSSECKey:
+			var v keyValue
+			if err := json.Unmarshal(item.Value.Data, &v); err != nil {
+				t.Fatal(err)
+			}
+			keys[item.Key.ID] = DNSSECKey{ID: item.Key.ID, Algorithm: v.Algorithm, PublicKey: v.PublicKey, Created: v.Created, DS: v.DS}
+		case item.Key.ID == dnssecPlan && !item.Value.IsZero():
+			plan = planValue{}
+			if err := json.Unmarshal(item.Value.Data, &plan); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(keys)) {
+		next.Keys = append(next.Keys, keys[id])
+	}
+	if next.Denial == "" {
+		next.Denial = DenialNSEC3
+	}
+	next.resolve(plan)
+	return next
+}
+
+// What a server of another version wrote, and this one cannot read, takes no key away.
+func TestDNSSECOfOtherVersion(t *testing.T) {
+	s := newServer(t)
+	s.commit(t, newZone(testZone)...)
+	s.step(t, EnableDNSSEC)
+	id := s.dnssec(t).Keys[0].ID
+	key := Key{Kind: KindDNSSECKey, Zone: name(testZone), ID: id}
+	plan, denial := key, key
+	plan.Kind, plan.ID = KindDNSSEC, dnssecPlan
+	denial.Kind, denial.ID = KindDNSSEC, dnssecDenial
+	s.commit(t, data(key, `{"ds":{"state":"moved"}}`, ""), data(plan, `{"key":1}`, ""), data(denial, `{"denial":"other"}`, ""),
+		data(Key{Kind: KindDNSSEC, Zone: name(testZone), ID: "later"}, `{}`, ""))
+	if d := s.dnssec(t); d.State != DNSSECActive || d.Denial != DenialNSEC3 || !d.Keys[0].published() {
+		t.Errorf("a DS that this version does not know: %s", stateText(d))
+	}
+	s.commit(t, data(key, `{"algorithm":"13"}`, ""))
+	if d := s.dnssec(t); d.State != DNSSECActive {
+		t.Errorf("a key that this version does not read: %s", stateText(d))
+	}
+	// Nor does a zone deleted, which takes all of it.
+	s.commit(t, data(testZoneKey, "", ""))
+	if _, err := s.DNSSEC(testZoneKey); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a deleted zone: %v", err)
+	}
+	s.commit(t, newZone(testZone)...)
+	s.expectState(t, "the zone created again", "unsigned")
+	if n := queryInt(t, s.Store, "SELECT count(*) FROM item WHERE kind LIKE 'dnssec%'"); n != 0 {
+		t.Errorf("%d items of DNSSEC of the old zone", n)
+	}
+}
+
+// A key whose private part is on the way stops the confirmations that would lose it, unless whoever asks says
+// that it is lost.
+func TestDNSSECLostPrivate(t *testing.T) {
+	a, b, c := newServer(t), newServer(t), newServer(t)
+	a.commit(t, newZone(testZone)...)
+	a.step(t, EnableDNSSEC, ConfirmDS, RollDNSSECKey)
+	b.pull(t, a)
+	b.after(time.Second).step(t, ConfirmDS)
+	b.step(t, FinishDNSSEC)
+	c.receive(t, b.passed(t, a)[:3]...) // the old key comes without its private part
+	c.receive(t, allBatchesOf(t, a)[3]) // and the new one with it
+	d := c.dnssec(t)
+	if d.Keys[0].PrivateMissing || !d.Keys[1].PrivateMissing {
+		t.Fatalf("keys of the case: %+v", d.Keys)
+	}
+	if _, err := c.tryStep(t, ConfirmDS, nil); !errors.Is(err, ErrPrivateMissing) {
+		t.Errorf("confirmed without the private part: %v", err)
+	}
+	if _, err := c.tryStep(t, ConfirmDS, func(c *DNSSECChange) { c.LostPrivate = true }); err != nil {
+		t.Errorf("confirmed, saying that it is lost: %v", err)
+	}
+	c.expectState(t, "with a private part lost", "rolling wait_ds_ttl nsec3; 1 outgoing removed; 2 incoming published")
+	if private, err := c.Private(t.Context(), d.Keys[0].Item(testZoneKey)); err != nil || len(private) == 0 {
+		t.Errorf("the other key lost its private part too: %v", err)
+	}
+}
+
+// Criterion of the task: the private part of a key only leaves the database through Store.Private, and
+// ZoneToSign.Private while the zone is signed. It is in no result, error, history, preview nor file.
+func TestDNSSECPrivateHidden(t *testing.T) {
+	const secret = "the-secret-of-the-key"
+	s := newServer(t)
+	first := s.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))...)
+	numbers := strings.Trim(fmt.Sprintf("%d", []byte(secret)), "[]")
+	seen := 0
+	hidden := func(what string, values ...any) {
+		t.Helper()
+		for _, v := range values {
+			texts := []string{fmt.Sprintf("%v", v), fmt.Sprintf("%+v", v), fmt.Sprintf("%#v", v), fmt.Sprintf("%s", v), fmt.Sprintf("%x", v)}
+			if written, err := json.Marshal(v); err == nil {
+				texts = append(texts, string(written))
+			}
+			for _, text := range texts {
+				seen++
+				for _, form := range []string{secret, fmt.Sprintf("%x", secret), numbers, base64.StdEncoding.EncodeToString([]byte(secret))} {
+					if strings.Contains(text, form) {
+						t.Errorf("%s: the private part is in a %T: %s", what, v, text)
+					}
+				}
+			}
+		}
+	}
+	signer := func(_ context.Context, z ZoneToSign) (*dns.Zone, error) {
+		hidden("what the signer gets", z)
+		private, err := z.Private(z.DNSSEC.Keys[0].ID)
+		if err != nil || string(private.Reveal()) != secret {
+			t.Errorf("private part for the signer: %v", err)
+		}
+		return z.Zone, nil
+	}
+	if _, err := s.SetSigner(t.Context(), signer); err != nil {
+		t.Fatal(err)
+	}
+	with := func(c *DNSSECChange) { c.NewKey.Private = Private(secret); hidden("what is asked for", *c) }
+	_, err := s.tryStep(t, EnableDNSSEC, func(c *DNSSECChange) { with(c); c.Base = Version{Time: 1} })
+	hidden("a conflict", err)
+	_, err = s.tryStep(t, EnableDNSSEC, func(c *DNSSECChange) { with(c); c.NewKey.PublicKey = make([]byte, MaxItemSize) })
+	hidden("a refusal", err)
+	enabled, err := s.tryStep(t, EnableDNSSEC, with)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(enabled.Changes, func(c Change) bool { return c.Key.Kind == KindDNSSECKey && c.PrivateOmitted }) {
+		t.Error("the result does not say that there is a private part")
+	}
+	confirmed, err := s.tryStep(t, ConfirmDS, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.commit(t, rr(testZone, "www", dns.TypeA, "192.0.2.2"))
+	d := s.dnssec(t)
+	if d.Keys[0].sealed != nil {
+		t.Error("the encrypted private part goes out with the state")
+	}
+	id := d.Keys[0].ID
+	d.Keys[0].ID = "changed by who asked"
+	if d = s.dnssec(t); d.Keys[0].ID != id {
+		t.Error("who asks for the state can change it")
+	}
+	history, err := s.History(t.Context(), HistoryQuery{Kinds: []Kind{KindZone, KindRRset, KindDNSSEC, KindDNSSECKey}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := s.PreviewRestore(t.Context(), Restore{Author: "ana", Source: SourceWeb, Zone: testZoneKey, Scope: RestoreInstant, Batch: first.Version})
+	if err != nil || len(preview.NotRestored) == 0 {
+		t.Fatal(preview.NotRestored, err)
+	}
+	done := s.restore(t, Restore{Scope: RestoreInstant, Batch: first.Version})
+	hidden("what is read", enabled, confirmed, d, history, preview, done, s.item(t, d.Keys[0].Item(testZoneKey)), s.NotSigned(), s.Warnings())
+	if private, err := s.Private(t.Context(), d.Keys[0].Item(testZoneKey)); err != nil || string(private.Reveal()) != secret {
+		t.Errorf("its own function: %v", err)
+	}
+	if files := findBytes(t, s.dir.path, []byte(secret)); len(files) > 0 {
+		t.Errorf("the private part is in %v", files)
+	}
+	t.Logf("%d texts", seen)
+}

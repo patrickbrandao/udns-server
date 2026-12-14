@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
@@ -183,6 +185,36 @@ func (m *model) base(k key) store.Version {
 	return m.current(k).version
 }
 
+// restored returns the changes that bring back, in a zone, what the sets that a batch changed had before it or,
+// with after, what it wrote: only the ones that make a difference now, in the order of the keys. It is nil also
+// for the batches that author.restore leaves out.
+func (m *model) restored(zone key, b *step, after bool) (out []change) {
+	for i := range b.Changes {
+		c := &b.Changes[i]
+		if c.Key.Zone != zone.Zone || c.Key.Kind != store.KindRRset && (c.Key.Kind != store.KindZone || c.Op != store.OpDelete) {
+			continue
+		}
+		if !strings.HasPrefix(c.Key.Name, "n") {
+			return nil
+		}
+		want, op := c.Previous, store.OpPut
+		if after {
+			want = value{TTL: c.Value.TTL, Data: c.Value.Data}
+		}
+		if want.isZero() {
+			op = store.OpDelete
+		}
+		switch exists := m.exists(c.Key); {
+		case !exists && want.isZero():
+		case exists && want.TTL == m.current(c.Key).Value.TTL && slices.EqualFunc(want.Data, m.current(c.Key).Value.Data, bytes.Equal):
+		default:
+			out = append(out, change{Key: c.Key, Op: op, Value: want})
+		}
+	}
+	slices.SortFunc(out, func(a, b change) int { return compareKeys(a.Key, b.Key) })
+	return out
+}
+
 // keys returns the items that exist and that keep accepts, in an order that does not change between runs.
 func (m *model) keys(keep func(key) bool) []key {
 	var out []key
@@ -269,6 +301,9 @@ func (m *model) apply(s *step, version store.Version, local store.ServerID) {
 		}
 		return
 	case s.Origin == 0:
+		if s.Restore != nil {
+			m.paths[restored]++
+		}
 		s = m.resolve(s, version, local)
 	}
 	if _, highest := m.summary(s.Origin); s.Seq < highest && s.Origin != crowdServer {

@@ -103,9 +103,12 @@ func write(ctx context.Context, dir string, in io.Reader, out io.Writer) error {
 
 // run does a step. The error is nil also when the store refused an edit as it had to.
 func (s *step) run(ctx context.Context, db *store.Store) (result store.Result, err error) {
-	if s.Origin == 0 {
+	switch {
+	case s.Restore != nil:
+		result, err = s.restore(ctx, db)
+	case s.Origin == 0:
 		result, err = db.Commit(ctx, s.edit())
-	} else {
+	default:
 		result, err = db.Apply(ctx, s.batch())
 	}
 	switch {
@@ -119,6 +122,22 @@ func (s *step) run(ctx context.Context, db *store.Store) (result store.Result, e
 		return result, fmt.Errorf("%s: %w", s.what(), err)
 	}
 	return result, nil
+}
+
+// restore does a restoration after its preview, as the product does.
+func (s *step) restore(ctx context.Context, db *store.Store) (store.Result, error) {
+	r := store.Restore{Author: s.Author, Source: s.Source, Zone: store.Key{Kind: store.KindZone, Zone: mustName(s.Restore.Zone)},
+		Scope: store.RestoreBatch, Batch: s.Restore.Batch, After: s.Restore.After}
+	seen, err := db.PreviewRestore(ctx, r)
+	if err != nil {
+		return store.Result{}, fmt.Errorf("in the preview: %w", err)
+	}
+	if len(seen.Changes) != len(s.Changes) {
+		return store.Result{}, fmt.Errorf("the preview has %d changes, not %d", len(seen.Changes), len(s.Changes))
+	}
+	r.Newest = seen.Newest
+	done, err := db.Restore(ctx, r)
+	return done.Result, err
 }
 
 // memoryMatches compares the zones in memory, as the answers use them, with the sets of records

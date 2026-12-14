@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -60,6 +61,7 @@ func (e *ConflictError) Error() string {
 //   - *InvalidError: the edit has something wrong, by item and field;
 //   - ErrCommitUnknown: the edit may be there, whole, after the server restarts. Whoever asked
 //     for it must be told;
+//   - ErrNotSigned: the Signer failed for a zone that was signed until now; see SetSigner;
 //   - any other, such as ErrFull, ErrWritesStopped, ErrClock and ErrIdentity: the edit is right and
 //     could not be written.
 //
@@ -71,8 +73,25 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 	if err := e.check(); err != nil {
 		return Result{}, err
 	}
+	return s.edit(ctx, e.Author, e.Source, false, func(*editor) ([]EditItem, error) { return e.Items, nil })
+}
+
+// Preview does the same as Commit and then undoes it: nothing is written, and no zone is signed. It returns
+// what Commit would change and, in Result.Problems, what it would be refused for, instead of an
+// *InvalidError. The other errors are the ones of Commit, also *ConflictError. Result.BatchInfo is zero.
+func (s *Store) Preview(ctx context.Context, e Edit) (Result, error) {
+	return s.edit(ctx, e.Author, e.Source, true, func(*editor) ([]EditItem, error) { return e.Items, nil })
+}
+
+// edit makes a batch with the items that the function returns, which sees the database as the batch will find
+// it. With dry, it undoes everything at the end.
+func (s *Store) edit(ctx context.Context, author string, source Source, dry bool, items func(*editor) ([]EditItem, error)) (Result, error) {
 	var result Result
-	err := s.update(ctx, func(t *txn) error {
+	run := s.update
+	if dry {
+		run = s.rehearse
+	}
+	err := run(ctx, func(t *txn) error {
 		var last Version
 		if _, err := t.get("SELECT last FROM clock", nil, &last); err != nil {
 			return err
@@ -90,6 +109,13 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 			return fmt.Errorf("this server has used its last number of batch: %w", ErrIdentity)
 		}
 		ed := editor{applier: s.newApplier(t, version), store: s}
+		e := Edit{Author: author, Source: source}
+		if e.Items, err = items(&ed); err != nil {
+			return err
+		}
+		if err := e.check(); err != nil {
+			return err
+		}
 		batch := Batch{BatchInfo: BatchInfo{
 			Origin: s.id, Seq: state.highest + 1, Version: version, Author: e.Author, Source: e.Source,
 			Time: time.UnixMilli(int64(milliseconds(now))).UTC(), //nolint:gosec // G115: at most maxVersionTime
@@ -97,30 +123,52 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 		if batch.Changes, err = ed.changes(e.Items); err != nil {
 			return err
 		}
+		result.show(batch.Changes)
 		changes, err := s.prepare(batch, true)
 		if err != nil {
 			return err
 		}
+		for i := range changes { // as they are kept
+			batch.Changes[i] = changes[i].Change
+		}
+		result.show(batch.Changes)
 		if err := ed.run(changes); err != nil {
 			return err
 		}
-		zones, problems, err := s.renew(ed.applier, changes)
+		next, problems, err := s.renew(ed.applier, changes)
 		if err != nil {
 			return err
 		}
 		// Rejected and Undone have nothing: an edit has no value that this version does not accept, and
 		// is made on the creations that are here.
-		result = Result{BatchInfo: batch.BatchInfo, Changed: ed.changed, Crowded: ed.crowded, Ahead: ahead(version, now)}
-		if result.Warnings, err = judge(ed.applier, changes, problems); err != nil {
+		result.Changed, result.Crowded = ed.changed, ed.crowded
+		if result.Warnings, err = judge(ed.applier, changes, problems); err != nil || dry {
 			return err
 		}
-		t.confirmed = func() { s.publish(zones, result.Changed) }
+		result.BatchInfo, result.Ahead = batch.BatchInfo, ahead(version, now)
+		if result.NotSigned, err = s.sign(ctx, next, true); err != nil {
+			return err
+		}
+		t.confirmed = func() { s.publish(next.copies(), result.Changed) }
 		return ed.record(batch.BatchInfo, changes, state)
 	})
+	var invalid *InvalidError
+	if dry && errors.As(err, &invalid) {
+		result.Problems, err = invalid.Items, nil
+	}
 	if err != nil {
 		return Result{}, err
 	}
 	return result, nil
+}
+
+// show fills Result.Changes, without the private parts.
+func (r *Result) show(changes []Change) {
+	r.Changes = slices.Clone(changes)
+	for i := range r.Changes {
+		c := &r.Changes[i]
+		c.Private, c.PrivateOmitted = nil, len(c.Private) > 0
+	}
 }
 
 // check looks at what does not need the database. The rest is in prepare and in the editor.

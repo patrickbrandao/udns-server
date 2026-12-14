@@ -28,6 +28,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   takes the memory or the processor away from DNS; limits of failed logins by account and by address; tokens limited by
   role, zones, ACME challenges and expiration. What changes in any server of the group counts at the next use.
   `docs/accounts.md` has the rules.
+- Storage, not used by `serve` yet: records restored from the history, by set, by batch or the whole zone at an instant,
+  in a new batch and after a preview that says what changes and what does not come back; a preview of any other edit;
+  the DNSSEC state of each zone, which steps taken at the same time in two servers never leave without the key that the
+  registrar points to; and a step that signs a zone before it takes the place of the one in the answers.
 
 ## [0.0.2] - 2026-12-14
 

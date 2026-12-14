@@ -51,6 +51,17 @@ type Result struct {
 	// no group of servers that work well makes: see maxReserve. The batch was recorded all the same.
 	// The operator should know: some server of the group has a defect.
 	Crowded []Key
+	// NotSigned has the zones that the batch changed and that the Signer did not sign. After Apply, and
+	// after an edit of a zone that was like that already, the batch is recorded and the answers go on with
+	// what the zone had before: see Store.NotSigned. The operator must know.
+	NotSigned []NotSigned
+	// Changes is what Commit and Restore did, or what Preview and PreviewRestore would do, in the order of
+	// the items. It is nil after Apply. As in the history, no change has its private part.
+	Changes []Change
+	// Problems, only of Preview and PreviewRestore, has what the edit would be refused for; Index is the
+	// position in the list of items, which is the one in Changes. When there are none, it would be
+	// accepted as things are now.
+	Problems []*ItemError
 	// Known: the batch had been received before. It changes nothing, unless it brings a private part
 	// that had been left out; see Change.PrivateOmitted. Changed has the items that were waiting for it.
 	Known bool
@@ -75,7 +86,8 @@ type Undone struct {
 // nor created again since: see Change.Created. An item of the batch may so lose to a newer version
 // already here.
 //
-// Nothing that this server has makes it refuse a valid batch. The errors are *InvalidError, for
+// Nothing that this server has makes it refuse a valid batch, not even a zone that could not be signed:
+// see Result.NotSigned. The errors are *InvalidError, for
 // a batch that no version of the program makes; ErrTooFarAhead, for one that has to wait;
 // ErrSequence and ErrIdentity; and the ones of the database, as in Commit. After any of them,
 // nothing changed, as in Commit.
@@ -90,20 +102,23 @@ func (s *Store) Apply(ctx context.Context, b Batch) (Result, error) {
 		if result, a, err = s.applyBatch(t, b.BatchInfo, changes); err != nil {
 			return err
 		}
-		if result.Known {
-			if len(result.Changed) > 0 {
-				t.confirmed = func() { s.publish(s.copies.Load(), result.Changed) }
-			}
+		if result.Known && len(result.Changed) == 0 {
 			return nil
 		}
-		zones, problems, err := s.renew(a, changes)
+		next, problems, err := s.renew(a, changes)
+		if err != nil {
+			return err
+		}
 		for _, p := range problems {
 			if p.isNew {
 				result.Warnings = append(result.Warnings, p.ZoneProblem)
 			}
 		}
-		t.confirmed = func() { s.publish(zones, result.Changed) }
-		return err
+		if result.NotSigned, err = s.sign(ctx, next, false); err != nil {
+			return err
+		}
+		t.confirmed = func() { s.publish(next.copies(), result.Changed) }
+		return nil
 	})
 	if err != nil {
 		return Result{}, err
@@ -600,7 +615,7 @@ func (a *applier) void(k Key) error {
 	floor := a.version.bytes()
 	scope, args := "account = ?", []any{k.Account} // of the reserve
 	if k.Kind == KindZone {
-		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'tsig-key', 'permission') AND zone = ? AND view = ?", []any{nameKey(k.Zone), k.View}
+		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ? AND view = ?", []any{nameKey(k.Zone), k.View}
 	}
 	full, err := a.reserved(scope, args, a.maxReserve)
 	if err != nil {
@@ -622,7 +637,7 @@ func (a *applier) void(k Key) error {
 		}
 		_, _ = a.t.exec("DELETE FROM reserve WHERE "+scope+" AND zone_created < ?", zone, k.View, floor)
 		_, _ = a.t.exec("DELETE FROM rrset WHERE zone = ? AND view = ? AND zone_created < ?", zone, k.View, floor)
-		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'tsig-key', 'permission') "+
+		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission') "+
 			"AND zone = ? AND view = ? AND zone_created < ?", zone, k.View, floor); err != nil {
 			return err
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
@@ -21,7 +22,13 @@ type zoneCopies struct {
 }
 
 type zoneCopy struct {
-	zone *dns.Zone
+	// zone is the one of the database, and served the one that the answers are made from: the same one, or
+	// what the Signer made of it. With notSigned, served may be older than zone.
+	zone, served *dns.Zone
+	signed       bool  // served came from the Signer
+	notSigned    error // why the Signer did not sign zone
+	// dnssec is the one of the database, and signedAs the one that served was signed with.
+	dnssec, signedAs DNSSEC
 	// sets are the ones that the zone was made from, in any order, to make the next one.
 	sets     []dns.RRset
 	problems []dns.Problem
@@ -36,11 +43,12 @@ type ZoneProblem struct {
 
 func (p *ZoneProblem) Error() string { return p.Zone.String() + ": " + p.Problem.Error() }
 
-// Zones returns the zones of the default view, to answer queries from. They never change, and
-// the next call may return others: an answer must come from what a single call returned, and so
-// has each batch whole or not at all. It never waits, nor reads the database. Once Commit or
-// Apply returned, the batch is in the zones of every later call. The zones are there until the
-// end of the process, also after Close and when the database fails.
+// Zones returns the zones of the default view, to answer queries from, as the Signer left them: see
+// Store.SetSigner. They never change, and the next call may return others: an answer must come from
+// what a single call returned, and so has each batch whole or not at all. It never waits, nor reads
+// the database. Once Commit or Apply returned, the batch is in the zones of every later call, except
+// in a zone of Result.NotSigned. The zones are there until the end of the process, also after Close
+// and when the database fails.
 //
 // The zones have what the database has. While a server makes its first copy of the ones of its
 // group (specs/008), that is only a part, which is not to be answered from: whoever makes the
@@ -60,7 +68,7 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 	var served []*dns.Zone
 	for k, c := range zones {
 		if k.View == "" {
-			served = append(served, c.zone)
+			served = append(served, c.served)
 		}
 	}
 	return &zoneCopies{zones: zones, served: dns.NewZones(served)}
@@ -69,6 +77,7 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 func newZoneCopy(name dns.Name, sets []dns.RRset, serial uint32) *zoneCopy {
 	c := &zoneCopy{sets: sets, serial: serial}
 	c.zone, c.problems = dns.NewZone(name, sets)
+	c.served = c.zone
 	return c
 }
 
@@ -109,7 +118,9 @@ func (s *Store) loadZone(t *txn, zone Item) (c *zoneCopy, rejected []Item, err e
 	if err != nil {
 		return nil, nil, err
 	}
-	return newZoneCopy(zone.Key.Zone, sets, zone.Newest.Serial()), rejected, nil
+	c = newZoneCopy(zone.Key.Zone, sets, zone.Newest.Serial())
+	c.dnssec, err = loadDNSSEC(t, zone.Key)
+	return c, rejected, err
 }
 
 func (s *Store) warnRejected(k Key, zone *zoneCopy, rejected []Item) {
@@ -135,54 +146,117 @@ type foundProblem struct {
 	created bool // nor was the zone
 }
 
+// renewal has the zones as they are after a batch, before they take the place of the ones in memory.
+type renewal struct {
+	current *zoneCopies
+	zones   map[Key]*zoneCopy
+	renewed []renewedZone // the ones that are not the same as before, less the ones deleted
+	changed bool
+}
+
+type renewedZone struct {
+	key           Key
+	before, after *zoneCopy // before is nil when the zone did not exist
+	sets          []Key     // that changed
+	whole         bool      // any set may have changed
+}
+
+// copies returns what takes the place of the zones in memory.
+func (r *renewal) copies() *zoneCopies {
+	if !r.changed {
+		return r.current
+	}
+	if len(r.zones) == len(r.current.zones) && !slices.ContainsFunc(r.renewed, func(z renewedZone) bool {
+		return z.before == nil || z.before.served != z.after.served
+	}) {
+		return &zoneCopies{zones: r.zones, served: r.current.served} // only what is around them changed
+	}
+	return newZoneCopies(r.zones)
+}
+
 // renew returns the zones as they are after the batch that a has settled, and what is wrong with
 // the ones that it changed.
-func (s *Store) renew(a *applier, changes []preparedChange) (*zoneCopies, []foundProblem, error) {
+func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundProblem, error) {
 	current := s.copies.Load()
-	next := maps.Clone(current.zones)
+	next := &renewal{current: current, zones: maps.Clone(current.zones)}
 	changedSets := map[Key][]Key{} // of each zone
 	for _, k := range a.changed {
 		if k.Kind == KindRRset {
 			changedSets[k.zoneKey()] = append(changedSets[k.zoneKey()], k)
 		}
 	}
-	var problems []foundProblem
-	done := map[Key]struct{}{}
-	changed := false
+	onlySets := map[Key]bool{} // the zones that the batch concerns
+	var order []Key
 	for _, c := range changes {
-		k := c.Key.zoneKey()
-		if _, again := done[k]; again || !kinds[c.Key.Kind].content {
+		if !kinds[c.Key.Kind].content {
 			continue
 		}
-		done[k] = struct{}{}
-		before, r := next[k], a.owners[k]
-		var after *zoneCopy
-		var err error
-		switch _, voided := a.voided[k]; {
-		case !r.exists(k):
+		k := c.Key.zoneKey()
+		only, again := onlySets[k]
+		if !again {
+			order = append(order, k)
+		}
+		onlySets[k] = (only || !again) && c.Key.Kind == KindRRset
+	}
+	var problems []foundProblem
+	for _, k := range order {
+		before := next.zones[k]
+		r, err := a.load(k)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !r.exists(k) {
 			if before != nil {
-				delete(next, k)
-				changed = true
+				delete(next.zones, k)
+				next.changed = true
 			}
 			continue
-		case before == nil || voided:
-			after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest})
-		case len(changedSets[k]) == 0 && before.serial == r.newest.Serial():
-			after = before
+		}
+		_, voided := a.voided[k]
+		z := renewedZone{key: k, before: before, sets: changedSets[k], whole: before == nil || voided}
+		switch {
+		case z.whole:
+			z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest})
+		case len(z.sets) == 0 && before.serial == r.newest.Serial():
+			z.after = before
 		default:
-			after, err = s.patchZone(a.t, k, before, changedSets[k], r.newest.Serial())
+			z.after, err = s.patchZone(a.t, k, before, z.sets, r.newest.Serial())
+		}
+		if err == nil && !z.whole {
+			err = z.renewDNSSEC(a.t, onlySets[k])
 		}
 		if err != nil {
 			return nil, nil, err
 		}
-		next[k] = after
-		changed = changed || after != before
-		problems = append(problems, compare(k, before, after)...)
+		if z.after != before {
+			next.zones[k] = z.after
+			next.renewed = append(next.renewed, z)
+			next.changed = true
+		}
+		problems = append(problems, compare(k, before, z.after)...)
 	}
-	if !changed {
-		return current, problems, nil
+	return next, problems, nil
+}
+
+// renewDNSSEC gives to a zone that was there its state of DNSSEC, which a batch that only has sets of it
+// does not change.
+func (z *renewedZone) renewDNSSEC(t *txn, onlySets bool) error {
+	state := z.before.dnssec
+	if !onlySets {
+		var err error
+		if state, err = loadDNSSEC(t, z.key); err != nil {
+			return err
+		}
 	}
-	return newZoneCopies(next), problems, nil
+	switch {
+	case z.after != z.before:
+		z.after.dnssec = state
+	case !reflect.DeepEqual(state, z.before.dnssec):
+		after := *z.before
+		after.dnssec = state
+		z.after = &after
+	}
+	return nil
 }
 
 // patchZone makes a zone from the one before, reading only the sets that changed, and the SOA,
