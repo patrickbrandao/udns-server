@@ -1,12 +1,12 @@
 ---
 id: "110"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: revisor
+reservada-em: 2026-12-13
 papel: revisor
 fase: F1
 spec: specs/003-infraestrutura-e-operacao.md
-depende-de: ["105", "107"]
+depende-de: []
 arquivos: [scripts/, test/crash/, test/compare/, test/check/, Makefile, docs/development.md, docs/docker.md, CHANGELOG.md]
 ---
 
@@ -24,7 +24,9 @@ livres. A 069 limitou os caches do Go, mas não este. A sessão principal apagou
 2. **Baixa, conferência que pode ser pulada** (`scripts/release.sh`, revisão da 104): `make image` só compara com `dist/SHA256SUMS` se ele existir, e
    não reconhece a linha no formato `soma *nome`. Reconhecer os dois formatos; soma de um nome esperado que não se acha no arquivo é erro;
    para uma versão de verdade, a ausência do arquivo também.
-3. **Baixa, `docs/docker.md`** ("Checking the binary"): dar também o comando do macOS, `shasum -a 256 -c`.
+3. **Baixa, cache trocado pela versão** (107): `make image` roda o estágio de testes sem cache, e o Docker troca o cache de Go compartilhado por um
+   vazio; o próximo `image-test` compila tudo de novo. Evitar, se for simples.
+4. **Baixa, `docs/docker.md`** ("Checking the binary"): dar também o comando do macOS, `shasum -a 256 -c`.
 
 ## Critérios de aceite
 

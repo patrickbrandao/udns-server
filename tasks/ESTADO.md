@@ -11,6 +11,9 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 107 entregue (e1aa86e): `make dist` e `make image` não executam mais o toolchain extraído sem conferência, nem configuração de pastas acima do repositório (o Vite rodava um `postcss.config.cjs` de fora); a imagem só recebe o nome final depois de conferida, e os testes dela rodam sempre. Os defeitos plantados da lista reprovam, um a um. O Go instalado nesta máquina é o 1.27.4: o risco existia aqui. Nem `make check-full` nem `make check-selftest` rodaram inteiros.
+- 2026-12-13: tarefa 105 entregue (81c617c): a comparação acusa resposta repetida, resposta lenta, conexão sem uso fechada fora do prazo, `DO` por TCP e RRSIG (25.205 perguntas, sem diferença sem explicação); o fuzzing acusa vazamento de 64 KiB por execução em 5 de 5, no macOS e em Linux; `make crash` confere as colunas do histórico e a reserva anulada por exclusão (três execuções seguidas, de 114 a 130 s). Nenhum defeito do produto. `selftest-compare.sh` rodou em grupos, não de uma vez: repetir ao fechar a F1. Um alvo muito rápido ainda passa do limite de memória entre duas medições.
+- 2026-12-13: tarefa 108 entregue (147be9a): a tela só diz que nada foi salvo quando a API diz, com um código de erro, ou quando o pedido não saiu. As 23 alterações foram testadas com rede caída, 502, 504 e respostas ilegíveis, e com a alteração feita e a resposta perdida; a nova tentativa não grava por cima em silêncio. A revisão antes de gravar mostra sempre o estado do servidor. Limites: pedido que nunca termina não tem prazo, e fechar um diálogo durante o envio perde o aviso de falha.
 - 2026-12-13: tarefa 109 entregue (fd3bbbd): as lacunas de teste do banco achadas na revisão da 102 fechadas, com 11 defeitos plantados, todos reprovados (no macOS, só nos testes da área). Corrigido um defeito pequeno do produto: a conferência de escrita na abertura apagava um arquivo alheio com o nome do seu. Cuidado para quem planta defeitos: `go test -overlay` com cobertura compila o arquivo original e guarda o resultado errado no cache; altere o próprio arquivo.
 - 2026-12-13: tarefa 104 entregue (555a5be): a imagem leva o mesmo binário da release, com a mesma soma nas duas arquiteturas (D-0027). Os padrões da imagem vêm do arquivo `/.udns-server-image`, que só root escreve; com conteúdo errado, todo comando falha. `make containers` e os casos `release-*` do autoteste passaram antes do último rebase, e não em `555a5be`: repetir no fim da fase.
 - 2026-12-13: tarefa 106 entregue (0bc06fa): avisos e barra de pendências só ficam fixos se deixam à página 40% da altura; nos seis tamanhos testados, o foco nunca fica encoberto (antes, até 124 falhas de Tab em 320x400). Gravação com resposta ilegível diz que pode ter sido feita. Só instante RFC 3339 válido é aceito da API. Firefox, Safari, celular e leitor de tela reais não testados. Gravação sem resposta nenhuma: tarefa 108.
@@ -120,12 +123,13 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 107 | revisor | em andamento (proteção da versão publicada) |
-| 108 | web | em andamento (gravação sem resposta e estado do servidor na revisão) |
-| 105 | revisor | em andamento (vigilância da comparação, do fuzzing e da interrupção) |
+| 110 | revisor | em andamento (cache do Docker deixado pelas verificações) |
 
 ## Revisões pendentes
 
+- 107 (commit e1aa86e): revisão em andamento desde 2026-12-13.
+- 105 (commit 81c617c): revisão em andamento desde 2026-12-13.
+- 108 (commit 147be9a): revisão em andamento desde 2026-12-13.
 - **Para a primeira tarefa de DNS da F2:** `TestUDPBackoff` (`listen_test.go:1021-1026` em `10e66c2`) não nota uma pausa que volta pela metade em vez de zerar, e, com a pausa presa, reprova com a mensagem errada (revisão da 099).
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
@@ -375,7 +379,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em paralelo: 105 e 107 (revisor) e 108 (web). Depois da 105 e da 107, a 110 (revisor). Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em andamento: 110 (revisor). Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
@@ -405,6 +409,15 @@ Levantado pela 078. A tarefa do `openapi.yaml` decide cada ponto, como decisão 
 11. Um tipo de registro sem formulário (DNSKEY, tipo desconhecido) ainda falha ao abrir "Edit": mostrar só leitura. As
     exclusões respondem 204 sem corpo, e o 429 leva `Retry-After` (tarefa 100).
 12. Números das respostas: inteiros, com faixa, e listas de até 1.000 itens, conferidos pela interface (revisão da 100).
+
+Resultado incerto de uma gravação (tarefa 108), para o `openapi.yaml`:
+
+- todo problema da API tem `code` estável e significa que nada foi feito; um código próprio para resultado desconhecido, como erro de disco
+  na confirmação; a API não usa 502 nem 504;
+- `zone_exists` e `version_conflict` entram no contrato;
+- criar token ou chave TSIG não tem versão: recusar nome repetido ou aceitar um identificador do pedido;
+- registro de consultas, debug, senha e permissão nova não têm `If-Match`;
+- um conjunto criado sem resposta e excluído por outra pessoa é criado de novo pela nova tentativa.
 
 Para a primeira tarefa de `api` da F2: `config check` (texto e `--json`) e a linha `started` dizem qual conjunto de padrões vale, o do host ou o da
 imagem (revisão da 104).
