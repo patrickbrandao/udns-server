@@ -4,7 +4,7 @@ Mantido pela sessão principal (D-0048). Atualizado a cada passo, para retomar d
 
 ## Fase atual
 
-F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
+F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.0.2.
 
 ## Feito
 
@@ -126,10 +126,13 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
+| 118 | api | em andamento (`serve` responde DNS a partir do banco) |
+| 119 | api | em andamento (contrato `openapi.yaml`) |
+| 120 | api | em andamento (contas, senhas, sessões e tokens) |
+| 121 | dns | em andamento (DNSSEC: chaves, assinaturas e negação) |
 
 ## Revisões pendentes
 
-- 117 (commit 161d9cc): revisão em andamento desde 2026-12-14.
 - **Para a F2:** a tarefa que embutir a interface no binário depende da 116.
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
@@ -137,6 +140,8 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 117: aprovada, com 2 baixos fora dos caminhos usados hoje: raiz que é link com barra final dá resultado vazio nas duas funções de teste (aceito: nenhum chamador passa isso, e `TestPackageDependencies` acusa caminhada vazia), e um corte sem normalizar em `release.sh` (tarefa 116). Os defeitos plantados reprovam, e `go test ./...` passa inteiro com barra dupla.
 
 Revisão da 115: aprovada com 6 achados (tarefa 116); nada impede a 0.0.2. Nenhum objeto adulterado chegou aos binários e nenhum programa de configuração do Git rodou. O mais sério, um `node_modules` criado em `TMPDIR` durante a execução, só existe quando o binário importar `web`. O revisor não conferiu `make image`: a permissão foi negada e ele não contornou; os casos `release-image*` do autoteste cobrem.
 
@@ -389,8 +394,9 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Nenhuma tarefa da F1 em andamento: o commit que prepara a 0.0.2 está em verificação final. O autoteste inteiro em `8620adc` (2026-12-14) terminou em 2 h 39 min com 401 conferências aprovadas e 2 reprovadas, em 85 casos, incluídos os de `selftest-compare` (46) e `selftest-containers`. As duas falhas são dos testes: seis testes com `TMPDIR` de barra dupla e a conferência de um gancho em `release-git-programs`. `make check-full` passou inteiro em `8620adc` (26 min, 26 etapas: 25.205 perguntas comparadas, 600 interrupções, 14 alvos de fuzzing). No commit da versão, repetem-se os dois casos que reprovaram e `make check-full`. As tarefas 111 a 114 e a 116 são da F2: não seguram a 0.0.2. Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
-(revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
+Fase atual: F2. Ordem: 118, 119, 120 e 121 em paralelo; depois 123 (dados), 112 (dns), 114 e 116 (revisor) e 113 (web), conforme abrirem vagas; 122 depois de 118 a 120; 125 depois de 112, 121 e 123; 124, 126 e 127 em seguida; 128 e 129 (interface), 130 (validadores) e 131 (desempenho e papéis) fecham a fase. A 111 vem depois da 116.
+
+F1 fechada em `60d93a5` (2026-12-14): `make check-full` passou inteiro, e os dois casos do autoteste que tinham reprovado em `8620adc` (85 casos, 401 conferências aprovadas) passaram. Critério de saída provado também pelo revisor da 105. F0 fechada em `eb7f115` (2026-12-13), com `make dev-up`: três servidores saudáveis, encerramento em até 1 s com código 0. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
 depois do commit estar no `origin/main`.

@@ -26,6 +26,8 @@ embutir a interface depende desta. As linhas são desse commit. Nada pode apagar
 4. **Baixa, sem caso no autoteste** (`:235`, `:390`, `:400-401`): `transfer.fsckObjects`, `mkdir -m 700` e a conferência final de `node_modules`.
 5. **Baixa, limpeza** (`:152`, `:186`, `:201-202`): `SIGQUIT` deixa as pastas até a próxima execução, e a varredura só acha a da interface com o mesmo
    `TMPDIR`. Corrigir ou dizer em `docs/development.md`.
+6. **Baixa, pasta de saída** (`:503-506` em `161d9cc`): um caminho com `//` ou por link não casa com `"$root"/*`, e a conferência de que o Git a ignora é
+   pulada. Só chamando o script à mão.
 
 Aceito, sem correção: quem escreve como o mesmo usuário em `.cache/` durante a execução muda os binários; é a mesma classe dos programas
 instalados (D-0053).

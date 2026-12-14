@@ -1,0 +1,26 @@
+---
+id: "127"
+status: aberta
+responsavel:
+reservada-em:
+papel: api
+fase: F2
+spec: specs/009-api-http.md
+depende-de: ["124", "126"]
+arquivos: [internal/api/, cmd/, openapi.yaml, docs/, CHANGELOG.md]
+---
+
+# Rotas de DNSSEC
+
+## O que fazer
+
+1. `GET /zones/{zone}/dnssec`: estado, DS pronto para copiar, próximo passo e prazo. `POST /zones/{zone}/dnssec/{action}`, só para administrador.
+2. Ação fora de hora é recusada com o motivo e o instante em que passa a valer.
+3. Desativar com DS publicado derruba a zona para quem valida: exigir a confirmação prevista no contrato.
+
+## Critérios de aceite
+
+- [ ] Matriz de papéis completa.
+- [ ] O processo inteiro de ativação, troca e desativação passa pela API, com relógio simulado.
+- [ ] A chave privada não aparece em nenhuma resposta, erro ou log, em teste que procura o valor.
+- [ ] Definition of Done (specs/002) atendida
