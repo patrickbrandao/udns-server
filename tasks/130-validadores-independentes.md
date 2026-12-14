@@ -18,6 +18,8 @@ arquivos: [test/compare/, test/check/, scripts/, Makefile, docs/development.md, 
    zonas de teste assinadas: dados, NXDOMAIN, ausência de dados, curingas e delegações, com NSEC3 e com NSEC.
 2. Troca de chave e desativação acompanhadas por um resolvedor validador, com tempo simulado ou TTLs curtos.
 3. Comparação das respostas assinadas com as de BIND, Knot e NSD, com cada diferença aceita e o motivo.
+4. Automatizar o que a 121 fez à mão: `dnssec-verify`, `kzonecheck`, `ldns-verify-zone`, `delv` e `unbound`, sobre zonas difíceis e zonas estragadas. Diferenças já
+   conhecidas, que não são nossas: BIND em `a.hollow.example.com`, e NSD 4.12.0 em 4 nomes da zona NSEC com duas chaves (só um caso foi explicado; explicar os outros três).
 
 ## Critérios de aceite
 

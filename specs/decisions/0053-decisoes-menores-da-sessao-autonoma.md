@@ -272,6 +272,53 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   `internal/**/testdata/fuzz/`, mesmo em pasta de outro papel. Motivo: são dados de teste, e o Go exige esse lugar. O
   código do produto continua fora do alcance dele. Revisar se o corpus passar de alguns megabytes.
 
+- **Contrato da API (2026-12-14, tarefa 119):** `openapi.yaml` e `docs/api.md` decidem o que a specs/009 não dizia. O que vale como contrato:
+  - rotas novas: `GET /status`, leitura de um conjunto, `GET` e `PUT /query-log` e `GET /query-log/entries`;
+  - `result_unknown` (500) é o único código que não significa "nada foi feito"; depois dele, as gravações são recusadas até o processo reiniciar. A API
+    não responde 502 nem 504;
+  - restaurar é um lote só, com o limite de 1000 itens e 1 MB da specs/007: uma zona maior que mudou inteira volta em partes;
+  - a troca de chave e a desativação do DNSSEC podem ser canceladas até a confirmação de que o DS foi trocado ou retirado;
+  - o histórico anterior à recriação de uma zona é só para administrador, porque as permissões da zona antiga não valem na nova;
+  - tokens e a própria senha só se alteram por sessão; um token de administrador com lista de zonas não faz operações do servidor; com token e cookie
+    juntos, vale o token;
+  - 100 tokens por conta e 100 chaves TSIG por zona, com nome único.
+- **Credencial em HTTP sem criptografia (2026-12-14, tarefa 119):** a regra do login em specs/003 vale também para sessão e token: toda requisição
+  autenticada sem criptografia é recusada, com as mesmas exceções. Sem isso, um token passaria em texto claro sem ninguém notar.
+
+- **Serviço DNS em `serve` (2026-12-14, tarefa 118):** com a escrita parada por erro de disco, `/readyz` continua 200 e diz o motivo, porque um
+  orquestrador derrubaria um servidor que ainda responde DNS; o log e a métrica `udns_database_writes_stopped` dão o alarme. A queda da escuta de
+  métricas não encerra o processo (specs/001, RF-02). Na parada, as escutas têm 2 s juntas e o banco, 1 s, antes dos logs.
+
+- **Detalhes do DNSSEC (2026-12-14, tarefa 121):** o TTL de NSEC e NSEC3 é o menor entre o TTL do SOA e o `minimum` (RFC 9077), e o do NSEC3PARAM é 0.
+  Dois nomes com o mesmo hash dividem um registro NSEC3, com os tipos dos dois: a RFC 5155 pede outro salt, e a specs/006 não usa salt. Zona com nome
+  acima de 222 bytes não aceita NSEC3, e o erro indica NSEC.
+- **NSEC em zona reversa IPv6 (2026-12-14, tarefa 121):** NSEC3 continua o padrão (D-0016). No pior caso medido, uma zona `ip6.arpa` de 50 mil registros ocupa
+  111 MiB a mais com NSEC3, e o dobro durante uma edição, perto do limite de 256 MB. Ao ativar, a API e a interface avisam e sugerem NSEC, sem trocar sozinhas.
+
+- **Contas, senhas e tokens (2026-12-14, tarefa 120):** detalhes em `docs/accounts.md`. O que vale como contrato:
+  - Argon2id com 19 MiB, 2 passagens e 1 fio (opção da OWASP; os parâmetros da RFC 9106 não cabem em 256 MB), um cálculo por vez e fila de 32;
+  - tentativas de login contadas por conta e rede, IPv6 por /56, em memória e por até 1 hora;
+  - nome de conta em minúsculas, até 64 letras ou números de qualquer escrita, mais `. _ - @ +`; `admin.username` e a API seguem a mesma regra;
+  - token não gerencia tokens nem senha; token de administrador só age no servidor inteiro se valer para todas as zonas;
+  - token só de ACME lê e altera apenas TXT em `_acme-challenge`;
+  - redefinir a senha não revoga tokens; desativar a conta os suspende; até 100 sessões por conta em cada servidor;
+  - campo desconhecido em token ou permissão significa sem acesso.
+- **Grupo sem administrador (2026-12-14, tarefa 120):** dois servidores isolados podem, cada um, retirar um administrador diferente, e o grupo fica sem nenhum ao
+  se juntar. DNS, editores e leitores seguem. O servidor avisa no log e em `/status`; a saída é iniciar um servidor com `sync.new_group`, `admin.password` e um
+  `admin.username` ainda não usado.
+
+- **Contagem das respostas (2026-12-14, tarefa 112):** as métricas contam respostas entregues ao sistema, por transporte, tipo e código; as retidas pelo
+  limite têm contador próprio. Só os tipos conhecidos têm contador, e os outros somam em `other`. O tempo não inclui a fila do sistema antes da
+  leitura nem, em TCP, a escrita, que dependeria de um cliente lento.
+
+- **Restauração e DNSSEC no banco (2026-12-14, tarefa 123):** detalhes em `docs/storage.md`.
+  - restaurar traz só os conjuntos que estavam nas respostas, e restaurar sem mudar nada é recusado; a zona excluída é criada de novo antes;
+  - uma edição espera a assinatura por até 10 segundos; sem ela, é recusada inteira. Lote de outro servidor, e edição de zona que já não assinava, são
+    gravados com aviso, e a resposta segue com a última zona assinada;
+  - até 10 chaves por zona;
+  - se a parte privada se perdeu em todos os servidores, o administrador pode confirmar o DS de outra chave;
+  - passos automáticos do DNSSEC aparecem no histórico com a origem `server` e sem conta.
+
 ## Motivo
 
 Escolhas coerentes com as specs e decisões existentes, feitas para não interromper o trabalho (D-0047).

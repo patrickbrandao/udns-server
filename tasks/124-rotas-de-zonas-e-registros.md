@@ -19,6 +19,11 @@ arquivos: [internal/api/, openapi.yaml, docs/, CHANGELOG.md]
 3. Zonas reversas, com a barra da RFC 2317 na URL; registros inativos com o motivo.
 4. Resultado desconhecido depois de erro de disco tem o código próprio; nenhum outro erro pode deixar algo gravado.
 
+Da 120: passe `Name` e `Type` no pedido de acesso; sem eles, token só de ACME é recusado. A permissão é conferida antes da gravação, fora da transação do banco.
+
+Da 123 (`docs/storage.md`): `PreviewRestore`, `Restore` e `Preview`; `Newest` é o `If-Match`. `NotRestored` pode citar chaves TSIG e permissões: filtrar conforme o papel. Acima do
+limite, `*RestoreTooLargeError{Items}`. Edição que não pôde ser assinada em 10 s é recusada com `ErrNotSigned`.
+
 ## Critérios de aceite
 
 - [ ] Duas edições simultâneas do mesmo conjunto: uma grava, a outra recebe 412 com o valor atual.

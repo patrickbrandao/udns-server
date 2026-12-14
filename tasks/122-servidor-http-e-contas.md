@@ -1,13 +1,13 @@
 ---
 id: "122"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: api
+reservada-em: 2026-12-14
 papel: api
 fase: F2
 spec: specs/009-api-http.md
-depende-de: ["118", "119", "120"]
-arquivos: [internal/api/, cmd/, openapi.yaml, docs/, CHANGELOG.md]
+depende-de: []
+arquivos: [internal/api/, internal/auth/, internal/config/, internal/metrics/, cmd/, Dockerfile, deploy/, openapi.yaml, docs/, CHANGELOG.md]
 ---
 
 # Servidor HTTP, sessão e contas
@@ -20,8 +20,17 @@ arquivos: [internal/api/, cmd/, openapi.yaml, docs/, CHANGELOG.md]
    proteção contra requisição forjada de outro site, cabeçalhos de segurança.
 3. Rotas: `/session`, `/me`, `/me/password`, `/status`, `/users`, `/users/{user}/permissions`, `/tokens` e `/openapi.json`.
 4. Troca obrigatória da senha: até ela, só `/me`, `/me/password` e sair.
-5. Login em HTTP sem criptografia recusado, com as exceções da specs/003.
-6. `udns-server admin reset-password`, também com o servidor rodando (um só processo por pasta de dados): decidir e documentar como.
+5. Login, sessão e token em HTTP sem criptografia recusados, com as exceções da specs/003 (D-0053); ajustar o contrato, que hoje só recusa o login.
+6. As respostas dos testes passam por `contract.Load`, `Find`, `Check` e `CheckUnrouted` (`internal/api/contract`), e a matriz de papéis por `Operation.Refusal`.
+7. `udns-server admin reset-password`, também com o servidor rodando (um só processo por pasta de dados): decidir e documentar como.
+8. Partida: sem dados, sem `sync.new_group` e sem `sync.peers`, `serve` não inicia e explica as duas opções (specs/016); com `new_group`, cria o primeiro
+   administrador. Escutas novas entram em `parts()` (`cmd/udns-server/parts.go`) e em `s.listeners`; campo novo de `system` é classificado em `systemFields`.
+9. Expor em `/metrics` as contagens e os tempos das respostas (112). Se a 112 ainda não estiver em `main` ao fim, deixar de fora e relatar.
+10. Limite de memória do Go: com 80 MB em uso, 100 logins simultâneos levaram o contêiner a 241 de 256 MiB; com `GOMEMLIMIT=160MiB`, a 183. `serve` o
+    ajusta pelo limite do contêiner, respeita `GOMEMLIMIT` do operador e registra o valor na partida.
+11. Nome de conta: contrato e `admin.username` com a regra de `internal/auth` (D-0053); `admin.password` comum reprova também em `config check`.
+12. Aviso no log e em `/status` quando não há administrador ativo.
+13. Nome digitado em login recusado só vai ao registro se a conta existir: pode ser uma senha no campo errado.
 
 ## Critérios de aceite
 

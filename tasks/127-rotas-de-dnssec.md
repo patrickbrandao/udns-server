@@ -17,6 +17,7 @@ arquivos: [internal/api/, cmd/, openapi.yaml, docs/, CHANGELOG.md]
 1. `GET /zones/{zone}/dnssec`: estado, DS pronto para copiar, próximo passo e prazo. `POST /zones/{zone}/dnssec/{action}`, só para administrador.
 2. Ação fora de hora é recusada com o motivo e o instante em que passa a valer.
 3. Desativar com DS publicado derruba a zona para quem valida: exigir a confirmação prevista no contrato.
+4. Aviso ao ativar NSEC3 em zona sob `ip6.arpa`, sugerindo NSEC (specs/006), também no contrato.
 
 ## Critérios de aceite
 

@@ -28,6 +28,8 @@ linhas são desse commit.
 5. **Baixa, `make crash` passa com zero mortes durante escrita e commit** (`run.go:213`, `:228-235`, `:780-782`): reprovar com zero na soma desses pontos.
 6. **Baixa, roteiro do `crash`** (`script.go:520-540`): combinar conflito de CNAME com zona anulada, e CNAME no topo da zona.
 
+Também: `docs/development.md`, em "Interrupted writes", ainda não cita as restaurações que a 123 acrescentou; e medir por que `internal/store` leva cerca de 7 minutos com `-race`.
+
 ## Critérios de aceite
 
 - [ ] Os cinco defeitos que passaram na revisão reprovam, plantados um a um, com caso no autoteste para os itens 1 a 4.

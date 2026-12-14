@@ -1,8 +1,8 @@
 ---
 id: "113"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: web
+reservada-em: 2026-12-14
 papel: web
 fase: F2
 spec: specs/011-interface-web.md

@@ -1,12 +1,12 @@
 ---
 id: "114"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: revisor
+reservada-em: 2026-12-14
 papel: revisor
 fase: F2
 spec: specs/002-organizacao-do-trabalho.md
-depende-de: ["115"]
+depende-de: []
 arquivos: [scripts/, test/check/, docs/development.md, CHANGELOG.md]
 ---
 

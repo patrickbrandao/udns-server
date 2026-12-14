@@ -7,7 +7,7 @@ papel: api
 fase: F2
 spec: specs/011-interface-web.md
 depende-de: ["116", "122"]
-arquivos: [cmd/, internal/api/, web/*.go, scripts/release.sh, Dockerfile, test/containers/, docs/, CHANGELOG.md]
+arquivos: [cmd/, internal/api/, web/*.go, scripts/release.sh, Dockerfile, test/containers/, docs/, README.md, CHANGELOG.md]
 ---
 
 # Interface embutida no binário
@@ -17,6 +17,7 @@ arquivos: [cmd/, internal/api/, web/*.go, scripts/release.sh, Dockerfile, test/c
 1. `serve` entrega a interface em `/`, com a política de segurança de conteúdo, compressão e cache corretos; `/api` nunca cai na página da interface.
 2. Interface ligada ou desligada pela configuração, se a specs/016 prevê; senão, relatar.
 3. `make dist` e `make image` geram os mesmos bytes em duas execuções, com a interface dentro. Só depois da 116 (segurança da geração).
+4. Atualizar `README.md`, que ainda descreve a F0.
 
 ## Critérios de aceite
 

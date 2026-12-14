@@ -46,7 +46,8 @@ Regras:
 | Conta | nome de usuário |
 | Permissão | conta e zona |
 | Token de API, chave TSIG | identificador próprio |
-| Chave DNSSEC | zona e identificador próprio |
+| Chave DNSSEC, com a situação do DS dela | zona e identificador próprio |
+| Estado do DNSSEC: o que foi pedido e NSEC ou NSEC3 | zona |
 | Servidor do grupo | identidade do servidor |
 
 - No MVP, a view é sempre a padrão.

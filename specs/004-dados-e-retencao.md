@@ -18,8 +18,8 @@ Não têm prazo; só saem por ação de um usuário.
 | Dado | Sincronizado |
 |---|---|
 | Zonas e registros vigentes | sim |
-| Contas e permissões | sim |
-| Chaves DNSSEC em uso | sim |
+| Contas e permissões, com a data de criação e o valor aleatório que encerra as sessões da conta | sim |
+| Chaves DNSSEC em uso e estado do DNSSEC da zona | sim |
 | Lista de servidores do grupo | sim |
 | Configuração local e chave mestra | não |
 | Identidade do próprio servidor e verificador da chave mestra, no banco | não |
@@ -46,9 +46,10 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Alteração guardada sem efeito, com a parte sigilosa cifrada: chegou antes da zona ou da conta dela, ou perdeu para uma mais nova que uma exclusão ainda não recebida pode anular | até todos os servidores confirmarem os lotes até o que a venceu, e no mínimo 7 dias; nunca além da marca de exclusão da zona ou da conta, se houver | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Marca de que a parte sigilosa de um item ainda não chegou | até ela, ou uma versão mais nova do item, chegar | a própria gravação do item | fixo |
 | Cookie e sessão web | 30 min sem uso; 24 h no máximo | expiração no servidor e `Max-Age` | `auth.session_idle`, `auth.session_max` |
-| Tokens de API e chaves TSIG | sem prazo; data de expiração opcional | expiração ou revogação | tela ou API |
-| Contagem de tentativas de login | 24 h | memória do processo | fixo |
+| Tokens de API e chaves TSIG, com as datas de criação e de expiração | sem prazo; expiração opcional, que impede o uso e não apaga | revogação | tela ou API |
+| Contagem de tentativas de login, por conta e rede | 1 h, até 32.768 contas e 32.768 redes | memória do processo | fixo |
 | Chave DNSSEC substituída | até o fim do processo de troca | remoção ao concluir a troca | [006](006-dnssec.md) |
+| Chave DNSSEC de reserva, que sobra de troca cancelada ou de duas ações simultâneas | até o fim da próxima troca ou do DNSSEC, e no máximo 30 dias sem uso | remoção pelo servidor | fixo |
 | Contagens de consultas por zona e tipo | desde o início do processo | memória do processo | fixo |
 | Backups locais | 7 cópias diárias | rotação pelo próprio servidor | `backup.local.keep` |
 | Backups no S3 | 30 dias | rotação pelo próprio servidor | `backup.s3.max_age` |

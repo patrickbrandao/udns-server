@@ -34,6 +34,8 @@ assina as próprias respostas com a mesma chave da zona.
 ### Negação
 
 - NSEC3 com SHA-1 (único algoritmo definido), zero iterações, sem salt e sem opt-out.
+- TTL de NSEC e NSEC3: o menor entre o TTL do SOA e o `minimum` (RFC 9077).
+- Ativar NSEC3 em zona sob `ip6.arpa` gera um aviso que sugere NSEC, pelo consumo de memória (D-0053).
 - Trocar entre NSEC3 e NSEC refaz a zona inteira e só entra em uso quando estiver completa.
 
 ### Estados da zona
@@ -55,6 +57,7 @@ assina as próprias respostas com a mesma chave da zona.
 5. A chave antiga e as assinaturas dela são removidas.
 
 O sistema não avança de passo sem as esperas. O processo pode ser cancelado até o passo 3.
+A desativação também pode, até a confirmação de que o DS foi retirado.
 
 ## Interfaces e contratos
 

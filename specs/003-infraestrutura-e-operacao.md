@@ -47,7 +47,7 @@ Regras do IP do cliente:
 - Sem proxy listado, o cabeçalho é ignorado.
 - Com proxy listado, vale o endereço mais à direita do cabeçalho que não seja de um proxy confiável.
 - `X-Forwarded-Proto` segue a mesma regra de confiança.
-- Login em HTTP sem criptografia é recusado, exceto vindo da própria máquina ou de proxy confiável que informe HTTPS.
+- Login e requisição autenticada, por sessão ou token, em HTTP sem criptografia são recusados, exceto vindo da própria máquina ou de proxy confiável que informe HTTPS.
 
 ### No host, com systemd
 

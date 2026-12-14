@@ -33,18 +33,21 @@ A API é o único caminho de administração: a interface web e o MCP usam as me
 |---|---|---|
 | `POST /session`, `DELETE /session` | entrar e sair | — |
 | `GET /me`, `PUT /me/password` | conta atual e troca de senha | qualquer |
+| `GET /status` | estado do servidor e avisos; não renova a sessão | qualquer |
 | `GET /zones` | zonas visíveis à conta | leitor |
 | `POST /zones`, `DELETE /zones/{zone}` | criar e excluir zona | administrador |
 | `GET /zones/{zone}` | dados e estado da zona | leitor |
 | `GET /zones/{zone}/rrsets` | registros, com filtro por nome e tipo | leitor |
+| `GET /zones/{zone}/rrsets/{name}/{type}` | um conjunto | leitor |
 | `PUT /zones/{zone}/rrsets/{name}/{type}` | criar ou substituir um conjunto | editor |
 | `DELETE /zones/{zone}/rrsets/{name}/{type}` | excluir um conjunto | editor |
 | `POST /zones/{zone}/batches` | várias alterações em um lote | editor |
 | `GET /zones/{zone}/history` | histórico | leitor |
 | `POST /zones/{zone}/restore` | restaurar conjunto, lote ou instante | editor |
 | `GET /zones/{zone}/dnssec` | estado e DS | leitor |
-| `POST /zones/{zone}/dnssec/{action}` | ativar, confirmar DS, trocar, desativar | administrador |
+| `POST /zones/{zone}/dnssec/{action}` | ativar, confirmar DS, trocar, cancelar, desativar, escolher NSEC ou NSEC3 | administrador |
 | `PUT /zones/{zone}/query-log` | ligar ou desligar o registro de consultas | administrador |
+| `GET /query-log`, `PUT /query-log`, `GET /query-log/entries` | registro de consultas do servidor inteiro e leitura dele | administrador |
 | `/zones/{zone}/tsig-keys` | chaves TSIG da zona | editor |
 | `/tokens` | tokens da própria conta | qualquer |
 | `/users`, `/users/{user}/permissions` | contas e permissões | administrador |
@@ -52,7 +55,7 @@ A API é o único caminho de administração: a interface web e o MCP usam as me
 | `/debug` | modo debug | administrador |
 | `/audit`, `/access-log` | auditoria e registros de acesso | administrador |
 
-`GET /api/v1/openapi.json` devolve o contrato. O arquivo `openapi.yaml`, na raiz do repositório, é criado na F2 e é
+`GET /api/v1/openapi.json` devolve o contrato. O arquivo `openapi.yaml`, na raiz do repositório, é
 a referência exata de campos; esta tabela define o alcance.
 
 Exemplo de conjunto de registros:

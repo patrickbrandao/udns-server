@@ -11,6 +11,12 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-14: tarefa 123 entregue (299c073): restauração de conjunto, lote e zona em um instante, com simulação; estado do DNSSEC e etapa de assinatura antes da troca das zonas em memória. 1.062 ordens de ações simultâneas de DNSSEC chegam ao mesmo estado; `make crash` com 60 restaurações. Um vazamento da chave privada em texto de depuração achado e corrigido. A assinatura de verdade ainda não foi ligada (125).
+- 2026-12-14: tarefa 112 entregue (b94c957): prazos da escuta testados com relógio controlado, e contagem das respostas por transporte, tipo e código, com distribuição do tempo, a cerca de 0,1 µs por consulta. Falta expor em `/metrics` (122). Medido com a máquina ocupada.
+- 2026-12-14: tarefa 120 entregue (e521db9): `internal/auth`, com contas, senhas, sessões, tokens e permissões. 100 logins simultâneos gastam cerca de 40 MiB, com 32 conferidos e 68 recusados na hora. 64 defeitos plantados, 63 acusados e um equivalente. Dependência nova: `golang.org/x/crypto`; `golang.org/x/sys` subiu para v0.51.0. Ainda sem uso por HTTP (122).
+- 2026-12-14: tarefa 121 entregue (3deaed2): `internal/dnssec` assina zonas e prova inexistência com NSEC3 e NSEC; exemplos das RFCs passam; BIND, Knot e ldns aceitam quatro zonas difíceis e recusam seis estragadas (conferência à mão, a automatizar na 130). 50 mil registros: 2,6 s para assinar tudo, 19 ms por edição e 9,2 MiB; pior caso, zona reversa IPv6 com NSEC3: 28 s, 349 ms e 111 MiB. O servidor ainda não responde assinado (125).
+- 2026-12-14: tarefa 118 entregue (440beea): `serve` abre o banco e responde DNS por UDP e TCP, em IPv4 e IPv6, no binário e na imagem; uma edição aparece na resposta seguinte; a parada não corta resposta. 25 defeitos plantados, todos acusados depois de corrigir três testes. Erro real de disco com `serve` no ar e imagem amd64 não foram exercitados.
+- 2026-12-14: tarefa 119 entregue (ff50e9c): contrato da API com 43 operações e 38 códigos de erro, conferidor próprio em Go (`internal/api/contract`) e etapa `contract` no `make check`. Nenhuma ferramenta externa leu o arquivo ainda: a instalação por npm foi negada ao agente, que não contornou. Mudar o contrato: editar `openapi.yaml` e rodar `make contract-write`.
 - 2026-12-14: tarefa 117 entregue (161d9cc): `walkWrites` e `loadImports` normalizam a raiz; `release-git-programs` não depende mais do `core.hooksPath` que `release-main` deixa na cópia. As duas falhas do autoteste inteiro passam, a segunda também na ordem de `--list`.
 - 2026-12-13: tarefa 115 entregue (8620adc): a cópia de uma versão vem por `fetch` para um repositório vazio, que refaz o hash de cada objeto; os comandos Git usam a configuração da cópia; a interface é montada onde nenhuma pasta acima tem `node_modules`. Os roteiros da revisão da 107 reprovam ou não executam nada, e os binários são os mesmos bytes de antes. `make dist` recusa clone raso. Não fechado, por não ter como um script conferir a si mesmo: `Makefile` e `release.sh` da árvore de trabalho escondidos do `git status` (`assume-unchanged`, `info/exclude`). Casos rodados só em macOS.
 - 2026-12-13: tarefa 110 entregue (6f5b2b4), sem apagar cache: `make crash` faz a imagem com `docker import` e não acrescenta registro ao cache do Docker (2.255 antes e depois de duas execuções); o contexto de `image-test` tem nome fixo; `make image` de uma versão exige o `SHA256SUMS` com a soma de cada binário. Uma mudança em `internal/` e outra em `web/` acrescentam cerca de 22 MB por `make check`. `make image` ainda troca o cache de Go compartilhado do Docker por um vazio. A limpeza automática ficou na P-06.
@@ -126,13 +132,20 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 118 | api | em andamento (`serve` responde DNS a partir do banco) |
-| 119 | api | em andamento (contrato `openapi.yaml`) |
-| 120 | api | em andamento (contas, senhas, sessões e tokens) |
-| 121 | dns | em andamento (DNSSEC: chaves, assinaturas e negação) |
+| 125 | dns | em andamento (respostas assinadas) |
+| 113 | web | em andamento (ajustes da gravação na interface) |
+| 122 | api | em andamento (servidor HTTP, sessão e contas) |
+| 114 | revisor | em andamento (contexto da imagem de teste; implementação, não revisão) |
 
 ## Revisões pendentes
 
+- **Revisões paradas desde 2026-12-14 (P-07):** o limite de uso do Fable volta em 2026-12-19, às 17h. D-0048 fixa o modelo, e a troca é do usuário. As entregas seguem e entram nesta lista; a 0.0.3 não sai sem as revisões.
+- 118 (commit 440beea): à espera de revisor.
+- 121 (commit 3deaed2): à espera de revisor; parte sensível.
+- 112 (commit b94c957): à espera de revisor.
+- 123 (commit 299c073): à espera de revisor; parte sensível.
+- 120 (commit e521db9): à espera de revisor; parte sensível, de segurança.
+- 119 (commit ff50e9c): revisão interrompida no começo; retomar o mesmo agente (`aec9832030f2e2ebd`, worktree `rev119`). Deve vir antes da 122, se der.
 - **Para a F2:** a tarefa que embutir a interface no binário depende da 116.
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
@@ -394,7 +407,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F2. Ordem: 118, 119, 120 e 121 em paralelo; depois 123 (dados), 112 (dns), 114 e 116 (revisor) e 113 (web), conforme abrirem vagas; 122 depois de 118 a 120; 125 depois de 112, 121 e 123; 124, 126 e 127 em seguida; 128 e 129 (interface), 130 (validadores) e 131 (desempenho e papéis) fecham a fase. A 111 vem depois da 116.
+Fase atual: F2. Ordem: 113, 114, 122 e 125 em paralelo; depois 116 (revisor), quando a 114 terminar; 125 depois de 112, 121 e 123; 124, 126 e 127 em seguida; 128, 129 e 132 (interface e licenças), 130 (validadores) e 131 (desempenho e papéis) fecham a fase. A 111 vem depois da 116.
 
 F1 fechada em `60d93a5` (2026-12-14): `make check-full` passou inteiro, e os dois casos do autoteste que tinham reprovado em `8620adc` (85 casos, 401 conferências aprovadas) passaram. Critério de saída provado também pelo revisor da 105. F0 fechada em `eb7f115` (2026-12-13), com `make dev-up`: três servidores saudáveis, encerramento em até 1 s com código 0. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 
@@ -404,40 +417,6 @@ depois do commit estar no `origin/main`.
 Exemplos copiados de relatórios para `tasks/` não podem ter valores com cara de segredo (o gitleaks barra o envio, como deve): usar `<M>`.
 
 Máquina compartilhada: não pedir laços de carga aos agentes; cada agente usa uma subpasta própria no scratchpad (um revisor apagou pastas de nome genérico na raiz); com load acima de ~45 os envios ficam lentos.
-
-## Para a F2: o que a interface pede e a specs/009 não diz
-
-Levantado pela 078. A tarefa do `openapi.yaml` decide cada ponto, como decisão provisória.
-
-1. `GET /status` para todos os papéis (servidor, pendências, fim do debug); a consulta periódica não renova a sessão.
-2. `version` em cada item de lista e `null` para criar; no 412, os valores atuais de cada conflito; no 422, erros por item
-   e campo; lista de códigos de erro.
-3. Registro inativo: qual conjunto o venceu, o inverso no vencedor e filtro de inativos.
-4. Zona: papel da conta, total de inativos, serial, desafios ACME antigos, registro de consultas, DNSSEC na lista; filtros
-   `search` e `query_log`.
-5. `POST /zones` com servidores de nomes e contato; várias zonas reversas de uma vez; barra da RFC 2317 na URL.
-6. Restauração: simulação prévia e `If-Match` da zona; "restaurar um lote" volta aos valores anteriores a ele.
-7. DNSSEC: cancelar a troca de chave, confirmar a remoção do DS, escolher NSEC ou NSEC3, informar o TTL do DS.
-8. Registro de consultas: rota para o servidor inteiro e rota de leitura do log.
-9. Contas: alterar conta, permissão por zona, redefinir senha; filtrar auditoria e acessos por conta.
-10. Convenções: `@` para o topo da zona, nomes relativos, alvos completos com ponto final, serial definido pelo servidor,
-    papéis em inglês. Avisar quando um TXT sem aspas vira várias strings (revisão da 071).
-11. Um tipo de registro sem formulário (DNSKEY, tipo desconhecido) ainda falha ao abrir "Edit": mostrar só leitura. As
-    exclusões respondem 204 sem corpo, e o 429 leva `Retry-After` (tarefa 100).
-12. Números das respostas: inteiros, com faixa, e listas de até 1.000 itens, conferidos pela interface (revisão da 100).
-
-Resultado incerto de uma gravação (tarefa 108), para o `openapi.yaml`:
-
-- todo problema da API tem `code` estável e significa que nada foi feito; um código próprio para resultado desconhecido, como erro de disco
-  na confirmação; a API não usa 502 nem 504;
-- um erro com `code` garante que tudo foi desfeito, também em 5xx; nome de token e de chave TSIG é único (revisão da 108);
-- `zone_exists` e `version_conflict` entram no contrato;
-- criar token ou chave TSIG não tem versão: recusar nome repetido ou aceitar um identificador do pedido;
-- registro de consultas, debug, senha e permissão nova não têm `If-Match`;
-- um conjunto criado sem resposta e excluído por outra pessoa é criado de novo pela nova tentativa.
-
-Para a primeira tarefa de `api` da F2: `config check` (texto e `--json`) e a linha `started` dizem qual conjunto de padrões vale, o do host ou o da
-imagem (revisão da 104).
 
 ## Para a F3: sincronização (da 076 e da 077)
 
@@ -479,10 +458,12 @@ Nenhuma ainda. O ciclo de auditoria começa depois da F7 (D-0052).
 
 ## Versões publicadas
 
+- 0.0.2 (2026-12-14, commit 60d93a5, pré-lançamento): binários amd64 e arm64 e `SHA256SUMS` na release `v0.0.2`, sem assinatura; duas execuções de `make dist` deram as mesmas somas, os arquivos baixados da release conferem, e os dois executaram `version` em contêiner Linux (amd64 por emulação). Imagem não publicada (P-05).
 - 0.0.1 (2026-12-13, commit 6de2d2d, pré-lançamento): binários amd64 e arm64 e `SHA256SUMS` na release `v0.0.1`, sem assinatura; os dois executaram `version` em contêiner Linux (amd64 por emulação). Imagem não publicada (P-05).
 
 ## Convenções da sessão
 
+- Regras comuns a todos os agentes: `regras-agentes.md`, no scratchpad da sessão; cada despacho manda ler esse arquivo.
 - Agrupar os commits de `tasks/` e enviá-los quando nenhuma entrega estiver em envio: cada avanço do `main` obriga a entrega
   a repetir o `make check` inteiro (a 072 repetiu 7 vezes).
 - Reserva: a sessão principal marca a tarefa `em-andamento`, faz commit e envia; depois despacha o sub-agente.
