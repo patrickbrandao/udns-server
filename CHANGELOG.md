@@ -12,6 +12,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   zone that takes long is signed apart, while the edits and the queries go on, and one that has a DS record and is not
   signed yet answers `SERVFAIL`. The log and `/metrics` say when a zone is not signed as it should be, and when a
   signature is out of its time. Enabling DNSSEC and renewing the signatures are not in `serve` yet.
+- Zones and records through the HTTP API: list, search, create and delete zones, read and change sets of records, one by one
+  or up to 1000 in a batch that is written whole or not at all, read the history and restore from it. Batches and
+  restorations have a dry run. An edit of something that changed after it was read is refused, with the current value.
 - `udns-server serve` answers the first routes of the HTTP API, on `http.listen` and, with `https.cert_file` and
   `https.key_file`, on `https.listen`: sign-in and session, the password of the account, status, accounts, permissions and
   tokens. Passwords, sessions and tokens are refused over HTTP, except from the machine itself and from the proxies of

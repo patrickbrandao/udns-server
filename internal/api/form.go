@@ -14,6 +14,7 @@ import (
 // form reads the object of a body field by field, and gathers everything that is wrong in it. Every field that
 // the request may have has to be read, or asked for with has: the others are refused.
 type form struct {
+	what     string // "request", or "item" of a list of it
 	fields   map[string]jsontext.Value
 	known    map[string]bool
 	findings []finding
@@ -22,7 +23,7 @@ type form struct {
 // readForm reads a body. JSON with a name twice, or that is not UTF-8, is refused: programs do not agree on what
 // it says.
 func readForm(body []byte) (*form, error) {
-	f := &form{known: map[string]bool{}}
+	f := &form{what: "request", known: map[string]bool{}}
 	if !jsontext.Value(body).IsValid() {
 		return nil, malformed("The body is not valid JSON.")
 	}
@@ -134,19 +135,54 @@ func (f *form) instant(name string) time.Time {
 	return t
 }
 
-// done returns everything that is wrong, or nil. The name of a field that does not exist is not repeated: it may
-// be anything.
-func (f *form) done() error {
+// integer returns a whole number from zero to the limit, or other when the request does not have the field.
+func (f *form) integer(name string, limit, other uint32) uint32 {
+	if !f.has(name) {
+		return other
+	}
+	var n uint32
+	// Only digits: 3e2 and 300.0 are the same number for some programs, and not for others.
+	if v := f.fields[name]; v.Kind() != '0' || json.Unmarshal(v, &n) != nil || n > limit {
+		f.fail(name, "Must be a whole number from 0 to %d.", limit)
+	}
+	return n
+}
+
+// objects returns a list of 1 to most objects. Each one is a form of its own: see add.
+func (f *form) objects(name string, most int) []*form {
+	v := f.value(name)
+	if v == nil {
+		return nil
+	}
+	var items []map[string]jsontext.Value
+	if v.Kind() != '[' || json.Unmarshal(v, &items) != nil || len(items) == 0 || len(items) > most {
+		f.fail(name, "Must be a list of 1 to %d objects.", most)
+		return nil
+	}
+	out := make([]*form, len(items))
+	for i, fields := range items {
+		out[i] = &form{what: "item", fields: fields, known: map[string]bool{}}
+	}
+	return out
+}
+
+// all returns everything that is wrong. The name of a field that does not exist is not repeated: it may be
+// anything.
+func (f *form) all() []finding {
 	for name := range f.fields {
 		if !f.known[name] {
 			known := slices.Sorted(maps.Keys(f.known))
-			f.findings = append(f.findings, finding{Detail: "There is a field that does not exist. This request has: " +
+			return append(f.findings, finding{Detail: "There is a field that does not exist. This " + f.what + " has: " +
 				strings.Join(known, ", ") + "."})
-			break
 		}
 	}
-	if len(f.findings) == 0 {
-		return nil
+	return f.findings
+}
+
+// done returns everything that is wrong as an error, or nil.
+func (f *form) done() error {
+	if findings := f.all(); len(findings) > 0 {
+		return invalid("invalid_request", findings...)
 	}
-	return invalid("invalid_request", f.findings...)
+	return nil
 }

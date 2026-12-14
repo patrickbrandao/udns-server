@@ -1,0 +1,296 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+// changeView is the schema HistoryChange of the contract.
+type changeView struct {
+	Item    string     `json:"item"`
+	Action  string     `json:"action"`
+	Name    *string    `json:"name"`
+	Type    *string    `json:"type"`
+	Before  *valueView `json:"before"`
+	After   *valueView `json:"after"`
+	Applied bool       `json:"applied"`
+}
+
+// batchView is the schema Batch of the contract.
+type batchView struct {
+	ID      string        `json:"id"`
+	Time    time.Time     `json:"time"`
+	Author  string        `json:"author"`
+	Origin  string        `json:"origin"`
+	Server  string        `json:"server"`
+	Changes []*changeView `json:"changes"`
+}
+
+// contentKinds are the kinds of items that the history of a zone shows. TSIG keys and permissions have the audit, which
+// is for administrators.
+var contentKinds = []store.Kind{store.KindRRset, store.KindZone, store.KindDNSSEC, store.KindDNSSECKey}
+
+func viewChange(c store.HistoryChange) *changeView {
+	v := &changeView{Item: "rrset", Action: "changed", Applied: !c.Overridden}
+	switch c.Key.Kind {
+	case store.KindRRset:
+		name, typ := relativeText(c.Key.Name, c.Key.Zone), c.Key.Type.String()
+		v.Name, v.Type = &name, &typ
+		v.Before, v.After = viewValue(c.Key.Type, c.Previous), viewValue(c.Key.Type, c.Value)
+		if v.Before == nil {
+			v.Action = "created"
+		}
+	case store.KindZone:
+		if v.Item = "zone"; c.Op == store.OpCreate || c.Op == store.OpRecreate {
+			v.Action = "created"
+		}
+	default:
+		// The state of DNSSEC and each key are items of their own; for who reads, they are one thing that changed.
+		v.Item = "dnssec"
+		return v
+	}
+	if c.Op == store.OpDelete {
+		v.Action = "deleted"
+	}
+	return v
+}
+
+// viewBatch writes a batch with what the caller may see of it, or returns nil when that is nothing.
+func (a *API) viewBatch(b store.HistoryBatch) *batchView {
+	if len(b.Changes) == 0 {
+		return nil
+	}
+	v := &batchView{ID: b.Version.String(), Time: b.Time.UTC(), Author: b.Author, Origin: "server", Server: b.Origin.String()}
+	switch b.Source {
+	case store.SourceWeb, store.SourceAPI, store.SourceMCP, store.SourceCLI:
+		v.Origin = string(b.Source)
+	case store.SourceDNSUpdate:
+		v.Origin = "dns_update"
+	}
+	if b.Origin == a.Store.ServerID() {
+		v.Server = a.Server
+	}
+	var dnssec *changeView
+	for _, c := range b.Changes {
+		change := viewChange(c)
+		if change.Item == "dnssec" {
+			if dnssec != nil {
+				dnssec.Applied = dnssec.Applied || change.Applied
+				continue
+			}
+			dnssec = change
+		}
+		v.Changes = append(v.Changes, change)
+	}
+	return v
+}
+
+// floor returns the version that the history begins at, for the caller: who is not an administrator does not see what
+// another zone of the same name had, before this one was created.
+func (a *API) floor(r *request) (store.Version, error) {
+	z, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
+	if !ok {
+		return store.Version{}, notFound()
+	}
+	if r.role == auth.Administrator {
+		return store.Version{}, nil
+	}
+	return z.Floor, nil
+}
+
+// above takes out of a batch what is from before the floor. A server that did not know that the zone had been created
+// again may have changed the old one later.
+func above(b store.HistoryBatch, floor store.Version) store.HistoryBatch {
+	b.Changes = slices.DeleteFunc(b.Changes, func(c store.HistoryChange) bool {
+		return b.Version.Less(floor) || c.Created.Zone.Less(floor)
+	})
+	return b
+}
+
+func (a *API) listHistory(r *request) (reply, error) {
+	limit, last, err := r.pageOf()
+	if err != nil {
+		return reply{}, err
+	}
+	q := store.HistoryQuery{Kinds: contentKinds, Zone: r.zone, Limit: limit + 1, Size: pageSize / 2}
+	if last != "" {
+		if q.Before, err = store.ParseVersion(last); err != nil || q.Before.IsZero() {
+			return reply{}, newProblem("invalid_cursor", "The cursor is not of this list. Read it from the start.")
+		}
+	}
+	filter, err := r.setFilter()
+	if err != nil {
+		return reply{}, err
+	}
+	if q.Name, q.Type = filter.name, filter.typ; q.Name != nil || q.Type != 0 {
+		q.Kinds = []store.Kind{store.KindRRset}
+	}
+	free, err := a.hold(r)
+	if err != nil {
+		return reply{}, err
+	}
+	defer free()
+	floor, err := a.floor(r)
+	if err != nil {
+		return reply{}, err
+	}
+	out, size := page{Items: []json.RawMessage{}}, 0
+	for {
+		batches, err := a.Store.History(r, q)
+		if err != nil {
+			return reply{}, err
+		}
+		if len(batches) == 0 {
+			return reply{body: out}, nil
+		}
+		for _, b := range batches {
+			view := a.viewBatch(above(b, floor))
+			if view == nil {
+				q.Before = b.Version
+				continue
+			}
+			if len(out.Items) == limit || size >= pageSize {
+				next := r.cursor(q.Before.String())
+				out.NextCursor = &next
+				return reply{body: out}, nil
+			}
+			data, err := json.Marshal(view)
+			if err != nil {
+				return reply{}, err
+			}
+			size += len(data)
+			out.Items = append(out.Items, data)
+			q.Before = b.Version
+		}
+	}
+}
+
+// visible checks that a batch is in the history that the caller sees. For the others, it does not exist.
+func (a *API) visible(r *request, batch store.Version) error {
+	floor, err := a.floor(r)
+	if err != nil {
+		return err
+	}
+	next := batch // the version just after it
+	if next.Server++; next.Server == 0 {
+		next.Time++
+	}
+	found, err := a.Store.History(r, store.HistoryQuery{Kinds: contentKinds, Zone: r.zone, Before: next, Limit: 1})
+	if err != nil {
+		return err
+	}
+	if len(found) == 0 || found[0].Version != batch || len(above(found[0], floor).Changes) == 0 {
+		return notFound()
+	}
+	return nil
+}
+
+func (a *API) restoreZone(r *request) (reply, error) {
+	f, err := readForm(r.body)
+	if err != nil {
+		return reply{}, err
+	}
+	by := r.caller.Edit()
+	target := store.Restore{Author: by.Author, Source: by.Source, Zone: store.ZoneKey(r.zone), Newest: r.base}
+	target.Scope = store.RestoreScope(f.word("scope", string(store.RestoreSet), string(store.RestoreBatch), string(store.RestoreInstant)))
+	target.Batch = f.version("batch")
+	if target.Scope == store.RestoreSet {
+		id := r.readSetID(f)
+		target.Name, target.Type = id.Name, id.Type
+	}
+	if target.Scope != store.RestoreInstant && f.has("value") {
+		target.After = f.word("value", "before", "after") == "after"
+	}
+	if target.Scope == "" { // it is what is wrong
+		f.known["name"], f.known["type"], f.known["value"] = true, true, true
+	}
+	if err := f.done(); err != nil {
+		return reply{}, err
+	}
+	free, err := a.hold(r)
+	if err != nil {
+		return reply{}, err
+	}
+	defer free()
+	if err := a.visible(r, target.Batch); err != nil {
+		return reply{}, err
+	}
+	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
+		return reply{}, err
+	}
+	run := a.Store.Restore
+	if r.dryRun {
+		run = a.Store.PreviewRestore
+	}
+	done, err := run(r, target)
+	if _, ok := errors.AsType[*store.ConflictError](err); ok {
+		return reply{}, a.zoneConflict(r)
+	}
+	if e, ok := errors.AsType[*store.InvalidError](err); ok {
+		return reply{}, r.refusal(e.Items, false)
+	}
+	if err != nil {
+		return reply{}, err
+	}
+	if r.dryRun {
+		// If the zone was created again meanwhile, the answer may have what the old one had.
+		if err := a.visible(r, target.Batch); err != nil {
+			return reply{}, err
+		}
+	}
+	body, err := a.viewResult(r, done.Result, r.restoreWarnings(done))
+	if err != nil {
+		return reply{}, err
+	}
+	body.ContentVersion = done.Newest.String()
+	return reply{body: body, version: done.Newest}, nil
+}
+
+// restoreWarnings says what a restoration takes away, and what it does not bring back.
+func (r *request) restoreWarnings(done store.Restoration) []finding {
+	places := map[store.Key]int{}
+	for i, c := range done.Changes {
+		places[c.Key] = i
+	}
+	place := func(k store.Key, detail string) finding {
+		f := finding{Detail: detail}.about(store.SetID{Name: k.Name, Type: k.Type}, r.zone)
+		if i, ok := places[k]; ok {
+			f.Index = &i
+		}
+		return f
+	}
+	var out []finding
+	for _, later := range done.Later {
+		out = append(out, place(later.Key, "This set changed again after the batch, at "+
+			instantOf(later.Version).Format("2006-01-02 15:04:05")+" UTC. The restoration takes that change away."))
+	}
+	said := map[store.Kind]bool{}
+	for _, not := range done.NotRestored {
+		k := not.Key.Kind
+		if k == store.KindDNSSECKey {
+			k = store.KindDNSSEC
+		}
+		switch {
+		case k == store.KindRRset:
+			out = append(out, place(not.Key, "This set does not come back. "+sentence(not.Err)))
+			continue
+		case said[k], k == store.KindPermission && r.role != auth.Administrator:
+			continue // who sees the permissions is told so, and nobody is told of which ones
+		}
+		said[k] = true
+		switch k {
+		case store.KindDNSSEC:
+			out = append(out, finding{Detail: "DNSSEC stays as it is now: its state and its keys do not come back."})
+		case store.KindTSIGKey:
+			out = append(out, finding{Detail: "The TSIG keys stay as they are now: the ones that were deleted do not come back."})
+		case store.KindPermission:
+			out = append(out, finding{Detail: "The permissions in the zone stay as they are now."})
+		}
+	}
+	return out
+}

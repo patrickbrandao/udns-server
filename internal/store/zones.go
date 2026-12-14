@@ -33,6 +33,9 @@ type zoneCopy struct {
 	sets     []dns.RRset
 	problems []dns.Problem
 	serial   uint32
+	// marked and head are for ZoneInfo. They may be all that a batch changes of a zone.
+	marked []markedSet
+	head   zoneHead
 }
 
 // ZoneProblem is something wrong with a zone, or a warning about it.
@@ -107,7 +110,9 @@ func (s *Store) loadZones(ctx context.Context) error {
 // returns are the ones that this version of the program does not accept.
 func (s *Store) loadZone(t *txn, zone Item) (c *zoneCopy, rejected []Item, err error) {
 	var sets []dns.RRset
+	var marked []markedSet
 	err = s.eachRRset(t, zone.Key.setsQuery(), func(item Item) {
+		marked = mark(marked, item)
 		switch {
 		case item.Value.Rejected != nil:
 			rejected = append(rejected, item)
@@ -119,6 +124,10 @@ func (s *Store) loadZone(t *txn, zone Item) (c *zoneCopy, rejected []Item, err e
 		return nil, nil, err
 	}
 	c = newZoneCopy(zone.Key.Zone, sets, zone.Newest.Serial())
+	c.marked = marked
+	if c.head, err = loadHead(t, zone.Key); err != nil {
+		return nil, nil, err
+	}
 	c.dnssec, err = loadDNSSEC(t, zone.Key)
 	return c, rejected, err
 }
@@ -229,8 +238,10 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			return nil, nil, err
 		}
 		if z.after != before {
-			next.zones[k] = z.after
 			next.renewed = append(next.renewed, z)
+		}
+		if z.renewHead(r); z.after != before {
+			next.zones[k] = z.after
 			next.changed = true
 		}
 		problems = append(problems, compare(k, before, z.after)...)
@@ -278,8 +289,13 @@ func (s *Store) patchZone(t *txn, zone Key, before *zoneCopy, changed []Key, ser
 			sets = append(sets, before.sets[i])
 		}
 	}
+	marked := slices.DeleteFunc(slices.Clone(before.marked), func(m markedSet) bool {
+		_, ok := read[set{m.Name, m.Type}]
+		return ok
+	})
 	for _, k := range read {
 		err := s.eachRRset(t, k.query(), func(item Item) {
+			marked = mark(marked, item)
 			if item.Active {
 				sets = append(sets, *item.Value.RRset)
 			}
@@ -288,7 +304,10 @@ func (s *Store) patchZone(t *txn, zone Key, before *zoneCopy, changed []Key, ser
 			return nil, err
 		}
 	}
-	return newZoneCopy(zone.Zone, sets, serial), nil
+	slices.SortFunc(marked, func(a, b markedSet) int { return a.compare(b.SetID) })
+	after := newZoneCopy(zone.Zone, sets, serial)
+	after.marked = marked
+	return after, nil
 }
 
 // compare returns the problems of a zone, and which ones it did not have before.

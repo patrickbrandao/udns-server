@@ -22,6 +22,23 @@ func (a *API) allRoutes() []route {
 
 		{method: get, path: "/status", quiet: true, handle: a.getStatus},
 
+		{method: get, path: "/zones", role: auth.Viewer, credentials: anyCredential, query: lists("search", "query_log"), handle: a.listZones},
+		{method: post, path: "/zones", role: admin, body: maxBody, handle: a.createZones},
+		{method: get, path: "/zones/{zone}", role: auth.Viewer, credentials: anyCredential, handle: a.getZone},
+		{method: del, path: "/zones/{zone}", role: admin, version: needsVersion, handle: a.deleteZone},
+		{method: get, path: "/zones/{zone}/rrsets", role: auth.Viewer, credentials: anyCredential,
+			query: lists("name", "type", "search", "active"), handle: a.listRRsets},
+		{method: get, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Viewer, credentials: anyCredential, handle: a.getRRset},
+		{method: put, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Editor, credentials: anyCredential, version: versionOrNew,
+			body: maxBody, handle: a.putRRset},
+		{method: del, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Editor, credentials: anyCredential, version: needsVersion,
+			handle: a.deleteRRset},
+		{method: post, path: "/zones/{zone}/batches", role: auth.Editor, credentials: anyCredential, query: []string{"dry_run"},
+			body: maxBody, handle: a.createBatch},
+		{method: get, path: "/zones/{zone}/history", role: auth.Viewer, query: lists("name", "type"), handle: a.listHistory},
+		{method: post, path: "/zones/{zone}/restore", role: auth.Editor, query: []string{"dry_run"}, version: unlessDryRun,
+			body: maxBody, handle: a.restoreZone},
+
 		{method: get, path: "/tokens", credentials: sessionOnly, query: pageQuery, handle: a.listTokens},
 		{method: post, path: "/tokens", credentials: sessionOnly, body: maxBody, handle: a.createToken},
 		{method: del, path: "/tokens/{token}", credentials: sessionOnly, version: needsVersion, handle: a.deleteToken},
@@ -42,3 +59,6 @@ func (a *API) allRoutes() []route {
 }
 
 func getContract(*request) (reply, error) { return reply{body: contractJSON}, nil }
+
+// lists returns the parameters of a list with filters.
+func lists(filters ...string) []string { return append(filters, pageQuery...) }

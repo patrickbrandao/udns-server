@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,6 +44,24 @@ type failingStore struct {
 	writesStopped error
 	// onCommit, when not nil, is called before each Commit, once.
 	onCommit func()
+	// afterCommit is called after the next one, once.
+	afterCommit func()
+	// onPreview is the same for PreviewRestore. Only one request uses it.
+	onPreview func()
+	// reads counts the calls that a request on a zone makes.
+	reads atomic.Int64
+}
+
+func (s *failingStore) calls() int { return int(s.reads.Load()) }
+
+func (s *failingStore) Item(ctx context.Context, k store.Key) (store.Item, error) {
+	s.reads.Add(1)
+	return s.Store.Item(ctx, k)
+}
+
+func (s *failingStore) ZoneInfo(k store.Key) (store.ZoneInfo, bool) {
+	s.reads.Add(1)
+	return s.Store.ZoneInfo(k)
 }
 
 func (s *failingStore) set(read, commit error) {
@@ -68,7 +87,27 @@ func (s *failingStore) Commit(ctx context.Context, e store.Edit) (store.Result, 
 	if _, err := s.fails(); err != nil {
 		return store.Result{}, err
 	}
-	return s.Store.Commit(ctx, e)
+	result, err := s.Store.Commit(ctx, e)
+	if f := s.afterCommit; f != nil {
+		s.afterCommit = nil
+		f()
+	}
+	return result, err
+}
+
+func (s *failingStore) Restore(ctx context.Context, r store.Restore) (store.Restoration, error) {
+	if _, err := s.fails(); err != nil {
+		return store.Restoration{}, err
+	}
+	return s.Store.Restore(ctx, r)
+}
+
+func (s *failingStore) PreviewRestore(ctx context.Context, r store.Restore) (store.Restoration, error) {
+	if f := s.onPreview; f != nil {
+		s.onPreview = nil
+		f()
+	}
+	return s.Store.PreviewRestore(ctx, r)
 }
 
 func (s *failingStore) Received(ctx context.Context) (map[store.ServerID]uint64, error) {
@@ -91,7 +130,7 @@ func (s *failingStore) WritesStopped() error { return s.writesStopped }
 type tester struct {
 	*API
 
-	t     *testing.T
+	t     testing.TB
 	store *failingStore
 	log   *syncBuffer
 	// clock is the one of the limit of requests. Each call of do moves it, so that only the tests of the limit
@@ -116,7 +155,7 @@ func (b *syncBuffer) String() string {
 	return b.b.String()
 }
 
-func newTester(t *testing.T) *tester {
+func newTester(t testing.TB) *tester {
 	t.Helper()
 	db, err := store.Open(t.Context(), t.TempDir())
 	if err != nil {
@@ -154,7 +193,7 @@ func (x *tester) logged() string {
 	return x.log.String()
 }
 
-func must[T any](t *testing.T) func(v T, err error) T {
+func must[T any](t testing.TB) func(v T, err error) T {
 	return func(v T, err error) T {
 		t.Helper()
 		if err != nil {
@@ -187,14 +226,14 @@ type call struct {
 
 // answer is an answer that follows the contract.
 type answer struct {
-	t      *testing.T
+	t      testing.TB
 	status int
 	header http.Header
 	raw    []byte
 	body   map[string]any
 }
 
-func (c *call) request(t *testing.T) *http.Request {
+func (c *call) request(t testing.TB) *http.Request {
 	t.Helper()
 	var body []byte
 	switch v := c.body.(type) {
@@ -240,6 +279,16 @@ func (x *tester) do(c call) *answer {
 	x.t.Helper()
 	x.clock = x.clock.Add(time.Second)
 	return x.exchange(c)
+}
+
+// serveRaw serves a request without comparing the answer with the contract, for the tests that make several at once.
+func (x *tester) serveRaw(h *http.Request) (status int, body map[string]any) {
+	w := httptest.NewRecorder()
+	x.ServeHTTP(w, h)
+	if w.Body.Len() > 0 && json.Unmarshal(w.Body.Bytes(), &body) != nil {
+		x.t.Errorf("%s %s: %s", h.Method, h.URL, w.Body)
+	}
+	return w.Code, body
 }
 
 func (x *tester) exchange(c call) *answer {
@@ -324,6 +373,27 @@ func (a *answer) items() []map[string]any {
 	return out
 }
 
+// after returns the parameter for the page after this one. The page itself came from the one that previous says.
+func (a *answer) after(previous string) string {
+	a.t.Helper()
+	next := "&cursor=" + a.text("next_cursor")
+	if next == previous {
+		a.t.Fatalf("the same page comes again: %s", a.raw)
+	}
+	return next
+}
+
+// arrayOf and objectOf return what a field of an answer has, or nothing when it is of another kind.
+func arrayOf(v any) []any {
+	list, _ := v.([]any)
+	return list
+}
+
+func objectOf(v any) map[string]any {
+	o, _ := v.(map[string]any)
+	return o
+}
+
 func secretOf(s string) config.Secret { return config.NewSecret(s) }
 
 // addAccount creates an account, whose password is temporary.
@@ -374,6 +444,30 @@ func (x *tester) addZone(names ...string) {
 			record(dns.TypeSOA, "ns.example.net. admin.example.net. 1 3600 600 86400 300"),
 			record(dns.TypeNS, "ns.example.net."))))
 	}
+}
+
+// put writes a set of records, over the one that is there, and returns its version.
+func (x *tester) put(zone, name, typ string, records ...string) store.Version {
+	x.t.Helper()
+	origin, t := mustName(zone), must[dns.Type](x.t)(dns.ParseType(typ))
+	item := store.EditItem{Key: store.RRsetKey(origin, must[dns.Name](x.t)(dns.ParseRelativeName(name, origin)), t)}
+	if found, err := x.store.Item(x.t.Context(), item.Key); err == nil {
+		item.Base = found.Version
+	}
+	if len(records) > 0 {
+		set := must[dns.RRset](x.t)(dns.ParseRRset(item.Key.Name, t, 300, records, origin))
+		item.Value.RRset = &set
+	}
+	return must[store.Result](x.t)(x.store.Store.Commit(x.t.Context(), x.Auth.Operator().Edit(item))).Version
+}
+
+func (x *tester) zone(name string) store.ZoneInfo {
+	x.t.Helper()
+	z, ok := x.store.ZoneInfo(store.ZoneKey(mustName(name)))
+	if !ok {
+		x.t.Fatalf("there is no zone %s", name)
+	}
+	return z
 }
 
 func (x *tester) permit(name, zone string, role auth.Role) auth.Permission {

@@ -1,0 +1,745 @@
+package api
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+// valueView is the schema RRsetValue of the contract.
+type valueView struct {
+	TTL     uint32   `json:"ttl"`
+	Records []string `json:"records"`
+}
+
+// rrsetView is the schema RRset of the contract.
+type rrsetView struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	valueView
+	Active         bool      `json:"active"`
+	Editable       bool      `json:"editable"`
+	InactiveReason *string   `json:"inactive_reason"`
+	SupersededBy   []string  `json:"superseded_by"`
+	Supersedes     []string  `json:"supersedes"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	UpdatedBy      *string   `json:"updated_by"`
+	Version        string    `json:"version"`
+}
+
+const (
+	// maxRecords and maxRecordText are the limits of the contract for the records of a set.
+	maxRecords    = 2500
+	maxRecordText = 140000
+	// detailsChunk is how many bytes of records are read at once: the texts and the JSON of them take some times
+	// more.
+	detailsChunk = 256 << 10
+)
+
+// relativeText writes a name of a zone as the contract says.
+func relativeText(n, zone dns.Name) string {
+	if n.Equal(zone) {
+		return "@"
+	}
+	return strings.TrimSuffix(nameText(n), "."+nameText(zone))
+}
+
+// appendRelative does the same as relativeText, with nearly no work for the names that have no character to escape: a
+// search looks at all the names of the zone.
+func appendRelative(dst []byte, n, zone dns.Name) []byte {
+	start := len(dst)
+	wire := n.Lower().AppendWire(dst)
+	end := len(wire) - zone.Len()
+	if end <= start {
+		return append(dst, '@')
+	}
+	for i := start; i < end; {
+		next := i + 1 + int(wire[i])
+		for _, c := range wire[i+1 : next] {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' && c != '*' {
+				return append(wire[:start], relativeText(n, zone)...)
+			}
+		}
+		wire[i] = '.'
+		i = next
+	}
+	return append(wire[:start], wire[start+1:end]...)
+}
+
+// viewValue writes the records of a set, also of one that this version does not accept, or returns nil for none.
+func viewValue(t dns.Type, v store.Value) *valueView {
+	if v.IsZero() {
+		return nil
+	}
+	if v.RRset != nil {
+		out := &valueView{TTL: v.RRset.TTL}
+		for record := range v.RRset.Records() {
+			out.Records = append(out.Records, recordText(t, record.Data))
+		}
+		return out
+	}
+	// It may have anything: the answer follows the contract all the same.
+	out := &valueView{TTL: min(v.Raw.TTL, dns.MaxTTL)}
+	for _, data := range v.Raw.Data[:min(len(v.Raw.Data), maxRecords)] {
+		out.Records = append(out.Records, recordText(t, data))
+	}
+	if len(out.Records) == 0 {
+		out.Records = []string{string(dns.AppendUnknownData(nil, nil))}
+	}
+	return out
+}
+
+func recordText(t dns.Type, data []byte) string {
+	text := dns.AppendData(nil, t, data)
+	if len(text) > maxRecordText {
+		text = dns.AppendUnknownData(nil, data)
+	}
+	return string(text)
+}
+
+func typeTexts(types []dns.Type) []string {
+	out := make([]string, len(types))
+	for i, t := range types {
+		out[i] = t.String()
+	}
+	return out
+}
+
+func viewRRset(d store.SetDetails) rrsetView {
+	v := rrsetView{
+		Name: relativeText(d.Key.Name, d.Key.Zone), Type: d.Key.Type.String(), valueView: *viewValue(d.Key.Type, d.Value),
+		Active: d.Active, Editable: d.Key.Type.Editable(), SupersededBy: typeTexts(d.SupersededBy), Supersedes: typeTexts(d.Supersedes),
+		UpdatedAt: instantOf(d.Version), Version: d.Version.String(),
+	}
+	if !d.Active {
+		reason := "not_accepted"
+		if d.Superseded {
+			reason = "superseded"
+		}
+		v.InactiveReason = &reason
+	}
+	if d.Author != "" {
+		v.UpdatedBy = &d.Author
+	}
+	return v
+}
+
+// relativeName reads the name of a set, relative to its zone, and says what is wrong with it.
+func relativeName(text string, zone dns.Name) (dns.Name, string) {
+	n, err := dns.ParseRelativeName(text, zone)
+	switch {
+	case len(text) > maxNameText:
+		return n, "Is too long."
+	case err != nil:
+		return n, sentence(err)
+	case text != "@" && !zone.IsRoot():
+		if whole, err := dns.ParseName(text); err == nil && whole.Equal(n) {
+			return n, "Must be relative to the zone, without the final dot. @ is the zone itself."
+		}
+	}
+	return n.Lower(), ""
+}
+
+// readType reads the type of a set, and says what is wrong with it. The contract has them in capital letters.
+func readType(text string) (dns.Type, string) {
+	t, err := dns.ParseType(text)
+	switch {
+	case err != nil:
+		return 0, sentence(err)
+	case text != strings.ToUpper(text):
+		return 0, "Must be in capital letters, such as AAAA."
+	}
+	return t, ""
+}
+
+// setOfPath returns the set that the path says. What could not be one does not exist.
+func (r *request) setOfPath() (id store.SetID, badName, badType string) {
+	id.Name, badName = relativeName(r.params[1], r.zone)
+	id.Type, badType = readType(r.params[2])
+	return id, badName, badType
+}
+
+// allow checks whether the caller may read or change a set. It has to be called right before that.
+func (r *request) allow(action auth.Action, id store.SetID) error {
+	err := r.caller.Check(r, auth.Request{Action: action, Zone: r.zone, Name: id.Name, Type: id.Type})
+	if errors.Is(err, auth.ErrForbidden) && r.identity.ACMEOnly {
+		return newProblem("credential_not_accepted", "This token is only for the TXT records of ACME challenges, below the name that it has.")
+	}
+	return err
+}
+
+// sees reports whether the caller may read a set, for what is left out when it may not.
+func (r *request) sees(id store.SetID) (bool, error) {
+	if !r.identity.ACMEOnly {
+		return true, nil // the base checked the zone
+	}
+	if !id.IsChallenge() {
+		return false, nil
+	}
+	err := r.caller.Check(r, auth.Request{Action: auth.ReadRecords, Zone: r.zone, Name: id.Name, Type: id.Type})
+	if errors.Is(err, auth.ErrForbidden) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// setFilter are the parameters of the list of sets.
+type setFilter struct {
+	name   *dns.Name
+	typ    dns.Type
+	search string
+	active *bool
+}
+
+func (r *request) setFilter() (f setFilter, err error) {
+	if r.query.Has("name") {
+		n, wrong := relativeName(r.query.Get("name"), r.zone)
+		if wrong != "" {
+			return f, malformed("The parameter name is not a name relative to the zone.")
+		}
+		f.name = &n
+	}
+	if r.query.Has("type") {
+		var wrong string
+		if f.typ, wrong = readType(r.query.Get("type")); wrong != "" {
+			return f, malformed("The parameter type is not a type of record, in capital letters.")
+		}
+	}
+	if f.active, err = r.flag("active"); err != nil {
+		return f, err
+	}
+	f.search, err = r.search()
+	return f, err
+}
+
+// setKey and setOfKey are of the cursors of the list of sets.
+func setKey(id store.SetID) string {
+	return string(binary.BigEndian.AppendUint16(nil, uint16(id.Type))) + nameText(id.Name)
+}
+
+func setOfKey(key string) (id store.SetID, ok bool) {
+	if len(key) <= 2 {
+		return id, false
+	}
+	var err error
+	id.Type = dns.Type(binary.BigEndian.Uint16([]byte(key)))
+	id.Name, err = dns.ParseName(key[2:])
+	return id, err == nil
+}
+
+// pick returns the first sets of the zone, up to limit, that come after one and pass the filter.
+func (r *request) pick(z store.ZoneInfo, after store.SetID, f setFilter, limit int) (out []store.SetID, err error) {
+	if f.name != nil && after.Name.Compare(*f.name) < 0 {
+		after = store.SetID{Name: *f.name}
+	}
+	var text []byte // of a name: the same memory for all of them
+	for id, active := range z.SetsAfter(after) {
+		if text = text[:0]; f.search != "" {
+			text = appendRelative(text, id.Name, r.zone)
+		}
+		switch {
+		case f.name != nil && !id.Name.Equal(*f.name): // they are in order
+			return out, nil
+		case f.typ != 0 && id.Type != f.typ, f.active != nil && active != *f.active,
+			f.search != "" && !bytes.Contains(text, []byte(f.search)):
+			continue
+		}
+		if ok, err := r.sees(id); err != nil {
+			return nil, err
+		} else if !ok {
+			continue
+		}
+		if out = append(out, id); len(out) == limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// listRRsets finds the sets of the page in the zone in memory, and reads only these from the database.
+func (a *API) listRRsets(r *request) (reply, error) {
+	limit, last, err := r.pageOf()
+	if err != nil {
+		return reply{}, err
+	}
+	var after store.SetID
+	if last != "" {
+		var ok bool
+		if after, ok = setOfKey(last); !ok {
+			return reply{}, newProblem("invalid_cursor", "The cursor is not of this list. Read it from the start.")
+		}
+	}
+	filter, err := r.setFilter()
+	if err != nil {
+		return reply{}, err
+	}
+	free, err := a.hold(r)
+	if err != nil {
+		return reply{}, err
+	}
+	defer free()
+	z, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
+	if !ok {
+		return reply{}, notFound()
+	}
+	ids, err := r.pick(z, after, filter, limit+1)
+	if err != nil {
+		return reply{}, err
+	}
+	more := len(ids) > limit
+	ids = ids[:min(len(ids), limit)]
+	out, size := page{Items: []json.RawMessage{}}, 0
+	for len(ids) > 0 && size < pageSize {
+		details, read, err := a.Store.SetDetails(r, store.ZoneKey(r.zone), ids, min(detailsChunk, pageSize-size))
+		if err != nil {
+			return reply{}, err
+		}
+		for _, d := range details {
+			if filter.active != nil && d.Active != *filter.active {
+				continue // it changed meanwhile
+			}
+			data, err := json.Marshal(viewRRset(d))
+			if err != nil {
+				return reply{}, err
+			}
+			size += len(data)
+			out.Items = append(out.Items, data)
+		}
+		after, ids = ids[read-1], ids[read:]
+	}
+	if more || len(ids) > 0 {
+		next := r.cursor(setKey(after))
+		out.NextCursor = &next
+	}
+	return reply{body: out}, nil
+}
+
+// currentSet returns a set as it is now, or nil when it does not exist.
+func (a *API) currentSet(r *request, id store.SetID) (*store.SetDetails, error) {
+	details, _, err := a.Store.SetDetails(r, store.ZoneKey(r.zone), []store.SetID{id}, 1)
+	if err != nil || len(details) == 0 {
+		return nil, err
+	}
+	return &details[0], nil
+}
+
+func (a *API) getRRset(r *request) (reply, error) {
+	id, badName, badType := r.setOfPath()
+	if badName != "" || badType != "" {
+		return reply{}, notFound()
+	}
+	if err := r.allow(auth.ReadRecords, id); err != nil {
+		return reply{}, err
+	}
+	d, err := a.currentSet(r, id)
+	if err != nil {
+		return reply{}, err
+	}
+	if d == nil {
+		return reply{}, notFound()
+	}
+	return reply{body: viewRRset(*d), version: d.Version}, nil
+}
+
+// readSet reads the TTL and the records of a set, and returns what the user should look at in them.
+func readSet(f *form, id store.SetID, zone dns.Name) (store.Value, []string) {
+	ttl := f.integer("ttl", dns.MaxTTL, newTTL)
+	texts := f.texts("records", maxRecords)
+	switch {
+	case len(f.findings) > 0 || id.Type == 0:
+		return store.Value{}, nil
+	case !id.Type.Editable():
+		f.fail("type", "%s", sentence(store.ErrNotEditable))
+		return store.Value{}, nil
+	}
+	set, err := dns.ParseRRset(id.Name, id.Type, ttl, texts, zone)
+	if err != nil {
+		f.fail("records", "%s", cut(sentence(err)))
+		return store.Value{}, nil
+	}
+	var warnings []string
+	if slices.ContainsFunc(texts, func(text string) bool { return becameStrings(id.Type, text, zone) }) {
+		warnings = append(warnings, "Without quotes, the value became several strings, which are read together without spaces.")
+	}
+	return store.Value{RRset: &set}, warnings
+}
+
+// becameStrings reports whether the text of a record, written without quotes, has several strings: who wrote it
+// hardly wanted to lose the spaces.
+func becameStrings(t dns.Type, text string, zone dns.Name) bool {
+	if t != dns.TypeTXT || strings.ContainsAny(text, `"`) || strings.HasPrefix(text, `\#`) {
+		return false
+	}
+	data, err := dns.ParseData(t, text, zone)
+	return err == nil && len(data) > 0 && len(data) > 1+int(data[0])
+}
+
+// about adds the set to a finding.
+func (f finding) about(id store.SetID, zone dns.Name) finding {
+	name, typ := relativeText(id.Name, zone), id.Type.String()
+	f.Name, f.Type = &name, &typ
+	return f
+}
+
+func (a *API) putRRset(r *request) (reply, error) {
+	f, err := readForm(r.body)
+	if err != nil {
+		return reply{}, err
+	}
+	id, badName, badType := r.setOfPath()
+	if badName != "" {
+		f.fail("name", "%s", badName)
+	}
+	if badType != "" {
+		f.fail("type", "%s", badType)
+	}
+	if len(f.findings) == 0 {
+		// What an ACME token may not change is refused as such, whatever is wrong in the rest.
+		if err := r.allow(auth.EditRecords, id); err != nil {
+			return reply{}, err
+		}
+	}
+	value, notes := readSet(f, id, r.zone)
+	if err := f.done(); err != nil {
+		return reply{}, err
+	}
+	result, err := a.edit(r, []store.EditItem{{Key: store.RRsetKey(r.zone, id.Name, id.Type), Base: r.base, Value: value}})
+	if err != nil {
+		return reply{}, a.setProblem(r, id, err)
+	}
+	var warnings []finding
+	for _, note := range notes {
+		warnings = append(warnings, fieldFinding("records", note).about(id, r.zone))
+	}
+	body, err := a.viewResult(r, result, warnings)
+	return reply{body: body, version: result.Version}, err
+}
+
+func (a *API) deleteRRset(r *request) (reply, error) {
+	id, badName, badType := r.setOfPath()
+	if badName != "" || badType != "" {
+		return reply{}, notFound()
+	}
+	if _, err := a.edit(r, []store.EditItem{{Key: store.RRsetKey(r.zone, id.Name, id.Type), Base: r.base}}); err != nil {
+		p := a.setProblem(r, id, err)
+		if e, ok := errors.AsType[*problem](p); ok && e.code == "version_conflict" && e.extra["current"] == nil {
+			return reply{}, notFound() // as for any other item that is to be deleted
+		}
+		return reply{}, p
+	}
+	return reply{status: http.StatusNoContent}, nil
+}
+
+// edit makes a batch, or only says what it would do. The permission comes just before it, for each set.
+func (a *API) edit(r *request, items []store.EditItem) (store.Result, error) {
+	for _, item := range items {
+		if err := r.allow(auth.EditRecords, store.SetID{Name: item.Key.Name, Type: item.Key.Type}); err != nil {
+			return store.Result{}, err
+		}
+	}
+	if r.dryRun {
+		return a.Store.Preview(r, r.caller.Edit(items...))
+	}
+	return a.Store.Commit(r, r.caller.Edit(items...))
+}
+
+// setProblem returns what the client gets for a change of one set that was refused.
+func (a *API) setProblem(r *request, id store.SetID, err error) error {
+	if _, ok := errors.AsType[*store.ConflictError](err); ok {
+		d, err := a.currentSet(r, id)
+		if err != nil {
+			return err
+		}
+		if d == nil {
+			return conflict("set", nil)
+		}
+		return conflict("set", viewRRset(*d))
+	}
+	if e, ok := errors.AsType[*store.InvalidError](err); ok {
+		return r.refusal(e.Items, false)
+	}
+	return err
+}
+
+const maxBatch = store.MaxBatchItems
+
+func (a *API) createBatch(r *request) (reply, error) {
+	f, err := readForm(r.body)
+	if err != nil {
+		return reply{}, err
+	}
+	free, err := a.hold(r)
+	if err != nil {
+		return reply{}, err
+	}
+	defer free()
+	var items []store.EditItem
+	var warnings []finding
+	for i, change := range f.objects("changes", maxBatch) {
+		item, notes := r.readChange(change)
+		id := store.SetID{Name: item.Key.Name, Type: item.Key.Type}
+		// place says where a finding is. The name and the type only go when they are right.
+		place := func(found finding) finding {
+			found.Index = &i
+			if id.Type != 0 {
+				found = found.about(id, r.zone)
+			}
+			return found
+		}
+		for _, found := range change.all() {
+			f.findings = append(f.findings, place(found))
+		}
+		for _, note := range notes {
+			warnings = append(warnings, place(fieldFinding("records", note)))
+		}
+		items = append(items, item)
+	}
+	if err := f.done(); err != nil {
+		return reply{}, err
+	}
+	result, err := a.edit(r, items)
+	if e, ok := errors.AsType[*store.ConflictError](err); ok {
+		return reply{}, a.batchConflict(r, e)
+	}
+	if e, ok := errors.AsType[*store.InvalidError](err); ok {
+		return reply{}, r.refusal(e.Items, true)
+	}
+	if err != nil {
+		return reply{}, err
+	}
+	body, err := a.viewResult(r, result, warnings)
+	return reply{body: body}, err
+}
+
+// readChange reads one change of a batch. The type of the key is zero when the name or the type are wrong.
+func (r *request) readChange(f *form) (item store.EditItem, notes []string) {
+	op := f.word("op", "put", "delete")
+	id := r.readSetID(f)
+	if f.known["version"] = true; op == "put" {
+		if f.orNull("version", func() { item.Base = f.version("version") }) {
+			item.Base = store.Version{}
+		}
+		item.Value, notes = readSet(f, id, r.zone)
+	} else if op == "delete" {
+		item.Base = f.version("version")
+	} else {
+		f.known["ttl"], f.known["records"] = true, true // the operation is what is wrong
+	}
+	item.Key = store.RRsetKey(r.zone, id.Name, id.Type)
+	return item, notes
+}
+
+// readSetID reads the fields name and type, and returns the zero value when one of them is wrong.
+func (r *request) readSetID(f *form) (id store.SetID) {
+	before := len(f.findings)
+	if text := f.text("name", maxNameText); len(f.findings) == before {
+		var wrong string
+		if id.Name, wrong = relativeName(text, r.zone); wrong != "" {
+			f.fail("name", "%s", wrong)
+		}
+	}
+	named := len(f.findings)
+	if text := f.text("type", 16); len(f.findings) == named {
+		var wrong string
+		if id.Type, wrong = readType(text); wrong != "" {
+			f.fail("type", "%s", wrong)
+		}
+	}
+	if len(f.findings) > before {
+		return store.SetID{Name: r.zone}
+	}
+	return id
+}
+
+// version returns a version of the form of the contract.
+func (f *form) version(name string) store.Version {
+	before := len(f.findings)
+	text := f.text(name, 64)
+	if len(f.findings) == before && !isVersion(text) {
+		f.fail(name, "Must be a version, as it was read.")
+	}
+	return versionOf(text)
+}
+
+// batchConflict returns the problem of a batch with sets that changed after they were read, with them as they are now.
+func (a *API) batchConflict(r *request, e *store.ConflictError) error {
+	type view struct {
+		Index   int             `json:"index"`
+		Name    string          `json:"name"`
+		Type    string          `json:"type"`
+		Current json.RawMessage `json:"current"`
+	}
+	var conflicts []view
+	size := 0
+	for _, c := range e.Items {
+		if size >= pageSize {
+			break // the client reads these again, and finds the others in the next attempt
+		}
+		d, err := a.currentSet(r, store.SetID{Name: c.Key.Name, Type: c.Key.Type})
+		if err != nil {
+			return err
+		}
+		current := json.RawMessage("null")
+		if d != nil {
+			if current, err = json.Marshal(viewRRset(*d)); err != nil {
+				return err
+			}
+		}
+		size += len(current)
+		conflicts = append(conflicts, view{c.Index, relativeText(c.Key.Name, r.zone), c.Key.Type.String(), current})
+	}
+	p := newProblem("version_conflict", "Some sets changed after they were read. Nothing was written.")
+	p.extra = map[string]any{"conflicts": conflicts}
+	return p
+}
+
+// editResult is the schema EditResult of the contract.
+type editResult struct {
+	Batch          *string       `json:"batch"`
+	Changes        []*changeView `json:"changes"`
+	Problems       []finding     `json:"problems"`
+	Warnings       []finding     `json:"warnings"`
+	ContentVersion string        `json:"content_version"`
+}
+
+// aheadLimit is how far the clock of the server may be from the others before they stop taking its changes.
+const aheadLimit = 24 * time.Hour
+
+// viewResult writes what an edit did, or would do. What was wrong in the request itself is an error also in a dry run:
+// only what the zone would have wrong goes in problems.
+func (a *API) viewResult(r *request, result store.Result, warnings []finding) (*editResult, error) {
+	if slices.ContainsFunc(result.Problems, func(e *store.ItemError) bool { return !ofZone(e.Err) }) {
+		return nil, r.refusal(result.Problems, true)
+	}
+	out := &editResult{Changes: []*changeView{}, Problems: []finding{}, ContentVersion: result.Version.String()}
+	if !result.Version.IsZero() {
+		batch := result.Version.String()
+		out.Batch = &batch
+	} else if z, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone)); ok {
+		out.ContentVersion = z.Newest.String()
+	} else {
+		return nil, notFound()
+	}
+	for _, c := range result.Changes {
+		out.Changes = append(out.Changes, viewChange(store.HistoryChange{Change: c}))
+	}
+	for _, e := range result.Problems[:min(len(result.Problems), maxFindings)] {
+		out.Problems = append(out.Problems, r.findingOf(e, true))
+	}
+	for i := range result.Warnings {
+		w := &result.Warnings[i]
+		id := store.SetID{Name: w.Name.Lower(), Type: w.Type}
+		// What was there before may be of sets that an ACME token does not see. Once the change is written, not knowing
+		// it only leaves the warning out: an error would say that nothing was done.
+		if ok, err := r.sees(id); err != nil && out.Batch == nil {
+			return nil, err
+		} else if ok {
+			warnings = append(warnings, finding{Detail: problemText(&w.Problem)}.about(id, r.zone))
+		}
+	}
+	if len(result.NotSigned) > 0 {
+		detail := "The change is recorded, and the zone could not be signed with it: the answers still have what they had before. " +
+			"The log of the server has the cause."
+		if errors.Is(result.NotSigned[0].Err, store.ErrSigningApart) {
+			detail = "The change is recorded, and the zone is being signed: the answers have all of it when that ends."
+		}
+		warnings = append(warnings, finding{Detail: detail})
+	}
+	if result.Ahead > aheadLimit {
+		warnings = append(warnings, finding{Detail: "The clock of this server is, or was, more than 24 hours ahead: the other servers " +
+			"only take this change when their clocks get there."})
+	}
+	out.Warnings = append([]finding{}, warnings[:min(len(warnings), maxFindings)]...)
+	return out, nil
+}
+
+// ofZone tells what is wrong with the zone that an edit would leave from what is wrong with the request itself.
+func ofZone(err error) bool {
+	if _, ok := errors.AsType[*dns.Problem](err); ok {
+		return true
+	}
+	return slices.ContainsFunc([]error{store.ErrZoneNeeds, dns.ErrSOAPlace, dns.ErrApexCNAME}, func(of error) bool { return errors.Is(err, of) })
+}
+
+// refusal returns the problem of an edit that was not accepted. The indexes only go when the request has a list.
+func (r *request) refusal(items []*store.ItemError, list bool) error {
+	code := "invalid_zone"
+	findings := make([]finding, len(items))
+	for i, e := range items {
+		if errors.Is(e.Err, store.ErrNoOwner) {
+			return notFound() // somebody deleted the zone meanwhile
+		}
+		findings[i] = r.findingOf(e, list)
+		if !ofZone(e.Err) {
+			code = "invalid_request"
+		}
+	}
+	return invalid(code, findings...)
+}
+
+// findingOf returns what an error of package store says to the client.
+func (r *request) findingOf(e *store.ItemError, list bool) finding {
+	f := finding{Detail: detailOf(e)}
+	if field := strings.Replace(e.Field, "value", "records", 1); slices.Contains([]string{"records", "name", "type"}, field) {
+		f.Field = &field
+	}
+	if e.Index < 0 {
+		// It is of the whole edit; a problem of the zone still says where it is.
+		if p, ok := errors.AsType[*dns.Problem](e.Err); ok {
+			f.Detail = problemText(p)
+			return f.about(store.SetID{Name: p.Name.Lower(), Type: p.Type}, r.zone)
+		}
+		return f
+	}
+	if list {
+		f.Index = &e.Index
+	}
+	if e.Key.Kind == store.KindRRset {
+		f = f.about(store.SetID{Name: e.Key.Name, Type: e.Key.Type}, r.zone)
+	}
+	return f
+}
+
+// detailOf writes what is wrong with an item. When the problem is of another set, which the change made wrong, it says
+// which one.
+func detailOf(e *store.ItemError) string {
+	p, ok := e.Err.(*dns.Problem) //nolint:errorlint // one that is wrapped has a text around it
+	switch {
+	case !ok:
+		return cut(sentence(e.Err))
+	case p.Name.Equal(e.Key.Name) && (p.Type == e.Key.Type || errors.Is(p, dns.ErrCNAMEAlone)):
+		return problemText(p)
+	}
+	return cut("In the " + p.Type.String() + " records of " + nameText(p.Name) + ": " + reasonOf(p) + ".")
+}
+
+// problemText writes what is wrong with a set, for who already knows which one it is.
+func problemText(p *dns.Problem) string {
+	return cut(sentence(errors.New(reasonOf(p)))) //nolint:err113 // only its text is used
+}
+
+func reasonOf(p *dns.Problem) string {
+	if p.Field == "" {
+		return p.Err.Error()
+	}
+	return p.Field + " " + nameText(p.Target) + ": " + p.Err.Error()
+}
+
+// cut keeps a text in the limit of the contract: two names may have more than it.
+func cut(text string) string {
+	const limit = 2000
+	if utf8.RuneCountInString(text) <= limit {
+		return text
+	}
+	return string([]rune(text)[:limit-3]) + "..."
+}

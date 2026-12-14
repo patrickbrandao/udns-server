@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,9 +17,7 @@ import (
 // pending has the operations of the contract that the server does not have yet, with the task, or the phase, that
 // brings them. Whoever adds a route takes it from here, and gives it a sample below.
 var pending = map[string]string{
-	"listZones": "task 124", "createZones": "task 124", "getZone": "task 124", "deleteZone": "task 124",
-	"listRRsets": "task 124", "getRRset": "task 124", "putRRset": "task 124", "deleteRRset": "task 124", "createBatch": "task 124",
-	"listHistory": "task 127", "restoreZone": "task 127", "getDnssec": "task 127", "actOnDnssec": "task 127",
+	"getDnssec": "task 127", "actOnDnssec": "task 127",
 
 	"listTsigKeys": "F3", "createTsigKey": "F3", "deleteTsigKey": "F3", "listServers": "F3", "removeServer": "F3",
 	"setZoneQueryLog": "F4", "getQueryLog": "F4", "setQueryLog": "F4", "listQueries": "F4", "getDebug": "F4", "setDebug": "F4",
@@ -43,7 +42,44 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 		}
 		return call{path: "/me/password", body: map[string]any{"current_password": current, "new_password": fmt.Sprint("another long password ", n)}}
 	},
-	"getStatus":  func(*tester, actor, int) call { return call{path: "/status"} },
+	"getStatus": func(*tester, actor, int) call { return call{path: "/status"} },
+	"listZones": func(*tester, actor, int) call { return call{path: "/zones"} },
+	"createZones": func(_ *tester, _ actor, n int) call {
+		return call{path: "/zones", body: map[string]any{"names": []string{fmt.Sprintf("new%d.example", n)},
+			"nameservers": []string{"ns1.example.net."}, "contact": "hostmaster.example.net."}}
+	},
+	"getZone": func(*tester, actor, int) call { return call{path: "/zones/example.com"} },
+	"deleteZone": func(x *tester, who actor, n int) call {
+		if who.Role != contract.Administrator {
+			return call{path: "/zones/example.com", ifMatch: x.zone("example.com").Version.String()}
+		}
+		zone := fmt.Sprintf("old%d.example", n)
+		x.addZone(zone)
+		return call{path: "/zones/" + zone, ifMatch: x.zone(zone).Version.String()}
+	},
+	"listRRsets": func(*tester, actor, int) call { return call{path: "/zones/example.com/rrsets"} },
+	// The records are the ones that a token for ACME challenges may use too.
+	"getRRset": func(x *tester, _ actor, n int) call {
+		x.put("example.com", fmt.Sprint("_acme-challenge.get", n), "TXT", "x")
+		return call{path: fmt.Sprintf("/zones/example.com/rrsets/_acme-challenge.get%d/TXT", n)}
+	},
+	"putRRset": func(_ *tester, _ actor, n int) call {
+		return call{path: fmt.Sprintf("/zones/example.com/rrsets/_acme-challenge.put%d/TXT", n), header: http.Header{"If-None-Match": {"*"}},
+			body: map[string]any{"records": []string{"x"}}}
+	},
+	"deleteRRset": func(x *tester, _ actor, n int) call {
+		name := fmt.Sprint("_acme-challenge.del", n)
+		return call{path: "/zones/example.com/rrsets/" + name + "/TXT", ifMatch: x.put("example.com", name, "TXT", "x").String()}
+	},
+	"createBatch": func(_ *tester, _ actor, n int) call {
+		return call{path: "/zones/example.com/batches", body: map[string]any{"changes": []any{map[string]any{
+			"op": "put", "name": fmt.Sprint("_acme-challenge.batch", n), "type": "TXT", "records": []string{"x"}, "version": nil}}}}
+	},
+	"listHistory": func(*tester, actor, int) call { return call{path: "/zones/example.com/history"} },
+	"restoreZone": func(x *tester, _ actor, n int) call {
+		version := x.put("example.com", fmt.Sprint("restored", n), "A", "192.0.2.1").String()
+		return call{path: "/zones/example.com/restore", ifMatch: version, body: map[string]any{"scope": "batch", "batch": version}}
+	},
 	"listTokens": func(*tester, actor, int) call { return call{path: "/tokens"} },
 	"createToken": func(_ *tester, who actor, n int) call {
 		return call{path: "/tokens", body: map[string]any{"name": fmt.Sprint("made ", n), "role": "viewer", "zones": []string{who.zone()},
@@ -191,6 +227,10 @@ func TestRoutesOfContract(t *testing.T) {
 				version = needsVersion
 			case strings.HasSuffix(reference, "/IfMatchOrNew<nil>"):
 				version = versionOrNew
+			case strings.HasSuffix(reference, "/IfMatchUnlessDryRun<nil>"):
+				version = unlessDryRun
+			case strings.HasSuffix(reference, "/DryRun<nil>"):
+				query += "dry_run "
 			case strings.HasSuffix(reference, "/Cursor<nil>"):
 				query += "cursor "
 			case strings.HasSuffix(reference, "/Limit<nil>"):
@@ -315,6 +355,9 @@ func TestRefusals(t *testing.T) {
 			refused(400, "malformed_request", func(c *call) { c.header["Authorization"] = []string{"Bearer " + token, "Bearer " + token} })
 		}
 		if route.role == auth.Administrator {
+			if route.ofZone() {
+				x.permit("editor", strings.Split(good.path, "/")[2], auth.Editor)
+			}
 			// The role comes before what is wrong in the rest of the request.
 			refused(403, "forbidden", func(c *call) { c.session = editor; c.path += "?nothing=1" })
 		}
@@ -327,7 +370,23 @@ func TestRefusals(t *testing.T) {
 		for _, name := range route.query {
 			refused(400, "malformed_request", func(c *call) { c.path += "?" + name + "=1&" + name + "=1" })
 		}
-		if route.query != nil {
+		for _, name := range []string{"dry_run", "active", "query_log"} {
+			if slices.Contains(route.query, name) {
+				for _, value := range []string{"", "1", "True", "yes"} {
+					refused(400, "malformed_request", func(c *call) { c.path += "?" + name + "=" + value })
+				}
+			}
+		}
+		if slices.Contains(route.query, "search") {
+			refused(400, "malformed_request", func(c *call) { c.path += "?search=" })
+			refused(400, "malformed_request", func(c *call) { c.path += "?search=" + strings.Repeat("a", 256) })
+		}
+		if slices.Contains(route.query, "type") {
+			for _, filter := range []string{"type=", "type=nothing", "type=a", "name=", "name=a..b", "name=www.example.com."} {
+				refused(400, "malformed_request", func(c *call) { c.path += "?" + filter })
+			}
+		}
+		if slices.Contains(route.query, "limit") {
 			for _, limit := range []string{"", "0", "1001", "01", "-1", "a", "+1"} {
 				refused(400, "malformed_request", func(c *call) { c.path += "?limit=" + strings.ReplaceAll(limit, "+", "%2B") })
 			}
@@ -370,7 +429,7 @@ func TestRefusals(t *testing.T) {
 // TestPaths: what is not in the contract, and what this version does not have, answers the same.
 func TestPaths(t *testing.T) {
 	x := newTester(t)
-	for _, path := range []string{"", "/", "/nothing", "/me/", "//me", "/Me", "/%6De", "/me/password/x", "/users//permissions", "/tokens/", "/zones", "/zones/example.com"} {
+	for _, path := range []string{"", "/", "/nothing", "/me/", "//me", "/Me", "/%6De", "/me/password/x", "/users//permissions", "/tokens/", "/zones/", "/zones/example.com/", "/zones/a/b.example", "/audit"} {
 		x.do(call{method: http.MethodGet, path: path}).want(404, "route_not_found")
 	}
 	for _, method := range []string{http.MethodHead, http.MethodPost, http.MethodOptions, "SOMETHING"} {

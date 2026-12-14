@@ -153,6 +153,9 @@ them without waiting for anything, and go on when the database fails.
 Each batch takes their place whole, also when it changes several zones, right after the database confirms it: no query
 sees a part of it. When the database refuses a batch, or its result is unknown, the zones in memory stay as they were.
 
+The memory also has what the lists of the API need of each zone: its versions, how many sets it has, and which ones are
+inactive or are ACME challenges. So the server finds the sets of a page without reading the whole zone from the disk.
+
 An edit makes its whole zone again in memory, which takes longer the larger the zone is. Measured with 50,000 sets of
 records, without DNSSEC, in a container with one processor and 256 MB, on an Apple M2 busy with other work (a load above
 60 for 8 processors):

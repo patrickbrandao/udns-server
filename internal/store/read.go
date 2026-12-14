@@ -276,6 +276,9 @@ type HistoryQuery struct {
 	Before Version
 	// Limit is the largest number of batches; zero means all of them.
 	Limit int
+	// Size, when not zero, ends the list with the batch whose changes take it past so many bytes, about as many as
+	// they have in memory: there may be more after it, and only an empty list is the end.
+	Size int
 }
 
 // HistoryBatch is a batch in the history, with only the changes that the query asks for.
@@ -335,7 +338,12 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 			return err
 		}
 		o := overriding{t: t, voids: map[Key][]voiding{}}
+		size := 0
 		for i := range batches {
+			if q.Size > 0 && size > q.Size {
+				batches = batches[:i]
+				break
+			}
 			b := &batches[i]
 			if b.BatchInfo, err = readInfo(t, b.Version); err != nil {
 				return err
@@ -350,6 +358,7 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 					return err
 				}
 				b.Changes = append(b.Changes, HistoryChange{Change: c, Overridden: overridden})
+				size += changeFixedSize + c.Key.Name.Len() + c.Value.size() + c.Previous.size()
 			}
 		}
 		return nil

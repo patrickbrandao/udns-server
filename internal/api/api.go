@@ -34,6 +34,15 @@ type Store interface {
 	CountMissingPrivate(ctx context.Context) (items, reserved int, err error)
 	ServerID() store.ServerID
 	WritesStopped() error
+
+	ZoneInfo(zone store.Key) (store.ZoneInfo, bool)
+	ZoneInfos() []store.ZoneInfo
+	SetDetails(ctx context.Context, zone store.Key, sets []store.SetID, size int) (details []store.SetDetails, read int, err error)
+	Commit(ctx context.Context, e store.Edit) (store.Result, error)
+	Preview(ctx context.Context, e store.Edit) (store.Result, error)
+	History(ctx context.Context, q store.HistoryQuery) ([]store.HistoryBatch, error)
+	Restore(ctx context.Context, r store.Restore) (store.Restoration, error)
+	PreviewRestore(ctx context.Context, r store.Restore) (store.Restoration, error)
 }
 
 // Options of an API.
@@ -63,6 +72,8 @@ type API struct {
 	rate    *rateLimiter
 	// Bodies of who has signed in, and of who has not, are apart: the second cannot stop the first.
 	bodies, anonymous budget
+	// large has a place for each request that may hold a large part of a zone in memory: see API.hold.
+	large chan struct{}
 	// filled: the server has data. Once it does, it does not go back.
 	filled atomic.Bool
 	counts counts
@@ -72,7 +83,8 @@ type API struct {
 
 // New returns an API.
 func New(o Options) *API {
-	a := &API{Options: o, now: time.Now, bodies: budget{limit: 16 << 20}, anonymous: budget{limit: 4 << 20}}
+	a := &API{Options: o, now: time.Now, bodies: budget{limit: 16 << 20}, anonymous: budget{limit: 4 << 20},
+		large: make(chan struct{}, maxLarge)}
 	a.rate = newRateLimiter(func() time.Time { return a.now() })
 	a.routes = a.allRoutes()
 	a.SetTrustedProxies(o.TrustedProxies)

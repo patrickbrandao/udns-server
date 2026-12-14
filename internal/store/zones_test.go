@@ -46,7 +46,8 @@ func (s *Store) staleZones(ctx context.Context) error {
 	for k, w := range want.zones {
 		g := got.zones[k]
 		if g == nil || !reflect.DeepEqual(g.zone, w.zone) || !slices.Equal(g.problems, w.problems) ||
-			g.serial != w.serial || len(g.sets) != len(w.sets) || !reflect.DeepEqual(g.dnssec, w.dnssec) {
+			g.serial != w.serial || len(g.sets) != len(w.sets) || !reflect.DeepEqual(g.dnssec, w.dnssec) ||
+			g.head != w.head || !slices.Equal(g.marked, w.marked) {
 			return fmt.Errorf("%s in memory is not as in the database", k)
 		}
 	}

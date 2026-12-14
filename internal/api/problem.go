@@ -153,6 +153,9 @@ func problemOf(err error, write bool) *problem {
 		// First, because the others may be the cause of it.
 		{store.ErrCommitUnknown, "result_unknown", "The disk failed while the change was being confirmed. Look whether it " +
 			"is there after the server restarts; until then, no change is accepted."},
+		// Before what may have made it fail.
+		{store.ErrNotSigned, "overloaded", "The zone could not be signed with this change in time, so nothing changed. Try again in a " +
+			"few seconds. If it goes on, the log of the server has the cause."},
 		{auth.ErrUnauthenticated, "authentication_required", "Your session has ended. Sign in again."},
 		{auth.ErrPasswordChange, "password_change_required", "Change your temporary password first."},
 		{auth.ErrForbidden, "forbidden", "Your role does not allow this."},

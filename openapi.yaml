@@ -931,9 +931,10 @@ paths:
       tags: [History]
       summary: History of a zone
       description: |
-        The batches that changed the zone, from the newest to the oldest, each with its changes in this zone that pass the
-        filters. Kept for 90 days, and 7 for `_acme-challenge` (configurable). It never has a secret. Batches from before the
-        creation of the zone, when it was deleted and created again, are only for administrators.
+        The batches that changed the zone, from the newest to the oldest, each with its changes in this zone that pass
+        the filters. Kept for 90 days, and 7 for `_acme-challenge` (configurable). It never has a secret. The serial of
+        a SOA record is 0 in it, because each server sets it. Batches from before the creation of the zone, when it was
+        deleted and created again, are only for administrators.
       security: [{ session: [] }, { token: [] }]
       x-minimum-role: viewer
       x-phase: F2
@@ -2883,9 +2884,11 @@ components:
       type: string
       enum: [nsec3, nsec]
     Origin:
-      description: Where a change came from. `web` is a session, and `api` a token.
+      description: |
+        Where a change came from. `web` is a session, `api` a token, and `server` what a server did by itself, or in a way that
+        this version does not know.
       type: string
-      enum: [web, api, mcp, dns_update, cli]
+      enum: [web, api, mcp, dns_update, cli, server]
     TsigAlgorithm:
       type: string
       enum: [hmac-sha256, hmac-sha512]
@@ -2974,7 +2977,9 @@ components:
           required: [conflicts]
           properties:
             conflicts:
-              description: All the changes of the batch whose set is not in the version that was read.
+              description: |
+                The changes of the batch whose set is not in the version that was read: all of them, or the first ones when the
+                sets have more than 1 MB together.
               type: array
               minItems: 1
               maxItems: 1000

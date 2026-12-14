@@ -5,9 +5,9 @@ contract is [`openapi.yaml`](../openapi.yaml), in OpenAPI 3.1: every route, fiel
 examples. A running server gives the contract of its own version, in JSON, at `/api/v1/openapi.json`, without a
 credential.
 
-> **Not every route answers yet.** The ones of this version are `/session`, `/me`, `/me/password`, `/status`, `/users`,
-> `/users/{user}/permissions`, `/tokens` and `/openapi.json`. The others answer 404 with the code `route_not_found`;
-> `x-phase` says in which phase of the [plan](../specs/PLAN.md) each one arrives.
+> **Not every route answers yet.** The ones that do not are the ones of DNSSEC, TSIG keys, servers, query logging, debug
+> mode, audit and accesses. They answer 404 with the code `route_not_found`; `x-phase` says in which phase of the
+> [plan](../specs/PLAN.md) each one arrives. Until then, `query_log` of a zone is always off.
 
 ## Where it listens
 
@@ -58,10 +58,15 @@ has a token and a cookie, only the token counts.
   Without it, the name is relative to the zone, as in a zone file. Answers always have the dot. [DNS protocol](dns.md)
   has the format of each type.
 - The name servers and the contact of a new zone need the final dot. The contact is the mailbox as a name:
-  `first.last@example.net` is written `first\.last.example.net.`.
+  `first.last@example.net` is written `first\.last.example.net.`. The rest of the SOA record has usual values, and can
+  be changed as any other set.
+- Types are in capital letters: `AAAA`, and not `aaaa`.
+- A `TXT` with spaces needs quotes: `"v=spf1 -all"`. Without them it is several strings, which are read together without
+  the spaces; the answer has a warning.
 - The slash of a zone such as `0/25.2.0.192.in-addr.arpa` goes in the address as `%2F`. Behind a proxy that refuses
   it, use `%5C047`, the same slash in the escape of DNS.
-- The server sets the serial of the SOA record. The one that you send is ignored.
+- The server sets the serial of the SOA record. The one that you send is ignored, and it is 0 in the history and in what
+  an edit changed.
 - Instants are in UTC: `2026-01-31T12:00:00Z`.
 - A field without a value is `null`, and is never left out. A field or a parameter that the contract does not have is
   refused, so a typing mistake is never ignored.
@@ -87,8 +92,30 @@ curl -X PUT https://ns1.example.net/api/v1/zones/example.com/rrsets/www/A \
 Without a version the answer is 428. A zone has two versions: `version` is of the zone itself, and `content_version`
 changes with anything in it.
 
-`dry_run=true`, in batches and restorations, writes nothing and says what would change and, in `problems`, what would
-refuse it. The result of a change also has `warnings`, which refuse nothing.
+`dry_run=true`, in batches and restorations, writes nothing and says what would change and, in `problems`, what the zone
+would have wrong, which refuses the change. What is wrong in the request itself is an error also here. The result of a
+change also has `warnings`, which refuse nothing.
+
+A set that is not in the answers of the DNS has `active: false`, with the reason: another one took its place in a
+simultaneous edit of two servers, or this version of the server does not accept it.
+[Storage](storage.md#changes-versions-and-batches) explains both.
+
+### History and restoration
+
+`GET /zones/{zone}/history` has who changed what, from where and when, with the values before and after. A change with
+`applied: false` lost to another one. TSIG keys and permissions are not there. If the zone was deleted and created
+again, only administrators see what is from before it.
+
+To restore, ask for a dry run first, read it, and send its `content_version` in `If-Match`:
+
+```sh
+curl -X POST 'https://ns1.example.net/api/v1/zones/example.com/restore?dry_run=true' \
+  -H "Authorization: Bearer $UDNS_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"scope": "batch", "batch": "019c14182c00000000a1b2c3d4e5f607"}'
+```
+
+The warnings say which later changes it takes away, and what does not come back: keys, permissions and settings stay as
+they are. [Restoring](storage.md#restoring) has the rules.
 
 ## Errors
 
@@ -139,8 +166,10 @@ A list has `items` and `next_cursor`. Send the cursor back, with the same filter
 curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zones/example.com/rrsets?limit=1000&cursor=...'
 ```
 
-- Pages have 100 items, or `limit`, up to 1000. A page may be shorter than asked. **Only `next_cursor: null` is the
+- Pages have 100 items, or `limit`, up to 1000. A page ends before that at about 1 MB. **Only `next_cursor: null` is the
   end.**
+- Pages are not of one instant: what changes between two of them may be missing, but nothing else is, and nothing comes
+  twice.
 - Filters compare the whole value, without regard to the case of letters. Only `search` finds a part of a name.
 
 ## Limits
@@ -155,11 +184,40 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zone
 | connections to each service | 256, and 64 of the same address, except a proxy of the list. A new one takes the place of a quiet one |
 | requests at the same time | 20 for each token, session or address |
 | requests | 20 per second for each token or session, or for each address without a credential |
-| items in a page | 1000 |
+| items in a page | 1000, or about 1 MB |
+| lists of sets, histories, batches and restorations at the same time | 4 in the whole server; the others wait |
+| `conflicts` of a batch that was refused | the first ones, up to about 1 MB |
 | changes in a batch, and in a restoration | 1000 |
 | zones created at once | 256 |
 | tokens of an account, TSIG keys of a zone | 100 |
 | query logging of the server, debug mode | up to 72 hours |
+
+## How long it takes
+
+The goal is 99% of the reads in up to 100 ms, and of the changes in up to 300 ms, with 500 zones and 50,000 records.
+Measured with the real server over HTTP, without DNSSEC, in a container with one processor and 256 MB, on an Apple M2
+busy with other work (a load of 18 to 43 for 8 processors). Four clients read (lists, searches, sets and histories) and
+two change (one set, or batches of 20, also in a dry run), at most some 75 and 27 requests per second in all, while
+another sends up to 1000 DNS queries per second. Each column has the three rounds of 30 seconds:
+
+| | 500 zones of 100 sets | 1 zone of 49,000 sets, and 499 of 2 |
+|---|---|---|
+| Reads: median | 2, 3 and 2 ms | 10, 3 and 9 ms |
+| Reads: 99% of them | 7, 23 and 9 ms | **254**, 53 and **166** ms |
+| Changes: median | 4, 10 and 4 ms | 65, 21 and 47 ms |
+| Changes: 99% of them | 18, 67 and 22 ms | **307**, 102 and **472** ms |
+| DNS queries, without the API: 99% of them | 1, 1 and 7 ms | 4, 1 and 1 ms |
+| DNS queries, with the API: 99% of them | 2, 10 and 3 ms | 58, 23 and 58 ms |
+| Largest memory of the process | 88 MB | 141 MB |
+
+So the goal is met with the records spread over the zones, and not always with nearly all of them in one zone (in
+bold). There, each change, also in a dry run, makes the [whole zone again](storage.md#zones-in-memory): some 35 ms of
+the processor, which the queries and the other requests wait for. To change many sets of a large zone, send one batch,
+and not one request for each set. The cost of each request in such a zone, without the network:
+
+```sh
+go test ./internal/api -run '^$' -bench LargeZone -benchtime 20x -cpu 1
+```
 
 ## What each route asks for
 

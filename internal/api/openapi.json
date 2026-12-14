@@ -1775,7 +1775,7 @@
      "History"
     ],
     "summary": "History of a zone",
-    "description": "The batches that changed the zone, from the newest to the oldest, each with its changes in this zone that pass the\nfilters. Kept for 90 days, and 7 for `_acme-challenge` (configurable). It never has a secret. Batches from before the\ncreation of the zone, when it was deleted and created again, are only for administrators.\n",
+    "description": "The batches that changed the zone, from the newest to the oldest, each with its changes in this zone that pass\nthe filters. Kept for 90 days, and 7 for `_acme-challenge` (configurable). It never has a secret. The serial of\na SOA record is 0 in it, because each server sets it. Batches from before the creation of the zone, when it was\ndeleted and created again, are only for administrators.\n",
     "security": [
      {
       "session": []
@@ -5518,14 +5518,15 @@
     ]
    },
    "Origin": {
-    "description": "Where a change came from. `web` is a session, and `api` a token.",
+    "description": "Where a change came from. `web` is a session, `api` a token, and `server` what a server did by itself, or in a way that\nthis version does not know.\n",
     "type": "string",
     "enum": [
      "web",
      "api",
      "mcp",
      "dns_update",
-     "cli"
+     "cli",
+     "server"
     ]
    },
    "TsigAlgorithm": {
@@ -5664,7 +5665,7 @@
       ],
       "properties": {
        "conflicts": {
-        "description": "All the changes of the batch whose set is not in the version that was read.",
+        "description": "The changes of the batch whose set is not in the version that was read: all of them, or the first ones when the\nsets have more than 1 MB together.\n",
         "type": "array",
         "minItems": 1,
         "maxItems": 1000,

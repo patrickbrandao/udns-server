@@ -57,6 +57,7 @@ const (
 	noVersion    precondition = iota
 	needsVersion              // If-Match
 	versionOrNew              // If-Match, or If-None-Match: * to create
+	unlessDryRun              // If-Match, except with dry_run=true
 )
 
 // route is an operation of the contract.
@@ -111,6 +112,8 @@ type request struct {
 	// base is the version of If-Match; zero with create, which is If-None-Match: *.
 	base   store.Version
 	create bool
+	// dryRun is the parameter dry_run: only say what would happen.
+	dryRun bool
 }
 
 // reply is an answer without error.
@@ -409,13 +412,29 @@ func readParameters(r *request) error {
 		}
 	}
 	r.query = query
-	return nil
+	dry, err := r.flag("dry_run")
+	r.dryRun = dry != nil && *dry
+	return err
+}
+
+// flag returns a parameter that is true or false, or nil when it is not there.
+func (r *request) flag(name string) (*bool, error) {
+	value := false
+	switch {
+	case !r.query.Has(name):
+		return nil, nil //nolint:nilnil // it is not an error, nor false
+	case r.query.Get(name) == "true":
+		value = true
+	case r.query.Get(name) != "false":
+		return nil, malformed("The parameter " + name + " must be true or false.")
+	}
+	return &value, nil
 }
 
 // readVersion reads If-Match and If-None-Match.
 func readVersion(r *request) error {
 	match, none := r.http.Header["If-Match"], r.http.Header["If-None-Match"]
-	if r.route.version == noVersion {
+	if r.route.version == noVersion || r.route.version == unlessDryRun && r.dryRun {
 		return nil
 	}
 	if r.route.version == versionOrNew && len(none) > 0 {
@@ -432,23 +451,33 @@ func readVersion(r *request) error {
 	if len(match) > 1 || !ok {
 		return malformed("If-Match must be one version, in quotes.")
 	}
-	base, err := store.ParseVersion(text)
-	if err != nil || base.IsZero() {
-		// A version of something else, such as another server: it is of no item. Never zero, which creates.
-		base = store.Version{Server: math.MaxUint64}
-	}
-	r.base = base
+	r.base = versionOf(text)
 	return nil
+}
+
+// versionOf returns the version that a text of the form of the contract says.
+func versionOf(text string) store.Version {
+	v, err := store.ParseVersion(text)
+	if err != nil || v.IsZero() {
+		// A version of something else, such as another server: it is of no item. Never zero, which creates.
+		return store.Version{Server: math.MaxUint64}
+	}
+	return v
 }
 
 // unquote returns the text of an entity tag of the contract.
 func unquote(tag string) (string, bool) {
 	tag = strings.TrimSpace(tag)
-	if len(tag) < 3 || len(tag) > 66 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+	if len(tag) < 3 || tag[0] != '"' || tag[len(tag)-1] != '"' {
 		return "", false
 	}
 	text := tag[1 : len(tag)-1]
-	return text, strings.IndexFunc(text, func(c rune) bool {
+	return text, isVersion(text)
+}
+
+// isVersion reports whether a text has the form of a version in the contract.
+func isVersion(text string) bool {
+	return text != "" && len(text) <= 64 && strings.IndexFunc(text, func(c rune) bool {
 		return (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '-' && c != '_'
 	}) < 0
 }

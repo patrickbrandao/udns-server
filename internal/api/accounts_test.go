@@ -516,6 +516,7 @@ func TestZoneOfPath(t *testing.T) {
 	admin, bob := x.signedIn("admin", true, false), x.signedIn("bob", false, false)
 	x.permit("bob", "example.com", auth.Viewer)
 	_, acme := x.addToken(admin, auth.NewToken{Name: "a", Scope: auth.Scope{Role: auth.Editor, Zones: []dns.Name{mustName("example.com")}, ACMEOnly: true}})
+	x.routes = nil // these take the place of the ones of the contract
 	for _, r := range []route{
 		{method: get, path: "/zones/{zone}", role: auth.Viewer, credentials: anyCredential},
 		{method: del, path: "/zones/{zone}", role: auth.Administrator},
