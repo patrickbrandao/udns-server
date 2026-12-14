@@ -87,6 +87,12 @@ docker rm udns-check
 grep linux_amd64 SHA256SUMS | sha256sum -c -
 ```
 
+On macOS, which may not have `sha256sum`, the last line is:
+
+```sh
+grep linux_amd64 SHA256SUMS | shasum -a 256 -c -
+```
+
 The last command prints `udns-server_0.0.2_linux_amd64: OK`. Do the same with `arm64` in the four lines for the other
 platform; the machine does not have to be of that platform.
 

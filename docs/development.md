@@ -205,9 +205,19 @@ Since paths are trimmed, `runtime.Caller` gives `github.com/patrickbrandao/udns-
 on the disk: a test that needs a file names it relative to the folder of its package, where `go test` runs it.
 
 To start over, when no check runs: `rm -rf .cache/check-cache` in the main working tree, and
-`docker volume rm udns-server-check-cache-<uid>`. The next run builds everything again. `make tools` and the Docker
-build (`image-test`) keep using the caches of `HOME` and of Docker: the tools have the same key in every working tree,
-and the build cache of Docker, shared with other projects, has a limit of its own in the settings of Docker.
+`docker volume rm udns-server-check-cache-<uid>`. The next run builds everything again. `make tools` keeps using the
+caches of `HOME`: the tools have the same key in every working tree.
+
+**The build cache of Docker has no limit of this project.** Docker has one for every project of the machine, and does
+not say whose each record is. The builds of this project (`image-test`, `containers`, `make image`, `make dev-up`) leave
+there, at each change to the code, a copy of the sources, the interface and, for an image, its binaries. No command of
+this repository removes any of it. Docker applies the limit of its own settings (`builder.gc`), and cleaning before that
+is up to whoever operates the machine, who knows what the other projects there need: `docker buildx du` shows what there
+is. Two steps avoid adding to it:
+
+- `crash` makes its image with `docker import`, without a build, since each run compiles another program.
+- `image-test` always gives the build context under the same folder name, a link in `.cache/check/`. Docker keeps a copy
+  of the context for each name, and the clean copies of the hook have a new one each time.
 
 To run the go command by hand with this cache, instead of filling the one of `HOME`, put the script before it:
 
@@ -776,8 +786,9 @@ removes it: no image with the name of the version is new, and the one that had t
 The image has the files of `make dist`, with the sums of `SHA256SUMS` (D-0027): the defaults of the image come from a
 file that only the image has ([Docker image defaults](cli.md#docker-image-defaults)). Run `make dist` first: `make image`
 compiles the binaries again, compares them with the `SHA256SUMS` of that version in `dist/` (`dist/rehearsal/` for a
-rehearsal), and stops before the image when a sum is another one, as when `dist/` is of another commit. Without that
-file, it says so, and the sums are yours to compare. Only the binary is the same each time: the image has the time when
+rehearsal), and stops before the image when a sum is another one, as when `dist/` is of another commit, or when the file
+has not the sum of one of them. It reads both forms of the file, `<sum>  <name>` and `<sum> *<name>`. Without the file, a
+version stops before the tests; a rehearsal goes on and says so, and the sums are yours to compare. Only the binary is the same each time: the image has the time when
 its layers were made, so its digest changes in every run, also on the same commit. To compare an image with the release,
 or with another image, use the sum of the binary, not the digest. To check an image that is already published, see
 [Checking the binary](docker.md#checking-the-binary).

@@ -10,6 +10,10 @@
 # <output dir>/crash-failure.<random>, as the killed process left it. A run that is interrupted, or
 # that has no time left, fails too, and leaves none.
 #
+# The image has only test/crash and an empty folder, which gives its owner to the volume of the data.
+# docker import makes it, without a build: each run compiles another program, and the build cache of
+# Docker would keep them all (task 110).
+#
 # The container, its volume, the image and the files have names of this run, and are removed when
 # it ends, also after a failure or Ctrl-C.
 # Docker must be running: without it the step fails, it is never skipped.
@@ -79,10 +83,18 @@ CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$work/image/crash" ./test/cra
 chmod 0755 "$work" "$work/image/crash"
 chmod 0700 "$work/image/data"
 
-docker_build() { exec docker build --progress plain --load -t "$image" -f test/crash/Dockerfile "$work/image" >"$work/build.log" 2>&1; }
-if ! run docker_build; then
-	cat "$work/build.log" >&2
-	echo "crash: the image of test/crash/Dockerfile could not be built" >&2
+# The numbers of the user of the container, and no name of this machine. ustar has no place for the
+# attributes that macOS gives to files.
+case $(tar --version 2>&1) in
+*"GNU tar"*) owner="--owner=65534 --group=65534" ;;
+*) owner="--uid 65534 --gid 65534" ;;
+esac
+# shellcheck disable=SC2086 # Two or four words.
+COPYFILE_DISABLE=1 tar --format ustar --numeric-owner $owner -cf "$work/image.tar" -C "$work/image" crash data
+docker_import() { exec docker import "$work/image.tar" "$image" >"$work/import.log" 2>&1; }
+if ! run docker_import; then
+	cat "$work/import.log" >&2
+	echo "crash: the image of test/crash could not be made" >&2
 	exit 1
 fi
 

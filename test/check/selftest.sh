@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104 and 107), and that
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107 and 110), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
@@ -71,7 +71,7 @@ release-cache|a changed entry in the Go build cache and a changed module in the 
 release-toolchain|with a Go older than the one of go.mod, make dist and make image do not run the toolchain that is extracted in the module cache, where one was planted and proved to run; the binaries are the same
 release-environment|GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, GOFLAGS, NODE_ENV, the .npmrc and the Git configuration of HOME, and an npm workspace in a folder above do not change the binaries of make dist, with the web interface in them; npm writes nothing to the cache of the user, and no argument of scripts/release.sh skips the cleaning of the environment
 release-leftovers|make dist removes the folders of runs that were killed, and nothing else: the one of a run still going stays, which then ends with the right binaries, and so do a link and, when ps shows nothing, every folder
-release-image|changed entries in the build cache of Docker, proved to reach the image of docker build for both architectures, do not reach the one of make image, where Docker compiles nothing and takes no layer of an earlier build; its binaries have the sums that it prints, the same each time and with GOAMD64 and the others in the environment; they are the ones of SHA256SUMS of make dist and of docker build for both architectures, and make image refuses a SHA256SUMS that has others
+release-image|changed entries in the build cache of Docker, proved to reach the image of docker build for both architectures, do not reach the one of make image, where Docker compiles nothing and takes no layer of an earlier build; its binaries have the sums that it prints, the same each time and with GOAMD64 and the others in the environment; they are the ones of SHA256SUMS of make dist and of docker build for both architectures, and make image refuses a SHA256SUMS that has others, one without the sum of a binary and, for a version, none
 release-image-failure|make image gives no image, and leaves the one of the same name as it was, when a test of the image fails, also when the same files passed before, and when the binary read back from the image is another one
 release-spaces|make dist and make image work in a folder with spaces and a quote in its name
 release-defaults|the binary of make dist uses the defaults of the image in the image, whatever the entry point, and the ones of a host outside it; only root can write the marker of the image, and a marker with another content, or that is not a regular file, stops every command with a clear message
@@ -2198,13 +2198,16 @@ case_release_image() {
 		else
 			bad "release image: the files of the root are from the layer of an earlier build"
 		fi
-		if cmp -s dist/rehearsal/SHA256SUMS "$work/image-sums" && ! grep -q 'does not have udns-server_' "$log"; then
+		if cmp -s dist/rehearsal/SHA256SUMS "$work/image-sums" && ! grep -q 'there is no dist/rehearsal/SHA256SUMS' "$log"; then
 			ok "release image: the sums are the ones of SHA256SUMS of make dist"
 		else
 			bad "release image: the binaries are not the ones of make dist"
 			sed 's/^/    | /' dist/rehearsal/SHA256SUMS
 		fi
 		cp "$work/image-sums" "$work/image-sums-clean"
+		# The other form of the file, for the second run.
+		sed 's/  / */' dist/rehearsal/SHA256SUMS >"$lab/sums-binary"
+		cp "$lab/sums-binary" dist/rehearsal/SHA256SUMS
 		# shellcheck disable=SC2086 # One word for each variable.
 		image_is_clean "second run, with $changing_variables" $changing_variables
 		if [ -s "$work/image-sums" ] && cmp -s "$work/image-sums" "$work/image-sums-clean"; then
@@ -2226,17 +2229,39 @@ case_release_image() {
 			fi
 		done
 	fi
-	# As the one of another commit, for one architecture only.
-	sed '/_arm64$/s/^......../00000000/' dist/rehearsal/SHA256SUMS >"$lab/sums-of-another"
-	cp "$lab/sums-of-another" dist/rehearsal/SHA256SUMS
 	docker image rm "$release_image:0.0.1-rehearsal" >/dev/null 2>&1 || true
-	if RELEASE_REHEARSAL=1 make --no-print-directory image VERSION=0.0.1 IMAGE="$release_image" >"$log" 2>&1 ||
-		! grep -q 'SHA256SUMS has another sum for udns-server_0.0.1-rehearsal_linux_arm64' "$log" ||
-		docker image inspect "$release_image:0.0.1-rehearsal" >/dev/null 2>&1; then
-		bad "release image: make image did not refuse, before the image, a SHA256SUMS that has another binary"
-		show_log
+	# refused_sums <name> <message> [VAR=value...]: make image stops with the message, before the image.
+	refused_sums() {
+		name=$1
+		message=$2
+		shift 2
+		if env "$@" make --no-print-directory image VERSION=0.0.1 IMAGE="$release_image" >"$log" 2>&1 ||
+			! grep -qF "$message" "$log" || docker image inspect "$release_image:0.0.1" >/dev/null 2>&1 ||
+			docker image inspect "$release_image:0.0.1-rehearsal" >/dev/null 2>&1; then
+			bad "release image: make image did not refuse, before the image, $name"
+			show_log
+		else
+			ok "release image: make image refuses $name, and makes no image"
+		fi
+	}
+	# As the one of another commit, for one architecture only, in each form of the file.
+	cp dist/rehearsal/SHA256SUMS "$lab/sums-right"
+	for form in '  ' ' *'; do
+		sed "s/ [ *]/$form/; /_arm64\$/s/^......../00000000/" "$lab/sums-right" >dist/rehearsal/SHA256SUMS
+		refused_sums "a SHA256SUMS that has another binary (\"<sum>$form<name>\")" \
+			'SHA256SUMS has another sum for udns-server_0.0.1-rehearsal_linux_arm64' RELEASE_REHEARSAL=1
+	done
+	sed '/_arm64$/d' "$lab/sums-right" >dist/rehearsal/SHA256SUMS
+	refused_sums "a SHA256SUMS without one of the binaries" \
+		'SHA256SUMS has not exactly one line with the sum of udns-server_0.0.1-rehearsal_linux_arm64' RELEASE_REHEARSAL=1
+	# A version, and not a rehearsal, whose commit is in main. dist/ has only the file of the rehearsal.
+	main_before=$(git rev-parse --verify --quiet refs/remotes/origin/main || true)
+	git update-ref refs/remotes/origin/main HEAD
+	refused_sums "a version without the SHA256SUMS of make dist" 'there is no dist/SHA256SUMS' RELEASE_REHEARSAL=
+	if [ -n "$main_before" ]; then
+		git update-ref refs/remotes/origin/main "$main_before"
 	else
-		ok "release image: make image refuses a SHA256SUMS that has another binary, and makes no image"
+		git update-ref -d refs/remotes/origin/main
 	fi
 	release_image_cleanup
 	rm -rf "$lab" dist

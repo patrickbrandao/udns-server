@@ -15,7 +15,10 @@
 # The build uses the builder of the current Docker context, as scripts/release.sh does, and
 # exports nothing (--output type=cacheonly): no image is created, so nothing is named,
 # nothing is left behind and runs of other worktrees at the same time never collide. Only
-# the build cache of Docker keeps the layers, shared by every build; nothing here prunes it.
+# the build cache of Docker keeps the layers, shared by every build, also of other projects; nothing
+# here removes any. Docker keeps a copy of the build context too, one for each name of its folder. Here
+# the name is always the same, the one of a link to the repository: the folder of a working tree, or of
+# the copy that the pre-push hook makes, has another name each time (task 110).
 # Its output goes to <output dir>/image-test.log and is printed when the build fails.
 # Docker must be running: without it the step fails, it is never skipped.
 set -eu
@@ -46,12 +49,14 @@ if ! docker info >/dev/null 2>&1; then
 	exit 1
 fi
 builder=$(docker context show)
+context=$out/udns-server-context
+ln -sfn "$root" "$context"
 
 echo "image-test: docker build --target test with the builder $builder (output in $log)"
 start=$(date +%s)
 # shellcheck disable=SC2086 # again holds two words, or none.
 if ! docker buildx build --builder "$builder" --target test $again --output type=cacheonly \
-	--progress plain --file "$root/Dockerfile" "$root" >"$log" 2>&1; then
+	--progress plain --file "$context/Dockerfile" "$context" >"$log" 2>&1; then
 	cat "$log"
 	echo "" >&2
 	echo "image-test: the test stage of the image failed (output above). A test that passes in the step [test]" \

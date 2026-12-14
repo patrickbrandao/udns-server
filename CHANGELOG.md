@@ -127,6 +127,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   a folder with spaces in its name.
 - Local verification: the tests inside the image build have the limit of 30 minutes of `make check`; a package whose
   tests take more than 5 minutes is named in a warning; and a test that skips fails `store-norace` too.
+- `make image` of a version stops when `dist/` has no `SHA256SUMS`, or when it lacks the sum of a binary, and reads both
+  forms of that file. `make crash` leaves nothing in the build cache of Docker.
 
 ## [0.0.1] - 2026-12-13
 

@@ -40,8 +40,9 @@
 # the stage build, which would compile with the build cache of Docker, gives place to the binaries
 # compiled here. Its tests run before, every time, and each binary is read back from the image that
 # was loaded. Until then, the image has a name of this run only, udns-release:<process>.<random>: one
-# that is not right never takes the name of the version, nor the place of the one that has it. When
-# dist/ has the SHA256SUMS of that version, its sums must be the ones of these binaries.
+# that is not right never takes the name of the version, nor the place of the one that has it. The sums
+# of these binaries must be the ones that SHA256SUMS has in dist/: for a version, run dist first. A
+# rehearsal without that file goes on, and says so.
 #
 # Nothing of the environment but the variables of scripts/check-env.sh and RELEASE_REHEARSAL gets
 # here (task 098): GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, NODE_ENV and others would change the
@@ -265,6 +266,14 @@ sum_of() {
 	$sum "$1" | cut -d ' ' -f 1
 }
 
+# sum_in <SHA256SUMS> <name>: the sum that the file has for the name, in either form of sha256sum and
+# shasum, "<sum>  <name>" and, for a file read as binary, "<sum> *<name>". False without exactly one line.
+sum_in() {
+	awk -v name="$2" '
+		substr($0, 65) == "  " name || substr($0, 65) == " *" name { found++; sum = substr($0, 1, 64) }
+		END { if (found != 1 || sum !~ /^[0-9a-f]+$/) exit 1; print sum }' "$1"
+}
+
 # build_interface: the package web embeds web/dist. When the binary imports it, the interface is
 # built in the copy first, from package-lock.json, without install scripts; otherwise the build would
 # be lost work (today cmd/udns-server does not import it).
@@ -288,6 +297,20 @@ if [ "$mode" = image ]; then
 	# The builder of the current Docker context (docker driver) loads the result into the
 	# local image store; a multi-platform load needs the containerd image store.
 	builder=$(docker context show) || fail "docker context show failed"
+	# What is missing in SHA256SUMS is known before the tests, which take minutes.
+	sums=dist${rehearsal:+/rehearsal}/SHA256SUMS
+	missing_sum="$sums has not exactly one line with the sum of"
+	have_sums=
+	if [ -f "$sums" ]; then
+		have_sums=1
+		for arch in $arches; do
+			sum_in "$sums" "$(binary_name "$arch")" >/dev/null || fail "$missing_sum $(binary_name "$arch"): run make dist for this version first"
+		done
+	elif [ -n "$rehearsal" ]; then
+		echo "$mode: there is no $sums: compare the sums below with the ones of make dist"
+	else
+		fail "there is no $sums: run make dist for this version first, so that the image has the same binaries"
+	fi
 	# No tests, no image: the stage test of the Dockerfile, on the copy, also when the same files passed
 	# before. What it compiles stays in the build cache of Docker.
 	(cd "$src" && sh scripts/check-image.sh "$work/test" always) || fail "the tests of the image failed"
@@ -296,17 +319,14 @@ if [ "$mode" = image ]; then
 		compile "$arch"
 	done
 	# Before the image is made: one version never has two sets of binaries.
-	sums=dist${rehearsal:+/rehearsal}/SHA256SUMS
-	for arch in $arches; do
-		name=$(binary_name "$arch")
-		listed=
-		[ ! -f "$sums" ] || listed=$(awk -v name="$name" '$2 == name { print $1 }' "$sums")
-		if [ -z "$listed" ]; then
-			echo "$mode: $sums does not have $name: compare the sum below with the one of make dist"
-		elif [ "$listed" != "$(sum_of "$work/out/$name")" ]; then
-			fail "$sums has another sum for $name, as from another commit: run make dist again on this one"
-		fi
-	done
+	if [ -n "$have_sums" ]; then
+		for arch in $arches; do
+			name=$(binary_name "$arch")
+			listed=$(sum_in "$sums" "$name") || fail "$missing_sum $name"
+			[ "$listed" = "$(sum_of "$work/out/$name")" ] ||
+				fail "$sums has another sum for $name, as from another commit: run make dist again on this one"
+		done
+	fi
 	mkdir "$work/out/data"
 	# The target binaries takes the name of the stage build of the Dockerfile, which then does not
 	# run. no-cache: the CA certificates come from the pinned base image, and not from a layer kept
