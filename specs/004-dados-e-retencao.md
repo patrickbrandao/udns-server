@@ -54,6 +54,7 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Contagem de requisições por credencial (só o resumo SHA-256) ou endereço | até o processo reiniciar, no máximo 10 mil entradas | memória do processo | fixo |
 | Requisições da API no log de serviço (endereço, conta, rota, zona, status e duração) | o dos logs em arquivo | rotação pelo próprio servidor | `log.file.max_age`, `log.file.max_size` |
 | Soquete de administração `udns.sock`, sem dados | enquanto o servidor roda | remoção na parada e na partida seguinte | fixo |
+| Assinaturas e cadeias NSEC e NSEC3 | refeitas na partida e na renovação | memória do processo | fixo |
 | Contagens de consultas por zona e tipo | desde o início do processo | memória do processo | fixo |
 | Backups locais | 7 cópias diárias | rotação pelo próprio servidor | `backup.local.keep` |
 | Backups no S3 | 30 dias | rotação pelo próprio servidor | `backup.s3.max_age` |

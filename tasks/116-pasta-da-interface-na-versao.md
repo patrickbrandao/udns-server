@@ -1,12 +1,12 @@
 ---
 id: "116"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: revisor
+reservada-em: 2026-12-14
 papel: revisor
 fase: F2
 spec: specs/003-infraestrutura-e-operacao.md
-depende-de: ["114"]
+depende-de: []
 arquivos: [scripts/release.sh, test/check/, docs/development.md, CHANGELOG.md]
 ---
 

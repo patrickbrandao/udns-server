@@ -328,6 +328,14 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - `https.acme` só avisa e deixa o HTTPS desligado até a F4; ligar ou desligar HTTPS exige reinício;
   - o contrato ganhou o aviso `no_administrator` e a regra do nome de conta.
 
+- **Respostas assinadas (2026-12-14, tarefa 125):** detalhes em `docs/dns.md`.
+  - zona que pode ter DS publicado e não está assinada responde SERVFAIL, porque uma resposta sem assinatura seria tomada por forjada;
+  - zona grande (mais de 5.000 assinaturas ou de 5 s) é assinada à parte, com metade de uma CPU: a edição é aceita e aparece nas respostas ao fim;
+  - assinatura vencida continua sendo servida, com erro no log a cada hora e métrica;
+  - sem a parte privada da chave que tem DS, a zona não é assinada só com outra chave, porque não validaria;
+  - chave de reserva assina por 24 horas e depois só fica publicada;
+  - o limite de respostas conta respostas, e não bytes; com DNSSEC, são até 200 de 1232 bytes por segundo e por rede.
+
 ## Motivo
 
 Escolhas coerentes com as specs e decisões existentes, feitas para não interromper o trabalho (D-0047).

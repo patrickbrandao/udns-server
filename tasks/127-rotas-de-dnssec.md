@@ -19,6 +19,8 @@ arquivos: [internal/api/, cmd/, openapi.yaml, docs/, CHANGELOG.md]
 3. Desativar com DS publicado derruba a zona para quem valida: exigir a confirmação prevista no contrato.
 4. Aviso ao ativar NSEC3 em zona sob `ip6.arpa`, sugerindo NSEC (specs/006), também no contrato.
 
+Da 125: `Result.NotSigned` com `ErrSigningApart` não é falha: a edição entrou, e a zona está sendo assinada à parte.
+
 Da 122: rota nova entra em `internal/api/routes.go`, sai de `pending` e ganha amostra em `samples` (`internal/api/matrix_test.go`).
 
 ## Critérios de aceite

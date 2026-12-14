@@ -11,6 +11,9 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-14: tarefa 113 entregue (f3a8293): na revisão antes de gravar, o estado do servidor fica à vista até o "Save", nos sete tamanhos; digitar no filtro com 5.000 linhas passa de até 1,7 s para até 50 ms por letra; a lista de códigos de erro vem do contrato; redirecionamento é recusado. Testado só no Chrome.
+- 2026-12-14: tarefa 125 entregue (5893b45): `serve` responde com DNSSEC, com NSEC3 e NSEC, e assina a cada edição (16 ms na mediana em zona de 10 mil registros). 50 mil registros assinados: pronto em 6,4 s, pico de 94 MiB; 89 mil consultas por segundo com `DO`. **Defeito aberto:** o pior caso (reversa IPv6 de 50 mil com NSEC3) estoura os 256 MB e encerra o processo; é o primeiro item da 126. Nada renova as assinaturas ainda. Não validado por resolvedor real.
+- 2026-12-14: tarefa 114 entregue (a7a6187): `image-test` confere a soma dos arquivos que testou com a da árvore, e reconstrói ou reprova se diferem; execuções simultâneas passam. Nenhum cache apagado; cada conteúdo novo acrescenta cerca de 0,13 MB. Autoteste inteiro não rodou; `release-image` não rodou depois da última edição: repetir no fim da fase.
 - 2026-12-14: tarefa 122 entregue (c7f3a42): HTTP e HTTPS nos três modos, login, contas, permissões, tokens, `/status` e `admin reset-password`. Testes de papel gerados do contrato, e toda resposta conferida contra ele. 25 defeitos plantados: 23 acusados, um ganhou teste e um ficou, sem efeito prático. Proxy e limite de memória em systemd reais não exercitados.
 - 2026-12-14: tarefa 123 entregue (299c073): restauração de conjunto, lote e zona em um instante, com simulação; estado do DNSSEC e etapa de assinatura antes da troca das zonas em memória. 1.062 ordens de ações simultâneas de DNSSEC chegam ao mesmo estado; `make crash` com 60 restaurações. Um vazamento da chave privada em texto de depuração achado e corrigido. A assinatura de verdade ainda não foi ligada (125).
 - 2026-12-14: tarefa 112 entregue (b94c957): prazos da escuta testados com relógio controlado, e contagem das respostas por transporte, tipo e código, com distribuição do tempo, a cerca de 0,1 µs por consulta. Falta expor em `/metrics` (122). Medido com a máquina ocupada.
@@ -133,10 +136,10 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 125 | dns | em andamento (respostas assinadas) |
-| 113 | web | em andamento (ajustes da gravação na interface) |
+| 126 | dns | em andamento (limite de memória ao assinar; renovação e troca de chave) |
+| 133 | web | em andamento (interface no contrato, com login, contas e tokens reais) |
 | 124 | api | em andamento (rotas de zonas, registros e restauração) |
-| 114 | revisor | em andamento (contexto da imagem de teste; implementação, não revisão) |
+| 116 | revisor | em andamento (pasta da interface na versão; implementação) |
 
 ## Revisões pendentes
 
@@ -144,6 +147,9 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 - 118 (commit 440beea): à espera de revisor.
 - 121 (commit 3deaed2): à espera de revisor; parte sensível.
 - 112 (commit b94c957): à espera de revisor.
+- 113 (commit f3a8293): à espera de revisor.
+- 125 (commit 5893b45): à espera de revisor; parte sensível.
+- 114 (commit a7a6187): à espera de revisor, que não pode ser quem a fez.
 - 122 (commit c7f3a42): à espera de revisor; parte sensível, de segurança, e a primeira a expor HTTP.
 - 123 (commit 299c073): à espera de revisor; parte sensível.
 - 120 (commit e521db9): à espera de revisor; parte sensível, de segurança.
@@ -409,7 +415,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F2. Ordem: 113, 114, 124 e 125 em paralelo; depois 116 (revisor), quando a 114 terminar; 125 depois de 112, 121 e 123; 124, 126 e 127 em seguida; 128, 129 e 132 (interface e licenças), 130 (validadores) e 131 (desempenho e papéis) fecham a fase. A 111 vem depois da 116.
+Fase atual: F2. Ordem: 116, 124, 126 e 133 em paralelo; a 129 depois da 116; 125 depois de 112, 121 e 123; 124, 126 e 127 em seguida; 128, 129 e 132 (interface e licenças), 130 (validadores) e 131 (desempenho e papéis) fecham a fase. A 111 vem depois da 116.
 
 F1 fechada em `60d93a5` (2026-12-14): `make check-full` passou inteiro, e os dois casos do autoteste que tinham reprovado em `8620adc` (85 casos, 401 conferências aprovadas) passaram. Critério de saída provado também pelo revisor da 105. F0 fechada em `eb7f115` (2026-12-13), com `make dev-up`: três servidores saudáveis, encerramento em até 1 s com código 0. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 

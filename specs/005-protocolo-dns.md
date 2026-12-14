@@ -51,6 +51,7 @@ De cada RFC vale só o que se aplica a um servidor autoritativo. Transferência 
 | CNAME | CNAME e, se o alvo estiver na mesma zona, os dados do alvo |
 | Zona não hospedada | REFUSED |
 | Servidor sem a primeira cópia completa | SERVFAIL |
+| Zona que pode ter DS publicado e ainda não está assinada neste servidor | SERVFAIL, para o resolvedor tentar outro servidor |
 | Consulta malformada | FORMERR, quando o cabeçalho for legível; senão, descartada |
 | Operação não suportada, inclusive NOTIFY | NOTIMP |
 | AXFR ou IXFR | REFUSED |
