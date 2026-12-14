@@ -21,6 +21,8 @@ o aviso acompanhe a distribuição, e nada no projeto faz isso hoje, nem nas ver
 2. Entregá-los com o binário (por exemplo, `udns-server licenses`) e com a imagem, e citar no README.
 3. Recusar na verificação uma dependência sem licença conhecida ou com licença incompatível com a Apache 2.0.
 
+Da 136: recolher também `internal/auth/rules/nfc.LICENSE.txt`.
+
 ## Critérios de aceite
 
 - [ ] Dependência nova, em Go ou na interface, aparece no aviso sem edição manual.

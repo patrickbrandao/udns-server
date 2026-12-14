@@ -59,7 +59,10 @@ assina as próprias respostas com a mesma chave da zona.
 O sistema não avança de passo sem as esperas. O processo pode ser cancelado até o passo 3.
 A desativação também pode, até a confirmação de que o DS foi retirado.
 
-As esperas contam só o tempo com o servidor ligado, e o relógio do sistema não as encurta. Em zona assinada à parte, contam do fim
+Desde que o DS é mostrado, ele conta como publicado: se a zona não puder ser assinada, responde SERVFAIL, e nunca sem assinatura. Em zona
+com DNSSEC, TTL acima de 4 dias é servido como 4 dias, com aviso (D-0053).
+
+As esperas contam só o tempo com o servidor ligado, a partir de quando as respostas dele mudaram, e o relógio do sistema não as encurta. Em zona assinada à parte, contam do fim
 da assinatura.
 
 ### Memória

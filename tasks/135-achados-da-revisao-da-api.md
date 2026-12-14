@@ -28,9 +28,17 @@ arquivos: [internal/api/, internal/cert/, cmd/, openapi.yaml, web/src/api/, docs
    - `PUT /me/password` usa o limite de 32 KB: dizer no contrato e na documentação;
    - contrato: `DELETE /session` aceita o cookie em HTTP, para encerrar a sessão; `GET /me` não devolve `ETag`.
    - `CHANGELOG.md`, versão ainda não publicada: tirar "Enabling DNSSEC is not in `serve` yet", que deixou de valer com a 127 (única correção permitida fora do acréscimo).
+4. **Baixas, da revisão da 124:**
+   - números que nenhum teste prende: desafio ACME com mais de 24 h (`internal/api/zones.go:34`), aviso de relógio 24 h à frente (`rrsets.go:616`), 4 pedidos grandes ao
+     mesmo tempo (`limits.go:131`) e até 1000 achados por resposta (`problem.go:105`);
+   - histórico de zona recriada lê todo o passado que não vai mostrar (`history.go:143-170`): parar no primeiro lote anterior à recriação. Com 20 mil lotes antigos, a
+     resposta leva 977 ms e ocupa uma das 4 vagas;
+   - o comentário de memória em `limits.go:129` não é verdade: foram medidos até 148 MB por pedido;
+   - filtro `active` sem teste para mudança no meio da página (`rrsets.go:308`);
+   - conferir se `detailOf` (`rrsets.go:715`) pode citar, a um token só de ACME, um conjunto que ele não vê.
 
 ## Critérios de aceite
 
-- [ ] Cada regra do item 2, desfeita uma por vez, reprova nos testes.
+- [ ] Cada regra do item 2 e do item 4, desfeita uma por vez, reprova nos testes.
 - [ ] O aviso do item 1 aparece na segunda partida, sem a senha no texto.
 - [ ] Definition of Done (specs/002) atendida

@@ -6,7 +6,7 @@ reservada-em:
 papel: web
 fase: F2
 spec: specs/011-interface-web.md
-depende-de: ["127", "136"]
+depende-de: ["136", "137", "140"]
 arquivos: [web/, docs/web-interface.md, CHANGELOG.md]
 ---
 
@@ -23,7 +23,7 @@ Da 133: zonas, registros e histórico já pedem à API real, mas só foram testa
 
 Da 124: a origem `server` do histórico e a lista `conflicts` de um lote, que pode vir só com os primeiros.
 
-Da 127: mostrar `warnings`, o erro `not_enough_memory` e `available_at` nulo (a espera não começou); `wait_until` pode avançar até 5 segundos logo depois da ação;
+Da 127: mostrar `warnings`, o erro `not_enough_memory` e `available_at` nulo (a espera não começou); `wait_until` pode oscilar alguns segundos até a 137 entrar;
 em `replace_ds`, a API devolve dois DS (`new` e `current`), e o simulador, só um.
 
 ## Critérios de aceite

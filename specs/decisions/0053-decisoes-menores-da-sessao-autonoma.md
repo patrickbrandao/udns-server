@@ -371,9 +371,21 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   - as confirmações são passos próprios, `confirm-ds` e `confirm-ds-removed`, sem campo extra; ação que só depende do fim da espera responde `dnssec_waiting`;
   - ação desconhecida é 404, e campo que a ação não aceita é 422.
 
+- **DS já mostrado e TTL alto (2026-12-14, revisão da 125 e da 126, tarefa 137):**
+  - desde que o servidor mostra o DS, a zona conta como se ele estivesse publicado: sem assinatura, responde SERVFAIL, e desativar passa pela retirada do DS;
+  - em zona com DNSSEC, TTL acima de 4 dias é servido como 4 dias, com aviso: a assinatura poderia vencer em cache, e um valor digitado por engano prenderia a
+    desativação por anos. Rever se um domínio real precisar de mais.
+
 - **Token não gerencia acesso (2026-12-14, revisão da 120):** um token de administrador podia redefinir a senha da conta, entrar com ela e sobreviver à própria
   exclusão. Token nenhum cria, altera ou exclui contas, permissões, tokens e chaves TSIG; a leitura continua. O MCP já excluía essas ações (specs/012), e nenhum comando
   da CLI depende delas. Rever se um operador precisar automatizar a criação de contas.
+
+- **Acesso na vez de gravar e fila de login (2026-12-14, tarefa 136):** detalhes em `docs/accounts.md`.
+  - toda gravação pedida por conta ou token é conferida de novo dentro da transação; as simulações também, porque mostram o conteúdo da zona;
+  - uma restauração exige, na gravação, pelo menos o papel com que o pedido começou;
+  - até 8 dos 32 lugares da fila de login por conta, mesmo com a senha certa; quatro contas juntas ainda a enchem;
+  - nome de conta e senha em NFC, com a normalização escrita no projeto (Unicode 17), porque D-0024 não autoriza `golang.org/x/text`;
+  - token em rota só de sessão responde 403 `credential_not_accepted`; a própria senha por `PATCH /users/{user}` é 422, e a CLI continua podendo redefini-la.
 
 ## Motivo
 

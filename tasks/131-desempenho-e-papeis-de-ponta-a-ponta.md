@@ -6,7 +6,7 @@ reservada-em:
 papel: revisor
 fase: F2
 spec: specs/000-visao-geral.md
-depende-de: ["134"]
+depende-de: ["134", "137"]
 arquivos: [test/, scripts/, Makefile, docs/development.md, docs/performance.md, docs/README.md, CHANGELOG.md]
 ---
 
