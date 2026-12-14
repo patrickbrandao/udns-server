@@ -26,6 +26,7 @@ import { Checkbox, SelectField, TextAreaField, TextField } from "../../ui/fields
 import { useUnsaved, useUnsavedRegistry } from "../../ui/unsaved";
 import { exact, plain, untrusted, type Untrusted } from "../../untrusted";
 import { draftKey, type Draft } from "./drafts";
+import { OnlyReads } from "./OnlyReads";
 
 interface RecordDialogProps {
   zoneName: Untrusted;
@@ -33,6 +34,8 @@ interface RecordDialogProps {
   draft?: Draft | undefined;
   /** The set was changed by somebody else after it was read. */
   conflict?: Conflict | undefined;
+  /** Whether the account changes the zone: its role may be another one since the form opened. */
+  canEdit: boolean;
   /** Whether the set is already on the list, saved or pending. */
   isTaken: (key: string) => boolean;
   onApply: (draft: Draft) => void;
@@ -88,6 +91,7 @@ export function RecordDialog({
   zoneName,
   draft,
   conflict,
+  canEdit,
   isTaken,
   onApply,
   onClose,
@@ -236,9 +240,10 @@ export function RecordDialog({
         noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          apply();
+          if (canEdit) apply();
         }}
       >
+        {!canEdit && <OnlyReads what="this" />}
         {conflict && <ConflictNotice current={conflict.current} />}
         {problemCount > 0 && (
           <Notice tone="danger" alert>
@@ -361,11 +366,15 @@ export function RecordDialog({
         )}
         {problems.records !== undefined && <p className="field-error">{problems.records}</p>}
         <div className="dialog-actions">
-          <p className="muted">Nothing is published until you save the pending changes.</p>
-          <Button onPress={close}>Cancel</Button>
-          <Button type="submit" look="primary">
-            Add to pending changes
-          </Button>
+          {canEdit && (
+            <p className="muted">Nothing is published until you save the pending changes.</p>
+          )}
+          <Button onPress={close}>{canEdit ? "Cancel" : "Close"}</Button>
+          {canEdit && (
+            <Button type="submit" look="primary">
+              Add to pending changes
+            </Button>
+          )}
         </div>
       </form>
     </Dialog>

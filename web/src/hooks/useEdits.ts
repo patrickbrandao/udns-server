@@ -5,8 +5,9 @@ type Edited<T> = { [K in keyof T]?: { value: T[K]; from: T[K] } };
 
 interface State<T> {
   edited: Edited<T>;
-  /** The answer of the server that these were compared with. */
+  /** The answer of the server that these were compared with, and what it has. */
   read: object;
+  server: T;
   /**
    * While a save is in progress, and after one without an answer, nobody knows what the server
    * has: going back to the value that was read is then a change like any other.
@@ -63,11 +64,12 @@ function differing<T>(edited: Edited<T>, server: T): Edited<T> {
  * the next.
  */
 export function useEdits<T extends object>(server: T, read: object): Edits<T> {
-  const [state, setState] = useState<State<T>>({ edited: {}, read, open: "no" });
+  const [state, setState] = useState<State<T>>({ edited: {}, read, server, open: "no" });
   let now = state;
   if (state.read !== read) {
     const open = state.open === "sending" ? "sending" : "no";
-    now = { edited: open === "no" ? differing(state.edited, server) : state.edited, read, open };
+    const edited = open === "no" ? differing(state.edited, server) : state.edited;
+    now = { edited, read, server, open };
     setState(now);
   }
   const { edited, open } = now;
@@ -127,7 +129,8 @@ export function useEdits<T extends object>(server: T, read: object): Edits<T> {
       setState((previous) =>
         unknown
           ? { ...previous, open: "unknown" }
-          : { ...previous, edited: differing(previous.edited, server), open: "no" },
+          : // With what was read last, also while the save was on its way.
+            { ...previous, edited: differing(previous.edited, previous.server), open: "no" },
       );
     },
   };

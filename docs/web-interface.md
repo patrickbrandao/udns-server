@@ -120,8 +120,29 @@ administrator changes one of them, it changes on your page too, and saving yours
 both change the same field, nothing is saved: yours stays in the field, with **Current value on the server** beside it,
 and **Save** again puts yours there.
 
-When you lose the role of administrator, by your own hand or by somebody else's, the interface stops offering what is
-of administrators as soon as it knows, without loading the page again.
+### When your role changes
+
+When you lose the role of administrator, or the one that you have in a zone, the interface stops offering what you cannot
+do anymore as soon as it knows, without loading the page again. It knows with the first thing that the server refuses,
+and then reads your account and the zone again. What you typed is not sent, and does not go away in silence:
+
+- if you can still read the zone, the pending changes and the open form stay, without what would save them, for you to
+  copy;
+- if you cannot see the zone anymore, the page says that it was not found, and shows below the changes that were not
+  saved, until you leave it;
+- if the page is not for your new role, the page that takes its place lists what was lost.
+
+### When the session ends
+
+The page asks for the password over what you were doing, and everything comes back as it was after it: the open form with
+what you typed and the focus where it was, or the review of the changes that could not be saved. Nothing is saved by
+itself: press **Save** again. Only one window is there at a time, and the one that asks for the password comes before any
+other.
+
+All the tabs of a browser have the same session. When another account signs in in one of them, the others ask for the
+password of their own account again, so that what you typed as one is not sent as the other. **Use another account** asks
+first about what would be lost. If an administrator gave you another password meanwhile, you have to change it before
+anything else: what was not saved is lost, and the page says what it was.
 
 ### Changing records
 
@@ -191,9 +212,10 @@ checked by `make check` like the rest of the code and is not part of the `udns-s
 Part of it tries the interface that the server delivers (`web/scripts/browser/real.mjs`). It compiles `udns-server` and
 starts it on a free port of `127.0.0.1`, with a data folder of its own that is deleted at the end: the first access, an
 account with a permission in a zone, two administrators who change that account at the same time, changes of records
-undone while they are being saved, a token that is created, used and revoked, the end of a session, also before the first
-password is chosen, and a session whose time is over. It also checks that the session is in
-a cookie that no script reads, and that nothing else stays in the browser.
+undone while they are being saved, a change made right after another save, before the list is read again, a session that
+ends in the middle of a save, somebody who loses the role in the zone with changes pending, a token that is created, used
+and revoked, the end of a session, also before the first password is chosen, and a session whose time is over. It also
+checks that the session is in a cookie that no script reads, and that nothing else stays in the browser.
 
 The rest tries every screen with simulated data, which is another build, in `web/node_modules/.cache/simulated`.
 It opens every address of `web/src/routes.tsx` as an administrator, an editor, a reader and an editor in a zone that
@@ -202,7 +224,7 @@ also follows the main flows, with some of their errors. It fails on:
 
 - a content security policy violation, a console error or a request to another origin;
 - an accessibility violation found by axe-core, including color contrast, or a control smaller than 24 by 24 pixels;
-- horizontal scrolling;
+- horizontal scrolling, or two windows on the page at the same time;
 - notices and a bar of pending changes that leave the screen when there is room for them, or that stay when there is
   not, tried on eight screens from 320 by 200 to 360 by 800 pixels, or a message in the corner over that bar;
 - a review of 12 changes that does not show the state of the server when it opens, and at each press of Tab until the
@@ -311,6 +333,26 @@ steps.
 A refusal with the code `version_conflict` may bring the item as it is now, in `current`: `currentUser(error)` gives the
 account. Where a page has no use for it, `<ChangeError onRead={…}>` offers to read the item again.
 
+### What was saved and what was read
+
+The answer to a change is the truth until something newer is read, and a reading is as old as the moment in which it
+began. `moment()` (`web/src/hooks/moment.ts`) puts both in order:
+
+- `replace`, of `useResource`, puts the answer of a change on the page and gives up the reading in progress. `drop` only
+  gives it up, for a change without an answer.
+- A list is read again after a save, which may take long or fail. `current`, of `drafts.ts`, puts over a list what the
+  saves that ended after it began to be read told of its sets. Use it wherever the sets of a zone are shown: a change that
+  starts from an old value undoes the save before it.
+
+### Windows
+
+Every window is a `<Dialog>` (`web/src/ui/Dialog.tsx`), and never anything else: two of them at the same time make each
+other unreachable. `web/src/ui/dialogs.ts` shows only one, by the order of its `layer` and then by who came last. The others
+wait for it to close, with what they have. A page opens its own without looking at the others.
+
+A page that the account loses while something is typed in it gives its place to another, which says what was lost:
+`useLost` (`web/src/ui/unsaved.ts`) has the list, from what `useUnsaved` registered.
+
 ### Simulated data
 
 The screens call only the functions of `web/src/api/client.ts`, one for each route of the API. They all go through
@@ -363,4 +405,5 @@ Data, such as the text of a TXT record, is always shown as text and never as HTM
 
 It needs Chrome or Edge 112, Firefox 116, Safari 17 or a later version of them.
 
-The interface stores nothing in the browser: no token, no data of a zone.
+The interface stores nothing in the browser: no token, no data of a zone. The tabs tell each other the name of the account
+that signs in, through a `BroadcastChannel`, which keeps nothing.

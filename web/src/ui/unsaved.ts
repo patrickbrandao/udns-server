@@ -1,4 +1,4 @@
-import { createContext, use, useLayoutEffect } from "react";
+import { createContext, use, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { useLocation } from "react-router";
 
 /** Something typed that was not saved. */
@@ -14,9 +14,16 @@ export interface Unsaved {
 export interface UnsavedRegistry {
   /** Returns what takes it out. */
   add: (item: Unsaved) => () => void;
+  /** Everything that is not saved now. */
+  list: () => readonly Unsaved[];
+  /** Runs `listener` when that changes. Returns what stops it. */
+  subscribe: (listener: () => void) => () => void;
   /** Says what would be lost and runs `discard` if the person agrees. */
   ask: (lost: string[], discard: () => void) => void;
-  /** The same for everything that is not saved, or at once when there is nothing. */
+  /**
+   * The same for everything that is not saved, or at once when there is nothing. It is the window of
+   * the session that asks: the question goes in front of it.
+   */
   guardAll: (discard: () => void) => void;
   /** Nothing is pending anymore: it was saved, or what it was about is gone. */
   forget: () => void;
@@ -72,4 +79,22 @@ export function useUnsaved(
     },
     forget,
   };
+}
+
+/**
+ * What was typed in the page of this address when the account stopped having access to it, in words.
+ * The page gives its place to another one, which says it: nothing typed goes away in silence.
+ */
+export function useLost(allowed: boolean): string[] {
+  const { list, subscribe } = useUnsavedRegistry();
+  const { pathname } = useLocation();
+  const unsaved = useSyncExternalStore(subscribe, list);
+  const [was, setWas] = useState({ pathname, allowed, lost: [] as string[] });
+  if (was.pathname !== pathname || was.allowed !== allowed) {
+    const closed = was.pathname === pathname && !allowed;
+    // What is kept for more than this page is not lost with it.
+    const here = unsaved.filter((item) => item.page === pathname && item.keptBelow === undefined);
+    setWas({ pathname, allowed, lost: closed ? here.map(({ what }) => what) : [] });
+  }
+  return was.lost;
 }

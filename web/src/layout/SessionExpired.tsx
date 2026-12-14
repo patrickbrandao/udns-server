@@ -9,19 +9,28 @@ import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
 import { Dialog } from "../ui/Dialog";
 import { TextField } from "../ui/fields";
+import { useNotify } from "../ui/notifications";
 import { useUnsavedRegistry } from "../ui/unsaved";
 import { raw } from "../untrusted";
 
 /** Asks for the password again without leaving the page, so that nothing typed is lost. */
 export function SessionExpired({ account }: { account: Account }) {
   const { setAccount } = useSession();
-  const { guardAll } = useUnsavedRegistry();
+  const { guardAll, list } = useUnsavedRegistry();
+  const notify = useNotify();
   const [password, setPassword] = useState("");
   const signIn = useAction(async () => {
-    setAccount(await api.login(raw(account.username), password));
+    const next = await api.login(raw(account.username), password);
+    // An administrator gave the account another password: until it is changed, the only page is the
+    // one that changes it.
+    if (next.must_change_password && !account.must_change_password) {
+      const lost = list().filter(({ page }) => page !== "/password");
+      if (lost.length > 0) notify(`Not saved: ${lost.map(({ what }) => what).join(", ")}.`);
+    }
+    setAccount(next);
   });
   return (
-    <Dialog title="Your session has ended" onClose={() => undefined} blocking>
+    <Dialog title="Your session has ended" onClose={() => undefined} blocking layer="session">
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -29,8 +38,8 @@ export function SessionExpired({ account }: { account: Account }) {
         }}
       >
         <p>
-          Sessions end after 30 minutes without use, and always 24 hours after the sign-in. Sign in
-          again as{" "}
+          Sessions end after 30 minutes without use, always 24 hours after the sign-in, and when
+          another account signs in in this browser. Sign in again as{" "}
           <strong>
             <Data value={account.username} />
           </strong>{" "}

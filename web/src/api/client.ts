@@ -114,6 +114,8 @@ interface SessionListener {
   forbidden: () => void;
 }
 let session: SessionListener | undefined;
+/** How many times somebody signed in here: what an answer says is of the session of its request. */
+let signIns = 0;
 
 /** Registers what to do when an answer of the API says something about the session. */
 export function setSessionListener(listener: SessionListener | undefined): void {
@@ -272,6 +274,7 @@ async function call<T>(
     method === "GET" || options.harmless === true ? undefined : { secret: options.secret };
   const request = prepare(method, options);
   const offline = isOffline();
+  const during = signIns;
   let response: Response;
   try {
     response = await transport(`/api/v1${path}`, request);
@@ -297,8 +300,11 @@ async function call<T>(
   if (problem === undefined) throw foreignAnswer(response, change);
   // Others describe their errors in this way too. Only the API has these codes, each with its status,
   // and only the contract says which of them mean that nothing was done.
-  if (isProblem(problem, "authentication_required")) session?.ended();
-  if (isProblem(problem, "forbidden")) session?.forbidden();
+  // A late answer about the session before this one says nothing of this one.
+  if (during === signIns) {
+    if (isProblem(problem, "authentication_required")) session?.ended();
+    if (isProblem(problem, "forbidden")) session?.forbidden();
+  }
   const uncertain = change !== undefined && !nothingDone(problem);
   throw new ApiError(problem, {
     retry: readRetry(response.headers),
@@ -333,11 +339,14 @@ const userPath = (username: AnyText) => `/users/${addressPart(username)}`;
 
 /** Every operation of the interface, by route of specs/009. */
 export const api = {
-  login: (username: Sent, password: string) =>
-    call(shapes.isAccount, "POST", "/session", {
+  login: async (username: Sent, password: string) => {
+    const account = await call(shapes.isAccount, "POST", "/session", {
       body: { username, password } satisfies Credentials,
       harmless: true,
-    }),
+    });
+    signIns += 1;
+    return account;
+  },
   logout: () => call(shapes.isNothing, "DELETE", "/session", { harmless: true }),
   me: (signal?: AbortSignal) => call(shapes.isAccount, "GET", "/me", signal ? { signal } : {}),
   changePassword: (change: PasswordChange) =>

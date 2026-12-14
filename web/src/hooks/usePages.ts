@@ -11,6 +11,8 @@ export interface Pages<T> {
   moreError: unknown;
   loadMore: () => void;
   reload: () => void;
+  /** The moment in which the reading of the list began: see `moment`. */
+  at: number;
 }
 
 interface Extra<T> {
@@ -22,12 +24,13 @@ interface Extra<T> {
   loading: boolean;
 }
 
-/** A list read page by page. Reading it again goes back to the first page. */
+/** A list read page by page. Reading it again goes back to the first page. See `useResource`. */
 export function usePages<T>(
   key: string,
   load: (cursor: string | null, signal: AbortSignal) => Promise<Page<T>>,
+  turn?: number,
 ): Pages<T> {
-  const first = useResource(key, (signal) => load(null, signal));
+  const first = useResource(key, (signal) => load(null, signal), turn);
   const [extra, setExtra] = useState<Extra<T>>();
   const page = first.data;
   const more = extra?.first === page ? extra : undefined;
@@ -66,5 +69,6 @@ export function usePages<T>(
     moreError: more?.error,
     loadMore,
     reload: first.reload,
+    at: first.at,
   };
 }

@@ -8,8 +8,13 @@ export interface SessionValue {
   error: unknown;
   /** Changes at each sign-in, so that what is on screen is read again. */
   epoch: number;
-  /** The session ended while a screen was open. */
+  /** The session ended while a screen was open, or another account took its place in the browser. */
   expired: boolean;
+  /**
+   * Changes each time that the server refuses something to the account. Its role may not be the one
+   * that is known here: what a page knows of it is read again.
+   */
+  refusals: number;
   /** Somebody signed in, or out. */
   setAccount: (account: Account | null) => void;
   /** The account in use changed, in the same session. */

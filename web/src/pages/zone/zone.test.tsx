@@ -291,6 +291,61 @@ describe("records", () => {
       expect(await ttlOf("A")).toBe(300);
     });
 
+    /** Holds the readings of the list that begin from now on, or makes them fail. */
+    function holdList(what: "slow" | "failing") {
+      const current = transportModule.transport;
+      vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+        if (!path.includes("/rrsets?")) return current(path, init);
+        if (what === "failing") throw new TypeError("Failed to fetch");
+        return new Promise(() => undefined);
+      });
+    }
+
+    it.each(["slow", "failing"] as const)(
+      "shows what was saved, and starts from it, when the next reading is %s",
+      async (what) => {
+        const { user } = await renderAs("editor", "/zones/example.net?name=www");
+        await user.click(await button("Edit www A"));
+        const form = await inDialog("Edit www A");
+        const [address] = form.getAllByLabelText("IPv4 address");
+        if (address === undefined) throw new Error("no field");
+        await user.clear(address);
+        await paste(user, address, "192.0.2.200");
+        await user.click(form.getByRole("button", { name: add }));
+        holdList(what);
+        await user.click(await button("Save changes"));
+        await screen.findByText("1 change saved.");
+        expect(row("www A").getByText("192.0.2.200")).toBeDefined();
+        await user.click((await changeTtl(user, "120")).getByRole("button", { name: add }));
+        await user.click(await button("Save changes"));
+        await waitFor(() => {
+          expect(bar()).toBeNull();
+        });
+        vi.restoreAllMocks();
+        const { items } = await api.rrsets("example.net", { search: "www" }, null, signal);
+        const set = items.find(({ type }) => type === "A");
+        expect(set?.ttl).toBe(120);
+        expect(set?.records.map(raw)).toContain("192.0.2.200");
+      },
+    );
+
+    it("reads the list again after it, with what somebody else did", async () => {
+      const { user } = await renderAs("editor", "/zones/example.net?name=www");
+      await user.click((await changeTtl(user, "120")).getByRole("button", { name: add }));
+      const { items } = await api.rrsets("example.net", { search: "www" }, null, signal);
+      const other = items.find(({ type }) => type === "AAAA");
+      if (other === undefined) throw new Error("no set");
+      const { name, type, version, records } = other;
+      await api.saveBatch("example.net", [
+        { op: "put", name: raw(name), type, version, ttl: 4321, records: records.map(raw) },
+      ]);
+      await user.click(await button("Save changes"));
+      await waitFor(() => {
+        expect(row("www AAAA").getByText("4321")).toBeDefined();
+      });
+      expect(row("www A").getByText("120")).toBeDefined();
+    });
+
     it("says that what was undone waits, and asks before it is lost", async () => {
       const { user } = await renderAs("editor", "/zones/example.net?name=www");
       const saves = holdSaves();
@@ -1045,7 +1100,13 @@ describe("history", () => {
       return Promise.resolve(Response.json(plan));
     });
     const session = { account: null, error: undefined, epoch: 0, expired: false };
-    const actions = { setAccount: vi.fn(), update: vi.fn(), refresh: vi.fn(), retry: vi.fn() };
+    const actions = {
+      refusals: 0,
+      setAccount: vi.fn(),
+      update: vi.fn(),
+      refresh: vi.fn(),
+      retry: vi.fn(),
+    };
     const close = vi.fn();
     const draw = (target: RestoreTarget) => (
       <SessionContext value={{ ...session, ...actions }}>

@@ -22,6 +22,7 @@ import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
 import { keyOf, plain, raw, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
 import { alreadyThere, draftKey, openConflict, setAfter, toChange, type Draft } from "./drafts";
+import { OnlyReads } from "./OnlyReads";
 import { RecordDialog } from "./RecordDialog";
 import { ChangeBadge, reactivated, ReviewDialog } from "./ReviewDialog";
 
@@ -56,7 +57,14 @@ export function RecordsPage() {
   const pages = usePages(
     `rrsets/${keyOf(zone.name)}/${type}/${String(inactive)}/${name}`,
     (cursor, signal) => api.rrsets(zone.name, { search: name, type, inactive }, cursor, signal),
+    drafts.saves,
   );
+  /** Whether the list has a set that was just saved. The names of a zone are in small letters. */
+  const shows = (set: RRset) =>
+    (type === "" || set.type === type) &&
+    !inactive &&
+    keyOf(set.name).includes(keyOf(name.toLowerCase()));
+  const items = pages.items && drafts.current(pages.items, pages.at, shows, !pages.hasMore);
 
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [editing, setEditing] = useState<{ draft: Draft | undefined }>();
@@ -69,7 +77,6 @@ export function RecordsPage() {
     setReviewing(false);
     setSelected((previous) => new Set([...previous].filter((key) => !keys.includes(key))));
     notify(text);
-    pages.reload();
     reload();
   };
   const save = useAction(async () => {
@@ -87,7 +94,11 @@ export function RecordsPage() {
       }
       setReviewing(true);
       // The list behind the review shows what there is. The changes keep the version they had.
-      if (mayBeDone(error) || there > 0 || isStale(error)) pages.reload();
+      if (mayBeDone(error) || there > 0 || isStale(error)) {
+        pages.reload();
+        // The zone itself may be gone, or out of the reach of the account.
+        reload();
+      }
       return;
     }
     drafts.settle(sent, (draft) => setAfter(draft, result));
@@ -126,9 +137,8 @@ export function RecordsPage() {
     setEditing({ draft });
   }, []);
 
-  const items = pages.items ?? [];
   const added = drafts.list.filter((d) => d.base === null);
-  const chosen = items.filter((s) => selected.has(draftKey(s)));
+  const chosen = (items ?? []).filter((s) => selected.has(draftKey(s)));
   const filtered = name !== "" || type !== "" || inactive;
   const pending = drafts.list.length;
 
@@ -193,7 +203,7 @@ export function RecordsPage() {
                   )}
                 </Cell>
                 <Cell className="cell-actions">
-                  {draft.value !== null && (
+                  {canEdit && draft.value !== null && (
                     <Button
                       small
                       aria-label={`Edit ${plain(draft.name)} ${draft.type}`}
@@ -220,7 +230,7 @@ export function RecordsPage() {
         </section>
       )}
 
-      {chosen.length > 0 && (
+      {canEdit && chosen.length > 0 && (
         <div className="selection" role="group" aria-label="Selected record sets">
           <span role="status">{chosen.length} selected</span>
           <Button
@@ -255,7 +265,7 @@ export function RecordsPage() {
 
       <PagesView
         what="records"
-        pages={pages}
+        pages={{ ...pages, items }}
         empty={<p>{filtered ? "No record set matches this filter." : "No record sets."}</p>}
       >
         {(sets) => (
@@ -303,6 +313,7 @@ export function RecordsPage() {
                     ? "1 pending change"
                     : `${String(pending)} pending changes`}
               </strong>
+              {!canEdit && " You can only read this zone now: they cannot be saved."}
             </p>
             <div className="row">
               {pending > 0 && (
@@ -319,9 +330,11 @@ export function RecordsPage() {
                   </Button>
                 </>
               )}
-              <Button look="primary" isPending={drafts.saving} onPress={startSave}>
-                {drafts.saving ? "Saving…" : "Save changes"}
-              </Button>
+              {(canEdit || drafts.saving) && (
+                <Button look="primary" isPending={drafts.saving} onPress={startSave}>
+                  {drafts.saving ? "Saving…" : "Save changes"}
+                </Button>
+              )}
             </div>
           </div>
         </section>
@@ -331,8 +344,11 @@ export function RecordsPage() {
         <RecordDialog
           zoneName={zone.name}
           draft={editing.draft}
+          canEdit={canEdit}
           conflict={editing.draft && openConflict(drafts.failure, editing.draft)}
-          isTaken={(key) => drafts.get(key) !== undefined || items.some((s) => draftKey(s) === key)}
+          isTaken={(key) =>
+            drafts.get(key) !== undefined || (items ?? []).some((s) => draftKey(s) === key)
+          }
           onApply={(draft) => {
             drafts.put(draft);
             setEditing(undefined);
@@ -346,6 +362,7 @@ export function RecordsPage() {
         <ReviewDialog
           drafts={drafts}
           saving={drafts.saving}
+          canEdit={canEdit}
           onEdit={(draft) => {
             setEditing({ draft });
           }}
@@ -358,6 +375,7 @@ export function RecordsPage() {
       {bulkTtl && (
         <BulkTtlDialog
           count={chosen.length}
+          canEdit={canEdit}
           onClose={() => {
             setBulkTtl(false);
           }}
@@ -523,10 +541,12 @@ function RecordList({ records }: { records: Untrusted[] }) {
 
 function BulkTtlDialog({
   count,
+  canEdit,
   onApply,
   onClose,
 }: {
   count: number;
+  canEdit: boolean;
   onApply: (ttl: number) => void;
   onClose: () => void;
 }) {
@@ -544,9 +564,10 @@ function BulkTtlDialog({
           e.preventDefault();
           const found = ttlError(ttl);
           setProblem(found);
-          if (found === undefined) onApply(Number(ttl));
+          if (canEdit && found === undefined) onApply(Number(ttl));
         }}
       >
+        {!canEdit && <OnlyReads what="this" />}
         <TextField
           code
           autoFocus
@@ -559,9 +580,11 @@ function BulkTtlDialog({
         />
         <div className="dialog-actions">
           <Button onPress={close}>Cancel</Button>
-          <Button type="submit" look="primary">
-            Add to pending changes
-          </Button>
+          {canEdit && (
+            <Button type="submit" look="primary">
+              Add to pending changes
+            </Button>
+          )}
         </div>
       </form>
     </Dialog>

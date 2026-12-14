@@ -775,6 +775,149 @@ describe("accounts", () => {
     await screen.findByText("Password of viewer reset.");
   });
 
+  it("offers no reading after a reset without an answer, which the old version protects", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    await user.click(await button("Reset password…"));
+    const reset = await inDialog();
+    await paste(user, reset.getByLabelText("Temporary password"), "a temporary phrase");
+    scenario.set({ loseNext: true });
+    const again = reset.getByRole("button", { name: "Reset password" });
+    await user.click(again);
+    await reset.findByText(/the password is the one you typed/);
+    expect(reset.queryByRole("button", { name: "Read what is there now" })).toBeNull();
+    await user.click(again);
+    await waitFor(() => {
+      expect(again.hasAttribute("data-pending")).toBe(false);
+    });
+    // It was done once only.
+    expect(screen.queryByText("Password of viewer reset.")).toBeNull();
+    expect(reset.queryByRole("button", { name: "Read what is there now" })).toBeNull();
+  });
+
+  it("still saves what goes back to the old value after an attempt without an answer", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    const before = (await field("Email")).getAttribute("value") ?? "";
+    await retype(user, "Email", "lost@example.net");
+    scenario.set({ loseNext: true });
+    await user.click(await button("Save"));
+    await screen.findByText(/What you typed is kept/);
+    expect((await api.user("viewer", signal)).email).toBe("lost@example.net");
+    await user.clear(await field("Email"));
+    if (before !== "") await paste(user, await field("Email"), before);
+    await user.click(await button("Save"));
+    await screen.findByText("Nothing was saved now: this account changed after you read it");
+    await user.click(await button("Save"));
+    await screen.findByText("Account viewer saved.");
+    expect((await api.user("viewer", signal)).email ?? "").toBe(before);
+  });
+
+  it("does not take a reading from before a lost answer for what became of it", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    const before = (await field("Email")).getAttribute("value") ?? "";
+    await meanwhile("viewer", { administrator: true });
+    await user.click(await button("Deactivate"));
+    await screen.findByText(stale);
+    const { transport } = transportModule;
+    let release = (): void => undefined;
+    const arrived = vi.fn();
+    const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const answer = await transport(path, init);
+      if (init.method === "PATCH") throw new TypeError("Failed to fetch");
+      if (init.method === "GET" && path.endsWith("/users/viewer")) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        setTimeout(arrived);
+      }
+      return answer;
+    });
+    await user.click(await button("Read what is there now"));
+    await retype(user, "Email", "lost@example.net");
+    await user.click(await button("Save"));
+    await screen.findByText(/What you typed is kept/);
+    await act(async () => {
+      release();
+      await vi.waitFor(() => {
+        expect(arrived).toHaveBeenCalled();
+      });
+    });
+    spy.mockRestore();
+    await user.clear(await field("Email"));
+    if (before !== "") await paste(user, await field("Email"), before);
+    const sent = watchUpdates();
+    await user.click(await button("Save"));
+    await waitFor(() => {
+      expect(sent).toEqual([{ email: before === "" ? null : before }]);
+    });
+  });
+
+  it("has nothing to save when what was refused goes back to the old value", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    const before = (await field("Email")).getAttribute("value") ?? "";
+    const sent = watchUpdates();
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) =>
+      init.method === "PATCH"
+        ? Response.json(
+            {
+              type: "about:blank",
+              title: "Unprocessable Entity",
+              status: 422,
+              code: "invalid_request",
+            },
+            { status: 422, headers: { "Content-Type": "application/problem+json" } },
+          )
+        : transport(path, init),
+    );
+    await retype(user, "Email", "refused@example.net");
+    await user.click(await button("Save"));
+    await screen.findByText("Could not save the account");
+    await user.clear(await field("Email"));
+    if (before !== "") await paste(user, await field("Email"), before);
+    await user.click(await button("Save"));
+    await screen.findByText("There is nothing to save: no field is different.");
+    expect(sent).toEqual([]);
+  });
+
+  it("shows what was saved, and not what was read before it and came later", async () => {
+    const { user } = await renderAs("admin", "/users/viewer");
+    await button("Deactivate");
+    await meanwhile("viewer", { email: "theirs@example.net" });
+    await user.click(await button("Deactivate"));
+    await screen.findByText(stale);
+    // The page reads it, and the answer takes long.
+    const { transport } = transportModule;
+    let release = (): void => undefined;
+    const arrived = vi.fn();
+    const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const answer = await transport(path, init);
+      if (init.method === "GET" && path.endsWith("/users/viewer")) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        setTimeout(arrived);
+      }
+      return answer;
+    });
+    await user.click(await button("Read what is there now"));
+    await retype(user, "Email", "mine@example.net");
+    await user.click(await button("Save"));
+    await screen.findByText("Nothing was saved: somebody changed this account");
+    await user.click(await button("Save"));
+    await screen.findByText("Account viewer saved.");
+    await act(async () => {
+      release();
+      await vi.waitFor(() => {
+        expect(arrived).toHaveBeenCalled();
+      });
+    });
+    spy.mockRestore();
+    expect((await field("Email")).getAttribute("value")).toBe("mine@example.net");
+    expect(screen.queryByText(/Current value on the server/)).toBeNull();
+    await user.click(await button("Deactivate"));
+    await button("Activate");
+  });
+
   it("keeps the zone that is typed while another one is being given", async () => {
     const { user } = await renderAs("admin", "/users/viewer");
     await paste(user, await field("Give access to the zone"), "shop.example.com");
@@ -896,6 +1039,19 @@ describe("logs", () => {
     await button("Turn debug mode on");
     await user.click(await button("Turn query logging on"));
     expect(await screen.findByText(/Every query to this server is being logged/)).toBeDefined();
+  });
+
+  it("reads the debug mode again when somebody else changed it first", async () => {
+    const { user } = await renderAs("admin", "/logs");
+    await button("Turn debug mode on");
+    const { signal } = new AbortController();
+    const current = await api.serverSwitch("debug", signal);
+    await api.setServerSwitch("debug", current, { enabled: true, hours: 4 });
+    await user.click(await button("Turn debug mode on"));
+    await screen.findByText("Could not change debug mode");
+    await user.click(await button("Read what is there now"));
+    await button("Turn debug mode off");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it.each(["/logs/audit", "/logs/access"])("filters %s by account", async (path) => {

@@ -53,7 +53,73 @@ it("does not count the spaces around a text, and lets them be typed", () => {
   expect(now().changes).toEqual({ email: "b" });
 });
 
-/** One person in the form, the answers of the server at any moment, and somebody else. */
+it("does not end a save because something was read meanwhile", () => {
+  const { now, read } = render("a");
+  act(() => {
+    now().set("email", "b");
+  });
+  act(() => {
+    now().start();
+  });
+  // The reading may be from before the save or from after it: going back is a change all the same.
+  read({ email: "a", note: "n" });
+  act(() => {
+    now().set("email", "a");
+  });
+  expect(now().changes).toEqual({ email: "a" });
+  act(() => {
+    now().settle({ email: "b" }, { email: "b", note: "n" });
+  });
+  read({ email: "b", note: "n" });
+  expect(now().changes).toEqual({ email: "a" });
+  expect(now().values.email).toBe("a");
+});
+
+it("does not take what was saved for what somebody else did", () => {
+  const { now, read } = render("a");
+  act(() => {
+    now().set("email", "b");
+  });
+  act(() => {
+    now().start();
+  });
+  act(() => {
+    now().set("email", "c");
+  });
+  act(() => {
+    now().settle({ email: "b" }, { email: "b", note: "n" });
+  });
+  read({ email: "b", note: "n" });
+  expect(now().changes).toEqual({ email: "c" });
+  expect(now().isDisputed("email")).toBe(false);
+  read({ email: "theirs", note: "n" });
+  expect(now().isDisputed("email")).toBe(true);
+});
+
+it("keeps what goes back to an older value when the save is refused", () => {
+  const { now, read } = render("a");
+  act(() => {
+    now().set("email", "b");
+  });
+  // The page that saves has the form as it was when the button was pressed.
+  const pressed = now();
+  act(() => {
+    pressed.start();
+  });
+  act(() => {
+    now().set("email", "a");
+  });
+  read({ email: "theirs", note: "n" });
+  act(() => {
+    pressed.fail(false);
+  });
+  expect(now().changes).toEqual({ email: "a" });
+});
+
+/**
+ * One person in the form, the answers of the server at any moment, also the ones to older
+ * readings, and somebody else. A save may be refused because the session ended.
+ */
 function person(seed: number) {
   const random = randomOf(seed);
   const steps: string[] = [];
@@ -73,12 +139,16 @@ function person(seed: number) {
     server = { ...server, ...change };
     version = String(++count);
   };
-  const reread = () => {
+  const reread = (what = { server, version }) => {
     steps.push("read");
-    known = { server, version };
-    read(server);
+    known = what;
+    read(what.server);
+    if (pending !== undefined) return;
     lost = false;
+    for (const [f, value] of wanted) if (value === what.server[f]) wanted.delete(f);
   };
+  /** A reading on its way, with what the server had when it looked. The next save gives it up. */
+  let reading: typeof known | undefined;
   const type = (field: keyof Form, value: string) => {
     steps.push(`${field}=${value}`);
     typed.add(`${field}=${value}`);
@@ -105,8 +175,9 @@ function person(seed: number) {
     for (const field of fields) {
       if (field in sent) expect([...typed]).toContain(`${field}=${sent[field] ?? ""}`);
     }
+    const pressed = now();
     act(() => {
-      now().start();
+      pressed.start();
     });
     const conflict = known.version !== version;
     if (!conflict && kind !== "refused" && !(kind === "lost" && random.oneIn(2))) write(sent);
@@ -116,16 +187,20 @@ function person(seed: number) {
       end: () => {
         if (kind === "lost" || (kind === "refused" && !conflict)) {
           act(() => {
-            now().fail(kind === "lost");
+            pressed.fail(kind === "lost");
           });
           lost = kind === "lost";
-          if (lost) return;
+          if (lost) {
+            reading = undefined;
+            return;
+          }
           for (const [field, value] of wanted) {
             if (value === known.server[field]) wanted.delete(field);
           }
           return;
         }
         known = answer;
+        reading = undefined;
         act(() => {
           now().settle(conflict ? {} : sent, answer.server);
         });
@@ -158,8 +233,11 @@ function person(seed: number) {
           other();
           break;
         case 4:
-          if (pending === undefined) reread();
-          for (const [f, value] of wanted) if (value === server[f]) wanted.delete(f);
+          if (reading === undefined) reading = { server, version };
+          else {
+            reread(reading);
+            reading = undefined;
+          }
           break;
         default:
           if (pending === undefined) save(random.pick(["answered", "answered", "lost", "refused"]));
@@ -168,6 +246,7 @@ function person(seed: number) {
     },
     finish: () => {
       if (pending !== undefined) end();
+      reading = undefined;
       for (let i = 0; Object.keys(now().changes).length > 0; i++) {
         if (i > 5) throw new Error("it never ends");
         save("answered");

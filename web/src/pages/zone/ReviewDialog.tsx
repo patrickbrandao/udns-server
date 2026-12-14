@@ -17,6 +17,7 @@ import {
   type Drafts,
   type SaveFailure,
 } from "./drafts";
+import { OnlyReads } from "./OnlyReads";
 
 function problemsOf(failure: SaveFailure | undefined, key: string): Finding[] {
   if (!(failure?.error instanceof ApiError)) return [];
@@ -46,13 +47,38 @@ export function reactivated(draft: Draft): string[] {
 interface ReviewDialogProps {
   drafts: Drafts;
   saving: boolean;
+  /** Whether the account still changes the zone. */
+  canEdit: boolean;
   onEdit: (draft: Draft) => void;
   onSave: () => void;
   onClose: () => void;
 }
 
+/** Changes to look at, without anything to do with them. */
+export function DraftList({ drafts }: { drafts: Draft[] }) {
+  if (drafts.length === 0) return null;
+  return (
+    <ul className="review">
+      {drafts.map((draft) => (
+        <li key={draftKey(draft)} className="review-item">
+          <div className="review-head">
+            <h2>
+              <span className="code">
+                <Data value={draft.name} /> {draft.type}
+              </span>
+            </h2>
+            <ChangeBadge draft={draft} />
+          </div>
+          <Diff before={draft.base} after={draft.value} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** Every pending change before it is saved, and what to do when the save was refused. */
-export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: ReviewDialogProps) {
+export function ReviewDialog(props: ReviewDialogProps) {
+  const { drafts, saving, canEdit, onEdit, onSave, onClose } = props;
   const { list, failure } = drafts;
   const extras = useExtras();
   const open = list.filter((d) => openConflict(failure, d) !== undefined).length;
@@ -65,6 +91,7 @@ export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: Review
     <Dialog title="Review pending changes" onClose={onClose} wide>
       <ReviewedServerState />
       {extras.review}
+      {!canEdit && list.length > 0 && <OnlyReads what="these changes" />}
       {failure !== undefined && !hasConflicts(failure) && (
         <Notice tone="danger" alert title={titleOf(failure)}>
           <p>
@@ -159,16 +186,18 @@ export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: Review
                     {draft.value === null ? <p>Delete the record set</p> : null}
                     {draft.value !== null && <Value value={draft.value} />}
                     <div className="row">
-                      <Button
-                        small
-                        aria-label={`Use your value of ${label}`}
-                        onPress={() => {
-                          drafts.put({ ...draft, base: conflict.current });
-                        }}
-                      >
-                        Use your value
-                      </Button>
-                      {draft.value !== null && (
+                      {canEdit && (
+                        <Button
+                          small
+                          aria-label={`Use your value of ${label}`}
+                          onPress={() => {
+                            drafts.put({ ...draft, base: conflict.current });
+                          }}
+                        >
+                          Use your value
+                        </Button>
+                      )}
+                      {canEdit && draft.value !== null && (
                         <Button
                           small
                           aria-label={`Edit your value of ${label}`}
@@ -210,7 +239,7 @@ export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: Review
                     <Diff before={draft.base} after={draft.value} />
                   )}
                   <div className="row">
-                    {draft.value !== null && (
+                    {canEdit && draft.value !== null && (
                       <Button
                         small
                         aria-label={`Edit ${label}`}
@@ -238,16 +267,18 @@ export function ReviewDialog({ drafts, saving, onEdit, onSave, onClose }: Review
         })}
       </ul>
       <div className="dialog-actions">
-        <p className="muted">All of them are saved together, or none is.</p>
+        {canEdit && <p className="muted">All of them are saved together, or none is.</p>}
         <Button onPress={onClose}>Close</Button>
-        <Button
-          look="primary"
-          isDisabled={list.length === 0 || open > 0}
-          isPending={saving}
-          onPress={onSave}
-        >
-          {list.length === 1 ? "Save 1 change" : `Save ${String(list.length)} changes`}
-        </Button>
+        {canEdit && (
+          <Button
+            look="primary"
+            isDisabled={list.length === 0 || open > 0}
+            isPending={saving}
+            onPress={onSave}
+          >
+            {list.length === 1 ? "Save 1 change" : `Save ${String(list.length)} changes`}
+          </Button>
+        )}
       </div>
     </Dialog>
   );

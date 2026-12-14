@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { api } from "../api/client";
 import * as transport from "../api/transport";
 import { destination } from "../layout/destination";
 import { simulation } from "../mock/server";
@@ -280,6 +281,24 @@ describe("end of the session", () => {
     await user.click(other);
     await user.click(await screen.findByRole("button", { name: "Discard" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
+  });
+
+  it("does not become the one of who signed in in another tab, found by a refusal", async () => {
+    const { user } = await renderAs("admin", "/users");
+    await screen.findByRole("link", { name: "editor" });
+    // As another tab does, where this page did not hear it.
+    await api.login("viewer", simulatedPassword);
+    await user.click(screen.getByRole("link", { name: "editor" }));
+    const dialog = await screen.findByRole("dialog", { name: "Your session has ended" });
+    expect(dialog.querySelector<HTMLInputElement>('input[name="username"]')?.value).toBe("admin");
+    expect(screen.queryByText("Page not found")).toBeNull();
+    await paste(user, within(dialog).getByLabelText("Password"), simulatedPassword);
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect((await api.me(new AbortController().signal)).username).toBe("admin");
+    expect(screen.getByRole("link", { name: "Your account, admin" })).toBeDefined();
   });
 
   it("lets another account in", async () => {

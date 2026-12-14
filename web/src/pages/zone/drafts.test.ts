@@ -1,7 +1,8 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { EditResult, RRset, RRsetValue } from "../../api/types";
-import { untrusted } from "../../untrusted";
+import { moment } from "../../hooks/moment";
+import { plain, untrusted } from "../../untrusted";
 import { draftKey, isThere, setAfter, useDrafts, type Draft } from "./drafts";
 
 const value = (ttl: number, ...records: string[]) => ({ ttl, records: records.map(untrusted) });
@@ -181,5 +182,70 @@ describe("a save that ends", () => {
     // It had already this value, so nothing changed.
     const same = edit(set("MX", "1", 300), value(300, "x"), "MX");
     expect(setAfter(same, result)).toBe(same.base);
+  });
+});
+
+describe("a list that was read before a save", () => {
+  const set = (name: string, ttl = 300): RRset => ({
+    ...value(ttl, "192.0.2.1"),
+    name: untrusted(name),
+    type: "A",
+    active: true,
+    editable: true,
+    inactive_reason: null,
+    version: "1",
+    updated_at: "2026-12-14T10:00:00Z",
+    updated_by: null,
+    superseded_by: [],
+    supersedes: [],
+  });
+  /** A save that changes `b`, deletes `c` and makes `@`, `bb` and `z`. */
+  const saved = () => {
+    const before = moment();
+    const { result } = renderHook(() => useDrafts());
+    const change = (name: string, base: RRset | null, wanted: Draft["value"]) => ({
+      name: untrusted(name),
+      type: "A",
+      base,
+      value: wanted,
+    });
+    const sent = [
+      change("b", set("b"), value(600, "192.0.2.1")),
+      change("c", set("c"), null),
+      ...["@", "bb", "z"].map((name) => change(name, null, value(600, "192.0.2.1"))),
+    ];
+    act(() => {
+      result.current.settle(sent, ({ name, value: wanted }) =>
+        wanted === null ? null : { ...set(plain(name)), ...wanted },
+      );
+    });
+    const shown = (list: RRset[], at: number, shows = true, whole = true) =>
+      result.current
+        .current(list, at, () => shows, whole)
+        .map((s) => `${plain(s.name)} ${String(s.ttl)}`);
+    return { before, shown };
+  };
+  const list = [set("a"), set("b"), set("c"), set("d")];
+
+  it("has what was saved, each set in its place", () => {
+    const { before, shown } = saved();
+    expect(shown(list, before)).toEqual(["@ 600", "a 300", "b 600", "bb 600", "d 300", "z 600"]);
+  });
+
+  it("does not have what the filter leaves out, nor what comes after its last page", () => {
+    const { before, shown } = saved();
+    expect(shown(list, before, false)).toEqual(["a 300", "b 600", "d 300"]);
+    expect(shown(list, before, true, false)).toEqual([
+      "@ 600",
+      "a 300",
+      "b 600",
+      "bb 600",
+      "d 300",
+    ]);
+  });
+
+  it("stays as it is when it was read after the save", () => {
+    const { shown } = saved();
+    expect(shown(list, moment())).toEqual(["a 300", "b 300", "c 300", "d 300"]);
   });
 });

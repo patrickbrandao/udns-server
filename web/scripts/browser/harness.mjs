@@ -89,7 +89,11 @@ export async function open(context, url, label, provoked) {
   page.on("pageerror", (error) => {
     if (!expected.get(page)?.test(error.message)) fail(`${label}: page error: ${error.message}`);
   });
-  page.on("requestfailed", (req) => fail(`${label}: request failed: ${req.url()}`));
+  page.on("requestfailed", (req) => {
+    // The page gives up a reading whose answer would be old.
+    if (req.method() === "GET" && req.failure()?.errorText === "net::ERR_ABORTED") return;
+    fail(`${label}: request failed: ${req.url()}`);
+  });
   page.on("request", (req) => {
     if (new URL(req.url()).origin !== new URL(url).origin) {
       fail(`${label}: request to another origin: ${req.url()}`);
@@ -353,6 +357,11 @@ async function waitForDialog(page, label) {
  */
 export async function inspect(page, label, { buttons = true, simulated = true } = {}) {
   await waitForDialog(page, label);
+  // Two of them would make each other unreachable.
+  const windows = await page.evaluate(
+    () => [...document.querySelectorAll(".modal")].filter((each) => each.checkVisibility()).length,
+  );
+  if (windows > 1) fail(`${label}: ${windows} windows at the same time`);
   for (const v of await page.evaluate(() => window.__cspViolations)) {
     fail(`${label}: CSP violation: ${v}`);
   }
@@ -399,8 +408,9 @@ export async function inspect(page, label, { buttons = true, simulated = true } 
   // to fit it: axe does not recognize a small dialog in the middle of a very tall window.
   const size = page.viewportSize();
   const height = await page.evaluate(() => {
-    const dialog = document.querySelector(".modal");
-    return dialog === null ? 20_000 : dialog.scrollHeight + 100;
+    // The ones that wait behind another are on the page too, without being shown.
+    const dialog = [...document.querySelectorAll(".modal")].find((each) => each.checkVisibility());
+    return dialog === undefined ? 20_000 : dialog.scrollHeight + 100;
   });
   await page.setViewportSize({ width: size.width, height: Math.max(size.height, height) });
   // A list may be longer than that: from the top, the notices cover none of it.

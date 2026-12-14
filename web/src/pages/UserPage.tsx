@@ -110,6 +110,7 @@ function Details({ user, resource }: { user: User; resource: Resource<User> }) {
     } catch (error) {
       const current = currentUser(error);
       if (current === undefined) {
+        if (mayBeDone(error)) resource.drop();
         edits.fail(mayBeDone(error));
         throw error;
       }

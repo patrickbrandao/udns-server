@@ -3,6 +3,7 @@ import { navItems } from "../navigation";
 import { NotFoundPage } from "../pages/NotFoundPage";
 import { useSession } from "../session/context";
 import { Data } from "../ui/Data";
+import { useLost } from "../ui/unsaved";
 import { plain } from "../untrusted";
 import { AccountWait } from "./AccountWait";
 import { accountMayOpen, usePageHandle } from "./access";
@@ -15,6 +16,8 @@ export function Layout() {
   const { account, expired } = useSession();
   const location = useLocation();
   const { access } = usePageHandle();
+  const allowed = !account || accountMayOpen(access, account);
+  const lost = useLost(allowed);
 
   if (account === undefined) return <AccountWait />;
   if (account === null) {
@@ -58,7 +61,7 @@ export function Layout() {
       <StatusBanner />
       <main id="main" tabIndex={-1} className="site-main">
         {/* Who types an address sees the same as for one that does not exist. */}
-        {accountMayOpen(access, account) ? <Outlet /> : <NotFoundPage />}
+        {allowed ? <Outlet /> : <NotFoundPage lost={lost} />}
       </main>
       {expired && <SessionExpired account={account} />}
     </StatusProvider>

@@ -2,6 +2,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { expect, it } from "vitest";
 import { ApiError } from "../../api/client";
 import type { Conflict, EditResult, RRset, RRsetValue } from "../../api/types";
+import { moment } from "../../hooks/moment";
 import { randomOf } from "../../test/random";
 import { plain, untrusted, type AnyText } from "../../untrusted";
 import {
@@ -16,9 +17,11 @@ import {
 } from "./drafts";
 
 /*
- * A person who edits, undoes, discards and edits again, and the answer of each save at any moment
- * of it: a success, a conflict, another refusal, or nothing. Somebody else writes at the same time.
- * At the end, the server has to have what the person asked for last.
+ * A person who edits a whole set or only a part of it, undoes, discards and edits again, and the
+ * answer of each save at any moment of it: a success, a conflict, another refusal, a session that
+ * ended, or nothing. The list is read again at any moment too, and what it brings may come late, or
+ * never. Somebody else writes at the same time. At the end, the server has to have what the person
+ * asked for last. Meanwhile, the page never shows something older than what a save told it.
  */
 
 const names = ["a", "b", "c"];
@@ -33,8 +36,12 @@ function person(seed: number) {
   let count = 0;
 
   const server = new Map<string, RRset>();
+  /** Every version that each set had, in order, and null while it did not exist. */
+  const past = new Map<string, (string | null)[]>();
+  const versionsOf = (key: string) => past.get(key) ?? [null];
   const valueOn = (key: string): RRsetValue | null => server.get(key) ?? null;
   const write = (key: string, name: string, value: RRsetValue | null, version: string) => {
+    past.set(key, [...versionsOf(key), value === null ? null : version]);
     if (value === null) server.delete(key);
     else {
       server.set(key, {
@@ -64,11 +71,45 @@ function person(seed: number) {
   for (const name of names) {
     if (!random.oneIn(3)) write(keyOfName(name), name, newValue("start"), newVersion());
   }
-  /** The list as it was read last. */
-  let screen = new Map(server);
+  /** The list as it was read last, and when that reading began. */
+  let list = { sets: [...server.values()], at: moment() };
+  /** The reading in progress. The server looks at its sets at some moment of it. */
+  let reading: { at: number; sets?: RRset[] } | undefined;
 
   const { result } = renderHook(() => useDrafts());
   const now = () => result.current;
+  /** What the rows have. */
+  const shown = (key: string): RRset | null =>
+    now()
+      .current(list.sets, list.at, () => true, true)
+      .find((set) => draftKey(set) === key) ?? null;
+  const read = () => {
+    steps.push("read");
+    reading = { at: moment() };
+  };
+  const look = () => {
+    if (reading !== undefined) reading.sets ??= [...server.values()];
+  };
+  const arrive = () => {
+    if (reading === undefined) return;
+    steps.push("list");
+    look();
+    list = { at: reading.at, sets: reading.sets ?? [] };
+    reading = undefined;
+  };
+  /** Where the last thing that a save told of each set is in `past`. */
+  const told = new Map<string, number>();
+  const tell = (key: string, version: string | null) => {
+    told.set(key, versionsOf(key).lastIndexOf(version));
+  };
+  const checkShown = () => {
+    for (const [key, least] of told) {
+      const version = shown(key)?.version ?? null;
+      const at = versionsOf(key).lastIndexOf(version);
+      if (at < least)
+        throw new Error(`${key} is shown as it was before a save: ${String(version)}`);
+    }
+  };
   const does = (step: string, run: () => void) => {
     steps.push(step);
     act(run);
@@ -82,9 +123,13 @@ function person(seed: number) {
   const asItWas = new Set<string>();
   let pending: Answer | undefined;
 
-  const start = (interfere: boolean, lost: "no" | "made" | "not made", refused = false) => {
+  const start = (
+    interfere: boolean,
+    lost: "no" | "made" | "not made",
+    refused?: "invalid_zone" | "authentication_required",
+  ) => {
     const sent = now().list;
-    does(`save ${sent.map(draftKey).join()} ${lost} ${String(interfere)}`, () => {
+    does(`save ${sent.map(draftKey).join()} ${refused ?? lost} ${String(interfere)}`, () => {
       now().start(sent);
     });
     if (interfere) other(random.pick(sent));
@@ -98,8 +143,8 @@ function person(seed: number) {
     const refusal = (status: number, code: string, more = {}) =>
       new ApiError({ type: "about:blank", title, status, code, ...more });
     const nothing = new ApiError(refusal(0, "no_answer").problem, { uncertain: true });
-    if (refused) {
-      pending = { sent, error: refusal(422, "invalid_zone") };
+    if (refused !== undefined) {
+      pending = { sent, error: refusal(refused === "invalid_zone" ? 422 : 401, refused) };
     } else if (conflicts.length > 0) {
       // There may be no room for all of them.
       const told = random.oneIn(4) ? conflicts.slice(0, 1) : conflicts;
@@ -142,11 +187,21 @@ function person(seed: number) {
     if (pending === undefined) return;
     const got = pending;
     pending = undefined;
+    const { saves } = now();
     if ("result" in got) {
+      for (const { name, type, base, value } of got.sent) {
+        const key = draftKey({ name, type });
+        const changed = got.result.changes.some((change) => change.name === name);
+        tell(key, value === null ? null : changed ? got.result.batch : (base?.version ?? null));
+      }
       does("saved", () => {
         now().settle(got.sent, (draft) => setAfter(draft, got.result));
       });
     } else {
+      if (got.error instanceof ApiError) {
+        for (const conflict of got.error.problem.conflicts ?? [])
+          tell(draftKey(conflict), conflict.current?.version ?? null);
+      }
       does(`failed ${got.error instanceof ApiError ? got.error.code : ""}`, () => {
         now().fail(got.sent, got.error);
       });
@@ -162,7 +217,9 @@ function person(seed: number) {
       const saved = now().get(key) === undefined && had !== undefined;
       if (saved && overwritten.has(key) && sameValue(had, draft.value)) wanted.delete(key);
     }
-    if (random.oneIn(2)) screen = new Map(server);
+    // The page reads the list again after a save, and after a new sign-in. It may still fail.
+    const again = now().saves !== saves || ("error" in got && got.error instanceof ApiError);
+    if (again && !random.oneIn(4)) read();
   };
 
   /** Somebody else writes. */
@@ -194,19 +251,24 @@ function person(seed: number) {
     const name = random.pick(names);
     const key = keyOfName(name);
     const draft = now().get(key);
-    const base = draft === undefined ? (screen.get(key) ?? null) : draft.base;
+    const base = draft === undefined ? shown(key) : draft.base;
     const same = { name: untrusted(name), type: "A", base, value: base };
     // The form shows the conflict, and what comes out of it starts from what the server has.
     const conflict = openConflict(now().failure, same);
     const from = conflict === undefined ? base : conflict.current;
-    switch (random.next(9)) {
+    switch (random.next(12)) {
       case 0:
       case 1:
       case 2: {
-        const value = newValue("me");
+        let value = newValue("me");
+        // Only a part of it: the rest is what the person sees.
+        const seen = draft?.value ?? from;
+        const part = seen === null ? 2 : random.next(3);
+        if (seen !== null && part === 0) value = { ttl: ++count + 1000, records: seen.records };
+        if (seen !== null && part === 1) value = { ttl: seen.ttl, records: value.records };
         asItWas.delete(key);
         wanted.set(key, value);
-        does(`edit ${key} ${value.records.map(plain).join()}`, () => {
+        does(`edit ${key} ${String(value.ttl)} ${value.records.map(plain).join()}`, () => {
           now().put({ ...same, base: from, value });
         });
         break;
@@ -264,14 +326,28 @@ function person(seed: number) {
         if (pending !== undefined) answer();
         else if (now().list.some((d) => openConflict(now().failure, d) !== undefined)) resolve();
         else if (now().list.length > 0) {
-          start(random.oneIn(4), random.pick(["no", "no", "made", "not made"]), random.oneIn(8));
+          const refused = random.pick(["invalid_zone", "authentication_required"] as const);
+          start(
+            random.oneIn(4),
+            random.pick(["no", "no", "made", "not made"]),
+            random.oneIn(5) ? refused : undefined,
+          );
         }
         break;
       case 8:
         if (random.oneIn(3)) other({ name });
-        else if (pending === undefined) screen = new Map(server);
+        break;
+      case 9:
+        read();
+        break;
+      case 10:
+        look();
+        break;
+      case 11:
+        arrive();
         break;
     }
+    checkShown();
   };
 
   /** The decision about each conflict: the value of the person. */

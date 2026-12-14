@@ -1,6 +1,7 @@
 // The interface that the server delivers, with a real server behind it: who signs in, the
-// accounts, what they reach and their tokens, two administrators in the same account, and what is
-// undone while it is being saved. The simulated data has everything else.
+// accounts, what they reach and their tokens, two administrators in the same account, what is
+// undone while it is being saved, what is saved right after another save or with a session that
+// ended, and who loses the role in a zone. The simulated data has everything else.
 import { checkTabOrder, fail, goTo, inspect, newContext, open, settle } from "./harness.mjs";
 import { first } from "./server.mjs";
 
@@ -22,6 +23,14 @@ const refusals = [
   "502 GET /api/v1/status",
   "401 GET /api/v1/status",
   "401 PUT /api/v1/me/password",
+  // A save with a session that ended, or of who cannot change the zone anymore, or see it.
+  `401 POST /api/v1/zones/${zone}/batches`,
+  `403 POST /api/v1/zones/${zone}/batches`,
+  `404 POST /api/v1/zones/${zone}/batches`,
+  `404 GET /api/v1/zones/${zone}`,
+  `404 GET /api/v1/zones/${zone}/rrsets`,
+  // What this test puts in the place of the list.
+  `503 GET /api/v1/zones/${zone}/rrsets`,
 ];
 
 async function openReal(context, base, path, label) {
@@ -79,19 +88,21 @@ async function checkKept(context, page, secrets, label) {
 
 /**
  * Somebody else with the same account, in a session of their own: each session has its limit of
- * requests. Returns what asks the server. A change sends the version that the item has now.
+ * requests. Returns what asks the server. A change sends the version that the item has now, or
+ * null when there is none yet.
  */
 async function elsewhere(base, username, password) {
   let cookie = "";
   const ask = async (method, path, body, version) => {
     const headers = { "Content-Type": "application/json", "X-UDNS-Request": "web", Cookie: cookie };
-    if (version !== undefined) headers["If-Match"] = `"${version}"`;
+    if (version === null) headers["If-None-Match"] = "*";
+    else if (version !== undefined) headers["If-Match"] = `"${version}"`;
     const request = { method, headers, body: JSON.stringify(body) };
     const response = await fetch(`${base}/api/v1${path}`, request);
     if (!response.ok) throw new Error(`${method} ${path} answers ${response.status}`);
     const [session] = response.headers.getSetCookie();
     if (session !== undefined) cookie = session.split(";")[0];
-    return response.json();
+    return response.status === 204 ? undefined : response.json();
   };
   await ask("POST", "/session", { username, password });
   return ask;
@@ -248,6 +259,170 @@ async function undoneWhileSaving({ page, ask, check, label }) {
   }
 }
 
+/** Writes another value in a field of the form of a set, and leaves it in the pending changes. */
+async function edit(page, set, field, value) {
+  await button(page, `Edit ${set}`).click();
+  const form = dialogOf(page, `Edit ${set}`);
+  await form.getByLabel(field, { exact: true }).fill(value);
+  await button(form, "Add to pending changes").click();
+  await form.waitFor({ state: "detached" });
+}
+
+/** The set of www, which has one address. */
+async function readWww(ask) {
+  const { items } = await ask("GET", `/zones/${zone}/rrsets?search=www&type=A`);
+  return `${items[0].ttl} ${items[0].records.join()}`;
+}
+
+/** Only the TTL, right after the address was saved: the row and the form have the new address. */
+async function oneSaveAfterAnother({ page, ask, label }) {
+  await ask("POST", `/zones/${zone}/batches`, {
+    changes: [
+      { op: "put", name: "www", type: "A", version: null, ttl: 300, records: ["192.0.2.1"] },
+    ],
+  });
+  const pending = page.getByRole("region", { name: "Pending changes" });
+  const lists = /\/rrsets(\?|$)/;
+  let number = 1;
+  for (const next of ["late", "failing"]) {
+    await rest(page);
+    await goTo(page, "/zones", "Zones");
+    await goTo(page, `/zones/${zone}`, `${zone} Records`);
+    number++;
+    await edit(page, "www A", "IPv4 address", `192.0.2.${number}`);
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    let asked = 0;
+    const instead = async (route) => {
+      asked++;
+      if (next === "failing") return route.fulfill({ status: 503, body: "" });
+      await held;
+      // The page may have given it up in the meantime.
+      await route.continue().catch(() => undefined);
+    };
+    await page.route(lists, instead);
+    await button(page, "Save changes").click();
+    await pending.waitFor({ state: "detached" });
+    const row = page.getByRole("row").filter({ has: button(page, "Edit www A") });
+    await row.getByText(`192.0.2.${number}`).waitFor();
+    await edit(page, "www A", "TTL", String(600 + number));
+    await button(page, "Save changes").click();
+    await pending.waitFor({ state: "detached" });
+    release();
+    await page.unroute(lists, instead);
+    if (asked === 0) fail(`${label}, next reading ${next}: the list was not read again`);
+    const want = `${600 + number} 192.0.2.${number}`;
+    const now = await readWww(ask);
+    if (now !== want) fail(`${label}, next reading ${next}: www is ${now}, want ${want}`);
+  }
+}
+
+/** Ends the session of a page in the server. The page learns it with its next request. */
+async function endSession(base, context) {
+  const [{ name, value }] = await context.cookies();
+  const response = await fetch(`${base}/api/v1/session`, {
+    method: "DELETE",
+    headers: { "X-UDNS-Request": "web", Cookie: `${name}=${value}` },
+  });
+  if (!response.ok) throw new Error(`the sign-out answers ${response.status}`);
+}
+
+/** The pending changes are saved after the new sign-in, wherever the save began. */
+async function savedWithoutSession({ context, base, page, ask, check, label, mine }) {
+  let ttl = 900;
+  for (const from of ["bar", "review"]) {
+    await rest(page);
+    await goTo(page, "/zones", "Zones");
+    await goTo(page, `/zones/${zone}`, `${zone} Records`);
+    ttl++;
+    await edit(page, "www A", "TTL", String(ttl));
+    // The page also asks for the state of the server from time to time: here the save is first.
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const hold = async (route) => {
+      await held;
+      await route.continue().catch(() => undefined);
+    };
+    await page.route("**/api/v1/status", hold);
+    await endSession(base, context);
+    const review = dialogOf(page, "Review pending changes");
+    if (from === "review") {
+      await button(page, "Review").click();
+      await button(review, "Save 1 change").click();
+    } else await button(page, "Save changes").click();
+    await dialogOf(page, "Your session has ended").waitFor();
+    if (await review.isVisible()) fail(`${label}, ${from}: two windows at the same time`);
+    await check(page, `session that ended in a save from the ${from}`);
+    // With the keyboard alone, from the field that has the focus.
+    const signIn = dialogOf(page, "Your session has ended");
+    await page.waitForFunction(() => document.activeElement?.type === "password");
+    await page.keyboard.type("wrong");
+    await page.keyboard.press("Enter");
+    await signIn.getByText("The user name or the password is wrong.").waitFor();
+    await signInAgain(page, mine);
+    release();
+    await page.unroute("**/api/v1/status", hold);
+    await review.waitFor();
+    await page.waitForFunction(
+      () => document.activeElement?.closest('[role="dialog"]')?.checkVisibility() ?? false,
+    );
+    await check(page, `changes after the new sign-in, saved from the ${from}`);
+    await button(review, "Save 1 change").click();
+    await review.waitFor({ state: "detached" });
+    const now = await readWww(ask);
+    if (!now.startsWith(`${ttl} `)) fail(`${label}, ${from}: www is ${now}, want the TTL ${ttl}`);
+  }
+}
+
+/** Who may not change the zone anymore, or not even see it, with something pending. */
+async function lostRole({ page, base, check, label }, { mine }) {
+  const ask = await elsewhere(base, first.username, mine);
+  const path = `/users/grace/permissions/${zone}`;
+  const version = async () => {
+    const { items } = await ask("GET", "/users/grace/permissions");
+    return items.find((each) => each.zone.startsWith(zone))?.version;
+  };
+  const before = await readWww(ask);
+  const change = async () => {
+    await rest(page);
+    await goTo(page, "/zones", "Zones");
+    await goTo(page, `/zones/${zone}`, `${zone} Records`);
+    await edit(page, "www A", "TTL", "1234");
+  };
+  await change();
+  await ask("PUT", path, { role: "viewer" }, await version());
+  await button(page, "Save changes").click();
+  const review = dialogOf(page, "Review pending changes");
+  await review.getByText("You can only read this zone now").waitFor();
+  if (await button(review, "Save 1 change").isVisible())
+    fail(`${label}: who lost the role is still offered to save`);
+  await check(page, "review of who lost the role");
+  await button(review, "Close").click();
+  await page.getByText("You can only read this zone now: they cannot be saved.").waitFor();
+  for (const name of ["Edit www A", "Delete www A", "Add record set", "Save changes"])
+    if (await button(page, name).isVisible())
+      fail(`${label}: who lost the role is still offered "${name}"`);
+  await check(page, "records of who lost the role");
+  await button(page, "Discard all").click();
+  await button(dialogOf(page, "Discard what was not saved?"), "Discard").click();
+
+  await ask("PUT", path, { role: "editor" }, await version());
+  await change();
+  await ask("DELETE", path, undefined, await version());
+  await button(page, "Save changes").click();
+  await page.getByRole("heading", { level: 1, name: "Zone not found", exact: true }).waitFor();
+  await page.getByText("1 change was not saved").waitFor();
+  await page.getByText("TTL 1234").waitFor();
+  await check(page, "zone out of the reach of who was changing it");
+  const now = await readWww(ask);
+  if (now !== before) fail(`${label}: www is ${now}, want ${before}`);
+  await ask("PUT", path, { role: "editor" }, null);
+  // What was not saved is there until the person agrees to lose it.
+  await page.getByRole("link", { name: "Go to the zones" }).click();
+  await button(dialogOf(page, "Discard what was not saved?"), "Discard").click();
+  await page.getByRole("heading", { level: 1, name: "Zones", exact: true }).waitFor();
+}
+
 /** What the new account does: its own password, and a token that is used and then revoked. */
 async function newcomer({ context, base, product, check, label, mine, temporary }) {
   const page = await openReal(context, base, "/account", label);
@@ -355,7 +530,11 @@ export async function realFlow(browser, prepared, theme, width) {
     Object.assign(admin, await administrator(admin));
     await twoAdministrators(admin);
     await undoneWhileSaving(admin);
+    await oneSaveAfterAnother(admin);
+    await savedWithoutSession(admin);
     other.page = await newcomer(other);
+    await lostRole(other, admin);
+    await goTo(other.page, "/account", "Your account");
     await endedSession(other);
     await expiredSession(admin);
     console.log(`ok ${label}: ${inspected} states inspected`);

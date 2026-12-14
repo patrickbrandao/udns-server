@@ -1,19 +1,23 @@
+import { useEffect, useEffectEvent, useRef } from "react";
 import { Link, Outlet, useParams } from "react-router";
 import { api, ApiError } from "../../api/client";
 import { useResource } from "../../hooks/useResource";
 import { roleMayOpen, usePageHandle } from "../../layout/access";
 import { Page } from "../../layout/Page";
+import { useSession } from "../../session/context";
 import { ResourceView } from "../../ui/Async";
 import { Data } from "../../ui/Data";
 import { DnssecBadge } from "../../ui/DnssecBadge";
 import { Notice } from "../../ui/Notice";
 import { Time } from "../../ui/Timestamp";
-import { useUnsaved } from "../../ui/unsaved";
+import { useLost, useUnsaved } from "../../ui/unsaved";
 import { plain } from "../../untrusted";
+import { LostNotice } from "../LostNotice";
 import { NotFoundPage } from "../NotFoundPage";
 import type { ZoneOutlet } from "./context";
 import { useDrafts } from "./drafts";
 import { zonePath } from "./path";
+import { DraftList } from "./ReviewDialog";
 
 const sections = [
   { path: "", label: "Records", access: "zone-viewer" },
@@ -32,6 +36,7 @@ export function ZoneLayout() {
 
 function ZoneFrame({ name }: { name: string }) {
   const { access, path } = usePageHandle();
+  const { refusals } = useSession();
   const resource = useResource(`zone/${name}`, (signal) => api.zone(name, signal));
   const drafts = useDrafts();
   const pending = drafts.list.length;
@@ -47,9 +52,38 @@ function ZoneFrame({ name }: { name: string }) {
     base,
   );
 
-  if (resource.error instanceof ApiError && resource.error.status === 404) {
+  // The server refused something: the role in the zone may be another one now. Not when it is the
+  // zone that could not be read, which would never end.
+  const known = useRef(refusals);
+  const readRole = useEffectEvent(() => {
+    if (resource.error === undefined) resource.reload();
+  });
+  useEffect(() => {
+    if (known.current === refusals) return;
+    known.current = refusals;
+    readRole();
+  }, [refusals]);
+
+  const role = resource.data?.role;
+  const gone = resource.error instanceof ApiError && resource.error.status === 404;
+  const allowed = !gone && (role === undefined || roleMayOpen(access, role));
+  const lost = useLost(allowed);
+
+  if (gone) {
     return (
       <Page title="Zone not found">
+        <LostNotice what={lost} />
+        {pending > 0 && (
+          <Notice
+            tone="warning"
+            alert
+            title={
+              pending === 1 ? "1 change was not saved" : `${String(pending)} changes were not saved`
+            }
+          >
+            <p>They are below, for you to copy, until you leave this page.</p>
+          </Notice>
+        )}
         <p>
           There is no zone{" "}
           <code>
@@ -60,15 +94,25 @@ function ZoneFrame({ name }: { name: string }) {
         <p>
           <Link to="/zones">Go to the zones</Link>
         </p>
+        <DraftList drafts={drafts.list} />
       </Page>
     );
   }
 
-  const role = resource.data?.role;
   const canAdminister = role === "administrator";
   const canEdit = canAdminister || role === "editor";
   // Who types the address of a section sees the same as for one that does not exist.
-  if (role !== undefined && !roleMayOpen(access, role)) return <NotFoundPage />;
+  if (!allowed) {
+    return (
+      <NotFoundPage lost={lost}>
+        {pending > 0 && (
+          <p>
+            Your pending changes to this zone are still <Link to={base}>in its records</Link>.
+          </p>
+        )}
+      </NotFoundPage>
+    );
+  }
   // Until the role is known, a section that not every role sees is not announced.
   const label = role === undefined && access !== "zone-viewer" ? "" : section.label;
   const visible = sections.filter((s) => roleMayOpen(s.access, role ?? "viewer"));

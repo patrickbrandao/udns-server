@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import { ApiError, mayBeDone } from "../../api/client";
 import type { Change, Conflict, EditResult, RRset, RRsetValue } from "../../api/types";
+import { compareNames } from "../../dns/names";
+import { moment } from "../../hooks/moment";
 import { keyOf, raw, type AnyText, type Untrusted } from "../../untrusted";
 
 /** A change to a record set that was not sent yet. */
@@ -77,16 +79,17 @@ export function setAfter({ name, type, base, value }: Draft, result: EditResult)
   const now = change.after ?? value;
   if (value === null || now === null) return null;
   return {
-    active: true,
     editable: true,
-    inactive_reason: null,
-    superseded_by: [],
-    supersedes: [],
     updated_by: null,
     ...base,
     name,
     type,
     ...now,
+    // The newest of the sets that cannot live together is the one that is answered.
+    active: true,
+    inactive_reason: null,
+    superseded_by: [],
+    supersedes: base ? [...base.supersedes, ...base.superseded_by] : [],
     updated_at: new Date().toISOString(),
     version: result.batch,
   };
@@ -147,6 +150,10 @@ interface Pending {
   failure: SaveFailure | undefined;
   /** What the last saves made of each set, for a change that started before one of them ended. */
   saved: ReadonlyMap<string, Saved>;
+  /** What the server said last of each set when it answered a save. */
+  known: ReadonlyMap<string, Known>;
+  /** How many saves ended with something saved. */
+  saves: number;
 }
 
 interface Saved {
@@ -155,8 +162,23 @@ interface Saved {
   now: RRset | null;
 }
 
+interface Known {
+  now: RRset | null;
+  /** The moment of the answer: a reading that began after it is newer. */
+  at: number;
+}
+
 export interface Drafts {
   list: Draft[];
+  /**
+   * The sets of a list whose reading began at that moment, as the server has them since the saves
+   * that ended after it. The next reading may take long, or fail, and a change that started from
+   * what is not there anymore would undo what was saved. `shows` says whether the list would have a
+   * set that is not on it, and `whole` whether it is all of it.
+   */
+  current: (sets: RRset[], at: number, shows: (set: RRset) => boolean, whole: boolean) => RRset[];
+  /** Changes when something was saved: the lists are read again. */
+  saves: number;
   get: (key: string) => Draft | undefined;
   /**
    * How many changes were undone while they were being saved. When the save ends, the ones that it
@@ -200,7 +222,17 @@ const nothing: Pending = {
   unsure: new Set(),
   failure: undefined,
   saved: new Map(),
+  known: new Map(),
+  saves: 0,
 };
+
+/** Without any change, and with what is known of the sets. */
+const emptied = ({ saved, known, saves }: Pending): Pending => ({
+  ...nothing,
+  saved,
+  known,
+  saves,
+});
 
 /** A change that started from a set that was saved in the meantime starts from what was saved. */
 function rebase(saved: Pending["saved"], draft: Draft): Draft {
@@ -211,9 +243,8 @@ function rebase(saved: Pending["saved"], draft: Draft): Draft {
 
 function put(previous: Pending, drafts: Draft[]): Pending {
   const idle = previous.items.size === 0 && previous.sending.size === 0;
-  const { sending, unsure, failure, saved } = idle
-    ? { ...nothing, saved: previous.saved }
-    : previous;
+  const from = idle ? emptied(previous) : previous;
+  const { sending, unsure, failure, saved } = from;
   const items = new Map(previous.items);
   for (const draft of drafts) {
     const key = draftKey(draft);
@@ -225,7 +256,7 @@ function put(previous: Pending, drafts: Draft[]): Pending {
     if (known && isBack(next)) items.delete(key);
     else items.set(key, next);
   }
-  return { items, sending, unsure, failure, saved };
+  return { ...from, items };
 }
 
 function remove(previous: Pending, keys: Iterable<string>): Pending {
@@ -246,19 +277,26 @@ function remove(previous: Pending, keys: Iterable<string>): Pending {
 }
 
 function clear(previous: Pending): Pending {
-  if (previous.sending.size === 0) return { ...nothing, saved: previous.saved };
+  if (previous.sending.size === 0) return emptied(previous);
   return { ...remove(previous, previous.items.keys()), failure: undefined };
 }
 
-function settle(previous: Pending, sent: Draft[], after: (draft: Draft) => RRset | null): Pending {
+function settle(
+  previous: Pending,
+  sent: Draft[],
+  after: (draft: Draft) => RRset | null,
+  at: number,
+): Pending {
   const items = new Map(previous.items);
   const sending = new Map(previous.sending);
   const unsure = new Set(previous.unsure);
   const saved = new Map(previous.saved);
+  const known = new Map(previous.known);
   for (const was of sent) {
     const key = draftKey(was);
     const now = after(was);
     saved.set(key, { from: versionOf(was), now });
+    known.set(key, { now, at });
     sending.delete(key);
     unsure.delete(key);
     const draft = items.get(key);
@@ -269,12 +307,13 @@ function settle(previous: Pending, sent: Draft[], after: (draft: Draft) => RRset
     if (sameValue(draft.value, was.value) || isBack(next)) items.delete(key);
     else items.set(key, next);
   }
-  return { items, sending, unsure, saved, failure: undefined };
+  const saves = previous.saves + (sent.length > 0 ? 1 : 0);
+  return { items, sending, unsure, saved, known, saves, failure: undefined };
 }
 
-function fail(previous: Pending, sent: Draft[], error: unknown): Pending {
+function fail(previous: Pending, sent: Draft[], error: unknown, at: number): Pending {
   const there = alreadyThere(sent, previous.unsure, error);
-  const now = settle(previous, there, (draft) => conflictIn(error, draft)?.current ?? null);
+  const now = settle(previous, there, (draft) => conflictIn(error, draft)?.current ?? null, at);
   if (there.length === sent.length) return now;
 
   const keys = sent.map(draftKey);
@@ -287,12 +326,15 @@ function fail(previous: Pending, sent: Draft[], error: unknown): Pending {
     unsure = new Set(keys);
   }
   const items = new Map(now.items);
+  const known = new Map(now.known);
   for (const was of sent) {
     const key = draftKey(was);
+    const conflict = conflictIn(error, was);
+    if (conflict !== undefined) known.set(key, { now: conflict.current, at });
     const draft = items.get(key);
     // Undone, and it was not saved: there is nothing to bring back. What may be there since an
     // earlier attempt stays, and the conflict shows it.
-    const left = unsure.has(key) || (previous.unsure.has(key) && conflictIn(error, was));
+    const left = unsure.has(key) || (previous.unsure.has(key) && conflict !== undefined);
     if (draft !== undefined && isBack(draft) && !left) items.delete(key);
   }
   const failure: SaveFailure = {
@@ -302,7 +344,27 @@ function fail(previous: Pending, sent: Draft[], error: unknown): Pending {
     there: there.length,
   };
   // What the server has now comes with the failure: it counts more than what was saved before.
-  return { items, sending: new Map(), unsure, failure, saved: new Map() };
+  return { ...now, items, sending: new Map(), unsure, failure, saved: new Map(), known };
+}
+
+/** See `Drafts.current`. */
+function current(known: Pending["known"], ...args: Parameters<Drafts["current"]>): RRset[] {
+  const [sets, at, shows, whole] = args;
+  const newer = new Map([...known].filter(([, each]) => each.at > at));
+  if (newer.size === 0) return sets;
+  const list = sets.flatMap((set) => {
+    const key = draftKey(set);
+    const found = newer.get(key);
+    newer.delete(key);
+    return found === undefined ? [set] : found.now === null ? [] : [found.now];
+  });
+  for (const { now } of newer.values()) {
+    if (now === null || !shows(now)) continue;
+    const place = list.findIndex((set) => compareNames(keyOf(now.name), keyOf(set.name)) < 0);
+    if (place >= 0) list.splice(place, 0, now);
+    else if (whole) list.push(now);
+  }
+  return list;
 }
 
 /** Changes waiting to be saved together, as one batch. */
@@ -324,14 +386,16 @@ export function useDrafts(): Drafts {
       setPending((previous) => ({ ...previous, sending }));
     },
     settle: (sent: Draft[], after: (draft: Draft) => RRset | null) => {
-      setPending((previous) => settle(previous, sent, after));
+      const at = moment();
+      setPending((previous) => settle(previous, sent, after, at));
     },
     fail: (sent: Draft[], error: unknown) => {
-      setPending((previous) => fail(previous, sent, error));
+      const at = moment();
+      setPending((previous) => fail(previous, sent, error, at));
     },
   }));
   return useMemo(() => {
-    const { items, sending, unsure, failure } = pending;
+    const { items, sending, unsure, failure, known, saves } = pending;
     // While nobody knows whether it is too late to stop it, there is nothing to show of it.
     const isUndone = (draft: Draft) => isBack(draft) && sending.has(draftKey(draft));
     const list = [...items.values()].filter((draft) => !isUndone(draft));
@@ -346,6 +410,8 @@ export function useDrafts(): Drafts {
       saving: sending.size > 0,
       unsure,
       failure,
+      saves,
+      current: (...args: Parameters<Drafts["current"]>) => current(known, ...args),
     };
   }, [actions, pending]);
 }

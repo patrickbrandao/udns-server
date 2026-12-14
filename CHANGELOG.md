@@ -66,6 +66,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   administrator had just changed in it, such as a role that was taken away. A change of records that is undone, discarded or
   typed back while it is being saved is no longer lost. Every change refused because somebody else came first shows the
   current value or offers to read it, without loading the page again.
+- The web interface no longer locks when the session ends during a save: it asks for the password first, and then the
+  changes are there to be saved. A change made right after a save starts from what was saved, and no longer brings the
+  value before it back. Who loses the role in a zone stops being offered to change it, and still sees what was typed. When
+  another account signs in in another tab, the page asks for its own password again before it sends anything else.
 
 ### Changed
 

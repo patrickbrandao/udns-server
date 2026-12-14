@@ -37,7 +37,7 @@ function targetKey(target: RestoreTarget): string {
 
 /** Shows what a restoration changes before it is done. It is only for who edits: the API too. */
 export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDialogProps) {
-  const { zone } = useZone();
+  const { zone, canEdit } = useZone();
   const plan = useResource(`restore/${keyOf(zone.name)}/${targetKey(target)}`, (signal) =>
     api.planRestore(zone.name, target, signal),
   );
@@ -95,7 +95,7 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
           It becomes a new change, published at once. The history is never rewritten.
         </p>
         <Button onPress={onClose}>Cancel</Button>
-        {restore.error !== undefined && (
+        {canEdit && restore.error !== undefined && (
           <Button
             onPress={() => {
               restore.settle();
@@ -105,14 +105,16 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
             Compare again
           </Button>
         )}
-        <Button
-          look="primary"
-          isDisabled={changes.length === 0 || problems.length > 0}
-          isPending={restore.pending}
-          onPress={restore.run}
-        >
-          {changes.length === 1 ? "Restore 1 set" : `Restore ${String(changes.length)} sets`}
-        </Button>
+        {canEdit && (
+          <Button
+            look="primary"
+            isDisabled={changes.length === 0 || problems.length > 0}
+            isPending={restore.pending}
+            onPress={restore.run}
+          >
+            {changes.length === 1 ? "Restore 1 set" : `Restore ${String(changes.length)} sets`}
+          </Button>
+        )}
       </div>
     </Dialog>
   );

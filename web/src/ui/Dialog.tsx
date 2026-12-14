@@ -1,6 +1,7 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Dialog as AriaDialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import { phrase, type Phrase } from "./Data";
+import { usePlace, type Layer } from "./dialogs";
 import { placeToReturn, returnFocus } from "./focus";
 
 interface DialogProps {
@@ -10,6 +11,8 @@ interface DialogProps {
   wide?: boolean;
   /** The person must answer: Escape does not close it. */
   blocking?: boolean;
+  /** Which one is in front when there are several: see `dialogs.ts`. */
+  layer?: Layer;
   children: ReactNode;
 }
 
@@ -29,14 +32,51 @@ function findOpeners(): HTMLElement[] {
 
 /**
  * A modal dialog, open while it is on the page. Focus goes back to what opened it or, when
- * that is gone, as the row of a deleted item, to the heading of the page.
+ * that is gone, as the row of a deleted item, to the heading of the page. There is only one at a
+ * time: the others wait for it to close, with what they have.
  *
  * react-aria decides when the focus goes back, one frame after the dialog leaves, and calls
  * `restoreFocus` in that frame. Moving it from anywhere else would be a race against the
  * frame, which takes long to come on a busy machine.
  */
-export function Dialog({ title, onClose, wide = false, blocking = false, children }: DialogProps) {
+export function Dialog({
+  title,
+  onClose,
+  wide = false,
+  blocking = false,
+  layer = "page",
+  children,
+}: DialogProps) {
   const [opened] = useState(findOpeners);
+  const box = useRef<HTMLElement>(null);
+  // Always the same: react-aria gives the focus to the window again when it gets another one.
+  const remember = useCallback(
+    (element: HTMLElement | null) => {
+      box.current = element;
+      if (element !== null) openers.set(element, opened);
+    },
+    [opened],
+  );
+  const place = usePlace(layer);
+  const inside = useRef<HTMLElement>(null);
+  // A window that comes back to the front takes the focus where it was in it, whatever was open
+  // in the meantime.
+  useEffect(() => {
+    const element = box.current;
+    if (place !== "front" || element === null) return;
+    const last = inside.current;
+    if (!element.contains(document.activeElement))
+      (last !== null && element.contains(last) ? last : element).focus();
+    const note = () => {
+      if (document.activeElement instanceof HTMLElement) inside.current = document.activeElement;
+    };
+    note();
+    element.addEventListener("focusin", note);
+    return () => {
+      element.removeEventListener("focusin", note);
+    };
+  }, [place]);
+  if (place === "waiting") return null;
   return (
     <ModalOverlay
       isOpen
@@ -49,14 +89,10 @@ export function Dialog({ title, onClose, wide = false, blocking = false, childre
         return null;
       }}
       className="overlay"
+      style={{ display: place === "behind" ? "none" : undefined }}
     >
       <Modal className={wide ? "modal modal-wide" : "modal"}>
-        <AriaDialog
-          className="dialog"
-          ref={(element) => {
-            if (element !== null) openers.set(element, opened);
-          }}
-        >
+        <AriaDialog className="dialog" ref={remember}>
           <Heading slot="title" className="dialog-title">
             {phrase(title)}
           </Heading>

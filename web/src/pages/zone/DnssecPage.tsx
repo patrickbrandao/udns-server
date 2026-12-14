@@ -119,6 +119,7 @@ export function DnssecPage() {
               action={question.button}
               failure="Could not change DNSSEC"
               look={question.look}
+              allowed={canAdminister}
               onClose={() => {
                 setQuestion(undefined);
               }}

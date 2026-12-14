@@ -16,6 +16,8 @@ interface ConfirmDialogProps {
   /** Text that must be typed before the action, for what cannot be undone. */
   typed?: AnyText;
   look?: "danger" | "primary";
+  /** Whether the account may still do it: its role may change while this is open. */
+  allowed?: boolean;
   onConfirm: () => Promise<void>;
   onClose: () => void;
   /** Reads again what the question is about: after an attempt that failed, the page may be old. */
@@ -29,6 +31,7 @@ export function ConfirmDialog({
   failure,
   typed,
   look = "danger",
+  allowed = true,
   onConfirm,
   onClose,
   onRead,
@@ -49,7 +52,7 @@ export function ConfirmDialog({
           e.preventDefault();
           const wrong = typed !== undefined && ![text, text.trim()].map(raw).includes(raw(typed));
           setMismatch(wrong);
-          if (!wrong) confirm.run();
+          if (allowed && !wrong) confirm.run();
         }}
       >
         {children}
@@ -83,9 +86,11 @@ export function ConfirmDialog({
         />
         <div className="dialog-actions">
           <Button onPress={close}>{confirm.unsure ? "Close" : "Cancel"}</Button>
-          <Button type="submit" look={look} isPending={confirm.pending}>
-            {action}
-          </Button>
+          {allowed && (
+            <Button type="submit" look={look} isPending={confirm.pending}>
+              {action}
+            </Button>
+          )}
         </div>
       </form>
     </Dialog>
