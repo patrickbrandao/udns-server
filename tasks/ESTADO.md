@@ -11,6 +11,7 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-13: tarefa 115 entregue (8620adc): a cópia de uma versão vem por `fetch` para um repositório vazio, que refaz o hash de cada objeto; os comandos Git usam a configuração da cópia; a interface é montada onde nenhuma pasta acima tem `node_modules`. Os roteiros da revisão da 107 reprovam ou não executam nada, e os binários são os mesmos bytes de antes. `make dist` recusa clone raso. Não fechado, por não ter como um script conferir a si mesmo: `Makefile` e `release.sh` da árvore de trabalho escondidos do `git status` (`assume-unchanged`, `info/exclude`). Casos rodados só em macOS.
 - 2026-12-13: tarefa 110 entregue (6f5b2b4), sem apagar cache: `make crash` faz a imagem com `docker import` e não acrescenta registro ao cache do Docker (2.255 antes e depois de duas execuções); o contexto de `image-test` tem nome fixo; `make image` de uma versão exige o `SHA256SUMS` com a soma de cada binário. Uma mudança em `internal/` e outra em `web/` acrescentam cerca de 22 MB por `make check`. `make image` ainda troca o cache de Go compartilhado do Docker por um vazio. A limpeza automática ficou na P-06.
 - 2026-12-13: tarefa 107 entregue (e1aa86e): `make dist` e `make image` não executam mais o toolchain extraído sem conferência, nem configuração de pastas acima do repositório (o Vite rodava um `postcss.config.cjs` de fora); a imagem só recebe o nome final depois de conferida, e os testes dela rodam sempre. Os defeitos plantados da lista reprovam, um a um. O Go instalado nesta máquina é o 1.27.4: o risco existia aqui. Nem `make check-full` nem `make check-selftest` rodaram inteiros.
 - 2026-12-13: tarefa 105 entregue (81c617c): a comparação acusa resposta repetida, resposta lenta, conexão sem uso fechada fora do prazo, `DO` por TCP e RRSIG (25.205 perguntas, sem diferença sem explicação); o fuzzing acusa vazamento de 64 KiB por execução em 5 de 5, no macOS e em Linux; `make crash` confere as colunas do histórico e a reserva anulada por exclusão (três execuções seguidas, de 114 a 130 s). Nenhum defeito do produto. `selftest-compare.sh` rodou em grupos, não de uma vez: repetir ao fechar a F1. Um alvo muito rápido ainda passa do limite de memória entre duas medições.
@@ -124,16 +125,19 @@ F1 — Base. Próxima versão: 0.0.2. A F0 foi fechada com a 0.0.1.
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 115 | revisor | em andamento (código sem conferência na geração de uma versão; antes da 0.0.2) |
+| 117 | revisor | em andamento (falhas do autoteste inteiro; antes da 0.0.2) |
 
 ## Revisões pendentes
 
+- **Para a F2:** a tarefa que embutir a interface no binário depende da 116.
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
 - **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 115: aprovada com 6 achados (tarefa 116); nada impede a 0.0.2. Nenhum objeto adulterado chegou aos binários e nenhum programa de configuração do Git rodou. O mais sério, um `node_modules` criado em `TMPDIR` durante a execução, só existe quando o binário importar `web`. O revisor não conferiu `make image`: a permissão foi negada e ele não contornou; os casos `release-image*` do autoteste cobrem.
 
 Revisão da 107: aprovada com 3 de segurança (2 médios, 1 baixo) e 3 baixos (tarefa 115, antes da 0.0.2). Um objeto Git regravado em `.git/objects` chega aos binários com o hash do commit conferido; um `node` plantado em `node_modules/.bin` de pasta acima roda em `make dist` quando o binário importar `web`; `core.fsmonitor` do usuário executa programa. Os 9 casos do autoteste passam, inclusive `release-image` e `release-defaults`. De 23 defeitos plantados, 4 passam.
 
@@ -384,7 +388,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F1. Em andamento: 115 (revisor), a última antes da 0.0.2; depois, o fechamento da fase. As tarefas 111 a 114 são da F2: não seguram a 0.0.2. Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F1. Em andamento: 117 (revisor). O autoteste inteiro em `8620adc` (2026-12-14) reprovou dois pontos, ambos dos testes: seis testes com `TMPDIR` de barra dupla e a conferência de um gancho em `release-git-programs`. Depois dela: repetir os casos que reprovaram e `make check-full`. As tarefas 111 a 114 e a 116 são da F2: não seguram a 0.0.2. Todas antes da versão 0.0.2. F0 fechada: em `eb7f115` (2026-12-13): `make check-full` passou inteiro, e o critério de saída da F0 foi provado também por `make dev-up`: três servidores saudáveis, registro de partida na saída do contêiner e em `service.log`, encerramento em até 1 s com código 0. Depois dele mudaram só `tasks/`, `specs/` e o `CHANGELOG.md`. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 (revisor: limites dos contêineres no `make check-full`, `make dist`; depois da 010) → fim da fase.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
