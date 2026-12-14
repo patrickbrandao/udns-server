@@ -166,7 +166,7 @@ func restoreCall(session string, batch store.Version, scope string, more object)
 // What the zone had before it was created again is only for administrators, in the history and in what is restored from it.
 func TestCreatedAgain(t *testing.T) {
 	x := newTester(t)
-	x.addZone("example.com")
+	x.addZone("example.com", "example.net")
 	admin, editor := x.signedIn("admin", true, false), x.signedIn("editor", false, false)
 	old := x.put("example.com", "old", "TXT", `"what the old one had"`)
 	x.do(call{method: del, path: "/zones/example.com", session: admin, ifMatch: x.zone("example.com").Version.String()}).want(204, "")
@@ -186,6 +186,20 @@ func TestCreatedAgain(t *testing.T) {
 	page = x.do(call{method: get, path: "/zones/example.com/history?limit=1&cursor=" + page.text("next_cursor"), session: editor}).want(200, "")
 	if page.body["next_cursor"] != nil {
 		t.Error("a cursor tells that there is something before")
+	}
+	// The long past that the editor does not see is not read either: the list ends at the first batch of it.
+	for i := range 30 {
+		x.put("example.net", "www", "A", fmt.Sprint("192.0.2.", i+1))
+	}
+	x.do(call{method: del, path: "/zones/example.net", session: admin, ifMatch: x.zone("example.net").Version.String()}).want(204, "")
+	x.addZone("example.net")
+	x.permit("editor", "example.net", auth.Editor)
+	for _, query := range []string{"", "&name=www&type=A"} {
+		x.store.histories, x.store.batches = 0, 0
+		got := x.do(call{method: get, path: "/zones/example.net/history?limit=2" + query, session: editor}).want(200, "")
+		if n := len(got.items()); n > 1 || got.body["next_cursor"] != nil || x.store.histories != 1 || x.store.batches > 3 {
+			t.Errorf("%q: %d batches in the answer, and %d read in %d times", query, n, x.store.batches, x.store.histories)
+		}
 	}
 	if got := historyText(x.do(call{method: get, path: "/zones/example.com/history", session: admin}).want(200, "")); !strings.Contains(got, "what the old one had") ||
 		strings.Count(got, "\n") != 5 || !strings.Contains(got, "(zone deleted true)") {

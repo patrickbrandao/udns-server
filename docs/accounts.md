@@ -58,8 +58,9 @@ license in `internal/auth/rules/nfc.LICENSE.txt`.
 - Changing the password ends all the other sessions of the account, and an administrator who resets it ends all of
   them. The tokens stay. To stop everything at once, deactivate the account: its tokens count again if it is
   activated.
-- Changing the own password always takes the current one, also for an administrator: who finds a session open does not
-  take the account with it.
+- Changing the own password always takes the current one, also for an administrator. This only keeps who finds a session
+  open from changing it there: an open session of an administrator is enough to create another administrator, and that one
+  resets any password. Sign out before leaving the browser.
 
 There is no second factor: who has the password of an account has its zones, and with the one of an administrator, all
 of them. Use a password manager and a different password for each site.
@@ -170,7 +171,8 @@ A token with a restriction that this version of the program does not know, made 
 ## First administrator
 
 On a server with `sync.new_group`, `admin.username` and `admin.password` create the first administrator when there is
-no active one. The password is temporary. Remove both keys after the first access.
+no active one. The password is temporary. Remove both keys after the first access: while they are there, with an active
+administrator in the group, each start of the server says so in the log, as a warning, also without `sync.new_group`.
 
 An account that already has that name is not changed.
 

@@ -150,6 +150,9 @@ func (a *API) listHistory(r *request) (reply, error) {
 			return reply{body: out}, nil
 		}
 		for _, b := range batches {
+			if b.Version.Less(floor) {
+				return reply{body: out}, nil // so is everything after it, which may be a long past
+			}
 			view := a.viewBatch(above(b, floor))
 			if view == nil {
 				q.Before = b.Version

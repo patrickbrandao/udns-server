@@ -7,7 +7,7 @@
    "name": "Apache 2.0",
    "identifier": "Apache-2.0"
   },
-  "description": "Administration of an authoritative DNS server. The web interface and the MCP server follow the same rules.\n\n**Format.** JSON in UTF-8. Names of fields and values of lists are in `snake_case`. Instants are in UTC,\nsuch as `2026-01-31T12:00:00Z`. A field that has no value is `null`, never absent. A request with a\nfield or a parameter that is not here is refused. Later versions may add routes, fields to answers and\nvalues to lists of words in answers: a client ignores the fields that it does not know.\n\n**Authentication.** `Authorization: Bearer <token>`, or the cookie of a session. When a request has both, the\ntoken counts and the cookie is ignored. A request with the cookie that is not a GET also needs the header\n`X-UDNS-Request: web`, and so do signing in and signing out: a page of another site cannot send it. Signing in and\nevery credential are refused with `insecure_connection` over HTTP without encryption, except from the machine of the\nserver itself or through a trusted proxy that reports HTTPS.\n\n**What takes a session.** No token, not even one of an administrator, changes who has access: creating, changing and\ndeleting accounts, permissions and TSIG keys, everything of tokens and the own password. These operations have only\n`session` in `security`, and a token gets 403 with `credential_not_accepted`. Reading accounts, permissions and\nTSIG keys takes a token too.\n\n**Permission.** Checked in this order: the encryption (403), the credential (401), the header above, the temporary\npassword and the kind of credential (403), whether the account sees the zone (404), and its role (403). A zone that the account, or\nthe token, does not see gets the same answer as one that does not exist. A change is checked again in its turn to be\nwritten: who lost the permission while it waited gets the same errors, and nothing is written. `x-minimum-role` has\nthe least role of each operation:\n\n- `none`: no credential is needed;\n- `any`: any account;\n- `viewer`, `editor`, `administrator`: in the zone, in a path that starts with `/zones/{zone}`;\n- `administrator` in any other path: an administrator, and a token of one, with that role and without a list of zones,\n  where `security` has `token`;\n- `viewer` in `GET /zones`: any account, which gets the zones that it sees, maybe none.\n\n**Versions.** Each item has a `version`, an opaque text. A single item also has it in the header `ETag`, in quotes.\nA change sends in `If-Match` the version that was read: without it the answer is 428, and with one that is\nnot the current one, 412 with the current value. To create a record set or a permission with `PUT`, send\n`If-None-Match: *` instead. Lists and weak tags are refused. What is created with `POST`, the session and the\nown password (where the current password takes its place) have no version to send.\n\n**Errors.** RFC 9457, as `application/problem+json`, with a `code` from the closed list `x-problem-codes`. An\nerror with a `code` means that nothing was done, whatever its status, except `result_unknown`: the disk failed\nat the confirmation, and the change is there, whole, or not at all, after the server restarts. The API never\nanswers 502 nor 504. No error repeats a password, a token or a secret of the request.\n\n**Lists.** Pages of 100 items, or of `limit`, up to 1000. A page may have fewer items than asked, so that the\nanswer is not too long: only `next_cursor: null` means the end. A cursor is opaque and valid only with the same\nfilters. A filter compares the whole value, without regard to the case of letters; only `search` looks for a part.\n\n**Limits.** Bodies of up to 1 MB, or 32 KB to sign in, and 20 requests per second for each token or session, or for\neach address, or IPv6 /56 network, when there is no valid one.\n"
+  "description": "Administration of an authoritative DNS server. The web interface and the MCP server follow the same rules.\n\n**Format.** JSON in UTF-8. Names of fields and values of lists are in `snake_case`. Instants are in UTC,\nsuch as `2026-01-31T12:00:00Z`. A field that has no value is `null`, never absent. A request with a\nfield or a parameter that is not here is refused. Later versions may add routes, fields to answers and\nvalues to lists of words in answers: a client ignores the fields that it does not know.\n\n**Authentication.** `Authorization: Bearer <token>`, or the cookie of a session. When a request has both, the\ntoken counts and the cookie is ignored. A request with the cookie that is not a GET also needs the header\n`X-UDNS-Request: web`, and so do signing in and signing out: a page of another site cannot send it. Signing in and\nevery credential are refused with `insecure_connection` over HTTP without encryption, except from the machine of the\nserver itself or through a trusted proxy that reports HTTPS. Only signing out takes the cookie over HTTP too.\n\n**What takes a session.** No token, not even one of an administrator, changes who has access: creating, changing and\ndeleting accounts, permissions and TSIG keys, everything of tokens and the own password. These operations have only\n`session` in `security`, and a token gets 403 with `credential_not_accepted`. Reading accounts, permissions and\nTSIG keys takes a token too.\n\n**Permission.** Checked in this order: the encryption (403), the credential (401), the header above, the temporary\npassword and the kind of credential (403), whether the account sees the zone (404), and its role (403). A zone that the account, or\nthe token, does not see gets the same answer as one that does not exist. A change is checked again in its turn to be\nwritten: who lost the permission while it waited gets the same errors, and nothing is written. `x-minimum-role` has\nthe least role of each operation:\n\n- `none`: no credential is needed;\n- `any`: any account;\n- `viewer`, `editor`, `administrator`: in the zone, in a path that starts with `/zones/{zone}`;\n- `administrator` in any other path: an administrator, and a token of one, with that role and without a list of zones,\n  where `security` has `token`;\n- `viewer` in `GET /zones`: any account, which gets the zones that it sees, maybe none.\n\n**Versions.** Each item has a `version`, an opaque text. A single item also has it in the header `ETag`, in quotes,\nexcept the own account in `GET /me`, which has no version.\nA change sends in `If-Match` the version that was read: without it the answer is 428, and with one that is\nnot the current one, 412 with the current value. To create a record set or a permission with `PUT`, send\n`If-None-Match: *` instead. Lists and weak tags are refused. What is created with `POST`, the session and the\nown password (where the current password takes its place) have no version to send.\n\n**Errors.** RFC 9457, as `application/problem+json`, with a `code` from the closed list `x-problem-codes`. An\nerror with a `code` means that nothing was done, whatever its status, except `result_unknown`: the disk failed\nat the confirmation, and the change is there, whole, or not at all, after the server restarts. The API never\nanswers 502 nor 504. No error repeats a password, a token or a secret of the request.\n\n**Lists.** Pages of 100 items, or of `limit`, up to 1000. A page may have fewer items than asked, so that the\nanswer is not too long: only `next_cursor: null` means the end. A cursor is opaque and valid only with the same\nfilters. A filter compares the whole value, without regard to the case of letters; only `search` looks for a part.\n\n**Limits.** Bodies of up to 1 MB, or 32 KB to sign in and to change the own password, and 20 requests per second for each token or session, or for\neach address, or IPv6 /56 network, when there is no valid one.\n"
  },
  "servers": [
   {
@@ -235,7 +235,7 @@
    "code": "body_too_large",
    "status": 413,
    "done": "nothing",
-   "meaning": "The body has more than 1 MB, or more than 32 KB to sign in."
+   "meaning": "The body has more than 1 MB, or more than 32 KB to sign in or to change the own password."
   },
   {
    "code": "unsupported_media_type",
@@ -513,7 +513,7 @@
      "Session"
     ],
     "summary": "Sign out",
-    "description": "Ends the session of the cookie. The answer is the same when there is none.",
+    "description": "Ends the session of the cookie. The answer is the same when there is none. The cookie is accepted over HTTP too,\nwithout encryption, so that a session that was exposed can always be ended.\n",
     "security": [],
     "x-minimum-role": "none",
     "x-phase": "F2",
@@ -573,7 +573,7 @@
      "Session"
     ],
     "summary": "The own account",
-    "description": "The account of the session or of the token. A token may do less than its account.",
+    "description": "The account of the session or of the token. A token may do less than its account. The answer has no `ETag`.",
     "security": [
      {
       "session": []
@@ -630,7 +630,7 @@
      "Session"
     ],
     "summary": "Change the own password",
-    "description": "Ends the other sessions of the account; this one goes on. A wrong current password is refused with `invalid_request`,\nin the field `current_password`, and counts as a failed attempt to sign in. It takes the place of `If-Match`: after\nan attempt without an answer, a new one that gets this error means that the first one worked.\n",
+    "description": "Ends the other sessions of the account; this one goes on. A wrong current password is refused with `invalid_request`,\nin the field `current_password`, and counts as a failed attempt to sign in. It takes the place of `If-Match`: after\nan attempt without an answer, a new one that gets this error means that the first one worked. The body has up to 32 KB.\n",
     "security": [
      {
       "session": []
@@ -5108,7 +5108,7 @@
     }
    },
    "BodyTooLarge": {
-    "description": "The body has more than 1 MB.",
+    "description": "The body has more than 1 MB, or more than 32 KB to sign in or to change the own password.",
     "x-codes": [
      "body_too_large"
     ],

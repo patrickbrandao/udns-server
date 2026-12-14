@@ -19,7 +19,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   not exist, with NSEC3 or NSEC. The signatures are made when the server starts and at each edit, only for what changed. A
   zone that takes long is signed apart, while the edits and the queries go on, and one that has a DS record and is not
   signed yet answers `SERVFAIL`. The log and `/metrics` say when a zone is not signed as it should be, and when a
-  signature is out of its time. Enabling DNSSEC is not in `serve` yet.
+  signature is out of its time.
 - The signatures are renewed by each server, 7 days before their end and a little at a time. The waits of enabling DNSSEC, changing
   the key and disabling it are counted in each server, whatever its clock says, and go on after a restart. A change of key ends by
   itself, and keys that are of no use are deleted after 30 days. The log warns of a clock that cannot be right. See
@@ -78,15 +78,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   deactivated, or lost its role, its session or its token, still went in.
 - A token, of any role, no longer creates, changes or deletes accounts and permissions, nor resets passwords: that takes a
   session. The contract says the same of TSIG keys. A token that leaked could leave an administrator behind.
-- An administrator changes the own password only with the current one, and not in the page of the account, so that a session
-  left open does not give the account away.
+- An administrator changes the own password only with the current one, and not in the page of the account. A session left
+  open is still enough to create another administrator, which can reset any password: `docs/accounts.md` says so.
 - One account takes at most 8 of the 32 places of the queue of logins. Before, anybody with an account could fill it from 7
   networks, and keep everybody else out.
 - A request made at the same time as a change of the own password no longer ends the session that made the change.
-- User names and passwords are the same whether the keyboard writes an accent as a part of the letter or apart from it. An
-  account whose name, or password, was typed with the accents apart before this version has to be created again, or to get
-  another password.
+- User names and passwords are the same whether the keyboard writes an accent as a part of the letter or apart from it.
+  `admin.password` is counted in the same way, and a name with the capital `İ` is the same one however it is typed.
 - A token needs a name that can be seen: the blank pattern of Braille is not one.
+- Each start of the server warns in the log when `admin.username` and `admin.password` are still set and there already is an
+  administrator.
+- A token only for ACME challenges is no longer told the name and the type of another set of the zone, when a change of a
+  challenge is refused because of it.
+- `docs/api.md` warns of a proxy in the machine of the server that sends no forwarding header: its clients look like the
+  machine itself, and their passwords are accepted over HTTP.
 
 ## [0.0.2] - 2026-12-14
 

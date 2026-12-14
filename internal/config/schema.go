@@ -282,7 +282,7 @@ func checkGroupSecret(s string) error {
 // checkPassword applies the length rule of specs/010. The other rules are checked
 // when the account is created.
 func checkPassword(s string) error {
-	n := len([]rune(s))
+	n := rules.PasswordLength(s)
 	if n < rules.MinPassword || n > rules.MaxPassword {
 		return fmt.Errorf("the password has %d characters; it must have from %d to %d", n, rules.MinPassword, rules.MaxPassword)
 	}
@@ -295,7 +295,7 @@ func checkUsername(s string) (string, error) {
 	if s == "" {
 		return s, nil
 	}
-	if err := rules.AccountName(strings.ToLower(s)); err != nil {
+	if err := rules.AccountName(strings.ToLower(rules.NFC(s))); err != nil {
 		return "", fmt.Errorf("invalid user name: %w", err)
 	}
 	return s, nil

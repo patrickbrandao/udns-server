@@ -2,6 +2,9 @@ package rules
 
 import (
 	"errors"
+	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode"
@@ -28,30 +31,125 @@ func TestNFC(t *testing.T) {
 	}
 }
 
-// What is in the normal form stays as it is, and the parts of every character have the form of the character.
-func TestNFCOfEveryCharacter(t *testing.T) {
-	tables, changed := nfcTables(), 0
-	for c := range rune(unicode.MaxRune + 1) {
-		if !utf8.ValidRune(c) {
+// conformance returns the normal forms of testdata/nfc.txt, each one with the texts that have it.
+func conformance(t *testing.T) map[string][]string {
+	t.Helper()
+	data, err := os.ReadFile("testdata/nfc.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(text string) string {
+		var out []rune
+		for code := range strings.SplitSeq(text, "+") {
+			c, err := strconv.ParseInt(code, 16, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, rune(c))
+		}
+		return string(out)
+	}
+	forms, texts := map[string][]string{}, 0
+	for line := range strings.Lines(string(data)) {
+		if line[0] == '#' {
 			continue
 		}
-		text := string(c)
-		form := NFC(text)
-		if NFC(form) != form {
-			t.Errorf("%+q: the form of %+q is another one", form, text)
+		form, list, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
+		key := read(form)
+		forms[key] = nil
+		if list == "" {
+			continue
 		}
-		if got := NFC(string(tables.decompose(nil, c))); got != form {
-			t.Errorf("%+q: its parts make %+q, and not %+q", text, got, form)
-		}
-		if name := Fold(text); Fold(name) != name {
-			t.Errorf("%+q is kept as %+q, and that as %+q", text, name, Fold(name))
-		}
-		if form != text {
-			changed++
+		for text := range strings.SplitSeq(list, ",") {
+			forms[key] = append(forms[key], read(text))
+			texts++
 		}
 	}
-	if changed != 1120 {
-		t.Errorf("%d characters have another form, and Unicode has 1120", changed)
+	if len(forms) != 9738 || texts != 5619 {
+		t.Fatalf("the file has %d forms and %d texts", len(forms), texts)
+	}
+	return forms
+}
+
+// The conformance test of Unicode, whole: what its file says, and that every other character stays as it is.
+func TestNFCConformance(t *testing.T) {
+	changed := map[rune]bool{}
+	for form, texts := range conformance(t) {
+		if got := NFC(form); got != form {
+			t.Errorf("%+q: it is a normal form, and became %+q", form, got)
+		}
+		for _, text := range texts {
+			if got := NFC(text); got != form {
+				t.Errorf("%+q: got %+q, want %+q", text, got, form)
+			}
+			if c, size := utf8.DecodeRuneInString(text); size == len(text) {
+				changed[c] = true
+			}
+		}
+	}
+	if len(changed) != 1120 {
+		t.Errorf("%d characters have another form, and Unicode has 1120", len(changed))
+	}
+	// The Hangul syllables are in the order of their letters.
+	syllable := '\uac00'
+	for lead := '\u1100'; lead <= '\u1112'; lead++ {
+		for vowel := '\u1161'; vowel <= '\u1175'; vowel++ {
+			for tail := '\u11a7'; tail <= '\u11c2'; tail++ {
+				parts := string([]rune{lead, vowel, tail})
+				if tail == '\u11a7' { // none
+					parts = string([]rune{lead, vowel})
+				}
+				if got := NFC(parts); got != string(syllable) {
+					t.Errorf("%+q: got %+q, want %+q", parts, got, syllable)
+				}
+				syllable++
+			}
+		}
+	}
+	// Many at a time: nothing joins the end of a line.
+	var others []rune
+	for c := range rune(unicode.MaxRune + 1) {
+		if utf8.ValidRune(c) && !changed[c] {
+			others = append(others, c, '\n')
+		}
+	}
+	if len(others) < 2*1_100_000 {
+		t.Errorf("%d other characters", len(others)/2)
+	}
+	for block := range slices.Chunk(others, 1<<12) {
+		text := string(block)
+		if NFC(text) == text {
+			continue
+		}
+		for _, c := range block {
+			if got := NFC(string(c)); got != string(c) {
+				t.Errorf("%+q became %+q", c, got)
+			}
+		}
+	}
+}
+
+// The name of an account is the same from every keyboard, and stays the same when it is read again.
+func TestFoldOfEveryCharacter(t *testing.T) {
+	for form, texts := range conformance(t) {
+		want := Fold(form)
+		for _, text := range append(texts, want) {
+			if got := Fold(text); got != want {
+				t.Errorf("%+q is kept as %+q, and %+q as %+q", form, want, text, got)
+			}
+		}
+	}
+	for c := range rune(unicode.MaxRune + 1) {
+		if lower := unicode.ToLower(c); lower != c {
+			if name := Fold(string(c)); Fold(name) != name {
+				t.Errorf("%+q is kept as %+q, and that as %+q", c, name, Fold(name))
+			}
+		}
+	}
+	for _, text := range []string{"\u0130", "I\u0307"} {
+		if got := Fold(text); got != "i" {
+			t.Errorf("%+q is kept as %+q", text, got)
+		}
 	}
 }
 

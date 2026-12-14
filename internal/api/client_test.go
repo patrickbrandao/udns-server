@@ -111,7 +111,7 @@ func TestRateLimiter(t *testing.T) {
 		}
 		v.done()
 	}
-	for range requestsPerSecond {
+	for range 20 { // requests in a second
 		pass(a)
 		now = now.Add(10 * time.Millisecond)
 	}
@@ -133,7 +133,7 @@ func TestRateLimiter(t *testing.T) {
 	now = now.Add(2 * time.Hour)
 	k := credentialKey("x")
 	var done func()
-	for range activeRequests {
+	for range 20 { // at the same time
 		done = l.begin(k).done
 		now = now.Add(time.Second)
 	}

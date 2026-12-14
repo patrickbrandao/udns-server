@@ -22,8 +22,10 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -35,6 +37,7 @@ type apiClient struct {
 	base    string
 	client  *http.Client
 	session string
+	maxAge  int // of the cookie of the session
 }
 
 func (c *apiClient) do(method, path string, body any, header map[string]string) (int, map[string]any) {
@@ -63,7 +66,7 @@ func (c *apiClient) do(method, path string, body any, header map[string]string) 
 		c.t.Fatal(err)
 	}
 	for _, cookie := range answer.Cookies() {
-		c.session = cookie.Value
+		c.session, c.maxAge = cookie.Value, cookie.MaxAge
 	}
 	return answer.StatusCode, out
 }
@@ -123,6 +126,7 @@ func TestServeAPI(t *testing.T) {
 	e := newTestEnv(t, map[string]string{
 		"UDNS_DATA_DIR": dir, "UDNS_LOG_SERVICE": "stdout", "UDNS_ADMIN_USERNAME": "Alice", "UDNS_ADMIN_PASSWORD": adminPassword,
 		"UDNS_HTTP_LISTEN": anyPort, "UDNS_HTTPS_LISTEN": anyOtherPort, "UDNS_HTTPS_CERT_FILE": certFile, "UDNS_HTTPS_KEY_FILE": keyFile,
+		"UDNS_AUTH_SESSION_MAX": "2h",
 	})
 	metricsAddr, done := startServe(t, e)
 	started := waitRecord(t, e.stdout.String, "started")
@@ -147,6 +151,19 @@ func TestServeAPI(t *testing.T) {
 	secure := &apiClient{t: t, base: "https://" + address("https"), client: insecure}
 	if got := secure.signIn("alice", adminPassword, nil); got != http.StatusOK {
 		t.Fatalf("signing in over HTTPS: %d", got)
+	}
+	if secure.maxAge != 2*60*60 { // auth.session_max
+		t.Errorf("the cookie is for %d seconds", secure.maxAge)
+	}
+	for version, accepted := range map[uint16]bool{tls.VersionTLS11: false, tls.VersionTLS12: true, tls.VersionTLS13: true} {
+		d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true, MinVersion: version, MaxVersion: version}} //nolint:gosec // G402: the test asks for each version
+		c, err := d.DialContext(t.Context(), "tcp", address("https"))
+		if err == nil {
+			_ = c.Close()
+		}
+		if accepted != (err == nil) {
+			t.Errorf("%s: %v", tls.VersionName(version), err)
+		}
 	}
 	const changed = "staple battery horse"
 	if status, body := secure.do(http.MethodPut, "/me/password", map[string]string{"current_password": adminPassword, "new_password": changed}, nil); status != 200 {
@@ -255,11 +272,53 @@ func TestServeWithoutData(t *testing.T) {
 	if out = startOnce(t, admin); !hasRecord(t, out, created) || hasRecord(t, out, "there is no active administrator") {
 		t.Errorf("with an administrator:\n%s", out)
 	}
-	if out = startOnce(t, admin); hasRecord(t, out, created) {
-		t.Errorf("the administrator was created again:\n%s", out)
+	const still = "admin.username and admin.password are still in the configuration, and are of no use any more: there is an " +
+		"administrator; remove both, so that the password is not left there"
+	if hasRecord(t, out, still) {
+		t.Errorf("in the start that creates the administrator:\n%s", out)
 	}
-	// With data, neither key is needed any more.
-	startOnce(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_SYNC_NEW_GROUP": "false"})
+	// Each start tells that the keys are still there, and nothing of the password.
+	for _, newGroup := range []string{"true", "true", "false"} {
+		admin["UDNS_SYNC_NEW_GROUP"] = newGroup
+		out = startOnce(t, admin)
+		if hasRecord(t, out, created) {
+			t.Errorf("the administrator was created again:\n%s", out)
+		}
+		if r := record(t, out, still); r["level"] != "warn" {
+			t.Errorf("sync.new_group: %s: record %v", newGroup, r)
+		}
+		if strings.Contains(out, adminPassword) {
+			t.Error("the log has the password")
+		}
+	}
+	// With data, no key is needed any more.
+	if out = startOnce(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_SYNC_NEW_GROUP": "false"}); hasRecord(t, out, still) {
+		t.Errorf("without the keys:\n%s", out)
+	}
+}
+
+// TestCertificateEveryMinute: new files are in use in a minute, and nobody has to send a SIGHUP.
+func TestCertificateEveryMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir, first := t.TempDir(), time.Now().Add(time.Hour)
+		file, err := cert.Load(certificate(t, dir, first))
+		must(t, err)
+		s := &server{sys: &system{now: time.Now}, certificate: file, certCheck: make(chan struct{}, 1)}
+		stop := make(chan struct{})
+		go s.watchCertificate(stop)
+		certificate(t, dir, first.Add(time.Hour))
+		time.Sleep(time.Minute - time.Second)
+		synctest.Wait()
+		if got := file.Expires(); !got.Equal(first) {
+			t.Errorf("before a minute: the certificate ends at %s", got)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := file.Expires(); !got.Equal(first.Add(time.Hour)) {
+			t.Errorf("after a minute: the certificate ends at %s", got)
+		}
+		close(stop)
+	})
 }
 
 // TestServeAccountErrors: what stops the start of an empty server is only an error in the log of one with data.

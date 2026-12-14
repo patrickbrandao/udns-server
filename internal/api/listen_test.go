@@ -218,10 +218,10 @@ func TestSlowClients(t *testing.T) {
 		piece      string // sent every second after that
 		limit      time.Duration
 	}{
-		{"nothing", "", "", headerTime},
-		{"half a header", "GET / HTTP/1.1\r\nHost: a\r\n", "X: y\r\n", headerTime},
-		{"half a body", "PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n", "x", readTime},
-		{"idle", getThis, "", idleTime},
+		{"nothing", "", "", 10 * time.Second},
+		{"half a header", "GET / HTTP/1.1\r\nHost: a\r\n", "X: y\r\n", 10 * time.Second},
+		{"half a body", "PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n", "x", 30 * time.Second},
+		{"idle", getThis, "", time.Minute},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -250,7 +250,7 @@ func TestSlowClients(t *testing.T) {
 						}
 					}
 				}
-				if took := time.Since(start); took < c.limit || took > c.limit+2*time.Second {
+				if took := time.Since(start); took < c.limit || took >= c.limit+time.Second { // net/http may wait half a second to close
 					t.Errorf("the connection ended after %s, want %s", took, c.limit)
 				}
 				if err := s.Shutdown(t.Context()); err != nil {

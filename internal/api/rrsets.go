@@ -686,12 +686,22 @@ func (r *request) refusal(items []*store.ItemError, list bool) error {
 // findingOf returns what an error of package store says to the client.
 func (r *request) findingOf(e *store.ItemError, list bool) finding {
 	f := finding{Detail: detailOf(e)}
+	p, ofSet := errors.AsType[*dns.Problem](e.Err)
+	hidden := false
+	if ofSet && (!errors.Is(p, dns.ErrCNAMEAlone) || !p.Name.Equal(e.Key.Name)) {
+		// A change of a challenge may make another set wrong, such as an MX that leads to it. Only that the name of the challenge
+		// is an alias is said to whoever asked to change that name, and could not do it without knowing why.
+		if ok, err := r.sees(store.SetID{Name: p.Name.Lower(), Type: p.Type}); err != nil || !ok {
+			hidden = true
+			f.Detail = "The change would make wrong another set of the zone, which this token does not see."
+		}
+	}
 	if field := strings.Replace(e.Field, "value", "records", 1); slices.Contains([]string{"records", "name", "type"}, field) {
 		f.Field = &field
 	}
 	if e.Index < 0 {
 		// It is of the whole edit; a problem of the zone still says where it is.
-		if p, ok := errors.AsType[*dns.Problem](e.Err); ok {
+		if ofSet && !hidden {
 			f.Detail = problemText(p)
 			return f.about(store.SetID{Name: p.Name.Lower(), Type: p.Type}, r.zone)
 		}

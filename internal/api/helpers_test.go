@@ -30,6 +30,17 @@ import (
 
 var theContract = sync.OnceValues(func() (*contract.Contract, error) { return contract.Load(Contract()) })
 
+// wantHeaders are the ones of every answer. Like every value that a spec or docs/api.md gives, they are written in the tests
+// too: one that changes only in the code has to fail here.
+var wantHeaders = map[string]string{
+	"Cache-Control":                "no-store",
+	"Content-Security-Policy":      "default-src 'none'; frame-ancestors 'none'",
+	"Cross-Origin-Resource-Policy": "same-origin",
+	"Referrer-Policy":              "no-referrer",
+	"X-Content-Type-Options":       "nosniff",
+	"X-Frame-Options":              "DENY",
+}
+
 const (
 	testPassword = "correct horse battery"
 	newPassword  = "staple battery horse"
@@ -50,6 +61,10 @@ type failingStore struct {
 	afterCommit func()
 	// onPreview is the same for PreviewRestore. Only one request uses it.
 	onPreview func()
+	// onDetails is the same for SetDetails, right before the sets are read. Only one request uses it.
+	onDetails func()
+	// histories and batches count the calls of History, and the batches that came.
+	histories, batches int
 	// reads counts the calls that a request on a zone makes.
 	reads atomic.Int64
 }
@@ -138,6 +153,22 @@ func (s *failingStore) PreviewRestore(ctx context.Context, r store.Restore) (sto
 		f()
 	}
 	return s.Store.PreviewRestore(ctx, r)
+}
+
+func (s *failingStore) SetDetails(ctx context.Context, zone store.Key, sets []store.SetID, size int) ([]store.SetDetails, int, error) {
+	if f := s.onDetails; f != nil {
+		s.onDetails = nil
+		f()
+	}
+	return s.Store.SetDetails(ctx, zone, sets, size)
+}
+
+func (s *failingStore) History(ctx context.Context, q store.HistoryQuery) ([]store.HistoryBatch, error) {
+	out, err := s.Store.History(ctx, q)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.histories, s.batches = s.histories+1, s.batches+len(out)
+	return out, err
 }
 
 func (s *failingStore) Received(ctx context.Context) (map[store.ServerID]uint64, error) {
@@ -364,7 +395,7 @@ func (x *tester) exchange(c call) *answer {
 			x.t.Fatalf("%s %s: %v: %s", c.method, c.path, err, out.raw)
 		}
 	}
-	for name, value := range headers {
+	for name, value := range wantHeaders {
 		if out.header.Get(name) != value {
 			x.t.Errorf("%s %s: %s is %q", c.method, c.path, name, out.header.Get(name))
 		}

@@ -37,11 +37,15 @@ var (
 //go:embed common_passwords.txt
 var commonPasswords string
 
+// PasswordLength returns how many characters a password has, in its normal form (see NFC): the ones that MinPassword and
+// MaxPassword are about.
+func PasswordLength(password string) int { return utf8.RuneCountInString(NFC(password)) }
+
 // Password applies the rules to a new password of an account, in its normal form (see NFC).
 func Password(username, password string) error {
 	password = NFC(password)
 	lower := NFC(strings.ToLower(password))
-	switch n := utf8.RuneCountInString(password); {
+	switch n := PasswordLength(password); {
 	case n < MinPassword || n > MaxPassword:
 		return ErrPasswordLength
 	case strings.Contains(lower, Fold(username)):
@@ -52,8 +56,10 @@ func Password(username, password string) error {
 	return nil
 }
 
-// Fold returns a user name as it is kept: in lower case, in the normal form (see NFC) and without spaces around it.
-func Fold(typed string) string { return NFC(strings.ToLower(strings.TrimSpace(typed))) }
+// Fold returns a user name as it is kept: in lower case, in the normal form (see NFC) and without spaces around it. The normal
+// form comes also before the lower case: the one of U+0130, the capital I with a dot, is an i without any mark, and the one of
+// the same letter typed apart would keep the dot.
+func Fold(typed string) string { return NFC(strings.ToLower(NFC(strings.TrimSpace(typed)))) }
 
 // AccountName accepts letters and digits of any script. What cannot be seen is refused, so that a name
 // cannot pass for another one with more characters.

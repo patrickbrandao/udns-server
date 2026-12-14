@@ -126,8 +126,9 @@ func (b *budget) take(n int64) (free func()) {
 	return func() { b.used.Add(-n) }
 }
 
-// maxLarge is how many requests that may hold a large part of a zone in memory are served at the same time. Each one
-// has up to some 10 MB, and a server may have 256 MB for everything.
+// maxLarge is how many requests that may hold a large part of a zone in memory are served at the same time. It keeps them from
+// adding up without any limit, and is no limit of memory: up to 148 MB were measured for a single one, and a server may have
+// 256 MB for everything.
 const maxLarge = 4
 
 // hold waits for a place among the large requests, while the client and the time of the request let it. What the request

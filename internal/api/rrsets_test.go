@@ -287,6 +287,34 @@ www TXT 300 ["x"] false true superseded [CNAME] [] local operator
 	}
 }
 
+// A set that changes while a page is made, after it was found and before it is read, is not in a list that it has no place in
+// any more.
+func TestActiveMeanwhile(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	admin := x.signedIn("admin", true, false)
+	x.put("example.com", "www", "A", "192.0.2.1")
+	x.put("example.com", "www", "TXT", "x")
+	inactiveSets(x)
+	list := func(query string) string {
+		var out []string
+		for _, i := range x.do(call{method: get, path: "/zones/example.com/rrsets?name=www&active=" + query, session: admin}).want(200, "").items() {
+			out = append(out, fmt.Sprint(i["type"], " ", i["active"]))
+		}
+		return strings.Join(out, ", ")
+	}
+	if got := list("false"); got != "A false, TXT false" {
+		t.Errorf("before: %s", got)
+	}
+	x.store.onDetails = func() { x.put("example.com", "www", "CNAME") } // without its alias, the name has its addresses again
+	if got := list("false"); got != "" {
+		t.Errorf("sets that became active in the list of the inactive ones: %s", got)
+	}
+	if got := list("true"); got != "A true, TXT true" {
+		t.Errorf("after: %s", got)
+	}
+}
+
 // The list of sets has all of them once, in the canonical order, whatever the size of the pages.
 func TestListOfSets(t *testing.T) {
 	x := newTester(t)
@@ -410,6 +438,67 @@ func TestACMEToken(t *testing.T) {
 		t.Errorf("warnings that could not be checked: %s", made.raw)
 	}
 	acme(get, "/rrsets", "", nil).want(401, "invalid_token")
+}
+
+// The change of a challenge may make another set wrong. Who does not see that set is not told which one it is.
+func TestProblemOfAHiddenSet(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	admin := x.signedIn("admin", true, false)
+	_, token := x.addToken(admin, auth.NewToken{Name: "acme", Scope: auth.Scope{Role: auth.Editor, AllZones: true, ACMEOnly: true}})
+	// Without the challenges, the names that these two lead to are of the alias of the whole zone.
+	direct := x.put("example.com", "_acme-challenge.a", "TXT", "x").String()
+	below := x.put("example.com", "_acme-challenge.b", "TXT", "x").String()
+	x.put("example.com", "hidden-one", "MX", "10 _acme-challenge.a")
+	x.put("example.com", "hidden-two", "MX", "10 b")
+	x.put("example.com", "*", "CNAME", "elsewhere.example.net.")
+	// And a deletion that brings back an alias that had lost its name.
+	newest := x.put("example.com", "_acme-challenge.c", "TXT", "x")
+	revived := newest.String()
+	before := store.Version{Time: newest.Time - 1, Server: 7}
+	must[store.Result](t)(x.store.Apply(t.Context(), store.Batch{BatchInfo: store.BatchInfo{Origin: 7, Seq: 1, Author: "far", Source: store.SourceDNSUpdate,
+		Version: before, Time: instantOf(before)}, Changes: []store.Change{{Key: store.RRsetKey(mustName("example.com"), mustName("_acme-challenge.c.example.com"), dns.TypeCNAME),
+		Op: store.OpPut, Value: store.Value{Raw: &store.RawRRset{TTL: 300, Data: [][]byte{[]byte("\x03web\x00")}}},
+		Created: store.Creations{Zone: x.zone("example.com").Version}}}}))
+	x.put("example.com", "hidden-three", "MX", "10 _acme-challenge.c")
+
+	const hidden = "The change would make wrong another set of the zone, which this token does not see."
+	for _, c := range []struct{ name, version, shown string }{
+		{"_acme-challenge.a", direct, "name: In the MX records of hidden-one.example.com: exchange _acme-challenge.a.example.com: "},
+		{"_acme-challenge.b", below, "<nil>: Exchange b.example.com: "},
+		{"_acme-challenge.c", revived, "name: The deletion would bring back the inactive CNAME records"},
+	} {
+		path := "/zones/example.com/rrsets/" + c.name + "/TXT"
+		if got := x.do(call{method: del, path: path, session: admin, ifMatch: c.version}).want(422, "invalid_zone"); !strings.HasPrefix(got.field(), c.shown) ||
+			!strings.Contains(string(got.raw), "hidden-") {
+			t.Errorf("%s, for an administrator: %s", c.name, got.raw)
+		}
+		change := object{"changes": []any{object{"op": "delete", "name": c.name, "type": "TXT", "version": c.version}}}
+		for _, r := range []call{
+			{method: del, path: path, ifMatch: c.version}, {method: post, path: "/zones/example.com/batches", body: change},
+			{method: post, path: "/zones/example.com/batches?dry_run=true", body: change},
+		} {
+			r.token = token
+			got := x.do(r)
+			list := "errors"
+			if got.status == 200 {
+				list = "problems"
+			} else {
+				got.want(422, "invalid_zone")
+			}
+			found := arrayOf(got.body[list])
+			if len(found) != 1 || objectOf(found[0])["detail"] != hidden || strings.Contains(string(got.raw), "hidden-") || strings.Contains(string(got.raw), "MX") {
+				t.Errorf("%s %s, for the token: %s", r.method, r.path, got.raw)
+			}
+		}
+	}
+	// Why the challenge itself cannot be written is said: its name is an alias.
+	x.put("example.com", "_acme-challenge.d", "CNAME", "d.acme.example.net.")
+	got := x.do(call{method: put, path: "/zones/example.com/rrsets/_acme-challenge.d/TXT", token: token, header: http.Header{"If-None-Match": {"*"}},
+		body: object{"ttl": 60, "records": []string{"x"}}}).want(422, "invalid_zone")
+	if !strings.Contains(string(got.raw), "with a CNAME record") {
+		t.Errorf("a challenge that is an alias: %s", got.raw)
+	}
 }
 
 func TestBatch(t *testing.T) {
@@ -617,7 +706,7 @@ func TestResultWarnings(t *testing.T) {
 	x := newTester(t)
 	x.addZone("example.com")
 	r := &request{Context: t.Context(), zone: mustName("example.com")}
-	out := must[*editResult](t)(x.viewResult(r, store.Result{NotSigned: []store.NotSigned{{Err: store.ErrNotSigned}}, Ahead: 25 * time.Hour}, nil))
+	out := must[*editResult](t)(x.viewResult(r, store.Result{NotSigned: []store.NotSigned{{Err: store.ErrNotSigned}}, Ahead: 24*time.Hour + time.Second}, nil))
 	if len(out.Warnings) != 2 || out.ContentVersion != x.zone("example.com").Newest.String() {
 		t.Errorf("%+v", out)
 	}
@@ -625,9 +714,15 @@ func TestResultWarnings(t *testing.T) {
 	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0].Detail, "is being signed") {
 		t.Errorf("signed apart: %+v", out.Warnings)
 	}
-	many := make([]finding, maxFindings+1)
-	if out := must[*editResult](t)(x.viewResult(r, store.Result{Ahead: time.Hour}, many)); len(out.Warnings) != maxFindings {
-		t.Errorf("%d warnings", len(out.Warnings))
+	if out := must[*editResult](t)(x.viewResult(r, store.Result{Ahead: 24 * time.Hour}, nil)); len(out.Warnings) != 0 {
+		t.Errorf("a clock 24 hours ahead, and not more: %+v", out.Warnings)
+	}
+	wrong := make([]*store.ItemError, 1001)
+	for i := range wrong {
+		wrong[i] = &store.ItemError{Index: i, Err: store.ErrZoneNeeds}
+	}
+	if out := must[*editResult](t)(x.viewResult(r, store.Result{Problems: wrong}, make([]finding, 1001))); len(out.Warnings) != 1000 || len(out.Problems) != 1000 {
+		t.Errorf("%d warnings and %d problems", len(out.Warnings), len(out.Problems))
 	}
 	r.zone = mustName("nowhere.example")
 	if _, err := x.viewResult(r, store.Result{}, nil); problemOf(err, false).code != "not_found" {
@@ -703,7 +798,10 @@ func TestLargeRequestsWait(t *testing.T) {
 	x := newTester(t)
 	x.addZone("example.com")
 	admin := x.signedIn("admin", true, false)
-	for range maxLarge {
+	if cap(x.large) != 4 {
+		t.Fatalf("%d large requests at the same time", cap(x.large))
+	}
+	for range 4 {
 		x.large <- struct{}{}
 	}
 	x.clock = x.clock.Add(time.Second)
@@ -740,7 +838,7 @@ func TestLargeRequestsWait(t *testing.T) {
 	}
 	x.do(call{method: del, path: "/users/viewer/permissions/example.com", session: admin, ifMatch: p.Version.String()}).want(204, "")
 	<-x.large
-	if status := <-done; status != 404 || len(x.large) != maxLarge-1 {
+	if status := <-done; status != 404 || len(x.large) != 3 {
 		t.Errorf("without the permission, after the wait: %d, and %d places taken", status, len(x.large))
 	}
 	x.large <- struct{}{}

@@ -108,6 +108,29 @@ func TestValidCombinations(t *testing.T) {
 	}
 }
 
+// The length of admin.password is counted as in internal/auth/rules, where an accent typed apart from its letter is not one more
+// character.
+func TestAdminPasswordLength(t *testing.T) {
+	for _, tt := range []struct {
+		name, password string
+		ok             bool
+	}{
+		{"12 composed", "\u00e9\u00e0\u00f5 plumbers", true},
+		{"12 apart", "e\u0301a\u0300o\u0303 plumbers", true},
+		{"11 apart", "e\u0301a\u0300o\u0303 plumber", false},
+		{"128 apart", strings.Repeat("e\u0301", 128), true},
+		{"129 apart", strings.Repeat("e\u0301", 129), false},
+	} {
+		_, err := load(t, "", env{"UDNS_SYNC_NEW_GROUP": "true", "UDNS_ADMIN_USERNAME": "root", "UDNS_ADMIN_PASSWORD": tt.password})
+		if tt.ok != (err == nil) {
+			t.Errorf("%s: %v", tt.name, err)
+		}
+		if !tt.ok {
+			wantProblem(t, err, "UDNS_ADMIN_PASSWORD", "admin.password", "it must have from 12 to 128")
+		}
+	}
+}
+
 func TestWarnings(t *testing.T) {
 	tests := []struct {
 		name string

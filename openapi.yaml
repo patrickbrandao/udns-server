@@ -23,7 +23,7 @@ info:
     token counts and the cookie is ignored. A request with the cookie that is not a GET also needs the header
     `X-UDNS-Request: web`, and so do signing in and signing out: a page of another site cannot send it. Signing in and
     every credential are refused with `insecure_connection` over HTTP without encryption, except from the machine of the
-    server itself or through a trusted proxy that reports HTTPS.
+    server itself or through a trusted proxy that reports HTTPS. Only signing out takes the cookie over HTTP too.
 
     **What takes a session.** No token, not even one of an administrator, changes who has access: creating, changing and
     deleting accounts, permissions and TSIG keys, everything of tokens and the own password. These operations have only
@@ -43,7 +43,8 @@ info:
       where `security` has `token`;
     - `viewer` in `GET /zones`: any account, which gets the zones that it sees, maybe none.
 
-    **Versions.** Each item has a `version`, an opaque text. A single item also has it in the header `ETag`, in quotes.
+    **Versions.** Each item has a `version`, an opaque text. A single item also has it in the header `ETag`, in quotes,
+    except the own account in `GET /me`, which has no version.
     A change sends in `If-Match` the version that was read: without it the answer is 428, and with one that is
     not the current one, 412 with the current value. To create a record set or a permission with `PUT`, send
     `If-None-Match: *` instead. Lists and weak tags are refused. What is created with `POST`, the session and the
@@ -58,7 +59,7 @@ info:
     answer is not too long: only `next_cursor: null` means the end. A cursor is opaque and valid only with the same
     filters. A filter compares the whole value, without regard to the case of letters; only `search` looks for a part.
 
-    **Limits.** Bodies of up to 1 MB, or 32 KB to sign in, and 20 requests per second for each token or session, or for
+    **Limits.** Bodies of up to 1 MB, or 32 KB to sign in and to change the own password, and 20 requests per second for each token or session, or for
     each address, or IPv6 /56 network, when there is no valid one.
 servers:
   - url: /api/v1
@@ -188,7 +189,7 @@ x-problem-codes:
   - code: body_too_large
     status: 413
     done: nothing
-    meaning: The body has more than 1 MB, or more than 32 KB to sign in.
+    meaning: The body has more than 1 MB, or more than 32 KB to sign in or to change the own password.
   - code: unsupported_media_type
     status: 415
     done: nothing
@@ -345,7 +346,9 @@ paths:
       operationId: signOut
       tags: [Session]
       summary: Sign out
-      description: Ends the session of the cookie. The answer is the same when there is none.
+      description: |
+        Ends the session of the cookie. The answer is the same when there is none. The cookie is accepted over HTTP too,
+        without encryption, so that a session that was exposed can always be ended.
       security: []
       x-minimum-role: none
       x-phase: F2
@@ -378,7 +381,7 @@ paths:
       operationId: getMe
       tags: [Session]
       summary: The own account
-      description: The account of the session or of the token. A token may do less than its account.
+      description: The account of the session or of the token. A token may do less than its account. The answer has no `ETag`.
       security: [{ session: [] }, { token: [] }]
       x-minimum-role: any
       x-phase: F2
@@ -405,7 +408,7 @@ paths:
       description: |
         Ends the other sessions of the account; this one goes on. A wrong current password is refused with `invalid_request`,
         in the field `current_password`, and counts as a failed attempt to sign in. It takes the place of `If-Match`: after
-        an attempt without an answer, a new one that gets this error means that the first one worked.
+        an attempt without an answer, a new one that gets this error means that the first one worked. The body has up to 32 KB.
       security: [{ session: [] }]
       x-minimum-role: any
       x-phase: F2
@@ -2644,7 +2647,7 @@ components:
             code: not_enough_memory
             detail: The signatures of the zone do not fit in the memory of this server, so nothing changed. Give it more memory, or make the zone smaller.
     BodyTooLarge:
-      description: The body has more than 1 MB.
+      description: The body has more than 1 MB, or more than 32 KB to sign in or to change the own password.
       x-codes: [body_too_large]
       content:
         application/problem+json:

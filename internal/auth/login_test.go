@@ -158,6 +158,62 @@ func TestLoginLimits(t *testing.T) {
 	try("ana", testPassword, someone, nil)
 }
 
+// What keeps a password from being checked is not a wrong password: a server in trouble does not block who has the right one.
+func TestUncheckedPasswordDoesNotCount(t *testing.T) {
+	x := newTester(t)
+	x.addAccount("ana", true)
+	session := x.login("ana")
+	errBroken := errors.New("broken by the test")
+	signIn := func(ctx context.Context) error {
+		_, err := x.Login(ctx, "ana", secret(testPassword), someone)
+		return err
+	}
+	change := func(ctx context.Context) error {
+		_, err := x.ChangePassword(ctx, session, someone, secret(testPassword), secret("staple battery horse"))
+		return err
+	}
+	// Each attempt stops when it waits for its turn to make the hash, which the test has.
+	interrupted := func(do func(context.Context) error, then func(cancel func())) error {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		x.gate.slot <- struct{}{}
+		done := make(chan error, 1)
+		go func() { done <- do(ctx) }()
+		for x.gate.used.Load() == 0 {
+			select {
+			case err := <-done:
+				t.Fatalf("it did not get to the queue: %v", err)
+			case <-time.After(time.Millisecond):
+			}
+		}
+		then(cancel)
+		err := <-done
+		x.waiting.broken = nil
+		return err
+	}
+	for name, do := range map[string]func(context.Context) error{"login": signIn, "change of the password": change} {
+		for range 6 { // one more than the failures that block
+			err := interrupted(do, func(cancel func()) { cancel() })
+			<-x.gate.slot
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s, canceled: %v", name, err)
+			}
+		}
+		x.login("ana")
+		for range 6 {
+			err := interrupted(do, func(func()) {
+				x.alter("ana", func(*accountData) {}) // so that the accounts are read again
+				x.waiting.broken = errBroken
+				<-x.gate.slot
+			})
+			if !errors.Is(err, errBroken) {
+				t.Fatalf("%s, without the database: %v", name, err)
+			}
+		}
+		x.login("ana")
+	}
+}
+
 // An IPv6 client has a whole network, and an IPv4 one may come written as IPv6.
 func TestLoginNetworks(t *testing.T) {
 	x := newTester(t)

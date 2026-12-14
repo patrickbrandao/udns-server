@@ -57,6 +57,8 @@ type waitingStore struct {
 	whileWaiting func()
 	// reads counts the lists of items that were read.
 	reads atomic.Int64
+	// broken, when not nil, is the error of reading them.
+	broken error
 }
 
 func (s *waitingStore) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
@@ -69,6 +71,9 @@ func (s *waitingStore) Commit(ctx context.Context, e store.Edit) (store.Result, 
 
 func (s *waitingStore) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
 	s.reads.Add(1)
+	if s.broken != nil {
+		return nil, s.broken
+	}
 	return s.Store.Items(ctx, q)
 }
 

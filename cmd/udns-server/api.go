@@ -11,6 +11,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/auth/rules"
 	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -31,8 +32,10 @@ func (s *server) startAccounts(ctx context.Context) error {
 		return errNoData
 	}
 	s.auth = auth.New(s.db, auth.Options{SessionIdle: s.cfg.Auth.SessionIdle, SessionMax: s.cfg.Auth.SessionMax})
+	created := false
 	if s.cfg.Sync.NewGroup && s.cfg.Admin.Username != "" {
-		created, err := s.auth.CreateFirstAdministrator(ctx, s.cfg.Admin.Username, s.cfg.Admin.Password)
+		var err error
+		created, err = s.auth.CreateFirstAdministrator(ctx, s.cfg.Admin.Username, s.cfg.Admin.Password)
 		switch {
 		case err != nil && s.empty:
 			return fmt.Errorf("the first administrator was not created: %w", err)
@@ -41,7 +44,7 @@ func (s *server) startAccounts(ctx context.Context) error {
 			s.logger.Error("the administrator of admin.username was not created", ulog.String("error", s.reason(err)))
 		case created:
 			s.logger.Security(ulog.LevelInfo, "first administrator created; remove admin.username and admin.password once the password is changed",
-				ulog.String("user", strings.ToLower(s.cfg.Admin.Username)))
+				ulog.String("user", rules.Fold(s.cfg.Admin.Username)))
 		}
 	} else if s.empty && !s.cfg.Sync.NewGroup {
 		s.logger.Warn("this server has no data, and waits for the ones of the servers in sync.peers; this version does not " +
@@ -52,8 +55,13 @@ func (s *server) startAccounts(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if administrators == 0 {
+	switch {
+	case administrators == 0:
 		s.logger.Warn("there is no active administrator", ulog.String("solution", api.NoAdministrator))
+	case !created && s.cfg.Admin.Password.IsSet():
+		// Nothing of the password goes here, nor its length.
+		s.logger.Warn("admin.username and admin.password are still in the configuration, and are of no use any more: there is an " +
+			"administrator; remove both, so that the password is not left there")
 	}
 	return nil
 }

@@ -28,6 +28,16 @@ The address of the client, which the limits, the log and the failed logins use, 
 proxy of the list, it is the last address of `X-Forwarded-For` that is not of another proxy of the list. What comes from
 anybody else in these headers is ignored, and what cannot be read in them counts as the proxy itself, over HTTP.
 
+Two cases of a proxy in the machine of the server:
+
+> **A proxy in the same machine has to send a forwarding header.** One that sends none of them makes every client look like
+> the machine itself: passwords, sessions and tokens are then accepted over HTTP, also from a client that reached the proxy
+> over HTTP. Make it send `X-Forwarded-For` and `X-Forwarded-Proto`, and put its address in `http.trusted_proxies`.
+
+With `127.0.0.1` in `http.trusted_proxies`, whatever comes from it is taken for the proxy: a request made in the machine
+itself, such as with `curl http://127.0.0.1`, is refused with `insecure_connection` unless it has
+`X-Forwarded-Proto: https`. Use HTTPS there.
+
 In Docker, a connection to a published port reaches the server from the address of the Docker network, and not from the
 machine itself. Use HTTPS or a proxy there too.
 
@@ -50,8 +60,8 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" https://ns1.example.net/api/v1/zones
   in `Retry-After`. Without a credential it is for each address, or for each /56 network in IPv6.
 
 The browser uses a session instead: `POST /session` gives the cookie `__Host-udns-session`. Requests with the cookie
-that change something need the header `X-UDNS-Request: web`, which a page of another site cannot send. When a request
-has a token and a cookie, only the token counts.
+that change something need the header `X-UDNS-Request: web`, which a page of another site cannot send, and so do signing
+in and signing out, with a cookie or without one. When a request has a token and a cookie, only the token counts.
 
 ## Names and values
 
@@ -194,12 +204,12 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zone
 
 | What | Limit |
 |---|---|
-| body of a request | 1 MB; 32 KB in `POST /session` |
+| body of a request | 1 MB; 32 KB in `POST /session` and `PUT /me/password` |
 | headers of a request | 16 KB |
 | time to send the headers, and the whole request | 10 and 30 seconds |
 | time for the answer | 50 seconds |
 | connection without a request | 60 seconds |
-| connections to each service | 256, and 64 of the same address, except a proxy of the list. A new one takes the place of a quiet one |
+| connections to each service | 256, and 64 of the same address, except a proxy of the list. At 256, a new one takes the place of a quiet one; at 64, it is refused |
 | requests at the same time | 20 for each token, session or address |
 | requests | 20 per second for each token or session, or for each address without a credential |
 | items in a page | 1000, or about 1 MB |

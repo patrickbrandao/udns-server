@@ -234,8 +234,8 @@ func TestStaleChallenges(t *testing.T) {
 	x := newTester(t)
 	x.addZone("example.com")
 	admin := x.signedIn("admin", true, false)
-	x.put("example.com", "_acme-challenge.b", "TXT", "b")
-	x.put("example.com", "_acme-challenge", "TXT", "a")
+	first := instantOf(x.put("example.com", "_acme-challenge.b", "TXT", "b"))
+	last := instantOf(x.put("example.com", "_acme-challenge", "TXT", "a"))
 	x.put("example.com", "_acme-challenge.c", "A", "192.0.2.1")
 	_, token := x.addToken(admin, auth.NewToken{Name: "acme", Scope: auth.Scope{Role: auth.Editor, AllZones: true, ACMEOnly: true, ACMEName: mustName("other.example.com")}})
 	_, below := x.addToken(admin, auth.NewToken{Name: "below", Scope: auth.Scope{Role: auth.Editor, AllZones: true, ACMEOnly: true, ACMEName: mustName("b.example.com")}})
@@ -246,9 +246,12 @@ func TestStaleChallenges(t *testing.T) {
 	if got := stale(call{session: admin}); got != "[]" {
 		t.Errorf("new ones: %s", got)
 	}
-	now := x.clock
-	x.now = func() time.Time { return now.Add(25 * time.Hour) }
 	x.rate = newRateLimiter(func() time.Time { return x.clock })
+	x.now = func() time.Time { return first.Add(24 * time.Hour) }
+	if got := stale(call{session: admin}); got != "[]" {
+		t.Errorf("a day later, and not more: %s", got)
+	}
+	x.now = func() time.Time { return last.Add(24*time.Hour + time.Millisecond) }
 	// The sessions and the tokens have the clock of package auth.
 	if got := stale(call{session: admin}); got != "[_acme-challenge _acme-challenge.b]" {
 		t.Errorf("a day later: %s", got)
@@ -259,6 +262,7 @@ func TestStaleChallenges(t *testing.T) {
 	if got := stale(call{token: below}); got != "[_acme-challenge.b]" {
 		t.Errorf("of a token for one name: %s", got)
 	}
+	x.now = func() time.Time { return last.Add(48 * time.Hour) }
 	items := make([]store.EditItem, 0, 150)
 	for i := range 150 {
 		zone := mustName("example.com")
@@ -268,7 +272,7 @@ func TestStaleChallenges(t *testing.T) {
 	}
 	must[store.Result](t)(x.store.Store.Commit(t.Context(), x.Auth.Operator().Edit(items...)))
 	list := arrayOf(x.do(call{method: get, path: "/zones", session: admin}).want(200, "").items()[0]["stale_challenges"])
-	if len(list) != maxStale || list[99] != "_acme-challenge.n097" {
+	if len(list) != 100 || list[99] != "_acme-challenge.n097" {
 		t.Errorf("%d of many: %v", len(list), list[len(list)-1])
 	}
 }
