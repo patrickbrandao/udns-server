@@ -14,8 +14,10 @@ import (
 )
 
 var (
-	everyAction = []Action{SeeZone, ReadRecords, EditRecords, ManageTSIGKeys, ManageZone, CreateZone, ManageServer, OwnAccount}
+	everyAction = []Action{SeeZone, ReadRecords, EditRecords, ManageTSIGKeys, ManageZone, CreateZone, ManageServer, ManageAccounts, OwnAccount}
 	zoneActions = []Action{SeeZone, ReadRecords, EditRecords, ManageTSIGKeys, ManageZone}
+	// sessionActions are the ones that no token and no key takes (D-0053).
+	sessionActions = []Action{ManageTSIGKeys, ManageAccounts, OwnAccount}
 )
 
 // The table of specs/010, for each way to get in. An account has the role in the zone a, and nothing in
@@ -25,7 +27,7 @@ func TestRoles(t *testing.T) {
 	x.addZone(zoneA, zoneB)
 	ctx := t.Context()
 	allowed := map[string][]Action{
-		"admin":  {SeeZone, ReadRecords, EditRecords, ManageTSIGKeys, ManageZone, CreateZone, ManageServer, OwnAccount},
+		"admin":  everyAction,
 		"editor": {SeeZone, ReadRecords, EditRecords, ManageTSIGKeys, OwnAccount},
 		"viewer": {SeeZone, ReadRecords, OwnAccount},
 		"nobody": {OwnAccount},
@@ -49,10 +51,10 @@ func TestRoles(t *testing.T) {
 					want := error(nil)
 					ofZone := slices.Contains(zoneActions, action)
 					switch {
-					case action == OwnAccount && way != "session", !ofZone && !slices.Contains(actions, action):
-						want = ErrForbidden
 					case ofZone && name != "admin" && (zone != zoneA || name == "nobody"):
 						want = ErrNotFound
+					case way != "session" && slices.Contains(sessionActions, action), !ofZone && !slices.Contains(actions, action):
+						want = ErrForbidden
 					case ofZone && !slices.Contains(actions, action):
 						want = ErrForbidden
 					}
@@ -165,7 +167,7 @@ func TestACMEScope(t *testing.T) {
 	for name, want := range map[string]error{"_acme-challenge.www.a.example.": nil, "_acme-challenge.a.example.": ErrForbidden, "_acme-challenge.x.www.a.example.": ErrForbidden} {
 		wantError(t, whole.Check(ctx, Request{Action: EditRecords, Zone: zoneA, Name: mustName(name), Type: dns.TypeTXT}), want)
 	}
-	for _, action := range []Action{ManageTSIGKeys, ManageZone, CreateZone, ManageServer, OwnAccount} {
+	for _, action := range []Action{ManageTSIGKeys, ManageZone, CreateZone, ManageServer, ManageAccounts, OwnAccount} {
 		wantError(t, anywhere.Check(ctx, Request{Action: action, Zone: zoneA}), ErrForbidden)
 	}
 	if err := anywhere.Check(ctx, Request{Action: SeeZone, Zone: zoneA}); err != nil {
@@ -257,7 +259,7 @@ func TestGeneratedTokens(t *testing.T) {
 						}
 						inList := slices.Contains(m.scope.Zones, zone)
 						switch action {
-						case OwnAccount:
+						case OwnAccount, ManageAccounts, ManageTSIGKeys:
 							bad = "only a session may"
 						case ManageServer:
 							if m.scope.Role != Administrator || !m.scope.AllZones || m.scope.ACMEOnly {

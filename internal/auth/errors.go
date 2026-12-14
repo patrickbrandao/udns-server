@@ -38,6 +38,7 @@ var (
 	ErrPasswordCommon = rules.ErrPasswordCommon
 	ErrPasswordSame   = errors.New("choose a password different from the current one")
 	ErrPasswordWrong  = errors.New("the current password is wrong")
+	ErrPasswordOwn    = errors.New("change your own password in your account, with the current one")
 	ErrAccountName    = rules.ErrAccountName
 	ErrTokenName      = fmt.Errorf("a name has from 1 to %d visible characters", maxTokenName)
 	ErrEmail          = errors.New("this is not an e-mail address")

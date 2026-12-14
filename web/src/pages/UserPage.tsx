@@ -338,15 +338,15 @@ function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
         }}
       />
       <div className="row">
-        <Button
-          onPress={() => {
-            setResetting(true);
-          }}
-        >
-          Reset password…
-        </Button>
         {!self && (
           <>
+            <Button
+              onPress={() => {
+                setResetting(true);
+              }}
+            >
+              Reset password…
+            </Button>
             <Button isPending={toggle.pending} onPress={toggle.run}>
               {user.active ? "Deactivate" : "Activate"}
             </Button>
@@ -361,7 +361,16 @@ function Danger({ user, resource }: { user: User; resource: Resource<User> }) {
           </>
         )}
       </div>
-      {self && <p className="muted">You cannot deactivate or delete the account you are using.</p>}
+      {self && (
+        <p className="muted">
+          You cannot deactivate or delete the account you are using. Its password takes the current
+          one:{" "}
+          <Link to="/password" state={{ from: "/account" }}>
+            change it here
+          </Link>
+          .
+        </p>
+      )}
       {resetting && (
         <ResetDialog
           user={user}

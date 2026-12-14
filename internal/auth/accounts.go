@@ -24,17 +24,22 @@ const (
 	maxTokenName = 64
 )
 
-// administer returns the accounts as they are now, if the caller may administer them.
-func (m *Manager) administer(ctx context.Context, c *Caller) (*directory, error) {
-	if err := c.Check(ctx, Request{Action: ManageServer}); err != nil {
+// administer returns the accounts as they are now, if the caller may read them, with ManageServer, or change them, with
+// ManageAccounts.
+func (m *Manager) administer(ctx context.Context, c *Caller, action Action) (*directory, error) {
+	g, d, err := c.resolve(ctx)
+	if err == nil {
+		err = g.check(Request{Action: action})
+	}
+	if err != nil {
 		return nil, err
 	}
-	return m.reader.get(ctx)
+	return d, nil
 }
 
 // Accounts returns all the accounts, by name.
 func (m *Manager) Accounts(ctx context.Context, c *Caller) ([]Account, error) {
-	d, err := m.administer(ctx, c)
+	d, err := m.administer(ctx, c, ManageServer)
 	if err != nil {
 		return nil, err
 	}
@@ -48,15 +53,15 @@ func (m *Manager) Accounts(ctx context.Context, c *Caller) ([]Account, error) {
 
 // Account returns an account, or ErrNotFound.
 func (m *Manager) Account(ctx context.Context, c *Caller, name string) (Account, error) {
-	a, err := m.account(ctx, c, name)
+	a, err := m.account(ctx, c, ManageServer, name)
 	if err != nil {
 		return Account{}, err
 	}
 	return a.public(), nil
 }
 
-func (m *Manager) account(ctx context.Context, c *Caller, name string) (*account, error) {
-	d, err := m.administer(ctx, c)
+func (m *Manager) account(ctx context.Context, c *Caller, action Action, name string) (*account, error) {
+	d, err := m.administer(ctx, c, action)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +94,7 @@ type NewAccount struct {
 // CreateAccount creates an account, active and without permissions.
 func (m *Manager) CreateAccount(ctx context.Context, c *Caller, n NewAccount) (Account, error) {
 	n.Name = rules.Fold(n.Name)
-	if _, err := m.administer(ctx, c); err != nil {
+	if _, err := m.administer(ctx, c, ManageAccounts); err != nil {
 		return Account{}, err
 	}
 	v, err := m.newAccount(ctx, n)
@@ -98,7 +103,7 @@ func (m *Manager) CreateAccount(ctx context.Context, c *Caller, n NewAccount) (A
 	}
 	m.writes.Lock()
 	defer m.writes.Unlock()
-	d, err := m.administer(ctx, c)
+	d, err := m.administer(ctx, c, ManageAccounts)
 	if err != nil {
 		return Account{}, err
 	}
@@ -134,14 +139,14 @@ func (m *Manager) create(ctx context.Context, c *Caller, d *directory, n NewAcco
 	}
 	a := &account{Account: Account{Name: n.Name, Email: n.Email, Administrator: n.Administrator, Active: true,
 		MustChangePassword: true, Created: m.now().UTC().Truncate(time.Millisecond)}, epoch: newEpoch(), password: config.NewSecret(v.encode())}
-	return m.write(ctx, c, a, true)
+	return m.write(ctx, c.Edit, a, true)
 }
 
 func newEpoch() string { return hex.EncodeToString(random(16)) }
 
-// write writes an account that was changed, or is new, over the version that it has. Who calls it
-// holds writes.
-func (m *Manager) write(ctx context.Context, c *Caller, a *account, private bool) (Account, error) {
+// write writes an account that was changed, or is new, over the version that it has. edit is Caller.Edit, or says in another
+// way who may do it. Who calls it holds writes.
+func (m *Manager) write(ctx context.Context, edit func(...store.EditItem) store.Edit, a *account, private bool) (Account, error) {
 	item := store.EditItem{Key: accountKey(a.Name), Base: a.Version}
 	data, err := encode(a.data, accountData{Administrator: a.Administrator, Active: a.Active, MustChangePassword: a.MustChangePassword,
 		CreatedAt: a.Created, Epoch: a.epoch})
@@ -154,7 +159,7 @@ func (m *Manager) write(ctx context.Context, c *Caller, a *account, private bool
 			return Account{}, err
 		}
 	}
-	result, err := m.store.Commit(ctx, c.Edit(item))
+	result, err := m.store.Commit(ctx, edit(item))
 	if err != nil {
 		return Account{}, err
 	}
@@ -178,14 +183,15 @@ type AccountChange struct {
 	Administrator *bool
 	Active        *bool
 	// Password has to be changed on the next access, and ends all the sessions of the account, and so
-	// does a false Active. The tokens of the account stay, and do not count while it is not active.
+	// does a false Active. The tokens of the account stay, and do not count while it is not active. Nobody gives one to
+	// the own account: that takes the current password, with ChangePassword.
 	Password *config.Secret
 }
 
 // UpdateAccount changes an account that was read in the version base. Otherwise, the error is
 // *store.ConflictError, with the current version and not the value.
 func (m *Manager) UpdateAccount(ctx context.Context, c *Caller, name string, base store.Version, change AccountChange) (Account, error) {
-	a, err := m.account(ctx, c, name)
+	a, err := m.account(ctx, c, ManageAccounts, name)
 	if err != nil {
 		return Account{}, err
 	}
@@ -196,6 +202,9 @@ func (m *Manager) UpdateAccount(ctx context.Context, c *Caller, name string, bas
 	}
 	var v *verifier
 	if change.Password != nil {
+		if a.Name == c.author {
+			return Account{}, field("password", ErrPasswordOwn)
+		}
 		if v, err = m.newVerifier(ctx, "password", a.Name, *change.Password); err != nil {
 			return Account{}, err
 		}
@@ -203,7 +212,7 @@ func (m *Manager) UpdateAccount(ctx context.Context, c *Caller, name string, bas
 
 	m.writes.Lock()
 	defer m.writes.Unlock()
-	d, err := m.administer(ctx, c)
+	d, err := m.administer(ctx, c, ManageAccounts)
 	if err != nil {
 		return Account{}, err
 	}
@@ -237,7 +246,7 @@ func (m *Manager) UpdateAccount(ctx context.Context, c *Caller, name string, bas
 	}
 	// Without a new password, a private part that has not arrived is not replaced: the store refuses
 	// the edit (store.ErrPrivateMissing).
-	return m.write(ctx, c, &after, v != nil || change.Email != nil && !before.missing)
+	return m.write(ctx, c.Edit, &after, v != nil || change.Email != nil && !before.missing)
 }
 
 // DeleteAccount deletes an account that was read in the version base, with its permissions, its tokens
@@ -245,7 +254,7 @@ func (m *Manager) UpdateAccount(ctx context.Context, c *Caller, name string, bas
 func (m *Manager) DeleteAccount(ctx context.Context, c *Caller, name string, base store.Version) error {
 	m.writes.Lock()
 	defer m.writes.Unlock()
-	d, err := m.administer(ctx, c)
+	d, err := m.administer(ctx, c, ManageAccounts)
 	if err != nil {
 		return err
 	}
@@ -274,14 +283,21 @@ func (m *Manager) ChangePassword(ctx context.Context, value config.Secret, addre
 	if err := field("password", checkPassword(c.author, password)); err != nil {
 		return Account{}, err
 	}
-	checked, err := m.checkPassword(ctx, c.author, current, address)
-	var wrong *LoginError
+	// The place in the queue is of the account until the second hash is made too.
+	attempt, err := m.limiter.begin(c.author, address)
+	if err != nil {
+		return Account{}, err
+	}
+	failed := false
+	defer func() { attempt.end(failed) }()
+	checked, err := m.match(ctx, c.author, current)
+	failed = isWrong(err)
 	switch {
-	case errors.As(err, &wrong):
-		return Account{}, field("current", wrong)
+	case failed:
+		return Account{}, field("current", err)
 	case err != nil:
 		return Account{}, err
-	case password.Equal(current):
+	case samePassword(password, current):
 		return Account{}, field("password", ErrPasswordSame)
 	}
 	v, err := m.newVerifier(ctx, "password", c.author, password)
@@ -291,22 +307,31 @@ func (m *Manager) ChangePassword(ctx context.Context, value config.Secret, addre
 
 	m.writes.Lock()
 	defer m.writes.Unlock()
-	d, err := m.reader.get(ctx)
+	// own returns the account while the password checked is the current one. A temporary one is no reason to refuse.
+	own := func(ctx context.Context) (*account, error) {
+		g, err := c.grant(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if g.account.epoch != checked.epoch {
+			return nil, ErrUnauthenticated
+		}
+		return g.account, nil
+	}
+	before, err := own(ctx)
 	if err != nil {
 		return Account{}, err
 	}
-	g, err := c.resolve(d)
-	if err != nil {
-		return Account{}, err
-	}
-	if g.account.epoch != checked.epoch {
-		return Account{}, ErrUnauthenticated // the password checked is not the current one any more
-	}
-	after := *g.account
+	after := *before
 	after.password, after.MustChangePassword, after.epoch = config.NewSecret(v.encode()), false, newEpoch()
 	// The session goes on in the new epoch, whatever comes with it before Commit returns.
 	m.moveSession(value, func(s *session) { s.next = after.epoch })
-	changed, err := m.write(ctx, c, &after, true)
+	changed, err := m.write(ctx, func(items ...store.EditItem) store.Edit {
+		return store.Edit{Author: c.author, Source: c.source, Items: items, Allowed: func(ctx context.Context) error {
+			_, err := own(ctx)
+			return err
+		}}
+	}, &after, true)
 	m.moveSession(value, func(s *session) {
 		if err == nil {
 			s.epoch = s.next
@@ -328,7 +353,7 @@ func (m *Manager) moveSession(value config.Secret, move func(*session)) {
 // ends its sessions. It is for who lost the access (specs/010). It does not make the account active, nor an
 // administrator: the account returned says what it is.
 func (m *Manager) ResetPassword(ctx context.Context, c *Caller, name string) (config.Secret, Account, error) {
-	a, err := m.account(ctx, c, name)
+	a, err := m.account(ctx, c, ManageAccounts, name)
 	if err != nil {
 		return config.Secret{}, Account{}, err
 	}
@@ -372,7 +397,7 @@ func (m *Manager) CreateFirstAdministrator(ctx context.Context, username string,
 
 // Permissions returns the permissions of an account, in the canonical order of the names of the zones.
 func (m *Manager) Permissions(ctx context.Context, c *Caller, name string) ([]Permission, error) {
-	a, err := m.account(ctx, c, name)
+	a, err := m.account(ctx, c, ManageServer, name)
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +420,7 @@ func (m *Manager) SetPermission(ctx context.Context, c *Caller, name string, zon
 	if err != nil {
 		return Permission{}, err
 	}
-	a, err := m.account(ctx, c, name)
+	a, err := m.account(ctx, c, ManageAccounts, name)
 	if err != nil {
 		return Permission{}, err
 	}
@@ -411,7 +436,7 @@ func (m *Manager) SetPermission(ctx context.Context, c *Caller, name string, zon
 
 // DeletePermission takes from an account the permission that it has in a zone, read in the version base.
 func (m *Manager) DeletePermission(ctx context.Context, c *Caller, name string, zone dns.Name, base store.Version) error {
-	a, err := m.account(ctx, c, name)
+	a, err := m.account(ctx, c, ManageAccounts, name)
 	if err != nil {
 		return err
 	}
@@ -430,11 +455,7 @@ func (m *Manager) remove(ctx context.Context, c *Caller, k store.Key, base store
 
 // own returns the account of a session and the accounts as they are now.
 func (m *Manager) own(ctx context.Context, c *Caller) (*account, *directory, error) {
-	d, err := m.reader.get(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	g, err := c.resolve(d)
+	g, d, err := c.resolve(ctx)
 	if err == nil {
 		err = g.check(Request{Action: OwnAccount})
 	}

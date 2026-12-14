@@ -129,7 +129,11 @@ const declaredMemory = 64 << 20
 // and what does not fit in the queue is refused at once.
 func TestMemoryOfLogins(t *testing.T) {
 	x := newTester(t)
-	x.addAccount("ana", true)
+	names := make([]string, 2*queueSize/accountRunning) // one alone does not fill the queue
+	for i := range names {
+		names[i] = fmt.Sprint("ana", i)
+		x.addAccount(names[i], true)
+	}
 	running, most := 0, 0
 	x.derive = func(password, salt []byte, p params) []byte {
 		running++ // without a lock: the race detector would see two at a time
@@ -138,9 +142,11 @@ func TestMemoryOfLogins(t *testing.T) {
 		return argon2id(password, salt, p)
 	}
 	hash := newVerifier(argon2id, secret(testPassword)).encode()
-	a := must[store.Item](t)(x.store.Item(t.Context(), accountKey("ana")))
-	must[store.Result](t)(x.store.Commit(t.Context(), x.Operator().Edit(store.EditItem{Key: a.Key, Base: a.Version, Value: a.Value,
-		Private: must[[]byte](t)(encode(nil, accountPrivate{Password: hash}))})))
+	for _, name := range names {
+		a := must[store.Item](t)(x.store.Item(t.Context(), accountKey(name)))
+		must[store.Result](t)(x.store.Commit(t.Context(), x.Operator().Edit(store.EditItem{Key: a.Key, Base: a.Version, Value: a.Value,
+			Private: must[[]byte](t)(encode(nil, accountPrivate{Password: hash}))})))
+	}
 
 	var stats runtime.MemStats
 	inUse := func() uint64 {
@@ -168,7 +174,7 @@ func TestMemoryOfLogins(t *testing.T) {
 	for i := range results {
 		wait.Go(func() {
 			<-start
-			_, results[i] = x.Login(t.Context(), "ana", secret(testPassword), client(i))
+			_, results[i] = x.Login(t.Context(), names[i%len(names)], secret(testPassword), client(i))
 		})
 	}
 	begin := time.Now()

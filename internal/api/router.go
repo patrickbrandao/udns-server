@@ -43,6 +43,7 @@ type credentials uint8
 const (
 	// sessionOrToken: a token restricted to ACME challenges is not accepted.
 	sessionOrToken credentials = iota
+	// sessionOnly: also what changes who has access, so that a token that leaks leaves nothing behind (D-0053).
 	sessionOnly
 	// anyCredential: also a token restricted to ACME challenges. The handler checks each set of records.
 	anyCredential
@@ -356,8 +357,11 @@ func (a *API) authorize(r *request) error {
 	if r.identity.Session && r.identity.Account.MustChangePassword && !t.temporary {
 		return auth.ErrPasswordChange
 	}
-	if t.credentials == sessionOnly && !r.identity.Session || t.credentials != anyCredential && r.identity.ACMEOnly {
-		return newProblem("credential_not_accepted", "This needs a session, or a token without restriction to ACME challenges.")
+	switch {
+	case t.credentials == sessionOnly && !r.identity.Session:
+		return newProblem("credential_not_accepted", "No token does this. Sign in, and use the session.")
+	case t.credentials == sessionOrToken && r.identity.ACMEOnly:
+		return newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
 	}
 	if t.ofZone() {
 		return a.findZone(r)

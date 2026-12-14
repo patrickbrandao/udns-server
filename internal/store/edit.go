@@ -15,6 +15,20 @@ type Edit struct {
 	Author string // the account, or what acted for it
 	Source Source
 	Items  []EditItem
+	// Allowed, if there is one, says whether who asks may still make the edit: see permitted.
+	Allowed func(context.Context) error `json:"-"`
+}
+
+// permitted calls the function Allowed of who asks for a change, which refuses it with its own error. It is called in the turn
+// of the change to be written, before anything is compared or read for it: everything that was confirmed before is in the
+// database, and was announced to the subscriptions, and nothing else is written until the change is. So a permission that is
+// taken away is either gone for this change, or was there when it was made. The function may read the store, and not write:
+// it would wait for itself. What this server does by itself has no such function, nor do the batches of Apply.
+func permitted(ctx context.Context, allowed func(context.Context) error) error {
+	if allowed == nil {
+		return nil
+	}
+	return allowed(ctx)
 }
 
 // EditItem asks for a new value of an item, or for its deletion.
@@ -61,6 +75,7 @@ func (e *ConflictError) Error() string {
 //   - *InvalidError: the edit has something wrong, by item and field;
 //   - ErrCommitUnknown: the edit may be there, whole, after the server restarts. Whoever asked
 //     for it must be told;
+//   - the one of Edit.Allowed, before all the ones of the items;
 //   - ErrNotSigned: the Signer failed for a zone that was signed until now; see SetSigner;
 //   - any other, such as ErrFull, ErrWritesStopped, ErrClock and ErrIdentity: the edit is right and
 //     could not be written.
@@ -73,14 +88,14 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 	if err := e.check(); err != nil {
 		return Result{}, err
 	}
-	return s.edit(ctx, e.Author, e.Source, false, func(*editor) ([]EditItem, error) { return e.Items, nil })
+	return s.edit(ctx, e.Author, e.Source, false, func(*editor) ([]EditItem, error) { return e.Items, permitted(ctx, e.Allowed) })
 }
 
 // Preview does the same as Commit and then undoes it: nothing is written, and no zone is signed. It returns
 // what Commit would change and, in Result.Problems, what it would be refused for, instead of an
 // *InvalidError. The other errors are the ones of Commit, also *ConflictError. Result.BatchInfo is zero.
 func (s *Store) Preview(ctx context.Context, e Edit) (Result, error) {
-	return s.edit(ctx, e.Author, e.Source, true, func(*editor) ([]EditItem, error) { return e.Items, nil })
+	return s.edit(ctx, e.Author, e.Source, true, func(*editor) ([]EditItem, error) { return e.Items, permitted(ctx, e.Allowed) })
 }
 
 // edit makes a batch with the items that the function returns, which sees the database as the batch will find

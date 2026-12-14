@@ -68,6 +68,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Local verification: `image-test` compares the files that the tests saw with the ones of the working tree, since Docker
   could keep a file of another one, and can run more than once at the same time in one working tree.
 
+### Security
+
+- The permission is checked again when a change is written. Before, a change that was waiting when the account was
+  deactivated, or lost its role, its session or its token, still went in.
+- A token, of any role, no longer creates, changes or deletes accounts and permissions, nor resets passwords: that takes a
+  session. The contract says the same of TSIG keys. A token that leaked could leave an administrator behind.
+- An administrator changes the own password only with the current one, and not in the page of the account, so that a session
+  left open does not give the account away.
+- One account takes at most 8 of the 32 places of the queue of logins. Before, anybody with an account could fill it from 7
+  networks, and keep everybody else out.
+- A request made at the same time as a change of the own password no longer ends the session that made the change.
+- User names and passwords are the same whether the keyboard writes an accent as a part of the letter or apart from it. An
+  account whose name, or password, was typed with the accents apart before this version has to be created again, or to get
+  another password.
+- A token needs a name that can be seen: the blank pattern of Braille is not one.
+
 ## [0.0.2] - 2026-12-14
 
 ### Added

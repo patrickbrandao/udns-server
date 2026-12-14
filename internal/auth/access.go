@@ -82,16 +82,18 @@ const (
 	ReadRecords
 	// EditRecords: also restoring. Editor.
 	EditRecords
-	// ManageTSIGKeys: the TSIG keys of the zone. Editor.
+	// ManageTSIGKeys: creating and deleting TSIG keys of the zone. Editor, and only with a session: see ManageAccounts.
 	ManageTSIGKeys
 	// ManageZone: deleting it, DNSSEC and query log. Administrator.
 	ManageZone
 	// CreateZone is apart because who may not is told so, and not that the zone does not exist.
 	CreateZone
-	// ManageServer: accounts, permissions, servers, audit and all that is of no zone. Administrator.
+	// ManageServer: reading the accounts and their permissions, and all that is of no zone. Administrator.
 	ManageServer
-	// OwnAccount: the password and the tokens of the account itself. Only with a session: a token
-	// that leaks must not be good to make others, which would outlive it.
+	// ManageAccounts: creating, changing and deleting accounts and permissions. Administrator, and only with a session:
+	// a token that leaks must not be good for anything that outlives it (D-0053). The command line may too.
+	ManageAccounts
+	// OwnAccount: the password and the tokens of the account itself. Only with a session, for the same reason.
 	OwnAccount
 )
 
@@ -103,6 +105,8 @@ type Request struct {
 	// request is for the whole zone. An edit of several sets takes a request for each.
 	Name dns.Name
 	Type dns.Type
+	// Account says whose token it is, in OwnAccount. "" is the one of the caller.
+	Account string
 }
 
 // grant is what a Caller has when it asks for something.
@@ -110,6 +114,8 @@ type grant struct {
 	account *account
 	scope   Scope
 	session bool // signed in with the password
+	// operator: the command line, which is of no account.
+	operator bool
 }
 
 // role returns what the grant gives in a zone.
@@ -130,13 +136,17 @@ func (g *grant) check(r Request) error {
 	}
 	role := g.role(r.Zone)
 	need := Administrator
+	person := g.session || g.operator // and not a token or a key
 	switch r.Action {
 	case OwnAccount:
-		if !g.session {
+		if g.operator && r.Account != "" || g.session && (r.Account == "" || r.Account == g.account.Name) {
+			return nil
+		}
+		return ErrForbidden
+	case ManageServer, ManageAccounts:
+		if r.Action == ManageAccounts && !person {
 			return ErrForbidden
 		}
-		return nil
-	case ManageServer:
 		if !g.account.Administrator || g.scope.Role != Administrator || !g.scope.AllZones || g.scope.ACMEOnly {
 			return ErrForbidden
 		}
@@ -158,7 +168,7 @@ func (g *grant) check(r Request) error {
 	case role.rank() == 0:
 		return ErrNotFound
 	case role.rank() < need.rank(), records && !g.scope.hasRecords(r.Name, r.Type),
-		!records && r.Action != SeeZone && g.scope.ACMEOnly:
+		!records && r.Action != SeeZone && g.scope.ACMEOnly, r.Action == ManageTSIGKeys && !person:
 		return ErrForbidden
 	}
 	return nil
@@ -170,19 +180,16 @@ type Caller struct {
 	manager *Manager
 	source  store.Source
 	author  string
-	// resolve returns what the caller has now, or ErrUnauthenticated.
-	resolve func(*directory) (*grant, error)
+	// resolve returns what the caller has now, with the accounts that say it, or ErrUnauthenticated.
+	resolve func(context.Context) (*grant, *directory, error)
 }
 
 func (c *Caller) grant(ctx context.Context) (*grant, error) {
-	d, err := c.manager.reader.get(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return c.resolve(d)
+	g, _, err := c.resolve(ctx)
+	return g, err
 }
 
-// Check returns nil if the caller may do what it asks for. The errors:
+// Check returns nil if the caller may do everything that it asks for, which is at least one thing. The errors:
 //
 //   - ErrUnauthenticated: the session ended, the token expired or was deleted, the account is gone or is
 //     not active;
@@ -192,13 +199,22 @@ func (c *Caller) grant(ctx context.Context) (*grant, error) {
 //   - ErrForbidden: the caller may know of the zone, and not do this;
 //   - any other: the accounts could not be read.
 //
-// It has to be called right before what it allows is done, and for each set of records of a change.
-func (c *Caller) Check(ctx context.Context, r Request) error {
+// It has to be called right before what it allows is done, and with each set of records of a change. A change is checked
+// again in its turn to be written: see Edit.
+func (c *Caller) Check(ctx context.Context, requests ...Request) error {
 	g, err := c.grant(ctx)
 	if err != nil {
 		return err
 	}
-	return g.check(r)
+	if len(requests) == 0 {
+		return ErrForbidden
+	}
+	for _, r := range requests {
+		if err := g.check(r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Role returns the role of the caller in a zone, or "" if it may not know that the zone exists.
@@ -243,8 +259,39 @@ func (c *Caller) Identity(ctx context.Context) (Identity, error) {
 	return Identity{Account: g.account.public(), Session: g.session, ACMEOnly: g.scope.ACMEOnly}, nil
 }
 
-// Edit returns an edit of the store with the author and the source of the caller. It does not check
-// what the caller may do.
+// Edit returns an edit of the store with the author and the source of the caller. The store asks in its turn to write,
+// when nobody else changes anything, whether the caller may make each change (see requestOf): who lost the permission while
+// it waited gets the error of Check, and nothing is written.
 func (c *Caller) Edit(items ...store.EditItem) store.Edit {
-	return store.Edit{Author: c.author, Source: c.source, Items: items}
+	requests := make([]Request, len(items))
+	for i, item := range items {
+		requests[i] = requestOf(item)
+	}
+	return store.Edit{Author: c.author, Source: c.source, Items: items,
+		Allowed: func(ctx context.Context) error { return c.Check(ctx, requests...) }}
+}
+
+// requestOf returns what who changes an item asks for. A kind that is not here is of no caller.
+func requestOf(item store.EditItem) Request {
+	k := item.Key
+	switch k.Kind {
+	case store.KindRRset:
+		return Request{Action: EditRecords, Zone: k.Zone, Name: k.Name, Type: k.Type}
+	case store.KindZone:
+		if item.Base.IsZero() && !item.Value.IsZero() {
+			return Request{Action: CreateZone, Zone: k.Zone}
+		}
+		return Request{Action: ManageZone, Zone: k.Zone}
+	case store.KindDNSSEC, store.KindDNSSECKey:
+		return Request{Action: ManageZone, Zone: k.Zone}
+	case store.KindTSIGKey:
+		return Request{Action: ManageTSIGKeys, Zone: k.Zone}
+	case store.KindAccount, store.KindPermission:
+		return Request{Action: ManageAccounts}
+	case store.KindToken:
+		return Request{Action: OwnAccount, Account: k.Account}
+	case store.KindServer:
+		return Request{Action: ManageServer}
+	}
+	return Request{}
 }

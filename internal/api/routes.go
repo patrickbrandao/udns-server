@@ -46,13 +46,14 @@ func (a *API) allRoutes() []route {
 		{method: del, path: "/tokens/{token}", credentials: sessionOnly, version: needsVersion, handle: a.deleteToken},
 
 		{method: get, path: "/users", role: admin, query: pageQuery, handle: a.listUsers},
-		{method: post, path: "/users", role: admin, body: maxBody, handle: a.createUser},
+		{method: post, path: "/users", role: admin, credentials: sessionOnly, body: maxBody, handle: a.createUser},
 		{method: get, path: "/users/{user}", role: admin, handle: a.getUser},
-		{method: patch, path: "/users/{user}", role: admin, version: needsVersion, body: maxBody, handle: a.updateUser},
-		{method: del, path: "/users/{user}", role: admin, version: needsVersion, handle: a.deleteUser},
+		{method: patch, path: "/users/{user}", role: admin, credentials: sessionOnly, version: needsVersion, body: maxBody, handle: a.updateUser},
+		{method: del, path: "/users/{user}", role: admin, credentials: sessionOnly, version: needsVersion, handle: a.deleteUser},
 		{method: get, path: "/users/{user}/permissions", role: admin, query: pageQuery, handle: a.listPermissions},
-		{method: put, path: "/users/{user}/permissions/{zone}", role: admin, version: versionOrNew, body: maxBody, handle: a.putPermission},
-		{method: del, path: "/users/{user}/permissions/{zone}", role: admin, version: needsVersion, handle: a.deletePermission},
+		{method: put, path: "/users/{user}/permissions/{zone}", role: admin, credentials: sessionOnly, version: versionOrNew,
+			body: maxBody, handle: a.putPermission},
+		{method: del, path: "/users/{user}/permissions/{zone}", role: admin, credentials: sessionOnly, version: needsVersion, handle: a.deletePermission},
 	}
 	for i := range routes {
 		routes[i].segments = strings.Split(routes[i].path[1:], "/")

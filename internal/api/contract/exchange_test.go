@@ -74,7 +74,9 @@ func TestRefusal(t *testing.T) {
 		{"deleteZone", session(None), "404 not_found"}, {"deleteZone", session(Editor), "403 forbidden"},
 		{"deleteZone", session(Administrator), ""},
 		{"createZones", session(None), "403 forbidden"}, {"createZones", session(Administrator), ""},
-		{"putPermission", session(None), "403 forbidden"}, {"putPermission", token(Administrator), ""},
+		{"putPermission", session(None), "403 forbidden"}, {"putPermission", session(Administrator), ""},
+		{"putPermission", token(Administrator), "403 credential_not_accepted"}, {"listPermissions", token(Administrator), ""},
+		{"deleteTsigKey", token(Editor), "403 credential_not_accepted"}, {"listTsigKeys", token(Editor), ""},
 	} {
 		status, code := find(t, c, r.id).Refusal(r.actor)
 		got := ""

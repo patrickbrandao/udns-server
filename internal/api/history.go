@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -196,7 +197,7 @@ func (a *API) restoreZone(r *request) (reply, error) {
 		return reply{}, err
 	}
 	by := r.caller.Edit()
-	target := store.Restore{Author: by.Author, Source: by.Source, Zone: store.ZoneKey(r.zone), Newest: r.base}
+	target := store.Restore{Author: by.Author, Source: by.Source, Zone: store.ZoneKey(r.zone), Newest: r.base, Allowed: r.mayRestore}
 	target.Scope = store.RestoreScope(f.word("scope", string(store.RestoreSet), string(store.RestoreBatch), string(store.RestoreInstant)))
 	target.Batch = f.version("batch")
 	if target.Scope == store.RestoreSet {
@@ -220,7 +221,7 @@ func (a *API) restoreZone(r *request) (reply, error) {
 	if err := a.visible(r, target.Batch); err != nil {
 		return reply{}, err
 	}
-	if err := r.caller.Check(r, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
+	if err := r.mayRestore(r); err != nil {
 		return reply{}, err
 	}
 	run := a.Store.Restore
@@ -249,6 +250,19 @@ func (a *API) restoreZone(r *request) (reply, error) {
 	}
 	body.ContentVersion = done.Newest.String()
 	return reply{body: body, version: done.Newest}, nil
+}
+
+// mayRestore checks the permission to restore, also in the turn of the restoration to be written. The role has to be at least
+// the one that the request began with: what visible let through depends on it.
+func (r *request) mayRestore(ctx context.Context) error {
+	if err := r.caller.Check(ctx, auth.Request{Action: auth.EditRecords, Zone: r.zone}); err != nil {
+		return err
+	}
+	role, err := r.caller.Role(ctx, r.zone)
+	if err == nil && !role.AtLeast(r.role) {
+		err = auth.ErrForbidden
+	}
+	return err
 }
 
 // restoreWarnings says what a restoration takes away, and what it does not bring back.

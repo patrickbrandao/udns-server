@@ -194,12 +194,15 @@ func (a *API) actOnDNSSEC(r *request) (reply, error) {
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
-	if err := r.caller.Check(r, auth.Request{Action: auth.ManageZone, Zone: r.zone}); err != nil {
+	allowed := func(ctx context.Context) error {
+		return r.caller.Check(ctx, auth.Request{Action: auth.ManageZone, Zone: r.zone})
+	}
+	if err := allowed(r); err != nil {
 		return reply{}, err
 	}
 	by, zone := r.caller.Edit(), store.ZoneKey(r.zone)
 	result, err := a.Signer.Change(r, store.DNSSECChange{Author: by.Author, Source: by.Source, Zone: zone, Base: r.base, Action: action,
-		Denial: denial, DSTTL: dsTTL})
+		Denial: denial, DSTTL: dsTTL, Allowed: allowed})
 	if err != nil {
 		return reply{}, a.dnssecProblem(r, action, err)
 	}

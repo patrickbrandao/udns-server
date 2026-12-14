@@ -831,6 +831,9 @@ function users(ctx: Context, admin: StoredUser, rest: string[]) {
     return nothing;
   }
   if (change.password !== undefined) {
+    if (user === admin) {
+      throw invalid("password", "Change your own password in your account, with the current one.");
+    }
     const problem = passwordProblem(user.username, change.password);
     if (problem !== undefined) throw invalid("password", problem);
     user.password = change.password;

@@ -43,7 +43,8 @@ type failingStore struct {
 	mu            sync.Mutex
 	read, commit  error
 	writesStopped error
-	// onCommit, when not nil, is called before each Commit, once.
+	// onCommit, when not nil, is called once, when somebody else begins to wait for the turn to write, or to rehearse: what
+	// it writes comes before.
 	onCommit func()
 	// afterCommit is called after the next one, once.
 	afterCommit func()
@@ -77,7 +78,8 @@ func (s *failingStore) fails() (read, commit error) {
 	return s.read, s.commit
 }
 
-func (s *failingStore) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
+// wait is the wait for the turn to write.
+func (s *failingStore) wait() {
 	s.mu.Lock()
 	f := s.onCommit
 	s.onCommit = nil
@@ -85,6 +87,15 @@ func (s *failingStore) Commit(ctx context.Context, e store.Edit) (store.Result, 
 	if f != nil {
 		f()
 	}
+}
+
+func (s *failingStore) Preview(ctx context.Context, e store.Edit) (store.Result, error) {
+	s.wait()
+	return s.Store.Preview(ctx, e)
+}
+
+func (s *failingStore) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
+	s.wait()
 	if _, err := s.fails(); err != nil {
 		return store.Result{}, err
 	}
@@ -98,6 +109,9 @@ func (s *failingStore) Commit(ctx context.Context, e store.Edit) (store.Result, 
 
 // ChangeDNSSEC is what the Signer calls. It has the hooks of Commit.
 func (s *failingStore) ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (store.Result, error) {
+	if c.Source != store.SourceServer {
+		s.wait()
+	}
 	if _, err := s.fails(); err != nil {
 		return store.Result{}, err
 	}
@@ -110,6 +124,7 @@ func (s *failingStore) ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (
 }
 
 func (s *failingStore) Restore(ctx context.Context, r store.Restore) (store.Restoration, error) {
+	s.wait()
 	if _, err := s.fails(); err != nil {
 		return store.Restoration{}, err
 	}
@@ -117,6 +132,7 @@ func (s *failingStore) Restore(ctx context.Context, r store.Restore) (store.Rest
 }
 
 func (s *failingStore) PreviewRestore(ctx context.Context, r store.Restore) (store.Restoration, error) {
+	s.wait()
 	if f := s.onPreview; f != nil {
 		s.onPreview = nil
 		f()

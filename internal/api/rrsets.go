@@ -440,7 +440,8 @@ func (a *API) deleteRRset(r *request) (reply, error) {
 	return reply{status: http.StatusNoContent}, nil
 }
 
-// edit makes a batch, or only says what it would do. The permission comes just before it, for each set.
+// edit makes a batch, or only says what it would do. The permission comes just before it, for each set, and the store asks for
+// it again in the turn of the batch: see auth.Caller.Edit.
 func (a *API) edit(r *request, items []store.EditItem) (store.Result, error) {
 	for _, item := range items {
 		if err := r.allow(auth.EditRecords, store.SetID{Name: item.Key.Name, Type: item.Key.Type}); err != nil {

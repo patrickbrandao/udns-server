@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/netip"
 	"strings"
 	"sync"
@@ -152,16 +153,23 @@ func (m *Manager) checkPassword(ctx context.Context, name string, password confi
 	if err != nil {
 		return nil, err
 	}
-	failed := false
-	defer func() { attempt.end(failed) }()
+	a, err := m.match(ctx, name, password)
+	attempt.end(isWrong(err))
+	return a, err
+}
 
-	if len(password.Reveal()) > rules.MaxPassword*4 { // in bytes: it is of no account, and would only take time
-		password = config.Secret{}
-	}
+// isWrong reports whether an error is of a wrong name or password, and not of something that kept it from being checked.
+func isWrong(err error) bool {
+	var wrong *LoginError
+	return errors.As(err, &wrong)
+}
+
+// match does the same without counting. Who calls it has an attempt in progress.
+func (m *Manager) match(ctx context.Context, name string, password config.Secret) (*account, error) {
 	var before *account
 	var matches bool
 	var unread error
-	err = m.gate.run(ctx, func() {
+	err := m.gate.run(ctx, func() {
 		var d *directory
 		if d, unread = m.reader.get(ctx); unread != nil {
 			return
@@ -185,7 +193,6 @@ func (m *Manager) checkPassword(ctx context.Context, name string, password confi
 	}
 	a := d.accounts[name]
 	if !matches || a == nil || !a.Active || a.epoch != before.epoch {
-		failed = true
 		e := &LoginError{}
 		if before != nil {
 			e.Account = name
@@ -209,28 +216,30 @@ func (m *Manager) PeekSession(ctx context.Context, value config.Secret) (*Caller
 
 func (m *Manager) session(ctx context.Context, value config.Secret, use bool) (*Caller, error) {
 	key := digestOf(value)
-	d, err := m.reader.get(ctx)
-	if err != nil {
-		return nil, err
-	}
-	resolve := func(d *directory) (*grant, error) {
+	resolve := func(ctx context.Context) (*grant, *directory, error) {
 		m.sessions.mu.Lock()
 		defer m.sessions.mu.Unlock()
 		s := m.sessions.live[key]
 		if s == nil {
-			return nil, ErrUnauthenticated
+			return nil, nil, ErrUnauthenticated
+		}
+		// With the sessions held: accounts read before a change of the password, and compared with the session after it,
+		// would end the session that made the change.
+		d, err := m.reader.get(ctx)
+		if err != nil {
+			return nil, nil, err
 		}
 		a := d.accounts[s.account]
 		if m.over(s, a) {
 			delete(m.sessions.live, key)
-			return nil, ErrUnauthenticated
+			return nil, nil, ErrUnauthenticated
 		}
-		if use {
+		if use { // only now: a caller that is kept does not keep the session alive
 			s.used, use = m.now(), false
 		}
-		return &grant{account: a, scope: Scope{Role: Administrator, AllZones: true}, session: true}, nil
+		return &grant{account: a, scope: Scope{Role: Administrator, AllZones: true}, session: true}, d, nil
 	}
-	g, err := resolve(d)
+	g, _, err := resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -275,18 +284,18 @@ func tokenID(value config.Secret) string {
 // store.SourceMCP. The error is ErrUnauthenticated if the token is not good, for whatever reason.
 func (m *Manager) Token(ctx context.Context, value config.Secret, source store.Source) (*Caller, error) {
 	id, digest := tokenID(value), digestOf(value)
-	d, err := m.reader.get(ctx)
-	if err != nil {
-		return nil, err
-	}
-	resolve := func(d *directory) (*grant, error) {
+	resolve := func(ctx context.Context) (*grant, *directory, error) {
+		d, err := m.reader.get(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
 		t := d.tokens[id]
 		if t == nil || !t.digest.Equal(config.NewSecret(string(digest[:]))) || !t.Expires.IsZero() && !m.now().Before(t.Expires) {
-			return nil, ErrUnauthenticated
+			return nil, nil, ErrUnauthenticated
 		}
 		return grantOf(d, t.account, t.Scope)
 	}
-	g, err := resolve(d)
+	g, d, err := resolve(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -295,18 +304,22 @@ func (m *Manager) Token(ctx context.Context, value config.Secret, source store.S
 }
 
 // grantOf returns what an account has within a scope.
-func grantOf(d *directory, name string, scope Scope) (*grant, error) {
+func grantOf(d *directory, name string, scope Scope) (*grant, *directory, error) {
 	a := d.accounts[name]
 	if a == nil || !a.Active {
-		return nil, ErrUnauthenticated
+		return nil, nil, ErrUnauthenticated
 	}
-	return &grant{account: a, scope: scope}, nil
+	return &grant{account: a, scope: scope}, d, nil
 }
 
 // Key returns the caller of a TSIG key: whoever checked the signature says which account made
 // the key, and its scope, with the zone of the key alone (specs/013).
 func (m *Manager) Key(account string, scope Scope) *Caller {
-	return &Caller{manager: m, source: store.SourceDNSUpdate, author: account, resolve: func(d *directory) (*grant, error) {
+	return &Caller{manager: m, source: store.SourceDNSUpdate, author: account, resolve: func(ctx context.Context) (*grant, *directory, error) {
+		d, err := m.reader.get(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
 		return grantOf(d, account, scope)
 	}}
 }
@@ -318,6 +331,9 @@ func (m *Manager) Operator() *Caller { return m.local(store.SourceCLI, "local op
 // local returns a caller that is of this server and has no account. The names of accounts have no
 // spaces: the history cannot take one for the other.
 func (m *Manager) local(source store.Source, author string) *Caller {
-	g := &grant{account: &account{Account: Account{Administrator: true, Active: true}}, scope: Scope{Role: Administrator, AllZones: true}}
-	return &Caller{manager: m, source: source, author: author, resolve: func(*directory) (*grant, error) { return g, nil }}
+	g := &grant{account: &account{Account: Account{Administrator: true, Active: true}}, scope: Scope{Role: Administrator, AllZones: true}, operator: true}
+	return &Caller{manager: m, source: source, author: author, resolve: func(ctx context.Context) (*grant, *directory, error) {
+		d, err := m.reader.get(ctx)
+		return g, d, err
+	}}
 }

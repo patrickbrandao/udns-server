@@ -47,6 +47,43 @@ type tester struct {
 	lastParams atomic.Pointer[params]
 	lastSize   atomic.Int64
 	changed    chan struct{}
+	waiting    *waitingStore
+}
+
+// waitingStore is the store of a Manager. whileWaiting, when not nil, is called once, when a change begins to wait for its
+// turn to be written: what it writes comes before.
+type waitingStore struct {
+	*store.Store
+	whileWaiting func()
+	// reads counts the lists of items that were read.
+	reads atomic.Int64
+}
+
+func (s *waitingStore) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
+	if f := s.whileWaiting; f != nil {
+		s.whileWaiting = nil
+		f()
+	}
+	return s.Store.Commit(ctx, e)
+}
+
+func (s *waitingStore) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
+	s.reads.Add(1)
+	return s.Store.Items(ctx, q)
+}
+
+// alter changes what the store has of an account, as a batch of another server would: without waiting for the changes that this
+// one is making.
+func (x *tester) alter(name string, change func(*accountData)) {
+	x.t.Helper()
+	item := must[store.Item](x.t)(x.store.Item(x.t.Context(), accountKey(name)))
+	var data accountData
+	if err := json.Unmarshal(item.Value.Data, &data); err != nil {
+		x.t.Fatal(err)
+	}
+	change(&data)
+	must[store.Result](x.t)(x.store.Commit(x.t.Context(), store.Edit{Author: "test", Source: store.SourceCLI, Items: []store.EditItem{
+		{Key: item.Key, Base: item.Version, Value: store.Value{Data: must[[]byte](x.t)(json.Marshal(data))}}}}))
 }
 
 const testPassword = "correct horse battery"
@@ -77,8 +114,8 @@ func newTester(t *testing.T) *tester {
 	if err != nil {
 		t.Fatal(err)
 	}
-	x := &tester{t: t, store: s, clock: &clock{time: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}}
-	x.Manager = newManager(s, Options{}, x.clock.now, func(password, salt []byte, p params) []byte {
+	x := &tester{t: t, store: s, waiting: &waitingStore{Store: s}, clock: &clock{time: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}}
+	x.Manager = newManager(x.waiting, Options{}, x.clock.now, func(password, salt []byte, p params) []byte {
 		x.derived.Add(1)
 		x.lastParams.Store(&p)
 		x.lastSize.Store(int64(len(password)))

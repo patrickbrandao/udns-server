@@ -25,15 +25,22 @@ info:
     every credential are refused with `insecure_connection` over HTTP without encryption, except from the machine of the
     server itself or through a trusted proxy that reports HTTPS.
 
+    **What takes a session.** No token, not even one of an administrator, changes who has access: creating, changing and
+    deleting accounts, permissions and TSIG keys, everything of tokens and the own password. These operations have only
+    `session` in `security`, and a token gets 403 with `credential_not_accepted`. Reading accounts, permissions and
+    TSIG keys takes a token too.
+
     **Permission.** Checked in this order: the encryption (403), the credential (401), the header above, the temporary
     password and the kind of credential (403), whether the account sees the zone (404), and its role (403). A zone that the account, or
-    the token, does not see gets the same answer as one that does not exist. `x-minimum-role` has the least
-    role of each operation:
+    the token, does not see gets the same answer as one that does not exist. A change is checked again in its turn to be
+    written: who lost the permission while it waited gets the same errors, and nothing is written. `x-minimum-role` has
+    the least role of each operation:
 
     - `none`: no credential is needed;
     - `any`: any account;
     - `viewer`, `editor`, `administrator`: in the zone, in a path that starts with `/zones/{zone}`;
-    - `administrator` in any other path: an administrator, and a token of one, with that role and without a list of zones;
+    - `administrator` in any other path: an administrator, and a token of one, with that role and without a list of zones,
+      where `security` has `token`;
     - `viewer` in `GET /zones`: any account, which gets the zones that it sees, maybe none.
 
     **Versions.** Each item has a `version`, an opaque text. A single item also has it in the header `ETag`, in quotes.
@@ -99,7 +106,7 @@ x-problem-codes:
   - code: credential_not_accepted
     status: 403
     done: nothing
-    meaning: The operation needs a session, or the token is restricted to ACME challenges and this is something else.
+    meaning: The operation takes only a session, such as the changes of accounts, permissions, tokens and TSIG keys, or the token is restricted to ACME challenges and this is something else.
   - code: password_change_required
     status: 403
     done: nothing
@@ -1357,7 +1364,7 @@ paths:
       description: |
         The answer has the secret, which is shown only this time. Without an answer, look for the name in the list: if it is
         there, delete that key and create another one.
-      security: [{ session: [] }, { token: [] }]
+      security: [{ session: [] }]
       x-minimum-role: editor
       x-phase: F3
       x-shows-secret: true
@@ -1412,7 +1419,7 @@ paths:
       operationId: deleteTsigKey
       tags: [TSIG keys]
       summary: Delete a TSIG key
-      security: [{ session: [] }, { token: [] }]
+      security: [{ session: [] }]
       x-minimum-role: editor
       x-phase: F3
       parameters:
@@ -1636,7 +1643,7 @@ paths:
       tags: [Accounts]
       summary: Create an account
       description: The password is temporary; whoever signs in with it has to change it first.
-      security: [{ session: [] }, { token: [] }]
+      security: [{ session: [] }]
       x-minimum-role: administrator
       x-phase: F2
       parameters:
@@ -1727,8 +1734,10 @@ paths:
       summary: Change an account, or reset its password
       description: |
         Changes only the members that are sent. A new password is temporary. It, and `active: false`, end the sessions of the
-        account in this server at once, and in the others when the change gets there. The user name does not change.
-      security: [{ session: [] }, { token: [] }]
+        account in this server at once, and in the others when the change gets there. The user name does not change. The
+        password of the own account is not accepted here (`invalid_request`, in `password`): it takes the current one, in
+        `PUT /me/password`.
+      security: [{ session: [] }]
       x-minimum-role: administrator
       x-phase: F2
       parameters:
@@ -1792,7 +1801,7 @@ paths:
       tags: [Accounts]
       summary: Delete an account
       description: With its password, e-mail, tokens, TSIG keys and permissions. The user name stays in the history and in the audit.
-      security: [{ session: [] }, { token: [] }]
+      security: [{ session: [] }]
       x-minimum-role: administrator
       x-phase: F2
       parameters:
@@ -1862,7 +1871,7 @@ paths:
       tags: [Accounts]
       summary: Give a role in a zone
       description: "`If-Match` to change the permission that was read, or `If-None-Match: *` to give a new one."
-      security: [{ session: [] }, { token: [] }]
+      security: [{ session: [] }]
       x-minimum-role: administrator
       x-phase: F2
       parameters:
@@ -1901,7 +1910,7 @@ paths:
       tags: [Accounts]
       summary: Take the role in a zone away
       description: The tokens and the TSIG keys of the account lose the zone at once.
-      security: [{ session: [] }, { token: [] }]
+      security: [{ session: [] }]
       x-minimum-role: administrator
       x-phase: F2
       parameters:

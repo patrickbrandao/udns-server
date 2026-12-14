@@ -63,6 +63,13 @@ describe("session", () => {
     await changePassword("a long phrase of mine");
     expect((await api.zones("", null, signal)).items).toEqual([]);
   });
+
+  it("asks for the current password of the account in use", async () => {
+    await signIn("admin");
+    const own = await api.user("admin", signal);
+    const refused = await failure(api.updateUser(own, { password: "a long phrase of mine" }));
+    expect([refused.status, refused.code]).toEqual([422, "invalid_request"]);
+  });
 });
 
 describe("forged requests", () => {

@@ -42,6 +42,8 @@ type Restore struct {
 	// Newest is Restoration.Newest of the preview. Store.Restore is refused with a *ConflictError if it is
 	// not Item.Newest of the zone any more. PreviewRestore does not look at it.
 	Newest Version
+	// Allowed is as in Edit.
+	Allowed func(context.Context) error `json:"-"`
 }
 
 // Restoration is what a restoration did, or would do.
@@ -127,6 +129,9 @@ func (s *Store) restore(ctx context.Context, r Restore, dry bool) (Restoration, 
 	out := restorer{Restore: r}
 	result, err := s.edit(ctx, r.Author, r.Source, dry, func(e *editor) ([]EditItem, error) {
 		out.editor = e
+		if err := permitted(ctx, r.Allowed); err != nil {
+			return nil, err
+		}
 		zone, err := e.load(r.Zone)
 		if err != nil {
 			return nil, err

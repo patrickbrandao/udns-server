@@ -513,6 +513,10 @@ describe("accounts", () => {
   it("keeps the last administrator and shows why", async () => {
     const { user } = await renderAs("admin", "/users/admin");
     expect(screen.queryByRole("button", { name: "Deactivate" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reset password…" })).toBeNull();
+    expect((await screen.findByRole("link", { name: "change it here" })).getAttribute("href")).toBe(
+      "/password",
+    );
     await user.click(await field("Administrator"));
     await user.click(await button("Save"));
     expect(await screen.findByText(/This is the last active administrator/)).toBeDefined();

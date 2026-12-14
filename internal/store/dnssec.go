@@ -404,6 +404,8 @@ type DNSSECChange struct {
 	// part of a key that they concern has not arrived. With it, they go on, and the key has no private part from
 	// then on, in any server: only for when no server has it any more.
 	LostPrivate bool
+	// Allowed is as in Edit.
+	Allowed func(context.Context) error `json:"-"`
 
 	keyTTL uint32 // DSFact.KeyTTL
 }
@@ -432,6 +434,9 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 		return Result{}, errors.Join(ErrKind, err)
 	}
 	return s.edit(ctx, c.Author, c.Source, false, func(e *editor) ([]EditItem, error) {
+		if err := permitted(ctx, c.Allowed); err != nil {
+			return nil, err
+		}
 		r, err := e.load(zone)
 		if err != nil {
 			return nil, err

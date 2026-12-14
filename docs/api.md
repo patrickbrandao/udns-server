@@ -43,7 +43,9 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" https://ns1.example.net/api/v1/zones
   account can do at that moment.
 - A token restricted to ACME challenges reads the zones of its list and changes only the TXT records of the challenge
   ([routes](#what-each-route-asks-for) with `x-acme-token`).
-- Tokens and the password are managed only from a session, not with a token.
+- A token does not change who has access: creating, changing and deleting accounts, permissions, TSIG keys and tokens, and
+  changing passwords, take a session. With a token, the answer is 403 with `credential_not_accepted`. Reading accounts,
+  permissions and TSIG keys takes a token too.
 - The limit is 20 requests per second for each token or session. Beyond it the answer is 429, with the seconds to wait
   in `Retry-After`. Without a credential it is for each address, or for each /56 network in IPv6.
 
@@ -144,6 +146,8 @@ each one. Three rules are worth knowing:
 
 - **An error with a `code` means that nothing was done**, with one exception, `result_unknown`.
 - A zone that your account, or your token, does not see gets the same answer as one that does not exist.
+- A change is checked again in its turn to be written. If you lost the permission while it waited, it gets the same 401, 403
+  or 404 as if you had lost it before, and nothing is written.
 - No error repeats the password, the token or the secret that you sent.
 
 Two errors of DNSSEC do not go away by repeating the request at once:

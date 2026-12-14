@@ -85,6 +85,9 @@ changes: if it is years ahead, remove that server from the group and let it star
 An edit says which version of each item it was made over. If one of them changed meanwhile, the whole edit is refused,
 with the current values.
 
+One edit is written at a time. Before that, in its turn, the server asks again whether its author may make it: see
+[Accounts and access](accounts.md#roles). What another server already accepted is not asked again here.
+
 When servers change the same item apart from each other, the newest version stays in all of them, whatever the order in
 which the changes arrive. The other rules follow from this one:
 

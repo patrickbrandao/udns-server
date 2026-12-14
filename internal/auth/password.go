@@ -79,8 +79,27 @@ type verifier struct {
 
 func newVerifier(derive kdf, password config.Secret) *verifier {
 	v := &verifier{params: currentParams, salt: random(saltSize)}
-	v.hash = derive([]byte(password.Reveal()), v.salt, v.params)
+	v.hash = derive(passwordBytes(password), v.salt, v.params)
 	return v
+}
+
+// passwordBytes returns what is hashed of a password: its normal form, so that it is the same one from every keyboard.
+// One that is longer than any accepted one is of no account, and would only take time: it becomes an empty one.
+func passwordBytes(password config.Secret) []byte {
+	const most = rules.MaxPassword * utf8.UTFMax
+	text := password.Reveal()
+	if len(text) > 3*most { // the normal form takes at least a third of the bytes of any other one
+		return nil
+	}
+	if text = rules.NFC(text); len(text) > most {
+		return nil
+	}
+	return []byte(text)
+}
+
+// samePassword reports whether two passwords have the same normal form.
+func samePassword(a, b config.Secret) bool {
+	return subtle.ConstantTimeCompare([]byte(rules.NFC(a.Reveal())), []byte(rules.NFC(b.Reveal()))) == 1
 }
 
 // decoy returns a verifier that no password matches, and that takes the same time as the others.
@@ -89,7 +108,7 @@ func decoy() *verifier {
 }
 
 func (v *verifier) matches(derive kdf, password config.Secret) bool {
-	return subtle.ConstantTimeCompare(derive([]byte(password.Reveal()), v.salt, v.params), v.hash) == 1
+	return subtle.ConstantTimeCompare(derive(passwordBytes(password), v.salt, v.params), v.hash) == 1
 }
 
 const verifierFormat = "$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s"

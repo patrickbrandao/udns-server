@@ -37,9 +37,10 @@ var (
 //go:embed common_passwords.txt
 var commonPasswords string
 
-// Password applies the rules to a new password of an account.
+// Password applies the rules to a new password of an account, in its normal form (see NFC).
 func Password(username, password string) error {
-	lower := strings.ToLower(password)
+	password = NFC(password)
+	lower := NFC(strings.ToLower(password))
 	switch n := utf8.RuneCountInString(password); {
 	case n < MinPassword || n > MaxPassword:
 		return ErrPasswordLength
@@ -51,12 +52,13 @@ func Password(username, password string) error {
 	return nil
 }
 
-// Fold returns a user name as it is kept: in lower case, and without spaces around it.
-func Fold(typed string) string { return strings.ToLower(strings.TrimSpace(typed)) }
+// Fold returns a user name as it is kept: in lower case, in the normal form (see NFC) and without spaces around it.
+func Fold(typed string) string { return NFC(strings.ToLower(strings.TrimSpace(typed))) }
 
 // AccountName accepts letters and digits of any script. What cannot be seen is refused, so that a name
 // cannot pass for another one with more characters.
 func AccountName(name string) error {
+	name = NFC(name)
 	if n := utf8.RuneCountInString(name); n == 0 || n > MaxAccountName || !utf8.ValidString(name) {
 		return ErrAccountName
 	}
@@ -69,7 +71,8 @@ func AccountName(name string) error {
 	return nil
 }
 
-// Invisible reports whether Unicode leaves a letter, a mark or a symbol out of what is shown.
+// Invisible reports whether Unicode leaves a letter, a mark or a symbol out of what is shown, or shows it as a blank: the
+// Braille pattern without dots and the null notehead.
 func Invisible(r rune) bool {
-	return unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+	return r == 0x2800 || r == 0x1d159 || unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }

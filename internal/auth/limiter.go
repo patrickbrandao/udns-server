@@ -18,6 +18,9 @@ const (
 	// sourceRunning is how many passwords of one network may be in the queue of the gate: the
 	// others can still get in.
 	sourceRunning = queueSize / 4
+	// accountRunning is the same for one account, existing or not, from anywhere. The right passwords are no failures,
+	// so without it who has an account and some addresses would fill the queue, and nobody else could get in.
+	accountRunning = queueSize / 4
 
 	// The tables have a limit, and the entry that has been without a new attempt for the longest time
 	// leaves when one is full. To make a table forget a failure before its time, an attacker needs as many
@@ -36,25 +39,27 @@ type limiter struct {
 	mu      sync.Mutex
 	pairs   counter // by account, existing or not, and network
 	sources counter // by network
+	// accounts is how many attempts of each account are in progress. What has none is not there.
+	accounts map[counterKey]int
 }
 
 func newLimiter(now func() time.Time) *limiter {
-	return &limiter{now: now, start: now(),
+	return &limiter{now: now, start: now(), accounts: map[counterKey]int{},
 		pairs:   counter{limit: accountFailures, window: accountWindow, capacity: maxPairs, entries: map[counterKey]*list.Element{}},
 		sources: counter{limit: sourceFailures, window: sourceWindow, capacity: maxSources, entries: map[counterKey]*list.Element{}}}
 }
 
 // attempt is a login in progress.
 type attempt struct {
-	limiter      *limiter
-	pair, source counterKey
+	limiter               *limiter
+	pair, source, account counterKey
 }
 
 // begin returns a *WaitError if there were too many failures, and ErrBusy if there would be too
 // many should the attempts in progress fail.
 func (l *limiter) begin(account string, address netip.Addr) (attempt, error) {
 	network := sourceNetwork(address)
-	a := attempt{limiter: l, pair: keyOf(network + " " + account), source: keyOf(network)}
+	a := attempt{limiter: l, pair: keyOf(network + " " + account), source: keyOf(network), account: keyOf(account)}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now().Sub(l.start)
@@ -63,9 +68,10 @@ func (l *limiter) begin(account string, address netip.Addr) (attempt, error) {
 		return attempt{}, &WaitError{RetryAfter: wait}
 	}
 	if len(pair.failures)+pair.running >= accountFailures || len(source.failures)+source.running >= sourceFailures ||
-		source.running >= sourceRunning {
+		source.running >= sourceRunning || l.accounts[a.account] >= accountRunning {
 		return attempt{}, ErrBusy
 	}
+	l.accounts[a.account]++
 	pair.running++
 	source.running++
 	l.pairs.keep(pair)
@@ -81,6 +87,9 @@ func (a attempt) end(failed bool) {
 	now := l.now().Sub(l.start)
 	l.pairs.end(a.pair, now, failed)
 	l.sources.end(a.source, now, failed)
+	if l.accounts[a.account]--; l.accounts[a.account] <= 0 {
+		delete(l.accounts, a.account)
+	}
 }
 
 // sourceNetwork returns what counts as one source: an IPv4 address, or a /56 of IPv6, which is what

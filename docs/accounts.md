@@ -24,6 +24,12 @@ Everything is checked at each use. A permission taken away, an account deactivat
 expired stop counting at once, in the middle of a session too. What another server of the group does counts here as
 soon as it arrives. A server that is apart from the others does not know, and goes on with what it has.
 
+A change is checked twice: when it arrives, and in its turn to be written, when nothing else is written. A permission
+that is taken away while the change waits is gone for it too: it is refused as usual, and nothing of it is written.
+
+Accounts, permissions, TSIG keys, tokens and passwords change only from a session, or from the command line. A token
+[only reads them](#tokens).
+
 The last active administrator cannot be deleted, deactivated or made something else. Only who has a password that this
 server can check counts as another one.
 
@@ -32,6 +38,10 @@ server can check counts as another one.
 Up to 64 letters, digits and the characters `. _ - @ +`, beginning with a letter or a digit. Letters of any script are
 accepted, and characters that cannot be seen are not. Upper and lower case are the same: names are kept in lower case.
 A name never changes.
+
+A letter with an accent is the same letter whether the keyboard sends one character or two, in names and in passwords:
+both are put in the form NFC of Unicode 17 before they are counted, kept or compared. The data of Unicode has its
+license in `internal/auth/rules/nfc.LICENSE.txt`.
 
 `admin.username` and `admin.password` follow the same rules, which `udns-server config check` applies.
 
@@ -48,6 +58,8 @@ A name never changes.
 - Changing the password ends all the other sessions of the account, and an administrator who resets it ends all of
   them. The tokens stay. To stop everything at once, deactivate the account: its tokens count again if it is
   activated.
+- Changing the own password always takes the current one, also for an administrator: who finds a session open does not
+  take the account with it.
 
 There is no second factor: who has the password of an account has its zones, and with the one of an administrator, all
 of them. Use a password manager and a different password for each site.
@@ -89,8 +101,8 @@ costs, so that a later version may raise them without resetting any password.
 
 A login cannot take the server down, nor the answers of DNS with it:
 
-- one password is checked at a time, in a queue of 32, of which 8 of the same address. Beyond that, the server refuses
-  at once, without checking anything, and asks to try again;
+- one password is checked at a time, in a queue of 32, of which 8 of the same address and 8 of the same account, also
+  with the right password. Beyond that, the server refuses at once, without checking anything, and asks to try again;
 - after each one, the queue stops for as long as it took. Half of one processor is always left.
 
 Measured in a container with 1 processor and 256 MB, on an Apple M2. The second time is with other work on the machine:
@@ -98,7 +110,7 @@ Measured in a container with 1 processor and 256 MB, on an Apple M2. The second 
 | | |
 |---|---|
 | One password | 25 to 95 ms |
-| 100 logins at the same time | 32 checked in 1.7 to 4.4 s, 68 refused at once |
+| 100 logins at the same time, of many accounts | 32 checked in 1.7 to 4.4 s, 68 refused at once |
 | Memory of 100 logins, over what the process had | 40 MiB; the limit is 64 MiB, and a test checks it |
 | Sources and accounts that failed, at the most (32,768 of each) | 12 MiB |
 | Each check of a permission | 0.1 to 0.3 µs; with a token, 0.3 to 0.6 µs |
@@ -119,8 +131,11 @@ container, or the systemd unit, may use: 160 MiB of 256. `GOMEMLIMIT` in the env
 `started` of the log has the value, in `memory_limit_bytes`. The signatures of DNSSEC [are counted](dns.md#when-the-memory-is-not-enough)
 against it.
 
-Who has some 1,500 networks can keep the queue full, and the logins of the others out. The sessions and the tokens in
-use go on, and so does DNS. Keep the HTTP port closed to who does not need it.
+Who has no account needs some 1,500 networks to keep the queue full, and the logins of the others out: 50 failures an
+hour each, at 20 passwords a second. A right password is no failure, so who has an account needs no such number, and that
+is what the limit of each account is for: one account, from any number of networks, leaves 24 of the 32 places to the
+others. Four accounts together can still fill the queue, from four networks: deactivate them. The sessions and the tokens
+in use go on, and so does DNS. Keep the HTTP port closed to who does not need it.
 
 ## Sessions
 
@@ -143,9 +158,10 @@ A token belongs to an account, and does what the account may do or less:
 The value appears once, when the token is created: `udns_`, 16 digits that identify the token, `_` and 64 random
 digits. The servers keep only its SHA-256. If a token leaks, the first digits say which one to delete.
 
-A token cannot create, list or delete tokens, nor change a password: one that leaked would make others, which would go
-on after it was deleted. A token of an administrator for all the zones can do the rest that the account does, accounts
-too: prefer a lower role and a list of zones.
+A token does not change who has access, whatever its role: it cannot create, list or delete tokens, create, change or
+delete accounts, permissions and TSIG keys, nor change a password. One that leaked would leave behind what goes on after
+it was deleted. A token of an administrator for all the zones reads the accounts and does the rest that the account does:
+prefer a lower role and a list of zones.
 
 An account has at most 100 tokens, each with its own name.
 
