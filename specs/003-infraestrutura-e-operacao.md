@@ -81,6 +81,9 @@ consultas DNS; quem usar views deve usar a rede do host.
 
 - `docker-compose.yml`, na raiz, só inclui `deploy/dev/docker-compose.yml`.
 - `deploy/dev/` sobe três servidores em um grupo, com portas publicadas só em 127.0.0.1.
+  Durante a F2, ainda sem sincronização, as três instâncias de desenvolvimento iniciam com `sync.new_group`
+  para que o teste de prontidão funcione sem uma cópia de outro servidor. Só a primeira cria o administrador.
+  Na F3, retirar essa opção da segunda e da terceira ao ligar a primeira cópia e testar com volumes vazios.
 - `deploy/examples/` traz exemplos de produção: direto, com Traefik e com rede do host.
 - `.env`, na raiz, é versionado e traz só valores não secretos. Segredos usam `${VAR:?mensagem}`.
 

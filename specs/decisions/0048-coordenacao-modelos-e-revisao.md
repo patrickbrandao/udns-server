@@ -1,4 +1,4 @@
-# D-0048 — Sessão principal coordena; Opus implementa e Fable revisa
+# D-0048 — Coordenação, modelos de implementação e revisão independente
 
 Status: aceita
 Data: 2026-12-11
@@ -14,7 +14,12 @@ regras), o arquivo de estado e as tags de versão. Toda tarefa de `tasks/` é fe
 Opus e esforço alto, em worktree própria. Toda entrega é revisada por outra instância, do papel `revisor`, com o
 modelo Fable e esforço médio. No máximo quatro implementadores em paralelo, nunca dois sobre os mesmos arquivos.
 
-**Exceção temporária, autorizada pelo usuário em 2026-12-14:** as entregas da F2 são revisadas com o Opus, sempre por outra instância, até o limite
+**Alternativas no Codex, autorizadas pelo usuário em 2026-12-15.** O GPT-6.2 Astra (`gpt-6.2-astra`) pode
+substituir o Opus na implementação, com esforço alto. O GPT-6.3 Astra (`gpt-6.3-astra`) pode substituir o Fable na
+revisão, com esforço médio. A revisão cabe sempre a outra instância do papel `revisor`. Valem os mesmos papéis,
+limites de paralelismo e regras de reserva e entrega.
+
+**Exceção temporária no Claude Code, autorizada pelo usuário em 2026-12-14:** as entregas da F2 são revisadas com o Opus, sempre por outra instância, até o limite
 de uso do Fable voltar, em 2026-12-19, às 17h. Depois disso, a revisão volta ao Fable.
 
 ## Motivo

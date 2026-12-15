@@ -7,7 +7,7 @@ papel: dns
 fase: F2
 spec: specs/000-visao-geral.md
 depende-de: []
-arquivos: [internal/dns/, internal/dnssec/, internal/store/, internal/server/, internal/api/bench_test.go, docs/storage.md, docs/performance.md, docs/README.md, CHANGELOG.md]
+arquivos: [internal/dns/, internal/dnssec/, internal/store/, internal/server/, internal/api/bench_test.go, docs/dns.md, docs/storage.md, docs/performance.md, docs/README.md, CHANGELOG.md]
 ---
 
 # Edição em zona grande dentro das metas

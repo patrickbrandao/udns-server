@@ -59,6 +59,10 @@ principal faz a reserva, na pasta principal, e só então despacha o sub-agente,
 envia a entrega com `git push origin $(git rev-parse HEAD):main`. O envio é pelo hash: por HTTPS, o Git resolve o
 nome `HEAD` de novo depois do gancho, e um commit gravado nesse meio-tempo iria sem verificação.
 
+No Codex, a implementação pode usar o GPT-6.2 Astra no lugar do Opus, com esforço alto. A revisão independente
+pode usar o GPT-6.3 Astra no lugar do Fable, com esforço médio. Os papéis são os mesmos da
+[D-0048](decisions/0048-coordenacao-modelos-e-revisao.md).
+
 Arquivos de controle da sessão autônoma, mantidos pela sessão principal:
 
 - `tasks/ESTADO.md`: fase atual, tarefas em andamento, pendências e resultado da última auditoria;

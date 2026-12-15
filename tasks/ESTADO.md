@@ -6,6 +6,10 @@ Mantido pela sessão principal (D-0048). Atualizado a cada passo, para retomar d
 
 F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.0.2.
 
+Retomada em 2026-12-15 no Codex (D-0048). A reserva das tarefas 132 e 139 e as tarefas 142 a 144 estavam no
+commit local `e9e133f`. A implementação interrompida da 134 estava em `2c5adcc`, ainda sem as tabelas de desempenho.
+As tarefas 111, 132 e 139 tinham alterações sem commit nas worktrees do Claude Code.
+
 ## Feito
 
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
@@ -154,7 +158,8 @@ F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.
 
 ## Revisões pendentes
 
-- **Revisões com o Opus até 2026-12-19, às 17h**, por autorização do usuário em 2026-12-14 (D-0048), sempre por outra instância, com esforço médio. Depois, o Fable volta, e repassa as partes sensíveis (119 a 126) antes da 0.1.0. A 0.0.3 não sai sem as revisões.
+- **No Codex**, outra instância revisa com GPT-6.3 Astra e esforço médio (D-0048). A 0.0.3 exige as revisões da F2.
+  Antes da 0.1.0, rever as partes sensíveis das tarefas 119 a 126.
 - **Falta na 129:** separação entre página e API com caminhos incomuns, e limites de conexão na interface (P-08): a proteção do modelo encerrou a primeira revisão. O resto da 129 está em revisão de conformidade.
 - **Falta na 122:** tentativa de abuso contra o servidor em execução (P-08), antes da 0.1.0.
 - Em curso: 129 (conformidade). Todas as outras entregas até a 141 já foram revisadas.
