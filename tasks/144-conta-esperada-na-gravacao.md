@@ -25,6 +25,7 @@ Antes da 0.0.3. As linhas citadas são do commit cc002eb.
 2. **Baixa:** releitura do papel que falha impede as seguintes (`ZoneLayout.tsx`, `readRole`).
 3. **Baixas, regras sem teste:** os três filtros de `shows` (`RecordsPage.tsx`); "Use your value" para quem perdeu o papel (`ReviewDialog.tsx`); a condição que evita
    releitura sem fim (`ZoneLayout.tsx`).
+4. **Baixa (da revisão da 134):** atualizar `docs/api.md:223-248` (números e texto pré-134 sobre zona de 49 mil conjuntos) apontando para `docs/performance.md`.
 
 ## Critérios de aceite
 

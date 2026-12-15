@@ -84,6 +84,7 @@ Sem `sync.new_group` e sem `sync.peers`, um servidor sem dados não inicia e exp
 |---|---|
 | `serve` | inicia o servidor |
 | `version` | versão, commit, data do commit, versão do Go e plataforma; com `--json`, os campos `version`, `commit`, `date`, `go` e `platform` (D-0053) |
+| `licenses` | avisos de licença de terceiros embutidos no binário (D-0053) |
 | `config check` | valida a configuração e mostra o resultado, sem segredos |
 | `group secret` | gera um segredo de grupo |
 | `status` | estado local e da sincronização |

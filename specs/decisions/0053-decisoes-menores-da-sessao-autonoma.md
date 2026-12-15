@@ -424,6 +424,11 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   sessão for de outra. Com duas abas, o aviso entre elas não basta para impedir que uma mudança seja gravada em nome da conta errada. O cabeçalho é opcional para
   outros clientes e não vale como credencial.
 
+- **Avisos de licença de terceiros (2026-12-15, tarefa 132):** novo subcomando `udns-server licenses` (em `specs/016`), arquivo `/LICENSES` (`0444`, dono `0:0`) na
+  imagem final e etapa `licenses` em `make check` (com `make licenses-write` para regenerar). Os avisos são gerados automaticamente a partir do que entra de fato no
+  binário (`linux/amd64` e `linux/arm64`), incluindo pacotes Go, biblioteca padrão, pacotes da interface em `web/dist`, lista de senhas sob MIT e `nfc.LICENSE.txt`;
+  dependência sem licença conhecida ou incompatível com Apache 2.0 reprova na verificação.
+
 ## Motivo
 
 Escolhas coerentes com as specs e decisões existentes, feitas para não interromper o trabalho (D-0047).

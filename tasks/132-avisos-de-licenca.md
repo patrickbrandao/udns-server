@@ -7,7 +7,7 @@ papel: api
 fase: F2
 spec: specs/003-infraestrutura-e-operacao.md
 depende-de: ["129"]
-arquivos: [cmd/, scripts/, Dockerfile, docs/, README.md, CHANGELOG.md]
+arquivos: [cmd/, scripts/, Makefile, Dockerfile, test/containers/dockerfile_want_test.go, docs/, README.md, CHANGELOG.md]
 ---
 
 # Avisos de licença de terceiros
