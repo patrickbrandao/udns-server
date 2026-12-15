@@ -13,6 +13,8 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-15: tarefa 134 entregue (1e57f34): **edição parcial imutável de zonas e metas em zona grande atingidas** em 1 CPU e 256 MB (3 rodadas seguidas, 1 zona de 50 mil conjuntos, 4 leitores + 2 editores + 1.000 DNS qps): DNS p99 0,17–0,22 ms (meta ≤ 5), leituras p99 17,1–19,1 ms (meta ≤ 100), gravações p99 21,3–25,7 ms (meta ≤ 300), memória `VmHWM` 79 MB e pico cgroup 115 MB (meta ≤ 141); renovação urgente de 400 mil assinaturas DNSSEC com DNS p99 de 0,50 ms (antes, 41 ms). 34/34 defeitos plantados pegos. Observação: 6 logins Argon2id simultâneos em < 1 s sob `GOGC=200` chegam a `VmHWM` 142 MiB. Em revisão independente.
+- 2026-12-15: tarefa 146 entregue (046acb0): `writeCertificate` e `probe` em `test/containers/` aplicam `0755`/`0644` explícitos sob `umask 077`, mantendo a pasta de execução `r.shared` em `0700`; reprodução e validação em Linux (UID 1000 vs 10001) e `make containers` sob máscara padrão e `umask 077`. Revisada (aprovada com achados: tarefas 148 e 149).
 - 2026-12-14: tarefa 129 entregue (acf4054): **interface no binário**, por HTTP, HTTPS e proxy, no binário e na imagem, com Chrome. Binário amd64 de 16,6 MB (+0,7); memória parada de 25 a 27 MB (antes, 18 a 22). Dois `make dist` iguais e os 14 casos `release-*` aprovados, antes dos últimos rebases: repetir no fecho. 11 defeitos plantados, todos acusados. Não verificado: nginx ou Traefik reais, Firefox e Safari.
 - 2026-12-14: tarefa 141 entregue (cc002eb): gravar com a sessão vencida não trava mais a página nem perde as alterações; a linha mostra o que foi gravado; a zona para de oferecer ação a quem perdeu o papel. 1.207 testes e 453 verificações em navegador aprovados; 32 defeitos plantados, todos acusados no fim. Não verificado: duas abas reais.
 - 2026-12-14: tarefa 130 entregue (d60d811): **validadores independentes aprovam as zonas assinadas** (critério de saída da F2), com NSEC3 e NSEC, uma e duas chaves; as recusas conhecidas são de NS em curinga, decidido na D-0053, e as demais estão em `test/compare/peers.go`. 5 `unbound` seguiram todo o ciclo das chaves com 16 SIGKILL e nenhuma resposta errada em 7.355. Memória medida pela API, como `docs/dns.md` diz. 22 defeitos plantados, todos acusados no fim. Falta repetir tudo no `make check-full` do fecho.
@@ -149,16 +151,16 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 134 | dns | em andamento (edição em zona grande) |
-| 111 | revisor | em andamento (lacunas de memória e de transporte nos testes) |
-| 146 | revisor | em andamento (permissões do certificado temporário no teste da imagem) |
-| 139 | api | em andamento (prontidão e achados — aguarda 134 por `docs/dns.md` e `docs/storage.md`) |
+| 147 | dns | em andamento (bug real de DNSSEC: DS em delegação com CNAME, encontrado pela 111) |
+| 139 | api | em andamento (prontidão e achados) |
+| 111 | revisor | em andamento (lacunas de memória e de transporte nos testes — aguarda 147 para fechar 3 rodadas do fuzzing) |
 | 132 | api | em andamento (avisos de licença — aguarda 139 por `cmd/` e `docs/`) |
 
 ## Revisões pendentes
 
 - **No Antigravity**, outra instância do papel `revisor` revisa com Gemini 4 Carbon e esforço médio (ou no Codex com GPT-6.3 Astra, D-0048). A 0.0.3 exige as revisões da F2.
   Antes da 0.1.0, rever as partes sensíveis das tarefas 119 a 126.
+- Em curso: revisão independente da 134 (`1e57f34`).
 - **Falta na 129:** separação entre página e API com caminhos incomuns, e limites de conexão na interface (P-08): a proteção do modelo encerrou a primeira revisão. A revisão de conformidade terminou em 2026-12-15.
 - **Falta na 122:** tentativa de abuso contra o servidor em execução (P-08), antes da 0.1.0.
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
@@ -167,6 +169,8 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 146 (Gemini 4 Carbon / `pro`, 2026-12-15): aprovada com 1 achado médio fora do escopo (checkout em Linux sob `umask 077` deixa `deploy/dev/config.yaml` e `COPY` do `Dockerfile` ilegíveis para UID 10001 — tarefa 149) e 3 achados baixos em `test/containers/` (cobertura de `probe` `0755`, `newRun` usar `makeSharedDir`, nota sobre `syscall.Umask` vs `t.Parallel` — tarefa 148). De 9 defeitos plantados, 6 acusados.
 
 Revisão de conformidade da 129 (GPT-6.3 Astra, 2026-12-15): aprovada com dois achados baixos por inspeção.
 O guia da imagem omite a criação do primeiro administrador (145). O certificado temporário do teste da imagem
