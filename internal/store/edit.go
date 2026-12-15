@@ -23,11 +23,13 @@ type Edit struct {
 // of the change to be written, before anything is compared or read for it: everything that was confirmed before is in the
 // database, and was announced to the subscriptions, and nothing else is written until the change is. So a permission that is
 // taken away is either gone for this change, or was there when it was made. The function may read the store, and not write:
-// it would wait for itself. What this server does by itself has no such function, nor do the batches of Apply.
-func permitted(ctx context.Context, allowed func(context.Context) error) error {
+// it would wait for itself. Its readings need turns of their own, so the one of the transaction is given back meanwhile (see
+// inTurn). What this server does by itself has no such function, nor do the batches of Apply.
+func (s *Store) permitted(ctx context.Context, allowed func(context.Context) error) error {
 	if allowed == nil {
 		return nil
 	}
+	defer s.outOfTurn()()
 	return allowed(ctx)
 }
 
@@ -88,14 +90,14 @@ func (s *Store) Commit(ctx context.Context, e Edit) (Result, error) {
 	if err := e.check(); err != nil {
 		return Result{}, err
 	}
-	return s.edit(ctx, e.Author, e.Source, false, func(*editor) ([]EditItem, error) { return e.Items, permitted(ctx, e.Allowed) })
+	return s.edit(ctx, e.Author, e.Source, false, func(*editor) ([]EditItem, error) { return e.Items, s.permitted(ctx, e.Allowed) })
 }
 
 // Preview does the same as Commit and then undoes it: nothing is written, and no zone is signed. It returns
 // what Commit would change and, in Result.Problems, what it would be refused for, instead of an
 // *InvalidError. The other errors are the ones of Commit, also *ConflictError. Result.BatchInfo is zero.
 func (s *Store) Preview(ctx context.Context, e Edit) (Result, error) {
-	return s.edit(ctx, e.Author, e.Source, true, func(*editor) ([]EditItem, error) { return e.Items, permitted(ctx, e.Allowed) })
+	return s.edit(ctx, e.Author, e.Source, true, func(*editor) ([]EditItem, error) { return e.Items, s.permitted(ctx, e.Allowed) })
 }
 
 // edit makes a batch with the items that the function returns, which sees the database as the batch will find

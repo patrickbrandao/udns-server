@@ -158,7 +158,7 @@ func (n Name) AppendWire(dst []byte) []byte {
 // is an upper case letter.
 func (n Name) Lower() Name {
 	for i := range len(n.wire) {
-		if n.wire[i] != lower(n.wire[i]) {
+		if n.wire[i]-'A' <= 'Z'-'A' { // a list goes through all the names of a zone
 			var buf [maxWire]byte
 			return Name{wire: string(n.appendLower(buf[:0]))}
 		}

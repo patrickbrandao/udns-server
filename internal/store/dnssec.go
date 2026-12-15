@@ -434,7 +434,7 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 		return Result{}, errors.Join(ErrKind, err)
 	}
 	return s.edit(ctx, c.Author, c.Source, false, func(e *editor) ([]EditItem, error) {
-		if err := permitted(ctx, c.Allowed); err != nil {
+		if err := s.permitted(ctx, c.Allowed); err != nil {
 			return nil, err
 		}
 		r, err := e.load(zone)
@@ -458,9 +458,11 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 			c.At = s.now()
 		}
 		c.At = c.At.UTC().Truncate(time.Millisecond)
-		sets := s.copies.Load().zones[zone].sets // the zone is there: nobody else writes now
-		for i := range sets {
-			c.ZoneTTL = max(c.ZoneTTL, sets[i].TTL)
+		records := s.copies.Load().zones[zone].zone // the zone is there: nobody else writes now
+		for i := range records.NumNames() {
+			for n, j := records.NameAt(i), 0; j < n.NumSets(); j++ {
+				c.ZoneTTL = max(c.ZoneTTL, n.TTL(j))
+			}
 		}
 		switch c.Action {
 		case EnableDNSSEC, RollDNSSECKey:
@@ -474,10 +476,8 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 			if c.keyTTL, err = remembered(e.t, zone, dns.TypeSOA, c.At); err != nil {
 				return nil, err
 			}
-			for i := range sets {
-				if sets[i].Type == dns.TypeSOA {
-					c.keyTTL = max(c.keyTTL, sets[i].TTL)
-				}
+			if soa := records.Lookup(zone.Zone, dns.TypeSOA); soa.Kind == dns.Found {
+				c.keyTTL = max(c.keyTTL, soa.Set.TTL)
 			}
 		}
 		return d.edit(zone, c, e.version.String())

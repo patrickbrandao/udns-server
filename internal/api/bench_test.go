@@ -79,4 +79,37 @@ func BenchmarkLargeZone(b *testing.B) {
 			}
 		}
 	})
+	// Batches of twenty new sets, of two types, and the same without writing them.
+	for _, query := range []string{"", "?dry_run=true"} {
+		n := 0
+		b.Run("batch"+query, func(b *testing.B) {
+			c := call{method: post, path: "/zones/example.com/batches" + query, session: session}
+			defer measured(b)()
+			for b.Loop() {
+				n++
+				var changes []object
+				for i := range 20 {
+					changes = append(changes, object{"op": "put", "name": fmt.Sprintf("new%d-%d-%d", len(query), n, i), "type": []string{"A", "MX"}[i%2],
+						"records": []string{[]string{"192.0.2.1", "10 host1"}[i%2]}, "version": nil})
+				}
+				c.body = object{"changes": changes}
+				x.clock = x.clock.Add(time.Second)
+				w := httptest.NewRecorder()
+				if x.ServeHTTP(w, c.request(b)); w.Code != 200 {
+					b.Fatal(w.Body)
+				}
+			}
+		})
+	}
+	b.Run("history of batches", func(b *testing.B) {
+		c := call{method: get, path: "/zones/example.com/history?limit=10", session: session}
+		defer measured(b)()
+		for b.Loop() {
+			x.clock = x.clock.Add(time.Second)
+			w := httptest.NewRecorder()
+			if x.ServeHTTP(w, c.request(b)); w.Code != 200 {
+				b.Fatal(w.Body)
+			}
+		}
+	})
 }

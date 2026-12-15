@@ -12,6 +12,7 @@ import (
 // all that was written before, and before anything else of the change is looked at.
 func TestAllowed(t *testing.T) {
 	s := newServer(t)
+	s.turns = make(chan struct{}, 1) // what it reads does not wait for the turn of the change
 	www := func(text string) EditItem { return rr(testZone, "www", dns.TypeA, text) }
 	s.commit(t, newZone(testZone, www("192.0.2.1"))...)
 	set, last := www("192.0.2.2").Key, s.commit(t, www("192.0.2.2")).Version

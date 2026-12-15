@@ -29,10 +29,9 @@ type zoneCopy struct {
 	notSigned    error // why the Signer did not sign zone
 	// dnssec is the one of the database, and signedAs the one that served was signed with.
 	dnssec, signedAs DNSSEC
-	// sets are the ones that the zone was made from, in any order, to make the next one.
-	sets     []dns.RRset
-	problems []dns.Problem
-	serial   uint32
+	serial           uint32
+	// edited is how many sets of zone were changed since all of it was made: see patchZone.
+	edited int
 	// marked and head are for ZoneInfo. They may be all that a batch changes of a zone.
 	marked []markedSet
 	head   zoneHead
@@ -62,7 +61,7 @@ func (s *Store) Zones() *dns.Zones { return s.copies.Load().served }
 // exist. A zone may have problems that Commit refuses: see there.
 func (s *Store) Problems(zone Key) []dns.Problem {
 	if c := s.copies.Load().zones[zone.normalized()]; c != nil {
-		return slices.Clone(c.problems)
+		return slices.Clone(c.zone.Problems())
 	}
 	return nil
 }
@@ -78,10 +77,8 @@ func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 }
 
 func newZoneCopy(name dns.Name, sets []dns.RRset, serial uint32) *zoneCopy {
-	c := &zoneCopy{sets: sets, serial: serial}
-	c.zone, c.problems = dns.NewZone(name, sets)
-	c.served = c.zone
-	return c
+	zone, _ := dns.NewZone(name, sets)
+	return &zoneCopy{zone: zone, served: zone, serial: serial}
 }
 
 // loadZones makes the zones from the database, when the server starts, and warns of the sets that
@@ -140,7 +137,7 @@ func (s *Store) warnRejected(k Key, zone *zoneCopy, rejected []Item) {
 	text := fmt.Sprintf("%s: not used, because this version of the program does not accept them: %d sets of records "+
 		"made by a server of another version. The first one is %s %s: %v", k, len(rejected), first.Key.Name, first.Key.Type,
 		first.Value.Rejected)
-	for _, p := range zone.problems {
+	for _, p := range zone.zone.Problems() {
 		if p.Err == dns.ErrNoSOA || p.Err == dns.ErrNoNS { //nolint:errorlint // it is the reason itself, never wrapped
 			text += "; " + p.Err.Error()
 		}
@@ -175,10 +172,18 @@ func (r *renewal) copies() *zoneCopies {
 	if !r.changed {
 		return r.current
 	}
-	if len(r.zones) == len(r.current.zones) && !slices.ContainsFunc(r.renewed, func(z renewedZone) bool {
-		return z.before == nil || z.before.served != z.after.served
-	}) {
-		return &zoneCopies{zones: r.zones, served: r.current.served} // only what is around them changed
+	if len(r.zones) == len(r.current.zones) && !slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.before == nil }) {
+		var served []*dns.Zone // the ones that are not the same
+		for _, z := range r.renewed {
+			if z.key.View == "" && z.before.served != z.after.served {
+				served = append(served, z.after.served)
+			}
+		}
+		out := &zoneCopies{zones: r.zones, served: r.current.served}
+		if len(served) > 0 {
+			out.served = r.current.served.Replace(served...)
+		}
+		return out
 	}
 	return newZoneCopies(r.zones)
 }
@@ -223,13 +228,20 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		}
 		_, voided := a.voided[k]
 		z := renewedZone{key: k, before: before, sets: changedSets[k], whole: before == nil || voided}
+		var found []dns.Finding
 		switch {
 		case z.whole:
-			z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest})
+			if z.after, _, err = s.loadZone(a.t, Item{Key: k, Newest: r.newest}); err == nil {
+				var zone *dns.Zone
+				if before != nil {
+					zone = before.zone
+				}
+				found = dns.NewProblems(zone, z.after.zone)
+			}
 		case len(z.sets) == 0 && before.serial == r.newest.Serial():
-			z.after = before
+			z.after, found = before, dns.NewProblems(before.zone, before.zone)
 		default:
-			z.after, err = s.patchZone(a.t, k, before, z.sets, r.newest.Serial())
+			z.after, found, err = s.patchZone(a.t, k, before, z.sets, r.newest.Serial())
 		}
 		if err == nil && !z.whole {
 			err = z.renewDNSSEC(a.t, onlySets[k])
@@ -244,7 +256,9 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			next.zones[k] = z.after
 			next.changed = true
 		}
-		problems = append(problems, compare(k, before, z.after)...)
+		for _, f := range found {
+			problems = append(problems, foundProblem{ZoneProblem: ZoneProblem{Zone: k, Problem: f.Problem}, isNew: f.New, created: before == nil})
+		}
 	}
 	return next, problems, nil
 }
@@ -271,71 +285,55 @@ func (z *renewedZone) renewDNSSEC(t *txn, onlySets bool) error {
 }
 
 // patchZone makes a zone from the one before, reading only the sets that changed, and the SOA,
-// for its serial.
-func (s *Store) patchZone(t *txn, zone Key, before *zoneCopy, changed []Key, serial uint32) (*zoneCopy, error) {
-	type set struct {
-		name dns.Name
-		t    dns.Type
-	}
+// for its serial. It returns also what dns.Zone.Patch says of its problems.
+func (s *Store) patchZone(t *txn, zone Key, before *zoneCopy, changed []Key, serial uint32) (*zoneCopy, []dns.Finding, error) {
 	soa := RRsetKey(zone.Zone, zone.Zone, dns.TypeSOA)
 	soa.View = zone.View
-	read := map[set]Key{{soa.Name, soa.Type}: soa}
+	if !slices.Contains(changed, soa) {
+		changed = append(changed[:len(changed):len(changed)], soa)
+	}
+	sets := make([]dns.RRset, 0, len(changed))
+	marked := before.marked
 	for _, k := range changed {
-		read[set{k.Name, k.Type}] = k
-	}
-	sets := make([]dns.RRset, 0, len(before.sets)+len(read))
-	for i := range before.sets {
-		if _, ok := read[set{before.sets[i].Name, before.sets[i].Type}]; !ok {
-			sets = append(sets, before.sets[i])
-		}
-	}
-	marked := slices.DeleteFunc(slices.Clone(before.marked), func(m markedSet) bool {
-		_, ok := read[set{m.Name, m.Type}]
-		return ok
-	})
-	for _, k := range read {
+		id := SetID{k.Name, k.Type}
+		set := dns.RRset{Name: k.Name, Type: k.Type} // it goes away, unless it is there
+		var now []markedSet
 		err := s.eachRRset(t, k.query(), func(item Item) {
-			marked = mark(marked, item)
+			now = mark(now, item)
 			if item.Active {
-				sets = append(sets, *item.Value.RRset)
+				set = *item.Value.RRset
 			}
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		sets = append(sets, set)
+		i, found := slices.BinarySearchFunc(marked, id, func(m markedSet, id SetID) int { return m.compare(id) })
+		if found || len(now) > 0 {
+			rest := marked[i:]
+			if found {
+				rest = rest[1:]
+			}
+			marked = slices.Concat(marked[:i], now, rest)
 		}
 	}
-	slices.SortFunc(marked, func(a, b markedSet) int { return a.compare(b.SetID) })
-	after := newZoneCopy(zone.Zone, sets, serial)
-	after.marked = marked
-	return after, nil
-}
-
-// compare returns the problems of a zone, and which ones it did not have before.
-func compare(zone Key, before, after *zoneCopy) []foundProblem {
-	if len(after.problems) == 0 {
-		return nil
-	}
-	type problem struct {
-		name, target dns.Name
-		t            dns.Type
-		field        string
-		err          error
-	}
-	id := func(p *dns.Problem) problem {
-		return problem{p.Name.Lower(), p.Target.Lower(), p.Type, p.Field, p.Err}
-	}
-	known := map[problem]struct{}{}
-	if before != nil {
-		for i := range before.problems {
-			known[id(&before.problems[i])] = struct{}{}
+	after := &zoneCopy{serial: serial, marked: marked, edited: before.edited + len(sets)}
+	var found []dns.Finding
+	after.zone, found = before.zone.Patch(sets)
+	// What is changed keeps in memory what it took the place of, until most of the zone is new.
+	if size := after.zone.NumSets(); after.edited > size {
+		all := make([]dns.RRset, 0, size)
+		for name := range after.zone.NumNames() {
+			n := after.zone.NameAt(name)
+			for i := range n.NumSets() {
+				all = append(all, n.Set(i))
+			}
 		}
+		after.zone, _ = dns.NewZone(zone.Zone, all)
+		after.edited = 0
 	}
-	out := make([]foundProblem, len(after.problems))
-	for i, p := range after.problems {
-		_, old := known[id(&p)]
-		out[i] = foundProblem{ZoneProblem: ZoneProblem{Zone: zone, Problem: p}, isNew: !old, created: before == nil}
-	}
-	return out
+	after.served = after.zone
+	return after, found, nil
 }
 
 // publish puts in place the zones that a confirmed batch left, and then tells who subscribed.

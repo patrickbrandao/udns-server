@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -110,6 +112,7 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		l.closeSockets()
 		return nil, err
 	}
+	tuneRuntime(os.Getenv)
 	for range tcpWorkers {
 		t := l.newTally(TCP)
 		l.workers.Go(func() { l.work(t) })
@@ -124,6 +127,29 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		l.producers.Go(func() { l.accept(ln) })
 	}
 	return l, nil
+}
+
+// minProcs is at how many places at least Go runs code at the same time, whatever the processors that the server has:
+// one for an answer, one for what else there is to do (see store.Store) and one for the garbage collector. Go gives
+// none of them the preference, and looks at the network only each 10 ms while all the places are taken. With
+// one more place, it is the system that shares the processor, and it lets who has waited go first.
+const minProcs = 3
+
+// gcPercent is the GOGC where there are fewer processors than minProcs: the garbage is collected half as often as by default, and what
+// that takes is left for the answers. The limit of memory of Go still holds, and it collects more often when it is near.
+const gcPercent = 200
+
+// tuneRuntime prepares Go for fewer processors than minProcs. With more of them it changes nothing, and Go goes on
+// following the limit of the container. What the operator chose in the environment stays, and without a limit of memory so
+// does the collection of garbage.
+func tuneRuntime(getenv func(string) string) {
+	if getenv("GOMAXPROCS") != "" || runtime.GOMAXPROCS(0) >= minProcs {
+		return
+	}
+	runtime.GOMAXPROCS(minProcs)
+	if getenv("GOGC") == "" && debug.SetMemoryLimit(-1) != math.MaxInt64 {
+		debug.SetGCPercent(gcPercent)
+	}
 }
 
 // open opens a UDP and a TCP socket for each address.

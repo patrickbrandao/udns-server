@@ -288,7 +288,14 @@ func TestStartErrors(t *testing.T) {
 	dnskey, err := ApexSets(name, 1, NSEC, a.Public())
 	must(t, err)
 	salted, _ := dns.NewZone(name, append(setsOf(t, name, soaLine+"@ NSEC3PARAM 1 0 0 00\n"), dnskey...))
-	long := mustName(t, strings.Repeat(strings.Repeat("a", 60)+".", 3)+strings.Repeat("a", 37)+".a") // 223 bytes
+	long := mustName(t, strings.Repeat(strings.Repeat("a", 60)+".", 3)+strings.Repeat("a", 36)+".a")
+	longest := mustName(t, strings.Repeat(strings.Repeat("a", 60)+".", 3)+strings.Repeat("a", 35)+".a")
+	if long.Len() != 223 || longest.Len() != 222 {
+		t.Fatalf("the names have %d and %d bytes, want 223 and 222", long.Len(), longest.Len())
+	}
+	if _, err := Start(newZone(t, longest, setsOf(t, longest, soaLine), Config{NSEC3, []*PrivateKey{a}}), Config{NSEC3, []*PrivateKey{a}}, nil); err != nil {
+		t.Errorf("the longest name, with NSEC3: %v", err)
+	}
 	for _, c := range []struct {
 		what   string
 		zone   *dns.Zone
@@ -321,7 +328,7 @@ func TestStartErrors(t *testing.T) {
 		{name, 1, NSEC3, nil, ErrNoKey},
 		{long, 1, NSEC3, []PublicKey{a.Public()}, ErrZoneName},
 		{long, 1, NSEC, []PublicKey{a.Public()}, nil},
-		{long.Parent(), 1, NSEC3, []PublicKey{a.Public()}, nil},
+		{longest, 1, NSEC3, []PublicKey{a.Public()}, nil},
 		{name, dns.MaxTTL + 1, NSEC3, []PublicKey{a.Public()}, dns.ErrTTL},
 	} {
 		if _, err := ApexSets(c.name, c.ttl, c.d, c.keys...); !errors.Is(err, c.want) {
@@ -330,7 +337,7 @@ func TestStartErrors(t *testing.T) {
 	}
 
 	// The longest name that has room for the hashes.
-	longest, err := mustName(t, strings.Repeat(strings.Repeat("a", 60)+".", 3)+"a").Child(strings.Repeat("a", 35))
+	longest, err = mustName(t, strings.Repeat(strings.Repeat("a", 60)+".", 3)+"a").Child(strings.Repeat("a", 35))
 	must(t, err)
 	if longest.Len() != 222 {
 		t.Fatalf("the name has %d bytes", longest.Len())

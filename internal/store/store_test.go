@@ -866,3 +866,62 @@ func TestOpenWithLog(t *testing.T) {
 		}
 	}
 }
+
+// TestTurns: a transaction waits while others take all the turns, and gives up when its context ends.
+func TestTurns(t *testing.T) {
+	s := openTest(t, t.TempDir(), 1)
+	for range cap(s.turns) {
+		s.turns <- struct{}{}
+	}
+	fail := func(*txn) error {
+		t.Error("it ran without a turn")
+		return nil
+	}
+	for what, run := range map[string]func(context.Context, func(*txn) error) error{"view": s.view, "update": s.update, "rehearse": s.rehearse} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		result := make(chan error)
+		go func() { result <- run(ctx, fail) }()
+		cancel(nil)
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	ran := make(chan error)
+	go func() { ran <- s.view(t.Context(), func(*txn) error { return nil }) }()
+	<-s.turns
+	if err := <-ran; err != nil {
+		t.Error(err)
+	}
+	s.turns <- struct{}{} // it gave the turn back, perhaps after a rest
+}
+
+// TestRest: with only one turn, a transaction keeps it for a time after its work, and does not wait for that itself.
+func TestRest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, c := range []struct {
+			turns        int
+			worked, rest time.Duration
+		}{
+			{1, 9 * time.Millisecond, 9 * time.Millisecond},
+			{1, time.Hour, maxRest},
+			{1, 0, 0},
+			{2, 9 * time.Millisecond, 0},
+		} {
+			s := &Store{turns: make(chan struct{}, c.turns)}
+			begin := time.Now()
+			err := s.inTurn(func(*txn) error {
+				time.Sleep(c.worked)
+				return nil
+			})(&txn{ctx: t.Context()})
+			if took := time.Since(begin); err != nil || took != c.worked {
+				t.Errorf("%+v: %v after %v", c, err, took)
+			}
+			for range c.turns {
+				s.turns <- struct{}{}
+			}
+			if rest := time.Since(begin) - c.worked; rest != c.rest {
+				t.Errorf("%+v: the next one waits for %v", c, rest)
+			}
+		}
+	})
+}

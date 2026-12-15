@@ -76,6 +76,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Changed
 
+- An edit, and its dry run, make again only the names that they change and the ones that depend on them, and not the whole zone: in
+  a zone of 50,000 sets, some 2 ms of the processor and not 27. The history of batches with records of several types is found in
+  a third of the time.
+- With one or two processors, the DNS answers no longer wait for the requests of the API, the edits and the renewal of the
+  signatures: the server runs at least three things at the same time (`GOMAXPROCS`), and the transactions of the database leave two
+  of them free, and part of the time too. `docs/performance.md` has the measures.
 - Local verification: `image-test` compares the files that the tests saw with the ones of the working tree, since Docker
   could keep a file of another one, and can run more than once at the same time in one working tree.
 

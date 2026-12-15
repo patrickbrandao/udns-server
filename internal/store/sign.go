@@ -91,6 +91,8 @@ var (
 // cannot be any more is an error, so that the edit that did it is refused. A zone that was like that before
 // does not stop its other edits, as the problems of a zone do not: they are the way out.
 func (s *Store) sign(ctx context.Context, r *renewal, refuse bool) (failed []NotSigned, err error) {
+	// The Signer may take seconds, with pauses of its own: the readings go on meanwhile (see inTurn).
+	defer s.outOfTurn()()
 	limited, cancel := context.WithTimeoutCause(ctx, s.signLimit, errSignLimit)
 	defer cancel()
 	for _, z := range r.renewed {
@@ -190,7 +192,7 @@ func (s *Store) SetSigner(ctx context.Context, signer Signer) ([]NotSigned, erro
 	return s.resign(ctx, func(current *zoneCopies) (Signer, []Key) {
 		// The small ones first: if the time of the start is not enough for all, the most of them are ready.
 		return signer, slices.SortedFunc(maps.Keys(current.zones), func(a, b Key) int {
-			return cmp.Or(cmp.Compare(len(current.zones[a].sets), len(current.zones[b].sets)), a.Zone.Compare(b.Zone), cmp.Compare(a.View, b.View))
+			return cmp.Or(cmp.Compare(current.zones[a].zone.NumSets(), current.zones[b].zone.NumSets()), a.Zone.Compare(b.Zone), cmp.Compare(a.View, b.View))
 		})
 	})
 }

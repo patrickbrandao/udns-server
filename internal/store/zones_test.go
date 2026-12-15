@@ -19,15 +19,19 @@ import (
 // What internal/server asks for, in its interface Source: this package may not import it (specs/001).
 var _ interface{ Zones() *dns.Zones } = (*Store)(nil)
 
+// same compares all that two things have. The errors in the problems of a zone are always the ones of internal/dns, and
+// not others with the same text.
+func same(a, b any) bool { return reflect.DeepEqual(a, b) }
+
 // staleZones returns an error unless the zones in memory, with their problems, are the ones that
 // a server that starts now makes from the database.
 func (s *Store) staleZones(ctx context.Context) error {
-	fresh := &Store{reader: s.reader, keys: s.keys, accept: s.accept}
+	fresh := &Store{reader: s.reader, keys: s.keys, accept: s.accept, turns: s.turns}
 	if err := fresh.loadZones(ctx); err != nil {
 		return err
 	}
 	got, want := s.copies.Load(), fresh.copies.Load()
-	if !reflect.DeepEqual(got.served, newZoneCopies(got.zones).served) {
+	if !same(got.served, newZoneCopies(got.zones).served) {
 		return errors.New("the zones in the answers are not the ones in memory")
 	}
 	unsigned := map[Key]*zoneCopy{} // without what the Signer returned
@@ -37,7 +41,7 @@ func (s *Store) staleZones(ctx context.Context) error {
 		}
 		unsigned[k] = &zoneCopy{served: c.zone}
 	}
-	if !reflect.DeepEqual(newZoneCopies(unsigned).served, want.served) {
+	if !same(newZoneCopies(unsigned).served, want.served) {
 		return errors.New("the zones in memory are not the ones of the database")
 	}
 	if len(got.zones) != len(want.zones) {
@@ -45,10 +49,12 @@ func (s *Store) staleZones(ctx context.Context) error {
 	}
 	for k, w := range want.zones {
 		g := got.zones[k]
-		if g == nil || !reflect.DeepEqual(g.zone, w.zone) || !slices.Equal(g.problems, w.problems) ||
-			g.serial != w.serial || len(g.sets) != len(w.sets) || !reflect.DeepEqual(g.dnssec, w.dnssec) ||
+		if g == nil || !same(g.zone, w.zone) || g.serial != w.serial || !same(g.dnssec, w.dnssec) ||
 			g.head != w.head || !slices.Equal(g.marked, w.marked) {
 			return fmt.Errorf("%s in memory is not as in the database", k)
+		}
+		if g.edited > g.zone.NumSets() {
+			return fmt.Errorf("%s keeps what %d edits took the place of, with %d sets", k, g.edited, g.zone.NumSets())
 		}
 	}
 	return nil
@@ -655,4 +661,29 @@ func TestSubscription(t *testing.T) {
 	if len(gone.Take().Keys) != 0 {
 		t.Error("told after Close")
 	}
+}
+
+// TestProblemsOfZoneMadeAgain: a zone is deleted in a server and created again in another, with the same problem and one
+// more, and a third server has the new one first. It takes the place of the old one whole, and only the problem that
+// was not there is new.
+func TestProblemsOfZoneMadeAgain(t *testing.T) {
+	a, b, c := newServer(t), newServer(t), newServer(t)
+	mx := rr(testZone, "@", dns.TypeMX, "10 nothing")
+	a.commit(t, newZone(testZone, mx)...)
+	b.pull(t, a)
+	b.after(time.Second).commit(t, EditItem{Key: ZoneKey(name(testZone)), Base: b.item(t, ZoneKey(name(testZone))).Version})
+	c.pull(t, a, b)
+	c.after(2*time.Second).commit(t, newZone(testZone, mx, rr(testZone, "www", dns.TypeMX, "10 nothing"))...)
+	batches, err := c.Batches(t.Context(), c.ServerID(), 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.after(2*time.Second).Apply(t.Context(), batches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Warnings) != 1 || !r.Warnings[0].Name.Equal(name("www."+testZone)) {
+		t.Errorf("new: %v; all: %v", r.Warnings, a.Problems(ZoneKey(name(testZone))))
+	}
+	a.checkZones(t)
 }

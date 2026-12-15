@@ -221,6 +221,11 @@ func (s *Store) listRRsets(t *txn, q Query) (items []Item, err error) {
 	return items, err
 }
 
+// typeParam stands for the type of a set in a query that runs many times in a transaction. SQLite plans a query again each
+// time that an integer given directly goes from 0 or 1, as the type A is, to another one, or back. That takes far
+// longer than running it.
+const typeParam = "CAST(? AS INTEGER)"
+
 // eachRRset calls f for each set of records that the query asks for.
 func (s *Store) eachRRset(t *txn, q Query, f func(Item)) error {
 	zone := nameKey(*q.Zone)
@@ -236,7 +241,7 @@ func (s *Store) eachRRset(t *txn, q Query, f func(Item)) error {
 		where.and("name = ?", nameKey(*q.Name))
 	}
 	if q.Type != 0 {
-		where.and("type = ?", int64(q.Type))
+		where.and("type = "+typeParam, int64(q.Type))
 	}
 	if q.After != nil {
 		where.and("(name, type) > (?, ?)", q.After.rrsetArgs()[2:]...)
@@ -308,7 +313,7 @@ func (s *Store) History(ctx context.Context, q HistoryQuery) (batches []HistoryB
 		where.and("name = ?", nameKey(*q.Name))
 	}
 	if q.Type != 0 {
-		where.and("type = ?", int64(q.Type))
+		where.and("type = "+typeParam, int64(q.Type))
 	}
 	args := make([]any, len(q.Kinds))
 	for i, kind := range q.Kinds {
@@ -459,7 +464,7 @@ func (o *overriding) overridden(version Version, c Change) (bool, error) {
 	var known Version
 	found := false
 	err = o.t.each("SELECT version, previous_version, zone_created, account_created, op FROM change WHERE zone = ? AND view = ? "+
-		"AND name = ? AND type = ? AND kind = ? AND account = ? AND id = ? AND version > ? ORDER BY version",
+		"AND name = ? AND type = "+typeParam+" AND kind = ? AND account = ? AND id = ? AND version > ? ORDER BY version",
 		append(c.Key.changeArgs(), version.bytes()), func(scan func(...any) error) error {
 			var next Version
 			var on Creations

@@ -174,9 +174,10 @@ func BenchmarkZones(b *testing.B) {
 				}
 			})
 			b.Run("edit, only the zones", func(b *testing.B) {
+				old := s.copies.Load().zones[ZoneKey(name(zone))].zone
+				www := old.Lookup(name("www."+zone), dns.TypeA).Set
 				for range b.N {
-					old := s.copies.Load().zones[ZoneKey(name(zone))]
-					newZoneCopy(name(zone), old.sets, old.serial)
+					old.Patch([]dns.RRset{www, old.Lookup(name(zone), dns.TypeSOA).Set})
 				}
 			})
 		})

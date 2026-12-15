@@ -16,3 +16,4 @@ There is nothing to install yet. Pages are added along with each feature.
 - [DNS protocol](dns.md)
 - [DNSSEC: keys, waits and renewal](dnssec.md)
 - [Accounts and access](accounts.md)
+- [Performance](performance.md)

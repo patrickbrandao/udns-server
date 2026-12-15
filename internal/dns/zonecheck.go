@@ -66,8 +66,11 @@ type checker struct {
 	z        *Zone
 	problems []Problem
 	// aliases has, for each node, where its alias leads to, if it was already looked for. It is
-	// nil until the first one.
+	// nil until the first one. With few, which is for a Patch, some has them.
 	aliases []alias
+	few     bool
+	some    map[int]alias
+	buf     keyBuffer // of eachTarget
 }
 
 // alias is where the alias of a node leads to.
@@ -126,8 +129,8 @@ func (c *checker) field(s *RRset, field string, target Name, err error, warning 
 	c.add(Problem{s.Name, s.Type, field, target, err, warning})
 }
 
-// check looks at the zone when all is in its place but the additional records.
-func (c *checker) check() {
+// checkApex looks for what every zone has to have.
+func (c *checker) checkApex() {
 	for _, t := range []struct {
 		typ Type
 		err error
@@ -136,20 +139,24 @@ func (c *checker) check() {
 			c.report(&RRset{Name: c.z.name, Type: t.typ}, t.err)
 		}
 	}
-	for i := range c.z.nodes {
-		n := &c.z.nodes[i]
-		if alias := n.set(TypeCNAME); alias != nil {
-			for j := range n.sets {
-				if t := n.sets[j].Type; t != TypeCNAME && !besideCNAME(t) {
-					c.report(&alias.RRset, ErrCNAMEAlone)
-					break
-				}
+}
+
+// checkNode looks at the sets of the node at index i, when all the zone is in its place but the additional
+// records.
+func (c *checker) checkNode(i int) {
+	n, before := &c.z.nodes[i], len(c.problems)
+	if alias := n.set(TypeCNAME); alias != nil {
+		for j := range n.sets {
+			if t := n.sets[j].Type; t != TypeCNAME && !besideCNAME(t) {
+				c.report(&alias.RRset, ErrCNAMEAlone)
+				break
 			}
 		}
-		for j := range n.sets {
-			c.checkSet(i, &n.sets[j])
-		}
 	}
+	for j := range n.sets {
+		c.checkSet(i, &n.sets[j])
+	}
+	n.problems = int32((len(c.problems) - before) & 0x7fffffff)
 }
 
 // checkSet looks at a set of the node at index i.
@@ -202,14 +209,29 @@ func (c *checker) checkAlias(i int, s *zoneSet) {
 // follow returns where the alias of the node at index i leads to. Each one is looked for only
 // once, however many chains go through it.
 func (c *checker) follow(i int) alias {
-	if c.aliases == nil {
+	switch {
+	case c.few:
+		a, ok := c.some[i]
+		if !ok {
+			if c.some == nil {
+				c.some = map[int]alias{}
+			}
+			a = c.lead(i)
+			c.some[i] = a
+		}
+		return a
+	case c.aliases == nil:
 		c.aliases = make([]alias, len(c.z.nodes))
 	}
 	a := &c.aliases[i]
-	if a.kind != notFollowed {
-		return *a
+	if a.kind == notFollowed {
+		*a = c.lead(i)
 	}
-	a.kind = toOther
+	return *a
+}
+
+// lead looks for what follow returns.
+func (c *checker) lead(i int) alias {
 	var buf keyBuffer
 	s := c.z.nodes[i].set(TypeCNAME)
 	if _, key, _, ok := c.target(buf[:0], s, s.data[0]); ok {
@@ -217,12 +239,12 @@ func (c *checker) follow(i int) alias {
 		switch {
 		case p.cut != none:
 		case p.node != none && c.z.nodes[p.node].set(TypeCNAME) != nil:
-			a.kind, a.node = toAlias, p.node
+			return alias{toAlias, p.node}
 		case !p.exists && c.z.soa.Type != 0: // without a SOA, the zone does not say it
-			a.kind = toNothing
+			return alias{kind: toNothing}
 		}
 	}
-	return *a
+	return alias{kind: toOther}
 }
 
 // target returns the labels of the name of the zone that data, of a record of s, leads to, and its
@@ -303,7 +325,7 @@ func (c *checker) addTargets(i int, s *zoneSet) {
 					continue
 				}
 				if a := n.set(t); a != nil {
-					found = append(found, extra{set: a.RRset, node: int32(p.node & 0x7fffffff), self: self})
+					found = append(found, extra{set: a.RRset, self: self})
 				}
 			}
 		}

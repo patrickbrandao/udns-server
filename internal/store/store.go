@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,6 +62,9 @@ type Store struct {
 
 	writer *sql.DB // one connection
 	reader *sql.DB
+
+	// turns has room for as many transactions as may be at work at the same time: see inTurn.
+	turns chan struct{}
 
 	// copies has the zones in memory. Only who holds the writing connection changes it.
 	copies atomic.Pointer[zoneCopies]
@@ -106,7 +110,8 @@ func open(ctx context.Context, path string, migrations []migration) (*Store, err
 	if err != nil {
 		return nil, fmt.Errorf("data folder: %w", err)
 	}
-	s := &Store{now: time.Now, accept: acceptRRset, maxReserve: maxReserve, signLimit: signLimit, subscriptions: map[*Subscription]struct{}{}}
+	s := &Store{now: time.Now, accept: acceptRRset, maxReserve: maxReserve, signLimit: signLimit, subscriptions: map[*Subscription]struct{}{},
+		turns: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)-2))}
 	if s.dir, err = openFolder(path); err == nil {
 		if err = s.start(ctx, migrations); err != nil {
 			err = s.dir.explain(err)
@@ -434,7 +439,48 @@ func (s *Store) view(ctx context.Context, fn func(*txn) error) error {
 		return err
 	}
 	defer done()
-	return view(ctx, s.reader, fn)
+	return view(ctx, s.reader, s.inTurn(fn))
+}
+
+// inTurn makes fn wait for its turn. A transaction at work keeps a processor busy, and Go gives none the preference: an
+// answer of DNS that comes while all of them are busy may wait 10 ms for each one that is ahead of it. So the transactions leave
+// one processor to DNS and another to the garbage collector. What comes after fn, such as the wait for the disk of a
+// commit, is out of the turn. See also endTurn.
+func (s *Store) inTurn(fn func(*txn) error) func(*txn) error {
+	return func(t *txn) error {
+		select {
+		case s.turns <- struct{}{}:
+			begin := time.Now()
+			defer func() { s.endTurn(time.Since(begin)) }()
+			return fn(t)
+		case <-t.ctx.Done():
+			return t.fail(t.ctx.Err())
+		}
+	}
+}
+
+// maxRest is for a transaction that took long, as with many sets. It also takes long when the machine is busy with something else,
+// and the next ones are then late enough.
+const maxRest = 10 * time.Millisecond
+
+// endTurn ends the turn of a transaction that worked for so long. When there is only one turn, there is about one processor for
+// everything, and a container may use it for 100 ms in each 100 ms, with all that runs at the same time: if the transactions
+// follow each other, what is beside them goes over that, and the system stops the whole server until the next 100 ms, DNS too.
+// So the turn then only comes back after a rest, and the usual transactions, of some ms, work for at most half of the time. The one that
+// ended does not wait for it, and neither does anybody when the next one comes later.
+func (s *Store) endTurn(worked time.Duration) {
+	if rest := min(worked, maxRest); cap(s.turns) == 1 && rest > 0 {
+		time.AfterFunc(rest, func() { <-s.turns })
+		return
+	}
+	<-s.turns
+}
+
+// outOfTurn gives back the turn of a transaction, for what reads the store or takes long in the middle of it, and returns the
+// function that takes one again. It does not give up when the context ends: who has the turns gives them back.
+func (s *Store) outOfTurn() (back func()) {
+	<-s.turns
+	return func() { s.turns <- struct{}{} }
 }
 
 // update runs fn in the only writing transaction and commits it. See write for what an error
@@ -445,7 +491,7 @@ func (s *Store) update(ctx context.Context, fn func(*txn) error) error {
 		return err
 	}
 	defer done()
-	return s.write(ctx, fn)
+	return s.write(ctx, s.inTurn(fn))
 }
 
 // rehearse runs fn in the only writing transaction, as update does, and then undoes it. It is refused with the
@@ -456,7 +502,7 @@ func (s *Store) rehearse(ctx context.Context, fn func(*txn) error) error {
 		return err
 	}
 	defer done()
-	return transact(ctx, s.writer, s.WritesStopped, fn, func(*sql.Tx) error { return nil })
+	return transact(ctx, s.writer, s.WritesStopped, s.inTurn(fn), func(*sql.Tx) error { return nil })
 }
 
 // WritesStopped returns nil while the store accepts writes. After a commit of unknown result

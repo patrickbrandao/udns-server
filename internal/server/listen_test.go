@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -1548,4 +1550,41 @@ func FuzzDatagram(f *testing.F) {
 			t.Fatalf("%x became %x", msg, out)
 		}
 	})
+}
+
+func TestTuneRuntime(t *testing.T) {
+	procs, percent, limit := runtime.GOMAXPROCS(1), debug.SetGCPercent(100), debug.SetMemoryLimit(-1)
+	defer func() {
+		runtime.GOMAXPROCS(procs)
+		debug.SetGCPercent(percent)
+		debug.SetMemoryLimit(limit)
+	}()
+	const some = 1 << 40
+	for _, c := range []struct {
+		procs       int
+		limit       int64
+		env         string
+		want, wantG int
+	}{
+		{1, some, "", minProcs, gcPercent},
+		{minProcs - 1, some, "", minProcs, gcPercent},
+		{1, math.MaxInt64, "", minProcs, 100},
+		{1, some, "GOGC", minProcs, 100},
+		{1, some, "GOMAXPROCS", 1, 100},
+		{minProcs, some, "", minProcs, 100},
+		{minProcs + 1, some, "", minProcs + 1, 100},
+	} {
+		runtime.GOMAXPROCS(c.procs)
+		debug.SetMemoryLimit(c.limit)
+		debug.SetGCPercent(100)
+		tuneRuntime(func(name string) string {
+			if name == c.env {
+				return "1"
+			}
+			return ""
+		})
+		if n, g := runtime.GOMAXPROCS(0), debug.SetGCPercent(100); n != c.want || g != c.wantG {
+			t.Errorf("%+v: GOMAXPROCS %d, GOGC %d", c, n, g)
+		}
+	}
 }

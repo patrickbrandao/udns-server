@@ -572,3 +572,23 @@ func TestSmallZonesFirst(t *testing.T) {
 	}
 	expect(t, "the order", callText(signer.take()), "b.test. whole []; d.test. whole []; c.test. whole []; a.test. whole []")
 }
+
+// TestTurnWhileSigning: the readings do not wait for the Signer, also where there is only one turn.
+func TestTurnWhileSigning(t *testing.T) {
+	s := newServer(t)
+	s.commit(t, newZone(testZone)...)
+	s.step(t, EnableDNSSEC)
+	s.turns = make(chan struct{}, 1)
+	reads := 0
+	if _, err := s.SetSigner(t.Context(), func(ctx context.Context, z ZoneToSign) (*dns.Zone, error) {
+		reads++
+		return z.Zone, s.view(ctx, func(*txn) error { return nil })
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.commit(t, rr(testZone, "www", dns.TypeA, "192.0.2.1"))
+	s.turns <- struct{}{} // the last one gave it back
+	if reads != 2 {
+		t.Errorf("%d readings while the zone was signed, want 2", reads)
+	}
+}

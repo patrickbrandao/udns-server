@@ -44,6 +44,9 @@ func (n *ZoneName) NumSets() int { return len(n.sets) }
 // Type returns the type of a set of the name, in their order.
 func (n *ZoneName) Type(i int) Type { return n.sets[i].Type }
 
+// TTL returns the TTL of a set of the name, in the order of their types.
+func (n *ZoneName) TTL(i int) uint32 { return n.sets[i].TTL }
+
 // Set returns a set of the name, in the order of their types.
 func (n *ZoneName) Set(i int) RRset { return n.sets[i].RRset }
 

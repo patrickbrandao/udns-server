@@ -27,6 +27,9 @@ type Zone struct {
 	keys  []string // of the names that have records, without the part of the zone
 	nodes []node   // in the same order
 	soa   RRset    // as it goes in a negative answer; without Type when there is none
+	links []link   // in order; see Patch
+	// problems has first what is of no node, and then the ones of each node, in order.
+	problems []Problem
 
 	attached any // see With
 }
@@ -42,6 +45,8 @@ type node struct {
 	short int32
 	// first is the position of its first set among the ones of the zone.
 	first int32
+	// problems is how many of the problems of the zone are of its sets.
+	problems int32
 }
 
 const none = -1
@@ -56,8 +61,7 @@ type zoneSet struct {
 // extra is a set for the additional section.
 type extra struct {
 	set  RRset
-	node int32 // where it is in the zone
-	self bool  // its name is the one of the set it goes along with
+	self bool // its name is the one of the set it goes along with
 }
 
 // NewZone makes the zone called name from its sets of records, which have to come from NewRRset.
@@ -70,7 +74,7 @@ type extra struct {
 func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
 	z := &Zone{name: name}
 	c := checker{z: z}
-	entries, names := c.sortSets(sets)
+	entries, names := c.sortSets(sets, false)
 	all := make([]zoneSet, len(entries))
 	z.keys, z.nodes = make([]string, 0, names), make([]node, 0, names)
 	for i := range entries {
@@ -85,26 +89,49 @@ func NewZone(name Name, sets []RRset) (*Zone, []Problem) {
 		first := i - len(z.nodes[n].sets)
 		z.nodes[n].sets = all[first : i+1 : i+1]
 	}
-	cut := none
 	for i := range z.nodes {
-		n := &z.nodes[i]
-		n.short = n.shortest()
+		z.nodes[i].short = z.nodes[i].shortest()
+	}
+	z.setCuts(0, len(z.nodes))
+	z.setSOA()
+	c.linkAll()
+	c.checkApex()
+	for i := range z.nodes {
+		c.checkNode(i)
+	}
+	z.problems = c.problems
+	return z, z.Problems()
+}
+
+// Problems returns all that is wrong with the zone, as NewZone and Patch found it. It is not to be changed.
+func (z *Zone) Problems() []Problem { return slices.Clip(z.problems) }
+
+// setCuts finds the delegation of the nodes from one to before another. The ones before them have to be right.
+func (z *Zone) setCuts(from, to int) {
+	cut := none
+	if from > 0 {
+		cut = int(z.nodes[from-1].cut)
+	}
+	for i := from; i < to; i++ {
 		if cut != none && !under(z.keys[i], z.keys[cut]) {
 			cut = none
 		}
-		if cut == none && z.keys[i] != "" && n.set(TypeNS) != nil {
+		if cut == none && z.keys[i] != "" && z.nodes[i].set(TypeNS) != nil {
 			cut = i
 		}
-		n.cut = int32(cut)
+		z.nodes[i].cut = int32(cut)
 	}
+}
+
+// setSOA makes the SOA of the negative answers.
+func (z *Zone) setSOA() {
+	z.soa = RRset{}
 	if s := z.apex(TypeSOA); s != nil {
 		z.soa = s.RRset
 		if soa, err := ReadSOA(s.data[0]); err == nil {
 			z.soa.TTL = min(s.TTL, soa.Minimum) // RFC 2308, section 3
 		}
 	}
-	c.check()
-	return z, c.problems
 }
 
 // keyedSet is a set of a zone that is being made.
@@ -116,8 +143,8 @@ type keyedSet struct {
 
 // sortSets returns the sets that have a place in the zone, in the order of their names and types,
 // and how many names they have. It reports the other ones. Of two that are equal in both, the first
-// one stays.
-func (c *checker) sortSets(sets []RRset) (entries []keyedSet, names int) {
+// one stays. The ones without records are left out, unless empty.
+func (c *checker) sortSets(sets []RRset, empty bool) (entries []keyedSet, names int) {
 	size := 0 // of the keys that are left, at least
 	below := func(s *RRset) int { return max(0, len(s.Name.wire)-len(c.z.name.wire)) }
 	for i := range sets {
@@ -136,9 +163,10 @@ func (c *checker) sortSets(sets []RRset) (entries []keyedSet, names int) {
 			err = checkType(len(key) == 0, s.Type)
 		}
 		switch {
+		case err != nil && empty && len(s.data) == 0: // it was never there
 		case err != nil:
 			c.report(s, err)
-		case len(s.data) > 0:
+		case len(s.data) > 0 || empty:
 			if keys.Cap()-keys.Len() < len(key) {
 				keys = strings.Builder{}
 				keys.Grow(max(len(key), min(size, 1<<20)))
@@ -427,6 +455,8 @@ func (r *Result) Target() Name {
 // lets it go without them when only they do not fit, but who checks could not use it.
 func (r *Result) AddAdditional(b *Builder, partial bool, signatures Signatures) error {
 	var missing error
+	var last Name // the one that is at node
+	node := none
 	for i := range r.extra {
 		s := r.extra[i].set
 		if r.extra[i].self {
@@ -436,7 +466,10 @@ func (r *Result) AddAdditional(b *Builder, partial bool, signatures Signatures) 
 		if s.fits(b) {
 			m := b.Mark()
 			if err = s.AddTo(b, SectionAdditional); err == nil && signatures != nil {
-				err = b.AddSignatures(SectionAdditional, s.Name, s.TTL, r.zone.position(r.extra[i].node, s.Type), signatures)
+				if node == none || s.Name != last {
+					node, last = r.zone.nodeOf(s.Name), s.Name
+				}
+				err = b.AddSignatures(SectionAdditional, s.Name, s.TTL, r.zone.position(node, s.Type), signatures)
 			}
 			if err != nil {
 				b.Rollback(m)
@@ -457,8 +490,15 @@ func (r *Result) AddAdditional(b *Builder, partial bool, signatures Signatures) 
 	return missing
 }
 
+// nodeOf returns the node whose records answer for a name, which is of an extra.
+func (z *Zone) nodeOf(name Name) int {
+	var buf keyBuffer
+	key, _ := appendKey(buf[:0], name.wire, z.name)
+	return z.find(key).node
+}
+
 // position returns the position in the zone of a set that a node has.
-func (z *Zone) position(node int32, t Type) int {
+func (z *Zone) position(node int, t Type) int {
 	n := &z.nodes[node]
 	i, _ := n.search(t)
 	return int(n.first) + i
@@ -550,6 +590,22 @@ func NewZones(zones []*Zone) *Zones {
 		z.parent = append(z.parent, parent)
 	}
 	return z
+}
+
+// Replace returns the same zones with some in the place of the ones that have their names. It is nil when one of
+// them is not there. It costs little, whatever the number of zones.
+func (z *Zones) Replace(zones ...*Zone) *Zones {
+	out := &Zones{keys: z.keys, zones: slices.Clone(z.zones), parent: z.parent}
+	for _, zone := range zones {
+		var buf keyBuffer
+		key, _ := appendKey(buf[:0], zone.name.wire, Name{})
+		i, found := searchKey(z.keys, key)
+		if !found {
+			return nil
+		}
+		out.zones[i] = zone
+	}
+	return out
 }
 
 // All goes through the zones, in the canonical order of their names.

@@ -159,26 +159,24 @@ sees a part of it. When the database refuses a batch, or its result is unknown, 
 The memory also has what the lists of the API need of each zone: its versions, how many sets it has, and which ones are
 inactive or are ACME challenges. So the server finds the sets of a page without reading the whole zone from the disk.
 
-An edit makes its whole zone again in memory, which takes longer the larger the zone is. Measured with 50,000 sets of
-records, without DNSSEC, in a container with one processor and 256 MB, on an Apple M2 busy with other work (a load above
-60 for 8 processors):
+An edit makes again only the names that it changes and the ones that depend on them: the names below a delegation that comes
+or goes, and the records that lead to a name whose addresses are no longer the same. The rest of the zone is shared with the
+one from before, which the queries in progress go on reading. A batch of another server, a restoration and a dry run are made
+in the same way. The whole zone is made again, with the same result, when a batch changes more than a quarter of its names, when the
+zone gains or loses its SOA, and from time to time, so that what was replaced leaves the memory.
 
-| | 500 zones of 100 sets | 1 zone of 50,000 sets |
-|---|---|---|
-| Start | 0.8 s | 0.9 s |
-| Memory of the process after it | 46 MB | 46 MB |
-| An edit of one set, from the request to the answers: median | 14 ms | 90 ms |
-| The same: 99% of them | 78 ms | 230 ms |
-| Largest memory of the container during the edits | 64 MB | 89 MB |
+Measured with 50,000 sets of records, without DNSSEC, in a container with one processor and 256 MB, on an Apple M2 busy with
+other work (a load of 4 to 5 for 8 processors), with 300 edits of one set, one after another:
 
-The worst case is a zone of 50,000 sets where every one has a warning, because each edit compares all of them with the
-ones that were there before. Measured apart:
+| | 500 zones of 100 sets | 1 zone of 50,000 sets | 1 zone of 50,000 sets, all with a warning |
+|---|---|---|---|
+| Start | 0.1 s | 0.1 s | 0.1 s |
+| Memory of the process after it | 45 MB | 44 MB | 54 MB |
+| An edit of one set, from the request to the answers: median | 5.5 ms | 7.3 ms | 9.1 ms |
+| The same: 99% of them | 14 ms | 14 ms | 24 ms |
+| Largest memory of the container during the edits | 74 MB | 88 MB | 126 MB |
 
-| An edit of one set, in 1 zone of 50,000 sets, all with a warning | |
-|---|---|
-| Median | 309 ms |
-| The slowest one | 516 ms |
-| Largest memory | 123 MB |
+[performance.md](performance.md) has the same with lists and queries at the same time.
 
 ### Problems of a zone
 

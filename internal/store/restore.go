@@ -129,7 +129,7 @@ func (s *Store) restore(ctx context.Context, r Restore, dry bool) (Restoration, 
 	out := restorer{Restore: r}
 	result, err := s.edit(ctx, r.Author, r.Source, dry, func(e *editor) ([]EditItem, error) {
 		out.editor = e
-		if err := permitted(ctx, r.Allowed); err != nil {
+		if err := s.permitted(ctx, r.Allowed); err != nil {
 			return nil, err
 		}
 		zone, err := e.load(r.Zone)

@@ -576,7 +576,8 @@ of service. So before the first signature of a zone, the server counts what the 
 
 - 86 bytes for each signature, which are as many as the keys for each set and each record of the proof, and 24 for each
   record of the proof. During a change of key, or of the kind of proof, the zone needs both the old and the new ones;
-- what an edit takes for a moment, to make the zone again: some 400 bytes for each name, and the proof once more;
+- what an edit may take for a moment, when much of the zone changes and all of it is made again: some 400 bytes for each
+  name, and the proof once more;
 - what the other zones that are being signed will still take.
 
 With what is already in use, that has to fit in five eighths of the memory of the container, or of the systemd unit, or of
