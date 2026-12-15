@@ -56,18 +56,22 @@ Starts the server in the foreground, in this order:
 3. opens the [database](storage.md) in `data_dir`, and reads the zones into memory;
 4. reads the [accounts](accounts.md) and, with `sync.new_group`, creates the first administrator when there is none.
    A warning in the log says when `admin.username` and `admin.password` are still set and of no use any more;
-5. opens the [DNS service](dns.md) on `dns.listen`, over UDP and TCP;
-6. opens the [web interface](web-interface.md#opening-it) and the [HTTP API](api.md) on `http.listen` and, with a
+5. signs the zones that have [DNSSEC](dnssec.md), so that the first answer has its signatures. With large zones this takes a
+   while: until the end, `/readyz` still answers `not ready`, and the DNS port is closed. A zone that takes long is
+   [signed apart](dns.md#while-a-zone-is-not-signed-as-it-should-be), after the start;
+6. opens the [DNS service](dns.md) on `dns.listen`, over UDP and TCP;
+7. opens the [web interface](web-interface.md#opening-it) and the [HTTP API](api.md) on `http.listen` and, with a
    certificate, on `https.listen`;
-7. opens the socket `udns.sock` in `data_dir`, only for [admin reset-password](#admin-reset-password);
-8. is ready, and logs a `started` record.
+8. opens the socket `udns.sock` in `data_dir`, only for [admin reset-password](#admin-reset-password);
+9. is ready, and logs a `started` record. A server that waits for its first copy logs it too, and is not ready: see below.
 
 A server without data does not know where they come from, and does not start without one of these:
 
 - `sync.new_group: true`, in the first server of a new group, with `admin.username` and `admin.password`. With data
   in the folder, it is not needed any more;
-- `sync.peers`, in the others, with `sync.group_secret`. This version does not synchronize yet: such a server starts, and
-  has no zones nor accounts.
+- `sync.peers`, in the others, with `sync.group_secret`. Until the first copy of the data is complete, such
+  a server is not ready: DNS queries get `SERVFAIL`, `/readyz` answers 503, `healthcheck` fails, with exit code 1, and nobody can
+  sign in. This version does not synchronize yet, so the wait has no end.
 
 An empty `metrics.listen`, `dns.listen`, `http.listen` or `https.listen` leaves that service off. The fields of `started` say what is running:
 
@@ -86,9 +90,11 @@ An invalid configuration, a log destination that cannot be opened, an address al
 damaged or in use by another process, or a master key that is missing or is not the one of the database stops the
 server at once, with exit code 1 and a message on the standard error. What had already started is closed. An unknown
 option or an extra argument stops it with exit code 2 and the usage. The message, and the `error` record with the same
-text, name the key to look at, never its value:
+text, name the key to look at, never its value. The one of the [logs](logging.md#files) has the path too, which says what to
+correct, and only goes to the standard error, since there are no logs yet:
 
 ```text
+udns-server serve: cannot start the logs: log.file.dir: the log folder /data/logs cannot be written: permission denied
 udns-server serve: cannot start the DNS service: dns.listen: listen udp4: bind: address already in use
 udns-server serve: cannot open the database: data_dir: the master key is missing: udns.db has data and master.key is not there; restore the key file that goes with this database. No data was changed
 ```

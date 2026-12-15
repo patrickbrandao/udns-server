@@ -14,6 +14,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth/rules"
 	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/config"
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	"github.com/patrickbrandao/udns-server/web"
@@ -49,7 +50,12 @@ func (s *server) startAccounts(ctx context.Context) error {
 		}
 	} else if s.empty && !s.cfg.Sync.NewGroup {
 		s.logger.Warn("this server has no data, and waits for the ones of the servers in sync.peers; this version does not " +
-			"synchronize yet, so it answers no zone and nobody can sign in")
+			"synchronize yet, so it is never ready: DNS queries get SERVFAIL, and nobody can sign in")
+		// Before the DNS service and the API begin. An administrator comes with the copy too.
+		s.health.SetWaiting(true)
+		if s.sys.waiting != nil {
+			s.sys.waiting(s.firstCopyDone)
+		}
 		return nil
 	}
 	administrators, err := s.auth.Administrators(ctx)
@@ -65,6 +71,31 @@ func (s *server) startAccounts(ctx context.Context) error {
 			"administrator; remove both, so that the password is not left there")
 	}
 	return nil
+}
+
+// firstCopyDone ends the wait for the first copy, once all of it is in the database and its zones are in memory. It is the only
+// thing that ends it, and what the DNS service, /readyz, the metrics and the API say changes with it, at the same time, because
+// all of them ask health.
+//
+// Nothing calls it in this version, which does not synchronize: the synchronization will. A server that stops in the middle of
+// the copy has data when it starts again: startAccounts will then need to know that the copy is not whole.
+func (s *server) firstCopyDone() {
+	s.health.SetWaiting(false)
+	s.logger.Info("the first copy of the data of the group is complete")
+}
+
+// answeredZones is where the DNS service gets the zones: none, not even the ones that came already, until the first copy is
+// whole. Every answer is then SERVFAIL, so that the resolver asks another server (specs/005).
+type answeredZones struct {
+	db     database
+	health *metrics.Health
+}
+
+func (z answeredZones) Zones() *dns.Zones {
+	if z.health.Waiting() {
+		return nil
+	}
+	return z.db.Zones()
 }
 
 // service is the HTTP or the HTTPS service.
@@ -84,7 +115,7 @@ type serviceFailure struct {
 func (s *server) startHTTP(ctx context.Context) error {
 	s.api = api.New(api.Options{
 		Store: s.db, Signer: s.signer, Auth: s.auth, Logger: s.logger, Server: s.cfg.Server.Name, Started: s.start,
-		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies,
+		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
 	})
 	s.failures = make(chan serviceFailure, 2) // one for each service, so that nobody waits
 	if s.cfg.HTTP.Listen == "" {

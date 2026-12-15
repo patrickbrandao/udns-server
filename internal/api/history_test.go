@@ -237,6 +237,58 @@ func TestCreatedAgain(t *testing.T) {
 	}
 }
 
+// A server that did not know that the zone was created again goes on changing the old one, after others changed the new one. An
+// editor sees nothing of these late batches, and all of what comes before them.
+func TestHistoryPastLateBatches(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	admin, editor := x.signedIn("admin", true, false), x.signedIn("editor", false, false)
+	old := x.zone("example.com").Version
+	x.do(call{method: del, path: "/zones/example.com", session: admin, ifMatch: old.String()}).want(204, "")
+	x.addZone("example.com")
+	x.permit("editor", "example.com", auth.Editor)
+	again := x.zone("example.com").Version
+
+	// The newest ones are of the old zone too, and there are two of them in a row.
+	zone, at := mustName("example.com"), again
+	var want []string
+	for i, created := range []store.Version{again, old, again, old, old, again, old, old} {
+		at.Time, at.Server = at.Time+1, 7
+		text := fmt.Sprintf(`"new %d"`, i)
+		if created == old {
+			text = fmt.Sprintf(`"late %d"`, i)
+		} else {
+			want = append([]string{fmt.Sprintf("far api 0000000000000007: (created t%d TXT ->[%s] true)\n", i, text)}, want...)
+		}
+		name := must[dns.Name](t)(dns.ParseRelativeName(fmt.Sprintf("t%d", i), zone))
+		set := must[dns.RRset](t)(dns.ParseRRset(name, dns.TypeTXT, 60, []string{text}, zone))
+		must[store.Result](t)(x.store.Apply(t.Context(), store.Batch{BatchInfo: store.BatchInfo{Origin: 7, Seq: uint64(i) + 1, Version: at, Author: "far",
+			Source: store.SourceAPI, Time: time.UnixMilli(int64(at.Time)).UTC()}, //nolint:gosec // G115: it is now
+			Changes: []store.Change{{Key: store.RRsetKey(zone, name, dns.TypeTXT), Op: store.OpPut, Value: store.Value{RRset: &set}, Created: store.Creations{Zone: created}}}}))
+	}
+	read := func(session string, limit int) (text string, pages int) {
+		for next := ""; ; {
+			got := x.do(call{method: get, path: fmt.Sprintf("/zones/example.com/history?limit=%d%s", limit, next), session: session}).want(200, "")
+			text, pages = text+historyText(got), pages+1
+			if got.body["next_cursor"] == nil {
+				return text, pages
+			}
+			next = got.after(next)
+		}
+	}
+	for limit, wantPages := range map[int]int{1: 4, 2: 2, 3: 2, 100: 1} {
+		got, pages := read(editor, limit)
+		// The last one is the creation of the zone.
+		if !strings.HasPrefix(got, strings.Join(want, "")) || strings.Count(got, "\n") != len(want)+1 || !strings.Contains(got, "(zone created true)") ||
+			strings.Contains(got, "late") || pages != wantPages {
+			t.Errorf("for an editor, limit %d, %d pages:\n%s\nwant first:\n%s", limit, pages, got, strings.Join(want, ""))
+		}
+	}
+	if got, _ := read(admin, 2); strings.Count(got, "late") != 5 {
+		t.Errorf("for an administrator:\n%s", got)
+	}
+}
+
 func TestRestore(t *testing.T) {
 	x := newTester(t)
 	x.addZone("example.com")

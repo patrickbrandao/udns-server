@@ -66,22 +66,29 @@ func commitEdit(t *testing.T, db *store.Store, items ...store.EditItem) store.Ve
 	return res.Version
 }
 
-// seedZone puts testZone, where www has the address 192.0.2.1 and big has an answer of about
-// 28 KB, in the database of a data folder, which no server may be using.
-func seedZone(t *testing.T, dir string) {
+// zoneItems returns testZone, where www has the address 192.0.2.1 and big, which is the last item, has an
+// answer of about 28 KB.
+func zoneItems(t *testing.T) []store.EditItem {
 	t.Helper()
-	db, err := store.Open(t.Context(), dir)
-	must(t, err)
 	var big []string
 	for i := range 110 {
 		big = append(big, fmt.Sprintf(`"%03d%s"`, i, strings.Repeat("x", 250)))
 	}
-	commitEdit(t, db,
-		store.EditItem{Key: store.ZoneKey(dnsName(t, testZone)), Value: store.Value{Data: json.RawMessage(`{}`)}},
+	return []store.EditItem{
+		{Key: store.ZoneKey(dnsName(t, testZone)), Value: store.Value{Data: json.RawMessage(`{}`)}},
 		recordSet(t, testZone, dns.TypeSOA, "ns1.example.net. admin.example.net. 1 7200 600 3600000 60"),
 		recordSet(t, testZone, dns.TypeNS, "ns1.example.net."),
 		recordSet(t, testHost, dns.TypeA, "192.0.2.1"),
-		recordSet(t, "big."+testZone, dns.TypeTXT, big...))
+		recordSet(t, "big."+testZone, dns.TypeTXT, big...),
+	}
+}
+
+// seedZone puts testZone, as zoneItems has it, in the database of a data folder, which no server may be using.
+func seedZone(t *testing.T, dir string) {
+	t.Helper()
+	db, err := store.Open(t.Context(), dir)
+	must(t, err)
+	commitEdit(t, db, zoneItems(t)...)
 	must(t, db.Close())
 }
 
@@ -710,6 +717,46 @@ func TestServeStopStuckOpening(t *testing.T) {
 	waitExit(t, done)
 	if !strings.Contains(e.stderr.String(), "shutdown took longer than 1ms; exiting now\n") {
 		t.Errorf("stderr %q", e.stderr.String())
+	}
+}
+
+// stuckListener is a listener whose Close does not return until release is closed, whatever limit the server has.
+type stuckListener struct {
+	net.Listener
+	release <-chan struct{}
+}
+
+func (l stuckListener) Close() error {
+	<-l.release
+	return l.Listener.Close()
+}
+
+// TestServeStopStuckListener stops a server that is up with a service that takes no notice of its limit to stop: the watchdog
+// ends the process.
+func TestServeStopStuckListener(t *testing.T) {
+	e := newTestEnv(t, nil)
+	e.listenAnywhere()
+	e.sys.shutdownLimit = time.Millisecond
+	release := make(chan struct{})
+	listen := e.sys.listen
+	e.sys.listen = func(ctx context.Context, network, address string) (net.Listener, error) {
+		ln, err := listen(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return stuckListener{ln, release}, nil
+	}
+	_, done := startServe(t, e)
+	e.signal(syscall.SIGTERM)
+	waitFor(t, startTimeout, "the watchdog", func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return len(e.exits) > 0 && e.exits[0] == exitFailure
+	})
+	close(release)
+	waitExit(t, done) // here, the exit of the watchdog does not end the process
+	if want := "udns-server serve: shutdown took longer than 1ms; exiting now\n"; !strings.Contains(e.stderr.String(), want) {
+		t.Errorf("stderr %q, want it with %q", e.stderr.String(), want)
 	}
 }
 

@@ -92,6 +92,9 @@ type system struct {
 	// hupTaken, when not nil, is called by serve each time it takes a SIGHUP, before it
 	// looks for a shutdown request again; the tests deliver one there.
 	hupTaken func()
+	// waiting, when not nil, is called by serve when it begins to wait for the first copy, with
+	// what ends the wait (server.firstCopyDone): the tests do what the synchronization will do.
+	waiting func(firstCopyDone func())
 }
 
 func newSystem(stdout, stderr io.Writer) *system {

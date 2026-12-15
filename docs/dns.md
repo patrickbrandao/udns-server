@@ -166,7 +166,8 @@ closed, and one that read 4,000 received everything in 28 seconds.
 
 A connection that ends counts in the limits until the client has received all the answers, for up to 10 seconds more.
 After that, the rest is thrown away, and the client sees the connection reset. So a client that asks and does not read
-leaves no data in the system that is not counted. When the server stops, it waits for the clients in the same way.
+leaves no data in the system that is not counted. When the server stops, it waits for the clients in the same way, but for
+up to 2 seconds in total.
 
 What the limits do not count is the record, without data, that the system keeps of a connection that the server closed
 first and whose client has everything: for 10 seconds when the client does not close its side, and for 60 after it does

@@ -2,7 +2,7 @@
 
 User documentation for operators, administrators and developers, derived from the [specifications](../specs/INDEX.md).
 
-There is nothing to install yet. Pages are added along with each feature.
+[Docker](docker.md) and [Command line](cli.md) say how to start a server. Pages are added along with each feature.
 
 - [Command line](cli.md)
 - [Web interface](web-interface.md)

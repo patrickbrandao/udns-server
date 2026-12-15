@@ -11,18 +11,30 @@ import (
 // not ready. Its methods are safe for concurrent use.
 type Health struct {
 	ready         atomic.Bool
+	waiting       atomic.Bool
 	writesStopped atomic.Bool
 }
 
-// SetReady sets whether the server is ready to answer. The server sets it once the zones
-// are in memory and the ports are open, and clears it when it begins to shut down.
+// SetReady sets whether the server has started. The server sets it once the zones are in
+// memory and the ports are open, and clears it when it begins to shut down.
 func (h *Health) SetReady(ready bool) {
 	h.ready.Store(ready)
 }
 
+// SetWaiting sets whether the server waits for its first whole copy of the data of its group
+// (specs/008). Until it has one, it is not ready, whatever SetReady says.
+func (h *Health) SetWaiting(waiting bool) {
+	h.waiting.Store(waiting)
+}
+
+// Waiting reports whether the server waits for its first whole copy.
+func (h *Health) Waiting() bool {
+	return h.waiting.Load()
+}
+
 // Ready reports whether the server is ready to answer.
 func (h *Health) Ready() bool {
-	return h.ready.Load()
+	return h.ready.Load() && !h.waiting.Load()
 }
 
 // SetWritesStopped sets whether the database refuses every change until the server

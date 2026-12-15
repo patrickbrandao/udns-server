@@ -14,7 +14,12 @@ authentication: keep it on the loopback address, or restrict it in the firewall.
 `udns-server healthcheck`.
 
 The server is ready once the zones are in memory and its ports are open, and stops being ready as soon as it begins to
-shut down. The endpoint itself opens first, so that both paths answer while the zones are read.
+shut down. The endpoint itself opens first, so that both paths answer while the zones are read and signed.
+
+A server that waits for the first copy of the data of its group (`sync.peers`, without data and without `sync.new_group`)
+is not ready: `/readyz` answers 503, `udns_ready` is 0, every DNS query of a zone gets `SERVFAIL`, so that the resolver asks
+another server, and the API answers `not_ready`. All of them change together when the copy is complete. `/healthz` answers
+200 meanwhile. A server that already has data does not wait: it is ready also when it reaches no other server.
 
 After a disk error, the database may refuse every change until the server restarts ([Storage](storage.md#durability)).
 DNS queries are still answered from memory, so the server is still ready, with the code 200, and the answer of `/readyz`
@@ -132,4 +137,4 @@ The queues and destinations are described in [Logging](logging.md). `queue` is `
 
 A growing `dropped` or `failed` count means that a destination is too slow or unreachable.
 
-Metrics for synchronization, edits, signatures and backups are added in later versions.
+Metrics for synchronization, edits and backups are added in later versions.

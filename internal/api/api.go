@@ -62,6 +62,9 @@ type Options struct {
 	SessionMax time.Duration
 	// TrustedProxies is http.trusted_proxies.
 	TrustedProxies []netip.Prefix
+	// Waiting reports whether the server still waits for the first whole copy of the data of its group. It has no
+	// accounts until then, and the answer is not_ready (specs/009).
+	Waiting func() bool
 }
 
 // API is the handler of the HTTP API. Its methods may be called concurrently.
@@ -75,8 +78,7 @@ type API struct {
 	bodies, anonymous budget
 	// large has a place for each request that may hold a large part of a zone in memory: see API.hold.
 	large chan struct{}
-	// filled: the server has data. Once it does, it does not go back.
-	filled atomic.Bool
+
 	counts counts
 
 	now func() time.Time // replaced by the tests
@@ -98,16 +100,5 @@ func (a *API) SetTrustedProxies(proxies []netip.Prefix) { a.proxies.Store(&proxi
 // IsProxy reports whether an address is of a proxy of the list.
 func (a *API) IsProxy(address netip.Addr) bool { return contains(*a.proxies.Load(), address) }
 
-// hasData reports whether the server has received or made any change. Without any, it has no accounts either,
-// and waits for the first copy of the data of its group (specs/009, not_ready).
-func (a *API) hasData(ctx context.Context) (bool, error) {
-	if a.filled.Load() {
-		return true, nil
-	}
-	received, err := a.Store.Received(ctx)
-	if err != nil || len(received) == 0 {
-		return false, err
-	}
-	a.filled.Store(true)
-	return true, nil
-}
+// waiting reports whether the server still waits for the first whole copy of the data of its group.
+func (a *API) waiting() bool { return a.Waiting != nil && a.Waiting() }

@@ -167,6 +167,15 @@ func TestHealth(t *testing.T) {
 	if !h.Ready() || !strings.Contains(gather(t, &h), "udns_ready 1\n") {
 		t.Error("SetReady(true) not reported")
 	}
+	h.SetWaiting(true)
+	if h.Ready() || !h.Waiting() || !strings.Contains(gather(t, &h), "udns_ready 0\n") {
+		t.Error("ready without the first copy")
+	}
+	h.SetReady(false) // the server stops, and the copy ends meanwhile
+	h.SetWaiting(false)
+	if h.Ready() || h.Waiting() {
+		t.Error("the end of the copy made a server that stops ready again")
+	}
 }
 
 func gather(t *testing.T, cs ...Collector) string {

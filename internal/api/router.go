@@ -310,9 +310,7 @@ func (a *API) authenticate(r *request) error {
 	if kind == nothing {
 		return newProblem("authentication_required", "Sign in, or send a token.")
 	}
-	if ready, err := a.hasData(r); err != nil {
-		return err
-	} else if !ready {
+	if a.waiting() {
 		return noData()
 	}
 	caller, err := a.callerOf(r, kind, value)

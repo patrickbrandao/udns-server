@@ -92,6 +92,9 @@ func TestNewFailsWhenLogFileCannotBeOpened(t *testing.T) {
 			if !strings.Contains(err.Error(), want) || !errors.Is(err, tc.reason) {
 				t.Errorf("New = %v; want the path %s and %v", err, want, tc.reason)
 			}
+			if !strings.HasPrefix(err.Error(), "log.file.dir: ") {
+				t.Errorf("New = %v; want the key first", err)
+			}
 			if strings.Count(err.Error(), want) != 1 {
 				t.Errorf("path repeated in %q", err)
 			}

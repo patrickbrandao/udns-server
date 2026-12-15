@@ -159,7 +159,7 @@ func (s *server) startDNS(ctx context.Context) error {
 	}
 	l, err := s.sys.listenDNS(ctx, dnsserver.Options{
 		Address:          s.cfg.DNS.Listen,
-		Handler:          dnsserver.NewResponder(s.db, s.logger).Respond,
+		Handler:          dnsserver.NewResponder(answeredZones{s.db, &s.health}, s.logger).Respond,
 		Logger:           s.logger,
 		RateLimit:        s.cfg.DNS.RateLimit,
 		RateLimitNetwork: s.cfg.DNS.RateLimitNetwork,

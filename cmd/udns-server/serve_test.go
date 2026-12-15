@@ -412,7 +412,7 @@ var startFailures = []struct {
 		"udns-server serve: invalid configuration: UDNS_LOG_LEVEL: log.level:"},
 	// /dev/null is not a folder on any system, so the folder of the logs cannot be made.
 	{"logs cannot start", map[string]string{"UDNS_LOG_FILE_DIR": "/dev/null/logs"}, []string{"serve"}, exitFailure,
-		"udns-server serve: cannot start the logs:"},
+		"udns-server serve: cannot start the logs: log.file.dir: "},
 	{"incorrect usage", nil, []string{"serve", "--bogus"}, exitUsage,
 		"udns-server serve: flag provided but not defined: -bogus\nUsage: udns-server serve"},
 	{"unexpected argument", nil, []string{"serve", "now"}, exitUsage, `udns-server serve: unexpected argument "now"`},
@@ -556,7 +556,8 @@ func TestServeFailures(t *testing.T) {
 		notDir := filepath.Join(t.TempDir(), "file")
 		writeFile(t, notDir, "")
 		e := newTestEnv(t, map[string]string{"UDNS_LOG_FILE_DIR": notDir})
-		if code := e.runWithin("serve"); code != exitFailure || !strings.Contains(e.stderr.String(), "cannot start the logs") {
+		if code := e.runWithin("serve"); code != exitFailure || !strings.Contains(e.stderr.String(), "cannot start the logs: log.file.dir: ") ||
+			!strings.Contains(e.stderr.String(), notDir) {
 			t.Errorf("exit code %d, stderr %q", code, e.stderr.String())
 		}
 	})

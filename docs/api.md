@@ -208,6 +208,7 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zone
 | headers of a request | 16 KB |
 | time to send the headers, and the whole request | 10 and 30 seconds |
 | time for the answer | 50 seconds |
+| time until the client has the whole answer | 60 seconds, from the headers of the request; then it is cut |
 | connection without a request | 60 seconds |
 | connections to each service | 256, and 64 of the same address, except a proxy of the list. At 256, a new one takes the place of a quiet one; at 64, it is refused |
 | requests at the same time | 20 for each token, session or address |

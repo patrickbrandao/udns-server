@@ -4,7 +4,8 @@ Each server keeps everything that must survive a restart in one SQLite database,
 is no external database. DNS answers come from memory and never read it.
 
 `udns-server serve` opens the database when it starts, and does not start without it: the message says the
-reason. The API, the web interface and the other ways to change zones come in later versions.
+reason. The [API](api.md) and the [web interface](web-interface.md) change what is in it; DNS UPDATE and MCP come in later
+versions.
 
 ## Files
 

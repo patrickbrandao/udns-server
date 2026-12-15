@@ -411,9 +411,11 @@ func TestStatus(t *testing.T) {
 	}
 }
 
-// Until a server has data, it has no accounts either.
+// Until a server has its first whole copy, it has no accounts either, or only some.
 func TestNotReady(t *testing.T) {
 	x := newTester(t)
+	x.addAccount("ana", false)
+	x.waiting.Store(true)
 	x.do(call{method: get, path: "/me"}).want(401, "authentication_required")
 	signIn := call{method: post, path: "/session", body: object{"username": "ana", "password": testPassword}}
 	for _, c := range []call{signIn, {method: get, path: "/me", session: "x"}, {method: get, path: "/status", token: "x"}} {
@@ -422,8 +424,11 @@ func TestNotReady(t *testing.T) {
 		}
 	}
 	x.do(call{method: get, path: "/openapi.json"}).want(200, "")
-	x.addAccount("ana", false)
+	x.waiting.Store(false)
 	x.do(signIn).want(200, "")
+
+	// The server of a new group waits for nobody, also without accounts.
+	newTester(t).do(signIn).want(401, "invalid_credentials")
 }
 
 // Somebody else changes the item between the check of the version and the writing of the change, or the disk fails.

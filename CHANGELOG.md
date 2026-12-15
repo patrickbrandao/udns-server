@@ -12,8 +12,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   itself. The server sends no `Strict-Transport-Security`. `docs/web-interface.md` says how to open it.
 - The web interface talks to the API of the server, in place of simulated data: signing in, the password, accounts,
   permissions, API tokens and the state of the server, with its warnings, work. A change made while another save is in
-  progress is no longer lost. `npm run dev` shows every screen with simulated data. The binary does not have the
-  interface yet.
+  progress is no longer lost. `npm run dev` shows every screen with simulated data.
 - DNSSEC through the HTTP API: the state of a zone, with the DS for the registrar, what is missing and until when the server
   waits, and the steps to enable it, change the key, disable it and choose between NSEC3 and NSEC. The signatures only go
   away after somebody confirms that the DS was removed, and its wait. A change whose signatures do not fit in the memory of the
@@ -76,6 +75,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Changed
 
+- A server with `sync.peers` that waits for the first copy of the data of its group says so everywhere, until the copy is
+  complete: DNS queries get `SERVFAIL` in place of `REFUSED`, `/readyz` answers 503, `udns_ready` is 0, `healthcheck` fails and
+  the API answers `not_ready`. This version does not synchronize yet, so that wait has no end. A server with data never
+  waits, also when it reaches no other one, and neither does the server of a new group, whose API no longer answers `not_ready`
+  while it has no accounts.
+- When the folder or a file of the logs cannot be written, the message of `serve` names the key, `log.file.dir`, besides the
+  path.
 - An edit, and its dry run, make again only the names that they change and the ones that depend on them, and not the whole zone: in
   a zone of 50,000 sets, some 2 ms of the processor and not 27. The history of batches with records of several types is found in
   a third of the time.

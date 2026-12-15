@@ -169,11 +169,11 @@ cleanup: the link is removed, never its target.
 At start, the server checks that it can create files in `log.file.dir` and opens the file of each type sent to
 `file`. If the folder cannot be created or written, or a file cannot be opened for appending (no permission, the
 path is a folder, or the path is a symbolic link, to a file, to a folder or to nothing), the server does not start:
-`serve` exits with code 1 and prints the path and the reason, and changes neither the link nor its target, such as:
+`serve` exits with code 1 and prints the key, the path and the reason, and changes neither the link nor its target, such as:
 
 ```text
-udns-server serve: cannot start the logs: log: the log folder /data/logs cannot be written: permission denied
-udns-server serve: cannot start the logs: log: cannot open the log file /data/logs/service.log: is a symbolic link
+udns-server serve: cannot start the logs: log.file.dir: the log folder /data/logs cannot be written: permission denied
+udns-server serve: cannot start the logs: log.file.dir: cannot open the log file /data/logs/service.log: is a symbolic link
 ```
 
 A FIFO (named pipe) in place of a log file is accepted, for a program that reads the records as they come. If no

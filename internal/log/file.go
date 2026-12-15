@@ -157,10 +157,10 @@ func newFileSink(opts FileOptions, now func() time.Time) (*fileSink, error) {
 		s.files[i].base = b
 	}
 	if err := os.MkdirAll(opts.Dir, dirMode); err != nil {
-		return nil, fmt.Errorf("log: %w", err)
+		return nil, fmt.Errorf("log.file.dir: %w", err)
 	}
 	if err := s.scan(); err != nil {
-		return nil, fmt.Errorf("log: %w", err)
+		return nil, fmt.Errorf("log.file.dir: %w", err)
 	}
 	s.prune(now())
 	return s, nil
@@ -623,11 +623,11 @@ func (s *fileSink) discard() {
 
 // start checks that the folder takes new files and opens the active file of each type
 // in slots, so that a folder or a file that cannot be written stops the server at
-// start, with the path and the reason (D-0053). Later failures are only counted. On
+// start, with the key, the path and the reason (D-0053). Later failures are only counted. On
 // error, the files opened are closed.
 func (s *fileSink) start(slots [len(fileBases)]bool) error {
 	if err := checkWritable(s.dir); err != nil {
-		return fmt.Errorf("log: the log folder %s cannot be written: %w", s.dir, pathReason(err))
+		return fmt.Errorf("log.file.dir: the log folder %s cannot be written: %w", s.dir, pathReason(err))
 	}
 	for i := range s.files {
 		if !slots[i] {
@@ -649,7 +649,7 @@ func (s *fileSink) start(slots [len(fileBases)]bool) error {
 			for j := range s.files {
 				s.closeActive(&s.files[j])
 			}
-			return fmt.Errorf("log: cannot open the log file %s: %w", path, pathReason(err))
+			return fmt.Errorf("log.file.dir: cannot open the log file %s: %w", path, pathReason(err))
 		}
 	}
 	return nil

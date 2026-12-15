@@ -55,9 +55,7 @@ func (a *API) signIn(r *request) (reply, error) {
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
-	if ready, err := a.hasData(r); err != nil {
-		return reply{}, err
-	} else if !ready {
+	if a.waiting() {
 		return reply{}, noData()
 	}
 	s, err := a.Auth.Login(r, username, config.NewSecret(password), r.client.address)

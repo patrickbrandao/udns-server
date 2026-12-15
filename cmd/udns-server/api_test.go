@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/cert"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -255,7 +256,7 @@ func TestServeWithoutData(t *testing.T) {
 	}
 
 	const waits = "this server has no data, and waits for the ones of the servers in sync.peers; this version does not " +
-		"synchronize yet, so it answers no zone and nobody can sign in"
+		"synchronize yet, so it is never ready: DNS queries get SERVFAIL, and nobody can sign in"
 	out := startOnce(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_SYNC_NEW_GROUP": "false", "UDNS_SYNC_PEERS": "192.0.2.1:2054",
 		"UDNS_SYNC_GROUP_SECRET": strings.Repeat("g", 32)})
 	if !hasRecord(t, out, waits) || hasRecord(t, out, "there is no active administrator") {
@@ -294,6 +295,92 @@ func TestServeWithoutData(t *testing.T) {
 	// With data, no key is needed any more.
 	if out = startOnce(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_SYNC_NEW_GROUP": "false"}); hasRecord(t, out, still) {
 		t.Errorf("without the keys:\n%s", out)
+	}
+}
+
+// TestServeFirstCopy runs a server that waits for its first copy: until it is whole, also when a part of it is already in the
+// database, the DNS service, the health, the metrics, healthcheck and the API all say so. They change together.
+func TestServeFirstCopy(t *testing.T) {
+	waits := map[string]string{"UDNS_LOG_SERVICE": "stdout", "UDNS_HTTP_LISTEN": anyPort, "UDNS_SYNC_NEW_GROUP": "false",
+		"UDNS_SYNC_PEERS": "192.0.2.1:2054", "UDNS_SYNC_GROUP_SECRET": strings.Repeat("g", 32)}
+	e := newTestEnv(t, waits)
+	db := keepStore(e)
+	var firstCopyDone func()
+	e.sys.waiting = func(done func()) { firstCopyDone = done }
+	addr, done := startServe(t, e)
+	started := waitRecord(t, e.stdout.String, "started")
+	if firstCopyDone == nil {
+		t.Fatal("the server does not wait")
+	}
+	// wantAll checks everything that says whether the server is ready.
+	wantAll := func(when string, ready bool, answers map[string]string) {
+		t.Helper()
+		code, body, metric, exit, status := 503, "not ready\n", "udns_ready 0", exitFailure, 503
+		if ready {
+			code, body, metric, exit, status = 200, "ready\n", "udns_ready 1", exitOK, 401
+		}
+		for name, want := range answers {
+			for _, network := range []string{"udp", "tcp"} {
+				if got := ask(t, network, e.dnsAddrs[0], name); got != want {
+					t.Errorf("%s, %s over %s: %s, want %s", when, name, network, got, want)
+				}
+			}
+		}
+		if c, b, err := httpGet(t, "http://"+addr+"/readyz"); err != nil || c != code || b != body {
+			t.Errorf("%s, /readyz: %d %q %v", when, c, b, err)
+		}
+		if c, b, err := httpGet(t, "http://"+addr+"/healthz"); err != nil || c != 200 || b != "ok\n" {
+			t.Errorf("%s, /healthz: %d %q %v", when, c, b, err)
+		}
+		if _, b, err := httpGet(t, "http://"+addr+"/metrics"); err != nil || !strings.Contains(b, "\n"+metric+"\n") {
+			t.Errorf("%s: no %q in the metrics, %v", when, metric, err)
+		}
+		if c := newTestEnv(t, e.vars).run("healthcheck"); c != exit { // its output is apart from the log
+			t.Errorf("%s, healthcheck: exit code %d, want %d", when, c, exit)
+		}
+		api := &apiClient{t: t, base: fmt.Sprint("http://", started["http"]), client: http.DefaultClient}
+		if got, answer := api.do(http.MethodPost, "/session", map[string]string{"username": "nobody", "password": adminPassword}, nil); got != status ||
+			(answer["code"] == "not_ready") == ready {
+			t.Errorf("%s, the API: %d %v", when, got, answer)
+		}
+	}
+
+	wantAll("without data", false, map[string]string{testHost: "SERVFAIL", "www.example.org": "SERVFAIL"})
+	items := zoneItems(t)
+	last := len(items) - 1
+	commitEdit(t, *db, items[:last]...)
+	wantAll("with a part of the copy", false, map[string]string{testHost: "SERVFAIL", "www.example.org": "SERVFAIL"})
+	commitEdit(t, *db, items[last])
+	firstCopyDone()
+	wantAll("with the copy", true, map[string]string{testHost: "NOERROR 192.0.2.1", "www.example.org": "REFUSED"})
+	waitRecord(t, e.stdout.String, "the first copy of the data of the group is complete")
+	stopServe(t, e, done)
+
+	// With data, a server whose peers do not answer is ready from the start (D-0010).
+	e.retry()
+	firstCopyDone = nil
+	addr, done = startServe(t, e)
+	started = waitRecord(t, e.stdout.String, "started")
+	if firstCopyDone != nil {
+		t.Error("a server with data waits for a copy")
+	}
+	wantAll("with data, and without the others", true, map[string]string{testHost: "NOERROR 192.0.2.1", "www.example.org": "REFUSED"})
+	stopServe(t, e, done)
+}
+
+// TestFirstCopyWhileStopping: the end of the copy does not make ready a server that is stopping.
+func TestFirstCopyWhileStopping(t *testing.T) {
+	e := newTestEnv(t, nil)
+	logger, err := e.sys.newLogger(ulog.Options{})
+	must(t, err)
+	defer func() { must(t, logger.Shutdown(context.Background())) }()
+	s := &server{sys: e.sys, logger: logger}
+	s.health.SetWaiting(true)
+	s.health.SetReady(true)
+	s.stop(t.Context())
+	s.firstCopyDone()
+	if s.health.Ready() {
+		t.Error("the server is ready again")
 	}
 }
 

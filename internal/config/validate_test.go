@@ -108,6 +108,24 @@ func TestValidCombinations(t *testing.T) {
 	}
 }
 
+// admin.username is checked as the name of the account that it becomes (rules.Fold): the accents go into their letters, and only then
+// come the small letters. A dotted capital I typed apart is one letter, i; the other way around it would be two characters.
+func TestAdminUsernameFolded(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		n    int
+		ok   bool
+	}{{"64 letters", 64, true}, {"65 letters", 65, false}} {
+		_, err := load(t, "", env{"UDNS_SYNC_NEW_GROUP": "true", "UDNS_ADMIN_USERNAME": strings.Repeat("I\u0307", tt.n), "UDNS_ADMIN_PASSWORD": testPassword})
+		if tt.ok != (err == nil) {
+			t.Errorf("%s: %v", tt.name, err)
+		}
+		if !tt.ok {
+			wantProblem(t, err, "UDNS_ADMIN_USERNAME", "admin.username", "invalid user name")
+		}
+	}
+}
+
 // The length of admin.password is counted as in internal/auth/rules, where an accent typed apart from its letter is not one more
 // character.
 func TestAdminPasswordLength(t *testing.T) {

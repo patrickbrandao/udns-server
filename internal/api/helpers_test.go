@@ -199,6 +199,8 @@ type tester struct {
 	clock time.Time
 	// signer is the one of the API.
 	signer *server.Signer
+	// waiting is what the API gets from Options.Waiting.
+	waiting atomic.Bool
 }
 
 type syncBuffer struct {
@@ -236,7 +238,7 @@ func newTester(t testing.TB) *tester {
 	x := &tester{t: t, store: s, log: out, clock: time.Now()}
 	x.sign(logger, 0)
 	x.API = New(Options{Store: s, Signer: x.signer, Auth: manager, Logger: logger, Server: "ns1", Started: time.Now(), SessionMax: 24 * time.Hour,
-		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}})
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, Waiting: x.waiting.Load})
 	x.now = func() time.Time { return x.clock }
 	t.Cleanup(func() {
 		manager.Close()
