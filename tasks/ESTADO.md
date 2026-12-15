@@ -6,9 +6,7 @@ Mantido pela sessão principal (D-0048). Atualizado a cada passo, para retomar d
 
 F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.0.2.
 
-Retomada em 2026-12-15 no Codex (D-0048). A reserva das tarefas 132 e 139 e as tarefas 142 a 144 estavam no
-commit local `e9e133f`. A implementação interrompida da 134 estava em `2c5adcc`, ainda sem as tabelas de desempenho.
-As tarefas 111, 132 e 139 tinham alterações sem commit nas worktrees do Claude Code.
+Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esforço alto) e Gemini 4 Carbon (revisão independente, esforço médio) conforme D-0048. Antes disso, em 2026-12-15 no Codex, a revisão de conformidade da 129 foi concluída (gerando as tarefas 145 e 146) e as worktrees de 134 e 111 avançaram em `/Users/patrickbrandao/.codex/worktrees/`; 139 e 132 mantêm trabalho parcial nas worktrees do Claude Code.
 
 ## Feito
 
@@ -153,23 +151,27 @@ As tarefas 111, 132 e 139 tinham alterações sem commit nas worktrees do Claude
 |---|---|---|
 | 134 | dns | em andamento (edição em zona grande) |
 | 111 | revisor | em andamento (lacunas de memória e de transporte nos testes) |
-| 139 | api | em andamento (prontidão e achados) |
-| 132 | api | em andamento (avisos de licença) |
+| 146 | revisor | em andamento (permissões do certificado temporário no teste da imagem) |
+| 139 | api | em andamento (prontidão e achados — aguarda 134 por `docs/dns.md` e `docs/storage.md`) |
+| 132 | api | em andamento (avisos de licença — aguarda 139 por `cmd/` e `docs/`) |
 
 ## Revisões pendentes
 
-- **No Codex**, outra instância revisa com GPT-6.3 Astra e esforço médio (D-0048). A 0.0.3 exige as revisões da F2.
+- **No Antigravity**, outra instância do papel `revisor` revisa com Gemini 4 Carbon e esforço médio (ou no Codex com GPT-6.3 Astra, D-0048). A 0.0.3 exige as revisões da F2.
   Antes da 0.1.0, rever as partes sensíveis das tarefas 119 a 126.
-- **Falta na 129:** separação entre página e API com caminhos incomuns, e limites de conexão na interface (P-08): a proteção do modelo encerrou a primeira revisão. O resto da 129 está em revisão de conformidade.
+- **Falta na 129:** separação entre página e API com caminhos incomuns, e limites de conexão na interface (P-08): a proteção do modelo encerrou a primeira revisão. A revisão de conformidade terminou em 2026-12-15.
 - **Falta na 122:** tentativa de abuso contra o servidor em execução (P-08), antes da 0.1.0.
-- Em curso: 129 (conformidade). Todas as outras entregas até a 141 já foram revisadas.
-- **Para a F2:** a tarefa que embutir a interface no binário depende da 116.
 - **Para a F4:** a limpeza por prazo não pode apagar linhas da reserva sem repor: `refill` supõe que, se há marca, a reserva está cheia (revisão da 102).
 - **Para a F5:** rodar o fuzzing de 1 hora da specs/005, com a memória medida; `make fuzz` dura 15 minutos e não limita a memória.
 - **Antes de fechar a F1:** com a máquina livre, rodar `sh test/check/selftest.sh` com os 24 casos a partir de `hook-tag-unchecked` (ordem de `--list`). 14 deles nunca rodaram com a mudança da 069.
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão de conformidade da 129 (GPT-6.3 Astra, 2026-12-15): aprovada com dois achados baixos por inspeção.
+O guia da imagem omite a criação do primeiro administrador (145). O certificado temporário do teste da imagem
+pode ficar ilegível para o contêiner com `umask 077` no Linux (146, sem reprodução ainda).
+Passaram `TestServeInterface` e testes de conteúdo, CSP, cache e gzip. P-08 continua em aberto.
 
 Revisão da 141 (Opus): aprovada com 1 médio e 2 baixos (tarefa 144). O médio, em janelas estreitas com duas abas: mudança de uma conta gravada como de outra. Sessão vencida passou em todas as ações que gravam, no Chrome. De 51 defeitos plantados, 41 acusados.
 

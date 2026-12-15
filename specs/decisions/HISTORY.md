@@ -57,7 +57,7 @@ Perguntas em aberto ficam nas specs até haver uma decisão.
 | [D-0045](0045-tipos-de-registro-do-mvp.md) | Tipos de registro editáveis no MVP | provisória (revisar se um domínio real precisar de outro tipo) | nenhuma alternativa avaliada |
 | [D-0046](0046-prazo-e-equipe.md) | Sem prazo fixo e um mantenedor | provisória (revisar se surgir data ou equipe) | nenhuma alternativa avaliada |
 | [D-0047](0047-aprovacao-das-specs-e-sessao-autonoma.md) | Specs aprovadas em bloco e sessão autônoma | aceita | aprovar fase a fase; parar para perguntar durante a sessão |
-| [D-0048](0048-coordenacao-modelos-e-revisao.md) | Coordenação, implementação com Opus ou GPT-6.2 Astra e revisão com Fable ou GPT-6.3 Astra | aceita | sessão principal escrever código; implementador revisar a própria entrega |
+| [D-0048](0048-coordenacao-modelos-e-revisao.md) | Coordenação, implementação com Opus, GPT-6.2 Astra ou Gemini 4 Neon e revisão com Fable, GPT-6.3 Astra ou Gemini 4 Carbon | aceita | sessão principal escrever código; implementador revisar a própria entrega |
 | [D-0049](0049-repositorio-remoto-privado.md) | Repositório remoto privado no GitHub | aceita | só repositório local; repositório já público |
 | [D-0050](0050-versoes-por-fase.md) | Uma versão 0.x.x por fase, com release no GitHub | aceita | publicar só a partir da 0.1.0; esperar a chave de assinatura |
 | [D-0051](0051-teste-com-dominio-real.md) | Teste com domínio real a cada versão, a partir da 0.1.0 | aceita | outros servidores ou domínios; agente publicar o DS |

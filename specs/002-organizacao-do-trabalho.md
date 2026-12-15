@@ -63,6 +63,10 @@ No Codex, a implementação pode usar o GPT-6.2 Astra no lugar do Opus, com esfo
 pode usar o GPT-6.3 Astra no lugar do Fable, com esforço médio. Os papéis são os mesmos da
 [D-0048](decisions/0048-coordenacao-modelos-e-revisao.md).
 
+No Antigravity, a implementação pode usar o Gemini 4 Neon (`gemini-4-neon`) no lugar do Opus, com esforço alto. A
+revisão independente pode usar o Gemini 4 Carbon (`gemini-4-carbon`) no lugar do Fable, com esforço médio. Os papéis
+são os mesmos da [D-0048](decisions/0048-coordenacao-modelos-e-revisao.md).
+
 Arquivos de controle da sessão autônoma, mantidos pela sessão principal:
 
 - `tasks/ESTADO.md`: fase atual, tarefas em andamento, pendências e resultado da última auditoria;
