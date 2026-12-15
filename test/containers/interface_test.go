@@ -74,7 +74,9 @@ func hostPort(t *testing.T, c container, port string) string {
 	return bindAddress + ":" + published[0].HostPort
 }
 
-// writeCertificate writes a certificate of the test, which the user of the container can read.
+// writeCertificate writes an ephemeral certificate and key that the container user (10001) can
+// read through a bind mount, even when the host runs with a restrictive umask such as 077. The
+// parent run folder keeps its own permissions so the execution folder stays isolated.
 func writeCertificate(t *testing.T, dir string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -94,8 +96,15 @@ func writeCertificate(t *testing.T, dir string) {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	for name, block := range map[string]*pem.Block{"cert.pem": {Type: "CERTIFICATE", Bytes: der}, "private.pem": {Type: "PRIVATE KEY", Bytes: private}} {
-		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(block), 0o644); err != nil {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -119,7 +119,7 @@ type run struct {
 	label   string            // label of the containers started outside Compose, and of their volumes
 	tmp     string            // temporary folder outside the repository: secrets, build context copy
 	secrets string            // env file with the generated secrets
-	shared  string            // folder under .cache/, visible to Docker: the probe binary
+	shared  string            // isolated (0700) folder under .cache/ holding files bind-mounted into containers
 	probe   string            // probe binary for the architecture of the image
 	arch    string            // architecture of the image
 	cgroup2 bool              // the Docker engine uses cgroup v2
@@ -188,9 +188,7 @@ func newRun(t *testing.T) *run {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(r.shared, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	makeSharedDir(t, r.shared)
 
 	r.secrets = filepath.Join(r.tmp, "secrets.env")
 	var b strings.Builder
@@ -217,6 +215,22 @@ func randomHex(t *testing.T, n int) string {
 		t.Fatal(err)
 	}
 	return hex.EncodeToString(b)
+}
+
+// makeSharedDir creates the per-run folder with mode 0700, without changing the permissions of
+// existing parent folders. Files mounted into containers live inside it with explicit modes, so
+// Docker can bind-mount them for UID 10001 while other local users cannot traverse the run folder.
+func makeSharedDir(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // --- Commands ---------------------------------------------------------------------------------
@@ -681,6 +695,11 @@ func (r *run) buildImage(t *testing.T) {
 		"go", "build", "-trimpath", "-o", r.probe, "./test/containers/probe")
 	if build.err != nil {
 		t.Fatal(build.err)
+	}
+	// Under a restrictive umask such as 077, `go build` writes 0700; UID 10001 needs 0755 to run
+	// the bind-mounted /probe inside the container.
+	if err := os.Chmod(r.probe, 0o755); err != nil {
+		t.Fatal(err)
 	}
 }
 
