@@ -374,3 +374,129 @@ func TestTrustedKeys(t *testing.T) {
 		}
 	}
 }
+
+// TestDelegationWithCNAME checks a delegation that also has a conflicting CNAME, with and without DS,
+// across NSEC and NSEC3, and across incremental Patch and re-signing transitions.
+func TestDelegationWithCNAME(t *testing.T) {
+	const dsLine = "sub DS 12345 13 2 d4b7d520e7bb5f0f67674a0cceb1e3e0614b93c4f9e99b8383f6a1e4469da50a\n"
+	const base = soaLine + "@ NS ns1\nns1 A 192.0.2.1\nwww A 192.0.2.2\nalias CNAME sub\n"
+	origin := mustName(t, "Example")
+
+	type query struct {
+		name string
+		typ  dns.Type
+		want validate.Kind
+	}
+	steps := []struct {
+		what  string
+		extra string
+		tests []query
+	}{
+		{
+			what:  "delegation with CNAME, no DS",
+			extra: "sub NS ns.sub\nns.sub A 192.0.2.3\nsub CNAME www\n",
+			tests: []query{
+				{"sub.Example", dns.TypeDS, validate.NoData},
+				{"SUB.Example", dns.TypeDS, validate.NoData},
+				{"sub.Example", dns.TypeA, validate.UnsignedDelegation},
+				{"sub.Example", dns.TypeCNAME, validate.UnsignedDelegation},
+				{"sub.Example", dns.TypeANY, validate.UnsignedDelegation},
+				{"sub.Example", dns.TypeNS, validate.UnsignedDelegation},
+				{"a.sub.Example", dns.TypeDS, validate.UnsignedDelegation},
+				{"a.sub.Example", dns.TypeA, validate.UnsignedDelegation},
+				{"a.sub.Example", dns.TypeCNAME, validate.UnsignedDelegation},
+				{"a.sub.Example", dns.TypeANY, validate.UnsignedDelegation},
+				{"alias.Example", dns.TypeDS, validate.NoData},
+				{"alias.Example", dns.TypeA, validate.UnsignedDelegation},
+			},
+		},
+		{
+			what:  "delegation with CNAME and DS",
+			extra: "sub NS ns.sub\nns.sub A 192.0.2.3\nsub CNAME www\n" + dsLine,
+			tests: []query{
+				{"sub.Example", dns.TypeDS, validate.Positive},
+				{"SUB.Example", dns.TypeDS, validate.Positive},
+				{"sub.Example", dns.TypeA, validate.SignedDelegation},
+				{"sub.Example", dns.TypeCNAME, validate.SignedDelegation},
+				{"sub.Example", dns.TypeANY, validate.SignedDelegation},
+				{"sub.Example", dns.TypeNS, validate.SignedDelegation},
+				{"a.sub.Example", dns.TypeDS, validate.SignedDelegation},
+				{"a.sub.Example", dns.TypeA, validate.SignedDelegation},
+				{"a.sub.Example", dns.TypeCNAME, validate.SignedDelegation},
+				{"a.sub.Example", dns.TypeANY, validate.SignedDelegation},
+				{"alias.Example", dns.TypeDS, validate.Positive},
+				{"alias.Example", dns.TypeA, validate.SignedDelegation},
+			},
+		},
+		{
+			what:  "DS removed, delegation with CNAME remains",
+			extra: "sub NS ns.sub\nns.sub A 192.0.2.3\nsub CNAME www\n",
+			tests: []query{
+				{"sub.Example", dns.TypeDS, validate.NoData},
+				{"sub.Example", dns.TypeA, validate.UnsignedDelegation},
+				{"sub.Example", dns.TypeCNAME, validate.UnsignedDelegation},
+				{"sub.Example", dns.TypeANY, validate.UnsignedDelegation},
+			},
+		},
+		{
+			what:  "NS removed, CNAME becomes authoritative",
+			extra: "ns.sub A 192.0.2.3\nsub CNAME www\n",
+			tests: []query{
+				{"sub.Example", dns.TypeDS, validate.NoData},
+				{"sub.Example", dns.TypeA, validate.Positive},
+				{"sub.Example", dns.TypeCNAME, validate.Positive},
+				{"sub.Example", dns.TypeANY, validate.Positive},
+			},
+		},
+		{
+			what:  "NS and DS restored alongside CNAME",
+			extra: "sub NS ns.sub\nns.sub A 192.0.2.3\nsub CNAME www\n" + dsLine,
+			tests: []query{
+				{"sub.Example", dns.TypeDS, validate.Positive},
+				{"sub.Example", dns.TypeA, validate.SignedDelegation},
+				{"sub.Example", dns.TypeCNAME, validate.SignedDelegation},
+				{"sub.Example", dns.TypeANY, validate.SignedDelegation},
+			},
+		},
+	}
+
+	for _, d := range denials() {
+		config := Config{d, []*PrivateKey{testKey(t, 1)}}
+		var old *Zone
+		for _, step := range steps {
+			rebuilt := newZone(t, origin, setsOf(t, origin, base+step.extra), config)
+			zone := rebuilt
+			if old != nil {
+				checkPatch(t, rebuilt, old, hashName)
+				zone = patched(t, old.zone, rebuilt)
+			}
+			z, _ := signAll(t, zone, config, old, testNow)
+			checkZone(t, z, testNow)
+			fresh := z
+			if old != nil {
+				fresh, _ = signAll(t, rebuilt, config, nil, testNow)
+			}
+			for _, q := range step.tests {
+				name := mustName(t, q.name)
+				if kind := checkAnswer(t, z, name, q.typ); kind != q.want {
+					t.Errorf("%s (%s): %s %s is %q, want %q", d, step.what, q.name, q.typ, kind, q.want)
+				}
+				if q.typ == dns.TypeDS && strings.EqualFold(q.name, "sub.Example") && step.what != "NS removed, CNAME becomes authoritative" {
+					_, ans, _ := z.answer(t, name, q.typ)
+					for _, r := range ans {
+						if r.Type == dns.TypeCNAME {
+							t.Errorf("%s (%s): %s DS returned CNAME in answer section", d, step.what, q.name)
+						}
+					}
+					if q.want == validate.NoData && len(ans) != 0 {
+						t.Errorf("%s (%s): %s DS returned %d answer records, want 0", d, step.what, q.name, len(ans))
+					}
+				}
+				if fresh != z {
+					compareSignedAnswer(t, z, fresh, name, q.typ)
+				}
+			}
+			old = z
+		}
+	}
+}

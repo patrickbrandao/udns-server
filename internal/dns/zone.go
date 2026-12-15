@@ -408,7 +408,14 @@ func (z *Zone) Lookup(name Name, t Type) Result {
 	}
 	if p.node != none {
 		n := &z.nodes[p.node]
-		if i, found, alias := n.answer(t); found {
+		var i int
+		var found, alias bool
+		if p.cut == p.node { // RFC 4035, section 3.1.4.1: at a delegation, only DS belongs to this zone
+			i, found = n.search(t)
+		} else {
+			i, found, alias = n.answer(t)
+		}
+		if found {
 			s := &n.sets[i]
 			r.Kind, r.Set, r.Position = Found, s.WithName(name), int(n.first)+i
 			switch {

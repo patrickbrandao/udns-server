@@ -275,7 +275,7 @@ func checkPatch(t testing.TB, data []byte, done kinds) {
 		checkSame(t, z, old)
 		for range 4 {
 			name := p.name(zone)
-			for _, typ := range []Type{TypeA, TypeMX, TypeNS, TypeDS, TypeSVCB, TypeHTTPS, TypeANY} {
+			for _, typ := range []Type{TypeA, TypeCNAME, TypeMX, TypeNS, TypeDS, TypeSVCB, TypeHTTPS, TypeANY} {
 				compareAnswers(t, after, want, name, typ)
 			}
 		}
@@ -503,5 +503,75 @@ func TestReplace(t *testing.T) {
 	other, _ := zoneOf(t, "c.example", apex)
 	if all.Replace(after[0], other) != nil {
 		t.Error("a zone took the place of none")
+	}
+}
+
+// TestPatchDelegationWithCNAME checks that Patch and NewZone produce identical zones, problems,
+// and lookup results when a delegation also has a conflicting CNAME, with and without DS.
+func TestPatchDelegationWithCNAME(t *testing.T) {
+	const dsLine = "sub DS 1 13 2 0000000000000000000000000000000000000000000000000000000000000000\n"
+	const base = apex + "www A 192.0.2.1\nalias CNAME sub\nns.sub A 192.0.2.2\n"
+	origin := mustName(t, "example")
+	sub := mustName(t, "sub.example")
+	below := mustName(t, "a.sub.example")
+	alias := mustName(t, "alias.example")
+
+	steps := []struct {
+		what   string
+		extra  string
+		wantDS string
+	}{
+		{"delegation with CNAME, no DS", "sub NS ns.sub\nsub CNAME www\n", "NoData example. SOA"},
+		{"delegation with CNAME and DS", "sub NS ns.sub\nsub CNAME www\n" + dsLine, "Found sub.example. DS"},
+		{"DS removed", "sub NS ns.sub\nsub CNAME www\n", "NoData example. SOA"},
+		{"NS removed, CNAME authoritative", "sub CNAME www\n", "Alias sub.example. CNAME"},
+		{"NS and DS restored with CNAME", "sub NS ns.sub\nsub CNAME www\n" + dsLine, "Found sub.example. DS"},
+		{"CNAME removed, clean signed delegation", "sub NS ns.sub\n" + dsLine, "Found sub.example. DS"},
+	}
+
+	z, _ := NewZone(origin, setsOf(t, origin, base))
+	for _, step := range steps {
+		want, _ := NewZone(origin, setsOf(t, origin, base+step.extra))
+		type id struct {
+			name Name
+			typ  Type
+		}
+		prev := make(map[id]RRset, z.NumSets())
+		for i := range z.NumSets() {
+			s := z.Set(i)
+			prev[id{s.Name.Lower(), s.Type}] = s
+		}
+		var changes []RRset
+		for i := range want.NumSets() {
+			s := want.Set(i)
+			k := id{s.Name.Lower(), s.Type}
+			if old, ok := prev[k]; !ok || !old.Equal(&s) {
+				changes = append(changes, s)
+			}
+			delete(prev, k)
+		}
+		for _, removed := range prev {
+			changes = append(changes, RRset{Name: removed.Name, Type: removed.Type})
+		}
+
+		after, found, ok := z.patch(changes)
+		if !ok {
+			t.Fatalf("%s: expected incremental patch", step.what)
+		}
+		remade, foundRemade := z.remake(changes)
+		checkSame(t, after, want)
+		checkSame(t, remade, want)
+		checkFindings(t, z.problems, want.problems, found)
+		checkFindings(t, z.problems, want.problems, foundRemade)
+
+		if r := after.Lookup(sub, TypeDS); show(&r) != step.wantDS {
+			t.Errorf("%s: Lookup(sub, DS) = %s, want %s", step.what, show(&r), step.wantDS)
+		}
+		for _, q := range []Name{sub, below, alias} {
+			for _, typ := range []Type{TypeDS, TypeA, TypeCNAME, TypeANY, TypeNS} {
+				compareAnswers(t, after, want, q, typ)
+			}
+		}
+		z = after
 	}
 }

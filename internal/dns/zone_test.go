@@ -97,6 +97,11 @@ sub DS 1 13 2 0000000000000000000000000000000000000000000000000000000000000000
 ns.sub A 192.0.2.2
 under.sub NS ns.sub
 lame NS ns.example.net.
+lamecname NS ns.example.net.
+lamecname CNAME www
+subcname NS ns.example.net.
+subcname CNAME www
+subcname DS 1 13 2 0000000000000000000000000000000000000000000000000000000000000000
 star.x A 192.0.2.1
 star.x TXT a
 *.x CNAME www
@@ -159,12 +164,26 @@ star.x TXT a
 		{others, "a.sub", "DS", "Referral sub.example. NS", ""},
 		{others, "sub", "DS", "Found sub.example. DS", "sub"},
 		{others, "lame", "DS", "NoData example. SOA", "lame"},
+		{others, "lamecname", "DS", "NoData example. SOA", "lamecname"},
+		{others, "LaMeCnAmE", "DS", "NoData example. SOA", "LaMeCnAmE"},
+		{others, "lamecname", "A", "Referral lamecname.example. NS", ""},
+		{others, "lamecname", "CNAME", "Referral lamecname.example. NS", ""},
+		{others, "lamecname", "ANY", "Referral lamecname.example. NS", ""},
+		{others, "a.lamecname", "DS", "Referral lamecname.example. NS", ""},
+		{others, "subcname", "DS", "Found subcname.example. DS", "subcname"},
+		{others, "SuBcNaMe", "DS", "Found SuBcNaMe.example. DS", "SuBcNaMe"},
+		{others, "subcname", "A", "Referral subcname.example. NS", ""},
+		{others, "subcname", "CNAME", "Referral subcname.example. NS", ""},
+		{others, "subcname", "ANY", "Referral subcname.example. NS", ""},
+		{others, "a.subcname", "DS", "Referral subcname.example. NS", ""},
 		{others, "sub0", "A", "NoName example. SOA", "@"},
 
 		{"www A 192.0.2.1", "www", "A", "Found www.example. A", "www"},
 		{"www A 192.0.2.1", "www", "MX", "NoSOA", "www"},
 		{"www A 192.0.2.1", "ftp", "A", "NoSOA", "@"},
 		{"www A 192.0.2.1", "@", "A", "NoSOA", "@"},
+		{"sub NS ns.example.net.\nsub CNAME www", "sub", "DS", "NoSOA", "sub"},
+		{"sub NS ns.example.net.\nsub CNAME www\nsub DS 1 13 2 0000000000000000000000000000000000000000000000000000000000000000", "sub", "DS", "Found sub.example. DS", "sub"},
 		{"", "@", "SOA", "NoSOA", "@"},
 	}
 	origin := mustName(t, "example")
@@ -729,8 +748,14 @@ func (m *model) lookup(name Name, t Type) (want string, encloser Name) {
 		if _, ok := m.names[n.Lower()]; !ok {
 			break
 		}
-		if m.has(n.Lower(), TypeNS) && (i > 0 || t != TypeDS) {
-			return "Referral " + n.String() + " NS", Name{}
+		if m.has(n.Lower(), TypeNS) {
+			if i > 0 || t != TypeDS {
+				return "Referral " + n.String() + " NS", Name{}
+			}
+			if m.has(n.Lower(), TypeDS) {
+				return "Found " + name.String() + " DS", n
+			}
+			return "NoData " + name.suffixAs(m.name).String() + " SOA", n
 		}
 		encloser = n
 	}
