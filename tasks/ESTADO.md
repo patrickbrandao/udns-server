@@ -4,7 +4,7 @@ Mantido pela sessão principal (D-0048). Atualizado a cada passo, para retomar d
 
 ## Fase atual
 
-F2 — Servidor autoritativo. Próxima versão: 0.0.3. A F1 foi fechada com a 0.0.2.
+F3 — Sincronização, histórico e ACME. Próxima versão: 0.0.4. A F2 foi fechada com a 0.0.3.
 
 Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esforço alto) e Gemini 4 Carbon (revisão independente, esforço médio) conforme D-0048. Antes disso, em 2026-12-15 no Codex, a revisão de conformidade da 129 foi concluída (gerando as tarefas 145 e 146) e as worktrees de 134 e 111 avançaram em `/Users/patrickbrandao/.codex/worktrees/`; 139 e 132 mantêm trabalho parcial nas worktrees do Claude Code.
 
@@ -13,6 +13,8 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-16: **fechamento da F2 (`make check-full` em `be2b812`, máquina ociosa, `45m15s`)**: todas as etapas aprovadas (`check: all steps passed` e `check-full: all steps passed`, 0 vulnerabilidades, 0 segredos, 0 erros de lint em 3 plataformas): `web-browser` 453 ok / 222 estados / 0 falhas; `containers` 17/17; `compare` 25.205 consultas vs BIND 9.20/Knot 3.4/NSD 4.12 com 0 erradas; `validate` 5 resolvers / 7.428 + 125.008 respostas / 16 SIGKILL / 0 erradas; `crash` 600 SIGKILL / 55 paradas / 2.224 passos; `roles` 30 rotas × 12 atores = 360 checagens + 13 pendentes F3/F4 + 100 logins simultâneos (`cgroup memory.peak=128.4 MiB`); `load` 10.766–10.799 QPS DNSSEC, DNS p99 `0,087–0,209 ms` (≤ 5), API leituras p99 `9,48–33,77 ms` (≤ 100), gravações p99 `15,59–69,33 ms` (≤ 300), `ref_unit_us` `51,3–53,1 µs`; `fuzz` 19 alvos (máx. 18 B repetidas / 3 B novas < 48 B); `store-norace` 24,5 s.
+- 2026-12-16: tarefa 158 entregue (be2b812): `checkSchemaCopy` e `readLeft` em `test/crash/` atualizados para rotação de cópias `udns.db.schema-<n>` (`keptSchemaCopies = 2`) com 4 migrações, validando integridade, `user_version == n`, `servers == 1`, `migratedFrom` e teto de 2 cópias; seed da falha (`12246278761990875283`, 740 interrupções), `make crash`, mutação em `migrate.go` e `make check` aprovados. Revisada (aprovada com 1 achado médio para `dados` na F3: rotacionar cópias excedentes na abertura mesmo quando `from == len(migrations)`).
 - 2026-12-16: tarefa 157 entregue (0076ab5): corrigida corrida/deadlock em `TestQueueHasPlaceForOthers` (`internal/auth/lost_test.go:389-396`) lendo `waiting := x.gate.used.Load()` antes de lançar a goroutine e usando `<= waiting`; 200/200 execuções `-race -cpu=1,2,4,8` aprovadas e mutação em `limiter.go:71` reprovada. Revisada (aprovada sem achados).
 - 2026-12-16: tarefa 155 entregue (210505d): fechadas as 3 lacunas de mutação da revisão 154 em `internal/api/history_test.go` (`historyPageChanges = 500` com lotes compactos de 250 `A`, `hasVisible` acima de `floor` com `TXT`, e `historyChunkSize = 64 KiB` via `store_batches <= 2`); 3/3 mutações mortas e `make check` aprovado. Revisada (aprovada sem achados).
 - 2026-12-16: tarefa 156 entregue (f223113): `probe.RefUnitUS` estabilizado com `runtime.LockOSThread()` em rajadas aquecidas (`51,0–51,6 µs` em 12 rodadas, 1,2% de variância; regressão de 15 µs em `respond.go` falha `make load`), `verifyTXTLive` valida o conteúdo real do `TXT` e exige `APIWriteVerified > 0`, e `test/roles` testa recusa HTTP (`403 insecure_connection`) com cookie de sessão e token Bearer. Revisada (aprovada sem achados).
@@ -174,7 +176,6 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 158 | revisor | em andamento (corrigir `checkSchemaCopy` em `test/crash` para rotação de `keptCopies = 2` com 4 migrações; achado no `make check-full` de `0076ab5`) |
 
 ## Revisões pendentes
 
@@ -189,6 +190,8 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 158 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada com 1 achado médio fora do escopo do papel `revisor` (janela de `SIGKILL` entre o commit da última migração e `rotateCopies` em `internal/store/migrate.go:107-135`, deixando 3 cópias quando `from == len(migrations)` retorna cedo — incorporado na abertura da F3 para `dados`) e 2 baixos; 2 corridas de `check-crash.sh` (inclusive seed `12246278761990875283`), `-race` e mutação de `copyDatabase` validados.
 
 Revisão da 157 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada sem achados (280/280 execuções `-race -cpu=1,2,4,8`, pacote `internal/auth` limpo e mutação em `limiter.go:71` morta).
 
@@ -528,9 +531,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F2. Ordem: 139 (prontidão), 132 (licenças), 111 (lacunas de memória nos testes), 134 (edição em zona grande) em paralelo; 144 (conta esperada na gravação) depois da 139; 128 depois da 137 e da 144; 137 (esperas do DNSSEC) depois da 134; 138 (restauração) depois da 134 e da 136; 142 (cache da troca de chave nos validadores) depois da 111; 143 (pasta da versão) depois da 132 e da 111; 131 (desempenho e papéis) depois da 137, fechando a fase.
-
-F1 fechada em `60d93a5` (2026-12-14): `make check-full` passou inteiro, e os dois casos do autoteste que tinham reprovado em `8620adc` (85 casos, 401 conferências aprovadas) passaram. Critério de saída provado também pelo revisor da 105. F0 fechada em `eb7f115` (2026-12-13), com `make dev-up`: três servidores saudáveis, encerramento em até 1 s com código 0. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F3 (abertura após publicação da `v0.0.3`). F2 fechada em `be2b812` (2026-12-16): todas as tarefas da F2 implementadas, revisadas independentemente (`Gemini 4 Carbon`) e aprovadas em `make check-full` integral em máquina ociosa (`45m15s`), atendendo todos os critérios de saída da F2 (`validate`, `roles` e `load`). F1 fechada em `60d93a5` (2026-12-14): `make check-full` passou inteiro, e os dois casos do autoteste que tinham reprovado em `8620adc` (85 casos, 401 conferências aprovadas) passaram. Critério de saída provado também pelo revisor da 105. F0 fechada em `eb7f115` (2026-12-13), com `make dev-up`: três servidores saudáveis, encerramento em até 1 s com código 0. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
 depois do commit estar no `origin/main`.
@@ -541,6 +542,8 @@ Máquina compartilhada: não pedir laços de carga aos agentes; cada agente usa 
 
 ## Para a F3: sincronização (da 076 e da 077)
 
+- Da revisão da 158: em `internal/store/migrate.go:107-135`, rotacionar cópias excedentes (`< current`, mantendo `keptCopies = 2`) também na abertura quando `from == len(migrations)`, eliminando a janela rara de `SIGKILL` entre o commit da última migração e `rotateCopies`.
+- Da 139: remover `UDNS_SYNC_NEW_GROUP: "true"` temporário de `udns2` e `udns3` em `deploy/dev/docker-compose.yml`, proteger `firstCopyDone()` em `cmd/udns-server/api.go:82-85` com `sync.Once` e fechar `release` em `t.Cleanup` em `cmd/udns-server/parts_test.go:751,756`.
 - Da 136: as rotas de chave TSIG aceitam só sessão; `Manager.Key` já é conferido na vez de gravar, e o DNS UPDATE precisa usá-lo.
 - Da 127: se a parte privada de uma chave com DS se perder em todos os servidores, `confirm-ds` e `confirm-ds-removed` respondem sempre `secret_missing`, e a zona não
   sai do DNSSEC. `store.DNSSECChange.LostPrivate` existe, mas a API não o alcança: criar o caminho no contrato, só para administrador e com confirmação.

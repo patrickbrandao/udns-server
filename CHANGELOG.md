@@ -5,6 +5,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-16
+
+Authoritative server (phase F2): a complete standalone authoritative DNS server with DNSSEC (ECDSA P-256, NSEC3/NSEC,
+automatic signing, renewal and key rollover), HTTP/HTTPS API (OpenAPI 3.1), accounts, roles, tokens, embedded web
+interface, and automatic third-party license notices. Multi-server synchronization and DNS UPDATE come in 0.0.4. The
+binaries are not signed.
+
 ### Added
 
 - `make check-full` adds two end-to-end containerized verification steps: `roles` (`test/roles`, `scripts/check-roles.sh`)
