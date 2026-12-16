@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -26,6 +27,11 @@ const (
 	tcpWorkers = 16
 	// minUDPReaders is the smallest number of goroutines for each UDP socket.
 	minUDPReaders = 4
+	// updateWorkers is the number of goroutines dedicated to DNS UPDATE messages so disk writes
+	// never stall UDP or TCP query workers.
+	updateWorkers = 4
+	// updateQueue bounds the number of DNS UPDATE messages waiting for an update worker.
+	updateQueue = 64
 )
 
 // Handler answers a message as Responder.Respond does: the answer is written in buf, whose length
@@ -55,30 +61,49 @@ type Options struct {
 // tuning has the limits that specs/005 fixes and the clock, which the tests change. A Listener asks for
 // the time, and waits, only through now and sleep.
 type tuning struct {
-	conns     int           // TCP connections, of everyone
-	perSource int           // TCP connections of one source
-	pipeline  int           // queries of one connection whose answers were not sent yet
-	held      int           // bytes of the buffers of all connections
-	idle      time.Duration // to receive a whole message, and to send an answer
-	now       func() time.Time
-	sleep     func(d time.Duration, stop <-chan struct{}) bool // as the function sleep
+	conns         int           // TCP connections, of everyone
+	perSource     int           // TCP connections of one source
+	pipeline      int           // queries of one connection whose answers were not sent yet
+	held          int           // bytes of the buffers of all connections
+	idle          time.Duration // to receive a whole message, and to send an answer
+	updateWorkers int           // goroutines dedicated to DNS UPDATE
+	updateQueue   int           // queued DNS UPDATE messages
+	now           func() time.Time
+	sleep         func(d time.Duration, stop <-chan struct{}) bool // as the function sleep
 }
 
 func defaultTuning() tuning {
-	return tuning{conns: 1000, perSource: 50, pipeline: 16, held: 8 << 20, idle: 10 * time.Second, now: time.Now, sleep: sleep}
+	return tuning{
+		conns: 1000, perSource: 50, pipeline: 16, held: 8 << 20, idle: 10 * time.Second,
+		updateWorkers: updateWorkers, updateQueue: updateQueue, now: time.Now, sleep: sleep,
+	}
+}
+
+// updateJob is a DNS UPDATE message queued for an update worker (over TCP or UDP).
+type updateJob struct {
+	tcp job // used when tcp.conn != nil
+
+	udp    datagrams // used when udp != nil
+	source []byte
+	from   netip.AddrPort
+	addr   netip.Addr
+	msg    []byte
+	start  time.Time
 }
 
 // Listener receives queries over UDP and TCP and sends their answers (specs/005). Nothing that
 // comes from the network stops it, nor takes more than a fixed amount of memory, goroutines,
 // connections or lines in the log.
 type Listener struct {
-	handler Handler
-	log     Logger
-	tuning  tuning
-	limiter *limiter
-	conns   *connTable
-	jobs    chan job
-	tallies []*tally // one for each goroutine that answers; they do not change after the start
+	handler   Handler
+	log       Logger
+	tuning    tuning
+	limiter   *limiter
+	conns     *connTable
+	jobs      chan job
+	updates   chan updateJob
+	dropTally *tally   // for TCP updates rejected immediately when the update queue is full
+	tallies   []*tally // one for each goroutine that answers; they do not change after the start
 
 	udp   []*net.UDPConn
 	tcp   []*net.TCPListener
@@ -100,11 +125,18 @@ func Listen(ctx context.Context, o Options) (*Listener, error) {
 }
 
 func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
+	if t.updateWorkers <= 0 {
+		t.updateWorkers = updateWorkers
+	}
+	if t.updateQueue <= 0 {
+		t.updateQueue = updateQueue
+	}
 	l := &Listener{
 		handler: o.Handler, log: o.Logger, tuning: t,
 		limiter: newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
 		conns:   newConnTable(t),
 		jobs:    make(chan job),
+		updates: make(chan updateJob, t.updateQueue),
 		closing: make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -113,9 +145,15 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		return nil, err
 	}
 	tuneRuntime(os.Getenv)
+	l.dropTally = l.newTally(TCP)
 	for range tcpWorkers {
 		t := l.newTally(TCP)
 		l.workers.Go(func() { l.work(t) })
+	}
+	for range l.tuning.updateWorkers {
+		tcpTally := l.newTally(TCP)
+		udpTally := l.newTally(UDP)
+		l.workers.Go(func() { l.workUpdates(tcpTally, udpTally) })
 	}
 	for _, c := range l.udp {
 		for range max(minUDPReaders, runtime.GOMAXPROCS(0)) {
@@ -243,6 +281,7 @@ func (l *Listener) Shutdown(ctx context.Context) error {
 		go func() {
 			l.producers.Wait()
 			close(l.jobs)
+			close(l.updates)
 			l.workers.Wait()
 			l.closeSockets()
 			close(l.done)
@@ -362,27 +401,86 @@ func (l *Listener) readUDP(c datagrams, t *tally) {
 			continue
 		}
 		q := Query{Message: msg[:n], Source: plainAddr(from.Addr()), Transport: UDP}
+		if n <= MaxUDPSize && isUpdateMessage(q.Message) {
+			if !l.enqueueUDPUpdate(c, source, from, q.Source, q.Message, start) {
+				reply := bare(answer, q.Message, dns.RCodeServFail)
+				l.sendUDPReply(c, source, from, q.Source, reply, truncated, start, t)
+			}
+			continue
+		}
 		var reply Reply
 		if n <= MaxUDPSize {
 			reply = l.respond(answer, q)
 		} else if _, err := dns.CheckHeader(q.Message); !errors.Is(err, dns.ErrResponse) {
 			reply = bare(answer, q.Message, dns.RCodeFormErr) // whatever the rest says
 		}
-		if reply.Message == nil {
+		l.sendUDPReply(c, source, from, q.Source, reply, truncated, start, t)
+	}
+}
+
+func (l *Listener) sendUDPReply(c datagrams, source []byte, from netip.AddrPort, addr netip.Addr, reply Reply, truncated []byte, start time.Time, t *tally) {
+	if reply.Message == nil {
+		return
+	}
+	switch l.limiter.check(addr, &reply) {
+	case drop:
+		return
+	case truncate:
+		if reply.Message = truncateReply(truncated, &reply); reply.Message == nil {
+			return
+		}
+	}
+	// An error is of this client: its address has no route, or a firewall refuses it.
+	if _, _, err := c.WriteMsgUDPAddrPort(reply.Message, source, from); err == nil {
+		t.add(reply.Type, reply.RCode, l.tuning.now().Sub(start))
+	}
+}
+
+// isUpdateMessage reports whether msg is a DNS UPDATE request (QR=0, Opcode=UPDATE).
+func isUpdateMessage(msg []byte) bool {
+	return len(msg) >= headerLen && msg[2]&0x80 == 0 && dns.Opcode(msg[2]>>3&0xf) == dns.OpcodeUpdate
+}
+
+func (l *Listener) enqueueTCPUpdate(j job) bool {
+	select {
+	case l.updates <- updateJob{tcp: j}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *Listener) enqueueUDPUpdate(c datagrams, source []byte, from netip.AddrPort, addr netip.Addr, msg []byte, start time.Time) bool {
+	job := updateJob{
+		udp:    c,
+		source: bytes.Clone(source),
+		from:   from,
+		addr:   addr,
+		msg:    bytes.Clone(msg),
+		start:  start,
+	}
+	select {
+	case l.updates <- job:
+		return true
+	default:
+		return false
+	}
+}
+
+// workUpdates processes DNS UPDATE messages off the UDP reader and TCP query worker pools so
+// disk writes never stall concurrent DNS queries.
+func (l *Listener) workUpdates(tcpTally, udpTally *tally) {
+	buf := make([]byte, dns.MaxMessageLen)
+	truncated := make([]byte, MaxUDPSize)
+	for u := range l.updates {
+		if u.tcp.conn != nil {
+			reply := l.respond(buf, Query{Message: u.tcp.msg, Source: u.tcp.conn.source, Transport: TCP})
+			u.tcp.conn.reply(reply, u.tcp.start, tcpTally)
+			l.conns.give(u.tcp.conn, u.tcp.buf)
 			continue
 		}
-		switch l.limiter.check(q.Source, &reply) {
-		case drop:
-			continue
-		case truncate:
-			if reply.Message = truncateAnswer(truncated, reply.Message); reply.Message == nil {
-				continue
-			}
-		}
-		// An error is of this client: its address has no route, or a firewall refuses it.
-		if _, _, err := c.WriteMsgUDPAddrPort(reply.Message, source, from); err == nil {
-			t.add(reply.Type, reply.RCode, l.tuning.now().Sub(start))
-		}
+		reply := l.respond(buf[:MaxUDPSize], Query{Message: u.msg, Source: u.addr, Transport: UDP})
+		l.sendUDPReply(u.udp, u.source, u.from, u.addr, reply, truncated, u.start, udpTally)
 	}
 }
 
@@ -393,19 +491,54 @@ func plainAddr(a netip.Addr) netip.Addr { return a.Unmap().WithZone("") }
 // truncateAnswer writes in buf the answer msg without its records and with TC, so that the client
 // asks again over TCP. It returns nil when msg cannot be read.
 func truncateAnswer(buf, msg []byte) []byte {
+	return truncateReply(buf, &Reply{Message: msg})
+}
+
+// truncateReply writes in buf the answer in r without its records and with TC, so that the client
+// asks again over TCP. If the answer carried a TSIG record, the truncated answer is re-signed with
+// it (RFC 8945, section 5.3.1), omitting the question if Question + TSIG exceeds buf. It returns
+// nil when the message cannot be read.
+func truncateReply(buf []byte, r *Reply) []byte {
 	var m dns.Message
-	if m.Unpack(msg) != nil {
+	if m.Unpack(r.Message) != nil {
 		return nil
 	}
 	var b dns.Builder
 	b.Reset(buf, m.Header)
 	b.Header.Truncated = true
-	if m.HasQuestion && b.AddQuestion(m.Question) != nil || m.HasEDNS && b.SetEDNS(m.EDNS) != nil {
+	ts := r.tsig
+	ednsLen := 0
+	if m.HasEDNS {
+		ednsLen = 11 + len(m.EDNS.Options)
+	}
+	if ts != nil && ts.Len() > 0 {
+		if headerLen+ednsLen+ts.Len() <= len(buf) {
+			if b.Reserve(ts.Len()) != nil {
+				return nil
+			}
+		} else {
+			ts = nil
+		}
+	}
+	if m.HasEDNS && b.SetEDNS(m.EDNS) != nil {
 		return nil
+	}
+	if m.HasQuestion {
+		if err := b.AddQuestion(m.Question); err != nil {
+			if !errors.Is(err, dns.ErrNoSpace) || ts == nil {
+				return nil
+			}
+		}
 	}
 	out, err := b.Finish()
 	if err != nil {
 		return nil
+	}
+	if ts != nil && ts.Len() > 0 {
+		out, err = ts.Sign(out, r.tsigTime)
+		if err != nil {
+			return nil
+		}
 	}
 	return out
 }

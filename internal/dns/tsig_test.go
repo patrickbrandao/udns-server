@@ -1068,6 +1068,65 @@ func checkTSIGAnswer(t *testing.T, ts TSIG, err error) {
 	}
 }
 
+func TestTSIGReserveNearMaxNames(t *testing.T) {
+	// Near-255-byte key name and near-255-byte question name on a 512-byte UDP limit.
+	longLabel := strings.Repeat("a", 63)
+	longName := mustName(t, longLabel+"."+longLabel+"."+longLabel+"."+strings.Repeat("b", 60))
+	if longName.Len() != 254 {
+		t.Fatalf("longName.Len() = %d, want 254", longName.Len())
+	}
+	secret := bytes.Repeat([]byte{0x55}, 64)
+	key, err := NewTSIGKey(longName, TSIGHMACSHA512, secret)
+	must(t, err)
+
+	signer := tsigSigner{
+		name: string(longName.AppendWire(nil)), algorithm: wireSHA512,
+		class: ClassANY, time: tsigNow, fudge: 300, hash: sha512.New, secret: secret,
+	}
+	var qb Builder
+	qb.Reset(make([]byte, MaxMessageLen), Header{ID: 0x3333})
+	must(t, qb.AddQuestion(Question{Name: longName, Type: TypeTXT, Class: ClassIN}))
+	req := signer.sign("", string(finish(t, &qb)))
+
+	m := unpack(t, req)
+	if !m.HasTSIG() {
+		t.Fatal("HasTSIG = false")
+	}
+	ts, err := m.VerifyTSIG(unixTime(tsigNow), finder(key))
+	must(t, err)
+
+	// Calling Repeated increases Len() by 6 bytes and must happen before Reserve.
+	beforeLen := ts.Len()
+	if !errors.Is(ts.Repeated(), TSIGBadTime) {
+		t.Fatal("Repeated did not return TSIGBadTime")
+	}
+	if ts.Len() != beforeLen+6 {
+		t.Fatalf("Len after Repeated = %d, want %d", ts.Len(), beforeLen+6)
+	}
+
+	// On a 512-byte buffer, Header + TSIG fits, but adding the 254-byte Question returns ErrNoSpace.
+	var b Builder
+	buf := make([]byte, MinUDPSize)
+	b.Reset(buf, Header{ID: 0x3333, Response: true, RCode: RCodeNotAuth})
+	must(t, b.Reserve(ts.Len()))
+	if err := b.AddQuestion(m.Question); !errors.Is(err, ErrNoSpace) {
+		t.Fatalf("AddQuestion = %v, want ErrNoSpace", err)
+	}
+	b.Header.Truncated = true
+	plain := finish(t, &b)
+	signed, err := ts.Sign(plain, unixTime(tsigNow))
+	must(t, err)
+	if len(signed) > MinUDPSize {
+		t.Fatalf("signed response = %d bytes, exceeds %d", len(signed), MinUDPSize)
+	}
+	var check Message
+	must(t, check.Unpack(signed))
+	if !check.Header.Truncated || !check.HasTSIG() || check.HasQuestion {
+		t.Fatalf("unexpected signed response: TC=%v HasTSIG=%v HasQuestion=%v",
+			check.Header.Truncated, check.HasTSIG(), check.HasQuestion)
+	}
+}
+
 func BenchmarkVerifyTSIG(b *testing.B) {
 	s, key := newSigner(b, TSIGHMACSHA256)
 	wrong, unknown := s, s

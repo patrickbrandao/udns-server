@@ -85,7 +85,7 @@ func rawMessages() []rawMessage {
 		{"opcode-3", 4, join(header(3*opcode, 1), www)},
 		{"notify", 4, join(header(4*opcode|flagAA, 1), apex)},
 		{"notify-not-hosted", 4, join(header(4*opcode|flagAA, 1), asked("elsewhere.invalid.", typeSOA, classIN))},
-		{"update", 4, join(header(5*opcode, 1), apex)},
+		{"update", 5, join(header(5*opcode, 1), apex)},
 		{"opcode-15", 4, join(header(15*opcode, 1), www)},
 		{"opcode-15-edns", 4, join(header(15*opcode, 1, 0, 0, 1), www, opt(1232, 0))},
 		// What an operation that is not known has after the header does not matter.

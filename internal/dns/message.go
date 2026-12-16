@@ -290,6 +290,9 @@ func (m *Message) Records(s Section) iter.Seq[Record] {
 	}
 }
 
+// HasTSIG reports whether the message has a TSIG record, without reading or allocating it.
+func (m *Message) HasTSIG() bool { return m.tsig != 0 }
+
 // TSIG returns the TSIG record of the message and the offset where it begins, if it has one.
 // What was signed is the message up to that offset, without the record in the count of the
 // additional section (RFC 8945, section 4.3.2). Its data is not checked. Unlike Records, it
@@ -307,18 +310,26 @@ func (m *Message) TSIG() (r Record, off int, ok bool) {
 // record returns the record at off. Unpack has checked it, so it is only not ok when the bytes
 // have changed since. That is why it is checked again.
 func (m *Message) record(off int) (r Record, next int, ok bool) {
+	r, _, next, ok = m.rawRecord(off)
+	return r, next, ok
+}
+
+// rawRecord returns the record at off along with its raw TTL from the wire, before RFC 2181
+// clamping. DNS UPDATE uses the raw TTL to reject any non-zero TTL (including values with the
+// high bit set) in prerequisites and delete operations (RFC 2136, sections 3.2.1 and 3.4.1.2).
+func (m *Message) rawRecord(off int) (r Record, rawTTL uint32, next int, ok bool) {
 	var buf nameBuffer
 	n, off, err := readName(m.raw, off, len(m.raw), &buf, nil)
 	if err != nil {
-		return Record{}, 0, false
+		return Record{}, 0, 0, false
 	}
 	f, err := readFixed(m.raw, off)
 	if err != nil {
-		return Record{}, 0, false
+		return Record{}, 0, 0, false
 	}
 	data, ok := expandData(m.raw, f.off, f.end, f.typ)
 	if !ok {
-		return Record{}, 0, false
+		return Record{}, 0, 0, false
 	}
 	return Record{
 		Name:  Name{wire: string(buf[:n])},
@@ -326,7 +337,7 @@ func (m *Message) record(off int) (r Record, next int, ok bool) {
 		Class: f.class,
 		TTL:   validTTL(f.ttl),
 		Data:  data,
-	}, f.end, true
+	}, f.ttl, f.end, true
 }
 
 // validTTL returns ttl, or zero when its first bit is set (RFC 2181, section 8).

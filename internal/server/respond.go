@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -86,20 +87,59 @@ type Reply struct {
 	// of different ones that does not go past the names of the zones. It may be in the letters
 	// of the question: compare it without regard to case.
 	Name dns.Name
+
+	// tsigBytes is the length of a request that underwent TSIG verification, for rate-limit cost accounting.
+	tsigBytes int
+	// tsig and tsigTime keep what truncateAnswer needs to re-sign a UDP answer truncated by the rate limiter.
+	tsig     *dns.TSIG
+	tsigTime time.Time
 }
 
-// Responder answers queries. It may be used by any number of goroutines.
+// ResponderOptions configures a Responder.
+type ResponderOptions struct {
+	Source Source
+	Logger Logger
+	// Keys finds TSIG keys for signed QUERY and UPDATE messages.
+	Keys TSIGKeys
+	// Update applies authenticated DNS UPDATE messages.
+	Update UpdateHandler
+	// Now replaces time.Now when non-nil (for tests).
+	Now func() time.Time
+}
+
+// Responder answers queries and DNS UPDATE messages. It may be used by any number of goroutines.
 type Responder struct {
-	source Source
-	log    Logger
-	now    func() time.Time
+	source        Source
+	log           Logger
+	keys          TSIGKeys
+	update        UpdateHandler
+	replay        *replayTracker
+	now           func() time.Time
+	updateTimeout time.Duration
 
 	panics occasional
 }
 
 // NewResponder returns a Responder for the zones of source.
 func NewResponder(source Source, logger Logger) *Responder {
-	return &Responder{source: source, log: logger, now: time.Now}
+	return NewResponderWithOptions(ResponderOptions{Source: source, Logger: logger})
+}
+
+// NewResponderWithOptions returns a Responder configured with o.
+func NewResponderWithOptions(o ResponderOptions) *Responder {
+	now := o.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Responder{
+		source:        o.Source,
+		log:           o.Logger,
+		keys:          o.Keys,
+		update:        o.Update,
+		replay:        newReplayTracker(now()),
+		now:           now,
+		updateTimeout: defaultUpdateTimeout,
+	}
 }
 
 // Respond answers a message. The answer is written in buf, whose length is its limit: MaxUDPSize
@@ -123,7 +163,7 @@ func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
 	case err != nil: // too short, or itself an answer: one to it could go on forever
 		return Reply{}
 	}
-	if h.Opcode != dns.OpcodeQuery {
+	if h.Opcode != dns.OpcodeQuery && h.Opcode != dns.OpcodeUpdate {
 		// The messages of an operation that is not known may have another format (RFC 8906,
 		// section 3.1.4). So what cannot be read does not matter.
 		if recordCount(q.Message) > maxRefusedRecords || m.Unpack(q.Message) != nil {
@@ -141,7 +181,99 @@ func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
 		}
 		a.buf = buf[:min(len(buf), limit)]
 	}
+	var key TSIGKey
+	var hasKey bool
+	if m.HasTSIG() {
+		a.now = r.now()
+		a.reply.tsigBytes = len(q.Message)
+		ts, found, verr := r.verifyTSIG(m, a.now)
+		if errors.Is(verr, dns.ErrFormat) {
+			return a.fail(dns.RCodeFormErr)
+		}
+		a.tsig = ts
+		if verr != nil {
+			return a.fail(dns.RCodeNotAuth)
+		}
+		key, hasKey = found, true
+	} else if h.Opcode == dns.OpcodeUpdate {
+		// specs/013: DNS UPDATE without TSIG is REFUSED before looking at any records.
+		return a.fail(dns.RCodeRefused)
+	}
+	if h.Opcode == dns.OpcodeUpdate {
+		return r.respondUpdate(&a, key, hasKey)
+	}
 	return r.respond(&a)
+}
+
+// verifyTSIG enforces the strict order: Unpack -> VerifyTSIG -> replay check -> Records.
+// When a valid message fails the replay check, Repeated() is called before Reserve so Len()
+// includes the 6 bytes of server time.
+func (r *Responder) verifyTSIG(m *dns.Message, now time.Time) (dns.TSIG, TSIGKey, error) {
+	var matched TSIGKey
+	var hasMatched bool
+	find := func(name dns.Name) *dns.TSIGKey {
+		if r.keys == nil {
+			return nil
+		}
+		k, ok := r.keys.LookupTSIGKey(name)
+		if !ok || k.Key == nil {
+			return nil
+		}
+		if !k.Expires.IsZero() && !now.Before(k.Expires) {
+			return nil
+		}
+		matched, hasMatched = k, true
+		return k.Key
+	}
+	ts, err := m.VerifyTSIG(now, find)
+	if err != nil {
+		return ts, TSIGKey{}, err
+	}
+	stamp, ok := ts.Stamp()
+	if !ok || !r.replay.accept(stamp, now) {
+		return ts, TSIGKey{}, ts.Repeated()
+	}
+	if !hasMatched {
+		return ts, TSIGKey{}, ts.Repeated()
+	}
+	return ts, matched, nil
+}
+
+// respondUpdate handles an authenticated DNS UPDATE message (RFC 2136, RFC 3007, specs/013).
+func (r *Responder) respondUpdate(a *answer, key TSIGKey, hasKey bool) Reply {
+	if a.query.HasEDNS && a.query.EDNS.Version != 0 {
+		return a.fail(dns.RCodeBadVers)
+	}
+	zname, zclass, err := dns.ParseUpdateZone(&a.query)
+	if err != nil {
+		return a.fail(dns.RCodeFormErr)
+	}
+	zones := r.source.Zones()
+	if zones == nil {
+		return a.fail(dns.RCodeServFail)
+	}
+	if zclass != dns.ClassIN {
+		return a.fail(dns.RCodeNotAuth)
+	}
+	zone := zones.Find(zname, dns.TypeSOA)
+	if zone == nil || !zone.Name().Equal(zname) {
+		return a.fail(dns.RCodeNotAuth)
+	}
+	a.reply.Zone = zone
+	upd, err := dns.ParseUpdate(&a.query)
+	if err != nil {
+		var ue *dns.UpdateError
+		if errors.As(err, &ue) {
+			return a.fail(ue.RCode)
+		}
+		return a.fail(dns.RCodeFormErr)
+	}
+	if !hasKey || r.update == nil {
+		return a.fail(dns.RCodeRefused)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.updateTimeout)
+	defer cancel()
+	return a.fail(r.update.ApplyUpdate(ctx, key, upd))
 }
 
 // respond answers a message that could be read.
@@ -171,31 +303,60 @@ type answer struct {
 	buf   []byte
 	tcp   bool
 	query dns.Message
+	tsig  dns.TSIG
+	now   time.Time
 	b     dns.Builder
 	start dns.Mark // of the records
 	proof proof
 	reply Reply
 }
 
-// begin starts the answer, which repeats the question and has the OPT record if the query has
-// one (RFC 6891, sections 6.1.1 and 7). Of the header, only the identifier, the operation and RD
-// come from the query (RFC 1035, section 4.1.1; for CD, RFC 4035, section 3.1.6).
+// begin starts the answer, reserving space for TSIG right after Reset (RFC 8945, section 5.3.1),
+// repeating the question and adding the OPT record if the query has one (RFC 6891, sections 6.1.1
+// and 7). Of the header, only the identifier, the operation and RD come from the query (RFC 1035,
+// section 4.1.1; for CD, RFC 4035, section 3.1.6).
 func (a *answer) begin(rcode dns.RCode) error {
 	h := &a.query.Header
 	a.b.Reset(a.buf, dns.Header{
 		ID: h.ID, Response: true, Opcode: h.Opcode, RecursionDesired: h.RecursionDesired, RCode: rcode,
 	})
+	ednsLen := 0
+	if a.query.HasEDNS {
+		ednsLen = 11 // OPT record without options
+	}
+	if tsLen := a.tsig.Len(); tsLen > 0 {
+		if headerLen+ednsLen+tsLen <= len(a.buf) {
+			if err := a.b.Reserve(tsLen); err != nil {
+				return err
+			}
+		} else {
+			// Even Header + OPT + TSIG exceeds the UDP limit (e.g. a 255 B key name and a 255 B
+			// unknown algorithm name in BADKEY on 512 B UDP). Drop TSIG and set TC for TCP retry.
+			a.tsig = dns.TSIG{}
+			a.b.Header.Truncated = true
+		}
+	}
+	if a.query.HasEDNS {
+		if err := a.b.SetEDNS(dns.EDNS{UDPSize: MaxUDPSize, DO: a.query.EDNS.DO}); err != nil { // RFC 3225, section 3
+			return err
+		}
+	}
 	if a.query.HasQuestion {
 		if err := a.b.AddQuestion(a.query.Question); err != nil {
+			if errors.Is(err, dns.ErrNoSpace) && a.tsig.Len() > 0 {
+				// Header + OPT + TSIG fit, but Question + TSIG exceeded the limit (near-255 B names
+				// on 512 B UDP). Omit the question and set TC so the signed answer fits and the client
+				// retries over TCP.
+				a.b.Header.Truncated = true
+				a.start = a.b.Mark()
+				return nil
+			}
 			return err
 		}
 		a.reply.Type = a.query.Question.Type
 	}
 	a.start = a.b.Mark()
-	if !a.query.HasEDNS {
-		return nil
-	}
-	return a.b.SetEDNS(dns.EDNS{UDPSize: MaxUDPSize, DO: a.query.EDNS.DO}) // RFC 3225, section 3
+	return nil
 }
 
 // fail returns an answer that has only a response code.
@@ -211,6 +372,17 @@ func (a *answer) finish() Reply {
 	msg, err := a.b.Finish()
 	if err != nil {
 		return a.broken(err)
+	}
+	if a.tsig.Len() > 0 {
+		msg, err = a.tsig.Sign(msg, a.now)
+		if err != nil {
+			return a.broken(err)
+		}
+		if !a.tcp {
+			ts := a.tsig
+			a.reply.tsig = &ts
+			a.reply.tsigTime = a.now
+		}
 	}
 	a.reply.Message = msg
 	return a.reply
@@ -232,6 +404,7 @@ func (a *answer) recovered(msg []byte) (reply Reply) {
 	if !a.query.HasQuestion && !a.query.HasEDNS {
 		return bare(a.buf, msg, dns.RCodeServFail)
 	}
+	a.tsig = dns.TSIG{}
 	a.reply = Reply{}
 	return a.fail(dns.RCodeServFail)
 }

@@ -148,6 +148,15 @@ func (c *conn) serve() {
 		c.l.conns.used(c)
 		c.slots <- struct{}{}
 		j.start = c.l.tuning.now() // not before: the line above may wait for the client to take answers
+		if isUpdateMessage(j.msg) {
+			if !c.l.enqueueTCPUpdate(j) {
+				var b [headerLen]byte
+				reply := bare(b[:], j.msg, dns.RCodeServFail)
+				j.conn.reply(reply, j.start, c.l.dropTally)
+				c.l.conns.give(j.conn, j.buf)
+			}
+			continue
+		}
 		c.l.jobs <- j
 	}
 	for range cap(c.slots) { // until every answer is sent

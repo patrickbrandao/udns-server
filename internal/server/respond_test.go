@@ -349,14 +349,17 @@ func TestRefusals(t *testing.T) {
 
 		{"NOTIFY", with(func(m *message) { m.header.Opcode = dns.OpcodeNotify }), "NOTIMP"},
 		{"NOTIFY with OPT", with(func(m *message) { m.header.Opcode, m.edns = dns.OpcodeNotify, &dns.EDNS{} }), "NOTIMP OPT"},
-		{"UPDATE", with(func(m *message) { m.header.Opcode, m.records = dns.OpcodeUpdate, []dns.Record{record} }), "NOTIMP"},
+		{"UPDATE without TSIG", with(func(m *message) { m.header.Opcode, m.records = dns.OpcodeUpdate, []dns.Record{record} }), refused},
+		{"UPDATE without TSIG and with OPT", with(func(m *message) {
+			m.header.Opcode, m.edns, m.records = dns.OpcodeUpdate, &dns.EDNS{}, []dns.Record{record}
+		}), refused + " OPT"},
 		{"STATUS, malformed", edit(plain(), 2, 0x10, 0, 0, 9), "NOTIMP"},
 		{"operation 15", edit(plain(), 2, 0x79), "NOTIMP RD"},
-		{"UPDATE of many records", with(func(m *message) {
-			m.header.Opcode, m.edns, m.records = dns.OpcodeUpdate, &dns.EDNS{}, slices.Repeat([]dns.Record{record}, 4)
+		{"NOTIFY of many records", with(func(m *message) {
+			m.header.Opcode, m.edns, m.records = dns.OpcodeNotify, &dns.EDNS{}, slices.Repeat([]dns.Record{record}, 4)
 		}), "NOTIMP"}, // without OPT: it was not read
-		{"UPDATE of as many records as are read", with(func(m *message) {
-			m.header.Opcode, m.edns, m.records = dns.OpcodeUpdate, &dns.EDNS{}, slices.Repeat([]dns.Record{record}, 3)
+		{"NOTIFY of as many records as are read", with(func(m *message) {
+			m.header.Opcode, m.edns, m.records = dns.OpcodeNotify, &dns.EDNS{}, slices.Repeat([]dns.Record{record}, 3)
 		}), "NOTIMP OPT"}, // the fourth one is the OPT record
 
 		{"EDNS version 1", withOPT(dns.EDNS{Version: 1, DO: true}), "BADVERS OPT"},

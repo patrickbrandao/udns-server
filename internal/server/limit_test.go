@@ -299,3 +299,50 @@ func TestLimiterConcurrent(t *testing.T) {
 		t.Errorf("%v", total)
 	}
 }
+
+func TestLimiterTSIGCost(t *testing.T) {
+	if got := tsigCost(0); got != 1 {
+		t.Fatalf("tsigCost(0) = %d, want 1", got)
+	}
+	if got := tsigCost(148); got != 2 {
+		t.Fatalf("tsigCost(148) = %d, want 2", got)
+	}
+	if got := tsigCost(1232); got != 4 {
+		t.Fatalf("tsigCost(1232) = %d, want 4", got)
+	}
+	if got := tsigCost(65535); got != 129 {
+		t.Fatalf("tsigCost(65535) = %d, want 129", got)
+	}
+
+	// Equal-answer limit of 20/s: 148 B TSIG requests cost 2 units each -> 10 pass.
+	l, _ := newTestLimits(20, 200)
+	smallTSIG := Reply{RCode: dns.RCodeNotAuth, tsigBytes: 148}
+	if got := count(l, 12, "192.0.2.1", smallTSIG); got != [3]int{10, 1, 1} {
+		t.Errorf("148 B TSIG equal limit: %v, want [10 1 1]", got)
+	}
+
+	// 1232 B TSIG requests cost 4 units each -> 5 pass per equal key.
+	l, _ = newTestLimits(20, 200)
+	largeTSIG := Reply{RCode: dns.RCodeNotAuth, tsigBytes: 1232}
+	if got := count(l, 7, "192.0.2.1", largeTSIG); got != [3]int{5, 1, 1} {
+		t.Errorf("1232 B TSIG equal limit: %v, want [5 1 1]", got)
+	}
+
+	// Network-wide limit of 200/s with distinct names: 1232 B TSIG costs 4 units -> 50 pass.
+	l, _ = newTestLimits(20, 200)
+	var netGot [3]int
+	for i := range 52 {
+		r := Reply{Name: name(t, fmt.Sprintf("n%d.example", i)), tsigBytes: 1232}
+		netGot[l.check(netip.MustParseAddr("192.0.2.1"), &r)]++
+	}
+	if netGot != [3]int{50, 1, 1} {
+		t.Errorf("1232 B TSIG network limit: %v, want [50 1 1]", netGot)
+	}
+
+	// Zero allocations on the TSIG rate-limit path as well.
+	if n := testing.AllocsPerRun(100, func() {
+		l.check(netip.AddrFrom4([4]byte{192, 0, 2, 1}), &largeTSIG)
+	}); n > 0 {
+		t.Errorf("%v allocations for TSIG rate check", n)
+	}
+}

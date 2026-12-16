@@ -533,7 +533,8 @@ another difference at the same name, and one of the list that no longer happens.
 | ANY: the set with the shortest data, without addresses | BIND has all the sets; Knot and NSD choose another | RFC 8482, section 4.1, and specs/005 |
 | Case of the letters of some names | All | It means nothing (RFC 4343, section 4); ours repeats the ones of the question |
 | AXFR and IXFR: REFUSED | NOTAUTH, or NOTIMP over UDP | specs/005: there are no transfers |
-| NOTIFY, UPDATE and unknown operations: NOTIMP, with the question | BIND and Knot have the first two; BIND and NSD leave the question out | specs/005, until DNS UPDATE is there |
+| NOTIFY and unknown operations: NOTIMP, with the question | BIND and Knot have NOTIFY; BIND and NSD leave the question out | specs/005 |
+| UPDATE without TSIG: REFUSED, with the zone section | BIND answers REFUSED too; Knot answers NOTAUTH; NSD answers NOTIMP without the question | specs/013 |
 | Unknown operation whose message cannot be read: NOTIMP, with `RD` as in the query | BIND and Knot: FORMERR, or no answer; BIND leaves `RD` out | RFC 8906, section 3.1.4, and RFC 1035, section 4.1.1 |
 | Classes other than IN: REFUSED | BIND has CH, and FORMERR for ANY; Knot and NSD answer ANY from IN | specs/005 |
 | Types OPT, TKEY, TSIG, MAILB, MAILA and 0 in a question: types that the name does not have | BIND: FORMERR, or NOTIMP for MAILB and MAILA; Knot: NOTIMP for 0 | No RFC asks for an error; as the other two in each case |

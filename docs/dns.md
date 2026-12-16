@@ -28,7 +28,7 @@ on disk, without a restart.
 - The TTL of the SOA in a negative answer is the lowest of its own and of its last field, the minimum (RFC 2308). It is
   how long a resolver remembers that the name does not exist.
 - The version of the server is not given to anyone: a question for `version.bind` is of class `CH`, and gets `REFUSED`.
-- A query that is signed with TSIG is answered as any other, without a signature.
+- A query signed with TSIG is verified and its answer is signed with the same key (RFC 8945): see [Signed messages (TSIG)](#signed-messages-tsig).
 
 ### DS records
 
@@ -133,6 +133,11 @@ each network, which is an IPv4 /24 or an IPv6 /56:
 Above either of them, half of the answers are not sent, and half have `TC` and no records: they are no longer than the
 query, and a real client asks again over TCP, which has no such limit. Those do not count as answers for the limits, so a
 flood of queries for one name does not use up the 200 answers of the other names.
+
+Messages that carry a TSIG record draw more from both UDP limits because verifying HMAC scales with message length
+(`2 + len/512` units, so a 148-byte signed request counts as 2 answers and a 1232-byte one counts as 4). When the rate
+limiter truncates a signed UDP answer, it re-signs the truncated `TC` answer so a legitimate client can verify it and retry
+over TCP.
 
 Equal answers have the same response code and the same name, in any case of letters and whatever the type. These also
 count as equal:
@@ -275,8 +280,9 @@ names inside such data can reach the limit.
 ## Signed messages (TSIG)
 
 A client signs a message with a secret that it shares with the server, in a TSIG record at the end of the message (RFC
-8945). The server verifies the signature before it looks at the records of the message, and signs its answer with the
-same key. No operation uses it yet: DNS UPDATE will require it.
+8945). The server verifies the signature and checks for replays before it looks at the records of the message, and signs its
+answer with the same key. Both regular queries (`QUERY`) and dynamic updates (`UPDATE`) are verified and signed; `UPDATE`
+requires TSIG.
 
 | Setting | Value |
 |---|---|
@@ -295,13 +301,76 @@ a truncated signature to this server with dnspython.
 
 | Problem | Answer | TSIG record of the answer |
 |---|---|---|
-| Unknown key, unknown algorithm, or a key used with another algorithm | `NOTAUTH` | `BADKEY`, not signed |
+| Unknown key, expired key, unknown algorithm, or a key used with another algorithm | `NOTAUTH` | `BADKEY`, not signed |
 | Signature that does not match | `NOTAUTH` | `BADSIG`, not signed |
-| Time too far from the one of the server | `NOTAUTH` | `BADTIME`, signed, with the time of the server |
+| Time too far from the one of the server, repeated message, or signed before server start | `NOTAUTH` | `BADTIME`, signed, with the time of the server |
 | TSIG record that is malformed or not the last one, or, with a known key, a signature shorter than half or longer than whole | `FORMERR` | none |
 
 `dig` and `nsupdate` show `BADTIME` as "clocks are unsynchronized": synchronize the clock of the client. `hmac-md5`,
 `hmac-sha1` and the other algorithms are not accepted, so `BADKEY` can also mean that the client uses the wrong one.
+
+### Replay protection
+
+The server keeps an atomic in-memory replay table per TSIG key covering the 300-second clock-skew window, with fixed
+bounds (up to 64 distinct digests per key per second, 1,024 digests per key in the window, and 4,096 active keys):
+
+- **Identical retransmissions** are always refused with `NOTAUTH` and `BADTIME`, even if the client retransmits the same
+  UDP packet after a lost response. Use TCP (`nsupdate -v`) or sign a fresh message on retry.
+- **Legitimate out-of-order requests** from multiple clients sharing the same key are accepted within the 300-second
+  window as long as each digest is distinct, the timestamp is not older than the server start time, and the per-second and
+  per-key limits are not exceeded. When a per-key or global limit forces eviction of older entries, a floor timestamp is
+  advanced so evicted timestamps can never be replayed.
+- **After a server restart**, any message signed before the server started is refused with `BADTIME`, preventing replays
+  of packets captured before the restart.
+- **Across servers in a group**, the replay table is local to each server and is not synchronized. A packet captured on
+  the network and sent to another server within 300 seconds (or the client's `fudge`, if smaller) could be accepted there.
+  Point each client at a single server, use ACME-restricted keys where applicable, set a smaller `fudge` when desired, and
+  include RFC 2136 prerequisites when idempotency matters.
+
+### Truncation of signed answers
+
+Space for the TSIG record is reserved before writing any records. If the signed answer does not fit in the UDP limit, the
+server drops the answer/authority/additional records and replies with `TC`, the question, OPT (if present) and the TSIG
+record so the client retries over TCP. When names are close to 255 bytes on a 512-byte UDP limit and `Question + TSIG`
+exceeds 512 bytes, the server omits the question and still sends a valid signed `TC` answer with OPT (if present) and TSIG.
+In the extreme case of an unsigned `BADKEY` error whose key name and unknown algorithm name alone exceed 512 bytes, the
+server drops TSIG and sends a `TC` answer so the client retries over TCP.
+
+## DNS UPDATE
+
+Dynamic updates follow RFC 2136 and RFC 3007 on the same DNS port, over both UDP and TCP. Updates run on a dedicated
+bounded worker pool (4 workers, queue of 64) separate from the UDP readers and TCP query workers, so disk writes never
+stall concurrent DNS queries on the same or other connections. If the update queue is full, excess updates receive
+`SERVFAIL` immediately.
+
+| Situation | Answer |
+|---|---|
+| Without TSIG | `REFUSED` (not signed) |
+| Invalid, unknown, expired or replayed TSIG | `NOTAUTH` with TSIG error (`BADKEY`, `BADSIG`, `BADTIME`) |
+| Malformed message, zone section, prerequisite or update record | `FORMERR` |
+| Prerequisite or update name outside the zone | `NOTZONE` |
+| Zone not hosted on this server (including subdomains that are not zones or non-`IN` class) | `NOTAUTH` |
+| Key belongs to another zone, account lost permission, or outside ACME restriction | `REFUSED` |
+| Attempt to change apex `SOA`/`NS`, DNSSEC-generated types, or non-editable types | `REFUSED` |
+| Prerequisite not met (RFC 2136) | `YXDOMAIN`, `NXDOMAIN`, `YXRRSET`, or `NXRRSET` |
+| Server waiting for its first copy, writes stopped, or storage error | `SERVFAIL` |
+| Accepted | `NOERROR`, signed with TSIG, only after committed to disk and published in memory |
+
+- Each message is applied as a single atomic batch; if any record violates zone validation (such as `CNAME` alongside
+  another type, `CNAME` at the apex, or `NS` at a wildcard), the whole message is refused with `REFUSED` and nothing
+  changes.
+- Account permissions, key existence/expiration, and prerequisites are re-checked inside the exclusive write turn before
+  committing.
+- Apex `SOA` and `NS` records cannot be added or deleted by DNS UPDATE (`REFUSED`). Deleting all RRsets at the zone apex
+  (`CLASS=ANY`, `TYPE=ANY`) removes other apex types while preserving `SOA` and `NS` (RFC 2136, section 3.4.2.3).
+- DNSSEC-generated types (`RRSIG`, `NSEC`, `NSEC3`, `DNSKEY`, `NSEC3PARAM`, `CDS`, `CDNSKEY`) cannot be modified via DNS
+  UPDATE (`REFUSED`); the server signs accepted changes automatically.
+- **ACME-restricted keys** (`acme_only`, optional `acme_name`) allow only `TXT` records whose first label is
+  `_acme-challenge` inside the key's zone (and under `acme_name`, when set), in both prerequisites and updates; any other
+  name, type, or delete-all operation receives `REFUSED`.
+- Concurrent updates to the same name on the same server (for example, adding two `_acme-challenge` TXT values for a domain
+  and its wildcard) retry optimistically so both values are kept. Across different servers at the same instant, the newest
+  RRset wins, so point each ACME client at the same server.
 
 ## Names in text
 

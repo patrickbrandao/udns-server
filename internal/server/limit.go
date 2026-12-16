@@ -81,6 +81,17 @@ func newLimiter(equal, all int, exempt []netip.Prefix, now func() time.Time) *li
 	return l
 }
 
+// tsigCost returns how many rate-limit units a message that underwent TSIG verification costs.
+// Without TSIG (tsigBytes <= 0) each answer costs 1 unit. With TSIG, verifying HMAC scales with
+// message length (~1.3 us for 148 B up to ~47-84 us for 64 KB), so each signed request draws
+// proportionally more from the per-network UDP rate budget.
+func tsigCost(tsigBytes int) int {
+	if tsigBytes <= 0 {
+		return 1
+	}
+	return 2 + tsigBytes/512
+}
+
 // check counts an answer and says what to do with it. Over the limit, one answer has TC and the
 // next one is not sent, so that a real client can go on over TCP.
 //
@@ -94,13 +105,14 @@ func (l *limiter) check(source netip.Addr, r *Reply) verdict {
 		}
 	}
 	now := l.now().Sub(l.start)
+	cost := tsigCost(r.tsigBytes)
 	v := pass
 	if l.equal.interval > 0 {
-		v = l.equal.count(l.key(source, r), now)
+		v = l.equal.countCost(l.key(source, r), now, cost)
 	}
 	if v == pass && l.all.interval > 0 {
 		network := sourceNetwork(source, 24).Addr().As16()
-		v = l.all.count(maphash.Bytes(l.seed, network[:]), now)
+		v = l.all.countCost(maphash.Bytes(l.seed, network[:]), now, cost)
 	}
 	switch v {
 	case truncate:
@@ -111,8 +123,8 @@ func (l *limiter) check(source netip.Addr, r *Reply) verdict {
 	return v
 }
 
-// count counts an answer at the time now, since limiter.start.
-func (t *rateTable) count(key uint64, now time.Duration) verdict {
+// countCost counts an answer of the given cost at the time now, since limiter.start.
+func (t *rateTable) countCost(key uint64, now time.Duration, cost int) verdict {
 	set := &t.sets[key%uint64(len(t.sets))]
 	set.mu.Lock()
 	defer set.mu.Unlock()
@@ -130,7 +142,7 @@ func (t *rateTable) count(key uint64, now time.Duration) verdict {
 	}
 	e.full = max(e.full, now)
 	if e.full-now <= time.Second-t.interval {
-		e.full += t.interval
+		e.full += time.Duration(cost) * t.interval
 		return pass
 	}
 	e.drop = !e.drop

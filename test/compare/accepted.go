@@ -546,12 +546,8 @@ var acceptedDifferences = []accepted{
 		servers: nsd, names: []string{"notify-not-hosted"}, types: raw, fields: "rcode,aa,question", holds: codes(4, 3),
 	},
 	{
-		reason:  "UPDATE: NOTIMP until DNS UPDATE is there (specs/013, phase F3); BIND has it and refuses",
-		servers: bind, names: []string{"update"}, types: raw, fields: "rcode", holds: codes(4, 5),
-	},
-	{
-		reason:  "UPDATE: NOTIMP until DNS UPDATE is there (specs/013, phase F3); Knot has it and refuses",
-		servers: knot, names: []string{"update"}, types: raw, fields: "rcode", holds: codes(4, 9),
+		reason:  "UPDATE without TSIG: REFUSED in specs/013 (as BIND answers); Knot answers NOTAUTH",
+		servers: knot, names: []string{"update"}, types: raw, fields: "rcode", holds: codes(5, 9),
 	},
 	{
 		reason: "operation that is not supported: ours repeats the question and the EDNS of what could be read, as Knot does; the others send only the header " +
@@ -565,7 +561,8 @@ var acceptedDifferences = []accepted{
 		reason: "the same, with EDNS, that NSD leaves out", servers: nsd, names: []string{"opcode-15-edns"}, types: raw, fields: "question,edns", holds: codes(4, 4),
 	},
 	{
-		reason: "the same, with UPDATE", servers: nsd, names: []string{"update"}, types: raw, fields: "question", holds: codes(4, 4),
+		reason:  "UPDATE without TSIG: REFUSED with the zone section in specs/013; NSD does not support UPDATE and answers NOTIMP without the question",
+		servers: nsd, names: []string{"update"}, types: raw, fields: "rcode,question", holds: codes(5, 4),
 	},
 	{
 		reason: "operation that is not supported, with more records than ours reads: NOTIMP with a header alone, and RD as in the query, as in any answer " +
