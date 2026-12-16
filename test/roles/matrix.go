@@ -1,0 +1,1225 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/api/contract"
+)
+
+// pendingOperations lists future-phase OpenAPI operations not implemented in F2.
+// Any F2 route or any newly added route in openapi.yaml not listed in activeOperations fails the check.
+var pendingOperations = map[string]string{
+	"listTsigKeys":    "F3",
+	"createTsigKey":   "F3",
+	"deleteTsigKey":   "F3",
+	"listServers":     "F3",
+	"removeServer":    "F3",
+	"setZoneQueryLog": "F4",
+	"getQueryLog":     "F4",
+	"setQueryLog":     "F4",
+	"listQueries":     "F4",
+	"getDebug":        "F4",
+	"setDebug":        "F4",
+	"listAudit":       "F4",
+	"listAccesses":    "F4",
+}
+
+// loadContractYAML reads openapi.yaml directly and parses it with internal/api/contract.
+func loadContractYAML(path string) (*contract.Contract, error) {
+	raw, err := os.ReadFile(path) //nolint:gosec // G304: contract path passed by test harness
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	jsonBytes, err := contract.FromYAML(raw)
+	if err != nil {
+		return nil, fmt.Errorf("convert %s to JSON: %w", path, err)
+	}
+	c, err := contract.Load(jsonBytes)
+	if err != nil {
+		return nil, fmt.Errorf("load contract %s: %w", path, err)
+	}
+	return c, nil
+}
+
+// checkCoverage verifies that every operation in openapi.yaml has a row in active (or is a known
+// future-phase entry in pending), that no F2 operation is hidden in pending, and that no stale
+// entry remains. A new route added to openapi.yaml without a matrix row always fails here.
+func checkCoverage(c *contract.Contract, active map[string]opBuilder, pending map[string]string) error {
+	var errs []string
+	seen := make(map[string]bool, len(c.Operations))
+	for _, o := range c.Operations {
+		seen[o.ID] = true
+		_, inActive := active[o.ID]
+		phase, inPending := pending[o.ID]
+		switch {
+		case !inActive && !inPending:
+			errs = append(errs, fmt.Sprintf("operation %s (%s %s, phase %s) in openapi.yaml has no row in the role matrix", o.ID, o.Method, o.Path, o.Phase))
+		case inActive && inPending:
+			errs = append(errs, fmt.Sprintf("operation %s (%s %s) is in both active matrix and pending list", o.ID, o.Method, o.Path))
+		case inPending && o.Phase == "F2":
+			errs = append(errs, fmt.Sprintf("operation %s (%s %s) is in phase F2 and must have a row in the role matrix, not pending (%s)", o.ID, o.Method, o.Path, phase))
+		}
+	}
+	for id := range active {
+		if !seen[id] {
+			errs = append(errs, fmt.Sprintf("active matrix entry %s does not exist in openapi.yaml", id))
+		}
+	}
+	for id := range pending {
+		if !seen[id] {
+			errs = append(errs, fmt.Sprintf("pending entry %s does not exist in openapi.yaml", id))
+		}
+	}
+	if len(errs) > 0 {
+		slices.Sort(errs)
+		return errors.New(strings.Join(errs, "\n"))
+	}
+	return nil
+}
+
+type actor struct {
+	name     string
+	username string
+	password string
+	cookie   string
+	token    string
+	ca       contract.Actor
+}
+
+func (a *actor) visibleZone() string {
+	if a.ca.Role == contract.None {
+		return "other.example"
+	}
+	return "example.com"
+}
+
+func (a *actor) paceKey() string {
+	if a.token != "" {
+		return "tok:" + a.name
+	}
+	if a.cookie != "" {
+		return "ses:" + a.name
+	}
+	return "anon"
+}
+
+type opBuilder func(ctx context.Context, r *runner, who *actor, seq int) (callSpec, error)
+
+type runner struct {
+	contract    *contract.Contract
+	client      *http.Client
+	pacer       *pacer
+	proxyHTTPS  string
+	proxyHTTP   string
+	directHTTP  string
+	directHTTPS string
+	dnsAddr     string
+	adminUser   string
+	adminPass   string
+	out         io.Writer
+
+	adminSession string
+	adminToken   string
+	actors       []*actor
+	ipSeq        int
+}
+
+const (
+	rolePassword = "roles-matrix-password-2026"
+	tempPassword = "roles-temp-password-2026"
+)
+
+func (r *runner) nextIP() string {
+	r.ipSeq++
+	return fmt.Sprintf("198.51.100.%d", (r.ipSeq%250)+1)
+}
+
+// adminCall performs a paced administrative request using the runner's admin session (or token).
+func (r *runner) adminCall(ctx context.Context, method, path string, body any, ifMatch string, extra http.Header) (callResult, error) {
+	if err := r.pacer.wait(ctx, "setup-admin"); err != nil {
+		return callResult{}, err
+	}
+	spec := callSpec{
+		method:   method,
+		path:     path,
+		body:     body,
+		ifMatch:  ifMatch,
+		headers:  extra,
+		cookie:   r.adminSession,
+		clientIP: "198.51.100.251",
+	}
+	return doRequest(ctx, r.client, r.proxyHTTPS, spec)
+}
+
+func (r *runner) signIn(ctx context.Context, baseURL, user, pass, clientIP string, headers http.Header) (callResult, error) {
+	return doRequest(ctx, r.client, baseURL, callSpec{
+		method:   http.MethodPost,
+		path:     "/session",
+		clientIP: clientIP,
+		headers:  headers,
+		body:     map[string]any{"username": user, "password": pass},
+	})
+}
+
+func (r *runner) waitReady(ctx context.Context) error {
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		res, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+			method: http.MethodGet,
+			path:   "/openapi.json",
+		})
+		if err == nil && res.status == http.StatusOK {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("server did not become ready at %s: last err=%w status=%d", r.proxyHTTPS, err, res.status)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+// checkPublished verifies that login over a published HTTP port is refused (plain and with forged
+// X-Forwarded-Proto/X-Forwarded-For), while direct HTTPS succeeds.
+func checkPublished(ctx context.Context, httpURL, httpsURL, user, pass string, out io.Writer) error {
+	client := newHTTPClient(15 * time.Second)
+	r := &runner{client: client}
+
+	// Plain HTTP on published Docker port: must be refused with 403 insecure_connection.
+	res, err := r.signIn(ctx, httpURL, user, pass, "", nil)
+	if err != nil {
+		return fmt.Errorf("published HTTP sign-in request failed: %w", err)
+	}
+	if res.status != http.StatusForbidden || res.problem.Code != "insecure_connection" {
+		return fmt.Errorf("published HTTP sign-in: got status %d code %q, want 403 insecure_connection", res.status, res.problem.Code)
+	}
+
+	// Forged X-Forwarded-Proto: https on published HTTP port (untrusted peer): must also be refused.
+	forged := http.Header{
+		"X-Forwarded-Proto": {"https"},
+		"X-Forwarded-For":   {"127.0.0.1"},
+	}
+	res, err = r.signIn(ctx, httpURL, user, pass, "", forged)
+	if err != nil {
+		return fmt.Errorf("published HTTP forged sign-in request failed: %w", err)
+	}
+	if res.status != http.StatusForbidden || res.problem.Code != "insecure_connection" {
+		return fmt.Errorf("published HTTP forged sign-in: got status %d code %q, want 403 insecure_connection", res.status, res.problem.Code)
+	}
+
+	// Direct HTTPS on published port: must succeed.
+	if httpsURL != "" {
+		res, err = r.signIn(ctx, httpsURL, user, pass, "", nil)
+		if err != nil {
+			return fmt.Errorf("published HTTPS sign-in request failed: %w", err)
+		}
+		if res.status != http.StatusOK || res.cookie == "" {
+			return fmt.Errorf("published HTTPS sign-in: got status %d code %q, want 200 with session cookie", res.status, res.problem.Code)
+		}
+	}
+
+	_, _ = fmt.Fprintf(out, "roles: published port checks passed (HTTP refused 403 insecure_connection, forged header refused, HTTPS accepted)\n")
+	return nil
+}
+
+// checkTransport verifies all HTTP/HTTPS/reverse-proxy transport modes over the Docker network.
+func (r *runner) checkTransport(ctx context.Context) error {
+	// 1. Direct HTTP without proxy: refused.
+	if r.directHTTP != "" {
+		res, err := r.signIn(ctx, r.directHTTP, r.adminUser, r.adminPass, "", nil)
+		if err != nil {
+			return fmt.Errorf("direct HTTP sign-in: %w", err)
+		}
+		if res.status != http.StatusForbidden || res.problem.Code != "insecure_connection" {
+			return fmt.Errorf("direct HTTP sign-in: got %d %q, want 403 insecure_connection", res.status, res.problem.Code)
+		}
+		// 2. Direct HTTP with forged X-Forwarded-Proto: https from untrusted peer: refused.
+		res, err = r.signIn(ctx, r.directHTTP, r.adminUser, r.adminPass, "", http.Header{
+			"X-Forwarded-Proto": {"https"},
+			"X-Forwarded-For":   {"127.0.0.1"},
+		})
+		if err != nil {
+			return fmt.Errorf("direct HTTP forged sign-in: %w", err)
+		}
+		if res.status != http.StatusForbidden || res.problem.Code != "insecure_connection" {
+			return fmt.Errorf("direct HTTP forged sign-in: got %d %q, want 403 insecure_connection", res.status, res.problem.Code)
+		}
+	}
+
+	// 3. Through trusted reverse proxy over plain HTTP (X-Forwarded-Proto: http): refused.
+	if r.proxyHTTP != "" {
+		res, err := r.signIn(ctx, r.proxyHTTP, r.adminUser, r.adminPass, r.nextIP(), nil)
+		if err != nil {
+			return fmt.Errorf("proxy HTTP sign-in: %w", err)
+		}
+		if res.status != http.StatusForbidden || res.problem.Code != "insecure_connection" {
+			return fmt.Errorf("proxy HTTP sign-in: got %d %q, want 403 insecure_connection", res.status, res.problem.Code)
+		}
+	}
+
+	// 4. Direct HTTPS to udns-server: accepted.
+	if r.directHTTPS != "" {
+		res, err := r.signIn(ctx, r.directHTTPS, r.adminUser, r.adminPass, "", nil)
+		if err != nil {
+			return fmt.Errorf("direct HTTPS sign-in: %w", err)
+		}
+		if res.status != http.StatusOK || res.cookie == "" {
+			return fmt.Errorf("direct HTTPS sign-in: got %d %q, want 200", res.status, res.problem.Code)
+		}
+	}
+
+	// 5. Through trusted reverse proxy over HTTPS (X-Forwarded-Proto: https): accepted.
+	res, err := r.signIn(ctx, r.proxyHTTPS, r.adminUser, r.adminPass, r.nextIP(), nil)
+	if err != nil {
+		return fmt.Errorf("proxy HTTPS sign-in: %w", err)
+	}
+	if res.status != http.StatusOK || res.cookie == "" {
+		return fmt.Errorf("proxy HTTPS sign-in: got %d %q, want 200", res.status, res.problem.Code)
+	}
+	r.adminSession = res.cookie
+
+	// If first administrator has a temporary password, change it now so adminSession can manage everything.
+	m, err := decodeMap(res.body)
+	if err == nil {
+		if mustChange, _ := m["must_change_password"].(bool); mustChange {
+			newPass := r.adminPass + "-permanent"
+			ch, err := r.adminCall(ctx, http.MethodPut, "/me/password", map[string]any{
+				"current_password": r.adminPass,
+				"new_password":     newPass,
+			}, "", nil)
+			if err != nil || ch.status != http.StatusOK {
+				return fmt.Errorf("change initial admin password: err=%w status=%d body=%s", err, ch.status, ch.body)
+			}
+			r.adminPass = newPass
+		}
+	}
+
+	_, _ = fmt.Fprintf(r.out, "roles: transport security checks passed (direct HTTP, forged headers, proxy HTTP refused; direct HTTPS and proxy HTTPS accepted)\n")
+	return nil
+}
+
+func (r *runner) createZone(ctx context.Context, name string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodPost, "/zones", map[string]any{
+		"names":       []string{name},
+		"nameservers": []string{"ns1.example.net."},
+		"contact":     "hostmaster.example.net.",
+	}, "", nil)
+	if err != nil {
+		return "", fmt.Errorf("create zone %s: %w", name, err)
+	}
+	if res.status != http.StatusCreated {
+		return "", fmt.Errorf("create zone %s: status %d body %s", name, res.status, res.body)
+	}
+	return r.zoneVersion(ctx, url.PathEscape(name))
+}
+
+func (r *runner) zoneVersion(ctx context.Context, rawName string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodGet, "/zones/"+rawName, nil, "", nil)
+	if err != nil {
+		return "", err
+	}
+	if res.status != http.StatusOK {
+		return "", fmt.Errorf("get zone %s: status %d body %s", rawName, res.status, res.body)
+	}
+	return res.etag, nil
+}
+
+func (r *runner) createUser(ctx context.Context, username, pass string, administrator bool) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodPost, "/users", map[string]any{
+		"username":      username,
+		"email":         username + "@example.com",
+		"administrator": administrator,
+		"password":      pass,
+	}, "", nil)
+	if err != nil {
+		return "", fmt.Errorf("create user %s: %w", username, err)
+	}
+	if res.status != http.StatusCreated {
+		return "", fmt.Errorf("create user %s: status %d body %s", username, res.status, res.body)
+	}
+	return res.etag, nil
+}
+
+func (r *runner) signInPermanent(ctx context.Context, username, initialPass, permPass string) (string, error) {
+	res, err := r.signIn(ctx, r.proxyHTTPS, username, initialPass, r.nextIP(), nil)
+	if err != nil || res.status != http.StatusOK || res.cookie == "" {
+		return "", fmt.Errorf("sign in %s: err=%w status=%d body=%s", username, err, res.status, res.body)
+	}
+	ch, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodPut,
+		path:     "/me/password",
+		cookie:   res.cookie,
+		clientIP: r.nextIP(),
+		body: map[string]any{
+			"current_password": initialPass,
+			"new_password":     permPass,
+		},
+	})
+	if err != nil || ch.status != http.StatusOK {
+		return "", fmt.Errorf("set permanent password for %s: err=%w status=%d body=%s", username, err, ch.status, ch.body)
+	}
+	return res.cookie, nil
+}
+
+func (r *runner) grantPermission(ctx context.Context, username, zonePath, role string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodPut, "/users/"+username+"/permissions/"+zonePath,
+		map[string]any{"role": role}, "", http.Header{"If-None-Match": {"*"}})
+	if err != nil || (res.status != http.StatusOK && res.status != http.StatusCreated) {
+		return "", fmt.Errorf("grant %s on %s to %s: err=%w status=%d body=%s", role, zonePath, username, err, res.status, res.body)
+	}
+	return res.etag, nil
+}
+
+func (r *runner) createToken(ctx context.Context, sessionCookieVal, name, role string, zones []string, acmeOnly bool) (id, secret, version string, err error) {
+	body := map[string]any{
+		"name":       name,
+		"role":       role,
+		"zones":      zones,
+		"acme_only":  acmeOnly,
+		"acme_name":  nil,
+		"expires_at": nil,
+	}
+	res, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodPost,
+		path:     "/tokens",
+		cookie:   sessionCookieVal,
+		clientIP: r.nextIP(),
+		body:     body,
+	})
+	if err != nil || res.status != http.StatusCreated {
+		return "", "", "", fmt.Errorf("create token %s: err=%w status=%d body=%s", name, err, res.status, res.body)
+	}
+	m, err := decodeMap(res.body)
+	if err != nil {
+		return "", "", "", err
+	}
+	tokObj, _ := m["token"].(map[string]any)
+	id, _ = tokObj["id"].(string)
+	version, _ = tokObj["version"].(string)
+	secret, _ = m["secret"].(string)
+	if id == "" || secret == "" || version == "" {
+		return "", "", "", fmt.Errorf("create token %s: unexpected body %s", name, res.body)
+	}
+	return id, secret, version, nil
+}
+
+func (r *runner) putRRset(ctx context.Context, zone, name, typ string, records []string) (string, error) {
+	res, err := r.adminCall(ctx, http.MethodPut, fmt.Sprintf("/zones/%s/rrsets/%s/%s", zone, name, typ),
+		map[string]any{"records": records}, "", http.Header{"If-None-Match": {"*"}})
+	if err != nil || (res.status != http.StatusCreated && res.status != http.StatusOK) {
+		return "", fmt.Errorf("put rrset %s %s in %s: err=%w status=%d body=%s", name, typ, zone, err, res.status, res.body)
+	}
+	return res.etag, nil
+}
+
+// setupActors creates the zones and all 12 test actors through the real HTTP API.
+func (r *runner) setupActors(ctx context.Context) error {
+	if _, err := r.createZone(ctx, "example.com"); err != nil {
+		return err
+	}
+	if _, err := r.createZone(ctx, "other.example"); err != nil {
+		return err
+	}
+	if _, err := r.createUser(ctx, "target", tempPassword, false); err != nil {
+		return err
+	}
+
+	// Admin token (administrator role, all zones: zones=null).
+	_, adminTok, _, err := r.createToken(ctx, r.adminSession, "matrix-admin-tok", "administrator", nil, false)
+	if err != nil {
+		return err
+	}
+	r.adminToken = adminTok
+
+	// Dedicated admin user for the matrix so adminSession stays dedicated to fixture setup.
+	if _, err := r.createUser(ctx, "mat-admin", tempPassword, true); err != nil {
+		return err
+	}
+	matAdminSess, err := r.signInPermanent(ctx, "mat-admin", tempPassword, rolePassword)
+	if err != nil {
+		return err
+	}
+
+	// Editor on example.com.
+	if _, err := r.createUser(ctx, "mat-editor", tempPassword, false); err != nil {
+		return err
+	}
+	if _, err := r.grantPermission(ctx, "mat-editor", "example.com", "editor"); err != nil {
+		return err
+	}
+	editorSess, err := r.signInPermanent(ctx, "mat-editor", tempPassword, rolePassword)
+	if err != nil {
+		return err
+	}
+	_, editorTok, _, err := r.createToken(ctx, editorSess, "matrix-editor-tok", "editor", []string{"example.com"}, false)
+	if err != nil {
+		return err
+	}
+	_, acmeTok, _, err := r.createToken(ctx, editorSess, "matrix-acme-tok", "editor", []string{"example.com"}, true)
+	if err != nil {
+		return err
+	}
+
+	// Viewer on example.com.
+	if _, err := r.createUser(ctx, "mat-viewer", tempPassword, false); err != nil {
+		return err
+	}
+	if _, err := r.grantPermission(ctx, "mat-viewer", "example.com", "viewer"); err != nil {
+		return err
+	}
+	viewerSess, err := r.signInPermanent(ctx, "mat-viewer", tempPassword, rolePassword)
+	if err != nil {
+		return err
+	}
+	_, viewerTok, _, err := r.createToken(ctx, viewerSess, "matrix-viewer-tok", "viewer", []string{"example.com"}, false)
+	if err != nil {
+		return err
+	}
+
+	// Authenticated user with permission only on other.example (NO permission on example.com).
+	if _, err := r.createUser(ctx, "mat-noperm", tempPassword, false); err != nil {
+		return err
+	}
+	if _, err := r.grantPermission(ctx, "mat-noperm", "other.example", "viewer"); err != nil {
+		return err
+	}
+	noPermSess, err := r.signInPermanent(ctx, "mat-noperm", tempPassword, rolePassword)
+	if err != nil {
+		return err
+	}
+	_, noPermTok, _, err := r.createToken(ctx, noPermSess, "matrix-noperm-tok", "viewer", []string{"other.example"}, false)
+	if err != nil {
+		return err
+	}
+
+	// Temporary-password sessions (admin and viewer).
+	if _, err := r.createUser(ctx, "mat-temp-admin", tempPassword, true); err != nil {
+		return err
+	}
+	tmpAdminRes, err := r.signIn(ctx, r.proxyHTTPS, "mat-temp-admin", tempPassword, r.nextIP(), nil)
+	if err != nil || tmpAdminRes.status != http.StatusOK || tmpAdminRes.cookie == "" {
+		return fmt.Errorf("sign in mat-temp-admin: err=%w status=%d", err, tmpAdminRes.status)
+	}
+
+	if _, err := r.createUser(ctx, "mat-temp-viewer", tempPassword, false); err != nil {
+		return err
+	}
+	if _, err := r.grantPermission(ctx, "mat-temp-viewer", "example.com", "viewer"); err != nil {
+		return err
+	}
+	tmpViewerRes, err := r.signIn(ctx, r.proxyHTTPS, "mat-temp-viewer", tempPassword, r.nextIP(), nil)
+	if err != nil || tmpViewerRes.status != http.StatusOK || tmpViewerRes.cookie == "" {
+		return fmt.Errorf("sign in mat-temp-viewer: err=%w status=%d", err, tmpViewerRes.status)
+	}
+
+	r.actors = []*actor{
+		{name: "anonymous", ca: contract.Actor{Credential: contract.NoCredential, Role: contract.None}},
+		{name: "admin", username: "mat-admin", password: rolePassword, cookie: matAdminSess, ca: contract.Actor{Credential: contract.SessionCredential, Role: contract.Administrator}},
+		{name: "admin-token", username: "admin", token: adminTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.Administrator}},
+		{name: "editor", username: "mat-editor", password: rolePassword, cookie: editorSess, ca: contract.Actor{Credential: contract.SessionCredential, Role: contract.Editor}},
+		{name: "editor-token", username: "mat-editor", token: editorTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.Editor}},
+		{name: "acme-token", username: "mat-editor", token: acmeTok, ca: contract.Actor{Credential: contract.AcmeTokenCredential, Role: contract.Editor}},
+		{name: "viewer", username: "mat-viewer", password: rolePassword, cookie: viewerSess, ca: contract.Actor{Credential: contract.SessionCredential, Role: contract.Viewer}},
+		{name: "viewer-token", username: "mat-viewer", token: viewerTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.Viewer}},
+		{name: "no-perm", username: "mat-noperm", password: rolePassword, cookie: noPermSess, ca: contract.Actor{Credential: contract.SessionCredential, Role: contract.None}},
+		{name: "no-perm-token", username: "mat-noperm", token: noPermTok, ca: contract.Actor{Credential: contract.TokenCredential, Role: contract.None}},
+		{name: "temp-admin", username: "mat-temp-admin", password: tempPassword, cookie: tmpAdminRes.cookie, ca: contract.Actor{Credential: contract.SessionCredential, TemporaryPassword: true, Role: contract.Administrator}},
+		{name: "temp-viewer", username: "mat-temp-viewer", password: tempPassword, cookie: tmpViewerRes.cookie, ca: contract.Actor{Credential: contract.SessionCredential, TemporaryPassword: true, Role: contract.Viewer}},
+	}
+	return nil
+}
+
+// activeOperations maps every active F2 operationId in openapi.yaml to a request builder.
+var activeOperations = map[string]opBuilder{
+	"getContract": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/openapi.json"}, nil
+	},
+	"signIn": func(_ context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		// Do not send an existing session cookie, because POST /session ends the previous session.
+		// Reuse the pre-created "target" account (with a distinct X-Forwarded-For IP per call).
+		spec := callSpec{
+			path:         "/session",
+			clientIP:     r.nextIP(),
+			headers:      http.Header{"X-UDNS-Request": {"web"}},
+			body:         map[string]any{"username": "target", "password": tempPassword},
+			overrideCred: who.cookie != "",
+		}
+		return spec, nil
+	},
+	"signOut": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		// Use a fresh disposable session for session actors so the main session stays valid.
+		if who.cookie != "" {
+			res, err := r.signIn(ctx, r.proxyHTTPS, "target", tempPassword, r.nextIP(), nil)
+			if err != nil || res.status != http.StatusOK || res.cookie == "" {
+				return callSpec{}, fmt.Errorf("sign in disposable target: err=%w status=%d", err, res.status)
+			}
+			return callSpec{path: "/session", cookie: res.cookie, headers: http.Header{"X-UDNS-Request": {"web"}}}, nil
+		}
+		return callSpec{path: "/session", headers: http.Header{"X-UDNS-Request": {"web"}}}, nil
+	},
+	"getMe": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/me"}, nil
+	},
+	"changeOwnPassword": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		// For session actors, use a fresh disposable session with the same temporary-password state.
+		if who.cookie != "" {
+			name := fmt.Sprintf("chpw-%d", n)
+			isAdmin := who.ca.Role == contract.Administrator
+			if _, err := r.createUser(ctx, name, tempPassword, isAdmin); err != nil {
+				return callSpec{}, err
+			}
+			curPass := tempPassword
+			var sess string
+			var err error
+			if who.ca.TemporaryPassword {
+				res, serr := r.signIn(ctx, r.proxyHTTPS, name, tempPassword, r.nextIP(), nil)
+				if serr != nil || res.status != http.StatusOK || res.cookie == "" {
+					return callSpec{}, fmt.Errorf("sign in temp %s: err=%w status=%d", name, serr, res.status)
+				}
+				sess = res.cookie
+			} else {
+				curPass = rolePassword
+				sess, err = r.signInPermanent(ctx, name, tempPassword, rolePassword)
+				if err != nil {
+					return callSpec{}, err
+				}
+			}
+			return callSpec{
+				path:   "/me/password",
+				cookie: sess,
+				body:   map[string]any{"current_password": curPass, "new_password": fmt.Sprintf("changed-password-seq-%d", n)},
+			}, nil
+		}
+		return callSpec{
+			path: "/me/password",
+			body: map[string]any{"current_password": rolePassword, "new_password": fmt.Sprintf("changed-password-seq-%d", n)},
+		}, nil
+	},
+	"getStatus": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/status"}, nil
+	},
+	"listZones": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/zones"}, nil
+	},
+	"createZones": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/zones",
+			body: map[string]any{
+				"names":       []string{fmt.Sprintf("new-%d.example", n)},
+				"nameservers": []string{"ns1.example.net."},
+				"contact":     "hostmaster.example.net.",
+			},
+		}, nil
+	},
+	"getZone": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/zones/example.com"}, nil
+	},
+	"deleteZone": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if who.ca.Role != contract.Administrator || who.ca.TemporaryPassword {
+			v, err := r.zoneVersion(ctx, "example.com")
+			if err != nil {
+				return callSpec{}, err
+			}
+			return callSpec{path: "/zones/example.com", ifMatch: v}, nil
+		}
+		zone := fmt.Sprintf("del-%d.example", n)
+		v, err := r.createZone(ctx, zone)
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/" + zone, ifMatch: v}, nil
+	},
+	"listRRsets": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/zones/example.com/rrsets"}, nil
+	},
+	"getRRset": func(ctx context.Context, r *runner, _ *actor, n int) (callSpec, error) {
+		name := fmt.Sprintf("_acme-challenge.get%d", n)
+		if _, err := r.putRRset(ctx, "example.com", name, "TXT", []string{"v"}); err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/rrsets/" + name + "/TXT"}, nil
+	},
+	"putRRset": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path:    fmt.Sprintf("/zones/example.com/rrsets/_acme-challenge.put%d/TXT", n),
+			headers: http.Header{"If-None-Match": {"*"}},
+			body:    map[string]any{"records": []string{"v"}},
+		}, nil
+	},
+	"deleteRRset": func(ctx context.Context, r *runner, _ *actor, n int) (callSpec, error) {
+		name := fmt.Sprintf("_acme-challenge.del%d", n)
+		v, err := r.putRRset(ctx, "example.com", name, "TXT", []string{"v"})
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/zones/example.com/rrsets/" + name + "/TXT", ifMatch: v}, nil
+	},
+	"createBatch": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/zones/example.com/batches",
+			body: map[string]any{
+				"changes": []any{map[string]any{
+					"op":      "put",
+					"name":    fmt.Sprintf("_acme-challenge.batch%d", n),
+					"type":    "TXT",
+					"records": []string{"v"},
+					"version": nil,
+				}},
+			},
+		}, nil
+	},
+	"listHistory": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/zones/example.com/history"}, nil
+	},
+	"restoreZone": func(ctx context.Context, r *runner, _ *actor, n int) (callSpec, error) {
+		v, err := r.putRRset(ctx, "example.com", fmt.Sprintf("restored%d", n), "A", []string{"192.0.2.1"})
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{
+			path:    "/zones/example.com/restore",
+			ifMatch: v,
+			body:    map[string]any{"scope": "batch", "batch": v},
+		}, nil
+	},
+	"getDnssec": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/zones/example.com/dnssec"}, nil
+	},
+	"actOnDnssec": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		zone := "example.com"
+		if who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword {
+			zone = fmt.Sprintf("dnssec-%d.example", n)
+			if _, err := r.createZone(ctx, zone); err != nil {
+				return callSpec{}, err
+			}
+			// Enable DNSSEC first so set-denial is an allowed action.
+			st, err := r.adminCall(ctx, http.MethodGet, "/zones/"+zone+"/dnssec", nil, "", nil)
+			if err != nil || st.status != http.StatusOK {
+				return callSpec{}, fmt.Errorf("get dnssec %s: err=%w status=%d", zone, err, st.status)
+			}
+			en, err := r.adminCall(ctx, http.MethodPost, "/zones/"+zone+"/dnssec/enable", map[string]any{}, st.etag, nil)
+			if err != nil || en.status != http.StatusOK {
+				return callSpec{}, fmt.Errorf("enable dnssec %s: err=%w status=%d body=%s", zone, err, en.status, en.body)
+			}
+		}
+		st, err := r.adminCall(ctx, http.MethodGet, "/zones/"+zone+"/dnssec", nil, "", nil)
+		if err != nil || st.status != http.StatusOK {
+			return callSpec{}, fmt.Errorf("get dnssec version %s: err=%w status=%d", zone, err, st.status)
+		}
+		return callSpec{
+			path:    "/zones/" + zone + "/dnssec/set-denial",
+			ifMatch: st.etag,
+			body:    map[string]any{"denial": "nsec"},
+		}, nil
+	},
+	"listTokens": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/tokens"}, nil
+	},
+	"createToken": func(_ context.Context, _ *runner, who *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/tokens",
+			body: map[string]any{
+				"name":       fmt.Sprintf("made-%d", n),
+				"role":       "viewer",
+				"zones":      []string{who.visibleZone()},
+				"acme_only":  false,
+				"acme_name":  nil,
+				"expires_at": nil,
+			},
+		}, nil
+	},
+	"deleteToken": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		id, version := "0123456789abcdef", "00000000000000010000000000000001"
+		if who.cookie != "" && !who.ca.TemporaryPassword {
+			var err error
+			id, _, version, err = r.createToken(ctx, who.cookie, fmt.Sprintf("del-tok-%d", n), "viewer", []string{who.visibleZone()}, false)
+			if err != nil {
+				return callSpec{}, err
+			}
+		}
+		return callSpec{path: "/tokens/" + id, ifMatch: version}, nil
+	},
+	"listUsers": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/users"}, nil
+	},
+	"createUser": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/users",
+			body: map[string]any{
+				"username":      fmt.Sprintf("madeuser-%d", n),
+				"email":         "made@example.com",
+				"administrator": false,
+				"password":      tempPassword,
+			},
+		}, nil
+	},
+	"getUser": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/users/target"}, nil
+	},
+	"updateUser": func(ctx context.Context, r *runner, _ *actor, n int) (callSpec, error) {
+		res, err := r.adminCall(ctx, http.MethodGet, "/users/target", nil, "", nil)
+		if err != nil || res.status != http.StatusOK {
+			return callSpec{}, fmt.Errorf("get target user: err=%w status=%d", err, res.status)
+		}
+		return callSpec{
+			path:    "/users/target",
+			ifMatch: res.etag,
+			body:    map[string]any{"email": fmt.Sprintf("t%d@example.com", n)},
+		}, nil
+	},
+	"deleteUser": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if who.ca.Credential != contract.SessionCredential || who.ca.Role != contract.Administrator || who.ca.TemporaryPassword {
+			res, err := r.adminCall(ctx, http.MethodGet, "/users/target", nil, "", nil)
+			if err != nil || res.status != http.StatusOK {
+				return callSpec{}, fmt.Errorf("get target user: err=%w status=%d", err, res.status)
+			}
+			return callSpec{path: "/users/target", ifMatch: res.etag}, nil
+		}
+		name := fmt.Sprintf("deluser-%d", n)
+		v, err := r.createUser(ctx, name, tempPassword, false)
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/users/" + name, ifMatch: v}, nil
+	},
+	"listPermissions": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/users/target/permissions"}, nil
+	},
+	"putPermission": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		zone := "other.example"
+		if who.ca.Credential == contract.SessionCredential && who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword {
+			zone = fmt.Sprintf("perm-put-%d.example", n)
+			if _, err := r.createZone(ctx, zone); err != nil {
+				return callSpec{}, err
+			}
+		}
+		return callSpec{
+			path:    "/users/target/permissions/" + zone,
+			headers: http.Header{"If-None-Match": {"*"}},
+			body:    map[string]any{"role": "viewer"},
+		}, nil
+	},
+	"deletePermission": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		if who.ca.Credential != contract.SessionCredential || who.ca.Role != contract.Administrator || who.ca.TemporaryPassword {
+			return callSpec{path: "/users/target/permissions/other.example", ifMatch: "00000000000000010000000000000001"}, nil
+		}
+		zone := fmt.Sprintf("perm-del-%d.example", n)
+		if _, err := r.createZone(ctx, zone); err != nil {
+			return callSpec{}, err
+		}
+		v, err := r.grantPermission(ctx, "target", zone, "viewer")
+		if err != nil {
+			return callSpec{}, err
+		}
+		return callSpec{path: "/users/target/permissions/" + zone, ifMatch: v}, nil
+	},
+}
+
+// runMatrix executes every active F2 operation from openapi.yaml against every actor over the real
+// network via the reverse proxy, validates every response against the OpenAPI contract, and verifies
+// every pending future-phase operation still returns 404 route_not_found.
+func (r *runner) runMatrix(ctx context.Context) error {
+	if err := checkCoverage(r.contract, activeOperations, pendingOperations); err != nil {
+		return fmt.Errorf("openapi.yaml coverage check failed:\n%w", err)
+	}
+
+	seq := 0
+	totalCalls := 0
+	pendingChecked := 0
+
+	for _, op := range r.contract.Operations {
+		if _, isPending := pendingOperations[op.ID]; isPending {
+			pendingChecked++
+			path := strings.NewReplacer("{", "", "}", "").Replace(op.Path)
+			res, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+				method:   op.Method,
+				path:     path,
+				cookie:   r.adminSession,
+				clientIP: r.nextIP(),
+			})
+			if err != nil {
+				return fmt.Errorf("pending %s (%s %s): %w", op.ID, op.Method, op.Path, err)
+			}
+			if res.status != http.StatusNotFound || res.problem.Code != "route_not_found" {
+				return fmt.Errorf("pending %s (%s %s) returned status %d code %q (expected 404 route_not_found; if implemented, move to activeOperations)",
+					op.ID, op.Method, op.Path, res.status, res.problem.Code)
+			}
+			if err := r.contract.CheckUnrouted(res.toExchange()); err != nil {
+				return fmt.Errorf("pending %s contract check: %w", op.ID, err)
+			}
+			continue
+		}
+
+		builder := activeOperations[op.ID]
+		for _, who := range r.actors {
+			seq++
+			totalCalls++
+			spec, err := builder(ctx, r, who, seq)
+			if err != nil {
+				return fmt.Errorf("%s as %s: build request: %w", op.ID, who.name, err)
+			}
+			spec.method = op.Method
+			if !spec.overrideCred && spec.cookie == "" && spec.token == "" {
+				spec.cookie = who.cookie
+				spec.token = who.token
+			}
+			if spec.clientIP == "" {
+				spec.clientIP = r.nextIP()
+			}
+			if err := r.pacer.wait(ctx, who.paceKey()); err != nil {
+				return err
+			}
+			res, err := doRequest(ctx, r.client, r.proxyHTTPS, spec)
+			if err != nil {
+				return fmt.Errorf("%s (%s %s) as %s: request failed: %w", op.ID, op.Method, op.Path, who.name, err)
+			}
+
+			var secrets []string
+			if who.token != "" {
+				secrets = append(secrets, who.token)
+			}
+			if who.password != "" {
+				secrets = append(secrets, who.password)
+			}
+			if err := r.contract.Check(op, res.toExchange(secrets...)); err != nil {
+				return fmt.Errorf("%s (%s %s) as %s: OpenAPI validation failed: %w\nbody: %s",
+					op.ID, op.Method, op.Path, who.name, err, res.body)
+			}
+
+			wantStatus, wantCode := op.Refusal(who.ca)
+			if wantStatus != 0 {
+				if res.status != wantStatus || res.problem.Code != wantCode {
+					return fmt.Errorf("%s (%s %s) as %s: got status %d code %q, want %d %q\nbody: %s",
+						op.ID, op.Method, op.Path, who.name, res.status, res.problem.Code, wantStatus, wantCode, res.body)
+				}
+			} else if res.status < 200 || res.status >= 300 {
+				return fmt.Errorf("%s (%s %s) as %s: allowed operation got status %d code %q\nbody: %s",
+					op.ID, op.Method, op.Path, who.name, res.status, res.problem.Code, res.body)
+			}
+		}
+	}
+
+	_, _ = fmt.Fprintf(r.out, "roles: matrix passed (%d active operations x %d actors = %d live checks; %d pending F3/F4 routes confirmed 404)\n",
+		len(activeOperations), len(r.actors), totalCalls, pendingChecked)
+	return nil
+}
+
+// checkEncodedSlash exercises RFC 2317 classless reverse zones containing %2F (and %5C047)
+// through the real reverse proxy (task 124).
+func (r *runner) checkEncodedSlash(ctx context.Context) error {
+	const (
+		zoneName  = "0/25.2.0.192.in-addr.arpa"
+		zonePct2F = "0%2F25.2.0.192.in-addr.arpa"
+		zoneEsc47 = "0%5C04725.2.0.192.in-addr.arpa"
+	)
+	if _, err := r.createZone(ctx, zoneName); err != nil {
+		return fmt.Errorf("create RFC 2317 zone: %w", err)
+	}
+
+	// GET with %2F behind proxy.
+	res, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodGet,
+		rawPath:  apiPrefix + "/zones/" + zonePct2F,
+		cookie:   r.adminSession,
+		clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("GET zone with %%2F behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+	zoneVer := res.etag
+
+	// GET with %5C047 (\047 fallback) behind proxy.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodGet,
+		rawPath:  apiPrefix + "/zones/" + zoneEsc47,
+		cookie:   r.adminSession,
+		clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("GET zone with %%5C047 behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+
+	// PUT and GET PTR RRset via %2F behind proxy.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodPut,
+		rawPath:  apiPrefix + "/zones/" + zonePct2F + "/rrsets/1/PTR",
+		cookie:   r.adminSession,
+		clientIP: r.nextIP(),
+		headers:  http.Header{"If-None-Match": {"*"}},
+		body:     map[string]any{"records": []string{"host1.example.com."}},
+	})
+	if err != nil || (res.status != http.StatusOK && res.status != http.StatusCreated) {
+		return fmt.Errorf("PUT PTR via %%2F behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodGet,
+		rawPath:  apiPrefix + "/zones/" + zonePct2F + "/rrsets/1/PTR",
+		cookie:   r.adminSession,
+		clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("GET PTR via %%2F behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+
+	// Grant viewer permission via %2F behind proxy and verify viewer read allowed / write forbidden.
+	permRes, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodPut,
+		rawPath:  apiPrefix + "/users/mat-viewer/permissions/" + zonePct2F,
+		cookie:   r.adminSession,
+		clientIP: r.nextIP(),
+		headers:  http.Header{"If-None-Match": {"*"}},
+		body:     map[string]any{"role": "viewer"},
+	})
+	if err != nil || (permRes.status != http.StatusOK && permRes.status != http.StatusCreated) {
+		return fmt.Errorf("PUT permission via %%2F behind proxy: err=%w status=%d body=%s", err, permRes.status, permRes.body)
+	}
+
+	var viewerCookie string
+	for _, a := range r.actors {
+		if a.name == "viewer" {
+			viewerCookie = a.cookie
+			break
+		}
+	}
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodGet,
+		rawPath:  apiPrefix + "/zones/" + zonePct2F,
+		cookie:   viewerCookie,
+		clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("viewer GET %%2F zone behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodPut,
+		rawPath:  apiPrefix + "/zones/" + zonePct2F + "/rrsets/2/PTR",
+		cookie:   viewerCookie,
+		clientIP: r.nextIP(),
+		headers:  http.Header{"If-None-Match": {"*"}},
+		body:     map[string]any{"records": []string{"host2.example.com."}},
+	})
+	if err != nil || res.status != http.StatusForbidden || res.problem.Code != "forbidden" {
+		return fmt.Errorf("viewer PUT %%2F zone behind proxy: err=%w status=%d code=%q, want 403 forbidden", err, res.status, res.problem.Code)
+	}
+
+	// Unescaped slash must not match the zone route; encoded /api%2Fv1%2Fzones must be 404.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodGet,
+		rawPath:  apiPrefix + "/zones/" + zoneName,
+		cookie:   r.adminSession,
+		clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusNotFound || res.problem.Code != "route_not_found" {
+		return fmt.Errorf("unescaped slash behind proxy: err=%w status=%d code=%q, want 404 route_not_found", err, res.status, res.problem.Code)
+	}
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodGet,
+		rawPath:  "/api%2Fv1%2Fzones",
+		cookie:   r.adminSession,
+		clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusNotFound {
+		return fmt.Errorf("encoded /api%%2Fv1%%2Fzones behind proxy: err=%w status=%d, want 404", err, res.status)
+	}
+
+	// Clean up zone via %2F.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodDelete,
+		rawPath:  apiPrefix + "/zones/" + zonePct2F,
+		cookie:   r.adminSession,
+		ifMatch:  zoneVer,
+		clientIP: r.nextIP(),
+	})
+	if err != nil || res.status != http.StatusNoContent {
+		return fmt.Errorf("DELETE %%2F zone behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+
+	_, _ = fmt.Fprintf(r.out, "roles: %%2F behind reverse proxy checks passed (%%2F and %%5C047 read/write/permissions, unescaped / rejected)\n")
+	return nil
+}
+
+// checkAccountHeader verifies X-UDNS-Account, X-UDNS-Request CSRF protection, and ACME token scoping
+// against the real server over the network.
+func (r *runner) checkAccountHeader(ctx context.Context) error {
+	var adminActor, editorActor, adminTokActor, acmeTokActor *actor
+	for _, a := range r.actors {
+		switch a.name {
+		case "admin":
+			adminActor = a
+		case "editor":
+			editorActor = a
+		case "admin-token":
+			adminTokActor = a
+		case "acme-token":
+			acmeTokActor = a
+		}
+	}
+
+	// 1. Matching X-UDNS-Account on session read succeeds.
+	res, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodGet,
+		path:     "/me",
+		cookie:   editorActor.cookie,
+		clientIP: r.nextIP(),
+		headers:  http.Header{"X-UDNS-Account": {editorActor.username}},
+	})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("matching X-UDNS-Account GET /me: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+
+	// 2. Mismatched X-UDNS-Account on session read returns 401 wrong_account.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodGet,
+		path:     "/zones",
+		cookie:   editorActor.cookie,
+		clientIP: r.nextIP(),
+		headers:  http.Header{"X-UDNS-Account": {adminActor.username}},
+	})
+	if err != nil || res.status != http.StatusUnauthorized || res.problem.Code != "wrong_account" {
+		return fmt.Errorf("mismatched X-UDNS-Account GET /zones: err=%w status=%d code=%q, want 401 wrong_account", err, res.status, res.problem.Code)
+	}
+
+	// 3. Mismatched X-UDNS-Account on session write returns 401 wrong_account and writes NOTHING.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodPut,
+		path:     "/zones/example.com/rrsets/wrong-acct/A",
+		cookie:   editorActor.cookie,
+		clientIP: r.nextIP(),
+		headers:  http.Header{"If-None-Match": {"*"}, "X-UDNS-Account": {adminActor.username}},
+		body:     map[string]any{"records": []string{"192.0.2.99"}},
+	})
+	if err != nil || res.status != http.StatusUnauthorized || res.problem.Code != "wrong_account" {
+		return fmt.Errorf("mismatched X-UDNS-Account PUT rrset: err=%w status=%d code=%q, want 401 wrong_account", err, res.status, res.problem.Code)
+	}
+	checkRes, err := r.adminCall(ctx, http.MethodGet, "/zones/example.com/rrsets/wrong-acct/A", nil, "", nil)
+	if err != nil || checkRes.status != http.StatusNotFound {
+		return fmt.Errorf("wrong_account write must not persist: err=%w status=%d", err, checkRes.status)
+	}
+
+	// 4. X-UDNS-Account is ignored with a Bearer token.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodGet,
+		path:     "/me",
+		token:    adminTokActor.token,
+		clientIP: r.nextIP(),
+		headers:  http.Header{"X-UDNS-Account": {"someone-else"}},
+	})
+	if err != nil || res.status != http.StatusOK {
+		return fmt.Errorf("X-UDNS-Account with token must be ignored: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+
+	// 5. X-UDNS-Account without a credential is never accepted as authentication.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodGet,
+		path:     "/me",
+		clientIP: r.nextIP(),
+		headers:  http.Header{"X-UDNS-Account": {adminActor.username}},
+	})
+	if err != nil || res.status != http.StatusUnauthorized || res.problem.Code != "authentication_required" {
+		return fmt.Errorf("X-UDNS-Account without session: err=%w status=%d code=%q, want 401 authentication_required", err, res.status, res.problem.Code)
+	}
+
+	// 6. Empty and repeated X-UDNS-Account return 400 malformed_request.
+	for name, vals := range map[string][]string{"empty": {""}, "repeated": {editorActor.username, editorActor.username}} {
+		res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+			method:   http.MethodGet,
+			path:     "/me",
+			cookie:   editorActor.cookie,
+			clientIP: r.nextIP(),
+			headers:  http.Header{"X-UDNS-Account": vals},
+		})
+		if err != nil || res.status != http.StatusBadRequest || res.problem.Code != "malformed_request" {
+			return fmt.Errorf("%s X-UDNS-Account: err=%w status=%d code=%q, want 400 malformed_request", name, err, res.status, res.problem.Code)
+		}
+	}
+
+	// 7. Missing X-UDNS-Request: web on session write returns 403 forged_request.
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodPut,
+		path:     "/zones/example.com/rrsets/csrf-check/A",
+		cookie:   editorActor.cookie,
+		noOrigin: true,
+		clientIP: r.nextIP(),
+		headers:  http.Header{"If-None-Match": {"*"}},
+		body:     map[string]any{"records": []string{"192.0.2.100"}},
+	})
+	if err != nil || res.status != http.StatusForbidden || res.problem.Code != "forged_request" {
+		return fmt.Errorf("session write without X-UDNS-Request: err=%w status=%d code=%q, want 403 forged_request", err, res.status, res.problem.Code)
+	}
+
+	// 8. ACME-only token cannot edit non-ACME RRsets (403 credential_not_accepted).
+	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+		method:   http.MethodPut,
+		path:     "/zones/example.com/rrsets/non-acme-host/A",
+		token:    acmeTokActor.token,
+		clientIP: r.nextIP(),
+		headers:  http.Header{"If-None-Match": {"*"}},
+		body:     map[string]any{"records": []string{"192.0.2.101"}},
+	})
+	if err != nil || res.status != http.StatusForbidden || res.problem.Code != "credential_not_accepted" {
+		return fmt.Errorf("ACME token on non-ACME RRset: err=%w status=%d code=%q, want 403 credential_not_accepted", err, res.status, res.problem.Code)
+	}
+
+	_, _ = fmt.Fprintf(r.out, "roles: X-UDNS-Account, CSRF and ACME-token checks passed\n")
+	return nil
+}
+
+// runAll executes the complete end-to-end roles, proxy, %2F, X-UDNS-Account, and 100-login burst suite.
+func (r *runner) runAll(ctx context.Context, runBurst bool) error {
+	if err := r.waitReady(ctx); err != nil {
+		return err
+	}
+	if err := r.checkTransport(ctx); err != nil {
+		return err
+	}
+	if err := r.setupActors(ctx); err != nil {
+		return err
+	}
+	if err := r.checkEncodedSlash(ctx); err != nil {
+		return err
+	}
+	if err := r.runMatrix(ctx); err != nil {
+		return err
+	}
+	if err := r.checkAccountHeader(ctx); err != nil {
+		return err
+	}
+	if runBurst {
+		// Create 16 real accounts so the 100-login burst exercises both valid (200) and invalid (401)
+		// Argon2id verifications alongside queue saturation (503 overloaded).
+		const validCount = 16
+		validUsers := make([]string, validCount)
+		for i := range validCount {
+			u := fmt.Sprintf("burst-valid-%d", i)
+			if _, err := r.createUser(ctx, u, tempPassword, false); err != nil {
+				return fmt.Errorf("create burst user %s: %w", u, err)
+			}
+			validUsers[i] = u
+		}
+		if _, err := runLoginBurst(ctx, loginBurstConfig{
+			baseURL:     r.proxyHTTPS,
+			dnsAddr:     r.dnsAddr,
+			zoneName:    "example.com",
+			validUsers:  validUsers,
+			validPass:   tempPassword,
+			totalLogins: 100,
+			client:      r.client,
+			out:         r.out,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}

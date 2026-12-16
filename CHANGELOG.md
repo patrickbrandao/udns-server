@@ -7,6 +7,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- `make check-full` adds two end-to-end containerized verification steps: `roles` (`test/roles`, `scripts/check-roles.sh`)
+  runs the real server behind a real reverse proxy in a 1 CPU / 256 MB container to verify published-port HTTP login
+  refusal, `%2F` and `%5C047` URLs behind proxy, every active route in `openapi.yaml` across all roles, tokens, and
+  `X-UDNS-Account` (failing on any unmapped route), and 100 simultaneous logins under the automatic memory limit; `load`
+  (`test/load`, `scripts/check-load.sh`) measures 10,000+ signed DNS queries/s with concurrent API reads, writes, and
+  logins across 500 signed zones (50,000 records) in 1 CPU / 1 GB and 1 CPU / 256 MB containers and a single 49,000-set
+  signed zone in 1 CPU / 256 MB, calibrated against an in-run machine reference to catch 2× response-time regressions
+  without external-load false positives. Results are recorded in `docs/performance.md`.
 - The web interface connects every F2 screen (zones, reverse zones, records, DNSSEC, history and restoration, accounts
   and tokens) to the real API: **Review** simulates record batches (`dry_run`) before saving with problems and warnings
   beside each change; restoration shows dry-run warnings; DNSSEC shows warnings, both `new` and `current` DS records

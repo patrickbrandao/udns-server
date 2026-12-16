@@ -87,6 +87,15 @@
 #   crash        kills a process that writes batches with SIGKILL, 600 times or more, at random
 #                moments, in a container, and fails when a batch is not whole or absent after the
 #                restart (specs/007; test/crash); Docker must be running
+#   roles        runs the server behind a real reverse proxy in a 1 CPU / 256 MB container and
+#                checks the published HTTP port refusal, %2F behind proxy, the full role matrix
+#                from openapi.yaml (a new route without a row fails), X-UDNS-Account and 100
+#                simultaneous logins (specs/003, specs/009, specs/010; test/roles); Docker must
+#                be running
+#   load         runs the server in 1 CPU / 1 GB and 1 CPU / 256 MB containers with 500 signed
+#                zones (50,000 records) and 1 signed zone (49,000 sets) at 10,000+ qps with
+#                concurrent API reads, writes and logins, comparing against an in-run machine
+#                reference (specs/000, specs/003, specs/009; test/load); Docker must be running
 #   fuzz         runs every fuzz target of the repository, FUZZ_SECONDS in all, and fails on an
 #                input that breaks one or that never ends (scripts/check-fuzz.sh)
 #
@@ -236,7 +245,7 @@ endif
 # the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget licenses compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash fuzz
+override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -307,7 +316,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash fuzz \
+.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load fuzz \
 	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write licenses licenses-write compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -491,6 +500,18 @@ crash:
 	@$(call banner,crash: writes interrupted by SIGKILL)
 	@$(CACHED) sh $(ROOT)/scripts/check-crash.sh $(CACHE_DIR) || \
 		$(call fail,crash,an interrupted write left something wrong or the interruptions could not be made; see the output above)
+
+# Nothing of it enters the product. See scripts/check-roles.sh.
+roles:
+	@$(call banner,roles: role matrix from openapi.yaml and proxy security over the network)
+	@$(CACHED) sh $(ROOT)/scripts/check-roles.sh $(CACHE_DIR) || \
+		$(call fail,roles,the role matrix proxy security or simultaneous logins check failed; see the output above)
+
+# Nothing of it enters the product. See scripts/check-load.sh.
+load:
+	@$(call banner,load: DNS and API performance at reference scale in Docker containers)
+	@$(CACHED) sh $(ROOT)/scripts/check-load.sh $(CACHE_DIR) || \
+		$(call fail,load,performance or scale goals failed; see the output above)
 
 # Fixed here, for all the targets together: see "Long fuzzing" in docs/development.md for why it is
 # this long, and for how to run it longer.

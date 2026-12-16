@@ -1,16 +1,65 @@
 # Performance
 
-What the server takes while a large zone is edited, listed and queried at the same time, in the smallest machine that it is
-made for: one processor and 256 MB. [storage.md](storage.md#zones-in-memory) has the cost of an edit alone, and
-[dns.md](dns.md#time-and-memory) the one of DNSSEC.
+What the server takes while signed zones are queried at 10,000+ queries per second and edited, listed, and signed into at
+the same time, in containers with one processor and 1 GB (the reference of `specs/000`, RNF-02 and RNF-03) and with one
+processor and 256 MB (the container limit of `specs/003`). [storage.md](storage.md#zones-in-memory) has the cost of an
+edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 
 | For 99% of them | Goal |
 |---|---|
+| Throughput per server (1 vCPU, 1 GB RAM) | 10,000 DNS queries/s |
 | Answers to DNS queries, without the network | 5 ms |
 | Reads through the API | 100 ms |
 | Changes through the API, until they are in the answers | 300 ms |
 
-## Edits, lists and queries at the same time
+## Reference scale with DNSSEC (`make load`)
+
+Measured with the real `udns-server` binary over UDP (`DO=1`, signed answers with `RRSIG` and `NSEC3`) and HTTP in
+read-only, unprivileged Docker containers (`--cpus 1`, `--memory` equal to `--memory-swap`, automatic `GOMEMLIMIT` and
+`GOGC=200`). All four scenarios ran in **three consecutive rounds** of `make load` (each round runs a 2 s warmup followed
+by a 10 s measurement window at ~10,800 target queries/s, with 4 API readers at ~40 reads/s, 2 API writers at ~8 writes/s
+mixing single `PUT`, 5-set batches, and dry-run batches with live DNS readback, and concurrent Argon2id logins):
+
+- **Machine:** Apple M2 (8 cores, 24 GB RAM), macOS `Darwin 27.2.0 arm64`, Docker Engine `linux/aarch64` (8 CPUs, 16 GB),
+  Go `go1.27.5`, idle host (`2026-12-16`).
+- **In-run reference:** during every measurement window, a companion probe measures (a) `ref_unit` — the median time of a
+  fixed deterministic pure-Go CPU and cache kernel (binary searches in a 50,000-entry sorted table + SHA-256 + byte copies),
+  and (b) `machine_p99` — the 99th-percentile wake-up lateness of a 1 ms sleep. Comparing server processing times against
+  `ref_unit` prevents false positives on slower or busier hosts while catching a real 2× regression in server response time.
+
+| Metric (3 consecutive rounds) | 500 signed zones, 50k records, DNS only (1 CPU / 1 GB) | 500 signed zones, 50k records, mixed DNS + API + logins (1 CPU / 1 GB) | 500 signed zones, 50k records, mixed DNS + API + logins (1 CPU / 256 MB) | 1 signed zone, 49k sets, mixed DNS + API + logins (1 CPU / 256 MB) |
+|---|---|---|---|---|
+| DNS throughput (qps) | 10,748; 10,799; 10,799 | 10,800; 10,800; 10,798 | 10,799; 10,799; 10,799 | 10,769; 10,798; 10,799 |
+| DNS server processing, mean (µs) | 34.9; 16.1; 15.4 | 14.3; 14.2; 13.9 | 13.6; 14.2; 13.9 | 12.7; 11.4; 11.5 |
+| DNS server processing, 99% (ms) | 0.32; 0.17; 0.16 | 0.14; 0.13; 0.13 | 0.13; 0.14; 0.14 | 0.15; 0.10; 0.09 |
+| DNS server answers ≤ 5 ms (%) | 99.95%; 100.00%; 100.00% | 100.00%; 100.00%; 100.00% | 100.00%; 100.00%; 100.00% | 100.00%; 100.00%; 99.99% |
+| DNS client RTT, 99% (ms) | 0.84; 0.31; 0.30 | 0.30; 0.29; 0.29 | 0.29; 0.30; 0.29 | 0.32; 0.25; 0.30 |
+| API reads, median (ms) | — | 2.28; 2.46; 2.42 | 2.34; 2.32; 2.28 | 3.07; 3.10; 2.86 |
+| API reads, 99% (ms) | — | 11.28; 11.83; 12.70 | 12.26; 12.77; 15.20 | 47.99; 43.52; 43.10 |
+| API writes, median (ms) | — | 6.26; 6.47; 6.16 | 5.98; 6.36; 6.54 | 24.85; 26.42; 22.77 |
+| API writes, 99% (ms) | — | 25.30; 22.44; 24.66 | 23.24; 22.71; 23.27 | 85.92; 80.25; 70.98 |
+| Concurrent logins, median (ms) | — | 34.6; 34.6; 37.4 | 31.7; 34.9; 34.0 | 32.0; 29.4; 29.9 |
+| In-run reference `ref_unit` (µs) | 102.0; 66.4; 60.7 | 63.4; 61.4; 57.8 | 58.0; 59.6; 58.1 | 54.0; 52.8; 52.5 |
+| Normalized DNS ratio (`mean / ref`) | 0.34; 0.24; 0.25 | 0.23; 0.23; 0.24 | 0.24; 0.24; 0.24 | 0.24; 0.22; 0.22 |
+| Machine sleep jitter, 99% (ms) | 1.37; 1.26; 1.24 | 1.24; 1.16; 1.14 | 1.23; 1.15; 1.18 | 1.04; 1.02; 1.08 |
+| Process peak memory (`VmHWM`, MiB) | *(shared container)* | 169.8; 188.1; 189.5 | 166.0; 163.9; 163.8 | 158.8; 151.9; 178.4 |
+| Container peak memory (`memory.peak`, MiB) | *(shared container)* | 161.2; 206.5; 191.4 | 168.7; 156.0; 155.0 | 194.1; 172.8; 230.1 |
+
+Zero DNS errors, zero `SERVFAIL`, zero missing `RRSIG`, zero API errors, and zero container OOM kills across all rounds.
+
+### Simultaneous logins under the automatic memory limit (`make roles`)
+
+In the same three consecutive rounds (`make roles`, 1 CPU / 256 MB container with automatic `GOMEMLIMIT` and `GOGC=200`,
+behind a real HTTPS reverse proxy), 100 simultaneous `POST /api/v1/session` requests from distinct client IPs ran while
+continuous `DO=1` DNS queries hit the server:
+
+- **Login burst (3 rounds):** `32` passwords verified by Argon2id, `68` shed immediately with `503 overloaded`, `0` other
+  responses, completing in `1.624 s`, `1.555 s`, `1.545 s`.
+- **Concurrent DNS probe:** `322`, `307`, `308` queries with `0` errors and client p99 `2.33 ms`, `0.16 ms`, `0.77 ms`.
+- **Server peak memory (`256 MB` limit):** `VmHWM` `113.7`, `113.5`, `113.2 MiB`; cgroup `memory.peak` `129.0`, `129.8`,
+  `128.2 MiB` (`OOMKilled=false`).
+
+## Edits, lists and queries at the same time (unsigned baseline)
 
 Measured with the real server over HTTP and UDP, without DNSSEC, in a container with one processor (`--cpus 1`) and 256 MB,
 on an Apple M2 that was busy with other work (load of 4 to 5 for 8 processors). Four clients read (lists, searches, sets and
@@ -68,6 +117,13 @@ millisecond for 30 seconds:
 [dnssec.md](dnssec.md#renewal-of-the-signatures) says when each kind of renewal happens.
 
 ## Measuring again
+
+Run the full containerized end-to-end suites (part of `make check-full`, Docker required):
+
+```sh
+make roles
+make load
+```
 
 The cost of each request in a large zone, and of each edit in memory, without the network:
 

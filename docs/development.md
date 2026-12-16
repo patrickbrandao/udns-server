@@ -102,9 +102,11 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `compare` | Asks our server and BIND, Knot and NSD the same questions, about the same zones: a difference that the list does not explain fails, and so does one of the list that is no longer there ([below](#comparison-with-other-dns-servers)) |
 | `validate` | Gives our signed zones, over the network, to validators of three other projects: each has to approve them, and to refuse the same zones with one defect ([below](#validators-of-dnssec)) |
 | `crash` | Kills a process that writes batches, hundreds of times, at random moments: each batch has to be whole or absent after the restart ([below](#interrupted-writes)) |
+| `roles` | Runs the real server in a 1 CPU / 256 MB container behind a real reverse proxy and checks published-port HTTP refusal, `%2F` URLs behind proxy, every route of `openapi.yaml` across all roles and credentials, `X-UDNS-Account`, and 100 simultaneous logins ([below](#end-to-end-role-matrix-and-load)) |
+| `load` | Runs the real server in 1 CPU / 1 GB and 1 CPU / 256 MB containers with 500 signed zones (50,000 records) and 1 signed zone (49,000 sets) at 10,000+ qps with concurrent API reads, edits and logins, calibrated against an in-run machine reference ([Performance](performance.md)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
-and prints `check-full: all steps passed`. Load and network faults join `make check-full` in later phases.
+and prints `check-full: all steps passed`. Network faults join `make check-full` in later phases.
 
 ### What may change the steps
 
@@ -970,6 +972,21 @@ To look at the image of `make image`, use only commands that read the local imag
 `docker run --rm --pull=never ghcr.io/patrickbrandao/udns-server:0.0.1 version`. `docker buildx imagetools inspect`,
 `docker pull` and a `docker run` without `--pull=never` look the name up in the registry.
 
+## End-to-end role matrix and load
+
+`make roles` (`scripts/check-roles.sh`, `test/roles`) starts the real `udns-server` binary in a read-only, non-root
+1 CPU / 256 MB container behind a separate real HTTP/HTTPS reverse proxy container on a dedicated Docker bridge network.
+It verifies published Docker HTTP port login refusal (plain and with forged `X-Forwarded-Proto`), all transport modes,
+`%2F` and `%5C047` reverse-zone URLs behind the proxy, every active operation from `openapi.yaml` across all roles and
+credentials (failing immediately if a new route in `openapi.yaml` has no row in the matrix), `X-UDNS-Account` and CSRF
+enforcement, and 100 simultaneous logins under the automatic memory limit with concurrent DNS queries.
+
+`make load` (`scripts/check-load.sh`, `test/load`) runs the real `udns-server` binary in 1 CPU / 1 GB and 1 CPU / 256 MB
+containers with 500 DNSSEC-signed zones (50,000 records) and a single DNSSEC-signed zone of 49,000 sets at 10,000+
+queries/s with concurrent API reads, edits, and logins. Each scenario records the machine details and calibrates against
+an in-run CPU/cache and scheduling-jitter reference measured during the same window, avoiding false positives from
+external machine slowness while failing on a 2× response-time regression. See [Performance](performance.md).
+
 ## Pinned tools
 
 The versions are set at the top of the `Makefile`. Changing one makes the next run install it.
@@ -1012,6 +1029,14 @@ pinned in `web/package-lock.json`.
   the product: the run was interrupted, or took more than 30 minutes, and there is no folder. The seed repeats the
   batches, not the moment: run it a few times, or with a larger `-n`. To run the step alone: `make crash`. See
   [Interrupted writes](#interrupted-writes).
+- **roles:** fails when a route added to `openapi.yaml` has no row in `activeOperations` (in `test/roles/matrix.go`),
+  when a pending future-phase route starts answering something other than `404 route_not_found`, when any role, token,
+  `X-UDNS-Account`, proxy, `%2F`, or published-port refusal disagrees with the contract, or when the 256 MB container fails
+  100 simultaneous logins. To run the step alone: `make roles`.
+- **load:** prints the machine details, per-scenario metrics, per-endpoint API breakdown, and the in-run machine
+  reference (`ref_unit` and `machine_p99`). Fails on throughput below 10,000 qps, server DNS processing p99 above 5 ms,
+  API read p99 above 100 ms, API write p99 above 300 ms, any DNS/API error or `SERVFAIL`, container OOM, or a 2× response
+  time regression relative to `ref_unit`. To run the step alone: `make load`. See [Performance](performance.md).
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
   for longer, as the message says, so that the go command finds which input it is. When it keeps memory, the output has the
