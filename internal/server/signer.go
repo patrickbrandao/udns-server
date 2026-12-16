@@ -22,9 +22,12 @@ type ZoneStore interface {
 	Resign(ctx context.Context, zones ...store.Key) ([]store.NotSigned, error)
 	NotSigned() []store.NotSigned
 	SecureZones() []store.SecureZone
-	DNSSEC(zone store.Key) (store.DNSSEC, error)
+	SecureZone(zone store.Key) (store.SecureZone, error)
 	Waits(ctx context.Context) ([]store.Wait, error)
+	AddWait(ctx context.Context, w store.Wait) error
 	SaveWaits(ctx context.Context, waits []store.Wait) error
+	RememberedTTL(zone store.Key) (zoneLeft, soaLeft time.Duration)
+	HasRememberedTTLs() bool
 	ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (store.Result, error)
 	LastVersion(ctx context.Context) (store.Version, error)
 }
@@ -85,12 +88,20 @@ type Signer struct {
 	apart map[store.Key]*apart
 	// waiting has the zones that were there when the server started, and have not been signed since.
 	waiting map[store.Key]bool
-	// waits has what was counted of each wait, until the time counted, and uncovered the zones that had answers
-	// without their key since then, with the largest TTL of these: see waits.go.
+	// waits has what was counted of each wait, until the time counted, shown has the keys whose DS was
+	// shown to an administrator, and uncovered the zones that had answers without their key since then,
+	// with the largest TTL of these: see waits.go.
 	waits     map[waitKey]wait
+	shown     map[waitKey]bool
 	counted   time.Duration
 	uncovered map[store.Key]time.Duration
-	renewal   *renewal // the one in progress
+	// refNow and refRun anchor wall-clock projections of waits so wait_until stays stable while the
+	// system clock does not jump.
+	refNow  time.Time
+	refRun  time.Duration
+	renewal *renewal // the one in progress
+
+	saveMu sync.Mutex // serializes SaveWaits and AddWait against each other
 
 	made atomic.Uint64 // signatures
 
@@ -150,7 +161,7 @@ func newSigner(o SignerOptions, t signerTuning) *Signer {
 	return &Signer{
 		store: o.Store, log: o.Logger, tuning: t, memory: newMemory(o.Memory, t.now), group: o.Group, built: o.Built,
 		wake: make(chan struct{}, 1), done: make(chan struct{}),
-		apart: map[store.Key]*apart{}, waiting: map[store.Key]bool{}, waits: map[waitKey]wait{}, uncovered: map[store.Key]time.Duration{},
+		apart: map[store.Key]*apart{}, waiting: map[store.Key]bool{}, waits: map[waitKey]wait{}, shown: map[waitKey]bool{}, uncovered: map[store.Key]time.Duration{},
 		retry: map[store.Key]time.Duration{}, told: map[store.Key]string{}, failed: map[waitKey]string{},
 	}
 }
@@ -215,7 +226,7 @@ func (s *Signer) sign(ctx context.Context, z store.ZoneToSign) (served *dns.Zone
 // meanwhile returns what the answers are made from when the zone is not signed: see Signer. Nil is for
 // the store to choose: the zone as it was last signed or, if it never was, without signatures.
 func (s *Signer) meanwhile(z *store.ZoneToSign) *dns.Zone {
-	if z.Signed == nil && slices.ContainsFunc(z.DNSSEC.Keys, func(k store.DNSSECKey) bool { return s.mayHaveDS(z.Key, &k) }) {
+	if z.Signed == nil && slices.ContainsFunc(z.DNSSEC.Keys, func(k store.DNSSECKey) bool { return s.mayHaveDS(z.Key, &z.DNSSEC, &k) }) {
 		return z.Zone.With(withheld{})
 	}
 	return nil
@@ -225,9 +236,19 @@ func (s *Signer) meanwhile(z *store.ZoneToSign) *dns.Zone {
 // the program says, and this one does not know, counts as yes.
 func hasDS(k *store.DNSSECKey) bool { return k.DS.State != "" && k.DS.State != store.DSRemoved }
 
-// mayHaveDS reports whether a resolver may have the DS of a key.
-func (s *Signer) mayHaveDS(zone store.Key, k *store.DNSSECKey) bool {
-	return hasDS(k) || k.DS.State == store.DSRemoved && s.waited(zone, dsWait(k)) < k.DS.Lasts()
+// mayHaveDS reports whether a resolver may have the DS of a key: either confirmed published, removed
+// for less than its TTL, or already shown by this server and not yet confirmed removed.
+func (s *Signer) mayHaveDS(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey) bool {
+	if hasDS(k) {
+		return true
+	}
+	if k.DS.State == store.DSRemoved {
+		return s.waited(zone, dsWait(k)) < k.DS.Lasts()
+	}
+	if !s.isShown(zone, k) {
+		return false
+	}
+	return k.Role != store.KeySpare || s.spareSigns(zone, d, k)
 }
 
 // targetOf returns how a zone has to be signed in a state. Every key is published. They all sign, except for
@@ -259,7 +280,7 @@ func (s *Signer) targetOf(z *store.ZoneToSign, d *store.DNSSEC) (t target, err e
 		switch {
 		case err == nil:
 			t.config.Keys = append(t.config.Keys, private)
-		case hasDS(k):
+		case hasDS(k) || k.DS.State == "" && s.isShown(z.Key, k) && (k.Role != store.KeySpare || s.spareSigns(z.Key, d, k)):
 			return target{}, err
 		default:
 			missing = err
@@ -268,12 +289,14 @@ func (s *Signer) targetOf(z *store.ZoneToSign, d *store.DNSSEC) (t target, err e
 	if len(t.config.Keys) == 0 {
 		return target{}, missing
 	}
+	// Cap TTLs to 4 days in signed zones (RFC 6781, section 4.4.2; D-0053); the stored zone keeps its values.
+	base := z.Zone.CapTTL(dnssec.MaxTTL)
 	// No more than the largest TTL of the zone, which is what the waits of a change of key count.
-	sets, err := dnssec.ApexSets(z.Zone.Name(), soaTTL(z.Zone), t.config.Denial, published...)
+	sets, err := dnssec.ApexSets(base.Name(), soaTTL(base), t.config.Denial, published...)
 	if err != nil {
 		return target{}, err
 	}
-	t.zone = z.Zone.WithApexSets(sets...)
+	t.zone = base.WithApexSets(sets...)
 	return t, nil
 }
 
@@ -677,7 +700,7 @@ const (
 	StateSigned SigningState = "signed"
 	// StateOutdated: a signed zone, without the last edits or without the last change of keys or denial.
 	StateOutdated SigningState = "outdated"
-	// StateUnsigned: the zone without signatures, which is right because no DS record of it was published.
+	// StateUnsigned: the zone without signatures, which is right because no DS record of it was shown or published.
 	StateUnsigned SigningState = "unsigned"
 	// StateWithheld: none. They are SERVFAIL.
 	StateWithheld SigningState = "withheld"

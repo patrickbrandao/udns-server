@@ -50,6 +50,9 @@ type DNSSECStatus struct {
 	// Answers is what the answers are made from, and Err why they are not StateSigned.
 	Answers SigningState
 	Err     error
+	// CappedTTL is the largest stored TTL of the zone above dnssec.MaxTTL (4 days), or zero when
+	// none exceeds it or the zone is unsigned.
+	CappedTTL uint32
 }
 
 // KeyStatus is what is shown of a key.
@@ -92,24 +95,26 @@ func (e *WaitError) Unwrap() error { return ErrDNSSECWaiting }
 func (s *Signer) stepOf(z *store.SecureZone) (step Step, left time.Duration, until time.Time) {
 	step = Step(z.DNSSEC.Step)
 	left, counting := s.left(z)
-	if waitsForZone(&z.DNSSEC) && (left > 0 || !counting) {
-		step = StepWaitZone
+	if waitsForZone(&z.DNSSEC) {
+		k := &z.DNSSEC.Keys[0]
+		if s.isShown(z.Key, k) {
+			// Once the DS has been shown, restarts withhold answers instead of serving unsigned,
+			// so the wait does not start again and the DS stays visible.
+			return step, 0, time.Time{}
+		}
+		if left > 0 || !counting {
+			step = StepWaitZone
+		}
 	}
-	if counting && (step == StepWaitZone || step == StepWaitDS) {
-		until = s.tuning.now().Add(left)
+	if counting && (step == StepWaitZone || step == StepWaitDS) && (step != StepWaitDS || left > 0) {
+		until = s.untilOf(left)
 	}
 	return step, left, until
 }
 
-// secureZone returns a zone, with its state if it has DNSSEC.
-func (s *Signer) secureZone(zone store.Key) (z store.SecureZone, err error) {
-	zones := s.store.SecureZones()
-	if i := slices.IndexFunc(zones, func(z store.SecureZone) bool { return z.Key.Zone.Equal(zone.Zone) && z.Key.View == zone.View }); i >= 0 {
-		return zones[i], nil
-	}
-	z.Key = zone
-	z.DNSSEC, err = s.store.DNSSEC(zone)
-	return z, err
+// secureZone returns a zone with its DNSSEC state from a single snapshot.
+func (s *Signer) secureZone(zone store.Key) (store.SecureZone, error) {
+	return s.store.SecureZone(zone)
 }
 
 // Status returns how DNSSEC is in a zone. The error is store.ErrNotFound when there is no such zone.
@@ -135,8 +140,20 @@ func (s *Signer) Status(zone store.Key) (DNSSECStatus, error) {
 			out.Denial, out.NextDenial = denialOf(signed), d.Denial
 		}
 	}
+	if d.State != store.DNSSECUnsigned && z.Zone != nil {
+		for i := range z.Zone.NumNames() {
+			for n, j := z.Zone.NameAt(i), 0; j < n.NumSets(); j++ {
+				if ttl := n.TTL(j); ttl > dnssec.MaxTTL {
+					out.CappedTTL = max(out.CappedTTL, ttl)
+				}
+			}
+		}
+	}
 	for _, a := range []store.DNSSECAction{store.EnableDNSSEC, store.ConfirmDS, store.RollDNSSECKey, store.CancelDNSSEC, store.DisableDNSSEC,
 		store.ConfirmDSRemoved, store.SetDenial} {
+		if a == store.RollDNSSECKey && len(d.Keys) >= store.MaxDNSSECKeys {
+			continue
+		}
 		if d.Allows(a) && (a != store.ConfirmDS || out.Step != StepWaitZone) {
 			out.Actions = append(out.Actions, a)
 		}
@@ -148,7 +165,13 @@ func (s *Signer) Status(zone store.Key) (DNSSECStatus, error) {
 		if err == nil {
 			status.Tag = public.Tag()
 			isNew := i == 0 && waitsForZone(d)
-			if isNew && out.Step != StepWaitZone || !isNew && hasDS(k) && d.State != store.DNSSECDisabling {
+			showNew := isNew && out.Step != StepWaitZone
+			if showNew || !isNew && hasDS(k) && d.State != store.DNSSECDisabling {
+				if showNew {
+					if err := s.markShown(z.Key, k); err != nil {
+						return DNSSECStatus{}, err
+					}
+				}
 				out.DS = append(out.DS, DSStatus{Tag: public.Tag(), Data: public.DS(z.Key.Zone), New: d.Step == store.StepReplaceDS && i == 0})
 			}
 		}
@@ -189,11 +212,27 @@ func (s *Signer) Change(ctx context.Context, c store.DNSSECChange) (store.Result
 		c.NewKey = store.NewDNSSECKey{Algorithm: dnssec.Algorithm, PublicKey: key.Public().AppendData(nil), Private: store.Private(key.Secret())}
 	case store.ConfirmDS:
 		// With another Base, what was read is not what the store has, and it says so.
-		if c.Base == z.DNSSEC.Version && z.DNSSEC.Allows(c.Action) {
+		if c.Base == z.DNSSEC.Version && z.DNSSEC.Allows(c.Action) && !s.recoveringLostPrivate(&z, c.LostPrivate) {
 			if step, left, until := s.stepOf(&z); step == StepWaitZone {
 				return store.Result{}, &WaitError{Left: left, Until: until}
 			}
 		}
 	}
-	return s.store.ChangeDNSSEC(ctx, c)
+	res, err := s.store.ChangeDNSSEC(ctx, c)
+	if err == nil {
+		// Start counting any new wait right away so wait_until is stable from the first answer.
+		s.count(s.store.SecureZones())
+	}
+	return res, err
+}
+
+// recoveringLostPrivate reports whether ConfirmDS with LostPrivate is recovering a zone whose old
+// key lost its private part, making wait_zone_ttl unable to advance (D-0053, task 123).
+func (s *Signer) recoveringLostPrivate(z *store.SecureZone, lostPrivate bool) bool {
+	if !lostPrivate || len(z.DNSSEC.Keys) < 2 || z.DNSSEC.Keys[0].PrivateMissing {
+		return false
+	}
+	return slices.ContainsFunc(z.DNSSEC.Keys[1:], func(k store.DNSSECKey) bool {
+		return k.PrivateMissing && s.mayHaveDS(z.Key, &z.DNSSEC, &k)
+	})
 }

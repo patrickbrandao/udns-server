@@ -28,6 +28,9 @@ func signedZone(zone *dns.Zone) *dnssec.Zone {
 // see Signer. Whoever checks would take any answer without signatures as forged.
 type withheld struct{}
 
+// Withheld lets internal/store recognize withheld zones without importing this package.
+func (withheld) Withheld() bool { return true }
+
 func isWithheld(zone *dns.Zone) bool {
 	_, ok := zone.Attached().(withheld)
 	return ok

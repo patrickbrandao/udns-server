@@ -14,6 +14,8 @@ const (
 	// Backdate is how long before that it begins to be good, for who has a clock behind the one of
 	// this server.
 	Backdate = time.Hour
+	// MaxTTL is the largest TTL served and signed in a zone with DNSSEC (4 days; RFC 6781, section 4.4.2; D-0053).
+	MaxTTL uint32 = 4 * 24 * 60 * 60
 )
 
 // Places of the fields in a Signature (RFC 4034, section 3.1).

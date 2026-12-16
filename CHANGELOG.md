@@ -79,6 +79,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Changed
 
+- DNSSEC: once a DS record is shown, the server records that in its local database and treats the key as possibly published
+  across restarts (answering `SERVFAIL` instead of unsigned when signatures are not ready, keeping the DS visible without
+  restarting the wait, and requiring DS removal when disabling). Remembered TTLs now count only running time from when this
+  server's answers actually changed, so apart signing, out-of-memory delays, system clock jumps, and late batches from peers
+  cannot shorten waits. In signed zones, TTLs above 4 days are served and signed as 4 days with a warning while keeping the
+  stored value. Spare keys keep signing for the greater of 24 hours and the last known DS TTL. `Signer.Change` allows
+  confirming a new DS with `LostPrivate` when the old key lost its private part. `Status` reads served zone and DNSSEC
+  state from a single snapshot, keeps `wait_until` stable between ticks, returns null instants when `wait_ds_ttl` has
+  elapsed while waiting for the new key's signatures, and hides `roll-key` with a warning at 10 keys (cleaning unshown
+  spares early on a standalone server). Local edits creating or modifying NS records at a wildcard are now refused, while
+  already-stored or replicated ones remain active with a warning.
 - A server with `sync.peers` that waits for the first copy of the data of its group says so everywhere, until the copy is
   complete: DNS queries get `SERVFAIL` in place of `REFUSED`, `/readyz` answers 503, `udns_ready` is 0, `healthcheck` fails and
   the API answers `not_ready`. This version does not synchronize yet, so that wait has no end. A server with data never
