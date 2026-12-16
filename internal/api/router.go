@@ -17,8 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/auth/rules"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -322,6 +324,33 @@ func (a *API) authenticate(r *request) error {
 		return err
 	}
 	r.caller, r.identity = caller, identity
+	return checkAccount(r)
+}
+
+// checkAccount verifies that a session belongs to the account named in X-UDNS-Account, when sent.
+// The header is optional, ignored with a token, and never counts as a credential.
+func checkAccount(r *request) error {
+	if !r.identity.Session {
+		return nil
+	}
+	values := r.http.Header["X-Udns-Account"]
+	if len(values) == 0 {
+		return nil
+	}
+	if len(values) > 1 {
+		return malformed("The header X-UDNS-Account is repeated.")
+	}
+	text, err := url.PathUnescape(values[0])
+	if err != nil || !utf8.ValidString(text) {
+		return malformed("The header X-UDNS-Account cannot be read.")
+	}
+	want := rules.Fold(text)
+	if want == "" {
+		return malformed("The header X-UDNS-Account is empty.")
+	}
+	if want != r.identity.Account.Name {
+		return newProblem("wrong_account", "Your session belongs to another account. Sign in again.")
+	}
 	return nil
 }
 

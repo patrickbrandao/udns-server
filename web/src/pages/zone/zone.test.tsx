@@ -43,6 +43,77 @@ describe("records", () => {
     expect(router.state.location.search).toBe("?name=zzz");
   });
 
+  it("shows a newly saved set before the list reloads only when it matches the active filters", async () => {
+    const addSet = async (
+      user: Awaited<ReturnType<typeof renderAs>>["user"],
+      name: string,
+      type: "A" | "MX",
+    ) => {
+      await user.click(await button("Add record set"));
+      const dialog = await inDialog("New record set");
+      await paste(user, dialog.getByLabelText("Name"), name);
+      await user.selectOptions(dialog.getByLabelText("Type"), type);
+      if (type === "A") {
+        await paste(user, dialog.getByLabelText("IPv4 address"), "192.0.2.55");
+      } else {
+        await paste(user, dialog.getByLabelText("Mail server"), "mx9.example.net.");
+      }
+      await user.click(dialog.getByRole("button", { name: "Add to pending changes" }));
+    };
+    const holdNextList = () => {
+      const { transport } = transportModule;
+      const releases: (() => void)[] = [];
+      const spy = vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+        if (path.includes("/rrsets") && (init.method ?? "GET") === "GET") {
+          await new Promise<void>((resolve) => {
+            releases.push(resolve);
+          });
+        }
+        return transport(path, init);
+      });
+      return () => {
+        spy.mockRestore();
+        for (const release of releases) release();
+      };
+    };
+
+    // 1. Type filter: MX hides newly saved A and shows newly saved MX.
+    let rendered = await renderAs("editor", "/zones/example.net?type=MX");
+    await screen.findByText("10 mx1.example.net.");
+    await addSet(rendered.user, "only-a", "A");
+    await addSet(rendered.user, "fresh-mx", "MX");
+    let release = holdNextList();
+    await rendered.user.click(await button("Save changes"));
+    await screen.findByText("2 changes saved.");
+    expect(row("fresh-mx MX").getByText("10 mx9.example.net.")).toBeDefined();
+    expect(screen.queryByRole("checkbox", { name: "Select only-a A" })).toBeNull();
+    release();
+    rendered.unmount();
+
+    // 2. Inactive filter: hides newly saved active set.
+    rendered = await renderAs("editor", "/zones/example.net?inactive=true");
+    await screen.findByText("1 in total.");
+    await addSet(rendered.user, "fresh-active", "A");
+    release = holdNextList();
+    await rendered.user.click(await button("Save changes"));
+    await screen.findByText("1 change saved.");
+    expect(screen.queryByRole("checkbox", { name: "Select fresh-active A" })).toBeNull();
+    release();
+    rendered.unmount();
+
+    // 3. Name filter (case-insensitive): shows matching name and hides non-matching name.
+    rendered = await renderAs("editor", "/zones/example.net?name=WWW");
+    await screen.findByRole("checkbox", { name: "Select www A" });
+    await addSet(rendered.user, "www2", "A");
+    await addSet(rendered.user, "other", "A");
+    release = holdNextList();
+    await rendered.user.click(await button("Save changes"));
+    await screen.findByText("2 changes saved.");
+    expect(row("www2 A").getByText("192.0.2.55")).toBeDefined();
+    expect(screen.queryByRole("checkbox", { name: "Select other A" })).toBeNull();
+    release();
+  });
+
   it("saves several changes as one batch", async () => {
     const { user } = await renderAs("editor", "/zones/example.net");
     await user.click(await button("Delete status CNAME"));

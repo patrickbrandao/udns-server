@@ -25,6 +25,8 @@ const refusals = [
   "401 PUT /api/v1/me/password",
   // A save with a session that ended, or of who cannot change the zone anymore, or see it.
   `401 POST /api/v1/zones/${zone}/batches`,
+  `401 GET /api/v1/zones/${zone}`,
+  `401 GET /api/v1/zones/${zone}/rrsets`,
   `403 POST /api/v1/zones/${zone}/batches`,
   `404 POST /api/v1/zones/${zone}/batches`,
   `404 GET /api/v1/zones/${zone}`,
@@ -413,7 +415,7 @@ async function lostRole({ page, base, check, label }, { mine }) {
   await page.getByRole("heading", { level: 1, name: "Zone not found", exact: true }).waitFor();
   await page.getByText("1 change was not saved").waitFor();
   await page.getByText("TTL 1234").waitFor();
-  await check(page, "zone out of the reach of who was changing it");
+  await check(page, "zone out of the reach of who was changing it", { buttons: false });
   const now = await readWww(ask);
   if (now !== before) fail(`${label}: www is ${now}, want ${before}`);
   await ask("PUT", path, { role: "editor" }, null);
@@ -509,13 +511,114 @@ async function expiredSession({ context, page, product, check, label, mine }) {
   await check(page, "session whose time is over");
 }
 
+/** Two tabs of the same browser: changes of admin are never saved as grace, in both race cases. */
+async function twoTabs({ browser, theme, width, base, check, label, mine, grace }) {
+  const ask = await elsewhere(base, first.username, mine);
+  const tabs = await newContext(browser, theme, width);
+  try {
+    // Open tab2 on /login first while nobody is signed in, so it stays on the sign-in form.
+    const tab2 = await openReal(tabs, base, "/login", `${label}, tab 2`);
+    const tab1 = await openReal(tabs, base, "/login", `${label}, tab 1`);
+    await signIn(tab1, first.username, mine);
+    await tab1.getByRole("heading", { level: 1, name: "Zones", exact: true }).waitFor();
+    await settle(tab1);
+
+    // Case 1: another account (grace) signs in in tab2 while tab1 is loading /zones/example.net.
+    await rest(tab1);
+    let releaseMe;
+    const heldMe = new Promise((resolve) => (releaseMe = resolve));
+    let fetchedMe;
+    const meReady = new Promise((resolve) => (fetchedMe = resolve));
+    const holdMe = async (route) => {
+      const response = await route.fetch();
+      fetchedMe();
+      await heldMe;
+      await route.fulfill({ response });
+    };
+    await tab1.route("**/api/v1/me", holdMe);
+    const loading = tab1.goto(`${base}/zones/${zone}`);
+    await meReady;
+    await signIn(tab2, "grace", grace);
+    await tab2.getByRole("heading", { level: 1, name: "Zones", exact: true }).waitFor();
+    releaseMe();
+    await loading;
+    await tab1.unroute("**/api/v1/me", holdMe);
+
+    const dialog1 = dialogOf(tab1, "Your session has ended");
+    await dialog1.waitFor();
+    const who1 = await dialog1.locator('input[name="username"]').inputValue();
+    if (who1 !== first.username) fail(`${label}, two tabs (loading): asks for ${who1}`);
+    await check(tab1, "another account signed in while tab was loading");
+    await signInAgain(tab1, mine);
+    await tab1.getByRole("heading", { level: 1, name: `${zone} Records`, exact: true }).waitFor();
+    await settle(tab1);
+
+    // Put tab2 back on /login without ending admin's session on the server.
+    const dialog2 = dialogOf(tab2, "Your session has ended");
+    await dialog2.waitFor();
+    await button(dialog2, "Use another account").click();
+    await tab2.getByRole("heading", { level: 1, name: "Sign in", exact: true }).waitFor();
+
+    // Case 2: grace's login response is lost after Set-Cookie is stored, so tab2 never broadcasts.
+    await rest(tab1);
+    const before = await readWww(ask);
+    await edit(tab1, "www A", "TTL", "777");
+    let releaseStatus;
+    const heldStatus = new Promise((resolve) => (releaseStatus = resolve));
+    const holdStatus = async (route) => {
+      await heldStatus;
+      await route.continue().catch(() => undefined);
+    };
+    await tab1.route("**/api/v1/status", holdStatus);
+
+    const loseLogin = async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        status: response.status(),
+        headers: response.headers(),
+        body: '{"username":',
+      });
+    };
+    await tab2.route("**/api/v1/session", loseLogin);
+    await signIn(tab2, "grace", grace);
+    await tab2.getByRole("alert").waitFor();
+    await tab2.unroute("**/api/v1/session", loseLogin);
+
+    await button(tab1, "Save changes").click();
+    await dialog1.waitFor();
+    const who2 = await dialog1.locator('input[name="username"]').inputValue();
+    if (who2 !== first.username) fail(`${label}, two tabs (lost login): asks for ${who2}`);
+    const afterRefusal = await readWww(ask);
+    if (afterRefusal !== before) {
+      fail(`${label}, two tabs (lost login): saved as grace (${afterRefusal}), want ${before}`);
+    }
+    await check(tab1, "another account signed in with lost login response");
+    await signInAgain(tab1, mine);
+    releaseStatus();
+    await tab1.unroute("**/api/v1/status", holdStatus);
+
+    const review = dialogOf(tab1, "Review pending changes");
+    await review.waitFor();
+    await button(review, "Save 1 change").click();
+    await review.waitFor({ state: "detached" });
+    const saved = await readWww(ask);
+    if (!saved.startsWith("777 ")) fail(`${label}, two tabs: www is ${saved}, want TTL 777`);
+    const { items } = await ask("GET", `/zones/${zone}/history?name=www&type=A`);
+    if (items[0]?.author !== first.username) {
+      fail(`${label}, two tabs: batch author is ${items[0]?.author}, want ${first.username}`);
+    }
+  } finally {
+    await tabs.close();
+  }
+}
+
 /** Runs the whole flow in a server of its own. */
 export async function realFlow(browser, prepared, theme, width) {
   const label = `real server (${theme}, ${width}px)`;
   let inspected = 0;
-  const check = async (page, state) => {
+  const check = async (page, state, options = {}) => {
     inspected++;
-    await inspect(page, `${label}, ${state}`, { simulated: false });
+    await inspect(page, `${label}, ${state}`, { simulated: false, ...options });
   };
   const product = await prepared.start();
   const contexts = [
@@ -533,6 +636,16 @@ export async function realFlow(browser, prepared, theme, width) {
     await oneSaveAfterAnother(admin);
     await savedWithoutSession(admin);
     other.page = await newcomer(other);
+    await twoTabs({
+      browser,
+      theme,
+      width,
+      base: product.url,
+      check,
+      label,
+      mine: admin.mine,
+      grace: other.mine,
+    });
     await lostRole(other, admin);
     await goTo(other.page, "/account", "Your account");
     await endedSession(other);

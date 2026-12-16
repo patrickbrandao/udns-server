@@ -1,12 +1,13 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
-import { api } from "../api/client";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { api, setExpectedAccount } from "../api/client";
 import * as transport from "../api/transport";
 import { destination } from "../layout/destination";
 import { simulation } from "../mock/server";
 import { simulatedPassword } from "../mock/state";
 import { paste, renderAs, renderAt } from "../test/render";
+import { plain } from "../untrusted";
 import { useSession } from "./context";
 import { SessionProvider } from "./SessionProvider";
 
@@ -307,5 +308,246 @@ describe("end of the session", () => {
     await user.click(screen.getByRole("button", { name: "End my session" }));
     await user.click(await screen.findByRole("button", { name: "Use another account" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
+  });
+
+  it("remembers another tab's sign-in announced while the account is loading", async () => {
+    await api.login("admin", simulatedPassword);
+    const { transport: simulated } = transport;
+    let releaseMe: (() => void) | undefined;
+    const meStarted = new Promise<void>((resolve) => {
+      vi.spyOn(transport, "transport").mockImplementation(async (path, init) => {
+        const answer = await simulated(path, init);
+        if (path === "/api/v1/me") {
+          resolve();
+          await new Promise<void>((done) => {
+            releaseMe = done;
+          });
+        }
+        return answer;
+      });
+    });
+    function Probe() {
+      const { account, expired } = useSession();
+      if (!account) return <p>Loading</p>;
+      return (
+        <p>
+          {String(expired)}:{plain(account.username)}
+        </p>
+      );
+    }
+    render(
+      <SessionProvider>
+        <Probe />
+      </SessionProvider>,
+    );
+    await meStarted;
+    const tab = new BroadcastChannel("udns-session");
+    const witness = new BroadcastChannel("udns-session");
+    onTestFinished(() => {
+      tab.close();
+      witness.close();
+    });
+    const heard: unknown[] = [];
+    witness.onmessage = ({ data }: MessageEvent<unknown>) => heard.push(data);
+    tab.postMessage("editor");
+    await waitFor(() => {
+      expect(heard).toEqual(["editor"]);
+    });
+    releaseMe?.();
+    expect(await screen.findByText("true:admin")).toBeDefined();
+  });
+
+  it("does not mark expired when the same account is announced while loading", async () => {
+    await api.login("admin", simulatedPassword);
+    const { transport: simulated } = transport;
+    let releaseMe: (() => void) | undefined;
+    const meStarted = new Promise<void>((resolve) => {
+      vi.spyOn(transport, "transport").mockImplementation(async (path, init) => {
+        const answer = await simulated(path, init);
+        if (path === "/api/v1/me") {
+          resolve();
+          await new Promise<void>((done) => {
+            releaseMe = done;
+          });
+        }
+        return answer;
+      });
+    });
+    function Probe() {
+      const { account, expired } = useSession();
+      if (!account) return <p>Loading</p>;
+      return (
+        <p>
+          {String(expired)}:{plain(account.username)}
+        </p>
+      );
+    }
+    render(
+      <SessionProvider>
+        <Probe />
+      </SessionProvider>,
+    );
+    await meStarted;
+    const tab = new BroadcastChannel("udns-session");
+    const witness = new BroadcastChannel("udns-session");
+    onTestFinished(() => {
+      tab.close();
+      witness.close();
+    });
+    const heard: unknown[] = [];
+    witness.onmessage = ({ data }: MessageEvent<unknown>) => heard.push(data);
+    tab.postMessage("editor");
+    tab.postMessage("admin");
+    await waitFor(() => {
+      expect(heard).toEqual(["editor", "admin"]);
+    });
+    releaseMe?.();
+    expect(await screen.findByText("false:admin")).toBeDefined();
+  });
+
+  it("ignores a late initial /me answer that resolves after a sign-in", async () => {
+    await api.login("viewer", simulatedPassword);
+    const { transport: simulated } = transport;
+    let releaseMe: (() => void) | undefined;
+    const meStarted = new Promise<void>((resolve) => {
+      vi.spyOn(transport, "transport").mockImplementation(async (path, init) => {
+        const answer = await simulated(path, init);
+        if (path === "/api/v1/me") {
+          resolve();
+          await new Promise<void>((done) => {
+            releaseMe = done;
+          });
+        }
+        return answer;
+      });
+    });
+    const { user } = renderAt("/login");
+    await meStarted;
+    await paste(user, await field("User name"), "admin");
+    await paste(user, await field("Password"), simulatedPassword);
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByRole("link", { name: "Your account, admin" });
+    await act(async () => {
+      releaseMe?.();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("link", { name: "Your account, admin" })).toBeDefined();
+  });
+
+  it("ignores a late initial /me failure after a sign-in", async () => {
+    const { transport: simulated } = transport;
+    let releaseMe: (() => void) | undefined;
+    const meStarted = new Promise<void>((resolve) => {
+      vi.spyOn(transport, "transport").mockImplementation(async (path, init) => {
+        const answer = await simulated(path, init);
+        if (path === "/api/v1/me") {
+          resolve();
+          await new Promise<void>((done) => {
+            releaseMe = done;
+          });
+        }
+        return answer;
+      });
+    });
+    const { user } = renderAt("/login");
+    await meStarted;
+    await paste(user, await field("User name"), "admin");
+    await paste(user, await field("Password"), simulatedPassword);
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByRole("link", { name: "Your account, admin" });
+    await act(async () => {
+      releaseMe?.();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("link", { name: "Your account, admin" })).toBeDefined();
+    expect(screen.queryByRole("heading", { level: 1, name: "Sign in" })).toBeNull();
+  });
+
+  it("ignores a late /me from a 403 refusal after the session changes", async () => {
+    const { transport: simulated } = transport;
+    let holdForbiddenMe = false;
+    let releaseMe: (() => void) | undefined;
+    let meHeld!: () => void;
+    const held = new Promise<void>((resolve) => {
+      meHeld = resolve;
+    });
+    vi.spyOn(transport, "transport").mockImplementation(async (path, init) => {
+      if (path === "/api/v1/me" && holdForbiddenMe) {
+        holdForbiddenMe = false;
+        meHeld();
+        await new Promise<void>((done) => {
+          releaseMe = done;
+        });
+        return Response.json({
+          username: "viewer",
+          email: null,
+          administrator: false,
+          must_change_password: false,
+        });
+      }
+      if (path === "/api/v1/zones/forbidden-probe") {
+        return Response.json(
+          {
+            type: "about:blank",
+            title: "Forbidden",
+            status: 403,
+            code: "forbidden",
+            detail: "No.",
+          },
+          { status: 403, headers: { "Content-Type": "application/problem+json" } },
+        );
+      }
+      return simulated(path, init);
+    });
+    const { user } = await renderAs("admin", "/zones");
+    holdForbiddenMe = true;
+    await act(() =>
+      api.zone("forbidden-probe", new AbortController().signal).catch(() => undefined),
+    );
+    await held;
+    // End and re-sign in so turn.current advances before the held /me resolves.
+    await user.click(screen.getByRole("button", { name: "Prototype controls" }));
+    await user.click(screen.getByRole("button", { name: "End my session" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Your session has ended" }));
+    await paste(user, dialog.getByLabelText("Password"), simulatedPassword);
+    await user.click(dialog.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    await act(async () => {
+      releaseMe?.();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("dialog", { name: "Your session has ended" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Your account, admin" })).toBeDefined();
+  });
+
+  it("refuses to save as another account via X-UDNS-Account and asks for the page account's password", async () => {
+    const { user } = await renderAs("admin", "/zones/example.net?name=www");
+    await user.click(await screen.findByRole("button", { name: "Edit www A" }));
+    const form = within(await screen.findByRole("dialog", { name: "Edit www A" }));
+    await user.clear(form.getByLabelText("TTL"));
+    await paste(user, form.getByLabelText("TTL"), "120");
+    await user.click(form.getByRole("button", { name: "Add to pending changes" }));
+    // Another account signs in without broadcasting (e.g., lost login response after cookie set).
+    await api.login("editor", simulatedPassword);
+    await user.click(await screen.findByRole("button", { name: "Save changes" }));
+    const dialog = await screen.findByRole("dialog", { name: "Your session has ended" });
+    expect(dialog.querySelector<HTMLInputElement>('input[name="username"]')?.value).toBe("admin");
+    // Nothing was saved on the server under editor.
+    setExpectedAccount(undefined);
+    const { items } = await api.rrsets(
+      "example.net",
+      { search: "www", type: "A" },
+      null,
+      new AbortController().signal,
+    );
+    setExpectedAccount("admin");
+    expect(items[0]?.ttl).not.toBe(120);
+    await paste(user, within(dialog).getByLabelText("Password"), simulatedPassword);
+    await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+    const review = within(await screen.findByRole("dialog", { name: "Review pending changes" }));
+    await user.click(review.getByRole("button", { name: "Save 1 change" }));
+    await screen.findByText("1 change saved.");
   });
 });

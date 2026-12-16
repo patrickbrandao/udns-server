@@ -159,8 +159,11 @@ what you typed and the focus where it was, or the review of the changes that cou
 itself: press **Save** again. Only one window is there at a time, and the one that asks for the password comes before any
 other.
 
-All the tabs of a browser have the same session. When another account signs in in one of them, the others ask for the
-password of their own account again, so that what you typed as one is not sent as the other. **Use another account** asks
+All the tabs of a browser have the same session. Every request with a session tells the server, in `X-UDNS-Account`,
+which account the page belongs to, and the tabs also notify one another when someone signs in. If another account signs
+in in another tab—even while this tab is still loading or when the other sign-in loses its answer after the cookie is
+stored—the server refuses the request with `wrong_account` without changing anything, and the page asks for the password
+of its own account again, so that what you typed as one is not sent as the other. **Use another account** asks
 first about what would be lost. If an administrator gave you another password meanwhile, you have to change it before
 anything else: what was not saved is lost, and the page says what it was.
 
@@ -233,7 +236,8 @@ Part of it tries the interface that the server delivers (`web/scripts/browser/re
 starts it on a free port of `127.0.0.1`, with a data folder of its own that is deleted at the end: the first access, an
 account with a permission in a zone, two administrators who change that account at the same time, changes of records
 undone while they are being saved, a change made right after another save, before the list is read again, a session that
-ends in the middle of a save, somebody who loses the role in the zone with changes pending, a token that is created, used
+ends in the middle of a save, two tabs where another account signs in while a tab loads or loses its login answer,
+somebody who loses the role in the zone with changes pending, a token that is created, used
 and revoked, the end of a session, also before the first password is chosen, and a session whose time is over. It also
 checks that the session is in a cookie that no script reads, and that nothing else stays in the browser.
 

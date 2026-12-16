@@ -662,6 +662,7 @@ func (l *loader) rules(o *Operation, at string) {
 		conditional = "header If-Match"
 		creating    = "header If-None-Match"
 		origin      = "header X-UDNS-Request"
+		account     = "header X-UDNS-Account"
 	)
 	write := o.Method != http.MethodGet
 	match := o.parameters[conditional]
@@ -678,6 +679,12 @@ func (l *loader) rules(o *Operation, at string) {
 	}
 	if write != (o.parameters[origin] != nil) {
 		l.fail(at, "X-UDNS-Request is of every operation that is not a GET, and only of them")
+	}
+	if o.Session != (o.parameters[account] != nil) {
+		l.fail(at, "X-UDNS-Account is of every operation that takes a session, and only of them")
+	}
+	if p := o.parameters[account]; p != nil && p.required {
+		l.fail(at, "X-UDNS-Account must be optional")
 	}
 	switch o.Method {
 	case http.MethodGet:

@@ -99,6 +99,21 @@ describe("forged requests", () => {
     expect(((await response.json()) as { code: string }).code).toBe("forged_request");
     expect((await transport("/api/v1/zones/example.net", {})).status).toBe(200);
   });
+
+  it("refuses a session of another account when X-UDNS-Account is sent", async () => {
+    await signIn("admin");
+    expect((await transport("/api/v1/me", { headers: { "X-UDNS-Account": "ADMIN" } })).status).toBe(
+      200,
+    );
+    const wrong = await transport("/api/v1/me", { headers: { "X-UDNS-Account": "editor" } });
+    expect(wrong.status).toBe(401);
+    expect(((await wrong.json()) as { code: string }).code).toBe("wrong_account");
+    for (const bad of ["%zz", "", "   "]) {
+      const malformed = await transport("/api/v1/me", { headers: { "X-UDNS-Account": bad } });
+      expect(malformed.status).toBe(400);
+      expect(((await malformed.json()) as { code: string }).code).toBe("malformed_request");
+    }
+  });
 });
 
 describe("permissions", () => {

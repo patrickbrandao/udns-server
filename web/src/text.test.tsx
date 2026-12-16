@@ -44,9 +44,14 @@ function poisonAnswers() {
   vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
     // A name that came in an answer goes back in the next request.
     const written = JSON.stringify(hostile).slice(1, -1);
+    const escaped = encodeURIComponent(hostile);
     const body = typeof init.body === "string" ? init.body.replaceAll(written, "") : undefined;
-    const response = await transport(path.replaceAll(encodeURIComponent(hostile), ""), {
+    const headers = new Headers(init.headers);
+    const expected = headers.get("X-UDNS-Account");
+    if (expected !== null) headers.set("X-UDNS-Account", expected.replaceAll(escaped, ""));
+    const response = await transport(path.replaceAll(escaped, ""), {
       ...init,
+      headers,
       ...(body !== undefined && { body }),
     });
     if (response.status === 204) return response;
@@ -288,7 +293,11 @@ describe("a name made to look like another one", () => {
     const sent: unknown[] = [];
     vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
       if (path === "/api/v1/session") sent.push(JSON.parse(init.body as string));
-      const response = await transport(path, init);
+      const headers = new Headers(init.headers);
+      if (headers.get("X-UDNS-Account") === encodeURIComponent(name)) {
+        headers.set("X-UDNS-Account", "editor");
+      }
+      const response = await transport(path, { ...init, headers });
       if (path !== "/api/v1/me" || !response.ok) return response;
       return new Response(
         (await response.text()).replace('"username":"editor"', `"username":"${name}"`),

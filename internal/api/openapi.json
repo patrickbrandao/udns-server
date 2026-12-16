@@ -7,7 +7,7 @@
    "name": "Apache 2.0",
    "identifier": "Apache-2.0"
   },
-  "description": "Administration of an authoritative DNS server. The web interface and the MCP server follow the same rules.\n\n**Format.** JSON in UTF-8. Names of fields and values of lists are in `snake_case`. Instants are in UTC,\nsuch as `2026-01-31T12:00:00Z`. A field that has no value is `null`, never absent. A request with a\nfield or a parameter that is not here is refused. Later versions may add routes, fields to answers and\nvalues to lists of words in answers: a client ignores the fields that it does not know.\n\n**Authentication.** `Authorization: Bearer <token>`, or the cookie of a session. When a request has both, the\ntoken counts and the cookie is ignored. A request with the cookie that is not a GET also needs the header\n`X-UDNS-Request: web`, and so do signing in and signing out: a page of another site cannot send it. Signing in and\nevery credential are refused with `insecure_connection` over HTTP without encryption, except from the machine of the\nserver itself or through a trusted proxy that reports HTTPS. Only signing out takes the cookie over HTTP too.\n\n**What takes a session.** No token, not even one of an administrator, changes who has access: creating, changing and\ndeleting accounts, permissions and TSIG keys, everything of tokens and the own password. These operations have only\n`session` in `security`, and a token gets 403 with `credential_not_accepted`. Reading accounts, permissions and\nTSIG keys takes a token too.\n\n**Permission.** Checked in this order: the encryption (403), the credential (401), the header above, the temporary\npassword and the kind of credential (403), whether the account sees the zone (404), and its role (403). A zone that the account, or\nthe token, does not see gets the same answer as one that does not exist. A change is checked again in its turn to be\nwritten: who lost the permission while it waited gets the same errors, and nothing is written. `x-minimum-role` has\nthe least role of each operation:\n\n- `none`: no credential is needed;\n- `any`: any account;\n- `viewer`, `editor`, `administrator`: in the zone, in a path that starts with `/zones/{zone}`;\n- `administrator` in any other path: an administrator, and a token of one, with that role and without a list of zones,\n  where `security` has `token`;\n- `viewer` in `GET /zones`: any account, which gets the zones that it sees, maybe none.\n\n**Versions.** Each item has a `version`, an opaque text. A single item also has it in the header `ETag`, in quotes,\nexcept the own account in `GET /me`, which has no version.\nA change sends in `If-Match` the version that was read: without it the answer is 428, and with one that is\nnot the current one, 412 with the current value. To create a record set or a permission with `PUT`, send\n`If-None-Match: *` instead. Lists and weak tags are refused. What is created with `POST`, the session and the\nown password (where the current password takes its place) have no version to send.\n\n**Errors.** RFC 9457, as `application/problem+json`, with a `code` from the closed list `x-problem-codes`. An\nerror with a `code` means that nothing was done, whatever its status, except `result_unknown`: the disk failed\nat the confirmation, and the change is there, whole, or not at all, after the server restarts. The API never\nanswers 502 nor 504. No error repeats a password, a token or a secret of the request.\n\n**Lists.** Pages of 100 items, or of `limit`, up to 1000. A page may have fewer items than asked, so that the\nanswer is not too long: only `next_cursor: null` means the end. A cursor is opaque and valid only with the same\nfilters. A filter compares the whole value, without regard to the case of letters; only `search` looks for a part.\n\n**Limits.** Bodies of up to 1 MB, or 32 KB to sign in and to change the own password, and 20 requests per second for each token or session, or for\neach address, or IPv6 /56 network, when there is no valid one.\n"
+  "description": "Administration of an authoritative DNS server. The web interface and the MCP server follow the same rules.\n\n**Format.** JSON in UTF-8. Names of fields and values of lists are in `snake_case`. Instants are in UTC,\nsuch as `2026-01-31T12:00:00Z`. A field that has no value is `null`, never absent. A request with a\nfield or a parameter that is not here is refused. Later versions may add routes, fields to answers and\nvalues to lists of words in answers: a client ignores the fields that it does not know.\n\n**Authentication.** `Authorization: Bearer <token>`, or the cookie of a session. When a request has both, the\ntoken counts and the cookie is ignored. A request with the cookie that is not a GET also needs the header\n`X-UDNS-Request: web`, and so do signing in and signing out: a page of another site cannot send it. A request with\na session may also send `X-UDNS-Account` with the user name that the client expects the session to belong to: if it\nbelongs to another account, the server refuses with 401 and `wrong_account` without changing anything. The header is\noptional, ignored with a token, and never counts as a credential. Signing in and\nevery credential are refused with `insecure_connection` over HTTP without encryption, except from the machine of the\nserver itself or through a trusted proxy that reports HTTPS. Only signing out takes the cookie over HTTP too.\n\n**What takes a session.** No token, not even one of an administrator, changes who has access: creating, changing and\ndeleting accounts, permissions and TSIG keys, everything of tokens and the own password. These operations have only\n`session` in `security`, and a token gets 403 with `credential_not_accepted`. Reading accounts, permissions and\nTSIG keys takes a token too.\n\n**Permission.** Checked in this order: the encryption (403), the credential (401), the header above, the temporary\npassword and the kind of credential (403), whether the account sees the zone (404), and its role (403). A zone that the account, or\nthe token, does not see gets the same answer as one that does not exist. A change is checked again in its turn to be\nwritten: who lost the permission while it waited gets the same errors, and nothing is written. `x-minimum-role` has\nthe least role of each operation:\n\n- `none`: no credential is needed;\n- `any`: any account;\n- `viewer`, `editor`, `administrator`: in the zone, in a path that starts with `/zones/{zone}`;\n- `administrator` in any other path: an administrator, and a token of one, with that role and without a list of zones,\n  where `security` has `token`;\n- `viewer` in `GET /zones`: any account, which gets the zones that it sees, maybe none.\n\n**Versions.** Each item has a `version`, an opaque text. A single item also has it in the header `ETag`, in quotes,\nexcept the own account in `GET /me`, which has no version.\nA change sends in `If-Match` the version that was read: without it the answer is 428, and with one that is\nnot the current one, 412 with the current value. To create a record set or a permission with `PUT`, send\n`If-None-Match: *` instead. Lists and weak tags are refused. What is created with `POST`, the session and the\nown password (where the current password takes its place) have no version to send.\n\n**Errors.** RFC 9457, as `application/problem+json`, with a `code` from the closed list `x-problem-codes`. An\nerror with a `code` means that nothing was done, whatever its status, except `result_unknown`: the disk failed\nat the confirmation, and the change is there, whole, or not at all, after the server restarts. The API never\nanswers 502 nor 504. No error repeats a password, a token or a secret of the request.\n\n**Lists.** Pages of 100 items, or of `limit`, up to 1000. A page may have fewer items than asked, so that the\nanswer is not too long: only `next_cursor: null` means the end. A cursor is opaque and valid only with the same\nfilters. A filter compares the whole value, without regard to the case of letters; only `search` looks for a part.\n\n**Limits.** Bodies of up to 1 MB, or 32 KB to sign in and to change the own password, and 20 requests per second for each token or session, or for\neach address, or IPv6 /56 network, when there is no valid one.\n"
  },
  "servers": [
   {
@@ -91,6 +91,12 @@
    "status": 401,
    "done": "nothing",
    "meaning": "Wrong user name or password, or an account that is not active. The answer is the same in all cases, also in the time that it takes."
+  },
+  {
+   "code": "wrong_account",
+   "status": 401,
+   "done": "nothing",
+   "meaning": "The session belongs to another account than the one named in X-UDNS-Account. Sign in again as that account."
   },
   {
    "code": "forbidden",
@@ -585,6 +591,11 @@
     "x-minimum-role": "any",
     "x-phase": "F2",
     "x-temporary-password": true,
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
     "responses": {
      "200": {
       "description": "The account.",
@@ -642,6 +653,9 @@
     "parameters": [
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -750,6 +764,11 @@
     "x-minimum-role": "any",
     "x-phase": "F2",
     "x-renews-session": false,
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
     "responses": {
      "200": {
       "description": "The state now.",
@@ -846,6 +865,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -922,6 +944,9 @@
     "parameters": [
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -1075,6 +1100,11 @@
     "x-minimum-role": "viewer",
     "x-phase": "F2",
     "x-acme-token": true,
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
     "responses": {
      "200": {
       "description": "The zone.",
@@ -1153,6 +1183,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -1251,6 +1284,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -1359,6 +1395,11 @@
     "x-minimum-role": "viewer",
     "x-phase": "F2",
     "x-acme-token": true,
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
     "responses": {
      "200": {
       "description": "The set.",
@@ -1441,6 +1482,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -1564,6 +1608,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -1636,6 +1683,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -1823,6 +1873,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -1920,6 +1973,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -2069,6 +2125,11 @@
     ],
     "x-minimum-role": "viewer",
     "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
     "responses": {
      "200": {
       "description": "The state.",
@@ -2184,6 +2245,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -2401,6 +2465,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -2517,6 +2584,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -2588,6 +2658,9 @@
     "parameters": [
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -2703,6 +2776,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -2789,6 +2865,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -2859,6 +2938,9 @@
     "parameters": [
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -2973,6 +3055,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -3062,6 +3147,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -3127,6 +3215,9 @@
     "parameters": [
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -3252,6 +3343,11 @@
     ],
     "x-minimum-role": "administrator",
     "x-phase": "F2",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
     "responses": {
      "200": {
       "description": "The account.",
@@ -3321,6 +3417,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -3452,6 +3551,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -3537,6 +3639,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -3616,6 +3721,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -3710,6 +3818,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -3770,6 +3881,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -3862,6 +3976,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -3969,6 +4086,11 @@
     ],
     "x-minimum-role": "administrator",
     "x-phase": "F4",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
     "responses": {
      "200": {
       "description": "The state.",
@@ -4033,6 +4155,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -4138,6 +4263,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -4228,6 +4356,11 @@
     ],
     "x-minimum-role": "administrator",
     "x-phase": "F4",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
+     }
+    ],
     "responses": {
      "200": {
       "description": "The state.",
@@ -4292,6 +4425,9 @@
      },
      {
       "$ref": "#/components/parameters/RequestOrigin"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "requestBody": {
@@ -4392,6 +4528,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -4468,6 +4607,9 @@
      },
      {
       "$ref": "#/components/parameters/Limit"
+     },
+     {
+      "$ref": "#/components/parameters/ExpectedAccount"
      }
     ],
     "responses": {
@@ -4644,6 +4786,17 @@
     "schema": {
      "const": "web"
     }
+   },
+   "ExpectedAccount": {
+    "name": "X-UDNS-Account",
+    "in": "header",
+    "description": "User name of the account that the client expects the session to belong to. Optional; only checked with a session,\nnever a credential. Non-ASCII bytes go percent-encoded in UTF-8. Compared in NFC and lower case, as in sign-in.\n",
+    "schema": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 768,
+     "pattern": "^[!-~]+$"
+    }
    }
   },
   "headers": {
@@ -4732,7 +4885,7 @@
     }
    },
    "Unauthorized": {
-    "description": "There is no valid credential.",
+    "description": "There is no valid credential, or the session belongs to another account.",
     "headers": {
      "WWW-Authenticate": {
       "$ref": "#/components/headers/WWWAuthenticate"
@@ -4740,7 +4893,8 @@
     },
     "x-codes": [
      "authentication_required",
-     "invalid_token"
+     "invalid_token",
+     "wrong_account"
     ],
     "content": {
      "application/problem+json": {
@@ -5587,6 +5741,7 @@
      "authentication_required",
      "invalid_token",
      "invalid_credentials",
+     "wrong_account",
      "forbidden",
      "credential_not_accepted",
      "password_change_required",

@@ -6,6 +6,7 @@ import {
   errorMessage,
   fieldError,
   mayBeDone,
+  setExpectedAccount,
   setSessionListener,
 } from "./client";
 import { plain, untrusted } from "../untrusted";
@@ -66,6 +67,10 @@ describe("an answer that is an error", () => {
       expect((await failure(401, JSON.stringify({ ...body, code }))).status).toBe(401);
     }
     expect(listener).toHaveBeenCalledTimes(1);
+    await failure(401, JSON.stringify({ ...body, code: "wrong_account" }));
+    expect(listener).toHaveBeenCalledTimes(2);
+    await failure(500, JSON.stringify({ ...body, code: "wrong_account" }));
+    expect(listener).toHaveBeenCalledTimes(2);
     for (const [status, code] of [
       [403, "forged_request"],
       [403, "credential_not_accepted"],
@@ -487,6 +492,24 @@ describe("a change without an answer of the API", () => {
     expect(await sent(() => api.restore("example.net", target, "9"))).toEqual(['"9"', null]);
     expect(await sent(() => api.planRestore("example.net", target, signal))).toEqual([null, null]);
     expect(await sent(change)).toEqual([null, null]);
+  });
+
+  it("sends X-UDNS-Account on session requests, percent-encoded, and never on sign-in or sign-out", async () => {
+    const spy = vi
+      .spyOn(transportModule, "transport")
+      .mockImplementation(() => Promise.resolve(new Response(null, { status: 204 })));
+    const header = async (run: () => Promise<unknown>) => {
+      await run().catch(() => undefined);
+      return new Headers(spy.mock.calls.at(-1)?.[1].headers).get("X-UDNS-Account");
+    };
+    setExpectedAccount(undefined);
+    expect(await header(() => api.me(signal))).toBeNull();
+    setExpectedAccount("jos\u00e9");
+    expect(await header(() => api.me(signal))).toBe("jos%C3%A9");
+    expect(await header(() => api.saveBatch("example.net", []))).toBe("jos%C3%A9");
+    expect(await header(() => api.login("admin", "x"))).toBeNull();
+    expect(await header(() => api.logout())).toBeNull();
+    setExpectedAccount(undefined);
   });
 
   it("is known not to be made when it could not even be written", async () => {

@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef } from "react";
 import { Link, Outlet, useParams } from "react-router";
 import { api, ApiError } from "../../api/client";
+import { isProblem } from "../../api/problem";
 import { useResource } from "../../hooks/useResource";
 import { roleMayOpen, usePageHandle } from "../../layout/access";
 import { Page } from "../../layout/Page";
@@ -37,7 +38,17 @@ export function ZoneLayout() {
 function ZoneFrame({ name }: { name: string }) {
   const { access, path } = usePageHandle();
   const { refusals } = useSession();
-  const resource = useResource(`zone/${name}`, (signal) => api.zone(name, signal));
+  // A 403 of reading the zone itself caused this increment of `refusals`: do not reload the zone
+  // without end. Any other failure (such as 503) must not block later reloads.
+  const ownRefusal = useRef(false);
+  const resource = useResource(`zone/${name}`, (signal) =>
+    api.zone(name, signal).catch((error: unknown) => {
+      if (error instanceof ApiError && isProblem(error.problem, "forbidden")) {
+        ownRefusal.current = true;
+      }
+      throw error;
+    }),
+  );
   const drafts = useDrafts();
   const pending = drafts.list.length;
   // What was undone too late also waits for another save.
@@ -52,11 +63,13 @@ function ZoneFrame({ name }: { name: string }) {
     base,
   );
 
-  // The server refused something: the role in the zone may be another one now. Not when it is the
-  // zone that could not be read, which would never end.
   const known = useRef(refusals);
   const readRole = useEffectEvent(() => {
-    if (resource.error === undefined) resource.reload();
+    if (ownRefusal.current) {
+      ownRefusal.current = false;
+      return;
+    }
+    resource.reload();
   });
   useEffect(() => {
     if (known.current === refusals) return;

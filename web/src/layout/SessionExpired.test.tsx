@@ -1,7 +1,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { api } from "../api/client";
+import { api, setExpectedAccount } from "../api/client";
 import * as transportModule from "../api/transport";
 import { simulation } from "../mock/server";
 import { simulatedPassword } from "../mock/state";
@@ -192,8 +192,10 @@ describe("the window of a session that ended", () => {
   it("says what is lost when the password has to be changed first", async () => {
     const { user } = await renderAs("editor", "/zones/example.net?name=www");
     await changeTtl(user, "120");
+    setExpectedAccount(undefined);
     await api.login("admin", simulatedPassword);
     await api.updateUser(await api.user("editor", signal), { password: "a temporary phrase" });
+    setExpectedAccount("editor");
     simulation.expireSession();
     await user.click(await button("Save changes"));
     const dialog = await onlyDialog(ended);

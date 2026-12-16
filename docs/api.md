@@ -61,7 +61,11 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" https://ns1.example.net/api/v1/zones
 
 The browser uses a session instead: `POST /session` gives the cookie `__Host-udns-session`. Requests with the cookie
 that change something need the header `X-UDNS-Request: web`, which a page of another site cannot send, and so do signing
-in and signing out, with a cookie or without one. When a request has a token and a cookie, only the token counts.
+in and signing out, with a cookie or without one. A request with a session may also send `X-UDNS-Account` with the user
+name that the page expects the session to belong to (percent-encoded in UTF-8 when it has non-ASCII characters, compared
+in NFC and lower case as in sign-in): if the session belongs to another account, the server refuses with 401 and
+`wrong_account`, without changing anything. The header is optional, ignored with a token, and never counts as a
+credential. When a request has a token and a cookie, only the token counts.
 
 ## Names and values
 
@@ -223,30 +227,11 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zone
 
 ## How long it takes
 
-The goal is 99% of the reads in up to 100 ms, and of the changes in up to 300 ms, with 500 zones and 50,000 records.
-Measured with the real server over HTTP, without DNSSEC, in a container with one processor and 256 MB, on an Apple M2
-busy with other work (a load of 18 to 43 for 8 processors). Four clients read (lists, searches, sets and histories) and
-two change (one set, or batches of 20, also in a dry run), at most some 75 and 27 requests per second in all, while
-another sends up to 1000 DNS queries per second. Each column has the three rounds of 30 seconds:
-
-| | 500 zones of 100 sets | 1 zone of 49,000 sets, and 499 of 2 |
-|---|---|---|
-| Reads: median | 2, 3 and 2 ms | 10, 3 and 9 ms |
-| Reads: 99% of them | 7, 23 and 9 ms | **254**, 53 and **166** ms |
-| Changes: median | 4, 10 and 4 ms | 65, 21 and 47 ms |
-| Changes: 99% of them | 18, 67 and 22 ms | **307**, 102 and **472** ms |
-| DNS queries, without the API: 99% of them | 1, 1 and 7 ms | 4, 1 and 1 ms |
-| DNS queries, with the API: 99% of them | 2, 10 and 3 ms | 58, 23 and 58 ms |
-| Largest memory of the process | 88 MB | 141 MB |
-
-So the goal is met with the records spread over the zones, and not always with nearly all of them in one zone (in
-bold). There, each change, also in a dry run, makes the [whole zone again](storage.md#zones-in-memory): some 35 ms of
-the processor, which the queries and the other requests wait for. To change many sets of a large zone, send one batch,
-and not one request for each set. The cost of each request in such a zone, without the network:
-
-```sh
-go test ./internal/api -run '^$' -bench LargeZone -benchtime 20x -cpu 1
-```
+The goal is 99% of the reads in up to 100 ms, and of the changes in up to 300 ms, with 500 zones and 50,000 records,
+in a container with one processor and 256 MB while answering 1000 DNS queries per second. Each edit patches only what
+changed in memory, so even a single zone of 50,000 sets meets the goal: in three 30-second rounds, 99% of the reads took
+17.1 to 19.1 ms and 99% of the changes took 21.3 to 25.7 ms. To change many sets of a large zone, send one batch rather
+than one request per set. [Performance](performance.md) has the full measurements and the benchmark commands.
 
 ## What each route asks for
 

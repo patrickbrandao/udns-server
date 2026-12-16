@@ -110,6 +110,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Security
 
+- The web interface sends the expected account name in `X-UDNS-Account` on every session request, and the server refuses
+  with 401 `wrong_account` without changing anything if the session belongs to another account (optional for other clients,
+  ignored with tokens, never a credential). Changes in one browser tab can no longer be saved under another account that
+  signed in while the tab was loading or whose sign-in response was lost after setting the cookie.
 - The permission is checked again when a change is written. Before, a change that was waiting when the account was
   deactivated, or lost its role, its session or its token, still went in.
 - A token, of any role, no longer creates, changes or deletes accounts and permissions, nor resets passwords: that takes a

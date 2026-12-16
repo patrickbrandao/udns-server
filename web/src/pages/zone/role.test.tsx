@@ -1,7 +1,9 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
-import { api } from "../../api/client";
+import { describe, expect, it, vi } from "vitest";
+import { api, setExpectedAccount } from "../../api/client";
+import * as transportModule from "../../api/transport";
+import { scenario } from "../../mock/scenario";
 import { simulatedPassword } from "../../mock/state";
 import { seriousViolations } from "../../test/axe";
 import { paste, renderAs } from "../../test/render";
@@ -14,13 +16,18 @@ const onlyReads = "You can only read this zone now";
 
 /** What an administrator does with the access of `editor` to example.net, in another browser. */
 async function give(role: "viewer" | "nothing") {
-  await api.login("admin", simulatedPassword);
-  const { items } = await api.permissions("editor", null, signal);
-  const current = items.find(({ zone }) => raw(zone) === raw("example.net"));
-  if (current === undefined) throw new Error("no permission");
-  if (role === "nothing") await api.deletePermission("editor", current);
-  else await api.setPermission("editor", "example.net", role, current);
-  await api.login("editor", simulatedPassword);
+  setExpectedAccount(undefined);
+  try {
+    await api.login("admin", simulatedPassword);
+    const { items } = await api.permissions("editor", null, signal);
+    const current = items.find(({ zone }) => raw(zone) === raw("example.net"));
+    if (current === undefined) throw new Error("no permission");
+    if (role === "nothing") await api.deletePermission("editor", current);
+    else await api.setPermission("editor", "example.net", role, current);
+    await api.login("editor", simulatedPassword);
+  } finally {
+    setExpectedAccount("editor");
+  }
 }
 
 async function changeTtl(user: UserEvent) {
@@ -136,6 +143,96 @@ describe("who loses the role in the zone", () => {
     await waitFor(() => {
       expect(dialog.queryByRole("button", { name: /^Restore/ })).toBeNull();
     });
+  });
+
+  it("hides Use your value on a conflict when the role is lost", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click((await changeTtl(user)).getByRole("button", { name: add }));
+    scenario.set({ conflictNext: true });
+    await user.click(await button("Save changes"));
+    const review = await inDialog("Review pending changes");
+    expect(review.getByRole("button", { name: "Use your value of www A" })).toBeDefined();
+    await give("viewer");
+    await refused();
+    await review.findByText(onlyReads);
+    expect(review.queryByRole("button", { name: /Use your value/ })).toBeNull();
+    expect(review.queryByRole("button", { name: /Edit your value/ })).toBeNull();
+    expect(review.queryByRole("button", { name: /Save/ })).toBeNull();
+    expect(review.getByRole("button", { name: "Keep the current value of www A" })).toBeDefined();
+  });
+
+  it("reads the role again on a later refusal even after an earlier reload failed", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click((await changeTtl(user)).getByRole("button", { name: add }));
+    await give("viewer");
+    const { transport } = transportModule;
+    let failOnce = true;
+    let reloads = 0;
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (path === "/api/v1/zones/example.net" && (init.method ?? "GET") === "GET") {
+        reloads += 1;
+        if (failOnce) {
+          failOnce = false;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                type: "about:blank",
+                title: "Service Unavailable",
+                status: 503,
+                code: "storage_unavailable",
+                detail: "The database could not be read.",
+              }),
+              {
+                status: 503,
+                headers: { "Content-Type": "application/problem+json", "Retry-After": "1" },
+              },
+            ),
+          );
+        }
+      }
+      return transport(path, init);
+    });
+    await user.click(await button("Save changes"));
+    const review = await inDialog("Review pending changes");
+    await waitFor(() => {
+      expect(reloads).toBe(1);
+    });
+    expect(review.queryByText(onlyReads)).toBeNull();
+    await user.click(review.getByRole("button", { name: "Save 1 change" }));
+    await review.findByText(onlyReads);
+    expect(reloads).toBe(2);
+    expect(review.queryByRole("button", { name: /Save/ })).toBeNull();
+  });
+
+  it("does not reload the zone in a loop when reading the zone itself gets 403", async () => {
+    const { transport } = transportModule;
+    let zoneCalls = 0;
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (path === "/api/v1/zones/example.net" && (init.method ?? "GET") === "GET") {
+        zoneCalls += 1;
+        if (zoneCalls <= 5) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                type: "about:blank",
+                title: "Forbidden",
+                status: 403,
+                code: "forbidden",
+                detail: "Not allowed.",
+              }),
+              { status: 403, headers: { "Content-Type": "application/problem+json" } },
+            ),
+          );
+        }
+      }
+      return transport(path, init);
+    });
+    await renderAs("editor", "/zones/example.net");
+    await screen.findByText("Not allowed.");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    expect(zoneCalls).toBe(1);
   });
 });
 

@@ -361,6 +361,11 @@ func TestRefusals(t *testing.T) {
 			refused(401, "invalid_token", func(c *call) { c.header.Set("Authorization", "Bearer") })
 			refused(401, "invalid_token", func(c *call) { c.token = token[:len(token)-1] + "x" })
 			refused(400, "malformed_request", func(c *call) { c.header["Authorization"] = []string{"Bearer " + token, "Bearer " + token} })
+			refused(401, "wrong_account", func(c *call) { c.header.Set("X-UDNS-Account", "other") })
+			refused(400, "malformed_request", func(c *call) { c.header["X-Udns-Account"] = []string{"admin", "admin"} })
+			for _, bad := range []string{"", "   ", "%zz", "%ff"} {
+				refused(400, "malformed_request", func(c *call) { c.header.Set("X-UDNS-Account", bad) })
+			}
 		}
 		if route.role == auth.Administrator {
 			if route.ofZone() {
@@ -449,4 +454,94 @@ func TestPaths(t *testing.T) {
 	if got := x.do(call{method: http.MethodPut, path: "/session"}).want(405, "method_not_allowed"); got.header.Get("Allow") != "DELETE, POST" {
 		t.Errorf("Allow: %q", got.header.Get("Allow"))
 	}
+}
+
+// TestExpectedAccount checks X-UDNS-Account across every write route of the contract and all rules of D-0053:
+// optional, ignored with a token, never a credential, compared by login folding (NFC + lower case), and checked
+// before temporary password, zone visibility and roles.
+func TestExpectedAccount(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	x.addAccount("target", false)
+	admin := actor{contract.Actor{Credential: contract.SessionCredential, Role: contract.Administrator}, "admin", x.signedIn("admin", true, false), ""}
+	all := must[*contract.Contract](t)(theContract())
+
+	// Every write operation of the contract that takes a session refuses a wrong X-UDNS-Account and writes nothing.
+	checkedWrites := 0
+	n := 500
+	for _, o := range all.Operations {
+		if pending[o.ID] != "" || !o.Session || o.Method == http.MethodGet {
+			continue
+		}
+		checkedWrites++
+		n++
+		who := admin
+		if o.ID == "changeOwnPassword" {
+			name := fmt.Sprint("pw", n)
+			who = actor{contract.Actor{Credential: contract.SessionCredential, Role: contract.Administrator}, name, x.signedIn(name, true, false), ""}
+		}
+		c := samples[o.ID](x, who, n)
+		c.method = o.Method
+		c.session = who.session
+		if c.header == nil {
+			c.header = http.Header{}
+		}
+		c.header.Set("X-UDNS-Account", "someone-else")
+		before := x.store.commits.Load()
+		got := x.do(c)
+		if got.status != http.StatusUnauthorized || got.code() != "wrong_account" {
+			t.Errorf("%s with wrong X-UDNS-Account: got %d %s, want 401 wrong_account", o.ID, got.status, got.raw)
+		}
+		if after := x.store.commits.Load(); after != before {
+			t.Errorf("%s with wrong X-UDNS-Account wrote to the store (%d commits)", o.ID, after-before)
+		}
+		// With the matching account (and different case), the same request succeeds.
+		c.header.Set("X-UDNS-Account", strings.ToUpper(who.name))
+		if ok := x.do(c); ok.status >= 400 {
+			t.Errorf("%s with matching X-UDNS-Account: got %d %s", o.ID, ok.status, ok.raw)
+		}
+	}
+	if checkedWrites == 0 {
+		t.Fatal("no write operations were checked")
+	}
+
+	// Normalization matches login (NFC + lower case + trim, percent-encoded UTF-8 or raw UTF-8, '+' preserved).
+	jose := x.signedIn("jos\u00e9", false, false)
+	for _, header := range []string{
+		"jos%C3%A9", "JOS%C3%89", "jose%CC%81", "JOSE%CC%81",
+		"jos\u00e9", "JOS\u00c9", "jose\u0301", "  jos%C3%A9  ",
+	} {
+		x.do(call{method: http.MethodGet, path: "/me", session: jose, header: http.Header{"X-Udns-Account": {header}}}).want(200, "")
+	}
+	for _, header := range []string{"jos%C3%A8", "admin", "jose"} {
+		x.do(call{method: http.MethodGet, path: "/me", session: jose, header: http.Header{"X-Udns-Account": {header}}}).want(401, "wrong_account")
+	}
+	plus := x.signedIn("a+b@example.com", false, false)
+	for _, header := range []string{"a%2Bb%40example.com", "a+b@example.com", "A+B@EXAMPLE.COM"} {
+		x.do(call{method: http.MethodGet, path: "/me", session: plus, header: http.Header{"X-Udns-Account": {header}}}).want(200, "")
+	}
+
+	// Never counts as a credential: without a valid session, authentication_required wins.
+	x.do(call{method: http.MethodGet, path: "/me", header: http.Header{"X-Udns-Account": {"admin"}}}).want(401, "authentication_required")
+	x.do(call{method: http.MethodGet, path: "/me", session: "not-a-session", header: http.Header{"X-Udns-Account": {"admin"}}}).want(401, "authentication_required")
+
+	// Ignored with a token, also when a session cookie is sent alongside it (token wins).
+	_, tok := x.addToken(admin.session, auth.NewToken{Name: "tok", Scope: auth.Scope{Role: auth.Administrator, AllZones: true}})
+	x.do(call{method: http.MethodGet, path: "/me", token: tok, header: http.Header{"X-Udns-Account": {"someone-else"}}}).want(200, "")
+	x.do(call{method: http.MethodGet, path: "/me", token: tok, session: admin.session, header: http.Header{"X-Udns-Account": {"someone-else"}}}).want(200, "")
+
+	// Optional: a session without X-UDNS-Account still works.
+	x.do(call{method: http.MethodGet, path: "/me", session: admin.session}).want(200, "")
+
+	// Checked before temporary password, zone visibility (404) and zone role (403).
+	temp := x.signedIn("tempuser", false, true)
+	x.do(call{method: http.MethodGet, path: "/zones", session: temp, header: http.Header{"X-Udns-Account": {"admin"}}}).want(401, "wrong_account")
+	viewer := x.signedIn("justviewer", false, false)
+	x.permit("justviewer", "example.com", auth.Viewer)
+	x.do(call{method: http.MethodPost, path: "/zones/example.com/batches", session: viewer,
+		header: http.Header{"X-Udns-Account": {"admin"}},
+		body:   map[string]any{"changes": []any{map[string]any{"op": "put", "name": "a", "type": "A", "records": []string{"192.0.2.1"}, "version": nil}}},
+	}).want(401, "wrong_account")
+	outsider := x.signedIn("outsider", false, false)
+	x.do(call{method: http.MethodGet, path: "/zones/example.com", session: outsider, header: http.Header{"X-Udns-Account": {"admin"}}}).want(401, "wrong_account")
 }

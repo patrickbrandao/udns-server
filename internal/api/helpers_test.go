@@ -65,8 +65,8 @@ type failingStore struct {
 	onDetails func()
 	// histories and batches count the calls of History, and the batches that came.
 	histories, batches int
-	// reads counts the calls that a request on a zone makes.
-	reads atomic.Int64
+	// reads counts the calls that a request on a zone makes; commits counts writes to the database.
+	reads, commits atomic.Int64
 }
 
 func (s *failingStore) calls() int { return int(s.reads.Load()) }
@@ -110,6 +110,7 @@ func (s *failingStore) Preview(ctx context.Context, e store.Edit) (store.Result,
 }
 
 func (s *failingStore) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
+	s.commits.Add(1)
 	s.wait()
 	if _, err := s.fails(); err != nil {
 		return store.Result{}, err
@@ -124,6 +125,7 @@ func (s *failingStore) Commit(ctx context.Context, e store.Edit) (store.Result, 
 
 // ChangeDNSSEC is what the Signer calls. It has the hooks of Commit.
 func (s *failingStore) ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (store.Result, error) {
+	s.commits.Add(1)
 	if c.Source != store.SourceServer {
 		s.wait()
 	}
@@ -139,6 +141,7 @@ func (s *failingStore) ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (
 }
 
 func (s *failingStore) Restore(ctx context.Context, r store.Restore) (store.Restoration, error) {
+	s.commits.Add(1)
 	s.wait()
 	if _, err := s.fails(); err != nil {
 		return store.Restoration{}, err

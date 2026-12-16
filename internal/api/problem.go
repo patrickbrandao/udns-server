@@ -21,6 +21,7 @@ var statuses = map[string]int{
 	"authentication_required":  http.StatusUnauthorized,
 	"invalid_token":            http.StatusUnauthorized,
 	"invalid_credentials":      http.StatusUnauthorized,
+	"wrong_account":            http.StatusUnauthorized,
 	"forbidden":                http.StatusForbidden,
 	"credential_not_accepted":  http.StatusForbidden,
 	"password_change_required": http.StatusForbidden,

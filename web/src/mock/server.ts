@@ -168,6 +168,25 @@ interface Context {
   ifNone: boolean;
   /** It has the header that a page of another site cannot send. */
   fromInterface: boolean;
+  /** The account that the client expects the session to belong to, if sent. */
+  expectedAccount: string | null;
+}
+
+function checkAccount(ctx: Context, user: StoredUser): void {
+  if (ctx.expectedAccount === null) return;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(ctx.expectedAccount);
+  } catch {
+    throw new Failure("malformed_request", "The header X-UDNS-Account cannot be read.");
+  }
+  const want = decoded.trim().normalize("NFC").toLowerCase().normalize("NFC");
+  if (want === "") {
+    throw new Failure("malformed_request", "The header X-UDNS-Account is empty.");
+  }
+  if (want !== user.username) {
+    throw new Failure("wrong_account", "Your session belongs to another account. Sign in again.");
+  }
 }
 
 function currentUser(): StoredUser {
@@ -1002,6 +1021,7 @@ function route(ctx: Context): unknown {
   }
   if (first === "session") return session(ctx);
   const user = currentUser();
+  checkAccount(ctx, user);
   if (first === "me") return me(ctx, user);
   if (user.must_change_password) {
     throw new Failure("password_change_required", "Change your password first.");
@@ -1045,6 +1065,7 @@ function answer(path: string, init: RequestInit): Response {
     ifMatch: headers.get("If-Match"),
     ifNone: headers.get("If-None-Match") === "*",
     fromInterface: headers.has("X-UDNS-Request"),
+    expectedAccount: headers.get("X-UDNS-Account"),
   };
   try {
     const result = route(ctx);

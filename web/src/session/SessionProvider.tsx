@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { api, ApiError, setSessionListener } from "../api/client";
+import { api, ApiError, setExpectedAccount, setSessionListener } from "../api/client";
 import type { Account } from "../api/types";
 import { raw } from "../untrusted";
 import { SessionContext, type SessionValue } from "./context";
@@ -28,6 +28,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [refusals, setRefusals] = useState(0);
   /** Changes when somebody signs in or out here: an answer from before is about another session. */
   const turn = useRef(0);
+  /** Account announced by another tab while this one was still reading who is signed in. */
+  const other = useRef<unknown>(undefined);
   const channel = useRef<BroadcastChannel>(undefined);
 
   /**
@@ -35,7 +37,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
    * typed here would be sent as of somebody else: the page asks for its own account again.
    */
   const inUse = useEffectEvent((username: unknown) => {
-    if (account && username !== raw(account.username)) setExpired(true);
+    if (account === undefined) other.current = username;
+    else if (account && username !== raw(account.username)) setExpired(true);
   });
 
   useEffect(() => {
@@ -53,12 +56,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const controller = new AbortController();
     const during = turn.current;
+    other.current = undefined;
     api.me(controller.signal).then(
       (me) => {
-        if (!controller.signal.aborted && during === turn.current) setCurrent(me);
+        if (controller.signal.aborted || during !== turn.current) return;
+        setExpectedAccount(raw(me.username));
+        setCurrent(me);
+        if (other.current !== undefined && other.current !== raw(me.username)) setExpired(true);
+        other.current = undefined;
       },
       (problem: unknown) => {
         if (controller.signal.aborted || during !== turn.current) return;
+        other.current = undefined;
         if (problem instanceof ApiError && problem.status === 401) setCurrent(null);
         else setError(problem);
       },
@@ -92,11 +101,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return () => {
       controller.abort();
       setSessionListener(undefined);
+      setExpectedAccount(undefined);
     };
   }, []);
 
   const setAccount = useCallback((next: Account | null) => {
     turn.current += 1;
+    other.current = undefined;
+    setExpectedAccount(next === null ? undefined : raw(next.username));
     if (next !== null) channel.current?.postMessage(raw(next.username));
     setCurrent(next);
     setError(undefined);

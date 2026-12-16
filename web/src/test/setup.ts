@@ -1,5 +1,6 @@
 import { cleanup, configure } from "@testing-library/react";
 import { afterEach, beforeEach, expect, vi } from "vitest";
+import { setExpectedAccount } from "../api/client";
 import { setTransport } from "../api/transport";
 import { simulatedTransport, simulation } from "../mock/server";
 import { checked, takeViolations } from "./contract";
@@ -50,6 +51,7 @@ vi.stubGlobal(
 setTransport(checked(simulatedTransport));
 
 beforeEach(() => {
+  setExpectedAccount(undefined);
   simulation.reset({ latency: 0 });
 });
 

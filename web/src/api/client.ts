@@ -1,4 +1,12 @@
-import { addressPart, joined, plain, untrusted, type AnyText, type Untrusted } from "../untrusted";
+import {
+  addressPart,
+  joined,
+  plain,
+  untrusted,
+  type AnyText,
+  type Raw,
+  type Untrusted,
+} from "../untrusted";
 import { isProblem, nothingDone, readProblem, readRetry } from "./problem";
 import * as shapes from "./shapes";
 import { transport } from "./transport";
@@ -116,10 +124,17 @@ interface SessionListener {
 let session: SessionListener | undefined;
 /** How many times somebody signed in here: what an answer says is of the session of its request. */
 let signIns = 0;
+/** Account shown on this page: sent in X-UDNS-Account so the server refuses another tab's session. */
+let expectedAccount: AnyText | Raw | undefined;
 
 /** Registers what to do when an answer of the API says something about the session. */
 export function setSessionListener(listener: SessionListener | undefined): void {
   session = listener;
+}
+
+/** Sets the account that requests with a session expect the cookie to belong to. */
+export function setExpectedAccount(username: AnyText | Raw | undefined): void {
+  expectedAccount = username;
 }
 
 interface Options {
@@ -129,6 +144,8 @@ interface Options {
   signal?: AbortSignal;
   /** A request that is not a GET and changes nothing of the zones or accounts. */
   harmless?: boolean;
+  /** Whether the route uses a session (default true). False for signing in and out. */
+  session?: boolean;
   /** What the answer brings only once, as the secret of a new key. */
   secret?: "token" | "key" | undefined;
 }
@@ -233,11 +250,17 @@ function noAnswer(change: Asked, left: boolean): ApiError {
 const forgeryHeader = { "X-UDNS-Request": "web" };
 
 /** What is sent. Making it fails before anything leaves. */
-function prepare(method: string, { body, version, signal }: Options): RequestInit {
+function prepare(
+  method: string,
+  { body, version, signal, session: withSession }: Options,
+): RequestInit {
   try {
     const headers = new Headers({ Accept: "application/json" });
     if (method !== "GET") {
       for (const [name, value] of Object.entries(forgeryHeader)) headers.set(name, value);
+    }
+    if (withSession !== false && expectedAccount !== undefined) {
+      headers.set("X-UDNS-Account", addressPart(expectedAccount));
     }
     if (body !== undefined) headers.set("Content-Type", "application/json");
     // A version that no header can have, from a server that is not well, is refused here.
@@ -302,7 +325,9 @@ async function call<T>(
   // and only the contract says which of them mean that nothing was done.
   // A late answer about the session before this one says nothing of this one.
   if (during === signIns) {
-    if (isProblem(problem, "authentication_required")) session?.ended();
+    if (isProblem(problem, "authentication_required") || isProblem(problem, "wrong_account")) {
+      session?.ended();
+    }
     if (isProblem(problem, "forbidden")) session?.forbidden();
   }
   const uncertain = change !== undefined && !nothingDone(problem);
@@ -343,11 +368,12 @@ export const api = {
     const account = await call(shapes.isAccount, "POST", "/session", {
       body: { username, password } satisfies Credentials,
       harmless: true,
+      session: false,
     });
     signIns += 1;
     return account;
   },
-  logout: () => call(shapes.isNothing, "DELETE", "/session", { harmless: true }),
+  logout: () => call(shapes.isNothing, "DELETE", "/session", { harmless: true, session: false }),
   me: (signal?: AbortSignal) => call(shapes.isAccount, "GET", "/me", signal ? { signal } : {}),
   changePassword: (change: PasswordChange) =>
     call(shapes.isAccount, "PUT", "/me/password", { body: change }),
