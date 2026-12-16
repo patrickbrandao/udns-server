@@ -1,8 +1,8 @@
 ---
 id: "137"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: dns
+reservada-em: 2026-12-16
 papel: dns
 fase: F2
 spec: specs/006-dnssec.md
