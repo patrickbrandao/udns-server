@@ -22,7 +22,7 @@ Não têm prazo; só saem por ação de um usuário.
 | Chaves DNSSEC em uso e estado do DNSSEC da zona | sim |
 | Lista de servidores do grupo | sim |
 | Configuração local e chave mestra | não |
-| Identidade do próprio servidor e verificador da chave mestra, no banco | não |
+| Identidade do próprio servidor, identidade do grupo, marca de primeira cópia concluída e verificador da chave mestra, no banco | não |
 | Última versão vista e, por servidor de origem, até qual lote foi recebido | não |
 
 ## Tabela de retenção

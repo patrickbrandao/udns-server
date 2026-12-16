@@ -176,6 +176,9 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 | Tarefa | Papel | Situação |
 |---|---|---|
+| 159 | dados | em andamento (primitivas de sincronização no banco: `group_id`, `first_copy_done`, `ApplyBatches`, snapshot, wire e rotação em `migrate.go`) |
+| 160 | dns | em andamento (DNS UPDATE RFC 2136/3007 + TSIG RFC 8945 em QUERY e UPDATE) |
+| 161 | api | em andamento (rotas F3 `/zones/{zone}/tsig-keys`, `/servers`, `LostPrivate`, `SyncProvider` e matriz de papéis) |
 
 ## Revisões pendentes
 
@@ -531,7 +534,7 @@ Revisão da 001: aprovada com achados (1 médio, 2 baixos), viraram a tarefa 008
 
 ## Fila da fase
 
-Fase atual: F3 (abertura após publicação da `v0.0.3`). F2 fechada em `be2b812` (2026-12-16): todas as tarefas da F2 implementadas, revisadas independentemente (`Gemini 4 Carbon`) e aprovadas em `make check-full` integral em máquina ociosa (`45m15s`), atendendo todos os critérios de saída da F2 (`validate`, `roles` e `load`). F1 fechada em `60d93a5` (2026-12-14): `make check-full` passou inteiro, e os dois casos do autoteste que tinham reprovado em `8620adc` (85 casos, 401 conferências aprovadas) passaram. Critério de saída provado também pelo revisor da 105. F0 fechada em `eb7f115` (2026-12-13), com `make dev-up`: três servidores saudáveis, encerramento em até 1 s com código 0. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
+Fase atual: F3 — Sincronização, histórico e ACME (`0.0.4`). Ordem: Onda 1 em paralelo (sem sobreposição de arquivos): 159 (`dados`, banco/snapshot/migração 0005), 160 (`dns`, DNS UPDATE + TSIG), 161 (`api`, rotas TSIG/servers/LostPrivate + `test/roles`); Onda 2: 162 (`dados`, `internal/sync`, depois da 159) e 164 (`web`, telas TSIG/servers/avisos, depois da 161); Onda 3: 163 (`api`, ligação em `cmd/udns-server` + `deploy/dev` + docs, depois da 159/160/161/162) e 165 (`revisor`, testes E2E multi-servidor/caos/segurança D-0012 + ACME DNS-01 com 2 clientes reais em emissor de teste, depois da 163/164). F2 fechada em `be2b812` (2026-12-16): todas as tarefas da F2 implementadas, revisadas independentemente (`Gemini 4 Carbon`) e aprovadas em `make check-full` integral em máquina ociosa (`45m15s`), atendendo todos os critérios de saída da F2 (`validate`, `roles` e `load`). F1 fechada em `60d93a5` (2026-12-14): `make check-full` passou inteiro, e os dois casos do autoteste que tinham reprovado em `8620adc` (85 casos, 401 conferências aprovadas) passaram. Critério de saída provado também pelo revisor da 105. F0 fechada em `eb7f115` (2026-12-13), com `make dev-up`: três servidores saudáveis, encerramento em até 1 s com código 0. O gancho que vale para todas as worktrees é o da pasta principal: manter essa pasta atualizada com `main`.
 
 Depois que a 010 entrar: o `make check` exige Docker, o gancho verifica o commit numa cópia limpa, e tag de versão só
 depois do commit estar no `origin/main`.
@@ -588,6 +591,7 @@ Nenhuma ainda. O ciclo de auditoria começa depois da F7 (D-0052).
 
 ## Versões publicadas
 
+- 0.0.3 (2026-12-16, commit 06aa477, pré-lançamento): binários amd64 (`caae3640...`, 16M) e arm64 (`a084913d...`, 15M) e `SHA256SUMS` na release `v0.0.3`, sem assinatura; duas execuções de `make dist VERSION=0.0.3` produziram somas bit a bit idênticas, os arquivos baixados da release conferem (`shasum -a 256 -c SHA256SUMS` OK) e ambos executaram `version --json` em contêiner Linux (`linux/arm64` nativo e `linux/amd64` emulado), além de `licenses`. Imagem não publicada (P-05).
 - 0.0.2 (2026-12-14, commit 60d93a5, pré-lançamento): binários amd64 e arm64 e `SHA256SUMS` na release `v0.0.2`, sem assinatura; duas execuções de `make dist` deram as mesmas somas, os arquivos baixados da release conferem, e os dois executaram `version` em contêiner Linux (amd64 por emulação). Imagem não publicada (P-05).
 - 0.0.1 (2026-12-13, commit 6de2d2d, pré-lançamento): binários amd64 e arm64 e `SHA256SUMS` na release `v0.0.1`, sem assinatura; os dois executaram `version` em contêiner Linux (amd64 por emulação). Imagem não publicada (P-05).
 
