@@ -163,9 +163,10 @@ remove_folder() {
 # remove_interface <folder of a run>: the folder where that run built the interface, when it was not in its
 # own. The run wrote it down, since the next one may have another TMPDIR.
 remove_interface() {
-	[ -f "$1/interface.at" ] || return 0
-	built_in=$(cat "$1/interface.at")
+	[ -f "$1/interface.at" ] && [ ! -L "$1/interface.at" ] || return 0
+	built_in=$(cat "$1/interface.at" 2>/dev/null) || return 0
 	case $built_in in
+	*/../* | */..) return 0 ;;
 	/*/udns-release."${1##*/release.}") ;;
 	*) return 0 ;;
 	esac

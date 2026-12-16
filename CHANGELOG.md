@@ -129,6 +129,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Security
 
+- `scripts/check-folder.sh` now refuses a group-writable folder with a private group when `ls` does not report access
+  control lists with `+` (such as BusyBox), refuses when `getent` fails instead of ignoring its exit code in a pipeline,
+  and preserves trailing newlines in the folder name. `scripts/release.sh` ignores `..` and symbolic links in
+  `interface.at` and skips an unreadable `interface.at` instead of blocking later runs.
 - The web interface sends the expected account name in `X-UDNS-Account` on every session request, and the server refuses
   with 401 `wrong_account` without changing anything if the session belongs to another account (optional for other clients,
   ignored with tokens, never a credential). Changes in one browser tab can no longer be saved under another account that

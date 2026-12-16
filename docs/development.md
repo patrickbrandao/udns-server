@@ -913,7 +913,9 @@ tree are compared as they are, without filters and without changing line ends.
 works, and `npm run` takes programs from there, `node` included. So the interface is built only in a folder that has no
 `node_modules` above it and where no other user can make one, now or during the build: the folder and each one above it
 belong to you or to root, and nobody else writes in them. `sh scripts/check-folder.sh <folder>` tells. The group may write
-only when it is your private one, as many Linux systems give to each user. The sticky bit of `/tmp` does not help: others
+only when it is your private one, as many Linux systems give to each user, and `ls` marks access control lists with `+`
+(GNU coreutils; BusyBox `ls` does not, so an ACL giving write to another user would hide behind the group bits, and such a
+folder is refused). The sticky bit of `/tmp` does not help: others
 cannot remove your files there, and can create theirs.
 
 The first folder that serves is used, and the output says why one does not:

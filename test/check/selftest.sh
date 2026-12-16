@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 111, 114, 115, 116 and 119), and that
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 111, 114, 115, 116, 119 and 143), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
@@ -80,9 +80,9 @@ release-environment|GOAMD64, GOARM64, GOFIPS140, GOEXPERIMENT, GOFLAGS, NODE_ENV
 release-objects|make dist refuses a commit when a file, a tree or the commit itself has another content under its name in the objects of Git, loose, in a pack or in a folder that the repository borrows from, the first two proved to reach a shared clone, and a commit that git fsck refuses, with a message of its own; in a partial clone, what the message says to run repairs it; refs/replace, info/grafts and a changed shallow file do not put a commit in origin/main
 release-git-programs|no program named in the configuration of Git of HOME or of the repository (core.fsmonitor, filters, gpg.program and others), in its hooks or in the configuration of a submodule runs in make dist, each proved to run with git status, git log or git checkout
 release-node|a node and modules planted in node_modules of a folder above the repository and in HOME, proved to run in a build of the interface, do not run in make dist, which gives the same binaries; when the folder of temporary files has one above it too, make dist says so and stops
-release-shared|a node and a module that another process puts in a folder above the interface while make dist builds it, proved to run in a build there, do not run: make dist does not build in a folder where other users write, nor below one, takes the one of temporary files or, when that one is shared too, stops; the folder of the interface is closed to others; a node_modules that appears in a folder of the user stops make dist, and its node does not run; scripts/check-folder.sh tells the folders where others write by the mode, the group, the owner of the folder above, links and, on macOS, the access control list
+release-shared|a node and a module that another process puts in a folder above the interface while make dist builds it, proved to run in a build there, do not run: make dist does not build in a folder where other users write, nor below one, takes the one of temporary files (and removes its folder there at the end) or, when that one is shared too, stops; the folder of the interface is closed to others; a node_modules that appears in a folder of the user stops make dist, and its node does not run; scripts/check-folder.sh tells the folders where others write by the mode, the group, its members and failing getent, the owner of the folder above, links, trailing newlines, BusyBox ls without +, and the access control list on macOS and Linux
 release-paths|make dist refuses a core.worktree that names another repository, and to run from another one; an output folder inside the repository that Git does not ignore, written with //, through a link or as the repository itself, one with .. after a folder that does not exist and one below a file or a broken link; and it says what is wrong with a tag that names a tree or another commit
-release-leftovers|make dist removes the folders and the images of runs that were killed, and nothing else: the ones of a run still going stay, which then ends with the right binaries, and so do a link and, when ps shows nothing, every folder; a run that gets SIGTERM, SIGINT, SIGHUP or SIGQUIT leaves nothing, and one whose go command fails says so
+release-leftovers|make dist removes the folders and the images of runs that were killed (including the interface folder recorded in interface.at), and nothing else: the ones of a run still going stay, which then ends with the right binaries, and so do a link, folders named by a tampered interface.at (other name, .., or link) and, when ps shows nothing, every folder; an unreadable interface.at does not block later runs; a run that gets SIGTERM, SIGINT, SIGHUP or SIGQUIT leaves nothing, and one whose go command fails says so
 release-image|changed entries in the build cache of Docker, proved to reach the image of docker build for both architectures, do not reach the one of make image, where Docker compiles nothing and takes no layer of an earlier build; its binaries have the sums that it prints, the same each time and with GOAMD64 and the others in the environment; they are the ones of SHA256SUMS of make dist and of docker build for both architectures, and make image refuses a SHA256SUMS that has others, also for a version, and, before the tests, one without the sum of a binary, one with two lines for it and, for a version, none
 release-image-failure|make image gives no image, and leaves the one of the same name as it was, when a test of the image fails, also when the same files passed before, when the output has no result of a test, and when the binary read back from the image is another one
 release-spaces|make dist and make image work in a folder with spaces and a quote in its name
@@ -2624,8 +2624,14 @@ case_release_node() {
 	else
 		ok "release, node: make dist ran nothing of the folder above, nor of HOME"
 	fi
-	if [ -n "$(find "${TMPDIR:-/tmp}/" -maxdepth 1 -name "udns-release.*" -newer "$above/.bin/node" 2>/dev/null)" ]; then
-		bad "release, node: make dist left its folder in the one of temporary files"
+	built_in=$(sed -n 's/^dist: building the web interface in //p' "$log")
+	if [ -z "$built_in" ] || [ -e "$built_in" ] ||
+		[ -n "$(find "${TMPDIR:-/tmp}/" -maxdepth 1 -name "udns-release.*" -newer "$above/.bin/node" 2>/dev/null)" ]; then
+		bad "release, node: make dist did not build in TMPDIR or left its folder there ($built_in)"
+		if [ -n "$built_in" ] && [ -e "$built_in" ]; then
+			chmod -R u+w "$built_in" 2>/dev/null || true
+			rm -rf "$built_in" 2>/dev/null || true
+		fi
 	fi
 	mkdir "$lab/tmp"
 	rm -rf dist
@@ -2652,12 +2658,27 @@ plant_node() {
 	printf 'require("fs").appendFileSync("%s", "module\\n");\n' "$lab/ran" >"$1/node_modules/zzselftest-above/index.js"
 }
 
-# folder_is <private | shared> <name> <folder>: what scripts/check-folder.sh says of it.
+# folder_is <private | shared> <name> <folder> [<reason>]: what scripts/check-folder.sh says of it.
 folder_is() {
 	rc=0
 	sh scripts/check-folder.sh "$3" >"$log" 2>&1 || rc=$?
 	if { [ "$1" = private ] && [ "$rc" -eq 0 ] && [ ! -s "$log" ]; } ||
-		{ [ "$1" = shared ] && [ "$rc" -eq 1 ] && grep -q '^others can write in ' "$log"; }; then
+		{ [ "$1" = shared ] && [ "$rc" -eq 1 ] && grep -q '^others can write in ' "$log" &&
+			{ [ -z "${4:-}" ] || grep -qF -- "$4" "$log"; }; }; then
+		ok "release, folder: $2: $1"
+	else
+		bad "release, folder: scripts/check-folder.sh does not say that it is $1: $2"
+		show_log
+	fi
+}
+
+# folder_is_path <private | shared> <name> <path prefix> <folder> [<reason>]: folder_is with PATH prefixed.
+folder_is_path() {
+	rc=0
+	env PATH="$3:$PATH" sh scripts/check-folder.sh "$4" >"$log" 2>&1 || rc=$?
+	if { [ "$1" = private ] && [ "$rc" -eq 0 ] && [ ! -s "$log" ]; } ||
+		{ [ "$1" = shared ] && [ "$rc" -eq 1 ] && grep -q '^others can write in ' "$log" &&
+			{ [ -z "${5:-}" ] || grep -qF -- "$5" "$log"; }; }; then
 		ok "release, folder: $2: $1"
 	else
 		bad "release, folder: scripts/check-folder.sh does not say that it is $1: $2"
@@ -2679,6 +2700,17 @@ folders_that_others_write() {
 		folder_is shared "mode $mode of the folder above" "$lab/folder/below"
 	done
 	folder_is shared "mode 703 of the folder above, through a link" "$lab/link"
+	# Trailing newline in the folder name must not be stripped by pwd -P (task 143).
+	nl='
+'
+	mkdir -p "$lab/nl" "$lab/nl$nl"
+	chmod 700 "$lab/nl"
+	chmod 777 "$lab/nl$nl"
+	folder_is shared "folder ending in a newline (777) next to a 700 folder" "$lab/nl$nl"
+	chmod 777 "$lab/nl"
+	chmod 700 "$lab/nl$nl"
+	folder_is private "folder ending in a newline (700) next to a 777 folder" "$lab/nl$nl"
+	rm -rf "$lab/nl" "$lab/nl$nl"
 	# A new folder of macOS has the group of the one above, not the one of the user.
 	chgrp "$(id -g)" "$lab/folder"
 	chmod 770 "$lab/folder"
@@ -2687,6 +2719,142 @@ folders_that_others_write() {
 	else
 		folder_is shared "mode 770, for a group that is not the private one of the user" "$lab/folder"
 	fi
+	# Private group members, failing getent, Linux ACL (+), and BusyBox ls without + (task 143).
+	real_id=$(command -v id)
+	real_ls=$(command -v ls)
+	me_uid=$(id -u)
+	me_user=$(id -un)
+	me_gid=$(id -g)
+	fakes=$lab/fakes
+	mkdir -p "$fakes/id-private" "$fakes/ls-gnu" "$fakes/ls-plus" "$fakes/ls-busybox" \
+		"$fakes/getent-ok" "$fakes/getent-member" "$fakes/getent-passwd" \
+		"$fakes/getent-group-fail" "$fakes/getent-passwd-fail"
+	cat >"$fakes/id-private/id" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-gn" ]; then
+	printf '%s\n' "$me_user"
+	exit 0
+fi
+exec "$real_id" "\$@"
+EOF
+	cat >"$fakes/ls-gnu/ls" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+	echo "ls (GNU coreutils) 9.7"
+	exit 0
+fi
+exec "$real_ls" "\$@"
+EOF
+	cat >"$fakes/ls-plus/ls" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+	echo "ls (GNU coreutils) 9.7"
+	exit 0
+fi
+"$real_ls" "\$@" | sed 's/^\(d.........\)[^ ]*/\1+/'
+EOF
+	cat >"$fakes/ls-busybox/ls" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+	echo "ls: unrecognized option: version" >&2
+	exit 1
+fi
+"$real_ls" "\$@" | sed 's/^\(d.........\)[^ ]*/\1/'
+EOF
+	cat >"$fakes/getent-ok/getent" <<EOF
+#!/bin/sh
+case \${1:-} in
+group) printf '%s:x:%s:\n' "$me_user" "$me_gid" ;;
+passwd) printf '%s:x:%s:%s::/tmp:/bin/sh\n' "$me_user" "$me_uid" "$me_gid" ;;
+*) exit 2 ;;
+esac
+EOF
+	cat >"$fakes/getent-member/getent" <<EOF
+#!/bin/sh
+case \${1:-} in
+group) printf '%s:x:%s:other\n' "$me_user" "$me_gid" ;;
+passwd) printf '%s:x:%s:%s::/tmp:/bin/sh\n' "$me_user" "$me_uid" "$me_gid" ;;
+*) exit 2 ;;
+esac
+EOF
+	cat >"$fakes/getent-passwd/getent" <<EOF
+#!/bin/sh
+case \${1:-} in
+group) printf '%s:x:%s:\n' "$me_user" "$me_gid" ;;
+passwd)
+	printf '%s:x:%s:%s::/tmp:/bin/sh\n' "$me_user" "$me_uid" "$me_gid"
+	printf 'other:x:54321:%s::/tmp:/bin/sh\n' "$me_gid"
+	;;
+*) exit 2 ;;
+esac
+EOF
+	cat >"$fakes/getent-group-fail/getent" <<EOF
+#!/bin/sh
+case \${1:-} in
+group) exit 2 ;;
+passwd) printf '%s:x:%s:%s::/tmp:/bin/sh\n' "$me_user" "$me_uid" "$me_gid" ;;
+*) exit 2 ;;
+esac
+EOF
+	cat >"$fakes/getent-passwd-fail/getent" <<EOF
+#!/bin/sh
+case \${1:-} in
+group) printf '%s:x:%s:\n' "$me_user" "$me_gid" ;;
+passwd) exit 2 ;;
+*) exit 2 ;;
+esac
+EOF
+	chmod +x "$fakes"/*/*
+	folder_is_path private "mode 770, private group alone with GNU ls" \
+		"$fakes/id-private:$fakes/ls-gnu:$fakes/getent-ok" "$lab/folder/below"
+	folder_is_path shared "mode 770, another member in getent group" \
+		"$fakes/id-private:$fakes/ls-gnu:$fakes/getent-member" "$lab/folder/below" "for the group number"
+	folder_is_path shared "mode 770, another user in getent passwd with same primary group" \
+		"$fakes/id-private:$fakes/ls-gnu:$fakes/getent-passwd" "$lab/folder/below" "for the group number"
+	folder_is_path shared "mode 770, failing getent group" \
+		"$fakes/id-private:$fakes/ls-gnu:$fakes/getent-group-fail" "$lab/folder/below" "for the group number"
+	folder_is_path shared "mode 770, failing getent passwd" \
+		"$fakes/id-private:$fakes/ls-gnu:$fakes/getent-passwd-fail" "$lab/folder/below" "for the group number"
+	folder_is_path shared "mode 770, private group with Linux ACL (+)" \
+		"$fakes/id-private:$fakes/ls-plus:$fakes/getent-ok" "$lab/folder/below" "with an access control list"
+	folder_is_path shared "mode 770, private group with BusyBox ls (no +)" \
+		"$fakes/id-private:$fakes/ls-busybox:$fakes/getent-ok" "$lab/folder/below" "ls does not tell"
+	if [ "$(uname -s)" = Linux ]; then
+		chmod 700 "$lab/folder"
+		acl_set=
+		if command -v setfacl >/dev/null 2>&1 && setfacl -m u:54321:rwx "$lab/folder" 2>/dev/null; then
+			acl_set=setfacl
+		elif command -v python3 >/dev/null 2>&1 && python3 -c '
+import os, struct, sys
+acl = struct.pack("<I", 2)
+for tag, perm, ident in [(1, 7, 0xffffffff), (2, 7, 54321), (4, 0, 0xffffffff), (16, 7, 0xffffffff), (32, 0, 0xffffffff)]:
+    acl += struct.pack("<HHI", tag, perm, ident)
+os.setxattr(sys.argv[1], "system.posix_acl_access", acl)
+' "$lab/folder" 2>/dev/null; then
+			acl_set=python3
+		fi
+		if [ -n "$acl_set" ]; then
+			acl_mode=$(ls -ldn "$lab/folder/.")
+			case $acl_mode in
+			drwxrwx---+*)
+				folder_is_path shared "real Linux POSIX ACL on private-group folder, GNU ls" \
+					"$fakes/id-private:$fakes/getent-ok" "$lab/folder/below" "with an access control list"
+				folder_is_path shared "real Linux POSIX ACL on private-group folder, BusyBox ls" \
+					"$fakes/id-private:$fakes/ls-busybox:$fakes/getent-ok" "$lab/folder/below" "ls does not tell"
+				;;
+			*)
+				bad "release, folder: real Linux POSIX ACL did not produce drwxrwx---+ in ls -ldn ($acl_mode)"
+				;;
+			esac
+			if [ "$acl_set" = setfacl ]; then
+				setfacl -b "$lab/folder"
+			else
+				python3 -c 'import os, sys; os.removexattr(sys.argv[1], "system.posix_acl_access")' "$lab/folder"
+			fi
+		fi
+		chmod 770 "$lab/folder"
+	fi
+	rm -rf "$fakes"
 	# Root may give it to any group, and any other user only to one of its own.
 	for group in $(id -G) 54321; do
 		if [ "$group" != "$(id -g)" ] && chgrp "$group" "$lab/folder" 2>/dev/null; then
@@ -2766,6 +2934,14 @@ EOF
 	else
 		ok "release, shared: make dist ran nothing of what was put above the repository during the build"
 	fi
+	built_in=$(sed -n 's/^dist: building the web interface in //p' "$log")
+	if [ -z "$built_in" ] || [ -e "$built_in" ]; then
+		bad "release, shared: make dist did not clean up its interface folder in TMPDIR ($built_in)"
+		if [ -n "$built_in" ] && [ -e "$built_in" ]; then
+			chmod -R u+w "$built_in" 2>/dev/null || true
+			rm -rf "$built_in" 2>/dev/null || true
+		fi
+	fi
 	if [ "$(grep -c '^drwx------' "$lab/place")" -eq 1 ] && [ "$(wc -l <"$lab/place")" -eq 1 ]; then
 		ok "release, shared: the folder of the interface is closed to other users"
 	else
@@ -2821,9 +2997,9 @@ PATH=\${PATH#*:}
 exec go "\$@"
 EOF
 	chmod +x "$lab/$1/go"
-	# The shell starts a process in the background with SIGINT and SIGQUIT ignored, which no script can
-	# change back.
-	perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec @ARGV' env PATH="$lab/$1:$PATH" RELEASE_REHEARSAL=1 \
+	# The shell starts a process in the background with SIGINT and SIGQUIT ignored, and nohup or a
+	# non-interactive runner may ignore SIGHUP too, which no script can change back.
+	perl -e '$SIG{HUP} = $SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec @ARGV' env PATH="$lab/$1:$PATH" RELEASE_REHEARSAL=1 \
 		sh scripts/release.sh dist 0.0.1 "$lab/out-$1" >"$lab/$1.log" 2>&1 &
 	held_pid=$!
 	held_pids="$held_pids $held_pid"
@@ -2901,7 +3077,13 @@ leftovers_end() {
 			rm -rf "$f"
 		fi
 	done
-	chmod -R u+w "$lab"
+	if [ -n "${real_tmp_if:-}" ] && [ -e "$real_tmp_if" ]; then
+		chmod -R u+w "$real_tmp_if" 2>/dev/null || true
+		rm -rf "$real_tmp_if" 2>/dev/null || true
+	fi
+	real_tmp_if=
+	rm -rf "$work/node_modules"
+	chmod -R u+w "$lab" 2>/dev/null || true
 	rm -rf "$lab" dist
 	reset_copy
 }
@@ -3004,6 +3186,112 @@ case_release_leftovers() {
 	rm -rf .cache/release.no.number ".cache/release.${killed:?}.link"
 	kill "$other" 2>/dev/null || true
 	wait "$other" 2>/dev/null || true
+
+	# Tampered or unreadable interface.at (task 143): another name, another run, .., a link, and mode 000.
+	mkdir -p "$lab/keep-other" "$lab/tmp/udns-release.$killed.someoneelse" \
+		"$lab/tmp/udns-release.$killed.dotdot1" "$lab/tmp/keep-dotdot" \
+		"$lab/tmp/sub" "$lab/tmp/udns-release.$killed.dotdot2" \
+		"$lab/keep-link" "$lab/tmp/udns-release.$killed.unreadable" \
+		".cache/release.$killed.badname" ".cache/release.$killed.otherrun" \
+		".cache/release.$killed.dotdot1" ".cache/release.$killed.dotdot2" \
+		".cache/release.$killed.iflink" ".cache/release.$killed.unreadable"
+	chmod a-w "$lab/keep-link"
+	ln -s "$lab/keep-link" "$lab/tmp/udns-release.$killed.iflink"
+	printf '%s\n' "$lab/keep-other" >".cache/release.$killed.badname/interface.at"
+	printf '%s\n' "$lab/tmp/udns-release.$killed.someoneelse" >".cache/release.$killed.otherrun/interface.at"
+	printf '%s\n' "$lab/tmp/udns-release.$killed.dotdot1/../keep-dotdot" >".cache/release.$killed.dotdot1/interface.at"
+	printf '%s\n' "$lab/tmp/sub/../udns-release.$killed.dotdot2" >".cache/release.$killed.dotdot2/interface.at"
+	printf '%s\n' "$lab/tmp/udns-release.$killed.iflink" >".cache/release.$killed.iflink/interface.at"
+	printf '%s\n' "$lab/tmp/udns-release.$killed.unreadable" >".cache/release.$killed.unreadable/interface.at"
+	chmod 000 ".cache/release.$killed.unreadable/interface.at"
+	sweeping_run
+	if [ -d ".cache/release.$killed.badname" ] || [ -d ".cache/release.$killed.otherrun" ] ||
+		[ -d ".cache/release.$killed.dotdot1" ] || [ -d ".cache/release.$killed.dotdot2" ] ||
+		[ -d ".cache/release.$killed.iflink" ] || [ -d ".cache/release.$killed.unreadable" ] ||
+		! grep -q '^dist: go env GOMODCACHE failed' "$log"; then
+		bad "release, leftovers: a tampered or unreadable interface.at blocked the sweep"
+		show_log
+	elif [ ! -d "$lab/keep-other" ] || [ ! -d "$lab/tmp/udns-release.$killed.someoneelse" ] ||
+		[ ! -d "$lab/tmp/keep-dotdot" ] || [ ! -d "$lab/tmp/udns-release.$killed.dotdot2" ] ||
+		[ ! -L "$lab/tmp/udns-release.$killed.iflink" ] || [ ! -d "$lab/keep-link" ] ||
+		[ -n "$(find "$lab/keep-link" -perm -200)" ]; then
+		bad "release, leftovers: remove_interface touched a folder named by a tampered interface.at (other name, .. or link)"
+	else
+		ok "release, leftovers: tampered interface.at (other name, .., link) removes nothing, and unreadable interface.at does not block later runs"
+	fi
+	chmod u+w "$lab/keep-link"
+	rm -rf "$lab/keep-other" "$lab/tmp/udns-release.$killed.someoneelse" \
+		"$lab/tmp/udns-release.$killed.dotdot1" "$lab/tmp/keep-dotdot" \
+		"$lab/tmp/sub" "$lab/tmp/udns-release.$killed.dotdot2" \
+		"$lab/tmp/udns-release.$killed.iflink" "$lab/keep-link" "$lab/tmp/udns-release.$killed.unreadable"
+	# Even as root (where chmod 000 is still readable), a failing cat on interface.at must not block later runs.
+	mkdir -p "$lab/bad-cat" ".cache/release.$killed.catfail"
+	real_cat=$(command -v cat)
+	cat >"$lab/bad-cat/cat" <<EOF
+#!/bin/sh
+case \${1:-} in
+*/interface.at) exit 1 ;;
+esac
+exec "$real_cat" "\$@"
+EOF
+	chmod +x "$lab/bad-cat/cat"
+	printf '%s\n' "$lab/tmp/udns-release.$killed.catfail" >".cache/release.$killed.catfail/interface.at"
+	sweeping_run "$lab/bad-cat"
+	if [ -d ".cache/release.$killed.catfail" ] || ! grep -q '^dist: go env GOMODCACHE failed' "$log"; then
+		bad "release, leftovers: a failing cat on interface.at blocked the sweep"
+		show_log
+	else
+		ok "release, leftovers: a failing cat on interface.at does not block later runs"
+	fi
+
+	# Real release.sh writing interface.at when building the interface in TMPDIR, killed and swept (task 143).
+	real_tmp_if=
+	mkdir -p "$work/node_modules" "$lab/hold-npm" "$lab/other-tmp"
+	: >"$lab/tmpbuild.hold"
+	cat >"$lab/hold-npm/npm" <<EOF
+#!/bin/sh
+echo \$\$ >"$lab/tmpbuild.waits.new" && mv "$lab/tmpbuild.waits.new" "$lab/tmpbuild.waits"
+while [ -e "$lab/tmpbuild.hold" ]; do sleep 1; done
+exit 1
+EOF
+	chmod +x "$lab/hold-npm/npm"
+	env PATH="$lab/hold-npm:$PATH" RELEASE_REHEARSAL=1 \
+		sh scripts/release.sh dist 0.0.1 "$lab/out-tmpbuild" >"$lab/tmpbuild.log" 2>&1 &
+	tmpbuild_pid=$!
+	held_pids="$held_pids $tmpbuild_pid"
+	while [ ! -e "$lab/tmpbuild.waits" ]; do
+		if ! kill -0 "$tmpbuild_pid" 2>/dev/null; then
+			cp "$lab/tmpbuild.log" "$log"
+			bad "release, leftovers: the run building the interface in TMPDIR ended early"
+			show_log
+			break
+		fi
+		sleep 1
+	done
+	real_tmp_if=$(sed -n 's/^dist: building the web interface in //p' "$lab/tmpbuild.log")
+	left_tmpbuild=$(echo .cache/release."$tmpbuild_pid".*)
+	if [ -n "$real_tmp_if" ] && [ -d "$real_tmp_if" ] && [ -d "$left_tmpbuild" ]; then
+		kill -9 "$tmpbuild_pid" "$(cat "$lab/tmpbuild.waits")" 2>/dev/null || true
+		wait "$tmpbuild_pid" 2>/dev/null || true
+		rm -f "$lab/tmpbuild.waits" "$lab/tmpbuild.hold"
+		TMPDIR="$lab/other-tmp" sweeping_run
+		if [ -e "$real_tmp_if" ] || [ -d "$left_tmpbuild" ]; then
+			bad "release, leftovers: a killed run's interface folder in TMPDIR was not removed via interface.at ($real_tmp_if)"
+			show_log
+		else
+			ok "release, leftovers: a killed run writes interface.at and the next run removes its TMPDIR folder even with another TMPDIR"
+		fi
+	else
+		cp "$lab/tmpbuild.log" "$log"
+		bad "release, leftovers: release.sh did not create its interface folder in TMPDIR"
+		show_log
+	fi
+	if [ -n "$real_tmp_if" ] && [ -e "$real_tmp_if" ]; then
+		chmod -R u+w "$real_tmp_if" 2>/dev/null || true
+		rm -rf "$real_tmp_if" 2>/dev/null || true
+	fi
+	real_tmp_if=
+	rm -rf "$work/node_modules"
 
 	rm -f "$lab/alive.hold"
 	rc=0
