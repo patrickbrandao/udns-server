@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 111, 114, 115, 116, 119 and 143), and that
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 111, 114, 115, 116, 119, 143 and 153), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
@@ -2686,6 +2686,15 @@ folder_is_path() {
 	fi
 }
 
+# ls_shows_acl: same check as scripts/check-folder.sh (GNU coreutils ls marks ACLs with +).
+ls_shows_acl() {
+	ls_version=$(ls --version 2>/dev/null) || return 1
+	case $ls_version in
+	*"GNU coreutils"*) return 0 ;;
+	esac
+	return 1
+}
+
 # folders_that_others_write: scripts/check-folder.sh alone.
 folders_that_others_write() {
 	mkdir -p "$lab/folder/below"
@@ -2714,10 +2723,10 @@ folders_that_others_write() {
 	# A new folder of macOS has the group of the one above, not the one of the user.
 	chgrp "$(id -g)" "$lab/folder"
 	chmod 770 "$lab/folder"
-	if command -v getent >/dev/null 2>&1 && [ "$(id -gn)" = "$(id -un)" ]; then
+	if command -v getent >/dev/null 2>&1 && [ "$(id -gn)" = "$(id -un)" ] && ls_shows_acl; then
 		folder_is private "mode 770, for the private group of the user" "$lab/folder"
 	else
-		folder_is shared "mode 770, for a group that is not the private one of the user" "$lab/folder"
+		folder_is shared "mode 770, without a verifiable private group and GNU ls" "$lab/folder"
 	fi
 	# Private group members, failing getent, Linux ACL (+), and BusyBox ls without + (task 143).
 	real_id=$(command -v id)
@@ -2835,17 +2844,33 @@ os.setxattr(sys.argv[1], "system.posix_acl_access", acl)
 		fi
 		if [ -n "$acl_set" ]; then
 			acl_mode=$(ls -ldn "$lab/folder/.")
-			case $acl_mode in
-			drwxrwx---+*)
-				folder_is_path shared "real Linux POSIX ACL on private-group folder, GNU ls" \
-					"$fakes/id-private:$fakes/getent-ok" "$lab/folder/below" "with an access control list"
-				folder_is_path shared "real Linux POSIX ACL on private-group folder, BusyBox ls" \
-					"$fakes/id-private:$fakes/ls-busybox:$fakes/getent-ok" "$lab/folder/below" "ls does not tell"
-				;;
-			*)
-				bad "release, folder: real Linux POSIX ACL did not produce drwxrwx---+ in ls -ldn ($acl_mode)"
-				;;
-			esac
+			if ls_shows_acl; then
+				case $acl_mode in
+				drwxrwx---+*)
+					folder_is_path shared "real Linux POSIX ACL on private-group folder, GNU ls" \
+						"$fakes/id-private:$fakes/getent-ok" "$lab/folder/below" "with an access control list"
+					folder_is_path shared "real Linux POSIX ACL on private-group folder, BusyBox ls" \
+						"$fakes/id-private:$fakes/ls-busybox:$fakes/getent-ok" "$lab/folder/below" "ls does not tell"
+					;;
+				*)
+					bad "release, folder: real Linux POSIX ACL did not produce drwxrwx---+ in ls -ldn ($acl_mode)"
+					;;
+				esac
+			else
+				case $acl_mode in
+				drwxrwx---+*)
+					folder_is_path shared "real Linux POSIX ACL on private-group folder, non-GNU ls with +" \
+						"$fakes/id-private:$fakes/getent-ok" "$lab/folder/below" "with an access control list"
+					;;
+				drwxrwx---*)
+					folder_is_path shared "real Linux POSIX ACL on private-group folder, non-GNU ls without +" \
+						"$fakes/id-private:$fakes/getent-ok" "$lab/folder/below" "ls does not tell"
+					;;
+				*)
+					bad "release, folder: real Linux POSIX ACL did not produce drwxrwx--- in ls -ldn ($acl_mode)"
+					;;
+				esac
+			fi
 			if [ "$acl_set" = setfacl ]; then
 				setfacl -b "$lab/folder"
 			else
@@ -3187,16 +3212,20 @@ case_release_leftovers() {
 	kill "$other" 2>/dev/null || true
 	wait "$other" 2>/dev/null || true
 
-	# Tampered or unreadable interface.at (task 143): another name, another run, .., a link, and mode 000.
+	# Tampered or unreadable interface.at (tasks 143 and 153): another name, another run, .., target link, interface.at link, and mode 000.
 	mkdir -p "$lab/keep-other" "$lab/tmp/udns-release.$killed.someoneelse" \
 		"$lab/tmp/udns-release.$killed.dotdot1" "$lab/tmp/keep-dotdot" \
 		"$lab/tmp/sub" "$lab/tmp/udns-release.$killed.dotdot2" \
-		"$lab/keep-link" "$lab/tmp/udns-release.$killed.unreadable" \
+		"$lab/keep-link" "$lab/tmp/udns-release.$killed.atlink" \
+		"$lab/tmp/udns-release.$killed.unreadable" \
 		".cache/release.$killed.badname" ".cache/release.$killed.otherrun" \
 		".cache/release.$killed.dotdot1" ".cache/release.$killed.dotdot2" \
-		".cache/release.$killed.iflink" ".cache/release.$killed.unreadable"
+		".cache/release.$killed.iflink" ".cache/release.$killed.atlink" \
+		".cache/release.$killed.unreadable"
 	chmod a-w "$lab/keep-link"
 	ln -s "$lab/keep-link" "$lab/tmp/udns-release.$killed.iflink"
+	printf '%s\n' "$lab/tmp/udns-release.$killed.atlink" >"$lab/atlink-target"
+	ln -s "$lab/atlink-target" ".cache/release.$killed.atlink/interface.at"
 	printf '%s\n' "$lab/keep-other" >".cache/release.$killed.badname/interface.at"
 	printf '%s\n' "$lab/tmp/udns-release.$killed.someoneelse" >".cache/release.$killed.otherrun/interface.at"
 	printf '%s\n' "$lab/tmp/udns-release.$killed.dotdot1/../keep-dotdot" >".cache/release.$killed.dotdot1/interface.at"
@@ -3207,23 +3236,27 @@ case_release_leftovers() {
 	sweeping_run
 	if [ -d ".cache/release.$killed.badname" ] || [ -d ".cache/release.$killed.otherrun" ] ||
 		[ -d ".cache/release.$killed.dotdot1" ] || [ -d ".cache/release.$killed.dotdot2" ] ||
-		[ -d ".cache/release.$killed.iflink" ] || [ -d ".cache/release.$killed.unreadable" ] ||
+		[ -d ".cache/release.$killed.iflink" ] || [ -d ".cache/release.$killed.atlink" ] ||
+		[ -d ".cache/release.$killed.unreadable" ] ||
 		! grep -q '^dist: go env GOMODCACHE failed' "$log"; then
 		bad "release, leftovers: a tampered or unreadable interface.at blocked the sweep"
 		show_log
 	elif [ ! -d "$lab/keep-other" ] || [ ! -d "$lab/tmp/udns-release.$killed.someoneelse" ] ||
 		[ ! -d "$lab/tmp/keep-dotdot" ] || [ ! -d "$lab/tmp/udns-release.$killed.dotdot2" ] ||
 		[ ! -L "$lab/tmp/udns-release.$killed.iflink" ] || [ ! -d "$lab/keep-link" ] ||
-		[ -n "$(find "$lab/keep-link" -perm -200)" ]; then
-		bad "release, leftovers: remove_interface touched a folder named by a tampered interface.at (other name, .. or link)"
+		[ -n "$(find "$lab/keep-link" -perm -200)" ] ||
+		[ ! -d "$lab/tmp/udns-release.$killed.atlink" ] || [ ! -f "$lab/atlink-target" ]; then
+		bad "release, leftovers: remove_interface touched a folder named by a tampered interface.at (other name, .., target link or interface.at link)"
 	else
-		ok "release, leftovers: tampered interface.at (other name, .., link) removes nothing, and unreadable interface.at does not block later runs"
+		ok "release, leftovers: tampered interface.at (other name, .., target link, interface.at link) removes nothing, and unreadable interface.at does not block later runs"
 	fi
 	chmod u+w "$lab/keep-link"
 	rm -rf "$lab/keep-other" "$lab/tmp/udns-release.$killed.someoneelse" \
 		"$lab/tmp/udns-release.$killed.dotdot1" "$lab/tmp/keep-dotdot" \
 		"$lab/tmp/sub" "$lab/tmp/udns-release.$killed.dotdot2" \
-		"$lab/tmp/udns-release.$killed.iflink" "$lab/keep-link" "$lab/tmp/udns-release.$killed.unreadable"
+		"$lab/tmp/udns-release.$killed.iflink" "$lab/keep-link" \
+		"$lab/tmp/udns-release.$killed.atlink" "$lab/atlink-target" \
+		"$lab/tmp/udns-release.$killed.unreadable"
 	# Even as root (where chmod 000 is still readable), a failing cat on interface.at must not block later runs.
 	mkdir -p "$lab/bad-cat" ".cache/release.$killed.catfail"
 	real_cat=$(command -v cat)
