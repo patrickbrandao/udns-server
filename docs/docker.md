@@ -81,6 +81,77 @@ also `-p 443:2443`, with a certificate in the volume and `UDNS_HTTPS_CERT_FILE` 
 container in the network of a reverse proxy, which speaks HTTP to the port 2080, with the address of the proxy in
 `UDNS_TRUSTED_PROXIES`. At a published HTTP port the page opens and the sign-in is refused.
 
+## First administrator
+
+With an empty volume, the command above starts a new group (`UDNS_SYNC_NEW_GROUP=true`) without an administrator
+account, so nobody can sign in to the web interface or the API. On the first server of the group, also set
+`admin.username` and `admin.password` to create the [first administrator](accounts.md#first-administrator).
+
+Do not pass the password on the command line (such as `-e UDNS_ADMIN_PASSWORD=...`): that records it in the shell
+history and in the process list. Instead, write both variables into a temporary file readable only by you (mode `0600`)
+and pass it with `--env-file`:
+
+```sh
+(umask 077 && {
+  echo "UDNS_ADMIN_USERNAME=admin"
+  echo "UDNS_ADMIN_PASSWORD=$(openssl rand -base64 18)"
+} > first-admin.env)
+```
+
+To choose the temporary password yourself, edit `first-admin.env` directly instead of running `openssl rand`; it must
+follow the [password rules](accounts.md#passwords) (12 to 128 characters, without the user name and not a common
+password). You can also set `UDNS_ADMIN_USERNAME` and `UDNS_ADMIN_PASSWORD_FILE` (or `admin.username` and
+`admin.password_file` in `/data/config.yaml`, see [Secrets](configuration.md#secrets)) pointing to a single-line file
+readable only by user 10001 (mode `0600`), or pass `-e UDNS_ADMIN_PASSWORD` without a value from a shell variable that
+was not typed into the shell history.
+
+Start the first server on the empty volume with `--env-file first-admin.env`, `-e UDNS_SYNC_NEW_GROUP=true`, and either
+HTTPS (with a certificate and key readable by user 10001) or a trusted reverse proxy (`UDNS_TRUSTED_PROXIES`):
+
+```sh
+docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privileges:true --ipc none \
+  --tmpfs /run:rw,noexec,nosuid,nodev --tmpfs /tmp:rw,noexec,nosuid,nodev \
+  --tmpfs /dev/mqueue:ro,noexec,nosuid,nodev,size=4k,mode=0555 --ulimit msgqueue=0 \
+  --sysctl kernel.shmmax=0 --sysctl kernel.shmall=0 --sysctl kernel.shmmni=0 \
+  --sysctl kernel.msgmax=0 --sysctl kernel.msgmnb=0 --sysctl kernel.msgmni=0 --sysctl 'kernel.sem=0 0 0 0' \
+  --cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
+  --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
+  -v udns-data:/data -v /path/to/certs:/certs:ro -p 53:2053/udp -p 53:2053/tcp -p 443:2443 \
+  -e UDNS_SYNC_NEW_GROUP=true \
+  -e UDNS_HTTPS_CERT_FILE=/certs/cert.pem -e UDNS_HTTPS_KEY_FILE=/certs/key.pem \
+  --env-file first-admin.env \
+  ghcr.io/patrickbrandao/udns-server
+```
+
+1. Open the [web interface](web-interface.md#opening-it) over HTTPS (or through the reverse proxy) and sign in with the
+   user name and temporary password from `first-admin.env`.
+2. Change the password at the first access: until it is changed, the session cannot be used for anything else
+   ([First administrator](accounts.md#first-administrator)).
+3. Remove both `admin.username` and `admin.password` once the password is changed: stop and remove the container, delete
+   `first-admin.env` (or any temporary password file), and start the container again with the same volume
+   (`-v udns-data:/data`) and without `--env-file first-admin.env` (nor `UDNS_ADMIN_USERNAME`, `UDNS_ADMIN_PASSWORD`,
+   `UDNS_ADMIN_PASSWORD_FILE` or the `admin` keys in `/data/config.yaml`):
+
+```sh
+docker stop udns && docker rm udns
+rm -f first-admin.env
+docker run -d --name udns --read-only --cap-drop ALL --security-opt no-new-privileges:true --ipc none \
+  --tmpfs /run:rw,noexec,nosuid,nodev --tmpfs /tmp:rw,noexec,nosuid,nodev \
+  --tmpfs /dev/mqueue:ro,noexec,nosuid,nodev,size=4k,mode=0555 --ulimit msgqueue=0 \
+  --sysctl kernel.shmmax=0 --sysctl kernel.shmall=0 --sysctl kernel.shmmni=0 \
+  --sysctl kernel.msgmax=0 --sysctl kernel.msgmnb=0 --sysctl kernel.msgmni=0 --sysctl 'kernel.sem=0 0 0 0' \
+  --cpus 1 --memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
+  --log-driver local --log-opt max-size=10m --log-opt max-file=3 \
+  -v udns-data:/data -v /path/to/certs:/certs:ro -p 53:2053/udp -p 53:2053/tcp -p 443:2443 \
+  -e UDNS_HTTPS_CERT_FILE=/certs/cert.pem -e UDNS_HTTPS_KEY_FILE=/certs/key.pem \
+  ghcr.io/patrickbrandao/udns-server
+```
+
+The account stays in the database in `/data` and keeps working with the new password; once `/data` has data,
+`UDNS_SYNC_NEW_GROUP=true` is no longer needed either. While `admin.username` and `admin.password` remain set with an
+active administrator already in the group, every start of the server logs a warning
+([First administrator](accounts.md#first-administrator)).
+
 ## Checking the binary
 
 From 0.0.2 on, the binary of the image is the one of the release, with the sum that `SHA256SUMS` has for it (the image
