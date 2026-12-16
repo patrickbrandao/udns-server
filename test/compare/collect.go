@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 )
 
 // signedZone is a whole zone with what DNSSEC adds to it, as a server sent it in its answers. There are no zone
@@ -96,7 +98,11 @@ func collect(ctx context.Context, address string, z *zone, signed bool) (*signed
 		if err != nil {
 			return nil, err
 		}
-		c.zone.lines = append(c.zone.lines, fmt.Sprintf("%s %d %s %s", fileName(owner), l.ttl, l.typ, l.data))
+		ttl := l.ttl
+		if signed {
+			ttl = min(ttl, dnssec.MaxTTL)
+		}
+		c.zone.lines = append(c.zone.lines, fmt.Sprintf("%s %d %s %s", fileName(owner), ttl, l.typ, l.data))
 	}
 	if !signed {
 		m, err := c.get(ctx, wire, typeSOA)

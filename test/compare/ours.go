@@ -180,6 +180,32 @@ func putZones(ctx context.Context, db *store.Store, zones []zone) error {
 		for j := range sets {
 			items = append(items, store.EditItem{Key: store.RRsetKey(origin, sets[j].Name, sets[j].Type), Value: store.Value{RRset: &sets[j]}})
 		}
+		// cut.test. has an NS record at a wildcard, which local edits now refuse (D-0053) while
+		// already-stored or replicated sets stay active with a warning: load it as a replicated batch.
+		if z.name == cutZone {
+			originID := db.ServerID() ^ 1
+			if originID == 0 {
+				originID = 1
+			}
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			ver := store.Version{Time: uint64(max(0, now.UnixMilli())), Server: originID}
+			changes := make([]store.Change, 0, len(items))
+			for j, it := range items {
+				op := store.OpPut
+				if j == 0 {
+					op = store.OpCreate
+				}
+				changes = append(changes, store.Change{Key: it.Key, Op: op, Value: it.Value, Created: store.Creations{Zone: ver}})
+			}
+			batch := store.Batch{
+				BatchInfo: store.BatchInfo{Origin: originID, Seq: 1, Version: ver, Author: "test", Source: store.SourceCLI, Time: now},
+				Changes:   changes,
+			}
+			if _, err := db.Apply(ctx, batch); err != nil {
+				return fmt.Errorf("zone %s: %w", z.name, err)
+			}
+			continue
+		}
 		// What the zone needs to be one is in the first sets of each file.
 		for len(items) > 0 {
 			n := min(len(items), store.MaxBatchItems)

@@ -39,6 +39,8 @@ type renewal struct {
 // renew makes again some signatures of the zone that has the ones that end first, if it is time. It reports
 // whether there are others that cannot wait.
 func (s *Signer) renew(ctx context.Context) (again bool) {
+	s.renewMu.Lock()
+	defer s.renewMu.Unlock()
 	now, begin := s.tuning.now(), s.tuning.running()
 	var zone store.Key
 	var size int

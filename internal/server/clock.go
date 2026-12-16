@@ -32,6 +32,8 @@ type clockState struct {
 // checkClock tells when the clock of the system cannot be right. It stops nothing: if what is wrong is what it
 // is compared to, the signatures are good.
 func (s *Signer) checkClock(ctx context.Context) {
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
 	// Without what time.Now adds to the clock of the system, with which a jump would not be seen.
 	now, running := s.tuning.now().Round(0), s.tuning.running()
 	c := &s.clock

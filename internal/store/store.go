@@ -53,12 +53,15 @@ type Store struct {
 	keys     *keyring
 	warnings []string
 
-	// What tests replace: the clock, the rules of acceptRRset, to be of another version, and the
+	// What tests replace: the clock, the monotonic clock, the rules of acceptRRset, to be of another version, and the
 	// limits maxReserve and signLimit.
 	now        func() time.Time
+	running    func() time.Duration
 	accept     func(Key, RawRRset) (dns.RRset, error)
 	maxReserve int
 	signLimit  time.Duration
+
+	ttl *ttlTracker
 
 	writer *sql.DB // one connection
 	reader *sql.DB
@@ -110,7 +113,9 @@ func open(ctx context.Context, path string, migrations []migration) (*Store, err
 	if err != nil {
 		return nil, fmt.Errorf("data folder: %w", err)
 	}
-	s := &Store{now: time.Now, accept: acceptRRset, maxReserve: maxReserve, signLimit: signLimit, subscriptions: map[*Subscription]struct{}{},
+	begin := time.Now()
+	s := &Store{now: time.Now, running: func() time.Duration { return time.Since(begin) }, ttl: newTTLTracker(),
+		accept: acceptRRset, maxReserve: maxReserve, signLimit: signLimit, subscriptions: map[*Subscription]struct{}{},
 		turns: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)-2))}
 	if s.dir, err = openFolder(path); err == nil {
 		if err = s.start(ctx, migrations); err != nil {

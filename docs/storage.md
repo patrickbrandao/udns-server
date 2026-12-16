@@ -252,7 +252,8 @@ The state says from when each step may be taken: once the resolvers have forgott
 key, or, in `wait_ds_ttl`, the old DS. Without another value, a DS counts as forgotten after 24 hours; at the end of
 DNSSEC, the DNSKEY records that were checked with it have to be forgotten too. The store keeps
 the instants, and does not take the steps by itself: [dnssec.md](dnssec.md#waits) says who does, and when. What each server
-counted of its waits is in its own database, in the table `dnssec_wait`, and does not go to the others.
+counted of its waits — including which DS records have been shown and the remaining decay of higher TTLs that this server
+previously served — is in its own database, in the table `dnssec_wait`, and does not go to the others.
 
 Two steps taken at the same time in different servers leave one of the states above, the same in all of them:
 

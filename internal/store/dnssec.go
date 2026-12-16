@@ -126,6 +126,9 @@ func (f DSFact) Lasts() time.Duration {
 // DefaultDSTTL is for how many seconds a DS may be in the resolvers when the administrator does not say it.
 const DefaultDSTTL = 24 * 60 * 60
 
+// maxSignedTTL is the largest TTL served and signed in a zone with DNSSEC (4 days; D-0053).
+const maxSignedTTL uint32 = 4 * 24 * 60 * 60
+
 // MaxDNSSECKeys is how many keys a zone may have: a change of key is refused when there are as many.
 const MaxDNSSECKeys = 10
 
@@ -404,6 +407,8 @@ type DNSSECChange struct {
 	// part of a key that they concern has not arrived. With it, they go on, and the key has no private part from
 	// then on, in any server: only for when no server has it any more.
 	LostPrivate bool
+	// DeleteKeys, when non-empty in FinishDNSSEC (except when disabling), deletes only these non-active keys.
+	DeleteKeys []string
 	// Allowed is as in Edit.
 	Allowed func(context.Context) error `json:"-"`
 
@@ -458,26 +463,32 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 			c.At = s.now()
 		}
 		c.At = c.At.UTC().Truncate(time.Millisecond)
-		records := s.copies.Load().zones[zone].zone // the zone is there: nobody else writes now
+		zcopy := s.copies.Load().zones[zone] // the zone is there: nobody else writes now
+		records := zcopy.zone
+		capTTL := c.Action != EnableDNSSEC // zones with DNSSEC already serve at most maxSignedTTL
 		for i := range records.NumNames() {
 			for n, j := records.NameAt(i), 0; j < n.NumSets(); j++ {
-				c.ZoneTTL = max(c.ZoneTTL, n.TTL(j))
+				ttl := n.TTL(j)
+				if capTTL {
+					ttl = min(ttl, maxSignedTTL)
+				}
+				c.ZoneTTL = max(c.ZoneTTL, ttl)
 			}
+		}
+		remZone, remSOA := s.RememberedTTL(zone)
+		if zcopy.served != nil && !isWithheldZone(zcopy.served) {
+			servedMax, servedSOA := servedTTLs(zcopy.served)
+			remZone = max(remZone, time.Duration(servedMax)*time.Second)
+			remSOA = max(remSOA, time.Duration(servedSOA)*time.Second)
 		}
 		switch c.Action {
 		case EnableDNSSEC, RollDNSSECKey:
-			old, err := remembered(e.t, zone, 0, c.At)
-			if err != nil {
-				return nil, err
-			}
-			c.ZoneTTL = max(c.ZoneTTL, old)
+			c.ZoneTTL = max(c.ZoneTTL, ceilSeconds(remZone))
 		case ConfirmDSRemoved:
-			// The DNSKEY records have the TTL of the SOA one.
-			if c.keyTTL, err = remembered(e.t, zone, dns.TypeSOA, c.At); err != nil {
-				return nil, err
-			}
+			// The DNSKEY records have the TTL of the SOA one (capped when signed).
+			c.keyTTL = ceilSeconds(remSOA)
 			if soa := records.Lookup(zone.Zone, dns.TypeSOA); soa.Kind == dns.Found {
-				c.keyTTL = max(c.keyTTL, soa.Set.TTL)
+				c.keyTTL = max(c.keyTTL, min(soa.Set.TTL, maxSignedTTL))
 			}
 		}
 		return d.edit(zone, c, e.version.String())
@@ -564,9 +575,13 @@ func (d *DNSSEC) edit(zone Key, c DNSSECChange, id string) (items []EditItem, er
 		// The DS of every other key was taken out, also the one of a key that nobody confirmed: it may have been
 		// there. The one of the zone is written again even if it was there: another server may have said meanwhile
 		// that it was taken out.
+		var knownTTL uint32
+		for i := range d.Keys {
+			knownTTL = max(knownTTL, d.Keys[i].DS.TTL)
+		}
 		for i := range d.Keys {
 			if k := &d.Keys[i]; i == 0 {
-				ds(k, DSFact{State: DSPublished, At: c.At})
+				ds(k, DSFact{State: DSPublished, At: c.At, TTL: cmp.Or(c.DSTTL, knownTTL)})
 			} else if !k.removed() {
 				ds(k, removed)
 			}
@@ -581,7 +596,7 @@ func (d *DNSSEC) edit(zone Key, c DNSSECChange, id string) (items []EditItem, er
 	case FinishDNSSEC:
 		for i := range d.Keys {
 			k := &d.Keys[i]
-			if d.disable || i > 0 && (k.removed() || d.State == DNSSECActive) {
+			if d.disable || i > 0 && (k.removed() || d.State == DNSSECActive) && (len(c.DeleteKeys) == 0 || slices.Contains(c.DeleteKeys, k.ID)) {
 				put(KindDNSSECKey, k.ID, k.Version, nil, nil)
 			}
 		}

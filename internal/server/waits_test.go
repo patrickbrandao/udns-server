@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -51,6 +52,8 @@ type caches struct {
 	trusted map[string]*chain
 	valid   map[string]bool // what was already checked
 	checks  int
+	// realNow, when non-nil, is the resolvers' true clock (unaffected by server clock jumps).
+	realNow func() time.Time
 }
 
 type chain struct {
@@ -83,11 +86,18 @@ func (c *caches) keep(question, content string, found *cached) {
 	c.known[question][content] = found
 }
 
+func (c *caches) now() time.Time {
+	if c.realNow != nil {
+		return c.realNow()
+	}
+	return c.s.clock.now()
+}
+
 // look has the resolvers ask for everything now, and check all that they may have together.
 func (c *caches) look() {
 	t := c.s.t
 	t.Helper()
-	now := c.s.clock.now()
+	now := c.now()
 	c.keep("ds", fmt.Sprint(c.ds), &cached{ds: c.ds, until: now.Add(c.dsTTL)})
 	r, _ := newResponder(c.s)
 	for _, q := range append([]dns.Question{{Name: name(t, c.zone), Type: dns.TypeDNSKEY}}, c.questions...) {
@@ -97,11 +107,18 @@ func (c *caches) look() {
 		}
 		m := new(dns.Message)
 		must(t, m.Unpack(reply.Message))
+		hasRRSIG := false
 		ttl := uint32(0)
 		for _, section := range []dns.Section{dns.SectionAnswer, dns.SectionAuthority, dns.SectionAdditional} {
 			for r := range m.Records(section) {
+				if r.Type == dns.TypeRRSIG {
+					hasRRSIG = true
+				}
 				ttl = max(ttl, r.TTL)
 			}
+		}
+		if len(c.ds) > 0 && !hasRRSIG {
+			t.Fatalf("%s %s: unsigned answer while DS is published: %s", q.Name, q.Type, show(t, reply.Message))
 		}
 		id := q.Name.String()
 		if q.Type == dns.TypeDNSKEY {
@@ -146,7 +163,7 @@ func (c *caches) look() {
 // check is what a resolver does with a DS set, a DNSKEY one and an answer (RFC 4035, section 5).
 func (c *caches) check(ds [][]byte, keys, answer *dns.Message) error {
 	zone := name(c.s.t, c.zone)
-	v := validate.Validator{Zone: zone, Now: c.s.clock.now()}
+	v := validate.Validator{Zone: zone, Now: c.now()}
 	var all [][]byte
 	for r := range keys.Records(dns.SectionAnswer) {
 		if r.Type != dns.TypeDNSKEY {
@@ -574,5 +591,461 @@ func TestWaitsFail(t *testing.T) {
 	}
 	if _, err := s.Status(store.ZoneKey(name(t, "other"))); !errors.Is(err, f.err) {
 		t.Errorf("status: %v", err)
+	}
+}
+
+// TestRememberedServedTTL reproduces item 2: remembered TTL counts from when this server's answers
+// actually changed, counting only running time (apart signing, clock jump, late batch from peer).
+func TestRememberedServedTTL(t *testing.T) {
+	t.Run("signing apart delays TTL lowering", func(t *testing.T) {
+		s := newSigning(t)
+		s.zone("example", 60)
+		long := s.items("example", map[string][]string{"long": {"192.0.2.7"}}, dns.TypeA)
+		long[0].Value.RRset.TTL = 7200
+		s.commit(long...)
+		tun := s.tuning()
+		tun.inline = 50
+		s.start(tun)
+		must(t, s.take("example", store.EnableDNSSEC, nil))
+		s.signedSoon()
+		s.pass(0)
+		s.pass(2 * time.Hour)
+		must(t, s.take("example", store.ConfirmDS, nil))
+		s.pass(0)
+
+		// Lower TTL from 2h to 60s, but delay signing apart for 90 minutes.
+		s.pass(time.Second)
+		s.Signer.tuning.inline = 0
+		s.Signer.tuning.slice = 1
+		s.slices.Store(0)
+		short := s.items("example", map[string][]string{"long": {"192.0.2.7"}}, dns.TypeA)
+		short[0].Value.RRset.TTL = 60
+		s.commit(short...)
+		if len(s.NotSigned()) == 0 {
+			t.Fatal("the edit was signed inline instead of apart")
+		}
+		s.pass(90 * time.Minute)
+		// The answers still served TTL 7200 for all 90 minutes.
+		s.signedSoon()
+		s.pass(0)
+		must(t, s.take("example", store.RollDNSSECKey, nil))
+		s.signedSoon()
+		s.pass(0)
+		if st := s.status("example"); st.Left < 2*time.Hour-time.Minute {
+			t.Errorf("wait shortened by apart signing: left %v, want ~2h", st.Left)
+		}
+	})
+
+	t.Run("clean restart while signing apart preserves remembered TTL", func(t *testing.T) {
+		s := newSigning(t)
+		s.zone("example", 60)
+		long := s.items("example", map[string][]string{"long": {"192.0.2.7"}}, dns.TypeA)
+		long[0].Value.RRset.TTL = 7200
+		soa := s.items("example", map[string][]string{"@": {"ns1.example.net. admin.example.net. 1 7200 600 3600000 60"}}, dns.TypeSOA)
+		soa[0].Value.RRset.TTL = 3600
+		s.commit(long[0], soa[0])
+		tun := s.tuning()
+		tun.inline = 50
+		s.start(tun)
+		must(t, s.take("example", store.EnableDNSSEC, nil))
+		s.signedSoon()
+		s.pass(0)
+		s.pass(2 * time.Hour)
+		must(t, s.take("example", store.ConfirmDS, nil))
+		s.pass(0)
+
+		// Restart with inline=0 so the next edit is signed apart (after.served stays at 7200/3600).
+		apartTun := s.tuning()
+		apartTun.inline = 0
+		apartTun.slice = 1
+		s.restart(apartTun)
+		s.slices.Store(0)
+		shortA := s.items("example", map[string][]string{"long": {"192.0.2.7"}}, dns.TypeA)
+		shortA[0].Value.RRset.TTL = 60
+		shortSOA := s.items("example", map[string][]string{"@": {"ns1.example.net. admin.example.net. 2 7200 600 3600000 60"}}, dns.TypeSOA)
+		shortSOA[0].Value.RRset.TTL = 60
+		s.commit(shortA[0], shortSOA[0])
+		if len(s.NotSigned()) == 0 {
+			t.Fatal("the edit was signed inline instead of apart")
+		}
+		// Trigger a 60s save tick while still signing apart, then perform a clean Shutdown + restart.
+		s.pass(2 * time.Minute)
+		s.slices.Store(unlimited)
+		s.restart(s.tuning())
+		s.pass(0)
+
+		// The 2h zone TTL and 1h SOA TTL must both have survived the clean restart.
+		must(t, s.take("example", store.RollDNSSECKey, nil))
+		s.pass(0)
+		if st := s.status("example"); st.Left < 2*time.Hour-time.Minute {
+			t.Errorf("zone wait shortened by clean restart during apart signing: left %v, want ~2h", st.Left)
+		}
+		must(t, s.take("example", store.CancelDNSSEC, nil))
+		must(t, s.take("example", store.DisableDNSSEC, nil))
+		must(t, s.take("example", store.ConfirmDSRemoved, func(c *store.DNSSECChange) { c.DSTTL = 3600 }))
+		s.pass(0)
+		if st := s.status("example"); st.Left < 2*time.Hour-time.Minute {
+			t.Errorf("disable wait shortened by clean restart during apart signing: left %v, want ~2h (1h DS + 1h SOA)", st.Left)
+		}
+	})
+
+	t.Run("system clock jumps forward", func(t *testing.T) {
+		s := newSigning(t)
+		s.zone("example", 2)
+		long := s.items("example", map[string][]string{"long": {"192.0.2.7"}}, dns.TypeA)
+		long[0].Value.RRset.TTL = 86400
+		s.commit(long...)
+		s.start(s.tuning())
+		short := s.items("example", map[string][]string{"long": {"192.0.2.7"}}, dns.TypeA)
+		short[0].Value.RRset.TTL = 60
+		s.commit(short...)
+		// Only 10 seconds of running time pass while the system clock jumps 2 days ahead.
+		s.ran.Add(int64(10 * time.Second))
+		s.clock.add(48 * time.Hour)
+		must(t, s.take("example", store.EnableDNSSEC, nil))
+		s.pass(0)
+		if st := s.status("example"); st.Left < 86300*time.Second || st.Left > 86400*time.Second {
+			t.Errorf("wait shortened by clock jump: left %v, want ~86390s", st.Left)
+		}
+	})
+
+	t.Run("late batch from another server", func(t *testing.T) {
+		a, b := newSigning(t), newSigning(t)
+		a.zone("example", 2)
+		long := a.items("example", map[string][]string{"long": {"192.0.2.7"}}, dns.TypeA)
+		long[0].Value.RRset.TTL = 7200
+		a.commit(long...)
+		batches, err := a.Batches(t.Context(), a.ServerID(), 0, 100)
+		must(t, err)
+		for _, batch := range batches {
+			_, err := b.Apply(t.Context(), batch)
+			must(t, err)
+		}
+		a.start(a.tuning())
+		// Peer B lowers TTL and records a batch whose timestamp is 3 days in the past.
+		short := b.items("example", map[string][]string{"long": {"192.0.2.7"}}, dns.TypeA)
+		short[0].Value.RRset.TTL = 60
+		b.commit(short...)
+		peerBatches, err := b.Batches(t.Context(), b.ServerID(), 0, 100)
+		must(t, err)
+		for i := range peerBatches {
+			peerBatches[i].Time = time.Now().Add(-72 * time.Hour).UTC().Truncate(time.Millisecond)
+			_, err := a.Apply(t.Context(), peerBatches[i])
+			must(t, err)
+		}
+		must(t, a.take("example", store.EnableDNSSEC, nil))
+		a.pass(0)
+		if st := a.status("example"); st.Left < 2*time.Hour-time.Minute {
+			t.Errorf("wait shortened by old peer batch: left %v, want ~2h", st.Left)
+		}
+	})
+}
+
+// TestSpareLongDSTTL reproduces item 5: when the known DS TTL exceeds 24h and a key roll is canceled,
+// the spare key keeps signing for at least the known DS TTL so caches holding the new DS do not fail.
+func TestSpareLongDSTTL(t *testing.T) {
+	const dsTTL = 48 * time.Hour
+	s := newSigning(t)
+	s.zone("example", 5)
+	s.start(s.tuning())
+	c := newCaches(s, "example", dsTTL, "n0.example", "none.example")
+	c.look()
+
+	must(t, s.take("example", store.EnableDNSSEC, nil))
+	s.pass(0)
+	c.follow(StepWaitZone)
+	c.registrar()
+	must(t, s.take("example", store.ConfirmDS, func(ch *store.DNSSECChange) { ch.DSTTL = uint32(dsTTL / time.Second) }))
+	s.pass(0)
+	oldDS := slices.Clone(c.ds)
+
+	// Start a key roll, wait for the new DS to be shown, publish it briefly, then roll back and cancel.
+	must(t, s.take("example", store.RollDNSSECKey, nil))
+	s.pass(0)
+	c.follow(StepWaitZone)
+	c.registrar() // publishes the new DS; caches store it for 48h
+	c.ds = oldDS  // administrator puts the old DS back and cancels
+	must(t, s.take("example", store.CancelDNSSEC, nil))
+	s.pass(0)
+
+	// Between 24h and 48h, the spare key must still sign so caches with the 48h DS validate.
+	c.pass(30 * time.Hour)
+	if !signsWith(s.Zones().Find(name(t, "example"), dns.TypeSOA), &s.status("example").DNSSEC.Keys[1]) {
+		t.Errorf("spare key stopped signing at 30h with known DS TTL 48h")
+	}
+	c.pass(20 * time.Hour)
+	if signsWith(s.Zones().Find(name(t, "example"), dns.TypeSOA), &s.status("example").DNSSEC.Keys[1]) {
+		t.Errorf("spare key still signing past 48h")
+	}
+}
+
+// TestRandomDNSSECLife drives a zone through random edits, DNSSEC lifecycle steps, simulated clock
+// jumps (in both the database and the signer), restarts with published unconfirmed DS, apart
+// signing, and out-of-memory episodes. Resolvers holding caches of all ages must never fail
+// validation and must never receive an unsigned answer while a DS is published.
+func TestRandomDNSSECLife(t *testing.T) {
+	for seed := uint64(1); seed <= 4; seed++ {
+		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
+			testRandomLife(t, seed)
+		})
+	}
+}
+
+func testRandomLife(t *testing.T, seed uint64) {
+	rng := rand.New(rand.NewPCG(seed, seed*31+7)) //nolint:gosec // G404: deterministic test seed
+	s := newSigning(t)
+	s.zone("example", 40)
+	const memLimit = 1 << 30
+	s.limit = memLimit
+	tun := s.tuning()
+	tun.inline = 30
+	s.start(tun)
+
+	realTime := s.clock.now()
+	var skew time.Duration // server clock minus realTime
+	var oom bool
+	setSkew := func(delta time.Duration) {
+		s.clock.add(delta)
+		skew += delta
+	}
+	var finishApartOrOOM func()
+	renewIfReady := func() {
+		if skew > 0 || oom {
+			return
+		}
+		if s.slices.Load() <= 0 {
+			for _, z := range s.SecureZones() {
+				if signed := signedZone(z.Served); signed != nil && signed.TimeLeft(realTime) < 5*24*time.Hour {
+					finishApartOrOOM()
+					break
+				}
+			}
+			if s.slices.Load() <= 0 {
+				return
+			}
+		}
+		s.renewAll()
+	}
+	advance := func(d time.Duration) {
+		for ; d > 0; d -= lookAgain {
+			step := min(d, lookAgain)
+			realTime = realTime.Add(step)
+			s.clock.add(step)
+			s.ran.Add(int64(step))
+			s.tend(t.Context())
+			renewIfReady()
+		}
+	}
+
+	dsTTLSec := uint32(4 * 3600)
+	if seed == 4 {
+		dsTTLSec = 30 * 3600 // above 24h to also exercise item 5
+	}
+	dsTTL := time.Duration(dsTTLSec) * time.Second
+	c := newCaches(s, "example", dsTTL, "n0.example", "dyn.example", "none.example")
+	c.realNow = func() time.Time { return realTime }
+	c.look()
+
+	var (
+		publishedUnconfirmed bool
+		oldDSBeforeRoll      [][]byte
+		restartsUnconfirmed  int
+		clockJumps           int
+		oomEvents            int
+		apartEvents          int
+	)
+	ttls := []uint32{60, 600, 1800, 3600, 7200}
+	stepTTL := func(ch *store.DNSSECChange) { ch.DSTTL = dsTTLSec }
+
+	finishApartOrOOM = func() {
+		if oom {
+			oom = false
+			s.used.Store(0)
+			s.memory.mu.Lock()
+			s.memory.used = 0
+			s.memory.at = time.Time{}
+			s.memory.mu.Unlock()
+			s.check(t.Context())
+		}
+		s.slices.Store(unlimited)
+		if len(s.NotSigned()) > 0 {
+			s.signedSoon()
+		}
+		s.pass(0)
+	}
+
+	for range 90 {
+		st := s.status("example")
+		// Keep signatures fresh when the server clock is not ahead of real time.
+		renewIfReady()
+		// Force at least one restart (apart or OOM) while a published DS is still unconfirmed.
+		action := rng.IntN(10)
+		if publishedUnconfirmed && restartsUnconfirmed == 0 {
+			action = 5
+		}
+		switch action {
+		case 0, 1: // Random record/SOA TTL edit.
+			if oom {
+				break
+			}
+			ttl := ttls[rng.IntN(len(ttls))]
+			if rng.IntN(2) == 0 {
+				items := s.items("example", map[string][]string{"dyn": {fmt.Sprintf("192.0.2.%d", 10+rng.IntN(200))}}, dns.TypeA)
+				items[0].Value.RRset.TTL = ttl
+				_ = s.try(items...)
+			} else {
+				soa := s.items("example", map[string][]string{"@": {"ns1.example.net. admin.example.net. 1 7200 600 3600000 300"}}, dns.TypeSOA)
+				soa[0].Value.RRset.TTL = ttl
+				_ = s.try(soa...)
+			}
+		case 2, 3, 4: // Advance DNSSEC lifecycle.
+			if oom || len(s.NotSigned()) > 0 {
+				finishApartOrOOM()
+				break
+			}
+			switch st.DNSSEC.State {
+			case store.DNSSECUnsigned:
+				d := store.DenialNSEC3
+				if rng.IntN(2) == 0 {
+					d = store.DenialNSEC
+				}
+				must(t, s.take("example", store.EnableDNSSEC, func(ch *store.DNSSECChange) { ch.Denial = d }))
+				if rng.IntN(2) == 0 {
+					s.slices.Store(0)
+					apartEvents++
+				} else {
+					s.signedSoon()
+				}
+			case store.DNSSECAwaitingDS:
+				switch {
+				case st.Step == StepPublishDS && len(c.ds) == 0:
+					// Administrator sees DS and publishes it, possibly waiting/restarting before confirming.
+					c.registrar()
+					publishedUnconfirmed = true
+					if rng.IntN(3) == 0 {
+						must(t, s.take("example", store.ConfirmDS, stepTTL))
+						publishedUnconfirmed = false
+					}
+				case st.Step == StepPublishDS && len(c.ds) > 0:
+					if rng.IntN(4) == 0 {
+						// Disable while DS is published and never confirmed.
+						must(t, s.take("example", store.DisableDNSSEC, nil))
+					} else {
+						must(t, s.take("example", store.ConfirmDS, stepTTL))
+						publishedUnconfirmed = false
+					}
+				case rng.IntN(4) == 0:
+					d := store.DenialNSEC
+					if st.Denial == store.DenialNSEC {
+						d = store.DenialNSEC3
+					}
+					_ = s.take("example", store.SetDenial, func(ch *store.DNSSECChange) { ch.Denial = d })
+				}
+			case store.DNSSECActive:
+				switch rng.IntN(4) {
+				case 0, 1:
+					if slices.Contains(st.Actions, store.RollDNSSECKey) {
+						oldDSBeforeRoll = slices.Clone(c.ds)
+						must(t, s.take("example", store.RollDNSSECKey, nil))
+					}
+				case 2:
+					must(t, s.take("example", store.DisableDNSSEC, nil))
+				case 3:
+					d := store.DenialNSEC
+					if st.Denial == store.DenialNSEC {
+						d = store.DenialNSEC3
+					}
+					must(t, s.take("example", store.SetDenial, func(ch *store.DNSSECChange) { ch.Denial = d }))
+				}
+			case store.DNSSECRolling:
+				if st.Step == StepReplaceDS {
+					if !publishedUnconfirmed && rng.IntN(2) == 0 {
+						c.registrar() // publish new DS
+						publishedUnconfirmed = true
+						if rng.IntN(3) == 0 {
+							// Put old DS back and cancel after briefly publishing the new DS.
+							c.ds = slices.Clone(oldDSBeforeRoll)
+							publishedUnconfirmed = false
+							must(t, s.take("example", store.CancelDNSSEC, nil))
+						}
+					} else {
+						if !publishedUnconfirmed {
+							c.registrar()
+						}
+						must(t, s.take("example", store.ConfirmDS, stepTTL))
+						publishedUnconfirmed = false
+					}
+				} else if st.Step == StepWaitZone && rng.IntN(4) == 0 {
+					must(t, s.take("example", store.CancelDNSSEC, nil))
+				}
+			case store.DNSSECDisabling:
+				if st.Step == StepRemoveDS {
+					if rng.IntN(4) == 0 {
+						must(t, s.take("example", store.CancelDNSSEC, nil))
+					} else {
+						c.ds = nil
+						publishedUnconfirmed = false
+						c.look()
+						must(t, s.take("example", store.ConfirmDSRemoved, stepTTL))
+					}
+				}
+			}
+		case 5: // Restart (normal, signing apart, or out of memory), including with published unconfirmed DS.
+			if publishedUnconfirmed {
+				restartsUnconfirmed++
+			}
+			rtun := tun
+			switch rng.IntN(3) {
+			case 0:
+				oom = false
+				s.used.Store(0)
+				s.slices.Store(unlimited)
+			case 1:
+				oom = false
+				s.used.Store(0)
+				rtun.start = 0
+				s.slices.Store(0)
+				apartEvents++
+			case 2:
+				oom = true
+				s.used.Store(2 * memLimit)
+				oomEvents++
+			}
+			s.restart(rtun)
+		case 6: // Clock jump in both DB and Signer, then restore before signing expires.
+			clockJumps++
+			switch {
+			case skew != 0:
+				setSkew(-skew) // clock corrected back to real time
+			case rng.IntN(2) == 0:
+				setSkew(-time.Duration(1+rng.IntN(48)) * time.Hour)
+			default:
+				// Forward jump within Backdate (or brief large jump before restoring).
+				setSkew(30 * time.Minute)
+			}
+		default: // Let time pass and check all caches.
+			d := time.Duration(1+rng.IntN(18)) * lookAgain
+			if st.Step == StepWaitZone || st.Step == StepWaitDS {
+				if st.Left > 0 && st.Left < 8*time.Hour {
+					d = min(d, st.Left+lookAgain)
+				}
+			}
+			advance(d)
+			if len(s.NotSigned()) > 0 || oom {
+				if rng.IntN(2) == 0 {
+					finishApartOrOOM()
+				}
+			}
+		}
+		c.look()
+	}
+	if skew != 0 {
+		setSkew(-skew)
+	}
+	finishApartOrOOM()
+	c.look()
+	if c.checks < 20 || restartsUnconfirmed == 0 || clockJumps == 0 || oomEvents+apartEvents == 0 {
+		t.Errorf("seed %d insufficient coverage: checks=%d restartsUnconfirmed=%d clockJumps=%d oom=%d apart=%d",
+			seed, c.checks, restartsUnconfirmed, clockJumps, oomEvents, apartEvents)
 	}
 }

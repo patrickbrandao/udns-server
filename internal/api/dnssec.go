@@ -127,6 +127,12 @@ func dnssecWarnings(zone dns.Name, st *server.DNSSECStatus) []finding {
 		out = append(out, fieldFinding("denial", "In a zone of ip6.arpa, NSEC3 takes many times the memory of NSEC. Use NSEC: the names of such a "+
 			"zone are easy to list in any case."))
 	}
+	if st.CappedTTL > 0 {
+		out = append(out, finding{Detail: "Some records in this zone have a TTL above 4 days. With DNSSEC, they are served and signed with a TTL of 4 days, while the stored TTL stays as it is."})
+	}
+	if st.DNSSEC.State == store.DNSSECActive && len(st.DNSSEC.Keys) >= store.MaxDNSSECKeys {
+		out = append(out, finding{Detail: sentence(store.ErrTooManyKeys)})
+	}
 	return out
 }
 

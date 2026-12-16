@@ -295,6 +295,40 @@ func TestSignedSizes(t *testing.T) {
 			t.Errorf("up to %d bytes: TC %v, want %v", size, m.Header.Truncated, want)
 		}
 	}
+	// Wildcard CNAME leading to another zone: every UDP size where the CNAME and its RRSIG fit
+	// but the wildcard expansion proof does not must set TC and send no records (finishAliases).
+	longLabel := strings.Repeat("a", 60)
+	target := strings.Repeat("t", 60) + "." + strings.Repeat("u", 60) + ".other."
+	wild := apex + "*." + longLabel + " CNAME " + target + "\n"
+	qname := strings.Repeat("q", 60) + "." + longLabel + ".example"
+	for _, d := range []dnssec.Denial{dnssec.NSEC3, dnssec.NSEC} {
+		z := sign(t, zoneOf(t, "example", wild), d, key)
+		other := zoneOf(t, "other", apex)
+		r, _ := newResponder(zonesOf(z, other))
+		cut, whole := 0, 0
+		for size := dns.MinUDPSize; size <= MaxUDPSize; size++ {
+			reply := respond(t, r, askDO(qname, dns.TypeA, uint16(size)).pack(t), UDP)
+			var m dns.Message
+			must(t, m.Unpack(reply.Message))
+			if len(reply.Message) > size {
+				t.Fatalf("%s: wildcard CNAME: %d bytes for limit %d", d, len(reply.Message), size)
+			}
+			if m.Header.Truncated {
+				cut++
+				if n := m.Len(dns.SectionAnswer) + m.Len(dns.SectionAuthority) + m.Len(dns.SectionAdditional); n > 0 || whole > 0 || !m.HasEDNS {
+					t.Fatalf("%s: wildcard CNAME, up to %d bytes: %s", d, size, show(t, reply.Message))
+				}
+				continue
+			}
+			whole++
+			if kind, err := check(t, reply, key); err != nil || kind != validate.Alias {
+				t.Fatalf("%s: wildcard CNAME, up to %d bytes: %q, %v\n%s", d, size, kind, err, show(t, reply.Message))
+			}
+		}
+		if cut == 0 || whole == 0 {
+			t.Errorf("%s: wildcard CNAME: %d cut and %d whole (expected both)", d, cut, whole)
+		}
+	}
 }
 
 // TestOwnRecords asks for the records that only the server makes.
