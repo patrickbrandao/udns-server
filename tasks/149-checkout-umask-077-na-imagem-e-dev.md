@@ -1,13 +1,13 @@
 ---
 id: "149"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: api
+reservada-em: 2026-12-16
 papel: api
 fase: F2
 spec: specs/003-infraestrutura-e-operacao.md
 depende-de: ["132", "139"]
-arquivos: [Dockerfile, deploy/dev/docker-compose.yml, test/containers/dockerfile_want_test.go, docs/development.md, CHANGELOG.md]
+arquivos: [Dockerfile, deploy/dev/docker-compose.yml, deploy/dev/README.md, test/containers/dockerfile_want_test.go, docs/docker.md, CHANGELOG.md]
 ---
 
 # Checkout em Linux sob umask 077 na imagem e no grupo de desenvolvimento
@@ -20,7 +20,8 @@ Achado médio da revisão independente da tarefa 146 (`046acb0`). Em uma conta L
 ## O que fazer
 
 1. Garantir que o build do `Dockerfile` (estágio `source`/`test`) funcione mesmo quando o contexto vem de um checkout com arquivos `0600` e pastas `0700` (atualizando `wantDockerfile` em `test/containers/dockerfile_want_test.go` no mesmo commit, sem enfraquecer as garantias de `specs/003`).
-2. Garantir ou documentar/ajustar o grupo de desenvolvimento (`deploy/dev/docker-compose.yml` e `docs/development.md`) para funcionar com checkout sob `umask 077` em Linux sem exigir mudança de permissões globais da máquina.
+2. Garantir ou documentar/ajustar o grupo de desenvolvimento (`deploy/dev/docker-compose.yml` e `deploy/dev/README.md`) para funcionar com checkout sob `umask 077` em Linux sem exigir mudança de permissões globais da máquina.
+3. **Baixa (da revisão da 145):** em `docs/docker.md:105-106`, trocar *"a shell variable"* por *"an exported environment variable"* na menção a `-e UDNS_ADMIN_PASSWORD`.
 
 ## Critérios de aceite
 

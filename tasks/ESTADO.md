@@ -13,7 +13,11 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
-- 2026-12-16: tarefa 137 entregue (2ª tentativa, ba42cac): corrigidos todos os 7 achados da entrega revertida `e8681d1` (serialização de `Signer.report`/`checkClock`/`renew`/`fail`/`saved` sem `DATA RACE`; `dsWaitTotal` + `waitProgress` unificando `mayHaveDS` na desativação com `waitsOf`; `dbServedTTLs` + `ttlSnapshot` preservando `ttl/zone`/`ttl/soa` durante assinatura à parte; `count()` consultando `SecureZone` para não apagar `shown/<id>`; migração `0004` restrita a lotes locais para decaimento; leitura única de `running()` em `stepOf` + teste com drift em `untilOf`) além dos 10 itens originais; `TestRandomDNSSECLife -race -count=5` 5/5 aprovado, `make validate` (5 resolvers, 7.535 respostas, 0 erradas, 16 SIGKILL; 125.008 respostas vs BIND/Knot/NSD), 7/7 mutações novas mortas e `make check` aprovado. Em revisão independente.
+- 2026-12-16: tarefa 143 entregue (94f7b5e): endurecidas proteções de `scripts/check-folder.sh` (quebra de linha no fim do nome, exit status de `getent` fora de pipe, membros/usuários do grupo, recusa de modo `770` com BusyBox `ls` sem `+`) e `scripts/release.sh` (`remove_interface` recusando `..`, links simbólicos e tolerando `interface.at` ilegível); 12/12 defeitos plantados reprovados e 14/14 casos `release-*` passando em macOS (`TMPDIR` padrão) e em Linux (incluindo `release-defaults` e BusyBox `alpine:3`). Em revisão independente.
+- 2026-12-16: tarefa 128 entregue (e96753f): **interface web da F2 ligada à API real** (zonas, registros, zona reversa, histórico, restauração com `dry_run`, DNSSEC com `warnings`/`not_enough_memory`/2 DS/`wait_zone_ttl`), telas F3/F4 ocultas e simulador fora de `web/dist/`, bloqueio em `!window.isSecureContext`, e `make web-browser` contra `udns-server` direto (42 estados inspecionados em light 1280px e dark 360px, 1.240 testes Vitest com 97,6%, primeiro acesso 174.990 B). Em revisão independente.
+- 2026-12-16: tarefa 151 entregue (77ccfc9): `TestLargeRequestsWait` determinístico com `synctest.Test` / `synctest.Wait()` (20/20 `-race` e 20/20 `-cpu=1,2,4,8`; 2/2 defeitos plantados em `limits.go` pegos). Revisada (aprovada).
+- 2026-12-16: tarefa 150 entregue (aa89171): `TestConflictMemory` preenche `MaxBatchSize` com `KindServer` cobrindo `internal/store/edit.go:266` e matando mutação em `cur.Newest`. Revisada (aprovada sem achados).
+- 2026-12-16: tarefa 137 entregue (2ª tentativa, ba42cac): corrigidos todos os 7 achados da entrega revertida `e8681d1` (serialização de `Signer.report`/`checkClock`/`renew`/`fail`/`saved` sem `DATA RACE`; `dsWaitTotal` + `waitProgress` unificando `mayHaveDS` na desativação com `waitsOf`; `dbServedTTLs` + `ttlSnapshot` preservando `ttl/zone`/`ttl/soa` durante assinatura à parte; `count()` consultando `SecureZone` para não apagar `shown/<id>`; migração `0004` restrita a lotes locais para decaimento; leitura única de `running()` em `stepOf` + teste com drift em `untilOf`) além dos 10 itens originais; `TestRandomDNSSECLife -race -count=5` 5/5 aprovado, `make validate` (5 resolvers, 7.535 respostas, 0 erradas, 16 SIGKILL; 125.008 respostas vs BIND/Knot/NSD), 7/7 mutações novas mortas e `make check` aprovado. Revisada (aprovada com 2 achados baixos).
 - 2026-12-16: tarefa 144 entregue (8cdca41): cabeçalho opcional `X-UDNS-Account` e erro `401 wrong_account` no contrato (`openapi.yaml`, 40 operações com sessão), servidor (`checkAccount` com `rules.Fold`, precedência sobre 404/403/senha temporária, opcional e nunca credencial) e interface (`SessionProvider` preservando aviso durante carregamento + `ZoneLayout` `ownRefusal` + cobertura `shows`/`ReviewDialog`); testado no Chrome real com duas abas reais e servidor real (`make web-browser` 20 estados light/dark), 14/14 defeitos plantados mortos e `docs/api.md` atualizado para `docs/performance.md`. Revisada (aprovada com 3 achados baixos).
 - 2026-12-16: tarefa 138 entregue (46ab8f4): restauração de zona grande excluída (> 1000 conjuntos) aceita escopo `rrset` sobre o lote de exclusão mesmo após limpeza > 90 dias (`dropped_rrset`), com mensagem `one set at a time` em `RestoreBatch`; `editor.changes` evita carregar BLOBs sem conflito e limita `Conflict.Current.Value` a `MaxBatchSize` (memória em 1000 conflitos de 30 KB caiu de `63.68 MiB` para `2.31 MiB` retidos, `194.97` → `6.92 MiB` alocados); `TestSignLimit` (10 s) e `TestDNSSECRefused` (10 chaves) com literais das specs; 10/10 defeitos plantados mortos e `internal/store` em 94,6% em Linux. Revisada (aprovada com 1 achado baixo de teste: tarefa 150).
 - 2026-12-16: tarefa 111 entregue (a35465e): `check-fuzz.sh` mede também entradas sempre distintas (`test/check/newinputs/`, teto `48 B` em vez de `128 B`), `connections.go` reduz tolerância de conexão sem uso para `2 s` e testa gotejamento (1 B por intervalo), `test/crash` exige mortes em escrita/commit e cobre `zoneRevived` + `withTopCNAME`, `check-image.sh` fecha os 4 itens da 114 (inclusive `SIGHUP` em `dash` confirmado); 3/3 `compare` (máx. 10,002 s), 3/3 `fuzz` (19/19 alvos, máx. 10 B repetidas e 18 B novas < 48 B), 7/7 defeitos plantados reprovados e perfil de `internal/store -race` (`checkptrBase` 31,9% sob `-race`) documentado em `docs/development.md`. Revisada (aprovada sem achados).
@@ -161,16 +165,14 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 143 | revisor | em andamento (proteções da pasta da versão — achados da revisão da 116) |
-| 128 | web | em andamento (interface ligada à API real) |
-| 150 | dados | em andamento (cobertura do ramo de conflito de zona além de `MaxBatchSize`) |
-| 151 | api | em andamento (eliminar flake sob carga em `TestLargeRequestsWait`) |
+| 142 | revisor | em andamento (cache da troca de chave nos validadores — achados da 130) |
+| 149 | api | em andamento (checkout em Linux sob `umask 077` na imagem e dev + ajuste da 145 em `docs/docker.md`) |
 
 ## Revisões pendentes
 
 - **No Antigravity**, outra instância do papel `revisor` revisa com Gemini 4 Carbon e esforço médio (ou no Codex com GPT-6.3 Astra, D-0048). A 0.0.3 exige as revisões da F2.
   Antes da 0.1.0, rever as partes sensíveis das tarefas 119 a 126.
-- Em curso: revisão independente da 137 v2 (`ba42cac`).
+- Em curso: revisões independentes da 128 (`e96753f`) e da 143 (`94f7b5e`).
 - **Para a F3:** proteger `firstCopyDone()` em `cmd/udns-server/api.go:82-85` com `sync.Once` para evitar log duplicado em chamadas repetidas da sincronização (revisão da 139); fechar `release` em `t.Cleanup` em `TestServeStopStuckListener` (`cmd/udns-server/parts_test.go:751,756`).
 - **Falta na 129:** separação entre página e API com caminhos incomuns, e limites de conexão na interface (P-08): a proteção do modelo encerrou a primeira revisão. A revisão de conformidade terminou em 2026-12-15.
 - **Falta na 122:** tentativa de abuso contra o servidor em execução (P-08), antes da 0.1.0.
@@ -180,6 +182,12 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 151 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada (20/20 `-race`, 3/3 mutações em `limits.go` capturadas e pacote `internal/api` aprovado; nota informativa sobre `t.Errorf` vs `t.Fatalf` na linha 848).
+
+Revisão da 150 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada sem achados (`edit.go:266` coberta e ambas as mutações capturadas).
+
+Revisão da 137 v2 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada com 2 achados baixos não bloqueantes (`s.empty` podendo deixar `ttl/zone <= 60s` no banco, nunca encurtando espera; nota sobre leitura dupla de `running()` em `stepOf` e corrida pré-existente em `renewal.made`). Todos os 7 achados de `e8681d1` corrigidos, 20/20 mutações mortas, `TestRandomDNSSECLife -race -count=5` e `make validate` aprovados.
 
 Revisão da 144 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada com 3 achados baixos (nenhum crítico, alto ou médio). 21 de 21 mutações de backend/frontend capturadas e `make web-browser` (duas abas reais) aprovado. Achados baixos: (1) `router.go` aceita espaços/UTF-8 bruto em `X-UDNS-Account` mais permissivamente que `pattern` de `openapi.yaml`; (2) pequenas divergências de precedência/dobra no `mock/server.ts`; (3) Caso 1 de `real.mjs` protegido em profundidade por `X-UDNS-Account` (cobertura isolada de `other.current` está em `session.test.tsx`). Também observado flake pré-existente em `TestLargeRequestsWait` (tarefa 151).
 
