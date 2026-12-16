@@ -403,6 +403,12 @@ export const api = {
       }),
       { signal },
     ),
+  planBatch: (zone: AnyText, changes: Change[], signal: AbortSignal) =>
+    call(shapes.isEditResult, "POST", `${zonePath(zone)}/batches?dry_run=true`, {
+      body: { changes } satisfies NewBatch,
+      signal,
+      harmless: true,
+    }),
   saveBatch: (zone: AnyText, changes: Change[]) =>
     call(shapes.isEditResult, "POST", `${zonePath(zone)}/batches`, {
       body: { changes } satisfies NewBatch,

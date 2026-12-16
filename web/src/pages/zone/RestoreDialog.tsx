@@ -49,6 +49,8 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
   });
   const changes = plan.data?.changes ?? [];
   const problems = plan.data?.problems ?? [];
+  const warnings = plan.data?.warnings ?? [];
+  const generalWarnings = warnings.filter((w) => changes[w.index ?? -1] === undefined);
   return (
     <Dialog title={titles[target.scope]} onClose={onClose} wide>
       <p>
@@ -70,6 +72,18 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
                   <Findings of={problems.filter((p) => changes[p.index ?? -1] === undefined)} />
                 </Notice>
               )}
+              {generalWarnings.length > 0 && (
+                <Notice
+                  tone="warning"
+                  title={generalWarnings.length === 1 ? "Warning" : "Warnings"}
+                >
+                  {generalWarnings.map((warning, i) => (
+                    <p key={i}>
+                      <Data sentence value={warning.detail} />
+                    </p>
+                  ))}
+                </Notice>
+              )}
               <ul className="review">
                 {changes.map((change, i) => (
                   <li key={i} className="review-item">
@@ -77,6 +91,13 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
                       <ChangeName change={change} />
                     </h3>
                     <Findings of={problems.filter((p) => p.index === i)} />
+                    {warnings
+                      .filter((w) => w.index === i)
+                      .map((warning, j) => (
+                        <p key={j} className="row-note">
+                          <Data sentence value={warning.detail} />
+                        </p>
+                      ))}
                     <Diff before={change.before} after={change.after} />
                   </li>
                 ))}

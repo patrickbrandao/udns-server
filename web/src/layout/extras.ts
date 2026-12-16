@@ -13,6 +13,8 @@ export interface Extras {
   review?: ReactNode;
   /** Below the sign-in form. */
   signIn?: ReactNode;
+  /** Whether screens whose API arrives in a later phase are shown in the menus. */
+  future?: boolean;
 }
 
 export const ExtrasContext = createContext<Extras>({});

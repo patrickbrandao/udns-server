@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { api } from "../../api/client";
+import { api, mayBeDone } from "../../api/client";
 import type { Denial, Dnssec, DnssecAction, DnssecKey, DsRecord } from "../../api/types";
 import { useResource } from "../../hooks/useResource";
 import { ResourceView } from "../../ui/Async";
@@ -79,6 +79,15 @@ export function DnssecPage() {
       {(state) => (
         <div className="stack-wide">
           <StateNotice state={state} />
+          {state.warnings.length > 0 && (
+            <Notice tone="warning" title={state.warnings.length === 1 ? "Warning" : "Warnings"}>
+              {state.warnings.map((warning, i) => (
+                <p key={i}>
+                  <Data sentence value={warning.detail} />
+                </p>
+              ))}
+            </Notice>
+          )}
           {canAdminister && <Actions state={state} onAsk={ask} />}
           {state.state === "rolling" && <Steps state={state} />}
           {state.ds.length > 0 && <DsSection state={state} zone={zone.name} />}
@@ -87,7 +96,7 @@ export function DnssecPage() {
               <h2 id="keys">Keys</h2>
               <Table label="Keys" columns={["Key tag", "State", "Created", "DNSKEY data"]}>
                 {state.keys.map((key) => (
-                  <Row key={key.key_tag}>
+                  <Row key={`${String(key.key_tag)}-${key.dnskey}`}>
                     <HeaderCell className="code">{key.key_tag}</HeaderCell>
                     <Cell label="State">{keyStates[key.state]}</Cell>
                     <Cell label="Created">
@@ -128,26 +137,47 @@ export function DnssecPage() {
                 reload();
               }}
               onConfirm={async () => {
-                const next = await api.dnssecAction(zone.name, question.action, state.version, {
-                  ...(question.asks === "denial" ? { denial } : {}),
-                  ...(question.asks === "ds_ttl" ? { ds_ttl: Number(dsTtl) } : {}),
-                });
+                let next;
+                try {
+                  next = await api.dnssecAction(zone.name, question.action, state.version, {
+                    ...(question.asks === "denial" ? { denial } : {}),
+                    ...(question.asks === "ds_ttl" ? { ds_ttl: Number(dsTtl) } : {}),
+                  });
+                } catch (error) {
+                  if (mayBeDone(error)) resource.drop();
+                  throw error;
+                }
                 resource.replace(next);
                 reload();
                 setQuestion(undefined);
-                notify(question.done);
+                notify(
+                  question.action === "enable" && next.next_step !== "publish_ds"
+                    ? "The zone is signed. The DS appears after the waiting period."
+                    : question.done,
+                );
               }}
             >
               {question.body}
               {question.asks === "denial" && (
-                <Radios
-                  legend="Proof that a name does not exist"
-                  value={denial}
-                  options={denials}
-                  onChange={(value) => {
-                    setDenial(value as Denial);
-                  }}
-                />
+                <>
+                  {state.warnings
+                    .filter((warning) => warning.field === "denial")
+                    .map((warning, i) => (
+                      <Notice key={i} tone="warning">
+                        <p>
+                          <Data sentence value={warning.detail} />
+                        </p>
+                      </Notice>
+                    ))}
+                  <Radios
+                    legend="Proof that a name does not exist"
+                    value={denial}
+                    options={denials}
+                    onChange={(value) => {
+                      setDenial(value as Denial);
+                    }}
+                  />
+                </>
               )}
               {question.asks === "ds_ttl" && (
                 <SelectField
@@ -175,12 +205,23 @@ function StateNotice({ state }: { state: Dnssec }) {
         </Notice>
       );
     case "awaiting_ds":
-      return (
+      return state.next_step === "publish_ds" ? (
         <Notice tone="warning" title="Signed, waiting for the DS at the registrar">
           <p>
             Add the DS below at the registrar of the domain, and then confirm it here. Until then
             resolvers treat the zone as unsigned.
           </p>
+        </Notice>
+      ) : (
+        <Notice tone="info" title="Signed, waiting before showing the DS">
+          {state.wait_until !== null ? (
+            <p>
+              The DS will appear after <Time value={state.wait_until} />, once resolvers have
+              forgotten unsigned answers. Adding a DS earlier would make the domain unreachable.
+            </p>
+          ) : (
+            <p>The zone is still being signed. The waiting period begins when that ends.</p>
+          )}
         </Notice>
       );
     case "active":
@@ -192,28 +233,32 @@ function StateNotice({ state }: { state: Dnssec }) {
     case "rolling":
       return (
         <Notice tone="info" title={`Changing the key: step ${String(stepOf(state))} of 5`}>
-          {state.wait_until === null ? (
+          {state.next_step === "replace_ds" ? (
             <p>Replace the DS at the registrar with the new one, and then confirm it here.</p>
-          ) : (
+          ) : state.wait_until !== null ? (
             <p>
               Nothing to do until <Time value={state.wait_until} />. This step cannot be shortened.
             </p>
+          ) : (
+            <p>The zone is still being signed. The waiting period begins when that ends.</p>
           )}
         </Notice>
       );
     case "disabling":
       return (
         <Notice tone="warning" title="Turning DNSSEC off">
-          {state.wait_until === null ? (
+          {state.next_step === "remove_ds" ? (
             <p>
               Remove the DS at the registrar, and then confirm it here. The zone stays signed:
               without its signatures, a DS left there makes the domain unreachable.
             </p>
-          ) : (
+          ) : state.wait_until !== null ? (
             <p>
               The signatures are removed after <Time value={state.wait_until} />, when resolvers
               have forgotten the DS.
             </p>
+          ) : (
+            <p>The zone is still being signed. The waiting period begins when that ends.</p>
           )}
         </Notice>
       );
@@ -399,12 +444,13 @@ function Steps({ state }: { state: Dnssec }) {
 }
 
 function DsSection({ state, zone }: { state: Dnssec; zone: Untrusted }) {
+  const hasNew = state.ds.some((d) => d.use === "new");
   return (
     <section aria-labelledby="ds">
       <h2 id="ds">DS for the registrar</h2>
       {state.ds.map((ds) => (
         <DsCard
-          key={ds.key_tag}
+          key={`${ds.use}-${String(ds.key_tag)}-${ds.digest}`}
           ds={ds}
           zone={zone}
           title={
@@ -412,7 +458,9 @@ function DsSection({ state, zone }: { state: Dnssec; zone: Untrusted }) {
               ? undefined
               : ds.use === "new"
                 ? "New DS: the one the registrar must have"
-                : "Present DS: it stays until the new one is shown here"
+                : hasNew
+                  ? "Present DS: replace it with the new one at the registrar"
+                  : "Present DS: it stays until the new one is shown here"
           }
         />
       ))}

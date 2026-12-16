@@ -125,6 +125,16 @@ describe("an answer that is an error", () => {
     expect(errorMessage(error)).toBe("Changed");
   });
 
+  it("reads available_at when null or a valid instant, and ignores other values", async () => {
+    const at = "2026-12-13T10:30:00Z";
+    const body = (available_at: unknown) =>
+      JSON.stringify({ title: "Conflict", code: "dnssec_waiting", detail: "Wait.", available_at });
+    expect((await failure(409, body(at))).problem.available_at).toBe(at);
+    expect((await failure(409, body(null))).problem.available_at).toBeNull();
+    expect((await failure(409, body("not-a-date"))).problem.available_at).toBeUndefined();
+    expect((await failure(409, body(123))).problem.available_at).toBeUndefined();
+  });
+
   it("has the account as it is now, when it is one", async () => {
     const user = {
       username: "bob",
@@ -456,6 +466,7 @@ describe("a change without an answer of the API", () => {
 
   it.each<[string, () => Promise<unknown>]>([
     ["something that is only read", () => api.me(signal)],
+    ["the dry run of a batch", () => api.planBatch("example.net", [], signal)],
     ["the plan of a restoration", () => api.planRestore("example.net", target, signal)],
     ["a sign-in", () => api.login("admin", "x")],
     ["a sign-out", () => api.logout()],
@@ -491,6 +502,7 @@ describe("a change without an answer of the API", () => {
     expect(await sent(give(permission))).toEqual(['"7"', null]);
     expect(await sent(() => api.restore("example.net", target, "9"))).toEqual(['"9"', null]);
     expect(await sent(() => api.planRestore("example.net", target, signal))).toEqual([null, null]);
+    expect(await sent(() => api.planBatch("example.net", [], signal))).toEqual([null, null]);
     expect(await sent(change)).toEqual([null, null]);
   });
 

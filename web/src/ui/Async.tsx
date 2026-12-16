@@ -1,11 +1,13 @@
 import type { ReactNode } from "react";
-import { errorMessage, isStale, mayBeDone } from "../api/client";
+import { ApiError, errorMessage, isStale, mayBeDone } from "../api/client";
+import { isProblem } from "../api/problem";
 import type { Action } from "../hooks/useAction";
 import type { Pages } from "../hooks/usePages";
 import type { Resource } from "../hooks/useResource";
 import { Data } from "./Data";
 import { Button } from "./Button";
 import { Notice } from "./Notice";
+import { Time } from "./Timestamp";
 
 export function Loading({ what }: { what: string }) {
   return (
@@ -103,6 +105,15 @@ export function ChangeError({
           <p>
             <Data sentence value={errorMessage(error)} />
           </p>
+          {error instanceof ApiError &&
+            isProblem(error.problem, "dnssec_waiting") &&
+            (error.problem.available_at === null ? (
+              <p>The waiting period has not started yet.</p>
+            ) : error.problem.available_at !== undefined ? (
+              <p>
+                Available after <Time value={error.problem.available_at} />.
+              </p>
+            ) : null)}
           {children}
           {isStale(error) && !unsure && (
             <>

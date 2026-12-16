@@ -242,8 +242,8 @@ const changes: Record<string, Change> = {
 /** What changes nothing of the zones or of the accounts. */
 const others = [
   ...["login", "logout", "me", "status", "zones", "zonesLogging", "zone", "rrsets", "history"],
-  ...["planRestore", "dnssec", "tsigKeys", "tokens", "users", "user", "permissions", "servers"],
-  ...["audit", "accessLog", "serverSwitch"],
+  ...["planBatch", "planRestore", "dnssec", "tsigKeys", "tokens", "users", "user", "permissions"],
+  ...["servers", "audit", "accessLog", "serverSwitch"],
 ];
 
 const { signal } = new AbortController();

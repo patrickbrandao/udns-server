@@ -138,7 +138,7 @@ export function NewReverseZonePage() {
           problem={problem}
         />
         <ChangeError
-          title={wanted.length === 1 ? "Could not create the zone" : "No zone was created"}
+          title={zones.length === 1 ? "Could not create the zone" : "No zone was created"}
           change={create}
           advice="What you typed is kept. Try again: they are created together, so if the server says that all of them exist, the first attempt created them."
         >

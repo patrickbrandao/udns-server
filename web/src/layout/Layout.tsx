@@ -7,6 +7,7 @@ import { useLost } from "../ui/unsaved";
 import { plain } from "../untrusted";
 import { AccountWait } from "./AccountWait";
 import { accountMayOpen, usePageHandle } from "./access";
+import { useExtras } from "./extras";
 import { SessionExpired } from "./SessionExpired";
 import { StatusBanner } from "./StatusBanner";
 import { StatusProvider } from "./StatusProvider";
@@ -14,6 +15,7 @@ import { StatusProvider } from "./StatusProvider";
 /** Frame of the pages that need an account: header, main navigation and server state. */
 export function Layout() {
   const { account, expired } = useSession();
+  const { future } = useExtras();
   const location = useLocation();
   const { access } = usePageHandle();
   const allowed = !account || accountMayOpen(access, account);
@@ -35,7 +37,10 @@ export function Layout() {
         <nav aria-label="Main">
           <ul className="nav-list">
             {navItems
-              .filter((item) => !item.administrator || account.administrator)
+              .filter(
+                (item) =>
+                  (!item.administrator || account.administrator) && (!item.future || future),
+              )
               .map((item) => (
                 <li key={item.to}>
                   <NavLink to={item.to} className="nav-link">

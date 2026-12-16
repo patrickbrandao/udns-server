@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { api, setExpectedAccount } from "../api/client";
@@ -6,6 +6,7 @@ import * as transport from "../api/transport";
 import { destination } from "../layout/destination";
 import { simulation } from "../mock/server";
 import { simulatedPassword } from "../mock/state";
+import { seriousViolations } from "../test/axe";
 import { paste, renderAs, renderAt } from "../test/render";
 import { plain } from "../untrusted";
 import { useSession } from "./context";
@@ -141,6 +142,23 @@ describe("sign-in", () => {
     spy.mockRestore();
     await user.click(screen.getByRole("button", { name: "Try again" }));
     await screen.findByRole("heading", { level: 1, name: "Sign in" });
+  });
+
+  it("warns and refuses to send credentials when the connection is not secure", async () => {
+    Object.defineProperty(window, "isSecureContext", { value: false, configurable: true });
+    const spy = vi.spyOn(transport, "transport");
+    const { user, container } = renderAt("/login");
+    expect(await screen.findByText("This connection is not encrypted")).toBeDefined();
+    expect(screen.getByText(/Sign-in is refused over HTTP/)).toBeDefined();
+    const submit = screen.getByRole<HTMLButtonElement>("button", { name: "Sign in" });
+    expect(submit.disabled).toBe(true);
+    await paste(user, await field("User name"), "admin");
+    await paste(user, await field("Password"), simulatedPassword);
+    const form = submit.closest("form");
+    if (form === null) throw new Error("no form");
+    fireEvent.submit(form);
+    expect(spy.mock.calls.filter(([path]) => path === "/api/v1/session")).toEqual([]);
+    expect(await seriousViolations(container)).toEqual([]);
   });
 
   it("signs out", async () => {
@@ -300,6 +318,23 @@ describe("end of the session", () => {
     });
     expect((await api.me(new AbortController().signal)).username).toBe("admin");
     expect(screen.getByRole("link", { name: "Your account, admin" })).toBeDefined();
+  });
+
+  it("warns and refuses to send the password on session expiry over an insecure connection", async () => {
+    const { user } = await renderAs("admin", "/zones");
+    await user.click(screen.getByRole("button", { name: "Prototype controls" }));
+    await user.click(screen.getByRole("button", { name: "End my session" }));
+    Object.defineProperty(window, "isSecureContext", { value: false, configurable: true });
+    const dialog = within(await screen.findByRole("dialog", { name: "Your session has ended" }));
+    const spy = vi.spyOn(transport, "transport");
+    await paste(user, dialog.getByLabelText("Password"), simulatedPassword);
+    const submit = dialog.getByRole<HTMLButtonElement>("button", { name: "Sign in" });
+    expect(dialog.getByText("This connection is not encrypted")).toBeDefined();
+    expect(submit.disabled).toBe(true);
+    const form = submit.closest("form");
+    if (form === null) throw new Error("no form");
+    fireEvent.submit(form);
+    expect(spy.mock.calls.filter(([path]) => path === "/api/v1/session")).toEqual([]);
   });
 
   it("lets another account in", async () => {

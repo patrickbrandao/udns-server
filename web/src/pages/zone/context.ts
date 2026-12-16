@@ -7,6 +7,7 @@ export interface ZoneOutlet {
   /** Reads the zone again after a change. */
   reload: () => void;
   replace: (zone: Zone) => void;
+  drop: () => void;
   drafts: Drafts;
   /** Drops every pending change, after asking. */
   discardDrafts: () => void;

@@ -801,6 +801,185 @@ describe("records", () => {
     expect(complaints).not.toHaveBeenCalled();
   });
 
+  it("simulates a batch in review, showing problems beside each change and blocking save", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net");
+    await user.click(await button("Add record set"));
+    const form = await inDialog("New record set");
+    await paste(user, form.getByLabelText("Name"), "docs");
+    await paste(user, form.getByLabelText("IPv4 address"), "192.0.2.7");
+    await user.click(form.getByRole("button", { name: "Add to pending changes" }));
+
+    await user.click(await button("Review"));
+    const review = await inDialog("Review pending changes");
+    await review.findByText("The zone would not be valid with these changes");
+    expect(review.getByText(/cannot have CNAME and A/)).toBeDefined();
+    const save = review.getByRole<HTMLButtonElement>("button", { name: "Save 1 change" });
+    expect(save.disabled).toBe(true);
+    expect(await seriousViolations(screen.getByRole("dialog"))).toEqual([]);
+  });
+
+  it("shows dry-run warnings beside each change and allows saving", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Delete www AAAA"));
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (!path.endsWith("/batches?dry_run=true")) return response;
+      const body = (await response.json()) as Record<string, unknown>;
+      return Response.json({
+        ...body,
+        warnings: [
+          { index: 0, field: null, name: "www", type: "AAAA", detail: "Item warning." },
+          { index: null, field: null, name: null, type: null, detail: "Zone warning." },
+        ],
+      });
+    });
+    await user.click(await button("Review"));
+    const review = await inDialog("Review pending changes");
+    await review.findByText("Item warning.");
+    expect(review.getByText("Zone warning.")).toBeDefined();
+    expect(review.getByRole<HTMLButtonElement>("button", { name: "Save 1 change" }).disabled).toBe(
+      false,
+    );
+  });
+
+  it("shows conflicts found during batch dry-run and lets the user resolve them", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Edit www A"));
+    const form = await inDialog("Edit www A");
+    await user.clear(form.getByLabelText("TTL"));
+    await paste(user, form.getByLabelText("TTL"), "120");
+    await user.click(form.getByRole("button", { name: "Add to pending changes" }));
+    // Another person updates www A before review opens.
+    const { items } = await api.rrsets("example.net", { search: "www", type: "A" }, null, signal);
+    const current = items[0];
+    if (current === undefined) throw new Error("no set");
+    await api.saveBatch("example.net", [
+      {
+        op: "put",
+        name: raw("www"),
+        type: "A",
+        version: current.version,
+        ttl: 900,
+        records: current.records.map(raw),
+      },
+    ]);
+    await user.click(await button("Review"));
+    const review = await inDialog("Review pending changes");
+    await review.findByRole("button", { name: "Use your value of www A" });
+    await user.click(review.getByRole("button", { name: "Use your value of www A" }));
+    await user.click(review.getByRole("button", { name: "Save 1 change" }));
+    await screen.findByText("1 change saved.");
+  });
+
+  it("handles 422 invalid_request and 503 errors during batch dry-run", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Delete www AAAA"));
+    const { transport } = transportModule;
+    let mode: "invalid" | "unavailable" | "ok" = "invalid";
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (!path.endsWith("/batches?dry_run=true")) return transport(path, init);
+      if (mode === "invalid") {
+        return Promise.resolve(
+          Response.json(
+            {
+              type: "about:blank",
+              title: "Unprocessable Entity",
+              status: 422,
+              code: "invalid_request",
+              detail: "Invalid batch.",
+              errors: [
+                { index: 0, field: "name", name: "www", type: "AAAA", detail: "Not allowed here." },
+              ],
+            },
+            { status: 422, headers: { "Content-Type": "application/problem+json" } },
+          ),
+        );
+      }
+      if (mode === "unavailable") {
+        return Promise.resolve(
+          Response.json(
+            {
+              type: "about:blank",
+              title: "Service Unavailable",
+              status: 503,
+              code: "storage_unavailable",
+              detail: "Database busy.",
+            },
+            { status: 503, headers: { "Content-Type": "application/problem+json" } },
+          ),
+        );
+      }
+      return transport(path, init);
+    });
+    await user.click(await button("Review"));
+    const review = await inDialog("Review pending changes");
+    await review.findByText("Not allowed here.");
+    expect(review.getByRole<HTMLButtonElement>("button", { name: "Save 1 change" }).disabled).toBe(
+      true,
+    );
+    await user.click(review.getByRole("button", { name: "Close" }));
+
+    mode = "unavailable";
+    await user.click(await button("Review"));
+    const review2 = await inDialog("Review pending changes");
+    await review2.findByText("Could not load the check");
+    mode = "ok";
+    await user.click(review2.getByRole("button", { name: "Try again" }));
+    await waitFor(() => {
+      expect(review2.queryByText("Could not load the check")).toBeNull();
+    });
+  });
+
+  it("explains when a batch has more changes than the returned conflicts", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Delete www AAAA"));
+    await user.click(await button("Edit www A"));
+    const form = await inDialog("Edit www A");
+    await user.clear(form.getByLabelText("TTL"));
+    await paste(user, form.getByLabelText("TTL"), "120");
+    await user.click(form.getByRole("button", { name: "Add to pending changes" }));
+    scenario.set({ conflictNext: true });
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (response.status !== 412) return response;
+      const body = (await response.json()) as { conflicts: unknown[] };
+      return Response.json({ ...body, conflicts: body.conflicts.slice(0, 1) }, response);
+    });
+    await user.click(await button("Save changes"));
+    const review = await inDialog("Review pending changes");
+    await review.findByText(/If other changes in this batch also changed on the server/);
+  });
+
+  it("explains not_enough_memory on batch save as nothing saved", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await user.click(await button("Delete www AAAA"));
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (!path.endsWith("/batches")) return transport(path, init);
+      return Promise.resolve(
+        Response.json(
+          {
+            type: "about:blank",
+            title: "Conflict",
+            status: 409,
+            code: "not_enough_memory",
+            detail: "The signatures of the zone do not fit in the memory of this server.",
+          },
+          { status: 409, headers: { "Content-Type": "application/problem+json" } },
+        ),
+      );
+    });
+    await user.click(await button("Save changes"));
+    const review = await inDialog("Review pending changes");
+    await review.findByText("Nothing was saved");
+    expect(
+      review.getByText("The signatures of the zone do not fit in the memory of this server."),
+    ).toBeDefined();
+    expect(review.queryByText(/may have been saved/)).toBeNull();
+  });
+
   it("keeps the changes when the zone would not be valid, and says which one is wrong", async () => {
     const { user } = await renderAs("editor", "/zones/example.net");
     await user.click(await button("Add record set"));
@@ -1091,19 +1270,122 @@ describe("DNSSEC", () => {
     expect(await screen.findByText(/does not exist: NSEC\./)).toBeDefined();
   });
 
-  it("guides a key change through the waits", async () => {
+  it("guides a key change through the waits, showing both DS records at replace_ds", async () => {
     const { user } = await renderAs("admin", "/zones/example.com/dnssec");
     expect(await screen.findByText("Changing the key: step 2 of 5")).toBeDefined();
     expect(screen.queryByText(/New DS/)).toBeNull();
     await user.click(await button("Prototype controls"));
     await user.click(await button("End DNSSEC waiting periods"));
-    expect(await screen.findByText(/New DS/)).toBeDefined();
+    expect(await screen.findByText("New DS: the one the registrar must have")).toBeDefined();
+    expect(
+      screen.getByText("Present DS: replace it with the new one at the registrar"),
+    ).toBeDefined();
     await user.click(await button("Confirm the new DS"));
     const dialog = await inDialog();
     await user.selectOptions(dialog.getByLabelText("TTL of the DS in the parent zone"), "3600");
     await user.click(dialog.getByRole("button", { name: "The new DS is published" }));
     expect(await screen.findByText("Changing the key: step 4 of 5")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Cancel the key change" })).toBeNull();
+  });
+
+  it("shows DNSSEC warnings on ip6.arpa, including in the enable dialog", async () => {
+    const { user } = await renderAs("admin", "/zones/1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa/dnssec");
+    expect(await screen.findByText(/NSEC3 takes many times the memory of NSEC/)).toBeDefined();
+    await user.click(await button("Turn DNSSEC on"));
+    const dialog = await inDialog("Turn DNSSEC on");
+    expect(dialog.getByText(/NSEC3 takes many times the memory of NSEC/)).toBeDefined();
+    expect(await seriousViolations(screen.getByRole("dialog"))).toEqual([]);
+  });
+
+  it("explains the wait before showing the DS in awaiting_ds (with and without wait_until)", async () => {
+    const { transport } = transportModule;
+    let until: string | null = "2026-12-13T12:00:00Z";
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (!path.endsWith("/dnssec")) return response;
+      const body = (await response.json()) as Record<string, unknown>;
+      return Response.json({
+        ...body,
+        next_step: "wait_zone_ttl",
+        wait_until: until,
+        ds: [],
+        allowed_actions: ["set-denial", "disable"],
+      });
+    });
+    const first = await renderAs("admin", "/zones/example.org/dnssec");
+    expect(await screen.findByText("Signed, waiting before showing the DS")).toBeDefined();
+    expect(screen.getByText(/The DS will appear after/)).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Confirm the DS" })).toBeNull();
+    first.unmount();
+
+    until = null;
+    await renderAs("admin", "/zones/example.org/dnssec");
+    expect(
+      await screen.findByText(
+        "The zone is still being signed. The waiting period begins when that ends.",
+      ),
+    ).toBeDefined();
+  });
+
+  it("explains when a DNSSEC wait has not started yet (wait_until null)", async () => {
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (!path.endsWith("/dnssec")) return response;
+      const body = (await response.json()) as Record<string, unknown>;
+      return Response.json({ ...body, wait_until: null });
+    });
+    await renderAs("admin", "/zones/example.com/dnssec");
+    expect(
+      await screen.findByText(
+        "The zone is still being signed. The waiting period begins when that ends.",
+      ),
+    ).toBeDefined();
+    expect(screen.queryByText(/Replace the DS at the registrar/)).toBeNull();
+  });
+
+  it("shows available_at (null or instant) on dnssec_waiting and not_enough_memory on refusal", async () => {
+    const { user } = await renderAs("admin", "/zones/example.org/dnssec");
+    const { transport } = transportModule;
+    let body: Record<string, unknown> = {
+      type: "about:blank",
+      title: "Conflict",
+      status: 409,
+      code: "dnssec_waiting",
+      detail: "Still signing.",
+      available_at: null,
+    };
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) =>
+      path.includes("/dnssec/")
+        ? Promise.resolve(
+            Response.json(body, {
+              status: 409,
+              headers: { "Content-Type": "application/problem+json" },
+            }),
+          )
+        : transport(path, init),
+    );
+    await user.click(await button("Confirm the DS"));
+    const dialog = await inDialog("Confirm the DS");
+    await user.click(dialog.getByRole("button", { name: "The DS is published" }));
+    await dialog.findByText("The waiting period has not started yet.");
+
+    body = { ...body, detail: "Wait for resolvers.", available_at: "2026-12-13T12:00:00Z" };
+    await user.click(dialog.getByRole("button", { name: "The DS is published" }));
+    await dialog.findByText(/Available after/);
+    expect(dialog.getByText(/UTC/)).toBeDefined();
+
+    body = {
+      type: "about:blank",
+      title: "Conflict",
+      status: 409,
+      code: "not_enough_memory",
+      detail: "Not enough memory to sign.",
+    };
+    await user.click(dialog.getByRole("button", { name: "The DS is published" }));
+    await dialog.findByText("Not enough memory to sign.");
+    expect(dialog.getByText("Could not change DNSSEC")).toBeDefined();
+    expect(dialog.queryByText(/may have been done/)).toBeNull();
   });
 
   it("signs a zone, and explains a refusal", async () => {
@@ -1252,6 +1534,65 @@ describe("history", () => {
     expect(screen.getByText("Not applied")).toBeDefined();
     // The API asks for an editor, also to compare.
     expect(screen.queryByRole("button", { name: /Undo|Restore|Compare/ })).toBeNull();
+  });
+
+  it("shows server-origin history entries with an empty author cleanly", async () => {
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (!path.includes("/history")) return response;
+      const body = (await response.json()) as { items: Record<string, unknown>[] };
+      return Response.json({
+        ...body,
+        items: [
+          {
+            id: "v999",
+            time: "2026-12-13T10:00:00Z",
+            author: "",
+            origin: "server",
+            server: "ns1",
+            changes: [
+              {
+                item: "dnssec",
+                action: "changed",
+                name: null,
+                type: null,
+                before: null,
+                after: null,
+                applied: true,
+              },
+            ],
+          },
+        ],
+      });
+    });
+    await renderAs("viewer", "/zones/example.net/history");
+    expect(await screen.findByText("The server")).toBeDefined();
+    expect(screen.getByText(/on ns1/)).toBeDefined();
+    expect(screen.queryByText(/via the server itself/)).toBeNull();
+  });
+
+  it("shows warnings from the restoration dry run beside each change and at the top", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net/history");
+    const [show] = await screen.findAllByRole("button", { name: /^Show \d+ change/ });
+    await user.click(show as Element);
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (!path.endsWith("/restore?dry_run=true")) return response;
+      const body = (await response.json()) as Record<string, unknown>;
+      return Response.json({
+        ...body,
+        warnings: [
+          { index: 0, field: null, name: "www", type: "A", detail: "Changed again later." },
+          { index: null, field: null, name: null, type: null, detail: "DNSSEC stays as it is." },
+        ],
+      });
+    });
+    await user.click(await button(/^Restore the previous value of www A/));
+    const dialog = await inDialog("Restore a record set");
+    await dialog.findByText("Changed again later.");
+    expect(dialog.getByText("DNSSEC stays as it is.")).toBeDefined();
   });
 
   it("brings back the value that lost to another one", async () => {

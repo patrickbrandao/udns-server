@@ -67,7 +67,7 @@ const instant =
  * one changes from browser to browser, and without the zone so does the instant. Without the
  * second 60 and the small letters that the RFC also allows, which `Date` does not have to read.
  */
-const isInstant = (value: unknown): value is string => {
+export const isInstant = (value: unknown): value is string => {
   if (typeof value !== "string") return false;
   const [, year, month, day] = instant.exec(value) ?? [];
   // The calendar repeats itself every 400 years, and `Date.UTC` takes the year 50 for 1950.

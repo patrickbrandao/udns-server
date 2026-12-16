@@ -64,6 +64,11 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
       }),
     ),
   rrsets: () => Promise.resolve(() => api.rrsets(zone, {}, null, signal)),
+  planBatch: async () => {
+    const { version } = await www();
+    const change = { op: "put", name: "www", type: "AAAA", version } as const;
+    return () => api.planBatch(zone, [{ ...change, ttl: 60, records: ["2001:db8::9"] }], signal);
+  },
   saveBatch: async () => {
     const { version } = await www();
     const change = { op: "put", name: "www", type: "AAAA", version } as const;

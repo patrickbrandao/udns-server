@@ -7,6 +7,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- The web interface connects every F2 screen (zones, reverse zones, records, DNSSEC, history and restoration, accounts
+  and tokens) to the real API: **Review** simulates record batches (`dry_run`) before saving with problems and warnings
+  beside each change; restoration shows dry-run warnings; DNSSEC shows warnings, both `new` and `current` DS records
+  during `replace_ds`, waiting-not-started states (`wait_until` / `available_at` null), and `not_enough_memory`; history
+  handles server-origin entries with empty authors; sign-in warns and refuses to send credentials over insecure HTTP
+  (`window.isSecureContext` false); F3 and F4 screens are hidden from the menus until their API exists; and the real
+  browser test (`web/scripts/browser/real.mjs`) runs against the `udns-server` binary directly for every F2 screen and
+  role.
 - Third-party license notices are collected automatically for everything that enters the Linux amd64 and arm64 binaries
   (Go standard library, Go modules, embedded data files including the password list and NFC table, and npm packages
   bundled into the web interface), embedded in the binary (`udns-server licenses`) and shipped at `/LICENSES` in the

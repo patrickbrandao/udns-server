@@ -1,5 +1,6 @@
-// A real server for the browser test: the udns-server binary on free ports of 127.0.0.1, with a
-// data folder of its own that is deleted at the end, and the interface of web/dist in front of it.
+// A real server for the browser test: the udns-server binary on a free port of 127.0.0.1, with a
+// data folder of its own that is deleted at the end, delivering the embedded web/dist interface
+// and the API together.
 import { execFile, spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -7,7 +8,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { startServer } from "./harness.mjs";
 
 const run = promisify(execFile);
 
@@ -57,18 +57,13 @@ async function startProduct(folder, binary) {
     UDNS_ADMIN_PASSWORD: first.password,
   };
   let server = await startBinary(binary, settings);
-  const page = await startServer(["-api", `http://${address}`]).catch(async (error) => {
-    await server.stop();
-    throw error;
-  });
   return {
-    url: page.url,
+    url: `http://${address}`,
     restart: async (more) => {
       await server.stop();
       server = await startBinary(binary, { ...settings, ...more });
     },
     stop: async () => {
-      page.stop();
       await server.stop();
     },
   };

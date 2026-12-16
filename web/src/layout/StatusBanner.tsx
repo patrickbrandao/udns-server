@@ -7,6 +7,7 @@ import { Data } from "../ui/Data";
 import { Icon } from "../ui/Icon";
 import { Time } from "../ui/Timestamp";
 import { followReview, revealNotice } from "./bars";
+import { useExtras } from "./extras";
 import { StatusSlotContext, useStatus, type StatusValue } from "./status";
 
 interface Description {
@@ -193,7 +194,7 @@ const ends = (until: string | null) =>
   );
 
 /** What administrators turned on, and what asks for one of them. */
-function administratorNotices(status: Status): AdministratorNotice[] {
+function administratorNotices(status: Status, future: boolean): AdministratorNotice[] {
   const { query_log, debug, missing_secrets, warnings } = status;
   const notices: AdministratorNotice[] = [];
   if (query_log.enabled) {
@@ -203,7 +204,13 @@ function administratorNotices(status: Status): AdministratorNotice[] {
       text: (
         <>
           Every query to this server is being logged, with the address of who asks
-          {ends(query_log.until)}. <Link to="/logs">Change query logging</Link>
+          {ends(query_log.until)}.
+          {future && (
+            <>
+              {" "}
+              <Link to="/logs">Change query logging</Link>
+            </>
+          )}
         </>
       ),
     });
@@ -214,7 +221,13 @@ function administratorNotices(status: Status): AdministratorNotice[] {
       brief: "Debug mode is on.",
       text: (
         <>
-          Debug mode is on{ends(debug.until)}. <Link to="/logs">Change debug mode</Link>
+          Debug mode is on{ends(debug.until)}.
+          {future && (
+            <>
+              {" "}
+              <Link to="/logs">Change debug mode</Link>
+            </>
+          )}
         </>
       ),
     });
@@ -253,11 +266,12 @@ function summaryOf(notices: AdministratorNotice[]): string {
 export function StatusBanner() {
   const { status, failure } = useStatus();
   const { administrator } = useAccount();
+  const { future = false } = useExtras();
   const slot = use(StatusSlotContext);
   const found = status && describe(status);
   if (slot === null) return null;
 
-  const forAdministrators = administrator && status ? administratorNotices(status) : [];
+  const forAdministrators = administrator && status ? administratorNotices(status, future) : [];
   const what = forAdministrators.map((notice) => notice.what).join(" ");
   const [only] = forAdministrators;
   const alone = forAdministrators.length === 1 && failure === undefined && !found;
@@ -282,8 +296,13 @@ export function StatusBanner() {
           summary={found.problem}
         >
           <p className="status-detail">
-            {found.detail} Since <Time value={status.since} />.{" "}
-            {administrator && <Link to="/servers">See the servers</Link>}
+            {found.detail} Since <Time value={status.since} />.
+            {administrator && future && (
+              <>
+                {" "}
+                <Link to="/servers">See the servers</Link>
+              </>
+            )}
           </p>
         </Folded>
       )}

@@ -4,6 +4,7 @@ import { api, ApiError } from "../../api/client";
 import { isProblem } from "../../api/problem";
 import { useResource } from "../../hooks/useResource";
 import { roleMayOpen, usePageHandle } from "../../layout/access";
+import { useExtras } from "../../layout/extras";
 import { Page } from "../../layout/Page";
 import { useSession } from "../../session/context";
 import { ResourceView } from "../../ui/Async";
@@ -21,11 +22,11 @@ import { zonePath } from "./path";
 import { DraftList } from "./ReviewDialog";
 
 const sections = [
-  { path: "", label: "Records", access: "zone-viewer" },
-  { path: "dnssec", label: "DNSSEC", access: "zone-viewer" },
-  { path: "history", label: "History", access: "zone-viewer" },
-  { path: "tsig-keys", label: "TSIG keys", access: "zone-editor" },
-  { path: "settings", label: "Settings", access: "zone-administrator" },
+  { path: "", label: "Records", access: "zone-viewer", future: false },
+  { path: "dnssec", label: "DNSSEC", access: "zone-viewer", future: false },
+  { path: "history", label: "History", access: "zone-viewer", future: false },
+  { path: "tsig-keys", label: "TSIG keys", access: "zone-editor", future: true },
+  { path: "settings", label: "Settings", access: "zone-administrator", future: false },
 ] as const;
 
 /** Heading, sections and notices shared by every page of a zone. */
@@ -37,6 +38,7 @@ export function ZoneLayout() {
 
 function ZoneFrame({ name }: { name: string }) {
   const { access, path } = usePageHandle();
+  const { future } = useExtras();
   const { refusals } = useSession();
   // A 403 of reading the zone itself caused this increment of `refusals`: do not reload the zone
   // without end. Any other failure (such as 503) must not block later reloads.
@@ -128,7 +130,9 @@ function ZoneFrame({ name }: { name: string }) {
   }
   // Until the role is known, a section that not every role sees is not announced.
   const label = role === undefined && access !== "zone-viewer" ? "" : section.label;
-  const visible = sections.filter((s) => roleMayOpen(s.access, role ?? "viewer"));
+  const visible = sections.filter(
+    (s) => (!s.future || future) && roleMayOpen(s.access, role ?? "viewer"),
+  );
   return (
     <Page
       title={label === "" ? plain(name) : `${plain(name)} ${label}`}
@@ -193,7 +197,9 @@ function ZoneFrame({ name }: { name: string }) {
                       , until <Time value={zone.query_log.until} />.
                     </>
                   )}{" "}
-                  {canAdminister && <Link to={zonePath(name, "settings")}>Change it</Link>}
+                  {canAdminister && future && (
+                    <Link to={zonePath(name, "settings")}>Change it</Link>
+                  )}
                 </p>
               </Notice>
             )}
@@ -215,6 +221,7 @@ function ZoneFrame({ name }: { name: string }) {
                   zone,
                   reload: resource.reload,
                   replace: resource.replace,
+                  drop: resource.drop,
                   drafts,
                   discardDrafts: () => {
                     guard(drafts.clear);

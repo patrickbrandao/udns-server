@@ -1,30 +1,56 @@
-import { ApiError, errorMessage, mayBeDone } from "../../api/client";
-import type { Finding } from "../../api/types";
+import { useEffect, useEffectEvent, useState } from "react";
+import { api, ApiError, errorMessage, mayBeDone } from "../../api/client";
+import { isProblem } from "../../api/problem";
+import type { EditResult, Finding } from "../../api/types";
 import { useExtras } from "../../layout/extras";
 import { ReviewedServerState } from "../../layout/StatusBanner";
+import { useSession } from "../../session/context";
+import { LoadError } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff, Value } from "../../ui/Diff";
 import { Notice } from "../../ui/Notice";
-import { plain } from "../../untrusted";
+import { keyOf, plain, type Untrusted } from "../../untrusted";
 import {
   draftKey,
   isBack,
   openConflict,
+  toChange,
   type Draft,
   type Drafts,
   type SaveFailure,
 } from "./drafts";
 import { OnlyReads } from "./OnlyReads";
 
-function problemsOf(failure: SaveFailure | undefined, key: string): Finding[] {
-  if (!(failure?.error instanceof ApiError)) return [];
-  return (failure.error.problem.errors ?? []).filter((e) => {
-    const sent = failure.sent[e.index ?? -1];
-    return sent !== undefined && draftKey(sent) === key;
-  });
+function draftSignature(draft: Draft): string {
+  const version = draft.base?.version ?? "";
+  const value =
+    draft.value === null ? "delete" : `${String(draft.value.ttl)}:${keyOf(...draft.value.records)}`;
+  return `${draftKey(draft)}@${version}=${value}`;
+}
+
+function listSignature(drafts: Draft[]): string {
+  return drafts.map(draftSignature).join("\n");
+}
+
+/** Key of the draft in `sent` that `finding` is about, or undefined when it is about the whole zone. */
+function findingTarget(finding: Finding, sent: Draft[]): string | undefined {
+  const byIndex = sent[finding.index ?? -1];
+  if (byIndex !== undefined) return draftKey(byIndex);
+  if (finding.name !== null && finding.type !== null) {
+    const key = draftKey({ name: finding.name, type: finding.type });
+    if (sent.some((d) => draftKey(d) === key)) return key;
+  }
+  return undefined;
+}
+
+function isValidationError(error: unknown): error is ApiError {
+  return (
+    error instanceof ApiError &&
+    (isProblem(error.problem, "invalid_request") || isProblem(error.problem, "invalid_zone"))
+  );
 }
 
 /** Whether the API said which changes are in conflict: each one explains itself on the list. */
@@ -44,13 +70,22 @@ export function reactivated(draft: Draft): string[] {
   return draft.value === null ? (draft.base?.supersedes ?? []) : [];
 }
 
+interface PlanState {
+  signature: string;
+  sent: Draft[];
+  result?: EditResult;
+  error?: unknown;
+}
+
 interface ReviewDialogProps {
+  zoneName: Untrusted;
   drafts: Drafts;
   saving: boolean;
   /** Whether the account still changes the zone. */
   canEdit: boolean;
   onEdit: (draft: Draft) => void;
   onSave: () => void;
+  onConflict: (sent: Draft[], error: unknown) => void;
   onClose: () => void;
 }
 
@@ -76,46 +111,143 @@ export function DraftList({ drafts }: { drafts: Draft[] }) {
   );
 }
 
+function FindingList({ items }: { items: Finding[] }) {
+  return items.map((item, i) => (
+    <p key={i}>
+      {item.name !== null && item.type !== null && (
+        <>
+          <code>
+            <Data value={item.name} /> {item.type}
+          </code>
+          :{" "}
+        </>
+      )}
+      <Data sentence value={item.detail} />
+    </p>
+  ));
+}
+
 /** Every pending change before it is saved, and what to do when the save was refused. */
 export function ReviewDialog(props: ReviewDialogProps) {
-  const { drafts, saving, canEdit, onEdit, onSave, onClose } = props;
+  const { zoneName, drafts, saving, canEdit, onEdit, onSave, onConflict, onClose } = props;
   const { list, failure } = drafts;
   const extras = useExtras();
+  const { epoch } = useSession();
+  const [planAttempt, setPlanAttempt] = useState(0);
+  const [plan, setPlan] = useState<PlanState>();
+
   const open = list.filter((d) => openConflict(failure, d) !== undefined).length;
-  const general =
-    failure?.error instanceof ApiError
-      ? (failure.error.problem.errors ?? []).filter((e) => e.index === null || e.index < 0)
+  const signature = listSignature(list);
+  const failedSame = failure !== undefined && listSignature(failure.sent) === signature;
+  const shouldPlan =
+    canEdit && !saving && list.length > 0 && open === 0 && drafts.unsure.size === 0 && !failedSame;
+
+  const runPlan = useEffectEvent((sig: string, signal: AbortSignal) => {
+    const sent = list;
+    api.planBatch(zoneName, sent.map(toChange), signal).then(
+      (result) => {
+        if (!signal.aborted) setPlan({ signature: sig, sent, result });
+      },
+      (error: unknown) => {
+        if (signal.aborted) return;
+        if (error instanceof ApiError && isProblem(error.problem, "version_conflict")) {
+          onConflict(sent, error);
+          return;
+        }
+        setPlan({ signature: sig, sent, error });
+      },
+    );
+  });
+
+  useEffect(() => {
+    if (!shouldPlan) return;
+    const controller = new AbortController();
+    runPlan(signature, controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [shouldPlan, signature, epoch, planAttempt]);
+
+  const currentPlan = shouldPlan && plan?.signature === signature ? plan : undefined;
+  const checking = shouldPlan && currentPlan === undefined;
+  const planProblems = currentPlan?.result?.problems ?? [];
+  const planWarnings = currentPlan?.result?.warnings ?? [];
+  const planValidation =
+    currentPlan !== undefined && isValidationError(currentPlan.error)
+      ? currentPlan.error
+      : undefined;
+  const planErrorFindings = planValidation?.problem.errors ?? [];
+  const planCheckError =
+    currentPlan?.error !== undefined && planValidation === undefined
+      ? currentPlan.error
+      : undefined;
+
+  const shownFailure = !shouldPlan ? failure : undefined;
+  const activeProblems: { sent: Draft[]; items: Finding[] } =
+    shownFailure?.error instanceof ApiError
+      ? { sent: shownFailure.sent, items: shownFailure.error.problem.errors ?? [] }
+      : planProblems.length > 0
+        ? { sent: currentPlan?.sent ?? list, items: planProblems }
+        : planValidation !== undefined && currentPlan !== undefined
+          ? { sent: currentPlan.sent, items: planErrorFindings }
+          : { sent: list, items: [] };
+
+  const generalFailure =
+    shownFailure?.error instanceof ApiError
+      ? (shownFailure.error.problem.errors ?? []).filter(
+          (e) => findingTarget(e, shownFailure.sent) === undefined,
+        )
       : [];
+  const generalPlanProblems =
+    shownFailure === undefined
+      ? activeProblems.items.filter((e) => findingTarget(e, activeProblems.sent) === undefined)
+      : [];
+  const generalWarnings = planWarnings.filter(
+    (w) => findingTarget(w, currentPlan?.sent ?? list) === undefined,
+  );
+  const blocked = planProblems.length > 0 || planValidation !== undefined;
 
   return (
     <Dialog title="Review pending changes" onClose={onClose} wide>
       <ReviewedServerState />
       {extras.review}
       {!canEdit && list.length > 0 && <OnlyReads what="these changes" />}
-      {failure !== undefined && !hasConflicts(failure) && (
-        <Notice tone="danger" alert title={titleOf(failure)}>
+      {shownFailure !== undefined && !hasConflicts(shownFailure) && (
+        <Notice tone="danger" alert title={titleOf(shownFailure)}>
           <p>
-            <Data sentence value={errorMessage(failure.error)} />
+            <Data sentence value={errorMessage(shownFailure.error)} />
           </p>
-          {general.map((e, i) => (
-            <p key={i}>
-              {e.name !== null && e.type !== null && (
-                <>
-                  <code>
-                    <Data value={e.name} /> {e.type}
-                  </code>
-                  :{" "}
-                </>
-              )}
-              <Data sentence value={e.detail} />
-            </p>
-          ))}
-          {(failure.unsure || mayBeDone(failure.error)) && (
+          <FindingList items={generalFailure} />
+          {(shownFailure.unsure || mayBeDone(shownFailure.error)) && (
             <p>
               Your changes are still here. Save them again: the server refuses what changed after
               you read it, and this page then shows what it has.
             </p>
           )}
+        </Notice>
+      )}
+      {shownFailure === undefined && blocked && (
+        <Notice tone="danger" alert title="The zone would not be valid with these changes">
+          {planValidation !== undefined && planErrorFindings.length === 0 && (
+            <p>
+              <Data sentence value={errorMessage(planValidation)} />
+            </p>
+          )}
+          <FindingList items={generalPlanProblems} />
+        </Notice>
+      )}
+      {planCheckError !== undefined && (
+        <LoadError
+          what="the check"
+          error={planCheckError}
+          onRetry={() => {
+            setPlanAttempt((n) => n + 1);
+          }}
+        />
+      )}
+      {generalWarnings.length > 0 && (
+        <Notice tone="warning" title={generalWarnings.length === 1 ? "Warning" : "Warnings"}>
+          <FindingList items={generalWarnings} />
         </Notice>
       )}
       {failure !== undefined && failure.there > 0 && (
@@ -147,6 +279,12 @@ export function ReviewDialog(props: ReviewDialogProps) {
             {open === 1 ? "One change needs" : `${String(open)} changes need`} a decision. Your
             values are kept.
           </p>
+          {list.length > open && (
+            <p>
+              If other changes in this batch also changed on the server, they will appear when you
+              save again.
+            </p>
+          )}
         </Notice>
       )}
       {list.length === 0 && <p>There are no pending changes.</p>}
@@ -154,7 +292,12 @@ export function ReviewDialog(props: ReviewDialogProps) {
         {list.map((draft) => {
           const key = draftKey(draft);
           const conflict = openConflict(failure, draft);
-          const problems = problemsOf(failure, key);
+          const problems = activeProblems.items.filter(
+            (e) => findingTarget(e, activeProblems.sent) === key,
+          );
+          const warnings = planWarnings.filter(
+            (w) => findingTarget(w, currentPlan?.sent ?? list) === key,
+          );
           const author = conflict?.current?.updated_by ?? null;
           const again = reactivated(draft);
           const label = `${plain(draft.name)} ${draft.type}`;
@@ -171,6 +314,11 @@ export function ReviewDialog(props: ReviewDialogProps) {
               {problems.map((p, i) => (
                 <p key={i} className="field-error">
                   <Data sentence value={p.detail} />
+                </p>
+              ))}
+              {warnings.map((w, i) => (
+                <p key={i} className="row-note">
+                  <Data sentence value={w.detail} />
                 </p>
               ))}
               {again.length > 0 && (
@@ -267,12 +415,16 @@ export function ReviewDialog(props: ReviewDialogProps) {
         })}
       </ul>
       <div className="dialog-actions">
-        {canEdit && <p className="muted">All of them are saved together, or none is.</p>}
+        {canEdit && (
+          <p className="muted" role={checking ? "status" : undefined}>
+            {checking ? "Checking changes…" : "All of them are saved together, or none is."}
+          </p>
+        )}
         <Button onPress={onClose}>Close</Button>
         {canEdit && (
           <Button
             look="primary"
-            isDisabled={list.length === 0 || open > 0}
+            isDisabled={list.length === 0 || open > 0 || blocked}
             isPending={saving}
             onPress={onSave}
           >

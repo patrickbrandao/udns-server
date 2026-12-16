@@ -92,6 +92,7 @@ export async function open(context, url, label, provoked) {
   page.on("requestfailed", (req) => {
     // The page gives up a reading whose answer would be old.
     if (req.method() === "GET" && req.failure()?.errorText === "net::ERR_ABORTED") return;
+    if (provoked?.({ status: () => 0, url: () => req.url(), request: () => req })) return;
     fail(`${label}: request failed: ${req.url()}`);
   });
   page.on("request", (req) => {

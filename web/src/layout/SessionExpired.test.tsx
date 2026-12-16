@@ -45,15 +45,32 @@ describe("a session that ends while records are being saved", () => {
   it.each(["the bar", "the review"])("keeps the changes, saved from %s", async (from) => {
     const { user } = await renderAs("editor", "/zones/example.net?name=www");
     await changeTtl(user, "120");
-    simulation.expireSession();
     if (from === "the review") {
       await user.click(await button("Review"));
-      await user.click(await button("Save 1 change"));
-    } else await user.click(await button("Save changes"));
+      const save = await button("Save 1 change");
+      simulation.expireSession();
+      await user.click(save);
+    } else {
+      simulation.expireSession();
+      await user.click(await button("Save changes"));
+    }
 
     await signInAgain(user);
     const review = await onlyDialog("Review pending changes");
     expect(review.getByText("Nothing was saved")).toBeDefined();
+    expect(review.getByText("TTL 120")).toBeDefined();
+    await user.click(review.getByRole("button", { name: "Save 1 change" }));
+    await screen.findByText("1 change saved.");
+    expect(await ttl()).toBe(120);
+  });
+
+  it("checks the changes again after signing in when the session ended before review", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net?name=www");
+    await changeTtl(user, "120");
+    simulation.expireSession();
+    await user.click(await button("Review"));
+    await signInAgain(user);
+    const review = await onlyDialog("Review pending changes");
     expect(review.getByText("TTL 120")).toBeDefined();
     await user.click(review.getByRole("button", { name: "Save 1 change" }));
     await screen.findByText("1 change saved.");

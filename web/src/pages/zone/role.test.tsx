@@ -204,6 +204,33 @@ describe("who loses the role in the zone", () => {
     expect(review.queryByRole("button", { name: /Save/ })).toBeNull();
   });
 
+  it("removes DNSSEC actions and confirmation button when the administrator role is lost", async () => {
+    setExpectedAccount(undefined);
+    await api.login("admin", simulatedPassword);
+    await api.updateUser(await api.user("editor", signal), { administrator: true });
+    setExpectedAccount("editor");
+    const { user } = await renderAs("editor", "/zones/example.org/dnssec");
+    await user.click(await button("Confirm the DS"));
+    const dialog = await inDialog("Confirm the DS");
+    const confirm = dialog.getByRole("button", { name: "The DS is published" });
+    // Another administrator revokes the administrator role while editor still reads example.org.
+    setExpectedAccount(undefined);
+    await api.login("admin", simulatedPassword);
+    await api.updateUser(await api.user("editor", signal), { administrator: false });
+    await api.login("editor", simulatedPassword);
+    setExpectedAccount("editor");
+    await user.click(confirm);
+    await dialog.findByText("Could not change DNSSEC");
+    await waitFor(() => {
+      expect(dialog.queryByRole("button", { name: "The DS is published" })).toBeNull();
+    });
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Confirm the DS" })).toBeNull();
+    });
+    expect(screen.queryByRole("button", { name: /^(Turn|Change|Confirm|Cancel)/ })).toBeNull();
+  });
+
   it("does not reload the zone in a loop when reading the zone itself gets 403", async () => {
     const { transport } = transportModule;
     let zoneCalls = 0;

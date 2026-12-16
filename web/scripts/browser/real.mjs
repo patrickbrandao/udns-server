@@ -1,11 +1,23 @@
-// The interface that the server delivers, with a real server behind it: who signs in, the
-// accounts, what they reach and their tokens, two administrators in the same account, what is
-// undone while it is being saved, what is saved right after another save or with a session that
-// ended, and who loses the role in a zone. The simulated data has everything else.
-import { checkTabOrder, fail, goTo, inspect, newContext, open, settle } from "./harness.mjs";
+// The interface that the server delivers, with a real server behind it: every F2 screen in its
+// main flow and an error flow (sign-in, password, zones, reverse zones, records with dry-run
+// simulation, DNSSEC, history and restoration, accounts, permissions and tokens), the role matrix
+// of admin/editor/viewer, two administrators in the same account, what is undone while it is being
+// saved, what is saved right after another save or with a session that ended, two tabs, and who
+// loses the role in a zone.
+import {
+  checkTabOrder,
+  controls,
+  fail,
+  goTo,
+  inspect,
+  newContext,
+  open,
+  settle,
+} from "./harness.mjs";
 import { first } from "./server.mjs";
 
 const zone = "example.net";
+const ipv6Reverse = "1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa";
 
 const button = (scope, name) => scope.getByRole("button", { name, exact: true });
 const dialogOf = (page, name) => page.getByRole("dialog", { name, exact: true });
@@ -14,12 +26,19 @@ const dialogOf = (page, name) => page.getByRole("dialog", { name, exact: true })
 const refusals = [
   "401 GET /api/v1/me",
   "401 POST /api/v1/session",
+  "422 PUT /api/v1/me/password",
+  "409 POST /api/v1/zones",
   "409 POST /api/v1/users",
+  "409 POST /api/v1/tokens",
   "404 PUT /api/v1/users/grace/permissions/nothing.example",
   // Somebody else changed it first.
   "412 PATCH /api/v1/users/grace",
   `412 PUT /api/v1/users/grace/permissions/${zone}`,
+  `412 POST /api/v1/zones/${zone}/batches`,
+  `412 POST /api/v1/zones/${zone}/restore`,
+  `412 POST /api/v1/zones/${zone}/dnssec/set-denial`,
   // While the server restarts, and after it, for who had a session.
+  "0 GET /api/v1/status",
   "502 GET /api/v1/status",
   "401 GET /api/v1/status",
   "401 PUT /api/v1/me/password",
@@ -49,9 +68,18 @@ async function signIn(page, username, password) {
 }
 
 /** The first page of an account whose password somebody else chose. */
-async function changePassword(page, current, next) {
+async function changePassword(page, current, next, { checkError = false, check } = {}) {
   await page.getByRole("heading", { level: 1, name: "Change password" }).waitFor();
   await page.getByLabel("Current password").fill(current);
+  if (checkError) {
+    await page
+      .getByLabel("New password", { exact: true })
+      .fill(`${first.username}-too-predictable`);
+    await page.getByLabel("Repeat the new password").fill(`${first.username}-too-predictable`);
+    await button(page, "Change password").click();
+    await page.getByText(/must not contain the user name/i).waitFor();
+    await check(page, "password refused");
+  }
   await page.getByLabel("New password", { exact: true }).fill(next);
   await page.getByLabel("Repeat the new password").fill(next);
   await button(page, "Change password").click();
@@ -113,22 +141,114 @@ async function elsewhere(base, username, password) {
 /** The limit is of requests in a second, and nobody is as fast as this test. */
 const rest = (page) => page.waitForTimeout(1000);
 
-/** Creates the zone. Its own screens have another test. */
-async function createZone(ask) {
+/** Zones, new zone, reverse zone, settings (delete) and absence of F3/F4 menus. */
+async function zonesAndReverse({ page, ask, check, label }) {
+  // F3 and F4 screens must not appear in the main menu of the product build.
+  for (const hidden of ["Servers", "Logs"]) {
+    if (await page.getByRole("link", { name: hidden, exact: true }).isVisible()) {
+      fail(`${label}: main menu shows "${hidden}", whose API is not in F2`);
+    }
+  }
+  await rest(page);
+  await page.getByRole("link", { name: "New zone", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "New zone", exact: true }).waitFor();
+  await page.getByLabel("Zone name").fill(zone);
+  await page.getByLabel("Name servers").fill("ns1.invalid.");
+  await page.getByLabel("Contact").fill("hostmaster@invalid");
+  await button(page, "Create zone").click();
+  await page.getByRole("heading", { level: 1, name: `${zone} Records`, exact: true }).waitFor();
+  await settle(page);
+  // F3 TSIG keys tab must not appear in the product build.
+  if (await page.getByRole("link", { name: "TSIG keys", exact: true }).isVisible()) {
+    fail(`${label}: zone tabs show "TSIG keys", whose API is not in F2`);
+  }
+  await check(page, "new zone created");
+
+  // Error flow on New zone: duplicate zone.
+  await goTo(page, "/zones/new", "New zone");
+  await page.getByLabel("Zone name").fill(zone);
+  await page.getByLabel("Name servers").fill("ns1.invalid.");
+  await page.getByLabel("Contact").fill("hostmaster@invalid");
+  await button(page, "Create zone").click();
+  await page.getByText(/already exists/i).waitFor();
+  await check(page, "zone that exists");
+
+  // Create a disposable zone and delete it through Settings (main + error flow).
+  await page.getByLabel("Zone name").fill("temp.example");
+  await button(page, "Create zone").click();
+  await page
+    .getByRole("heading", { level: 1, name: "temp.example Records", exact: true })
+    .waitFor();
+  await settle(page);
+  await page.getByRole("link", { name: "Settings", exact: true }).click();
+  await page
+    .getByRole("heading", { level: 1, name: "temp.example Settings", exact: true })
+    .waitFor();
+  await settle(page);
+  if (await button(page, "Turn query logging on").isVisible()) {
+    fail(`${label}: settings shows query logging, whose API is not in F2`);
+  }
+  await button(page, "Delete zone…").click();
+  const del = dialogOf(page, "Delete zone");
+  await del.getByLabel("Type temp.example to confirm").fill("wrong");
+  await button(del, "Delete zone").click();
+  await del.getByText("Type temp.example exactly to continue.").waitFor();
+  await check(page, "delete zone with wrong name");
+  await del.getByLabel("Type temp.example to confirm").fill("temp.example");
+  await button(del, "Delete zone").click();
+  await page.getByRole("heading", { level: 1, name: "Zones", exact: true }).waitFor();
+  await settle(page);
+
+  // Reverse zones: error (invalid CIDR), partial existing (409 -> create only the other), classless /25, IPv6.
+  await rest(page);
   await ask("POST", "/zones", {
-    names: [zone],
+    names: ["0.18.198.in-addr.arpa"],
     nameservers: ["ns1.invalid."],
     contact: "hostmaster.invalid.",
   });
-}
+  await page.getByRole("link", { name: "New reverse zone", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "New reverse zone", exact: true }).waitFor();
+  const block = page.getByLabel("Block of addresses");
+  await page.getByLabel("Name servers").fill("ns1.invalid.");
+  await page.getByLabel("Contact").fill("hostmaster@invalid");
+  await block.fill("2001:db8::1/32");
+  await button(page, "Create zone").click();
+  await page.getByText(/is not the first address/).waitFor();
+  await check(page, "invalid reverse block");
 
-/** The status of the answer to a client with this token. */
-async function askWith(base, token) {
-  const response = await fetch(`${base}/api/v1/status`, {
-    headers: { Authorization: `Bearer ${token}` },
+  await block.fill("198.18.0.0/23");
+  await button(page, "Create 2 zones").click();
+  await page.getByText("No zone was created").waitFor();
+  await page.getByText(/Already there/).waitFor();
+  await check(page, "reverse block partly exists");
+  await button(page, "Create only the other zone").click();
+  await page.getByRole("heading", { level: 1, name: "Zones", exact: true }).waitFor();
+  await settle(page);
+
+  await rest(page);
+  await goTo(page, "/zones/new-reverse", "New reverse zone");
+  await page.getByLabel("Name servers").fill("ns1.invalid.");
+  await page.getByLabel("Contact").fill("hostmaster@invalid");
+  await page.getByLabel("Block of addresses").fill("198.51.100.128/25");
+  await page.getByText("This block is smaller than /24").waitFor();
+  await check(page, "classless reverse zone");
+  await button(page, "Create zone").click();
+  await page
+    .getByRole("heading", { level: 1, name: "128/25.100.51.198.in-addr.arpa Records", exact: true })
+    .waitFor();
+  await settle(page);
+
+  await ask("POST", "/zones", {
+    names: [ipv6Reverse],
+    nameservers: ["ns1.invalid."],
+    contact: "hostmaster.invalid.",
   });
-  await response.arrayBuffer();
-  return response.status;
+  await goTo(page, "/zones", "Zones");
+  await page.getByLabel("Find a zone").fill(zone);
+  await page.waitForURL(/\?search=example\.net/);
+  await settle(page);
+  await page.getByRole("link", { name: zone, exact: true }).waitFor();
+  await check(page, "zones search");
 }
 
 /** Everything that the administrator does, until somebody else has an account. */
@@ -139,11 +259,12 @@ async function administrator({ context, base, check, label, mine, temporary }) {
   await page.getByRole("alert").waitFor();
   await check(page, "sign-in refused");
   await signIn(page, first.username, first.password);
-  await changePassword(page, first.password, mine);
+  await changePassword(page, first.password, mine, { checkError: true, check });
   await checkKept(context, page, [mine, first.password], label);
 
   const ask = await elsewhere(base, first.username, mine);
-  await createZone(ask);
+  await zonesAndReverse({ page, ask, check, label });
+  await rest(page);
   await goTo(page, "/users", "Accounts");
   await button(page, "New account").click();
   const form = dialogOf(page, "New account");
@@ -276,13 +397,196 @@ async function readWww(ask) {
   return `${items[0].ttl} ${items[0].records.join()}`;
 }
 
-/** Only the TTL, right after the address was saved: the row and the form have the new address. */
-async function oneSaveAfterAnother({ page, ask, label }) {
+/** The status of the answer to a client with this token. */
+async function askWith(base, token) {
+  const response = await fetch(`${base}/api/v1/status`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  await response.arrayBuffer();
+  return response.status;
+}
+
+/** Records screen: add via UI, review dry-run (valid + invalid), conflict resolution. */
+async function recordsAndDryRun({ page, ask, check, label }) {
+  await rest(page);
+  await goTo(page, `/zones/${zone}`, `${zone} Records`);
+  await button(page, "Add record set").click();
+  let form = dialogOf(page, "New record set");
+  await form.getByLabel("Name").fill("www");
+  await form.getByLabel("TTL").fill("300");
+  await form.getByLabel("IPv4 address").fill("192.0.2.1");
+  await button(form, "Add to pending changes").click();
+  await form.waitFor({ state: "detached" });
+
+  await button(page, "Review").click();
+  let review = dialogOf(page, "Review pending changes");
+  await review.getByText("All of them are saved together, or none is.").waitFor();
+  await check(page, "review dry-run valid");
+  await button(review, "Save 1 change").click();
+  await review.waitFor({ state: "detached" });
+  await page.getByText("1 change saved.").waitFor();
+
+  // Dry-run error flow: CNAME at www conflicts with existing A at www.
+  await rest(page);
+  await button(page, "Add record set").click();
+  form = dialogOf(page, "New record set");
+  await form.getByLabel("Name").fill("www");
+  await form.getByLabel("Type", { exact: true }).selectOption("CNAME");
+  await form.getByLabel("Target").fill("other.invalid.");
+  await button(form, "Add to pending changes").click();
+  await form.waitFor({ state: "detached" });
+
+  await button(page, "Review").click();
+  review = dialogOf(page, "Review pending changes");
+  await review.getByText("The zone would not be valid with these changes").waitFor();
+  if (await button(review, "Save 1 change").isEnabled()) {
+    fail(`${label}: Save is enabled despite dry-run zone problems`);
+  }
+  await check(page, "review dry-run invalid");
+  await button(review, "Undo the change to www CNAME").click();
+  await button(review, "Close").click();
+  await review.waitFor({ state: "detached" });
+
+  // Conflict resolution on real server (412).
+  await rest(page);
+  await edit(page, "www A", "TTL", "500");
+  const { items } = await ask("GET", `/zones/${zone}/rrsets?search=www&type=A`);
   await ask("POST", `/zones/${zone}/batches`, {
     changes: [
-      { op: "put", name: "www", type: "A", version: null, ttl: 300, records: ["192.0.2.1"] },
+      {
+        op: "put",
+        name: "www",
+        type: "A",
+        version: items[0].version,
+        ttl: 600,
+        records: items[0].records,
+      },
     ],
   });
+  await button(page, "Save changes").click();
+  review = dialogOf(page, "Review pending changes");
+  await review.getByText("One change needs a decision. Your values are kept.").waitFor();
+  await check(page, "records version conflict");
+  await button(review, "Use your value of www A").click();
+  await button(review, "Save 1 change").click();
+  await review.waitFor({ state: "detached" });
+  await page.getByText("1 change saved.").waitFor();
+}
+
+/** DNSSEC screen: ip6.arpa warning, enable (wait before DS), conflict, disable and cancel. */
+async function dnssecFlow({ page, ask, check, label }) {
+  await rest(page);
+  await goTo(page, `/zones/${ipv6Reverse}/dnssec`, `${ipv6Reverse} DNSSEC`);
+  await page.getByText(/NSEC3 takes many times the memory of NSEC/).waitFor();
+  await check(page, "DNSSEC ip6.arpa warning");
+
+  await rest(page);
+  await goTo(page, `/zones/${zone}/dnssec`, `${zone} DNSSEC`);
+  await page.getByText("This zone is not signed").waitFor();
+  await button(page, "Turn DNSSEC on").click();
+  await button(dialogOf(page, "Turn DNSSEC on"), "Sign the zone").click();
+  await page.getByText("Signed, waiting before showing the DS").waitFor();
+  await page.getByText(/The DS will appear after/).waitFor();
+  if (await button(page, "Confirm the DS").isVisible()) {
+    fail(`${label}: Confirm the DS is shown before the waiting period ends`);
+  }
+  await check(page, "DNSSEC waiting before DS");
+
+  // Error flow: stale version (412) when another admin changes denial first.
+  await rest(page);
+  await button(page, "Change the proof of nonexistence").click();
+  const dialog = dialogOf(page, "Change the proof of nonexistence");
+  const current = await ask("GET", `/zones/${zone}/dnssec`);
+  await ask("POST", `/zones/${zone}/dnssec/set-denial`, { denial: "nsec" }, current.version);
+  await button(dialog, "Change").click();
+  await dialog.getByText("Could not change DNSSEC").waitFor();
+  await check(page, "DNSSEC version conflict");
+  await button(dialog, "Cancel").click();
+  await page.getByText(/does not exist: NSEC\./).waitFor();
+
+  // Disable and cancel.
+  await rest(page);
+  await button(page, "Turn DNSSEC off").click();
+  await button(dialogOf(page, "Turn DNSSEC off"), "Start turning off").click();
+  await page.getByText("Turning DNSSEC off").waitFor();
+  await check(page, "DNSSEC disabling");
+  await button(page, "Keep DNSSEC on").click();
+  await button(dialogOf(page, "Keep DNSSEC on"), "Keep it on").click();
+  await page.getByText("Signed, waiting before showing the DS").waitFor();
+}
+
+/** History and restoration: invalid dry-run, conflict + compare again, restore and compare with now. */
+async function historyAndRestore({ page, ask, check, label }) {
+  await rest(page);
+  await goTo(page, `/zones/${zone}/history`, `${zone} History`);
+  await page.getByText("via web interface, on ns1").first().waitFor();
+
+  // Error flow 1: undoing the creation batch fails dry-run validation (cannot delete SOA/NS).
+  await page
+    .getByRole("button", { name: /^Undo this batch/ })
+    .last()
+    .click();
+  const undo = dialogOf(page, "Undo a batch");
+  await undo.getByText("The zone would not be valid with these values").waitFor();
+  const blocked = undo.getByRole("button", { name: /^Restore \d+ sets?$/ });
+  if (await blocked.isEnabled()) fail(`${label}: invalid restoration is enabled`);
+  await check(page, "restore dry-run invalid");
+  await button(undo, "Cancel").click();
+  await undo.waitFor({ state: "detached" });
+
+  // Main flow + Error flow 2 (412 conflict): restore previous www A, recover with Compare again.
+  await rest(page);
+  await page.getByLabel("Changes to the name").fill("www");
+  await page.waitForURL(/\?name=www/);
+  await settle(page);
+  const show = page.getByRole("button", { name: /^Show \d+ change/ }).first();
+  await show.waitFor();
+  await show.click();
+  await page
+    .getByRole("button", { name: /^Restore the previous value of www A/ })
+    .first()
+    .click();
+  const restore = dialogOf(page, "Restore a record set");
+  await button(restore, "Restore 1 set").waitFor();
+
+  // Another person edits www A while the dialog is open -> 412 -> Compare again -> restore succeeds.
+  const { items } = await ask("GET", `/zones/${zone}/rrsets?search=www&type=A`);
+  await ask("POST", `/zones/${zone}/batches`, {
+    changes: [
+      {
+        op: "put",
+        name: "www",
+        type: "A",
+        version: items[0].version,
+        ttl: 777,
+        records: items[0].records,
+      },
+    ],
+  });
+  await button(restore, "Restore 1 set").click();
+  await restore.getByText("Nothing was restored").waitFor();
+  await check(page, "restore version conflict");
+  await button(restore, "Compare again").click();
+  await restore.getByText("TTL 777").waitFor();
+  await button(restore, "Restore 1 set").click();
+  await page.getByText("Restored as a new change.").waitFor();
+
+  // Compare with now on an earlier batch.
+  await page.getByLabel("Changes to the name").fill("");
+  await page.waitForURL((url) => !url.searchParams.has("name"));
+  await settle(page);
+  await page
+    .getByRole("button", { name: /^Compare with now/ })
+    .first()
+    .click();
+  const compare = dialogOf(page, "Compare with now");
+  await compare.locator(".loading").waitFor({ state: "detached" });
+  await check(page, "history compare with now");
+  await button(compare, "Cancel").click();
+}
+
+/** Only the TTL, right after the address was saved: the row and the form have the new address. */
+async function oneSaveAfterAnother({ page, ask, label }) {
   const pending = page.getByRole("region", { name: "Pending changes" });
   const lists = /\/rrsets(\?|$)/;
   let number = 1;
@@ -346,12 +650,16 @@ async function savedWithoutSession({ context, base, page, ask, check, label, min
       await route.continue().catch(() => undefined);
     };
     await page.route("**/api/v1/status", hold);
-    await endSession(base, context);
     const review = dialogOf(page, "Review pending changes");
     if (from === "review") {
       await button(page, "Review").click();
+      await review.getByText("All of them are saved together, or none is.").waitFor();
+      await endSession(base, context);
       await button(review, "Save 1 change").click();
-    } else await button(page, "Save changes").click();
+    } else {
+      await endSession(base, context);
+      await button(page, "Save changes").click();
+    }
     await dialogOf(page, "Your session has ended").waitFor();
     if (await review.isVisible()) fail(`${label}, ${from}: two windows at the same time`);
     await check(page, `session that ended in a save from the ${from}`);
@@ -458,6 +766,18 @@ async function newcomer({ context, base, product, check, label, mine, temporary 
   if ((await page.content()).includes(token)) fail(`${label}: the token is still on the page`);
   await checkKept(context, page, [mine, temporary, token], label);
 
+  // Error flow on account tokens: duplicate token name (409).
+  await button(page, "New token").click();
+  const dup = dialogOf(page, "New API token");
+  await dup.getByLabel("Name", { exact: true }).fill("lego");
+  await dup.getByLabel("Zone names").fill(zone);
+  await button(dup, "Create token").click();
+  await dup.locator(".field-error").waitFor();
+  await check(page, "duplicate token name");
+  await button(dup, "Cancel").click();
+  const discard = dialogOf(page, "Discard what was not saved?");
+  await button(discard, "Discard").click();
+
   await button(page, "Revoke lego").click();
   await button(dialogOf(page, "Revoke token"), "Revoke token").click();
   await page.getByText("Token lego revoked.").waitFor();
@@ -468,6 +788,78 @@ async function newcomer({ context, base, product, check, label, mine, temporary 
   await goTo(page, "/users", "Page not found");
   await goTo(page, "/account", "Your account");
   return page;
+}
+
+/** Verifies editor and viewer only see actions the real API contract allows (specs/010). */
+async function roleMatrixReal({ page, base, check, label }, { mine }) {
+  const ask = await elsewhere(base, first.username, mine);
+  const path = `/users/grace/permissions/${zone}`;
+  const version = async () => {
+    const { items } = await ask("GET", "/users/grace/permissions");
+    return items.find((each) => each.zone.startsWith(zone))?.version;
+  };
+  const mustHide = async (what, patterns) => {
+    const shown = await controls(page);
+    for (const pattern of patterns) {
+      const hit = shown.find((name) => pattern.test(name));
+      if (hit !== undefined) fail(`${label} (${what}): shows forbidden control "${hit}"`);
+    }
+  };
+
+  // Editor in example.net: can edit records and restore, cannot administer zones/DNSSEC/users.
+  await rest(page);
+  await goTo(page, "/zones", "Zones");
+  await mustHide("editor on /zones", [/^(Accounts|Servers|Logs|New zone|New reverse zone)$/]);
+  await goTo(page, `/zones/${zone}`, `${zone} Records`);
+  await mustHide("editor on records", [/^(Settings|TSIG keys)$/]);
+  if (!(await button(page, "Add record set").isVisible())) {
+    fail(`${label} (editor on records): missing Add record set`);
+  }
+  await goTo(page, `/zones/${zone}/dnssec`, `${zone} DNSSEC`);
+  await mustHide("editor on DNSSEC", [
+    /^(Turn DNSSEC|Confirm |Change the |Cancel the key|Keep DNSSEC|Settings|TSIG keys)/,
+  ]);
+  await check(page, "editor on DNSSEC");
+  await goTo(page, `/zones/${zone}/history`, `${zone} History`);
+  if ((await page.getByRole("button", { name: /^Undo this batch/ }).count()) === 0) {
+    fail(`${label} (editor on history): missing Undo this batch`);
+  }
+  for (const denied of ["/users", "/zones/new", "/zones/new-reverse", `/zones/${zone}/settings`]) {
+    await goTo(page, denied, "Page not found");
+  }
+
+  // Viewer in example.net: read-only everywhere, no edit/restore/admin actions.
+  await rest(page);
+  await ask("PUT", path, { role: "viewer" }, await version());
+  await goTo(page, "/zones", "Zones");
+  await goTo(page, `/zones/${zone}`, `${zone} Records`);
+  await mustHide("viewer on records", [
+    /^(Add record set|Edit |Delete |Select |Save |Settings|TSIG keys)/,
+  ]);
+  await check(page, "viewer on records");
+  await goTo(page, `/zones/${zone}/dnssec`, `${zone} DNSSEC`);
+  await mustHide("viewer on DNSSEC", [
+    /^(Turn DNSSEC|Confirm |Change the |Cancel the key|Keep DNSSEC|Settings|TSIG keys)/,
+  ]);
+  await goTo(page, `/zones/${zone}/history`, `${zone} History`);
+  await mustHide("viewer on history", [/^(Undo this batch|Compare with now|Restore )/]);
+  await check(page, "viewer on history");
+  await goTo(page, `/zones/${zone}/settings`, "Page not found");
+
+  // Viewer token creation only offers the viewer role.
+  await goTo(page, "/account", "Your account");
+  await button(page, "New token").click();
+  const tokenDialog = dialogOf(page, "New API token");
+  const roles = await tokenDialog.getByLabel("Role").locator("option").allInnerTexts();
+  if (roles.length !== 1 || !roles[0].startsWith("Viewer")) {
+    fail(`${label} (viewer token roles): offered ${JSON.stringify(roles)}`);
+  }
+  await button(tokenDialog, "Cancel").click();
+  await tokenDialog.waitFor({ state: "detached" });
+
+  // Restore editor role for the next flows.
+  await ask("PUT", path, { role: "editor" }, await version());
+  await goTo(page, "/account", "Your account");
 }
 
 /** Signs in again where the session ended, without leaving the page. */
@@ -632,10 +1024,14 @@ export async function realFlow(browser, prepared, theme, width) {
   try {
     Object.assign(admin, await administrator(admin));
     await twoAdministrators(admin);
+    await recordsAndDryRun(admin);
     await undoneWhileSaving(admin);
     await oneSaveAfterAnother(admin);
     await savedWithoutSession(admin);
+    await dnssecFlow(admin);
+    await historyAndRestore(admin);
     other.page = await newcomer(other);
+    await roleMatrixReal(other, admin);
     await twoTabs({
       browser,
       theme,

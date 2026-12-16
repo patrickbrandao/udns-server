@@ -1,6 +1,6 @@
 import { untrusted, type Untrusted } from "../untrusted";
 import codes from "./problem-codes.json";
-import { isNumber, isObject, isRRset, isString, isText } from "./shapes";
+import { isInstant, isNumber, isObject, isRRset, isString, isText } from "./shapes";
 import type { Conflict, Finding, Problem } from "./types";
 
 /*
@@ -106,6 +106,9 @@ export function readProblem(body: unknown, status: number): Problem | undefined 
     ...(Array.isArray(errors) ? { errors: readItems(errors) } : {}),
     ...(Array.isArray(conflicts) ? { conflicts: conflicts.flatMap(readConflict) } : {}),
     ...(isObject(body.current) ? { current: body.current } : {}),
+    ...(body.available_at === null || isInstant(body.available_at)
+      ? { available_at: body.available_at }
+      : {}),
   };
 }
 

@@ -1,9 +1,12 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
+import { api } from "./api/client";
 import { ExtrasContext } from "./layout/extras";
 import { simulatedExtras } from "./mock/extras";
+import { simulatedPassword } from "./mock/state";
 import { ErrorPage } from "./pages/ErrorPage";
+import { routes } from "./routes";
 import { renderAs, renderAt } from "./test/render";
 
 describe("layout", () => {
@@ -51,6 +54,30 @@ describe("layout", () => {
     await waitFor(() => {
       expect(document.activeElement).toBe(heading);
     });
+  });
+
+  it("hides F3 and F4 screens from menus in the product build", async () => {
+    await api.login("admin", simulatedPassword);
+    const router = createMemoryRouter(routes, { initialEntries: ["/zones/example.net/settings"] });
+    render(
+      <ExtrasContext value={{}}>
+        <RouterProvider router={router} />
+      </ExtrasContext>,
+    );
+    await screen.findByRole("heading", { level: 1, name: "example.net Settings" });
+    const mainNav = screen.getByRole("navigation", { name: "Main" });
+    expect(mainNav.textContent).toContain("Zones");
+    expect(mainNav.textContent).toContain("Accounts");
+    expect(screen.queryByRole("link", { name: "Servers" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Logs" })).toBeNull();
+    const zoneNav = screen.getByRole("navigation", { name: "Zone sections" });
+    expect(zoneNav.textContent).toContain("Records");
+    expect(zoneNav.textContent).toContain("DNSSEC");
+    expect(zoneNav.textContent).toContain("History");
+    expect(zoneNav.textContent).toContain("Settings");
+    expect(screen.queryByRole("link", { name: "TSIG keys" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Delete zone…" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: /query logging/i })).toBeNull();
   });
 
   it("hides from other accounts the pages of administrators", async () => {

@@ -19,6 +19,7 @@ export function LoginPage() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [missing, setMissing] = useState(false);
+  const insecure = !window.isSecureContext;
   const signIn = useAction(async () => {
     setAccount(await api.login(username, password));
   });
@@ -35,12 +36,21 @@ export function LoginPage() {
   return (
     <main id="main" tabIndex={-1} className="site-main site-main-narrow">
       <Page title="Sign in">
+        {insecure && (
+          <Notice tone="danger" title="This connection is not encrypted">
+            <p>
+              Sign-in is refused over HTTP, because the password would cross the network in the
+              open. Open this interface over HTTPS.
+            </p>
+          </Notice>
+        )}
         {error !== undefined && <LoadError what="your account" error={error} onRetry={retry} />}
         <form
           className="stack"
           noValidate
           onSubmit={(e) => {
             e.preventDefault();
+            if (insecure) return;
             const empty = username.trim() === "" || password === "";
             setMissing(empty);
             if (!empty) signIn.run();
@@ -79,7 +89,7 @@ export function LoginPage() {
             </Notice>
           )}
           <div>
-            <Button type="submit" look="primary" isPending={signIn.pending}>
+            <Button type="submit" look="primary" isDisabled={insecure} isPending={signIn.pending}>
               Sign in
             </Button>
           </div>

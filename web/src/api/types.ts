@@ -37,4 +37,6 @@ export interface Problem {
   conflicts?: Conflict[];
   /** 412 on anything else: the item as it is now. Nobody looked at it: see `currentUser`. */
   current?: unknown;
+  /** 409 `dnssec_waiting`: when the action applies, or null while the wait has not begun. */
+  available_at?: string | null;
 }

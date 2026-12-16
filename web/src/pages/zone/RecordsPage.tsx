@@ -360,6 +360,7 @@ export function RecordsPage() {
       )}
       {reviewing && !editing && (
         <ReviewDialog
+          zoneName={zone.name}
           drafts={drafts}
           saving={drafts.saving}
           canEdit={canEdit}
@@ -367,6 +368,11 @@ export function RecordsPage() {
             setEditing({ draft });
           }}
           onSave={startSave}
+          onConflict={(sent, error) => {
+            drafts.fail(sent, error);
+            pages.reload();
+            reload();
+          }}
           onClose={() => {
             setReviewing(false);
           }}

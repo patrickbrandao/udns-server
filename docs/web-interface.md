@@ -6,10 +6,11 @@ the public API under `/api/v1`. It loads nothing from third parties: no fonts, C
 The light and dark themes follow the preference of the operating system. Times appear in the time zone of the browser,
 with UTC beside them.
 
-> **Part of the interface waits for its routes.** The interface talks to the API of the server that it came from.
-> Signing in, the password, accounts, permissions, API tokens and the state of the server work, and are tested with a
-> real server. The other screens ask for their part of the API too: one that this version of the server does not have
-> yet says that it could not load.
+> **Screens waiting for F3 and F4 routes.** Signing in, password changes, zones, reverse zones, records (with dry-run
+> validation before saving), DNSSEC, history and restoration, accounts, permissions, API tokens and the state of the
+> server all talk to the real API and are tested against a real server. The screens whose API arrives in F3 and F4
+> (TSIG keys, servers, query logging, debug mode, audit and access logs) are hidden from the menus until their routes
+> exist, and remain visible in `npm run dev` with simulated data.
 
 ## Opening it
 
@@ -23,10 +24,12 @@ listening](api.md#where-it-listens):
 | Ports redirected, as Docker does | the port of the host that leads to `https.listen` (2443 in the image) |
 | Behind a reverse proxy | the one of the proxy, over HTTPS |
 
-Over HTTP the page opens, and **the sign-in is refused**. A password that was typed there has already crossed the network
-in the open: change it. The only exception is a browser in the machine of the server itself, at `http://127.0.0.1/`; a
-port published by Docker is not one, since the server sees the address of the Docker network. The server never sends a
-browser from HTTP to HTTPS: it does not know at which port, or through which proxy, its HTTPS is seen.
+Over HTTP to another machine the page opens, and **the sign-in screen warns and refuses to send the password** when the
+browser is not in a secure context (`window.isSecureContext` is false). The server also refuses unencrypted sign-in
+requests as a second barrier. The only exception is a browser on the machine of the server itself, at
+`http://127.0.0.1/`; a port published by Docker is not one, since the server sees the address of the Docker network.
+The server never sends a browser from HTTP to HTTPS: it does not know at which port, or through which proxy, its HTTPS
+is seen.
 
 No configuration turns off only the interface. An empty `http.listen` or `https.listen` turns off that service, with the
 API in it.
@@ -170,10 +173,12 @@ anything else: what was not saved is lost, and the page says what it was.
 ### Changing records
 
 Changes wait on the screen, marked in the list, until you press **Save changes**. All of them are saved as one batch, or
-none is. If somebody changed the same records after you read them, nothing is saved and each conflict shows your value
-beside the current one: keep the current value, use yours or edit it. The pending changes of a zone stay while you move
-between its sections. What you change while a save is in progress waits for the next one, and starts from what was
-saved.
+none is. Opening **Review** simulates the batch on the server (`dry_run=true`) before saving, showing validation
+problems and warnings beside each change and disabling **Save** while problems exist. If somebody changed the same
+records after you read them, nothing is saved and each conflict shows your value beside the current one: keep the
+current value, use yours or edit it (if a large batch has many conflicts, the first ones appear and saving again
+checks the rest). The pending changes of a zone stay while you move between its sections. What you change while a save
+is in progress waits for the next one, and starts from what was saved.
 
 Going back while a save is in progress does not stop it, whether you undo the change, discard everything or type the
 earlier value again. The bar says **Undone while it was being saved**. If the save works, the way back waits as one
@@ -233,13 +238,16 @@ It serves the interface with the real Go handler, through the small program in `
 checked by `make check` like the rest of the code and is not part of the `udns-server` binary.
 
 Part of it tries the interface that the server delivers (`web/scripts/browser/real.mjs`). It compiles `udns-server` and
-starts it on a free port of `127.0.0.1`, with a data folder of its own that is deleted at the end: the first access, an
-account with a permission in a zone, two administrators who change that account at the same time, changes of records
-undone while they are being saved, a change made right after another save, before the list is read again, a session that
-ends in the middle of a save, two tabs where another account signs in while a tab loads or loses its login answer,
-somebody who loses the role in the zone with changes pending, a token that is created, used
-and revoked, the end of a session, also before the first password is chosen, and a session whose time is over. It also
-checks that the session is in a cookie that no script reads, and that nothing else stays in the browser.
+starts the binary directly on a free port of `127.0.0.1` (delivering the embedded `web/dist/` interface and the API
+together), with a data folder of its own that is deleted at the end: every F2 screen in its main flow and an error
+flow (first access and password change, zones and deletion, reverse zones including partial overlap and classless
+blocks, records with dry-run validation and version conflicts, DNSSEC including `ip6.arpa` warnings, history and
+restoration, accounts, permissions and API tokens), the role matrix for administrators, editors and viewers, two
+administrators changing the same account, changes undone while being saved, a change made right after another save
+before the list is read again, a session that ends in the middle of a save, two tabs where another account signs in
+while a tab loads or loses its login answer, somebody who loses the role in the zone with changes pending, a session
+ended by a restart and a session whose time is over. It also checks that F3/F4 screens are hidden from the menus, that
+the session is in a cookie that no script reads, and that nothing else stays in the browser.
 
 The rest tries every screen with simulated data, which is another build, in `web/node_modules/.cache/simulated`.
 It opens every address of `web/src/routes.tsx` as an administrator, an editor, a reader and an editor in a zone that

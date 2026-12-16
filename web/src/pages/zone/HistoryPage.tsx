@@ -105,12 +105,29 @@ function BatchItem({ batch, newest, onRestore }: BatchItemProps) {
           <Time value={batch.time} />
         </h2>
         <p>
-          <strong>
-            <Data value={batch.author} />
-          </strong>{" "}
-          <span className="muted">
-            via {origins[batch.origin]}, on <Data value={batch.server} />
-          </span>
+          {raw(batch.author) === raw("") ? (
+            batch.origin === "server" ? (
+              <>
+                <strong>The server</strong>{" "}
+                <span className="muted">
+                  on <Data value={batch.server} />
+                </span>
+              </>
+            ) : (
+              <span className="muted">
+                via {origins[batch.origin]}, on <Data value={batch.server} />
+              </span>
+            )
+          ) : (
+            <>
+              <strong>
+                <Data value={batch.author} />
+              </strong>{" "}
+              <span className="muted">
+                via {origins[batch.origin]}, on <Data value={batch.server} />
+              </span>
+            </>
+          )}
         </p>
         <p className="code">
           {batch.changes.slice(0, 3).map((c, i) => (

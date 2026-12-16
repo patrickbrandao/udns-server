@@ -8,6 +8,7 @@ import { ActionError } from "../ui/Async";
 import { Button } from "../ui/Button";
 import { Data } from "../ui/Data";
 import { Dialog } from "../ui/Dialog";
+import { Notice } from "../ui/Notice";
 import { TextField } from "../ui/fields";
 import { useNotify } from "../ui/notifications";
 import { useUnsavedRegistry } from "../ui/unsaved";
@@ -19,6 +20,7 @@ export function SessionExpired({ account }: { account: Account }) {
   const { guardAll, list } = useUnsavedRegistry();
   const notify = useNotify();
   const [password, setPassword] = useState("");
+  const insecure = !window.isSecureContext;
   const signIn = useAction(async () => {
     const next = await api.login(raw(account.username), password);
     // An administrator gave the account another password: until it is changed, the only page is the
@@ -34,9 +36,17 @@ export function SessionExpired({ account }: { account: Account }) {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          signIn.run();
+          if (!insecure) signIn.run();
         }}
       >
+        {insecure && (
+          <Notice tone="danger" title="This connection is not encrypted">
+            <p>
+              Sign-in is refused over HTTP, because the password would cross the network in the
+              open. Open this interface over HTTPS.
+            </p>
+          </Notice>
+        )}
         <p>
           Sessions end after 30 minutes without use, always 24 hours after the sign-in, and when
           another account signs in in this browser. Sign in again as{" "}
@@ -66,7 +76,7 @@ export function SessionExpired({ account }: { account: Account }) {
           >
             Use another account
           </Button>
-          <Button type="submit" look="primary" isPending={signIn.pending}>
+          <Button type="submit" look="primary" isDisabled={insecure} isPending={signIn.pending}>
             Sign in
           </Button>
         </div>

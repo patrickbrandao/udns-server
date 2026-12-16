@@ -51,6 +51,10 @@ vi.stubGlobal(
 setTransport(checked(simulatedTransport));
 
 beforeEach(() => {
+  // jsdom leaves isSecureContext false on its default address, whereas localhost is secure in browsers.
+  if (typeof window !== "undefined") {
+    Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
+  }
   setExpectedAccount(undefined);
   simulation.reset({ latency: 0 });
 });
