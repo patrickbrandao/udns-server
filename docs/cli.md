@@ -23,6 +23,7 @@ Run `udns-server help` for the list of commands, and `udns-server <command> -h` 
 | `config check` | validates the configuration and shows it, without secrets |
 | `group secret` | generates a new group secret |
 | `healthcheck` | exits with 0 if the running server is ready |
+| `licenses` | shows third-party licenses and notices |
 | `version` | shows version, commit and platform |
 
 Options accept one or two dashes: `--json` and `-json` are the same. Commands that read the configuration take
@@ -367,6 +368,15 @@ with the fields `ready`, `url`, `status` (the HTTP status, or 0 without an answe
 ```json
 {"ready":true,"url":"http://127.0.0.1:2055/readyz","status":200,"error":""}
 ```
+
+## licenses
+
+```text
+udns-server licenses
+```
+
+Prints the Apache License 2.0 of `udns-server` and the third-party license notices for every Go package, embedded data
+file and web interface module linked into this binary. The same notices are included in the Docker image at `/LICENSES`.
 
 ## version
 

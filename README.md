@@ -55,3 +55,7 @@ Specifications are written in Portuguese.
 ## License
 
 [Apache License 2.0](LICENSE)
+
+The binary and the Docker image include the license of `udns-server` and the third-party notices for every Go package,
+embedded data file and web interface module that enters the build: run `udns-server licenses` or read `/LICENSES` inside
+the image.

@@ -91,10 +91,12 @@ RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
     && mkdir /tmp/out/data
 
 # --- Runtime ---------------------------------------------------------------------------
-# No shell, no package manager, no libraries: the static binary, the marker of the image, the CA
-# certificates for outgoing TLS (remote syslog, ACME, S3) and /data, the only writable folder. /etc
-# holds only the CA certificates; Docker adds resolv.conf, hosts and hostname when it starts.
+# No shell, no package manager, no libraries: the static binary, the marker of the image, the
+# third-party license notices (/LICENSES), the CA certificates for outgoing TLS (remote syslog,
+# ACME, S3) and /data, the only writable folder. /etc holds only the CA certificates; Docker
+# adds resolv.conf, hosts and hostname when it starts.
 FROM scratch AS runtime
+ARG TARGETARCH
 ARG VERSION=dev
 ARG COMMIT=""
 ARG DATE=""
@@ -106,6 +108,7 @@ LABEL org.opencontainers.image.title="udns-server" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.created="${DATE}"
 COPY --from=rootfs --chown=0:0 /rootfs/ /
+COPY --chown=0:0 --chmod=0444 cmd/udns-server/licenses/linux_${TARGETARCH}.txt /LICENSES
 COPY --from=build --chown=10001:10001 --chmod=0750 /tmp/out/data /data
 # Owned by root and not writable by the service user, even without a read-only root.
 COPY --from=build --chown=0:0 --chmod=0555 /tmp/out/udns-server /usr/local/bin/udns-server

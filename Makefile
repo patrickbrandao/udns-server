@@ -3,6 +3,7 @@
 #
 #   make tools       install the pinned tools into .tools/ (nothing outside the repository)
 #   make contract-write  write internal/api/openapi.json after a change to openapi.yaml
+#   make licenses-write  write cmd/udns-server/licenses/ after a dependency or data change
 #   make hooks       enable the Git hooks in .githooks/ of the main working tree, for all the
 #                    worktrees (pre-push runs `make check` on every commit that the remote
 #                    does not have, in a clean copy; scripts/install-hooks.sh)
@@ -38,6 +39,9 @@
 #                before the Go steps, since the Go package web/ embeds web/dist/
 #   web-budget   TestFirstLoadBudget must run and pass: 500 KB compressed on the first
 #                access (specs/011, RNF-01); a skip fails  only if web/package.json exists
+#   licenses     licenses and notices of everything that enters the Linux amd64 and arm64
+#                binaries (Go, standard library, embedded data and web/dist), refusing any
+#                unknown or incompatible license (scripts/licenses)
 #   compile      go build and go vet on every package, tests included, for each platform
 #                of BUILD_PLATFORMS (Linux amd64 and arm64)
 #   lint         golangci-lint, configured in .golangci.yml, for this machine and for each
@@ -230,7 +234,7 @@ endif
 
 # The steps of check and check-full, in order. Load and network faults join CHECK_FULL_STEPS in
 # the phases that create them (specs/PLAN.md).
-override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget compile lint \
+override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget licenses compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
 override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash fuzz
 
@@ -304,7 +308,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 .NOTPARALLEL:
 
 .PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash fuzz \
-	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write compile lint test coverage image-test vuln vuln-full secrets build \
+	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write licenses licenses-write compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
 help:
@@ -319,6 +323,7 @@ help:
 		'make dist VERSION=0.x.y   release binaries and SHA256SUMS in dist/' \
 		'make image VERSION=0.x.y  release image for IMAGE_PLATFORMS, not published' \
 		'make fmt-fix         format the Go files with gofmt' \
+		'make licenses-write  regenerate cmd/udns-server/licenses/ after a dependency change' \
 		'make clean           remove build and coverage output'
 
 # --- Tools ---------------------------------------------------------------------------
@@ -392,6 +397,15 @@ contract:
 # Checks openapi.yaml and writes the JSON that the server embeds.
 contract-write:
 	@$(CACHED) $(GO) run ./internal/api/contract/contractcheck -write openapi.yaml internal/api/openapi.json
+
+licenses: web-deps
+	@$(call banner,licenses: third-party licenses and notices)
+	@$(CACHED) sh scripts/check-licenses.sh check || \
+		$(call fail,licenses,third-party licenses check failed (above); see scripts/licenses/README.md)
+
+# Collects the notices of everything that enters the binary and writes cmd/udns-server/licenses/.
+licenses-write: web-build
+	@$(CACHED) sh scripts/check-licenses.sh write
 
 # go build compiles every package, not only those that a main package imports; go vet
 # type-checks the tests too. Both for each target platform, whatever this machine is.

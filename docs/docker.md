@@ -11,8 +11,8 @@ the limits of the containers.
 
 | Item | Value |
 |---|---|
-| Base | `scratch`: the binary, the CA certificates, `/.udns-server-image` and `/data`; no shell, no package manager |
-| Read-only files | `/etc`, `/usr/local/bin` and `/.udns-server-image`, owned by root, folders readable by every user (see below) |
+| Base | `scratch`: the binary, the CA certificates, `/.udns-server-image`, `/LICENSES` and `/data`; no shell, no package manager |
+| Read-only files | `/etc`, `/usr/local/bin`, `/.udns-server-image` and `/LICENSES`, owned by root, folders readable by every user (see below) |
 | User | 10001, not root |
 | Writable folder | `/data`, a volume with the configuration and the data |
 | Configuration file | `/data/config.yaml` (optional, see [Configuration](configuration.md)) |
@@ -35,6 +35,7 @@ Any `udns-server` command runs in place of `serve`:
 
 ```sh
 docker run --rm ghcr.io/patrickbrandao/udns-server version
+docker run --rm ghcr.io/patrickbrandao/udns-server licenses
 docker run --rm ghcr.io/patrickbrandao/udns-server group secret
 ```
 

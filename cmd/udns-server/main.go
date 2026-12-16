@@ -159,6 +159,7 @@ var commands = []command{
 		{name: "secret", summary: "generate a new group secret", run: runGroupSecret},
 	}},
 	{name: "healthcheck", summary: "exit with 0 if the running server is ready", run: runHealthcheck},
+	{name: "licenses", summary: "show third-party licenses and notices", run: runLicenses},
 	{name: "version", summary: "show version, commit and platform", run: runVersion},
 }
 
@@ -299,7 +300,11 @@ func (f *flagSet) option(name, help string) {
 }
 
 func (f *flagSet) usage(w io.Writer) {
-	printf(w, "Usage: %s %s %s\n\n%s\n", programName, f.name, f.summary, f.about)
+	if f.summary == "" {
+		printf(w, "Usage: %s %s\n\n%s\n", programName, f.name, f.about)
+	} else {
+		printf(w, "Usage: %s %s %s\n\n%s\n", programName, f.name, f.summary, f.about)
+	}
 	if len(f.options) == 0 {
 		return
 	}

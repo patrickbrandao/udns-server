@@ -56,6 +56,7 @@ RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
       -o /tmp/out/udns-server ./cmd/udns-server \
     && mkdir /tmp/out/data
 FROM scratch AS runtime
+ARG TARGETARCH
 ARG VERSION=dev
 ARG COMMIT=""
 ARG DATE=""
@@ -67,6 +68,7 @@ LABEL org.opencontainers.image.title="udns-server" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.created="${DATE}"
 COPY --from=rootfs --chown=0:0 /rootfs/ /
+COPY --chown=0:0 --chmod=0444 cmd/udns-server/licenses/linux_${TARGETARCH}.txt /LICENSES
 COPY --from=build --chown=10001:10001 --chmod=0750 /tmp/out/data /data
 COPY --from=build --chown=0:0 --chmod=0555 /tmp/out/udns-server /usr/local/bin/udns-server
 USER 10001:10001

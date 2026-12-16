@@ -22,6 +22,8 @@ func TestRun(t *testing.T) {
 		{name: "help lists subcommands", args: []string{"help"}, wantCode: exitOK, wantStdout: "  config check "},
 		{name: "unknown command", args: []string{"bogus"}, wantCode: exitUsage, wantStderr: `unknown command "bogus"`},
 		{name: "version", args: []string{"version"}, wantCode: exitOK, wantStdout: "udns-server "},
+		{name: "licenses", args: []string{"licenses"}, wantCode: exitOK, wantStdout: "Licenses and notices of udns-server"},
+		{name: "licenses help", args: []string{"licenses", "-h"}, wantCode: exitOK, wantStdout: "Usage: udns-server licenses\n"},
 		{name: "group without subcommand", args: []string{"config"}, wantCode: exitUsage, wantStderr: "missing subcommand"},
 		{name: "group help", args: []string{"group", "-h"}, wantCode: exitOK, wantStdout: "Usage: udns-server group <subcommand>"},
 		{name: "unknown subcommand", args: []string{"config", "show"}, wantCode: exitUsage, wantStderr: `unknown subcommand "show"`},

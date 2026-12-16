@@ -7,6 +7,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- Third-party license notices are collected automatically for everything that enters the Linux amd64 and arm64 binaries
+  (Go standard library, Go modules, embedded data files including the password list and NFC table, and npm packages
+  bundled into the web interface), embedded in the binary (`udns-server licenses`) and shipped at `/LICENSES` in the
+  Docker image; `make check` (`licenses` step) refuses unknown or Apache-2.0-incompatible licenses.
 - The web interface is inside the binary and the image: `udns-server serve` delivers it at `/` of `http.listen` and
   `https.listen`, with the API at `/api`. Over HTTP the page opens and the sign-in is refused, except from the machine
   itself. The server sends no `Strict-Transport-Security`. `docs/web-interface.md` says how to open it.
