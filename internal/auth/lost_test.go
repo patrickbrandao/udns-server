@@ -386,12 +386,12 @@ func TestQueueHasPlaceForOthers(t *testing.T) {
 	for refused.Load()+int64(x.gate.used.Load()) < networks*each { // each one is in the queue, or was refused
 		time.Sleep(time.Millisecond)
 	}
+	waiting := x.gate.used.Load()
 	entered := make(chan error, 1)
 	go func() {
 		entered <- second(x.Login(ctx, "admin", secret(testPassword), netip.MustParseAddr("192.0.2.77")))
 	}()
-	waiting := x.gate.used.Load()
-	for x.gate.used.Load() == waiting && len(entered) == 0 {
+	for x.gate.used.Load() <= waiting && len(entered) == 0 {
 		time.Sleep(time.Millisecond)
 	}
 	close(hold)
