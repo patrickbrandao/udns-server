@@ -1,5 +1,5 @@
 import { api } from "../../api/client";
-import type { Batch, Finding, RestoreTarget } from "../../api/types";
+import type { Batch, RestoreTarget } from "../../api/types";
 import { useAction } from "../../hooks/useAction";
 import { useResource } from "../../hooks/useResource";
 import { ChangeError, ResourceView } from "../../ui/Async";
@@ -12,6 +12,7 @@ import { Notice } from "../../ui/Notice";
 import { keyOf } from "../../untrusted";
 import { useZone } from "./context";
 import { ChangeName } from "./HistoryPage";
+import { FindingList } from "./ReviewDialog";
 
 interface RestoreDialogProps {
   target: RestoreTarget;
@@ -50,6 +51,7 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
   const changes = plan.data?.changes ?? [];
   const problems = plan.data?.problems ?? [];
   const warnings = plan.data?.warnings ?? [];
+  const generalProblems = problems.filter((p) => changes[p.index ?? -1] === undefined);
   const generalWarnings = warnings.filter((w) => changes[w.index ?? -1] === undefined);
   return (
     <Dialog title={titles[target.scope]} onClose={onClose} wide>
@@ -62,35 +64,34 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
         <Time value={batch.time} />:
       </p>
       <ResourceView what="the comparison" resource={plan}>
-        {() =>
-          changes.length === 0 ? (
-            <p className="empty">Nothing: the zone already has these values.</p>
-          ) : (
-            <>
-              {problems.length > 0 && (
-                <Notice tone="danger" title="The zone would not be valid with these values">
-                  <Findings of={problems.filter((p) => changes[p.index ?? -1] === undefined)} />
-                </Notice>
-              )}
-              {generalWarnings.length > 0 && (
-                <Notice
-                  tone="warning"
-                  title={generalWarnings.length === 1 ? "Warning" : "Warnings"}
-                >
-                  {generalWarnings.map((warning, i) => (
-                    <p key={i}>
-                      <Data sentence value={warning.detail} />
-                    </p>
-                  ))}
-                </Notice>
-              )}
+        {() => (
+          <>
+            {problems.length > 0 && (
+              <Notice tone="danger" title="The zone would not be valid with these values">
+                <FindingList items={generalProblems} />
+              </Notice>
+            )}
+            {generalWarnings.length > 0 && (
+              <Notice tone="warning" title={generalWarnings.length === 1 ? "Warning" : "Warnings"}>
+                <FindingList items={generalWarnings} />
+              </Notice>
+            )}
+            {changes.length === 0 ? (
+              <p className="empty">Nothing: the zone already has these values.</p>
+            ) : (
               <ul className="review">
                 {changes.map((change, i) => (
                   <li key={i} className="review-item">
                     <h3 className="code">
                       <ChangeName change={change} />
                     </h3>
-                    <Findings of={problems.filter((p) => p.index === i)} />
+                    {problems
+                      .filter((p) => p.index === i)
+                      .map((problem, j) => (
+                        <p key={j} className="field-error">
+                          <Data sentence value={problem.detail} />
+                        </p>
+                      ))}
                     {warnings
                       .filter((w) => w.index === i)
                       .map((warning, j) => (
@@ -102,9 +103,9 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
                   </li>
                 ))}
               </ul>
-            </>
-          )
-        }
+            )}
+          </>
+        )}
       </ResourceView>
       <ChangeError
         title="Nothing was restored"
@@ -139,12 +140,4 @@ export function RestoreDialog({ target, batch, onRestored, onClose }: RestoreDia
       </div>
     </Dialog>
   );
-}
-
-function Findings({ of: findings }: { of: Finding[] }) {
-  return findings.map((finding, i) => (
-    <p key={i} className="field-error">
-      <Data sentence value={finding.detail} />
-    </p>
-  ));
 }

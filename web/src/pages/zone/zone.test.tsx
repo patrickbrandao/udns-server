@@ -1583,8 +1583,18 @@ describe("history", () => {
       const body = (await response.json()) as Record<string, unknown>;
       return Response.json({
         ...body,
+        problems: [
+          { index: null, field: null, name: "@", type: "NS", detail: "A zone needs NS records." },
+        ],
         warnings: [
           { index: 0, field: null, name: "www", type: "A", detail: "Changed again later." },
+          {
+            index: null,
+            field: null,
+            name: "alias",
+            type: "CNAME",
+            detail: "This set does not come back.",
+          },
           { index: null, field: null, name: null, type: null, detail: "DNSSEC stays as it is." },
         ],
       });
@@ -1593,6 +1603,48 @@ describe("history", () => {
     const dialog = await inDialog("Restore a record set");
     await dialog.findByText("Changed again later.");
     expect(dialog.getByText("DNSSEC stays as it is.")).toBeDefined();
+    const problemLine = dialog.getByText(/A zone needs NS records\./).closest("p");
+    expect(problemLine?.textContent).toBe("@ NS: A zone needs NS records.");
+    expect(problemLine?.querySelector("code")?.textContent).toBe("@ NS");
+    const warningLine = dialog.getByText(/This set does not come back\./).closest("p");
+    expect(warningLine?.textContent).toBe("alias CNAME: This set does not come back.");
+    expect(warningLine?.querySelector("code")?.textContent).toBe("alias CNAME");
+    expect(await seriousViolations(screen.getByRole("dialog"))).toEqual([]);
+  });
+
+  it("shows general warnings even when the restoration would make no changes", async () => {
+    const { user } = await renderAs("editor", "/zones/example.net/history");
+    const [show] = await screen.findAllByRole("button", { name: /^Show \d+ change/ });
+    await user.click(show as Element);
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (!path.endsWith("/restore?dry_run=true")) return response;
+      return Response.json({
+        batch: null,
+        changes: [],
+        problems: [],
+        warnings: [
+          {
+            index: null,
+            field: null,
+            name: "alias",
+            type: "CNAME",
+            detail: "This set does not come back.",
+          },
+        ],
+        content_version: "1",
+      });
+    });
+    await user.click(await button(/^Restore the previous value of www A/));
+    const dialog = await inDialog("Restore a record set");
+    await dialog.findByText("Nothing: the zone already has these values.");
+    const warningLine = dialog.getByText(/This set does not come back\./).closest("p");
+    expect(warningLine?.textContent).toBe("alias CNAME: This set does not come back.");
+    expect(dialog.getByRole<HTMLButtonElement>("button", { name: "Restore 0 sets" }).disabled).toBe(
+      true,
+    );
+    expect(await seriousViolations(screen.getByRole("dialog"))).toEqual([]);
   });
 
   it("brings back the value that lost to another one", async () => {
@@ -1683,6 +1735,36 @@ describe("TSIG keys", () => {
     await user.click(await button("Delete web2"));
     await user.click((await inDialog()).getByRole("button", { name: "Delete key" }));
     expect(await screen.findByText("Key web2 deleted.")).toBeDefined();
+  });
+
+  it("does not offer New key when the keys list failed to load", async () => {
+    const { transport } = transportModule;
+    let fail = true;
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+      if (fail && path.endsWith("/tsig-keys")) {
+        return Promise.resolve(
+          Response.json(
+            {
+              type: "about:blank",
+              title: "Not Found",
+              status: 404,
+              code: "route_not_found",
+              detail: "The API has no such path.",
+            },
+            { status: 404, headers: { "Content-Type": "application/problem+json" } },
+          ),
+        );
+      }
+      return transport(path, init);
+    });
+    const { user, container } = await renderAs("editor", "/zones/example.net/tsig-keys");
+    expect(await screen.findByText("Could not load keys")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "New key" })).toBeNull();
+    expect(await seriousViolations(container)).toEqual([]);
+
+    fail = false;
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await button("New key")).toBeDefined();
   });
 });
 

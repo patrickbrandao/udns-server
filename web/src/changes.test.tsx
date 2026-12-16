@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "./api/client";
@@ -341,6 +341,70 @@ describe.each(Object.entries(changes))("%s", (_, change) => {
       expect((await made()).length).toBe(once.length);
     });
   });
+});
+
+it("drops an in-flight DNSSEC reading when a DNSSEC action has no answer", async () => {
+  const { user } = await renderAs("admin", "/zones/example.org/dnssec");
+  await screen.findByText("Signed, waiting for the DS at the registrar");
+
+  // Trigger a normal failure and close the dialog so ConfirmDialog starts a background reload.
+  await press(user, "Confirm the DS");
+  let scope = await inDialog();
+  scenario.set({ responses: "failing" });
+  await press(user, "The DS is published", scope);
+  await screen.findByText("Could not change DNSSEC");
+  scenario.set({ responses: "normal" });
+
+  const { transport } = transportModule;
+  const staleResponse = await transport("/api/v1/zones/example.org/dnssec", { method: "GET" });
+  const staleBody = (await staleResponse.json()) as Record<string, unknown>;
+
+  let reloadSignal: AbortSignal | undefined;
+  let resolveReload: ((response: Response) => void) | undefined;
+  vi.spyOn(transportModule, "transport").mockImplementation((path, init) => {
+    if (path === "/api/v1/zones/example.org/dnssec" && (init.method ?? "GET") === "GET") {
+      reloadSignal = init.signal ?? undefined;
+      return new Promise<Response>((resolve) => {
+        resolveReload = resolve;
+      });
+    }
+    if (path === "/api/v1/zones/example.org/dnssec/confirm-ds") {
+      return Promise.reject(new TypeError("Failed to fetch"));
+    }
+    return transport(path, init);
+  });
+
+  await press(user, "Cancel", scope);
+  await waitFor(() => {
+    expect(reloadSignal).toBeDefined();
+  });
+  expect(reloadSignal?.aborted).toBe(false);
+
+  // While that GET /dnssec is still in flight, submit an action whose answer is lost.
+  await press(user, "Confirm the DS");
+  scope = await inDialog();
+  await press(user, "The DS is published", scope);
+  await screen.findByText("It may have been done");
+
+  expect(reloadSignal?.aborted).toBe(true);
+  await act(async () => {
+    resolveReload?.(
+      Response.json({
+        ...staleBody,
+        warnings: [
+          {
+            index: null,
+            field: null,
+            name: null,
+            type: null,
+            detail: "Stale reading from before the change.",
+          },
+        ],
+      }),
+    );
+    await Promise.resolve();
+  });
+  expect(screen.queryByText("Stale reading from before the change.")).toBeNull();
 });
 
 /** A text that may have the name of something in an element of its own. */

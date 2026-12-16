@@ -35,14 +35,16 @@ export function TsigKeysPage() {
         <p className="toolbar-text">
           Keys for programs that change this zone by DNS UPDATE (RFC 2136), such as ACME clients.
         </p>
-        <Button
-          look="primary"
-          onPress={() => {
-            setCreating(true);
-          }}
-        >
-          New key
-        </Button>
+        {pages.items !== undefined && (
+          <Button
+            look="primary"
+            onPress={() => {
+              setCreating(true);
+            }}
+          >
+            New key
+          </Button>
+        )}
       </div>
       <PagesView what="keys" pages={pages} empty={<p>This zone has no TSIG keys.</p>}>
         {(keys) => (

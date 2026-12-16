@@ -111,7 +111,7 @@ export function DraftList({ drafts }: { drafts: Draft[] }) {
   );
 }
 
-function FindingList({ items }: { items: Finding[] }) {
+export function FindingList({ items }: { items: Finding[] }) {
   return items.map((item, i) => (
     <p key={i}>
       {item.name !== null && item.type !== null && (
