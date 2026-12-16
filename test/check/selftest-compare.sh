@@ -1,15 +1,16 @@
 #!/bin/sh
 # Proves that the steps [compare], [validate], [crash] and [fuzz] of `make check-full` (tasks 079, 080, 096,
-# 101, 105, 114 and 130) fail, naming the defect: [compare] when an answer of the product is wrong, comes twice
-# or late, when a connection without use is closed too soon or too late, or when the list of accepted differences
-# does not say what happens; [validate] when a signature, a proof or the chain is wrong, or a wait of a change of
-# key or of the end of DNSSEC is too short; [crash] when a batch is written in two parts, is confirmed too soon or never
-# written, or moves the last version seen back, when one that was there already changes something, when a
-# deletion leaves something behind, when a table lacks what only a later batch needs, and when the history
-# does not have what was recorded; [fuzz] when an input breaks a target, when one never ends or takes too much
-# memory, when a target keeps memory, and when one would not run. Also that [crash] makes
-# its image without a build and leaves only the data folder of a failure, that what [fuzz] keeps has a limit
-# and no link, and stays while its target exists, and that nothing outside the cache of the verification goes away.
+# 101, 105, 111, 114 and 130) fail, naming the defect: [compare] when an answer of the product is wrong, comes twice
+# or late, when a connection without use, or with a byte now and then, is closed too soon or too late, or when
+# the list of accepted differences does not say what happens; [validate] when a signature, a proof or the chain
+# is wrong, or a wait of a change of key or of the end of DNSSEC is too short; [crash] when a batch is written
+# in two parts, is confirmed too soon or never written, or moves the last version seen back, when one that was
+# there already changes something, when a deletion leaves something behind, when a table lacks what only a later
+# batch needs, and when the history does not have what was recorded; [fuzz] when an input breaks a target, when
+# one never ends or takes too much memory, when a target keeps memory, also only for what is new, and when one
+# would not run. Also that [crash] makes its image without a build and leaves only the data folder of a failure,
+# that what [fuzz] keeps has a limit and no link, and stays while its target exists, and that nothing outside
+# the cache of the verification goes away.
 #
 # Usage: sh test/check/selftest-compare.sh [<text>]   (also run by make check-selftest)
 #
@@ -179,7 +180,18 @@ compare_case "compare, answers that take long" "answers took 2s or more, and " \
 compare_case "compare, idle connection closed too soon" ": a connection without use, " \
 	internal/server/listen.go 's/idle: 10 \* time.Second/idle: 8 * time.Second/'
 compare_case "compare, idle connection closed too late" ": still open after " \
-	internal/server/listen.go 's/idle: 10 \* time.Second/idle: 60 * time.Second/'
+	internal/server/listen.go 's/idle: 10 \* time.Second/idle: 15 * time.Second/'
+compare_case "compare, connection that stays open with a byte now and then" ": a connection without use, a query a byte at a time, at 127.0.0.1:
+: a connection without use, a query answered, and the end of another one a byte at a time, at 127.0.0.1:" \
+	internal/server/tcp.go 's/^\/\/ read reads a message\..*$/type planted struct{ c *conn }\
+\
+func (p planted) Read(b []byte) (int, error) {\
+	_ = p.c.stream.SetReadDeadline(p.c.l.tuning.now().Add(p.c.l.tuning.idle))\
+	return p.c.stream.Read(b)\
+}\
+\
+&/
+	s/io.ReadFull(c.stream, /io.ReadFull(planted{c}, /'
 compare_case "compare, DO missing from the answers over TCP" "udns: *.deeper.toalias.example. A over tcp-do: EDNS {size:1232 version:0 do:false" \
 	"$respond" 's/DO: a.query.EDNS.DO}/DO: a.query.EDNS.DO \&\& !a.tcp}/'
 compare_case "compare, REFUSED for RRSIG" "bind: *.wild.example.: rcode,aa,authority: RRSIG over edns edns-900 tcp tcp-do udp" \
@@ -323,6 +335,11 @@ crash_case "crash, deletion of a zone that leaves its TSIG keys and permissions"
 	internal/store/apply.go "s/DELETE FROM item WHERE kind IN ('dnssec-key', 'tsig-key', 'permission')/DELETE FROM item WHERE kind IN ('dnssec-key')/"
 crash_case "crash, full reserve that is not filled again" "the table reserve does not have" \
 	internal/store/apply.go 's/range full {/range full[:0] {/'
+# Two sets of a name that cannot be together, when one goes away with the zone that had it, and at the top of a zone.
+crash_case "crash, deletion of a zone that does not bring back what had lost" "is in use: false, not true" \
+	internal/store/apply.go 's/^				a.touchName(set)$/				_ = set/'
+crash_case "crash, CNAME that wins at the top of a zone" "is in use: " \
+	internal/store/apply.go 's/^	if k.Name == k.Zone {$/	if k.Name == k.Zone \&\& cname.IsZero() {/'
 # What only the history and the synchronization read.
 crash_case "crash, batch of another source" "its source is" \
 	internal/store/apply.go 's/string(b.Source), b.Time.UnixMilli())/"other", b.Time.UnixMilli())/'
@@ -439,13 +456,24 @@ if selected "fuzz, target that keeps memory"; then
 fuzz: FAIL internal/log FuzzAppendJSONString" fuzz_one FuzzAppendJSONString
 fi
 if selected "fuzz, target that keeps little memory"; then
-	edit internal/log/encode.go 's/^func appendJSONString(\(.*\)) \[\]byte {$/var planted []*[512]byte\
+	edit internal/log/encode.go 's/^func appendJSONString(\(.*\)) \[\]byte {$/var planted []*[96]byte\
 \
 &\
-	planted = append(planted, new([512]byte))/'
-	expect_fail "fuzz, target that keeps little memory" "fuzz: FAIL internal/log FuzzAppendJSONString
+	planted = append(planted, new([96]byte))/'
+	expect_fail "fuzz, target that keeps little memory" "fuzz: each execution, of the same inputs again, leaves
+fuzz: FAIL internal/log FuzzAppendJSONString
 it keeps memory
 this is what grew:" fuzz_one FuzzAppendJSONString
+fi
+if selected "fuzz, target that keeps each input that it did not have"; then
+	# With the same inputs again, it keeps nothing more.
+	edit internal/log/encode.go 's/^func appendJSONString(\(.*\)) \[\]byte {$/var planted = map[string]bool{}\
+\
+&\
+	planted[strings.Clone(s)] = true/'
+	expect_fail "fuzz, target that keeps each input that it did not have" "fuzz: each execution, of an input that it never had, leaves
+fuzz: FAIL internal/log FuzzAppendJSONString
+it keeps memory" fuzz_one FuzzAppendJSONString
 fi
 if selected "fuzz, input that takes too much memory"; then
 	edit internal/log/encode.go 's/^func appendJSONString(\(.*\)) \[\]byte {$/&\

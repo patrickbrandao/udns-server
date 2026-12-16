@@ -1,6 +1,6 @@
 #!/bin/sh
 # Proves that `make check` and `make check-full` fail, with a clear message, for each
-# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 114, 115, 116 and 119), and that
+# defect class they must catch (tasks 002, 010, 022, 031, 039, 046, 049, 052, 060, 065, 067, 069, 098, 104, 107, 110, 111, 114, 115, 116 and 119), and that
 # the pre-push hook checks exactly the pushed commits. The cases of the containers step are in
 # test/check/selftest-containers.sh, and the ones of the steps compare, crash and fuzz in
 # test/check/selftest-compare.sh; both also run alone.
@@ -61,8 +61,8 @@ coverage|83% in a package that needs 90% fails [coverage]
 coverage-linux-file|a file built only on Linux, without tests, fails [coverage]
 coverage-linux-package|a package built only on Linux, without tests, fails [coverage]
 image-context|a test that reads a file outside the build context fails [image-test]
-image-content|with a file of the same path, size, date and mode in two working trees, and another content, which Docker does not ask for again, image-test tells each one its own result, whichever passes; the context has the same folder name in both, and the second build, under a name made from the content, happens only then
-image-runs|three runs of image-test at the same time in one working tree pass, each with its own link and its output whole; a folder where the link used to be is not what is built; without the sums of the files, here or in the build, or with other ones twice, the step fails and says why
+image-content|with files of the same path, size, date and mode in two working trees, and another content, which Docker does not ask for again, image-test tells each one its own result, whichever passes, and finds the ones of every folder; the context has the same folder name in both, and the second build, under a name made from the content, happens only then; a file of the other tree that stops the build before the tests, or tests that failed on its files when Docker has the right ones by the time of the sums, do not fail this one
+image-runs|three runs of image-test at the same time in one working tree pass, each with its own link and its output whole; a folder where the link used to be is not what is built; without the sums of the files, here or in the build, or with other ones twice, the step fails and says why; a run that gets SIGHUP leaves no folder, also with dash
 budget|the first-access budget test skipped fails [web-budget]
 npm-scripts|make web-deps never runs an install script of npm
 vuln|a reached known vulnerability fails [vuln]
@@ -1057,21 +1057,32 @@ zz_image_test() {
 }
 
 # context_docker <folder>: a docker that writes the last argument of each build, the context, and the
-# folder that it is, to <folder>/contexts, and whose result goes through <folder>/after.
+# folder that it is, to <folder>/contexts, runs <folder>/before before it, and whose result goes through
+# <folder>/after.
 context_docker() {
 	mkdir -p "$1/bin"
 	: >"$1/contexts"
 	printf ':\n' >"$1/after"
+	printf ':\n' >"$1/before"
 	cat >"$1/bin/docker" <<EOF
 #!/bin/sh
 real="$(command -v docker)"
 [ "\$1" = buildx ] || exec "\$real" "\$@"
 for last; do :; done
 echo "\$(cd "\$last" && pwd -P) \$(cd "\$(dirname "\$last")" && pwd -P)/\$(basename "\$last")" >>"$1/contexts"
+. "$1/before"
 "\$real" "\$@" || exit
 . "$1/after"
 EOF
 	chmod +x "$1/bin/docker"
+}
+
+# twin_of_here: the same files in another working tree, $twin.
+twin_of_here() {
+	rm -rf "$twin"
+	mkdir "$twin"
+	git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf - | tar xpf - -C "$twin"
+	git -C "$twin" init -q -b main
 }
 
 case_image_content() {
@@ -1082,18 +1093,24 @@ case_image_content() {
 	context_docker "$lab"
 	quick_dockerfile
 	zz=internal/zzselftest/zz_test.go
+	# Files that no test looks at, in the other folders of the build: the list has to have them too.
+	mkdir -p cmd/zzselftest
+	printf '// Package zzselftest is here.\npackage zzselftest\n' >cmd/zzselftest/doc.go
+	printf '// It is here.\npackage web\n' >web/zzselftest.go
 	for second in wrong right; do
 		[ "$second" = right ] && first=wrong || first=right
 		# The run of another working tree of this machine, between the two, would have its files sent again:
 		# then nothing was proved, and the pair is made again.
 		for try in 1 2 3; do
 			zz_image_test "$first" "$zz"
-			rm -rf "$twin"
-			mkdir "$twin"
-			git ls-files -z --cached --others --exclude-standard | tar --null -T - -cf - | tar xpf - -C "$twin"
-			git -C "$twin" init -q -b main
+			twin_of_here
 			zz_image_test "$second" "$twin/$zz"
 			touch -r "$zz" "$twin/$zz"
+			for f in cmd/zzselftest/doc.go web/zzselftest.go; do
+				touch "$f" # another date than in the try before
+				sed 's/is here/is away/' "$f" >"$twin/$f"
+				touch -r "$f" "$twin/$f"
+			done
 			: >"$lab/contexts"
 			first_passed=1
 			run_target image-test || first_passed=
@@ -1108,8 +1125,8 @@ case_image_content() {
 		if [ "$first_passed/$first_text/$second_passed/$second_text" != "$want" ]; then
 			bad "image content: with $first kept and $second here, image-test gave \"$first_passed/$first_text/$second_passed/$second_text\", want \"$want\""
 			show_log
-		elif [ "$first_again" -ne 0 ] || ! grep -q 'the build has another content in 1 file(s), such as ./internal/zzselftest/zz_test.go: ' "$log"; then
-			bad "image content: in $try tries, Docker did not keep the $first content for another working tree, so it proves nothing, or the first run built twice ($first_again)"
+		elif [ "$first_again" -ne 0 ] || ! grep -q 'the build has another content in 3 file(s), such as ./cmd/zzselftest/doc.go: ' "$log"; then
+			bad "image content: in $try tries, Docker did not keep the $first content of three files for another working tree, so it proves nothing, or the first run built twice ($first_again)"
 			show_log
 		else
 			ok "image content: with $first kept and $second here, each working tree has its own result:"
@@ -1127,6 +1144,54 @@ case_image_content() {
 			sort -u "$lab/contexts" | sed 's/^/    | /'
 		fi
 	done
+
+	# Another run gives Docker the files of this tree after the tests that failed and before the sums: a new date
+	# does it here.
+	for try in 1 2 3; do
+		zz_image_test wrong "$zz"
+		twin_of_here
+		zz_image_test right "$twin/$zz"
+		touch -r "$zz" "$twin/$zz"
+		run_target image-test || true
+		printf 'case "$*" in *" image-test-files "*) touch "%s" ;; esac\n' "$twin/$zz" >"$lab/before"
+		passed=1
+		(cd "$twin" && PATH="$lab/bin:$PATH" && run_target image-test) || passed=
+		printf ':\n' >"$lab/before"
+		! grep -q 'the files that they saw may not be the ones' "$log" || break
+	done
+	if [ -n "$passed" ] && grep -q 'the files that they saw may not be the ones' "$log"; then
+		ok "image content: tests that failed on the files of another tree, whose sums come after Docker has the right ones, do not count:"
+		grep 'Building again as' "$log" | cut -c1-330 | sed 's/^/    | /'
+	else
+		bad "image content: in $try tries, image-test took for its own the failure of the tests of another tree, or Docker did not keep them"
+		show_log
+	fi
+
+	# A file of another tree with which nothing builds, and so there are no sums either.
+	zz_image_test right "$zz"
+	for try in 1 2 3; do
+		touch go.mod
+		twin_of_here
+		sed 's/^module /modulo /' go.mod >"$twin/go.mod"
+		touch -r go.mod "$twin/go.mod"
+		broken=1
+		(cd "$twin" && sh scripts/check-image.sh .cache/check) >"$log" 2>&1 || broken=
+		if [ -n "$broken" ] || ! grep -q 'of its files could not be calculated either: ERROR' "$log"; then
+			bad "image content: a build that stops before the tests, under both names, did not fail, or did not say why"
+			show_log
+		fi
+		passed=1
+		run_target image-test || passed=
+		! grep -q 'the build fails before the tests' "$log" || break
+	done
+	if [ -n "$passed" ] && grep -q 'the build fails before the tests' "$log"; then
+		ok "image content: a file of another tree that stops the build before the tests does not fail this one:"
+		grep 'Building again as' "$log" | cut -c1-330 | sed 's/^/    | /'
+	else
+		bad "image content: in $try tries, a file of another tree that stops the build before the tests failed this one, or Docker did not keep it"
+		show_log
+	fi
+	touch go.mod # do not leave go.mod with the date of the broken copy in Docker's cache
 	release_image_cleanup
 	rm -rf "$lab" "$twin"
 	reset_copy
@@ -1201,6 +1266,40 @@ case_image_runs() {
 	done
 	refused_content "a machine that cannot calculate them" 'cannot calculate the SHA-256 of the files of this working tree.*selftest: no sums today'
 	release_image_cleanup
+
+	# A terminal that closes. dash, the sh of Debian and Ubuntu, runs no trap of EXIT then; macOS has it too.
+	cat >"$lab/bin/docker" <<EOF
+#!/bin/sh
+[ "\$1" = buildx ] || exit 0
+if [ ! -e "$lab/built" ]; then
+	: >"$lab/built"
+	: >"$lab/building"
+	while [ -e "$lab/building" ]; do sleep 0.1; done
+fi
+exit 1
+EOF
+	for shell in sh dash; do
+		command -v "$shell" >/dev/null 2>&1 || continue
+		rm -rf "$lab/out" "$lab/built" "$lab/building"
+		# A backgrounded runner (or nohup) may ignore SIGHUP, which a non-interactive shell cannot trap.
+		perl -e '$SIG{HUP} = "DEFAULT"; exec @ARGV' env PATH="$lab/bin:$PATH" "$shell" scripts/check-image.sh "$lab/out" >"$log" 2>&1 &
+		held_pids=$!
+		waited=0
+		while [ ! -e "$lab/building" ] && kill -0 "$held_pids" 2>/dev/null && [ "$waited" -lt 600 ]; do
+			sleep 0.1
+			waited=$((waited + 1))
+		done
+		was=$(find "$lab/out" -name 'image-test.??????' | wc -l | tr -d ' ')
+		kill -s HUP "$held_pids" 2>/dev/null || true
+		rm -f "$lab/building"
+		wait "$held_pids" 2>/dev/null || true
+		held_pids=
+		if [ "$was" -eq 1 ] && [ -z "$(find "$lab/out" -name 'image-test.??????')" ]; then
+			ok "image runs: with $shell, a run that gets SIGHUP leaves no folder"
+		else
+			bad "image runs: with $shell, a run that got SIGHUP left its folder, or it had none before ($was)"
+		fi
+	done
 	rm -rf "$lab"
 	reset_copy
 }

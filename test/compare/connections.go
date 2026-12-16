@@ -171,41 +171,54 @@ func appendFramed(out, msg []byte) []byte {
 	return append(binary.BigEndian.AppendUint16(out, uint16(len(msg)&0xffff)), msg...)
 }
 
+// closeTolerance is how much later than it should our server may close a connection without use. patienceTick is how
+// the wait is counted: a tick takes at least this long, and it is one tick however long this machine stops
+// in the middle of it, for the server, which is in this same process, stops too. So the tolerance is for the server alone.
+const (
+	closeTolerance = 2 * time.Second
+	patienceTick   = 250 * time.Millisecond
+)
+
 // pause is a connection whose client stops, in which the server closes it for that alone.
 type pause struct {
 	name string
 	// queries are asked, and answered, before it, and then comes rest, which is not a whole message.
 	queries int
 	rest    []byte
+	// drip is sent after that, a byte each tenth of the time that the server gives, which is over before the last one.
+	drip []byte
 }
 
-// pauses has the connections that get to the limit of time of the server in the ways that a client may stop: a
-// byte now and then does not start the time again.
+// pauses has the ways that a client may stop. The server gives the same time to each whole message, so the ones that
+// send a byte now and then have no more of it: one never ends the header of a message, and the other its body.
 func pauses(msg []byte) []pause {
 	framed := appendFramed(nil, msg)
+	half := len(framed) / 2
 	return []pause{
 		{name: "nothing sent"},
 		{name: "a query answered", queries: 1},
-		{name: "a query answered, and a part of another one", queries: 1, rest: framed[:len(framed)/2]},
+		{name: "a query answered, and a part of another one", queries: 1, rest: framed[:half]},
+		{name: "a query a byte at a time", drip: framed},
+		{name: "a query answered, and the end of another one a byte at a time", queries: 1, rest: framed[:half], drip: framed[half:]},
 	}
 }
 
 // idleConnections stops asking in some connections with our server, over IPv4 and IPv6, and returns what
-// is wrong: the server has to close each one after being idle for serverIdle, and not before.
-func (c *comparison) idleConnections(ctx context.Context) ([]string, error) {
+// is wrong: the server has to close each one after being idle for serverIdle, and neither before nor much after. longest
+// is what the one that took the longest took.
+func (c *comparison) idleConnections(ctx context.Context) (broken []string, longest time.Duration, failed error) {
 	msg := (&query{id: 1, name: []byte("\x03www\x07example\x00"), typ: typeA, class: classIN}).pack()
 	var (
-		mu     sync.Mutex
-		wg     sync.WaitGroup
-		broken []string
-		failed error
+		mu sync.Mutex
+		wg sync.WaitGroup
 	)
 	for _, p := range pauses(msg) {
 		for _, address := range []string{c.ours.address, c.ours.six} {
 			wg.Go(func() {
-				wrong, err := c.pause(ctx, &p, address, msg)
+				wrong, took, err := c.pause(ctx, &p, address, msg)
 				mu.Lock()
 				defer mu.Unlock()
+				longest = max(longest, took)
 				where := fmt.Sprintf("%s: a connection without use, %s, at %s", c.ours.name, p.name, address)
 				if err != nil {
 					failed = fmt.Errorf("%s: %w", where, err)
@@ -218,16 +231,17 @@ func (c *comparison) idleConnections(ctx context.Context) ([]string, error) {
 	}
 	wg.Wait()
 	slices.Sort(broken)
-	return broken, failed
+	return broken, longest, failed
 }
 
-func (c *comparison) pause(ctx context.Context, p *pause, address string, msg []byte) ([]string, error) {
+// pause also returns how long the server took to close the connection.
+func (c *comparison) pause(ctx context.Context, p *pause, address string, msg []byte) ([]string, time.Duration, error) {
 	d := net.Dialer{Timeout: c.ourPatience}
 	// The server counts from a moment after this one, so it closes nothing sooner.
 	start := time.Now()
 	conn, err := d.DialContext(ctx, "tcp", address)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = conn.Close() }()
 	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
@@ -240,15 +254,26 @@ func (c *comparison) pause(ctx context.Context, p *pause, address string, msg []
 		}
 		if err != nil {
 			wrong.add(true, "no answer: %v", err)
-			return wrong, ctx.Err()
+			return wrong, 0, ctx.Err()
 		}
 	}
 	if len(p.rest) > 0 {
 		if _, err := conn.Write(p.rest); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	b, err := receive(conn, "tcp", start.Add(c.idle+c.ourPatience), nil)
+	dripping, stop := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { drip(dripping, conn, p.drip, max(c.idle/10, time.Millisecond)) })
+	defer wg.Wait()
+	defer stop()
+
+	var b []byte
+	for waited := time.Duration(0); waited < c.idle+closeTolerance; waited += patienceTick {
+		if b, err = receive(conn, "tcp", time.Now().Add(patienceTick), nil); !isTimeout(err) {
+			break
+		}
+	}
 	took := time.Since(start)
 	switch {
 	case err == nil:
@@ -258,5 +283,21 @@ func (c *comparison) pause(ctx context.Context, p *pause, address string, msg []
 	default:
 		wrong.add(took < c.idle, "closed after %v, and not %v", took.Round(time.Millisecond), c.idle)
 	}
-	return wrong, ctx.Err()
+	return wrong, took, ctx.Err()
+}
+
+// drip writes a byte at each interval, until there are no more or the server does not take them.
+func drip(ctx context.Context, conn net.Conn, b []byte, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for i := range b {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if _, err := conn.Write(b[i : i+1]); err != nil {
+			return
+		}
+	}
 }

@@ -85,12 +85,14 @@ const (
 	accountReserve
 	zoneWithLinks
 	accountWithLinks
+	zoneRevived
 	crowding
 	refilling
 	withReserve
 	withMissing
 	withDropped
 	withoutEffect
+	withTopCNAME
 	partOfTransaction
 	pathCount
 )
@@ -107,12 +109,14 @@ var pathNames = [pathCount]string{
 	accountReserve:    "the same, of an account",
 	zoneWithLinks:     "deletions or new creations of a zone with TSIG keys or permissions",
 	accountWithLinks:  "the same, of an account",
+	zoneRevived:       "deletions or new creations of a zone that brought back a set that had lost to an incompatible one of its name",
 	crowding:          "batches with a change of an item whose reserve had no more room",
 	refilling:         "deletions that made room in a full reserve, with changes to come back to it",
 	withReserve:       "interruptions with changes in reserve in the database",
 	withMissing:       "interruptions with a private part still to arrive",
 	withDropped:       "interruptions with sets of deleted zones in the history",
 	withoutEffect:     "interruptions with a set that lost to an incompatible one of its name",
+	withTopCNAME:      "interruptions with a CNAME at the top of a zone, which is never in use",
 	partOfTransaction: "interruptions that left a part of a transaction in the write-ahead log",
 }
 
@@ -215,7 +219,16 @@ func (r *runner) run(ctx context.Context) error {
 	if slices.Min(r.paths[:partOfTransaction]) < r.perPoint {
 		return fmt.Errorf("after %d interruptions, some path has less than %d; see above", r.total, r.perPoint)
 	}
+	if r.perPoint > 0 && r.inWrites() == 0 {
+		return fmt.Errorf("none of the %d interruptions fell in a write or in its commit, so the run proves nothing of them", r.total)
+	}
 	return nil
+}
+
+// inWrites returns how many interruptions found the process from the beginning of a write to the confirmation of
+// its commit, which is what the whole run is for. A checkpoint comes after the commit, and does not count.
+func (r *runner) inWrites() int {
+	return r.points[beforeCommit] + r.points[duringCommit] + r.points[afterRecord]
 }
 
 // enough reports whether there were interruptions enough, in all, in each point and of each path.
@@ -226,7 +239,7 @@ func (r *runner) enough() bool {
 // lacking returns the points with too few interruptions, and partOfTransaction as the one where it happens. How many
 // there are depends on how the machine shares its time, so in the second half of a run the interruptions
 // look for them (seek), and when they are not found the report says it and the run passes: a point that
-// was not reached is no defect of the product.
+// was not reached is no defect of the product. Only with none of the points of a write (inWrites) it fails.
 func (r *runner) lacking() (out []point) {
 	for i, n := range r.points {
 		if p := point(i); n < r.perPoint && !brief[p] || p == duringCommit && r.paths[partOfTransaction] < r.perPoint {
@@ -396,11 +409,17 @@ func (m *model) has() (out []path) {
 			break
 		}
 	}
+	lost, top := false, false
 	for k := range m.facts {
 		if k.Type == dns.TypeCNAME && !m.allActive(k) {
-			out = append(out, withoutEffect)
-			break
+			lost, top = lost || k.Name != k.Zone, top || k.Name == k.Zone
 		}
+	}
+	if lost {
+		out = append(out, withoutEffect)
+	}
+	if top {
+		out = append(out, withTopCNAME)
 	}
 	return out
 }

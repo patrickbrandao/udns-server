@@ -23,7 +23,12 @@
 # another content, and the tests would say nothing about this one (task 114). Each build gives the
 # SHA-256 of the files that its tests saw, which must be the ones of the files here. When they are not,
 # the build is made again under a name that has the sum of those files: a copy with that name never had
-# another content, and the same files never make a second one. Without the sums the step fails.
+# another content, and the same files never make a second one. So it is too when the build fails before it
+# has the sums, as with an old file that does not compile in the interface. Without the sums then, the step fails.
+#
+# A build that fails gives no files, so another one has to give the sums, and the copy may have changed in
+# between: the tests of another tree would count as the ones of this one. The first one prints the sum of its
+# list too, and only the same list counts.
 #
 # The link, the Dockerfile with the stages of the sums and the output are in a folder of this run, so
 # runs at the same time never collide, also in one working tree, and nothing left there is ever used.
@@ -68,7 +73,7 @@ clean() {
 	rm -rf "$work"
 }
 trap clean EXIT
-trap 'trap - EXIT; clean; exit 130' INT TERM
+trap 'trap - EXIT; clean; exit 130' HUP INT TERM # dash does not run the one of EXIT when a signal ends it
 
 fail() {
 	printf '\nimage-test: %s\n' "$1" >&2
@@ -87,9 +92,12 @@ cp .dockerignore "$work/$dockerfile.dockerignore"
 FROM source AS image-test-sums
 RUN find . -path ./web/dist -prune -o -type f -exec sha256sum {} + >/image-test.sums \
     && LC_ALL=C sort -k 2 -o /image-test.sums /image-test.sums
+FROM image-test-sums AS image-test-seen
+RUN sha256sum </image-test.sums | sed 's/ .*//; s/^/image-test: these files have the sum /'
 FROM scratch AS image-test-files
 COPY --from=image-test-sums /image-test.sums /
 FROM image-test-files AS image-test-passed
+COPY --from=image-test-seen /image-test.sums /
 COPY --from=test /src/go.mod /
 EOF
 } >"$work/$dockerfile"
@@ -105,6 +113,16 @@ build() (
 	docker buildx build --builder "$builder" --target "$stage" "$@" --provenance=false --output type=local,dest=files \
 		--progress plain --file "$dockerfile" "$context" >"$output" 2>&1
 )
+
+# sum_of <file>: its SHA-256.
+sum_of() {
+	# shellcheck disable=SC2086 # sum is a command and its arguments.
+	id=$($sum "$1" | cut -c 1-64)
+	case $id in
+	*[!0-9a-f]* | "") fail "cannot calculate the SHA-256 of $1: $sum gave \"$id\"" ;;
+	esac
+	echo "$id"
+}
 
 # same_files: true when the files of the build are the ones of the repository. Leaves the sums of the
 # latter in $work/here. The names come from the build: the list of files that .dockerignore lets in.
@@ -124,27 +142,39 @@ start=$(date +%s)
 context=udns-server-context
 for attempt in 1 2; do
 	ln -s "$root" "$work/$context"
+	named=$work/here
 	passed=1
 	# shellcheck disable=SC2086 # again holds two words, or none.
-	if ! build image-test-passed "$log" $again; then
-		passed=
-		# The sums come with a build that passes only. A failure may be of the files of another tree too.
-		if ! build image-test-files "$work/sums.log"; then
+	build image-test-passed "$log" --no-cache-filter image-test-seen $again || passed=
+	# The sums come with a build that passes only. A failure may be of the files of another tree too.
+	if [ -z "$passed" ] && ! build image-test-files "$work/sums.log"; then
+		error=$(grep -m 1 '^ERROR' "$work/sums.log" || true)
+		if [ "$attempt" -eq 2 ]; then
 			cat "$log"
-			fail "the test stage of the image failed (output above), and the SHA-256 of its files could not be calculated either: $(grep -m 1 '^ERROR' "$work/sums.log" || true)"
+			fail "the test stage of the image failed (output above), and the SHA-256 of its files could not be calculated either: $error"
 		fi
+		why="the build fails before the tests, which may be for a file of another tree that Docker kept ($error)"
+		# Which files are in the build is not known: the name has the sum of all the ones of the repository.
+		git ls-files -z --cached --others --exclude-standard >"$work/tracked"
+		# A removed file can still be in the index. Every file that exists must be hashed successfully.
+		xargs -0 sh -c 'for f do [ ! -e "$f" ] || printf "%s\0" "./$f"; done' sh <"$work/tracked" >"$work/names"
+		named=$work/all
+		# shellcheck disable=SC2086 # sum is a command and its arguments.
+		xargs -0 $sum <"$work/names" >"$named" 2>"$work/error" ||
+			fail "cannot calculate the SHA-256 of the files of this working tree: $(head -n 3 "$work/error")"
+	elif ! same_files; then
+		others=$(diff "$work/files/image-test.sums" "$work/here" | sed -n 's/^> .\{66\}//p')
+		others="$(printf '%s\n' "$others" | grep -c .) file(s), such as $(printf '%s\n' "$others" | head -n 1)"
+		[ "$attempt" -eq 1 ] || fail "the build and this working tree still have another content in $others: it changed while the step ran. Run the step again"
+		why="the build has another content in $others: Docker kept the one of another tree, with the same size and date, or it changed here meanwhile"
+	elif [ -n "$passed" ] || [ "$attempt" -eq 2 ] || # the second name is only of these files
+		[ "$(sed -n 's/^#[0-9]* [0-9.]* image-test: these files have the sum //p' "$log")" = "$(sum_of "$work/files/image-test.sums")" ]; then
+		break
+	else
+		why="the tests failed, and the files that they saw may not be the ones that Docker has now, which are the ones of this working tree"
 	fi
-	! same_files || break
-	others=$(diff "$work/files/image-test.sums" "$work/here" | sed -n 's/^> .\{66\}//p')
-	others="$(printf '%s\n' "$others" | grep -c .) file(s), such as $(printf '%s\n' "$others" | head -n 1)"
-	[ "$attempt" -eq 1 ] || fail "the build and this working tree still have another content in $others: it changed while the step ran. Run the step again"
-	# shellcheck disable=SC2086 # As above.
-	id=$($sum "$work/here" | cut -c 1-64)
-	case $id in
-	*[!0-9a-f]* | "") fail "cannot calculate the SHA-256 of $work/here: $sum gave \"$id\"" ;;
-	esac
-	context=udns-server-context-$id
-	echo "image-test: the build has another content in $others: Docker kept the one of another tree, with the same size and date, or it changed here meanwhile. Building again as $context"
+	context=udns-server-context-$(sum_of "$named")
+	echo "image-test: $why. Building again as $context"
 done
 if [ -z "$passed" ]; then
 	cat "$log"

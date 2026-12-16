@@ -79,6 +79,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Changed
 
+- `make fuzz` now measures retained memory for both repeated and distinct inputs, with a limit of 48 bytes per
+  additional execution. `make compare` allows two seconds of scheduling tolerance for the 10-second TCP idle timeout
+  and exercises partial queries that arrive one byte at a time.
+- `make crash` requires at least one interruption during a write or its commit. It checks CNAME conflicts after zone
+  deletion, CNAME records at the zone apex, and replay of a previously restored batch.
+- `image-test` retries a failed build with a content-specific context when Docker may have used files from another
+  working tree, including failures before the test stage starts.
 - A server with `sync.peers` that waits for the first copy of the data of its group says so everywhere, until the copy is
   complete: DNS queries get `SERVFAIL` in place of `REFUSED`, `/readyz` answers 503, `udns_ready` is 0, `healthcheck` fails and
   the API answers `not_ready`. This version does not synchronize yet, so that wait has no end. A server with data never

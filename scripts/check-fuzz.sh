@@ -12,10 +12,12 @@
 #
 # Nothing that comes from the network may make the server keep memory without a limit. While a target
 # is fuzzed, the go command starts its process again at almost every new input, so what it keeps goes
-# away before it can be told from the rest. So, after that, all the inputs run again many times in a single
+# away before it can be told from the rest. So, after that, the target runs many times in a single
 # process, twice, the second time three times as many: what is still in use at the end may not grow with
-# the number of executions (max_kept). And at all times the processes of a target may not take more than
-# max_memory: above it they are stopped, because the machine has to survive a target like that.
+# the number of executions (max_kept). It does so with all its inputs, again and again, and then with ones that
+# it never had, each one once: what is kept only for something new does not grow with the same ones. And at all
+# times the processes of a target may not take more than max_memory: above it they are stopped, because the
+# machine has to survive a target like that.
 #
 # An input that fails is written by the go command to testdata/fuzz/<target>/ of its package,
 # and shown here; so is the one that was running when the memory was over the limit. From then on every
@@ -36,7 +38,7 @@ keep_bytes=4194304 # and their size
 max_memory=1024    # MiB of the processes of a target; see "Long fuzzing" in docs/development.md
 max_over=5         # times that its worker is ended above that, before the whole target is
 executions=1000    # at least, in the first of the two runs in a single process
-max_kept=128       # bytes still in use after them, for each execution more of the second one
+max_kept=48        # bytes still in use after them, for each execution more of the second one
 
 # The names that the go command gives to the inputs: nothing else is kept.
 input_name='[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
@@ -138,9 +140,12 @@ watched() {
 	fi
 }
 
-# again runs all the inputs of the target many times in a single process, two times, in a folder that has
-# what the one of the package has. It leaves in kept the bytes that each execution keeps. rc is 7 when they are
-# too many, and 8 when an input failed or nothing could be measured.
+# again runs the target twice in a single process each time, in a folder that has what the one of the package has,
+# the second time with three times as many executions, and compares what is in use at the end: first with all its
+# inputs, again and again, and then with inputs that it never had (test/check/newinputs), each one once. What is kept for
+# each execution grows in the first, and what is kept for each different input, as in a map, only in the second. It leaves
+# in kept the bytes that each execution keeps, and in all_kept the ones of both. rc is 7 when they are too many, and 8 when
+# an input failed or nothing could be measured.
 again() {
 	place=$work/again/$key-$target
 	inputs=$place/testdata/fuzz/$target
@@ -156,38 +161,56 @@ again() {
 		[ ! -d "$f" ] || cp -Rp "$f/." "$inputs/"
 	done
 	number=$(find "$inputs" -type f | wc -l | tr -d ' ')
-	rounds=$((executions / (number + 1) + 1))
+	cp -Rp "$inputs" "$place/known"
 	cd "$place"
-	: >"$place/figures"
 	alone=1
-	for times in "$rounds" $((3 * rounds)); do
-		TMPDIR=$work/tmp watched "$log.again" "$work/$key.test" -test.run "^$target\$" -test.count "$times" -test.v \
-			-test.paniconexit0 -test.timeout 20m -test.memprofile "$place/$times.mem" -test.memprofilerate 512
-		[ "$rc" -eq 0 ] || {
-			case $rc in
-			5) grep -v '^=== RUN\|^ *--- PASS' "$log.again" >>"$log" || true ;; # with what it was doing
-			6) ;;
-			*) rc=8 ;;
-			esac
+	all_kept=
+	for of in same new; do
+		: >"$place/figures"
+		for times in 1 3; do
+			if [ "$of" = same ]; then
+				count=$((times * (executions / (number + 1) + 1)))
+			else
+				count=1
+				rm -rf "$inputs"
+				"$work/newinputs" "$place/known" "$inputs" $((times * executions)) >"$log.again" 2>&1 || {
+					rc=8
+					return 0
+				}
+			fi
+			# With one processor and a collection at each little growth, what the pools and the caches of Go have at the
+			# end, which has a limit of its own, is a few KiB and not hundreds.
+			TMPDIR=$work/tmp watched "$log.again" env GOMAXPROCS=1 GOGC=10 "$work/$key.test" -test.run "^$target\$" \
+				-test.count "$count" -test.v -test.paniconexit0 -test.timeout 20m -test.memprofile "$place/$times.mem" -test.memprofilerate 1
+			[ "$rc" -eq 0 ] || {
+				case $rc in
+				5) grep -v '^=== RUN\|^ *--- PASS' "$log.again" >>"$log" || true ;; # with what it was doing
+				6) ;;
+				*) rc=8 ;;
+				esac
+				return 0
+			}
+			go tool pprof -sample_index=inuse_space -unit=B -top "$place/$times.mem" >"$log.again.top" 2>&1 || true
+			# "Showing nodes accounting for 33159B, 100% of 33159B total"
+			printf '%s %s\n' "$(grep -c "^=== RUN   $target/" "$log.again")" \
+				"$(sed -n 's/^Showing nodes accounting for .* of \([0-9.e+]*\)B\{0,1\} total.*/\1/p' "$log.again.top")" >>"$place/figures"
+		done
+		kept=$(awk 'NF == 2 { run[NR] = $1; size[NR] = $2 }
+			END { if (run[1] > 0 && run[2] > run[1]) printf "%.0f", (size[2] - size[1]) / (run[2] - run[1]) }' "$place/figures")
+		if [ -z "$kept" ]; then
+			rc=8
+			cat "$log.again.top" >>"$log.again"
 			return 0
-		}
-		go tool pprof -sample_index=inuse_space -unit=B -top "$place/$times.mem" >"$log.again.top" 2>&1 || true
-		# "Showing nodes accounting for 33159B, 100% of 33159B total"
-		printf '%s %s\n' "$(grep -c "^=== RUN   $target/" "$log.again")" \
-			"$(sed -n 's/^Showing nodes accounting for .* of \([0-9.e+]*\)B\{0,1\} total.*/\1/p' "$log.again.top")" >>"$place/figures"
+		elif [ "$kept" -gt "$max_kept" ]; then
+			rc=7
+			go tool pprof -sample_index=inuse_space -top -nodecount=10 -diff_base "$place/1.mem" "$place/3.mem" \
+				>"$log.again" 2>&1 || true
+			return 0
+		fi
+		[ "$kept" -gt 0 ] || kept=0 # it ended with less than it began with
+		all_kept="${all_kept:+$all_kept and }$kept"
 	done
-	kept=$(awk 'NF == 2 { run[NR] = $1; size[NR] = $2 }
-		END { if (run[1] > 0 && run[2] > run[1]) printf "%.0f", (size[2] - size[1]) / (run[2] - run[1]) }' "$place/figures")
-	if [ -z "$kept" ]; then
-		rc=8
-		cat "$log.again.top" >>"$log.again"
-	elif [ "$kept" -gt "$max_kept" ]; then
-		rc=7
-		go tool pprof -sample_index=inuse_space -top -nodecount=10 -diff_base "$place/$rounds.mem" "$place/$times.mem" \
-			>"$log.again" 2>&1 || true
-	else
-		rm -rf "$place"
-	fi
+	rm -rf "$place"
 }
 
 # --- One target: $0 one <work> <root> <seconds> <package folder> <target> ------------------------
@@ -230,8 +253,7 @@ if [ "${1-}" = one ]; then
 		again
 	fi
 	if [ "$rc" -eq 0 ]; then
-		[ "$kept" -gt 0 ] || kept=0 # it ended with less than it began with
-		echo "fuzz: ok   $folder $target: $summary in ${seconds} s, up to $took MiB; $kept bytes kept by each execution"
+		echo "fuzz: ok   $folder $target: $summary in ${seconds} s, up to $took MiB; $all_kept bytes kept by each execution, of the same inputs and of new ones"
 		mkdir -p "$known"
 		cp -Rp "$mine/$target/." "$known/" 2>/dev/null || true
 		touch "$known" # cp gave it the time of the copy, which is of the last new input
@@ -263,11 +285,12 @@ if [ "${1-}" = one ]; then
 		elif [ "$rc" -eq 6 ]; then
 			echo "fuzz: the memory of its processes could not be measured (/proc on Linux; footprint and ps on macOS)"
 		elif [ "$rc" -eq 7 ]; then
-			echo "fuzz: each execution leaves $kept bytes in use, and $max_kept is the most: it keeps memory. Between $rounds and"
-			echo "fuzz: $times times all the inputs in one process, this is what grew:"
+			[ "$of" = same ] && of="the same inputs again" || of="an input that it never had"
+			echo "fuzz: each execution, of $of, leaves $kept bytes in use, and $max_kept is the most: it keeps memory."
+			echo "fuzz: With three times as many executions in one process, this is what grew:"
 			sed 's/^/    | /' "$log.again"
 		elif [ "$rc" -eq 8 ]; then
-			echo "fuzz: the inputs did not run again in a single process, $times times, or the memory was not measured:"
+			echo "fuzz: the inputs ($of) did not run again in a single process, or the memory was not measured:"
 			grep -v '^=== RUN\|^ *--- PASS' "$log.again" | tail -n 60 | sed 's/^/    | /'
 		fi
 	} >"$log.report"
@@ -382,6 +405,7 @@ seconds=$((total * 2 / count))
 for folder in $(cut -d' ' -f1 "$work/targets" | uniq); do
 	go test -c -fuzz '^Fuzz' -o "$work/$(printf '%s' "$folder" | tr '/' '-').test" "./$folder"
 done
+go build -o "$work/newinputs" ./test/check/newinputs
 
 echo "fuzz: $count targets, $seconds seconds each, two at a time"
 xargs -P 2 -n 2 sh "$root/scripts/check-fuzz.sh" one "$work" "$root" "$seconds" <"$work/targets" &

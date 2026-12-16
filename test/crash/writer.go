@@ -198,7 +198,7 @@ func memoryMatches(ctx context.Context, s *store.Store) error {
 
 // possibleSets returns every set that the script may make in a zone.
 func possibleSets(zone key) []key {
-	out := []key{zone.set("", dns.TypeSOA), zone.set("", dns.TypeNS)}
+	out := []key{zone.set("", dns.TypeSOA), zone.set("", dns.TypeNS), zone.set("", dns.TypeCNAME)}
 	for i := range namesPerZone {
 		for _, t := range setTypes {
 			out = append(out, zone.set(fmt.Sprintf("n%d.", i), t))

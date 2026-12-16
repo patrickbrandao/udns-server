@@ -173,11 +173,12 @@ func (c *comparison) report(ctx context.Context, out io.Writer, list []accepted)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var idle []string // it waits most of the time, so it is done meanwhile
+	var idleTook time.Duration
 	var idleErr error
 	idleDone := make(chan struct{})
 	go func() {
 		defer close(idleDone)
-		idle, idleErr = c.idleConnections(ctx)
+		idle, idleTook, idleErr = c.idleConnections(ctx)
 	}()
 	r := c.run(ctx)
 	if r.failed != nil {
@@ -225,6 +226,8 @@ func (c *comparison) report(ctx context.Context, out io.Writer, list []accepted)
 	}{{"our server", c.tally}, {"the others", c.theirs}} {
 		say("the longest wait for an answer of %s was %v (%s); %d took %v or more", t.name, t.longest.Round(time.Millisecond), t.slowest, t.slow, c.slow)
 	}
+	say("the connections without use were closed after up to %v, and may be until %v after the %v of specs/005",
+		idleTook.Round(time.Millisecond), closeTolerance, c.idle)
 	say("%d differences, %d of them accepted, %d new, %d gone; %d answers wrong by themselves; %d lines in our log",
 		len(r.differences), len(r.differences)-len(v.unexpected), len(v.unexpected), len(v.stale), len(r.broken), len(logged))
 	if len(r.broken)+len(v.unexpected)+len(v.stale)+len(logged) > 0 {

@@ -304,6 +304,27 @@ func perform(t *testing.T, s *store.Store, m *model, next *step) {
 	m.apply(next, result.Version, s.ServerID())
 }
 
+// A restoration that comes back from another server is received, and not made again.
+func TestRestorationAgain(t *testing.T) {
+	dir, m, local := history(t, 1, func(m *model) bool { return m.paths[restored] > 0 && m.done[len(m.done)-1].Restore != nil })
+	s, err := store.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again := m.done[len(m.done)-1].again()
+	result, err := again.run(t.Context(), s)
+	if err != nil || !result.Known {
+		t.Errorf("known %t, %v", result.Known, err)
+	}
+	m.apply(again, again.Version, local)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := check(t.Context(), dir, m, local, nil, 0); err != nil {
+		t.Error(err)
+	}
+}
+
 func execute(t *testing.T, dir, query string, args ...any) {
 	t.Helper()
 	db, err := sql.Open("sqlite", filepath.Join(dir, databaseFile))
@@ -838,11 +859,15 @@ func TestTooFewInterruptionsInAPoint(t *testing.T) {
 	for p := range partOfTransaction {
 		r.paths[p] = 1
 	}
+	if err := r.run(t.Context()); err == nil || !strings.Contains(err.Error(), "none of the 10 interruptions fell in a write") {
+		t.Errorf("without an interruption in a write, the error is %v", err)
+	}
+	r.points[afterRecord] = 1
 	out.Reset()
 	if err := r.run(t.Context()); err != nil {
 		t.Errorf("the error is %v", err)
 	}
-	if got, want := strings.Count(out.String(), "NOTE: 1 interruptions were looked for"), int(pointCount)-len(brief); got != want {
+	if got, want := strings.Count(out.String(), "NOTE: 1 interruptions were looked for"), int(pointCount)-len(brief)-1; got != want {
 		t.Errorf("%d points are told, and not %d:\n%s", got, want, out.String())
 	}
 	start := time.Now()

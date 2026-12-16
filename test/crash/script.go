@@ -21,7 +21,8 @@ const (
 	serverCount  = 3
 	bigSet       = 1400 // bytes of data of a set in a big step
 	// clashNames are the names where the other servers put a CNAME with other sets, of which only one of the
-	// two stays in use. An edit that did it would be refused, so this server only deletes there.
+	// two stays in use. An edit that did it would be refused, so this server only deletes there. They do it at
+	// the top of the zones too, where the CNAME is never the one.
 	clashNames = 8
 )
 
@@ -191,6 +192,7 @@ func (s *step) what() string {
 func (s *step) again() *step {
 	b := *s
 	b.Again, b.later, b.Changes = true, nil, slices.Clone(s.Changes)
+	b.Restore = nil // it is a batch as any other, for who receives it
 	return &b
 }
 
@@ -240,6 +242,10 @@ func nextStep(seed uint64, life int, m *model) *step {
 func (a *author) next() *step {
 	if len(a.m.later) > 0 && a.IntN(2) == 0 {
 		// The deletion of author.twins takes longer: until it comes, there are changes in reserve.
+		// When it will bring back a set that lost, it comes before something else deletes the zone.
+		if i := slices.IndexFunc(a.m.later, func(s *step) bool { return s.Origin == gone && a.m.leavesLost(s) }); i >= 0 && a.IntN(2) == 0 {
+			return a.m.later[i]
+		}
 		if s := pick(a, a.m.later); s.Origin != gone || a.IntN(3) == 0 {
 			return s
 		}
@@ -535,7 +541,9 @@ func (a *author) servers() {
 // clash changes names that have, or had, a CNAME and other sets. This server only deletes, which may bring back
 // what was not in use.
 func (a *author) clash(zones []key) *step {
-	there := a.m.keys(func(k key) bool { return k.Kind == store.KindRRset && strings.HasPrefix(k.Name, "c") })
+	there := a.m.keys(func(k key) bool {
+		return k.Kind == store.KindRRset && (strings.HasPrefix(k.Name, "c") || k.Type == dns.TypeCNAME)
+	})
 	if len(there) > 0 && a.IntN(3) == 0 {
 		return a.batch(0, nil, func() { a.put(pick(a, there), store.OpDelete, value{}) })
 	}
@@ -545,6 +553,9 @@ func (a *author) clash(zones []key) *step {
 func (a *author) clashes(zone key) {
 	for range 2 + a.IntN(6) {
 		k := zone.set(fmt.Sprintf("c%d.", a.IntN(clashNames)), pick(a, clashTypes))
+		if a.IntN(10) == 0 {
+			k = zone.set("", dns.TypeCNAME)
+		}
 		if a.m.exists(k) && a.IntN(4) == 0 {
 			a.put(k, store.OpDelete, value{})
 		} else {
@@ -557,7 +568,7 @@ func (a *author) clashes(zone key) {
 // reserve, its own or of what belongs to it: all of them are void then. It is nil when there is nothing to void.
 func (a *author) voidReserve() *step {
 	owners := a.m.reserved()
-	if len(owners) == 0 || a.IntN(4) != 0 {
+	if len(owners) == 0 || a.IntN(3) != 0 {
 		return nil
 	}
 	owner := a.oneOf(owners)
@@ -662,6 +673,13 @@ func (a *author) twins() *step {
 		for _, c := range creation.Changes {
 			switch {
 			case c.Key.Type == dns.TypeSOA || c.Key.Type == dns.TypeNS || a.IntN(4) == 0:
+			case c.Key.Type != 0 && strings.HasPrefix(c.Key.Name, "c"):
+				// A set that cannot be with the one of ahead, which the deletion brings back.
+				k := c.Key
+				if k.Type = dns.TypeCNAME; c.Key.Type == dns.TypeCNAME {
+					k.Type = pick(a, setTypes)
+				}
+				a.put(k, store.OpPut, value{TTL: 60, Data: a.records(k.Type, 20)})
 			case !c.Key.owner() && a.IntN(4) == 0:
 				a.put(c.Key, store.OpDelete, value{})
 			case c.Key.Kind == store.KindRRset:

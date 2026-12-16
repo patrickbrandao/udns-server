@@ -610,20 +610,37 @@ func TestStraysAndSlowAnswers(t *testing.T) {
 	}
 }
 
+// deadlines is a connection that, with eachRead, has more time after each thing that comes.
+type deadlines struct {
+	net.Conn
+	eachRead bool
+	more     time.Duration
+}
+
+func (d deadlines) Read(b []byte) (int, error) {
+	n, err := d.Conn.Read(b)
+	if d.eachRead {
+		_ = d.SetReadDeadline(time.Now().Add(d.more))
+	}
+	return n, err
+}
+
 // When the server closes the connections that nobody uses.
 func TestIdleConnections(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
-		closeAfter  time.Duration // of the last thing that came
-		idle        time.Duration // what it should be
-		ourPatience time.Duration
-		extra       bool
-		want        string
+		closeAfter time.Duration // of the last message that came
+		idle       time.Duration // what it should be
+		extra      bool
+		eachByte   bool // the time starts again with each byte
+		want       string
 	}{
-		"right":           {300 * time.Millisecond, 200 * time.Millisecond, ourPatience, false, ""},
-		"too soon":        {0, time.Hour, ourPatience, false, ", and not 1h0m0s"},
-		"never":           {time.Hour, 0, defaultPatience, false, "still open after "},
-		"one more answer": {300 * time.Millisecond, 200 * time.Millisecond, ourPatience, true, "one more answer: 0102"},
+		"right":           {250 * time.Millisecond, 200 * time.Millisecond, false, false, ""},
+		"too soon":        {0, time.Hour, false, false, ", and not 1h0m0s"},
+		"never":           {time.Hour, 0, false, false, "still open after "},
+		"one more answer": {250 * time.Millisecond, 200 * time.Millisecond, true, false, "one more answer: 0102"},
+		// The whole query comes in the end, because each byte extends the deadline.
+		"a limit for each byte": {250 * time.Millisecond, 200 * time.Millisecond, false, true, "a query a byte at a time, at 127.0.0.1:"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -640,7 +657,7 @@ func TestIdleConnections(t *testing.T) {
 					go func() {
 						defer func() { _ = conn.Close() }()
 						for {
-							b, err := receive(conn, "tcp", time.Now().Add(c.closeAfter), nil)
+							b, err := receive(deadlines{conn, c.eachByte, c.closeAfter}, "tcp", time.Now().Add(c.closeAfter), nil)
 							if err != nil {
 								return
 							}
@@ -653,11 +670,14 @@ func TestIdleConnections(t *testing.T) {
 				}
 			}()
 			address := ln.Addr().String()
-			c2 := &comparison{ours: target{name: "udns", address: address, six: address}, idle: c.idle, ourPatience: c.ourPatience}
-			wrong, err := c2.idleConnections(t.Context())
+			c2 := &comparison{ours: target{name: "udns", address: address, six: address}, idle: c.idle, ourPatience: ourPatience}
+			wrong, took, err := c2.idleConnections(t.Context())
 			must(t, err)
 			if got := strings.Join(wrong, "\n"); c.want == "" && got != "" || !strings.Contains(got, c.want) {
 				t.Errorf("no %q in\n%s", c.want, got)
+			}
+			if c.want == "" && took < c.closeAfter {
+				t.Errorf("the longest took %v", took)
 			}
 		})
 	}

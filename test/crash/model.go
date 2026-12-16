@@ -124,10 +124,14 @@ func (m *model) reserved() []key {
 }
 
 // active reports whether a set is in use (specs/008, "Quem vence"): a CNAME only when it is newer than every other
-// set of its name, and the others only when it is not. A deletion counts as in use.
+// set of its name, and the others only when it is not. At the top of a zone no CNAME is valid, so it never is. A
+// deletion counts as in use.
 func (m *model) active(k key) bool {
-	if m.current(k).Op == store.OpDelete {
+	switch {
+	case m.current(k).Op == store.OpDelete:
 		return true
+	case k.Name == k.Zone:
+		return k.Type != dns.TypeCNAME
 	}
 	var cname, others store.Version
 	for _, t := range clashTypes {
@@ -143,6 +147,18 @@ func (m *model) active(k key) bool {
 		}
 	}
 	return cname.IsZero() || others.IsZero() || (k.Type == dns.TypeCNAME) == others.Less(cname)
+}
+
+// leavesLost reports whether the deletion of a zone leaves a set that is not in use now, since it was made under
+// a newer creation.
+func (m *model) leavesLost(deletion *step) bool {
+	for k := range m.facts {
+		if k.Kind == store.KindRRset && k.zone() == deletion.Changes[0].Key && k.Name != k.Zone && m.exists(k) && !m.active(k) &&
+			!m.current(k).Created.Zone.Less(deletion.Version) {
+			return true
+		}
+	}
+	return false
 }
 
 // allActive reports whether every set of the name of k is in use.
@@ -420,6 +436,7 @@ func (m *model) raise(owner key, version store.Version) {
 		}
 	}
 
+	lost := m.keys(func(k key) bool { return k.Kind == store.KindRRset && k.zone() == owner && !m.active(k) })
 	m.floor[owner] = version
 	if m.created[owner].Less(version) {
 		delete(m.created, owner)
@@ -442,6 +459,9 @@ func (m *model) raise(owner key, version store.Version) {
 		} else {
 			delete(m.facts, k)
 		}
+	}
+	if slices.ContainsFunc(lost, func(k key) bool { return m.current(k) != nil && m.active(k) }) {
+		m.paths[zoneRevived]++
 	}
 }
 

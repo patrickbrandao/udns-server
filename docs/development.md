@@ -341,6 +341,18 @@ A package with test files that passes without running a single test checks nothi
 is listed as `NO TESTS <package>`: a `TestMain` that exits without calling `m.Run`, or a package whose test files hold
 only benchmarks. `go test` prints `ok` for such a package; `testreport` sees that no test of it started.
 
+With the race detector and atomic coverage, the ordering and concurrency tests in `internal/store` spend most of their
+time in SQLite transactions (`store.transact`), which can stretch to several minutes of wall time during `make check`
+when local and Linux runs compete for CPU. In one Linux container run of `./internal/store` alone under load, the suite
+took 127 seconds of wall time, led by `TestSimultaneousDNSSEC` (35.26 s), `TestRestoreTooLarge` (10.48 s), and
+`TestEveryOrder` (8.56 s). The CPU profile recorded 106.84 seconds of samples: `store.transact` accounted for 72.56 s
+(67.9% cumulative), preparing SQLite statements (`modernc.org/sqlite/lib._sqlite3Prepare`) for 36.56 s (34.2%),
+executing statements (`Xsqlite3_step`) for 27.88 s (26.1%), and Go pointer checks (`runtime.checkptrBase`, implicitly
+enabled by `-race` over the pure-Go ccgo SQLite pointer arithmetic) for 34.09 s (31.9% cumulative, 21.21 s flat). These
+figures include work in callees and can overlap. To profile a run, use
+`go test -race -covermode=atomic -count=1 -cpuprofile=cpu.out -o store.test ./internal/store` and
+`go tool pprof -top -cum store.test cpu.out`.
+
 ### The test stage of the image
 
 `scripts/check-image.sh` builds the stage `test` of the `Dockerfile` with the builder of the current Docker context. It
@@ -360,8 +372,12 @@ of the build with the files here, also when the tests fail:
 - when they are not, it says so and builds once more, with a name that has the sum of these files: that copy never had
   another content, and the same files always have the same name, so it adds one copy of the context (5 MB today) to the
   build cache for each content where this happens;
+- when the build stops before it has the list, as with a `go.mod` of the other tree that cannot be read, it also builds
+  once more, with a name that has the sum of every file that Git lists here;
+- when tests failed, the list comes from a second build, and Docker may have got other files in between. The first build
+  prints the sum of its own list, and if it is not the same, or is not there, it also builds once more;
 - when they are still not, a file changed during the step, which fails; and so it does, with the cause, when the sums
-  cannot be calculated, in the build or here.
+  cannot be calculated, in the second build or here.
 
 The link to the working tree, the list and the output are in a folder of each run, `.cache/check/image-test.<random>/`,
 removed at the end: runs at the same time in one working tree do not touch each other, and the log is the one of the
@@ -484,10 +500,14 @@ answers twice. So `ask.go` counts, for ours:
   (`allowedSlow`), since in a busy machine they are slow too. One that takes 20 seconds counts as lost. The summary has
   the longest wait of ours and of the others, and for which question.
 
-A connection without use has to be closed after 10 seconds, and not before: one with nothing sent, one after an
-answer, and one with a part of a query, over IPv4 and IPv6, while the questions go on. Then `connections.go` sends
-many queries in one connection, one after the other and all at once, over IPv4 and IPv6: every answer has to come in
-it, and the server has to close it after `FORMERR`, and when the client has closed its side.
+A connection without use has to be closed after 10 seconds, and not before: one with nothing sent, one after an answer,
+one with a part of a query, and two that send a byte of a query at each second, which gives them no more time, over IPv4
+and IPv6, while the questions go on. It may be closed up to 2 seconds late (`closeTolerance` in `connections.go`),
+counted in steps of a quarter of a second: when the machine stops for a while, our server stops with it, and that counts
+as one step. Three consecutive runs under load reported maximum closure times of 10.002, 10.002 and 10.001
+seconds. Then `connections.go` sends many queries in one connection, one after the other and all at once, over IPv4
+and IPv6: every answer has to come in it, and the server has to close it after `FORMERR`, and when the client has closed
+its side.
 
 #### Accepted differences
 
@@ -575,13 +595,17 @@ does. It kills that process with `SIGKILL`, checks what is left, and starts the 
 others with a database of schema version 1, which the first start has to copy and migrate.
 
 - **What is written:** edits of this server and batches of four others; sets of records of several zones at once, large
-  batches; zones, DNSSEC and TSIG keys, accounts, tokens and permissions created, deleted and created again; and servers
-  of the group. The process also closes the store and opens it again. The batches of the other servers include:
+  batches; zones, DNSSEC and TSIG keys, accounts, tokens and permissions created, deleted and created again; servers of
+  the group; and restorations, of what the sets of a zone had before a batch or of what the batch wrote, each one after
+  its preview, which has to find as many changes as the program does. Names with a `CNAME` are not restored here. The
+  process also closes the store and opens it again. The batches of the other servers include:
   - changes that lose to later ones, and batches that arrive after a later one of the same server;
   - the same zone or account created in two servers that did not know of each other, changed in a third one, and deleted
     in a fourth one, in any order: the changes that lost stay in reserve until the deletion comes;
   - deletions and new creations of a zone, and of an account, with changes in reserve, which are void from then on;
-  - a CNAME with other sets at the same name, of which only the CNAME or the others are in use;
+  - a CNAME with other sets at the same name, of which only the CNAME or the others are in use, also when what was in
+    use goes away with the zone that had it, and the rest comes back;
+  - a CNAME at the top of a zone, which is kept and never in use;
   - batches without a private part, and the same ones with it;
   - batches that are there already: old ones, and, after each interruption, the one that was being written.
 - **The full reserve:** an item keeps at most 256 changes in reserve, and the ones that do not fit are marked in the
@@ -612,12 +636,13 @@ others with a database of schema version 1, which the first start has to copy an
   `udns.db-shm`, and, during a start, from the copy of the database and the version of the schema. The summary has how
   many interruptions fell in each point, and how many times each of the paths above was taken, with one line for each
   reason of a refusal.
-- **How many of each:** at least 5. In the second half of the run, the interruptions look for the points that have
-  less, and the run goes on up to twice as many interruptions until all have them. After that, a path with less than 5
-  fails the run, because the script alone decides it. A point does not, because it depends on how the machine shares
-  its time: the summary has a line `NOTE` for it, and for the interruptions that left a part of a transaction in the
-  log. Three points that last for a moment are not looked for: the recovery of the log, the end of a migration, and
-  the end of the close.
+- **How many of each:** at least 5. In the second half of the run, the interruptions look for the points that have less,
+  and the run goes on up to twice as many interruptions until all have them. After that, a path with less than 5 fails
+  the run, because the script alone decides it. A point does not, because it depends on how the machine shares its time:
+  the summary has a line `NOTE` for it, and for the interruptions that left a part of a transaction in the log. But a
+  run without any interruption from the beginning of a write to its confirmation fails, since it proves nothing. Three
+  points that last for a moment are not looked for: the recovery of the log, the end of a migration, and the end of the
+  close.
 - **The seed** is in the first line. `-seed` makes the same batches again, in the same order; the moments of the
   interruptions depend on the machine too. For 2000 interruptions:
   `sh scripts/check-cache.sh sh scripts/check-crash.sh .cache/check -n 2000`. On this machine, without Docker:
@@ -649,10 +674,15 @@ step. In `make check` these functions run only with their seeds and with the inp
   seconds fails too, since the go command says that it passed when the time is over while an input is running.
 - **Memory that is kept:** after the time of each target, all its inputs run again in a single process, at least 1000
   executions and then three times as many, and the heap in use at the end of both is compared, with the profile of
-  memory of Go. It may not grow by more than 128 bytes for each execution more (`max_kept` in the script); the line of each
-  target has the number: from 1 to 24 until now. While the target is fuzzed this cannot be seen, because the go command
-  starts its process again at each new input, and what it kept goes away with it. Only what the inputs reach, and what
-  Go allocates, is seen.
+  memory of Go. Then it does the same with 1000 and 3000 inputs that the target never had, each one once: what is kept
+  for each name or address, as in a map, does not grow with the same inputs. `test/check/newinputs` makes them from the
+  ones that the target has: other letters and digits in the same places, so that a query is still one, about another
+  name. The heap may not grow by more than 48 bytes for each execution more (`max_kept` in the script), and the line of
+  each target reports both numbers. Across three full runs, the maxima were 10 bytes for repeated inputs and 18 bytes
+  for distinct inputs. Memory that has a limit of its own counts too, if it is not reached
+  in the first 1000 executions; no target has any now. While the target is fuzzed this cannot be seen, because the go
+  command starts its process again at each new input, and what it kept goes away with it. Only what the inputs reach,
+  and what Go allocates, is seen.
 - **Memory that is taken:** a target whose processes take more than 1024 MiB together (`max_memory`) fails: an input
   takes too much, or it keeps a lot, and specs/005 asks for a limit. Its worker is ended in a way that makes the go
   command save the input that was running, as any other that fails; when it was making another input smaller, it does
