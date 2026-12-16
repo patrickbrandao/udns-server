@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
@@ -795,63 +796,69 @@ func TestRoleLost(t *testing.T) {
 
 // Only some requests that may take much memory go at the same time; the others wait, and for no longer than their own time.
 func TestLargeRequestsWait(t *testing.T) {
-	x := newTester(t)
-	x.addZone("example.com")
-	admin := x.signedIn("admin", true, false)
-	if cap(x.large) != 4 {
-		t.Fatalf("%d large requests at the same time", cap(x.large))
-	}
-	for range 4 {
-		x.large <- struct{}{}
-	}
-	x.clock = x.clock.Add(time.Second)
-	c := call{method: get, path: "/zones/example.com/rrsets", session: admin}
-	done := make(chan int)
-	go func() {
-		status, _ := x.serveRaw(c.request(t))
-		done <- status
-	}()
-	// The small ones do not wait.
-	x.do(call{method: get, path: "/zones/example.com", session: admin}).want(200, "")
-	select {
-	case status := <-done:
-		t.Fatalf("it did not wait: %d", status)
-	default:
-	}
-	<-x.large
-	if status := <-done; status != 200 {
-		t.Errorf("after the wait: %d", status)
-	}
-	x.large <- struct{}{}
-	// The one that waited sees what its account may see at the end.
-	viewer := x.signedIn("viewer", false, false)
-	p := x.permit("viewer", "example.com", auth.Viewer)
-	waits := call{method: get, path: "/zones/example.com/rrsets", session: viewer}
-	before := x.store.calls()
-	h := waits.request(t)
-	go func() {
-		status, _ := x.serveRaw(h)
-		done <- status
-	}()
-	for x.store.calls() == before { // until it goes past the first check
-		time.Sleep(time.Millisecond)
-	}
-	x.do(call{method: del, path: "/users/viewer/permissions/example.com", session: admin, ifMatch: p.Version.String()}).want(204, "")
-	<-x.large
-	if status := <-done; status != 404 || len(x.large) != 3 {
-		t.Errorf("without the permission, after the wait: %d, and %d places taken", status, len(x.large))
-	}
-	x.large <- struct{}{}
-	for _, c := range []call{
-		c, {method: get, path: "/zones/example.com/history", session: admin}, {method: post, path: "/zones/example.com/batches", session: admin, body: object{"changes": []any{}}},
-		{method: post, path: "/zones/example.com/restore?dry_run=true", session: admin, body: object{"scope": "instant", "batch": "a"}},
-	} {
-		h := c.request(t)
-		ctx, cancel := context.WithTimeout(h.Context(), 100*time.Millisecond)
-		x.clock = x.clock.Add(time.Second)
-		if status, body := x.serveRaw(h.WithContext(ctx)); status != 503 || body["code"] != "overloaded" {
-			t.Errorf("%s: %d %v", c.path, status, body)
+	synctest.Test(t, func(t *testing.T) {
+		x := newTester(t)
+		x.addZone("example.com")
+		admin := x.signedIn("admin", true, false)
+		if cap(x.large) != 4 {
+			t.Fatalf("%d large requests at the same time", cap(x.large))
 		}
-		cancel()
-	}
+		for range 4 {
+			x.large <- struct{}{}
+		}
+		x.clock = x.clock.Add(time.Second)
+		c := call{method: get, path: "/zones/example.com/rrsets", session: admin}
+		done := make(chan int, 1)
+		h := c.request(t)
+		go func() {
+			status, _ := x.serveRaw(h)
+			done <- status
+		}()
+		synctest.Wait()
+		// The small ones do not wait.
+		x.do(call{method: get, path: "/zones/example.com", session: admin}).want(200, "")
+		select {
+		case status := <-done:
+			t.Fatalf("it did not wait: %d", status)
+		default:
+		}
+		<-x.large
+		if status := <-done; status != 200 {
+			t.Errorf("after the wait: %d", status)
+		}
+		x.large <- struct{}{}
+		// The one that waited sees what its account may see at the end.
+		viewer := x.signedIn("viewer", false, false)
+		p := x.permit("viewer", "example.com", auth.Viewer)
+		waits := call{method: get, path: "/zones/example.com/rrsets", session: viewer}
+		h = waits.request(t)
+		go func() {
+			status, _ := x.serveRaw(h)
+			done <- status
+		}()
+		synctest.Wait()
+		select {
+		case status := <-done:
+			t.Fatalf("viewer did not wait: %d", status)
+		default:
+		}
+		x.do(call{method: del, path: "/users/viewer/permissions/example.com", session: admin, ifMatch: p.Version.String()}).want(204, "")
+		<-x.large
+		if status := <-done; status != 404 || len(x.large) != 3 {
+			t.Errorf("without the permission, after the wait: %d, and %d places taken", status, len(x.large))
+		}
+		x.large <- struct{}{}
+		for _, c := range []call{
+			c, {method: get, path: "/zones/example.com/history", session: admin}, {method: post, path: "/zones/example.com/batches", session: admin, body: object{"changes": []any{}}},
+			{method: post, path: "/zones/example.com/restore?dry_run=true", session: admin, body: object{"scope": "instant", "batch": "a"}},
+		} {
+			h := c.request(t)
+			ctx, cancel := context.WithTimeout(h.Context(), 100*time.Millisecond)
+			x.clock = x.clock.Add(time.Second)
+			if status, body := x.serveRaw(h.WithContext(ctx)); status != 503 || body["code"] != "overloaded" {
+				t.Errorf("%s: %d %v", c.path, status, body)
+			}
+			cancel()
+		}
+	})
 }
