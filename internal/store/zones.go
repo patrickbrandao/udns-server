@@ -353,3 +353,15 @@ func (s *Store) publish(zones *zoneCopies, changed []Key) {
 		sub.add(changed)
 	}
 }
+
+// publishAll puts in place the zones after a full snapshot import and marks every subscription as Missed.
+func (s *Store) publishAll(zones *zoneCopies) {
+	old := s.copies.Load()
+	s.copies.Store(zones)
+	s.observeServed(old, zones)
+	s.subscriptionsMu.Lock()
+	defer s.subscriptionsMu.Unlock()
+	for sub := range s.subscriptions {
+		sub.miss()
+	}
+}

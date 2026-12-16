@@ -1,12 +1,15 @@
 package store
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 )
@@ -20,6 +23,8 @@ const (
 	// MaxItemSize is the largest size of the value of an item with its private part. An edit of the
 	// item has two of them, the new one and the previous one, and always fits a batch.
 	MaxItemSize = 511 << 10
+	// MaxWireMessageSize is the maximum size of a UTF-8 JSON message on the sync channel (specs/008).
+	MaxWireMessageSize = 4 << 20
 
 	// maxSequence is the last number that JSON carries exactly in every language.
 	maxSequence = 1<<53 - 1
@@ -372,4 +377,314 @@ func (e itemErrors) err() error {
 	}
 	slices.SortStableFunc(e, func(a, b *ItemError) int { return a.Index - b.Index })
 	return &InvalidError{Items: e}
+}
+
+// Wire encoding for the TLS synchronization channel (specs/008).
+// Unlike standard encoding/json on Private (which redacts and refuses to unmarshal), these helpers
+// intentionally serialize Created, PrivateOmitted and decrypted Private bytes for peer sync over TLS.
+
+type wireKey struct {
+	Kind    Kind   `json:"kind"`
+	Zone    string `json:"zone,omitempty"`
+	View    string `json:"view,omitempty"`
+	Name    string `json:"name,omitempty"`
+	Type    uint16 `json:"type,omitempty"`
+	Account string `json:"account,omitempty"`
+	ID      string `json:"id,omitempty"`
+}
+
+type wireCreations struct {
+	Zone    string `json:"zone,omitempty"`
+	Account string `json:"account,omitempty"`
+}
+
+type wireRRset struct {
+	TTL  uint32   `json:"ttl"`
+	Data [][]byte `json:"data"`
+}
+
+type wireValue struct {
+	RRset *wireRRset      `json:"rrset,omitempty"`
+	Data  json.RawMessage `json:"data,omitempty"`
+}
+
+type wireChange struct {
+	Key             wireKey        `json:"key"`
+	Op              Op             `json:"op"`
+	Value           *wireValue     `json:"value,omitempty"`
+	Created         *wireCreations `json:"created,omitempty"`
+	Private         []byte         `json:"private,omitempty"`
+	PrivateOmitted  bool           `json:"private_omitted,omitempty"`
+	Previous        *wireValue     `json:"previous,omitempty"`
+	PreviousVersion string         `json:"previous_version,omitempty"`
+	Seen            string         `json:"seen,omitempty"`
+}
+
+type wireBatch struct {
+	Origin  string       `json:"origin"`
+	Seq     uint64       `json:"seq"`
+	Version string       `json:"version"`
+	Author  string       `json:"author,omitempty"`
+	Source  Source       `json:"source"`
+	Time    int64        `json:"time"`
+	Changes []wireChange `json:"changes"`
+}
+
+func toWireName(n dns.Name) string {
+	if n.IsRoot() {
+		return ""
+	}
+	return n.String()
+}
+
+func fromWireName(s string) (dns.Name, error) {
+	if s == "" {
+		return dns.Name{}, nil
+	}
+	return dns.ParseName(s)
+}
+
+func toWireVersion(v Version) string {
+	if v.IsZero() {
+		return ""
+	}
+	return v.String()
+}
+
+func fromWireVersion(s string) (Version, error) {
+	if s == "" {
+		return Version{}, nil
+	}
+	return ParseVersion(s)
+}
+
+func toWireKey(k Key) wireKey {
+	return wireKey{
+		Kind:    k.Kind,
+		Zone:    toWireName(k.Zone),
+		View:    k.View,
+		Name:    toWireName(k.Name),
+		Type:    uint16(k.Type),
+		Account: k.Account,
+		ID:      k.ID,
+	}
+}
+
+func fromWireKey(w wireKey) (Key, error) {
+	zone, err := fromWireName(w.Zone)
+	if err != nil {
+		return Key{}, fmt.Errorf("zone: %w", err)
+	}
+	name, err := fromWireName(w.Name)
+	if err != nil {
+		return Key{}, fmt.Errorf("name: %w", err)
+	}
+	return Key{
+		Kind:    w.Kind,
+		Zone:    zone,
+		View:    w.View,
+		Name:    name,
+		Type:    dns.Type(w.Type),
+		Account: w.Account,
+		ID:      w.ID,
+	}, nil
+}
+
+func toWireCreations(c Creations) *wireCreations {
+	if c.Zone.IsZero() && c.Account.IsZero() {
+		return nil
+	}
+	return &wireCreations{
+		Zone:    toWireVersion(c.Zone),
+		Account: toWireVersion(c.Account),
+	}
+}
+
+func fromWireCreations(w *wireCreations) (Creations, error) {
+	if w == nil {
+		return Creations{}, nil
+	}
+	z, err := fromWireVersion(w.Zone)
+	if err != nil {
+		return Creations{}, fmt.Errorf("zone creation: %w", err)
+	}
+	a, err := fromWireVersion(w.Account)
+	if err != nil {
+		return Creations{}, fmt.Errorf("account creation: %w", err)
+	}
+	return Creations{Zone: z, Account: a}, nil
+}
+
+func toWireValue(v Value) (*wireValue, error) {
+	if v.IsZero() {
+		return nil, nil
+	}
+	if v.Data != nil && (v.Raw != nil || v.RRset != nil) {
+		return nil, ErrValueKind
+	}
+	if v.Raw != nil {
+		return &wireValue{RRset: &wireRRset{TTL: v.Raw.TTL, Data: v.Raw.Data}}, nil
+	}
+	if v.RRset != nil {
+		raw := rawOf(v.RRset)
+		return &wireValue{RRset: &wireRRset{TTL: raw.TTL, Data: raw.Data}}, nil
+	}
+	return &wireValue{Data: v.Data}, nil
+}
+
+func fromWireValue(w *wireValue) (Value, error) {
+	if w == nil {
+		return Value{}, nil
+	}
+	if w.RRset != nil && len(w.Data) > 0 {
+		return Value{}, ErrValueKind
+	}
+	if w.RRset != nil {
+		return Value{Raw: &RawRRset{TTL: w.RRset.TTL, Data: w.RRset.Data}}, nil
+	}
+	if len(w.Data) > 0 {
+		return Value{Data: w.Data}, nil
+	}
+	return Value{}, ErrData
+}
+
+func toWireBatch(b Batch) (wireBatch, error) {
+	wb := wireBatch{
+		Origin:  b.Origin.String(),
+		Seq:     b.Seq,
+		Version: toWireVersion(b.Version),
+		Author:  b.Author,
+		Source:  b.Source,
+		Time:    b.Time.Truncate(time.Millisecond).UTC().UnixMilli(),
+		Changes: make([]wireChange, len(b.Changes)),
+	}
+	for i, c := range b.Changes {
+		val, err := toWireValue(c.Value)
+		if err != nil {
+			return wireBatch{}, fmt.Errorf("change %d value: %w", i, err)
+		}
+		prev, err := toWireValue(c.Previous)
+		if err != nil {
+			return wireBatch{}, fmt.Errorf("change %d previous: %w", i, err)
+		}
+		var priv []byte
+		if len(c.Private) > 0 {
+			priv = bytes.Clone(c.Private.Reveal())
+		}
+		wb.Changes[i] = wireChange{
+			Key:             toWireKey(c.Key),
+			Op:              c.Op,
+			Value:           val,
+			Created:         toWireCreations(c.Created),
+			Private:         priv,
+			PrivateOmitted:  c.PrivateOmitted,
+			Previous:        prev,
+			PreviousVersion: toWireVersion(c.PreviousVersion),
+			Seen:            toWireVersion(c.Seen),
+		}
+	}
+	return wb, nil
+}
+
+func fromWireBatch(wb wireBatch) (Batch, error) {
+	origin, err := ParseServerID(wb.Origin)
+	if err != nil {
+		return Batch{}, fmt.Errorf("origin: %w", err)
+	}
+	version, err := fromWireVersion(wb.Version)
+	if err != nil {
+		return Batch{}, fmt.Errorf("version: %w", err)
+	}
+	b := Batch{
+		BatchInfo: BatchInfo{
+			Origin:  origin,
+			Seq:     wb.Seq,
+			Version: version,
+			Author:  wb.Author,
+			Source:  wb.Source,
+			Time:    time.UnixMilli(wb.Time).UTC(),
+		},
+		Changes: make([]Change, len(wb.Changes)),
+	}
+	for i, wc := range wb.Changes {
+		k, err := fromWireKey(wc.Key)
+		if err != nil {
+			return Batch{}, fmt.Errorf("change %d key: %w", i, err)
+		}
+		val, err := fromWireValue(wc.Value)
+		if err != nil {
+			return Batch{}, fmt.Errorf("change %d value: %w", i, err)
+		}
+		prev, err := fromWireValue(wc.Previous)
+		if err != nil {
+			return Batch{}, fmt.Errorf("change %d previous: %w", i, err)
+		}
+		created, err := fromWireCreations(wc.Created)
+		if err != nil {
+			return Batch{}, fmt.Errorf("change %d created: %w", i, err)
+		}
+		prevVer, err := fromWireVersion(wc.PreviousVersion)
+		if err != nil {
+			return Batch{}, fmt.Errorf("change %d previous_version: %w", i, err)
+		}
+		seen, err := fromWireVersion(wc.Seen)
+		if err != nil {
+			return Batch{}, fmt.Errorf("change %d seen: %w", i, err)
+		}
+		var priv Private
+		if len(wc.Private) > 0 {
+			priv = Private(bytes.Clone(wc.Private))
+		}
+		b.Changes[i] = Change{
+			Key:             k,
+			Op:              wc.Op,
+			Value:           val,
+			Created:         created,
+			Private:         priv,
+			PrivateOmitted:  wc.PrivateOmitted,
+			Previous:        prev,
+			PreviousVersion: prevVer,
+			Seen:            seen,
+		}
+	}
+	return b, nil
+}
+
+func checkWireJSON(data []byte) error {
+	if len(data) > MaxWireMessageSize {
+		return fmt.Errorf("wire message exceeds %d bytes: %w", MaxWireMessageSize, ErrBatchSize)
+	}
+	if !utf8.Valid(data) {
+		return fmt.Errorf("wire message is not valid UTF-8: %w", ErrData)
+	}
+	return nil
+}
+
+// MarshalWireBatch encodes a batch as UTF-8 JSON for transmission over the TLS sync channel,
+// explicitly including Created, PrivateOmitted and decrypted Private bytes (specs/008).
+func MarshalWireBatch(b Batch) ([]byte, error) {
+	wb, err := toWireBatch(b)
+	if err != nil {
+		return nil, err
+	}
+	out, err := json.Marshal(wb)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > MaxWireMessageSize {
+		return nil, fmt.Errorf("wire batch exceeds %d bytes: %w", MaxWireMessageSize, ErrBatchSize)
+	}
+	return out, nil
+}
+
+// UnmarshalWireBatch decodes a batch produced by MarshalWireBatch.
+func UnmarshalWireBatch(data []byte) (Batch, error) {
+	if err := checkWireJSON(data); err != nil {
+		return Batch{}, err
+	}
+	var wb wireBatch
+	if err := json.Unmarshal(data, &wb); err != nil {
+		return Batch{}, err
+	}
+	return fromWireBatch(wb)
 }

@@ -182,6 +182,7 @@ func productRules() *rules {
 			"internal/store/migrations/0002_items.sql",
 			"internal/store/migrations/0003_dnssec_waits.sql",
 			"internal/store/migrations/0004_dnssec_waits_and_shown.sql",
+			"internal/store/migrations/0005_sync_state.sql",
 			"web/dist-missing/index.html",
 			"web/public/favicon.svg",
 			"web/src/api/problem-codes.json",

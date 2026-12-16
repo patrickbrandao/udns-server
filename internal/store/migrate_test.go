@@ -278,3 +278,134 @@ func TestTornLog(t *testing.T) {
 		}
 	}
 }
+
+// Reopening a database that is already at the latest schema version still rotates excess copies
+// below current (closing the crash window between the last migration commit and rotateCopies).
+func TestRotateExcessCopiesOnOpen(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeTest(t, s)
+
+	migrations, err := loadMigrations(migrationFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := len(migrations)
+	if current < 5 {
+		t.Fatalf("expected at least 5 migrations, got %d", current)
+	}
+
+	// Place 4 copies below current (schema-1..schema-4) plus one at/above current.
+	for _, v := range []int{1, 2, 3, 4, current, current + 1} {
+		writeFile(t, filepath.Join(dir, copyFile(v)), []byte("copy"))
+	}
+
+	s, err = Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Warnings()) != 0 {
+		t.Errorf("unexpected warnings: %q", s.Warnings())
+	}
+	closeTest(t, s)
+
+	// Only the two highest copies below current (3 and 4) stay; 1 and 2 are removed; >= current untouched.
+	for v, want := range map[int]bool{
+		1:           false,
+		2:           false,
+		3:           true,
+		4:           true,
+		current:     true,
+		current + 1: true,
+	} {
+		if got := exists(t, filepath.Join(dir, copyFile(v))); got != want {
+			t.Errorf("%s exists = %v, want %v", copyFile(v), got, want)
+		}
+	}
+
+	// An unremovable excess copy warns without refusing to open.
+	if err := os.MkdirAll(filepath.Join(dir, copyFile(1), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Warnings(); len(got) != 1 || !strings.Contains(got[0], "old copies") {
+		t.Errorf("warnings = %q, want old copies warning", got)
+	}
+	closeTest(t, s)
+}
+
+// Migration 0005 preserves server identity and key_check, marks existing databases with data as
+// first_copy_done = 1, and leaves empty databases at first_copy_done = 0 and group_id = NULL.
+func TestMigration0005SyncState(t *testing.T) {
+	all, err := loadMigrations(migrationFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema4 := all[:4]
+
+	t.Run("existing database with data", func(t *testing.T) {
+		dir := t.TempDir()
+		s, err := open(t.Context(), dir, schema4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.loadZones(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		id := s.ServerID()
+		if _, err := s.Commit(t.Context(), Edit{
+			Author: "admin",
+			Source: SourceCLI,
+			Items:  newZone(testZone),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		closeTest(t, s)
+
+		upgraded, err := Open(t.Context(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeTest(t, upgraded)
+		if upgraded.ServerID() != id {
+			t.Errorf("ServerID changed: got %s, want %s", upgraded.ServerID(), id)
+		}
+		if gid, ok := upgraded.GroupID(); ok || gid != nil {
+			t.Errorf("GroupID = (%x, %v), want (nil, false)", gid, ok)
+		}
+		if !upgraded.FirstCopyDone() {
+			t.Error("FirstCopyDone() = false for migrated database with existing data, want true")
+		}
+	})
+
+	t.Run("empty schema 4 database", func(t *testing.T) {
+		dir := t.TempDir()
+		s, err := open(t.Context(), dir, schema4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := s.ServerID()
+		closeTest(t, s)
+
+		upgraded, err := Open(t.Context(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeTest(t, upgraded)
+		if upgraded.ServerID() != id {
+			t.Errorf("ServerID changed: got %s, want %s", upgraded.ServerID(), id)
+		}
+		if gid, ok := upgraded.GroupID(); ok || gid != nil {
+			t.Errorf("GroupID = (%x, %v), want (nil, false)", gid, ok)
+		}
+		if upgraded.FirstCopyDone() {
+			t.Error("FirstCopyDone() = true for empty migrated database, want false")
+		}
+	})
+}

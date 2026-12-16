@@ -83,3 +83,14 @@ func (sub *Subscription) add(keys []Key) {
 	default: // it is there already
 	}
 }
+
+func (sub *Subscription) miss() {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	sub.pending = Changes{Missed: true}
+	clear(sub.seen)
+	select {
+	case sub.ready <- struct{}{}:
+	default: // it is there already
+	}
+}

@@ -13,10 +13,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -38,6 +40,9 @@ const (
 	// readers is the number of reading connections. Each one may keep 2 MiB of pages in
 	// memory; DNS answers never use them (specs/001, RF-03).
 	readers = 4
+
+	// GroupIDSize is the byte length of the group identity (specs/008).
+	GroupIDSize = 16
 )
 
 // ServerID is the identity of a server: 64 bits drawn on its first start, never zero.
@@ -45,6 +50,15 @@ type ServerID uint64
 
 // String returns the identity as 16 hexadecimal digits.
 func (id ServerID) String() string { return fmt.Sprintf("%016x", uint64(id)) }
+
+// ParseServerID reads what ServerID.String writes.
+func ParseServerID(s string) (ServerID, error) {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 8 {
+		return 0, errors.New("a server identity has 16 hexadecimal digits")
+	}
+	return ServerID(binary.BigEndian.Uint64(b)), nil
+}
 
 // Store is the open database of a server. Its methods may be called concurrently.
 type Store struct {
@@ -54,12 +68,17 @@ type Store struct {
 	warnings []string
 
 	// What tests replace: the clock, the monotonic clock, the rules of acceptRRset, to be of another version, and the
-	// limits maxReserve and signLimit.
-	now        func() time.Time
-	running    func() time.Duration
-	accept     func(Key, RawRRset) (dns.RRset, error)
-	maxReserve int
-	signLimit  time.Duration
+	// limits maxReserve, signLimit and snapshotBudget.
+	now            func() time.Time
+	running        func() time.Duration
+	accept         func(Key, RawRRset) (dns.RRset, error)
+	maxReserve     int
+	signLimit      time.Duration
+	snapshotBudget int
+
+	syncStateMu   sync.RWMutex
+	groupID       []byte
+	firstCopyDone atomic.Bool
 
 	ttl *ttlTracker
 
@@ -101,6 +120,10 @@ func Open(ctx context.Context, dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.loadSyncState(ctx); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("data folder %s: read the sync state: %w", s.dir.path, err)
+	}
 	if err := s.loadZones(ctx); err != nil {
 		_ = s.Close()
 		return nil, fmt.Errorf("data folder %s: read the zones: %w", s.dir.path, err)
@@ -115,8 +138,9 @@ func open(ctx context.Context, path string, migrations []migration) (*Store, err
 	}
 	begin := time.Now()
 	s := &Store{now: time.Now, running: func() time.Duration { return time.Since(begin) }, ttl: newTTLTracker(),
-		accept: acceptRRset, maxReserve: maxReserve, signLimit: signLimit, subscriptions: map[*Subscription]struct{}{},
-		turns: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)-2))}
+		accept: acceptRRset, maxReserve: maxReserve, signLimit: signLimit, snapshotBudget: snapshotChunkBudget,
+		subscriptions: map[*Subscription]struct{}{},
+		turns:         make(chan struct{}, max(1, runtime.GOMAXPROCS(0)-2))}
 	if s.dir, err = openFolder(path); err == nil {
 		if err = s.start(ctx, migrations); err != nil {
 			err = s.dir.explain(err)
@@ -424,6 +448,114 @@ func (s *Store) Warnings() []string { return append([]string(nil), s.warnings...
 
 // ServerID returns the identity of this server.
 func (s *Store) ServerID() ServerID { return s.id }
+
+func (s *Store) loadSyncState(ctx context.Context) error {
+	var groupID []byte
+	var done bool
+	err := s.view(ctx, func(t *txn) error {
+		found, err := t.get("SELECT group_id, first_copy_done FROM server WHERE one = 1", nil, &groupID, &done)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: the server row is missing", ErrCorrupt)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(groupID) != 0 && len(groupID) != GroupIDSize {
+		return fmt.Errorf("%w: the group identity has %d bytes", ErrCorrupt, len(groupID))
+	}
+	s.setGroupID(groupID)
+	s.firstCopyDone.Store(done)
+	return nil
+}
+
+func (s *Store) setGroupID(id []byte) {
+	s.syncStateMu.Lock()
+	defer s.syncStateMu.Unlock()
+	if len(id) == 0 {
+		s.groupID = nil
+		return
+	}
+	s.groupID = bytes.Clone(id)
+}
+
+// GroupID returns a copy of the synchronization group identity and whether one is set.
+func (s *Store) GroupID() ([]byte, bool) {
+	s.syncStateMu.RLock()
+	defer s.syncStateMu.RUnlock()
+	if len(s.groupID) == 0 {
+		return nil, false
+	}
+	return bytes.Clone(s.groupID), true
+}
+
+// InitGroup initializes or verifies the synchronization group identity (specs/008).
+// If groupID is empty and no group identity is stored yet, 16 random bytes are drawn and persisted.
+// If a group identity is already stored, an empty or matching groupID is a no-op and returns the
+// stored identity; a different groupID fails with ErrWrongGroup.
+func (s *Store) InitGroup(ctx context.Context, groupID []byte) ([]byte, error) {
+	if len(groupID) != 0 && len(groupID) != GroupIDSize {
+		return nil, fmt.Errorf("group identity: expected %d bytes, got %d: %w", GroupIDSize, len(groupID), ErrHeader)
+	}
+	var out []byte
+	err := s.update(ctx, func(t *txn) error {
+		var existing []byte
+		found, err := t.get("SELECT group_id FROM server WHERE one = 1", nil, &existing)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: the server row is missing", ErrCorrupt)
+		}
+		if len(existing) != 0 {
+			if len(existing) != GroupIDSize {
+				return fmt.Errorf("%w: the group identity has %d bytes", ErrCorrupt, len(existing))
+			}
+			if len(groupID) != 0 && !bytes.Equal(existing, groupID) {
+				return ErrWrongGroup
+			}
+			out = bytes.Clone(existing)
+			t.confirmed = func() { s.setGroupID(out) }
+			return nil
+		}
+		chosen := bytes.Clone(groupID)
+		if len(chosen) == 0 {
+			chosen = make([]byte, GroupIDSize)
+			var zero [GroupIDSize]byte
+			for bytes.Equal(chosen, zero[:]) {
+				_, _ = rand.Read(chosen)
+			}
+		}
+		if _, err := t.exec("UPDATE server SET group_id = ? WHERE one = 1", chosen); err != nil {
+			return err
+		}
+		out = bytes.Clone(chosen)
+		t.confirmed = func() { s.setGroupID(out) }
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(out), nil
+}
+
+// FirstCopyDone reports whether this server has completed its initial copy (specs/008).
+func (s *Store) FirstCopyDone() bool { return s.firstCopyDone.Load() }
+
+// MarkFirstCopyDone persists that this server has completed its initial copy.
+func (s *Store) MarkFirstCopyDone(ctx context.Context) error {
+	return s.update(ctx, func(t *txn) error {
+		if _, err := t.exec("UPDATE server SET first_copy_done = 1 WHERE one = 1"); err != nil {
+			return err
+		}
+		t.confirmed = func() { s.firstCopyDone.Store(true) }
+		return nil
+	})
+}
 
 // operation lets an operation run until done is called, unless the store was closed.
 func (s *Store) operation() (done func(), err error) {

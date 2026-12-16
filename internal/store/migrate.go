@@ -105,6 +105,9 @@ func schemaVersion(ctx context.Context, db *sql.DB, known int) (int, error) {
 // database that already has data is copied first.
 func (s *Store) migrate(ctx context.Context, from int, migrations []migration) error {
 	if from == len(migrations) {
+		if err := s.rotateExcessCopies(from); err != nil {
+			s.warn("old copies of the database were not removed: %v", err)
+		}
 		return nil
 	}
 	if from > 0 {
@@ -178,6 +181,33 @@ func (s *Store) rotateCopies(current int) error {
 	}
 	slices.Sort(versions)
 	for _, version := range versions[:max(0, len(versions)-(keptCopies-1))] {
+		if err := s.dir.remove(copyFile(version)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rotateExcessCopies removes excess migration copies of schema versions below current, keeping
+// at most keptCopies. It closes the narrow window where a crash happened right after the last
+// migration committed and before rotateCopies ran.
+func (s *Store) rotateExcessCopies(current int) error {
+	entries, err := s.dir.list()
+	if err != nil {
+		return err
+	}
+	var versions []int
+	for _, entry := range entries {
+		parts := copyName.FindStringSubmatch(entry.Name())
+		if parts == nil {
+			continue
+		}
+		if version, err := strconv.Atoi(parts[1]); err == nil && version < current {
+			versions = append(versions, version)
+		}
+	}
+	slices.Sort(versions)
+	for _, version := range versions[:max(0, len(versions)-keptCopies)] {
 		if err := s.dir.remove(copyFile(version)); err != nil {
 			return err
 		}

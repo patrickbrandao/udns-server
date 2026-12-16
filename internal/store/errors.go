@@ -43,6 +43,10 @@ var (
 	// ErrWritesStopped: a write was refused, and changed nothing, because an earlier one ended
 	// in ErrCommitUnknown. Reads go on. Only a restart ends this state.
 	ErrWritesStopped = errors.New("the database accepts no writes until the server restarts")
+	// ErrWrongGroup: the server already belongs to a different synchronization group (specs/008).
+	ErrWrongGroup = errors.New("the server belongs to another synchronization group")
+	// ErrSnapshot: a snapshot chunk sequence is incomplete, out of order, or malformed.
+	ErrSnapshot = errors.New("invalid snapshot")
 )
 
 // dbError says what was being done when err happened, and adds the kind of the error when

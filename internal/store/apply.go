@@ -22,6 +22,10 @@ var ErrSequence = errors.New("two batches of the same server do not agree; its i
 var ErrIdentity = errors.New("another server has batches with the identity of this one; its identity is in use twice, " +
 	"or its data folder is an old copy")
 
+// ErrDuplicateServerID: a received batch carries this server's identity with a sequence or version
+// that this server did not create (specs/008). It wraps ErrIdentity.
+var ErrDuplicateServerID = fmt.Errorf("duplicate server identity or restored old copy: %w", ErrIdentity)
+
 // ErrTooFarAhead: the batch is right, but its version is more than 24 hours ahead of the clock of
 // this server. It is not applied for now, and changes nothing: the caller tells the operator and
 // tries again later. The next ones of the same server are after it, and wait too; the ones of other
@@ -90,41 +94,96 @@ type Undone struct {
 // Nothing that this server has makes it refuse a valid batch, not even a zone that could not be signed:
 // see Result.NotSigned. The errors are *InvalidError, for
 // a batch that no version of the program makes; ErrTooFarAhead, for one that has to wait;
-// ErrSequence and ErrIdentity; and the ones of the database, as in Commit. After any of them,
-// nothing changed, as in Commit.
+// ErrSequence and ErrDuplicateServerID (which wraps ErrIdentity); and the ones of the database, as in Commit.
+// After any of them, nothing changed, as in Commit.
 func (s *Store) Apply(ctx context.Context, b Batch) (Result, error) {
-	changes, err := s.prepare(b, false)
+	results, err := s.ApplyBatches(ctx, []Batch{b})
 	if err != nil {
 		return Result{}, err
 	}
-	var result Result
-	err = s.update(ctx, func(t *txn) error {
-		var a *applier
-		if result, a, err = s.applyBatch(t, b.BatchInfo, changes); err != nil {
-			return err
+	return results[0], nil
+}
+
+// ApplyBatches records a sequence of batches made by other servers in a single database transaction,
+// rebuilding, signing and publishing the affected zones once at the end. Either all batches are
+// recorded or none: any error rolls back the entire transaction.
+//
+// Each batch preserves the exact semantics of Apply: versions, CNAME conflict rules, Ahead /
+// ErrTooFarAhead, PrivateOmitted and filling missing private parts, ignoring already-known batches,
+// ErrSequence, and ErrDuplicateServerID (specs/008).
+func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, error) {
+	if len(batches) == 0 {
+		return nil, nil
+	}
+	prepared := make([][]preparedChange, len(batches))
+	for i, b := range batches {
+		changes, err := s.prepare(b, false)
+		if err != nil {
+			if len(batches) == 1 {
+				return nil, err
+			}
+			return nil, fmt.Errorf("batch %d: %w", i, err)
 		}
-		if result.Known && len(result.Changed) == 0 {
+		prepared[i] = changes
+	}
+	results := make([]Result, len(batches))
+	err := s.update(ctx, func(t *txn) error {
+		combined := s.newApplier(t, Version{})
+		var allChanges []preparedChange
+		lastZoneBatch := map[Key]int{}
+		anyEffective := false
+		for i, b := range batches {
+			res, a, err := s.applyBatch(t, b.BatchInfo, prepared[i])
+			if err != nil {
+				return err
+			}
+			results[i] = res
+			if res.Known && len(res.Changed) == 0 {
+				continue
+			}
+			anyEffective = true
+			for _, k := range a.changed {
+				combined.change(k)
+			}
+			for k := range a.voided {
+				combined.voided[k] = struct{}{}
+			}
+			for _, c := range prepared[i] {
+				if kinds[c.Key.Kind].content {
+					lastZoneBatch[c.Key.zoneKey()] = i
+				}
+			}
+			allChanges = append(allChanges, prepared[i]...)
+		}
+		if !anyEffective {
 			return nil
 		}
-		next, problems, err := s.renew(a, changes)
+		next, problems, err := s.renew(combined, allChanges)
 		if err != nil {
 			return err
 		}
 		for _, p := range problems {
 			if p.isNew {
-				result.Warnings = append(result.Warnings, p.ZoneProblem)
+				idx := lastZoneBatch[p.Zone]
+				results[idx].Warnings = append(results[idx].Warnings, p.ZoneProblem)
 			}
 		}
-		if result.NotSigned, err = s.sign(ctx, next, false); err != nil {
+		notSigned, err := s.sign(ctx, next, false)
+		if err != nil {
 			return err
 		}
-		t.confirmed = func() { s.publish(next.copies(), result.Changed) }
+		for _, ns := range notSigned {
+			idx := lastZoneBatch[ns.Zone]
+			results[idx].NotSigned = append(results[idx].NotSigned, ns)
+		}
+		changed := combined.changed
+		t.confirmed = func() { s.publish(next.copies(), changed) }
 		return nil
 	})
 	if err != nil {
-		return Result{}, err
+		return nil, err
 	}
-	return result, nil
+	return results, nil
 }
 
 func (s *Store) applyBatch(t *txn, b BatchInfo, changes []preparedChange) (Result, *applier, error) {
@@ -137,7 +196,7 @@ func (s *Store) applyBatch(t *txn, b BatchInfo, changes []preparedChange) (Resul
 	}
 	result.Known, err = state.knows(t, b)
 	if b.Origin == s.id && (errors.Is(err, ErrSequence) || err == nil && !result.Known) {
-		return Result{}, nil, fmt.Errorf("batch %d of server %s: %w", b.Seq, b.Origin, ErrIdentity)
+		return Result{}, nil, fmt.Errorf("batch %d of server %s: %w", b.Seq, b.Origin, ErrDuplicateServerID)
 	}
 	if err != nil {
 		return Result{}, nil, err
