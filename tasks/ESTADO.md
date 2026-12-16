@@ -13,7 +13,7 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
-- 2026-12-16: tarefa 137 entregue (e8681d1): persistido `shown/<id>` antes de exibir o DS (mantendo SERVFAIL sem assinatura, DS visível e retirada obrigatória após reinício); esperas de TTL antigo contadas a partir das respostas servidas por este servidor e só em tempo ligado (migração `0004_dnssec_waits_and_shown.sql`); `ConfirmDS` sem trava quando falta a parte privada antiga; `CapTTL` de 4 dias em zonas assinadas com aviso `CappedTTL`; `Store.SecureZone` sob fotografia única; 10 chaves + `wait_until` estável + `wait_ds_ttl`; `ErrWildcardNS` recusado em criação e alteração (`cut.test.` via `Apply` em `test/compare/ours.go` e teto em `collect.go`); `make validate` (5 resolvers, 7.289 respostas, 0 erradas, 16 SIGKILL) e 13/13 defeitos plantados pegos. Expansões de `arquivos` autorizadas pela sessão principal: `internal/store/{zones,sign,store,edit}.go`, `internal/store/waits_test.go`, `internal/api/dnssec_test.go`, `test/compare/{ours,collect}.go`, `scripts/licenses/rules.go`. Em revisão independente.
+- 2026-12-16: **revert da tarefa 137 (`e8681d1`)** conforme `specs/002` (quebrou o `pre-push` da 111 com falha frequente em `TestRandomDNSSECLife/seed-1` e `DATA RACE` em `internal/server/signer.go:691`, além de 2 achados altos e 3 médios na revisão independente). Tarefa 137 reaberta em `tasks/137-esperas-e-ds-ja-mostrado.md` com todos os achados listados para correção.
 - 2026-12-16: tarefa 148 entregue (ec042a4): cobertura unitária em `test/containers/interface_unit_test.go` para `buildImage` (`probe` modo `0755` sob `umask 077`, com `-buildvcs=false` em `run_test.go`) e `newRun` (`makeSharedDir` `0700` sob `umask 022` e `077`) + comentários de não paralelismo para `syscall.Umask`; ambas as mutações reprovadas e `make containers` aprovado. Revisada (aprovada sem achados).
 - 2026-12-16: tarefa 145 entregue (34285cb): seção `First administrator` em `docs/docker.md` para volume vazio sem gravar senha no histórico (`--env-file` `0600`, `UDNS_ADMIN_PASSWORD_FILE` e `-e`), testada em contêiner real com troca de senha e recriação sem credenciais. Revisada (aprovada com 1 achado baixo).
 - 2026-12-15: tarefa 132 entregue (11704c7): coleta e verificação automática de avisos de licença (`scripts/licenses/`, etapa `licenses` em `make check` e `make licenses-write`), comando `udns-server licenses` embutido para `linux/amd64` e `linux/arm64`, arquivo `/LICENSES` (`0444`, `0:0`) na imagem final (com `wantDockerfile` e `make containers` passando); cobertura `scripts/licenses` 91,8% e `cmd/udns-server` 96,7%; defeitos plantados (sem licença e GPL em dado embutido e npm) reprovados. Revisada (aprovada com 4 achados baixos).
@@ -165,7 +165,6 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 - **No Antigravity**, outra instância do papel `revisor` revisa com Gemini 4 Carbon e esforço médio (ou no Codex com GPT-6.3 Astra, D-0048). A 0.0.3 exige as revisões da F2.
   Antes da 0.1.0, rever as partes sensíveis das tarefas 119 a 126.
-- Em curso: revisão independente da 137 (`e8681d1`).
 - **Para a F3:** proteger `firstCopyDone()` em `cmd/udns-server/api.go:82-85` com `sync.Once` para evitar log duplicado em chamadas repetidas da sincronização (revisão da 139); fechar `release` em `t.Cleanup` em `TestServeStopStuckListener` (`cmd/udns-server/parts_test.go:751,756`).
 - **Falta na 129:** separação entre página e API com caminhos incomuns, e limites de conexão na interface (P-08): a proteção do modelo encerrou a primeira revisão. A revisão de conformidade terminou em 2026-12-15.
 - **Falta na 122:** tentativa de abuso contra o servidor em execução (P-08), antes da 0.1.0.
@@ -175,6 +174,8 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 137 (Gemini 4 Carbon / `pro`, 2026-12-16): **reprovada** (e revertida no `main` conforme `specs/002` após também falhar no `pre-push` da 111 com `DATA RACE` em `signer.go:691` e falha 3/5 em `TestRandomDNSSECLife/seed-1`). Achados: 2 altos (`mayHaveDS` na desativação omitindo `soaTTL`/`remSOA` e `SaveWaits` apagando `ttl/zone` de `recordDroppedTTLs` durante assinatura à parte) + `DATA RACE` em `(*Signer).report()`, 3 médios (corrida `markShown` vs `tend`/`count`, migração `0004` usando `MAX(batch.time)` global, 2 mutações sobreviventes em `AddWait`/`untilOf`), e 2 baixos. Todos registrados em `tasks/137-esperas-e-ds-ja-mostrado.md` para nova entrega.
 
 Revisão da 148 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada sem achados (0 críticos, 0 altos, 0 médios, 0 baixos). Ambas as mutações capturadas; testes em contêiner Linux e `make containers` aprovados.
 

@@ -44,16 +44,16 @@ var (
 	ErrApexCNAME   = errors.New("the name of the zone cannot be an alias (CNAME)")
 	ErrCNAMEAlone  = errors.New("a name with a CNAME record cannot have records of other types")
 	ErrTargetAlias = errors.New("the name is an alias (CNAME) in this zone; use the name that the alias leads to")
-	ErrWildcardNS  = errors.New("a wildcard delegates nothing: NS records at a wildcard are refused")
 )
 
 // Reasons for a warning.
 var (
-	ErrNoAddress = errors.New("the name has no address (A or AAAA) in this zone")
-	ErrAliasEnd  = errors.New("the alias leads to a name that does not exist in this zone")
-	ErrAliasLoop = errors.New("the alias is in a loop, or in a chain that is too long for one answer")
-	ErrDelegated = errors.New("the name is delegated to other servers, so this record is never in an answer")
-	ErrLoneDS    = errors.New("a DS record only has a use together with the NS records of a delegation")
+	ErrNoAddress  = errors.New("the name has no address (A or AAAA) in this zone")
+	ErrAliasEnd   = errors.New("the alias leads to a name that does not exist in this zone")
+	ErrAliasLoop  = errors.New("the alias is in a loop, or in a chain that is too long for one answer")
+	ErrDelegated  = errors.New("the name is delegated to other servers, so this record is never in an answer")
+	ErrLoneDS     = errors.New("a DS record only has a use together with the NS records of a delegation")
+	ErrWildcardNS = errors.New("a wildcard delegates nothing: the NS records are only an answer to who asks for them")
 )
 
 // targetField has the types whose data leads to a name that has to have addresses, and the name
@@ -178,7 +178,7 @@ func (c *checker) checkSet(i int, s *zoneSet) {
 		c.addTargets(i, s)
 	}
 	if s.Type == TypeNS && cut == i && s.Name.IsWildcard() {
-		c.report(&s.RRset, ErrWildcardNS)
+		c.warn(&s.RRset, ErrWildcardNS)
 	}
 }
 

@@ -95,10 +95,7 @@ func (s *Store) loadZones(ctx context.Context) error {
 			zones[item.Key] = zone
 			s.warnRejected(item.Key, zone, rejected)
 		}
-		if err != nil {
-			return err
-		}
-		return s.loadServedTTLs(t)
+		return err
 	})
 	if err == nil {
 		s.copies.Store(newZoneCopies(zones))
@@ -263,9 +260,6 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			problems = append(problems, foundProblem{ZoneProblem: ZoneProblem{Zone: k, Problem: f.Problem}, isNew: f.New, created: before == nil})
 		}
 	}
-	if err := s.recordDroppedTTLs(a.t, next); err != nil {
-		return nil, nil, err
-	}
 	return next, problems, nil
 }
 
@@ -344,9 +338,7 @@ func (s *Store) patchZone(t *txn, zone Key, before *zoneCopy, changed []Key, ser
 
 // publish puts in place the zones that a confirmed batch left, and then tells who subscribed.
 func (s *Store) publish(zones *zoneCopies, changed []Key) {
-	old := s.copies.Load()
 	s.copies.Store(zones)
-	s.observeServed(old, zones)
 	s.subscriptionsMu.Lock()
 	defer s.subscriptionsMu.Unlock()
 	for sub := range s.subscriptions {

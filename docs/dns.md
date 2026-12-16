@@ -414,8 +414,7 @@ A zone is checked as a whole, after the sets. These problems refuse an edit:
 - the zone has no SOA, or no NS at its own name;
 - a set whose name is not in the zone, or that is there twice, or a SOA at another name;
 - a CNAME together with records of another type, or at the name of the zone;
-- an MX, NS or SRV that leads to an alias of the same zone. SVCB and HTTPS may;
-- NS records at a wildcard, in an edit that creates or changes them (RFC 4592, section 4.2): ones already stored or received from another server stay active with a warning.
+- an MX, NS or SRV that leads to an alias of the same zone. SVCB and HTTPS may.
 
 These are only warnings, because the zone does what its records say:
 
@@ -426,6 +425,7 @@ These are only warnings, because the zone does what its records say:
 | Alias in a loop, or in a chain of more than 8 | the name may never have an answer |
 | Record other than an address at or below a delegation | never in an answer: it is of the other zone |
 | DS without NS records at the same name, or at the name of the zone | no use |
+| NS at a wildcard | it delegates nothing |
 
 The problems come in this order: the sets that have no place in the zone; the SOA or the NS that is missing; and then name
 by name, in the canonical order of DNSSEC (RFC 4034, section 6.1), whatever the order in which the sets were given. At
@@ -481,10 +481,10 @@ processor, while the edits and the queries go on. The edit is accepted, and its 
 |---|---|
 | was signed, and what changed is the key or the kind of proof | the zone with the last edits, signed as before |
 | was signed, and an edit changed a lot of it | the zone as it was before the edit |
-| was never signed since the server started, and no DS record was shown or published | the zone, without signatures |
-| the same, and a DS record was shown, confirmed, or removed for less than its TTL | nothing: `SERVFAIL` |
+| was never signed since the server started, and no DS record may be known | the zone, without signatures |
+| the same, and a DS record was published, or was removed for less than its TTL | nothing: `SERVFAIL` |
 
-Once the server shows a DS record, it records that in its database and treats the key as possibly published at the registrar, even before confirmation. With a DS record at the registrar, a resolver that checks DNSSEC takes an answer without signatures as forged. With
+With a DS record at the registrar, a resolver that checks DNSSEC takes an answer without signatures as forged. With
 `SERVFAIL`, it asks another server of the zone, which may have it signed. So give a zone with DNSSEC more than one server,
 and do not restart all of them at the same time.
 
@@ -509,9 +509,6 @@ good.
 
 - A signature is good for 14 days from the moment when it is made, and from 1 hour before it, for who has a late
   clock. An earlier or later date than that is refused by who validates, so the servers need the right time.
-- In a zone with DNSSEC, any TTL above 4 days is served and signed as 4 days (RFC 6781, section 4.4.2), so a signature
-  cannot expire in a non-validating cache and a huge TTL entered by mistake cannot stall disabling DNSSEC for years.
-  The stored TTL does not change, and the DNSSEC status of the zone shows a warning.
 - The times are compared as RFC 4034, section 3.1.5, says, so nothing happens in 2038 nor in 2106.
 - An edit makes only the signatures of what it changed: the set, the SOA and, when a name or a type appears or
   disappears, one or two records of the proof. A new value of `minimum` in the SOA changes the TTL of all the proof, and so

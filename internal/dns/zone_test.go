@@ -466,7 +466,7 @@ func TestZoneProblems(t *testing.T) {
 			[]string{"warning: sub.example. TXT: ", "warning: a.sub.example. TXT: ", "warning: b.sub.example. NS: "},
 			[]error{ErrDelegated, ErrDelegated, ErrDelegated}},
 		{apex + "@ DS 1 1 99 00\nwww DS 1 1 99 00", []string{"warning: example. DS: ", "warning: www.example. DS: "}, []error{ErrLoneDS, ErrLoneDS}},
-		{apex + "*.a NS c.d.", []string{"*.a.example. NS: a wildcard"}, []error{ErrWildcardNS}},
+		{apex + "*.a NS c.d.", []string{"warning: *.a.example. NS: a wildcard"}, []error{ErrWildcardNS}},
 		{apex + "a CNAME b", []string{"warning: a.example. CNAME target b.example.: the alias leads to"}, []error{ErrAliasEnd}},
 		{apex + "a CNAME b\nb CNAME A", []string{"warning: a.example. CNAME target b.example.: ", "warning: b.example. CNAME target A.example.: "}, []error{ErrAliasLoop, ErrAliasLoop}},
 		// What the zone does not know is no problem: a name of another zone, below a delegation or at
@@ -1014,71 +1014,6 @@ func TestLookupAllocations(t *testing.T) {
 				t.Errorf("%s %s: %v allocations", n, typ, allocs)
 			}
 		}
-	}
-}
-
-func TestCapTTL(t *testing.T) {
-	const limit = 345600 // 4 days
-	origin := mustName(t, "example")
-	rr := func(owner string, typ Type, ttl uint32, data ...string) RRset {
-		n, err := ParseRelativeName(owner, origin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		set, err := ParseRRset(n, typ, ttl, data, origin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return set
-	}
-	orig, _ := NewZone(origin, []RRset{
-		rr("@", TypeSOA, 600000, "ns1.example. admin.example. 1 7200 600 3600000 500000"),
-		rr("@", TypeNS, 3600, "ns1.example."),
-		rr("ns1", TypeA, 700000, "192.0.2.1"),
-		rr("www", TypeA, 100, "192.0.2.2"),
-	})
-	if same := orig.CapTTL(1_000_000); same != orig {
-		t.Error("zone within limit was copied")
-	}
-	capped := orig.CapTTL(limit)
-	if capped == orig {
-		t.Fatal("zone above limit was not copied")
-	}
-	if got := capped.Lookup(mustName(t, "example"), TypeSOA).Set.TTL; got != limit {
-		t.Errorf("SOA TTL %d, want %d", got, limit)
-	}
-	if got, ok := capped.NegativeTTL(); !ok || got != limit {
-		t.Errorf("negative TTL %d %v, want %d", got, ok, limit)
-	}
-	if got := capped.Lookup(mustName(t, "ns1.example"), TypeA).Set.TTL; got != limit {
-		t.Errorf("ns1 A TTL %d, want %d", got, limit)
-	}
-	if got := capped.Lookup(mustName(t, "www.example"), TypeA).Set.TTL; got != 100 {
-		t.Errorf("www A TTL %d, want 100", got)
-	}
-	// Additional records attached to NS must also be capped.
-	var b Builder
-	b.Reset(make([]byte, 512), Header{Response: true})
-	ns := capped.Lookup(mustName(t, "example"), TypeNS)
-	if err := ns.AddAdditional(&b, false, nil); err != nil {
-		t.Fatal(err)
-	}
-	msg, err := b.Finish()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var m Message
-	if err := m.Unpack(msg); err != nil {
-		t.Fatal(err)
-	}
-	for r := range m.Records(SectionAdditional) {
-		if r.TTL != limit {
-			t.Errorf("additional %s TTL %d, want %d", r.Name, r.TTL, limit)
-		}
-	}
-	// Original zone is unchanged.
-	if got := orig.Lookup(mustName(t, "ns1.example"), TypeA).Set.TTL; got != 700000 {
-		t.Errorf("original changed: %d", got)
 	}
 }
 

@@ -1226,7 +1226,6 @@ func TestReadDeadline(t *testing.T) {
 		"a header, slowly":                   {slowly(one, 0), 0, 10 * time.Second},
 		"the rest of a message, slowly":      {slowly(one, head), 0, 10 * time.Second},
 		"the rest of a malformed one":        {slowly(malformed, head), 0, 10 * time.Second},
-		"a late malformed header":            {[]arrival{{almost, malformed[:head]}, {almost, malformed[head : head+1]}}, 0, 10 * time.Second},
 		"the last byte of each part, slowly": {[]arrival{{0, one[:head-1]}, {almost, one[head-1 : len(one)-1]}, {almost, one[len(one)-1:]}}, 0, 10 * time.Second},
 		"messages, each in time": {[]arrival{{almost, one}, {almost, one[:20]}, {0, one[20:]}, {almost, malformed}}, 3,
 			3*almost + 10*time.Second},

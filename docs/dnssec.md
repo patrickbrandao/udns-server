@@ -24,13 +24,7 @@ The names of the steps and of the actions below are the ones of the [API](api.md
 - `cancel` gives up a change of key until the new DS is confirmed, and the end of DNSSEC until the removal of the DS is. If the new DS
   is already at the registrar, put the old one back before.
 - The DS of a new key is only shown after `wait_zone_ttl`. Before that, a resolver could have the new DS and the old keys, and
-  refuse the zone. Once shown, the server records that fact in its database: the DS stays visible across restarts, the wait
-  does not start again, unsigned answers become `SERVFAIL`, and disabling still goes through `confirm-ds-removed` and
-  `wait_ds_ttl`.
-- In a zone with DNSSEC, records whose stored TTL is above 4 days are served and signed with a TTL of 4 days, without
-  changing the stored value, and `warnings` says so.
-- A zone holds at most 10 keys. At that limit, `roll-key` is omitted from `allowed_actions` and `warnings` explains why; on a
-  standalone server, spare keys whose DS was never shown are deleted before 30 days to make room.
+  refuse the zone.
 - The other kind of proof, NSEC or NSEC3, is prepared apart when the zone is large. The answers change to it at once, when all
   of it is ready.
 - A step that ends by itself is in the history with the origin `server` and no account. The log has it too.
@@ -75,10 +69,9 @@ curl -X POST https://ns1.example.net/api/v1/zones/example.com/dnssec/enable \
 
 Too short a wait takes the zone away from everyone who checks DNSSEC, so the waits are strict:
 
-- **Each server counts its own,** from when its answers actually changed — when they have the new key, when a lowered TTL
-  reaches its answers, or, for the DS, when it knew of the confirmation. A zone that takes minutes to sign, is out of memory,
-  or receives an older batch from another server begins to count only after its own answers change. If the answers lose their
-  signatures before the DS has been shown, as they may after a restart, the wait begins again.
+- **Each server counts its own,** from when its answers have the new key or, for the DS, from when it knew of the confirmation. A
+  zone that takes minutes to sign begins to wait after that. If the answers lose their signatures meanwhile, as they may after a
+  restart, the wait begins again.
 - **The clock of the system does not matter.** The server counts the time that passes while it runs. A clock that is put
   right, or wrong, neither shortens a wait nor makes it longer.
 - **A restart does not begin a wait again.** The time that was counted is kept in the database every minute and when the
@@ -96,15 +89,10 @@ after the beginning does nothing.
 A change of key that was given up leaves its key as a spare one, and so do two changes that two servers begin at the same
 time. It may be at the registrar without anybody having said so, and therefore:
 
-- it signs for the greater of 24 hours and the last known DS TTL of the zone, and stays in the DNSKEY records after that;
-- it is deleted 30 days later (or once its signing period ends, if longer), by the server, or at the end of the next change
-  of key. On a standalone server at the 10-key limit, spare keys whose DS was never shown are deleted earlier;
+- it signs for 24 hours more, and stays in the DNSKEY records after that;
+- it is deleted 30 days later, by the server, or at the end of the next change of key;
 - a key whose DS was confirmed is never deleted before the removal, or the replacement, of that DS is confirmed and its
   wait has passed.
-
-Because the server does not query the registrar or the parent zone, it cannot know a DS TTL higher than 24 hours unless an
-earlier confirmation supplied `ds_ttl`. If the parent zone uses a DS TTL longer than 24 hours, pass `ds_ttl` when confirming
-a DS so later canceled key rolls keep signing with the spare key for at least that long.
 
 ## Renewal of the signatures
 

@@ -349,22 +349,13 @@ func judge(a *applier, changes []preparedChange, problems []foundProblem) (warni
 		b.byName[name] = append(b.byName[name], c)
 	}
 	for _, p := range problems {
-		edited := errors.Is(p.Err, dns.ErrWildcardNS) && b.edited(p)
 		switch {
 		case p.Warning && !p.isNew:
-		case p.Warning || (!p.isNew && !edited) || !b.blame(&errs, p):
+		case p.Warning || !p.isNew || !b.blame(&errs, p):
 			warnings = append(warnings, p.ZoneProblem)
 		}
 	}
 	return warnings, errs.err()
-}
-
-// edited reports whether the edit creates or modifies the set that p is about.
-func (b *blamer) edited(p foundProblem) bool {
-	at := Key{Kind: KindRRset, Zone: p.Zone.Zone, View: p.Zone.View, Name: p.Name}
-	return slices.ContainsFunc(b.byName[at], func(c preparedChange) bool {
-		return c.Key.Type == p.Type && c.Op != OpDelete
-	})
 }
 
 // blamer finds the items of an edit that made a problem.

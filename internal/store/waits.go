@@ -2,19 +2,12 @@ package store
 
 import (
 	"context"
-	"fmt"
+	"encoding/binary"
 	"math"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
-)
-
-// Internal wait IDs in dnssec_wait for remembered served TTLs.
-const (
-	waitTTLZone = "ttl/zone"
-	waitTTLSOA  = "ttl/soa"
 )
 
 // SecureZone is a zone that has DNSSEC keys, as it is now. Nothing of it may be changed.
@@ -38,31 +31,6 @@ func (s *Store) SecureZones() (out []SecureZone) {
 	return out
 }
 
-// SecureZone returns a zone with its DNSSEC state from a single snapshot, or ErrNotFound.
-// It does not read the database.
-func (s *Store) SecureZone(zone Key) (SecureZone, error) {
-	k := zone.normalized()
-	c := s.copies.Load().zones[k]
-	if c == nil {
-		return SecureZone{}, fmt.Errorf("%s: %w", zone, ErrNotFound)
-	}
-	return SecureZone{Key: k, DNSSEC: c.dnssec.public(), Zone: c.zone, Served: c.served, NotSigned: c.notSigned}, nil
-}
-
-// SetClocks sets the wall clock and the monotonic clock of the store. Intended for tests that
-// simulate time in both the database and the signer. Call it before edits.
-func (s *Store) SetClocks(now func() time.Time, running func() time.Duration) {
-	s.now = now
-	s.running = running
-	run := running()
-	s.ttl.mu.Lock()
-	defer s.ttl.mu.Unlock()
-	for k, m := range s.ttl.zones {
-		m.at = run
-		s.ttl.zones[k] = m
-	}
-}
-
 // Wait is for how long this server has waited for something, as it counts it: DNSSEC steps have to wait, and the
 // clock of the system may be wrong, or change. The store only keeps it.
 type Wait struct {
@@ -72,10 +40,10 @@ type Wait struct {
 	Elapsed, Total time.Duration
 }
 
-// Waits returns what the last SaveWaits kept, excluding internal remembered-TTL entries.
+// Waits returns what the last SaveWaits kept.
 func (s *Store) Waits(ctx context.Context) (out []Wait, err error) {
 	err = s.view(ctx, func(t *txn) error {
-		return t.each("SELECT zone, view, id, elapsed, total FROM dnssec_wait WHERE id NOT IN (?, ?)", []any{waitTTLZone, waitTTLSOA}, func(scan func(...any) error) error {
+		return t.each("SELECT zone, view, id, elapsed, total FROM dnssec_wait", nil, func(scan func(...any) error) error {
 			w := Wait{Zone: Key{Kind: KindZone}}
 			var elapsed, total int64
 			err := scan(nameColumn{&w.Zone.Zone}, &w.Zone.View, &w.ID, &elapsed, &total)
@@ -87,31 +55,13 @@ func (s *Store) Waits(ctx context.Context) (out []Wait, err error) {
 	return out, err
 }
 
-// AddWait records a single wait row if it does not already exist (for example, marking that a DS was shown).
-// It makes no batch.
-func (s *Store) AddWait(ctx context.Context, w Wait) error {
-	return s.update(ctx, func(t *txn) error {
-		_, err := t.exec("INSERT OR IGNORE INTO dnssec_wait (zone, view, id, elapsed, total) VALUES (?, ?, ?, ?, ?)",
-			nameKey(w.Zone.Zone), w.Zone.View, w.ID, w.Elapsed.Milliseconds(), w.Total.Milliseconds())
-		return err
-	})
-}
-
-// SaveWaits keeps all of these, and nothing of what was there, together with active remembered TTLs.
-// It is no edit: it makes no batch.
+// SaveWaits keeps all of these, and nothing of what was there. It is no edit: it makes no batch.
 func (s *Store) SaveWaits(ctx context.Context, waits []Wait) error {
-	ttls := s.ttlSnapshot()
 	return s.update(ctx, func(t *txn) error {
 		if _, err := t.exec("DELETE FROM dnssec_wait"); err != nil {
 			return err
 		}
 		for _, w := range waits {
-			if _, err := t.exec("INSERT INTO dnssec_wait (zone, view, id, elapsed, total) VALUES (?, ?, ?, ?, ?)",
-				nameKey(w.Zone.Zone), w.Zone.View, w.ID, w.Elapsed.Milliseconds(), w.Total.Milliseconds()); err != nil {
-				return err
-			}
-		}
-		for _, w := range ttls {
 			if _, err := t.exec("INSERT INTO dnssec_wait (zone, view, id, elapsed, total) VALUES (?, ?, ?, ?, ?)",
 				nameKey(w.Zone.Zone), w.Zone.View, w.ID, w.Elapsed.Milliseconds(), w.Total.Milliseconds()); err != nil {
 				return err
@@ -131,229 +81,27 @@ func (s *Store) LastVersion(ctx context.Context) (last Version, err error) {
 	return last, err
 }
 
-// ttlMemory tracks how long resolvers may still hold older, higher-TTL records that this server
-// stopped serving at monotonic instant at.
-type ttlMemory struct {
-	zoneLeft, soaLeft time.Duration
-	at                time.Duration
-}
-
-type ttlTracker struct {
-	mu    sync.Mutex
-	zones map[Key]ttlMemory
-}
-
-func newTTLTracker() *ttlTracker {
-	return &ttlTracker{zones: map[Key]ttlMemory{}}
-}
-
-// isWithheldZone reports whether a zone's attached state indicates SERVFAIL (nothing served to cache).
-func isWithheldZone(z *dns.Zone) bool {
-	if z == nil {
-		return false
-	}
-	w, ok := z.Attached().(interface{ Withheld() bool })
-	return ok && w.Withheld()
-}
-
-// servedTTLs returns the largest RRset TTL and the SOA TTL currently served by z.
-func servedTTLs(z *dns.Zone) (maxTTL, soaTTL uint32) {
-	if z == nil || isWithheldZone(z) {
-		return 0, 0
-	}
-	for i := range z.NumNames() {
-		for n, j := z.NameAt(i), 0; j < n.NumSets(); j++ {
-			maxTTL = max(maxTTL, n.TTL(j))
-		}
-	}
-	if soa := z.Lookup(z.Name(), dns.TypeSOA); soa.Kind == dns.Found {
-		soaTTL = soa.Set.TTL
-	}
-	return maxTTL, soaTTL
-}
-
-// loadServedTTLs reads persisted ttl/zone and ttl/soa entries when opening the database.
-func (s *Store) loadServedTTLs(t *txn) error {
-	if s.ttl == nil {
-		return nil
-	}
-	run := s.running()
-	s.ttl.mu.Lock()
-	defer s.ttl.mu.Unlock()
-	clear(s.ttl.zones)
-	return t.each("SELECT zone, view, id, elapsed, total FROM dnssec_wait WHERE id IN (?, ?)", []any{waitTTLZone, waitTTLSOA}, func(scan func(...any) error) error {
-		k := Key{Kind: KindZone}
-		var id string
-		var elapsed, total int64
-		if err := scan(nameColumn{&k.Zone}, &k.View, &id, &elapsed, &total); err != nil {
-			return err
-		}
-		left := max(0, time.Duration(total-elapsed)*time.Millisecond)
-		if left == 0 {
+// remembered returns for how many seconds more a resolver may have a set of the zone that was changed or deleted
+// before at, such as one whose TTL was lowered just before a change of key. typ is zero for the sets of any type.
+func remembered(t *txn, zone Key, typ dns.Type, at time.Time) (seconds uint32, err error) {
+	err = t.each("SELECT substr(change.previous, 1, 4), batch.time FROM change JOIN batch ON batch.version = change.version "+
+		"WHERE change.zone = ?1 AND change.view = ?2 AND change.kind = 'rrset' AND change.previous IS NOT NULL AND ?3 IN (0, change.type) UNION ALL "+
+		"SELECT substr(value, 1, 4), batch.time FROM dropped_rrset JOIN batch ON batch.version = dropped WHERE zone = ?1 AND view = ?2 AND ?3 IN (0, type)",
+		[]any{nameKey(zone.Zone), zone.View, int(typ)},
+		func(scan func(...any) error) error {
+			var b []byte
+			var changed int64
+			if err := scan(&b, &changed); err != nil {
+				return dbError("read the history of a zone", err)
+			}
+			if len(b) < 4 {
+				return nil // a value that is not valid was never in an answer
+			}
+			ttl := int64(binary.BigEndian.Uint32(b))
+			// With a clock that went back, the time that passed is not known.
+			left := ttl - max(0, (at.UnixMilli()-changed)/1000)
+			seconds = max(seconds, uint32(min(max(left, 0), math.MaxUint32)))
 			return nil
-		}
-		k = k.normalized()
-		m := s.ttl.zones[k]
-		m.at = run
-		if id == waitTTLZone {
-			m.zoneLeft = max(m.zoneLeft, left)
-		} else {
-			m.soaLeft = max(m.soaLeft, left)
-		}
-		s.ttl.zones[k] = m
-		return nil
-	})
-}
-
-// observeServed updates remembered TTLs whenever the served zones of this server change.
-// It counts from the monotonic instant when the answers of this server actually changed.
-func (s *Store) observeServed(old, next *zoneCopies) {
-	if old == nil {
-		return
-	}
-	run := s.running()
-	s.ttl.mu.Lock()
-	defer s.ttl.mu.Unlock()
-	for k, before := range old.zones {
-		after := next.zones[k]
-		if after != nil && after.served == before.served {
-			continue
-		}
-		oldMax, oldSOA := servedTTLs(before.served)
-		if oldMax == 0 && oldSOA == 0 {
-			continue
-		}
-		var newMax, newSOA uint32
-		if after != nil {
-			newMax, newSOA = servedTTLs(after.served)
-		}
-		if oldMax <= newMax && oldSOA <= newSOA {
-			continue
-		}
-		m := s.ttl.zones[k]
-		passed := max(0, run-m.at)
-		m.zoneLeft = max(0, m.zoneLeft-passed)
-		m.soaLeft = max(0, m.soaLeft-passed)
-		if oldMax > newMax {
-			m.zoneLeft = max(m.zoneLeft, time.Duration(oldMax)*time.Second)
-		}
-		if oldSOA > newSOA {
-			m.soaLeft = max(m.soaLeft, time.Duration(oldSOA)*time.Second)
-		}
-		m.at = run
-		s.ttl.zones[k] = m
-	}
-}
-
-// recordDroppedTTLs persists lowered or removed served TTLs inside the batch transaction so that
-// a crash immediately after commit never forgets a higher TTL that was just served.
-func (s *Store) recordDroppedTTLs(t *txn, next *renewal) error {
-	if next == nil || !next.changed || next.current == nil {
-		return nil
-	}
-	upsert := func(zone Key, id string, ttl uint32) error {
-		ms := (time.Duration(ttl) * time.Second).Milliseconds()
-		_, err := t.exec("INSERT INTO dnssec_wait (zone, view, id, elapsed, total) VALUES (?, ?, ?, 0, ?) "+
-			"ON CONFLICT (zone, view, id) DO UPDATE SET total = max(total - elapsed, excluded.total), elapsed = 0",
-			nameKey(zone.Zone), zone.View, id, ms)
-		return err
-	}
-	for k, before := range next.current.zones {
-		after := next.zones[k]
-		if after == before {
-			continue
-		}
-		oldMax, oldSOA := servedTTLs(before.served)
-		if oldMax == 0 && oldSOA == 0 {
-			continue
-		}
-		var newMax, newSOA uint32
-		if after != nil {
-			// Check the database zone too: if the batch will be signed apart, after.served still equals
-			// before.served for now, but after a crash the new lower TTL will be in the database.
-			newMax, newSOA = servedTTLs(after.zone)
-			if len(after.dnssec.Keys) > 0 {
-				newMax, newSOA = min(newMax, maxSignedTTL), min(newSOA, maxSignedTTL)
-			}
-		}
-		if oldMax > newMax {
-			if err := upsert(k, waitTTLZone, oldMax); err != nil {
-				return err
-			}
-		}
-		if oldSOA > newSOA {
-			if err := upsert(k, waitTTLSOA, oldSOA); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// RememberedTTL returns how long resolvers may still hold older sets or SOA records that this
-// server stopped serving for zone, counting only running time.
-func (s *Store) RememberedTTL(zone Key) (zoneLeft, soaLeft time.Duration) {
-	k := zone.normalized()
-	run := s.running()
-	s.ttl.mu.Lock()
-	defer s.ttl.mu.Unlock()
-	m, ok := s.ttl.zones[k]
-	if !ok {
-		return 0, 0
-	}
-	passed := max(0, run-m.at)
-	zoneLeft = max(0, m.zoneLeft-passed)
-	soaLeft = max(0, m.soaLeft-passed)
-	if zoneLeft == 0 && soaLeft == 0 {
-		delete(s.ttl.zones, k)
-	}
-	return zoneLeft, soaLeft
-}
-
-// HasRememberedTTLs reports whether any zone has a remembered served TTL still decaying above
-// what the zone currently serves.
-func (s *Store) HasRememberedTTLs() bool {
-	return len(s.ttlSnapshot()) > 0
-}
-
-// ttlSnapshot returns the remembered-TTL wait rows to keep in dnssec_wait.
-func (s *Store) ttlSnapshot() (out []Wait) {
-	copies := s.copies.Load()
-	run := s.running()
-	s.ttl.mu.Lock()
-	defer s.ttl.mu.Unlock()
-	for k, m := range s.ttl.zones {
-		passed := max(0, run-m.at)
-		zoneLeft := max(0, m.zoneLeft-passed)
-		soaLeft := max(0, m.soaLeft-passed)
-		if zoneLeft == 0 && soaLeft == 0 {
-			delete(s.ttl.zones, k)
-			continue
-		}
-		var curMax, curSOA uint32
-		if copies != nil {
-			if c := copies.zones[k]; c != nil {
-				curMax, curSOA = servedTTLs(c.served)
-			}
-		}
-		// Keep in the database only when it exceeds what the current zone already guarantees on restart.
-		if zoneLeft > time.Duration(curMax)*time.Second {
-			out = append(out, Wait{Zone: k, ID: waitTTLZone, Total: zoneLeft})
-		}
-		if soaLeft > time.Duration(curSOA)*time.Second {
-			out = append(out, Wait{Zone: k, ID: waitTTLSOA, Total: soaLeft})
-		}
-	}
-	return out
-}
-
-func ceilSeconds(d time.Duration) uint32 {
-	if d <= 0 {
-		return 0
-	}
-	s := (d + time.Second - 1) / time.Second
-	if s > math.MaxUint32 {
-		return math.MaxUint32
-	}
-	return uint32(s)
+		})
+	return seconds, err
 }

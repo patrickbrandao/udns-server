@@ -222,56 +222,6 @@ func (z *Zone) With(attached any) *Zone {
 // Attached returns what With attached to the zone, or nil.
 func (z *Zone) Attached() any { return z.attached }
 
-// CapTTL returns a zone whose sets, additional records and negative SOA have TTLs of at most
-// limit. Nothing is attached to it. When nothing exceeds limit, it returns z unchanged.
-func (z *Zone) CapTTL(limit uint32) *Zone {
-	capped := z.soa.TTL > limit
-	for i := range z.nodes {
-		if capped {
-			break
-		}
-		for j := range z.nodes[i].sets {
-			if z.nodes[i].sets[j].TTL > limit {
-				capped = true
-				break
-			}
-		}
-	}
-	if !capped {
-		return z
-	}
-	c := *z
-	c.attached = nil
-	c.soa.TTL = min(c.soa.TTL, limit)
-	c.nodes = slices.Clone(z.nodes)
-	for i := range c.nodes {
-		n := &c.nodes[i]
-		need := false
-		for j := range n.sets {
-			s := &n.sets[j]
-			if s.TTL > limit || slices.ContainsFunc(s.extra, func(e extra) bool { return e.set.TTL > limit }) {
-				need = true
-				break
-			}
-		}
-		if !need {
-			continue
-		}
-		n.sets = slices.Clone(n.sets)
-		for j := range n.sets {
-			s := &n.sets[j]
-			s.TTL = min(s.TTL, limit)
-			if slices.ContainsFunc(s.extra, func(e extra) bool { return e.set.TTL > limit }) {
-				s.extra = slices.Clone(s.extra)
-				for k := range s.extra {
-					s.extra[k].set.TTL = min(s.extra[k].set.TTL, limit)
-				}
-			}
-		}
-	}
-	return &c
-}
-
 // WithApexSets returns the zone with more sets at its own name, each one in the place of the one of
 // the same type, if there is one. They must be the ones that a zone has because it is signed,
 // DNSKEY and NSEC3PARAM, which change nothing in the rest of it: so nearly all of the memory is

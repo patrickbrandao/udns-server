@@ -50,7 +50,6 @@ func (s *signing) open() {
 	s.t.Helper()
 	db, err := store.Open(s.t.Context(), s.dir)
 	must(s.t, err)
-	db.SetClocks(s.clock.now, func() time.Duration { return time.Duration(s.ran.Load()) })
 	s.t.Cleanup(func() { _ = db.Close() })
 	s.Store = db
 }
@@ -551,23 +550,13 @@ type apartGroup struct{}
 func (apartGroup) Received(time.Duration) bool            { return false }
 func (apartGroup) Served(store.Key, string) time.Duration { return 0 }
 
-func (f *fakeStore) Zones() *dns.Zones            { return f.zones }
-func (f *fakeStore) NotSigned() []store.NotSigned { return f.notSigned }
-func (f *fakeStore) SecureZones() []store.SecureZone {
-	return f.secure
-}
-func (f *fakeStore) SecureZone(zone store.Key) (store.SecureZone, error) {
-	if i := slices.IndexFunc(f.secure, func(z store.SecureZone) bool { return z.Key.Zone.Equal(zone.Zone) && z.Key.View == zone.View }); i >= 0 {
-		return f.secure[i], nil
-	}
-	return store.SecureZone{}, f.err
-}
-func (f *fakeStore) Waits(context.Context) ([]store.Wait, error)            { return nil, f.err }
-func (f *fakeStore) AddWait(context.Context, store.Wait) error              { return f.err }
-func (f *fakeStore) SaveWaits(context.Context, []store.Wait) error          { return f.err }
-func (f *fakeStore) RememberedTTL(store.Key) (time.Duration, time.Duration) { return 0, 0 }
-func (f *fakeStore) HasRememberedTTLs() bool                                { return false }
-func (f *fakeStore) LastVersion(context.Context) (store.Version, error)     { return f.last, f.err }
+func (f *fakeStore) Zones() *dns.Zones                                  { return f.zones }
+func (f *fakeStore) NotSigned() []store.NotSigned                       { return f.notSigned }
+func (f *fakeStore) SecureZones() []store.SecureZone                    { return f.secure }
+func (f *fakeStore) DNSSEC(store.Key) (store.DNSSEC, error)             { return store.DNSSEC{}, f.err }
+func (f *fakeStore) Waits(context.Context) ([]store.Wait, error)        { return nil, f.err }
+func (f *fakeStore) SaveWaits(context.Context, []store.Wait) error      { return f.err }
+func (f *fakeStore) LastVersion(context.Context) (store.Version, error) { return f.last, f.err }
 func (f *fakeStore) ChangeDNSSEC(context.Context, store.DNSSECChange) (store.Result, error) {
 	return store.Result{}, f.err
 }

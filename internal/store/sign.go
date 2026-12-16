@@ -241,13 +241,8 @@ func (s *Store) resign(ctx context.Context, what func(*zoneCopies) (Signer, []Ke
 			failed = append(failed, NotSigned{Zone: k, Err: err})
 		}
 	}
-	hadSigner := s.signer != nil
 	s.signer = signer
-	nextCopies := next.copies()
-	s.copies.Store(nextCopies)
-	if hadSigner {
-		s.observeServed(current, nextCopies)
-	}
+	s.copies.Store(next.copies())
 	slices.SortFunc(failed, compareNotSigned)
 	return failed, nil
 }
