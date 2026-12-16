@@ -1,15 +1,16 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
@@ -385,27 +386,91 @@ func makeOldDatabase(ctx context.Context, dir string) (id store.ServerID, err er
 	return id, err
 }
 
-// checkSchemaCopy checks the copy that a migration from schema version 1 makes before it changes
-// anything: it has to be there from then on, whole.
-func checkSchemaCopy(ctx context.Context, dir string) error {
-	path := filepath.Join(dir, schemaCopy)
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+// checkSchemaCopy checks the copies of the database made before migrations (specs/004, specs/007).
+// dir must contain between 1 and keptSchemaCopies valid udns.db.schema-<n> copies with
+// 1 <= n < current schema version. When migratedFrom is in 1..current-1 (a migration ran on dir),
+// udns.db.schema-<migratedFrom> must be present. Every copy present must be intact, have
+// PRAGMA user_version == n, and have count(*) FROM server == 1.
+func checkSchemaCopy(ctx context.Context, dir string, migratedFrom int) error {
+	current, err := databaseSchemaVersion(ctx, filepath.Join(dir, databaseFile))
+	if err != nil {
+		return fmt.Errorf("%s: %w", databaseFile, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	type copyEntry struct {
+		name    string
+		version int
+	}
+	var copies []copyEntry
+	hasVersion := map[int]bool{}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, schemaCopyPrefix) {
+			continue
+		}
+		version, ok := parseSchemaCopy(name)
+		if !ok {
+			return fmt.Errorf("%s: invalid migration copy name", name)
+		}
+		if version >= current {
+			return fmt.Errorf("%s: schema version %d is not below the current schema version %d", name, version, current)
+		}
+		copies = append(copies, copyEntry{name: name, version: version})
+		hasVersion[version] = true
+	}
+	if len(copies) == 0 {
 		return errors.New("the schema was migrated without a copy of the database")
 	}
+	slices.SortFunc(copies, func(a, b copyEntry) int { return cmp.Compare(a.version, b.version) })
+	if len(copies) > keptSchemaCopies {
+		names := make([]string, len(copies))
+		for i, c := range copies {
+			names[i] = c.name
+		}
+		return fmt.Errorf("the data folder has %d migration copies (%v), more than %d", len(copies), names, keptSchemaCopies)
+	}
+	if migratedFrom > 0 && migratedFrom < current && !hasVersion[migratedFrom] {
+		return fmt.Errorf("the schema was migrated from version %d without %s", migratedFrom, schemaCopyFile(migratedFrom))
+	}
+	for _, c := range copies {
+		if err := checkOneSchemaCopy(ctx, filepath.Join(dir, c.name), c.name, c.version); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func databaseSchemaVersion(ctx context.Context, path string) (int, error) {
+	db, err := openDatabase(path)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = db.Close() }()
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, err
+	}
+	return version, nil
+}
+
+func checkOneSchemaCopy(ctx context.Context, path, name string, wantVersion int) error {
 	db, err := openDatabase(path)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = db.Close() }()
 	if err := checkIntegrity(ctx, db); err != nil {
-		return fmt.Errorf("%s: %w", schemaCopy, err)
+		return fmt.Errorf("%s: %w", name, err)
 	}
 	var version, servers int
 	if err := db.QueryRowContext(ctx, "SELECT user_version, (SELECT count(*) FROM server) FROM pragma_user_version").Scan(&version, &servers); err != nil {
-		return fmt.Errorf("%s: %w", schemaCopy, err)
+		return fmt.Errorf("%s: %w", name, err)
 	}
-	if version != 1 || servers != 1 {
-		return fmt.Errorf("%s: schema version %d with %d servers", schemaCopy, version, servers)
+	if version != wantVersion || servers != 1 {
+		return fmt.Errorf("%s: schema version %d with %d servers (want version %d with 1 server)", name, version, servers, wantVersion)
 	}
 	return nil
 }

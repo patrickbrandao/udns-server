@@ -457,7 +457,7 @@ func startPoint(first, old bool, before, left leftovers) point {
 	switch {
 	case first && old && !left.copied:
 		return upgradeCopy
-	case first && old && left.schema <= 1:
+	case first && old && left.schema <= max(1, before.schema):
 		return upgradeMigration
 	case first && old:
 		return upgradeEnd
@@ -774,6 +774,14 @@ func (r *runner) verify(ctx context.Context, l *life) error {
 	if err := copyFolder(l.dir, r.copies); err != nil {
 		return err
 	}
+	var from int
+	if l.old {
+		before, err := readLeft(r.copies)
+		if err != nil {
+			return err
+		}
+		from = before.schema
+	}
 	recorded, err := check(ctx, r.copies, l.m, l.local, l.pending, l.checked)
 	if err != nil {
 		return err
@@ -784,7 +792,7 @@ func (r *runner) verify(ctx context.Context, l *life) error {
 	}
 	l.pending, l.checked, l.recorded = nil, len(l.m.done), recorded
 	if l.old {
-		return checkSchemaCopy(ctx, r.copies)
+		return checkSchemaCopy(ctx, r.copies, from)
 	}
 	return nil
 }

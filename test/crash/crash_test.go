@@ -537,30 +537,228 @@ func TestCheckPendingStep(t *testing.T) {
 }
 
 func TestOldDatabase(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "data")
-	id, err := makeOldDatabase(t.Context(), dir)
+	ctx := t.Context()
+	base := filepath.Join(t.TempDir(), "data")
+	id, err := makeOldDatabase(ctx, base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkSchemaCopy(t.Context(), dir); err == nil {
-		t.Error("there is no copy yet, and no error")
+	if err := checkSchemaCopy(ctx, base, 1); err == nil || !strings.Contains(err.Error(), "without a copy") {
+		t.Errorf("there is no copy yet: got %v", err)
 	}
-	if _, err := check(t.Context(), dir, newModel(), id, nil, 0); err != nil {
+	if _, err := check(ctx, base, newModel(), id, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkSchemaCopy(t.Context(), dir); err != nil {
-		t.Error(err)
+	if err := checkSchemaCopy(ctx, base, 1); err != nil {
+		t.Fatal(err)
 	}
-	// The copy of the database of another schema is not the one wanted.
-	b, err := os.ReadFile(filepath.Join(dir, databaseFile))
-	if err == nil {
-		err = os.WriteFile(filepath.Join(dir, schemaCopy), b, 0o600) //nolint:gosec // G703: in a folder of this test
+	if err := checkSchemaCopy(ctx, base, 0); err != nil {
+		t.Fatal(err)
 	}
+	current, err := databaseSchemaVersion(ctx, filepath.Join(base, databaseFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkSchemaCopy(t.Context(), dir); err == nil {
-		t.Error("the copy has the new schema, and no error")
+	if current < 4 {
+		t.Fatalf("expected current schema version >= 4, got %d", current)
+	}
+	v1Bytes, err := os.ReadFile(filepath.Join(base, schemaCopyFile(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentBytes, err := os.ReadFile(filepath.Join(base, databaseFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone := func(t *testing.T) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "data")
+		if err := copyFolder(base, dir); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	writeCopy := func(t *testing.T, dir, name string, userVersion int, extraSQL string) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, v1Bytes, 0o600); err != nil { //nolint:gosec // G703: in a folder of this test
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		db.SetMaxOpenConns(1)
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", userVersion)); err != nil {
+			t.Fatal(err)
+		}
+		if extraSQL != "" {
+			if _, err := db.ExecContext(ctx, extraSQL); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	t.Run("rotated copies without schema-1", func(t *testing.T) {
+		dir := clone(t)
+		if err := os.Remove(filepath.Join(dir, schemaCopyFile(1))); err != nil {
+			t.Fatal(err)
+		}
+		writeCopy(t, dir, schemaCopyFile(2), 2, "")
+		writeCopy(t, dir, schemaCopyFile(3), 3, "")
+		for _, from := range []int{0, 3, current} {
+			if err := checkSchemaCopy(ctx, dir, from); err != nil {
+				t.Errorf("migratedFrom=%d: %v", from, err)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name         string
+		migratedFrom int
+		setup        func(t *testing.T, dir string)
+		want         string
+	}{
+		{
+			name:         "missing copy",
+			migratedFrom: 1,
+			setup: func(t *testing.T, dir string) {
+				if err := os.Remove(filepath.Join(dir, schemaCopyFile(1))); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "without a copy",
+		},
+		{
+			name:         "missing copy for migratedFrom",
+			migratedFrom: 2,
+			setup:        func(*testing.T, string) {},
+			want:         "without " + schemaCopyFile(2),
+		},
+		{
+			name:         "corrupted copy",
+			migratedFrom: 2,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyFile(2), 2, "")
+				path := filepath.Join(dir, schemaCopyFile(2))
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := len(b) / 2; i < len(b); i++ {
+					b[i] = 0xff
+				}
+				if err := os.WriteFile(path, b, 0o600); err != nil { //nolint:gosec // G703: in a folder of this test
+					t.Fatal(err)
+				}
+			},
+			want: schemaCopyFile(2) + ":",
+		},
+		{
+			name:         "copy has current schema instead of 1",
+			migratedFrom: 1,
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, schemaCopyFile(1)), currentBytes, 0o600); err != nil { //nolint:gosec // G703: in a folder of this test
+					t.Fatal(err)
+				}
+			},
+			want: "want version 1 with 1 server",
+		},
+		{
+			name:         "copy has mismatched user_version",
+			migratedFrom: 2,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyFile(2), 1, "")
+			},
+			want: "want version 2 with 1 server",
+		},
+		{
+			name:         "too many copies",
+			migratedFrom: 3,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyFile(2), 2, "")
+				writeCopy(t, dir, schemaCopyFile(3), 3, "")
+			},
+			want: "more than 2",
+		},
+		{
+			name:         "wrong server count zero",
+			migratedFrom: 2,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyFile(2), 2, "DELETE FROM server")
+			},
+			want: "0 servers",
+		},
+		{
+			name:         "wrong server count two",
+			migratedFrom: 2,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyFile(2), 2, "DROP TABLE server; CREATE TABLE server (one INTEGER); INSERT INTO server VALUES (1), (2)")
+			},
+			want: "2 servers",
+		},
+		{
+			name:         "version equal to current",
+			migratedFrom: 0,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyFile(current), current, "")
+			},
+			want: "not below the current schema version",
+		},
+		{
+			name:         "version above current",
+			migratedFrom: 0,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyFile(current+1), current+1, "")
+			},
+			want: "not below the current schema version",
+		},
+		{
+			name:         "version zero",
+			migratedFrom: 0,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyPrefix+"0", 0, "")
+			},
+			want: "invalid migration copy name",
+		},
+		{
+			name:         "negative version",
+			migratedFrom: 0,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyPrefix+"-1", 1, "")
+			},
+			want: "invalid migration copy name",
+		},
+		{
+			name:         "leading zero version",
+			migratedFrom: 0,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyPrefix+"01", 1, "")
+			},
+			want: "invalid migration copy name",
+		},
+		{
+			name:         "non-numeric version",
+			migratedFrom: 0,
+			setup: func(t *testing.T, dir string) {
+				writeCopy(t, dir, schemaCopyPrefix+"abc", 1, "")
+			},
+			want: "invalid migration copy name",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := clone(t)
+			tc.setup(t, dir)
+			err := checkSchemaCopy(ctx, dir, tc.migratedFrom)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got %v, want error containing %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -683,6 +881,20 @@ func TestLeftovers(t *testing.T) {
 	if busy != 0 || after.wal.frames != frames || after.checkpoint != (checkpoint{attempted: moved, done: moved}) {
 		t.Errorf("SQLite says %d frames and %d moved, and the files say %+v", frames, moved, after)
 	}
+
+	// An unfinished temporary copy does not count as copied; a rotated copy (schema-2 without schema-1) does.
+	if err := os.WriteFile(filepath.Join(dir, schemaCopyFile(1)+".tmp"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if withTmp, err := readLeft(dir); err != nil || withTmp.copied {
+		t.Errorf("with .tmp only: %+v, %v", withTmp, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, schemaCopyFile(2)), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if withRotated, err := readLeft(dir); err != nil || !withRotated.copied {
+		t.Errorf("with %s: %+v, %v", schemaCopyFile(2), withRotated, err)
+	}
 }
 
 func TestWhere(t *testing.T) {
@@ -731,6 +943,8 @@ func TestStartPoint(t *testing.T) {
 		{true, true, leftovers{schema: 1}, leftovers{schema: 1}, upgradeCopy},
 		{true, true, leftovers{schema: 1}, leftovers{schema: 1, copied: true}, upgradeMigration},
 		{true, true, leftovers{schema: 1}, leftovers{schema: 2, copied: true}, upgradeEnd},
+		{true, true, leftovers{schema: 2, copied: true}, leftovers{schema: 2, copied: true}, upgradeMigration},
+		{true, true, leftovers{schema: 3, copied: true}, leftovers{schema: 4, copied: true}, upgradeEnd},
 		{false, false, log, log, recoveryBefore},
 		{false, false, log, emptied, recoveryDuring},
 		{false, true, log, recovered, recoveryAfter},

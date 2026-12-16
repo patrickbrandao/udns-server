@@ -9,17 +9,35 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // Files of the data folder (docs/storage.md).
 const (
-	databaseFile = "udns.db"
-	walFile      = databaseFile + "-wal"
-	shmFile      = databaseFile + "-shm"
-	schemaCopy   = databaseFile + ".schema-1"
+	databaseFile     = "udns.db"
+	walFile          = databaseFile + "-wal"
+	shmFile          = databaseFile + "-shm"
+	schemaCopyPrefix = databaseFile + ".schema-"
+	keptSchemaCopies = 2 // specs/004: two newest copies made before a migration are kept
 )
+
+// schemaCopyFile is the name of the copy of a database of the given schema version.
+func schemaCopyFile(version int) string { return fmt.Sprintf("%s%d", schemaCopyPrefix, version) }
+
+// parseSchemaCopy parses the schema version from a completed migration copy name (udns.db.schema-<n>, n >= 1).
+func parseSchemaCopy(name string) (int, bool) {
+	suffix, ok := strings.CutPrefix(name, schemaCopyPrefix)
+	if !ok {
+		return 0, false
+	}
+	version, err := strconv.Atoi(suffix)
+	if err != nil || version < 1 || strconv.Itoa(version) != suffix {
+		return 0, false
+	}
+	return version, true
+}
 
 // walState is what the write-ahead log of SQLite has (https://sqlite.org/fileformat2.html,
 // section 4): the killed process tells by it how far it got.
@@ -124,7 +142,7 @@ type leftovers struct {
 	checkpoint checkpoint
 	hasLog     bool
 	schema     int  // the version of the schema, with what is in the log
-	copied     bool // the copy of the database of schema version 1 is there, whole
+	copied     bool // at least one completed copy of the database of an older schema is there
 	// Of the shared memory file, which has the index of the log: when it changed, and whether the index
 	// is there. A start that finds a log empties the file and makes the index again.
 	indexTime time.Time
@@ -139,7 +157,7 @@ func readLeft(dir string) (l leftovers, err error) {
 		return l, err
 	}
 	sizes := map[string]int64{}
-	for _, name := range []string{walFile, shmFile, schemaCopy} {
+	for _, name := range []string{walFile, shmFile} {
 		info, err := os.Stat(filepath.Join(dir, name))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -153,7 +171,16 @@ func readLeft(dir string) (l leftovers, err error) {
 		}
 	}
 	_, l.hasLog = sizes[walFile]
-	_, l.copied = sizes[schemaCopy]
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return l, err
+	}
+	for _, e := range entries {
+		if _, ok := parseSchemaCopy(e.Name()); ok {
+			l.copied = true
+			break
+		}
+	}
 	// isInit of WalIndexHdr.
 	b, err := beginning(filepath.Join(dir, shmFile), 13)
 	if err != nil {
