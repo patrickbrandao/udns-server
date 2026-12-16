@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -438,5 +439,120 @@ func TestCommitFails(t *testing.T) {
 	closeTest(t, s.Store)
 	if _, err := s.Commit(t.Context(), Edit{Author: "ana", Source: SourceWeb, Items: items}); !errors.Is(err, ErrClosed) {
 		t.Errorf("closed: %v", err)
+	}
+}
+
+// TestConflictMemory checks that a batch with many large conflicts does not load all their current values into memory
+// (task 138; specs/007).
+func TestConflictMemory(t *testing.T) {
+	s := newServer(t)
+	s.commit(t, newZone(testZone)...)
+	// 10 TXT sets of ~30 KB each (near the 32 KB RRset limit); 1000 conflicting items load tens of MB if every
+	// conflict decodes its current value.
+	chunk := `"` + strings.Repeat("a", 200) + `"`
+	record := strings.TrimSpace(strings.Repeat(chunk+" ", 10)) // ~2 KB per TXT record
+	const numSets = 10
+	keys := make([]Key, numSets)
+	for i := range numSets {
+		texts := make([]string, 15)
+		for j := range texts {
+			texts[j] = fmt.Sprintf(`"r%d-%02d" %s`, i, j, record)
+		}
+		item := rr(testZone, fmt.Sprintf("big%d", i), dns.TypeTXT, texts...)
+		s.commit(t, item)
+		keys[i] = item.Key
+	}
+	// All MaxBatchItems items conflict (Base is zero while the sets exist).
+	batch := make([]EditItem, MaxBatchItems)
+	for i := range batch {
+		batch[i] = EditItem{Key: keys[i%numSets]}
+	}
+
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	_, err := s.Commit(t.Context(), Edit{Author: "bob", Source: SourceAPI, Items: batch})
+	var conflict *ConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("error: %v", err)
+	}
+	if len(conflict.Items) != MaxBatchItems {
+		t.Fatalf("conflicts: %d, want %d", len(conflict.Items), MaxBatchItems)
+	}
+
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	retained := int64(after.HeapAlloc) - int64(before.HeapAlloc) //nolint:gosec // G115: heap bytes in test
+	allocated := after.TotalAlloc - before.TotalAlloc
+	t.Logf("1000 large conflicts: retained=%.2f MiB, total_alloc=%.2f MiB",
+		float64(retained)/(1<<20), float64(allocated)/(1<<20))
+
+	// First conflict always has its full value; all conflicts have Current with Version; total retained stays bounded.
+	if conflict.Items[0].Current == nil || conflict.Items[0].Current.Value.RRset == nil {
+		t.Error("first conflict missing current value")
+	}
+	withValue := 0
+	for i, c := range conflict.Items {
+		if c.Index != i || c.Key != keys[i%numSets] || c.Current == nil || c.Current.Version.IsZero() {
+			t.Fatalf("conflict %d: %+v", i, c)
+		}
+		if !c.Current.Value.IsZero() {
+			withValue++
+		}
+	}
+	runtime.KeepAlive(conflict)
+	const maxRetained = 16 << 20
+	if retained > maxRetained {
+		t.Errorf("retained heap %.2f MiB exceeds %d MiB (loaded %d full values)",
+			float64(retained)/(1<<20), maxRetained/(1<<20), withValue)
+	}
+	if withValue == MaxBatchItems {
+		t.Errorf("loaded current values for all %d conflicts", withValue)
+	}
+
+	// A conflict on the very last item of a 1000-item batch also avoids loading the values of the 999 non-conflicting items.
+	versions := make([]Version, numSets)
+	for i, k := range keys {
+		versions[i] = s.item(t, k).Version
+	}
+	lateBatch := make([]EditItem, MaxBatchItems)
+	for i := range MaxBatchItems - 1 {
+		lateBatch[i] = EditItem{Key: keys[i%numSets], Base: versions[i%numSets]}
+	}
+	lateBatch[MaxBatchItems-1] = EditItem{Key: keys[0]} // conflicts
+
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err = s.Commit(t.Context(), Edit{Author: "bob", Source: SourceAPI, Items: lateBatch})
+	var lateConflict *ConflictError
+	if !errors.As(err, &lateConflict) || len(lateConflict.Items) != 1 || lateConflict.Items[0].Index != MaxBatchItems-1 ||
+		lateConflict.Items[0].Current == nil || lateConflict.Items[0].Current.Value.RRset == nil {
+		t.Fatalf("late conflict: %v", err)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	lateAlloc := after.TotalAlloc - before.TotalAlloc
+	t.Logf("1 late conflict after 999 matching large items: total_alloc=%.2f MiB", float64(lateAlloc)/(1<<20))
+	if lateAlloc > 4<<20 {
+		t.Errorf("late conflict allocated %.2f MiB, want <= 4 MiB", float64(lateAlloc)/(1<<20))
+	}
+
+	// An owner conflict (zone) past MaxBatchSize still reports its Current.Version and Current.Newest.
+	zoneBatch := make([]EditItem, MaxBatchItems)
+	for i := range MaxBatchItems - 1 {
+		zoneBatch[i] = EditItem{Key: keys[i%numSets]}
+	}
+	zoneBatch[MaxBatchItems-1] = EditItem{Key: testZoneKey} // conflicts with existing zone
+	_, err = s.Commit(t.Context(), Edit{Author: "bob", Source: SourceAPI, Items: zoneBatch})
+	var zoneConflict *ConflictError
+	if !errors.As(err, &zoneConflict) || len(zoneConflict.Items) != MaxBatchItems {
+		t.Fatalf("zone conflict: %v", err)
+	}
+	last := zoneConflict.Items[MaxBatchItems-1]
+	wantZone := s.item(t, testZoneKey)
+	if last.Current == nil || last.Current.Version != wantZone.Version || last.Current.Newest != wantZone.Newest {
+		t.Errorf("zone conflict past budget: %+v, want version=%v newest=%v", last.Current, wantZone.Version, wantZone.Newest)
 	}
 }

@@ -84,7 +84,7 @@ right. If it is the one of the other server, what that server made meanwhile has
 changes: if it is years ahead, remove that server from the group and let it start again without data, as a new one.
 
 An edit says which version of each item it was made over. If one of them changed meanwhile, the whole edit is refused,
-with the current values.
+with the current values (up to 1 MB of values per batch; any further conflicts still carry their key and current version).
 
 One edit is written at a time. Before that, in its turn, the server asks again whether its author may make it: see
 [Accounts and access](accounts.md#roles). What another server already accepted is not asked again here.
@@ -304,12 +304,16 @@ undoes it.
 - **Only records come back,** as the zone had them in its answers. Keys, secrets, permissions and settings stay as they
   are now, and the result lists them, with the sets that were [inactive](#changes-versions-and-batches) then.
 - **A deleted zone has to be created again first.** Then restore the batch that deleted it, or an instant before it.
-  Its DNSSEC keys do not come back: if the DS is still at the registrar, remove it there before the zone answers.
-- **It has to fit one batch.** Above 1000 sets or 1 MB nothing is written, and the error says how many sets there are:
+  If the deleted zone had more than 1000 sets (or more than 1 MB), restore individual sets from the deletion batch
+  (scope `rrset`) until the rest fits in one batch; this works even after older history batches have expired, as long
+  as the deleted sets remain kept for the history. Its DNSSEC keys do not come back: if the DS is still at the
+  registrar, remove it there before the zone answers.
+- **It has to fit one batch.** Above 1000 sets or 1 MB nothing is written, and the error says how many sets there are
+  and which smaller scope works (`one set at a time` for a deletion batch, `one batch at a time` for an instant):
 
   ```
-  the restoration would change 1200 sets of records: a batch has at most 1000 items; restore smaller parts, such as one
-  batch at a time
+  the restoration would change 1200 sets of records: the batch has more than 1000 items; restore smaller parts, such as
+  one set at a time
   ```
 
 - **A state with problems does not come back.** Simultaneous edits of different servers may have left the zone with

@@ -592,3 +592,73 @@ func TestTurnWhileSigning(t *testing.T) {
 		t.Errorf("%d readings while the zone was signed, want 2", reads)
 	}
 }
+
+// Rule of D-0053 (task 123; specs/007): signing the zones of a batch has a 10-second deadline.
+func TestSignLimit(t *testing.T) {
+	const wantLimit = 10 * time.Second // D-0053 (task 123)
+	s := newServer(t)
+	s.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))...)
+	s.step(t, EnableDNSSEC)
+	other := newServer(t)
+	other.pull(t, s)
+
+	var (
+		mu        sync.Mutex
+		deadlines []struct {
+			deadline time.Time
+			ok       bool
+			seenAt   time.Time
+		}
+	)
+	record := func(ctx context.Context, z ZoneToSign) (*dns.Zone, error) {
+		dl, ok := ctx.Deadline()
+		now := time.Now()
+		mu.Lock()
+		deadlines = append(deadlines, struct {
+			deadline time.Time
+			ok       bool
+			seenAt   time.Time
+		}{dl, ok, now})
+		mu.Unlock()
+		return z.Zone, nil
+	}
+	if _, err := s.SetSigner(t.Context(), record); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	deadlines = nil
+	mu.Unlock()
+
+	checkDeadline := func(what string, run func()) {
+		t.Helper()
+		before := time.Now()
+		run()
+		mu.Lock()
+		got := deadlines
+		deadlines = nil
+		mu.Unlock()
+		if len(got) != 1 {
+			t.Fatalf("%s: %d signer calls, want 1", what, len(got))
+		}
+		if !got[0].ok {
+			t.Fatalf("%s: signer context has no deadline, want %v", what, wantLimit)
+		}
+		if got[0].deadline.Before(before.Add(wantLimit)) || got[0].deadline.After(got[0].seenAt.Add(wantLimit)) {
+			t.Errorf("%s: signer deadline offset %v..%v, want %v (D-0053, task 123)",
+				what, got[0].deadline.Sub(got[0].seenAt), got[0].deadline.Sub(before), wantLimit)
+		}
+	}
+
+	checkDeadline("Commit", func() {
+		s.after(time.Second).commit(t, rr(testZone, "www", dns.TypeA, "192.0.2.2"))
+	})
+	checkDeadline("Restore", func() {
+		s.after(time.Second).restoreLast(t)
+	})
+	checkDeadline("ChangeDNSSEC", func() {
+		s.after(time.Second).step(t, SetDenial)
+	})
+	checkDeadline("Apply", func() {
+		s.receive(t, other.after(time.Minute).commit(t, rr(testZone, "www", dns.TypeA, "192.0.2.3")))
+	})
+}

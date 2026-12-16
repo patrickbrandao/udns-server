@@ -54,7 +54,9 @@ type ConflictError struct{ Items []Conflict }
 type Conflict struct {
 	Index int // in Edit.Items, from zero
 	Key   Key
-	// Current is the item as it is now, or nil when it does not exist.
+	// Current is the item as it is now, or nil when it does not exist. In a batch with many large conflicts,
+	// Current.Value is loaded only while the total stays within MaxBatchSize; the remaining conflicts keep
+	// Key and Version without loading the value.
 	Current *Item
 }
 
@@ -218,6 +220,59 @@ type editor struct {
 
 // changes compares the versions read with the current ones, and makes the changes of the batch.
 func (e *editor) changes(items []EditItem) ([]Change, error) {
+	type pendingConflict struct {
+		index   int
+		key     Key
+		exists  bool
+		version Version
+		size    int
+	}
+	var pending []pendingConflict
+	for i, item := range items {
+		key := item.Key.normalized()
+		_, ownersExist, err := e.ownersOf(key)
+		if err != nil {
+			return nil, err
+		}
+		ver, itemExists, valSize, err := e.loadVersion(key)
+		if err != nil {
+			return nil, err
+		}
+		exists := ownersExist && itemExists
+		var current Version
+		if exists {
+			current = ver
+		}
+		if item.Base != current {
+			pending = append(pending, pendingConflict{index: i, key: key, exists: exists, version: current, size: valSize})
+		}
+	}
+	if len(pending) > 0 {
+		conflicts := make([]Conflict, len(pending))
+		loaded := 0
+		for i, p := range pending {
+			c := Conflict{Index: p.index, Key: p.key}
+			if p.exists {
+				if loaded == 0 || loaded+p.size <= MaxBatchSize {
+					found, err := e.store.listItems(e.t, p.key.query())
+					if err != nil {
+						return nil, err
+					}
+					c.Current = &found[0]
+					loaded += max(p.size, found[0].Value.size())
+				} else {
+					cur := &Item{Key: p.key, Version: p.version}
+					if r, ok := e.owners[p.key]; ok {
+						cur.Newest = r.newest
+					}
+					c.Current = cur
+				}
+			}
+			conflicts[i] = c
+		}
+		return nil, &ConflictError{Items: conflicts}
+	}
+
 	out := make([]Change, len(items))
 	// created returns the creation of a zone or an account under which this batch is made: if it
 	// does not exist, the batch has to create it.
@@ -231,7 +286,6 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 		}
 		return r.created, err
 	}
-	var conflicts []Conflict
 	var errs itemErrors
 	for i, item := range items {
 		key := item.Key.normalized()
@@ -244,22 +298,6 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 			return nil, err
 		}
 		exists := ownersExist && r.exists(key)
-		var current Version
-		if exists {
-			current = r.version
-		}
-		if item.Base != current {
-			conflict := Conflict{Index: i, Key: key}
-			if exists {
-				found, err := e.store.listItems(e.t, key.query())
-				if err != nil {
-					return nil, err
-				}
-				conflict.Current = &found[0]
-			}
-			conflicts = append(conflicts, conflict)
-			continue
-		}
 
 		c := Change{Key: key, Op: OpPut, Value: item.Value, Private: item.Private, PreviousVersion: r.known(newer(floor.Zone, floor.Account))}
 		if c.Created.Zone, err = created(kinds[key.Kind].zone, key.zoneKey()); err != nil {
@@ -292,9 +330,6 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 			return nil, err
 		}
 		out[i] = c
-	}
-	if len(conflicts) > 0 {
-		return nil, &ConflictError{Items: conflicts}
 	}
 	return out, errs.err()
 }

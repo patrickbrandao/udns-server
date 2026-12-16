@@ -16,7 +16,8 @@ type RestoreScope string
 
 // Scopes.
 const (
-	// RestoreSet is one set of a batch: Restore.Name and Restore.Type.
+	// RestoreSet is one set of a batch: Restore.Name and Restore.Type. Of a batch that deleted the zone,
+	// it is any set that the zone had right before the deletion.
 	RestoreSet RestoreScope = "rrset"
 	// RestoreBatch is every set of the zone that a batch changed. Of a batch that deleted the zone, they are all
 	// the ones that the zone had.
@@ -54,7 +55,7 @@ type Restoration struct {
 	Newest Version
 	// Later has the sets asked for that changed after the batch, in the order of their keys, also the ones that
 	// have the old value again. The restoration takes these changes away. It is nil with RestoreInstant, and with
-	// the batch that deleted the zone: they take away everything that came later.
+	// RestoreBatch on the batch that deleted the zone: they take away everything that came later.
 	Later []LaterChange
 	// NotRestored has what was asked for and does not come back, in the order of the keys. It may have TSIG keys
 	// and permissions, which not everybody who may restore may see.
@@ -91,11 +92,16 @@ var (
 type RestoreTooLargeError struct {
 	Items int // how many sets it would change
 	Err   error
+	scope RestoreScope
 }
 
 func (e *RestoreTooLargeError) Error() string {
-	return fmt.Sprintf("the restoration would change %d sets of records: %v; restore smaller parts, such as one batch at a time",
-		e.Items, e.Err)
+	part := "one batch at a time"
+	if e.scope == RestoreBatch {
+		part = "one set at a time"
+	}
+	return fmt.Sprintf("the restoration would change %d sets of records: %v; restore smaller parts, such as %s",
+		e.Items, e.Err, part)
 }
 
 // Unwrap returns the limit that it passes.
@@ -183,7 +189,7 @@ func (r *restorer) sized(err error) error {
 			item.Err = r.sized(item.Err)
 		}
 	case err == ErrBatchSize || err == ErrTooManyItems: //nolint:errorlint // it is the reason itself, never wrapped
-		return &RestoreTooLargeError{Items: r.count, Err: err}
+		return &RestoreTooLargeError{Items: r.count, Err: err, scope: r.Scope}
 	}
 	return err
 }
@@ -274,13 +280,17 @@ func (r *restorer) batch() error {
 	if err != nil {
 		return err
 	}
+	if !r.After && slices.ContainsFunc(changes, func(c Change) bool { return c.Key.Kind == KindZone && c.Op == OpDelete }) {
+		if r.Scope == RestoreSet {
+			return r.droppedSet()
+		}
+		return r.instant(r.Batch.before())
+	}
 	byName := map[dns.Name][]Change{}
 	for _, c := range changes {
 		switch {
 		case r.Scope == RestoreSet && (c.Key.Kind != KindRRset || c.Key.Name != r.Name || c.Key.Type != r.Type):
 			continue
-		case c.Key.Kind == KindZone && c.Op == OpDelete && !r.After:
-			return r.instant(r.Batch.before())
 		case c.Key.Kind != KindRRset:
 			r.leave(c.Key, ErrNotRestorable)
 			continue
@@ -302,6 +312,28 @@ func (r *restorer) batch() error {
 			return err
 		}
 	}
+	return nil
+}
+
+// droppedSet asks for one set as it was right before the batch that deleted the zone.
+func (r *restorer) droppedSet() error {
+	_, past, err := r.store.zoneAt(r.t, r.Zone, r.Batch.before(), &r.Name)
+	if err != nil {
+		return fmt.Errorf("at that instant: %w", err)
+	}
+	i := slices.IndexFunc(past, func(set pastSet) bool { return set.Key.Type == r.Type })
+	if i < 0 {
+		return fmt.Errorf("batch %s in %s: %w", r.Batch, r.Zone, ErrNotFound)
+	}
+	set := past[i]
+	cur, err := r.load(set.Key)
+	if err != nil {
+		return err
+	}
+	if r.Batch.Less(cur.version) {
+		r.out.Later = append(r.out.Later, LaterChange{Key: set.Key, Version: cur.version})
+	}
+	r.add(r.was(set))
 	return nil
 }
 

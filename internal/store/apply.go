@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -325,6 +326,30 @@ func (a *applier) load(k Key) (*row, error) {
 		a.owners[k] = r
 	}
 	return r, err
+}
+
+// loadVersion reads whether an item exists, its current version, and the stored byte length of its value,
+// without loading the value or private blobs from the database.
+func (a *applier) loadVersion(k Key) (version Version, exists bool, size int, err error) {
+	if kinds[k.Kind].owner {
+		r, err := a.load(k)
+		if err != nil {
+			return Version{}, false, 0, err
+		}
+		return r.version, r.exists(k), len(r.value), nil
+	}
+	var length sql.NullInt64
+	if k.Kind == KindRRset {
+		_, err = a.t.get("SELECT version, length(value) FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
+			k.rrsetArgs(), &version, &length)
+	} else {
+		_, err = a.t.get("SELECT version, length(value) FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
+			k.itemArgs(), &version, &length)
+	}
+	if err != nil || !length.Valid {
+		return Version{}, false, 0, err
+	}
+	return version, true, int(length.Int64), nil
 }
 
 // ownersOf returns the floors of what an item belongs to, and whether all of it exists.

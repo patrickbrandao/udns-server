@@ -346,10 +346,134 @@ func TestRestoreTooLarge(t *testing.T) {
 			continue
 		}
 		var large *RestoreTooLargeError
-		if !errors.As(err, &large) || large.Items != test.sets || !errors.Is(err, test.limit) || !strings.Contains(err.Error(), fmt.Sprint(test.sets, " sets")) {
+		if !errors.As(err, &large) || large.Items != test.sets || !errors.Is(err, test.limit) ||
+			!strings.Contains(err.Error(), fmt.Sprint(test.sets, " sets")) ||
+			!strings.Contains(err.Error(), "one batch at a time") {
 			t.Errorf("%s: %v", test.name, err)
 		}
 	}
+}
+
+// Criterion of task 138 (D-0053, task 119; specs/007): a deleted zone with more than 1000 sets comes back
+// whole in parts, using scope rrset on the deletion batch even after 90 days of history retention purged
+// the earlier batches while the sets remain in dropped_rrset.
+func TestRestoreDeletedLargeZone(t *testing.T) {
+	const totalSets = 1200
+	s := newServer(t)
+	s.commit(t, newZone(testZone)...)
+	for i := 0; i < totalSets; i += 200 {
+		var items []EditItem
+		for j := i; j < min(i+200, totalSets); j++ {
+			items = append(items, rr(testZone, fmt.Sprintf("h%04d", j), dns.TypeA, fmt.Sprintf("192.0.%d.%d", j/250, j%250+1)))
+		}
+		s.commit(t, items...)
+	}
+	beforeDelete := s.answered(t, testZoneKey)
+
+	// Simulate 90 days passing before the zone is deleted, and history retention purging batches older than 90 days.
+	s.after(91 * 24 * time.Hour)
+	del := s.commit(t, data(testZoneKey, "", ""))
+	mustExec(t, s.Store, "DELETE FROM change WHERE version < ?", del.Version.bytes())
+	mustExec(t, s.Store, "DELETE FROM batch WHERE version < ?", del.Version.bytes())
+
+	// Recreate the zone empty (only SOA and NS), as required before restoring a deleted zone.
+	s.after(time.Minute).commit(t, newZone(testZone)...)
+
+	// Whole-batch restoration of the deletion does not fit one batch, and its message points to a path that works.
+	_, err := s.tryRestore(t, Restore{Scope: RestoreBatch, Batch: del.Version})
+	var large *RestoreTooLargeError
+	if !errors.As(err, &large) || large.Items != totalSets || !errors.Is(err, ErrTooManyItems) {
+		t.Fatalf("whole deletion batch: %v", err)
+	}
+	if !strings.Contains(err.Error(), "one set at a time") {
+		t.Errorf("error message does not suggest restoring by set: %v", err)
+	}
+
+	// The sets are still in dropped_rrset and visible via ZoneAt right before the deletion.
+	_, past, err := s.ZoneAt(t.Context(), testZoneKey, del.Version.before())
+	if err != nil {
+		t.Fatalf("ZoneAt before deletion: %v", err)
+	}
+	var toRestore []Item
+	for _, set := range past {
+		if set.Active && set.Key.Type == dns.TypeA {
+			toRestore = append(toRestore, set)
+		}
+	}
+	if len(toRestore) != totalSets {
+		t.Fatalf("ZoneAt returned %d A sets, want %d", len(toRestore), totalSets)
+	}
+
+	// Restore enough individual sets from the deletion batch so the rest fits in a single batch (<= 1000).
+	part := totalSets - MaxBatchItems
+	newest := s.item(t, testZoneKey).Newest
+	for i, set := range toRestore[:part] {
+		r := Restore{
+			Author: "ana",
+			Source: SourceWeb,
+			Zone:   testZoneKey,
+			Scope:  RestoreSet,
+			Batch:  del.Version,
+			Name:   set.Key.Name,
+			Type:   set.Key.Type,
+			Newest: newest,
+		}
+		if i < 3 {
+			done := s.after(time.Millisecond).restore(t, r)
+			if len(done.Later) != 0 || len(done.NotRestored) != 0 {
+				t.Errorf("set %d: later=%v notRestored=%v", i, done.Later, done.NotRestored)
+			}
+			newest = done.Newest
+			continue
+		}
+		done, err := s.after(time.Millisecond).Restore(t.Context(), r)
+		if err != nil {
+			t.Fatalf("restore set %d (%s): %v", i, set.Key, err)
+		}
+		newest = done.Newest
+	}
+
+	// Now the remaining 1000 sets fit in one RestoreBatch of the deletion batch, bringing the whole zone back.
+	done := s.after(time.Second).restore(t, Restore{Scope: RestoreBatch, Batch: del.Version})
+	if len(done.Changes) != MaxBatchItems {
+		t.Errorf("final batch restored %d sets, want %d", len(done.Changes), MaxBatchItems)
+	}
+	expect(t, "whole zone restored in parts", s.answered(t, testZoneKey), beforeDelete)
+}
+
+// Edge cases of RestoreSet on a batch that deleted the zone.
+func TestRestoreSetFromDeletedZone(t *testing.T) {
+	s := newServer(t)
+	mergedAlias(t, s) // www has active A 192.0.2.1 and inactive CNAME -> x
+	del := s.after(time.Minute).commit(t, data(testZoneKey, "", ""))
+	s.after(time.Minute).commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.99"))...)
+	laterVer := s.item(t, RRsetKey(name(testZone), name("www."+testZone), dns.TypeA)).Version
+
+	// A set that did not exist before the deletion is ErrNotFound; After:true on a deletion is also ErrNotFound.
+	for _, r := range []Restore{
+		{Scope: RestoreSet, Batch: del.Version, Name: name("missing." + testZone), Type: dns.TypeA},
+		{Scope: RestoreSet, Batch: del.Version, Name: name("www." + testZone), Type: dns.TypeA, After: true},
+	} {
+		if _, err := s.tryRestore(t, r); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%+v: %v, want ErrNotFound", r, err)
+		}
+	}
+
+	// An inactive set from before the deletion does not come back.
+	seen, err := s.tryRestore(t, Restore{Scope: RestoreSet, Batch: del.Version, Name: name("www." + testZone), Type: dns.TypeCNAME})
+	if !errors.Is(err, ErrNothingToRestore) || len(seen.NotRestored) != 1 || !errors.Is(seen.NotRestored[0].Err, ErrWasInactive) {
+		t.Errorf("inactive set from deleted zone: seen=%+v err=%v", seen, err)
+	}
+
+	// A set overwritten after the recreation is reported in Later, restored, and undoable.
+	before := s.answered(t, testZoneKey)
+	done := s.after(time.Minute).restore(t, Restore{Scope: RestoreSet, Batch: del.Version, Name: name("WWW." + testZone), Type: dns.TypeA})
+	if len(done.Later) != 1 || done.Later[0].Version != laterVer {
+		t.Errorf("later: %+v, want version %v", done.Later, laterVer)
+	}
+	expect(t, "restored set", s.show(t, testZone), "www.example.com. 300 A 192.0.2.1")
+	s.after(time.Minute).restore(t, Restore{Scope: RestoreBatch, Batch: done.Version})
+	expect(t, "undone set", s.answered(t, testZoneKey), before)
 }
 
 // Criterion of the task: in histories made at random in servers that worked apart, restoring anything and then

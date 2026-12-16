@@ -79,6 +79,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Changed
 
+- Restoring a deleted zone with more than 1000 sets (or more than 1 MB) now works in parts via the `rrset` scope on
+  the deletion batch, even after older history batches have expired while the sets remain in `dropped_rrset`, and the
+  oversized-restoration error for a deletion batch suggests restoring `one set at a time`.
+- Version-conflict checks in batch edits no longer read value blobs from SQLite before confirming there are no
+  conflicts, and cap full `Conflict.Current.Value` loading to 1 MB per batch (keeping key and current version for any
+  further conflicts).
 - `make fuzz` now measures retained memory for both repeated and distinct inputs, with a limit of 48 bytes per
   additional execution. `make compare` allows two seconds of scheduling tolerance for the 10-second TCP idle timeout
   and exercises partial queries that arrive one byte at a time.

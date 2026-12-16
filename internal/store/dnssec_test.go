@@ -205,12 +205,20 @@ func TestDNSSECRefused(t *testing.T) {
 			}
 		}
 	})
+	// Rule of D-0053 (task 123; specs/006): a zone has at most 10 DNSSEC keys.
+	const wantMaxKeys = 10 // D-0053 (task 123)
 	s.step(t, EnableDNSSEC, ConfirmDS)
-	for range MaxDNSSECKeys - 1 {
+	for range wantMaxKeys - 1 {
 		s.step(t, RollDNSSECKey, CancelDNSSEC)
 	}
-	if _, err := s.tryStep(t, RollDNSSECKey, nil); !errors.Is(err, ErrTooManyKeys) {
-		t.Errorf("one key more than the limit: %v", err)
+	if got := len(s.dnssec(t).Keys); got != wantMaxKeys {
+		t.Fatalf("keys after %d creations: %d, want %d", wantMaxKeys, got, wantMaxKeys)
+	}
+	if _, err := s.tryStep(t, RollDNSSECKey, nil); !errors.Is(err, ErrTooManyKeys) || !strings.Contains(err.Error(), "10") {
+		t.Errorf("11th key (above limit %d): %v", wantMaxKeys, err)
+	}
+	if got := len(s.dnssec(t).Keys); got != wantMaxKeys {
+		t.Errorf("keys after refusal: %d, want %d", got, wantMaxKeys)
 	}
 	s.step(t, FinishDNSSEC, RollDNSSECKey, ConfirmDS, FinishDNSSEC, DisableDNSSEC, ConfirmDSRemoved)
 	closeTest(t, s.Store)
