@@ -13,7 +13,7 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
-- 2026-12-16: tarefa 153 entregue (fa48d6b): alinhado `folders_that_others_write` em `test/check/selftest.sh` com `ls_shows_acl` (passando em Alpine BusyBox `ls` com e sem `acl`, Debian e macOS) e coberto caso de `interface.at` link simbólico em `case_release_leftovers` (mutação de `scripts/release.sh:166` reprovada). Em revisão independente.
+- 2026-12-16: tarefa 153 entregue (fa48d6b): alinhado `folders_that_others_write` em `test/check/selftest.sh` com `ls_shows_acl` (passando em Alpine BusyBox `ls` com e sem `acl`, Debian e macOS) e coberto caso de `interface.at` link simbólico em `case_release_leftovers` (mutação de `scripts/release.sh:166` reprovada). Revisada (aprovada sem achados).
 - 2026-12-16: tarefa 152 entregue (fa9e130): `RestoreDialog` reutiliza `FindingList` prefixando `name`/`type` em avisos e problemas gerais (também com `changes: []`), cobertura de `if (mayBeDone(error)) resource.drop()` em `DnssecPage`, e ocultação de `"New key"` em `TsigKeysPage` quando a lista não carregou; 1.243 testes Vitest (97,7%), orçamento 175.005 B e 3/3 mutações mortas. Revisada (aprovada sem achados).
 - 2026-12-16: tarefa 142 entregue (3cd28f4): pior cache de dados na troca de chave em `lifecycle.go` (`waitWithDataCache`/`dataCache` + `unbound` novo atrás dele), exigência de 1 RRSIG por chave DNSKEY em todos os conjuntos e na cadeia NSEC/NSEC3 + conferência de TTL `min(SOA, minimum)` (RFC 9077) em `signedZone.check`, exibição de respostas erradas mesmo em erro do ciclo, ajustes em `peers.go` e `docs/development.md`; 2/2 defeitos plantados da revisão reprovados em `selftest-compare.sh`, 3/3 `make validate` seguidos aprovados (~2m41s cada, ~7.400 respostas/rodada, 0 erradas) e `make check` aprovado. Revisada (aprovada sem achados).
 - 2026-12-16: tarefa 149 entregue (fb1804f): `RUN chmod -R a+rX /src` no fim do estágio `source` do `Dockerfile` (atualizando `wantDockerfile` e números de linha em `dockerfile_unit_test.go` e `selftest-containers.sh`, este último corrigindo também linha 305 pós-132), comprovado com build completo `--no-cache` sobre tar Linux `0600`/`0700` UID 1000; `deploy/dev/` documenta `chmod 0644 deploy/dev/config.yaml` em Linux sob `umask 077`; `docs/docker.md:105-106` corrigido (revisão 145); `make containers`, `selftest-containers.sh` inteiro e `make check` aprovados. Revisada (aprovada com 2 achados baixos/informativos).
@@ -169,13 +169,13 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 131 | revisor | em andamento (última tarefa da F2 — desempenho e matriz de papéis de ponta a ponta em `make check-full`) |
+| 154 | api | em andamento (latência de `GET /history` com lotes de 1.000 conjuntos em zona de 49k — defeito real encontrado pela 131) |
+| 131 | revisor | em andamento (desempenho e matriz de papéis de ponta a ponta — aguarda 154 para fechar `zone49k` com `GET /history` sem filtro) |
 
 ## Revisões pendentes
 
 - **No Antigravity**, outra instância do papel `revisor` revisa com Gemini 4 Carbon e esforço médio (ou no Codex com GPT-6.3 Astra, D-0048). A 0.0.3 exige as revisões da F2.
   Antes da 0.1.0, rever as partes sensíveis das tarefas 119 a 126.
-- Em curso: revisão independente da 153 (`fa48d6b`).
 - **Para a F3:** proteger `firstCopyDone()` em `cmd/udns-server/api.go:82-85` com `sync.Once` para evitar log duplicado em chamadas repetidas da sincronização (revisão da 139); fechar `release` em `t.Cleanup` em `TestServeStopStuckListener` (`cmd/udns-server/parts_test.go:751,756`).
 - **Falta na 129:** separação entre página e API com caminhos incomuns, e limites de conexão na interface (P-08): a proteção do modelo encerrou a primeira revisão. A revisão de conformidade terminou em 2026-12-15.
 - **Falta na 122:** tentativa de abuso contra o servidor em execução (P-08), antes da 0.1.0.
@@ -185,6 +185,8 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 153 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada sem achados (macOS 21/21, Alpine 18/18 e 19/19, Debian 18/18 e 20/20, `release-leftovers` e mutação de `release.sh:166` validados).
 
 Revisão da 152 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada sem achados (4/4 mutações capturadas, 1.243/1.243 testes Vitest com 97,7%, orçamento 175.003 B).
 
