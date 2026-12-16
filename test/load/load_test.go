@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -87,6 +88,7 @@ func TestEvalResultSLAAndRegression(t *testing.T) {
 		APIWrites:         80,
 		APIWriteP50MS:     7.0,
 		APIWriteP99MS:     20.0,
+		APIWriteVerified:  20,
 		Logins:            16,
 		Probe: probeResult{
 			Samples:           500,
@@ -168,6 +170,84 @@ func TestEvalResultSLAAndRegression(t *testing.T) {
 	servfail.DNSServerServfail = 1
 	if err := evalResult(servfail, th); err == nil || !strings.Contains(err.Error(), "SERVFAIL") {
 		t.Fatalf("SERVFAIL must fail: %v", err)
+	}
+	noVerify := base
+	noVerify.APIWriteVerified = 0
+	if err := evalResult(noVerify, th); err == nil || !strings.Contains(err.Error(), "verified") {
+		t.Fatalf("zero APIWriteVerified with writes must fail: %v", err)
+	}
+}
+
+func TestVerifyTXTLive(t *testing.T) {
+	qname, err := dns.ParseName("w0-s3.z0000.load.example.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantData, err := dns.ParseData(dns.TypeTXT, `"w=0 seq=3"`, dns.Name{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Minimal valid-length RRSIG wire payload (18-byte header + root signer + 1-byte sig) for parser check.
+	fakeRRSIG := make([]byte, 20)
+
+	startMock := func(txtData []byte, includeRRSIG bool) string {
+		t.Helper()
+		var lc net.ListenConfig
+		pc, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pc.Close() })
+		go func() {
+			buf := make([]byte, 512)
+			for {
+				n, addr, rerr := pc.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				var req dns.Message
+				if uerr := req.Unpack(buf[:n]); uerr != nil {
+					continue
+				}
+				var out [512]byte
+				var b dns.Builder
+				b.Reset(out[:], dns.Header{
+					ID:            req.Header.ID,
+					Response:      true,
+					Authoritative: true,
+					RCode:         dns.RCodeNoError,
+				})
+				_ = b.AddQuestion(dns.Question{Name: qname, Type: dns.TypeTXT, Class: dns.ClassIN})
+				if txtData != nil {
+					_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: qname, Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: txtData})
+				}
+				if includeRRSIG {
+					_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: qname, Type: dns.TypeRRSIG, Class: dns.ClassIN, TTL: 60, Data: fakeRRSIG})
+				}
+				resp, ferr := b.Finish()
+				if ferr == nil {
+					_, _ = pc.WriteTo(resp, addr)
+				}
+			}
+		}()
+		return pc.LocalAddr().String()
+	}
+
+	// Exact TXT + RRSIG succeeds.
+	okAddr := startMock(wantData, true)
+	if !verifyTXTLive(t.Context(), okAddr, "w0-s3.z0000.load.example.", `"w=0 seq=3"`) {
+		t.Fatal("verifyTXTLive returned false for matching TXT + RRSIG")
+	}
+
+	// Matching NOERROR + RRSIG but stale/different TXT value must fail.
+	if verifyTXTLive(t.Context(), okAddr, "w0-s3.z0000.load.example.", `"w=0 seq=99"`) {
+		t.Fatal("verifyTXTLive returned true when TXT value did not match")
+	}
+
+	// Matching TXT without RRSIG must fail.
+	noSigAddr := startMock(wantData, false)
+	if verifyTXTLive(t.Context(), noSigAddr, "w0-s3.z0000.load.example.", `"w=0 seq=3"`) {
+		t.Fatal("verifyTXTLive returned true when RRSIG was missing")
 	}
 }
 
@@ -346,7 +426,7 @@ func TestSeedAndInProcessBench(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runBench: %v\n%s", err, benchOut.String())
 	}
-	if res.DNSQueries == 0 || res.APIReads == 0 || res.APIWrites == 0 || res.Logins == 0 {
+	if res.DNSQueries == 0 || res.APIReads == 0 || res.APIWrites == 0 || res.APIWriteVerified == 0 || res.Logins == 0 {
 		t.Fatalf("expected non-zero activity in unit bench: %+v", res)
 	}
 }

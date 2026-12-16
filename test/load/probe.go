@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -49,7 +51,7 @@ func newReferenceKernel() *referenceKernel {
 // runUnit performs a fixed amount of sorted-table binary searches, SHA-256 hashing, and wire-like
 // byte copies, returning the elapsed duration.
 func (k *referenceKernel) runUnit(seed uint64) time.Duration {
-	const iters = 128
+	const iters = 256
 	var scratch [256]byte
 	var key [16]byte
 	start := time.Now()
@@ -72,54 +74,114 @@ func (k *referenceKernel) runUnit(seed uint64) time.Duration {
 	return time.Since(start)
 }
 
-// runProbe measures machine sleep wake-up lateness and reference CPU unit cost repeatedly for
-// duration (or until ctx is canceled).
+// runProbe measures machine sleep wake-up lateness and sustained reference CPU unit cost
+// concurrently for duration (or until ctx is canceled).
+//
+// Sleep jitter and CPU reference run on separate goroutines: sleeping >99% of the time between
+// short CPU samples lets heterogeneous CPUs (P-core vs E-core) and aggressive DVFS schedule the
+// probe on slow efficiency cores while the active udns-server stays on performance cores, creating
+// ~3x variance on an idle machine. The CPU probe instead runs locked to an OS thread in periodic
+// warmed bursts (continuous warmup followed immediately by back-to-back reference units), matching
+// the active scheduling regime of the server under load while still reflecting host CPU speed and
+// real external contention throughout the measurement window.
 func runProbe(ctx context.Context, duration time.Duration) probeResult {
+	if duration <= 0 {
+		duration = time.Second
+	}
 	k := newReferenceKernel()
-	// Warmup a few units so caches and frequency scaling settle.
-	for i := range 10 {
-		_ = k.runUnit(uint64(i))
-	}
+	probeCtx, cancel := context.WithTimeout(ctx, duration)
+	defer cancel()
 
-	end := time.Now().Add(duration)
-	var sleepLate []time.Duration
-	var cpuUnits []time.Duration
-	var seq uint64
+	var (
+		wg        sync.WaitGroup
+		sleepLate []time.Duration
+		cpuUnits  []time.Duration
+	)
 
-	for time.Now().Before(end) {
-		if ctx.Err() != nil {
-			break
+	// 1. Sleep wake-up lateness probe (low CPU overhead, measures host scheduling jitter).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for probeCtx.Err() == nil {
+			t0 := time.Now()
+			timer := time.NewTimer(time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-probeCtx.Done():
+				timer.Stop()
+				return
+			}
+			late := time.Since(t0) - time.Millisecond
+			if late < 0 {
+				late = 0
+			}
+			sleepLate = append(sleepLate, late)
+
+			rest := time.NewTimer(15 * time.Millisecond)
+			select {
+			case <-rest.C:
+			case <-probeCtx.Done():
+				rest.Stop()
+				return
+			}
 		}
-		// 1. Measure 1 ms sleep wake-up lateness.
-		t0 := time.Now()
-		timer := time.NewTimer(time.Millisecond)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			goto done
-		}
-		late := time.Since(t0) - time.Millisecond
-		if late < 0 {
-			late = 0
-		}
-		sleepLate = append(sleepLate, late)
+	}()
 
-		// 2. Measure one deterministic CPU/cache reference unit.
-		seq++
-		cpuUnits = append(cpuUnits, k.runUnit(seq))
+	// 2. Sustained/warmed CPU reference probe in periodic bursts.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 
-		// Rest ~15 ms so the probe uses only a tiny fraction of one host core.
-		rest := time.NewTimer(15 * time.Millisecond)
-		select {
-		case <-rest.C:
-		case <-ctx.Done():
-			rest.Stop()
-			goto done
+		warmupDur := 30 * time.Millisecond
+		measureDur := 20 * time.Millisecond
+		restDur := 100 * time.Millisecond
+		if duration < 300*time.Millisecond {
+			warmupDur = max(2*time.Millisecond, duration/6)
+			measureDur = max(2*time.Millisecond, duration/4)
+			restDur = max(5*time.Millisecond, duration/4)
 		}
-	}
 
-done:
+		const unitsPerSample = 4
+		var seq uint64
+		for {
+			// Continuous warmup so the OS thread is promoted out of idle/E-core DVFS state.
+			warmEnd := time.Now().Add(warmupDur)
+			for time.Now().Before(warmEnd) && probeCtx.Err() == nil {
+				seq++
+				_ = k.runUnit(seq)
+			}
+
+			// Measure back-to-back blocks of reference units while hot.
+			measEnd := time.Now().Add(measureDur)
+			for {
+				var block time.Duration
+				for range unitsPerSample {
+					seq++
+					block += k.runUnit(seq)
+				}
+				cpuUnits = append(cpuUnits, block/unitsPerSample)
+				if !time.Now().Before(measEnd) || probeCtx.Err() != nil {
+					break
+				}
+			}
+
+			if probeCtx.Err() != nil {
+				return
+			}
+			rest := time.NewTimer(restDur)
+			select {
+			case <-rest.C:
+			case <-probeCtx.Done():
+				rest.Stop()
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+
 	res := probeResult{Samples: len(cpuUnits)}
 	if len(cpuUnits) > 0 {
 		slices.Sort(cpuUnits)

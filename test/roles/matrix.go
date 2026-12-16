@@ -191,8 +191,42 @@ func (r *runner) waitReady(ctx context.Context) error {
 	}
 }
 
-// checkPublished verifies that login over a published HTTP port is refused (plain and with forged
-// X-Forwarded-Proto/X-Forwarded-For), while direct HTTPS succeeds.
+// checkInsecureAuthRefused verifies that authenticated requests (GET /me) with a session cookie
+// and with an Authorization: Bearer token are refused with 403 insecure_connection over plain HTTP.
+func (r *runner) checkInsecureAuthRefused(ctx context.Context, label, baseURL, sessionCookieVal, tokenVal, clientIP string, extra http.Header) error {
+	res, err := doRequest(ctx, r.client, baseURL, callSpec{
+		method:   http.MethodGet,
+		path:     "/me",
+		cookie:   sessionCookieVal,
+		clientIP: clientIP,
+		headers:  extra,
+	})
+	if err != nil {
+		return fmt.Errorf("%s GET /me with session: %w", label, err)
+	}
+	if res.status != http.StatusForbidden || res.problem.Code != "insecure_connection" {
+		return fmt.Errorf("%s GET /me with session: got status %d code %q, want 403 insecure_connection", label, res.status, res.problem.Code)
+	}
+
+	res, err = doRequest(ctx, r.client, baseURL, callSpec{
+		method:   http.MethodGet,
+		path:     "/me",
+		token:    tokenVal,
+		clientIP: clientIP,
+		headers:  extra,
+	})
+	if err != nil {
+		return fmt.Errorf("%s GET /me with bearer token: %w", label, err)
+	}
+	if res.status != http.StatusForbidden || res.problem.Code != "insecure_connection" {
+		return fmt.Errorf("%s GET /me with bearer token: got status %d code %q, want 403 insecure_connection", label, res.status, res.problem.Code)
+	}
+	return nil
+}
+
+// checkPublished verifies that login and authenticated requests (session cookie and Bearer token)
+// over a published HTTP port are refused (plain and with forged X-Forwarded-Proto/X-Forwarded-For),
+// while direct HTTPS succeeds.
 func checkPublished(ctx context.Context, httpURL, httpsURL, user, pass string, out io.Writer) error {
 	client := newHTTPClient(15 * time.Second)
 	r := &runner{client: client}
@@ -219,7 +253,8 @@ func checkPublished(ctx context.Context, httpURL, httpsURL, user, pass string, o
 		return fmt.Errorf("published HTTP forged sign-in: got status %d code %q, want 403 insecure_connection", res.status, res.problem.Code)
 	}
 
-	// Direct HTTPS on published port: must succeed.
+	// Direct HTTPS on published port: must succeed and yield a valid session cookie.
+	sessCookie := "published-http-session-check"
 	if httpsURL != "" {
 		res, err = r.signIn(ctx, httpsURL, user, pass, "", nil)
 		if err != nil {
@@ -228,14 +263,41 @@ func checkPublished(ctx context.Context, httpURL, httpsURL, user, pass string, o
 		if res.status != http.StatusOK || res.cookie == "" {
 			return fmt.Errorf("published HTTPS sign-in: got status %d code %q, want 200 with session cookie", res.status, res.problem.Code)
 		}
+		sessCookie = res.cookie
+
+		// Confirm the session cookie is accepted over HTTPS before verifying HTTP refusal.
+		meRes, err := doRequest(ctx, r.client, httpsURL, callSpec{
+			method: http.MethodGet,
+			path:   "/me",
+			cookie: sessCookie,
+		})
+		if err != nil || meRes.status != http.StatusOK {
+			return fmt.Errorf("published HTTPS GET /me with session: err=%w status=%d code=%q, want 200", err, meRes.status, meRes.problem.Code)
+		}
 	}
 
-	_, _ = fmt.Fprintf(out, "roles: published port checks passed (HTTP refused 403 insecure_connection, forged header refused, HTTPS accepted)\n")
+	// Authenticated requests (session cookie and Bearer token) over published HTTP must be refused
+	// both plain and with forged forwarding headers (specs/003).
+	const probeToken = "published-http-bearer-check"
+	if err := r.checkInsecureAuthRefused(ctx, "published HTTP", httpURL, sessCookie, probeToken, "", nil); err != nil {
+		return err
+	}
+	if err := r.checkInsecureAuthRefused(ctx, "published HTTP forged", httpURL, sessCookie, probeToken, "", forged); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(out, "roles: published port checks passed (HTTP login, session and bearer token refused 403 insecure_connection; forged headers refused; HTTPS accepted)\n")
 	return nil
 }
 
-// checkTransport verifies all HTTP/HTTPS/reverse-proxy transport modes over the Docker network.
+// checkTransport verifies all HTTP/HTTPS/reverse-proxy transport modes over the Docker network,
+// covering login, valid session cookie, and valid Bearer token (specs/003).
 func (r *runner) checkTransport(ctx context.Context) error {
+	forged := http.Header{
+		"X-Forwarded-Proto": {"https"},
+		"X-Forwarded-For":   {"127.0.0.1"},
+	}
+
 	// 1. Direct HTTP without proxy: refused.
 	if r.directHTTP != "" {
 		res, err := r.signIn(ctx, r.directHTTP, r.adminUser, r.adminPass, "", nil)
@@ -246,10 +308,7 @@ func (r *runner) checkTransport(ctx context.Context) error {
 			return fmt.Errorf("direct HTTP sign-in: got %d %q, want 403 insecure_connection", res.status, res.problem.Code)
 		}
 		// 2. Direct HTTP with forged X-Forwarded-Proto: https from untrusted peer: refused.
-		res, err = r.signIn(ctx, r.directHTTP, r.adminUser, r.adminPass, "", http.Header{
-			"X-Forwarded-Proto": {"https"},
-			"X-Forwarded-For":   {"127.0.0.1"},
-		})
+		res, err = r.signIn(ctx, r.directHTTP, r.adminUser, r.adminPass, "", forged)
 		if err != nil {
 			return fmt.Errorf("direct HTTP forged sign-in: %w", err)
 		}
@@ -306,7 +365,64 @@ func (r *runner) checkTransport(ctx context.Context) error {
 		}
 	}
 
-	_, _ = fmt.Fprintf(r.out, "roles: transport security checks passed (direct HTTP, forged headers, proxy HTTP refused; direct HTTPS and proxy HTTPS accepted)\n")
+	// 6. Verify GET /me with a real valid session cookie and a real valid Bearer token:
+	// accepted over HTTPS (direct and proxy) and refused with 403 insecure_connection over plain HTTP
+	// (direct HTTP, direct HTTP with forged forwarding headers, and proxy HTTP).
+	tokID, tokSecret, tokVer, err := r.createToken(ctx, r.adminSession, "transport-check-tok", "administrator", nil, false)
+	if err != nil {
+		return fmt.Errorf("create transport check token: %w", err)
+	}
+	for _, secure := range []struct {
+		label    string
+		url      string
+		clientIP string
+	}{
+		{"proxy HTTPS", r.proxyHTTPS, r.nextIP()},
+		{"direct HTTPS", r.directHTTPS, ""},
+	} {
+		if secure.url == "" {
+			continue
+		}
+		meSess, err := doRequest(ctx, r.client, secure.url, callSpec{
+			method:   http.MethodGet,
+			path:     "/me",
+			cookie:   r.adminSession,
+			clientIP: secure.clientIP,
+		})
+		if err != nil || meSess.status != http.StatusOK {
+			return fmt.Errorf("%s GET /me with session: err=%w status=%d code=%q, want 200", secure.label, err, meSess.status, meSess.problem.Code)
+		}
+		meTok, err := doRequest(ctx, r.client, secure.url, callSpec{
+			method:   http.MethodGet,
+			path:     "/me",
+			token:    tokSecret,
+			clientIP: secure.clientIP,
+		})
+		if err != nil || meTok.status != http.StatusOK {
+			return fmt.Errorf("%s GET /me with bearer token: err=%w status=%d code=%q, want 200", secure.label, err, meTok.status, meTok.problem.Code)
+		}
+	}
+
+	if r.directHTTP != "" {
+		if err := r.checkInsecureAuthRefused(ctx, "direct HTTP", r.directHTTP, r.adminSession, tokSecret, "", nil); err != nil {
+			return err
+		}
+		if err := r.checkInsecureAuthRefused(ctx, "direct HTTP forged", r.directHTTP, r.adminSession, tokSecret, "", forged); err != nil {
+			return err
+		}
+	}
+	if r.proxyHTTP != "" {
+		if err := r.checkInsecureAuthRefused(ctx, "proxy HTTP", r.proxyHTTP, r.adminSession, tokSecret, r.nextIP(), nil); err != nil {
+			return err
+		}
+	}
+
+	delRes, err := r.adminCall(ctx, http.MethodDelete, "/tokens/"+tokID, nil, tokVer, nil)
+	if err != nil || delRes.status != http.StatusNoContent {
+		return fmt.Errorf("delete transport check token: err=%w status=%d body=%s", err, delRes.status, delRes.body)
+	}
+
+	_, _ = fmt.Fprintf(r.out, "roles: transport security checks passed (direct HTTP, forged headers, proxy HTTP refused for login, session and bearer token; direct HTTPS and proxy HTTPS accepted)\n")
 	return nil
 }
 

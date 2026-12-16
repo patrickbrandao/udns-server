@@ -403,4 +403,41 @@ func TestCheckPublishedAndInProcessMatrix(t *testing.T) {
 	if !strings.Contains(out.String(), "matrix passed") {
 		t.Fatalf("expected matrix passed in output:\n%s", out.String())
 	}
+	if !strings.Contains(out.String(), "session and bearer token") {
+		t.Fatalf("expected session and bearer token transport check in output:\n%s", out.String())
+	}
+}
+
+func TestCheckInsecureAuthRefusedDetectsLeak(t *testing.T) {
+	// If a server mistakenly accepts session cookies or Bearer tokens over plain HTTP (returning
+	// 200 or 401 instead of 403 insecure_connection), checkInsecureAuthRefused must fail.
+	allowSession := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":"insecure_connection","detail":"https only","status":403}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer allowSession.Close()
+
+	allowToken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" {
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":"insecure_connection","detail":"https only","status":403}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer allowToken.Close()
+
+	r := &runner{client: newHTTPClient(5 * time.Second)}
+	if err := r.checkInsecureAuthRefused(t.Context(), "leak-session", allowSession.URL, "sess", "tok", "", nil); err == nil || !strings.Contains(err.Error(), "session") {
+		t.Fatalf("expected failure when session over HTTP is not refused, got: %v", err)
+	}
+	if err := r.checkInsecureAuthRefused(t.Context(), "leak-token", allowToken.URL, "sess", "tok", "", nil); err == nil || !strings.Contains(err.Error(), "bearer token") {
+		t.Fatalf("expected failure when bearer token over HTTP is not refused, got: %v", err)
+	}
 }

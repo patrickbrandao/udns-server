@@ -168,11 +168,11 @@ seed_volume "$name-500-1g" zones500
 start_server "$name-500-1g" 1g
 run_driver -name zones500-1g-dns -mode zones500 -profile 1g -with-api=false \
 	-qps 10800 -min-qps 10000 -workers 24 -duration 10s -warmup 2s \
-	-max-dns-ratio 0.42
+	-max-dns-ratio 0.38
 run_driver -name zones500-1g-mixed -mode zones500 -profile 1g -with-api=true \
 	-admin-pass "$admin_pass" -login-pass "$login_pass" \
 	-qps 10800 -min-qps 10000 -workers 24 -duration 10s -warmup 2s \
-	-max-dns-ratio 0.42 -max-read-ratio 60 -max-write-ratio 190
+	-max-dns-ratio 0.38 -max-read-ratio 65 -max-write-ratio 175
 stop_and_check_server zones500-1g
 
 # --- Scenario 2: 500 signed zones / 50,000 signed records in 1 CPU / 256 MB (specs/003) ---
@@ -181,7 +181,7 @@ start_server "$name-500-256m" 256m
 run_driver -name zones500-256m-mixed -mode zones500 -profile 256m -with-api=true \
 	-admin-pass "$admin_pass" -login-pass "$login_pass" \
 	-qps 10800 -min-qps 10000 -workers 24 -duration 10s -warmup 2s \
-	-max-dns-ratio 0.45 -max-read-ratio 70 -max-write-ratio 185
+	-max-dns-ratio 0.40 -max-read-ratio 70 -max-write-ratio 185
 stop_and_check_server zones500-256m
 
 # --- Scenario 3: 1 signed zone with 49,000 sets (DNSSEC) in 1 CPU / 256 MB (task 124) ---
@@ -190,7 +190,7 @@ start_server "$name-49k-256m" 256m
 run_driver -name zone49k-256m-mixed -mode zone49k -profile 256m -with-api=true \
 	-admin-pass "$admin_pass" -login-pass "$login_pass" \
 	-qps 10800 -min-qps 10000 -workers 24 -duration 10s -warmup 2s \
-	-max-dns-ratio 0.42 -max-read-ratio 85 -max-write-ratio 800
+	-max-dns-ratio 0.38 -max-read-ratio 85 -max-write-ratio 700
 stop_and_check_server zone49k-256m
 
 echo "load: passed"

@@ -854,7 +854,7 @@ func runAPIWriter(ctx context.Context, client *http.Client, apiURL, dnsAddr, mod
 		}
 
 		// Verify live propagation into DNS answers on PUT edits.
-		if verifyName != "" && dnsAddr != "" && verifyTXTLive(ctx, dnsAddr, verifyName) {
+		if verifyName != "" && dnsAddr != "" && verifyTXTLive(ctx, dnsAddr, verifyName, verifyVal) {
 			verified.Add(1)
 		}
 	}
@@ -877,7 +877,11 @@ func printOpBreakdown(out io.Writer, scenario, kind string, byOp map[string][]ti
 	_, _ = fmt.Fprintf(out, "load [%s]: api_%s breakdown: %s\n", scenario, kind, strings.Join(parts, " "))
 }
 
-func verifyTXTLive(ctx context.Context, addr, qname string) bool {
+func verifyTXTLive(ctx context.Context, addr, qname, wantTXT string) bool {
+	wantData, err := dns.ParseData(dns.TypeTXT, wantTXT, dns.Name{})
+	if err != nil {
+		return false
+	}
 	q, err := encodeDNSQuery(0x4242, qname, dns.TypeTXT)
 	if err != nil {
 		return false
@@ -901,7 +905,15 @@ func verifyTXTLive(ctx context.Context, addr, qname string) bool {
 	if err := msg.Unpack(buf[:n]); err != nil {
 		return false
 	}
-	return msg.Header.RCode == dns.RCodeNoError && hasRRSIG(&msg)
+	if msg.Header.ID != 0x4242 || !msg.Header.Response || !msg.Header.Authoritative || msg.Header.RCode != dns.RCodeNoError || !hasRRSIG(&msg) {
+		return false
+	}
+	for rec := range msg.Records(dns.SectionAnswer) {
+		if rec.Type == dns.TypeTXT && bytes.Equal(rec.Data, wantData) {
+			return true
+		}
+	}
+	return false
 }
 
 func runConcurrentLogins(ctx context.Context, client *http.Client, apiURL, loginPass string, numUsers int, errs *atomic.Int64) []time.Duration {
@@ -1018,6 +1030,9 @@ func evalResult(res benchResult, th thresholds) error {
 		}
 		if res.APIWrites == 0 || res.APIWriteErrors > 0 {
 			errs = append(errs, fmt.Sprintf("API writes: count=%d errors=%d", res.APIWrites, res.APIWriteErrors))
+		}
+		if res.APIWrites > 0 && res.APIWriteVerified == 0 {
+			errs = append(errs, "API writes verified in live DNS: 0 (want > 0)")
 		}
 		if res.Logins == 0 || res.LoginErrors > 0 {
 			errs = append(errs, fmt.Sprintf("concurrent logins: count=%d errors=%d", res.Logins, res.LoginErrors))
