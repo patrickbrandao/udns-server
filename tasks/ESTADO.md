@@ -13,6 +13,9 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-16: tarefa 160 entregue (b785926): DNS UPDATE (RFC 2136/3007) e TSIG (RFC 8945) em `QUERY` e `UPDATE` implementados sem biblioteca DNS externa (`D-0024`), com execução assíncrona fora dos `tcpWorkers` (pool dedicado `4`/`64`), proteção contra repetição (`replayTracker` limitado em memória, `startedAt`), custo TSIG no limitador UDP, tabela completa da `specs/013` e `test/compare` atualizado (coincidindo 100% com BIND 9.20.30 em `make compare`, 0 novas/ausentes/erradas); cobertura Linux `internal/dns` `99,5%`, `internal/server` `95,3%`, `FuzzParseUpdate` 587k execuções, 80/80 `-race` e 6/6 mutações mortas. Revisão independente em andamento.
+- 2026-12-16: tarefa 161 entregue (7ee3b57): todas as 5 rotas F3 da API (`GET`/`POST`/`DELETE /zones/{zone}/tsig-keys`, `GET`/`DELETE /servers`), interface `SyncProvider` em `GET /status` e `GET /servers`, opção `lost_private` no DNSSEC (`openapi.yaml`, `internal/api/openapi.json` e `web/src/api/contract.ts` sincronizados) e matrizes de papéis atualizadas (`internal/api/matrix_test.go` e `test/roles/matrix.go`, 35×12 = 420 checagens ativas); `internal/api` `97,1%` em Linux e 8/8 mutações mortas. Revisada (aprovada sem achados).
+- 2026-12-16: tarefa 159 entregue (2970a36): primitivas de sincronização em `internal/store` (`0005_sync_state.sql` com `group_id`/`first_copy_done`, rotação de cópias excedentes em `from == len(migrations)` da revisão 158, `ApplyBatches` com `ErrDuplicateServerID`, `ExportSnapshot`/`ImportSnapshot`, wire explícito para `Private`/`Created`/`PrivateOmitted` mantendo redação no JSON comum); `internal/store` `91,6%` em Linux e 8/8 mutações mortas. Revisada (aprovada com 2 achados médios e 2 baixos de endurecimento em `snapshot.go`: tarefa 166).
 - 2026-12-16: **fechamento da F2 (`make check-full` em `be2b812`, máquina ociosa, `45m15s`)**: todas as etapas aprovadas (`check: all steps passed` e `check-full: all steps passed`, 0 vulnerabilidades, 0 segredos, 0 erros de lint em 3 plataformas): `web-browser` 453 ok / 222 estados / 0 falhas; `containers` 17/17; `compare` 25.205 consultas vs BIND 9.20/Knot 3.4/NSD 4.12 com 0 erradas; `validate` 5 resolvers / 7.428 + 125.008 respostas / 16 SIGKILL / 0 erradas; `crash` 600 SIGKILL / 55 paradas / 2.224 passos; `roles` 30 rotas × 12 atores = 360 checagens + 13 pendentes F3/F4 + 100 logins simultâneos (`cgroup memory.peak=128.4 MiB`); `load` 10.766–10.799 QPS DNSSEC, DNS p99 `0,087–0,209 ms` (≤ 5), API leituras p99 `9,48–33,77 ms` (≤ 100), gravações p99 `15,59–69,33 ms` (≤ 300), `ref_unit_us` `51,3–53,1 µs`; `fuzz` 19 alvos (máx. 18 B repetidas / 3 B novas < 48 B); `store-norace` 24,5 s.
 - 2026-12-16: tarefa 158 entregue (be2b812): `checkSchemaCopy` e `readLeft` em `test/crash/` atualizados para rotação de cópias `udns.db.schema-<n>` (`keptSchemaCopies = 2`) com 4 migrações, validando integridade, `user_version == n`, `servers == 1`, `migratedFrom` e teto de 2 cópias; seed da falha (`12246278761990875283`, 740 interrupções), `make crash`, mutação em `migrate.go` e `make check` aprovados. Revisada (aprovada com 1 achado médio para `dados` na F3: rotacionar cópias excedentes na abertura mesmo quando `from == len(migrations)`).
 - 2026-12-16: tarefa 157 entregue (0076ab5): corrigida corrida/deadlock em `TestQueueHasPlaceForOthers` (`internal/auth/lost_test.go:389-396`) lendo `waiting := x.gate.used.Load()` antes de lançar a goroutine e usando `<= waiting`; 200/200 execuções `-race -cpu=1,2,4,8` aprovadas e mutação em `limiter.go:71` reprovada. Revisada (aprovada sem achados).
@@ -176,9 +179,9 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 159 | dados | em andamento (primitivas de sincronização no banco: `group_id`, `first_copy_done`, `ApplyBatches`, snapshot, wire e rotação em `migrate.go`) |
-| 160 | dns | em andamento (DNS UPDATE RFC 2136/3007 + TSIG RFC 8945 em QUERY e UPDATE) |
-| 161 | api | em andamento (rotas F3 `/zones/{zone}/tsig-keys`, `/servers`, `LostPrivate`, `SyncProvider` e matriz de papéis) |
+| 162 | dados | em andamento (motor de sincronização multi-master `internal/sync/` — TLS 1.3, prova do segredo, conciliação e `server.Group`/`api.SyncProvider`) |
+| 164 | web | em andamento (conectar `TsigKeysPage`, `ServersPage`, avisos de sincronização e `lost_private` à API real + `make web-browser`) |
+| 166 | dados | em andamento (endurecimento de `internal/store/snapshot.go` e testes `-race` — achados da revisão 159) |
 
 ## Revisões pendentes
 
@@ -193,6 +196,10 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 161 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada sem achados (7/7 mutações mortas, `internal/api` `97,1%`, contrato e `test/roles` limpos, `golangci-lint` limpo).
+
+Revisão da 159 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada com 2 achados médios (`prepareSnapshot` sem validar `Server == 0`, compatibilidade de `Created` por `Kind` e invariantes de dono/`Dropped`; `estimateValueBytes` subestimando `RawRRset` com RDATA vazio) e 2 baixos (testes concorrentes `-race` em `sync_state_test.go`/`snapshot_test.go`; teto `maxReserve` em `prepareSnapshot`) — tarefa 166. Cobertura `91,6%` em Linux e 7/7 mutações mortas.
 
 Revisão da 158 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada com 1 achado médio fora do escopo do papel `revisor` (janela de `SIGKILL` entre o commit da última migração e `rotateCopies` em `internal/store/migrate.go:107-135`, deixando 3 cópias quando `from == len(migrations)` retorna cedo — incorporado na abertura da F3 para `dados`) e 2 baixos; 2 corridas de `check-crash.sh` (inclusive seed `12246278761990875283`), `-race` e mutação de `copyDatabase` validados.
 

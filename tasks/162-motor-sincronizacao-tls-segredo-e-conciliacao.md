@@ -1,12 +1,12 @@
 ---
 id: "162"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agy/dados-162
+reservada-em: 2026-12-16
 papel: dados
 fase: F3
 spec: specs/008-sincronizacao.md
-depende-de: ["159"]
+depende-de: []
 arquivos:
   - internal/sync/
 ---
@@ -35,7 +35,7 @@ Implementar o pacote `internal/sync/` cumprindo integralmente `specs/008-sincron
    - Trata `Result.Ahead` / `ErrTooFarAhead` (adia, tenta novamente e gera aviso), lote inválido (mantém resumo parado na origem com aviso ao operador) e `ErrDuplicateServerID` (gera alarme próprio e fecha/avisa).
    - Fila de saída limitada por conexão: se encher (servidor lento/travado), encerra a conexão sem atrasar gravações locais nem outros peers.
 4. **Estados, `server.Group`, `api.SyncProvider` e métricas:**
-   - Calcula estado do servidor (`waiting`, `synchronized`, `behind`, `partial`, `isolated`), `peers_total`, `peers_connected`, `pending_batches`, `lag_ms`, `last_confirmed_at` e avisos por peer e globais.
+   - Calcula estado do servidor (`waiting`, `synchronized`, `delayed`, `partial`, `isolated` — conforme `openapi.yaml` / `api.SyncDelayed`), `peers_total`, `peers_connected`, `pending_batches`, `lag_ms`, `last_confirmed_at` e avisos por peer e globais (`clock_skew`, `incompatible_version`, `duplicate_identity`).
    - Implementa `server.Group` (`Received(ago)` e `Served(zone, key)`) e expõe snapshot de estado/peers compatível com `api.SyncProvider` e métricas Prometheus (`internal/metrics`).
    - Callback `onFirstCopyDone` acionado somente quando a primeira cópia inteira está gravada e em memória.
 5. **Testes e cobertura:**
