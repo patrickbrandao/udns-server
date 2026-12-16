@@ -5,9 +5,9 @@ contract is [`openapi.yaml`](../openapi.yaml), in OpenAPI 3.1: every route, fiel
 examples. A running server gives the contract of its own version, in JSON, at `/api/v1/openapi.json`, without a
 credential.
 
-> **Not every route answers yet.** The ones that do not are the ones of TSIG keys, servers, query logging, debug
-> mode, audit and accesses. They answer 404 with the code `route_not_found`; `x-phase` says in which phase of the
-> [plan](../specs/PLAN.md) each one arrives. Until then, `query_log` of a zone is always off.
+> **Not every route answers yet.** The ones that do not are the ones of query logging, debug mode, audit and accesses.
+> They answer 404 with the code `route_not_found`; `x-phase` says in which phase of the [plan](../specs/PLAN.md) each one
+> arrives. Until then, `query_log` of a zone is always off.
 
 ## Where it listens
 
@@ -138,6 +138,23 @@ they are. [Restoring](storage.md#restoring) has the rules.
 `GET /zones/{zone}/dnssec` has the state, the DS for the registrar, what is missing (`next_step`), until when the server waits
 and the actions that apply now. `POST /zones/{zone}/dnssec/{action}` takes one of them, with the `version` of the state in
 `If-Match`, and is only for administrators. [DNSSEC](dnssec.md#with-the-api) has the whole process.
+
+### TSIG keys
+
+`GET /zones/{zone}/tsig-keys` lists the keys of a zone in the order of their names (editor or administrator, with a session
+or a non-ACME token) and never includes secrets. Creating (`POST /zones/{zone}/tsig-keys`) and deleting
+(`DELETE /zones/{zone}/tsig-keys/{key}`, with `If-Match`) require a **session**: tokens get 403 `credential_not_accepted`.
+The server generates a random secret (32 bytes for `hmac-sha256`, 64 bytes for `hmac-sha512`) and returns it in Base64 once.
+Key names are single DNS labels unique within the zone (409 `name_in_use`, at most 100 keys per zone with 409 `limit_reached`);
+the full DNS UPDATE key name is `<name>.<zone>`. Setting `acme_only: true` restricts the key to `_acme-challenge` TXT records,
+optionally narrowed to `acme_name` within the zone.
+
+### Servers
+
+`GET /servers` lists the servers registered in the group in the order of their names (administrator, session or non-ACME
+token), merging the persisted membership with live synchronization state (`self`, `state`, `connected`, `last_confirmed_at`,
+`pending_batches`, `lag_ms`, and `warnings`). `DELETE /servers/{server}` removes another server from the group with `If-Match`
+(returning 412 with the current server if it changed). Asking a server to remove itself is refused with 409 `own_server`.
 
 ## Errors
 

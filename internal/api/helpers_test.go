@@ -73,7 +73,20 @@ func (s *failingStore) calls() int { return int(s.reads.Load()) }
 
 func (s *failingStore) Item(ctx context.Context, k store.Key) (store.Item, error) {
 	s.reads.Add(1)
+	if err, _ := s.fails(); err != nil {
+		return store.Item{}, err
+	}
 	return s.Store.Item(ctx, k)
+}
+
+func (s *failingStore) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
+	if q.Kind != store.KindAccount && q.Kind != store.KindPermission && q.Kind != store.KindToken {
+		s.reads.Add(1)
+	}
+	if err, _ := s.fails(); err != nil {
+		return nil, err
+	}
+	return s.Store.Items(ctx, q)
 }
 
 func (s *failingStore) ZoneInfo(k store.Key) (store.ZoneInfo, bool) {

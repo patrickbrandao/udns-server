@@ -155,6 +155,8 @@ export interface DnssecOptions {
   denial?: Denial;
   /** Without it, the server waits for 86400 seconds. */
   ds_ttl?: number;
+  /** Only for `confirm-ds` and `confirm-ds-removed`, by an administrator. Confirms that the private part of a key with a DS is permanently lost in every server, so the action proceeds instead of returning `secret_missing`. Use only after verifying that the DS has already been replaced or removed at the registrar, or validating resolvers will refuse the zone. */
+  lost_private?: boolean;
 }
 
 /** `unsigned`: no DNSSEC. `awaiting_ds`: signed, and the DS is not at the registrar yet. `active`: complete. `rolling`: the key is being changed. `disabling`: still signed, until the DS is gone. */

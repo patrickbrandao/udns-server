@@ -159,20 +159,20 @@ func (a *API) getDNSSEC(r *request) (reply, error) {
 
 // dnssecActions are the ones of the contract, with the fields that each one takes.
 var dnssecActions = map[store.DNSSECAction][]string{
-	store.EnableDNSSEC: {"denial"}, store.ConfirmDS: {"ds_ttl"}, store.RollDNSSECKey: nil, store.CancelDNSSEC: nil, store.DisableDNSSEC: nil,
-	store.ConfirmDSRemoved: {"ds_ttl"}, store.SetDenial: {"denial"},
+	store.EnableDNSSEC: {"denial"}, store.ConfirmDS: {"ds_ttl", "lost_private"}, store.RollDNSSECKey: nil, store.CancelDNSSEC: nil, store.DisableDNSSEC: nil,
+	store.ConfirmDSRemoved: {"ds_ttl", "lost_private"}, store.SetDenial: {"denial"},
 }
 
 // readDNSSECOptions reads the body of an action.
-func readDNSSECOptions(f *form, action store.DNSSECAction) (denial store.Denial, dsTTL uint32) {
+func readDNSSECOptions(f *form, action store.DNSSECAction) (denial store.Denial, dsTTL uint32, lostPrivate bool) {
 	takes := dnssecActions[action]
-	for _, name := range []string{"denial", "ds_ttl"} {
+	for _, name := range []string{"denial", "ds_ttl", "lost_private"} {
 		if f.has(name) && !slices.Contains(takes, name) {
 			f.fail(name, "The action %s does not take it.", action)
 		}
 	}
 	if len(f.findings) > 0 {
-		return "", 0
+		return "", 0, false
 	}
 	if action == store.SetDenial || f.has("denial") {
 		denial = store.Denial(f.word("denial", string(store.DenialNSEC3), string(store.DenialNSEC)))
@@ -182,7 +182,10 @@ func readDNSSECOptions(f *form, action store.DNSSECAction) (denial store.Denial,
 			f.fail("ds_ttl", "Must be at least 1.")
 		}
 	}
-	return denial, dsTTL
+	if f.has("lost_private") {
+		lostPrivate = f.boolean("lost_private")
+	}
+	return denial, dsTTL, lostPrivate
 }
 
 // actOnDNSSEC takes a step. What may take the zone away from who checks it, which is to delete a key or its signatures, is
@@ -196,7 +199,7 @@ func (a *API) actOnDNSSEC(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	denial, dsTTL := readDNSSECOptions(f, action)
+	denial, dsTTL, lostPrivate := readDNSSECOptions(f, action)
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
@@ -208,11 +211,15 @@ func (a *API) actOnDNSSEC(r *request) (reply, error) {
 	}
 	by, zone := r.caller.Edit(), store.ZoneKey(r.zone)
 	result, err := a.Signer.Change(r, store.DNSSECChange{Author: by.Author, Source: by.Source, Zone: zone, Base: r.base, Action: action,
-		Denial: denial, DSTTL: dsTTL, Allowed: allowed})
+		Denial: denial, DSTTL: dsTTL, LostPrivate: lostPrivate, Allowed: allowed})
 	if err != nil {
 		return reply{}, a.dnssecProblem(r, action, err)
 	}
-	a.security(r, ulog.LevelInfo, "DNSSEC of a zone changed", ulog.String("zone", nameText(r.zone)), ulog.String("action", string(action)))
+	fields := []ulog.Field{ulog.String("zone", nameText(r.zone)), ulog.String("action", string(action))}
+	if lostPrivate {
+		fields = append(fields, ulog.Bool("recovery", true))
+	}
+	a.security(r, ulog.LevelInfo, "DNSSEC of a zone changed", fields...)
 	st, err := a.Signer.Status(zone)
 	if errors.Is(err, store.ErrNotFound) {
 		// Somebody deleted the zone a moment later. An error would say that nothing was done.

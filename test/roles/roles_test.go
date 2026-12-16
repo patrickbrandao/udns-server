@@ -71,6 +71,22 @@ func TestCheckCoverage(t *testing.T) {
 		t.Fatalf("F2 route in pending must fail, got: %v", err)
 	}
 
+	// An F3 route placed in pending must also fail now that F3 routes are active.
+	missingF3 := make(map[string]opBuilder, len(activeOperations)-1)
+	for k, v := range activeOperations {
+		if k != "listTsigKeys" {
+			missingF3[k] = v
+		}
+	}
+	badPendingF3 := make(map[string]string, len(pendingOperations)+1)
+	for k, v := range pendingOperations {
+		badPendingF3[k] = v
+	}
+	badPendingF3["listTsigKeys"] = "F3"
+	if err := checkCoverage(c, missingF3, badPendingF3); err == nil || !strings.Contains(err.Error(), "phase F3") {
+		t.Fatalf("F3 route in pending must fail, got: %v", err)
+	}
+
 	// Stale entries in active or pending must fail.
 	staleActive := make(map[string]opBuilder, len(activeOperations)+1)
 	for k, v := range activeOperations {
@@ -310,6 +326,24 @@ func TestCheckPublishedAndInProcessMatrix(t *testing.T) {
 	const initPass = "initial-secret-passphrase-2026"
 	if _, err := authMgr.CreateFirstAdministrator(t.Context(), "admin", config.NewSecret(initPass)); err != nil {
 		t.Fatal(err)
+	}
+	// Seed two peer servers so listServers returns items and removeServer executes real 204 deletions
+	// for both administrator session and administrator token actors in the role matrix.
+	for i, id := range []string{"peer000000000001", "peer000000000002"} {
+		data, err := json.Marshal(api.ServerData{
+			Name:      "ns-peer-" + string(rune('1'+i)),
+			Addresses: []string{"192.0.2.2:2054"},
+			Software:  "0.0.4",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Commit(t.Context(), authMgr.Operator().Edit(store.EditItem{
+			Key:   store.Key{Kind: store.KindServer, ID: id},
+			Value: store.Value{Data: data},
+		})); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Listen for API on HTTP and HTTPS. Trust 127.0.0.1 ONLY on the proxied server.

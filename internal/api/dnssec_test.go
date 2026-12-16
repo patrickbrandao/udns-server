@@ -365,18 +365,26 @@ func TestDNSSECOptions(t *testing.T) {
 		want   string
 	}{
 		{"enable", object{"ds_ttl": 3600}, "ds_ttl: The action enable does not take it."},
+		{"enable", object{"lost_private": true}, "lost_private: The action enable does not take it."},
 		{"enable", object{"denial": "NSEC"}, "denial: Must be one of: nsec3, nsec."},
 		{"enable", object{"denial": nil}, "denial: Must be one of: nsec3, nsec."},
 		{"set-denial", object{}, "denial: Is missing."},
 		{"set-denial", object{"denial": "nsec", "ds_ttl": 1}, "ds_ttl: The action set-denial does not take it."},
+		{"set-denial", object{"denial": "nsec", "lost_private": true}, "lost_private: The action set-denial does not take it."},
 		{"confirm-ds", object{"denial": "nsec"}, "denial: The action confirm-ds does not take it."},
 		{"confirm-ds", object{"ds_ttl": 0}, "ds_ttl: Must be at least 1."},
+		{"confirm-ds", object{"lost_private": "true"}, "lost_private: Must be true or false."},
+		{"confirm-ds", object{"lost_private": nil}, "lost_private: Must be true or false."},
 		{"confirm-ds-removed", object{"ds_ttl": maxDSTTL + 1}, "ds_ttl: Must be a whole number from 0 to 2592000."},
 		{"confirm-ds-removed", object{"ds_ttl": "3600"}, "ds_ttl: Must be a whole number from 0 to 2592000."},
+		{"confirm-ds-removed", object{"lost_private": 1}, "lost_private: Must be true or false."},
 		{"roll-key", object{"denial": "nsec"}, "denial: The action roll-key does not take it."},
+		{"roll-key", object{"lost_private": true}, "lost_private: The action roll-key does not take it."},
 		{"cancel", object{"ds_ttl": 1}, "ds_ttl: The action cancel does not take it."},
+		{"cancel", object{"lost_private": true}, "lost_private: The action cancel does not take it."},
 		{"disable", object{"ds_ttl": 1}, "ds_ttl: The action disable does not take it."},
-		{"disable", object{"confirmed": true}, "<nil>: There is a field that does not exist. This request has: denial, ds_ttl."},
+		{"disable", object{"lost_private": true}, "lost_private: The action disable does not take it."},
+		{"disable", object{"confirmed": true}, "<nil>: There is a field that does not exist. This request has: denial, ds_ttl, lost_private."},
 	} {
 		if got := ask(c.action, c.body).want(422, "invalid_request").field(); got != c.want {
 			t.Errorf("%s %v: %q, want %q", c.action, c.body, got, c.want)
@@ -609,4 +617,69 @@ func TestWaitUntilStableAPI(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestDNSSECLostPrivate verifies that an administrator can recover a zone whose DNSSEC private key
+// was lost in every server via lost_private: true on confirm-ds and confirm-ds-removed, while
+// requests without lost_private are still refused and non-administrators are rejected.
+func TestDNSSECLostPrivate(t *testing.T) {
+	// Source store creates two active DNSSEC zones; batches are then applied to target store without key private parts.
+	src := newTester(t)
+	src.addZone("roll.example", "disable.example")
+	for _, zone := range []string{"roll.example", "disable.example"} {
+		src.act(zone, store.EnableDNSSEC)
+		must[store.Result](t)(src.store.Store.ChangeDNSSEC(t.Context(), store.DNSSECChange{
+			Author: "admin", Source: store.SourceCLI, Zone: store.ZoneKey(mustName(zone)),
+			Base: src.dnssec(zone).DNSSEC.Version, Action: store.ConfirmDS, DSTTL: 60,
+		}))
+	}
+
+	x := newTester(t)
+	batches := must[[]store.Batch](t)(src.store.Batches(t.Context(), src.store.ServerID(), 0, 100))
+	for _, batch := range batches {
+		for i := range batch.Changes {
+			if batch.Changes[i].Key.Kind == store.KindDNSSECKey && len(batch.Changes[i].Private) > 0 {
+				batch.Changes[i].Private = nil
+				batch.Changes[i].PrivateOmitted = true
+			}
+		}
+		must[store.Result](t)(x.store.Apply(t.Context(), batch))
+	}
+	x.resign(0)
+
+	admin := x.signedIn("admin", true, false)
+	editor := x.signedIn("ed", false, false)
+	x.permit("ed", "roll.example", auth.Editor)
+	x.permit("ed", "disable.example", auth.Editor)
+
+	// 1. Recovery via confirm-ds-removed when the active key's private part is lost.
+	ver := x.dnssec("disable.example").DNSSEC.Version.String()
+	ver = x.do(call{method: post, path: "/zones/disable.example/dnssec/disable", session: admin, ifMatch: ver, body: object{}}).want(200, "").text("version")
+	// Without lost_private (and with lost_private: false), confirm-ds-removed is refused with 409 secret_missing.
+	x.do(call{method: post, path: "/zones/disable.example/dnssec/confirm-ds-removed", session: admin, ifMatch: ver, body: object{"ds_ttl": 60}}).want(409, "secret_missing")
+	x.do(call{method: post, path: "/zones/disable.example/dnssec/confirm-ds-removed", session: admin, ifMatch: ver, body: object{"ds_ttl": 60, "lost_private": false}}).want(409, "secret_missing")
+	// Editor cannot pass lost_private either (403 forbidden).
+	x.do(call{method: post, path: "/zones/disable.example/dnssec/confirm-ds-removed", session: editor, ifMatch: ver, body: object{"ds_ttl": 60, "lost_private": true}}).want(403, "forbidden")
+	// Administrator with lost_private: true succeeds.
+	recoveredDisable := x.do(call{method: post, path: "/zones/disable.example/dnssec/confirm-ds-removed", session: admin, ifMatch: ver, body: object{"ds_ttl": 60, "lost_private": true}}).want(200, "")
+	if recoveredDisable.text("state") != "disabling" || recoveredDisable.text("next_step") != "wait_ds_ttl" {
+		t.Fatalf("after lost_private confirm-ds-removed: %s", recoveredDisable.raw)
+	}
+
+	// 2. Recovery via confirm-ds during key roll when the old key's private part is lost.
+	ver = x.dnssec("roll.example").DNSSEC.Version.String()
+	ver = x.do(call{method: post, path: "/zones/roll.example/dnssec/roll-key", session: admin, ifMatch: ver, body: object{}}).want(200, "").text("version")
+	// Without lost_private, confirmation is refused (wait cannot advance without the old private key).
+	x.do(call{method: post, path: "/zones/roll.example/dnssec/confirm-ds", session: admin, ifMatch: ver, body: object{"ds_ttl": 60}}).want(409, "dnssec_waiting")
+	x.do(call{method: post, path: "/zones/roll.example/dnssec/confirm-ds", session: admin, ifMatch: ver, body: object{"ds_ttl": 60, "lost_private": false}}).want(409, "dnssec_waiting")
+	// Editor is forbidden.
+	x.do(call{method: post, path: "/zones/roll.example/dnssec/confirm-ds", session: editor, ifMatch: ver, body: object{"ds_ttl": 60, "lost_private": true}}).want(403, "forbidden")
+	// Administrator with lost_private: true succeeds and transitions to wait_ds_ttl.
+	recoveredRoll := x.do(call{method: post, path: "/zones/roll.example/dnssec/confirm-ds", session: admin, ifMatch: ver, body: object{"ds_ttl": 60, "lost_private": true}}).want(200, "")
+	if recoveredRoll.text("state") != "rolling" || recoveredRoll.text("next_step") != "wait_ds_ttl" {
+		t.Fatalf("after lost_private confirm-ds: %s", recoveredRoll.raw)
+	}
+
+	log := x.logged()
+	wantParts(t, log, `"recovery":true`, `"action":"confirm-ds-removed"`, `"action":"confirm-ds"`)
 }

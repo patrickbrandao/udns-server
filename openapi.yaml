@@ -1166,11 +1166,11 @@ paths:
         | Action | What it does | Body |
         |---|---|---|
         | `enable` | makes a key and signs the zone | `denial` |
-        | `confirm-ds` | says that the DS is at the registrar, or that the new one took the place of the old one | `ds_ttl`, of the DS that was taken out |
+        | `confirm-ds` | says that the DS is at the registrar, or that the new one took the place of the old one | `ds_ttl`, of the DS that was taken out; `lost_private`, only to recover when the private part of the old key was lost in every server |
         | `roll-key` | starts a change of key | |
         | `cancel` | gives up a change of key, until its new DS is confirmed, or the disabling, until the removal of the DS is confirmed | |
         | `disable` | starts the end of DNSSEC. The zone goes on signed until `confirm-ds-removed` and the wait after it | |
-        | `confirm-ds-removed` | says that the DS is out of the registrar. If it is not, whoever validates loses the zone | `ds_ttl` |
+        | `confirm-ds-removed` | says that the DS is out of the registrar. If it is not, whoever validates loses the zone | `ds_ttl`; `lost_private`, only to recover when the private part of a key was lost in every server |
         | `set-denial` | changes between NSEC3 and NSEC | `denial`, required |
 
         The server does not look at the registrar: what is confirmed is taken for true. A key whose DS was confirmed, and its
@@ -1192,6 +1192,9 @@ paths:
               confirm:
                 summary: confirm-ds or confirm-ds-removed
                 value: { ds_ttl: 86400 }
+              recover:
+                summary: confirm-ds or confirm-ds-removed after permanent loss of a private key
+                value: { ds_ttl: 86400, lost_private: true }
               denial:
                 summary: enable or set-denial
                 value: { denial: nsec }
@@ -3722,6 +3725,14 @@ components:
         ds_ttl:
           description: Without it, the server waits for 86400 seconds.
           $ref: "#/components/schemas/DsTtl"
+        lost_private:
+          description: |
+            Only for `confirm-ds` and `confirm-ds-removed`, by an administrator. Confirms that the private part of a key with a
+            DS is permanently lost in every server, so the action proceeds instead of returning `secret_missing`. Use only after
+            verifying that the DS has already been replaced or removed at the registrar, or validating resolvers will refuse the
+            zone.
+          type: boolean
+          default: false
 
     # --- Tokens and TSIG keys -----------------------------------------------------------------------
     AcmeName:

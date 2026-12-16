@@ -34,12 +34,33 @@ type warning struct {
 const NoAdministrator = "There is no active administrator. Set sync.new_group, admin.username and admin.password, with a user " +
 	"name that no account has, and restart the server: see docs/accounts.md."
 
-// getStatus says how the server is. Synchronization, the log of queries, the debug mode and the backup come in later
-// versions: until then, a server of a group is apart from the others, and everything that it made waits.
+// getStatus says how the server is. When Sync is configured, live synchronization state and warnings
+// come from it; otherwise a server with peers is reported as isolated with its local batches pending.
 func (a *API) getStatus(r *request) (reply, error) {
-	s := status{Server: a.Server, State: "synchronized", Since: a.Started.UTC().Truncate(time.Millisecond), PeersTotal: a.Peers, Warnings: []warning{}}
-	if a.Peers > 0 {
-		s.State = "isolated"
+	s := status{
+		Server:     a.Server,
+		State:      string(SyncSynchronized),
+		Since:      a.Started.UTC().Truncate(time.Millisecond),
+		PeersTotal: a.Peers,
+		Warnings:   []warning{},
+	}
+	var syncWarns []warning
+	if a.Sync != nil {
+		live := a.Sync.SyncStatus()
+		if validSyncState(live.State) {
+			s.State = string(live.State)
+		} else if live.PeersTotal > 0 {
+			s.State = string(SyncIsolated)
+		}
+		if !live.Since.IsZero() {
+			s.Since = live.Since.UTC().Truncate(time.Millisecond)
+		}
+		s.PeersTotal = max(live.PeersTotal, 0)
+		s.PeersConnected = max(live.PeersConnected, 0)
+		s.PendingBatches = live.PendingBatches
+		syncWarns = syncWarnings(live.Warnings)
+	} else if a.Peers > 0 {
+		s.State = string(SyncIsolated)
 		received, err := a.Store.Received(r)
 		if err != nil {
 			return reply{}, err
@@ -55,12 +76,19 @@ func (a *API) getStatus(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	warn := func(code, detail string) { s.Warnings = append(s.Warnings, warning{code, detail}) }
+	warn := func(code, detail string) {
+		if len(s.Warnings) < maxWarnings {
+			s.Warnings = append(s.Warnings, warning{code, detail})
+		}
+	}
 	if administrators == 0 {
 		warn("no_administrator", NoAdministrator)
 	}
 	if a.Store.WritesStopped() != nil {
 		warn("writes_stopped", "The database accepts no change until the server restarts. Its log has the cause.")
+	}
+	for _, w := range syncWarns {
+		warn(w.Code, w.Detail)
 	}
 	warn("backup_disabled", "This version of the server makes no backups.")
 	return reply{body: s}, nil

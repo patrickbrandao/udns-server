@@ -65,6 +65,11 @@ curl -X POST https://ns1.example.net/api/v1/zones/example.com/dnssec/enable \
   ([how much](dns.md#time-and-memory)), and a warning says so.
 - The zone, its keys and its DS are the same in every server, but each one has [waits](#waits) of its own. Confirm a DS in the
   server whose `ds` you copied.
+- If the private part of a key with a DS is permanently lost in every server, `confirm-ds` and `confirm-ds-removed` refuse
+  with `secret_missing` (or `dnssec_waiting` while a key roll cannot finish signing) so the server never drops a key that
+  only arrived late. Once an administrator has verified that the DS was replaced or removed at the registrar, sending
+  `"lost_private": true` in the body of `confirm-ds` or `confirm-ds-removed` lets the zone recover and leave the lost key
+  behind. **Only use `lost_private: true` after the registrar change is live, or validating resolvers will refuse the zone.**
 
 ## Waits
 

@@ -17,7 +17,6 @@ import (
 // pending has the operations of the contract that the server does not have yet, with the task, or the phase, that
 // brings them. Whoever adds a route takes it from here, and gives it a sample below.
 var pending = map[string]string{
-	"listTsigKeys": "F3", "createTsigKey": "F3", "deleteTsigKey": "F3", "listServers": "F3", "removeServer": "F3",
 	"setZoneQueryLog": "F4", "getQueryLog": "F4", "setQueryLog": "F4", "listQueries": "F4", "getDebug": "F4", "setDebug": "F4",
 	"listAudit": "F4", "listAccesses": "F4",
 }
@@ -88,6 +87,19 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 		}
 		return call{path: "/zones/" + zone + "/dnssec/set-denial", ifMatch: x.dnssec(zone).DNSSEC.Version.String(), body: map[string]any{"denial": "nsec"}}
 	},
+	"listTsigKeys": func(*tester, actor, int) call { return call{path: "/zones/example.com/tsig-keys"} },
+	"createTsigKey": func(_ *tester, _ actor, n int) call {
+		return call{path: "/zones/example.com/tsig-keys", body: map[string]any{
+			"name": fmt.Sprintf("key-%d", n), "algorithm": tsigAlgoSHA256, "acme_only": false, "acme_name": nil, "expires_at": nil,
+		}}
+	},
+	"deleteTsigKey": func(x *tester, who actor, n int) call {
+		id, version := "0123456789abcdef", store.Version{Time: 1}.String()
+		if who.Credential == contract.SessionCredential && !who.TemporaryPassword && auth.Role(who.Role).AtLeast(auth.Editor) {
+			id, version = x.addTSIGKey("example.com", "target", fmt.Sprintf("del-%d", n))
+		}
+		return call{path: "/zones/example.com/tsig-keys/" + id, ifMatch: version}
+	},
 	"listTokens": func(*tester, actor, int) call { return call{path: "/tokens"} },
 	"createToken": func(_ *tester, who actor, n int) call {
 		return call{path: "/tokens", body: map[string]any{"name": fmt.Sprint("made ", n), "role": "viewer", "zones": []string{who.zone()},
@@ -123,6 +135,15 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 		zone := fmt.Sprintf("del%d.example", n)
 		x.addZone(zone)
 		return call{path: "/users/target/permissions/" + zone, ifMatch: x.permit("target", zone, auth.Viewer).Version.String()}
+	},
+	"listServers": func(*tester, actor, int) call { return call{path: "/servers"} },
+	"removeServer": func(x *tester, who actor, n int) call {
+		id, version := "0123456789abcdef", store.Version{Time: 1}.String()
+		if who.Role == contract.Administrator && !who.TemporaryPassword && who.Credential != contract.AcmeTokenCredential {
+			id = fmt.Sprintf("peer%012d", n)
+			version = x.addServer(id, fmt.Sprintf("ns-%d", n), []string{"192.0.2.2:2054"}, "0.0.4")
+		}
+		return call{path: "/servers/" + id, ifMatch: version}
 	},
 }
 

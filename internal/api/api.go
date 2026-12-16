@@ -30,6 +30,7 @@ func Contract() []byte { return contractJSON }
 // Store is what this package uses of store.Store, besides what package auth does with it.
 type Store interface {
 	Item(ctx context.Context, k store.Key) (store.Item, error)
+	Items(ctx context.Context, q store.Query) ([]store.Item, error)
 	Received(ctx context.Context) (map[store.ServerID]uint64, error)
 	CountMissingPrivate(ctx context.Context) (items, reserved int, err error)
 	ServerID() store.ServerID
@@ -50,6 +51,9 @@ type Options struct {
 	Store  Store
 	Signer Signer
 	Auth   *auth.Manager
+	// Sync supplies live synchronization state for GET /status and GET /servers. When nil, the API reports a
+	// standalone or isolated server from its configuration and store alone.
+	Sync SyncProvider
 	// Logger gets a record of each request, without its body (specs/014).
 	Logger *ulog.Logger
 	// Server is server.name.

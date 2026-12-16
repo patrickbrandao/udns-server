@@ -40,6 +40,9 @@ func (a *API) allRoutes() []route {
 			body: maxBody, handle: a.restoreZone},
 		{method: get, path: "/zones/{zone}/dnssec", role: auth.Viewer, handle: a.getDNSSEC},
 		{method: post, path: "/zones/{zone}/dnssec/{action}", role: admin, version: needsVersion, body: maxBody, handle: a.actOnDNSSEC},
+		{method: get, path: "/zones/{zone}/tsig-keys", role: auth.Editor, query: pageQuery, handle: a.listTSIGKeys},
+		{method: post, path: "/zones/{zone}/tsig-keys", role: auth.Editor, credentials: sessionOnly, body: maxBody, handle: a.createTSIGKey},
+		{method: del, path: "/zones/{zone}/tsig-keys/{key}", role: auth.Editor, credentials: sessionOnly, version: needsVersion, handle: a.deleteTSIGKey},
 
 		{method: get, path: "/tokens", credentials: sessionOnly, query: pageQuery, handle: a.listTokens},
 		{method: post, path: "/tokens", credentials: sessionOnly, body: maxBody, handle: a.createToken},
@@ -54,6 +57,9 @@ func (a *API) allRoutes() []route {
 		{method: put, path: "/users/{user}/permissions/{zone}", role: admin, credentials: sessionOnly, version: versionOrNew,
 			body: maxBody, handle: a.putPermission},
 		{method: del, path: "/users/{user}/permissions/{zone}", role: admin, credentials: sessionOnly, version: needsVersion, handle: a.deletePermission},
+
+		{method: get, path: "/servers", role: admin, query: pageQuery, handle: a.listServers},
+		{method: del, path: "/servers/{server}", role: admin, version: needsVersion, handle: a.removeServer},
 	}
 	for i := range routes {
 		routes[i].segments = strings.Split(routes[i].path[1:], "/")

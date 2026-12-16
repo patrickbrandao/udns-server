@@ -15,14 +15,9 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/api/contract"
 )
 
-// pendingOperations lists future-phase OpenAPI operations not implemented in F2.
-// Any F2 route or any newly added route in openapi.yaml not listed in activeOperations fails the check.
+// pendingOperations lists future-phase OpenAPI operations not yet implemented (F4).
+// Any F2/F3 route or any newly added route in openapi.yaml not listed in activeOperations fails the check.
 var pendingOperations = map[string]string{
-	"listTsigKeys":    "F3",
-	"createTsigKey":   "F3",
-	"deleteTsigKey":   "F3",
-	"listServers":     "F3",
-	"removeServer":    "F3",
 	"setZoneQueryLog": "F4",
 	"getQueryLog":     "F4",
 	"setQueryLog":     "F4",
@@ -65,8 +60,8 @@ func checkCoverage(c *contract.Contract, active map[string]opBuilder, pending ma
 			errs = append(errs, fmt.Sprintf("operation %s (%s %s, phase %s) in openapi.yaml has no row in the role matrix", o.ID, o.Method, o.Path, o.Phase))
 		case inActive && inPending:
 			errs = append(errs, fmt.Sprintf("operation %s (%s %s) is in both active matrix and pending list", o.ID, o.Method, o.Path))
-		case inPending && o.Phase == "F2":
-			errs = append(errs, fmt.Sprintf("operation %s (%s %s) is in phase F2 and must have a row in the role matrix, not pending (%s)", o.ID, o.Method, o.Path, phase))
+		case inPending && (o.Phase == "F2" || o.Phase == "F3"):
+			errs = append(errs, fmt.Sprintf("operation %s (%s %s) is in phase %s and must have a row in the role matrix, not pending (%s)", o.ID, o.Method, o.Path, o.Phase, phase))
 		}
 	}
 	for id := range active {
@@ -540,6 +535,54 @@ func (r *runner) putRRset(ctx context.Context, zone, name, typ string, records [
 	return res.etag, nil
 }
 
+func (r *runner) createTsigKey(ctx context.Context, zone, name string) (id, version string, err error) {
+	res, err := r.adminCall(ctx, http.MethodPost, "/zones/"+zone+"/tsig-keys", map[string]any{
+		"name":       name,
+		"algorithm":  "hmac-sha256",
+		"acme_only":  false,
+		"acme_name":  nil,
+		"expires_at": nil,
+	}, "", nil)
+	if err != nil || res.status != http.StatusCreated {
+		return "", "", fmt.Errorf("create tsig key %s in %s: err=%w status=%d body=%s", name, zone, err, res.status, res.body)
+	}
+	m, err := decodeMap(res.body)
+	if err != nil {
+		return "", "", err
+	}
+	keyObj, _ := m["tsig_key"].(map[string]any)
+	id, _ = keyObj["id"].(string)
+	version, _ = keyObj["version"].(string)
+	if id == "" || version == "" {
+		return "", "", fmt.Errorf("create tsig key %s: unexpected body %s", name, res.body)
+	}
+	return id, version, nil
+}
+
+func (r *runner) findPeerServer(ctx context.Context) (id, version string, err error) {
+	res, err := r.adminCall(ctx, http.MethodGet, "/servers", nil, "", nil)
+	if err != nil || res.status != http.StatusOK {
+		return "", "", fmt.Errorf("list servers: err=%w status=%d body=%s", err, res.status, res.body)
+	}
+	m, err := decodeMap(res.body)
+	if err != nil {
+		return "", "", err
+	}
+	items, _ := m["items"].([]any)
+	for _, raw := range items {
+		item, _ := raw.(map[string]any)
+		if self, _ := item["self"].(bool); self {
+			continue
+		}
+		peerID, _ := item["id"].(string)
+		peerVer, _ := item["version"].(string)
+		if peerID != "" && peerVer != "" {
+			return peerID, peerVer, nil
+		}
+	}
+	return "", "", nil
+}
+
 // setupActors creates the zones and all 12 test actors through the real HTTP API.
 func (r *runner) setupActors(ctx context.Context) error {
 	if _, err := r.createZone(ctx, "example.com"); err != nil {
@@ -840,6 +883,33 @@ var activeOperations = map[string]opBuilder{
 			body:    map[string]any{"denial": "nsec"},
 		}, nil
 	},
+	"listTsigKeys": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/zones/example.com/tsig-keys"}, nil
+	},
+	"createTsigKey": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
+		return callSpec{
+			path: "/zones/example.com/tsig-keys",
+			body: map[string]any{
+				"name":       fmt.Sprintf("key-%d", n),
+				"algorithm":  "hmac-sha256",
+				"acme_only":  false,
+				"acme_name":  nil,
+				"expires_at": nil,
+			},
+		}, nil
+	},
+	"deleteTsigKey": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
+		id, version := "0123456789abcdef", "00000000000000010000000000000001"
+		if who.ca.Credential == contract.SessionCredential && !who.ca.TemporaryPassword &&
+			(who.ca.Role == contract.Administrator || who.ca.Role == contract.Editor) {
+			var err error
+			id, version, err = r.createTsigKey(ctx, "example.com", fmt.Sprintf("del-key-%d", n))
+			if err != nil {
+				return callSpec{}, err
+			}
+		}
+		return callSpec{path: "/zones/example.com/tsig-keys/" + id, ifMatch: version}, nil
+	},
 	"listTokens": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/tokens"}, nil
 	},
@@ -941,6 +1011,21 @@ var activeOperations = map[string]opBuilder{
 		}
 		return callSpec{path: "/users/target/permissions/" + zone, ifMatch: v}, nil
 	},
+	"listServers": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/servers"}, nil
+	},
+	"removeServer": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		if who.ca.Role == contract.Administrator && !who.ca.TemporaryPassword && who.ca.Credential != contract.AcmeTokenCredential {
+			id, version, err := r.findPeerServer(ctx)
+			if err != nil {
+				return callSpec{}, err
+			}
+			if id != "" {
+				return callSpec{path: "/servers/" + id, ifMatch: version}, nil
+			}
+		}
+		return callSpec{path: "/servers/0123456789abcdef", ifMatch: "00000000000000010000000000000001"}, nil
+	},
 }
 
 // runMatrix executes every active F2 operation from openapi.yaml against every actor over the real
@@ -1021,13 +1106,19 @@ func (r *runner) runMatrix(ctx context.Context) error {
 						op.ID, op.Method, op.Path, who.name, res.status, res.problem.Code, wantStatus, wantCode, res.body)
 				}
 			} else if res.status < 200 || res.status >= 300 {
-				return fmt.Errorf("%s (%s %s) as %s: allowed operation got status %d code %q\nbody: %s",
-					op.ID, op.Method, op.Path, who.name, res.status, res.problem.Code, res.body)
+				// On a standalone server without peers registered in the store, DELETE /servers/{server}
+				// has no peer to remove: reaching 404 not_found proves authorization succeeded.
+				standaloneNoPeer := op.ID == "removeServer" && spec.path == "/servers/0123456789abcdef" &&
+					res.status == http.StatusNotFound && res.problem.Code == "not_found"
+				if !standaloneNoPeer {
+					return fmt.Errorf("%s (%s %s) as %s: allowed operation got status %d code %q\nbody: %s",
+						op.ID, op.Method, op.Path, who.name, res.status, res.problem.Code, res.body)
+				}
 			}
 		}
 	}
 
-	_, _ = fmt.Fprintf(r.out, "roles: matrix passed (%d active operations x %d actors = %d live checks; %d pending F3/F4 routes confirmed 404)\n",
+	_, _ = fmt.Fprintf(r.out, "roles: matrix passed (%d active operations x %d actors = %d live checks; %d pending F4 routes confirmed 404)\n",
 		len(activeOperations), len(r.actors), totalCalls, pendingChecked)
 	return nil
 }

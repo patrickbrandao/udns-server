@@ -2228,7 +2228,7 @@
      "DNSSEC"
     ],
     "summary": "Take a step in DNSSEC",
-    "description": "| Action | What it does | Body |\n|---|---|---|\n| `enable` | makes a key and signs the zone | `denial` |\n| `confirm-ds` | says that the DS is at the registrar, or that the new one took the place of the old one | `ds_ttl`, of the DS that was taken out |\n| `roll-key` | starts a change of key | |\n| `cancel` | gives up a change of key, until its new DS is confirmed, or the disabling, until the removal of the DS is confirmed | |\n| `disable` | starts the end of DNSSEC. The zone goes on signed until `confirm-ds-removed` and the wait after it | |\n| `confirm-ds-removed` | says that the DS is out of the registrar. If it is not, whoever validates loses the zone | `ds_ttl` |\n| `set-denial` | changes between NSEC3 and NSEC | `denial`, required |\n\nThe server does not look at the registrar: what is confirmed is taken for true. A key whose DS was confirmed, and its\nsignatures, only go away after one of the two confirmations, and the wait after it. A member that the action does not\ntake is refused with 422.\n",
+    "description": "| Action | What it does | Body |\n|---|---|---|\n| `enable` | makes a key and signs the zone | `denial` |\n| `confirm-ds` | says that the DS is at the registrar, or that the new one took the place of the old one | `ds_ttl`, of the DS that was taken out; `lost_private`, only to recover when the private part of the old key was lost in every server |\n| `roll-key` | starts a change of key | |\n| `cancel` | gives up a change of key, until its new DS is confirmed, or the disabling, until the removal of the DS is confirmed | |\n| `disable` | starts the end of DNSSEC. The zone goes on signed until `confirm-ds-removed` and the wait after it | |\n| `confirm-ds-removed` | says that the DS is out of the registrar. If it is not, whoever validates loses the zone | `ds_ttl`; `lost_private`, only to recover when the private part of a key was lost in every server |\n| `set-denial` | changes between NSEC3 and NSEC | `denial`, required |\n\nThe server does not look at the registrar: what is confirmed is taken for true. A key whose DS was confirmed, and its\nsignatures, only go away after one of the two confirmations, and the wait after it. A member that the action does not\ntake is refused with 422.\n",
     "security": [
      {
       "session": []
@@ -2262,6 +2262,13 @@
          "summary": "confirm-ds or confirm-ds-removed",
          "value": {
           "ds_ttl": 86400
+         }
+        },
+        "recover": {
+         "summary": "confirm-ds or confirm-ds-removed after permanent loss of a private key",
+         "value": {
+          "ds_ttl": 86400,
+          "lost_private": true
          }
         },
         "denial": {
@@ -7233,6 +7240,11 @@
      "ds_ttl": {
       "description": "Without it, the server waits for 86400 seconds.",
       "$ref": "#/components/schemas/DsTtl"
+     },
+     "lost_private": {
+      "description": "Only for `confirm-ds` and `confirm-ds-removed`, by an administrator. Confirms that the private part of a key with a\nDS is permanently lost in every server, so the action proceeds instead of returning `secret_missing`. Use only after\nverifying that the DS has already been replaced or removed at the registrar, or validating resolvers will refuse the\nzone.\n",
+      "type": "boolean",
+      "default": false
      }
     }
    },
