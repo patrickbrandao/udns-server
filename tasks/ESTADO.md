@@ -13,6 +13,8 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
+- 2026-12-16: tarefa 155 entregue (210505d): fechadas as 3 lacunas de mutação da revisão 154 em `internal/api/history_test.go` (`historyPageChanges = 500` com lotes compactos de 250 `A`, `hasVisible` acima de `floor` com `TXT`, e `historyChunkSize = 64 KiB` via `store_batches <= 2`); 3/3 mutações mortas e `make check` aprovado. Revisada (aprovada sem achados).
+- 2026-12-16: tarefa 156 entregue (f223113): `probe.RefUnitUS` estabilizado com `runtime.LockOSThread()` em rajadas aquecidas (`51,0–51,6 µs` em 12 rodadas, 1,2% de variância; regressão de 15 µs em `respond.go` falha `make load`), `verifyTXTLive` valida o conteúdo real do `TXT` e exige `APIWriteVerified > 0`, e `test/roles` testa recusa HTTP (`403 insecure_connection`) com cookie de sessão e token Bearer. Revisada (aprovada sem achados).
 - 2026-12-16: tarefa 131 entregue (29868e8): etapas `roles` e `load` integradas em `CHECK_FULL_STEPS` (`make check-full`). Em 3 rodadas seguidas na máquina ociosa: 500 zonas / 50k registros assinados a `10.748–10.800 QPS` com DNS p99 `0,13–0,32 ms` (meta ≤ 5), leituras p99 `11,28–15,20 ms` (≤ 100), gravações p99 `22,44–25,30 ms` (≤ 300); 1 zona de 49k conjuntos assinados (`zone49k-256m-mixed`, com `GET /history?limit=20` sem filtro) a `10.769–10.799 QPS`, DNS p99 `0,09–0,15 ms`, leituras p99 `43,10–47,99 ms`, gravações p99 `70,98–85,92 ms`; matriz de papéis ponta a ponta (30 rotas F2 × 12 atores = 360 checagens + 13 pendentes F3/F4 + proxy reverso real + porta HTTP Docker + `%2F`/`%5C047` + 100 logins simultâneos em 256 MB com `memory.peak` `128–129 MiB`); 2/2 mutações (rota nova sem matriz e regressão 2×) reprovaram. Revisada (aprovada com achados: tarefa 156).
 - 2026-12-16: tarefa 154 entregue (11a472b): orçamento de página dedicado em `listHistory` (`historyPageSize = 128 KiB`, `historyPageChanges = 500`, `historyChunkSize = 64 KiB`, `hasVisible`); `BenchmarkLargeZone/history_of_batches` (`-cpu 1`) caiu 4,16× (`74,12` → `17,83 cpu-ms/op`) e destravou `zone49k` na 131 (`238` → `43–48 ms` leituras, `322` → `71–86 ms` gravações). Revisada (aprovada com achados de cobertura em teste: tarefa 155).
 - 2026-12-16: tarefa 153 entregue (fa48d6b): alinhado `folders_that_others_write` em `test/check/selftest.sh` com `ls_shows_acl` (passando em Alpine BusyBox `ls` com e sem `acl`, Debian e macOS) e coberto caso de `interface.at` link simbólico em `case_release_leftovers` (mutação de `scripts/release.sh:166` reprovada). Revisada (aprovada sem achados).
@@ -171,8 +173,7 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 155 | api | em andamento (fechar 3 lacunas de mutação em `internal/api/history_test.go` — revisão 154) |
-| 156 | revisor | em andamento (estabilizar `ref_unit`, `verifyTXTLive` e HTTP sessão/token — revisão 131) |
+| 157 | api | em andamento (corrigir deadlock/corrida em `TestQueueHasPlaceForOthers` em `internal/auth/lost_test.go`) |
 
 ## Revisões pendentes
 
@@ -187,6 +188,10 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 155 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada sem achados (3/3 mutações em `internal/api/history.go` mortas independentemente com `-race`, `go vet` e `golangci-lint` limpos).
+
+Revisão da 156 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada sem achados (`test/load` e `test/roles` com `-race`, `golangci-lint` em `darwin/arm64`, `linux/amd64` e `linux/arm64`, e 3/3 mutações de produto mortas independentemente; `make load` completo em máquina ociosa reservado ao `make check-full` do fecho da F2).
 
 Revisão da 131 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada com 1 achado médio (variância de ~3× em `probe.RefUnitUS` entre P-core e E-core podendo causar falso positivo em `make load`) e 2 baixos (`verifyTXTLive` não compara conteúdo TXT nem exige `APIWriteVerified > 0`; `test/roles` testa recusa HTTP só em `POST /session`, sem cookie/token) — tarefa 156. `make roles`, `make load`, `selftest.sh` e 2/2 mutações críticas validados.
 
