@@ -539,20 +539,25 @@ func TestConflictMemory(t *testing.T) {
 		t.Errorf("late conflict allocated %.2f MiB, want <= 4 MiB", float64(lateAlloc)/(1<<20))
 	}
 
-	// An owner conflict (zone) past MaxBatchSize still reports its Current.Version and Current.Newest.
-	zoneBatch := make([]EditItem, MaxBatchItems)
-	for i := range MaxBatchItems - 1 {
-		zoneBatch[i] = EditItem{Key: keys[i%numSets]}
+	// An owner conflict (zone) past MaxBatchSize still reports its Current.Version and Current.Newest without loading Value.
+	padKey := Key{Kind: KindServer, ID: "pad"}
+	const padSize = MaxBatchSize / 4
+	s.commit(t, data(padKey, `{"a":"`+strings.Repeat("x", padSize-len(`{"a":""}`))+`"}`, ""))
+	zoneBatch := []EditItem{
+		{Key: padKey},
+		{Key: padKey},
+		{Key: padKey},
+		{Key: padKey},
+		{Key: testZoneKey}, // conflicts with existing zone past MaxBatchSize
 	}
-	zoneBatch[MaxBatchItems-1] = EditItem{Key: testZoneKey} // conflicts with existing zone
 	_, err = s.Commit(t.Context(), Edit{Author: "bob", Source: SourceAPI, Items: zoneBatch})
 	var zoneConflict *ConflictError
-	if !errors.As(err, &zoneConflict) || len(zoneConflict.Items) != MaxBatchItems {
+	if !errors.As(err, &zoneConflict) || len(zoneConflict.Items) != len(zoneBatch) {
 		t.Fatalf("zone conflict: %v", err)
 	}
-	last := zoneConflict.Items[MaxBatchItems-1]
+	last := zoneConflict.Items[len(zoneBatch)-1]
 	wantZone := s.item(t, testZoneKey)
-	if last.Current == nil || last.Current.Version != wantZone.Version || last.Current.Newest != wantZone.Newest {
-		t.Errorf("zone conflict past budget: %+v, want version=%v newest=%v", last.Current, wantZone.Version, wantZone.Newest)
+	if last.Current == nil || !last.Current.Value.IsZero() || last.Current.Version != wantZone.Version || last.Current.Newest != wantZone.Newest {
+		t.Errorf("zone conflict past budget: %+v, want empty value, version=%v newest=%v", last.Current, wantZone.Version, wantZone.Newest)
 	}
 }
