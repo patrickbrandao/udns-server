@@ -87,6 +87,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Changed
 
+- `make validate` now keeps a cache of zone data populated up to right before the old key is retired during a key roll
+  and places a fresh validating `unbound` behind it, requires one signature per zone key on every signed set and chain
+  record, checks that NSEC and NSEC3 TTLs match `min(SOA TTL, minimum)` (RFC 9077), and prints wrong lifecycle answers
+  even when the cycle stops on an error.
 - DNSSEC: once a DS record is shown, the server records that in its local database and treats the key as possibly published
   across restarts (answering `SERVFAIL` instead of unsigned when signatures are not ready, keeping the DS visible without
   restarting the wait, and requiring DS removal when disabling). Remembered TTLs now count only running time from when this

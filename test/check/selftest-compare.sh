@@ -273,6 +273,21 @@ validation failure" \
 validate_case "validate, end of DNSSEC that does not wait for the TTL of the keys" "wrong answers during the life of a zone
 validation failure" \
 	internal/store/dnssec.go 's/return time.Duration(f.TTL)\*time.Second + time.Duration(f.KeyTTL)\*time.Second/return time.Duration(f.TTL) * time.Second/'
+validate_case "validate, change of key that signs data only with the old key" "signed by key tags
+wrong answers during the life of a zone
+validation failure" \
+	internal/dnssec/signatures.go 's/func (z \*Zone) NumSignatures(position int) int { return z.at(position).Len() }/func (z *Zone) NumSignatures(position int) int {\
+	if len(z.keys) > 1 \&\& (position >= z.zone.NumSets() || z.zone.Set(position).Type != 48) {\
+		return 1\
+	}\
+	return z.at(position).Len()\
+}/
+s/return z.at(position).At(i).AppendData(dst, z.name)/if len(z.keys) > 1 \&\& (position >= z.zone.NumSets() || z.zone.Set(position).Type != 48) {\
+		i = len(z.keys) - 1\
+	}\
+	return z.at(position).At(i).AppendData(dst, z.name)/'
+validate_case "validate, chain TTL set to 86400" "has TTL 86400, want " \
+	internal/dnssec/chain.go 's/b.ttl, _ = zone.NegativeTTL()/b.ttl = 86400/g'
 
 # --- [crash] ----------------------------------------------------------------------------------------
 # crash_case <name> <text> <file> <sed expression>: the defects of writing that a killed process shows.

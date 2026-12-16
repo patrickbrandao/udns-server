@@ -558,16 +558,17 @@ To change something:
 ### Validators of DNSSEC
 
 `make validate` runs `udns-server serve` with signed zones, in a container without a network, and programs of other
-projects that check DNSSEC. It takes less than three minutes, most of them for the waits of the last part, and has to end in 30. The
-image is the one of `compare` with the validators added. `test/compare/validate.go` is where it begins.
+projects that check DNSSEC. It takes about three to six minutes depending on machine load, most of it for the waits of
+the last part, and has to end in 30. The image is the one of `compare` with the validators added.
+`test/compare/validate.go` is where it begins.
 
 | Part | What it does |
 |---|---|
-| Whole zones | Puts each zone together from the answers, by the chain, and gives it to `dnssec-verify` (BIND), `kzonecheck` (Knot) and `ldns-verify-zone` |
+| Whole zones | Puts each zone together from the answers, by the chain, checks that every signed set and chain record has one signature per zone key and that NSEC/NSEC3 TTLs match `min(SOA TTL, minimum)` (RFC 9077), and gives it to `dnssec-verify` (BIND), `kzonecheck` (Knot) and `ldns-verify-zone` |
 | Answers | Asks `delv` (BIND) and `unbound` for data, names that do not exist, types that do not exist, wildcards and delegations, over UDP and TCP |
 | Defects | Changes one thing between the server and the validators, such as a signature, a proof, a name of the chain, a date or the DS, and signs the rest again: each has to be refused, for that reason |
 | Other servers | BIND, Knot and NSD get the zones that ours signed, and have to send the same signatures and proofs |
-| The life of a zone | Five `unbound` ask all the time while two zones get DNSSEC, give up a change of key, make one and end DNSSEC. The server is killed at each step and in the middle of each wait. At each step one of the five has just got everything, and another asks a cache that has only what that wait is for: a wait that is too short fails every time, and not by luck. No answer may be refused |
+| The life of a zone | Five `unbound` ask all the time while two zones get DNSSEC, give up a change of key, make one and end DNSSEC. The server is killed at each step and in the middle of each wait. Dedicated caches behind a fresh `unbound` hold the pre-change keys and SOA before a new DS is published, the old DS before the old key or DNSSEC is removed, and zone data cached up to right before the old key is retired; another resolver is warmed before each DS change (and re-fetches `DNSKEY` while still holding the old DS during deactivation). No answer may be refused |
 
 All but the last are done four times: with NSEC3 and NSEC, with one key and during a change of key. The zones are the
 ones of `compare`, plus `test/compare/signed/`.

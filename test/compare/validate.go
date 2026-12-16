@@ -52,10 +52,11 @@ func signedZones() ([]zone, error) {
 	return zones, nil
 }
 
-// prepareSigned puts the zones in the database of a server that is not running, with DNSSEC. It changes the DS
-// record of childZone in zones too.
-func prepareSigned(ctx context.Context, ours *ourServer, zones []zone, s setup) error {
-	return ours.change(ctx, func(db *store.Store) error {
+// prepareSigned puts the zones in the database of a server that is not running, with DNSSEC, and returns
+// the signing keys of brokenZone. It changes the DS record of childZone in zones too.
+func prepareSigned(ctx context.Context, ours *ourServer, zones []zone, s setup) ([]signingKey, error) {
+	var keys []signingKey
+	err := ours.change(ctx, func(db *store.Store) error {
 		if err := putZones(ctx, db, zones); err != nil {
 			return err
 		}
@@ -68,11 +69,11 @@ func prepareSigned(ctx context.Context, ours *ourServer, zones []zone, s setup) 
 				return err
 			}
 		}
-		keys, err := keysOf(ctx, db, childZone)
+		childKeys, err := keysOf(ctx, db, childZone)
 		if err != nil {
 			return err
 		}
-		ds := dsText(dsOf(keys[len(keys)-1].zone, keys[len(keys)-1].dnskey)) // of the old key, if there are two
+		ds := dsText(dsOf(childKeys[len(childKeys)-1].zone, childKeys[len(childKeys)-1].dnskey)) // of the old key, if there are two
 		if err := putSet(ctx, db, "example.", childZone, "DS", 300, ds); err != nil {
 			return err
 		}
@@ -83,8 +84,10 @@ func prepareSigned(ctx context.Context, ours *ourServer, zones []zone, s setup) 
 				}
 			}
 		}
-		return nil
+		keys, err = keysOf(ctx, db, brokenZone)
+		return err
 	})
+	return keys, err
 }
 
 // enableIn gives DNSSEC to a zone, in one of the ways.
@@ -162,13 +165,7 @@ func (s setup) validate(ctx context.Context, command []string, f *folders, out i
 		return err
 	}
 	b := breaker{now: time.Now()}
-	if err := prepareSigned(ctx, ours, zones, s); err != nil {
-		return err
-	}
-	if err := ours.change(ctx, func(db *store.Store) (err error) {
-		b.keys, err = keysOf(ctx, db, brokenZone)
-		return err
-	}); err != nil {
+	if b.keys, err = prepareSigned(ctx, ours, zones, s); err != nil {
 		return err
 	}
 	if err := ours.start(ctx); err != nil {
@@ -192,6 +189,9 @@ func (s setup) validate(ctx context.Context, command []string, f *folders, out i
 		}
 		if name == bareZone {
 			continue
+		}
+		if err := z.check(s.keys); err != nil {
+			return err
 		}
 		ds, err := trust(ctx, ours.address, name)
 		if err != nil {

@@ -157,7 +157,15 @@ func (s *ourServer) change(ctx context.Context, f func(db *store.Store) error) (
 	if s.done != nil {
 		return errors.New("our server is running")
 	}
-	db, err := store.Open(ctx, s.dir)
+	var db *store.Store
+	// A child process forked by another goroutine can briefly hold the O_CLOEXEC flock
+	// descriptor between fork and exec; retry ErrInUse briefly.
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		db, err = store.Open(ctx, s.dir)
+		if !errors.Is(err, store.ErrInUse) || time.Since(start) >= 2*time.Second || ctx.Err() != nil {
+			break
+		}
+	}
 	if err != nil {
 		return err
 	}

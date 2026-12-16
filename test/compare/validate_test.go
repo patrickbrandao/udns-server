@@ -209,6 +209,7 @@ func signedServer(t *testing.T, s setup) (*ourServer, *breaker, [][]byte) {
 	t.Cleanup(func() { ours.stop(syscall.SIGKILL) })
 	b.zone, err = collect(t.Context(), ours.address, z, true)
 	must(t, err)
+	must(t, b.zone.check(s.keys))
 	ds, err := trust(t.Context(), ours.address, brokenZone)
 	must(t, err)
 	if len(ds) != s.keys {
@@ -546,6 +547,84 @@ func TestMemoryListens(t *testing.T) {
 	must(t, err)
 	must(t, <-done)
 	must(t, l.Close())
+}
+
+// TestCheckSignedZone verifies that signedZone.check enforces one signature per key on every set and chain record
+// and enforces RFC 9077 NSEC/NSEC3 TTLs (min of SOA TTL and minimum).
+func TestCheckSignedZone(t *testing.T) {
+	for _, s := range []setup{{store.DenialNSEC3, 2}, {store.DenialNSEC, 2}} {
+		t.Run(s.String(), func(t *testing.T) {
+			_, b, _ := signedServer(t, s)
+			if err := b.zone.check(2); err != nil {
+				t.Fatalf("clean zone failed check: %v", err)
+			}
+			if err := b.zone.check(1); err == nil || !strings.Contains(err.Error(), "DNSKEY records") {
+				t.Errorf("wrong key count: %v", err)
+			}
+
+			// Drop one of the two signatures from a data set (mail.hard.test. A).
+			dropOne := func(owner []byte, covered uint16) *signedZone {
+				z := b.zone.clone()
+				i := slices.IndexFunc(z.added, func(r record) bool { return r.covered() == covered && sameName(r.name, owner) })
+				if i < 0 {
+					t.Fatalf("no RRSIG(%s) for %s", typeText(covered), nameText(owner))
+				}
+				z.added = slices.Delete(z.added, i, i+1)
+				return z
+			}
+			if err := dropOne(broken(), typeA).check(2); err == nil || !strings.Contains(err.Error(), "signed by key tags") {
+				t.Errorf("data set with one key only: %v", err)
+			}
+
+			// Replace the second signature's tag with the first key's tag (duplicate key).
+			dup := b.zone.clone()
+			var sigIdxs []int
+			for i, r := range dup.added {
+				if r.covered() == typeA && sameName(r.name, broken()) {
+					sigIdxs = append(sigIdxs, i)
+				}
+			}
+			if len(sigIdxs) != 2 {
+				t.Fatalf("expected 2 RRSIG(A) for %s, got %d", brokenName, len(sigIdxs))
+			}
+			copy(dup.added[sigIdxs[1]].data[rrsigTag:rrsigTag+2], dup.added[sigIdxs[0]].data[rrsigTag:rrsigTag+2])
+			if err := dup.check(2); err == nil || !strings.Contains(err.Error(), "signed by key tags") {
+				t.Errorf("data set signed twice by same key: %v", err)
+			}
+
+			// Drop one signature from a chain record (NSEC/NSEC3).
+			links := b.zone.links()
+			link := b.zone.added[links[0]]
+			if err := dropOne(link.name, link.typ).check(2); err == nil || !strings.Contains(err.Error(), "signed by key tags") {
+				t.Errorf("chain record with one key only: %v", err)
+			}
+
+			// Chain record TTL set to 86400 instead of min(SOA TTL, minimum).
+			badTTL := b.zone.clone()
+			badTTL.added[links[0]].ttl = 86400
+			if err := badTTL.check(2); err == nil || !strings.Contains(err.Error(), "has TTL 86400, want 60") {
+				t.Errorf("chain record with TTL 86400: %v", err)
+			}
+
+			// Chain RRSIG TTL / original TTL mismatch.
+			badSigTTL := b.zone.clone()
+			sigIdx := slices.IndexFunc(badSigTTL.added, func(r record) bool {
+				return r.covered() == link.typ && sameName(r.name, link.name)
+			})
+			badSigTTL.added[sigIdx].ttl = 86400
+			if err := badSigTTL.check(2); err == nil || !strings.Contains(err.Error(), "RRSIG(") {
+				t.Errorf("chain RRSIG with TTL 86400: %v", err)
+			}
+
+			// When SOA TTL is lower than minimum, wantTTL must follow SOA TTL.
+			lowSOA := b.zone.clone()
+			lowSOA.soaTTL = 30
+			lowSOA.soaMinimum = 300
+			if err := lowSOA.check(2); err == nil || !strings.Contains(err.Error(), "want 30 (min of SOA TTL 30 and minimum 300)") {
+				t.Errorf("SOA TTL lower than minimum: %v", err)
+			}
+		})
+	}
 }
 
 // TestLifeZones checks that the zones above and below have what the resolvers ask for.

@@ -323,8 +323,22 @@ func (l *life) down(ctx context.Context, do func(db *store.Store) error) error {
 }
 
 // act takes a step in both zones, kills the server in the middle of the wait that follows, and waits until both are in
-// the step next, or until they have no DNSSEC when it is empty.
-func (l *life) act(ctx context.Context, action store.DNSSECAction, next string) error {
+// the step next, or until they have no DNSSEC when it is empty. When keepData is true, it also keeps a cache of zone
+// data populated up to right before the old key is retired and returns it.
+func (l *life) act(ctx context.Context, action store.DNSSECAction, next string, keepData bool) (*resolver, error) {
+	var kept *resolver
+	ok := false
+	defer func() {
+		if !ok && kept != nil {
+			kept.end()
+		}
+	}()
+	if keepData {
+		var err error
+		if kept, err = l.dataCache(ctx); err != nil {
+			return nil, fmt.Errorf("%s: %w", action, err)
+		}
+	}
 	if err := l.down(ctx, func(db *store.Store) error {
 		for _, z := range lifeNames() {
 			if err := step(ctx, db, z, action, func(c *store.DNSSECChange) {
@@ -341,25 +355,78 @@ func (l *life) act(ctx context.Context, action store.DNSSECAction, next string) 
 		}
 		return nil
 	}); err != nil {
-		return fmt.Errorf("%s: %w", action, err)
+		return nil, fmt.Errorf("%s: %w", action, err)
 	}
 	rest(ctx, 2*time.Second)
 	if err := l.down(ctx, nil); err != nil {
-		return err
+		return nil, err
 	}
 	metric, want := fmt.Sprintf("udns_dnssec_steps{step=%q}", next), float64(len(lifeZones))
 	if next == "" {
 		metric, want = `udns_dnssec_steps{step="none"}`, 0
 		// None of the steps: what waits is there until the end.
 		if err := l.ours.waitMetric(ctx, `udns_dnssec_steps{step="wait_ds_ttl"}`, 0, lifeLimit); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := l.ours.waitMetric(ctx, metric, want, lifeLimit); err != nil {
-		return fmt.Errorf("%s: %w", action, err)
+	if keepData {
+		if err := l.waitWithDataCache(ctx, metric, want, &kept); err != nil {
+			return nil, fmt.Errorf("%s: %w", action, err)
+		}
+		l.caches = append(l.caches, kept)
+	} else if err := l.ours.waitMetric(ctx, metric, want, lifeLimit); err != nil {
+		return nil, fmt.Errorf("%s: %w", action, err)
 	}
+	ok = true
 	l.say("%s: done", action)
-	return nil
+	return kept, nil
+}
+
+// waitWithDataCache waits until metric reaches want, refreshing *kept with zone data every two seconds while both
+// zones are still waiting to retire the old key.
+func (l *life) waitWithDataCache(ctx context.Context, metric string, want float64, kept **resolver) error {
+	waitCtx, cancel := context.WithTimeoutCause(ctx, lifeLimit, fmt.Errorf("%s was not %v in %v", metric, want, lifeLimit))
+	defer cancel()
+	const refreshEvery = 2 * time.Second
+	nextRefresh := time.Now()
+	stillWaiting := true
+	for {
+		got, err := l.ours.metric(waitCtx, metric)
+		if err == nil && got == want {
+			return nil
+		}
+		if stillWaiting && !time.Now().Before(nextRefresh) {
+			wait, werr := l.ours.metric(waitCtx, `udns_dnssec_steps{step="wait_ds_ttl"}`)
+			if werr == nil && wait == float64(len(lifeZones)) {
+				// Use ctx, not waitCtx: the cache process must outlive waitWithDataCache.
+				c, cerr := l.dataCache(ctx)
+				if cerr != nil {
+					return cerr
+				}
+				// Confirm that neither zone retired the old key while c was populated.
+				after, aerr := l.ours.metric(waitCtx, `udns_dnssec_steps{step="wait_ds_ttl"}`)
+				if aerr == nil && after == float64(len(lifeZones)) {
+					if *kept != nil {
+						(*kept).end()
+					}
+					*kept = c
+				} else {
+					c.end()
+					stillWaiting = false
+				}
+				nextRefresh = time.Now().Add(refreshEvery)
+			} else if werr == nil {
+				stillWaiting = false
+			}
+		}
+		select {
+		case <-l.ours.done:
+			return fmt.Errorf("our server ended while %s was %v: %v\n%s", metric, got, l.ours.cmd.ProcessState, indent(l.ours.log.String()))
+		case <-waitCtx.Done():
+			return errors.Join(context.Cause(waitCtx), err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // published returns the DS record of the first key of each zone.
@@ -481,14 +548,15 @@ func lifecycle(ctx context.Context, command []string, f *folders, out io.Writer)
 		}
 		cancel(nil)
 	}()
-	if err := l.cycle(ctx); err != nil {
-		return err
-	}
+	cycleErr := l.cycle(ctx)
 	stop()
 	wg.Wait()
 	w := l.watch
 	l.say("five resolvers had %d answers, %d of them secure, and %d wrong; our server was killed %d times", w.answers, w.secure, len(w.wrong), l.kills)
 	show(out, "wrong answers during the life of a zone", shownWrong, w.wrong)
+	if cycleErr != nil {
+		return cycleErr
+	}
 	if len(w.wrong) > 0 {
 		return errFailed
 	}
@@ -525,6 +593,26 @@ func (l *life) cache(ctx context.Context, types ...uint16) (*resolver, error) {
 	return r, nil
 }
 
+// dataCache starts a resolver that checks nothing and gets every zone question, without DNSKEY or DS.
+func (l *life) dataCache(ctx context.Context) (*resolver, error) {
+	r, err := l.resolver(ctx, nil, false, "  module-config: \"iterator\"\n")
+	if err != nil {
+		return nil, err
+	}
+	for _, q := range l.watch.questions {
+		m, _, err := r.ask(ctx, q.name, q.c.typ)
+		if err != nil {
+			r.end()
+			return nil, fmt.Errorf("the cache has no answer about %s %s: %w", nameText(q.name), typeText(q.c.typ), err)
+		}
+		if m.rcode != q.c.rcode {
+			r.end()
+			return nil, fmt.Errorf("the cache answered %s about %s %s", rcodeText(m.rcode), nameText(q.name), typeText(q.c.typ))
+		}
+	}
+	return r, nil
+}
+
 // putBehind puts a resolver that asks a cache, if there is one.
 func (l *life) putBehind(ctx context.Context, cache *resolver) error {
 	if cache == nil {
@@ -537,11 +625,14 @@ func (l *life) putBehind(ctx context.Context, cache *resolver) error {
 	return l.watch.put(ctx, behind, r)
 }
 
-// cycle takes every step. For each wait, there is a resolver that has what the wait is for, from right before it:
+// cycle takes every step. Dedicated caches, behind a fresh resolver, hold:
 //
 //   - the keys of the zone and what it answered without the new one, when the DS record of it comes;
 //   - the old DS record, when the old key or DNSSEC ends;
-//   - the keys, which it got again at the last moment by the old DS record, when DNSSEC ends.
+//   - the data of the zones, kept up to right before the old key is retired, when a change of key ends.
+//
+// In addition, warmed asks the servers directly right before each DS change (and re-fetches DNSKEY while still
+// holding the old DS when DNSSEC ends).
 func (l *life) cycle(ctx context.Context) error {
 	if err := l.watch.settle(ctx, false); err != nil {
 		return err
@@ -554,13 +645,14 @@ func (l *life) cycle(ctx context.Context) error {
 		publish string
 		keys    int
 		secure  bool
+		retire  bool // retires the old key after waiting for the DS TTL
 	}{
 		{action: store.EnableDNSSEC, next: "publish_ds", keys: 1},
 		{publish: "new", action: store.ConfirmDS, next: "none", keys: 1, secure: true},
 		{action: store.RollDNSSECKey, next: "replace_ds", keys: 2, secure: true},
 		{action: store.CancelDNSSEC, next: "none", keys: 2, secure: true},
 		{action: store.RollDNSSECKey, next: "replace_ds", keys: 3, secure: true},
-		{publish: "new", action: store.ConfirmDS, next: "none", keys: 1, secure: true},
+		{publish: "new", action: store.ConfirmDS, next: "none", keys: 1, secure: true, retire: true},
 		{action: store.DisableDNSSEC, next: "remove_ds", keys: 1, secure: true},
 		{publish: "none", action: store.ConfirmDSRemoved, keys: 0},
 	} {
@@ -602,7 +694,11 @@ func (l *life) cycle(ctx context.Context) error {
 				return err
 			}
 		}
-		if err := l.act(ctx, s.action, s.next); err != nil {
+		kept, err := l.act(ctx, s.action, s.next, s.retire)
+		if err != nil {
+			return err
+		}
+		if err := l.putBehind(ctx, kept); err != nil {
 			return err
 		}
 		if err := l.putBehind(ctx, old); err != nil {

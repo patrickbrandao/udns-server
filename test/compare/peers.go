@@ -73,8 +73,8 @@ var allowedDifferences = []allowed{
 		},
 	},
 	{
-		reason: "type NSEC at an alias, in a zone with NSEC3: ours follows the alias. The record that would prove that there is no such type there says that " +
-			"the name is an alias, so it proves nothing to a validator (RFC 6840, section 4.3); BIND and Knot send it",
+		reason: "type NSEC at an alias, in a zone with NSEC3: ours follows the alias. Under RFC 6840, section 4.3, the NSEC3 record at a CNAME does not prove " +
+			"that another type does not exist, though delv still accepts that answer; BIND and Knot send it without following the alias",
 		servers: []string{"bind", "knot"}, denial: store.DenialNSEC3, holds: func(a *signedAnswer) bool {
 			long := a.mode == "udp" && a.ours.flags&flagTC != 0
 			return a.typ == "NSEC" && (long || aliases(a.ours) > 0) && aliases(a.theirs) == 0

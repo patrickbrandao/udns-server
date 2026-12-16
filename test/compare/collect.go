@@ -11,14 +11,23 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 )
 
+type signedSet struct {
+	name []byte
+	typ  uint16
+}
+
 // signedZone is a whole zone with what DNSSEC adds to it, as a server sent it in its answers. There are no zone
 // transfers, so it is put together with questions.
 type signedZone struct {
-	name  string
-	wire  []byte
-	nsec3 bool
-	lines []string // the records of the zone, as in the file that the server was given
-	added []record // the ones of DNSSEC
+	name       string
+	wire       []byte
+	nsec3      bool
+	hasSOA     bool
+	soaTTL     uint32
+	soaMinimum uint32
+	signedSets []signedSet
+	lines      []string // the records of the zone, as in the file that the server was given
+	added      []record // the ones of DNSSEC
 }
 
 // collector asks one server for a zone.
@@ -117,7 +126,12 @@ func collect(ctx context.Context, address string, z *zone, signed bool) (*signed
 			return nil, err
 		}
 		c.keep(m.sections[answer], func(t uint16) bool { return t == typ })
-		c.zone.nsec3 = c.zone.nsec3 || typ == typeNSEC3PARAM && len(m.sections[answer]) > 0
+		if typ == typeDNSKEY {
+			c.zone.signedSets = append(c.zone.signedSets, signedSet{name: wire, typ: typeDNSKEY})
+		} else if len(m.sections[answer]) > 0 {
+			c.zone.nsec3 = true
+			c.zone.signedSets = append(c.zone.signedSets, signedSet{name: wire, typ: typeNSEC3PARAM})
+		}
 	}
 	if err := c.signatures(ctx, z); err != nil {
 		return nil, fmt.Errorf("zone %s: %w", z.name, err)
@@ -160,6 +174,7 @@ func (c *collector) signatures(ctx context.Context, z *zone) error {
 			continue
 		}
 		asked[key] = true
+		c.zone.signedSets = append(c.zone.signedSets, signedSet{name: names[i], typ: typ})
 		m, err := c.get(ctx, names[i], typ)
 		if err != nil {
 			return err
@@ -169,6 +184,9 @@ func (c *collector) signatures(ctx context.Context, z *zone) error {
 		for _, r := range slices.Concat(m.sections[answer], m.sections[authority]) {
 			if r.typ == typeSOA && typ == typeSOA {
 				c.zone.lines = append([]string{soaLineOf(&r)}, c.zone.lines...)
+				c.zone.soaTTL = r.ttl
+				c.zone.soaMinimum = binary.BigEndian.Uint32(r.data[r.names[1].end+16:])
+				c.zone.hasSOA = true
 			}
 			if sameName(r.name, names[i]) && r.covered() == typ {
 				signature = append(signature, r)
@@ -321,6 +339,67 @@ func (z *signedZone) text() (string, error) {
 		s.WriteString(line + "\n")
 	}
 	return s.String(), nil
+}
+
+// check verifies that every signed set and chain record has one signature per key of the zone,
+// and that the TTL of NSEC and NSEC3 records (and their signatures) equals min(SOA TTL, minimum)
+// per RFC 9077.
+func (z *signedZone) check(keys int) error {
+	if !z.hasSOA {
+		return fmt.Errorf("zone %s: no SOA record collected", z.name)
+	}
+	var wantTags []uint16
+	for _, r := range z.added {
+		if r.typ == typeDNSKEY && sameName(r.name, z.wire) && len(r.data) > 4 && binary.BigEndian.Uint16(r.data)&1 != 0 {
+			wantTags = append(wantTags, keyTag(r.data))
+		}
+	}
+	slices.Sort(wantTags)
+	if len(wantTags) != keys {
+		return fmt.Errorf("zone %s: collected %d DNSKEY records, want %d", z.name, len(wantTags), keys)
+	}
+	for _, s := range z.signedSets {
+		if got := signatureTags(z.added, s.name, s.typ); !slices.Equal(got, wantTags) {
+			return fmt.Errorf("zone %s: %s %s: signed by key tags %v, want %v", z.name, nameText(s.name), typeText(s.typ), got, wantTags)
+		}
+	}
+	links := z.links()
+	if len(links) == 0 {
+		return fmt.Errorf("zone %s: no NSEC or NSEC3 records in the chain", z.name)
+	}
+	wantTTL := min(z.soaTTL, z.soaMinimum)
+	for _, i := range links {
+		r := &z.added[i]
+		if r.ttl != wantTTL {
+			return fmt.Errorf("zone %s: %s %s has TTL %d, want %d (min of SOA TTL %d and minimum %d)",
+				z.name, nameText(r.name), typeText(r.typ), r.ttl, wantTTL, z.soaTTL, z.soaMinimum)
+		}
+		if got := signatureTags(z.added, r.name, r.typ); !slices.Equal(got, wantTags) {
+			return fmt.Errorf("zone %s: %s %s: signed by key tags %v, want %v", z.name, nameText(r.name), typeText(r.typ), got, wantTags)
+		}
+	}
+	for _, r := range z.added {
+		if c := r.covered(); c == typeNSEC || c == typeNSEC3 {
+			origTTL := binary.BigEndian.Uint32(r.data[4:8])
+			if r.ttl != wantTTL || origTTL != wantTTL {
+				return fmt.Errorf("zone %s: %s RRSIG(%s) has TTL %d and original TTL %d, want %d (min of SOA TTL %d and minimum %d)",
+					z.name, nameText(r.name), typeText(c), r.ttl, origTTL, wantTTL, z.soaTTL, z.soaMinimum)
+			}
+		}
+	}
+	return nil
+}
+
+// signatureTags returns the sorted key tags of all RRSIG records in records that cover (owner, typ).
+func signatureTags(records []record, owner []byte, typ uint16) []uint16 {
+	var tags []uint16
+	for _, r := range records {
+		if r.covered() == typ && sameName(r.name, owner) {
+			tags = append(tags, binary.BigEndian.Uint16(r.data[rrsigTag:]))
+		}
+	}
+	slices.Sort(tags)
+	return tags
 }
 
 // trust returns the data of the DS records of the keys that are in an answer.
