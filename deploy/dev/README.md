@@ -99,7 +99,20 @@ reads them.
 
 [config.yaml](config.yaml) holds what the three servers share and is mounted read-only at `/data/config.yaml`, the
 default file of the image. What differs between them comes from `UDNS_*` variables in
-[docker-compose.yml](docker-compose.yml), which take precedence over the file. Service logs go to the standard output
+[docker-compose.yml](docker-compose.yml), which take precedence over the file.
+
+On Linux, if the repository was cloned or checked out under a restrictive umask such as `077`, `deploy/dev/config.yaml`
+gets mode `0600` owned by your account and container user `10001` cannot read `/data/config.yaml`. Grant read permission
+on that file alone before starting the group:
+
+```sh
+chmod 0644 deploy/dev/config.yaml
+```
+
+`deploy/dev/config.yaml` holds no secrets, and Docker bind-mounts the file inode directly, so your account umask and the
+permissions of the repository and home directories can stay `0700` (no machine-wide permission change is needed).
+
+Service logs go to the standard output
 and to `/data/logs/service.log` in the volume of each server. The `docker compose` commands below need
 `COMPOSE_ENV_FILES=.env,.env.local` in the shell, as in [Running](#running):
 

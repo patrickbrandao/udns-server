@@ -127,6 +127,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - Local verification: `image-test` compares the files that the tests saw with the ones of the working tree, since Docker
   could keep a file of another one, and can run more than once at the same time in one working tree.
 
+### Fixed
+
+- Docker: building the image from a Linux checkout created under `umask 077` (mode `0600` files and `0700` folders) no
+  longer fails with `permission denied` in the unprivileged `test` stage; `deploy/dev/README.md` documents the per-file
+  `chmod 0644 deploy/dev/config.yaml` needed for the read-only bind mount under `umask 077` without changing account or
+  directory permissions.
+
 ### Security
 
 - `scripts/check-folder.sh` now refuses a group-writable folder with a private group when `ls` does not report access

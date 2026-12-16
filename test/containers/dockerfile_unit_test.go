@@ -40,7 +40,7 @@ func TestWantDockerfile(t *testing.T) {
 func TestScanDockerfile(t *testing.T) {
 	for _, c := range []struct{ name, from, to, want string }{
 		{"f3 USER, continuation, blank line, RUN", "FROM source AS test\nUSER 10001:10001\n",
-			"FROM source AS test\nUSER 10001:10001 \\\n\nUSER 10001:10001\n", "line 31 continues on line 32, which is blank"},
+			"FROM source AS test\nUSER 10001:10001 \\\n\nUSER 10001:10001\n", "line 32 continues on line 33, which is blank"},
 		{"blank line at the end of the file", `CMD ["serve"]` + "\n", `CMD ["serve"] \` + "\n", "which is blank"},
 		{"f4 comment inside a continuation", "    go vet ./... && go test -count=1 -timeout=30m ./...\n",
 			"    go vet ./... && go test -count=1 -timeout=30m ./... \\\n# \\\n    || true\n", "which is a comment"},
@@ -200,7 +200,7 @@ func TestDockerfileForm(t *testing.T) {
 		{"d2 go replaced by a script", source, source + "RUN mv /usr/local/go/bin/go /usr/local/go/bin/go.real\n", "go.real"},
 		{"d3 RUN of the stage build edits the code", "    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \\\n",
 			"    sed -i 's/unknown/untested/' cmd/udns-server/*.go; GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \\\n",
-			"line 40: found"},
+			"line 41: found"},
 		{"e3 binary copied from an untested stage", binaryCopy, "COPY --from=fast --chown=0:0 --chmod=0555 /tmp/out/udns-server " +
 			"/usr/local/bin/udns-server\n", `found "COPY --from=fast`},
 		{"e4 ENTRYPOINT", `ENTRYPOINT ["/usr/local/bin/udns-server"]`, `ENTRYPOINT ["/usr/local/bin/udns"]`, "ENTRYPOINT"},
@@ -218,8 +218,8 @@ func TestDockerfileForm(t *testing.T) {
 			`udns-server  `},
 		// Spaces are compared as written, even where Docker ignores them.
 		{"spaces after the backslash", "ENV CGO_ENABLED=0 \\\n", "ENV CGO_ENABLED=0 \\  \n", "line 4: found"},
-		{"other indentation", "    go vet ./... && go test -count=1 -timeout=30m ./...\n", "  go vet ./... && go test -count=1 -timeout=30m ./...\n", "line 32: found"},
-		{"instruction removed", "USER 10001:10001\nRUN --mount", "RUN --mount", `missing "USER 10001:10001" (wantDockerfile has it before line 31)`},
+		{"other indentation", "    go vet ./... && go test -count=1 -timeout=30m ./...\n", "  go vet ./... && go test -count=1 -timeout=30m ./...\n", "line 33: found"},
+		{"instruction removed", "USER 10001:10001\nRUN --mount", "RUN --mount", `missing "USER 10001:10001" (wantDockerfile has it before line 32)`},
 		{"last instruction removed", "\nCMD [\"serve\"]\n", "\n", `missing "CMD [\"serve\"]" (wantDockerfile has it at the end)`},
 		{"digest changed", "@sha256:0927a69e", "@sha256:1927a69e", "line 1: found"},
 	} {

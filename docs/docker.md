@@ -102,8 +102,8 @@ To choose the temporary password yourself, edit `first-admin.env` directly inste
 follow the [password rules](accounts.md#passwords) (12 to 128 characters, without the user name and not a common
 password). You can also set `UDNS_ADMIN_USERNAME` and `UDNS_ADMIN_PASSWORD_FILE` (or `admin.username` and
 `admin.password_file` in `/data/config.yaml`, see [Secrets](configuration.md#secrets)) pointing to a single-line file
-readable only by user 10001 (mode `0600`), or pass `-e UDNS_ADMIN_PASSWORD` without a value from a shell variable that
-was not typed into the shell history.
+readable only by user 10001 (mode `0600`), or pass `-e UDNS_ADMIN_PASSWORD` without a value from an exported
+environment variable that was not typed into the shell history.
 
 Start the first server on the empty volume with `--env-file first-admin.env`, `-e UDNS_SYNC_NEW_GROUP=true`, and either
 HTTPS (with a certificate and key readable by user 10001) or a trusted reverse proxy (`UDNS_TRUSTED_PROXIES`):

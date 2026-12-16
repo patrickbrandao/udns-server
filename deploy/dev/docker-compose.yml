@@ -80,6 +80,8 @@ services:
       UDNS_BACKUP_KEY: ${UDNS_BACKUP_KEY:?generate it with 'udns-server group secret', put it in .env.local and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)}
     volumes:
       - udns1-data:/data
+      # On Linux under umask 077, config.yaml is checked out 0600 and unreadable by user 10001;
+      # run `chmod 0644 deploy/dev/config.yaml` (no secrets; parent folders can stay 0700).
       - ./config.yaml:/data/config.yaml:ro
     ports:
       - ${DEV_BIND:?set DEV_BIND in .env}:${DEV1_DNS_PORT:?set DEV1_DNS_PORT in .env}:2053/udp

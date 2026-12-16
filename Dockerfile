@@ -62,6 +62,9 @@ COPY deploy/dev/config.yaml deploy/dev/config.yaml
 # build stages, never in the runtime image.
 COPY docs/logging.md docs/logging.md
 COPY --from=web /src/web/dist/ web/dist/
+# Make /src readable by the unprivileged test stage (10001:10001) even when the build context
+# comes from a Linux checkout under umask 077 (0600 files, 0700 folders), keeping root as owner.
+RUN chmod -R a+rX /src
 
 # --- Tests -----------------------------------------------------------------------------
 # go vet and the Go tests of every package, on Linux, as an unprivileged user, so that the

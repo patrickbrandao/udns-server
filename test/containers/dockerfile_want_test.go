@@ -40,6 +40,7 @@ COPY deploy/examples/config.yaml deploy/examples/config.yaml
 COPY deploy/dev/config.yaml deploy/dev/config.yaml
 COPY docs/logging.md docs/logging.md
 COPY --from=web /src/web/dist/ web/dist/
+RUN chmod -R a+rX /src
 FROM source AS test
 USER 10001:10001
 RUN --mount=type=cache,target=/tmp/gocache,uid=10001,gid=10001 \
