@@ -1,8 +1,8 @@
 ---
 id: "153"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: revisor
+reservada-em: 2026-12-16
 papel: revisor
 fase: F2
 spec: specs/002-organizacao-do-trabalho.md

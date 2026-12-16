@@ -13,7 +13,8 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
-- 2026-12-16: tarefa 149 entregue (fb1804f): `RUN chmod -R a+rX /src` no fim do estágio `source` do `Dockerfile` (atualizando `wantDockerfile` e números de linha em `dockerfile_unit_test.go` e `selftest-containers.sh`, este último corrigindo também linha 305 pós-132), comprovado com build completo `--no-cache` sobre tar Linux `0600`/`0700` UID 1000; `deploy/dev/` documenta `chmod 0644 deploy/dev/config.yaml` em Linux sob `umask 077`; `docs/docker.md:105-106` corrigido (revisão 145); `make containers`, `selftest-containers.sh` inteiro e `make check` aprovados. Em revisão independente.
+- 2026-12-16: tarefa 142 entregue (3cd28f4): pior cache de dados na troca de chave em `lifecycle.go` (`waitWithDataCache`/`dataCache` + `unbound` novo atrás dele), exigência de 1 RRSIG por chave DNSKEY em todos os conjuntos e na cadeia NSEC/NSEC3 + conferência de TTL `min(SOA, minimum)` (RFC 9077) em `signedZone.check`, exibição de respostas erradas mesmo em erro do ciclo, ajustes em `peers.go` e `docs/development.md`; 2/2 defeitos plantados da revisão reprovados em `selftest-compare.sh`, 3/3 `make validate` seguidos aprovados (~2m41s cada, ~7.400 respostas/rodada, 0 erradas) e `make check` aprovado. Em revisão independente.
+- 2026-12-16: tarefa 149 entregue (fb1804f): `RUN chmod -R a+rX /src` no fim do estágio `source` do `Dockerfile` (atualizando `wantDockerfile` e números de linha em `dockerfile_unit_test.go` e `selftest-containers.sh`, este último corrigindo também linha 305 pós-132), comprovado com build completo `--no-cache` sobre tar Linux `0600`/`0700` UID 1000; `deploy/dev/` documenta `chmod 0644 deploy/dev/config.yaml` em Linux sob `umask 077`; `docs/docker.md:105-106` corrigido (revisão 145); `make containers`, `selftest-containers.sh` inteiro e `make check` aprovados. Revisada (aprovada com 2 achados baixos/informativos).
 - 2026-12-16: tarefa 143 entregue (94f7b5e): endurecidas proteções de `scripts/check-folder.sh` (quebra de linha no fim do nome, exit status de `getent` fora de pipe, membros/usuários do grupo, recusa de modo `770` com BusyBox `ls` sem `+`) e `scripts/release.sh` (`remove_interface` recusando `..`, links simbólicos e tolerando `interface.at` ilegível); 12/12 defeitos plantados reprovados e 14/14 casos `release-*` passando em macOS (`TMPDIR` padrão) e em Linux (incluindo `release-defaults` e BusyBox `alpine:3`). Revisada (aprovada com achados só em `selftest.sh`: tarefa 153).
 - 2026-12-16: tarefa 128 entregue (e96753f): **interface web da F2 ligada à API real** (zonas, registros, zona reversa, histórico, restauração com `dry_run`, DNSSEC com `warnings`/`not_enough_memory`/2 DS/`wait_zone_ttl`), telas F3/F4 ocultas e simulador fora de `web/dist/`, bloqueio em `!window.isSecureContext`, e `make web-browser` contra `udns-server` direto (42 estados inspecionados em light 1280px e dark 360px, 1.240 testes Vitest com 97,6%, primeiro acesso 174.990 B). Revisada (aprovada com achados: tarefa 152).
 - 2026-12-16: tarefa 151 entregue (77ccfc9): `TestLargeRequestsWait` determinístico com `synctest.Test` / `synctest.Wait()` (20/20 `-race` e 20/20 `-cpu=1,2,4,8`; 2/2 defeitos plantados em `limits.go` pegos). Revisada (aprovada).
@@ -166,14 +167,14 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 | Tarefa | Papel | Situação |
 |---|---|---|
-| 142 | revisor | em andamento (cache da troca de chave nos validadores — achados da 130) |
 | 152 | web | em andamento (achados da revisão da 128: `RestoreDialog`, cobertura `DnssecPage`, `TsigKeysPage`) |
+| 153 | revisor | em andamento (achados da revisão da 143 em `test/check/selftest.sh`: BusyBox `ls` e `interface.at` link) |
 
 ## Revisões pendentes
 
 - **No Antigravity**, outra instância do papel `revisor` revisa com Gemini 4 Carbon e esforço médio (ou no Codex com GPT-6.3 Astra, D-0048). A 0.0.3 exige as revisões da F2.
   Antes da 0.1.0, rever as partes sensíveis das tarefas 119 a 126.
-- Em curso: revisão independente da 149 (`fb1804f`).
+- Em curso: revisão independente da 142 (`3cd28f4`).
 - **Para a F3:** proteger `firstCopyDone()` em `cmd/udns-server/api.go:82-85` com `sync.Once` para evitar log duplicado em chamadas repetidas da sincronização (revisão da 139); fechar `release` em `t.Cleanup` em `TestServeStopStuckListener` (`cmd/udns-server/parts_test.go:751,756`).
 - **Falta na 129:** separação entre página e API com caminhos incomuns, e limites de conexão na interface (P-08): a proteção do modelo encerrou a primeira revisão. A revisão de conformidade terminou em 2026-12-15.
 - **Falta na 122:** tentativa de abuso contra o servidor em execução (P-08), antes da 0.1.0.
@@ -183,6 +184,8 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 149 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada com 2 achados baixos/informativos (nenhum crítico, alto ou médio). `make containers`, 4/4 casos alterados de `selftest-containers.sh`, mutação removendo `chmod -R a+rX /src` e build completo `runtime` via tar stream `0600`/`0700` validados.
 
 Revisão da 143 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada com 1 achado médio e 1 baixo só em `test/check/selftest.sh` (expectativa de `770` sob Alpine/BusyBox `ls` e caso de `interface.at` link simbólico — tarefa 153). 13/14 mutações capturadas; nenhum defeito nos scripts nem no produto.
 
