@@ -1,8 +1,8 @@
 ---
 id: "150"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: dados
+reservada-em: 2026-12-16
 papel: dados
 fase: F2
 spec: specs/007-armazenamento.md
