@@ -1,0 +1,545 @@
+package sync
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+// authenticatedRawClient dials addr over TLS 1.3 and completes mutual auth using testSecretA,
+// returning the authenticated *tls.Conn ready to send arbitrary post-auth messages for adversarial testing.
+func authenticatedRawClient(t *testing.T, addr string) *tls.Conn {
+	t.Helper()
+	conn := dialRawTLS13(t, addr)
+	ekm, err := exportKeyingMaterial(conn)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	ring := newSecretRing(testSecretA, nil)
+	authMsg, err := ring.buildAuth(ekm, roleClient)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	frame, err := encodeFrame(msgTypeAuth, authMsg)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if err := writeAll(conn, frame); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	// Read server's auth frame.
+	env, _, err := readFrame(conn)
+	if err != nil || env.Type != msgTypeAuth {
+		_ = conn.Close()
+		t.Fatalf("expected server auth, got (%q, %v)", env.Type, err)
+	}
+	return conn
+}
+
+// handshakeRawClient completes auth + hello against server and returns the live *tls.Conn ready
+// for post-handshake wire messages (have, batch, snapshot, ping, error, unknown).
+func handshakeRawClient(t *testing.T, server *testNode, peerID store.ServerID) *tls.Conn {
+	t.Helper()
+	conn := authenticatedRawClient(t, server.engine.Addr())
+	gid, _ := server.store.GroupID()
+	helloFrame, err := encodeFrame(msgTypeHello, msgHello{
+		ProtocolMin: PreviousProtocolVersion,
+		ProtocolMax: ProtocolVersion,
+		GroupID:     gid,
+		ServerID:    peerID.String(),
+		ServerName:  "raw-peer",
+		Software:    "0.0.4-test",
+		TimeMS:      time.Now().UnixMilli(),
+	})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	if err := writeAll(conn, helloFrame); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	// Read server's hello.
+	env, _, err := readFrame(conn)
+	if err != nil || env.Type != msgTypeHello {
+		_ = conn.Close()
+		t.Fatalf("expected server hello, got (%q, %v)", env.Type, err)
+	}
+	// Drain server's initial have.
+	env, _, err = readFrame(conn)
+	if err != nil || env.Type != msgTypeHave {
+		_ = conn.Close()
+		t.Fatalf("expected server initial have, got (%q, %v)", env.Type, err)
+	}
+	return conn
+}
+
+func expectWireError(t *testing.T, conn *tls.Conn, wantCode string) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		env, _, err := readFrame(conn)
+		if err != nil {
+			t.Fatalf("expected error %q, got read err: %v", wantCode, err)
+		}
+		if env.Type == msgTypePing || env.Type == msgTypeHave || env.Type == msgTypeHello {
+			continue
+		}
+		if env.Type != msgTypeError {
+			t.Fatalf("got message type %q, want %q", env.Type, msgTypeError)
+		}
+		var em msgError
+		if err := json.Unmarshal(env.Body, &em); err != nil {
+			t.Fatal(err)
+		}
+		if em.Code != wantCode {
+			t.Fatalf("got error code %q (detail %q), want %q", em.Code, em.Detail, wantCode)
+		}
+		return
+	}
+}
+
+func TestHandshakeAdversarialCases(t *testing.T) {
+	srv := startTestNode(t, nodeConfig{name: "srv", newGroup: true})
+	gid, _ := srv.store.GroupID()
+
+	t.Run("malformed_auth_json", func(t *testing.T) {
+		conn := dialRawTLS13(t, srv.engine.Addr())
+		defer func() { _ = conn.Close() }()
+		_, _, _ = readFrame(conn) // server auth
+		frame, _ := encodeFrame(msgTypeAuth, json.RawMessage(`"not-an-object"`))
+		_ = writeAll(conn, frame)
+		expectWireError(t, conn, errCodeAuthFailed)
+	})
+
+	t.Run("non_hello_after_auth", func(t *testing.T) {
+		conn := authenticatedRawClient(t, srv.engine.Addr())
+		defer func() { _ = conn.Close() }()
+		frame, _ := encodeFrame(msgTypePing, msgPing{TimeMS: 1})
+		_ = writeAll(conn, frame)
+		expectWireError(t, conn, errCodeProtocolError)
+	})
+
+	t.Run("malformed_hello_json", func(t *testing.T) {
+		conn := authenticatedRawClient(t, srv.engine.Addr())
+		defer func() { _ = conn.Close() }()
+		frame, _ := encodeFrame(msgTypeHello, json.RawMessage(`123`))
+		_ = writeAll(conn, frame)
+		expectWireError(t, conn, errCodeInvalidHello)
+	})
+
+	t.Run("invalid_server_id_in_hello", func(t *testing.T) {
+		conn := authenticatedRawClient(t, srv.engine.Addr())
+		defer func() { _ = conn.Close() }()
+		frame, _ := encodeFrame(msgTypeHello, msgHello{
+			ProtocolMin: 1, ProtocolMax: 2, GroupID: gid, ServerID: "not-hex",
+		})
+		_ = writeAll(conn, frame)
+		expectWireError(t, conn, errCodeInvalidHello)
+	})
+
+	t.Run("invalid_group_id_length_in_hello", func(t *testing.T) {
+		conn := authenticatedRawClient(t, srv.engine.Addr())
+		defer func() { _ = conn.Close() }()
+		frame, _ := encodeFrame(msgTypeHello, msgHello{
+			ProtocolMin: 1, ProtocolMax: 2, GroupID: []byte{1, 2, 3}, ServerID: "0000000000000001",
+		})
+		_ = writeAll(conn, frame)
+		expectWireError(t, conn, errCodeInvalidHello)
+	})
+
+	t.Run("missing_group_id_from_non_waiting_peer", func(t *testing.T) {
+		conn := authenticatedRawClient(t, srv.engine.Addr())
+		defer func() { _ = conn.Close() }()
+		frame, _ := encodeFrame(msgTypeHello, msgHello{
+			ProtocolMin: 1, ProtocolMax: 2, GroupID: nil, ServerID: "0000000000000002", Waiting: false,
+		})
+		_ = writeAll(conn, frame)
+		expectWireError(t, conn, errCodeWrongGroup)
+	})
+
+	t.Run("two_waiting_nodes_without_group_id", func(t *testing.T) {
+		w1 := startTestNode(t, nodeConfig{name: "w1", newGroup: false})
+		w2 := startTestNode(t, nodeConfig{name: "w2", newGroup: false, peers: []string{w1.engine.Addr()}})
+		time.Sleep(200 * time.Millisecond)
+		if w1.store.FirstCopyDone() || w2.store.FirstCopyDone() {
+			t.Fatal("two waiting nodes without a group ID must remain waiting")
+		}
+		if w1.engine.Status().State != StateWaiting || w2.engine.Status().State != StateWaiting {
+			t.Fatalf("expected waiting state, got w1=%s w2=%s", w1.engine.Status().State, w2.engine.Status().State)
+		}
+	})
+
+	t.Run("peer_sends_error_during_hello", func(t *testing.T) {
+		// Fake listener that completes TLS+auth and then sends msgTypeError instead of hello.
+		codes := []string{
+			errCodeIncompatibleVersion,
+			errCodeDuplicateIdentity,
+			errCodeWrongGroup,
+			errCodeServerRemoved,
+			errCodeDuplicateConnection,
+			errCodeProtocolError,
+		}
+		for _, code := range codes {
+			srv.engine.handleHandshakeError("127.0.0.1:9999", msgError{Code: code, Detail: "test " + code})
+		}
+		// Also exercise actual over-the-wire error during hello.
+		var lc net.ListenConfig
+		ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		cert, err := generateEphemeralCert(time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = raw.Close() }()
+			tc := tls.Server(raw, serverTLSConfig(cert))
+			if err := tc.HandshakeContext(context.Background()); err != nil {
+				return
+			}
+			ekm, err := exportKeyingMaterial(tc)
+			if err != nil {
+				return
+			}
+			ring := newSecretRing(testSecretA, nil)
+			authMsg, _ := ring.buildAuth(ekm, roleServer)
+			f, _ := encodeFrame(msgTypeAuth, authMsg)
+			_ = writeAll(tc, f)
+			_, _, _ = readFrame(tc) // client auth
+			_, _, _ = readFrame(tc) // client hello
+			sendImmediateError(tc, errCodeIncompatibleVersion, "test wire mismatch")
+		}()
+		rawClient, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := srv.engine.handshake(t.Context(), rawClient, true, ln.Addr().String()); err == nil {
+			t.Fatal("expected handshake failure on peer error")
+		}
+	})
+}
+
+func TestPostHandshakeAdversarialMessages(t *testing.T) {
+	srv := startTestNode(t, nodeConfig{name: "srv", newGroup: true})
+
+	cases := []struct {
+		name     string
+		peerID   store.ServerID
+		msgType  string
+		body     any
+		wantCode string
+	}{
+		{
+			name:     "malformed_have_json",
+			peerID:   0x101,
+			msgType:  msgTypeHave,
+			body:     json.RawMessage(`"bad"`),
+			wantCode: errCodeProtocolError,
+		},
+		{
+			name:     "invalid_server_id_in_have",
+			peerID:   0x102,
+			msgType:  msgTypeHave,
+			body:     msgHave{Summary: map[string]uint64{"zzzz": 1}},
+			wantCode: errCodeProtocolError,
+		},
+		{
+			name:     "invalid_missing_private_version",
+			peerID:   0x103,
+			msgType:  msgTypeHave,
+			body:     msgHave{Summary: map[string]uint64{}, MissingPrivate: []string{"badver"}},
+			wantCode: errCodeProtocolError,
+		},
+		{
+			name:     "malformed_batch_wire",
+			peerID:   0x104,
+			msgType:  msgTypeBatch,
+			body:     json.RawMessage(`{"origin":"invalid"}`),
+			wantCode: errCodeProtocolError,
+		},
+		{
+			name:     "malformed_snapshot_wire",
+			peerID:   0x105,
+			msgType:  msgTypeSnapshot,
+			body:     json.RawMessage(`{"clock":"invalid"}`),
+			wantCode: errCodeProtocolError,
+		},
+		{
+			name:     "snapshot_start_wrong_seq",
+			peerID:   0x106,
+			msgType:  msgTypeSnapshot,
+			body:     json.RawMessage(`{"seq":1,"start":true,"end":true}`),
+			wantCode: errCodeProtocolError,
+		},
+		{
+			name:     "snapshot_out_of_order",
+			peerID:   0x107,
+			msgType:  msgTypeSnapshot,
+			body:     json.RawMessage(`{"seq":1,"start":false,"end":true}`),
+			wantCode: errCodeProtocolError,
+		},
+		{
+			name:     "malformed_ping_json",
+			peerID:   0x108,
+			msgType:  msgTypePing,
+			body:     json.RawMessage(`"bad"`),
+			wantCode: errCodeProtocolError,
+		},
+		{
+			name:     "unknown_message_type",
+			peerID:   0x109,
+			msgType:  "bogus_type",
+			body:     json.RawMessage(`{}`),
+			wantCode: errCodeProtocolError,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := handshakeRawClient(t, srv, tc.peerID)
+			defer func() { _ = conn.Close() }()
+			frame, err := encodeFrame(tc.msgType, tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writeAll(conn, frame); err != nil {
+				t.Fatal(err)
+			}
+			expectWireError(t, conn, tc.wantCode)
+		})
+	}
+
+	// Send msgTypeError from a connected peer with various codes to cover handlePeerError.
+	t.Run("peer_sends_error_messages", func(t *testing.T) {
+		conn := handshakeRawClient(t, srv, 0x10a)
+		defer func() { _ = conn.Close() }()
+		frame, _ := encodeFrame(msgTypeError, msgError{Code: errCodeIncompatibleVersion, Detail: "mismatch"})
+		_ = writeAll(conn, frame)
+		waitFor(t, 2*time.Second, "handlePeerError records incompatible_version", func() bool {
+			return hasWarningCode(srv.engine.Status().Warnings, WarningIncompatibleVersion)
+		})
+		srv.engine.handlePeerError(0x10b, msgError{Code: errCodeDuplicateIdentity, Detail: "dup"})
+		srv.engine.handlePeerError(0x10b, msgError{Code: errCodeDuplicateConnection, Detail: "tie"})
+		srv.engine.handlePeerError(0x10b, msgError{Code: "other_error", Detail: "misc"})
+	})
+
+	// Send an invalid snapshot chunk that passes unmarshal but fails ImportSnapshot!
+	t.Run("snapshot_import_error_and_duplicate_identity", func(t *testing.T) {
+		conn := handshakeRawClient(t, srv, 0x10c)
+		defer func() { _ = conn.Close() }()
+		// Invalid item key (kind=zone with non-empty Account) passes wire unmarshal but fails ImportSnapshot!
+		badChunk := store.SnapshotChunk{
+			Seq:   0,
+			Start: true,
+			End:   true,
+			Items: []store.SnapshotItem{{
+				Key:     store.Key{Kind: store.KindZone, Zone: mustName(t, "bad.example."), Account: "nope"},
+				Version: store.Version{Time: 1000, Server: 1},
+			}},
+		}
+		raw, err := store.MarshalWireSnapshot(badChunk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, _ := encodeFrame(msgTypeSnapshot, raw)
+		_ = writeAll(conn, frame)
+		expectWireError(t, conn, errCodeProtocolError)
+
+		// Snapshot carrying a conflicting batch with srv's own ServerID triggers duplicate_identity!
+		srv.createZone("snapdup.example.")
+		srvBatches, err := srv.store.Batches(t.Context(), srv.store.ServerID(), 0, 10)
+		if err != nil || len(srvBatches) == 0 {
+			t.Fatal(err)
+		}
+		conflictBatch := srvBatches[0]
+		conflictBatch.Version.Time += 9999 // same (Origin=self, Seq=1) with DIFFERENT Version -> ErrDuplicateServerID!
+		dupChunk := store.SnapshotChunk{
+			Seq:     0,
+			Start:   true,
+			End:     true,
+			Clock:   conflictBatch.Version,
+			Batches: []store.Batch{conflictBatch},
+		}
+		rawDup, err := store.MarshalWireSnapshot(dupChunk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn2 := handshakeRawClient(t, srv, 0x10d)
+		defer func() { _ = conn2.Close() }()
+		frame2, _ := encodeFrame(msgTypeSnapshot, rawDup)
+		_ = writeAll(conn2, frame2)
+		expectWireError(t, conn2, errCodeDuplicateIdentity)
+	})
+}
+
+func TestEdgePathsAndCoverage(t *testing.T) {
+	// 1. Start on upgraded store (FirstCopyDone=true without GroupID) draws a GroupID automatically.
+	dir := t.TempDir()
+	s, err := store.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkFirstCopyDone(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := New(Options{
+		Store:        s,
+		ServerName:   "upgraded",
+		Listen:       "127.0.0.1:0",
+		GroupSecret:  testSecretA,
+		PingInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if gid, ok := s.GroupID(); !ok || len(gid) != store.GroupIDSize {
+		t.Fatalf("upgraded store GroupID = (%x, %v), want 16 bytes", gid, ok)
+	}
+	// Dialing our own address via a non-matching alias string (e.g. "localhost:<port>" vs "127.0.0.1:<port>")
+	// exercises self-connection detection & markSelfAddr!
+	_, port, _ := net.SplitHostPort(eng.Addr())
+	rawSelf, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.handshake(t.Context(), rawSelf, true, "alias-self:"+port); !errors.Is(err, errSelfConnection) {
+		t.Fatalf("self dial err = %v, want errSelfConnection", err)
+	}
+	_ = eng.Stop(t.Context())
+	_ = s.Close()
+
+	// 2. Start failure paths: bad listen address + closed store (covers abortStart).
+	s2, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engBadListen, err := New(Options{Store: s2, GroupSecret: testSecretA, NewGroup: true, Listen: "127.0.0.1:-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engBadListen.Start(t.Context()); err == nil {
+		t.Fatal("Start with invalid listen port should fail")
+	}
+	_ = s2.Close()
+
+	engClosed, err := New(Options{Store: s2, GroupSecret: testSecretA, Listen: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engClosed.Start(t.Context()); err == nil {
+		t.Fatal("Start with closed store should fail")
+	}
+
+	// 3. Test observeApplyResult logging paths, handleApplyError (ErrSequence + generic),
+	//    and enqueueSnapshot timeout/slow-drop + drain paths.
+	n := startTestNode(t, nodeConfig{name: "edge", newGroup: true, pingInterval: 30 * time.Millisecond, outboundQueue: 2})
+	n.engine.observeApplyResult(0x42, store.Batch{BatchInfo: store.BatchInfo{Origin: 0x42, Seq: 1}}, store.Result{
+		Ahead:     15 * time.Second,
+		Rejected:  []store.ItemError{{Index: 0, Err: errors.New("rejected")}},
+		Warnings:  []store.ZoneProblem{{Zone: store.ZoneKey(mustName(t, "e.example."))}},
+		Undone:    []store.Undone{{Key: store.ZoneKey(mustName(t, "e.example."))}},
+		Crowded:   []store.Key{store.ZoneKey(mustName(t, "e.example."))},
+		NotSigned: []store.NotSigned{{Zone: store.ZoneKey(mustName(t, "e.example.")), Err: store.ErrNotSigned}},
+	})
+	n.engine.logDebug("debug coverage check")
+
+	p1, p2 := net.Pipe()
+	defer func() { _ = p2.Close() }()
+	pc := newPeerConn(n.engine, p1, tls.Client(p1, clientTLSConfig(n.engine.cert)), true, "", 0x555, ProtocolVersion, secretDigest{}, false)
+	pc.handleApplyError(store.Batch{BatchInfo: store.BatchInfo{Origin: 0x555, Seq: 2}}, store.ErrSequence)
+	pc.handleApplyError(store.Batch{BatchInfo: store.BatchInfo{Origin: 0x555, Seq: 3}}, store.ErrFull)
+	if n.engine.Stats().InvalidBatches == 0 || n.engine.Stats().DuplicateIdentities == 0 {
+		t.Fatalf("expected ErrSequence to increment InvalidBatches and DuplicateIdentities: %+v", n.engine.Stats())
+	}
+
+	// Fill pc.out and verify enqueueSnapshot drops slow peer after PingInterval (30ms).
+	frame, _ := encodeFrame(msgTypePing, msgPing{TimeMS: 1})
+	pc.out <- frame
+	pc.out <- frame
+	if pc.enqueueSnapshot(frame) {
+		t.Fatal("enqueueSnapshot on permanently full queue should return false and drop slow peer")
+	}
+	if n.engine.Stats().SlowPeerDrops == 0 {
+		t.Fatal("expected SlowPeerDrops > 0 from enqueueSnapshot timeout")
+	}
+	pc.close()
+
+	// 4. Test compareServedKey & Served edge cases (waiting store, non-standalone with 0 connected peers, missing key).
+	if compareServedKey(servedKey{Zone: "a.", Key: "k1"}, servedKey{Zone: "b.", Key: "k1"}) >= 0 {
+		t.Fatal("compareServedKey ordering wrong")
+	}
+	if compareServedKey(servedKey{Zone: "a.", View: "v1", Key: "k1"}, servedKey{Zone: "a.", View: "v2", Key: "k1"}) >= 0 {
+		t.Fatal("compareServedKey view ordering wrong")
+	}
+	if compareServedKey(servedKey{Zone: "a.", Key: "k1"}, servedKey{Zone: "a.", Key: "k2"}) >= 0 {
+		t.Fatal("compareServedKey key ordering wrong")
+	}
+
+	waitingNode := startTestNode(t, nodeConfig{name: "wait", peers: []string{"127.0.0.1:1"}})
+	if waitingNode.engine.Received(time.Hour) {
+		t.Fatal("waiting node Received must be false")
+	}
+	if waitingNode.engine.Served(store.ZoneKey(mustName(t, "a.example.")), "k1") != 0 {
+		t.Fatal("waiting node Served must be 0")
+	}
+
+	// Non-standalone with FirstCopyDone=true and unresolved seed peer -> Received=false, Served=0.
+	isoNode := startTestNode(t, nodeConfig{name: "iso", newGroup: true, peers: []string{"127.0.0.1:1"}})
+	if isoNode.engine.Received(time.Hour) {
+		t.Fatal("isolated node with unresolved seed peer Received must be false")
+	}
+	if isoNode.engine.Served(store.ZoneKey(mustName(t, "a.example.")), "k1") != 0 {
+		t.Fatal("isolated node with unresolved seed peer Served must be 0")
+	}
+
+	// Check ensureSelfRegistered updates KindServer when ServerName changes on restart.
+	nDir := n.dir
+	n.stop()
+	nRenamed := startTestNode(t, nodeConfig{name: "edge-renamed", dir: nDir})
+	item, err := nRenamed.store.Item(t.Context(), store.Key{Kind: store.KindServer, ID: nRenamed.store.ServerID().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sd ServerData
+	if err := json.Unmarshal(item.Value.Data, &sd); err != nil {
+		t.Fatal(err)
+	}
+	if sd.Name != "edge-renamed" {
+		t.Fatalf("updated ServerData.Name = %q, want edge-renamed", sd.Name)
+	}
+
+	// Verify exportKeyingMaterial rejects non-handshake tls.Conn.
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = c2.Close() }()
+	if _, err := exportKeyingMaterial(tls.Client(c1, clientTLSConfig(nRenamed.engine.cert))); !errors.Is(err, errNotTLS13) {
+		t.Fatalf("exportKeyingMaterial on unhandshaked conn = %v, want errNotTLS13", err)
+	}
+	// Verify encodeFrame with nil body and []byte body.
+	if f, err := encodeFrame(msgTypePing, nil); err != nil || !bytes.Contains(f, []byte(`"ping"`)) {
+		t.Fatalf("encodeFrame nil body = (%q, %v)", f, err)
+	}
+	if f, err := encodeFrame(msgTypePing, []byte(`{"time_ms":1}`)); err != nil || !bytes.Contains(f, []byte(`"time_ms":1`)) {
+		t.Fatalf("encodeFrame []byte body = (%q, %v)", f, err)
+	}
+}

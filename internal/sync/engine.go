@@ -1,0 +1,1915 @@
+package sync
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"net"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+var (
+	errAlreadyStarted = errors.New("sync engine already started")
+	errSelfConnection = errors.New("connected to self")
+	errServerRemoved  = errors.New("server removed from group")
+)
+
+type servedTracking struct {
+	since         time.Duration
+	lastConfirmed time.Duration
+}
+
+type peerRecord struct {
+	id         store.ServerID
+	name       string
+	addresses  []string
+	software   string
+	registered bool
+	removed    bool
+
+	conn            *peerConn
+	since           time.Time
+	lastConfirmedAt time.Time
+	peerState       State
+	peerHave        map[store.ServerID]uint64
+	hasHave         bool
+	lagMS           *uint64
+	warnings        map[string]string
+
+	// server.Group tracking (monotonic clock from opts.Running).
+	caughtUpAt       time.Duration
+	hasCaughtUp      bool
+	pendingTargetSeq uint64
+	pendingTargetAt  time.Duration
+	served           map[servedKey]servedTracking
+}
+
+type deferredBatch struct {
+	peerID store.ServerID
+	batch  store.Batch
+}
+
+type invalidOriginInfo struct {
+	seq uint64
+	err string
+	at  time.Time
+}
+
+// Engine coordinates TLS 1.3 multi-master synchronization between all servers in a group
+// (specs/008, D-0011, D-0012). Its exported methods are safe for concurrent use.
+type Engine struct {
+	opts       Options
+	store      *store.Store
+	logger     *ulog.Logger
+	selfID     store.ServerID
+	instanceID []byte
+	cert       tls.Certificate
+	secrets    *secretRing
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	startOnce     sync.Once
+	stopOnce      sync.Once
+	firstCopyOnce sync.Once
+
+	// Metrics counters (lock-free).
+	batchesSent         atomic.Uint64
+	batchesReceived     atomic.Uint64
+	snapshotsSent       atomic.Uint64
+	snapshotsReceived   atomic.Uint64
+	authFailures        atomic.Uint64
+	slowPeerDrops       atomic.Uint64
+	invalidBatches      atomic.Uint64
+	duplicateIdentities atomic.Uint64
+
+	mu             sync.RWMutex
+	started        bool
+	stopped        bool
+	listener       net.Listener
+	listenAddr     string
+	advertiseAddrs []string
+	selfAddrs      map[string]bool
+	seedAddrs      []string
+	addrToPeer     map[string]store.ServerID
+
+	localHave      map[store.ServerID]uint64
+	peers          map[store.ServerID]*peerRecord
+	globalWarnings map[string]string
+	invalidOrigins map[store.ServerID]invalidOriginInfo
+	deferred       map[sentBatchKey]deferredBatch
+
+	lastState  State
+	stateSince time.Time
+
+	peerDialers  map[store.ServerID]dialHandle
+	seedDialers  map[string]dialHandle
+	dialNotify   chan struct{}
+	selfRegDone  bool
+	missingItems int
+	missingRes   int
+}
+
+type dialHandle struct {
+	cancel context.CancelFunc
+	wake   chan struct{}
+}
+
+// New creates a new synchronization Engine. Call Start to begin listening and dialing peers.
+func New(opts Options) (*Engine, error) {
+	if opts.Store == nil {
+		return nil, errors.New("sync: Store is required")
+	}
+	if len(opts.GroupSecret) == 0 {
+		return nil, errNoSecret
+	}
+	o := opts.withDefaults()
+	cert, err := generateEphemeralCert(o.Now())
+	if err != nil {
+		return nil, err
+	}
+	instID := make([]byte, 16)
+	_, _ = rand.Read(instID)
+
+	now := o.Now().UTC().Truncate(time.Millisecond)
+	initState := StateSynchronized
+	if !o.Store.FirstCopyDone() && !o.NewGroup {
+		initState = StateWaiting
+	} else if len(o.Peers) > 0 {
+		initState = StateIsolated
+	}
+
+	e := &Engine{
+		opts:           o,
+		store:          o.Store,
+		logger:         o.Logger,
+		selfID:         o.Store.ServerID(),
+		instanceID:     instID,
+		cert:           cert,
+		secrets:        newSecretRing(o.GroupSecret, o.PreviousSecret),
+		selfAddrs:      map[string]bool{},
+		addrToPeer:     map[string]store.ServerID{},
+		localHave:      map[store.ServerID]uint64{},
+		peers:          map[store.ServerID]*peerRecord{},
+		globalWarnings: map[string]string{},
+		invalidOrigins: map[store.ServerID]invalidOriginInfo{},
+		deferred:       map[sentBatchKey]deferredBatch{},
+		lastState:      initState,
+		stateSince:     now,
+		peerDialers:    map[store.ServerID]dialHandle{},
+		seedDialers:    map[string]dialHandle{},
+		dialNotify:     make(chan struct{}, 1),
+	}
+	return e, nil
+}
+
+// Start initializes group state, opens the TCP listener (if configured), registers this
+// server in KindServer when ready, and starts full-mesh peer discovery and synchronization.
+func (e *Engine) Start(ctx context.Context) error {
+	var startErr error
+	startedNow := false
+	e.startOnce.Do(func() {
+		startedNow = true
+		startErr = e.start(ctx)
+	})
+	if !startedNow {
+		return errAlreadyStarted
+	}
+	return startErr
+}
+
+func (e *Engine) start(ctx context.Context) error {
+	// 1. Initialize or verify group identity according to specs/008:23-32.
+	if e.opts.NewGroup {
+		if _, err := e.store.InitGroup(ctx, nil); err != nil {
+			return fmt.Errorf("sync: init group: %w", err)
+		}
+		if !e.store.FirstCopyDone() {
+			if err := e.store.MarkFirstCopyDone(ctx); err != nil {
+				return fmt.Errorf("sync: mark first copy done: %w", err)
+			}
+		}
+	} else if e.store.FirstCopyDone() {
+		// Upgraded standalone database from earlier schema without group_id.
+		if _, ok := e.store.GroupID(); !ok {
+			if _, err := e.store.InitGroup(ctx, nil); err != nil {
+				return fmt.Errorf("sync: init group for existing store: %w", err)
+			}
+		}
+	}
+
+	// 2. Open TCP listener if configured.
+	var ln net.Listener
+	if e.opts.Listener != nil {
+		ln = e.opts.Listener
+	} else if e.opts.Listen != "" {
+		var lc net.ListenConfig
+		var err error
+		ln, err = lc.Listen(ctx, "tcp", e.opts.Listen)
+		if err != nil {
+			return fmt.Errorf("sync: listen %s: %w", e.opts.Listen, err)
+		}
+	}
+
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	e.ctx, e.cancel = runCtx, cancel
+
+	e.mu.Lock()
+	e.started = true
+	e.listener = ln
+	if ln != nil {
+		e.listenAddr = ln.Addr().String()
+		e.selfAddrs[e.listenAddr] = true
+	}
+	e.advertiseAddrs = resolveAdvertiseAddrs(e.opts.Advertise, e.listenAddr)
+	for _, a := range e.advertiseAddrs {
+		e.selfAddrs[a] = true
+	}
+	e.seedAddrs = dedupAddrs(e.opts.Peers, e.selfAddrs)
+	e.mu.Unlock()
+
+	// 3. Load initial store summary and KindServer list.
+	if err := e.refreshStoreState(ctx); err != nil {
+		e.abortStart(ln)
+		return err
+	}
+
+	// 4. Register self in KindServer once ready (if not already removed).
+	if e.store.FirstCopyDone() {
+		if err := e.ensureSelfRegistered(ctx); err != nil {
+			e.logWarn("failed to register server in group list", ulog.Err(err))
+		} else {
+			_ = e.refreshStoreState(ctx)
+		}
+	}
+
+	// 5. Subscribe to store mutations before starting network loops so no local batch is missed.
+	sub := e.store.Subscribe()
+
+	if ln != nil {
+		e.wg.Add(1)
+		go e.acceptLoop(runCtx, ln)
+	}
+
+	e.wg.Add(3)
+	go e.subscribeLoop(runCtx, sub)
+	go e.deferredLoop(runCtx)
+	go e.dialManagerLoop(runCtx)
+
+	e.reconcileDialers()
+	return nil
+}
+
+func (e *Engine) abortStart(ln net.Listener) {
+	if e.cancel != nil {
+		e.cancel()
+	}
+	if ln != nil && e.opts.Listener == nil {
+		_ = ln.Close()
+	}
+}
+
+// Stop shuts down the listener, closes all peer connections, and waits for background
+// goroutines to finish or until ctx is canceled.
+func (e *Engine) Stop(ctx context.Context) error {
+	e.stopOnce.Do(func() {
+		e.mu.Lock()
+		e.stopped = true
+		ln := e.listener
+		var conns []*peerConn
+		for _, p := range e.peers {
+			if p.conn != nil {
+				conns = append(conns, p.conn)
+			}
+		}
+		for _, h := range e.peerDialers {
+			h.cancel()
+		}
+		clear(e.peerDialers)
+		for _, h := range e.seedDialers {
+			h.cancel()
+		}
+		clear(e.seedDialers)
+		cancel := e.cancel
+		e.mu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		if ln != nil {
+			_ = ln.Close()
+		}
+		for _, pc := range conns {
+			pc.close()
+		}
+	})
+
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Addr returns the actual TCP listener address (host:port), or "" if not listening.
+func (e *Engine) Addr() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.listenAddr
+}
+
+// SetSecrets atomically updates the active and previous group secrets for zero-downtime
+// secret rotation (specs/008:44-50, 153). Existing connections authenticated with a retired
+// secret are immediately closed so peers re-authenticate with the active secret.
+func (e *Engine) SetSecrets(current, previous []byte) {
+	e.secrets.set(current, previous)
+
+	var toDrop []*peerConn
+	var wakes []chan struct{}
+
+	e.mu.Lock()
+	for _, p := range e.peers {
+		if p.conn != nil && !e.secrets.acceptsDigest(p.conn.secretHash) {
+			p.conn.closedForAuth.Store(true)
+			toDrop = append(toDrop, p.conn)
+		}
+	}
+	for _, h := range e.peerDialers {
+		wakes = append(wakes, h.wake)
+	}
+	for _, h := range e.seedDialers {
+		wakes = append(wakes, h.wake)
+	}
+	e.mu.Unlock()
+
+	for _, pc := range toDrop {
+		pc.close()
+	}
+	for _, ch := range wakes {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Status returns the live synchronization status of this server (compatible with api.SyncStatus).
+func (e *Engine) Status() Status {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.computeStatusLocked()
+}
+
+// Peers returns the live synchronization state of all known remote peers (compatible with api.SyncPeer).
+func (e *Engine) Peers() []PeerStatus {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	out := make([]PeerStatus, 0, len(e.peers))
+	for _, p := range e.peers {
+		if p.removed && p.conn == nil {
+			continue
+		}
+		out = append(out, e.peerStatusLocked(p))
+	}
+	slices.SortFunc(out, func(a, b PeerStatus) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
+	return out
+}
+
+// Stats returns a snapshot of synchronization counters and gauges for Prometheus metrics.
+func (e *Engine) Stats() Stats {
+	e.mu.Lock()
+	st := e.computeStatusLocked()
+	peers := make([]PeerMetrics, 0, len(e.peers))
+	for _, p := range e.peers {
+		if p.removed && p.conn == nil {
+			continue
+		}
+		ps := e.peerStatusLocked(p)
+		peers = append(peers, PeerMetrics{
+			ID:              ps.ID,
+			Name:            ps.Name,
+			Connected:       ps.Connected,
+			PendingBatches:  ps.PendingBatches,
+			LagMS:           ps.LagMS,
+			LastConfirmedAt: ps.LastConfirmedAt,
+		})
+	}
+	missItems := e.missingItems
+	missRes := e.missingRes
+	e.mu.Unlock()
+
+	slices.SortFunc(peers, func(a, b PeerMetrics) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
+	return Stats{
+		State:               st.State,
+		PeersTotal:          st.PeersTotal,
+		PeersConnected:      st.PeersConnected,
+		PendingBatches:      st.PendingBatches,
+		BatchesSent:         e.batchesSent.Load(),
+		BatchesReceived:     e.batchesReceived.Load(),
+		SnapshotsSent:       e.snapshotsSent.Load(),
+		SnapshotsReceived:   e.snapshotsReceived.Load(),
+		AuthFailures:        e.authFailures.Load(),
+		SlowPeerDrops:       e.slowPeerDrops.Load(),
+		InvalidBatches:      e.invalidBatches.Load(),
+		DuplicateIdentities: e.duplicateIdentities.Load(),
+		MissingPrivateItems: missItems,
+		MissingPrivateRes:   missRes,
+		Peers:               peers,
+	}
+}
+
+// Received implements server.Group: reports whether this server has everything that each
+// other server in the group had created until ago before now.
+func (e *Engine) Received(ago time.Duration) bool {
+	if ago < 0 || !e.store.FirstCopyDone() {
+		return false
+	}
+	nowRun := e.opts.Running()
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	others := e.activeOtherPeersLocked()
+	if len(others) == 0 {
+		// Standalone server if no seed peers were configured.
+		return len(e.seedAddrs) == 0
+	}
+	for _, p := range others {
+		if !p.hasCaughtUp {
+			return false
+		}
+		if nowRun-p.caughtUpAt > ago {
+			return false
+		}
+	}
+	return true
+}
+
+// Served implements server.Group: returns the shortest duration for which every other server
+// in the group has been serving the DNSSEC key in all its answers for zone.
+func (e *Engine) Served(zone store.Key, key string) time.Duration {
+	if !e.store.FirstCopyDone() {
+		return 0
+	}
+	nowRun := e.opts.Running()
+	sk := servedKey{
+		Zone: zone.Zone.Lower().String(),
+		View: zone.View,
+		Key:  key,
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	others := e.activeOtherPeersLocked()
+	if len(others) == 0 {
+		if len(e.seedAddrs) == 0 {
+			return time.Duration(math.MaxInt64)
+		}
+		return 0
+	}
+	shortest := time.Duration(math.MaxInt64)
+	for _, p := range others {
+		tr, ok := p.served[sk]
+		if !ok {
+			return 0
+		}
+		var d time.Duration
+		if p.conn != nil {
+			d = nowRun - tr.since
+		} else {
+			d = tr.lastConfirmed - tr.since
+		}
+		if d < 0 {
+			d = 0
+		}
+		if d < shortest {
+			shortest = d
+		}
+	}
+	return shortest
+}
+
+func (e *Engine) activeOtherPeersLocked() []*peerRecord {
+	var out []*peerRecord
+	for _, p := range e.peers {
+		if p.removed {
+			continue
+		}
+		if p.registered || p.conn != nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (e *Engine) unresolvedSeedCountLocked() int {
+	covered := make(map[string]bool, len(e.addrToPeer))
+	for addr, id := range e.addrToPeer {
+		if p := e.peers[id]; p != nil && (p.registered || p.conn != nil || p.removed) {
+			covered[addr] = true
+		}
+	}
+	for _, p := range e.peers {
+		if p.registered || p.conn != nil || p.removed {
+			for _, a := range p.addresses {
+				covered[a] = true
+			}
+		}
+	}
+	count := 0
+	for _, addr := range e.seedAddrs {
+		if e.selfAddrs[addr] || covered[addr] {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+func (e *Engine) computeStatusLocked() Status {
+	others := e.activeOtherPeersLocked()
+	unresolved := e.unresolvedSeedCountLocked()
+	peersTotal := len(others) + unresolved
+	peersConnected := 0
+	var pendingTotal uint64
+	anyMissingHave := false
+
+	for _, p := range others {
+		if p.conn != nil {
+			peersConnected++
+			if !p.hasHave {
+				anyMissingHave = true
+				continue
+			}
+			sendPend, recvPend := summaryDiff(e.localHave, p.peerHave)
+			pendingTotal += sendPend + recvPend
+		} else if len(p.peerHave) > 0 {
+			sendPend, recvPend := summaryDiff(e.localHave, p.peerHave)
+			pendingTotal += sendPend + recvPend
+		}
+	}
+	pendingTotal += uint64(len(e.deferred))
+
+	var state State
+	switch {
+	case !e.store.FirstCopyDone():
+		state = StateWaiting
+	case peersTotal > 0 && peersConnected == 0:
+		state = StateIsolated
+	case peersConnected < peersTotal:
+		state = StatePartial
+	case pendingTotal > 0 || anyMissingHave:
+		state = StateDelayed
+	default:
+		state = StateSynchronized
+	}
+
+	if state != e.lastState {
+		e.lastState = state
+		e.stateSince = e.opts.Now().UTC().Truncate(time.Millisecond)
+	}
+
+	warnings := e.collectGlobalWarningsLocked()
+	return Status{
+		State:          state,
+		Since:          e.stateSince,
+		PeersTotal:     peersTotal,
+		PeersConnected: peersConnected,
+		PendingBatches: pendingTotal,
+		Warnings:       warnings,
+	}
+}
+
+func (e *Engine) peerStatusLocked(p *peerRecord) PeerStatus {
+	var lagCopy *uint64
+	var state State
+	if p.conn != nil {
+		state = p.peerState
+		if p.lagMS != nil {
+			v := *p.lagMS
+			lagCopy = &v
+		}
+	}
+	var pending uint64
+	if p.hasHave || len(p.peerHave) > 0 {
+		sendPend, _ := summaryDiff(e.localHave, p.peerHave)
+		pending = sendPend
+	}
+	return PeerStatus{
+		ID:              p.id.String(),
+		Name:            p.name,
+		State:           state,
+		Addresses:       slices.Clone(p.addresses),
+		Software:        p.software,
+		Connected:       p.conn != nil,
+		Since:           p.since,
+		LastConfirmedAt: p.lastConfirmedAt,
+		PendingBatches:  pending,
+		LagMS:           lagCopy,
+		Warnings:        mapToWarnings(p.warnings),
+	}
+}
+
+func (e *Engine) collectGlobalWarningsLocked() []Warning {
+	merged := make(map[string]string, len(e.globalWarnings))
+	maps.Copy(merged, e.globalWarnings)
+	for _, p := range e.peers {
+		if p.removed && p.conn == nil {
+			continue
+		}
+		for code, detail := range p.warnings {
+			if _, exists := merged[code]; !exists {
+				merged[code] = detail
+			}
+		}
+	}
+	return mapToWarnings(merged)
+}
+
+func mapToWarnings(m map[string]string) []Warning {
+	if len(m) == 0 {
+		return nil
+	}
+	codes := slices.Sorted(maps.Keys(m))
+	out := make([]Warning, 0, min(len(codes), maxWarningsKept))
+	for _, code := range codes {
+		out = append(out, Warning{Code: code, Detail: m[code]})
+		if len(out) == maxWarningsKept {
+			break
+		}
+	}
+	return out
+}
+
+func summaryDiff(local, peer map[store.ServerID]uint64) (toSend, toRecv uint64) {
+	for orig, lseq := range local {
+		if pseq := peer[orig]; lseq > pseq {
+			toSend += lseq - pseq
+		}
+	}
+	for orig, pseq := range peer {
+		if lseq := local[orig]; pseq > lseq {
+			toRecv += pseq - lseq
+		}
+	}
+	return toSend, toRecv
+}
+
+func (e *Engine) acceptLoop(ctx context.Context, ln net.Listener) {
+	defer e.wg.Done()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			e.logWarn("sync listener accept error", ulog.Err(err))
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
+		}
+		e.wg.Add(1)
+		go func(c net.Conn) {
+			defer e.wg.Done()
+			e.serveConn(ctx, c, false, "")
+		}(conn)
+	}
+}
+
+func (e *Engine) serveConn(ctx context.Context, rawConn net.Conn, outbound bool, dialedAddr string) {
+	pc, hello, err := e.handshake(ctx, rawConn, outbound, dialedAddr)
+	if err != nil {
+		return
+	}
+	if !e.attachConn(pc, hello) {
+		// Tie-breaker chose to keep the existing connection opened by the lower ServerID.
+		sendImmediateError(pc.tlsConn, errCodeDuplicateConnection, "keeping connection opened by lower server identity")
+		pc.close()
+		return
+	}
+	pc.run()
+	e.detachConn(pc)
+}
+
+func (e *Engine) attachConn(pc *peerConn, hello *msgHello) bool {
+	now := e.opts.Now().UTC().Truncate(time.Millisecond)
+	var replaced *peerConn
+
+	e.mu.Lock()
+	if e.stopped {
+		e.mu.Unlock()
+		return false
+	}
+	p := e.ensurePeerLocked(pc.peerID)
+	if p.removed {
+		e.mu.Unlock()
+		return false
+	}
+	if p.conn != nil {
+		// Simultaneous connection tie-breaker (specs/008:40):
+		// keep the connection opened by the server with the lower ServerID.
+		if p.conn.outbound != pc.outbound {
+			if pc.initiator < p.conn.initiator {
+				replaced = p.conn
+			} else {
+				e.mu.Unlock()
+				return false
+			}
+		} else {
+			// Same direction reconnect replacing a stale connection.
+			replaced = p.conn
+		}
+	}
+	p.conn = pc
+	p.since = now
+	p.hasHave = false
+	p.peerState = ""
+	if hello.ServerName != "" {
+		p.name = hello.ServerName
+	}
+	if len(hello.Addresses) > 0 {
+		p.addresses = slices.Clone(hello.Addresses)
+	}
+	if hello.Software != "" {
+		p.software = hello.Software
+	}
+	if pc.dialedAddr != "" {
+		e.addrToPeer[pc.dialedAddr] = pc.peerID
+	}
+	for _, a := range hello.Addresses {
+		e.addrToPeer[a] = pc.peerID
+	}
+	// Clear incompatible_version warning on successful connection.
+	delete(p.warnings, WarningIncompatibleVersion)
+	e.mu.Unlock()
+
+	if replaced != nil {
+		replaced.closeWithError(errCodeDuplicateConnection, "replaced by preferred connection")
+	}
+	e.reconcileDialers()
+	return true
+}
+
+func (e *Engine) detachConn(pc *peerConn) {
+	now := e.opts.Now().UTC().Truncate(time.Millisecond)
+	var wake chan struct{}
+
+	e.mu.Lock()
+	if p := e.peers[pc.peerID]; p != nil && p.conn == pc {
+		p.conn = nil
+		p.since = now
+		p.lagMS = nil
+		p.peerState = ""
+		p.hasHave = false
+		if pc.closedForAuth.Load() {
+			if h, ok := e.peerDialers[pc.peerID]; ok {
+				wake = h.wake
+			} else if pc.dialedAddr != "" {
+				if h, ok := e.seedDialers[pc.dialedAddr]; ok {
+					wake = h.wake
+				}
+			}
+		}
+	}
+	e.mu.Unlock()
+
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (e *Engine) ensurePeerLocked(id store.ServerID) *peerRecord {
+	p := e.peers[id]
+	if p == nil {
+		p = &peerRecord{
+			id:       id,
+			since:    e.opts.Now().UTC().Truncate(time.Millisecond),
+			peerHave: map[store.ServerID]uint64{},
+			warnings: map[string]string{},
+			served:   map[servedKey]servedTracking{},
+		}
+		e.peers[id] = p
+	}
+	return p
+}
+
+func (e *Engine) subscribeLoop(ctx context.Context, sub *store.Subscription) {
+	defer e.wg.Done()
+	defer sub.Close()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sub.Ready():
+			changes := sub.Take()
+			e.onStoreChanged(ctx, changes)
+		}
+	}
+}
+
+func (e *Engine) onStoreChanged(ctx context.Context, changes store.Changes) {
+	if ctx.Err() != nil {
+		return
+	}
+	needServerRefresh := changes.Missed
+	if !needServerRefresh {
+		for _, k := range changes.Keys {
+			if k.Kind == store.KindServer {
+				needServerRefresh = true
+				break
+			}
+		}
+	}
+	_ = e.refreshLocalSummary(ctx)
+	if needServerRefresh {
+		_ = e.refreshServerList(ctx)
+	}
+	e.notifyAllPeers()
+}
+
+func (e *Engine) refreshAfterApply(ctx context.Context) {
+	_ = e.refreshLocalSummary(ctx)
+	_ = e.refreshServerList(ctx)
+}
+
+func (e *Engine) onSnapshotImported(ctx context.Context) {
+	e.completeFirstCopy()
+	_ = e.refreshStoreState(ctx)
+	if err := e.ensureSelfRegistered(ctx); err != nil {
+		e.logWarn("failed to register server after snapshot import", ulog.Err(err))
+	}
+	_ = e.refreshStoreState(ctx)
+	e.reconcileDialers()
+	e.broadcastHave(ctx)
+}
+
+func (e *Engine) completeFirstCopy() {
+	e.firstCopyOnce.Do(func() {
+		if e.opts.OnFirstCopyDone != nil {
+			e.opts.OnFirstCopyDone()
+		}
+	})
+}
+
+func (e *Engine) notifyAllPeers() {
+	e.mu.RLock()
+	conns := make([]*peerConn, 0, len(e.peers))
+	for _, p := range e.peers {
+		if p.conn != nil {
+			conns = append(conns, p.conn)
+		}
+	}
+	e.mu.RUnlock()
+	for _, pc := range conns {
+		pc.notifySync()
+	}
+}
+
+func (e *Engine) broadcastHave(ctx context.Context) {
+	e.mu.RLock()
+	conns := make([]*peerConn, 0, len(e.peers))
+	for _, p := range e.peers {
+		if p.conn != nil {
+			conns = append(conns, p.conn)
+		}
+	}
+	e.mu.RUnlock()
+	for _, pc := range conns {
+		pc.sendHave(ctx)
+	}
+}
+
+func (e *Engine) refreshStoreState(ctx context.Context) error {
+	if err := e.refreshLocalSummary(ctx); err != nil {
+		return err
+	}
+	return e.refreshServerList(ctx)
+}
+
+func (e *Engine) refreshLocalSummary(ctx context.Context) error {
+	have, err := e.store.Received(ctx)
+	if err != nil {
+		return err
+	}
+	missItems, missRes, err := e.store.CountMissingPrivate(ctx)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.localHave = have
+	e.missingItems = missItems
+	e.missingRes = missRes
+	for _, p := range e.peers {
+		if p.pendingTargetSeq > 0 && have[p.id] >= p.pendingTargetSeq {
+			if !p.hasCaughtUp || p.pendingTargetAt > p.caughtUpAt {
+				p.caughtUpAt = p.pendingTargetAt
+				p.hasCaughtUp = true
+			}
+			p.pendingTargetSeq = 0
+		}
+	}
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *Engine) refreshServerList(ctx context.Context) error {
+	items, err := e.store.Items(ctx, store.Query{Kind: store.KindServer})
+	if err != nil {
+		return err
+	}
+	live := make(map[store.ServerID]ServerData, len(items))
+	for _, item := range items {
+		id, err := store.ParseServerID(item.Key.ID)
+		if err != nil || id == 0 || id == e.selfID {
+			continue
+		}
+		var data ServerData
+		_ = json.Unmarshal(item.Value.Data, &data)
+		live[id] = data
+	}
+
+	var toKick []*peerConn
+
+	e.mu.Lock()
+	for id, data := range live {
+		p := e.ensurePeerLocked(id)
+		p.registered = true
+		p.removed = false
+		if data.Name != "" {
+			p.name = data.Name
+		}
+		if len(data.Addresses) > 0 {
+			p.addresses = slices.Clone(data.Addresses)
+			for _, a := range data.Addresses {
+				e.addrToPeer[a] = id
+			}
+		}
+		if data.Software != "" {
+			p.software = data.Software
+		}
+	}
+	for id, p := range e.peers {
+		if _, ok := live[id]; !ok && p.registered {
+			// Server was removed from KindServer list (specs/008:115-119)!
+			p.registered = false
+			p.removed = true
+			if p.conn != nil {
+				toKick = append(toKick, p.conn)
+			}
+		}
+	}
+	e.mu.Unlock()
+
+	for _, pc := range toKick {
+		e.logSecurity(ulog.LevelInfo, "disconnecting server removed from group list",
+			ulog.String("peer_id", pc.peerID.String()),
+		)
+		pc.closeWithError(errCodeServerRemoved, "server removed from group")
+	}
+	e.reconcileDialers()
+	return nil
+}
+
+func (e *Engine) ensureSelfRegistered(ctx context.Context) error {
+	selfKey := store.Key{Kind: store.KindServer, ID: e.selfID.String()}
+	e.mu.RLock()
+	want := ServerData{
+		Name:      e.opts.ServerName,
+		Addresses: slices.Clone(e.advertiseAddrs),
+		Software:  e.opts.Software,
+	}
+	alreadyDone := e.selfRegDone
+	e.mu.RUnlock()
+
+	if want.Addresses == nil {
+		want.Addresses = []string{}
+	}
+	encoded, err := json.Marshal(want)
+	if err != nil {
+		return err
+	}
+
+	for range 3 {
+		existing, err := e.store.Item(ctx, selfKey)
+		if err == nil {
+			var cur ServerData
+			_ = json.Unmarshal(existing.Value.Data, &cur)
+			if cur.Name == want.Name && cur.Software == want.Software && slices.Equal(cur.Addresses, want.Addresses) {
+				e.mu.Lock()
+				e.selfRegDone = true
+				e.mu.Unlock()
+				return nil
+			}
+			_, err = e.store.Commit(ctx, store.Edit{
+				Source: store.SourceServer,
+				Items: []store.EditItem{{
+					Key:   selfKey,
+					Base:  existing.Version,
+					Value: store.Value{Data: encoded},
+				}},
+			})
+			var conflict *store.ConflictError
+			if errors.As(err, &conflict) {
+				continue
+			}
+			if err == nil {
+				e.mu.Lock()
+				e.selfRegDone = true
+				e.mu.Unlock()
+			}
+			return err
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if alreadyDone {
+			// We were previously registered and subsequently deleted by an administrator; do not resurrect.
+			return nil
+		}
+		if e.wasDeletedInHistory(ctx, e.selfID) {
+			e.logWarn("this server was previously removed from the group list; skipping self-registration")
+			return nil
+		}
+		_, err = e.store.Commit(ctx, store.Edit{
+			Source: store.SourceServer,
+			Items: []store.EditItem{{
+				Key:   selfKey,
+				Value: store.Value{Data: encoded},
+			}},
+		})
+		var conflict *store.ConflictError
+		if errors.As(err, &conflict) {
+			continue
+		}
+		if err == nil {
+			e.mu.Lock()
+			e.selfRegDone = true
+			e.mu.Unlock()
+		}
+		return err
+	}
+	return nil
+}
+
+func (e *Engine) wasDeletedInHistory(ctx context.Context, id store.ServerID) bool {
+	batches, err := e.store.History(ctx, store.HistoryQuery{
+		Kinds: []store.Kind{store.KindServer},
+	})
+	if err != nil {
+		return false
+	}
+	target := id.String()
+	// History is returned newest-first; the first matching change tells the latest op.
+	for _, b := range batches {
+		for _, c := range b.Changes {
+			if c.Key.Kind == store.KindServer && c.Key.ID == target {
+				return c.Op == store.OpDelete
+			}
+		}
+	}
+	return false
+}
+
+func (e *Engine) isPeerRemoved(ctx context.Context, peerID store.ServerID, peerWaiting bool) bool {
+	if !e.store.FirstCopyDone() {
+		return false
+	}
+	e.mu.RLock()
+	p := e.peers[peerID]
+	if p != nil {
+		if p.registered {
+			e.mu.RUnlock()
+			return false
+		}
+		if p.removed {
+			e.mu.RUnlock()
+			return true
+		}
+	}
+	hadBatches := e.localHave[peerID] > 0
+	e.mu.RUnlock()
+
+	if _, err := e.store.Item(ctx, store.Key{Kind: store.KindServer, ID: peerID.String()}); err == nil {
+		return false
+	}
+	if e.wasDeletedInHistory(ctx, peerID) || (!peerWaiting && hadBatches) {
+		e.mu.Lock()
+		rec := e.ensurePeerLocked(peerID)
+		rec.registered = false
+		rec.removed = true
+		e.mu.Unlock()
+		return true
+	}
+	return false
+}
+
+func (e *Engine) buildHello() msgHello {
+	gid, _ := e.store.GroupID()
+	e.mu.RLock()
+	addrs := slices.Clone(e.advertiseAddrs)
+	e.mu.RUnlock()
+	return msgHello{
+		ProtocolMin: e.opts.ProtocolMin,
+		ProtocolMax: e.opts.ProtocolMax,
+		GroupID:     gid,
+		ServerID:    e.selfID.String(),
+		InstanceID:  bytes.Clone(e.instanceID),
+		ServerName:  e.opts.ServerName,
+		Addresses:   addrs,
+		Software:    e.opts.Software,
+		TimeMS:      e.opts.Now().UnixMilli(),
+		Waiting:     !e.store.FirstCopyDone(),
+	}
+}
+
+func (e *Engine) buildHave(ctx context.Context) (msgHave, error) {
+	have, err := e.store.Received(ctx)
+	if err != nil {
+		return msgHave{}, err
+	}
+	summary := make(map[string]uint64, len(have))
+	for id, seq := range have {
+		summary[id.String()] = seq
+	}
+	missing, err := e.store.MissingPrivate(ctx, store.Version{}, maxMissingPrivatePerMsg)
+	if err != nil {
+		return msgHave{}, err
+	}
+	var missingStrs []string
+	if len(missing) > 0 {
+		missingStrs = make([]string, len(missing))
+		for i, v := range missing {
+			missingStrs[i] = v.String()
+		}
+	}
+	st := e.Status()
+	return msgHave{
+		Summary:        summary,
+		MissingPrivate: missingStrs,
+		Served:         e.localServedKeys(),
+		State:          st.State,
+		Waiting:        !e.store.FirstCopyDone(),
+	}, nil
+}
+
+func (e *Engine) localServedKeys() []servedKey {
+	zones := e.store.SecureZones()
+	var out []servedKey
+	for i := range zones {
+		z := &zones[i]
+		if z.NotSigned != nil || z.Served == nil {
+			continue
+		}
+		signed, ok := z.Served.Attached().(*dnssec.Zone)
+		if !ok || signed == nil {
+			continue
+		}
+		pubs := signed.Keys()
+		if len(pubs) == 0 {
+			continue
+		}
+		pubSet := make(map[string]struct{}, len(pubs))
+		for _, p := range pubs {
+			pubSet[string(p.AppendData(nil))] = struct{}{}
+		}
+		zoneName := z.Key.Zone.Lower().String()
+		for _, k := range z.DNSSEC.Keys {
+			if _, ok := pubSet[string(k.PublicKey)]; ok {
+				out = append(out, servedKey{
+					Zone: zoneName,
+					View: z.Key.View,
+					Key:  k.ID,
+				})
+			}
+		}
+	}
+	slices.SortFunc(out, compareServedKey)
+	return out
+}
+
+func compareServedKey(a, b servedKey) int {
+	return cmp.Or(cmp.Compare(a.Zone, b.Zone), cmp.Compare(a.View, b.View), cmp.Compare(a.Key, b.Key))
+}
+
+func (e *Engine) recordPeerHave(peerID store.ServerID, summary map[store.ServerID]uint64, peerState State, served []servedKey, lagMS *uint64) {
+	now := e.opts.Now().UTC().Truncate(time.Millisecond)
+	nowRun := e.opts.Running()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.ensurePeerLocked(peerID)
+	p.lastConfirmedAt = now
+	p.peerHave = maps.Clone(summary)
+	p.hasHave = true
+	if peerState != "" {
+		p.peerState = peerState
+	}
+	if lagMS != nil {
+		v := *lagMS
+		p.lagMS = &v
+	}
+
+	// Update server.Group Received watermark.
+	peerOwnSeq := summary[peerID]
+	if e.localHave[peerID] >= peerOwnSeq {
+		p.caughtUpAt = nowRun
+		p.hasCaughtUp = true
+		p.pendingTargetSeq = 0
+	} else if peerOwnSeq > p.pendingTargetSeq {
+		p.pendingTargetSeq = peerOwnSeq
+		p.pendingTargetAt = nowRun
+	}
+
+	// Update server.Group Served keys monotonically using this server's clock.
+	seen := make(map[servedKey]bool, len(served))
+	for _, sk := range served {
+		seen[sk] = true
+		if tr, exists := p.served[sk]; exists {
+			tr.lastConfirmed = nowRun
+			p.served[sk] = tr
+		} else {
+			p.served[sk] = servedTracking{since: nowRun, lastConfirmed: nowRun}
+		}
+	}
+	for sk := range p.served {
+		if !seen[sk] {
+			delete(p.served, sk)
+		}
+	}
+}
+
+func (e *Engine) advancePeerHave(peerID, origin store.ServerID, seq uint64) {
+	nowRun := e.opts.Running()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.peers[peerID]
+	if p == nil {
+		return
+	}
+	if seq == p.peerHave[origin]+1 {
+		p.peerHave[origin] = seq
+	}
+	if origin == peerID && p.hasHave && p.pendingTargetSeq == 0 && e.localHave[peerID] >= p.peerHave[peerID] {
+		p.caughtUpAt = nowRun
+		p.hasCaughtUp = true
+	}
+}
+
+func (e *Engine) touchPeerServed(peerID store.ServerID) {
+	nowRun := e.opts.Running()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.peers[peerID]
+	if p == nil {
+		return
+	}
+	for sk, tr := range p.served {
+		tr.lastConfirmed = nowRun
+		p.served[sk] = tr
+	}
+	// If we already have all of the peer's batches, a live ping reply proves up-to-date contact.
+	if p.hasHave && p.pendingTargetSeq == 0 && e.localHave[peerID] >= p.peerHave[peerID] {
+		p.caughtUpAt = nowRun
+		p.hasCaughtUp = true
+	}
+}
+
+func (e *Engine) updatePeerLag(peerID store.ServerID, ms uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if p := e.peers[peerID]; p != nil && p.conn != nil {
+		v := ms
+		p.lagMS = &v
+	}
+}
+
+func (e *Engine) checkClockSkew(peerID store.ServerID, peerName string, peerTimeMS int64) {
+	if peerTimeMS <= 0 {
+		return
+	}
+	diff := time.Duration(peerTimeMS-e.opts.Now().UnixMilli()) * time.Millisecond
+	absDiff := diff
+	if absDiff < 0 {
+		absDiff = -absDiff
+	}
+
+	e.mu.Lock()
+	p := e.ensurePeerLocked(peerID)
+	label := peerName
+	if label == "" {
+		label = p.name
+	}
+	if label == "" {
+		label = peerID.String()
+	}
+	if absDiff > e.opts.ClockSkewThreshold {
+		dir := "ahead"
+		if diff < 0 {
+			dir = "behind"
+		}
+		secs := int64(absDiff / time.Second)
+		detail := fmt.Sprintf("The clock of %s is %d seconds %s.", label, secs, dir)
+		_, had := p.warnings[WarningClockSkew]
+		p.warnings[WarningClockSkew] = detail
+		e.mu.Unlock()
+		if !had {
+			e.logWarn("clock skew detected with sync peer",
+				ulog.String("peer_id", peerID.String()),
+				ulog.String("detail", detail),
+			)
+		}
+		return
+	}
+	delete(p.warnings, WarningClockSkew)
+	e.mu.Unlock()
+}
+
+func (e *Engine) observeApplyResult(peerID store.ServerID, b store.Batch, res store.Result) {
+	if res.Ahead > 0 {
+		secs := int64(res.Ahead / time.Second)
+		detail := fmt.Sprintf("Batch %d from %s is %d seconds ahead of local clock.", b.Seq, b.Origin, secs)
+		e.mu.Lock()
+		p := e.ensurePeerLocked(peerID)
+		p.warnings[WarningClockSkew] = detail
+		e.mu.Unlock()
+		e.logWarn("received batch ahead of local clock",
+			ulog.String("peer_id", peerID.String()),
+			ulog.String("origin", b.Origin.String()),
+			ulog.Uint64("seq", b.Seq),
+			ulog.Duration("ahead_ms", res.Ahead),
+		)
+	}
+	if len(res.Rejected) > 0 {
+		e.logWarn("batch contained RRsets not accepted by this software version; kept inactive",
+			ulog.String("origin", b.Origin.String()),
+			ulog.Uint64("seq", b.Seq),
+			ulog.Int("rejected", len(res.Rejected)),
+		)
+	}
+	if len(res.Warnings) > 0 {
+		e.logWarn("batch left zone compatibility warnings",
+			ulog.String("origin", b.Origin.String()),
+			ulog.Uint64("seq", b.Seq),
+			ulog.Int("warnings", len(res.Warnings)),
+		)
+	}
+	if len(res.Undone) > 0 {
+		e.logWarn("batch voided a concurrent creation",
+			ulog.String("origin", b.Origin.String()),
+			ulog.Uint64("seq", b.Seq),
+			ulog.Int("undone", len(res.Undone)),
+		)
+	}
+	if len(res.Crowded) > 0 {
+		e.logWarn("batch exceeded reserve capacity for some items",
+			ulog.String("origin", b.Origin.String()),
+			ulog.Uint64("seq", b.Seq),
+			ulog.Int("crowded", len(res.Crowded)),
+		)
+	}
+	if len(res.NotSigned) > 0 {
+		e.logWarn("some zones affected by sync batch could not be signed immediately",
+			ulog.String("origin", b.Origin.String()),
+			ulog.Uint64("seq", b.Seq),
+			ulog.Int("not_signed", len(res.NotSigned)),
+		)
+	}
+}
+
+func (e *Engine) deferAheadBatch(peerID store.ServerID, b store.Batch, err error) {
+	detail := fmt.Sprintf("Batch %d from %s is more than 24 hours ahead of local clock and waiting.", b.Seq, b.Origin)
+	e.mu.Lock()
+	if len(e.deferred) < maxDeferredBatches {
+		e.deferred[sentBatchKey{origin: b.Origin, seq: b.Seq}] = deferredBatch{peerID: peerID, batch: b}
+	}
+	p := e.ensurePeerLocked(peerID)
+	p.warnings[WarningClockSkew] = detail
+	e.globalWarnings[WarningClockSkew] = detail
+	e.mu.Unlock()
+
+	e.logWarn("deferred batch too far ahead of local clock",
+		ulog.String("peer_id", peerID.String()),
+		ulog.String("origin", b.Origin.String()),
+		ulog.Uint64("seq", b.Seq),
+		ulog.Err(err),
+	)
+}
+
+func (e *Engine) deferredLoop(ctx context.Context) {
+	defer e.wg.Done()
+	ticker := time.NewTicker(e.opts.DeferredRetry)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			e.retryDeferredBatches(ctx)
+		}
+	}
+}
+
+func (e *Engine) retryDeferredBatches(ctx context.Context) {
+	e.mu.RLock()
+	if len(e.deferred) == 0 {
+		e.mu.RUnlock()
+		return
+	}
+	pending := make([]deferredBatch, 0, len(e.deferred))
+	for _, d := range e.deferred {
+		pending = append(pending, d)
+	}
+	e.mu.RUnlock()
+
+	slices.SortFunc(pending, func(a, b deferredBatch) int {
+		return cmp.Or(cmp.Compare(a.batch.Origin, b.batch.Origin), cmp.Compare(a.batch.Seq, b.batch.Seq))
+	})
+
+	anyApplied := false
+	for _, d := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		res, err := e.store.Apply(ctx, d.batch)
+		if errors.Is(err, store.ErrTooFarAhead) {
+			continue
+		}
+		e.mu.Lock()
+		delete(e.deferred, sentBatchKey{origin: d.batch.Origin, seq: d.batch.Seq})
+		if len(e.deferred) == 0 {
+			delete(e.globalWarnings, WarningClockSkew)
+		}
+		e.mu.Unlock()
+		if err == nil {
+			anyApplied = true
+			if !res.Known || len(res.Changed) > 0 {
+				e.batchesReceived.Add(1)
+			}
+			e.observeApplyResult(d.peerID, d.batch, res)
+		}
+	}
+	if anyApplied {
+		e.refreshAfterApply(ctx)
+		e.broadcastHave(ctx)
+		e.notifyAllPeers()
+	}
+}
+
+func (e *Engine) recordDuplicateIdentity(peerID store.ServerID, detail string) {
+	e.duplicateIdentities.Add(1)
+	e.mu.Lock()
+	e.globalWarnings[WarningDuplicateIdentity] = detail
+	if peerID != 0 && peerID != e.selfID {
+		p := e.ensurePeerLocked(peerID)
+		p.warnings[WarningDuplicateIdentity] = detail
+	}
+	e.mu.Unlock()
+	e.logSecurity(ulog.LevelError, "duplicate server identity alarm",
+		ulog.String("peer_id", peerID.String()),
+		ulog.String("detail", detail),
+	)
+}
+
+func (e *Engine) recordIncompatibleVersion(peerIDStr, peerName, detail string) {
+	e.mu.Lock()
+	e.globalWarnings[WarningIncompatibleVersion] = detail
+	if id, err := store.ParseServerID(peerIDStr); err == nil && id != 0 && id != e.selfID {
+		p := e.ensurePeerLocked(id)
+		if peerName != "" {
+			p.name = peerName
+		}
+		p.warnings[WarningIncompatibleVersion] = detail
+	}
+	e.mu.Unlock()
+	e.logWarn("incompatible sync protocol version",
+		ulog.String("peer_id", peerIDStr),
+		ulog.String("detail", detail),
+	)
+}
+
+func (e *Engine) recordInvalidBatch(origin store.ServerID, seq uint64, err error) {
+	e.mu.Lock()
+	e.invalidOrigins[origin] = invalidOriginInfo{
+		seq: seq,
+		err: err.Error(),
+		at:  e.opts.Now().UTC(),
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) handlePeerError(peerID store.ServerID, msg msgError) {
+	switch msg.Code {
+	case errCodeIncompatibleVersion:
+		e.recordIncompatibleVersion(peerID.String(), "", msg.Detail)
+	case errCodeDuplicateIdentity:
+		e.recordDuplicateIdentity(peerID, msg.Detail)
+	case errCodeDuplicateConnection:
+		// Normal tie-breaker drop.
+	default:
+		e.logWarn("sync peer reported error",
+			ulog.String("peer_id", peerID.String()),
+			ulog.String("code", msg.Code),
+			ulog.String("detail", msg.Detail),
+		)
+	}
+}
+
+func (e *Engine) handleHandshakeError(dialedAddr string, msg msgError) {
+	switch msg.Code {
+	case errCodeIncompatibleVersion:
+		e.mu.Lock()
+		e.globalWarnings[WarningIncompatibleVersion] = msg.Detail
+		e.mu.Unlock()
+		e.logWarn("sync peer rejected incompatible protocol version",
+			ulog.String("address", dialedAddr),
+			ulog.String("detail", msg.Detail),
+		)
+	case errCodeDuplicateIdentity:
+		e.recordDuplicateIdentity(0, msg.Detail)
+	case errCodeWrongGroup:
+		e.logSecurity(ulog.LevelWarn, "sync peer rejected connection: different group",
+			ulog.String("address", dialedAddr),
+		)
+	case errCodeServerRemoved:
+		e.logSecurity(ulog.LevelWarn, "sync peer rejected connection: this server was removed",
+			ulog.String("address", dialedAddr),
+		)
+	case errCodeDuplicateConnection:
+	default:
+		e.logWarn("sync handshake rejected by peer",
+			ulog.String("address", dialedAddr),
+			ulog.String("code", msg.Code),
+			ulog.String("detail", msg.Detail),
+		)
+	}
+}
+
+func (e *Engine) markSelfAddr(addr string) {
+	e.mu.Lock()
+	e.selfAddrs[addr] = true
+	e.mu.Unlock()
+	e.reconcileDialers()
+}
+
+func (e *Engine) reconcileDialers() {
+	select {
+	case e.dialNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) dialManagerLoop(ctx context.Context) {
+	defer e.wg.Done()
+	e.syncDialers(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.dialNotify:
+			e.syncDialers(ctx)
+		}
+	}
+}
+
+func (e *Engine) syncDialers(ctx context.Context) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.started || e.stopped || ctx.Err() != nil {
+		return
+	}
+
+	// 1. Ensure one dial loop per known active peer in KindServer.
+	wantedPeers := make(map[store.ServerID]bool)
+	for id, p := range e.peers {
+		if p.removed || !p.registered || len(p.addresses) == 0 {
+			continue
+		}
+		wantedPeers[id] = true
+		if _, ok := e.peerDialers[id]; !ok {
+			dCtx, cancel := context.WithCancel(ctx)
+			wake := make(chan struct{}, 1)
+			e.peerDialers[id] = dialHandle{cancel: cancel, wake: wake}
+			e.wg.Add(1)
+			go e.dialPeerLoop(dCtx, id, wake)
+		}
+	}
+	for id, h := range e.peerDialers {
+		if !wantedPeers[id] {
+			h.cancel()
+			delete(e.peerDialers, id)
+		}
+	}
+
+	// 2. Ensure one dial loop per seed address not yet covered by a peer dialer, removed peer, or self.
+	covered := make(map[string]bool)
+	for addr, id := range e.addrToPeer {
+		if wantedPeers[id] || (e.peers[id] != nil && e.peers[id].removed) {
+			covered[addr] = true
+		}
+	}
+	for id := range wantedPeers {
+		for _, a := range e.peers[id].addresses {
+			covered[a] = true
+		}
+	}
+
+	wantedSeeds := make(map[string]bool)
+	for _, addr := range e.seedAddrs {
+		if e.selfAddrs[addr] || covered[addr] {
+			continue
+		}
+		wantedSeeds[addr] = true
+		if _, ok := e.seedDialers[addr]; !ok {
+			dCtx, cancel := context.WithCancel(ctx)
+			wake := make(chan struct{}, 1)
+			e.seedDialers[addr] = dialHandle{cancel: cancel, wake: wake}
+			e.wg.Add(1)
+			go e.dialSeedLoop(dCtx, addr, wake)
+		}
+	}
+	for addr, h := range e.seedDialers {
+		if !wantedSeeds[addr] {
+			h.cancel()
+			delete(e.seedDialers, addr)
+		}
+	}
+}
+
+func (e *Engine) dialPeerLoop(ctx context.Context, peerID store.ServerID, wake <-chan struct{}) {
+	defer e.wg.Done()
+	addrIdx := 0
+	e.runDialLoop(ctx, wake, func() (addr string, skip, stop bool) {
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+		p := e.peers[peerID]
+		if p == nil || p.removed {
+			return "", false, true
+		}
+		if p.conn != nil || len(p.addresses) == 0 {
+			return "", true, false
+		}
+		a := p.addresses[addrIdx%len(p.addresses)]
+		addrIdx++
+		return a, false, false
+	})
+}
+
+func (e *Engine) dialSeedLoop(ctx context.Context, seedAddr string, wake <-chan struct{}) {
+	defer e.wg.Done()
+	e.runDialLoop(ctx, wake, func() (addr string, skip, stop bool) {
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+		if e.selfAddrs[seedAddr] {
+			return "", false, true
+		}
+		if mappedID, ok := e.addrToPeer[seedAddr]; ok {
+			if p := e.peers[mappedID]; p != nil {
+				if p.removed {
+					return "", false, true
+				}
+				if p.conn != nil {
+					return "", true, false
+				}
+			}
+		}
+		return seedAddr, false, false
+	})
+}
+
+func (e *Engine) runDialLoop(ctx context.Context, wake <-chan struct{}, nextTarget func() (addr string, skip, stop bool)) {
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		addr, skip, stop := nextTarget()
+		if stop {
+			return
+		}
+		if skip {
+			attempt = 0
+			if !waitDial(ctx, e.opts.ReconnectMin, wake) {
+				return
+			}
+			continue
+		}
+
+		dialCtx, cancel := context.WithTimeout(ctx, e.opts.HandshakeTimeout)
+		rawConn, err := e.opts.DialContext(dialCtx, "tcp", addr)
+		cancel()
+		if err != nil {
+			delay := backoffDuration(attempt, e.opts.ReconnectMin, e.opts.ReconnectMax, cryptoRandFloat)
+			attempt++
+			if !waitDial(ctx, delay, wake) {
+				return
+			}
+			continue
+		}
+
+		pc, hello, err := e.handshake(ctx, rawConn, true, addr)
+		if err != nil {
+			if errors.Is(err, errServerRemoved) || errors.Is(err, errSelfConnection) {
+				return
+			}
+			delay := backoffDuration(attempt, e.opts.ReconnectMin, e.opts.ReconnectMax, cryptoRandFloat)
+			attempt++
+			if !waitDial(ctx, delay, wake) {
+				return
+			}
+			continue
+		}
+		attempt = 0
+		if !e.attachConn(pc, hello) {
+			sendImmediateError(pc.tlsConn, errCodeDuplicateConnection, "keeping connection opened by lower server identity")
+			pc.close()
+			if !waitDial(ctx, e.opts.ReconnectMin, wake) {
+				return
+			}
+			continue
+		}
+		pc.run()
+		e.detachConn(pc)
+
+		// On secret rotation re-auth drop, reconnect immediately without backoff.
+		if pc.closedForAuth.Load() {
+			continue
+		}
+		delay := backoffDuration(attempt, e.opts.ReconnectMin, e.opts.ReconnectMax, cryptoRandFloat)
+		attempt++
+		if !waitDial(ctx, delay, wake) {
+			return
+		}
+	}
+}
+
+func waitDial(ctx context.Context, d time.Duration, wake <-chan struct{}) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-wake:
+		return true
+	case <-timer.C:
+		return true
+	}
+}
+
+// backoffDuration computes exponential backoff starting at minD, doubling up to maxD,
+// with ±25% random jitter (specs/008:42).
+func backoffDuration(attempt int, minD, maxD time.Duration, randFloat func() float64) time.Duration {
+	if minD <= 0 {
+		minD = defaultReconnectMin
+	}
+	if maxD < minD {
+		maxD = minD
+	}
+	base := minD
+	for range min(attempt, 16) {
+		if base >= maxD/2 {
+			base = maxD
+			break
+		}
+		base *= 2
+	}
+	if base > maxD {
+		base = maxD
+	}
+	jitter := 0.75 + 0.5*randFloat()
+	d := time.Duration(float64(base) * jitter)
+	if d < minD/2 {
+		d = minD / 2
+	}
+	if d > maxD {
+		d = maxD
+	}
+	return d
+}
+
+// cryptoRandFloat returns a cryptographically random float64 in [0.0, 1.0).
+func cryptoRandFloat() float64 {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	v := binary.BigEndian.Uint64(b[:]) >> 11
+	return float64(v) / (1 << 53)
+}
+
+func resolveAdvertiseAddrs(configured []string, listenAddr string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range configured {
+		a := strings.TrimSpace(raw)
+		if a == "" || seen[a] {
+			continue
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	if len(out) > 0 || listenAddr == "" {
+		return out
+	}
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return []string{listenAddr}
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && !ip.IsUnspecified() {
+		return []string{listenAddr}
+	}
+	if ifAddrs, err := net.InterfaceAddrs(); err == nil {
+		for _, ia := range ifAddrs {
+			ipNet, ok := ia.(*net.IPNet)
+			if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() || !ipNet.IP.IsGlobalUnicast() {
+				continue
+			}
+			a := net.JoinHostPort(ipNet.IP.String(), port)
+			if !seen[a] {
+				seen[a] = true
+				out = append(out, a)
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, net.JoinHostPort("127.0.0.1", port))
+	}
+	return out
+}
+
+func dedupAddrs(in []string, exclude map[string]bool) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range in {
+		a := strings.TrimSpace(raw)
+		if a == "" || seen[a] || exclude[a] {
+			continue
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	return out
+}
+
+func (e *Engine) logInfo(msg string, fields ...ulog.Field) {
+	if e.logger != nil {
+		e.logger.Info(msg, fields...)
+	}
+}
+
+func (e *Engine) logWarn(msg string, fields ...ulog.Field) {
+	if e.logger != nil {
+		e.logger.Warn(msg, fields...)
+	}
+}
+
+func (e *Engine) logError(msg string, fields ...ulog.Field) {
+	if e.logger != nil {
+		e.logger.Error(msg, fields...)
+	}
+}
+
+func (e *Engine) logDebug(msg string, fields ...ulog.Field) {
+	if e.logger != nil {
+		e.logger.Debug(msg, fields...)
+	}
+}
+
+func (e *Engine) logSecurity(level ulog.Level, msg string, fields ...ulog.Field) {
+	if e.logger != nil {
+		e.logger.Security(level, msg, fields...)
+	}
+}
