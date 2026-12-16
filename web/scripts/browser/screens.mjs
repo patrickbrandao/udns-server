@@ -42,7 +42,7 @@ const restricted = {
 const free = [
   /^(udns-server|Zones|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones)$/,
   /^(Records|DNSSEC|History)$/,
-  /^(Load more|Show all \d+|Show it|Only inactive \(\d+\)|Copy .+)$/,
+  /^(Load more|Show all \d+|Show (?:it|them)|Only inactive \(\d+\)|Copy .+)$/,
   /^(Show|Hide) \d+ changes? of .+$/,
   /^(Change password|change it here|New token|Revoke .+)$/,
   // A zone in a list, which always has a dot: a single word may be an action without a rule.

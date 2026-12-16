@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
-import { api, mayBeDone } from "../../api/client";
+import { api, ApiError, mayBeDone } from "../../api/client";
+import { isProblem } from "../../api/problem";
 import type { Denial, Dnssec, DnssecAction, DnssecKey, DsRecord } from "../../api/types";
 import { useResource } from "../../hooks/useResource";
 import { ResourceView } from "../../ui/Async";
@@ -7,7 +8,7 @@ import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { CopyButton } from "../../ui/CopyButton";
-import { Radios, SelectField } from "../../ui/fields";
+import { Checkbox, Radios, SelectField } from "../../ui/fields";
 import { Notice } from "../../ui/Notice";
 import { useNotify } from "../../ui/notifications";
 import { Cell, HeaderCell, Row, Table } from "../../ui/Table";
@@ -67,10 +68,14 @@ export function DnssecPage() {
   const [question, setQuestion] = useState<Question>();
   const [denial, setDenial] = useState<Denial>("nsec3");
   const [dsTtl, setDsTtl] = useState("86400");
+  const [secretMissing, setSecretMissing] = useState(false);
+  const [lostPrivate, setLostPrivate] = useState(false);
 
   const ask = (next: Question) => {
     setDenial(resource.data?.denial === "nsec3" && next.action === "set-denial" ? "nsec" : "nsec3");
     setDsTtl("86400");
+    setSecretMissing(false);
+    setLostPrivate(false);
     setQuestion(next);
   };
 
@@ -125,31 +130,45 @@ export function DnssecPage() {
           {question && (
             <ConfirmDialog
               title={question.title}
-              action={question.button}
+              action={lostPrivate ? "Proceed without the private key" : question.button}
               failure="Could not change DNSSEC"
-              look={question.look}
+              look={lostPrivate ? "danger" : question.look}
               allowed={canAdminister}
               onClose={() => {
                 setQuestion(undefined);
+                setSecretMissing(false);
+                setLostPrivate(false);
               }}
               onRead={() => {
                 resource.reload();
                 reload();
               }}
               onConfirm={async () => {
+                const canRecover =
+                  question.action === "confirm-ds" || question.action === "confirm-ds-removed";
                 let next;
                 try {
                   next = await api.dnssecAction(zone.name, question.action, state.version, {
                     ...(question.asks === "denial" ? { denial } : {}),
                     ...(question.asks === "ds_ttl" ? { ds_ttl: Number(dsTtl) } : {}),
+                    ...(canRecover && lostPrivate ? { lost_private: true } : {}),
                   });
                 } catch (error) {
+                  if (
+                    canRecover &&
+                    error instanceof ApiError &&
+                    isProblem(error.problem, "secret_missing")
+                  ) {
+                    setSecretMissing(true);
+                  }
                   if (mayBeDone(error)) resource.drop();
                   throw error;
                 }
                 resource.replace(next);
                 reload();
                 setQuestion(undefined);
+                setSecretMissing(false);
+                setLostPrivate(false);
                 notify(
                   question.action === "enable" && next.next_step !== "publish_ds"
                     ? "The zone is signed. The DS appears after the waiting period."
@@ -187,6 +206,26 @@ export function DnssecPage() {
                   options={dsTtls}
                   onChange={setDsTtl}
                 />
+              )}
+              {secretMissing && canAdminister && (
+                <div className="stack">
+                  <Notice tone="warning" title="Private key permanently lost?">
+                    <p>
+                      {question.action === "confirm-ds"
+                        ? "Wait if another server still has the key. Only if the private key is permanently lost in every server and the registrar already has the DS shown on this page, you can proceed without waiting for it. Otherwise validating resolvers will refuse the zone."
+                        : "Wait if another server still has the key. Only if the private key is permanently lost in every server and no DS remains at the registrar, you can proceed without waiting for it. Otherwise validating resolvers will refuse the zone."}
+                    </p>
+                  </Notice>
+                  <Checkbox
+                    label={
+                      question.action === "confirm-ds"
+                        ? "The private key is permanently lost in every server, and the DS is already updated at the registrar"
+                        : "The private key is permanently lost in every server, and no DS remains at the registrar"
+                    }
+                    checked={lostPrivate}
+                    onChange={setLostPrivate}
+                  />
+                </div>
               )}
             </ConfirmDialog>
           )}

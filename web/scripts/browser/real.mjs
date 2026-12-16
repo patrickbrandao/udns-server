@@ -37,6 +37,12 @@ const refusals = [
   `412 POST /api/v1/zones/${zone}/batches`,
   `412 POST /api/v1/zones/${zone}/restore`,
   `412 POST /api/v1/zones/${zone}/dnssec/set-denial`,
+  // F3 TSIG keys, Servers and DNSSEC lost_private error flows.
+  `409 POST /api/v1/zones/${zone}/dnssec/confirm-ds-removed`,
+  `422 POST /api/v1/zones/${zone}/tsig-keys`,
+  `409 POST /api/v1/zones/${zone}/tsig-keys`,
+  new RegExp(`^412 DELETE /api/v1/zones/${zone.replaceAll(".", "\\.")}/tsig-keys/[0-9a-f]+$`),
+  "503 GET /api/v1/servers",
   // While the server restarts, and after it, for who had a session.
   "0 GET /api/v1/status",
   "502 GET /api/v1/status",
@@ -57,7 +63,8 @@ const refusals = [
 async function openReal(context, base, path, label) {
   return open(context, base + path, label, (response) => {
     const { pathname } = new URL(response.url());
-    return refusals.includes(`${response.status()} ${response.request().method()} ${pathname}`);
+    const hit = `${response.status()} ${response.request().method()} ${pathname}`;
+    return refusals.some((entry) => (typeof entry === "string" ? entry === hit : entry.test(hit)));
   });
 }
 
@@ -141,13 +148,14 @@ async function elsewhere(base, username, password) {
 /** The limit is of requests in a second, and nobody is as fast as this test. */
 const rest = (page) => page.waitForTimeout(1000);
 
-/** Zones, new zone, reverse zone, settings (delete) and absence of F3/F4 menus. */
+/** Zones, new zone, reverse zone, settings (delete) and F3/F4 menu visibility. */
 async function zonesAndReverse({ page, ask, check, label }) {
-  // F3 and F4 screens must not appear in the main menu of the product build.
-  for (const hidden of ["Servers", "Logs"]) {
-    if (await page.getByRole("link", { name: hidden, exact: true }).isVisible()) {
-      fail(`${label}: main menu shows "${hidden}", whose API is not in F2`);
-    }
+  // F3 "Servers" is shown for administrators; F4 "Logs" stays hidden until F4.
+  if (!(await page.getByRole("link", { name: "Servers", exact: true }).isVisible())) {
+    fail(`${label}: main menu hides "Servers" from administrator`);
+  }
+  if (await page.getByRole("link", { name: "Logs", exact: true }).isVisible()) {
+    fail(`${label}: main menu shows "Logs", whose API is not in F3`);
   }
   await rest(page);
   await page.getByRole("link", { name: "New zone", exact: true }).click();
@@ -158,9 +166,9 @@ async function zonesAndReverse({ page, ask, check, label }) {
   await button(page, "Create zone").click();
   await page.getByRole("heading", { level: 1, name: `${zone} Records`, exact: true }).waitFor();
   await settle(page);
-  // F3 TSIG keys tab must not appear in the product build.
-  if (await page.getByRole("link", { name: "TSIG keys", exact: true }).isVisible()) {
-    fail(`${label}: zone tabs show "TSIG keys", whose API is not in F2`);
+  // F3 TSIG keys tab is shown for administrators and editors.
+  if (!(await page.getByRole("link", { name: "TSIG keys", exact: true }).isVisible())) {
+    fail(`${label}: zone tabs hide "TSIG keys" from administrator`);
   }
   await check(page, "new zone created");
 
@@ -513,6 +521,180 @@ async function dnssecFlow({ page, ask, check, label }) {
   await button(page, "Keep DNSSEC on").click();
   await button(dialogOf(page, "Keep DNSSEC on"), "Keep it on").click();
   await page.getByText("Signed, waiting before showing the DS").waitFor();
+
+  // Disable again and exercise secret_missing -> explicit lost_private: true recovery against real server.
+  await rest(page);
+  await button(page, "Turn DNSSEC off").click();
+  await button(dialogOf(page, "Turn DNSSEC off"), "Start turning off").click();
+  await page.getByText("Turning DNSSEC off").waitFor();
+  let secretIntercepted = false;
+  let sentLostPrivate = false;
+  const interceptSecretMissing = async (route) => {
+    if (!secretIntercepted && route.request().method() === "POST") {
+      secretIntercepted = true;
+      await route.fulfill({
+        status: 409,
+        headers: { "Content-Type": "application/problem+json" },
+        body: JSON.stringify({
+          type: "about:blank",
+          title: "Conflict",
+          status: 409,
+          code: "secret_missing",
+          detail:
+            "The private part of a key of the zone has not arrived from the other servers yet. Wait for it.",
+        }),
+      });
+      return;
+    }
+    if (route.request().method() === "POST") {
+      const payload = JSON.parse(route.request().postData() ?? "{}");
+      sentLostPrivate = payload.lost_private === true;
+    }
+    await route.continue();
+  };
+  await page.route(`**/api/v1/zones/${zone}/dnssec/confirm-ds-removed`, interceptSecretMissing);
+  await button(page, "Confirm that the DS was removed").click();
+  const confirmRemoved = dialogOf(page, "Confirm that the DS was removed");
+  await button(confirmRemoved, "The DS was removed").click();
+  await confirmRemoved.getByText("Private key permanently lost?").waitFor();
+  await check(page, "DNSSEC secret missing recovery");
+  await confirmRemoved
+    .getByLabel(
+      "The private key is permanently lost in every server, and no DS remains at the registrar",
+    )
+    .check();
+  await button(confirmRemoved, "Proceed without the private key").click();
+  await page.unroute(`**/api/v1/zones/${zone}/dnssec/confirm-ds-removed`, interceptSecretMissing);
+  await page.getByText(/The signatures are removed after/).waitFor();
+  if (!sentLostPrivate) fail(`${label}: confirm-ds-removed did not send lost_private: true`);
+  await check(page, "DNSSEC lost_private confirmed");
+}
+
+/** TSIG keys screen against the real server: create, secret dialog, duplicate, 412 conflict, delete. */
+async function tsigKeysFlow({ context, page, check, label, mine, temporary }) {
+  await rest(page);
+  await goTo(page, `/zones/${zone}/tsig-keys`, `${zone} TSIG keys`);
+  await page.getByText("This zone has no TSIG keys.").waitFor();
+
+  // Error flow 1: invalid label (422 invalid_request).
+  await button(page, "New key").click();
+  const form = dialogOf(page, "New TSIG key");
+  await form.getByLabel("Name", { exact: true }).fill("BAD_KEY");
+  await button(form, "Create key").click();
+  await form.locator(".field-error").waitFor();
+  await check(page, "TSIG key invalid name");
+
+  // Main flow: create ACME-only HMAC-SHA-256 key, copy secret once, verify hidden after close.
+  await form.getByLabel("Name", { exact: true }).fill("certbot");
+  await form.getByLabel("At or below the name").fill(`www.${zone}`);
+  await button(form, "Create key").click();
+  const shown = dialogOf(page, `Key certbot.${zone} created`);
+  await shown.waitFor();
+  const secret = await shown.locator(".secret code").innerText();
+  if (secret.length < 20) fail(`${label}: TSIG secret is unexpectedly short`);
+  await button(shown, "Copy secret").click();
+  await page.getByText("Copied: secret.").waitFor();
+  await page.keyboard.press("Escape");
+  if (!(await shown.isVisible())) fail(`${label}: Escape closed the only view of the TSIG secret`);
+  await check(page, "TSIG key shown once");
+  await button(shown, "I have copied it").click();
+  await button(page, "Delete certbot").waitFor();
+  if ((await page.content()).includes(secret)) {
+    fail(`${label}: the TSIG secret stayed in the page after closing`);
+  }
+  await checkKept(context, page, [mine, temporary, secret], label);
+  await check(page, "TSIG key on the list");
+
+  // Error flow 2: duplicate key name (409 name_in_use).
+  await rest(page);
+  await button(page, "New key").click();
+  const second = dialogOf(page, "New TSIG key");
+  await second.getByLabel("Name", { exact: true }).fill("certbot");
+  await button(second, "Create key").click();
+  await second.getByText("This name is already in use.").waitFor();
+  await check(page, "duplicate TSIG key");
+
+  // Create a full-zone HMAC-SHA-512 key.
+  await second.getByLabel("Name", { exact: true }).fill("updater");
+  await second.getByLabel("Algorithm").selectOption("hmac-sha512");
+  await second.getByLabel("Only ACME challenges").uncheck();
+  await button(second, "Create key").click();
+  await button(dialogOf(page, `Key updater.${zone} created`), "I have copied it").click();
+  await button(page, "Delete updater").waitFor();
+
+  // Error flow 3: real 412 version_conflict on DELETE (stale If-Match sent to real server).
+  let staleSent = false;
+  const staleMatch = async (route) => {
+    if (!staleSent && route.request().method() === "DELETE") {
+      staleSent = true;
+      await route.continue({
+        headers: {
+          ...route.request().headers(),
+          "if-match": '"00000000000000000000000000000001"',
+        },
+      });
+      return;
+    }
+    await route.continue();
+  };
+  await page.route(`**/api/v1/zones/${zone}/tsig-keys/*`, staleMatch);
+  await button(page, "Delete updater").click();
+  let confirm = dialogOf(page, "Delete TSIG key");
+  await button(confirm, "Delete key").click();
+  await confirm.getByText("Could not delete the key").waitFor();
+  await confirm.getByText("The key changed after it was read.").waitFor();
+  await check(page, "TSIG key version conflict");
+  await button(confirm, "Cancel").click();
+  await confirm.waitFor({ state: "detached" });
+  await page.unroute(`**/api/v1/zones/${zone}/tsig-keys/*`, staleMatch);
+
+  // Cleanly delete both keys.
+  for (const name of ["updater", "certbot"]) {
+    await button(page, `Delete ${name}`).click();
+    confirm = dialogOf(page, "Delete TSIG key");
+    await button(confirm, "Delete key").click();
+    await page.getByText(`Key ${name} deleted.`).waitFor();
+  }
+  await page.getByText("This zone has no TSIG keys.").waitFor();
+}
+
+/** Servers screen against the real server: navigation, list, reload and error recovery. */
+async function serversFlow({ page, check }) {
+  await rest(page);
+  await page.getByRole("link", { name: "Servers", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Servers", exact: true }).waitFor();
+  await settle(page);
+  await button(page, "Read again").waitFor();
+  await check(page, "servers list");
+
+  // Error flow: API failure on GET /servers and recovery with Try again.
+  let failOnce = true;
+  const failServers = async (route) => {
+    if (failOnce && route.request().method() === "GET") {
+      failOnce = false;
+      await route.fulfill({
+        status: 503,
+        headers: { "Content-Type": "application/problem+json" },
+        body: JSON.stringify({
+          type: "about:blank",
+          title: "Service Unavailable",
+          status: 503,
+          code: "storage_unavailable",
+          detail: "The server could not read its database.",
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  };
+  await page.route("**/api/v1/servers", failServers);
+  await button(page, "Read again").click();
+  await page.getByText("Could not load servers").waitFor();
+  await check(page, "servers load error");
+  await page.unroute("**/api/v1/servers", failServers);
+  await button(page, "Try again").click();
+  await page.getByText("Could not load servers").waitFor({ state: "detached" });
+  await settle(page);
 }
 
 /** History and restoration: invalid dry-run, conflict + compare again, restore and compare with now. */
@@ -806,29 +988,43 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
     }
   };
 
-  // Editor in example.net: can edit records and restore, cannot administer zones/DNSSEC/users.
+  // Editor in example.net: can edit records, restore and manage TSIG keys; cannot administer zones/DNSSEC/users/servers.
   await rest(page);
   await goTo(page, "/zones", "Zones");
   await mustHide("editor on /zones", [/^(Accounts|Servers|Logs|New zone|New reverse zone)$/]);
   await goTo(page, `/zones/${zone}`, `${zone} Records`);
-  await mustHide("editor on records", [/^(Settings|TSIG keys)$/]);
+  await mustHide("editor on records", [/^Settings$/]);
+  if (!(await page.getByRole("link", { name: "TSIG keys", exact: true }).isVisible())) {
+    fail(`${label} (editor on records): missing TSIG keys tab`);
+  }
   if (!(await button(page, "Add record set").isVisible())) {
     fail(`${label} (editor on records): missing Add record set`);
   }
+  await goTo(page, `/zones/${zone}/tsig-keys`, `${zone} TSIG keys`);
+  if (!(await button(page, "New key").isVisible())) {
+    fail(`${label} (editor on TSIG keys): missing New key`);
+  }
   await goTo(page, `/zones/${zone}/dnssec`, `${zone} DNSSEC`);
   await mustHide("editor on DNSSEC", [
-    /^(Turn DNSSEC|Confirm |Change the |Cancel the key|Keep DNSSEC|Settings|TSIG keys)/,
+    /^(Turn DNSSEC|Confirm |Change the |Cancel the key|Keep DNSSEC|Settings)/,
   ]);
   await check(page, "editor on DNSSEC");
   await goTo(page, `/zones/${zone}/history`, `${zone} History`);
   if ((await page.getByRole("button", { name: /^Undo this batch/ }).count()) === 0) {
     fail(`${label} (editor on history): missing Undo this batch`);
   }
-  for (const denied of ["/users", "/zones/new", "/zones/new-reverse", `/zones/${zone}/settings`]) {
+  for (const denied of [
+    "/users",
+    "/servers",
+    "/logs",
+    "/zones/new",
+    "/zones/new-reverse",
+    `/zones/${zone}/settings`,
+  ]) {
     await goTo(page, denied, "Page not found");
   }
 
-  // Viewer in example.net: read-only everywhere, no edit/restore/admin actions.
+  // Viewer in example.net: read-only everywhere, no edit/restore/TSIG/admin actions.
   await rest(page);
   await ask("PUT", path, { role: "viewer" }, await version());
   await goTo(page, "/zones", "Zones");
@@ -844,7 +1040,9 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
   await goTo(page, `/zones/${zone}/history`, `${zone} History`);
   await mustHide("viewer on history", [/^(Undo this batch|Compare with now|Restore )/]);
   await check(page, "viewer on history");
-  await goTo(page, `/zones/${zone}/settings`, "Page not found");
+  for (const denied of [`/zones/${zone}/tsig-keys`, `/zones/${zone}/settings`, "/servers"]) {
+    await goTo(page, denied, "Page not found");
+  }
 
   // Viewer token creation only offers the viewer role.
   await goTo(page, "/account", "Your account");
@@ -1029,6 +1227,8 @@ export async function realFlow(browser, prepared, theme, width) {
     await oneSaveAfterAnother(admin);
     await savedWithoutSession(admin);
     await dnssecFlow(admin);
+    await tsigKeysFlow(admin);
+    await serversFlow(admin);
     await historyAndRestore(admin);
     other.page = await newcomer(other);
     await roleMatrixReal(other, admin);

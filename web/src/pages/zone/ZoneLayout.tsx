@@ -22,11 +22,11 @@ import { zonePath } from "./path";
 import { DraftList } from "./ReviewDialog";
 
 const sections = [
-  { path: "", label: "Records", access: "zone-viewer", future: false },
-  { path: "dnssec", label: "DNSSEC", access: "zone-viewer", future: false },
-  { path: "history", label: "History", access: "zone-viewer", future: false },
-  { path: "tsig-keys", label: "TSIG keys", access: "zone-editor", future: true },
-  { path: "settings", label: "Settings", access: "zone-administrator", future: false },
+  { path: "", label: "Records", access: "zone-viewer" },
+  { path: "dnssec", label: "DNSSEC", access: "zone-viewer" },
+  { path: "history", label: "History", access: "zone-viewer" },
+  { path: "tsig-keys", label: "TSIG keys", access: "zone-editor" },
+  { path: "settings", label: "Settings", access: "zone-administrator" },
 ] as const;
 
 /** Heading, sections and notices shared by every page of a zone. */
@@ -130,9 +130,7 @@ function ZoneFrame({ name }: { name: string }) {
   }
   // Until the role is known, a section that not every role sees is not announced.
   const label = role === undefined && access !== "zone-viewer" ? "" : section.label;
-  const visible = sections.filter(
-    (s) => (!s.future || future) && roleMayOpen(s.access, role ?? "viewer"),
-  );
+  const visible = sections.filter((s) => roleMayOpen(s.access, role ?? "viewer"));
   return (
     <Page
       title={label === "" ? plain(name) : `${plain(name)} ${label}`}
@@ -209,9 +207,13 @@ function ZoneFrame({ name }: { name: string }) {
                   {zone.stale_challenges.length === 1
                     ? "One TXT record"
                     : `${String(zone.stale_challenges.length)} TXT records`}{" "}
-                  in <code>_acme-challenge</code> is older than 24 hours. Delete it if the client
-                  that created it has finished.{" "}
-                  <Link to={`${base}?name=_acme-challenge&type=TXT`}>Show it</Link>
+                  in <code>_acme-challenge</code>{" "}
+                  {zone.stale_challenges.length === 1
+                    ? "is older than 24 hours. Delete it if the client that created it has finished."
+                    : "are older than 24 hours. Delete them if the clients that created them have finished."}{" "}
+                  <Link to={`${base}?name=_acme-challenge&type=TXT`}>
+                    {zone.stale_challenges.length === 1 ? "Show it" : "Show them"}
+                  </Link>
                 </p>
               </Notice>
             )}

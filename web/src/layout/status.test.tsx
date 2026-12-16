@@ -1,9 +1,12 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 import * as transportModule from "../api/transport";
+import { ExtrasContext } from "../layout/extras";
 import { scenario } from "../mock/scenario";
 import { api } from "../api/client";
 import { simulatedPassword } from "../mock/state";
+import { routes } from "../routes";
 import { renderAs } from "../test/render";
 
 /** Makes only the route of the server state answer this. */
@@ -227,5 +230,49 @@ describe("state of the server", () => {
     await user.click(notice);
     expect(details?.open).toBe(true);
     expect(details?.textContent).toContain("It still answers queries");
+  });
+
+  it("links administrators to Servers in the product build while hiding Logs links", async () => {
+    scenario.set({ server: "isolated" });
+    await turnOn("query log", "debug");
+    const router = createMemoryRouter(routes, { initialEntries: ["/zones"] });
+    render(
+      <ExtrasContext value={{}}>
+        <RouterProvider router={router} />
+      </ExtrasContext>,
+    );
+    const region = within(await screen.findByRole("status", { name: "Server state" }));
+    await region.findByText(/ns1 is isolated/);
+    const serversLink = region.getByRole("link", { name: "See the servers", hidden: true });
+    expect(serversLink.getAttribute("href")).toBe("/servers");
+    expect(
+      region.queryByRole("link", { name: /Change (query logging|debug mode)/, hidden: true }),
+    ).toBeNull();
+  });
+
+  it("uses singular phrasing for one peer when isolated and for one missing secret", async () => {
+    const { transport } = transportModule;
+    await api.login("admin", simulatedPassword);
+    const base = (await (await transport("/api/v1/status", { method: "GET" })).json()) as Record<
+      string,
+      unknown
+    >;
+    const answer = Response.json({
+      ...base,
+      state: "isolated",
+      peers_total: 1,
+      peers_connected: 0,
+      missing_secrets: 1,
+      warnings: [],
+    });
+    answerStatus(() => answer.clone());
+    const { user } = await renderAs("admin", "/zones");
+    expect(
+      await screen.findByText(/ns1 is isolated: it does not reach the other server\./),
+    ).toBeDefined();
+    await user.click(await screen.findByText("1 warning for administrators."));
+    expect(
+      screen.getByText(/^The secret part of 1 item has not arrived from the other servers yet\./),
+    ).toBeDefined();
   });
 });

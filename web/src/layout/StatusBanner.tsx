@@ -26,11 +26,14 @@ function describe(status: Status): Description | undefined {
   switch (state) {
     case "isolated":
       return {
-        problem: (
-          <>
-            {server} is isolated: it reaches none of the other {peers_total} servers.
-          </>
-        ),
+        problem:
+          peers_total === 1 ? (
+            <>{server} is isolated: it does not reach the other server.</>
+          ) : (
+            <>
+              {server} is isolated: it reaches none of the other {peers_total} servers.
+            </>
+          ),
         brief: <>{server} is isolated.</>,
         detail:
           "It still answers queries and accepts changes, which reach the others when the connection returns.",
@@ -297,7 +300,7 @@ export function StatusBanner() {
         >
           <p className="status-detail">
             {found.detail} Since <Time value={status.since} />.
-            {administrator && future && (
+            {administrator && (
               <>
                 {" "}
                 <Link to="/servers">See the servers</Link>

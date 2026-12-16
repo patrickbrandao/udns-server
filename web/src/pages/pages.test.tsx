@@ -1002,10 +1002,15 @@ describe("an action that does not work", () => {
 });
 
 describe("servers", () => {
-  it("retires a server only after its name is typed", async () => {
+  it("retires a server only after its name is typed, and advises rotating the group secret", async () => {
     const { user } = await renderAs("admin", "/servers");
+    await screen.findByText(/As seen by/);
+    // The answering server (self: true) must never offer a Retire button.
+    expect(screen.queryByRole("button", { name: /Retire ns1/ })).toBeNull();
     await user.click(await button("Retire ns4-old"));
     const dialog = await inDialog();
+    expect(dialog.getByText("It still knows the secret of the group")).toBeDefined();
+    expect(dialog.getByText("udns-server group secret")).toBeDefined();
     await user.type(dialog.getByRole("textbox"), "ns4");
     await user.click(dialog.getByRole("button", { name: "Retire server" }));
     expect(dialog.getByText("Type ns4-old exactly to continue.")).toBeDefined();
@@ -1014,6 +1019,109 @@ describe("servers", () => {
     await waitFor(() => {
       expect(screen.queryByText("ns4-old")).toBeNull();
     });
+  });
+
+  it("handles 412 version_conflict and 409 own_server when retiring a server", async () => {
+    const { user } = await renderAs("admin", "/servers");
+    await button("Retire ns4-old");
+    const { transport } = transportModule;
+    let deletes = 0;
+    let reloads = 0;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (path === "/api/v1/servers" && (init.method ?? "GET") === "GET") {
+        reloads += 1;
+        return transport(path, init);
+      }
+      if (init.method === "DELETE" && path.startsWith("/api/v1/servers/")) {
+        deletes += 1;
+        if (deletes === 1) {
+          const list = (await (await transport("/api/v1/servers", { method: "GET" })).json()) as {
+            items: Record<string, unknown>[];
+          };
+          const current = list.items.find((s) => s.name === "ns4-old");
+          return Response.json(
+            {
+              type: "about:blank",
+              title: "Precondition Failed",
+              status: 412,
+              code: "version_conflict",
+              detail: "The server changed after it was read.",
+              current,
+            },
+            { status: 412, headers: { "Content-Type": "application/problem+json" } },
+          );
+        }
+        return Response.json(
+          {
+            type: "about:blank",
+            title: "Conflict",
+            status: 409,
+            code: "own_server",
+            detail: "A server does not remove itself. Use another one.",
+          },
+          { status: 409, headers: { "Content-Type": "application/problem+json" } },
+        );
+      }
+      return transport(path, init);
+    });
+
+    // 412 version_conflict shows stale guidance and reloads the list on close.
+    await user.click(await button("Retire ns4-old"));
+    let dialog = await inDialog();
+    await paste(user, dialog.getByRole("textbox"), "ns4-old");
+    await user.click(dialog.getByRole("button", { name: "Retire server" }));
+    await dialog.findByText("The server changed after it was read.");
+    expect(dialog.getByText("Close this to see what is there now.")).toBeDefined();
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(reloads).toBe(1);
+    });
+
+    // 409 own_server displays the conflict detail cleanly and reloads on close.
+    await user.click(await button("Retire ns4-old"));
+    dialog = await inDialog();
+    await paste(user, dialog.getByRole("textbox"), "ns4-old");
+    await user.click(dialog.getByRole("button", { name: "Retire server" }));
+    await dialog.findByText("A server does not remove itself. Use another one.");
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(reloads).toBe(2);
+    });
+  });
+
+  it("shows fallbacks when a server has no addresses or software version", async () => {
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation((path, init) =>
+      path === "/api/v1/servers" && (init.method ?? "GET") === "GET"
+        ? Promise.resolve(
+            Response.json({
+              items: [
+                {
+                  id: "0000000000000001",
+                  name: "ns-solo",
+                  self: true,
+                  state: "synchronized",
+                  addresses: [],
+                  software: "",
+                  connected: true,
+                  since: "2026-12-13T10:00:00Z",
+                  last_confirmed_at: null,
+                  pending_batches: 0,
+                  lag_ms: null,
+                  warnings: [],
+                  version: "019c14182c00000000a1b2c3d4e5f607",
+                },
+              ],
+              next_cursor: null,
+            }),
+          )
+        : transport(path, init),
+    );
+    await renderAs("admin", "/servers");
+    await screen.findByText("ns-solo");
+    expect(screen.getByText("None")).toBeDefined();
+    expect(screen.getByText("Unknown")).toBeDefined();
+    expect(screen.queryByRole("button", { name: /Retire/ })).toBeNull();
   });
 
   it.each([

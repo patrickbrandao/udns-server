@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Outlet, Route, Routes } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
@@ -1412,6 +1412,114 @@ describe("DNSSEC", () => {
     await screen.findByText("Signed, and the DS is confirmed");
     expect(screen.queryByRole("button", { name: /^(Turn|Change|Confirm|Cancel)/ })).toBeNull();
   });
+
+  const secretMissingProblem = () =>
+    Response.json(
+      {
+        type: "about:blank",
+        title: "Conflict",
+        status: 409,
+        code: "secret_missing",
+        detail:
+          "The private part of a key of the zone has not arrived from the other servers yet. Wait for it.",
+      },
+      { status: 409, headers: { "Content-Type": "application/problem+json" } },
+    );
+
+  it.each([
+    [
+      "confirm-ds (awaiting_ds)",
+      "/zones/example.org/dnssec",
+      "Confirm the DS",
+      "The DS is published",
+      "confirm-ds",
+      "The private key is permanently lost in every server, and the DS is already updated at the registrar",
+      { lost_private: true },
+      "Signed, and the DS is confirmed",
+    ],
+    [
+      "confirm-ds-removed (disabling)",
+      "/zones/old.example.org/dnssec",
+      "Confirm that the DS was removed",
+      "The DS was removed",
+      "confirm-ds-removed",
+      "The private key is permanently lost in every server, and no DS remains at the registrar",
+      { ds_ttl: 86400, lost_private: true },
+      "The signatures are removed after",
+    ],
+  ] as const)(
+    "offers explicit lost_private recovery when %s fails with secret_missing",
+    async (_label, path, opener, submit, action, checkboxLabel, expectedBody, doneText) => {
+      const { user } = await renderAs("admin", path);
+      await button(opener);
+      const { transport } = transportModule;
+      const sent: Record<string, unknown>[] = [];
+      vi.spyOn(transportModule, "transport").mockImplementation(async (url, init) => {
+        if (url.endsWith(`/dnssec/${action}`) && init.method === "POST") {
+          const body = JSON.parse(init.body as string) as Record<string, unknown>;
+          sent.push(body);
+          if (body.lost_private !== true) return secretMissingProblem();
+        }
+        return transport(url, init);
+      });
+
+      await user.click(await button(opener));
+      const dialog = await inDialog(opener);
+      expect(dialog.queryByText("Private key permanently lost?")).toBeNull();
+
+      // First attempt without lost_private returns secret_missing and reveals explicit confirmation.
+      await user.click(dialog.getByRole("button", { name: submit }));
+      await dialog.findByText("Private key permanently lost?");
+      expect(dialog.getByText(/private part of a key of the zone has not arrived/i)).toBeDefined();
+      expect(await seriousViolations(screen.getByRole("dialog"))).toEqual([]);
+
+      // Retrying without checking the confirmation still omits lost_private.
+      await user.click(dialog.getByRole("button", { name: submit }));
+      await waitFor(() => {
+        expect(sent).toHaveLength(2);
+      });
+      expect(sent[1]?.lost_private).toBeUndefined();
+
+      // Checking the confirmation switches the button to danger and sends lost_private: true.
+      await user.click(dialog.getByLabelText(checkboxLabel));
+      const proceed = dialog.getByRole("button", { name: "Proceed without the private key" });
+      expect(proceed.classList.contains("button-danger")).toBe(true);
+      await user.click(proceed);
+      expect(await screen.findByText(doneText, { exact: false })).toBeDefined();
+      expect(sent[2]).toEqual(expectedBody);
+    },
+  );
+
+  it("resets lost_private recovery when closing the dialog, and never offers it on other actions", async () => {
+    const { user } = await renderAs("admin", "/zones/example.org/dnssec");
+    await button("Confirm the DS");
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation((url, init) => {
+      if (init.method === "POST" && url.includes("/dnssec/")) {
+        return Promise.resolve(secretMissingProblem());
+      }
+      return transport(url, init);
+    });
+
+    await user.click(await button("Confirm the DS"));
+    let dialog = await inDialog("Confirm the DS");
+    await user.click(dialog.getByRole("button", { name: "The DS is published" }));
+    await dialog.findByText("Private key permanently lost?");
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+
+    // Reopening starts clean without the recovery prompt.
+    await user.click(await button("Confirm the DS"));
+    dialog = await inDialog("Confirm the DS");
+    expect(dialog.queryByText("Private key permanently lost?")).toBeNull();
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+
+    // An action that does not accept lost_private (disable) never offers recovery on secret_missing.
+    await user.click(await button("Turn DNSSEC off"));
+    dialog = await inDialog("Turn DNSSEC off");
+    await user.click(dialog.getByRole("button", { name: "Start turning off" }));
+    await dialog.findByText(/private part of a key of the zone has not arrived/i);
+    expect(dialog.queryByText("Private key permanently lost?")).toBeNull();
+  });
 });
 
 describe("history", () => {
@@ -1735,6 +1843,118 @@ describe("TSIG keys", () => {
     await user.click(await button("Delete web2"));
     await user.click((await inDialog()).getByRole("button", { name: "Delete key" }));
     expect(await screen.findByText("Key web2 deleted.")).toBeDefined();
+  });
+
+  it("warns about stale _acme-challenge records older than 24 hours and links to filter them", async () => {
+    const first = await renderAs("editor", "/zones/example.net");
+    await screen.findByText("ACME challenges left behind");
+    expect(screen.getByText(/One TXT record in/)).toBeDefined();
+    expect(screen.getByText(/is older than 24 hours\. Delete it/)).toBeDefined();
+    expect(await seriousViolations(first.container)).toEqual([]);
+    await first.user.click(screen.getByRole("link", { name: "Show it" }));
+    await waitFor(() => {
+      expect(first.router.state.location.search).toBe("?name=_acme-challenge&type=TXT");
+    });
+    await first.user.click(screen.getByRole("link", { name: "TSIG keys" }));
+    await screen.findByRole("heading", { level: 1, name: "example.net TSIG keys" });
+    expect(screen.queryByText("ACME challenges left behind")).toBeNull();
+    first.unmount();
+
+    // Plural wording when more than one stale challenge exists.
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (path !== "/api/v1/zones/example.net" || (init.method ?? "GET") !== "GET") return response;
+      const body = (await response.json()) as Record<string, unknown>;
+      return Response.json(
+        {
+          ...body,
+          stale_challenges: ["_acme-challenge", "_acme-challenge.www"],
+        },
+        { status: response.status, headers: response.headers },
+      );
+    });
+    await renderAs("editor", "/zones/example.net");
+    await screen.findByText("ACME challenges left behind");
+    expect(screen.getByText(/2 TXT records in/)).toBeDefined();
+    expect(screen.getByText(/are older than 24 hours\. Delete them/)).toBeDefined();
+    expect(screen.getByRole("link", { name: "Show them" }).getAttribute("href")).toBe(
+      "/zones/example.net?name=_acme-challenge&type=TXT",
+    );
+  });
+
+  it("creates a key with full options, handles 409/412 errors and reloads on conflict", async () => {
+    vi.stubEnv("TZ", "Asia/Tokyo");
+    const { user } = await renderAs("editor", "/zones/example.net/tsig-keys");
+    await button("New key");
+    const { transport } = transportModule;
+    const createdPayloads: unknown[] = [];
+    let failDeleteConflict = true;
+    let reloads = 0;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      if (path === "/api/v1/zones/example.net/tsig-keys" && (init.method ?? "GET") === "GET") {
+        reloads += 1;
+        return transport(path, init);
+      }
+      if (path === "/api/v1/zones/example.net/tsig-keys" && init.method === "POST") {
+        createdPayloads.push(JSON.parse(init.body as string));
+        return transport(path, init);
+      }
+      if (
+        failDeleteConflict &&
+        init.method === "DELETE" &&
+        path.startsWith("/api/v1/zones/example.net/tsig-keys/")
+      ) {
+        failDeleteConflict = false;
+        const list = (await (
+          await transport("/api/v1/zones/example.net/tsig-keys", { method: "GET" })
+        ).json()) as { items: Record<string, unknown>[] };
+        return Response.json(
+          {
+            type: "about:blank",
+            title: "Precondition Failed",
+            status: 412,
+            code: "version_conflict",
+            detail: "The key changed after it was read.",
+            current: list.items[0],
+          },
+          { status: 412, headers: { "Content-Type": "application/problem+json" } },
+        );
+      }
+      return transport(path, init);
+    });
+
+    await user.click(await button("New key"));
+    const form = await inDialog("New TSIG key");
+    await paste(user, form.getByLabelText("Name"), "full-zone");
+    await user.selectOptions(form.getByLabelText("Algorithm"), "hmac-sha512");
+    await user.click(form.getByLabelText("Only ACME challenges"));
+    expect(form.queryByLabelText("At or below the name")).toBeNull();
+    fireEvent.change(form.getByLabelText("Expires"), { target: { value: "2031-02-03" } });
+    await user.click(form.getByRole("button", { name: "Create key" }));
+    const secret = await inDialog("Key full-zone.example.net created");
+    await user.click(secret.getByRole("button", { name: "I have copied it" }));
+    expect(createdPayloads).toEqual([
+      {
+        name: "full-zone",
+        algorithm: "hmac-sha512",
+        acme_only: false,
+        acme_name: null,
+        expires_at: "2031-02-03T14:59:59.000Z",
+      },
+    ]);
+
+    // 412 version_conflict on DELETE shows stale message and reloads the list on close.
+    const reloadsBefore = reloads;
+    await user.click(await button("Delete full-zone"));
+    const confirm = await inDialog("Delete TSIG key");
+    await user.click(confirm.getByRole("button", { name: "Delete key" }));
+    await confirm.findByText("The key changed after it was read.");
+    expect(confirm.getByText("Close this to see what is there now.")).toBeDefined();
+    await user.click(confirm.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(reloads).toBeGreaterThan(reloadsBefore);
+    });
   });
 
   it("does not offer New key when the keys list failed to load", async () => {

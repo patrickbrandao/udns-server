@@ -62,8 +62,12 @@ export function ServersPage() {
                 <dl className="pairs">
                   <div>
                     <dt>Addresses</dt>
-                    <dd className="code">
-                      <DataList values={server.addresses} />
+                    <dd className={server.addresses.length === 0 ? undefined : "code"}>
+                      {server.addresses.length === 0 ? (
+                        "None"
+                      ) : (
+                        <DataList values={server.addresses} />
+                      )}
                     </dd>
                   </div>
                   {!server.self && (
@@ -100,7 +104,7 @@ export function ServersPage() {
                   <div>
                     <dt>Version</dt>
                     <dd>
-                      <Data value={server.software} />
+                      {plain(server.software) === "" ? "Unknown" : <Data value={server.software} />}
                     </dd>
                   </div>
                   <div>
