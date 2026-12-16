@@ -691,8 +691,10 @@ func (r *run) buildImage(t *testing.T) {
 		time.Since(start).Round(time.Second), r.arch)
 
 	r.probe = filepath.Join(r.shared, "probe")
+	// Without -buildvcs=false, the go command asks Git about the main package and fails in
+	// containers where Git rejects the ownership of the mounted repository.
 	build := r.cmd([]string{"CGO_ENABLED=0", "GOOS=linux", "GOARCH=" + r.arch}, nil,
-		"go", "build", "-trimpath", "-o", r.probe, "./test/containers/probe")
+		"go", "build", "-trimpath", "-buildvcs=false", "-o", r.probe, "./test/containers/probe")
 	if build.err != nil {
 		t.Fatal(build.err)
 	}
