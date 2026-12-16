@@ -140,17 +140,192 @@ far dns_update 0000000000000007: (created www A ->[192.0.2.7] false)
 	for i := range 40 {
 		x.put("example.com", "big", "TXT", fmt.Sprintf(`"%02d"`, i)+strings.Repeat(` "`+strings.Repeat("x", 255)+`"`, 120))
 	}
-	n, pages := 0, 0
+	seen, pages := map[string]bool{}, 0
 	for next := ""; ; {
 		got := list("?name=big&limit=1000" + next)
-		n, pages = n+len(got.items()), pages+1
+		items := got.items()
+		if len(items) == 0 {
+			t.Fatalf("empty page %d with next_cursor %v", pages+1, got.body["next_cursor"])
+		}
+		for _, item := range items {
+			id := fmt.Sprint(item["id"])
+			if seen[id] {
+				t.Fatalf("duplicate batch %s on page %d", id, pages+1)
+			}
+			seen[id] = true
+		}
+		pages++
 		if got.body["next_cursor"] == nil {
 			break
 		}
 		next = got.after(next)
 	}
-	if n != 40 || pages < 3 || pages > 5 {
-		t.Errorf("%d large batches in %d pages", n, pages)
+	if len(seen) != 40 || pages < 10 || pages > 20 {
+		t.Errorf("%d large batches in %d pages", len(seen), pages)
+	}
+}
+
+// TestHistoryLargeBatches checks pagination over maximum-size (1,000-set) batches, single oversized batches,
+// small batches filling limit, filters, and late invisible batches of a recreated zone.
+func TestHistoryLargeBatches(t *testing.T) {
+	x := newTester(t)
+	x.addZone("example.com")
+	admin := x.signedIn("admin", true, false)
+	zone := mustName("example.com")
+	createID := x.zone("example.com").Version.String()
+
+	commitBatch := func(prefix string, count int, typ dns.Type, rdata string) string {
+		t.Helper()
+		items := make([]store.EditItem, count)
+		for i := range count {
+			name := must[dns.Name](t)(dns.ParseRelativeName(fmt.Sprintf("%s%04d", prefix, i), zone))
+			set := must[dns.RRset](t)(dns.ParseRRset(name, typ, 300, []string{rdata}, zone))
+			items[i] = store.EditItem{Key: store.RRsetKey(zone, name, typ), Value: store.Value{RRset: &set}}
+		}
+		res := must[store.Result](t)(x.store.Store.Commit(t.Context(), x.Auth.Operator().Edit(items...)))
+		return res.Version.String()
+	}
+
+	collect := func(session, query string) (ids []string, changeCounts []int, pageSizes []int) {
+		t.Helper()
+		seen := map[string]bool{}
+		for next := ""; ; {
+			got := x.do(call{method: get, path: "/zones/example.com/history" + query + next, session: session}).want(200, "")
+			items := got.items()
+			pageSizes = append(pageSizes, len(items))
+			if len(items) == 0 && got.body["next_cursor"] != nil {
+				t.Fatalf("%s: empty page with non-null next_cursor", query)
+			}
+			for _, item := range items {
+				id := fmt.Sprint(item["id"])
+				if seen[id] {
+					t.Fatalf("%s: duplicate batch %s", query, id)
+				}
+				seen[id] = true
+				ids = append(ids, id)
+				changeCounts = append(changeCounts, len(arrayOf(item["changes"])))
+			}
+			if got.body["next_cursor"] == nil {
+				break
+			}
+			next = got.after(next)
+			if len(pageSizes) > 100 {
+				t.Fatalf("%s: pagination did not terminate", query)
+			}
+		}
+		return ids, changeCounts, pageSizes
+	}
+
+	// 1. A single maximum batch of 1,000 sets with large TXT values is always returned whole without looping.
+	bigTXT := `"` + strings.Repeat("a", 200) + `"`
+	txtBatch := commitBatch("txt", store.MaxBatchItems, dns.TypeTXT, bigTXT)
+	ids, counts, pages := collect(admin, "?type=TXT&limit=20")
+	if len(ids) != 1 || ids[0] != txtBatch || counts[0] != store.MaxBatchItems || len(pages) != 1 {
+		t.Fatalf("single max TXT batch: ids=%v counts=%v pages=%v", ids, counts, pages)
+	}
+	ids, counts, pages = collect(admin, "?limit=20")
+	if len(ids) != 2 || ids[0] != txtBatch || ids[1] != createID || counts[0] != store.MaxBatchItems || len(pages) != 2 {
+		t.Fatalf("single max TXT batch + create: ids=%v counts=%v pages=%v", ids, counts, pages)
+	}
+
+	// 2. Multiple batches of 1,000 A sets paginate completely via next_cursor with no skips or duplicates.
+	var wantA []string
+	for b := range 3 {
+		id := commitBatch(fmt.Sprintf("h%d-", b), store.MaxBatchItems, dns.TypeA, "192.0.2.1")
+		wantA = append([]string{id}, wantA...)
+	}
+	ids, counts, pages = collect(admin, "?type=A&limit=20")
+	if fmt.Sprint(ids) != fmt.Sprint(wantA) || len(pages) != 3 {
+		t.Fatalf("3 max A batches (type=A): ids=%v want=%v pages=%v", ids, wantA, pages)
+	}
+	for i, c := range counts {
+		if c != store.MaxBatchItems {
+			t.Errorf("batch %d had %d changes, want %d", i, c, store.MaxBatchItems)
+		}
+	}
+	wantAll := append(append([]string{}, wantA...), txtBatch, createID)
+	ids, _, pages = collect(admin, "?limit=20")
+	if fmt.Sprint(ids) != fmt.Sprint(wantAll) || len(pages) != 5 {
+		t.Fatalf("all large batches: ids=%v want=%v pages=%v", ids, wantAll, pages)
+	}
+	// Name filter hits just one change in one page.
+	ids, counts, pages = collect(admin, "?name=h1-0500&limit=20")
+	if len(ids) != 1 || ids[0] != wantA[1] || counts[0] != 1 || len(pages) != 1 {
+		t.Fatalf("name filter: ids=%v counts=%v pages=%v", ids, counts, pages)
+	}
+
+	// 3. Small batches still fill a page up to limit, and continue seamlessly into the large batches below.
+	var wantSmall []string
+	for i := range 25 {
+		wantSmall = append([]string{x.put("example.com", fmt.Sprintf("s%02d", i), "A", "192.0.2.9").String()}, wantSmall...)
+	}
+	wantCombined := append(append([]string{}, wantSmall...), wantAll...)
+	ids, _, pages = collect(admin, "?limit=20")
+	if fmt.Sprint(ids) != fmt.Sprint(wantCombined) {
+		t.Fatalf("small + large batches: got %d ids, want %d", len(ids), len(wantCombined))
+	}
+	if len(pages) < 2 || pages[0] != 20 {
+		t.Fatalf("small batches did not fill limit=20 on first page: pages=%v", pages)
+	}
+
+	// 4. Recreated zone with a 1,000-set batch and late invisible batches of the old zone for an editor.
+	x.addZone("recreated.example")
+	rzone := mustName("recreated.example")
+	editor := x.signedIn("editor", false, false)
+	oldFloor := x.zone("recreated.example").Version
+	x.do(call{method: del, path: "/zones/recreated.example", session: admin, ifMatch: oldFloor.String()}).want(204, "")
+	x.addZone("recreated.example")
+	x.permit("editor", "recreated.example", auth.Editor)
+	newFloor := x.zone("recreated.example").Version
+
+	// Late invisible batch of the old zone, then a 1,000-set batch on the new zone, then another late invisible batch.
+	late := func(seq uint64, label string) {
+		t.Helper()
+		at := x.zone("recreated.example").Newest
+		at.Time, at.Server = at.Time+seq, 7
+		name := must[dns.Name](t)(dns.ParseRelativeName(label, rzone))
+		set := must[dns.RRset](t)(dns.ParseRRset(name, dns.TypeTXT, 60, []string{`"late"`}, rzone))
+		must[store.Result](t)(x.store.Apply(t.Context(), store.Batch{
+			BatchInfo: store.BatchInfo{Origin: 7, Seq: seq, Version: at, Author: "far", Source: store.SourceAPI,
+				Time: time.UnixMilli(int64(at.Time)).UTC()}, //nolint:gosec // G115: it is now
+			Changes: []store.Change{{Key: store.RRsetKey(rzone, name, dns.TypeTXT), Op: store.OpPut, Value: store.Value{RRset: &set}, Created: store.Creations{Zone: oldFloor}}},
+		}))
+	}
+	late(1, "late1")
+	items := make([]store.EditItem, store.MaxBatchItems)
+	for i := range items {
+		name := must[dns.Name](t)(dns.ParseRelativeName(fmt.Sprintf("r%04d", i), rzone))
+		set := must[dns.RRset](t)(dns.ParseRRset(name, dns.TypeA, 300, []string{"192.0.2.5"}, rzone))
+		items[i] = store.EditItem{Key: store.RRsetKey(rzone, name, dns.TypeA), Value: store.Value{RRset: &set}}
+	}
+	bigNew := must[store.Result](t)(x.store.Store.Commit(t.Context(), x.Auth.Operator().Edit(items...))).Version.String()
+	late(2, "late2")
+
+	var gotRecreated []string
+	var recreatedPages []int
+	for next := ""; ; {
+		got := x.do(call{method: get, path: "/zones/recreated.example/history?limit=20" + next, session: editor}).want(200, "")
+		batchItems := got.items()
+		recreatedPages = append(recreatedPages, len(batchItems))
+		if len(batchItems) == 0 && got.body["next_cursor"] != nil {
+			t.Fatal("recreated zone: empty page with non-null next_cursor")
+		}
+		for _, item := range batchItems {
+			gotRecreated = append(gotRecreated, fmt.Sprint(item["id"]))
+		}
+		if got.body["next_cursor"] == nil {
+			break
+		}
+		next = got.after(next)
+	}
+	wantRecreated := []string{bigNew, newFloor.String()}
+	if fmt.Sprint(gotRecreated) != fmt.Sprint(wantRecreated) || len(recreatedPages) != 2 {
+		t.Fatalf("recreated zone for editor: got=%v want=%v pages=%v", gotRecreated, wantRecreated, recreatedPages)
+	}
+	// With type=A filter, the only visible batch is bigNew (after late1, before late2 and pre-floor): next_cursor must be null.
+	onlyA := x.do(call{method: get, path: "/zones/recreated.example/history?type=A&limit=20", session: editor}).want(200, "")
+	if len(onlyA.items()) != 1 || fmt.Sprint(onlyA.items()[0]["id"]) != bigNew || onlyA.body["next_cursor"] != nil {
+		t.Fatalf("recreated zone type=A for editor: items=%d next=%v", len(onlyA.items()), onlyA.body["next_cursor"])
 	}
 }
 

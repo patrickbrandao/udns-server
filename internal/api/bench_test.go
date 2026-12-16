@@ -51,7 +51,7 @@ func BenchmarkLargeZone(b *testing.B) {
 	x, session := largeZone(b)
 	for _, path := range []string{"/zones", "/zones/example.com", "/zones/example.com/rrsets", "/zones/example.com/rrsets?limit=1000",
 		"/zones/example.com/rrsets?search=nothing", "/zones/example.com/rrsets?search=99", "/zones/example.com/rrsets/host25000/A",
-		"/zones/example.com/history?limit=1", "/zones/example.com/history?name=host25000"} {
+		"/zones/example.com/history?limit=1", "/zones/example.com/history?limit=20", "/zones/example.com/history?name=host25000"} {
 		b.Run(path, func(b *testing.B) {
 			c := call{method: get, path: path, session: session}
 			defer measured(b)()

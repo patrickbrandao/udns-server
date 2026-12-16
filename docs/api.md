@@ -198,8 +198,8 @@ A list has `items` and `next_cursor`. Send the cursor back, with the same filter
 curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zones/example.com/rrsets?limit=1000&cursor=...'
 ```
 
-- Pages have 100 items, or `limit`, up to 1000. A page ends before that at about 1 MB. **Only `next_cursor: null` is the
-  end.**
+- Pages have 100 items, or `limit`, up to 1000. A page ends before that at about 1 MB, or in zone history at about
+  128 KB or 500 changes (always at least one complete batch). **Only `next_cursor: null` is the end.**
 - Pages are not of one instant: what changes between two of them may be missing, but nothing else is, and nothing comes
   twice.
 - Filters compare the whole value, without regard to the case of letters. Only `search` finds a part of a name.
@@ -217,7 +217,7 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zone
 | connections to each service | 256, and 64 of the same address, except a proxy of the list. At 256, a new one takes the place of a quiet one; at 64, it is refused |
 | requests at the same time | 20 for each token, session or address |
 | requests | 20 per second for each token or session, or for each address without a credential |
-| items in a page | 1000, or about 1 MB |
+| items in a page | 1000, or about 1 MB (zone history: about 128 KB or 500 changes, always at least one complete batch) |
 | lists of sets, histories, batches and restorations at the same time | 4 in the whole server; the others wait |
 | `conflicts` of a batch that was refused | the first ones, up to about 1 MB |
 | changes in a batch, and in a restoration | 1000 |

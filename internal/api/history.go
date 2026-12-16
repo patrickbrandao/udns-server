@@ -113,12 +113,32 @@ func above(b store.HistoryBatch, floor store.Version) store.HistoryBatch {
 	return b
 }
 
+const (
+	// historyPageSize ends a page of history earlier than pageSize, so reading batches with many changes does not
+	// hold the database for long and delay other requests.
+	historyPageSize = 128 << 10
+	// historyPageChanges ends a page of history once it already has so many changes, even when each change is small.
+	historyPageChanges = 500
+	// historyChunkSize bounds how many bytes store.History reads in one transaction.
+	historyChunkSize = 64 << 10
+)
+
+// hasVisible reports whether a batch at or after floor has at least one change visible above floor.
+func hasVisible(b store.HistoryBatch, floor store.Version) bool {
+	if floor.IsZero() {
+		return len(b.Changes) > 0
+	}
+	return slices.ContainsFunc(b.Changes, func(c store.HistoryChange) bool {
+		return !c.Created.Zone.Less(floor)
+	})
+}
+
 func (a *API) listHistory(r *request) (reply, error) {
 	limit, last, err := r.pageOf()
 	if err != nil {
 		return reply{}, err
 	}
-	q := store.HistoryQuery{Kinds: contentKinds, Zone: r.zone, Limit: limit + 1, Size: pageSize / 2}
+	q := store.HistoryQuery{Kinds: contentKinds, Zone: r.zone, Limit: limit + 1, Size: historyChunkSize}
 	if last != "" {
 		if q.Before, err = store.ParseVersion(last); err != nil || q.Before.IsZero() {
 			return reply{}, newProblem("invalid_cursor", "The cursor is not of this list. Read it from the start.")
@@ -140,8 +160,16 @@ func (a *API) listHistory(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	out, size := page{Items: []json.RawMessage{}}, 0
+	out, size, changes := page{Items: []json.RawMessage{}}, 0, 0
+	full := func() bool {
+		return len(out.Items) == limit || size >= historyPageSize || changes >= historyPageChanges
+	}
 	for {
+		if full() && floor.IsZero() {
+			q.Limit = 1
+		} else if !full() {
+			q.Limit = limit - len(out.Items) + 1
+		}
 		batches, err := a.Store.History(r, q)
 		if err != nil {
 			return reply{}, err
@@ -153,21 +181,26 @@ func (a *API) listHistory(r *request) (reply, error) {
 			if b.Version.Less(floor) {
 				return reply{body: out}, nil // so is everything after it, which may be a long past
 			}
+			if full() {
+				if !hasVisible(b, floor) {
+					q.Before = b.Version
+					continue
+				}
+				next := r.cursor(q.Before.String())
+				out.NextCursor = &next
+				return reply{body: out}, nil
+			}
 			view := a.viewBatch(above(b, floor))
 			if view == nil {
 				q.Before = b.Version
 				continue
-			}
-			if len(out.Items) == limit || size >= pageSize {
-				next := r.cursor(q.Before.String())
-				out.NextCursor = &next
-				return reply{body: out}, nil
 			}
 			data, err := json.Marshal(view)
 			if err != nil {
 				return reply{}, err
 			}
 			size += len(data)
+			changes += len(view.Changes)
 			out.Items = append(out.Items, data)
 			q.Before = b.Version
 		}

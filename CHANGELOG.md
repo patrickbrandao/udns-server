@@ -133,6 +133,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Fixed
 
+- `GET /zones/{zone}/history` now caps each page at about 128 KB or 500 changes (and reads at most 64 KB chunks per
+  database transaction, always returning at least one complete batch and returning `next_cursor` for the rest), preventing
+  history reads over 1,000-set batches in large zones from monopolizing the database and pushing API read/write tail
+  latencies past their targets.
 - Docker: building the image from a Linux checkout created under `umask 077` (mode `0600` files and `0700` folders) no
   longer fails with `permission denied` in the unprivileged `test` stage; `deploy/dev/README.md` documents the per-file
   `chmod 0644 deploy/dev/config.yaml` needed for the read-only bind mount under `umask 077` without changing account or
