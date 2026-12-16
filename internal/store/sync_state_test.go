@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -284,4 +286,133 @@ func TestApplyBatchesSemanticsAndRollback(t *testing.T) {
 			t.Errorf("got %v, want *InvalidError wrapping ErrNoItems", err)
 		}
 	})
+}
+
+func TestSyncStateConcurrent(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeTest(t, s) })
+
+	// Wave 1: concurrent InitGroup(nil), GroupID(), MarkFirstCopyDone(), and FirstCopyDone().
+	const workers = 8
+	results := make([][]byte, workers)
+	errCh := make(chan error, workers*4)
+	var wg sync.WaitGroup
+
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id, err := s.InitGroup(ctx, nil)
+			if err != nil {
+				errCh <- fmt.Errorf("InitGroup(nil) %d: %w", idx, err)
+				return
+			}
+			results[idx] = bytes.Clone(id)
+			id[0] ^= 0xff // mutating returned copy must not race or corrupt stored ID
+		}(i)
+	}
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var observed []byte
+			for range 50 {
+				if id, ok := s.GroupID(); ok {
+					if len(id) != GroupIDSize {
+						errCh <- fmt.Errorf("GroupID length %d, want %d", len(id), GroupIDSize)
+						return
+					}
+					if observed == nil {
+						observed = bytes.Clone(id)
+					} else if !bytes.Equal(observed, id) {
+						errCh <- fmt.Errorf("GroupID changed from %x to %x", observed, id)
+						return
+					}
+					id[0] ^= 0xaa
+				}
+			}
+		}()
+	}
+	for range workers / 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if err := s.MarkFirstCopyDone(ctx); err != nil {
+					errCh <- fmt.Errorf("MarkFirstCopyDone: %w", err)
+					return
+				}
+			}
+		}()
+	}
+	for range workers / 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			seenTrue := false
+			for range 50 {
+				if s.FirstCopyDone() {
+					seenTrue = true
+				} else if seenTrue {
+					errCh <- errors.New("FirstCopyDone regressed from true to false")
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	chosen, ok := s.GroupID()
+	if !ok || len(chosen) != GroupIDSize {
+		t.Fatalf("final GroupID = (%x, %v), want %d bytes", chosen, ok, GroupIDSize)
+	}
+	for i, got := range results {
+		if !bytes.Equal(got, chosen) {
+			t.Errorf("worker %d got GroupID %x, want %x", i, got, chosen)
+		}
+	}
+	if !s.FirstCopyDone() {
+		t.Fatal("FirstCopyDone = false after concurrent MarkFirstCopyDone")
+	}
+
+	// Wave 2: concurrent matching InitGroup, wrong-group InitGroup, and GroupID reads.
+	wrong := bytes.Clone(chosen)
+	wrong[0] ^= 0x01
+	errCh2 := make(chan error, workers*3)
+	for range workers {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			got, err := s.InitGroup(ctx, chosen)
+			if err != nil || !bytes.Equal(got, chosen) {
+				errCh2 <- fmt.Errorf("InitGroup(chosen) = (%x, %w), want %x", got, err, chosen)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if _, err := s.InitGroup(ctx, wrong); !errors.Is(err, ErrWrongGroup) {
+				errCh2 <- fmt.Errorf("InitGroup(wrong) = %w, want ErrWrongGroup", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if got, ok := s.GroupID(); !ok || !bytes.Equal(got, chosen) {
+				errCh2 <- fmt.Errorf("GroupID() = (%x, %v), want (%x, true)", got, ok, chosen)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh2)
+	for err := range errCh2 {
+		t.Fatal(err)
+	}
 }

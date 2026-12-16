@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -672,41 +673,156 @@ func TestSnapshotValidationAndErrors(t *testing.T) {
 	})
 
 	// 5. Framing and structural errors (ErrSnapshot).
+	zoneKey := ZoneKey(name(testZone))
 	accKey := Key{Kind: KindAccount, Account: "alice"}
+	srvKey := Key{Kind: KindServer, ID: "s1"}
+	dnssecKey := Key{Kind: KindDNSSEC, Zone: name(testZone), ID: "plan"}
+	tokKey := Key{Kind: KindToken, Account: "alice", ID: "t1"}
+	permKey := Key{Kind: KindPermission, Zone: name(testZone), Account: "alice"}
 	rrKey := RRsetKey(name(testZone), name("a."+testZone), dns.TypeA)
+	obj := Value{Data: []byte(`{}`)}
+	rawVal := Value{Raw: &RawRRset{TTL: 60, Data: [][]byte{{192, 0, 2, 1}}}}
 	v1 := b1.Version
+	v2 := Version{Time: v1.Time + 10, Server: v1.Server}
+	v3 := Version{Time: v1.Time + 20, Server: v1.Server}
+	zeroSrv1 := Version{Time: v1.Time}
+	zeroSrv2 := Version{Time: v2.Time}
+	zeroSrv3 := Version{Time: v3.Time}
+
 	for label, bad := range map[string][]SnapshotChunk{
-		"empty":                 nil,
-		"missing start":         {{Seq: 0, End: true}},
-		"missing end":           {{Seq: 0, Start: true}},
-		"bad seq":               {{Seq: 0, Start: true}, {Seq: 2, End: true}},
-		"duplicate start":       {{Seq: 0, Start: true}, {Seq: 1, Start: true, End: true}},
-		"early end":             {{Seq: 0, Start: true, End: true}, {Seq: 1, End: true}},
-		"header in chunk 1":     {{Seq: 0, Start: true}, {Seq: 1, End: true, Clock: v1}},
-		"clock past 2106":       {{Seq: 0, Start: true, End: true, Clock: Version{Time: maxVersionTime + 1, Server: 1}}},
-		"received zero origin":  {{Seq: 0, Start: true, End: true, Received: map[ServerID]uint64{0: 1}}},
-		"item rrset kind":       {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: rrKey, Version: v1}}}},
-		"non-owner zero ver":    {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: Key{Kind: KindServer, ID: "s1"}}}}},
-		"non-owner floor":       {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: Key{Kind: KindServer, ID: "s1"}, Version: v1, Floor: v1}}}},
-		"non-zone newest":       {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v1, Newest: v1}}}},
-		"created before floor":  {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Floor: Version{Time: v1.Time + 10, Server: v1.Server}, OwnerCreated: v1}}}},
-		"item private+missing":  {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v1, Value: Value{Data: []byte(`{}`)}, Private: Private("x"), PrivateMissing: true}}}},
-		"dup item":              {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v1}, {Key: accKey, Version: v1}}}},
-		"rrset wrong kind":      {{Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: accKey, Version: v1}}}},
-		"rrset zero ver":        {{Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrKey}}}},
-		"dup rrset":             {{Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrKey, Version: v1}, {Key: rrKey, Version: v1}}}},
-		"reserve zero ver":      {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrKey}}}},
-		"reserve bad private":   {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrKey, Version: v1, Private: Private("x")}}}},
-		"dup reserve":           {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrKey, Version: v1}, {Key: rrKey, Version: v1}}}},
-		"dropped wrong kind":    {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: accKey, Version: v1, Dropped: v1, Value: Value{Data: []byte(`{}`)}}}}},
-		"dropped missing value": {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: v1, Dropped: v1}}}},
-		"invalid batch":         {{Seq: 0, Start: true, End: true, Batches: []Batch{{BatchInfo: b1.BatchInfo}}}},
+		"empty":                  nil,
+		"missing start":          {{Seq: 0, End: true}},
+		"missing end":            {{Seq: 0, Start: true}},
+		"bad seq":                {{Seq: 0, Start: true}, {Seq: 2, End: true}},
+		"duplicate start":        {{Seq: 0, Start: true}, {Seq: 1, Start: true, End: true}},
+		"early end":              {{Seq: 0, Start: true, End: true}, {Seq: 1, End: true}},
+		"header in chunk 1":      {{Seq: 0, Start: true}, {Seq: 1, End: true, Clock: v1}},
+		"clock past 2106":        {{Seq: 0, Start: true, End: true, Clock: Version{Time: maxVersionTime + 1, Server: 1}}},
+		"clock server zero":      {{Seq: 0, Start: true, End: true, Clock: zeroSrv1}},
+		"clock counter srv zero": {{Seq: 0, Start: true, End: true, Clock: Version{Counter: 1}}},
+		"received zero origin":   {{Seq: 0, Start: true, End: true, Received: map[ServerID]uint64{0: 1}}},
+
+		// Items: kind, zero version, owner metadata, server==0, creations, owner invariants, private, duplicates.
+		"item rrset kind":                 {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: rrKey, Version: v1}}}},
+		"non-owner zero ver":              {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: srvKey}}}},
+		"non-owner floor":                 {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: srvKey, Version: v1, Value: obj, Floor: v1}}}},
+		"non-zone newest":                 {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v1, Value: obj, Created: Creations{Account: v1}, Newest: v1}}}},
+		"created before floor":            {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v1, Value: obj, Created: Creations{Account: v1}, Floor: v2, OwnerCreated: v1}}}},
+		"item private+missing":            {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v1, Value: obj, Created: Creations{Account: v1}, Private: Private("x"), PrivateMissing: true}}}},
+		"dup owner item":                  {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v1, Value: obj, Created: Creations{Account: v1}}, {Key: accKey, Version: v1, Value: obj, Created: Creations{Account: v1}}}}},
+		"dup non-owner item":              {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: srvKey, Version: v1, Value: obj}, {Key: srvKey, Version: v1, Value: obj}}}},
+		"item version server zero":        {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: srvKey, Version: zeroSrv1, Value: obj}}}},
+		"item created zone server zero":   {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: dnssecKey, Version: v2, Value: obj, Created: Creations{Zone: zeroSrv1}}}}},
+		"item created acc server zero":    {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: tokKey, Version: v2, Value: obj, Created: Creations{Account: zeroSrv1}}}}},
+		"owner floor server zero":         {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Floor: zeroSrv1}}}},
+		"owner created server zero":       {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v2, Value: obj, Created: Creations{Account: v1}, OwnerCreated: zeroSrv1}}}},
+		"zone newest server zero":         {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: zoneKey, Newest: zeroSrv1}}}},
+		"item unexpected created.zone":    {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: srvKey, Version: v1, Value: obj, Created: Creations{Zone: v1}}}}},
+		"item unexpected created.account": {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: srvKey, Version: v1, Value: obj, Created: Creations{Account: v1}}}}},
+		"item missing created.zone":       {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: dnssecKey, Version: v1, Value: obj}}}},
+		"item missing created.account":    {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: tokKey, Version: v1, Value: obj}}}},
+		"item created.zone > version":     {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: dnssecKey, Version: v1, Value: obj, Created: Creations{Zone: v2}}}}},
+		"item created.account > version":  {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: tokKey, Version: v1, Value: obj, Created: Creations{Account: v2}}}}},
+		"perm missing account creation":   {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: permKey, Version: v1, Value: obj, Created: Creations{Zone: v1}}}}},
+		"perm missing zone creation":      {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: permKey, Version: v1, Value: obj, Created: Creations{Account: v1}}}}},
+		"deleted owner with created":      {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Floor: v1, Created: Creations{Account: v1}}}}},
+		"owner zero ver with value":       {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Value: obj}}}},
+		"owner ver with zero value":       {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v1, Created: Creations{Account: v1}}}}},
+		"owner created with zero ver":     {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, OwnerCreated: v1}}}},
+		"owner created with zero value":   {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v1, Created: Creations{Account: v1}, OwnerCreated: v1}}}},
+		"owner ver before owner_created":  {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: accKey, Version: v1, Value: obj, Created: Creations{Account: v1}, OwnerCreated: v2}}}},
+		"zone newest before version":      {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: zoneKey, Version: v2, Value: obj, Created: Creations{Zone: v1}, OwnerCreated: v1, Newest: v1}}}},
+		"zone newest before floor":        {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: zoneKey, Floor: v2, Newest: v1}}}},
+		"zone newest before owner_cr":     {{Seq: 0, Start: true, End: true, Items: []SnapshotItem{{Key: zoneKey, Version: v2, Value: obj, Created: Creations{Zone: v2}, OwnerCreated: v2, Newest: v1}}}},
+
+		// RRsets: kind, zero version, server==0, creations, duplicates.
+		"rrset wrong kind":          {{Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: accKey, Version: v1, Created: v1}}}},
+		"rrset zero ver":            {{Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrKey}}}},
+		"rrset version server zero": {{Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrKey, Version: zeroSrv2, Created: v1}}}},
+		"rrset created server zero": {{Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrKey, Version: v2, Created: zeroSrv1}}}},
+		"rrset missing created":     {{Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrKey, Version: v1, Value: rawVal}}}},
+		"rrset created > version":   {{Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrKey, Version: v1, Created: v2, Value: rawVal}}}},
+		"dup rrset":                 {{Seq: 0, Start: true, End: true, RRsets: []SnapshotRRset{{Key: rrKey, Version: v1, Created: v1}, {Key: rrKey, Version: v1, Created: v1}}}},
+
+		// Reserve: zero version, server==0, owner zero value, creations, private, duplicates.
+		"reserve zero ver":                   {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrKey}}}},
+		"reserve version server zero":        {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: srvKey, Version: zeroSrv1, Value: obj}}}},
+		"reserve created server zero":        {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: tokKey, Version: v2, Value: obj, Created: Creations{Account: zeroSrv1}}}}},
+		"reserve zone zero value":            {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: zoneKey, Version: v1, Created: Creations{Zone: v1}}}}},
+		"reserve account zero value":         {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: accKey, Version: v1, Created: Creations{Account: v1}}}}},
+		"reserve unexpected created.zone":    {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: srvKey, Version: v1, Value: obj, Created: Creations{Zone: v1}}}}},
+		"reserve unexpected created.account": {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrKey, Version: v1, Created: Creations{Zone: v1, Account: v1}}}}},
+		"reserve missing created.zone":       {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrKey, Version: v1}}}},
+		"reserve missing created.account":    {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: tokKey, Version: v1, Value: obj}}}},
+		"reserve created.zone > version":     {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrKey, Version: v1, Created: Creations{Zone: v2}}}}},
+		"reserve created.account > version":  {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: tokKey, Version: v1, Value: obj, Created: Creations{Account: v2}}}}},
+		"reserve bad private":                {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrKey, Version: v1, Created: Creations{Zone: v1}, Private: Private("x")}}}},
+		"dup reserve":                        {{Seq: 0, Start: true, End: true, Reserve: []SnapshotReserve{{Key: rrKey, Version: v1, Created: Creations{Zone: v1}}, {Key: rrKey, Version: v1, Created: Creations{Zone: v1}}}}},
+
+		// Dropped: kind, missing fields, server==0, ordering invariants.
+		"dropped wrong kind":        {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: accKey, Version: v1, Created: v1, Dropped: v2, Value: obj}}}},
+		"dropped missing value":     {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: v2, Created: v1, Dropped: v3}}}},
+		"dropped zero created":      {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: v1, Dropped: v2, Value: rawVal}}}},
+		"dropped version == drop":   {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: v2, Created: v1, Dropped: v2, Value: rawVal}}}},
+		"dropped version > drop":    {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: v3, Created: v1, Dropped: v2, Value: rawVal}}}},
+		"dropped created > version": {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: v1, Created: v2, Dropped: v3, Value: rawVal}}}},
+		"dropped created == drop":   {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: v1, Created: v2, Dropped: v2, Value: rawVal}}}},
+		"dropped created > drop":    {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: v1, Created: v3, Dropped: v2, Value: rawVal}}}},
+		"dropped ver server zero":   {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: zeroSrv2, Created: v1, Dropped: v3, Value: rawVal}}}},
+		"dropped cr server zero":    {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: v2, Created: zeroSrv1, Dropped: v3, Value: rawVal}}}},
+		"dropped drop server zero":  {{Seq: 0, Start: true, End: true, Dropped: []SnapshotDroppedRRset{{Key: rrKey, Version: v2, Created: v1, Dropped: zeroSrv3, Value: rawVal}}}},
+
+		// Invalid batch.
+		"invalid batch": {{Seq: 0, Start: true, End: true, Batches: []Batch{{BatchInfo: b1.BatchInfo}}}},
 	} {
 		dst.unchanged(t, label, func() {
 			if err := dst.ImportSnapshot(ctx, bad); !errors.Is(err, ErrSnapshot) {
 				t.Errorf("%s: got %v, want ErrSnapshot", label, err)
 			}
 		})
+	}
+
+	// 6. Reserve per-key cap (> maxReserve) rejected in a single chunk and across chunks,
+	// while exactly maxReserve entries per key across distinct keys is accepted.
+	makeReserve := func(k Key, count int) []SnapshotReserve {
+		out := make([]SnapshotReserve, count)
+		for i := range count {
+			ver := Version{Time: v1.Time + uint64(i), Server: v1.Server}
+			out[i] = SnapshotReserve{Key: k, Version: ver, Created: Creations{Zone: ver}}
+		}
+		return out
+	}
+	overCap := makeReserve(rrKey, dst.maxReserve+1)
+	dst.unchanged(t, "reserve over maxReserve in one chunk", func() {
+		err := dst.ImportSnapshot(ctx, []SnapshotChunk{{
+			Seq:     0,
+			Start:   true,
+			End:     true,
+			Reserve: overCap,
+		}})
+		if !errors.Is(err, ErrSnapshot) {
+			t.Errorf("got %v, want ErrSnapshot", err)
+		}
+	})
+	dst.unchanged(t, "reserve over maxReserve across chunks", func() {
+		err := dst.ImportSnapshot(ctx, []SnapshotChunk{
+			{Seq: 0, Start: true, Reserve: overCap[:dst.maxReserve]},
+			{Seq: 1, End: true, Reserve: overCap[dst.maxReserve:]},
+		})
+		if !errors.Is(err, ErrSnapshot) {
+			t.Errorf("got %v, want ErrSnapshot", err)
+		}
+	})
+	// Boundary: exactly maxReserve entries for two separate keys is accepted by prepareSnapshot.
+	rrKey2 := RRsetKey(name(testZone), name("b."+testZone), dns.TypeA)
+	atCapChunks := []SnapshotChunk{{
+		Seq:     0,
+		Start:   true,
+		End:     true,
+		Reserve: append(makeReserve(rrKey, dst.maxReserve), makeReserve(rrKey2, dst.maxReserve)...),
+	}}
+	if _, err := dst.prepareSnapshot(atCapChunks); err != nil {
+		t.Fatalf("prepareSnapshot at exact maxReserve cap failed: %v", err)
 	}
 
 	// Good chunks still import cleanly after all rejected attempts.
@@ -794,5 +910,284 @@ func TestSnapshotMergeAccountVoidAndLocalReserve(t *testing.T) {
 	priv, err := b.Private(ctx, tok)
 	if err != nil || string(priv.Reveal()) != "tok-priv-b" {
 		t.Errorf("promoted token private = (%q, %v), want tok-priv-b", priv.Reveal(), err)
+	}
+}
+
+// Worst-case rejected RRsets with hundreds of thousands of empty RDATAs (2 bytes each in SQLite,
+// 3+ bytes each as JSON `"",`) and JSON values containing HTML-escaped runes must still be chunked
+// by ExportSnapshot so every emitted chunk passes MarshalWireSnapshot <= MaxWireMessageSize (4 MB).
+func TestSnapshotExportEmptyRDATAWireSize(t *testing.T) {
+	ctx := t.Context()
+	src, dst := newServer(t), newServer(t)
+
+	zBatch := src.commit(t, append(newZone(testZone),
+		data(Key{Kind: KindAccount, Account: "escaped"}, `{"html":"<tag>&\u2028</tag>"}`, "sec"))...)
+
+	// Apply 8 rejected RRsets from another server, each carrying 200,000 empty RDATAs
+	// (DB size = 4 + 400,000 = 400,004 bytes <= MaxItemSize; JSON wire size = ~600 KB each,
+	// so 8 together would be ~4.8 MB > MaxWireMessageSize if empty RDATAs were underestimated).
+	const (
+		numSets      = 8
+		emptyRecords = 180_000
+	)
+	emptyData := make([][]byte, emptyRecords)
+	for i := range emptyData {
+		emptyData[i] = []byte{}
+	}
+	otherID := ServerID(0xfeedfacecafebeef)
+	var seq uint64
+	for i := range numSets {
+		seq++
+		ver := Version{Time: zBatch.Version.Time + seq*1000, Server: otherID}
+		k := RRsetKey(name(testZone), name(fmt.Sprintf("empty%d.%s", i, testZone)), dns.Type(65280))
+		b := Batch{
+			BatchInfo: BatchInfo{
+				Origin:  otherID,
+				Seq:     seq,
+				Version: ver,
+				Author:  "peer",
+				Source:  SourceAPI,
+				Time:    time.UnixMilli(int64(ver.Time)).UTC(), //nolint:gosec // G115: test timestamp
+			},
+			Changes: []Change{{
+				Key:     k,
+				Op:      OpPut,
+				Value:   Value{Raw: &RawRRset{TTL: 300, Data: emptyData}},
+				Created: Creations{Zone: zBatch.Version},
+			}},
+		}
+		src.receive(t, b)
+	}
+	// Also update one set so a history batch carries both Value and Previous full of empty RDATAs.
+	seq++
+	updVer := Version{Time: zBatch.Version.Time + seq*1000, Server: otherID}
+	firstKey := RRsetKey(name(testZone), name("empty0."+testZone), dns.Type(65280))
+	src.receive(t, Batch{
+		BatchInfo: BatchInfo{
+			Origin:  otherID,
+			Seq:     seq,
+			Version: updVer,
+			Author:  "peer",
+			Source:  SourceAPI,
+			Time:    time.UnixMilli(int64(updVer.Time)).UTC(), //nolint:gosec // G115: test timestamp
+		},
+		Changes: []Change{{
+			Key:             firstKey,
+			Op:              OpPut,
+			Value:           Value{Raw: &RawRRset{TTL: 600, Data: emptyData}},
+			Previous:        Value{Raw: &RawRRset{TTL: 300, Data: emptyData}},
+			PreviousVersion: Version{Time: zBatch.Version.Time + 1000, Server: otherID},
+			Created:         Creations{Zone: zBatch.Version},
+		}},
+	})
+
+	// Export using the default snapshotChunkBudget (1 MB) and verify every chunk <= MaxWireMessageSize.
+	var wireChunks [][]byte
+	if err := src.ExportSnapshot(ctx, func(c SnapshotChunk) error {
+		wire, err := MarshalWireSnapshot(c)
+		if err != nil {
+			return fmt.Errorf("chunk %d MarshalWireSnapshot: %w", c.Seq, err)
+		}
+		if len(wire) > MaxWireMessageSize {
+			return fmt.Errorf("chunk %d wire size %d exceeds %d", c.Seq, len(wire), MaxWireMessageSize)
+		}
+		wireChunks = append(wireChunks, wire)
+		return nil
+	}); err != nil {
+		t.Fatalf("ExportSnapshot failed: %v", err)
+	}
+	if len(wireChunks) < numSets {
+		t.Fatalf("expected at least %d chunks for %d large empty-RDATA sets, got %d", numSets, numSets, len(wireChunks))
+	}
+
+	decoded := make([]SnapshotChunk, len(wireChunks))
+	for i, w := range wireChunks {
+		c, err := UnmarshalWireSnapshot(w)
+		if err != nil {
+			t.Fatalf("UnmarshalWireSnapshot chunk %d: %v", i, err)
+		}
+		decoded[i] = c
+	}
+	dst.clock = src.clock
+	if err := dst.ImportSnapshot(ctx, decoded); err != nil {
+		t.Fatalf("ImportSnapshot failed: %v", err)
+	}
+	if diff := difference(src.dumped(t), dst.dumped(t)); diff != "" {
+		t.Fatalf("imported empty-RDATA snapshot diverged:%s", diff)
+	}
+}
+
+// Concurrent ExportSnapshot, ImportSnapshot, local Commit writes, sync state calls, and zone reads
+// must be race-free under -race and always emit valid, self-consistent snapshots.
+func TestSnapshotConcurrentExportImportAndWrites(t *testing.T) {
+	ctx := t.Context()
+
+	openReal := func() *Store {
+		t.Helper()
+		s, err := Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { closeTest(t, s) })
+		return s
+	}
+
+	s := openReal()
+	peerA := openReal()
+	peerB := openReal()
+
+	// Seed main store and two peer snapshots with real timestamps.
+	if _, err := s.Commit(ctx, Edit{
+		Author: "init",
+		Source: SourceAPI,
+		Items:  append(newZone(testZone, rr(testZone, "base", dns.TypeA, "192.0.2.1")), data(Key{Kind: KindAccount, Account: "alice"}, `{"role":"admin"}`, "secret-a")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peerA.Commit(ctx, Edit{
+		Author: "peerA",
+		Source: SourceAPI,
+		Items:  newZone("peera.example.", rr("peera.example.", "a", dns.TypeA, "192.0.2.11")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peerB.Commit(ctx, Edit{
+		Author: "peerB",
+		Source: SourceAPI,
+		Items:  append(newZone("peerb.example.", rr("peerb.example.", "b", dns.TypeA, "192.0.2.22")), data(Key{Kind: KindAccount, Account: "bob"}, `{"role":"editor"}`, "secret-b")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chunksA := exportWireChunks(t, peerA)
+	chunksB := exportWireChunks(t, peerB)
+
+	var (
+		wg        sync.WaitGroup
+		errCh     = make(chan error, 64)
+		snapMu    sync.Mutex
+		lastSnaps [][]SnapshotChunk
+	)
+	recordErr := func(err error) {
+		if err != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}
+	}
+
+	// 3 concurrent ExportSnapshot readers.
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 6 {
+				var got []SnapshotChunk
+				err := s.ExportSnapshot(ctx, func(c SnapshotChunk) error {
+					wire, err := MarshalWireSnapshot(c)
+					if err != nil {
+						return err
+					}
+					dec, err := UnmarshalWireSnapshot(wire)
+					if err != nil {
+						return err
+					}
+					got = append(got, dec)
+					return nil
+				})
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				snapMu.Lock()
+				lastSnaps = append(lastSnaps, got)
+				snapMu.Unlock()
+			}
+		}()
+	}
+
+	// 2 concurrent ImportSnapshot writers.
+	for _, snap := range [][]SnapshotChunk{chunksA, chunksB} {
+		wg.Add(1)
+		go func(chunks []SnapshotChunk) {
+			defer wg.Done()
+			for range 4 {
+				if err := s.ImportSnapshot(ctx, chunks); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+		}(snap)
+	}
+
+	// 2 concurrent local Commit writers on disjoint RRsets.
+	for worker := range 2 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var prev Version
+			k := RRsetKey(name(testZone), name(fmt.Sprintf("w%d.%s", id, testZone)), dns.TypeA)
+			for step := range 5 {
+				item := rr(testZone, fmt.Sprintf("w%d", id), dns.TypeA, fmt.Sprintf("192.0.2.%d", 100+id*10+step))
+				item.Base = prev
+				res, err := s.Commit(ctx, Edit{
+					Author: "writer",
+					Source: SourceAPI,
+					Items:  []EditItem{item},
+				})
+				if err != nil {
+					recordErr(fmt.Errorf("commit %s step %d: %w", k, step, err))
+					return
+				}
+				prev = res.Version
+			}
+		}(worker)
+	}
+
+	// 2 concurrent sync-state & DNS zone readers/writers.
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if _, err := s.InitGroup(ctx, nil); err != nil {
+					recordErr(err)
+					return
+				}
+				_, _ = s.GroupID()
+				if err := s.MarkFirstCopyDone(ctx); err != nil {
+					recordErr(err)
+					return
+				}
+				_ = s.FirstCopyDone()
+				_ = s.Zones().Find(name(testZone), dns.TypeSOA)
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if !s.FirstCopyDone() {
+		t.Fatal("FirstCopyDone = false after concurrent ImportSnapshot/MarkFirstCopyDone")
+	}
+	if _, ok := s.GroupID(); !ok {
+		t.Fatal("GroupID not set after concurrent InitGroup")
+	}
+	for _, z := range []string{testZone, "peera.example.", "peerb.example."} {
+		if s.Zones().Find(name(z), dns.TypeSOA) == nil {
+			t.Errorf("zone %s missing after concurrent imports", z)
+		}
+	}
+	// Every exported snapshot must be self-consistent and importable into a fresh store.
+	if len(lastSnaps) == 0 {
+		t.Fatal("no snapshots exported")
+	}
+	verifyDst := openReal()
+	if err := verifyDst.ImportSnapshot(ctx, lastSnaps[len(lastSnaps)-1]); err != nil {
+		t.Fatalf("importing concurrently exported snapshot failed: %v", err)
 	}
 }

@@ -228,10 +228,13 @@ func MarshalWireSnapshot(c SnapshotChunk) ([]byte, error) {
 			wc.Batches[i] = wb
 		}
 	}
-	out, err := json.Marshal(wc)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(wc); err != nil {
 		return nil, err
 	}
+	out := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	if len(out) > MaxWireMessageSize {
 		return nil, fmt.Errorf("wire snapshot chunk exceeds %d bytes: %w", MaxWireMessageSize, ErrBatchSize)
 	}
@@ -500,7 +503,7 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 				}
 				it.Private = Private(plain)
 			}
-			est := estimateKeyBytes(it.Key) + 320 + len(val) + base64Bytes(len(it.Private))
+			est := estimateKeyBytes(it.Key) + 320 + estimateValueBytes(it.Value) + base64Bytes(len(it.Private))
 			if err := makeRoom(est); err != nil {
 				return err
 			}
@@ -641,8 +644,14 @@ func base64Bytes(n int) int {
 	return (n+2)/3*4 + 4
 }
 
+func estimateRRsetDataBytes(d []byte) int {
+	// Each element in wireRRset.Data encodes as `"",` (3 bytes) when empty, `null,` (5 bytes)
+	// when nil, or `"<base64>",` ((len(d)+2)/3*4 + 3 bytes) when non-empty.
+	return (len(d)+2)/3*4 + 5
+}
+
 func estimateKeyBytes(k Key) int {
-	return 64 + k.Zone.Len() + len(k.View) + k.Name.Len() + len(k.Account) + len(k.ID)
+	return 96 + 4*k.Zone.Len() + len(k.View) + 4*k.Name.Len() + len(k.Account) + len(k.ID)
 }
 
 func estimateValueBytes(v Value) int {
@@ -652,7 +661,7 @@ func estimateValueBytes(v Value) int {
 	if v.Raw != nil {
 		n := 40
 		for _, d := range v.Raw.Data {
-			n += base64Bytes(len(d))
+			n += estimateRRsetDataBytes(d)
 		}
 		return n
 	}
@@ -722,6 +731,28 @@ type preparedSnapshot struct {
 	batches    []preparedSnapshotBatch
 }
 
+func validSnapshotCreations(k Key, version Version, c Creations) bool {
+	fields := kinds[k.Kind]
+	if version.IsZero() {
+		return c.Zone.IsZero() && c.Account.IsZero()
+	}
+	if fields.zone {
+		if c.Zone.IsZero() || version.Less(c.Zone) {
+			return false
+		}
+	} else if !c.Zone.IsZero() {
+		return false
+	}
+	if fields.account {
+		if c.Account.IsZero() || version.Less(c.Account) {
+			return false
+		}
+	} else if !c.Account.IsZero() {
+		return false
+	}
+	return true
+}
+
 func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshot, error) {
 	if len(chunks) == 0 {
 		return nil, fmt.Errorf("%w: no chunks", ErrSnapshot)
@@ -733,31 +764,29 @@ func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshot, erro
 		return nil, fmt.Errorf("%w: last chunk missing end mark", ErrSnapshot)
 	}
 	plan := &preparedSnapshot{
-		clock:      chunks[0].Clock,
-		maxVersion: chunks[0].Clock,
-		received:   make(map[ServerID]uint64, len(chunks[0].Received)),
-		owners:     map[Key]preparedSnapshotItem{},
-		items:      map[Key]preparedSnapshotItem{},
-		rrsets:     map[Key]preparedSnapshotRRset{},
-		reserves:   map[Key][]preparedSnapshotReserve{},
+		clock:    chunks[0].Clock,
+		received: make(map[ServerID]uint64, len(chunks[0].Received)),
+		owners:   map[Key]preparedSnapshotItem{},
+		items:    map[Key]preparedSnapshotItem{},
+		rrsets:   map[Key]preparedSnapshotRRset{},
+		reserves: map[Key][]preparedSnapshotReserve{},
 	}
-	if plan.clock.Time > maxVersionTime {
-		return nil, fmt.Errorf("%w: clock: %w", ErrSnapshot, ErrHeader)
+	seenReserve := map[displaced]struct{}{}
+	trackMax := func(v Version) error {
+		if v.Time > maxVersionTime || (!v.IsZero() && v.Server == 0) {
+			return fmt.Errorf("%w: invalid version: %w", ErrSnapshot, ErrHeader)
+		}
+		plan.maxVersion = newer(plan.maxVersion, v)
+		return nil
+	}
+	if err := trackMax(plan.clock); err != nil {
+		return nil, fmt.Errorf("clock: %w", err)
 	}
 	for id, seq := range chunks[0].Received {
 		if id == 0 || seq > maxSequence {
 			return nil, fmt.Errorf("%w: received summary: %w", ErrSnapshot, ErrHeader)
 		}
 		plan.received[id] = seq
-	}
-
-	seenReserve := map[displaced]struct{}{}
-	trackMax := func(v Version) error {
-		if v.Time > maxVersionTime {
-			return fmt.Errorf("%w: version out of range: %w", ErrSnapshot, ErrHeader)
-		}
-		plan.maxVersion = newer(plan.maxVersion, v)
-		return nil
 	}
 
 	for i, chunk := range chunks {
@@ -779,27 +808,39 @@ func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshot, erro
 			if _, err := k.check(); err != nil || k.Kind == KindRRset {
 				return nil, fmt.Errorf("%w: item %s: %w", ErrSnapshot, k, cmp.Or(err, ErrKind))
 			}
-			fields := kinds[k.Kind]
-			if !fields.owner && it.Version.IsZero() {
-				return nil, fmt.Errorf("%w: item %s has zero version: %w", ErrSnapshot, k, ErrHeader)
-			}
-			if !fields.owner && (!it.Floor.IsZero() || !it.OwnerCreated.IsZero()) {
-				return nil, fmt.Errorf("%w: non-owner item %s has owner metadata: %w", ErrSnapshot, k, ErrHeader)
-			}
-			if k.Kind != KindZone && !it.Newest.IsZero() {
-				return nil, fmt.Errorf("%w: non-zone item %s has newest version: %w", ErrSnapshot, k, ErrHeader)
-			}
-			if !it.OwnerCreated.IsZero() && it.OwnerCreated.Less(it.Floor) {
-				return nil, fmt.Errorf("%w: owner %s created before floor: %w", ErrSnapshot, k, ErrHeader)
-			}
-			if (len(it.Private) > 0 || it.PrivateMissing) && (it.Value.IsZero() || !fields.private) ||
-				(len(it.Private) > 0 && it.PrivateMissing) {
-				return nil, fmt.Errorf("%w: item %s: %w", ErrSnapshot, k, ErrPrivate)
-			}
 			for _, v := range []Version{it.Version, it.Created.Zone, it.Created.Account, it.Floor, it.OwnerCreated, it.Newest} {
 				if err := trackMax(v); err != nil {
 					return nil, err
 				}
+			}
+			fields := kinds[k.Kind]
+			if fields.owner {
+				if it.Version.IsZero() != it.Value.IsZero() {
+					return nil, fmt.Errorf("%w: owner %s version/value mismatch: %w", ErrSnapshot, k, ErrHeader)
+				}
+				if !it.OwnerCreated.IsZero() && (it.OwnerCreated.Less(it.Floor) || it.Version.Less(it.OwnerCreated)) {
+					return nil, fmt.Errorf("%w: owner %s invalid creation metadata: %w", ErrSnapshot, k, ErrHeader)
+				}
+				if k.Kind == KindZone && (it.Newest.Less(it.Version) || it.Newest.Less(it.Floor)) {
+					return nil, fmt.Errorf("%w: zone %s newest precedes metadata: %w", ErrSnapshot, k, ErrHeader)
+				}
+			} else {
+				if it.Version.IsZero() {
+					return nil, fmt.Errorf("%w: item %s has zero version: %w", ErrSnapshot, k, ErrHeader)
+				}
+				if !it.Floor.IsZero() || !it.OwnerCreated.IsZero() {
+					return nil, fmt.Errorf("%w: non-owner item %s has owner metadata: %w", ErrSnapshot, k, ErrHeader)
+				}
+			}
+			if k.Kind != KindZone && !it.Newest.IsZero() {
+				return nil, fmt.Errorf("%w: non-zone item %s has newest version: %w", ErrSnapshot, k, ErrHeader)
+			}
+			if !validSnapshotCreations(k, it.Version, it.Created) {
+				return nil, fmt.Errorf("%w: item %s invalid creations: %w", ErrSnapshot, k, ErrHeader)
+			}
+			if (len(it.Private) > 0 || it.PrivateMissing) && (it.Value.IsZero() || !fields.private) ||
+				(len(it.Private) > 0 && it.PrivateMissing) {
+				return nil, fmt.Errorf("%w: item %s: %w", ErrSnapshot, k, ErrPrivate)
 			}
 			val, err := it.Value.encode(k)
 			if err != nil {
@@ -840,14 +881,17 @@ func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshot, erro
 			if _, err := k.check(); err != nil {
 				return nil, fmt.Errorf("%w: rrset %s: %w", ErrSnapshot, k, err)
 			}
-			if rr.Version.IsZero() {
-				return nil, fmt.Errorf("%w: rrset %s has zero version: %w", ErrSnapshot, k, ErrHeader)
-			}
 			if err := trackMax(rr.Version); err != nil {
 				return nil, err
 			}
 			if err := trackMax(rr.Created); err != nil {
 				return nil, err
+			}
+			if rr.Version.IsZero() {
+				return nil, fmt.Errorf("%w: rrset %s has zero version: %w", ErrSnapshot, k, ErrHeader)
+			}
+			if rr.Created.IsZero() || rr.Version.Less(rr.Created) {
+				return nil, fmt.Errorf("%w: rrset %s invalid creation: %w", ErrSnapshot, k, ErrHeader)
 			}
 			val, err := rr.Value.encode(k)
 			if err != nil {
@@ -872,18 +916,24 @@ func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshot, erro
 			if _, err := k.check(); err != nil {
 				return nil, fmt.Errorf("%w: reserve %s: %w", ErrSnapshot, k, err)
 			}
-			if res.Version.IsZero() {
-				return nil, fmt.Errorf("%w: reserve %s has zero version: %w", ErrSnapshot, k, ErrHeader)
-			}
-			fields := kinds[k.Kind]
-			if (len(res.Private) > 0 || res.PrivateMissing) && (res.Value.IsZero() || !fields.private) ||
-				(len(res.Private) > 0 && res.PrivateMissing) {
-				return nil, fmt.Errorf("%w: reserve %s: %w", ErrSnapshot, k, ErrPrivate)
-			}
 			for _, v := range []Version{res.Version, res.Created.Zone, res.Created.Account} {
 				if err := trackMax(v); err != nil {
 					return nil, err
 				}
+			}
+			if res.Version.IsZero() {
+				return nil, fmt.Errorf("%w: reserve %s has zero version: %w", ErrSnapshot, k, ErrHeader)
+			}
+			fields := kinds[k.Kind]
+			if fields.owner && res.Value.IsZero() {
+				return nil, fmt.Errorf("%w: owner reserve %s has empty value: %w", ErrSnapshot, k, ErrHeader)
+			}
+			if !validSnapshotCreations(k, res.Version, res.Created) {
+				return nil, fmt.Errorf("%w: reserve %s invalid creations: %w", ErrSnapshot, k, ErrHeader)
+			}
+			if (len(res.Private) > 0 || res.PrivateMissing) && (res.Value.IsZero() || !fields.private) ||
+				(len(res.Private) > 0 && res.PrivateMissing) {
+				return nil, fmt.Errorf("%w: reserve %s: %w", ErrSnapshot, k, ErrPrivate)
 			}
 			val, err := res.Value.encode(k)
 			if err != nil {
@@ -895,6 +945,9 @@ func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshot, erro
 			rk := displaced{key: k, version: res.Version}
 			if _, dup := seenReserve[rk]; dup {
 				return nil, fmt.Errorf("%w: duplicate reserve %s at %s", ErrSnapshot, k, res.Version)
+			}
+			if len(plan.reserves[k]) >= s.maxReserve {
+				return nil, fmt.Errorf("%w: reserve %s exceeds %d entries", ErrSnapshot, k, s.maxReserve)
 			}
 			seenReserve[rk] = struct{}{}
 			plan.reserves[k] = append(plan.reserves[k], preparedSnapshotReserve{
@@ -915,13 +968,14 @@ func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshot, erro
 			if _, err := k.check(); err != nil {
 				return nil, fmt.Errorf("%w: dropped %s: %w", ErrSnapshot, k, err)
 			}
-			if d.Version.IsZero() || d.Dropped.IsZero() || d.Value.IsZero() {
-				return nil, fmt.Errorf("%w: dropped %s missing fields: %w", ErrSnapshot, k, ErrHeader)
-			}
 			for _, v := range []Version{d.Version, d.Created, d.Dropped} {
 				if err := trackMax(v); err != nil {
 					return nil, err
 				}
+			}
+			if d.Version.IsZero() || d.Created.IsZero() || d.Dropped.IsZero() || d.Value.IsZero() ||
+				d.Version.Less(d.Created) || !d.Version.Less(d.Dropped) {
+				return nil, fmt.Errorf("%w: dropped %s invalid fields: %w", ErrSnapshot, k, ErrHeader)
 			}
 			val, err := d.Value.encode(k)
 			if err != nil {
