@@ -1,8 +1,8 @@
 ---
 id: "144"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: api
+reservada-em: 2026-12-15
 papel: api
 fase: F2
 spec: specs/009-api-http.md

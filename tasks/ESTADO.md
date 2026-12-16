@@ -13,7 +13,10 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 - 2026-12-11: specs aprovadas (D-0047); decisões D-0047 a D-0052 registradas; repositório Git e remoto privado criados.
 - 2026-12-11: tarefa 001 entregue (fcfdac0). D-0053 registrada.
 - 2026-12-11: tarefa 003 entregue (8e4fa18).
-- 2026-12-15: tarefa 132 entregue (11704c7): coleta e verificação automática de avisos de licença (`scripts/licenses/`, etapa `licenses` em `make check` e `make licenses-write`), comando `udns-server licenses` embutido para `linux/amd64` e `linux/arm64`, arquivo `/LICENSES` (`0444`, `0:0`) na imagem final (com `wantDockerfile` e `make containers` passando); cobertura `scripts/licenses` 91,8% e `cmd/udns-server` 96,7%; defeitos plantados (sem licença e GPL em dado embutido e npm) reprovados. Em revisão independente.
+- 2026-12-16: tarefa 137 entregue (e8681d1): persistido `shown/<id>` antes de exibir o DS (mantendo SERVFAIL sem assinatura, DS visível e retirada obrigatória após reinício); esperas de TTL antigo contadas a partir das respostas servidas por este servidor e só em tempo ligado (migração `0004_dnssec_waits_and_shown.sql`); `ConfirmDS` sem trava quando falta a parte privada antiga; `CapTTL` de 4 dias em zonas assinadas com aviso `CappedTTL`; `Store.SecureZone` sob fotografia única; 10 chaves + `wait_until` estável + `wait_ds_ttl`; `ErrWildcardNS` recusado em criação e alteração (`cut.test.` via `Apply` em `test/compare/ours.go` e teto em `collect.go`); `make validate` (5 resolvers, 7.289 respostas, 0 erradas, 16 SIGKILL) e 13/13 defeitos plantados pegos. Expansões de `arquivos` autorizadas pela sessão principal: `internal/store/{zones,sign,store,edit}.go`, `internal/store/waits_test.go`, `internal/api/dnssec_test.go`, `test/compare/{ours,collect}.go`, `scripts/licenses/rules.go`. Em revisão independente.
+- 2026-12-16: tarefa 148 entregue (ec042a4): cobertura unitária em `test/containers/interface_unit_test.go` para `buildImage` (`probe` modo `0755` sob `umask 077`, com `-buildvcs=false` em `run_test.go`) e `newRun` (`makeSharedDir` `0700` sob `umask 022` e `077`) + comentários de não paralelismo para `syscall.Umask`; ambas as mutações reprovadas e `make containers` aprovado. Revisada (aprovada sem achados).
+- 2026-12-16: tarefa 145 entregue (34285cb): seção `First administrator` em `docs/docker.md` para volume vazio sem gravar senha no histórico (`--env-file` `0600`, `UDNS_ADMIN_PASSWORD_FILE` e `-e`), testada em contêiner real com troca de senha e recriação sem credenciais. Revisada (aprovada com 1 achado baixo).
+- 2026-12-15: tarefa 132 entregue (11704c7): coleta e verificação automática de avisos de licença (`scripts/licenses/`, etapa `licenses` em `make check` e `make licenses-write`), comando `udns-server licenses` embutido para `linux/amd64` e `linux/arm64`, arquivo `/LICENSES` (`0444`, `0:0`) na imagem final (com `wantDockerfile` e `make containers` passando); cobertura `scripts/licenses` 91,8% e `cmd/udns-server` 96,7%; defeitos plantados (sem licença e GPL em dado embutido e npm) reprovados. Revisada (aprovada com 4 achados baixos).
 - 2026-12-15: tarefa 147 entregue (97f84c7): corrigido bug real de DNSSEC descoberto pela 111 (`Zone.Lookup` em nó de delegação com `NS` + `CNAME` agora usa `n.search(t)` para consultas `DS`, evitando `CNAME` sem `RRSIG`); reprodutor incorporado em `internal/dnssec/testdata/fuzz/FuzzSign/task147_ds_delegation_cname`. Revisada (aprovada sem achados).
 - 2026-12-15: tarefa 139 entregue (db8824a): servidor com `sync.peers` sem dados e sem `sync.new_group` responde `SERVFAIL`, `/readyz` 503, `udns_ready` 0, `healthcheck` falha, `/healthz` 200 e API 503 `not_ready`, com ponto único `firstCopyDone()` para a F3; watchdog testado; `log.file.dir` citado nos erros; itens da revisão 135 (`listHistory` com lotes tardios, NFC em `admin.username`, docs); `UDNS_SYNC_NEW_GROUP=true` temporário em `udns2`/`udns3` do dev compose (`make containers` passou em 81,8 s); 7/7 defeitos plantados pegos. Revisada (aprovada com 2 achados baixos).
 - 2026-12-15: tarefa 134 entregue (1e57f34): **edição parcial imutável de zonas e metas em zona grande atingidas** em 1 CPU e 256 MB (3 rodadas seguidas, 1 zona de 50 mil conjuntos, 4 leitores + 2 editores + 1.000 DNS qps): DNS p99 0,17–0,22 ms (meta ≤ 5), leituras p99 17,1–19,1 ms (meta ≤ 100), gravações p99 21,3–25,7 ms (meta ≤ 300), memória `VmHWM` 79 MB e pico cgroup 115 MB (meta ≤ 141); renovação urgente de 400 mil assinaturas DNSSEC com DNS p99 de 0,50 ms (antes, 41 ms). 34/34 defeitos plantados pegos. Observação: 6 logins Argon2id simultâneos em < 1 s sob `GOGC=200` chegam a `VmHWM` 142 MiB. Revisada (aprovada com 3 achados baixos).
@@ -155,15 +158,14 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 | Tarefa | Papel | Situação |
 |---|---|---|
 | 111 | revisor | em andamento (lacunas de memória e de transporte nos testes — rodando 3 rodadas do fuzzing após 147) |
-| 137 | dns | em andamento (esperas do DNSSEC e DS já mostrado) |
-| 145 | api | em andamento (primeiro acesso na imagem com volume vazio) |
-| 148 | revisor | em andamento (cobertura de permissões sob umask 077 nos testes da imagem) |
+| 138 | dados | em andamento (restauração de zona grande excluída) |
+| 144 | api | em andamento (conta esperada na gravação e achados da 141 + `docs/api.md` da 134) |
 
 ## Revisões pendentes
 
 - **No Antigravity**, outra instância do papel `revisor` revisa com Gemini 4 Carbon e esforço médio (ou no Codex com GPT-6.3 Astra, D-0048). A 0.0.3 exige as revisões da F2.
   Antes da 0.1.0, rever as partes sensíveis das tarefas 119 a 126.
-- Em curso: revisão independente da 132 (`11704c7`).
+- Em curso: revisão independente da 137 (`e8681d1`).
 - **Para a F3:** proteger `firstCopyDone()` em `cmd/udns-server/api.go:82-85` com `sync.Once` para evitar log duplicado em chamadas repetidas da sincronização (revisão da 139); fechar `release` em `t.Cleanup` em `TestServeStopStuckListener` (`cmd/udns-server/parts_test.go:751,756`).
 - **Falta na 129:** separação entre página e API com caminhos incomuns, e limites de conexão na interface (P-08): a proteção do modelo encerrou a primeira revisão. A revisão de conformidade terminou em 2026-12-15.
 - **Falta na 122:** tentativa de abuso contra o servidor em execução (P-08), antes da 0.1.0.
@@ -173,6 +175,12 @@ Retomada em 2026-12-15 no Antigravity com Gemini 4 Neon (implementação, esfor�
 
 A abrir quando as revisões em curso chegarem (por papel, para juntar com os achados): `dados` — `TestFileDiskFull` achar a pasta sem variável `UDNS_*` (aposenta `scripts/test-exec.sh`).
 
+
+Revisão da 148 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada sem achados (0 críticos, 0 altos, 0 médios, 0 baixos). Ambas as mutações capturadas; testes em contêiner Linux e `make containers` aprovados.
+
+Revisão da 145 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada com 1 achado baixo (`docs/docker.md:105-106`: trocar "a shell variable" por "an exported environment variable" para `-e UDNS_ADMIN_PASSWORD`). Fluxo completo validado em contêiner real e `make check` aprovado.
+
+Revisão da 132 (Gemini 4 Carbon / `pro`, 2026-12-16): aprovada com 4 achados baixos (nenhum crítico, alto ou médio). `make image` em rehearsal, imagens `amd64`/`arm64` e 15+ mutações validados. Achados baixos para manutenção futura: (1) `gopackages.go:179` comparar caminhos exatos em vez de prefixo `cmd/udns-server/licenses/`; (2) `webpackages.go:168` reprovar expressão SPDX só de operadores; (3) `webpackages.go:158` não repetir versão quando há 2 versões npm; (4) `revisor`: documentar etapa `licenses` em `docs/development.md`, verificar `/LICENSES` em `test/containers` e caso em `selftest.sh`.
 
 Revisão da 147 (Gemini 4 Carbon / `pro`, 2026-12-15): aprovada sem achados (0 críticos, 0 altos, 0 médios, 0 baixos). 5 de 5 mutações capturadas; `Responder.Respond` validado ponta a ponta (UDP/TCP, DO, NSEC/NSEC3) e 0 alocações em `Zone.Lookup` confirmadas.
 
