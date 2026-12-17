@@ -120,6 +120,12 @@
 #                stuck log destinations (FIFO + non-reading TCP syslog) with zero lost security
 #                records under DNS flood, and zero secret leaks across all logs in debug mode
 #                (specs/004, specs/014; test/retention); Docker must be running
+#   mvp          proves the Phase F5 MVP exit criteria end-to-end: 5 synchronized servers x 500
+#                DNSSEC-signed zones x 50,000 records x 10,000+ QPS/server (DO=1, >= 99% <= 5 ms)
+#                with concurrent API reads/writes, <= 1 s 4-peer propagation in 99% and full-scale
+#                crash/recovery convergence; 3-node rolling upgrade with 0 lost DNS queries; and
+#                defensive HTTP security / page-vs-API separation (specs/PLAN.md, D-0007,
+#                specs/003; test/mvp); Docker must be running
 #   fuzz         runs every fuzz target of the repository, FUZZ_SECONDS in all, and fails on an
 #                input that breaks one or that never ends (scripts/check-fuzz.sh)
 #
@@ -269,7 +275,7 @@ endif
 # the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget licenses compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme backup mcp retention fuzz
+override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme backup mcp retention mvp fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -340,7 +346,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme backup mcp retention fuzz \
+.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme backup mcp retention mvp fuzz \
 	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write licenses licenses-write compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -566,6 +572,12 @@ retention:
 	@$(call banner,retention: specs/004 periods switch restart stuck logs and debug leak scan)
 	@$(CACHED) sh $(ROOT)/scripts/check-retention.sh $(CACHE_DIR) || \
 		$(call fail,retention,retention periods switch expiry stuck logs or leak scan failed; see the output above)
+
+# Nothing of it enters the product. See scripts/check-mvp.sh.
+mvp:
+	@$(call banner,mvp: 5-node full MVP scale rolling upgrade and defensive HTTP security)
+	@$(CACHED) sh $(ROOT)/scripts/check-mvp.sh $(CACHE_DIR) || \
+		$(call fail,mvp,MVP scale rolling upgrade or HTTP security checks failed; see the output above)
 
 # Fixed here, for all the targets together: see "Long fuzzing" in docs/development.md for why it is
 # this long, and for how to run it longer.

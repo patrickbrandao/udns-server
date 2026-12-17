@@ -109,6 +109,7 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `backup` | Runs VersityGW (S3), Pebble ACME CA and `udns-server` containers to verify local+S3 encrypted backups, tamper/wrong-key zero-write rejection, full `--new-group` restoration without old `master.key` (same DS records + empty 2nd node sync), `--zone` restoration, and self-ACME HTTPS via HTTP-01 and TLS-ALPN-01 ([below](#backup-mcp-and-retention-e2e)) |
 | `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` verifying auth/transport refusals, all 10 tools with `origin="mcp"`, prompt-injection TXT isolation, and the full role matrix across all token roles ([below](#backup-mcp-and-retention-e2e)) |
 | `retention` | Verifies every `specs/004` retention period (including 30d S3 rotation on VersityGW), timed `query-log`/`debug` auto-expiry across real process restart, stuck log destinations (FIFO + non-reading TCP syslog) with zero security-log loss under DNS flood, and zero secret leaks in debug mode ([below](#backup-mcp-and-retention-e2e)) |
+| `mvp` | Proves the Phase F5 MVP exit criteria end-to-end: 5 synchronized 1 CPU / 256 MB servers with 500 DNSSEC-signed zones (50,000 records) at 10,000+ qps/server (`DO=1`, >= 99% <= 5 ms), concurrent API reads/writes + <= 1 s 4-peer propagation in 99% and crash/recovery convergence; 3-node rolling upgrade with 0 lost DNS queries; and defensive HTTP security / page-vs-API separation ([below](#mvp-scale-rolling-upgrade-and-http-security)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
 and prints `check-full: all steps passed`.
@@ -1082,6 +1083,34 @@ containers:
    `service.log`, `query.log`, `debug.log`, `config check`, `audit_log`, and `access_log` for all secrets, `master.key`,
    and DNSSEC private keys.
 
+## MVP scale, rolling upgrade and HTTP security
+
+`make mvp` (`scripts/check-mvp.sh`, `test/mvp`) proves the Phase F5 MVP exit criteria (`specs/PLAN.md`, `D-0007`,
+`specs/003:163`, and `P-08`) against real read-only, non-root `udns-server` Docker containers:
+
+1. **Full MVP scale (`D-0007`, `specs/PLAN.md:86-87`):** starts 5 synchronized servers in full mesh under `specs/003`
+   limits (1 CPU, 256 MB RAM, read-only root, non-root UID 10001), seeds 500 DNSSEC-signed zones (50,000 records) on
+   `ns1` and replicates them to all 5 nodes via snapshot; verifies >= 10,000 queries/s (`DO=1`) per server across all 5
+   nodes with >= 99% server processing <= 5 ms, 0 `SERVFAIL`, 0 errors and 0 missing `RRSIG`; runs a simultaneous
+   5-node DNS window with concurrent API reads (p99 <= 100 ms), writes (p99 <= 300 ms) and 4-peer propagation
+   (<= 1 s in >= 99%); then kills `ns5` (`docker kill`), continues DNS queries and API mutations on `ns1..ns4`,
+   restarts `ns5`, and confirms exact convergence of all 500 signed zones and mutations across all 5 nodes.
+2. **Rolling upgrade without lost DNS queries (`specs/003:163`):** runs a 3-node synchronized group with a DNSSEC-signed
+   zone under continuous DNS `DO=1` failover traffic and periodic API writes while stopping (`SIGTERM`, exit code 0 in
+   <= 10 s) and restarting one server at a time, waiting for `/readyz == 200` and `synchronized` state before advancing;
+   asserts 0 failed/lost DNS queries across the entire window and exact final convergence.
+3. **Defensive HTTP security and page-vs-API/MCP separation (`P-08`):** exercises `udns-server` directly (HTTP/HTTPS
+   and published Docker HTTP port) and behind a real HTTP/HTTPS reverse proxy on the Docker network:
+   - unusual normalized/encoded paths (`/api`, `/api/`, `/./api/v1/status`, `/x/../api/v1/status`, `/%61pi/v1/status`,
+     `//api/v1/status`, `/api/v1/zones/..%2f..%2fstatus`, `/api/v1/nonexistent`, `/./mcp`, `/x/../mcp`): 0 HTML leaks,
+     0 auth bypasses, and shared per-IP rate limiting;
+   - connection and abuse limits: 64-connection per-IP ceiling refuses excess connections from IP A without affecting
+     IP B, `POST /api/v1/session` > 32 KiB returns `413 body_too_large`, slow-drip header connections close at
+     `ReadHeaderTimeout`, and static `/` + API bursts leave DNS at 0 errors and `cgroup memory.peak` <= 256 MiB;
+   - forged proxy headers and insecure transport: plain-HTTP credentials, forged `X-Forwarded-Proto: https` from
+     untrusted IPs, mixed `X-Forwarded-Proto` via HTTP proxy, and rotating spoofed/multiple `X-Forwarded-For` headers
+     are all rejected safely.
+
 ## Pinned tools
 
 The versions are set at the top of the `Makefile`. Changing one makes the next run install it.
@@ -1146,6 +1175,9 @@ pinned in `web/package-lock.json`.
   prompt-injection TXT isolation, and the 5-role × 10-tool matrix. To run the step alone: `make mcp`.
 - **retention:** prints all `specs/004` purge counts, restart-safe `query-log`/`debug` auto-expiry, stuck-log DNS flood
   p99 latency and security-log preservation, and the zero-leak debug log scan. To run the step alone: `make retention`.
+- **mvp:** prints per-node and simultaneous 5-node scale metrics (QPS, server p99, API p99, 4-peer propagation
+  percentiles, outage/convergence and `cgroup memory.peak`), 3-node rolling-upgrade failover/loss counts, and all `P-08`
+  HTTP security checks. To run the step alone: `make mvp`.
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
   for longer, as the message says, so that the go command finds which input it is. When it keeps memory, the output has the
