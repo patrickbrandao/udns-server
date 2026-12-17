@@ -2,8 +2,9 @@
 
 User documentation for operators, administrators and developers, derived from the [specifications](../specs/INDEX.md).
 
-[Docker](docker.md) and [Command line](cli.md) say how to start a server. Pages are added along with each feature.
+[Installation](installation.md), [Docker](docker.md) and [Command line](cli.md) say how to install and operate a server.
 
+- [Installation](installation.md)
 - [Command line](cli.md)
 - [Web interface](web-interface.md)
 - [API](api.md)
