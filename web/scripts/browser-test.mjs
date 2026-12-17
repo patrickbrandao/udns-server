@@ -189,10 +189,12 @@ async function checkKeyboard(browser, base, width) {
   );
   if (!inMain) fail(`${label}: the skip link does not move focus to the content`);
 
+  await page.getByRole("link", { name: "example.net", exact: true }).waitFor();
   await tabTo("example.net");
   await page.keyboard.press("Enter");
   await expectFocus("example.net Records", "after opening the zone");
 
+  await page.getByRole("button", { name: "Edit www AAAA", exact: true }).waitFor();
   await tabTo("Edit www AAAA");
   await page.keyboard.press("Enter");
   const dialog = page.getByRole("dialog", { name: "Edit www AAAA" });
