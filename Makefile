@@ -96,6 +96,15 @@
 #                zones (50,000 records) and 1 signed zone (49,000 sets) at 10,000+ qps with
 #                concurrent API reads, writes and logins, comparing against an in-run machine
 #                reference (specs/000, specs/003, specs/009; test/load); Docker must be running
+#   sync         runs 5 real servers behind a TCP latency/partition proxy (100 ms simulated latency,
+#                99% <= 1 s propagation), chaos with partitions, SIGKILL and snapshot recovery,
+#                slow-peer isolation, zero-downtime SIGHUP secret rotation on 3 servers, minor
+#                version compatibility and D-0012 channel security proofs (specs/008; test/sync);
+#                Docker must be running
+#   acme         runs a 2-node synchronized group and Pebble ACME CA querying ns2 while Certbot
+#                (HTTP API acme_only token) and lego (RFC 2136 DNS UPDATE + acme_only TSIG) obtain
+#                verified certificates via ns1, plus mandatory negative security tests (specs/013;
+#                test/acme); Docker must be running
 #   fuzz         runs every fuzz target of the repository, FUZZ_SECONDS in all, and fails on an
 #                input that breaks one or that never ends (scripts/check-fuzz.sh)
 #
@@ -245,7 +254,7 @@ endif
 # the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget licenses compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load fuzz
+override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -316,7 +325,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load fuzz \
+.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme fuzz \
 	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write licenses licenses-write compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -512,6 +521,18 @@ load:
 	@$(call banner,load: DNS and API performance at reference scale in Docker containers)
 	@$(CACHED) sh $(ROOT)/scripts/check-load.sh $(CACHE_DIR) || \
 		$(call fail,load,performance or scale goals failed; see the output above)
+
+# Nothing of it enters the product. See scripts/check-sync.sh.
+sync:
+	@$(call banner,sync: multi-master propagation chaos secret rotation compatibility and D-0012 security)
+	@$(CACHED) sh $(ROOT)/scripts/check-sync.sh $(CACHE_DIR) || \
+		$(call fail,sync,synchronization propagation chaos or channel security checks failed; see the output above)
+
+# Nothing of it enters the product. See scripts/check-acme.sh.
+acme:
+	@$(call banner,acme: Pebble DNS-01 issuance with Certbot and lego plus negative security tests)
+	@$(CACHED) sh $(ROOT)/scripts/check-acme.sh $(CACHE_DIR) || \
+		$(call fail,acme,ACME DNS-01 issuance or negative security checks failed; see the output above)
 
 # Fixed here, for all the targets together: see "Long fuzzing" in docs/development.md for why it is
 # this long, and for how to run it longer.

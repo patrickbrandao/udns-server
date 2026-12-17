@@ -7,6 +7,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- `make check-full` adds two phase F3 containerized end-to-end verification steps: `sync` (`test/sync`,
+  `scripts/check-sync.sh`) proves 5-server propagation under 100 ms simulated one-way latency (99% <= 1 s), network
+  partitions, random `SIGKILL` crashes/restarts and full `snapshot` recovery convergence (RRsets, DNSSEC, history),
+  slow/stalled peer isolation, zero-downtime `SIGHUP` group-secret rotation on 3 servers (<= 5 s disconnect),
+  bidirectional minor-version compatibility, and D-0012 channel security attacks (TLS < 1.3, pre-auth, wrong secret,
+  cross-session HMAC replay, role reflection, active MITM, removed server, and > 4 MiB / malformed frames); `acme`
+  (`test/acme`, `scripts/check-acme.sh`) runs a real Pebble ACME CA querying `ns2` while two independent ACME clients —
+  Certbot via the HTTP API (`acme_only` token) and `lego` via RFC 2136 DNS UPDATE (`acme_only` TSIG key) — issue
+  verified wildcard+apex certificates via `ns1`, alongside mandatory negative scope, replay, clock-skew, and tampered
+  MAC tests.
 - `udns-server serve` wires the multi-master TLS 1.3 synchronization engine (`internal/sync`), live DNS UPDATE + TSIG
   key lookup (`internal/server`, `internal/auth`), DNSSEC group coordination (`SignerOptions.Group`), live `/status` and
   `/servers` synchronization state, Prometheus `udns_sync_*` metrics at `/metrics`, persistent `first_copy_done` waiting

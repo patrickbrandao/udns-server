@@ -104,9 +104,11 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `crash` | Kills a process that writes batches, hundreds of times, at random moments: each batch has to be whole or absent after the restart ([below](#interrupted-writes)) |
 | `roles` | Runs the real server in a 1 CPU / 256 MB container behind a real reverse proxy and checks published-port HTTP refusal, `%2F` URLs behind proxy, every route of `openapi.yaml` across all roles and credentials, `X-UDNS-Account`, and 100 simultaneous logins ([below](#end-to-end-role-matrix-and-load)) |
 | `load` | Runs the real server in 1 CPU / 1 GB and 1 CPU / 256 MB containers with 500 signed zones (50,000 records) and 1 signed zone (49,000 sets) at 10,000+ qps with concurrent API reads, edits and logins, calibrated against an in-run machine reference ([Performance](performance.md)) |
+| `sync` | Runs 5 real servers behind a TCP latency/partition proxy (100 ms simulated latency, 99% <= 1 s propagation), chaos with partitions, `SIGKILL` and full snapshot recovery, slow-peer isolation, zero-downtime `SIGHUP` secret rotation on 3 servers, minor version compatibility and D-0012 channel security proofs ([below](#synchronization-chaos-and-acme-dns-01)) |
+| `acme` | Runs a 2-node synchronized group and Pebble ACME CA querying `ns2` while two independent clients (Certbot via HTTP API `acme_only` token and `lego` via RFC 2136 DNS UPDATE + `acme_only` TSIG) issue verified certificates via `ns1`, plus negative scope/replay/clock/MAC tests ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
-and prints `check-full: all steps passed`. Network faults join `make check-full` in later phases.
+and prints `check-full: all steps passed`.
 
 ### What may change the steps
 
@@ -988,6 +990,45 @@ queries/s with concurrent API reads, edits, and logins. Each scenario records th
 an in-run CPU/cache and scheduling-jitter reference measured during the same window, avoiding false positives from
 external machine slowness while failing on a 2× response-time regression. See [Performance](performance.md).
 
+## Synchronization chaos and ACME DNS-01
+
+`make sync` (`scripts/check-sync.sh`, `test/sync`) runs real `udns-server` containers behind a programmable TCP latency
+and partition proxy on an isolated Docker bridge network:
+
+1. **Propagation SLA (specs/008 RNF-01, D-0005):** 5 servers with 100 ms simulated one-way latency (200 ms RTT) and
+   concurrent edits on all 5; measures per-peer and all-4-peers propagation (p50/p95/p99/max) and fails unless at least
+   99% of edits become visible on all other peers in <= 1 s.
+2. **Chaos and convergence (specs/008):** enables DNSSEC, splits the group (`{ns1,ns2}` vs `{ns3,ns4,ns5}`), creates
+   conflicting LWW and CNAME-vs-A writes, runs random `SIGKILL` crashes and restarts, heals the partition, joins a fresh
+   6th server (`ns6`) that recovers via full `snapshot` (`udns_sync_snapshots_received_total >= 1`), verifies exact
+   convergence of RRsets, DNS answers (`DO=1`), DNSSEC keys and history across all 6 nodes, and removes `ns6` via API.
+3. **Slow/stalled peer isolation (specs/008):** attaches an authenticated peer that stops reading its TCP socket while
+   bursting large batches on `ns1`; verifies local write latency does not stall, `udns_sync_slow_peer_drops_total`
+   increases, and healthy peers continue replicating.
+4. **Zero-downtime secret rotation (specs/008):** rotates `sync.group_secret` across 3 real servers via `SIGHUP`
+   (`group_secret` + `group_secret_previous`, then removing `group_secret_previous`), monitoring connectivity every
+   100 ms to confirm max disconnect <= 5 s and verifying that the retired secret is refused afterward.
+5. **Protocol version compatibility (specs/008):** runs a real `internal/sync` engine speaking only the previous minor
+   protocol version against `ns1` to verify bidirectional replication, and confirms an incompatible version (`99`) is
+   rejected with `incompatible_version` and surfaced in `GET /api/v1/status`.
+6. **Channel security proof (D-0012):** tests against the real `ns1` server that TLS < 1.3, pre-auth messages, wrong
+   secrets, cross-session replayed HMACs, role reflection, active TLS 1.3 MITM with an attacker certificate, removed
+   server identities, and malformed or > 4 MiB frames are all rejected without disrupting server health.
+
+`make acme` (`scripts/check-acme.sh`, `test/acme`) starts a 2-node synchronized `udns-server` group (`ns1`, `ns2`) and a
+real Pebble ACME CA configured with `-dnsserver` pointing exclusively to `ns2:2053`, while both independent ACME clients
+write `_acme-challenge` TXT records exclusively to `ns1`:
+
+1. **Client 1 — Certbot (HTTP API):** issues a real certificate for `api.acme.example` and `*.api.acme.example` using
+   an `acme_only` API token via `--manual-auth-hook` / `--manual-cleanup-hook`, verified against Pebble's issuer root CA
+   (`/roots/0`) and confirming challenge cleanup on both `ns1` and `ns2`.
+2. **Client 2 — `lego` (RFC 2136 DNS UPDATE + TSIG):** issues a real certificate for `tsig.acme.example` and
+   `*.tsig.acme.example` using an `acme_only` HMAC-SHA-256 TSIG key, verified against Pebble's issuer root CA and
+   confirming challenge cleanup.
+3. **Negative tests (specs/013):** proves that both the `acme_only` API token and `acme_only` TSIG key refuse every
+   name/type outside `_acme-challenge` TXT under `acme_name`, and that unsigned, replayed (UDP and TCP), out-of-window
+   (`-360s` / `+360s`), and MAC-tampered DNS UPDATE messages are refused.
+
 ## Pinned tools
 
 The versions are set at the top of the `Makefile`. Changing one makes the next run install it.
@@ -1000,6 +1041,7 @@ The versions are set at the top of the `Makefile`. Changing one makes the next r
 | Linux test image | `golang:1.27.5-trixie`, pinned by digest |
 | BIND, Knot and NSD (`compare`) | 9.20.30, 3.4.6 and 4.12.0, the packages of Debian 13 in `test/compare/Dockerfile`, on an image pinned by digest |
 | unbound and ldns (`validate`) | 1.26.2 and 1.8.4, the packages of Debian 13 in the same file. The other validators are the ones of BIND and Knot |
+| Pebble, Certbot and `lego` (`acme`) | `v2.10.3`, `5.12.0` and `v5.10.3`, multi-arch images pinned by digest in `scripts/check-acme.sh` |
 
 gofmt comes with the Go toolchain of `go.mod`. Prettier, ESLint, TypeScript, the test runner and playwright-core are
 pinned in `web/package-lock.json`.
@@ -1038,6 +1080,11 @@ pinned in `web/package-lock.json`.
   reference (`ref_unit` and `machine_p99`). Fails on throughput below 10,000 qps, server DNS processing p99 above 5 ms,
   API read p99 above 100 ms, API write p99 above 300 ms, any DNS/API error or `SERVFAIL`, container OOM, or a 2× response
   time regression relative to `ref_unit`. To run the step alone: `make load`. See [Performance](performance.md).
+- **sync:** prints propagation percentiles (p50/p95/p99/max), chaos convergence and snapshot recovery counts, slow-peer
+  write latencies and drop counter, secret-rotation max disconnect time, minor-version compatibility results, and D-0012
+  security proof results. To run the step alone: `make sync`.
+- **acme:** prints Certbot (API) and `lego` (DNS UPDATE + TSIG) issuance, X.509 verification against Pebble's root CA,
+  challenge cleanup verification, and negative security checks. To run the step alone: `make acme`.
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
   for longer, as the message says, so that the go command finds which input it is. When it keeps memory, the output has the
