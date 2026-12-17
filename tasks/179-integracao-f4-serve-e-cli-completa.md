@@ -6,10 +6,9 @@ reservada-em:
 papel: api
 fase: F4
 spec: specs/016-configuracao-e-cli.md
-depende-de: ["173", "174", "175", "176", "177", "178"]
+depende-de: ["173", "174", "175", "176", "177", "178", "184"]
 arquivos:
   - cmd/udns-server/
-  - internal/server/
   - deploy/examples/config.yaml
   - docs/cli.md
   - docs/logs.md
