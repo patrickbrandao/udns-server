@@ -1,6 +1,8 @@
 ---
 id: "192"
-status: aberta
+status: em-andamento
+responsavel: agy/revisor-192
+reservada-em: 2026-12-17
 papel: revisor
 fase: F5
 spec: specs/003-infraestrutura-e-operacao.md
