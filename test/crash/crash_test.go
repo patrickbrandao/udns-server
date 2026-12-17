@@ -543,6 +543,20 @@ func TestOldDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Confirm makeOldDatabase dropped every table from migrations 2..6, leaving only server at schema v1.
+	oldDB, err := openDatabase(filepath.Join(base, databaseFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldTables string
+	if err := oldDB.QueryRowContext(ctx, "SELECT group_concat(name, ',' ORDER BY name) FROM sqlite_schema WHERE type = 'table'").Scan(&oldTables); err != nil {
+		_ = oldDB.Close()
+		t.Fatal(err)
+	}
+	_ = oldDB.Close()
+	if oldTables != "server" {
+		t.Fatalf("makeOldDatabase left tables %q, want only %q", oldTables, "server")
+	}
 	if err := checkSchemaCopy(ctx, base, 1); err == nil || !strings.Contains(err.Error(), "without a copy") {
 		t.Errorf("there is no copy yet: got %v", err)
 	}
@@ -559,9 +573,21 @@ func TestOldDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current < 4 {
-		t.Fatalf("expected current schema version >= 4, got %d", current)
+	if current < 6 {
+		t.Fatalf("expected current schema version >= 6 (migration 0006), got %d", current)
 	}
+	migDB, err := openDatabase(filepath.Join(base, databaseFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tbl := range []string{"audit_log", "access_log", "local_switch"} {
+		var exists int
+		if err := migDB.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?", tbl).Scan(&exists); err != nil || exists != 1 {
+			_ = migDB.Close()
+			t.Fatalf("migrated database missing migration 0006 table %q: exists=%d err=%v", tbl, exists, err)
+		}
+	}
+	_ = migDB.Close()
 	v1Bytes, err := os.ReadFile(filepath.Join(base, schemaCopyFile(1)))
 	if err != nil {
 		t.Fatal(err)

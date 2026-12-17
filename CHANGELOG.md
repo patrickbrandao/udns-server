@@ -7,6 +7,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- Phase F4 containerized end-to-end verification steps in `make check-full` (`test/backup`, `test/mcp`,
+  `test/retention`, `test/crash`, `scripts/check-backup.sh`, `scripts/check-mcp.sh`, `scripts/check-retention.sh`,
+  `Makefile`, `docs/development.md`): `make backup` verifies encrypted local + S3 backups against pinned multi-arch
+  VersityGW, independent AWS SigV4 download and zero-write rejection of 1-bit tampered / wrong-key backups, full
+  `--new-group` restoration without the old `master.key` (new `ServerID`, identical DNSSEC DS records for NSEC3/NSEC
+  zones, working accounts/tokens/TSIG, and a fresh empty 2nd node syncing), `--zone` restoration after deletion, and
+  server self-ACME HTTPS issuance against Pebble via both HTTP-01 and TLS-ALPN-01; `make mcp` exercises an independent
+  Streamable HTTP JSON-RPC 2.0 MCP client across transport/auth refusals, all 10 tools with `origin="mcp"` history,
+  prompt-injection TXT isolation, and the full role matrix (`viewer`, `editor`, `scoped_admin`, `global_admin`,
+  `acme_only`); `make retention` proves every `specs/004` retention period (including S3 30-day rotation on VersityGW),
+  restart-safe `query-log`/`debug` auto-expiry, stuck log destinations (FIFO + non-reading TCP syslog) with zero
+  security-log loss under DNS flood, and zero secret leaks across all logs in debug mode; and `test/crash` now verifies
+  migration `0006` (`audit_log`, `access_log`, `local_switch`).
 - Phase F4 server integration and full CLI (`cmd/udns-server/`, `deploy/examples/config.yaml`, `docs/cli.md`,
   `docs/logs.md`, `docs/configuration.md`): mounted `internal/mcp` at `/mcp` alongside `/api` and the web interface
   (with `SIGHUP` trusted-proxy reload); integrated `internal/cert` ACME HTTPS issuance/renewal (HTTP-01 on `http.listen`
