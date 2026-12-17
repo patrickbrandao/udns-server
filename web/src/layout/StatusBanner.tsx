@@ -27,7 +27,9 @@ function describe(status: Status): Description | undefined {
     case "isolated":
       return {
         problem:
-          peers_total === 1 ? (
+          peers_total === 0 ? (
+            <>{server} is isolated: it does not reach any other server.</>
+          ) : peers_total === 1 ? (
             <>{server} is isolated: it does not reach the other server.</>
           ) : (
             <>

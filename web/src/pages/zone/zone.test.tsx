@@ -1883,6 +1883,51 @@ describe("TSIG keys", () => {
     );
   });
 
+  it("does not instruct a viewer to delete stale _acme-challenge records while keeping the filter link", async () => {
+    // Singular: mock data for example.net starts with one stale challenge.
+    const singular = await renderAs("viewer", "/zones/example.net");
+    await screen.findByText("ACME challenges left behind");
+    expect(screen.getByText(/One TXT record in/)).toBeDefined();
+    expect(
+      screen.getByText(
+        /is older than 24 hours\. Ask an editor to delete it if the client that created it has finished\./,
+      ),
+    ).toBeDefined();
+    expect(screen.queryByText(/\. Delete it/)).toBeNull();
+    expect(screen.getByRole("link", { name: "Show it" }).getAttribute("href")).toBe(
+      "/zones/example.net?name=_acme-challenge&type=TXT",
+    );
+    expect(await seriousViolations(singular.container)).toEqual([]);
+    singular.unmount();
+
+    // Plural: two stale challenges as viewer.
+    const { transport } = transportModule;
+    vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
+      const response = await transport(path, init);
+      if (path !== "/api/v1/zones/example.net" || (init.method ?? "GET") !== "GET") return response;
+      const body = (await response.json()) as Record<string, unknown>;
+      return Response.json(
+        {
+          ...body,
+          stale_challenges: ["_acme-challenge", "_acme-challenge.www"],
+        },
+        { status: response.status, headers: response.headers },
+      );
+    });
+    await renderAs("viewer", "/zones/example.net");
+    await screen.findByText("ACME challenges left behind");
+    expect(screen.getByText(/2 TXT records in/)).toBeDefined();
+    expect(
+      screen.getByText(
+        /are older than 24 hours\. Ask an editor to delete them if the clients that created them have finished\./,
+      ),
+    ).toBeDefined();
+    expect(screen.queryByText(/\. Delete them/)).toBeNull();
+    expect(screen.getByRole("link", { name: "Show them" }).getAttribute("href")).toBe(
+      "/zones/example.net?name=_acme-challenge&type=TXT",
+    );
+  });
+
   it("creates a key with full options, handles 409/412 errors and reloads on conflict", async () => {
     vi.stubEnv("TZ", "Asia/Tokyo");
     const { user } = await renderAs("editor", "/zones/example.net/tsig-keys");

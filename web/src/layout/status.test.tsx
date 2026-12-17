@@ -250,29 +250,36 @@ describe("state of the server", () => {
     ).toBeNull();
   });
 
-  it("uses singular phrasing for one peer when isolated and for one missing secret", async () => {
-    const { transport } = transportModule;
-    await api.login("admin", simulatedPassword);
-    const base = (await (await transport("/api/v1/status", { method: "GET" })).json()) as Record<
-      string,
-      unknown
-    >;
-    const answer = Response.json({
-      ...base,
-      state: "isolated",
-      peers_total: 1,
-      peers_connected: 0,
-      missing_secrets: 1,
-      warnings: [],
-    });
-    answerStatus(() => answer.clone());
-    const { user } = await renderAs("admin", "/zones");
-    expect(
-      await screen.findByText(/ns1 is isolated: it does not reach the other server\./),
-    ).toBeDefined();
-    await user.click(await screen.findByText("1 warning for administrators."));
-    expect(
-      screen.getByText(/^The secret part of 1 item has not arrived from the other servers yet\./),
-    ).toBeDefined();
-  });
+  it.each([
+    [0, "ns1 is isolated: it does not reach any other server."],
+    [1, "ns1 is isolated: it does not reach the other server."],
+    [2, "ns1 is isolated: it reaches none of the other 2 servers."],
+  ] as const)(
+    "uses accurate isolated phrasing for %d peers and singular phrasing for one missing secret",
+    async (peersTotal, expectedProblem) => {
+      const { transport } = transportModule;
+      await api.login("admin", simulatedPassword);
+      const base = (await (await transport("/api/v1/status", { method: "GET" })).json()) as Record<
+        string,
+        unknown
+      >;
+      const answer = Response.json({
+        ...base,
+        state: "isolated",
+        peers_total: peersTotal,
+        peers_connected: 0,
+        missing_secrets: 1,
+        warnings: [],
+      });
+      answerStatus(() => answer.clone());
+      const { user } = await renderAs("admin", "/zones");
+      const region = within(await screen.findByRole("status", { name: "Server state" }));
+      expect(await region.findByText(expectedProblem)).toBeDefined();
+      expect(region.queryByText(/0 servers/)).toBeNull();
+      await user.click(await region.findByText("1 warning for administrators."));
+      expect(
+        region.getByText(/^The secret part of 1 item has not arrived from the other servers yet\./),
+      ).toBeDefined();
+    },
+  );
 });

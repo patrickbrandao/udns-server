@@ -209,8 +209,12 @@ function ZoneFrame({ name }: { name: string }) {
                     : `${String(zone.stale_challenges.length)} TXT records`}{" "}
                   in <code>_acme-challenge</code>{" "}
                   {zone.stale_challenges.length === 1
-                    ? "is older than 24 hours. Delete it if the client that created it has finished."
-                    : "are older than 24 hours. Delete them if the clients that created them have finished."}{" "}
+                    ? canEdit
+                      ? "is older than 24 hours. Delete it if the client that created it has finished."
+                      : "is older than 24 hours. Ask an editor to delete it if the client that created it has finished."
+                    : canEdit
+                      ? "are older than 24 hours. Delete them if the clients that created them have finished."
+                      : "are older than 24 hours. Ask an editor to delete them if the clients that created them have finished."}{" "}
                   <Link to={`${base}?name=_acme-challenge&type=TXT`}>
                     {zone.stale_challenges.length === 1 ? "Show it" : "Show them"}
                   </Link>

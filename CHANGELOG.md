@@ -5,6 +5,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Added
+
+- Web interface (phase F3): **Servers** (administrators) and **TSIG keys** (zone editors and administrators) are enabled
+  in the menus and connected to the real API, leaving only F4 screens and controls (query logging, debug mode, audit and
+  access logs) hidden until their routes arrive; the status banner links administrators to **Servers** and uses accurate
+  zero/singular/plural phrasing for isolated peers and missing secrets; the stale `_acme-challenge` warning adapts its
+  wording for viewers and plural counts; DNSSEC `confirm-ds` and `confirm-ds-removed` offer explicit `lost_private`
+  recovery after a `secret_missing` refusal; and the real browser test (`web/scripts/browser/real.mjs`) covers both F2
+  and F3 screens and error flows.
+
 ## [0.0.3] - 2026-12-16
 
 Authoritative server (phase F2): a complete standalone authoritative DNS server with DNSSEC (ECDSA P-256, NSEC3/NSEC,

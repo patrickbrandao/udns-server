@@ -1,9 +1,9 @@
-// The interface that the server delivers, with a real server behind it: every F2 screen in its
-// main flow and an error flow (sign-in, password, zones, reverse zones, records with dry-run
-// simulation, DNSSEC, history and restoration, accounts, permissions and tokens), the role matrix
-// of admin/editor/viewer, two administrators in the same account, what is undone while it is being
-// saved, what is saved right after another save or with a session that ended, two tabs, and who
-// loses the role in a zone.
+// The interface that the server delivers, with a real server behind it: every F2 and F3 screen in
+// its main flow and an error flow (sign-in, password, zones, reverse zones, records with dry-run
+// simulation, DNSSEC with lost_private recovery, TSIG keys, servers, history and restoration,
+// accounts, permissions and tokens), the role matrix of admin/editor/viewer, two administrators in
+// the same account, what is undone while it is being saved, what is saved right after another save
+// or with a session that ended, two tabs, and who loses the role in a zone.
 import {
   checkTabOrder,
   controls,
@@ -194,7 +194,7 @@ async function zonesAndReverse({ page, ask, check, label }) {
     .waitFor();
   await settle(page);
   if (await button(page, "Turn query logging on").isVisible()) {
-    fail(`${label}: settings shows query logging, whose API is not in F2`);
+    fail(`${label}: settings shows query logging, whose API is not in F3`);
   }
   await button(page, "Delete zone…").click();
   const del = dialogOf(page, "Delete zone");
