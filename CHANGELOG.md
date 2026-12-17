@@ -5,18 +5,40 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-17
+
+Multi-server synchronization, history and ACME DNS-01 (phase F3): independent servers now form a synchronized
+multi-master group over TLS 1.3 with shared-secret proof, support RFC 2136 DNS UPDATE with TSIG alongside API tokens
+for ACME DNS-01, and expose live cluster status, servers, and TSIG keys in the API and web interface. MCP, full CLI,
+self-ACME HTTPS certificates, query logging, and backup/retention come in 0.0.5 (phase F4). The binaries are not signed.
+
 ### Added
 
+- Multi-master synchronization engine (`internal/sync`) and storage primitives (`internal/store`, migration `0005`):
+  TLS 1.3 (`MinVersion: tls.VersionTLS13`) with mutual HMAC-SHA-256 over TLS 1.3 `ExportKeyingMaterial` and peer role
+  (`D-0011`, `D-0012`), 4-byte length-prefixed UTF-8 JSON framing (4 MiB limit), protocol version negotiation (current
+  and previous minor), group identity verification and initial-copy adoption, automatic peer discovery and simultaneous
+  connection tie-breaking, incremental batch exchange, bounded per-connection missing-private resends, full snapshot
+  export/import, `server.Group` DNSSEC coordination, zero-downtime `group_secret` / `group_secret_previous` rotation,
+  and slow-peer isolation.
+- RFC 2136 / RFC 3007 DNS UPDATE and RFC 8945 TSIG authentication (`internal/dns`, `internal/server`) written in-project
+  without external DNS libraries (`D-0024`), supporting TSIG on both `QUERY` and `UPDATE`, asynchronous update execution
+  outside the TCP query workers, bounded replay protection, UDP rate-limit weighting for TSIG verification, and
+  `acme_only` key scope enforcement.
+- Phase F3 HTTP API routes (`openapi.yaml`, `internal/api`, `test/roles`): `GET`/`POST`/`DELETE /zones/{zone}/tsig-keys`,
+  `GET`/`DELETE /servers`, live synchronization status via `SyncProvider` on `GET /status` and `GET /servers`, and
+  DNSSEC `lost_private` recovery on `confirm-ds` / `confirm-ds-removed` (`35` active operations × `12` actors = `420`
+  role-matrix checks).
 - `make check-full` adds two phase F3 containerized end-to-end verification steps: `sync` (`test/sync`,
   `scripts/check-sync.sh`) proves 5-server propagation under 100 ms simulated one-way latency (99% <= 1 s), network
   partitions, random `SIGKILL` crashes/restarts and full `snapshot` recovery convergence (RRsets, DNSSEC, history),
   slow/stalled peer isolation, zero-downtime `SIGHUP` group-secret rotation on 3 servers (<= 5 s disconnect),
   bidirectional minor-version compatibility, and D-0012 channel security attacks (TLS < 1.3, pre-auth, wrong secret,
-  cross-session HMAC replay, role reflection, active MITM, removed server, and > 4 MiB / malformed frames); `acme`
-  (`test/acme`, `scripts/check-acme.sh`) runs a real Pebble ACME CA querying `ns2` while two independent ACME clients —
-  Certbot via the HTTP API (`acme_only` token) and `lego` via RFC 2136 DNS UPDATE (`acme_only` TSIG key) — issue
-  verified wildcard+apex certificates via `ns1`, alongside mandatory negative scope, replay, clock-skew, and tampered
-  MAC tests.
+  cross-session HMAC replay, role reflection, active MITM against both wire and real `sync.Engine`, removed server, and
+  > 4 MiB / malformed frames); `acme` (`test/acme`, `scripts/check-acme.sh`) runs a real Pebble ACME CA querying `ns2`
+  while two independent ACME clients — Certbot via the HTTP API (`acme_only` token) and `lego` via RFC 2136 DNS UPDATE
+  (`acme_only` TSIG key) — issue verified wildcard+apex certificates via `ns1`, alongside mandatory negative scope,
+  replay, clock-skew, and tampered MAC tests.
 - `udns-server serve` wires the multi-master TLS 1.3 synchronization engine (`internal/sync`), live DNS UPDATE + TSIG
   key lookup (`internal/server`, `internal/auth`), DNSSEC group coordination (`SignerOptions.Group`), live `/status` and
   `/servers` synchronization state, Prometheus `udns_sync_*` metrics at `/metrics`, persistent `first_copy_done` waiting
@@ -24,8 +46,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 - The development cluster (`deploy/dev/docker-compose.yml`) and container checks (`make containers`) now run a real
   3-node synchronized group (`udns1` starts the group; `udns2` and `udns3` join by initial copy and propagate DNS edits).
 - Added [Synchronization](docs/sync.md) and [ACME DNS-01 and DNS UPDATE](docs/acme.md) guides (covering API tokens,
-  TSIG keys, `nsupdate`, Certbot, `acme.sh`, `lego`, and single-server targeting), and updated `docs/docker.md` and
-  `docs/api.md`.
+  TSIG keys, `nsupdate`, Certbot, `acme.sh`, `lego`, and single-server targeting), and updated `docs/docker.md`,
+  `docs/api.md`, `docs/cli.md`, `docs/configuration.md`, and `docs/metrics.md`.
 - Web interface (phase F3): **Servers** (administrators) and **TSIG keys** (zone editors and administrators) are enabled
   in the menus and connected to the real API, leaving only F4 screens and controls (query logging, debug mode, audit and
   access logs) hidden until their routes arrive; the status banner links administrators to **Servers** and uses accurate
