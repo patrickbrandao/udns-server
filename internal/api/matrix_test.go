@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,12 +15,9 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-// pending has the operations of the contract that the server does not have yet, with the task, or the phase, that
-// brings them. Whoever adds a route takes it from here, and gives it a sample below.
-var pending = map[string]string{
-	"setZoneQueryLog": "F4", "getQueryLog": "F4", "setQueryLog": "F4", "listQueries": "F4", "getDebug": "F4", "setDebug": "F4",
-	"listAudit": "F4", "listAccesses": "F4",
-}
+// pending has the operations of the contract that the server does not have yet. All 43 operations of the
+// contract are now active.
+var pending = map[string]string{}
 
 // samples has, for each operation, a request that works for whoever may do it. It is made again for each actor, with
 // what it needs: n is different in each one.
@@ -87,6 +85,13 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 		}
 		return call{path: "/zones/" + zone + "/dnssec/set-denial", ifMatch: x.dnssec(zone).DNSSEC.Version.String(), body: map[string]any{"denial": "nsec"}}
 	},
+	"setZoneQueryLog": func(x *tester, _ actor, n int) call {
+		return call{
+			path:    "/zones/example.com/query-log",
+			ifMatch: x.zone("example.com").Version.String(),
+			body:    map[string]any{"enabled": n%2 == 0, "hours": nil},
+		}
+	},
 	"listTsigKeys": func(*tester, actor, int) call { return call{path: "/zones/example.com/tsig-keys"} },
 	"createTsigKey": func(_ *tester, _ actor, n int) call {
 		return call{path: "/zones/example.com/tsig-keys", body: map[string]any{
@@ -145,6 +150,27 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 		}
 		return call{path: "/servers/" + id, ifMatch: version}
 	},
+	"getQueryLog": func(*tester, actor, int) call { return call{path: "/query-log"} },
+	"setQueryLog": func(x *tester, _ actor, _ int) call {
+		st := must[store.SwitchState](x.t)(x.store.Store.GetSwitch(x.t.Context(), store.SwitchQueryLog))
+		return call{
+			path:    "/query-log",
+			ifMatch: strconv.FormatUint(st.Version, 10),
+			body:    map[string]any{"enabled": true, "hours": 6},
+		}
+	},
+	"listQueries": func(*tester, actor, int) call { return call{path: "/query-log/entries"} },
+	"getDebug":    func(*tester, actor, int) call { return call{path: "/debug"} },
+	"setDebug": func(x *tester, _ actor, _ int) call {
+		st := must[store.SwitchState](x.t)(x.store.Store.GetSwitch(x.t.Context(), store.SwitchDebug))
+		return call{
+			path:    "/debug",
+			ifMatch: strconv.FormatUint(st.Version, 10),
+			body:    map[string]any{"enabled": true, "hours": 6},
+		}
+	},
+	"listAudit":    func(*tester, actor, int) call { return call{path: "/audit"} },
+	"listAccesses": func(*tester, actor, int) call { return call{path: "/access-log"} },
 }
 
 // actor is somebody who makes requests.
@@ -260,6 +286,8 @@ func TestRoutesOfContract(t *testing.T) {
 				version = unlessDryRun
 			case strings.HasSuffix(reference, "/DryRun<nil>"):
 				query += "dry_run "
+			case strings.HasSuffix(reference, "/AccountFilter<nil>"):
+				query += "account "
 			case strings.HasSuffix(reference, "/Cursor<nil>"):
 				query += "cursor "
 			case strings.HasSuffix(reference, "/Limit<nil>"):
@@ -420,6 +448,16 @@ func TestRefusals(t *testing.T) {
 				refused(400, "malformed_request", func(c *call) { c.path += "?" + filter })
 			}
 		}
+		if slices.Contains(route.query, "zone") {
+			for _, z := range []string{"", ".", "a..b"} {
+				refused(400, "malformed_request", func(c *call) { c.path += "?zone=" + z })
+			}
+		}
+		if slices.Contains(route.query, "account") {
+			for _, acc := range []string{"", ".bad", "a%20b", strings.Repeat("a", 65)} {
+				refused(400, "malformed_request", func(c *call) { c.path += "?account=" + acc })
+			}
+		}
 		if slices.Contains(route.query, "limit") {
 			for _, limit := range []string{"", "0", "1001", "01", "-1", "a", "+1"} {
 				refused(400, "malformed_request", func(c *call) { c.path += "?limit=" + strings.ReplaceAll(limit, "+", "%2B") })
@@ -460,10 +498,10 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
-// TestPaths: what is not in the contract, and what this version does not have, answers the same.
+// TestPaths: what is not in the contract answers 404 route_not_found, and wrong methods answer 405.
 func TestPaths(t *testing.T) {
 	x := newTester(t)
-	for _, path := range []string{"", "/", "/nothing", "/me/", "//me", "/Me", "/%6De", "/me/password/x", "/users//permissions", "/tokens/", "/zones/", "/zones/example.com/", "/zones/a/b.example", "/audit"} {
+	for _, path := range []string{"", "/", "/nothing", "/me/", "//me", "/Me", "/%6De", "/me/password/x", "/users//permissions", "/tokens/", "/zones/", "/zones/example.com/", "/zones/a/b.example", "/audit/extra"} {
 		x.do(call{method: http.MethodGet, path: path}).want(404, "route_not_found")
 	}
 	for _, method := range []string{http.MethodHead, http.MethodPost, http.MethodOptions, "SOMETHING"} {

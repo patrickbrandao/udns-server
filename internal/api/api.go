@@ -10,6 +10,7 @@ import (
 	"context"
 	_ "embed"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,6 +45,33 @@ type Store interface {
 	History(ctx context.Context, q store.HistoryQuery) ([]store.HistoryBatch, error)
 	Restore(ctx context.Context, r store.Restore) (store.Restoration, error)
 	PreviewRestore(ctx context.Context, r store.Restore) (store.Restoration, error)
+
+	RecordAudit(ctx context.Context, entry store.AuditEntry) (store.AuditEntry, error)
+	ListAudit(ctx context.Context, filter store.AuditFilter) (store.AuditPage, error)
+	RecordAccess(ctx context.Context, entry store.AccessEntry) (store.AccessEntry, error)
+	ListAccess(ctx context.Context, filter store.AccessFilter) (store.AccessPage, error)
+	GetSwitch(ctx context.Context, name store.SwitchName) (store.SwitchState, error)
+	SetSwitch(ctx context.Context, name store.SwitchName, expectedVersion uint64, enabled bool, until *time.Time) (store.SwitchState, error)
+	SetZoneQueryLog(ctx context.Context, c store.ZoneQueryLogChange) (store.Result, error)
+}
+
+// QueryLogReader reads logged DNS queries from newest to oldest for GET /query-log/entries.
+// *ulog.Logger implements this interface directly.
+type QueryLogReader interface {
+	ReadQueries(filter ulog.QueryFilter) (ulog.QueryPage, error)
+}
+
+// BackupStatus describes the current state of automatic backups for GET /status warnings.
+type BackupStatus struct {
+	Enabled   bool
+	Failing   bool
+	LastError string
+}
+
+// CertStatus describes the current HTTPS certificate renewal state for GET /status warnings.
+type CertStatus struct {
+	RenewalFailing bool
+	LastError      string
 }
 
 // Options of an API.
@@ -56,6 +84,15 @@ type Options struct {
 	Sync SyncProvider
 	// Logger gets a record of each request, without its body (specs/014).
 	Logger *ulog.Logger
+	// QueryLog reads logged DNS queries for GET /query-log/entries. When nil, Logger is used if non-nil.
+	QueryLog QueryLogReader
+	// BackupStatus reports automatic backup state for GET /status warnings (backup_disabled, backup_failed).
+	// When nil, GET /status reports backup_disabled.
+	BackupStatus func() BackupStatus
+	// CertStatus reports HTTPS certificate renewal state for GET /status warnings (certificate_not_renewed).
+	CertStatus func() CertStatus
+	// OnSwitchChange is called after a local switch (query_log or debug) is updated via PUT /query-log or PUT /debug.
+	OnSwitchChange func(store.SwitchName, store.SwitchState)
 	// Server is server.name.
 	Server string
 	// Started is when the server began.
@@ -82,15 +119,20 @@ type API struct {
 	bodies, anonymous budget
 	// large has a place for each request that may hold a large part of a zone in memory: see API.hold.
 	large chan struct{}
+	// switchMu serializes writes to local operational switches (query_log, debug) so permissions are
+	// re-checked in the write turn before persisting (specs/010).
+	switchMu sync.Mutex
 
 	counts counts
 
-	now func() time.Time // replaced by the tests
+	now          func() time.Time // replaced by the tests for rate limits and stale challenges
+	switchNow    func() time.Time // wall clock aligned with store.Store for switch expirations
+	onSwitchTurn func()           // test hook invoked inside switchMu right before the write-turn permission check
 }
 
 // New returns an API.
 func New(o Options) *API {
-	a := &API{Options: o, now: time.Now, bodies: budget{limit: 16 << 20}, anonymous: budget{limit: 4 << 20},
+	a := &API{Options: o, now: time.Now, switchNow: time.Now, bodies: budget{limit: 16 << 20}, anonymous: budget{limit: 4 << 20},
 		large: make(chan struct{}, maxLarge)}
 	a.rate = newRateLimiter(func() time.Time { return a.now() })
 	a.routes = a.allRoutes()

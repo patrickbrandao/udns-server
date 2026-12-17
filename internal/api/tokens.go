@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -99,6 +100,7 @@ func (a *API) createToken(r *request) (reply, error) {
 		return reply{}, err
 	}
 	a.security(r, ulog.LevelInfo, "token created", ulog.String("id", t.ID), ulog.String("label", t.Name), ulog.String("role", string(t.Scope.Role)))
+	a.audit(r, "token.create", t.ID, fmt.Sprintf("name=%s role=%s acme_only=%t", t.Name, t.Scope.Role, t.Scope.ACMEOnly))
 	return reply{status: http.StatusCreated, body: map[string]any{"token": viewToken(t), "secret": value.Reveal()}}, nil
 }
 
@@ -121,5 +123,6 @@ func (a *API) deleteToken(r *request) (reply, error) {
 		return reply{}, err
 	}
 	a.security(r, ulog.LevelInfo, "token deleted", ulog.String("id", id))
+	a.audit(r, "token.delete", id, "")
 	return reply{status: http.StatusNoContent}, nil
 }

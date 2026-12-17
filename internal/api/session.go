@@ -67,6 +67,7 @@ func (a *API) signIn(r *request) (reply, error) {
 	if kind, value := credentialOf(r.http); kind == session {
 		a.Auth.EndSession(value)
 	}
+	r.accessAccount = s.Account.Name
 	a.security(r, ulog.LevelInfo, "signed in", ulog.String("user", s.Account.Name))
 	return reply{body: viewAccount(s.Account), cookie: cookie(s.Value.Reveal(), int(a.SessionMax.Seconds()))}, nil
 }
@@ -118,5 +119,6 @@ func (a *API) changeOwnPassword(r *request) (reply, error) {
 		return reply{}, err
 	}
 	a.security(r, ulog.LevelInfo, "password changed", ulog.String("user", changed.Name))
+	a.audit(r, "password.change", changed.Name, "own password changed")
 	return reply{body: viewAccount(changed)}, nil
 }

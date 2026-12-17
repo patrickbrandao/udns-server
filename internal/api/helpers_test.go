@@ -51,9 +51,10 @@ const (
 type failingStore struct {
 	*store.Store
 
-	mu            sync.Mutex
-	read, commit  error
-	writesStopped error
+	mu                  sync.Mutex
+	read, commit        error
+	failAccess, failAud error
+	writesStopped       error
 	// onCommit, when not nil, is called once, when somebody else begins to wait for the turn to write, or to rehearse: what
 	// it writes comes before.
 	onCommit func()
@@ -203,6 +204,70 @@ func (s *failingStore) CountMissingPrivate(ctx context.Context) (items, reserved
 
 func (s *failingStore) WritesStopped() error { return s.writesStopped }
 
+func (s *failingStore) GetSwitch(ctx context.Context, name store.SwitchName) (store.SwitchState, error) {
+	if err, _ := s.fails(); err != nil {
+		return store.SwitchState{}, err
+	}
+	return s.Store.GetSwitch(ctx, name)
+}
+
+func (s *failingStore) SetSwitch(ctx context.Context, name store.SwitchName, expectedVersion uint64, enabled bool, until *time.Time) (store.SwitchState, error) {
+	s.commits.Add(1)
+	if _, err := s.fails(); err != nil {
+		return store.SwitchState{}, err
+	}
+	return s.Store.SetSwitch(ctx, name, expectedVersion, enabled, until)
+}
+
+func (s *failingStore) SetZoneQueryLog(ctx context.Context, c store.ZoneQueryLogChange) (store.Result, error) {
+	s.commits.Add(1)
+	s.wait()
+	if _, err := s.fails(); err != nil {
+		return store.Result{}, err
+	}
+	return s.Store.SetZoneQueryLog(ctx, c)
+}
+
+func (s *failingStore) ListAudit(ctx context.Context, filter store.AuditFilter) (store.AuditPage, error) {
+	if err, _ := s.fails(); err != nil {
+		return store.AuditPage{}, err
+	}
+	return s.Store.ListAudit(ctx, filter)
+}
+
+func (s *failingStore) ListAccess(ctx context.Context, filter store.AccessFilter) (store.AccessPage, error) {
+	if err, _ := s.fails(); err != nil {
+		return store.AccessPage{}, err
+	}
+	return s.Store.ListAccess(ctx, filter)
+}
+
+func (s *failingStore) RecordAccess(ctx context.Context, entry store.AccessEntry) (store.AccessEntry, error) {
+	s.mu.Lock()
+	err := s.failAccess
+	s.mu.Unlock()
+	if err != nil {
+		return store.AccessEntry{}, err
+	}
+	return s.Store.RecordAccess(ctx, entry)
+}
+
+func (s *failingStore) RecordAudit(ctx context.Context, entry store.AuditEntry) (store.AuditEntry, error) {
+	s.mu.Lock()
+	err := s.failAud
+	s.mu.Unlock()
+	if err != nil {
+		return store.AuditEntry{}, err
+	}
+	return s.Store.RecordAudit(ctx, entry)
+}
+
+type queryLogDirReader string
+
+func (d queryLogDirReader) ReadQueries(filter ulog.QueryFilter) (ulog.QueryPage, error) {
+	return ulog.ReadQueryLog(string(d), filter)
+}
+
 // tester is an API with a database of its own.
 type tester struct {
 	*API
@@ -253,9 +318,11 @@ func newTester(t testing.TB) *tester {
 	}})
 	x := &tester{t: t, store: s, log: out, clock: time.Now()}
 	x.sign(logger, 0)
-	x.API = New(Options{Store: s, Signer: x.signer, Auth: manager, Logger: logger, Server: "ns1", Started: time.Now(), SessionMax: 24 * time.Hour,
+	x.API = New(Options{Store: s, Signer: x.signer, Auth: manager, Logger: logger, QueryLog: queryLogDirReader(t.TempDir()),
+		Server: "ns1", Started: time.Now(), SessionMax: 24 * time.Hour,
 		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, Waiting: x.waiting.Load})
 	x.now = func() time.Time { return x.clock }
+	x.onSwitchTurn = s.wait
 	t.Cleanup(func() {
 		manager.Close()
 		if err := x.signer.Shutdown(context.Background()); err != nil {

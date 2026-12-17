@@ -7,6 +7,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- Phase F4 HTTP API routes and full 43/43 role matrix (`internal/api`, `test/roles/matrix.go`, `docs/api.md`):
+  implemented `PUT /zones/{zone}/query-log` (plus live `zone.query_log` state and `?query_log` filtering on `GET /zones`
+  and `GET /zones/{zone}`), `GET`/`PUT /query-log`, `GET /query-log/entries` (with `409 log_unavailable` when query logs
+  do not target files), `GET`/`PUT /debug`, `GET /audit`, and `GET /access-log`; added automatic secret-free `access_log`
+  recording for API requests, automatic `audit_log` recording for administrative mutations, sanitized API debug logging
+  via `Logger.LogDebugAPI` when debug mode is active, `GET /status` live `query_log`/`debug` switch reporting and
+  optional backup/certificate status warnings (`backup_disabled`, `backup_failed`, `certificate_not_renewed`), and moved
+  all 8 F4 operations into the active role matrix (`43` active operations × `12` actors = `516` checks, `0` pending).
 - Self-ACME HTTPS certificate management (`internal/cert`) implementing RFC 8555 (ES256 JWS, `POST-as-GET`, `badNonce`
   retry, HTTP-01 via `/.well-known/acme-challenge/<token>`) and RFC 8737 (TLS-ALPN-01 `"acme-tls/1"` with critical
   `id-pe-acmeIdentifier` extension) using the Go standard library only, secure `0700`/`0600` atomic symlink-safe

@@ -7,8 +7,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 )
 
-// allRoutes returns the operations that this version has. The ones that it does not have yet are in the list pending,
-// in the tests: their paths answer as the ones that do not exist.
+// allRoutes returns all 43 operations of the contract.
 func (a *API) allRoutes() []route {
 	const get, post, put, patch, del = http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete
 	const admin = auth.Administrator
@@ -40,6 +39,7 @@ func (a *API) allRoutes() []route {
 			body: maxBody, handle: a.restoreZone},
 		{method: get, path: "/zones/{zone}/dnssec", role: auth.Viewer, handle: a.getDNSSEC},
 		{method: post, path: "/zones/{zone}/dnssec/{action}", role: admin, version: needsVersion, body: maxBody, handle: a.actOnDNSSEC},
+		{method: put, path: "/zones/{zone}/query-log", role: admin, version: needsVersion, body: maxBody, handle: a.setZoneQueryLog},
 		{method: get, path: "/zones/{zone}/tsig-keys", role: auth.Editor, query: pageQuery, handle: a.listTSIGKeys},
 		{method: post, path: "/zones/{zone}/tsig-keys", role: auth.Editor, credentials: sessionOnly, body: maxBody, handle: a.createTSIGKey},
 		{method: del, path: "/zones/{zone}/tsig-keys/{key}", role: auth.Editor, credentials: sessionOnly, version: needsVersion, handle: a.deleteTSIGKey},
@@ -60,6 +60,14 @@ func (a *API) allRoutes() []route {
 
 		{method: get, path: "/servers", role: admin, query: pageQuery, handle: a.listServers},
 		{method: del, path: "/servers/{server}", role: admin, version: needsVersion, handle: a.removeServer},
+
+		{method: get, path: "/query-log", role: admin, handle: a.getQueryLog},
+		{method: put, path: "/query-log", role: admin, version: needsVersion, body: maxBody, handle: a.setQueryLog},
+		{method: get, path: "/query-log/entries", role: admin, query: lists("zone"), handle: a.listQueries},
+		{method: get, path: "/debug", role: admin, handle: a.getDebug},
+		{method: put, path: "/debug", role: admin, version: needsVersion, body: maxBody, handle: a.setDebug},
+		{method: get, path: "/audit", role: admin, query: lists("account"), handle: a.listAudit},
+		{method: get, path: "/access-log", role: admin, query: lists("account"), handle: a.listAccesses},
 	}
 	for i := range routes {
 		routes[i].segments = strings.Split(routes[i].path[1:], "/")

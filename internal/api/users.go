@@ -2,7 +2,9 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
@@ -93,6 +95,7 @@ func (a *API) createUser(r *request) (reply, error) {
 		return reply{}, err
 	}
 	a.security(r, ulog.LevelInfo, "account created", ulog.String("user", created.Name), ulog.Bool("administrator", created.Administrator))
+	a.audit(r, "user.create", created.Name, fmt.Sprintf("administrator=%t", created.Administrator))
 	return reply{status: http.StatusCreated, body: viewUser(created), version: created.Version}, nil
 }
 
@@ -107,25 +110,30 @@ func (a *API) updateUser(r *request) (reply, error) {
 	}
 	var change auth.AccountChange
 	var what []ulog.Field
+	var auditParts []string
 	if f.has("email") {
 		email := f.email()
 		change.Email = &email
 		what = append(what, ulog.Bool("email_changed", true))
+		auditParts = append(auditParts, "email")
 	}
 	if f.has("administrator") {
 		administrator := f.boolean("administrator")
 		change.Administrator = &administrator
 		what = append(what, ulog.Bool("administrator", administrator))
+		auditParts = append(auditParts, fmt.Sprintf("administrator=%t", administrator))
 	}
 	if f.has("active") {
 		active := f.boolean("active")
 		change.Active = &active
 		what = append(what, ulog.Bool("active", active))
+		auditParts = append(auditParts, fmt.Sprintf("active=%t", active))
 	}
 	if f.has("password") {
 		password := config.NewSecret(f.text("password", maxTyped))
 		change.Password = &password
 		what = append(what, ulog.Bool("reset", true))
+		auditParts = append(auditParts, "password_reset")
 	}
 	if err := f.done(); err != nil {
 		return reply{}, err
@@ -138,6 +146,7 @@ func (a *API) updateUser(r *request) (reply, error) {
 		return reply{}, a.changedUser(r, name, err)
 	}
 	a.security(r, ulog.LevelInfo, "account changed", append(what, ulog.String("user", changed.Name))...)
+	a.audit(r, "user.update", changed.Name, strings.Join(auditParts, ", "))
 	return reply{body: viewUser(changed), version: changed.Version}, nil
 }
 
@@ -162,6 +171,7 @@ func (a *API) deleteUser(r *request) (reply, error) {
 		return reply{}, a.changedUser(r, name, err)
 	}
 	a.security(r, ulog.LevelInfo, "account deleted", ulog.String("user", rules.Fold(name)))
+	a.audit(r, "user.delete", rules.Fold(name), "")
 	return reply{status: http.StatusNoContent}, nil
 }
 
@@ -222,6 +232,7 @@ func (a *API) putPermission(r *request) (reply, error) {
 		return reply{}, a.changedPermission(r, name, zone, err)
 	}
 	a.security(r, ulog.LevelInfo, "permission given", ulog.String("user", rules.Fold(name)), ulog.String("zone", nameText(zone)), ulog.String("role", role))
+	a.audit(r, "permission.set", rules.Fold(name), role+" in "+nameText(zone))
 	return reply{body: viewPermission(p), version: p.Version}, nil
 }
 
@@ -251,5 +262,6 @@ func (a *API) deletePermission(r *request) (reply, error) {
 		return reply{}, a.changedPermission(r, name, zone, err)
 	}
 	a.security(r, ulog.LevelInfo, "permission taken away", ulog.String("user", rules.Fold(name)), ulog.String("zone", nameText(zone)))
+	a.audit(r, "permission.delete", rules.Fold(name), nameText(zone))
 	return reply{status: http.StatusNoContent}, nil
 }

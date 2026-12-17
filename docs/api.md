@@ -5,10 +5,6 @@ contract is [`openapi.yaml`](../openapi.yaml), in OpenAPI 3.1: every route, fiel
 examples. A running server gives the contract of its own version, in JSON, at `/api/v1/openapi.json`, without a
 credential.
 
-> **Not every route answers yet.** The ones that do not are the ones of query logging, debug mode, audit and accesses.
-> They answer 404 with the code `route_not_found`; `x-phase` says in which phase of the [plan](../specs/PLAN.md) each one
-> arrives. Until then, `query_log` of a zone is always off.
-
 ## Where it listens
 
 The API is on `http.listen` and, with a certificate, on `https.listen`:
@@ -156,6 +152,27 @@ token), merging the persisted membership with live synchronization state (`self`
 `pending_batches`, `lag_ms`, and `warnings`). `DELETE /servers/{server}` removes another server from the group with `If-Match`
 (returning 412 with the current server if it changed). Asking a server to remove itself is refused with 409 `own_server`.
 See [Synchronization](sync.md) for states, metrics and secret rotation.
+
+### Query logging, debug mode, audit and access log
+
+All operational logging routes require an administrator (session or non-ACME administrator token):
+
+- **Per-zone query logging** (`PUT /zones/{zone}/query-log`): enables or disables synchronized DNS query logging for a
+  zone across the group, for 1 to 72 hours (`hours: 1..72`) or indefinitely (`hours: null`). Send the zone `version` in
+  `If-Match`. `GET /zones` (`?query_log=true|false`) and `GET /zones/{zone}` report the effective `query_log` state
+  (`enabled`, `until`).
+- **Server-wide query logging** (`GET /query-log`, `PUT /query-log`) and **debug mode** (`GET /debug`, `PUT /debug`):
+  local to this server, with optimistic `ETag`/`If-Match` version checks (412 `version_conflict` with the current state
+  when changed). Turning either switch on requires `hours` between `1` and `72`; turning it off requires `hours: null`.
+  When debug mode is active, the API emits sanitized request and response debug records without passwords, cookies,
+  tokens, or secret bodies. Both switches are also reported in `GET /status` alongside operational warnings
+  (`backup_disabled`, `backup_failed`, `certificate_not_renewed`).
+- **Logged queries** (`GET /query-log/entries`): reads DNS query log files on this server from newest to oldest with
+  optional `zone`, `cursor`, and `limit` filters. Answers 409 `log_unavailable` when `log.query` does not write to files.
+- **Audit and access logs** (`GET /audit`, `GET /access-log`): list local administrative audit records (accounts,
+  passwords, permissions, tokens, TSIG keys, zones, DNSSEC, servers, query-log, and debug changes) and HTTP API access
+  records (method, parameterized route, account or `null`, resolved client IP, and HTTP status, without bodies or web UI
+  assets) from newest to oldest with optional `account`, `cursor`, and `limit` filters.
 
 ## Errors
 

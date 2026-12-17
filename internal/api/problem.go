@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -172,6 +173,9 @@ func problemOf(err error, write bool) *problem {
 		{auth.ErrBusy, "overloaded", "Too many passwords are being checked. Try again in a few seconds."},
 		{store.ErrPrivateMissing, "secret_missing", "The secret part of this item has not arrived from the other servers yet. " +
 			"Wait, or give a new one."},
+		{store.ErrInvalidCursor, "invalid_cursor", "The cursor is not of this list. Read it from the start."},
+		{ulog.ErrInvalidCursor, "invalid_cursor", "The cursor is not of this list. Read it from the start."},
+		{ulog.ErrQueryLogUnavailable, "log_unavailable", "The queries are not logged to a file of this server, so the API cannot read them."},
 	} {
 		if errors.Is(err, c.err) {
 			return &problem{code: c.code, detail: c.detail, cause: err}

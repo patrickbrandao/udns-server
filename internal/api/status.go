@@ -1,8 +1,11 @@
 package api
 
 import (
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
 // status is the schema Status of the contract.
@@ -72,6 +75,16 @@ func (a *API) getStatus(r *request) (reply, error) {
 		return reply{}, err
 	}
 	s.MissingSecrets = missing
+	ql, err := a.Store.GetSwitch(r, store.SwitchQueryLog)
+	if err != nil {
+		return reply{}, err
+	}
+	dbg, err := a.Store.GetSwitch(r, store.SwitchDebug)
+	if err != nil {
+		return reply{}, err
+	}
+	s.QueryLog = toggle{Enabled: ql.Enabled, Until: ql.Until}
+	s.Debug = toggle{Enabled: dbg.Enabled, Until: dbg.Until}
 	administrators, err := a.Auth.Administrators(r)
 	if err != nil {
 		return reply{}, err
@@ -90,8 +103,36 @@ func (a *API) getStatus(r *request) (reply, error) {
 	for _, w := range syncWarns {
 		warn(w.Code, w.Detail)
 	}
-	warn("backup_disabled", "This version of the server makes no backups.")
+	if a.CertStatus != nil {
+		if cs := a.CertStatus(); cs.RenewalFailing {
+			warn("certificate_not_renewed", statusErrorDetail("The HTTPS certificate could not be renewed.", cs.LastError))
+		}
+	}
+	if a.BackupStatus == nil {
+		warn("backup_disabled", "Automatic backups are not enabled.")
+	} else {
+		bs := a.BackupStatus()
+		switch {
+		case !bs.Enabled:
+			warn("backup_disabled", "Automatic backups are not enabled.")
+		case bs.Failing:
+			warn("backup_failed", statusErrorDetail("The last automatic backup failed.", bs.LastError))
+		}
+	}
 	return reply{body: s}, nil
+}
+
+// statusErrorDetail formats a concise, contract-bounded warning detail.
+func statusErrorDetail(prefix, cause string) string {
+	cause = strings.TrimSpace(cause)
+	if cause == "" {
+		return prefix
+	}
+	const maxCause = 500
+	if len(cause) > maxCause {
+		cause = cause[:maxCause]
+	}
+	return prefix + " " + cause
 }
 
 // counts has how many answers there were with each status.

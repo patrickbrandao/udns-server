@@ -216,10 +216,16 @@ func (a *API) actOnDNSSEC(r *request) (reply, error) {
 		return reply{}, a.dnssecProblem(r, action, err)
 	}
 	fields := []ulog.Field{ulog.String("zone", nameText(r.zone)), ulog.String("action", string(action))}
+	var detailParts []string
+	if denial != "" {
+		detailParts = append(detailParts, "denial="+string(denial))
+	}
 	if lostPrivate {
 		fields = append(fields, ulog.Bool("recovery", true))
+		detailParts = append(detailParts, "recovery=true")
 	}
 	a.security(r, ulog.LevelInfo, "DNSSEC of a zone changed", fields...)
+	a.audit(r, "dnssec."+strings.ReplaceAll(string(action), "-", "_"), nameText(r.zone), strings.Join(detailParts, ", "))
 	st, err := a.Signer.Status(zone)
 	if errors.Is(err, store.ErrNotFound) {
 		// Somebody deleted the zone a moment later. An error would say that nothing was done.

@@ -40,12 +40,14 @@ func instantOf(v store.Version) time.Time {
 	return time.UnixMilli(int64(v.Time)).UTC() //nolint:gosec // G115: it has 48 bits
 }
 
-// viewZone returns a zone as a caller with a role sees it. The log of queries comes in a later version.
+// viewZone returns a zone as a caller with a role sees it.
 func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 	return zoneView{
 		Name: nameText(z.Zone), Role: string(role), Sets: z.Sets, Inactive: z.Inactive, Serial: z.Newest.Serial(),
-		UpdatedAt: instantOf(z.Newest), DNSSEC: string(z.DNSSEC), StaleChallenges: append([]string{}, stale...),
-		ContentVersion: z.Newest.String(), Version: z.Version.String(),
+		UpdatedAt: instantOf(z.Newest), DNSSEC: string(z.DNSSEC),
+		QueryLog:        toggle{Enabled: z.QueryLogEnabled, Until: z.QueryLogUntil},
+		StaleChallenges: append([]string{}, stale...),
+		ContentVersion:  z.Newest.String(), Version: z.Version.String(),
 	}
 }
 
@@ -92,7 +94,7 @@ func (a *API) listZones(r *request) (reply, error) {
 		if err != nil {
 			return reply{}, err
 		}
-		if role != "" && strings.Contains(nameText(z.Zone), search) && (logged == nil || !*logged) {
+		if role != "" && strings.Contains(nameText(z.Zone), search) && (logged == nil || z.QueryLogEnabled == *logged) {
 			zones = append(zones, seenZone{z, role})
 		}
 	}
@@ -222,6 +224,7 @@ func (a *API) createZones(r *request) (reply, error) {
 		}
 		views[i] = viewZone(z, auth.Administrator, nil)
 		a.security(r, ulog.LevelInfo, "zone created", ulog.String("zone", views[i].Name))
+		a.audit(r, "zone.create", views[i].Name, "")
 	}
 	return reply{status: http.StatusCreated, body: map[string]any{"items": views}}, nil
 }
@@ -271,6 +274,7 @@ func (a *API) deleteZone(r *request) (reply, error) {
 		return reply{}, err
 	}
 	a.security(r, ulog.LevelInfo, "zone deleted", ulog.String("zone", nameText(r.zone)))
+	a.audit(r, "zone.delete", nameText(r.zone), "")
 	return reply{status: http.StatusNoContent}, nil
 }
 

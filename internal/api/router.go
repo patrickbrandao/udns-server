@@ -97,24 +97,28 @@ type request struct {
 	// Never replaced: the goroutines of the database go on reading it for a while.
 	context.Context
 
-	http   *http.Request
-	route  *route
-	client client
+	http        *http.Request
+	route       *route
+	matchedPath string // route template path when the path matched another method (405)
+	client      client
 	// params has the values of the parameters of the path, in order.
 	params []string
 	query  url.Values
 	body   []byte
 
 	// caller and identity are zero in an operation without credentials.
-	caller   *auth.Caller
-	identity auth.Identity
+	caller        *auth.Caller
+	identity      auth.Identity
+	accessAccount string // set by POST /session on successful sign-in for access_log
 	// zone and role are the ones of an operation on a zone.
 	zone dns.Name
 	role auth.Role
 
 	// base is the version of If-Match; zero with create, which is If-None-Match: *.
-	base   store.Version
-	create bool
+	// ifMatch holds the unquoted EntityTag text of If-Match (also used for non-Version ETags like ServerSwitch).
+	base    store.Version
+	ifMatch string
+	create  bool
 	// dryRun is the parameter dry_run: only say what would happen.
 	dryRun bool
 }
@@ -123,17 +127,19 @@ type request struct {
 type reply struct {
 	status int // zero is 200
 	body   any // nil for none
-	// version goes in ETag, unless it is zero.
+	// version or etag goes in ETag, unless empty/zero.
 	version store.Version
+	etag    string
 	cookie  *http.Cookie
 }
 
 // find returns the route of a request and the values of its parameters. The path is compared as it came, without
 // any correction: a proxy and this server must not read different things in it.
-func (a *API) find(method, escapedPath string) (*route, []string, *problem) {
+func (a *API) find(method, escapedPath string) (*route, []string, string, *problem) {
 	path, ok := strings.CutPrefix(escapedPath, basePath+"/")
 	parts := strings.Split(path, "/")
 	var allowed []string
+	matchedPath := ""
 	for i := range a.routes {
 		t := &a.routes[i]
 		params, match := t.match(parts)
@@ -141,17 +147,20 @@ func (a *API) find(method, escapedPath string) (*route, []string, *problem) {
 			continue
 		}
 		if t.method == method {
-			return t, params, nil
+			return t, params, t.path, nil
+		}
+		if matchedPath == "" {
+			matchedPath = t.path
 		}
 		allowed = append(allowed, t.method)
 	}
 	if allowed == nil {
-		return nil, nil, newProblem("route_not_found", "The API has no such path in this version.")
+		return nil, nil, "", newProblem("route_not_found", "The API has no such path in this version.")
 	}
 	slices.Sort(allowed)
 	p := newProblem("method_not_allowed", "This path does not take this method.")
 	p.allow = strings.Join(allowed, ", ")
-	return nil, nil, p
+	return nil, nil, matchedPath, p
 }
 
 func (t *route) match(parts []string) (params []string, ok bool) {
@@ -189,11 +198,14 @@ func (a *API) ServeHTTP(w http.ResponseWriter, h *http.Request) {
 			p.code, p.detail = "invalid_token", "The token is not valid."
 		}
 	}
-	status := a.write(w, r, answer, p)
+	status, data := a.write(w, r, answer, p)
+	took := time.Since(start)
 	a.counts.add(status)
 	if !quiet {
-		a.record(r, status, p, time.Since(start))
+		a.record(r, status, p, took)
+		a.recordAccess(ctx, r, status)
 	}
+	a.recordDebug(ctx, r, status, w.Header(), data, took)
 }
 
 // protect runs serve, and turns a panic into an error: one defect does not end the process.
@@ -215,7 +227,8 @@ func (a *API) protect(r *request) (answer reply, quiet bool, err error) {
 // serve checks a request, in the order of the contract, and then has it done. quiet is for a request that is not
 // worth a record.
 func (a *API) serve(r *request) (answer reply, quiet bool, err error) {
-	t, params, p := a.find(r.http.Method, r.http.URL.EscapedPath())
+	t, params, matchedPath, p := a.find(r.http.Method, r.http.URL.EscapedPath())
+	r.matchedPath = matchedPath
 	if p != nil {
 		// It costs nothing, and the contract has no other answer for it. Only its records are limited.
 		v := a.rate.begin(addressKey(r.client.address))
@@ -482,6 +495,7 @@ func readVersion(r *request) error {
 	if len(match) > 1 || !ok {
 		return malformed("If-Match must be one version, in quotes.")
 	}
+	r.ifMatch = text
 	r.base = versionOf(text)
 	return nil
 }
@@ -566,8 +580,8 @@ var headers = map[string]string{
 	"X-Frame-Options":              "DENY",
 }
 
-// write writes an answer, or a problem when there is one, and returns its status.
-func (a *API) write(w http.ResponseWriter, r *request, answer reply, p *problem) int {
+// write writes an answer, or a problem when there is one, and returns its status and serialized body.
+func (a *API) write(w http.ResponseWriter, r *request, answer reply, p *problem) (int, []byte) {
 	header, status, body, kind := w.Header(), answer.status, answer.body, "application/json"
 	if status == 0 {
 		status = http.StatusOK
@@ -603,7 +617,9 @@ func (a *API) write(w http.ResponseWriter, r *request, answer reply, p *problem)
 	if answer.cookie != nil {
 		http.SetCookie(w, answer.cookie)
 	}
-	if !answer.version.IsZero() {
+	if answer.etag != "" {
+		header.Set("ETag", strconv.Quote(answer.etag))
+	} else if !answer.version.IsZero() {
 		header.Set("ETag", strconv.Quote(answer.version.String()))
 	}
 	// A body that was not read is not waited for either.
@@ -618,7 +634,7 @@ func (a *API) write(w http.ResponseWriter, r *request, answer reply, p *problem)
 	}
 	w.WriteHeader(status)
 	_, _ = w.Write(data) // nobody is there to be told
-	return status
+	return status, data
 }
 
 // name returns the operation of a request, without the values that are in its path: in a path that is wrong they

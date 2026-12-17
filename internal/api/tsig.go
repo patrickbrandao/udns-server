@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
@@ -251,6 +252,7 @@ func (a *API) createTSIGKey(r *request) (reply, error) {
 		ulog.String("algorithm", algorithm),
 		ulog.Bool("acme_only", acmeOnly),
 	)
+	a.audit(r, "tsig_key.create", name+"."+nameText(zone), fmt.Sprintf("id=%s algorithm=%s acme_only=%t", id, algorithm, acmeOnly))
 	return reply{
 		status: http.StatusCreated,
 		body: map[string]any{
@@ -291,5 +293,6 @@ func (a *API) deleteTSIGKey(r *request) (reply, error) {
 		ulog.String("zone", nameText(zone)),
 		ulog.String("id", id),
 	)
+	a.audit(r, "tsig_key.delete", nameText(zone), "id="+id)
 	return reply{status: http.StatusNoContent}, nil
 }

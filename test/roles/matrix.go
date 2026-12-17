@@ -15,18 +15,9 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/api/contract"
 )
 
-// pendingOperations lists future-phase OpenAPI operations not yet implemented (F4).
-// Any F2/F3 route or any newly added route in openapi.yaml not listed in activeOperations fails the check.
-var pendingOperations = map[string]string{
-	"setZoneQueryLog": "F4",
-	"getQueryLog":     "F4",
-	"setQueryLog":     "F4",
-	"listQueries":     "F4",
-	"getDebug":        "F4",
-	"setDebug":        "F4",
-	"listAudit":       "F4",
-	"listAccesses":    "F4",
-}
+// pendingOperations lists future-phase OpenAPI operations not yet implemented.
+// All 43 operations of openapi.yaml are now active in activeOperations.
+var pendingOperations = map[string]string{}
 
 // loadContractYAML reads openapi.yaml directly and parses it with internal/api/contract.
 func loadContractYAML(path string) (*contract.Contract, error) {
@@ -60,7 +51,7 @@ func checkCoverage(c *contract.Contract, active map[string]opBuilder, pending ma
 			errs = append(errs, fmt.Sprintf("operation %s (%s %s, phase %s) in openapi.yaml has no row in the role matrix", o.ID, o.Method, o.Path, o.Phase))
 		case inActive && inPending:
 			errs = append(errs, fmt.Sprintf("operation %s (%s %s) is in both active matrix and pending list", o.ID, o.Method, o.Path))
-		case inPending && (o.Phase == "F2" || o.Phase == "F3"):
+		case inPending && (o.Phase == "F2" || o.Phase == "F3" || o.Phase == "F4"):
 			errs = append(errs, fmt.Sprintf("operation %s (%s %s) is in phase %s and must have a row in the role matrix, not pending (%s)", o.ID, o.Method, o.Path, o.Phase, phase))
 		}
 	}
@@ -700,7 +691,7 @@ func (r *runner) setupActors(ctx context.Context) error {
 	return nil
 }
 
-// activeOperations maps every active F2 operationId in openapi.yaml to a request builder.
+// activeOperations maps every operationId in openapi.yaml (43/43) to a request builder.
 var activeOperations = map[string]opBuilder{
 	"getContract": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/openapi.json"}, nil
@@ -883,6 +874,21 @@ var activeOperations = map[string]opBuilder{
 			body:    map[string]any{"denial": "nsec"},
 		}, nil
 	},
+	"setZoneQueryLog": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		v, err := r.zoneVersion(ctx, "example.com")
+		if err != nil {
+			return callSpec{}, err
+		}
+		body := map[string]any{"enabled": true, "hours": 6}
+		if who.name == "admin-token" {
+			body = map[string]any{"enabled": false, "hours": nil}
+		}
+		return callSpec{
+			path:    "/zones/example.com/query-log",
+			ifMatch: v,
+			body:    body,
+		}, nil
+	},
 	"listTsigKeys": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/zones/example.com/tsig-keys"}, nil
 	},
@@ -1026,6 +1032,51 @@ var activeOperations = map[string]opBuilder{
 		}
 		return callSpec{path: "/servers/0123456789abcdef", ifMatch: "00000000000000010000000000000001"}, nil
 	},
+	"getQueryLog": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/query-log"}, nil
+	},
+	"setQueryLog": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		res, err := r.adminCall(ctx, http.MethodGet, "/query-log", nil, "", nil)
+		if err != nil || res.status != http.StatusOK {
+			return callSpec{}, fmt.Errorf("get query-log: err=%w status=%d", err, res.status)
+		}
+		body := map[string]any{"enabled": true, "hours": 6}
+		if who.name == "admin-token" {
+			body = map[string]any{"enabled": false, "hours": nil}
+		}
+		return callSpec{
+			path:    "/query-log",
+			ifMatch: res.etag,
+			body:    body,
+		}, nil
+	},
+	"listQueries": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/query-log/entries"}, nil
+	},
+	"getDebug": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/debug"}, nil
+	},
+	"setDebug": func(ctx context.Context, r *runner, who *actor, _ int) (callSpec, error) {
+		res, err := r.adminCall(ctx, http.MethodGet, "/debug", nil, "", nil)
+		if err != nil || res.status != http.StatusOK {
+			return callSpec{}, fmt.Errorf("get debug: err=%w status=%d", err, res.status)
+		}
+		body := map[string]any{"enabled": true, "hours": 6}
+		if who.name == "admin-token" {
+			body = map[string]any{"enabled": false, "hours": nil}
+		}
+		return callSpec{
+			path:    "/debug",
+			ifMatch: res.etag,
+			body:    body,
+		}, nil
+	},
+	"listAudit": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/audit"}, nil
+	},
+	"listAccesses": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
+		return callSpec{path: "/access-log"}, nil
+	},
 }
 
 // runMatrix executes every active F2 operation from openapi.yaml against every actor over the real
@@ -1110,7 +1161,11 @@ func (r *runner) runMatrix(ctx context.Context) error {
 				// has no peer to remove: reaching 404 not_found proves authorization succeeded.
 				standaloneNoPeer := op.ID == "removeServer" && spec.path == "/servers/0123456789abcdef" &&
 					res.status == http.StatusNotFound && res.problem.Code == "not_found"
-				if !standaloneNoPeer {
+				// In environments without a file destination for query logs (such as in-process unit tests),
+				// GET /query-log/entries answers 409 log_unavailable after authorization succeeds.
+				queryLogUnavailable := op.ID == "listQueries" &&
+					res.status == http.StatusConflict && res.problem.Code == "log_unavailable"
+				if !standaloneNoPeer && !queryLogUnavailable {
 					return fmt.Errorf("%s (%s %s) as %s: allowed operation got status %d code %q\nbody: %s",
 						op.ID, op.Method, op.Path, who.name, res.status, res.problem.Code, res.body)
 				}
@@ -1118,7 +1173,7 @@ func (r *runner) runMatrix(ctx context.Context) error {
 		}
 	}
 
-	_, _ = fmt.Fprintf(r.out, "roles: matrix passed (%d active operations x %d actors = %d live checks; %d pending F4 routes confirmed 404)\n",
+	_, _ = fmt.Fprintf(r.out, "roles: matrix passed (%d active operations x %d actors = %d live checks; %d pending routes)\n",
 		len(activeOperations), len(r.actors), totalCalls, pendingChecked)
 	return nil
 }
@@ -1135,60 +1190,50 @@ func (r *runner) checkEncodedSlash(ctx context.Context) error {
 		return fmt.Errorf("create RFC 2317 zone: %w", err)
 	}
 
+	// adminRaw executes a paced raw-path request with the runner's admin session so it never
+	// bursts past the 20 req/s per-session rate limit right before runMatrix starts.
+	adminRaw := func(method, rawPath string, ifMatch string, headers http.Header, body any) (callResult, error) {
+		if err := r.pacer.wait(ctx, "setup-admin"); err != nil {
+			return callResult{}, err
+		}
+		return doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
+			method:   method,
+			rawPath:  rawPath,
+			cookie:   r.adminSession,
+			ifMatch:  ifMatch,
+			headers:  headers,
+			body:     body,
+			clientIP: r.nextIP(),
+		})
+	}
+
 	// GET with %2F behind proxy.
-	res, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
-		method:   http.MethodGet,
-		rawPath:  apiPrefix + "/zones/" + zonePct2F,
-		cookie:   r.adminSession,
-		clientIP: r.nextIP(),
-	})
+	res, err := adminRaw(http.MethodGet, apiPrefix+"/zones/"+zonePct2F, "", nil, nil)
 	if err != nil || res.status != http.StatusOK {
 		return fmt.Errorf("GET zone with %%2F behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
 	}
 	zoneVer := res.etag
 
 	// GET with %5C047 (\047 fallback) behind proxy.
-	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
-		method:   http.MethodGet,
-		rawPath:  apiPrefix + "/zones/" + zoneEsc47,
-		cookie:   r.adminSession,
-		clientIP: r.nextIP(),
-	})
+	res, err = adminRaw(http.MethodGet, apiPrefix+"/zones/"+zoneEsc47, "", nil, nil)
 	if err != nil || res.status != http.StatusOK {
 		return fmt.Errorf("GET zone with %%5C047 behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
 	}
 
 	// PUT and GET PTR RRset via %2F behind proxy.
-	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
-		method:   http.MethodPut,
-		rawPath:  apiPrefix + "/zones/" + zonePct2F + "/rrsets/1/PTR",
-		cookie:   r.adminSession,
-		clientIP: r.nextIP(),
-		headers:  http.Header{"If-None-Match": {"*"}},
-		body:     map[string]any{"records": []string{"host1.example.com."}},
-	})
+	res, err = adminRaw(http.MethodPut, apiPrefix+"/zones/"+zonePct2F+"/rrsets/1/PTR", "",
+		http.Header{"If-None-Match": {"*"}}, map[string]any{"records": []string{"host1.example.com."}})
 	if err != nil || (res.status != http.StatusOK && res.status != http.StatusCreated) {
 		return fmt.Errorf("PUT PTR via %%2F behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
 	}
-	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
-		method:   http.MethodGet,
-		rawPath:  apiPrefix + "/zones/" + zonePct2F + "/rrsets/1/PTR",
-		cookie:   r.adminSession,
-		clientIP: r.nextIP(),
-	})
+	res, err = adminRaw(http.MethodGet, apiPrefix+"/zones/"+zonePct2F+"/rrsets/1/PTR", "", nil, nil)
 	if err != nil || res.status != http.StatusOK {
 		return fmt.Errorf("GET PTR via %%2F behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
 	}
 
 	// Grant viewer permission via %2F behind proxy and verify viewer read allowed / write forbidden.
-	permRes, err := doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
-		method:   http.MethodPut,
-		rawPath:  apiPrefix + "/users/mat-viewer/permissions/" + zonePct2F,
-		cookie:   r.adminSession,
-		clientIP: r.nextIP(),
-		headers:  http.Header{"If-None-Match": {"*"}},
-		body:     map[string]any{"role": "viewer"},
-	})
+	permRes, err := adminRaw(http.MethodPut, apiPrefix+"/users/mat-viewer/permissions/"+zonePct2F, "",
+		http.Header{"If-None-Match": {"*"}}, map[string]any{"role": "viewer"})
 	if err != nil || (permRes.status != http.StatusOK && permRes.status != http.StatusCreated) {
 		return fmt.Errorf("PUT permission via %%2F behind proxy: err=%w status=%d body=%s", err, permRes.status, permRes.body)
 	}
@@ -1222,33 +1267,17 @@ func (r *runner) checkEncodedSlash(ctx context.Context) error {
 	}
 
 	// Unescaped slash must not match the zone route; encoded /api%2Fv1%2Fzones must be 404.
-	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
-		method:   http.MethodGet,
-		rawPath:  apiPrefix + "/zones/" + zoneName,
-		cookie:   r.adminSession,
-		clientIP: r.nextIP(),
-	})
+	res, err = adminRaw(http.MethodGet, apiPrefix+"/zones/"+zoneName, "", nil, nil)
 	if err != nil || res.status != http.StatusNotFound || res.problem.Code != "route_not_found" {
 		return fmt.Errorf("unescaped slash behind proxy: err=%w status=%d code=%q, want 404 route_not_found", err, res.status, res.problem.Code)
 	}
-	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
-		method:   http.MethodGet,
-		rawPath:  "/api%2Fv1%2Fzones",
-		cookie:   r.adminSession,
-		clientIP: r.nextIP(),
-	})
+	res, err = adminRaw(http.MethodGet, "/api%2Fv1%2Fzones", "", nil, nil)
 	if err != nil || res.status != http.StatusNotFound {
 		return fmt.Errorf("encoded /api%%2Fv1%%2Fzones behind proxy: err=%w status=%d, want 404", err, res.status)
 	}
 
 	// Clean up zone via %2F.
-	res, err = doRequest(ctx, r.client, r.proxyHTTPS, callSpec{
-		method:   http.MethodDelete,
-		rawPath:  apiPrefix + "/zones/" + zonePct2F,
-		cookie:   r.adminSession,
-		ifMatch:  zoneVer,
-		clientIP: r.nextIP(),
-	})
+	res, err = adminRaw(http.MethodDelete, apiPrefix+"/zones/"+zonePct2F, zoneVer, nil, nil)
 	if err != nil || res.status != http.StatusNoContent {
 		return fmt.Errorf("DELETE %%2F zone behind proxy: err=%w status=%d body=%s", err, res.status, res.body)
 	}

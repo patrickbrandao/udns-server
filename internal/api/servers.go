@@ -280,5 +280,6 @@ func (a *API) removeServer(r *request) (reply, error) {
 		return reply{}, err
 	}
 	a.security(r, ulog.LevelInfo, "server removed", ulog.String("server_id", id))
+	a.audit(r, "server.remove", id, "")
 	return reply{status: http.StatusNoContent}, nil
 }

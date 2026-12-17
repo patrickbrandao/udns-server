@@ -1,0 +1,669 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+func TestZoneQueryLog(t *testing.T) {
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+	editor := x.signedIn("ed", false, false)
+	viewer := x.signedIn("vw", false, false)
+	outsider := x.signedIn("out", false, false)
+	x.addZone("example.com", "other.example")
+	x.permit("ed", "example.com", auth.Editor)
+	x.permit("vw", "example.com", auth.Viewer)
+	_, adminTok := x.addToken(admin, auth.NewToken{Name: "adm", Scope: auth.Scope{Role: auth.Administrator, AllZones: true}})
+	_, acmeTok := x.addToken(admin, auth.NewToken{Name: "acme", Scope: auth.Scope{Role: auth.Editor, AllZones: true, ACMEOnly: true}})
+
+	// Initial state: query_log disabled on both zones.
+	z0 := x.do(call{method: get, path: "/zones/example.com", session: admin}).want(200, "")
+	ql0 := objectOf(z0.body["query_log"])
+	if ql0["enabled"] != false || ql0["until"] != nil {
+		t.Fatalf("initial query_log: %s", z0.raw)
+	}
+	v0 := z0.text("version")
+
+	// Access control checks.
+	x.do(call{method: put, path: "/zones/example.com/query-log", session: editor, ifMatch: v0, body: object{"enabled": true, "hours": 6}}).want(403, "forbidden")
+	x.do(call{method: put, path: "/zones/example.com/query-log", session: viewer, ifMatch: v0, body: object{"enabled": true, "hours": 6}}).want(403, "forbidden")
+	x.do(call{method: put, path: "/zones/example.com/query-log", session: outsider, ifMatch: v0, body: object{"enabled": true, "hours": 6}}).want(404, "not_found")
+	x.do(call{method: put, path: "/zones/example.com/query-log", token: acmeTok, ifMatch: v0, body: object{"enabled": true, "hours": 6}}).want(403, "credential_not_accepted")
+
+	// Missing If-Match -> 428; stale If-Match -> 412 with current zone.
+	x.do(call{method: put, path: "/zones/example.com/query-log", session: admin, body: object{"enabled": true, "hours": 6}}).want(428, "version_required")
+	conf := x.do(call{method: put, path: "/zones/example.com/query-log", session: admin, ifMatch: "stale", body: object{"enabled": true, "hours": 6}}).want(412, "version_conflict")
+	if objectOf(conf.body["current"])["version"] != v0 {
+		t.Fatalf("conflict current: %s", conf.raw)
+	}
+
+	// Body validation errors.
+	for _, body := range []string{
+		`{"enabled":false,"hours":1}`,
+		`{"enabled":true,"hours":0}`,
+		`{"enabled":true,"hours":73}`,
+		`{"enabled":true,"hours":1.5}`,
+		`{"enabled":true,"hours":"6"}`,
+		`{"enabled":true}`,
+		`{"hours":null}`,
+		`{"enabled":"yes","hours":null}`,
+		`{"enabled":true,"hours":null,"unknown":1}`,
+	} {
+		x.do(call{method: put, path: "/zones/example.com/query-log", session: admin, ifMatch: v0, body: body}).want(422, "invalid_request")
+	}
+
+	// Enable with deadline (6 hours) using session.
+	z1 := x.do(call{method: put, path: "/zones/example.com/query-log", session: admin, ifMatch: v0, body: object{"enabled": true, "hours": 6}}).want(200, "")
+	v1 := z1.text("version")
+	if v1 == v0 || z1.header.Get("ETag") != `"`+v1+`"` {
+		t.Fatalf("updated zone version/etag: %s (etag=%q)", z1.raw, z1.header.Get("ETag"))
+	}
+	ql1 := objectOf(z1.body["query_log"])
+	if ql1["enabled"] != true || ql1["until"] == nil {
+		t.Fatalf("enabled timed query_log: %s", z1.raw)
+	}
+
+	// GET /zones?query_log=true and ?query_log=false reflect live query_log state.
+	if got := x.do(call{method: get, path: "/zones?query_log=true", session: admin}).want(200, "").names("name"); got != "example.com" {
+		t.Errorf("query_log=true: got %q, want example.com", got)
+	}
+	if got := x.do(call{method: get, path: "/zones?query_log=false", session: admin}).want(200, "").names("name"); got != "other.example" {
+		t.Errorf("query_log=false: got %q, want other.example", got)
+	}
+
+	// Enable indefinitely (hours: null) using admin token.
+	z2 := x.do(call{method: put, path: "/zones/example.com/query-log", token: adminTok, ifMatch: v1, body: object{"enabled": true, "hours": nil}}).want(200, "")
+	v2 := z2.text("version")
+	ql2 := objectOf(z2.body["query_log"])
+	if ql2["enabled"] != true || ql2["until"] != nil {
+		t.Fatalf("indefinite query_log: %s", z2.raw)
+	}
+
+	// Disable (enabled: false, hours: null).
+	z3 := x.do(call{method: put, path: "/zones/example.com/query-log", session: admin, ifMatch: v2, body: object{"enabled": false, "hours": nil}}).want(200, "")
+	v3 := z3.text("version")
+	ql3 := objectOf(z3.body["query_log"])
+	if ql3["enabled"] != false || ql3["until"] != nil {
+		t.Fatalf("disabled query_log: %s", z3.raw)
+	}
+	if got := x.do(call{method: get, path: "/zones?query_log=true", session: admin}).want(200, "").names("name"); got != "" {
+		t.Errorf("query_log=true after disable: got %q, want empty", got)
+	}
+
+	// Store failure -> 503.
+	x.store.set(nil, store.ErrIO)
+	x.do(call{method: put, path: "/zones/example.com/query-log", session: admin, ifMatch: v3, body: object{"enabled": true, "hours": 1}}).want(503, "storage_unavailable")
+	x.store.set(nil, nil)
+
+	// Concurrent deletion before commit -> 404.
+	x.store.onCommit = func() {
+		must[store.Result](t)(x.store.Store.Commit(t.Context(), x.Auth.Operator().Edit(store.EditItem{
+			Key: store.ZoneKey(mustName("example.com")), Base: x.zone("example.com").Version,
+		})))
+	}
+	x.do(call{method: put, path: "/zones/example.com/query-log", session: admin, ifMatch: v3, body: object{"enabled": true, "hours": 1}}).want(404, "not_found")
+}
+
+func TestServerSwitchesQueryLogAndDebug(t *testing.T) {
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+	editor := x.signedIn("ed", false, false)
+	x.addZone("example.com")
+	x.permit("ed", "example.com", auth.Editor)
+	_, adminTok := x.addToken(admin, auth.NewToken{Name: "adm", Scope: auth.Scope{Role: auth.Administrator, AllZones: true}})
+	_, acmeTok := x.addToken(admin, auth.NewToken{Name: "acme", Scope: auth.Scope{Role: auth.Editor, AllZones: true, ACMEOnly: true}})
+
+	var changes []store.SwitchName
+	x.OnSwitchChange = func(name store.SwitchName, _ store.SwitchState) {
+		changes = append(changes, name)
+	}
+
+	for _, tc := range []struct {
+		path       string
+		statusKey  string
+		switchName store.SwitchName
+	}{
+		{"/query-log", "query_log", store.SwitchQueryLog},
+		{"/debug", "debug", store.SwitchDebug},
+	} {
+		// Non-admin and ACME token refused.
+		x.do(call{method: get, path: tc.path, session: editor}).want(403, "forbidden")
+		x.do(call{method: get, path: tc.path, token: acmeTok}).want(403, "credential_not_accepted")
+		x.do(call{method: put, path: tc.path, session: editor, ifMatch: "0", body: object{"enabled": true, "hours": 1}}).want(403, "forbidden")
+		x.do(call{method: put, path: tc.path, token: acmeTok, ifMatch: "0", body: object{"enabled": true, "hours": 1}}).want(403, "credential_not_accepted")
+
+		// Initial GET -> disabled, version "0", ETag "0".
+		g0 := x.do(call{method: get, path: tc.path, session: admin}).want(200, "")
+		if g0.body["enabled"] != false || g0.body["until"] != nil || g0.text("version") != "0" || g0.header.Get("ETag") != `"0"` {
+			t.Fatalf("initial %s: %s (etag=%q)", tc.path, g0.raw, g0.header.Get("ETag"))
+		}
+
+		// Missing If-Match -> 428; wrong/non-numeric If-Match -> 412 with current switch.
+		x.do(call{method: put, path: tc.path, session: admin, body: object{"enabled": true, "hours": 2}}).want(428, "version_required")
+		for _, badMatch := range []string{"1", "stale", "01"} {
+			c := x.do(call{method: put, path: tc.path, session: admin, ifMatch: badMatch, body: object{"enabled": true, "hours": 2}}).want(412, "version_conflict")
+			if objectOf(c.body["current"])["version"] != "0" {
+				t.Fatalf("conflict %s (%s): %s", tc.path, badMatch, c.raw)
+			}
+		}
+
+		// Invalid bodies -> 422.
+		for _, body := range []string{
+			`{"enabled":true,"hours":null}`,
+			`{"enabled":false,"hours":1}`,
+			`{"enabled":true,"hours":0}`,
+			`{"enabled":true,"hours":73}`,
+			`{"enabled":true,"hours":-1}`,
+			`{"enabled":true,"hours":2.5}`,
+			`{"enabled":true}`,
+			`{"hours":6}`,
+			`{"enabled":true,"hours":1,"extra":true}`,
+		} {
+			x.do(call{method: put, path: tc.path, session: admin, ifMatch: "0", body: body}).want(422, "invalid_request")
+		}
+
+		// Enable for 72 hours -> version "1".
+		p1 := x.do(call{method: put, path: tc.path, session: admin, ifMatch: "0", body: object{"enabled": true, "hours": 72}}).want(200, "")
+		if p1.body["enabled"] != true || p1.body["until"] == nil || p1.text("version") != "1" || p1.header.Get("ETag") != `"1"` {
+			t.Fatalf("enable %s: %s (etag=%q)", tc.path, p1.raw, p1.header.Get("ETag"))
+		}
+
+		// GET /status reflects the enabled switch.
+		st := x.do(call{method: get, path: "/status", session: admin}).want(200, "")
+		sw := objectOf(st.body[tc.statusKey])
+		if sw["enabled"] != true || sw["until"] != p1.body["until"] {
+			t.Fatalf("status %s: %s", tc.statusKey, st.raw)
+		}
+
+		// Stale If-Match "0" -> 412 with current version "1".
+		c1 := x.do(call{method: put, path: tc.path, token: adminTok, ifMatch: "0", body: object{"enabled": false, "hours": nil}}).want(412, "version_conflict")
+		if objectOf(c1.body["current"])["version"] != "1" || objectOf(c1.body["current"])["enabled"] != true {
+			t.Fatalf("stale conflict %s: %s", tc.path, c1.raw)
+		}
+
+		// Disable using admin token -> version "2".
+		p2 := x.do(call{method: put, path: tc.path, token: adminTok, ifMatch: "1", body: object{"enabled": false, "hours": nil}}).want(200, "")
+		if p2.body["enabled"] != false || p2.body["until"] != nil || p2.text("version") != "2" || p2.header.Get("ETag") != `"2"` {
+			t.Fatalf("disable %s: %s", tc.path, p2.raw)
+		}
+
+		// Store failures -> 503.
+		x.store.set(store.ErrIO, nil)
+		x.do(call{method: get, path: tc.path, session: admin}).want(503, "storage_unavailable")
+		x.do(call{method: put, path: tc.path, session: admin, ifMatch: "stale", body: object{"enabled": true, "hours": 1}}).want(503, "storage_unavailable")
+		x.store.set(nil, store.ErrIO)
+		x.do(call{method: put, path: tc.path, session: admin, ifMatch: "2", body: object{"enabled": true, "hours": 1}}).want(503, "storage_unavailable")
+		x.store.set(nil, nil)
+	}
+	if !slices.Equal(changes, []store.SwitchName{store.SwitchQueryLog, store.SwitchQueryLog, store.SwitchDebug, store.SwitchDebug}) {
+		t.Errorf("OnSwitchChange calls: %v", changes)
+	}
+}
+
+func TestListQueries(t *testing.T) {
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+	editor := x.signedIn("ed", false, false)
+
+	// Write real query.log entries through ulog.Logger with DestFile, then point API.Logger at it (QueryLog == nil).
+	logDir := filepath.Join(t.TempDir(), "logs")
+	qlog, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Service: []ulog.Destination{ulog.DestStdout},
+		Query:   []ulog.Destination{ulog.DestFile},
+		File:    ulog.FileOptions{Dir: logDir},
+		Stdout:  &syncBuffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := []ulog.QueryRecord{
+		{Client: netip.MustParseAddr("192.0.2.10"), Port: 50001, Transport: "udp", Zone: "example.com", Name: "a.example.com", Type: "A", Rcode: "NOERROR", Size: 64, DurationUS: 25},
+		{Client: netip.MustParseAddr("192.0.2.11"), Port: 50002, Transport: "tcp", Zone: "other.example", Name: "b.other.example", Type: "AAAA", Rcode: "NOERROR", Size: 80, DurationUS: 30, View: "internal"},
+		{Client: netip.MustParseAddr("2001:db8::5"), Port: 50003, Transport: "udp", Zone: "example.com", Name: "www.example.com", Type: "TXT", Rcode: "NXDOMAIN", Size: 92, DurationUS: 44},
+		{Client: netip.MustParseAddr("192.0.2.12"), Port: 50004, Transport: "udp", Zone: "", Name: "unknown.invalid", Type: "A", Rcode: "REFUSED", Size: 40, DurationUS: 10},
+	}
+	for _, rec := range records {
+		qlog.LogQuery(rec)
+	}
+	if err := qlog.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-open logger on the same logDir so API.Logger.ReadQueries works as default when API.QueryLog == nil.
+	liveLog, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Service: []ulog.Destination{ulog.DestStdout},
+		Query:   []ulog.Destination{ulog.DestFile},
+		File:    ulog.FileOptions{Dir: logDir},
+		Stdout:  &syncBuffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = liveLog.Shutdown(context.Background()) })
+	origLogger := x.Logger
+	x.Logger = liveLog
+	x.QueryLog = nil
+	t.Cleanup(func() { x.Logger = origLogger })
+
+	// Non-admin is forbidden.
+	x.do(call{method: get, path: "/query-log/entries", session: editor}).want(403, "forbidden")
+
+	// Read all entries (newest to oldest) across pages of limit=2.
+	p1 := x.do(call{method: get, path: "/query-log/entries?limit=2", session: admin}).want(200, "")
+	if got := p1.names("name"); got != "unknown.invalid www.example.com" || p1.text("next_cursor") == "" {
+		t.Fatalf("page 1: %s", p1.raw)
+	}
+	if p1.items()[0]["zone"] != nil || p1.items()[0]["view"] != nil {
+		t.Errorf("null zone/view entry: %v", p1.items()[0])
+	}
+	p2 := x.do(call{method: get, path: "/query-log/entries?limit=2" + p1.after(""), session: admin}).want(200, "")
+	if got := p2.names("name"); got != "b.other.example a.example.com" || p2.body["next_cursor"] != nil {
+		t.Fatalf("page 2: %s", p2.raw)
+	}
+	if p2.items()[0]["view"] != "internal" {
+		t.Errorf("view field: %v", p2.items()[0])
+	}
+
+	// Filter by zone (case-insensitive, trailing dot ignored).
+	zf := x.do(call{method: get, path: "/query-log/entries?zone=EXAMPLE.COM.&limit=1", session: admin}).want(200, "")
+	if got := zf.names("name"); got != "www.example.com" || zf.text("next_cursor") == "" {
+		t.Fatalf("zone filter page 1: %s", zf.raw)
+	}
+	zf2 := x.do(call{method: get, path: "/query-log/entries?zone=EXAMPLE.COM.&limit=1" + zf.after(""), session: admin}).want(200, "")
+	if got := zf2.names("name"); got != "a.example.com" || zf2.body["next_cursor"] != nil {
+		t.Fatalf("zone filter page 2: %s", zf2.raw)
+	}
+
+	// Reusing cursor with different filter -> 400 invalid_cursor.
+	x.do(call{method: get, path: "/query-log/entries?zone=other.example&cursor=" + zf.text("next_cursor"), session: admin}).want(400, "invalid_cursor")
+	x.do(call{method: get, path: "/query-log/entries?cursor=" + zf.text("next_cursor"), session: admin}).want(400, "invalid_cursor")
+
+	// When query logs do not go to files -> 409 log_unavailable.
+	x.Logger = origLogger // DestStdout only, no DestFile for Query
+	x.do(call{method: get, path: "/query-log/entries", session: admin}).want(409, "log_unavailable")
+
+	// When both QueryLog and Logger are nil -> 409 log_unavailable.
+	x.Logger = nil
+	x.do(call{method: get, path: "/query-log/entries", session: admin}).want(409, "log_unavailable")
+}
+
+func TestStatusF4Warnings(t *testing.T) {
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+	codes := func(a *answer) []string {
+		var out []string
+		for _, w := range arrayOf(a.body["warnings"]) {
+			out = append(out, fmt.Sprint(objectOf(w)["code"]))
+		}
+		return out
+	}
+
+	// Healthy backup and cert -> no warnings.
+	x.BackupStatus = func() BackupStatus { return BackupStatus{Enabled: true, Failing: false} }
+	x.CertStatus = func() CertStatus { return CertStatus{RenewalFailing: false} }
+	got := x.do(call{method: get, path: "/status", session: admin}).want(200, "")
+	if len(codes(got)) != 0 {
+		t.Fatalf("healthy warnings: %v", codes(got))
+	}
+
+	// Disabled backup -> backup_disabled.
+	x.BackupStatus = func() BackupStatus { return BackupStatus{Enabled: false} }
+	got = x.do(call{method: get, path: "/status", session: admin}).want(200, "")
+	if !slices.Equal(codes(got), []string{"backup_disabled"}) {
+		t.Fatalf("disabled backup warnings: %v", codes(got))
+	}
+
+	// Failing backup + failing cert renewal (including long cause truncation).
+	longErr := strings.Repeat("x", 800)
+	x.BackupStatus = func() BackupStatus { return BackupStatus{Enabled: true, Failing: true, LastError: "s3 put failed"} }
+	x.CertStatus = func() CertStatus { return CertStatus{RenewalFailing: true, LastError: longErr} }
+	got = x.do(call{method: get, path: "/status", session: admin}).want(200, "")
+	if !slices.Equal(codes(got), []string{"certificate_not_renewed", "backup_failed"}) {
+		t.Fatalf("failing warnings: %v", codes(got))
+	}
+	warns := arrayOf(got.body["warnings"])
+	if !strings.Contains(fmt.Sprint(objectOf(warns[1])["detail"]), "s3 put failed") {
+		t.Errorf("backup_failed detail: %v", warns[1])
+	}
+	if len(fmt.Sprint(objectOf(warns[0])["detail"])) > 600 {
+		t.Errorf("certificate_not_renewed detail not bounded: len=%d", len(fmt.Sprint(objectOf(warns[0])["detail"])))
+	}
+}
+
+func TestAuditAndAccessLogs(t *testing.T) {
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+	peerVer := x.addServer("peer000000000009", "ns9", []string{"192.0.2.9:2054"}, "0.0.5")
+
+	// Track all sensitive values used during this test: NONE may appear in audit_log or access_log.
+	const (
+		userPhrase   = "audit-created-user-value-99"
+		resetPhrase  = "audit-reset-user-value-88"
+		ownNewPhrase = "audit-own-new-value-77"
+	)
+	secrets := []string{admin, testPassword, newPassword, userPhrase, resetPhrase, ownNewPhrase}
+
+	// Execute every audited operation through the API.
+	madeUser := x.do(call{method: post, path: "/users", session: admin, body: object{
+		"username": "bob", "email": "bob@example.com", "administrator": false, "password": userPhrase,
+	}}).want(201, "")
+	updUser := x.do(call{method: patch, path: "/users/bob", session: admin, ifMatch: madeUser.text("version"), body: object{
+		"email": "bob2@example.com", "active": true, "password": resetPhrase,
+	}}).want(200, "")
+
+	madeZones := x.do(call{method: post, path: "/zones", session: admin, body: object{
+		"names": []string{"audit.example"}, "nameservers": []string{"ns1.example.net."}, "contact": "hostmaster.example.net.",
+	}}).want(201, "")
+	zoneVer := fmt.Sprint(madeZones.items()[0]["version"])
+
+	perm := x.do(call{method: put, path: "/users/bob/permissions/audit.example", session: admin,
+		header: http.Header{"If-None-Match": {"*"}}, body: object{"role": "editor"}}).want(200, "")
+	x.do(call{method: del, path: "/users/bob/permissions/audit.example", session: admin, ifMatch: perm.text("version")}).want(204, "")
+
+	tok := x.do(call{method: post, path: "/tokens", session: admin, body: object{
+		"name": "audit-tok", "role": "administrator", "zones": nil, "acme_only": false, "acme_name": nil, "expires_at": nil,
+	}}).want(201, "")
+	tokSecret := tok.text("secret")
+	secrets = append(secrets, tokSecret)
+	tokID := fmt.Sprint(objectOf(tok.body["token"])["id"])
+	tokVer := fmt.Sprint(objectOf(tok.body["token"])["version"])
+
+	tsig := x.do(call{method: post, path: "/zones/audit.example/tsig-keys", session: admin, body: object{
+		"name": "audit-k", "algorithm": tsigAlgoSHA256, "acme_only": false, "acme_name": nil, "expires_at": nil,
+	}}).want(201, "")
+	tsigSecret := tsig.text("secret")
+	secrets = append(secrets, tsigSecret)
+	tsigID := fmt.Sprint(objectOf(tsig.body["tsig_key"])["id"])
+	tsigVer := fmt.Sprint(objectOf(tsig.body["tsig_key"])["version"])
+	x.do(call{method: del, path: "/zones/audit.example/tsig-keys/" + tsigID, session: admin, ifMatch: tsigVer}).want(204, "")
+
+	zql := x.do(call{method: put, path: "/zones/audit.example/query-log", token: tokSecret, ifMatch: zoneVer, body: object{
+		"enabled": true, "hours": 4,
+	}}).want(200, "")
+	zoneVer = zql.text("version")
+
+	d0 := x.do(call{method: get, path: "/zones/audit.example/dnssec", session: admin}).want(200, "")
+	d1 := x.do(call{method: post, path: "/zones/audit.example/dnssec/enable", session: admin, ifMatch: d0.text("version"), body: object{}}).want(200, "")
+	x.do(call{method: post, path: "/zones/audit.example/dnssec/set-denial", session: admin, ifMatch: d1.text("version"), body: object{"denial": "nsec"}}).want(200, "")
+
+	x.do(call{method: del, path: "/zones/audit.example", session: admin, ifMatch: zoneVer}).want(204, "")
+	x.do(call{method: del, path: "/servers/peer000000000009", session: admin, ifMatch: peerVer}).want(204, "")
+	x.do(call{method: del, path: "/tokens/" + tokID, session: admin, ifMatch: tokVer}).want(204, "")
+	x.do(call{method: del, path: "/users/bob", session: admin, ifMatch: updUser.text("version")}).want(204, "")
+
+	x.do(call{method: put, path: "/query-log", session: admin, ifMatch: "0", body: object{"enabled": true, "hours": 2}}).want(200, "")
+	x.do(call{method: put, path: "/debug", session: admin, ifMatch: "0", body: object{"enabled": true, "hours": 2}}).want(200, "")
+	x.do(call{method: put, path: "/me/password", session: admin, body: object{"current_password": newPassword, "new_password": ownNewPhrase}}).want(200, "")
+
+	// Also make an unauthenticated 401 request, a 404 request with an arbitrary path segment, and a 405 request.
+	const pathMarker = "leaked-path-segment-xyz"
+	secrets = append(secrets, pathMarker)
+	x.do(call{method: get, path: "/me"}).want(401, "authentication_required")
+	x.do(call{method: get, path: "/nonexistent/" + pathMarker}).want(404, "route_not_found")
+	x.do(call{method: post, path: "/me"}).want(405, "method_not_allowed")
+
+	// Web UI assets served via Site() must NOT be recorded in access_log.
+	site := Site(x.API, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	assetReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/assets/app.js", nil)
+	assetReq.RemoteAddr = someone
+	site.ServeHTTP(httptest.NewRecorder(), assetReq)
+
+	// Fetch all audit records via pagination.
+	var auditActions []string
+	var allAuditRaw strings.Builder
+	for cursor := ""; ; {
+		page := x.do(call{method: get, path: "/audit?limit=5" + cursor, session: admin}).want(200, "")
+		allAuditRaw.Write(page.raw)
+		for _, item := range page.items() {
+			auditActions = append(auditActions, fmt.Sprint(item["action"]))
+		}
+		if page.body["next_cursor"] == nil {
+			break
+		}
+		cursor = page.after(cursor)
+	}
+	for _, wantAction := range []string{
+		"user.create", "user.update", "user.delete", "password.change",
+		"permission.set", "permission.delete",
+		"token.create", "token.delete",
+		"tsig_key.create", "tsig_key.delete",
+		"zone.create", "zone.delete", "zone.query_log",
+		"dnssec.enable", "dnssec.set_denial",
+		"server.remove", "query_log.set", "debug.set",
+	} {
+		if !slices.Contains(auditActions, wantAction) {
+			t.Errorf("missing audit action %q in %v", wantAction, auditActions)
+		}
+	}
+
+	// Account filter on /audit (case-insensitive) and filter-bound cursor check.
+	audFiltered := x.do(call{method: get, path: "/audit?account=ADMIN&limit=2", session: admin}).want(200, "")
+	if len(audFiltered.items()) != 2 || audFiltered.text("next_cursor") == "" {
+		t.Fatalf("filtered audit: %s", audFiltered.raw)
+	}
+	x.do(call{method: get, path: "/audit?cursor=" + audFiltered.text("next_cursor"), session: admin}).want(400, "invalid_cursor")
+
+	// Fetch all access_log records via pagination.
+	var allAccessRaw strings.Builder
+	var sawUnauth, sawUnmatched, sawMethodNotAllowed, sawAsset bool
+	for cursor := ""; ; {
+		page := x.do(call{method: get, path: "/access-log?limit=10" + cursor, session: admin}).want(200, "")
+		allAccessRaw.Write(page.raw)
+		for _, item := range page.items() {
+			route := fmt.Sprint(item["route"])
+			status, _ := item["status"].(float64)
+			if item["account"] == nil && status == 401 && route == "/me" {
+				sawUnauth = true
+			}
+			if route == "(unmatched)" && status == 404 {
+				sawUnmatched = true
+			}
+			if route == "/me" && status == 405 {
+				sawMethodNotAllowed = true
+			}
+			if strings.Contains(route, "app.js") || strings.Contains(route, "assets") {
+				sawAsset = true
+			}
+		}
+		if page.body["next_cursor"] == nil {
+			break
+		}
+		cursor = page.after(cursor)
+	}
+	if !sawUnauth || !sawUnmatched || !sawMethodNotAllowed {
+		t.Errorf("access_log coverage: unauth=%t unmatched=%t 405=%t", sawUnauth, sawUnmatched, sawMethodNotAllowed)
+	}
+	if sawAsset {
+		t.Error("web UI asset unexpectedly recorded in access_log")
+	}
+
+	// Account filter on /access-log and filter-bound cursor check.
+	accFiltered := x.do(call{method: get, path: "/access-log?account=ADMIN&limit=2", session: admin}).want(200, "")
+	if len(accFiltered.items()) != 2 || accFiltered.text("next_cursor") == "" {
+		t.Fatalf("filtered access-log: %s", accFiltered.raw)
+	}
+	for _, item := range accFiltered.items() {
+		if item["account"] != "admin" {
+			t.Errorf("account filter mismatch: %v", item)
+		}
+	}
+	x.do(call{method: get, path: "/access-log?cursor=" + accFiltered.text("next_cursor"), session: admin}).want(400, "invalid_cursor")
+
+	// Zero secret leakage in audit_log and access_log.
+	for _, s := range secrets {
+		if strings.Contains(allAuditRaw.String(), s) {
+			t.Errorf("secret leaked in /audit")
+		}
+		if strings.Contains(allAccessRaw.String(), s) {
+			t.Errorf("secret leaked in /access-log")
+		}
+	}
+
+	// Failure in RecordAccess or RecordAudit MUST NOT break HTTP responses.
+	x.store.mu.Lock()
+	x.store.failAccess = store.ErrIO
+	x.store.failAud = store.ErrIO
+	x.store.mu.Unlock()
+	x.do(call{method: get, path: "/me", session: admin}).want(200, "")
+	x.do(call{method: put, path: "/debug", session: admin, ifMatch: "1", body: object{"enabled": false, "hours": nil}}).want(200, "")
+	x.store.mu.Lock()
+	x.store.failAccess = nil
+	x.store.failAud = nil
+	x.store.mu.Unlock()
+
+	// Store read errors on /audit and /access-log -> 503.
+	x.store.set(store.ErrIO, nil)
+	x.do(call{method: get, path: "/audit", session: admin}).want(503, "storage_unavailable")
+	x.do(call{method: get, path: "/access-log", session: admin}).want(503, "storage_unavailable")
+	x.store.set(nil, nil)
+}
+
+func TestAPIDebugModeAndSecretRedaction(t *testing.T) {
+	x := newTester(t)
+	debugBuf := &syncBuffer{}
+	dbgLogger, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Level:   ulog.LevelDebug,
+		Service: []ulog.Destination{ulog.DestStdout},
+		Debug:   []ulog.Destination{ulog.DestStdout},
+		Stdout:  debugBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLogger := x.Logger
+	x.Logger = dbgLogger
+	t.Cleanup(func() {
+		_ = dbgLogger.Shutdown(context.Background())
+		x.Logger = origLogger
+	})
+
+	x.addZone("example.com")
+	const (
+		loginPhrase   = "debug-login-test-value-111"
+		changedPhrase = "debug-changed-test-value-222"
+		createdPhrase = "debug-created-user-value-333"
+	)
+	must[auth.Account](t)(x.Auth.CreateAccount(t.Context(), x.Auth.Operator(), auth.NewAccount{
+		Name: "dbgadmin", Administrator: true, Password: secretOf(loginPhrase),
+	}))
+
+	// 1. While debug mode is OFF, requests must NOT emit api debug logs.
+	x.do(call{method: get, path: "/openapi.json"}).want(200, "")
+
+	// Sign in and change temporary password (still debug OFF), then enable debug mode.
+	signRes := x.do(call{method: post, path: "/session", body: object{"username": "dbgadmin", "password": loginPhrase}}).want(200, "")
+	var sess string
+	for _, c := range signRes.header.Values("Set-Cookie") {
+		if after, ok := strings.CutPrefix(c, sessionCookie+"="); ok {
+			sess, _, _ = strings.Cut(after, ";")
+		}
+	}
+	if sess == "" {
+		t.Fatal("missing session cookie")
+	}
+	x.do(call{method: put, path: "/me/password", session: sess, body: object{
+		"current_password": loginPhrase, "new_password": changedPhrase,
+	}}).want(200, "")
+
+	// Enable debug mode via API.
+	x.do(call{method: put, path: "/debug", session: sess, ifMatch: "0", body: object{"enabled": true, "hours": 1}}).want(200, "")
+
+	// 2. While debug mode is ON, exercise both sensitive and non-sensitive endpoints.
+	// Sensitive: POST /session (wrong password), POST /users, POST /tokens, POST /zones/example.com/tsig-keys.
+	x.do(call{method: post, path: "/session", body: object{"username": "dbgadmin", "password": loginPhrase}}).want(401, "invalid_credentials")
+	x.do(call{method: post, path: "/users", session: sess, body: object{
+		"username": "newu", "email": nil, "administrator": false, "password": createdPhrase,
+	}}).want(201, "")
+	tokRes := x.do(call{method: post, path: "/tokens", session: sess, body: object{
+		"name": "dbg-tok", "role": "administrator", "zones": nil, "acme_only": false, "acme_name": nil, "expires_at": nil,
+	}}).want(201, "")
+	tokSecret := tokRes.text("secret")
+
+	tsigRes := x.do(call{method: post, path: "/zones/example.com/tsig-keys", session: sess, body: object{
+		"name": "dbg-key", "algorithm": tsigAlgoSHA256, "acme_only": false, "acme_name": nil, "expires_at": nil,
+	}}).want(201, "")
+	tsigSecret := tsigRes.text("secret")
+
+	// Non-sensitive: PUT RRset using Bearer token.
+	x.do(call{
+		method: put,
+		path:   "/zones/example.com/rrsets/dbg/A",
+		token:  tokSecret,
+		header: http.Header{"If-None-Match": {"*"}},
+		body:   object{"ttl": 300, "records": []string{"192.0.2.55"}},
+	}).want(200, "")
+
+	// 3. Turn debug mode OFF and issue a distinctive non-sensitive write that MUST NOT appear in debug logs.
+	x.do(call{method: put, path: "/debug", session: sess, ifMatch: "1", body: object{"enabled": false, "hours": nil}}).want(200, "")
+	x.do(call{
+		method: put,
+		path:   "/zones/example.com/rrsets/afteroff/A",
+		token:  tokSecret,
+		header: http.Header{"If-None-Match": {"*"}},
+		body:   object{"ttl": 300, "records": []string{"192.0.2.99"}},
+	}).want(200, "")
+
+	if err := dbgLogger.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	raw := debugBuf.String()
+
+	// Verify api request/response debug records were emitted when debug was ON.
+	var debugReqCount, debugResCount int
+	var sawRRsetBody, sawAfterOffDebug bool
+	for line := range strings.Lines(raw) {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		if rec["type"] != "debug" || rec["protocol"] != "api" {
+			continue
+		}
+		switch rec["direction"] {
+		case "request":
+			debugReqCount++
+		case "response":
+			debugResCount++
+		}
+		if strings.Contains(line, "192.0.2.55") {
+			sawRRsetBody = true
+		}
+		if strings.Contains(line, "192.0.2.99") {
+			sawAfterOffDebug = true
+		}
+	}
+	if debugReqCount == 0 || debugResCount == 0 {
+		t.Fatalf("expected api debug request/response records, got req=%d res=%d\n%s", debugReqCount, debugResCount, raw)
+	}
+	if !sawRRsetBody {
+		t.Errorf("expected non-sensitive RRset payload in debug log:\n%s", raw)
+	}
+	if sawAfterOffDebug {
+		t.Errorf("debug log still emitted after debug mode was disabled:\n%s", raw)
+	}
+
+	// Verify NO secret leaked anywhere in the debug log.
+	for _, secret := range []string{loginPhrase, changedPhrase, createdPhrase, sess, tokSecret, tsigSecret} {
+		if strings.Contains(raw, secret) {
+			t.Errorf("secret leaked in API debug log")
+		}
+	}
+}
