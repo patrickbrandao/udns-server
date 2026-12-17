@@ -562,6 +562,15 @@ func (r *runner) verifyExactConvergence(ctx context.Context, nodes []nodeConfig,
 		return strings.Join(lines, "\n")
 	}
 
+	canonicalDNSSECKeys := func(ds apiDNSSEC) []string {
+		out := make([]string, len(ds.Keys))
+		for i, k := range ds.Keys {
+			out[i] = fmt.Sprintf("%d|%s|%s", k.KeyTag, k.State, k.DNSKEY)
+		}
+		slices.Sort(out)
+		return out
+	}
+
 	refRRsets, err := r.api.listAllRRsets(ctx, nodes[0].HTTPSURL, token, zone)
 	if err != nil {
 		return err
@@ -575,6 +584,7 @@ func (r *runner) verifyExactConvergence(ctx context.Context, nodes []nodeConfig,
 	if len(refDNSSEC.Keys) == 0 {
 		return fmt.Errorf("expected DNSSEC keys on %s, got state=%s", nodes[0].Name, refDNSSEC.State)
 	}
+	refDSKeys := canonicalDNSSECKeys(refDNSSEC)
 
 	refHist, err := r.api.listHistory(ctx, nodes[0].HTTPSURL, token, zone)
 	if err != nil {
@@ -606,8 +616,7 @@ func (r *runner) verifyExactConvergence(ctx context.Context, nodes []nodeConfig,
 		if err != nil {
 			return err
 		}
-		if gotDS.State != refDNSSEC.State || gotDS.Denial != refDNSSEC.Denial || len(gotDS.Keys) != len(refDNSSEC.Keys) ||
-			gotDS.Keys[0].KeyTag != refDNSSEC.Keys[0].KeyTag || gotDS.Keys[0].DNSKEY != refDNSSEC.Keys[0].DNSKEY {
+		if gotDS.State != refDNSSEC.State || gotDS.Denial != refDNSSEC.Denial || !slices.Equal(canonicalDNSSECKeys(gotDS), refDSKeys) {
 			return fmt.Errorf("DNSSEC divergence between %s (%+v) and %s (%+v)", nodes[0].Name, refDNSSEC, n.Name, gotDS)
 		}
 		gotHist, err := r.api.listHistory(ctx, n.HTTPSURL, token, zone)
@@ -620,7 +629,7 @@ func (r *runner) verifyExactConvergence(ctx context.Context, nodes []nodeConfig,
 		}
 	}
 
-	// Verify live DNS answers with DO=1 agree on LWW winner and partition records across all nodes.
+	// Verify live DNS answers with DO=1 agree on LWW winner, partition records, and CNAME-vs-A conflict across all nodes.
 	for _, checkName := range []struct {
 		fqdn string
 		want string
@@ -635,6 +644,29 @@ func (r *runner) verifyExactConvergence(ctx context.Context, nodes []nodeConfig,
 				return fmt.Errorf("DNS convergence failed on %s for %s: rc=%v vals=%v rrsig=%v err=%w",
 					n.Name, checkName.fqdn, rc, vals, hasRRSIG, err)
 			}
+		}
+	}
+
+	cnameFQDN := "cname-race." + zone + "."
+	wantTarget := "target." + zone + "."
+	var refARCode dns.RCode
+	for i, n := range nodes {
+		rc, cnames, hasRRSIG, err := queryCNAMEValues(ctx, n.DNSAddr, cnameFQDN)
+		if err != nil || rc != dns.RCodeNoError || !slices.Equal(cnames, []string{wantTarget}) || !hasRRSIG {
+			return fmt.Errorf("DNS CNAME convergence failed on %s for %s: rc=%v cnames=%v rrsig=%v err=%w",
+				n.Name, cnameFQDN, rc, cnames, hasRRSIG, err)
+		}
+		aRC, aCNAMEs, aAddrs, aRRSIG, err := queryCNAMEAnswerForA(ctx, n.DNSAddr, cnameFQDN)
+		if err != nil || (aRC != dns.RCodeNoError && aRC != dns.RCodeNXDomain) ||
+			!slices.Equal(aCNAMEs, []string{wantTarget}) || len(aAddrs) != 0 || !aRRSIG {
+			return fmt.Errorf("DNS A/CNAME conflict convergence failed on %s for %s: rc=%v cnames=%v addrs=%v rrsig=%v err=%w",
+				n.Name, cnameFQDN, aRC, aCNAMEs, aAddrs, aRRSIG, err)
+		}
+		if i == 0 {
+			refARCode = aRC
+		} else if aRC != refARCode {
+			return fmt.Errorf("DNS A/CNAME RCode divergence for %s: %s=%v vs %s=%v",
+				cnameFQDN, nodes[0].Name, refARCode, n.Name, aRC)
 		}
 	}
 	return nil
@@ -852,6 +884,9 @@ func (r *runner) runSecretRotationScenario(ctx context.Context) error {
 				now := time.Now()
 				for i, n := range rotNodes {
 					st, err := r.api.getStatus(monCtx, n.HTTPSURL, tok)
+					if err != nil && monCtx.Err() != nil {
+						return
+					}
 					disconnected := err != nil || st.PeersConnected < 2
 					if disconnected {
 						if discStart[i].IsZero() {
@@ -1260,9 +1295,24 @@ func (r *runner) runSecurityD0012Scenario(ctx context.Context, adminTok, removed
 		}
 	}
 
-	// 6.6 Active MITM with attacker's own certificate MUST be refused by both client and server.
+	// 6.6 Active MITM with attacker's own certificate MUST be refused by both client and server
+	// (both wire client and real internal/sync.Engine victim against real ns1).
+	mBeforeMITM, err := r.api.fetchMetrics(ctx, r.nodes[0].MetricsURL)
+	if err != nil {
+		return err
+	}
+	mitmAuthFailBefore := parseMetricValue(mBeforeMITM, "udns_sync_auth_failures_total")
 	if err := runMITMProof(ctx, target, secret); err != nil {
 		return fmt.Errorf("MITM proof: %w", err)
+	}
+	mAfterMITM, err := r.api.fetchMetrics(ctx, r.nodes[0].MetricsURL)
+	if err != nil {
+		return err
+	}
+	mitmAuthFailAfter := parseMetricValue(mAfterMITM, "udns_sync_auth_failures_total")
+	if mitmAuthFailAfter < mitmAuthFailBefore+2 {
+		return fmt.Errorf("MITM proof: udns_sync_auth_failures_total increased from %.0f to %.0f (want >= +2)",
+			mitmAuthFailBefore, mitmAuthFailAfter)
 	}
 
 	// 6.7 Removed server identity MUST be refused with server_removed even with valid secret.
@@ -1340,8 +1390,8 @@ func (r *runner) runSecurityD0012Scenario(ctx context.Context, adminTok, removed
 		return err
 	}
 	authFailAfter := parseMetricValue(mAfter, "udns_sync_auth_failures_total")
-	if authFailAfter < authFailBefore+5 {
-		return fmt.Errorf("udns_sync_auth_failures_total increased only from %.0f to %.0f (want >= +5)", authFailBefore, authFailAfter)
+	if authFailAfter < authFailBefore+6 {
+		return fmt.Errorf("udns_sync_auth_failures_total increased only from %.0f to %.0f (want >= +6)", authFailBefore, authFailAfter)
 	}
 	code, err := r.api.checkReadyz(ctx, r.nodes[0].MetricsURL)
 	if err != nil || code != 200 {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -526,5 +527,137 @@ func TestCertbotHooksAndSetupAndNegativeMocks(t *testing.T) {
 	tr, ok := hc.Transport.(*http.Transport)
 	if err != nil || !ok || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 		t.Fatalf("newHTTPClientWithCA empty: err=%v", err)
+	}
+}
+
+func TestWaitForDNSValueCleanup(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		rcode = dns.RCodeNoError
+		txts  = []string{`"still-present"`}
+	)
+	udpAddr, _ := startMockDNS(t, func(m *dns.Message) []byte {
+		mu.Lock()
+		rc := rcode
+		cur := append([]string(nil), txts...)
+		mu.Unlock()
+		var buf [4096]byte
+		var b dns.Builder
+		b.Reset(buf[:], dns.Header{ID: m.Header.ID, Response: true, Authoritative: true, RCode: rc})
+		_ = b.AddQuestion(m.Question)
+		for _, txt := range cur {
+			rdata, _ := dns.ParseData(dns.TypeTXT, txt, m.Question.Name)
+			_ = b.AddRecord(dns.SectionAnswer, dns.Record{
+				Name:  m.Question.Name,
+				Type:  dns.TypeTXT,
+				Class: dns.ClassIN,
+				TTL:   60,
+				Data:  rdata,
+			})
+		}
+		out, _ := b.Finish()
+		return out
+	})
+
+	const fqdn = "_acme-challenge.api.acme.example."
+
+	// Must FAIL when wantPresent=false and wantQuoted="" if a TXT record is still served under NOERROR.
+	if err := waitForDNSValue(t.Context(), udpAddr, fqdn, "", false, 150*time.Millisecond); err == nil {
+		t.Fatal("waitForDNSValue(..., \"\", false) unexpectedly succeeded while TXT record was still present under NOERROR")
+	}
+
+	// Must FAIL when server returns SERVFAIL even with empty answer section.
+	mu.Lock()
+	rcode = dns.RCodeServFail
+	txts = nil
+	mu.Unlock()
+	if err := waitForDNSValue(t.Context(), udpAddr, fqdn, "", false, 150*time.Millisecond); err == nil {
+		t.Fatal("waitForDNSValue(..., \"\", false) unexpectedly succeeded on SERVFAIL")
+	}
+
+	// Must PASS when TXT disappears and server returns NOERROR with empty answers (NODATA).
+	mu.Lock()
+	rcode = dns.RCodeNoError
+	txts = nil
+	mu.Unlock()
+	if err := waitForDNSValue(t.Context(), udpAddr, fqdn, "", false, time.Second); err != nil {
+		t.Fatalf("waitForDNSValue(..., \"\", false) should pass on NOERROR with 0 TXT records: %v", err)
+	}
+
+	// Must PASS when server returns NXDOMAIN.
+	mu.Lock()
+	rcode = dns.RCodeNXDomain
+	txts = nil
+	mu.Unlock()
+	if err := waitForDNSValue(t.Context(), udpAddr, fqdn, "", false, time.Second); err != nil {
+		t.Fatalf("waitForDNSValue(..., \"\", false) should pass on NXDOMAIN: %v", err)
+	}
+
+	// Specific-value absence check: fails while target value is present, passes once only sibling value remains.
+	mu.Lock()
+	rcode = dns.RCodeNoError
+	txts = []string{`"val1"`, `"val2"`}
+	mu.Unlock()
+	if err := waitForDNSValue(t.Context(), udpAddr, fqdn, `"val1"`, false, 150*time.Millisecond); err == nil {
+		t.Fatal("waitForDNSValue(..., \"val1\", false) unexpectedly succeeded while val1 was still present")
+	}
+	mu.Lock()
+	txts = []string{`"val2"`}
+	mu.Unlock()
+	if err := waitForDNSValue(t.Context(), udpAddr, fqdn, `"val1"`, false, time.Second); err != nil {
+		t.Fatalf("waitForDNSValue(..., \"val1\", false) should pass once val1 is removed: %v", err)
+	}
+
+	// Verify verifyIssuedCertificate fails if challenge TXT is still present under NOERROR.
+	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "pebble-root"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootCert, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER})
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "api.acme.example"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:    []string{"api.acme.example"},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, rootCert, &leafKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafPath := filepath.Join(t.TempDir(), "fullchain.pem")
+	if err := os.WriteFile(leafPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pebbleMgmt := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(rootPEM)
+	}))
+	defer pebbleMgmt.Close()
+	pebbleCA := filepath.Join(t.TempDir(), "pebble-ca.crt")
+	if err := os.WriteFile(pebbleCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pebbleMgmt.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	if err := verifyIssuedCertificate(shortCtx, leafPath, pebbleMgmt.URL, pebbleCA, []string{"api.acme.example"}, fqdn, []string{udpAddr}); err == nil {
+		t.Fatal("verifyIssuedCertificate unexpectedly passed while challenge TXT was still present")
 	}
 }

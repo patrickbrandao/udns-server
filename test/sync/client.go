@@ -617,6 +617,47 @@ func queryAValues(ctx context.Context, addr, qname string) (dns.RCode, []string,
 	return msg.Header.RCode, addrs, hasRRSIG, nil
 }
 
+func queryCNAMEValues(ctx context.Context, addr, qname string) (dns.RCode, []string, bool, error) {
+	msg, err := queryDNSUDP(ctx, addr, qname, dns.TypeCNAME, true)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	var cnames []string
+	hasRRSIG := false
+	for rec := range msg.Records(dns.SectionAnswer) {
+		switch rec.Type {
+		case dns.TypeCNAME:
+			cnames = append(cnames, string(dns.AppendData(nil, dns.TypeCNAME, rec.Data)))
+		case dns.TypeRRSIG:
+			hasRRSIG = true
+		}
+	}
+	slices.Sort(cnames)
+	return msg.Header.RCode, cnames, hasRRSIG, nil
+}
+
+func queryCNAMEAnswerForA(ctx context.Context, addr, qname string) (dns.RCode, []string, []string, bool, error) {
+	msg, err := queryDNSUDP(ctx, addr, qname, dns.TypeA, true)
+	if err != nil {
+		return 0, nil, nil, false, err
+	}
+	var cnames, addrs []string
+	hasRRSIG := false
+	for rec := range msg.Records(dns.SectionAnswer) {
+		switch rec.Type {
+		case dns.TypeCNAME:
+			cnames = append(cnames, string(dns.AppendData(nil, dns.TypeCNAME, rec.Data)))
+		case dns.TypeA:
+			addrs = append(addrs, string(dns.AppendData(nil, dns.TypeA, rec.Data)))
+		case dns.TypeRRSIG:
+			hasRRSIG = true
+		}
+	}
+	slices.Sort(cnames)
+	slices.Sort(addrs)
+	return msg.Header.RCode, cnames, addrs, hasRRSIG, nil
+}
+
 type latencySummary struct {
 	Count int
 	P50   time.Duration

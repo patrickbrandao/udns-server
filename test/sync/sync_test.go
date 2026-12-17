@@ -527,12 +527,13 @@ func TestScenariosWithInProcessMocks(t *testing.T) {
 
 	// Shared mock state for API + DNS.
 	var (
-		mu          sync.Mutex
-		partitioned bool
-		slowDrops   int
-		txtRecords  = map[string][]string{}
-		rrsets      = map[string]apiRRset{}
-		history     []apiHistoryEntry
+		mu           sync.Mutex
+		partitioned  bool
+		slowDrops    int
+		txtRecords   = map[string][]string{}
+		cnameRecords = map[string]string{}
+		rrsets       = map[string]apiRRset{}
+		history      []apiHistoryEntry
 	)
 	for i := range 12 {
 		history = append(history, apiHistoryEntry{Batch: fmt.Sprintf("batch-%02d", i), Summary: "edit"})
@@ -559,8 +560,13 @@ func TestScenariosWithInProcessMocks(t *testing.T) {
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				fqdn := rel + "." + zone + "."
 				mu.Lock()
-				if rrtype == "TXT" {
+				switch rrtype {
+				case "TXT":
 					txtRecords[fqdn] = body.Records
+				case "CNAME":
+					if len(body.Records) > 0 {
+						cnameRecords[fqdn] = body.Records[0]
+					}
 				}
 				rrsets[fqdn+"|"+rrtype] = apiRRset{Name: rel, Type: rrtype, TTL: body.TTL, Records: body.Records, Active: true, Version: "v1"}
 				mu.Unlock()
@@ -678,9 +684,25 @@ func TestScenariosWithInProcessMocks(t *testing.T) {
 					rd, _ := dns.ParseData(dns.TypeTXT, v, q.Question.Name)
 					_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: rd})
 				}
+			case dns.TypeCNAME:
+				mu.Lock()
+				target := cnameRecords[qname]
+				mu.Unlock()
+				if target != "" {
+					rd, _ := dns.ParseData(dns.TypeCNAME, target, q.Question.Name)
+					_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeCNAME, Class: dns.ClassIN, TTL: 60, Data: rd})
+				}
 			case dns.TypeA:
-				rd, _ := dns.ParseData(dns.TypeA, "192.0.2.10", q.Question.Name)
-				_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: rd})
+				mu.Lock()
+				target := cnameRecords[qname]
+				mu.Unlock()
+				if target != "" {
+					rd, _ := dns.ParseData(dns.TypeCNAME, target, q.Question.Name)
+					_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeCNAME, Class: dns.ClassIN, TTL: 60, Data: rd})
+				} else {
+					rd, _ := dns.ParseData(dns.TypeA, "192.0.2.10", q.Question.Name)
+					_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: rd})
+				}
 			}
 			// Add a minimal synthetic RRSIG so DO=1 checks pass in mock.
 			sigData := make([]byte, 20)
@@ -777,5 +799,76 @@ func TestScenariosWithInProcessMocks(t *testing.T) {
 	}
 	if err := runMain(ctx, []string{"proxy", "-routes", ""}, io.Discard); err == nil {
 		t.Fatal("expected error for empty proxy routes")
+	}
+}
+
+func TestVerifyExactConvergenceDetectsSecondDNSSECKeyDivergence(t *testing.T) {
+	ctx := t.Context()
+
+	var lc net.ListenConfig
+	pc, err := lc.ListenPacket(ctx, "udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pc.Close() }()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var q dns.Message
+			if err := q.Unpack(buf[:n]); err != nil {
+				continue
+			}
+			var outBuf [4096]byte
+			var b dns.Builder
+			b.Reset(outBuf[:], dns.Header{ID: q.Header.ID, Response: true, Authoritative: true})
+			_ = b.AddQuestion(q.Question)
+			rd, _ := dns.ParseData(dns.TypeA, "192.0.2.10", q.Question.Name)
+			_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: rd})
+			sigData := make([]byte, 20)
+			sigData[1] = byte(q.Question.Type & 0xff)
+			_ = b.AddRecord(dns.SectionAnswer, dns.Record{Name: q.Question.Name, Type: dns.TypeRRSIG, Class: dns.ClassIN, TTL: 60, Data: sigData})
+			wire, _ := b.Finish()
+			_, _ = pc.WriteTo(wire, addr)
+		}
+	}()
+
+	mkAPI := func(secondKeyTag int) *httptest.Server {
+		return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/rrsets"):
+				_, _ = io.WriteString(w, `{"items":[],"next_cursor":null}`)
+			case strings.HasSuffix(r.URL.Path, "/dnssec"):
+				_, _ = fmt.Fprintf(w, `{"state":"active","denial":"nsec3","version":"v1","keys":[{"key_tag":101,"state":"active","dnskey":"257 3 13 AA=="},{"key_tag":%d,"state":"incoming","dnskey":"257 3 13 BB=="}]}`, secondKeyTag)
+			case strings.HasSuffix(r.URL.Path, "/history"):
+				items := make([]apiHistoryEntry, 10)
+				for i := range items {
+					items[i] = apiHistoryEntry{Batch: fmt.Sprintf("b-%02d", i)}
+				}
+				writeProxyJSON(w, struct {
+					Items []apiHistoryEntry `json:"items"`
+				}{Items: items})
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+	}
+
+	srv1 := mkAPI(202)
+	defer srv1.Close()
+	srv2 := mkAPI(999) // Keys[0] matches (101), Keys[1] diverges (999 vs 202)
+	defer srv2.Close()
+
+	nodes := []nodeConfig{
+		{Name: "ns1", HTTPSURL: srv1.URL, DNSAddr: pc.LocalAddr().String()},
+		{Name: "ns2", HTTPSURL: srv2.URL, DNSAddr: pc.LocalAddr().String()},
+	}
+	r := newRunner(runConfig{Nodes: nodes}, io.Discard)
+	err = r.verifyExactConvergence(ctx, nodes, "tok", "chaos.sync.test")
+	if err == nil || !strings.Contains(err.Error(), "DNSSEC divergence") {
+		t.Fatalf("expected DNSSEC divergence error for differing Keys[1], got %v", err)
 	}
 }

@@ -263,11 +263,16 @@ func waitForDNSValue(ctx context.Context, addr, fqdn, wantQuoted string, wantPre
 	for time.Now().Before(deadline) {
 		rc, vals, err := queryDNSTXT(ctx, addr, fqdn)
 		if err == nil {
-			if wantPresent {
+			switch {
+			case wantPresent:
 				if rc == dns.RCodeNoError && slices.Contains(vals, wantQuoted) {
 					return nil
 				}
-			} else {
+			case wantQuoted == "":
+				if rc == dns.RCodeNXDomain || (rc == dns.RCodeNoError && len(vals) == 0) {
+					return nil
+				}
+			default:
 				if rc == dns.RCodeNXDomain || (rc == dns.RCodeNoError && !slices.Contains(vals, wantQuoted)) {
 					return nil
 				}
@@ -624,11 +629,7 @@ func verifyIssuedCertificate(ctx context.Context, certPath, pebbleMgmtURL, caFil
 	if cleanupFQDN != "" {
 		for _, addr := range dnsAddrs {
 			if err := waitForDNSValue(ctx, addr, cleanupFQDN, "", false, 15*time.Second); err != nil {
-				// Ensure TXT RRset is genuinely absent (NXDOMAIN or empty answer).
-				rc, vals, qErr := queryDNSTXT(ctx, addr, cleanupFQDN)
-				if qErr != nil || (rc != dns.RCodeNXDomain && len(vals) > 0) {
-					return fmt.Errorf("challenge TXT %s not cleaned up on %s: rc=%v vals=%v err=%w", cleanupFQDN, addr, rc, vals, qErr)
-				}
+				return fmt.Errorf("challenge TXT %s not cleaned up on %s: %w", cleanupFQDN, addr, err)
 			}
 		}
 	}

@@ -147,7 +147,6 @@ start_mesh_node() {
 	adv="proxy:300$idx"
 	new_group="false"
 	peers="proxy:3001"
-	extra_env=""
 	if [ "$idx" -eq 1 ]; then
 		new_group="true"
 		peers=""

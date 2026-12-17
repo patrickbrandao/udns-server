@@ -18,10 +18,12 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os"
 	"time"
 	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/store"
+	usync "github.com/patrickbrandao/udns-server/internal/sync"
 )
 
 const (
@@ -350,6 +352,184 @@ func runMITMProof(ctx context.Context, targetAddr string, secret []byte) error {
 	}
 	if res.serverErr.Code != "auth_failed" {
 		return fmt.Errorf("MITM server error = %q, want auth_failed", res.serverErr.Code)
+	}
+
+	// Also prove an active MITM against a real internal/sync.Engine victim client connecting to
+	// targetAddr through the attacker's self-signed TLS 1.3 proxy.
+	return runRealEngineMITMProof(ctx, targetAddr, secret)
+}
+
+// runRealEngineMITMProof launches an active TLS 1.3 MITM proxy with its own self-signed certificate
+// between a real internal/sync.Engine victim client and the real udns-server target. The attacker
+// relays auth frames verbatim across the two independent TLS 1.3 sessions; both product engines
+// must reject with auth_failed, increment auth failures, and establish zero peer sessions.
+func runRealEngineMITMProof(ctx context.Context, targetAddr string, secret []byte) error {
+	mitmCert, _, err := generateSelfSignedCert("attacker-mitm-engine", []string{"127.0.0.1", "localhost"})
+	if err != nil {
+		return fmt.Errorf("generate MITM engine cert: %w", err)
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("listen MITM engine: %w", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	mitmCtx, cancelMITM := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelMITM()
+
+	type engineMITMResult struct {
+		clientErr wireError
+		serverErr wireError
+		err       error
+	}
+	mitmDone := make(chan engineMITMResult, 1)
+	go func() {
+		rawClient, err := ln.Accept()
+		if err != nil {
+			mitmDone <- engineMITMResult{err: fmt.Errorf("MITM accept victim engine: %w", err)}
+			return
+		}
+		defer func() { _ = rawClient.Close() }()
+		clientTLS := tls.Server(rawClient, &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{mitmCert},
+		})
+		_ = rawClient.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := clientTLS.HandshakeContext(mitmCtx); err != nil {
+			mitmDone <- engineMITMResult{err: fmt.Errorf("MITM victim engine TLS handshake: %w", err)}
+			return
+		}
+
+		// Open a separate TLS 1.3 session to the real server (distinct EKM).
+		srvTLS, _, err := dialSyncTLS13(mitmCtx, targetAddr)
+		if err != nil {
+			mitmDone <- engineMITMResult{err: fmt.Errorf("MITM dial real server: %w", err)}
+			return
+		}
+		defer func() { _ = srvTLS.Close() }()
+
+		// Both product engines send their auth frame immediately after TLS 1.3 handshake.
+		srvEnv, err := readWireFrame(srvTLS)
+		if err != nil {
+			mitmDone <- engineMITMResult{err: fmt.Errorf("MITM read real server auth: %w", err)}
+			return
+		}
+		if srvEnv.Type != "auth" {
+			mitmDone <- engineMITMResult{err: fmt.Errorf("MITM expected auth from server, got %q", srvEnv.Type)}
+			return
+		}
+		clientEnv, err := readWireFrame(clientTLS)
+		if err != nil {
+			mitmDone <- engineMITMResult{err: fmt.Errorf("MITM read victim engine auth: %w", err)}
+			return
+		}
+		if clientEnv.Type != "auth" {
+			mitmDone <- engineMITMResult{err: fmt.Errorf("MITM expected auth from victim engine, got %q", clientEnv.Type)}
+			return
+		}
+
+		srvFrame, err := encodeWireFrame(srvEnv.Type, srvEnv.Body)
+		if err != nil {
+			mitmDone <- engineMITMResult{err: err}
+			return
+		}
+		clientFrame, err := encodeWireFrame(clientEnv.Type, clientEnv.Body)
+		if err != nil {
+			mitmDone <- engineMITMResult{err: err}
+			return
+		}
+		if err := writeAllBytes(clientTLS, srvFrame); err != nil {
+			mitmDone <- engineMITMResult{err: fmt.Errorf("MITM relay to victim engine: %w", err)}
+			return
+		}
+		if err := writeAllBytes(srvTLS, clientFrame); err != nil {
+			mitmDone <- engineMITMResult{err: fmt.Errorf("MITM relay to real server: %w", err)}
+			return
+		}
+
+		// Both product engines must independently reject with auth_failed and close.
+		cErrFrame, cErr := expectWireError(clientTLS, "auth_failed")
+		if cErr != nil {
+			mitmDone <- engineMITMResult{clientErr: cErrFrame, err: fmt.Errorf("victim sync.Engine did not reject MITM with auth_failed: %w", cErr)}
+			return
+		}
+		sErrFrame, sErr := expectWireError(srvTLS, "auth_failed")
+		if sErr != nil {
+			mitmDone <- engineMITMResult{clientErr: cErrFrame, serverErr: sErrFrame, err: fmt.Errorf("real server did not reject MITM with auth_failed: %w", sErr)}
+			return
+		}
+		mitmDone <- engineMITMResult{clientErr: cErrFrame, serverErr: sErrFrame}
+	}()
+
+	tmpDir, err := os.MkdirTemp("", "udns-mitm-victim-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	victimStore, err := store.Open(ctx, tmpDir)
+	if err != nil {
+		return fmt.Errorf("open MITM victim store: %w", err)
+	}
+	defer func() { _ = victimStore.Close() }()
+
+	victimEngine, err := usync.New(usync.Options{
+		Store:            victimStore,
+		ServerName:       "mitm-victim.sync.test",
+		Software:         "0.0.4-mitm",
+		Listen:           "127.0.0.1:0",
+		Peers:            []string{ln.Addr().String()},
+		GroupSecret:      bytes.Clone(secret),
+		HandshakeTimeout: 5 * time.Second,
+		ReconnectMin:     5 * time.Second,
+		ReconnectMax:     5 * time.Second,
+	})
+	if err != nil {
+		return fmt.Errorf("create MITM victim engine: %w", err)
+	}
+	if err := victimEngine.Start(ctx); err != nil {
+		return fmt.Errorf("start MITM victim engine: %w", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = victimEngine.Stop(shutCtx)
+	}()
+
+	var res engineMITMResult
+	select {
+	case res = <-mitmDone:
+	case <-mitmCtx.Done():
+		_ = ln.Close()
+		<-mitmDone
+		return fmt.Errorf("MITM real-engine proof timed out: %w", mitmCtx.Err())
+	}
+	if res.err != nil {
+		return fmt.Errorf("D-0012 VIOLATION (real sync.Engine MITM): %w", res.err)
+	}
+	if res.clientErr.Code != "auth_failed" {
+		return fmt.Errorf("MITM victim engine error = %q, want auth_failed", res.clientErr.Code)
+	}
+	if res.serverErr.Code != "auth_failed" {
+		return fmt.Errorf("MITM server error = %q, want auth_failed", res.serverErr.Code)
+	}
+
+	// Confirm victim engine recorded the authentication failure and established zero sessions.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && victimEngine.Stats().AuthFailures == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	stats := victimEngine.Stats()
+	status := victimEngine.Status()
+	if stats.AuthFailures < 1 {
+		return fmt.Errorf("MITM victim engine AuthFailures = %d, want >= 1", stats.AuthFailures)
+	}
+	if status.PeersConnected != 0 {
+		return fmt.Errorf("D-0012 VIOLATION: MITM victim engine PeersConnected = %d, want 0", status.PeersConnected)
+	}
+	if victimStore.FirstCopyDone() {
+		return errors.New("D-0012 VIOLATION: MITM victim engine unexpectedly completed initial copy")
 	}
 	return nil
 }
