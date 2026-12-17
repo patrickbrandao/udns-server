@@ -16,4 +16,6 @@ User documentation for operators, administrators and developers, derived from th
 - [DNS protocol](dns.md)
 - [DNSSEC: keys, waits and renewal](dnssec.md)
 - [Accounts and access](accounts.md)
+- [Synchronization](sync.md)
+- [ACME DNS-01 and DNS UPDATE](acme.md)
 - [Performance](performance.md)

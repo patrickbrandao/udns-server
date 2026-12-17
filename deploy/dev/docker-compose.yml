@@ -91,12 +91,9 @@ services:
   udns2:
     <<: *server
     hostname: udns2
-    # Joins the group through the first server. This version does not synchronize yet, and a server that
-    # waits for its first copy is never healthy: until then, udns2 and udns3 begin as groups of their own.
-    # UDNS_SYNC_NEW_GROUP goes away from both with the synchronization, and their data volumes too.
+    # Joins the group through udns1 via initial copy and synchronizes in full mesh.
     environment:
       UDNS_SERVER_NAME: udns2.example.net
-      UDNS_SYNC_NEW_GROUP: "true"
       UDNS_SYNC_ADVERTISE: udns2:2054
       UDNS_SYNC_PEERS: udns1:2054
       UDNS_SYNC_GROUP_SECRET: ${UDNS_SYNC_GROUP_SECRET:?generate it with 'udns-server group secret', put it in .env.local and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)}
@@ -117,7 +114,6 @@ services:
     hostname: udns3
     environment:
       UDNS_SERVER_NAME: udns3.example.net
-      UDNS_SYNC_NEW_GROUP: "true"
       UDNS_SYNC_ADVERTISE: udns3:2054
       UDNS_SYNC_PEERS: udns1:2054,udns2:2054
       UDNS_SYNC_GROUP_SECRET: ${UDNS_SYNC_GROUP_SECRET:?generate it with 'udns-server group secret', put it in .env.local and run with COMPOSE_ENV_FILES=.env,.env.local (see deploy/dev/README.md)}

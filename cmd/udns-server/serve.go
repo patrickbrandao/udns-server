@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -21,6 +22,7 @@ import (
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
+	usync "github.com/patrickbrandao/udns-server/internal/sync"
 )
 
 // Shutdown limits (specs/016: the process ends within 10 seconds of SIGTERM or SIGINT).
@@ -61,10 +63,17 @@ const (
 // writesCheckInterval is how often the server looks whether the database still takes changes.
 const writesCheckInterval = time.Second
 
-// reloadableKeys are the keys that SIGHUP applies without a restart (specs/016).
-// reloadAPI applies the ones that are not of the log, and says when a certificate needs a
+// reloadableKeys are the keys that SIGHUP applies without a restart (specs/008, specs/016).
+// reloadAPI and reloadSync apply the ones that are not of the log, and say when a change needs a
 // restart after all.
-var reloadableKeys = []string{"log.level", "https.cert_file", "https.key_file", "http.trusted_proxies"}
+var reloadableKeys = []string{
+	"log.level",
+	"https.cert_file",
+	"https.key_file",
+	"http.trusted_proxies",
+	"sync.group_secret",
+	"sync.group_secret_previous",
+}
 
 func runServe(sys *system, args []string) int {
 	// A reader of the logs that goes away, such as a pipe whose reader ends, must not end
@@ -82,7 +91,7 @@ func runServe(sys *system, args []string) int {
 	fs := newFlagSet("serve", "[--config <file>]",
 		"Start the server in the foreground: open the database, and answer DNS queries and the HTTP API.\n"+
 			"It stops on SIGTERM or SIGINT, within 10 seconds. SIGHUP reloads the log level, the trusted\n"+
-			"proxies and the certificate.")
+			"proxies, the certificate and the group secrets.")
 	fs.bounded = true
 	fs.stop = sigs.ctx.Done()
 	path := fs.configFlag()
@@ -115,23 +124,29 @@ type server struct {
 	sigs *signals
 
 	// What startParts started.
-	registry    metrics.Registry
-	listeners   []listener
-	metrics     *http.Server // nil when metrics.listen is empty
-	metricsAddr string
-	metricsErr  <-chan error // receives the error when the metrics endpoint stops by itself
-	signatures  int64        // memory for them (signatureMemory)
-	db          database
-	signer      *dnsserver.Signer
-	empty       bool // the database had nothing at the start
-	dnsAddrs    []string
-	auth        *auth.Manager
-	api         *api.API
-	site        http.Handler // the API and the web interface; nil until a service needs it
-	services    []service    // the ones in use; not changed once APICollector is registered
-	failures    chan serviceFailure
-	certificate *cert.File    // nil without HTTPS
-	certCheck   chan struct{} // asks watchCertificate to look now
+	registry       metrics.Registry
+	listeners      []listener
+	metrics        *http.Server // nil when metrics.listen is empty
+	metricsAddr    string
+	metricsErr     <-chan error // receives the error when the metrics endpoint stops by itself
+	signatures     int64        // memory for them (signatureMemory)
+	db             database
+	signer         *dnsserver.Signer
+	empty          bool // the database had nothing at the start
+	dnsAddrs       []string
+	auth           *auth.Manager
+	api            *api.API
+	site           http.Handler // the API and the web interface; nil until a service needs it
+	services       []service    // the ones in use; not changed once APICollector is registered
+	failures       chan serviceFailure
+	certificate    *cert.File    // nil without HTTPS
+	certCheck      chan struct{} // asks watchCertificate to look now
+	sync           *usync.Engine // nil in standalone mode without sync.group_secret
+	syncListener   net.Listener  // bound by initSync, handed to sync.Start in startSync
+	syncAddr       string
+	syncSecret     config.Secret
+	syncSecretPrev config.Secret
+	firstCopyOnce  sync.Once
 }
 
 // logLevel converts the configured log level to the level of the logger.
@@ -228,7 +243,8 @@ func (s *server) run(ctx context.Context) int {
 		s.logger.Info("started", ulog.String("version", v.Version), ulog.String("commit", v.Commit),
 			ulog.String("config", s.cfg.Path), ulog.String("defaults", s.opts.Profile.String()),
 			ulog.String("dns", strings.Join(s.dnsAddrs, ",")), ulog.String("http", s.address("http")),
-			ulog.String("https", s.address("https")), ulog.String("metrics", s.metricsAddr), ulog.Int64("memory_limit_bytes", memory),
+			ulog.String("https", s.address("https")), ulog.String("sync", s.syncAddr),
+			ulog.String("metrics", s.metricsAddr), ulog.Int64("memory_limit_bytes", memory),
 			ulog.Int("pid", os.Getpid()))
 		if sys.started != nil {
 			sys.started(s.metricsAddr)
@@ -399,7 +415,9 @@ func (s *server) reload(cfg *config.Config, err error) {
 	if !before {
 		reloaded()
 	}
-	if keys := append(restartKeys(s.cfg, cfg), s.reloadAPI(cfg)...); len(keys) > 0 {
+	keys := append(restartKeys(s.cfg, cfg), s.reloadAPI(cfg)...)
+	keys = append(keys, s.reloadSync(cfg)...)
+	if len(keys) > 0 {
 		s.logger.Warn("configuration changes need a restart to take effect", ulog.String("settings", strings.Join(keys, ",")))
 	}
 }

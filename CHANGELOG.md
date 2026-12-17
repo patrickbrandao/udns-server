@@ -7,6 +7,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- `udns-server serve` wires the multi-master TLS 1.3 synchronization engine (`internal/sync`), live DNS UPDATE + TSIG
+  key lookup (`internal/server`, `internal/auth`), DNSSEC group coordination (`SignerOptions.Group`), live `/status` and
+  `/servers` synchronization state, Prometheus `udns_sync_*` metrics at `/metrics`, persistent `first_copy_done` waiting
+  state across restarts, and zero-downtime `sync.group_secret` / `sync.group_secret_previous` rotation on `SIGHUP`.
+- The development cluster (`deploy/dev/docker-compose.yml`) and container checks (`make containers`) now run a real
+  3-node synchronized group (`udns1` starts the group; `udns2` and `udns3` join by initial copy and propagate DNS edits).
+- Added [Synchronization](docs/sync.md) and [ACME DNS-01 and DNS UPDATE](docs/acme.md) guides (covering API tokens,
+  TSIG keys, `nsupdate`, Certbot, `acme.sh`, `lego`, and single-server targeting), and updated `docs/docker.md` and
+  `docs/api.md`.
 - Web interface (phase F3): **Servers** (administrators) and **TSIG keys** (zone editors and administrators) are enabled
   in the menus and connected to the real API, leaving only F4 screens and controls (query logging, debug mode, audit and
   access logs) hidden until their routes arrive; the status banner links administrators to **Servers** and uses accurate

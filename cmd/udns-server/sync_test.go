@@ -1,0 +1,764 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"hash"
+	"net"
+	"net/http"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/api"
+	"github.com/patrickbrandao/udns-server/internal/config"
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/metrics"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+var (
+	testSyncSecret1 = strings.Repeat("a", 64)
+	testSyncSecret2 = strings.Repeat("b", 64)
+)
+
+const adminNewPass = "second correct horse battery"
+
+func signInAndChangePassword(t *testing.T, c *apiClient) {
+	t.Helper()
+	if st := c.signIn("admin", adminPassword, nil); st != http.StatusOK {
+		t.Fatalf("signIn status = %d", st)
+	}
+	if st, body := c.do(http.MethodPut, "/me/password", map[string]string{
+		"current_password": adminPassword,
+		"new_password":     adminNewPass,
+	}, nil); st != http.StatusOK {
+		t.Fatalf("change temporary password = %d %v", st, body)
+	}
+}
+
+func createTestZone(t *testing.T, c *apiClient, name string) {
+	t.Helper()
+	st, body := c.do(http.MethodPost, "/zones", map[string]any{
+		"names":       []string{name},
+		"nameservers": []string{"ns1." + name + "."},
+		"contact":     "hostmaster." + name + ".",
+	}, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create zone %s: %d %v", name, st, body)
+	}
+}
+
+func putTestRRset(t *testing.T, c *apiClient, zone, name, typ string, ttl int, records []string) {
+	t.Helper()
+	st, body := c.do(http.MethodPut, "/zones/"+zone+"/rrsets/"+name+"/"+typ, map[string]any{
+		"ttl":     ttl,
+		"records": records,
+	}, map[string]string{"If-None-Match": "*"})
+	if st != http.StatusOK && st != http.StatusCreated {
+		t.Fatalf("put %s %s in %s: %d %v", name, typ, zone, st, body)
+	}
+}
+
+type runningNode struct {
+	env         *testEnv
+	done        <-chan int
+	metricsAddr string
+	httpAddr    string
+	syncAddr    string
+	dnsAddr     netip.AddrPort
+}
+
+func startSyncNode(t *testing.T, vars map[string]string, args ...string) *runningNode {
+	t.Helper()
+	e := newTestEnv(t, vars)
+	metricsAddr, done := startServe(t, e, args...)
+	started := waitRecord(t, e.stdout.String, "started")
+	n := &runningNode{
+		env:         e,
+		done:        done,
+		metricsAddr: metricsAddr,
+		httpAddr:    fmt.Sprint(started["http"]),
+		syncAddr:    fmt.Sprint(started["sync"]),
+		dnsAddr:     e.dnsAddrs[0],
+	}
+	t.Cleanup(func() {
+		stopServe(t, e, done)
+	})
+	return n
+}
+
+func (n *runningNode) api(t *testing.T) *apiClient {
+	t.Helper()
+	return &apiClient{t: t, base: "http://" + n.httpAddr, client: &http.Client{Timeout: 5 * time.Second}}
+}
+
+func (n *runningNode) metricsText(t *testing.T) string {
+	t.Helper()
+	code, body, err := httpGet(t, "http://"+n.metricsAddr+"/metrics")
+	must(t, err)
+	if code != http.StatusOK {
+		t.Fatalf("/metrics status = %d", code)
+	}
+	return body
+}
+
+type tsigClient struct {
+	name      dns.Name
+	algorithm dns.TSIGAlgorithm
+	secret    []byte
+}
+
+func (c tsigClient) sign(t *testing.T, msg []byte, at time.Time) []byte {
+	t.Helper()
+	hashFn := func() hash.Hash {
+		if c.algorithm == dns.TSIGHMACSHA512 {
+			return sha512.New()
+		}
+		return sha256.New()
+	}
+	algName, err := dns.ParseName(c.algorithm.String())
+	must(t, err)
+	sec := uint64(max(at.Unix(), 0))
+	id := binary.BigEndian.Uint16(msg[:2])
+	fudge := uint16(300)
+
+	h := hmac.New(hashFn, c.secret)
+	h.Write(msg)
+	var vars []byte
+	vars = c.name.Lower().AppendWire(vars)
+	vars = binary.BigEndian.AppendUint16(vars, uint16(dns.ClassANY))
+	vars = binary.BigEndian.AppendUint32(vars, 0)
+	vars = algName.Lower().AppendWire(vars)
+	vars = binary.BigEndian.AppendUint16(vars, uint16((sec>>32)&0xffff))
+	vars = binary.BigEndian.AppendUint32(vars, uint32(sec&0xffffffff))
+	vars = binary.BigEndian.AppendUint16(vars, fudge)
+	vars = binary.BigEndian.AppendUint16(vars, 0) // error
+	vars = binary.BigEndian.AppendUint16(vars, 0) // other len
+	h.Write(vars)
+	mac := h.Sum(nil)
+
+	var data []byte
+	data = algName.AppendWire(data)
+	data = binary.BigEndian.AppendUint16(data, uint16((sec>>32)&0xffff))
+	data = binary.BigEndian.AppendUint32(data, uint32(sec&0xffffffff))
+	data = binary.BigEndian.AppendUint16(data, fudge)
+	data = binary.BigEndian.AppendUint16(data, uint16(len(mac)&0xffff))
+	data = append(data, mac...)
+	data = binary.BigEndian.AppendUint16(data, id)
+	data = binary.BigEndian.AppendUint16(data, 0)
+	data = binary.BigEndian.AppendUint16(data, 0)
+
+	out, err := dns.AppendRecord(bytes.Clone(msg), dns.Record{
+		Name: c.name, Type: dns.TypeTSIG, Class: dns.ClassANY, TTL: 0, Data: data,
+	})
+	must(t, err)
+	return out
+}
+
+// askRecord sends a DNS query for name and type qtype (optionally signed with key) over UDP or TCP
+// and returns the unpacked response message.
+func askRecord(t *testing.T, network string, addr netip.AddrPort, qname string, qtype dns.Type, key *tsigClient, do bool) dns.Message {
+	t.Helper()
+	name, err := dns.ParseName(qname)
+	must(t, err)
+	var b dns.Builder
+	b.Reset(make([]byte, dns.MaxMessageLen), dns.Header{ID: 0x1234})
+	must(t, b.AddQuestion(dns.Question{Name: name, Type: qtype, Class: dns.ClassIN}))
+	if do {
+		must(t, b.SetEDNS(dns.EDNS{UDPSize: 1232, DO: true}))
+	}
+	wire, err := b.Finish()
+	must(t, err)
+	if key != nil {
+		wire = key.sign(t, wire, time.Now())
+	}
+	raw := exchangeDNS(t, network, addr, wire)
+	var resp dns.Message
+	must(t, resp.Unpack(raw))
+	return resp
+}
+
+// askA sends a DNS A query and formats the response as "RCODE [ip...]", closing the connection immediately.
+func askA(t *testing.T, network string, addr netip.AddrPort, qname string) string {
+	t.Helper()
+	resp := askRecord(t, network, addr, qname, dns.TypeA, nil, false)
+	text := resp.Header.RCode.String()
+	for r := range resp.Records(dns.SectionAnswer) {
+		text += " " + string(dns.AppendData(nil, r.Type, r.Data))
+	}
+	return text
+}
+
+// sendUpdate builds and sends a DNS UPDATE message (RFC 2136) over UDP or TCP and returns the
+// unpacked response message.
+func sendUpdate(t *testing.T, network string, addr netip.AddrPort, id uint16, zoneName string, updates []dns.Record, key *tsigClient) dns.Message {
+	t.Helper()
+	zone, err := dns.ParseName(zoneName)
+	must(t, err)
+	var b dns.Builder
+	b.Reset(make([]byte, dns.MaxMessageLen), dns.Header{ID: id, Opcode: dns.OpcodeUpdate})
+	must(t, b.AddQuestion(dns.Question{Name: zone, Type: dns.TypeSOA, Class: dns.ClassIN}))
+	for _, rec := range updates {
+		must(t, b.AddRecord(dns.SectionAuthority, rec))
+	}
+	wire, err := b.Finish()
+	must(t, err)
+	if key != nil {
+		wire = key.sign(t, wire, time.Now())
+	}
+	raw := exchangeDNS(t, network, addr, wire)
+	var resp dns.Message
+	must(t, resp.Unpack(raw))
+	return resp
+}
+
+func exchangeDNS(t *testing.T, network string, addr netip.AddrPort, wire []byte) []byte {
+	t.Helper()
+	var d net.Dialer
+	c, err := d.DialContext(t.Context(), network, addr.String())
+	must(t, err)
+	defer func() { _ = c.Close() }()
+	must(t, c.SetDeadline(time.Now().Add(5*time.Second)))
+	if network == "tcp" {
+		frame := append(binary.BigEndian.AppendUint16(nil, uint16(len(wire)&0xffff)), wire...)
+		_, err = c.Write(frame)
+		must(t, err)
+		var hdr [2]byte
+		_, err = c.Read(hdr[:])
+		must(t, err)
+		n := int(hdr[0])<<8 | int(hdr[1])
+		out := make([]byte, n)
+		for got := 0; got < n; {
+			k, rerr := c.Read(out[got:])
+			must(t, rerr)
+			got += k
+		}
+		return out
+	}
+	_, err = c.Write(wire)
+	must(t, err)
+	out := make([]byte, 4096)
+	n, err := c.Read(out)
+	must(t, err)
+	return out[:n]
+}
+
+// TestServeSyncRealCluster verifies two real udns-server instances forming a group:
+// ns1 creates a new group, ns2 joins via initial snapshot copy (exiting waiting state),
+// API edits propagate in both directions, DNSSEC zones are served signed on both nodes,
+// and /metrics, /status and /servers reflect live synchronization state.
+func TestServeSyncRealCluster(t *testing.T) {
+	ns1 := startSyncNode(t, map[string]string{
+		"UDNS_SERVER_NAME":       "ns1.sync.test",
+		"UDNS_LOG_SERVICE":       "stdout",
+		"UDNS_HTTP_LISTEN":       anyPort,
+		"UDNS_SYNC_NEW_GROUP":    "true",
+		"UDNS_SYNC_GROUP_SECRET": testSyncSecret1,
+		"UDNS_ADMIN_USERNAME":    "admin",
+		"UDNS_ADMIN_PASSWORD":    adminPassword,
+	})
+	if ns1.syncAddr == "" {
+		t.Fatal("ns1 did not report sync address in started log")
+	}
+
+	c1 := ns1.api(t)
+	signInAndChangePassword(t, c1)
+	createTestZone(t, c1, "sync.example")
+	putTestRRset(t, c1, "sync.example", "www", "A", 60, []string{"192.0.2.10"})
+
+	ns2 := startSyncNode(t, map[string]string{
+		"UDNS_SERVER_NAME":       "ns2.sync.test",
+		"UDNS_LOG_SERVICE":       "stdout",
+		"UDNS_HTTP_LISTEN":       anyOtherPort,
+		"UDNS_SYNC_NEW_GROUP":    "false",
+		"UDNS_SYNC_PEERS":        ns1.syncAddr,
+		"UDNS_SYNC_GROUP_SECRET": testSyncSecret1,
+	})
+
+	// ns2 must complete the first copy and become ready.
+	waitRecord(t, ns2.env.stdout.String, "the first copy of the data of the group is complete")
+	waitFor(t, startTimeout, "ns2 ready and answering synced record", func() bool {
+		code, _, err := httpGet(t, "http://"+ns2.metricsAddr+"/readyz")
+		if err != nil || code != http.StatusOK {
+			return false
+		}
+		return askA(t, "tcp", ns2.dnsAddr, "www.sync.example") == "NOERROR 192.0.2.10"
+	})
+	if got := askA(t, "udp", ns2.dnsAddr, "www.sync.example"); got != "NOERROR 192.0.2.10" {
+		t.Fatalf("ns2 UDP answer = %q, want NOERROR 192.0.2.10", got)
+	}
+
+	// Both nodes must report synchronized state in /metrics and /api/v1/status & /api/v1/servers.
+	for name, node := range map[string]*runningNode{"ns1": ns1, "ns2": ns2} {
+		waitFor(t, startTimeout, name+" synchronized metrics", func() bool {
+			m := node.metricsText(t)
+			return strings.Contains(m, "\nudns_sync_state{state=\"synchronized\"} 1\n") &&
+				strings.Contains(m, "\nudns_sync_peers 1\n") &&
+				strings.Contains(m, "\nudns_sync_peers_connected 1\n")
+		})
+	}
+
+	// Verify GET /status and GET /servers on ns1.
+	st, statusBody := c1.do(http.MethodGet, "/status", nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /status = %d %v", st, statusBody)
+	}
+	if statusBody["state"] != "synchronized" || statusBody["peers_connected"] != float64(1) || statusBody["peers_total"] != float64(1) {
+		t.Fatalf("unexpected /status = %v", statusBody)
+	}
+	st, serversBody := c1.do(http.MethodGet, "/servers", nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /servers = %d %v", st, serversBody)
+	}
+	items, _ := serversBody["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("GET /servers returned %d servers, want 2: %v", len(items), serversBody)
+	}
+
+	// Sign in to ns2 with the administrator account synced from ns1, edit a record on ns2,
+	// and verify propagation back to ns1.
+	c2 := ns2.api(t)
+	if st := c2.signIn("admin", adminNewPass, nil); st != http.StatusOK {
+		t.Fatalf("ns2 signIn status = %d", st)
+	}
+	putTestRRset(t, c2, "sync.example", "api", "A", 60, []string{"192.0.2.20"})
+	waitFor(t, startTimeout, "ns1 answering record created on ns2", func() bool {
+		return askA(t, "tcp", ns1.dnsAddr, "api.sync.example") == "NOERROR 192.0.2.20"
+	})
+	if got := askA(t, "udp", ns1.dnsAddr, "api.sync.example"); got != "NOERROR 192.0.2.20" {
+		t.Fatalf("ns1 UDP answer = %q, want NOERROR 192.0.2.20", got)
+	}
+
+	// Enable DNSSEC on ns1 and verify ns2 serves signed answers (verifying Signer + Group wiring).
+	st, dnssecState := c1.do(http.MethodGet, "/zones/sync.example/dnssec", nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /zones/sync.example/dnssec: %d %v", st, dnssecState)
+	}
+	dnssecVer, _ := dnssecState["version"].(string)
+	if st, body := c1.do(http.MethodPost, "/zones/sync.example/dnssec/enable", map[string]any{"denial": "nsec3"}, map[string]string{
+		"If-Match": `"` + dnssecVer + `"`,
+	}); st != http.StatusOK {
+		t.Fatalf("enable DNSSEC on ns1: %d %v", st, body)
+	}
+	waitFor(t, startTimeout, "ns2 serving DNSSEC RRSIG", func() bool {
+		resp := askRecord(t, "tcp", ns2.dnsAddr, "www.sync.example", dns.TypeA, nil, true)
+		if resp.Header.RCode != dns.RCodeNoError {
+			return false
+		}
+		for rr := range resp.Records(dns.SectionAnswer) {
+			if rr.Type == dns.TypeRRSIG {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// TestServeWaitingPartialDataRestart verifies that a server with sync.peers which restarted after
+// receiving partial data (FirstCopyDone() == false) stays in the waiting state until the first
+// copy finishes, and that firstCopyDone is idempotent (sync.Once).
+func TestServeWaitingPartialDataRestart(t *testing.T) {
+	dir := t.TempDir()
+	// Populate the store with partial data without calling MarkFirstCopyDone.
+	db, err := store.Open(t.Context(), dir)
+	must(t, err)
+	commitEdit(t, db, zoneItems(t)...)
+	if db.FirstCopyDone() {
+		t.Fatal("fresh store with partial commit unexpectedly has FirstCopyDone == true")
+	}
+	must(t, db.Close())
+
+	e := newTestEnv(t, map[string]string{
+		"UDNS_DATA_DIR":          dir,
+		"UDNS_LOG_SERVICE":       "stdout",
+		"UDNS_HTTP_LISTEN":       anyPort,
+		"UDNS_SYNC_NEW_GROUP":    "false",
+		"UDNS_SYNC_PEERS":        "192.0.2.1:2054",
+		"UDNS_SYNC_GROUP_SECRET": testSyncSecret1,
+	})
+	var doneFn func()
+	e.sys.waiting = func(fn func()) { doneFn = fn }
+
+	metricsAddr, done := startServe(t, e)
+	defer stopServe(t, e, done)
+	started := waitRecord(t, e.stdout.String, "started")
+	if doneFn == nil {
+		t.Fatal("server with partial data and FirstCopyDone==false did not enter waiting state")
+	}
+
+	if got := ask(t, "udp", e.dnsAddrs[0], testHost); got != "SERVFAIL" {
+		t.Fatalf("DNS answer while waiting with partial data = %q, want SERVFAIL", got)
+	}
+	if code, _, err := httpGet(t, "http://"+metricsAddr+"/readyz"); err != nil || code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz = %d (%v), want 503", code, err)
+	}
+	ac := &apiClient{t: t, base: "http://" + fmt.Sprint(started["http"]), client: &http.Client{Timeout: 5 * time.Second}}
+	if st, body := ac.do(http.MethodPost, "/session", map[string]string{"username": "nobody", "password": adminPassword}, nil); st != http.StatusServiceUnavailable || body["code"] != "not_ready" {
+		t.Fatalf("API while waiting = %d %v, want 503 not_ready", st, body)
+	}
+
+	// Call firstCopyDone twice: sync.Once must log completion once and end the waiting state.
+	doneFn()
+	doneFn()
+	waitRecord(t, e.stdout.String, "the first copy of the data of the group is complete")
+	if n := strings.Count(e.stdout.String(), "the first copy of the data of the group is complete"); n != 1 {
+		t.Fatalf("firstCopyDone logged %d times, want 1", n)
+	}
+	if got := ask(t, "udp", e.dnsAddrs[0], testHost); got != "NOERROR 192.0.2.1" {
+		t.Fatalf("DNS answer after firstCopyDone = %q, want NOERROR 192.0.2.1", got)
+	}
+	if code, _, err := httpGet(t, "http://"+metricsAddr+"/readyz"); err != nil || code != http.StatusOK {
+		t.Fatalf("/readyz after firstCopyDone = %d (%v), want 200", code, err)
+	}
+}
+
+// TestServeReloadSyncSecrets verifies zero-downtime secret rotation via SIGHUP across two live
+// nodes (specs/008:44-50, 153) without leaking secrets or requiring a restart.
+func TestServeReloadSyncSecrets(t *testing.T) {
+	newFileEnv := func(t *testing.T, cfgPath string) (*testEnv, string, <-chan int, map[string]any) {
+		t.Helper()
+		e := newTestEnv(t, nil)
+		// Keep only metrics listen in env; everything else comes from cfgPath so SIGHUP reloads it.
+		e.vars = map[string]string{
+			"UDNS_METRICS_LISTEN": e.vars["UDNS_METRICS_LISTEN"],
+		}
+		metricsAddr, done := startServe(t, e, "--config", cfgPath)
+		started := waitRecord(t, e.stdout.String, "started")
+		t.Cleanup(func() { stopServe(t, e, done) })
+		return e, metricsAddr, done, started
+	}
+
+	cfgDir := t.TempDir()
+	cfg1 := filepath.Join(cfgDir, "ns1.yaml")
+	cfg2 := filepath.Join(cfgDir, "ns2.yaml")
+	data1, data2 := t.TempDir(), t.TempDir()
+	sync1 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	sync2 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	http1 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	http2 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+
+	writeCfg := func(path, name, dataDir, httpListen, syncListen, peer string, newGroup bool, secret, prev string) {
+		var b strings.Builder
+		fmt.Fprintf(&b, "server:\n  name: %s\ndata_dir: %s\nhttp:\n  listen: %q\n", name, dataDir, httpListen)
+		fmt.Fprintf(&b, "sync:\n  listen: %q\n  new_group: %v\n  group_secret: %q\n", syncListen, newGroup, secret)
+		if prev != "" {
+			fmt.Fprintf(&b, "  group_secret_previous: %q\n", prev)
+		}
+		if peer != "" {
+			fmt.Fprintf(&b, "  peers:\n    - %q\n", peer)
+		}
+		if newGroup {
+			fmt.Fprintf(&b, "admin:\n  username: admin\n  password: %q\n", adminPassword)
+		}
+		b.WriteString("log:\n  service: [stdout]\n")
+		writeFile(t, path, b.String())
+	}
+
+	writeCfg(cfg1, "ns1.rot.test", data1, http1, sync1, "", true, testSyncSecret1, "")
+	writeCfg(cfg2, "ns2.rot.test", data2, http2, sync2, sync1, false, testSyncSecret1, "")
+
+	e1, m1, _, s1 := newFileEnv(t, cfg1)
+	e2, m2, _, _ := newFileEnv(t, cfg2)
+	waitRecord(t, e2.stdout.String, "the first copy of the data of the group is complete")
+
+	c1 := &apiClient{t: t, base: "http://" + fmt.Sprint(s1["http"]), client: &http.Client{Timeout: 5 * time.Second}}
+	signInAndChangePassword(t, c1)
+	createTestZone(t, c1, "rot.example")
+
+	// Step 1: set new secret + previous secret on both nodes via SIGHUP.
+	writeCfg(cfg1, "ns1.rot.test", data1, http1, sync1, "", true, testSyncSecret2, testSyncSecret1)
+	e1.signal(syscall.SIGHUP)
+	waitRecord(t, e1.stdout.String, "sync group secrets reloaded")
+
+	writeCfg(cfg2, "ns2.rot.test", data2, http2, sync2, sync1, false, testSyncSecret2, testSyncSecret1)
+	e2.signal(syscall.SIGHUP)
+	waitRecord(t, e2.stdout.String, "sync group secrets reloaded")
+
+	// Step 2: remove previous secret on both nodes via SIGHUP.
+	writeCfg(cfg1, "ns1.rot.test", data1, http1, sync1, "", true, testSyncSecret2, "")
+	e1.signal(syscall.SIGHUP)
+	waitFor(t, startTimeout, "ns1 second secret reload", func() bool {
+		return strings.Count(e1.stdout.String(), "sync group secrets reloaded") >= 2
+	})
+
+	writeCfg(cfg2, "ns2.rot.test", data2, http2, sync2, sync1, false, testSyncSecret2, "")
+	e2.signal(syscall.SIGHUP)
+	waitFor(t, startTimeout, "ns2 second secret reload", func() bool {
+		return strings.Count(e2.stdout.String(), "sync group secrets reloaded") >= 2
+	})
+
+	// Neither secret value may appear in the logs, and no restart warning should be emitted for sync secrets.
+	for name, out := range map[string]string{"ns1": e1.stdout.String(), "ns2": e2.stdout.String()} {
+		if strings.Contains(out, testSyncSecret1) || strings.Contains(out, testSyncSecret2) {
+			t.Fatalf("%s leaked a group secret in logs", name)
+		}
+		if strings.Contains(out, "configuration changes need a restart") {
+			t.Fatalf("%s unexpectedly reported restart needed:\n%s", name, out)
+		}
+	}
+
+	// Verify both nodes remain synchronized within 5s and propagate a new record under secret2.
+	waitFor(t, 5*time.Second, "synchronized after rotation", func() bool {
+		_, b1, err1 := httpGet(t, "http://"+m1+"/metrics")
+		_, b2, err2 := httpGet(t, "http://"+m2+"/metrics")
+		return err1 == nil && err2 == nil &&
+			strings.Contains(b1, "\nudns_sync_state{state=\"synchronized\"} 1\n") &&
+			strings.Contains(b2, "\nudns_sync_state{state=\"synchronized\"} 1\n")
+	})
+
+	putTestRRset(t, c1, "rot.example", "after", "A", 60, []string{"192.0.2.99"})
+	waitFor(t, 5*time.Second, "ns2 answering record after secret rotation", func() bool {
+		return askA(t, "tcp", e2.dnsAddrs[0], "after.rot.example") == "NOERROR 192.0.2.99"
+	})
+	if got := askA(t, "udp", e2.dnsAddrs[0], "after.rot.example"); got != "NOERROR 192.0.2.99" {
+		t.Fatalf("ns2 UDP answer after rotation = %q, want NOERROR 192.0.2.99", got)
+	}
+
+	// Prove secret2 is truly active on ns1 by joining a new node ns3 configured only with testSyncSecret2.
+	cfg3 := filepath.Join(cfgDir, "ns3.yaml")
+	sync3 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	http3 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	writeCfg(cfg3, "ns3.rot.test", t.TempDir(), http3, sync3, sync1, false, testSyncSecret2, "")
+	e3, _, _, _ := newFileEnv(t, cfg3)
+	waitFor(t, 5*time.Second, "ns3 completing first copy using rotated secret2", func() bool {
+		return strings.Contains(e3.stdout.String(), "the first copy of the data of the group is complete") &&
+			askA(t, "tcp", e3.dnsAddrs[0], "after.rot.example") == "NOERROR 192.0.2.99"
+	})
+}
+
+// TestServeDNSUpdateAndTSIG verifies DNS UPDATE with TSIG, TSIG-signed QUERY, ACME key restriction,
+// key deletion enforcement and propagation of updates across synced servers.
+func TestServeDNSUpdateAndTSIG(t *testing.T) {
+	ns1 := startSyncNode(t, map[string]string{
+		"UDNS_SERVER_NAME":       "ns1.tsig.test",
+		"UDNS_LOG_SERVICE":       "stdout",
+		"UDNS_HTTP_LISTEN":       anyPort,
+		"UDNS_SYNC_NEW_GROUP":    "true",
+		"UDNS_SYNC_GROUP_SECRET": testSyncSecret1,
+		"UDNS_ADMIN_USERNAME":    "admin",
+		"UDNS_ADMIN_PASSWORD":    adminPassword,
+	})
+	ns2 := startSyncNode(t, map[string]string{
+		"UDNS_SERVER_NAME":       "ns2.tsig.test",
+		"UDNS_LOG_SERVICE":       "stdout",
+		"UDNS_HTTP_LISTEN":       anyOtherPort,
+		"UDNS_SYNC_NEW_GROUP":    "false",
+		"UDNS_SYNC_PEERS":        ns1.syncAddr,
+		"UDNS_SYNC_GROUP_SECRET": testSyncSecret1,
+	})
+	waitRecord(t, ns2.env.stdout.String, "the first copy of the data of the group is complete")
+
+	c1 := ns1.api(t)
+	signInAndChangePassword(t, c1)
+	createTestZone(t, c1, "acme.example")
+
+	// Create ACME-restricted HMAC-SHA256 TSIG key and general HMAC-SHA512 TSIG key.
+	createKey := func(payload map[string]any) (id, version string, key *tsigClient) {
+		t.Helper()
+		st, body := c1.do(http.MethodPost, "/zones/acme.example/tsig-keys", payload, nil)
+		if st != http.StatusCreated {
+			t.Fatalf("create TSIG key: %d %v", st, body)
+		}
+		meta, ok := body["tsig_key"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing tsig_key in response: %v", body)
+		}
+		secretStr, _ := body["secret"].(string)
+		rawSecret, err := base64.StdEncoding.DecodeString(secretStr)
+		must(t, err)
+		algStr, _ := meta["algorithm"].(string)
+		alg, err := dns.ParseTSIGAlgorithm(algStr)
+		must(t, err)
+		keyNameStr, _ := meta["key_name"].(string)
+		kname, err := dns.ParseName(keyNameStr)
+		must(t, err)
+		idStr, _ := meta["id"].(string)
+		verStr, _ := meta["version"].(string)
+		return idStr, verStr, &tsigClient{name: kname, algorithm: alg, secret: rawSecret}
+	}
+
+	acmeID, acmeVer, acmeKey := createKey(map[string]any{
+		"name":       "certbot",
+		"algorithm":  "hmac-sha256",
+		"acme_only":  true,
+		"acme_name":  "app.acme.example",
+		"expires_at": nil,
+	})
+	_, _, opsKey := createKey(map[string]any{
+		"name":       "ops",
+		"algorithm":  "hmac-sha512",
+		"acme_only":  false,
+		"acme_name":  nil,
+		"expires_at": nil,
+	})
+
+	challengeName, err := dns.ParseName("_acme-challenge.app.acme.example.")
+	must(t, err)
+	otherName, err := dns.ParseName("www.acme.example.")
+	must(t, err)
+	opsName, err := dns.ParseName("ops.acme.example.")
+	must(t, err)
+
+	txtRec := dns.Record{Name: challengeName, Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: []byte("\x09token-123")}
+	aOther := dns.Record{Name: otherName, Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: []byte{192, 0, 2, 55}}
+	aOps := dns.Record{Name: opsName, Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: []byte{192, 0, 2, 77}}
+
+	// 1. UPDATE without TSIG -> REFUSED.
+	if resp := sendUpdate(t, "udp", ns1.dnsAddr, 1, "acme.example.", []dns.Record{txtRec}, nil); resp.Header.RCode != dns.RCodeRefused {
+		t.Fatalf("unsigned UPDATE rcode = %v, want REFUSED", resp.Header.RCode)
+	}
+
+	// 2. UPDATE with unknown TSIG key -> NOTAUTH.
+	unknownName, _ := dns.ParseName("unknown.acme.example.")
+	unknownKey := &tsigClient{name: unknownName, algorithm: dns.TSIGHMACSHA256, secret: make([]byte, 32)}
+	if resp := sendUpdate(t, "udp", ns1.dnsAddr, 2, "acme.example.", []dns.Record{txtRec}, unknownKey); resp.Header.RCode != dns.RCodeNotAuth {
+		t.Fatalf("unknown TSIG UPDATE rcode = %v, want NOTAUTH", resp.Header.RCode)
+	}
+
+	// 3. TSIG-signed QUERY -> NOERROR with TSIG on response.
+	qresp := askRecord(t, "udp", ns1.dnsAddr, "acme.example.", dns.TypeSOA, acmeKey, false)
+	if qresp.Header.RCode != dns.RCodeNoError || !qresp.HasTSIG() {
+		t.Fatalf("TSIG-signed QUERY rcode=%v hasTSIG=%v, want NOERROR + TSIG", qresp.Header.RCode, qresp.HasTSIG())
+	}
+
+	// 4. ACME-restricted key cannot modify records outside _acme-challenge.app.acme.example.
+	if resp := sendUpdate(t, "tcp", ns1.dnsAddr, 3, "acme.example.", []dns.Record{aOther}, acmeKey); resp.Header.RCode != dns.RCodeRefused {
+		t.Fatalf("ACME key out-of-scope UPDATE rcode = %v, want REFUSED", resp.Header.RCode)
+	}
+
+	// 5. ACME-restricted key adds TXT at _acme-challenge.app.acme.example -> NOERROR and syncs to ns2.
+	if resp := sendUpdate(t, "tcp", ns1.dnsAddr, 4, "acme.example.", []dns.Record{txtRec}, acmeKey); resp.Header.RCode != dns.RCodeNoError || !resp.HasTSIG() {
+		t.Fatalf("ACME TXT UPDATE rcode=%v hasTSIG=%v, want NOERROR + TSIG", resp.Header.RCode, resp.HasTSIG())
+	}
+	waitFor(t, startTimeout, "ns2 answering ACME TXT from DNS UPDATE", func() bool {
+		resp := askRecord(t, "tcp", ns2.dnsAddr, "_acme-challenge.app.acme.example.", dns.TypeTXT, nil, false)
+		if resp.Header.RCode != dns.RCodeNoError {
+			return false
+		}
+		for rr := range resp.Records(dns.SectionAnswer) {
+			if rr.Type == dns.TypeTXT && string(rr.Data) == "\x09token-123" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 6. General HMAC-SHA512 key adds A record on ns2 directly (multi-master UPDATE) and syncs to ns1.
+	var seqID uint16 = 10
+	waitFor(t, startTimeout, "ns2 accepting ops TSIG UPDATE", func() bool {
+		seqID++
+		resp := sendUpdate(t, "tcp", ns2.dnsAddr, seqID, "acme.example.", []dns.Record{aOps}, opsKey)
+		return resp.Header.RCode == dns.RCodeNoError
+	})
+	waitFor(t, startTimeout, "ns1 answering A record added via UPDATE on ns2", func() bool {
+		return askA(t, "tcp", ns1.dnsAddr, "ops.acme.example") == "NOERROR 192.0.2.77"
+	})
+
+	// 7. Delete ACME key via API -> subsequent UPDATE with that key is rejected with NOTAUTH.
+	if st, body := c1.do(http.MethodDelete, "/zones/acme.example/tsig-keys/"+acmeID, nil, map[string]string{"If-Match": `"` + acmeVer + `"`}); st != http.StatusNoContent {
+		t.Fatalf("delete TSIG key = %d %v", st, body)
+	}
+	if resp := sendUpdate(t, "udp", ns1.dnsAddr, 50, "acme.example.", []dns.Record{txtRec}, acmeKey); resp.Header.RCode != dns.RCodeNotAuth {
+		t.Fatalf("deleted TSIG key UPDATE rcode = %v, want NOTAUTH", resp.Header.RCode)
+	}
+}
+
+// TestReloadSyncAndTSIGLookupEdgeCases covers unit edge cases of reloadSync, sync listen errors,
+// unwrapStore and tsigKeyLookup.
+func TestReloadSyncAndTSIGLookupEdgeCases(t *testing.T) {
+	logger, err := ulog.New(ulog.Options{})
+	must(t, err)
+	defer func() { must(t, logger.Shutdown(context.Background())) }()
+
+	// reloadSync when sync is off (standalone): adding secrets requires restart.
+	standalone := &server{logger: logger}
+	next := &config.Config{}
+	if got := standalone.reloadSync(next); len(got) != 0 {
+		t.Fatalf("standalone no secret: %v", got)
+	}
+	next.Sync.GroupSecret = config.NewSecret(testSyncSecret1)
+	next.Sync.GroupSecretPrevious = config.NewSecret(testSyncSecret2)
+	if got := strings.Join(standalone.reloadSync(next), ","); got != "sync.group_secret,sync.group_secret_previous" {
+		t.Fatalf("standalone adding secrets: %q", got)
+	}
+
+	// Sync listen port already in use fails cleanly with sync.listen error.
+	var lc net.ListenConfig
+	busy, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	must(t, err)
+	defer func() { _ = busy.Close() }()
+	eBusy := newTestEnv(t, map[string]string{
+		"UDNS_SYNC_NEW_GROUP":    "true",
+		"UDNS_SYNC_LISTEN":       busy.Addr().String(),
+		"UDNS_SYNC_GROUP_SECRET": testSyncSecret1,
+	})
+	if code := eBusy.run("serve"); code != exitFailure {
+		t.Fatalf("busy sync.listen exit code = %d, want %d", code, exitFailure)
+	}
+	if !strings.Contains(eBusy.stderr.String(), "cannot start the sync service: sync.listen:") {
+		t.Fatalf("stderr = %q, want sync.listen error", eBusy.stderr.String())
+	}
+
+	// unwrapStore on nil and nested wrapper.
+	if unwrapStore(nil) != nil {
+		t.Fatal("unwrapStore(nil) != nil")
+	}
+	st, err := store.Open(t.Context(), t.TempDir())
+	must(t, err)
+	defer func() { must(t, st.Close()) }()
+	if got := unwrapStore(&fakeDatabase{database: st}); got != st {
+		t.Fatal("unwrapStore did not unwrap fakeDatabase")
+	}
+
+	// tsigKeyLookup edge cases: waiting, short name, expired key, invalid algorithm, invalid acme_name.
+	var h metrics.Health
+	h.SetWaiting(true)
+	lookup := tsigKeyLookup{db: st, health: &h, now: time.Now}
+	kname, _ := dns.ParseName("k.example.com.")
+	if _, ok := lookup.LookupTSIGKey(kname); ok {
+		t.Fatal("LookupTSIGKey succeeded while waiting")
+	}
+	h.SetWaiting(false)
+	short, _ := dns.ParseName("com.")
+	if _, ok := lookup.LookupTSIGKey(short); ok {
+		t.Fatal("LookupTSIGKey succeeded on single-label name")
+	}
+
+	// Seed zone + account + malformed/expired TSIG keys directly in store.
+	zone, _ := dns.ParseName(testZone)
+	past := time.Now().Add(-time.Hour).UTC()
+	expiredData, err := json.Marshal(api.TSIGKeyData{Name: "expired", Algorithm: "hmac-sha256", ExpiresAt: &past})
+	must(t, err)
+	badAlgData, err := json.Marshal(api.TSIGKeyData{Name: "badalg", Algorithm: "hmac-md5"})
+	must(t, err)
+	badACMEData, err := json.Marshal(api.TSIGKeyData{Name: "badacme", Algorithm: "hmac-sha256", ACMEOnly: true, ACMEName: "outside.other."})
+	must(t, err)
+
+	secret32 := make([]byte, 32)
+	items := append(zoneItems(t),
+		store.EditItem{Key: store.Key{Kind: store.KindAccount, Account: "alice"}, Value: store.Value{Data: []byte(`{"active":true,"administrator":true}`)}},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "e1"}, Value: store.Value{Data: expiredData}, Private: secret32},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "b1"}, Value: store.Value{Data: badAlgData}, Private: secret32},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "a1"}, Value: store.Value{Data: badACMEData}, Private: secret32},
+	)
+	commitEdit(t, st, items...)
+
+	for _, name := range []string{"expired." + testZone, "badalg." + testZone, "badacme." + testZone, "missing." + testZone} {
+		n, _ := dns.ParseName(name)
+		if _, ok := lookup.LookupTSIGKey(n); ok {
+			t.Errorf("LookupTSIGKey(%s) = true, want false", name)
+		}
+	}
+}

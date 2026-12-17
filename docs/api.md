@@ -147,7 +147,7 @@ or a non-ACME token) and never includes secrets. Creating (`POST /zones/{zone}/t
 The server generates a random secret (32 bytes for `hmac-sha256`, 64 bytes for `hmac-sha512`) and returns it in Base64 once.
 Key names are single DNS labels unique within the zone (409 `name_in_use`, at most 100 keys per zone with 409 `limit_reached`);
 the full DNS UPDATE key name is `<name>.<zone>`. Setting `acme_only: true` restricts the key to `_acme-challenge` TXT records,
-optionally narrowed to `acme_name` within the zone.
+optionally narrowed to `acme_name` within the zone. See [ACME DNS-01 and DNS UPDATE](acme.md) for client examples.
 
 ### Servers
 
@@ -155,6 +155,7 @@ optionally narrowed to `acme_name` within the zone.
 token), merging the persisted membership with live synchronization state (`self`, `state`, `connected`, `last_confirmed_at`,
 `pending_batches`, `lag_ms`, and `warnings`). `DELETE /servers/{server}` removes another server from the group with `If-Match`
 (returning 412 with the current server if it changed). Asking a server to remove itself is refused with 409 `own_server`.
+See [Synchronization](sync.md) for states, metrics and secret rotation.
 
 ## Errors
 

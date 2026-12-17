@@ -39,8 +39,12 @@ func (s *server) parts() []part {
 		{"cannot start the metrics endpoint", "metrics.listen", s.startMetrics},
 		{"cannot open the database", "data_dir", s.openDatabase},
 		{"cannot start", "sync.new_group", s.startAccounts},
+		// Create the sync engine before signing so the DNSSEC Signer receives the live Group handle.
+		{"cannot start the sync service", "sync.listen", s.initSync},
 		// Before the first answer, so that it has its signatures.
 		{"cannot sign the zones", "data_dir", s.signZones},
+		// Start accepting and dialing peers after the Signer registers with the store.
+		{"cannot start the sync service", "sync.listen", s.startSync},
 		// After the database, what answers from it.
 		{"cannot start the DNS service", "dns.listen", s.startDNS},
 		{"cannot start the HTTP service", "http.listen", s.startHTTP},
@@ -60,8 +64,11 @@ type listener struct {
 // database is what serve uses of store.Store.
 type database interface {
 	dnsserver.ZoneStore
+	dnsserver.UpdateStore
 	auth.Store
 	api.Store
+	FirstCopyDone() bool
+	MarkFirstCopyDone(ctx context.Context) error
 	Warnings() []string
 	Close() error
 }
@@ -142,7 +149,11 @@ func (s *server) openDatabase(ctx context.Context) error {
 // signZones signs the zones with DNSSEC, and keeps them signed.
 func (s *server) signZones(ctx context.Context) error {
 	built, _ := time.Parse(time.RFC3339, currentVersion().Date) // or unknown
-	signer := dnsserver.NewSigner(dnsserver.SignerOptions{Store: s.db, Logger: s.logger, Memory: s.signatures, Built: built})
+	var group dnsserver.Group
+	if s.sync != nil {
+		group = s.sync
+	}
+	signer := dnsserver.NewSigner(dnsserver.SignerOptions{Store: s.db, Logger: s.logger, Memory: s.signatures, Group: group, Built: built})
 	if err := signer.Start(ctx); err != nil {
 		return err
 	}
@@ -157,9 +168,16 @@ func (s *server) startDNS(ctx context.Context) error {
 	if s.cfg.DNS.Listen == "" {
 		return nil
 	}
+	responder := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
+		Source: answeredZones{s.db, &s.health},
+		Logger: s.logger,
+		Keys:   tsigKeyLookup{db: s.db, health: &s.health, now: s.sys.now},
+		Update: dnsserver.NewUpdateHandler(s.db, s.auth, s.logger),
+		Now:    s.sys.now,
+	})
 	l, err := s.sys.listenDNS(ctx, dnsserver.Options{
 		Address:          s.cfg.DNS.Listen,
-		Handler:          dnsserver.NewResponder(answeredZones{s.db, &s.health}, s.logger).Respond,
+		Handler:          responder.Respond,
 		Logger:           s.logger,
 		RateLimit:        s.cfg.DNS.RateLimit,
 		RateLimitNetwork: s.cfg.DNS.RateLimitNetwork,
@@ -196,6 +214,10 @@ func (s *server) startParts(ctx context.Context) (*part, error) {
 // only has values: each step has a limit of its own.
 func (s *server) stop(ctx context.Context) {
 	s.health.SetReady(false)
+	if s.syncListener != nil {
+		_ = s.syncListener.Close()
+		s.syncListener = nil
+	}
 	lctx, cancel := context.WithTimeout(ctx, listenersTimeout)
 	defer cancel()
 	var wg sync.WaitGroup

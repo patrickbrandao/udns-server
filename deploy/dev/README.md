@@ -1,11 +1,11 @@
 # Development group
 
-Three udns-server instances in Docker, in one group, for development and failure tests. `udns1` starts the group
-(`sync.new_group`) and creates the first administrator; `udns2` and `udns3` join it through the servers before them.
-This version does not synchronize yet, and a server that waits for its first copy is never healthy. So, until then,
-`udns2` and `udns3` have `sync.new_group` too, and each one is alone in a group of its own, without accounts. When the
-synchronization comes, remove their data with `make dev-down DATA=1`.
-See [Docker](../../docs/docker.md) for the image.
+Three udns-server instances in Docker, in one synchronized group, for development and failure tests. `udns1` starts the
+group (`sync.new_group`) and creates the first administrator; `udns2` and `udns3` start in the waiting state, receive the
+initial copy from the servers before them over TLS 1.3 on port 2054, and then form a full mesh where edits on any server
+propagate to the others. If you have volumes left over from an older version where `udns2` and `udns3` had their own
+groups, clear them once with `make dev-down DATA=1`.
+See [Docker](../../docs/docker.md) for the image and [Synchronization](../../docs/sync.md) for the protocol.
 
 ## Running
 
@@ -89,7 +89,7 @@ $ dig @127.0.0.1 -p 12053 www.example.com +noall +comments | grep status
 The HTTP port has the [web interface](../../docs/web-interface.md), at `/`, and the [API](../../docs/api.md), at
 `/api/v1`. A login from your machine reaches the server from the address of
 the Docker network, over HTTP, and is refused: passwords and tokens need HTTPS, or a proxy in `http.trusted_proxies`.
-Nobody can sign in to `udns2` and `udns3`, which have no accounts until the servers synchronize.
+Once synchronized, accounts, zones, records and TSIG keys exist on all three servers.
 
 HTTPS (2443) is not published: it starts only with a certificate. Synchronization (2054) stays on the internal
 network of the group. Metrics and health (2055) listen on `127.0.0.1` inside each container, where the health check

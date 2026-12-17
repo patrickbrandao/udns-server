@@ -1,11 +1,11 @@
 # Docker
 
 The Docker image holds the same static binary as a host installation, with the same SHA-256, for Linux amd64 and arm64
-([Checking the binary](#checking-the-binary)). It is built from the `Dockerfile` at the repository root. For a group of three servers on one machine, `make dev-up` builds the image
-and starts the group, and `make dev-down` stops it (`make dev-down DATA=1` also removes its data); without `make`,
+([Checking the binary](#checking-the-binary)). It is built from the `Dockerfile` at the repository root. For a synchronized group of three servers on one machine, `make dev-up` builds the image
+and starts the group (`udns1` starts the group; `udns2` and `udns3` join by initial copy and synchronize in full mesh), and `make dev-down` stops it (`make dev-down DATA=1` also removes its data); without `make`,
 `docker compose up --build -d` does the same once the secrets are set. See
-[Development group](../deploy/dev/README.md) and [Development checks](development.md), where `make containers` proves
-the limits of the containers.
+[Development group](../deploy/dev/README.md), [Synchronization](sync.md) and [Development checks](development.md), where `make containers` proves
+the limits of the containers and live multi-server synchronization.
 
 ## The image
 
@@ -151,6 +151,13 @@ The account stays in the database in `/data` and keeps working with the new pass
 `UDNS_SYNC_NEW_GROUP=true` is no longer needed either. While `admin.username` and `admin.password` remain set with an
 active administrator already in the group, every start of the server logs a warning
 ([First administrator](accounts.md#first-administrator)).
+
+To add more servers to the group, set `UDNS_SYNC_GROUP_SECRET` (or `UDNS_SYNC_GROUP_SECRET_FILE`) on every container,
+publish or route TCP port `2054` between the servers (restricted in the firewall to group members), set
+`UDNS_SYNC_ADVERTISE` to each server's reachable `ip:2054`, and set `UDNS_SYNC_PEERS` on joining servers without
+`UDNS_SYNC_NEW_GROUP`. Joining containers start in the `waiting` state until their first copy completes and then
+become `healthy` automatically. See [Synchronization](sync.md) for group formation and zero-downtime secret rotation
+with `SIGHUP` (`docker kill -s HUP <container>`).
 
 ## Checking the binary
 

@@ -339,6 +339,8 @@ type fakeDatabase struct {
 	received, items, commit error
 }
 
+func (d *fakeDatabase) unwrap() database { return d.database }
+
 func (d *fakeDatabase) Received(ctx context.Context) (map[store.ServerID]uint64, error) {
 	if d.received != nil {
 		return nil, d.received
@@ -738,6 +740,9 @@ func TestServeStopStuckListener(t *testing.T) {
 	e.listenAnywhere()
 	e.sys.shutdownLimit = time.Millisecond
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(closeRelease)
 	listen := e.sys.listen
 	e.sys.listen = func(ctx context.Context, network, address string) (net.Listener, error) {
 		ln, err := listen(ctx, network, address)
@@ -753,7 +758,7 @@ func TestServeStopStuckListener(t *testing.T) {
 		defer e.mu.Unlock()
 		return len(e.exits) > 0 && e.exits[0] == exitFailure
 	})
-	close(release)
+	closeRelease()
 	waitExit(t, done) // here, the exit of the watchdog does not end the process
 	if want := "udns-server serve: shutdown took longer than 1ms; exiting now\n"; !strings.Contains(e.stderr.String(), want) {
 		t.Errorf("stderr %q, want it with %q", e.stderr.String(), want)

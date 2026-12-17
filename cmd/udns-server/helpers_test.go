@@ -69,6 +69,7 @@ type testEnv struct {
 const (
 	anyPort      = "127.0.0.1:1"
 	anyOtherPort = "127.0.0.1:2"
+	anySyncPort  = "127.0.0.1:3"
 )
 
 // newTestEnv returns a system with only the given UDNS_* variables, a data folder in a
@@ -142,9 +143,10 @@ func newTestEnv(t *testing.T, vars map[string]string) *testEnv {
 			}
 		}
 	}
+	_, syncGiven := vars["UDNS_SYNC_LISTEN"]
 	listen := sys.listen
 	sys.listen = func(ctx context.Context, network, address string) (net.Listener, error) {
-		if address == anyPort || address == anyOtherPort {
+		if address == anyPort || address == anyOtherPort || address == anySyncPort || (!syncGiven && address == ":2054") {
 			address = "127.0.0.1:0"
 		}
 		return listen(ctx, network, address)

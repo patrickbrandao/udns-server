@@ -94,7 +94,7 @@ func defaultEnv() env {
 
 func run(e env, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: probe scan [name...] | probe proc <pid> | probe noop")
+		_, _ = fmt.Fprintln(stderr, "usage: probe scan [name...] | probe proc <pid> | probe http <method> <url> ... | probe noop")
 		return 2
 	}
 	var recs []record
@@ -121,6 +121,8 @@ func run(e env, args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		recs = procRecords(filepath.Join(e.proc, args[1]))
+	case "http":
+		return runHTTP(e.timeout, args[1:], stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stderr, "probe: unknown command %q\n", args[0])
 		return 2

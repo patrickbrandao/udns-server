@@ -35,22 +35,29 @@ func (s *server) startAccounts(ctx context.Context) error {
 	}
 	s.auth = auth.New(s.db, auth.Options{SessionIdle: s.cfg.Auth.SessionIdle, SessionMax: s.cfg.Auth.SessionMax})
 	created := false
-	if s.cfg.Sync.NewGroup && s.cfg.Admin.Username != "" {
-		var err error
-		created, err = s.auth.CreateFirstAdministrator(ctx, s.cfg.Admin.Username, s.cfg.Admin.Password)
-		switch {
-		case err != nil && s.empty:
-			return fmt.Errorf("the first administrator was not created: %w", err)
-		case err != nil && !interrupted(ctx, err):
-			// The server has zones to answer for.
-			s.logger.Error("the administrator of admin.username was not created", ulog.String("error", s.reason(err)))
-		case created:
-			s.logger.Security(ulog.LevelInfo, "first administrator created; remove admin.username and admin.password once the password is changed",
-				ulog.String("user", rules.Fold(s.cfg.Admin.Username)))
+	if s.cfg.Sync.NewGroup {
+		if s.cfg.Admin.Username != "" {
+			var err error
+			created, err = s.auth.CreateFirstAdministrator(ctx, s.cfg.Admin.Username, s.cfg.Admin.Password)
+			switch {
+			case err != nil && s.empty:
+				return fmt.Errorf("the first administrator was not created: %w", err)
+			case err != nil && !interrupted(ctx, err):
+				// The server has zones to answer for.
+				s.logger.Error("the administrator of admin.username was not created", ulog.String("error", s.reason(err)))
+			case created:
+				s.logger.Security(ulog.LevelInfo, "first administrator created; remove admin.username and admin.password once the password is changed",
+					ulog.String("user", rules.Fold(s.cfg.Admin.Username)))
+			}
 		}
-	} else if s.empty && !s.cfg.Sync.NewGroup {
-		s.logger.Warn("this server has no data, and waits for the ones of the servers in sync.peers; this version does not " +
-			"synchronize yet, so it is never ready: DNS queries get SERVFAIL, and nobody can sign in")
+		if !s.db.FirstCopyDone() {
+			if err := s.db.MarkFirstCopyDone(ctx); err != nil {
+				return err
+			}
+		}
+	} else if len(s.cfg.Sync.Peers) > 0 && !s.db.FirstCopyDone() {
+		s.logger.Warn("this server waits for the first copy of the data of its group from sync.peers: " +
+			"DNS queries get SERVFAIL and the API answers not_ready until the copy is complete")
 		// Before the DNS service and the API begin. An administrator comes with the copy too.
 		s.health.SetWaiting(true)
 		if s.sys.waiting != nil {
@@ -76,12 +83,16 @@ func (s *server) startAccounts(ctx context.Context) error {
 // firstCopyDone ends the wait for the first copy, once all of it is in the database and its zones are in memory. It is the only
 // thing that ends it, and what the DNS service, /readyz, the metrics and the API say changes with it, at the same time, because
 // all of them ask health.
-//
-// Nothing calls it in this version, which does not synchronize: the synchronization will. A server that stops in the middle of
-// the copy has data when it starts again: startAccounts will then need to know that the copy is not whole.
 func (s *server) firstCopyDone() {
-	s.health.SetWaiting(false)
-	s.logger.Info("the first copy of the data of the group is complete")
+	s.firstCopyOnce.Do(func() {
+		if s.db != nil && !s.db.FirstCopyDone() {
+			ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
+			_ = s.db.MarkFirstCopyDone(ctx)
+			cancel()
+		}
+		s.health.SetWaiting(false)
+		s.logger.Info("the first copy of the data of the group is complete")
+	})
 }
 
 // answeredZones is where the DNS service gets the zones: none, not even the ones that came already, until the first copy is
@@ -113,8 +124,12 @@ type serviceFailure struct {
 
 // startHTTP opens the HTTP service, unless http.listen is empty.
 func (s *server) startHTTP(ctx context.Context) error {
+	var syncProv api.SyncProvider
+	if s.sync != nil {
+		syncProv = &syncProvider{engine: s.sync}
+	}
 	s.api = api.New(api.Options{
-		Store: s.db, Signer: s.signer, Auth: s.auth, Logger: s.logger, Server: s.cfg.Server.Name, Started: s.start,
+		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv, Logger: s.logger, Server: s.cfg.Server.Name, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
 	})
 	s.failures = make(chan serviceFailure, 2) // one for each service, so that nobody waits

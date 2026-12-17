@@ -255,8 +255,8 @@ func TestServeWithoutData(t *testing.T) {
 		t.Errorf("stdout:\n%s", e.stdout.String())
 	}
 
-	const waits = "this server has no data, and waits for the ones of the servers in sync.peers; this version does not " +
-		"synchronize yet, so it is never ready: DNS queries get SERVFAIL, and nobody can sign in"
+	const waits = "this server waits for the first copy of the data of its group from sync.peers: " +
+		"DNS queries get SERVFAIL and the API answers not_ready until the copy is complete"
 	out := startOnce(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_SYNC_NEW_GROUP": "false", "UDNS_SYNC_PEERS": "192.0.2.1:2054",
 		"UDNS_SYNC_GROUP_SECRET": strings.Repeat("g", 32)})
 	if !hasRecord(t, out, waits) || hasRecord(t, out, "there is no active administrator") {
