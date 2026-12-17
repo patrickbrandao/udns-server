@@ -54,6 +54,7 @@ type conn struct {
 	tcp    *net.TCPConn
 	stream net.Conn // what carries the messages: it is tcp, until there is TLS over it (specs/018)
 	source netip.Addr
+	port   uint16
 	head   [lengthLen + headerLen]byte
 	// slots has an item for each query until its answer is sent. When it is full, the reading
 	// stops, and TCP makes the client wait.
@@ -118,7 +119,9 @@ func (l *Listener) accept(ln acceptor) {
 func (l *Listener) admit(tcp *net.TCPConn) {
 	c := &conn{l: l, tcp: tcp, stream: tcp, slots: make(chan struct{}, l.tuning.pipeline)}
 	if a, ok := tcp.RemoteAddr().(*net.TCPAddr); ok {
-		c.source = plainAddr(a.AddrPort().Addr())
+		ap := a.AddrPort()
+		c.source = plainAddr(ap.Addr())
+		c.port = ap.Port()
 	}
 	added, evicted := l.conns.add(c)
 	if !added {
@@ -237,7 +240,7 @@ func (c *conn) discard(n int) bool {
 func (l *Listener) work(t *tally) {
 	buf := make([]byte, dns.MaxMessageLen)
 	for j := range l.jobs {
-		reply := l.respond(buf, Query{Message: j.msg, Source: j.conn.source, Transport: TCP})
+		reply := l.respond(buf, Query{Message: j.msg, Source: j.conn.source, Port: j.conn.port, Transport: TCP})
 		j.conn.reply(reply, j.start, t)
 		l.conns.give(j.conn, j.buf) // not before: the reply may still refer to the message
 	}

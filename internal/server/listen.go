@@ -400,7 +400,7 @@ func (l *Listener) readUDP(c datagrams, t *tally) {
 		if !ok {
 			continue
 		}
-		q := Query{Message: msg[:n], Source: plainAddr(from.Addr()), Transport: UDP}
+		q := Query{Message: msg[:n], Source: plainAddr(from.Addr()), Port: from.Port(), Transport: UDP}
 		if n <= MaxUDPSize && isUpdateMessage(q.Message) {
 			if !l.enqueueUDPUpdate(c, source, from, q.Source, q.Message, start) {
 				reply := bare(answer, q.Message, dns.RCodeServFail)
@@ -474,12 +474,12 @@ func (l *Listener) workUpdates(tcpTally, udpTally *tally) {
 	truncated := make([]byte, MaxUDPSize)
 	for u := range l.updates {
 		if u.tcp.conn != nil {
-			reply := l.respond(buf, Query{Message: u.tcp.msg, Source: u.tcp.conn.source, Transport: TCP})
+			reply := l.respond(buf, Query{Message: u.tcp.msg, Source: u.tcp.conn.source, Port: u.tcp.conn.port, Transport: TCP})
 			u.tcp.conn.reply(reply, u.tcp.start, tcpTally)
 			l.conns.give(u.tcp.conn, u.tcp.buf)
 			continue
 		}
-		reply := l.respond(buf[:MaxUDPSize], Query{Message: u.msg, Source: u.addr, Transport: UDP})
+		reply := l.respond(buf[:MaxUDPSize], Query{Message: u.msg, Source: u.addr, Port: u.from.Port(), Transport: UDP})
 		l.sendUDPReply(u.udp, u.source, u.from, u.addr, reply, truncated, u.start, udpTally)
 	}
 }

@@ -65,6 +65,7 @@ type Query struct {
 	// Message must not change during Respond, which does not keep it.
 	Message   []byte
 	Source    netip.Addr // who sent it
+	Port      uint16     // source port of the client, when known
 	Transport Transport
 }
 
@@ -105,6 +106,22 @@ type ResponderOptions struct {
 	Update UpdateHandler
 	// Now replaces time.Now when non-nil (for tests).
 	Now func() time.Time
+	// QueryLogEnabled enables global DNS query logging from startup (specs/014).
+	// Can be toggled at runtime via Responder.SetLogging.
+	QueryLogEnabled bool
+	// DebugEnabled enables DNS debug logging from startup (specs/014).
+	// Can be toggled at runtime via Responder.SetLogging.
+	DebugEnabled bool
+	// ZoneQueryLog reports whether per-zone query logging is active for zone.
+	// Evaluated on the hot path only when OnQueryLog is non-nil and global query logging
+	// is disabled; it must be lock-free and allocation-free (e.g. store.Store.ZoneQueryLogActive).
+	ZoneQueryLog func(zone dns.Name) bool
+	// OnQueryLog receives each logged DNS query when global or per-zone query logging is active.
+	// It must not block.
+	OnQueryLog func(QueryLogEvent)
+	// OnDebug receives decoded DNS requests and responses when debug logging is active.
+	// It must not block.
+	OnDebug func(DebugEvent)
 }
 
 // Responder answers queries and DNS UPDATE messages. It may be used by any number of goroutines.
@@ -116,6 +133,12 @@ type Responder struct {
 	replay        *replayTracker
 	now           func() time.Time
 	updateTimeout time.Duration
+
+	globalQueryLog atomic.Bool
+	debugLog       atomic.Bool
+	zoneQueryLog   func(dns.Name) bool
+	onQueryLog     func(QueryLogEvent)
+	onDebug        func(DebugEvent)
 
 	panics occasional
 }
@@ -131,7 +154,7 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 	if now == nil {
 		now = time.Now
 	}
-	return &Responder{
+	r := &Responder{
 		source:        o.Source,
 		log:           o.Logger,
 		keys:          o.Keys,
@@ -139,7 +162,13 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 		replay:        newReplayTracker(now()),
 		now:           now,
 		updateTimeout: defaultUpdateTimeout,
+		zoneQueryLog:  o.ZoneQueryLog,
+		onQueryLog:    o.OnQueryLog,
+		onDebug:       o.OnDebug,
 	}
+	r.globalQueryLog.Store(o.QueryLogEnabled)
+	r.debugLog.Store(o.DebugEnabled)
+	return r
 }
 
 // Respond answers a message. The answer is written in buf, whose length is its limit: MaxUDPSize
@@ -148,12 +177,25 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 //
 // A panic does not go past it: the answer is SERVFAIL, and the log says why (specs/005, RF-03).
 func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
+	logQuery := r.onQueryLog != nil && (r.globalQueryLog.Load() || r.zoneQueryLog != nil)
+	logDebug := r.onDebug != nil && r.debugLog.Load()
+	var start time.Time
+	if logQuery {
+		start = r.now()
+	}
+	var skipDebugReqRecords bool
 	a := answer{buf: buf, tcp: q.Transport == TCP} // it holds the message, so that neither is on the heap
 	m := &a.query
 	defer func() {
 		if v := recover(); v != nil {
 			r.logPanic(v, m)
 			reply = a.recovered(q.Message)
+		}
+		if logQuery {
+			r.emitQueryLog(q, m, reply, start)
+		}
+		if logDebug {
+			r.emitDebug(q, reply, skipDebugReqRecords)
 		}
 	}()
 	h, err := dns.CheckHeader(q.Message)
@@ -162,6 +204,9 @@ func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
 		return bare(buf, q.Message, dns.RCodeFormErr)
 	case err != nil: // too short, or itself an answer: one to it could go on forever
 		return Reply{}
+	}
+	if h.Opcode == dns.OpcodeUpdate {
+		skipDebugReqRecords = true
 	}
 	if h.Opcode != dns.OpcodeQuery && h.Opcode != dns.OpcodeUpdate {
 		// The messages of an operation that is not known may have another format (RFC 8906,
@@ -195,6 +240,7 @@ func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
 			return a.fail(dns.RCodeNotAuth)
 		}
 		key, hasKey = found, true
+		skipDebugReqRecords = false
 	} else if h.Opcode == dns.OpcodeUpdate {
 		// specs/013: DNS UPDATE without TSIG is REFUSED before looking at any records.
 		return a.fail(dns.RCodeRefused)
