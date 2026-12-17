@@ -1,8 +1,8 @@
 ---
 id: "176"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agy/dados-176
+reservada-em: 2026-12-17
 papel: dados
 fase: F4
 spec: specs/015-backup.md
