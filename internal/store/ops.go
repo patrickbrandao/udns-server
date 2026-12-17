@@ -222,10 +222,20 @@ func (s *Store) ListAudit(ctx context.Context, filter AuditFilter) (AuditPage, e
 	return page, nil
 }
 
+const insertAccessSQL = `INSERT INTO access_log (time, account, ip, method, route, status)
+			VALUES (?, ?, ?, ?, ?, ?)`
+
+func validateAccessEntry(entry AccessEntry) error {
+	if entry.Method == "" || entry.Route == "" || entry.Status < 100 || entry.Status > 599 {
+		return fmt.Errorf("access entry requires method, route and HTTP status 100..599: %w", ErrInvalidInput)
+	}
+	return nil
+}
+
 // RecordAccess writes one local API access record into access_log and returns it with its assigned ID and UTC time.
 func (s *Store) RecordAccess(ctx context.Context, entry AccessEntry) (AccessEntry, error) {
-	if entry.Method == "" || entry.Route == "" || entry.Status < 100 || entry.Status > 599 {
-		return AccessEntry{}, fmt.Errorf("access entry requires method, route and HTTP status 100..599: %w", ErrInvalidInput)
+	if err := validateAccessEntry(entry); err != nil {
+		return AccessEntry{}, err
 	}
 	if entry.Time.IsZero() {
 		entry.Time = s.now().UTC()
@@ -233,8 +243,7 @@ func (s *Store) RecordAccess(ctx context.Context, entry AccessEntry) (AccessEntr
 		entry.Time = entry.Time.UTC()
 	}
 	err := s.update(ctx, func(t *txn) error {
-		res, err := t.exec(`INSERT INTO access_log (time, account, ip, method, route, status)
-			VALUES (?, ?, ?, ?, ?, ?)`,
+		res, err := t.exec(insertAccessSQL,
 			entry.Time.UnixNano(), entry.Account, entry.IP, entry.Method, entry.Route, entry.Status)
 		if err != nil {
 			return err
@@ -250,6 +259,40 @@ func (s *Store) RecordAccess(ctx context.Context, entry AccessEntry) (AccessEntr
 		return AccessEntry{}, err
 	}
 	return entry, nil
+}
+
+// RecordAccessBatch writes multiple local API access records into access_log in a single
+// transaction, preserving slice order. All entries are validated before opening a transaction;
+// if any entry is invalid, ErrInvalidInput is returned and no rows are written.
+func (s *Store) RecordAccessBatch(ctx context.Context, entries []AccessEntry) error {
+	if len(entries) == 0 {
+		done, err := s.operation()
+		if err != nil {
+			return err
+		}
+		done()
+		return nil
+	}
+	times := make([]int64, len(entries))
+	for i, e := range entries {
+		if err := validateAccessEntry(e); err != nil {
+			return fmt.Errorf("access entry %d: %w", i, err)
+		}
+		ts := e.Time
+		if ts.IsZero() {
+			ts = s.now()
+		}
+		times[i] = ts.UTC().UnixNano()
+	}
+	return s.update(ctx, func(t *txn) error {
+		for i, e := range entries {
+			if _, err := t.exec(insertAccessSQL,
+				times[i], e.Account, e.IP, e.Method, e.Route, e.Status); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ListAccess lists local API access records from newest to oldest with optional account filter and opaque cursor pagination.

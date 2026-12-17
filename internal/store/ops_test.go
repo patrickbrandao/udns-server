@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -665,6 +667,15 @@ func TestBackupRestoreNewGroupAndResetIdentity(t *testing.T) {
 	if _, err := closedStore.RecordAccess(ctx, AccessEntry{Method: "GET", Route: "/", Status: 200}); !errors.Is(err, ErrClosed) {
 		t.Errorf("closed RecordAccess = %v", err)
 	}
+	if err := closedStore.RecordAccessBatch(ctx, []AccessEntry{{Method: "GET", Route: "/", Status: 200}}); !errors.Is(err, ErrClosed) {
+		t.Errorf("closed RecordAccessBatch(non-empty) = %v", err)
+	}
+	if err := closedStore.RecordAccessBatch(ctx, nil); !errors.Is(err, ErrClosed) {
+		t.Errorf("closed RecordAccessBatch(nil) = %v", err)
+	}
+	if err := closedStore.RecordAccessBatch(ctx, []AccessEntry{}); !errors.Is(err, ErrClosed) {
+		t.Errorf("closed RecordAccessBatch(empty) = %v", err)
+	}
 	if _, err := closedStore.ListAccess(ctx, AccessFilter{}); !errors.Is(err, ErrClosed) {
 		t.Errorf("closed ListAccess = %v", err)
 	}
@@ -679,5 +690,231 @@ func TestBackupRestoreNewGroupAndResetIdentity(t *testing.T) {
 	}
 	if _, err := closedStore.Purge(ctx, RetentionOptions{}); !errors.Is(err, ErrClosed) {
 		t.Errorf("closed Purge = %v", err)
+	}
+}
+
+func TestRecordAccessBatch(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+
+	receivedBefore, err := s.Received(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty batches (nil and empty slice) on an open store are no-ops.
+	if err := s.RecordAccessBatch(ctx, nil); err != nil {
+		t.Fatalf("RecordAccessBatch(nil): %v", err)
+	}
+	if err := s.RecordAccessBatch(ctx, []AccessEntry{}); err != nil {
+		t.Fatalf("RecordAccessBatch(empty): %v", err)
+	}
+	emptyPage, err := s.ListAccess(ctx, AccessFilter{})
+	if err != nil || len(emptyPage.Items) != 0 {
+		t.Fatalf("ListAccess after empty batches = (%d, %v), want 0", len(emptyPage.Items), err)
+	}
+
+	// Multi-entry batch with explicit UTC, non-UTC, and zero times preserves order and UTC normalization.
+	brt := time.FixedZone("BRT", -3*3600)
+	base := testStart.UTC()
+	nonUTC := base.Add(time.Second).In(brt)
+	batch := []AccessEntry{
+		{Time: base, Account: "", IP: "198.51.100.1", Method: "POST", Route: "/session", Status: 401},
+		{Time: nonUTC, Account: "alice", IP: "192.0.2.1", Method: "GET", Route: "/zones", Status: 200},
+		{Account: "alice", IP: "192.0.2.1", Method: "GET", Route: "/zones/example.com", Status: 200},
+		{Time: base.Add(3 * time.Second), Account: "bob", IP: "192.0.2.2", Method: "DELETE", Route: "/tokens/1", Status: 204},
+	}
+	if err := s.RecordAccessBatch(ctx, batch); err != nil {
+		t.Fatalf("RecordAccessBatch: %v", err)
+	}
+	// Caller slice must not be mutated.
+	if !batch[2].Time.IsZero() {
+		t.Errorf("caller batch[2].Time was mutated to %v", batch[2].Time)
+	}
+
+	page, err := s.ListAccess(ctx, AccessFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListAccess: %v", err)
+	}
+	if len(page.Items) != len(batch) {
+		t.Fatalf("ListAccess returned %d items, want %d", len(page.Items), len(batch))
+	}
+	// ListAccess returns newest first (reverse of slice order) with strictly decreasing IDs.
+	for i, got := range page.Items {
+		wantIdx := len(batch) - 1 - i
+		want := batch[wantIdx]
+		wantTime := want.Time.UTC()
+		if want.Time.IsZero() {
+			wantTime = srv.clock.UTC()
+		}
+		if got.Account != want.Account || got.IP != want.IP || got.Method != want.Method || got.Route != want.Route || got.Status != want.Status {
+			t.Errorf("item[%d] = %+v, want fields of batch[%d]=%+v", i, got, wantIdx, want)
+		}
+		if !got.Time.Equal(wantTime) || got.Time.Location() != time.UTC {
+			t.Errorf("item[%d].Time = %v (%s), want %v (UTC)", i, got.Time, got.Time.Location(), wantTime)
+		}
+		if i > 0 && got.ID >= page.Items[i-1].ID {
+			t.Errorf("IDs not strictly descending: item[%d].ID=%d >= item[%d].ID=%d", i, got.ID, i-1, page.Items[i-1].ID)
+		}
+	}
+
+	// Invalid entry in the middle of the batch returns ErrInvalidInput and writes nothing.
+	invalidCases := []struct {
+		name string
+		bad  AccessEntry
+	}{
+		{"empty_method", AccessEntry{Method: "", Route: "/bad", Status: 200}},
+		{"empty_route", AccessEntry{Method: "GET", Route: "", Status: 200}},
+		{"status_low", AccessEntry{Method: "GET", Route: "/bad", Status: 99}},
+		{"status_high", AccessEntry{Method: "GET", Route: "/bad", Status: 600}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := []AccessEntry{
+				{Method: "GET", Route: "/before-invalid", Status: 200},
+				tc.bad,
+				{Method: "GET", Route: "/after-invalid", Status: 200},
+			}
+			if err := s.RecordAccessBatch(ctx, entries); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("RecordAccessBatch(%s) err = %v, want ErrInvalidInput", tc.name, err)
+			}
+			after, err := s.ListAccess(ctx, AccessFilter{Limit: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(after.Items) != len(batch) {
+				t.Fatalf("after invalid batch %s, row count = %d, want %d", tc.name, len(after.Items), len(batch))
+			}
+		})
+	}
+
+	// Mid-transaction database failure rolls back the entire batch atomically.
+	mustExec(t, s, `CREATE TRIGGER fail_access_mid BEFORE INSERT ON access_log
+		WHEN NEW.route = '/boom'
+		BEGIN SELECT RAISE(ABORT, 'mid-tx boom'); END`)
+	err = s.RecordAccessBatch(ctx, []AccessEntry{
+		{Method: "GET", Route: "/rolled-back-1", Status: 200},
+		{Method: "GET", Route: "/boom", Status: 500},
+		{Method: "GET", Route: "/rolled-back-2", Status: 200},
+	})
+	if err == nil {
+		t.Fatal("RecordAccessBatch with failing trigger succeeded, want error")
+	}
+	mustExec(t, s, `DROP TRIGGER fail_access_mid`)
+	afterTrigger, err := s.ListAccess(ctx, AccessFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterTrigger.Items) != len(batch) {
+		t.Fatalf("mid-tx error was not atomic: row count = %d, want %d", len(afterTrigger.Items), len(batch))
+	}
+
+	// Canceled context fails without writing rows.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.RecordAccessBatch(canceled, []AccessEntry{
+		{Method: "GET", Route: "/canceled", Status: 200},
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RecordAccessBatch(canceled) = %v, want context.Canceled", err)
+	}
+	afterCancel, err := s.ListAccess(ctx, AccessFilter{Limit: 100})
+	if err != nil || len(afterCancel.Items) != len(batch) {
+		t.Fatalf("after canceled batch: count=%d err=%v, want %d", len(afterCancel.Items), err, len(batch))
+	}
+
+	// Access entries written via RecordAccessBatch remain strictly local: no sync batches and no snapshot/backup leak.
+	receivedAfter, err := s.Received(ctx)
+	if err != nil || len(receivedAfter) != len(receivedBefore) {
+		t.Fatalf("RecordAccessBatch altered Received: before=%v after=%v err=%v", receivedBefore, receivedAfter, err)
+	}
+	var chunks []SnapshotChunk
+	if err := s.ExportSnapshot(ctx, func(c SnapshotChunk) error {
+		chunks = append(chunks, c)
+		return nil
+	}); err != nil {
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	dst, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTest(t, dst)
+	if err := dst.ImportSnapshot(ctx, chunks); err != nil {
+		t.Fatalf("ImportSnapshot: %v", err)
+	}
+	dstAccess, err := dst.ListAccess(ctx, AccessFilter{})
+	if err != nil || len(dstAccess.Items) != 0 {
+		t.Fatalf("dst.ListAccess after ImportSnapshot = (%d, %v), want 0", len(dstAccess.Items), err)
+	}
+	dstBackup, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTest(t, dstBackup)
+	if err := dstBackup.ImportBackupSnapshot(ctx, chunks, true); err != nil {
+		t.Fatalf("ImportBackupSnapshot: %v", err)
+	}
+	dstBackupAccess, err := dstBackup.ListAccess(ctx, AccessFilter{})
+	if err != nil || len(dstBackupAccess.Items) != 0 {
+		t.Fatalf("dstBackup.ListAccess after ImportBackupSnapshot = (%d, %v), want 0", len(dstBackupAccess.Items), err)
+	}
+}
+
+func TestRecordAccessBatchConcurrent(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+
+	const writers = 6
+	const batchesPerWriter = 5
+	const entriesPerBatch = 8
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, writers*2)
+	for w := range writers {
+		wg.Add(2)
+		go func(worker int) {
+			defer wg.Done()
+			for b := range batchesPerWriter {
+				entries := make([]AccessEntry, entriesPerBatch)
+				for i := range entries {
+					entries[i] = AccessEntry{
+						Account: fmt.Sprintf("user-%d", worker),
+						IP:      "192.0.2.10",
+						Method:  "GET",
+						Route:   fmt.Sprintf("/zones/%d/%d/%d", worker, b, i),
+						Status:  200,
+					}
+				}
+				if err := s.RecordAccessBatch(ctx, entries); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(w)
+		go func() {
+			defer wg.Done()
+			for range batchesPerWriter {
+				if _, err := s.ListAccess(ctx, AccessFilter{Limit: 20}); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent access batch error: %v", err)
+	}
+
+	page, err := s.ListAccess(ctx, AccessFilter{Limit: MaxLogListLimit})
+	if err != nil {
+		t.Fatalf("ListAccess: %v", err)
+	}
+	wantTotal := writers * batchesPerWriter * entriesPerBatch
+	if len(page.Items) != wantTotal {
+		t.Fatalf("total persisted entries = %d, want %d", len(page.Items), wantTotal)
 	}
 }
