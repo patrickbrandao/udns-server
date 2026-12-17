@@ -395,14 +395,65 @@ func TestPartitionsAndStateTransitions(t *testing.T) {
 func TestSimultaneousConnectionTieBreaker(t *testing.T) {
 	// Start two nodes in the same group, then verify that when connections exist in opposite
 	// directions, the tie-breaker deterministically keeps the connection opened by min(ID1, ID2).
-	n1 := startTestNode(t, nodeConfig{name: "n1", newGroup: true})
-	n2 := startTestNode(t, nodeConfig{name: "n2", peers: []string{n1.engine.Addr()}})
-	waitAllSynchronized(t, 5*time.Second, n1, n2)
+	var blockBgDial atomic.Bool
+	bgDial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if blockBgDial.Load() {
+			return nil, errors.New("background dial paused for tie-breaker test")
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, network, address)
+	}
+	n1 := startTestNode(t, nodeConfig{
+		name:             "n1",
+		newGroup:         true,
+		dialContext:      bgDial,
+		pingInterval:     500 * time.Millisecond,
+		readTimeout:      10 * time.Second,
+		handshakeTimeout: 10 * time.Second,
+	})
+	n2 := startTestNode(t, nodeConfig{
+		name:             "n2",
+		peers:            []string{n1.engine.Addr()},
+		dialContext:      bgDial,
+		pingInterval:     500 * time.Millisecond,
+		readTimeout:      10 * time.Second,
+		handshakeTimeout: 10 * time.Second,
+	})
+	waitAllSynchronized(t, 10*time.Second, n1, n2)
+
+	// Freeze background dialers so reconnect loops do not race with manual attachConn checks
+	// or open a competing same-direction connection during the simultaneous TCP dial phase.
+	blockBgDial.Store(true)
 
 	lower, higher := n1, n2
 	if n2.store.ServerID() < n1.store.ServerID() {
 		lower, higher = n2, n1
 	}
+
+	// Close the initial live connection cleanly on both sides before deterministic tie-breaker checks.
+	lower.engine.mu.Lock()
+	if cur := lower.engine.peers[higher.store.ServerID()]; cur != nil && cur.conn != nil {
+		cur.conn.close()
+	}
+	lower.engine.mu.Unlock()
+	higher.engine.mu.Lock()
+	if cur := higher.engine.peers[lower.store.ServerID()]; cur != nil && cur.conn != nil {
+		cur.conn.close()
+	}
+	higher.engine.mu.Unlock()
+	waitFor(t, 5*time.Second, "initial connection detached", func() bool {
+		lower.engine.mu.RLock()
+		pLow := lower.engine.peers[higher.store.ServerID()]
+		lowNil := pLow == nil || pLow.conn == nil
+		lower.engine.mu.RUnlock()
+
+		higher.engine.mu.RLock()
+		pHigh := higher.engine.peers[lower.store.ServerID()]
+		highNil := pHigh == nil || pHigh.conn == nil
+		higher.engine.mu.RUnlock()
+
+		return lowNil && highNil
+	})
 
 	// Deterministic tie-breaker verification in both arrival orders on lower's Engine:
 	// 1. Existing inbound conn (initiator = higher) MUST be replaced by outbound conn (initiator = lower).
@@ -411,14 +462,6 @@ func TestSimultaneousConnectionTieBreaker(t *testing.T) {
 	p1, p2 := net.Pipe()
 	p3, p4 := net.Pipe()
 	defer func() { _ = p1.Close(); _ = p2.Close(); _ = p3.Close(); _ = p4.Close() }()
-
-	// Detach current live connection temporarily on lower by replacing with inbound-from-higher first.
-	lower.engine.mu.Lock()
-	if cur := lower.engine.peers[higher.store.ServerID()]; cur != nil && cur.conn != nil {
-		cur.conn.close()
-		cur.conn = nil
-	}
-	lower.engine.mu.Unlock()
 
 	_, curHash, _, _ := lower.engine.secrets.snapshot()
 	inFromHigh := newPeerConn(lower.engine, p1, tls.Server(p1, serverTLSConfig(lower.engine.cert)), false, "", higher.store.ServerID(), ProtocolVersion, curHash, false)
@@ -496,8 +539,9 @@ func TestSimultaneousConnectionTieBreaker(t *testing.T) {
 
 	lower.engine.detachConn(outFromLow)
 
-	// Also verify live end-to-end simultaneous TCP dials settle on lower's outbound connection.
-	d := &net.Dialer{Timeout: 2 * time.Second}
+	// Also verify live end-to-end simultaneous TCP dials settle on lower's outbound connection
+	// and close the duplicate higher-initiated connection.
+	d := &net.Dialer{Timeout: 5 * time.Second}
 	cLowToHigh, err := d.DialContext(t.Context(), "tcp", higher.engine.Addr())
 	if err != nil {
 		t.Fatal(err)
@@ -508,18 +552,22 @@ func TestSimultaneousConnectionTieBreaker(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	lowToHighDone := make(chan struct{})
+	highToLowDone := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer close(lowToHighDone)
 		lower.engine.serveConn(t.Context(), cLowToHigh, true, higher.engine.Addr())
 	}()
 	go func() {
 		defer wg.Done()
+		defer close(highToLowDone)
 		higher.engine.serveConn(t.Context(), cHighToLow, true, lower.engine.Addr())
 	}()
 
-	waitFor(t, 3*time.Second, "tie-breaker keeps lower ServerID outbound connection", func() bool {
+	waitFor(t, 10*time.Second, "tie-breaker keeps lower ServerID outbound connection", func() bool {
 		lower.engine.mu.RLock()
 		pLow := lower.engine.peers[higher.store.ServerID()]
 		lowOut := pLow != nil && pLow.conn != nil && pLow.conn.outbound
@@ -530,8 +578,18 @@ func TestSimultaneousConnectionTieBreaker(t *testing.T) {
 		highIn := pHigh != nil && pHigh.conn != nil && !pHigh.conn.outbound
 		higher.engine.mu.RUnlock()
 
-		return lowOut && highIn
+		select {
+		case <-highToLowDone:
+			return lowOut && highIn
+		default:
+			return false
+		}
 	})
+	select {
+	case <-lowToHighDone:
+		t.Fatal("lower ServerID outbound connection closed unexpectedly")
+	default:
+	}
 
 	lower.stop()
 	higher.stop()
