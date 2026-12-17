@@ -232,32 +232,32 @@ func (l tsigKeyLookup) LookupTSIGKey(name dns.Name) (dnsserver.TSIGKey, bool) {
 			continue
 		}
 		if item.PrivateMissing {
-			return dnsserver.TSIGKey{}, false
+			continue
 		}
 		var expires time.Time
 		if data.ExpiresAt != nil {
 			expires = *data.ExpiresAt
 			if !now.Before(expires) {
-				return dnsserver.TSIGKey{}, false
+				continue
 			}
 		}
 		alg, err := dns.ParseTSIGAlgorithm(data.Algorithm)
 		if err != nil {
-			return dnsserver.TSIGKey{}, false
+			continue
 		}
 		secret, err := l.db.Private(ctx, item.Key)
 		if err != nil || len(secret) == 0 {
-			return dnsserver.TSIGKey{}, false
+			continue
 		}
 		dnsKey, err := dns.NewTSIGKey(fullName, alg, secret)
 		if err != nil {
-			return dnsserver.TSIGKey{}, false
+			continue
 		}
 		var acmeName dns.Name
 		if data.ACMEOnly && data.ACMEName != "" {
 			parsed, err := dns.ParseName(data.ACMEName)
 			if err != nil || !parsed.IsSubdomainOf(zone) {
-				return dnsserver.TSIGKey{}, false
+				continue
 			}
 			acmeName = parsed.Lower()
 		}

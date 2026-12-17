@@ -722,43 +722,256 @@ func TestReloadSyncAndTSIGLookupEdgeCases(t *testing.T) {
 		t.Fatal("unwrapStore did not unwrap fakeDatabase")
 	}
 
-	// tsigKeyLookup edge cases: waiting, short name, expired key, invalid algorithm, invalid acme_name.
-	var h metrics.Health
-	h.SetWaiting(true)
-	lookup := tsigKeyLookup{db: st, health: &h, now: time.Now}
-	kname, _ := dns.ParseName("k.example.com.")
-	if _, ok := lookup.LookupTSIGKey(kname); ok {
-		t.Fatal("LookupTSIGKey succeeded while waiting")
-	}
-	h.SetWaiting(false)
-	short, _ := dns.ParseName("com.")
-	if _, ok := lookup.LookupTSIGKey(short); ok {
-		t.Fatal("LookupTSIGKey succeeded on single-label name")
-	}
-
-	// Seed zone + account + malformed/expired TSIG keys directly in store.
+	// Seed zone + account + valid/malformed/expired/missing-private TSIG keys in store.
 	zone, _ := dns.ParseName(testZone)
 	past := time.Now().Add(-time.Hour).UTC()
+	validData, err := json.Marshal(api.TSIGKeyData{Name: "valid", Algorithm: "hmac-sha256"})
+	must(t, err)
 	expiredData, err := json.Marshal(api.TSIGKeyData{Name: "expired", Algorithm: "hmac-sha256", ExpiresAt: &past})
 	must(t, err)
 	badAlgData, err := json.Marshal(api.TSIGKeyData{Name: "badalg", Algorithm: "hmac-md5"})
 	must(t, err)
 	badACMEData, err := json.Marshal(api.TSIGKeyData{Name: "badacme", Algorithm: "hmac-sha256", ACMEOnly: true, ACMEName: "outside.other."})
 	must(t, err)
+	noPrivData, err := json.Marshal(api.TSIGKeyData{Name: "nopriv", Algorithm: "hmac-sha256"})
+	must(t, err)
+	dupData, err := json.Marshal(api.TSIGKeyData{Name: "dup", Algorithm: "hmac-sha256"})
+	must(t, err)
+	dupExpExpiredData, err := json.Marshal(api.TSIGKeyData{Name: "dupexp", Algorithm: "hmac-sha256", ExpiresAt: &past})
+	must(t, err)
+	dupExpValidData, err := json.Marshal(api.TSIGKeyData{Name: "dupexp", Algorithm: "hmac-sha256"})
+	must(t, err)
 
 	secret32 := make([]byte, 32)
 	items := append(zoneItems(t),
 		store.EditItem{Key: store.Key{Kind: store.KindAccount, Account: "alice"}, Value: store.Value{Data: []byte(`{"active":true,"administrator":true}`)}},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "v1"}, Value: store.Value{Data: validData}, Private: secret32},
 		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "e1"}, Value: store.Value{Data: expiredData}, Private: secret32},
 		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "b1"}, Value: store.Value{Data: badAlgData}, Private: secret32},
 		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "a1"}, Value: store.Value{Data: badACMEData}, Private: secret32},
+		// Partition-duplicate names where an invalid/expired item sorts before a valid item.
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "d2"}, Value: store.Value{Data: dupData}, Private: secret32},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "x1"}, Value: store.Value{Data: dupExpExpiredData}, Private: secret32},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "x2"}, Value: store.Value{Data: dupExpValidData}, Private: secret32},
 	)
-	commitEdit(t, st, items...)
+	seedVer := commitEdit(t, st, items...)
 
-	for _, name := range []string{"expired." + testZone, "badalg." + testZone, "badacme." + testZone, "missing." + testZone} {
+	// Apply a remote batch containing TSIG keys with PrivateOmitted=true so PrivateMissing==true
+	// is exercised both standalone ("nopriv") and ahead of a valid duplicate ("dup").
+	remoteID := st.ServerID() + 1
+	if remoteID == 0 {
+		remoteID = 1
+	}
+	_, err = st.Apply(t.Context(), store.Batch{
+		BatchInfo: store.BatchInfo{
+			Origin:  remoteID,
+			Seq:     1,
+			Version: store.Version{Time: seedVer.Time + 1, Server: remoteID},
+			Author:  "remote",
+			Source:  store.SourceAPI,
+			Time:    time.Now().UTC().Truncate(time.Millisecond),
+		},
+		Changes: []store.Change{
+			{
+				Key:            store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "p1"},
+				Op:             store.OpPut,
+				Value:          store.Value{Data: noPrivData},
+				Created:        store.Creations{Zone: seedVer, Account: seedVer},
+				PrivateOmitted: true,
+			},
+			{
+				Key:            store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "d1"},
+				Op:             store.OpPut,
+				Value:          store.Value{Data: dupData},
+				Created:        store.Creations{Zone: seedVer, Account: seedVer},
+				PrivateOmitted: true,
+			},
+		},
+	})
+	must(t, err)
+
+	// Confirm the stored ordering so the duplicate-name tests genuinely exercise continuing past
+	// the invalid entry rather than hitting the valid entry first.
+	storedKeys, err := st.Items(t.Context(), store.Query{Kind: store.KindTSIGKey, Zone: &zone})
+	must(t, err)
+	pos := make(map[string]int, len(storedKeys))
+	missingByID := make(map[string]bool, len(storedKeys))
+	for i, it := range storedKeys {
+		pos[it.Key.ID] = i
+		missingByID[it.Key.ID] = it.PrivateMissing
+	}
+	if !missingByID["p1"] || !missingByID["d1"] {
+		t.Fatalf("expected p1 and d1 to have PrivateMissing==true: %v", missingByID)
+	}
+	if pos["d1"] >= pos["d2"] || pos["x1"] >= pos["x2"] {
+		t.Fatalf("expected invalid duplicates to precede valid ones in store.Items order: %v", pos)
+	}
+
+	// Waiting guard must reject even a valid persisted TSIG key, and accept it once waiting ends.
+	var h metrics.Health
+	h.SetWaiting(true)
+	lookup := tsigKeyLookup{db: st, health: &h, now: time.Now}
+	validName, _ := dns.ParseName("valid." + testZone)
+	if _, ok := lookup.LookupTSIGKey(validName); ok {
+		t.Fatal("LookupTSIGKey succeeded for valid key while waiting")
+	}
+	h.SetWaiting(false)
+	if got, ok := lookup.LookupTSIGKey(validName); !ok || got.ID != "v1" {
+		t.Fatalf("LookupTSIGKey(valid) after waiting ended = (%+v, %v), want ID v1, true", got, ok)
+	}
+
+	short, _ := dns.ParseName("com.")
+	if _, ok := lookup.LookupTSIGKey(short); ok {
+		t.Fatal("LookupTSIGKey succeeded on single-label name")
+	}
+
+	for _, name := range []string{"expired." + testZone, "badalg." + testZone, "badacme." + testZone, "nopriv." + testZone, "missing." + testZone} {
 		n, _ := dns.ParseName(name)
 		if _, ok := lookup.LookupTSIGKey(n); ok {
 			t.Errorf("LookupTSIGKey(%s) = true, want false", name)
 		}
 	}
+
+	// Duplicate names after a partition: LookupTSIGKey must continue past PrivateMissing or expired
+	// items and return the valid key.
+	dupName, _ := dns.ParseName("dup." + testZone)
+	if got, ok := lookup.LookupTSIGKey(dupName); !ok || got.ID != "d2" {
+		t.Fatalf("LookupTSIGKey(dup) = (%+v, %v), want ID d2, true", got, ok)
+	}
+	dupExpName, _ := dns.ParseName("dupexp." + testZone)
+	if got, ok := lookup.LookupTSIGKey(dupExpName); !ok || got.ID != "x2" {
+		t.Fatalf("LookupTSIGKey(dupexp) = (%+v, %v), want ID x2, true", got, ok)
+	}
+}
+
+// TestServeDNSSECSignerGroupWiring proves that serve passes the live sync engine as
+// SignerOptions.Group to the DNSSEC Signer (parts.go). With a registered peer disconnected,
+// wait_zone_ttl stays blocked beyond the local 1s zone TTL because Group.Served returns 0;
+// once the peer reconnects, signs the zone and confirms it, the transition advances to publish_ds.
+func TestServeDNSSECSignerGroupWiring(t *testing.T) {
+	const groupZone = "group.example."
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+
+	// Seed a zone with 1-second TTLs so the local wait_zone_ttl expires quickly and the only
+	// thing holding back publish_ds is Group.Served from the peer.
+	st1, err := store.Open(t.Context(), dir1)
+	must(t, err)
+	zoneName := dnsName(t, groupZone)
+	soaSet, err := dns.ParseRRset(zoneName, dns.TypeSOA, 1, []string{"ns1.group.example. hostmaster.group.example. 1 7200 600 3600000 1"}, zoneName)
+	must(t, err)
+	nsSet, err := dns.ParseRRset(zoneName, dns.TypeNS, 1, []string{"ns1.group.example."}, zoneName)
+	must(t, err)
+	aSet, err := dns.ParseRRset(dnsName(t, "www."+groupZone), dns.TypeA, 1, []string{"192.0.2.42"}, zoneName)
+	must(t, err)
+	commitEdit(t, st1,
+		store.EditItem{Key: store.ZoneKey(zoneName), Value: store.Value{Data: json.RawMessage(`{}`)}},
+		store.EditItem{Key: store.RRsetKey(zoneName, soaSet.Name, dns.TypeSOA), Value: store.Value{RRset: &soaSet}},
+		store.EditItem{Key: store.RRsetKey(zoneName, nsSet.Name, dns.TypeNS), Value: store.Value{RRset: &nsSet}},
+		store.EditItem{Key: store.RRsetKey(zoneName, aSet.Name, dns.TypeA), Value: store.Value{RRset: &aSet}},
+	)
+	must(t, st1.MarkFirstCopyDone(t.Context()))
+	must(t, st1.Close())
+
+	ns1 := startSyncNode(t, map[string]string{
+		"UDNS_DATA_DIR":          dir1,
+		"UDNS_SERVER_NAME":       "ns1.group.test",
+		"UDNS_LOG_SERVICE":       "stdout",
+		"UDNS_HTTP_LISTEN":       anyPort,
+		"UDNS_SYNC_NEW_GROUP":    "true",
+		"UDNS_SYNC_GROUP_SECRET": testSyncSecret1,
+		"UDNS_ADMIN_USERNAME":    "admin",
+		"UDNS_ADMIN_PASSWORD":    adminPassword,
+	})
+
+	startNode2 := func() (*testEnv, <-chan int) {
+		t.Helper()
+		e := newTestEnv(t, map[string]string{
+			"UDNS_DATA_DIR":          dir2,
+			"UDNS_SERVER_NAME":       "ns2.group.test",
+			"UDNS_LOG_SERVICE":       "stdout",
+			"UDNS_HTTP_LISTEN":       anyOtherPort,
+			"UDNS_SYNC_NEW_GROUP":    "false",
+			"UDNS_SYNC_PEERS":        ns1.syncAddr,
+			"UDNS_SYNC_GROUP_SECRET": testSyncSecret1,
+		})
+		_, done := startServe(t, e)
+		waitRecord(t, e.stdout.String, "started")
+		return e, done
+	}
+
+	c1 := ns1.api(t)
+	signInAndChangePassword(t, c1)
+
+	// Join ns2 and wait until ns1 has persisted ns2's server registration (GET /servers has 2
+	// entries) so ns2 remains a registered peer in ns1 after disconnecting, then stop ns2.
+	e2, done2 := startNode2()
+	waitRecord(t, e2.stdout.String, "the first copy of the data of the group is complete")
+	waitFor(t, startTimeout, "ns1 registers ns2 and sees it synchronized", func() bool {
+		m := ns1.metricsText(t)
+		if !strings.Contains(m, "\nudns_sync_peers 1\n") ||
+			!strings.Contains(m, "\nudns_sync_peers_connected 1\n") ||
+			!strings.Contains(m, "\nudns_sync_state{state=\"synchronized\"} 1\n") {
+			return false
+		}
+		code, body := c1.do(http.MethodGet, "/servers", nil, nil)
+		if code != http.StatusOK {
+			return false
+		}
+		items, _ := body["items"].([]any)
+		return len(items) == 2
+	})
+	stopServe(t, e2, done2)
+	waitFor(t, startTimeout, "ns1 sees ns2 disconnected", func() bool {
+		m := ns1.metricsText(t)
+		return strings.Contains(m, "\nudns_sync_peers 1\n") &&
+			strings.Contains(m, "\nudns_sync_peers_connected 0\n")
+	})
+
+	// Enable DNSSEC on ns1 while ns2 is offline.
+	st, state := c1.do(http.MethodGet, "/zones/group.example/dnssec", nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /zones/group.example/dnssec: %d %v", st, state)
+	}
+	ver, _ := state["version"].(string)
+	st, enabled := c1.do(http.MethodPost, "/zones/group.example/dnssec/enable", map[string]any{"denial": "nsec3"}, map[string]string{
+		"If-Match": `"` + ver + `"`,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("enable DNSSEC on ns1: %d %v", st, enabled)
+	}
+
+	// Wait past the 1-second local zone TTL while ns2 remains offline: with SignerOptions.Group
+	// wired to s.sync, Group.Served returns 0 and the zone MUST remain in wait_zone_ttl (and
+	// refuse confirm-ds with 409 dnssec_waiting).
+	time.Sleep(1500 * time.Millisecond)
+	st, blocked := c1.do(http.MethodGet, "/zones/group.example/dnssec", nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /zones/group.example/dnssec while peer offline: %d %v", st, blocked)
+	}
+	if blocked["next_step"] != "wait_zone_ttl" {
+		t.Fatalf("next_step while peer offline after local TTL = %v, want wait_zone_ttl (full body: %v)", blocked["next_step"], blocked)
+	}
+	if ds, _ := blocked["ds"].([]any); len(ds) != 0 {
+		t.Fatalf("DS exposed while peer offline = %v, want empty", ds)
+	}
+	blockedVer, _ := blocked["version"].(string)
+	if st, body := c1.do(http.MethodPost, "/zones/group.example/dnssec/confirm-ds", map[string]any{}, map[string]string{
+		"If-Match": `"` + blockedVer + `"`,
+	}); st != http.StatusConflict || body["code"] != "dnssec_waiting" {
+		t.Fatalf("confirm-ds while peer offline = %d %v, want 409 dnssec_waiting", st, body)
+	}
+
+	// Restart ns2 so it reconnects, receives and signs the zone, and confirms via sync have.Served.
+	// Once ns2 has served the key for the 1s zone TTL, ns1 must advance to publish_ds and expose DS.
+	e2Again, done2Again := startNode2()
+	defer stopServe(t, e2Again, done2Again)
+	waitFor(t, startTimeout, "ns1 advances to publish_ds after peer confirms", func() bool {
+		code, body := c1.do(http.MethodGet, "/zones/group.example/dnssec", nil, nil)
+		if code != http.StatusOK {
+			return false
+		}
+		ds, _ := body["ds"].([]any)
+		return body["next_step"] == "publish_ds" && len(ds) > 0
+	})
 }

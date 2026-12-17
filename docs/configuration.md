@@ -197,6 +197,21 @@ DNS queries), an empty `sync.listen` with `sync.peers` set (this server connects
 connect to it), and an empty `https.listen` with `https.cert_file` and `https.key_file` set (the certificate is not
 used). A warning names the file position or the variable that set the key, never its value.
 
+## Reloading
+
+Most changes require a restart. Sending `SIGHUP` reloads the configuration file and applies the following keys without
+restarting the server (see [Command line](cli.md#serve)):
+
+| Key | Behavior on `SIGHUP` |
+|---|---|
+| `log.level` | applied at once |
+| `http.trusted_proxies` | applied at once |
+| `https.cert_file`, `https.key_file` | reloaded when HTTPS is already enabled (the certificate files are also re-read even if the paths did not change); turning HTTPS on or off requires a restart |
+| `sync.group_secret`, `sync.group_secret_previous` | applied at once when synchronization is already running (see [Synchronization](sync.md#rotating-the-group-secret-without-downtime)); enabling or disabling synchronization requires a restart |
+
+Changes to any other key are logged by name as needing a restart. If the new configuration is invalid, the server logs
+the reason and keeps the running configuration.
+
 ## Keys
 
 Defaults marked "image" apply in the Docker image.

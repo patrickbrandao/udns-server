@@ -119,6 +119,33 @@ Watch for `udns_dnssec_expired_zones` and the `withheld` zones above zero: resol
 answer that they accept. `outdated` and `unsigned` are expected for some seconds, or a few minutes in a large zone,
 after a change that takes long to sign.
 
+### Synchronization
+
+These metrics are present when [synchronization](sync.md) is active (`sync.group_secret` is set). `state` is `waiting`,
+`synchronized`, `delayed`, `partial` or `isolated`. Per-peer metrics carry `peer_id` (hex server identity) and `peer`
+(server name).
+
+| Metric | Type | Content |
+|---|---|---|
+| `udns_sync_state{state}` | gauge | synchronization state of this server (1 for the active state, 0 for the others) |
+| `udns_sync_peers` | gauge | other servers known in the group |
+| `udns_sync_peers_connected` | gauge | other servers currently connected |
+| `udns_sync_pending_batches` | gauge | batches waiting to be sent to or received from connected peers |
+| `udns_sync_batches_sent_total` | counter | synchronization batches sent to peers |
+| `udns_sync_batches_received_total` | counter | synchronization batches received from peers |
+| `udns_sync_snapshots_sent_total` | counter | full snapshots sent to peers |
+| `udns_sync_snapshots_received_total` | counter | full snapshots received from peers |
+| `udns_sync_auth_failures_total` | counter | synchronization connections rejected during authentication |
+| `udns_sync_slow_peer_drops_total` | counter | synchronization connections closed because the peer outbound queue filled |
+| `udns_sync_invalid_batches_total` | counter | synchronization batches rejected because their structure was invalid |
+| `udns_sync_duplicate_identities_total` | counter | detections of another server using this server identity |
+| `udns_sync_missing_private_items` | gauge | active items waiting for their private part from another server |
+| `udns_sync_missing_private_reserved` | gauge | reserved items waiting for their private part from another server |
+| `udns_sync_peer_connected{peer_id,peer}` | gauge | whether a peer is currently connected (1) or not (0) |
+| `udns_sync_peer_pending_batches{peer_id,peer}` | gauge | batches pending to send to or receive from each peer |
+| `udns_sync_peer_lag_seconds{peer_id,peer}` | gauge | measured synchronization lag to each peer, in seconds; absent until measured |
+| `udns_sync_peer_last_confirmed_timestamp_seconds{peer_id,peer}` | gauge | Unix timestamp of the last summary confirmation received from each peer; absent until confirmed |
+
 ### Logs
 
 The queues and destinations are described in [Logging](logging.md). `queue` is `general` or `security`;
@@ -137,4 +164,4 @@ The queues and destinations are described in [Logging](logging.md). `queue` is `
 
 A growing `dropped` or `failed` count means that a destination is too slow or unreachable.
 
-Metrics for synchronization, edits and backups are added in later versions.
+Metrics for edits and backups are added in later versions.
