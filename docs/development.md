@@ -106,9 +106,6 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `load` | Runs the real server in 1 CPU / 1 GB and 1 CPU / 256 MB containers with 500 signed zones (50,000 records) and 1 signed zone (49,000 sets) at 10,000+ qps with concurrent API reads, edits and logins, calibrated against an in-run machine reference ([Performance](performance.md)) |
 | `sync` | Runs 5 real servers behind a TCP latency/partition proxy (100 ms simulated latency, 99% <= 1 s propagation), chaos with partitions, `SIGKILL` and full snapshot recovery, slow-peer isolation, zero-downtime `SIGHUP` secret rotation on 3 servers, minor version compatibility and D-0012 channel security proofs ([below](#synchronization-chaos-and-acme-dns-01)) |
 | `acme` | Runs a 2-node synchronized group and Pebble ACME CA querying `ns2` while two independent clients (Certbot via HTTP API `acme_only` token and `lego` via RFC 2136 DNS UPDATE + `acme_only` TSIG) issue verified certificates via `ns1`, plus negative scope/replay/clock/MAC tests ([below](#synchronization-chaos-and-acme-dns-01)) |
-| `backup` | Runs VersityGW (S3), Pebble ACME CA and `udns-server` containers to verify local+S3 encrypted backups, tamper/wrong-key zero-write rejection, full `--new-group` restoration without old `master.key` (same DS records + empty 2nd node sync), `--zone` restoration, and self-ACME HTTPS via HTTP-01 and TLS-ALPN-01 ([below](#backup-mcp-and-retention-e2e)) |
-| `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` verifying auth/transport refusals, all 10 tools with `origin="mcp"`, prompt-injection TXT isolation, and the full role matrix across all token roles ([below](#backup-mcp-and-retention-e2e)) |
-| `retention` | Verifies every `specs/004` retention period (including 30d S3 rotation on VersityGW), timed `query-log`/`debug` auto-expiry across real process restart, stuck log destinations (FIFO + non-reading TCP syslog) with zero security-log loss under DNS flood, and zero secret leaks in debug mode ([below](#backup-mcp-and-retention-e2e)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
 and prints `check-full: all steps passed`.
@@ -1032,56 +1029,6 @@ write `_acme-challenge` TXT records exclusively to `ns1`:
    name/type outside `_acme-challenge` TXT under `acme_name`, and that unsigned, replayed (UDP and TCP), out-of-window
    (`-360s` / `+360s`), and MAC-tampered DNS UPDATE messages are refused.
 
-## Backup, MCP and retention E2E
-
-`make backup` (`scripts/check-backup.sh`, `test/backup`) runs real `udns-server` containers alongside VersityGW (S3)
-and Pebble ACME CA on an isolated Docker bridge network:
-
-1. **Encrypted local + S3 backup (`specs/015`):** provisions NSEC3 and NSEC DNSSEC-signed zones, TSIG keys, accounts
-   and API tokens on `orig1`; runs `backup create`, `backup list`, `backup verify` and verifies Prometheus backup metrics.
-2. **Independent S3 download and tamper/wrong-key proofs (`specs/015:60`):** downloads the encrypted object directly
-   from VersityGW via independent AWS SigV4, confirms zero plaintext leakage, flips 1 bit in ciphertext and in header
-   AAD, and verifies that tampered files and wrong keys are rejected before any disk write.
-3. **Full `--new-group` restoration (`specs/015:59`):** restores into a fresh `new1` volume using only the S3 backup
-   and `backup.key` (no old `master.key`), checks the `--force` guard, confirms a new `ServerID`, identical DNSSEC DS
-   records and signed DNS answers, working accounts/tokens/TSIG, and joins an empty 2nd node (`new2`) that synchronizes.
-4. **Single-zone `--zone` restoration (`specs/015:42`):** deletes `nsec.backup.test`, confirms `REFUSED` on both nodes,
-   restores it via `backup restore --zone`, and verifies recovery and group propagation to `new2`.
-5. **Server self-ACME HTTPS (`specs/003:93-95`):** provisions DNS records for `http01.selfacme.test` and
-   `alpn01.selfacme.test` and proves real HTTPS certificate issuance against Pebble via both **HTTP-01** and
-   **TLS-ALPN-01**, validating both served TLS chains against Pebble's root CA (`/roots/0`) and healthy cert metrics.
-
-`make mcp` (`scripts/check-mcp.sh`, `test/mcp`) runs an independent Streamable HTTP JSON-RPC 2.0 MCP client (not
-importing `internal/mcp`) against a real `udns-server` container:
-
-1. **Transport & auth security (`specs/012:21`):** refuses anonymous requests, web session cookies, HTTP Basic auth,
-   revoked tokens, unencrypted HTTP (`403 insecure_connection`), and `GET /mcp` (`405`).
-2. **Protocol & all 10 tools (`specs/012`):** exercises `initialize` (`2025-03-26` and `2024-11-05`),
-   `notifications/initialized`, `ping`, `tools/list`, and `tools/call` across all 10 tools, verifying `origin="mcp"` in
-   REST zone history, `delete_zone` `confirm_zone` enforcement, and absence of private keys in `get_dnssec`.
-3. **Prompt-injection isolation (`specs/012:51`):** writes an adversarial TXT payload and proves `tools/list` stays
-   byte-for-byte identical while `list_records` returns the TXT text strictly as data.
-4. **Complete role matrix (`specs/010`, `specs/012:50`):** verifies exact `tools/list` visibility and every `tools/call`
-   across `viewer`, `editor`, `scoped_admin`, `global_admin`, and `acme_only` tokens plus cross-zone isolation.
-
-`make retention` (`scripts/check-retention.sh`, `test/retention`) verifies `specs/004` and `specs/014` in Linux
-containers:
-
-1. **Retention periods (`specs/004`):** proves local purge of zone history (90d), `dropped_rrset` (90d), `_acme-challenge`
-   history (7d), audit (1y), access (1y), `sync_min` (7d batches, tombstones, reserves — preserved while unconfirmed and
-   purged once confirmed), local backups (`keep=7`), S3 backups (30d on VersityGW), profiles (7d), temp files (24h), and
-   log file rotation by size and age (7d).
-2. **Restart-safe timed switches (`specs/014:97`):** rejects `--hours 73`, verifies `query-log` and `debug` survive a
-   real container restart (`docker stop` / `docker start`) and automatically disable at their persisted deadline.
-3. **Stuck log destinations (`specs/014:94-95`):** stalls `query.log` (FIFO without reader) and `syslog-remote`
-   (non-reading TCP server) under an 80,000-query DNS flood while firing 20 security events; confirms fast DNS latency,
-   counted drops in `/metrics`, `0` security-queue drops, 20/20 security entries on healthy `stdout`, and clean `SIGTERM`
-   shutdown within 10 seconds.
-4. **Zero secret leak scan (`specs/004:94`, `specs/014:96`):** exercises logins, user creation, API token (REST + MCP),
-   TSIG key + DNS UPDATE, DNSSEC enable, backup create, and `config check` under debug mode and scans `stdout`,
-   `service.log`, `query.log`, `debug.log`, `config check`, `audit_log`, and `access_log` for all secrets, `master.key`,
-   and DNSSEC private keys.
-
 ## Pinned tools
 
 The versions are set at the top of the `Makefile`. Changing one makes the next run install it.
@@ -1094,8 +1041,7 @@ The versions are set at the top of the `Makefile`. Changing one makes the next r
 | Linux test image | `golang:1.27.5-trixie`, pinned by digest |
 | BIND, Knot and NSD (`compare`) | 9.20.30, 3.4.6 and 4.12.0, the packages of Debian 13 in `test/compare/Dockerfile`, on an image pinned by digest |
 | unbound and ldns (`validate`) | 1.26.2 and 1.8.4, the packages of Debian 13 in the same file. The other validators are the ones of BIND and Knot |
-| Pebble, Certbot and `lego` (`acme`, `backup`) | `v2.10.3`, `5.12.0` and `v5.10.3`, multi-arch images pinned by digest in `scripts/check-acme.sh` and `scripts/check-backup.sh` |
-| VersityGW (`backup`, `retention`) | `v1.12.0`, multi-arch S3-compatible server image pinned by digest in `scripts/check-backup.sh` and `scripts/check-retention.sh` |
+| Pebble, Certbot and `lego` (`acme`) | `v2.10.3`, `5.12.0` and `v5.10.3`, multi-arch images pinned by digest in `scripts/check-acme.sh` |
 
 gofmt comes with the Go toolchain of `go.mod`. Prettier, ESLint, TypeScript, the test runner and playwright-core are
 pinned in `web/package-lock.json`.
@@ -1139,13 +1085,6 @@ pinned in `web/package-lock.json`.
   security proof results. To run the step alone: `make sync`.
 - **acme:** prints Certbot (API) and `lego` (DNS UPDATE + TSIG) issuance, X.509 verification against Pebble's root CA,
   challenge cleanup verification, and negative security checks. To run the step alone: `make acme`.
-- **backup:** prints S3 backup create/list/verify, tamper/wrong-key zero-write rejection, `--new-group` restoration
-  (new `ServerID`, identical DS records and `new2` sync), `--zone` recovery, and Pebble HTTP-01 / TLS-ALPN-01 self-ACME
-  HTTPS verification. To run the step alone: `make backup`.
-- **mcp:** prints transport/auth refusal checks, all 10 tool calls with `origin="mcp"` history verification,
-  prompt-injection TXT isolation, and the 5-role × 10-tool matrix. To run the step alone: `make mcp`.
-- **retention:** prints all `specs/004` purge counts, restart-safe `query-log`/`debug` auto-expiry, stuck-log DNS flood
-  p99 latency and security-log preservation, and the zero-leak debug log scan. To run the step alone: `make retention`.
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
   for longer, as the message says, so that the go command finds which input it is. When it keeps memory, the output has the
