@@ -600,7 +600,11 @@ func TestRollingSetupWaitAndClientUnit(t *testing.T) {
 	// backend plus a tiny status/metrics wrapper reporting 2 connected peers so rolling-setup,
 	// rolling-wait and rolling-client run end-to-end in < 3 seconds without Docker.
 	h := startTestNodeHarness(t, 0, 0, nil)
+	clientCtx, cancelClient := context.WithCancel(ctx)
+	defer cancelClient()
+
 	var dropNode2 atomic.Bool
+	var cancelOnNextPut, putCanceled atomic.Bool
 	var seenUDP, droppedUDP atomic.Int64
 
 	makeProxyNode := func(name string, drop *atomic.Bool) (*httptest.Server, *httptest.Server, string) {
@@ -614,18 +618,39 @@ func TestRollingSetupWaitAndClientUnit(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"server":%q,"state":"synchronized","peers_total":2,"peers_connected":2,"pending_batches":0}`, name)
 				return
 			}
+			// Deterministically cancel rolling-client while an API PUT has committed on the server
+			// and its HTTP response is still in flight, verifying lastEditVal stays in sync.
+			if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/rrsets/roll-edit/TXT") && cancelOnNextPut.CompareAndSwap(true, false) {
+				rec := httptest.NewRecorder()
+				h.httpsSrv.Config.Handler.ServeHTTP(rec, r)
+				cancelClient()
+				time.Sleep(50 * time.Millisecond)
+				for k, vals := range rec.Header() {
+					for _, v := range vals {
+						w.Header().Add(k, v)
+					}
+				}
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(rec.Body.Bytes())
+				putCanceled.Store(true)
+				return
+			}
 			h.httpsSrv.Config.Handler.ServeHTTP(w, r)
 		}))
 		metSrv := httptest.NewServer(h.metricsSrv.Config.Handler)
 		dnsAddr := h.dnsAddr
 		if drop != nil {
 			// UDP forwarder that drops packets while drop.Load() is true to exercise real DNS failover.
-			pc, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp", "127.0.0.1:0")
+			proxyCtx, cancelProxy := context.WithCancel(ctx)
+			pc, err := (&net.ListenConfig{}).ListenPacket(proxyCtx, "udp", "127.0.0.1:0")
 			if err != nil {
+				cancelProxy()
 				t.Fatalf("udp proxy: %v", err)
 			}
 			dnsAddr = pc.LocalAddr().String()
+			proxyDone := make(chan struct{})
 			go func() {
+				defer close(proxyDone)
 				buf := make([]byte, 2048)
 				for {
 					n, peer, rerr := pc.ReadFrom(buf)
@@ -637,13 +662,17 @@ func TestRollingSetupWaitAndClientUnit(t *testing.T) {
 						continue
 					}
 					seenUDP.Add(1)
-					msg, qerr := forwardUDP(ctx, h.dnsAddr, buf[:n])
+					msg, qerr := forwardUDP(proxyCtx, h.dnsAddr, buf[:n])
 					if qerr == nil {
 						_, _ = pc.WriteTo(msg, peer)
 					}
 				}
 			}()
-			t.Cleanup(func() { _ = pc.Close() })
+			t.Cleanup(func() {
+				cancelProxy()
+				_ = pc.Close()
+				<-proxyDone
+			})
 		}
 		t.Cleanup(func() {
 			apiSrv.Close()
@@ -677,7 +706,6 @@ func TestRollingSetupWaitAndClientUnit(t *testing.T) {
 	seenUDP.Store(0)
 	droppedUDP.Store(0)
 
-	clientCtx, cancelClient := context.WithCancel(ctx)
 	rollingReady := filepath.Join(t.TempDir(), "rolling-ready")
 	errCh := make(chan error, 1)
 	go func() {
@@ -705,7 +733,10 @@ func TestRollingSetupWaitAndClientUnit(t *testing.T) {
 	// 3. Restore ru2 and let enough total queries (~250+ across 3 nodes) and API edits complete.
 	dropNode2.Store(false)
 	waitCond(func() bool { return seenUDP.Load() >= 90 }, "post-recovery DNS queries")
-	cancelClient()
+	// 4. Arm deterministic shutdown during the next in-flight API PUT so an already-committed write
+	// must complete and update lastEditVal before final convergence verification.
+	cancelOnNextPut.Store(true)
+	waitCond(putCanceled.Load, "in-flight PUT cancellation")
 
 	if err := <-errCh; err != nil {
 		t.Fatalf("runRollingClient: %v\noutput:\n%s", err, out.String())

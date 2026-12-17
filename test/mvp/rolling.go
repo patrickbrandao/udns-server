@@ -305,21 +305,34 @@ func runRollingClient(ctx context.Context, cfg clusterConfig, readyFile string, 
 				return
 			case <-ticker.C:
 			}
+			if workCtx.Err() != nil {
+				return
+			}
 			seq++
 			val := fmt.Sprintf(`"rolling-seq=%d"`, seq)
 			// Try healthy nodes in round-robin order so restarting one node never blocks edits.
 			for attempt := range len(cfg.Nodes) {
+				if workCtx.Err() != nil {
+					return
+				}
 				n := cfg.Nodes[(seq+attempt)%len(cfg.Nodes)]
 				u := n.HTTPSURL + "/api/v1/zones/" + rollingZone + "/rrsets/roll-edit/TXT"
 				code, _, hdr, gerr := client.doJSON(workCtx, http.MethodGet, u, "", tok, nil, nil)
 				if gerr != nil || code != http.StatusOK {
 					continue
 				}
+				if workCtx.Err() != nil {
+					return
+				}
 				etag := hdr.Get("ETag")
-				code, _, _, perr := client.doJSON(workCtx, http.MethodPut, u, "", tok, map[string]string{"If-Match": etag}, map[string]any{
+				// Once PUT starts, detach workCtx cancellation with a bounded timeout so an
+				// in-flight write that commits on the server always finishes and updates lastEditVal.
+				putCtx, cancelPut := context.WithTimeout(context.WithoutCancel(workCtx), 5*time.Second)
+				code, _, _, perr := client.doJSON(putCtx, http.MethodPut, u, "", tok, map[string]string{"If-Match": etag}, map[string]any{
 					"ttl":     60,
 					"records": []string{val},
 				})
+				cancelPut()
 				if perr == nil && code == http.StatusOK {
 					apiEdits.Add(1)
 					lastEditMu.Lock()
