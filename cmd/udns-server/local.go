@@ -80,9 +80,10 @@ func resetPassword(ctx context.Context, m *auth.Manager, user string) resetResul
 // startLocal opens the local socket. The server goes on without it: commands that talk to a
 // running server then fall back to offline mode where supported or ask for the server to be stopped.
 func (s *server) startLocal(context.Context) error {
+	_ = os.Remove(filepath.Join(s.cfg.DataDir, localSocket)) // remove stale socket from a previous crash; this process already holds the database lock (specs/004)
 	ln, err := listenLocal(s.cfg.DataDir)
 	if err != nil {
-		s.logger.Warn("the local socket is off; \"admin reset-password\" will only work with the server stopped", ulog.String("error", s.reason(err)))
+		s.logger.Warn("the local socket is off; local CLI commands (status, healthcheck, admin reset-password, server remove, query-log, debug, backup) cannot reach the running server", ulog.String("error", s.reason(err)))
 		return nil
 	}
 	mux := http.NewServeMux()
@@ -414,7 +415,7 @@ func (s *server) buildCLIStatus(ctx context.Context) cliStatusResult {
 	}
 	if s.db != nil {
 		res.Peers = s.collectCLIPeers(ctx)
-		if s.auth != nil {
+		if s.auth != nil && !res.Waiting {
 			if admins, err := s.auth.Administrators(ctx); err == nil && admins == 0 {
 				res.Warnings = append(res.Warnings, cliWarning{Code: "no_administrator", Detail: api.NoAdministrator})
 			}

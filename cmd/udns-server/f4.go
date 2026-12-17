@@ -114,9 +114,18 @@ func (s *server) startRetention(ctx context.Context) error {
 	})
 	rs.Start(context.WithoutCancel(ctx))
 	s.retention = rs
-	s.listeners = append(s.listeners, listener{"retention scheduler", func(context.Context) error {
-		rs.Stop()
-		return nil
+	s.listeners = append(s.listeners, listener{"retention scheduler", func(stopCtx context.Context) error {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			rs.Stop()
+		}()
+		select {
+		case <-done:
+			return nil
+		case <-stopCtx.Done():
+			return stopCtx.Err()
+		}
 	}})
 	return nil
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -14,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -32,12 +34,15 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/api"
+	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/backup"
 	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/mcp"
 	"github.com/patrickbrandao/udns-server/internal/store"
+	usync "github.com/patrickbrandao/udns-server/internal/sync"
 )
 
 // TestServeMCP verifies /mcp routing, Bearer token auth, cookie rejection, trusted proxy
@@ -137,7 +142,8 @@ func TestServeMCP(t *testing.T) {
 	e.signal(syscall.SIGHUP)
 	waitRecord(t, e.stdout.String, "configuration reloaded")
 
-	// 4. After SIGHUP reload, trusted proxy works on /mcp and cleaned paths like /x/../mcp route to MCP too.
+	// 4. After SIGHUP reload, trusted proxy works on /mcp and raw non-normalized paths (/./mcp, /x/../mcp, /mcp/)
+	// route to MCP rather than falling through to the web UI (kills path.Clean removal in siteHandler).
 	st, resp := callMCP("/mcp", "Bearer "+token, "", proxied, initReq)
 	if st != http.StatusOK {
 		t.Fatalf("MCP initialize after SIGHUP: status=%d resp=%v", st, resp)
@@ -147,7 +153,39 @@ func TestServeMCP(t *testing.T) {
 		t.Errorf("protocolVersion = %v, want %s", result["protocolVersion"], mcp.ProtocolVersion)
 	}
 
-	// 5. Call create_zone over /mcp to verify store.SourceMCP edit tracking.
+	callRawMCP := func(rawPath string, payload any) (int, map[string]any) {
+		t.Helper()
+		rawBody, err := json.Marshal(payload)
+		must(t, err)
+		var dialer net.Dialer
+		conn, err := dialer.DialContext(t.Context(), "tcp", httpAddr)
+		must(t, err)
+		defer func() { _ = conn.Close() }()
+		must(t, conn.SetDeadline(time.Now().Add(startTimeout)))
+		rawReq := fmt.Sprintf(
+			"POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\nX-Forwarded-For: 198.51.100.25\r\nX-Forwarded-Proto: https\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+			rawPath, token, len(rawBody),
+		)
+		_, err = conn.Write(append([]byte(rawReq), rawBody...))
+		must(t, err)
+		httpResp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		must(t, err)
+		defer func() { _ = httpResp.Body.Close() }()
+		var out map[string]any
+		_ = json.NewDecoder(httpResp.Body).Decode(&out)
+		return httpResp.StatusCode, out
+	}
+	for _, rawPath := range []string{"/./mcp", "/x/../mcp", "/mcp/"} {
+		rawStatus, rawOut := callRawMCP(rawPath, initReq)
+		rawRes, _ := rawOut["result"].(map[string]any)
+		if rawStatus != http.StatusOK || rawRes["protocolVersion"] != mcp.ProtocolVersion {
+			t.Fatalf("raw MCP path %q: status=%d resp=%v (want 200 with protocolVersion=%s)",
+				rawPath, rawStatus, rawOut, mcp.ProtocolVersion)
+		}
+	}
+
+	// 5. Call create_zone and apply_changes over /mcp, then restore via POST /api/v1/zones/{zone}/restore
+	// with a Bearer token so trackedDatabase.Restore increments udns_edits_total{source="api"}.
 	st, resp = callMCP("/mcp", "Bearer "+token, "", proxied, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
@@ -164,14 +202,92 @@ func TestServeMCP(t *testing.T) {
 	if st != http.StatusOK {
 		t.Fatalf("MCP create_zone: status=%d resp=%v", st, resp)
 	}
+	st, resp = callMCP("/mcp", "Bearer "+token, "", proxied, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "apply_changes",
+			"arguments": map[string]any{
+				"zone": "mcp.example",
+				"changes": []map[string]any{{
+					"op":      "put",
+					"name":    "app",
+					"type":    "A",
+					"version": nil,
+					"ttl":     300,
+					"records": []string{"192.0.2.55"},
+				}},
+			},
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("MCP apply_changes: status=%d resp=%v", st, resp)
+	}
 
-	// 6. Verify /metrics exposes F4 edit metrics (including source="mcp", conflicts, inactive_rrsets).
+	// Fetch latest history batch and restore it via HTTP API using Bearer token (source="api").
+	st, histResp := client.do(http.MethodGet, "/zones/mcp.example/history", nil, proxied)
+	if st != http.StatusOK {
+		t.Fatalf("GET /zones/mcp.example/history: %d %v", st, histResp)
+	}
+	histItems, _ := histResp["items"].([]any)
+	if len(histItems) < 2 {
+		t.Fatalf("expected at least 2 history batches, got %v", histResp)
+	}
+	latestBatch, _ := histItems[0].(map[string]any)
+	latestID, _ := latestBatch["id"].(string)
+	prevBatch, _ := histItems[1].(map[string]any)
+	prevID, _ := prevBatch["id"].(string)
+	if latestID == "" || prevID == "" {
+		t.Fatalf("missing batch IDs in history: %v", histResp)
+	}
+
+	doTokenAPI := func(method, apiPath string, ifMatch string, payload any) (int, map[string]any) {
+		t.Helper()
+		rawBody, err := json.Marshal(payload)
+		must(t, err)
+		req, err := http.NewRequestWithContext(t.Context(), method, base+"/api/v1"+apiPath, bytes.NewReader(rawBody))
+		must(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Forwarded-For", "198.51.100.25")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		if ifMatch != "" {
+			req.Header.Set("If-Match", `"`+ifMatch+`"`)
+		}
+		httpResp, err := http.DefaultClient.Do(req)
+		must(t, err)
+		defer func() { _ = httpResp.Body.Close() }()
+		var out map[string]any
+		_ = json.NewDecoder(httpResp.Body).Decode(&out)
+		return httpResp.StatusCode, out
+	}
+
+	// Stale If-Match triggers a conflict in trackedDatabase.Restore -> increments udns_conflicts_total.
+	if st, body := doTokenAPI(http.MethodPost, "/zones/mcp.example/restore", prevID, map[string]any{
+		"scope": "batch",
+		"batch": latestID,
+		"value": "before",
+	}); st != http.StatusPreconditionFailed {
+		t.Fatalf("stale restore: status=%d body=%v, want 412", st, body)
+	}
+	// Current If-Match succeeds in trackedDatabase.Restore -> increments udns_edits_total{source="api"}.
+	if st, body := doTokenAPI(http.MethodPost, "/zones/mcp.example/restore", latestID, map[string]any{
+		"scope": "batch",
+		"batch": latestID,
+		"value": "before",
+	}); st != http.StatusOK {
+		t.Fatalf("POST /zones/mcp.example/restore: status=%d body=%v", st, body)
+	}
+
+	// 6. Verify /metrics exposes F4 edit metrics (including source="mcp", source="api", conflicts, inactive_rrsets).
 	_, mbody, err := httpGet(t, "http://"+metricsAddr+"/metrics")
 	must(t, err)
 	for _, want := range []string{
-		`udns_edits_total{source="mcp"} 1`,
+		`udns_edits_total{source="mcp"} 2`,
+		`udns_edits_total{source="api"} 1`,
 		`udns_edits_total{source="web"} `,
-		`udns_conflicts_total `,
+		`udns_conflicts_total 1`,
 		`udns_inactive_rrsets 0`,
 	} {
 		if !strings.Contains(mbody, want) {
@@ -764,8 +880,10 @@ func TestServeQueryLogAndDebug(t *testing.T) {
 	if st := client2.signIn("alice", changedPass, nil); st != http.StatusOK {
 		t.Fatalf("second sign in during debug: %d", st)
 	}
-	waitFileContains(t, filepath.Join(logDir, "debug.log"), `"direction":"request"`)
-	waitFileContains(t, filepath.Join(logDir, "debug.log"), `"direction":"response"`)
+	waitDebugRecord(t, filepath.Join(logDir, "debug.log"), "dns", "request")
+	waitDebugRecord(t, filepath.Join(logDir, "debug.log"), "dns", "response")
+	waitDebugRecord(t, filepath.Join(logDir, "debug.log"), "api", "request")
+	waitDebugRecord(t, filepath.Join(logDir, "debug.log"), "api", "response")
 	waitFileContains(t, filepath.Join(logDir, "debug.log"), `"route":"/session"`)
 
 	// Turn debug off via CLI.
@@ -822,6 +940,130 @@ func waitFileContains(t *testing.T, path, needle string) {
 	}
 	data, _ := os.ReadFile(path)
 	t.Fatalf("file %s did not contain %q in time; content:\n%s", path, needle, string(data))
+}
+
+// waitDebugRecord waits until path contains a JSON log line whose "protocol" and "direction"
+// fields match the requested values (killing OnDebug: nil mutations where only API records exist).
+func waitDebugRecord(t *testing.T, path, protocol, direction string) {
+	t.Helper()
+	deadline := time.Now().Add(startTimeout)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(path); err == nil {
+			for line := range strings.SplitSeq(string(data), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				var rec map[string]any
+				if err := json.Unmarshal([]byte(line), &rec); err == nil &&
+					rec["protocol"] == protocol && rec["direction"] == direction {
+					return
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	data, _ := os.ReadFile(path)
+	t.Fatalf("file %s did not contain protocol=%q direction=%q in time; content:\n%s",
+		path, protocol, direction, string(data))
+}
+
+// TestServeAPISwitchesLive verifies that PUT /api/v1/query-log and PUT /api/v1/debug update the
+// live DNS Responder in real time without going through udns.sock (kills OnSwitchChange: nil).
+func TestServeAPISwitchesLive(t *testing.T) {
+	dir := shortDir(t)
+	seedZone(t, dir)
+	logDir := filepath.Join(dir, "logs")
+
+	e := newTestEnv(t, map[string]string{
+		"UDNS_DATA_DIR":       dir,
+		"UDNS_LOG_SERVICE":    "stdout",
+		"UDNS_LOG_QUERY":      "file",
+		"UDNS_LOG_DEBUG":      "file",
+		"UDNS_LOG_FILE_DIR":   logDir,
+		"UDNS_ADMIN_USERNAME": "alice",
+		"UDNS_ADMIN_PASSWORD": adminPassword,
+		"UDNS_HTTP_LISTEN":    anyPort,
+	})
+	_, done := startServe(t, e)
+	started := waitRecord(t, e.stdout.String, "started")
+	httpAddr, _ := started["http"].(string)
+	dnsAddr := e.dnsAddrs[0]
+
+	client := &apiClient{t: t, base: "http://" + httpAddr, client: http.DefaultClient}
+	if st := client.signIn("alice", adminPassword, nil); st != http.StatusOK {
+		t.Fatalf("sign in: %d", st)
+	}
+	if st, body := client.do(http.MethodPut, "/me/password", map[string]string{
+		"current_password": adminPassword,
+		"new_password":     "staple battery horse correct",
+	}, nil); st != http.StatusOK {
+		t.Fatalf("change password: %d %v", st, body)
+	}
+
+	// 1. Toggle global query_log ON via PUT /api/v1/query-log and verify DNS queries are logged.
+	st, qlState := client.do(http.MethodGet, "/query-log", nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /query-log: %d %v", st, qlState)
+	}
+	qlVer, _ := qlState["version"].(string)
+	st, qlOn := client.do(http.MethodPut, "/query-log", map[string]any{"enabled": true, "hours": 1}, map[string]string{"If-Match": `"` + qlVer + `"`})
+	if st != http.StatusOK {
+		t.Fatalf("PUT /query-log on: %d %v", st, qlOn)
+	}
+	if got := ask(t, "udp", dnsAddr, "api-ql-on.invalid"); got != "REFUSED" {
+		t.Fatalf("DNS answer with API query_log on: %s", got)
+	}
+	waitFileContains(t, filepath.Join(logDir, "query.log"), `"name":"api-ql-on.invalid"`)
+
+	// 2. Toggle global query_log OFF via PUT /api/v1/query-log and verify subsequent DNS queries are NOT logged.
+	qlVer, _ = qlOn["version"].(string)
+	st, qlOff := client.do(http.MethodPut, "/query-log", map[string]any{"enabled": false, "hours": nil}, map[string]string{"If-Match": `"` + qlVer + `"`})
+	if st != http.StatusOK {
+		t.Fatalf("PUT /query-log off: %d %v", st, qlOff)
+	}
+	if got := ask(t, "udp", dnsAddr, "api-ql-off.invalid"); got != "REFUSED" {
+		t.Fatalf("DNS answer with API query_log off: %s", got)
+	}
+
+	// 3. Toggle debug mode ON via PUT /api/v1/debug and verify DNS request/response debug records appear.
+	st, dbgState := client.do(http.MethodGet, "/debug", nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /debug: %d %v", st, dbgState)
+	}
+	dbgVer, _ := dbgState["version"].(string)
+	st, dbgOn := client.do(http.MethodPut, "/debug", map[string]any{"enabled": true, "hours": 1}, map[string]string{"If-Match": `"` + dbgVer + `"`})
+	if st != http.StatusOK {
+		t.Fatalf("PUT /debug on: %d %v", st, dbgOn)
+	}
+	if got := ask(t, "udp", dnsAddr, testHost); got != "NOERROR 192.0.2.1" {
+		t.Fatalf("DNS answer with API debug on: %s", got)
+	}
+	waitDebugRecord(t, filepath.Join(logDir, "debug.log"), "dns", "request")
+	waitDebugRecord(t, filepath.Join(logDir, "debug.log"), "dns", "response")
+
+	// 4. Toggle debug mode OFF via PUT /api/v1/debug and verify subsequent DNS queries are NOT debug-logged.
+	dbgVer, _ = dbgOn["version"].(string)
+	st, dbgOff := client.do(http.MethodPut, "/debug", map[string]any{"enabled": false, "hours": nil}, map[string]string{"If-Match": `"` + dbgVer + `"`})
+	if st != http.StatusOK {
+		t.Fatalf("PUT /debug off: %d %v", st, dbgOff)
+	}
+	if got := ask(t, "udp", dnsAddr, "api-dbg-off.invalid"); got != "REFUSED" {
+		t.Fatalf("DNS answer with API debug off: %s", got)
+	}
+
+	stopServe(t, e, done)
+
+	qlog, err := os.ReadFile(filepath.Join(logDir, "query.log"))
+	must(t, err)
+	if strings.Contains(string(qlog), "api-ql-off.invalid") {
+		t.Errorf("query.log recorded query after PUT /api/v1/query-log off:\n%s", string(qlog))
+	}
+	dlog, err := os.ReadFile(filepath.Join(logDir, "debug.log"))
+	must(t, err)
+	if strings.Contains(string(dlog), "api-dbg-off.invalid") {
+		t.Errorf("debug.log recorded DNS query after PUT /api/v1/debug off:\n%s", string(dlog))
+	}
 }
 
 // TestServeRetentionAndBackup verifies the daily retention scheduler, automatic backup scheduler,
@@ -1318,6 +1560,287 @@ func TestCLIF4EdgeCases(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || string(body) != "ok\n" {
 		t.Errorf("unix /healthz = %d %q", resp.StatusCode, string(body))
+	}
+}
+
+// TestServeBackupFailedStatus verifies apiBackupStatus exposes backup_failed in GET /api/v1/status
+// when a backup destination fails.
+func TestServeBackupFailedStatus(t *testing.T) {
+	failingS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "simulated S3 outage", http.StatusInternalServerError)
+	}))
+	defer failingS3.Close()
+
+	dir := shortDir(t)
+	seedZone(t, dir)
+	vars := map[string]string{
+		"UDNS_DATA_DIR":             dir,
+		"UDNS_LOG_SERVICE":          "stdout",
+		"UDNS_ADMIN_USERNAME":       "alice",
+		"UDNS_ADMIN_PASSWORD":       adminPassword,
+		"UDNS_HTTP_LISTEN":          anyPort,
+		"UDNS_BACKUP_KEY":           fixtureBackup,
+		"UDNS_BACKUP_S3_ENDPOINT":   failingS3.URL,
+		"UDNS_BACKUP_S3_BUCKET":     "mybucket",
+		"UDNS_BACKUP_S3_REGION":     "us-east-1",
+		"UDNS_BACKUP_S3_ACCESS_KEY": "test-access",
+		"UDNS_BACKUP_S3_SECRET_KEY": "test-secret",
+	}
+	e := newTestEnv(t, vars)
+	metricsAddr, done := startServe(t, e)
+	defer stopServe(t, e, done)
+	started := waitRecord(t, e.stdout.String, "started")
+	httpAddr, _ := started["http"].(string)
+
+	// Trigger backup create over udns.sock; local succeeds, S3 upload fails with 500.
+	cli := newTestEnv(t, vars)
+	if code := cli.run("backup", "create", "--json"); code != exitOK {
+		t.Fatalf("backup create with failing S3: code=%d stdout=%s stderr=%s", code, cli.stdout.String(), cli.stderr.String())
+	}
+
+	// GET /api/v1/status must surface backup_failed from apiBackupStatus.
+	client := &apiClient{t: t, base: "http://" + httpAddr, client: http.DefaultClient}
+	if st := client.signIn("alice", adminPassword, nil); st != http.StatusOK {
+		t.Fatalf("sign in: %d", st)
+	}
+	if st, body := client.do(http.MethodPut, "/me/password", map[string]string{
+		"current_password": adminPassword,
+		"new_password":     "staple battery horse correct",
+	}, nil); st != http.StatusOK {
+		t.Fatalf("change password: %d %v", st, body)
+	}
+	st, statusBody := client.do(http.MethodGet, "/status", nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /status: %d %v", st, statusBody)
+	}
+	raw := mustMarshal(t, statusBody)
+	if !strings.Contains(string(raw), `"code":"backup_failed"`) {
+		t.Errorf("GET /status missing backup_failed warning: %s", string(raw))
+	}
+
+	_, mbody, err := httpGet(t, "http://"+metricsAddr+"/metrics")
+	must(t, err)
+	if !strings.Contains(mbody, `udns_backup_failures_total{destination="s3"} 1`) {
+		t.Errorf("metrics missing s3 backup failure:\n%s", mbody)
+	}
+
+	// Unit check: apiBackupStatus with nil scheduler returns Enabled=false.
+	var emptySrv server
+	if bs := emptySrv.apiBackupStatus(); bs.Enabled || bs.Failing {
+		t.Errorf("nil backup status = %+v, want disabled/non-failing", bs)
+	}
+}
+
+// TestRetentionOptionsAndStop covers retentionOptions with a live synchronized peer (PeerConfirmed),
+// a disconnected peer (skipped), MissingPrivate batches (ProtectedBatches), and startRetention
+// respecting stopCtx.Done() during shutdown.
+func TestRetentionOptionsAndStop(t *testing.T) {
+	ctx := t.Context()
+
+	st1, err := store.Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = st1.Close() }()
+	st2, err := store.Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = st2.Close() }()
+	must(t, st1.MarkFirstCopyDone(ctx))
+
+	var lc net.ListenConfig
+	ln1, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	must(t, err)
+	ln2, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	must(t, err)
+
+	logger, err := ulog.New(ulog.Options{Server: "ns1.test", Service: []ulog.Destination{ulog.DestStdout}, Stdout: io.Discard})
+	must(t, err)
+	defer func() { _ = logger.Shutdown(ctx) }()
+
+	eng1, err := usync.New(usync.Options{
+		Store:       st1,
+		Logger:      logger,
+		ServerName:  "ns1.test",
+		Software:    "0.1.0",
+		Listen:      ln1.Addr().String(),
+		Listener:    ln1,
+		Peers:       []string{ln2.Addr().String(), "127.0.0.1:1"},
+		NewGroup:    true,
+		GroupSecret: []byte(fixtureGroup),
+	})
+	must(t, err)
+	eng2, err := usync.New(usync.Options{
+		Store:       st2,
+		Logger:      logger,
+		ServerName:  "ns2.test",
+		Software:    "0.1.0",
+		Listen:      ln2.Addr().String(),
+		Listener:    ln2,
+		Peers:       []string{ln1.Addr().String()},
+		GroupSecret: []byte(fixtureGroup),
+	})
+	must(t, err)
+	must(t, eng1.Start(ctx))
+	defer func() { _ = eng1.Stop(context.Background()) }()
+	must(t, eng2.Start(ctx))
+	defer func() { _ = eng2.Stop(context.Background()) }()
+
+	// Wait until eng1 sees st2 as connected and synchronized with zero pending batches.
+	peer2ID := st2.ServerID()
+	waitFor(t, startTimeout, "eng1 peer synchronization", func() bool {
+		for _, p := range eng1.Peers() {
+			if p.ID == peer2ID.String() && p.Connected && p.PendingBatches == 0 && p.State == usync.StateSynchronized {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Create a batch with a private part in an isolated third store, strip Private via Batch(),
+	// and apply it to st1 so st1.MissingPrivate returns that version.
+	st3, err := store.Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = st3.Close() }()
+	privRes, err := st3.Commit(ctx, store.Edit{
+		Author: "test",
+		Source: store.SourceCLI,
+		Items: []store.EditItem{{
+			Key:     store.Key{Kind: store.KindAccount, Account: "missingpriv"},
+			Value:   store.Value{Data: []byte(`{"active":true}`)},
+			Private: store.Private("secret-account-material"),
+		}},
+	})
+	must(t, err)
+	batches, err := st3.Batches(ctx, st3.ServerID(), 0, 10)
+	must(t, err)
+	if len(batches) == 0 {
+		t.Fatal("expected batch from st3")
+	}
+	b := batches[len(batches)-1]
+	b.Changes[0].Private = nil
+	b.Changes[0].PrivateOmitted = true
+	_, err = st1.Apply(ctx, b)
+	must(t, err)
+
+	cfg := &config.Config{
+		Retention: config.Retention{
+			History: 90 * 24 * time.Hour,
+		},
+	}
+	s := &server{
+		cfg:  cfg,
+		db:   &trackedDatabase{database: st1},
+		sync: eng1,
+	}
+	opts := s.retentionOptions(ctx)
+	if _, ok := opts.PeerConfirmed[peer2ID]; !ok {
+		t.Fatalf("retentionOptions PeerConfirmed missing synchronized peer %s: %+v", peer2ID, opts.PeerConfirmed)
+	}
+	if len(opts.PeerConfirmed) != 1 {
+		t.Errorf("retentionOptions PeerConfirmed len = %d, want 1 (disconnected peer must be excluded): %+v", len(opts.PeerConfirmed), opts.PeerConfirmed)
+	}
+	if _, ok := opts.ProtectedBatches[privRes.Version]; !ok {
+		t.Errorf("retentionOptions ProtectedBatches missing %s: %+v", privRes.Version, opts.ProtectedBatches)
+	}
+
+	// Nil database branch returns configured durations without error.
+	nilSrv := &server{cfg: cfg}
+	nilOpts := nilSrv.retentionOptions(ctx)
+	if nilOpts.History != cfg.Retention.History || nilOpts.PeerConfirmed != nil || nilOpts.ProtectedBatches != nil {
+		t.Errorf("nil db retentionOptions = %+v", nilOpts)
+	}
+
+	// Verify startRetention is a no-op with nil db and stops cleanly via its listener hook.
+	if err := nilSrv.startRetention(ctx); err != nil || len(nilSrv.listeners) != 0 {
+		t.Fatalf("startRetention with nil db: err=%v listeners=%d", err, len(nilSrv.listeners))
+	}
+	stopSrv := &server{
+		cfg:    cfg,
+		sys:    &system{retentionInterval: time.Hour, retentionInitialDelay: time.Hour},
+		db:     &trackedDatabase{database: st1},
+		logger: logger,
+	}
+	must(t, stopSrv.startRetention(ctx))
+	if len(stopSrv.listeners) != 1 {
+		t.Fatalf("expected 1 retention listener, got %d", len(stopSrv.listeners))
+	}
+	if err := stopSrv.listeners[0].stop(ctx); err != nil {
+		t.Fatalf("normal retention stop failed: %v", err)
+	}
+}
+
+// TestLocalStatusWaitingAndStaleSocket verifies buildCLIStatus suppresses no_administrator while
+// waiting for the first copy, and startLocal removes stale udns.sock files before listenLocal.
+func TestLocalStatusWaitingAndStaleSocket(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. buildCLIStatus: Waiting=true with 0 admins must NOT emit no_administrator; Waiting=false MUST emit it.
+	db, err := store.Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = db.Close() }()
+	am := auth.New(db, auth.Options{})
+	defer am.Close()
+
+	cfg := &config.Config{
+		Server: config.Server{Name: "ns-wait.test"},
+	}
+	s := &server{
+		cfg:   cfg,
+		sys:   newSystem(io.Discard, io.Discard),
+		db:    db,
+		auth:  am,
+		start: time.Now().UTC(),
+	}
+	s.health.SetWaiting(true)
+	waitingStatus := s.buildCLIStatus(ctx)
+	for _, w := range waitingStatus.Warnings {
+		if w.Code == "no_administrator" {
+			t.Errorf("buildCLIStatus emitted no_administrator while Waiting=true: %+v", waitingStatus.Warnings)
+		}
+	}
+
+	s.health.SetWaiting(false)
+	readyStatus := s.buildCLIStatus(ctx)
+	foundNoAdmin := false
+	for _, w := range readyStatus.Warnings {
+		if w.Code == "no_administrator" {
+			foundNoAdmin = true
+		}
+	}
+	if !foundNoAdmin {
+		t.Errorf("buildCLIStatus missing no_administrator when Waiting=false and 0 admins: %+v", readyStatus.Warnings)
+	}
+
+	// 2. Stale udns.sock is removed in startLocal even when listenLocal fails (long path) and updated warning is logged.
+	longDir := filepath.Join(t.TempDir(), strings.Repeat("long", 30))
+	must(t, os.Mkdir(longDir, 0o700))
+	staleLong := filepath.Join(longDir, localSocket)
+	must(t, os.WriteFile(staleLong, []byte("stale"), 0o600))
+	out := startOnce(t, map[string]string{
+		"UDNS_DATA_DIR":       longDir,
+		"UDNS_ADMIN_USERNAME": "alice",
+		"UDNS_ADMIN_PASSWORD": adminPassword,
+	})
+	if _, err := os.Stat(staleLong); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale %s was not removed when listenLocal failed: stat err=%v", staleLong, err)
+	}
+	if !hasRecord(t, out, "the local socket is off; local CLI commands (status, healthcheck, admin reset-password, server remove, query-log, debug, backup) cannot reach the running server") {
+		t.Errorf("expected updated local socket warning in stdout:\n%s", out)
+	}
+
+	// 3. Stale udns.sock in a normal data_dir is removed and replaced by a live local socket on startup.
+	dir := shortDir(t)
+	staleNormal := filepath.Join(dir, localSocket)
+	must(t, os.WriteFile(staleNormal, []byte("stale"), 0o600))
+	e := newTestEnv(t, map[string]string{
+		"UDNS_DATA_DIR":       dir,
+		"UDNS_LOG_SERVICE":    "stdout",
+		"UDNS_ADMIN_USERNAME": "alice",
+		"UDNS_ADMIN_PASSWORD": adminPassword,
+	})
+	_, done := startServe(t, e)
+	defer stopServe(t, e, done)
+	c := newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir})
+	if code := c.run("healthcheck"); code != exitOK || c.stdout.String() != "ready\n" {
+		t.Fatalf("healthcheck after stale socket replacement: code=%d stdout=%q stderr=%q", code, c.stdout.String(), c.stderr.String())
 	}
 }
 

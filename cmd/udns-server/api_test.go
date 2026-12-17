@@ -601,7 +601,7 @@ func TestLocalSocketOff(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), strings.Repeat("long", 30))
 	must(t, os.Mkdir(dir, 0o700))
 	out := startOnce(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_ADMIN_USERNAME": "alice", "UDNS_ADMIN_PASSWORD": adminPassword})
-	if !hasRecord(t, out, "the local socket is off; \"admin reset-password\" will only work with the server stopped") || strings.Contains(out, dir) {
+	if !hasRecord(t, out, "the local socket is off; local CLI commands (status, healthcheck, admin reset-password, server remove, query-log, debug, backup) cannot reach the running server") || strings.Contains(out, dir) {
 		t.Errorf("stdout:\n%s", out)
 	}
 	e := newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir})
