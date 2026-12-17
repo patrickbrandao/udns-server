@@ -5,8 +5,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-17
+
+First complete MVP release (`D-0007`), verified at full reference scale (5 synchronized servers, 500 DNSSEC-signed zones,
+50,000 records, 10,000+ QPS/server within 1 CPU and 256 MB RAM per container), 1-hour continuous fuzzing (20 targets,
+163M+ executions), zero-downtime rolling upgrades, and end-to-end defensive HTTP security testing.
+
 ### Added
 
+- Phase F5 MVP verification step (`make mvp`, `test/mvp/`, `scripts/check-mvp.sh`, integrated into `make check-full`):
+  proves the full `D-0007` MVP target in Docker containers (5 servers × 500 DNSSEC-signed zones × 50,000 records at
+  10,998–11,000 QPS/server with 99.99–100% <= 5 ms processing, concurrent API reads/writes, 4-peer propagation <= 1 s,
+  and node failure/recovery convergence within 256 MB RAM), 3-node rolling upgrades with zero lost DNS queries
+  (`specs/003`), and live HTTP security / page-vs-API/MCP separation tests (12 unusual paths direct and behind a reverse
+  proxy, 64-connection per-IP ceiling, >32 KiB body limit, slow-drip header timeout, forged proxy header refusal, and
+  web/API burst under continuous DNS load).
+- Automated validation of all production Docker Compose examples (`deploy/examples/{direct,traefik,host-network}/`) and
+  the `systemd` unit (`deploy/systemd/udns-server.service`) in `make containers` and unit tests (`test/containers/`),
+  enforcing resource limits on every service, read-only root, zero literal secrets, `D-0053` non-`UDNS_` Compose
+  variables, POSIX message queue isolation, image prefix, and loopback-only metrics in `host-network` mode.
 - Production deployment templates and installation guide (`deploy/systemd/`, `deploy/examples/{direct,traefik,host-network}/`,
   `docs/installation.md`): hardened unprivileged `systemd` unit (`udns` user, `CAP_NET_BIND_SERVICE` only, strict
   filesystem isolation, `MemoryMax=256M`, `MemorySwapMax=0`, `TasksMax=256`, `LimitNOFILE=4096:8192`) and three
