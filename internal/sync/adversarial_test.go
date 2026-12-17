@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -233,6 +234,76 @@ func TestHandshakeAdversarialCases(t *testing.T) {
 		}
 		if _, _, err := srv.engine.handshake(t.Context(), rawClient, true, ln.Addr().String()); err == nil {
 			t.Fatal("expected handshake failure on peer error")
+		}
+	})
+
+	t.Run("peer_sends_server_removed_during_hello", func(t *testing.T) {
+		var lc net.ListenConfig
+		ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		cert, err := generateEphemeralCert(time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var acceptCount atomic.Int32
+		go func() {
+			for {
+				raw, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				acceptCount.Add(1)
+				go func(c net.Conn) {
+					defer func() { _ = c.Close() }()
+					tc := tls.Server(c, serverTLSConfig(cert))
+					if err := tc.HandshakeContext(context.Background()); err != nil {
+						return
+					}
+					ekm, err := exportKeyingMaterial(tc)
+					if err != nil {
+						return
+					}
+					ring := newSecretRing(testSecretA, nil)
+					authMsg, _ := ring.buildAuth(ekm, roleServer)
+					f, _ := encodeFrame(msgTypeAuth, authMsg)
+					_ = writeAll(tc, f)
+					_, _, _ = readFrame(tc) // client auth
+					_, _, _ = readFrame(tc) // client hello
+					sendImmediateError(tc, errCodeServerRemoved, "server removed from group")
+				}(raw)
+			}
+		}()
+
+		rawClient, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = srv.engine.handshake(t.Context(), rawClient, true, ln.Addr().String())
+		if !errors.Is(err, errServerRemoved) {
+			t.Fatalf("outbound handshake on errCodeServerRemoved = %v, want errors.Is(_, errServerRemoved)", err)
+		}
+
+		// Verify runDialLoop stops immediately on errServerRemoved instead of redialing forever.
+		acceptCount.Store(0)
+		dialCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.engine.runDialLoop(dialCtx, make(chan struct{}), func() (string, bool, bool) {
+				return ln.Addr().String(), false, false
+			})
+		}()
+		select {
+		case <-done:
+		case <-dialCtx.Done():
+			t.Fatal("runDialLoop did not stop after peer rejected hello with errCodeServerRemoved")
+		}
+		if got := acceptCount.Load(); got != 1 {
+			t.Fatalf("runDialLoop made %d dial attempts after errCodeServerRemoved, want 1", got)
 		}
 	})
 }

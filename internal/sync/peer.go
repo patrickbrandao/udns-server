@@ -1037,6 +1037,9 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 		_ = json.Unmarshal(env.Body, &em)
 		e.handleHandshakeError(dialedAddr, em)
 		_ = tlsConn.Close()
+		if em.Code == errCodeServerRemoved {
+			return nil, nil, fmt.Errorf("peer rejected hello (%s): %s: %w", em.Code, em.Detail, errServerRemoved)
+		}
 		return nil, nil, fmt.Errorf("peer rejected hello (%s): %s", em.Code, em.Detail)
 	}
 	if env.Type != msgTypeHello {

@@ -184,6 +184,51 @@ func TestProtocolVersionNegotiation(t *testing.T) {
 	if hasWarningCode(upgraded.engine.Status().Warnings, WarningIncompatibleVersion) {
 		t.Fatalf("upgraded WarningIncompatibleVersion did not clear after compatible reconnect: %+v", upgraded.engine.Status().Warnings)
 	}
+
+	// Seed-alias inbound scenario: when nodeA previously mapped a seed alias (distinct from
+	// nodeB's advertised hello.Addresses) to nodeB's ServerID and recorded incompatible_version
+	// under that seed alias, a subsequent compatible INBOUND connection from nodeB (pc.dialedAddr=="")
+	// MUST still clear the stale seed-alias entry from incompatAddrs and Status().Warnings!
+	aliasNodeA := startTestNode(t, nodeConfig{
+		name:        "alias-a",
+		newGroup:    true,
+		protocolMin: 1,
+		protocolMax: 2,
+	})
+	aliasNodeB := startTestNode(t, nodeConfig{
+		name:          "alias-b",
+		peers:         []string{aliasNodeA.engine.Addr()},
+		advertise:     []string{"127.0.0.1:29999"},
+		disableListen: true, // forces strictly inbound connection on aliasNodeA (pc.dialedAddr == "")
+		noStart:       true,
+		protocolMin:   1,
+		protocolMax:   2,
+	})
+	const seedAlias = "198.51.100.77:2054"
+	aliasNodeA.engine.mu.Lock()
+	aliasNodeA.engine.addrToPeer[seedAlias] = aliasNodeB.store.ServerID()
+	aliasNodeA.engine.mu.Unlock()
+	aliasNodeA.engine.handleHandshakeError(seedAlias, msgError{
+		Code:   errCodeIncompatibleVersion,
+		Detail: "incompatible protocol versions via seed alias",
+	})
+	if !hasWarningCode(aliasNodeA.engine.Status().Warnings, WarningIncompatibleVersion) {
+		t.Fatal("expected WarningIncompatibleVersion set for seed alias before inbound reconnect")
+	}
+
+	if err := aliasNodeB.engine.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "inbound compatible connection from aliasNodeB clears seed-alias incompatible_version", func() bool {
+		return aliasNodeA.engine.Status().PeersConnected == 1 &&
+			!hasWarningCode(aliasNodeA.engine.Status().Warnings, WarningIncompatibleVersion)
+	})
+	aliasNodeA.engine.mu.RLock()
+	_, stillIncompat := aliasNodeA.engine.incompatAddrs[seedAlias]
+	aliasNodeA.engine.mu.RUnlock()
+	if stillIncompat {
+		t.Fatalf("seed alias %s remained in incompatAddrs after compatible inbound attach", seedAlias)
+	}
 }
 
 func TestWrongGroupIDRejected(t *testing.T) {

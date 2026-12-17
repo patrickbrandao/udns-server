@@ -876,6 +876,11 @@ func (e *Engine) attachConn(pc *peerConn, hello *msgHello) (ok bool, rejectCode,
 	for _, a := range p.addresses {
 		delete(e.incompatAddrs, a)
 	}
+	for addr := range e.incompatAddrs {
+		if e.addrToPeer[addr] == pc.peerID {
+			delete(e.incompatAddrs, addr)
+		}
+	}
 	e.recomputeIncompatibleVersionWarningLocked()
 	e.mu.Unlock()
 
@@ -971,7 +976,7 @@ func (e *Engine) filterUnknownBatches(group []store.Batch) []store.Batch {
 	defer e.mu.RUnlock()
 	var out []store.Batch
 	for _, b := range group {
-		if b.Origin != e.selfID && b.Seq <= e.localHave[b.Origin] && (e.missingItems == 0 || !batchHasPrivate(b)) {
+		if b.Origin != e.selfID && b.Seq <= e.localHave[b.Origin] && ((e.missingItems == 0 && e.missingRes == 0) || !batchHasPrivate(b)) {
 			continue
 		}
 		out = append(out, b)

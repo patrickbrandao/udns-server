@@ -70,32 +70,60 @@ func TestNewAndStartValidation(t *testing.T) {
 }
 
 func TestThreeNodeMeshConvergenceAndDiscovery(t *testing.T) {
-	// Node 1 creates the group and has initial data before Node 2 and Node 3 join.
+	// Node 1 creates the group and has initial data before Node 3 and Node 2 join.
 	n1 := startTestNode(t, nodeConfig{name: "ns1", newGroup: true})
 	n1.createZone("mesh.example.")
 	n1.putA("mesh.example.", "init.mesh.example.", "192.0.2.1")
 
-	// Node 2 and Node 3 ONLY know Node 1 as seed peer; they discover each other via synced KindServer!
+	// Node 3 joins Node 1 first so the snapshot delivered to Node 2 already contains a 3rd server
+	// in KindServer and summary entries for both ns1 and ns3.
+	n3 := startTestNode(t, nodeConfig{name: "ns3", peers: []string{n1.engine.Addr()}})
+	waitAllSynchronized(t, 6*time.Second, n1, n3)
+
+	// Node 2 ONLY knows Node 1 as seed peer; it discovers Node 3 via synced KindServer!
 	var n2StatusAtCallback atomic.Value
-	var n2PeersAtCallback atomic.Int32
+	var n2PeersTotalAtCallback atomic.Int32
+	var n2SawN3InPeers atomic.Bool
+	var n2SawN1Have atomic.Bool
+	var n2SawN3Have atomic.Bool
+	n1ID := n1.store.ServerID()
+	n3ID := n3.store.ServerID()
 	n2 := startTestNode(t, nodeConfig{
 		name:  "ns2",
 		peers: []string{n1.engine.Addr()},
 		onFirstCopyDone: func(e *Engine) {
-			n2StatusAtCallback.Store(e.Status().State)
-			n2PeersAtCallback.Store(int32(len(e.Peers()))) //nolint:gosec // small peer count in test
+			st := e.Status()
+			n2StatusAtCallback.Store(st.State)
+			n2PeersTotalAtCallback.Store(int32(st.PeersTotal)) //nolint:gosec // small peer count in test
+			for _, ps := range e.Peers() {
+				if ps.ID == n3ID.String() {
+					n2SawN3InPeers.Store(true)
+					break
+				}
+			}
+			e.mu.RLock()
+			n2SawN1Have.Store(e.localHave[n1ID] > 0)
+			n2SawN3Have.Store(e.localHave[n3ID] > 0)
+			e.mu.RUnlock()
 		},
 	})
-	n3 := startTestNode(t, nodeConfig{name: "ns3", peers: []string{n1.engine.Addr()}})
 
 	waitAllSynchronized(t, 6*time.Second, n1, n2, n3)
 
-	// Verify refreshStoreState ran BEFORE OnFirstCopyDone fired.
+	// Verify refreshStoreState ran BEFORE OnFirstCopyDone fired by checking state that ONLY exists
+	// after refreshStoreState reads the imported snapshot (3rd server ns3 and localHave summary).
 	if st, _ := n2StatusAtCallback.Load().(State); st == StateWaiting || st == "" {
 		t.Fatalf("ns2 Status().State inside OnFirstCopyDone = %q, want non-waiting", st)
 	}
-	if got := n2PeersAtCallback.Load(); got < 1 {
-		t.Fatalf("ns2 len(Peers()) inside OnFirstCopyDone = %d, want >= 1", got)
+	if got := n2PeersTotalAtCallback.Load(); got < 2 {
+		t.Fatalf("ns2 Status().PeersTotal inside OnFirstCopyDone = %d, want >= 2 (ns1 + ns3 from snapshot)", got)
+	}
+	if !n2SawN3InPeers.Load() {
+		t.Fatal("ns2 Peers() inside OnFirstCopyDone did not include 3rd server ns3 from snapshot")
+	}
+	if !n2SawN1Have.Load() || !n2SawN3Have.Load() {
+		t.Fatalf("ns2 localHave inside OnFirstCopyDone missing snapshot origins: n1=%v n3=%v",
+			n2SawN1Have.Load(), n2SawN3Have.Load())
 	}
 
 	// Both joiners must have completed first copy via snapshot and invoked OnFirstCopyDone once.
@@ -1096,6 +1124,289 @@ func TestMissingPrivateResendOncePerConnection(t *testing.T) {
 	})
 	if items, _, err := n2bStore.CountMissingPrivate(t.Context()); err != nil || items != 0 {
 		t.Fatalf("n2b CountMissingPrivate = (%d, %v), want 0 after fill", items, err)
+	}
+}
+
+func TestOnFirstCopyDoneSeesRefreshedStoreState(t *testing.T) {
+	// Deterministic check (no background subscribeLoop racing): OnFirstCopyDone MUST observe
+	// localHave, KindServer peers, and missing_private counts populated by refreshStoreState().
+	src1 := startTestNode(t, nodeConfig{name: "snap-s1", newGroup: true})
+	src1.createZone("cb.example.")
+	src2 := startTestNode(t, nodeConfig{name: "snap-s2", peers: []string{src1.engine.Addr()}})
+	waitAllSynchronized(t, 5*time.Second, src1, src2)
+
+	var chunks []store.SnapshotChunk
+	if err := src1.store.ExportSnapshot(t.Context(), func(c store.SnapshotChunk) error {
+		chunks = append(chunks, c)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gid, _ := src1.store.GroupID()
+	s1ID := src1.store.ServerID()
+	s2ID := src2.store.ServerID()
+
+	var sawS1Peer, sawS2Peer, sawS1Have, sawS2Have bool
+	var peersTotalAtCB int
+	joiner := startTestNode(t, nodeConfig{
+		name:    "snap-joiner",
+		noStart: true,
+		onFirstCopyDone: func(e *Engine) {
+			peersTotalAtCB = e.Status().PeersTotal
+			for _, ps := range e.Peers() {
+				if ps.ID == s1ID.String() {
+					sawS1Peer = true
+				}
+				if ps.ID == s2ID.String() {
+					sawS2Peer = true
+				}
+			}
+			e.mu.RLock()
+			sawS1Have = e.localHave[s1ID] > 0
+			sawS2Have = e.localHave[s2ID] > 0
+			e.mu.RUnlock()
+		},
+	})
+	if _, err := joiner.store.InitGroup(t.Context(), gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := joiner.store.ImportSnapshot(t.Context(), chunks); err != nil {
+		t.Fatal(err)
+	}
+
+	joiner.engine.onSnapshotImported(t.Context())
+
+	if peersTotalAtCB != 2 || !sawS1Peer || !sawS2Peer {
+		t.Fatalf("OnFirstCopyDone did not observe refreshed KindServer peers: total=%d s1=%v s2=%v",
+			peersTotalAtCB, sawS1Peer, sawS2Peer)
+	}
+	if !sawS1Have || !sawS2Have {
+		t.Fatalf("OnFirstCopyDone did not observe refreshed localHave summary: s1=%v s2=%v",
+			sawS1Have, sawS2Have)
+	}
+}
+
+func TestMissingPrivateReserveOnlyFilledOnResend(t *testing.T) {
+	// Reproduce missingItems == 0 && missingRes == 1:
+	// Two concurrent creations of account "carol" with token "t1" leave the older creation's
+	// newer token update as the active item (with private intact -> missingItems == 0) while
+	// the newer creation's token (applied with PrivateOmitted=true) sits in the reserve table
+	// with private_missing = 1 (missingRes == 1).
+	baseTime := time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC)
+	clkA := newTestClock(baseTime)
+	clkB := newTestClock(baseTime.Add(time.Second))
+	clkC := newTestClock(baseTime.Add(500 * time.Millisecond))
+
+	// Node A creates the group and creates account "carol" + token "t1" at t=0.
+	nA := startTestNode(t, nodeConfig{name: "res-a", newGroup: true, clock: clkA})
+	gid, _ := nA.store.GroupID()
+
+	accKey := store.Key{Kind: store.KindAccount, Account: "carol"}
+	tokKey := store.Key{Kind: store.KindToken, Account: "carol", ID: "t1"}
+
+	resA1, err := nA.store.Commit(t.Context(), store.Edit{
+		Author: "admin",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: accKey, Value: store.Value{Data: json.RawMessage(`{"role":"reader"}`)}, Private: store.Private("acc-priv-a")},
+			{Key: tokKey, Value: store.Value{Data: json.RawMessage(`{"name":"t1"}`)}, Private: store.Private("tok-priv-a1")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchA1, err := nA.store.BatchWithPrivate(t.Context(), resA1.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Node B (same group, disconnected so it creates "carol" concurrently at t=1s) holds full batchB1.
+	nBStore, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nBStore.Close() }()
+	nBStore.SetClocks(clkB.now, clkB.run)
+	if _, err := nBStore.InitGroup(t.Context(), gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := nBStore.MarkFirstCopyDone(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Start Node B's Engine first so it registers itself in KindServer (seq 1), ensuring recvEng
+	// recognizes nB as a live group member rather than a removed peer when holding batches from nB.
+	nBEng, err := New(Options{
+		Store:        nBStore,
+		ServerName:   "res-b",
+		Listen:       "127.0.0.1:0",
+		GroupSecret:  testSecretA,
+		Now:          clkB.now,
+		Running:      clkB.run,
+		PingInterval: 80 * time.Millisecond,
+		ReconnectMin: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nBEng.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nBEng.Stop(context.Background()) }()
+
+	nBRegBatches, err := nBStore.Batches(t.Context(), nBStore.ServerID(), 0, 10)
+	if err != nil || len(nBRegBatches) == 0 {
+		t.Fatalf("read nB registration batch: (%d, %v)", len(nBRegBatches), err)
+	}
+
+	resB1, err := nBStore.Commit(t.Context(), store.Edit{
+		Author: "admin",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: accKey, Value: store.Value{Data: json.RawMessage(`{"role":"reader"}`)}, Private: store.Private("acc-priv-b")},
+			{Key: tokKey, Value: store.Value{Data: json.RawMessage(`{"name":"t1-b"}`)}, Private: store.Private("tok-priv-b")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchB1, err := nBStore.BatchWithPrivate(t.Context(), resB1.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Node A updates token "t1" at t=4s (> t=1s), so batchA2 becomes the active item for tokKey
+	// (with its private intact) while batchB1's tokKey goes to the reserve table!
+	clkA.advance(4 * time.Second)
+	tokItemA, err := nA.store.Item(t.Context(), tokKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resA2, err := nA.store.Commit(t.Context(), store.Edit{
+		Author: "admin",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: tokKey, Base: tokItemA.Version, Value: store.Value{Data: json.RawMessage(`{"name":"t1-a2"}`)}, Private: store.Private("tok-priv-a2")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchA2, err := nA.store.BatchWithPrivate(t.Context(), resA2.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build omitted copy of batchB1 where ONLY tokKey's private part is omitted.
+	omittedB1 := batchB1
+	omittedB1.Changes = append([]store.Change(nil), batchB1.Changes...)
+	omittedTok := false
+	for i := range omittedB1.Changes {
+		if omittedB1.Changes[i].Key == tokKey {
+			omittedB1.Changes[i].Private = nil
+			omittedB1.Changes[i].PrivateOmitted = true
+			omittedTok = true
+		}
+	}
+	if !omittedTok {
+		t.Fatal("batchB1 did not contain tokKey change")
+	}
+
+	// Receiver store applies nB's KindServer registration, batchA1, batchA2, and omittedB1 ->
+	// missingItems == 0 && missingRes == 1, with nB already in Receiver's Received summary!
+	recvClk := newTestClock(baseTime.Add(5 * time.Second))
+	recvStore, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = recvStore.Close() }()
+	recvStore.SetClocks(recvClk.now, recvClk.run)
+	if _, err := recvStore.InitGroup(t.Context(), gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := recvStore.MarkFirstCopyDone(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	setupBatches := append(append([]store.Batch(nil), nBRegBatches...), batchA1, batchA2, omittedB1)
+	for _, b := range setupBatches {
+		if _, err := recvStore.Apply(t.Context(), b); err != nil {
+			t.Fatalf("apply setup batch (%s, %d): %v", b.Origin, b.Seq, err)
+		}
+	}
+	missItems, missRes, err := recvStore.CountMissingPrivate(t.Context())
+	if err != nil || missItems != 0 || missRes != 1 {
+		t.Fatalf("precondition CountMissingPrivate = (items=%d, res=%d, err=%v), want (0, 1, nil)", missItems, missRes, err)
+	}
+
+	// Advance clkB to align with recvClk and connect Receiver to Node B.
+	clkB.advance(4 * time.Second)
+
+	recvEng, err := New(Options{
+		Store:        recvStore,
+		ServerName:   "res-recv",
+		Listen:       "127.0.0.1:0",
+		Peers:        []string{nBEng.Addr()},
+		GroupSecret:  testSecretA,
+		Now:          recvClk.now,
+		Running:      recvClk.run,
+		PingInterval: 80 * time.Millisecond,
+		ReconnectMin: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recvEng.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = recvEng.Stop(context.Background()) }()
+
+	// Receiver asks nB for batchB1 via MissingPrivate; filterUnknownBatches MUST NOT drop the
+	// resent batch when missingItems == 0 && missingRes > 0, so the reserve entry is filled!
+	waitFor(t, 5*time.Second, "reserve-only missing private filled by peer resend", func() bool {
+		items, res, err := recvStore.CountMissingPrivate(t.Context())
+		return err == nil && items == 0 && res == 0
+	})
+
+	// Prove the reserve entry actually received the real private value by voiding A's creation
+	// with a deletion at t=500ms (between a1 and b1), promoting batchB1's token from reserve!
+	cStore, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cStore.Close() }()
+	cStore.SetClocks(clkC.now, clkC.run)
+	if _, err := cStore.InitGroup(t.Context(), gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := cStore.MarkFirstCopyDone(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cStore.Apply(t.Context(), batchA1); err != nil {
+		t.Fatal(err)
+	}
+	accA, err := cStore.Item(t.Context(), accKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cStore.Commit(t.Context(), store.Edit{
+		Author: "admin",
+		Source: store.SourceAPI,
+		Items:  []store.EditItem{{Key: accKey, Base: accA.Version}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	delBatches, err := cStore.Batches(t.Context(), cStore.ServerID(), 0, 10)
+	if err != nil || len(delBatches) == 0 {
+		t.Fatalf("read delBatch: (%d, %v)", len(delBatches), err)
+	}
+	if _, err := recvStore.Apply(t.Context(), delBatches[len(delBatches)-1]); err != nil {
+		t.Fatalf("apply voiding delete batch: %v", err)
+	}
+	priv, err := recvStore.Private(t.Context(), tokKey)
+	if err != nil {
+		t.Fatalf("promoted reserve token Private() err = %v, want tok-priv-b", err)
+	}
+	if got := string(priv.Reveal()); got != "tok-priv-b" {
+		t.Fatalf("promoted reserve token Private() = %q, want %q", got, "tok-priv-b")
 	}
 }
 
