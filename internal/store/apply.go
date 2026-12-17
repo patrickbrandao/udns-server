@@ -164,7 +164,10 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 		}
 		for _, p := range problems {
 			if p.isNew {
-				idx := lastZoneBatch[p.Zone]
+				idx, ok := lastZoneBatch[p.Zone]
+				if !ok && p.Zone.View != "" {
+					idx = lastZoneBatch[ZoneKey(p.Zone.Zone)]
+				}
 				results[idx].Warnings = append(results[idx].Warnings, p.ZoneProblem)
 			}
 		}
@@ -173,7 +176,10 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 			return err
 		}
 		for _, ns := range notSigned {
-			idx := lastZoneBatch[ns.Zone]
+			idx, ok := lastZoneBatch[ns.Zone]
+			if !ok && ns.Zone.View != "" {
+				idx = lastZoneBatch[ZoneKey(ns.Zone.Zone)]
+			}
 			results[idx].NotSigned = append(results[idx].NotSigned, ns)
 		}
 		changed := combined.changed
