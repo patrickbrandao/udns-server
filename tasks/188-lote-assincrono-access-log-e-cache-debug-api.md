@@ -1,6 +1,8 @@
 ---
 id: "188"
-status: aberta
+status: em-andamento
+responsavel: agy/api-188
+reservada-em: 2026-12-17
 papel: api
 fase: F4
 spec: specs/014-logs-e-metricas.md
