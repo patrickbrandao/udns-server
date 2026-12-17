@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	allServingKeys  = "dns.listen, http.listen, https.listen, sync.listen"
+	allServingKeys  = "dns.listen, dot.listen, http.listen, https.listen, sync.listen"
 	everyServiceOff = "every service is off"
 	composeHint     = "${VAR:-}"
 	dnsOffWarning   = "the DNS service is off, and this server answers no DNS queries"
@@ -15,7 +15,7 @@ const (
 	httpsOffWarning = "the certificate is not used"
 )
 
-// servingVars are the variables of the four serving addresses.
+// servingVars are the variables of the four serving addresses that are on by default.
 var servingVars = []string{"UDNS_DNS_LISTEN", "UDNS_HTTP_LISTEN", "UDNS_HTTPS_LISTEN", "UDNS_SYNC_LISTEN"}
 
 // offInFile turns off the given listening keys in a YAML file.
@@ -59,6 +59,9 @@ func TestEveryServiceOff(t *testing.T) {
 		{name: "file and variables", yaml: offInFile("dns.listen", "http.listen"),
 			env:   offInEnv(nil, "UDNS_HTTPS_LISTEN", "UDNS_SYNC_LISTEN"),
 			where: []string{"config.yaml:2:3", "config.yaml:4:3", "UDNS_HTTPS_LISTEN", "UDNS_SYNC_LISTEN"}, compose: true},
+		{name: "dot turned off by variable over file", yaml: offInFile("dns.listen", "http.listen", "https.listen", "sync.listen") + "dot:\n  listen: \":853\"\n",
+			env:   offInEnv(nil, "UDNS_DOT_LISTEN"),
+			where: []string{"config.yaml:2:3", "UDNS_DOT_LISTEN"}, compose: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -113,7 +116,7 @@ func TestEveryServiceOffWarnsNothingMore(t *testing.T) {
 	}
 }
 
-// TestOneServiceOn checks that any of the four serving addresses alone is enough,
+// TestOneServiceOn checks that any of the five serving addresses alone is enough,
 // with the metrics address on or off.
 func TestOneServiceOn(t *testing.T) {
 	for i, key := range []string{"dns.listen", "http.listen", "https.listen", "sync.listen"} {
@@ -137,6 +140,25 @@ func TestOneServiceOn(t *testing.T) {
 			if c, err := load(t, "", offInEnv(nil, vars...)); err != nil || shown(t, c, key) == "" {
 				t.Errorf("%s alone, by variables (metrics off: %v): %v", key, metricsOff, err)
 			}
+		}
+	}
+
+	// dot.listen alone (with TLS configured) is also enough to serve DNS.
+	certs := env{"UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"}
+	for _, metricsOff := range []bool{false, true} {
+		fileKeys := []string{"dns.listen", "http.listen", "https.listen", "sync.listen"}
+		vars := append([]string(nil), servingVars...)
+		if metricsOff {
+			fileKeys = append(fileKeys, "metrics.listen")
+			vars = append(vars, "UDNS_METRICS_LISTEN")
+		}
+		if c, err := load(t, offInFile(fileKeys...)+"dot:\n  listen: \":853\"\n", certs); err != nil || c.DoT.Listen != ":853" {
+			t.Errorf("dot.listen alone, in the file (metrics off: %v): %v", metricsOff, err)
+		}
+		e := offInEnv(certs, vars...)
+		e["UDNS_DOT_LISTEN"] = ":853"
+		if c, err := load(t, "", e); err != nil || c.DoT.Listen != ":853" {
+			t.Errorf("dot.listen alone, by variables (metrics off: %v): %v", metricsOff, err)
 		}
 	}
 }
@@ -171,6 +193,18 @@ func TestServiceOffWarnings(t *testing.T) {
 		{name: "HTTPS off without certificate, in the file", yaml: offInFile("https.listen")},
 		{name: "HTTPS off without certificate, by a variable", env: env{"UDNS_HTTPS_LISTEN": ""}},
 		{name: "certificate with HTTPS on", env: certs},
+		{name: "HTTPS off with certificate files used by DoT", env: env{
+			"UDNS_HTTPS_LISTEN": "", "UDNS_DOT_LISTEN": ":853",
+			"UDNS_HTTPS_CERT_FILE": "/etc/udns/server/cert.pem", "UDNS_HTTPS_KEY_FILE": "/etc/udns/server/key.pem",
+		}},
+		{name: "DNS off with DoT on", env: env{
+			"UDNS_DNS_LISTEN": "", "UDNS_DOT_LISTEN": ":853",
+			"UDNS_HTTPS_CERT_FILE": "/etc/udns/server/cert.pem", "UDNS_HTTPS_KEY_FILE": "/etc/udns/server/key.pem",
+		}},
+		{name: "DNS off with DoH on", env: env{
+			"UDNS_DNS_LISTEN": "", "UDNS_DOH_ENABLED": "true",
+			"UDNS_HTTPS_CERT_FILE": "/etc/udns/server/cert.pem", "UDNS_HTTPS_KEY_FILE": "/etc/udns/server/key.pem",
+		}},
 		{name: "HTTP and metrics off", env: env{"UDNS_HTTP_LISTEN": "", "UDNS_METRICS_LISTEN": ""}},
 	}
 	for _, tt := range tests {

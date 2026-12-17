@@ -17,8 +17,9 @@
 # secret files readable only by the service user (chmod 600). Never commit real
 # secrets.
 #
-# Changes require a restart, except certificates, the log level, trusted proxies
-# and sync group secrets, which are reloaded on SIGHUP.
+# Changes require a restart, except certificates, the log level, trusted
+# proxies, the GeoIP database path and sync group secrets, which are reloaded on
+# SIGHUP.
 
 server:
   # Name of this server in the group and in the HTTPS certificate obtained by
@@ -41,6 +42,13 @@ dns:
   # Source networks exempt from both limits, as IP addresses or CIDR networks.
   rate_limit_exempt: []
   #   - 192.0.2.0/24
+
+geoip:
+  # Optional MaxMind DB (.mmdb) file for country-based DNS views. Empty turns
+  # country matching off. Reloaded automatically when the file changes and on
+  # SIGHUP.
+  file: ""
+  # file: /etc/udns/server/GeoLite2-Country.mmdb
 
 http:
   # Address of the HTTP service; "" turns it off.
@@ -70,6 +78,19 @@ https:
     # Set to true after reading the terms of service of the issuer. ACME does
     # not run without it.
     accept_terms: false
+
+dot:
+  # Address of DNS over TLS (RFC 7858); "" turns DoT off. Requires a TLS
+  # certificate (https.cert_file and https.key_file, or https.acme.enabled).
+  # Example: ":853" on a host, ":2853" in the Docker image.
+  listen: ""
+  # listen: ":853"
+
+doh:
+  # Serve DNS over HTTPS (RFC 8484) at /dns-query on the HTTP/HTTPS server.
+  # Requires http.listen or https.listen. In production, use HTTPS or a
+  # trusted reverse proxy (http.trusted_proxies).
+  enabled: false
 
 sync:
   # Address of the synchronization service. Restrict this port to the other

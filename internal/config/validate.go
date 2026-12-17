@@ -51,6 +51,8 @@ func (l *loader) validate() {
 	}
 
 	l.validateHTTPS()
+	l.validateDoT()
+	l.validateDoH()
 	l.validateSync()
 	l.validateAdmin()
 
@@ -76,14 +78,14 @@ func (l *loader) validate() {
 
 // servingKeys are the listening addresses of the services that make a server useful.
 // The metrics address is left out: alone, it serves nothing (D-0053).
-var servingKeys = []string{"dns.listen", "http.listen", "https.listen", "sync.listen"}
+var servingKeys = []string{"dns.listen", "dot.listen", "http.listen", "https.listen", "sync.listen"}
 
 // validateServices refuses a server with every service turned off and warns about a
 // service turned off while the rest of the configuration expects it (D-0053).
 func (l *loader) validateServices() {
 	c := l.cfg
-	if c.DNS.Listen == "" && c.HTTP.Listen == "" && c.HTTPS.Listen == "" && c.Sync.Listen == "" {
-		msg := "every service is off: the DNS, HTTP, HTTPS and synchronization addresses are all empty, so the " +
+	if c.DNS.Listen == "" && c.DoT.Listen == "" && c.HTTP.Listen == "" && c.HTTPS.Listen == "" && c.Sync.Listen == "" {
+		msg := "every service is off: the DNS, DoT, HTTP, HTTPS and synchronization addresses are all empty, so the " +
 			"server has nothing to serve; set at least one of them"
 		if l.fromVariable(servingKeys...) {
 			msg += ". An empty UDNS_*_LISTEN variable turns its service off: in Docker Compose, ${VAR:-} passes " +
@@ -94,7 +96,7 @@ func (l *loader) validateServices() {
 		// The warnings below would only repeat the error.
 		return
 	}
-	if c.DNS.Listen == "" {
+	if c.DNS.Listen == "" && c.DoT.Listen == "" && !c.DoH.Enabled {
 		l.warn("dns.listen is empty (set in %s): the DNS service is off, and this server answers no DNS queries",
 			l.where("dns.listen"))
 	}
@@ -102,7 +104,7 @@ func (l *loader) validateServices() {
 		l.warn("sync.listen is empty (set in %s) while sync.peers is set: this server connects to the other "+
 			"servers, but they cannot connect to it", l.where("sync.listen"))
 	}
-	if c.HTTPS.Listen == "" && c.HTTPS.CertFile != "" && c.HTTPS.KeyFile != "" {
+	if c.HTTPS.Listen == "" && c.DoT.Listen == "" && c.HTTPS.CertFile != "" && c.HTTPS.KeyFile != "" {
 		l.warn("https.listen is empty (set in %s) while https.cert_file and https.key_file are set: the HTTPS "+
 			"service is off, and the certificate is not used", l.where("https.listen"))
 	}
@@ -134,8 +136,38 @@ func (l *loader) validateHTTPS() {
 		l.combination("ACME requires accepting the terms of service of the issuer; set https.acme.accept_terms to true after reading them",
 			[]string{"https.acme.enabled", "https.acme.accept_terms"})
 	}
-	if h.Listen == "" {
+	if h.Listen == "" && l.cfg.DoT.Listen == "" {
 		l.combination("ACME issues the certificate of the HTTPS service, which is off", []string{"https.acme.enabled", "https.listen"})
+	}
+}
+
+func (l *loader) validateDoT() {
+	if l.cfg.DoT.Listen == "" {
+		return
+	}
+	h := l.cfg.HTTPS
+	if (h.CertFile == "" || h.KeyFile == "") && !h.ACME.Enabled {
+		l.combination("DoT requires a TLS certificate; configure https.cert_file and https.key_file, or enable https.acme.enabled",
+			[]string{"dot.listen"})
+	}
+}
+
+func (l *loader) validateDoH() {
+	if !l.cfg.DoH.Enabled {
+		return
+	}
+	c := l.cfg
+	if c.HTTP.Listen == "" && c.HTTPS.Listen == "" {
+		l.combination("DoH requires http.listen or https.listen to be set; both are empty",
+			[]string{"doh.enabled", "http.listen", "https.listen"})
+		return
+	}
+	if !c.HTTPS.Enabled() {
+		if c.HTTP.Listen == "" {
+			l.warn("doh.enabled is true with http.listen empty and no TLS certificate configured: configure https.cert_file and https.key_file, or enable https.acme.enabled")
+		} else if len(c.HTTP.TrustedProxies) == 0 {
+			l.warn("doh.enabled is true without HTTPS or http.trusted_proxies: DoH in production requires HTTPS or a trusted reverse proxy")
+		}
 	}
 }
 
@@ -225,6 +257,7 @@ func (l *loader) validateListeners() {
 	var ls []listener
 	for _, s := range []struct{ key, addr string }{
 		{"dns.listen", c.DNS.Listen},
+		{"dot.listen", c.DoT.Listen},
 		{"http.listen", c.HTTP.Listen},
 		{"https.listen", c.HTTPS.Listen},
 		{"sync.listen", c.Sync.Listen},

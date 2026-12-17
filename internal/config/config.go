@@ -22,8 +22,11 @@ type Config struct {
 	Server    Server
 	DataDir   string
 	DNS       DNS
+	GeoIP     GeoIP
 	HTTP      HTTP
 	HTTPS     HTTPS
+	DoT       DoT
+	DoH       DoH
 	Sync      Sync
 	Admin     Admin
 	Auth      Auth
@@ -55,6 +58,19 @@ type DNS struct {
 	RateLimitNetwork int
 	// RateLimitExempt lists the source networks exempt from both limits.
 	RateLimitExempt []netip.Prefix
+}
+
+// GeoIP configures the optional GeoIP database used for country-based views
+// (specs/017, D-0053).
+type GeoIP struct {
+	// File is the path to an operator-provided MaxMind DB (.mmdb) file; "" turns
+	// country-based view matching off.
+	File string
+}
+
+// Enabled reports whether a GeoIP database path is configured.
+func (g GeoIP) Enabled() bool {
+	return g.File != ""
 }
 
 // HTTP configures the plain HTTP service.
@@ -90,6 +106,23 @@ type ACME struct {
 	// in phase F4.
 	Directory   string
 	AcceptTerms bool
+}
+
+// DoT configures DNS over TLS (RFC 7858, specs/018, D-0053).
+type DoT struct {
+	// Listen is the TCP address of the DoT service; "" turns it off.
+	Listen string
+}
+
+// Enabled reports whether the DoT service is configured to listen.
+func (d DoT) Enabled() bool {
+	return d.Listen != ""
+}
+
+// DoH configures DNS over HTTPS (RFC 8484, specs/018, D-0053).
+type DoH struct {
+	// Enabled turns on /dns-query on the HTTP/HTTPS server.
+	Enabled bool
 }
 
 // Sync configures the synchronization with the other servers of the group (specs/008).

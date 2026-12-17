@@ -64,11 +64,12 @@ type field struct {
 	list   bool
 	// tag is the YAML tag, besides !!str and !!null, that the value may carry
 	// explicitly; "" for none.
-	tag     string
-	def     func(defaults) string
-	set     func(c *Config, v string) error
-	setList func(c *Config, items []string) error
-	show    func(c *Config) string
+	tag       string
+	def       func(defaults) string
+	set       func(c *Config, v string) error
+	setList   func(c *Config, items []string) error
+	show      func(c *Config) string
+	secretVal func(c *Config) Secret
 	// emptyTurnsOff is set on the listening addresses: an empty variable turns the
 	// service off instead of counting as not set (specs/016, D-0053).
 	emptyTurnsOff bool
@@ -151,7 +152,8 @@ func secretField(key, env string, p func(*Config) *Secret, check func(string) er
 			*p(c) = NewSecret(v)
 			return nil
 		},
-		show: func(c *Config) string { return p(c).String() },
+		show:      func(c *Config) string { return p(c).String() },
+		secretVal: func(c *Config) Secret { return *p(c) },
 	}
 }
 
@@ -366,6 +368,9 @@ var fields = []field{
 	prefixListField("dns.rate_limit_exempt", "UDNS_DNS_RATE_LIMIT_EXEMPT",
 		func(c *Config) *[]netip.Prefix { return &c.DNS.RateLimitExempt }),
 
+	stringField("geoip.file", "UDNS_GEOIP_FILE", constant(""),
+		func(c *Config) *string { return &c.GeoIP.File }, cleanPath),
+
 	listenField("http.listen", "UDNS_HTTP_LISTEN", func(d defaults) string { return d.pick(":80", ":2080") },
 		func(c *Config) *string { return &c.HTTP.Listen }),
 	prefixListField("http.trusted_proxies", "UDNS_TRUSTED_PROXIES",
@@ -384,6 +389,11 @@ var fields = []field{
 		func(c *Config) *string { return &c.HTTPS.ACME.Directory }, parseURL),
 	boolField("https.acme.accept_terms", "UDNS_HTTPS_ACME_ACCEPT_TERMS",
 		func(c *Config) *bool { return &c.HTTPS.ACME.AcceptTerms }),
+
+	listenField("dot.listen", "UDNS_DOT_LISTEN", constant(""),
+		func(c *Config) *string { return &c.DoT.Listen }),
+	boolField("doh.enabled", "UDNS_DOH_ENABLED",
+		func(c *Config) *bool { return &c.DoH.Enabled }),
 
 	listenField("sync.listen", "UDNS_SYNC_LISTEN", constant(":2054"), func(c *Config) *string { return &c.Sync.Listen }),
 	remoteListField("sync.advertise", "UDNS_SYNC_ADVERTISE", func(c *Config) *[]string { return &c.Sync.Advertise }),

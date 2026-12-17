@@ -485,7 +485,7 @@ func problemsError(t *testing.T, err error) *Error {
 // file: it is the only way to turn a service off in a container configured only by
 // variables (specs/016, D-0053).
 func TestEmptyListenVariableTurnsServiceOff(t *testing.T) {
-	for _, key := range []string{"dns.listen", "http.listen", "https.listen", "sync.listen", "metrics.listen"} {
+	for _, key := range []string{"dns.listen", "dot.listen", "http.listen", "https.listen", "sync.listen", "metrics.listen"} {
 		f := fieldFor(t, key)
 		c := mustLoad(t, yamlFor(key, `"127.0.0.1:5300"`), env{f.env: ""})
 		if got := shown(t, c, key); got != "" || source(t, c, key) != "env "+f.env {

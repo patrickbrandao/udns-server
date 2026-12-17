@@ -24,6 +24,38 @@ func TestCombinations(t *testing.T) {
 		{name: "ACME without HTTPS", yaml: "https:\n  listen: \"\"\n",
 			env:   env{"UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"},
 			where: "config.yaml:2:3", key: "https.listen", msg: "HTTPS service, which is off"},
+		{name: "DoT without TLS", yaml: "dot:\n  listen: \":853\"\n",
+			where: "config.yaml:2:3", key: "dot.listen", msg: "DoT requires a TLS certificate"},
+		{name: "DoT without TLS via env", env: env{"UDNS_DOT_LISTEN": ":2853"},
+			where: "UDNS_DOT_LISTEN", key: "dot.listen", msg: "DoT requires a TLS certificate"},
+		{name: "DoT with certificate only (no key)", env: env{"UDNS_DOT_LISTEN": ":853", "UDNS_HTTPS_CERT_FILE": "/c.pem"},
+			where: "UDNS_DOT_LISTEN", key: "dot.listen", msg: "DoT requires a TLS certificate"},
+		{name: "DoH without HTTP or HTTPS", yaml: "http:\n  listen: \"\"\nhttps:\n  listen: \"\"\ndoh:\n  enabled: true\n",
+			where: "config.yaml:6:3", key: "doh.enabled", msg: "DoH requires http.listen or https.listen"},
+		{name: "DoH without HTTP or HTTPS via env",
+			env:   env{"UDNS_HTTP_LISTEN": "", "UDNS_HTTPS_LISTEN": "", "UDNS_DOH_ENABLED": "true"},
+			where: "UDNS_DOH_ENABLED", key: "doh.enabled, http.listen, https.listen", msg: "DoH requires http.listen or https.listen"},
+		{name: "DoT collides with DNS",
+			env: env{"UDNS_DOT_LISTEN": "127.0.0.1:53", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"},
+			key: "dns.listen, dot.listen", msg: "same TCP port"},
+		{name: "DoT collides with HTTP",
+			env: env{"UDNS_DOT_LISTEN": ":80", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"},
+			key: "dot.listen, http.listen", msg: "same TCP port"},
+		{name: "DoT collides with HTTPS",
+			env: env{"UDNS_DOT_LISTEN": ":443", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"},
+			key: "dot.listen, https.listen", msg: "same TCP port"},
+		{name: "DoT collides with sync",
+			env: env{"UDNS_DOT_LISTEN": "[::]:2054", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"},
+			key: "dot.listen, sync.listen", msg: "same TCP port"},
+		{name: "DoT collides with metrics",
+			env: env{"UDNS_DOT_LISTEN": "127.0.0.1:2055", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"},
+			key: "dot.listen, metrics.listen", msg: "same TCP port"},
+		{name: "geoip.file with invisible character in YAML",
+			yaml:  "geoip:\n  file: \"/etc/udns/geo\u200bip.mmdb\"\n",
+			where: "config.yaml:2:3", key: "geoip.file", msg: "an invisible character"},
+		{name: "geoip.file with invisible character in env",
+			env:   env{"UDNS_GEOIP_FILE": "/etc/udns/geo\ufeffip.mmdb"},
+			where: "UDNS_GEOIP_FILE", key: "geoip.file", msg: "an invisible character"},
 		{name: "peers without secret", env: env{"UDNS_SYNC_PEERS": "ns2.example.net:2054"},
 			where: "UDNS_SYNC_PEERS", key: "sync.peers, sync.group_secret", msg: "group secret is required"},
 		{name: "previous without current", env: env{"UDNS_SYNC_GROUP_SECRET_PREVIOUS": testSecretPrev},
@@ -88,11 +120,21 @@ func TestValidCombinations(t *testing.T) {
 		{"remote syslog", env{"UDNS_LOG_SERVICE": "stdout,syslog-remote", "UDNS_LOG_SYSLOG_ADDRESS": "tls://logs.example.net:6514"}},
 		{"S3", s3Base},
 		{"same port, different hosts", env{"UDNS_HTTP_LISTEN": "192.0.2.1:8080", "UDNS_HTTPS_LISTEN": "192.0.2.2:8080"}},
+		{"DoT with certificate files", env{"UDNS_DOT_LISTEN": ":853", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"}},
+		{"DoT with ACME", env{"UDNS_DOT_LISTEN": ":853", "UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"}},
+		{"DoT with ACME and HTTPS off", env{"UDNS_HTTPS_LISTEN": "", "UDNS_DOT_LISTEN": ":853", "UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"}},
+		{"DoT with cert files and HTTPS off", env{"UDNS_HTTPS_LISTEN": "", "UDNS_DOT_LISTEN": ":853", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"}},
+		{"DoT same port different host as HTTPS", env{"UDNS_DOT_LISTEN": "192.0.2.1:853", "UDNS_HTTPS_LISTEN": "192.0.2.2:853", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"}},
+		{"DoH with HTTPS cert files", env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"}},
+		{"DoH with HTTPS ACME only", env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTP_LISTEN": "", "UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"}},
+		{"DoH with HTTP and trusted proxies", env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTPS_LISTEN": "", "UDNS_TRUSTED_PROXIES": "172.16.0.0/12"}},
+		{"GeoIP database path", env{"UDNS_GEOIP_FILE": "/etc/udns/GeoLite2-Country.mmdb"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := mustLoad(t, "", tt.env)
-			if hasWarning(c, "ignored") || hasWarning(c, "cannot join") || hasWarning(c, "syslog-remote") {
+			if hasWarning(c, "ignored") || hasWarning(c, "cannot join") || hasWarning(c, "syslog-remote") ||
+				hasWarning(c, "doh.enabled") || hasWarning(c, "certificate is not used") {
 				t.Errorf("unexpected warnings: %v", c.Warnings())
 			}
 		})
@@ -164,6 +206,15 @@ func TestWarnings(t *testing.T) {
 		{"metrics on every address", env{"UDNS_METRICS_LISTEN": ":2055"}, "metrics.listen (set in UDNS_METRICS_LISTEN) is reachable"},
 		{"metrics on a public address", env{"UDNS_METRICS_LISTEN": "192.0.2.1:2055"}, "reachable from other machines"},
 		{"metrics on a host name", env{"UDNS_METRICS_LISTEN": "metrics.example.net:2055"}, "reachable from other machines"},
+		{"DoH on HTTP without HTTPS or trusted proxies",
+			env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTPS_LISTEN": ""},
+			"DoH in production requires HTTPS or a trusted reverse proxy"},
+		{"DoH on HTTP with unconfigured HTTPS and no trusted proxies",
+			env{"UDNS_DOH_ENABLED": "true"},
+			"DoH in production requires HTTPS or a trusted reverse proxy"},
+		{"DoH with HTTP off and HTTPS without certificate",
+			env{"UDNS_DOH_ENABLED": "true", "UDNS_HTTP_LISTEN": ""},
+			"doh.enabled is true with http.listen empty and no TLS certificate configured"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -213,5 +264,19 @@ func TestDerivedValues(t *testing.T) {
 	e := mustLoad(t, "https:\n  listen: \"\"\n", env{"UDNS_HTTPS_CERT_FILE": "/c.pem", "UDNS_HTTPS_KEY_FILE": "/k.pem"})
 	if e.HTTPS.Enabled() {
 		t.Error("HTTPS enabled without an address")
+	}
+	if e.DoT.Enabled() || e.GeoIP.Enabled() {
+		t.Error("DoT or GeoIP enabled by default")
+	}
+
+	f := mustLoad(t, "", env{
+		"UDNS_GEOIP_FILE":      "/etc/udns/GeoLite2-Country.mmdb",
+		"UDNS_DOT_LISTEN":      ":853",
+		"UDNS_DOH_ENABLED":     "true",
+		"UDNS_HTTPS_CERT_FILE": "/c.pem",
+		"UDNS_HTTPS_KEY_FILE":  "/k.pem",
+	})
+	if !f.GeoIP.Enabled() || !f.DoT.Enabled() || !f.DoH.Enabled {
+		t.Errorf("GeoIP=%v DoT=%v DoH=%v, want all enabled", f.GeoIP.Enabled(), f.DoT.Enabled(), f.DoH.Enabled)
 	}
 }
