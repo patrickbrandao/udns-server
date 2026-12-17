@@ -83,6 +83,12 @@ func (s *failingStore) setOnCommit(fn func()) {
 	s.onCommit = fn
 }
 
+func (s *failingStore) setOnPreview(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onPreview = fn
+}
+
 func (s *failingStore) fails() (read, commit error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -321,6 +327,34 @@ func (x *tester) deactivateAccount(name string) {
 	if _, err := x.Auth.UpdateAccount(x.t.Context(), x.operator(), name, acc.Version, auth.AccountChange{Active: &inactive}); err != nil {
 		x.t.Fatal(err)
 	}
+}
+
+func (x *tester) setAdministrator(name string, admin bool) {
+	x.t.Helper()
+	acc, err := x.Auth.Account(x.t.Context(), x.operator(), name)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	if _, err := x.Auth.UpdateAccount(x.t.Context(), x.operator(), name, acc.Version, auth.AccountChange{Administrator: &admin}); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+func (x *tester) updatePermission(account, zone string, role auth.Role) {
+	x.t.Helper()
+	perms, err := x.Auth.Permissions(x.t.Context(), x.operator(), account)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	for _, p := range perms {
+		if p.Zone.Equal(mustName(zone)) {
+			if _, err := x.Auth.SetPermission(x.t.Context(), x.operator(), account, p.Zone, role, p.Version); err != nil {
+				x.t.Fatal(err)
+			}
+			return
+		}
+	}
+	x.t.Fatalf("permission for %s on %s not found", account, zone)
 }
 
 func (x *tester) login(username string) string {

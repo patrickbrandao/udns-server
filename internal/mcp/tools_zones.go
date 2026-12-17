@@ -430,8 +430,8 @@ func (s *Server) toolDeleteZone(r *request, args jsontext.Value) (any, error) {
 	if err != nil || zone.IsRoot() {
 		return nil, notFound()
 	}
-	canonical := nameText(zone)
-	if !hasConfirm || confirmZone == "" || confirmZone != rawZone || !strings.EqualFold(confirmZone, canonical) {
+	confirm, err := dns.ParseName(confirmZone)
+	if !hasConfirm || confirmZone == "" || err != nil || confirm.IsRoot() || !confirm.Equal(zone) {
 		return nil, invalid("invalid_request", fieldFinding("confirm_zone", "Must match the exact zone name to confirm deletion."))
 	}
 

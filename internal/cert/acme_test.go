@@ -824,7 +824,10 @@ func TestACMEConfigValidation(t *testing.T) {
 		"http://acme.example.net/directory",
 		"https://user:pass@acme.example.net/directory",
 		"https://acme.example.net/directory?foo=bar",
+		"https://acme.example.net/directory?",
 		"https://acme.example.net/directory#frag",
+		"https://acme.example.net/directory#",
+		"https://:443/directory",
 		"https://",
 	}
 	for _, u := range badDirs {
@@ -1183,7 +1186,8 @@ func TestACMERenewalAtOneThirdAndFailurePreservesCert(t *testing.T) {
 	deadline := time.After(3 * time.Second)
 	for {
 		c, err := m.GetCertificate(nil)
-		if err == nil && c != nil && c.Leaf.SerialNumber.Cmp(firstSerial) != 0 {
+		st = m.Status()
+		if err == nil && c != nil && c.Leaf.SerialNumber.Cmp(firstSerial) != 0 && !st.RenewalFailing {
 			break
 		}
 		select {
@@ -1907,5 +1911,309 @@ func TestACMEProtocolErrorPaths(t *testing.T) {
 	}
 	if _, err := mgr.activateChallenge("unknown", "t", "k"); err == nil {
 		t.Error("activateChallenge unknown: expected error")
+	}
+}
+
+func TestJWKThumbprintRFC7638CanonicalVector(t *testing.T) {
+	// Independent canonical vector from RFC 7515 Appendix A.3.1 (ECDSA P-256)
+	// formatted per RFC 7638 §3.2 (lexicographic members: crv, kty, x, y; no whitespace).
+	const (
+		xB64          = "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU"
+		yB64          = "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"
+		canonicalJSON = `{"crv":"P-256","kty":"EC","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}`
+		wantThumb     = "oKIywvGUpTVTyxMQ3bwIIeQUudfr_CkLMjCE19ECD-U"
+	)
+
+	// Cross-check the hardcoded constant independently from the canonical JSON string.
+	sum := sha256.Sum256([]byte(canonicalJSON))
+	if independent := base64.RawURLEncoding.EncodeToString(sum[:]); independent != wantThumb {
+		t.Fatalf("independent RFC 7638 vector mismatch: got %q want %q", independent, wantThumb)
+	}
+
+	xb, err := base64.RawURLEncoding.DecodeString(xB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yb, err := base64.RawURLEncoding.DecodeString(yB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, 65)
+	raw[0] = 0x04
+	copy(raw[1:33], xb)
+	copy(raw[33:65], yb)
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), raw)
+	if err != nil {
+		t.Fatalf("ParseUncompressedPublicKey: %v", err)
+	}
+
+	jwk, err := makeECJWK(pub)
+	if err != nil {
+		t.Fatalf("makeECJWK: %v", err)
+	}
+	gotJSON, err := json.Marshal(jwk)
+	if err != nil {
+		t.Fatalf("marshal ecJWK: %v", err)
+	}
+	if string(gotJSON) != canonicalJSON {
+		t.Fatalf("canonical JWK JSON mismatch:\ngot:  %s\nwant: %s", gotJSON, canonicalJSON)
+	}
+
+	gotThumb, err := jwkThumbprint(pub)
+	if err != nil {
+		t.Fatalf("jwkThumbprint: %v", err)
+	}
+	if gotThumb != wantThumb {
+		t.Fatalf("jwkThumbprint = %q, want RFC 7638 canonical vector %q", gotThumb, wantThumb)
+	}
+}
+
+func TestES256SignatureZeroPadding(t *testing.T) {
+	// Deterministic unit vectors where r and/or s have < 32 bytes (leading 0x00 bytes).
+	short31 := new(big.Int).SetBytes(bytes.Repeat([]byte{0xab}, 31))
+	full32 := new(big.Int).SetBytes(bytes.Repeat([]byte{0xcd}, 32))
+
+	cases := []struct {
+		name string
+		r, s *big.Int
+	}{
+		{"r_31_bytes_leading_zero", short31, full32},
+		{"s_31_bytes_leading_zero", full32, short31},
+		{"both_single_byte", big.NewInt(1), big.NewInt(2)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sig := formatES256Signature(tc.r, tc.s)
+			gotR := new(big.Int).SetBytes(sig[:32])
+			gotS := new(big.Int).SetBytes(sig[32:])
+			if gotR.Cmp(tc.r) != 0 {
+				t.Errorf("r round-trip mismatch: got %x want %x (raw=%x)", gotR, tc.r, sig[:32])
+			}
+			if gotS.Cmp(tc.s) != 0 {
+				t.Errorf("s round-trip mismatch: got %x want %x (raw=%x)", gotS, tc.s, sig[32:])
+			}
+			if len(tc.r.Bytes()) < 32 && sig[0] != 0x00 {
+				t.Errorf("expected leading zero byte in r, got sig[0]=0x%02x", sig[0])
+			}
+			if len(tc.s.Bytes()) < 32 && sig[32] != 0x00 {
+				t.Errorf("expected leading zero byte in s, got sig[32]=0x%02x", sig[32])
+			}
+		})
+	}
+
+	// End-to-end check on signJWS: sign until both r and s naturally produce a leading 0x00 byte,
+	// verifying every single signature with ecdsa.Verify (catches copy(sig[:32], r.Bytes()) inside signJWS).
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawLeadingZeroR, sawLeadingZeroS bool
+	for i := range 10000 {
+		jwsRaw, err := signJWS(key, "https://acme.test/acct/1", fmt.Sprintf("nonce-%d", i), "https://acme.test/order", []byte(`{}`))
+		if err != nil {
+			t.Fatalf("signJWS(%d): %v", i, err)
+		}
+		var body jwsBody
+		if err := json.Unmarshal(jwsRaw, &body); err != nil {
+			t.Fatalf("unmarshal JWS(%d): %v", i, err)
+		}
+		sig, err := base64.RawURLEncoding.DecodeString(body.Signature)
+		if err != nil || len(sig) != 64 {
+			t.Fatalf("invalid JWS signature len=%d err=%v", len(sig), err)
+		}
+		if !verifyJWSES256(&key.PublicKey, body.Protected, body.Payload, body.Signature) {
+			t.Fatalf("verifyJWSES256 failed on iteration %d (sig=%x)", i, sig)
+		}
+		if sig[0] == 0x00 {
+			sawLeadingZeroR = true
+		}
+		if sig[32] == 0x00 {
+			sawLeadingZeroS = true
+		}
+		if sawLeadingZeroR && sawLeadingZeroS {
+			break
+		}
+	}
+	if !sawLeadingZeroR || !sawLeadingZeroS {
+		t.Fatalf("did not observe leading zero bytes in signJWS (r=%v s=%v)", sawLeadingZeroR, sawLeadingZeroS)
+	}
+}
+
+func TestTLSALPN01ActiveChallengeSNIAndExclusiveALPN(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m, err := NewACME(ACMEConfig{
+		Domain:          "ns2.example.net",
+		AcceptTerms:     true,
+		DataDir:         t.TempDir(),
+		HTTPSPortActive: true,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alpnAddr := startTLSALPNListener(t, m)
+
+	const keyAuth = "active-token-123.thumbprint-abc"
+	cleanup, err := m.activateChallenge("tls-alpn-01", "active-token-123", keyAuth)
+	if err != nil {
+		t.Fatalf("activateChallenge: %v", err)
+	}
+	defer cleanup()
+
+	// 1. Matching SNI + exclusive acme-tls/1 ALPN MUST succeed during active challenge.
+	if err := verifyTLSALPN01(context.Background(), alpnAddr, "ns2.example.net", keyAuth); err != nil {
+		t.Fatalf("expected valid TLS-ALPN-01 handshake during active challenge: %v", err)
+	}
+
+	// 2. Divergent SNI during active challenge MUST fail both in GetCertificate and over a real TLS handshake.
+	if _, err := m.GetCertificate(&tls.ClientHelloInfo{
+		ServerName:      "other.example.net",
+		SupportedProtos: []string{ALPNProto},
+	}); err == nil {
+		t.Fatal("GetCertificate must reject divergent SNI during active TLS-ALPN-01 challenge")
+	}
+	if err := verifyTLSALPN01(context.Background(), alpnAddr, "other.example.net", keyAuth); err == nil {
+		t.Fatal("TLS-ALPN-01 handshake must fail for divergent SNI during active challenge")
+	}
+
+	// 3. Empty SNI during active challenge MUST fail both in GetCertificate and over a real TLS handshake.
+	if _, err := m.GetCertificate(&tls.ClientHelloInfo{
+		ServerName:      "",
+		SupportedProtos: []string{ALPNProto},
+	}); err == nil {
+		t.Fatal("GetCertificate must reject empty SNI during active TLS-ALPN-01 challenge")
+	}
+	emptyDialer := &tls.Dialer{
+		Config: &tls.Config{
+			ServerName:         "",
+			NextProtos:         []string{ALPNProto},
+			InsecureSkipVerify: true, //nolint:gosec // G402: testing server-side rejection of empty SNI
+		},
+	}
+	if conn, err := emptyDialer.DialContext(context.Background(), "tcp", alpnAddr); err == nil {
+		_ = conn.Close()
+		t.Fatal("TLS-ALPN-01 handshake must fail for empty SNI during active challenge")
+	}
+
+	// 4. RFC 8737 §3: client advertising acme-tls/1 alongside another ALPN protocol MUST NOT receive
+	// the ephemeral challenge certificate (fails when no normal cert is loaded, serves normal cert when loaded).
+	for _, protos := range [][]string{{ALPNProto, "http/1.1"}, {"http/1.1", ALPNProto}} {
+		if _, err := m.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:      "ns2.example.net",
+			SupportedProtos: protos,
+		}); err == nil {
+			t.Errorf("GetCertificate(%v) must not serve challenge cert without exclusive ALPN", protos)
+		}
+	}
+
+	// Load a normal HTTPS cert: multi-ALPN client gets the normal HTTPS cert (never the challenge cert).
+	normalCertPEM, normalKeyPEM := newPair(t, now.Add(24*time.Hour))
+	normalPair, err := tls.X509KeyPair(normalCertPEM, normalKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalPair.Leaf, err = x509.ParseCertificate(normalPair.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.current.Store(&normalPair)
+
+	multiDialer := &tls.Dialer{
+		Config: &tls.Config{
+			ServerName:         "ns2.example.net",
+			NextProtos:         []string{ALPNProto, "http/1.1"},
+			InsecureSkipVerify: true, //nolint:gosec // G402: inspecting served certificate directly in unit test
+		},
+	}
+	rawConn, err := multiDialer.DialContext(context.Background(), "tcp", alpnAddr)
+	if err != nil {
+		t.Fatalf("multi-ALPN dial with normal cert loaded failed: %v", err)
+	}
+	conn, ok := rawConn.(*tls.Conn)
+	if !ok {
+		_ = rawConn.Close()
+		t.Fatal("multi-ALPN dialer did not return *tls.Conn")
+	}
+	state := conn.ConnectionState()
+	_ = conn.Close()
+	if state.NegotiatedProtocol != "http/1.1" {
+		t.Fatalf("multi-ALPN negotiated %q, want http/1.1", state.NegotiatedProtocol)
+	}
+	for _, ext := range state.PeerCertificates[0].Extensions {
+		if ext.Id.Equal(oidACMEIdentifier) {
+			t.Fatal("multi-ALPN handshake unexpectedly received TLS-ALPN-01 challenge certificate")
+		}
+	}
+}
+
+func TestACMECheckRedirectAndURLValidation(t *testing.T) {
+	// Direct validateACMEURL checks for empty hostname, empty fragment '#', and query handling.
+	for _, raw := range []string{
+		"",
+		"https://:443/directory",
+		"https://acme.example.net/directory#",
+		"https://acme.example.net/directory#section",
+		"http://acme.example.net/directory",
+		"https://user:pass@acme.example.net/directory",
+	} {
+		if err := validateACMEURL(raw, true); err == nil {
+			t.Errorf("validateACMEURL(%q, true) should fail", raw)
+		}
+	}
+	if err := validateACMEURL("https://acme.example.net/directory?", false); err == nil {
+		t.Error("validateACMEURL with empty query '?' and allowQuery=false should fail")
+	}
+	if err := validateACMEURL("https://acme.example.net/directory?a=1", true); err != nil {
+		t.Errorf("validateACMEURL with allowQuery=true failed unexpectedly: %v", err)
+	}
+
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redir-http":
+			http.Redirect(w, r, "http://insecure.example.net/directory", http.StatusFound)
+		case "/redir-creds":
+			http.Redirect(w, r, "https://user:pass@acme.example.net/directory", http.StatusFound)
+		case "/redir-nohost":
+			http.Redirect(w, r, "https://:443/directory", http.StatusFound)
+		case "/redir-loop":
+			http.Redirect(w, r, srv.URL+"/redir-loop", http.StatusFound)
+		case "/redir-ok":
+			http.Redirect(w, r, srv.URL+"/directory-ok", http.StatusFound)
+		case "/directory-ok":
+			w.Header().Set("Content-Type", "application/json")
+			writeTestJSON(t, w, acmeDirectory{
+				NewNonce:   srv.URL + "/new-nonce",
+				NewAccount: srv.URL + "/new-account",
+				NewOrder:   srv.URL + "/new-order",
+			})
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, tc := range []struct {
+		path    string
+		wantSub string
+	}{
+		{"/redir-http", "must use https"},
+		{"/redir-creds", "user credentials"},
+		{"/redir-nohost", "include a host"},
+		{"/redir-loop", "10 redirects"},
+	} {
+		c := newACMEClient(srv.URL+tc.path, srv.Client(), time.Millisecond)
+		if _, err := c.fetchDirectory(context.Background()); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+			t.Errorf("fetchDirectory(%s): got %v, want substring %q", tc.path, err, tc.wantSub)
+		}
+	}
+
+	// Legitimate HTTPS redirect succeeds.
+	cOK := newACMEClient(srv.URL+"/redir-ok", srv.Client(), time.Millisecond)
+	if _, err := cOK.fetchDirectory(context.Background()); err != nil {
+		t.Fatalf("legitimate HTTPS redirect failed: %v", err)
+	}
+
+	// Nil request/URL defensive check.
+	if err := checkACMERedirect(nil, nil); err == nil {
+		t.Error("checkACMERedirect(nil) should fail")
 	}
 }

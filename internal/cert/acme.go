@@ -16,7 +16,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/netip"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -723,11 +722,11 @@ func (m *ACME) WrapHTTPHandler(next http.Handler) http.Handler {
 }
 
 // GetCertificate implements tls.Config.GetCertificate: when the TLS ClientHello
-// advertises the "acme-tls/1" ALPN protocol (RFC 8737), it serves the active
-// ephemeral challenge certificate for hello.ServerName; otherwise it serves the
-// current HTTPS certificate.
+// advertises exclusively the "acme-tls/1" ALPN protocol (RFC 8737 §3), it serves
+// the active ephemeral challenge certificate for hello.ServerName; otherwise it
+// serves the current HTTPS certificate.
 func (m *ACME) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	if hello != nil && slices.Contains(hello.SupportedProtos, ALPNProto) {
+	if hello != nil && len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == ALPNProto {
 		name := strings.TrimSuffix(strings.ToLower(hello.ServerName), ".")
 		m.chalMu.RLock()
 		chalCert := m.alpnCerts[name]

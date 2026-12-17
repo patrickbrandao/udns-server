@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
@@ -119,6 +120,36 @@ func TestZonesCreateDeleteConfirmAndVersions(t *testing.T) {
 	gone := x.callTool(tok, "get_zone", map[string]any{"zone": "mcp.example"})
 	if !gone.isError || gone.errCode != "not_found" {
 		t.Fatalf("deleted zone get_zone: got isError=%v code=%q", gone.isError, gone.errCode)
+	}
+
+	// delete_zone normalizes optional trailing dot in zone and confirm_zone.
+	for _, tc := range []struct {
+		name    string
+		zoneArg string
+		confirm string
+		wantOK  bool
+	}{
+		{"dot1.example", "dot1.example.", "dot1.example.", true},
+		{"dot2.example", "dot2.example.", "dot2.example", true},
+		{"dot3.example", "dot3.example", "dot3.example.", true},
+		{"dot4.example", "dot4.example.", "other.example.", false},
+	} {
+		z := x.addZone(tc.name)
+		res := x.callTool(tok, "delete_zone", map[string]any{
+			"zone":         tc.zoneArg,
+			"confirm_zone": tc.confirm,
+			"version":      z.Version.String(),
+		})
+		if tc.wantOK {
+			if res.isError || res.data["deleted"] != true || res.data["zone"] != tc.name {
+				t.Fatalf("delete_zone(%q, %q) failed: %s", tc.zoneArg, tc.confirm, res.text)
+			}
+		} else {
+			if !res.isError || res.errCode != "invalid_request" {
+				t.Fatalf("delete_zone(%q, %q): got isError=%v code=%q, want invalid_request",
+					tc.zoneArg, tc.confirm, res.isError, res.errCode)
+			}
+		}
 	}
 }
 
@@ -499,7 +530,91 @@ func TestPermissionRecheckInTransactionAndWritesStopped(t *testing.T) {
 		t.Fatalf("revoked editor write persisted despite transaction recheck: %s", checkLate.text)
 	}
 
-	// WritesStopped: writes fail with writes_stopped, reads and dry_run still succeed.
+	// Recheck in apply_changes dry_run (Preview): revoke editor permission right as store reaches Preview.
+	x.setPermission("ed", "example.com", auth.Editor)
+	x.store.setOnPreview(func() {
+		x.deletePermission("ed", "example.com")
+	})
+	revokedMidPreview := x.callTool(edTok, "apply_changes", map[string]any{
+		"zone":    "example.com",
+		"dry_run": true,
+		"changes": []map[string]any{
+			{"op": "put", "name": "drylate", "type": "A", "ttl": 300, "records": []string{"192.0.2.18"}, "version": nil},
+		},
+	})
+	if !revokedMidPreview.isError || (revokedMidPreview.errCode != "not_found" && revokedMidPreview.errCode != "forbidden") {
+		t.Fatalf("expected permission loss refusal in dry_run preview, got isError=%v code=%q text=%s",
+			revokedMidPreview.isError, revokedMidPreview.errCode, revokedMidPreview.text)
+	}
+
+	// Recheck in restore transaction: revoke editor permission right as store reaches Restore.
+	x.setPermission("ed", "example.com", auth.Editor)
+	rb := x.putRecord("example.com", "rest", "A", "192.0.2.21")
+	x.putRecord("example.com", "rest", "A", "192.0.2.22")
+	zInfo, _ := x.store.ZoneInfo(store.ZoneKey(mustName("example.com")))
+	x.store.setOnCommit(func() {
+		x.deletePermission("ed", "example.com")
+	})
+	revokedMidRestore := x.callTool(edTok, "restore", map[string]any{
+		"zone":    "example.com",
+		"scope":   "rrset",
+		"batch":   rb.String(),
+		"name":    "rest",
+		"type":    "A",
+		"value":   "after",
+		"version": zInfo.Newest.String(),
+	})
+	if !revokedMidRestore.isError || (revokedMidRestore.errCode != "not_found" && revokedMidRestore.errCode != "forbidden") {
+		t.Fatalf("expected permission loss refusal in restore transaction, got isError=%v code=%q text=%s",
+			revokedMidRestore.isError, revokedMidRestore.errCode, revokedMidRestore.text)
+	}
+	checkRest := x.callTool(adminTok, "list_records", map[string]any{"zone": "example.com", "name": "rest", "type": "A"})
+	if !strings.Contains(checkRest.text, "192.0.2.22") {
+		t.Fatalf("revoked editor restore mutated record: %s", checkRest.text)
+	}
+
+	// Recheck in create_zone transaction: demote admin account right as store reaches Commit.
+	x.addAccount("admin2", true)
+	admin2Tok, _, _ := x.createToken("admin2", auth.NewToken{
+		Name:  "admin2-tok",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+	x.store.setOnCommit(func() {
+		x.setAdministrator("admin2", false)
+	})
+	demotedCreate := x.callTool(admin2Tok, "create_zone", map[string]any{
+		"name":        "demoted-create.example",
+		"nameservers": []string{"ns1.example.net."},
+		"contact":     "hostmaster.example.net.",
+	})
+	if !demotedCreate.isError || demotedCreate.errCode != "forbidden" {
+		t.Fatalf("demoted admin create_zone: got isError=%v code=%q text=%s, want forbidden",
+			demotedCreate.isError, demotedCreate.errCode, demotedCreate.text)
+	}
+	if _, exists := x.store.ZoneInfo(store.ZoneKey(mustName("demoted-create.example"))); exists {
+		t.Fatal("demoted admin create_zone persisted despite transaction recheck")
+	}
+
+	// Recheck in delete_zone transaction: demote admin account right as store reaches Commit.
+	x.setAdministrator("admin2", true)
+	zDel := x.addZone("demoted-del.example")
+	x.store.setOnCommit(func() {
+		x.setAdministrator("admin2", false)
+	})
+	demotedDelete := x.callTool(admin2Tok, "delete_zone", map[string]any{
+		"zone":         "demoted-del.example",
+		"confirm_zone": "demoted-del.example",
+		"version":      zDel.Version.String(),
+	})
+	if !demotedDelete.isError || demotedDelete.errCode != "forbidden" {
+		t.Fatalf("demoted admin delete_zone: got isError=%v code=%q text=%s, want forbidden",
+			demotedDelete.isError, demotedDelete.errCode, demotedDelete.text)
+	}
+	if _, exists := x.store.ZoneInfo(store.ZoneKey(mustName("demoted-del.example"))); !exists {
+		t.Fatal("demoted admin delete_zone deleted zone despite transaction recheck")
+	}
+
+	// WritesStopped: write tools return HTTP 200 OK with MCP isError:true code:writes_stopped; reads and dry_run still succeed.
 	x.store.setWritesStopped(store.ErrWritesStopped)
 	defer x.store.setWritesStopped(nil)
 
@@ -509,16 +624,40 @@ func TestPermissionRecheckInTransactionAndWritesStopped(t *testing.T) {
 			{"op": "put", "name": "blocked", "type": "A", "ttl": 300, "records": []string{"192.0.2.9"}, "version": nil},
 		},
 	})
-	if !stoppedApply.isError || stoppedApply.errCode != "writes_stopped" {
-		t.Fatalf("WritesStopped apply_changes: got isError=%v code=%q", stoppedApply.isError, stoppedApply.errCode)
+	if stoppedApply.rpc.status != http.StatusOK || !stoppedApply.isError || stoppedApply.errCode != "writes_stopped" {
+		t.Fatalf("WritesStopped apply_changes: got status=%d isError=%v code=%q",
+			stoppedApply.rpc.status, stoppedApply.isError, stoppedApply.errCode)
 	}
 	stoppedCreate := x.callTool(adminTok, "create_zone", map[string]any{
 		"name":        "blocked.example",
 		"nameservers": []string{"ns1.example.net."},
 		"contact":     "hostmaster.example.net.",
 	})
-	if !stoppedCreate.isError || stoppedCreate.errCode != "writes_stopped" {
-		t.Fatalf("WritesStopped create_zone: got isError=%v code=%q", stoppedCreate.isError, stoppedCreate.errCode)
+	if stoppedCreate.rpc.status != http.StatusOK || !stoppedCreate.isError || stoppedCreate.errCode != "writes_stopped" {
+		t.Fatalf("WritesStopped create_zone: got status=%d isError=%v code=%q",
+			stoppedCreate.rpc.status, stoppedCreate.isError, stoppedCreate.errCode)
+	}
+	stoppedDelete := x.callTool(adminTok, "delete_zone", map[string]any{
+		"zone":         "demoted-del.example",
+		"confirm_zone": "demoted-del.example",
+		"version":      zDel.Version.String(),
+	})
+	if stoppedDelete.rpc.status != http.StatusOK || !stoppedDelete.isError || stoppedDelete.errCode != "writes_stopped" {
+		t.Fatalf("WritesStopped delete_zone: got status=%d isError=%v code=%q",
+			stoppedDelete.rpc.status, stoppedDelete.isError, stoppedDelete.errCode)
+	}
+	stoppedRestore := x.callTool(adminTok, "restore", map[string]any{
+		"zone":    "example.com",
+		"scope":   "rrset",
+		"batch":   rb.String(),
+		"name":    "rest",
+		"type":    "A",
+		"value":   "after",
+		"version": zInfo.Newest.String(),
+	})
+	if stoppedRestore.rpc.status != http.StatusOK || !stoppedRestore.isError || stoppedRestore.errCode != "writes_stopped" {
+		t.Fatalf("WritesStopped restore: got status=%d isError=%v code=%q",
+			stoppedRestore.rpc.status, stoppedRestore.isError, stoppedRestore.errCode)
 	}
 	readStillWorks := x.callTool(adminTok, "get_zone", map[string]any{"zone": "example.com"})
 	if readStillWorks.isError {
@@ -532,8 +671,149 @@ func TestPermissionRecheckInTransactionAndWritesStopped(t *testing.T) {
 		},
 	})
 	if dryStillWorks.isError {
-		t.Fatalf("WritesStopped broke dry_run: %s", dryStillWorks.text)
+		t.Fatalf("WritesStopped broke apply_changes dry_run: %s", dryStillWorks.text)
 	}
+	dryRestoreStillWorks := x.callTool(adminTok, "restore", map[string]any{
+		"zone":    "example.com",
+		"scope":   "rrset",
+		"batch":   rb.String(),
+		"name":    "rest",
+		"type":    "A",
+		"value":   "after",
+		"dry_run": true,
+	})
+	if dryRestoreStillWorks.isError {
+		t.Fatalf("WritesStopped broke restore dry_run: %s", dryRestoreStillWorks.text)
+	}
+}
+
+func TestHoldRechecksAccessAndRoleAfterWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x := newTester(t)
+
+		// Zone with pre-recreation history so Administrator vs Viewer role change is directly observable.
+		x.addZone("hold.example")
+		oldBatch := x.putRecord("hold.example", "pre", "A", "192.0.2.50")
+		x.deleteZoneDirect("hold.example")
+		x.addZone("hold.example")
+		x.putRecord("hold.example", "cur", "A", "192.0.2.51")
+
+		x.addAccount("viewer", false)
+		x.setPermission("viewer", "hold.example", auth.Viewer)
+		viewerTok, _, _ := x.createToken("viewer", auth.NewToken{
+			Name:  "viewer-hold",
+			Scope: auth.Scope{Role: auth.Viewer, AllZones: true},
+		})
+
+		x.addAccount("demoted", true)
+		demotedTok, _, _ := x.createToken("demoted", auth.NewToken{
+			Name:  "demoted-hold",
+			Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+		})
+
+		x.addAccount("editor", false)
+		x.setPermission("editor", "hold.example", auth.Editor)
+		editorTok, _, _ := x.createToken("editor", auth.NewToken{
+			Name:  "editor-hold",
+			Scope: auth.Scope{Role: auth.Editor, AllZones: true},
+		})
+
+		// Fill all maxLarge slots so subsequent large calls must block waiting on s.large.
+		for range maxLarge {
+			x.large <- struct{}{}
+		}
+		defer func() {
+			for len(x.large) > 0 {
+				<-x.large
+			}
+		}()
+
+		// 1. list_records waits on s.large; permission revoked during wait -> refused with not_found & slot freed.
+		resCh := make(chan parsedToolCall, 1)
+		go func() {
+			resCh <- x.callTool(viewerTok, "list_records", map[string]any{"zone": "hold.example"})
+		}()
+		synctest.Wait()
+		select {
+		case got := <-resCh:
+			t.Fatalf("list_records did not wait on s.large: %s", got.text)
+		default:
+		}
+		x.deletePermission("viewer", "hold.example")
+		<-x.large
+		gotList := <-resCh
+		if !gotList.isError || gotList.errCode != "not_found" {
+			t.Fatalf("list_records after permission loss during hold wait: got isError=%v code=%q text=%s, want not_found",
+				gotList.isError, gotList.errCode, gotList.text)
+		}
+		if len(x.large) != maxLarge-1 {
+			t.Fatalf("s.large slot leaked after list_records refusal: len=%d, want %d", len(x.large), maxLarge-1)
+		}
+		x.large <- struct{}{}
+
+		// 2. get_history waits on s.large as Administrator; demoted to Viewer during wait -> pre-recreation batch hidden!
+		go func() {
+			resCh <- x.callTool(demotedTok, "get_history", map[string]any{"zone": "hold.example"})
+		}()
+		synctest.Wait()
+		select {
+		case got := <-resCh:
+			t.Fatalf("get_history did not wait on s.large: %s", got.text)
+		default:
+		}
+		x.setAdministrator("demoted", false)
+		x.setPermission("demoted", "hold.example", auth.Viewer)
+		<-x.large
+		gotHist := <-resCh
+		if gotHist.isError {
+			t.Fatalf("get_history after demotion to viewer failed unexpectedly: %s", gotHist.text)
+		}
+		if strings.Contains(gotHist.text, oldBatch.String()) {
+			t.Fatalf("get_history leaked pre-recreation history using stale Administrator role after hold wait: %s", gotHist.text)
+		}
+		if len(x.large) != maxLarge-1 {
+			t.Fatalf("s.large slot count after get_history: len=%d, want %d", len(x.large), maxLarge-1)
+		}
+		x.large <- struct{}{}
+
+		// 3. get_history waits on s.large; permission completely revoked during wait -> refused with not_found.
+		go func() {
+			resCh <- x.callTool(demotedTok, "get_history", map[string]any{"zone": "hold.example"})
+		}()
+		synctest.Wait()
+		x.deletePermission("demoted", "hold.example")
+		<-x.large
+		gotHistGone := <-resCh
+		if !gotHistGone.isError || gotHistGone.errCode != "not_found" {
+			t.Fatalf("get_history after permission loss during hold wait: got isError=%v code=%q text=%s, want not_found",
+				gotHistGone.isError, gotHistGone.errCode, gotHistGone.text)
+		}
+		if len(x.large) != maxLarge-1 {
+			t.Fatalf("s.large slot leaked after get_history refusal: len=%d, want %d", len(x.large), maxLarge-1)
+		}
+		x.large <- struct{}{}
+
+		// 4. apply_changes waits on s.large; editor downgraded to viewer during wait -> refused with forbidden.
+		go func() {
+			resCh <- x.callTool(editorTok, "apply_changes", map[string]any{
+				"zone": "hold.example",
+				"changes": []map[string]any{
+					{"op": "put", "name": "blocked", "type": "A", "ttl": 300, "records": []string{"192.0.2.52"}, "version": nil},
+				},
+			})
+		}()
+		synctest.Wait()
+		x.updatePermission("editor", "hold.example", auth.Viewer)
+		<-x.large
+		gotApply := <-resCh
+		if !gotApply.isError || gotApply.errCode != "forbidden" {
+			t.Fatalf("apply_changes after role downgrade during hold wait: got isError=%v code=%q text=%s, want forbidden",
+				gotApply.isError, gotApply.errCode, gotApply.text)
+		}
+		if len(x.large) != maxLarge-1 {
+			t.Fatalf("s.large slot leaked after apply_changes refusal: len=%d, want %d", len(x.large), maxLarge-1)
+		}
+	})
 }
 
 func TestPaginationAndConcurrentCallsRace(t *testing.T) {

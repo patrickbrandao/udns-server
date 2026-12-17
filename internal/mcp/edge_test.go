@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -308,9 +309,10 @@ func TestDNSSECViewsAndStorageProblems(t *testing.T) {
 	free()
 
 	// Fill all maxLarge slots and verify hold respects canceled context.
+	zone := mustName("example.com")
 	frees := make([]func(), maxLarge)
 	for i := range maxLarge {
-		f, err := x.hold(t.Context())
+		_, _, f, err := x.hold(&request{Context: t.Context()}, "example.com", auth.Viewer, zone, auth.Viewer)
 		if err != nil {
 			t.Fatalf("hold %d failed: %v", i, err)
 		}
@@ -318,7 +320,7 @@ func TestDNSSECViewsAndStorageProblems(t *testing.T) {
 	}
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := x.hold(canceled); !errors.Is(err, context.Canceled) {
+	if _, _, _, err := x.hold(&request{Context: canceled}, "example.com", auth.Viewer, zone, auth.Viewer); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled from hold, got %v", err)
 	}
 	for _, f := range frees {
@@ -343,6 +345,26 @@ func TestDNSSECViewsAndStorageProblems(t *testing.T) {
 	if !ioFail.isError || ioFail.errCode != "storage_unavailable" {
 		t.Fatalf("store ErrIO: got isError=%v code=%q", ioFail.isError, ioFail.errCode)
 	}
+	// Verify allowedTools does not swallow revocation/system errors from Check(ManageServer),
+	// even when there are zero zones in the store.
+	empty := newTester(t)
+	revVal, revID, revVer := empty.createToken("admin", auth.NewToken{
+		Name:  "revoked-during-list",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+	caller, err := empty.Auth.Token(t.Context(), config.NewSecret(revVal), store.SourceMCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := caller.Identity(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty.deleteToken("admin", revID, revVer)
+	if _, err := empty.allowedTools(&request{Context: t.Context(), caller: caller, identity: identity}); !errors.Is(err, auth.ErrUnauthenticated) {
+		t.Fatalf("allowedTools after token revocation: got %v, want auth.ErrUnauthenticated", err)
+	}
+
 	// Ensure json.RawMessage check doesn't complain.
 	var raw json.RawMessage
 	_ = raw

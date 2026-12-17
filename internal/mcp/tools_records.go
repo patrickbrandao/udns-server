@@ -257,7 +257,7 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 		return nil, err
 	}
 
-	zone, _, err := s.findZone(r, rawZone, auth.Viewer)
+	zone, role, err := s.findZone(r, rawZone, auth.Viewer)
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +297,8 @@ func (s *Server) toolListRecords(r *request, args jsontext.Value) (any, error) {
 		}
 	}
 
-	free, err := s.hold(r)
+	var free func()
+	zone, _, free, err = s.hold(r, rawZone, auth.Viewer, zone, role)
 	if err != nil {
 		return nil, err
 	}
@@ -419,12 +420,13 @@ func (s *Server) toolApplyChanges(r *request, args jsontext.Value) (any, error) 
 	if rawZone == "" && len(f.findings) > 0 {
 		return nil, f.done()
 	}
-	zone, _, err := s.findZone(r, rawZone, auth.Editor)
+	zone, role, err := s.findZone(r, rawZone, auth.Editor)
 	if err != nil {
 		return nil, err
 	}
 
-	free, err := s.hold(r)
+	var free func()
+	zone, _, free, err = s.hold(r, rawZone, auth.Editor, zone, role)
 	if err != nil {
 		return nil, err
 	}

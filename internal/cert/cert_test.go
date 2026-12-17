@@ -261,3 +261,115 @@ func TestFileZeroValueDefensive(t *testing.T) {
 	// TriggerReload on nil channel must be a no-op.
 	f.TriggerReload()
 }
+
+func TestFileReloadFailureRecoverySameMtimeAndWatch(t *testing.T) {
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	first := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	cert1, key1 := newPair(t, first)
+	write(t, certFile, cert1)
+	write(t, keyFile, key1)
+
+	oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(certFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(keyFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := Load(certFile, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prime fast-path stat cache.
+	if changed, err := f.Check(); changed || err != nil {
+		t.Fatalf("initial Check: changed=%v err=%v", changed, err)
+	}
+
+	// 1. Direct Reload() fails on corrupted file -> RenewalFailing becomes true.
+	write(t, certFile, []byte("corrupted pem"))
+	if _, err := f.Reload(); err == nil {
+		t.Fatal("expected Reload error on corrupted cert")
+	}
+	if st := f.Status(); !st.RenewalFailing || st.LastError == "" {
+		t.Fatalf("expected RenewalFailing=true after failed Reload, got %+v", st)
+	}
+
+	// Restore exact original cert with identical mtime and size: Check() must NOT take the fast path
+	// and must clear RenewalFailing cleanly.
+	write(t, certFile, cert1)
+	if err := os.Chtimes(certFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := f.Check(); changed || err != nil {
+		t.Fatalf("Check after same-mtime restore: changed=%v err=%v", changed, err)
+	}
+	if st := f.Status(); st.RenewalFailing || st.LastError != "" || !st.NotAfter.Equal(first) {
+		t.Fatalf("Check stayed stuck in RenewalFailing after same-mtime restore: %+v", st)
+	}
+
+	// 2. Watch() recovery after same-cert restore (with same mtime) must emit log and onEvent(false, nil).
+	var logBuf bytes.Buffer
+	logger, err := ulog.New(ulog.Options{
+		Server:  "ns1.example.net",
+		Level:   ulog.LevelInfo,
+		Service: []ulog.Destination{ulog.DestStdout},
+		Stdout:  &logBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = logger.Shutdown(context.Background()) }()
+	f.SetLogger(logger)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	type watchEvt struct {
+		changed bool
+		err     error
+	}
+	events := make(chan watchEvt, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.Watch(ctx, 15*time.Millisecond, func(changed bool, err error) {
+			events <- watchEvt{changed: changed, err: err}
+		})
+	}()
+
+	// Fail via direct Reload() first, then restore original cert with same old mtime and trigger Watch().
+	write(t, certFile, []byte("corrupted pem 2"))
+	if _, err := f.Reload(); err == nil {
+		t.Fatal("expected Reload error")
+	}
+	write(t, certFile, cert1)
+	if err := os.Chtimes(certFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	f.TriggerReload()
+
+	select {
+	case ev := <-events:
+		if ev.changed || ev.err != nil {
+			t.Fatalf("expected recovery event (changed=false, err=nil), got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Watch did not fire recovery callback after Reload failure + same-mtime restore")
+	}
+	if st := f.Status(); st.RenewalFailing || st.LastError != "" {
+		t.Fatalf("expected healthy status after Watch recovery, got %+v", st)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Watch did not stop on cancel")
+	}
+	_ = logger.Shutdown(context.Background())
+	if !strings.Contains(logBuf.String(), "certificate file reload recovered") {
+		t.Errorf("expected recovery log entry, got:\n%s", logBuf.String())
+	}
+}

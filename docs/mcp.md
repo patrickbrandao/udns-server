@@ -21,7 +21,7 @@ The MCP endpoint accepts **only API tokens** via `Authorization: Bearer <token>`
 - Web session cookies (`__Host-udns-session`) and HTTP `Basic` / password credentials are always refused (`403 credential_not_accepted`).
 - Requests over unencrypted HTTP are refused (`403 insecure_connection`) before inspecting credentials, except from loopback without proxy forwarding headers or through a trusted proxy listed in `http.trusted_proxies` that reports `X-Forwarded-Proto: https`.
 - Permissions are checked when the request arrives and re-checked inside the storage write transaction right before committing.
-- If the server is still waiting for its first group synchronization copy, authenticated calls return `503 not_ready`. If database writes are stopped after a disk commit error, write tools return `503 writes_stopped` while read tools and `dry_run` continue working.
+- If the server is still waiting for its first group synchronization copy, authenticated calls return HTTP `503` with `not_ready`. If database writes are stopped after a disk commit error, write tools return HTTP `200 OK` with an MCP tool error result (`isError: true`, `code: "writes_stopped"`), while read tools and `dry_run` continue working.
 
 ## Tool catalog and dynamic visibility
 

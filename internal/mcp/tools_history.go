@@ -176,7 +176,8 @@ func (s *Server) toolGetHistory(r *request, args jsontext.Value) (any, error) {
 		}
 	}
 
-	free, err := s.hold(r)
+	var free func()
+	zone, role, free, err = s.hold(r, rawZone, auth.Viewer, zone, role)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +319,8 @@ func (s *Server) toolRestore(r *request, args jsontext.Value) (any, error) {
 		}
 	}
 
-	free, err := s.hold(r)
+	var free func()
+	zone, role, free, err = s.hold(r, rawZone, auth.Editor, zone, role)
 	if err != nil {
 		return nil, err
 	}

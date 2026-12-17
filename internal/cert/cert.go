@@ -123,7 +123,18 @@ func (f *File) now() time.Time {
 func (f *File) Reload() (changed bool, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.reload()
+	changed, err = f.reload()
+	if err == nil {
+		f.lastErrorText = ""
+	} else {
+		f.lastErrorText = err.Error()
+	}
+	return changed, err
+}
+
+func (f *File) isFailing() bool {
+	st := f.status.Load()
+	return st != nil && st.RenewalFailing
 }
 
 func (f *File) reload() (changed bool, err error) {
@@ -132,10 +143,11 @@ func (f *File) reload() (changed bool, err error) {
 	certInfo, certStatErr := os.Stat(f.cert)
 	keyInfo, keyStatErr := os.Stat(f.key)
 
-	// Fast path: when paths, mtime and size are unchanged and mtimes are past the
-	// 1-second filesystem timestamp granularity window, avoid rereading the files.
+	// Fast path: when paths, mtime and size are unchanged, no prior reload error is
+	// pending recovery, and mtimes are past the 1-second filesystem timestamp
+	// granularity window, avoid rereading the files.
 	if certStatErr == nil && keyStatErr == nil &&
-		f.current.Load() != nil && f.lastErrorText == "" &&
+		f.current.Load() != nil && f.lastErrorText == "" && !f.isFailing() &&
 		f.cert == f.loadedCert && f.key == f.loadedKey &&
 		certInfo.ModTime().Equal(f.certMod) && certInfo.Size() == f.certSize &&
 		keyInfo.ModTime().Equal(f.keyMod) && keyInfo.Size() == f.keySize &&
@@ -223,24 +235,30 @@ func (f *File) recordError(attempt time.Time, err error) {
 // Check is Reload for periodic callers: a repeating error is returned only once
 // until the error message changes or a reload succeeds.
 func (f *File) Check() (changed bool, err error) {
+	changed, _, err = f.check()
+	return changed, err
+}
+
+func (f *File) check() (changed, recovered bool, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	wasFailing := f.isFailing()
 	changed, err = f.reload()
 	if err == nil {
 		f.lastErrorText = ""
-		return changed, nil
+		return changed, wasFailing, nil
 	}
 	if text := err.Error(); text != f.lastErrorText {
 		f.lastErrorText = text
-		return false, err
+		return false, false, err
 	}
-	return false, nil
+	return false, false, nil
 }
 
 // Watch periodically checks the certificate and key files for changes and reloads
 // them automatically without restarting (specs/003). If onEvent is non-nil, it is
-// called whenever the certificate changes or a new error occurs. Watch blocks until
-// ctx is canceled.
+// called whenever the certificate changes, a new error occurs, or a reload recovers
+// from a previous error. Watch blocks until ctx is canceled.
 func (f *File) Watch(ctx context.Context, interval time.Duration, onEvent func(changed bool, err error)) {
 	if interval <= 0 {
 		interval = defaultWatchInterval
@@ -255,8 +273,8 @@ func (f *File) Watch(ctx context.Context, interval time.Duration, onEvent func(c
 		case <-f.trigger:
 		case <-ticker.C:
 		}
-		changed, err := f.Check()
-		if !changed && err == nil {
+		changed, recovered, err := f.check()
+		if !changed && !recovered && err == nil {
 			continue
 		}
 		f.mu.Lock()
@@ -268,6 +286,8 @@ func (f *File) Watch(ctx context.Context, interval time.Duration, onEvent func(c
 		}
 		if changed && logger != nil {
 			logger.Info("certificate file reloaded", ulog.Time("not_after", f.Expires()))
+		} else if recovered && logger != nil {
+			logger.Info("certificate file reload recovered", ulog.Time("not_after", f.Expires()))
 		}
 		if onEvent != nil {
 			onEvent(changed, err)

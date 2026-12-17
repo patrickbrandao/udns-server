@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json/jsontext"
+	"errors"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
 )
@@ -350,7 +351,15 @@ func toolByName(name string) (toolSpec, bool) {
 // allowedTools returns only the tools the authenticated token is permitted to invoke (specs/012:22).
 // It inspects only auth roles and zone names; record data is never consulted (specs/012:51).
 func (s *Server) allowedTools(r *request) ([]Tool, error) {
-	globalAdmin := r.caller.Check(r, auth.Request{Action: auth.ManageServer}) == nil
+	globalAdmin := false
+	err := r.caller.Check(r, auth.Request{Action: auth.ManageServer})
+	switch {
+	case err == nil:
+		globalAdmin = true
+	case errors.Is(err, auth.ErrForbidden):
+	default:
+		return nil, err
+	}
 
 	var maxRole auth.Role
 	if globalAdmin {

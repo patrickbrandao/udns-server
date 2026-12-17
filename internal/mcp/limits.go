@@ -2,12 +2,14 @@ package mcp
 
 import (
 	"container/list"
-	"context"
 	"crypto/sha256"
 	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/dns"
 )
 
 const (
@@ -117,17 +119,27 @@ func (b *budget) take(n int64) func() {
 	return func() { b.used.Add(-n) }
 }
 
-func (s *Server) hold(ctx context.Context) (func(), error) {
+// hold waits for a slot among large requests. If waiting was required, it re-checks
+// the caller's access and current role on rawZone so a revocation, role downgrade,
+// or zone recreation during the wait is caught before proceeding.
+func (s *Server) hold(r *request, rawZone string, minRole auth.Role, zone dns.Name, role auth.Role) (dns.Name, auth.Role, func(), error) {
 	free := func() { <-s.large }
 	select {
 	case s.large <- struct{}{}:
-		return free, nil
+		return zone, role, free, nil
 	default:
 	}
 	select {
 	case s.large <- struct{}{}:
-		return free, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-r.Done():
+		return dns.Name{}, "", nil, r.Err()
 	}
+	// Waiting may have taken long: the caller may have lost the zone, had their role
+	// changed, or another zone may now have its name.
+	zone, role, err := s.findZone(r, rawZone, minRole)
+	if err != nil {
+		free()
+		return dns.Name{}, "", nil, err
+	}
+	return zone, role, free, nil
 }

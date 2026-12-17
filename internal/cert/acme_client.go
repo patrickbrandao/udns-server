@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -173,9 +174,7 @@ func signJWS(key *ecdsa.PrivateKey, kid, nonce, reqURL string, payload []byte) (
 	if err != nil {
 		return nil, fmt.Errorf("cert: sign JWS: %w", err)
 	}
-	var sig [64]byte
-	r.FillBytes(sig[:32])
-	s.FillBytes(sig[32:])
+	sig := formatES256Signature(r, s)
 
 	body := jwsBody{
 		Protected: protectedB64,
@@ -183,6 +182,15 @@ func signJWS(key *ecdsa.PrivateKey, kid, nonce, reqURL string, payload []byte) (
 		Signature: base64.RawURLEncoding.EncodeToString(sig[:]),
 	}
 	return json.Marshal(body)
+}
+
+// formatES256Signature encodes an ECDSA P-256 (r, s) signature as fixed-width
+// 64-byte big-endian r || s with leading zero-padding (RFC 7515 / RFC 7518 §3.4).
+func formatES256Signature(r, s *big.Int) [64]byte {
+	var sig [64]byte
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return sig
 }
 
 type acmeClient struct {
@@ -201,7 +209,14 @@ func newACMEClient(directoryURL string, httpClient *http.Client, pollInterval ti
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 			},
+			CheckRedirect: checkACMERedirect,
 		}
+	} else {
+		clientCopy := *httpClient
+		if clientCopy.CheckRedirect == nil {
+			clientCopy.CheckRedirect = checkACMERedirect
+		}
+		httpClient = &clientCopy
 	}
 	if pollInterval <= 0 {
 		pollInterval = defaultPollInterval
@@ -211,6 +226,19 @@ func newACMEClient(directoryURL string, httpClient *http.Client, pollInterval ti
 		httpClient:   httpClient,
 		pollInterval: pollInterval,
 	}
+}
+
+func checkACMERedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("cert: stopped after 10 redirects")
+	}
+	if req == nil || req.URL == nil {
+		return errors.New("cert: invalid redirect URL")
+	}
+	if err := validateACMEURL(req.URL.String(), true); err != nil {
+		return fmt.Errorf("cert: refused redirect: %w", err)
+	}
+	return nil
 }
 
 func (c *acmeClient) popNonce() string {
@@ -241,6 +269,9 @@ func validateACMEURL(raw string, allowQuery bool) error {
 	if raw == "" {
 		return errors.New("URL is empty")
 	}
+	if strings.Contains(raw, "#") {
+		return errors.New("ACME URL must not include a fragment")
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return errors.New("invalid URL")
@@ -248,7 +279,7 @@ func validateACMEURL(raw string, allowQuery bool) error {
 	if u.Scheme != "https" {
 		return errors.New("ACME URL must use https")
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" {
 		return errors.New("ACME URL must include a host")
 	}
 	if u.User != nil {

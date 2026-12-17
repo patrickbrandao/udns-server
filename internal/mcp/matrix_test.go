@@ -406,6 +406,30 @@ func TestRoleMatrix(t *testing.T) {
 			t.Fatalf("mixed batch partially wrote _acme-challenge.atomic: %s", checkAtomic.text)
 		}
 
+		// Out-of-scope target combined with a form validation error in the same batch must still
+		// refuse with credential_not_accepted instead of returning form validation details.
+		mixedFormAndScope := x.callTool(acmeEditorTok, "apply_changes", map[string]any{
+			"zone": "example.com",
+			"changes": []map[string]any{
+				{"op": "put", "name": "_acme-challenge.badform", "type": "TXT", "ttl": "not-an-int", "records": []string{}, "version": nil},
+				{"op": "put", "name": "out-of-scope", "type": "A", "ttl": 60, "records": []string{"not-an-ip"}, "version": nil},
+			},
+		})
+		if !mixedFormAndScope.isError || mixedFormAndScope.errCode != "credential_not_accepted" {
+			t.Fatalf("acme out-of-scope + form error batch: got isError=%v code=%q text=%s, want credential_not_accepted",
+				mixedFormAndScope.isError, mixedFormAndScope.errCode, mixedFormAndScope.text)
+		}
+		badTargetWithFormErr := x.callTool(acmeEditorTok, "apply_changes", map[string]any{
+			"zone": "example.com",
+			"changes": []map[string]any{
+				{"op": "put", "name": "out-of-scope", "type": "A", "ttl": "bad", "records": []string{"not-an-ip"}, "version": nil},
+			},
+		})
+		if !badTargetWithFormErr.isError || badTargetWithFormErr.errCode != "credential_not_accepted" {
+			t.Fatalf("acme out-of-scope with own form error: got isError=%v code=%q text=%s, want credential_not_accepted",
+				badTargetWithFormErr.isError, badTargetWithFormErr.errCode, badTargetWithFormErr.text)
+		}
+
 		// ACMEName restriction: token restricted to sub.example.com cannot touch _acme-challenge at apex or other sub.
 		subACMETok, _, _ := x.createToken("editor", auth.NewToken{
 			Name: "acme-sub-only",
