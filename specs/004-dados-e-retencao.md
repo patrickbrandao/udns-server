@@ -22,6 +22,8 @@ Não têm prazo; só saem por ação de um usuário.
 | Chaves DNSSEC em uso e estado do DNSSEC da zona | sim |
 | Lista de servidores do grupo | sim |
 | Configuração local e chave mestra | não |
+| Conta e certificado ACME do próprio servidor (`acme/`) | não |
+| Estado local de registro de consultas e modo debug (`until`), no banco | não |
 | Identidade do próprio servidor, identidade do grupo, marca de primeira cópia concluída e verificador da chave mestra, no banco | não |
 | Última versão vista e, por servidor de origem, até qual lote foi recebido | não |
 

@@ -428,6 +428,10 @@ Valem em conjunto, cada uma com a data e a tarefa em que surgiu:
   imagem final e etapa `licenses` em `make check` (com `make licenses-write` para regenerar). Os avisos são gerados automaticamente a partir do que entra de fato no
   binário (`linux/amd64` e `linux/arm64`), incluindo pacotes Go, biblioteca padrão, pacotes da interface em `web/dist`, lista de senhas sob MIT e `nfc.LICENSE.txt`;
   dependência sem licença conhecida ou incompatível com Apache 2.0 reprova na verificação.
+- **Padrões da F4 — ACME do servidor, MCP e Backup (2026-12-17, tarefas 173–176):**
+  - Emissor público padrão para `https.acme.directory` quando omitido (`specs/016:47`): Let's Encrypt v2 produção (`https://acme-v02.api.letsencrypt.org/directory`). A conta e o certificado ACME ficam sob `<data_dir>/acme/` com permissão `0600` (`0700` na pasta).
+  - Versão do protocolo MCP (`specs/012:20`): Streamable HTTP JSON-RPC 2.0 em `/mcp`, protocolo `2025-03-26` (aceitando negociação com `2024-11-05`). Requer `Authorization: Bearer <token>` sob as mesmas regras de transporte seguro da API (`specs/003`), recusando cookies de sessão web. `delete_zone` declara `destructiveHint: true` e exige `confirm_zone` igual ao nome da zona.
+  - Formato do backup (`specs/015`): cabeçalho fixo com magic, versão de formato (1), versão de schema SQLite e nonce aleatório, seguido de payload gzip contendo snapshot consistente (zonas, registros, contas, permissões, tokens, DNSSEC com chave privada, TSIG, histórico, reservas, servidores — sem sessões nem registros de acesso) cifrado autenticado com AES-256-GCM usando `backup.key` (32 bytes) e o cabeçalho como AAD. Cliente S3 usa AWS Signature Version 4 implementado sobre `net/http` e `crypto/*` sem SDK externo (`D-0024`).
 
 ## Motivo
 
