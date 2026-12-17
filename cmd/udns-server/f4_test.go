@@ -1645,57 +1645,9 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 	defer func() { _ = st2.Close() }()
 	must(t, st1.MarkFirstCopyDone(ctx))
 
-	var lc net.ListenConfig
-	ln1, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-	must(t, err)
-	ln2, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-	must(t, err)
-
-	logger, err := ulog.New(ulog.Options{Server: "ns1.test", Service: []ulog.Destination{ulog.DestStdout}, Stdout: io.Discard})
-	must(t, err)
-	defer func() { _ = logger.Shutdown(ctx) }()
-
-	eng1, err := usync.New(usync.Options{
-		Store:       st1,
-		Logger:      logger,
-		ServerName:  "ns1.test",
-		Software:    "0.1.0",
-		Listen:      ln1.Addr().String(),
-		Listener:    ln1,
-		Peers:       []string{ln2.Addr().String(), "127.0.0.1:1"},
-		NewGroup:    true,
-		GroupSecret: []byte(fixtureGroup),
-	})
-	must(t, err)
-	eng2, err := usync.New(usync.Options{
-		Store:       st2,
-		Logger:      logger,
-		ServerName:  "ns2.test",
-		Software:    "0.1.0",
-		Listen:      ln2.Addr().String(),
-		Listener:    ln2,
-		Peers:       []string{ln1.Addr().String()},
-		GroupSecret: []byte(fixtureGroup),
-	})
-	must(t, err)
-	must(t, eng1.Start(ctx))
-	defer func() { _ = eng1.Stop(context.Background()) }()
-	must(t, eng2.Start(ctx))
-	defer func() { _ = eng2.Stop(context.Background()) }()
-
-	// Wait until eng1 sees st2 as connected and synchronized with zero pending batches.
-	peer2ID := st2.ServerID()
-	waitFor(t, startTimeout, "eng1 peer synchronization", func() bool {
-		for _, p := range eng1.Peers() {
-			if p.ID == peer2ID.String() && p.Connected && p.PendingBatches == 0 && p.State == usync.StateSynchronized {
-				return true
-			}
-		}
-		return false
-	})
-
 	// Create a batch with a private part in an isolated third store, strip Private via Batch(),
-	// and apply it to st1 so st1.MissingPrivate returns that version.
+	// and apply it to st1 before starting sync so eng1 starts with the updated local summary
+	// and st1.MissingPrivate contains privRes.Version once eng1 and eng2 synchronize.
 	st3, err := store.Open(ctx, t.TempDir())
 	must(t, err)
 	defer func() { _ = st3.Close() }()
@@ -1720,6 +1672,69 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 	_, err = st1.Apply(ctx, b)
 	must(t, err)
 
+	var lc net.ListenConfig
+	ln1, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	must(t, err)
+	ln2, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	must(t, err)
+
+	logger, err := ulog.New(ulog.Options{Server: "ns1.test", Service: []ulog.Destination{ulog.DestStdout}, Stdout: io.Discard})
+	must(t, err)
+	defer func() { _ = logger.Shutdown(ctx) }()
+
+	eng1, err := usync.New(usync.Options{
+		Store:        st1,
+		Logger:       logger,
+		ServerName:   "ns1.test",
+		Software:     "0.1.0",
+		Listen:       ln1.Addr().String(),
+		Listener:     ln1,
+		Peers:        []string{ln2.Addr().String(), "127.0.0.1:1"},
+		NewGroup:     true,
+		GroupSecret:  []byte(fixtureGroup),
+		PingInterval: 100 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+	})
+	must(t, err)
+	eng2, err := usync.New(usync.Options{
+		Store:        st2,
+		Logger:       logger,
+		ServerName:   "ns2.test",
+		Software:     "0.1.0",
+		Listen:       ln2.Addr().String(),
+		Listener:     ln2,
+		Peers:        []string{ln1.Addr().String()},
+		GroupSecret:  []byte(fixtureGroup),
+		PingInterval: 100 * time.Millisecond,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+	})
+	must(t, err)
+	must(t, eng1.Start(ctx))
+	defer func() { _ = eng1.Stop(context.Background()) }()
+	must(t, eng2.Start(ctx))
+	defer func() { _ = eng2.Stop(context.Background()) }()
+
+	// Wait until eng1 and eng2 have converged on all batches (including the private-omitted batch from st3).
+	st3ID := st3.ServerID()
+	peer2ID := st2.ServerID()
+	waitFor(t, startTimeout, "eng1 peer synchronization", func() bool {
+		have2, err := st2.Received(ctx)
+		if err != nil || have2[st3ID] < b.Seq {
+			return false
+		}
+		if eng2.Status().State != usync.StateSynchronized {
+			return false
+		}
+		for _, p := range eng1.Peers() {
+			if p.ID == peer2ID.String() && p.Connected && p.PendingBatches == 0 && p.State == usync.StateSynchronized {
+				return true
+			}
+		}
+		return false
+	})
+
 	cfg := &config.Config{
 		Retention: config.Retention{
 			History: 90 * 24 * time.Hour,
@@ -1739,6 +1754,21 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 	}
 	if _, ok := opts.ProtectedBatches[privRes.Version]; !ok {
 		t.Errorf("retentionOptions ProtectedBatches missing %s: %+v", privRes.Version, opts.ProtectedBatches)
+	}
+
+	// Stopping eng2 marks peer2ID as disconnected; retentionOptions must exclude it from PeerConfirmed.
+	must(t, eng2.Stop(ctx))
+	waitFor(t, startTimeout, "eng1 peer disconnection", func() bool {
+		for _, p := range eng1.Peers() {
+			if p.ID == peer2ID.String() && !p.Connected {
+				return true
+			}
+		}
+		return false
+	})
+	optsDisconnected := s.retentionOptions(ctx)
+	if len(optsDisconnected.PeerConfirmed) != 0 {
+		t.Errorf("retentionOptions PeerConfirmed after peer stop = %+v, want empty (disconnected peer must be excluded)", optsDisconnected.PeerConfirmed)
 	}
 
 	// Nil database branch returns configured durations without error.
