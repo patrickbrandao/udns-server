@@ -204,8 +204,8 @@ func (a *API) ServeHTTP(w http.ResponseWriter, h *http.Request) {
 	if !quiet {
 		a.record(r, status, p, took)
 		a.recordAccess(ctx, r, status)
+		a.recordDebug(ctx, r, status, w.Header(), data, took)
 	}
-	a.recordDebug(ctx, r, status, w.Header(), data, took)
 }
 
 // protect runs serve, and turns a panic into an error: one defect does not end the process.

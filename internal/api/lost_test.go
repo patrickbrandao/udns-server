@@ -143,10 +143,21 @@ func TestPermissionInTheTurn(t *testing.T) {
 					}
 					c := samples[o.ID](x, who, 1)
 					c.method, c.session, c.token, c.path = o.Method, who.session, who.token, c.path+query
+					var switchName store.SwitchName
+					switch o.ID {
+					case "setQueryLog":
+						switchName = store.SwitchQueryLog
+					case "setDebug":
+						switchName = store.SwitchDebug
+					}
 					var before map[store.ServerID]uint64
+					var beforeSwitch store.SwitchState
 					x.store.onCommit = func() {
 						l.lose(x, &who)
 						before = must[map[store.ServerID]uint64](t)(x.store.Store.Received(t.Context()))
+						if switchName != "" {
+							beforeSwitch = must[store.SwitchState](t)(x.store.Store.GetSwitch(t.Context(), switchName))
+						}
 					}
 					got := x.do(c)
 					if got.code() != want {
@@ -158,6 +169,12 @@ func TestPermissionInTheTurn(t *testing.T) {
 					if after := must[map[store.ServerID]uint64](t)(x.store.Store.Received(t.Context())); !maps.Equal(before, after) {
 						t.Errorf("something was written: %v, then %v", before, after)
 					}
+					if switchName != "" {
+						afterSwitch := must[store.SwitchState](t)(x.store.Store.GetSwitch(t.Context(), switchName))
+						if !sameSwitchState(beforeSwitch, afterSwitch) {
+							t.Errorf("switch %s changed: %+v, then %+v", switchName, beforeSwitch, afterSwitch)
+						}
+					}
 				})
 			}
 		}
@@ -168,6 +185,17 @@ func TestPermissionInTheTurn(t *testing.T) {
 	if written < 15 {
 		t.Errorf("only %d operations that write", written)
 	}
+}
+
+// sameSwitchState reports whether two local switch states are identical.
+func sameSwitchState(a, b store.SwitchState) bool {
+	if a.Name != b.Name || a.Enabled != b.Enabled || a.Version != b.Version {
+		return false
+	}
+	if (a.Until == nil) != (b.Until == nil) {
+		return false
+	}
+	return a.Until == nil || a.Until.Equal(*b.Until)
 }
 
 // An administrator who becomes an editor while a restoration waits does not get what only an administrator sees: the records of

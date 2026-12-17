@@ -190,6 +190,7 @@ func (a *API) setZoneQueryLog(r *request) (reply, error) {
 			QueryLogEnabled: enabled,
 			QueryLogUntil:   until,
 		}
+		return reply{body: viewZone(z, r.role, nil), version: z.Version}, nil
 	}
 	view, err := a.zoneOf(r, z, r.role)
 	return reply{body: view, version: z.Version}, err

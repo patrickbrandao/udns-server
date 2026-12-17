@@ -66,8 +66,9 @@ type failingStore struct {
 	onDetails func()
 	// histories and batches count the calls of History, and the batches that came.
 	histories, batches int
-	// reads counts the calls that a request on a zone makes; commits counts writes to the database.
-	reads, commits atomic.Int64
+	// reads counts the calls that a request on a zone makes; commits counts writes to the database;
+	// getSwitches counts GetSwitch calls.
+	reads, commits, getSwitches atomic.Int64
 }
 
 func (s *failingStore) calls() int { return int(s.reads.Load()) }
@@ -205,6 +206,7 @@ func (s *failingStore) CountMissingPrivate(ctx context.Context) (items, reserved
 func (s *failingStore) WritesStopped() error { return s.writesStopped }
 
 func (s *failingStore) GetSwitch(ctx context.Context, name store.SwitchName) (store.SwitchState, error) {
+	s.getSwitches.Add(1)
 	if err, _ := s.fails(); err != nil {
 		return store.SwitchState{}, err
 	}
@@ -225,7 +227,12 @@ func (s *failingStore) SetZoneQueryLog(ctx context.Context, c store.ZoneQueryLog
 	if _, err := s.fails(); err != nil {
 		return store.Result{}, err
 	}
-	return s.Store.SetZoneQueryLog(ctx, c)
+	result, err := s.Store.SetZoneQueryLog(ctx, c)
+	if f := s.afterCommit; f != nil {
+		s.afterCommit = nil
+		f()
+	}
+	return result, err
 }
 
 func (s *failingStore) ListAudit(ctx context.Context, filter store.AuditFilter) (store.AuditPage, error) {

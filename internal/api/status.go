@@ -4,6 +4,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -130,7 +131,14 @@ func statusErrorDetail(prefix, cause string) string {
 	}
 	const maxCause = 500
 	if len(cause) > maxCause {
-		cause = cause[:maxCause]
+		cut := maxCause
+		for cut > 0 && !utf8.RuneStart(cause[cut]) {
+			cut--
+		}
+		cause = cause[:cut]
+		if cause == "" {
+			return prefix
+		}
 	}
 	return prefix + " " + cause
 }

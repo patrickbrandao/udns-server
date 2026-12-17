@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -115,6 +116,40 @@ func TestZoneQueryLog(t *testing.T) {
 		})))
 	}
 	x.do(call{method: put, path: "/zones/example.com/query-log", session: admin, ifMatch: v3, body: object{"enabled": true, "hours": 1}}).want(404, "not_found")
+}
+
+// Deleting a zone concurrently right after SetZoneQueryLog commits triggers the !ok fallback in setZoneQueryLog.
+// It must return a valid Zone view via viewZone without calling zoneOf on a zero-copy ZoneInfo (which would panic).
+func TestZoneQueryLogDeletedAfterCommit(t *testing.T) {
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+	x.addZone("example.com")
+	v0 := x.zone("example.com").Version.String()
+
+	x.store.afterCommit = func() {
+		z := x.zone("example.com")
+		must[store.Result](t)(x.store.Store.Commit(t.Context(), x.Auth.Operator().Edit(store.EditItem{
+			Key: store.ZoneKey(z.Zone), Base: z.Version,
+		})))
+	}
+
+	got := x.do(call{method: put, path: "/zones/example.com/query-log", session: admin, ifMatch: v0, body: object{"enabled": true, "hours": 3}}).want(200, "")
+	if got.text("name") != "example.com" || got.text("role") != "administrator" || got.text("dnssec") != "unsigned" {
+		t.Fatalf("unexpected fallback zone view: %s", got.raw)
+	}
+	if v := got.text("version"); v == "" || v == v0 || got.header.Get("ETag") != `"`+v+`"` {
+		t.Fatalf("unexpected fallback version/etag: %s (etag=%q)", got.raw, got.header.Get("ETag"))
+	}
+	ql := objectOf(got.body["query_log"])
+	if ql["enabled"] != true || ql["until"] == nil {
+		t.Fatalf("unexpected fallback query_log: %s", got.raw)
+	}
+	if stale := arrayOf(got.body["stale_challenges"]); len(stale) != 0 {
+		t.Fatalf("expected empty stale_challenges, got %v", stale)
+	}
+	if _, ok := x.store.ZoneInfo(store.ZoneKey(mustName("example.com"))); ok {
+		t.Fatal("expected zone to be deleted by afterCommit hook")
+	}
 }
 
 func TestServerSwitchesQueryLogAndDebug(t *testing.T) {
@@ -328,8 +363,8 @@ func TestStatusF4Warnings(t *testing.T) {
 		t.Fatalf("disabled backup warnings: %v", codes(got))
 	}
 
-	// Failing backup + failing cert renewal (including long cause truncation).
-	longErr := strings.Repeat("x", 800)
+	// Failing backup + failing cert renewal (including long multibyte UTF-8 cause truncation).
+	longErr := strings.Repeat("a", 499) + "é" + strings.Repeat("x", 300)
 	x.BackupStatus = func() BackupStatus { return BackupStatus{Enabled: true, Failing: true, LastError: "s3 put failed"} }
 	x.CertStatus = func() CertStatus { return CertStatus{RenewalFailing: true, LastError: longErr} }
 	got = x.do(call{method: get, path: "/status", session: admin}).want(200, "")
@@ -340,8 +375,50 @@ func TestStatusF4Warnings(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(objectOf(warns[1])["detail"]), "s3 put failed") {
 		t.Errorf("backup_failed detail: %v", warns[1])
 	}
-	if len(fmt.Sprint(objectOf(warns[0])["detail"])) > 600 {
-		t.Errorf("certificate_not_renewed detail not bounded: len=%d", len(fmt.Sprint(objectOf(warns[0])["detail"])))
+	certDetail := fmt.Sprint(objectOf(warns[0])["detail"])
+	if len(certDetail) > 600 || !utf8.ValidString(certDetail) || strings.ContainsRune(certDetail, utf8.RuneError) {
+		t.Errorf("certificate_not_renewed detail invalid or unbounded: len=%d valid=%t detail=%q", len(certDetail), utf8.ValidString(certDetail), certDetail)
+	}
+}
+
+func TestStatusErrorDetailUTF8(t *testing.T) {
+	const prefix = "Failed."
+	cases := []struct {
+		name  string
+		cause string
+		want  string
+	}{
+		{
+			name:  "2-byte rune split at byte 500",
+			cause: strings.Repeat("a", 499) + "é" + "tail",
+			want:  prefix + " " + strings.Repeat("a", 499),
+		},
+		{
+			name:  "3-byte rune split at byte 500",
+			cause: strings.Repeat("€", 200),
+			want:  prefix + " " + strings.Repeat("€", 166),
+		},
+		{
+			name:  "4-byte rune split at byte 500",
+			cause: strings.Repeat("b", 498) + "🚀" + "tail",
+			want:  prefix + " " + strings.Repeat("b", 498),
+		},
+		{
+			name:  "exact 500-byte multibyte boundary",
+			cause: strings.Repeat("a", 498) + "é" + "tail",
+			want:  prefix + " " + strings.Repeat("a", 498) + "é",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := statusErrorDetail(prefix, tc.cause)
+			if !utf8.ValidString(got) {
+				t.Fatalf("invalid UTF-8: %q", got)
+			}
+			if got != tc.want {
+				t.Errorf("got len=%d %q, want len=%d %q", len(got), got, len(tc.want), tc.want)
+			}
+		})
 	}
 }
 
@@ -557,9 +634,10 @@ func TestAPIDebugModeAndSecretRedaction(t *testing.T) {
 
 	x.addZone("example.com")
 	const (
-		loginPhrase   = "debug-login-test-value-111"
-		changedPhrase = "debug-changed-test-value-222"
-		createdPhrase = "debug-created-user-value-333"
+		loginPhrase     = "debug-login-test-value-111"
+		changedPhrase   = "debug-changed-test-value-222"
+		createdPhrase   = "debug-created-user-value-333"
+		malformedPhrase = "debug-malformed-session-value-444"
 	)
 	must[auth.Account](t)(x.Auth.CreateAccount(t.Context(), x.Auth.Operator(), auth.NewAccount{
 		Name: "dbgadmin", Administrator: true, Password: secretOf(loginPhrase),
@@ -587,8 +665,9 @@ func TestAPIDebugModeAndSecretRedaction(t *testing.T) {
 	x.do(call{method: put, path: "/debug", session: sess, ifMatch: "0", body: object{"enabled": true, "hours": 1}}).want(200, "")
 
 	// 2. While debug mode is ON, exercise both sensitive and non-sensitive endpoints.
-	// Sensitive: POST /session (wrong password), POST /users, POST /tokens, POST /zones/example.com/tsig-keys.
+	// Sensitive: POST /session (wrong password + malformed JSON carrying a secret), POST /users, POST /tokens, POST /zones/example.com/tsig-keys.
 	x.do(call{method: post, path: "/session", body: object{"username": "dbgadmin", "password": loginPhrase}}).want(401, "invalid_credentials")
+	x.do(call{method: post, path: "/session", body: `{"username":"dbgadmin","password":"` + malformedPhrase}).want(400, "malformed_request")
 	x.do(call{method: post, path: "/users", session: sess, body: object{
 		"username": "newu", "email": nil, "administrator": false, "password": createdPhrase,
 	}}).want(201, "")
@@ -626,7 +705,15 @@ func TestAPIDebugModeAndSecretRedaction(t *testing.T) {
 	}
 	raw := debugBuf.String()
 
-	// Verify api request/response debug records were emitted when debug was ON.
+	// Verify api request/response debug records were emitted when debug was ON,
+	// and sensitive routes explicitly logged "body":"[redacted]".
+	sensitiveRoutes := map[string]bool{
+		"/session":                true,
+		"/users":                  true,
+		"/tokens":                 true,
+		"/zones/{zone}/tsig-keys": true,
+	}
+	sawSensitive := map[string]int{}
 	var debugReqCount, debugResCount int
 	var sawRRsetBody, sawAfterOffDebug bool
 	for line := range strings.Lines(raw) {
@@ -637,11 +724,19 @@ func TestAPIDebugModeAndSecretRedaction(t *testing.T) {
 		if rec["type"] != "debug" || rec["protocol"] != "api" {
 			continue
 		}
-		switch rec["direction"] {
+		dir, _ := rec["direction"].(string)
+		routePath, _ := rec["route"].(string)
+		switch dir {
 		case "request":
 			debugReqCount++
 		case "response":
 			debugResCount++
+		}
+		if sensitiveRoutes[routePath] {
+			if rec["body"] != "[redacted]" || !strings.Contains(line, `"body":"[redacted]"`) {
+				t.Errorf("sensitive route %s (%s) did not log redacted body: %s", routePath, dir, line)
+			}
+			sawSensitive[routePath+" "+dir]++
 		}
 		if strings.Contains(line, "192.0.2.55") {
 			sawRRsetBody = true
@@ -653,6 +748,13 @@ func TestAPIDebugModeAndSecretRedaction(t *testing.T) {
 	if debugReqCount == 0 || debugResCount == 0 {
 		t.Fatalf("expected api debug request/response records, got req=%d res=%d\n%s", debugReqCount, debugResCount, raw)
 	}
+	for routePath := range sensitiveRoutes {
+		for _, dir := range []string{"request", "response"} {
+			if sawSensitive[routePath+" "+dir] == 0 {
+				t.Errorf("missing debug %s record for sensitive route %s", dir, routePath)
+			}
+		}
+	}
 	if !sawRRsetBody {
 		t.Errorf("expected non-sensitive RRset payload in debug log:\n%s", raw)
 	}
@@ -660,10 +762,54 @@ func TestAPIDebugModeAndSecretRedaction(t *testing.T) {
 		t.Errorf("debug log still emitted after debug mode was disabled:\n%s", raw)
 	}
 
-	// Verify NO secret leaked anywhere in the debug log.
-	for _, secret := range []string{loginPhrase, changedPhrase, createdPhrase, sess, tokSecret, tsigSecret} {
+	// Verify NO secret leaked anywhere in the debug log (including malformed JSON on POST /session).
+	for _, secret := range []string{loginPhrase, changedPhrase, createdPhrase, malformedPhrase, sess, tokSecret, tsigSecret} {
 		if strings.Contains(raw, secret) {
 			t.Errorf("secret leaked in API debug log")
 		}
+	}
+}
+
+func TestQuietBurstSkipsDebugSwitchLookup(t *testing.T) {
+	x := newTester(t)
+	debugBuf := &syncBuffer{}
+	dbgLogger, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Level:   ulog.LevelDebug,
+		Service: []ulog.Destination{ulog.DestStdout},
+		Debug:   []ulog.Destination{ulog.DestStdout},
+		Stdout:  debugBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLogger := x.Logger
+	x.Logger = dbgLogger
+	t.Cleanup(func() {
+		_ = dbgLogger.Shutdown(context.Background())
+		x.Logger = origLogger
+	})
+
+	// 404 flood from one IP with fixed clock: 20 allowed + 1 first refused = 21 non-quiet, 4 quiet.
+	x.store.getSwitches.Store(0)
+	for range requestsPerSecond + 5 {
+		x.exchange(call{method: get, path: "/does-not-exist", remote: "192.0.2.77:1234"}).want(404, "route_not_found")
+	}
+	if got := x.store.getSwitches.Load(); got != requestsPerSecond+1 {
+		t.Errorf("404 burst GetSwitch calls: got %d, want %d", got, requestsPerSecond+1)
+	}
+
+	// 429 flood from another IP with fixed clock: 20 allowed + 1 first 429 = 21 non-quiet, 4 quiet 429s.
+	x.store.getSwitches.Store(0)
+	for i := range requestsPerSecond + 5 {
+		ans := x.exchange(call{method: get, path: "/openapi.json", remote: "192.0.2.78:1234"})
+		if i < requestsPerSecond {
+			ans.want(200, "")
+		} else {
+			ans.want(429, "rate_limited")
+		}
+	}
+	if got := x.store.getSwitches.Load(); got != requestsPerSecond+1 {
+		t.Errorf("429 burst GetSwitch calls: got %d, want %d", got, requestsPerSecond+1)
 	}
 }
