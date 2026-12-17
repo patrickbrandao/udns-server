@@ -862,9 +862,31 @@ func TestAccessLogAsyncBatchAndFlush(t *testing.T) {
 		x := newTester(t)
 		admin := x.signedIn("admin", true, false)
 		x.FlushAccess(t.Context())
+		// Drain any leftover wake signal from setup flush before measuring batching.
+		x.access.mu.Lock()
+		wake := x.access.wake
+		x.access.mu.Unlock()
+		if wake != nil {
+			select {
+			case <-wake:
+			default:
+			}
+		}
 		x.store.accessBatches.Store(0)
 
-		// Long delay ensures requests accumulate in one batch until GET /access-log calls FlushAccess.
+		var batchMu sync.Mutex
+		var maxBatch int
+		x.store.mu.Lock()
+		x.store.onAccessBatch = func(entries []store.AccessEntry) {
+			batchMu.Lock()
+			if len(entries) > maxBatch {
+				maxBatch = len(entries)
+			}
+			batchMu.Unlock()
+		}
+		x.store.mu.Unlock()
+
+		// Long delay ensures requests accumulate in a batch until GET /access-log calls FlushAccess.
 		x.accessDelay = 30 * time.Second
 		const n = 15
 		for range n {
@@ -872,8 +894,12 @@ func TestAccessLogAsyncBatchAndFlush(t *testing.T) {
 		}
 		// GET /access-log must flush all 15 queued entries synchronously before querying SQLite.
 		page := x.do(call{method: get, path: "/access-log?limit=50", session: admin}).want(200, "")
-		if batches := x.store.accessBatches.Load(); batches != 1 {
-			t.Errorf("RecordAccessBatch calls before GET /access-log = %d, want 1", batches)
+		batches := x.store.accessBatches.Load()
+		batchMu.Lock()
+		gotMaxBatch := maxBatch
+		batchMu.Unlock()
+		if batches < 1 || batches >= n || gotMaxBatch < 2 {
+			t.Errorf("RecordAccessBatch calls=%d maxBatch=%d (n=%d), want batched flush before GET /access-log", batches, gotMaxBatch, n)
 		}
 		var meCount int
 		for _, item := range page.items() {

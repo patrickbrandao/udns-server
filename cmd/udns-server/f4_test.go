@@ -1692,7 +1692,7 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		Peers:        []string{ln2.Addr().String(), "127.0.0.1:1"},
 		NewGroup:     true,
 		GroupSecret:  []byte(fixtureGroup),
-		PingInterval: 100 * time.Millisecond,
+		PingInterval: 2 * time.Second,
 		ReconnectMin: 50 * time.Millisecond,
 		ReconnectMax: 200 * time.Millisecond,
 	})
@@ -1706,7 +1706,7 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		Listener:     ln2,
 		Peers:        []string{ln1.Addr().String()},
 		GroupSecret:  []byte(fixtureGroup),
-		PingInterval: 100 * time.Millisecond,
+		PingInterval: 2 * time.Second,
 		ReconnectMin: 50 * time.Millisecond,
 		ReconnectMax: 200 * time.Millisecond,
 	})
