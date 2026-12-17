@@ -478,8 +478,8 @@ func checkUnusualPaths(ctx context.Context, directHTTPS, directHTTP, proxyHTTPS,
 			if !t.authed && resp.StatusCode == http.StatusOK {
 				return fmt.Errorf("%s %s %s bypassed auth with HTTP 200: %s", t.label, tc.method, tc.rawPath, resp.Body)
 			}
-			if t.authed && !strings.Contains(tc.rawPath, "mcp") && resp.StatusCode == http.StatusOK {
-				return fmt.Errorf("%s %s %s unexpectedly matched an API route with HTTP 200", t.label, tc.method, tc.rawPath)
+			if t.authed && (tc.method != http.MethodPost || !strings.Contains(tc.rawPath, "mcp")) && resp.StatusCode == http.StatusOK {
+				return fmt.Errorf("%s %s %s unexpectedly matched a route with HTTP 200", t.label, tc.method, tc.rawPath)
 			}
 		}
 		// Wait briefly between target sweeps so rate limit window stays clean for the next check.
@@ -665,7 +665,11 @@ func checkSlowDripTimeout(ctx context.Context, directHTTP string, maxWait time.D
 		case <-ticker.C:
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			if _, werr := conn.Write([]byte("X-Slow: drip\r\n")); werr != nil {
-				return time.Since(start), nil
+				dur := time.Since(start)
+				if dur < 500*time.Millisecond {
+					return dur, fmt.Errorf("slow-drip connection closed prematurely on write after %s: %w", dur, werr)
+				}
+				return dur, nil
 			}
 		}
 	}

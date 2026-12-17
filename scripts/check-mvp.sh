@@ -138,15 +138,15 @@ check_container_alive() {
 	label=$2
 	max_mib=$3
 	state=$(docker inspect --format '{{.State.Running}} {{.State.OOMKilled}}' "$cname")
-	if [ -n "$max_mib" ]; then
-		docker exec "$cname" /mvp proc-mem -label "$label" -max-mib "$max_mib"
-	else
-		docker exec "$cname" /mvp proc-mem -label "$label" || true
-	fi
 	if [ "$state" != "true false" ]; then
 		docker logs "$cname" 2>&1 | tail -n 40 >&2
 		echo "mvp [$label]: container $cname state='$state' (want 'true false')" >&2
 		return 1
+	fi
+	if [ -n "$max_mib" ]; then
+		docker exec "$cname" /mvp proc-mem -label "$label" -max-mib "$max_mib"
+	else
+		docker exec "$cname" /mvp proc-mem -label "$label" || true
 	fi
 }
 
@@ -334,14 +334,32 @@ run docker run --rm --pull never --name "$name-ru-setup" --network "$net" --ipc 
 	-v "$work/cfg:/cfg:ro" \
 	"$image" /mvp rolling-setup -config /cfg/rolling.json -bootstrap-pass "$ru_boot_pass"
 
-# Start continuous DNS failover client + periodic API editor in background.
+# Start continuous DNS failover client + periodic API editor in background and wait for ready marker.
 docker run -d --pull never --name "$name-ru-client" --network "$net" --ipc none \
 	--user 10001:10001 --read-only --cap-drop ALL --security-opt no-new-privileges \
 	--memory 256m --memory-swap 256m --pids-limit 256 --ulimit nofile=4096:8192 \
-	-v "$work/cfg:/cfg:ro" \
-	"$image" /mvp rolling-client -config /cfg/rolling.json >/dev/null
+	-v "$work/cfg:/cfg:ro" -v "$work/ready:/ready" \
+	"$image" /mvp rolling-client -config /cfg/rolling.json -ready-file /ready/rolling-client >/dev/null
 
-sleep 1
+i=0
+while [ "$i" -lt 120 ]; do
+	if [ -f "$work/ready/rolling-client" ]; then
+		break
+	fi
+	state=$(docker inspect --format '{{.State.Running}}' "$name-ru-client" 2>/dev/null || echo false)
+	if [ "$state" != "true" ]; then
+		docker logs "$name-ru-client" >&2 || true
+		echo "mvp [rolling]: rolling-client exited before becoming ready" >&2
+		exit 1
+	fi
+	sleep 0.25
+	i=$((i + 1))
+done
+if [ ! -f "$work/ready/rolling-client" ]; then
+	docker logs "$name-ru-client" >&2 || true
+	echo "mvp [rolling]: timed out waiting for rolling-client ready marker" >&2
+	exit 1
+fi
 for node in ru1 ru2 ru3; do
 	t0=$(date +%s)
 	docker stop --time 15 "$name-$node" >/dev/null

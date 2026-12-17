@@ -228,6 +228,7 @@ func runMain(ctx context.Context, args []string, out io.Writer) error {
 		fs := flag.NewFlagSet("rolling-client", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		cfgPath := fs.String("config", "", "cluster config JSON path")
+		readyFile := fs.String("ready-file", "", "file written once continuous DNS queries and API editor are running")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
@@ -235,7 +236,7 @@ func runMain(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		return runRollingClient(ctx, cfg, out)
+		return runRollingClient(ctx, cfg, *readyFile, out)
 
 	case "rolling-wait":
 		fs := flag.NewFlagSet("rolling-wait", flag.ContinueOnError)

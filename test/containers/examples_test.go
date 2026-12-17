@@ -9,6 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +22,8 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/config"
 )
+
+const udnsImagePrefix = "ghcr.io/patrickbrandao/udns-server:"
 
 // productionExample describes one directory under deploy/examples/.
 type productionExample struct {
@@ -124,7 +129,8 @@ func unknownUDNSVars(names []string) []string {
 	var unknown []string
 	for _, prob := range cfgErr.Problems {
 		if strings.Contains(prob.Message, "unknown variable") ||
-			strings.Contains(prob.Message, "starts with UDNS_") {
+			strings.Contains(prob.Message, "starts with UDNS_") ||
+			strings.Contains(prob.Message, "variables whose names start with UDNS_") {
 			if prob.Where != "" {
 				unknown = append(unknown, prob.Where)
 			} else {
@@ -171,7 +177,7 @@ func checkEnvLimitTriple(env map[string]string, prefix string, want limits) []st
 
 	if raw, ok := env[cpuKey]; !ok {
 		p = append(p, fmt.Sprintf("%s is missing", cpuKey))
-	} else if cpus, err := strconv.ParseFloat(raw, 64); err != nil || int64(cpus*1e9) != want.nanoCPUs {
+	} else if cpus, err := strconv.ParseFloat(raw, 64); err != nil || int64(math.Round(cpus*1e9)) != want.nanoCPUs {
 		p = append(p, fmt.Sprintf("%s = %q, want %s (specs/003)", cpuKey, raw, want.cpus))
 	}
 
@@ -251,7 +257,7 @@ func exampleComposeNoInterpolateProblems(rawJSON string, ex productionExample) [
 // per specs/003:161 and task 192.
 func exampleServiceLimitsProblems(svc map[string]any, l limits) []string {
 	var p []string
-	if cpus, err := strconv.ParseFloat(str(svc["cpus"]), 64); err != nil || int64(cpus*1e9) != l.nanoCPUs {
+	if cpus, err := strconv.ParseFloat(str(svc["cpus"]), 64); err != nil || int64(math.Round(cpus*1e9)) != l.nanoCPUs {
 		p = append(p, fmt.Sprintf("cpus = %q, want %s (specs/003)", str(svc["cpus"]), l.cpus))
 	}
 
@@ -287,10 +293,44 @@ func exampleServiceLimitsProblems(svc map[string]any, l limits) []string {
 	return p
 }
 
+// isZeroUlimit reports whether a rendered Compose JSON ulimit value represents zero
+// (either scalar 0/"0", an empty object {} emitted by Compose v2 for 0, or {"soft":0,"hard":0}).
+func isZeroUlimit(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if (k != "soft" && k != "hard") || str(val) != "0" {
+				return false
+			}
+		}
+		return true
+	default:
+		return str(v) == "0"
+	}
+}
+
+// isLoopbackMetricsListen reports whether addr is strictly a loopback IP on port 2055
+// (such as 127.0.0.1:2055 or [::1]:2055), never a wildcard (:2055, 0.0.0.0:2055, [::]:2055).
+func isLoopbackMetricsListen(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port != "2055" || host == "" {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
 // exampleUdnsProblems checks the udns-server container hardening requirements in a production
 // Compose example (specs/003:59-73, task 192).
 func exampleUdnsProblems(svc map[string]any, allowHostNetwork bool) []string {
 	var p []string
+	img := str(svc["image"])
+	if tag, ok := strings.CutPrefix(img, udnsImagePrefix); !ok || tag == "" || strings.ContainsAny(tag, " \t/") {
+		p = append(p, fmt.Sprintf("image = %q, want %s<tag> (specs/003)", img, udnsImagePrefix))
+	}
 	eq := func(key, want string) {
 		if got := str(svc[key]); got != want {
 			p = append(p, fmt.Sprintf("%s = %q, want %q", key, got, want))
@@ -299,6 +339,11 @@ func exampleUdnsProblems(svc map[string]any, allowHostNetwork bool) []string {
 	eq("read_only", "true")
 	eq("user", serviceUser)
 	eq("ipc", "none")
+
+	ulimits, _ := svc["ulimits"].(map[string]any)
+	if mq, ok := ulimits["msgqueue"]; !ok || !isZeroUlimit(mq) {
+		p = append(p, fmt.Sprintf("ulimits.msgqueue = %v, want 0 (D-0053)", ulimits["msgqueue"]))
+	}
 
 	if drop := strList(svc["cap_drop"]); len(drop) != 1 || drop[0] != "ALL" {
 		p = append(p, fmt.Sprintf("cap_drop = %v, want [ALL]", drop))
@@ -337,13 +382,12 @@ func exampleUdnsProblems(svc map[string]any, allowHostNetwork bool) []string {
 			p = append(p, fmt.Sprintf("tmpfs %s = %q, want noexec,nosuid,nodev", dir, opts))
 		}
 	}
+	if opts, ok := tmpfs["/dev/mqueue"]; !ok || !hasAll(opts, "ro", "noexec", "nosuid", "nodev") {
+		p = append(p, fmt.Sprintf("tmpfs /dev/mqueue = %q, want ro,noexec,nosuid,nodev (D-0053)", opts))
+	}
 	for _, dir := range sortedKeys(tmpfs) {
 		switch dir {
-		case "/run", "/tmp":
-		case "/dev/mqueue":
-			if !hasAll(tmpfs[dir], "ro", "noexec", "nosuid", "nodev") {
-				p = append(p, fmt.Sprintf("tmpfs /dev/mqueue = %q, want ro,noexec,nosuid,nodev", tmpfs[dir]))
-			}
+		case "/run", "/tmp", "/dev/mqueue":
 		default:
 			p = append(p, fmt.Sprintf("unexpected tmpfs mount %s; only /run, /tmp and read-only /dev/mqueue are allowed", dir))
 		}
@@ -396,6 +440,15 @@ func exampleUdnsProblems(svc map[string]any, allowHostNetwork bool) []string {
 	}
 
 	// Metrics port 2055, when published, must bind to 127.0.0.1 only (specs/003:28).
+	// In host-network mode there are no published port mappings, so UDNS_METRICS_LISTEN itself
+	// must bind strictly to loopback (127.0.0.1:2055 or [::1]:2055).
+	if allowHostNetwork {
+		envRaw, _ := svc["environment"].(map[string]any)
+		metricsListen := str(envRaw["UDNS_METRICS_LISTEN"])
+		if !isLoopbackMetricsListen(metricsListen) {
+			p = append(p, fmt.Sprintf("UDNS_METRICS_LISTEN = %q in host-network mode, want loopback 127.0.0.1:2055 or [::1]:2055 (specs/003)", metricsListen))
+		}
+	}
 	ports, _ := svc["ports"].([]any)
 	for _, e := range ports {
 		port, ok := e.(map[string]any)

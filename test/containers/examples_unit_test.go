@@ -105,6 +105,7 @@ func TestExampleEnvFiles(t *testing.T) {
 	}{
 		{"UDNS_VERSION forbidden (D-0053)", base + "UDNS_VERSION=0.1.0\n", false, "UDNS_VERSION is not a binary configuration variable"},
 		{"UDNS_CPUS forbidden (D-0053)", base + "UDNS_CPUS=1\n", false, "UDNS_CPUS is not a binary configuration variable"},
+		{"multiple invalid lowercase UDNS_ vars (plural message)", base + "UDNS_bad1=1\nUDNS_bad2=2\n", false, "variables whose names start with UDNS_"},
 		{"UDNS_SYNC_GROUP_SECRET with value", base + "UDNS_SYNC_GROUP_SECRET=leaked\n", false, "UDNS_SYNC_GROUP_SECRET has a value"},
 		{"UDNS_BACKUP_KEY with value", base + "UDNS_BACKUP_KEY=deadbeef\n", false, "UDNS_BACKUP_KEY has a value"},
 		{"CONTAINER_MEM_LIMIT raised", strings.Replace(base, "CONTAINER_MEM_LIMIT=256m", "CONTAINER_MEM_LIMIT=1g", 1), false, "CONTAINER_MEM_LIMIT"},
@@ -123,6 +124,7 @@ func TestExampleEnvFiles(t *testing.T) {
 func TestExampleComposeProblems(t *testing.T) {
 	validUdns := func() map[string]any {
 		return map[string]any{
+			"image":         "ghcr.io/patrickbrandao/udns-server:0.1.0",
 			"cpus":          1,
 			"mem_limit":     "268435456",
 			"memswap_limit": "268435456",
@@ -202,14 +204,55 @@ func TestExampleComposeProblems(t *testing.T) {
 		want             string
 	}{
 		{"read_only false", false, func(s map[string]any) { s["read_only"] = false }, `read_only = "false"`},
+		{"untrusted image evil/other:latest", false, func(s map[string]any) { s["image"] = "evil/other:latest" }, `image = "evil/other:latest"`},
+		{"missing image", false, func(s map[string]any) { delete(s, "image") }, `image = ""`},
+		{"empty image tag", false, func(s map[string]any) { s["image"] = "ghcr.io/patrickbrandao/udns-server:" }, `image = "ghcr.io/patrickbrandao/udns-server:"`},
 		{"root user", false, func(s map[string]any) { s["user"] = "0:0" }, `user = "0:0"`},
+		{"missing ulimits.msgqueue", false, func(s map[string]any) {
+			ulimits, _ := s["ulimits"].(map[string]any)
+			delete(ulimits, "msgqueue")
+		}, "ulimits.msgqueue ="},
+		{"non-zero scalar ulimits.msgqueue", false, func(s map[string]any) {
+			ulimits, _ := s["ulimits"].(map[string]any)
+			ulimits["msgqueue"] = 819200
+		}, "ulimits.msgqueue ="},
+		{"non-zero map ulimits.msgqueue", false, func(s map[string]any) {
+			ulimits, _ := s["ulimits"].(map[string]any)
+			ulimits["msgqueue"] = map[string]any{"soft": 0, "hard": 1024}
+		}, "ulimits.msgqueue ="},
+		{"missing /dev/mqueue tmpfs", false, func(s map[string]any) {
+			s["tmpfs"] = []any{
+				"/run:rw,noexec,nosuid,nodev,size=16m",
+				"/tmp:rw,noexec,nosuid,nodev,size=16m",
+			}
+		}, "tmpfs /dev/mqueue ="},
+		{"writable /dev/mqueue tmpfs", false, func(s map[string]any) {
+			s["tmpfs"] = []any{
+				"/run:rw,noexec,nosuid,nodev,size=16m",
+				"/tmp:rw,noexec,nosuid,nodev,size=16m",
+				"/dev/mqueue:rw,noexec,nosuid,nodev,size=4k",
+			}
+		}, "tmpfs /dev/mqueue ="},
 		{"cap_drop empty", false, func(s map[string]any) { delete(s, "cap_drop") }, "cap_drop ="},
 		{"cap_add set", false, func(s map[string]any) { s["cap_add"] = []any{"NET_BIND_SERVICE"} }, "cap_add ="},
 		{"privileged true", false, func(s map[string]any) { s["privileged"] = true }, "privileged is set"},
 		{"missing no-new-privileges", false, func(s map[string]any) { s["security_opt"] = []any{} }, "no-new-privileges:true"},
 		{"ipc shareable", false, func(s map[string]any) { s["ipc"] = "shareable" }, `ipc = "shareable"`},
 		{"host network disallowed", false, func(s map[string]any) { s["network_mode"] = "host" }, "network_mode is host"},
-		{"host network required", true, func(s map[string]any) {}, `network_mode = "", want "host"`},
+		{"host network required", true, func(s map[string]any) {
+			s["environment"] = map[string]any{"UDNS_METRICS_LISTEN": "127.0.0.1:2055"}
+		}, `network_mode = "", want "host"`},
+		{"host network metrics wildcard :2055", true, func(s map[string]any) {
+			s["network_mode"] = "host"
+			s["environment"] = map[string]any{"UDNS_METRICS_LISTEN": ":2055"}
+		}, `UDNS_METRICS_LISTEN = ":2055"`},
+		{"host network metrics 0.0.0.0:2055", true, func(s map[string]any) {
+			s["network_mode"] = "host"
+			s["environment"] = map[string]any{"UDNS_METRICS_LISTEN": "0.0.0.0:2055"}
+		}, `UDNS_METRICS_LISTEN = "0.0.0.0:2055"`},
+		{"host network metrics missing", true, func(s map[string]any) {
+			s["network_mode"] = "host"
+		}, `UDNS_METRICS_LISTEN = ""`},
 		{"writable volume outside /data", false, func(s map[string]any) {
 			s["volumes"] = []any{
 				map[string]any{"type": "volume", "source": "udns-data", "target": "/data"},
@@ -252,6 +295,28 @@ func TestExampleComposeProblems(t *testing.T) {
 	}
 	if p := exampleUdnsProblems(withCerts, false); len(p) != 0 {
 		t.Errorf("read-only /certs volume should be allowed: %v", p)
+	}
+
+	// Valid host-network examples with loopback IPv4/IPv6 metrics listen and scalar/object zero msgqueue.
+	for _, tc := range []struct {
+		name     string
+		metrics  string
+		msgqueue any
+	}{
+		{"ipv4 loopback + scalar 0", "127.0.0.1:2055", 0},
+		{"ipv6 loopback + soft/hard 0", "[::1]:2055", map[string]any{"soft": 0, "hard": 0}},
+	} {
+		t.Run("udns/host-network-valid/"+tc.name, func(t *testing.T) {
+			s := validUdns()
+			s["network_mode"] = "host"
+			delete(s, "ports")
+			s["environment"] = map[string]any{"UDNS_METRICS_LISTEN": tc.metrics}
+			ulimits, _ := s["ulimits"].(map[string]any)
+			ulimits["msgqueue"] = tc.msgqueue
+			if p := exampleUdnsProblems(s, true); len(p) != 0 {
+				t.Errorf("valid host-network service reported problems: %v", p)
+			}
+		})
 	}
 
 	// Uninterpolated Compose secret and UDNS_* checks.

@@ -509,6 +509,41 @@ func TestSecuritySuiteAndProxyAndHoldConns(t *testing.T) {
 		t.Fatalf("unexpected slow-drip duration: %s", dur)
 	}
 
+	// Premature server close (< 500ms) must fail checkSlowDripTimeout.
+	fastCloseLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("fast-close listen: %v", err)
+	}
+	go func() {
+		for {
+			c, aerr := fastCloseLn.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	defer func() { _ = fastCloseLn.Close() }()
+	if _, err := checkSlowDripTimeout(ctx, "http://"+fastCloseLn.Addr().String(), 5*time.Second); err == nil {
+		t.Fatal("checkSlowDripTimeout must fail when server closes prematurely (< 500ms)")
+	}
+
+	// Authenticated GET /./mcp returning 200 JSON (non-HTML) must be rejected by checkUnusualPaths.
+	leakyMCP := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.RequestURI, "mcp") && r.Header.Get("Authorization") == "Bearer tok" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":"not_found"}`))
+	}))
+	defer leakyMCP.Close()
+	if err := checkUnusualPaths(ctx, leakyMCP.URL, "http://"+slowLn.Addr().String(), "", "tok"); err == nil || !strings.Contains(err.Error(), "direct-https-auth GET /./mcp") {
+		t.Fatalf("checkUnusualPaths must reject HTTP 200 on authenticated GET /./mcp, got err=%v", err)
+	}
+
 	// Test runHoldConns against a listener capped at 4 simultaneous connections.
 	capLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -643,9 +678,10 @@ func TestRollingSetupWaitAndClientUnit(t *testing.T) {
 	droppedUDP.Store(0)
 
 	clientCtx, cancelClient := context.WithCancel(ctx)
+	rollingReady := filepath.Join(t.TempDir(), "rolling-ready")
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runRollingClient(clientCtx, cfg, &out)
+		errCh <- runRollingClient(clientCtx, cfg, rollingReady, &out)
 	}()
 
 	waitCond := func(cond func() bool, desc string) {
@@ -660,7 +696,8 @@ func TestRollingSetupWaitAndClientUnit(t *testing.T) {
 	}
 
 	// Event-driven coordination so heavy -race CPU load never races with Argon2id sign-in:
-	// 1. Wait until DNS queries are flowing to ru2.
+	// 1. Wait for the ready-file marker and confirm DNS queries are flowing to ru2.
+	waitCond(func() bool { _, err := os.Stat(rollingReady); return err == nil }, "rolling-client ready marker")
 	waitCond(func() bool { return seenUDP.Load() >= 10 }, "initial DNS queries")
 	// 2. Drop ru2 until it has genuinely dropped >= 10 DNS packets (forcing failovers to ru1/ru3).
 	dropNode2.Store(true)

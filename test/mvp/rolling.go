@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -224,7 +225,8 @@ func evalRollingResult(st rollingStats, minQueries int64) error {
 
 // runRollingClient runs continuous DNS failover queries and periodic API edits until ctx is canceled
 // (SIGTERM), then verifies zero failed DNS queries and exact post-upgrade convergence on all 3 nodes.
-func runRollingClient(ctx context.Context, cfg clusterConfig, out io.Writer) error {
+// When readyFile is non-empty, it is written once the workload workers are actively sending DNS queries.
+func runRollingClient(ctx context.Context, cfg clusterConfig, readyFile string, out io.Writer) error {
 	client := newAPIClient(5 * time.Second)
 	cookie, err := client.signIn(ctx, cfg.Nodes[0].HTTPSURL, cfg.AdminUser, cfg.AdminPass)
 	if err != nil {
@@ -238,6 +240,9 @@ func runRollingClient(ctx context.Context, cfg clusterConfig, out io.Writer) err
 	if _, err := waitClusterReadyAndSync(ctx, client, cfg.Nodes, tok, 1, wantPeers, 30*time.Second); err != nil {
 		return fmt.Errorf("rolling-client pre-check: %w", err)
 	}
+
+	workCtx, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
 
 	var (
 		logicalQueries atomic.Int64
@@ -261,14 +266,14 @@ func runRollingClient(ctx context.Context, cfg clusterConfig, out io.Writer) err
 			seq := workerID * 13
 			for {
 				select {
-				case <-ctx.Done():
+				case <-workCtx.Done():
 					return
 				case <-ticker.C:
 				}
 				seq++
 				q := rollingQueries[seq%len(rollingQueries)]
-				fo, qerr := queryGroupWithFailover(ctx, cfg.Nodes, seq, q, 250*time.Millisecond)
-				if ctx.Err() != nil {
+				fo, qerr := queryGroupWithFailover(workCtx, cfg.Nodes, seq, q, 250*time.Millisecond)
+				if workCtx.Err() != nil {
 					return
 				}
 				logicalQueries.Add(1)
@@ -296,7 +301,7 @@ func runRollingClient(ctx context.Context, cfg clusterConfig, out io.Writer) err
 		seq := 0
 		for {
 			select {
-			case <-ctx.Done():
+			case <-workCtx.Done():
 				return
 			case <-ticker.C:
 			}
@@ -306,12 +311,12 @@ func runRollingClient(ctx context.Context, cfg clusterConfig, out io.Writer) err
 			for attempt := range len(cfg.Nodes) {
 				n := cfg.Nodes[(seq+attempt)%len(cfg.Nodes)]
 				u := n.HTTPSURL + "/api/v1/zones/" + rollingZone + "/rrsets/roll-edit/TXT"
-				code, _, hdr, gerr := client.doJSON(ctx, http.MethodGet, u, "", tok, nil, nil)
+				code, _, hdr, gerr := client.doJSON(workCtx, http.MethodGet, u, "", tok, nil, nil)
 				if gerr != nil || code != http.StatusOK {
 					continue
 				}
 				etag := hdr.Get("ETag")
-				code, _, _, perr := client.doJSON(ctx, http.MethodPut, u, "", tok, map[string]string{"If-Match": etag}, map[string]any{
+				code, _, _, perr := client.doJSON(workCtx, http.MethodPut, u, "", tok, map[string]string{"If-Match": etag}, map[string]any{
 					"ttl":     60,
 					"records": []string{val},
 				})
@@ -326,7 +331,27 @@ func runRollingClient(ctx context.Context, cfg clusterConfig, out io.Writer) err
 		}
 	}()
 
+	if readyFile != "" {
+		readyTicker := time.NewTicker(10 * time.Millisecond)
+		for logicalQueries.Load() < 4 {
+			select {
+			case <-workCtx.Done():
+				readyTicker.Stop()
+				goto waitStop
+			case <-readyTicker.C:
+			}
+		}
+		readyTicker.Stop()
+		if err := os.WriteFile(readyFile, []byte("ready\n"), 0o600); err != nil {
+			cancelWork()
+			wg.Wait()
+			return fmt.Errorf("rolling-client write ready file %s: %w", readyFile, err)
+		}
+	}
+
+waitStop:
 	<-ctx.Done()
+	cancelWork()
 	wg.Wait()
 
 	// Final verification runs with an uncanceled derived context after SIGTERM stopped the workload loops.

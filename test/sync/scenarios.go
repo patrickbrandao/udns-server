@@ -546,6 +546,40 @@ func (r *runner) waitNodeReady(ctx context.Context, node nodeConfig, timeout tim
 	return fmt.Errorf("%s did not return 200 on /readyz within %s", node.Name, timeout)
 }
 
+func (r *runner) waitStatusWarning(ctx context.Context, node nodeConfig, token, wantCode string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var (
+		lastWarnings []apiWarning
+		lastErr      error
+	)
+	for {
+		st, err := r.api.getStatus(ctx, node.HTTPSURL, token)
+		if err == nil {
+			lastErr = nil
+			lastWarnings = st.Warnings
+			for _, w := range st.Warnings {
+				if w.Code == wantCode {
+					return nil
+				}
+			}
+		} else {
+			lastErr = err
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if lastErr != nil {
+		return fmt.Errorf("GET /status on %s failed while waiting for warning %q: %w", node.Name, wantCode, lastErr)
+	}
+	return fmt.Errorf("GET /status warnings %+v missing %s within %s", lastWarnings, wantCode, timeout)
+}
+
 func (r *runner) verifyExactConvergence(ctx context.Context, nodes []nodeConfig, token, zone string) error {
 	if err := r.waitDNSSECSigned(ctx, nodes, "base."+zone+".", 20*time.Second); err != nil {
 		return err
@@ -1168,19 +1202,9 @@ func (r *runner) runVersionCompatScenario(ctx context.Context, adminTok string) 
 	}
 
 	// Verify /api/v1/status surfaces the incompatible_version warning.
-	st, err := r.api.getStatus(ctx, r.nodes[0].HTTPSURL, adminTok)
-	if err != nil {
+	// Poll because the server sends the wire error before its inbound goroutine records the warning.
+	if err := r.waitStatusWarning(ctx, r.nodes[0], adminTok, "incompatible_version", 5*time.Second); err != nil {
 		return err
-	}
-	foundWarn := false
-	for _, w := range st.Warnings {
-		if w.Code == "incompatible_version" {
-			foundWarn = true
-			break
-		}
-	}
-	if !foundWarn {
-		return fmt.Errorf("GET /status warnings %+v missing incompatible_version", st.Warnings)
 	}
 
 	r.logf("sync [5/6 version-compat]: passed (bidirectional v1<->v2 verified; v99 refused with incompatible_version)")

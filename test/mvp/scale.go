@@ -571,8 +571,11 @@ func runScaleBench(ctx context.Context, cfg clusterConfig, out io.Writer) error 
 			return fmt.Errorf("simul metrics after %s: %w", n.Name, err)
 		}
 		srv := diffDNSStats(beforeAll[i], after)
+		if srv.count == 0 {
+			return fmt.Errorf("simul-5: node %s recorded 0 DNS answers in server metrics", n.Name)
+		}
 		totalServfail += srv.servfail
-		if srv.count > 0 && srv.pctLE5ms < minPctLE5 {
+		if srv.pctLE5ms < minPctLE5 {
 			minPctLE5 = srv.pctLE5ms
 		}
 	}
