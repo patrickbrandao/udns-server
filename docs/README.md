@@ -19,4 +19,5 @@ User documentation for operators, administrators and developers, derived from th
 - [Synchronization](sync.md)
 - [ACME DNS-01 and DNS UPDATE](acme.md)
 - [MCP server](mcp.md)
+- [Backup and restoration](backup.md)
 - [Performance](performance.md)

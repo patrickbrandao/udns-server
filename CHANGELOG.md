@@ -7,6 +7,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- Encrypted local and S3-compatible backups, daily scheduler, and restoration (`internal/backup`, `docs/backup.md`):
+  exports consistent store snapshots via `store.ExportSnapshot` (excluding sessions, access logs, `master.key`, group
+  secret, and local configuration), compresses with gzip and encrypts with AES-256-GCM using the 32-byte `backup.key`
+  and authenticated fixed binary header AAD (format version, SQLite schema version, UTC timestamp, nonce, server name);
+  provides zero-write `Verify` rejecting tampered files, wrong keys, zip bombs, and future format/schema versions while
+  accepting older schemas; writes local backups atomically (`0700`/`0600`, `O_EXCL|O_NOFOLLOW`) with `backup.local.keep`
+  rotation; implements a zero-dependency path-style S3 client with AWS Signature Version 4 (`PutObject`, `GetObject`,
+  `DeleteObject`, paginated `ListObjectsV2`, `<prefix>/<server_name>/` layout, and `backup.s3.max_age` retention);
+  schedules daily UTC backups with random jitter up to 30 minutes and exponential S3 upload retries until the next
+  scheduled run with status warnings and `udns_backup_*` metrics; and supports full `--new-group` restoration (fresh
+  `master.key`, new `ServerID`, unset `group_id`, identical DNSSEC DS records, `--force` guard) and `--zone` live
+  restoration as new `SourceCLI` edits.
 - Phase F4 HTTP API routes and full 43/43 role matrix (`internal/api`, `test/roles/matrix.go`, `docs/api.md`):
   implemented `PUT /zones/{zone}/query-log` (plus live `zone.query_log` state and `?query_log` filtering on `GET /zones`
   and `GET /zones/{zone}`), `GET`/`PUT /query-log`, `GET /query-log/entries` (with `409 log_unavailable` when query logs

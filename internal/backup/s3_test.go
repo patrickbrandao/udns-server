@@ -1,0 +1,432 @@
+package backup
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/config"
+)
+
+// mockS3Server is a path-style S3 test server that strictly verifies AWS Signature Version 4
+// HMAC-SHA256 signatures on every request and supports PutObject, GetObject, DeleteObject,
+// and paginated ListObjectsV2.
+type mockS3Server struct {
+	mu        sync.Mutex
+	bucket    string
+	region    string
+	accessKey string
+	secretKey string
+	pageSize  int
+	failPut   int // number of upcoming PUT requests to fail with 500
+	objects   map[string]mockS3Obj
+	requests  []string
+	server    *httptest.Server
+}
+
+type mockS3Obj struct {
+	data         []byte
+	lastModified time.Time
+}
+
+func newMockS3(t *testing.T, bucket, region, accessKey, secretKey string) *mockS3Server {
+	t.Helper()
+	m := &mockS3Server{
+		bucket:    bucket,
+		region:    region,
+		accessKey: accessKey,
+		secretKey: secretKey,
+		pageSize:  1000,
+		objects:   make(map[string]mockS3Obj),
+	}
+	m.server = httptest.NewServer(http.HandlerFunc(m.handle))
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+func (m *mockS3Server) verifySigV4(r *http.Request, body []byte) (bool, string) {
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 ") {
+		return false, "missing AWS4-HMAC-SHA256 prefix"
+	}
+	parts := strings.Split(strings.TrimPrefix(auth, "AWS4-HMAC-SHA256 "), ",")
+	kv := make(map[string]string, len(parts))
+	for _, p := range parts {
+		k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+		if !ok {
+			return false, "malformed auth header"
+		}
+		kv[k] = v
+	}
+	cred := kv["Credential"]
+	signedHeaders := kv["SignedHeaders"]
+	gotSig := kv["Signature"]
+	if cred == "" || signedHeaders == "" || gotSig == "" {
+		return false, "incomplete auth parameters"
+	}
+	credParts := strings.Split(cred, "/")
+	if len(credParts) != 5 {
+		return false, "malformed credential scope"
+	}
+	if credParts[0] != m.accessKey || credParts[2] != m.region || credParts[3] != "s3" || credParts[4] != "aws4_request" {
+		return false, "credential mismatch"
+	}
+	dateStamp := credParts[1]
+	amzDate := r.Header.Get("X-Amz-Date")
+	if amzDate == "" || !strings.HasPrefix(amzDate, dateStamp+"T") {
+		return false, "x-amz-date mismatch"
+	}
+	payloadHash := sha256Hex(body)
+	if r.Header.Get("X-Amz-Content-Sha256") != payloadHash {
+		return false, "x-amz-content-sha256 mismatch"
+	}
+
+	// Recompute canonical headers from SignedHeaders.
+	var canonHdrs strings.Builder
+	for hName := range strings.SplitSeq(signedHeaders, ";") {
+		var val string
+		if hName == "host" {
+			val = r.Host
+		} else {
+			val = r.Header.Get(hName)
+		}
+		canonHdrs.WriteString(hName)
+		canonHdrs.WriteByte(':')
+		canonHdrs.WriteString(collapseSpaces(val))
+		canonHdrs.WriteByte('\n')
+	}
+
+	canonURI := r.URL.EscapedPath()
+	// Recompute canonical query string from URL query.
+	var qParams [][2]string
+	for k, vals := range r.URL.Query() {
+		for _, v := range vals {
+			qParams = append(qParams, [2]string{k, v})
+		}
+	}
+	canonQuery := awsCanonicalQuery(qParams)
+
+	canonicalRequest := strings.Join([]string{
+		r.Method,
+		canonURI,
+		canonQuery,
+		canonHdrs.String(),
+		signedHeaders,
+		payloadHash,
+	}, "\n")
+
+	scope := dateStamp + "/" + m.region + "/s3/aws4_request"
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		sha256Hex([]byte(canonicalRequest)),
+	}, "\n")
+
+	signingKey := awsSigningKey(m.secretKey, dateStamp, m.region, "s3")
+	wantSig := hex.EncodeToString(hmacSHA256(signingKey, []byte(stringToSign)))
+	if !hmac.Equal([]byte(gotSig), []byte(wantSig)) {
+		return false, "signature mismatch"
+	}
+	return true, ""
+}
+
+func (m *mockS3Server) handle(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	_ = r.Body.Close()
+
+	if ok, reason := m.verifySigV4(r, body); !ok {
+		http.Error(w, "<Error><Code>SignatureDoesNotMatch</Code><Message>"+reason+"</Message></Error>", http.StatusForbidden)
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requests = append(m.requests, r.Method+" "+r.URL.RequestURI())
+
+	trimmed := strings.TrimPrefix(r.URL.Path, "/")
+	bucket, key, hasKey := strings.Cut(trimmed, "/")
+	if bucket != m.bucket {
+		http.Error(w, "<Error><Code>NoSuchBucket</Code></Error>", http.StatusNotFound)
+		return
+	}
+
+	if r.Method == http.MethodGet && (!hasKey || key == "") && r.URL.Query().Get("list-type") == "2" {
+		m.handleListV2(w, r)
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPut:
+		if m.failPut > 0 {
+			m.failPut--
+			http.Error(w, "<Error><Code>InternalError</Code></Error>", http.StatusInternalServerError)
+			return
+		}
+		m.objects[key] = mockS3Obj{
+			data:         bytes.Clone(body),
+			lastModified: time.Now().UTC(),
+		}
+		w.WriteHeader(http.StatusOK)
+	case http.MethodGet:
+		obj, ok := m.objects[key]
+		if !ok {
+			http.Error(w, "<Error><Code>NoSuchKey</Code></Error>", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(obj.data)
+	case http.MethodDelete:
+		delete(m.objects, key)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (m *mockS3Server) handleListV2(w http.ResponseWriter, r *http.Request) {
+	prefix := r.URL.Query().Get("prefix")
+	after := r.URL.Query().Get("continuation-token")
+
+	var keys []string
+	for k := range m.objects {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+
+	start := 0
+	if after != "" {
+		for i, k := range keys {
+			if k > after {
+				start = i
+				break
+			}
+			start = len(keys)
+		}
+	}
+
+	end := min(start+m.pageSize, len(keys))
+	res := struct {
+		XMLName               xml.Name           `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListBucketResult"`
+		IsTruncated           bool               `xml:"IsTruncated"`
+		NextContinuationToken string             `xml:"NextContinuationToken,omitempty"`
+		Contents              []listBucketObject `xml:"Contents"`
+	}{}
+	for _, k := range keys[start:end] {
+		obj := m.objects[k]
+		res.Contents = append(res.Contents, listBucketObject{
+			Key:          k,
+			LastModified: obj.lastModified.Format(time.RFC3339),
+			Size:         int64(len(obj.data)),
+			ETag:         `"` + sha256Hex(obj.data)[:32] + `"`,
+		})
+	}
+	if end < len(keys) {
+		res.IsTruncated = true
+		res.NextContinuationToken = keys[end-1]
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	_ = xml.NewEncoder(w).Encode(res)
+}
+
+func s3ConfigFor(m *mockS3Server, prefix string, maxAge time.Duration) config.BackupS3 {
+	return config.BackupS3{
+		Endpoint:  m.server.URL,
+		Bucket:    m.bucket,
+		Prefix:    prefix,
+		Region:    m.region,
+		AccessKey: config.NewSecret(m.accessKey),
+		SecretKey: config.NewSecret(m.secretKey),
+		MaxAge:    maxAge,
+	}
+}
+
+func TestS3ClientSigV4CRUDPaginationAndRotation(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3(t, "udns-backups", "eu-central-1", "AKIAEXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+	mock.pageSize = 2 // force multi-page ListObjectsV2 pagination!
+
+	now := time.Date(2026, 12, 17, 3, 10, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	client, err := NewS3Client(s3ConfigFor(mock, "prod/dns", 30*24*time.Hour), "ns1", nil, clock)
+	if err != nil {
+		t.Fatalf("NewS3Client: %v", err)
+	}
+	if got := client.ObjectPrefix(); got != "prod/dns/ns1/" {
+		t.Fatalf("ObjectPrefix = %q, want prod/dns/ns1/", got)
+	}
+
+	// Upload 5 backups spanning 45 days ago to today, plus one belonging to another server.
+	agesDays := []int{45, 35, 31, 15, 0}
+	for _, age := range agesDays {
+		ts := now.AddDate(0, 0, -age)
+		fname := formatBackupFilename(ts, "ns1")
+		key := client.ObjectKey(fname)
+		payload := []byte("encrypted-backup-day-" + fname)
+		if err := client.PutObject(ctx, key, payload); err != nil {
+			t.Fatalf("PutObject(%s): %v", key, err)
+		}
+		got, err := client.GetObject(ctx, key)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("GetObject(%s) = (%q, %v), want %q", key, got, err, payload)
+		}
+	}
+	// Put another server's old backup that must NOT be touched by ns1 rotation.
+	otherKey := "prod/dns/ns2/" + formatBackupFilename(now.AddDate(0, 0, -60), "ns2")
+	if err := client.PutObject(ctx, otherKey, []byte("ns2-old")); err != nil {
+		t.Fatal(err)
+	}
+
+	// ListBackups must paginate and return all 5 backups for ns1 sorted newest-first.
+	listed, err := client.ListBackups(ctx)
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+	if len(listed) != 5 {
+		t.Fatalf("ListBackups len = %d, want 5", len(listed))
+	}
+	if !listed[0].Timestamp.Equal(now) {
+		t.Fatalf("newest S3 backup = %v, want %v", listed[0].Timestamp, now)
+	}
+
+	// RotateS3 with max_age = 30d deletes ages 45, 35, 31 (3 objects) and keeps 15 and 0.
+	deleted, err := client.RotateS3(ctx, 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("RotateS3: %v", err)
+	}
+	if deleted != 3 {
+		t.Fatalf("RotateS3 deleted = %d, want 3", deleted)
+	}
+	after, err := client.ListBackups(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 2 {
+		t.Fatalf("remaining S3 backups = %d, want 2", len(after))
+	}
+	// Confirm ns2's old backup is still untouched.
+	if _, err := client.GetObject(ctx, otherKey); err != nil {
+		t.Fatalf("ns2 backup was unexpectedly removed: %v", err)
+	}
+
+	// Wrong secret key must be rejected with 403 SignatureDoesNotMatch by mock S3!
+	badCfg := s3ConfigFor(mock, "prod/dns", 30*24*time.Hour)
+	badCfg.SecretKey = config.NewSecret("wrong-secret-key-value")
+	badClient, err := NewS3Client(badCfg, "ns1", nil, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := badClient.PutObject(ctx, badClient.ObjectKey("test.udnsbak"), []byte("x")); !errors.Is(err, ErrS3Request) {
+		t.Fatalf("wrong S3 secret err = %v, want ErrS3Request (403)", err)
+	}
+}
+
+func TestS3ClientDefaultsAndErrors(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockS3(t, "bkt", DefaultS3Region, "ak", "sk")
+	cfg := s3ConfigFor(mock, "", 0)
+	cfg.Region = "" // should default to us-east-1
+	c, err := NewS3Client(cfg, "ns1", nil, nil)
+	if err != nil {
+		t.Fatalf("NewS3Client default region: %v", err)
+	}
+	if c.ObjectPrefix() != "ns1/" {
+		t.Fatalf("empty prefix ObjectPrefix = %q, want ns1/", c.ObjectPrefix())
+	}
+	if err := c.PutObject(ctx, c.ObjectKey("a.udnsbak"), []byte("ok")); err != nil {
+		t.Fatalf("PutObject default region: %v", err)
+	}
+	if err := c.DeleteObject(ctx, c.ObjectKey("a.udnsbak")); err != nil {
+		t.Fatalf("DeleteObject: %v", err)
+	}
+	if _, err := c.GetObject(ctx, c.ObjectKey("missing.udnsbak")); !errors.Is(err, ErrS3Request) {
+		t.Fatalf("missing GetObject err = %v, want ErrS3Request", err)
+	}
+
+	// Invalid configs return ErrS3NotConfigured.
+	if _, err := NewS3Client(config.BackupS3{}, "ns1", nil, nil); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("empty config err = %v", err)
+	}
+	if _, err := NewS3Client(config.BackupS3{Endpoint: "http://127.0.0.1:9000"}, "ns1", nil, nil); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("missing bucket err = %v", err)
+	}
+	if _, err := NewS3Client(config.BackupS3{Endpoint: "http://127.0.0.1:9000", Bucket: "bkt"}, "ns1", nil, nil); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("missing creds err = %v", err)
+	}
+	if _, err := NewS3Client(config.BackupS3{
+		Endpoint:  "ftp://127.0.0.1:9000",
+		Bucket:    "bkt",
+		AccessKey: config.NewSecret("ak"),
+		SecretKey: config.NewSecret("sk"),
+	}, "ns1", nil, nil); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("bad scheme err = %v", err)
+	}
+
+	// Oversized GetObject is rejected with ErrPayloadTooLarge.
+	if err := c.PutObject(ctx, c.ObjectKey("big.udnsbak"), bytes.Repeat([]byte("A"), 128)); err != nil {
+		t.Fatal(err)
+	}
+	origMax := maxBackupFileSize
+	maxBackupFileSize = 64
+	t.Cleanup(func() { maxBackupFileSize = origMax })
+	if _, err := c.GetObject(ctx, c.ObjectKey("big.udnsbak")); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("oversized GetObject err = %v, want ErrPayloadTooLarge", err)
+	}
+	maxBackupFileSize = origMax
+
+	// Redirect refusal and malformed XML / 500 responses.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut:
+			http.Redirect(w, r, "http://evil.invalid/", http.StatusFound)
+		case r.Method == http.MethodDelete:
+			http.Error(w, strings.Repeat("X", 400), http.StatusInternalServerError)
+		case r.URL.Query().Get("list-type") == "2":
+			_, _ = w.Write([]byte("<broken-xml"))
+		}
+	}))
+	defer errSrv.Close()
+	errClient, err := NewS3Client(config.BackupS3{
+		Endpoint:  errSrv.URL,
+		Bucket:    "bkt",
+		AccessKey: config.NewSecret("ak"),
+		SecretKey: config.NewSecret("sk"),
+	}, "ns1", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errClient.PutObject(ctx, "k", []byte("v")); !errors.Is(err, ErrS3Request) {
+		t.Fatalf("redirect PutObject err = %v, want ErrS3Request", err)
+	}
+	if err := errClient.DeleteObject(ctx, "k"); !errors.Is(err, ErrS3Request) {
+		t.Fatalf("500 DeleteObject err = %v, want ErrS3Request", err)
+	}
+	if _, err := errClient.ListObjectsV2(ctx, ""); !errors.Is(err, ErrS3Request) {
+		t.Fatalf("bad XML ListObjectsV2 err = %v, want ErrS3Request", err)
+	}
+
+	// Utility helper coverage.
+	if got := awsURIEncodePath(""); got != "/" {
+		t.Fatalf("awsURIEncodePath empty = %q", got)
+	}
+	if got := awsURIEncodePath("rel/path with space"); got != "/rel/path%20with%20space" {
+		t.Fatalf("awsURIEncodePath rel = %q", got)
+	}
+	if _, err := parseS3Time("not-a-time"); err == nil {
+		t.Fatal("parseS3Time accepted invalid time")
+	}
+}

@@ -1,0 +1,590 @@
+package backup
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/store"
+)
+
+const (
+	// Batch size safety budgets for RestoreZone commits (below store.MaxBatchItems=1000 and MaxBatchSize=1 MiB).
+	maxRestoreBatchItems = 500
+	maxRestoreBatchBytes = 512 << 10
+)
+
+// RestoreResult summarizes a completed --new-group restoration.
+type RestoreResult struct {
+	NewServerID store.ServerID `json:"new_server_id"`
+	Header      Header         `json:"-"`
+	Info        VerifyResult   `json:"backup"`
+}
+
+// RestoreZoneResult summarizes a completed --zone restoration into a live store.
+type RestoreZoneResult struct {
+	Zone           string          `json:"zone"`
+	Created        bool            `json:"created"`
+	RRsetsRestored int             `json:"rrsets_restored"`
+	ChangesApplied int             `json:"changes_applied"`
+	Batches        []store.Version `json:"batches,omitempty"`
+}
+
+// RestoreNewGroup validates backupPath completely before touching targetDataDir, refuses
+// existing data unless force is true, and builds a clean database with a fresh master.key,
+// fresh ServerID, and unset group_id using store.ImportBackupSnapshot (specs/015).
+// All zones, RRsets, DNSSEC keys (preserving the exact DS), accounts, permissions, tokens,
+// TSIG keys, and history are restored, without sessions or access logs.
+func RestoreNewGroup(ctx context.Context, backupPath string, key []byte, targetDataDir string, force bool) (*RestoreResult, error) {
+	if targetDataDir == "" {
+		return nil, errors.New("backup: target data directory is empty")
+	}
+
+	// 1. Validate and decode the backup completely BEFORE touching targetDataDir (specs/015:60).
+	decoded, err := ReadBackup(backupPath, key)
+	if err != nil {
+		return nil, err
+	}
+
+	targetAbs, err := filepath.Abs(targetDataDir)
+	if err != nil {
+		return nil, fmt.Errorf("backup: resolve target directory: %w", err)
+	}
+
+	// 2. Check for existing database files before creating or modifying anything (specs/015:46).
+	hasData, err := targetHasStoreData(targetAbs)
+	if err != nil {
+		return nil, err
+	}
+	if hasData && !force {
+		return nil, ErrTargetNotEmpty
+	}
+
+	// 3. Ensure targetDataDir exists and lock it exclusively so we never race a running server.
+	if err := os.MkdirAll(targetAbs, 0o750); err != nil {
+		return nil, fmt.Errorf("backup: create target data directory: %w", err)
+	}
+	lockFile, err := lockDirectory(targetAbs)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = lockFile.Close() }()
+
+	// Reject symlinks at critical database paths before writing.
+	for _, name := range []string{"udns.db", "udns.db-wal", "udns.db-shm", "master.key"} {
+		if info, lerr := os.Lstat(filepath.Join(targetAbs, name)); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("backup: target %s: %w", name, ErrSymlink)
+		}
+	}
+
+	// 4. Stage the restored database in a private temporary folder inside targetAbs so any
+	// import failure leaves existing files untouched.
+	stageDir, err := os.MkdirTemp(targetAbs, ".udns-restore-*")
+	if err != nil {
+		return nil, fmt.Errorf("backup: create staging directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(stageDir) }()
+	if err := os.Chmod(stageDir, 0o700); err != nil { //nolint:gosec // G302: private staging directory needs 0700
+		return nil, fmt.Errorf("backup: chmod staging directory: %w", err)
+	}
+
+	st, err := store.Open(ctx, stageDir)
+	if err != nil {
+		return nil, fmt.Errorf("backup: initialize staged store: %w", err)
+	}
+	if err := st.ImportBackupSnapshot(ctx, decoded.Chunks, true); err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("backup: import snapshot: %w", err)
+	}
+	newID := st.ServerID()
+	if err := st.Close(); err != nil {
+		return nil, fmt.Errorf("backup: close staged store: %w", err)
+	}
+
+	// 5. Remove stale database sidecar files in targetAbs and move master.key + udns.db into place.
+	if err := cleanOldStoreSidecars(targetAbs); err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"master.key", "udns.db"} {
+		src := filepath.Join(stageDir, name)
+		dst := filepath.Join(targetAbs, name)
+		if err := os.Rename(src, dst); err != nil {
+			return nil, fmt.Errorf("backup: install %s: %w", name, err)
+		}
+	}
+	// If WAL remained in staging (unexpected after Close, but handled safely), move it too.
+	for _, side := range []string{"udns.db-wal", "udns.db-shm"} {
+		src := filepath.Join(stageDir, side)
+		if _, statErr := os.Lstat(src); statErr == nil {
+			if err := os.Rename(src, filepath.Join(targetAbs, side)); err != nil {
+				return nil, fmt.Errorf("backup: install %s: %w", side, err)
+			}
+		}
+	}
+
+	// Fsync target directory so renames are durable.
+	if df, derr := os.OpenFile(targetAbs, os.O_RDONLY, 0); derr == nil { //nolint:gosec // G304: targetAbs is the validated restore directory
+		_ = df.Sync()
+		_ = df.Close()
+	}
+
+	return &RestoreResult{
+		NewServerID: newID,
+		Header:      decoded.Header,
+		Info:        decoded.Info,
+	}, nil
+}
+
+func targetHasStoreData(dir string) (bool, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("backup: stat target data directory: %w", err)
+	}
+	if !info.IsDir() {
+		return false, errors.New("backup: target data path is not a directory")
+	}
+	for _, name := range []string{"udns.db", "udns.db-wal", "udns.db-shm", "master.key"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return true, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("backup: stat %s: %w", name, err)
+		}
+	}
+	return false, nil
+}
+
+func lockDirectory(dir string) (*os.File, error) {
+	//nolint:gosec // G304: dir is the validated target data directory
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, fmt.Errorf("backup: open target directory: %w", err)
+	}
+	raw, err := f.SyscallConn()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("backup: lock target directory: %w", err)
+	}
+	var lockErr error
+	ctrlErr := raw.Control(func(fd uintptr) {
+		for {
+			lockErr = syscall.Flock(int(fd), syscall.LOCK_EX|syscall.LOCK_NB)
+			if !errors.Is(lockErr, syscall.EINTR) {
+				return
+			}
+		}
+	})
+	if err := errors.Join(ctrlErr, lockErr); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("backup: target directory is locked by a running server: %w", store.ErrInUse)
+		}
+		return nil, fmt.Errorf("backup: lock target directory: %w", err)
+	}
+	return f, nil
+}
+
+func cleanOldStoreSidecars(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("backup: read target directory: %w", err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name == "udns.db-wal" || name == "udns.db-shm" || strings.HasPrefix(name, "udns.db.schema-") {
+			full := filepath.Join(dir, name)
+			if fi, lerr := os.Lstat(full); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("backup: remove %s: %w", name, ErrSymlink)
+			}
+			if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("backup: remove stale %s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// RestoreZone validates backupPath, extracts the requested zone (metadata and active RRsets),
+// and applies it as a new edit (store.SourceCLI) in liveStore so it propagates across the
+// synchronization group like any other edit (specs/015:42).
+func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *store.Store, zoneName string, author string) (*RestoreZoneResult, error) {
+	if liveStore == nil {
+		return nil, errors.New("backup: live store is nil")
+	}
+	zname, err := dns.ParseName(strings.TrimSpace(zoneName))
+	if err != nil || zname.IsRoot() {
+		return nil, fmt.Errorf("%w: invalid zone name %q", ErrZoneNotFound, zoneName)
+	}
+	zname = zname.Lower()
+	if author == "" {
+		author = "cli"
+	}
+
+	// 1. Validate the entire backup file before reading or writing liveStore.
+	decoded, err := ReadBackup(backupPath, key)
+	if err != nil {
+		return nil, err
+	}
+
+	// 2. Extract the zone metadata and live active RRsets from the snapshot chunks.
+	zk := store.ZoneKey(zname)
+	zoneItem, rrsets, err := extractZoneFromChunks(decoded.Chunks, zk)
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. Inspect current live state for zk.
+	curZone, err := liveStore.Item(ctx, zk)
+	zoneExists := true
+	if errors.Is(err, store.ErrNotFound) {
+		zoneExists = false
+	} else if err != nil {
+		return nil, fmt.Errorf("backup: inspect live zone %s: %w", zname, err)
+	}
+
+	res := &RestoreZoneResult{
+		Zone:           zname.String(),
+		Created:        !zoneExists,
+		RRsetsRestored: len(rrsets),
+	}
+
+	if !zoneExists {
+		batches, err := commitNewZone(ctx, liveStore, zk, zoneItem.Value, rrsets, author)
+		if err != nil {
+			return nil, err
+		}
+		res.ChangesApplied = 1 + len(rrsets)
+		res.Batches = batches
+		return res, nil
+	}
+
+	// Zone already exists: diff metadata and RRsets, grouping per owner name so CNAME swaps stay atomic.
+	curSets, err := liveStore.Items(ctx, store.Query{Kind: store.KindRRset, Zone: &zk.Zone, View: zk.View})
+	if err != nil {
+		return nil, fmt.Errorf("backup: list live rrsets of %s: %w", zname, err)
+	}
+	batches, applied, err := commitExistingZoneDiff(ctx, liveStore, zk, curZone, zoneItem.Value, curSets, rrsets, author)
+	if err != nil {
+		return nil, err
+	}
+	res.ChangesApplied = applied
+	res.Batches = batches
+	return res, nil
+}
+
+// extractZoneFromChunks extracts the live KindZone metadata and settled active RRsets for zk.
+func extractZoneFromChunks(chunks []store.SnapshotChunk, zk store.Key) (store.SnapshotItem, []store.SnapshotRRset, error) {
+	var zoneItem store.SnapshotItem
+	foundZone := false
+	var rawSets []store.SnapshotRRset
+
+	for _, chunk := range chunks {
+		for _, it := range chunk.Items {
+			if it.Key.Kind == store.KindZone && it.Key.Zone.Equal(zk.Zone) && it.Key.View == zk.View {
+				zoneItem = it
+				foundZone = true
+			}
+		}
+		for _, rr := range chunk.RRsets {
+			if rr.Key.Kind == store.KindRRset && rr.Key.Zone.Equal(zk.Zone) && rr.Key.View == zk.View {
+				rawSets = append(rawSets, rr)
+			}
+		}
+	}
+	if !foundZone || zoneItem.Value.IsZero() {
+		return store.SnapshotItem{}, nil, fmt.Errorf("%w: %s", ErrZoneNotFound, zk.Zone)
+	}
+
+	// Keep only live RRsets belonging to this creation of the zone (at or above floor)
+	// with editable types, and settle any CNAME vs non-CNAME conflicts at the same name
+	// using the store's newest-version-wins rule (D-0017).
+	byName := make(map[dns.Name][]store.SnapshotRRset)
+	for _, rr := range rawSets {
+		if rr.Value.IsZero() || rr.Created.Less(zoneItem.Floor) || !rr.Key.Type.Editable() {
+			continue
+		}
+		rr.Key.Zone = rr.Key.Zone.Lower()
+		rr.Key.Name = rr.Key.Name.Lower()
+		byName[rr.Key.Name] = append(byName[rr.Key.Name], rr)
+	}
+
+	var active []store.SnapshotRRset
+	for _, sets := range byName {
+		active = append(active, settleActiveBackupRRsets(sets)...)
+	}
+	slices.SortFunc(active, func(a, b store.SnapshotRRset) int {
+		return cmp.Or(a.Key.Name.Compare(b.Key.Name), cmp.Compare(a.Key.Type, b.Key.Type))
+	})
+	return zoneItem, active, nil
+}
+
+// settleActiveBackupRRsets resolves CNAME vs non-CNAME conflicts at one owner name
+// identically to store (the newest version wins, D-0017).
+func settleActiveBackupRRsets(sets []store.SnapshotRRset) []store.SnapshotRRset {
+	var cname *store.SnapshotRRset
+	var newestOther store.Version
+	hasOther := false
+	for i := range sets {
+		if sets[i].Key.Type == dns.TypeCNAME {
+			cname = &sets[i]
+		} else {
+			hasOther = true
+			if newestOther.Less(sets[i].Version) {
+				newestOther = sets[i].Version
+			}
+		}
+	}
+	if cname == nil || !hasOther {
+		return sets
+	}
+	if newestOther.Less(cname.Version) {
+		return []store.SnapshotRRset{*cname}
+	}
+	out := make([]store.SnapshotRRset, 0, len(sets)-1)
+	for _, s := range sets {
+		if s.Key.Type != dns.TypeCNAME {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func editItemForBackupRRset(rr store.SnapshotRRset, base store.Version) store.EditItem {
+	val := rr.Value
+	if val.RRset != nil {
+		val = store.Value{RRset: val.RRset}
+	} else if val.Raw != nil {
+		val = store.Value{Raw: val.Raw}
+	}
+	return store.EditItem{
+		Key:   rr.Key,
+		Base:  base,
+		Value: val,
+	}
+}
+
+func estimateEditItemSize(it store.EditItem) int {
+	n := 128 + it.Key.Zone.Len() + it.Key.Name.Len() + len(it.Value.Data)
+	if it.Value.Raw != nil {
+		for _, d := range it.Value.Raw.Data {
+			n += len(d) + 8
+		}
+	} else if it.Value.RRset != nil {
+		for r := range it.Value.RRset.Records() {
+			n += len(r.Data) + 8
+		}
+	}
+	return n
+}
+
+func commitNewZone(ctx context.Context, liveStore *store.Store, zk store.Key, zoneVal store.Value, rrsets []store.SnapshotRRset, author string) ([]store.Version, error) {
+	// Put KindZone, apex SOA, and apex NS first so the initial batch satisfies ErrZoneNeeds.
+	first := []store.EditItem{{Key: zk, Value: zoneVal}}
+	var rest []store.EditItem
+	for _, rr := range rrsets {
+		ei := editItemForBackupRRset(rr, store.Version{})
+		if rr.Key.Name.Equal(zk.Zone) && (rr.Key.Type == dns.TypeSOA || rr.Key.Type == dns.TypeNS) {
+			first = append(first, ei)
+		} else {
+			rest = append(rest, ei)
+		}
+	}
+
+	var batches []store.Version
+	cur := first
+	curSize := 0
+	for _, it := range cur {
+		curSize += estimateEditItemSize(it)
+	}
+	for _, it := range rest {
+		sz := estimateEditItemSize(it)
+		if len(cur) >= maxRestoreBatchItems || curSize+sz > maxRestoreBatchBytes {
+			res, err := liveStore.Commit(ctx, store.Edit{Author: author, Source: store.SourceCLI, Items: cur})
+			if err != nil {
+				return nil, fmt.Errorf("backup: commit restored zone %s: %w", zk.Zone, err)
+			}
+			batches = append(batches, res.Version)
+			cur = nil
+			curSize = 0
+		}
+		cur = append(cur, it)
+		curSize += sz
+	}
+	if len(cur) > 0 {
+		res, err := liveStore.Commit(ctx, store.Edit{Author: author, Source: store.SourceCLI, Items: cur})
+		if err != nil {
+			return nil, fmt.Errorf("backup: commit restored zone %s: %w", zk.Zone, err)
+		}
+		batches = append(batches, res.Version)
+	}
+	return batches, nil
+}
+
+func commitExistingZoneDiff(
+	ctx context.Context,
+	liveStore *store.Store,
+	zk store.Key,
+	curZone store.Item,
+	backupZoneVal store.Value,
+	curSets []store.Item,
+	backupSets []store.SnapshotRRset,
+	author string,
+) ([]store.Version, int, error) {
+	curByKey := make(map[store.Key]store.Item, len(curSets))
+	for _, it := range curSets {
+		curByKey[it.Key] = it
+	}
+	backupByKey := make(map[store.Key]store.SnapshotRRset, len(backupSets))
+	for _, rr := range backupSets {
+		backupByKey[rr.Key] = rr
+	}
+
+	// Group edits by owner name so any CNAME/non-CNAME swap at one name stays in the same batch.
+	type editGroup struct {
+		items []store.EditItem
+		size  int
+	}
+	var groups []editGroup
+
+	if !equalJSON(curZone.Value.Data, backupZoneVal.Data) {
+		ei := store.EditItem{Key: zk, Base: curZone.Version, Value: backupZoneVal}
+		groups = append(groups, editGroup{items: []store.EditItem{ei}, size: estimateEditItemSize(ei)})
+	}
+
+	namesSet := make(map[dns.Name]struct{})
+	for k := range curByKey {
+		namesSet[k.Name] = struct{}{}
+	}
+	for k := range backupByKey {
+		namesSet[k.Name] = struct{}{}
+	}
+	names := make([]dns.Name, 0, len(namesSet))
+	for n := range namesSet {
+		names = append(names, n)
+	}
+	slices.SortFunc(names, func(a, b dns.Name) int { return a.Compare(b) })
+
+	for _, ownerName := range names {
+		var grp editGroup
+		// First collect puts/updates for this name.
+		for _, rr := range backupSets {
+			if !rr.Key.Name.Equal(ownerName) {
+				continue
+			}
+			cur, exists := curByKey[rr.Key]
+			if exists && cur.Active && equalRRsetValue(rr.Key.Type, cur.Value, rr.Value) {
+				continue
+			}
+			var base store.Version
+			if exists {
+				base = cur.Version
+			}
+			ei := editItemForBackupRRset(rr, base)
+			grp.items = append(grp.items, ei)
+			grp.size += estimateEditItemSize(ei)
+		}
+		// Then collect deletes for this name.
+		for _, cur := range curSets {
+			if !cur.Key.Name.Equal(ownerName) {
+				continue
+			}
+			if _, keep := backupByKey[cur.Key]; keep {
+				continue
+			}
+			ei := store.EditItem{Key: cur.Key, Base: cur.Version}
+			grp.items = append(grp.items, ei)
+			grp.size += estimateEditItemSize(ei)
+		}
+		if len(grp.items) > 0 {
+			groups = append(groups, grp)
+		}
+	}
+
+	if len(groups) == 0 {
+		return nil, 0, nil
+	}
+
+	var batches []store.Version
+	var curBatch []store.EditItem
+	curSize := 0
+	applied := 0
+
+	flush := func() error {
+		if len(curBatch) == 0 {
+			return nil
+		}
+		res, err := liveStore.Commit(ctx, store.Edit{Author: author, Source: store.SourceCLI, Items: curBatch})
+		if err != nil {
+			return fmt.Errorf("backup: commit zone %s restore: %w", zk.Zone, err)
+		}
+		batches = append(batches, res.Version)
+		applied += len(curBatch)
+		curBatch = nil
+		curSize = 0
+		return nil
+	}
+
+	for _, g := range groups {
+		if len(curBatch) > 0 && (len(curBatch)+len(g.items) > maxRestoreBatchItems || curSize+g.size > maxRestoreBatchBytes) {
+			if err := flush(); err != nil {
+				return nil, applied, err
+			}
+		}
+		curBatch = append(curBatch, g.items...)
+		curSize += g.size
+	}
+	if err := flush(); err != nil {
+		return nil, applied, err
+	}
+	return batches, applied, nil
+}
+
+func equalJSON(a, b json.RawMessage) bool {
+	var ba, bb bytes.Buffer
+	if len(a) > 0 {
+		_ = json.Compact(&ba, a)
+	}
+	if len(b) > 0 {
+		_ = json.Compact(&bb, b)
+	}
+	return bytes.Equal(ba.Bytes(), bb.Bytes())
+}
+
+func equalRRsetValue(t dns.Type, a, b store.Value) bool {
+	ra := a.Raw
+	rb := b.Raw
+	if ra == nil || rb == nil {
+		return false
+	}
+	if ra.TTL != rb.TTL || len(ra.Data) != len(rb.Data) {
+		return false
+	}
+	for i := range ra.Data {
+		da, db := ra.Data[i], rb.Data[i]
+		if t == dns.TypeSOA {
+			sa, ea := dns.ReadSOA(da)
+			sb, eb := dns.ReadSOA(db)
+			if ea == nil && eb == nil {
+				sa.Serial = 0
+				sb.Serial = 0
+				da = sa.AppendData(nil)
+				db = sb.AppendData(nil)
+			}
+		}
+		if !bytes.Equal(da, db) {
+			return false
+		}
+	}
+	return true
+}
