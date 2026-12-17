@@ -8,5 +8,4 @@ export const simulatedExtras: Extras = {
   notice: <PrototypeNotice />,
   review: <PrototypeLine />,
   signIn: <AccountHint />,
-  future: true,
 };

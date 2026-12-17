@@ -497,6 +497,9 @@ export const api = {
     call(shapes.isServerSwitch, "GET", `/${name}`, { signal }),
   setServerSwitch: (name: ServerSwitchName, current: ServerSwitch, change: ServerSwitchChange) =>
     call(shapes.isServerSwitch, "PUT", `/${name}`, { body: change, version: current.version }),
+  /** `zone` is a whole zone name, or "" for every zone. */
+  queryLogEntries: (zone: string, cursor: string | null, signal: AbortSignal) =>
+    call(shapes.isQueryLog, "GET", query("/query-log/entries", { zone, cursor }), { signal }),
   /** `account` is a whole user name, or "" for everybody. */
   audit: (account: string, cursor: string | null, signal: AbortSignal) =>
     call(shapes.isAudit, "GET", query("/audit", { account, cursor }), { signal }),

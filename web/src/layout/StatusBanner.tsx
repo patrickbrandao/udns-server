@@ -1,13 +1,13 @@
 import { use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router";
-import type { Status } from "../api/types";
+import type { Status, Warning } from "../api/types";
 import { useAccount } from "../session/context";
 import { Data } from "../ui/Data";
 import { Icon } from "../ui/Icon";
 import { Time } from "../ui/Timestamp";
+import { plain } from "../untrusted";
 import { followReview, revealNotice } from "./bars";
-import { useExtras } from "./extras";
 import { StatusSlotContext, useStatus, type StatusValue } from "./status";
 
 interface Description {
@@ -198,8 +198,19 @@ const ends = (until: string | null) =>
     </>
   );
 
+const warningFallbacks: Record<Warning["code"], string> = {
+  clock_skew: "The clock of a server differs from the rest of the group.",
+  incompatible_version: "A server is running an incompatible version.",
+  duplicate_identity: "Two servers share the same identity.",
+  writes_stopped: "The database is not accepting changes.",
+  no_administrator: "There is no active administrator account.",
+  certificate_not_renewed: "The HTTPS certificate could not be renewed.",
+  backup_disabled: "Automatic backups are not enabled.",
+  backup_failed: "The last automatic backup failed.",
+};
+
 /** What administrators turned on, and what asks for one of them. */
-function administratorNotices(status: Status, future: boolean): AdministratorNotice[] {
+function administratorNotices(status: Status): AdministratorNotice[] {
   const { query_log, debug, missing_secrets, warnings } = status;
   const notices: AdministratorNotice[] = [];
   if (query_log.enabled) {
@@ -209,13 +220,7 @@ function administratorNotices(status: Status, future: boolean): AdministratorNot
       text: (
         <>
           Every query to this server is being logged, with the address of who asks
-          {ends(query_log.until)}.
-          {future && (
-            <>
-              {" "}
-              <Link to="/logs">Change query logging</Link>
-            </>
-          )}
+          {ends(query_log.until)}. <Link to="/logs">Change query logging</Link>
         </>
       ),
     });
@@ -226,13 +231,8 @@ function administratorNotices(status: Status, future: boolean): AdministratorNot
       brief: "Debug mode is on.",
       text: (
         <>
-          Debug mode is on{ends(debug.until)}.
-          {future && (
-            <>
-              {" "}
-              <Link to="/logs">Change debug mode</Link>
-            </>
-          )}
+          Debug mode is on{ends(debug.until)}, recording DNS and API requests with IP addresses.{" "}
+          <Link to="/logs">Change debug mode</Link>
         </>
       ),
     });
@@ -244,7 +244,10 @@ function administratorNotices(status: Status, future: boolean): AdministratorNot
     });
   }
   for (const { code, detail } of warnings) {
-    notices.push({ what: code, text: <Data sentence value={detail} /> });
+    notices.push({
+      what: code,
+      text: plain(detail).trim() === "" ? warningFallbacks[code] : <Data sentence value={detail} />,
+    });
   }
   return notices;
 }
@@ -271,12 +274,11 @@ function summaryOf(notices: AdministratorNotice[]): string {
 export function StatusBanner() {
   const { status, failure } = useStatus();
   const { administrator } = useAccount();
-  const { future = false } = useExtras();
   const slot = use(StatusSlotContext);
   const found = status && describe(status);
   if (slot === null) return null;
 
-  const forAdministrators = administrator && status ? administratorNotices(status, future) : [];
+  const forAdministrators = administrator && status ? administratorNotices(status) : [];
   const what = forAdministrators.map((notice) => notice.what).join(" ");
   const [only] = forAdministrators;
   const alone = forAdministrators.length === 1 && failure === undefined && !found;

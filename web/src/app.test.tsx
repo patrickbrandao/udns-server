@@ -56,33 +56,38 @@ describe("layout", () => {
     });
   });
 
-  it("shows F3 screens and hides F4 screens from menus in the product build", async () => {
+  it("shows all administrator screens including Logs and zone query logging in the product build", async () => {
     await api.login("admin", simulatedPassword);
-    const router = createMemoryRouter(routes, { initialEntries: ["/zones/example.net/settings"] });
+    const router = createMemoryRouter(routes, {
+      initialEntries: ["/zones/shop.example.com/settings"],
+    });
     const { unmount } = render(
       <ExtrasContext value={{}}>
         <RouterProvider router={router} />
       </ExtrasContext>,
     );
-    await screen.findByRole("heading", { level: 1, name: "example.net Settings" });
+    await screen.findByRole("heading", { level: 1, name: "shop.example.com Settings" });
     const mainNav = screen.getByRole("navigation", { name: "Main" });
     expect(mainNav.textContent).toContain("Zones");
     expect(mainNav.textContent).toContain("Accounts");
     expect(screen.getByRole("link", { name: "Servers" }).getAttribute("href")).toBe("/servers");
-    expect(screen.queryByRole("link", { name: "Logs" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Logs" }).getAttribute("href")).toBe("/logs");
     const zoneNav = screen.getByRole("navigation", { name: "Zone sections" });
     expect(zoneNav.textContent).toContain("Records");
     expect(zoneNav.textContent).toContain("DNSSEC");
     expect(zoneNav.textContent).toContain("History");
     expect(screen.getByRole("link", { name: "TSIG keys" }).getAttribute("href")).toBe(
-      "/zones/example.net/tsig-keys",
+      "/zones/shop.example.com/tsig-keys",
     );
     expect(zoneNav.textContent).toContain("Settings");
+    expect(screen.getByRole("link", { name: "Change it" }).getAttribute("href")).toBe(
+      "/zones/shop.example.com/settings",
+    );
     expect(screen.getByRole("button", { name: "Delete zone…" })).toBeDefined();
-    expect(screen.queryByRole("button", { name: /query logging/i })).toBeNull();
+    expect(screen.getByRole("button", { name: "Turn query logging off" })).toBeDefined();
     unmount();
 
-    // Editor sees TSIG keys in an editable zone, never Servers or Logs.
+    // Editor sees TSIG keys in an editable zone, never Servers, Logs or Settings.
     setExpectedAccount(undefined);
     await api.login("editor", simulatedPassword);
     const editorRouter = createMemoryRouter(routes, { initialEntries: ["/zones/example.net"] });
@@ -99,7 +104,7 @@ describe("layout", () => {
     expect(screen.queryByRole("link", { name: "Settings" })).toBeNull();
     editorView.unmount();
 
-    // Viewer never sees TSIG keys, Servers or Logs.
+    // Viewer never sees TSIG keys, Servers, Logs or Settings.
     setExpectedAccount(undefined);
     await api.login("viewer", simulatedPassword);
     const viewerRouter = createMemoryRouter(routes, { initialEntries: ["/zones/example.net"] });
@@ -112,6 +117,7 @@ describe("layout", () => {
     expect(screen.queryByRole("link", { name: "TSIG keys" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Servers" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Logs" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Settings" })).toBeNull();
   });
 
   it("hides from other accounts the pages of administrators", async () => {

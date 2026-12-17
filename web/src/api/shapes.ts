@@ -19,6 +19,7 @@ import type {
   Origin,
   Page,
   Permission,
+  QueryEntry,
   Role,
   RRset,
   RRsetValue,
@@ -343,6 +344,30 @@ export const isServers = pageOf(
     lag_ms: orNull(isNumber),
     warnings: listOf(isWarning),
     version: isText,
+  }),
+);
+
+const isTransport = oneOf<QueryEntry["transport"]>({
+  udp: true,
+  tcp: true,
+  dot: true,
+  doh: true,
+});
+
+export const isQueryLog = pageOf(
+  objectOf<QueryEntry>({
+    time: isInstant,
+    server: isFree,
+    client: isText,
+    port: isNumber,
+    transport: isTransport,
+    zone: orNull(isFree),
+    name: isFree,
+    type: isText,
+    rcode: isText,
+    size: isNumber,
+    duration_us: isNumber,
+    view: orNull(isText),
   }),
 );
 

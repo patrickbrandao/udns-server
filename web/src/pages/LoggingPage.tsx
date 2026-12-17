@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { api, type ServerSwitchName } from "../api/client";
+import { api, mayBeDone, type ServerSwitchName } from "../api/client";
 import type { ServerSwitch } from "../api/types";
 import { useAction } from "../hooks/useAction";
 import { usePages } from "../hooks/usePages";
@@ -94,7 +94,11 @@ function SwitchSection({ id, path, title, description, name }: SwitchSectionProp
             path={path}
             name={name}
             current={current}
-            onRead={resource.reload}
+            onRead={() => {
+              resource.reload();
+              refresh();
+            }}
+            onDrop={resource.drop}
             onChanged={(next) => {
               resource.replace(next);
               refresh();
@@ -111,16 +115,22 @@ interface SwitchFormProps {
   name: string;
   current: ServerSwitch;
   onRead: () => void;
+  onDrop: () => void;
   onChanged: (next: ServerSwitch) => void;
 }
 
-function SwitchForm({ path, name, current, onRead, onChanged }: SwitchFormProps) {
+function SwitchForm({ path, name, current, onRead, onDrop, onChanged }: SwitchFormProps) {
   const notify = useNotify();
   const [hours, setHours] = useState("1");
   const { enabled: on, until } = current;
   const change = useAction(async () => {
     const next = { enabled: !on, hours: on ? null : Number(hours) };
-    onChanged(await api.setServerSwitch(path, current, next));
+    try {
+      onChanged(await api.setServerSwitch(path, current, next));
+    } catch (error) {
+      if (mayBeDone(error)) onDrop();
+      throw error;
+    }
     notify(on ? `Turned ${name} off.` : `Turned ${name} on.`);
   });
   return (

@@ -4,6 +4,7 @@ import { Page } from "../layout/Page";
 
 const sections = [
   { path: "", to: "/logs", label: "Query logging and debug" },
+  { path: "queries", to: "/logs/queries", label: "Logged queries" },
   { path: "audit", to: "/logs/audit", label: "Audit" },
   { path: "access", to: "/logs/access", label: "Access" },
 ];

@@ -4,7 +4,6 @@ import { api, ApiError } from "../../api/client";
 import { isProblem } from "../../api/problem";
 import { useResource } from "../../hooks/useResource";
 import { roleMayOpen, usePageHandle } from "../../layout/access";
-import { useExtras } from "../../layout/extras";
 import { Page } from "../../layout/Page";
 import { useSession } from "../../session/context";
 import { ResourceView } from "../../ui/Async";
@@ -38,7 +37,6 @@ export function ZoneLayout() {
 
 function ZoneFrame({ name }: { name: string }) {
   const { access, path } = usePageHandle();
-  const { future } = useExtras();
   const { refusals } = useSession();
   // A 403 of reading the zone itself caused this increment of `refusals`: do not reload the zone
   // without end. Any other failure (such as 503) must not block later reloads.
@@ -195,9 +193,7 @@ function ZoneFrame({ name }: { name: string }) {
                       , until <Time value={zone.query_log.until} />.
                     </>
                   )}{" "}
-                  {canAdminister && future && (
-                    <Link to={zonePath(name, "settings")}>Change it</Link>
-                  )}
+                  {canAdminister && <Link to={zonePath(name, "settings")}>Change it</Link>}
                 </p>
               </Notice>
             )}

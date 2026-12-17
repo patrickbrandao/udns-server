@@ -24,6 +24,7 @@ describe("every page", () => {
     ["admin", "/users/editor"],
     ["admin", "/servers"],
     ["admin", "/logs"],
+    ["admin", "/logs/queries"],
     ["admin", "/logs/audit"],
     ["admin", "/logs/access"],
     ["viewer", "/zones/example.net"],
@@ -50,6 +51,7 @@ describe("every page", () => {
     "/users/editor",
     "/servers",
     "/logs",
+    "/logs/queries",
     "/logs/audit",
     "/logs/access",
   ])("explains an error and recovers: %s", async (path) => {
@@ -78,6 +80,7 @@ describe("every page", () => {
     ["/users", "No accounts."],
     ["/servers", "No servers."],
     ["/logs", "No zone is being logged."],
+    ["/logs/queries", "No queries were logged yet."],
     ["/logs/audit", "Nothing was recorded yet."],
     ["/logs/access", "Nothing was recorded yet."],
   ])("says when there is nothing: %s", async (path, text) => {
@@ -97,6 +100,7 @@ describe("times", () => {
     ["editor", "/account"],
     ["admin", "/users"],
     ["admin", "/servers"],
+    ["admin", "/logs/queries"],
     ["admin", "/logs/audit"],
     ["admin", "/logs/access"],
   ] as const)(
@@ -1143,10 +1147,14 @@ describe("logs", () => {
     await user.selectOptions(await field("Keep debug mode on for"), "72");
     await user.click(await button("Turn debug mode on"));
     expect(await screen.findByText(/Debug mode is on until/)).toBeDefined();
+    expect(screen.getByText(/recording DNS and API requests with IP addresses/)).toBeDefined();
     await user.click(await button("Turn debug mode off"));
     await button("Turn debug mode on");
     await user.click(await button("Turn query logging on"));
     expect(await screen.findByText(/Every query to this server is being logged/)).toBeDefined();
+    expect(screen.getByText(/with the address of who asks/)).toBeDefined();
+    await user.click(await button("Turn query logging off"));
+    await button("Turn query logging on");
   });
 
   it("reads the debug mode again when somebody else changed it first", async () => {
@@ -1162,12 +1170,78 @@ describe("logs", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("pages and filters logged queries, including IPv6, missing zone and duration formatting", async () => {
+    const { user, container } = await renderAs("admin", "/logs/queries");
+    await screen.findByRole("table", { name: "Logged queries" });
+    expect(screen.getByText("First 100 shown.")).toBeDefined();
+    expect(screen.getAllByText(/\[2001:db8:4::9\]:\d+/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText("None").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("1.3 ms").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("41 µs").length).toBeGreaterThan(0);
+    await user.click(await button("Load more"));
+    expect(await screen.findByText("120 in total.")).toBeDefined();
+
+    await paste(user, await field("Zone"), "shop.example.com");
+    await screen.findByText("40 in total.");
+    expect(screen.queryByText("www.example.net")).toBeNull();
+    expect(await seriousViolations(container)).toEqual([]);
+
+    await user.clear(await field("Zone"));
+    await paste(user, await field("Zone"), "empty.example");
+    expect(await screen.findByText("No queries were logged for this zone.")).toBeDefined();
+
+    await user.clear(await field("Zone"));
+    await paste(user, await field("Zone"), "bad..zone");
+    expect(await screen.findByText("Could not load the query log")).toBeDefined();
+    expect(screen.getByText("zone must be a valid DNS name.")).toBeDefined();
+  });
+
+  it("explains 409 log_unavailable clearly and recovers when files become available", async () => {
+    scenario.set({ queryLogUnavailable: true });
+    const { user, container } = await renderAs("admin", "/logs/queries");
+    expect(await screen.findByText("Query log cannot be read here")).toBeDefined();
+    expect(
+      screen.getByText(
+        "The queries are not logged to a file of this server, so the API cannot read them.",
+      ),
+    ).toBeDefined();
+    expect(screen.getByText(/syslog or standard output/)).toBeDefined();
+    expect(await seriousViolations(container)).toEqual([]);
+
+    scenario.set({ queryLogUnavailable: false });
+    await user.click(await button("Try again"));
+    await screen.findByRole("table", { name: "Logged queries" });
+    expect(screen.queryByText("Query log cannot be read here")).toBeNull();
+  });
+
+  it("pages access log and filters audit and access by account", async () => {
+    const { user } = await renderAs("admin", "/logs/access");
+    await screen.findByRole("table", { name: "Access log" });
+    expect(screen.getByText("First 100 shown.")).toBeDefined();
+    await user.click(await button("Load more"));
+    expect(await screen.findByText("130 in total.")).toBeDefined();
+    await paste(user, await field("Account"), "nobody");
+    expect(await screen.findByText("Nothing was recorded for this account.")).toBeDefined();
+  });
+
   it.each(["/logs/audit", "/logs/access"])("filters %s by account", async (path) => {
     const { user } = await renderAs("admin", path);
     await screen.findByRole("table");
     await paste(user, await field("Account"), "nobody");
     expect(await screen.findByText("Nothing was recorded for this account.")).toBeDefined();
   });
+
+  it.each(["editor", "viewer"] as const)(
+    "hides Logs from navigation and refuses all /logs routes for %s",
+    async (username) => {
+      for (const path of ["/logs", "/logs/queries", "/logs/audit", "/logs/access"]) {
+        const { unmount } = await renderAs(username, path);
+        await screen.findByRole("heading", { level: 1, name: "Page not found" });
+        expect(screen.queryByRole("link", { name: "Logs" })).toBeNull();
+        unmount();
+      }
+    },
+  );
 });
 
 describe("prototype controls", () => {

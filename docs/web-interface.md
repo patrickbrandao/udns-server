@@ -6,12 +6,6 @@ the public API under `/api/v1`. It loads nothing from third parties: no fonts, C
 The light and dark themes follow the preference of the operating system. Times appear in the time zone of the browser,
 with UTC beside them.
 
-> **Screens waiting for F4 routes.** Signing in, password changes, zones, reverse zones, records (with dry-run
-> validation before saving), DNSSEC (including `lost_private` recovery), history and restoration, TSIG keys, accounts,
-> permissions, API tokens, servers and the state of the server all talk to the real API and are tested against a real
-> server. Only the screens and controls whose API arrives in F4 (query logging, debug mode, audit and access logs) are
-> hidden from the menus until their routes exist, and remain visible in `npm run dev` with simulated data.
-
 ## Opening it
 
 Open the address of any server of the group in the browser: `https://ns1.example.net/`. The interface is at `/` of the
@@ -64,14 +58,15 @@ end of your session.
 | Your account | everybody | password and API tokens; a token appears once |
 | Accounts | administrators | accounts, roles by zone, password reset, deactivation |
 | Servers | administrators | state, delay, connection and warnings of each server; retirement |
-| Logs | administrators | query logging of the server and of each zone, debug mode, audit and access logs |
+| Logs | administrators | server and per-zone query logging, logged queries (with a clear notice when query logs do not target files), debug mode, audit and access logs |
 
 A page that your role does not open, or a zone that you cannot see, shows no data and no action: only that it was not
 found. This keeps the screens clear; what protects the data is the API, which checks each request.
 
 The state of the server appears at the top of every page when there is something to say: it does not answer, it is
-isolated, or its data is late. Administrators also see whether query logging or debug mode is on, whether secrets of
-other servers have not arrived yet, and what the server warns of, such as a certificate that was not renewed. What is
+isolated, or its data is late. Administrators also see whether query logging or debug mode is on (including that IP
+addresses are recorded and until when), whether secrets of other servers have not arrived yet, and what the server warns
+of, such as automatic backups being disabled or failing, or an HTTPS certificate that was not renewed. What is
 only for administrators is folded in one line when there is another notice, so that all of them fit on a small phone:
 **Details** opens it, also with the keyboard.
 
@@ -239,16 +234,17 @@ checked by `make check` like the rest of the code and is not part of the `udns-s
 
 Part of it tries the interface that the server delivers (`web/scripts/browser/real.mjs`). It compiles `udns-server` and
 starts the binary directly on a free port of `127.0.0.1` (delivering the embedded `web/dist/` interface and the API
-together), with a data folder of its own that is deleted at the end: every F2 and F3 screen in its main flow and an
-error flow (first access and password change, zones and deletion, reverse zones including partial overlap and classless
-blocks, records with dry-run validation and version conflicts, DNSSEC including `ip6.arpa` warnings and `lost_private`
-recovery, TSIG keys, servers, history and restoration, accounts, permissions and API tokens), the role matrix for
-administrators, editors and viewers, two administrators changing the same account, changes undone while being saved, a
-change made right after another save before the list is read again, a session that ends in the middle of a save, two
-tabs where another account signs in while a tab loads or loses its login answer, somebody who loses the role in the zone
-with changes pending, a session ended by a restart and a session whose time is over. It also checks that F4 screens and
-controls are hidden from the menus, that the session is in a cookie that no script reads, and that nothing else stays in
-the browser.
+together), with a data folder of its own that is deleted at the end: every screen of `specs/011` in its main flow and
+an error flow (first access and password change, zones and deletion, reverse zones including partial overlap and
+classless blocks, records with dry-run validation and version conflicts, DNSSEC including `ip6.arpa` warnings and
+`lost_private` recovery, TSIG keys, servers, history and restoration, per-zone and server query logging, logged queries
+including `409 log_unavailable`, debug mode with version conflicts, audit and access logs, operational status warnings,
+accounts, permissions and API tokens), the role matrix for administrators, editors and viewers, two administrators
+changing the same account, changes undone while being saved, a change made right after another save before the list is
+read again, a session that ends in the middle of a save, two tabs where another account signs in while a tab loads or
+loses its login answer, somebody who loses the role in the zone with changes pending, a session ended by a restart and a
+session whose time is over. It also checks that every administrator screen is visible in the menus, that the session is
+in a cookie that no script reads, and that nothing else stays in the browser.
 
 The rest tries every screen with simulated data, which is another build, in `web/node_modules/.cache/simulated`.
 It opens every address of `web/src/routes.tsx` as an administrator, an editor, a reader and an editor in a zone that

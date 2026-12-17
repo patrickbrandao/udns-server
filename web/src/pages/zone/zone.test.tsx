@@ -2034,11 +2034,39 @@ describe("TSIG keys", () => {
 });
 
 describe("settings", () => {
-  it("turns query logging on, with a warning in the zone", async () => {
-    const { user } = await renderAs("admin", "/zones/example.org/settings");
+  it("turns query logging on with a deadline or indefinitely, handles 412 conflict, and turns it off", async () => {
+    const { user, container } = await renderAs("admin", "/zones/example.org/settings");
     await user.selectOptions(await screen.findByLabelText("For how long"), "72");
     await user.click(await button("Turn query logging on"));
     expect(await screen.findByText("The queries to this zone are being logged")).toBeDefined();
+    expect(screen.getByText(/On for this zone, in every server, until/)).toBeDefined();
+    expect(screen.getByRole("link", { name: "Change it" }).getAttribute("href")).toBe(
+      "/zones/example.org/settings",
+    );
+    expect(await seriousViolations(container)).toEqual([]);
+
+    // Another administrator changes query logging meanwhile -> 412 version_conflict -> Read what is there now.
+    const { signal } = new AbortController();
+    const current = await api.zone("example.org", signal);
+    await api.setZoneQueryLog(current, { enabled: true, hours: null });
+    await user.click(await button("Turn query logging off"));
+    await screen.findByText("Could not change query logging");
+    await user.click(await button("Read what is there now"));
+    expect(
+      await screen.findByText(/On for this zone, in every server, with no end set\./),
+    ).toBeDefined();
+    expect(screen.getByText(/has no end set\./)).toBeDefined();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await user.click(await button("Turn query logging off"));
+    await button("Turn query logging on");
+
+    // Turn on indefinitely via the UI ("Until I turn it off").
+    await user.selectOptions(await screen.findByLabelText("For how long"), "");
+    await user.click(await button("Turn query logging on"));
+    expect(
+      await screen.findByText(/On for this zone, in every server, with no end set\./),
+    ).toBeDefined();
     await user.click(await button("Turn query logging off"));
     await button("Turn query logging on");
   });

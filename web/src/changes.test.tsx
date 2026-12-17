@@ -243,7 +243,7 @@ const changes: Record<string, Change> = {
 const others = [
   ...["login", "logout", "me", "status", "zones", "zonesLogging", "zone", "rrsets", "history"],
   ...["planBatch", "planRestore", "dnssec", "tsigKeys", "tokens", "users", "user", "permissions"],
-  ...["servers", "audit", "accessLog", "serverSwitch"],
+  ...["servers", "queryLogEntries", "audit", "accessLog", "serverSwitch"],
 ];
 
 const { signal } = new AbortController();

@@ -10,6 +10,8 @@ export interface Scenario {
   loseNext: boolean;
   /** The server has something that asks for an administrator. */
   warning: boolean;
+  /** The server sends query logs to stdout or syslog instead of files (409 log_unavailable). */
+  queryLogUnavailable: boolean;
 }
 
 const initial: Scenario = {
@@ -18,6 +20,7 @@ const initial: Scenario = {
   conflictNext: false,
   loseNext: false,
   warning: false,
+  queryLogUnavailable: false,
 };
 
 let current = initial;

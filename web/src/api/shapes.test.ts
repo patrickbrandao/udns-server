@@ -134,6 +134,7 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
     const current = await api.serverSwitch("debug", signal);
     return () => api.setServerSwitch("debug", current, { enabled: true, hours: 1 });
   },
+  queryLogEntries: () => Promise.resolve(() => api.queryLogEntries("", null, signal)),
   audit: () => Promise.resolve(() => api.audit("", null, signal)),
   accessLog: () => Promise.resolve(() => api.accessLog("", null, signal)),
 };
@@ -337,6 +338,7 @@ describe("the answer of every operation", () => {
     ["history", ["items", 0, "origin"]],
     ["history", ["items", 0, "changes", 0, "item"]],
     ["history", ["items", 0, "changes", 0, "action"]],
+    ["queryLogEntries", ["items", 0, "transport"]],
     ["audit", ["items", 0, "origin"]],
     ["dnssec", ["state"]],
     ["dnssec", ["denial"]],

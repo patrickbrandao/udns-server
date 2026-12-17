@@ -1,9 +1,11 @@
-// The interface that the server delivers, with a real server behind it: every F2 and F3 screen in
-// its main flow and an error flow (sign-in, password, zones, reverse zones, records with dry-run
+// The interface that the server delivers, with a real server behind it: every F2, F3 and F4 screen
+// in its main flow and an error flow (sign-in, password, zones, reverse zones, records with dry-run
 // simulation, DNSSEC with lost_private recovery, TSIG keys, servers, history and restoration,
-// accounts, permissions and tokens), the role matrix of admin/editor/viewer, two administrators in
-// the same account, what is undone while it is being saved, what is saved right after another save
-// or with a session that ended, two tabs, and who loses the role in a zone.
+// query logging global/per-zone, logged queries including 409 log_unavailable, debug mode, audit
+// and access logs, operational status warnings, accounts, permissions and tokens), the role matrix
+// of admin/editor/viewer, two administrators in the same account, what is undone while it is being
+// saved, what is saved right after another save or with a session that ended, two tabs, and who
+// loses the role in a zone.
 import {
   checkTabOrder,
   controls,
@@ -43,6 +45,14 @@ const refusals = [
   `409 POST /api/v1/zones/${zone}/tsig-keys`,
   new RegExp(`^412 DELETE /api/v1/zones/${zone.replaceAll(".", "\\.")}/tsig-keys/[0-9a-f]+$`),
   "503 GET /api/v1/servers",
+  // F4 query logging, debug mode, audit and access error flows.
+  `412 PUT /api/v1/zones/${zone}/query-log`,
+  "412 PUT /api/v1/debug",
+  "409 GET /api/v1/query-log/entries",
+  "401 GET /api/v1/query-log/entries",
+  "400 GET /api/v1/query-log/entries",
+  "400 GET /api/v1/audit",
+  "400 GET /api/v1/access-log",
   // While the server restarts, and after it, for who had a session.
   "0 GET /api/v1/status",
   "502 GET /api/v1/status",
@@ -148,15 +158,16 @@ async function elsewhere(base, username, password) {
 /** The limit is of requests in a second, and nobody is as fast as this test. */
 const rest = (page) => page.waitForTimeout(1000);
 
-/** Zones, new zone, reverse zone, settings (delete) and F3/F4 menu visibility. */
+/** Zones, new zone, reverse zone, settings (delete) and full admin menu visibility (no hidden screens). */
 async function zonesAndReverse({ page, ask, check, label }) {
-  // F3 "Servers" is shown for administrators; F4 "Logs" stays hidden until F4.
-  if (!(await page.getByRole("link", { name: "Servers", exact: true }).isVisible())) {
-    fail(`${label}: main menu hides "Servers" from administrator`);
+  // All administrator screens are visible in the real product build (zero hidden screens).
+  for (const item of ["Accounts", "Servers", "Logs"]) {
+    if (!(await page.getByRole("link", { name: item, exact: true }).isVisible())) {
+      fail(`${label}: main menu hides "${item}" from administrator`);
+    }
   }
-  if (await page.getByRole("link", { name: "Logs", exact: true }).isVisible()) {
-    fail(`${label}: main menu shows "Logs", whose API is not in F3`);
-  }
+  // Real server without backup.key reports backup_disabled warning to administrators.
+  await page.getByText("Automatic backups are not enabled.").waitFor();
   await rest(page);
   await page.getByRole("link", { name: "New zone", exact: true }).click();
   await page.getByRole("heading", { level: 1, name: "New zone", exact: true }).waitFor();
@@ -193,8 +204,8 @@ async function zonesAndReverse({ page, ask, check, label }) {
     .getByRole("heading", { level: 1, name: "temp.example Settings", exact: true })
     .waitFor();
   await settle(page);
-  if (await button(page, "Turn query logging on").isVisible()) {
-    fail(`${label}: settings shows query logging, whose API is not in F3`);
+  if (!(await button(page, "Turn query logging on").isVisible())) {
+    fail(`${label}: settings hides query logging from administrator`);
   }
   await button(page, "Delete zone…").click();
   const del = dialogOf(page, "Delete zone");
@@ -767,6 +778,137 @@ async function historyAndRestore({ page, ask, check, label }) {
   await button(compare, "Cancel").click();
 }
 
+/** F4 screens against the real server: zone/server query logging, debug mode, logged queries, audit and access. */
+async function logsAndQueryLoggingFlow({ page, ask, check, label }) {
+  // 1. Zone query logging: indefinite, 412 conflict + recovery, deadline, then listed under /logs.
+  await rest(page);
+  await goTo(page, `/zones/${zone}/settings`, `${zone} Settings`);
+  await page.getByLabel("For how long").selectOption("");
+  await button(page, "Turn query logging on").click();
+  await page.getByText("The queries to this zone are being logged").waitFor();
+  await page.getByText(/On for this zone, in every server, with no end set\./).waitFor();
+  if (!(await page.getByRole("link", { name: "Change it", exact: true }).isVisible())) {
+    fail(`${label}: ZoneLayout hides "Change it" link when zone query logging is on`);
+  }
+  await check(page, "F4 zone query logging on without end");
+
+  // Trigger a real 412 version_conflict on PUT /zones/{zone}/query-log.
+  const currentZone = await ask("GET", `/zones/${zone}`);
+  await ask("PUT", `/zones/${zone}/query-log`, { enabled: true, hours: 4 }, currentZone.version);
+  await button(page, "Turn query logging off").click();
+  await page.getByText("Could not change query logging").waitFor();
+  await check(page, "F4 zone query logging 412 conflict");
+  await button(page, "Read what is there now").click();
+  await page.getByText(/On for this zone, in every server, until/).waitFor();
+
+  // 2. Main Logs screen (/logs): zones being logged, server query logging, debug mode, status banner & 412 conflict.
+  await rest(page);
+  await page.getByRole("link", { name: "Logs", exact: true }).click();
+  await page
+    .getByRole("heading", { level: 1, name: "Query logging and debug", exact: true })
+    .waitFor();
+  await settle(page);
+  await page.getByRole("link", { name: zone, exact: true }).waitFor();
+
+  await page.getByLabel("Keep debug mode on for").selectOption("4");
+  await button(page, "Turn debug mode on").click();
+  await button(page, "Turn debug mode off").waitFor();
+  await button(page, "Turn query logging on").click();
+  await button(page, "Turn query logging off").waitFor();
+
+  // Status banner folds server query logging + debug mode + backup_disabled warning.
+  const folded = page.getByText(
+    "Query logging is on. Debug mode is on. 1 warning for administrators.",
+  );
+  await folded.waitFor();
+  await folded.click();
+  await page
+    .getByText(/Every query to this server is being logged, with the address of who asks/)
+    .waitFor();
+  await page.getByText(/recording DNS and API requests with IP addresses/).waitFor();
+  await page.getByText("Automatic backups are not enabled.").waitFor();
+  await check(page, "F4 logs query logging and debug on");
+  await folded.click();
+
+  // Real 412 version_conflict on PUT /debug, recovered with Read what is there now.
+  const currentDebug = await ask("GET", "/debug");
+  await ask("PUT", "/debug", { enabled: false, hours: null }, currentDebug.version);
+  await button(page, "Turn debug mode off").click();
+  await page.getByText("Could not change debug mode").waitFor();
+  await check(page, "F4 debug mode 412 conflict");
+  await button(page, "Read what is there now").click();
+  await button(page, "Turn debug mode on").waitFor();
+
+  // Turn off server query logging and per-zone query logging cleanly.
+  await button(page, "Turn query logging off").click();
+  await button(page, "Turn query logging on").waitFor();
+  await page.getByRole("link", { name: zone, exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: `${zone} Settings`, exact: true }).waitFor();
+  await settle(page);
+  await button(page, "Turn query logging off").click();
+  await button(page, "Turn query logging on").waitFor();
+
+  // 3. Logged queries (/logs/queries): empty file state + 400 malformed zone error.
+  await rest(page);
+  await goTo(page, "/logs/queries", "Logged queries");
+  await page.getByText("No queries were logged yet.").waitFor();
+  await check(page, "F4 logged queries empty", { buttons: false });
+  await page.getByLabel("Zone", { exact: true }).fill("bad..zone");
+  await page.getByText("Could not load the query log").waitFor();
+  await check(page, "F4 logged queries invalid zone");
+  await page.getByLabel("Zone", { exact: true }).fill("");
+  await page.getByText("No queries were logged yet.").waitFor();
+
+  // 4. Audit log (/logs/audit): real administrative actions, account filter, empty & 400 error.
+  await rest(page);
+  await page.getByRole("link", { name: "Audit", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Audit", exact: true }).waitFor();
+  await settle(page);
+  await page.getByText("debug.set").first().waitFor();
+  await page.getByText("query_log.set").first().waitFor();
+  await page.getByText("zone.query_log").first().waitFor();
+  await check(page, "F4 audit log", { buttons: (await button(page, "Load more").count()) > 0 });
+  await page.getByLabel("Account", { exact: true }).fill("nobody");
+  await page.getByText("Nothing was recorded for this account.").waitFor();
+  await page.getByLabel("Account", { exact: true }).fill("bad account!");
+  await page.getByText("Could not load the audit log").waitFor();
+  await check(page, "F4 audit log invalid filter");
+  await page.getByLabel("Account", { exact: true }).fill("");
+  await page.getByText("debug.set").first().waitFor();
+
+  // 5. Access log (/logs/access): real API requests, pagination if >100 items, filter & 400 error.
+  await rest(page);
+  await page.getByRole("link", { name: "Access", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Access", exact: true }).waitFor();
+  await settle(page);
+  await page.getByRole("table", { name: "Access log" }).waitFor();
+  const hasMoreAccess = (await button(page, "Load more").count()) > 0;
+  await check(page, "F4 access log", { buttons: hasMoreAccess });
+  if (hasMoreAccess) {
+    await button(page, "Load more").click();
+    await page.getByText(/in total\.|First \d+ shown\./).waitFor();
+  }
+  await page.getByLabel("Account", { exact: true }).fill("nobody");
+  await page.getByText("Nothing was recorded for this account.").waitFor();
+  await page.getByLabel("Account", { exact: true }).fill("bad account!");
+  await page.getByText("Could not load the access log").waitFor();
+  await check(page, "F4 access log invalid filter");
+  await page.getByLabel("Account", { exact: true }).fill("");
+  await page.getByRole("table", { name: "Access log" }).waitFor();
+}
+
+/** Real 409 log_unavailable when udns-server writes query logs to stdout instead of files. */
+async function queryLogUnavailableFlow({ page, product, check, mine }) {
+  await product.restart({ UDNS_LOG_QUERY: "stdout" });
+  await goTo(page, "/logs/queries", "Logged queries");
+  await signInAgain(page, mine);
+  await page.getByText("Query log cannot be read here").waitFor();
+  await page
+    .getByText("The queries are not logged to a file of this server, so the API cannot read them.")
+    .waitFor();
+  await check(page, "F4 query log unavailable (409)");
+}
+
 /** Only the TTL, right after the address was saved: the row and the form have the new address. */
 async function oneSaveAfterAnother({ page, ask, label }) {
   const pending = page.getByRole("region", { name: "Pending changes" });
@@ -988,10 +1130,13 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
     }
   };
 
-  // Editor in example.net: can edit records, restore and manage TSIG keys; cannot administer zones/DNSSEC/users/servers.
+  // Editor in example.net: can edit records, restore and manage TSIG keys; cannot administer zones/DNSSEC/users/servers/logs.
   await rest(page);
   await goTo(page, "/zones", "Zones");
   await mustHide("editor on /zones", [/^(Accounts|Servers|Logs|New zone|New reverse zone)$/]);
+  if (await page.getByText("Automatic backups are not enabled.").isVisible()) {
+    fail(`${label} (editor on /zones): shows administrator status warning`);
+  }
   await goTo(page, `/zones/${zone}`, `${zone} Records`);
   await mustHide("editor on records", [/^Settings$/]);
   if (!(await page.getByRole("link", { name: "TSIG keys", exact: true }).isVisible())) {
@@ -1017,6 +1162,9 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
     "/users",
     "/servers",
     "/logs",
+    "/logs/queries",
+    "/logs/audit",
+    "/logs/access",
     "/zones/new",
     "/zones/new-reverse",
     `/zones/${zone}/settings`,
@@ -1040,7 +1188,15 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
   await goTo(page, `/zones/${zone}/history`, `${zone} History`);
   await mustHide("viewer on history", [/^(Undo this batch|Compare with now|Restore )/]);
   await check(page, "viewer on history");
-  for (const denied of [`/zones/${zone}/tsig-keys`, `/zones/${zone}/settings`, "/servers"]) {
+  for (const denied of [
+    `/zones/${zone}/tsig-keys`,
+    `/zones/${zone}/settings`,
+    "/servers",
+    "/logs",
+    "/logs/queries",
+    "/logs/audit",
+    "/logs/access",
+  ]) {
     await goTo(page, denied, "Page not found");
   }
 
@@ -1230,6 +1386,7 @@ export async function realFlow(browser, prepared, theme, width) {
     await tsigKeysFlow(admin);
     await serversFlow(admin);
     await historyAndRestore(admin);
+    await logsAndQueryLoggingFlow(admin);
     other.page = await newcomer(other);
     await roleMatrixReal(other, admin);
     await twoTabs({
@@ -1245,6 +1402,7 @@ export async function realFlow(browser, prepared, theme, width) {
     await lostRole(other, admin);
     await goTo(other.page, "/account", "Your account");
     await endedSession(other);
+    await queryLogUnavailableFlow(admin);
     await expiredSession(admin);
     console.log(`ok ${label}: ${inspected} states inspected`);
   } catch (error) {

@@ -1038,6 +1038,28 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
   }
 }
 
+function queryLogEntries(ctx: Context, user: StoredUser) {
+  requireAdministrator(user);
+  if (scenario.get().queryLogUnavailable) {
+    throw new Failure(
+      "log_unavailable",
+      "The queries are not logged to a file of this server, so the API cannot read them.",
+    );
+  }
+  const rawZone = ctx.query.get("zone");
+  let zoneFilter = "";
+  if (rawZone !== null) {
+    const cleaned = rawZone.trim().toLowerCase().replace(/\.$/, "");
+    if (cleaned === "" || nameError(cleaned) !== undefined) {
+      throw new Failure("malformed_request", "zone must be a valid DNS name.");
+    }
+    zoneFilter = cleaned;
+  }
+  const filtered =
+    zoneFilter === "" ? state.queries : state.queries.filter((e) => e.zone === zoneFilter);
+  return paginate(filtered, ctx);
+}
+
 function logPage<T extends { account: string | null }>(ctx: Context, user: StoredUser, all: T[]) {
   requireAdministrator(user);
   const name = (ctx.query.get("account") ?? "").trim().toLowerCase();
@@ -1073,7 +1095,11 @@ function route(ctx: Context): unknown {
     case "debug":
       return serverSwitch(ctx, user, "debug");
     case "query-log":
-      return serverSwitch(ctx, user, "queryLog");
+      if (second === "entries" && rest.length === 0 && ctx.method === "GET") {
+        return queryLogEntries(ctx, user);
+      }
+      if (second === undefined) return serverSwitch(ctx, user, "queryLog");
+      throw new Failure("route_not_found", "The API has no such path.");
     case "audit":
       return logPage(ctx, user, state.audit);
     case "access-log":

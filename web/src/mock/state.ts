@@ -7,6 +7,7 @@ import type {
   HistoryChange,
   Origin,
   Permission,
+  QueryEntry,
   RRset,
   RRsetValue,
   Server,
@@ -73,6 +74,7 @@ export interface State {
   servers: Server[];
   audit: AuditEntry[];
   access: AccessEntry[];
+  queries: QueryEntry[];
   queryLog: ServerSwitch;
   debug: ServerSwitch;
 }
@@ -654,6 +656,33 @@ function seedLogs(state: State): void {
       status,
     };
   });
+  const sampleQueries: [string | null, string, string, string, "udp" | "tcp", number, number][] = [
+    ["example.net", "www.example.net", "AAAA", "NOERROR", "udp", 78, 41],
+    ["shop.example.com", "shop.example.com", "A", "NOERROR", "udp", 64, 52],
+    ["example.net", "api.example.net", "A", "NOERROR", "tcp", 96, 1280],
+    ["shop.example.com", "missing.shop.example.com", "A", "NXDOMAIN", "udp", 112, 85],
+    [null, "other.invalid", "A", "REFUSED", "udp", 44, 19],
+    ["example.net", "_dmarc.example.net", "TXT", "NOERROR", "udp", 142, 63],
+  ];
+  state.queries = Array.from({ length: 120 }, (_, i) => {
+    const [zone, name, type, rcode, transport, size, duration_us] = sampleQueries[
+      i % sampleQueries.length
+    ] ?? ["example.net", "www.example.net", "A", "NOERROR", "udp", 64, 40];
+    return {
+      time: isoAt(-(i * 2 + 1) * minute),
+      server: "ns1",
+      client: i % 3 === 0 ? "203.0.113.9" : "2001:db8:4::9",
+      port: 49152 + (i % 1000),
+      transport,
+      zone,
+      name,
+      type,
+      rcode,
+      size,
+      duration_us,
+      view: null,
+    };
+  });
 }
 
 export function createState(): State {
@@ -666,6 +695,7 @@ export function createState(): State {
     servers: [],
     audit: [],
     access: [],
+    queries: [],
     queryLog: { enabled: false, until: null, version: "v0" },
     debug: { enabled: false, until: null, version: "v0" },
   };

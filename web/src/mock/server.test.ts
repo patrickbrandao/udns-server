@@ -133,7 +133,9 @@ describe("permissions", () => {
       api.tsigKeys("example.net", null, signal),
       api.users(null, signal),
       api.servers(null, signal),
+      api.queryLogEntries("", null, signal),
       api.audit("", null, signal),
+      api.accessLog("", null, signal),
       api.serverSwitch("debug", signal),
     ];
     for (const request of refused) expect((await failure(request)).status).toBe(403);
@@ -148,6 +150,7 @@ describe("permissions", () => {
       api.deleteZone(zone),
       api.dnssecAction("example.net", "disable", dnssec.version),
       api.setZoneQueryLog(zone, { enabled: true, hours: null }),
+      api.queryLogEntries("", null, signal),
     ];
     for (const request of refused) expect((await failure(request)).status).toBe(403);
   });
@@ -392,5 +395,13 @@ describe("lists and errors", () => {
     await signIn("admin");
     scenario.set({ responses: "failing" });
     expect((await failure(api.zones("", null, signal))).status).toBe(503);
+  });
+
+  it("answers 409 log_unavailable and 400 malformed_request for query log entries", async () => {
+    await signIn("admin");
+    expect((await failure(api.queryLogEntries("bad..zone", null, signal))).status).toBe(400);
+    scenario.set({ queryLogUnavailable: true });
+    const err = await failure(api.queryLogEntries("", null, signal));
+    expect([err.status, err.code]).toEqual([409, "log_unavailable"]);
   });
 });

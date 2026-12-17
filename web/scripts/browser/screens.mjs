@@ -22,7 +22,7 @@ export const people = {
 /** Actions and pages that not everybody has, by the names of their controls. */
 const restricted = {
   administration:
-    /^(Accounts|Servers|Logs|Query logging and debug|Audit|Access|Go to the accounts|See the servers|Change (query logging|debug mode))$/,
+    /^(Accounts|Servers|Logs|Query logging and debug|Logged queries|Audit|Access|Go to the accounts|See the servers|Change (query logging|debug mode))$/,
   "TSIG keys": /^TSIG keys$/,
   settings: /^(Settings|Change it)$/,
   "create zones": /^(New zone|New reverse zone|Create (the first one|zone|\d+ zones|only .+))$/,
@@ -110,6 +110,7 @@ export const rules = {
   "/users/:user": { heading: "Account editor", ...administratorOnly(["change accounts"]) },
   "/servers": { heading: "Servers", ...administratorOnly(["change the group"]) },
   "/logs": { heading: "Query logging and debug", ...administratorOnly(["turn logs on and off"]) },
+  "/logs/queries": { heading: "Logged queries", ...administratorOnly([]) },
   "/logs/audit": { heading: "Audit", ...administratorOnly([]) },
   "/logs/access": { heading: "Access", ...administratorOnly([]) },
   "/*": { heading: "Page not found", ...everybody([]) },

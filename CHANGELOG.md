@@ -7,6 +7,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- Web interface (phase F4, `web/`, `docs/web-interface.md`): connected all remaining F4 operational screens and controls
+  to the real API and removed all `future` feature flags so zero screens remain hidden from administrators; enabled the
+  **Logs** section (`Query logging and debug`, `Logged queries`, `Audit`, `Access`) backed by `/query-log`,
+  `/query-log/entries`, `/debug`, `/audit`, and `/access-log`; added the **Logged queries** tab with zone filtering,
+  cursor pagination, IPv6/duration formatting, and clear operator guidance on `409 log_unavailable` when query logs go
+  to stdout or syslog; enabled per-zone **Query logging** in zone **Settings** (`PUT /zones/{zone}/query-log`, 1–72 h or
+  indefinite) and the **Change it** link in `ZoneLayout`; updated the status banner to state IP recording and deadlines
+  for query logging and debug mode alongside operational warnings (`backup_disabled`, `backup_failed`,
+  `certificate_not_renewed`); and extended `web/scripts/browser/real.mjs` and Vitest/axe-core tests to verify all F4
+  flows against the real `udns-server` binary.
 - Encrypted local and S3-compatible backups, daily scheduler, and restoration (`internal/backup`, `docs/backup.md`):
   exports consistent store snapshots via `store.ExportSnapshot` (excluding sessions, access logs, `master.key`, group
   secret, and local configuration), compresses with gzip and encrypts with AES-256-GCM using the 32-byte `backup.key`

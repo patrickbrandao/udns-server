@@ -776,6 +776,17 @@ async function logs({ context, base, check, label }) {
   await page.getByText(/Every query to this server is being logged/).waitFor();
   await page.getByText(/Debug mode is on until/).waitFor();
   await check(page, "logging on");
+  await page.getByRole("link", { name: "Logged queries" }).click();
+  await heading(page, "Logged queries");
+  await button(page, "Load more").click();
+  await page.getByText("120 in total.").waitFor();
+  await page.getByLabel("Zone", { exact: true }).fill("shop.example.com");
+  await page.getByText("40 in total.").waitFor();
+  await check(page, "logged queries filtered");
+  await answers(page, "failing");
+  await page.getByText("Could not load the query log").waitFor();
+  await check(page, "logged queries that fail");
+  await answers(page, "normal");
   await page.getByRole("link", { name: "Audit" }).click();
   await heading(page, "Audit");
   await page.getByText("debug.enable").waitFor();

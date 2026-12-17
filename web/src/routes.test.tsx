@@ -136,7 +136,14 @@ describe("who each page is for", () => {
     ["viewer", "/zones/example.net/tsig-keys"],
     ["viewer", "/users/editor"],
     ["editor", "/zones/new"],
+    ["editor", "/logs"],
+    ["editor", "/logs/queries"],
     ["editor", "/logs/audit"],
+    ["editor", "/logs/access"],
+    ["viewer", "/logs"],
+    ["viewer", "/logs/queries"],
+    ["viewer", "/logs/audit"],
+    ["viewer", "/logs/access"],
   ] as const)("hides what the API would refuse: %s in %s", async (username, path) => {
     const { container } = await renderAs(username, path);
     await screen.findByRole("heading", { level: 1, name: "Page not found" });
@@ -162,6 +169,7 @@ describe("the section of the page", () => {
     ["/Zones/example.net/DNSSEC", "example.net DNSSEC", "DNSSEC"],
     ["/zones/example.net/TSIG-keys/", "example.net TSIG keys", "TSIG keys"],
     ["/zones/example.net/", "example.net Records", "Records"],
+    ["/logs/Queries/", "Logged queries", "Logged queries"],
     ["/logs/Audit/", "Audit", "Audit"],
     ["/LOGS/", "Query logging and debug", "Query logging and debug"],
   ])("is the one that the router opens: %s", async (path, name, tab) => {

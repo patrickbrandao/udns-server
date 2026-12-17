@@ -232,7 +232,7 @@ describe("state of the server", () => {
     expect(details?.textContent).toContain("It still answers queries");
   });
 
-  it("links administrators to Servers in the product build while hiding Logs links", async () => {
+  it("links administrators to Servers and Logs in the product build", async () => {
     scenario.set({ server: "isolated" });
     await turnOn("query log", "debug");
     const router = createMemoryRouter(routes, { initialEntries: ["/zones"] });
@@ -246,8 +246,48 @@ describe("state of the server", () => {
     const serversLink = region.getByRole("link", { name: "See the servers", hidden: true });
     expect(serversLink.getAttribute("href")).toBe("/servers");
     expect(
-      region.queryByRole("link", { name: /Change (query logging|debug mode)/, hidden: true }),
-    ).toBeNull();
+      region.getByRole("link", { name: "Change query logging", hidden: true }).getAttribute("href"),
+    ).toBe("/logs");
+    expect(
+      region.getByRole("link", { name: "Change debug mode", hidden: true }).getAttribute("href"),
+    ).toBe("/logs");
+    expect(region.getByText(/with the address of who asks/)).toBeDefined();
+    expect(region.getByText(/recording DNS and API requests with IP addresses/)).toBeDefined();
+  });
+
+  it("shows operational warnings for backup_disabled, backup_failed and certificate_not_renewed only to administrators", async () => {
+    const { transport } = transportModule;
+    await api.login("admin", simulatedPassword);
+    const base = (await (await transport("/api/v1/status", { method: "GET" })).json()) as Record<
+      string,
+      unknown
+    >;
+    const answer = Response.json({
+      ...base,
+      warnings: [
+        { code: "backup_disabled", detail: "" },
+        { code: "backup_failed", detail: "The last automatic backup failed. disk full" },
+        {
+          code: "certificate_not_renewed",
+          detail: "The HTTPS certificate could not be renewed. ACME timeout",
+        },
+      ],
+    });
+    answerStatus(() => answer.clone());
+    const { user, unmount } = await renderAs("admin", "/zones");
+    const region = within(await screen.findByRole("status", { name: "Server state" }));
+    await user.click(await region.findByText("3 warnings for administrators."));
+    expect(region.getByText("Automatic backups are not enabled.")).toBeDefined();
+    expect(region.getByText("The last automatic backup failed. disk full")).toBeDefined();
+    expect(
+      region.getByText("The HTTPS certificate could not be renewed. ACME timeout"),
+    ).toBeDefined();
+    unmount();
+
+    await renderAs("editor", "/zones");
+    await screen.findByRole("heading", { level: 1, name: "Zones" });
+    expect(screen.queryByText(/Automatic backups/)).toBeNull();
+    expect(screen.queryByText(/certificate could not be renewed/)).toBeNull();
   });
 
   it.each([

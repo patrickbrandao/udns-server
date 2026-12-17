@@ -14,6 +14,7 @@ import { NewZonePage } from "./pages/NewZonePage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { PageError, SectionError } from "./pages/PageError";
 import { PasswordPage } from "./pages/PasswordPage";
+import { QueriesPage } from "./pages/QueriesPage";
 import { ServersPage } from "./pages/ServersPage";
 import { SignOutPage } from "./pages/SignOutPage";
 import { UserPage } from "./pages/UserPage";
@@ -81,6 +82,7 @@ export const routes: RouteObject[] = [
               element: <LogsLayout />,
               children: [
                 page("", "administrator", <LoggingPage />),
+                page("queries", "administrator", <QueriesPage />),
                 page("audit", "administrator", <AuditPage />),
                 page("access", "administrator", <AccessPage />),
               ],

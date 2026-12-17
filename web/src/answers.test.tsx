@@ -49,6 +49,7 @@ describe.each(malformed)("an answer that is not what was asked for, %s,", (_, ma
     "/users/editor",
     "/servers",
     "/logs",
+    "/logs/queries",
     "/logs/audit",
     "/logs/access",
   ])("is explained in the page: %s", async (path) => {

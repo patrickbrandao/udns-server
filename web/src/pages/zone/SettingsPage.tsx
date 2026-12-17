@@ -2,20 +2,19 @@ import { useState } from "react";
 import { useNavigate } from "react-router";
 import { api, mayBeDone } from "../../api/client";
 import { useAction } from "../../hooks/useAction";
-import { useExtras } from "../../layout/extras";
 import { ChangeError } from "../../ui/Async";
 import { Button } from "../../ui/Button";
 import { Data } from "../../ui/Data";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { SelectField } from "../../ui/fields";
 import { useNotify } from "../../ui/notifications";
+import { Time } from "../../ui/Timestamp";
 import { useUnsavedRegistry } from "../../ui/unsaved";
 import { useZone } from "./context";
 
 /** What only administrators change in a zone: query logging and deletion. */
 export function SettingsPage() {
   const { zone, reload, replace, drop } = useZone();
-  const { future } = useExtras();
   const { forget } = useUnsavedRegistry();
   const navigate = useNavigate();
   const notify = useNotify();
@@ -35,43 +34,53 @@ export function SettingsPage() {
 
   return (
     <div className="stack-wide form-narrow">
-      {future && (
-        <section aria-labelledby="query-log">
-          <h2 id="query-log">Query logging</h2>
-          <p>
-            {enabled
-              ? "On for this zone, in every server."
-              : "Off. When on, every server writes each query to this zone in its query log, with the address of who asks."}
-          </p>
-          {!enabled && (
-            <SelectField
-              label="For how long"
-              value={hours}
-              options={[
-                { value: "1", label: "1 hour" },
-                { value: "24", label: "24 hours" },
-                { value: "72", label: "72 hours" },
-                { value: "", label: "Until I turn it off" },
-              ]}
-              onChange={setHours}
-            />
+      <section aria-labelledby="query-log">
+        <h2 id="query-log">Query logging</h2>
+        <p>
+          {enabled ? (
+            <>
+              On for this zone, in every server
+              {zone.query_log.until === null ? (
+                ", with no end set."
+              ) : (
+                <>
+                  , until <Time value={zone.query_log.until} />.
+                </>
+              )}
+            </>
+          ) : (
+            "Off. When on, every server writes each query to this zone in its query log, with the address of who asks."
           )}
-          <ChangeError
-            title="Could not change query logging"
-            change={toggle}
-            advice="Read the zone before you try again."
-            onRead={() => {
-              toggle.settle();
-              reload();
-            }}
+        </p>
+        {!enabled && (
+          <SelectField
+            label="For how long"
+            value={hours}
+            options={[
+              { value: "1", label: "1 hour" },
+              { value: "4", label: "4 hours" },
+              { value: "24", label: "24 hours" },
+              { value: "72", label: "72 hours" },
+              { value: "", label: "Until I turn it off" },
+            ]}
+            onChange={setHours}
           />
-          <p>
-            <Button isPending={toggle.pending} onPress={toggle.run}>
-              {enabled ? "Turn query logging off" : "Turn query logging on"}
-            </Button>
-          </p>
-        </section>
-      )}
+        )}
+        <ChangeError
+          title="Could not change query logging"
+          change={toggle}
+          advice="Read the zone before you try again."
+          onRead={() => {
+            toggle.settle();
+            reload();
+          }}
+        />
+        <p>
+          <Button isPending={toggle.pending} onPress={toggle.run}>
+            {enabled ? "Turn query logging off" : "Turn query logging on"}
+          </Button>
+        </p>
+      </section>
       <section aria-labelledby="delete-zone">
         <h2 id="delete-zone">Delete the zone</h2>
         <p>

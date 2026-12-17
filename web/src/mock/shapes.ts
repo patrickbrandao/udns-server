@@ -23,6 +23,7 @@ export type NewZones = Trusted<api.NewZones>;
 export type PasswordChange = Trusted<api.PasswordChange>;
 export type Permission = Trusted<api.Permission>;
 export type Problem = Trusted<api.Problem>;
+export type QueryEntry = Trusted<api.QueryEntry>;
 export type RestoreTarget = Trusted<api.RestoreTarget>;
 export type RRset = Trusted<api.RRset>;
 export type RRsetValue = Trusted<api.RRsetValue>;
