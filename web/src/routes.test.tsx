@@ -204,17 +204,27 @@ describe("the section of the page", () => {
 
 describe("the link to the own account", () => {
   it("has a name in which nothing is hidden", async () => {
+    const hidden = "ad\u200bmin";
+    const encodedHidden = encodeURIComponent(hidden);
     const { transport } = transportModule;
     vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
-      const response = await transport(path, init);
+      let nextInit = init;
+      const headers = new Headers(init.headers);
+      if (headers.get("X-UDNS-Account") === encodedHidden) {
+        headers.set("X-UDNS-Account", "admin");
+        nextInit = { ...init, headers };
+      }
+      const response = await transport(path, nextInit);
       if (path !== "/api/v1/me") return response;
       const me = (await response.json()) as object;
-      return Response.json({ ...me, username: "ad\u200bmin" });
+      return Response.json({ ...me, username: hidden });
     });
     await renderAs("admin", "/zones");
-    const link = screen.getByRole("link", { name: /^Your account, / });
+    await screen.findByText("example.net");
+    const link = await screen.findByRole("link", { name: /^Your account, / });
     expect(link.getAttribute("aria-label")).toBe("Your account, ad[U+200B]min");
     expect(link.querySelector(".mark")?.getAttribute("data-mark")).toBe("U+200B");
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
 
