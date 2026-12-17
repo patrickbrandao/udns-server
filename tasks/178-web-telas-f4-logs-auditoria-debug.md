@@ -1,8 +1,8 @@
 ---
 id: "178"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agy/web-178
+reservada-em: 2026-12-17
 papel: web
 fase: F4
 spec: specs/011-interface-web.md
