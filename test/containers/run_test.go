@@ -79,6 +79,8 @@ func TestContainers(t *testing.T) {
 	t.Run("env-file", r.checkEnvFile)
 	t.Run("compose-secrets", r.checkComposeSecrets)
 	t.Run("compose-limits", r.checkComposeLimits)
+	t.Run("examples", r.checkExamples)
+	t.Run("systemd", r.checkSystemdUnit)
 	if t.Failed() {
 		t.FailNow()
 	}
@@ -242,13 +244,15 @@ type result struct {
 }
 
 // cmdEnv returns the environment of this process without the variables that change what
-// Compose reads: COMPOSE_*, DEV_* and UDNS_*. What the test needs is added back.
+// Compose reads: COMPOSE_*, DEV_*, CONTAINER_*, TRAEFIK_*, ACME_EMAIL and UDNS_*. What the test
+// needs is added back.
 func cmdEnv(extra []string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(k, "COMPOSE_") || strings.HasPrefix(k, "DEV_") || strings.HasPrefix(k, "DEV1_") ||
-			strings.HasPrefix(k, "DEV2_") || strings.HasPrefix(k, "DEV3_") || strings.HasPrefix(k, "UDNS_") {
+			strings.HasPrefix(k, "DEV2_") || strings.HasPrefix(k, "DEV3_") || strings.HasPrefix(k, "UDNS_") ||
+			strings.HasPrefix(k, "CONTAINER_") || strings.HasPrefix(k, "TRAEFIK_") || k == "ACME_EMAIL" {
 			continue
 		}
 		env = append(env, kv)
