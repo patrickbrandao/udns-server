@@ -1,0 +1,406 @@
+package mcp
+
+import (
+	"encoding/json/jsontext"
+
+	"github.com/patrickbrandao/udns-server/internal/auth"
+)
+
+// ToolAnnotations communicates safety hints to MCP clients (MCP 2025-03-26).
+type ToolAnnotations struct {
+	Title           string `json:"title"`
+	ReadOnlyHint    bool   `json:"readOnlyHint"`
+	DestructiveHint bool   `json:"destructiveHint"`
+	IdempotentHint  bool   `json:"idempotentHint"`
+	OpenWorldHint   bool   `json:"openWorldHint"`
+}
+
+// Tool is an MCP tool entry returned by tools/list.
+// Every definition is static and never incorporates zone or record data (specs/012:51).
+type Tool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema map[string]any  `json:"inputSchema"`
+	Annotations ToolAnnotations `json:"annotations"`
+}
+
+type toolSpec struct {
+	def          Tool
+	minRole      auth.Role
+	globalAdmin  bool // requires auth.ManageServer (all-zones administrator token)
+	acmeAllowed  bool // usable by an acme_only token
+	requiresZone bool // tool targets a single zone (requires at least one accessible zone in tools/list unless globalAdmin)
+	write        bool
+	run          func(s *Server, r *request, args jsontext.Value) (any, error)
+}
+
+// catalog holds the exact 10 tools defined in specs/012:26-34.
+// Accounts, passwords, tokens, permissions, TSIG keys, and DNSSEC key changes are strictly excluded (specs/012:36-37).
+var catalog = []toolSpec{
+	{
+		def: Tool{
+			Name:        "list_zones",
+			Description: "List DNS zones visible to the authenticated token in canonical order, with optional search and pagination.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"search":    map[string]any{"type": "string", "minLength": 1, "maxLength": 255, "description": "Filter zones whose name contains this text."},
+					"query_log": map[string]any{"type": "boolean", "description": "Filter zones by query logging status."},
+					"cursor":    map[string]any{"type": "string", "description": "Opaque pagination cursor returned by a previous call."},
+					"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of zones to return (default 100)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "List zones",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		acmeAllowed:  true,
+		requiresZone: false,
+		run:          (*Server).toolListZones,
+	},
+	{
+		def: Tool{
+			Name:        "get_zone",
+			Description: "Read metadata, DNSSEC status, serial, version, and content_version of a single zone.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone": map[string]any{"type": "string", "description": "Complete DNS zone name, such as example.com."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Get zone",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		acmeAllowed:  true,
+		requiresZone: true,
+		run:          (*Server).toolGetZone,
+	},
+	{
+		def: Tool{
+			Name:        "list_records",
+			Description: "List record sets (RRsets) of a zone in canonical order, with optional name, type, search, active, and pagination filters.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone":   map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"name":   map[string]any{"type": "string", "description": "Exact record name relative to the zone (@ for apex)."},
+					"type":   map[string]any{"type": "string", "description": "Record type in uppercase, such as A, AAAA, CNAME, MX, or TXT."},
+					"search": map[string]any{"type": "string", "minLength": 1, "maxLength": 255, "description": "Filter records whose relative name contains this text."},
+					"active": map[string]any{"type": "boolean", "description": "Filter by active or inactive status."},
+					"cursor": map[string]any{"type": "string", "description": "Opaque pagination cursor."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of record sets to return (default 100)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "List records",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		acmeAllowed:  true,
+		requiresZone: true,
+		run:          (*Server).toolListRecords,
+	},
+	{
+		def: Tool{
+			Name:        "apply_changes",
+			Description: "Apply an atomic batch of record set puts and deletes to a zone with optimistic version checking and optional dry_run.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "changes"},
+				"properties": map[string]any{
+					"zone":    map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"dry_run": map[string]any{"type": "boolean", "description": "When true, validate and preview changes without writing."},
+					"changes": map[string]any{
+						"type":     "array",
+						"minItems": 1,
+						"maxItems": 1000,
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"op", "name", "type", "version"},
+							"properties": map[string]any{
+								"op":      map[string]any{"type": "string", "enum": []string{"put", "delete"}},
+								"name":    map[string]any{"type": "string", "description": "Relative owner name (@ for apex)."},
+								"type":    map[string]any{"type": "string", "description": "Record type in uppercase."},
+								"version": map[string]any{"type": []string{"string", "null"}, "description": "Version read from the set, or null when creating a new set with put."},
+								"ttl":     map[string]any{"type": "integer", "minimum": 0, "maximum": 2147483647, "description": "TTL in seconds (put only; default 3600)."},
+								"records": map[string]any{"type": "array", "minItems": 1, "maxItems": 2500, "items": map[string]any{"type": "string"}, "description": "Record data values (put only)."},
+							},
+							"additionalProperties": false,
+						},
+					},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Apply record changes",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Editor,
+		acmeAllowed:  true,
+		requiresZone: true,
+		write:        true,
+		run:          (*Server).toolApplyChanges,
+	},
+	{
+		def: Tool{
+			Name:        "get_history",
+			Description: "Read the change history of a zone from newest to oldest, excluding secrets, TSIG keys, and permissions.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone":   map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"name":   map[string]any{"type": "string", "description": "Filter by relative record name."},
+					"type":   map[string]any{"type": "string", "description": "Filter by uppercase record type."},
+					"cursor": map[string]any{"type": "string", "description": "Opaque pagination cursor."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of batches to return (default 100)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Get zone history",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		acmeAllowed:  false,
+		requiresZone: true,
+		run:          (*Server).toolGetHistory,
+	},
+	{
+		def: Tool{
+			Name:        "restore",
+			Description: "Restore a record set, batch, or whole zone to an earlier state from history. Requires the read content_version unless dry_run is true.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "scope", "batch"},
+				"properties": map[string]any{
+					"zone":    map[string]any{"type": "string", "description": "Complete DNS zone name."},
+					"scope":   map[string]any{"type": "string", "enum": []string{"rrset", "batch", "instant"}},
+					"batch":   map[string]any{"type": "string", "description": "History batch ID to restore from."},
+					"name":    map[string]any{"type": "string", "description": "Relative record name (required when scope is rrset)."},
+					"type":    map[string]any{"type": "string", "description": "Uppercase record type (required when scope is rrset)."},
+					"value":   map[string]any{"type": "string", "enum": []string{"before", "after"}, "description": "Whether to restore values before or after the batch (optional for rrset/batch; default before)."},
+					"version": map[string]any{"type": "string", "description": "Current content_version of the zone (required when dry_run is false)."},
+					"dry_run": map[string]any{"type": "boolean", "description": "When true, preview the restoration without writing."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Restore zone records",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Editor,
+		acmeAllowed:  false,
+		requiresZone: true,
+		write:        true,
+		run:          (*Server).toolRestore,
+	},
+	{
+		def: Tool{
+			Name:        "create_zone",
+			Description: "Create a new authoritative DNS zone with initial SOA and NS records. Requires a global administrator token.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"name", "nameservers", "contact"},
+				"properties": map[string]any{
+					"name":        map[string]any{"type": "string", "description": "Complete DNS zone name to create, such as example.com."},
+					"nameservers": map[string]any{"type": "array", "minItems": 1, "maxItems": 20, "items": map[string]any{"type": "string"}, "description": "Authoritative nameserver hostnames, each ending in a dot."},
+					"contact":     map[string]any{"type": "string", "description": "SOA contact mailbox in DNS format ending in a dot, such as hostmaster.example.net."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Create zone",
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Administrator,
+		globalAdmin:  true,
+		acmeAllowed:  false,
+		requiresZone: false,
+		write:        true,
+		run:          (*Server).toolCreateZone,
+	},
+	{
+		def: Tool{
+			Name:        "delete_zone",
+			Description: "Permanently delete a DNS zone and all of its records. Requires a global administrator token, the read version, and confirm_zone matching the exact zone name.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone", "confirm_zone", "version"},
+				"properties": map[string]any{
+					"zone":         map[string]any{"type": "string", "description": "Complete DNS zone name to delete."},
+					"confirm_zone": map[string]any{"type": "string", "description": "Must match the exact zone name to confirm deletion."},
+					"version":      map[string]any{"type": "string", "description": "Current version of the zone as read from get_zone."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Delete zone",
+				ReadOnlyHint:    false,
+				DestructiveHint: true,
+				IdempotentHint:  false,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Administrator,
+		globalAdmin:  true,
+		acmeAllowed:  false,
+		requiresZone: false,
+		write:        true,
+		run:          (*Server).toolDeleteZone,
+	},
+	{
+		def: Tool{
+			Name:        "get_dnssec",
+			Description: "Read DNSSEC state, public keys, DS records, and warnings for a zone. Private keys are never returned.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"zone"},
+				"properties": map[string]any{
+					"zone": map[string]any{"type": "string", "description": "Complete DNS zone name."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Get DNSSEC state",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Viewer,
+		acmeAllowed:  false,
+		requiresZone: true,
+		run:          (*Server).toolGetDNSSEC,
+	},
+	{
+		def: Tool{
+			Name:        "get_servers",
+			Description: "List servers in the synchronization group and their live synchronization state. Requires a global administrator token.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"cursor": map[string]any{"type": "string", "description": "Opaque pagination cursor."},
+					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of servers to return (default 100)."},
+				},
+				"additionalProperties": false,
+			},
+			Annotations: ToolAnnotations{
+				Title:           "Get group servers",
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				IdempotentHint:  true,
+				OpenWorldHint:   false,
+			},
+		},
+		minRole:      auth.Administrator,
+		globalAdmin:  true,
+		acmeAllowed:  false,
+		requiresZone: false,
+		run:          (*Server).toolGetServers,
+	},
+}
+
+func toolByName(name string) (toolSpec, bool) {
+	for _, t := range catalog {
+		if t.def.Name == name {
+			return t, true
+		}
+	}
+	return toolSpec{}, false
+}
+
+// allowedTools returns only the tools the authenticated token is permitted to invoke (specs/012:22).
+// It inspects only auth roles and zone names; record data is never consulted (specs/012:51).
+func (s *Server) allowedTools(r *request) ([]Tool, error) {
+	globalAdmin := r.caller.Check(r, auth.Request{Action: auth.ManageServer}) == nil
+
+	var maxRole auth.Role
+	if globalAdmin {
+		maxRole = auth.Administrator
+	} else {
+		for _, z := range s.Store.ZoneInfos() {
+			role, err := r.caller.Role(r, z.Zone)
+			if err != nil {
+				return nil, err
+			}
+			if role.AtLeast(auth.Administrator) {
+				maxRole = auth.Administrator
+				break
+			}
+			if role.AtLeast(auth.Editor) && !maxRole.AtLeast(auth.Editor) {
+				maxRole = auth.Editor
+			} else if role.AtLeast(auth.Viewer) && !maxRole.AtLeast(auth.Viewer) {
+				maxRole = auth.Viewer
+			}
+		}
+	}
+
+	out := make([]Tool, 0, len(catalog))
+	for _, t := range catalog {
+		if r.identity.ACMEOnly && !t.acmeAllowed {
+			continue
+		}
+		if t.globalAdmin {
+			if !globalAdmin {
+				continue
+			}
+			out = append(out, t.def)
+			continue
+		}
+		if t.requiresZone && !globalAdmin && !maxRole.AtLeast(t.minRole) {
+			continue
+		}
+		out = append(out, t.def)
+	}
+	return out, nil
+}
+
+func (s *Server) runTool(r *request, spec toolSpec, args jsontext.Value) (any, error) {
+	if r.identity.ACMEOnly && !spec.acmeAllowed {
+		return nil, newProblem("credential_not_accepted", "A token restricted to ACME challenges does not do this.")
+	}
+	if spec.globalAdmin {
+		if err := r.caller.Check(r, auth.Request{Action: auth.ManageServer}); err != nil {
+			return nil, err
+		}
+	}
+	return spec.run(s, r, args)
+}

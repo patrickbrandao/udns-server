@@ -1,0 +1,460 @@
+package mcp
+
+import (
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/dns"
+)
+
+var allTenTools = []string{
+	"list_zones",
+	"get_zone",
+	"list_records",
+	"apply_changes",
+	"get_history",
+	"restore",
+	"create_zone",
+	"delete_zone",
+	"get_dnssec",
+	"get_servers",
+}
+
+// TestRoleMatrix verifies every actor from specs/010 and specs/012:50 against both
+// tools/list and tools/call across all 10 tools.
+func TestRoleMatrix(t *testing.T) {
+	x := newTester(t)
+
+	// Zones: example.com (in scope for scoped actors) and other.example (out of scope).
+	x.addZone("example.com")
+	x.addZone("other.example")
+	x.putRecord("example.com", "www", "A", "192.0.2.1")
+	x.putRecord("example.com", "_acme-challenge", "TXT", `"tok1"`)
+	x.putRecord("example.com", "_acme-challenge.sub", "TXT", `"toksub"`)
+	x.putRecord("other.example", "www", "A", "198.51.100.1")
+	x.addServerRecord(x.store.ServerID().String(), "ns1", []string{"192.0.2.1:2054"}, "0.0.5")
+
+	// Accounts & permissions.
+	x.addAccount("viewer", false)
+	x.setPermission("viewer", "example.com", auth.Viewer)
+
+	x.addAccount("editor", false)
+	x.setPermission("editor", "example.com", auth.Editor)
+
+	x.addAccount("scopedadmin", true)
+	x.addAccount("disabled", true)
+	x.addAccount("nozones", false)
+	x.addZone("ephemeral.example")
+	x.setPermission("nozones", "ephemeral.example", auth.Editor)
+	noZonesTok, _, _ := x.createToken("nozones", auth.NewToken{
+		Name:  "nozones-tok",
+		Scope: auth.Scope{Role: auth.Editor, AllZones: true},
+	})
+	x.deleteZoneDirect("ephemeral.example")
+
+	// Tokens & credentials.
+	adminGlobalTok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "global-admin",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+	adminScopedTok, _, _ := x.createToken("scopedadmin", auth.NewToken{
+		Name:  "scoped-admin",
+		Scope: auth.Scope{Role: auth.Administrator, Zones: []dns.Name{mustName("example.com")}},
+	})
+	editorTok, _, _ := x.createToken("editor", auth.NewToken{
+		Name:  "editor-tok",
+		Scope: auth.Scope{Role: auth.Editor, AllZones: true},
+	})
+	viewerTok, _, _ := x.createToken("viewer", auth.NewToken{
+		Name:  "viewer-tok",
+		Scope: auth.Scope{Role: auth.Viewer, AllZones: true},
+	})
+	acmeEditorTok, _, _ := x.createToken("editor", auth.NewToken{
+		Name:  "acme-editor",
+		Scope: auth.Scope{Role: auth.Editor, Zones: []dns.Name{mustName("example.com")}, ACMEOnly: true},
+	})
+	acmeViewerTok, _, _ := x.createToken("viewer", auth.NewToken{
+		Name:  "acme-viewer",
+		Scope: auth.Scope{Role: auth.Viewer, Zones: []dns.Name{mustName("example.com")}, ACMEOnly: true},
+	})
+
+	// Expired, revoked, and disabled-account tokens.
+	adminCaller := x.sessionCaller("admin")
+	expTime := time.Now().Add(500 * time.Millisecond)
+	_, expiredVal, err := x.Auth.CreateToken(t.Context(), adminCaller, auth.NewToken{
+		Name:    "expired-tok",
+		Scope:   auth.Scope{Role: auth.Administrator, AllZones: true},
+		Expires: expTime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredTok := expiredVal.Reveal()
+	if wait := time.Until(expTime) + 20*time.Millisecond; wait > 0 {
+		time.Sleep(wait)
+	}
+	revokedTok, revokedID, revokedVer := x.createToken("admin", auth.NewToken{
+		Name:  "revoked-tok",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+	x.deleteToken("admin", revokedID, revokedVer)
+
+	disabledTok, _, _ := x.createToken("disabled", auth.NewToken{
+		Name:  "disabled-tok",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+	x.deactivateAccount("disabled")
+
+	adminSession := x.login("admin")
+	basicHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:"+newPassword))
+
+	// Part 1: Unauthenticated / invalid / non-Bearer credentials are refused on BOTH tools/list and all 10 tools/call.
+	badCreds := []struct {
+		name       string
+		opts       httpOpts
+		wantStatus int
+		wantCode   string
+	}{
+		{"no_credential", httpOpts{}, http.StatusUnauthorized, "authentication_required"},
+		{"web_session_cookie", httpOpts{cookie: adminSession}, http.StatusForbidden, "credential_not_accepted"},
+		{"basic_auth", httpOpts{authHeader: basicHeader}, http.StatusForbidden, "credential_not_accepted"},
+		{"invalid_token", httpOpts{token: "udns_" + strings.Repeat("a", 16) + "_" + strings.Repeat("0", 64)}, http.StatusUnauthorized, "invalid_token"},
+		{"expired_token", httpOpts{token: expiredTok}, http.StatusUnauthorized, "invalid_token"},
+		{"revoked_token", httpOpts{token: revokedTok}, http.StatusUnauthorized, "invalid_token"},
+		{"disabled_account", httpOpts{token: disabledTok}, http.StatusUnauthorized, "invalid_token"},
+	}
+
+	for _, bc := range badCreds {
+		t.Run("auth_"+bc.name, func(t *testing.T) {
+			o := bc.opts
+			o.body = map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+			assertHTTPProblem(t, x.doHTTP(o), bc.wantStatus, bc.wantCode)
+
+			for _, tool := range allTenTools {
+				o := bc.opts
+				o.body = map[string]any{
+					"jsonrpc": "2.0",
+					"id":      2,
+					"method":  "tools/call",
+					"params":  map[string]any{"name": tool, "arguments": map[string]any{}},
+				}
+				assertHTTPProblem(t, x.doHTTP(o), bc.wantStatus, bc.wantCode)
+			}
+		})
+	}
+
+	// Part 2: Authenticated actors — verify exact tools/list visibility AND tools/call outcome for ALL 10 tools.
+	type outcome string
+	const (
+		allow       outcome = "ok"
+		forbid      outcome = "forbidden"
+		notAccepted outcome = "credential_not_accepted"
+		miss        outcome = "not_found"
+	)
+
+	actors := []struct {
+		name       string
+		token      string
+		wantListed []string
+		inZone     map[string]outcome // target zone = example.com
+		outZone    map[string]outcome // target zone = other.example (for zone-scoped tools)
+	}{
+		{
+			name:       "global_admin",
+			token:      adminGlobalTok,
+			wantListed: allTenTools,
+			inZone: map[string]outcome{
+				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
+				"get_history": allow, "restore": allow, "create_zone": allow, "delete_zone": allow,
+				"get_dnssec": allow, "get_servers": allow,
+			},
+			outZone: map[string]outcome{
+				"get_zone": allow, "list_records": allow, "apply_changes": allow,
+				"get_history": allow, "restore": allow, "get_dnssec": allow,
+			},
+		},
+		{
+			name:       "scoped_admin",
+			token:      adminScopedTok,
+			wantListed: []string{"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec"},
+			inZone: map[string]outcome{
+				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
+				"get_history": allow, "restore": allow, "create_zone": forbid, "delete_zone": forbid,
+				"get_dnssec": allow, "get_servers": forbid,
+			},
+			outZone: map[string]outcome{
+				"get_zone": miss, "list_records": miss, "apply_changes": miss,
+				"get_history": miss, "restore": miss, "get_dnssec": miss,
+			},
+		},
+		{
+			name:       "editor",
+			token:      editorTok,
+			wantListed: []string{"list_zones", "get_zone", "list_records", "apply_changes", "get_history", "restore", "get_dnssec"},
+			inZone: map[string]outcome{
+				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
+				"get_history": allow, "restore": allow, "create_zone": forbid, "delete_zone": forbid,
+				"get_dnssec": allow, "get_servers": forbid,
+			},
+			outZone: map[string]outcome{
+				"get_zone": miss, "list_records": miss, "apply_changes": miss,
+				"get_history": miss, "restore": miss, "get_dnssec": miss,
+			},
+		},
+		{
+			name:       "viewer",
+			token:      viewerTok,
+			wantListed: []string{"list_zones", "get_zone", "list_records", "get_history", "get_dnssec"},
+			inZone: map[string]outcome{
+				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": forbid,
+				"get_history": allow, "restore": forbid, "create_zone": forbid, "delete_zone": forbid,
+				"get_dnssec": allow, "get_servers": forbid,
+			},
+			outZone: map[string]outcome{
+				"get_zone": miss, "list_records": miss, "apply_changes": miss,
+				"get_history": miss, "restore": miss, "get_dnssec": miss,
+			},
+		},
+		{
+			name:       "acme_editor",
+			token:      acmeEditorTok,
+			wantListed: []string{"list_zones", "get_zone", "list_records", "apply_changes"},
+			inZone: map[string]outcome{
+				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": allow,
+				"get_history": notAccepted, "restore": notAccepted, "create_zone": notAccepted, "delete_zone": notAccepted,
+				"get_dnssec": notAccepted, "get_servers": notAccepted,
+			},
+			outZone: map[string]outcome{
+				"get_zone": miss, "list_records": miss, "apply_changes": miss,
+				"get_history": notAccepted, "restore": notAccepted, "get_dnssec": notAccepted,
+			},
+		},
+		{
+			name:       "acme_viewer",
+			token:      acmeViewerTok,
+			wantListed: []string{"list_zones", "get_zone", "list_records"},
+			inZone: map[string]outcome{
+				"list_zones": allow, "get_zone": allow, "list_records": allow, "apply_changes": forbid,
+				"get_history": notAccepted, "restore": notAccepted, "create_zone": notAccepted, "delete_zone": notAccepted,
+				"get_dnssec": notAccepted, "get_servers": notAccepted,
+			},
+			outZone: map[string]outcome{
+				"get_zone": miss, "list_records": miss, "apply_changes": miss,
+				"get_history": notAccepted, "restore": notAccepted, "get_dnssec": notAccepted,
+			},
+		},
+		{
+			name:       "no_zones_account",
+			token:      noZonesTok,
+			wantListed: []string{"list_zones"},
+			inZone: map[string]outcome{
+				"list_zones": allow, "get_zone": miss, "list_records": miss, "apply_changes": miss,
+				"get_history": miss, "restore": miss, "create_zone": forbid, "delete_zone": forbid,
+				"get_dnssec": miss, "get_servers": forbid,
+			},
+		},
+	}
+
+	seq := 0
+	makeArgs := func(tool, zone string, acmeStyle bool) map[string]any {
+		seq++
+		switch tool {
+		case "list_zones", "get_servers":
+			return map[string]any{}
+		case "get_zone", "list_records", "get_history", "get_dnssec":
+			return map[string]any{"zone": zone}
+		case "apply_changes":
+			recName := fmt.Sprintf("_acme-challenge.m%d", seq)
+			if !acmeStyle {
+				recName = fmt.Sprintf("host%d", seq)
+			}
+			typ, val := "TXT", `"challenge"`
+			if !acmeStyle {
+				typ, val = "A", "192.0.2.55"
+			}
+			return map[string]any{
+				"zone": zone,
+				"changes": []map[string]any{
+					{"op": "put", "name": recName, "type": typ, "ttl": 300, "records": []string{val}, "version": nil},
+				},
+			}
+		case "restore":
+			ver := x.putRecord(zone, fmt.Sprintf("r%d", seq), "A", "192.0.2.77")
+			return map[string]any{
+				"zone":    zone,
+				"scope":   "batch",
+				"batch":   ver.String(),
+				"version": ver.String(),
+			}
+		case "create_zone":
+			return map[string]any{
+				"name":        fmt.Sprintf("created%d.example", seq),
+				"nameservers": []string{"ns1.example.net."},
+				"contact":     "hostmaster.example.net.",
+			}
+		case "delete_zone":
+			zName := fmt.Sprintf("del%d.example", seq)
+			z := x.addZone(zName)
+			return map[string]any{
+				"zone":         zName,
+				"confirm_zone": zName,
+				"version":      z.Version.String(),
+			}
+		default:
+			t.Fatalf("unhandled tool %q", tool)
+			return nil
+		}
+	}
+
+	for _, actor := range actors {
+		t.Run("actor_"+actor.name, func(t *testing.T) {
+			tools := x.listTools(actor.token)
+			got := toolNames(tools)
+			if !slices.Equal(got, actor.wantListed) {
+				t.Fatalf("tools/list = %v, want %v", got, actor.wantListed)
+			}
+			for _, td := range tools {
+				if td.Name == "delete_zone" {
+					if !td.Annotations.DestructiveHint || td.Annotations.ReadOnlyHint {
+						t.Fatalf("delete_zone annotations = %+v, want destructiveHint=true readOnlyHint=false", td.Annotations)
+					}
+				}
+			}
+
+			acmeStyle := strings.HasPrefix(actor.name, "acme_")
+			for _, tool := range allTenTools {
+				want := actor.inZone[tool]
+				args := makeArgs(tool, "example.com", acmeStyle)
+				res := x.callTool(actor.token, tool, args)
+				checkOutcome(t, actor.name, tool, "example.com", res, string(want))
+			}
+
+			for tool, want := range actor.outZone {
+				args := makeArgs(tool, "other.example", acmeStyle)
+				res := x.callTool(actor.token, tool, args)
+				checkOutcome(t, actor.name, tool, "other.example", res, string(want))
+			}
+		})
+	}
+
+	// Part 3: Verify acme_only token refuses non-ACME records without leaking other record names.
+	t.Run("acme_only_scope_and_non_leakage", func(t *testing.T) {
+		// list_records returns ONLY _acme-challenge TXT records (never www A, SOA, NS).
+		lr := x.callTool(acmeEditorTok, "list_records", map[string]any{"zone": "example.com"})
+		if lr.isError {
+			t.Fatalf("acme list_records failed: %s", lr.text)
+		}
+		if strings.Contains(lr.text, `"www"`) || strings.Contains(lr.text, `"SOA"`) || strings.Contains(lr.text, `"NS"`) {
+			t.Fatalf("acme list_records leaked non-ACME records: %s", lr.text)
+		}
+		if !strings.Contains(lr.text, `"_acme-challenge"`) {
+			t.Fatalf("acme list_records did not return _acme-challenge: %s", lr.text)
+		}
+
+		// Filtering specifically for www A returns empty items, not forbidden/existence leak.
+		lrWww := x.callTool(acmeEditorTok, "list_records", map[string]any{"zone": "example.com", "name": "www", "type": "A"})
+		if lrWww.isError {
+			t.Fatalf("acme list_records filter failed: %s", lrWww.text)
+		}
+		items, _ := lrWww.data["items"].([]any)
+		if len(items) != 0 {
+			t.Fatalf("acme list_records(www/A) returned %d items, want 0", len(items))
+		}
+
+		// apply_changes on non-ACME record -> credential_not_accepted.
+		badPut := x.callTool(acmeEditorTok, "apply_changes", map[string]any{
+			"zone": "example.com",
+			"changes": []map[string]any{
+				{"op": "put", "name": "evil", "type": "A", "ttl": 300, "records": []string{"192.0.2.99"}, "version": nil},
+			},
+		})
+		if !badPut.isError || badPut.errCode != "credential_not_accepted" {
+			t.Fatalf("acme non-ACME put: got isError=%v code=%q, want credential_not_accepted", badPut.isError, badPut.errCode)
+		}
+
+		// apply_changes with _acme-challenge A (wrong type) -> credential_not_accepted.
+		badType := x.callTool(acmeEditorTok, "apply_changes", map[string]any{
+			"zone": "example.com",
+			"changes": []map[string]any{
+				{"op": "put", "name": "_acme-challenge", "type": "A", "ttl": 300, "records": []string{"192.0.2.99"}, "version": nil},
+			},
+		})
+		if !badType.isError || badType.errCode != "credential_not_accepted" {
+			t.Fatalf("acme _acme-challenge A: got isError=%v code=%q, want credential_not_accepted", badType.isError, badType.errCode)
+		}
+
+		// Mixed batch (1 valid ACME TXT + 1 forbidden A) -> fails ENTIRE batch atomically!
+		mixed := x.callTool(acmeEditorTok, "apply_changes", map[string]any{
+			"zone": "example.com",
+			"changes": []map[string]any{
+				{"op": "put", "name": "_acme-challenge.atomic", "type": "TXT", "ttl": 60, "records": []string{`"ok"`}, "version": nil},
+				{"op": "put", "name": "forbidden-host", "type": "A", "ttl": 60, "records": []string{"192.0.2.1"}, "version": nil},
+			},
+		})
+		if !mixed.isError || mixed.errCode != "credential_not_accepted" {
+			t.Fatalf("mixed batch: got isError=%v code=%q, want credential_not_accepted", mixed.isError, mixed.errCode)
+		}
+		// Ensure _acme-challenge.atomic was NOT written.
+		checkAtomic := x.callTool(adminGlobalTok, "list_records", map[string]any{"zone": "example.com", "name": "_acme-challenge.atomic", "type": "TXT"})
+		if items, _ := checkAtomic.data["items"].([]any); len(items) != 0 {
+			t.Fatalf("mixed batch partially wrote _acme-challenge.atomic: %s", checkAtomic.text)
+		}
+
+		// ACMEName restriction: token restricted to sub.example.com cannot touch _acme-challenge at apex or other sub.
+		subACMETok, _, _ := x.createToken("editor", auth.NewToken{
+			Name: "acme-sub-only",
+			Scope: auth.Scope{
+				Role:     auth.Editor,
+				Zones:    []dns.Name{mustName("example.com")},
+				ACMEOnly: true,
+				ACMEName: mustName("sub.example.com"),
+			},
+		})
+		subList := x.callTool(subACMETok, "list_records", map[string]any{"zone": "example.com"})
+		if subList.isError {
+			t.Fatalf("sub ACME list_records failed: %s", subList.text)
+		}
+		if strings.Contains(subList.text, `"_acme-challenge"`) && !strings.Contains(subList.text, `"_acme-challenge.sub"`) {
+			t.Fatalf("sub ACME token saw apex challenge: %s", subList.text)
+		}
+		subBad := x.callTool(subACMETok, "apply_changes", map[string]any{
+			"zone": "example.com",
+			"changes": []map[string]any{
+				{"op": "put", "name": "_acme-challenge.other", "type": "TXT", "ttl": 60, "records": []string{`"nope"`}, "version": nil},
+			},
+		})
+		if !subBad.isError || subBad.errCode != "credential_not_accepted" {
+			t.Fatalf("sub ACME token outside ACMEName: got isError=%v code=%q", subBad.isError, subBad.errCode)
+		}
+
+		// Verify list_zones for viewer only returns example.com (never other.example).
+		vz := x.callTool(viewerTok, "list_zones", nil)
+		if vz.isError || strings.Contains(vz.text, "other.example") || !strings.Contains(vz.text, "example.com") {
+			t.Fatalf("viewer list_zones unexpected: %s", vz.text)
+		}
+	})
+}
+
+func checkOutcome(t *testing.T, actor, tool, zone string, res parsedToolCall, want string) {
+	t.Helper()
+	if res.rpc.status != http.StatusOK || res.rpc.resp.Error != nil {
+		t.Fatalf("actor=%s tool=%s zone=%s: unexpected RPC error status=%d err=%v raw=%s",
+			actor, tool, zone, res.rpc.status, res.rpc.resp.Error, string(res.rpc.raw))
+	}
+	if want == "ok" {
+		if res.isError {
+			t.Fatalf("actor=%s tool=%s zone=%s: expected success, got error %s", actor, tool, zone, res.text)
+		}
+		return
+	}
+	if !res.isError || res.errCode != want {
+		t.Fatalf("actor=%s tool=%s zone=%s: got isError=%v code=%q text=%s, want code=%q",
+			actor, tool, zone, res.isError, res.errCode, res.text, want)
+	}
+}

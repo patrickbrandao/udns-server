@@ -18,6 +18,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   certificate expiration and renewal health (`udns_tls_cert_not_after_timestamp_seconds`,
   `udns_tls_cert_renewal_failing`), and local/S3 backups (`udns_backup_last_success_timestamp_seconds`,
   `udns_backup_last_size_bytes`, `udns_backup_failures_total`).
+- HTTP MCP server (`internal/mcp`, `docs/mcp.md`): Streamable HTTP JSON-RPC 2.0 handler for `/mcp` (protocol
+  `2025-03-26`, negotiating `2024-11-05`) with strict Bearer API token authentication (refusing web session cookies,
+  Basic credentials, and unencrypted HTTP outside loopback/trusted HTTPS proxies), dynamic per-token tool visibility
+  across all 10 tools (`list_zones`, `get_zone`, `list_records`, `apply_changes`, `get_history`, `restore`,
+  `create_zone`, `delete_zone` with `destructiveHint: true` and exact `confirm_zone` + `version` checks, `get_dnssec`
+  without private keys, and `get_servers` via `SyncProvider`), transaction-level permission re-verification,
+  `store.SourceMCP` (`"mcp"`) history origin, prompt-injection isolation for TXT data, and full role-matrix test
+  coverage.
 
 ## [0.0.4] - 2026-12-17
 
