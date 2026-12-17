@@ -7,6 +7,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- Phase F4 server integration and full CLI (`cmd/udns-server/`, `deploy/examples/config.yaml`, `docs/cli.md`,
+  `docs/logs.md`, `docs/configuration.md`): mounted `internal/mcp` at `/mcp` alongside `/api` and the web interface
+  (with `SIGHUP` trusted-proxy reload); integrated `internal/cert` ACME HTTPS issuance/renewal (HTTP-01 on `http.listen`
+  and TLS-ALPN-01 on `https.listen`) and automatic file-backed certificate reload via `cert.File.Watch` with `/status`
+  warnings and `metrics.CertCollector`; wired DNS query logging (global timed and synchronized per-zone) and secret-free
+  DNS/API debug mode with startup restoration and automatic deadline expiration; started `store.RetentionScheduler` and
+  `backup.Scheduler` in `serve` with `metrics.EditsCollector`, `metrics.CertCollector`, and `metrics.BackupCollector`;
+  expanded the `<data_dir>/udns.sock` (`0600`) administration socket and implemented the full CLI (`status`,
+  `server remove`, `query-log on|off`, `debug on|off`, `backup create|list|verify|restore`, and socket-first
+  `healthcheck` with `/readyz` fallback).
 - Web interface (phase F4, `web/`, `docs/web-interface.md`): connected all remaining F4 operational screens and controls
   to the real API and removed all `future` feature flags so zero screens remain hidden from administrators; enabled the
   **Logs** section (`Query logging and debug`, `Logged queries`, `Audit`, `Access`) backed by `/query-log`,

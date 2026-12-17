@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
@@ -95,6 +97,14 @@ type system struct {
 	// waiting, when not nil, is called by serve when it begins to wait for the first copy, with
 	// what ends the wait (server.firstCopyDone): the tests do what the synchronization will do.
 	waiting func(firstCopyDone func())
+	// Optional overrides for F4 background managers (used only in tests).
+	acmeHTTPClient        *http.Client
+	acmeChallenge         cert.ChallengePreference
+	acmeCheckInterval     time.Duration
+	acmePollInterval      time.Duration
+	backupHTTPClient      *http.Client
+	retentionInterval     time.Duration
+	retentionInitialDelay time.Duration
 }
 
 func newSystem(stdout, stderr io.Writer) *system {
@@ -149,17 +159,35 @@ type command struct {
 // commands lists the available commands, in the order shown by the usage text.
 var commands = []command{
 	{name: "serve", summary: "start the server", run: runServe},
+	{name: "status", summary: "show local server and synchronization status", run: runStatus},
 	{name: "admin", sub: []command{
 		{name: "reset-password", summary: "give an account a temporary password", run: runResetPassword},
 	}},
+	{name: "backup", sub: []command{
+		{name: "create", summary: "create an encrypted backup now", run: runBackupCreate},
+		{name: "list", summary: "list local and S3 backups", run: runBackupList},
+		{name: "verify", summary: "verify integrity of a backup file", run: runBackupVerify},
+		{name: "restore", summary: "restore a backup into a new group or a single zone", run: runBackupRestore},
+	}},
 	{name: "config", sub: []command{
 		{name: "check", summary: "validate the configuration and show it, without secrets", run: runConfigCheck},
+	}},
+	{name: "debug", sub: []command{
+		{name: "on", summary: "enable temporary DNS and API debug logging", run: runDebugOn},
+		{name: "off", summary: "disable debug logging", run: runDebugOff},
 	}},
 	{name: "group", sub: []command{
 		{name: "secret", summary: "generate a new group secret", run: runGroupSecret},
 	}},
 	{name: "healthcheck", summary: "exit with 0 if the running server is ready", run: runHealthcheck},
 	{name: "licenses", summary: "show third-party licenses and notices", run: runLicenses},
+	{name: "query-log", sub: []command{
+		{name: "on", summary: "enable DNS query logging globally or for one zone", run: runQueryLogOn},
+		{name: "off", summary: "disable DNS query logging globally or for one zone", run: runQueryLogOff},
+	}},
+	{name: "server", sub: []command{
+		{name: "remove", summary: "remove a server from the group", run: runServerRemove},
+	}},
 	{name: "version", summary: "show version, commit and platform", run: runVersion},
 }
 

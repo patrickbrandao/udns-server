@@ -471,6 +471,8 @@ var systemFields = map[string]string{
 	"profile": "state", "stderrMu": "state", "stdoutMu": "state", "park": "state", "parkOnce": "state",
 	// Hooks of the tests: zero in newSystem, and never set by the code of the server.
 	"started": "hook", "hupTaken": "hook", "waiting": "hook",
+	"acmeHTTPClient": "hook", "acmeChallenge": "hook", "acmeCheckInterval": "hook", "acmePollInterval": "hook",
+	"backupHTTPClient": "hook", "retentionInterval": "hook", "retentionInitialDelay": "hook",
 }
 
 // TestNewSystemHasNoTestHooks reproduces the reviews of tasks 047 and 051: a hook that

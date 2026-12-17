@@ -1,0 +1,370 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/api"
+	"github.com/patrickbrandao/udns-server/internal/backup"
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/metrics"
+	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
+	"github.com/patrickbrandao/udns-server/internal/store"
+	usync "github.com/patrickbrandao/udns-server/internal/sync"
+)
+
+// trackedDatabase wraps database to record edit counts by source and version conflicts for
+// metrics.EditsCollector (specs/014) without altering storage behavior.
+type trackedDatabase struct {
+	database
+	edits *metrics.EditCounters
+}
+
+func (d *trackedDatabase) unwrap() database { return d.database }
+
+func (d *trackedDatabase) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
+	res, err := d.database.Commit(ctx, e)
+	d.recordResult(e.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) Restore(ctx context.Context, r store.Restore) (store.Restoration, error) {
+	res, err := d.database.Restore(ctx, r)
+	d.recordResult(r.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) SetZoneQueryLog(ctx context.Context, c store.ZoneQueryLogChange) (store.Result, error) {
+	res, err := d.database.SetZoneQueryLog(ctx, c)
+	d.recordResult(c.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (store.Result, error) {
+	res, err := d.database.ChangeDNSSEC(ctx, c)
+	d.recordResult(c.Source, err)
+	return res, err
+}
+
+func (d *trackedDatabase) SetSwitch(ctx context.Context, name store.SwitchName, expectedVersion uint64, enabled bool, until *time.Time) (store.SwitchState, error) {
+	st, err := d.database.SetSwitch(ctx, name, expectedVersion, enabled, until)
+	if _, ok := errors.AsType[*store.SwitchConflictError](err); ok && d.edits != nil {
+		d.edits.IncConflict()
+	}
+	return st, err
+}
+
+func (d *trackedDatabase) recordResult(source store.Source, err error) {
+	if d.edits == nil {
+		return
+	}
+	if err == nil {
+		d.edits.IncEdit(string(source))
+		return
+	}
+	if _, ok := errors.AsType[*store.ConflictError](err); ok {
+		d.edits.IncConflict()
+	}
+}
+
+// editStats returns the current edit, conflict and inactive-RRset counts for /metrics.
+func (s *server) editStats() metrics.EditStats {
+	inactive := 0
+	if s.db != nil {
+		for _, zi := range s.db.ZoneInfos() {
+			inactive += zi.Inactive
+		}
+	}
+	return s.edits.Snapshot(inactive)
+}
+
+// startRetention launches the daily local retention scheduler (specs/004).
+func (s *server) startRetention(ctx context.Context) error {
+	st := unwrapStore(s.db)
+	if st == nil {
+		return nil
+	}
+	rs := store.NewRetentionScheduler(st, store.RetentionSchedulerConfig{
+		Interval:     s.sys.retentionInterval,
+		InitialDelay: s.sys.retentionInitialDelay,
+		Options:      s.retentionOptions,
+		OnReport: func(rep store.RetentionReport, err error) {
+			if err != nil {
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrClosed) {
+					s.logger.Error("retention purge failed", ulog.String("error", s.reason(err)))
+				}
+				return
+			}
+			s.logger.Info("retention purge completed",
+				ulog.Int64("total", rep.Total()),
+				ulog.Int64("history_batches", rep.HistoryBatches),
+				ulog.Int64("dropped_rrsets", rep.DroppedRRsets),
+				ulog.Int64("acme_history_changes", rep.ACMEHistoryChanges),
+				ulog.Int64("audit_entries", rep.AuditEntries),
+				ulog.Int64("access_entries", rep.AccessEntries),
+				ulog.Int64("sync_batches", rep.SyncBatches),
+				ulog.Int64("tombstones", rep.Tombstones),
+				ulog.Int64("reserves", rep.Reserves),
+				ulog.Int64("profiles", rep.Profiles),
+				ulog.Int64("temp_files", rep.TempFiles),
+				ulog.Duration("duration_ms", rep.Duration))
+		},
+	})
+	rs.Start(context.WithoutCancel(ctx))
+	s.retention = rs
+	s.listeners = append(s.listeners, listener{"retention scheduler", func(context.Context) error {
+		rs.Stop()
+		return nil
+	}})
+	return nil
+}
+
+// retentionOptions builds the current RetentionOptions from configuration, live sync peer
+// confirmations and missing-private batches.
+func (s *server) retentionOptions(ctx context.Context) store.RetentionOptions {
+	opts := store.RetentionOptions{
+		History:     s.cfg.Retention.History,
+		ACMEHistory: s.cfg.Retention.ACMEHistory,
+		Audit:       s.cfg.Retention.Audit,
+		Access:      s.cfg.Retention.Access,
+		SyncMin:     s.cfg.Retention.SyncMin,
+		Profiles:    s.cfg.Retention.Profiles,
+	}
+	st := unwrapStore(s.db)
+	if st == nil {
+		return opts
+	}
+	if s.sync != nil {
+		if localHave, err := st.Received(ctx); err == nil {
+			confirmed := map[store.ServerID]map[store.ServerID]uint64{}
+			for _, peer := range s.sync.Peers() {
+				if !peer.Connected || peer.PendingBatches > 0 || peer.State != usync.StateSynchronized {
+					continue
+				}
+				if pid, err := store.ParseServerID(peer.ID); err == nil {
+					confirmed[pid] = maps.Clone(localHave)
+				}
+			}
+			opts.PeerConfirmed = confirmed
+		}
+	}
+	if missing, err := st.MissingPrivate(ctx, store.Version{}, 0); err == nil && len(missing) > 0 {
+		protected := make(map[store.Version]struct{}, len(missing))
+		for _, v := range missing {
+			protected[v] = struct{}{}
+		}
+		opts.ProtectedBatches = protected
+	}
+	return opts
+}
+
+// startBackup initializes and starts the encrypted backup scheduler and its metrics collector (specs/015).
+func (s *server) startBackup(ctx context.Context) error {
+	st := unwrapStore(s.db)
+	if st == nil {
+		return nil
+	}
+	sched, err := backup.NewScheduler(backup.Options{
+		Store:      st,
+		DataDir:    s.cfg.DataDir,
+		ServerName: s.cfg.Server.Name,
+		Config:     s.cfg.Backup,
+		Logger:     s.logger,
+		Now:        s.sys.now,
+		HTTPClient: s.sys.backupHTTPClient,
+	})
+	if err != nil {
+		return err
+	}
+	s.backup = sched
+	s.registry.Register(metrics.BackupCollector(sched.Stats))
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sched.Run(runCtx)
+	}()
+	s.listeners = append(s.listeners, listener{"backup scheduler", func(stopCtx context.Context) error {
+		cancel()
+		select {
+		case <-done:
+			return nil
+		case <-stopCtx.Done():
+			return stopCtx.Err()
+		}
+	}})
+	return nil
+}
+
+// apiBackupStatus adapts backup.Scheduler.Status to api.BackupStatus for GET /status warnings.
+func (s *server) apiBackupStatus() api.BackupStatus {
+	if s.backup == nil {
+		return api.BackupStatus{Enabled: false}
+	}
+	st := s.backup.Status()
+	bs := api.BackupStatus{Enabled: st.Enabled}
+	for _, w := range st.Warnings {
+		if w.Code == "backup_failed" {
+			bs.Failing = true
+			bs.LastError = w.Detail
+			return bs
+		}
+	}
+	if st.Local.LastError != "" {
+		bs.Failing = true
+		bs.LastError = st.Local.LastError
+	} else if st.S3 != nil && st.S3.LastError != "" {
+		bs.Failing = true
+		bs.LastError = st.S3.LastError
+	}
+	return bs
+}
+
+// initLoggingSwitches reads persisted local switches (query_log and debug) at startup so deadlines
+// survive restarts (specs/014:97).
+func (s *server) initLoggingSwitches(ctx context.Context) (queryLogEnabled, debugEnabled bool) {
+	if s.db == nil {
+		return false, false
+	}
+	s.loggingMu.Lock()
+	defer s.loggingMu.Unlock()
+	if ql, err := s.db.GetSwitch(ctx, store.SwitchQueryLog); err == nil && ql.Enabled {
+		queryLogEnabled = true
+		s.queryLogUntil = cloneTimePtr(ql.Until)
+	} else {
+		s.queryLogUntil = nil
+	}
+	if dbg, err := s.db.GetSwitch(ctx, store.SwitchDebug); err == nil && dbg.Enabled {
+		debugEnabled = true
+		s.debugUntil = cloneTimePtr(dbg.Until)
+	} else {
+		s.debugUntil = nil
+	}
+	return queryLogEnabled, debugEnabled
+}
+
+// onSwitchChange updates the live DNS responder flags immediately when a local switch is toggled
+// through the HTTP API or the local CLI socket.
+func (s *server) onSwitchChange(name store.SwitchName, st store.SwitchState) {
+	s.loggingMu.Lock()
+	defer s.loggingMu.Unlock()
+	switch name {
+	case store.SwitchQueryLog:
+		if st.Enabled {
+			s.queryLogUntil = cloneTimePtr(st.Until)
+		} else {
+			s.queryLogUntil = nil
+		}
+	case store.SwitchDebug:
+		if st.Enabled {
+			s.debugUntil = cloneTimePtr(st.Until)
+		} else {
+			s.debugUntil = nil
+		}
+	}
+	s.applyResponderLoggingLocked()
+}
+
+// checkSwitchExpiry disables global query_log or debug in the DNS responder as soon as their
+// persisted deadline passes (specs/014:97).
+func (s *server) checkSwitchExpiry() {
+	if s.responder == nil {
+		return
+	}
+	now := s.sys.now()
+	s.loggingMu.Lock()
+	defer s.loggingMu.Unlock()
+	changed := false
+	if s.queryLogUntil != nil && !now.Before(*s.queryLogUntil) {
+		s.queryLogUntil = nil
+		changed = true
+	}
+	if s.debugUntil != nil && !now.Before(*s.debugUntil) {
+		s.debugUntil = nil
+		changed = true
+	}
+	if changed {
+		s.applyResponderLoggingLocked()
+	}
+}
+
+func (s *server) applyResponderLoggingLocked() {
+	if s.responder == nil {
+		return
+	}
+	now := s.sys.now()
+	ql := s.queryLogUntil != nil && now.Before(*s.queryLogUntil)
+	dbg := s.debugUntil != nil && now.Before(*s.debugUntil)
+	s.responder.SetLogging(ql, dbg)
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := t.UTC()
+	return &v
+}
+
+// onQueryLog forwards one DNS query-log event to the asynchronous query log queue (specs/014).
+func (s *server) onQueryLog(ev dnsserver.QueryLogEvent) {
+	if s.logger == nil {
+		return
+	}
+	s.logger.LogQuery(ulog.QueryRecord{
+		Client:     ev.Source,
+		Port:       ev.Port,
+		Transport:  ev.Transport.String(),
+		Zone:       ev.Zone,
+		Name:       ev.Name,
+		Type:       ev.Type.String(),
+		Rcode:      ev.RCode.String(),
+		Size:       ev.Size,
+		DurationUS: max(ev.Duration.Microseconds(), 0),
+		View:       ev.View,
+	})
+}
+
+// onDebugDNS forwards decoded, secret-free DNS request/response summaries to the debug log queue (specs/014).
+func (s *server) onDebugDNS(ev dnsserver.DebugEvent) {
+	if s.logger == nil {
+		return
+	}
+	transport := ev.Transport.String()
+	s.logger.LogDebugDNS(ulog.DebugDNSRecord{
+		Direction:  "request",
+		Client:     ev.Source,
+		Port:       ev.Port,
+		Transport:  transport,
+		Opcode:     ev.Request.Opcode.String(),
+		Rcode:      ev.Request.RCode.String(),
+		ID:         ev.Request.ID,
+		Flags:      ev.Request.Flags,
+		Question:   ev.Request.Question,
+		Answers:    ev.Request.Answers,
+		Authority:  ev.Request.Authority,
+		Additional: ev.Request.Additional,
+		Size:       ev.Request.Size,
+		TSIGKey:    ev.Request.TSIGKey,
+	})
+	if ev.HasReply {
+		s.logger.LogDebugDNS(ulog.DebugDNSRecord{
+			Direction:  "response",
+			Client:     ev.Source,
+			Port:       ev.Port,
+			Transport:  transport,
+			Opcode:     ev.Response.Opcode.String(),
+			Rcode:      ev.Response.RCode.String(),
+			ID:         ev.Response.ID,
+			Flags:      ev.Response.Flags,
+			Question:   ev.Response.Question,
+			Answers:    ev.Response.Answers,
+			Authority:  ev.Response.Authority,
+			Additional: ev.Response.Additional,
+			Size:       ev.Response.Size,
+			TSIGKey:    ev.Response.TSIGKey,
+		})
+	}
+}

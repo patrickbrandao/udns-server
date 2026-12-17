@@ -17,8 +17,8 @@
 # secret files readable only by the service user (chmod 600). Never commit real
 # secrets.
 #
-# Changes require a restart, except certificates, the log level and the
-# trusted proxies, which are reloaded on SIGHUP.
+# Changes require a restart, except certificates, the log level, trusted proxies
+# and sync group secrets, which are reloaded on SIGHUP.
 
 server:
   # Name of this server in the group and in the HTTPS certificate obtained by
@@ -64,8 +64,8 @@ https:
     enabled: false
     # Contact address sent to the issuer.
     email: ""
-    # ACME directory URL, without user name or password. Empty: the default
-    # public issuer.
+    # ACME directory URL, without user name or password. Empty uses the default
+    # public issuer (https://acme-v02.api.letsencrypt.org/directory).
     directory: ""
     # Set to true after reading the terms of service of the issuer. ACME does
     # not run without it.

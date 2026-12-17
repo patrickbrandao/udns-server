@@ -1,0 +1,84 @@
+# Operational Logs, Query Logging, Debug Mode and Retention
+
+`udns-server` separates operational logging from DNS answer delivery so slow or stuck log destinations never delay DNS
+responses. For the low-level JSON format, redaction rules and syslog framing, see [Logging](logging.md).
+
+## Queues and Destinations
+
+Logs flow through two bounded in-memory queues flushed by dedicated goroutines:
+
+| Queue | Log types | Capacity | Memory cap |
+|---|---|---|---|
+| General | `service`, `query`, `debug` | 65,536 records | 64 MiB |
+| Security | `security` (login, permissions, TSIG, refused sync, audit events) | 4,096 records | 4 MiB |
+
+- Writing to a queue never blocks. When full, new records are dropped and counted in `udns_log_dropped_total`.
+- Every configured destination has its own output queue (`8 MiB` general, `4 MiB` security), so a slow destination never
+  delays the others.
+- Each log type (`log.service`, `log.query`, `log.debug`) accepts one or more destinations: `file`, `syslog`,
+  `syslog-remote`, and `stdout`.
+  - Default destinations: `service` -> `stdout`; `query` -> `file` (`query.log`); `debug` -> `file` (`debug.log`).
+  - Security records follow `log.service` (or `stdout` if `log.service` is empty) and are never silently disabled.
+- File destinations rotate by `log.file.max_size` (default `1GB`) and `log.file.max_age` (default `7d`). Under disk
+  pressure, rotated `query.log` and `debug.log` files are purged before `service.log`.
+- On shutdown (`SIGTERM` or `SIGINT`), the server flushes queued records for up to 5 seconds.
+
+## DNS Query Logging
+
+DNS query logging is **off by default** and records client IP addresses, so only administrators can enable it (via the
+web interface, HTTP API or CLI).
+
+| Scope | Synchronized | Deadline | How to toggle |
+|---|---|---|---|
+| Whole server (`query_log`) | No (local to this server) | Required, 1–72 hours | `udns-server query-log on --hours <1..72>`, `PUT /api/v1/query-log` |
+| Single zone | Yes (synchronized across the group) | Optional (1–72 hours or indefinite) | `udns-server query-log on --zone <zone> [--hours <1..72>]`, `PUT /api/v1/zones/{zone}/query-log` |
+
+- Each query record contains `client`, `port`, `transport`, `zone`, `name`, `qtype`, `rcode`, `size`, `duration_us`, and
+  `view`.
+- Deadlines are persisted in the local database (`local_switch` for whole-server switches, `KindZone` metadata for
+  per-zone switches) and **survive restarts**. When the deadline passes, the server disables logging automatically.
+- When `log.query` includes `file`, administrators can inspect logged queries through `GET /api/v1/query-log/entries`
+  (with optional `?zone=` filtering and cursor pagination) or in the **Logs → Logged queries** web screen. If `log.query`
+  does not include `file`, that endpoint returns `409 log_unavailable`.
+
+## Debug Mode
+
+Debug mode records decoded DNS requests and responses (wire summary without TSIG MACs or secrets) and HTTP API requests
+and responses (excluding passwords, tokens, cookies, authorization headers and sensitive endpoint bodies).
+
+- Off by default. Only administrators can enable it.
+- Local to each server, with a mandatory expiration between 1 and 72 hours (default `1h` in the CLI).
+- Persists across restarts and disables itself automatically when the deadline passes.
+- Control via `udns-server debug on [--hours <1..72>]` / `udns-server debug off`, `PUT /api/v1/debug`, or the web
+  interface (**Logs → Query logging and debug**).
+
+## Audit and Access Logs
+
+Audit and HTTP API access records are stored directly in the local SQLite database (`audit_log` and `access_log`),
+independently of the in-memory log queues, and are never synchronized across servers or included in backups (sessions
+and access logs are omitted from backups; audit logs are local operational history).
+
+- **Audit log (`GET /api/v1/audit`):** records administrative actions (accounts, permissions, tokens, TSIG keys, zones,
+  servers, query-log/debug changes, and CLI operations such as `server remove` and `backup restore --zone`, marked with
+  origin `cli`).
+- **Access log (`GET /api/v1/access-log`):** records HTTP API requests (time, account, client IP, method, route and
+  status), without request bodies or credentials.
+
+## Daily Retention Purge
+
+Once per day at a startup-randomized time, each server runs a local retention purge (`store.RetentionScheduler`) and
+logs a `retention purge completed` summary with the number of deleted rows and files:
+
+| Data | Default | Setting |
+|---|---|---|
+| Zone history and deleted-zone RRsets | `90d` | `retention.history` / `UDNS_RETENTION_HISTORY` |
+| `_acme-challenge` changes in history | `7d` | `retention.acme_history` / `UDNS_RETENTION_ACME_HISTORY` |
+| Web and API access logs | `365d` | `retention.access` / `UDNS_RETENTION_ACCESS` |
+| Account and server audit logs | `365d` | `retention.audit` / `UDNS_RETENTION_AUDIT` |
+| Sync batches, tombstones and reserves | `7d` minimum and all peers confirmed | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
+| Diagnostic profiles (`pprof`) | `7d` | `retention.profiles` / `UDNS_RETENTION_PROFILES` |
+| Temporary files | `24h` | fixed |
+
+Retention purges are strictly local and never propagate deletions to other servers. Sync batches, tombstones and
+reserves are preserved for any server still listed in the group that has not confirmed them; remove decommissioned
+servers with `udns-server server remove <name|id>` (or via the API/web interface) so retention can reclaim old batches.

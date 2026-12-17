@@ -466,9 +466,15 @@ func TestServeHTTPFailures(t *testing.T) {
 	if out := startOnce(t, map[string]string{"UDNS_HTTPS_LISTEN": anyOtherPort, "UDNS_HTTPS_CERT_FILE": certFile, "UDNS_HTTPS_KEY_FILE": keyFile}); !hasRecord(t, out, "the certificate of HTTPS has expired") {
 		t.Errorf("with an expired certificate:\n%s", out)
 	}
-	out := startOnce(t, map[string]string{"UDNS_HTTPS_LISTEN": anyOtherPort, "UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"})
-	if !hasRecord(t, out, "https.acme is not in this version yet: the HTTPS service is off; use https.cert_file and https.key_file") {
-		t.Errorf("with ACME:\n%s", out)
+	// With ACME enabled and accept_terms=true, HTTPS starts even before the CA answers.
+	out := startOnce(t, map[string]string{
+		"UDNS_HTTPS_LISTEN":            anyOtherPort,
+		"UDNS_HTTPS_ACME_ENABLED":      "true",
+		"UDNS_HTTPS_ACME_ACCEPT_TERMS": "true",
+		"UDNS_HTTPS_ACME_DIRECTORY":    "https://" + taken.Addr().String() + "/directory",
+	})
+	if r := record(t, out, "started"); r["https"] == "" {
+		t.Errorf("with ACME, HTTPS did not start:\n%s", out)
 	}
 }
 

@@ -205,7 +205,7 @@ restarting the server (see [Command line](cli.md#serve)):
 | Key | Behavior on `SIGHUP` |
 |---|---|
 | `log.level` | applied at once |
-| `http.trusted_proxies` | applied at once |
+| `http.trusted_proxies` | applied at once to both the HTTP API and `/mcp` |
 | `https.cert_file`, `https.key_file` | reloaded when HTTPS is already enabled (the certificate files are also re-read even if the paths did not change); turning HTTPS on or off requires a restart |
 | `sync.group_secret`, `sync.group_secret_previous` | applied at once when synchronization is already running (see [Synchronization](sync.md#rotating-the-group-secret-without-downtime)); enabling or disabling synchronization requires a restart |
 
@@ -231,7 +231,7 @@ Defaults marked "image" apply in the Docker image.
 | `https.key_file` | `UDNS_HTTPS_KEY_FILE` | empty | PEM private key |
 | `https.acme.enabled` | `UDNS_HTTPS_ACME_ENABLED` | `false` | obtain the certificate of `server.name` by ACME |
 | `https.acme.email` | `UDNS_HTTPS_ACME_EMAIL` | empty | contact address sent to the issuer |
-| `https.acme.directory` | `UDNS_HTTPS_ACME_DIRECTORY` | empty: the default public issuer | ACME directory URL |
+| `https.acme.directory` | `UDNS_HTTPS_ACME_DIRECTORY` | empty: `https://acme-v02.api.letsencrypt.org/directory` | ACME directory URL; account and certificate are stored in `<data_dir>/acme/` (`0700`/`0600`) |
 | `https.acme.accept_terms` | `UDNS_HTTPS_ACME_ACCEPT_TERMS` | `false` | accept the terms of service of the issuer |
 | `sync.listen` | `UDNS_SYNC_LISTEN` | `:2054` | synchronization address |
 | `sync.advertise` | `UDNS_SYNC_ADVERTISE` | empty: detected | `host:port` addresses where others reach this one |
@@ -270,4 +270,5 @@ Defaults marked "image" apply in the Docker image.
 | `backup.s3.max_age` | `UDNS_BACKUP_S3_MAX_AGE` | `30d` | copies in S3 older than this are removed |
 
 Log destinations are `file`, `syslog` (the local socket), `syslog-remote` and `stdout`. An empty list discards that
-type of log.
+type of log. See [Operational logs](logs.md) and [Logging](logging.md) for queues, query logging, debug mode and
+retention.

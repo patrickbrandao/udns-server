@@ -10,6 +10,7 @@ User documentation for operators, administrators and developers, derived from th
 - [Configuration](configuration.md)
 - [Development checks](development.md)
 - [Logging](logging.md)
+- [Operational logs, query log and debug](logs.md)
 - [Metrics and health](metrics.md)
 - [Docker](docker.md)
 - [Storage](storage.md)

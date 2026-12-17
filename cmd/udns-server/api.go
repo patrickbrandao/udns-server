@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	stdlog "log"
+	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/mcp"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	"github.com/patrickbrandao/udns-server/web"
 )
@@ -122,15 +125,82 @@ type serviceFailure struct {
 	err     error
 }
 
+// initCertificate prepares the HTTPS certificate provider (PEM files or ACME) before HTTP and
+// HTTPS listeners start so HTTP-01 challenges can be mounted on http.listen and GET /status can
+// report certificate status.
+func (s *server) initCertificate(context.Context) error {
+	if s.cfg.HTTPS.Listen == "" {
+		return nil
+	}
+	if s.cfg.HTTPS.CertFile != "" {
+		certificate, err := cert.Load(s.cfg.HTTPS.CertFile, s.cfg.HTTPS.KeyFile)
+		if err != nil {
+			return fmt.Errorf("https.cert_file and https.key_file: %w", err)
+		}
+		s.certificate = certificate
+		s.certProvider = certificate
+		s.certCheck = make(chan struct{}, 1)
+		return nil
+	}
+	if s.cfg.HTTPS.ACME.Enabled {
+		mgr, err := cert.NewACME(cert.ACMEConfig{
+			Domain:          s.cfg.Server.Name,
+			Email:           s.cfg.HTTPS.ACME.Email,
+			Directory:       s.cfg.HTTPS.ACME.Directory,
+			AcceptTerms:     s.cfg.HTTPS.ACME.AcceptTerms,
+			DataDir:         s.cfg.DataDir,
+			HTTPPortActive:  s.cfg.HTTP.Listen != "",
+			HTTPSPortActive: true,
+			Challenge:       s.sys.acmeChallenge,
+			HTTPClient:      s.sys.acmeHTTPClient,
+			Logger:          s.logger,
+			Now:             s.sys.now,
+			CheckInterval:   s.sys.acmeCheckInterval,
+			PollInterval:    s.sys.acmePollInterval,
+		})
+		if err != nil {
+			return fmt.Errorf("https.acme: %w", err)
+		}
+		s.acme = mgr
+		s.certProvider = mgr
+	}
+	return nil
+}
+
+// siteHandler routes /mcp to the MCP server, /api to the HTTP API, and all other paths to the
+// web interface (specs/012, D-0053).
+func siteHandler(apiHandler, mcpHandler, pageHandler http.Handler) http.Handler {
+	base := api.Site(apiHandler, pageHandler)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if mcpHandler != nil && (ofMCP(r.URL.Path) || ofMCP(path.Clean("/"+r.URL.Path))) {
+			mcpHandler.ServeHTTP(w, r)
+			return
+		}
+		base.ServeHTTP(w, r)
+	})
+}
+
+func ofMCP(p string) bool { return p == "/mcp" || strings.HasPrefix(p, "/mcp/") }
+
 // startHTTP opens the HTTP service, unless http.listen is empty.
 func (s *server) startHTTP(ctx context.Context) error {
 	var syncProv api.SyncProvider
 	if s.sync != nil {
 		syncProv = &syncProvider{engine: s.sync}
 	}
+	var certStatus func() api.CertStatus
+	if s.certProvider != nil {
+		certStatus = s.apiCertStatus
+	}
 	s.api = api.New(api.Options{
 		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv, Logger: s.logger, Server: s.cfg.Server.Name, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
+		BackupStatus: s.apiBackupStatus, CertStatus: certStatus, OnSwitchChange: s.onSwitchChange,
+	})
+	s.mcp = mcp.New(mcp.Options{
+		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv, Logger: s.logger,
+		Server: s.cfg.Server.Name, Version: currentVersion().Version, Started: s.start,
+		Peers: len(s.cfg.Sync.Peers), TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
 	})
 	s.failures = make(chan serviceFailure, 2) // one for each service, so that nobody waits
 	if s.cfg.HTTP.Listen == "" {
@@ -139,39 +209,78 @@ func (s *server) startHTTP(ctx context.Context) error {
 	return s.serveAPI(ctx, "http", s.cfg.HTTP.Listen, nil)
 }
 
-// startHTTPS opens the HTTPS service, when there is a certificate, and then shows the metrics of both services.
+// startHTTPS opens the HTTPS service, when there is a certificate or ACME, and then shows the
+// metrics of both services and certificate status.
 func (s *server) startHTTPS(ctx context.Context) error {
 	if err := s.openHTTPS(ctx); err != nil {
 		return err
 	}
 	s.registry.Register(metrics.APICollector(s.apiStats))
+	if s.certProvider != nil {
+		s.registry.Register(metrics.CertCollector(s.certProvider.Status))
+	}
 	return nil
 }
 
 func (s *server) openHTTPS(ctx context.Context) error {
-	if s.cfg.HTTPS.Listen == "" {
+	if s.cfg.HTTPS.Listen == "" || s.certProvider == nil {
 		return nil
 	}
-	if s.cfg.HTTPS.CertFile == "" {
-		if s.cfg.HTTPS.ACME.Enabled {
-			s.logger.Warn("https.acme is not in this version yet: the HTTPS service is off; use https.cert_file and https.key_file")
+	if s.acme != nil {
+		if err := s.serveAPI(ctx, "https", s.cfg.HTTPS.Listen, s.acme.TLSConfig()); err != nil {
+			return err
 		}
+		acmeCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.acme.Run(acmeCtx)
+		}()
+		s.listeners = append(s.listeners, listener{"ACME certificate manager", func(stopCtx context.Context) error {
+			cancel()
+			select {
+			case <-done:
+				return nil
+			case <-stopCtx.Done():
+				return stopCtx.Err()
+			}
+		}})
 		return nil
 	}
-	certificate, err := cert.Load(s.cfg.HTTPS.CertFile, s.cfg.HTTPS.KeyFile)
-	if err != nil {
-		return fmt.Errorf("https.cert_file and https.key_file: %w", err)
-	}
-	s.certificate, s.certCheck = certificate, make(chan struct{}, 1)
+
 	s.warnExpired()
-	err = s.serveAPI(ctx, "https", s.cfg.HTTPS.Listen, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: certificate.GetCertificate})
+	err := s.serveAPI(ctx, "https", s.cfg.HTTPS.Listen, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: s.certificate.GetCertificate})
 	if err != nil {
 		return err
 	}
 	stop := make(chan struct{})
-	go s.watchCertificate(stop)
-	s.listeners = append(s.listeners, listener{"certificate", func(context.Context) error { close(stop); return nil }})
+	done := make(chan struct{})
+	watchCtx := context.WithoutCancel(ctx)
+	go func() {
+		defer close(done)
+		s.watchCertificateCtx(watchCtx, stop)
+	}()
+	s.listeners = append(s.listeners, listener{"certificate", func(stopCtx context.Context) error {
+		close(stop)
+		select {
+		case <-done:
+			return nil
+		case <-stopCtx.Done():
+			return stopCtx.Err()
+		}
+	}})
 	return nil
+}
+
+func (s *server) apiCertStatus() api.CertStatus {
+	if s.certProvider == nil {
+		return api.CertStatus{}
+	}
+	st := s.certProvider.Status()
+	return api.CertStatus{
+		RenewalFailing: st.RenewalFailing,
+		LastError:      st.LastError,
+	}
 }
 
 func (s *server) serveAPI(ctx context.Context, name, address string, t *tls.Config) error {
@@ -180,10 +289,14 @@ func (s *server) serveAPI(ctx context.Context, name, address string, t *tls.Conf
 		return err
 	}
 	if s.site == nil { // the interface takes memory, which a server without these services does not need
-		s.site = api.Site(s.api, web.Handler())
+		s.site = siteHandler(s.api, s.mcp, web.Handler())
+	}
+	handler := s.site
+	if name == "http" && s.acme != nil {
+		handler = s.acme.WrapHTTPHandler(handler)
 	}
 	srv := api.Serve(ctx, ln, api.ServerOptions{
-		Handler: s.site, TLS: t, Trusted: s.api.IsProxy, ErrorLog: stdlog.New(httpErrorLog{s.logger, strings.ToUpper(name) + " service"}, "", 0),
+		Handler: handler, TLS: t, Trusted: s.api.IsProxy, ErrorLog: stdlog.New(httpErrorLog{s.logger, strings.ToUpper(name) + " service"}, "", 0),
 		Failed: func(err error) { s.failures <- serviceFailure{strings.ToUpper(name) + " service", err} },
 	})
 	s.services = append(s.services, service{name, srv, ln.Addr().String()})
@@ -207,45 +320,64 @@ func (s *server) apiStats() metrics.APIStats {
 		open, refused, evicted := v.server.Connections()
 		out.Listeners = append(out.Listeners, metrics.APIListener{Service: v.name, Connections: open, Refused: refused, Evicted: evicted})
 	}
-	if s.certificate != nil {
-		out.CertificateExpires = s.certificate.Expires()
+	if s.certProvider != nil {
+		out.CertificateExpires = s.certProvider.Expires()
 	}
 	return out
 }
 
 // watchCertificate reads the files of the certificate again from time to time, and after a SIGHUP, until stop is closed.
 func (s *server) watchCertificate(stop <-chan struct{}) {
-	tick := time.NewTicker(certificateInterval)
-	defer tick.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-s.certCheck:
-		case <-tick.C:
+	s.watchCertificateCtx(context.Background(), stop)
+}
+
+func (s *server) watchCertificateCtx(parent context.Context, stop <-chan struct{}) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	go func() {
+		defer cancel()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-s.certCheck:
+				s.certificate.TriggerReload()
+			}
 		}
-		changed, err := s.certificate.Check()
+	}()
+	s.certificate.Watch(ctx, certificateInterval, func(changed bool, err error) {
 		if err != nil {
-			s.logger.Error("the certificate of HTTPS could not be read again; the one in use goes on", ulog.String("error", s.reason(err)))
+			if s.logger != nil {
+				s.logger.Error("the certificate of HTTPS could not be read again; the one in use goes on", ulog.String("error", s.reason(err)))
+			}
+			return
 		}
 		if changed {
-			s.logger.Info("the certificate of HTTPS changed", ulog.Time("expires", s.certificate.Expires()))
+			if s.logger != nil {
+				s.logger.Info("the certificate of HTTPS changed", ulog.Time("expires", s.certificate.Expires()))
+			}
 			s.warnExpired()
 		}
-	}
+	})
 }
 
 func (s *server) warnExpired() {
-	if end := s.certificate.Expires(); s.sys.now().After(end) {
+	if s.certificate == nil {
+		return
+	}
+	if end := s.certificate.Expires(); s.sys.now().After(end) && s.logger != nil {
 		s.logger.Warn("the certificate of HTTPS has expired", ulog.Time("expires", end))
 	}
 }
 
-// reloadAPI applies what SIGHUP may change in the API. It returns the keys that need a restart: the HTTPS service does not
-// begin, nor end, while the server runs.
+// reloadAPI applies what SIGHUP may change in the API and MCP. It returns the keys that need a
+// restart: the HTTPS service does not begin, nor end, while the server runs.
 func (s *server) reloadAPI(cfg *config.Config) (restart []string) {
 	if s.api != nil {
 		s.api.SetTrustedProxies(cfg.HTTP.TrustedProxies)
+	}
+	if s.mcp != nil {
+		s.mcp.SetTrustedProxies(cfg.HTTP.TrustedProxies)
 	}
 	if (s.cfg.HTTPS.CertFile == "") != (cfg.HTTPS.CertFile == "") {
 		return []string{"https.cert_file", "https.key_file"}

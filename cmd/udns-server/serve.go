@@ -17,11 +17,14 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/backup"
 	"github.com/patrickbrandao/udns-server/internal/cert"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/mcp"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
+	"github.com/patrickbrandao/udns-server/internal/store"
 	usync "github.com/patrickbrandao/udns-server/internal/sync"
 )
 
@@ -134,12 +137,16 @@ type server struct {
 	signer         *dnsserver.Signer
 	empty          bool // the database had nothing at the start
 	dnsAddrs       []string
+	responder      *dnsserver.Responder
 	auth           *auth.Manager
 	api            *api.API
-	site           http.Handler // the API and the web interface; nil until a service needs it
+	mcp            *mcp.Server
+	site           http.Handler // the API, MCP and the web interface; nil until a service needs it
 	services       []service    // the ones in use; not changed once APICollector is registered
 	failures       chan serviceFailure
-	certificate    *cert.File    // nil without HTTPS
+	certificate    *cert.File    // nil without file-backed HTTPS
+	acme           *cert.ACME    // nil without ACME HTTPS
+	certProvider   cert.Provider // certificate or acme; nil without HTTPS
 	certCheck      chan struct{} // asks watchCertificate to look now
 	sync           *usync.Engine // nil in standalone mode without sync.group_secret
 	syncListener   net.Listener  // bound by initSync, handed to sync.Start in startSync
@@ -147,6 +154,12 @@ type server struct {
 	syncSecret     config.Secret
 	syncSecretPrev config.Secret
 	firstCopyOnce  sync.Once
+	retention      *store.RetentionScheduler
+	backup         *backup.Scheduler
+	edits          metrics.EditCounters
+	loggingMu      sync.Mutex
+	queryLogUntil  *time.Time
+	debugUntil     *time.Time
 }
 
 // logLevel converts the configured log level to the level of the logger.
@@ -307,6 +320,7 @@ func (s *server) wait() os.Signal {
 			return sig
 		case <-writes.C:
 			s.checkWrites()
+			s.checkSwitchExpiry()
 		case <-s.sigs.reload:
 			// The system may hand SIGHUP over before a SIGTERM or SIGINT sent just before
 			// it, such as by the order of their numbers: the request is looked for again

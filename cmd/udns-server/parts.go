@@ -14,6 +14,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/api"
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
@@ -45,8 +46,12 @@ func (s *server) parts() []part {
 		{"cannot sign the zones", "data_dir", s.signZones},
 		// Start accepting and dialing peers after the Signer registers with the store.
 		{"cannot start the sync service", "sync.listen", s.startSync},
+		// Daily local retention purge and automatic encrypted backup scheduler.
+		{"cannot start the retention scheduler", "retention", s.startRetention},
+		{"cannot start the backup scheduler", "backup", s.startBackup},
 		// After the database, what answers from it.
 		{"cannot start the DNS service", "dns.listen", s.startDNS},
+		{"cannot start the HTTPS service", "https.listen", s.initCertificate},
 		{"cannot start the HTTP service", "http.listen", s.startHTTP},
 		{"cannot start the HTTPS service", "https.listen", s.startHTTPS},
 		{"cannot open the local socket", "data_dir", s.startLocal},
@@ -69,6 +74,7 @@ type database interface {
 	api.Store
 	FirstCopyDone() bool
 	MarkFirstCopyDone(ctx context.Context) error
+	ZoneQueryLogActive(zone dns.Name) bool
 	Warnings() []string
 	Close() error
 }
@@ -92,6 +98,7 @@ func (s *server) startMetrics(ctx context.Context) error {
 		metrics.ProcessCollector(s.start),
 		&s.health,
 		metrics.LogCollector(s.logger.Stats),
+		metrics.EditsCollector(s.editStats),
 	)
 	if s.cfg.Metrics.Listen == "" {
 		return nil
@@ -134,7 +141,7 @@ func (s *server) openDatabase(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.db = db
+	s.db = &trackedDatabase{database: db, edits: &s.edits}
 	for _, w := range db.Warnings() {
 		s.logger.Warn("database warning", ulog.String("warning", w))
 	}
@@ -165,16 +172,23 @@ func (s *server) signZones(ctx context.Context) error {
 
 // startDNS opens the DNS service, over UDP and TCP, unless dns.listen is empty.
 func (s *server) startDNS(ctx context.Context) error {
+	qlEnabled, dbgEnabled := s.initLoggingSwitches(ctx)
 	if s.cfg.DNS.Listen == "" {
 		return nil
 	}
 	responder := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
-		Source: answeredZones{s.db, &s.health},
-		Logger: s.logger,
-		Keys:   tsigKeyLookup{db: s.db, health: &s.health, now: s.sys.now},
-		Update: dnsserver.NewUpdateHandler(s.db, s.auth, s.logger),
-		Now:    s.sys.now,
+		Source:          answeredZones{s.db, &s.health},
+		Logger:          s.logger,
+		Keys:            tsigKeyLookup{db: s.db, health: &s.health, now: s.sys.now},
+		Update:          dnsserver.NewUpdateHandler(s.db, s.auth, s.logger),
+		Now:             s.sys.now,
+		QueryLogEnabled: qlEnabled,
+		DebugEnabled:    dbgEnabled,
+		ZoneQueryLog:    s.db.ZoneQueryLogActive,
+		OnQueryLog:      s.onQueryLog,
+		OnDebug:         s.onDebugDNS,
 	})
+	s.responder = responder
 	l, err := s.sys.listenDNS(ctx, dnsserver.Options{
 		Address:          s.cfg.DNS.Listen,
 		Handler:          responder.Respond,

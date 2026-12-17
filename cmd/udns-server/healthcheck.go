@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/metrics"
@@ -30,7 +31,7 @@ type healthResult struct {
 
 func runHealthcheck(sys *system, args []string) int {
 	fs := newFlagSet("healthcheck", "[--config <file>] [--timeout <duration>] [--json]",
-		"Ask the running server, at /readyz on metrics.listen, whether it is ready.\n"+
+		"Ask the running server, over its local socket (udns.sock) or at /readyz on metrics.listen, whether it is ready.\n"+
 			"Exit with 0 if it is ready, and with 1 if it is not or does not answer.")
 	path := fs.configFlag()
 	fs.option("--timeout <duration>", "how long to wait for the answer, such as 3s (default 3s)")
@@ -55,7 +56,7 @@ func runHealthcheck(sys *system, args []string) int {
 		return exitFailure
 	}
 
-	res := checkHealth(context.Background(), cfg.Metrics.Listen, *timeout)
+	res := checkHealthWithSocket(context.Background(), filepath.Join(cfg.DataDir, localSocket), cfg.Metrics.Listen, *timeout)
 	if *asJSON {
 		code := exitOK
 		if !res.Ready {
@@ -72,6 +73,70 @@ func runHealthcheck(sys *system, args []string) int {
 		return exitFailure
 	}
 	return exitOK
+}
+
+// checkHealthWithSocket queries the local Unix socket first when available, and falls back to
+// /readyz on metrics.listen when the socket is absent or refused (specs/016).
+func checkHealthWithSocket(ctx context.Context, socket, listen string, timeout time.Duration) healthResult {
+	if socket != "" {
+		if res, ok := checkHealthSocket(ctx, socket, timeout); ok {
+			return res
+		}
+	}
+	return checkHealth(ctx, listen, timeout)
+}
+
+// checkHealthSocket asks /readyz over the local Unix socket. It returns ok=false when the socket
+// does not exist or is unavailable so the caller can fall back to metrics.listen.
+func checkHealthSocket(ctx context.Context, socket string, timeout time.Duration) (healthResult, bool) {
+	target := "unix://" + socket + metrics.PathReadyz
+	res := healthResult{URL: target}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+localReadyz, http.NoBody)
+	if err != nil {
+		return healthResult{}, false
+	}
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:             nil,
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", socket)
+			},
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		if isSocketUnavailable(err) {
+			return healthResult{}, false
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			res.Error = fmt.Sprintf("no answer from %s within %s", target, timeout)
+		} else {
+			res.Error = fmt.Sprintf("cannot reach %s: %v", target, err)
+		}
+		return res, true
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+
+	res.Status = resp.StatusCode
+	if resp.StatusCode != http.StatusOK {
+		res.Error = fmt.Sprintf("not ready: %s answered HTTP %d", target, resp.StatusCode)
+		return res, true
+	}
+	res.Ready = true
+	return res, true
 }
 
 // checkHealth asks /readyz on the metrics address listen.

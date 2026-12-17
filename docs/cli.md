@@ -19,11 +19,16 @@ Run `udns-server help` for the list of commands, and `udns-server <command> -h` 
 | Command | What it does |
 |---|---|
 | `serve` | starts the server |
+| `status` | shows local server, sync, certificate, backup, query-log and debug status |
 | `admin reset-password` | gives an account a temporary password |
+| `backup create\|list\|verify\|restore` | creates, lists, verifies and restores encrypted backups |
 | `config check` | validates the configuration and shows it, without secrets |
+| `debug on\|off` | enables or disables temporary DNS and API debug logging |
 | `group secret` | generates a new group secret |
 | `healthcheck` | exits with 0 if the running server is ready |
 | `licenses` | shows third-party licenses and notices |
+| `query-log on\|off` | enables or disables DNS query logging globally or per zone |
+| `server remove` | removes a server from the synchronization group |
 | `version` | shows version, commit and platform |
 
 Options accept one or two dashes: `--json` and `-json` are the same. Commands that read the configuration take
@@ -62,11 +67,12 @@ Starts the server in the foreground, in this order:
    while: until the end, `/readyz` still answers `not ready`, and the DNS port is closed. A zone that takes long is
    [signed apart](dns.md#while-a-zone-is-not-signed-as-it-should-be), after the start;
 7. begins accepting and dialing peers on the synchronization service;
-8. opens the [DNS service](dns.md) on `dns.listen`, over UDP and TCP;
-9. opens the [web interface](web-interface.md#opening-it) and the [HTTP API](api.md) on `http.listen` and, with a
-   certificate, on `https.listen`;
-10. opens the socket `udns.sock` in `data_dir`, only for [admin reset-password](#admin-reset-password);
-11. is ready, and logs a `started` record. A server that waits for its first copy logs it too, and is not ready: see below.
+8. starts the daily [retention](logs.md#daily-retention-purge) scheduler and the automatic [backup](backup.md) scheduler;
+9. opens the [DNS service](dns.md) on `dns.listen`, over UDP and TCP, restoring any persisted query-log or debug switch deadlines;
+10. prepares the HTTPS certificate from PEM files (`https.cert_file`/`key_file`, with automatic file watch reload) or ACME (`https.acme.enabled` with `accept_terms: true`, using HTTP-01 and TLS-ALPN-01);
+11. opens the [web interface](web-interface.md#opening-it) (`/`), the [HTTP API](api.md) (`/api`) and the [MCP server](mcp.md) (`/mcp`) on `http.listen` and, with a certificate or ACME, on `https.listen`;
+12. opens the local administration socket `udns.sock` (`0600`) in `data_dir` for CLI commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`);
+13. is ready, and logs a `started` record. A server that waits for its first copy logs it too, and is not ready: see below.
 
 A server without data does not know where they come from, and does not start without one of these:
 
@@ -350,16 +356,79 @@ readable only by the service user:
 and point `sync.group_secret_file` (or `UDNS_SYNC_GROUP_SECRET_FILE`) to it. With `--json`, the output is
 `{"secret":"<64 hexadecimal digits>"}`.
 
+## status
+
+```text
+udns-server status [--config <file>] [--json]
+```
+
+Queries the running server over `<data_dir>/udns.sock` and prints its local state, software version, readiness,
+synchronization state, group peers, active operational warnings, HTTPS certificate state, backup scheduler status,
+query-log state and debug mode state. Exits with 1 if the server is not running or the local socket cannot be reached.
+
+## server remove
+
+```text
+udns-server server remove [--config <file>] [--json] <name|id>
+```
+
+Removes a server from the synchronization group by its server ID or name, and writes a local audit record with origin
+`cli`. A server cannot remove itself; run the command on another server in the group. Works online via `udns.sock` or
+offline when the server is stopped.
+
+## query-log
+
+```text
+udns-server query-log on  [--config <file>] [--zone <zone>] [--hours <1..72>] [--json]
+udns-server query-log off [--config <file>] [--zone <zone>] [--json]
+```
+
+Enables or disables DNS query logging globally (local to this server, timed between 1 and 72 hours, default `1h`) or
+for a specific zone (synchronized across the group; omit `--hours` for indefinite logging, or pass `1..72`). Deadlines
+survive restarts and turn off automatically when they expire. See [Operational logs](logs.md#dns-query-logging).
+
+## debug
+
+```text
+udns-server debug on  [--config <file>] [--hours <1..72>] [--json]
+udns-server debug off [--config <file>] [--json]
+```
+
+Enables or disables temporary DNS and API debug logging (local to this server, 1–72 hours, default `1h`). Passwords,
+tokens, cookies, TSIG secrets and DNSSEC private keys are never written to debug logs. See
+[Operational logs](logs.md#debug-mode).
+
+## backup
+
+```text
+udns-server backup create  [--config <file>] [--json]
+udns-server backup list    [--config <file>] [--json]
+udns-server backup verify  [--config <file>] [--json] <file>
+udns-server backup restore [--config <file>] (--new-group | --zone <zone>) [--force] [--json] <file>
+```
+
+Manages encrypted local and S3-compatible backups (see [Backup and restoration](backup.md)):
+
+- `backup create`: creates an encrypted backup immediately, rotates local copies, and uploads to S3 if configured. Talks
+  to the running server via `udns.sock`, or opens the database offline if the server is stopped.
+- `backup list`: lists backups stored in `<data_dir>/backups/` and, when configured, in S3, sorted newest first.
+- `backup verify <file>`: decrypts and validates the backup file using `backup.key` without writing anything to disk.
+- `backup restore <file> --new-group [--force]`: offline full restoration into `data_dir` with a fresh `master.key` and
+  a fresh server identity (preserving DNSSEC keys and DS records). Refuses to overwrite existing data unless `--force`
+  is passed.
+- `backup restore <file> --zone <zone>`: extracts a single zone from the backup and applies it as a new `cli` edit so
+  it propagates across the group. Talks to the running server via `udns.sock`, or applies offline when stopped.
+
 ## healthcheck
 
 ```text
 udns-server healthcheck [--config <file>] [--timeout <duration>] [--json]
 ```
 
-Asks the running server whether it is ready, at `/readyz` on the `metrics.listen` address of its configuration, and
-exits with 0 if it is ready and 1 otherwise. A wildcard address, such as `:2055`, is reached on `127.0.0.1` (`[::1]`
-for `[::]`). `--timeout` limits the wait for the answer (default `3s`). It is the health check of the Docker image, and fits
-monitoring probes.
+Asks the running server whether it is ready, first over the local Unix socket `<data_dir>/udns.sock` (`/readyz`), and
+falling back to `/readyz` on `metrics.listen` when the socket is not available. Exits with 0 if the server is ready and
+1 otherwise. A wildcard address, such as `:2055`, is reached on `127.0.0.1` (`[::1]` for `[::]`). `--timeout` limits
+the wait for the answer (default `3s`). It is the health check of the Docker image, and fits monitoring probes.
 
 ```console
 $ udns-server healthcheck
@@ -368,11 +437,11 @@ $ udns-server healthcheck
 udns-server healthcheck: cannot reach http://127.0.0.1:2055/readyz: dial tcp 127.0.0.1:2055: connect: connection refused
 ```
 
-It needs the metrics endpoint: with `metrics.listen` empty, it always fails. With `--json`, the output is one line
-with the fields `ready`, `url`, `status` (the HTTP status, or 0 without an answer) and `error` (empty when ready):
+With `--json`, the output is one line with the fields `ready`, `url`, `status` (the HTTP status, or 0 without an answer)
+and `error` (empty when ready):
 
 ```json
-{"ready":true,"url":"http://127.0.0.1:2055/readyz","status":200,"error":""}
+{"ready":true,"url":"unix:///data/udns.sock/readyz","status":200,"error":""}
 ```
 
 ## licenses
