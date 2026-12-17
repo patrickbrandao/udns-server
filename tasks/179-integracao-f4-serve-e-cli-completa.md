@@ -1,8 +1,8 @@
 ---
 id: "179"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agy/api-179
+reservada-em: 2026-12-17
 papel: api
 fase: F4
 spec: specs/016-configuracao-e-cli.md
