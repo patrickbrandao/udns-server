@@ -129,7 +129,14 @@ func (c *collector) addStandard(p goPackage) {
 		c.problem("%s: the folder of %s is %s, and not one of the Go standard library", part.name, p.ImportPath, p.Dir)
 		return
 	}
-	c.addFiles(part, filepath.Dir(src), "")
+	goroot := filepath.Dir(src)
+	c.addFiles(part, goroot, "")
+	if _, ok := part.files["LICENSE"]; !ok && part.omitted["LICENSE"] == "" && filepath.Base(goroot) == "libexec" {
+		// Homebrew and similar distributions place GOROOT under libexec/ and move LICENSE one level up.
+		if text, err := readFile(filepath.Join(filepath.Dir(goroot), "LICENSE")); err == nil {
+			c.addText(part, "LICENSE", string(text))
+		}
+	}
 	if rest, ok := strings.CutPrefix(p.ImportPath, "vendor/"); ok {
 		if elements := strings.SplitN(rest, "/", 4); len(elements) >= 3 {
 			module := strings.Join(elements[:3], "/")

@@ -648,8 +648,15 @@ func TestListPackagesAndStandard(t *testing.T) {
 		if p.Goroot && p.ImportPath == "errors" {
 			c := &collector{rules: productRules(), root: repo}
 			c.addStandard(p)
-			if c.components["Go"] == nil {
+			c.finish()
+			part := c.components["Go"]
+			if part == nil {
 				t.Errorf("addStandard did not create Go component")
+			} else if part.files["LICENSE"] == "" {
+				t.Errorf("addStandard did not collect Go LICENSE, files = %v", sortedKeys(part.files))
+			}
+			if len(c.problems) != 0 {
+				t.Errorf("addStandard on errors produced problems: %v", c.problems)
 			}
 			break
 		}
@@ -670,6 +677,148 @@ func TestListPackagesAndStandard(t *testing.T) {
 	if c.components["golang.org/x/net (in the Go standard library)"] == nil {
 		t.Errorf("addStandard did not collect vendored stdlib module, got %v", sortedKeys(c.components))
 	}
+}
+
+func TestAddStandardLibexecLayout(t *testing.T) {
+	goLicense := "Copyright 2009 The Go Authors.\n\n" + fullText("BSD-3-Clause")
+	goPatents := fullText("Go-patent-grant")
+	stdSource := "// Copyright 2009 The Go Authors. All rights reserved.\n" +
+		"// Use of this source code is governed by a BSD-style\n" +
+		"// license that can be found in the LICENSE file.\n" +
+		"package errors\n\nfunc New(text string) error { return nil }\n"
+
+	// Reference standard layout (Linux/Docker: GOROOT has both LICENSE and PATENTS).
+	stdRoot := filepath.Join(t.TempDir(), "go")
+	writeFile(t, filepath.Join(stdRoot, "LICENSE"), goLicense)
+	writeFile(t, filepath.Join(stdRoot, "PATENTS"), goPatents)
+	stdPkgDir := filepath.Join(stdRoot, "src", "errors")
+	writeFile(t, filepath.Join(stdPkgDir, "errors.go"), stdSource)
+	stdCollector := &collector{rules: productRulesForMini(), root: t.TempDir()}
+	stdCollector.addStandard(goPackage{
+		ImportPath: "errors",
+		Dir:        stdPkgDir,
+		Goroot:     true,
+		GoFiles:    []string{"errors.go"},
+	})
+	stdCollector.finish()
+	if len(stdCollector.problems) != 0 {
+		t.Fatalf("standard layout problems: %v", stdCollector.problems)
+	}
+	wantRendered := stdCollector.render(platform{"linux", "amd64"})
+
+	t.Run("homebrew_libexec_parent_license", func(t *testing.T) {
+		cellar := filepath.Join(t.TempDir(), "go", "1.27.5")
+		writeFile(t, filepath.Join(cellar, "LICENSE"), goLicense)
+		// Unrelated license-like file in parent must NOT be collected.
+		writeFile(t, filepath.Join(cellar, "COPYING"), "Distributed under the terms of the GNU General Public License.")
+		writeFile(t, filepath.Join(cellar, "libexec", "PATENTS"), goPatents)
+		pkgDir := filepath.Join(cellar, "libexec", "src", "errors")
+		writeFile(t, filepath.Join(pkgDir, "errors.go"), stdSource)
+
+		c := &collector{rules: productRulesForMini(), root: t.TempDir()}
+		c.addStandard(goPackage{
+			ImportPath: "errors",
+			Dir:        pkgDir,
+			Goroot:     true,
+			GoFiles:    []string{"errors.go"},
+		})
+		// Calling addStandard for a second package must not duplicate or fail.
+		pkgDir2 := filepath.Join(cellar, "libexec", "src", "io")
+		writeFile(t, filepath.Join(pkgDir2, "io.go"), strings.Replace(stdSource, "package errors", "package io", 1))
+		c.addStandard(goPackage{
+			ImportPath: "io",
+			Dir:        pkgDir2,
+			Goroot:     true,
+			GoFiles:    []string{"io.go"},
+		})
+		c.finish()
+
+		if len(c.problems) != 0 {
+			t.Fatalf("expected no problems for Homebrew libexec layout, got: %v", c.problems)
+		}
+		part := c.components["Go"]
+		if part == nil {
+			t.Fatal("Go component missing")
+		}
+		if got := sortedKeys(part.files); strings.Join(got, ",") != "LICENSE,PATENTS" {
+			t.Errorf("collected files = %v, want [LICENSE PATENTS]", got)
+		}
+		if !part.licenses["BSD-3-Clause"] || !part.licenses["Go-patent-grant"] {
+			t.Errorf("unexpected licenses: %v", part.licenses)
+		}
+		gotRendered := c.render(platform{"linux", "amd64"})
+		if !bytes.Equal(gotRendered, wantRendered) {
+			t.Errorf("rendered output differs from standard layout: %s", firstDifference(gotRendered, wantRendered))
+		}
+	})
+
+	t.Run("non_libexec_does_not_climb_parent", func(t *testing.T) {
+		parent := t.TempDir()
+		writeFile(t, filepath.Join(parent, "LICENSE"), goLicense)
+		goroot := filepath.Join(parent, "goroot")
+		writeFile(t, filepath.Join(goroot, "PATENTS"), goPatents)
+		pkgDir := filepath.Join(goroot, "src", "errors")
+		writeFile(t, filepath.Join(pkgDir, "errors.go"), stdSource)
+
+		c := &collector{rules: productRulesForMini(), root: t.TempDir()}
+		c.addStandard(goPackage{
+			ImportPath: "errors",
+			Dir:        pkgDir,
+			Goroot:     true,
+			GoFiles:    []string{"errors.go"},
+		})
+		c.finish()
+
+		part := c.components["Go"]
+		if part == nil {
+			t.Fatal("Go component missing")
+		}
+		if _, ok := part.files["LICENSE"]; ok {
+			t.Errorf("non-libexec goroot must not climb to parent LICENSE")
+		}
+		joined := strings.Join(c.problems, "\n")
+		if !strings.Contains(joined, "says that its license is in a file that the package has not: license") {
+			t.Errorf("expected missing license problem, got: %v", c.problems)
+		}
+	})
+
+	t.Run("libexec_with_own_license_prefers_libexec", func(t *testing.T) {
+		parent := t.TempDir()
+		// Parent has an incompatible license that would fail if read.
+		writeFile(t, filepath.Join(parent, "LICENSE"), "Distributed under the terms of the GNU General Public License.")
+		libexec := filepath.Join(parent, "libexec")
+		writeFile(t, filepath.Join(libexec, "LICENSE"), goLicense)
+		writeFile(t, filepath.Join(libexec, "PATENTS"), goPatents)
+		pkgDir := filepath.Join(libexec, "src", "errors")
+		writeFile(t, filepath.Join(pkgDir, "errors.go"), stdSource)
+
+		c := &collector{rules: productRulesForMini(), root: t.TempDir()}
+		c.addStandard(goPackage{
+			ImportPath: "errors",
+			Dir:        pkgDir,
+			Goroot:     true,
+			GoFiles:    []string{"errors.go"},
+		})
+		c.finish()
+
+		if len(c.problems) != 0 {
+			t.Fatalf("expected no problems when libexec has its own LICENSE, got: %v", c.problems)
+		}
+		part := c.components["Go"]
+		if part == nil {
+			t.Fatal("Go component missing")
+		}
+		if got := sortedKeys(part.files); strings.Join(got, ",") != "LICENSE,PATENTS" {
+			t.Errorf("collected files = %v, want [LICENSE PATENTS]", got)
+		}
+		if !strings.Contains(part.files["LICENSE"], "The Go Authors") {
+			t.Errorf("expected libexec LICENSE content, got %q", part.files["LICENSE"])
+		}
+		gotRendered := c.render(platform{"linux", "amd64"})
+		if !bytes.Equal(gotRendered, wantRendered) {
+			t.Errorf("rendered output differs from standard layout: %s", firstDifference(gotRendered, wantRendered))
+		}
+	})
 }
 
 func productRulesForMini() *rules {
