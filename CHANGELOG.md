@@ -5,8 +5,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-17
+
 ### Added
 
+- Asynchronous batched `access_log` persistence (`Store.RecordAccessBatch` + lazy bounded ring buffer with
+  read-your-own-writes `FlushAccess` on `GET /api/v1/access-log` and graceful `SIGTERM` shutdown) and lock-free TTL
+  caching of the `debug` switch in `internal/api`, restoring API read latency (`p50=1.94 ms` in `zones500-1g-mixed`).
 - Phase F4 containerized end-to-end verification steps in `make check-full` (`test/backup`, `test/mcp`,
   `test/retention`, `test/crash`, `scripts/check-backup.sh`, `scripts/check-mcp.sh`, `scripts/check-retention.sh`,
   `Makefile`, `docs/development.md`): `make backup` verifies encrypted local + S3 backups against pinned multi-arch
