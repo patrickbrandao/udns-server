@@ -1,8 +1,8 @@
 ---
 id: "163"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agy/api-163
+reservada-em: 2026-12-16
 papel: api
 fase: F3
 spec: specs/008-sincronizacao.md
