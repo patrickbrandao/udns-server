@@ -1013,34 +1013,111 @@ func (s *Store) prepareSnapshot(chunks []SnapshotChunk) (*preparedSnapshot, erro
 // local state, preserves creations, missing-private marks and reserves, marks changes of items with
 // full reserves (specs/008:88-89), rebuilds and publishes zones in memory, and marks first_copy_done.
 func (s *Store) ImportSnapshot(ctx context.Context, chunks []SnapshotChunk) error {
+	return s.importSnapshot(ctx, chunks, false, false)
+}
+
+// ImportBackupSnapshot atomically restores a backup snapshot into the store (specs/015).
+// The restored server always receives a fresh ServerID that does not collide with any origin in
+// the snapshot so sequence numbers are never reused. When newGroup is true (--new-group), any
+// previous local data is cleared, group_id is reset to NULL, old KindServer items and local
+// operational logs/switches are discarded, and all zones, RRsets, DNSSEC keys/state (preserving
+// the same DS), accounts, permissions, tokens, TSIG keys and history from the backup are loaded.
+func (s *Store) ImportBackupSnapshot(ctx context.Context, chunks []SnapshotChunk, newGroup bool) error {
+	return s.importSnapshot(ctx, chunks, true, newGroup)
+}
+
+func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, backup, newGroup bool) error {
 	plan, err := s.prepareSnapshot(chunks)
 	if err != nil {
 		return err
 	}
+	if backup && newGroup {
+		for k := range plan.items {
+			if k.Kind == KindServer {
+				delete(plan.items, k)
+			}
+		}
+		for k := range plan.reserves {
+			if k.Kind == KindServer {
+				delete(plan.reserves, k)
+			}
+		}
+	}
 	return s.update(ctx, func(t *txn) error {
 		now := s.now()
-		if plan.maxVersion.Time > milliseconds(now)+maxAhead {
+		if !backup && plan.maxVersion.Time > milliseconds(now)+maxAhead {
 			return fmt.Errorf("snapshot %s ahead: %w", ahead(plan.maxVersion, now), ErrTooFarAhead)
 		}
 
-		// Detect duplicate server ID / restored old copy against our own origin record.
-		localSelf, err := readOrigin(t, s.id)
-		if err != nil {
-			return err
-		}
-		if snapSelf := plan.received[s.id]; snapSelf > localSelf.highest {
-			return fmt.Errorf("snapshot summary for server %s (%d > %d): %w", s.id, snapSelf, localSelf.highest, ErrDuplicateServerID)
-		}
-		for _, pb := range plan.batches {
-			if pb.info.Origin != s.id {
-				continue
+		selfID := s.ServerID()
+		var newID ServerID
+		if backup {
+			avoid := map[ServerID]struct{}{selfID: {}}
+			for id := range plan.received {
+				avoid[id] = struct{}{}
 			}
-			known, err := localSelf.knows(t, pb.info)
-			if errors.Is(err, ErrSequence) || (err == nil && !known) {
-				return fmt.Errorf("batch %d of server %s: %w", pb.info.Seq, pb.info.Origin, ErrDuplicateServerID)
+			for _, pb := range plan.batches {
+				avoid[pb.info.Origin] = struct{}{}
 			}
+			if !newGroup {
+				if err := t.each("SELECT server FROM origin", nil, func(scan func(...any) error) error {
+					var id ServerID
+					if err := scan(&id); err != nil {
+						return err
+					}
+					avoid[id] = struct{}{}
+					return nil
+				}); err != nil {
+					return err
+				}
+			}
+			newID = drawServerID(avoid)
+			selfID = newID
+			if newGroup {
+				for _, stmt := range []string{
+					"DELETE FROM item",
+					"DELETE FROM rrset",
+					"DELETE FROM reserve",
+					"DELETE FROM dropped_rrset",
+					"DELETE FROM change",
+					"DELETE FROM batch",
+					"DELETE FROM origin",
+					"DELETE FROM dnssec_wait",
+					"DELETE FROM audit_log",
+					"DELETE FROM access_log",
+					"DELETE FROM local_switch",
+					"UPDATE clock SET last = zeroblob(16) WHERE one = 1",
+				} {
+					if _, err := t.exec(stmt); err != nil {
+						return err
+					}
+				}
+				if _, err := t.exec("UPDATE server SET identity = ?, group_id = NULL, first_copy_done = 1 WHERE one = 1", newID.bytes()); err != nil {
+					return err
+				}
+			} else if _, err := t.exec("UPDATE server SET identity = ? WHERE one = 1", newID.bytes()); err != nil {
+				return err
+			}
+		} else {
+			// Detect duplicate server ID / restored old copy against our own origin record.
+			localSelf, err := readOrigin(t, selfID)
 			if err != nil {
 				return err
+			}
+			if snapSelf := plan.received[selfID]; snapSelf > localSelf.highest {
+				return fmt.Errorf("snapshot summary for server %s (%d > %d): %w", selfID, snapSelf, localSelf.highest, ErrDuplicateServerID)
+			}
+			for _, pb := range plan.batches {
+				if pb.info.Origin != selfID {
+					continue
+				}
+				known, err := localSelf.knows(t, pb.info)
+				if errors.Is(err, ErrSequence) || (err == nil && !known) {
+					return fmt.Errorf("batch %d of server %s: %w", pb.info.Seq, pb.info.Origin, ErrDuplicateServerID)
+				}
+				if err != nil {
+					return err
+				}
 			}
 		}
 
@@ -1237,7 +1314,7 @@ func (s *Store) ImportSnapshot(ctx context.Context, chunks []SnapshotChunk) erro
 		}
 		for _, pb := range plan.batches {
 			origins[pb.info.Origin] = struct{}{}
-			if err := mergeSnapshotBatch(t, s.id, pb); err != nil {
+			if err := mergeSnapshotBatch(t, selfID, pb); err != nil {
 				return err
 			}
 		}
@@ -1366,6 +1443,12 @@ func (s *Store) ImportSnapshot(ctx context.Context, chunks []SnapshotChunk) erro
 			return err
 		}
 		t.confirmed = func() {
+			if backup {
+				s.setServerID(newID)
+				if newGroup {
+					s.setGroupID(nil)
+				}
+			}
 			s.firstCopyDone.Store(true)
 			s.publishAll(next.copies())
 		}

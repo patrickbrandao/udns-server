@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 )
@@ -49,18 +51,100 @@ func (a SetID) IsChallenge() bool {
 	return a.Type == dns.TypeTXT && bytes.HasPrefix(a.Name.Lower().AppendWire(nil), []byte(label))
 }
 
-// zoneHead is what the item of a zone has besides its value.
-type zoneHead struct{ version, newest, floor Version }
-
-func loadHead(t *txn, zone Key) (h zoneHead, err error) {
-	_, err = t.get("SELECT version, newest, floor FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
-		zone.itemArgs(), &h.version, &h.newest, &h.floor)
-	return h, err
+// ZoneData is the synchronized JSON payload stored in a KindZone item (Value.Data).
+// Legacy zones whose value is "{}" decode cleanly as QueryLogEnabled = false, QueryLogUntil = nil.
+type ZoneData struct {
+	QueryLogEnabled bool       `json:"query_log_enabled,omitempty"`
+	QueryLogUntil   *time.Time `json:"query_log_until,omitempty"`
 }
 
-// renewHead gives to a zone the versions that the batch left in its item.
+// ParseZoneData decodes the JSON value of a KindZone item. Unknown fields are ignored
+// for forward compatibility (D-0034).
+func ParseZoneData(data json.RawMessage) ZoneData {
+	if len(data) == 0 {
+		return ZoneData{}
+	}
+	var z ZoneData
+	if err := json.Unmarshal(data, &z); err != nil {
+		return ZoneData{}
+	}
+	if !z.QueryLogEnabled {
+		z.QueryLogUntil = nil
+	} else if z.QueryLogUntil != nil {
+		u := z.QueryLogUntil.UTC()
+		z.QueryLogUntil = &u
+	}
+	return z
+}
+
+// EncodeZoneData encodes ZoneData as a compact JSON object suitable for Value.Data of KindZone.
+func EncodeZoneData(z ZoneData) json.RawMessage {
+	if !z.QueryLogEnabled {
+		return json.RawMessage(`{}`)
+	}
+	clean := ZoneData{QueryLogEnabled: true}
+	if z.QueryLogUntil != nil {
+		u := z.QueryLogUntil.UTC()
+		clean.QueryLogUntil = &u
+	}
+	b, err := json.Marshal(clean)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return json.RawMessage(b)
+}
+
+// zoneHead is what the item of a zone has besides its sets. All fields are comparable with ==.
+type zoneHead struct {
+	version, newest, floor Version
+	queryLogEnabled        bool
+	hasQueryLogUntil       bool
+	queryLogUntilNano      int64
+}
+
+func headFromZoneData(version, newest, floor Version, value []byte) zoneHead {
+	zd := ParseZoneData(value)
+	h := zoneHead{
+		version:         version,
+		newest:          newest,
+		floor:           floor,
+		queryLogEnabled: zd.QueryLogEnabled,
+	}
+	if zd.QueryLogEnabled && zd.QueryLogUntil != nil {
+		h.hasQueryLogUntil = true
+		h.queryLogUntilNano = zd.QueryLogUntil.UTC().UnixNano()
+	}
+	return h
+}
+
+func (h zoneHead) queryLogAt(now time.Time) (enabled bool, until *time.Time) {
+	if !h.queryLogEnabled {
+		return false, nil
+	}
+	if h.hasQueryLogUntil {
+		u := time.Unix(0, h.queryLogUntilNano).UTC()
+		if !now.Before(u) {
+			return false, nil
+		}
+		return true, &u
+	}
+	return true, nil
+}
+
+func loadHead(t *txn, zone Key) (h zoneHead, err error) {
+	var version, newest, floor Version
+	var value []byte
+	_, err = t.get("SELECT version, newest, floor, value FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
+		zone.itemArgs(), &version, &newest, &floor, &value)
+	if err != nil {
+		return zoneHead{}, err
+	}
+	return headFromZoneData(version, newest, floor, value), nil
+}
+
+// renewHead gives to a zone the versions and zone metadata that the batch left in its item.
 func (z *renewedZone) renewHead(r *row) {
-	head := zoneHead{r.version, r.newest, r.floor}
+	head := headFromZoneData(r.version, r.newest, r.floor, r.value)
 	if z.after == z.before {
 		if z.before.head == head {
 			return
@@ -83,12 +167,26 @@ type ZoneInfo struct {
 	// Sets is how many sets of records the zone has, and Inactive how many of them are not in the answers.
 	Sets, Inactive int
 	DNSSEC         DNSSECState
+	// QueryLogEnabled and QueryLogUntil reflect the effective synchronized per-zone query logging
+	// state at the time ZoneInfo was read (automatically expiring once now >= QueryLogUntil).
+	QueryLogEnabled bool
+	QueryLogUntil   *time.Time
 
 	copy *zoneCopy
 }
 
-func (c *zoneCopy) info(zone dns.Name) ZoneInfo {
-	i := ZoneInfo{Zone: zone, Version: c.head.version, Newest: c.head.newest, Floor: c.head.floor, DNSSEC: c.dnssec.State, copy: c}
+func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
+	qlEnabled, qlUntil := c.head.queryLogAt(now)
+	i := ZoneInfo{
+		Zone:            zone,
+		Version:         c.head.version,
+		Newest:          c.head.newest,
+		Floor:           c.head.floor,
+		DNSSEC:          c.dnssec.State,
+		QueryLogEnabled: qlEnabled,
+		QueryLogUntil:   qlUntil,
+		copy:            c,
+	}
 	for j := range c.marked {
 		if !c.marked[j].active {
 			i.Inactive++
@@ -104,16 +202,28 @@ func (s *Store) ZoneInfo(zone Key) (ZoneInfo, bool) {
 	if c == nil {
 		return ZoneInfo{}, false
 	}
-	return c.info(zone.Zone.Lower()), true
+	return c.info(zone.Zone.Lower(), s.now()), true
+}
+
+// ZoneQueryLogActive reports whether synchronized per-zone query logging is currently active
+// for the given zone in the default view, without reading the database.
+func (s *Store) ZoneQueryLogActive(zone dns.Name) bool {
+	c := s.copies.Load().zones[ZoneKey(zone)]
+	if c == nil {
+		return false
+	}
+	enabled, _ := c.head.queryLogAt(s.now())
+	return enabled
 }
 
 // ZoneInfos returns the zones of the default view, in the canonical order of their names. It does not read the
 // database.
 func (s *Store) ZoneInfos() []ZoneInfo {
+	now := s.now()
 	var out []ZoneInfo
 	for k, c := range s.copies.Load().zones {
 		if k.View == "" {
-			out = append(out, c.info(k.Zone))
+			out = append(out, c.info(k.Zone, now))
 		}
 	}
 	slices.SortFunc(out, func(a, b ZoneInfo) int { return a.Zone.Compare(b.Zone) })

@@ -116,11 +116,12 @@ func (s *Store) edit(ctx context.Context, author string, source Source, dry bool
 			return err
 		}
 		now := s.now()
-		version, err := nextVersion(last, now, s.id)
+		selfID := s.ServerID()
+		version, err := nextVersion(last, now, selfID)
 		if err != nil {
 			return err
 		}
-		state, err := readOrigin(t, s.id)
+		state, err := readOrigin(t, selfID)
 		if err != nil {
 			return err
 		}
@@ -136,7 +137,7 @@ func (s *Store) edit(ctx context.Context, author string, source Source, dry bool
 			return err
 		}
 		batch := Batch{BatchInfo: BatchInfo{
-			Origin: s.id, Seq: state.highest + 1, Version: version, Author: e.Author, Source: e.Source,
+			Origin: selfID, Seq: state.highest + 1, Version: version, Author: e.Author, Source: e.Source,
 			Time: time.UnixMilli(int64(milliseconds(now))).UTC(), //nolint:gosec // G115: at most maxVersionTime
 		}}
 		if batch.Changes, err = ed.changes(e.Items); err != nil {

@@ -26,6 +26,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
   without private keys, and `get_servers` via `SyncProvider`), transaction-level permission re-verification,
   `store.SourceMCP` (`"mcp"`) history origin, prompt-injection isolation for TXT data, and full role-matrix test
   coverage.
+- Phase F4 storage retention, operational logs and query-log reading (`internal/store`, `internal/log`, migration `0006`):
+  added local-only `audit_log`, `access_log` and `local_switch` (`query_log`, `debug`) persistence with optimistic
+  version checks and restart-safe deadline expiration, synchronized per-zone `query_log` state on `KindZone`, backup
+  restore identity/group reset helpers (`ImportBackupSnapshot`, `ResetIdentityForNewGroup`), the daily startup-jittered
+  local retention purge covering every period of `specs/004` without propagating deletions or following symlinks,
+  structured `LogQuery` / `LogDebug` helpers with secret sanitization, and a reverse-paginated `query.log` reader
+  covering active and rotated files.
 
 ## [0.0.4] - 2026-12-17
 

@@ -47,6 +47,12 @@ var (
 	ErrWrongGroup = errors.New("the server belongs to another synchronization group")
 	// ErrSnapshot: a snapshot chunk sequence is incomplete, out of order, or malformed.
 	ErrSnapshot = errors.New("invalid snapshot")
+	// ErrInvalidCursor: a pagination cursor is malformed or out of range.
+	ErrInvalidCursor = errors.New("invalid cursor")
+	// ErrInvalidSwitch: a switch name, state or duration violates specs/004 or specs/014.
+	ErrInvalidSwitch = errors.New("invalid switch setting")
+	// ErrInvalidInput: an operational log entry or filter parameter is invalid.
+	ErrInvalidInput = errors.New("invalid input")
 )
 
 // dbError says what was being done when err happened, and adds the kind of the error when

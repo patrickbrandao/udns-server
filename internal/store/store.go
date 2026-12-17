@@ -447,7 +447,32 @@ func (s *Store) warn(format string, args ...any) {
 func (s *Store) Warnings() []string { return append([]string(nil), s.warnings...) }
 
 // ServerID returns the identity of this server.
-func (s *Store) ServerID() ServerID { return s.id }
+func (s *Store) ServerID() ServerID {
+	s.syncStateMu.RLock()
+	defer s.syncStateMu.RUnlock()
+	return s.id
+}
+
+func (s *Store) setServerID(id ServerID) {
+	s.syncStateMu.Lock()
+	defer s.syncStateMu.Unlock()
+	s.id = id
+}
+
+// drawServerID returns a random non-zero server identity not present in avoid.
+func drawServerID(avoid map[ServerID]struct{}) ServerID {
+	buf := make([]byte, 8)
+	for {
+		_, _ = rand.Read(buf) // never fails: the program ends if the system has no random source
+		id := ServerID(binary.BigEndian.Uint64(buf))
+		if id == 0 {
+			continue
+		}
+		if _, taken := avoid[id]; !taken {
+			return id
+		}
+	}
+}
 
 func (s *Store) loadSyncState(ctx context.Context) error {
 	var groupID []byte
@@ -555,6 +580,65 @@ func (s *Store) MarkFirstCopyDone(ctx context.Context) error {
 		t.confirmed = func() { s.firstCopyDone.Store(true) }
 		return nil
 	})
+}
+
+// ResetIdentityForNewGroup assigns a fresh random ServerID that does not collide with any
+// origin already in the database, clears the synchronization group_id so the server starts a
+// brand-new group, marks first_copy_done = 1, removes old group server records (KindServer),
+// and clears local operational state (access_log, local_switch, dnssec_wait) while preserving
+// all zones, RRsets, DNSSEC keys and state (keeping the same DS), accounts, permissions,
+// tokens and TSIG keys (specs/015).
+func (s *Store) ResetIdentityForNewGroup(ctx context.Context) (ServerID, error) {
+	var newID ServerID
+	err := s.update(ctx, func(t *txn) error {
+		avoid := map[ServerID]struct{}{s.ServerID(): {}}
+		if err := t.each("SELECT server FROM origin", nil, func(scan func(...any) error) error {
+			var id ServerID
+			if err := scan(&id); err != nil {
+				return err
+			}
+			avoid[id] = struct{}{}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := t.each("SELECT DISTINCT origin FROM batch", nil, func(scan func(...any) error) error {
+			var id ServerID
+			if err := scan(&id); err != nil {
+				return err
+			}
+			avoid[id] = struct{}{}
+			return nil
+		}); err != nil {
+			return err
+		}
+		newID = drawServerID(avoid)
+		if _, err := t.exec("UPDATE server SET identity = ?, group_id = NULL, first_copy_done = 1 WHERE one = 1", newID.bytes()); err != nil {
+			return err
+		}
+		// Remove old group members and local operational state (specs/015).
+		for _, stmt := range []string{
+			"DELETE FROM item WHERE kind = 'server'",
+			"DELETE FROM reserve WHERE kind = 'server'",
+			"DELETE FROM access_log",
+			"DELETE FROM local_switch",
+			"DELETE FROM dnssec_wait",
+		} {
+			if _, err := t.exec(stmt); err != nil {
+				return err
+			}
+		}
+		t.confirmed = func() {
+			s.setServerID(newID)
+			s.setGroupID(nil)
+			s.firstCopyDone.Store(true)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return newID, nil
 }
 
 // operation lets an operation run until done is called, unless the store was closed.

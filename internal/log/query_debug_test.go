@@ -1,0 +1,447 @@
+package log
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLogQueryAndReversePaginatedReader(t *testing.T) {
+	dir := t.TempDir()
+	clock := newFakeClock()
+	clock.Set(time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC))
+
+	// Logger without file destination for query returns ErrQueryLogUnavailable.
+	stdoutOnly, err := New(Options{
+		Server: "ns1",
+		Query:  []Destination{DestStdout},
+		Stdout: newCollector(),
+		Now:    clock.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stdoutOnly.ReadQueries(QueryFilter{}); !errors.Is(err, ErrQueryLogUnavailable) {
+		t.Fatalf("stdoutOnly ReadQueries err = %v, want ErrQueryLogUnavailable", err)
+	}
+	shutdown(t, stdoutOnly, waitTimeout)
+
+	var nilLogger *Logger
+	if _, err := nilLogger.ReadQueries(QueryFilter{}); !errors.Is(err, ErrQueryLogUnavailable) {
+		t.Fatalf("nilLogger ReadQueries err = %v, want ErrQueryLogUnavailable", err)
+	}
+	if _, err := ReadQueryLog("", QueryFilter{}); !errors.Is(err, ErrQueryLogUnavailable) {
+		t.Fatalf("ReadQueryLog('') err = %v, want ErrQueryLogUnavailable", err)
+	}
+	if _, err := ReadQueryLog(dir, QueryFilter{Limit: -1}); !errors.Is(err, ErrInvalidLimit) {
+		t.Fatalf("negative limit err = %v, want ErrInvalidLimit", err)
+	}
+	for _, bad := range []string{"bad!", "cTE6eDowOjA6MA", "cTE6YTphOjA6MA", "cTE6YTowOi0xOjA", "cTE6YTowOjA6LTE", strings.Repeat("a", 200)} {
+		if _, err := ReadQueryLog(dir, QueryFilter{Cursor: bad}); !errors.Is(err, ErrInvalidCursor) {
+			t.Errorf("bad cursor %q err = %v, want ErrInvalidCursor", bad, err)
+		}
+	}
+
+	// Write queries across rotations (small MaxSize forces rotated query-*.log files alongside active query.log).
+	l, err := New(Options{
+		Server: "ns1",
+		Query:  []Destination{DestFile},
+		File:   FileOptions{Dir: dir, MaxSize: 12000, MaxAge: 7 * 24 * time.Hour},
+		Now:    clock.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 18
+	for i := range total {
+		clock.Advance(time.Second)
+		zone := "example.com"
+		view := ""
+		switch i % 3 {
+		case 1:
+			zone = "other.net"
+			view = "internal"
+		case 2:
+			zone = ""
+		}
+		l.LogQuery(QueryRecord{
+			Client:     netip.MustParseAddr("203.0.113.9"),
+			Port:       uint16(40000 + i),
+			Transport:  "udp",
+			Zone:       zone,
+			Name:       fmt.Sprintf("q%02d.example.com", i),
+			Type:       "AAAA",
+			Rcode:      "NOERROR",
+			Size:       78 + i,
+			DurationUS: int64(40 + i),
+			View:       view,
+		})
+	}
+	shutdown(t, l, waitTimeout)
+
+	// Confirm both rotated and active query files exist (or at least multiple files).
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queryFileCount := 0
+	for _, e := range entries {
+		if e.Name() == "query.log" || strings.HasPrefix(e.Name(), "query-") {
+			queryFileCount++
+		}
+	}
+	if queryFileCount < 2 {
+		t.Fatalf("expected active + rotated query files, found %d", queryFileCount)
+	}
+
+	// Paginate all entries from newest to oldest with Limit=5.
+	var got []QueryEntry
+	cursor := ""
+	for pages := 0; ; pages++ {
+		page, err := ReadQueryLog(dir, QueryFilter{Cursor: cursor, Limit: 5})
+		if err != nil {
+			t.Fatalf("ReadQueryLog page %d: %v", pages, err)
+		}
+		got = append(got, page.Items...)
+		if page.NextCursor == "" {
+			break
+		}
+		cursor = page.NextCursor
+		if pages > 10 {
+			t.Fatal("pagination did not terminate")
+		}
+	}
+	if len(got) != total {
+		t.Fatalf("got %d entries, want %d", len(got), total)
+	}
+	for i, e := range got {
+		wantIdx := total - 1 - i
+		wantName := fmt.Sprintf("q%02d.example.com", wantIdx)
+		if e.Name != wantName || e.Port != 40000+wantIdx || e.Server != "ns1" || e.Client != "203.0.113.9" ||
+			e.Transport != "udp" || e.Type != "AAAA" || e.Rcode != "NOERROR" || e.Size != 78+wantIdx || e.DurationUS != int64(40+wantIdx) {
+			t.Fatalf("entry %d mismatch: got %+v, want idx %d", i, e, wantIdx)
+		}
+		if wantIdx%3 == 2 && e.Zone != nil {
+			t.Errorf("entry %d expected nil zone, got %q", i, *e.Zone)
+		}
+		if wantIdx%3 == 1 && (e.View == nil || *e.View != "internal") {
+			t.Errorf("entry %d expected view=internal, got %v", i, e.View)
+		}
+	}
+
+	// Filter by zone (case-insensitive, trailing dot ignored).
+	filtered, err := ReadQueryLog(dir, QueryFilter{Zone: "EXAMPLE.COM.", Limit: 100})
+	if err != nil {
+		t.Fatalf("ReadQueryLog(zone): %v", err)
+	}
+	if len(filtered.Items) != total/3 || filtered.NextCursor != "" {
+		t.Fatalf("filtered count = %d (next=%q), want %d", len(filtered.Items), filtered.NextCursor, total/3)
+	}
+	for _, e := range filtered.Items {
+		if e.Zone == nil || *e.Zone != "example.com" {
+			t.Fatalf("unexpected zone in filtered result: %+v", e)
+		}
+	}
+}
+
+func TestQueryLogRotationBetweenPagesAndLargeChunk(t *testing.T) {
+	dir := t.TempDir()
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	// Write > 140 KiB into active query.log so readLinesReverse crosses multiple 64 KiB chunks,
+	// plus include a corrupt line to confirm resilience.
+	var buf bytes.Buffer
+	const nLines = 600
+	for i := range nLines {
+		ts := t0.Add(time.Duration(i) * time.Millisecond).Format(timeLayout)
+		fmt.Fprintf(&buf, `{"time":%q,"level":"info","type":"query","msg":"query","server":"ns1","client":"192.0.2.1","port":53000,"transport":"udp","zone":"example.com","name":"h%04d.example.com","qtype":"A","rcode":"NOERROR","size":64,"duration_us":12,"view":null,"pad":%q}`+"\n",
+			ts, i, strings.Repeat("x", 80))
+		if i == 300 {
+			buf.WriteString("{corrupt partial json\n")
+		}
+	}
+	activePath := filepath.Join(dir, "query.log")
+	if err := os.WriteFile(activePath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read first page from active query.log.
+	p1, err := ReadQueryLog(dir, QueryFilter{Limit: 10})
+	if err != nil || len(p1.Items) != 10 || p1.NextCursor == "" {
+		t.Fatalf("p1 = (%d, %q, %v)", len(p1.Items), p1.NextCursor, err)
+	}
+	if p1.Items[0].Name != "h0599.example.com" || p1.Items[9].Name != "h0590.example.com" {
+		t.Fatalf("p1 names = %s .. %s", p1.Items[0].Name, p1.Items[9].Name)
+	}
+
+	// Simulate live rotation of active query.log into query-<firstRecordTime>.log and a brand-new active query.log!
+	rotatedName := "query-" + t0.Format(rotatedLayout) + ".log"
+	if err := os.Rename(activePath, filepath.Join(dir, rotatedName)); err != nil {
+		t.Fatal(err)
+	}
+	newerLine := fmt.Sprintf(`{"time":%q,"level":"info","type":"query","msg":"query","server":"ns1","client":"192.0.2.1","port":53000,"transport":"udp","zone":"example.com","name":"newer.example.com","qtype":"A","rcode":"NOERROR","size":64,"duration_us":12,"view":null}`+"\n",
+		t0.Add(time.Hour).Format(timeLayout))
+	if err := os.WriteFile(activePath, []byte(newerLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Page 2 with p1.NextCursor seamlessly continues at h0589 without duplicates or skips!
+	p2, err := ReadQueryLog(dir, QueryFilter{Cursor: p1.NextCursor, Limit: 1000})
+	if err != nil {
+		t.Fatalf("p2 after rotation: %v", err)
+	}
+	if len(p2.Items) != nLines-10 || p2.Items[0].Name != "h0589.example.com" || p2.Items[len(p2.Items)-1].Name != "h0000.example.com" {
+		t.Fatalf("p2 after rotation = len %d (%s .. %s), want %d (h0589..h0000)",
+			len(p2.Items), p2.Items[0].Name, p2.Items[len(p2.Items)-1].Name, nLines-10)
+	}
+
+	// A symlink placed as a rotated file is never followed.
+	outside := filepath.Join(t.TempDir(), "secret.log")
+	if err := os.WriteFile(outside, []byte(newerLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sym := filepath.Join(dir, "query-"+t0.Add(-time.Hour).Format(rotatedLayout)+".log")
+	if err := os.Symlink(outside, sym); err != nil {
+		t.Fatal(err)
+	}
+	all, err := ReadQueryLog(dir, QueryFilter{Limit: 1000})
+	if err != nil {
+		t.Fatalf("ReadQueryLog with symlink: %v", err)
+	}
+	// Should see 1 newer + 600 rotated = 601 (never the symlink's copy).
+	if len(all.Items) != nLines+1 {
+		t.Fatalf("with symlink got %d entries, want %d", len(all.Items), nLines+1)
+	}
+}
+
+func TestZeroSecretLeakageAcrossAllTypesAndDestinations(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(shortTempDir(t), "audit-secrets.sock")
+	local, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: sock, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = local.Close() }()
+
+	ln, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := acceptOne(t, ln)
+	stdout := newCollector()
+
+	allDests := []Destination{DestFile, DestSyslog, DestSyslogRemote, DestStdout}
+	l, err := New(Options{
+		Server:   "ns1",
+		Level:    LevelDebug,
+		Service:  allDests,
+		Query:    allDests,
+		Debug:    allDests,
+		Security: allDests,
+		File:     FileOptions{Dir: dir},
+		Syslog:   SyslogOptions{Path: sock},
+		Remote:   RemoteOptions{Address: "tcp://" + ln.Addr().String()},
+		Stdout:   stdout,
+
+		syslogTimeout: waitTimeout,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Known canary secrets covering every secret category of specs/004:94 and specs/014:96.
+	const (
+		secPassword   = "CANARY-PASSWORD-9f8e7d6c"
+		secAPIToken   = "CANARY-APITOKEN-1a2b3c4d" //nolint:gosec // G101: synthetic canary marker for redaction test
+		secTSIG       = "CANARY-TSIGSECRET-5e6f7a8b"
+		secGroup      = "CANARY-GROUPSECRET-deadbeef01"
+		secDNSSECPriv = "CANARY-DNSSECPRIV-cafebabe02"
+		secBackupKey  = "CANARY-BACKUPKEY-0123456789ab"
+		secCookie     = "CANARY-SESSIONCOOKIE-fedcba98"
+	)
+	canaries := []string{secPassword, secAPIToken, secTSIG, secGroup, secDNSSECPriv, secBackupKey, secCookie}
+
+	// 1. Service log with every secret key category.
+	l.Info("service event",
+		String("password", secPassword),
+		String("api_token", secAPIToken),
+		String("tsig_secret", secTSIG),
+		String("group_secret", secGroup),
+		String("dnssec_private_key", secDNSSECPriv),
+		String("backup_key", secBackupKey),
+		String("session_id", secCookie),
+	)
+	// 2. Security log with every secret key category.
+	l.Security(LevelWarn, "security event",
+		String("admin_password", secPassword),
+		String("authorization", "Bearer "+secAPIToken),
+		String("tsig_key", secTSIG),
+		String("group_secret_previous", secGroup),
+		String("private_key", secDNSSECPriv),
+		String("master_key", secBackupKey),
+		String("cookie", secCookie),
+	)
+	// 3. Query log (structured LogQuery + raw TypeQuery with secret fields).
+	l.LogQuery(QueryRecord{
+		Client: netip.MustParseAddr("192.0.2.55"), Port: 53053, Transport: "udp",
+		Zone: "example.com", Name: "www.example.com", Type: "A", Rcode: "NOERROR", Size: 64, DurationUS: 19,
+	})
+	l.Log(TypeQuery, LevelInfo, "query with secret keys",
+		String("tsig_hmac", secTSIG),
+		String("token", secAPIToken),
+	)
+	// 4. Debug logs: generic LogDebug, decoded DNS, and API with nested JSON secrets, headers and Sensitive=true.
+	l.LogDebug("debug generic",
+		String("password", secPassword),
+		String("backup_key", secBackupKey),
+		String("group_secret", secGroup),
+	)
+	l.LogDebugDNS(DebugDNSRecord{
+		Direction: "request", Client: netip.MustParseAddr("192.0.2.55"), Port: 53053,
+		Transport: "udp", Opcode: "UPDATE", Rcode: "NOERROR", ID: 42, Flags: "RD",
+		Question: "example.com. SOA", Answers: "www.example.com. 60 IN A 192.0.2.1",
+		Authority: "ns1.example.com.", Additional: "OPT 1232", Size: 96, TSIGKey: "acme-key",
+	})
+	pemBegin := "-----BEGIN " + "EC PRIVATE KEY-----"
+	pemEnd := "-----END " + "EC PRIVATE KEY-----"
+	pemPlainBegin := "-----BEGIN " + "PRIVATE KEY-----"
+	pemPlainEnd := "-----END " + "PRIVATE KEY-----"
+	nestedBody, err := json.Marshal(map[string]any{
+		"username": "alice",
+		"password": secPassword,
+		"nested": map[string]any{
+			"tsig_secret":        secTSIG,
+			"dnssec_private_key": secDNSSECPriv,
+			"backup_key":         secBackupKey,
+			"group_secret":       secGroup,
+			"note":               "Bearer " + secAPIToken,
+		},
+		"items": []any{
+			map[string]any{"token": secAPIToken, "pem": pemBegin + "\n" + secDNSSECPriv + "\n" + pemEnd},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.LogDebugAPI(DebugAPIRecord{
+		Direction: "request", Client: netip.MustParseAddr("192.0.2.88"),
+		Method: "POST", Route: "/users", Status: 201, Account: "admin", DurationUS: 250,
+		Headers: map[string]string{
+			"Authorization": "Bearer " + secAPIToken,
+			"Cookie":        "__Host-udns-session=" + secCookie,
+			"X-Custom":      "Bearer " + secAPIToken,
+			"Content-Type":  "application/json",
+		},
+		Body: nestedBody,
+	})
+	l.LogDebugAPI(DebugAPIRecord{
+		Direction: "request", Client: netip.MustParseAddr("192.0.2.88"),
+		Method: "POST", Route: "/session", Status: 200, DurationUS: 100,
+		Body:      []byte(`{"freeform":"` + secPassword + `"}`),
+		Sensitive: true,
+	})
+	// Non-JSON body with PEM + Bearer.
+	l.LogDebugAPI(DebugAPIRecord{
+		Direction: "response", Client: netip.MustParseAddr("192.0.2.88"),
+		Method: "GET", Route: "/raw", Status: 200, DurationUS: 50,
+		Body: []byte("Authorization: Bearer " + secAPIToken + "\n" + pemPlainBegin + "\n" + secDNSSECPriv + "\n" + pemPlainEnd),
+	})
+
+	const expectedRecords = 9
+	outputs := map[Destination][]string{
+		DestStdout:       stdout.wait(t, expectedRecords),
+		DestSyslogRemote: readOctetFrames(t, waitConn(t, accepted), expectedRecords),
+	}
+	_ = local.SetReadDeadline(time.Now().Add(waitTimeout))
+	buf := make([]byte, 1<<16)
+	for range expectedRecords {
+		n, err := local.Read(buf)
+		if err != nil {
+			t.Fatalf("read local syslog: %v", err)
+		}
+		outputs[DestSyslog] = append(outputs[DestSyslog], string(buf[:n]))
+	}
+	shutdown(t, l, waitTimeout)
+
+	for _, name := range []string{"service.log", "query.log", "debug.log"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+		outputs[DestFile] = append(outputs[DestFile], lines...)
+	}
+
+	for _, dest := range allDests {
+		lines := outputs[dest]
+		if len(lines) != expectedRecords {
+			t.Errorf("%s: got %d lines, want %d", dest, len(lines), expectedRecords)
+		}
+		joined := strings.Join(lines, "\n")
+		for _, secret := range canaries {
+			if strings.Contains(joined, secret) {
+				t.Errorf("SECRET LEAK in %s: found %q", dest, secret)
+			}
+		}
+	}
+
+	// Verify ReadQueries works via Logger directly on the file destination.
+	page, err := l.ReadQueries(QueryFilter{Zone: "example.com"})
+	if err != nil || len(page.Items) != 1 || page.Items[0].Name != "www.example.com" {
+		t.Fatalf("l.ReadQueries = (%+v, %v)", page, err)
+	}
+
+	// Verify disabled Logger fast-paths and edge cases of SanitizeDebugHeaders/Body and suffix sorting.
+	disabled, err := New(Options{Server: "ns1", Stdout: newCollector()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled.LogQuery(QueryRecord{Name: "ignored.example.com"})
+	disabled.LogDebugDNS(DebugDNSRecord{Direction: "request"})
+	disabled.LogDebugAPI(DebugAPIRecord{Direction: "request"})
+	shutdown(t, disabled, waitTimeout)
+
+	if got := SanitizeDebugHeaders(nil); got != "" {
+		t.Errorf("SanitizeDebugHeaders(nil) = %q", got)
+	}
+	if got := SanitizeDebugBody([]byte("   "), false); got != "" {
+		t.Errorf("SanitizeDebugBody(spaces) = %q", got)
+	}
+	// Multiple rotated files sharing the same start timestamp with numeric suffixes (-1, -2).
+	rotDir := t.TempDir()
+	ts := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+	lineFor := func(name string) []byte {
+		return []byte(fmt.Sprintf(`{"time":%q,"level":"info","type":"query","msg":"query","server":"ns1","source":"192.0.2.1","port":53,"transport":"udp","zone":"example.com","name":%q,"_type":"A","rcode":"NOERROR","size":50,"duration_ms":0.25,"view":""}`+"\n",
+			ts.Format(timeLayout), name))
+	}
+	baseName := "query-" + ts.Format(rotatedLayout)
+	for name, content := range map[string][]byte{
+		baseName + ".log":     lineFor("first.example.com"),
+		baseName + "-1.log":   lineFor("second.example.com"),
+		baseName + "-2.log":   lineFor("third.example.com"),
+		baseName + "-bad.log": lineFor("ignored.example.com"),
+		"service-other.log":   lineFor("ignored-service.example.com"),
+		"query-short.log":     lineFor("ignored-short.example.com"),
+	} {
+		if err := os.WriteFile(filepath.Join(rotDir, name), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pRot1, err := ReadQueryLog(rotDir, QueryFilter{Limit: 1})
+	if err != nil || len(pRot1.Items) != 1 || pRot1.Items[0].Name != "third.example.com" || pRot1.Items[0].DurationUS != 250 || pRot1.Items[0].Type != "A" {
+		t.Fatalf("pRot1 = (%+v, %v)", pRot1, err)
+	}
+	pRot2, err := ReadQueryLog(rotDir, QueryFilter{Cursor: pRot1.NextCursor, Limit: 10})
+	if err != nil || len(pRot2.Items) != 2 || pRot2.Items[0].Name != "second.example.com" || pRot2.Items[1].Name != "first.example.com" {
+		t.Fatalf("pRot2 = (%+v, %v)", pRot2, err)
+	}
+}

@@ -1,0 +1,638 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+)
+
+func countTableRows(t *testing.T, s *Store, query string, args ...any) int {
+	t.Helper()
+	var n int
+	err := s.view(t.Context(), func(tx *txn) error {
+		_, err := tx.get(query, args, &n)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("count %q: %v", query, err)
+	}
+	return n
+}
+
+func TestRetentionZoneHistoryAndDroppedRRsets(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+
+	// Create zone and add a record at T0.
+	zk := ZoneKey(name(testZone))
+	srv.commit(t, newZone(testZone)...)
+	srv.commit(t, rr(testZone, "www", dns.TypeA, "192.0.2.1"))
+	// Delete zone at T0+1h -> populates dropped_rrset.
+	srv.clock = srv.clock.Add(time.Hour)
+	deleteTime := srv.clock
+	srv.commit(t, EditItem{Key: zk, Base: srv.item(t, zk).Version})
+
+	if got := countTableRows(t, s, "SELECT count(*) FROM dropped_rrset"); got == 0 {
+		t.Fatal("expected dropped_rrset rows after zone deletion")
+	}
+	receivedBefore, err := s.Received(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Just before 90 days after creation (89d23h): history batches and dropped_rrset are preserved.
+	srv.clock = testStart.Add(DefaultRetentionHistory - time.Hour)
+	rep, err := s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge before 90d: %v", err)
+	}
+	if rep.HistoryBatches != 0 || rep.DroppedRRsets != 0 {
+		t.Fatalf("unexpected purge before 90d: %+v", rep)
+	}
+	if countTableRows(t, s, "SELECT count(*) FROM batch") != 3 {
+		t.Fatalf("expected 3 history batches before 90d")
+	}
+	if countTableRows(t, s, "SELECT count(*) FROM dropped_rrset") == 0 {
+		t.Fatal("dropped_rrset purged before 90d")
+	}
+
+	// Past 90 days after zone deletion: both zone history batches and dropped_rrset are purged.
+	srv.clock = deleteTime.Add(DefaultRetentionHistory + time.Second)
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge after 90d: %v", err)
+	}
+	if rep.HistoryBatches != 3 || rep.DroppedRRsets == 0 || rep.Total() < 4 {
+		t.Fatalf("unexpected purge after 90d: %+v", rep)
+	}
+	if countTableRows(t, s, "SELECT count(*) FROM batch") != 0 {
+		t.Fatalf("batches remaining after 90d: %d", countTableRows(t, s, "SELECT count(*) FROM batch"))
+	}
+	if countTableRows(t, s, "SELECT count(*) FROM dropped_rrset") != 0 {
+		t.Fatalf("dropped_rrset remaining after 90d")
+	}
+
+	// Retention must never propagate deletions or alter origin summaries (specs/004:12).
+	receivedAfter, err := s.Received(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receivedAfter[s.ServerID()] != receivedBefore[s.ServerID()] {
+		t.Fatalf("Received changed by Purge: before=%v after=%v", receivedBefore, receivedAfter)
+	}
+}
+
+func TestRetentionACMEHistory(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+
+	srv.commit(t, newZone(testZone)...)
+	// Batch with only _acme-challenge TXT.
+	srv.commit(t, rr(testZone, "_acme-challenge", dns.TypeTXT, "token-1"))
+	// Mixed batch with _acme-challenge TXT + normal A record.
+	srv.commit(t,
+		rr(testZone, "_acme-challenge.sub", dns.TypeTXT, "token-2"),
+		rr(testZone, "app", dns.TypeA, "192.0.2.5"),
+	)
+	t0 := srv.clock
+
+	// Before 7 days: all _acme-challenge history changes remain.
+	srv.clock = t0.Add(DefaultRetentionACMEHistory - time.Hour)
+	rep, err := s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge before 7d: %v", err)
+	}
+	if rep.ACMEHistoryChanges != 0 {
+		t.Fatalf("ACMEHistoryChanges before 7d = %d, want 0", rep.ACMEHistoryChanges)
+	}
+
+	// After 7 days (still < 90 days): _acme-challenge changes are purged, empty ACME-only batch removed,
+	// while normal zone history (app A and zone creation) stays preserved!
+	srv.clock = t0.Add(DefaultRetentionACMEHistory + time.Second)
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge after 7d: %v", err)
+	}
+	if rep.ACMEHistoryChanges != 2 {
+		t.Fatalf("ACMEHistoryChanges = %d, want 2", rep.ACMEHistoryChanges)
+	}
+	if rep.SyncBatches != 1 {
+		t.Fatalf("emptied ACME-only batch count = %d, want 1", rep.SyncBatches)
+	}
+	if rep.HistoryBatches != 0 {
+		t.Fatalf("normal history batches should not be purged at 7d, got %d", rep.HistoryBatches)
+	}
+	// Live _acme-challenge RRsets themselves are vital data and must remain untouched.
+	if _, err := s.Item(ctx, RRsetKey(name(testZone), name("_acme-challenge."+testZone), dns.TypeTXT)); err != nil {
+		t.Fatalf("live _acme-challenge RRset was deleted by history retention: %v", err)
+	}
+	// Normal A record history still present in History().
+	hist, err := s.History(ctx, HistoryQuery{Kinds: []Kind{KindRRset}, Zone: name(testZone)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range hist {
+		for _, c := range b.Changes {
+			if (SetID{Name: c.Key.Name, Type: c.Key.Type}).IsChallenge() {
+				t.Fatalf("found unpurged _acme-challenge change in history: %+v", c.Key)
+			}
+		}
+	}
+	if len(hist) != 2 { // creation batch + mixed batch (with app A remaining)
+		t.Fatalf("remaining zone history batches = %d, want 2", len(hist))
+	}
+}
+
+func TestRetentionAuditAndAccess(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+
+	t0 := srv.clock
+	if _, err := s.RecordAudit(ctx, AuditEntry{Time: t0, Origin: "web", Action: "user.create", Target: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordAccess(ctx, AccessEntry{Time: t0, IP: "192.0.2.1", Method: "GET", Route: "/old", Status: 200}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add fresh entries 200 days later.
+	srv.clock = t0.Add(200 * 24 * time.Hour)
+	if _, err := s.RecordAudit(ctx, AuditEntry{Time: srv.clock, Origin: "web", Action: "user.create", Target: "fresh"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordAccess(ctx, AccessEntry{Time: srv.clock, IP: "192.0.2.2", Method: "GET", Route: "/fresh", Status: 200}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Just before 365 days from t0: both old and fresh preserved.
+	srv.clock = t0.Add(DefaultRetentionAudit - time.Minute)
+	rep, err := s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge before 365d: %v", err)
+	}
+	if rep.AuditEntries != 0 || rep.AccessEntries != 0 {
+		t.Fatalf("purged before 365d: %+v", rep)
+	}
+
+	// Past 365 days from t0: old entries purged, fresh entries preserved.
+	srv.clock = t0.Add(DefaultRetentionAudit + time.Minute)
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge after 365d: %v", err)
+	}
+	if rep.AuditEntries != 1 || rep.AccessEntries != 1 {
+		t.Fatalf("after 365d got audit=%d access=%d, want 1, 1", rep.AuditEntries, rep.AccessEntries)
+	}
+	audits, err := s.ListAudit(ctx, AuditFilter{})
+	if err != nil || len(audits.Items) != 1 || audits.Items[0].Target != "fresh" {
+		t.Fatalf("remaining audit = (%+v, %v)", audits.Items, err)
+	}
+	accesses, err := s.ListAccess(ctx, AccessFilter{})
+	if err != nil || len(accesses.Items) != 1 || accesses.Items[0].Route != "/fresh" {
+		t.Fatalf("remaining access = (%+v, %v)", accesses.Items, err)
+	}
+}
+
+func TestRetentionSyncMinPeersProtectedAndTombstones(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+
+	peerA := ServerID(0x1111111111111111)
+	peerB := ServerID(0x2222222222222222)
+	selfID := s.ServerID()
+
+	// Register self + peerA + peerB in KindServer.
+	srv.commit(t,
+		data(Key{Kind: KindServer, ID: selfID.String()}, `{"name":"ns1"}`, ""),
+		data(Key{Kind: KindServer, ID: peerA.String()}, `{"name":"ns2"}`, ""),
+		data(Key{Kind: KindServer, ID: peerB.String()}, `{"name":"ns3"}`, ""),
+	)
+
+	// Create zone, record, two accounts (one kept, one deleted) and a token on the kept account
+	// so we exercise all three tombstone kinds: rrset, non-owner item (token) and owner item (account).
+	srv.commit(t, newZone(testZone)...)
+	wwwKey := RRsetKey(name(testZone), name("www."+testZone), dns.TypeA)
+	keptAcc := Key{Kind: KindAccount, Account: "keptuser"}
+	accKey := Key{Kind: KindAccount, Account: "tempuser"}
+	tokKey := Key{Kind: KindToken, Account: "keptuser", ID: "t1"}
+	rCreate := srv.commit(t,
+		rr(testZone, "www", dns.TypeA, "192.0.2.1"),
+		data(keptAcc, `{"role":"viewer"}`, "pw-kept"),
+		data(accKey, `{"role":"viewer"}`, "pw"),
+		data(tokKey, `{"name":"tok"}`, "tok-sec"),
+	)
+	rDel := srv.commit(t,
+		EditItem{Key: wwwKey, Base: rCreate.Version},
+		EditItem{Key: tokKey, Base: rCreate.Version},
+	)
+	rDelAcc := srv.commit(t, EditItem{Key: accKey, Base: rCreate.Version})
+	t0 := srv.clock
+
+	// 1. After 10 days, peerB has NOT confirmed -> NOTHING sync-bound may be purged (specs/004:46-47,72-73).
+	srv.clock = t0.Add(10 * 24 * time.Hour)
+	rep, err := s.Purge(ctx, RetentionOptions{
+		PeerConfirmed: map[ServerID]map[ServerID]uint64{
+			peerA: {selfID: rDelAcc.Seq},
+			// peerB missing => confirmed 0
+		},
+	})
+	if err != nil {
+		t.Fatalf("Purge with unconfirmed peerB: %v", err)
+	}
+	if rep.SyncBatches != 0 || rep.Tombstones != 0 {
+		t.Fatalf("purged despite unconfirmed peerB: %+v", rep)
+	}
+
+	// 2. Both peers confirmed, but BEFORE sync_min (6 days) -> preserved.
+	srv.clock = t0.Add(DefaultRetentionSyncMin - 24*time.Hour)
+	allConfirmed := map[ServerID]map[ServerID]uint64{
+		peerA: {selfID: rDelAcc.Seq},
+		peerB: {selfID: rDelAcc.Seq},
+	}
+	rep, err = s.Purge(ctx, RetentionOptions{PeerConfirmed: allConfirmed})
+	if err != nil {
+		t.Fatalf("Purge before sync_min: %v", err)
+	}
+	if rep.SyncBatches != 0 || rep.Tombstones != 0 {
+		t.Fatalf("purged before sync_min: %+v", rep)
+	}
+
+	// 3. Past sync_min (8 days) with both peers confirmed, but rDelAcc is pinned in ProtectedBatches (MissingPrivate).
+	srv.clock = t0.Add(DefaultRetentionSyncMin + 24*time.Hour)
+	rep, err = s.Purge(ctx, RetentionOptions{
+		PeerConfirmed:    allConfirmed,
+		ProtectedBatches: map[Version]struct{}{rDelAcc.Version: {}},
+	})
+	if err != nil {
+		t.Fatalf("Purge with protected batch: %v", err)
+	}
+	if countTableRows(t, s, "SELECT count(*) FROM batch WHERE version = ?", rDelAcc.Version.bytes()) != 1 {
+		t.Fatal("protected MissingPrivate batch was deleted")
+	}
+	if rep.Tombstones < 2 { // www rrset tombstone + tok1 item tombstone were confirmed and unprotected
+		t.Fatalf("expected rrset and token tombstones purged, got %+v", rep)
+	}
+
+	// 4. Unpin rDelAcc and remove peerB from KindServer: now only peerA must confirm, and rDelAcc + account tombstone purge!
+	srv.commit(t, EditItem{Key: Key{Kind: KindServer, ID: peerB.String()}, Base: srv.item(t, Key{Kind: KindServer, ID: peerB.String()}).Version})
+	rep, err = s.Purge(ctx, RetentionOptions{
+		PeerConfirmed: map[ServerID]map[ServerID]uint64{
+			peerA: {selfID: rDelAcc.Seq},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Purge after removing peerB: %v", err)
+	}
+	if rep.SyncBatches < 1 || rep.Tombstones < 1 {
+		t.Fatalf("expected rDelAcc batch and account tombstone purged, got %+v", rep)
+	}
+	if countTableRows(t, s, "SELECT count(*) FROM batch WHERE version = ?", rDelAcc.Version.bytes()) != 0 {
+		t.Fatal("rDelAcc batch should have been purged")
+	}
+	// Note: rDel had www (rrset -> zone history 90d), so rDel batch remains until 90d!
+	if countTableRows(t, s, "SELECT count(*) FROM batch WHERE version = ?", rDel.Version.bytes()) != 1 {
+		t.Fatal("rDel (zone history) should still be preserved before 90d")
+	}
+}
+
+func TestRetentionReserves(t *testing.T) {
+	t.Run("confirmed winner past sync_min purges reserve", func(t *testing.T) {
+		ctx := t.Context()
+		a := newServer(t)
+		remoteA := ServerID(0xAAAAAAAAAAAAAAAA)
+		remoteB := ServerID(0xBBBBBBBBBBBBBBBB)
+		zk := ZoneKey(name(testZone))
+
+		// Remote A creates zone (creation C1) and sets www at V_win (newer timestamp).
+		// Remote B creates zone at C2 > C1 (recreate/newer creation) and sets www at V_res < V_win.
+		// Because V_res < V_win AND C2 > C1, V_res enters reserve while V_win wins in rrset!
+		c1 := Version{Time: milliseconds(testStart), Server: remoteA}
+		c2 := Version{Time: milliseconds(testStart) + 10, Server: remoteB}
+		vRes := Version{Time: milliseconds(testStart) + 20, Server: remoteB}
+		vWin := Version{Time: milliseconds(testStart) + 30, Server: remoteA}
+
+		wwwKey := RRsetKey(name(testZone), name("www."+testZone), dns.TypeA)
+		soaKey := RRsetKey(name(testZone), name(testZone), dns.TypeSOA)
+		nsKey := RRsetKey(name(testZone), name(testZone), dns.TypeNS)
+		zItems := newZone(testZone)
+
+		// Apply batches on A to put vRes into reserve and vWin as winner.
+		a.receive(t,
+			madeBatch(c1, 1,
+				Change{Key: zk, Op: OpCreate, Value: zItems[0].Value, Created: Creations{Zone: c1}},
+				Change{Key: soaKey, Op: OpPut, Value: zItems[1].Value, Created: Creations{Zone: c1}},
+				Change{Key: nsKey, Op: OpPut, Value: zItems[2].Value, Created: Creations{Zone: c1}},
+			),
+			madeBatch(vWin, 2,
+				Change{Key: wwwKey, Op: OpPut, Value: rr(testZone, "www", dns.TypeA, "192.0.2.1").Value, Created: Creations{Zone: c1}},
+			),
+			madeBatch(vRes, 1,
+				Change{Key: wwwKey, Op: OpPut, Value: rr(testZone, "www", dns.TypeA, "192.0.2.2").Value, Created: Creations{Zone: c2}},
+			),
+		)
+		if got := countTableRows(t, a.Store, "SELECT count(*) FROM reserve"); got != 1 {
+			t.Fatalf("expected 1 reserve row, got %d", got)
+		}
+
+		// Register peer remoteB in KindServer.
+		a.commit(t, data(Key{Kind: KindServer, ID: remoteB.String()}, `{"name":"ns2"}`, ""))
+
+		// Before 7 days: reserve preserved even if peer remoteB confirmed everything.
+		a.clock = testStart.Add(DefaultRetentionSyncMin - time.Hour)
+		rep, err := a.Purge(ctx, RetentionOptions{
+			PeerConfirmed: map[ServerID]map[ServerID]uint64{
+				remoteB: {remoteA: 10, remoteB: 10},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Reserves != 0 || countTableRows(t, a.Store, "SELECT count(*) FROM reserve") != 1 {
+			t.Fatalf("reserve purged before sync_min: %+v", rep)
+		}
+
+		// After 7 days, if peer remoteB has NOT confirmed winner batch (seq 2 of remoteA), reserve stays!
+		a.clock = testStart.Add(DefaultRetentionSyncMin + time.Hour)
+		rep, err = a.Purge(ctx, RetentionOptions{
+			PeerConfirmed: map[ServerID]map[ServerID]uint64{
+				remoteB: {remoteA: 1, remoteB: 1},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Reserves != 0 || countTableRows(t, a.Store, "SELECT count(*) FROM reserve") != 1 {
+			t.Fatalf("reserve purged before winner confirmed: %+v", rep)
+		}
+
+		// Once peer remoteB confirms winner batch (seq 2 of remoteA) past sync_min: reserve is purged!
+		rep, err = a.Purge(ctx, RetentionOptions{
+			PeerConfirmed: map[ServerID]map[ServerID]uint64{
+				remoteB: {remoteA: 2, remoteB: 1},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Reserves != 1 || countTableRows(t, a.Store, "SELECT count(*) FROM reserve") != 0 {
+			t.Fatalf("reserve not purged after winner confirmed + sync_min: %+v", rep)
+		}
+	})
+
+	t.Run("reserve never outlives owner deletion marker", func(t *testing.T) {
+		ctx := t.Context()
+		srv := newServer(t)
+		s := srv.Store
+		zk := ZoneKey(name(testZone))
+		srv.commit(t, newZone(testZone)...)
+		srv.commit(t, EditItem{Key: zk, Base: srv.item(t, zk).Version})
+
+		// Plant a reserve entry belonging to the deleted zone (simulating a late orphan reserve).
+		lateVer := Version{Time: milliseconds(srv.clock) + 1000, Server: ServerID(0x55)}
+		if err := s.update(ctx, func(tx *txn) error {
+			k := RRsetKey(name(testZone), name("orphan."+testZone), dns.TypeA)
+			_, err := tx.exec(`INSERT INTO reserve (zone, view, name, type, kind, account, id, version, value, private, private_missing, zone_created, account_created)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+				append(k.changeArgs(), lateVer.bytes(), []byte{0, 0, 0, 60}, lateVer.bytes(), Version{}.bytes())...)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if countTableRows(t, s, "SELECT count(*) FROM reserve") != 1 {
+			t.Fatal("expected planted reserve")
+		}
+
+		// Advance past sync_min so the zone deletion tombstone is purged: reserve must be purged with it!
+		srv.clock = srv.clock.Add(DefaultRetentionSyncMin + time.Hour)
+		rep, err := s.Purge(ctx, RetentionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Tombstones == 0 || rep.Reserves != 1 || countTableRows(t, s, "SELECT count(*) FROM reserve") != 0 {
+			t.Fatalf("reserve outlived zone tombstone: rep=%+v rows=%d", rep, countTableRows(t, s, "SELECT count(*) FROM reserve"))
+		}
+	})
+
+	t.Run("reserve with missing private is preserved and item reserve purges when winner confirmed", func(t *testing.T) {
+		ctx := t.Context()
+		srv := openServerForReserveExtra(t)
+		s := srv.Store
+		accKey := Key{Kind: KindAccount, Account: "alice"}
+		srv.commit(t, data(accKey, `{"role":"admin"}`, "pw1"))
+		tokKey := Key{Kind: KindToken, Account: "alice", ID: "t1"}
+		rTok := srv.commit(t, data(tokKey, `{"name":"live"}`, "sec-live"))
+
+		oldVer := Version{Time: milliseconds(srv.clock) - 1000, Server: ServerID(0x77)}
+		missingVer := Version{Time: milliseconds(srv.clock) - 500, Server: ServerID(0x78)}
+		// Insert one normal item reserve (won by rTok.Version) and one missing-private reserve.
+		if err := s.update(ctx, func(tx *txn) error {
+			if _, err := tx.exec(`INSERT INTO reserve (zone, view, name, type, kind, account, id, version, value, private, private_missing, zone_created, account_created)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+				append(tokKey.changeArgs(), oldVer.bytes(), []byte(`{"name":"old"}`), Version{}.bytes(), rTok.Version.bytes())...); err != nil {
+				return err
+			}
+			_, err := tx.exec(`INSERT INTO reserve (zone, view, name, type, kind, account, id, version, value, private, private_missing, zone_created, account_created)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)`,
+				append(tokKey.changeArgs(), missingVer.bytes(), []byte(`{"name":"miss"}`), Version{}.bytes(), rTok.Version.bytes())...)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Also plant an unparseable KindServer ID to prove conservative sync retention guard.
+		badPeer := Key{Kind: KindServer, ID: "not-hex-server"}
+		srv.commit(t, data(badPeer, `{"name":"broken"}`, ""))
+
+		srv.clock = srv.clock.Add(DefaultRetentionSyncMin + time.Hour)
+		rep, err := s.Purge(ctx, RetentionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Reserves != 0 {
+			t.Fatalf("expected 0 reserves purged while unparseable KindServer exists, got %+v", rep)
+		}
+
+		// Remove unparseable peer -> normal item reserve purges, missing-private reserve stays!
+		srv.commit(t, EditItem{Key: badPeer, Base: srv.item(t, badPeer).Version})
+		rep, err = s.Purge(ctx, RetentionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Reserves != 1 || countTableRows(t, s, "SELECT count(*) FROM reserve") != 1 {
+			t.Fatalf("expected 1 reserve purged and 1 missing-private preserved: rep=%+v remaining=%d",
+				rep, countTableRows(t, s, "SELECT count(*) FROM reserve"))
+		}
+	})
+}
+
+func openServerForReserveExtra(t *testing.T) *server { return newServer(t) }
+
+func TestRetentionProfilesTempFilesAndNoSymlinkFollow(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+	dataDir := s.dir.path
+
+	outsideDir := t.TempDir()
+	outsideTarget := filepath.Join(outsideDir, "precious.txt")
+	if err := os.WriteFile(outsideTarget, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	veryOld := srv.clock.Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(outsideTarget, veryOld, veryOld); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create profiles/ and tmp/ with old files, fresh files, and symlinks to outsideTarget.
+	profilesDir := filepath.Join(dataDir, "profiles")
+	tmpDir := filepath.Join(dataDir, "tmp")
+	for _, d := range []string{profilesDir, tmpDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oldProf := filepath.Join(profilesDir, "cpu-old.pprof")
+	freshProf := filepath.Join(profilesDir, "cpu-fresh.pprof")
+	symProf := filepath.Join(profilesDir, "evil.pprof")
+	oldTmpSub := filepath.Join(tmpDir, "upload-old.part")
+	freshTmpSub := filepath.Join(tmpDir, "upload-fresh.part")
+	symTmpSub := filepath.Join(tmpDir, "evil-tmp")
+	oldTmpRoot := filepath.Join(dataDir, "work.tmp")
+	freshTmpRoot := filepath.Join(dataDir, "active.tmp")
+	symTmpRoot := filepath.Join(dataDir, "evil.tmp")
+
+	writeAt := func(path string, age time.Duration) {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := srv.clock.Add(-age)
+		if err := os.Chtimes(path, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeAt(oldProf, DefaultRetentionProfiles+time.Hour)
+	writeAt(freshProf, DefaultRetentionProfiles-time.Hour)
+	writeAt(oldTmpSub, DefaultRetentionTempFiles+time.Hour)
+	writeAt(freshTmpSub, DefaultRetentionTempFiles-time.Hour)
+	writeAt(oldTmpRoot, DefaultRetentionTempFiles+time.Hour)
+	writeAt(freshTmpRoot, DefaultRetentionTempFiles-time.Hour)
+
+	for _, link := range []string{symProf, symTmpSub, symTmpRoot} {
+		if err := os.Symlink(outsideTarget, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rep, err := s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge files: %v", err)
+	}
+	if rep.Profiles != 1 || rep.TempFiles != 2 {
+		t.Fatalf("file purge counts = (profiles=%d, temp=%d), want (1, 2)", rep.Profiles, rep.TempFiles)
+	}
+
+	// Old regular files removed.
+	for _, gone := range []string{oldProf, oldTmpSub, oldTmpRoot} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Errorf("%s should have been removed (err=%v)", gone, err)
+		}
+	}
+	// Fresh regular files and symlinks untouched, and outside target completely intact!
+	for _, kept := range []string{freshProf, freshTmpSub, freshTmpRoot, outsideTarget} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("%s should be preserved (err=%v)", kept, err)
+		}
+	}
+
+	// Negative durations are rejected.
+	if _, err := s.Purge(ctx, RetentionOptions{History: -time.Second}); !errors.Is(err, ErrInvalidInput) {
+		t.Errorf("negative retention duration err = %v, want ErrInvalidInput", err)
+	}
+
+	// Symlink directory in place of profiles/ is never followed.
+	if err := os.RemoveAll(profilesDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, profilesDir); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge with symlink profiles dir: %v", err)
+	}
+	if rep.Profiles != 0 {
+		t.Fatalf("symlink profiles dir deleted %d files, want 0", rep.Profiles)
+	}
+	if _, err := os.Stat(outsideTarget); err != nil {
+		t.Fatalf("outside target removed through symlink dir: %v", err)
+	}
+}
+
+func TestRetentionScheduler(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+
+	// Default constructor draws startup offset in [0, 24h).
+	daily := NewRetentionScheduler(s, RetentionSchedulerConfig{})
+	if d := daily.InitialDelay(); d < 0 || d >= 24*time.Hour {
+		t.Fatalf("drawn daily offset %v outside [0, 24h)", d)
+	}
+	if !daily.NextRun().IsZero() {
+		t.Fatalf("NextRun before Start = %v, want zero", daily.NextRun())
+	}
+	daily.Stop() // stopping unstarted scheduler is safe
+
+	// Add an expired audit record so the scheduled run actually purges it.
+	if _, err := s.RecordAudit(ctx, AuditEntry{
+		Time: srv.clock.Add(-400 * 24 * time.Hour), Origin: "cli", Action: "test.old", Target: "x",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ran := make(chan RetentionReport, 4)
+	var optCalls atomic.Int32
+	sched := NewRetentionScheduler(s, RetentionSchedulerConfig{
+		Interval:     25 * time.Millisecond,
+		InitialDelay: 10 * time.Millisecond,
+		Options: func(context.Context) RetentionOptions {
+			optCalls.Add(1)
+			return RetentionOptions{}
+		},
+		OnReport: func(rep RetentionReport, err error) {
+			if err == nil {
+				ran <- rep
+			}
+		},
+	})
+	sched.Start(ctx)
+	sched.Start(ctx) // idempotent
+	if sched.NextRun().IsZero() {
+		t.Fatal("NextRun after Start is zero")
+	}
+
+	select {
+	case rep := <-ran:
+		if rep.AuditEntries != 1 {
+			t.Fatalf("scheduled purge AuditEntries = %d, want 1", rep.AuditEntries)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for scheduled retention run")
+	}
+	if optCalls.Load() < 1 {
+		t.Fatal("Options callback was not invoked")
+	}
+	sched.Stop()
+}

@@ -1,0 +1,802 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math/big"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+)
+
+// Default retention periods from specs/004-dados-e-retencao.md.
+const (
+	DefaultRetentionHistory     = 90 * 24 * time.Hour
+	DefaultRetentionACMEHistory = 7 * 24 * time.Hour
+	DefaultRetentionAudit       = 365 * 24 * time.Hour
+	DefaultRetentionAccess      = 365 * 24 * time.Hour
+	DefaultRetentionSyncMin     = 7 * 24 * time.Hour
+	DefaultRetentionProfiles    = 7 * 24 * time.Hour
+	DefaultRetentionTempFiles   = 24 * time.Hour
+
+	defaultRetentionInterval = 24 * time.Hour
+)
+
+// RetentionOptions configures one execution of Store.Purge.
+// Zero durations use the defaults defined in specs/004.
+// Negative durations are rejected with ErrInvalidInput.
+type RetentionOptions struct {
+	History     time.Duration
+	ACMEHistory time.Duration
+	Audit       time.Duration
+	Access      time.Duration
+	SyncMin     time.Duration
+	Profiles    time.Duration
+	TempFiles   time.Duration
+
+	// PeerConfirmed maps each active peer ServerID (listed in KindServer, excluding this server)
+	// to the highest batch sequence that peer has confirmed per origin ServerID
+	// (peerID -> originID -> confirmedSeq).
+	//
+	// Any active peer present in KindServer and absent from PeerConfirmed is treated as having
+	// confirmed sequence 0 for every origin, preserving sync-bound batches, tombstones and
+	// reserves until that peer confirms or is removed from KindServer (specs/004).
+	PeerConfirmed map[ServerID]map[ServerID]uint64
+
+	// ProtectedBatches lists batch versions currently requested by peers in MissingPrivate
+	// (or otherwise pinned). These batches and their changes are never removed.
+	ProtectedBatches map[Version]struct{}
+}
+
+func (o RetentionOptions) withDefaults() (RetentionOptions, error) {
+	checks := []struct {
+		name string
+		ptr  *time.Duration
+		def  time.Duration
+	}{
+		{"history", &o.History, DefaultRetentionHistory},
+		{"acme_history", &o.ACMEHistory, DefaultRetentionACMEHistory},
+		{"audit", &o.Audit, DefaultRetentionAudit},
+		{"access", &o.Access, DefaultRetentionAccess},
+		{"sync_min", &o.SyncMin, DefaultRetentionSyncMin},
+		{"profiles", &o.Profiles, DefaultRetentionProfiles},
+		{"temp_files", &o.TempFiles, DefaultRetentionTempFiles},
+	}
+	for _, c := range checks {
+		if *c.ptr < 0 {
+			return RetentionOptions{}, fmt.Errorf("retention.%s must not be negative: %w", c.name, ErrInvalidInput)
+		}
+		if *c.ptr == 0 {
+			*c.ptr = c.def
+		}
+	}
+	return o, nil
+}
+
+// RetentionReport summarizes everything deleted by one local execution of Store.Purge (specs/004).
+type RetentionReport struct {
+	RanAt              time.Time
+	Duration           time.Duration
+	HistoryBatches     int64
+	DroppedRRsets      int64
+	ACMEHistoryChanges int64
+	AuditEntries       int64
+	AccessEntries      int64
+	SyncBatches        int64
+	Tombstones         int64
+	Reserves           int64
+	Profiles           int64
+	TempFiles          int64
+}
+
+// Total returns the total number of database rows and files deleted by the purge.
+func (r RetentionReport) Total() int64 {
+	return r.HistoryBatches + r.DroppedRRsets + r.ACMEHistoryChanges +
+		r.AuditEntries + r.AccessEntries + r.SyncBatches +
+		r.Tombstones + r.Reserves + r.Profiles + r.TempFiles
+}
+
+type batchMeta struct {
+	version Version
+	origin  ServerID
+	seq     uint64
+	timeMS  int64
+}
+
+// Purge applies all local retention rules from specs/004 using the store clock.
+// It strictly modifies only local state and never creates synchronization batches or
+// propagates deletions to other servers.
+func (s *Store) Purge(ctx context.Context, opts RetentionOptions) (RetentionReport, error) {
+	cfg, err := opts.withDefaults()
+	if err != nil {
+		return RetentionReport{}, err
+	}
+	started := s.now().UTC()
+	report := RetentionReport{RanAt: started}
+
+	if err := s.purgeDatabase(ctx, started, cfg, &report); err != nil {
+		return RetentionReport{}, err
+	}
+
+	done, err := s.operation()
+	if err != nil {
+		return RetentionReport{}, err
+	}
+	defer done()
+
+	if err := s.purgeFiles(started, cfg, &report); err != nil {
+		return RetentionReport{}, err
+	}
+	report.Duration = max(s.now().UTC().Sub(started), 0)
+	return report, nil
+}
+
+func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionOptions, report *RetentionReport) error {
+	auditCutoffNS := now.Add(-cfg.Audit).UnixNano()
+	accessCutoffNS := now.Add(-cfg.Access).UnixNano()
+	historyCutoffMS := now.Add(-cfg.History).UnixMilli()
+	historyCutoffVer := VersionAt(now.Add(-cfg.History))
+	acmeCutoffMS := now.Add(-cfg.ACMEHistory).UnixMilli()
+	syncCutoffMS := now.Add(-cfg.SyncMin).UnixMilli()
+	syncCutoffVer := VersionAt(now.Add(-cfg.SyncMin))
+
+	return s.update(ctx, func(t *txn) error {
+		// 1. Local audit_log (default 365 d) and access_log (default 365 d).
+		if n, err := execRowsAffected(t, "DELETE FROM audit_log WHERE time <= ?", auditCutoffNS); err != nil {
+			return err
+		} else {
+			report.AuditEntries = n
+		}
+		if n, err := execRowsAffected(t, "DELETE FROM access_log WHERE time <= ?", accessCutoffNS); err != nil {
+			return err
+		} else {
+			report.AccessEntries = n
+		}
+
+		// 2. Dropped RRsets from deleted zones (default 90 d after deletion).
+		if n, err := execRowsAffected(t, "DELETE FROM dropped_rrset WHERE dropped <= ?", historyCutoffVer.bytes()); err != nil {
+			return err
+		} else {
+			report.DroppedRRsets = n
+		}
+
+		// 3. Gather active peers from KindServer, batch metadata, origin summaries, and protected MissingPrivate batches.
+		selfID := s.ServerID()
+		var activePeers []ServerID
+		hasUnknownPeer := false
+		if err := t.each("SELECT id FROM item WHERE kind = 'server' AND value IS NOT NULL", nil, func(scan func(...any) error) error {
+			var rawID string
+			if err := scan(&rawID); err != nil {
+				return err
+			}
+			if id, parseErr := ParseServerID(rawID); parseErr != nil {
+				hasUnknownPeer = true
+			} else if id != selfID {
+				activePeers = append(activePeers, id)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		localHave, err := received(t)
+		if err != nil {
+			return err
+		}
+
+		batches := map[Version]batchMeta{}
+		oldestSeq := map[ServerID]uint64{}
+		var batchOrder []batchMeta
+		if err := t.each("SELECT version, origin, seq, time FROM batch ORDER BY version", nil, func(scan func(...any) error) error {
+			var bm batchMeta
+			if err := scan(&bm.version, &bm.origin, &bm.seq, &bm.timeMS); err != nil {
+				return err
+			}
+			batches[bm.version] = bm
+			batchOrder = append(batchOrder, bm)
+			if cur, ok := oldestSeq[bm.origin]; !ok || bm.seq < cur {
+				oldestSeq[bm.origin] = bm.seq
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		protected := map[Version]struct{}{}
+		for v := range cfg.ProtectedBatches {
+			protected[v] = struct{}{}
+		}
+		localMissing, err := missingPrivate(t, Version{}, 0)
+		if err != nil {
+			return err
+		}
+		for _, v := range localMissing {
+			protected[v] = struct{}{}
+		}
+
+		confirmedAll := func(origin ServerID, seq uint64) bool {
+			if hasUnknownPeer {
+				return false
+			}
+			if len(activePeers) == 0 {
+				return true
+			}
+			for _, peer := range activePeers {
+				peerMap, ok := cfg.PeerConfirmed[peer]
+				if !ok || peerMap[origin] < seq {
+					return false
+				}
+			}
+			return true
+		}
+
+		versionConfirmedAll := func(v Version) bool {
+			if v.IsZero() {
+				return true
+			}
+			if hasUnknownPeer {
+				return false
+			}
+			if len(activePeers) == 0 {
+				return true
+			}
+			if bm, ok := batches[v]; ok {
+				return confirmedAll(bm.origin, bm.seq)
+			}
+			if minSeq, ok := oldestSeq[v.Server]; ok && minSeq > 1 {
+				return confirmedAll(v.Server, minSeq-1)
+			}
+			return confirmedAll(v.Server, localHave[v.Server])
+		}
+
+		isProtected := func(v Version) bool {
+			if v.IsZero() {
+				return false
+			}
+			_, ok := protected[v]
+			return ok
+		}
+
+		// 4. Tombstones in rrset and item (sync_min + confirmed by all active peers).
+		if err := purgeRRsetTombstones(t, syncCutoffVer, versionConfirmedAll, isProtected, report); err != nil {
+			return err
+		}
+		purgedZones, purgedAccounts, err := purgeItemTombstones(t, syncCutoffVer, versionConfirmedAll, isProtected, report)
+		if err != nil {
+			return err
+		}
+
+		// 5. Reserves (sync_min + confirmed through winning batch; never kept past owner tombstone).
+		if err := purgeReserves(t, syncCutoffVer, purgedZones, purgedAccounts, versionConfirmedAll, isProtected, report); err != nil {
+			return err
+		}
+
+		// 6. Batches and history changes (_acme-challenge 7 d, zone history 90 d, sync batches sync_min).
+		for _, bm := range batchOrder {
+			if isProtected(bm.version) {
+				continue
+			}
+			if !confirmedAll(bm.origin, bm.seq) || bm.timeMS > syncCutoffMS {
+				continue
+			}
+			if bm.timeMS <= acmeCutoffMS {
+				removed, err := purgeACMEChangesInBatch(t, bm.version)
+				if err != nil {
+					return err
+				}
+				report.ACMEHistoryChanges += removed
+			}
+			remaining, hasZoneHistory, err := inspectBatchChanges(t, bm.version)
+			if err != nil {
+				return err
+			}
+			switch {
+			case remaining == 0:
+				if _, err := t.exec("DELETE FROM batch WHERE version = ?", bm.version.bytes()); err != nil {
+					return err
+				}
+				report.SyncBatches++
+			case bm.timeMS <= historyCutoffMS:
+				if _, err := t.exec("DELETE FROM batch WHERE version = ?", bm.version.bytes()); err != nil {
+					return err
+				}
+				if hasZoneHistory {
+					report.HistoryBatches++
+				} else {
+					report.SyncBatches++
+				}
+			case !hasZoneHistory:
+				if _, err := t.exec("DELETE FROM batch WHERE version = ?", bm.version.bytes()); err != nil {
+					return err
+				}
+				report.SyncBatches++
+			}
+		}
+		return nil
+	})
+}
+
+func execRowsAffected(t *txn, query string, args ...any) (int64, error) {
+	res, err := t.exec(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, dbError("count deleted rows", err)
+	}
+	return n, nil
+}
+
+func cloneBlob(b []byte) []byte {
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out
+}
+
+func purgeRRsetTombstones(
+	t *txn,
+	cutoff Version,
+	confirmed func(Version) bool,
+	protected func(Version) bool,
+	report *RetentionReport,
+) error {
+	type rrTombstone struct {
+		zone, name []byte
+		view       string
+		typ        int64
+		version    Version
+	}
+	var candidates []rrTombstone
+	if err := t.each("SELECT zone, view, name, type, version FROM rrset WHERE value IS NULL AND version <= ?",
+		[]any{cutoff.bytes()}, func(scan func(...any) error) error {
+			var r rrTombstone
+			if err := scan(&r.zone, &r.view, &r.name, &r.typ, &r.version); err != nil {
+				return err
+			}
+			r.zone = cloneBlob(r.zone)
+			r.name = cloneBlob(r.name)
+			candidates = append(candidates, r)
+			return nil
+		}); err != nil {
+		return err
+	}
+	for _, r := range candidates {
+		if protected(r.version) || !confirmed(r.version) {
+			continue
+		}
+		n, err := execRowsAffected(t, "DELETE FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
+			r.zone, r.view, r.name, r.typ)
+		if err != nil {
+			return err
+		}
+		report.Tombstones += n
+	}
+	return nil
+}
+
+type purgedZoneKey struct {
+	zone []byte
+	view string
+}
+
+func purgeItemTombstones(
+	t *txn,
+	cutoff Version,
+	confirmed func(Version) bool,
+	protected func(Version) bool,
+	report *RetentionReport,
+) ([]purgedZoneKey, []string, error) {
+	type itemTombstone struct {
+		kind    Kind
+		zone    []byte
+		view    string
+		account string
+		id      string
+		version Version
+		floor   Version
+		newest  Version
+	}
+	var nonOwners, owners []itemTombstone
+	if err := t.each(`SELECT kind, zone, view, account, id, version, floor, newest FROM item
+		WHERE value IS NULL AND private_missing = 0 AND (kind NOT IN ('zone', 'account') OR created = zeroblob(16))`,
+		nil, func(scan func(...any) error) error {
+			var it itemTombstone
+			if err := scan(&it.kind, &it.zone, &it.view, &it.account, &it.id, &it.version, &it.floor, &it.newest); err != nil {
+				return err
+			}
+			it.zone = cloneBlob(it.zone)
+			if it.kind == KindZone || it.kind == KindAccount {
+				owners = append(owners, it)
+			} else {
+				nonOwners = append(nonOwners, it)
+			}
+			return nil
+		}); err != nil {
+		return nil, nil, err
+	}
+
+	for _, it := range nonOwners {
+		if cutoff.Less(it.version) || protected(it.version) || !confirmed(it.version) {
+			continue
+		}
+		n, err := execRowsAffected(t, "DELETE FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
+			string(it.kind), it.zone, it.view, it.account, it.id)
+		if err != nil {
+			return nil, nil, err
+		}
+		report.Tombstones += n
+	}
+
+	var purgedZones []purgedZoneKey
+	var purgedAccounts []string
+	for _, it := range owners {
+		marker := newer(newer(it.version, it.floor), it.newest)
+		if marker.IsZero() || cutoff.Less(marker) {
+			continue
+		}
+		if protected(it.version) || protected(it.floor) || !confirmed(it.version) || !confirmed(it.floor) {
+			continue
+		}
+		n, err := execRowsAffected(t, "DELETE FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
+			string(it.kind), it.zone, it.view, it.account, it.id)
+		if err != nil {
+			return nil, nil, err
+		}
+		report.Tombstones += n
+		if it.kind == KindZone {
+			purgedZones = append(purgedZones, purgedZoneKey{zone: it.zone, view: it.view})
+		} else {
+			purgedAccounts = append(purgedAccounts, it.account)
+		}
+	}
+	return purgedZones, purgedAccounts, nil
+}
+
+func purgeReserves(
+	t *txn,
+	cutoff Version,
+	purgedZones []purgedZoneKey,
+	purgedAccounts []string,
+	confirmed func(Version) bool,
+	protected func(Version) bool,
+	report *RetentionReport,
+) error {
+	// Reserves are never kept beyond the deletion marker of their zone or account (specs/004).
+	for _, z := range purgedZones {
+		n, err := execRowsAffected(t, "DELETE FROM reserve WHERE zone = ? AND view = ?", z.zone, z.view)
+		if err != nil {
+			return err
+		}
+		report.Reserves += n
+	}
+	for _, acc := range purgedAccounts {
+		n, err := execRowsAffected(t, "DELETE FROM reserve WHERE account = ?", acc)
+		if err != nil {
+			return err
+		}
+		report.Reserves += n
+	}
+
+	type reserveRow struct {
+		zone, name []byte
+		view       string
+		typ        int64
+		kind       Kind
+		account    string
+		id         string
+		version    Version
+	}
+	var candidates []reserveRow
+	if err := t.each(`SELECT zone, view, name, type, kind, account, id, version FROM reserve
+		WHERE private_missing = 0 AND version <= ?`, []any{cutoff.bytes()}, func(scan func(...any) error) error {
+		var r reserveRow
+		if err := scan(&r.zone, &r.view, &r.name, &r.typ, &r.kind, &r.account, &r.id, &r.version); err != nil {
+			return err
+		}
+		r.zone = cloneBlob(r.zone)
+		r.name = cloneBlob(r.name)
+		candidates = append(candidates, r)
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	for _, r := range candidates {
+		if protected(r.version) || !confirmed(r.version) {
+			continue
+		}
+		var winner Version
+		var found bool
+		var err error
+		if r.kind == KindRRset {
+			found, err = t.get("SELECT version FROM rrset WHERE zone = ? AND view = ? AND name = ? AND type = ?",
+				[]any{r.zone, r.view, r.name, r.typ}, &winner)
+		} else {
+			found, err = t.get("SELECT version FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
+				[]any{string(r.kind), r.zone, r.view, r.account, r.id}, &winner)
+		}
+		if err != nil {
+			return err
+		}
+		// Keep reserves that do not yet have a newer winning version (e.g. waiting for owner creation).
+		if !found || !r.version.Less(winner) {
+			continue
+		}
+		if cutoff.Less(winner) || protected(winner) || !confirmed(winner) {
+			continue
+		}
+		n, err := execRowsAffected(t, `DELETE FROM reserve
+			WHERE zone = ? AND view = ? AND name = ? AND type = ? AND kind = ? AND account = ? AND id = ? AND version = ?`,
+			r.zone, r.view, r.name, r.typ, string(r.kind), r.account, r.id, r.version.bytes())
+		if err != nil {
+			return err
+		}
+		report.Reserves += n
+	}
+	return nil
+}
+
+func purgeACMEChangesInBatch(t *txn, version Version) (int64, error) {
+	var positions []int
+	if err := t.each("SELECT position, name FROM change WHERE version = ? AND kind = 'rrset' AND type = ?",
+		[]any{version.bytes(), int64(dns.TypeTXT)}, func(scan func(...any) error) error {
+			var pos int
+			var nameBytes []byte
+			if err := scan(&pos, &nameBytes); err != nil {
+				return err
+			}
+			if n, decodeErr := nameOf(nameBytes); decodeErr == nil && (SetID{Name: n, Type: dns.TypeTXT}).IsChallenge() {
+				positions = append(positions, pos)
+			}
+			return nil
+		}); err != nil {
+		return 0, err
+	}
+	var deleted int64
+	for _, pos := range positions {
+		n, err := execRowsAffected(t, "DELETE FROM change WHERE version = ? AND position = ?", version.bytes(), pos)
+		if err != nil {
+			return deleted, err
+		}
+		deleted += n
+	}
+	return deleted, nil
+}
+
+func inspectBatchChanges(t *txn, version Version) (remaining int, hasZoneHistory bool, err error) {
+	err = t.each("SELECT kind FROM change WHERE version = ?", []any{version.bytes()}, func(scan func(...any) error) error {
+		var kind Kind
+		if err := scan(&kind); err != nil {
+			return err
+		}
+		remaining++
+		if kinds[kind].content {
+			hasZoneHistory = true
+		}
+		return nil
+	})
+	return remaining, hasZoneHistory, err
+}
+
+func (s *Store) purgeFiles(now time.Time, cfg RetentionOptions, report *RetentionReport) error {
+	profilesDeleted, err := purgeDirRegularFiles(s.dir.root, "profiles", now.Add(-cfg.Profiles))
+	if err != nil {
+		return err
+	}
+	report.Profiles = profilesDeleted
+
+	tmpSubDeleted, err := purgeDirRegularFiles(s.dir.root, "tmp", now.Add(-cfg.TempFiles))
+	if err != nil {
+		return err
+	}
+	report.TempFiles += tmpSubDeleted
+
+	// Also clean stale *.tmp regular files directly in data_dir without following symlinks.
+	entries, err := s.dir.list()
+	if err != nil {
+		return err
+	}
+	tmpCutoff := now.Add(-cfg.TempFiles)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, tmpSuffix) {
+			continue
+		}
+		info, err := s.dir.root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fileError("inspect temporary file", err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if !info.ModTime().After(tmpCutoff) {
+			if err := s.dir.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fileError("remove temporary file", err)
+			}
+			report.TempFiles++
+		}
+	}
+	return nil
+}
+
+// purgeDirRegularFiles removes regular files older than or equal to cutoff inside subdir of root.
+// Neither subdir nor any entry inside it is ever followed if it is a symbolic link.
+func purgeDirRegularFiles(root *os.Root, subdir string, cutoff time.Time) (int64, error) {
+	info, err := root.Lstat(subdir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fileError("inspect "+subdir, err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return 0, nil
+	}
+	sub, err := root.OpenRoot(subdir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fileError("open "+subdir, err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	entries, err := fs.ReadDir(sub.FS(), ".")
+	if err != nil {
+		return 0, fileError("list "+subdir, err)
+	}
+	var removed int64
+	for _, entry := range entries {
+		name := entry.Name()
+		einfo, err := sub.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return removed, fileError("inspect "+subdir+"/"+name, err)
+		}
+		if !einfo.Mode().IsRegular() {
+			continue
+		}
+		if !einfo.ModTime().After(cutoff) {
+			if err := sub.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return removed, fileError("remove "+subdir+"/"+name, err)
+			}
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+// RetentionSchedulerConfig configures the daily local retention scheduler (specs/004:11).
+type RetentionSchedulerConfig struct {
+	// Interval between runs. Zero defaults to 24 hours.
+	Interval time.Duration
+	// InitialDelay overrides the randomly drawn startup offset (used by tests).
+	// When <= 0, an offset in [0, Interval) is drawn with crypto/rand at startup.
+	InitialDelay time.Duration
+	// Options is called before each run to supply current retention durations and peer confirmations.
+	// When nil, default RetentionOptions are used.
+	Options func(context.Context) RetentionOptions
+	// OnReport is called after each purge run with its summary report and error, if any.
+	OnReport func(RetentionReport, error)
+}
+
+// RetentionScheduler runs Store.Purge once per day at a randomly drawn time of day (specs/004:11).
+type RetentionScheduler struct {
+	store    *Store
+	interval time.Duration
+	delay    time.Duration
+	options  func(context.Context) RetentionOptions
+	onReport func(RetentionReport, error)
+
+	mu      sync.Mutex
+	started bool
+	nextRun time.Time
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+// NewRetentionScheduler creates a scheduler with a startup-drawn daily time offset.
+func NewRetentionScheduler(s *Store, cfg RetentionSchedulerConfig) *RetentionScheduler {
+	interval := cfg.Interval
+	if interval <= 0 {
+		interval = defaultRetentionInterval
+	}
+	delay := cfg.InitialDelay
+	if delay <= 0 {
+		delay = randomDuration(interval)
+	}
+	return &RetentionScheduler{
+		store:    s,
+		interval: interval,
+		delay:    delay,
+		options:  cfg.Options,
+		onReport: cfg.OnReport,
+	}
+}
+
+func randomDuration(limit time.Duration) time.Duration {
+	if limit <= 1 {
+		return 0
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(limit)))
+	if err != nil {
+		return limit / 2
+	}
+	return time.Duration(n.Int64())
+}
+
+// InitialDelay returns the startup offset drawn for this scheduler.
+func (rs *RetentionScheduler) InitialDelay() time.Duration { return rs.delay }
+
+// NextRun returns the next scheduled purge time, or the zero Time if not running.
+func (rs *RetentionScheduler) NextRun() time.Time {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.nextRun
+}
+
+// Start begins the background retention loop. Calling Start more than once is a no-op.
+func (rs *RetentionScheduler) Start(ctx context.Context) {
+	rs.mu.Lock()
+	if rs.started {
+		rs.mu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	rs.started = true
+	rs.cancel = cancel
+	rs.done = make(chan struct{})
+	rs.nextRun = rs.store.now().UTC().Add(rs.delay)
+	rs.mu.Unlock()
+
+	go rs.loop(runCtx)
+}
+
+func (rs *RetentionScheduler) loop(ctx context.Context) {
+	defer close(rs.done)
+	timer := time.NewTimer(rs.delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			var opts RetentionOptions
+			if rs.options != nil {
+				opts = rs.options(ctx)
+			}
+			rep, err := rs.store.Purge(ctx, opts)
+			if rs.onReport != nil {
+				rs.onReport(rep, err)
+			}
+			rs.mu.Lock()
+			rs.nextRun = rs.store.now().UTC().Add(rs.interval)
+			rs.mu.Unlock()
+			timer.Reset(rs.interval)
+		}
+	}
+}
+
+// Stop cancels the scheduler and waits for any in-flight purge to complete.
+func (rs *RetentionScheduler) Stop() {
+	rs.mu.Lock()
+	cancel := rs.cancel
+	done := rs.done
+	rs.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+}

@@ -195,7 +195,7 @@ func (s *Store) applyBatch(t *txn, b BatchInfo, changes []preparedChange) (Resul
 		return Result{}, nil, err
 	}
 	result.Known, err = state.knows(t, b)
-	if b.Origin == s.id && (errors.Is(err, ErrSequence) || err == nil && !result.Known) {
+	if b.Origin == s.ServerID() && (errors.Is(err, ErrSequence) || err == nil && !result.Known) {
 		return Result{}, nil, fmt.Errorf("batch %d of server %s: %w", b.Seq, b.Origin, ErrDuplicateServerID)
 	}
 	if err != nil {

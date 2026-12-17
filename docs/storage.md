@@ -289,7 +289,8 @@ it was.
 Keys, hashes of passwords and tokens, and e-mail addresses are never in the history, not even encrypted: they are only
 in the item, encrypted with the master key, and go away with it. They cannot be restored from the history.
 
-Nothing is removed from the history yet: the periods of retention will be applied by a later version.
+The daily retention routine removes expired history entries locally on each server without propagating deletions to other
+servers (see [Retention and local operational logs](#retention-and-local-operational-logs)).
 
 ### Restoring
 
@@ -384,3 +385,30 @@ An older program refuses a database of a newer version. To go back to it:
    of the newer database into the restored one.
 3. Copy `udns.db.schema-<n>` to `udns.db`, owned by the service user. Keep `master.key` as it is.
 4. Start the older program. Changes made after the migration are not in the copy.
+
+## Retention and local operational logs
+
+In addition to synchronized DNS and access data, the database keeps three local-only tables introduced in schema version 6:
+
+- `audit_log`: administrative and security actions on accounts, keys, zones and servers (reverse-paginated, filterable by account, kept for 1 year by default via `retention.audit`).
+- `access_log`: API request records without request bodies (reverse-paginated, filterable by account, kept for 1 year by default via `retention.access`).
+- `local_switch`: server-local switches (`query_log` and `debug`) with optimistic versions and mandatory deadlines up to 72 hours. Because the deadline is persisted, a timed switch turns itself off automatically even after a process restart.
+
+Per-zone query logging (`query_log_enabled` and optional `query_log_until`) is stored inside the synchronized zone item (`KindZone`), so turning it on or off for a zone replicates across the group while still expiring automatically by the local clock when a deadline is set.
+
+Local tables (`audit_log`, `access_log`, `local_switch`, `dnssec_wait`) are never synchronized and are excluded from snapshots and backups. When restoring a backup into a new group (`--new-group`), the store assigns a fresh server identity, clears the group identity, removes old server records and local operational logs, and preserves all zones, records, DNSSEC keys (keeping the same DS), accounts, permissions, tokens and TSIG keys.
+
+### Daily purge
+
+Each server runs a local retention purge once per day at a startup-drawn random time of day. Purging never creates synchronization batches or deletes data on other servers:
+
+| Data | Default retention | Notes |
+|---|---|---|
+| Zone history batches | 90 days (`retention.history`) | Preserved while any active peer in `KindServer` has not confirmed them or while requested via `MissingPrivate` |
+| Dropped RRsets of deleted zones | 90 days after deletion (`retention.history`) | Local history table `dropped_rrset` |
+| `_acme-challenge` TXT history changes | 7 days (`retention.acme_history`) | Removed from history after peer confirmation and `retention.sync_min`; live records stay |
+| Audit log (`audit_log`) | 365 days (`retention.audit`) | Local only |
+| Access log (`access_log`) | 365 days (`retention.access`) | Local only |
+| Sync batches, deletion markers (tombstones) and reserves | 7 days (`retention.sync_min`) | Only removed after all active peers in `KindServer` confirm (and reserves never outlive their owner's deletion marker) |
+| Diagnostic profiles (`profiles/`) | 7 days (`retention.profiles`) | Regular files only; symbolic links are never followed |
+| Temporary files (`tmp/` and `*.tmp` in `data_dir`) | 24 hours (fixed) | Regular files only; symbolic links are never followed |

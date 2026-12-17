@@ -30,6 +30,15 @@ const (
 //go:embed migrations/*.sql
 var migrationFiles embed.FS
 
+// SchemaVersion returns the latest SQLite schema version known to this binary.
+func SchemaVersion() int {
+	migrations, err := loadMigrations(migrationFiles)
+	if err != nil {
+		return 0
+	}
+	return len(migrations)
+}
+
 // migration takes the database from schema version version-1 to version.
 type migration struct {
 	version int

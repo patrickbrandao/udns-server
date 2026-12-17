@@ -396,11 +396,12 @@ func (r *record) setLine(line []byte) {
 // Logger writes records to the queues. Its methods are safe for concurrent use, and
 // a nil *Logger discards everything.
 type Logger struct {
-	server  string
-	now     func() time.Time
-	level   atomic.Int32
-	routes  [numTypes][]*output
-	outputs []*output
+	server       string
+	queryFileDir string // non-empty only when DestFile is configured for TypeQuery
+	now          func() time.Time
+	level        atomic.Int32
+	routes       [numTypes][]*output
+	outputs      []*output
 
 	general, security queue
 	events, records   sync.Pool
@@ -499,6 +500,10 @@ func New(opts Options) (*Logger, error) {
 				l.routes[t] = append(l.routes[t], o)
 			}
 		}
+	}
+
+	if containsDest(opts.Query, DestFile) {
+		l.queryFileDir = opts.File.Dir
 	}
 
 	for _, o := range l.outputs {
