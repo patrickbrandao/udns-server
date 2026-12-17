@@ -192,10 +192,25 @@ type tester struct {
 
 func newTester(t testing.TB) *tester {
 	t.Helper()
+	startClock := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	x := &tester{
+		t:     t,
+		clock: startClock,
+	}
+	nowFn := func() time.Time {
+		x.clockMu.Lock()
+		defer x.clockMu.Unlock()
+		return x.clock
+	}
+	runningFn := func() time.Duration {
+		return nowFn().Sub(startClock)
+	}
+
 	db, err := store.Open(t.Context(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	db.SetClocks(nowFn, runningFn)
 	fs := &failingStore{Store: db}
 	buf := &syncBuffer{}
 	logger, err := ulog.New(ulog.Options{
@@ -216,13 +231,9 @@ func newTester(t testing.TB) *tester {
 		t.Fatal(err)
 	}
 
-	x := &tester{
-		t:      t,
-		store:  fs,
-		signer: signer,
-		log:    buf,
-		clock:  time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC),
-	}
+	x.store = fs
+	x.signer = signer
+	x.log = buf
 	x.Server = New(Options{
 		Store:          fs,
 		Signer:         signer,
@@ -230,15 +241,11 @@ func newTester(t testing.TB) *tester {
 		Logger:         logger,
 		Server:         "ns1",
 		Version:        "0.0.5",
-		Started:        x.clock,
+		Started:        startClock,
 		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 		Waiting:        x.waiting.Load,
 	})
-	x.now = func() time.Time {
-		x.clockMu.Lock()
-		defer x.clockMu.Unlock()
-		return x.clock
-	}
+	x.now = nowFn
 
 	t.Cleanup(func() {
 		manager.Close()
