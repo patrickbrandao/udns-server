@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -436,6 +437,85 @@ func TestRestoreZoneLargeMultiBatch(t *testing.T) {
 	}
 	if resDiff.Created || resDiff.ChangesApplied != 520 || len(resDiff.Batches) < 2 {
 		t.Fatalf("unexpected large diff RestoreZoneResult: %+v", resDiff)
+	}
+}
+
+func TestRestoreZoneLargePreviousDeletion(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	z := "bigdel.test."
+	zn := mustName(t, z)
+	zk := store.ZoneKey(zn)
+	initItems := []store.EditItem{
+		{Key: zk, Value: store.Value{Data: []byte(`{}`)}},
+		{Key: store.RRsetKey(zn, zn, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, z, dns.TypeSOA, 3600, "ns1.bigdel.test. hostmaster.bigdel.test. 0 7200 3600 1209600 300")}},
+		{Key: store.RRsetKey(zn, zn, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, z, dns.TypeNS, 3600, "ns1.bigdel.test.")}},
+	}
+	if _, err := st.Commit(ctx, store.Edit{Author: "alice", Source: store.SourceCLI, Items: initItems}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Take backup BEFORE the 45 large TXT RRsets exist.
+	key := testKey(t, 0xab)
+	blob, hdr, err := CreateBytes(ctx, st, "ns1", key, time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("CreateBytes: %v", err)
+	}
+	bp := filepath.Join(t.TempDir(), formatBackupFilename(hdr.CreatedAt, "ns1"))
+	if err := os.WriteFile(bp, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a ~28 KiB TXT RRset (115 distinct 250-byte TXT records => ~28.8 KiB wire data).
+	// Deleting 45 of these produces > 1.25 MiB of previous values, exceeding store.MaxBatchSize (1 MiB)
+	// if cur.Value is not accounted for in estimateEditItemSize.
+	const numLargeRRsets = 45
+	const recordsPerRRset = 115
+	largeTXT := func(owner string) *dns.RRset {
+		t.Helper()
+		texts := make([]string, recordsPerRRset)
+		pad := strings.Repeat("x", 240)
+		for i := range recordsPerRRset {
+			texts[i] = fmt.Sprintf(`"%04d-%s"`, i, pad)
+		}
+		return mustRRset(t, owner, dns.TypeTXT, 300, texts...)
+	}
+
+	// Commit the 45 large TXT RRsets in chunks of 10 (~288 KiB per batch) into the existing zone.
+	for start := 0; start < numLargeRRsets; start += 10 {
+		var batch []store.EditItem
+		for i := start; i < min(start+10, numLargeRRsets); i++ {
+			owner := fmt.Sprintf("big%02d.%s", i, z)
+			batch = append(batch, store.EditItem{
+				Key:   store.RRsetKey(zn, mustName(t, owner), dns.TypeTXT),
+				Value: store.Value{RRset: largeTXT(owner)},
+			})
+		}
+		if _, err := st.Commit(ctx, store.Edit{Author: "alice", Source: store.SourceCLI, Items: batch}); err != nil {
+			t.Fatalf("seed large TXT batch starting at %d: %v", start, err)
+		}
+	}
+
+	// RestoreZone must split the 45 large deletions across multiple batches under store.MaxBatchSize.
+	res, err := RestoreZone(ctx, bp, key, st, z, "cli")
+	if err != nil {
+		t.Fatalf("RestoreZone(large previous deletion): %v", err)
+	}
+	if res.Created || res.ChangesApplied != numLargeRRsets || len(res.Batches) < 3 {
+		t.Fatalf("unexpected RestoreZoneResult for large previous deletion: %+v", res)
+	}
+
+	// Verify all 45 large TXT RRsets were deleted.
+	for i := range numLargeRRsets {
+		owner := fmt.Sprintf("big%02d.%s", i, z)
+		if _, err := st.Item(ctx, store.RRsetKey(zn, mustName(t, owner), dns.TypeTXT)); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected %s TXT to be deleted, got err = %v", owner, err)
+		}
 	}
 }
 

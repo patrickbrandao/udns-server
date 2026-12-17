@@ -46,7 +46,7 @@ backup:
 - **Without `backup.key`:** automatic backups do not run, and both the logs and `/status` report a `backup_disabled` warning.
 - **Daily schedule:** runs once per day at `backup.schedule` (UTC, default `03:00`) plus a cryptographically random jitter of up to 30 minutes so servers in a group do not all upload at the exact same second.
 - **Local storage:** written atomically (temporary file, `fsync`, rename, directory `fsync`) without following symbolic links into `<data_dir>/backups/` (`0700` directory, `0600` files). The `backup.local.keep` newest copies (default `7`) are kept and older copies are deleted.
-- **S3 storage:** uploads use AWS Signature Version 4 (`AWS4-HMAC-SHA256`) over path-style HTTP/HTTPS requests compatible with MinIO, RustFS, Garage, Ceph RGW, and AWS S3. Objects are stored under `<prefix>/<server.name>/` and rotated automatically once older than `backup.s3.max_age` (default `30d`). If an S3 upload fails, the local backup is kept, a `backup_s3_failed` warning is raised, metrics are updated (`udns_backup_*`), and the upload is retried with exponential backoff until the next scheduled backup.
+- **S3 storage:** uploads use AWS Signature Version 4 (`AWS4-HMAC-SHA256`) over path-style HTTP/HTTPS requests compatible with MinIO, RustFS, Garage, Ceph RGW, and AWS S3. Objects are stored under `<prefix>/<server.name>/` and rotated automatically once older than `backup.s3.max_age` (default `30d`). If an S3 upload fails, the local backup is kept, a `backup_failed` warning is raised (with the S3 failure detail), metrics are updated (`udns_backup_*`), and the upload is retried with exponential backoff until the next scheduled backup.
 
 ## Restoration Procedures
 
@@ -77,5 +77,5 @@ Validates the entire backup file before modifying the target data directory, the
 Backup health is exposed via:
 
 - **Logs:** structured service log entries for local backup creation, S3 uploads, retries, and failures (never logging keys or credentials).
-- **Status (`/status`):** active warnings for `backup_disabled`, `backup_local_failed`, and `backup_s3_failed`.
+- **Status (`/status`):** active warnings for `backup_disabled` and `backup_failed` (with detail indicating whether local backup or S3 upload failed).
 - **Metrics (`/metrics`):** `udns_backup_last_success_timestamp_seconds`, `udns_backup_last_size_bytes`, and `udns_backup_failures_total` labeled by `destination="local"` and `destination="s3"` (see [Metrics and health](metrics.md)).

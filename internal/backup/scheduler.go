@@ -407,7 +407,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		return
 	}
 
-	nextScheduled := s.nextScheduledTime(s.now().UTC())
+	nextScheduled, nextSlotBase := s.nextScheduledSlot(s.now().UTC())
 	s.setNextRun(nextScheduled)
 	s.logger.Info("backup scheduler started",
 		log.String("schedule_utc", s.cfg.Schedule.String()),
@@ -476,12 +476,13 @@ func (s *Scheduler) Run(ctx context.Context) {
 		s.runMu.Unlock()
 		s.drainWake()
 
-		// Advance to the next day's scheduled slot after max(now, nextScheduled).
+		// Advance to the next day's scheduled slot after max(now, nextScheduled),
+		// anchored on the pre-jitter nominal slot so midnight rollovers stay ~24h apart.
 		afterRun := s.now().UTC()
 		if afterRun.Before(nextScheduled) {
 			afterRun = nextScheduled
 		}
-		nextScheduled = s.nextScheduledTimeAfter(afterRun, nextScheduled)
+		nextScheduled, nextSlotBase = s.nextScheduledSlotAfter(afterRun, nextSlotBase)
 		s.setNextRun(nextScheduled)
 	}
 }
@@ -501,19 +502,26 @@ func (s *Scheduler) drainWake() {
 
 // nextScheduledTime computes the next daily UTC run strictly after now, adding random jitter <= maxJitter.
 func (s *Scheduler) nextScheduledTime(now time.Time) time.Time {
+	run, _ := s.nextScheduledSlot(now)
+	return run
+}
+
+// nextScheduledSlot computes the next daily UTC run strictly after now together with its
+// pre-jitter nominal slot base.
+func (s *Scheduler) nextScheduledSlot(now time.Time) (run, slotBase time.Time) {
 	now = now.UTC()
 	base := time.Date(now.Year(), now.Month(), now.Day(), s.cfg.Schedule.Hour, s.cfg.Schedule.Minute, 0, 0, time.UTC)
 	if !base.After(now) {
 		base = base.AddDate(0, 0, 1)
 	}
-	return base.Add(s.jitterFn(s.maxJitter))
+	return base.Add(s.jitterFn(s.maxJitter)), base
 }
 
-// nextScheduledTimeAfter ensures the next daily run lands on a strictly later calendar day
-// than prevBase so jitter never triggers twice on the same day.
-func (s *Scheduler) nextScheduledTimeAfter(now, prevRun time.Time) time.Time {
+// nextScheduledSlotAfter ensures the next daily run lands on a strictly later nominal calendar day
+// than prevSlotBase (pre-jitter) so midnight rollovers keep a ~24h cadence instead of skipping a day.
+func (s *Scheduler) nextScheduledSlotAfter(now, prevSlotBase time.Time) (run, slotBase time.Time) {
 	now = now.UTC()
-	prevDay := time.Date(prevRun.UTC().Year(), prevRun.UTC().Month(), prevRun.UTC().Day(), s.cfg.Schedule.Hour, s.cfg.Schedule.Minute, 0, 0, time.UTC)
+	prevDay := time.Date(prevSlotBase.UTC().Year(), prevSlotBase.UTC().Month(), prevSlotBase.UTC().Day(), s.cfg.Schedule.Hour, s.cfg.Schedule.Minute, 0, 0, time.UTC)
 	base := time.Date(now.Year(), now.Month(), now.Day(), s.cfg.Schedule.Hour, s.cfg.Schedule.Minute, 0, 0, time.UTC)
 	if !base.After(now) || !base.After(prevDay) {
 		if prevDay.After(base) {
@@ -521,7 +529,7 @@ func (s *Scheduler) nextScheduledTimeAfter(now, prevRun time.Time) time.Time {
 		}
 		base = base.AddDate(0, 0, 1)
 	}
-	return base.Add(s.jitterFn(s.maxJitter))
+	return base.Add(s.jitterFn(s.maxJitter)), base
 }
 
 // List returns both local backups and (if S3 is configured) S3 backups, sorted newest-first.
@@ -591,13 +599,13 @@ func (s *Scheduler) Status() Status {
 	}
 	if s.localStat.LastError != "" {
 		st.Warnings = append(st.Warnings, Warning{
-			Code:   "backup_local_failed",
+			Code:   "backup_failed",
 			Detail: fmt.Sprintf("Last local backup failed: %s", s.localStat.LastError),
 		})
 	}
 	if s.s3 != nil && s.s3Stat.LastError != "" {
 		st.Warnings = append(st.Warnings, Warning{
-			Code:   "backup_s3_failed",
+			Code:   "backup_failed",
 			Detail: fmt.Sprintf("Last S3 backup upload failed (retrying until next scheduled backup): %s", s.s3Stat.LastError),
 		})
 	}

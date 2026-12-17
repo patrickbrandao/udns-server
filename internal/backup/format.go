@@ -309,6 +309,21 @@ func CreateBytes(ctx context.Context, st *store.Store, serverName string, key []
 	return sealBackup(chunks, FormatVersion, schemaVer, serverName, key, now)
 }
 
+// truncateUTF8 returns the longest valid UTF-8 prefix of s whose byte length does not exceed maxBytes.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		n = i
+	}
+	return s[:n]
+}
+
 // sealBackup compresses and encrypts chunks with the given header versions.
 func sealBackup(chunks []store.SnapshotChunk, formatVer uint16, schemaVer uint32, serverName string, key []byte, now time.Time) ([]byte, Header, error) {
 	if err := validateKey(key); err != nil {
@@ -319,9 +334,7 @@ func sealBackup(chunks []store.SnapshotChunk, formatVer uint16, schemaVer uint32
 	} else {
 		now = now.UTC()
 	}
-	if len(serverName) > maxServerNameLen {
-		serverName = serverName[:maxServerNameLen]
-	}
+	serverName = truncateUTF8(serverName, maxServerNameLen)
 
 	plain, err := encodeChunks(chunks)
 	if err != nil {
@@ -330,6 +343,9 @@ func sealBackup(chunks []store.SnapshotChunk, formatVer uint16, schemaVer uint32
 	defer clear(plain)
 
 	var gzBuf bytes.Buffer
+	defer func() {
+		clear(gzBuf.Bytes())
+	}()
 	gz := gzip.NewWriter(&gzBuf)
 	gz.ModTime = now.Truncate(time.Second)
 	if _, err := gz.Write(plain); err != nil {

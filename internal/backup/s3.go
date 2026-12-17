@@ -68,8 +68,12 @@ func NewS3Client(cfg config.BackupS3, serverName string, httpClient *http.Client
 	if !cfg.AccessKey.IsSet() || !cfg.SecretKey.IsSet() {
 		return nil, fmt.Errorf("%w: access_key and secret_key are required", ErrS3NotConfigured)
 	}
+	if strings.Contains(cfg.Endpoint, "#") {
+		return nil, fmt.Errorf("%w: invalid S3 endpoint URL", ErrS3NotConfigured)
+	}
 	u, err := url.Parse(cfg.Endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, fmt.Errorf("%w: invalid S3 endpoint URL", ErrS3NotConfigured)
 	}
 	region := cfg.Region

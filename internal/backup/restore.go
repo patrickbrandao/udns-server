@@ -374,18 +374,25 @@ func editItemForBackupRRset(rr store.SnapshotRRset, base store.Version) store.Ed
 	}
 }
 
-func estimateEditItemSize(it store.EditItem) int {
-	n := 128 + it.Key.Zone.Len() + it.Key.Name.Len() + len(it.Value.Data)
-	if it.Value.Raw != nil {
-		for _, d := range it.Value.Raw.Data {
+func estimateValueSize(v store.Value) int {
+	n := len(v.Data)
+	if v.Raw != nil {
+		n += 4
+		for _, d := range v.Raw.Data {
 			n += len(d) + 8
 		}
-	} else if it.Value.RRset != nil {
-		for r := range it.Value.RRset.Records() {
+	} else if v.RRset != nil {
+		n += 4
+		for r := range v.RRset.Records() {
 			n += len(r.Data) + 8
 		}
 	}
 	return n
+}
+
+func estimateEditItemSize(it store.EditItem, prev store.Value) int {
+	return 128 + it.Key.Zone.Len() + it.Key.Name.Len() + len(it.Key.Account) + len(it.Key.ID) +
+		estimateValueSize(it.Value) + len(it.Private) + estimateValueSize(prev)
 }
 
 func commitNewZone(ctx context.Context, liveStore *store.Store, zk store.Key, zoneVal store.Value, rrsets []store.SnapshotRRset, author string) ([]store.Version, error) {
@@ -405,11 +412,11 @@ func commitNewZone(ctx context.Context, liveStore *store.Store, zk store.Key, zo
 	cur := first
 	curSize := 0
 	for _, it := range cur {
-		curSize += estimateEditItemSize(it)
+		curSize += estimateEditItemSize(it, store.Value{})
 	}
 	for _, it := range rest {
-		sz := estimateEditItemSize(it)
-		if len(cur) >= maxRestoreBatchItems || curSize+sz > maxRestoreBatchBytes {
+		sz := estimateEditItemSize(it, store.Value{})
+		if len(cur) > 0 && (len(cur) >= maxRestoreBatchItems || curSize+sz > maxRestoreBatchBytes) {
 			res, err := liveStore.Commit(ctx, store.Edit{Author: author, Source: store.SourceCLI, Items: cur})
 			if err != nil {
 				return nil, fmt.Errorf("backup: commit restored zone %s: %w", zk.Zone, err)
@@ -459,7 +466,7 @@ func commitExistingZoneDiff(
 
 	if !equalJSON(curZone.Value.Data, backupZoneVal.Data) {
 		ei := store.EditItem{Key: zk, Base: curZone.Version, Value: backupZoneVal}
-		groups = append(groups, editGroup{items: []store.EditItem{ei}, size: estimateEditItemSize(ei)})
+		groups = append(groups, editGroup{items: []store.EditItem{ei}, size: estimateEditItemSize(ei, curZone.Value)})
 	}
 
 	namesSet := make(map[dns.Name]struct{})
@@ -487,12 +494,14 @@ func commitExistingZoneDiff(
 				continue
 			}
 			var base store.Version
+			var prev store.Value
 			if exists {
 				base = cur.Version
+				prev = cur.Value
 			}
 			ei := editItemForBackupRRset(rr, base)
 			grp.items = append(grp.items, ei)
-			grp.size += estimateEditItemSize(ei)
+			grp.size += estimateEditItemSize(ei, prev)
 		}
 		// Then collect deletes for this name.
 		for _, cur := range curSets {
@@ -504,7 +513,7 @@ func commitExistingZoneDiff(
 			}
 			ei := store.EditItem{Key: cur.Key, Base: cur.Version}
 			grp.items = append(grp.items, ei)
-			grp.size += estimateEditItemSize(ei)
+			grp.size += estimateEditItemSize(ei, cur.Value)
 		}
 		if len(grp.items) > 0 {
 			groups = append(groups, grp)

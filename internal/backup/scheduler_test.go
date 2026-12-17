@@ -168,12 +168,12 @@ func TestSchedulerDailyJitterRetryMetricsAndRace(t *testing.T) {
 	}
 	foundS3Warn := false
 	for _, w := range statusFail.Warnings {
-		if w.Code == "backup_s3_failed" {
+		if w.Code == "backup_failed" && strings.Contains(w.Detail, "S3") {
 			foundS3Warn = true
 		}
 	}
 	if !foundS3Warn {
-		t.Fatalf("expected backup_s3_failed warning, got %+v", statusFail.Warnings)
+		t.Fatalf("expected backup_failed warning with S3 detail, got %+v", statusFail.Warnings)
 	}
 
 	// 3. Second retry wait: 2m (exponential backoff!). S3 PUT #3 succeeds!
@@ -385,7 +385,7 @@ func TestSchedulerErrorsLocalFailureAndRealTimer(t *testing.T) {
 		t.Fatal("Create on closed store succeeded")
 	}
 	status := schedFail.Status()
-	if status.Local.Failures != 1 || len(status.Warnings) != 1 || status.Warnings[0].Code != "backup_local_failed" {
+	if status.Local.Failures != 1 || len(status.Warnings) != 1 || status.Warnings[0].Code != "backup_failed" || !strings.Contains(status.Warnings[0].Detail, "local") {
 		t.Fatalf("unexpected local-fail status: %+v", status)
 	}
 	if entries, err := schedFail.List(context.Background()); err != nil || len(entries) != 0 {
@@ -440,5 +440,110 @@ func TestSchedulerErrorsLocalFailureAndRealTimer(t *testing.T) {
 	next := schedAbort.nextScheduledTime(afterSched)
 	if next.Day() != 18 || next.Hour() != 3 {
 		t.Fatalf("nextScheduledTime(04:00) = %v, want Dec 18 03:xx UTC", next)
+	}
+}
+
+func TestSchedulerMidnightRollover(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, dataDir, _ := newPopulatedStore(t)
+	keyHex := hex.EncodeToString(testKey(t, 0x45))
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 17, 23, 40, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	// Fixed +20m jitter on 23:50 UTC pushes each run across midnight to 00:10 UTC the next day.
+	waitCh := make(chan time.Duration, 16)
+	fireCh := make(chan time.Time, 16)
+	sched, err := NewScheduler(Options{
+		Store:      st,
+		DataDir:    dataDir,
+		ServerName: "ns1",
+		Config: config.Backup{
+			Key:      config.NewSecret(keyHex),
+			Schedule: config.ClockTime{Hour: 23, Minute: 50},
+			Local:    config.BackupLocal{Keep: 7},
+		},
+		Now:       nowFn,
+		MaxJitter: 30 * time.Minute,
+		JitterFn:  func(time.Duration) time.Duration { return 20 * time.Minute },
+		After: func(d time.Duration) <-chan time.Time {
+			waitCh <- d
+			return fireCh
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sched.Run(ctx)
+	}()
+
+	advanceAndFire := func(wantDelay time.Duration, wantNextRun time.Time) {
+		t.Helper()
+		select {
+		case d := <-waitCh:
+			if d != wantDelay {
+				t.Fatalf("scheduler waited %v, want %v", d, wantDelay)
+			}
+			if gotNext := sched.Status().NextRun; !gotNext.Equal(wantNextRun) {
+				t.Fatalf("NextRun = %v, want %v", gotNext, wantNextRun)
+			}
+			clockMu.Lock()
+			curTime = curTime.Add(d)
+			ts := curTime
+			clockMu.Unlock()
+			fireCh <- ts
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for scheduler timer")
+		}
+	}
+
+	// Day 1 nominal slot: 2026-12-17 23:50 UTC + 20m = 2026-12-18 00:10 UTC (30m from 23:40).
+	advanceAndFire(30*time.Minute, time.Date(2026, 12, 18, 0, 10, 0, 0, time.UTC))
+
+	// Day 2 nominal slot: 2026-12-18 23:50 UTC + 20m = 2026-12-19 00:10 UTC (24h later, NOT 48h / Dec 20!).
+	advanceAndFire(24*time.Hour, time.Date(2026, 12, 19, 0, 10, 0, 0, time.UTC))
+
+	// Day 3 nominal slot: 2026-12-19 23:50 UTC + 20m = 2026-12-20 00:10 UTC (24h later).
+	select {
+	case d := <-waitCh:
+		if d != 24*time.Hour {
+			t.Fatalf("Day 3 wait = %v, want 24h", d)
+		}
+		wantDay3 := time.Date(2026, 12, 20, 0, 10, 0, 0, time.UTC)
+		if gotNext := sched.Status().NextRun; !gotNext.Equal(wantDay3) {
+			t.Fatalf("Day 3 NextRun = %v, want %v", gotNext, wantDay3)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Day 3 timer")
+	}
+
+	cancel()
+	<-done
+
+	// Also verify direct slot helper when day 2 has 0m jitter (runs 23h40m later on Dec 18 23:50 UTC,
+	// and day 3 advances cleanly to Dec 19 23:50 UTC without firing twice on Dec 18).
+	sched.jitterFn = func(time.Duration) time.Duration { return 0 }
+	day1Base := time.Date(2026, 12, 17, 23, 50, 0, 0, time.UTC)
+	day1Run := time.Date(2026, 12, 18, 0, 10, 0, 0, time.UTC)
+	day2Run, day2Base := sched.nextScheduledSlotAfter(day1Run, day1Base)
+	wantDay2 := time.Date(2026, 12, 18, 23, 50, 0, 0, time.UTC)
+	if !day2Run.Equal(wantDay2) || !day2Base.Equal(wantDay2) {
+		t.Fatalf("zero-jitter day2 = (%v, %v), want (%v, %v)", day2Run, day2Base, wantDay2, wantDay2)
+	}
+	day3Run, day3Base := sched.nextScheduledSlotAfter(day2Run, day2Base)
+	wantDay3 := time.Date(2026, 12, 19, 23, 50, 0, 0, time.UTC)
+	if !day3Run.Equal(wantDay3) || !day3Base.Equal(wantDay3) {
+		t.Fatalf("zero-jitter day3 = (%v, %v), want (%v, %v)", day3Run, day3Base, wantDay3, wantDay3)
 	}
 }

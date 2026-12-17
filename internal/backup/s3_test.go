@@ -367,13 +367,23 @@ func TestS3ClientDefaultsAndErrors(t *testing.T) {
 	if _, err := NewS3Client(config.BackupS3{Endpoint: "http://127.0.0.1:9000", Bucket: "bkt"}, "ns1", nil, nil); !errors.Is(err, ErrS3NotConfigured) {
 		t.Fatalf("missing creds err = %v", err)
 	}
-	if _, err := NewS3Client(config.BackupS3{
-		Endpoint:  "ftp://127.0.0.1:9000",
-		Bucket:    "bkt",
-		AccessKey: config.NewSecret("ak"),
-		SecretKey: config.NewSecret("sk"),
-	}, "ns1", nil, nil); !errors.Is(err, ErrS3NotConfigured) {
-		t.Fatalf("bad scheme err = %v", err)
+	for _, badEndpoint := range []string{
+		"ftp://127.0.0.1:9000",
+		"https://user:pass@127.0.0.1:9000",
+		"https://user@127.0.0.1:9000",
+		"https://127.0.0.1:9000?foo=bar",
+		"https://127.0.0.1:9000?",
+		"https://127.0.0.1:9000#fragment",
+		"https://127.0.0.1:9000#",
+	} {
+		if _, err := NewS3Client(config.BackupS3{
+			Endpoint:  badEndpoint,
+			Bucket:    "bkt",
+			AccessKey: config.NewSecret("ak"),
+			SecretKey: config.NewSecret("sk"),
+		}, "ns1", nil, nil); !errors.Is(err, ErrS3NotConfigured) {
+			t.Fatalf("endpoint %q err = %v, want ErrS3NotConfigured", badEndpoint, err)
+		}
 	}
 
 	// Oversized GetObject is rejected with ErrPayloadTooLarge.

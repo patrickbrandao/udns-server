@@ -11,8 +11,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
@@ -416,7 +418,7 @@ func TestFormatEdgeCases(t *testing.T) {
 		t.Fatalf("CreateBytes(nil key) = %v", err)
 	}
 
-	// Long server name (>255) is safely capped by sealBackup.
+	// Long server name (>255) is safely capped by sealBackup, including multibyte UTF-8 strings.
 	longName := string(bytes.Repeat([]byte("a"), 300))
 	data, hdr, err := CreateBytes(ctx, st, longName, key, time.Time{})
 	if err != nil {
@@ -427,6 +429,37 @@ func TestFormatEdgeCases(t *testing.T) {
 	}
 	if _, err := VerifyBytes(data, key); err != nil {
 		t.Fatalf("VerifyBytes(longName): %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		input   string
+		wantLen int
+	}{
+		{"2byte_even_boundary", strings.Repeat("é", 130), 254},
+		{"2byte_exact_boundary", "a" + strings.Repeat("é", 128), 255},
+		{"3byte_cjk", "ab" + strings.Repeat("中", 90), 254},
+		{"4byte_emoji", strings.Repeat("🚀", 64), 252},
+	} {
+		t.Run("multibyte_"+tc.name, func(t *testing.T) {
+			mbData, mbHdr, err := CreateBytes(ctx, st, tc.input, key, time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC))
+			if err != nil {
+				t.Fatalf("CreateBytes(%s): %v", tc.name, err)
+			}
+			if !utf8.ValidString(mbHdr.ServerName) {
+				t.Fatalf("ServerName is not valid UTF-8: %x", []byte(mbHdr.ServerName))
+			}
+			if len(mbHdr.ServerName) != tc.wantLen {
+				t.Fatalf("ServerName len = %d, want %d", len(mbHdr.ServerName), tc.wantLen)
+			}
+			info, err := VerifyBytes(mbData, key)
+			if err != nil {
+				t.Fatalf("VerifyBytes(%s): %v", tc.name, err)
+			}
+			if info.ServerName != mbHdr.ServerName {
+				t.Fatalf("verified ServerName = %q, want %q", info.ServerName, mbHdr.ServerName)
+			}
+		})
 	}
 
 	// encodeHeader validation errors.
