@@ -300,7 +300,13 @@ func (s *server) serveAPI(ctx context.Context, name, address string, t *tls.Conf
 		Failed: func(err error) { s.failures <- serviceFailure{strings.ToUpper(name) + " service", err} },
 	})
 	s.services = append(s.services, service{name, srv, ln.Addr().String()})
-	s.listeners = append(s.listeners, listener{strings.ToUpper(name) + " service", srv.Shutdown})
+	s.listeners = append(s.listeners, listener{strings.ToUpper(name) + " service", func(stopCtx context.Context) error {
+		err := srv.Shutdown(stopCtx)
+		if s.api != nil {
+			s.api.FlushAccess(stopCtx)
+		}
+		return err
+	}})
 	return nil
 }
 

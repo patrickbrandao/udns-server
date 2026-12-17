@@ -1874,6 +1874,106 @@ func TestLocalStatusWaitingAndStaleSocket(t *testing.T) {
 	}
 }
 
+// TestServeAccessLogFlushOnShutdownAndCLIDebugImmediate verifies that:
+//  1. Toggling debug on/off via the local CLI socket invalidates the API debug switch cache immediately
+//     (without waiting for the 1s TTL) via onSwitchChange -> API.NotifySwitch.
+//  2. SIGTERM drains pending batched access_log entries via API.FlushAccess before closing the database.
+func TestServeAccessLogFlushOnShutdownAndCLIDebugImmediate(t *testing.T) {
+	dir := shortDir(t)
+	seedZone(t, dir)
+	logDir := filepath.Join(dir, "logs")
+
+	e := newTestEnv(t, map[string]string{
+		"UDNS_DATA_DIR":       dir,
+		"UDNS_LOG_SERVICE":    "stdout",
+		"UDNS_LOG_DEBUG":      "file",
+		"UDNS_LOG_FILE_DIR":   logDir,
+		"UDNS_ADMIN_USERNAME": "alice",
+		"UDNS_ADMIN_PASSWORD": adminPassword,
+		"UDNS_HTTP_LISTEN":    anyPort,
+	})
+	_, done := startServe(t, e)
+	started := waitRecord(t, e.stdout.String, "started")
+	httpAddr, _ := started["http"].(string)
+
+	client := &apiClient{t: t, base: "http://" + httpAddr, client: http.DefaultClient}
+	if st := client.signIn("alice", adminPassword, nil); st != http.StatusOK {
+		t.Fatalf("sign in: %d", st)
+	}
+	if st, body := client.do(http.MethodPut, "/me/password", map[string]string{
+		"current_password": adminPassword,
+		"new_password":     "staple battery horse correct",
+	}, nil); st != http.StatusOK {
+		t.Fatalf("change password: %d %v", st, body)
+	}
+
+	// 1. Prime the API debug cache with debug=OFF, then immediately toggle debug ON via CLI and issue a request.
+	if st, body := client.do(http.MethodGet, "/me", nil, nil); st != http.StatusOK {
+		t.Fatalf("GET /me before cli debug on: %d %v", st, body)
+	}
+	cli := newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir})
+	if code := cli.run("debug", "on", "--hours", "1", "--json"); code != exitOK {
+		t.Fatalf("cli debug on: code=%d stdout=%s stderr=%s", code, cli.stdout.String(), cli.stderr.String())
+	}
+	if st, body := client.do(http.MethodPost, "/zones", map[string]any{
+		"names":       []string{"cli-dbg-on.example"},
+		"nameservers": []string{"ns1.example.net."},
+		"contact":     "hostmaster.example.net.",
+	}, nil); st != http.StatusCreated {
+		t.Fatalf("POST /zones after cli debug on: %d %v", st, body)
+	}
+	waitFileContains(t, filepath.Join(logDir, "debug.log"), "cli-dbg-on.example")
+
+	// 2. Immediately toggle debug OFF via CLI and issue a distinctive zone creation that MUST NOT be debug-logged.
+	cli = newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir})
+	if code := cli.run("debug", "off"); code != exitOK {
+		t.Fatalf("cli debug off: code=%d stderr=%s", code, cli.stderr.String())
+	}
+	if st, body := client.do(http.MethodPost, "/zones", map[string]any{
+		"names":       []string{"cli-dbg-off.example"},
+		"nameservers": []string{"ns1.example.net."},
+		"contact":     "hostmaster.example.net.",
+	}, nil); st != http.StatusCreated {
+		t.Fatalf("POST /zones after cli debug off: %d %v", st, body)
+	}
+
+	// 3. Issue final requests and immediately send SIGTERM (well before the 25ms batch flush timer)
+	// without calling GET /access-log; shutdown must flush them before closing the database.
+	if st, body := client.do(http.MethodGet, "/status", nil, nil); st != http.StatusOK {
+		t.Fatalf("GET /status before shutdown: %d %v", st, body)
+	}
+	if st, body := client.do(http.MethodGet, "/servers", nil, nil); st != http.StatusOK {
+		t.Fatalf("GET /servers before shutdown: %d %v", st, body)
+	}
+	stopServe(t, e, done)
+
+	// Verify debug.log did not record the post-CLI-off request.
+	dlog, err := os.ReadFile(filepath.Join(logDir, "debug.log"))
+	must(t, err)
+	if strings.Contains(string(dlog), "cli-dbg-off.example") {
+		t.Errorf("debug.log recorded API request immediately after CLI debug off:\n%s", string(dlog))
+	}
+
+	// Re-open the database offline and verify the last requests before SIGTERM are persisted in access_log.
+	db, err := store.Open(t.Context(), dir)
+	must(t, err)
+	defer func() { _ = db.Close() }()
+	page, err := db.ListAccess(t.Context(), store.AccessFilter{Limit: 50})
+	must(t, err)
+	var sawStatus, sawServers bool
+	for _, entry := range page.Items {
+		if entry.Route == "/status" && entry.Status == http.StatusOK {
+			sawStatus = true
+		}
+		if entry.Route == "/servers" && entry.Status == http.StatusOK {
+			sawServers = true
+		}
+	}
+	if !sawStatus || !sawServers {
+		t.Fatalf("pending access_log entries lost on shutdown: sawStatus=%t sawServers=%t items=%+v", sawStatus, sawServers, page.Items)
+	}
+}
+
 // Compile-time check that unused imports stay clean and types match.
 var _ = netip.Addr{}
 var _ = dns.TypeA

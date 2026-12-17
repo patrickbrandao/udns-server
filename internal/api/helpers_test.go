@@ -64,11 +64,13 @@ type failingStore struct {
 	onPreview func()
 	// onDetails is the same for SetDetails, right before the sets are read. Only one request uses it.
 	onDetails func()
+	// onAccessBatch, when not nil, is called on every RecordAccessBatch invocation before writing.
+	onAccessBatch func([]store.AccessEntry)
 	// histories and batches count the calls of History, and the batches that came.
 	histories, batches int
 	// reads counts the calls that a request on a zone makes; commits counts writes to the database;
-	// getSwitches counts GetSwitch calls.
-	reads, commits, getSwitches atomic.Int64
+	// getSwitches counts GetSwitch calls; accessBatches counts RecordAccessBatch calls.
+	reads, commits, getSwitches, accessBatches atomic.Int64
 }
 
 func (s *failingStore) calls() int { return int(s.reads.Load()) }
@@ -259,6 +261,21 @@ func (s *failingStore) RecordAccess(ctx context.Context, entry store.AccessEntry
 	return s.Store.RecordAccess(ctx, entry)
 }
 
+func (s *failingStore) RecordAccessBatch(ctx context.Context, entries []store.AccessEntry) error {
+	s.accessBatches.Add(1)
+	s.mu.Lock()
+	err := s.failAccess
+	hook := s.onAccessBatch
+	s.mu.Unlock()
+	if hook != nil {
+		hook(entries)
+	}
+	if err != nil {
+		return err
+	}
+	return s.Store.RecordAccessBatch(ctx, entries)
+}
+
 func (s *failingStore) RecordAudit(ctx context.Context, entry store.AuditEntry) (store.AuditEntry, error) {
 	s.mu.Lock()
 	err := s.failAud
@@ -331,6 +348,7 @@ func newTester(t testing.TB) *tester {
 	x.now = func() time.Time { return x.clock }
 	x.onSwitchTurn = s.wait
 	t.Cleanup(func() {
+		x.FlushAccess(context.Background())
 		manager.Close()
 		if err := x.signer.Shutdown(context.Background()); err != nil {
 			t.Error(err)

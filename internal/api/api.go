@@ -49,6 +49,7 @@ type Store interface {
 	RecordAudit(ctx context.Context, entry store.AuditEntry) (store.AuditEntry, error)
 	ListAudit(ctx context.Context, filter store.AuditFilter) (store.AuditPage, error)
 	RecordAccess(ctx context.Context, entry store.AccessEntry) (store.AccessEntry, error)
+	RecordAccessBatch(ctx context.Context, entries []store.AccessEntry) error
 	ListAccess(ctx context.Context, filter store.AccessFilter) (store.AccessPage, error)
 	GetSwitch(ctx context.Context, name store.SwitchName) (store.SwitchState, error)
 	SetSwitch(ctx context.Context, name store.SwitchName, expectedVersion uint64, enabled bool, until *time.Time) (store.SwitchState, error)
@@ -122,12 +123,19 @@ type API struct {
 	// switchMu serializes writes to local operational switches (query_log, debug) so permissions are
 	// re-checked in the write turn before persisting (specs/010).
 	switchMu sync.Mutex
+	// access buffers access_log records for asynchronous batched writes via Store.RecordAccessBatch.
+	access accessLogState
+	// debugMu serializes cache refreshes/updates for the local debug switch; hot-path reads use debugCache lock-free.
+	debugMu    sync.Mutex
+	debugCache atomic.Pointer[debugCacheEntry]
 
 	counts counts
 
 	now          func() time.Time // replaced by the tests for rate limits and stale challenges
 	switchNow    func() time.Time // wall clock aligned with store.Store for switch expirations
 	onSwitchTurn func()           // test hook invoked inside switchMu right before the write-turn permission check
+	accessCap    int              // optional access queue capacity override for tests
+	accessDelay  time.Duration    // optional access batch flush delay override for tests
 }
 
 // New returns an API.

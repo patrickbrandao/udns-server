@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
@@ -593,13 +595,14 @@ func TestAuditAndAccessLogs(t *testing.T) {
 		}
 	}
 
-	// Failure in RecordAccess or RecordAudit MUST NOT break HTTP responses.
+	// Failure in RecordAccessBatch or RecordAudit MUST NOT break HTTP responses.
 	x.store.mu.Lock()
 	x.store.failAccess = store.ErrIO
 	x.store.failAud = store.ErrIO
 	x.store.mu.Unlock()
 	x.do(call{method: get, path: "/me", session: admin}).want(200, "")
 	x.do(call{method: put, path: "/debug", session: admin, ifMatch: "1", body: object{"enabled": false, "hours": nil}}).want(200, "")
+	x.FlushAccess(t.Context())
 	x.store.mu.Lock()
 	x.store.failAccess = nil
 	x.store.failAud = nil
@@ -790,17 +793,17 @@ func TestQuietBurstSkipsDebugSwitchLookup(t *testing.T) {
 		x.Logger = origLogger
 	})
 
-	// 404 flood from one IP with fixed clock: 20 allowed + 1 first refused = 21 non-quiet, 4 quiet.
+	fixedNow := time.Now().UTC().Truncate(time.Second)
+	x.switchNow = func() time.Time { return fixedNow }
+
+	// 1. With debug OFF, the cache ensures a 404 flood + 429 flood within 1s performs at most 1 GetSwitch total.
 	x.store.getSwitches.Store(0)
 	for range requestsPerSecond + 5 {
 		x.exchange(call{method: get, path: "/does-not-exist", remote: "192.0.2.77:1234"}).want(404, "route_not_found")
 	}
-	if got := x.store.getSwitches.Load(); got != requestsPerSecond+1 {
-		t.Errorf("404 burst GetSwitch calls: got %d, want %d", got, requestsPerSecond+1)
+	if got := x.store.getSwitches.Load(); got != 1 {
+		t.Errorf("404 burst GetSwitch calls: got %d, want 1", got)
 	}
-
-	// 429 flood from another IP with fixed clock: 20 allowed + 1 first 429 = 21 non-quiet, 4 quiet 429s.
-	x.store.getSwitches.Store(0)
 	for i := range requestsPerSecond + 5 {
 		ans := x.exchange(call{method: get, path: "/openapi.json", remote: "192.0.2.78:1234"})
 		if i < requestsPerSecond {
@@ -809,7 +812,381 @@ func TestQuietBurstSkipsDebugSwitchLookup(t *testing.T) {
 			ans.want(429, "rate_limited")
 		}
 	}
-	if got := x.store.getSwitches.Load(); got != requestsPerSecond+1 {
-		t.Errorf("429 burst GetSwitch calls: got %d, want %d", got, requestsPerSecond+1)
+	if got := x.store.getSwitches.Load(); got != 1 {
+		t.Errorf("429 burst GetSwitch calls: got %d, want 1", got)
+	}
+
+	// 2. With debug ON via NotifySwitch, quiet requests in 404 and 429 floods still skip recordDebug
+	// (20 allowed + 1 first refused = 21 logged per burst; 4 quiet requests emit 0 debug entries) and 0 GetSwitch calls.
+	until := fixedNow.Add(time.Hour)
+	x.NotifySwitch(store.SwitchDebug, store.SwitchState{Name: store.SwitchDebug, Enabled: true, Until: &until, Version: 1})
+	x.store.getSwitches.Store(0)
+	for range requestsPerSecond + 5 {
+		x.exchange(call{method: get, path: "/does-not-exist", remote: "192.0.2.79:1234"}).want(404, "route_not_found")
+	}
+	for i := range requestsPerSecond + 5 {
+		ans := x.exchange(call{method: get, path: "/openapi.json", remote: "192.0.2.80:1234"})
+		if i < requestsPerSecond {
+			ans.want(200, "")
+		} else {
+			ans.want(429, "rate_limited")
+		}
+	}
+	if got := x.store.getSwitches.Load(); got != 0 {
+		t.Errorf("cached debug ON GetSwitch calls: got %d, want 0", got)
+	}
+	if err := dbgLogger.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var reqCount, resCount int
+	for line := range strings.Lines(debugBuf.String()) {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil || rec["type"] != "debug" || rec["protocol"] != "api" {
+			continue
+		}
+		switch rec["direction"] {
+		case "request":
+			reqCount++
+		case "response":
+			resCount++
+		}
+	}
+	want := 2 * (requestsPerSecond + 1)
+	if reqCount != want || resCount != want {
+		t.Errorf("quiet burst debug counts: req=%d res=%d, want %d each", reqCount, resCount, want)
+	}
+}
+
+func TestAccessLogAsyncBatchAndFlush(t *testing.T) {
+	t.Run("batches writes and flushes on GET /access-log", func(t *testing.T) {
+		x := newTester(t)
+		admin := x.signedIn("admin", true, false)
+		x.FlushAccess(t.Context())
+		x.store.accessBatches.Store(0)
+
+		// Long delay ensures requests accumulate in one batch until GET /access-log calls FlushAccess.
+		x.accessDelay = 30 * time.Second
+		const n = 15
+		for range n {
+			x.do(call{method: get, path: "/me", session: admin}).want(200, "")
+		}
+		// GET /access-log must flush all 15 queued entries synchronously before querying SQLite.
+		page := x.do(call{method: get, path: "/access-log?limit=50", session: admin}).want(200, "")
+		if batches := x.store.accessBatches.Load(); batches != 1 {
+			t.Errorf("RecordAccessBatch calls before GET /access-log = %d, want 1", batches)
+		}
+		var meCount int
+		for _, item := range page.items() {
+			if item["route"] == "/me" && item["account"] == "admin" && item["status"] == float64(200) {
+				meCount++
+			}
+		}
+		if meCount != n {
+			t.Fatalf("GET /access-log returned %d /me entries, want %d", meCount, n)
+		}
+	})
+
+	t.Run("full batch wakes worker before flush delay", func(t *testing.T) {
+		x := newTester(t)
+		x.FlushAccess(t.Context())
+		x.store.accessBatches.Store(0)
+		x.accessDelay = 30 * time.Second
+
+		flushed := make(chan int, 4)
+		x.store.mu.Lock()
+		x.store.onAccessBatch = func(entries []store.AccessEntry) {
+			flushed <- len(entries)
+		}
+		x.store.mu.Unlock()
+
+		for i := range accessBatchMax {
+			x.enqueueAccess(store.AccessEntry{
+				Time:   time.Now().UTC(),
+				IP:     "192.0.2.10",
+				Method: "GET",
+				Route:  fmt.Sprintf("/batch-%d", i),
+				Status: 200,
+			})
+		}
+		select {
+		case got := <-flushed:
+			if got != accessBatchMax {
+				t.Fatalf("batch size = %d, want %d", got, accessBatchMax)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not wake immediately on full batch")
+		}
+		x.FlushAccess(t.Context())
+	})
+
+	t.Run("full queue drops without blocking HTTP and FlushAccess honors ctx", func(t *testing.T) {
+		x := newTester(t)
+		x.accessCap = 4
+		x.accessDelay = time.Millisecond
+
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var once sync.Once
+		x.store.mu.Lock()
+		x.store.onAccessBatch = func(_ []store.AccessEntry) {
+			once.Do(func() {
+				entered <- struct{}{}
+				<-release
+			})
+		}
+		x.store.mu.Unlock()
+
+		// First request starts the worker and blocks inside RecordAccessBatch.
+		x.do(call{method: get, path: "/openapi.json", remote: "192.0.2.1:1234"}).want(200, "")
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("access worker did not enter RecordAccessBatch")
+		}
+
+		// Queue capacity is 4; sending 10 more requests must never block or fail HTTP.
+		for i := range 10 {
+			x.do(call{method: get, path: "/openapi.json", remote: fmt.Sprintf("192.0.2.%d:1234", i+20)}).want(200, "")
+		}
+
+		// FlushAccess must return promptly when ctx is canceled while a batch is in flight.
+		shortCtx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+		defer cancel()
+		x.FlushAccess(shortCtx)
+
+		// Also verify already-canceled context returns immediately.
+		canceledCtx, cancelNow := context.WithCancel(t.Context())
+		cancelNow()
+		x.FlushAccess(canceledCtx)
+
+		x.access.mu.Lock()
+		dropped := x.access.dropped
+		x.access.mu.Unlock()
+		if dropped == 0 {
+			t.Fatal("expected dropped access entries when queue was full")
+		}
+
+		close(release)
+		x.FlushAccess(t.Context())
+
+		x.access.mu.Lock()
+		waitersLeft := len(x.access.waiters)
+		x.access.mu.Unlock()
+		if waitersLeft != 0 {
+			t.Errorf("leaked flush waiters after ctx cancel: %d", waitersLeft)
+		}
+		if !strings.Contains(x.logged(), "access log queue full, dropping entry") {
+			t.Errorf("expected queue-full warning in log")
+		}
+	})
+
+	t.Run("RecordAccessBatch error never fails HTTP or hangs FlushAccess", func(t *testing.T) {
+		x := newTester(t)
+		admin := x.signedIn("admin", true, false)
+		x.FlushAccess(t.Context())
+
+		x.store.mu.Lock()
+		x.store.failAccess = store.ErrIO
+		x.store.mu.Unlock()
+		for range 3 {
+			x.do(call{method: get, path: "/me", session: admin}).want(200, "")
+		}
+		x.FlushAccess(t.Context())
+
+		x.store.mu.Lock()
+		x.store.failAccess = nil
+		x.store.mu.Unlock()
+		x.do(call{method: get, path: "/status", session: admin}).want(200, "")
+		page := x.do(call{method: get, path: "/access-log?limit=10", session: admin}).want(200, "")
+		var sawStatus bool
+		for _, item := range page.items() {
+			if item["route"] == "/status" {
+				sawStatus = true
+			}
+		}
+		if !sawStatus {
+			t.Fatalf("expected /status entry persisted after recovery, got %s", page.raw)
+		}
+	})
+
+	t.Run("bare API struct self-terminates worker without Close or FlushAccess", func(t *testing.T) {
+		db, err := store.Open(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+
+		bare := &API{Options: Options{Store: db}, accessDelay: 5 * time.Millisecond}
+		bare.enqueueAccess(store.AccessEntry{Time: time.Now().UTC(), IP: "192.0.2.5", Method: "GET", Route: "/bare", Status: 200})
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			bare.access.mu.Lock()
+			running := bare.access.running
+			flushed := bare.access.flushed
+			buf := bare.access.ring.buf
+			bare.access.mu.Unlock()
+			if !running && flushed == 1 && buf == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		bare.access.mu.Lock()
+		running := bare.access.running
+		flushed := bare.access.flushed
+		bare.access.mu.Unlock()
+		if running || flushed != 1 {
+			t.Fatalf("bare API worker did not self-terminate: running=%t flushed=%d", running, flushed)
+		}
+		page, err := db.ListAccess(t.Context(), store.AccessFilter{Limit: 10})
+		if err != nil || len(page.Items) != 1 || page.Items[0].Route != "/bare" {
+			t.Fatalf("ListAccess on bare API = (%+v, %v)", page.Items, err)
+		}
+	})
+
+	t.Run("concurrent requests and FlushAccess under race detector", func(t *testing.T) {
+		x := newTester(t)
+		admin := x.signedIn("admin", true, false)
+		x.FlushAccess(t.Context())
+		x.accessDelay = 2 * time.Millisecond
+
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Go(func() {
+				ip := fmt.Sprintf("192.0.2.%d:1234", 100+i)
+				for range 5 {
+					req := (&call{method: get, path: "/openapi.json", remote: ip}).request(t)
+					status, _ := x.serveRaw(req)
+					if status != http.StatusOK {
+						t.Errorf("status = %d, want 200", status)
+					}
+					x.FlushAccess(t.Context())
+				}
+			})
+		}
+		wg.Wait()
+		page := x.do(call{method: get, path: "/access-log?limit=100", session: admin}).want(200, "")
+		var openAPICount int
+		for _, item := range page.items() {
+			if item["route"] == "/openapi.json" {
+				openAPICount++
+			}
+		}
+		if openAPICount != 40 {
+			t.Fatalf("concurrent /openapi.json access entries = %d, want 40", openAPICount)
+		}
+	})
+}
+
+func TestDebugSwitchCacheAndInvalidation(t *testing.T) {
+	x := newTester(t)
+	admin := x.signedIn("admin", true, false)
+	debugBuf := &syncBuffer{}
+	dbgLogger, err := ulog.New(ulog.Options{
+		Server:  "ns1",
+		Level:   ulog.LevelDebug,
+		Service: []ulog.Destination{ulog.DestStdout},
+		Debug:   []ulog.Destination{ulog.DestStdout},
+		Stdout:  debugBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLogger := x.Logger
+	x.Logger = dbgLogger
+	t.Cleanup(func() {
+		_ = dbgLogger.Shutdown(context.Background())
+		x.Logger = origLogger
+	})
+
+	var clockMu sync.Mutex
+	curNow := time.Now().UTC().Truncate(time.Second)
+	x.switchNow = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curNow = curNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	// 1. Multiple requests within 1s TTL trigger only 1 GetSwitch call.
+	x.store.getSwitches.Store(0)
+	for range 5 {
+		x.do(call{method: get, path: "/me", session: admin}).want(200, "")
+		advance(100 * time.Millisecond)
+	}
+	if got := x.store.getSwitches.Load(); got != 1 {
+		t.Fatalf("GetSwitch within TTL = %d, want 1", got)
+	}
+
+	// 2. Advancing past 1s TTL refreshes from SQLite once.
+	advance(time.Second)
+	for range 3 {
+		x.do(call{method: get, path: "/me", session: admin}).want(200, "")
+	}
+	if got := x.store.getSwitches.Load(); got != 2 {
+		t.Fatalf("GetSwitch after TTL expiry = %d, want 2", got)
+	}
+
+	// 3. PUT /debug updates cache immediately with zero extra GetSwitch calls.
+	x.store.getSwitches.Store(0)
+	x.do(call{method: put, path: "/debug", session: admin, ifMatch: "0", body: object{"enabled": true, "hours": 1}}).want(200, "")
+	x.do(call{method: get, path: "/tokens", session: admin}).want(200, "")
+	if got := x.store.getSwitches.Load(); got != 0 {
+		t.Errorf("GetSwitch after PUT /debug on = %d, want 0", got)
+	}
+
+	// Turn OFF via PUT /debug: takes effect immediately without extra GetSwitch.
+	x.do(call{method: put, path: "/debug", session: admin, ifMatch: "1", body: object{"enabled": false, "hours": nil}}).want(200, "")
+	x.do(call{method: get, path: "/zones", session: admin}).want(200, "")
+	if got := x.store.getSwitches.Load(); got != 0 {
+		t.Errorf("GetSwitch after PUT /debug off = %d, want 0", got)
+	}
+
+	// 4. NotifySwitch (CLI path) takes effect immediately, ignores non-debug switches and stale versions,
+	// and honors real-time Until expiration even before the 1s cache TTL expires.
+	clockMu.Lock()
+	shortUntil := curNow.Add(300 * time.Millisecond)
+	clockMu.Unlock()
+	x.NotifySwitch(store.SwitchQueryLog, store.SwitchState{Name: store.SwitchQueryLog, Enabled: true, Until: &shortUntil, Version: 99})
+	x.NotifySwitch(store.SwitchDebug, store.SwitchState{Name: store.SwitchDebug, Enabled: true, Until: &shortUntil, Version: 10})
+	// Stale version (9 < 10) must be ignored.
+	x.NotifySwitch(store.SwitchDebug, store.SwitchState{Name: store.SwitchDebug, Enabled: false, Version: 9})
+	x.do(call{method: get, path: "/servers", session: admin}).want(200, "")
+
+	// Advance 400ms (past shortUntil=300ms, still inside 1s TTL): debug must immediately turn off without GetSwitch.
+	advance(400 * time.Millisecond)
+	x.do(call{method: get, path: "/audit", session: admin}).want(200, "")
+	if got := x.store.getSwitches.Load(); got != 0 {
+		t.Errorf("GetSwitch during NotifySwitch + real-time expiry = %d, want 0", got)
+	}
+
+	if err := dbgLogger.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var loggedRoutes []string
+	for line := range strings.Lines(debugBuf.String()) {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) != nil || rec["type"] != "debug" || rec["protocol"] != "api" || rec["direction"] != "request" {
+			continue
+		}
+		if route, ok := rec["route"].(string); ok {
+			loggedRoutes = append(loggedRoutes, route)
+		}
+	}
+	if !slices.Contains(loggedRoutes, "/tokens") {
+		t.Errorf("expected /tokens debug-logged immediately after PUT /debug on, got %v", loggedRoutes)
+	}
+	if slices.Contains(loggedRoutes, "/zones") {
+		t.Errorf("unexpected /zones debug-logged after PUT /debug off, got %v", loggedRoutes)
+	}
+	if !slices.Contains(loggedRoutes, "/servers") {
+		t.Errorf("expected /servers debug-logged immediately after NotifySwitch on, got %v", loggedRoutes)
+	}
+	if slices.Contains(loggedRoutes, "/audit") {
+		t.Errorf("unexpected /audit debug-logged after real-time Until expiry, got %v", loggedRoutes)
 	}
 }

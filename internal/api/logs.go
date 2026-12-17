@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
@@ -16,10 +17,135 @@ import (
 )
 
 const (
-	maxSwitchHours = 72
-	maxDebugBody   = 16 << 10
-	logRecordWait  = 2 * time.Second
+	maxSwitchHours        = 72
+	maxDebugBody          = 16 << 10
+	logRecordWait         = 2 * time.Second
+	accessQueueCap        = 4096
+	accessBatchMax        = 64
+	accessFlushDelay      = 25 * time.Millisecond
+	accessDropLogInterval = 10 * time.Second
+	debugSwitchCacheTTL   = time.Second
 )
+
+type accessFlushWaiter struct {
+	target int64
+	ch     chan struct{}
+}
+
+type accessRing struct {
+	buf   []store.AccessEntry
+	head  int
+	count int
+}
+
+func (r *accessRing) push(e store.AccessEntry, limit int) bool {
+	if r.count >= limit {
+		return false
+	}
+	if r.count == len(r.buf) {
+		newCap := min(max(len(r.buf)*2, accessBatchMax), limit)
+		nb := make([]store.AccessEntry, newCap)
+		first := min(r.count, len(r.buf)-r.head)
+		copy(nb, r.buf[r.head:r.head+first])
+		if first < r.count {
+			copy(nb[first:], r.buf[:r.count-first])
+		}
+		r.buf, r.head = nb, 0
+	}
+	r.buf[(r.head+r.count)%len(r.buf)] = e
+	r.count++
+	return true
+}
+
+func (r *accessRing) popBatch(dst []store.AccessEntry, maxN int) []store.AccessEntry {
+	n := min(r.count, maxN)
+	dst = dst[:0]
+	for i := range n {
+		idx := (r.head + i) % len(r.buf)
+		dst = append(dst, r.buf[idx])
+		r.buf[idx] = store.AccessEntry{}
+	}
+	r.head = (r.head + n) % len(r.buf)
+	r.count -= n
+	if r.count == 0 {
+		r.head = 0
+	}
+	return dst
+}
+
+func (r *accessRing) reset() {
+	r.buf = nil
+	r.head = 0
+	r.count = 0
+}
+
+type accessLogState struct {
+	mu          sync.Mutex
+	ring        accessRing
+	running     bool
+	wake        chan struct{}
+	enqueued    int64
+	popped      int64
+	flushed     int64
+	waiters     []accessFlushWaiter
+	store       Store
+	logger      *ulog.Logger
+	dropped     int64
+	lastDropLog time.Time
+}
+
+func (s *accessLogState) notifyWaitersLocked() {
+	if len(s.waiters) == 0 {
+		return
+	}
+	kept := s.waiters[:0]
+	for _, w := range s.waiters {
+		if w.target <= s.flushed {
+			close(w.ch)
+			continue
+		}
+		kept = append(kept, w)
+	}
+	for i := len(kept); i < len(s.waiters); i++ {
+		s.waiters[i] = accessFlushWaiter{}
+	}
+	s.waiters = kept
+}
+
+type debugCacheEntry struct {
+	enabled  bool
+	hasUntil bool
+	until    time.Time
+	version  uint64
+	fetched  time.Time
+}
+
+func makeDebugCacheEntry(st store.SwitchState, fetched time.Time) *debugCacheEntry {
+	entry := &debugCacheEntry{
+		enabled: st.Enabled,
+		version: st.Version,
+		fetched: fetched,
+	}
+	if st.Until != nil {
+		entry.hasUntil = true
+		entry.until = st.Until.UTC()
+	}
+	return entry
+}
+
+func (c *debugCacheEntry) activeAt(now time.Time) bool {
+	if !c.enabled {
+		return false
+	}
+	return !c.hasUntil || now.Before(c.until)
+}
+
+func (a *API) wallNow() time.Time {
+	if a.switchNow != nil {
+		return a.switchNow().UTC()
+	}
+	return time.Now().UTC()
+}
 
 // switchView is the schema ServerSwitch of the contract.
 type switchView struct {
@@ -210,6 +336,7 @@ func (a *API) getSwitch(r *request, name store.SwitchName) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
+	a.NotifySwitch(name, st)
 	return reply{body: viewSwitch(st), etag: strconv.FormatUint(st.Version, 10)}, nil
 }
 
@@ -244,6 +371,7 @@ func (a *API) setSwitch(r *request, name store.SwitchName, auditAction string) (
 	if err != nil {
 		return reply{}, err
 	}
+	a.NotifySwitch(name, updated)
 	if a.OnSwitchChange != nil {
 		a.OnSwitchChange(name, updated)
 	}
@@ -404,6 +532,7 @@ func (a *API) listAccesses(r *request) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
+	a.FlushAccess(r)
 	res, err := a.Store.ListAccess(r, store.AccessFilter{
 		Account: account,
 		Cursor:  innerCursor,
@@ -477,9 +606,9 @@ func (a *API) audit(r *request, action, target, detail string) {
 	}
 }
 
-// recordAccess persists one HTTP API access record in access_log without request bodies or credentials.
-// Errors are never allowed to fail the HTTP response.
-func (a *API) recordAccess(reqCtx context.Context, r *request, status int) {
+// recordAccess queues one HTTP API access record for asynchronous batched persistence in access_log
+// without request bodies or credentials. Enqueueing never blocks or fails the HTTP response.
+func (a *API) recordAccess(r *request, status int) {
 	if a.Store == nil {
 		return
 	}
@@ -491,17 +620,215 @@ func (a *API) recordAccess(reqCtx context.Context, r *request, status int) {
 	if account == "" {
 		account = r.accessAccount
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), logRecordWait)
-	defer cancel()
-	if _, err := a.Store.RecordAccess(ctx, store.AccessEntry{
+	a.enqueueAccess(store.AccessEntry{
+		Time:    a.wallNow(),
 		Account: account,
 		IP:      ip,
 		Method:  accessMethod(r.http.Method),
 		Route:   accessRoute(r),
 		Status:  status,
-	}); err != nil && !errors.Is(err, store.ErrClosed) {
-		a.Logger.Debug("failed to record access entry", ulog.Err(err))
+	})
+}
+
+func (a *API) enqueueAccess(entry store.AccessEntry) {
+	st := a.Store
+	if st == nil {
+		return
 	}
+	logger := a.Logger
+	limit := a.accessCap
+	if limit <= 0 {
+		limit = accessQueueCap
+	}
+
+	var dropLog bool
+	var droppedTotal int64
+	var wake chan struct{}
+	var needWake bool
+
+	a.access.mu.Lock()
+	a.access.store = st
+	a.access.logger = logger
+	if !a.access.ring.push(entry, limit) {
+		a.access.dropped++
+		now := a.wallNow()
+		if a.access.lastDropLog.IsZero() || now.Sub(a.access.lastDropLog) >= accessDropLogInterval || now.Before(a.access.lastDropLog) {
+			a.access.lastDropLog = now
+			dropLog = true
+			droppedTotal = a.access.dropped
+		}
+		a.access.mu.Unlock()
+		if dropLog && logger != nil {
+			logger.Warn("access log queue full, dropping entry", ulog.Int64("dropped", droppedTotal))
+		}
+		return
+	}
+	a.access.enqueued++
+	if a.access.wake == nil {
+		a.access.wake = make(chan struct{}, 1)
+	}
+	wake = a.access.wake
+	needWake = a.access.ring.count >= accessBatchMax || len(a.access.waiters) > 0
+	if !a.access.running {
+		a.access.running = true
+		go a.runAccessWorker()
+	}
+	a.access.mu.Unlock()
+
+	if needWake {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (a *API) runAccessWorker() {
+	delay := a.accessDelay
+	if delay <= 0 {
+		delay = accessFlushDelay
+	}
+	batch := make([]store.AccessEntry, 0, accessBatchMax)
+	for {
+		a.access.mu.Lock()
+		n := a.access.ring.count
+		flushing := len(a.access.waiters) > 0
+		if n == 0 {
+			a.access.running = false
+			a.access.ring.reset()
+			a.access.notifyWaitersLocked()
+			a.access.mu.Unlock()
+			return
+		}
+		wake := a.access.wake
+		a.access.mu.Unlock()
+
+		if n < accessBatchMax && !flushing {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-wake:
+				timer.Stop()
+			}
+		}
+
+		a.access.mu.Lock()
+		if a.access.ring.count == 0 {
+			a.access.running = false
+			a.access.ring.reset()
+			a.access.notifyWaitersLocked()
+			a.access.mu.Unlock()
+			return
+		}
+		batch = a.access.ring.popBatch(batch, accessBatchMax)
+		a.access.popped += int64(len(batch))
+		endSeq := a.access.popped
+		st := a.access.store
+		logger := a.access.logger
+		a.access.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), logRecordWait)
+		err := st.RecordAccessBatch(ctx, batch)
+		cancel()
+		if err != nil && !errors.Is(err, store.ErrClosed) && logger != nil {
+			logger.Debug("failed to record access entry", ulog.Err(err))
+		}
+
+		a.access.mu.Lock()
+		a.access.flushed = endSeq
+		a.access.notifyWaitersLocked()
+		if a.access.ring.count == 0 {
+			a.access.running = false
+			a.access.ring.reset()
+			a.access.mu.Unlock()
+			return
+		}
+		a.access.mu.Unlock()
+	}
+}
+
+// FlushAccess synchronously drains all access_log entries queued before the call (waiting for any
+// in-flight batch to finish) or returns early if ctx is canceled.
+func (a *API) FlushAccess(ctx context.Context) {
+	a.access.mu.Lock()
+	target := a.access.enqueued
+	if a.access.flushed >= target {
+		a.access.mu.Unlock()
+		return
+	}
+	wake := a.access.wake
+	if ctx.Err() != nil {
+		a.access.mu.Unlock()
+		if wake != nil {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+		return
+	}
+	ch := make(chan struct{})
+	a.access.waiters = append(a.access.waiters, accessFlushWaiter{target: target, ch: ch})
+	a.access.mu.Unlock()
+
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+
+	select {
+	case <-ch:
+	case <-ctx.Done():
+		a.access.mu.Lock()
+		for i, w := range a.access.waiters {
+			if w.ch == ch {
+				last := len(a.access.waiters) - 1
+				a.access.waiters[i] = a.access.waiters[last]
+				a.access.waiters[last] = accessFlushWaiter{}
+				a.access.waiters = a.access.waiters[:last]
+				break
+			}
+		}
+		a.access.mu.Unlock()
+	}
+}
+
+// NotifySwitch updates cached local operational switch state immediately so toggles via the HTTP
+// API or the local CLI socket take effect on the very next request.
+func (a *API) NotifySwitch(name store.SwitchName, st store.SwitchState) {
+	if name != store.SwitchDebug {
+		return
+	}
+	a.debugMu.Lock()
+	defer a.debugMu.Unlock()
+	if cur := a.debugCache.Load(); cur != nil && st.Version < cur.version {
+		return
+	}
+	a.debugCache.Store(makeDebugCacheEntry(st, a.wallNow()))
+}
+
+func (a *API) debugEnabled(reqCtx context.Context) bool {
+	now := a.wallNow()
+	if c := a.debugCache.Load(); c != nil && !now.Before(c.fetched) && now.Sub(c.fetched) < debugSwitchCacheTTL {
+		return c.activeAt(now)
+	}
+	a.debugMu.Lock()
+	defer a.debugMu.Unlock()
+	now = a.wallNow()
+	if c := a.debugCache.Load(); c != nil && !now.Before(c.fetched) && now.Sub(c.fetched) < debugSwitchCacheTTL {
+		return c.activeAt(now)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), logRecordWait)
+	defer cancel()
+	st, err := a.Store.GetSwitch(ctx, store.SwitchDebug)
+	if err != nil {
+		return false
+	}
+	entry := makeDebugCacheEntry(st, now)
+	a.debugCache.Store(entry)
+	return entry.activeAt(now)
 }
 
 func accessRoute(r *request) string {
@@ -540,10 +867,7 @@ func (a *API) recordDebug(reqCtx context.Context, r *request, status int, respHe
 	if a.Logger == nil || !a.Logger.Enabled(ulog.TypeDebug, ulog.LevelDebug) || a.Store == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), logRecordWait)
-	defer cancel()
-	st, err := a.Store.GetSwitch(ctx, store.SwitchDebug)
-	if err != nil || !st.Enabled {
+	if !a.debugEnabled(reqCtx) {
 		return
 	}
 	account := r.identity.Account.Name

@@ -203,7 +203,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, h *http.Request) {
 	a.counts.add(status)
 	if !quiet {
 		a.record(r, status, p, took)
-		a.recordAccess(ctx, r, status)
+		a.recordAccess(r, status) //nolint:contextcheck // access_log batches persist asynchronously after the request completes
 		a.recordDebug(ctx, r, status, w.Header(), data, took)
 	}
 }

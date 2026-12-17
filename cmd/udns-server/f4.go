@@ -254,11 +254,10 @@ func (s *server) initLoggingSwitches(ctx context.Context) (queryLogEnabled, debu
 	return queryLogEnabled, debugEnabled
 }
 
-// onSwitchChange updates the live DNS responder flags immediately when a local switch is toggled
-// through the HTTP API or the local CLI socket.
+// onSwitchChange updates the live DNS responder flags and API switch cache immediately when a
+// local switch is toggled through the HTTP API or the local CLI socket.
 func (s *server) onSwitchChange(name store.SwitchName, st store.SwitchState) {
 	s.loggingMu.Lock()
-	defer s.loggingMu.Unlock()
 	switch name {
 	case store.SwitchQueryLog:
 		if st.Enabled {
@@ -274,6 +273,11 @@ func (s *server) onSwitchChange(name store.SwitchName, st store.SwitchState) {
 		}
 	}
 	s.applyResponderLoggingLocked()
+	apiSrv := s.api
+	s.loggingMu.Unlock()
+	if apiSrv != nil {
+		apiSrv.NotifySwitch(name, st)
+	}
 }
 
 // checkSwitchExpiry disables global query_log or debug in the DNS responder as soon as their
