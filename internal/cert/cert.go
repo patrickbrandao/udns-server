@@ -1,11 +1,14 @@
-// Package cert keeps the certificate of the server itself, for HTTPS (specs/003). It reads the one of two files, and
-// again when they change. The certificate by ACME comes in a later version.
+// Package cert manages the server's own HTTPS certificate (specs/003, D-0029).
+// It supports loading PEM files with automatic reload on change and issuing or
+// renewing certificates via ACME (RFC 8555) using HTTP-01 and TLS-ALPN-01 (RFC 8737).
 package cert
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -13,39 +16,110 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	ulog "github.com/patrickbrandao/udns-server/internal/log"
 )
 
-// maxFile is the most that a file may have. A chain has some kilobytes.
+// maxFile is the maximum size allowed for a certificate or key file.
 const maxFile = 1 << 20
 
-// File is a certificate in PEM files. Its methods may be called concurrently.
-type File struct {
-	current atomic.Pointer[tls.Certificate]
+// defaultWatchInterval is the default polling interval for automatic file reload.
+const defaultWatchInterval = time.Minute
 
-	mu            sync.Mutex // held while the files are read
-	cert, key     string
-	digest        [sha256.Size]byte
-	lastErrorText string
+// Certificate source values reported in Status.Source.
+const (
+	SourceFile = "file"
+	SourceACME = "acme"
+)
+
+// Status describes the observable state of the server's HTTPS certificate
+// for metrics, status reporting and structured logs (specs/003, specs/014).
+type Status struct {
+	NotBefore      time.Time
+	NotAfter       time.Time
+	Issuer         string
+	Source         string
+	RenewalFailing bool
+	LastError      string
+	LastAttempt    time.Time
 }
 
-// Load reads a certificate, with its chain, and its key.
+// Provider supplies the server's HTTPS certificate and its observable status.
+// Both *File and *ACME implement Provider.
+type Provider interface {
+	GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	Expires() time.Time
+	Status() Status
+}
+
+// File is a certificate loaded from PEM files with support for manual and periodic
+// automatic reload. Its methods may be called concurrently.
+type File struct {
+	current atomic.Pointer[tls.Certificate]
+	status  atomic.Pointer[Status]
+	trigger chan struct{}
+	nowFn   func() time.Time
+
+	mu            sync.Mutex // held while the files are read or paths/logger change
+	cert, key     string
+	loadedCert    string
+	loadedKey     string
+	certMod       time.Time
+	certSize      int64
+	keyMod        time.Time
+	keySize       int64
+	digest        [sha256.Size]byte
+	lastErrorText string
+	logger        *ulog.Logger
+}
+
+// Load reads a certificate (with its chain) and its private key from PEM files.
 func Load(certFile, keyFile string) (*File, error) {
-	f := &File{cert: certFile, key: keyFile}
+	f := &File{
+		cert:    certFile,
+		key:     keyFile,
+		trigger: make(chan struct{}, 1),
+	}
 	if _, err := f.Reload(); err != nil {
 		return nil, err
 	}
 	return f, nil
 }
 
-// SetFiles says where to look from now on. It does not read them.
+// SetLogger attaches an optional structured logger used by Watch.
+func (f *File) SetLogger(l *ulog.Logger) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.logger = l
+}
+
+// SetFiles sets the paths to read on the next Reload or Check. It does not read them.
 func (f *File) SetFiles(certFile, keyFile string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cert, f.key = certFile, keyFile
 }
 
-// Reload reads the files, and reports whether they have another certificate. After an error, the one that was in use goes
-// on.
+// TriggerReload wakes a running Watch loop so it checks the files immediately.
+func (f *File) TriggerReload() {
+	if f.trigger == nil {
+		return
+	}
+	select {
+	case f.trigger <- struct{}{}:
+	default:
+	}
+}
+
+func (f *File) now() time.Time {
+	if f.nowFn != nil {
+		return f.nowFn()
+	}
+	return time.Now()
+}
+
+// Reload reads the files and reports whether they hold a different certificate.
+// On error, the certificate already in use is preserved.
 func (f *File) Reload() (changed bool, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -53,28 +127,101 @@ func (f *File) Reload() (changed bool, err error) {
 }
 
 func (f *File) reload() (changed bool, err error) {
+	attempt := f.now().UTC()
+
+	certInfo, certStatErr := os.Stat(f.cert)
+	keyInfo, keyStatErr := os.Stat(f.key)
+
+	// Fast path: when paths, mtime and size are unchanged and mtimes are past the
+	// 1-second filesystem timestamp granularity window, avoid rereading the files.
+	if certStatErr == nil && keyStatErr == nil &&
+		f.current.Load() != nil && f.lastErrorText == "" &&
+		f.cert == f.loadedCert && f.key == f.loadedKey &&
+		certInfo.ModTime().Equal(f.certMod) && certInfo.Size() == f.certSize &&
+		keyInfo.ModTime().Equal(f.keyMod) && keyInfo.Size() == f.keySize &&
+		attempt.Sub(certInfo.ModTime()) > 2*time.Second &&
+		attempt.Sub(keyInfo.ModTime()) > 2*time.Second {
+		return false, nil
+	}
+
 	certPEM, err := readFile(f.cert)
 	if err != nil {
-		return false, fmt.Errorf("cannot read the certificate: %w", err)
+		err = fmt.Errorf("cannot read the certificate: %w", err)
+		f.recordError(attempt, err)
+		return false, err
 	}
 	keyPEM, err := readFile(f.key)
 	if err != nil {
-		return false, fmt.Errorf("cannot read the key: %w", err)
-	}
-	digest := sha256.Sum256(bytes.Join([][]byte{certPEM, keyPEM}, []byte{0}))
-	if f.current.Load() != nil && digest == f.digest {
-		return false, nil
-	}
-	pair, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
+		err = fmt.Errorf("cannot read the key: %w", err)
+		f.recordError(attempt, err)
 		return false, err
 	}
+
+	digest := sha256.Sum256(bytes.Join([][]byte{certPEM, keyPEM}, []byte{0}))
+	if cur := f.current.Load(); cur != nil && digest == f.digest {
+		if certStatErr == nil && keyStatErr == nil {
+			f.loadedCert, f.loadedKey = f.cert, f.key
+			f.certMod, f.certSize = certInfo.ModTime(), certInfo.Size()
+			f.keyMod, f.keySize = keyInfo.ModTime(), keyInfo.Size()
+		}
+		f.recordSuccess(attempt, cur.Leaf)
+		return false, nil
+	}
+
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		f.recordError(attempt, err)
+		return false, err
+	}
+	if pair.Leaf == nil {
+		leaf, perr := x509.ParseCertificate(pair.Certificate[0])
+		if perr != nil {
+			f.recordError(attempt, perr)
+			return false, perr
+		}
+		pair.Leaf = leaf
+	}
+
 	f.digest = digest
+	if certStatErr == nil && keyStatErr == nil {
+		f.loadedCert, f.loadedKey = f.cert, f.key
+		f.certMod, f.certSize = certInfo.ModTime(), certInfo.Size()
+		f.keyMod, f.keySize = keyInfo.ModTime(), keyInfo.Size()
+	}
 	f.current.Store(&pair)
+	f.recordSuccess(attempt, pair.Leaf)
 	return true, nil
 }
 
-// Check is Reload for who calls it from time to time: an error that goes on is returned once.
+func (f *File) recordSuccess(attempt time.Time, leaf *x509.Certificate) {
+	st := Status{
+		Source:         SourceFile,
+		RenewalFailing: false,
+		LastError:      "",
+		LastAttempt:    attempt,
+	}
+	if leaf != nil {
+		st.NotBefore = leaf.NotBefore.UTC()
+		st.NotAfter = leaf.NotAfter.UTC()
+		st.Issuer = leaf.Issuer.String()
+	}
+	f.status.Store(&st)
+}
+
+func (f *File) recordError(attempt time.Time, err error) {
+	var st Status
+	if prev := f.status.Load(); prev != nil {
+		st = *prev
+	}
+	st.Source = SourceFile
+	st.RenewalFailing = true
+	st.LastError = err.Error()
+	st.LastAttempt = attempt
+	f.status.Store(&st)
+}
+
+// Check is Reload for periodic callers: a repeating error is returned only once
+// until the error message changes or a reload succeeds.
 func (f *File) Check() (changed bool, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -88,6 +235,44 @@ func (f *File) Check() (changed bool, err error) {
 		return false, err
 	}
 	return false, nil
+}
+
+// Watch periodically checks the certificate and key files for changes and reloads
+// them automatically without restarting (specs/003). If onEvent is non-nil, it is
+// called whenever the certificate changes or a new error occurs. Watch blocks until
+// ctx is canceled.
+func (f *File) Watch(ctx context.Context, interval time.Duration, onEvent func(changed bool, err error)) {
+	if interval <= 0 {
+		interval = defaultWatchInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-f.trigger:
+		case <-ticker.C:
+		}
+		changed, err := f.Check()
+		if !changed && err == nil {
+			continue
+		}
+		f.mu.Lock()
+		logger := f.logger
+		f.mu.Unlock()
+		if err != nil && logger != nil {
+			logger.Error("certificate file reload failed; keeping current certificate",
+				ulog.String("error", err.Error()))
+		}
+		if changed && logger != nil {
+			logger.Info("certificate file reloaded", ulog.Time("not_after", f.Expires()))
+		}
+		if onEvent != nil {
+			onEvent(changed, err)
+		}
+	}
 }
 
 func readFile(path string) ([]byte, error) {
@@ -105,8 +290,25 @@ func readFile(path string) ([]byte, error) {
 
 // GetCertificate is for tls.Config: each new connection gets the certificate in use.
 func (f *File) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-	return f.current.Load(), nil
+	c := f.current.Load()
+	if c == nil {
+		return nil, errors.New("cert: no certificate loaded")
+	}
+	return c, nil
 }
 
 // Expires returns the end of the validity of the certificate in use.
-func (f *File) Expires() time.Time { return f.current.Load().Leaf.NotAfter }
+func (f *File) Expires() time.Time {
+	if c := f.current.Load(); c != nil && c.Leaf != nil {
+		return c.Leaf.NotAfter
+	}
+	return time.Time{}
+}
+
+// Status returns the observable state of the file-backed certificate.
+func (f *File) Status() Status {
+	if st := f.status.Load(); st != nil {
+		return *st
+	}
+	return Status{Source: SourceFile}
+}

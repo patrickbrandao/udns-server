@@ -5,6 +5,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Added
+
+- Self-ACME HTTPS certificate management (`internal/cert`) implementing RFC 8555 (ES256 JWS, `POST-as-GET`, `badNonce`
+  retry, HTTP-01 via `/.well-known/acme-challenge/<token>`) and RFC 8737 (TLS-ALPN-01 `"acme-tls/1"` with critical
+  `id-pe-acmeIdentifier` extension) using the Go standard library only, secure `0700`/`0600` atomic symlink-safe
+  persistence under `<data_dir>/acme/`, automatic renewal at one-third remaining validity with capped retry backoff that
+  preserves the active certificate on failure, automatic periodic reload for file-backed certificates, and observable
+  certificate `Status()`.
+- Phase F4 Prometheus metric collectors (`internal/metrics`, `docs/metrics.md`) for edits by source
+  (`udns_edits_total{source}`), conflicts (`udns_conflicts_total`), inactive RRsets (`udns_inactive_rrsets`), HTTPS TLS
+  certificate expiration and renewal health (`udns_tls_cert_not_after_timestamp_seconds`,
+  `udns_tls_cert_renewal_failing`), and local/S3 backups (`udns_backup_last_success_timestamp_seconds`,
+  `udns_backup_last_size_bytes`, `udns_backup_failures_total`).
+
 ## [0.0.4] - 2026-12-17
 
 Multi-server synchronization, history and ACME DNS-01 (phase F3): independent servers now form a synchronized

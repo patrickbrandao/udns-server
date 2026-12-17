@@ -101,6 +101,26 @@ rate(udns_dns_answer_seconds_bucket{transport="udp",le="0.005"}[5m])
 | `udns_http_connections_evicted_total{service}` | counter | quiet connections closed to make room for another one |
 | `udns_https_certificate_expiry_timestamp_seconds` | gauge | end of the certificate in use, in seconds since the Unix epoch; absent without HTTPS |
 
+### TLS certificate
+
+These metrics report the health and expiration of the server's HTTPS certificate, whether loaded from files or managed
+through ACME.
+
+| Metric | Type | Content |
+|---|---|---|
+| `udns_tls_cert_not_after_timestamp_seconds` | gauge | expiration time of the active HTTPS TLS certificate, in seconds since the Unix epoch; absent when no certificate is loaded |
+| `udns_tls_cert_renewal_failing` | gauge | 1 when the latest ACME renewal or file reload failed (while keeping the active certificate in use), 0 otherwise |
+
+### Edits and conflicts
+
+`source` is `web`, `api`, `mcp`, `dns-update`, `cli` or `server`.
+
+| Metric | Type | Content |
+|---|---|---|
+| `udns_edits_total{source}` | counter | committed zone and record edits, by origin |
+| `udns_conflicts_total` | counter | version conflicts encountered while saving or reconciling edits |
+| `udns_inactive_rrsets` | gauge | record sets currently kept inactive due to conflicting records |
+
 ### DNSSEC
 
 [DNSSEC](dns.md#dnssec) says when a zone is in each state.
@@ -164,4 +184,12 @@ The queues and destinations are described in [Logging](logging.md). `queue` is `
 
 A growing `dropped` or `failed` count means that a destination is too slow or unreachable.
 
-Metrics for edits and backups are added in later versions.
+### Backups
+
+`destination` is `local` or `s3`, for the configured backup destinations.
+
+| Metric | Type | Content |
+|---|---|---|
+| `udns_backup_last_success_timestamp_seconds{destination}` | gauge | completion time of the last successful backup, in seconds since the Unix epoch; absent until a backup succeeds |
+| `udns_backup_last_size_bytes{destination}` | gauge | size of the last successful backup, in bytes; absent until a backup succeeds |
+| `udns_backup_failures_total{destination}` | counter | failed backup attempts, by destination |
