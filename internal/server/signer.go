@@ -516,6 +516,14 @@ func (s *Signer) run(ctx context.Context) {
 			renew = false
 			s.protect(func() { renew = s.renew(ctx) }, nil)
 		}
+		select {
+		case <-ctx.Done():
+			continue
+		case <-checks.C:
+			s.protect(func() { s.check(ctx) }, nil)
+			continue
+		default:
+		}
 		busy := make(chan struct{})
 		if a != nil || renew {
 			close(busy)

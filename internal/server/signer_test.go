@@ -324,6 +324,15 @@ func TestSignedApart(t *testing.T) {
 	// The edit is in the answers at once, and then in what is signed.
 	s.set("example", "new", dns.TypeA, "192.0.2.9")
 	s.want("an edit", s.ask("new.example"), "NOERROR unsigned")
+	eventually(t, "logged signing apart", func() bool {
+		if s.logged("info there are zones that take long") {
+			return true
+		}
+		if s.slices.Load() <= 0 && s.Stats().Pending > tun.slice*2 {
+			s.slices.Store(1)
+		}
+		return false
+	})
 	s.signedSoon()
 	s.want("signed", s.ask("new.example", 1), "positive")
 	s.want("signed, no name", s.ask("no.example", 1), "no name")
@@ -368,8 +377,12 @@ func TestSignedApart(t *testing.T) {
 	must(t, err)
 	s.commit(store.EditItem{Key: k, Base: item.Version})
 	s.signedSoon()
+	eventually(t, "logged ready", func() bool { return s.logged("info the zones that took long to sign are ready") })
 	if s.logged("error") || !s.logged("info there are zones that take long") || !s.logged("info the zones that took long to sign are ready") {
-		t.Errorf("log: %s", s.log.lines)
+		s.log.mu.Lock()
+		lines := slices.Clone(s.log.lines)
+		s.log.mu.Unlock()
+		t.Errorf("log: %s", lines)
 	}
 }
 

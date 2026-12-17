@@ -10,7 +10,7 @@ import (
 // Stats has the counters of a Listener since it started, except for Connections. They are read one
 // after the other while the server answers, so two of them may differ by the answers of that time.
 type Stats struct {
-	Connections        int    // TCP connections now, until the client has all that was sent
+	Connections        int    // TCP and DoT connections now, until the client has all that was sent
 	ConnectionsRefused uint64 // over the limit of their source
 	ConnectionsEvicted uint64 // closed to make room for another one, or for its memory
 	AnswersTruncated   uint64 // sent with TC because of the limits of answers to a network
@@ -162,8 +162,16 @@ func (t *tally) add(typ dns.Type, rcode dns.RCode, took time.Duration) {
 func (l *Listener) Stats() Stats {
 	s := l.conns.stats()
 	s.AnswersTruncated, s.AnswersDropped = l.limiter.truncated.Load(), l.limiter.dropped.Load()
+	collectTallies(l.tallies, &s)
+	return s
+}
+
+func collectTallies(tallies []*tally, s *Stats) {
 	var answers [transports][typeSlots][rcodeSlots]uint64
-	for _, t := range l.tallies {
+	for _, t := range tallies {
+		if t == nil {
+			continue
+		}
 		for typ := range t.answers {
 			for rcode := range t.answers[typ] {
 				answers[t.transport][typ][rcode] += t.answers[typ][rcode].Load()
@@ -186,5 +194,48 @@ func (l *Listener) Stats() Stats {
 			}
 		}
 	}
-	return s
+}
+
+// MergeStats combines several Stats snapshots into one, summing connection counts, rate-limit
+// counters, answer counts, and latency histograms across transports.
+func MergeStats(parts ...Stats) Stats {
+	var out Stats
+	type answerKey struct {
+		transport Transport
+		typ       string
+		rcode     string
+	}
+	var merged map[answerKey]uint64
+	var order []answerKey
+	for _, p := range parts {
+		out.Connections += p.Connections
+		out.ConnectionsRefused += p.ConnectionsRefused
+		out.ConnectionsEvicted += p.ConnectionsEvicted
+		out.AnswersTruncated += p.AnswersTruncated
+		out.AnswersDropped += p.AnswersDropped
+		for tr := range out.Times {
+			for i := range out.Times[tr].Counts {
+				out.Times[tr].Counts[i] += p.Times[tr].Counts[i]
+			}
+			out.Times[tr].Sum += p.Times[tr].Sum
+		}
+		for _, a := range p.Answers {
+			if merged == nil {
+				merged = make(map[answerKey]uint64, len(p.Answers))
+			}
+			k := answerKey{transport: a.Transport, typ: a.Type, rcode: a.RCode}
+			if _, exists := merged[k]; !exists {
+				order = append(order, k)
+			}
+			merged[k] += a.Count
+		}
+	}
+	for _, k := range order {
+		if n := merged[k]; n > 0 {
+			out.Answers = append(out.Answers, AnswerCount{
+				Transport: k.transport, Type: k.typ, RCode: k.rcode, Count: n,
+			})
+		}
+	}
+	return out
 }

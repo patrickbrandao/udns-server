@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"math"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -39,20 +41,27 @@ const (
 // goroutines, so one that waits for something delays the other queries.
 type Handler func(buf []byte, q Query) Reply
 
-// Options is what a Listener takes from the configuration (specs/016).
+// Options is what a Listener takes from the configuration (specs/016, specs/018).
 type Options struct {
 	// Address is the host:port of dns.listen, for both UDP and TCP. Without a host, it is every
-	// address of the machine, over IPv4 and IPv6.
+	// address of the machine, over IPv4 and IPv6. Empty disables plain UDP and TCP listening.
 	Address string
+	// DoTAddress is the host:port of dot.listen, for DNS over TLS (RFC 7858). Without a host,
+	// it is every address of the machine, over IPv4 and IPv6. Empty disables DoT listening.
+	DoTAddress string
+	// TLSConfig configures TLS for DoTAddress. When DoTAddress is non-empty, TLSConfig must
+	// supply a certificate via GetCertificate, Certificates, or GetConfigForClient. The listener
+	// clones TLSConfig and enforces MinVersion >= TLS 1.2 and ALPN "dot" (specs/018).
+	TLSConfig *tls.Config
 	// Handler answers the messages.
 	Handler Handler
 	// Logger receives the problems of the sockets.
 	Logger Logger
-	// RateLimit is the number of equal answers over UDP to the same network in a second. Zero
-	// turns the limit off.
+	// RateLimit is the number of equal answers to the same network in a second (UDP and DoT).
+	// Zero turns the limit off.
 	RateLimit int
-	// RateLimitNetwork is the number of answers over UDP, equal or not, to the same network in a
-	// second. Zero turns the limit off.
+	// RateLimitNetwork is the number of answers, equal or not, to the same network in a second
+	// (UDP and DoT). Zero turns the limit off.
 	RateLimitNetwork int
 	// RateLimitExempt has the networks without those two limits.
 	RateLimitExempt []netip.Prefix
@@ -61,11 +70,12 @@ type Options struct {
 // tuning has the limits that specs/005 fixes and the clock, which the tests change. A Listener asks for
 // the time, and waits, only through now and sleep.
 type tuning struct {
-	conns         int           // TCP connections, of everyone
-	perSource     int           // TCP connections of one source
+	conns         int           // TCP and DoT connections, of everyone
+	perSource     int           // TCP and DoT connections of one source
 	pipeline      int           // queries of one connection whose answers were not sent yet
 	held          int           // bytes of the buffers of all connections
 	idle          time.Duration // to receive a whole message, and to send an answer
+	handshake     time.Duration // to complete a TLS handshake on DoT; zero uses idle
 	updateWorkers int           // goroutines dedicated to DNS UPDATE
 	updateQueue   int           // queued DNS UPDATE messages
 	now           func() time.Time
@@ -91,23 +101,27 @@ type updateJob struct {
 	start  time.Time
 }
 
-// Listener receives queries over UDP and TCP and sends their answers (specs/005). Nothing that
-// comes from the network stops it, nor takes more than a fixed amount of memory, goroutines,
-// connections or lines in the log.
+// Listener receives queries over UDP, TCP, and DoT and sends their answers (specs/005, specs/018).
+// Nothing that comes from the network stops it, nor takes more than a fixed amount of memory,
+// goroutines, connections or lines in the log.
 type Listener struct {
-	handler   Handler
-	log       Logger
-	tuning    tuning
-	limiter   *limiter
-	conns     *connTable
-	jobs      chan job
-	updates   chan updateJob
-	dropTally *tally   // for TCP updates rejected immediately when the update queue is full
-	tallies   []*tally // one for each goroutine that answers; they do not change after the start
+	handler      Handler
+	log          Logger
+	tuning       tuning
+	limiter      *limiter
+	conns        *connTable
+	jobs         chan job
+	updates      chan updateJob
+	dropTally    *tally   // for TCP updates rejected immediately when the update queue is full
+	dotDropTally *tally   // for DoT updates rejected immediately when the update queue is full
+	tallies      []*tally // one for each goroutine that answers; they do not change after the start
 
-	udp   []*net.UDPConn
-	tcp   []*net.TCPListener
-	addrs []netip.AddrPort
+	udp       []*net.UDPConn
+	tcp       []*net.TCPListener
+	dot       []*net.TCPListener
+	tlsConfig *tls.Config
+	addrs     []netip.AddrPort
+	dotAddrs  []netip.AddrPort
 
 	stop      sync.Once
 	closing   chan struct{} // closed when Shutdown begins
@@ -124,7 +138,34 @@ func Listen(ctx context.Context, o Options) (*Listener, error) {
 	return listen(ctx, o, defaultTuning())
 }
 
+func prepareDoTConfig(src *tls.Config) (*tls.Config, error) {
+	if src == nil || (src.GetCertificate == nil && len(src.Certificates) == 0 && src.GetConfigForClient == nil) {
+		return nil, errors.New("DoT listening requires a TLS configuration with a certificate")
+	}
+	cfg := src.Clone()
+	if cfg.MinVersion < tls.VersionTLS12 {
+		cfg.MinVersion = tls.VersionTLS12
+	}
+	if cfg.MaxVersion != 0 && cfg.MaxVersion < cfg.MinVersion {
+		return nil, errors.New("DoT TLS MaxVersion is below TLS 1.2")
+	}
+	if !slices.Contains(cfg.NextProtos, "dot") {
+		cfg.NextProtos = append([]string{"dot"}, cfg.NextProtos...)
+	}
+	return cfg, nil
+}
+
 func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
+	if o.Address == "" && o.DoTAddress == "" {
+		return nil, errors.New("listening address: missing address")
+	}
+	var tlsCfg *tls.Config
+	if o.DoTAddress != "" {
+		var err error
+		if tlsCfg, err = prepareDoTConfig(o.TLSConfig); err != nil {
+			return nil, err
+		}
+	}
 	if t.updateWorkers <= 0 {
 		t.updateWorkers = updateWorkers
 	}
@@ -133,27 +174,39 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	}
 	l := &Listener{
 		handler: o.Handler, log: o.Logger, tuning: t,
-		limiter: newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
-		conns:   newConnTable(t),
-		jobs:    make(chan job),
-		updates: make(chan updateJob, t.updateQueue),
-		closing: make(chan struct{}),
-		done:    make(chan struct{}),
+		limiter:   newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
+		conns:     newConnTable(t),
+		jobs:      make(chan job),
+		updates:   make(chan updateJob, t.updateQueue),
+		tlsConfig: tlsCfg,
+		closing:   make(chan struct{}),
+		done:      make(chan struct{}),
 	}
-	if err := l.open(ctx, o.Address); err != nil {
-		l.closeSockets()
-		return nil, err
+	if o.Address != "" {
+		if err := l.open(ctx, o.Address); err != nil {
+			l.closeSockets()
+			return nil, err
+		}
+	}
+	if o.DoTAddress != "" {
+		if err := l.openDoT(ctx, o.DoTAddress); err != nil {
+			l.closeSockets()
+			return nil, err
+		}
 	}
 	tuneRuntime(os.Getenv)
 	l.dropTally = l.newTally(TCP)
+	l.dotDropTally = l.newTally(DoT)
 	for range tcpWorkers {
-		t := l.newTally(TCP)
-		l.workers.Go(func() { l.work(t) })
+		tcpTally := l.newTally(TCP)
+		dotTally := l.newTally(DoT)
+		l.workers.Go(func() { l.work(tcpTally, dotTally) })
 	}
 	for range l.tuning.updateWorkers {
 		tcpTally := l.newTally(TCP)
+		dotTally := l.newTally(DoT)
 		udpTally := l.newTally(UDP)
-		l.workers.Go(func() { l.workUpdates(tcpTally, udpTally) })
+		l.workers.Go(func() { l.workUpdates(tcpTally, dotTally, udpTally) })
 	}
 	for _, c := range l.udp {
 		for range max(minUDPReaders, runtime.GOMAXPROCS(0)) {
@@ -162,7 +215,10 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 		}
 	}
 	for _, ln := range l.tcp {
-		l.producers.Go(func() { l.accept(ln) })
+		l.producers.Go(func() { l.accept(ln, nil) })
+	}
+	for _, ln := range l.dot {
+		l.producers.Go(func() { l.accept(ln, l.tlsConfig) })
 	}
 	return l, nil
 }
@@ -190,31 +246,41 @@ func tuneRuntime(getenv func(string) string) {
 	}
 }
 
-// open opens a UDP and a TCP socket for each address.
-func (l *Listener) open(ctx context.Context, address string) error {
+// resolveListenTarget parses host:port and resolves it into IP addresses (both unspecified
+// families when host is empty).
+func resolveListenTarget(ctx context.Context, address string) (host string, port uint16, ips []netip.Addr, err error) {
 	host, portText, err := net.SplitHostPort(address)
 	if err != nil {
-		return fmt.Errorf("listening address: %w", err)
+		return "", 0, nil, fmt.Errorf("listening address: %w", err)
 	}
-	port, err := strconv.ParseUint(portText, 10, 16)
+	p, err := strconv.ParseUint(portText, 10, 16)
 	if err != nil {
-		return fmt.Errorf("listening address: port: %w", err)
+		return "", 0, nil, fmt.Errorf("listening address: port: %w", err)
 	}
 	// Each family has its own sockets, so an IPv4 address never comes as an IPv6 one.
-	ips := []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}
+	ips = []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ips = []netip.Addr{ip} // the resolver would take "::" as both families
 	} else if host != "" {
 		if ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host); err != nil {
-			return fmt.Errorf("listening address: %w", err)
+			return "", 0, nil, fmt.Errorf("listening address: %w", err)
 		}
+	}
+	return host, uint16(p), ips, nil
+}
+
+// open opens a UDP and a TCP socket for each address.
+func (l *Listener) open(ctx context.Context, address string) error {
+	host, port, ips, err := resolveListenTarget(ctx, address)
+	if err != nil {
+		return err
 	}
 	var missing error
 	for _, ip := range ips {
-		addr := netip.AddrPortFrom(ip.Unmap(), uint16(port))
+		addr := netip.AddrPortFrom(ip.Unmap(), port)
 		switch err := l.openAddr(ctx, addr); {
 		case err == nil:
-			port = uint64(l.addrs[0].Port()) // the same one for all, when the system chose it
+			port = l.addrs[0].Port() // the same one for all, when the system chose it
 		case host == "" && isNoFamily(err):
 			missing = err
 		default:
@@ -224,10 +290,51 @@ func (l *Listener) open(ctx context.Context, address string) error {
 	if len(l.addrs) == 0 {
 		return missing
 	}
-	if missing != nil {
+	if missing != nil && l.log != nil {
 		l.log.Log(log.TypeService, log.LevelWarn, "DNS answers over a single IP version, because this machine does not have the other one",
 			log.Err(missing))
 	}
+	return nil
+}
+
+// openDoT opens a TCP socket for each DoT address (RFC 7858).
+func (l *Listener) openDoT(ctx context.Context, address string) error {
+	host, port, ips, err := resolveListenTarget(ctx, address)
+	if err != nil {
+		return err
+	}
+	var missing error
+	for _, ip := range ips {
+		addr := netip.AddrPortFrom(ip.Unmap(), port)
+		switch err := l.openDoTAddr(ctx, addr); {
+		case err == nil:
+			port = l.dotAddrs[0].Port() // the same one for all, when the system chose it
+		case host == "" && isNoFamily(err):
+			missing = err
+		default:
+			return err
+		}
+	}
+	if len(l.dotAddrs) == 0 {
+		return missing
+	}
+	if missing != nil && l.log != nil {
+		l.log.Log(log.TypeService, log.LevelWarn, "DNS over TLS answers over a single IP version, because this machine does not have the other one",
+			log.Err(missing))
+	}
+	return nil
+}
+
+func (l *Listener) openDoTAddr(ctx context.Context, addr netip.AddrPort) error {
+	t, err := openTCP(ctx, addr, l.tuning.idle)
+	if err != nil {
+		return err
+	}
+	if a, ok := t.Addr().(*net.TCPAddr); ok {
+		addr = netip.AddrPortFrom(addr.Addr(), a.AddrPort().Port())
+	}
+	l.dot = append(l.dot, t)
+	l.dotAddrs = append(l.dotAddrs, addr)
 	return nil
 }
 
@@ -265,6 +372,9 @@ func family(addr netip.AddrPort) string {
 // Addrs returns the addresses that are being listened on, over both UDP and TCP.
 func (l *Listener) Addrs() []netip.AddrPort { return append([]netip.AddrPort(nil), l.addrs...) }
 
+// DoTAddrs returns the addresses that are being listened on for DNS over TLS (RFC 7858).
+func (l *Listener) DoTAddrs() []netip.AddrPort { return append([]netip.AddrPort(nil), l.dotAddrs...) }
+
 // Shutdown stops receiving, sends the answers to the messages that were already received, waits for
 // the clients to have them, and closes everything. When ctx ends first, it closes the connections as they are and returns the
 // error of ctx; a Handler that is still running is left behind. It can be called more than once.
@@ -275,6 +385,9 @@ func (l *Listener) Shutdown(ctx context.Context) error {
 			_ = c.SetReadDeadline(past) // the answer in progress is still sent
 		}
 		for _, ln := range l.tcp {
+			_ = ln.Close()
+		}
+		for _, ln := range l.dot {
 			_ = ln.Close()
 		}
 		l.conns.stop()
@@ -305,6 +418,9 @@ func (l *Listener) closeSockets() {
 		_ = c.Close()
 	}
 	for _, ln := range l.tcp {
+		_ = ln.Close()
+	}
+	for _, ln := range l.dot {
 		_ = ln.Close()
 	}
 }
@@ -467,15 +583,25 @@ func (l *Listener) enqueueUDPUpdate(c datagrams, source []byte, from netip.AddrP
 	}
 }
 
-// workUpdates processes DNS UPDATE messages off the UDP reader and TCP query worker pools so
+// workUpdates processes DNS UPDATE messages off the UDP reader and TCP/DoT query worker pools so
 // disk writes never stall concurrent DNS queries.
-func (l *Listener) workUpdates(tcpTally, udpTally *tally) {
+func (l *Listener) workUpdates(tcpTally, dotTally, udpTally *tally) {
 	buf := make([]byte, dns.MaxMessageLen)
 	truncated := make([]byte, MaxUDPSize)
 	for u := range l.updates {
 		if u.tcp.conn != nil {
-			reply := l.respond(buf, Query{Message: u.tcp.msg, Source: u.tcp.conn.source, Port: u.tcp.conn.port, Transport: TCP})
-			u.tcp.conn.reply(reply, u.tcp.start, tcpTally)
+			tr := u.tcp.conn.transport()
+			reply := l.respond(buf, Query{Message: u.tcp.msg, Source: u.tcp.conn.source, Port: u.tcp.conn.port, Transport: tr})
+			t := tcpTally
+			if tr == DoT {
+				if dotTally != nil {
+					t = dotTally
+				}
+				if reply.Message != nil && !l.limiter.allow(u.tcp.conn.source, &reply) {
+					reply = Reply{}
+				}
+			}
+			u.tcp.conn.reply(reply, u.tcp.start, t)
 			l.conns.give(u.tcp.conn, u.tcp.buf)
 			continue
 		}

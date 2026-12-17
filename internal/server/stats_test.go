@@ -205,7 +205,7 @@ func TestAnswerTimes(t *testing.T) {
 	// receive each answer are there. Each message is in another connection.
 	tcp := run(0, func(l *Listener, clock *sharedClock) {
 		answers := l.newTally(TCP)
-		l.workers.Go(func() { l.work(answers) })
+		l.workers.Go(func() { l.work(answers, nil) })
 		for range handling {
 			serverSide(t, l, &slowClient{
 				clock: clock, in: []arrival{{9 * time.Second, framed(len(query), query)}}, closes: true, takes: []time.Duration{8 * time.Second},

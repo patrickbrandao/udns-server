@@ -2,6 +2,8 @@ package server
 
 import (
 	"container/list"
+	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -47,19 +49,21 @@ func newBuffer(class int) *buffer {
 	return &buffer{data: make([]byte, buffers[class].size), class: class}
 }
 
-// conn is a TCP connection. A goroutine reads its messages, one at a time, the workers answer them,
-// and another goroutine, that only exists when there are answers, sends them.
+// conn is a TCP or DoT connection. A goroutine reads its messages, one at a time, the workers
+// answer them, and another goroutine, that only exists when there are answers, sends them.
 type conn struct {
 	l      *Listener
 	tcp    *net.TCPConn
-	stream net.Conn // what carries the messages: it is tcp, until there is TLS over it (specs/018)
+	tls    *tls.Conn // non-nil for DNS over TLS (RFC 7858, specs/018)
+	stream net.Conn  // what carries the messages: tcp, or tls over it
 	source netip.Addr
 	port   uint16
 	head   [lengthLen + headerLen]byte
 	// slots has an item for each query until its answer is sent. When it is full, the reading
 	// stops, and TCP makes the client wait.
-	slots    chan struct{}
-	stopping atomic.Bool // no more messages are read
+	slots       chan struct{}
+	handshaking atomic.Bool // true while TLS handshake is running
+	stopping    atomic.Bool // no more messages are read
 
 	mu      sync.Mutex
 	answers []job // to send
@@ -68,6 +72,13 @@ type conn struct {
 	// These are of connTable.
 	place *list.Element // nil when the connection is no longer there
 	held  int
+}
+
+func (c *conn) transport() Transport {
+	if c.tls != nil {
+		return DoT
+	}
+	return TCP
 }
 
 // job is a message of a connection to be answered, or an answer to be sent.
@@ -89,8 +100,8 @@ type acceptor interface {
 	AcceptTCP() (*net.TCPConn, error)
 }
 
-// accept takes the connections of a TCP socket.
-func (l *Listener) accept(ln acceptor) {
+// accept takes the connections of a TCP or DoT socket.
+func (l *Listener) accept(ln acceptor, tlsCfg *tls.Config) {
 	var pause backoff
 	for {
 		c, err := ln.AcceptTCP()
@@ -98,7 +109,11 @@ func (l *Listener) accept(ln acceptor) {
 			if l.isClosing() {
 				return
 			}
-			l.report(&l.acceptErrors, log.LevelError, "cannot accept DNS connections over TCP; trying again", log.Err(err))
+			msg := "cannot accept DNS connections over TCP; trying again"
+			if tlsCfg != nil {
+				msg = "cannot accept DNS connections over DoT; trying again"
+			}
+			l.report(&l.acceptErrors, log.LevelError, msg, log.Err(err))
 			// Without file descriptors, the new connection takes the place of another one, as at
 			// the limit of connections. If that is not enough, something else takes them.
 			if isNoDescriptor(err) && l.conns.makeRoom() && pause == 0 {
@@ -111,13 +126,17 @@ func (l *Listener) accept(ln acceptor) {
 			continue
 		}
 		pause = 0
-		l.admit(c)
+		l.admit(c, tlsCfg)
 	}
 }
 
 // admit starts to read a connection, or closes it at once when its source has too many.
-func (l *Listener) admit(tcp *net.TCPConn) {
+func (l *Listener) admit(tcp *net.TCPConn, tlsCfg *tls.Config) {
 	c := &conn{l: l, tcp: tcp, stream: tcp, slots: make(chan struct{}, l.tuning.pipeline)}
+	if tlsCfg != nil {
+		c.tls = tls.Server(tcp, tlsCfg)
+		c.stream = c.tls
+	}
 	if a, ok := tcp.RemoteAddr().(*net.TCPAddr); ok {
 		ap := a.AddrPort()
 		c.source = plainAddr(ap.Addr())
@@ -135,9 +154,50 @@ func (l *Listener) admit(tcp *net.TCPConn) {
 	l.producers.Go(c.serve)
 }
 
+// handshake runs the TLS server handshake for a DoT connection with a bounded deadline.
+// When handshake fails, abrupt is true if the failure was due to a timeout or server shutdown
+// (calling for an immediate abort) and false for a TLS protocol rejection (allowing any TLS alert
+// already written to flush cleanly).
+func (c *conn) handshake() (ok, abrupt bool) {
+	c.handshaking.Store(true)
+	defer c.handshaking.Store(false)
+
+	timeout := c.l.tuning.handshake
+	if timeout <= 0 {
+		timeout = c.l.tuning.idle
+	}
+	_ = c.tcp.SetDeadline(c.l.tuning.now().Add(timeout))
+	if c.stopping.Load() {
+		return false, true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := c.tls.HandshakeContext(ctx); err != nil {
+		var ne net.Error
+		isTimeout := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || (errors.As(err, &ne) && ne.Timeout())
+		return false, isTimeout || c.stopping.Load() || c.l.isClosing()
+	}
+	_ = c.tcp.SetDeadline(time.Time{})
+	if c.stopping.Load() {
+		return false, true
+	}
+	return true, false
+}
+
 // serve reads messages until the client closes the connection, takes too long, or sends something
 // that is not a query. The answers to what was read are still sent.
 func (c *conn) serve() {
+	if c.tls != nil {
+		if ok, abrupt := c.handshake(); !ok {
+			if abrupt {
+				c.abort()
+			} else {
+				_ = c.tcp.Close()
+			}
+			c.l.conns.remove(c)
+			return
+		}
+	}
 	for {
 		// The limit is for the whole message: it does not start again with each byte.
 		_ = c.stream.SetReadDeadline(c.l.tuning.now().Add(c.l.tuning.idle))
@@ -155,7 +215,11 @@ func (c *conn) serve() {
 			if !c.l.enqueueTCPUpdate(j) {
 				var b [headerLen]byte
 				reply := bare(b[:], j.msg, dns.RCodeServFail)
-				j.conn.reply(reply, j.start, c.l.dropTally)
+				dropTally := c.l.dropTally
+				if c.transport() == DoT && c.l.dotDropTally != nil {
+					dropTally = c.l.dotDropTally
+				}
+				j.conn.reply(reply, j.start, dropTally)
 				c.l.conns.give(j.conn, j.buf)
 			}
 			continue
@@ -174,6 +238,9 @@ func (c *conn) serve() {
 // longer than it may: then the system forgets the rest.
 func (c *conn) finish() {
 	_ = c.tcp.SetWriteDeadline(c.l.tuning.now().Add(c.l.tuning.idle))
+	if c.tls != nil {
+		_ = c.tls.CloseWrite()
+	}
 	if err := sendRest(c.tcp); err != nil {
 		c.abort()
 	} else {
@@ -185,6 +252,10 @@ func (c *conn) finish() {
 // stopReading makes serve end as soon as the answers are sent.
 func (c *conn) stopReading() {
 	c.stopping.Store(true)
+	if c.handshaking.Load() {
+		_ = c.tcp.SetDeadline(past)
+		return
+	}
 	_ = c.stream.SetReadDeadline(past)
 }
 
@@ -235,12 +306,22 @@ func (c *conn) discard(n int) bool {
 	return err == nil
 }
 
-// work answers the messages of all connections. It never waits for a client. The answers count in t
-// when they are sent, which other goroutines do.
-func (l *Listener) work(t *tally) {
+// work answers the messages of all TCP and DoT connections. It never waits for a client. The
+// answers count in their transport tally when they are sent, which other goroutines do.
+func (l *Listener) work(tcpTally, dotTally *tally) {
 	buf := make([]byte, dns.MaxMessageLen)
 	for j := range l.jobs {
-		reply := l.respond(buf, Query{Message: j.msg, Source: j.conn.source, Port: j.conn.port, Transport: TCP})
+		tr := j.conn.transport()
+		reply := l.respond(buf, Query{Message: j.msg, Source: j.conn.source, Port: j.conn.port, Transport: tr})
+		t := tcpTally
+		if tr == DoT {
+			if dotTally != nil {
+				t = dotTally
+			}
+			if reply.Message != nil && !l.limiter.allow(j.conn.source, &reply) {
+				reply = Reply{}
+			}
+		}
 		j.conn.reply(reply, j.start, t)
 		l.conns.give(j.conn, j.buf) // not before: the reply may still refer to the message
 	}

@@ -942,7 +942,7 @@ func TestAcceptErrors(t *testing.T) {
 		tun := testTuning()
 		tun.sleep = p.sleep
 		l := &Listener{log: &logs{}, conns: newConnTable(tun), closing: make(chan struct{}), tuning: tun}
-		l.accept(s)
+		l.accept(s, nil)
 		l.conns.abortAll()
 		l.producers.Wait()
 		want := len(tt.results)

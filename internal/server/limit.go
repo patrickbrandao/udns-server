@@ -123,6 +123,33 @@ func (l *limiter) check(source netip.Addr, r *Reply) verdict {
 	return v
 }
 
+// allow counts an answer over DoT or DoH (specs/018) and reports whether it may be sent.
+// Unlike UDP, there is no TC slip: every answer over the per-source limit is dropped.
+func (l *limiter) allow(source netip.Addr, r *Reply) bool {
+	if l == nil || (l.equal.interval == 0 && l.all.interval == 0) {
+		return true
+	}
+	for _, p := range l.exempt {
+		if p.Contains(source) {
+			return true
+		}
+	}
+	now := l.now().Sub(l.start)
+	cost := tsigCost(r.tsigBytes)
+	if l.equal.interval > 0 && l.equal.countCost(l.key(source, r), now, cost) != pass {
+		l.dropped.Add(1)
+		return false
+	}
+	if l.all.interval > 0 {
+		network := sourceNetwork(source, 24).Addr().As16()
+		if l.all.countCost(maphash.Bytes(l.seed, network[:]), now, cost) != pass {
+			l.dropped.Add(1)
+			return false
+		}
+	}
+	return true
+}
+
 // countCost counts an answer of the given cost at the time now, since limiter.start.
 func (t *rateTable) countCost(key uint64, now time.Duration, cost int) verdict {
 	set := &t.sets[key%uint64(len(t.sets))]

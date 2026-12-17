@@ -1,0 +1,1062 @@
+package server
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math/big"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
+)
+
+func signTestZone(t testing.TB, base *dns.Zone, key *dnssec.PrivateKey, now time.Time) *dns.Zone {
+	t.Helper()
+	apexSets, err := dnssec.ApexSets(base.Name(), 3600, dnssec.NSEC3, key.Public())
+	must(t, err)
+	withApex := base.WithApexSets(apexSets...)
+	signing, err := dnssec.Start(withApex, dnssec.Config{Keys: []*dnssec.PrivateKey{key}, Denial: dnssec.NSEC3}, nil)
+	must(t, err)
+	must(t, signing.Sign(now, signing.Missing()))
+	signed, err := signing.Finish()
+	must(t, err)
+	return withApex.With(signed)
+}
+
+// testSelfSignedCert generates an in-memory ECDSA P-256 certificate for DoT tests.
+func testSelfSignedCert(t testing.TB, cn string) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(t, err)
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	must(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: cn},
+		DNSNames:     []string{cn, "localhost"},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	must(t, err)
+	leaf, err := x509.ParseCertificate(der)
+	must(t, err)
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+		Leaf:        leaf,
+	}
+}
+
+func testDoTTLSConfig(cert *tls.Certificate) *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return cert, nil
+		},
+	}
+}
+
+func dialDoT(t testing.TB, addr netip.AddrPort, cfg *tls.Config) *tls.Conn {
+	t.Helper()
+	if cfg == nil {
+		cfg = &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // G402: self-signed test certificate
+			NextProtos:         []string{"dot"},
+			MinVersion:         tls.VersionTLS12,
+		}
+	}
+	d := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: patience},
+		Config:    cfg,
+	}
+	raw, err := d.DialContext(t.Context(), "tcp", addr.String())
+	must(t, err)
+	tc, ok := raw.(*tls.Conn)
+	if !ok {
+		_ = raw.Close()
+		t.Fatalf("unexpected conn type %T", raw)
+	}
+	t.Cleanup(func() { _ = tc.Close() })
+	must(t, tc.SetDeadline(time.Now().Add(patience)))
+	return tc
+}
+
+func dotSend(t testing.TB, c net.Conn, msg []byte) {
+	t.Helper()
+	_, err := c.Write(framed(len(msg), msg))
+	must(t, err)
+}
+
+func dotRecv(t testing.TB, c net.Conn) []byte {
+	t.Helper()
+	var head [2]byte
+	_, err := io.ReadFull(c, head[:])
+	must(t, err)
+	buf := make([]byte, binary.BigEndian.Uint16(head[:]))
+	_, err = io.ReadFull(c, buf)
+	must(t, err)
+	return buf
+}
+
+func dotAsk(t testing.TB, c net.Conn, msg []byte) []byte {
+	t.Helper()
+	dotSend(t, c, msg)
+	return dotRecv(t, c)
+}
+
+func TestTransportString(t *testing.T) {
+	if TransportDoT != DoT || TransportDoH != DoH {
+		t.Fatalf("aliases mismatch: TransportDoT=%v DoT=%v TransportDoH=%v DoH=%v", TransportDoT, DoT, TransportDoH, DoH)
+	}
+	for tr, want := range map[Transport]string{
+		UDP:           "udp",
+		TCP:           "tcp",
+		DoT:           "dot",
+		DoH:           "doh",
+		Transport(99): "tcp",
+	} {
+		if got := tr.String(); got != want {
+			t.Errorf("Transport(%d).String() = %q, want %q", tr, got, want)
+		}
+	}
+}
+
+func TestDoTBasicVersionsAndALPN(t *testing.T) {
+	eachFamily(t, func(t *testing.T, address string) {
+		lines := apex + "www A 192.0.2.1\n"
+		for i := range 30 {
+			lines += fmt.Sprintf("huge TXT %d%s\n", i, strings.Repeat("x", 150))
+		}
+		key := testKey(t, 1)
+		z := signTestZone(t, zoneOf(t, "example", lines), key, time.Now())
+
+		r, _ := newResponder(zonesOf(z))
+		cert := testSelfSignedCert(t, "dot.example")
+		// Intentionally omit MinVersion and NextProtos to confirm prepareDoTConfig enforces TLS 1.2+ and ALPN "dot".
+		tlsCfg := &tls.Config{
+			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				return &cert, nil
+			},
+		}
+		l := startAt(t, Options{DoTAddress: address, TLSConfig: tlsCfg, Handler: r.Respond}, testTuning())
+		if len(l.Addrs()) != 0 {
+			t.Fatalf("expected no plain DNS addrs, got %v", l.Addrs())
+		}
+		dotAddrs := l.DoTAddrs()
+		if len(dotAddrs) != 1 {
+			t.Fatalf("expected 1 DoT addr, got %v", dotAddrs)
+		}
+
+		for _, ver := range []struct {
+			name string
+			v    uint16
+		}{
+			{"TLS1.2", tls.VersionTLS12},
+			{"TLS1.3", tls.VersionTLS13},
+		} {
+			t.Run(ver.name, func(t *testing.T) {
+				c := dialDoT(t, dotAddrs[0], &tls.Config{
+					InsecureSkipVerify: true, //nolint:gosec // G402: self-signed test certificate
+					MinVersion:         ver.v,
+					MaxVersion:         ver.v,
+					NextProtos:         []string{"dot"},
+				})
+				st := c.ConnectionState()
+				if st.Version != ver.v {
+					t.Fatalf("TLS version = %#x, want %#x", st.Version, ver.v)
+				}
+				if st.NegotiatedProtocol != "dot" {
+					t.Fatalf("ALPN = %q, want %q", st.NegotiatedProtocol, "dot")
+				}
+
+				// Standard A query.
+				got := show(t, dotAsk(t, c, ask("www.example", dns.TypeA).pack(t)))
+				if !strings.HasPrefix(got, "NOERROR AA") || !strings.Contains(got, "192.0.2.1") {
+					t.Errorf("A query: %s", got)
+				}
+
+				// Large TXT response (> 1232 bytes) must not truncate even when client advertises 512 B EDNS UDP size.
+				bigQ := ask("huge.example", dns.TypeTXT)
+				bigQ.edns = &dns.EDNS{UDPSize: 512}
+				bigReply := dotAsk(t, c, bigQ.pack(t))
+				var bigMsg dns.Message
+				must(t, bigMsg.Unpack(bigReply))
+				if len(bigReply) <= MaxUDPSize || bigMsg.Header.Truncated || bigMsg.Header.RCode != dns.RCodeNoError {
+					t.Errorf("large DoT reply: len=%d tc=%v rcode=%v", len(bigReply), bigMsg.Header.Truncated, bigMsg.Header.RCode)
+				}
+
+				// DNSSEC query (DO=1) returns RRSIG records.
+				secReply := dotAsk(t, c, askDO("www.example", dns.TypeA, 0).pack(t))
+				var secMsg dns.Message
+				must(t, secMsg.Unpack(secReply))
+				hasRRSIG := false
+				for rec := range secMsg.Records(dns.SectionAnswer) {
+					if rec.Type == dns.TypeRRSIG {
+						hasRRSIG = true
+					}
+				}
+				if !hasRRSIG {
+					t.Errorf("expected RRSIG in DoT DNSSEC reply")
+				}
+
+				// Unhosted zone returns REFUSED (specs/018:18).
+				refused := show(t, dotAsk(t, c, ask("www.unhosted.invalid", dns.TypeA).pack(t)))
+				if !strings.HasPrefix(refused, "REFUSED") {
+					t.Errorf("unhosted zone: %s", refused)
+				}
+
+				// NXDOMAIN.
+				nxd := show(t, dotAsk(t, c, ask("missing.example", dns.TypeA).pack(t)))
+				if !strings.HasPrefix(nxd, "NXDOMAIN AA") {
+					t.Errorf("NXDOMAIN: %s", nxd)
+				}
+			})
+		}
+
+		// Malformed query returns FORMERR and closes connection cleanly.
+		cBad := dialDoT(t, dotAddrs[0], nil)
+		badQ := ask("www.example", dns.TypeA).pack(t)
+		badQ[5] = 2 // QDCOUNT=2 -> FORMERR
+		badRep := dotAsk(t, cBad, badQ)
+		if dns.RCode(badRep[3]&0xf) != dns.RCodeFormErr {
+			t.Errorf("expected FORMERR, got %v", dns.RCode(badRep[3]&0xf))
+		}
+		if n, err := io.Copy(io.Discard, cBad); n != 0 || err != nil {
+			t.Errorf("expected clean EOF after FORMERR, got n=%d err=%v", n, err)
+		}
+
+		must(t, l.Shutdown(t.Context()))
+		stats := l.Stats()
+		gotCounts := counts(t, stats)
+		if gotCounts["dot A NOERROR"] != 4 || gotCounts["dot TXT NOERROR"] != 2 || gotCounts["dot A REFUSED"] != 2 || gotCounts["dot A NXDOMAIN"] != 2 || gotCounts["dot none FORMERR"] != 1 {
+			t.Errorf("unexpected DoT stats: %v", gotCounts)
+		}
+	})
+}
+
+func TestDoTPipelining(t *testing.T) {
+	r, _ := newResponder(testZones(t))
+	const pipelineN = 16
+	var arrived atomic.Int32
+	allArrived := make(chan struct{})
+	cert := testSelfSignedCert(t, "pipe.example")
+
+	l := startAt(t, Options{
+		DoTAddress: "127.0.0.1:0",
+		TLSConfig:  testDoTTLSConfig(&cert),
+		Handler: func(buf []byte, q Query) Reply {
+			if q.Transport != DoT {
+				t.Errorf("expected DoT transport, got %v", q.Transport)
+			}
+			if arrived.Add(1) == pipelineN {
+				close(allArrived)
+			}
+			<-allArrived
+			return r.Respond(buf, q)
+		},
+	}, testTuning())
+
+	c := dialDoT(t, l.DoTAddrs()[0], nil)
+	baseQ := ask("www.example", dns.TypeA).pack(t)
+	for i := range pipelineN {
+		dotSend(t, c, withID(baseQ, 100+i))
+	}
+	seen := make(map[uint16]bool, pipelineN)
+	for range pipelineN {
+		rep := dotRecv(t, c)
+		id := binary.BigEndian.Uint16(rep[:2])
+		if seen[id] {
+			t.Fatalf("duplicate reply ID %d", id)
+		}
+		seen[id] = true
+		if dns.RCode(rep[3]&0xf) != dns.RCodeNoError {
+			t.Errorf("id %d: rcode %v", id, dns.RCode(rep[3]&0xf))
+		}
+	}
+	if len(seen) != pipelineN {
+		t.Fatalf("got %d replies, want %d", len(seen), pipelineN)
+	}
+}
+
+// TestDoTCertificateRotationKeepsActiveConnections verifies specs/018:36:
+// replacing the certificate returned by GetCertificate never drops in-flight or open DoT
+// connections, while new connections immediately receive the new certificate.
+func TestDoTCertificateRotationKeepsActiveConnections(t *testing.T) {
+	cert1 := testSelfSignedCert(t, "cert-one.example")
+	cert2 := testSelfSignedCert(t, "cert-two.example")
+
+	var current atomic.Pointer[tls.Certificate]
+	current.Store(&cert1)
+
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return current.Load(), nil
+		},
+	}
+
+	l := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: tlsCfg}, testTuning())
+	addr := l.DoTAddrs()[0]
+
+	// Open connection A before rotation.
+	connA := dialDoT(t, addr, nil)
+	if got := connA.ConnectionState().PeerCertificates[0].Subject.CommonName; got != "cert-one.example" {
+		t.Fatalf("connA cert CN = %q, want cert-one.example", got)
+	}
+	q := ask("www.example", dns.TypeA).pack(t)
+	if got := show(t, dotAsk(t, connA, withID(q, 1))); !strings.HasPrefix(got, "NOERROR AA") {
+		t.Fatalf("connA query 1 before rotation: %s", got)
+	}
+
+	// Swap certificate dynamically without restarting the listener.
+	current.Store(&cert2)
+
+	// Existing connection A must stay open and answer subsequent queries.
+	if got := show(t, dotAsk(t, connA, withID(q, 2))); !strings.HasPrefix(got, "NOERROR AA") {
+		t.Fatalf("connA query 2 after rotation: %s", got)
+	}
+
+	// New connection B must immediately present cert2.
+	connB := dialDoT(t, addr, nil)
+	if got := connB.ConnectionState().PeerCertificates[0].Subject.CommonName; got != "cert-two.example" {
+		t.Fatalf("connB cert CN = %q, want cert-two.example", got)
+	}
+	if got := show(t, dotAsk(t, connB, withID(q, 3))); !strings.HasPrefix(got, "NOERROR AA") {
+		t.Fatalf("connB query 3: %s", got)
+	}
+
+	// Connection A still works after connection B negotiated the new certificate.
+	if got := show(t, dotAsk(t, connA, withID(q, 4))); !strings.HasPrefix(got, "NOERROR AA") {
+		t.Fatalf("connA query 4 after connB: %s", got)
+	}
+}
+
+func TestDoTRejectsOldTLSAndPlaintext(t *testing.T) {
+	cert := testSelfSignedCert(t, "strict.example")
+	var failCert atomic.Bool
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if failCert.Load() {
+				return nil, errors.New("certificate temporarily unavailable")
+			}
+			return &cert, nil
+		},
+	}
+	l := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: tlsCfg}, testTuning())
+	addr := l.DoTAddrs()[0]
+
+	// TLS 1.1 client must be rejected.
+	oldDialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: patience},
+		Config: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // G402: testing server rejection of TLS 1.1
+			MinVersion:         tls.VersionTLS10,
+			MaxVersion:         tls.VersionTLS11,
+		},
+	}
+	if c, err := oldDialer.DialContext(t.Context(), "tcp", addr.String()); err == nil {
+		_ = c.Close()
+		t.Fatal("expected TLS 1.1 handshake to fail")
+	}
+
+	// Plain-text DNS query sent to DoT port must be rejected cleanly.
+	var d net.Dialer
+	plain, err := d.DialContext(t.Context(), "tcp", addr.String())
+	must(t, err)
+	must(t, plain.SetDeadline(time.Now().Add(patience)))
+	q := ask("www.example", dns.TypeA).pack(t)
+	_, _ = plain.Write(framed(len(q), q))
+	buf := make([]byte, 256)
+	for {
+		_, rerr := plain.Read(buf)
+		if rerr != nil {
+			break
+		}
+	}
+	_ = plain.Close()
+
+	// Plain HTTP text sent to DoT port must be rejected cleanly.
+	httpPlain, err := d.DialContext(t.Context(), "tcp", addr.String())
+	must(t, err)
+	must(t, httpPlain.SetDeadline(time.Now().Add(patience)))
+	_, _ = httpPlain.Write([]byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	for {
+		_, rerr := httpPlain.Read(buf)
+		if rerr != nil {
+			break
+		}
+	}
+	_ = httpPlain.Close()
+
+	// GetCertificate returning an error closes the connection cleanly without harming the listener.
+	failCert.Store(true)
+	errDialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: patience},
+		Config: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // G402: self-signed test certificate
+			MinVersion:         tls.VersionTLS12,
+		},
+	}
+	if c, err := errDialer.DialContext(t.Context(), "tcp", addr.String()); err == nil {
+		_ = c.Close()
+		t.Fatal("expected handshake to fail when GetCertificate returns an error")
+	}
+	failCert.Store(false)
+
+	// No leaked connections, and valid TLS 1.3 queries continue working.
+	eventually(t, "rejected DoT connections cleaned up", func() bool { return l.Stats().Connections == 0 })
+	valid := dialDoT(t, addr, nil)
+	if got := show(t, dotAsk(t, valid, q)); !strings.HasPrefix(got, "NOERROR AA") {
+		t.Errorf("valid DoT query after rejections: %s", got)
+	}
+}
+
+func TestDoTHandshakeTimeoutAndShutdown(t *testing.T) {
+	cert := testSelfSignedCert(t, "timeout.example")
+
+	t.Run("handshake timeout", func(t *testing.T) {
+		tun := testTuning()
+		tun.handshake = 40 * time.Millisecond
+		l := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert)}, tun)
+		var d net.Dialer
+		stalled, err := d.DialContext(t.Context(), "tcp", l.DoTAddrs()[0].String())
+		must(t, err)
+		defer func() { _ = stalled.Close() }()
+		must(t, stalled.SetDeadline(time.Now().Add(patience)))
+		// Client sends nothing; server must abort after handshake timeout.
+		if _, err := stalled.Read(make([]byte, 16)); err == nil {
+			t.Fatal("expected stalled handshake connection to be closed")
+		}
+		eventually(t, "stalled handshake removed", func() bool { return l.Stats().Connections == 0 })
+	})
+
+	t.Run("shutdown cancels stalled handshake", func(t *testing.T) {
+		tun := testTuning()
+		tun.handshake = 30 * time.Second
+		r, _ := newResponder(testZones(t))
+		l, err := listen(t.Context(), Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert), Handler: r.Respond, Logger: &logs{}}, tun)
+		must(t, err)
+		var d net.Dialer
+		stalled, err := d.DialContext(t.Context(), "tcp", l.DoTAddrs()[0].String())
+		must(t, err)
+		defer func() { _ = stalled.Close() }()
+		eventually(t, "stalled handshake admitted", func() bool { return l.Stats().Connections == 1 })
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if err := l.Shutdown(ctx); err != nil {
+			t.Fatalf("Shutdown blocked on stalled TLS handshake: %v", err)
+		}
+	})
+}
+
+func TestDoTConnectionLimitsAndSharedTable(t *testing.T) {
+	cert := testSelfSignedCert(t, "limits.example")
+
+	t.Run("per-source shared across TCP and DoT", func(t *testing.T) {
+		tun := testTuning()
+		tun.conns = 10
+		tun.perSource = 2
+		l := startAt(t, Options{Address: "127.0.0.1:0", DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert)}, tun)
+
+		c1 := dialDoT(t, l.DoTAddrs()[0], nil)
+		c2 := dialDoT(t, l.DoTAddrs()[0], nil)
+		q := ask("www.example", dns.TypeA).pack(t)
+		_ = dotAsk(t, c1, q)
+		_ = dotAsk(t, c2, q)
+
+		// 3rd DoT connection from same IP must be refused.
+		d3 := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: patience},
+			Config:    &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, //nolint:gosec // G402: self-signed test cert
+		}
+		if c3, err := d3.DialContext(t.Context(), "tcp", l.DoTAddrs()[0].String()); err == nil {
+			_ = c3.Close()
+			t.Fatal("expected 3rd DoT connection from same source to be refused")
+		}
+		// Plain TCP connection from same IP must also be refused because connTable is shared.
+		// On fast loopback stacks (e.g. macOS), the server's SetLinger(0) RST may arrive before
+		// DialContext even returns; either a dial error or an immediate closed/reset read proves refusal.
+		var rawDial net.Dialer
+		if raw, err := rawDial.DialContext(t.Context(), "tcp", l.Addrs()[0].String()); err == nil {
+			defer func() { _ = raw.Close() }()
+			must(t, raw.SetDeadline(time.Now().Add(patience)))
+			client{t, raw}.wantClosed("plain TCP refused when DoT holds perSource slots")
+		}
+		eventually(t, "ConnectionsRefused >= 2", func() bool { return l.Stats().ConnectionsRefused >= 2 })
+		// Existing DoT connections still work.
+		if got := show(t, dotAsk(t, c1, q)); !strings.HasPrefix(got, "NOERROR AA") {
+			t.Errorf("c1 after refusal: %s", got)
+		}
+	})
+
+	t.Run("total limit evicts oldest idle DoT connection", func(t *testing.T) {
+		tun := testTuning()
+		tun.conns = 2
+		tun.perSource = 5
+		l := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert)}, tun)
+
+		c1 := dialDoT(t, l.DoTAddrs()[0], nil)
+		c2 := dialDoT(t, l.DoTAddrs()[0], nil)
+		q := ask("www.example", dns.TypeA).pack(t)
+		_ = dotAsk(t, c1, q)
+		_ = dotAsk(t, c2, q)
+
+		c3 := dialDoT(t, l.DoTAddrs()[0], nil)
+		if got := show(t, dotAsk(t, c3, q)); !strings.HasPrefix(got, "NOERROR AA") {
+			t.Errorf("c3: %s", got)
+		}
+		// c1 was longest without use and should have been evicted.
+		if _, err := c1.Read(make([]byte, 16)); err == nil {
+			t.Error("expected oldest idle DoT connection c1 to be evicted")
+		}
+		if s := l.Stats(); s.ConnectionsEvicted < 1 {
+			t.Errorf("ConnectionsEvicted = %d, want >= 1", s.ConnectionsEvicted)
+		}
+	})
+}
+
+func TestDoTRateLimitAndUpdate(t *testing.T) {
+	cert := testSelfSignedCert(t, "rl.example")
+
+	t.Run("per-source rate limit", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			DoTAddress:       "127.0.0.1:0",
+			TLSConfig:        testDoTTLSConfig(&cert),
+			RateLimit:        3,
+			RateLimitNetwork: 5,
+		}, tun)
+		addr := l.DoTAddrs()[0]
+
+		q1 := ask("www.example", dns.TypeA).pack(t)
+		q2 := ask("mail.example", dns.TypeMX).pack(t)
+
+		c := dialDoT(t, addr, nil)
+		for i := range 3 {
+			if got := show(t, dotAsk(t, c, withID(q1, i+1))); !strings.HasPrefix(got, "NOERROR AA") {
+				t.Fatalf("query %d: %s", i+1, got)
+			}
+		}
+		// 4th identical query exceeds RateLimit=3: answer is dropped and stream closes.
+		dotSend(t, c, withID(q1, 4))
+		if _, err := c.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected rate-limited DoT query to be dropped without reply")
+		}
+		eventually(t, "DoT answer dropped", func() bool { return l.Stats().AnswersDropped >= 1 })
+
+		// Different name still passes up to RateLimitNetwork=5 (3 already counted + 2 = 5).
+		c2 := dialDoT(t, addr, nil)
+		for i := range 2 {
+			if got := show(t, dotAsk(t, c2, withID(q2, 10+i))); !strings.HasPrefix(got, "NOERROR AA") {
+				t.Fatalf("q2 #%d: %s", i+1, got)
+			}
+		}
+		// 6th total query exceeds RateLimitNetwork=5.
+		dotSend(t, c2, withID(q2, 12))
+		if _, err := c2.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected network-limited DoT query to be dropped")
+		}
+		eventually(t, "network-limited DoT answer dropped", func() bool { return l.Stats().AnswersDropped >= 2 })
+
+		// After advancing the clock, queries succeed again.
+		clock.add(2 * time.Second)
+		c3 := dialDoT(t, addr, nil)
+		if got := show(t, dotAsk(t, c3, withID(q1, 20))); !strings.HasPrefix(got, "NOERROR AA") {
+			t.Errorf("after window reset: %s", got)
+		}
+	})
+
+	t.Run("exempt prefix", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			DoTAddress:       "127.0.0.1:0",
+			TLSConfig:        testDoTTLSConfig(&cert),
+			RateLimit:        1,
+			RateLimitNetwork: 1,
+			RateLimitExempt:  []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+		}, tun)
+		c := dialDoT(t, l.DoTAddrs()[0], nil)
+		q := ask("www.example", dns.TypeA).pack(t)
+		for i := range 5 {
+			if got := show(t, dotAsk(t, c, withID(q, i+1))); !strings.HasPrefix(got, "NOERROR AA") {
+				t.Fatalf("exempt query %d: %s", i+1, got)
+			}
+		}
+		if s := l.Stats(); s.AnswersDropped != 0 {
+			t.Errorf("AnswersDropped = %d, want 0", s.AnswersDropped)
+		}
+	})
+
+	t.Run("DNS UPDATE over DoT", func(t *testing.T) {
+		l := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert)}, testTuning())
+		c := dialDoT(t, l.DoTAddrs()[0], nil)
+		upd := buildUpdate(t, 0x3344, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+		rep := dotAsk(t, c, upd)
+		if dns.RCode(rep[3]&0xf) != dns.RCodeRefused {
+			t.Errorf("unsigned UPDATE over DoT: rcode = %v, want REFUSED", dns.RCode(rep[3]&0xf))
+		}
+	})
+
+	t.Run("DNS UPDATE over DoT rate-limited and queue-full", func(t *testing.T) {
+		release := make(chan struct{})
+		started := make(chan struct{}, 2)
+		r, _ := newResponder(testZones(t))
+		tun := testTuning()
+		tun.updateWorkers = 1
+		tun.updateQueue = 1
+		clock := &sharedClock{t: time.Now()}
+		tun.now = clock.now
+		l := startAt(t, Options{
+			DoTAddress: "127.0.0.1:0",
+			TLSConfig:  testDoTTLSConfig(&cert),
+			RateLimit:  1,
+			Handler: func(buf []byte, q Query) Reply {
+				if isUpdateMessage(q.Message) {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+				return r.Respond(buf, q)
+			},
+		}, tun)
+		c := dialDoT(t, l.DoTAddrs()[0], nil)
+		u1 := buildUpdate(t, 1, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+		u2 := buildUpdate(t, 2, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+		u3 := buildUpdate(t, 3, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+		dotSend(t, c, u1)
+		<-started
+		dotSend(t, c, u2) // fills updateQueue (len 1)
+		dotSend(t, c, u3) // overflows updateQueue -> immediate SERVFAIL via dotDropTally
+		rep := dotRecv(t, c)
+		if binary.BigEndian.Uint16(rep[:2]) != 3 || dns.RCode(rep[3]&0xf) != dns.RCodeServFail {
+			t.Errorf("expected SERVFAIL for overflowed DoT update, got id=%d rcode=%v", binary.BigEndian.Uint16(rep[:2]), dns.RCode(rep[3]&0xf))
+		}
+		close(release)
+		// u1 gets REFUSED, u2 gets rate-limited (RateLimit=1 on same REFUSED reply).
+		rep1 := dotRecv(t, c)
+		if dns.RCode(rep1[3]&0xf) != dns.RCodeRefused {
+			t.Errorf("expected REFUSED for u1, got %v", dns.RCode(rep1[3]&0xf))
+		}
+		eventually(t, "DoT update dropped by rate limit", func() bool { return l.Stats().AnswersDropped >= 1 })
+	})
+}
+
+func TestDoTConfigAndOpenErrors(t *testing.T) {
+	cert := testSelfSignedCert(t, "err.example")
+	r, _ := newResponder(testZones(t))
+
+	cases := []struct {
+		name string
+		opt  Options
+		want string
+	}{
+		{"missing both addresses", Options{Handler: r.Respond, Logger: &logs{}}, "missing address"},
+		{"nil TLSConfig", Options{DoTAddress: "127.0.0.1:0", Handler: r.Respond, Logger: &logs{}}, "TLS configuration"},
+		{"empty TLSConfig", Options{DoTAddress: "127.0.0.1:0", TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}, Handler: r.Respond, Logger: &logs{}}, "TLS configuration"},
+		{"MaxVersion below TLS 1.2", Options{
+			DoTAddress: "127.0.0.1:0",
+			TLSConfig: &tls.Config{ //nolint:gosec // G402: testing validation of MaxVersion < TLS 1.2
+				Certificates: []tls.Certificate{cert},
+				MaxVersion:   tls.VersionTLS11,
+			},
+			Handler: r.Respond,
+			Logger:  &logs{},
+		}, "MaxVersion"},
+		{"bad DoT port", Options{DoTAddress: "127.0.0.1:bad", TLSConfig: testDoTTLSConfig(&cert), Handler: r.Respond, Logger: &logs{}}, "listening address: port"},
+		{"unassignable DoT IP", Options{DoTAddress: "192.0.2.1:0", TLSConfig: testDoTTLSConfig(&cert), Handler: r.Respond, Logger: &logs{}}, "assign"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := Listen(t.Context(), tc.opt)
+			if err == nil {
+				_ = l.Shutdown(t.Context())
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %q, want substring %q", err.Error(), tc.want)
+			}
+		})
+	}
+
+	// If Address succeeds and DoTAddress fails, plain UDP/TCP sockets are closed cleanly.
+	occupied, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	must(t, err)
+	defer func() { _ = occupied.Close() }()
+	if l, err := Listen(t.Context(), Options{
+		Address:    "127.0.0.1:0",
+		DoTAddress: occupied.Addr().String(),
+		TLSConfig:  testDoTTLSConfig(&cert),
+		Handler:    r.Respond,
+		Logger:     &logs{},
+	}); err == nil {
+		_ = l.Shutdown(t.Context())
+		t.Fatal("expected error for occupied DoT address")
+	}
+
+	// Wildcard DoTAddress ":0" opens cleanly via public Listen.
+	l, err := Listen(t.Context(), Options{
+		DoTAddress: ":0",
+		TLSConfig:  testDoTTLSConfig(&cert),
+		Handler:    r.Respond,
+		Logger:     &logs{},
+	})
+	must(t, err)
+	if len(l.DoTAddrs()) == 0 {
+		t.Fatal("expected at least one DoTAddr for :0")
+	}
+	must(t, l.Shutdown(t.Context()))
+}
+
+func TestRespondDoH(t *testing.T) {
+	lines := apex + "www A 192.0.2.1\n"
+	for i := range 30 {
+		lines += fmt.Sprintf("huge TXT %d%s\n", i, strings.Repeat("y", 150))
+	}
+	key := testKey(t, 2)
+	z := signTestZone(t, zoneOf(t, "example", lines), key, time.Now())
+
+	clock := &sharedClock{t: time.Now()}
+	tsigClient, tsigKey := newTSIGClient(t, "doh-key.example", dns.TSIGHMACSHA256)
+
+	r := NewResponderWithOptions(ResponderOptions{
+		Source: zonesOf(z),
+		Logger: &logs{},
+		Keys:   staticTSIGKeys{tsigClient.name: {Key: tsigKey}},
+		Now:    clock.now,
+	})
+	clientIP := netip.MustParseAddr("::ffff:192.0.2.50") // IPv4-in-IPv6 mapped
+
+	// 1. Standard A query.
+	rep1, limited, ok := r.RespondDoH(t.Context(), clientIP, 44321, ask("www.example", dns.TypeA).pack(t))
+	if !ok || limited {
+		t.Fatalf("A query: ok=%v limited=%v", ok, limited)
+	}
+	if got := show(t, rep1); !strings.HasPrefix(got, "NOERROR AA") || !strings.Contains(got, "192.0.2.1") {
+		t.Errorf("A query: %s", got)
+	}
+
+	// 2. Large TXT (> 1232 bytes) with small EDNS UDP size still returns full wire answer.
+	bigQ := ask("huge.example", dns.TypeTXT)
+	bigQ.edns = &dns.EDNS{UDPSize: 512}
+	repBig, limited, ok := r.RespondDoH(t.Context(), clientIP, 44322, bigQ.pack(t))
+	if !ok || limited || len(repBig) <= MaxUDPSize {
+		t.Fatalf("large DoH query: ok=%v limited=%v len=%d", ok, limited, len(repBig))
+	}
+	var bigMsg dns.Message
+	must(t, bigMsg.Unpack(repBig))
+	if bigMsg.Header.Truncated {
+		t.Error("expected DoH response not to be truncated")
+	}
+	// Ensure rep1 was cloned and not overwritten by subsequent pooled buffer use.
+	if got := show(t, rep1); !strings.HasPrefix(got, "NOERROR AA") || !strings.Contains(got, "192.0.2.1") {
+		t.Errorf("rep1 mutated after subsequent call: %s", got)
+	}
+
+	// 3. DNSSEC (DO=1).
+	repSec, limited, ok := r.RespondDoH(t.Context(), netip.MustParseAddr("fe80::1%eth0"), 44323, askDO("www.example", dns.TypeA, 0).pack(t))
+	if !ok || limited {
+		t.Fatalf("DNSSEC DoH query: ok=%v limited=%v", ok, limited)
+	}
+	var secMsg dns.Message
+	must(t, secMsg.Unpack(repSec))
+	hasRRSIG := false
+	for rec := range secMsg.Records(dns.SectionAnswer) {
+		if rec.Type == dns.TypeRRSIG {
+			hasRRSIG = true
+		}
+	}
+	if !hasRRSIG {
+		t.Error("expected RRSIG in DoH DNSSEC response")
+	}
+
+	// 4. Unhosted zone -> REFUSED (specs/018:18).
+	repRef, limited, ok := r.RespondDoH(t.Context(), clientIP, 44324, ask("www.unhosted.invalid", dns.TypeA).pack(t))
+	if !ok || limited || !strings.HasPrefix(show(t, repRef), "REFUSED") {
+		t.Errorf("unhosted DoH query: ok=%v limited=%v reply=%s", ok, limited, show(t, repRef))
+	}
+
+	// 5. NXDOMAIN, FORMERR, BADVERS, NOTIMP.
+	repNX, _, ok := r.RespondDoH(t.Context(), clientIP, 44325, ask("nope.example", dns.TypeA).pack(t))
+	if !ok || !strings.HasPrefix(show(t, repNX), "NXDOMAIN AA") {
+		t.Errorf("NXDOMAIN: ok=%v %s", ok, show(t, repNX))
+	}
+	badQ := ask("www.example", dns.TypeA).pack(t)
+	badQ[5] = 2
+	repForm, _, ok := r.RespondDoH(t.Context(), clientIP, 44326, badQ)
+	if !ok || dns.RCode(repForm[3]&0xf) != dns.RCodeFormErr {
+		t.Errorf("FORMERR: ok=%v", ok)
+	}
+	verQ := ask("www.example", dns.TypeA)
+	verQ.edns = &dns.EDNS{UDPSize: 1232, Version: 1}
+	repVer, _, ok := r.RespondDoH(t.Context(), clientIP, 44327, verQ.pack(t))
+	if !ok {
+		t.Fatal("BADVERS: expected ok=true")
+	}
+	var verMsg dns.Message
+	must(t, verMsg.Unpack(repVer))
+	if verMsg.Header.RCode != dns.RCodeBadVers {
+		t.Errorf("BADVERS rcode = %v", verMsg.Header.RCode)
+	}
+	notifyQ := ask("www.example", dns.TypeSOA)
+	notifyQ.header.Opcode = dns.OpcodeNotify
+	repNI, _, ok := r.RespondDoH(t.Context(), clientIP, 44328, notifyQ.pack(t))
+	if !ok || dns.RCode(repNI[3]&0xf) != dns.RCodeNotImp {
+		t.Errorf("NOTIMP: ok=%v", ok)
+	}
+
+	// 6. TSIG-signed query over DoH.
+	signedReq, _ := tsigClient.sign(t, ask("www.example", dns.TypeA).pack(t), clock.now())
+	repTSIG, limited, ok := r.RespondDoH(t.Context(), clientIP, 44329, signedReq)
+	if !ok || limited {
+		t.Fatalf("TSIG DoH query: ok=%v limited=%v", ok, limited)
+	}
+	var tsigMsg dns.Message
+	must(t, tsigMsg.Unpack(repTSIG))
+	if tsigMsg.Header.RCode != dns.RCodeNoError || !tsigMsg.HasTSIG() {
+		t.Errorf("TSIG DoH response: rcode=%v hasTSIG=%v", tsigMsg.Header.RCode, tsigMsg.HasTSIG())
+	}
+
+	// 7. Invalid / no-reply inputs must return (nil, false, false) and not increment stats.
+	respPkt := ask("www.example", dns.TypeA).pack(t)
+	respPkt[2] |= 0x80 // QR=1 response
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		msg  []byte
+	}{
+		{"nil", t.Context(), nil},
+		{"too short", t.Context(), []byte{1, 2, 3}},
+		{"oversized", t.Context(), make([]byte, dns.MaxMessageLen+1)},
+		{"response packet", t.Context(), respPkt},
+		{"canceled ctx", canceled, ask("www.example", dns.TypeA).pack(t)},
+	} {
+		rep, lim, gotOK := r.RespondDoH(tc.ctx, clientIP, 44330, tc.msg)
+		if rep != nil || lim || gotOK {
+			t.Errorf("%s: got (len=%d, limited=%v, ok=%v), want (nil, false, false)", tc.name, len(rep), lim, gotOK)
+		}
+	}
+
+	// Verify DoHStats counts and times.
+	stats := r.DoHStats()
+	gotCounts := counts(t, stats)
+	wantCounts := map[string]uint64{
+		"doh A NOERROR":    3, // A + DNSSEC + TSIG
+		"doh TXT NOERROR":  1,
+		"doh A REFUSED":    1,
+		"doh A NXDOMAIN":   1,
+		"doh none FORMERR": 1,
+		"doh A BADVERS":    1,
+		"doh SOA NOTIMP":   1,
+	}
+	if !maps.Equal(gotCounts, wantCounts) {
+		t.Errorf("DoHStats = %v\nwant %v", gotCounts, wantCounts)
+	}
+	if stats.AnswersDropped != 0 {
+		t.Errorf("AnswersDropped = %d, want 0", stats.AnswersDropped)
+	}
+}
+
+func TestRespondDoHRateLimit(t *testing.T) {
+	clock := &sharedClock{t: time.Now()}
+	r := NewResponderWithOptions(ResponderOptions{
+		Source:           testZones(t),
+		Logger:           &logs{},
+		Now:              clock.now,
+		RateLimit:        3,
+		RateLimitNetwork: 5,
+		RateLimitExempt:  []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")},
+	})
+
+	q1 := ask("www.example", dns.TypeA).pack(t)
+	q2 := ask("mail.example", dns.TypeMX).pack(t)
+
+	// Same IPv4 /24 shares the equal-answer bucket.
+	for i := range 3 {
+		src := netip.MustParseAddr(fmt.Sprintf("192.0.2.%d", i+1))
+		rep, lim, ok := r.RespondDoH(t.Context(), src, 50000, q1)
+		if !ok || lim || len(rep) == 0 {
+			t.Fatalf("query %d: ok=%v lim=%v", i+1, ok, lim)
+		}
+	}
+	// 4th equal query from same /24 is rate-limited.
+	rep, lim, ok := r.RespondDoH(t.Context(), netip.MustParseAddr("192.0.2.200"), 50001, q1)
+	if ok || !lim || rep != nil {
+		t.Fatalf("4th equal query: got (len=%d, lim=%v, ok=%v), want (nil, true, false)", len(rep), lim, ok)
+	}
+
+	// Different name still gets 2 more answers up to RateLimitNetwork=5.
+	for i := range 2 {
+		rep, lim, ok := r.RespondDoH(t.Context(), netip.MustParseAddr("192.0.2.50"), 50002, q2)
+		if !ok || lim || len(rep) == 0 {
+			t.Fatalf("different name #%d: ok=%v lim=%v", i+1, ok, lim)
+		}
+	}
+	// 6th total query from same /24 hits RateLimitNetwork.
+	rep, lim, ok = r.RespondDoH(t.Context(), netip.MustParseAddr("192.0.2.51"), 50003, q2)
+	if ok || !lim || rep != nil {
+		t.Fatalf("6th network query: got (len=%d, lim=%v, ok=%v), want (nil, true, false)", len(rep), lim, ok)
+	}
+
+	// IPv6 /56 grouping.
+	for i := range 3 {
+		src := netip.MustParseAddr(fmt.Sprintf("2001:db8:1:1%02x::1", i))
+		if _, lim, ok := r.RespondDoH(t.Context(), src, 50010, q1); !ok || lim {
+			t.Fatalf("IPv6 /56 query %d: ok=%v lim=%v", i+1, ok, lim)
+		}
+	}
+	if _, lim, ok := r.RespondDoH(t.Context(), netip.MustParseAddr("2001:db8:1:1ff::9"), 50011, q1); ok || !lim {
+		t.Fatalf("IPv6 /56 4th query: ok=%v lim=%v, want (false, true)", ok, lim)
+	}
+
+	// Exempt prefix is never rate-limited.
+	for i := range 10 {
+		if _, lim, ok := r.RespondDoH(t.Context(), netip.MustParseAddr("198.51.100.7"), 50020, withID(q1, i)); !ok || lim {
+			t.Fatalf("exempt query %d: ok=%v lim=%v", i+1, ok, lim)
+		}
+	}
+
+	stats := r.DoHStats()
+	if stats.AnswersDropped != 3 {
+		t.Errorf("AnswersDropped = %d, want 3", stats.AnswersDropped)
+	}
+
+	// Advance clock past window -> rate limit resets.
+	clock.add(2 * time.Second)
+	if _, lim, ok := r.RespondDoH(t.Context(), netip.MustParseAddr("192.0.2.1"), 50030, q1); !ok || lim {
+		t.Fatalf("after reset: ok=%v lim=%v", ok, lim)
+	}
+}
+
+func TestDoTAndDoHQueryLogAndDebugEvents(t *testing.T) {
+	var mu sync.Mutex
+	var qEvents []QueryLogEvent
+	var dEvents []DebugEvent
+
+	r := NewResponderWithOptions(ResponderOptions{
+		Source:          testZones(t),
+		Logger:          &logs{},
+		QueryLogEnabled: true,
+		DebugEnabled:    true,
+		OnQueryLog: func(ev QueryLogEvent) {
+			mu.Lock()
+			qEvents = append(qEvents, ev)
+			mu.Unlock()
+		},
+		OnDebug: func(ev DebugEvent) {
+			mu.Lock()
+			dEvents = append(dEvents, ev)
+			mu.Unlock()
+		},
+	})
+
+	cert := testSelfSignedCert(t, "logs.example")
+	l := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert), Handler: r.Respond}, testTuning())
+
+	// 1. DoT query.
+	c := dialDoT(t, l.DoTAddrs()[0], nil)
+	_ = dotAsk(t, c, ask("www.example", dns.TypeA).pack(t))
+
+	// 2. DoH query.
+	dohIP := netip.MustParseAddr("198.51.100.42")
+	rep, lim, ok := r.RespondDoH(t.Context(), dohIP, 54321, ask("mail.example", dns.TypeMX).pack(t))
+	if !ok || lim || len(rep) == 0 {
+		t.Fatalf("RespondDoH failed: ok=%v lim=%v", ok, lim)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(qEvents) != 2 {
+		t.Fatalf("got %d QueryLogEvents, want 2: %+v", len(qEvents), qEvents)
+	}
+	if len(dEvents) != 2 {
+		t.Fatalf("got %d DebugEvents, want 2: %+v", len(dEvents), dEvents)
+	}
+
+	if qEvents[0].Transport != TransportDoT || qEvents[0].Transport.String() != "dot" || qEvents[0].Zone != "example" || qEvents[0].Name != "www.example" || qEvents[0].Type != dns.TypeA || qEvents[0].RCode != dns.RCodeNoError {
+		t.Errorf("DoT QueryLogEvent = %+v", qEvents[0])
+	}
+	if qEvents[1].Transport != TransportDoH || qEvents[1].Transport.String() != "doh" || qEvents[1].Source != dohIP || qEvents[1].Port != 54321 || qEvents[1].Zone != "example" || qEvents[1].Name != "mail.example" || qEvents[1].Type != dns.TypeMX || qEvents[1].RCode != dns.RCodeNoError {
+		t.Errorf("DoH QueryLogEvent = %+v", qEvents[1])
+	}
+	if dEvents[0].Transport != TransportDoT || !dEvents[0].HasReply || dEvents[0].Response.RCode != dns.RCodeNoError {
+		t.Errorf("DoT DebugEvent = %+v", dEvents[0])
+	}
+	if dEvents[1].Transport != TransportDoH || dEvents[1].Source != dohIP || dEvents[1].Port != 54321 || !dEvents[1].HasReply || dEvents[1].Response.RCode != dns.RCodeNoError {
+		t.Errorf("DoH DebugEvent = %+v", dEvents[1])
+	}
+}
+
+func TestMergeStats(t *testing.T) {
+	r := NewResponderWithOptions(ResponderOptions{Source: testZones(t), Logger: &logs{}})
+	cert := testSelfSignedCert(t, "merge.example")
+	l := startAt(t, Options{Address: "127.0.0.1:0", DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert), Handler: r.Respond}, testTuning())
+
+	q := ask("www.example", dns.TypeA).pack(t)
+	_ = dial(t, l, "udp").ask(q)
+	_ = dial(t, l, "tcp").ask(q)
+	_ = dotAsk(t, dialDoT(t, l.DoTAddrs()[0], nil), q)
+	_, _, ok := r.RespondDoH(t.Context(), netip.MustParseAddr("192.0.2.10"), 44300, q)
+	if !ok {
+		t.Fatal("RespondDoH failed")
+	}
+
+	must(t, l.Shutdown(t.Context()))
+	merged := MergeStats(l.Stats(), r.DoHStats())
+	got := counts(t, merged)
+	want := map[string]uint64{
+		"udp A NOERROR": 1,
+		"tcp A NOERROR": 1,
+		"dot A NOERROR": 1,
+		"doh A NOERROR": 1,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("MergeStats counts = %v, want %v", got, want)
+	}
+
+	// Merging overlapping AnswerCount entries sums them without duplicates.
+	dup := MergeStats(r.DoHStats(), r.DoHStats())
+	if gotDup := counts(t, dup); gotDup["doh A NOERROR"] != 2 {
+		t.Errorf("MergeStats duplicate = %v, want 2", gotDup)
+	}
+}
+
+type staticTSIGKeys map[dns.Name]TSIGKey
+
+func (m staticTSIGKeys) LookupTSIGKey(name dns.Name) (TSIGKey, bool) {
+	for k, v := range m {
+		if k.Equal(name) {
+			return v, true
+		}
+	}
+	return TSIGKey{}, false
+}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/netip"
 	"runtime/debug"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,15 +51,29 @@ type Transport uint8
 const (
 	UDP Transport = iota
 	TCP
+	DoT
+	DoH
 	transports = iota // how many there are
+
+	// TransportDoT and TransportDoH are explicit aliases for DoT and DoH (specs/018).
+	TransportDoT = DoT
+	TransportDoH = DoH
 )
 
 // String returns the name of the transport, in lower case.
 func (t Transport) String() string {
-	if t == UDP {
+	switch t {
+	case UDP:
 		return "udp"
+	case TCP:
+		return "tcp"
+	case DoT:
+		return "dot"
+	case DoH:
+		return "doh"
+	default:
+		return "tcp"
 	}
-	return "tcp"
 }
 
 // Query is a message that came to the server.
@@ -122,6 +138,14 @@ type ResponderOptions struct {
 	// OnDebug receives decoded DNS requests and responses when debug logging is active.
 	// It must not block.
 	OnDebug func(DebugEvent)
+	// RateLimit is the number of equal DoH answers to the same network in a second (specs/018).
+	// Zero turns the equal-answer limit off.
+	RateLimit int
+	// RateLimitNetwork is the number of DoH answers, equal or not, to the same network in a
+	// second (specs/018). Zero turns the per-network limit off.
+	RateLimitNetwork int
+	// RateLimitExempt has the networks exempt from DoH rate limits.
+	RateLimitExempt []netip.Prefix
 }
 
 // Responder answers queries and DNS UPDATE messages. It may be used by any number of goroutines.
@@ -133,6 +157,8 @@ type Responder struct {
 	replay        *replayTracker
 	now           func() time.Time
 	updateTimeout time.Duration
+	dohLimiter    *limiter
+	dohTally      *tally
 
 	globalQueryLog atomic.Bool
 	debugLog       atomic.Bool
@@ -162,6 +188,8 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 		replay:        newReplayTracker(now()),
 		now:           now,
 		updateTimeout: defaultUpdateTimeout,
+		dohLimiter:    newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, now),
+		dohTally:      &tally{transport: DoH},
 		zoneQueryLog:  o.ZoneQueryLog,
 		onQueryLog:    o.OnQueryLog,
 		onDebug:       o.OnDebug,
@@ -177,6 +205,10 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 //
 // A panic does not go past it: the answer is SERVFAIL, and the log says why (specs/005, RF-03).
 func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
+	return r.respondContext(context.Background(), buf, q)
+}
+
+func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (reply Reply) {
 	logQuery := r.onQueryLog != nil && (r.globalQueryLog.Load() || r.zoneQueryLog != nil)
 	logDebug := r.onDebug != nil && r.debugLog.Load()
 	var start time.Time
@@ -184,7 +216,7 @@ func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
 		start = r.now()
 	}
 	var skipDebugReqRecords bool
-	a := answer{buf: buf, tcp: q.Transport == TCP} // it holds the message, so that neither is on the heap
+	a := answer{buf: buf, tcp: q.Transport != UDP} // it holds the message, so that neither is on the heap
 	m := &a.query
 	defer func() {
 		if v := recover(); v != nil {
@@ -246,9 +278,68 @@ func (r *Responder) Respond(buf []byte, q Query) (reply Reply) {
 		return a.fail(dns.RCodeRefused)
 	}
 	if h.Opcode == dns.OpcodeUpdate {
-		return r.respondUpdate(&a, key, hasKey)
+		return r.respondUpdate(ctx, &a, key, hasKey)
 	}
 	return r.respond(&a)
+}
+
+var dohBuffers sync.Pool
+
+func getDoHBuffer() *[dns.MaxMessageLen]byte {
+	if b, ok := dohBuffers.Get().(*[dns.MaxMessageLen]byte); ok {
+		return b
+	}
+	return new([dns.MaxMessageLen]byte)
+}
+
+// RespondDoH answers a wire-format DNS query received over HTTPS (RFC 8484, specs/018).
+// It uses the same response engine as TCP (answers up to dns.MaxMessageLen, DNSSEC,
+// EDNS(0), TSIG, and REFUSED for unhosted zones), applies the per-source rate limit,
+// records DoH metrics, and emits QueryLogEvent/DebugEvent with TransportDoH.
+//
+// When the per-source rate limit holds back the answer, RespondDoH returns (nil, true, false)
+// so the HTTP layer can reply with 429 Too Many Requests. When the message produces no DNS
+// reply (too short, oversized, a DNS response packet, or canceled context), it returns
+// (nil, false, false).
+func (r *Responder) RespondDoH(ctx context.Context, source netip.Addr, port uint16, query []byte) (reply []byte, limited bool, ok bool) {
+	if ctx.Err() != nil {
+		return nil, false, false
+	}
+	if len(query) > dns.MaxMessageLen {
+		return nil, false, false
+	}
+	start := r.now()
+	src := plainAddr(source)
+	buf := getDoHBuffer()
+	defer dohBuffers.Put(buf)
+
+	rep := r.respondContext(ctx, buf[:], Query{
+		Message:   query,
+		Source:    src,
+		Port:      port,
+		Transport: DoH,
+	})
+	if rep.Message == nil {
+		return nil, false, false
+	}
+	if !r.dohLimiter.allow(src, &rep) {
+		return nil, true, false
+	}
+	out := bytes.Clone(rep.Message)
+	took := max(r.now().Sub(start), 0)
+	r.dohTally.add(rep.Type, rep.RCode, took)
+	return out, false, true
+}
+
+// DoHStats returns the DoH answer counts, latency histogram, and rate-limit drops recorded
+// by RespondDoH.
+func (r *Responder) DoHStats() Stats {
+	var s Stats
+	if r.dohLimiter != nil {
+		s.AnswersDropped = r.dohLimiter.dropped.Load()
+	}
+	collectTallies([]*tally{r.dohTally}, &s)
+	return s
 }
 
 // verifyTSIG enforces the strict order: Unpack -> VerifyTSIG -> replay check -> Records.
@@ -286,7 +377,7 @@ func (r *Responder) verifyTSIG(m *dns.Message, now time.Time) (dns.TSIG, TSIGKey
 }
 
 // respondUpdate handles an authenticated DNS UPDATE message (RFC 2136, RFC 3007, specs/013).
-func (r *Responder) respondUpdate(a *answer, key TSIGKey, hasKey bool) Reply {
+func (r *Responder) respondUpdate(ctx context.Context, a *answer, key TSIGKey, hasKey bool) Reply {
 	if a.query.HasEDNS && a.query.EDNS.Version != 0 {
 		return a.fail(dns.RCodeBadVers)
 	}
@@ -317,9 +408,9 @@ func (r *Responder) respondUpdate(a *answer, key TSIGKey, hasKey bool) Reply {
 	if !hasKey || r.update == nil {
 		return a.fail(dns.RCodeRefused)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), r.updateTimeout)
+	uctx, cancel := context.WithTimeout(ctx, r.updateTimeout)
 	defer cancel()
-	return a.fail(r.update.ApplyUpdate(ctx, key, upd))
+	return a.fail(r.update.ApplyUpdate(uctx, key, upd))
 }
 
 // respond answers a message that could be read.
