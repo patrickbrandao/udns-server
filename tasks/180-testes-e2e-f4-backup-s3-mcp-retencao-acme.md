@@ -1,8 +1,8 @@
 ---
 id: "180"
-status: aberta
-responsavel:
-reservada-em:
+status: em-andamento
+responsavel: agy/revisor-180
+reservada-em: 2026-12-17
 papel: revisor
 fase: F4
 spec: specs/015-backup.md
