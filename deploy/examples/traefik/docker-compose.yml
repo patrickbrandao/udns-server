@@ -1,0 +1,146 @@
+# Production example: udns-server behind Traefik reverse proxy (specs/003).
+#
+# Traefik terminates HTTPS (ports 80/443) and forwards to udns-server:2080 over the private
+# `proxy` network. Authoritative DNS (53->2053 UDP/TCP) and synchronization (2054->2054 TCP)
+# remain direct on udns-server.
+#
+# Copy .env.example to .env (chmod 0600), set your host values and secrets, and start with:
+#
+#   docker compose up -d
+#
+# Secrets have no default and must never be committed. See deploy/examples/traefik/README.md.
+
+services:
+  traefik:
+    # Pin an explicit release version (or digest, e.g. traefik@sha256:...) in production.
+    image: traefik:${TRAEFIK_VERSION:-v3.3.5}
+    restart: unless-stopped
+    # Resource limits required on every service (specs/003): CPU, memory without swap,
+    # processes and open files.
+    cpus: ${TRAEFIK_CPUS:-1}
+    mem_limit: ${TRAEFIK_MEM_LIMIT:-256m}
+    memswap_limit: ${TRAEFIK_MEM_LIMIT:-256m}
+    pids_limit: ${TRAEFIK_PIDS_LIMIT:-256}
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:8080
+      - --entrypoints.web.http.redirections.entryPoint.to=websecure
+      - --entrypoints.web.http.redirections.entryPoint.scheme=https
+      - --entrypoints.websecure.address=:8443
+      - --certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL:?set ACME_EMAIL in .env}
+      - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge=true
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
+    ports:
+      - "80:8080/tcp"
+      - "443:8443/tcp"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - traefik-letsencrypt:/letsencrypt
+    networks:
+      - proxy
+
+  udns:
+    image: ghcr.io/patrickbrandao/udns-server:${CONTAINER_VERSION:-0.1.0}
+    restart: unless-stopped
+    # Resource limits required by specs/003: CPU, memory without swap, processes and open files.
+    cpus: ${CONTAINER_CPUS:-1}
+    mem_limit: ${CONTAINER_MEM_LIMIT:-256m}
+    memswap_limit: ${CONTAINER_MEM_LIMIT:-256m}
+    pids_limit: ${CONTAINER_PIDS_LIMIT:-256}
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+      # Refuse POSIX message queues; the server does not use them.
+      msgqueue: 0
+    # Read-only root, unprivileged user, no capabilities, private IPC namespace without /dev/shm.
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ipc: none
+    # Zero System V IPC limits in the private IPC namespace.
+    sysctls:
+      kernel.shmmax: 0
+      kernel.shmall: 0
+      kernel.shmmni: 0
+      kernel.msgmax: 0
+      kernel.msgmnb: 0
+      kernel.msgmni: 0
+      kernel.sem: "0 0 0 0"
+    tmpfs:
+      - /run:rw,noexec,nosuid,nodev,size=16m
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /dev/mqueue:ro,noexec,nosuid,nodev,size=4k,mode=0555
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
+    stop_signal: SIGTERM
+    stop_grace_period: 10s
+    # Optional temporary file used only on the first start of the first server to create
+    # the initial administrator (UDNS_SYNC_NEW_GROUP, UDNS_ADMIN_USERNAME, UDNS_ADMIN_PASSWORD).
+    # Delete first-admin.env and run `docker compose up -d` again after changing the password.
+    env_file:
+      - path: ./first-admin.env
+        required: false
+    environment:
+      UDNS_SERVER_NAME: ${UDNS_SERVER_NAME:?set UDNS_SERVER_NAME in .env (for example ns1.example.net)}
+      # Traefik terminates TLS and forwards HTTP to port 2080 on the private `proxy` network.
+      UDNS_HTTPS_LISTEN: ""
+      UDNS_TRUSTED_PROXIES: ${TRAEFIK_PROXY_SUBNET:-172.30.0.0/24}
+      # Synchronization (restrict host TCP port 2054 to group peers in your firewall).
+      UDNS_SYNC_ADVERTISE: ${UDNS_SYNC_ADVERTISE:-}
+      UDNS_SYNC_PEERS: ${UDNS_SYNC_PEERS:-}
+      UDNS_SYNC_GROUP_SECRET: ${UDNS_SYNC_GROUP_SECRET:?generate with 'udns-server group secret' and put it in your 0600 .env file}
+      # Encrypted daily backups. Keep a copy of this key outside the server.
+      UDNS_BACKUP_KEY: ${UDNS_BACKUP_KEY:?generate with 'openssl rand -hex 32' and put it in your 0600 .env file}
+      # Listen on all container interfaces for metrics so host loopback 127.0.0.1:2055 can reach it.
+      UDNS_METRICS_LISTEN: ":2055"
+    volumes:
+      - udns-data:/data
+    ports:
+      - "53:2053/udp"
+      - "53:2053/tcp"
+      # Restrict TCP 2054 in your host firewall so only other group servers can connect.
+      - "2054:2054/tcp"
+      - "127.0.0.1:2055:2055/tcp"
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.udns.rule: "Host(`${UDNS_SERVER_NAME:?set UDNS_SERVER_NAME in .env (for example ns1.example.net)}`)"
+      traefik.http.routers.udns.entrypoints: "websecure"
+      traefik.http.routers.udns.tls: "true"
+      traefik.http.routers.udns.tls.certresolver: "letsencrypt"
+      traefik.http.services.udns.loadbalancer.server.port: "2080"
+    networks:
+      - proxy
+
+networks:
+  proxy:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${TRAEFIK_PROXY_SUBNET:-172.30.0.0/24}
+
+volumes:
+  udns-data: {}
+  traefik-letsencrypt: {}
