@@ -3,37 +3,33 @@
 Open source, authoritative-only DNS server in a single Go binary. Every server is independent, accepts changes and
 keeps a synchronized copy of all zones.
 
-> **Status:** MVP (`0.1.0`, phase F5 of the [plan](specs/PLAN.md)). Multi-master synchronization, DNSSEC, ACME DNS-01,
-> self-ACME HTTPS, web interface, HTTP API, MCP server, CLI, encrypted backups and production deployment tooling
-> (systemd and Docker Compose) are implemented. Source-IP/GeoIP views (phase F6) and DNS over TLS / DNS over HTTPS
-> (phase F7) are planned for upcoming releases.
+> **Status:** early development (phase F2 of the [plan](specs/PLAN.md)). One server works by itself; servers do not
+> synchronize yet. The versions before 0.1.0 are for trying, not for real domains.
 
-## Features
+## What works today
 
-- Authoritative DNS over UDP and TCP for forward and reverse zones (in-project DNS implementation with no external DNS library), with per-source rate limiting against abuse ([DNS protocol](docs/dns.md))
-- [DNSSEC](docs/dnssec.md): ECDSA P-256 keys, automatic signing and renewal, guided key rollover, NSEC3 and NSEC
-- [Multi-server synchronization](docs/sync.md): full-mesh multi-master replication over TLS 1.3 with shared-secret authentication, hybrid logical clock ordering, zero-downtime secret rotation and rolling upgrades
-- [ACME DNS-01 and DNS UPDATE](docs/acme.md): automated `_acme-challenge` updates via scoped API tokens and RFC 2136 DNS UPDATE with TSIG
-- Server HTTPS certificates by PEM file (auto-reloaded) or built-in ACME (HTTP-01 and TLS-ALPN-01)
-- [HTTP API](docs/api.md) (OpenAPI 3.1 contract), embedded [web interface](docs/web-interface.md), [MCP server](docs/mcp.md) and [command line](docs/cli.md)
-- [Accounts and access](docs/accounts.md): zone-scoped roles (`admin`, `editor`, `viewer`), Argon2id passwords, web sessions and scoped API tokens
-- Zone history with dry-run comparison and point-in-time restoration ([Storage](docs/storage.md))
-- [Encrypted backups and restoration](docs/backup.md): daily AES-256-GCM backups locally and to S3-compatible storage, with single-zone and full-group recovery
-- [Operational logs, query logging and debug mode](docs/logs.md) plus Prometheus [metrics and health](docs/metrics.md)
+- Authoritative DNS over UDP and TCP for forward and reverse zones, with a limit of answers against abuse
+- [DNSSEC](docs/dnssec.md): keys, signatures, renewal, change of key, NSEC3 and NSEC
+- [HTTP API](docs/api.md), with a contract in OpenAPI 3.1
+- [Web interface](docs/web-interface.md), inside the binary; some screens still wait for their part of the API
+- [Accounts](docs/accounts.md) with permissions for each zone, and tokens
+- History of the changes, with restoration, through the API
+- [Command line](docs/cli.md), [logs](docs/logging.md) and [metrics](docs/metrics.md)
 
-## Next releases
+## Planned for the first release (0.1.0)
 
-- **Phase F6:** Views by source IP and by country (GeoIP database provided by the operator)
-- **Phase F7:** DNS over TLS (DoT) and DNS over HTTPS (DoH)
+- Multi-server synchronization with no primary, where every server accepts changes
+- ACME DNS-01 through the API and through DNS UPDATE with TSIG
+- The certificate of the server itself by ACME
+- MCP server, encrypted backups and the rest of the command line
+
+Later: views by source IP and by country, DNS over TLS and DNS over HTTPS.
 
 Recursion and caching are out of scope.
 
-## Installing and running
+## Trying it
 
-For production deployments (Linux systemd unit and hardened Docker Compose examples for direct HTTPS, behind Traefik,
-and host networking), see [Installation](docs/installation.md) and [Docker](docs/docker.md).
-
-To build and try a single server locally with Go and the Node.js version in `web/.nvmrc`:
+With Go and the Node.js of `web/.nvmrc`, for Linux or macOS:
 
 ```sh
 (cd web && npm ci && npm run build)
@@ -43,8 +39,7 @@ UDNS_DATA_DIR=./data UDNS_DNS_LISTEN=127.0.0.1:2053 UDNS_HTTP_LISTEN=127.0.0.1:2
 ```
 
 Open `http://127.0.0.1:2080/` and sign in. The password has to be changed at the first access. From another machine the
-sign-in needs [HTTPS](docs/web-interface.md#opening-it) or a trusted reverse proxy. For a local three-server
-synchronized Docker group, run `make dev-up` (see [Development group](deploy/dev/README.md)).
+sign-in needs [HTTPS](docs/web-interface.md#opening-it). With Docker, see [Docker](docs/docker.md).
 
 ## Project documents
 

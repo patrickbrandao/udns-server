@@ -1,14 +1,7 @@
 # Docker
 
 The Docker image holds the same static binary as a host installation, with the same SHA-256, for Linux amd64 and arm64
-([Checking the binary](#checking-the-binary)). It is built from the `Dockerfile` at the repository root. For production
-deployments, see [Installation](installation.md) and the three hardened Compose examples in `deploy/examples/`:
-
-- [Direct HTTPS with published ports](../deploy/examples/direct/README.md) (`deploy/examples/direct/`)
-- [Behind a Traefik reverse proxy](../deploy/examples/traefik/README.md) (`deploy/examples/traefik/`)
-- [Host networking on Linux](../deploy/examples/host-network/README.md) (`deploy/examples/host-network/`, preserving DNS client source IPs)
-
-For a synchronized group of three servers on one machine during development, `make dev-up` builds the image
+([Checking the binary](#checking-the-binary)). It is built from the `Dockerfile` at the repository root. For a synchronized group of three servers on one machine, `make dev-up` builds the image
 and starts the group (`udns1` starts the group; `udns2` and `udns3` join by initial copy and synchronize in full mesh), and `make dev-down` stops it (`make dev-down DATA=1` also removes its data); without `make`,
 `docker compose up --build -d` does the same once the secrets are set. See
 [Development group](../deploy/dev/README.md), [Synchronization](sync.md) and [Development checks](development.md), where `make containers` proves

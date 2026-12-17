@@ -5,16 +5,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
-### Added
-
-- Production deployment templates and installation guide (`deploy/systemd/`, `deploy/examples/{direct,traefik,host-network}/`,
-  `docs/installation.md`): hardened unprivileged `systemd` unit (`udns` user, `CAP_NET_BIND_SERVICE` only, strict
-  filesystem isolation, `MemoryMax=256M`, `MemorySwapMax=0`, `TasksMax=256`, `LimitNOFILE=4096:8192`) and three
-  production Docker Compose examples (direct HTTPS with published ports, behind a pinned Traefik reverse proxy with
-  `UDNS_TRUSTED_PROXIES`, and Linux `network_mode: host` preserving DNS client source IPs), all enforcing full resource
-  limits on every service and `${VAR:?message}` for secrets; updated `docs/docker.md`, `docs/README.md` and `README.md`
-  for the `0.1.0` MVP.
-
 ## [0.0.5] - 2026-12-17
 
 ### Added
