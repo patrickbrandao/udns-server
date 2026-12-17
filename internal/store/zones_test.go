@@ -221,17 +221,16 @@ func TestWritersAtOnce(t *testing.T) {
 	s.checkZones(t)
 }
 
-// Only the default view is in Zones(); named views are merged over the default view and exposed via ZoneViews.
+// Only the default view is served. The others are checked all the same, and wait for views.
 func TestZonesOfViews(t *testing.T) {
 	s := newServer(t)
-	s.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.2"))...)
-	items := []EditItem{
-		{Key: ZoneViewKey(name(testZone), "lan"), Value: mustEncodeView(t, ViewData{Priority: 10, Networks: []string{"10.0.0.0/8"}})},
-		viewRR(testZone, "lan", "www", dns.TypeA, "192.0.2.1"),
+	items := newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.1"))
+	for i := range items {
+		items[i].Key.View = "lan"
 	}
 	s.commit(t, items...)
-	if got := answer(s.Zones(), "www."+testZone, dns.TypeA); got != "192.0.2.2" {
-		t.Errorf("the default view: %s", got)
+	if got := answer(s.Zones(), "www."+testZone, dns.TypeA); got != "no zone" {
+		t.Errorf("a zone of another view is served: %s", got)
 	}
 	bad := rr(testZone, "@", dns.TypeMX, "10 alias")
 	bad.Key.View = "lan"
@@ -240,9 +239,9 @@ func TestZonesOfViews(t *testing.T) {
 	if _, err := s.tryCommit(t.Context(), bad, alias); !errors.Is(err, dns.ErrTargetAlias) {
 		t.Errorf("a problem in another view: %v", err)
 	}
-	_, rules := s.ZoneViews(name(testZone))
-	if len(rules) != 1 || answer(dns.NewZones([]*dns.Zone{rules[0].Zone}), "www."+testZone, dns.TypeA) != "192.0.2.1" {
-		t.Errorf("the named view: %+v", rules)
+	s.commit(t, newZone(testZone, rr(testZone, "www", dns.TypeA, "192.0.2.2"))...)
+	if got := answer(s.Zones(), "www."+testZone, dns.TypeA); got != "192.0.2.2" {
+		t.Errorf("the default view: %s", got)
 	}
 	s.checkZones(t)
 }

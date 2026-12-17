@@ -96,19 +96,18 @@ func EncodeZoneData(z ZoneData) json.RawMessage {
 
 // zoneHead is what the item of a zone has besides its sets. All fields are comparable with ==.
 type zoneHead struct {
-	version, newest, floor, created Version
-	queryLogEnabled                 bool
-	hasQueryLogUntil                bool
-	queryLogUntilNano               int64
+	version, newest, floor Version
+	queryLogEnabled        bool
+	hasQueryLogUntil       bool
+	queryLogUntilNano      int64
 }
 
-func headFromZoneData(version, newest, floor, created Version, value []byte) zoneHead {
+func headFromZoneData(version, newest, floor Version, value []byte) zoneHead {
 	zd := ParseZoneData(value)
 	h := zoneHead{
 		version:         version,
 		newest:          newest,
 		floor:           floor,
-		created:         created,
 		queryLogEnabled: zd.QueryLogEnabled,
 	}
 	if zd.QueryLogEnabled && zd.QueryLogUntil != nil {
@@ -133,19 +132,19 @@ func (h zoneHead) queryLogAt(now time.Time) (enabled bool, until *time.Time) {
 }
 
 func loadHead(t *txn, zone Key) (h zoneHead, err error) {
-	var version, newest, floor, created Version
+	var version, newest, floor Version
 	var value []byte
-	_, err = t.get("SELECT version, newest, floor, created, value FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
-		zone.itemArgs(), &version, &newest, &floor, &created, &value)
+	_, err = t.get("SELECT version, newest, floor, value FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
+		zone.itemArgs(), &version, &newest, &floor, &value)
 	if err != nil {
 		return zoneHead{}, err
 	}
-	return headFromZoneData(version, newest, floor, created, value), nil
+	return headFromZoneData(version, newest, floor, value), nil
 }
 
 // renewHead gives to a zone the versions and zone metadata that the batch left in its item.
 func (z *renewedZone) renewHead(r *row) {
-	head := headFromZoneData(r.version, r.newest, r.floor, r.created, r.value)
+	head := headFromZoneData(r.version, r.newest, r.floor, r.value)
 	if z.after == z.before {
 		if z.before.head == head {
 			return
@@ -193,11 +192,7 @@ func (c *zoneCopy) info(zone dns.Name, now time.Time) ZoneInfo {
 			i.Inactive++
 		}
 	}
-	if c.isView {
-		i.Sets = len(c.ownSets) + i.Inactive
-	} else {
-		i.Sets = c.zone.NumSets() + i.Inactive
-	}
+	i.Sets = c.zone.NumSets() + i.Inactive
 	return i
 }
 
@@ -251,7 +246,6 @@ func (i *ZoneInfo) Challenges() iter.Seq2[dns.Name, Version] {
 // one is in the answers. The zero value comes before all of them.
 func (i *ZoneInfo) SetsAfter(after SetID) iter.Seq2[SetID, bool] {
 	zone, marked := i.copy.zone, i.copy.marked
-	isView, ownSets := i.copy.isView, i.copy.ownSets
 	return func(yield func(SetID, bool) bool) {
 		m, found := slices.BinarySearchFunc(marked, after, func(m markedSet, id SetID) int { return m.compare(id) })
 		if found {
@@ -265,19 +259,6 @@ func (i *ZoneInfo) SetsAfter(after SetID) iter.Seq2[SetID, bool] {
 				}
 			}
 			return true
-		}
-		if isView {
-			start, found := slices.BinarySearchFunc(ownSets, after, func(a, b SetID) int { return a.compare(b) })
-			if found {
-				start++
-			}
-			for _, id := range ownSets[start:] {
-				if !inactive(&id) || !yield(id, true) {
-					return
-				}
-			}
-			inactive(nil)
-			return
 		}
 		names := zone.NumNames()
 		for n := sort.Search(names, func(n int) bool { return zone.NameAt(n).Name.Compare(after.Name) >= 0 }); n < names; n++ {

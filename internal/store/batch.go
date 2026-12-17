@@ -269,12 +269,7 @@ func (s *Store) prepare(b Batch, edit bool) ([]preparedChange, error) {
 				break
 			}
 		}
-		if p.Key.Kind == KindZone && p.Key.View != "" && p.Op != OpDelete {
-			if ops[ZoneKey(p.Key.Zone)] == OpDelete {
-				errs.add(p, "", ErrOwnerDeleted)
-			}
-		}
-		if p.Key.Kind == KindZone && p.Key.View == "" && p.Op.creates() {
+		if p.Key.Kind == KindZone && p.Op.creates() {
 			top := p.Key
 			top.Kind, top.Name = KindRRset, top.Zone
 			soa, ns := top, top
@@ -337,10 +332,7 @@ func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (fi
 		!p.Seen.IsZero() && (p.Op != OpDelete || p.Key.Kind != KindZone) {
 		return "", ErrHeader
 	}
-	if edit && p.Key.View != "" && p.Key.Kind != KindZone && p.Key.Kind != KindRRset {
-		return "view", ErrKeyFields
-	}
-	if edit && p.Op == OpDelete && p.Key.Kind == KindRRset && p.Key.View == "" && p.Key.Name.Equal(p.Key.Zone) &&
+	if edit && p.Op == OpDelete && p.Key.Kind == KindRRset && p.Key.Name.Equal(p.Key.Zone) &&
 		(p.Key.Type == dns.TypeSOA || p.Key.Type == dns.TypeNS) {
 		return "", ErrZoneNeeds
 	}
@@ -365,7 +357,7 @@ func (s *Store) prepareChange(p *preparedChange, version Version, edit bool) (fi
 // fieldOf returns the field of an item that is wrong, given why its value is refused.
 func fieldOf(err error) string {
 	switch {
-	case errors.Is(err, ErrTypeOfServer), errors.Is(err, ErrViewForbiddenType), errors.Is(err, dns.ErrSOAPlace), errors.Is(err, dns.ErrApexCNAME), errors.Is(err, dns.ErrRRsetType):
+	case errors.Is(err, ErrTypeOfServer), errors.Is(err, dns.ErrSOAPlace), errors.Is(err, dns.ErrApexCNAME), errors.Is(err, dns.ErrRRsetType):
 		return "type"
 	default:
 		return "value"

@@ -582,10 +582,11 @@ func TestItems(t *testing.T) {
 		{Kind: KindToken, Account: ana, ID: "t2"}, {Kind: KindServer, ID: "s"}} {
 		items = append(items, data(k, `{ "a" : 1 }`, ""))
 	}
-	items = append(items, EditItem{Key: ZoneViewKey(a, "lan"), Value: Value{Data: []byte(`{"priority":100,"networks":["10.0.0.0/8"]}`)}})
-	lanOnly := rr("a.test.", "only-here", dns.TypeA, "192.0.2.1")
-	lanOnly.Key.View = "lan"
-	items = append(items, lanOnly)
+	items = append(items, EditItem{Key: Key{Kind: KindZone, Zone: a, View: "lan"}, Value: Value{Data: []byte(`{}`)}})
+	for _, item := range newZone("a.test.", rr("a.test.", "only-here", dns.TypeA, "192.0.2.1"))[1:] {
+		item.Key.View = "lan"
+		items = append(items, item)
+	}
 	s.commit(t, items...)
 
 	owner := name("www.a.TEST.")

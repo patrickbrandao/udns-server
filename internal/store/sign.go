@@ -52,8 +52,7 @@ type ZoneToSign struct {
 // key is not in the database yet while its batch is being written.
 func (z *ZoneToSign) Private(id string) (Private, error) {
 	i := slices.IndexFunc(z.DNSSEC.Keys, func(k DNSSECKey) bool { return k.ID == id })
-	// DNSSEC keys always belong to the default view and are shared across all views of the zone (specs/017).
-	k := Key{Kind: KindDNSSECKey, Zone: z.Key.Zone, ID: id}
+	k := Key{Kind: KindDNSSECKey, Zone: z.Key.Zone, View: z.Key.View, ID: id}
 	switch {
 	case i < 0 || z.DNSSEC.Keys[i].sealed == nil && !z.DNSSEC.Keys[i].PrivateMissing:
 		return nil, fmt.Errorf("private part of %s: %w", k, ErrNotFound)
