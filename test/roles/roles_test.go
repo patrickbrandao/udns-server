@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -178,6 +179,23 @@ func TestCertificatesAndCLI(t *testing.T) {
 	}
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestRunProxyLifecycle(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -185,18 +203,29 @@ func TestRunProxyLifecycle(t *testing.T) {
 	defer upstream.Close()
 
 	ctx, cancel := context.WithCancel(t.Context())
-	var out bytes.Buffer
+	defer cancel()
+	var out lockedBuffer
 	done := make(chan error, 1)
 	go func() {
 		done <- runProxy(ctx, "127.0.0.1:0", "127.0.0.1:0", upstream.URL, &out)
 	}()
-	time.Sleep(150 * time.Millisecond)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(out.String(), "proxy: listening") {
+		select {
+		case err := <-done:
+			t.Fatalf("runProxy exited before listening: err=%v output=%q", err, out.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			err := <-done
+			t.Fatalf("timed out waiting for proxy: listening (shutdown err=%v); output=%q", err, out.String())
+		}
+	}
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("runProxy: %v", err)
-	}
-	if !strings.Contains(out.String(), "proxy: listening") {
-		t.Fatalf("unexpected proxy output: %q", out.String())
 	}
 }
 

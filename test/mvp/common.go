@@ -62,6 +62,7 @@ type clusterConfig struct {
 	MaxDNSP99MS      float64    `json:"max_dns_p99_ms,omitempty"`
 	MaxAPIReadP99MS  float64    `json:"max_api_read_p99_ms,omitempty"`
 	MaxAPIWriteP99MS float64    `json:"max_api_write_p99_ms,omitempty"`
+	CanariesOut      string     `json:"canaries_out,omitempty"`
 }
 
 // statusResponse mirrors the fields of GET /api/v1/status we check.

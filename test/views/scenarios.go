@@ -547,55 +547,95 @@ func formatUnboundConfig(port int, dnsAddr string, anchors map[string][]dsEntry)
 }
 
 func pickFreePort(ctx context.Context) (int, error) {
-	var lc net.ListenConfig
-	pc, err := lc.ListenPacket(ctx, "udp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+	var (
+		lc      net.ListenConfig
+		lastErr error
+	)
+	for range 64 {
+		pc, err := lc.ListenPacket(ctx, "udp", "127.0.0.1:0")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		ua, ok := pc.LocalAddr().(*net.UDPAddr)
+		if !ok {
+			_ = pc.Close()
+			return 0, errors.New("expected *net.UDPAddr")
+		}
+		ln, err := lc.Listen(ctx, "tcp", ua.String())
+		if err != nil {
+			_ = pc.Close()
+			lastErr = err
+			continue
+		}
+		_ = ln.Close()
+		_ = pc.Close()
+		return ua.Port, nil
 	}
-	ua, ok := pc.LocalAddr().(*net.UDPAddr)
-	_ = pc.Close()
-	if !ok {
-		return 0, errors.New("expected *net.UDPAddr")
-	}
-	return ua.Port, nil
+	return 0, fmt.Errorf("no port free on UDP and TCP: %w", lastErr)
 }
 
 func startLocalUnbound(ctx context.Context, dir, dnsAddr string, anchors map[string][]dsEntry) (string, func(), error) {
-	port, err := pickFreePort(ctx)
-	if err != nil {
-		return "", nil, err
-	}
-	cfgPath := filepath.Join(dir, "unbound.conf")
-	if err := os.WriteFile(cfgPath, []byte(formatUnboundConfig(port, dnsAddr, anchors)), 0o600); err != nil {
-		return "", nil, err
-	}
-	ubCtx, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(ubCtx, "unbound", "-d", "-c", cfgPath) //nolint:gosec // G204: fixed unbound binary
-	var logs bytes.Buffer
-	cmd.Stdout = &logs
-	cmd.Stderr = &logs
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return "", nil, fmt.Errorf("start unbound: %w", err)
-	}
-	stop := func() {
-		cancel()
-		_ = cmd.Wait()
-	}
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	probe, _ := buildDNSQuery(1, "localhost.", dns.TypeA, false)
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		qctx, qcancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		_, err := exchangeDNS(qctx, "udp", addr, "", probe)
-		qcancel()
-		if err == nil {
-			return addr, stop, nil
+	var lastLogs string
+	for attempt := range 5 {
+		port, err := pickFreePort(ctx)
+		if err != nil {
+			return "", nil, err
 		}
-		time.Sleep(50 * time.Millisecond)
+		cfgPath := filepath.Join(dir, fmt.Sprintf("unbound-%d.conf", attempt))
+		if err := os.WriteFile(cfgPath, []byte(formatUnboundConfig(port, dnsAddr, anchors)), 0o600); err != nil {
+			return "", nil, err
+		}
+		ubCtx, cancel := context.WithCancel(ctx)
+		cmd := exec.CommandContext(ubCtx, "unbound", "-d", "-c", cfgPath) //nolint:gosec // G204: fixed unbound binary
+		var logs bytes.Buffer
+		cmd.Stdout = &logs
+		cmd.Stderr = &logs
+		if err := cmd.Start(); err != nil {
+			cancel()
+			return "", nil, fmt.Errorf("start unbound: %w", err)
+		}
+		exited := make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(exited)
+		}()
+		stop := func() {
+			cancel()
+			<-exited
+		}
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		probe, _ := buildDNSQuery(1, "localhost.", dns.TypeA, false)
+		deadline := time.Now().Add(8 * time.Second)
+		earlyExit := false
+		for time.Now().Before(deadline) {
+			qctx, qcancel := context.WithTimeout(ctx, 500*time.Millisecond)
+			_, err := exchangeDNS(qctx, "udp", addr, "", probe)
+			qcancel()
+			if err == nil {
+				return addr, stop, nil
+			}
+			select {
+			case <-exited:
+				earlyExit = true
+			case <-time.After(50 * time.Millisecond):
+			case <-ctx.Done():
+				stop()
+				return "", nil, ctx.Err()
+			}
+			if earlyExit {
+				break
+			}
+		}
+		cancel()
+		<-exited
+		lastLogs = logs.String()
+		lower := strings.ToLower(lastLogs)
+		if !strings.Contains(lower, "address already in use") && !strings.Contains(lower, "bind") {
+			break
+		}
 	}
-	stop()
-	return "", nil, fmt.Errorf("unbound did not start:\n%s", logs.String())
+	return "", nil, fmt.Errorf("unbound did not start:\n%s", lastLogs)
 }
 
 func assertUnboundValidated(ctx context.Context, ubAddr string, id uint16, qname string, qtype dns.Type, wantRC dns.RCode, wantVal string, wantNone bool) error {

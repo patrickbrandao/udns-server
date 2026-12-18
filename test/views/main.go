@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -118,7 +119,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err := checkQueryLogViews(*path, want, true); err != nil {
 			return err
 		}
-		_, _ = fmt.Fprintf(stdout, "views [query.log]: verified views %v and default (null)\n", want)
+		envSecrets := map[string]string{
+			"admin_password": os.Getenv("UDNS_ADMIN_PASSWORD"),
+			"group_secret":   os.Getenv("UDNS_SYNC_GROUP_SECRET"),
+			"backup_key":     os.Getenv("UDNS_BACKUP_KEY"),
+		}
+		scanned, err := scanLogDirForSecrets(filepath.Dir(*path), envSecrets)
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(stdout, "views [query.log]: verified views %v and default (null); 0 secret leaks across %d log file(s)\n", want, scanned)
 		return nil
 
 	case "check-query":

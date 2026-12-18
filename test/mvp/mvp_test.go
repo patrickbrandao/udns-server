@@ -933,3 +933,162 @@ func (c *testTrackedConn) Close() error {
 	})
 	return c.Conn.Close()
 }
+
+func TestBackupLoadCheckAndSecretScan(t *testing.T) {
+	ctx := context.Background()
+	h := startTestNodeHarness(t, 2, 4, nil)
+	dir := t.TempDir()
+
+	// Exercise runBackupLoad with ready-file + done-file handoff against real in-process harness.
+	readyFile := filepath.Join(dir, "backup-ready")
+	doneFile := filepath.Join(dir, "backup-done")
+	cfg := clusterConfig{
+		Nodes: []nodeInfo{{
+			Name:       "ns1",
+			DNSAddr:    h.dnsAddr,
+			HTTPSURL:   h.httpsSrv.URL,
+			MetricsURL: h.metricsSrv.URL,
+		}},
+		AdminUser:     "admin",
+		AdminPass:     h.adminPass,
+		ExpectedZones: 2,
+		HostsPerZone:  4,
+		PerNodeTarget: 400,
+		MinNodeQPS:    50,
+		Workers:       4,
+		MaxDNSP99MS:   50,
+	}
+	cfgPath := filepath.Join(dir, "cluster.json")
+	cfgRaw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, cfgRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(readyFile); err == nil {
+				_ = os.WriteFile(doneFile, []byte("done\n"), 0o600)
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+
+	var out bytes.Buffer
+	if err := runMain(ctx, []string{
+		"backup-load", "-config", cfgPath, "-node", "ns1",
+		"-ready-file", readyFile, "-done-file", doneFile,
+		"-min-duration", "600ms", "-max-duration", "10s",
+	}, &out); err != nil {
+		t.Fatalf("backup-load failed: %v\noutput:\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "mvp [scale-backup ns1]:") {
+		t.Fatalf("unexpected backup-load output: %s", out.String())
+	}
+	if err := runBackupLoad(ctx, cfg, "missing-node", "", "", time.Second, 2*time.Second, io.Discard); err == nil {
+		t.Error("expected error for unknown node")
+	}
+
+	// Exercise check-backup create and verify subcommands (valid + invalid).
+	createJSON := filepath.Join(dir, "create.json")
+	if err := os.WriteFile(createJSON, []byte(`{"backup":{"path":"/data/backups/test.udnsbak","size_bytes":4096}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := runMain(ctx, []string{"check-backup", "-kind", "create", "-file", createJSON}, &out); err != nil {
+		t.Fatalf("check-backup create: %v", err)
+	}
+	if !strings.Contains(out.String(), "/data/backups/test.udnsbak 4096") {
+		t.Fatalf("unexpected check-backup create output: %q", out.String())
+	}
+
+	verifyJSON := filepath.Join(dir, "verify.json")
+	if err := os.WriteFile(verifyJSON, []byte(`{"valid":true,"backup":{"zones":500,"rrsets":49500,"accounts":1,"batches":500}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := runMain(ctx, []string{"check-backup", "-kind", "verify", "-file", verifyJSON, "-min-zones", "500", "-min-rrsets", "49500"}, &out); err != nil {
+		t.Fatalf("check-backup verify: %v", err)
+	}
+	if !strings.Contains(out.String(), "valid=true zones=500 rrsets=49500") {
+		t.Fatalf("unexpected check-backup verify output: %q", out.String())
+	}
+	if err := checkBackupCLIJSON("verify", verifyJSON, 501, 49500, io.Discard); err == nil {
+		t.Error("expected verify failure when zones < minZones")
+	}
+	if err := checkBackupCLIJSON("unknown", verifyJSON, 1, 1, io.Discard); err == nil {
+		t.Error("expected error for unknown check-backup kind")
+	}
+	if err := runMain(ctx, []string{"check-backup"}, io.Discard); err == nil {
+		t.Error("expected error when check-backup flags missing")
+	}
+
+	// Exercise scan-secrets (clean + leak detection for password, token suffix, master.key, PEM key).
+	logsDir := filepath.Join(dir, "logs")
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	masterKey := bytes.Repeat([]byte{0x5a}, 32)
+	if err := os.WriteFile(filepath.Join(dataDir, "master.key"), masterKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "ns1.log"), []byte(`{"msg":"started","level":"info"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "logs", "service.log"), []byte(`{"msg":"ready"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	passCanary := "mvp-scan-pass-" + strings.Repeat("7", 8)
+	tokCanary := "udns_" + strings.Repeat("c", 16)
+	bkpKeyCanary := strings.Repeat("d", 64)
+	secretsPath := filepath.Join(dir, "secrets.json")
+	secRaw, err := json.Marshal(map[string]string{
+		"admin_pass": passCanary,
+		"api_token":  tokCanary,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secretsPath, secRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := runMain(ctx, []string{
+		"scan-secrets", "-logs-dir", logsDir, "-data-dir", dataDir,
+		"-secrets", secretsPath, "-backup-key", bkpKeyCanary, "-min-non-empty", "2",
+	}, &out); err != nil {
+		t.Fatalf("clean scan-secrets failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "0 secret leaks") {
+		t.Fatalf("unexpected scan-secrets output: %s", out.String())
+	}
+
+	for _, leak := range []struct {
+		name string
+		body string
+	}{
+		{"password", "bad line " + passCanary},
+		{"token_suffix", "tok=" + strings.Repeat("c", 16)},
+		{"backup_key", "key=" + bkpKeyCanary},
+		{"master_key_hex", fmt.Sprintf("mk=%x", masterKey)},
+		{"pem", "-----BEGIN PRIVATE KEY-----"},
+	} {
+		leakPath := filepath.Join(logsDir, "leak.log")
+		if err := os.WriteFile(leakPath, []byte(leak.body+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := scanSecretsInLogs(logsDir, dataDir, secretsPath, bkpKeyCanary, 1, io.Discard); err == nil {
+			t.Errorf("scanSecretsInLogs failed to detect %s leak", leak.name)
+		}
+		_ = os.Remove(leakPath)
+	}
+}

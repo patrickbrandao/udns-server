@@ -10,7 +10,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -473,4 +475,55 @@ func checkQueryLogViews(path string, wantNamed []string, wantDefault bool) error
 		return fmt.Errorf("query.log missing default view (view=null) entries (seen=%v)", seenNamed)
 	}
 	return nil
+}
+
+// scanLogDirForSecrets scans all regular log files in logDir for known secrets, master.key
+// (from the sibling data directory when present), and PEM private key headers (specs/004:96).
+func scanLogDirForSecrets(logDir string, extraSecrets map[string]string) (int, error) {
+	secrets := map[string][]string{
+		"pem_private_key": {"PRIVATE KEY"},
+	}
+	for label, val := range extraSecrets {
+		if len(val) >= 8 {
+			secrets[label] = append(secrets[label], val)
+		}
+	}
+	masterKeyPath := filepath.Join(filepath.Dir(logDir), "master.key")
+	if mk, err := os.ReadFile(masterKeyPath); err == nil && len(mk) >= 16 { //nolint:gosec // G304: test data dir
+		trimmed := strings.TrimSpace(string(mk))
+		secrets["master_key"] = []string{trimmed, hex.EncodeToString(mk), base64.StdEncoding.EncodeToString(mk)}
+	}
+
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return 0, fmt.Errorf("read log dir %s: %w", logDir, err)
+	}
+	scanned := 0
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		p := filepath.Join(logDir, de.Name())
+		raw, err := os.ReadFile(p) //nolint:gosec // G304: test log directory
+		if err != nil {
+			return scanned, fmt.Errorf("read log %s: %w", p, err)
+		}
+		scanned++
+		content := string(raw)
+		lower := strings.ToLower(content)
+		for label, forms := range secrets {
+			for _, f := range forms {
+				if len(f) < 8 {
+					continue
+				}
+				if strings.Contains(content, f) || (label != "pem_private_key" && strings.Contains(lower, strings.ToLower(f))) {
+					return scanned, fmt.Errorf("SECRET LEAK DETECTED: %s found in %s", label, de.Name())
+				}
+			}
+		}
+	}
+	if scanned == 0 {
+		return 0, fmt.Errorf("no log files found in %s", logDir)
+	}
+	return scanned, nil
 }

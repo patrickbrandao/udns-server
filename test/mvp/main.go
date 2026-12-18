@@ -31,7 +31,7 @@ func main() {
 
 func runMain(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: mvp <seed|cert|proc-mem|proxy|hold-conns|check-published|security|scale-bench|scale-outage|scale-converge|rolling-setup|rolling-client|rolling-wait> [flags]")
+		return fmt.Errorf("usage: mvp <seed|cert|proc-mem|proxy|hold-conns|check-published|security|scale-bench|scale-outage|scale-converge|backup-load|check-backup|scan-secrets|rolling-setup|rolling-client|rolling-wait> [flags]")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -166,6 +166,7 @@ func runMain(ctx context.Context, args []string, out io.Writer) error {
 		fs := flag.NewFlagSet("scale-bench", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		cfgPath := fs.String("config", "", "cluster config JSON path")
+		canariesOut := fs.String("canaries-out", "", "optional JSON path to save created token/cookie canaries")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
@@ -173,7 +174,56 @@ func runMain(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if *canariesOut != "" {
+			cfg.CanariesOut = *canariesOut
+		}
 		return runScaleBench(ctx, cfg, out)
+
+	case "backup-load":
+		fs := flag.NewFlagSet("backup-load", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		cfgPath := fs.String("config", "", "cluster config JSON path")
+		node := fs.String("node", "", "target node name (defaults to first node)")
+		readyFile := fs.String("ready-file", "", "file written once DNS load is running")
+		doneFile := fs.String("done-file", "", "file waited on to signal backup completion")
+		minDur := fs.Duration("min-duration", 5*time.Second, "minimum load window duration")
+		maxDur := fs.Duration("max-duration", 90*time.Second, "maximum load window duration")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		cfg, err := loadClusterConfig(*cfgPath)
+		if err != nil {
+			return err
+		}
+		return runBackupLoad(ctx, cfg, *node, *readyFile, *doneFile, *minDur, *maxDur, out)
+
+	case "check-backup":
+		fs := flag.NewFlagSet("check-backup", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		kind := fs.String("kind", "", "backup CLI JSON kind (create|verify)")
+		file := fs.String("file", "", "JSON file path")
+		minZones := fs.Int("min-zones", 500, "minimum expected zones for verify")
+		minRRsets := fs.Int("min-rrsets", 49500, "minimum expected RRsets for verify")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if *kind == "" || *file == "" {
+			return fmt.Errorf("check-backup: -kind and -file are required")
+		}
+		return checkBackupCLIJSON(*kind, *file, *minZones, *minRRsets, out)
+
+	case "scan-secrets":
+		fs := flag.NewFlagSet("scan-secrets", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		logsDir := fs.String("logs-dir", "", "directory containing captured container logs")
+		dataDir := fs.String("data-dir", "", "optional server data directory (master.key, logs/, backups/)")
+		secretsFiles := fs.String("secrets", "", "comma-separated JSON files of secret canaries")
+		backupKey := fs.String("backup-key", "", "optional hex backup.key to also extract DNSSEC private keys")
+		minNonEmpty := fs.Int("min-non-empty", 1, "minimum number of non-empty log files required")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return scanSecretsInLogs(*logsDir, *dataDir, *secretsFiles, *backupKey, *minNonEmpty, out)
 
 	case "scale-outage":
 		fs := flag.NewFlagSet("scale-outage", flag.ContinueOnError)

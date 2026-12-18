@@ -268,8 +268,8 @@ cleans now. All of it can be made again, but other projects use the first three 
 
 #### What the check does not cover
 
-These are equivalent to not running the verification, and are outside what it covers (D-0053, "Limite da verificação
-local"); the integration service of D-0033, still to be decided, is what would cover them:
+These are equivalent to not running the verification, and are outside what it covers (D-0053, local verification
+boundary); the integration service of D-0033, still to be decided, is what would cover them:
 
 - `git push --no-verify`, and `core.hooksPath` naming another folder, also when set through `GIT_CONFIG_*`, `git -c`
   or the `config.worktree` of one worktree, which replaces the setting in that worktree only (`make hooks` notices it
@@ -416,8 +416,8 @@ The values of specs/003 (the limits, the log driver and the health check) are wr
 `.dockerignore` and the files that may reach the build context outside `cmd/`, `internal/` and `web/`
 (`contextOutside`): a deliberate change to one of them changes the test in the same commit, and the failure says
 which variable of `test/containers/checks_test.go` to change. Whoever changes the `Dockerfile` updates
-`wantDockerfile` in the same commit, so the change shows in the review of the delivery (D-0053, "Limite da
-verificação do Dockerfile"). `make check` already runs these static checks on the `Dockerfile` and the
+`wantDockerfile` in the same commit, so the change shows in the review of the delivery (D-0053, Dockerfile
+verification boundary). `make check` already runs these static checks on the `Dockerfile` and the
 `.dockerignore` of the repository (`TestRepositoryFiles`).
 
 `make check` also compares the patterns of `.dockerignore` with `wantDockerignore`
@@ -671,13 +671,17 @@ passes too (tried, with `synchronous=OFF`).
 the ones that `go test -list` shows must be the ones in the source, so one that this machine does not build fails the
 step. In `make check` these functions run only with their seeds and with the inputs in `testdata/fuzz/`.
 
-- **For how long:** 900 seconds in all (`FUZZ_SECONDS` in the `Makefile`), shared equally, with two targets at a time:
-  over two minutes for each target of now. It is what `make check-full`, which a person waits for, can take; what
-  makes up for it is that each run starts from what the ones before found. Each target has one worker, and never
-  less than 90 seconds, since the go command takes 60 to give up on an input that never ends: from 21 targets on, the
-  step takes longer. For the hour without a failure that specs/005 asks for, before a version:
-  `sh scripts/check-cache.sh sh scripts/check-fuzz.sh .cache/check 3600`. With names of targets at the end of the line,
-  it runs only those.
+- **For how long:** 900 seconds in all (`FUZZ_SECONDS := 900` pinned in the `Makefile` — the Makefile guard intentionally
+  refuses overriding `FUZZ_SECONDS` via `make` arguments or environment so `make check-full` cannot be shortened), shared
+  equally, with two targets at a time. It is what `make check-full`, which a person waits for, can take; what makes up for
+  it is that each run starts from what the ones before found. Each target has one worker, and never less than 90 seconds,
+  since the go command takes 60 to give up on an input that never ends: from 21 targets on, the step takes longer. For the
+  full 1-hour (`3600` s) fuzzing run without a failure required by `specs/005` before a release, invoke `check-fuzz.sh`
+  directly (optionally appending specific target names at the end to run only those):
+
+  ```sh
+  sh scripts/check-cache.sh sh scripts/check-fuzz.sh .cache/check 3600
+  ```
 - **What is versioned:** for each target, a few small inputs in `testdata/fuzz/<target>/` of its package, chosen because
   together they reach code that the seeds in the source do not. Every `go test` runs them.
 - **What is kept:** what each run found, in `.cache/check-cache/fuzz/`, with a limit
@@ -854,15 +858,15 @@ takes precedence. `make dev-down` removes the containers and the network and kee
 
 ## Artifacts of a version
 
-Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.0.1` writes to `dist/` (ignored by Git):
+Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.3.0` writes to `dist/` (ignored by Git):
 
-- `udns-server_0.0.1_linux_amd64` and `udns-server_0.0.1_linux_arm64`, static (`CGO_ENABLED=0`), built with
+- `udns-server_0.3.0_linux_amd64` and `udns-server_0.3.0_linux_arm64`, static (`CGO_ENABLED=0`), built with
   `-trimpath -buildvcs=false`, the Go toolchain of `go.mod` and
   `-ldflags "-s -w -buildid= -X main.version=... -X main.commit=... -X main.date=..."`, the date being the commit date
   in UTC ([command line](cli.md));
 - `SHA256SUMS`, checked with `sha256sum -c SHA256SUMS`.
 
-`make image VERSION=0.0.1` builds `ghcr.io/patrickbrandao/udns-server:0.0.1` for Linux amd64 and arm64 with the same
+`make image VERSION=0.3.0` builds `ghcr.io/patrickbrandao/udns-server:0.3.0` for Linux amd64 and arm64 with the same
 version, commit and date, and loads it into the local image store. `IMAGE` changes the name and `IMAGE_PLATFORMS` the
 platforms (`linux/amd64`, `linux/arm64` or both; a multi-platform load needs the containerd image store of Docker,
 otherwise set one platform). It ends with the SHA-256 of the binary of each platform, read back from the image that was
@@ -966,8 +970,8 @@ Both refuse a version outside `0.x.y`, a working tree with uncommitted changes o
 is not in `origin/main` (as last fetched: run `git fetch origin` first): a version is built only from a commit already
 sent to `main`, which the pre-push hook checked. For a local rehearsal, `RELEASE_REHEARSAL=1` builds any commit and
 the output says `REHEARSAL` (any other value is refused); such artifacts are never published and cannot be taken for a
-version: they carry the version `0.0.1-rehearsal`, in the binary (`udns-server version`) and in their names
-(`udns-server_0.0.1-rehearsal_linux_amd64`, the image `...:0.0.1-rehearsal`), and `make dist` writes them to
+version: they carry the version `0.3.0-rehearsal`, in the binary (`udns-server version`) and in their names
+(`udns-server_0.3.0-rehearsal_linux_amd64`, the image `...:0.3.0-rehearsal`), and `make dist` writes them to
 `dist/rehearsal/`, leaving the artifacts of a version in `dist/` as they were. When `HEAD` has no tag
 `v<version>`, both warn and go on. They build from a clean copy of `HEAD`, so ignored files of the working tree never
 take part. The web interface is built from that copy, with `web/package-lock.json`, and goes inside the binaries: a
@@ -977,8 +981,8 @@ the repository, however it is written, must be one that Git ignores, as `dist/` 
 Nothing is published and the image name is never looked up in a registry (only the pinned base images of the
 `Dockerfile` may be downloaded): the tag, the release and the push of the image are separate steps.
 To look at the image of `make image`, use only commands that read the local image store, such as
-`docker image inspect ghcr.io/patrickbrandao/udns-server:0.0.1` or
-`docker run --rm --pull=never ghcr.io/patrickbrandao/udns-server:0.0.1 version`. `docker buildx imagetools inspect`,
+`docker image inspect ghcr.io/patrickbrandao/udns-server:0.3.0` or
+`docker run --rm --pull=never ghcr.io/patrickbrandao/udns-server:0.3.0 version`. `docker buildx imagetools inspect`,
 `docker pull` and a `docker run` without `--pull=never` look the name up in the registry.
 
 ## End-to-end role matrix and load
@@ -1090,13 +1094,17 @@ containers:
 `make mvp` (`scripts/check-mvp.sh`, `test/mvp`) proves the Phase F5 MVP exit criteria (`specs/PLAN.md`, `D-0007`,
 `specs/003:163`, and `P-08`) against real read-only, non-root `udns-server` Docker containers:
 
-1. **Full MVP scale (`D-0007`, `specs/PLAN.md:86-87`):** starts 5 synchronized servers in full mesh under `specs/003`
-   limits (1 CPU, 256 MB RAM, read-only root, non-root UID 10001), seeds 500 DNSSEC-signed zones (50,000 records) on
-   `ns1` and replicates them to all 5 nodes via snapshot; verifies >= 10,000 queries/s (`DO=1`) per server across all 5
-   nodes with >= 99% server processing <= 5 ms, 0 `SERVFAIL`, 0 errors and 0 missing `RRSIG`; runs a simultaneous
-   5-node DNS window with concurrent API reads (p99 <= 100 ms), writes (p99 <= 300 ms) and 4-peer propagation
-   (<= 1 s in >= 99%); then kills `ns5` (`docker kill`), continues DNS queries and API mutations on `ns1..ns4`,
-   restarts `ns5`, and confirms exact convergence of all 500 signed zones and mutations across all 5 nodes.
+1. **Full MVP scale (`D-0007`, `specs/PLAN.md:86-87`, `specs/015:61`):** starts 5 synchronized servers in full mesh under
+   `specs/003` limits (1 CPU, 256 MB RAM, read-only root, non-root UID 10001), seeds 500 DNSSEC-signed zones (50,000
+   records) on `ns1` and replicates them to all 5 nodes via snapshot; verifies >= 10,000 queries/s (`DO=1`) per server
+   across all 5 nodes with >= 99% server processing <= 5 ms, 0 `SERVFAIL`, 0 errors and 0 missing `RRSIG`; runs a
+   simultaneous 5-node DNS window with concurrent API reads (p99 <= 100 ms), writes (p99 <= 300 ms) and 4-peer
+   propagation (<= 1 s in >= 99%); runs `udns-server backup create --json` on `ns1` **during** a >= 10,000 QPS (`DO=1`)
+   DNS window, verifies the encrypted backup (`udns-server backup verify --json`) covering all 500 zones and 49,500+
+   RRsets while maintaining >= 99% <= 5 ms, 0 errors, and `cgroup memory.peak <= 256 MiB`; then kills `ns5`
+   (`docker kill`), continues DNS queries and API mutations on `ns1..ns4`, restarts `ns5`, confirms exact convergence of
+   all 500 signed zones and mutations across all 5 nodes, and scans all container logs and backup outputs for zero leaked
+   secrets (`specs/004:96`).
 2. **Rolling upgrade without lost DNS queries (`specs/003:163`):** runs a 3-node synchronized group with a DNSSEC-signed
    zone under continuous DNS `DO=1` failover traffic and periodic API writes while stopping (`SIGTERM`, exit code 0 in
    <= 10 s) and restarting one server at a time, waiting for `/readyz == 200` and `synchronized` state before advancing;
@@ -1227,8 +1235,9 @@ pinned in `web/package-lock.json`.
 - **retention:** prints all `specs/004` purge counts, restart-safe `query-log`/`debug` auto-expiry, stuck-log DNS flood
   p99 latency and security-log preservation, and the zero-leak debug log scan. To run the step alone: `make retention`.
 - **mvp:** prints per-node and simultaneous 5-node scale metrics (QPS, server p99, API p99, 4-peer propagation
-  percentiles, outage/convergence and `cgroup memory.peak`), 3-node rolling-upgrade failover/loss counts, and all `P-08`
-  HTTP security checks. To run the step alone: `make mvp`.
+  percentiles, concurrent encrypted backup under >= 10,000 QPS load, outage/convergence, `cgroup memory.peak`, and zero
+  secret-leak scan results), 3-node rolling-upgrade failover/loss counts, and all `P-08` HTTP security checks. To run the
+  step alone: `make mvp`.
 - **views:** prints `0.1.0` upgrade verification, per-view `delv`/`unbound` validation counts across `NSEC3` and `NSEC`,
   live MMDB reload/corruption resilience, no-GeoIP status checks, 3-node distinct-MMDB sync results, and `RNF-01`
   5-view QPS/p99/`cgroup memory.peak`. To run the step alone: `make views`.

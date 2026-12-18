@@ -144,25 +144,84 @@ udns_dns_answer_seconds_count{transport="udp"} 110
 	if err := verifyStatusGeoIPJSON(okViewer, true, false, false, "/secret/path.mmdb"); err != nil {
 		t.Fatalf("verifyStatusGeoIPJSON viewer: %v", err)
 	}
+
+	// Secret scan over log directory (specs/004:96).
+	dataDir := filepath.Join(dir, "secret-scan-data")
+	logDir := filepath.Join(dataDir, "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	masterKeyBytes := bytes.Repeat([]byte{0xab}, 32)
+	if err := os.WriteFile(filepath.Join(dataDir, "master.key"), masterKeyBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "query.log"), []byte(`{"name":"www.test","view":"v1-net"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	passCanary := "views-pass-" + strings.Repeat("1", 8)
+	tokCanary := "udns_" + strings.Repeat("a", 16)
+	known := map[string]string{
+		"admin_pass":   passCanary,
+		"bearer_token": tokCanary,
+		"group_secret": strings.Repeat("g", 32),
+		"backup_key":   strings.Repeat("b", 64),
+		"tsig_secret":  strings.Repeat("t", 32),
+	}
+	if n, err := scanLogDirForSecrets(logDir, known); err != nil || n != 1 {
+		t.Fatalf("clean scanLogDirForSecrets = (%d, %v), want (1, nil)", n, err)
+	}
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{"password", "leaked " + passCanary},
+		{"bearer", "auth=" + tokCanary},
+		{"pem", "-----BEGIN EC PRIVATE KEY-----"},
+		{"master_key", fmt.Sprintf("mk=%x", masterKeyBytes)},
+	} {
+		leakFile := filepath.Join(logDir, "service.log")
+		if err := os.WriteFile(leakFile, []byte(tc.payload+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := scanLogDirForSecrets(logDir, known); err == nil {
+			t.Errorf("scanLogDirForSecrets did not detect %s leak", tc.name)
+		}
+		_ = os.Remove(leakFile)
+	}
 }
 
 // startFakeDNS starts a local UDP and TCP DNS responder answering configured A/AAAA/TXT records with fake RRSIG.
 func startFakeDNS(t *testing.T, handler func(q dns.Question) (dns.RCode, []dns.Record, bool)) (addr string, closeFn func()) {
 	t.Helper()
-	var lc net.ListenConfig
-	pc, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	var (
+		lc      net.ListenConfig
+		pc      net.PacketConn
+		ln      net.Listener
+		udpAddr *net.UDPAddr
+		lastErr error
+	)
+	for range 64 {
+		p, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		ua, ok := p.LocalAddr().(*net.UDPAddr)
+		if !ok {
+			_ = p.Close()
+			t.Fatal("expected *net.UDPAddr")
+		}
+		l, err := lc.Listen(t.Context(), "tcp", ua.String())
+		if err != nil {
+			_ = p.Close()
+			lastErr = err
+			continue
+		}
+		pc, ln, udpAddr = p, l, ua
+		break
 	}
-	udpAddr, ok := pc.LocalAddr().(*net.UDPAddr)
-	if !ok {
-		_ = pc.Close()
-		t.Fatal("expected *net.UDPAddr")
-	}
-	ln, err := lc.Listen(t.Context(), "tcp", udpAddr.String())
-	if err != nil {
-		_ = pc.Close()
-		t.Fatal(err)
+	if pc == nil || ln == nil {
+		t.Fatalf("allocate UDP+TCP fake DNS port: %v", lastErr)
 	}
 
 	buildReply := func(reqWire []byte) []byte {

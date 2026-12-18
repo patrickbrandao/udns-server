@@ -5,14 +5,58 @@ the same time, in containers with one processor and 1 GB (the reference of `spec
 processor and 256 MB (the container limit of `specs/003`). [storage.md](storage.md#zones-in-memory) has the cost of an
 edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 
-| For 99% of them | Goal |
-|---|---|
-| Throughput per server (1 vCPU, 1 GB RAM) | 10,000 DNS queries/s |
-| Answers to DNS queries, without the network | 5 ms |
-| Reads through the API | 100 ms |
-| Changes through the API, until they are in the answers | 300 ms |
+| For 99% of them | Goal | Spec |
+|---|---|---|
+| Throughput per server (1 vCPU, 1 GB RAM; also verified at 256 MB) | ≥ 10,000 DNS queries/s | `specs/000` RNF-01 / `specs/003` |
+| Answers to DNS queries, without the network | ≤ 5 ms | `specs/000` RNF-02 |
+| Reads through the API | ≤ 100 ms | `specs/000` RNF-03 |
+| Changes through the API, until they are in the answers | ≤ 300 ms | `specs/000` RNF-03 |
+| Multi-master propagation across peers (200 ms RTT) | ≤ 1 s | `specs/008` RNF-01 / `D-0005` |
+| Encrypted backup generation at reference scale | Meets all DNS goals, ≤ 256 MiB | `specs/015` |
+| Split-horizon views (5 views/zone + GeoIP MMDB) | ≥ 10,000 DNS queries/s, ≤ 5 ms | `specs/017` RNF-01 |
 
-## Reference scale with DNSSEC (`make load`)
+## Version `0.3.0` measured results (`make check-full`)
+
+Measured on `v0.3.0` (`925be2f` / `make check-full` + `make mvp` backup-under-load run) with the real `udns-server`
+binary in read-only, non-root Linux Docker containers (`--cpus 1`, `--memory` equal to `--memory-swap`, automatic
+`GOMEMLIMIT` and `GOGC=200`):
+
+- **Machine:** Apple M4 Pro, macOS `Darwin 27.2.0 arm64`, Docker Engine `linux/aarch64` (12 CPUs, 8 GB), Go `go1.27.5`
+  (`2026-12-18`).
+
+### Reference scale with DNSSEC (`make load`)
+
+| Metric (`v0.3.0`) | 500 signed zones, 50k records, DNS only (1 CPU / 1 GB) | 500 signed zones, 50k records, mixed DNS + API + logins (1 CPU / 1 GB) | 500 signed zones, 50k records, mixed DNS + API + logins (1 CPU / 256 MB) | 1 signed zone, 49k sets, mixed DNS + API + logins (1 CPU / 256 MB) |
+|---|---|---|---|---|
+| DNS throughput (qps) | 10,799 | 10,799 | 10,799 | 10,800 |
+| DNS server processing, mean (µs) | 11.2 | 12.2 | 12.0 | 12.5 |
+| DNS server processing, 99% (ms) | 0.10 | 0.10 | 0.10 | 0.10 |
+| DNS server answers ≤ 5 ms (%) | 100.00% | 100.00% | 100.00% | 100.00% |
+| DNS client RTT, 99% (ms) | 0.25 | 0.25 | 0.26 | 0.25 |
+| API reads, median / 99% (ms) | — | 2.52 / 10.14 (`n=396`) | 2.54 / 9.18 (`n=396`) | 2.71 / 35.92 (`n=396`) |
+| API writes, median / 99% (ms) | — | 4.79 / 14.74 (`n=78`, 26 DNS verified) | 5.05 / 13.09 (`n=78`, 26 DNS verified) | 15.30 / 58.17 (`n=78`, 26 DNS verified) |
+| Concurrent logins, median (ms) | — | 17.0 (`n=17`) | 17.0 (`n=17`) | 17.6 (`n=17`) |
+| In-run reference `ref_unit` (µs) | 46.7 | 47.3 | 47.6 | 47.6 |
+| Normalized DNS ratio (`mean / ref`) | 0.24 | 0.26 | 0.25 | 0.26 |
+| Machine sleep jitter, 99% (ms) | 1.00 | 1.06 | 1.13 | 1.17 |
+| Process peak memory (`VmHWM`, MiB) | *(shared container)* | 200.1 | 178.1 | 179.2 |
+| Container peak memory (`memory.peak`, MiB) | *(shared container)* | 201.0 | 178.2 | 229.1 |
+
+Zero DNS errors, zero `SERVFAIL`, zero missing `RRSIG`, zero API errors, and zero OOM kills across all four scenarios.
+
+### 5-node MVP cluster, backup under load, sync, views, DoT/DoH and fuzzing (`v0.3.0`)
+
+| Suite / Requirement | Workload & container limits | Measured result (`v0.3.0`) |
+|---|---|---|
+| `make roles` (login burst) | 100 simultaneous logins + concurrent `DO=1` DNS on 1 CPU / 256 MB behind HTTPS proxy | `33` Argon2id verified, `67` shed with `503 overloaded`, `0` other (`1.192 s`); `237` DNS queries (`0` errors, client p99 `0.99 ms`); `VmHWM=123.9 MiB`, `memory.peak=136.8 MiB` |
+| `make mvp` (5-node full mesh, `D-0007`) | 5 × (1 CPU / 256 MB), 500 signed zones / 50k records per node | Per-node: `10,998–11,000 qps`, server mean `27.7–37.1 µs`, p99 `0.234–0.271 ms`, `99.99–100.00% ≤ 5 ms`; simultaneous 5-node: `12,273–12,499 qps`, API reads p99 `13.42–58.58 ms`, writes p99 `15.11–150.41 ms`, 4-peer propagation `100.00% ≤ 1 s` (p99 `35.6–210.2 ms`); `ns5` kill + convergence in `2.65–3.00 s` (`0` errors); `memory.peak` `122.0–256.0 MiB` (`0` OOM) |
+| `make mvp` (backup under load, `specs/015`) | `udns-server backup create --json` + `backup verify` on `ns1` (500 signed zones / 50k records, 1 CPU / 256 MB) **during** ≥ 10,000 QPS `DO=1` load | `10,694 qps` (`64,701` queries in `6.05 s`), server mean `58.3 µs`, server p99 `0.500 ms`, `99.99% ≤ 5 ms`, client p99 `0.94 ms`, `0` errors/`SERVFAIL`/missing `RRSIG`; encrypted backup `861,474 bytes` created in `< 1 s` and verified (`valid=true`, `500` zones, `49,600` RRsets, `1,118` batches); `VmHWM=206.4 MiB`, `memory.peak=256.0 MiB` (`0` OOM) |
+| `make sync` (RNF-04 / `D-0005`) | 5 servers behind TCP proxy adding 100 ms one-way latency (200 ms RTT), 200 concurrent edits | All-4-peers propagation: `p50=131 ms`, `p95=147 ms`, `p99=154 ms`, `max=158 ms`, `100.00% ≤ 1 s`; per-peer (`n=800`): `p50=126 ms`, `p99=149 ms`; `SIGHUP` secret rotation `max_disconnect=0 s` |
+| `make views` (`specs/017` RNF-01) | 1 CPU / 256 MB, 40 signed `NSEC3` zones × 5 named views (`240` trees) + live MMDB lookups across 6 source IPs | `11,185 qps` (`89,496` `DO=1` queries), `99.93% ≤ 5 ms`, server p99 upper bound `0.50 ms`, `0` errors/`SERVFAIL`/missing `RRSIG`; `cgroup memory.peak=45.5 MiB` |
+| `make dot-doh` (`specs/018`) | Real BIND `dig` + Knot `kdig` over UDP/TCP/DoT/DoH (GET & POST), trusted proxy views, live `SIGHUP` cert rotation, rate & connection limits | `0` dropped queries across persistent DoT and HTTPS/DoH connections during live cert rotation (`1001 -> 2002`); DoT rate limit (`5/15` answered, UDP isolated), DoH `429` (`20/25` with `Retry-After`), DoT per-source connection ceiling (`6/6` excess refused) |
+| `make fuzz` (`specs/005`) | 21/21 fuzz targets (`90 s` each in `make check-full`, 2 concurrent) | `21/21` passed (`6,084` corpus inputs kept), heap growth `0–3 bytes/exec` (limit `48 bytes/exec`), peak RSS `61–543 MiB` (limit `1,024 MiB`) |
+
+## Earlier multi-round baseline (`make load`, 3 consecutive rounds)
 
 Measured with the real `udns-server` binary over UDP (`DO=1`, signed answers with `RRSIG` and `NSEC3`) and HTTP in
 read-only, unprivileged Docker containers (`--cpus 1`, `--memory` equal to `--memory-swap`, automatic `GOMEMLIMIT` and
@@ -123,6 +167,10 @@ Run the full containerized end-to-end suites (part of `make check-full`, Docker 
 ```sh
 make roles
 make load
+make sync
+make mvp
+make views
+make dot-doh
 ```
 
 The cost of each request in a large zone, and of each edit in memory, without the network:

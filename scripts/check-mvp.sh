@@ -90,7 +90,7 @@ go_ver=$(go version)
 echo "mvp: machine: host='$host_os' cpu='$host_cpu' docker='$docker_info' go='$go_ver' utc='$(date -u +%Y-%m-%dT%H:%M:%SZ)'"
 
 arch=$(docker version --format '{{.Server.Arch}}')
-mkdir -p "$work/image/data" "$work/cert" "$work/cfg" "$work/out" "$work/ready"
+mkdir -p "$work/image/data" "$work/cert" "$work/cfg" "$work/out" "$work/ready" "$work/logs-scale" "$work/logs-ru" "$work/logs-sec"
 
 CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$work/image/udns-server" ./cmd/udns-server
 CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$work/image/mvp" ./test/mvp
@@ -157,6 +157,7 @@ echo "mvp: === Scenario 1: Full MVP scale (5 nodes x 500 zones x 50,000 records)
 
 scale_pass="MvpScale-$(od -An -N 12 -tx1 /dev/urandom | tr -d ' \n')"
 scale_secret=$(od -An -N 32 -tx1 /dev/urandom | tr -d ' \n')
+scale_backup_key=$(od -An -N 32 -tx1 /dev/urandom | tr -d ' \n')
 scale_mem=256m
 
 for idx in 1 2 3 4 5; do
@@ -175,15 +176,7 @@ start_scale_node() {
 	node="ns$idx"
 	new_group="false"
 	peers="ns1:2054"
-	if [ "$idx" -eq 1 ]; then
-		new_group="true"
-		peers=""
-	fi
-	docker run -d --pull never --name "$name-$node" --network "$net" --network-alias "$node" \
-		--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
-		--tmpfs /run:rw,noexec,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
-		--cpus 1 --memory "$scale_mem" --memory-swap "$scale_mem" --pids-limit 256 --ulimit nofile=4096:8192 \
-		-v "$name-$node:/data" -v "$work/cert:/cert:ro" \
+	set -- \
 		-e "UDNS_SERVER_NAME=$node.mvp.example" \
 		-e UDNS_DATA_DIR=/data \
 		-e UDNS_DNS_LISTEN=:2053 \
@@ -194,11 +187,22 @@ start_scale_node() {
 		-e UDNS_METRICS_LISTEN=:2055 \
 		-e UDNS_SYNC_LISTEN=:2054 \
 		-e "UDNS_SYNC_ADVERTISE=$node:2054" \
-		-e "UDNS_SYNC_PEERS=$peers" \
-		-e "UDNS_SYNC_NEW_GROUP=$new_group" \
 		-e "UDNS_SYNC_GROUP_SECRET=$scale_secret" \
 		-e UDNS_DNS_RATE_LIMIT=0 \
-		-e UDNS_DNS_RATE_LIMIT_NETWORK=0 \
+		-e UDNS_DNS_RATE_LIMIT_NETWORK=0
+	if [ "$idx" -eq 1 ]; then
+		new_group="true"
+		peers=""
+		set -- "$@" -e "UDNS_BACKUP_KEY=$scale_backup_key" -e UDNS_BACKUP_LOCAL_KEEP=7
+	fi
+	docker run -d --pull never --name "$name-$node" --network "$net" --network-alias "$node" \
+		--user 10001:10001 --read-only --ipc none --cap-drop ALL --security-opt no-new-privileges \
+		--tmpfs /run:rw,noexec,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+		--cpus 1 --memory "$scale_mem" --memory-swap "$scale_mem" --pids-limit 256 --ulimit nofile=4096:8192 \
+		-v "$name-$node:/data" -v "$work/cert:/cert:ro" \
+		"$@" \
+		-e "UDNS_SYNC_PEERS=$peers" \
+		-e "UDNS_SYNC_NEW_GROUP=$new_group" \
 		"$image" /udns-server serve >/dev/null
 }
 
@@ -236,8 +240,66 @@ chmod 0644 "$work/cfg/scale.json"
 run docker run --rm --pull never --name "$name-scale-driver" --network "$net" --ipc none \
 	--user 10001:10001 --read-only --cap-drop ALL --security-opt no-new-privileges \
 	--memory 512m --memory-swap 512m --pids-limit 256 --ulimit nofile=4096:8192 \
-	-v "$work/cfg:/cfg:ro" \
-	"$image" /mvp scale-bench -config /cfg/scale.json
+	-v "$work/cfg:/cfg:ro" -v "$work/out:/out" \
+	"$image" /mvp scale-bench -config /cfg/scale.json -canaries-out /out/scale-canaries.json
+
+# 1c-backup: Encrypted backup creation & verification on ns1 DURING >= 10,000 QPS DO=1 DNS load (specs/015:61).
+echo "mvp: === Scenario 1c-backup: Encrypted backup on ns1 under >= 10,000 QPS (500 zones / 50k records, 1 CPU / 256 MB) ==="
+docker run -d --pull never --name "$name-backup-load" --network "$net" --ipc none \
+	--user 10001:10001 --read-only --cap-drop ALL --security-opt no-new-privileges \
+	--memory 512m --memory-swap 512m --pids-limit 256 --ulimit nofile=4096:8192 \
+	-v "$work/cfg:/cfg:ro" -v "$work/ready:/ready" \
+	"$image" /mvp backup-load -config /cfg/scale.json -node ns1 \
+	-ready-file /ready/backup-load -done-file /ready/backup-done -min-duration 6s -max-duration 90s >/dev/null
+
+i=0
+while [ "$i" -lt 120 ]; do
+	if [ -f "$work/ready/backup-load" ]; then
+		break
+	fi
+	state=$(docker inspect --format '{{.State.Running}}' "$name-backup-load" 2>/dev/null || echo false)
+	if [ "$state" != "true" ]; then
+		docker logs "$name-backup-load" >&2 || true
+		echo "mvp [scale-backup]: backup-load exited before becoming ready" >&2
+		exit 1
+	fi
+	sleep 0.1
+	i=$((i + 1))
+done
+if [ ! -f "$work/ready/backup-load" ]; then
+	docker logs "$name-backup-load" >&2 || true
+	echo "mvp [scale-backup]: timed out waiting for backup-load ready marker" >&2
+	exit 1
+fi
+
+bkp_t0=$(date +%s)
+bkp_rc=0
+docker exec "$name-ns1" /udns-server backup create --json >"$work/out/backup-create.json" || bkp_rc=$?
+bkp_t1=$(date +%s)
+printf 'done\n' >"$work/ready/backup-done"
+
+bkp_load_rc=$(docker wait "$name-backup-load")
+docker logs "$name-backup-load"
+docker rm -f -v "$name-backup-load" >/dev/null
+
+if [ "$bkp_rc" -ne 0 ]; then
+	cat "$work/out/backup-create.json" >&2 || true
+	echo "mvp [scale-backup]: udns-server backup create failed (rc=$bkp_rc)" >&2
+	exit 1
+fi
+if [ "$bkp_load_rc" -ne 0 ]; then
+	echo "mvp [scale-backup]: DNS load SLA violated during concurrent backup (rc=$bkp_load_rc)" >&2
+	exit 1
+fi
+
+bkp_info=$("$work/mvp-host" check-backup -kind create -file "$work/out/backup-create.json")
+bkp_path=${bkp_info%% *}
+bkp_bytes=${bkp_info#* }
+echo "mvp [scale-backup create]: created $bkp_path (${bkp_bytes} bytes) in $((bkp_t1 - bkp_t0))s during >= 10,000 QPS DNS load"
+
+docker exec "$name-ns1" /udns-server backup verify --json "$bkp_path" >"$work/out/backup-verify.json"
+"$work/mvp-host" check-backup -kind verify -file "$work/out/backup-verify.json" -min-zones 500 -min-rrsets 49500
+check_container_alive "$name-ns1" "scale-backup-ns1" 256
 
 # 1d: Crash 1 of 5 nodes (ns5), keep serving DNS + committing API mutations on ns1..ns4, restart ns5 and prove convergence.
 docker kill "$name-ns5" >/dev/null
@@ -256,7 +318,25 @@ run docker run --rm --pull never --name "$name-scale-conv" --network "$net" --ip
 
 for idx in 1 2 3 4 5; do
 	check_container_alive "$name-ns$idx" "scale-ns$idx" 256
+	docker logs "$name-ns$idx" >"$work/logs-scale/ns$idx.log" 2>&1
 done
+cp "$work/out/backup-create.json" "$work/logs-scale/backup-create.json"
+cp "$work/out/backup-verify.json" "$work/logs-scale/backup-verify.json"
+cat >"$work/out/scale-secrets.json" <<EOF
+{
+  "scale_admin_pass": "$scale_pass",
+  "scale_group_secret": "$scale_secret",
+  "scale_backup_key": "$scale_backup_key"
+}
+EOF
+chmod 0644 "$work/out/scale-secrets.json" "$work/out/scale-canaries.json"
+run docker run --rm --pull never --name "$name-scale-scan" --network none --ipc none \
+	--user 10001:10001 --read-only --cap-drop ALL --security-opt no-new-privileges \
+	--memory 256m --memory-swap 256m --pids-limit 128 --ulimit nofile=4096:8192 \
+	-v "$work/logs-scale:/logs:ro" -v "$name-ns1:/data:ro" -v "$work/out:/out:ro" \
+	"$image" /mvp scan-secrets -logs-dir /logs -data-dir /data \
+	-secrets /out/scale-secrets.json,/out/scale-canaries.json \
+	-backup-key "$scale_backup_key" -min-non-empty 5
 for idx in 1 2 3 4 5; do
 	docker rm -f -v "$name-ns$idx" >/dev/null
 done
@@ -396,7 +476,22 @@ fi
 
 for idx in 1 2 3; do
 	check_container_alive "$name-ru$idx" "rolling-ru$idx" 256
+	docker logs "$name-ru$idx" >"$work/logs-ru/ru$idx.log" 2>&1
 done
+cat >"$work/out/ru-secrets.json" <<EOF
+{
+  "ru_boot_pass": "$ru_boot_pass",
+  "ru_perm_pass": "$ru_perm_pass",
+  "ru_group_secret": "$ru_secret"
+}
+EOF
+chmod 0644 "$work/out/ru-secrets.json"
+run docker run --rm --pull never --name "$name-ru-scan" --network none --ipc none \
+	--user 10001:10001 --read-only --cap-drop ALL --security-opt no-new-privileges \
+	--memory 128m --memory-swap 128m --pids-limit 128 --ulimit nofile=4096:8192 \
+	-v "$work/logs-ru:/logs:ro" -v "$name-ru1:/data:ro" -v "$work/out:/out:ro" \
+	"$image" /mvp scan-secrets -logs-dir /logs -data-dir /data \
+	-secrets /out/ru-secrets.json -min-non-empty 3
 docker rm -f -v "$name-ru-client" "$name-ru1" "$name-ru2" "$name-ru3" >/dev/null
 
 # ==============================================================================
@@ -509,5 +604,19 @@ fi
 
 # Verify sec-srv stayed alive, un-OOMKilled, and within 256 MiB memory peak.
 check_container_alive "$name-sec-srv" "security-server" 256
+docker logs "$name-sec-srv" >"$work/logs-sec/sec-srv.log" 2>&1
+cat >"$work/out/sec-secrets.json" <<EOF
+{
+  "sec_boot_pass": "$sec_boot_pass",
+  "sec_perm_pass": "$sec_perm_pass"
+}
+EOF
+chmod 0644 "$work/out/sec-secrets.json"
+run docker run --rm --pull never --name "$name-sec-scan" --network none --ipc none \
+	--user 10001:10001 --read-only --cap-drop ALL --security-opt no-new-privileges \
+	--memory 128m --memory-swap 128m --pids-limit 128 --ulimit nofile=4096:8192 \
+	-v "$work/logs-sec:/logs:ro" -v "$name-sec:/data:ro" -v "$work/out:/out:ro" \
+	"$image" /mvp scan-secrets -logs-dir /logs -data-dir /data \
+	-secrets /out/sec-secrets.json -min-non-empty 1
 
 echo "mvp: passed"

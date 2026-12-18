@@ -392,6 +392,23 @@ func runScaleBench(ctx context.Context, cfg clusterConfig, out io.Writer) error 
 			return err
 		}
 	}
+	if cfg.CanariesOut != "" {
+		canaries := map[string]string{
+			"scale_session_cookie": cookie,
+			"scale_status_token":   statusTok,
+		}
+		for i := range cfg.Nodes {
+			canaries[fmt.Sprintf("scale_reader_token_%d", i)] = readerToks[i]
+			canaries[fmt.Sprintf("scale_writer_token_%d", i)] = writerToks[i]
+		}
+		raw, err := json.Marshal(canaries)
+		if err != nil {
+			return fmt.Errorf("marshal scale canaries: %w", err)
+		}
+		if err := os.WriteFile(cfg.CanariesOut, raw, 0o600); err != nil {
+			return fmt.Errorf("write scale canaries %s: %w", cfg.CanariesOut, err)
+		}
+	}
 
 	// Confirm full mesh synchronized state and token propagation on all 5 nodes.
 	meshWait, err := waitClusterReadyAndSync(ctx, client, cfg.Nodes, statusTok, wantZones, wantPeers, 2*time.Minute)
