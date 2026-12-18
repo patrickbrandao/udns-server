@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -2179,6 +2180,788 @@ func TestSnapshotAllowsMoreThan256Chunks(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for assembled 300-chunk snapshot")
 	}
+}
+
+func TestPushNeededIntraPageRetentionGapTriggersSnapshot(t *testing.T) {
+	ctx := t.Context()
+	clk := newTestClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+
+	// Node A creates batches 1..7 where batch 6 is !hasZoneHistory (account) while 5 and 7 are zone history.
+	nodeAStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeAStore.Close() }()
+	nodeAStore.SetClocks(clk.now, clk.run)
+	gid, err := nodeAStore.InitGroup(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeAStore.MarkFirstCopyDone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	origA := nodeAStore.ServerID()
+
+	commitA := func(items ...store.EditItem) store.Result {
+		t.Helper()
+		res, err := nodeAStore.Commit(ctx, store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items:  items,
+		})
+		if err != nil {
+			t.Fatalf("commit on A: %v", err)
+		}
+		return res
+	}
+	zone := mustName(t, "gap.example.")
+	soa := mustRRset(t, "gap.example.", dns.TypeSOA, 3600, "ns1.gap.example. hostmaster.gap.example. 1 3600 600 86400 300")
+	nsSet := mustRRset(t, "gap.example.", dns.TypeNS, 3600, "ns1.gap.example.")
+	putAItem := func(label, ip string) store.EditItem {
+		owner := label + ".gap.example."
+		return store.EditItem{
+			Key:   store.RRsetKey(zone, mustName(t, owner), dns.TypeA),
+			Value: store.Value{RRset: mustRRset(t, owner, dns.TypeA, 300, ip)},
+		}
+	}
+
+	// seq 1..4: self server registration + zone + 3 records (Node B will have these 4 batches already).
+	commitA(
+		store.EditItem{Key: store.Key{Kind: store.KindServer, ID: origA.String()}, Value: store.Value{Data: json.RawMessage(`{"name":"gapA","addresses":[]}`)}},
+		store.EditItem{Key: store.ZoneKey(zone), Value: store.Value{Data: json.RawMessage(`{}`)}},
+		store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeSOA), Value: store.Value{RRset: soa}},
+		store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeNS), Value: store.Value{RRset: nsSet}},
+	)
+	commitA(putAItem("a2", "192.0.2.2"))
+	commitA(putAItem("a3", "192.0.2.3"))
+	commitA(putAItem("a4", "192.0.2.4"))
+	// seq 5: zone history (kept 90d).
+	commitA(putAItem("a5", "192.0.2.5"))
+	// seq 6: non-zone-history account (purged after 7d -> creates intra-page gap [5, 7]).
+	acc6Key := store.Key{Kind: store.KindAccount, Account: "gapuser6"}
+	commitA(store.EditItem{
+		Key:     acc6Key,
+		Value:   store.Value{Data: json.RawMessage(`{"role":"viewer"}`)},
+		Private: store.Private("pw-gap-6"),
+	})
+	// seq 7: zone history (kept 90d).
+	r7 := commitA(putAItem("a7", "192.0.2.7"))
+	if r7.Seq != 7 {
+		t.Fatalf("expected seq 7, got %d", r7.Seq)
+	}
+
+	// Node B already has batches 1..4 from Node A and FirstCopyDone=true.
+	batches1to4, err := nodeAStore.Batches(ctx, origA, 0, 4)
+	if err != nil || len(batches1to4) != 4 {
+		t.Fatalf("Batches(0, 4) = (%d, %v), want 4", len(batches1to4), err)
+	}
+	nodeBStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeBStore.Close() }()
+	nodeBStore.SetClocks(clk.now, clk.run)
+	if _, err := nodeBStore.InitGroup(ctx, gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeBStore.MarkFirstCopyDone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodeBStore.ApplyBatches(ctx, batches1to4); err != nil {
+		t.Fatalf("apply 1..4 on B: %v", err)
+	}
+
+	// Advance 8 days (> 7d sync_min, < 90d zone history) and purge on Node A:
+	// batch 6 (!hasZoneHistory) is purged while batches 5 and 7 remain!
+	clk.advance(store.DefaultRetentionSyncMin + 24*time.Hour)
+	if _, err := nodeAStore.Purge(ctx, store.RetentionOptions{}); err != nil {
+		t.Fatalf("Purge on A: %v", err)
+	}
+	pageAfter4, err := nodeAStore.Batches(ctx, origA, 4, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pageAfter4) != 2 || pageAfter4[0].Seq != 5 || pageAfter4[1].Seq != 7 {
+		t.Fatalf("expected intra-page gap [5, 7], got %d batches: %+v", len(pageAfter4), pageAfter4)
+	}
+
+	// Start both engines and connect B -> A.
+	nodeAEng, err := New(Options{
+		Store:        nodeAStore,
+		ServerName:   "gapA",
+		Listen:       "127.0.0.1:0",
+		GroupSecret:  testSecretA,
+		Now:          clk.now,
+		Running:      clk.run,
+		PingInterval: 100 * time.Millisecond,
+		ReconnectMin: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeAEng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeAEng.Stop(context.Background()) }()
+
+	nodeBEng, err := New(Options{
+		Store:        nodeBStore,
+		ServerName:   "gapB",
+		Listen:       "127.0.0.1:0",
+		Peers:        []string{nodeAEng.Addr()},
+		GroupSecret:  testSecretA,
+		Now:          clk.now,
+		Running:      clk.run,
+		PingInterval: 100 * time.Millisecond,
+		ReconnectMin: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeBEng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeBEng.Stop(context.Background()) }()
+
+	// Node A must detect the intra-page gap at seq 6 (within localHave >= 7), send a snapshot
+	// without advancing sentSeq past 5, and converge Node B to seq >= 7 without disconnecting.
+	waitFor(t, 8*time.Second, "Node B converges via snapshot on intra-page retention gap", func() bool {
+		recB, err := nodeBStore.Received(ctx)
+		if err != nil || recB[origA] < 7 {
+			return false
+		}
+		if _, err := nodeBStore.Item(ctx, store.RRsetKey(zone, mustName(t, "a5.gap.example."), dns.TypeA)); err != nil {
+			return false
+		}
+		if _, err := nodeBStore.Item(ctx, acc6Key); err != nil {
+			return false
+		}
+		if _, err := nodeBStore.Item(ctx, store.RRsetKey(zone, mustName(t, "a7.gap.example."), dns.TypeA)); err != nil {
+			return false
+		}
+		return nodeAEng.Stats().SnapshotsSent >= 1 && nodeBEng.Stats().SnapshotsReceived >= 1
+	})
+	if nodeAEng.Stats().SlowPeerDrops != 0 || nodeBEng.Stats().SlowPeerDrops != 0 {
+		t.Fatalf("unexpected slow drops: A=%d B=%d", nodeAEng.Stats().SlowPeerDrops, nodeBEng.Stats().SlowPeerDrops)
+	}
+}
+
+func TestPushNeededOutOfOrderAboveLocalHaveDoesNotAdvanceSentSeq(t *testing.T) {
+	ctx := t.Context()
+
+	// Create a third-party origin store to produce valid batches seq 1, 2, 3.
+	origStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = origStore.Close() }()
+	origID := origStore.ServerID()
+
+	zone := mustName(t, "ooo.example.")
+	soa := mustRRset(t, "ooo.example.", dns.TypeSOA, 3600, "ns1.ooo.example. hostmaster.ooo.example. 1 3600 600 86400 300")
+	nsSet := mustRRset(t, "ooo.example.", dns.TypeNS, 3600, "ns1.ooo.example.")
+	putAItem := func(label, ip string) store.EditItem {
+		owner := label + ".ooo.example."
+		return store.EditItem{
+			Key:   store.RRsetKey(zone, mustName(t, owner), dns.TypeA),
+			Value: store.Value{RRset: mustRRset(t, owner, dns.TypeA, 300, ip)},
+		}
+	}
+	for i, items := range [][]store.EditItem{
+		{
+			{Key: store.ZoneKey(zone), Value: store.Value{Data: json.RawMessage(`{}`)}},
+			{Key: store.RRsetKey(zone, zone, dns.TypeSOA), Value: store.Value{RRset: soa}},
+			{Key: store.RRsetKey(zone, zone, dns.TypeNS), Value: store.Value{RRset: nsSet}},
+		},
+		{putAItem("r2", "192.0.2.22")},
+		{putAItem("r3", "192.0.2.33")},
+	} {
+		res, err := origStore.Commit(ctx, store.Edit{Author: "admin", Source: store.SourceAPI, Items: items})
+		if err != nil || res.Seq != uint64(i+1) {
+			t.Fatalf("orig commit %d: res=%+v err=%v", i+1, res, err)
+		}
+	}
+	origBatches, err := origStore.Batches(ctx, origID, 0, 10)
+	if err != nil || len(origBatches) != 3 {
+		t.Fatalf("orig Batches = (%d, %v), want 3", len(origBatches), err)
+	}
+
+	// Prepare Node A and Node B in the same group with FirstCopyDone=true BEFORE connecting them.
+	nodeAStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeAStore.Close() }()
+	gid, err := nodeAStore.InitGroup(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeAStore.MarkFirstCopyDone(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeBStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeBStore.Close() }()
+	if _, err := nodeBStore.InitGroup(ctx, gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeBStore.MarkFirstCopyDone(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Apply [seq 1, seq 3] (omitting seq 2) on Node A BEFORE Node B connects so that
+	// pushNeeded deterministically reads [seq 1, seq 3] in a single Batches(origID, 0, 64) page
+	// with localHave[origID]=1, sends seq 1, hits b.Seq(3) > expected(2) with expected > localSeq,
+	// stops the origin without sending seq 3 or a snapshot, and keeps sentSeq[origID]=1.
+	if _, err := nodeAStore.Apply(ctx, origBatches[0]); err != nil {
+		t.Fatalf("apply seq 1 on A: %v", err)
+	}
+	if _, err := nodeAStore.Apply(ctx, origBatches[2]); err != nil {
+		t.Fatalf("apply seq 3 on A: %v", err)
+	}
+	recA, err := nodeAStore.Received(ctx)
+	if err != nil || recA[origID] != 1 {
+		t.Fatalf("A Received[origID] = %d (err=%v), want 1", recA[origID], err)
+	}
+	pageA, err := nodeAStore.Batches(ctx, origID, 0, 64)
+	if err != nil || len(pageA) != 2 || pageA[0].Seq != 1 || pageA[1].Seq != 3 {
+		t.Fatalf("A Batches(origID, 0) = %+v (err=%v), want [1, 3]", pageA, err)
+	}
+
+	nodeAEng, err := New(Options{
+		Store:        nodeAStore,
+		ServerName:   "oooA",
+		Listen:       "127.0.0.1:0",
+		GroupSecret:  testSecretA,
+		PingInterval: 100 * time.Millisecond,
+		ReconnectMin: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeAEng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeAEng.Stop(context.Background()) }()
+
+	nodeBEng, err := New(Options{
+		Store:        nodeBStore,
+		ServerName:   "oooB",
+		Listen:       "127.0.0.1:0",
+		Peers:        []string{nodeAEng.Addr()},
+		GroupSecret:  testSecretA,
+		PingInterval: 100 * time.Millisecond,
+		ReconnectMin: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeBEng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeBEng.Stop(context.Background()) }()
+
+	// Wait for B to receive seq 1 of the third-party origin.
+	waitFor(t, 6*time.Second, "B receives seq 1 of third-party origin", func() bool {
+		recB, err := nodeBStore.Received(ctx)
+		return err == nil && recB[origID] == 1
+	})
+
+	nBID := nodeBStore.ServerID()
+	var connBefore *peerConn
+	waitFor(t, 4*time.Second, "A has active peerConn to B", func() bool {
+		nodeAEng.mu.RLock()
+		defer nodeAEng.mu.RUnlock()
+		if p := nodeAEng.peers[nBID]; p != nil && p.conn != nil {
+			connBefore = p.conn
+			return true
+		}
+		return false
+	})
+
+	// Give pushNeeded another tick to ensure it neither sends seq 3 nor sends a snapshot
+	// nor advances sentSeq past 1.
+	connBefore.notifySync()
+	time.Sleep(150 * time.Millisecond)
+
+	if _, err := nodeBStore.Item(ctx, store.RRsetKey(zone, mustName(t, "r3.ooo.example."), dns.TypeA)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("B should not have received out-of-order seq 3 before seq 2; err=%v", err)
+	}
+	if got := nodeAEng.Stats().SnapshotsSent; got != 0 {
+		t.Fatalf("A SnapshotsSent = %d, want 0 (seq 3 is above localHave, not a purged gap)", got)
+	}
+	connBefore.mu.Lock()
+	sentSeq := connBefore.sentSeq[origID]
+	connBefore.mu.Unlock()
+	if sentSeq != 1 {
+		t.Fatalf("A sentSeq[origID] = %d, want 1 (must not advance past gap above localHave)", sentSeq)
+	}
+
+	// Now deliver the missing seq 2 to A: localHave[origID] advances from 1 to 3,
+	// and A must deliver seq 2 and seq 3 to B over the exact same connection without reconnecting.
+	if _, err := nodeAStore.Apply(ctx, origBatches[1]); err != nil {
+		t.Fatalf("apply seq 2 on A: %v", err)
+	}
+	waitFor(t, 6*time.Second, "B receives seq 2 and seq 3 after gap closes", func() bool {
+		recB, err := nodeBStore.Received(ctx)
+		if err != nil || recB[origID] != 3 {
+			return false
+		}
+		if _, err := nodeBStore.Item(ctx, store.RRsetKey(zone, mustName(t, "r2.ooo.example."), dns.TypeA)); err != nil {
+			return false
+		}
+		_, err = nodeBStore.Item(ctx, store.RRsetKey(zone, mustName(t, "r3.ooo.example."), dns.TypeA))
+		return err == nil
+	})
+
+	if got := nodeAEng.Stats().SnapshotsSent; got != 0 {
+		t.Fatalf("A SnapshotsSent after gap close = %d, want 0", got)
+	}
+	nodeAEng.mu.RLock()
+	connAfter := nodeAEng.peers[nBID].conn
+	nodeAEng.mu.RUnlock()
+	if connAfter != connBefore {
+		t.Fatal("peer connection disconnected during out-of-order gap resolution")
+	}
+}
+
+func TestPushNeededPageBoundaryRetentionGapTriggersSnapshot(t *testing.T) {
+	ctx := t.Context()
+	clk := newTestClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+
+	// Build Node A with 66 batches:
+	// - seq 1..64 (exact batchReadPageSize): zone history (kept 90d), delivered contiguously on page 1.
+	// - seq 65: !hasZoneHistory account (purged after 7d -> gap right at the start of page 2!).
+	// - seq 66: zone history (kept 90d, localHave=66).
+	nodeAStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nodeAStore.Close() }()
+	nodeAStore.SetClocks(clk.now, clk.run)
+	gid, err := nodeAStore.InitGroup(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeAStore.MarkFirstCopyDone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	origA := nodeAStore.ServerID()
+
+	commitA := func(items ...store.EditItem) store.Result {
+		t.Helper()
+		res, err := nodeAStore.Commit(ctx, store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items:  items,
+		})
+		if err != nil {
+			t.Fatalf("commit on A: %v", err)
+		}
+		return res
+	}
+	zone := mustName(t, "pagegap.example.")
+	soa := mustRRset(t, "pagegap.example.", dns.TypeSOA, 3600, "ns1.pagegap.example. hostmaster.pagegap.example. 1 3600 600 86400 300")
+	nsSet := mustRRset(t, "pagegap.example.", dns.TypeNS, 3600, "ns1.pagegap.example.")
+	putAItem := func(idx int) store.EditItem {
+		owner := fmt.Sprintf("r%02d.pagegap.example.", idx)
+		ip := fmt.Sprintf("192.0.2.%d", (idx%250)+1)
+		return store.EditItem{
+			Key:   store.RRsetKey(zone, mustName(t, owner), dns.TypeA),
+			Value: store.Value{RRset: mustRRset(t, owner, dns.TypeA, 300, ip)},
+		}
+	}
+
+	commitA(
+		store.EditItem{Key: store.Key{Kind: store.KindServer, ID: origA.String()}, Value: store.Value{Data: json.RawMessage(`{"name":"pageA","addresses":[]}`)}},
+		store.EditItem{Key: store.ZoneKey(zone), Value: store.Value{Data: json.RawMessage(`{}`)}},
+		store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeSOA), Value: store.Value{RRset: soa}},
+		store.EditItem{Key: store.RRsetKey(zone, zone, dns.TypeNS), Value: store.Value{RRset: nsSet}},
+	)
+	for seq := 2; seq <= batchReadPageSize; seq++ {
+		res := commitA(putAItem(seq))
+		if res.Seq != uint64(seq) {
+			t.Fatalf("commit seq %d got %d", seq, res.Seq)
+		}
+	}
+	acc65Key := store.Key{Kind: store.KindAccount, Account: "pagegap65"}
+	r65 := commitA(store.EditItem{
+		Key:     acc65Key,
+		Value:   store.Value{Data: json.RawMessage(`{"role":"viewer"}`)},
+		Private: store.Private("pw-pagegap-65"),
+	})
+	if r65.Seq != batchReadPageSize+1 {
+		t.Fatalf("expected seq %d, got %d", batchReadPageSize+1, r65.Seq)
+	}
+	r66 := commitA(putAItem(batchReadPageSize + 2))
+	if r66.Seq != batchReadPageSize+2 {
+		t.Fatalf("expected seq %d, got %d", batchReadPageSize+2, r66.Seq)
+	}
+
+	// Advance 8 days (> 7d sync_min, < 90d zone history) and purge seq 65.
+	clk.advance(store.DefaultRetentionSyncMin + 24*time.Hour)
+	if _, err := nodeAStore.Purge(ctx, store.RetentionOptions{}); err != nil {
+		t.Fatalf("Purge on A: %v", err)
+	}
+	page1, err := nodeAStore.Batches(ctx, origA, 0, batchReadPageSize)
+	if err != nil || len(page1) != batchReadPageSize || page1[0].Seq != 1 || page1[len(page1)-1].Seq != batchReadPageSize {
+		t.Fatalf("page 1 = (len=%d, err=%v), want contiguous 1..%d", len(page1), err, batchReadPageSize)
+	}
+	page2, err := nodeAStore.Batches(ctx, origA, batchReadPageSize, batchReadPageSize)
+	if err != nil || len(page2) != 1 || page2[0].Seq != batchReadPageSize+2 {
+		t.Fatalf("page 2 = (%+v, err=%v), want [%d]", page2, err, batchReadPageSize+2)
+	}
+
+	// 1. Direct single-call proof: peerSeq=0, after advances to 64 (> peerSeq) on page 1,
+	// then page 2 hits batches[0].Seq(66) > after+1(65) and MUST trigger sendSnapshot()
+	// immediately even though after != peerSeq!
+	t.Run("single pushNeeded call triggers snapshot when page 2 starts with purged gap", func(t *testing.T) {
+		eng, err := New(Options{
+			Store:       nodeAStore,
+			ServerName:  "pageA-direct",
+			GroupSecret: testSecretA,
+			Now:         clk.now,
+			Running:     clk.run,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc := &peerConn{
+			engine:        eng,
+			peerID:        store.ServerID(0x5555),
+			ctx:           ctx,
+			cancel:        func() {},
+			out:           make(chan []byte, 512),
+			hasPeerHave:   true,
+			peerHave:      map[store.ServerID]uint64{},
+			sentSeq:       map[store.ServerID]uint64{},
+			sentAt:        map[sentBatchKey]time.Duration{},
+			resentPrivate: map[store.Version]bool{},
+		}
+
+		if !pc.pushNeeded() {
+			t.Fatal("pushNeeded returned false, want true")
+		}
+		if !pc.snapshotSent {
+			t.Fatal("pc.snapshotSent = false, want true after page-boundary retention gap (after > peerSeq)")
+		}
+		if got := eng.Stats().SnapshotsSent; got != 1 {
+			t.Fatalf("SnapshotsSent = %d, want 1", got)
+		}
+		if got := pc.sentSeq[origA]; got != batchReadPageSize {
+			t.Fatalf("sentSeq[origA] = %d, want %d", got, batchReadPageSize)
+		}
+
+		var batchFrames, snapFrames int
+		for len(pc.out) > 0 {
+			frame := <-pc.out
+			env, _, err := readFrame(bytes.NewReader(frame))
+			if err != nil {
+				t.Fatalf("readFrame: %v", err)
+			}
+			switch env.Type {
+			case msgTypeBatch:
+				batchFrames++
+			case msgTypeSnapshot:
+				snapFrames++
+			}
+		}
+		if batchFrames != batchReadPageSize {
+			t.Fatalf("enqueued batch frames = %d, want %d", batchFrames, batchReadPageSize)
+		}
+		if snapFrames == 0 {
+			t.Fatal("expected snapshot frames after page-boundary gap")
+		}
+
+		// Calling pushNeeded again once snapshotSent is already true must break without sending a second snapshot.
+		if !pc.pushNeeded() {
+			t.Fatal("second pushNeeded returned false, want true")
+		}
+		if got := eng.Stats().SnapshotsSent; got != 1 {
+			t.Fatalf("SnapshotsSent after second pushNeeded = %d, want 1", got)
+		}
+	})
+
+	// 2. End-to-end proof: live peer B (FirstCopyDone=true, Received[origA]=0) converges to seq 66.
+	t.Run("live peer converges across page-boundary retention gap", func(t *testing.T) {
+		subCtx := t.Context()
+		nodeBStore, err := store.Open(subCtx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = nodeBStore.Close() }()
+		nodeBStore.SetClocks(clk.now, clk.run)
+		if _, err := nodeBStore.InitGroup(subCtx, gid); err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeBStore.MarkFirstCopyDone(subCtx); err != nil {
+			t.Fatal(err)
+		}
+
+		nodeAEng, err := New(Options{
+			Store:        nodeAStore,
+			ServerName:   "pageA",
+			Listen:       "127.0.0.1:0",
+			GroupSecret:  testSecretA,
+			Now:          clk.now,
+			Running:      clk.run,
+			PingInterval: 100 * time.Millisecond,
+			ReconnectMin: 40 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeAEng.Start(subCtx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = nodeAEng.Stop(context.WithoutCancel(subCtx)) }()
+
+		nodeBEng, err := New(Options{
+			Store:        nodeBStore,
+			ServerName:   "pageB",
+			Listen:       "127.0.0.1:0",
+			Peers:        []string{nodeAEng.Addr()},
+			GroupSecret:  testSecretA,
+			Now:          clk.now,
+			Running:      clk.run,
+			PingInterval: 100 * time.Millisecond,
+			ReconnectMin: 40 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeBEng.Start(subCtx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = nodeBEng.Stop(context.WithoutCancel(subCtx)) }()
+
+		waitFor(t, 8*time.Second, "Node B converges via snapshot on page-boundary gap", func() bool {
+			recB, err := nodeBStore.Received(subCtx)
+			if err != nil || recB[origA] < batchReadPageSize+2 {
+				return false
+			}
+			if _, err := nodeBStore.Item(subCtx, acc65Key); err != nil {
+				return false
+			}
+			if _, err := nodeBStore.Item(subCtx, store.RRsetKey(zone, mustName(t, fmt.Sprintf("r%02d.pagegap.example.", batchReadPageSize+2)), dns.TypeA)); err != nil {
+				return false
+			}
+			return nodeAEng.Stats().SnapshotsSent >= 1 && nodeBEng.Stats().SnapshotsReceived >= 1
+		})
+		if nodeAEng.Stats().SlowPeerDrops != 0 || nodeBEng.Stats().SlowPeerDrops != 0 {
+			t.Fatalf("unexpected slow drops: A=%d B=%d", nodeAEng.Stats().SlowPeerDrops, nodeBEng.Stats().SlowPeerDrops)
+		}
+	})
+}
+
+func TestPeerMissingPrivateDedupSortDisconnectAndIsolation(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. White-box: empty, multiple peers, deduplication, sorting, closed/disconnected exclusion,
+	// slice isolation, and concurrent access under -race.
+	s, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	eng, err := New(Options{
+		Store:       s,
+		ServerName:  "pmp-test",
+		NewGroup:    true,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := eng.PeerMissingPrivate(); len(got) != 0 {
+		t.Fatalf("empty Engine PeerMissingPrivate = %+v, want empty", got)
+	}
+
+	v1 := store.Version{Time: 1000, Counter: 1, Server: store.ServerID(0x11)}
+	v2 := store.Version{Time: 1000, Counter: 2, Server: store.ServerID(0x11)}
+	v3 := store.Version{Time: 2000, Counter: 0, Server: store.ServerID(0x22)}
+	vClosed := store.Version{Time: 3000, Counter: 0, Server: store.ServerID(0x33)}
+
+	p1ID := store.ServerID(0x101)
+	p2ID := store.ServerID(0x102)
+	p3ID := store.ServerID(0x103)
+	p4ID := store.ServerID(0x104)
+	p5ID := store.ServerID(0x105)
+
+	conn1 := &peerConn{peerID: p1ID, peerMissing: []store.Version{v3, v1, {}}}
+	conn2 := &peerConn{peerID: p2ID, peerMissing: []store.Version{v2, v1, v3}}
+	connClosed := &peerConn{peerID: p3ID, closed: true, peerMissing: []store.Version{vClosed}}
+	connEmpty := &peerConn{peerID: p5ID}
+
+	eng.mu.Lock()
+	eng.peers[p1ID] = &peerRecord{id: p1ID, conn: conn1}
+	eng.peers[p2ID] = &peerRecord{id: p2ID, conn: conn2}
+	eng.peers[p3ID] = &peerRecord{id: p3ID, conn: connClosed}
+	eng.peers[p4ID] = &peerRecord{id: p4ID, conn: nil}
+	eng.peers[p5ID] = &peerRecord{id: p5ID, conn: connEmpty}
+	eng.mu.Unlock()
+
+	got := eng.PeerMissingPrivate()
+	want := []store.Version{v1, v2, v3}
+	if !slices.Equal(got, want) {
+		t.Fatalf("PeerMissingPrivate = %+v, want %+v", got, want)
+	}
+
+	// Mutating the returned slice must not affect Engine state.
+	got[0] = vClosed
+	got2 := eng.PeerMissingPrivate()
+	if !slices.Equal(got2, want) {
+		t.Fatalf("PeerMissingPrivate did not return an isolated slice: got %+v, want %+v", got2, want)
+	}
+
+	// Disconnecting p2 removes its exclusive request v2 while preserving p1's requests [v1, v3].
+	eng.detachConn(conn2)
+	gotAfterDisconnect := eng.PeerMissingPrivate()
+	wantAfterDisconnect := []store.Version{v1, v3}
+	if !slices.Equal(gotAfterDisconnect, wantAfterDisconnect) {
+		t.Fatalf("PeerMissingPrivate after detachConn(p2) = %+v, want %+v", gotAfterDisconnect, wantAfterDisconnect)
+	}
+
+	// Concurrent reads and updates under -race must be race-free.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					res := eng.PeerMissingPrivate()
+					if len(res) > 0 {
+						res[0] = store.Version{}
+					}
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			conn1.mu.Lock()
+			if i%2 == 0 {
+				conn1.peerMissing = []store.Version{v3, v1}
+			} else {
+				conn1.peerMissing = []store.Version{v2}
+			}
+			conn1.mu.Unlock()
+			eng.mu.Lock()
+			if i%2 == 0 {
+				eng.peers[p5ID].conn = connEmpty
+			} else {
+				eng.peers[p5ID].conn = nil
+			}
+			eng.mu.Unlock()
+		}
+		close(stop)
+	}()
+	wg.Wait()
+
+	// 2. Live integration: PeerMissingPrivate reports real MissingPrivate versions received over have
+	// and drops them when the requesting peer disconnects.
+	origin := startTestNode(t, nodeConfig{name: "pmp-origin", newGroup: true})
+	accKey := store.Key{Kind: store.KindAccount, Account: "pmp-alice"}
+	res, err := origin.store.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{{
+			Key:     accKey,
+			Value:   store.Value{Data: json.RawMessage(`{"role":"administrator"}`)},
+			Private: store.Private("argon2-secret-pmp"),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gid, _ := origin.store.GroupID()
+	fullBatch, err := origin.store.BatchWithPrivate(ctx, res.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin.stop()
+
+	omitted := fullBatch
+	omitted.Changes = append([]store.Change(nil), fullBatch.Changes...)
+	omitted.Changes[0].Private = nil
+	omitted.Changes[0].PrivateOmitted = true
+
+	// Build two nodes (holder without private part, requester with private_missing=1) in the same group.
+	openJoined := func() *store.Store {
+		st, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if _, err := st.InitGroup(ctx, gid); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.MarkFirstCopyDone(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Apply(ctx, omitted); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	holderStore := openJoined()
+	reqStore := openJoined()
+
+	holderEng, err := New(Options{
+		Store:        holderStore,
+		ServerName:   "pmp-holder",
+		Listen:       "127.0.0.1:0",
+		GroupSecret:  testSecretA,
+		PingInterval: 100 * time.Millisecond,
+		ReconnectMin: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := holderEng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holderEng.Stop(context.Background()) }()
+
+	reqEng, err := New(Options{
+		Store:        reqStore,
+		ServerName:   "pmp-requester",
+		Listen:       "127.0.0.1:0",
+		Peers:        []string{holderEng.Addr()},
+		GroupSecret:  testSecretA,
+		PingInterval: 100 * time.Millisecond,
+		ReconnectMin: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reqEng.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reqEng.Stop(context.Background()) }()
+
+	waitFor(t, 6*time.Second, "holder PeerMissingPrivate includes requested version", func() bool {
+		return slices.Contains(holderEng.PeerMissingPrivate(), res.Version)
+	})
+
+	if err := reqEng.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 6*time.Second, "holder PeerMissingPrivate clears after requester disconnects", func() bool {
+		return len(holderEng.PeerMissingPrivate()) == 0
+	})
 }
 
 func copyDir(t *testing.T, src, dst string) {

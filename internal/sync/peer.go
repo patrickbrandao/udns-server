@@ -806,14 +806,28 @@ func (c *peerConn) pushNeeded() bool {
 			if err != nil {
 				return c.ctx.Err() == nil
 			}
-			// If required batches were purged (empty or gap at peer's summary), fall back to snapshot.
+			// If required batches were purged (empty or gap at the start of the page), fall back to snapshot.
 			if len(batches) == 0 || batches[0].Seq > after+1 {
-				if after == peerSeq && !snapSent {
+				if !snapSent {
 					return c.sendSnapshot()
 				}
 				break
 			}
+			expected := after + 1
+			stopOrigin := false
 			for _, b := range batches {
+				if b.Seq > expected {
+					// Intra-page sequence gap: if expected is within continuous localHave, it was
+					// purged locally (e.g. heterogeneous retention) so fall back to snapshot without
+					// skipping expected or advancing sentSeq past the last contiguous batch.
+					// Otherwise expected > localSeq (e.g. an out-of-order batch stored above
+					// continuous localHave), so stop this origin without sending past localHave.
+					if expected <= localSeq && !snapSent {
+						return c.sendSnapshot()
+					}
+					stopOrigin = true
+					break
+				}
 				raw, err := c.engine.marshalWireBatch(b)
 				if err != nil {
 					c.engine.logError("failed to marshal batch for sync peer",
@@ -850,6 +864,10 @@ func (c *peerConn) pushNeeded() bool {
 				c.mu.Unlock()
 				c.engine.batchesSent.Add(1)
 				after = b.Seq
+				expected = b.Seq + 1
+			}
+			if stopOrigin {
+				break
 			}
 		}
 	}
