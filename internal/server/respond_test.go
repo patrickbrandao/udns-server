@@ -86,6 +86,20 @@ func (l *logs) Log(_ log.Type, level log.Level, msg string, fields ...log.Field)
 	l.lines = append(l.lines, line)
 }
 
+// fuzzLogs keeps every log entry except security events (log.TypeSecurity), which FuzzRespond
+// legitimately triggers on unauthenticated DNS UPDATE or invalid TSIG fuzz inputs. Service logs
+// (such as recovered panics) and any other log types are recorded and fail the fuzz check.
+type fuzzLogs struct {
+	logs
+}
+
+func (l *fuzzLogs) Log(t log.Type, level log.Level, msg string, fields ...log.Field) {
+	if t == log.TypeSecurity {
+		return
+	}
+	l.logs.Log(t, level, msg, fields...)
+}
+
 const apex = `
 @ SOA ns1.example.net. admin.example.net. 7 7200 600 3600000 60
 @ NS ns1.example.net.
@@ -864,8 +878,59 @@ func TestAllocations(t *testing.T) {
 	}
 }
 
+// TestFuzzLogsIgnoresSecurity verifies that fuzzLogs ignores expected security events while
+// still capturing service logs (such as recovered panics) and every other log type.
+func TestFuzzLogsIgnoresSecurity(t *testing.T) {
+	l := &fuzzLogs{}
+	l.Log(log.TypeSecurity, log.LevelWarn, "DNS UPDATE refused", log.String("reason", "missing TSIG"))
+	l.Log(log.TypeSecurity, log.LevelWarn, "TSIG verification failed", log.String("error", "BADKEY"))
+	if len(l.lines) != 0 {
+		t.Fatalf("expected TypeSecurity logs to be ignored, got %v", l.lines)
+	}
+
+	l.Log(log.TypeService, log.LevelError, "panic while answering", log.String("error", "boom"))
+	l.Log(log.TypeQuery, log.LevelInfo, "unexpected query log")
+	l.Log(log.TypeDebug, log.LevelDebug, "unexpected debug log")
+	if len(l.lines) != 3 {
+		t.Fatalf("expected 3 recorded lines for non-security log types, got %d: %v", len(l.lines), l.lines)
+	}
+	if !strings.Contains(l.lines[0], "error panic while answering") {
+		t.Errorf("unexpected service log line: %q", l.lines[0])
+	}
+	if !strings.Contains(l.lines[1], "info unexpected query log") {
+		t.Errorf("unexpected query log line: %q", l.lines[1])
+	}
+	if !strings.Contains(l.lines[2], "debug unexpected debug log") {
+		t.Errorf("unexpected debug log line: %q", l.lines[2])
+	}
+
+	// End-to-end with Responder: an unsigned DNS UPDATE emits TypeSecurity and is ignored.
+	updateLog := &fuzzLogs{}
+	r := NewResponder(testZones(t), updateLog)
+	upd := ask("example", dns.TypeSOA)
+	upd.header.Opcode = dns.OpcodeUpdate
+	reply := respond(t, r, upd.pack(t), TCP)
+	if reply.RCode != dns.RCodeRefused {
+		t.Fatalf("unsigned UPDATE rcode = %s, want REFUSED", reply.RCode)
+	}
+	if len(updateLog.lines) != 0 {
+		t.Fatalf("expected unsigned UPDATE security log to be ignored, got %v", updateLog.lines)
+	}
+
+	// End-to-end with Responder: a recovered panic emits TypeService and is still caught.
+	panicLog := &fuzzLogs{}
+	pr := NewResponder(source(func() *dns.Zones { panic(errors.New("a defect")) }), panicLog)
+	reply = respond(t, pr, ask("www.example", dns.TypeA).pack(t), UDP)
+	if reply.RCode != dns.RCodeServFail {
+		t.Fatalf("panicking responder rcode = %s, want SERVFAIL", reply.RCode)
+	}
+	if len(panicLog.lines) != 1 || !strings.Contains(panicLog.lines[0], "error panic while") {
+		t.Fatalf("expected recovered panic in fuzzLogs, got %v", panicLog.lines)
+	}
+}
+
 // FuzzRespond answers any message. Whatever it is, the answer is one that a client can read, and
-// there is no panic, which would be in the log.
+// there is no panic or other non-security log entry.
 func FuzzRespond(f *testing.F) {
 	for _, m := range []*message{ask("www.example", dns.TypeA), ask("a.sub.example", dns.TypeA), ask("c0.example", dns.TypeANY),
 		ask("x.deep.example", dns.TypeA), ask("sub.example", dns.TypeDS), ask("x.wide.example", dns.TypeAAAA)} {
@@ -875,7 +940,8 @@ func FuzzRespond(f *testing.F) {
 	}
 	s := testZones(f)
 	f.Fuzz(func(t *testing.T, msg []byte, tcp bool) {
-		r, l := newResponder(s)
+		l := &fuzzLogs{}
+		r := NewResponder(s, l)
 		transport, limit := UDP, MaxUDPSize
 		if tcp {
 			transport, limit = TCP, dns.MaxMessageLen
