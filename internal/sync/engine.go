@@ -1215,6 +1215,11 @@ func (e *Engine) refreshServerList(ctx context.Context) error {
 			for _, a := range p.addresses {
 				delete(e.incompatAddrs, a)
 			}
+			for addr := range e.incompatAddrs {
+				if e.addrToPeer[addr] == id {
+					delete(e.incompatAddrs, addr)
+				}
+			}
 			if p.conn != nil {
 				toKick = append(toKick, p.conn)
 			}
@@ -1765,7 +1770,7 @@ func (e *Engine) recordDuplicateIdentity(peerID store.ServerID, detail string) {
 	)
 }
 
-func (e *Engine) recordIncompatibleVersion(peerIDStr, peerName, detail string) {
+func (e *Engine) recordIncompatibleVersion(peerIDStr, peerName, remoteAddr, detail string) {
 	e.mu.Lock()
 	if id, err := store.ParseServerID(peerIDStr); err == nil && id != 0 && id != e.selfID {
 		p := e.ensurePeerLocked(id)
@@ -1773,18 +1778,22 @@ func (e *Engine) recordIncompatibleVersion(peerIDStr, peerName, detail string) {
 			p.name = peerName
 		}
 		p.warnings[WarningIncompatibleVersion] = detail
-	} else {
-		e.recordIncompatAddrLocked(peerIDStr, detail)
+	} else if remoteAddr != "" {
+		e.recordIncompatAddrLocked(remoteAddr, detail)
 	}
 	e.recomputeIncompatibleVersionWarningLocked()
 	e.mu.Unlock()
 	e.logWarn("incompatible sync protocol version",
 		ulog.String("peer_id", peerIDStr),
+		ulog.String("address", remoteAddr),
 		ulog.String("detail", detail),
 	)
 }
 
 func (e *Engine) recordIncompatAddrLocked(addr, detail string) {
+	if addr == "" {
+		return
+	}
 	if _, exists := e.incompatAddrs[addr]; exists || len(e.incompatAddrs) < maxWarningsKept {
 		e.incompatAddrs[addr] = detail
 	}
@@ -1824,7 +1833,7 @@ func (e *Engine) recordInvalidBatch(origin store.ServerID, seq uint64, err error
 func (e *Engine) handlePeerError(peerID store.ServerID, msg msgError) {
 	switch msg.Code {
 	case errCodeIncompatibleVersion:
-		e.recordIncompatibleVersion(peerID.String(), "", msg.Detail)
+		e.recordIncompatibleVersion(peerID.String(), "", "", msg.Detail)
 	case errCodeDuplicateIdentity:
 		e.recordDuplicateIdentity(peerID, msg.Detail)
 	case errCodeDuplicateConnection:

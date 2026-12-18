@@ -1198,7 +1198,11 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 		detail := fmt.Sprintf("incompatible protocol versions: local %d-%d, peer %d-%d",
 			e.opts.ProtocolMin, e.opts.ProtocolMax, peerHello.ProtocolMin, peerHello.ProtocolMax)
 		sendImmediateError(tlsConn, errCodeIncompatibleVersion, detail)
-		e.recordIncompatibleVersion(peerHello.ServerID, peerHello.ServerName, detail)
+		remoteAddr := dialedAddr
+		if remoteAddr == "" && rawConn != nil && rawConn.RemoteAddr() != nil {
+			remoteAddr = rawConn.RemoteAddr().String()
+		}
+		e.recordIncompatibleVersion(peerHello.ServerID, peerHello.ServerName, remoteAddr, detail)
 		_ = tlsConn.Close()
 		return nil, nil, err
 	}

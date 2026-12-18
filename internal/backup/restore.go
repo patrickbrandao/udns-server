@@ -24,6 +24,9 @@ const (
 	maxRestoreBatchBytes = 512 << 10
 )
 
+// Test-overridable batch size budget; defaults to maxRestoreBatchBytes.
+var restoreBatchBytesLimit = maxRestoreBatchBytes
+
 // RestoreResult summarizes a completed --new-group restoration.
 type RestoreResult struct {
 	NewServerID store.ServerID `json:"new_server_id"`
@@ -79,6 +82,18 @@ func RestoreNewGroup(ctx context.Context, backupPath string, key []byte, targetD
 		return nil, err
 	}
 	defer func() { _ = lockFile.Close() }()
+
+	// Re-check for existing database files under the exclusive directory lock when !force
+	// so a concurrent restore/server startup cannot slip through the pre-lock window.
+	if !force {
+		hasData, err := targetHasStoreData(targetAbs)
+		if err != nil {
+			return nil, err
+		}
+		if hasData {
+			return nil, ErrTargetNotEmpty
+		}
+	}
 
 	// Reject symlinks at critical database paths and stale schema sidecars before writing.
 	for _, name := range []string{"udns.db", "udns.db-wal", "udns.db-shm", "master.key"} {
@@ -243,11 +258,15 @@ func copyExistingFile(src, dst string) (bool, error) {
 	if !info.Mode().IsRegular() {
 		return false, fmt.Errorf("%s is not a regular file", filepath.Base(src))
 	}
-	data, err := io.ReadAll(io.LimitReader(in, 1<<20))
+	const maxCopyExistingFileSize = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(in, maxCopyExistingFileSize+1))
 	if err != nil {
 		return false, err
 	}
 	defer clear(data)
+	if len(data) > maxCopyExistingFileSize {
+		return false, fmt.Errorf("%w: %s exceeds %d bytes", ErrPayloadTooLarge, filepath.Base(src), maxCopyExistingFileSize)
+	}
 
 	//nolint:gosec // G304: dst is inside the private 0700 staging directory
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -607,7 +626,7 @@ func commitNewZone(ctx context.Context, liveStore *store.Store, zk store.Key, ez
 	applied := 0
 	for _, it := range rest {
 		sz := estimateEditItemSize(it, store.Value{})
-		if len(cur) > 0 && (len(cur) >= maxRestoreBatchItems || curSize+sz > maxRestoreBatchBytes) {
+		if len(cur) > 0 && (len(cur) >= maxRestoreBatchItems || curSize+sz > restoreBatchBytesLimit) {
 			res, err := liveStore.Commit(ctx, store.Edit{Author: author, Source: store.SourceCLI, Items: cur})
 			if err != nil {
 				return nil, applied, fmt.Errorf("backup: commit restored zone %s: %w", zk.Zone, err)
@@ -688,26 +707,47 @@ func commitExistingZoneDiff(
 		}
 	}
 
-	// 4. Index live and backup RRsets across default and named views by owner name so any
-	// CNAME/non-CNAME swap (within a view or across default + view inheritance) stays atomic.
-	curByKey := make(map[store.Key]store.Item, len(curSets))
-	curByName := make(map[dns.Name][]store.Item)
-	backupByKey := make(map[store.Key]store.SnapshotRRset, len(ez.rrsets))
-	backupByName := make(map[dns.Name][]store.SnapshotRRset)
-	namesSet := make(map[dns.Name]struct{})
+	// 4. Index live and backup RRsets by (view, ownerName). CNAME exclusivity applies per
+	// (view, ownerName) and named views inherit default-view records, so each (view, ownerName)
+	// is grouped independently unless a CNAME transition spans multiple views on the same name
+	// (in which case deletes run before puts, atomically when small or chunked when oversized).
+	type viewOwnerKey struct {
+		view string
+		name dns.Name
+	}
+	type sizedEdit struct {
+		item store.EditItem
+		size int
+	}
 
+	curByKey := make(map[store.Key]store.Item, len(curSets))
+	curByOwner := make(map[viewOwnerKey][]store.Item)
+	backupByKey := make(map[store.Key]store.SnapshotRRset, len(ez.rrsets))
+	backupByOwner := make(map[viewOwnerKey][]store.SnapshotRRset)
+	viewsByName := make(map[dns.Name]map[string]struct{})
+
+	recordOwner := func(name dns.Name, view string) {
+		vs := viewsByName[name]
+		if vs == nil {
+			vs = make(map[string]struct{})
+			viewsByName[name] = vs
+		}
+		vs[view] = struct{}{}
+	}
 	indexLive := func(sets []store.Item) {
 		for _, it := range sets {
+			vo := viewOwnerKey{view: it.Key.View, name: it.Key.Name}
 			curByKey[it.Key] = it
-			curByName[it.Key.Name] = append(curByName[it.Key.Name], it)
-			namesSet[it.Key.Name] = struct{}{}
+			curByOwner[vo] = append(curByOwner[vo], it)
+			recordOwner(it.Key.Name, it.Key.View)
 		}
 	}
 	indexBackup := func(sets []store.SnapshotRRset) {
 		for _, rr := range sets {
+			vo := viewOwnerKey{view: rr.Key.View, name: rr.Key.Name}
 			backupByKey[rr.Key] = rr
-			backupByName[rr.Key.Name] = append(backupByName[rr.Key.Name], rr)
-			namesSet[rr.Key.Name] = struct{}{}
+			backupByOwner[vo] = append(backupByOwner[vo], rr)
+			recordOwner(rr.Key.Name, rr.Key.View)
 		}
 	}
 
@@ -719,41 +759,126 @@ func commitExistingZoneDiff(
 		indexBackup(v.rrsets)
 	}
 
-	names := make([]dns.Name, 0, len(namesSet))
-	for n := range namesSet {
+	names := make([]dns.Name, 0, len(viewsByName))
+	for n := range viewsByName {
 		names = append(names, n)
 	}
 	slices.SortFunc(names, func(a, b dns.Name) int { return a.Compare(b) })
 
-	for _, ownerName := range names {
-		var grp editGroup
-		// First collect puts/updates for this name across default and named views.
-		for _, rr := range backupByName[ownerName] {
-			cur, exists := curByKey[rr.Key]
-			if exists && cur.Active && equalRRsetValue(rr.Key.Type, cur.Value, rr.Value) {
-				continue
+	batchBytesLimit := restoreBatchBytesLimit
+	appendChunked := func(edits []sizedEdit) {
+		var cur editGroup
+		for _, se := range edits {
+			if len(cur.items) > 0 && (len(cur.items) >= maxRestoreBatchItems || cur.size+se.size > batchBytesLimit) {
+				groups = append(groups, cur)
+				cur = editGroup{}
 			}
-			var base store.Version
-			var prev store.Value
-			if exists {
-				base = cur.Version
-				prev = cur.Value
-			}
-			ei := editItemForBackupRRset(rr, base)
-			grp.items = append(grp.items, ei)
-			grp.size += estimateEditItemSize(ei, prev)
+			cur.items = append(cur.items, se.item)
+			cur.size += se.size
 		}
-		// Then collect deletes for this name across default and kept named views.
-		for _, cur := range curByName[ownerName] {
-			if _, keep := backupByKey[cur.Key]; keep {
-				continue
-			}
-			ei := store.EditItem{Key: cur.Key, Base: cur.Version}
-			grp.items = append(grp.items, ei)
-			grp.size += estimateEditItemSize(ei, cur.Value)
+		if len(cur.items) > 0 {
+			groups = append(groups, cur)
 		}
-		if len(grp.items) > 0 {
+	}
+	appendDeletesThenPuts := func(deletes, puts []sizedEdit, totalSize int) {
+		totalItems := len(deletes) + len(puts)
+		if totalItems == 0 {
+			return
+		}
+		if totalItems <= maxRestoreBatchItems && totalSize <= batchBytesLimit {
+			grp := editGroup{
+				items: make([]store.EditItem, 0, totalItems),
+				size:  totalSize,
+			}
+			for _, se := range deletes {
+				grp.items = append(grp.items, se.item)
+			}
+			for _, se := range puts {
+				grp.items = append(grp.items, se.item)
+			}
 			groups = append(groups, grp)
+			return
+		}
+		// Oversized group: commit deletes before puts in safe chunks so CNAME transitions
+		// drop conflicting types first and never exceed store.MaxBatchSize.
+		appendChunked(deletes)
+		appendChunked(puts)
+	}
+
+	type viewDiff struct {
+		deletes []sizedEdit
+		puts    []sizedEdit
+		size    int
+	}
+
+	for _, ownerName := range names {
+		vs := make([]string, 0, len(viewsByName[ownerName]))
+		for v := range viewsByName[ownerName] {
+			vs = append(vs, v)
+		}
+		slices.Sort(vs)
+
+		var perView []viewDiff
+		hasCNAMEChange := false
+		for _, v := range vs {
+			vo := viewOwnerKey{view: v, name: ownerName}
+			var vd viewDiff
+
+			// Collect deletes for this (view, ownerName).
+			for _, cur := range curByOwner[vo] {
+				if _, keep := backupByKey[cur.Key]; keep {
+					continue
+				}
+				if cur.Key.Type == dns.TypeCNAME {
+					hasCNAMEChange = true
+				}
+				ei := store.EditItem{Key: cur.Key, Base: cur.Version}
+				sz := estimateEditItemSize(ei, cur.Value)
+				vd.deletes = append(vd.deletes, sizedEdit{item: ei, size: sz})
+				vd.size += sz
+			}
+			// Collect puts/updates for this (view, ownerName).
+			for _, rr := range backupByOwner[vo] {
+				cur, exists := curByKey[rr.Key]
+				if exists && cur.Active && equalRRsetValue(rr.Key.Type, cur.Value, rr.Value) {
+					continue
+				}
+				if rr.Key.Type == dns.TypeCNAME {
+					hasCNAMEChange = true
+				}
+				var base store.Version
+				var prev store.Value
+				if exists {
+					base = cur.Version
+					prev = cur.Value
+				}
+				ei := editItemForBackupRRset(rr, base)
+				sz := estimateEditItemSize(ei, prev)
+				vd.puts = append(vd.puts, sizedEdit{item: ei, size: sz})
+				vd.size += sz
+			}
+			if len(vd.deletes)+len(vd.puts) > 0 {
+				perView = append(perView, vd)
+			}
+		}
+		if len(perView) == 0 {
+			continue
+		}
+		if hasCNAMEChange && len(perView) > 1 {
+			// A CNAME transition spans multiple views on this ownerName (e.g. default vs named
+			// view inheritance): apply deletes across all views before puts across all views.
+			var allDeletes, allPuts []sizedEdit
+			totalSize := 0
+			for _, vd := range perView {
+				allDeletes = append(allDeletes, vd.deletes...)
+				allPuts = append(allPuts, vd.puts...)
+				totalSize += vd.size
+			}
+			appendDeletesThenPuts(allDeletes, allPuts, totalSize)
+			continue
+		}
+		for _, vd := range perView {
+			appendDeletesThenPuts(vd.deletes, vd.puts, vd.size)
 		}
 	}
 
@@ -782,7 +907,7 @@ func commitExistingZoneDiff(
 	}
 
 	for _, g := range groups {
-		if len(curBatch) > 0 && (len(curBatch)+len(g.items) > maxRestoreBatchItems || curSize+g.size > maxRestoreBatchBytes) {
+		if len(curBatch) > 0 && (len(curBatch)+len(g.items) > maxRestoreBatchItems || curSize+g.size > batchBytesLimit) {
 			if err := flush(); err != nil {
 				return nil, applied, err
 			}

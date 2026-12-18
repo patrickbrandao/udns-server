@@ -554,15 +554,23 @@ func TestDecodeChunksRejectsOversizedCountBeforeAllocation(t *testing.T) {
 	// Claim maxChunkCount (1 Mi) chunks in a 12-byte payload -> must fail immediately with ErrCorruptPayload.
 	hugeCountPayload := make([]byte, 12)
 	binary.BigEndian.PutUint32(hugeCountPayload[:4], maxChunkCount)
-	if _, _, err := decodeChunks(hugeCountPayload); !errors.Is(err, ErrCorruptPayload) {
-		t.Fatalf("huge count on tiny payload err = %v, want ErrCorruptPayload", err)
+	if _, _, err := decodeChunks(hugeCountPayload); !errors.Is(err, ErrCorruptPayload) || !strings.Contains(err.Error(), "exceeds remaining payload size") {
+		t.Fatalf("huge count on tiny payload err = %v, want ErrCorruptPayload (exceeds remaining payload size)", err)
 	}
 
-	// Boundary: count=2 requires at least 2*4 = 8 remaining bytes; 7 remaining bytes must fail.
+	// Boundary: count=2 requires at least 2*4 = 8 remaining bytes; 7 remaining bytes must fail
+	// with the pre-allocation guard error rather than falling through to per-chunk parsing.
 	shortPayload := make([]byte, 4+7)
 	binary.BigEndian.PutUint32(shortPayload[:4], 2)
-	if _, _, err := decodeChunks(shortPayload); !errors.Is(err, ErrCorruptPayload) {
-		t.Fatalf("count=2 with 7 trailing bytes err = %v, want ErrCorruptPayload", err)
+	if _, _, err := decodeChunks(shortPayload); !errors.Is(err, ErrCorruptPayload) || !strings.Contains(err.Error(), "exceeds remaining payload size") {
+		t.Fatalf("count=2 with 7 trailing bytes err = %v, want ErrCorruptPayload (exceeds remaining payload size)", err)
+	}
+
+	// Exact boundary: count=2 with 8 remaining bytes passes the pre-allocation guard and fails on chunk 0 length.
+	exactPayload := make([]byte, 4+8)
+	binary.BigEndian.PutUint32(exactPayload[:4], 2)
+	if _, _, err := decodeChunks(exactPayload); !errors.Is(err, ErrCorruptPayload) || strings.Contains(err.Error(), "exceeds remaining payload size") {
+		t.Fatalf("count=2 with 8 trailing bytes err = %v, want per-chunk ErrCorruptPayload", err)
 	}
 
 	// Uint32 max (0xffffffff) must fail with ErrPayloadTooLarge without int overflow.

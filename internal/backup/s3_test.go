@@ -584,3 +584,91 @@ func TestS3ListAndRotateRejectUntrustedXMLKeys(t *testing.T) {
 		t.Fatal("prefix containing .. should be rejected")
 	}
 }
+
+func TestS3ListObjectsV2BodyAndObjectLimits(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify production safety defaults.
+	if s3ListBodyLimit != 16<<20 {
+		t.Fatalf("s3ListBodyLimit = %d, want %d", s3ListBodyLimit, 16<<20)
+	}
+	if s3ListObjectLimit != 100_000 {
+		t.Fatalf("s3ListObjectLimit = %d, want 100000", s3ListObjectLimit)
+	}
+
+	// 1. Oversized XML response (> s3ListBodyLimit) is explicitly rejected instead of silently truncated.
+	t.Run("oversized_xml_body", func(t *testing.T) {
+		var payload []byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write(payload)
+		}))
+		defer srv.Close()
+
+		client, err := NewS3Client(config.BackupS3{
+			Endpoint:  srv.URL,
+			Bucket:    "bkt",
+			AccessKey: config.NewSecret("ak"),
+			SecretKey: config.NewSecret("sk"),
+		}, "ns1", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Valid XML with a trailing comment so exact-limit succeeds and limit+1 fails explicitly.
+		const xmlPrefix = `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated><!--`
+		const xmlSuffix = `--></ListBucketResult>`
+		const testLimit = 256
+
+		origLimit := s3ListBodyLimit
+		s3ListBodyLimit = testLimit
+		t.Cleanup(func() { s3ListBodyLimit = origLimit })
+
+		padLen := testLimit - len(xmlPrefix) - len(xmlSuffix)
+		payload = []byte(xmlPrefix + strings.Repeat("a", padLen) + xmlSuffix)
+		if len(payload) != testLimit {
+			t.Fatalf("test setup: len(payload) = %d, want %d", len(payload), testLimit)
+		}
+		if objs, err := client.ListObjectsV2(ctx, ""); err != nil || len(objs) != 0 {
+			t.Fatalf("exact-limit ListObjectsV2 = (%v, %v), want empty nil", objs, err)
+		}
+
+		payload = []byte(xmlPrefix + strings.Repeat("a", padLen+1) + xmlSuffix)
+		if _, err := client.ListObjectsV2(ctx, ""); !errors.Is(err, ErrPayloadTooLarge) || !errors.Is(err, ErrS3Request) {
+			t.Fatalf("oversized ListObjectsV2 err = %v, want ErrS3Request + ErrPayloadTooLarge", err)
+		}
+	})
+
+	// 2. Accumulated objects across pages exceeding s3ListObjectLimit are rejected.
+	t.Run("max_accumulated_objects", func(t *testing.T) {
+		mock := newMockS3(t, "bkt", DefaultS3Region, "ak", "sk")
+		mock.pageSize = 3
+		client, err := NewS3Client(s3ConfigFor(mock, "prod", 0), "ns1", nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 5 {
+			k := client.ObjectKey(strings.Repeat("a", i+1) + ".udnsbak")
+			if err := client.PutObject(ctx, k, []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		origObjLimit := s3ListObjectLimit
+		s3ListObjectLimit = 5
+		t.Cleanup(func() { s3ListObjectLimit = origObjLimit })
+
+		objs, err := client.ListObjectsV2(ctx, client.ObjectPrefix())
+		if err != nil || len(objs) != 5 {
+			t.Fatalf("at-limit ListObjectsV2 = (%d, %v), want 5", len(objs), err)
+		}
+
+		// Adding a 6th object crosses the limit on page 2.
+		if err := client.PutObject(ctx, client.ObjectKey("zzzzzz.udnsbak"), []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.ListObjectsV2(ctx, client.ObjectPrefix()); !errors.Is(err, ErrPayloadTooLarge) || !errors.Is(err, ErrS3Request) {
+			t.Fatalf("over-object-limit ListObjectsV2 err = %v, want ErrS3Request + ErrPayloadTooLarge", err)
+		}
+	})
+}

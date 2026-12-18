@@ -32,7 +32,15 @@ const (
 	s3ServiceName       = "s3"
 	s3MaxErrorBodyBytes = 64 << 10
 	s3MaxListPages      = 1000
+	s3MaxListBodyBytes  = 16 << 20
+	maxS3ListObjects    = 100_000
 	s3DefaultTimeout    = 5 * time.Minute
+)
+
+// Test-overridable ListObjectsV2 safety limits; default to production caps.
+var (
+	s3ListBodyLimit   int64 = s3MaxListBodyBytes
+	s3ListObjectLimit       = maxS3ListObjects
 )
 
 // S3Object represents one object returned by ListObjectsV2.
@@ -225,7 +233,8 @@ func (c *S3Client) ListObjectsV2(ctx context.Context, prefix string) ([]S3Object
 		if err != nil {
 			return nil, fmt.Errorf("%w: ListObjectsV2: %w", ErrS3Request, err)
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		bodyLimit := s3ListBodyLimit
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("%w: ListObjectsV2 returned HTTP %d: %s", ErrS3Request, resp.StatusCode, sanitizeS3Body(body))
@@ -233,9 +242,15 @@ func (c *S3Client) ListObjectsV2(ctx context.Context, prefix string) ([]S3Object
 		if readErr != nil {
 			return nil, fmt.Errorf("%w: read ListObjectsV2 response: %w", ErrS3Request, readErr)
 		}
+		if int64(len(body)) > bodyLimit {
+			return nil, fmt.Errorf("%w: ListObjectsV2 response exceeds %d bytes: %w", ErrS3Request, bodyLimit, ErrPayloadTooLarge)
+		}
 		var parsed listBucketV2Result
 		if err := xml.Unmarshal(body, &parsed); err != nil {
 			return nil, fmt.Errorf("%w: decode ListObjectsV2 XML: %w", ErrS3Request, err)
+		}
+		if len(out)+len(parsed.Contents) > s3ListObjectLimit {
+			return nil, fmt.Errorf("%w: ListObjectsV2 exceeded %d objects: %w", ErrS3Request, s3ListObjectLimit, ErrPayloadTooLarge)
 		}
 		for _, obj := range parsed.Contents {
 			lm, _ := parseS3Time(obj.LastModified)

@@ -197,7 +197,7 @@ func decodeChunks(payload []byte) ([]store.SnapshotChunk, VerifyResult, error) {
 	if count > (len(payload)-pos)/4 {
 		return nil, VerifyResult{}, fmt.Errorf("%w: chunk count %d exceeds remaining payload size", ErrCorruptPayload, count)
 	}
-	chunks := make([]store.SnapshotChunk, 0, count)
+	chunks := make([]store.SnapshotChunk, 0, min(count, 1024))
 	var summary VerifyResult
 	summary.ChunkCount = count
 	seenItems := make(map[store.Key]struct{})

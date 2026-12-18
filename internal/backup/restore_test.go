@@ -949,3 +949,396 @@ func TestRestoreNewGroupRollsBackMasterKeyOnDBRenameFailure(t *testing.T) {
 		t.Fatalf("master.key modified despite symlink schema sidecar rejection: (%q, %v)", gotKey2, err)
 	}
 }
+
+func TestRestoreZoneExistingLargeSameOwnerAcrossViewsAndCNAME(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	z := "bigowner.test."
+	zn := mustName(t, z)
+	zk := store.ZoneKey(zn)
+	sharedOwner := "shared." + z
+	sharedName := mustName(t, sharedOwner)
+	megaOwner := "mega." + z
+	megaName := mustName(t, megaOwner)
+
+	// Build ~28-30 KiB RRsets (within the 32 KiB DNS RRset limit) for multiple editable types.
+	make30KiBTXT := func(owner, tag string) *dns.RRset {
+		t.Helper()
+		const nRecs = 115
+		texts := make([]string, nRecs)
+		pad := strings.Repeat("v", 240)
+		for i := range nRecs {
+			texts[i] = fmt.Sprintf(`"%s-%04d-%s"`, tag, i, pad)
+		}
+		return mustRRset(t, owner, dns.TypeTXT, 300, texts...)
+	}
+	make30KiBCAA := func(owner, tag string) *dns.RRset {
+		t.Helper()
+		const nRecs = 110
+		vals := make([]string, nRecs)
+		pad := strings.Repeat("c", 220)
+		for i := range nRecs {
+			vals[i] = fmt.Sprintf(`0 issue "%s-%04d.%s.example"`, tag, i, pad)
+		}
+		return mustRRset(t, owner, dns.TypeCAA, 300, vals...)
+	}
+	make30KiBMX := func(owner, tag string) *dns.RRset {
+		t.Helper()
+		const nRecs = 140
+		vals := make([]string, nRecs)
+		lbl := strings.Repeat("m", 55)
+		for i := range nRecs {
+			vals[i] = fmt.Sprintf("%d %s-%04d.%s.%s.example.", i+1, tag, i, lbl, lbl)
+		}
+		return mustRRset(t, owner, dns.TypeMX, 300, vals...)
+	}
+	make30KiBPTR := func(owner, tag string) *dns.RRset {
+		t.Helper()
+		const nRecs = 140
+		vals := make([]string, nRecs)
+		lbl := strings.Repeat("p", 55)
+		for i := range nRecs {
+			vals[i] = fmt.Sprintf("%s-%04d.%s.%s.example.", tag, i, lbl, lbl)
+		}
+		return mustRRset(t, owner, dns.TypePTR, 300, vals...)
+	}
+	make30KiBSRV := func(owner, tag string) *dns.RRset {
+		t.Helper()
+		const nRecs = 140
+		vals := make([]string, nRecs)
+		lbl := strings.Repeat("s", 55)
+		for i := range nRecs {
+			vals[i] = fmt.Sprintf("10 20 %d %s-%04d.%s.%s.example.", 1000+i, tag, i, lbl, lbl)
+		}
+		return mustRRset(t, owner, dns.TypeSRV, 300, vals...)
+	}
+
+	// Seed default zone + 20 named views.
+	const numNamedViews = 20
+	namedViews := make([]string, 0, numNamedViews)
+	initItems := []store.EditItem{
+		{Key: zk, Value: store.Value{Data: []byte(`{}`)}},
+		{Key: store.RRsetKey(zn, zn, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, z, dns.TypeSOA, 3600, "ns1.bigowner.test. hostmaster.bigowner.test. 0 7200 3600 1209600 300")}},
+		{Key: store.RRsetKey(zn, zn, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, z, dns.TypeNS, 3600, "ns1.bigowner.test.")}},
+	}
+	for i := 1; i <= numNamedViews; i++ {
+		vName := fmt.Sprintf("v%02d", i)
+		namedViews = append(namedViews, vName)
+		vd, err := store.EncodeViewData(store.ViewData{
+			Priority: i * 10,
+			Networks: []string{fmt.Sprintf("10.%d.0.0/16", i)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		initItems = append(initItems, store.EditItem{
+			Key:   store.ZoneViewKey(zn, vName),
+			Value: store.Value{Data: vd},
+		})
+	}
+	if _, err := st.Commit(ctx, store.Edit{Author: "alice", Source: store.SourceCLI, Items: initItems}); err != nil {
+		t.Fatalf("seed zone+20 views: %v", err)
+	}
+
+	// 1. Populate the SAME ownerName (sharedOwner) across all 20 named views with ~29 KiB TXT + ~27 KiB CAA each
+	// (~1.12 MiB total new values, > 2.2 MiB combined prev+new on updates for a single ownerName — well above store.MaxBatchSize=1 MiB!).
+	// Because default view has no record at sharedOwner, individual named views can swap to CNAME independently.
+	wantSharedTXT := make(map[string]*dns.RRset, len(namedViews))
+	wantSharedCAA := make(map[string]*dns.RRset, len(namedViews))
+	for i, v := range namedViews {
+		txt := make30KiBTXT(sharedOwner, fmt.Sprintf("a%02d", i))
+		caa := make30KiBCAA(sharedOwner, fmt.Sprintf("a%02d", i))
+		wantSharedTXT[v] = txt
+		wantSharedCAA[v] = caa
+		if _, err := st.Commit(ctx, store.Edit{
+			Author: "alice",
+			Source: store.SourceCLI,
+			Items: []store.EditItem{
+				{Key: store.RRsetViewKey(zn, v, sharedName, dns.TypeTXT), Value: store.Value{RRset: txt}},
+				{Key: store.RRsetViewKey(zn, v, sharedName, dns.TypeCAA), Value: store.Value{RRset: caa}},
+			},
+		}); err != nil {
+			t.Fatalf("seed shared rrsets for view %q: %v", v, err)
+		}
+	}
+
+	// Also seed inheritOwner in default view (A) to verify cross-view default-A <-> view-CNAME swaps.
+	inheritOwner := "inherit." + z
+	inheritName := mustName(t, inheritOwner)
+	inheritA := mustRRset(t, inheritOwner, dns.TypeA, 300, "192.0.2.77")
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "alice",
+		Source: store.SourceCLI,
+		Items:  []store.EditItem{{Key: store.RRsetKey(zn, inheritName, dns.TypeA), Value: store.Value{RRset: inheritA}}},
+	}); err != nil {
+		t.Fatalf("seed inheritOwner: %v", err)
+	}
+
+	// Also seed megaOwner in default view with 5 large types (~140 KiB total) to test intra-(view,owner) chunked CNAME splits.
+	megaA := map[dns.Type]*dns.RRset{
+		dns.TypeTXT: make30KiBTXT(megaOwner, "ma"),
+		dns.TypeCAA: make30KiBCAA(megaOwner, "ma"),
+		dns.TypeMX:  make30KiBMX(megaOwner, "ma"),
+		dns.TypePTR: make30KiBPTR(megaOwner, "ma"),
+		dns.TypeSRV: make30KiBSRV(megaOwner, "ma"),
+	}
+	var megaInit []store.EditItem
+	for typ, rr := range megaA {
+		megaInit = append(megaInit, store.EditItem{
+			Key:   store.RRsetViewKey(zn, "", megaName, typ),
+			Value: store.Value{RRset: rr},
+		})
+	}
+	if _, err := st.Commit(ctx, store.Edit{Author: "alice", Source: store.SourceCLI, Items: megaInit}); err != nil {
+		t.Fatalf("seed megaOwner: %v", err)
+	}
+
+	// Backup #1 ("large"): has 20 named views × (TXT+CAA) on sharedOwner (> 1.1 MiB), default A on inheritOwner, and 5 types on megaOwner.
+	key := testKey(t, 0xde)
+	blobLarge, hdrLarge, err := CreateBytes(ctx, st, "ns1", key, time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("CreateBytes(large): %v", err)
+	}
+	bpLarge := filepath.Join(t.TempDir(), "large-"+formatBackupFilename(hdrLarge.CreatedAt, "ns1"))
+	if err := os.WriteFile(bpLarge, blobLarge, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate live state on all 20 named views of sharedOwner:
+	// - Views v01..v02 swap TXT+CAA to CNAME (testing CNAME transition alongside huge multi-view diff on same ownerName).
+	// - Remaining 18 views update both TXT and CAA to distinct ~28 KiB sets (> 2 MiB combined diff on sharedOwner!).
+	for i, v := range namedViews {
+		curTXT, err := st.Item(ctx, store.RRsetViewKey(zn, v, sharedName, dns.TypeTXT))
+		if err != nil {
+			t.Fatal(err)
+		}
+		curCAA, err := st.Item(ctx, store.RRsetViewKey(zn, v, sharedName, dns.TypeCAA))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v == "v01" || v == "v02" {
+			if _, err := st.Commit(ctx, store.Edit{
+				Author: "alice",
+				Source: store.SourceAPI,
+				Items: []store.EditItem{
+					{Key: curTXT.Key, Base: curTXT.Version},
+					{Key: curCAA.Key, Base: curCAA.Version},
+					{Key: store.RRsetViewKey(zn, v, sharedName, dns.TypeCNAME), Value: store.Value{RRset: mustRRset(t, sharedOwner, dns.TypeCNAME, 300, "alias.bigowner.test.")}},
+				},
+			}); err != nil {
+				t.Fatalf("swap view %q to CNAME: %v", v, err)
+			}
+			continue
+		}
+		if _, err := st.Commit(ctx, store.Edit{
+			Author: "alice",
+			Source: store.SourceAPI,
+			Items: []store.EditItem{
+				{Key: curTXT.Key, Base: curTXT.Version, Value: store.Value{RRset: make30KiBTXT(sharedOwner, fmt.Sprintf("b%02d", i))}},
+				{Key: curCAA.Key, Base: curCAA.Version, Value: store.Value{RRset: make30KiBCAA(sharedOwner, fmt.Sprintf("b%02d", i))}},
+			},
+		}); err != nil {
+			t.Fatalf("mutate view %q: %v", v, err)
+		}
+	}
+
+	// Swap inheritOwner from default A to named-view v01 CNAME.
+	curInherit, err := st.Item(ctx, store.RRsetKey(zn, inheritName, dns.TypeA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "alice",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: curInherit.Key, Base: curInherit.Version},
+			{Key: store.RRsetViewKey(zn, "v01", inheritName, dns.TypeCNAME), Value: store.Value{RRset: mustRRset(t, inheritOwner, dns.TypeCNAME, 300, "inh.bigowner.test.")}},
+		},
+	}); err != nil {
+		t.Fatalf("swap inheritOwner to v01 CNAME: %v", err)
+	}
+
+	// Also replace all 5 types on (default, megaOwner) with a CNAME.
+	var megaSwap []store.EditItem
+	for typ := range megaA {
+		cur, err := st.Item(ctx, store.RRsetViewKey(zn, "", megaName, typ))
+		if err != nil {
+			t.Fatal(err)
+		}
+		megaSwap = append(megaSwap, store.EditItem{Key: cur.Key, Base: cur.Version})
+	}
+	megaSwap = append(megaSwap, store.EditItem{
+		Key:   store.RRsetViewKey(zn, "", megaName, dns.TypeCNAME),
+		Value: store.Value{RRset: mustRRset(t, megaOwner, dns.TypeCNAME, 300, "target.bigowner.test.")},
+	})
+	if _, err := st.Commit(ctx, store.Edit{Author: "alice", Source: store.SourceAPI, Items: megaSwap}); err != nil {
+		t.Fatalf("swap megaOwner to CNAME: %v", err)
+	}
+
+	// Backup #2 ("cname"): has CNAME on (v01, sharedOwner), (v02, sharedOwner), (v01, inheritOwner), and (default, megaOwner).
+	blobCNAME, hdrCNAME, err := CreateBytes(ctx, st, "ns1", key, time.Date(2026, 12, 18, 6, 5, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("CreateBytes(cname): %v", err)
+	}
+	bpCNAME := filepath.Join(t.TempDir(), "cname-"+formatBackupFilename(hdrCNAME.CreatedAt, "ns1"))
+	if err := os.WriteFile(bpCNAME, blobCNAME, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restore Backup #1 ("large") onto the existing zone with PRODUCTION batch limits (512 KiB / store 1 MiB):
+	// Previously failed with store.ErrBatchSize because all 20 views of sharedOwner were merged into one > 2 MiB group.
+	res1, err := RestoreZone(ctx, bpLarge, key, st, z, "ops-large")
+	if err != nil {
+		t.Fatalf("RestoreZone(large multi-view same owner): %v", err)
+	}
+	if res1.Created || len(res1.Batches) < 4 {
+		t.Fatalf("expected multi-batch diff restore under store.MaxBatchSize, got %+v", res1)
+	}
+
+	assertRRsetEqual := func(k store.Key, want *dns.RRset) {
+		t.Helper()
+		it, err := st.Item(ctx, k)
+		if err != nil {
+			t.Fatalf("missing %s: %v", k, err)
+		}
+		var rawData [][]byte
+		for r := range want.Records() {
+			rawData = append(rawData, r.Data)
+		}
+		wantVal := store.Value{Raw: &store.RawRRset{TTL: want.TTL, Data: rawData}}
+		if !equalRRsetValue(k.Type, it.Value, wantVal) {
+			t.Fatalf("value mismatch for %s", k)
+		}
+	}
+	for _, v := range namedViews {
+		assertRRsetEqual(store.RRsetViewKey(zn, v, sharedName, dns.TypeTXT), wantSharedTXT[v])
+		assertRRsetEqual(store.RRsetViewKey(zn, v, sharedName, dns.TypeCAA), wantSharedCAA[v])
+		if _, err := st.Item(ctx, store.RRsetViewKey(zn, v, sharedName, dns.TypeCNAME)); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("view %q shared CNAME still exists: %v", v, err)
+		}
+	}
+	assertRRsetEqual(store.RRsetKey(zn, inheritName, dns.TypeA), inheritA)
+	if _, err := st.Item(ctx, store.RRsetViewKey(zn, "v01", inheritName, dns.TypeCNAME)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("v01 inherit CNAME still exists: %v", err)
+	}
+	for typ, rr := range megaA {
+		assertRRsetEqual(store.RRsetViewKey(zn, "", megaName, typ), rr)
+	}
+	if _, err := st.Item(ctx, store.RRsetViewKey(zn, "", megaName, dns.TypeCNAME)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("mega CNAME still exists: %v", err)
+	}
+
+	// Immediate re-run must be a clean no-op.
+	if noop, err := RestoreZone(ctx, bpLarge, key, st, z, "ops-large"); err != nil || noop.ChangesApplied != 0 {
+		t.Fatalf("expected no-op re-restore, got (%+v, %v)", noop, err)
+	}
+
+	// 2. Test oversized SINGLE (view, ownerName) group splitting with CNAME transitions in both directions:
+	// Set batch budget to 64 KiB so megaOwner's 5 × ~30 KiB (~150 KiB) exceeds one batch and forces
+	// chunked deletes before Put CNAME (large -> CNAME) and Delete CNAME before chunked puts (CNAME -> large).
+	origBudget := restoreBatchBytesLimit
+	restoreBatchBytesLimit = 64 << 10
+	t.Cleanup(func() { restoreBatchBytesLimit = origBudget })
+
+	// 2a. 5 × ~30 KiB (~150 KiB) -> CNAME on (default, megaOwner) plus multi-view sharedOwner diff.
+	resToCNAME, err := RestoreZone(ctx, bpCNAME, key, st, z, "ops-to-cname")
+	if err != nil {
+		t.Fatalf("RestoreZone(oversized single group -> CNAME): %v", err)
+	}
+	if resToCNAME.Created || len(resToCNAME.Batches) < 10 {
+		t.Fatalf("expected chunked multi-batch restore for oversized single group -> CNAME, got %+v", resToCNAME)
+	}
+	if _, err := st.Item(ctx, store.RRsetViewKey(zn, "", megaName, dns.TypeCNAME)); err != nil {
+		t.Fatalf("mega CNAME missing: %v", err)
+	}
+	for typ := range megaA {
+		if _, err := st.Item(ctx, store.RRsetViewKey(zn, "", megaName, typ)); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("mega %s still exists after ->CNAME restore: %v", typ, err)
+		}
+	}
+
+	// 2b. CNAME -> 5 × ~30 KiB (~150 KiB) on (default, megaOwner) plus multi-view sharedOwner diff.
+	resFromCNAME, err := RestoreZone(ctx, bpLarge, key, st, z, "ops-from-cname")
+	if err != nil {
+		t.Fatalf("RestoreZone(CNAME -> oversized single group): %v", err)
+	}
+	if resFromCNAME.Created || len(resFromCNAME.Batches) < 10 {
+		t.Fatalf("expected chunked multi-batch restore for CNAME -> oversized single group, got %+v", resFromCNAME)
+	}
+	if _, err := st.Item(ctx, store.RRsetViewKey(zn, "", megaName, dns.TypeCNAME)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("mega CNAME still exists after CNAME->large restore: %v", err)
+	}
+	for typ, rr := range megaA {
+		assertRRsetEqual(store.RRsetViewKey(zn, "", megaName, typ), rr)
+	}
+}
+
+func TestCopyExistingFileSizeLimitAndRestoreNewGroupForceGuard(t *testing.T) {
+	dir := t.TempDir()
+
+	// Exactly 1 MiB succeeds.
+	exactSrc := filepath.Join(dir, "exact.key")
+	exactDst := filepath.Join(dir, "exact.dst")
+	exactData := bytes.Repeat([]byte("K"), 1<<20)
+	if err := os.WriteFile(exactSrc, exactData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	copied, err := copyExistingFile(exactSrc, exactDst)
+	if err != nil || !copied {
+		t.Fatalf("copyExistingFile(1 MiB) = (%v, %v), want (true, nil)", copied, err)
+	}
+	gotExact, err := os.ReadFile(exactDst)
+	if err != nil || !bytes.Equal(gotExact, exactData) {
+		t.Fatalf("exact copy content mismatch (len=%d, err=%v)", len(gotExact), err)
+	}
+
+	// 1 MiB + 1 byte fails explicitly with ErrPayloadTooLarge without creating dst.
+	overSrc := filepath.Join(dir, "over.key")
+	overDst := filepath.Join(dir, "over.dst")
+	overData := bytes.Repeat([]byte("M"), (1<<20)+1)
+	if err := os.WriteFile(overSrc, overData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	copied, err = copyExistingFile(overSrc, overDst)
+	if copied || !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("copyExistingFile(1 MiB + 1) = (%v, %v), want (false, ErrPayloadTooLarge)", copied, err)
+	}
+	if _, statErr := os.Lstat(overDst); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("overDst should not exist on oversized copy failure, statErr = %v", statErr)
+	}
+
+	// End-to-end: RestoreNewGroup with force=true refuses an oversized (> 1 MiB) master.key without overwriting it.
+	ctx := context.Background()
+	key := testKey(t, 0xe1)
+	srcStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srcStore.Close() }()
+	blob, hdr, err := CreateBytes(ctx, srcStore, "ns1", key, time.Date(2026, 12, 18, 7, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bp := filepath.Join(t.TempDir(), formatBackupFilename(hdr.CreatedAt, "ns1"))
+	if err := os.WriteFile(bp, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	targetDir := t.TempDir()
+	masterPath := filepath.Join(targetDir, "master.key")
+	if err := os.WriteFile(masterPath, overData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreNewGroup(ctx, bp, key, targetDir, true); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("RestoreNewGroup(oversized master.key) err = %v, want ErrPayloadTooLarge", err)
+	}
+	stillThere, err := os.ReadFile(masterPath)
+	if err != nil || !bytes.Equal(stillThere, overData) {
+		t.Fatalf("oversized master.key was modified on failure (len=%d, err=%v)", len(stillThere), err)
+	}
+}

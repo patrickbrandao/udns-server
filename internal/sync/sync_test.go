@@ -3361,7 +3361,8 @@ func TestAbortStartExternalListenerAndIncompatAddrsCap(t *testing.T) {
 		t.Fatalf("external listener accept failed after abortStart/Stop: %v", aerr)
 	}
 
-	// 2. incompatAddrs is strictly bounded by maxWarningsKept (100).
+	// 2. recordIncompatibleVersion never stores arbitrary/empty/self peerIDStr in incompatAddrs,
+	// uses the actual remote address instead, and incompatAddrs stays bounded by maxWarningsKept (100).
 	liveStore, err := store.Open(ctx, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -3375,8 +3376,28 @@ func TestAbortStartExternalListenerAndIncompatAddrsCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Arbitrary, empty, zero, and self ServerIDs without remoteAddr must NOT pollute incompatAddrs.
+	for _, bogusID := range []string{"", "not-a-server-id", "0000000000000000", capEng.selfID.String()} {
+		capEng.recordIncompatibleVersion(bogusID, "spoof", "", "incompatible")
+	}
+	capEng.handleHandshakeError("", msgError{Code: errCodeIncompatibleVersion, Detail: "empty-addr"})
+	capEng.mu.RLock()
+	emptyLen := len(capEng.incompatAddrs)
+	capEng.mu.RUnlock()
+	if emptyLen != 0 {
+		t.Fatalf("bogus/empty peerIDStr without remoteAddr polluted incompatAddrs: len=%d", emptyLen)
+	}
+
+	// With a real remoteAddr, incompatAddrs keys by remoteAddr (never peerIDStr) and enforces maxWarningsKept.
 	for i := range maxWarningsKept + 30 {
-		capEng.recordIncompatibleVersion(fmt.Sprintf("not-a-server-id-%03d", i), "", fmt.Sprintf("detail-%d", i))
+		bogusID := fmt.Sprintf("not-a-server-id-%03d", i)
+		switch i {
+		case 0:
+			bogusID = capEng.selfID.String()
+		case 1:
+			bogusID = ""
+		}
+		capEng.recordIncompatibleVersion(bogusID, "", fmt.Sprintf("10.1.0.%d:2054", i+1), fmt.Sprintf("detail-%d", i))
 	}
 	for i := range 30 {
 		capEng.handleHandshakeError(fmt.Sprintf("10.0.0.%d:2054", i+1), msgError{
@@ -3386,18 +3407,145 @@ func TestAbortStartExternalListenerAndIncompatAddrsCap(t *testing.T) {
 	}
 	capEng.mu.RLock()
 	gotLen := len(capEng.incompatAddrs)
+	_, hasSelfKey := capEng.incompatAddrs[capEng.selfID.String()]
+	_, hasEmptyKey := capEng.incompatAddrs[""]
+	_, hasBogusKey := capEng.incompatAddrs["not-a-server-id-002"]
 	capEng.mu.RUnlock()
 	if gotLen != maxWarningsKept {
 		t.Fatalf("len(incompatAddrs) = %d, want cap %d", gotLen, maxWarningsKept)
 	}
-	// Updating an existing entry must succeed without increasing map length.
-	capEng.recordIncompatibleVersion("not-a-server-id-000", "", "updated-detail")
+	if hasSelfKey || hasEmptyKey || hasBogusKey {
+		t.Fatalf("incompatAddrs stored peerIDStr instead of remoteAddr (self=%v empty=%v bogus=%v)", hasSelfKey, hasEmptyKey, hasBogusKey)
+	}
+	// Updating an existing remoteAddr entry must succeed without increasing map length.
+	capEng.recordIncompatibleVersion("not-a-server-id-000", "", "10.1.0.1:2054", "updated-detail")
 	capEng.mu.RLock()
 	gotLen2 := len(capEng.incompatAddrs)
-	gotDetail := capEng.incompatAddrs["not-a-server-id-000"]
+	gotDetail := capEng.incompatAddrs["10.1.0.1:2054"]
 	capEng.mu.RUnlock()
 	if gotLen2 != maxWarningsKept || gotDetail != "updated-detail" {
 		t.Fatalf("existing incompatAddrs update failed: len=%d detail=%q", gotLen2, gotDetail)
+	}
+}
+
+func TestRefreshServerListClearsIncompatAddrsViaAddrToPeer(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	eng, err := New(Options{
+		Store:       st,
+		NewGroup:    true,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		removedPeerID store.ServerID = 0x1111222233334444
+		keptPeerID    store.ServerID = 0x5555666677778888
+		removedAdAddr                = "10.10.0.2:2054"
+		removedAlias                 = "seed-alias.internal:2054"
+		keptAdAddr                   = "10.10.0.3:2054"
+		keptAlias                    = "kept-alias.internal:2054"
+	)
+
+	// Register two peers in KindServer.
+	encodeSrv := func(name, addr string) []byte {
+		b, mErr := json.Marshal(ServerData{Name: name, Addresses: []string{addr}, Software: "udns/test"})
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		return b
+	}
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceCLI,
+		Items: []store.EditItem{
+			{Key: store.Key{Kind: store.KindServer, ID: removedPeerID.String()}, Value: store.Value{Data: encodeSrv("ns-old", removedAdAddr)}},
+			{Key: store.Key{Kind: store.KindServer, ID: keptPeerID.String()}, Value: store.Value{Data: encodeSrv("ns-keep", keptAdAddr)}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.refreshServerList(ctx); err != nil {
+		t.Fatalf("initial refreshServerList: %v", err)
+	}
+
+	// Map an extra seed alias (not listed in p.addresses) to removedPeerID and record
+	// incompatible-version warnings on both the alias and the kept peer's alias.
+	eng.mu.Lock()
+	eng.addrToPeer[removedAlias] = removedPeerID
+	eng.addrToPeer[keptAlias] = keptPeerID
+	eng.recordIncompatAddrLocked(removedAlias, "incompatible removed seed alias")
+	eng.recordIncompatAddrLocked(removedAdAddr, "incompatible removed advertised addr")
+	eng.recordIncompatAddrLocked(keptAlias, "incompatible kept seed alias")
+	eng.recomputeIncompatibleVersionWarningLocked()
+	eng.mu.Unlock()
+
+	if !hasWarningCode(eng.Status().Warnings, WarningIncompatibleVersion) {
+		t.Fatal("expected WarningIncompatibleVersion before peer removal")
+	}
+
+	// Remove removedPeerID from KindServer and refresh: BOTH removedAdAddr and removedAlias
+	// must be cleared from incompatAddrs, while keptAlias remains until keptPeerID is removed too.
+	remItem, err := st.Item(ctx, store.Key{Kind: store.KindServer, ID: removedPeerID.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceCLI,
+		Items:  []store.EditItem{{Key: remItem.Key, Base: remItem.Version}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.refreshServerList(ctx); err != nil {
+		t.Fatalf("refreshServerList after removing peer 1: %v", err)
+	}
+
+	eng.mu.RLock()
+	_, remAliasStill := eng.incompatAddrs[removedAlias]
+	_, remAdStill := eng.incompatAddrs[removedAdAddr]
+	_, keptAliasStill := eng.incompatAddrs[keptAlias]
+	eng.mu.RUnlock()
+	if remAliasStill || remAdStill {
+		t.Fatalf("removed peer entries stayed in incompatAddrs: alias=%v ad=%v", remAliasStill, remAdStill)
+	}
+	if !keptAliasStill {
+		t.Fatal("kept peer alias was unexpectedly removed from incompatAddrs")
+	}
+	if !hasWarningCode(eng.Status().Warnings, WarningIncompatibleVersion) {
+		t.Fatal("expected WarningIncompatibleVersion still active for kept peer")
+	}
+
+	// Remove keptPeerID too: incompatAddrs becomes empty and Status().Warnings clears completely.
+	keptItem, err := st.Item(ctx, store.Key{Kind: store.KindServer, ID: keptPeerID.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceCLI,
+		Items:  []store.EditItem{{Key: keptItem.Key, Base: keptItem.Version}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.refreshServerList(ctx); err != nil {
+		t.Fatalf("refreshServerList after removing peer 2: %v", err)
+	}
+	eng.mu.RLock()
+	remCount := len(eng.incompatAddrs)
+	eng.mu.RUnlock()
+	if remCount != 0 {
+		t.Fatalf("expected empty incompatAddrs after removing all incompatible peers, got %d", remCount)
+	}
+	if hasWarningCode(eng.Status().Warnings, WarningIncompatibleVersion) {
+		t.Fatalf("WarningIncompatibleVersion stuck in Status().Warnings after removing all peers: %+v", eng.Status().Warnings)
 	}
 }
 

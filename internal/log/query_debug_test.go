@@ -2,6 +2,7 @@ package log
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -443,5 +444,106 @@ func TestZeroSecretLeakageAcrossAllTypesAndDestinations(t *testing.T) {
 	pRot2, err := ReadQueryLog(rotDir, QueryFilter{Cursor: pRot1.NextCursor, Limit: 10})
 	if err != nil || len(pRot2.Items) != 2 || pRot2.Items[0].Name != "second.example.com" || pRot2.Items[1].Name != "first.example.com" {
 		t.Fatalf("pRot2 = (%+v, %v)", pRot2, err)
+	}
+}
+
+func TestReadQueryLogContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	t0 := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+
+	// Write > 100 KiB across two files (rotated + active) to exercise both file and chunk/line loops.
+	makeLines := func(prefix string, base time.Time, count int) []byte {
+		var b bytes.Buffer
+		pad := strings.Repeat("p", 120)
+		for i := range count {
+			ts := base.Add(time.Duration(i) * time.Millisecond).Format(timeLayout)
+			fmt.Fprintf(&b, `{"time":%q,"level":"info","type":"query","msg":"query","server":"ns1","client":"192.0.2.1","port":53000,"transport":"udp","zone":"example.com","name":"%s%04d.example.com","qtype":"A","rcode":"NOERROR","size":64,"duration_us":10,"view":null,"pad":%q}`+"\n",
+				ts, prefix, i, pad)
+		}
+		return b.Bytes()
+	}
+	rotPath := filepath.Join(dir, "query-"+t0.Format(rotatedLayout)+".log")
+	actPath := filepath.Join(dir, "query.log")
+	if err := os.WriteFile(rotPath, makeLines("old", t0, 400), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(actPath, makeLines("new", t0.Add(time.Minute), 400), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-canceled context returns context.Canceled immediately.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ReadQueryLogContext(canceledCtx, dir, QueryFilter{Limit: 50}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled ReadQueryLogContext err = %v, want context.Canceled", err)
+	}
+
+	// 2. Expired deadline returns context.DeadlineExceeded.
+	expiredCtx, expireCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expireCancel()
+	if _, err := ReadQueryLogContext(expiredCtx, dir, QueryFilter{Limit: 50}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired ReadQueryLogContext err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// 3. Active context and nil context return the expected page matching ReadQueryLog.
+	pageActive, err := ReadQueryLogContext(context.Background(), dir, QueryFilter{Limit: 5})
+	if err != nil || len(pageActive.Items) != 5 || pageActive.Items[0].Name != "new0399.example.com" {
+		t.Fatalf("active ReadQueryLogContext = (%+v, %v)", pageActive, err)
+	}
+	//nolint:staticcheck // SA1012: explicitly verifying defensive handling of nil context
+	pageNil, err := ReadQueryLogContext(nil, dir, QueryFilter{Limit: 5})
+	if err != nil || len(pageNil.Items) != 5 || pageNil.Items[0].Name != pageActive.Items[0].Name {
+		t.Fatalf("nil-ctx ReadQueryLogContext = (%+v, %v)", pageNil, err)
+	}
+
+	// 4. Mid-scan cancellation inside readLinesReverse stops the line loop promptly and returns context.Canceled.
+	f, err := os.Open(actPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	midCtx, midCancel := context.WithCancel(context.Background())
+	seen := 0
+	err = readLinesReverse(midCtx, f, info.Size(), func(_ []byte, _ int64) bool {
+		seen++
+		if seen == 2 {
+			midCancel()
+		}
+		return true
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-scan readLinesReverse err = %v, want context.Canceled", err)
+	}
+	if seen != 2 {
+		t.Fatalf("mid-scan readLinesReverse processed %d lines after cancel, want 2", seen)
+	}
+
+	// 5. Cancellation right before the final carry line (line 0) returns context.Canceled without invoking fn on line 0.
+	singleLinePath := filepath.Join(dir, "single.log")
+	if err := os.WriteFile(singleLinePath, []byte("line0\nline1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sf, err := os.Open(singleLinePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sf.Close() }()
+	sinfo, err := sf.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	carryCtx, carryCancel := context.WithCancel(context.Background())
+	carrySeen := 0
+	err = readLinesReverse(carryCtx, sf, sinfo.Size(), func(_ []byte, _ int64) bool {
+		carrySeen++
+		carryCancel()
+		return true
+	})
+	if !errors.Is(err, context.Canceled) || carrySeen != 1 {
+		t.Fatalf("carry cancel readLinesReverse = (err=%v, seen=%d), want (context.Canceled, 1)", err, carrySeen)
 	}
 }

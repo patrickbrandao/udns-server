@@ -2,6 +2,7 @@ package log
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -194,11 +195,20 @@ func decodeQueryCursor(s string) (queryCursor, bool, error) {
 // supporting optional zone filtering and opaque reverse pagination.
 // Symbolic links are never followed. Returns ErrQueryLogUnavailable if dir is empty.
 func ReadQueryLog(dir string, filter QueryFilter) (QueryPage, error) {
+	return ReadQueryLogContext(context.Background(), dir, filter)
+}
+
+// ReadQueryLogContext is like ReadQueryLog but stops promptly when ctx is canceled or its
+// deadline expires, returning ctx.Err().
+func ReadQueryLogContext(ctx context.Context, dir string, filter QueryFilter) (QueryPage, error) {
 	if dir == "" {
 		return QueryPage{}, ErrQueryLogUnavailable
 	}
 	if filter.Limit < 0 {
 		return QueryPage{}, ErrInvalidLimit
+	}
+	if err := contextErr(ctx); err != nil {
+		return QueryPage{}, err
 	}
 	limit := filter.Limit
 	if limit == 0 {
@@ -225,6 +235,9 @@ func ReadQueryLog(dir string, filter QueryFilter) (QueryPage, error) {
 	activeMatched := false
 
 	for _, qf := range files {
+		if err := contextErr(ctx); err != nil {
+			return QueryPage{}, err
+		}
 		fileStartNS := qf.start.UTC().UnixNano()
 		var endOffset int64 = -1 // read full file
 		if hasCursor {
@@ -271,7 +284,7 @@ func ReadQueryLog(dir string, filter QueryFilter) (QueryPage, error) {
 			continue
 		}
 
-		readErr := readLinesReverse(f, endOffset, func(line []byte, lineStart int64) bool {
+		readErr := readLinesReverse(ctx, f, endOffset, func(line []byte, lineStart int64) bool {
 			entry, ok := parseQueryLogLine(line)
 			if !ok {
 				return true
@@ -403,15 +416,26 @@ func parseRotatedNameWithSuffix(name string) (string, time.Time, int, bool) {
 	return "", time.Time{}, 0, false
 }
 
+func contextErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
 // readLinesReverse scans lines in [0, endOffset) from the end of f toward byte 0,
-// invoking fn(line, lineStartOffset) for each non-empty line until fn returns false or byte 0 is reached.
-func readLinesReverse(f *os.File, endOffset int64, fn func(line []byte, lineStart int64) bool) error {
+// invoking fn(line, lineStartOffset) for each non-empty line until fn returns false,
+// ctx is canceled, or byte 0 is reached.
+func readLinesReverse(ctx context.Context, f *os.File, endOffset int64, fn func(line []byte, lineStart int64) bool) error {
 	const maxLineBuf = MaxRecordSize + 4096
 	buf := make([]byte, queryReadChunkSize)
 	pos := endOffset
 	var carry []byte
 
 	for pos > 0 {
+		if err := contextErr(ctx); err != nil {
+			return err
+		}
 		chunk := min(int64(len(buf)), pos)
 		pos -= chunk
 		if _, err := f.ReadAt(buf[:chunk], pos); err != nil && !errors.Is(err, io.EOF) {
@@ -427,6 +451,9 @@ func readLinesReverse(f *os.File, endOffset int64, fn func(line []byte, lineStar
 		for i := len(data) - 1; i >= 0; i-- {
 			if data[i] != '\n' {
 				continue
+			}
+			if err := contextErr(ctx); err != nil {
+				return err
 			}
 			line := trimCR(data[i+1 : lineEnd])
 			if len(line) > 0 {
@@ -446,6 +473,9 @@ func readLinesReverse(f *os.File, endOffset int64, fn func(line []byte, lineStar
 		}
 	}
 	if len(carry) > 0 {
+		if err := contextErr(ctx); err != nil {
+			return err
+		}
 		line := trimCR(carry)
 		if len(line) > 0 {
 			fn(line, 0)
