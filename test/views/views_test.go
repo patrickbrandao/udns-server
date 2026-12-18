@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -713,6 +715,29 @@ func TestScanSecretsSubcommandAndMultiDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dataRoot, "master.key"), masterKey, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	masterKeysDir := filepath.Join(dir, "master-keys")
+	if err := os.MkdirAll(masterKeysDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mainMasterRaw := bytes.Repeat([]byte{0x1a, 0x2b}, 16)
+	mainMasterHex := hex.EncodeToString(mainMasterRaw)
+	mainMasterB64 := base64.StdEncoding.EncodeToString(mainMasterRaw)
+	mainMasterFile := filepath.Join(masterKeysDir, "main.key")
+	if err := os.WriteFile(mainMasterFile, []byte(mainMasterHex+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sync1MasterRaw := bytes.Repeat([]byte{0x3c, 0x4d}, 16)
+	sync1MasterHex := hex.EncodeToString(sync1MasterRaw)
+	sync1MasterFile := filepath.Join(masterKeysDir, "sync1.key")
+	if err := os.WriteFile(sync1MasterFile, []byte(sync1MasterHex+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	benchMasterRaw := bytes.Repeat([]byte{0x5e, 0x6f}, 16)
+	benchMasterHex := hex.EncodeToString(benchMasterRaw)
+	benchMasterFile := filepath.Join(masterKeysDir, "bench.key")
+	if err := os.WriteFile(benchMasterFile, benchMasterRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dataLogsDir, "query.log"), []byte(`{"name":"www.nsec3.views.test","view":"v1-net"}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -723,6 +748,7 @@ func TestScanSecretsSubcommandAndMultiDir(t *testing.T) {
 	}
 
 	adminPass := "ViewsMainBoot-" + strings.Repeat("1", 8)
+	mainBoot := "ViewsMainBootEnv-" + strings.Repeat("9", 8)
 	groupSecret := strings.Repeat("a", 64)
 	mainPerm := "ViewsMainPerm-" + strings.Repeat("2", 8)
 	syncSecret := strings.Repeat("b", 64)
@@ -743,6 +769,7 @@ func TestScanSecretsSubcommandAndMultiDir(t *testing.T) {
 	t.Setenv("UDNS_ADMIN_PASSWORD", adminPass)
 	t.Setenv("UDNS_SYNC_GROUP_SECRET", groupSecret)
 	t.Setenv("UDNS_BACKUP_KEY", "")
+	t.Setenv("VIEWS_SECRET_MAIN_BOOT", mainBoot)
 	t.Setenv("VIEWS_SECRET_MAIN_PERM", mainPerm)
 	t.Setenv("VIEWS_SECRET_SYNC_SECRET", syncSecret)
 	t.Setenv("VIEWS_SECRET_SYNC_PERM", syncPerm)
@@ -756,6 +783,9 @@ func TestScanSecretsSubcommandAndMultiDir(t *testing.T) {
 		"-meta", metaPath,
 		"-secret", "bench_pass=" + benchPass,
 		"-secret", "optional_empty=",
+		"-secret-file", "master_key_main=" + mainMasterFile,
+		"-secret-file", "master_key_sync1=" + sync1MasterFile,
+		"-secret-file", "master_key_bench=" + benchMasterFile,
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -775,6 +805,7 @@ func TestScanSecretsSubcommandAndMultiDir(t *testing.T) {
 		raw     string
 	}{
 		{"admin_password", dockerLogsDir, "main.log", "boot auth=" + adminPass, adminPass},
+		{"main_boot", dataLogsDir, "query.log", `{"name":"www","detail":"` + mainBoot + `"}`, mainBoot},
 		{"group_secret", dockerLogsDir, "sync1.log", "sync key=" + strings.ToUpper(groupSecret), groupSecret},
 		{"main_perm", dataLogsDir, "query.log", `{"name":"www","detail":"` + mainPerm + `"}`, mainPerm},
 		{"sync_secret", dockerLogsDir, "sync1.log", "peer secret=" + syncSecret, syncSecret},
@@ -784,6 +815,10 @@ func TestScanSecretsSubcommandAndMultiDir(t *testing.T) {
 		{"v010_admin_token", dockerLogsDir, "upgrade.log", "token=" + v010Canary, v010Canary},
 		{"pem_private_key", dockerLogsDir, "bench.log", "-----BEGIN EC PRIVATE KEY-----", "PRIVATE KEY"},
 		{"master_key", dataLogsDir, "service.log", fmt.Sprintf("mk=%x", masterKey), fmt.Sprintf("%x", masterKey)},
+		{"master_key_main", dockerLogsDir, "main.log", "master_key=" + mainMasterHex, mainMasterHex},
+		{"master_key_sync1", dockerLogsDir, "sync1.log", "mk=" + strings.ToUpper(sync1MasterHex), sync1MasterHex},
+		{"master_key_main_base64", dockerLogsDir, "main.log", "mk_b64=" + mainMasterB64, mainMasterB64},
+		{"master_key_bench_hex", dockerLogsDir, "bench.log", "mk_bin=" + benchMasterHex, benchMasterHex},
 	}
 	for _, tc := range leakCases {
 		t.Run("leak_"+tc.label, func(t *testing.T) {
@@ -830,7 +865,16 @@ func TestScanSecretsSubcommandAndMultiDir(t *testing.T) {
 		t.Error("expected check-qlog to detect VIEWS_SECRET_MAIN_PERM leak")
 	}
 
-	// Error paths: missing -dir, malformed -secret, missing -meta, stringListFlag.String().
+	shortSecretFile := filepath.Join(masterKeysDir, "short.key")
+	if err := os.WriteFile(shortSecretFile, []byte("tiny"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blankSecretFile := filepath.Join(masterKeysDir, "blank.key")
+	if err := os.WriteFile(blankSecretFile, []byte("            \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Error paths: missing -dir, malformed -secret / -secret-file, missing -meta, stringListFlag.String().
 	var list stringListFlag
 	_ = list.Set("a")
 	_ = list.Set("b")
@@ -841,11 +885,20 @@ func TestScanSecretsSubcommandAndMultiDir(t *testing.T) {
 		{"scan-secrets"},
 		{"scan-secrets", "-dir", dockerLogsDir, "-secret", "missing-equals"},
 		{"scan-secrets", "-dir", dockerLogsDir, "-secret", "=no-label"},
+		{"scan-secrets", "-dir", dockerLogsDir, "-secret-file", "missing-equals"},
+		{"scan-secrets", "-dir", dockerLogsDir, "-secret-file", "=no-label"},
+		{"scan-secrets", "-dir", dockerLogsDir, "-secret-file", "no-path="},
+		{"scan-secrets", "-dir", dockerLogsDir, "-secret-file", "missing=" + filepath.Join(masterKeysDir, "does-not-exist.key")},
+		{"scan-secrets", "-dir", dockerLogsDir, "-secret-file", "short=" + shortSecretFile},
+		{"scan-secrets", "-dir", dockerLogsDir, "-secret-file", "blank=" + blankSecretFile},
 		{"scan-secrets", "-dir", dockerLogsDir, "-meta", filepath.Join(dir, "does-not-exist.json")},
 		{"check-qlog", "-file", filepath.Join(dataLogsDir, "query.log"), "-views", "v1-net", "-secret", "bad"},
 	} {
-		if err := run(t.Context(), args, &stdout, &stderr); err == nil {
+		err := run(t.Context(), args, &stdout, &stderr)
+		if err == nil {
 			t.Errorf("expected error for args %v", args)
+		} else if strings.Contains(err.Error(), "tiny") {
+			t.Errorf("error message leaked short secret file content: %v", err)
 		}
 	}
 }

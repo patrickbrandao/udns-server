@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -121,7 +124,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err := checkQueryLogViews(*path, want, true); err != nil {
 			return err
 		}
-		secrets, err := collectSecrets(os.Environ(), secretFlags, "")
+		secrets, err := collectSecrets(os.Environ(), secretFlags, nil, "")
 		if err != nil {
 			return err
 		}
@@ -250,13 +253,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		fs.SetOutput(stderr)
 		var dirs stringListFlag
 		var secretFlags stringListFlag
+		var secretFileFlags stringListFlag
 		fs.Var(&dirs, "dir", "repeatable log directory to scan")
 		fs.Var(&secretFlags, "secret", "repeatable label=value secret to scan for leaks")
+		fs.Var(&secretFileFlags, "secret-file", "repeatable label=/path/to/file secret file to scan for leaks")
 		meta := fs.String("meta", "", "optional v010 metadata JSON path containing admin_token")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
-		secrets, err := collectSecrets(os.Environ(), secretFlags, *meta)
+		secrets, err := collectSecrets(os.Environ(), secretFlags, secretFileFlags, *meta)
 		if err != nil {
 			return err
 		}
@@ -280,8 +285,8 @@ func (s *stringListFlag) Set(v string) error {
 }
 
 // collectSecrets gathers non-empty secrets from standard UDNS_* / VIEWS_SECRET_* environment variables,
-// repeatable label=value flag entries, and optional upgrade metadata JSON.
-func collectSecrets(env []string, flagPairs []string, metaPath string) (map[string]string, error) {
+// repeatable label=value flag entries, repeatable label=/path/to/file entries, and optional upgrade metadata JSON.
+func collectSecrets(env []string, flagPairs []string, filePairs []string, metaPath string) (map[string]string, error) {
 	secrets := make(map[string]string)
 	for _, entry := range env {
 		key, val, ok := strings.Cut(entry, "=")
@@ -312,6 +317,17 @@ func collectSecrets(env []string, flagPairs []string, metaPath string) (map[stri
 			secrets[label] = val
 		}
 	}
+	for _, pair := range filePairs {
+		label, path, ok := strings.Cut(pair, "=")
+		label = strings.TrimSpace(label)
+		path = strings.TrimSpace(path)
+		if !ok || label == "" || path == "" {
+			return nil, fmt.Errorf("invalid -secret-file %q: want label=/path/to/file", pair)
+		}
+		if err := addSecretFile(secrets, label, path); err != nil {
+			return nil, err
+		}
+	}
 	if metaPath != "" {
 		meta, err := loadUpgradeMeta(metaPath)
 		if err != nil {
@@ -322,6 +338,29 @@ func collectSecrets(env []string, flagPairs []string, metaPath string) (map[stri
 		}
 	}
 	return secrets, nil
+}
+
+// addSecretFile reads a secret file (such as master.key) and registers its literal and encoded
+// representations under label without ever echoing the secret contents on error.
+func addSecretFile(secrets map[string]string, label, path string) error {
+	raw, err := os.ReadFile(path) //nolint:gosec // G304: explicit path passed via CLI flag
+	if err != nil {
+		return fmt.Errorf("read -secret-file %s (%s): %w", label, path, err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if len(raw) < 8 || len(bytes.TrimSpace(raw)) == 0 {
+		return fmt.Errorf("secret file %s (%s) is too short (%d bytes)", label, path, len(raw))
+	}
+	if len(trimmed) >= 8 {
+		secrets[label] = trimmed
+	}
+	if decoded, err := hex.DecodeString(trimmed); err == nil && len(decoded) >= 16 {
+		secrets[label+"_base64"] = base64.StdEncoding.EncodeToString(decoded)
+	} else {
+		secrets[label+"_hex"] = hex.EncodeToString(raw)
+		secrets[label+"_base64"] = base64.StdEncoding.EncodeToString(raw)
+	}
+	return nil
 }
 
 // scanSecretDirs scans every directory in dirs for any leaked secret, PEM private key, or master.key.

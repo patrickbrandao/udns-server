@@ -15,6 +15,16 @@ edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 | Encrypted backup generation at reference scale | Meets all DNS goals, ≤ 256 MiB | `specs/015` |
 | Split-horizon views (5 views/zone + GeoIP MMDB) | ≥ 10,000 DNS queries/s, ≤ 5 ms | `specs/017` RNF-01 |
 
+## Version `0.3.2` post-F7 verification (`3af9b74` / `7c97c26`)
+
+Post-F7 audit Round 2 verification on `v0.3.2` (Apple M4 Pro, macOS `Darwin 27.2.0 arm64`, Docker Engine
+`linux/aarch64`, Go `go1.27.5`, idle host, `2026-12-18`):
+
+| Verification | Commit | Workload | Measured result (`v0.3.2`) |
+|---|---|---|---|
+| Full `make check-full` | `3af9b74` | All `39/39` steps (unit/integration, browser, containers, `compare`, `validate`, `crash`, `roles`, `load`, `sync`, `acme`, `backup`, `mcp`, `retention`, `mvp`, `views`, `dot-doh`, and `21/21` `fuzz` targets) | `39/39` steps passed in `42m24s` (`0` failures); `21/21` fuzz targets passed with `0` failures and `7,044` corpus entries |
+| Follow-up `make check` | `49a337c` / `7c97c26` | Full `make check` suite after `TestServeOpenFailures` stabilization and `v0.3.2` release preparation | All steps passed (`0` failures) |
+
 ## Version `0.3.1` post-F7 verification (`b3dd8f8`)
 
 Post-F7 audit Round 1 verification on `v0.3.1` (`b3dd8f8`, Apple M4 Pro, macOS `Darwin 27.2.0 arm64`, Docker Engine
