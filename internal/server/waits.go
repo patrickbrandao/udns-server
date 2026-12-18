@@ -85,6 +85,7 @@ func waitsForZone(d *store.DNSSEC) bool {
 // dsWaitTotal returns how long wait_ds_ttl lasts for a key whose DS was confirmed removed.
 // During disabling, resolvers may still hold DNSKEY records for the SOA TTL (current or remembered).
 func (s *Signer) dsWaitTotal(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, served *dns.Zone) time.Duration {
+	zone = defaultZoneKey(zone)
 	fact := k.DS
 	if d != nil && d.State == store.DNSSECDisabling {
 		_, remSOA := s.store.RememberedTTL(zone)
@@ -97,14 +98,35 @@ func (s *Signer) dsWaitTotal(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey
 	return fact.Lasts()
 }
 
-// waitsOf returns what a zone waits for.
+// allViewsSignWith reports whether the default zone z and every active named view of the same zone
+// in all are currently signed with key k.
+func allViewsSignWith(all []store.SecureZone, z *store.SecureZone, k *store.DNSSECKey) bool {
+	if !signsWith(z.Served, k) {
+		return false
+	}
+	for i := range all {
+		v := &all[i]
+		if v.Key.View != "" && v.Key.Zone.Equal(z.Key.Zone) && !signsWith(v.Served, k) {
+			return false
+		}
+	}
+	return true
+}
+
+// waitsOf returns what a default-view zone waits for.
 //
 // For the DS of a key, the time counts from when this server knew that its removal was confirmed. For what the zone
-// answered before its new key, it counts while the answers have it: a zone that takes long to sign goes on without it
-// after the request.
-func (s *Signer) waitsOf(z *store.SecureZone) map[string]wait {
+// answered before its new key, it counts while the answers (including all active named views) have it: a zone that
+// takes long to sign goes on without it after the request.
+func (s *Signer) waitsOf(z *store.SecureZone, all []store.SecureZone) map[string]wait {
 	waits := map[string]wait{}
 	remZone, _ := s.store.RememberedTTL(z.Key)
+	for i := range all {
+		if all[i].Key.View != "" && all[i].Key.Zone.Equal(z.Key.Zone) {
+			vz, _ := s.store.RememberedTTL(all[i].Key)
+			remZone = max(remZone, vz)
+		}
+	}
 	spareTotal := max(spareKept, spareSignDuration(&z.DNSSEC))
 	for i := range z.DNSSEC.Keys {
 		k := &z.DNSSEC.Keys[i]
@@ -117,7 +139,7 @@ func (s *Signer) waitsOf(z *store.SecureZone) map[string]wait {
 	}
 	if waitsForZone(&z.DNSSEC) {
 		k := &z.DNSSEC.Keys[0]
-		w := wait{total: duration(k.ZoneTTL), counting: signsWith(z.Served, k)}
+		w := wait{total: duration(k.ZoneTTL), counting: allViewsSignWith(all, z, k)}
 		if remZone > w.total {
 			w.total = remZone
 		}
@@ -156,13 +178,15 @@ func (s *Signer) notice(z *store.ZoneToSign, served *dns.Zone) {
 	for i := range served.NumSets() {
 		ttl = max(ttl, served.Set(i).TTL)
 	}
+	def := defaultZoneKey(z.Key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.uncovered[z.Key] = max(s.uncovered[z.Key], duration(ttl))
+	s.uncovered[def] = max(s.uncovered[def], duration(ttl))
 }
 
 // waitProgress returns how long this server has waited for something and the largest known total for it.
 func (s *Signer) waitProgress(zone store.Key, id string) (elapsed, total time.Duration) {
+	zone = defaultZoneKey(zone)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	w := s.waits[waitKey{zone, id}]
@@ -180,6 +204,7 @@ func (s *Signer) waited(zone store.Key, id string) time.Duration {
 
 // isShown reports whether this server has already shown the DS of k.
 func (s *Signer) isShown(zone store.Key, k *store.DNSSECKey) bool {
+	zone = defaultZoneKey(zone)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.shown[waitKey{zone, k.ID}]
@@ -187,6 +212,7 @@ func (s *Signer) isShown(zone store.Key, k *store.DNSSECKey) bool {
 
 // markShown records in the database and in memory that the DS of k has been shown.
 func (s *Signer) markShown(zone store.Key, k *store.DNSSECKey) error {
+	zone = defaultZoneKey(zone)
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 	key := waitKey{zone, k.ID}
@@ -236,15 +262,24 @@ func (s *Signer) tend(ctx context.Context) {
 	if changed || going && s.tuning.running()-time.Duration(s.saved.Load()) >= saveWaits {
 		s.save(ctx)
 	}
+	var finishedZone dns.Name
 	for i := range zones {
 		z := &zones[i]
-		if ok, del := s.finishable(z); ok {
-			s.finish(ctx, z, del)
+		if z.Key.View == "" {
+			if ok, del := s.finishable(z, zones); ok {
+				if s.finish(ctx, z, del) {
+					finishedZone = z.Key.Zone
+				}
+				continue
+			}
+		} else if finishedZone.Len() > 0 && z.Key.Zone.Equal(finishedZone) {
+			// ChangeDNSSEC on the default zone already re-signed all views of this zone.
 			continue
 		}
-		// A spare key that has signed for long enough.
+		// A spare key that has signed for long enough (resign both default zone and named views).
+		def := defaultZoneKey(z.Key)
 		for j := range z.DNSSEC.Keys {
-			if k := &z.DNSSEC.Keys[j]; k.Role == store.KeySpare && z.NotSigned == nil && signsWith(z.Served, k) && !s.spareSigns(z.Key, &z.DNSSEC, k) {
+			if k := &z.DNSSEC.Keys[j]; k.Role == store.KeySpare && z.NotSigned == nil && signsWith(z.Served, k) && !s.spareSigns(def, &z.DNSSEC, k) {
 				s.resign(ctx, z.Key)
 				break
 			}
@@ -258,7 +293,10 @@ func (s *Signer) count(zones []store.SecureZone) (changed, going bool) {
 	now := s.tuning.running()
 	zoneWaits := make([]map[string]wait, len(zones))
 	for i := range zones {
-		zoneWaits[i] = s.waitsOf(&zones[i])
+		if zones[i].Key.View != "" {
+			continue
+		}
+		zoneWaits[i] = s.waitsOf(&zones[i], zones)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -268,6 +306,9 @@ func (s *Signer) count(zones []store.SecureZone) (changed, going bool) {
 	liveShown := map[waitKey]bool{}
 	for i := range zones {
 		z := &zones[i]
+		if z.Key.View != "" {
+			continue
+		}
 		for j := range z.DNSSEC.Keys {
 			sk := waitKey{z.Key, z.DNSSEC.Keys[j].ID}
 			if s.shown[sk] {
@@ -293,7 +334,7 @@ func (s *Signer) count(zones []store.SecureZone) (changed, going bool) {
 	}
 	// Keep any key marked shown concurrently after zones was snapshotted, as long as it still exists in the store.
 	for sk := range s.shown {
-		if liveShown[sk] {
+		if liveShown[sk] || sk.zone.View != "" {
 			continue
 		}
 		if cur, err := s.store.SecureZone(sk.zone); err == nil && slices.ContainsFunc(cur.DNSSEC.Keys, func(k store.DNSSECKey) bool { return k.ID == sk.id }) {
@@ -351,7 +392,7 @@ func (s *Signer) fail(zone store.Key, text string, err error) {
 	s.mu.Unlock()
 	fields := []log.Field{log.Err(err)}
 	if zone.Kind != "" {
-		fields = []log.Field{log.String("zone", zone.Zone.String()), log.Err(err)}
+		fields = zoneLogFields(zone, log.Err(err))
 	}
 	s.log.Log(log.TypeService, log.LevelError, text, fields...)
 }
@@ -362,7 +403,7 @@ func (s *Signer) spareSigns(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey)
 	if d != nil && d.State == store.DNSSECAwaitingDS {
 		return true
 	}
-	return s.waited(zone, spareWait(k)) < spareSignDuration(d)
+	return s.waited(defaultZoneKey(zone), spareWait(k)) < spareSignDuration(d)
 }
 
 // leftAt returns for how long a step of the administrator still has to wait at monotonic instant run,
@@ -370,7 +411,7 @@ func (s *Signer) spareSigns(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey)
 func (s *Signer) leftAt(z *store.SecureZone, run time.Duration) (left time.Duration, counting bool) {
 	if waitsForZone(&z.DNSSEC) {
 		k := &z.DNSSEC.Keys[0]
-		w := s.waitsOf(z)[keyWait(k)]
+		w := s.waitsOf(z, s.store.SecureZones())[keyWait(k)]
 		s.mu.Lock()
 		known := s.waits[waitKey{z.Key, keyWait(k)}]
 		extra := max(0, run-s.counted)
@@ -398,7 +439,7 @@ func (s *Signer) leftAt(z *store.SecureZone, run time.Duration) (left time.Durat
 // monotonic instant run or, below zero, since when none does.
 func (s *Signer) leftOfDSAt(z *store.SecureZone, run time.Duration) time.Duration {
 	left := time.Duration(math.MinInt64)
-	waits := s.waitsOf(z)
+	waits := s.waitsOf(z, nil)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	extra := max(0, run-s.counted)
@@ -438,7 +479,7 @@ func removedKeys(d *store.DNSSEC) (keys []*store.DNSSECKey) {
 
 // ended reports whether store.FinishDNSSEC may run: see finishable.
 func (s *Signer) ended(z *store.SecureZone) bool {
-	ok, _ := s.finishable(z)
+	ok, _ := s.finishable(z, s.store.SecureZones())
 	return ok
 }
 
@@ -446,7 +487,10 @@ func (s *Signer) ended(z *store.SecureZone) bool {
 // when making room at MaxDNSSECKeys (nil deletes all eligible keys as usual). It deletes keys,
 // and nothing brings them back, so what it needs is checked again each time: that the answers are
 // signed with the key that stays, and that this server knows all that the others did while it waited.
-func (s *Signer) finishable(z *store.SecureZone) (ok bool, deleteKeys []string) {
+func (s *Signer) finishable(z *store.SecureZone, all []store.SecureZone) (ok bool, deleteKeys []string) {
+	if z.Key.View != "" {
+		return false, nil
+	}
 	d := &z.DNSSEC
 	if !d.Allows(store.FinishDNSSEC) {
 		return false, nil
@@ -454,7 +498,7 @@ func (s *Signer) finishable(z *store.SecureZone) (ok bool, deleteKeys []string) 
 	since := time.Duration(math.MaxInt64) // since the last wait ended
 	if d.Step == store.StepWaitDS {
 		since = -s.leftOfDSAt(z, s.tuning.running())
-		if d.State != store.DNSSECDisabling && !signsWith(z.Served, &d.Keys[0]) {
+		if d.State != store.DNSSECDisabling && !allViewsSignWith(all, z, &d.Keys[0]) {
 			return false, nil
 		}
 		return since >= 0 && (s.group == nil || s.group.Received(since)), nil
@@ -468,7 +512,7 @@ func (s *Signer) finishable(z *store.SecureZone) (ok bool, deleteKeys []string) 
 	}
 	// At the key limit on a standalone server, drop spare keys whose DS was never shown so
 	// roll-key is not blocked for 30 days by canceled rolls that never exposed a DS.
-	if len(d.Keys) >= store.MaxDNSSECKeys && s.group == nil && signsWith(z.Served, &d.Keys[0]) {
+	if len(d.Keys) >= store.MaxDNSSECKeys && s.group == nil && allViewsSignWith(all, z, &d.Keys[0]) {
 		for i := range d.Keys[1:] {
 			if k := &d.Keys[i+1]; k.Role == store.KeySpare && !s.isShown(z.Key, k) {
 				deleteKeys = append(deleteKeys, k.ID)
@@ -481,17 +525,17 @@ func (s *Signer) finishable(z *store.SecureZone) (ok bool, deleteKeys []string) 
 	return false, nil
 }
 
-// finish takes the step that nobody has to ask for.
-func (s *Signer) finish(ctx context.Context, z *store.SecureZone, deleteKeys []string) {
+// finish takes the step that nobody has to ask for and reports whether it succeeded.
+func (s *Signer) finish(ctx context.Context, z *store.SecureZone, deleteKeys []string) bool {
 	d := &z.DNSSEC
 	_, err := s.store.ChangeDNSSEC(ctx, store.DNSSECChange{Source: store.SourceServer, Zone: z.Key, Base: d.Version, Action: store.FinishDNSSEC, DeleteKeys: deleteKeys})
 	var conflict *store.ConflictError
 	if errors.As(err, &conflict) || errors.Is(err, store.ErrNotFound) || ctx.Err() != nil {
-		return // something changed a moment ago: the next call sees it
+		return false // something changed a moment ago: the next call sees it
 	}
 	s.fail(z.Key, "cannot end a step of DNSSEC", err)
 	if err != nil {
-		return
+		return false
 	}
 	text := "the DNSSEC keys that were of no use were deleted"
 	switch d.State {
@@ -501,6 +545,7 @@ func (s *Signer) finish(ctx context.Context, z *store.SecureZone, deleteKeys []s
 		text = "the change of a DNSSEC key ended"
 	}
 	s.log.Log(log.TypeService, log.LevelInfo, text, log.String("zone", z.Key.Zone.String()))
+	return true
 }
 
 // resign signs a zone again. When it cannot be, Store.NotSigned has the reason, and report tells it.

@@ -162,6 +162,9 @@ func (t *tally) add(typ dns.Type, rcode dns.RCode, took time.Duration) {
 func (l *Listener) Stats() Stats {
 	s := l.conns.stats()
 	s.AnswersTruncated, s.AnswersDropped = l.limiter.truncated.Load(), l.limiter.dropped.Load()
+	if l.dotLimiter != nil {
+		s.AnswersDropped += l.dotLimiter.dropped.Load()
+	}
 	collectTallies(l.tallies, &s)
 	return s
 }

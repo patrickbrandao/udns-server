@@ -109,6 +109,7 @@ type Listener struct {
 	log          Logger
 	tuning       tuning
 	limiter      *limiter
+	dotLimiter   *limiter
 	conns        *connTable
 	jobs         chan job
 	updates      chan updateJob
@@ -147,7 +148,10 @@ func prepareDoTConfig(src *tls.Config) (*tls.Config, error) {
 		cfg.MinVersion = tls.VersionTLS12
 	}
 	if cfg.MaxVersion != 0 && cfg.MaxVersion < cfg.MinVersion {
-		return nil, errors.New("DoT TLS MaxVersion is below TLS 1.2")
+		if cfg.MaxVersion < tls.VersionTLS12 {
+			return nil, errors.New("DoT TLS MaxVersion is below TLS 1.2")
+		}
+		return nil, errors.New("DoT TLS MaxVersion is below MinVersion")
 	}
 	if !slices.Contains(cfg.NextProtos, "dot") {
 		cfg.NextProtos = append([]string{"dot"}, cfg.NextProtos...)
@@ -172,15 +176,20 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	if t.updateQueue <= 0 {
 		t.updateQueue = updateQueue
 	}
+	var dotLim *limiter
+	if o.DoTAddress != "" {
+		dotLim = newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now)
+	}
 	l := &Listener{
 		handler: o.Handler, log: o.Logger, tuning: t,
-		limiter:   newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
-		conns:     newConnTable(t),
-		jobs:      make(chan job),
-		updates:   make(chan updateJob, t.updateQueue),
-		tlsConfig: tlsCfg,
-		closing:   make(chan struct{}),
-		done:      make(chan struct{}),
+		limiter:    newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
+		dotLimiter: dotLim,
+		conns:      newConnTable(t),
+		jobs:       make(chan job),
+		updates:    make(chan updateJob, t.updateQueue),
+		tlsConfig:  tlsCfg,
+		closing:    make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	if o.Address != "" {
 		if err := l.open(ctx, o.Address); err != nil {
@@ -597,7 +606,7 @@ func (l *Listener) workUpdates(tcpTally, dotTally, udpTally *tally) {
 				if dotTally != nil {
 					t = dotTally
 				}
-				if reply.Message != nil && !l.limiter.allow(u.tcp.conn.source, &reply) {
+				if reply.Message != nil && !l.dotLimiter.allow(u.tcp.conn.source, &reply) {
 					reply = Reply{}
 				}
 			}

@@ -354,8 +354,9 @@ func TestDoTCertificateRotationKeepsActiveConnections(t *testing.T) {
 func TestDoTRejectsOldTLSAndPlaintext(t *testing.T) {
 	cert := testSelfSignedCert(t, "strict.example")
 	var failCert atomic.Bool
+	// Intentionally omit MinVersion and NextProtos to verify prepareDoTConfig enforces TLS 1.2+
+	// automatically without mutating the caller's tls.Config.
 	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if failCert.Load() {
 				return nil, errors.New("certificate temporarily unavailable")
@@ -364,6 +365,9 @@ func TestDoTRejectsOldTLSAndPlaintext(t *testing.T) {
 		},
 	}
 	l := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: tlsCfg}, testTuning())
+	if tlsCfg.MinVersion != 0 || len(tlsCfg.NextProtos) != 0 {
+		t.Fatalf("Listen mutated caller TLSConfig: MinVersion=%#x NextProtos=%v", tlsCfg.MinVersion, tlsCfg.NextProtos)
+	}
 	addr := l.DoTAddrs()[0]
 
 	// TLS 1.1 client must be rejected.
@@ -515,7 +519,8 @@ func TestDoTConnectionLimitsAndSharedTable(t *testing.T) {
 		tun := testTuning()
 		tun.conns = 2
 		tun.perSource = 5
-		l := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert)}, tun)
+		logOut := &logs{}
+		l := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert), Logger: logOut}, tun)
 
 		c1 := dialDoT(t, l.DoTAddrs()[0], nil)
 		c2 := dialDoT(t, l.DoTAddrs()[0], nil)
@@ -533,6 +538,18 @@ func TestDoTConnectionLimitsAndSharedTable(t *testing.T) {
 		}
 		if s := l.Stats(); s.ConnectionsEvicted < 1 {
 			t.Errorf("ConnectionsEvicted = %d, want >= 1", s.ConnectionsEvicted)
+		}
+		logOut.mu.Lock()
+		loggedEvict := false
+		for _, line := range logOut.lines {
+			if strings.Contains(line, "warn too many TCP/DoT connections") {
+				loggedEvict = true
+				break
+			}
+		}
+		logOut.mu.Unlock()
+		if !loggedEvict {
+			t.Errorf("expected TCP/DoT eviction log, got %v", logOut.lines)
 		}
 	})
 }
@@ -613,6 +630,74 @@ func TestDoTRateLimitAndUpdate(t *testing.T) {
 		}
 	})
 
+	t.Run("dedicated DoT limiter isolated from UDP flood", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			Address:          "127.0.0.1:0",
+			DoTAddress:       "127.0.0.1:0",
+			TLSConfig:        testDoTTLSConfig(&cert),
+			RateLimit:        3,
+			RateLimitNetwork: 5,
+		}, tun)
+		q := ask("www.example", dns.TypeA).pack(t)
+
+		// Exhaust UDP per-answer and per-network limits from 127.0.0.1 (including drops).
+		udp := dial(t, l, "udp")
+		for i := range 3 {
+			rep := udp.ask(withID(q, i+1))
+			if rep[2]&0x02 != 0 {
+				t.Fatalf("UDP query %d unexpectedly truncated", i+1)
+			}
+		}
+		// 4th UDP gets TC, 5th UDP gets dropped.
+		if rep4 := udp.ask(withID(q, 4)); rep4[2]&0x02 == 0 {
+			t.Fatalf("expected 4th UDP query to be truncated (TC)")
+		}
+		must(t, udp.SetWriteDeadline(time.Now().Add(patience)))
+		_, err := udp.Write(withID(q, 5))
+		must(t, err)
+		eventually(t, "UDP drop counted", func() bool { return l.Stats().AnswersDropped >= 1 })
+		udpDrops := l.Stats().AnswersDropped
+
+		// Even while UDP from 127.0.0.1 is fully saturated, DoT from the same IP has its own budget.
+		c := dialDoT(t, l.DoTAddrs()[0], nil)
+		for i := range 3 {
+			if got := show(t, dotAsk(t, c, withID(q, 100+i))); !strings.HasPrefix(got, "NOERROR AA") {
+				t.Fatalf("DoT query %d after UDP flood: %s", i+1, got)
+			}
+		}
+		// 4th identical DoT query exceeds DoT's own RateLimit=3 and adds to Listener.Stats().AnswersDropped.
+		dotSend(t, c, withID(q, 104))
+		if _, err := c.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected 4th DoT query to be dropped by dotLimiter")
+		}
+		eventually(t, "DoT drop summed into Stats.AnswersDropped", func() bool {
+			return l.Stats().AnswersDropped >= udpDrops+1
+		})
+
+		// Advance clock past window, saturate DoT first, and verify UDP is unaffected.
+		clock.add(2 * time.Second)
+		c2 := dialDoT(t, l.DoTAddrs()[0], nil)
+		for i := range 3 {
+			if got := show(t, dotAsk(t, c2, withID(q, 200+i))); !strings.HasPrefix(got, "NOERROR AA") {
+				t.Fatalf("DoT query %d after window reset: %s", i+1, got)
+			}
+		}
+		dotSend(t, c2, withID(q, 204))
+		if _, err := c2.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected DoT query after saturation to be dropped")
+		}
+		// UDP from same IP must still get full non-truncated answers.
+		for i := range 3 {
+			rep := udp.ask(withID(q, 300+i))
+			if rep[2]&0x02 != 0 || !strings.HasPrefix(show(t, rep), "NOERROR AA") {
+				t.Fatalf("UDP query %d affected by DoT saturation: %s", i+1, show(t, rep))
+			}
+		}
+	})
+
 	t.Run("DNS UPDATE over DoT", func(t *testing.T) {
 		l := startAt(t, Options{DoTAddress: "127.0.0.1:0", TLSConfig: testDoTTLSConfig(&cert)}, testTuning())
 		c := dialDoT(t, l.DoTAddrs()[0], nil)
@@ -689,7 +774,17 @@ func TestDoTConfigAndOpenErrors(t *testing.T) {
 			},
 			Handler: r.Respond,
 			Logger:  &logs{},
-		}, "MaxVersion"},
+		}, "below TLS 1.2"},
+		{"MaxVersion below MinVersion", Options{
+			DoTAddress: "127.0.0.1:0",
+			TLSConfig: &tls.Config{ //nolint:gosec // G402: testing validation of MaxVersion < MinVersion
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   tls.VersionTLS13,
+				MaxVersion:   tls.VersionTLS12,
+			},
+			Handler: r.Respond,
+			Logger:  &logs{},
+		}, "below MinVersion"},
 		{"bad DoT port", Options{DoTAddress: "127.0.0.1:bad", TLSConfig: testDoTTLSConfig(&cert), Handler: r.Respond, Logger: &logs{}}, "listening address: port"},
 		{"unassignable DoT IP", Options{DoTAddress: "192.0.2.1:0", TLSConfig: testDoTTLSConfig(&cert), Handler: r.Respond, Logger: &logs{}}, "assign"},
 	}
@@ -721,14 +816,21 @@ func TestDoTConfigAndOpenErrors(t *testing.T) {
 		t.Fatal("expected error for occupied DoT address")
 	}
 
-	// Wildcard DoTAddress ":0" opens cleanly via public Listen.
+	// Wildcard DoTAddress ":0" opens cleanly via public Listen without mutating caller TLSConfig.
+	callerTLS := &tls.Config{
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil },
+		NextProtos:     []string{"h2"},
+	}
 	l, err := Listen(t.Context(), Options{
 		DoTAddress: ":0",
-		TLSConfig:  testDoTTLSConfig(&cert),
+		TLSConfig:  callerTLS,
 		Handler:    r.Respond,
 		Logger:     &logs{},
 	})
 	must(t, err)
+	if callerTLS.MinVersion != 0 || len(callerTLS.NextProtos) != 1 || callerTLS.NextProtos[0] != "h2" {
+		t.Fatalf("Listen mutated caller TLSConfig: MinVersion=%#x NextProtos=%v", callerTLS.MinVersion, callerTLS.NextProtos)
+	}
 	if len(l.DoTAddrs()) == 0 {
 		t.Fatal("expected at least one DoTAddr for :0")
 	}
@@ -883,6 +985,99 @@ func TestRespondDoH(t *testing.T) {
 	}
 	if stats.AnswersDropped != 0 {
 		t.Errorf("AnswersDropped = %d, want 0", stats.AnswersDropped)
+	}
+}
+
+type dohUpdateFunc func(ctx context.Context, key TSIGKey, u *dns.Update) dns.RCode
+
+func (f dohUpdateFunc) ApplyUpdate(ctx context.Context, key TSIGKey, u *dns.Update) dns.RCode {
+	return f(ctx, key, u)
+}
+
+func TestRespondDoHUpdateAndContextPropagation(t *testing.T) {
+	type ctxKey struct{}
+	clock := &sharedClock{t: time.Now()}
+	tsigClient, tsigKey := newTSIGClient(t, "doh-upd.example", dns.TSIGHMACSHA256)
+	clientIP := netip.MustParseAddr("192.0.2.77")
+
+	var sawVal atomic.Pointer[string]
+	block := make(chan struct{})
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+
+	r := NewResponderWithOptions(ResponderOptions{
+		Source: testZones(t),
+		Logger: &logs{},
+		Keys:   staticTSIGKeys{tsigClient.name: {Key: tsigKey}},
+		Now:    clock.now,
+		Update: dohUpdateFunc(func(ctx context.Context, _ TSIGKey, _ *dns.Update) dns.RCode {
+			if v, ok := ctx.Value(ctxKey{}).(string); ok {
+				sawVal.Store(&v)
+				if v == "cancel-me" {
+					close(started)
+					select {
+					case <-ctx.Done():
+						close(canceled)
+						return dns.RCodeServFail
+					case <-block:
+						return dns.RCodeNoError
+					}
+				}
+			}
+			return dns.RCodeNoError
+		}),
+	})
+
+	// 1. Unsigned UPDATE over DoH -> REFUSED.
+	unsignedUpd := buildUpdate(t, 0x4101, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+	rep, lim, ok := r.RespondDoH(t.Context(), clientIP, 44340, unsignedUpd)
+	if !ok || lim || dns.RCode(rep[3]&0xf) != dns.RCodeRefused {
+		t.Fatalf("unsigned DoH UPDATE: ok=%v lim=%v rcode=%v", ok, lim, dns.RCode(rep[3]&0xf))
+	}
+
+	// 2. Signed UPDATE over DoH propagates caller context into ApplyUpdate and returns signed NOERROR.
+	signedUpd1, _ := tsigClient.sign(t, buildUpdate(t, 0x4102, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil), clock.now())
+	ctx1 := context.WithValue(t.Context(), ctxKey{}, "propagated-value")
+	rep1, lim, ok := r.RespondDoH(ctx1, clientIP, 44341, signedUpd1)
+	if !ok || lim {
+		t.Fatalf("signed DoH UPDATE: ok=%v lim=%v", ok, lim)
+	}
+	var m1 dns.Message
+	must(t, m1.Unpack(rep1))
+	if m1.Header.RCode != dns.RCodeNoError || !m1.HasTSIG() {
+		t.Errorf("signed DoH UPDATE reply: rcode=%v hasTSIG=%v", m1.Header.RCode, m1.HasTSIG())
+	}
+	if v := sawVal.Load(); v == nil || *v != "propagated-value" {
+		t.Errorf("ApplyUpdate did not receive caller context value: got %v", v)
+	}
+
+	// 3. Canceling ctx during ApplyUpdate promptly unblocks ApplyUpdate via context cancellation.
+	clock.add(time.Second)
+	signedUpd2, _ := tsigClient.sign(t, buildUpdate(t, 0x4103, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil), clock.now())
+	ctx2, cancel2 := context.WithCancel(context.WithValue(t.Context(), ctxKey{}, "cancel-me"))
+	done := make(chan struct{})
+	var rep2 []byte
+	var ok2 bool
+	go func() {
+		defer close(done)
+		rep2, _, ok2 = r.RespondDoH(ctx2, clientIP, 44342, signedUpd2)
+	}()
+	select {
+	case <-started:
+	case <-time.After(patience):
+		close(block)
+		t.Fatal("ApplyUpdate did not start")
+	}
+	cancel2()
+	select {
+	case <-canceled:
+	case <-time.After(patience):
+		close(block)
+		t.Fatal("ApplyUpdate did not observe context cancellation")
+	}
+	<-done
+	if !ok2 || len(rep2) < headerLen || dns.RCode(rep2[3]&0xf) != dns.RCodeServFail {
+		t.Errorf("canceled DoH UPDATE reply: ok=%v len=%d", ok2, len(rep2))
 	}
 }
 
@@ -1047,6 +1242,83 @@ func TestMergeStats(t *testing.T) {
 	dup := MergeStats(r.DoHStats(), r.DoHStats())
 	if gotDup := counts(t, dup); gotDup["doh A NOERROR"] != 2 {
 		t.Errorf("MergeStats duplicate = %v, want 2", gotDup)
+	}
+
+	// Synthetic Stats with distinct non-zero scalar counters and per-transport Times/Sum values.
+	a := Stats{
+		Connections:        3,
+		ConnectionsRefused: 7,
+		ConnectionsEvicted: 11,
+		AnswersTruncated:   13,
+		AnswersDropped:     17,
+		Answers: []AnswerCount{
+			{Transport: UDP, Type: "A", RCode: "NOERROR", Count: 5},
+			{Transport: TCP, Type: "A", RCode: "NOERROR", Count: 4},
+			{Transport: DoT, Type: "AAAA", RCode: "NXDOMAIN", Count: 6},
+			{Transport: DoH, Type: "TXT", RCode: "NOERROR", Count: 8},
+		},
+	}
+	a.Times[UDP].Counts[0] = 2
+	a.Times[UDP].Counts[3] = 3
+	a.Times[UDP].Sum = 120 * time.Microsecond
+	a.Times[TCP].Counts[1] = 4
+	a.Times[TCP].Sum = 250 * time.Microsecond
+	a.Times[DoT].Counts[2] = 6
+	a.Times[DoT].Sum = 380 * time.Microsecond
+	a.Times[DoH].Counts[4] = 8
+	a.Times[DoH].Sum = 510 * time.Microsecond
+
+	b := Stats{
+		Connections:        19,
+		ConnectionsRefused: 23,
+		ConnectionsEvicted: 29,
+		AnswersTruncated:   31,
+		AnswersDropped:     37,
+		Answers: []AnswerCount{
+			{Transport: UDP, Type: "A", RCode: "NOERROR", Count: 11},
+			{Transport: TCP, Type: "A", RCode: "NOERROR", Count: 5},
+			{Transport: DoT, Type: "AAAA", RCode: "NXDOMAIN", Count: 7},
+			{Transport: DoH, Type: "TXT", RCode: "NOERROR", Count: 9},
+		},
+	}
+	b.Times[UDP].Counts[0] = 10
+	b.Times[UDP].Counts[5] = 1
+	b.Times[UDP].Sum = 400 * time.Microsecond
+	b.Times[TCP].Counts[1] = 5
+	b.Times[TCP].Sum = 600 * time.Microsecond
+	b.Times[DoT].Counts[2] = 7
+	b.Times[DoT].Sum = 700 * time.Microsecond
+	b.Times[DoH].Counts[4] = 9
+	b.Times[DoH].Sum = 800 * time.Microsecond
+
+	sum := MergeStats(a, b)
+	if sum.Connections != 22 || sum.ConnectionsRefused != 30 || sum.ConnectionsEvicted != 40 ||
+		sum.AnswersTruncated != 44 || sum.AnswersDropped != 54 {
+		t.Fatalf("MergeStats scalars = %+v, want conn=22 refused=30 evicted=40 trunc=44 drop=54", sum)
+	}
+	wantSums := [transports]time.Duration{
+		UDP: 520 * time.Microsecond,
+		TCP: 850 * time.Microsecond,
+		DoT: 1080 * time.Microsecond,
+		DoH: 1310 * time.Microsecond,
+	}
+	for tr := range transports {
+		if sum.Times[tr].Sum != wantSums[tr] {
+			t.Errorf("MergeStats Times[%v].Sum = %v, want %v", Transport(tr), sum.Times[tr].Sum, wantSums[tr])
+		}
+	}
+	if sum.Times[UDP].Counts[0] != 12 || sum.Times[UDP].Counts[3] != 3 || sum.Times[UDP].Counts[5] != 1 ||
+		sum.Times[TCP].Counts[1] != 9 || sum.Times[DoT].Counts[2] != 13 || sum.Times[DoH].Counts[4] != 17 {
+		t.Errorf("MergeStats Times.Counts mismatch: %+v", sum.Times)
+	}
+	wantAns := map[string]uint64{
+		"udp A NOERROR":     16,
+		"tcp A NOERROR":     9,
+		"dot AAAA NXDOMAIN": 13,
+		"doh TXT NOERROR":   17,
+	}
+	if gotAns := counts(t, sum); !maps.Equal(gotAns, wantAns) {
+		t.Errorf("MergeStats synthetic answers = %v, want %v", gotAns, wantAns)
 	}
 }
 

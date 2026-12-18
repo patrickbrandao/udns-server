@@ -15,6 +15,7 @@ import (
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/log"
+	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
 const (
@@ -37,6 +38,19 @@ type Source interface {
 	// whole copy yet (specs/008). An answer uses only what one call returns, so an edit of
 	// several sets is seen whole or not at all.
 	Zones() *dns.Zones
+}
+
+// ViewSource is an optional extension of Source that returns an atomic snapshot of default zones
+// and their active named views (specs/017). *store.Store implements this interface.
+type ViewSource interface {
+	Source
+	ServedSnapshot() store.ServedSnapshot
+}
+
+// GeoIP resolves a client IP address to an uppercase ISO 3166-1 alpha-2 country code (specs/017).
+// Implementations must be safe for concurrent use and should avoid heap allocations on the hot path.
+type GeoIP interface {
+	Country(ip netip.Addr) (string, bool)
 }
 
 // Logger is the part of log.Logger that is used here.
@@ -96,6 +110,8 @@ type Reply struct {
 	Type dns.Type
 	// Zone is the zone that answered, or nil.
 	Zone *dns.Zone
+	// View is the name of the matched named view, or empty for the default view (specs/017).
+	View string
 	// Name and RCode tell the answers that are the same to who receives them, for the limit of
 	// answers. Name is the name of the question, unless the answer is the same for a whole part
 	// of the zone. It is then the delegation, the name above the ones that a wildcard covers, or
@@ -120,6 +136,9 @@ type ResponderOptions struct {
 	Keys TSIGKeys
 	// Update applies authenticated DNS UPDATE messages.
 	Update UpdateHandler
+	// GeoIP optionally resolves client IP addresses to country codes for country-based view selection
+	// (specs/017). When nil, country conditions in view rules never match.
+	GeoIP GeoIP
 	// Now replaces time.Now when non-nil (for tests).
 	Now func() time.Time
 	// QueryLogEnabled enables global DNS query logging from startup (specs/014).
@@ -151,6 +170,8 @@ type ResponderOptions struct {
 // Responder answers queries and DNS UPDATE messages. It may be used by any number of goroutines.
 type Responder struct {
 	source        Source
+	viewSource    ViewSource
+	geoip         GeoIP
 	log           Logger
 	keys          TSIGKeys
 	update        UpdateHandler
@@ -180,8 +201,11 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 	if now == nil {
 		now = time.Now
 	}
+	vs, _ := o.Source.(ViewSource)
 	r := &Responder{
 		source:        o.Source,
+		viewSource:    vs,
+		geoip:         o.GeoIP,
 		log:           o.Logger,
 		keys:          o.Keys,
 		update:        o.Update,
@@ -280,7 +304,7 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 	if h.Opcode == dns.OpcodeUpdate {
 		return r.respondUpdate(ctx, &a, key, hasKey)
 	}
-	return r.respond(&a)
+	return r.respond(&a, q.Source)
 }
 
 var dohBuffers sync.Pool
@@ -414,7 +438,7 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, key TSIGKey, h
 }
 
 // respond answers a message that could be read.
-func (r *Responder) respond(a *answer) Reply {
+func (r *Responder) respond(a *answer, source netip.Addr) Reply {
 	q := &a.query.Question
 	switch {
 	case a.query.HasEDNS && a.query.EDNS.Version != 0:
@@ -424,15 +448,48 @@ func (r *Responder) respond(a *answer) Reply {
 	case q.Class != dns.ClassIN, q.Type == dns.TypeAXFR, q.Type == dns.TypeIXFR:
 		return a.fail(dns.RCodeRefused)
 	}
-	zones := r.source.Zones()
+	var zones *dns.Zones
+	var snap store.ServedSnapshot
+	if r.viewSource != nil {
+		snap = r.viewSource.ServedSnapshot()
+		zones = snap.Zones
+	} else {
+		zones = r.source.Zones()
+	}
 	if zones == nil {
 		return a.fail(dns.RCodeServFail)
 	}
-	zone := zones.Find(q.Name, q.Type)
-	if zone == nil {
+	defZone := zones.Find(q.Name, q.Type)
+	if defZone == nil {
 		return a.fail(dns.RCodeRefused)
 	}
-	return a.resolve(zones, zone)
+	zone := defZone
+	if views := snap.Views(defZone.Name()); len(views) > 0 {
+		src := plainAddr(source)
+		var country string
+		countryLookedUp := false
+		for i := range views {
+			rule := &views[i]
+			matched := len(rule.Networks) > 0 && rule.Match(src, "")
+			if !matched && len(rule.Countries) > 0 && r.geoip != nil && src.IsValid() {
+				if !countryLookedUp {
+					countryLookedUp = true
+					country, _ = r.geoip.Country(src)
+				}
+				matched = country != "" && rule.Match(netip.Addr{}, country)
+			}
+			if matched {
+				a.reply.View = rule.Name
+				if rule.Zone == nil {
+					a.reply.Zone = defZone
+					return a.fail(dns.RCodeServFail)
+				}
+				zone = rule.Zone
+				break
+			}
+		}
+	}
+	return a.resolve(zones, defZone, zone)
 }
 
 // answer is an answer being written.
@@ -547,7 +604,8 @@ func (a *answer) recovered(msg []byte) (reply Reply) {
 }
 
 // resolve answers the question from zone (RFC 1034, section 4.3.2, steps 3 and 6).
-func (a *answer) resolve(zones *dns.Zones, zone *dns.Zone) Reply {
+// defZone is the default-view zone pointer inside zones, used to detect zone boundaries when following CNAMEs.
+func (a *answer) resolve(zones *dns.Zones, defZone, zone *dns.Zone) Reply {
 	if err := a.begin(dns.RCodeNoError); err != nil {
 		return a.broken(err)
 	}
@@ -581,7 +639,7 @@ func (a *answer) resolve(zones *dns.Zones, zone *dns.Zone) Reply {
 			return a.truncated()
 		}
 		name = r.Target()
-		if zones.Find(name, q.Type) != zone {
+		if zones.Find(name, q.Type) != defZone {
 			return a.finishAliases()
 		}
 		r = zone.Lookup(name, typ)

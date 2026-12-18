@@ -33,7 +33,7 @@ type QueryLogEvent struct {
 	RCode     dns.RCode
 	Size      int // bytes of the response message
 	Duration  time.Duration
-	View      string // empty for the default view (until F6)
+	View      string // matched view name, or empty for the default view (specs/017)
 }
 
 // DebugMessage is a decoded, secret-free textual summary of one DNS wire message
@@ -117,7 +117,7 @@ func (r *Responder) emitQueryLog(q Query, m *dns.Message, reply Reply, start tim
 		RCode:     reply.RCode,
 		Size:      len(reply.Message),
 		Duration:  dur,
-		View:      "",
+		View:      reply.View,
 	})
 }
 

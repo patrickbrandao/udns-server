@@ -148,8 +148,11 @@ func (l *Listener) admit(tcp *net.TCPConn, tlsCfg *tls.Config) {
 		return
 	}
 	if evicted {
-		l.report(&l.full, log.LevelWarn, "too many TCP connections to the DNS service; closing those longest without use",
-			log.Int("limit", l.tuning.conns))
+		msg := "too many TCP connections to the DNS service; closing those longest without use"
+		if len(l.dot) > 0 {
+			msg = "too many TCP/DoT connections to the DNS service; closing those longest without use"
+		}
+		l.report(&l.full, log.LevelWarn, msg, log.Int("limit", l.tuning.conns))
 	}
 	l.producers.Go(c.serve)
 }
@@ -318,7 +321,7 @@ func (l *Listener) work(tcpTally, dotTally *tally) {
 			if dotTally != nil {
 				t = dotTally
 			}
-			if reply.Message != nil && !l.limiter.allow(j.conn.source, &reply) {
+			if reply.Message != nil && !l.dotLimiter.allow(j.conn.source, &reply) {
 				reply = Reply{}
 			}
 		}

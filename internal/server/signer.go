@@ -238,10 +238,28 @@ func (s *Signer) meanwhile(z *store.ZoneToSign) *dns.Zone {
 // the program says, and this one does not know, counts as yes.
 func hasDS(k *store.DNSSECKey) bool { return k.DS.State != "" && k.DS.State != store.DSRemoved }
 
+// defaultZoneKey returns the key of the default view (View == "") for zone, which owns DNSSEC
+// keys, waits, shown state, and ChangeDNSSEC transitions (specs/017).
+func defaultZoneKey(k store.Key) store.Key {
+	k.View = ""
+	return k
+}
+
+// zoneLogFields builds log fields for a zone (including its view name when non-empty).
+func zoneLogFields(k store.Key, extra ...log.Field) []log.Field {
+	fields := make([]log.Field, 0, len(extra)+2)
+	fields = append(fields, log.String("zone", k.Zone.String()))
+	if k.View != "" {
+		fields = append(fields, log.String("view", k.View))
+	}
+	return append(fields, extra...)
+}
+
 // mayHaveDS reports whether a resolver may have the DS of a key: either confirmed published, removed
 // for less than its wait (including DNSKEY/SOA TTL while disabling), or already shown by this server
 // and not yet confirmed removed.
 func (s *Signer) mayHaveDS(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey, curZone *dns.Zone) bool {
+	zone = defaultZoneKey(zone)
 	if hasDS(k) {
 		return true
 	}
@@ -589,7 +607,7 @@ func (s *Signer) advance(ctx context.Context, a *apart) {
 	}
 	if err != nil {
 		if ctx.Err() == nil { // check tells it, and tries again
-			s.log.Log(log.TypeService, log.LevelError, "cannot sign a zone", log.String("zone", a.key.Zone.String()), log.Err(err))
+			s.log.Log(log.TypeService, log.LevelError, "cannot sign a zone", zoneLogFields(a.key, log.Err(err))...)
 		}
 		s.drop(a)
 		return
@@ -616,7 +634,7 @@ func (s *Signer) advance(ctx context.Context, a *apart) {
 	s.drop(a)
 	if err != nil {
 		if ctx.Err() == nil {
-			s.log.Log(log.TypeService, log.LevelError, "cannot put a signed zone in the answers", log.String("zone", a.key.Zone.String()), log.Err(err))
+			s.log.Log(log.TypeService, log.LevelError, "cannot put a signed zone in the answers", zoneLogFields(a.key, log.Err(err))...)
 		}
 		return
 	}
@@ -648,14 +666,15 @@ func (s *Signer) check(ctx context.Context) {
 func (s *Signer) report() {
 	s.reportMu.Lock()
 	defer s.reportMu.Unlock()
-	zones := s.store.Zones()
+	zones, snap, hasSnap, secure := s.servedSnapshot()
 	failed := map[store.Key]string{}
 	apart, withheld := 0, 0
 	notSigned := s.store.NotSigned()
 	for _, n := range notSigned {
+		state := signingStateOf(findServed(zones, snap, hasSnap, secure, n.Zone))
 		if errors.Is(n.Err, store.ErrSigningApart) {
 			apart++
-			if signingState(zones, n.Zone) == StateWithheld {
+			if state == StateWithheld {
 				withheld++
 			}
 			continue
@@ -665,17 +684,17 @@ func (s *Signer) report() {
 		if s.told[n.Zone] == reason {
 			continue
 		}
-		s.log.Log(log.TypeService, log.LevelError, "a zone is not signed as it should be", log.String("zone", n.Zone.Zone.String()),
-			log.String("answers", string(signingState(zones, n.Zone))), log.Err(n.Err))
+		s.log.Log(log.TypeService, log.LevelError, "a zone is not signed as it should be",
+			zoneLogFields(n.Zone, log.String("answers", string(state)), log.Err(n.Err))...)
 	}
 	for k := range s.told {
-		if _, still := failed[k]; !still && findZone(zones, k) != nil {
-			s.log.Log(log.TypeService, log.LevelInfo, "a zone is signed as it should be", log.String("zone", k.Zone.String()))
+		if _, still := failed[k]; !still && findServed(zones, snap, hasSnap, secure, k) != nil {
+			s.log.Log(log.TypeService, log.LevelInfo, "a zone is signed as it should be", zoneLogFields(k)...)
 		}
 	}
 	s.told = failed
 	s.memory.forget(func(k store.Key) bool {
-		zone := findZone(zones, k)
+		zone := findServed(zones, snap, hasSnap, secure, k)
 		return zone == nil || zone.Attached() == nil && !slices.ContainsFunc(notSigned, func(n store.NotSigned) bool { return n.Zone == k })
 	})
 	if apart > 0 && !s.toldApart {
@@ -689,14 +708,14 @@ func (s *Signer) report() {
 	now := s.tuning.now()
 	var first dns.Name
 	expired := 0
-	for zone := range zones.All() {
+	eachServed(zones, snap, hasSnap, secure, func(_ store.Key, zone *dns.Zone) {
 		if z := signedZone(zone); z != nil && z.TimeLeft(now) == 0 {
 			if expired == 0 {
 				first = zone.Name()
 			}
 			expired++
 		}
-	}
+	})
 	if expired > 0 && (expired > s.expired || now.Sub(s.toldExpired).Abs() >= s.tuning.repeat) {
 		s.log.Log(log.TypeService, log.LevelError, "answers have signatures that are out of their time, and resolvers that check them refuse these "+
 			"zones; check the clock of this server", log.Int("zones", expired), log.String("zone", first.String()))
@@ -720,17 +739,75 @@ const (
 	StateWithheld SigningState = "withheld"
 )
 
-// findZone returns a zone, or nil if it does not exist.
+func (s *Signer) servedSnapshot() (zones *dns.Zones, snap store.ServedSnapshot, hasSnap bool, secure []store.SecureZone) {
+	if vs, ok := s.store.(ViewSource); ok {
+		snap = vs.ServedSnapshot()
+		zones = snap.Zones
+		hasSnap = true
+	} else {
+		zones = s.store.Zones()
+	}
+	secure = s.store.SecureZones()
+	return zones, snap, hasSnap, secure
+}
+
+// findZone returns a default-view zone, or nil if it does not exist.
 func findZone(zones *dns.Zones, k store.Key) *dns.Zone {
+	if zones == nil {
+		return nil
+	}
 	if zone := zones.Find(k.Zone, dns.TypeSOA); zone != nil && zone.Name().Equal(k.Zone) {
 		return zone
 	}
 	return nil
 }
 
-// signingState returns the state of a zone that the store says that is not signed.
-func signingState(zones *dns.Zones, k store.Key) SigningState {
-	zone := findZone(zones, k)
+// findServed returns the served zone for k (either the default view or a named view), or nil if it does not exist.
+func findServed(zones *dns.Zones, snap store.ServedSnapshot, hasSnap bool, secure []store.SecureZone, k store.Key) *dns.Zone {
+	if k.View == "" {
+		return findZone(zones, k)
+	}
+	if hasSnap {
+		for _, v := range snap.Views(k.Zone) {
+			if v.Name == k.View {
+				return v.Zone
+			}
+		}
+		return nil
+	}
+	for i := range secure {
+		if secure[i].Key.View == k.View && secure[i].Key.Zone.Equal(k.Zone) {
+			return secure[i].Served
+		}
+	}
+	return nil
+}
+
+// eachServed visits every served default zone and active named view from a snapshot.
+func eachServed(zones *dns.Zones, snap store.ServedSnapshot, hasSnap bool, secure []store.SecureZone, fn func(key store.Key, zone *dns.Zone)) {
+	if zones != nil {
+		for zone := range zones.All() {
+			fn(store.ZoneKey(zone.Name()), zone)
+			if hasSnap {
+				for _, v := range snap.Views(zone.Name()) {
+					if v.Zone != nil {
+						fn(store.ZoneViewKey(zone.Name(), v.Name), v.Zone)
+					}
+				}
+			}
+		}
+	}
+	if !hasSnap {
+		for i := range secure {
+			if secure[i].Key.View != "" && secure[i].Served != nil {
+				fn(secure[i].Key, secure[i].Served)
+			}
+		}
+	}
+}
+
+// signingStateOf returns the state of a zone or named view that the store says is not signed.
+func signingStateOf(zone *dns.Zone) SigningState {
 	switch {
 	case zone == nil:
 		return StateUnsigned // it was deleted a moment ago
@@ -764,11 +841,12 @@ type SignerStats struct {
 // Stats returns how the zones are. It takes little time, whatever their size.
 func (s *Signer) Stats() SignerStats {
 	stats := SignerStats{Zones: map[SigningState]int{StateSigned: 0, StateOutdated: 0, StateUnsigned: 0, StateWithheld: 0}, Left: dnssec.Validity, Made: s.made.Load(), Steps: map[Step]int{}}
-	zones, now := s.store.Zones(), s.tuning.now()
-	for zone := range zones.All() {
+	zones, snap, hasSnap, secure := s.servedSnapshot()
+	now := s.tuning.now()
+	eachServed(zones, snap, hasSnap, secure, func(_ store.Key, zone *dns.Zone) {
 		z := signedZone(zone)
 		if z == nil {
-			continue
+			return
 		}
 		stats.Zones[StateSigned]++
 		left := z.TimeLeft(now)
@@ -776,16 +854,18 @@ func (s *Signer) Stats() SignerStats {
 		if left == 0 {
 			stats.Expired++
 		}
-	}
+	})
 	for _, n := range s.store.NotSigned() {
-		state := signingState(zones, n.Zone)
+		state := signingStateOf(findServed(zones, snap, hasSnap, secure, n.Zone))
 		stats.Zones[state]++
 		if state == StateOutdated {
 			stats.Zones[StateSigned]--
 		}
 	}
-	secure := s.store.SecureZones()
 	for i := range secure {
+		if secure[i].Key.View != "" {
+			continue
+		}
 		step, left, _ := s.stepOf(&secure[i])
 		stats.Steps[step]++
 		stats.Wait = max(stats.Wait, left)

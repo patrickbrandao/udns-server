@@ -727,7 +727,8 @@ func TestRecovered(t *testing.T) {
 	// The zone had already been found: what went wrong is not an answer of it.
 	a := answer{buf: make([]byte, dns.MinUDPSize)}
 	must(t, a.query.Unpack(msg))
-	a.resolve(testZones(t)(), zoneOf(t, "example", apex+"www A 192.0.2.1"))
+	z := zoneOf(t, "example", apex+"www A 192.0.2.1")
+	a.resolve(testZones(t)(), z, z)
 	if a.reply.Zone == nil || a.reply.Name.IsRoot() {
 		t.Fatalf("the answer has not begun: %+v", a.reply)
 	}
