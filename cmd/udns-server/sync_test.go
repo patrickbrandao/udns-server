@@ -444,15 +444,11 @@ func TestServeReloadSyncSecrets(t *testing.T) {
 	cfg1 := filepath.Join(cfgDir, "ns1.yaml")
 	cfg2 := filepath.Join(cfgDir, "ns2.yaml")
 	data1, data2 := t.TempDir(), t.TempDir()
-	sync1 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	sync2 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	http1 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	http2 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
 
-	writeCfg := func(path, name, dataDir, httpListen, syncListen, peer string, newGroup bool, secret, prev string) {
+	writeCfg := func(path, name, dataDir, peer string, newGroup bool, secret, prev string) {
 		var b strings.Builder
-		fmt.Fprintf(&b, "server:\n  name: %s\ndata_dir: %s\nhttp:\n  listen: %q\n", name, dataDir, httpListen)
-		fmt.Fprintf(&b, "sync:\n  listen: %q\n  new_group: %v\n  group_secret: %q\n", syncListen, newGroup, secret)
+		fmt.Fprintf(&b, "server:\n  name: %s\ndata_dir: %s\nhttp:\n  listen: %q\n", name, dataDir, anyPort)
+		fmt.Fprintf(&b, "sync:\n  listen: %q\n  new_group: %v\n  group_secret: %q\n", anySyncPort, newGroup, secret)
 		if prev != "" {
 			fmt.Fprintf(&b, "  group_secret_previous: %q\n", prev)
 		}
@@ -466,10 +462,14 @@ func TestServeReloadSyncSecrets(t *testing.T) {
 		writeFile(t, path, b.String())
 	}
 
-	writeCfg(cfg1, "ns1.rot.test", data1, http1, sync1, "", true, testSyncSecret1, "")
-	writeCfg(cfg2, "ns2.rot.test", data2, http2, sync2, sync1, false, testSyncSecret1, "")
-
+	writeCfg(cfg1, "ns1.rot.test", data1, "", true, testSyncSecret1, "")
 	e1, m1, _, s1 := newFileEnv(t, cfg1)
+	sync1 := fmt.Sprint(s1["sync"])
+	if sync1 == "" || sync1 == "<nil>" {
+		t.Fatal("ns1 did not report sync address in started log")
+	}
+
+	writeCfg(cfg2, "ns2.rot.test", data2, sync1, false, testSyncSecret1, "")
 	e2, m2, _, _ := newFileEnv(t, cfg2)
 	waitRecord(t, e2.stdout.String, "the first copy of the data of the group is complete")
 
@@ -478,22 +478,22 @@ func TestServeReloadSyncSecrets(t *testing.T) {
 	createTestZone(t, c1, "rot.example")
 
 	// Step 1: set new secret + previous secret on both nodes via SIGHUP.
-	writeCfg(cfg1, "ns1.rot.test", data1, http1, sync1, "", true, testSyncSecret2, testSyncSecret1)
+	writeCfg(cfg1, "ns1.rot.test", data1, "", true, testSyncSecret2, testSyncSecret1)
 	e1.signal(syscall.SIGHUP)
 	waitRecord(t, e1.stdout.String, "sync group secrets reloaded")
 
-	writeCfg(cfg2, "ns2.rot.test", data2, http2, sync2, sync1, false, testSyncSecret2, testSyncSecret1)
+	writeCfg(cfg2, "ns2.rot.test", data2, sync1, false, testSyncSecret2, testSyncSecret1)
 	e2.signal(syscall.SIGHUP)
 	waitRecord(t, e2.stdout.String, "sync group secrets reloaded")
 
 	// Step 2: remove previous secret on both nodes via SIGHUP.
-	writeCfg(cfg1, "ns1.rot.test", data1, http1, sync1, "", true, testSyncSecret2, "")
+	writeCfg(cfg1, "ns1.rot.test", data1, "", true, testSyncSecret2, "")
 	e1.signal(syscall.SIGHUP)
 	waitFor(t, startTimeout, "ns1 second secret reload", func() bool {
 		return strings.Count(e1.stdout.String(), "sync group secrets reloaded") >= 2
 	})
 
-	writeCfg(cfg2, "ns2.rot.test", data2, http2, sync2, sync1, false, testSyncSecret2, "")
+	writeCfg(cfg2, "ns2.rot.test", data2, sync1, false, testSyncSecret2, "")
 	e2.signal(syscall.SIGHUP)
 	waitFor(t, startTimeout, "ns2 second secret reload", func() bool {
 		return strings.Count(e2.stdout.String(), "sync group secrets reloaded") >= 2
@@ -528,9 +528,7 @@ func TestServeReloadSyncSecrets(t *testing.T) {
 
 	// Prove secret2 is truly active on ns1 by joining a new node ns3 configured only with testSyncSecret2.
 	cfg3 := filepath.Join(cfgDir, "ns3.yaml")
-	sync3 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	http3 := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	writeCfg(cfg3, "ns3.rot.test", t.TempDir(), http3, sync3, sync1, false, testSyncSecret2, "")
+	writeCfg(cfg3, "ns3.rot.test", t.TempDir(), sync1, false, testSyncSecret2, "")
 	e3, _, _, _ := newFileEnv(t, cfg3)
 	waitFor(t, 5*time.Second, "ns3 completing first copy using rotated secret2", func() bool {
 		return strings.Contains(e3.stdout.String(), "the first copy of the data of the group is complete") &&
