@@ -708,6 +708,72 @@ func TestDoTRateLimitAndUpdate(t *testing.T) {
 		}
 	})
 
+	t.Run("DNS UPDATE over DoT isolated from UDP flood", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			Address:          "127.0.0.1:0",
+			DoTAddress:       "127.0.0.1:0",
+			TLSConfig:        testDoTTLSConfig(&cert),
+			RateLimit:        2,
+			RateLimitNetwork: 2,
+		}, tun)
+		q := ask("www.example", dns.TypeA).pack(t)
+		upd := buildUpdate(t, 0x4401, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+
+		// Exhaust UDP per-network rate limit (l.limiter) from 127.0.0.1.
+		udp := dial(t, l, "udp")
+		for i := range 2 {
+			rep := udp.ask(withID(q, i+1))
+			if rep[2]&0x02 != 0 {
+				t.Fatalf("UDP query %d unexpectedly truncated", i+1)
+			}
+		}
+		if rep3 := udp.ask(withID(q, 3)); rep3[2]&0x02 == 0 {
+			t.Fatalf("expected 3rd UDP query to be truncated (TC)")
+		}
+		must(t, udp.SetWriteDeadline(time.Now().Add(patience)))
+		_, err := udp.Write(withID(q, 4))
+		must(t, err)
+		eventually(t, "UDP drop counted", func() bool { return l.Stats().AnswersDropped >= 1 })
+		udpDrops := l.Stats().AnswersDropped
+
+		// While l.limiter is saturated for 127.0.0.1, DNS UPDATE over DoT must use l.dotLimiter
+		// and still receive its full per-source budget (2 replies before being dropped).
+		c := dialDoT(t, l.DoTAddrs()[0], nil)
+		for i := range 2 {
+			rep := dotAsk(t, c, withID(upd, 100+i))
+			if dns.RCode(rep[3]&0xf) != dns.RCodeRefused {
+				t.Fatalf("DoT UPDATE %d during UDP flood: rcode=%v, want REFUSED", i+1, dns.RCode(rep[3]&0xf))
+			}
+		}
+		// 3rd DoT UPDATE exceeds dotLimiter's own RateLimit=2 and is dropped.
+		dotSend(t, c, withID(upd, 102))
+		if _, err := c.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected 3rd DoT UPDATE to be dropped by dotLimiter")
+		}
+		eventually(t, "DoT UPDATE drop counted", func() bool { return l.Stats().AnswersDropped >= udpDrops+1 })
+
+		// Advance past rate-limit window, saturate dotLimiter with DoT UPDATEs, and verify UDP UPDATE is unaffected.
+		clock.add(2 * time.Second)
+		c2 := dialDoT(t, l.DoTAddrs()[0], nil)
+		for i := range 2 {
+			rep := dotAsk(t, c2, withID(upd, 200+i))
+			if dns.RCode(rep[3]&0xf) != dns.RCodeRefused {
+				t.Fatalf("DoT UPDATE %d after reset: rcode=%v, want REFUSED", i+1, dns.RCode(rep[3]&0xf))
+			}
+		}
+		dotSend(t, c2, withID(upd, 202))
+		if _, err := c2.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected 3rd DoT UPDATE after reset to be dropped")
+		}
+		repUDP := udp.ask(withID(upd, 300))
+		if repUDP[2]&0x02 != 0 || dns.RCode(repUDP[3]&0xf) != dns.RCodeRefused {
+			t.Fatalf("UDP UPDATE affected by DoT UPDATE saturation: tc=%v rcode=%v", repUDP[2]&0x02 != 0, dns.RCode(repUDP[3]&0xf))
+		}
+	})
+
 	t.Run("DNS UPDATE over DoT rate-limited and queue-full", func(t *testing.T) {
 		release := make(chan struct{})
 		started := make(chan struct{}, 2)

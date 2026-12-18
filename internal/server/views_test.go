@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	"github.com/patrickbrandao/udns-server/internal/dnssec/validate"
 	"github.com/patrickbrandao/udns-server/internal/geoip"
+	"github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -219,13 +221,18 @@ func (s *signing) addView(zone, view string, vd store.ViewData) {
 
 func (s *signing) setView(zone, view, owner string, typ dns.Type, data ...string) {
 	s.t.Helper()
+	s.setViewTTL(zone, view, owner, typ, 300, data...)
+}
+
+func (s *signing) setViewTTL(zone, view, owner string, typ dns.Type, ttl uint32, data ...string) {
+	s.t.Helper()
 	origin := name(s.t, zone)
 	n, err := dns.ParseRelativeName(owner, origin)
 	must(s.t, err)
 	k := store.RRsetViewKey(origin, view, n, typ)
 	item := store.EditItem{Key: k}
 	if len(data) > 0 {
-		set, err := dns.ParseRRset(n, typ, 300, data, origin)
+		set, err := dns.ParseRRset(n, typ, ttl, data, origin)
 		must(s.t, err)
 		item.Value.RRset = &set
 	}
@@ -233,6 +240,21 @@ func (s *signing) setView(zone, view, owner string, typ dns.Type, data ...string
 		item.Base = found.Version
 	}
 	s.commit(item)
+}
+
+func (s *signing) renewOnly(k store.Key) {
+	s.t.Helper()
+	r := &renewal{zone: k, limit: s.Signer.tuning.inline}
+	s.mu.Lock()
+	s.renewal = r
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.renewal = nil
+		s.mu.Unlock()
+	}()
+	_, err := s.Resign(s.t.Context(), k)
+	must(s.t, err)
 }
 
 type countingGeoIP struct {
@@ -978,25 +1000,43 @@ func TestSignerMultiViewLifecycleRollRenewExpireAndApart(t *testing.T) {
 		}
 	}
 
-	// 5. Expiration detection in Stats and report covers named views too.
-	// Re-sign ONLY the default zone so only views expire when advancing past Validity.
+	// 5. Expiration detection in Stats and report covers named views even when the default zone is fresh.
+	// Genuinely renew ONLY the default zone so ONLY named views expire when advancing past Validity.
 	s.clock.add(dnssec.Validity - time.Hour)
 	s.ran.Add(int64(dnssec.Validity - time.Hour))
-	_, err = s.Resign(t.Context(), defKey)
-	must(t, err)
+	s.renewOnly(defKey)
 	s.clock.add(2 * time.Hour)
 	s.ran.Add(int64(2 * time.Hour))
+	expNow := s.clock.now()
+	defSZ, err := s.SecureZone(defKey)
+	must(t, err)
+	if left := signedZone(defSZ.Served).TimeLeft(expNow); left <= time.Hour {
+		t.Fatalf("default zone was not genuinely renewed: TimeLeft = %v, want > 1h", left)
+	}
+	for _, vk := range []store.Key{viewIntKey, viewEUKey} {
+		vsz, err := s.SecureZone(vk)
+		must(t, err)
+		if left := signedZone(vsz.Served).TimeLeft(expNow); left != 0 {
+			t.Fatalf("named view %s should be expired: TimeLeft = %v, want 0", vk, left)
+		}
+	}
 	stExp := s.Stats()
-	if stExp.Expired < 2 || stExp.Left != 0 {
-		t.Errorf("expected expired named views to be counted: Expired=%d Left=%v", stExp.Expired, stExp.Left)
+	if stExp.Expired != 2 || stExp.Left != 0 {
+		t.Errorf("expected exactly 2 expired named views (default fresh): Expired=%d Left=%v", stExp.Expired, stExp.Left)
+	}
+	if s.logged("signatures that are out of their time") {
+		t.Fatalf("unexpected prior expiration log before report(): %v", s.log.lines)
 	}
 	s.report()
-	if !s.logged("signatures that are out of their time") {
-		t.Errorf("report() did not log expired signatures in named view: %v", s.log.lines)
+	if !s.logged("signatures that are out of their time", fmt.Sprintf("zones=%v", log.Int("zones", 2))) {
+		t.Errorf("report() did not log expired signatures for named views only: %v", s.log.lines)
 	}
-	// Re-sign the expired views so they are fresh again.
-	_, err = s.Resign(t.Context(), viewIntKey, viewEUKey)
-	must(t, err)
+	// Renew the expired named views so all served zones are fresh again.
+	s.renewOnly(viewIntKey)
+	s.renewOnly(viewEUKey)
+	if stAfter := s.Stats(); stAfter.Expired != 0 {
+		t.Errorf("expected 0 expired after renewing views, got %d", stAfter.Expired)
+	}
 
 	// 6. Large view signed apart + withheld SERVFAIL while DS is published (never negative StateSigned!).
 	s.restart(func() signerTuning {
@@ -1097,5 +1137,421 @@ func TestSignerMultiViewLifecycleRollRenewExpireAndApart(t *testing.T) {
 	})
 	if repUnsigned.View != "internal" || repUnsigned.RCode != dns.RCodeNoError || signedZone(repUnsigned.Zone) != nil {
 		t.Fatalf("unsigned view after disable: view=%q rcode=%v signed=%v", repUnsigned.View, repUnsigned.RCode, signedZone(repUnsigned.Zone) != nil)
+	}
+}
+
+func TestSignerAllViewsSignWithGatesDSAndFinish(t *testing.T) {
+	s := newSigning(t)
+	s.zone("example", 1)
+	origin := name(t, "example")
+	defKey := store.ZoneKey(origin)
+	bigKey := store.ZoneViewKey(origin, "big")
+
+	addManyViewRecords := func(view string, count int) {
+		t.Helper()
+		items := make([]store.EditItem, 0, count)
+		for i := range count {
+			n, err := dns.ParseRelativeName(fmt.Sprintf("r%d", i), origin)
+			must(t, err)
+			set, err := dns.ParseRRset(n, dns.TypeA, 300, []string{"10.99.0.1"}, origin)
+			must(t, err)
+			items = append(items, store.EditItem{Key: store.RRsetViewKey(origin, view, n, dns.TypeA), Value: store.Value{RRset: &set}})
+		}
+		s.commit(items...)
+	}
+
+	s.addView("example", "big", store.ViewData{Priority: 10, Networks: []string{"10.99.0.0/16"}})
+	addManyViewRecords("big", 30)
+
+	// Default zone (~8 signatures) signs inline in a single slice (<= 20), while view "big" (~65+ signatures)
+	// exceeds inline=20 and is left apart, stalling while slices == 0.
+	tun := s.tuning()
+	tun.inline = 20
+	tun.slice = 20
+	s.slices.Store(0)
+	s.start(tun)
+
+	confirmDS := func() error {
+		d, err := s.DNSSEC(defKey)
+		must(t, err)
+		_, err = s.Change(t.Context(), store.DNSSECChange{
+			Author: "ana",
+			Source: store.SourceWeb,
+			Zone:   defKey,
+			Base:   d.Version,
+			Action: store.ConfirmDS,
+		})
+		return err
+	}
+
+	// 1. EnableDNSSEC: default zone is signed with key1, but named view "big" is still apart/unsigned.
+	s.step("example", store.EnableDNSSEC)
+	defSZ, err := s.SecureZone(defKey)
+	must(t, err)
+	bigSZ, err := s.SecureZone(bigKey)
+	must(t, err)
+	k1 := &defSZ.DNSSEC.Keys[0]
+	if !signsWith(defSZ.Served, k1) {
+		t.Fatal("default zone should already be signed inline with key1")
+	}
+	if signsWith(bigSZ.Served, k1) {
+		t.Fatal("view big should still be pending (apart) without key1")
+	}
+
+	// Advancing well past ZoneTTL must NOT start counting or expose DS while view "big" is unsigned.
+	s.pass(2 * time.Hour)
+	st, err := s.Status(defKey)
+	must(t, err)
+	if st.Step != StepWaitZone || !st.Until.IsZero() || len(st.DS) != 0 {
+		t.Fatalf("EnableDNSSEC while view pending: step=%q until=%v ds=%d, want wait_zone_ttl, zero until, 0 DS", st.Step, st.Until, len(st.DS))
+	}
+	var we *WaitError
+	if err := confirmDS(); !errors.As(err, &we) || !we.Until.IsZero() {
+		t.Fatalf("ConfirmDS while view pending: err=%v, want *WaitError with zero Until", err)
+	}
+
+	// Once view "big" finishes signing apart, the wait starts counting, DS becomes visible after ZoneTTL, and ConfirmDS succeeds.
+	s.signedSoon()
+	s.pass(0)
+	st, err = s.Status(defKey)
+	must(t, err)
+	if st.Step != StepWaitZone || st.Until.IsZero() {
+		t.Fatalf("after view signed: step=%q until=%v, want wait_zone_ttl with non-zero until", st.Step, st.Until)
+	}
+	s.pass(time.Hour)
+	st, err = s.Status(defKey)
+	must(t, err)
+	if st.Step != StepPublishDS || len(st.DS) != 1 {
+		t.Fatalf("after ZoneTTL: step=%q ds=%d, want publish_ds and 1 DS", st.Step, len(st.DS))
+	}
+	must(t, confirmDS())
+
+	// 2. RollDNSSECKey: default zone signs inline with key2, while view "big" remains signed only with key1 (apart).
+	s.slices.Store(0)
+	s.step("example", store.RollDNSSECKey)
+	defSZ, err = s.SecureZone(defKey)
+	must(t, err)
+	bigSZ, err = s.SecureZone(bigKey)
+	must(t, err)
+	k2 := &defSZ.DNSSEC.Keys[0]
+	if !signsWith(defSZ.Served, k2) {
+		t.Fatal("default zone should already be signed inline with roll key2")
+	}
+	if signsWith(bigSZ.Served, k2) {
+		t.Fatal("view big should still be pending without roll key2")
+	}
+
+	s.pass(2 * time.Hour)
+	st, err = s.Status(defKey)
+	must(t, err)
+	if st.Step != StepWaitZone || !st.Until.IsZero() {
+		t.Fatalf("RollDNSSECKey while view pending: step=%q until=%v, want wait_zone_ttl and zero until", st.Step, st.Until)
+	}
+	for _, ds := range st.DS {
+		if ds.New {
+			t.Fatalf("new roll DS exposed while view big is not signed with key2: %+v", st.DS)
+		}
+	}
+	we = nil
+	if err := confirmDS(); !errors.As(err, &we) || !we.Until.IsZero() {
+		t.Fatalf("roll ConfirmDS while view pending: err=%v, want *WaitError with zero Until", err)
+	}
+
+	// Finish signing "big", wait ZoneTTL, and confirm roll DS -> enters StepWaitDS.
+	s.signedSoon()
+	s.pass(0)
+	s.pass(time.Hour)
+	must(t, confirmDS())
+
+	// 3. FinishDNSSEC in StepWaitDS must wait until ALL views are signed with the new key.
+	// Create a new large view "late" together with its 30 records in one commit while slices == 0
+	// so it enters apart/withheld from the start (never signed with key2).
+	s.slices.Store(0)
+	lateData, err := store.EncodeViewData(store.ViewData{Priority: 20, Networks: []string{"10.100.0.0/16"}})
+	must(t, err)
+	lateItems := make([]store.EditItem, 0, 31)
+	lateItems = append(lateItems, store.EditItem{
+		Key:   store.ZoneViewKey(origin, "late"),
+		Value: store.Value{Data: lateData},
+	})
+	for i := range 30 {
+		n, err := dns.ParseRelativeName(fmt.Sprintf("l%d", i), origin)
+		must(t, err)
+		set, err := dns.ParseRRset(n, dns.TypeA, 300, []string{"10.100.0.1"}, origin)
+		must(t, err)
+		lateItems = append(lateItems, store.EditItem{
+			Key:   store.RRsetViewKey(origin, "late", n, dns.TypeA),
+			Value: store.Value{RRset: &set},
+		})
+	}
+	s.commit(lateItems...)
+	lateSZ, err := s.SecureZone(store.ZoneViewKey(origin, "late"))
+	must(t, err)
+	if !isWithheld(lateSZ.Served) || signsWith(lateSZ.Served, k2) {
+		t.Fatalf("view late should be withheld/apart without key2: withheld=%v signedWithK2=%v", isWithheld(lateSZ.Served), signsWith(lateSZ.Served, k2))
+	}
+
+	// Advance far past DS TTL (24h): FinishDNSSEC must NOT run while view "late" lacks key2.
+	s.pass(48 * time.Hour)
+	d, err := s.DNSSEC(defKey)
+	must(t, err)
+	if d.State != store.DNSSECRolling || len(d.Keys) != 2 {
+		t.Fatalf("FinishDNSSEC ran prematurely while view late lacked key2: state=%s keys=%d", d.State, len(d.Keys))
+	}
+
+	// Once view "late" finishes signing with key2, tend immediately finishes the roll.
+	s.signedSoon()
+	s.pass(0)
+	d, err = s.DNSSEC(defKey)
+	must(t, err)
+	if d.State != store.DNSSECActive || len(d.Keys) != 1 {
+		t.Fatalf("expected roll to finish once all views signed with key2: state=%s keys=%d", d.State, len(d.Keys))
+	}
+}
+
+func TestSignerWaitsOfNamedViewRememberedTTL(t *testing.T) {
+	s := newSigning(t)
+	s.zone("example", 1)
+	origin := name(t, "example")
+	defKey := store.ZoneKey(origin)
+	euKey := store.ZoneViewKey(origin, "eu")
+
+	s.addView("example", "eu", store.ViewData{Priority: 10, Networks: []string{"203.0.113.0/24"}})
+	s.setViewTTL("example", "eu", "www", dns.TypeA, 300, "203.0.113.1")
+	s.start(s.tuning())
+
+	// 1. StepPublishDS: EnableDNSSEC records ZoneTTL=300s; then view "eu" raises and lowers a TTL
+	// so RememberedTTL(euKey) == 2h while RememberedTTL(defKey) == 0.
+	s.step("example", store.EnableDNSSEC)
+	s.setViewTTL("example", "eu", "cached", dns.TypeA, 7200, "203.0.113.9")
+	s.setViewTTL("example", "eu", "cached", dns.TypeA, 300, "203.0.113.9")
+	if remDef, _ := s.RememberedTTL(defKey); remDef != 0 {
+		t.Fatalf("expected default RememberedTTL == 0, got %v", remDef)
+	}
+	if remEU, _ := s.RememberedTTL(euKey); remEU != 2*time.Hour {
+		t.Fatalf("expected view eu RememberedTTL == 2h, got %v", remEU)
+	}
+	s.pass(10 * time.Minute)
+	st, err := s.Status(defKey)
+	must(t, err)
+	if st.Step != StepWaitZone || len(st.DS) != 0 || st.Left <= time.Hour {
+		t.Fatalf("StepPublishDS should honor view RememberedTTL: step=%q ds=%d left=%v", st.Step, len(st.DS), st.Left)
+	}
+	s.pass(2 * time.Hour)
+	st, err = s.Status(defKey)
+	must(t, err)
+	if st.Step != StepPublishDS || len(st.DS) != 1 {
+		t.Fatalf("after view RememberedTTL elapsed: step=%q ds=%d, want publish_ds and 1 DS", st.Step, len(st.DS))
+	}
+	s.step("example", store.ConfirmDS)
+
+	// 2. StepReplaceDS: RollDNSSECKey records ZoneTTL=300s; then view "eu" raises and lowers a TTL to 2h.
+	s.step("example", store.RollDNSSECKey)
+	s.setViewTTL("example", "eu", "cached", dns.TypeA, 7200, "203.0.113.10")
+	s.setViewTTL("example", "eu", "cached", dns.TypeA, 300, "203.0.113.10")
+	if remDef, _ := s.RememberedTTL(defKey); remDef != 0 {
+		t.Fatalf("expected default RememberedTTL == 0 during roll, got %v", remDef)
+	}
+	s.pass(10 * time.Minute)
+	st, err = s.Status(defKey)
+	must(t, err)
+	if st.Step != StepWaitZone || st.Left <= time.Hour {
+		t.Fatalf("StepReplaceDS should honor view RememberedTTL: step=%q left=%v", st.Step, st.Left)
+	}
+	for _, ds := range st.DS {
+		if ds.New {
+			t.Fatalf("new DS exposed before view RememberedTTL elapsed: %+v", st.DS)
+		}
+	}
+	s.pass(2 * time.Hour)
+	st, err = s.Status(defKey)
+	must(t, err)
+	if st.Step != StepReplaceDS {
+		t.Fatalf("after roll view RememberedTTL elapsed: step=%q, want replace_ds", st.Step)
+	}
+}
+
+type brokenNilZoneViewSource struct {
+	*store.Store
+	zone dns.Name
+}
+
+func (b brokenNilZoneViewSource) ServedSnapshot() store.ServedSnapshot {
+	snap := b.Store.ServedSnapshot()
+	if views := snap.Views(b.zone); len(views) > 0 {
+		views[0].Zone = nil
+	}
+	return snap
+}
+
+func TestResponderViewNilZoneServFail(t *testing.T) {
+	s := newSigning(t)
+	s.zone("example", 0)
+	s.set("example", "www", dns.TypeA, "192.0.2.1")
+	s.addView("example", "broken", store.ViewData{Priority: 10, Networks: []string{"10.0.0.0/8"}})
+	s.setView("example", "broken", "www", dns.TypeA, "10.0.0.1")
+
+	origin := name(t, "example")
+	defZone := s.Zones().Find(origin, dns.TypeSOA)
+	if defZone == nil {
+		t.Fatal("default zone not found")
+	}
+
+	var events []QueryLogEvent
+	logOut := &logs{}
+	r := NewResponderWithOptions(ResponderOptions{
+		Source:          brokenNilZoneViewSource{Store: s.Store, zone: origin},
+		Logger:          logOut,
+		QueryLogEnabled: true,
+		OnQueryLog:      func(ev QueryLogEvent) { events = append(events, ev) },
+	})
+
+	buf := make([]byte, dns.MaxMessageLen)
+	rep := r.Respond(buf, Query{
+		Message:   ask("www.example", dns.TypeA).pack(t),
+		Source:    netip.MustParseAddr("10.1.2.3"),
+		Transport: UDP,
+	})
+	if rep.RCode != dns.RCodeServFail {
+		t.Errorf("RCode = %v, want SERVFAIL", rep.RCode)
+	}
+	if rep.View != "broken" {
+		t.Errorf("Reply.View = %q, want %q", rep.View, "broken")
+	}
+	if rep.Zone != defZone {
+		t.Errorf("Reply.Zone = %p, want defZone %p", rep.Zone, defZone)
+	}
+	if len(events) != 1 || events[0].View != "broken" || events[0].Zone != "example" || events[0].RCode != dns.RCodeServFail {
+		t.Errorf("QueryLogEvents = %+v, want single SERVFAIL event for view broken on example", events)
+	}
+	logOut.mu.Lock()
+	lines := append([]string(nil), logOut.lines...)
+	logOut.mu.Unlock()
+	for _, line := range lines {
+		if strings.Contains(line, "panic") {
+			t.Fatalf("unexpected panic logged: %s", line)
+		}
+	}
+}
+
+func TestSignerStatusNamedViewKey(t *testing.T) {
+	s := newSigning(t)
+	s.zone("example", 1)
+	origin := name(t, "example")
+	defKey := store.ZoneKey(origin)
+	viewKey := store.ZoneViewKey(origin, "internal")
+
+	s.addView("example", "internal", store.ViewData{Priority: 10, Networks: []string{"10.0.0.0/8"}})
+	s.setView("example", "internal", "www", dns.TypeA, "10.0.0.1")
+	s.start(s.tuning())
+
+	// 1. StepWaitZone (leftAt): Status on named view key must read default-zone waits.
+	s.step("example", store.EnableDNSSEC)
+	s.pass(0)
+	s.pass(2 * time.Minute)
+	stDef, err := s.Status(defKey)
+	must(t, err)
+	stView, err := s.Status(viewKey)
+	must(t, err)
+	if stView.Step != StepWaitZone || stView.Left != stDef.Left || stView.Left >= 5*time.Minute {
+		t.Fatalf("Status(viewKey) in StepWaitZone = (step=%q left=%v), default = (step=%q left=%v)", stView.Step, stView.Left, stDef.Step, stDef.Left)
+	}
+
+	// 2. StepWaitDS (leftOfDSAt): Status on named view key must read default-zone DS waits.
+	s.pass(10 * time.Minute)
+	s.step("example", store.ConfirmDS)
+	s.step("example", store.RollDNSSECKey)
+	s.pass(0)
+	s.pass(10 * time.Minute)
+	s.step("example", store.ConfirmDS)
+	s.pass(0)
+	s.pass(12 * time.Hour)
+	stDef, err = s.Status(defKey)
+	must(t, err)
+	stView, err = s.Status(viewKey)
+	must(t, err)
+	if stView.Step != StepWaitDS || stView.Left != stDef.Left || stView.Left >= 24*time.Hour {
+		t.Fatalf("Status(viewKey) in StepWaitDS = (step=%q left=%v), default = (step=%q left=%v)", stView.Step, stView.Left, stDef.Step, stDef.Left)
+	}
+}
+
+// noViewSourceStore wraps a ZoneStore without implementing ViewSource, exercising the !hasSnap
+// fallback paths in Signer.servedSnapshot, findServed, and eachServed.
+type noViewSourceStore struct {
+	ZoneStore
+	mu        sync.Mutex
+	notSigned []store.NotSigned
+}
+
+func (n *noViewSourceStore) NotSigned() []store.NotSigned {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.notSigned != nil {
+		return append([]store.NotSigned(nil), n.notSigned...)
+	}
+	return n.ZoneStore.NotSigned()
+}
+
+func TestSignerFallbackWithoutViewSourceAndViewLogFields(t *testing.T) {
+	s := newSigning(t)
+	s.zone("example", 1)
+	origin := name(t, "example")
+	viewKey := store.ZoneViewKey(origin, "internal")
+	missingViewKey := store.ZoneViewKey(origin, "missing")
+
+	s.addView("example", "internal", store.ViewData{Priority: 10, Networks: []string{"10.0.0.0/8"}})
+	s.setView("example", "internal", "www", dns.TypeA, "10.0.0.1")
+
+	wrapped := &noViewSourceStore{ZoneStore: s.Store}
+	if _, ok := any(wrapped).(ViewSource); ok {
+		t.Fatal("noViewSourceStore must not implement ViewSource")
+	}
+
+	logOut := &logs{}
+	signer := newSigner(SignerOptions{Store: wrapped, Logger: logOut}, s.tuning())
+	must(t, signer.Start(t.Context()))
+	t.Cleanup(func() { must(t, signer.Shutdown(context.Background())) })
+	s.Signer = signer
+	s.log = logOut
+
+	s.step("example", store.EnableDNSSEC)
+
+	// Stats uses eachServed with !hasSnap and counts both default zone and named view.
+	stats := signer.Stats()
+	if stats.Zones[StateSigned] != 2 {
+		t.Fatalf("Stats without ViewSource: StateSigned=%d, want 2 (%+v)", stats.Zones[StateSigned], stats.Zones)
+	}
+
+	// Simulate signing failure on named view and a nonexistent view: exercises findServed (!hasSnap)
+	// and zoneLogFields with k.View != "".
+	wrapped.mu.Lock()
+	wrapped.notSigned = []store.NotSigned{
+		{Zone: viewKey, Err: errors.New("simulated view signing error")},
+		{Zone: missingViewKey, Err: errors.New("simulated missing view error")},
+	}
+	wrapped.mu.Unlock()
+	signer.report()
+
+	if !s.logged("a zone is not signed as it should be", "zone=", "example", "view=", "internal", "outdated", "simulated view signing error") {
+		t.Errorf("expected named view signing failure log with view=internal: %v", logOut.lines)
+	}
+	if !s.logged("a zone is not signed as it should be", "zone=", "example", "view=", "missing", "unsigned") {
+		t.Errorf("expected missing view signing failure log with view=missing: %v", logOut.lines)
+	}
+
+	// Clear simulated failures and report recovery: exercises findServed (!hasSnap) and recovery log with view=internal.
+	wrapped.mu.Lock()
+	wrapped.notSigned = nil
+	wrapped.mu.Unlock()
+	signer.report()
+
+	if !s.logged("a zone is signed as it should be", "zone=", "example", "view=", "internal") {
+		t.Errorf("expected named view recovery log with view=internal: %v", logOut.lines)
+	}
+
+	// Also verify findServed returns nil for a missing view when hasSnap == true.
+	snap := s.ServedSnapshot()
+	if got := findServed(snap.Zones, snap, true, s.SecureZones(), missingViewKey); got != nil {
+		t.Errorf("findServed(hasSnap=true, missing) = %v, want nil", got)
 	}
 }

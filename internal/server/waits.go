@@ -98,31 +98,32 @@ func (s *Signer) dsWaitTotal(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey
 	return fact.Lasts()
 }
 
-// allViewsSignWith reports whether the default zone z and every active named view of the same zone
-// in all are currently signed with key k.
+// allViewsSignWith reports whether z and every other served view (default or named) of the same
+// zone in all are currently signed with key k.
 func allViewsSignWith(all []store.SecureZone, z *store.SecureZone, k *store.DNSSECKey) bool {
 	if !signsWith(z.Served, k) {
 		return false
 	}
 	for i := range all {
 		v := &all[i]
-		if v.Key.View != "" && v.Key.Zone.Equal(z.Key.Zone) && !signsWith(v.Served, k) {
+		if v.Key != z.Key && v.Key.Zone.Equal(z.Key.Zone) && !signsWith(v.Served, k) {
 			return false
 		}
 	}
 	return true
 }
 
-// waitsOf returns what a default-view zone waits for.
+// waitsOf returns what a zone waits for.
 //
 // For the DS of a key, the time counts from when this server knew that its removal was confirmed. For what the zone
 // answered before its new key, it counts while the answers (including all active named views) have it: a zone that
 // takes long to sign goes on without it after the request.
 func (s *Signer) waitsOf(z *store.SecureZone, all []store.SecureZone) map[string]wait {
 	waits := map[string]wait{}
-	remZone, _ := s.store.RememberedTTL(z.Key)
+	def := defaultZoneKey(z.Key)
+	remZone, _ := s.store.RememberedTTL(def)
 	for i := range all {
-		if all[i].Key.View != "" && all[i].Key.Zone.Equal(z.Key.Zone) {
+		if all[i].Key.View != "" && all[i].Key.Zone.Equal(def.Zone) {
 			vz, _ := s.store.RememberedTTL(all[i].Key)
 			remZone = max(remZone, vz)
 		}
@@ -409,13 +410,14 @@ func (s *Signer) spareSigns(zone store.Key, d *store.DNSSEC, k *store.DNSSECKey)
 // leftAt returns for how long a step of the administrator still has to wait at monotonic instant run,
 // and whether the time is passing.
 func (s *Signer) leftAt(z *store.SecureZone, run time.Duration) (left time.Duration, counting bool) {
+	def := defaultZoneKey(z.Key)
 	if waitsForZone(&z.DNSSEC) {
 		k := &z.DNSSEC.Keys[0]
 		w := s.waitsOf(z, s.store.SecureZones())[keyWait(k)]
 		s.mu.Lock()
-		known := s.waits[waitKey{z.Key, keyWait(k)}]
+		known := s.waits[waitKey{def, keyWait(k)}]
 		extra := max(0, run-s.counted)
-		ttl, again := s.uncovered[z.Key]
+		ttl, again := s.uncovered[def]
 		s.mu.Unlock()
 		total, elapsed := max(w.total, known.total, ttl), known.elapsed
 		if known.counting {
@@ -425,7 +427,7 @@ func (s *Signer) leftAt(z *store.SecureZone, run time.Duration) (left time.Durat
 			elapsed = 0
 		}
 		if s.group != nil {
-			elapsed = min(elapsed, s.group.Served(z.Key, k.ID))
+			elapsed = min(elapsed, s.group.Served(def, k.ID))
 		}
 		return max(0, total-elapsed), w.counting
 	}
@@ -438,13 +440,14 @@ func (s *Signer) leftAt(z *store.SecureZone, run time.Duration) (left time.Durat
 // leftOfDSAt returns for how long the DS of the keys that go away may still count for a resolver at
 // monotonic instant run or, below zero, since when none does.
 func (s *Signer) leftOfDSAt(z *store.SecureZone, run time.Duration) time.Duration {
+	def := defaultZoneKey(z.Key)
 	left := time.Duration(math.MinInt64)
 	waits := s.waitsOf(z, nil)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	extra := max(0, run-s.counted)
 	for _, k := range removedKeys(&z.DNSSEC) {
-		known := s.waits[waitKey{z.Key, dsWait(k)}]
+		known := s.waits[waitKey{def, dsWait(k)}]
 		elapsed := known.elapsed
 		if known.counting {
 			elapsed += extra
