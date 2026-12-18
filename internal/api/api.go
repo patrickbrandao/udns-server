@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/geoip"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -39,6 +41,9 @@ type Store interface {
 
 	ZoneInfo(zone store.Key) (store.ZoneInfo, bool)
 	ZoneInfos() []store.ZoneInfo
+	ViewInfo(zone dns.Name, view string) (store.ViewInfo, bool)
+	ListViews(ctx context.Context, zone dns.Name) ([]store.ViewInfo, error)
+	HasCountryViews() bool
 	SetDetails(ctx context.Context, zone store.Key, sets []store.SetID, size int) (details []store.SetDetails, read int, err error)
 	Commit(ctx context.Context, e store.Edit) (store.Result, error)
 	Preview(ctx context.Context, e store.Edit) (store.Result, error)
@@ -60,6 +65,18 @@ type Store interface {
 // *ulog.Logger implements this interface directly.
 type QueryLogReader interface {
 	ReadQueries(filter ulog.QueryFilter) (ulog.QueryPage, error)
+}
+
+// GeoIPProvider reports the status of the local GeoIP MMDB database for GET /status.
+// *geoip.Watcher implements this interface directly.
+type GeoIPProvider interface {
+	Status() geoip.Status
+}
+
+// DoHResponder answers wire-format DNS queries received over HTTPS (RFC 8484, specs/018).
+// *server.Responder implements this interface directly.
+type DoHResponder interface {
+	RespondDoH(ctx context.Context, source netip.Addr, port uint16, query []byte) (reply []byte, limited bool, ok bool)
 }
 
 // BackupStatus describes the current state of automatic backups for GET /status warnings.
@@ -92,6 +109,11 @@ type Options struct {
 	BackupStatus func() BackupStatus
 	// CertStatus reports HTTPS certificate renewal state for GET /status warnings (certificate_not_renewed).
 	CertStatus func() CertStatus
+	// GeoIP reports the status of the local GeoIP MMDB database for GET /status.
+	// When nil, GET /status reports configured=false, loaded=false, updated_at=null.
+	GeoIP GeoIPProvider
+	// DoH answers RFC 8484 DNS-over-HTTPS queries at /dns-query when non-nil.
+	DoH DoHResponder
 	// OnSwitchChange is called after a local switch (query_log or debug) is updated via PUT /query-log or PUT /debug.
 	OnSwitchChange func(store.SwitchName, store.SwitchState)
 	// Server is server.name.
@@ -153,6 +175,9 @@ func (a *API) SetTrustedProxies(proxies []netip.Prefix) { a.proxies.Store(&proxi
 
 // IsProxy reports whether an address is of a proxy of the list.
 func (a *API) IsProxy(address netip.Addr) bool { return contains(*a.proxies.Load(), address) }
+
+// DoHEnabled reports whether the RFC 8484 /dns-query endpoint is active.
+func (a *API) DoHEnabled() bool { return a != nil && a.DoH != nil }
 
 // waiting reports whether the server still waits for the first whole copy of the data of its group.
 func (a *API) waiting() bool { return a.Waiting != nil && a.Waiting() }

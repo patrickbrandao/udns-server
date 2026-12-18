@@ -268,6 +268,10 @@ func (r *request) pick(z store.ZoneInfo, after store.SetID, f setFilter, limit i
 
 // listRRsets finds the sets of the page in the zone in memory, and reads only these from the database.
 func (a *API) listRRsets(r *request) (reply, error) {
+	view, err := r.viewParam()
+	if err != nil {
+		return reply{}, err
+	}
 	limit, last, err := r.pageOf()
 	if err != nil {
 		return reply{}, err
@@ -288,7 +292,8 @@ func (a *API) listRRsets(r *request) (reply, error) {
 		return reply{}, err
 	}
 	defer free()
-	z, ok := a.Store.ZoneInfo(store.ZoneKey(r.zone))
+	zoneKey := store.ZoneViewKey(r.zone, view)
+	z, ok := a.Store.ZoneInfo(zoneKey)
 	if !ok {
 		return reply{}, notFound()
 	}
@@ -300,7 +305,7 @@ func (a *API) listRRsets(r *request) (reply, error) {
 	ids = ids[:min(len(ids), limit)]
 	out, size := page{Items: []json.RawMessage{}}, 0
 	for len(ids) > 0 && size < pageSize {
-		details, read, err := a.Store.SetDetails(r, store.ZoneKey(r.zone), ids, min(detailsChunk, pageSize-size))
+		details, read, err := a.Store.SetDetails(r, zoneKey, ids, min(detailsChunk, pageSize-size))
 		if err != nil {
 			return reply{}, err
 		}
@@ -325,8 +330,8 @@ func (a *API) listRRsets(r *request) (reply, error) {
 }
 
 // currentSet returns a set as it is now, or nil when it does not exist.
-func (a *API) currentSet(r *request, id store.SetID) (*store.SetDetails, error) {
-	details, _, err := a.Store.SetDetails(r, store.ZoneKey(r.zone), []store.SetID{id}, 1)
+func (a *API) currentSet(r *request, view string, id store.SetID) (*store.SetDetails, error) {
+	details, _, err := a.Store.SetDetails(r, store.ZoneViewKey(r.zone, view), []store.SetID{id}, 1)
 	if err != nil || len(details) == 0 {
 		return nil, err
 	}
@@ -334,6 +339,15 @@ func (a *API) currentSet(r *request, id store.SetID) (*store.SetDetails, error) 
 }
 
 func (a *API) getRRset(r *request) (reply, error) {
+	view, err := r.viewParam()
+	if err != nil {
+		return reply{}, err
+	}
+	if view != "" {
+		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
+			return reply{}, notFound()
+		}
+	}
 	id, badName, badType := r.setOfPath()
 	if badName != "" || badType != "" {
 		return reply{}, notFound()
@@ -341,7 +355,7 @@ func (a *API) getRRset(r *request) (reply, error) {
 	if err := r.allow(auth.ReadRecords, id); err != nil {
 		return reply{}, err
 	}
-	d, err := a.currentSet(r, id)
+	d, err := a.currentSet(r, view, id)
 	if err != nil {
 		return reply{}, err
 	}
@@ -392,6 +406,15 @@ func (f finding) about(id store.SetID, zone dns.Name) finding {
 }
 
 func (a *API) putRRset(r *request) (reply, error) {
+	view, err := r.viewParam()
+	if err != nil {
+		return reply{}, err
+	}
+	if view != "" {
+		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
+			return reply{}, notFound()
+		}
+	}
 	f, err := readForm(r.body)
 	if err != nil {
 		return reply{}, err
@@ -402,6 +425,8 @@ func (a *API) putRRset(r *request) (reply, error) {
 	}
 	if badType != "" {
 		f.fail("type", "%s", badType)
+	} else if view != "" && isViewForbiddenType(id.Type) {
+		f.fail("type", "%s", sentence(store.ErrViewForbiddenType))
 	}
 	if len(f.findings) == 0 {
 		// What an ACME token may not change is refused as such, whatever is wrong in the rest.
@@ -413,9 +438,9 @@ func (a *API) putRRset(r *request) (reply, error) {
 	if err := f.done(); err != nil {
 		return reply{}, err
 	}
-	result, err := a.edit(r, []store.EditItem{{Key: store.RRsetKey(r.zone, id.Name, id.Type), Base: r.base, Value: value}})
+	result, err := a.edit(r, []store.EditItem{{Key: store.RRsetViewKey(r.zone, view, id.Name, id.Type), Base: r.base, Value: value}})
 	if err != nil {
-		return reply{}, a.setProblem(r, id, err)
+		return reply{}, a.setProblem(r, view, id, err)
 	}
 	var warnings []finding
 	for _, note := range notes {
@@ -426,12 +451,24 @@ func (a *API) putRRset(r *request) (reply, error) {
 }
 
 func (a *API) deleteRRset(r *request) (reply, error) {
+	view, err := r.viewParam()
+	if err != nil {
+		return reply{}, err
+	}
+	if view != "" {
+		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
+			return reply{}, notFound()
+		}
+	}
 	id, badName, badType := r.setOfPath()
 	if badName != "" || badType != "" {
 		return reply{}, notFound()
 	}
-	if _, err := a.edit(r, []store.EditItem{{Key: store.RRsetKey(r.zone, id.Name, id.Type), Base: r.base}}); err != nil {
-		p := a.setProblem(r, id, err)
+	if view != "" && isViewForbiddenType(id.Type) {
+		return reply{}, invalid("invalid_request", fieldFinding("type", sentence(store.ErrViewForbiddenType)))
+	}
+	if _, err := a.edit(r, []store.EditItem{{Key: store.RRsetViewKey(r.zone, view, id.Name, id.Type), Base: r.base}}); err != nil {
+		p := a.setProblem(r, view, id, err)
 		if e, ok := errors.AsType[*problem](p); ok && e.code == "version_conflict" && e.extra["current"] == nil {
 			return reply{}, notFound() // as for any other item that is to be deleted
 		}
@@ -455,9 +492,14 @@ func (a *API) edit(r *request, items []store.EditItem) (store.Result, error) {
 }
 
 // setProblem returns what the client gets for a change of one set that was refused.
-func (a *API) setProblem(r *request, id store.SetID, err error) error {
+func (a *API) setProblem(r *request, view string, id store.SetID, err error) error {
 	if _, ok := errors.AsType[*store.ConflictError](err); ok {
-		d, err := a.currentSet(r, id)
+		if view != "" {
+			if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
+				return notFound()
+			}
+		}
+		d, err := a.currentSet(r, view, id)
 		if err != nil {
 			return err
 		}
@@ -475,6 +517,15 @@ func (a *API) setProblem(r *request, id store.SetID, err error) error {
 const maxBatch = store.MaxBatchItems
 
 func (a *API) createBatch(r *request) (reply, error) {
+	view, err := r.viewParam()
+	if err != nil {
+		return reply{}, err
+	}
+	if view != "" {
+		if _, ok := a.Store.ViewInfo(r.zone, view); !ok {
+			return reply{}, notFound()
+		}
+	}
 	f, err := readForm(r.body)
 	if err != nil {
 		return reply{}, err
@@ -487,7 +538,7 @@ func (a *API) createBatch(r *request) (reply, error) {
 	var items []store.EditItem
 	var warnings []finding
 	for i, change := range f.objects("changes", maxBatch) {
-		item, notes := r.readChange(change)
+		item, notes := r.readChange(change, view)
 		id := store.SetID{Name: item.Key.Name, Type: item.Key.Type}
 		// place says where a finding is. The name and the type only go when they are right.
 		place := func(found finding) finding {
@@ -510,7 +561,7 @@ func (a *API) createBatch(r *request) (reply, error) {
 	}
 	result, err := a.edit(r, items)
 	if e, ok := errors.AsType[*store.ConflictError](err); ok {
-		return reply{}, a.batchConflict(r, e)
+		return reply{}, a.batchConflict(r, view, e)
 	}
 	if e, ok := errors.AsType[*store.InvalidError](err); ok {
 		return reply{}, r.refusal(e.Items, true)
@@ -523,9 +574,12 @@ func (a *API) createBatch(r *request) (reply, error) {
 }
 
 // readChange reads one change of a batch. The type of the key is zero when the name or the type are wrong.
-func (r *request) readChange(f *form) (item store.EditItem, notes []string) {
+func (r *request) readChange(f *form, view string) (item store.EditItem, notes []string) {
 	op := f.word("op", "put", "delete")
 	id := r.readSetID(f)
+	if view != "" && id.Type != 0 && isViewForbiddenType(id.Type) {
+		f.fail("type", "%s", sentence(store.ErrViewForbiddenType))
+	}
 	if f.known["version"] = true; op == "put" {
 		if f.orNull("version", func() { item.Base = f.version("version") }) {
 			item.Base = store.Version{}
@@ -536,7 +590,7 @@ func (r *request) readChange(f *form) (item store.EditItem, notes []string) {
 	} else {
 		f.known["ttl"], f.known["records"] = true, true // the operation is what is wrong
 	}
-	item.Key = store.RRsetKey(r.zone, id.Name, id.Type)
+	item.Key = store.RRsetViewKey(r.zone, view, id.Name, id.Type)
 	return item, notes
 }
 
@@ -573,7 +627,12 @@ func (f *form) version(name string) store.Version {
 }
 
 // batchConflict returns the problem of a batch with sets that changed after they were read, with them as they are now.
-func (a *API) batchConflict(r *request, e *store.ConflictError) error {
+func (a *API) batchConflict(r *request, viewName string, e *store.ConflictError) error {
+	if viewName != "" {
+		if _, ok := a.Store.ViewInfo(r.zone, viewName); !ok {
+			return notFound()
+		}
+	}
 	type view struct {
 		Index   int             `json:"index"`
 		Name    string          `json:"name"`
@@ -586,7 +645,7 @@ func (a *API) batchConflict(r *request, e *store.ConflictError) error {
 		if size >= pageSize {
 			break // the client reads these again, and finds the others in the next attempt
 		}
-		d, err := a.currentSet(r, store.SetID{Name: c.Key.Name, Type: c.Key.Type})
+		d, err := a.currentSet(r, viewName, store.SetID{Name: c.Key.Name, Type: c.Key.Type})
 		if err != nil {
 			return err
 		}

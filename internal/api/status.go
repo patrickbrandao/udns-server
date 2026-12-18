@@ -6,21 +6,30 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/patrickbrandao/udns-server/internal/geoip"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
 // status is the schema Status of the contract.
 type status struct {
-	Server         string    `json:"server"`
-	State          string    `json:"state"`
-	Since          time.Time `json:"since"`
-	PeersTotal     int       `json:"peers_total"`
-	PeersConnected int       `json:"peers_connected"`
-	PendingBatches uint64    `json:"pending_batches"`
-	MissingSecrets int       `json:"missing_secrets"`
-	QueryLog       toggle    `json:"query_log"`
-	Debug          toggle    `json:"debug"`
-	Warnings       []warning `json:"warnings"`
+	Server         string      `json:"server"`
+	State          string      `json:"state"`
+	Since          time.Time   `json:"since"`
+	PeersTotal     int         `json:"peers_total"`
+	PeersConnected int         `json:"peers_connected"`
+	PendingBatches uint64      `json:"pending_batches"`
+	MissingSecrets int         `json:"missing_secrets"`
+	QueryLog       toggle      `json:"query_log"`
+	Debug          toggle      `json:"debug"`
+	GeoIP          geoipStatus `json:"geoip"`
+	Warnings       []warning   `json:"warnings"`
+}
+
+// geoipStatus is the schema GeoipStatus of the contract.
+type geoipStatus struct {
+	Configured bool       `json:"configured"`
+	Loaded     bool       `json:"loaded"`
+	UpdatedAt  *time.Time `json:"updated_at"`
 }
 
 // toggle is the schema Switch of the contract.
@@ -86,6 +95,18 @@ func (a *API) getStatus(r *request) (reply, error) {
 	}
 	s.QueryLog = toggle{Enabled: ql.Enabled, Until: ql.Until}
 	s.Debug = toggle{Enabled: dbg.Enabled, Until: dbg.Until}
+	var gs geoip.Status
+	if a.GeoIP != nil {
+		gs = a.GeoIP.Status()
+	}
+	s.GeoIP = geoipStatus{
+		Configured: gs.Configured,
+		Loaded:     gs.Loaded,
+	}
+	if gs.Loaded && !gs.UpdatedAt.IsZero() {
+		u := gs.UpdatedAt.UTC().Truncate(time.Millisecond)
+		s.GeoIP.UpdatedAt = &u
+	}
 	administrators, err := a.Auth.Administrators(r)
 	if err != nil {
 		return reply{}, err
@@ -119,6 +140,13 @@ func (a *API) getStatus(r *request) (reply, error) {
 		case bs.Failing:
 			warn("backup_failed", statusErrorDetail("The last automatic backup failed.", bs.LastError))
 		}
+	}
+	if r.identity.Account.Administrator && a.Store.HasCountryViews() && !gs.Loaded {
+		detail := "Country views are configured, but no GeoIP database is loaded. Country conditions will not match."
+		if gs.Configured && gs.Err != nil {
+			detail = "The configured GeoIP database could not be loaded; country view conditions will not match. The server log has the cause."
+		}
+		warn("geoip_unavailable", detail)
 	}
 	return reply{body: s}, nil
 }

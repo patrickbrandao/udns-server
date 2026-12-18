@@ -5,6 +5,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+### Added
+
+- HTTP API for named zone views (`/api/v1/zones/{zone}/views`, `/api/v1/zones/{zone}/views/{view}`, optional `?view=`
+  query parameter on RRset and batch routes, `status.geoip` and administrator-only `geoip_unavailable` warning in
+  `GET /api/v1/status`), RFC 8484 DNS-over-HTTPS endpoint (`/dns-query` `GET` and `POST` with transport security and
+  trusted-proxy IP propagation), role-matrix coverage, and documentation (`docs/views.md`, `docs/dot-doh.md`,
+  `docs/api.md`, `docs/README.md`).
+
 ## [0.1.0] - 2026-12-17
 
 First complete MVP release (`D-0007`), verified at full reference scale (5 synchronized servers, 500 DNSSEC-signed zones,

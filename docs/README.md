@@ -16,6 +16,8 @@ User documentation for operators, administrators and developers, derived from th
 - [Docker](docker.md)
 - [Storage](storage.md)
 - [DNS protocol](dns.md)
+- [Views and GeoIP](views.md)
+- [DNS over TLS and DNS over HTTPS](dot-doh.md)
 - [DNSSEC: keys, waits and renewal](dnssec.md)
 - [Accounts and access](accounts.md)
 - [Synchronization](sync.md)
