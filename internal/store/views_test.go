@@ -1831,3 +1831,234 @@ func TestViewDefaultFloorMutations(t *testing.T) {
 	}
 	assertViewPriority(t, "D-after-T4-T5-T6(on T2)", d, 55)
 }
+
+func TestEditPreviousOutOfOrderAndOrphanViews(t *testing.T) {
+	t.Run("default-zone-out-of-order-put-before-create", func(t *testing.T) {
+		ctx := t.Context()
+		s := newServer(t)
+		z := name("ooo-zone.test.")
+		zk := ZoneKey(z)
+
+		// Receive an out-of-order OpPut for the default zone before any OpCreate arrives.
+		// Created.Zone is an earlier unseen creation version; r.created stays zero so exists == false.
+		createVer := Version{Time: milliseconds(s.clock) - 2000, Server: ServerID(0xA111)}
+		putVer := Version{Time: milliseconds(s.clock) - 1000, Server: ServerID(0xA111)}
+		const putPayload = `{"note":"out-of-order"}`
+		s.receive(t, madeBatch(putVer, 2, Change{
+			Key:             zk,
+			Op:              OpPut,
+			Value:           Value{Data: []byte(putPayload)},
+			Created:         Creations{Zone: createVer},
+			PreviousVersion: createVer,
+		}))
+
+		if _, err := s.Item(ctx, zk); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Item(zone) before local OpCreate = %v, want ErrNotFound", err)
+		}
+
+		items := newZone("ooo-zone.test.")
+		items[0].Value = Value{Data: []byte(`{"note":"local-create"}`)}
+		res, err := s.Commit(ctx, Edit{Author: "admin", Source: SourceAPI, Items: items})
+		if err != nil {
+			t.Fatalf("Commit local create over out-of-order OpPut: %v", err)
+		}
+		if res.Changes[0].Key != zk || res.Changes[0].Op != OpCreate {
+			t.Fatalf("Changes[0] = (%s, %s), want (%s, create)", res.Changes[0].Key, res.Changes[0].Op, zk)
+		}
+		if string(res.Changes[0].Previous.Data) != putPayload {
+			t.Fatalf("Result.Changes[0].Previous = %q, want %q", string(res.Changes[0].Previous.Data), putPayload)
+		}
+		if res.Changes[0].PreviousVersion != putVer {
+			t.Fatalf("Result.Changes[0].PreviousVersion = %s, want %s", res.Changes[0].PreviousVersion, putVer)
+		}
+
+		// Confirm the persisted batch records the same Previous value.
+		batches, err := s.Batches(ctx, s.ServerID(), res.Seq-1, 1)
+		if err != nil || len(batches) != 1 {
+			t.Fatalf("Batches(%d) = (%d, %v), want 1", res.Seq, len(batches), err)
+		}
+		if string(batches[0].Changes[0].Previous.Data) != putPayload {
+			t.Fatalf("persisted batch Changes[0].Previous = %q, want %q", string(batches[0].Changes[0].Previous.Data), putPayload)
+		}
+	})
+
+	t.Run("account-out-of-order-put-before-create", func(t *testing.T) {
+		ctx := t.Context()
+		s := newServer(t)
+		ak := Key{Kind: KindAccount, Account: "alice"}
+
+		createVer := Version{Time: milliseconds(s.clock) - 2000, Server: ServerID(0xA222)}
+		putVer := Version{Time: milliseconds(s.clock) - 1000, Server: ServerID(0xA222)}
+		const putPayload = `{"role":"editor"}`
+		s.receive(t, madeBatch(putVer, 2, Change{
+			Key:             ak,
+			Op:              OpPut,
+			Value:           Value{Data: []byte(putPayload)},
+			Created:         Creations{Account: createVer},
+			PreviousVersion: createVer,
+		}))
+
+		if _, err := s.Item(ctx, ak); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Item(account) before local OpCreate = %v, want ErrNotFound", err)
+		}
+
+		res, err := s.Commit(ctx, Edit{
+			Author: "admin", Source: SourceAPI,
+			Items: []EditItem{{Key: ak, Value: Value{Data: []byte(`{"role":"admin"}`)}}},
+		})
+		if err != nil {
+			t.Fatalf("Commit account create over out-of-order OpPut: %v", err)
+		}
+		if res.Changes[0].Op != OpCreate {
+			t.Fatalf("Changes[0].Op = %s, want create", res.Changes[0].Op)
+		}
+		if string(res.Changes[0].Previous.Data) != putPayload {
+			t.Fatalf("Changes[0].Previous = %q, want %q", string(res.Changes[0].Previous.Data), putPayload)
+		}
+	})
+
+	t.Run("named-view-post-floor-out-of-order-put-preserves-previous", func(t *testing.T) {
+		ctx := t.Context()
+		s := newServer(t)
+		z := name("ooo-view.test.")
+		vk := ZoneViewKey(z, "br")
+
+		// Create, delete, and recreate default zone so def.floor > 0.
+		s.commit(t, newZone("ooo-view.test.")...)
+		defItem, err := s.Item(ctx, ZoneKey(z))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.after(time.Second)
+		s.commit(t, EditItem{Key: ZoneKey(z), Base: defItem.Version})
+		s.after(time.Second)
+		recreateVer := s.commit(t, newZone("ooo-view.test.")...).Version
+
+		// Receive an out-of-order OpPut for view "br" created AFTER def.floor (recreateVer),
+		// without its OpCreate having arrived yet.
+		viewCreateVer := Version{Time: recreateVer.Time + 1000, Server: ServerID(0xA333)}
+		viewPutVer := Version{Time: recreateVer.Time + 2000, Server: ServerID(0xA333)}
+		putVal := mustEncodeView(t, ViewData{Priority: 42, Countries: []string{"BR"}})
+		s.receive(t, madeBatch(viewPutVer, 2, Change{
+			Key:             vk,
+			Op:              OpPut,
+			Value:           putVal,
+			Created:         Creations{Zone: viewCreateVer},
+			PreviousVersion: viewCreateVer,
+		}))
+
+		if _, err := s.Item(ctx, vk); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Item(view) before local OpCreate = %v, want ErrNotFound", err)
+		}
+
+		s.after(5 * time.Second)
+		res, err := s.Commit(ctx, Edit{
+			Author: "admin", Source: SourceAPI,
+			Items: []EditItem{{Key: vk, Value: mustEncodeView(t, ViewData{Priority: 10, Countries: []string{"BR"}})}},
+		})
+		if err != nil {
+			t.Fatalf("Commit view create over post-floor OpPut: %v", err)
+		}
+		if res.Changes[0].Op != OpCreate {
+			t.Fatalf("Changes[0].Op = %s, want create", res.Changes[0].Op)
+		}
+		if string(res.Changes[0].Previous.Data) != string(putVal.Data) {
+			t.Fatalf("Changes[0].Previous = %q, want %q", string(res.Changes[0].Previous.Data), string(putVal.Data))
+		}
+	})
+
+	t.Run("orphan-view-does-not-leak-previous", func(t *testing.T) {
+		ctx := t.Context()
+		// Case 1: Default zone is deleted (!def.exists), a late view arrives from a partitioned peer,
+		// and a local commit recreates default zone + view in the same batch.
+		s1 := newServer(t)
+		z1 := name("orphan-prev-1.test.")
+		vk1 := ZoneViewKey(z1, "br")
+		s1.commit(t, newZone("orphan-prev-1.test.")...)
+		def1, err := s1.Item(ctx, ZoneKey(z1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s1.after(time.Second)
+		s1.commit(t, EditItem{Key: ZoneKey(z1), Base: def1.Version})
+
+		s1.after(time.Second)
+		lateVer := Version{Time: milliseconds(s1.clock), Server: ServerID(0xA444)}
+		s1.receive(t, madeBatch(lateVer, 1, Change{
+			Key:     vk1,
+			Op:      OpCreate,
+			Value:   mustEncodeView(t, ViewData{Priority: 77, Countries: []string{"BR"}}),
+			Created: Creations{Zone: lateVer},
+		}))
+
+		s1.after(time.Second)
+		items1 := append(newZone("orphan-prev-1.test."), EditItem{
+			Key:   vk1,
+			Value: mustEncodeView(t, ViewData{Priority: 10, Countries: []string{"BR"}}),
+		})
+		res1, err := s1.Commit(ctx, Edit{Author: "admin", Source: SourceAPI, Items: items1})
+		if err != nil {
+			t.Fatalf("recreate default + view over late orphan: %v", err)
+		}
+		var foundView bool
+		for _, c := range res1.Changes {
+			if c.Key == vk1 {
+				foundView = true
+				if !c.Previous.IsZero() {
+					t.Fatalf("orphan view (!def.exists) leaked Previous = %q, want zero", string(c.Previous.Data))
+				}
+			}
+		}
+		if !foundView {
+			t.Fatalf("view change %s not found in Result.Changes", vk1)
+		}
+
+		// Case 2: Default zone exists with def.floor > 0, and stale orphan view rows exist in SQLite
+		// (one with version < def.floor, and one with version > def.floor but zone_created < def.floor).
+		s2 := newServer(t)
+		z2 := name("orphan-prev-2.test.")
+		s2.commit(t, newZone("orphan-prev-2.test.")...)
+		def2, err := s2.Item(ctx, ZoneKey(z2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2.after(time.Second)
+		s2.commit(t, EditItem{Key: ZoneKey(z2), Base: def2.Version})
+		s2.after(time.Second)
+		recreateVer := s2.commit(t, newZone("orphan-prev-2.test.")...).Version
+
+		staleBeforeFloor := Version{Time: recreateVer.Time - 5000, Server: ServerID(0xA555)}
+		staleAfterFloor := Version{Time: recreateVer.Time + 500, Server: ServerID(0xA666)}
+		staleVal := mustEncodeView(t, ViewData{Priority: 88, Countries: []string{"US"}}).Data
+		if err := s2.update(ctx, func(tx *txn) error {
+			if _, err := tx.exec(`INSERT INTO item (kind, zone, view, account, id, version, value, private, private_missing, zone_created, account_created, floor, created, newest)
+				VALUES ('zone', ?, 'stale1', '', '', ?, ?, NULL, 0, ?, ?, ?, ?, ?)`,
+				nameKey(z2), staleBeforeFloor.bytes(), staleVal,
+				staleBeforeFloor.bytes(), Version{}.bytes(), Version{}.bytes(), staleBeforeFloor.bytes(), staleBeforeFloor.bytes()); err != nil {
+				return err
+			}
+			_, err := tx.exec(`INSERT INTO item (kind, zone, view, account, id, version, value, private, private_missing, zone_created, account_created, floor, created, newest)
+				VALUES ('zone', ?, 'stale2', '', '', ?, ?, NULL, 0, ?, ?, ?, ?, ?)`,
+				nameKey(z2), staleAfterFloor.bytes(), staleVal,
+				staleBeforeFloor.bytes(), Version{}.bytes(), Version{}.bytes(), staleBeforeFloor.bytes(), staleAfterFloor.bytes())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		s2.after(2 * time.Second)
+		for _, viewName := range []string{"stale1", "stale2"} {
+			vk := ZoneViewKey(z2, viewName)
+			res, err := s2.Commit(ctx, Edit{
+				Author: "admin", Source: SourceAPI,
+				Items: []EditItem{{Key: vk, Value: mustEncodeView(t, ViewData{Priority: 5, Countries: []string{"US"}})}},
+			})
+			if err != nil {
+				t.Fatalf("create %s over planted stale orphan: %v", viewName, err)
+			}
+			if !res.Changes[0].Previous.IsZero() {
+				t.Fatalf("planted stale orphan %s leaked Previous = %q, want zero", viewName, string(res.Changes[0].Previous.Data))
+			}
+		}
+	})
+}

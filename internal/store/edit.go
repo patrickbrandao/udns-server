@@ -328,12 +328,17 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 		exists := ownersExist && itemExists
 
 		knownFloor := newer(floor.Zone, floor.Account)
+		decodePrevious := true
 		if key.View != "" && kinds[key.Kind].zone {
-			def, err := e.load(ZoneKey(key.Zone))
+			defKey := ZoneKey(key.Zone)
+			def, err := e.load(defKey)
 			if err != nil {
 				return nil, err
 			}
 			knownFloor = newer(knownFloor, def.floor)
+			if !def.exists(defKey) || r.version.Less(def.floor) || r.on.Zone.Less(def.floor) {
+				decodePrevious = false
+			}
 		}
 		c := Change{Key: key, Op: OpPut, Value: item.Value, Private: item.Private, PreviousVersion: r.known(knownFloor)}
 		if c.Created.Zone, err = created(kinds[key.Kind].zone, key.zoneKey()); err != nil {
@@ -362,7 +367,7 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 				return nil, err
 			}
 		}
-		if exists {
+		if decodePrevious {
 			if c.Previous, err = e.store.decode(key, r.value); err != nil {
 				return nil, err
 			}
