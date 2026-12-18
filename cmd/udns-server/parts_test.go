@@ -776,28 +776,56 @@ func TestServeStopStuckListener(t *testing.T) {
 // exit code is 1, the standard error and the log say the reason and the key to look at, never
 // the value of the key (D-0053), and everything that had started is closed.
 func TestServeOpenFailures(t *testing.T) {
-	// take occupies a port of 127.0.0.1 over one transport and returns the address.
+	// take occupies a port of 127.0.0.1 over one transport and returns the address,
+	// avoiding the port used by avoid (such as UDNS_METRICS_LISTEN) so config validation
+	// does not reject the test setup as a service port collision.
 	// For "tcp", it also probes udp4 so the chosen port is free on UDP and the DNS
 	// listener fails specifically on TCP bind rather than an unrelated UDP port clash.
-	take := func(t *testing.T, network string) string {
+	take := func(t *testing.T, network, avoid string) string {
 		t.Helper()
-		var lc net.ListenConfig
-		if network == "udp" {
-			c, err := lc.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
+		var avoidPort string
+		if avoid != "" {
+			var err error
+			_, avoidPort, err = net.SplitHostPort(avoid)
 			must(t, err)
-			t.Cleanup(func() { _ = c.Close() })
-			return c.LocalAddr().String()
 		}
-		var rejected []net.Listener
+		samePort := func(addr string) bool {
+			if avoidPort == "" {
+				return false
+			}
+			_, port, err := net.SplitHostPort(addr)
+			must(t, err)
+			return port == avoidPort
+		}
+		var lc net.ListenConfig
+		var rejected []io.Closer
 		defer func() {
-			for _, ln := range rejected {
-				_ = ln.Close()
+			for _, c := range rejected {
+				_ = c.Close()
 			}
 		}()
 		const maxAttempts = 32
+		if network == "udp" {
+			for range maxAttempts {
+				c, err := lc.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
+				must(t, err)
+				if samePort(c.LocalAddr().String()) {
+					rejected = append(rejected, c)
+					continue
+				}
+				t.Cleanup(func() { _ = c.Close() })
+				return c.LocalAddr().String()
+			}
+			t.Fatalf("no udp4 port distinct from %q after %d attempts", avoid, maxAttempts)
+			return ""
+		}
 		for range maxAttempts {
 			ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
 			must(t, err)
+			if samePort(ln.Addr().String()) {
+				rejected = append(rejected, ln)
+				continue
+			}
 			pc, err := lc.ListenPacket(t.Context(), "udp4", ln.Addr().String())
 			if err == nil {
 				t.Cleanup(func() { _ = ln.Close() })
@@ -809,7 +837,7 @@ func TestServeOpenFailures(t *testing.T) {
 				must(t, err)
 			}
 		}
-		t.Fatalf("no port busy on tcp4 and free on udp4 after %d attempts", maxAttempts)
+		t.Fatalf("no port busy on tcp4, free on udp4 and distinct from %q after %d attempts", avoid, maxAttempts)
 		return ""
 	}
 	const database, service = "cannot open the database: data_dir: ", "cannot start the DNS service: dns.listen: "
@@ -818,9 +846,13 @@ func TestServeOpenFailures(t *testing.T) {
 		setup func(t *testing.T, e *testEnv)
 		want  string
 	}{
-		{"UDP port in use", func(t *testing.T, e *testEnv) { e.vars["UDNS_DNS_LISTEN"] = take(t, "udp") },
+		{"UDP port in use", func(t *testing.T, e *testEnv) {
+			e.vars["UDNS_DNS_LISTEN"] = take(t, "udp", e.vars["UDNS_METRICS_LISTEN"])
+		},
 			service + "listen udp4: bind: address already in use"},
-		{"TCP port in use", func(t *testing.T, e *testEnv) { e.vars["UDNS_DNS_LISTEN"] = take(t, "tcp") },
+		{"TCP port in use", func(t *testing.T, e *testEnv) {
+			e.vars["UDNS_DNS_LISTEN"] = take(t, "tcp", e.vars["UDNS_METRICS_LISTEN"])
+		},
 			service + "listen tcp4: bind: address already in use"},
 		{"address of another machine", func(_ *testing.T, e *testEnv) { e.vars["UDNS_DNS_LISTEN"] = "192.0.2.77:5353" },
 			service + "listen udp4: bind: "},
