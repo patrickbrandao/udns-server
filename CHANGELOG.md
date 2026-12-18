@@ -5,6 +5,46 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-18
+
+Post-F7 Audit Cycle (`D-0052`) Round 1 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps passed) and 1-hour continuous fuzzing (21/21 targets, 169.1M executions, 0 crashes).
+
+### Fixed
+
+- **HTTP API & MCP security/auditability (`internal/api/`, `internal/mcp/`, `internal/config/`):**
+  - Restricted `GET /api/v1/status` operational warnings (`backup_failed`, `geoip_unavailable`, `sync_group`,
+    `missing_secrets`, `sync_errors`, `no_administrator`) to administrators with sanitized messages (`specs/009`).
+  - Fixed inverted `query_log` filter and included `query_log` in MCP `list_zones` and `get_zone` responses; wired
+    automatic `access_log` and `audit_log` recording for MCP requests (`specs/012`, `specs/014`).
+  - Enabled ACME HTTPS validation when `dot.listen` is configured even if `https.listen` is empty (`specs/018`).
+  - Mapped `dnssec.ErrZoneName` to HTTP `422 invalid_record` and guarded `nil` TLS config in `internal/api/listen.go`.
+- **DNS security logging & shutdown (`internal/server/`):**
+  - Emitted TSIG verification failures, DNS UPDATE policy/auth refusals (`LevelWarn`), and applied DNS UPDATEs
+    (`LevelInfo`) to `log.TypeSecurity` without leaking secrets, MACs, or record payloads (`specs/014:26`).
+  - Added nil-safe synchronization guard in `Signer.Shutdown` before `Start`.
+- **Storage, backup & sync retention (`internal/store/`, `internal/backup/`, `internal/sync/`, `cmd/udns-server/`):**
+  - Preserved named zone views and view overrides during `backup restore --zone` (`RestoreZone`).
+  - Replaced `PeerConfirmed` TOCTOU synthesis in `cmd/udns-server/f4.go` with direct `(*sync.Engine).PeerConfirmed()`
+    including peers in `StatePartial`.
+  - Sanitized S3 error bodies respecting UTF-8 rune boundaries and stripping C0/bidi control characters.
+  - Extended 24-hour `purgeFiles` orphan temp-file cleanup (`.*.tmp.*`) to `acme/`, `backups/`, and `profiles/`.
+  - Raised snapshot chunk ceiling (`maxSnapshotChunks = 1024`) and progressively freed chunk RAM during receive.
+- **Container & documentation (`Dockerfile`, `deploy/`, `docs/`):**
+  - Declared `2853/tcp` (DoT) in `Dockerfile` `EXPOSE` (`specs/003:29`) and aligned `deploy/examples/` to `0.3.0`
+    and hardened `traefik` IPC/msgqueue limits.
+  - Updated `docs/` (`api.md`, `logs.md`, `logging.md`, `storage.md`, `web-interface.md`, `performance.md`,
+    `development.md`, `cli.md`, `README.md`) to remove stale pre-F6/F7 references, fix broken anchors, document
+    LGPD/Marco Civil retention responsibilities, and record `v0.3.0` benchmark metrics.
+- **Verification & test stability (`cmd/udns-server/`, `internal/cert/`, `internal/server/`, `test/`, `web/`):**
+  - Added end-to-end tests for encrypted backup under reference DNS load (`specs/015:61`), forced API+sync failure
+    DNS isolation (`specs/001:90`), cross-suite E2E log secret scanning, and automated file-ownership validation
+    (`specs/002:156`).
+  - Eliminated timing/port flakes in `internal/cert/cert_test.go`, `test/views/`, `test/roles/`,
+    `web/src/pages/zone/views.test.tsx`, and `cmd/udns-server/sync_test.go` (`TestServeReloadSyncSecrets`), and
+    updated `test/compare` and `FuzzRespond` (with committed regression seed) to ignore expected `log.TypeSecurity`
+    events while preserving strict failure on `log.TypeService`.
+
 ## [0.3.0] - 2026-12-18
 
 Phase F7 — DNS over TLS (RFC 7858) and DNS over HTTPS (RFC 8484), developed in parallel with Phase F6 (`0.2.0`) per
