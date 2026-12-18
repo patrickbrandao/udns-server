@@ -112,6 +112,19 @@ A set that is not in the answers of the DNS has `active: false`, with the reason
 simultaneous edit of two servers, or this version of the server does not accept it.
 [Storage](storage.md#changes-versions-and-batches) explains both.
 
+### Views
+
+Named views serve different answers for a zone depending on client IP networks or GeoIP countries (see [Views and GeoIP](views.md)):
+
+- `GET /zones/{zone}/views` lists the named views of the zone ordered by `(priority ASC, name ASC)` (viewer, editor or administrator).
+- `POST /zones/{zone}/views` creates a named view (`name`, `priority` `1..10000`, `networks` and/or `countries`; editor or administrator). Returns `201 Created` with `ETag`, `409 name_in_use` if the name exists, or `409 limit_reached` at 32 views.
+- `GET /zones/{zone}/views/{view}` returns one named view and its `ETag` (viewer, editor or administrator).
+- `PUT /zones/{zone}/views/{view}` updates `priority`, `networks` and `countries` with `If-Match` (`412 version_conflict` with `current` if changed; editor or administrator).
+- `DELETE /zones/{zone}/views/{view}` deletes the view and all of its record overrides with `If-Match` (editor or administrator).
+- Record routes (`GET /zones/{zone}/rrsets`, `GET/PUT/DELETE /zones/{zone}/rrsets/{name}/{type}`, `POST /zones/{zone}/batches`) accept an optional `?view=<name>` query parameter to read or edit only the overrides of that named view. Omitting `view` operates on the default view. Overriding `SOA` or DNSSEC record types in a named view is refused with `422 invalid_request`.
+- Tokens restricted to ACME challenges (`acme_only`) are refused with `403 credential_not_accepted` on all `/views` routes and whenever `?view=` is passed.
+- `GET /status` always includes `geoip` (`{ configured, loaded, updated_at }`) and emits the `geoip_unavailable` warning when at least one zone has a country-based view while no GeoIP database is loaded.
+
 ### History and restoration
 
 `GET /zones/{zone}/history` has who changed what, from where and when, with the values before and after. A change with
@@ -165,8 +178,8 @@ All operational logging routes require an administrator (session or non-ACME adm
   local to this server, with optimistic `ETag`/`If-Match` version checks (412 `version_conflict` with the current state
   when changed). Turning either switch on requires `hours` between `1` and `72`; turning it off requires `hours: null`.
   When debug mode is active, the API emits sanitized request and response debug records without passwords, cookies,
-  tokens, or secret bodies. Both switches are also reported in `GET /status` alongside operational warnings
-  (`backup_disabled`, `backup_failed`, `certificate_not_renewed`).
+  tokens, or secret bodies. Both switches are also reported in `GET /status` alongside `geoip` status and operational
+  warnings (`backup_disabled`, `backup_failed`, `certificate_not_renewed`, `geoip_unavailable`).
 - **Logged queries** (`GET /query-log/entries`): reads DNS query log files on this server from newest to oldest with
   optional `zone`, `cursor`, and `limit` filters. Answers 409 `log_unavailable` when `log.query` does not write to files.
 - **Audit and access logs** (`GET /audit`, `GET /access-log`): list local administrative audit records (accounts,
@@ -222,6 +235,7 @@ Read the item again, or repeat the same request:
 | `DELETE` | 404 if the first one worked |
 | `POST /zones`, `POST /users` | 409 (`zone_exists`, `user_exists`) if the first one worked |
 | `POST /tokens`, `POST` of a TSIG key | 409 (`name_in_use`) if the first one worked. Its secret is lost: delete it and create another one |
+| `POST /zones/{zone}/views` | 409 (`name_in_use`) if the first one worked |
 | `POST /zones/{zone}/dnssec/{action}` | 412 if the first one worked: `current` has the new state |
 | `PUT /me/password` | 422 in the field `current_password` if the first one worked |
 
@@ -258,6 +272,7 @@ curl -H "Authorization: Bearer $UDNS_TOKEN" 'https://ns1.example.net/api/v1/zone
 | changes in a batch, and in a restoration | 1000 |
 | zones created at once | 256 |
 | tokens of an account, TSIG keys of a zone | 100 |
+| named views of a zone | 32 (up to 1000 networks and 256 countries per view) |
 | query logging of the server, debug mode | up to 72 hours |
 
 ## How long it takes

@@ -7,7 +7,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 )
 
-// allRoutes returns all 43 operations of the contract.
+// allRoutes returns all 48 operations of the contract.
 func (a *API) allRoutes() []route {
 	const get, post, put, patch, del = http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete
 	const admin = auth.Administrator
@@ -25,15 +25,21 @@ func (a *API) allRoutes() []route {
 		{method: post, path: "/zones", role: admin, body: maxBody, handle: a.createZones},
 		{method: get, path: "/zones/{zone}", role: auth.Viewer, credentials: anyCredential, handle: a.getZone},
 		{method: del, path: "/zones/{zone}", role: admin, version: needsVersion, handle: a.deleteZone},
+		{method: get, path: "/zones/{zone}/views", role: auth.Viewer, handle: a.listViews},
+		{method: post, path: "/zones/{zone}/views", role: auth.Editor, body: maxBody, handle: a.createView},
+		{method: get, path: "/zones/{zone}/views/{view}", role: auth.Viewer, handle: a.getView},
+		{method: put, path: "/zones/{zone}/views/{view}", role: auth.Editor, version: needsVersion, body: maxBody, handle: a.putView},
+		{method: del, path: "/zones/{zone}/views/{view}", role: auth.Editor, version: needsVersion, handle: a.deleteView},
 		{method: get, path: "/zones/{zone}/rrsets", role: auth.Viewer, credentials: anyCredential,
-			query: lists("name", "type", "search", "active"), handle: a.listRRsets},
-		{method: get, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Viewer, credentials: anyCredential, handle: a.getRRset},
-		{method: put, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Editor, credentials: anyCredential, version: versionOrNew,
-			body: maxBody, handle: a.putRRset},
-		{method: del, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Editor, credentials: anyCredential, version: needsVersion,
-			handle: a.deleteRRset},
-		{method: post, path: "/zones/{zone}/batches", role: auth.Editor, credentials: anyCredential, query: []string{"dry_run"},
-			body: maxBody, handle: a.createBatch},
+			query: lists("name", "type", "search", "active", "view"), handle: a.listRRsets},
+		{method: get, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Viewer, credentials: anyCredential,
+			query: []string{"view"}, handle: a.getRRset},
+		{method: put, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Editor, credentials: anyCredential,
+			query: []string{"view"}, version: versionOrNew, body: maxBody, handle: a.putRRset},
+		{method: del, path: "/zones/{zone}/rrsets/{name}/{type}", role: auth.Editor, credentials: anyCredential,
+			query: []string{"view"}, version: needsVersion, handle: a.deleteRRset},
+		{method: post, path: "/zones/{zone}/batches", role: auth.Editor, credentials: anyCredential,
+			query: []string{"dry_run", "view"}, body: maxBody, handle: a.createBatch},
 		{method: get, path: "/zones/{zone}/history", role: auth.Viewer, query: lists("name", "type"), handle: a.listHistory},
 		{method: post, path: "/zones/{zone}/restore", role: auth.Editor, query: []string{"dry_run"}, version: unlessDryRun,
 			body: maxBody, handle: a.restoreZone},

@@ -207,6 +207,7 @@ const warningFallbacks: Record<Warning["code"], string> = {
   certificate_not_renewed: "The HTTPS certificate could not be renewed.",
   backup_disabled: "Automatic backups are not enabled.",
   backup_failed: "The last automatic backup failed.",
+  geoip_unavailable: "The GeoIP database is unavailable; country view conditions will not match.",
 };
 
 /** What administrators turned on, and what asks for one of them. */
