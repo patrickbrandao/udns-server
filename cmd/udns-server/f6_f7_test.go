@@ -305,6 +305,23 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 	t.Fatalf("timed out waiting for %s", desc)
 }
 
+func waitMetrics(t *testing.T, url, desc string, check func(body string) bool) {
+	t.Helper()
+	var lastCode int
+	var lastBody string
+	var lastErr error
+	deadline := time.Now().Add(startTimeout)
+	for time.Now().Before(deadline) {
+		code, body, err := httpGet(t, url)
+		lastCode, lastBody, lastErr = code, body, err
+		if err == nil && code == http.StatusOK && check(body) {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s (status=%d err=%v)\nlast /metrics:\n%s", desc, lastCode, lastErr, lastBody)
+}
+
 func insecureHTTPSClient() *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
@@ -601,11 +618,22 @@ func TestF6F7ViewsGeoIPDoTDoHAndMetrics(t *testing.T) {
 	writeCfg("", anyDoTPort, true)
 	e.signal(syscall.SIGHUP)
 	waitUntil(t, startTimeout, "GeoIP unload via SIGHUP", func() bool {
+		// 198.51.100.42 mapped to US (country-us -> 203.0.113.77) in mmdb2 and only falls back
+		// to the default view (192.0.2.1) once SIGHUP unloads GeoIP.
 		st, desc, _ := askDoH(t, httpClient, "http://"+httpAddrStr, http.MethodPost, "www.example.com", map[string]string{
 			"X-Forwarded-Proto": "https",
-			"X-Forwarded-For":   "203.0.113.42",
+			"X-Forwarded-For":   "198.51.100.42",
 		})
-		return st == http.StatusOK && desc == "NOERROR 192.0.2.1"
+		if st != http.StatusOK || desc != "NOERROR 192.0.2.1" {
+			return false
+		}
+		st, body := ac.do(http.MethodGet, "/status", nil, nil)
+		if st != http.StatusOK {
+			return false
+		}
+		g, _ := body["geoip"].(map[string]any)
+		warns, _ := body["warnings"].([]any)
+		return g["configured"] == false && g["loaded"] == false && g["updated_at"] == nil && hasWarningCode(warns, "geoip_unavailable")
 	})
 	if st, body := ac.do(http.MethodGet, "/status", nil, nil); st != http.StatusOK {
 		t.Fatalf("GET /status after unload: %d", st)
@@ -636,12 +664,7 @@ func TestF6F7ViewsGeoIPDoTDoHAndMetrics(t *testing.T) {
 	}
 
 	// 10. Scrape /metrics and verify all four transports (udp, tcp, dot, doh).
-	code, metricsBody, err := httpGet(t, "http://"+metricsAddrStr+"/metrics")
-	must(t, err)
-	if code != http.StatusOK {
-		t.Fatalf("GET /metrics status=%d", code)
-	}
-	for _, want := range []string{
+	wantAllTransports := []string{
 		`udns_dns_answers_total{transport="udp",type="A",rcode="NOERROR"} `,
 		`udns_dns_answers_total{transport="tcp",type="A",rcode="NOERROR"} `,
 		`udns_dns_answers_total{transport="dot",type="A",rcode="NOERROR"} `,
@@ -650,17 +673,24 @@ func TestF6F7ViewsGeoIPDoTDoHAndMetrics(t *testing.T) {
 		`udns_dns_answer_seconds_count{transport="tcp"} `,
 		`udns_dns_answer_seconds_count{transport="dot"} `,
 		`udns_dns_answer_seconds_count{transport="doh"} `,
-	} {
-		if !strings.Contains(metricsBody, want) {
-			t.Errorf("/metrics missing %q", want)
-		}
 	}
-	for _, tr := range []string{"dot", "doh"} {
-		re := regexp.MustCompile(`(?m)^udns_dns_answer_seconds_count\{transport="` + tr + `"\} [1-9]`)
-		if !re.MatchString(metricsBody) {
-			t.Errorf("/metrics has zero answer_seconds_count for transport=%s", tr)
-		}
+	positiveCounts := []*regexp.Regexp{
+		regexp.MustCompile(`(?m)^udns_dns_answer_seconds_count\{transport="dot"\} [1-9]`),
+		regexp.MustCompile(`(?m)^udns_dns_answer_seconds_count\{transport="doh"\} [1-9]`),
 	}
+	waitMetrics(t, "http://"+metricsAddrStr+"/metrics", "all four DNS transports in /metrics", func(metricsBody string) bool {
+		for _, want := range wantAllTransports {
+			if !strings.Contains(metricsBody, want) {
+				return false
+			}
+		}
+		for _, re := range positiveCounts {
+			if !re.MatchString(metricsBody) {
+				return false
+			}
+		}
+		return true
+	})
 
 	// 11. Stop server cleanly (flushes query.log) and verify query.log contains view + transports.
 	if exitCode := stopServe(); exitCode != exitOK {
@@ -768,21 +798,21 @@ func TestF7DoTLiveCertRotationAndWithoutHTTPS(t *testing.T) {
 	}
 
 	// Metrics reflect DoT and shared TLS certificate even with https.listen empty.
-	code, metricsBody, err := httpGet(t, "http://"+metricsAddr+"/metrics")
-	must(t, err)
-	if code != http.StatusOK {
-		t.Fatalf("GET /metrics status=%d", code)
-	}
-	for _, want := range []string{
+	// Wait for the DoT connection goroutine to finish recording the 3rd answer after writing bytes.
+	wantDoTMetrics := []string{
 		`udns_dns_answers_total{transport="dot",type="A",rcode="NOERROR"} 3`,
 		`udns_dns_answer_seconds_count{transport="dot"} 3`,
 		`udns_tls_cert_not_after_timestamp_seconds `,
 		`udns_https_certificate_expiry_timestamp_seconds `,
-	} {
-		if !strings.Contains(metricsBody, want) {
-			t.Errorf("/metrics missing %q", want)
-		}
 	}
+	waitMetrics(t, "http://"+metricsAddr+"/metrics", "DoT answers and TLS cert metrics", func(metricsBody string) bool {
+		for _, want := range wantDoTMetrics {
+			if !strings.Contains(metricsBody, want) {
+				return false
+			}
+		}
+		return true
+	})
 
 	if exitCode := stopServe(); exitCode != exitOK {
 		t.Fatalf("serve exit=%d stderr=%s", exitCode, e.stderr.String())
@@ -871,22 +901,13 @@ func TestF7DoHPlainHTTPRefusalRateLimitAndOnlyDoH(t *testing.T) {
 	}
 
 	// Verify /metrics reports DoH answers, latency histogram, and rate-limited drops even when dns.listen is empty.
-	code, metricsBody, err := httpGet(t, "http://"+metricsAddr+"/metrics")
-	must(t, err)
-	if code != http.StatusOK {
-		t.Fatalf("GET /metrics status=%d", code)
-	}
-	if !strings.Contains(metricsBody, `udns_dns_answers_total{transport="doh",type="A",rcode="NOERROR"} `) {
-		t.Errorf("/metrics missing DoH answers counter:\n%s", metricsBody)
-	}
 	droppedRe := regexp.MustCompile(`(?m)^udns_dns_limited_answers_total\{action="dropped"\} [1-9]`)
-	if !droppedRe.MatchString(metricsBody) {
-		t.Errorf("/metrics missing positive DoH rate-limit drop count:\n%s", metricsBody)
-	}
 	dohCountRe := regexp.MustCompile(`(?m)^udns_dns_answer_seconds_count\{transport="doh"\} [1-9]`)
-	if !dohCountRe.MatchString(metricsBody) {
-		t.Errorf("/metrics missing positive DoH latency count:\n%s", metricsBody)
-	}
+	waitMetrics(t, "http://"+metricsAddr+"/metrics", "DoH answers and rate-limit metrics", func(metricsBody string) bool {
+		return strings.Contains(metricsBody, `udns_dns_answers_total{transport="doh",type="A",rcode="NOERROR"} `) &&
+			droppedRe.MatchString(metricsBody) &&
+			dohCountRe.MatchString(metricsBody)
+	})
 
 	if exitCode := stopServe(); exitCode != exitOK {
 		t.Fatalf("serve exit=%d stderr=%s", exitCode, e.stderr.String())
