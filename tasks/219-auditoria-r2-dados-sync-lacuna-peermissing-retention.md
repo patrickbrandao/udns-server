@@ -1,7 +1,7 @@
 ---
 id: "219"
 status: em-andamento
-responsavel: agy/dados-219
+responsavel: agy/dados-219-v2
 reservada-em: 2026-12-18
 papel: dados
 fase: pos-F7
@@ -41,6 +41,17 @@ Correções da Rodada 2 da Auditoria Pós-F7 (`D-0052`) sobre `v0.3.1` (`e6b406f
 
 4. **[Baixo — 2D #1] `docs/sync.md:164`:**
    - Corrigir `DELETE /api/v1/servers/{id}` para `DELETE /api/v1/servers/{server}` (alinhado com `openapi.yaml:2244` e `docs/api.md:165`).
+
+## Achados obrigatórios da revisão independente da 1ª tentativa (`ea05e56`, revertida em `119219f`)
+
+Todo o código de produto da 1ª tentativa (`internal/sync/peer.go`, `internal/sync/engine.go`, `internal/store/retention.go`) e `docs/sync.md:164` foi **aprovado sem defeitos** (`6/8` mutações mortas), mas a 1ª tentativa foi revertida por 2 lacunas de teste/mutação que DEVEM ser fechadas nesta 2ª tentativa:
+
+1. **[Médio — Mutação `(b)`] Exercitar de fato `pushNeeded` em `internal/sync/peer.go:826-834, 874` (`TestPushNeededOutOfOrderAboveLocalHaveDoesNotAdvanceSentSeq`):**
+   - Na 1ª tentativa, `nA` e `nB` já estavam conectados quando `origBatches[0]` (`seq 1`) e `origBatches[2]` (`seq 3`) foram aplicados sequencialmente; `subscribeLoop` acordou após `seq 1`, leu apenas `[seq 1]` (`sentSeq = 1`), e ao aplicar `seq 3` o `localSeq` continuou `1`, encerrando em `if localSeq <= after { continue }` antes de chamar `Store.Batches` (0 execuções em `peer.go:826-834, 874`!).
+   - **Como provar de verdade (determinístico, 0 corrida):** aplicar `[seq 1, seq 3]` em `nA.store` **antes** de `nA` e `nB` se conectarem (ou usar `Apply` em `nA.store` com `nB` ainda desconectado, ou aplicar `[seq 2, seq 4]` em lote antes de acordar `pushNeeded`), de modo que `pushNeeded` realmente leia `[seq 1, seq 3]` em uma mesma página (`after=0, localSeq=1`), envie `seq 1`, bata no ramo `b.Seq > expected` com `expected > localSeq` (ou `b.Seq > localSeq`), pare em `stopOrigin = true; break`, mantenha `sentSeq == 1` sem enviar `seq 3` e sem disparar snapshot, e quando `seq 2` chegar na mesma conexão, entregue `seq 2` e `seq 3`!
+   - **Comprovar explicitamente com `go test -coverprofile=...` que TODAS as linhas de `pushNeeded` em `peer.go` (incluindo `b.Seq > expected` com `expected > localSeq`, `b.Seq > localSeq` e `if stopOrigin { break }`) têm `count > 0` e matam a mutação `(b)`!**
+2. **[Baixo — Mutação `(e)`] Cobrir lacuna na fronteira de página (`> batchReadPageSize = 64`) em `internal/sync/peer.go:810-815`:**
+   - Adicionar teste unitário em `internal/sync/sync_test.go` em que a 1ª página (`1..64`) é enviada contiguamente (`after` avança acima de `peerSeq`, `after > peerSeq`) e na 2ª página há lacuna de retenção (`seq 65` ausente com `localHave >= 66`), provando que `if !snapSent { return c.sendSnapshot() }` dispara o snapshot e converge o par sem travar (matando a mutação `(e)` que revertia para `after == peerSeq && !snapSent`)!
 
 ## Critérios de aceite
 
