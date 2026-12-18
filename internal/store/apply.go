@@ -164,7 +164,10 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 		}
 		for _, p := range problems {
 			if p.isNew {
-				idx := lastZoneBatch[p.Zone]
+				idx, ok := lastZoneBatch[p.Zone]
+				if !ok && p.Zone.View != "" {
+					idx = lastZoneBatch[ZoneKey(p.Zone.Zone)]
+				}
 				results[idx].Warnings = append(results[idx].Warnings, p.ZoneProblem)
 			}
 		}
@@ -173,7 +176,10 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 			return err
 		}
 		for _, ns := range notSigned {
-			idx := lastZoneBatch[ns.Zone]
+			idx, ok := lastZoneBatch[ns.Zone]
+			if !ok && ns.Zone.View != "" {
+				idx = lastZoneBatch[ZoneKey(ns.Zone.Zone)]
+			}
 			results[idx].NotSigned = append(results[idx].NotSigned, ns)
 		}
 		changed := combined.changed
@@ -427,6 +433,21 @@ func (a *applier) ownersOf(k Key) (floor Creations, exist bool, err error) {
 		exist = exist && r.exists(owner)
 	}
 	return floor, exist, nil
+}
+
+// viewActive reports whether a named view currently exists under an existing
+// default zone and was not created before the default zone's last deletion/recreation.
+func (a *applier) viewActive(viewKey Key) (bool, error) {
+	defKey := ZoneKey(viewKey.Zone)
+	def, err := a.load(defKey)
+	if err != nil || !def.exists(defKey) {
+		return false, err
+	}
+	vr, err := a.load(viewKey)
+	if err != nil || !vr.exists(viewKey) {
+		return false, err
+	}
+	return !vr.created.Less(def.floor), nil
 }
 
 // apply makes the changes that win, the ones of zones and accounts first, because they say what

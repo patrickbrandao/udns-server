@@ -1,9 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
+	"net/netip"
 	"reflect"
 	"slices"
 
@@ -17,8 +19,10 @@ import (
 
 // zoneCopies has every zone that exists, of every view.
 type zoneCopies struct {
-	zones  map[Key]*zoneCopy
-	served *dns.Zones // the ones of the default view
+	zones           map[Key]*zoneCopy
+	served          *dns.Zones              // the ones of the default view
+	views           map[dns.Name][]ViewRule // lower-case zone name -> active named views sorted by (Priority ASC, Name ASC)
+	hasCountryViews bool
 }
 
 type zoneCopy struct {
@@ -35,6 +39,14 @@ type zoneCopy struct {
 	// marked and head are for ZoneInfo. They may be all that a batch changes of a zone.
 	marked []markedSet
 	head   zoneHead
+
+	// Named-view fields (only populated when Key.View != "").
+	isView        bool
+	ownSets       []SetID // active overridden sets stored directly in this view, in canonical order
+	viewData      ViewData
+	viewValid     bool
+	viewNetworks  []netip.Prefix
+	viewCountries map[string]struct{}
 }
 
 // ZoneProblem is something wrong with a zone, or a warning about it.
@@ -68,12 +80,41 @@ func (s *Store) Problems(zone Key) []dns.Problem {
 
 func newZoneCopies(zones map[Key]*zoneCopy) *zoneCopies {
 	var served []*dns.Zone
+	var views map[dns.Name][]ViewRule
+	hasCountryViews := false
 	for k, c := range zones {
 		if k.View == "" {
 			served = append(served, c.served)
+			continue
 		}
+		if zones[ZoneKey(k.Zone)] == nil || !c.viewValid {
+			continue
+		}
+		if views == nil {
+			views = map[dns.Name][]ViewRule{}
+		}
+		if len(c.viewCountries) > 0 {
+			hasCountryViews = true
+		}
+		views[k.Zone] = append(views[k.Zone], ViewRule{
+			Name:      k.View,
+			Priority:  c.viewData.Priority,
+			Networks:  c.viewNetworks,
+			Countries: c.viewCountries,
+			Zone:      c.served,
+		})
 	}
-	return &zoneCopies{zones: zones, served: dns.NewZones(served)}
+	for _, list := range views {
+		slices.SortFunc(list, func(a, b ViewRule) int {
+			return cmp.Or(cmp.Compare(a.Priority, b.Priority), cmp.Compare(a.Name, b.Name))
+		})
+	}
+	return &zoneCopies{
+		zones:           zones,
+		served:          dns.NewZones(served),
+		views:           views,
+		hasCountryViews: hasCountryViews,
+	}
 }
 
 func newZoneCopy(name dns.Name, sets []dns.RRset, serial uint32) *zoneCopy {
@@ -84,18 +125,10 @@ func newZoneCopy(name dns.Name, sets []dns.RRset, serial uint32) *zoneCopy {
 // loadZones makes the zones from the database, when the server starts, and warns of the sets that
 // this version of the program does not accept.
 func (s *Store) loadZones(ctx context.Context) error {
-	zones := map[Key]*zoneCopy{}
+	var zones map[Key]*zoneCopy
 	err := s.view(ctx, func(t *txn) error {
-		items, err := s.listItems(t, Query{Kind: KindZone})
-		for _, item := range items {
-			zone, rejected, err := s.loadZone(t, item)
-			if err != nil {
-				return err
-			}
-			zones[item.Key] = zone
-			s.warnRejected(item.Key, zone, rejected)
-		}
-		if err != nil {
+		var err error
+		if zones, err = s.loadAllZones(t, true); err != nil {
 			return err
 		}
 		return s.loadServedTTLs(t)
@@ -104,6 +137,52 @@ func (s *Store) loadZones(ctx context.Context) error {
 		s.copies.Store(newZoneCopies(zones))
 	}
 	return err
+}
+
+// loadAllZones loads every default zone first, then every active named view merged over its default zone.
+func (s *Store) loadAllZones(t *txn, warnRejected bool) (map[Key]*zoneCopy, error) {
+	items, err := s.listItems(t, Query{Kind: KindZone})
+	if err != nil {
+		return nil, err
+	}
+	zones := make(map[Key]*zoneCopy, len(items))
+	var viewItems []Item
+	for _, item := range items {
+		if item.Key.View != "" {
+			viewItems = append(viewItems, item)
+			continue
+		}
+		zone, rejected, err := s.loadZone(t, item)
+		if err != nil {
+			return nil, err
+		}
+		zones[item.Key] = zone
+		if warnRejected {
+			s.warnRejected(item.Key, zone, rejected)
+		}
+	}
+	for _, item := range viewItems {
+		def := zones[ZoneKey(item.Key.Zone)]
+		if def == nil {
+			continue
+		}
+		head, err := loadHead(t, item.Key)
+		if err != nil {
+			return nil, err
+		}
+		if head.created.Less(def.head.floor) {
+			continue
+		}
+		vc, rejected, err := s.loadViewZone(t, item, head, def)
+		if err != nil {
+			return nil, err
+		}
+		zones[item.Key] = vc
+		if warnRejected {
+			s.warnRejected(item.Key, vc, rejected)
+		}
+	}
+	return zones, nil
 }
 
 // loadZone makes a zone from the sets that it has in the database. The other ones that it
@@ -130,6 +209,82 @@ func (s *Store) loadZone(t *txn, zone Item) (c *zoneCopy, rejected []Item, err e
 	}
 	c.dnssec, err = loadDNSSEC(t, zone.Key)
 	return c, rejected, err
+}
+
+// loadViewZone builds a named view's effective zone by merging its active override sets
+// on top of the default view's active sets, inheriting the default zone's DNSSEC state (specs/017).
+func (s *Store) loadViewZone(t *txn, viewItem Item, head zoneHead, def *zoneCopy) (c *zoneCopy, rejected []Item, err error) {
+	overrides := map[SetID]dns.RRset{}
+	var ownSets []SetID
+	var marked []markedSet
+	err = s.eachRRset(t, viewItem.Key.setsQuery(), func(item Item) {
+		marked = mark(marked, item)
+		switch {
+		case item.Value.Rejected != nil:
+			rejected = append(rejected, item)
+		case item.Active:
+			id := SetID{item.Key.Name, item.Key.Type}
+			overrides[id] = *item.Value.RRset
+			ownSets = append(ownSets, id)
+		}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	effectiveNewest := newer(def.head.newest, viewItem.Newest)
+	serial := effectiveNewest.Serial()
+
+	merged := make([]dns.RRset, 0, def.zone.NumSets()+len(overrides))
+	for i := range def.zone.NumNames() {
+		n := def.zone.NameAt(i)
+		for j := range n.NumSets() {
+			set := n.Set(j)
+			id := SetID{set.Name.Lower(), set.Type}
+			if ov, ok := overrides[id]; ok {
+				merged = append(merged, ov)
+				delete(overrides, id)
+				continue
+			}
+			if set.Type == dns.TypeSOA {
+				set = withSOASerial(set, serial)
+			}
+			merged = append(merged, set)
+		}
+	}
+	for _, id := range ownSets {
+		if ov, ok := overrides[id]; ok {
+			merged = append(merged, ov)
+		}
+	}
+
+	c = newZoneCopy(viewItem.Key.Zone, merged, serial)
+	c.isView = true
+	c.ownSets = ownSets
+	c.marked = marked
+	c.head = head
+	c.dnssec = def.dnssec
+	if vd, nets, countries, err := compileViewData(viewItem.Value.Data); err == nil {
+		c.viewData = vd
+		c.viewValid = true
+		c.viewNetworks = nets
+		c.viewCountries = countries
+	}
+	return c, rejected, nil
+}
+
+func withSOASerial(set dns.RRset, serial uint32) dns.RRset {
+	raw := rawOf(&set)
+	for i, d := range raw.Data {
+		if soa, err := dns.ReadSOA(d); err == nil {
+			soa.Serial = serial
+			raw.Data[i] = soa.AppendData(nil)
+		}
+	}
+	if updated, err := dns.NewRRset(set.Name, set.Type, raw.TTL, raw.Data); err == nil {
+		return updated
+	}
+	return set
 }
 
 func (s *Store) warnRejected(k Key, zone *zoneCopy, rejected []Item) {
@@ -175,14 +330,20 @@ func (r *renewal) copies() *zoneCopies {
 	if !r.changed {
 		return r.current
 	}
-	if len(r.zones) == len(r.current.zones) && !slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.before == nil }) {
+	viewsTouched := slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.key.View != "" })
+	if !viewsTouched && len(r.zones) == len(r.current.zones) && !slices.ContainsFunc(r.renewed, func(z renewedZone) bool { return z.before == nil }) {
 		var served []*dns.Zone // the ones that are not the same
 		for _, z := range r.renewed {
 			if z.key.View == "" && z.before.served != z.after.served {
 				served = append(served, z.after.served)
 			}
 		}
-		out := &zoneCopies{zones: r.zones, served: r.current.served}
+		out := &zoneCopies{
+			zones:           r.zones,
+			served:          r.current.served,
+			views:           r.current.views,
+			hasCountryViews: r.current.hasCountryViews,
+		}
 		if len(served) > 0 {
 			out.served = r.current.served.Replace(served...)
 		}
@@ -203,7 +364,15 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		}
 	}
 	onlySets := map[Key]bool{} // the zones that the batch concerns
-	var order []Key
+	var defaultOrder []Key
+	var viewOrder []Key
+	viewSeen := map[Key]struct{}{}
+	addView := func(k Key) {
+		if _, ok := viewSeen[k]; !ok {
+			viewSeen[k] = struct{}{}
+			viewOrder = append(viewOrder, k)
+		}
+	}
 	for _, c := range changes {
 		if !kinds[c.Key.Kind].content {
 			continue
@@ -211,12 +380,19 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		k := c.Key.zoneKey()
 		only, again := onlySets[k]
 		if !again {
-			order = append(order, k)
+			if k.View == "" {
+				defaultOrder = append(defaultOrder, k)
+			} else {
+				addView(k)
+			}
 		}
 		onlySets[k] = (only || !again) && c.Key.Kind == KindRRset
 	}
+
 	var problems []foundProblem
-	for _, k := range order {
+
+	// Pass 1: renew default zones first so named views can merge against updated default zones.
+	for _, k := range defaultOrder {
 		before := next.zones[k]
 		r, err := a.load(k)
 		if err != nil {
@@ -226,6 +402,13 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 			if before != nil {
 				delete(next.zones, k)
 				next.changed = true
+			}
+			// Remove any named views of this deleted default zone from memory.
+			for vk := range next.zones {
+				if vk.View != "" && vk.Zone == k.Zone {
+					delete(next.zones, vk)
+					next.changed = true
+				}
 			}
 			continue
 		}
@@ -262,7 +445,63 @@ func (s *Store) renew(a *applier, changes []preparedChange) (*renewal, []foundPr
 		for _, f := range found {
 			problems = append(problems, foundProblem{ZoneProblem: ZoneProblem{Zone: k, Problem: f.Problem}, isNew: f.New, created: before == nil})
 		}
+
+		// Whenever the default view changes, rebuild, revalidate and re-sign all named views of this zone.
+		if z.after != before || voided {
+			for vk := range next.zones {
+				if vk.View != "" && vk.Zone == k.Zone {
+					addView(vk)
+				}
+			}
+			err = a.t.each("SELECT view FROM item WHERE kind = 'zone' AND zone = ? AND view <> '' AND created <> zeroblob(16)",
+				[]any{nameKey(k.Zone)}, func(scan func(...any) error) error {
+					var view string
+					if err := scan(&view); err != nil {
+						return err
+					}
+					addView(ZoneViewKey(k.Zone, view))
+					return nil
+				})
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 	}
+
+	// Pass 2: renew named views merged over their default zones.
+	for _, k := range viewOrder {
+		before := next.zones[k]
+		def := next.zones[ZoneKey(k.Zone)]
+		r, err := a.load(k)
+		if err != nil {
+			return nil, nil, err
+		}
+		if def == nil || !r.exists(k) || r.created.Less(def.head.floor) {
+			if before != nil {
+				delete(next.zones, k)
+				next.changed = true
+			}
+			continue
+		}
+		head := headFromZoneData(r.version, r.newest, r.floor, r.created, r.value)
+		after, _, err := s.loadViewZone(a.t, Item{Key: k, Newest: r.newest, Value: Value{Data: r.value}}, head, def)
+		if err != nil {
+			return nil, nil, err
+		}
+		var beforeZone *dns.Zone
+		if before != nil {
+			beforeZone = before.zone
+		}
+		found := dns.NewProblems(beforeZone, after.zone)
+		z := renewedZone{key: k, before: before, after: after, sets: changedSets[k], whole: true}
+		next.renewed = append(next.renewed, z)
+		next.zones[k] = after
+		next.changed = true
+		for _, f := range found {
+			problems = append(problems, foundProblem{ZoneProblem: ZoneProblem{Zone: k, Problem: f.Problem}, isNew: f.New, created: before == nil})
+		}
+	}
+
 	if err := s.recordDroppedTTLs(a.t, next); err != nil {
 		return nil, nil, err
 	}

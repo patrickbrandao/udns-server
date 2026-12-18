@@ -140,8 +140,7 @@ func (k Key) changeArgs() []any {
 }
 
 var (
-	viewPattern = regexp.MustCompile(`^[a-z0-9_-]{0,64}$`)
-	idPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 )
 
 // check returns which field of the key is wrong, and why. It looks at nothing but the key.
@@ -154,7 +153,7 @@ func (k Key) check() (field string, err error) {
 	case !f.zone && !k.Zone.IsRoot(), !rrset && (!k.Name.IsRoot() || k.Type != 0),
 		!f.account && k.Account != "", !f.id && k.ID != "", !f.zone && k.View != "":
 		return "", ErrKeyFields
-	case !viewPattern.MatchString(k.View):
+	case k.View != "" && !ValidViewName(k.View):
 		return "view", ErrText
 	case f.account && !plainText(k.Account):
 		return "account", ErrText
@@ -209,6 +208,9 @@ func acceptRRset(k Key, raw RawRRset) (dns.RRset, error) {
 	switch k.Type {
 	case dns.TypeRRSIG, dns.TypeNSEC, dns.TypeDNSKEY, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
 		return dns.RRset{}, ErrTypeOfServer
+	}
+	if k.View != "" && k.Type == dns.TypeSOA {
+		return dns.RRset{}, ErrViewForbiddenType
 	}
 	if err := dns.CheckPlace(k.Zone, k.Name, k.Type); err != nil {
 		return dns.RRset{}, err
@@ -294,6 +296,17 @@ func (s *Store) edited(k Key, v Value) (Value, error) {
 		return Value{}, err
 	}
 	if k.Kind != KindRRset {
+		if k.Kind == KindZone && k.View != "" {
+			vd, err := ParseViewData(b)
+			if err != nil {
+				return Value{}, err
+			}
+			enc, err := EncodeViewData(vd)
+			if err != nil {
+				return Value{}, err
+			}
+			return Value{Data: enc}, nil
+		}
 		var out bytes.Buffer
 		err := json.Compact(&out, b)
 		return Value{Data: out.Bytes()}, err

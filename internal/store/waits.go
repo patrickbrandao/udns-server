@@ -316,6 +316,30 @@ func (s *Store) RememberedTTL(zone Key) (zoneLeft, soaLeft time.Duration) {
 	return zoneLeft, soaLeft
 }
 
+// rememberedZoneTTL returns the maximum remaining remembered TTL across the default view and
+// all views (including recently deleted ones) of zoneName.
+func (s *Store) rememberedZoneTTL(zoneName dns.Name) (zoneLeft, soaLeft time.Duration) {
+	lower := zoneName.Lower()
+	run := s.running()
+	s.ttl.mu.Lock()
+	defer s.ttl.mu.Unlock()
+	for k, m := range s.ttl.zones {
+		if k.Zone != lower {
+			continue
+		}
+		passed := max(0, run-m.at)
+		zl := max(0, m.zoneLeft-passed)
+		sl := max(0, m.soaLeft-passed)
+		if zl == 0 && sl == 0 {
+			delete(s.ttl.zones, k)
+			continue
+		}
+		zoneLeft = max(zoneLeft, zl)
+		soaLeft = max(soaLeft, sl)
+	}
+	return zoneLeft, soaLeft
+}
+
 // HasRememberedTTLs reports whether any zone has a remembered served TTL still decaying above
 // what the zone currently serves.
 func (s *Store) HasRememberedTTLs() bool {
