@@ -9,7 +9,7 @@ with UTC beside them.
 ## Opening it
 
 Open the address of any server of the group in the browser: `https://ns1.example.net/`. The interface is at `/` of the
-HTTP and HTTPS services, and the API that it uses is at `/api`, with the same [ways of
+HTTP and HTTPS services, and the API that it uses is at `/api/v1`, with the same [ways of
 listening](api.md#where-it-listens):
 
 | Installation | Address |

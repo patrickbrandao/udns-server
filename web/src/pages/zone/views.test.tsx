@@ -30,8 +30,10 @@ describe("views page", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "example.net Views" }),
     ).toBeDefined();
-    expect(screen.getByText(/usually the recursive resolver, not the end user/i)).toBeDefined();
-    expect(screen.getByText(/evaluated in ascending priority order/i)).toBeDefined();
+    expect(
+      await screen.findByText(/usually the recursive resolver, not the end user/i),
+    ).toBeDefined();
+    expect(await screen.findByText(/evaluated in ascending priority order/i)).toBeDefined();
 
     const table = await screen.findByRole("table", { name: "Named views" });
     const rows = within(table).getAllByRole("row").slice(1);
@@ -463,7 +465,7 @@ describe("records view selector", () => {
     expect(await seriousViolations(container)).toEqual([]);
 
     // Default view was not modified by the view override.
-    await user.selectOptions(screen.getByLabelText("View"), "");
+    await user.selectOptions(await screen.findByLabelText("View"), "");
     await screen.findByText("status.example.org.");
     expect(screen.queryByText("192.0.2.150")).toBeNull();
   });
@@ -662,7 +664,7 @@ describe("records view selector", () => {
       expect(router.state.location.search).toBe("");
     });
     await screen.findByText("status.example.org.");
-    expect(screen.getByLabelText<HTMLSelectElement>("View").disabled).toBe(false);
+    expect((await screen.findByLabelText<HTMLSelectElement>("View")).disabled).toBe(false);
 
     // Late successful response from internal's saveBatch must NOT contaminate Default.
     await act(async () => {
