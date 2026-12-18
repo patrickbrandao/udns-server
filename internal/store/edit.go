@@ -69,7 +69,7 @@ func (e *ConflictError) Error() string {
 }
 
 // Commit makes the changes of an edit in a new batch: all of them, or none. The zones that
-// result are checked as a whole by dns.NewZone (specs/005, "Validação de zonas"), but the edit is
+// result are checked as a whole by dns.NewZone (specs/005, zone validation), but the edit is
 // only refused for what it makes wrong itself: what servers did at the same time may have left a
 // zone with problems. They do not stop the other edits, such as the renewal of a certificate, and
 // can be repaired step by step. Result.Warnings has them.

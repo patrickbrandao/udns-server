@@ -215,9 +215,10 @@ func cleanOldStoreSidecars(dir string) error {
 	return nil
 }
 
-// RestoreZone validates backupPath, extracts the requested zone (metadata and active RRsets),
-// and applies it as a new edit (store.SourceCLI) in liveStore so it propagates across the
-// synchronization group like any other edit (specs/015:42).
+// RestoreZone validates backupPath, extracts the requested zone (default zone metadata,
+// named views, and active RRsets for both default and named views), and applies it as a
+// new edit (store.SourceCLI) in liveStore so it propagates across the synchronization
+// group like any other edit (specs/015:42).
 func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *store.Store, zoneName string, author string) (*RestoreZoneResult, error) {
 	if liveStore == nil {
 		return nil, errors.New("backup: live store is nil")
@@ -237,9 +238,9 @@ func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *
 		return nil, err
 	}
 
-	// 2. Extract the zone metadata and live active RRsets from the snapshot chunks.
+	// 2. Extract the default zone, named views, and active RRsets from the snapshot chunks.
 	zk := store.ZoneKey(zname)
-	zoneItem, rrsets, err := extractZoneFromChunks(decoded.Chunks, zk)
+	ez, err := extractZoneFromChunks(decoded.Chunks, zk)
 	if err != nil {
 		return nil, err
 	}
@@ -253,28 +254,56 @@ func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *
 		return nil, fmt.Errorf("backup: inspect live zone %s: %w", zname, err)
 	}
 
+	totalRRsets := len(ez.rrsets)
+	for _, v := range ez.views {
+		totalRRsets += len(v.rrsets)
+	}
 	res := &RestoreZoneResult{
 		Zone:           zname.String(),
 		Created:        !zoneExists,
-		RRsetsRestored: len(rrsets),
+		RRsetsRestored: totalRRsets,
 	}
 
 	if !zoneExists {
-		batches, err := commitNewZone(ctx, liveStore, zk, zoneItem.Value, rrsets, author)
+		batches, applied, err := commitNewZone(ctx, liveStore, zk, ez, author)
 		if err != nil {
 			return nil, err
 		}
-		res.ChangesApplied = 1 + len(rrsets)
+		res.ChangesApplied = applied
 		res.Batches = batches
 		return res, nil
 	}
 
-	// Zone already exists: diff metadata and RRsets, grouping per owner name so CNAME swaps stay atomic.
+	// Zone already exists: diff default zone, named views, and RRsets across all views,
+	// grouping RRsets per owner name so CNAME swaps stay atomic.
 	curSets, err := liveStore.Items(ctx, store.Query{Kind: store.KindRRset, Zone: &zk.Zone, View: zk.View})
 	if err != nil {
 		return nil, fmt.Errorf("backup: list live rrsets of %s: %w", zname, err)
 	}
-	batches, applied, err := commitExistingZoneDiff(ctx, liveStore, zk, curZone, zoneItem.Value, curSets, rrsets, author)
+	allZones, err := liveStore.Items(ctx, store.Query{Kind: store.KindZone})
+	if err != nil {
+		return nil, fmt.Errorf("backup: list live views of %s: %w", zname, err)
+	}
+	curViews := make(map[string]store.Item)
+	for _, it := range allZones {
+		if it.Key.Zone.Equal(zk.Zone) && it.Key.View != "" {
+			curViews[it.Key.View] = it
+		}
+	}
+	curViewSets := make(map[string][]store.Item, len(ez.views))
+	for _, v := range ez.views {
+		vName := v.item.Key.View
+		if _, exists := curViews[vName]; !exists {
+			continue
+		}
+		vSets, err := liveStore.Items(ctx, store.Query{Kind: store.KindRRset, Zone: &zk.Zone, View: vName})
+		if err != nil {
+			return nil, fmt.Errorf("backup: list live rrsets of %s view %s: %w", zname, vName, err)
+		}
+		curViewSets[vName] = vSets
+	}
+
+	batches, applied, err := commitExistingZoneDiff(ctx, liveStore, zk, curZone, curSets, curViews, curViewSets, ez, author)
 	if err != nil {
 		return nil, err
 	}
@@ -283,35 +312,98 @@ func RestoreZone(ctx context.Context, backupPath string, key []byte, liveStore *
 	return res, nil
 }
 
-// extractZoneFromChunks extracts the live KindZone metadata and settled active RRsets for zk.
-func extractZoneFromChunks(chunks []store.SnapshotChunk, zk store.Key) (store.SnapshotItem, []store.SnapshotRRset, error) {
+type extractedView struct {
+	item   store.SnapshotItem
+	rrsets []store.SnapshotRRset
+}
+
+type extractedZone struct {
+	zone   store.SnapshotItem
+	rrsets []store.SnapshotRRset
+	views  []extractedView // sorted by item.Key.View
+}
+
+// extractZoneFromChunks extracts the live default KindZone metadata, all active named views,
+// and settled active RRsets for both default and named views of zk.
+func extractZoneFromChunks(chunks []store.SnapshotChunk, zk store.Key) (extractedZone, error) {
 	var zoneItem store.SnapshotItem
 	foundZone := false
-	var rawSets []store.SnapshotRRset
+	rawViews := make(map[string]store.SnapshotItem)
+	var rawDefaultSets []store.SnapshotRRset
+	rawViewSets := make(map[string][]store.SnapshotRRset)
 
 	for _, chunk := range chunks {
 		for _, it := range chunk.Items {
-			if it.Key.Kind == store.KindZone && it.Key.Zone.Equal(zk.Zone) && it.Key.View == zk.View {
+			if it.Key.Kind != store.KindZone || !it.Key.Zone.Equal(zk.Zone) {
+				continue
+			}
+			if it.Key.View == "" {
 				zoneItem = it
 				foundZone = true
+			} else {
+				rawViews[it.Key.View] = it
 			}
 		}
 		for _, rr := range chunk.RRsets {
-			if rr.Key.Kind == store.KindRRset && rr.Key.Zone.Equal(zk.Zone) && rr.Key.View == zk.View {
-				rawSets = append(rawSets, rr)
+			if rr.Key.Kind != store.KindRRset || !rr.Key.Zone.Equal(zk.Zone) {
+				continue
+			}
+			if rr.Key.View == "" {
+				rawDefaultSets = append(rawDefaultSets, rr)
+			} else {
+				rawViewSets[rr.Key.View] = append(rawViewSets[rr.Key.View], rr)
 			}
 		}
 	}
 	if !foundZone || zoneItem.Value.IsZero() {
-		return store.SnapshotItem{}, nil, fmt.Errorf("%w: %s", ErrZoneNotFound, zk.Zone)
+		return extractedZone{}, fmt.Errorf("%w: %s", ErrZoneNotFound, zk.Zone)
 	}
 
-	// Keep only live RRsets belonging to this creation of the zone (at or above floor)
-	// with editable types, and settle any CNAME vs non-CNAME conflicts at the same name
-	// using the store's newest-version-wins rule (D-0017).
+	defaultFloor := zoneItem.Floor
+	defaultSets := filterAndSettleBackupRRsets(rawDefaultSets, defaultFloor, false)
+
+	var views []extractedView
+	for vName, vItem := range rawViews {
+		if vItem.Value.IsZero() {
+			continue
+		}
+		if !defaultFloor.IsZero() {
+			if (!vItem.OwnerCreated.IsZero() && vItem.OwnerCreated.Less(defaultFloor)) ||
+				(!vItem.Created.Zone.IsZero() && vItem.Created.Zone.Less(defaultFloor)) {
+				continue
+			}
+		}
+		vItem.Key.Zone = vItem.Key.Zone.Lower()
+		viewFloor := vItem.Floor
+		if viewFloor.Less(defaultFloor) {
+			viewFloor = defaultFloor
+		}
+		views = append(views, extractedView{
+			item:   vItem,
+			rrsets: filterAndSettleBackupRRsets(rawViewSets[vName], viewFloor, true),
+		})
+	}
+	slices.SortFunc(views, func(a, b extractedView) int {
+		return cmp.Compare(a.item.Key.View, b.item.Key.View)
+	})
+
+	return extractedZone{
+		zone:   zoneItem,
+		rrsets: defaultSets,
+		views:  views,
+	}, nil
+}
+
+// filterAndSettleBackupRRsets keeps only live editable RRsets belonging to the current
+// creation (at or above floor) and resolves CNAME vs non-CNAME conflicts per owner name
+// using the store's newest-version-wins rule (D-0017).
+func filterAndSettleBackupRRsets(rawSets []store.SnapshotRRset, floor store.Version, isView bool) []store.SnapshotRRset {
 	byName := make(map[dns.Name][]store.SnapshotRRset)
 	for _, rr := range rawSets {
-		if rr.Value.IsZero() || rr.Created.Less(zoneItem.Floor) || !rr.Key.Type.Editable() {
+		if rr.Value.IsZero() || rr.Created.Less(floor) || !rr.Key.Type.Editable() {
+			continue
+		}
+		if isView && rr.Key.Type == dns.TypeSOA {
 			continue
 		}
 		rr.Key.Zone = rr.Key.Zone.Lower()
@@ -326,7 +418,7 @@ func extractZoneFromChunks(chunks []store.SnapshotChunk, zk store.Key) (store.Sn
 	slices.SortFunc(active, func(a, b store.SnapshotRRset) int {
 		return cmp.Or(a.Key.Name.Compare(b.Key.Name), cmp.Compare(a.Key.Type, b.Key.Type))
 	})
-	return zoneItem, active, nil
+	return active
 }
 
 // settleActiveBackupRRsets resolves CNAME vs non-CNAME conflicts at one owner name
@@ -391,20 +483,28 @@ func estimateValueSize(v store.Value) int {
 }
 
 func estimateEditItemSize(it store.EditItem, prev store.Value) int {
-	return 128 + it.Key.Zone.Len() + it.Key.Name.Len() + len(it.Key.Account) + len(it.Key.ID) +
+	return 128 + it.Key.Zone.Len() + len(it.Key.View) + it.Key.Name.Len() + len(it.Key.Account) + len(it.Key.ID) +
 		estimateValueSize(it.Value) + len(it.Private) + estimateValueSize(prev)
 }
 
-func commitNewZone(ctx context.Context, liveStore *store.Store, zk store.Key, zoneVal store.Value, rrsets []store.SnapshotRRset, author string) ([]store.Version, error) {
-	// Put KindZone, apex SOA, and apex NS first so the initial batch satisfies ErrZoneNeeds.
-	first := []store.EditItem{{Key: zk, Value: zoneVal}}
+func commitNewZone(ctx context.Context, liveStore *store.Store, zk store.Key, ez extractedZone, author string) ([]store.Version, int, error) {
+	// Put default KindZone, apex SOA, and apex NS first so the initial batch satisfies ErrZoneNeeds.
+	first := []store.EditItem{{Key: zk, Value: ez.zone.Value}}
 	var rest []store.EditItem
-	for _, rr := range rrsets {
+	for _, rr := range ez.rrsets {
 		ei := editItemForBackupRRset(rr, store.Version{})
 		if rr.Key.Name.Equal(zk.Zone) && (rr.Key.Type == dns.TypeSOA || rr.Key.Type == dns.TypeNS) {
 			first = append(first, ei)
 		} else {
 			rest = append(rest, ei)
+		}
+	}
+	// Follow with each named view (KindZone before its overridden RRsets so every view exists
+	// before or within the same batch as its records).
+	for _, v := range ez.views {
+		rest = append(rest, store.EditItem{Key: v.item.Key, Value: v.item.Value})
+		for _, rr := range v.rrsets {
+			rest = append(rest, editItemForBackupRRset(rr, store.Version{}))
 		}
 	}
 
@@ -414,14 +514,16 @@ func commitNewZone(ctx context.Context, liveStore *store.Store, zk store.Key, zo
 	for _, it := range cur {
 		curSize += estimateEditItemSize(it, store.Value{})
 	}
+	applied := 0
 	for _, it := range rest {
 		sz := estimateEditItemSize(it, store.Value{})
 		if len(cur) > 0 && (len(cur) >= maxRestoreBatchItems || curSize+sz > maxRestoreBatchBytes) {
 			res, err := liveStore.Commit(ctx, store.Edit{Author: author, Source: store.SourceCLI, Items: cur})
 			if err != nil {
-				return nil, fmt.Errorf("backup: commit restored zone %s: %w", zk.Zone, err)
+				return nil, applied, fmt.Errorf("backup: commit restored zone %s: %w", zk.Zone, err)
 			}
 			batches = append(batches, res.Version)
+			applied += len(cur)
 			cur = nil
 			curSize = 0
 		}
@@ -431,11 +533,12 @@ func commitNewZone(ctx context.Context, liveStore *store.Store, zk store.Key, zo
 	if len(cur) > 0 {
 		res, err := liveStore.Commit(ctx, store.Edit{Author: author, Source: store.SourceCLI, Items: cur})
 		if err != nil {
-			return nil, fmt.Errorf("backup: commit restored zone %s: %w", zk.Zone, err)
+			return nil, applied, fmt.Errorf("backup: commit restored zone %s: %w", zk.Zone, err)
 		}
 		batches = append(batches, res.Version)
+		applied += len(cur)
 	}
-	return batches, nil
+	return batches, applied, nil
 }
 
 func commitExistingZoneDiff(
@@ -443,39 +546,89 @@ func commitExistingZoneDiff(
 	liveStore *store.Store,
 	zk store.Key,
 	curZone store.Item,
-	backupZoneVal store.Value,
 	curSets []store.Item,
-	backupSets []store.SnapshotRRset,
+	curViews map[string]store.Item,
+	curViewSets map[string][]store.Item,
+	ez extractedZone,
 	author string,
 ) ([]store.Version, int, error) {
-	curByKey := make(map[store.Key]store.Item, len(curSets))
-	for _, it := range curSets {
-		curByKey[it.Key] = it
-	}
-	backupByKey := make(map[store.Key]store.SnapshotRRset, len(backupSets))
-	for _, rr := range backupSets {
-		backupByKey[rr.Key] = rr
+	backupViews := make(map[string]extractedView, len(ez.views))
+	for _, v := range ez.views {
+		backupViews[v.item.Key.View] = v
 	}
 
-	// Group edits by owner name so any CNAME/non-CNAME swap at one name stays in the same batch.
 	type editGroup struct {
 		items []store.EditItem
 		size  int
 	}
 	var groups []editGroup
 
-	if !equalJSON(curZone.Value.Data, backupZoneVal.Data) {
-		ei := store.EditItem{Key: zk, Base: curZone.Version, Value: backupZoneVal}
+	// 1. Delete extra live named views that do not exist in the backup first so view swaps
+	// cannot transiently exceed store.MaxViewsPerZone. Deleting a view also voids its RRsets.
+	var extraViewNames []string
+	for vName := range curViews {
+		if _, keep := backupViews[vName]; !keep {
+			extraViewNames = append(extraViewNames, vName)
+		}
+	}
+	slices.Sort(extraViewNames)
+	for _, vName := range extraViewNames {
+		curV := curViews[vName]
+		ei := store.EditItem{Key: curV.Key, Base: curV.Version}
+		groups = append(groups, editGroup{items: []store.EditItem{ei}, size: estimateEditItemSize(ei, curV.Value)})
+	}
+
+	// 2. Update default zone metadata if changed.
+	if !equalJSON(curZone.Value.Data, ez.zone.Value.Data) {
+		ei := store.EditItem{Key: zk, Base: curZone.Version, Value: ez.zone.Value}
 		groups = append(groups, editGroup{items: []store.EditItem{ei}, size: estimateEditItemSize(ei, curZone.Value)})
 	}
 
+	// 3. Create missing named views and update changed named views BEFORE any view RRset edits.
+	for _, v := range ez.views {
+		vName := v.item.Key.View
+		if curV, exists := curViews[vName]; exists {
+			if !equalJSON(curV.Value.Data, v.item.Value.Data) {
+				ei := store.EditItem{Key: v.item.Key, Base: curV.Version, Value: v.item.Value}
+				groups = append(groups, editGroup{items: []store.EditItem{ei}, size: estimateEditItemSize(ei, curV.Value)})
+			}
+		} else {
+			ei := store.EditItem{Key: v.item.Key, Value: v.item.Value}
+			groups = append(groups, editGroup{items: []store.EditItem{ei}, size: estimateEditItemSize(ei, store.Value{})})
+		}
+	}
+
+	// 4. Index live and backup RRsets across default and named views by owner name so any
+	// CNAME/non-CNAME swap (within a view or across default + view inheritance) stays atomic.
+	curByKey := make(map[store.Key]store.Item, len(curSets))
+	curByName := make(map[dns.Name][]store.Item)
+	backupByKey := make(map[store.Key]store.SnapshotRRset, len(ez.rrsets))
+	backupByName := make(map[dns.Name][]store.SnapshotRRset)
 	namesSet := make(map[dns.Name]struct{})
-	for k := range curByKey {
-		namesSet[k.Name] = struct{}{}
+
+	indexLive := func(sets []store.Item) {
+		for _, it := range sets {
+			curByKey[it.Key] = it
+			curByName[it.Key.Name] = append(curByName[it.Key.Name], it)
+			namesSet[it.Key.Name] = struct{}{}
+		}
 	}
-	for k := range backupByKey {
-		namesSet[k.Name] = struct{}{}
+	indexBackup := func(sets []store.SnapshotRRset) {
+		for _, rr := range sets {
+			backupByKey[rr.Key] = rr
+			backupByName[rr.Key.Name] = append(backupByName[rr.Key.Name], rr)
+			namesSet[rr.Key.Name] = struct{}{}
+		}
 	}
+
+	indexLive(curSets)
+	indexBackup(ez.rrsets)
+	for _, v := range ez.views {
+		vName := v.item.Key.View
+		indexLive(curViewSets[vName])
+		indexBackup(v.rrsets)
+	}
+
 	names := make([]dns.Name, 0, len(namesSet))
 	for n := range namesSet {
 		names = append(names, n)
@@ -484,11 +637,8 @@ func commitExistingZoneDiff(
 
 	for _, ownerName := range names {
 		var grp editGroup
-		// First collect puts/updates for this name.
-		for _, rr := range backupSets {
-			if !rr.Key.Name.Equal(ownerName) {
-				continue
-			}
+		// First collect puts/updates for this name across default and named views.
+		for _, rr := range backupByName[ownerName] {
 			cur, exists := curByKey[rr.Key]
 			if exists && cur.Active && equalRRsetValue(rr.Key.Type, cur.Value, rr.Value) {
 				continue
@@ -503,11 +653,8 @@ func commitExistingZoneDiff(
 			grp.items = append(grp.items, ei)
 			grp.size += estimateEditItemSize(ei, prev)
 		}
-		// Then collect deletes for this name.
-		for _, cur := range curSets {
-			if !cur.Key.Name.Equal(ownerName) {
-				continue
-			}
+		// Then collect deletes for this name across default and kept named views.
+		for _, cur := range curByName[ownerName] {
 			if _, keep := backupByKey[cur.Key]; keep {
 				continue
 			}

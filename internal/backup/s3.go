@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/config"
 )
@@ -496,10 +498,45 @@ func s3StatusError(op, key string, resp *http.Response) error {
 	return fmt.Errorf("%w: %s %s returned HTTP %d: %s", ErrS3Request, op, key, resp.StatusCode, sanitizeS3Body(body))
 }
 
-func sanitizeS3Body(body []byte) string {
-	s := strings.TrimSpace(string(body))
-	if len(s) > 256 {
-		s = s[:256] + "..."
+func isBidiControl(r rune) bool {
+	switch {
+	case r == 0x061C, r == 0x200E, r == 0x200F:
+		return true
+	case r >= 0x202A && r <= 0x202E:
+		return true
+	case r >= 0x2066 && r <= 0x2069:
+		return true
+	default:
+		return false
 	}
-	return strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")
+}
+
+func sanitizeS3Body(body []byte) string {
+	var b strings.Builder
+	b.Grow(min(len(body), 259))
+	for len(body) > 0 {
+		r, size := utf8.DecodeRune(body)
+		body = body[size:]
+		if r == utf8.RuneError && size == 1 {
+			continue
+		}
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || r == 0x2028 || r == 0x2029:
+			b.WriteByte(' ')
+		case unicode.IsControl(r) || isBidiControl(r):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	s := strings.TrimSpace(b.String())
+	const maxBytes = 256
+	if len(s) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "..."
+	}
+	return s
 }

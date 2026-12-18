@@ -904,7 +904,7 @@ func TestSnapshotStreamBoundsAndWaitingIgnoresBatch(t *testing.T) {
 
 	var chunks []store.SnapshotChunk
 	var expected, totalBytes int
-	if !wpc.handleMessage(wireEnvelope{Type: msgTypeBatch, Body: rawBatch}, len(rawBatch), &chunks, &expected, &totalBytes) {
+	if !wpc.handleMessage(&wireEnvelope{Type: msgTypeBatch, Body: rawBatch}, len(rawBatch), &chunks, &expected, &totalBytes) {
 		t.Fatal("waiting node handleMessage(msgTypeBatch) should ignore batch and return true")
 	}
 	if len(wpc.applyCh) != 0 {

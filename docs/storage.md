@@ -4,8 +4,9 @@ Each server keeps everything that must survive a restart in one SQLite database,
 is no external database. DNS answers come from memory and never read it.
 
 `udns-server serve` opens the database when it starts, and does not start without it: the message says the
-reason. The [API](api.md) and the [web interface](web-interface.md) change what is in it; DNS UPDATE and MCP come in later
-versions.
+reason. The [API](api.md), the [web interface](web-interface.md), the [CLI](cli.md), [DNS UPDATE](acme.md)
+and [MCP](mcp.md) change what is in it, including zones, named [views](views.md), records, DNSSEC keys,
+accounts and group membership.
 
 ## Files
 
@@ -14,7 +15,7 @@ versions.
 | `udns.db` | the database |
 | `udns.db-wal`, `udns.db-shm` | latest changes, not yet in `udns.db`, and their index; part of the database while the server runs and after a crash, gone after a clean stop |
 | `master.key` | master key: 64 hexadecimal digits and a line feed |
-| `udns.sock` | socket for [admin reset-password](cli.md#admin-reset-password), only while the server runs; not part of a backup |
+| `udns.sock` | local administration socket for [CLI](cli.md) commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`), only while the server runs; not part of a backup |
 | `udns.db.schema-<n>` | copy of the database made before a migration from schema version `n` |
 
 All of them belong to the service user, with mode 0600. When the server starts and finds one of them open to other
@@ -61,7 +62,7 @@ look before making it again.
 
 Every change, from any interface, is made in a batch: from 1 to 1000 items and at most 1 MB, counting the previous
 values. An item alone has at most 511 KB, so that an edit of it always fits. All of a batch is written, or nothing. Each
-item has a version of its own: a zone, a set of records with the same name and type, an account, a permission, a token,
+item has a version of its own: a zone (or named [view](views.md)), a set of records with the same name and type (per view), an account, a permission, a token,
 a key, a server.
 
 A version is the time of the change, a counter and the identity of the server that made it, and it is always newer than
@@ -203,8 +204,8 @@ To get rid of both, delete both in the same edit.
 
 A set made by a newer version of the program, with something that this one does not know, is not used in the answers of
 this server: to who asks for it, it does not exist. When the server starts, it gives one warning for each zone that has
-such sets. When one arrives, the store only returns it in the result of `Apply`: writing it to the log is up to the caller
-of `Apply`, the synchronization, which does not exist yet.
+such sets. When one arrives from another server, the store returns it in the result of `Apply`, and the
+[synchronization](sync.md) engine logs the warning.
 
 If that set is the SOA or the NS of the zone, the zone goes on answering with its other records, because another server
 of the group may not be within reach:
@@ -411,4 +412,4 @@ Each server runs a local retention purge once per day at a startup-drawn random 
 | Access log (`access_log`) | 365 days (`retention.access`) | Local only |
 | Sync batches, deletion markers (tombstones) and reserves | 7 days (`retention.sync_min`) | Only removed after all active peers in `KindServer` confirm (and reserves never outlive their owner's deletion marker) |
 | Diagnostic profiles (`profiles/`) | 7 days (`retention.profiles`) | Regular files only; symbolic links are never followed |
-| Temporary files (`tmp/` and `*.tmp` in `data_dir`) | 24 hours (fixed) | Regular files only; symbolic links are never followed |
+| Temporary files (`tmp/`, `profiles/`, `acme/`, `backups/` and `data_dir` root; `*.tmp` and `.*.tmp.*`) | 24 hours (fixed) | Regular files only; symbolic links are never followed |

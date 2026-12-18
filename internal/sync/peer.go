@@ -326,13 +326,15 @@ func (c *peerConn) readLoop() {
 			}
 			return
 		}
-		if !c.handleMessage(env, frameSize, &snapChunks, &snapExpected, &snapBytes) {
+		if !c.handleMessage(&env, frameSize, &snapChunks, &snapExpected, &snapBytes) {
+			clear(snapChunks)
+			snapChunks = nil
 			return
 		}
 	}
 }
 
-func (c *peerConn) handleMessage(env wireEnvelope, frameSize int, snapChunks *[]store.SnapshotChunk, snapExpected, snapBytes *int) bool {
+func (c *peerConn) handleMessage(env *wireEnvelope, frameSize int, snapChunks *[]store.SnapshotChunk, snapExpected, snapBytes *int) bool {
 	switch env.Type {
 	case msgTypeHave:
 		var msg msgHave
@@ -348,6 +350,7 @@ func (c *peerConn) handleMessage(env wireEnvelope, frameSize int, snapChunks *[]
 			return true
 		}
 		b, err := store.UnmarshalWireBatch(env.Body)
+		env.Body = nil
 		if err != nil {
 			c.engine.invalidBatches.Add(1)
 			c.engine.logWarn("invalid wire batch from sync peer",
@@ -366,6 +369,7 @@ func (c *peerConn) handleMessage(env wireEnvelope, frameSize int, snapChunks *[]
 
 	case msgTypeSnapshot:
 		chunk, err := store.UnmarshalWireSnapshot(env.Body)
+		env.Body = nil
 		if err != nil {
 			c.engine.logWarn("invalid wire snapshot chunk from sync peer",
 				ulog.String("peer_id", c.peerID.String()),
@@ -385,6 +389,7 @@ func (c *peerConn) handleMessage(env wireEnvelope, frameSize int, snapChunks *[]
 				c.closeWithError(errCodeProtocolError, "snapshot stream exceeds maximum size")
 				return false
 			}
+			clear(*snapChunks)
 			*snapChunks = []store.SnapshotChunk{chunk}
 			*snapExpected = 1
 			*snapBytes = frameSize
@@ -410,6 +415,7 @@ func (c *peerConn) handleMessage(env wireEnvelope, frameSize int, snapChunks *[]
 			case c.applyCh <- applyItem{snapshot: done}:
 				return true
 			case <-c.ctx.Done():
+				clear(done)
 				return false
 			}
 		}
@@ -528,11 +534,14 @@ func (c *peerConn) applyLoop() {
 			return
 		case first := <-c.applyCh:
 			if first.snapshot != nil {
-				c.applySnapshot(first.snapshot)
+				snap := first.snapshot
+				first.snapshot = nil
+				c.applySnapshot(snap)
 				continue
 			}
 			group := make([]store.Batch, 0, maxApplyBatchGroup)
 			group = append(group, *first.batch)
+			first.batch = nil
 			var trailingSnap []store.SnapshotChunk
 		drain:
 			for len(group) < maxApplyBatchGroup {
@@ -550,6 +559,7 @@ func (c *peerConn) applyLoop() {
 			c.applyBatches(group)
 			if trailingSnap != nil {
 				c.applySnapshot(trailingSnap)
+				trailingSnap = nil
 			}
 		}
 	}
@@ -707,6 +717,7 @@ func (c *peerConn) handleApplyError(b store.Batch, err error) {
 }
 
 func (c *peerConn) applySnapshot(chunks []store.SnapshotChunk) {
+	numChunks := len(chunks)
 	if err := c.engine.store.ImportSnapshot(c.ctx, chunks); err != nil {
 		if c.ctx.Err() != nil || errors.Is(err, store.ErrClosed) {
 			return
@@ -726,7 +737,7 @@ func (c *peerConn) applySnapshot(chunks []store.SnapshotChunk) {
 	c.engine.snapshotsReceived.Add(1)
 	c.engine.logInfo("imported synchronization snapshot",
 		ulog.String("peer_id", c.peerID.String()),
-		ulog.Int("chunks", len(chunks)),
+		ulog.Int("chunks", numChunks),
 	)
 	c.engine.onSnapshotImported(c.ctx)
 	c.sendHave(c.ctx)
@@ -886,12 +897,16 @@ func (c *peerConn) sendSnapshot() bool {
 	c.snapshotSent = true
 	c.mu.Unlock()
 
-	err := c.engine.store.ExportSnapshot(c.ctx, func(chunk store.SnapshotChunk) error {
+	encodeChunk := func(chunk store.SnapshotChunk) ([]byte, error) {
 		raw, err := c.engine.marshalWireSnapshot(chunk)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		frame, err := c.engine.encodeWireFrame(msgTypeSnapshot, raw)
+		return c.engine.encodeWireFrame(msgTypeSnapshot, raw)
+	}
+
+	err := c.engine.store.ExportSnapshot(c.ctx, func(chunk store.SnapshotChunk) error {
+		frame, err := encodeChunk(chunk)
 		if err != nil {
 			return err
 		}

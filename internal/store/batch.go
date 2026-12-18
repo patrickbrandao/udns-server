@@ -217,7 +217,7 @@ type preparedChange struct {
 
 // prepare checks a batch, in itself only: every server has to come to the same answer about a
 // batch of another one, whatever it holds. In a batch of another server, it refuses only what
-// specs/008 lists, "Quem vence": what cannot be read, sizes, repeated items, an invalid identity,
+// specs/008 lists for conflict resolution: what cannot be read, sizes, repeated items, an invalid identity,
 // sequence or version, and unknown kinds and operations. What the batch would leave in a zone or
 // an account is no reason, which would keep the servers apart: a set that this version does not
 // accept, for instance, has Value.Rejected. For an edit of this server, it is.

@@ -580,6 +580,141 @@ func TestRetentionProfilesTempFilesAndNoSymlinkFollow(t *testing.T) {
 	}
 }
 
+func TestRetentionAcmeBackupsAndProfilesTempFiles(t *testing.T) {
+	srv := newServer(t)
+	s := srv.Store
+	ctx := t.Context()
+	dataDir := s.dir.path
+
+	outsideDir := t.TempDir()
+	outsideTarget := filepath.Join(outsideDir, "precious.txt")
+	if err := os.WriteFile(outsideTarget, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	veryOld := srv.clock.Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(outsideTarget, veryOld, veryOld); err != nil {
+		t.Fatal(err)
+	}
+
+	acmeDir := filepath.Join(dataDir, "acme")
+	backupsDir := filepath.Join(dataDir, "backups")
+	profilesDir := filepath.Join(dataDir, "profiles")
+	for _, d := range []string{acmeDir, backupsDir, profilesDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeAt := func(path string, age time.Duration) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := srv.clock.Add(-age)
+		if err := os.Chtimes(path, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// acme/: old orphan temp files removed; fresh temp, real account/cert files, and symlinks preserved.
+	oldAcmeDotTmp := filepath.Join(acmeDir, ".account.json.tmp.abcdef0123456789")
+	oldAcmeSuffixTmp := filepath.Join(acmeDir, "order.tmp")
+	freshAcmeDotTmp := filepath.Join(acmeDir, ".account.json.tmp.9999999999999999")
+	realAcmeAccount := filepath.Join(acmeDir, "account.json")
+	realAcmeCert := filepath.Join(acmeDir, "cert.pem")
+	symAcmeTmp := filepath.Join(acmeDir, ".evil.tmp.1234")
+
+	// backups/: old orphan temp files removed; fresh temp, real backups, and symlinks preserved.
+	oldBackupDotTmp := filepath.Join(backupsDir, ".udns-backup.tmp.abcdef0123456789")
+	oldBackupSuffixTmp := filepath.Join(backupsDir, "partial.tmp")
+	freshBackupDotTmp := filepath.Join(backupsDir, ".udns-backup.tmp.9999999999999999")
+	realBackup := filepath.Join(backupsDir, "udns-backup-20261101T000000.000Z-ns1.udnsbak")
+	symBackupTmp := filepath.Join(backupsDir, ".evil.tmp.5678")
+
+	// profiles/: temp file > 24h (but < 7d) removed as temp; normal profile < 7d preserved.
+	oldProfileTmp := filepath.Join(profilesDir, ".cpu.pprof.tmp.11223344")
+	freshProfile := filepath.Join(profilesDir, "cpu-recent.pprof")
+
+	// data_dir root: .*.tmp.* > 24h removed, fresh preserved.
+	oldRootDotTmp := filepath.Join(dataDir, ".state.tmp.abcdef01")
+	freshRootDotTmp := filepath.Join(dataDir, ".state.tmp.99999999")
+
+	writeAt(oldAcmeDotTmp, DefaultRetentionTempFiles+time.Hour)
+	writeAt(oldAcmeSuffixTmp, DefaultRetentionTempFiles+2*time.Hour)
+	writeAt(freshAcmeDotTmp, DefaultRetentionTempFiles-time.Hour)
+	writeAt(realAcmeAccount, 30*24*time.Hour)
+	writeAt(realAcmeCert, 30*24*time.Hour)
+
+	writeAt(oldBackupDotTmp, DefaultRetentionTempFiles+time.Hour)
+	writeAt(oldBackupSuffixTmp, DefaultRetentionTempFiles+2*time.Hour)
+	writeAt(freshBackupDotTmp, DefaultRetentionTempFiles-time.Hour)
+	writeAt(realBackup, 30*24*time.Hour)
+
+	writeAt(oldProfileTmp, DefaultRetentionTempFiles+time.Hour)
+	writeAt(freshProfile, DefaultRetentionTempFiles+time.Hour) // 25h < 7d profile retention
+
+	writeAt(oldRootDotTmp, DefaultRetentionTempFiles+time.Hour)
+	writeAt(freshRootDotTmp, DefaultRetentionTempFiles-time.Hour)
+
+	for _, link := range []string{symAcmeTmp, symBackupTmp} {
+		if err := os.Symlink(outsideTarget, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rep, err := s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge acme/backups temp files: %v", err)
+	}
+	if rep.TempFiles != 6 || rep.Profiles != 0 {
+		t.Fatalf("purge counts = (temp=%d, profiles=%d), want (6, 0)", rep.TempFiles, rep.Profiles)
+	}
+
+	for _, gone := range []string{
+		oldAcmeDotTmp, oldAcmeSuffixTmp,
+		oldBackupDotTmp, oldBackupSuffixTmp,
+		oldProfileTmp, oldRootDotTmp,
+	} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Errorf("%s should have been removed (err=%v)", gone, err)
+		}
+	}
+
+	for _, kept := range []string{
+		freshAcmeDotTmp, realAcmeAccount, realAcmeCert, symAcmeTmp,
+		freshBackupDotTmp, realBackup, symBackupTmp,
+		freshProfile, freshRootDotTmp, outsideTarget,
+	} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("%s should be preserved (err=%v)", kept, err)
+		}
+	}
+
+	// Symlink directories in place of acme/ and backups/ must never be followed.
+	for _, dir := range []string{acmeDir, backupsDir} {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Put an old .tmp file inside outsideDir to prove symlinked acme/backups dirs are never traversed.
+	outsideTmp := filepath.Join(outsideDir, ".secret.tmp.deadbeef")
+	writeAt(outsideTmp, DefaultRetentionTempFiles+48*time.Hour)
+
+	rep, err = s.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge with symlink acme/backups dirs: %v", err)
+	}
+	if rep.TempFiles != 0 {
+		t.Fatalf("symlink acme/backups dir deleted %d temp files, want 0", rep.TempFiles)
+	}
+	if _, err := os.Stat(outsideTmp); err != nil {
+		t.Fatalf("outside temp file removed through symlink dir: %v", err)
+	}
+}
+
 func TestRetentionScheduler(t *testing.T) {
 	srv := newServer(t)
 	s := srv.Store

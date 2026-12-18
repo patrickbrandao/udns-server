@@ -417,6 +417,25 @@ func (e *Engine) Peers() []PeerStatus {
 	return out
 }
 
+// PeerConfirmed returns a deep copy of the latest batch sequence summary confirmed by
+// each currently connected peer (peerID -> originID -> seq) that has reported a have
+// message on its active connection, regardless of whether that peer reports synchronized,
+// partial, or delayed state. The returned map can be passed directly to
+// store.RetentionOptions.PeerConfirmed.
+func (e *Engine) PeerConfirmed() map[store.ServerID]map[store.ServerID]uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	out := make(map[store.ServerID]map[store.ServerID]uint64)
+	for id, p := range e.peers {
+		if id == 0 || p == nil || p.conn == nil || !p.hasHave || p.peerHave == nil {
+			continue
+		}
+		out[id] = maps.Clone(p.peerHave)
+	}
+	return out
+}
+
 // Stats returns a snapshot of synchronization counters and gauges for Prometheus metrics.
 func (e *Engine) Stats() Stats {
 	e.mu.Lock()

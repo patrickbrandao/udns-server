@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/config"
 )
@@ -438,5 +440,53 @@ func TestS3ClientDefaultsAndErrors(t *testing.T) {
 	}
 	if _, err := parseS3Time("not-a-time"); err == nil {
 		t.Fatal("parseS3Time accepted invalid time")
+	}
+}
+
+func TestSanitizeS3BodyUTF8AndControlChars(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        []byte
+		wantTrunc bool
+	}{
+		{"2byte_cross_256", []byte("a" + strings.Repeat("é", 130)), true},
+		{"2byte_exact_256", []byte(strings.Repeat("é", 130)), true},
+		{"3byte_cross_256", []byte("ab" + strings.Repeat("中", 90)), true},
+		{"4byte_cross_256", []byte("abc" + strings.Repeat("🚀", 70)), true},
+		{"invalid_utf8_bytes", []byte{'o', 'k', 0xff, 0xfe, '!', 0xc3}, false},
+		{"c0_del_c1_and_bidi", []byte("err\x00\x07\x1b[31m\x7f\u0085\u009b\r\n\t\u2028\u2029\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069msg"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := sanitizeS3Body(tc.in)
+			if !utf8.ValidString(out) {
+				t.Fatalf("sanitizeS3Body produced invalid UTF-8: %x", []byte(out))
+			}
+			for _, r := range out {
+				if unicode.IsControl(r) {
+					t.Fatalf("output still contains control rune %U: %q", r, out)
+				}
+				if isBidiControl(r) {
+					t.Fatalf("output still contains bidi rune %U: %q", r, out)
+				}
+				if r == 0x2028 || r == 0x2029 {
+					t.Fatalf("output still contains line/paragraph separator %U: %q", r, out)
+				}
+			}
+			if tc.wantTrunc {
+				if !strings.HasSuffix(out, "...") {
+					t.Fatalf("expected truncated output with ellipsis, got %q (len=%d)", out, len(out))
+				}
+				prefix := strings.TrimSuffix(out, "...")
+				if len(prefix) > 256 || len(prefix) < 253 {
+					t.Fatalf("truncated prefix len = %d, want in [253, 256]", len(prefix))
+				}
+			}
+		})
+	}
+
+	got := sanitizeS3Body([]byte("  hello\r\nworld\t\x00\u202e!  "))
+	if got != "hello  world !" {
+		t.Fatalf("sanitizeS3Body = %q, want %q", got, "hello  world !")
 	}
 }

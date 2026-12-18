@@ -248,8 +248,8 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 	if err := checkWireJSON(data); err != nil {
 		return SnapshotChunk{}, err
 	}
-	var wc wireSnapshotChunk
-	if err := json.Unmarshal(data, &wc); err != nil {
+	wc := new(wireSnapshotChunk)
+	if err := json.Unmarshal(data, wc); err != nil {
 		return SnapshotChunk{}, err
 	}
 	clock, err := fromWireVersion(wc.Clock)
@@ -305,7 +305,7 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 			}
 			var priv Private
 			if len(wi.Private) > 0 {
-				priv = Private(bytes.Clone(wi.Private))
+				priv = Private(wi.Private)
 			}
 			out.Items[i] = SnapshotItem{
 				Key:            k,
@@ -319,6 +319,7 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 				Newest:         newest,
 			}
 		}
+		wc.Items = nil
 	}
 	if len(wc.RRsets) > 0 {
 		out.RRsets = make([]SnapshotRRset, len(wc.RRsets))
@@ -346,6 +347,7 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 				Created: created,
 			}
 		}
+		wc.RRsets = nil
 	}
 	if len(wc.Reserve) > 0 {
 		out.Reserve = make([]SnapshotReserve, len(wc.Reserve))
@@ -368,7 +370,7 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 			}
 			var priv Private
 			if len(wr.Private) > 0 {
-				priv = Private(bytes.Clone(wr.Private))
+				priv = Private(wr.Private)
 			}
 			out.Reserve[i] = SnapshotReserve{
 				Key:            k,
@@ -379,6 +381,7 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 				Created:        created,
 			}
 		}
+		wc.Reserve = nil
 	}
 	if len(wc.Dropped) > 0 {
 		out.Dropped = make([]SnapshotDroppedRRset, len(wc.Dropped))
@@ -411,6 +414,7 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 				Dropped: dropped,
 			}
 		}
+		wc.Dropped = nil
 	}
 	if len(wc.Batches) > 0 {
 		out.Batches = make([]Batch, len(wc.Batches))
@@ -421,6 +425,7 @@ func UnmarshalWireSnapshot(data []byte) (SnapshotChunk, error) {
 			}
 			out.Batches[i] = b
 		}
+		wc.Batches = nil
 	}
 	return out, nil
 }
@@ -1285,6 +1290,7 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 				return err
 			}
 		}
+		plan.owners = nil
 
 		// Phase 2: merge all non-owner items, RRsets, and reserves using final owner floors.
 		// Reset applier caches so ownersOf reads Phase 1's updated floors from the database.
@@ -1375,6 +1381,16 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 				addName(k)
 			}
 		}
+		// Record keys whose sender reserve was at capacity before releasing Phase 2 maps.
+		fullSet := map[Key]struct{}{}
+		for k, list := range plan.reserves {
+			if len(list) >= s.maxReserve {
+				fullSet[k] = struct{}{}
+			}
+		}
+		plan.items = nil
+		plan.rrsets = nil
+		plan.reserves = nil
 
 		// Phase 3: recompute CNAME/active state for all touched RRset names.
 		for _, name := range sortedKeys(affectedNames) {
@@ -1391,6 +1407,7 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 				return err
 			}
 		}
+		plan.dropped = nil
 
 		// Phase 5: merge available batch/change history.
 		origins := map[ServerID]struct{}{}
@@ -1403,15 +1420,10 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 				return err
 			}
 		}
+		plan.batches = nil
 
 		// Phase 6: mark all changes of items with full reserve as displaced (specs/008:88-89),
 		// and refill any item whose sender reserve was full but got room after merging a newer floor.
-		fullSet := map[Key]struct{}{}
-		for k, list := range plan.reserves {
-			if len(list) >= s.maxReserve {
-				fullSet[k] = struct{}{}
-			}
-		}
 		err = t.each(`SELECT zone, view, name, type, kind, account, id FROM reserve
 			GROUP BY zone, view, name, type, kind, account, id HAVING count(*) >= ?`,
 			[]any{s.maxReserve}, func(scan func(...any) error) error {
@@ -1500,6 +1512,7 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 		if _, err := t.exec("UPDATE server SET first_copy_done = 1 WHERE one = 1"); err != nil {
 			return err
 		}
+		plan.received = nil
 
 		// Phase 8: rebuild all zones from database, record dropped TTLs, sign, and publish on commit.
 		current := s.copies.Load()

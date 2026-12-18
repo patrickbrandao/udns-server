@@ -1980,6 +1980,207 @@ func TestSelfAddressSkippedAndAdvertiseResolution(t *testing.T) {
 	}
 }
 
+func TestPeerConfirmedStatesAndDeepCopy(t *testing.T) {
+	// 1. White-box coverage of synchronized, partial, delayed, missing-have, disconnected, and deep copy.
+	s, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	eng, err := New(Options{
+		Store:       s,
+		ServerName:  "pc-test",
+		NewGroup:    true,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origA := store.ServerID(0xA001)
+	origB := store.ServerID(0xB002)
+	idSync := store.ServerID(0x1001)
+	idPartial := store.ServerID(0x1002)
+	idDelayed := store.ServerID(0x1003)
+	idNoHave := store.ServerID(0x1004)
+	idDisconn := store.ServerID(0x1005)
+	dummyConn := &peerConn{}
+
+	eng.mu.Lock()
+	eng.peers[idSync] = &peerRecord{
+		id:        idSync,
+		conn:      dummyConn,
+		peerState: StateSynchronized,
+		hasHave:   true,
+		peerHave:  map[store.ServerID]uint64{origA: 10, origB: 4},
+	}
+	eng.peers[idPartial] = &peerRecord{
+		id:        idPartial,
+		conn:      dummyConn,
+		peerState: StatePartial,
+		hasHave:   true,
+		peerHave:  map[store.ServerID]uint64{origA: 9, origB: 2},
+	}
+	eng.peers[idDelayed] = &peerRecord{
+		id:        idDelayed,
+		conn:      dummyConn,
+		peerState: StateDelayed,
+		hasHave:   true,
+		peerHave:  map[store.ServerID]uint64{origA: 5},
+	}
+	eng.peers[idNoHave] = &peerRecord{
+		id:        idNoHave,
+		conn:      dummyConn,
+		peerState: StateSynchronized,
+		hasHave:   false,
+		peerHave:  map[store.ServerID]uint64{origA: 99},
+	}
+	eng.peers[idDisconn] = &peerRecord{
+		id:        idDisconn,
+		conn:      nil,
+		peerState: StateSynchronized,
+		hasHave:   true,
+		peerHave:  map[store.ServerID]uint64{origA: 88},
+	}
+	eng.mu.Unlock()
+
+	got := eng.PeerConfirmed()
+	if len(got) != 3 {
+		t.Fatalf("PeerConfirmed len = %d, want 3 (%+v)", len(got), got)
+	}
+	if got[idSync][origA] != 10 || got[idSync][origB] != 4 {
+		t.Fatalf("synchronized peer confirmed = %+v", got[idSync])
+	}
+	if got[idPartial][origA] != 9 || got[idPartial][origB] != 2 {
+		t.Fatalf("partial peer confirmed = %+v", got[idPartial])
+	}
+	if got[idDelayed][origA] != 5 {
+		t.Fatalf("delayed peer confirmed = %+v", got[idDelayed])
+	}
+	if _, ok := got[idNoHave]; ok {
+		t.Fatal("connected peer without have must not appear in PeerConfirmed")
+	}
+	if _, ok := got[idDisconn]; ok {
+		t.Fatal("disconnected peer must not appear in PeerConfirmed")
+	}
+
+	// Mutating the returned map must not affect internal Engine state.
+	got[idSync][origA] = 99999
+	delete(got, idPartial)
+	got2 := eng.PeerConfirmed()
+	if got2[idSync][origA] != 10 || got2[idPartial][origA] != 9 {
+		t.Fatalf("PeerConfirmed did not return an isolated copy: %+v", got2)
+	}
+
+	// 2. Real 3-node integration: PeerConfirmed tracks real peerHave in both synchronized and partial states.
+	n1 := startTestNode(t, nodeConfig{name: "ns1", newGroup: true})
+	n2 := startTestNode(t, nodeConfig{name: "ns2", peers: []string{n1.engine.Addr()}})
+	n3 := startTestNode(t, nodeConfig{name: "ns3", peers: []string{n1.engine.Addr()}})
+
+	n1ID := n1.store.ServerID()
+	n2ID := n2.store.ServerID()
+	n3ID := n3.store.ServerID()
+
+	n1.createZone("pc.test.")
+	waitAllSynchronized(t, 15*time.Second, n1, n2, n3)
+
+	rec1, err := n1.store.Received(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSeq := rec1[n1ID]
+	waitFor(t, 10*time.Second, "n1 PeerConfirmed has both n2 and n3", func() bool {
+		pc := n1.engine.PeerConfirmed()
+		return pc[n2ID][n1ID] >= wantSeq && pc[n3ID][n1ID] >= wantSeq
+	})
+
+	// Stop n3 so n1 and n2 transition to StatePartial, then commit another batch on n1.
+	if err := n3.engine.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, "n1 enters partial state", func() bool {
+		return n1.engine.Status().State == StatePartial
+	})
+
+	n1.createZone("pc2.test.")
+	rec1After, err := n1.store.Received(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSeq2 := rec1After[n1ID]
+	waitFor(t, 10*time.Second, "n1 PeerConfirmed reports n2 in partial state and excludes disconnected n3", func() bool {
+		pc := n1.engine.PeerConfirmed()
+		if _, hasN3 := pc[n3ID]; hasN3 {
+			return false
+		}
+		return pc[n2ID][n1ID] >= wantSeq2
+	})
+}
+
+func TestSnapshotAllowsMoreThan256Chunks(t *testing.T) {
+	if maxSnapshotChunks != 1024 {
+		t.Fatalf("maxSnapshotChunks = %d, want 1024", maxSnapshotChunks)
+	}
+
+	s, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	eng, err := New(Options{
+		Store:       s,
+		ServerName:  "snap-1024",
+		NewGroup:    false,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.ctx, eng.cancel = context.WithCancel(t.Context())
+	defer eng.cancel()
+
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = c2.Close() }()
+	pc := newPeerConn(eng, c1, tls.Client(c1, clientTLSConfig(eng.cert)), true, "", store.ServerID(0x5555), ProtocolVersion, secretDigest{}, false)
+	defer pc.cancel()
+
+	// Feed 300 small valid snapshot chunks (> previous 256 cap, <= 1024 cap) into handleMessage.
+	const totalChunks = 300
+	var snapChunks []store.SnapshotChunk
+	var snapExpected, snapBytes int
+	for i := range totalChunks {
+		chunk := store.SnapshotChunk{
+			Seq:   i,
+			Start: i == 0,
+			End:   i == totalChunks-1,
+		}
+		raw, err := store.MarshalWireSnapshot(chunk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := wireEnvelope{Type: msgTypeSnapshot, Body: raw}
+		if ok := pc.handleMessage(&env, len(raw), &snapChunks, &snapExpected, &snapBytes); !ok {
+			t.Fatalf("handleMessage rejected snapshot chunk %d/%d", i, totalChunks)
+		}
+		if env.Body != nil {
+			t.Fatalf("handleMessage retained raw snapshot payload after decoding chunk %d", i)
+		}
+	}
+	select {
+	case item := <-pc.applyCh:
+		if len(item.snapshot) != totalChunks {
+			t.Fatalf("assembled snapshot chunks = %d, want %d", len(item.snapshot), totalChunks)
+		}
+		if err := s.ImportSnapshot(t.Context(), item.snapshot); err != nil {
+			t.Fatalf("ImportSnapshot(%d chunks): %v", totalChunks, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for assembled 300-chunk snapshot")
+	}
+}
+
 func copyDir(t *testing.T, src, dst string) {
 	t.Helper()
 	entries, err := os.ReadDir(src)

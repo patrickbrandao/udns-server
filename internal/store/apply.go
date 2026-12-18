@@ -1073,7 +1073,7 @@ func (a *applier) settleName(name Key) error {
 	return nil
 }
 
-// wins applies the rule of specs/008, "Quem vence", to a set, given the version of the CNAME of
+// wins applies the conflict-resolution rule of specs/008 to a set, given the version of the CNAME of
 // its name and the newest one of the other types: the CNAME is the active one only when it is
 // newer than all the others. At the top of a zone, where no version accepts a CNAME, it never
 // wins: it would take the SOA and the NS away.

@@ -587,3 +587,278 @@ func TestRestoreEdgeCasesAndCNAMESettlement(t *testing.T) {
 		t.Fatalf("A-newer settle = %+v", got2)
 	}
 }
+
+func TestRestoreZonePreservesViewsAndOverrides(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	z := "views.test."
+	zn := mustName(t, z)
+	zk := store.ZoneKey(zn)
+
+	lanData, err := store.EncodeViewData(store.ViewData{Priority: 10, Networks: []string{"10.0.0.0/8"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	brData, err := store.EncodeViewData(store.ViewData{Priority: 20, Countries: []string{"BR"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delViewData, err := store.EncodeViewData(store.ViewData{Priority: 30, Networks: []string{"192.168.0.0/16"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed default zone + 3 views + overrides, then delete one view before taking the backup.
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "alice",
+		Source: store.SourceCLI,
+		Items: []store.EditItem{
+			{Key: zk, Value: store.Value{Data: []byte(`{"query_log":{"enabled":true}}`)}},
+			{Key: store.RRsetKey(zn, zn, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, z, dns.TypeSOA, 3600, "ns1.views.test. hostmaster.views.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(zn, zn, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, z, dns.TypeNS, 3600, "ns1.views.test.")}},
+			{Key: store.RRsetKey(zn, mustName(t, "www."+z), dns.TypeA), Value: store.Value{RRset: mustRRset(t, "www."+z, dns.TypeA, 300, "192.0.2.10")}},
+			{Key: store.RRsetKey(zn, mustName(t, "shared."+z), dns.TypeTXT), Value: store.Value{RRset: mustRRset(t, "shared."+z, dns.TypeTXT, 300, `"default"`)}},
+
+			{Key: store.ZoneViewKey(zn, "lan"), Value: store.Value{Data: lanData}},
+			{Key: store.RRsetViewKey(zn, "lan", mustName(t, "www."+z), dns.TypeA), Value: store.Value{RRset: mustRRset(t, "www."+z, dns.TypeA, 300, "10.0.0.10")}},
+			{Key: store.RRsetViewKey(zn, "lan", mustName(t, "internal."+z), dns.TypeA), Value: store.Value{RRset: mustRRset(t, "internal."+z, dns.TypeA, 300, "10.0.0.50")}},
+
+			{Key: store.ZoneViewKey(zn, "br"), Value: store.Value{Data: brData}},
+			{Key: store.RRsetViewKey(zn, "br", mustName(t, "www."+z), dns.TypeA), Value: store.Value{RRset: mustRRset(t, "www."+z, dns.TypeA, 300, "198.51.100.10")}},
+			{Key: store.RRsetViewKey(zn, "br", mustName(t, "geo."+z), dns.TypeTXT), Value: store.Value{RRset: mustRRset(t, "geo."+z, dns.TypeTXT, 300, `"brazil"`)}},
+
+			{Key: store.ZoneViewKey(zn, "obsolete"), Value: store.Value{Data: delViewData}},
+			{Key: store.RRsetViewKey(zn, "obsolete", mustName(t, "old."+z), dns.TypeA), Value: store.Value{RRset: mustRRset(t, "old."+z, dns.TypeA, 300, "192.168.1.1")}},
+		},
+	}); err != nil {
+		t.Fatalf("seed zone with views: %v", err)
+	}
+
+	// Delete the obsolete view so its tombstone is present in the snapshot.
+	obsItem, err := st.Item(ctx, store.ZoneViewKey(zn, "obsolete"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "alice",
+		Source: store.SourceCLI,
+		Items:  []store.EditItem{{Key: obsItem.Key, Base: obsItem.Version}},
+	}); err != nil {
+		t.Fatalf("delete obsolete view: %v", err)
+	}
+
+	key := testKey(t, 0xcd)
+	blob, hdr, err := CreateBytes(ctx, st, "ns1", key, time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("CreateBytes: %v", err)
+	}
+	bp := filepath.Join(t.TempDir(), formatBackupFilename(hdr.CreatedAt, "ns1"))
+	if err := os.WriteFile(bp, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	verifyExactState := func(label string) {
+		t.Helper()
+		views, err := st.ListViews(ctx, zn)
+		if err != nil {
+			t.Fatalf("%s: ListViews: %v", label, err)
+		}
+		if len(views) != 2 || views[0].View != "lan" || views[0].Priority != 10 || views[1].View != "br" || views[1].Priority != 20 {
+			t.Fatalf("%s: unexpected views = %+v", label, views)
+		}
+		if _, err := st.Item(ctx, store.ZoneViewKey(zn, "obsolete")); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("%s: obsolete view should not exist, err=%v", label, err)
+		}
+		checkA := func(view, host, wantIP string) {
+			t.Helper()
+			it, err := st.Item(ctx, store.RRsetViewKey(zn, view, mustName(t, host), dns.TypeA))
+			if err != nil {
+				t.Fatalf("%s: view %q %s A missing: %v", label, view, host, err)
+			}
+			rdata, err := dns.ParseData(dns.TypeA, wantIP, mustName(t, host))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := store.Value{Raw: &store.RawRRset{TTL: 300, Data: [][]byte{rdata}}}
+			if !equalRRsetValue(dns.TypeA, it.Value, want) {
+				t.Fatalf("%s: view %q %s A mismatch", label, view, host)
+			}
+		}
+		checkA("", "www."+z, "192.0.2.10")
+		checkA("lan", "www."+z, "10.0.0.10")
+		checkA("lan", "internal."+z, "10.0.0.50")
+		checkA("br", "www."+z, "198.51.100.10")
+		if _, err := st.Item(ctx, store.RRsetViewKey(zn, "br", mustName(t, "geo."+z), dns.TypeTXT)); err != nil {
+			t.Fatalf("%s: br geo TXT missing: %v", label, err)
+		}
+	}
+
+	// 1. Delete the entire zone, then restore with RestoreZone: default zone + both views + overrides must come back!
+	curZ, err := st.Item(ctx, zk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "alice",
+		Source: store.SourceAPI,
+		Items:  []store.EditItem{{Key: zk, Base: curZ.Version}},
+	}); err != nil {
+		t.Fatalf("delete zone: %v", err)
+	}
+
+	resDeleted, err := RestoreZone(ctx, bp, key, st, z, "ops-views")
+	if err != nil {
+		t.Fatalf("RestoreZone(deleted with views): %v", err)
+	}
+	// 4 default RRsets + 2 lan RRsets + 2 br RRsets = 8 RRsets; + 1 default zone + 2 views = 11 changes.
+	if !resDeleted.Created || resDeleted.RRsetsRestored != 8 || resDeleted.ChangesApplied != 11 || len(resDeleted.Batches) != 1 {
+		t.Fatalf("unexpected deleted RestoreZoneResult: %+v", resDeleted)
+	}
+	verifyExactState("after deleted restore")
+
+	// 2. Immediate re-run is a clean no-op across default zone and all views.
+	resNoop, err := RestoreZone(ctx, bp, key, st, z, "ops-views")
+	if err != nil {
+		t.Fatalf("RestoreZone(noop with views): %v", err)
+	}
+	if resNoop.Created || resNoop.ChangesApplied != 0 || len(resNoop.Batches) != 0 {
+		t.Fatalf("expected no-op with views, got %+v", resNoop)
+	}
+
+	// 3. Mutate the live zone: delete view "br", alter view "lan" metadata + overrides (including CNAME swap
+	// and extra override), add an extra view "eu" with overrides, and alter default zone www A.
+	brCur, err := st.Item(ctx, store.ZoneViewKey(zn, "br"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanCur, err := st.Item(ctx, store.ZoneViewKey(zn, "lan"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanWwwCur, err := st.Item(ctx, store.RRsetViewKey(zn, "lan", mustName(t, "www."+z), dns.TypeA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanIntCur, err := st.Item(ctx, store.RRsetViewKey(zn, "lan", mustName(t, "internal."+z), dns.TypeA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defWwwCur, err := st.Item(ctx, store.RRsetKey(zn, mustName(t, "www."+z), dns.TypeA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lanMutData, err := store.EncodeViewData(store.ViewData{Priority: 99, Networks: []string{"172.16.0.0/12"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	euData, err := store.EncodeViewData(store.ViewData{Priority: 30, Countries: []string{"DE"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "alice",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: brCur.Key, Base: brCur.Version}, // delete br view
+			{Key: lanCur.Key, Base: lanCur.Version, Value: store.Value{Data: lanMutData}},
+			{Key: lanWwwCur.Key, Base: lanWwwCur.Version, Value: store.Value{RRset: mustRRset(t, "www."+z, dns.TypeA, 300, "10.9.9.9")}},
+			{Key: lanIntCur.Key, Base: lanIntCur.Version}, // delete internal A
+			{Key: store.RRsetViewKey(zn, "lan", mustName(t, "internal."+z), dns.TypeCNAME), Value: store.Value{RRset: mustRRset(t, "internal."+z, dns.TypeCNAME, 300, "other.views.test.")}},
+			{Key: store.RRsetViewKey(zn, "lan", mustName(t, "extra-lan."+z), dns.TypeA), Value: store.Value{RRset: mustRRset(t, "extra-lan."+z, dns.TypeA, 300, "10.1.1.1")}},
+			{Key: store.ZoneViewKey(zn, "eu"), Value: store.Value{Data: euData}},
+			{Key: store.RRsetViewKey(zn, "eu", mustName(t, "www."+z), dns.TypeA), Value: store.Value{RRset: mustRRset(t, "www."+z, dns.TypeA, 300, "203.0.113.5")}},
+			{Key: defWwwCur.Key, Base: defWwwCur.Version, Value: store.Value{RRset: mustRRset(t, "www."+z, dns.TypeA, 300, "192.0.2.99")}},
+		},
+	}); err != nil {
+		t.Fatalf("mutate zone views: %v", err)
+	}
+
+	resDiff, err := RestoreZone(ctx, bp, key, st, z, "ops-diff")
+	if err != nil {
+		t.Fatalf("RestoreZone(diff with views): %v", err)
+	}
+	if resDiff.Created || resDiff.ChangesApplied == 0 || len(resDiff.Batches) == 0 {
+		t.Fatalf("unexpected diff RestoreZoneResult with views: %+v", resDiff)
+	}
+	verifyExactState("after diff restore")
+	if _, err := st.Item(ctx, store.ZoneViewKey(zn, "eu")); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("extra eu view still exists: %v", err)
+	}
+	if _, err := st.Item(ctx, store.RRsetViewKey(zn, "lan", mustName(t, "extra-lan."+z), dns.TypeA)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("extra-lan override still exists: %v", err)
+	}
+	if _, err := st.Item(ctx, store.RRsetViewKey(zn, "lan", mustName(t, "internal."+z), dns.TypeCNAME)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("lan internal CNAME still exists: %v", err)
+	}
+
+	// Re-running after diff must be a no-op.
+	resNoop2, err := RestoreZone(ctx, bp, key, st, z, "ops-diff")
+	if err != nil {
+		t.Fatalf("RestoreZone(noop2): %v", err)
+	}
+	if resNoop2.ChangesApplied != 0 || len(resNoop2.Batches) != 0 {
+		t.Fatalf("expected no-op after diff restore, got %+v", resNoop2)
+	}
+
+	// 4. Large multi-batch restore with views (> maxRestoreBatchItems=500 across default + view).
+	bigZone := "bigviews.test."
+	bigZN := mustName(t, bigZone)
+	bigZK := store.ZoneKey(bigZN)
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "alice",
+		Source: store.SourceCLI,
+		Items: []store.EditItem{
+			{Key: bigZK, Value: store.Value{Data: []byte(`{}`)}},
+			{Key: store.RRsetKey(bigZN, bigZN, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, bigZone, dns.TypeSOA, 3600, "ns1.bigviews.test. hostmaster.bigviews.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(bigZN, bigZN, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, bigZone, dns.TypeNS, 3600, "ns1.bigviews.test.")}},
+			{Key: store.ZoneViewKey(bigZN, "lan"), Value: store.Value{Data: lanData}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for start := 0; start < 300; start += 150 {
+		var batch []store.EditItem
+		for i := start; i < start+150; i++ {
+			h := fmt.Sprintf("h%03d.%s", i, bigZone)
+			ipDef := fmt.Sprintf("192.0.2.%d", (i%250)+1)
+			ipLan := fmt.Sprintf("10.0.%d.%d", i/250, (i%250)+1)
+			batch = append(batch,
+				store.EditItem{Key: store.RRsetKey(bigZN, mustName(t, h), dns.TypeA), Value: store.Value{RRset: mustRRset(t, h, dns.TypeA, 300, ipDef)}},
+				store.EditItem{Key: store.RRsetViewKey(bigZN, "lan", mustName(t, h), dns.TypeA), Value: store.Value{RRset: mustRRset(t, h, dns.TypeA, 300, ipLan)}},
+			)
+		}
+		if _, err := st.Commit(ctx, store.Edit{Author: "alice", Source: store.SourceCLI, Items: batch}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bigBlob, bigHdr, err := CreateBytes(ctx, st, "ns1", key, time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigBP := filepath.Join(t.TempDir(), formatBackupFilename(bigHdr.CreatedAt, "ns1"))
+	if err := os.WriteFile(bigBP, bigBlob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dst, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst.Close() }()
+
+	resBig, err := RestoreZone(ctx, bigBP, key, dst, bigZone, "ops-big")
+	if err != nil {
+		t.Fatalf("RestoreZone(big with views): %v", err)
+	}
+	if !resBig.Created || resBig.RRsetsRestored != 602 || len(resBig.Batches) < 2 {
+		t.Fatalf("unexpected big view RestoreZoneResult: %+v", resBig)
+	}
+	if _, err := dst.Item(ctx, store.RRsetViewKey(bigZN, "lan", mustName(t, "h299."+bigZone), dns.TypeA)); err != nil {
+		t.Fatalf("last view override missing after multi-batch restore: %v", err)
+	}
+}

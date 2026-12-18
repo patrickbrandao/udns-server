@@ -127,7 +127,7 @@ const (
 	batchReadPageSize       = 64
 	maxMissingPrivatePerMsg = 256
 	maxResentPrivatePerConn = 4096
-	maxSnapshotChunks       = 256
+	maxSnapshotChunks       = 1024
 	maxSnapshotBytes        = 128 << 20 // 128 MiB cap for one unclosed snapshot stream
 	maxDeferredBatches      = 256
 	maxWarningsKept         = 100

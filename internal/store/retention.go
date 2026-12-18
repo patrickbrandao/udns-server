@@ -15,7 +15,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/dns"
 )
 
-// Default retention periods from specs/004-dados-e-retencao.md.
+// Default retention periods from specs/004.
 const (
 	DefaultRetentionHistory     = 90 * 24 * time.Hour
 	DefaultRetentionACMEHistory = 7 * 24 * time.Hour
@@ -698,28 +698,44 @@ func inspectBatchChanges(t *txn, version Version) (remaining int, hasZoneHistory
 	return remaining, hasZoneHistory, err
 }
 
+// isTempFileName reports whether name matches an orphan temporary file pattern
+// created by atomic writes (*.tmp or .*.tmp.*) per specs/004.
+func isTempFileName(name string) bool {
+	return strings.HasSuffix(name, tmpSuffix) || (strings.HasPrefix(name, ".") && strings.Contains(name, ".tmp."))
+}
+
 func (s *Store) purgeFiles(now time.Time, cfg RetentionOptions, report *RetentionReport) error {
-	profilesDeleted, err := purgeDirRegularFiles(s.dir.root, "profiles", now.Add(-cfg.Profiles))
+	profilesDeleted, err := purgeDirRegularFiles(s.dir.root, "profiles", now.Add(-cfg.Profiles), nil)
 	if err != nil {
 		return err
 	}
 	report.Profiles = profilesDeleted
 
-	tmpSubDeleted, err := purgeDirRegularFiles(s.dir.root, "tmp", now.Add(-cfg.TempFiles))
+	tmpCutoff := now.Add(-cfg.TempFiles)
+	tmpSubDeleted, err := purgeDirRegularFiles(s.dir.root, "tmp", tmpCutoff, nil)
 	if err != nil {
 		return err
 	}
 	report.TempFiles += tmpSubDeleted
 
-	// Also clean stale *.tmp regular files directly in data_dir without following symlinks.
+	// Clean stale orphan temporary files (*.tmp and .*.tmp.*) in acme/, backups/, and profiles/
+	// without following symlinks or touching real account, certificate, backup, or profile files.
+	for _, subdir := range []string{"acme", "backups", "profiles"} {
+		deleted, err := purgeDirRegularFiles(s.dir.root, subdir, tmpCutoff, isTempFileName)
+		if err != nil {
+			return err
+		}
+		report.TempFiles += deleted
+	}
+
+	// Also clean stale temporary regular files directly in data_dir without following symlinks.
 	entries, err := s.dir.list()
 	if err != nil {
 		return err
 	}
-	tmpCutoff := now.Add(-cfg.TempFiles)
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasSuffix(name, tmpSuffix) {
+		if !isTempFileName(name) {
 			continue
 		}
 		info, err := s.dir.root.Lstat(name)
@@ -743,8 +759,9 @@ func (s *Store) purgeFiles(now time.Time, cfg RetentionOptions, report *Retentio
 }
 
 // purgeDirRegularFiles removes regular files older than or equal to cutoff inside subdir of root.
+// If match is non-nil, only entries where match(name) is true are considered.
 // Neither subdir nor any entry inside it is ever followed if it is a symbolic link.
-func purgeDirRegularFiles(root *os.Root, subdir string, cutoff time.Time) (int64, error) {
+func purgeDirRegularFiles(root *os.Root, subdir string, cutoff time.Time, match func(string) bool) (int64, error) {
 	info, err := root.Lstat(subdir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
@@ -771,6 +788,9 @@ func purgeDirRegularFiles(root *os.Root, subdir string, cutoff time.Time) (int64
 	var removed int64
 	for _, entry := range entries {
 		name := entry.Name()
+		if match != nil && !match(name) {
+			continue
+		}
 		einfo, err := sub.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
