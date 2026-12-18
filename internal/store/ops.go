@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -455,10 +456,13 @@ type ZoneQueryLogChange struct {
 // SetZoneQueryLog updates per-zone query logging in KindZone as a normal synchronized batch,
 // verifying Base optimistically (returning *ConflictError on mismatch) and updating ZoneInfo in memory.
 func (s *Store) SetZoneQueryLog(ctx context.Context, c ZoneQueryLogChange) (Result, error) {
-	if _, err := c.Zone.check(); err != nil || c.Zone.Kind != KindZone {
+	zone := c.Zone.normalized()
+	if _, err := zone.check(); err != nil || zone.Kind != KindZone {
 		return Result{}, fmt.Errorf("zone query log requires a valid zone key: %w", ErrKind)
 	}
-	zone := c.Zone.normalized()
+	if zone.View != "" {
+		return Result{}, errors.Join(ErrKind, ErrViewForbiddenType)
+	}
 	return s.edit(ctx, c.Author, c.Source, false, func(ed *editor) ([]EditItem, error) {
 		if err := s.permitted(ctx, c.Allowed); err != nil {
 			return nil, err

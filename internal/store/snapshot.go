@@ -10,6 +10,8 @@ import (
 	"maps"
 	"slices"
 	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
 )
 
 // snapshotChunkBudget is the target estimated wire size for each snapshot chunk emitted by
@@ -482,6 +484,23 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 			return nil
 		}
 
+		// Collect default-zone floors so ExportSnapshot never emits orphan named-view rows
+		// whose creation precedes their default zone's floor.
+		defFloors := map[dns.Name]Version{}
+		err = t.each("SELECT zone, floor FROM item WHERE kind = 'zone' AND view = '' AND account = '' AND id = '' AND floor <> zeroblob(16)",
+			nil, func(scan func(...any) error) error {
+				var z dns.Name
+				var f Version
+				if err := scan(nameColumn{&z}, &f); err != nil {
+					return dbError("export zone floors", err)
+				}
+				defFloors[z] = f
+				return nil
+			})
+		if err != nil {
+			return err
+		}
+
 		// 1. Items (live, tombstones, and owner metadata).
 		err = t.each(`SELECT kind, zone, view, account, id, version, value, private, private_missing,
 			zone_created, account_created, floor, created, newest
@@ -492,6 +511,27 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 				&it.Version, &val, &sealed, &it.PrivateMissing,
 				&it.Created.Zone, &it.Created.Account, &it.Floor, &it.OwnerCreated, &it.Newest); err != nil {
 				return dbError("export item", err)
+			}
+			if it.Key.View != "" {
+				if df := defFloors[it.Key.Zone]; !df.IsZero() {
+					if it.Key.Kind == KindZone {
+						if !it.OwnerCreated.IsZero() && it.OwnerCreated.Less(df) {
+							it.OwnerCreated = Version{}
+						}
+						if !it.Version.IsZero() && it.Created.Zone.Less(df) {
+							it.Version = Version{}
+							it.Created = Creations{}
+							val = nil
+							sealed = nil
+							it.PrivateMissing = false
+						}
+						if it.Version.IsZero() && it.Floor.IsZero() && it.OwnerCreated.IsZero() && it.Newest.IsZero() {
+							return nil
+						}
+					} else if it.Created.Zone.Less(df) {
+						return nil
+					}
+				}
 			}
 			if val != nil {
 				it.Value = Value{Data: bytes.Clone(val)}
@@ -523,6 +563,11 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 				&it.Version, &val, &it.Created); err != nil {
 				return dbError("export rrset", err)
 			}
+			if it.Key.View != "" {
+				if df := defFloors[it.Key.Zone]; !df.IsZero() && it.Created.Less(df) {
+					return nil
+				}
+			}
 			if val != nil {
 				v, err := s.decode(it.Key, bytes.Clone(val))
 				if err != nil {
@@ -552,6 +597,11 @@ func (s *Store) ExportSnapshot(ctx context.Context, emit func(SnapshotChunk) err
 				&res.Version, &val, &sealed, &res.PrivateMissing,
 				&res.Created.Zone, &res.Created.Account); err != nil {
 				return dbError("export reserve", err)
+			}
+			if res.Key.View != "" {
+				if df := defFloors[res.Key.Zone]; !df.IsZero() && res.Created.Zone.Less(df) {
+					return nil
+				}
 			}
 			if val != nil {
 				v, err := s.decode(res.Key, bytes.Clone(val))
@@ -1129,37 +1179,56 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 		}
 		voidedPromotionKeys := map[Key]struct{}{}
 
-		// Phase 1: merge all owners (zones and accounts) so final floors are known.
-		ownerSet := map[Key]struct{}{}
+		// Phase 1: merge all owners (default zones & accounts first, then named views) so final floors are known.
+		defaultOwnerSet := map[Key]struct{}{}
+		viewOwnerSet := map[Key]struct{}{}
+		addOwner := func(k Key) {
+			if k.Kind == KindZone && k.View != "" {
+				viewOwnerSet[k] = struct{}{}
+			} else {
+				defaultOwnerSet[k] = struct{}{}
+			}
+		}
 		for k := range plan.owners {
-			ownerSet[k] = struct{}{}
+			addOwner(k)
 		}
 		for k := range plan.reserves {
 			if kinds[k.Kind].owner {
-				ownerSet[k] = struct{}{}
+				addOwner(k)
 			}
 		}
-		ownerKeys := sortedKeys(ownerSet)
-		for _, k := range ownerKeys {
+		mergeOwner := func(k Key) error {
 			localRow, err := loadRowDirect(t, k)
 			if err != nil {
 				return err
 			}
 			snapItem, hasSnap := plan.owners[k]
 			newFloor := newer(localRow.floor, snapItem.floor)
+			effectiveFloor := newFloor
+			if k.Kind == KindZone && k.View != "" {
+				defRow, err := loadRowDirect(t, ZoneKey(k.Zone))
+				if err != nil {
+					return err
+				}
+				effectiveFloor = newer(effectiveFloor, defRow.floor)
+			}
 			newNewest := newer(localRow.newest, snapItem.newest)
 
-			if localRow.floor.Less(newFloor) {
-				if err := s.voidLocalUnderFloor(t, k, newFloor, addName, voidedPromotionKeys); err != nil {
+			if localRow.floor.Less(effectiveFloor) {
+				var collectViews map[Key]struct{}
+				if k.Kind == KindZone && k.View == "" {
+					collectViews = viewOwnerSet
+				}
+				if err := s.voidLocalUnderFloor(t, k, effectiveFloor, addName, voidedPromotionKeys, collectViews); err != nil {
 					return err
 				}
 			}
 
 			var newCreated Version
-			if !localRow.created.Less(newFloor) {
+			if !localRow.created.Less(effectiveFloor) {
 				newCreated = newer(newCreated, localRow.created)
 			}
-			if hasSnap && !snapItem.ownerCreated.Less(newFloor) {
+			if hasSnap && !snapItem.ownerCreated.Less(effectiveFloor) {
 				newCreated = newer(newCreated, snapItem.ownerCreated)
 			}
 
@@ -1179,9 +1248,9 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 				candidates = append(candidates, s.snapshotContent(k, sr.version, sr.created, sr.value, sr.private, sr.privateMissing))
 			}
 
-			floorCreations := Creations{Account: newFloor}
+			floorCreations := Creations{Account: effectiveFloor}
 			if k.Kind == KindZone {
-				floorCreations = Creations{Zone: newFloor}
+				floorCreations = Creations{Zone: effectiveFloor}
 			}
 			kept := reduceCandidates(candidates, floorCreations)
 			if err := replaceReserveDirect(t, k, kept, s.maxReserve); err != nil {
@@ -1197,6 +1266,22 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 					return err
 				}
 			} else if _, err := t.exec("DELETE FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?", k.itemArgs()...); err != nil {
+				return err
+			}
+			return nil
+		}
+		for _, k := range sortedKeys(defaultOwnerSet) {
+			if err := mergeOwner(k); err != nil {
+				return err
+			}
+		}
+		for k := range voidedPromotionKeys {
+			if k.Kind == KindZone && k.View != "" {
+				viewOwnerSet[k] = struct{}{}
+			}
+		}
+		for _, k := range sortedKeys(viewOwnerSet) {
+			if err := mergeOwner(k); err != nil {
 				return err
 			}
 		}
@@ -1418,21 +1503,17 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 
 		// Phase 8: rebuild all zones from database, record dropped TTLs, sign, and publish on commit.
 		current := s.copies.Load()
-		next := &renewal{current: current, zones: map[Key]*zoneCopy{}, changed: true}
-		zoneItems, err := s.listItems(t, Query{Kind: KindZone})
+		loadedZones, err := s.loadAllZones(t, false)
 		if err != nil {
 			return err
 		}
-		for _, item := range zoneItems {
-			zcopy, _, err := s.loadZone(t, item)
-			if err != nil {
-				return err
-			}
-			next.zones[item.Key] = zcopy
+		next := &renewal{current: current, zones: loadedZones, changed: true}
+		keys := slices.SortedFunc(maps.Keys(loadedZones), compareZones)
+		for _, k := range keys {
 			next.renewed = append(next.renewed, renewedZone{
-				key:    item.Key,
-				before: current.zones[item.Key],
-				after:  zcopy,
+				key:    k,
+				before: current.zones[k],
+				after:  loadedZones[k],
 				whole:  true,
 			})
 		}
@@ -1469,11 +1550,12 @@ func (s *Store) snapshotContent(k Key, version Version, created Creations, value
 	return c
 }
 
-func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName func(Key), promote map[Key]struct{}) error {
+func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName func(Key), promote, affectedViews map[Key]struct{}) error {
 	floor := newFloor.bytes()
 	var scope string
 	var args []any
-	if owner.Kind == KindAccount {
+	switch {
+	case owner.Kind == KindAccount:
 		scope, args = "account = ?", []any{owner.Account}
 		if _, err := t.exec("DELETE FROM reserve WHERE account = ? AND account_created < ?", owner.Account, floor); err != nil {
 			return err
@@ -1482,7 +1564,49 @@ func (s *Store) voidLocalUnderFloor(t *txn, owner Key, newFloor Version, addName
 			owner.Account, floor); err != nil {
 			return err
 		}
-	} else {
+	case owner.View == "":
+		zone := nameKey(owner.Zone)
+		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ?", []any{zone}
+		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
+			if _, err := t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
+				"SELECT zone, view, name, type, version, value, zone_created, ?2 FROM "+from+
+				" zone = ?1 AND zone_created < ?2 AND version < ?2 AND value IS NOT NULL", zone, floor); err != nil {
+				return err
+			}
+		}
+		if _, err := t.exec("DELETE FROM reserve WHERE "+scope+" AND zone_created < ?", zone, floor); err != nil {
+			return err
+		}
+		if _, err := t.exec("DELETE FROM rrset WHERE zone = ? AND zone_created < ?", zone, floor); err != nil {
+			return err
+		}
+		if _, err := t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission') "+
+			"AND zone = ? AND zone_created < ?", zone, floor); err != nil {
+			return err
+		}
+		if err := t.each("SELECT DISTINCT view, name FROM rrset WHERE zone = ? AND active = 0", []any{zone},
+			func(scan func(...any) error) error {
+				set := Key{Kind: KindRRset, Zone: owner.Zone}
+				err := scan(&set.View, nameColumn{&set.Name})
+				addName(set)
+				return err
+			}); err != nil {
+			return err
+		}
+		if affectedViews != nil {
+			if err := t.each("SELECT view FROM item WHERE kind = 'zone' AND zone = ? AND view <> '' AND account = '' AND id = ''",
+				[]any{zone}, func(scan func(...any) error) error {
+					var view string
+					if err := scan(&view); err != nil {
+						return err
+					}
+					affectedViews[ZoneViewKey(owner.Zone, view)] = struct{}{}
+					return nil
+				}); err != nil {
+				return err
+			}
+		}
+	default:
 		zone := nameKey(owner.Zone)
 		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ? AND view = ?", []any{zone, owner.View}
 		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {

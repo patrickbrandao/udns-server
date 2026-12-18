@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -164,7 +165,10 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 		}
 		for _, p := range problems {
 			if p.isNew {
-				idx := lastZoneBatch[p.Zone]
+				idx, ok := lastZoneBatch[p.Zone]
+				if !ok && p.Zone.View != "" {
+					idx = lastZoneBatch[ZoneKey(p.Zone.Zone)]
+				}
 				results[idx].Warnings = append(results[idx].Warnings, p.ZoneProblem)
 			}
 		}
@@ -173,7 +177,10 @@ func (s *Store) ApplyBatches(ctx context.Context, batches []Batch) ([]Result, er
 			return err
 		}
 		for _, ns := range notSigned {
-			idx := lastZoneBatch[ns.Zone]
+			idx, ok := lastZoneBatch[ns.Zone]
+			if !ok && ns.Zone.View != "" {
+				idx = lastZoneBatch[ZoneKey(ns.Zone.Zone)]
+			}
 			results[idx].NotSigned = append(results[idx].NotSigned, ns)
 		}
 		changed := combined.changed
@@ -412,6 +419,7 @@ func (a *applier) loadVersion(k Key) (version Version, exists bool, size int, er
 }
 
 // ownersOf returns the floors of what an item belongs to, and whether all of it exists.
+// For items belonging to a named view, the effective zone floor is max(view.floor, defaultZone.floor).
 func (a *applier) ownersOf(k Key) (floor Creations, exist bool, err error) {
 	exist = true
 	for _, owner := range k.owners() {
@@ -421,6 +429,13 @@ func (a *applier) ownersOf(k Key) (floor Creations, exist bool, err error) {
 		}
 		if owner.Kind == KindZone {
 			floor.Zone = r.floor
+			if owner.View != "" {
+				def, err := a.load(ZoneKey(owner.Zone))
+				if err != nil {
+					return Creations{}, false, err
+				}
+				floor.Zone = newer(floor.Zone, def.floor)
+			}
 		} else {
 			floor.Account = r.floor
 		}
@@ -429,16 +444,57 @@ func (a *applier) ownersOf(k Key) (floor Creations, exist bool, err error) {
 	return floor, exist, nil
 }
 
-// apply makes the changes that win, the ones of zones and accounts first, because they say what
-// is void. Item.Active is only right after settle.
+// effectiveOwnFloor returns what voids changes to an owner item k itself.
+// For a named view, it combines the view's own floor with its default zone's floor.
+func (a *applier) effectiveOwnFloor(k Key, r *row) (Creations, error) {
+	floor := r.ownFloor(k)
+	if k.Kind == KindZone && k.View != "" {
+		def, err := a.load(ZoneKey(k.Zone))
+		if err != nil {
+			return Creations{}, err
+		}
+		floor.Zone = newer(floor.Zone, def.floor)
+	}
+	return floor, nil
+}
+
+// viewActive reports whether a named view currently exists under an existing
+// default zone and was not created before the default zone's last deletion/recreation.
+func (a *applier) viewActive(viewKey Key) (bool, error) {
+	defKey := ZoneKey(viewKey.Zone)
+	def, err := a.load(defKey)
+	if err != nil || !def.exists(defKey) {
+		return false, err
+	}
+	vr, err := a.load(viewKey)
+	if err != nil || !vr.exists(viewKey) {
+		return false, err
+	}
+	return !vr.created.Less(def.floor), nil
+}
+
+// apply makes the changes that win, the ones of zones and accounts first (default zones and
+// accounts before named views), because they say what is void. Item.Active is only right after settle.
 func (a *applier) apply(changes []preparedChange) error {
-	for _, owner := range []bool{true, false} {
+	for pass := range 3 {
 		for _, c := range changes {
-			if kinds[c.Key.Kind].owner != owner {
-				continue
+			isOwner := kinds[c.Key.Kind].owner
+			switch pass {
+			case 0:
+				if !isOwner || c.Key.View != "" {
+					continue
+				}
+			case 1:
+				if !isOwner || c.Key.View == "" {
+					continue
+				}
+			default:
+				if isOwner {
+					continue
+				}
 			}
 			err := a.touchZone(c.Key)
-			if err == nil && owner {
+			if err == nil && isOwner {
 				err = a.applyOwner(c)
 			} else if err == nil {
 				err = a.applyItem(c)
@@ -472,27 +528,40 @@ func (a *applier) applyOwner(c preparedChange) error {
 	if err != nil {
 		return err
 	}
+	ownFloor, err := a.effectiveOwnFloor(c.Key, r)
+	if err != nil {
+		return err
+	}
 	existed := r.exists(c.Key)
 	if (c.Op == OpDelete || c.Op == OpRecreate) && r.floor.Less(a.version) {
 		if r.created.Less(a.version) && c.knew().Less(r.created) {
 			a.undone = append(a.undone, Undone{Key: c.Key, Created: r.created, By: c.Op})
 		}
 		r.floor = a.version
+		if c.Key.Kind == KindZone {
+			ownFloor.Zone = newer(ownFloor.Zone, r.floor)
+		} else {
+			ownFloor.Account = r.floor
+		}
 		a.voided[c.Key] = struct{}{}
 		if err := a.void(c.Key); err != nil {
 			return err
 		}
-		if r.created.Less(r.floor) {
+		effectiveFloor := ownFloor.Account
+		if c.Key.Kind == KindZone {
+			effectiveFloor = ownFloor.Zone
+		}
+		if r.created.Less(effectiveFloor) {
 			r.created = Version{}
 		}
-		if r.on.void(r.ownFloor(c.Key)) {
+		if r.on.void(ownFloor) {
 			if r.content, err = a.takeReserve(c.Key); err != nil {
 				return err
 			}
 		}
 		a.change(c.Key)
 	}
-	if c.Op != OpDelete && !c.Created.void(r.ownFloor(c.Key)) {
+	if c.Op != OpDelete && !c.Created.void(ownFloor) {
 		if c.Op.creates() {
 			r.created = newer(r.created, a.version)
 		}
@@ -641,18 +710,20 @@ func (a *applier) takeReserve(k Key) (c content, err error) {
 // marked ones that do not come back. So the marks of all the changes read go away, and each one is read
 // once for each time that it leaves the reserve: the cost does not grow with the history of the item.
 func (a *applier) refill(k Key, r *row) error {
-	floor := r.ownFloor(k)
-	if !kinds[k.Kind].owner {
-		var err error
-		if floor, _, err = a.ownersOf(k); err != nil {
+	var floor Creations
+	var err error
+	if kinds[k.Kind].owner {
+		if floor, err = a.effectiveOwnFloor(k, r); err != nil {
 			return err
 		}
+	} else if floor, _, err = a.ownersOf(k); err != nil {
+		return err
 	}
 	var there []Creations // of the content and of the reserve
 	if !r.version.IsZero() && !r.on.void(floor) {
 		there = append(there, r.on)
 	}
-	err := a.t.each("SELECT zone_created, account_created"+fromReserve, k.changeArgs(), func(scan func(...any) error) error {
+	err = a.t.each("SELECT zone_created, account_created"+fromReserve, k.changeArgs(), func(scan func(...any) error) error {
 		var on Creations
 		err := scan(&on.Zone, &on.Account)
 		there = append(there, on)
@@ -695,27 +766,59 @@ func (a *applier) refill(k Key, r *row) error {
 
 // void deletes what was made under a creation of a zone or an account before its new floor, the
 // version of the batch, and puts in its place what the reserve has.
+// When voiding a default zone (KindZone with View == ""), all named views of that zone and their
+// RRsets/reserves under the new floor are also voided while preserving anything created at or above floor.
 func (a *applier) void(k Key) error {
 	floor := a.version.bytes()
 	scope, args := "account = ?", []any{k.Account} // of the reserve
 	if k.Kind == KindZone {
-		scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ? AND view = ?", []any{nameKey(k.Zone), k.View}
+		if k.View == "" {
+			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ?", []any{nameKey(k.Zone)}
+		} else {
+			scope, args = "kind IN ('zone', 'rrset', 'dnssec-key', 'dnssec', 'tsig-key', 'permission') AND zone = ? AND view = ?", []any{nameKey(k.Zone), k.View}
+		}
 	}
 	full, err := a.reserved(scope, args, a.maxReserve)
 	if err != nil {
 		return err
 	}
-	if k.Kind == KindAccount {
+	switch {
+	case k.Kind == KindAccount:
 		_, _ = a.t.exec("DELETE FROM reserve WHERE "+scope+" AND account_created < ?", k.Account, floor)
 		if _, err := a.t.exec("DELETE FROM item WHERE account = ? AND account <> '' AND kind <> 'account' AND account_created < ?",
 			k.Account, floor); err != nil {
 			return err
 		}
-	} else {
+	case k.View == "":
 		zone := args[0]
 		// A set newer than the deletion was never in the zone: it is only in its batch.
 		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
-			_, _ = a.t.exec("INSERT INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
+			_, _ = a.t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
+				"SELECT zone, view, name, type, version, value, zone_created, ?2 FROM "+from+
+				" zone = ?1 AND zone_created < ?2 AND version < ?2 AND value IS NOT NULL", zone, floor)
+		}
+		_, _ = a.t.exec("DELETE FROM reserve WHERE "+scope+" AND zone_created < ?", zone, floor)
+		_, _ = a.t.exec("DELETE FROM rrset WHERE zone = ? AND zone_created < ?", zone, floor)
+		if _, err := a.t.exec("DELETE FROM item WHERE kind IN ('dnssec-key', 'dnssec', 'tsig-key', 'permission') "+
+			"AND zone = ? AND zone_created < ?", zone, floor); err != nil {
+			return err
+		}
+		// What stays may have been inactive because of what goes.
+		err := a.t.each("SELECT DISTINCT view, name FROM rrset WHERE zone = ? AND active = 0", args,
+			func(scan func(...any) error) error {
+				set := Key{Kind: KindRRset, Zone: k.Zone}
+				err := scan(&set.View, nameColumn{&set.Name})
+				a.touchName(set)
+				return err
+			})
+		if err != nil {
+			return err
+		}
+	default:
+		zone := args[0]
+		// A set newer than the deletion was never in the zone: it is only in its batch.
+		for _, from := range []string{"rrset WHERE", "reserve WHERE kind = 'rrset' AND"} {
+			_, _ = a.t.exec("INSERT OR IGNORE INTO dropped_rrset (zone, view, name, type, version, value, zone_created, dropped) "+
 				"SELECT zone, view, name, type, version, value, zone_created, ?3 FROM "+from+
 				" zone = ?1 AND view = ?2 AND zone_created < ?3 AND version < ?3 AND value IS NOT NULL", zone, k.View, floor)
 		}
@@ -746,13 +849,18 @@ func (a *applier) void(k Key) error {
 			return err
 		}
 	}
+	if k.Kind == KindZone && k.View == "" {
+		if err := a.voidNamedViews(k.Zone); err != nil {
+			return err
+		}
+	}
 	waiting, err := a.reserved(scope, args, 1)
 	if err != nil {
 		return err
 	}
 	for _, w := range waiting {
 		if kinds[w.Kind].owner {
-			continue // applyOwner does it
+			continue // applyOwner / voidNamedViews does it
 		}
 		r, err := a.load(w)
 		if err != nil {
@@ -766,6 +874,56 @@ func (a *applier) void(k Key) error {
 		}
 		if err := a.put(w, r); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// voidNamedViews voids named-view owner rows of zone whose creation or content precedes a.version,
+// promoting any surviving reserve entry created at or above a.version.
+func (a *applier) voidNamedViews(zone dns.Name) error {
+	views := map[string]struct{}{}
+	for k := range a.owners {
+		if k.Kind == KindZone && k.Zone == zone && k.View != "" {
+			views[k.View] = struct{}{}
+		}
+	}
+	if err := a.t.each("SELECT view FROM item WHERE kind = 'zone' AND zone = ? AND view <> '' AND account = '' AND id = ''",
+		[]any{nameKey(zone)}, func(scan func(...any) error) error {
+			var view string
+			if err := scan(&view); err != nil {
+				return err
+			}
+			views[view] = struct{}{}
+			return nil
+		}); err != nil {
+		return err
+	}
+	if len(views) == 0 {
+		return nil
+	}
+	floor := Creations{Zone: a.version}
+	for _, view := range slices.Sorted(maps.Keys(views)) {
+		vk := ZoneViewKey(zone, view)
+		vr, err := a.load(vk)
+		if err != nil {
+			return err
+		}
+		changed := false
+		if !vr.created.IsZero() && vr.created.Less(a.version) {
+			vr.created = Version{}
+			changed = true
+		}
+		if !vr.version.IsZero() && vr.on.void(floor) {
+			if vr.content, err = a.takeReserve(vk); err != nil {
+				return err
+			}
+			changed = true
+		}
+		if changed {
+			a.voided[vk] = struct{}{}
+			a.change(vk)
+			a.dirty = append(a.dirty, vk)
 		}
 	}
 	return nil

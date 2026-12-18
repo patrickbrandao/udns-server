@@ -403,7 +403,7 @@ func purgeItemTombstones(
 		floor   Version
 		newest  Version
 	}
-	var nonOwners, owners []itemTombstone
+	var nonOwners, viewOwners, defaultAndAccountOwners []itemTombstone
 	if err := t.each(`SELECT kind, zone, view, account, id, version, floor, newest FROM item
 		WHERE value IS NULL AND private_missing = 0 AND (kind NOT IN ('zone', 'account') OR created = zeroblob(16))`,
 		nil, func(scan func(...any) error) error {
@@ -412,15 +412,21 @@ func purgeItemTombstones(
 				return err
 			}
 			it.zone = cloneBlob(it.zone)
-			if it.kind == KindZone || it.kind == KindAccount {
-				owners = append(owners, it)
-			} else {
+			switch {
+			case it.kind == KindZone && it.view != "":
+				viewOwners = append(viewOwners, it)
+			case it.kind == KindZone || it.kind == KindAccount:
+				defaultAndAccountOwners = append(defaultAndAccountOwners, it)
+			default:
 				nonOwners = append(nonOwners, it)
 			}
 			return nil
 		}); err != nil {
 		return nil, nil, err
 	}
+	owners := make([]itemTombstone, 0, len(viewOwners)+len(defaultAndAccountOwners))
+	owners = append(owners, viewOwners...)
+	owners = append(owners, defaultAndAccountOwners...)
 
 	for _, it := range nonOwners {
 		if cutoff.Less(it.version) || protected(it.version) || !confirmed(it.version) {
@@ -441,8 +447,18 @@ func purgeItemTombstones(
 		if marker.IsZero() || cutoff.Less(marker) {
 			continue
 		}
-		if protected(it.version) || protected(it.floor) || !confirmed(it.version) || !confirmed(it.floor) {
+		if protected(it.version) || protected(it.floor) || protected(it.newest) ||
+			!confirmed(it.version) || !confirmed(it.floor) || !confirmed(it.newest) {
 			continue
+		}
+		if it.kind == KindZone && it.view == "" {
+			canPurge, err := purgeOrphanZoneViews(t, it.zone, cutoff, confirmed, protected, report)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !canPurge {
+				continue
+			}
 		}
 		n, err := execRowsAffected(t, "DELETE FROM item WHERE kind = ? AND zone = ? AND view = ? AND account = ? AND id = ?",
 			string(it.kind), it.zone, it.view, it.account, it.id)
@@ -459,6 +475,97 @@ func purgeItemTombstones(
 	return purgedZones, purgedAccounts, nil
 }
 
+// purgeOrphanZoneViews checks every remaining named-view item, RRset, and reserve under a deleted
+// default zone. It returns false (blocking default-zone tombstone removal) if any orphan row is
+// still newer than cutoff, unconfirmed by peers, protected, or missing a private part; otherwise it
+// deletes all remaining orphan view rows so a future OpCreate of the default zone can never
+// resurrect them.
+func purgeOrphanZoneViews(
+	t *txn,
+	zone []byte,
+	cutoff Version,
+	confirmed func(Version) bool,
+	protected func(Version) bool,
+	report *RetentionReport,
+) (bool, error) {
+	canPurge := true
+	hasOrphanItems := false
+	if err := t.each(`SELECT version, floor, created, newest, private_missing FROM item WHERE zone = ? AND view <> ''`,
+		[]any{zone}, func(scan func(...any) error) error {
+			hasOrphanItems = true
+			var version, floor, created, newest Version
+			var missing bool
+			if err := scan(&version, &floor, &created, &newest, &missing); err != nil {
+				return err
+			}
+			marker := newer(newer(version, floor), newer(created, newest))
+			if missing || cutoff.Less(marker) ||
+				protected(version) || protected(floor) || protected(created) || protected(newest) ||
+				!confirmed(version) || !confirmed(floor) || !confirmed(created) || !confirmed(newest) {
+				canPurge = false
+			}
+			return nil
+		}); err != nil {
+		return false, err
+	}
+	if !canPurge {
+		return false, nil
+	}
+
+	hasOrphanRRsets := false
+	if err := t.each(`SELECT version FROM rrset WHERE zone = ? AND view <> ''`,
+		[]any{zone}, func(scan func(...any) error) error {
+			hasOrphanRRsets = true
+			var version Version
+			if err := scan(&version); err != nil {
+				return err
+			}
+			if cutoff.Less(version) || protected(version) || !confirmed(version) {
+				canPurge = false
+			}
+			return nil
+		}); err != nil {
+		return false, err
+	}
+	if !canPurge {
+		return false, nil
+	}
+
+	if err := t.each(`SELECT version, private_missing FROM reserve WHERE zone = ? AND view <> ''`,
+		[]any{zone}, func(scan func(...any) error) error {
+			var version Version
+			var missing bool
+			if err := scan(&version, &missing); err != nil {
+				return err
+			}
+			if missing || cutoff.Less(version) || protected(version) || !confirmed(version) {
+				canPurge = false
+			}
+			return nil
+		}); err != nil {
+		return false, err
+	}
+	if !canPurge {
+		return false, nil
+	}
+
+	if hasOrphanRRsets {
+		n, err := execRowsAffected(t, "DELETE FROM rrset WHERE zone = ? AND view <> ''", zone)
+		if err != nil {
+			return false, err
+		}
+		report.Tombstones += n
+	}
+	if hasOrphanItems {
+		n, err := execRowsAffected(t, "DELETE FROM item WHERE zone = ? AND view <> ''", zone)
+		if err != nil {
+			return false, err
+		}
+		report.Tombstones += n
+	}
+	return true, nil
+}
+
 func purgeReserves(
 	t *txn,
 	cutoff Version,
@@ -470,7 +577,13 @@ func purgeReserves(
 ) error {
 	// Reserves are never kept beyond the deletion marker of their zone or account (specs/004).
 	for _, z := range purgedZones {
-		n, err := execRowsAffected(t, "DELETE FROM reserve WHERE zone = ? AND view = ?", z.zone, z.view)
+		var n int64
+		var err error
+		if z.view == "" {
+			n, err = execRowsAffected(t, "DELETE FROM reserve WHERE zone = ?", z.zone)
+		} else {
+			n, err = execRowsAffected(t, "DELETE FROM reserve WHERE zone = ? AND view = ?", z.zone, z.view)
+		}
 		if err != nil {
 			return err
 		}
