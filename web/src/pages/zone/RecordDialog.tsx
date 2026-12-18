@@ -13,6 +13,7 @@ import {
   recordTypes,
   ttlError,
   untouchedFields,
+  viewForbiddenTypes,
   type Field,
   type Stored,
   type Values,
@@ -30,6 +31,8 @@ import { OnlyReads } from "./OnlyReads";
 
 interface RecordDialogProps {
   zoneName: Untrusted;
+  /** Named view being edited, or undefined for the default view. */
+  view?: string | undefined;
   /** The set to edit, with the value typed so far; undefined for a new one. */
   draft?: Draft | undefined;
   /** The set was changed by somebody else after it was read. */
@@ -89,6 +92,7 @@ function entriesText(place: Place, entries: Entry[]): string {
 /** Form to create or change a record set, by fields or as text. */
 export function RecordDialog({
   zoneName,
+  view,
   draft,
   conflict,
   canEdit,
@@ -190,6 +194,9 @@ export function RecordDialog({
         found.name = `${finalName ?? ""} already has ${type} records. Edit that set instead.`;
       }
     }
+    if (view !== undefined && viewForbiddenTypes.has(type)) {
+      found.records = `${type} cannot be overridden in a view.`;
+    }
     const badTtl = ttlError(ttl);
     if (badTtl !== undefined) found.ttl = badTtl;
     let current = entries;
@@ -244,6 +251,14 @@ export function RecordDialog({
         }}
       >
         {!canEdit && <OnlyReads what="this" />}
+        {view !== undefined && (
+          <p className="muted">
+            In view{" "}
+            <code>
+              <Data value={view} />
+            </code>
+          </p>
+        )}
         {conflict && <ConflictNotice current={conflict.current} />}
         {problemCount > 0 && (
           <Notice tone="danger" alert>
@@ -275,7 +290,10 @@ export function RecordDialog({
                 value={type}
                 onChange={changeType}
                 options={recordTypes
-                  .filter((t) => t.type !== "SOA")
+                  .filter(
+                    (t) =>
+                      t.type !== "SOA" && (view === undefined || !viewForbiddenTypes.has(t.type)),
+                  )
                   .map((t) => ({ value: t.type, label: `${t.type} · ${t.description}` }))}
               />
             </>

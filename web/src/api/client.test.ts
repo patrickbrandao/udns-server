@@ -3,6 +3,7 @@ import {
   api,
   ApiError,
   currentUser,
+  currentView,
   errorMessage,
   fieldError,
   mayBeDone,
@@ -158,6 +159,31 @@ describe("an answer that is an error", () => {
       new Error("x"),
     ]) {
       expect(currentUser(error)).toBeUndefined();
+    }
+  });
+
+  it("has the view as it is now, when it is one", async () => {
+    const view = {
+      name: "internal",
+      priority: 10,
+      networks: ["192.0.2.0/24"],
+      countries: ["BR"],
+      sets: 1,
+      inactive: 0,
+      version: "v2",
+    };
+    const refusal = (status: number, current: unknown, code = "version_conflict") =>
+      failure(status, JSON.stringify({ title: "Changed", code, current }));
+    expect(currentView(await refusal(412, view))).toEqual(view);
+    for (const error of [
+      await refusal(412, null),
+      await refusal(412, { ...view, priority: "10" }),
+      await refusal(412, undefined),
+      await refusal(500, view),
+      await refusal(409, view, "name_in_use"),
+      new Error("x"),
+    ]) {
+      expect(currentView(error)).toBeUndefined();
     }
   });
 

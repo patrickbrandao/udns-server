@@ -44,6 +44,9 @@ const refusals = [
   `422 POST /api/v1/zones/${zone}/tsig-keys`,
   `409 POST /api/v1/zones/${zone}/tsig-keys`,
   new RegExp(`^412 DELETE /api/v1/zones/${zone.replaceAll(".", "\\.")}/tsig-keys/[0-9a-f]+$`),
+  // F6 Views error flows.
+  `409 POST /api/v1/zones/${zone}/views`,
+  `412 PUT /api/v1/zones/${zone}/views/internal`,
   "503 GET /api/v1/servers",
   // F4 query logging, debug mode, audit and access error flows.
   `412 PUT /api/v1/zones/${zone}/query-log`,
@@ -669,6 +672,109 @@ async function tsigKeysFlow({ context, page, check, label, mine, temporary }) {
   await page.getByText("This zone has no TSIG keys.").waitFor();
 }
 
+/** Views screen and Records view selector against the real server: create, GeoIP warning, edit 412, override, missing view, delete. */
+async function viewsFlow({ page, ask, check, label }) {
+  await rest(page);
+  await goTo(page, `/zones/${zone}/views`, `${zone} Views`);
+  await page
+    .getByText("This zone has no named views. Every query is answered from the default view.")
+    .waitFor();
+
+  // Client validation + create view with network and country (triggers GeoIP unavailable warning).
+  await button(page, "New view").click();
+  let form = dialogOf(page, "New view");
+  await form.getByLabel("Name", { exact: true }).fill("default");
+  await button(form, "Create view").click();
+  await form.getByText("The name default is reserved for the default view.").waitFor();
+  await form.getByLabel("Name", { exact: true }).fill("internal");
+  await form.getByLabel("Priority", { exact: true }).fill("10");
+  await form.getByLabel("Networks (CIDR)", { exact: true }).fill("192.0.2.0/24");
+  await form.getByLabel("Countries (ISO alpha-2)", { exact: true }).fill("br");
+  await button(form, "Create view").click();
+  await page.getByText("View internal created.").waitFor();
+  await page.getByText("GeoIP database unavailable").waitFor();
+  await page.getByText("2 warnings for administrators.").waitFor();
+  await check(page, "F6 views list with GeoIP warning");
+
+  // Error flow 1: duplicate view name (409 name_in_use).
+  await rest(page);
+  await button(page, "New view").click();
+  form = dialogOf(page, "New view");
+  await form.getByLabel("Name", { exact: true }).fill("internal");
+  await form.getByLabel("Networks (CIDR)", { exact: true }).fill("198.51.100.0/24");
+  await button(form, "Create view").click();
+  await form.getByText("This zone already has a view with this name.").waitFor();
+  await check(page, "F6 duplicate view name");
+  await button(form, "Cancel").click();
+  await button(dialogOf(page, "Discard what was not saved?"), "Discard").click();
+
+  // Error flow 2: real 412 version_conflict on PUT /views/internal, recovered with Read what is there now.
+  await rest(page);
+  await button(page, "Edit view internal").click();
+  form = dialogOf(page, "Edit view internal");
+  await form.getByLabel("Priority", { exact: true }).fill("5");
+  const current = await ask("GET", `/zones/${zone}/views/internal`);
+  await ask(
+    "PUT",
+    `/zones/${zone}/views/internal`,
+    { priority: 15, networks: ["192.0.2.0/24"], countries: ["BR", "US"] },
+    current.version,
+  );
+  await button(form, "Save view").click();
+  await form.getByText("Could not save the view").waitFor();
+  await form.getByText("Current priority").waitFor();
+  await check(page, "F6 view edit 412 conflict");
+  await button(form, "Read what is there now").click();
+  await button(form, "Save view").click();
+  await page.getByText("View internal saved.").waitFor();
+
+  // Open Records for the view, add an override, review dry-run and save.
+  await rest(page);
+  await page.getByRole("link", { name: "Records in internal", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: `${zone} Records`, exact: true }).waitFor();
+  await settle(page);
+  await page.getByText(/This view stores only overridden record sets\./).waitFor();
+  await page.getByText(/No overridden record sets in this view\./).waitFor();
+  if ((await page.getByLabel("View", { exact: true }).inputValue()) !== "internal") {
+    fail(`${label}: Records view selector did not select internal`);
+  }
+  await button(page, "Add record set").click();
+  const addDialog = dialogOf(page, "New record set");
+  await addDialog.getByLabel("Name", { exact: true }).fill("www");
+  await addDialog.getByLabel("TTL", { exact: true }).fill("60");
+  await addDialog.getByLabel("IPv4 address", { exact: true }).fill("192.0.2.99");
+  await button(addDialog, "Add to pending changes").click();
+  await addDialog.waitFor({ state: "detached" });
+  await button(page, "Review").click();
+  const review = dialogOf(page, "Review pending changes");
+  await review.getByText("All of them are saved together, or none is.").waitFor();
+  await button(review, "Save 1 change").click();
+  await review.waitFor({ state: "detached" });
+  await page.getByText("1 change saved.").waitFor();
+  await page.getByText("192.0.2.99").waitFor();
+  await check(page, "F6 records in named view");
+
+  // Nonexistent ?view= shows recovery state and returns to Default.
+  await rest(page);
+  await goTo(page, `/zones/${zone}?view=nonexistent`, `${zone} Records`);
+  await page.getByText("View not found").waitFor();
+  await check(page, "F6 missing view in records");
+  await button(page, "Switch to Default view").click();
+  await page.getByRole("table", { name: "Record sets" }).waitFor();
+
+  // Return to Views, verify override count and delete view cleanly.
+  await rest(page);
+  await page.getByRole("link", { name: "Views", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: `${zone} Views`, exact: true }).waitFor();
+  await settle(page);
+  await page.getByText("1 set").waitFor();
+  await button(page, "Delete view internal").click();
+  const confirm = dialogOf(page, "Delete view");
+  await button(confirm, "Delete view").click();
+  await page.getByText("View internal deleted.").waitFor();
+  await page.getByText("GeoIP database unavailable").waitFor({ state: "detached" });
+}
+
 /** Servers screen against the real server: navigation, list, reload and error recovery. */
 async function serversFlow({ page, check }) {
   await rest(page);
@@ -1149,6 +1255,10 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
   if (!(await button(page, "New key").isVisible())) {
     fail(`${label} (editor on TSIG keys): missing New key`);
   }
+  await goTo(page, `/zones/${zone}/views`, `${zone} Views`);
+  if (!(await button(page, "New view").isVisible())) {
+    fail(`${label} (editor on views): missing New view`);
+  }
   await goTo(page, `/zones/${zone}/dnssec`, `${zone} DNSSEC`);
   await mustHide("editor on DNSSEC", [
     /^(Turn DNSSEC|Confirm |Change the |Cancel the key|Keep DNSSEC|Settings)/,
@@ -1188,6 +1298,9 @@ async function roleMatrixReal({ page, base, check, label }, { mine }) {
   await goTo(page, `/zones/${zone}/history`, `${zone} History`);
   await mustHide("viewer on history", [/^(Undo this batch|Compare with now|Restore )/]);
   await check(page, "viewer on history");
+  await goTo(page, `/zones/${zone}/views`, `${zone} Views`);
+  await mustHide("viewer on views", [/^(New view|Edit view |Delete view |Settings|TSIG keys)/]);
+  await check(page, "viewer on views", { buttons: false });
   for (const denied of [
     `/zones/${zone}/tsig-keys`,
     `/zones/${zone}/settings`,
@@ -1384,6 +1497,7 @@ export async function realFlow(browser, prepared, theme, width) {
     await savedWithoutSession(admin);
     await dnssecFlow(admin);
     await tsigKeysFlow(admin);
+    await viewsFlow(admin);
     await serversFlow(admin);
     await historyAndRestore(admin);
     await logsAndQueryLoggingFlow(admin);

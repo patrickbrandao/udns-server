@@ -50,7 +50,8 @@ end of your session.
 | Sign in, change password | everybody | the first access requires a new password; when a session ends, the page asks for the password again and keeps what you typed, unless you choose another account |
 | Zones | everybody, only their zones | search, DNSSEC state, inactive records; administrators create zones |
 | New reverse zone | administrators | creates the zones that cover a block such as `192.0.2.0/23`; explains the delegation of blocks smaller than /24 (RFC 2317) |
-| Records | everybody; editors change them | filter by name and type, a form for each record type or text, several changes saved together |
+| Records | everybody; editors change them | filter by name and type, view selector when the zone has named views, a form for each record type or text, several changes saved together |
+| Views | everybody; editors change them | named views by IP network (CIDR) and country code, evaluation priority, GeoIP warning and links to each view's record overrides |
 | DNSSEC | everybody; administrators change it | state, DS to copy, guided key change and deactivation |
 | History | everybody; editors compare and restore | who changed what and by which means, comparison with now, restoration of a set, a batch or the whole zone |
 | TSIG keys | editors of the zone | keys for DNS UPDATE; the secret appears once |
@@ -66,7 +67,8 @@ found. This keeps the screens clear; what protects the data is the API, which ch
 The state of the server appears at the top of every page when there is something to say: it does not answer, it is
 isolated, or its data is late. Administrators also see whether query logging or debug mode is on (including that IP
 addresses are recorded and until when), whether secrets of other servers have not arrived yet, and what the server warns
-of, such as automatic backups being disabled or failing, or an HTTPS certificate that was not renewed. What is
+of, such as automatic backups being disabled or failing, an HTTPS certificate that was not renewed, or a missing GeoIP
+database when country views are configured (`geoip_unavailable`). What is
 only for administrators is folded in one line when there is another notice, so that all of them fit on a small phone:
 **Details** opens it, also with the keyboard.
 
@@ -197,6 +199,26 @@ history the serial of the SOA record is always 0, because each server sets its o
 A block of addresses that needs several reverse zones creates all of them or none. If some already exist, the page says
 which, and offers to create only the others.
 
+### Managing views
+
+The **Views** tab of a zone lists its named views in evaluation order (ascending `priority`, then `name`), showing CIDR
+networks, ISO 3166-1 alpha-2 country codes, the number of overridden record sets (and inactive overrides, if any), and a
+direct **Records** link to edit that view's overrides. Viewers can read views and inspect their overrides; editors and
+administrators can create, edit (with optimistic concurrency via `If-Match`) and delete views. Deleting a view removes
+the view and its record overrides without affecting the default view. See [Views and GeoIP](views.md) for matching
+rules and the resolver source-IP limitation.
+
+When a zone has any view with country conditions and the server has no valid GeoIP MMDB database loaded, the **Views**
+page shows a **GeoIP database unavailable** warning explaining that country conditions will not match until `geoip.file`
+is configured and loaded (network conditions continue working). Administrators also see the `geoip_unavailable` warning
+in the server status banner.
+
+When a zone has named views (or when `?view=<name>` is in the address), the **Records** screen shows a **View**
+selector (`Default` plus every named view in priority order). Switching views asks before discarding any unsaved
+changes. Inside a named view, only overridden record sets are listed and saved (everything else, including `SOA` and
+managed DNSSEC records, is inherited from the Default view and cannot be overridden in the form). If `?view=` names a
+view that does not exist, the page offers to switch back to the Default view or open the **Views** tab.
+
 ## Building the interface
 
 The interface is a React and TypeScript application in the `web/` folder of the repository. Building it needs the
@@ -237,7 +259,8 @@ starts the binary directly on a free port of `127.0.0.1` (delivering the embedde
 together), with a data folder of its own that is deleted at the end: every screen of `specs/011` in its main flow and
 an error flow (first access and password change, zones and deletion, reverse zones including partial overlap and
 classless blocks, records with dry-run validation and version conflicts, DNSSEC including `ip6.arpa` warnings and
-`lost_private` recovery, TSIG keys, servers, history and restoration, per-zone and server query logging, logged queries
+`lost_private` recovery, TSIG keys, views with GeoIP unavailable warnings, 412 edit conflicts and view-scoped record
+overrides, servers, history and restoration, per-zone and server query logging, logged queries
 including `409 log_unavailable`, debug mode with version conflicts, audit and access logs, operational status warnings,
 accounts, permissions and API tokens), the role matrix for administrators, editors and viewers, two administrators
 changing the same account, changes undone while being saved, a change made right after another save before the list is

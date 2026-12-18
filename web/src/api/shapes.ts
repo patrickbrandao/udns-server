@@ -33,6 +33,8 @@ import type {
   TsigAlgorithm,
   TsigKey,
   User,
+  View,
+  ViewList,
   Warning,
   Zone,
   ZoneRole,
@@ -222,6 +224,17 @@ export const isRRset = objectOf<RRset>({
   supersedes: listOf(isText),
 });
 export const isRRsets = pageOf(isRRset);
+
+export const isView = objectOf<View>({
+  name: isText,
+  priority: isNumber,
+  networks: listOf(isText),
+  countries: listOf(isText),
+  sets: isNumber,
+  inactive: isNumber,
+  version: isText,
+});
+export const isViewList = objectOf<ViewList>({ items: listOf(isView) });
 
 const isValue = objectOf<RRsetValue>(value);
 const isHistoryChange = objectOf<HistoryChange>({

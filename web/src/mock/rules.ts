@@ -1,14 +1,23 @@
 import type { Change, Finding } from "./shapes";
 import { absolute, nameError, relative } from "../dns/names";
-import { checkValues, parseRecord, recordTypes, ttlError } from "../dns/records";
-import { setKey, viewSet, type StoredZone } from "./state";
+import {
+  checkValues,
+  parseRecord,
+  recordTypes,
+  ttlError,
+  viewForbiddenTypes,
+} from "../dns/records";
+import { setKey, viewSet, viewSetIn, type StoredView, type StoredZone } from "./state";
 
 const editable = new Set(recordTypes.map((t) => t.type));
 
-function checkChange(zone: string, change: Change, index: number): Finding[] {
+function checkChange(zone: string, change: Change, index: number, namedView: boolean): Finding[] {
   const { name, type } = change;
   const at = (field: string, detail: string): Finding => ({ index, field, name, type, detail });
   if (!editable.has(change.type)) return [at("type", `${change.type} cannot be edited.`)];
+  if (namedView && viewForbiddenTypes.has(change.type)) {
+    return [at("type", `${change.type} cannot be overridden in a view.`)];
+  }
   const problems: Finding[] = [];
   const badName = change.name === "@" ? undefined : nameError(change.name, { wildcard: true });
   if (badName !== undefined) problems.push(at("name", badName));
@@ -32,8 +41,10 @@ function checkChange(zone: string, change: Change, index: number): Finding[] {
 }
 
 /** Applies the zone rules of specs/005 to the zone that would result from the changes. */
-export function checkZone(zone: StoredZone, changes: Change[]): Finding[] {
-  const problems = changes.flatMap((change, i) => checkChange(zone.name, change, i));
+export function checkZone(zone: StoredZone, changes: Change[], view?: StoredView): Finding[] {
+  const problems = changes.flatMap((change, i) =>
+    checkChange(zone.name, change, i, view !== undefined),
+  );
   if (problems.length > 0) return problems;
 
   const active = new Map<
@@ -50,10 +61,35 @@ export function checkZone(zone: StoredZone, changes: Change[]): Finding[] {
       });
     }
   }
+  if (view !== undefined) {
+    for (const set of view.sets.values()) {
+      if (viewSetIn(view.sets, set).active) {
+        active.set(setKey(set.name, set.type), {
+          name: set.name,
+          type: set.type,
+          records: set.value.records,
+          index: -1,
+        });
+      }
+    }
+  }
   for (const [index, change] of changes.entries()) {
     const key = setKey(change.name, change.type);
-    if (change.op === "delete") active.delete(key);
-    else {
+    if (change.op === "delete") {
+      if (view !== undefined) {
+        const inherited = zone.sets.get(key);
+        if (inherited !== undefined && viewSet(zone, inherited).active) {
+          active.set(key, {
+            name: inherited.name,
+            type: inherited.type,
+            records: inherited.value.records,
+            index: -1,
+          });
+          continue;
+        }
+      }
+      active.delete(key);
+    } else {
       active.set(key, {
         name: change.name,
         type: change.type,

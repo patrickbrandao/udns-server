@@ -98,6 +98,59 @@ export function reverseZones(block: Block): string[] {
   );
 }
 
+/** Formats 16 masked IPv6 bytes in canonical RFC 5952 compressed form. */
+function formatIPv6(bytes: number[]): string {
+  const words = Array.from(
+    { length: 8 },
+    (_, i) => ((bytes[i * 2] ?? 0) << 8) | (bytes[i * 2 + 1] ?? 0),
+  );
+  let bestStart = -1;
+  let bestLen = 1;
+  for (let i = 0; i < 8;) {
+    if (words[i] !== 0) {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < 8 && words[j] === 0) j += 1;
+    if (j - i > bestLen) {
+      bestStart = i;
+      bestLen = j - i;
+    }
+    i = j;
+  }
+  const hex = (w: number) => w.toString(16);
+  if (bestStart < 0) return words.map(hex).join(":");
+  const head = words.slice(0, bestStart).map(hex).join(":");
+  const tail = words
+    .slice(bestStart + bestLen)
+    .map(hex)
+    .join(":");
+  return `${head}::${tail}`;
+}
+
+/**
+ * Parses an IPv4 or IPv6 CIDR prefix (allowing host bits and /0) and returns its canonical
+ * masked string (for example "192.0.2.5/24" -> "192.0.2.0/24"), or undefined if invalid.
+ */
+export function canonicalCidr(text: string): string | undefined {
+  const [address = "", length, extra] = text.trim().split("/");
+  if (length === undefined || extra !== undefined || !/^(0|[1-9]\d{0,2})$/.test(length)) {
+    return undefined;
+  }
+  const v4 = parseIPv4(address);
+  const bytes = v4 ?? parseIPv6(address);
+  if (bytes === undefined) return undefined;
+  const prefix = Number(length);
+  const bits = bytes.length * 8;
+  if (prefix < 0 || prefix > bits) return undefined;
+  const masked = bytes.map((byte, i) => {
+    const kept = Math.min(8, Math.max(0, prefix - i * 8));
+    return kept === 0 ? 0 : byte & (0xff << (8 - kept)) & 0xff;
+  });
+  return `${v4 ? masked.join(".") : formatIPv6(masked)}/${String(prefix)}`;
+}
+
 /** Whether the block needs the delegation of RFC 2317 in the zone of the whole /24. */
 export function isClassless(block: Block): boolean {
   return block.version === 4 && block.prefix > 24;
