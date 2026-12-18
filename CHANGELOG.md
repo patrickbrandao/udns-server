@@ -5,6 +5,41 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-18
+
+Post-F7 Audit Cycle (`D-0052`) Round 3 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps and 21/21 fuzz targets passed, 7,110 fuzz corpus inputs).
+
+### Fixed
+
+- **Zero-SQLite DNS hot path for TSIG queries (`cmd/udns-server/`):**
+  - Replaced SQLite reads inside `tsigKeyLookup.LookupTSIGKey` with a lock-free in-memory `atomic.Pointer` snapshot
+    of active decrypted TSIG keys refreshed on startup, `Store.Subscribe`, `Commit`, `Restore`, and `FirstCopyDone`
+    (`specs/001:15` RF-03).
+- **API & MCP authorization and throughput (`internal/api/`, `internal/mcp/`, `cmd/udns-server/`):**
+  - Enforced `auth.ManageServer` in `GET /api/v1/status` so scoped `viewer`, `editor`, and zone-limited
+    `administrator` tokens issued by administrator accounts never receive global `missing_secrets` or server warnings
+    (`D-0053`).
+  - Converted MCP `access_log` persistence to an asynchronous batched ring buffer (`4096` entries, batches of `64` or
+    `25 ms` via `RecordAccessBatch`, `FlushAccess` on shutdown and before `GET /api/v1/access-log`), keeping
+    `activeRequests` held through `recordAccess` on all methods.
+  - Hardened `checkSwitchExpiry` with transient DB retry and `Enabled: false` notification, normalized `/dns-query`
+    in `internal/api/site.go` via `path.Clean`, guarded negative indices in `creationProblem`, and serialized empty
+    MCP conflict arrays as `[]`.
+- **Multi-master sync, retention, backup & ACME hardening (`internal/sync/`, `internal/store/`, `internal/backup/`, `internal/cert/`):**
+  - Preserved paginated `PeerMissingPrivate` (> 256 versions) across full rotation cycles up to `8192` entries per
+    peer, reset `snapshotSent` after convergence on long-lived connections, cleared external listeners in `abortStart`,
+    and capped `incompatAddrs` at `100`.
+  - Protected future out-of-order recreations (`created >= floor`) for default zones, named views, and accounts in
+    `purgeItemTombstones` and `purgeReserves`, and applied the HLC timestamp floor to `batch` retention.
+  - Hardened S3 XML key validation (`ObjectPrefix` + no `..`), pre-allocation size validation in `decodeChunks`,
+    `master.key` rollback on DB rename failure in `RestoreNewGroup`, and ACME `Retry-After` overflow clamping,
+    authorization count cap (`100`), and same-origin URL/redirect enforcement.
+- **Verification & docs (`docs/performance.md`, `deploy/systemd/udns-server.service`, `test/views/`, `scripts/`):**
+  - Expanded `make views` `C-05` secret scan to check all 7 server `master.key` files and `main_boot` across
+    `/data/logs` and `docker logs` (28 named secrets, 0 leaks), updated `docs/performance.md` and the `systemd` unit
+    port comment (`853`).
+
 ## [0.3.2] - 2026-12-18
 
 Post-F7 Audit Cycle (`D-0052`) Round 2 hardening and conformance release — verified end-to-end with idle-host
