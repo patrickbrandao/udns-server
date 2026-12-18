@@ -1913,3 +1913,99 @@ func TestTSIGAndUpdateSecurityLogging(t *testing.T) {
 		t.Errorf("got %d security log entries, want %d:\n%s", len(entries), len(expected), fullLog)
 	}
 }
+
+type countingSecurityLogger struct {
+	count atomic.Int64
+}
+
+func (l *countingSecurityLogger) Log(t log.Type, _ log.Level, msg string, _ ...log.Field) {
+	if t == log.TypeSecurity && msg == "TSIG verification failed" {
+		l.count.Add(1)
+	}
+}
+
+// TestTSIGFailureSecurityLogRateLimit verifies that unauthenticated bursts of invalid TSIG packets
+// are bounded by the per-Responder token bucket (burst 64, refill 16/s) without dropping DNS
+// NOTAUTH responses, and that logging resumes as the Responder clock advances.
+func TestTSIGFailureSecurityLogRateLimit(t *testing.T) {
+	clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+	secLog := &countingSecurityLogger{}
+	r := NewResponderWithOptions(ResponderOptions{
+		Source: testZones(t),
+		Logger: secLog,
+		Keys:   newStaticKeys(),
+		Now:    clock.now,
+	})
+
+	unknownCli, _ := newTSIGClient(t, "flood.example", dns.TSIGHMACSHA256)
+	plainQ := ask("www.example", dns.TypeA).pack(t)
+	badMsg, _ := unknownCli.sign(t, plainQ, clock.now())
+	src := netip.MustParseAddr("198.51.100.55")
+	buf := make([]byte, MaxUDPSize)
+
+	sendInvalid := func(n int) {
+		t.Helper()
+		for range n {
+			rep := r.Respond(buf, Query{Message: badMsg, Source: src, Transport: UDP})
+			if rep.RCode != dns.RCodeNotAuth {
+				t.Fatalf("invalid TSIG reply rcode = %s, want NOTAUTH", rep.RCode)
+			}
+		}
+	}
+
+	// 1. Burst of 200 invalid TSIG packets at the same instant is capped at burst=64.
+	sendInvalid(200)
+	if got := secLog.count.Load(); got != tsigFailLogBurst {
+		t.Fatalf("after 200-packet burst: logged = %d, want %d", got, tsigFailLogBurst)
+	}
+
+	// 2. Advancing clock by 1 s refills exactly 16 events (rate=16/s).
+	clock.add(time.Second)
+	sendInvalid(40)
+	if got := secLog.count.Load(); got != tsigFailLogBurst+tsigFailLogRate {
+		t.Fatalf("after +1s refill and 40 failures: logged = %d, want %d", got, tsigFailLogBurst+tsigFailLogRate)
+	}
+
+	// 3. Backward clock step does not grant extra tokens or stall future refills.
+	clock.add(-5 * time.Second)
+	sendInvalid(10)
+	if got := secLog.count.Load(); got != tsigFailLogBurst+tsigFailLogRate {
+		t.Fatalf("after backward clock jump: logged = %d, want %d", got, tsigFailLogBurst+tsigFailLogRate)
+	}
+
+	// 4. Advancing clock well past full refill window caps credit at burst=64.
+	clock.add(10 * time.Second)
+	sendInvalid(80)
+	wantAfterFull := int64(tsigFailLogBurst + tsigFailLogRate + tsigFailLogBurst)
+	if got := secLog.count.Load(); got != wantAfterFull {
+		t.Fatalf("after full refill and 80 failures: logged = %d, want %d", got, wantAfterFull)
+	}
+
+	// 5. Concurrent burst from multiple goroutines is race-free and never exceeds burst=64.
+	t.Run("concurrent burst", func(t *testing.T) {
+		cClock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		cLog := &countingSecurityLogger{}
+		cr := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: cLog,
+			Keys:   newStaticKeys(),
+			Now:    cClock.now,
+		})
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				localBuf := make([]byte, MaxUDPSize)
+				for range 25 {
+					rep := cr.Respond(localBuf, Query{Message: badMsg, Source: src, Transport: UDP})
+					if rep.RCode != dns.RCodeNotAuth {
+						t.Errorf("concurrent invalid TSIG rcode = %s, want NOTAUTH", rep.RCode)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if got := cLog.count.Load(); got != tsigFailLogBurst {
+			t.Fatalf("concurrent 200-packet burst: logged = %d, want %d", got, tsigFailLogBurst)
+		}
+	})
+}

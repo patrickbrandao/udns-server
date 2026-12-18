@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"net/netip"
 	"runtime/debug"
 	"slices"
@@ -30,6 +31,12 @@ const (
 	maxRefusedRecords = 4
 	// logInterval is the shortest time between two records of the same kind in the log.
 	logInterval = time.Minute
+	// tsigFailLogBurst is the maximum burst of TSIG verification failure security log events
+	// emitted per Responder before rate limiting kicks in.
+	tsigFailLogBurst = 64
+	// tsigFailLogRate is the sustained refill rate (events per second) for TSIG verification
+	// failure security log events.
+	tsigFailLogRate = 16
 )
 
 // Source is where the zones come from.
@@ -181,13 +188,18 @@ type Responder struct {
 	dohLimiter    *limiter
 	dohTally      *tally
 
+	dohUpdateSlots      chan struct{}
+	dohUpdateQueueLimit int32
+	dohUpdateWaiting    atomic.Int32
+
 	globalQueryLog atomic.Bool
 	debugLog       atomic.Bool
 	zoneQueryLog   func(dns.Name) bool
 	onQueryLog     func(QueryLogEvent)
 	onDebug        func(DebugEvent)
 
-	panics occasional
+	panics      occasional
+	tsigFailLog logTokenBucket
 }
 
 // NewResponder returns a Responder for the zones of source.
@@ -203,20 +215,23 @@ func NewResponderWithOptions(o ResponderOptions) *Responder {
 	}
 	vs, _ := o.Source.(ViewSource)
 	r := &Responder{
-		source:        o.Source,
-		viewSource:    vs,
-		geoip:         o.GeoIP,
-		log:           o.Logger,
-		keys:          o.Keys,
-		update:        o.Update,
-		replay:        newReplayTracker(now()),
-		now:           now,
-		updateTimeout: defaultUpdateTimeout,
-		dohLimiter:    newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, now),
-		dohTally:      &tally{transport: DoH},
-		zoneQueryLog:  o.ZoneQueryLog,
-		onQueryLog:    o.OnQueryLog,
-		onDebug:       o.OnDebug,
+		source:              o.Source,
+		viewSource:          vs,
+		geoip:               o.GeoIP,
+		log:                 o.Logger,
+		keys:                o.Keys,
+		update:              o.Update,
+		replay:              newReplayTracker(now()),
+		now:                 now,
+		updateTimeout:       defaultUpdateTimeout,
+		dohLimiter:          newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, now),
+		dohTally:            &tally{transport: DoH},
+		dohUpdateSlots:      make(chan struct{}, updateWorkers),
+		dohUpdateQueueLimit: updateQueue,
+		zoneQueryLog:        o.ZoneQueryLog,
+		onQueryLog:          o.OnQueryLog,
+		onDebug:             o.OnDebug,
+		tsigFailLog:         newLogTokenBucket(tsigFailLogBurst, tsigFailLogRate),
 	}
 	r.globalQueryLog.Store(o.QueryLogEnabled)
 	r.debugLog.Store(o.DebugEnabled)
@@ -336,25 +351,189 @@ func (r *Responder) RespondDoH(ctx context.Context, source netip.Addr, port uint
 	}
 	start := r.now()
 	src := plainAddr(source)
-	buf := getDoHBuffer()
-	defer dohBuffers.Put(buf)
+	preCharged, allowed := r.dohLimiter.preAllowDoH(src)
+	if !allowed {
+		return nil, true, false
+	}
 
-	rep := r.respondContext(ctx, buf[:], Query{
-		Message:   query,
-		Source:    src,
-		Port:      port,
-		Transport: DoH,
-	})
+	var rep Reply
+	var bareBuf [headerLen]byte
+	queueFull := false
+	if isUpdateMessage(query) {
+		var acquired bool
+		acquired, queueFull = r.acquireDoHUpdateSlot(ctx)
+		if !acquired {
+			if !queueFull {
+				if preCharged {
+					r.dohLimiter.refundDoH(src)
+				}
+				return nil, false, false
+			}
+			rep = bare(bareBuf[:], query, dns.RCodeServFail)
+		} else {
+			defer r.releaseDoHUpdateSlot()
+			if ctx.Err() != nil {
+				if preCharged {
+					r.dohLimiter.refundDoH(src)
+				}
+				return nil, false, false
+			}
+		}
+	}
+	if !queueFull {
+		buf := getDoHBuffer()
+		defer dohBuffers.Put(buf)
+		rep = r.respondContext(ctx, buf[:], Query{
+			Message:   query,
+			Source:    src,
+			Port:      port,
+			Transport: DoH,
+		})
+	}
 	if rep.Message == nil {
+		if preCharged {
+			r.dohLimiter.refundDoH(src)
+		}
 		return nil, false, false
 	}
-	if !r.dohLimiter.allow(src, &rep) {
+	if !r.dohLimiter.postAllowDoH(src, &rep, preCharged) {
 		return nil, true, false
 	}
 	out := bytes.Clone(rep.Message)
 	took := max(r.now().Sub(start), 0)
 	r.dohTally.add(rep.Type, rep.RCode, took)
 	return out, false, true
+}
+
+// acquireDoHUpdateSlot acquires one of the bounded DoH DNS UPDATE execution slots, allowing at
+// most dohUpdateQueueLimit callers to wait concurrently while respecting ctx cancellation.
+func (r *Responder) acquireDoHUpdateSlot(ctx context.Context) (acquired, queueFull bool) {
+	select {
+	case r.dohUpdateSlots <- struct{}{}:
+		return true, false
+	default:
+	}
+	for {
+		cur := r.dohUpdateWaiting.Load()
+		if cur >= r.dohUpdateQueueLimit {
+			return false, true
+		}
+		if r.dohUpdateWaiting.CompareAndSwap(cur, cur+1) {
+			break
+		}
+	}
+	defer r.dohUpdateWaiting.Add(-1)
+
+	select {
+	case r.dohUpdateSlots <- struct{}{}:
+		return true, false
+	case <-ctx.Done():
+		return false, false
+	}
+}
+
+func (r *Responder) releaseDoHUpdateSlot() {
+	<-r.dohUpdateSlots
+}
+
+func (l *limiter) isExempt(source netip.Addr) bool {
+	for _, p := range l.exempt {
+		if p.Contains(source) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *limiter) networkKey(source netip.Addr) uint64 {
+	network := sourceNetwork(source, 24).Addr().As16()
+	return maphash.Bytes(l.seed, network[:])
+}
+
+// preAllowDoH checks the per-network DoH rate limit with base cost 1 before parsing or
+// answering the DNS wire message so rate-limited clients cannot burn CPU on Unpack, TSIG HMAC,
+// DNSSEC lookups, or query/debug logging.
+func (l *limiter) preAllowDoH(source netip.Addr) (preCharged, allowed bool) {
+	if l == nil || l.all.interval == 0 || l.isExempt(source) {
+		return false, true
+	}
+	now := l.now().Sub(l.start)
+	if l.all.countCost(l.networkKey(source), now, 1) != pass {
+		l.dropped.Add(1)
+		return false, false
+	}
+	return true, true
+}
+
+// refundDoH releases the base unit previously reserved by preAllowDoH when a DoH request
+// produces no DNS reply or is canceled while waiting in the UPDATE queue.
+func (l *limiter) refundDoH(source netip.Addr) {
+	l.all.refund(l.networkKey(source), l.now().Sub(l.start), 1)
+}
+
+// postAllowDoH enforces the equal-answer limit and charges any TSIG cost beyond the base unit
+// already reserved by preAllowDoH.
+func (l *limiter) postAllowDoH(source netip.Addr, r *Reply, preCharged bool) bool {
+	if l == nil || (l.equal.interval == 0 && l.all.interval == 0) || l.isExempt(source) {
+		return true
+	}
+	now := l.now().Sub(l.start)
+	cost := tsigCost(r.tsigBytes)
+	if l.equal.interval > 0 && l.equal.countCost(l.key(source, r), now, cost) != pass {
+		if preCharged {
+			if cost > 1 {
+				// TSIG verification already consumed CPU; charge the remaining cost to the
+				// per-network bucket so repeated large signed packets quickly trip preAllowDoH.
+				l.all.chargeExtra(l.networkKey(source), now, cost-1)
+			} else {
+				// Preserve the equal-vs-network contract: an unsigned flood of one name uses
+				// only its equal-answer quota while other names retain the rest of the network budget.
+				l.all.refund(l.networkKey(source), now, 1)
+			}
+		}
+		l.dropped.Add(1)
+		return false
+	}
+	if l.all.interval > 0 && preCharged && cost > 1 {
+		l.all.chargeExtra(l.networkKey(source), now, cost-1)
+	}
+	return true
+}
+
+func (t *rateTable) refund(key uint64, now time.Duration, cost int) {
+	set := &t.sets[key%uint64(len(t.sets))]
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	for i := range set.entries {
+		if e := &set.entries[i]; e.key == key {
+			delta := time.Duration(cost) * t.interval
+			if e.full > now+delta {
+				e.full -= delta
+			} else {
+				e.full = now
+			}
+			return
+		}
+	}
+}
+
+func (t *rateTable) chargeExtra(key uint64, now time.Duration, extra int) {
+	set := &t.sets[key%uint64(len(t.sets))]
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	e := &set.entries[0]
+	for i := range set.entries {
+		if c := &set.entries[i]; c.key == key {
+			e = c
+			break
+		} else if c.full < e.full {
+			e = c
+		}
+	}
+	if e.key != key {
+		*e = limitEntry{key: key}
+	}
+	e.full = max(e.full, now) + time.Duration(extra)*t.interval
 }
 
 // DoHStats returns the DoH answer counts, latency histogram, and rate-limit drops recorded
@@ -514,7 +693,7 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, q Query, key T
 }
 
 func (r *Responder) logTSIGFailure(q Query, opcode dns.Opcode, m *dns.Message, fail tsigFailure) {
-	if r.log == nil {
+	if r.log == nil || !r.tsigFailLog.allow(r.now()) {
 		return
 	}
 	var buf [8]log.Field
@@ -925,4 +1104,46 @@ func (o *occasional) allow(now time.Time) (skipped int64, ok bool) {
 	}
 	o.skipped.Add(1)
 	return 0, false
+}
+
+// logTokenBucket is a lightweight per-Responder token bucket that bounds unauthenticated
+// security log bursts using the Responder's clock.
+type logTokenBucket struct {
+	mu       sync.Mutex
+	last     time.Time
+	credit   time.Duration
+	interval time.Duration
+	capacity time.Duration
+}
+
+func newLogTokenBucket(burst, rate int) logTokenBucket {
+	interval := time.Second / time.Duration(rate)
+	capacity := time.Duration(burst) * interval
+	return logTokenBucket{
+		credit:   capacity,
+		interval: interval,
+		capacity: capacity,
+	}
+}
+
+func (b *logTokenBucket) allow(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.last.IsZero() {
+		b.last = now
+	} else if elapsed := now.Sub(b.last); elapsed > 0 {
+		if elapsed >= b.capacity-b.credit {
+			b.credit = b.capacity
+		} else {
+			b.credit += elapsed
+		}
+		b.last = now
+	} else if elapsed < 0 {
+		b.last = now
+	}
+	if b.credit < b.interval {
+		return false
+	}
+	b.credit -= b.interval
+	return true
 }

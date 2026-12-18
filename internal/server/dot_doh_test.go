@@ -1398,3 +1398,429 @@ func (m staticTSIGKeys) LookupTSIGKey(name dns.Name) (TSIGKey, bool) {
 	}
 	return TSIGKey{}, false
 }
+
+type countingTSIGKeys struct {
+	inner   TSIGKeys
+	lookups atomic.Int32
+}
+
+func (c *countingTSIGKeys) LookupTSIGKey(name dns.Name) (TSIGKey, bool) {
+	c.lookups.Add(1)
+	return c.inner.LookupTSIGKey(name)
+}
+
+func TestRespondDoHRateLimitPrecheckSkipsWork(t *testing.T) {
+	t.Run("network-limited client skips unpack TSIG query-log debug and update handler", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tsigClient, tsigKey := newTSIGClient(t, "precheck.example", dns.TSIGHMACSHA512)
+		keys := &countingTSIGKeys{inner: staticTSIGKeys{tsigClient.name: {Key: tsigKey}}}
+
+		var qLogs, dLogs, updCalls atomic.Int32
+		r := NewResponderWithOptions(ResponderOptions{
+			Source:           testZones(t),
+			Logger:           &logs{},
+			Keys:             keys,
+			Now:              clock.now,
+			RateLimit:        2,
+			RateLimitNetwork: 3,
+			QueryLogEnabled:  true,
+			DebugEnabled:     true,
+			OnQueryLog:       func(QueryLogEvent) { qLogs.Add(1) },
+			OnDebug:          func(DebugEvent) { dLogs.Add(1) },
+			Update: dohUpdateFunc(func(context.Context, TSIGKey, *dns.Update) dns.RCode {
+				updCalls.Add(1)
+				return dns.RCodeNoError
+			}),
+		})
+
+		src := netip.MustParseAddr("192.0.2.10")
+		// Exhaust the per-network budget (3) using distinct names (so equal=2 does not fire first).
+		for i, qname := range []string{"www.example", "mail.example", "other.example"} {
+			rep, lim, ok := r.RespondDoH(t.Context(), src, 51000, ask(qname, dns.TypeA).pack(t))
+			if !ok || lim || len(rep) == 0 {
+				t.Fatalf("warmup query %d (%s): ok=%v lim=%v", i+1, qname, ok, lim)
+			}
+		}
+		if qLogs.Load() != 3 || dLogs.Load() != 3 {
+			t.Fatalf("warmup logs: query=%d debug=%d, want 3/3", qLogs.Load(), dLogs.Load())
+		}
+
+		// Now the network bucket is saturated: signed QUERY, signed UPDATE, and malformed packets
+		// must all be rejected in preAllowDoH with zero TSIG lookups, zero update calls, and zero logs.
+		signedQ, _ := tsigClient.sign(t, ask("www.example", dns.TypeA).pack(t), clock.now())
+		signedUpd, _ := tsigClient.sign(t, buildUpdate(t, 0x5101, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil), clock.now())
+		for _, tc := range []struct {
+			name string
+			msg  []byte
+		}{
+			{"plain query", ask("www.example", dns.TypeA).pack(t)},
+			{"signed SHA-512 query", signedQ},
+			{"signed SHA-512 update", signedUpd},
+		} {
+			rep, lim, ok := r.RespondDoH(t.Context(), netip.MustParseAddr("192.0.2.99"), 51001, tc.msg)
+			if rep != nil || !lim || ok {
+				t.Fatalf("%s when saturated: got (len=%d, lim=%v, ok=%v), want (nil, true, false)", tc.name, len(rep), lim, ok)
+			}
+		}
+		if got := keys.lookups.Load(); got != 0 {
+			t.Errorf("LookupTSIGKey called %d times for pre-limited requests, want 0", got)
+		}
+		if got := updCalls.Load(); got != 0 {
+			t.Errorf("ApplyUpdate called %d times for pre-limited requests, want 0", got)
+		}
+		if got := qLogs.Load(); got != 3 {
+			t.Errorf("QueryLogEvent count = %d, want 3 (pre-limited requests must not emit query log)", got)
+		}
+		if got := dLogs.Load(); got != 3 {
+			t.Errorf("DebugEvent count = %d, want 3 (pre-limited requests must not emit debug log)", got)
+		}
+		if got := r.DoHStats().AnswersDropped; got != 3 {
+			t.Errorf("AnswersDropped = %d, want 3", got)
+		}
+	})
+
+	t.Run("TSIG extra cost charges network bucket and trips precheck", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tsigClient, tsigKey := newTSIGClient(t, "heavy.example", dns.TSIGHMACSHA512)
+		keys := &countingTSIGKeys{inner: staticTSIGKeys{tsigClient.name: {Key: tsigKey}}}
+		var qLogs atomic.Int32
+
+		r := NewResponderWithOptions(ResponderOptions{
+			Source:           testZones(t),
+			Logger:           &logs{},
+			Keys:             keys,
+			Now:              clock.now,
+			RateLimit:        20,
+			RateLimitNetwork: 5,
+			QueryLogEnabled:  true,
+			OnQueryLog:       func(QueryLogEvent) { qLogs.Add(1) },
+		})
+
+		// Build a signed UPDATE with ~2 KiB payload so tsigCost > RateLimitNetwork (5).
+		bigTXT := mustParseData(t, dns.TypeTXT, `"`+strings.Repeat("a", 200)+`"`, "example")
+		var recs []dns.Record
+		for i := range 10 {
+			recs = append(recs, dns.Record{
+				Name:  name(t, fmt.Sprintf("r%d.example", i)),
+				Type:  dns.TypeTXT,
+				Class: dns.ClassIN,
+				TTL:   60,
+				Data:  bigTXT,
+			})
+		}
+		heavyUpd, _ := tsigClient.sign(t, buildUpdate(t, 0x5201, "example", dns.TypeSOA, dns.ClassIN, nil, nil, recs), clock.now())
+		if tsigCost(len(heavyUpd)) <= 5 {
+			t.Fatalf("expected heavyUpd tsigCost > 5, got %d (len=%d)", tsigCost(len(heavyUpd)), len(heavyUpd))
+		}
+
+		src := netip.MustParseAddr("198.51.100.10")
+		// 1st request enters with credit available and gets charged full TSIG cost in postAllowDoH.
+		rep, lim, ok := r.RespondDoH(t.Context(), src, 52000, heavyUpd)
+		if !ok || lim || len(rep) == 0 {
+			t.Fatalf("1st heavy TSIG request: ok=%v lim=%v", ok, lim)
+		}
+		if keys.lookups.Load() != 1 || qLogs.Load() != 1 {
+			t.Fatalf("after 1st heavy request: lookups=%d qLogs=%d, want 1/1", keys.lookups.Load(), qLogs.Load())
+		}
+
+		// 2nd immediate request must trip preAllowDoH before Unpack/TSIG/query-log.
+		heavyUpd2, _ := tsigClient.sign(t, buildUpdate(t, 0x5202, "example", dns.TypeSOA, dns.ClassIN, nil, nil, recs), clock.now())
+		rep, lim, ok = r.RespondDoH(t.Context(), src, 52001, heavyUpd2)
+		if rep != nil || !lim || ok {
+			t.Fatalf("2nd heavy TSIG request: got (len=%d, lim=%v, ok=%v), want (nil, true, false)", len(rep), lim, ok)
+		}
+		if keys.lookups.Load() != 1 || qLogs.Load() != 1 {
+			t.Fatalf("precheck did not short-circuit 2nd heavy request: lookups=%d qLogs=%d, want 1/1", keys.lookups.Load(), qLogs.Load())
+		}
+	})
+
+	t.Run("repeated large TSIG hitting equal limit still charges network bucket", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tsigClient, tsigKey := newTSIGClient(t, "heavy-eq.example", dns.TSIGHMACSHA512)
+		keys := &countingTSIGKeys{inner: staticTSIGKeys{tsigClient.name: {Key: tsigKey}}}
+
+		r := NewResponderWithOptions(ResponderOptions{
+			Source:           testZones(t),
+			Logger:           &logs{},
+			Keys:             keys,
+			Now:              clock.now,
+			RateLimit:        2,
+			RateLimitNetwork: 10,
+		})
+
+		bigTXT := mustParseData(t, dns.TypeTXT, `"`+strings.Repeat("b", 200)+`"`, "example")
+		var recs []dns.Record
+		for i := range 12 {
+			recs = append(recs, dns.Record{
+				Name:  name(t, fmt.Sprintf("e%d.example", i)),
+				Type:  dns.TypeTXT,
+				Class: dns.ClassIN,
+				TTL:   60,
+				Data:  bigTXT,
+			})
+		}
+		src := netip.MustParseAddr("203.0.113.20")
+		// 1st signed request (~2.6 KiB -> cost ~7) exhausts equal=2 and charges 7/10 of network.
+		u1, _ := tsigClient.sign(t, buildUpdate(t, 0x5301, "example", dns.TypeSOA, dns.ClassIN, nil, nil, recs), clock.now())
+		if _, lim, ok := r.RespondDoH(t.Context(), src, 53000, u1); !ok || lim {
+			t.Fatalf("1st request: ok=%v lim=%v", ok, lim)
+		}
+		// 2nd signed request to same bucket is rejected by equal, AND charges remaining cost (~6)
+		// to the network bucket (7 + 7 = 14 > 10), saturating preAllowDoH.
+		u2, _ := tsigClient.sign(t, buildUpdate(t, 0x5302, "example", dns.TypeSOA, dns.ClassIN, nil, nil, recs), clock.now())
+		if _, lim, ok := r.RespondDoH(t.Context(), src, 53001, u2); ok || !lim {
+			t.Fatalf("2nd request: ok=%v lim=%v, want (false, true)", ok, lim)
+		}
+		lookupsAfter2 := keys.lookups.Load()
+		// 3rd request must now be rejected immediately in preAllowDoH without touching TSIG.
+		u3, _ := tsigClient.sign(t, buildUpdate(t, 0x5303, "example", dns.TypeSOA, dns.ClassIN, nil, nil, recs), clock.now())
+		if _, lim, ok := r.RespondDoH(t.Context(), src, 53002, u3); ok || !lim {
+			t.Fatalf("3rd request: ok=%v lim=%v, want (false, true)", ok, lim)
+		}
+		if keys.lookups.Load() != lookupsAfter2 {
+			t.Errorf("3rd request invoked TSIG lookup (%d -> %d); expected precheck rejection", lookupsAfter2, keys.lookups.Load())
+		}
+	})
+
+	t.Run("no-reply packets refund pre-charged network unit and equal-only mode still works", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		r := NewResponderWithOptions(ResponderOptions{
+			Source:           testZones(t),
+			Logger:           &logs{},
+			Now:              clock.now,
+			RateLimit:        2,
+			RateLimitNetwork: 2,
+		})
+		src := netip.MustParseAddr("192.0.2.40")
+		// Invalid / too-short messages produce no reply and must not consume network quota.
+		for range 3 {
+			if rep, lim, ok := r.RespondDoH(t.Context(), src, 54000, []byte{1, 2, 3}); rep != nil || lim || ok {
+				t.Fatalf("too-short packet: got (len=%d, lim=%v, ok=%v), want (nil, false, false)", len(rep), lim, ok)
+			}
+		}
+		q := ask("www.example", dns.TypeA).pack(t)
+		for i := range 2 {
+			if _, lim, ok := r.RespondDoH(t.Context(), src, 54001, withID(q, i+1)); !ok || lim {
+				t.Fatalf("valid query %d after refunds: ok=%v lim=%v", i+1, ok, lim)
+			}
+		}
+		if _, lim, ok := r.RespondDoH(t.Context(), src, 54002, withID(q, 3)); ok || !lim {
+			t.Fatalf("3rd valid query: ok=%v lim=%v, want (false, true)", ok, lim)
+		}
+
+		// Equal-only configuration (RateLimitNetwork=0) continues to rate-limit equal answers.
+		rEqOnly := NewResponderWithOptions(ResponderOptions{
+			Source:           testZones(t),
+			Logger:           &logs{},
+			Now:              clock.now,
+			RateLimit:        2,
+			RateLimitNetwork: 0,
+		})
+		for i := range 2 {
+			if _, lim, ok := rEqOnly.RespondDoH(t.Context(), src, 54010, withID(q, i+10)); !ok || lim {
+				t.Fatalf("equal-only query %d: ok=%v lim=%v", i+1, ok, lim)
+			}
+		}
+		if _, lim, ok := rEqOnly.RespondDoH(t.Context(), src, 54011, withID(q, 12)); ok || !lim {
+			t.Fatalf("equal-only 3rd query: ok=%v lim=%v, want (false, true)", ok, lim)
+		}
+	})
+}
+
+func TestRespondDoHUpdateQueueLimits(t *testing.T) {
+	// Verify default DoH UPDATE concurrency and wait queue bounds mirror TCP/DoT (4 / 64).
+	def := NewResponderWithOptions(ResponderOptions{Source: testZones(t), Logger: &logs{}})
+	if cap(def.dohUpdateSlots) != updateWorkers || def.dohUpdateQueueLimit != updateQueue {
+		t.Fatalf("default DoH UPDATE limits = (%d workers, %d queue), want (%d, %d)",
+			cap(def.dohUpdateSlots), def.dohUpdateQueueLimit, updateWorkers, updateQueue)
+	}
+
+	t.Run("bounded concurrency queue overflow returns SERVFAIL without blocking queries", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tsigClient, tsigKey := newTSIGClient(t, "doh-q.example", dns.TSIGHMACSHA256)
+		started := make(chan struct{}, 8)
+		release := make(chan struct{})
+		var inFlight, maxInFlight atomic.Int32
+
+		r := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: &logs{},
+			Keys:   staticTSIGKeys{tsigClient.name: {Key: tsigKey}},
+			Now:    clock.now,
+			Update: dohUpdateFunc(func(ctx context.Context, _ TSIGKey, _ *dns.Update) dns.RCode {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				started <- struct{}{}
+				defer inFlight.Add(-1)
+				select {
+				case <-release:
+					return dns.RCodeNoError
+				case <-ctx.Done():
+					return dns.RCodeServFail
+				}
+			}),
+		})
+		// Small deterministic limits: 2 concurrent workers + 2 waiting in queue.
+		r.dohUpdateSlots = make(chan struct{}, 2)
+		r.dohUpdateQueueLimit = 2
+
+		src := netip.MustParseAddr("192.0.2.88")
+		makeSignedUpd := func(id uint16) []byte {
+			clock.add(time.Second)
+			raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+			signed, _ := tsigClient.sign(t, raw, clock.now())
+			return signed
+		}
+
+		type res struct {
+			id  uint16
+			rep []byte
+			lim bool
+			ok  bool
+		}
+		results := make(chan res, 4)
+		launch := func(id uint16) {
+			msg := makeSignedUpd(id)
+			go func() {
+				rep, lim, ok := r.RespondDoH(t.Context(), src, 55000, msg)
+				results <- res{id: id, rep: rep, lim: lim, ok: ok}
+			}()
+		}
+
+		// Fill both execution slots.
+		launch(1)
+		launch(2)
+		for range 2 {
+			select {
+			case <-started:
+			case <-time.After(patience):
+				close(release)
+				t.Fatal("timed out waiting for active DoH UPDATE workers to start")
+			}
+		}
+
+		// Fill both wait-queue slots.
+		launch(3)
+		launch(4)
+		eventually(t, "DoH UPDATE wait queue full (2/2)", func() bool {
+			return r.dohUpdateWaiting.Load() == 2
+		})
+
+		// 5th concurrent UPDATE overflows the wait queue and immediately returns SERVFAIL.
+		overflowMsg := makeSignedUpd(5)
+		rep5, lim5, ok5 := r.RespondDoH(t.Context(), src, 55005, overflowMsg)
+		if !ok5 || lim5 || len(rep5) < headerLen {
+			t.Fatalf("overflow DoH UPDATE: ok=%v lim=%v len=%d", ok5, lim5, len(rep5))
+		}
+		if binary.BigEndian.Uint16(rep5[:2]) != 5 || dns.RCode(rep5[3]&0xf) != dns.RCodeServFail {
+			t.Errorf("overflow DoH UPDATE reply: id=%d rcode=%v, want id=5 SERVFAIL",
+				binary.BigEndian.Uint16(rep5[:2]), dns.RCode(rep5[3]&0xf))
+		}
+
+		// Normal DNS QUERY over DoH must not be blocked while UPDATE slots/queue are saturated.
+		qRep, qLim, qOk := r.RespondDoH(t.Context(), src, 55006, ask("www.example", dns.TypeA).pack(t))
+		if !qOk || qLim || !strings.HasPrefix(show(t, qRep), "NOERROR AA") {
+			t.Fatalf("concurrent DoH QUERY during UPDATE saturation: ok=%v lim=%v reply=%s", qOk, qLim, show(t, qRep))
+		}
+
+		// Release blocked workers: all 4 admitted updates complete with NOERROR and concurrency <= 2.
+		close(release)
+		for range 4 {
+			select {
+			case got := <-results:
+				if !got.ok || got.lim {
+					t.Errorf("update id=%d: ok=%v lim=%v", got.id, got.ok, got.lim)
+					continue
+				}
+				var m dns.Message
+				must(t, m.Unpack(got.rep))
+				if m.Header.RCode != dns.RCodeNoError || !m.HasTSIG() {
+					t.Errorf("update id=%d: rcode=%v hasTSIG=%v", got.id, m.Header.RCode, m.HasTSIG())
+				}
+			case <-time.After(patience):
+				t.Fatal("timed out waiting for queued DoH UPDATEs to finish")
+			}
+		}
+		if got := maxInFlight.Load(); got > 2 {
+			t.Errorf("max concurrent DoH UPDATE executions = %d, want <= 2", got)
+		}
+		if got := r.dohUpdateWaiting.Load(); got != 0 {
+			t.Errorf("dohUpdateWaiting after drain = %d, want 0", got)
+		}
+	})
+
+	t.Run("canceled context while queued returns promptly and refunds rate limit", func(t *testing.T) {
+		clock := &sharedClock{t: time.Now()}
+		tsigClient, tsigKey := newTSIGClient(t, "doh-qcancel.example", dns.TSIGHMACSHA256)
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+
+		r := NewResponderWithOptions(ResponderOptions{
+			Source:           testZones(t),
+			Logger:           &logs{},
+			Keys:             staticTSIGKeys{tsigClient.name: {Key: tsigKey}},
+			Now:              clock.now,
+			RateLimit:        5,
+			RateLimitNetwork: 5,
+			Update: dohUpdateFunc(func(ctx context.Context, _ TSIGKey, _ *dns.Update) dns.RCode {
+				started <- struct{}{}
+				select {
+				case <-release:
+					return dns.RCodeNoError
+				case <-ctx.Done():
+					return dns.RCodeServFail
+				}
+			}),
+		})
+		r.dohUpdateSlots = make(chan struct{}, 1)
+		r.dohUpdateQueueLimit = 2
+
+		src := netip.MustParseAddr("198.51.100.77")
+		u1, _ := tsigClient.sign(t, buildUpdate(t, 0x6101, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil), clock.now())
+		clock.add(time.Second)
+		u2, _ := tsigClient.sign(t, buildUpdate(t, 0x6102, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil), clock.now())
+
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			_, _, _ = r.RespondDoH(t.Context(), src, 56001, u1)
+		}()
+		select {
+		case <-started:
+		case <-time.After(patience):
+			close(release)
+			t.Fatal("1st UPDATE did not start")
+		}
+
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		done2 := make(chan struct{})
+		var rep2 []byte
+		var lim2, ok2 bool
+		go func() {
+			defer close(done2)
+			rep2, lim2, ok2 = r.RespondDoH(waitCtx, src, 56002, u2)
+		}()
+		eventually(t, "2nd UPDATE queued", func() bool { return r.dohUpdateWaiting.Load() == 1 })
+		cancelWait()
+
+		select {
+		case <-done2:
+		case <-time.After(patience):
+			close(release)
+			t.Fatal("queued DoH UPDATE did not exit promptly after context cancellation")
+		}
+		if rep2 != nil || lim2 || ok2 {
+			t.Errorf("canceled queued DoH UPDATE: got (len=%d, lim=%v, ok=%v), want (nil, false, false)", len(rep2), lim2, ok2)
+		}
+		if got := r.dohUpdateWaiting.Load(); got != 0 {
+			t.Errorf("dohUpdateWaiting after cancel = %d, want 0", got)
+		}
+		close(release)
+		<-done1
+	})
+}
