@@ -1,0 +1,240 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/patrickbrandao/udns-server/internal/dns"
+)
+
+func main() {
+	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "views: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: views <cert|mmdb|seed-v010|check-upgrade|check-upgrade-after|setup-views|verify-view|check-qlog|check-query|check-nogeo|check-cli-status|setup-sync|mutate-sync|seed-bench|bench|proc-mem> [flags]")
+	}
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "cert":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		dir := fs.String("dir", "", "output directory")
+		hosts := fs.String("hosts", "localhost,127.0.0.1", "comma-separated hostnames/IPs")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return generateSelfSignedCert(*dir, strings.Split(*hosts, ","))
+
+	case "mmdb":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		outPath := fs.String("out", "", "output .mmdb path")
+		spec := fs.String("spec", "", "comma-separated CIDR=CC entries")
+		epoch := fs.Uint64("epoch", 1700000000, "build epoch")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return writeMMDBFile(*outPath, *spec, *epoch)
+
+	case "seed-v010":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		dir := fs.String("dir", "", "data directory")
+		adminPass := fs.String("admin-pass", "", "admin password")
+		viewerPass := fs.String("viewer-pass", "", "viewer password")
+		meta := fs.String("meta", "", "output metadata JSON path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return seedV010Database(ctx, *dir, *adminPass, *viewerPass, *meta, stdout)
+
+	case "check-upgrade", "check-upgrade-after":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		url := fs.String("url", "", "server HTTPS URL")
+		dnsAddr := fs.String("dns", "", "server DNS addr")
+		adminPass := fs.String("admin-pass", "", "admin password")
+		viewerPass := fs.String("viewer-pass", "", "viewer password")
+		meta := fs.String("meta", "", "metadata JSON path")
+		cidr := fs.String("cidr", "10.0.0.0/8", "client CIDR for corp view")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return checkUpgrade(ctx, *url, *dnsAddr, *adminPass, *viewerPass, *meta, *cidr, cmd == "check-upgrade", stdout)
+
+	case "setup-views":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		var opts setupViewsOptions
+		fs.StringVar(&opts.baseURL, "url", "", "server HTTPS URL")
+		fs.StringVar(&opts.dnsAddr, "dns", "", "server DNS addr")
+		fs.StringVar(&opts.bootPass, "boot-pass", "", "bootstrap admin password")
+		fs.StringVar(&opts.permPass, "perm-pass", "", "permanent admin password")
+		fs.StringVar(&opts.c1IP, "c1-ip", "", "client 1 IP")
+		fs.StringVar(&opts.c3IP, "c3-ip", "", "client 3 IP")
+		fs.StringVar(&opts.c4IP, "c4-ip", "", "client 4 IP")
+		fs.StringVar(&opts.c5IP, "c5-ip", "", "client 5 IP")
+		fs.StringVar(&opts.anchorsPath, "anchors", "", "output anchors JSON path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return setupViewsZones(ctx, opts, stdout)
+
+	case "verify-view":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		dnsAddr := fs.String("dns", "", "server DNS addr")
+		view := fs.String("view", "", "expected view name")
+		anchors := fs.String("anchors", "", "anchors JSON path")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return verifyView(ctx, *dnsAddr, *view, *anchors, stdout)
+
+	case "check-qlog":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		path := fs.String("file", "", "query.log path")
+		viewsList := fs.String("views", "v1-net,v2-br,v3-mixed,v4-tie-alpha,v5-tie-beta", "comma-separated expected view names")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		var want []string
+		for _, v := range strings.Split(*viewsList, ",") {
+			if s := strings.TrimSpace(v); s != "" {
+				want = append(want, s)
+			}
+		}
+		if err := checkQueryLogViews(*path, want, true); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(stdout, "views [query.log]: verified views %v and default (null)\n", want)
+		return nil
+
+	case "check-query":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		dnsAddr := fs.String("dns", "", "server DNS addr")
+		qname := fs.String("qname", "", "query name")
+		want := fs.String("want", "", "expected A answer")
+		timeout := fs.Duration("timeout", 10*time.Second, "poll timeout")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if err := waitDNSAnswer(ctx, *dnsAddr, *qname, dns.TypeA, *want, false, *timeout); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(stdout, "views [query]: %s @%s -> %s\n", *qname, *dnsAddr, *want)
+		return nil
+
+	case "check-nogeo":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		url := fs.String("url", "", "server HTTPS URL")
+		dnsAddr := fs.String("dns", "", "server DNS addr")
+		bootPass := fs.String("boot-pass", "", "bootstrap admin password")
+		permPass := fs.String("perm-pass", "", "permanent admin password")
+		viewerPass := fs.String("viewer-pass", "", "viewer password")
+		missingPath := fs.String("missing-path", "", "configured missing MMDB path that must not leak")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return checkNoGeoIP(ctx, *url, *dnsAddr, *bootPass, *permPass, *viewerPass, *missingPath, stdout)
+
+	case "check-cli-status":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		file := fs.String("file", "", "CLI status --json output file")
+		missingPath := fs.String("missing-path", "", "forbidden path substring")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(*file) //nolint:gosec // G304: explicit path passed via CLI flag
+		if err != nil {
+			return err
+		}
+		if err := verifyStatusGeoIPJSON(raw, true, false, true, *missingPath); err != nil {
+			return fmt.Errorf("CLI status --json: %w", err)
+		}
+		_, _ = fmt.Fprintln(stdout, "views [cli-status]: verified udns-server status --json geoip.loaded=false + geoip_unavailable")
+		return nil
+
+	case "setup-sync":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		ns1 := fs.String("ns1", "", "ns1 HTTPS URL")
+		ns2 := fs.String("ns2", "", "ns2 HTTPS URL")
+		ns3 := fs.String("ns3", "", "ns3 HTTPS URL")
+		bootPass := fs.String("boot-pass", "", "bootstrap admin password")
+		permPass := fs.String("perm-pass", "", "permanent admin password")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return setupSyncViews(ctx, *ns1, *ns2, *ns3, *bootPass, *permPass, stdout)
+
+	case "mutate-sync":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		ns1 := fs.String("ns1", "", "ns1 HTTPS URL")
+		ns2 := fs.String("ns2", "", "ns2 HTTPS URL")
+		ns3 := fs.String("ns3", "", "ns3 HTTPS URL")
+		permPass := fs.String("perm-pass", "", "permanent admin password")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return mutateSyncViews(ctx, *ns1, *ns2, *ns3, *permPass, stdout)
+
+	case "seed-bench":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		dir := fs.String("dir", "", "data directory")
+		mmdb := fs.String("mmdb", "", "output MMDB path")
+		adminPass := fs.String("admin-pass", "", "admin password")
+		zones := fs.Int("zones", benchDefaultZones, "number of signed zones")
+		hosts := fs.Int("hosts", benchDefaultHosts, "hosts per zone")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return seedBenchDatabase(ctx, *dir, *mmdb, *adminPass, *zones, *hosts, stdout)
+
+	case "bench":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		var opts benchOptions
+		fs.StringVar(&opts.dnsAddr, "dns", "127.0.0.1:2053", "DNS addr")
+		fs.StringVar(&opts.metricsURL, "metrics", "http://127.0.0.1:2055", "metrics URL")
+		fs.IntVar(&opts.numZones, "zones", benchDefaultZones, "zones")
+		fs.IntVar(&opts.targetQPS, "target-qps", 11200, "target QPS")
+		fs.Float64Var(&opts.minQPS, "min-qps", 10000, "minimum QPS")
+		fs.IntVar(&opts.workers, "workers", 24, "workers")
+		fs.DurationVar(&opts.warmup, "warmup", 2*time.Second, "warmup")
+		fs.DurationVar(&opts.duration, "duration", 8*time.Second, "duration")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return runViewsBench(ctx, opts, stdout)
+
+	case "proc-mem":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		label := fs.String("label", "server", "label")
+		maxMiB := fs.Int64("max-mib", 256, "max MiB")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		return checkProcMem(*label, *maxMiB, stdout)
+
+	default:
+		return fmt.Errorf("unknown subcommand %q", cmd)
+	}
+}

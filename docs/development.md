@@ -110,6 +110,8 @@ The `web-*` steps run only when `web/package.json` exists. The npm dependencies 
 | `mcp` | Runs an independent Streamable HTTP JSON-RPC 2.0 MCP client against `udns-server` verifying auth/transport refusals, all 10 tools with `origin="mcp"`, prompt-injection TXT isolation, and the full role matrix across all token roles ([below](#backup-mcp-and-retention-e2e)) |
 | `retention` | Verifies every `specs/004` retention period (including 30d S3 rotation on VersityGW), timed `query-log`/`debug` auto-expiry across real process restart, stuck log destinations (FIFO + non-reading TCP syslog) with zero security-log loss under DNS flood, and zero secret leaks in debug mode ([below](#backup-mcp-and-retention-e2e)) |
 | `mvp` | Proves the Phase F5 MVP exit criteria end-to-end: 5 synchronized 1 CPU / 256 MB servers with 500 DNSSEC-signed zones (50,000 records) at 10,000+ qps/server (`DO=1`, >= 99% <= 5 ms), concurrent API reads/writes + <= 1 s 4-peer propagation in 99% and crash/recovery convergence; 3-node rolling upgrade with 0 lost DNS queries; and defensive HTTP security / page-vs-API separation ([below](#mvp-scale-rolling-upgrade-and-http-security)) |
+| `views` | Proves Phase F6 (Views & GeoIP) end-to-end: `0.1.0` SQLite upgrade without data loss, 5 named views/zone (CIDR, MMDB country, mixed, priority/name ties) across `NSEC3` and `NSEC` independently validated by BIND `delv` and NLnet Labs `unbound` with the same default-zone DS anchor, live atomic MMDB reload + corrupt MMDB resilience + no-GeoIP warnings, 3-node sync with independent MMDBs, and `RNF-01` load (>= 10,000 qps `DO=1`, >= 99% <= 5 ms in 1 CPU / 256 MB) ([below](#views-geoip-dot-and-doh-e2e)) |
+| `dot-doh` | Proves Phase F7 (DoT & DoH) end-to-end: two independent clients (BIND `dig` and Knot `kdig`) over UDP, TCP, DoT, DoH `POST` and DoH `GET` (identical signed answers + `REFUSED`), TLS 1.1 rejection, plain-HTTP `403`, DoH behind trusted TLS proxy with CIDR and MMDB views via `X-Forwarded-For`, live cert rotation without dropping persistent DoT/HTTPS connections, rate/connection limits, `query.log`, and `/metrics` ([below](#views-geoip-dot-and-doh-e2e)) |
 | `fuzz` | Runs every fuzz target of the repository, for 15 minutes in all, looking for an input that breaks one ([below](#long-fuzzing)) |
 
 and prints `check-full: all steps passed`.
@@ -1111,6 +1113,54 @@ containers:
      untrusted IPs, mixed `X-Forwarded-Proto` via HTTP proxy, and rotating spoofed/multiple `X-Forwarded-For` headers
      are all rejected safely.
 
+## Views, GeoIP, DoT and DoH E2E
+
+`make views` (`scripts/check-views.sh`, `test/views`) proves Phase F6 (`specs/017`) end-to-end against real
+`udns-server` Docker containers and pinned Debian Trixie (`20261201T000000Z`) validator containers (`delv` 9.20.30 and
+`unbound` 1.26.2):
+
+1. **Upgrade from `0.1.0` without data loss (`specs/017:42`):** seeds a SQLite database matching schema `0006` (`0`
+   views) with a DNSSEC-signed `NSEC3` zone, records, `admin` and `viewer` accounts, a persistent API token, and a TSIG
+   key; boots the current binary over it, verifies 100% preservation (including identical DS records), adds named views
+   and overrides, restarts, and verifies everything survives.
+2. **5 views per zone (CIDR + MMDB country) and independent DNSSEC validation (`specs/017:13-16, 20-28, 41`):**
+   generates real MaxMind DB v2 `.mmdb` files in Go (no internet downloads, `D-0044`), provisions `NSEC3` and `NSEC`
+   signed zones each with 5 named views (CIDR network, country, mixed OR, priority/name tie-breaking), and queries from
+   6 containers with distinct Docker source IPs using UDP/TCP, **BIND `delv`**, and **NLnet Labs `unbound`** with the
+   **same default-zone DS trust anchor** — validating positive overrides, inherited records, wildcards, `NXDOMAIN`,
+   cross-view `NXDOMAIN`, and `NODATA` across the default view and all 5 named views, plus `"view"` in `query.log`.
+3. **Live MMDB reload and no-GeoIP mode (`specs/017:26`):** atomically swaps `.mmdb` (`BR` -> `DE`) + `SIGHUP` without
+   restarting and proves live view switching; swaps in corrupt bytes and proves the last valid database is preserved;
+   boots a server with a missing `geoip.file` and confirms fallback to default, `geoip.loaded=false`, admin-only
+   `geoip_unavailable` (hidden from `viewer`, no filesystem path leaked), and matching `udns-server status --json`.
+4. **3-node multi-master sync with distinct local MMDBs (`specs/017:28, 37`):** replicates views and overrides across 3
+   servers where `ns1`/`ns3` and `ns2` carry different local `.mmdb` files, confirming the same client IP receives
+   different views per node and live edits/deletions converge.
+5. **Performance `RNF-01` with 5 views/zone (`specs/017:16`):** runs a `1 CPU / 256 MB` (no swap) container with signed
+   `NSEC3` zones having 5 named views each + real MMDB lookups across 6 loopback source IPs at `>= 10,000 QPS` (`DO=1`),
+   proving `>= 99% <= 5 ms` server processing, `0` errors/SERVFAIL/missing `RRSIG`, and `cgroup memory.peak <= 256 MiB`.
+
+`make dot-doh` (`scripts/check-dotdoh.sh`, `test/dotdoh`) proves Phase F7 (`specs/018`) end-to-end against real
+`udns-server` containers and **two independent DNS clients** (`bind9-dnsutils=1:9.20.30-1~deb13u1` `dig` and
+`knot-dnsutils=3.4.6-2` `kdig`, pinned in `test/dotdoh/Dockerfile`):
+
+1. **DoT (RFC 7858) and DoH (RFC 8484 GET/POST) with two independent clients (`specs/018:12-13, 18-20, 35`):** both
+   `dig` and `kdig` (validating certificates against the test CA) query the same signed zone over UDP, TCP, DoT, DoH
+   `POST`, and DoH `GET`, proving identical signed answers (`+dnssec`) and `REFUSED` for unhosted zones; proves TLS 1.1
+   rejection on DoT and HTTPS/DoH ports and HTTP `403` refusal on plain HTTP `/dns-query` (direct and forged
+   `X-Forwarded-Proto`).
+2. **DoH behind trusted TLS reverse proxy + views via `X-Forwarded-For` (`specs/018:20-21`):** runs a TLS reverse proxy
+   listed in `http.trusted_proxies` and proves both `dig` and `kdig` (`POST` and `GET`) select CIDR (`net-corp`), MMDB
+   country (`geo-br`), and default views according to `X-Forwarded-For`, while forged `X-Forwarded-For` on direct HTTPS
+   is ignored.
+3. **Zero-drop live certificate rotation (`specs/018:36`):** keeps persistent DoT and keep-alive HTTPS/DoH connections
+   open across atomic `cert.pem`/`key.pem` replacement (serial `1001` -> `2002`) + `SIGHUP`, proving new DoT and
+   HTTPS/DoH connections immediately negotiate serial `2002` while the existing connections keep answering subsequent
+   queries with `0` errors and no reconnect.
+4. **Rate/connection limits, `query.log` and `/metrics` (`specs/018:22, 31`):** verifies DoT per-source rate limiting
+   isolated from UDP, DoH HTTP `429` with `Retry-After`, DoT per-source connection limit (`50`), `query.log` entries
+   with `"transport":"dot"`/`"doh"` and `"view"`, and `/metrics` counters/histograms for `dot` and `doh`.
+
 ## Pinned tools
 
 The versions are set at the top of the `Makefile`. Changing one makes the next run install it.
@@ -1123,6 +1173,7 @@ The versions are set at the top of the `Makefile`. Changing one makes the next r
 | Linux test image | `golang:1.27.5-trixie`, pinned by digest |
 | BIND, Knot and NSD (`compare`) | 9.20.30, 3.4.6 and 4.12.0, the packages of Debian 13 in `test/compare/Dockerfile`, on an image pinned by digest |
 | unbound and ldns (`validate`) | 1.26.2 and 1.8.4, the packages of Debian 13 in the same file. The other validators are the ones of BIND and Knot |
+| BIND `dig`/`delv`, Knot `kdig` and `unbound` (`views`, `dot-doh`) | 9.20.30, 3.4.6 and 1.26.2, pinned Debian 13 snapshot `20261201T000000Z` packages in `test/views/Dockerfile` and `test/dotdoh/Dockerfile` |
 | Pebble, Certbot and `lego` (`acme`, `backup`) | `v2.10.3`, `5.12.0` and `v5.10.3`, multi-arch images pinned by digest in `scripts/check-acme.sh` and `scripts/check-backup.sh` |
 | VersityGW (`backup`, `retention`) | `v1.12.0`, multi-arch S3-compatible server image pinned by digest in `scripts/check-backup.sh` and `scripts/check-retention.sh` |
 
@@ -1178,6 +1229,12 @@ pinned in `web/package-lock.json`.
 - **mvp:** prints per-node and simultaneous 5-node scale metrics (QPS, server p99, API p99, 4-peer propagation
   percentiles, outage/convergence and `cgroup memory.peak`), 3-node rolling-upgrade failover/loss counts, and all `P-08`
   HTTP security checks. To run the step alone: `make mvp`.
+- **views:** prints `0.1.0` upgrade verification, per-view `delv`/`unbound` validation counts across `NSEC3` and `NSEC`,
+  live MMDB reload/corruption resilience, no-GeoIP status checks, 3-node distinct-MMDB sync results, and `RNF-01`
+  5-view QPS/p99/`cgroup memory.peak`. To run the step alone: `make views`.
+- **dot-doh:** prints `dig`/`kdig` equivalence across UDP/TCP/DoT/DoH GET+POST, TLS 1.1 and plain-HTTP refusals,
+  trusted-proxy `X-Forwarded-For` view selection, zero-drop live certificate rotation (`1001` -> `2002`), `/metrics`,
+  `query.log`, and DoT/DoH rate and connection limits. To run the step alone: `make dot-doh`.
 - **fuzz:** the output shows the input, which is now a file in `testdata/fuzz/<target>/` of the package: `go test` fails
   with it until the code is fixed. Commit the file together with the fix. If nothing ran at the end, run that target
   for longer, as the message says, so that the go command finds which input it is. When it keeps memory, the output has the

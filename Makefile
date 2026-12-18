@@ -126,6 +126,18 @@
 #                crash/recovery convergence; 3-node rolling upgrade with 0 lost DNS queries; and
 #                defensive HTTP security / page-vs-API separation (specs/PLAN.md, D-0007,
 #                specs/003; test/mvp); Docker must be running
+#   views        proves Phase F6 (Views & GeoIP) end-to-end: v0.1.0 SQLite upgrade without data
+#                loss, 5 named views/zone (CIDR + MMDB country + mixed + priority/name ties) across
+#                NSEC3 and NSEC validated by BIND delv & NLnet Labs unbound with the same default-zone
+#                DS anchor, live atomic MMDB reload + corrupt MMDB resilience + no-GeoIP status
+#                warnings, 3-node sync with distinct local MMDBs, and RNF-01 benchmark (1 CPU / 256 MB,
+#                >= 10,000 QPS DO=1, >= 99% <= 5 ms) (specs/017; test/views); Docker must be running
+#   dot-doh      proves Phase F7 (DoT & DoH) end-to-end: two independent clients (BIND dig + Knot
+#                kdig) across UDP, TCP, DoT, DoH POST and DoH GET (signed answers + REFUSED), TLS 1.1
+#                rejection, plain-HTTP 403 refusal, DoH behind trusted TLS proxy with CIDR & MMDB
+#                views via X-Forwarded-For, live certificate rotation without dropping persistent
+#                DoT/HTTPS connections, rate/connection limits, query.log and /metrics
+#                (specs/018; test/dotdoh); Docker must be running
 #   fuzz         runs every fuzz target of the repository, FUZZ_SECONDS in all, and fails on an
 #                input that breaks one or that never ends (scripts/check-fuzz.sh)
 #
@@ -275,7 +287,7 @@ endif
 # the phases that create them (specs/PLAN.md).
 override CHECK_STEPS := fmt tidy orphans ignored contract web-format web-lint web-types web-build web-budget licenses compile lint \
 	test coverage image-test web-test vuln web-audit secrets build
-override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme backup mcp retention mvp fuzz
+override CHECK_FULL_STEPS := vuln-full store-norace web-browser containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh fuzz
 
 # check and check-full run their steps here, while make reads this file (see above). The
 # lines "check: all steps passed" and "check-full: all steps passed" come from
@@ -346,7 +358,7 @@ go_files = git ls-files -z --cached --others --exclude-standard -- '*.go' | \
 # The steps of check run one at a time, in the listed order, even with make -j.
 .NOTPARALLEL:
 
-.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme backup mcp retention mvp fuzz \
+.PHONY: help tools hooks check check-full check-selftest clean store-norace containers compare validate crash roles load sync acme backup mcp retention mvp views dot-doh fuzz \
 	dist image dev-up dev-down fmt fmt-fix tidy orphans ignored contract contract-write licenses licenses-write compile lint test coverage image-test vuln vuln-full secrets build \
 	web-deps web-format web-lint web-types web-build web-budget web-test web-audit web-browser
 
@@ -578,6 +590,18 @@ mvp:
 	@$(call banner,mvp: 5-node full MVP scale rolling upgrade and defensive HTTP security)
 	@$(CACHED) sh $(ROOT)/scripts/check-mvp.sh $(CACHE_DIR) || \
 		$(call fail,mvp,MVP scale rolling upgrade or HTTP security checks failed; see the output above)
+
+# Nothing of it enters the product. See scripts/check-views.sh.
+views:
+	@$(call banner,views: v0.1.0 upgrade 5 views DNSSEC delv/unbound live MMDB reload 3-node sync and RNF-01)
+	@$(CACHED) sh $(ROOT)/scripts/check-views.sh $(CACHE_DIR) || \
+		$(call fail,views,views GeoIP DNSSEC multi-node sync or RNF-01 checks failed; see the output above)
+
+# Nothing of it enters the product. See scripts/check-dotdoh.sh.
+dot-doh:
+	@$(call banner,dot-doh: BIND dig and Knot kdig DoT/DoH proxy views live cert rotation limits and metrics)
+	@$(CACHED) sh $(ROOT)/scripts/check-dotdoh.sh $(CACHE_DIR) || \
+		$(call fail,dot-doh,DoT DoH proxy views certificate rotation limits or observability checks failed; see the output above)
 
 # Fixed here, for all the targets together: see "Long fuzzing" in docs/development.md for why it is
 # this long, and for how to run it longer.
