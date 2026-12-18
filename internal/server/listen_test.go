@@ -1410,14 +1410,42 @@ func TestListenErrors(t *testing.T) {
 	}
 
 	// The port is free over UDP and not over TCP: the UDP socket does not stay.
-	only, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
-	must(t, err)
-	defer func() { _ = only.Close() }()
+	only := listenTCPOnly(t)
 	for range 2 {
 		if _, err := Listen(t.Context(), Options{Address: only.Addr().String()}); !errors.Is(err, syscall.EADDRINUSE) || !strings.Contains(err.Error(), "tcp") {
 			t.Errorf("%v", err)
 		}
 	}
+}
+
+// listenTCPOnly opens a TCP listener on 127.0.0.1 whose port is also free on UDP, probing udp4
+// and closing the probe socket immediately so only the TCP listener remains bound.
+func listenTCPOnly(t testing.TB) net.Listener {
+	t.Helper()
+	var lc net.ListenConfig
+	var rejected []net.Listener
+	defer func() {
+		for _, ln := range rejected {
+			_ = ln.Close()
+		}
+	}()
+	const maxAttempts = 32
+	for range maxAttempts {
+		ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+		must(t, err)
+		pc, err := lc.ListenPacket(t.Context(), "udp4", ln.Addr().String())
+		if err == nil {
+			t.Cleanup(func() { _ = ln.Close() })
+			must(t, pc.Close())
+			return ln
+		}
+		rejected = append(rejected, ln)
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			must(t, err)
+		}
+	}
+	t.Fatalf("no port busy on tcp4 and free on udp4 after %d attempts", maxAttempts)
+	return nil
 }
 
 // TestManyClients has clients of both transports at the same time, each with its own question, so
