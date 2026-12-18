@@ -235,19 +235,9 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 		if err != nil {
 			return nil, err
 		}
-		if ownersExist && key.Kind == KindRRset && key.View != "" {
-			if ownersExist, err = e.viewActive(key.zoneKey()); err != nil {
-				return nil, err
-			}
-		}
 		ver, itemExists, valSize, err := e.loadVersion(key)
 		if err != nil {
 			return nil, err
-		}
-		if itemExists && key.Kind == KindZone && key.View != "" {
-			if itemExists, err = e.viewActive(key); err != nil {
-				return nil, err
-			}
 		}
 		exists := ownersExist && itemExists
 		var current Version
@@ -291,12 +281,6 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 		if !has {
 			return Version{}, nil
 		}
-		if owner.Kind == KindZone && owner.View != "" {
-			active, err := e.viewActive(owner)
-			if err != nil || !active {
-				return e.version, err
-			}
-		}
 		r, err := e.load(owner)
 		if err == nil && !r.exists(owner) {
 			return e.version, nil
@@ -314,28 +298,9 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 		if err != nil {
 			return nil, err
 		}
-		if ownersExist && key.Kind == KindRRset && key.View != "" {
-			if ownersExist, err = e.viewActive(key.zoneKey()); err != nil {
-				return nil, err
-			}
-		}
-		itemExists := r.exists(key)
-		if itemExists && key.Kind == KindZone && key.View != "" {
-			if itemExists, err = e.viewActive(key); err != nil {
-				return nil, err
-			}
-		}
-		exists := ownersExist && itemExists
+		exists := ownersExist && r.exists(key)
 
-		knownFloor := newer(floor.Zone, floor.Account)
-		if key.View != "" && kinds[key.Kind].zone {
-			def, err := e.load(ZoneKey(key.Zone))
-			if err != nil {
-				return nil, err
-			}
-			knownFloor = newer(knownFloor, def.floor)
-		}
-		c := Change{Key: key, Op: OpPut, Value: item.Value, Private: item.Private, PreviousVersion: r.known(knownFloor)}
+		c := Change{Key: key, Op: OpPut, Value: item.Value, Private: item.Private, PreviousVersion: r.known(newer(floor.Zone, floor.Account))}
 		if c.Created.Zone, err = created(kinds[key.Kind].zone, key.zoneKey()); err != nil {
 			return nil, err
 		}
@@ -351,7 +316,7 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 			if !exists {
 				errs.add(preparedChange{index: i, Change: c}, "", ErrNotExist)
 			}
-		case kinds[key.Kind].owner && !exists && r.floor.IsZero() && r.created.IsZero():
+		case kinds[key.Kind].owner && !exists && r.floor.IsZero():
 			c.Op = OpCreate
 		case kinds[key.Kind].owner && !exists:
 			c.Op = OpRecreate
@@ -362,10 +327,8 @@ func (e *editor) changes(items []EditItem) ([]Change, error) {
 				return nil, err
 			}
 		}
-		if exists {
-			if c.Previous, err = e.store.decode(key, r.value); err != nil {
-				return nil, err
-			}
+		if c.Previous, err = e.store.decode(key, r.value); err != nil {
+			return nil, err
 		}
 		out[i] = c
 	}
@@ -379,31 +342,13 @@ func (e *editor) run(changes []preparedChange) error {
 		return err
 	}
 	var errs itemErrors
-	checkViewZones := map[dns.Name]struct{}{}
 	for _, c := range changes {
 		_, ownersExist, err := e.ownersOf(c.Key)
 		if err != nil {
 			return err
 		}
-		if ownersExist && c.Key.Kind == KindRRset && c.Key.View != "" {
-			if ownersExist, err = e.viewActive(c.Key.zoneKey()); err != nil {
-				return err
-			}
-		}
 		if !ownersExist {
 			errs.add(c, "", ErrNoOwner)
-		}
-		if c.Key.Kind == KindZone && c.Key.View != "" && c.Op != OpDelete {
-			defKey := ZoneKey(c.Key.Zone)
-			def, err := e.load(defKey)
-			if err != nil {
-				return err
-			}
-			if !def.exists(defKey) {
-				errs.add(c, "", ErrViewNoDefaultZone)
-			} else {
-				checkViewZones[c.Key.Zone] = struct{}{}
-			}
 		}
 	}
 	if len(errs) > 0 {
@@ -411,30 +356,6 @@ func (e *editor) run(changes []preparedChange) error {
 	}
 	if err := e.settle(); err != nil {
 		return err
-	}
-	// Enforce MaxViewsPerZone after settle has persisted updated owner rows in the transaction.
-	for z := range checkViewZones {
-		def, err := e.load(ZoneKey(z))
-		if err != nil {
-			return err
-		}
-		var count int
-		if _, err := e.t.get(
-			"SELECT count(*) FROM item WHERE kind = 'zone' AND zone = ? AND view <> '' AND created <> zeroblob(16) AND created >= ?",
-			[]any{nameKey(z), def.floor.bytes()}, &count,
-		); err != nil {
-			return err
-		}
-		if count > MaxViewsPerZone {
-			for _, c := range changes {
-				if c.Key.Kind == KindZone && c.Key.Zone == z && c.Key.View != "" && c.Op.creates() {
-					errs.add(c, "", ErrTooManyViews)
-				}
-			}
-		}
-	}
-	if len(errs) > 0 {
-		return errs.err()
 	}
 	// Between servers, the newest one takes the name (D-0017), and so the zone never has both: it
 	// is here, and not in the zone, that an edit of one server shows that it would do that. What

@@ -1418,17 +1418,21 @@ func (s *Store) importSnapshot(ctx context.Context, chunks []SnapshotChunk, back
 
 		// Phase 8: rebuild all zones from database, record dropped TTLs, sign, and publish on commit.
 		current := s.copies.Load()
-		loadedZones, err := s.loadAllZones(t, false)
+		next := &renewal{current: current, zones: map[Key]*zoneCopy{}, changed: true}
+		zoneItems, err := s.listItems(t, Query{Kind: KindZone})
 		if err != nil {
 			return err
 		}
-		next := &renewal{current: current, zones: loadedZones, changed: true}
-		keys := slices.SortedFunc(maps.Keys(loadedZones), compareZones)
-		for _, k := range keys {
+		for _, item := range zoneItems {
+			zcopy, _, err := s.loadZone(t, item)
+			if err != nil {
+				return err
+			}
+			next.zones[item.Key] = zcopy
 			next.renewed = append(next.renewed, renewedZone{
-				key:    k,
-				before: current.zones[k],
-				after:  loadedZones[k],
+				key:    item.Key,
+				before: current.zones[item.Key],
+				after:  zcopy,
 				whole:  true,
 			})
 		}

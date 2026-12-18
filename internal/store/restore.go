@@ -142,13 +142,7 @@ func (s *Store) restore(ctx context.Context, r Restore, dry bool) (Restoration, 
 		if err != nil {
 			return nil, err
 		}
-		alive := zone.exists(r.Zone)
-		if alive && r.Zone.View != "" {
-			if alive, err = e.viewActive(r.Zone); err != nil {
-				return nil, err
-			}
-		}
-		if !alive {
+		if !zone.exists(r.Zone) {
 			return nil, fmt.Errorf("%s: %w", r.Zone, ErrNotFound)
 		}
 		if out.out.Newest = zone.newest; !dry && r.Newest != zone.newest {
@@ -353,15 +347,7 @@ func (r *restorer) later(k Key) error {
 	if err != nil {
 		return err
 	}
-	floor := zone.floor
-	if r.Zone.View != "" {
-		def, err := r.load(ZoneKey(r.Zone.Zone))
-		if err != nil {
-			return err
-		}
-		floor = newer(floor, def.floor)
-	}
-	if last := set.known(floor); r.Batch.Less(last) {
+	if last := set.known(zone.floor); r.Batch.Less(last) {
 		r.out.Later = append(r.out.Later, LaterChange{Key: k, Version: last})
 	}
 	return nil

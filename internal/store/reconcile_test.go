@@ -258,12 +258,12 @@ func TestTooFarAhead(t *testing.T) {
 // What Commit takes, Apply takes in another server, at the largest sizes too.
 func TestLargestItem(t *testing.T) {
 	s, other := newServer(t), newServer(t)
-	key := Key{Kind: KindTSIGKey, Zone: name(strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", 61) + "."),
+	key := Key{Kind: KindTSIGKey, Zone: name(strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("a", 61) + "."), View: strings.Repeat("v", 64),
 		Account: strings.Repeat("a", 255), ID: strings.Repeat("i", 64)}
 	zone := key.zoneKey()
 	soa, ns := rr("a.", "@", dns.TypeSOA, "a. a. 1 1 1 1 1"), rr("a.", "@", dns.TypeNS, "a.")
 	for _, item := range []*EditItem{&soa, &ns} {
-		item.Key.Zone, item.Key.Name = zone.Zone, zone.Zone
+		item.Key.Zone, item.Key.Name, item.Key.View = zone.Zone, zone.Zone, zone.View
 		item.Value.Raw = rawOf(item.Value.RRset)
 		item.Value.RRset = nil
 	}

@@ -174,9 +174,8 @@ type DNSSECKey struct {
 }
 
 // Item returns the key of the item, for Store.Private.
-// DNSSEC keys belong to the default view and are shared across all views of the zone (specs/017).
 func (k *DNSSECKey) Item(zone Key) Key {
-	return Key{Kind: KindDNSSECKey, Zone: zone.Zone, ID: k.ID}
+	return Key{Kind: KindDNSSECKey, Zone: zone.Zone, View: zone.View, ID: k.ID}
 }
 
 // DNSSEC returns the state of DNSSEC of a zone, as the answers have it. It does not read the database. The
@@ -439,9 +438,6 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 	if _, err := zone.check(); err != nil || zone.Kind != KindZone {
 		return Result{}, errors.Join(ErrKind, err)
 	}
-	if zone.View != "" {
-		return Result{}, errors.Join(ErrKind, ErrViewForbiddenType)
-	}
 	return s.edit(ctx, c.Author, c.Source, false, func(e *editor) ([]EditItem, error) {
 		if err := s.permitted(ctx, c.Allowed); err != nil {
 			return nil, err
@@ -467,41 +463,23 @@ func (s *Store) ChangeDNSSEC(ctx context.Context, c DNSSECChange) (Result, error
 			c.At = s.now()
 		}
 		c.At = c.At.UTC().Truncate(time.Millisecond)
-		copies := s.copies.Load()
-		zcopy := copies.zones[zone] // the zone is there: nobody else writes now
+		zcopy := s.copies.Load().zones[zone] // the zone is there: nobody else writes now
 		records := zcopy.zone
 		capTTL := c.Action != EnableDNSSEC // zones with DNSSEC already serve at most maxSignedTTL
-		scanMaxTTL := func(z *dns.Zone) {
-			if z == nil {
-				return
-			}
-			for i := range z.NumNames() {
-				for n, j := z.NameAt(i), 0; j < n.NumSets(); j++ {
-					ttl := n.TTL(j)
-					if capTTL {
-						ttl = min(ttl, maxSignedTTL)
-					}
-					c.ZoneTTL = max(c.ZoneTTL, ttl)
+		for i := range records.NumNames() {
+			for n, j := records.NameAt(i), 0; j < n.NumSets(); j++ {
+				ttl := n.TTL(j)
+				if capTTL {
+					ttl = min(ttl, maxSignedTTL)
 				}
+				c.ZoneTTL = max(c.ZoneTTL, ttl)
 			}
 		}
-		remZone, remSOA := s.rememberedZoneTTL(zone.Zone)
-		considerZone := func(zc *zoneCopy) {
-			if zc == nil {
-				return
-			}
-			scanMaxTTL(zc.zone)
-			if zc.served != nil && !isWithheldZone(zc.served) {
-				servedMax, servedSOA := servedTTLs(zc.served)
-				remZone = max(remZone, time.Duration(servedMax)*time.Second)
-				remSOA = max(remSOA, time.Duration(servedSOA)*time.Second)
-			}
-		}
-		considerZone(zcopy)
-		for k, vc := range copies.zones {
-			if k.View != "" && k.Zone == zone.Zone {
-				considerZone(vc)
-			}
+		remZone, remSOA := s.RememberedTTL(zone)
+		if zcopy.served != nil && !isWithheldZone(zcopy.served) {
+			servedMax, servedSOA := servedTTLs(zcopy.served)
+			remZone = max(remZone, time.Duration(servedMax)*time.Second)
+			remSOA = max(remSOA, time.Duration(servedSOA)*time.Second)
 		}
 		switch c.Action {
 		case EnableDNSSEC, RollDNSSECKey:

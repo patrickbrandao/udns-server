@@ -111,11 +111,6 @@ func (s *Store) Private(ctx context.Context, k Key) (private Private, err error)
 		if err != nil {
 			return err
 		}
-		if ownersExist && k.View != "" && kinds[k.Kind].zone {
-			if ownersExist, err = a.viewActive(k.zoneKey()); err != nil {
-				return err
-			}
-		}
 		r, err := a.load(k)
 		if err != nil {
 			return err
@@ -168,35 +163,11 @@ func rowLimit(limit int) int {
 }
 
 const (
-	defaultZoneAlive = "(i.view = '' OR EXISTS (SELECT 1 FROM item AS d WHERE d.kind = 'zone' AND d.zone = i.zone AND d.view = '' " +
-		"AND d.account = '' AND d.id = '' AND d.created <> zeroblob(16) AND i.created >= d.floor))"
 	zoneExists = "EXISTS (SELECT 1 FROM item AS o WHERE o.kind = 'zone' AND o.zone = i.zone AND o.view = i.view " +
-		"AND o.account = '' AND o.id = '' AND o.created <> zeroblob(16) " +
-		"AND (o.view = '' OR EXISTS (SELECT 1 FROM item AS d WHERE d.kind = 'zone' AND d.zone = o.zone AND d.view = '' " +
-		"AND d.account = '' AND d.id = '' AND d.created <> zeroblob(16) AND o.created >= d.floor)))"
+		"AND o.account = '' AND o.id = '' AND o.created <> zeroblob(16))"
 	accountExists = "EXISTS (SELECT 1 FROM item AS o WHERE o.kind = 'account' AND o.zone = x'' AND o.view = '' " +
 		"AND o.account = i.account AND o.id = '' AND o.created <> zeroblob(16))"
 )
-
-// activeZoneNewest returns the newest version of zone if it exists and, for a named view,
-// its default zone exists and the view was not created before the default zone's floor.
-func activeZoneNewest(t *txn, zone Key) (newest Version, exists bool, err error) {
-	if zone.Kind != KindZone {
-		return Version{}, false, nil
-	}
-	name := nameKey(zone.Zone)
-	if zone.View == "" {
-		exists, err = t.get("SELECT newest FROM item WHERE kind = 'zone' AND zone = ? AND view = '' AND account = '' AND id = '' "+
-			"AND created <> zeroblob(16)", []any{name}, &newest)
-		return newest, exists, err
-	}
-	exists, err = t.get("SELECT v.newest FROM item AS v JOIN item AS d "+
-		"ON d.kind = 'zone' AND d.zone = v.zone AND d.view = '' AND d.account = '' AND d.id = '' "+
-		"WHERE v.kind = 'zone' AND v.zone = ? AND v.view = ? AND v.account = '' AND v.id = '' "+
-		"AND v.created <> zeroblob(16) AND d.created <> zeroblob(16) AND v.created >= d.floor",
-		[]any{name, zone.View}, &newest)
-	return newest, exists, err
-}
 
 func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
 	if q.Kind == KindRRset {
@@ -207,9 +178,6 @@ func (s *Store) listItems(t *txn, q Query) ([]Item, error) {
 	where.and("i.kind = ?", string(q.Kind))
 	if fields.owner {
 		where.and("i.created <> zeroblob(16)")
-		if q.Kind == KindZone {
-			where.and(defaultZoneAlive)
-		}
 	} else {
 		where.and("i.value IS NOT NULL")
 		if fields.zone {
@@ -261,7 +229,9 @@ const typeParam = "CAST(? AS INTEGER)"
 // eachRRset calls f for each set of records that the query asks for.
 func (s *Store) eachRRset(t *txn, q Query, f func(Item)) error {
 	zone := nameKey(*q.Zone)
-	newest, found, err := activeZoneNewest(t, Key{Kind: KindZone, Zone: *q.Zone, View: q.View})
+	var newest Version
+	found, err := t.get("SELECT newest FROM item WHERE kind = 'zone' AND zone = ? AND view = ? AND account = '' AND id = '' "+
+		"AND created <> zeroblob(16)", []any{zone, q.View}, &newest)
 	if err != nil || !found {
 		return err
 	}
@@ -753,9 +723,13 @@ type pastSet struct {
 	wins bool // see the function wins
 }
 
-// zoneStateAt returns the last creation, last deletion/recreation floor (at least minFloor),
-// and newest non-void value of (name, view) at version at.
-func zoneStateAt(t *txn, name []byte, view string, at, minFloor Version) (data []byte, created, floor Version, err error) {
+// zoneAt is ZoneAt, for the sets of one name only when there is one.
+func (s *Store) zoneAt(t *txn, zone Key, at Version, only *dns.Name) (value Value, sets []pastSet, err error) {
+	name := nameKey(zone.Zone)
+	// Of the zone: its last creation and its last deletion until then, and its newest value that
+	// is not void.
+	var data []byte
+	var created, floor Version
 	_, err = t.get(`
 		WITH past (version, op) AS (
 			SELECT version, op FROM change WHERE kind = 'zone' AND zone = ?1 AND view = ?2
@@ -765,11 +739,10 @@ func zoneStateAt(t *txn, name []byte, view string, at, minFloor Version) (data [
 		)
 		SELECT coalesce((SELECT max(version) FROM past WHERE version <= ?3 AND op IN ('create', 'recreate')), zeroblob(16)),
 			coalesce((SELECT max(version) FROM past WHERE version <= ?3 AND op IN ('delete', 'recreate')), zeroblob(16))`,
-		[]any{name, view, at.bytes()}, &created, &floor)
+		[]any{name, zone.View, at.bytes()}, &created, &floor)
 	if err != nil {
-		return nil, Version{}, Version{}, err
+		return Value{}, nil, err
 	}
-	floor = newer(floor, minFloor)
 	// The creation that a previous value was made under is not known, but it is not newer than the
 	// value, nor than the one of the change that replaced it.
 	_, err = t.get(`
@@ -780,30 +753,7 @@ func zoneStateAt(t *txn, name []byte, view string, at, minFloor Version) (data [
 			UNION ALL SELECT version, value, zone_created FROM item WHERE kind = 'zone' AND zone = ?1 AND view = ?2
 		)
 		SELECT value FROM past WHERE version <= ?3 AND zone_created >= ?4 AND value IS NOT NULL ORDER BY version DESC LIMIT 1`,
-		[]any{name, view, at.bytes(), floor.bytes()}, &data)
-	if err != nil {
-		return nil, Version{}, Version{}, err
-	}
-	return data, created, floor, nil
-}
-
-// zoneAt is ZoneAt, for the sets of one name only when there is one.
-func (s *Store) zoneAt(t *txn, zone Key, at Version, only *dns.Name) (value Value, sets []pastSet, err error) {
-	name := nameKey(zone.Zone)
-	var minFloor Version
-	if zone.View != "" {
-		defData, defCreated, defFloor, err := zoneStateAt(t, name, "", at, Version{})
-		if err != nil {
-			return Value{}, nil, err
-		}
-		if defData == nil || defCreated.Less(defFloor) {
-			return Value{}, nil, fmt.Errorf("%s: %w", zone, ErrNotFound)
-		}
-		minFloor = defFloor
-	}
-	// Of the zone: its last creation and its last deletion until then, and its newest value that
-	// is not void.
-	data, created, floor, err := zoneStateAt(t, name, zone.View, at, minFloor)
+		[]any{name, zone.View, at.bytes(), floor.bytes()}, &data)
 	if err != nil {
 		return Value{}, nil, err
 	}
