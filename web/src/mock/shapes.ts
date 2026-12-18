@@ -40,7 +40,6 @@ export type {
   DnssecKey,
   DnssecOptions,
   DnssecState,
-  NewView,
   Origin,
   Page,
   PermissionInput,
@@ -49,9 +48,6 @@ export type {
   ServerSwitchChange,
   Switch,
   SyncState,
-  View,
-  ViewList,
-  ViewUpdate,
   ZoneRole,
   ZoneSwitchChange,
 } from "../api/types";

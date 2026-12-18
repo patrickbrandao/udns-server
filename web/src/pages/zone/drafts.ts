@@ -195,8 +195,6 @@ export interface Drafts {
   remove: (...keys: string[]) => void;
   /** Gives up all of them, in the same way. */
   clear: () => void;
-  /** Starts from scratch for another view: forgets pending changes and cached saves. */
-  reset: () => void;
   /** A save is in progress. It ends in `settle` or in `fail`. */
   saving: boolean;
   start: (sent: Draft[]) => void;
@@ -382,9 +380,6 @@ export function useDrafts(): Drafts {
     },
     clear: () => {
       setPending(clear);
-    },
-    reset: () => {
-      setPending(nothing);
     },
     start: (sent: Draft[]) => {
       const sending = new Map(sent.map((draft) => [draftKey(draft), draft]));

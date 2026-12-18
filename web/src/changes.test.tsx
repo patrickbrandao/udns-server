@@ -138,35 +138,6 @@ const changes: Record<string, Change> = {
     button: "Delete key",
     works: /^Key certbot-web1 deleted/,
   },
-  "a view": {
-    operation: "createView",
-    path: "/zones/example.net/views",
-    ...dialog("New view", {
-      Name: "eu",
-      Priority: "25",
-      "Networks (CIDR)": "198.51.100.0/24",
-      "Countries (ISO alpha-2)": "DE",
-    }),
-    button: "Create view",
-    works: /^View eu created/,
-  },
-  "a view change": {
-    operation: "updateView",
-    path: "/zones/example.net/views",
-    ...dialog("Edit view internal", {
-      Priority: "15",
-      "Networks (CIDR)": "192.0.2.0/24",
-    }),
-    button: "Save view",
-    works: /^View internal saved/,
-  },
-  "the deletion of a view": {
-    operation: "deleteView",
-    path: "/zones/example.net/views",
-    ...dialog("Delete view internal"),
-    button: "Delete view",
-    works: /^View internal deleted/,
-  },
   "a token": {
     operation: "createToken",
     path: "/account",
@@ -271,7 +242,6 @@ const changes: Record<string, Change> = {
 /** What changes nothing of the zones or of the accounts. */
 const others = [
   ...["login", "logout", "me", "status", "zones", "zonesLogging", "zone", "rrsets", "history"],
-  ...["listViews", "getView"],
   ...["planBatch", "planRestore", "dnssec", "tsigKeys", "tokens", "users", "user", "permissions"],
   ...["servers", "queryLogEntries", "audit", "accessLog", "serverSwitch"],
 ];
@@ -331,7 +301,7 @@ describe.each(Object.entries(changes))("%s", (_, change) => {
     const { transport } = transportModule;
     let fail: (() => Response) | undefined;
     vi.spyOn(transportModule, "transport").mockImplementation(async (path, init) => {
-      const dry = new URL(path, "http://test.invalid").searchParams.get("dry_run") === "true";
+      const dry = path.endsWith("?dry_run=true");
       return fail === undefined || init.method === "GET" || dry ? transport(path, init) : fail();
     });
     for (const [text, failure] of failures) {

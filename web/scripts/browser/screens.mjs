@@ -30,7 +30,6 @@ const restricted = {
   "change records": /^(Add record set|(Edit|Delete|Select) \S+ [A-Z0-9]+)$/,
   "restore records": /^(Undo this batch|Restore|Compare with now) /,
   "change TSIG keys": /^(New key|Delete [a-z0-9-]+)$/,
-  "change views": /^(New view|(Edit|Delete) view [a-z0-9][a-z0-9_-]*)$/,
   "change DNSSEC":
     /^(Turn DNSSEC (on|off)|Confirm (the|that)|Change the (key|proof)|Cancel the key|Keep DNSSEC on).*$/,
   "turn logs on and off": /^Turn (query logging|debug mode) (on|off)$/,
@@ -42,9 +41,7 @@ const restricted = {
 /** Controls for whoever sees the page: reading, moving around and the own account. */
 const free = [
   /^(udns-server|Zones|Sign in|Sign out|Cancel|Your account, \w+|Go to the zones)$/,
-  /^(Records|Views|DNSSEC|History)$/,
-  /^Records in [a-z0-9][a-z0-9_-]*$/,
-  /^(Manage views|Switch to Default view)$/,
+  /^(Records|DNSSEC|History)$/,
   /^(Load more|Show all \d+|Show (?:it|them)|Only inactive \(\d+\)|Copy .+)$/,
   /^(Show|Hide) \d+ changes? of .+$/,
   /^(Change password|change it here|New token|Revoke .+)$/,
@@ -79,13 +76,6 @@ export const rules = {
     heading: "{zone} Records",
     administrator: ["change records"],
     editor: ["change records"],
-    reader: [],
-    "editor of another zone": [],
-  },
-  "/zones/:zone/views": {
-    heading: "{zone} Views",
-    administrator: ["change views"],
-    editor: ["change views"],
     reader: [],
     "editor of another zone": [],
   },
@@ -132,11 +122,6 @@ export const rules = {
 export const states = [
   { path: "/zones?search=nothing-like-this", heading: "Zones", can: ["create zones"] },
   { path: "/zones/big.example.net", heading: "big.example.net Records", can: ["change records"] },
-  {
-    path: "/zones/example.net?view=internal",
-    heading: "example.net Records",
-    can: ["change records"],
-  },
   ...["example.org", "example.com", "corp.example.net", "old.example.org", "shop.example.com"].map(
     (zone) => ({
       path: `/zones/${zone}/dnssec`,

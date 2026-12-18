@@ -1,12 +1,11 @@
-import { memo, useCallback, useEffect, useState } from "react";
-import { Link, useSearchParams } from "react-router";
-import { api, ApiError, isStale, mayBeDone } from "../../api/client";
+import { memo, useCallback, useState } from "react";
+import { useSearchParams } from "react-router";
+import { api, isStale, mayBeDone } from "../../api/client";
 import type { RRset } from "../../api/types";
 import { displayName } from "../../dns/names";
-import { describeTtl, recordTypes, ttlError, viewForbiddenTypes } from "../../dns/records";
+import { describeTtl, recordTypes, ttlError } from "../../dns/records";
 import { useAction } from "../../hooks/useAction";
 import { usePages } from "../../hooks/usePages";
-import { useResource } from "../../hooks/useResource";
 import { PagesView } from "../../ui/Async";
 import { Badge } from "../../ui/Badge";
 import { Button } from "../../ui/Button";
@@ -14,7 +13,6 @@ import { Data } from "../../ui/Data";
 import { Dialog } from "../../ui/Dialog";
 import { Diff } from "../../ui/Diff";
 import { Checkbox, SelectField, TextField } from "../../ui/fields";
-import { Notice } from "../../ui/Notice";
 import { followPending } from "../../layout/bars";
 import { ServerState } from "../../layout/StatusBanner";
 import { useNotify } from "../../ui/notifications";
@@ -25,13 +23,11 @@ import { keyOf, plain, raw, type Untrusted } from "../../untrusted";
 import { useZone } from "./context";
 import { alreadyThere, draftKey, openConflict, setAfter, toChange, type Draft } from "./drafts";
 import { OnlyReads } from "./OnlyReads";
-import { zonePath } from "./path";
 import { RecordDialog } from "./RecordDialog";
 import { ChangeBadge, reactivated, ReviewDialog } from "./ReviewDialog";
 
 /** Whether the API accepts deleting the set: a zone always keeps its SOA and NS records. */
-function canDelete(set: { name: Untrusted; type: string }, namedView: boolean): boolean {
-  if (namedView) return true;
+function canDelete(set: { name: Untrusted; type: string }): boolean {
   return !(raw(set.name) === raw("@") && (set.type === "SOA" || set.type === "NS"));
 }
 
@@ -52,61 +48,28 @@ const deletion = (set: RRset, draft: Draft | undefined): Draft => ({
 
 /** Records of a zone, with filters. Changes wait on the screen and are saved as one batch. */
 export function RecordsPage() {
-  const { zone, reload, drafts, draftView, syncView, discardDrafts, discardAndSwitch, canEdit } =
-    useZone();
+  const { zone, reload, drafts, discardDrafts, canEdit } = useZone();
   const notify = useNotify();
   const [params, setParams] = useSearchParams();
-  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [editing, setEditing] = useState<{ draft: Draft | undefined }>();
-  const [reviewing, setReviewing] = useState(false);
-  const [bulkTtl, setBulkTtl] = useState(false);
-  const view = (params.get("view") ?? "").trim();
-  const namedView = view !== "";
   const name = (params.get("name") ?? "").trim();
   const type = params.get("type") ?? "";
   const inactive = params.get("inactive") === "true";
-
-  const viewsResource = useResource(`views/${keyOf(zone.name)}`, (signal) =>
-    api.listViews(zone.name, signal),
-  );
-  const namedViews = viewsResource.data
-    ? [...viewsResource.data.items].sort(
-        (a, b) => a.priority - b.priority || a.name.localeCompare(b.name),
-      )
-    : [];
-  const activeViewInfo = namedView ? namedViews.find((v) => v.name === view) : undefined;
-  const hasUnsaved = drafts.list.length > 0 || drafts.undone > 0 || drafts.saving;
-
-  useEffect(() => {
-    if (!hasUnsaved) syncView(view);
-  }, [hasUnsaved, syncView, view]);
-
   const pages = usePages(
-    `rrsets/${keyOf(zone.name)}/${keyOf(view)}/${type}/${String(inactive)}/${name}`,
-    (cursor, signal) =>
-      api.rrsets(
-        zone.name,
-        { search: name, type, inactive, ...(namedView ? { view } : {}) },
-        cursor,
-        signal,
-      ),
+    `rrsets/${keyOf(zone.name)}/${type}/${String(inactive)}/${name}`,
+    (cursor, signal) => api.rrsets(zone.name, { search: name, type, inactive }, cursor, signal),
     drafts.saves,
   );
-  const missingView =
-    namedView &&
-    pages.error instanceof ApiError &&
-    (pages.error.status === 404 || pages.error.status === 400);
-
   /** Whether the list has a set that was just saved. The names of a zone are in small letters. */
   const shows = (set: RRset) =>
     (type === "" || set.type === type) &&
     !inactive &&
     keyOf(set.name).includes(keyOf(name.toLowerCase()));
-  const items =
-    pages.items &&
-    (draftView === view
-      ? drafts.current(pages.items, pages.at, shows, !pages.hasMore)
-      : pages.items);
+  const items = pages.items && drafts.current(pages.items, pages.at, shows, !pages.hasMore);
+
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [editing, setEditing] = useState<{ draft: Draft | undefined }>();
+  const [reviewing, setReviewing] = useState(false);
+  const [bulkTtl, setBulkTtl] = useState(false);
 
   /** Ends a save that worked. */
   const ended = (sent: Draft[], text: string) => {
@@ -115,14 +78,13 @@ export function RecordsPage() {
     setSelected((previous) => new Set([...previous].filter((key) => !keys.includes(key))));
     notify(text);
     reload();
-    if (namedView) viewsResource.reload();
   };
   const save = useAction(async () => {
     const sent = drafts.list;
     drafts.start(sent);
     let result;
     try {
-      result = await api.saveBatch(zone.name, sent.map(toChange), namedView ? view : undefined);
+      result = await api.saveBatch(zone.name, sent.map(toChange));
     } catch (error) {
       const there = alreadyThere(sent, drafts.unsure, error).length;
       drafts.fail(sent, error);
@@ -136,7 +98,6 @@ export function RecordsPage() {
         pages.reload();
         // The zone itself may be gone, or out of the reach of the account.
         reload();
-        if (namedView) viewsResource.reload();
       }
       return;
     }
@@ -162,23 +123,6 @@ export function RecordsPage() {
     );
   };
 
-  const applyView = (next: string) => {
-    setSelected(new Set());
-    syncView(next);
-    setFilter("view", next);
-  };
-
-  const changeView = (next: string) => {
-    if (next === view) return;
-    if (hasUnsaved) {
-      discardAndSwitch(() => {
-        applyView(next);
-      });
-    } else {
-      applyView(next);
-    }
-  };
-
   const { get, put, remove } = drafts;
   // The rows are drawn again only when something of them changes: there may be thousands.
   const select = useCallback((key: string, on: boolean) => {
@@ -197,44 +141,26 @@ export function RecordsPage() {
   const chosen = (items ?? []).filter((s) => selected.has(draftKey(s)));
   const filtered = name !== "" || type !== "" || inactive;
   const pending = drafts.list.length;
-  const availableTypes = namedView
-    ? recordTypes.filter((t) => !viewForbiddenTypes.has(t.type))
-    : recordTypes;
-  const inactiveCount = namedView ? (activeViewInfo?.inactive ?? 0) : zone.inactive_rrset_count;
 
   return (
     <>
       <div className="toolbar">
         <div className="toolbar-filters" role="search" aria-label="Filter records">
-          {(namedViews.length > 0 || namedView) && (
-            <SelectField
-              label="View"
-              value={view}
-              options={[
-                { value: "", label: "Default" },
-                ...namedViews.map((v) => ({
-                  value: v.name,
-                  label: `${v.name} (priority ${String(v.priority)})`,
-                })),
-              ]}
-              onChange={changeView}
-            />
-          )}
           <SearchField code param="name" label="Name" placeholder="Part of the name" />
           <SelectField
             label="Type"
             value={type}
             options={[
               { value: "", label: "All" },
-              ...availableTypes.map((t) => ({ value: t.type, label: t.type })),
+              ...recordTypes.map((t) => ({ value: t.type, label: t.type })),
             ]}
             onChange={(value) => {
               setFilter("type", value);
             }}
           />
-          {!missingView && (inactiveCount > 0 || inactive) && (
+          {(zone.inactive_rrset_count > 0 || inactive) && (
             <Checkbox
-              label={`Only inactive (${String(inactiveCount)})`}
+              label={`Only inactive (${String(zone.inactive_rrset_count)})`}
               checked={inactive}
               onChange={(checked) => {
                 setFilter("inactive", checked ? "true" : "");
@@ -242,7 +168,7 @@ export function RecordsPage() {
             />
           )}
         </div>
-        {canEdit && !missingView && (
+        {canEdit && (
           <Button
             look="primary"
             onPress={() => {
@@ -254,50 +180,7 @@ export function RecordsPage() {
         )}
       </div>
 
-      {missingView && (
-        <Notice tone="warning" title="View not found">
-          <p>
-            There is no named view{" "}
-            <code>
-              <Data value={view} />
-            </code>{" "}
-            in this zone.
-          </p>
-          <div className="row">
-            <Button
-              small
-              look="primary"
-              onPress={() => {
-                changeView("");
-              }}
-            >
-              Switch to Default view
-            </Button>
-            <Link className="button button-plain button-small" to={zonePath(zone.name, "views")}>
-              Manage views
-            </Link>
-          </div>
-        </Notice>
-      )}
-
-      {namedView && !missingView && (
-        <Notice
-          tone="info"
-          title={
-            <>
-              View <Data value={view} />
-            </>
-          }
-        >
-          <p>
-            This view stores only overridden record sets. All other record sets, including{" "}
-            <code>SOA</code> and managed DNSSEC records, are inherited from the Default view.
-            Deleting a record set here removes the override so it falls back to Default.
-          </p>
-        </Notice>
-      )}
-
-      {!missingView && added.length > 0 && (
+      {added.length > 0 && (
         <section aria-labelledby="new-sets">
           <h2 id="new-sets">New, not saved yet</h2>
           <Table label="New record sets" columns={["Name", "Type", "TTL", "Records", "Actions"]}>
@@ -347,7 +230,7 @@ export function RecordsPage() {
         </section>
       )}
 
-      {!missingView && canEdit && chosen.length > 0 && (
+      {canEdit && chosen.length > 0 && (
         <div className="selection" role="group" aria-label="Selected record sets">
           <span role="status">{chosen.length} selected</span>
           <Button
@@ -362,11 +245,7 @@ export function RecordsPage() {
             small
             look="danger"
             onPress={() => {
-              put(
-                ...chosen
-                  .filter((set) => canDelete(set, namedView))
-                  .map((set) => deletion(set, get(draftKey(set)))),
-              );
+              put(...chosen.filter(canDelete).map((set) => deletion(set, get(draftKey(set)))));
               setSelected(new Set());
             }}
           >
@@ -384,54 +263,43 @@ export function RecordsPage() {
         </div>
       )}
 
-      {!missingView && (
-        <PagesView
-          what="records"
-          pages={{ ...pages, items }}
-          empty={
-            <p>
-              {filtered
-                ? "No record set matches this filter."
-                : namedView
-                  ? "No overridden record sets in this view. All queries matching this view inherit records from the Default view."
-                  : "No record sets."}
-            </p>
-          }
-        >
-          {(sets) => (
-            <Table
-              label="Record sets"
-              columns={[
-                ...(canEdit ? [{ label: "Select", hidden: true } as const] : []),
-                "Name",
-                "Type",
-                "TTL",
-                "Records",
-                ...(canEdit ? ["Actions"] : []),
-              ]}
-            >
-              {sets.map((set) => {
-                const key = draftKey(set);
-                return (
-                  <SetRow
-                    key={key}
-                    set={set}
-                    zone={zone.name}
-                    namedView={namedView}
-                    draft={get(key)}
-                    selected={selected.has(key)}
-                    canEdit={canEdit}
-                    onSelect={select}
-                    onEdit={edit}
-                    onPut={put}
-                    onUndo={remove}
-                  />
-                );
-              })}
-            </Table>
-          )}
-        </PagesView>
-      )}
+      <PagesView
+        what="records"
+        pages={{ ...pages, items }}
+        empty={<p>{filtered ? "No record set matches this filter." : "No record sets."}</p>}
+      >
+        {(sets) => (
+          <Table
+            label="Record sets"
+            columns={[
+              ...(canEdit ? [{ label: "Select", hidden: true } as const] : []),
+              "Name",
+              "Type",
+              "TTL",
+              "Records",
+              ...(canEdit ? ["Actions"] : []),
+            ]}
+          >
+            {sets.map((set) => {
+              const key = draftKey(set);
+              return (
+                <SetRow
+                  key={key}
+                  set={set}
+                  zone={zone.name}
+                  draft={get(key)}
+                  selected={selected.has(key)}
+                  canEdit={canEdit}
+                  onSelect={select}
+                  onEdit={edit}
+                  onPut={put}
+                  onUndo={remove}
+                />
+              );
+            })}
+          </Table>
+        )}
+      </PagesView>
 
       {(pending > 0 || drafts.undone > 0) && (
         <section className="pending" aria-label="Pending changes">
@@ -475,7 +343,6 @@ export function RecordsPage() {
       {editing && (
         <RecordDialog
           zoneName={zone.name}
-          view={namedView ? view : undefined}
           draft={editing.draft}
           canEdit={canEdit}
           conflict={editing.draft && openConflict(drafts.failure, editing.draft)}
@@ -494,7 +361,6 @@ export function RecordsPage() {
       {reviewing && !editing && (
         <ReviewDialog
           zoneName={zone.name}
-          view={namedView ? view : undefined}
           drafts={drafts}
           saving={drafts.saving}
           canEdit={canEdit}
@@ -522,7 +388,7 @@ export function RecordsPage() {
           onApply={(ttl) => {
             put(
               ...chosen
-                .filter((set) => set.editable && (!namedView || !viewForbiddenTypes.has(set.type)))
+                .filter((set) => set.editable)
                 .map((set) => get(draftKey(set)) ?? unchanged(set))
                 .flatMap(({ name, type, base, value }) =>
                   value ? [{ name, type, base, value: { ...value, ttl } }] : [],
@@ -540,7 +406,6 @@ export function RecordsPage() {
 interface SetRowProps {
   set: RRset;
   zone: Untrusted;
-  namedView: boolean;
   /** The change to it that was not saved yet. */
   draft: Draft | undefined;
   selected: boolean;
@@ -552,10 +417,9 @@ interface SetRowProps {
 }
 
 const SetRow = memo(function SetRow(props: SetRowProps) {
-  const { set, zone, namedView, draft, selected, canEdit, onSelect, onEdit, onPut, onUndo } = props;
+  const { set, zone, draft, selected, canEdit, onSelect, onEdit, onPut, onUndo } = props;
   const key = draftKey(set);
   const label = `${plain(set.name)} ${set.type}`;
-  const editable = set.editable && (!namedView || !viewForbiddenTypes.has(set.type));
   return (
     <Row mark={draft ? (draft.value ? "changed" : "deleted") : set.active ? "" : "inactive"}>
       {canEdit && (
@@ -605,7 +469,7 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
       </Cell>
       {canEdit && (
         <Cell className="cell-actions">
-          {editable && draft?.value !== null && (
+          {set.editable && draft?.value !== null && (
             <Button
               small
               aria-label={`Edit ${label}`}
@@ -627,7 +491,7 @@ const SetRow = memo(function SetRow(props: SetRowProps) {
               Undo
             </Button>
           ) : (
-            canDelete(set, namedView) && (
+            canDelete(set) && (
               <Button
                 small
                 aria-label={`Delete ${label}`}

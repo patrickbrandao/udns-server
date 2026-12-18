@@ -17,7 +17,6 @@ import type {
   NewToken,
   NewTsigKey,
   NewUser,
-  NewView,
   NewZones,
   Origin,
   Page,
@@ -32,13 +31,9 @@ import type {
   Switch,
   User,
   UserChange,
-  View,
-  ViewList,
-  ViewUpdate,
   Zone,
   ZoneSwitchChange,
 } from "./shapes";
-import { canonicalCidr } from "../dns/ip";
 import { contactError, contactName } from "../dns/mailbox";
 import { absolute, compareNames, nameError, relative } from "../dns/names";
 import { checkZone, passwordProblem } from "./rules";
@@ -56,13 +51,10 @@ import {
   record,
   setKey,
   viewSet,
-  viewSetIn,
   type BatchInfo,
   type State,
   type StoredChange,
-  type StoredSet,
   type StoredUser,
-  type StoredView,
   type StoredZone,
 } from "./state";
 
@@ -302,176 +294,17 @@ function viewZone(user: StoredUser, zone: StoredZone): Zone {
   };
 }
 
-function viewRRsetIn(zone: StoredZone, sets: Map<string, StoredSet>, name: string, type: string) {
-  const set = sets.get(setKey(name, type));
+function viewRRset(zone: StoredZone, name: string, type: string) {
+  const set = zone.sets.get(setKey(name, type));
   if (set === undefined) return null;
-  const view = viewSetIn(sets, set);
-  if (type !== "SOA" || sets !== zone.sets) return view;
+  const view = viewSet(zone, set);
+  if (type !== "SOA") return view;
   // The serial is the time of the newest version of the zone (specs/007).
   const serial = String(Math.floor(Date.parse(zone.updated_at) / 1000));
   return {
     ...view,
     records: view.records.map((r) => r.split(" ").with(2, serial).join(" ")),
   };
-}
-
-const validViewName = /^[a-z0-9][a-z0-9_-]{0,62}$/;
-const maxViewsPerZone = 32;
-const maxViewNetworks = 1000;
-const maxViewCountries = 256;
-
-function formatStoredView(view: StoredView): View {
-  return {
-    name: view.name,
-    priority: view.priority,
-    networks: [...view.networks],
-    countries: [...view.countries],
-    sets: view.sets.size,
-    inactive: [...view.sets.values()].filter((s) => !viewSetIn(view.sets, s).active).length,
-    version: view.version,
-  };
-}
-
-function targetView(
-  ctx: Context,
-  zone: StoredZone,
-): { view?: StoredView; sets: Map<string, StoredSet> } {
-  if (!ctx.query.has("view")) return { sets: zone.sets };
-  const name = ctx.query.get("view") ?? "";
-  if (name === "default" || !validViewName.test(name)) {
-    throw new Failure(
-      "malformed_request",
-      "The parameter view must be a valid named view identifier.",
-    );
-  }
-  const found = zone.views.get(name);
-  if (found === undefined) throw notFound();
-  return { view: found, sets: found.sets };
-}
-
-function validateViewInput(body: { priority: number; networks?: string[]; countries?: string[] }): {
-  priority: number;
-  networks: string[];
-  countries: string[];
-} {
-  const findings: Finding[] = [];
-  if (!Number.isInteger(body.priority) || body.priority < 1 || body.priority > 10000) {
-    findings.push(finding("priority", "Must be a whole number from 1 to 10000."));
-  }
-  const beforeConds = findings.length;
-  const rawNets = body.networks ?? [];
-  const networks: string[] = [];
-  if (rawNets.length > maxViewNetworks) {
-    findings.push(
-      finding("networks", `Must be a list of at most ${String(maxViewNetworks)} items.`),
-    );
-  } else {
-    for (const [i, item] of rawNets.entries()) {
-      const normalized = canonicalCidr(item);
-      if (normalized === undefined) {
-        findings.push(finding("networks", "Must be a valid IPv4 or IPv6 CIDR prefix.", i));
-      } else {
-        networks.push(normalized);
-      }
-    }
-  }
-  const rawCountries = body.countries ?? [];
-  const countries: string[] = [];
-  if (rawCountries.length > maxViewCountries) {
-    findings.push(
-      finding("countries", `Must be a list of at most ${String(maxViewCountries)} items.`),
-    );
-  } else {
-    for (const [i, item] of rawCountries.entries()) {
-      if (!/^[A-Za-z]{2}$/.test(item)) {
-        findings.push(finding("countries", "Must be an ISO 3166-1 alpha-2 country code.", i));
-      } else {
-        countries.push(item.toUpperCase());
-      }
-    }
-  }
-  if (findings.length === beforeConds && networks.length === 0 && countries.length === 0) {
-    findings.push(finding("networks", "At least one network or country is required."));
-  }
-  if (findings.length > 0) {
-    throw new Failure("invalid_request", findings[0]?.detail ?? "Invalid view.", {
-      errors: findings,
-    });
-  }
-  return {
-    priority: body.priority,
-    networks: [...new Set(networks)].sort(),
-    countries: [...new Set(countries)].sort(),
-  };
-}
-
-function views(ctx: Context, user: StoredUser, zone: StoredZone, viewName?: string) {
-  if (viewName === undefined) {
-    if (ctx.method === "GET") {
-      if (scenario.get().responses === "empty") return { items: [] } satisfies ViewList;
-      const items = [...zone.views.values()]
-        .sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name))
-        .map(formatStoredView);
-      return { items } satisfies ViewList;
-    }
-    requireEditor(user, zone);
-    const body = ctx.body as NewView;
-    if (body.name === "default") {
-      throw invalid("name", "The name default is reserved for the default view.");
-    }
-    if (!validViewName.test(body.name)) {
-      throw invalid(
-        "name",
-        "Must start with a lowercase letter or digit and contain only lowercase letters, digits, hyphens and underscores.",
-      );
-    }
-    const validated = validateViewInput(body);
-    if (zone.views.has(body.name)) {
-      const detail = "This zone already has a view with this name.";
-      throw new Failure("name_in_use", detail, { errors: [finding("name", detail)] });
-    }
-    if (zone.views.size >= maxViewsPerZone) {
-      const detail = `A zone can have at most ${String(maxViewsPerZone)} named views.`;
-      throw new Failure("limit_reached", detail, { errors: [finding(null, detail)] });
-    }
-    const createdView: StoredView = {
-      name: body.name,
-      ...validated,
-      version: nextVersion(state),
-      sets: new Map(),
-    };
-    zone.views.set(createdView.name, createdView);
-    audit(
-      user,
-      "view.create",
-      `${zone.name}/${createdView.name}`,
-      `priority=${String(createdView.priority)} networks=${String(createdView.networks.length)} countries=${String(createdView.countries.length)}`,
-    );
-    return withTag(formatStoredView(createdView), 201);
-  }
-  if (viewName === "default" || !validViewName.test(viewName)) throw notFound();
-  const existing = zone.views.get(viewName);
-  if (existing === undefined) throw notFound();
-  if (ctx.method === "GET") return withTag(formatStoredView(existing));
-  requireEditor(user, zone);
-  requireMatch(ctx, formatStoredView(existing), ownVersion);
-  if (ctx.method === "DELETE") {
-    zone.views.delete(existing.name);
-    audit(user, "view.delete", `${zone.name}/${existing.name}`, null);
-    return nothing;
-  }
-  const validated = validateViewInput(ctx.body as ViewUpdate);
-  existing.priority = validated.priority;
-  existing.networks = validated.networks;
-  existing.countries = validated.countries;
-  existing.version = nextVersion(state);
-  audit(
-    user,
-    "view.update",
-    `${zone.name}/${existing.name}`,
-    `priority=${String(existing.priority)} networks=${String(existing.networks.length)} countries=${String(existing.countries.length)}`,
-  );
-  return withTag(formatStoredView(existing));
 }
 
 /** The cookie of the session. A browser does not let a page read or write it. */
@@ -562,12 +395,7 @@ function createZones(body: NewZones, user: StoredUser): Zone[] {
 }
 
 /** Pretends that somebody else saved the same record sets a moment ago. */
-function interfere(
-  user: StoredUser,
-  zone: StoredZone,
-  changes: Change[],
-  sets: Map<string, StoredSet>,
-): void {
+function interfere(user: StoredUser, zone: StoredZone, changes: Change[]): void {
   const author = user.username === "admin" ? "editor" : "admin";
   const info: BatchInfo = { time: isoAt(0), author, origin: "api", server: "ns2" };
   applyBatch(
@@ -576,21 +404,20 @@ function interfere(
     info,
     changes.map((change) => {
       const { name, type } = change;
-      const value = sets.get(setKey(name, type))?.value;
+      const value = zone.sets.get(setKey(name, type))?.value;
       const ttl = value?.ttl === 900 ? 600 : 900;
       const own = change.op === "put" ? change.records : [];
       return { name, type, value: { ttl, records: value?.records ?? own } };
     }),
-    sets,
   );
 }
 
 const wasEqual = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /** What sets would become, without what would stay as it is. */
-function changesOf(sets: Map<string, StoredSet>, wanted: Iterable<StoredChange>): HistoryChange[] {
+function changesOf(zone: StoredZone, wanted: Iterable<StoredChange>): HistoryChange[] {
   return [...wanted].flatMap(({ name, type, value }) => {
-    const before = sets.get(setKey(name, type))?.value ?? null;
+    const before = zone.sets.get(setKey(name, type))?.value ?? null;
     return wasEqual(before, value) ? [] : [changeOfSet(name, type, before, value)];
   });
 }
@@ -602,7 +429,6 @@ function edit(
   zone: StoredZone,
   changes: HistoryChange[],
   problems: Finding[],
-  sets: Map<string, StoredSet> = zone.sets,
 ): EditResult {
   if (ctx.query.get("dry_run") === "true") {
     return { batch: null, changes, problems, warnings: [], content_version: zone.content };
@@ -619,24 +445,22 @@ function edit(
     zone,
     byWeb(user),
     changes.map((c) => ({ name: c.name ?? "", type: c.type ?? "", value: c.after })),
-    sets,
   );
   return { batch: id, changes, problems, warnings: [], content_version: zone.content };
 }
 
 function batches(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
   requireEditor(user, zone);
-  const { view, sets } = targetView(ctx, zone);
   const { changes } = ctx.body as NewBatch;
   if (changes.length < 1 || changes.length > 1000) {
     throw invalid("changes", "A batch has from 1 to 1000 changes.");
   }
   if (scenario.get().conflictNext && ctx.query.get("dry_run") !== "true") {
     scenario.set({ conflictNext: false });
-    interfere(user, zone, changes, sets);
+    interfere(user, zone, changes);
   }
   const conflicts = changes.flatMap((change, index) => {
-    const current = viewRRsetIn(zone, sets, change.name, change.type);
+    const current = viewRRset(zone, change.name, change.type);
     if ((current?.version ?? null) === change.version) return [];
     return [{ index, name: change.name, type: change.type, current }];
   });
@@ -650,21 +474,20 @@ function batches(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
     type: c.type,
     value: c.op === "delete" ? null : { ttl: c.ttl ?? 3600, records: c.records },
   }));
-  return edit(ctx, user, zone, changesOf(sets, wanted), checkZone(zone, changes, view), sets);
+  return edit(ctx, user, zone, changesOf(zone, wanted), checkZone(zone, changes));
 }
 
 function rrsets(ctx: Context, zone: StoredZone) {
-  const { sets } = targetView(ctx, zone);
   const name = ctx.query.get("name")?.toLowerCase();
   const search = (ctx.query.get("search") ?? "").toLowerCase();
   const type = ctx.query.get("type") ?? "";
-  const list = [...sets.values()]
+  const views = [...zone.sets.values()]
     .filter((s) => name === undefined || s.name === name)
     .filter((s) => s.name.includes(search) && (type === "" || s.type === type))
     .sort((a, b) => compareNames(a.name, b.name) || order(a.type) - order(b.type))
-    .flatMap((s) => viewRRsetIn(zone, sets, s.name, s.type) ?? [])
+    .flatMap((s) => viewRRset(zone, s.name, s.type) ?? [])
     .filter((v) => ctx.query.get("active") !== "false" || !v.active);
-  return paginate(list, ctx);
+  return paginate(views, ctx);
 }
 
 const typeOrder = ["SOA", "NS", "DS", "A", "AAAA", "CNAME", "MX", "TXT"];
@@ -726,7 +549,7 @@ function restore(ctx: Context, user: StoredUser, zone: StoredZone): EditResult {
   if (ctx.query.get("dry_run") !== "true") {
     requireMatch(ctx, viewZone(user, zone), (z) => z.content_version);
   }
-  const changes = changesOf(zone.sets, restored(zone, body).values());
+  const changes = changesOf(zone, restored(zone, body).values());
   const asBatch = changes.map(({ name, type, after }): Change => {
     const set = { name: name ?? "", type: type ?? "" };
     return after === null
@@ -1099,22 +922,9 @@ function viewSwitch({ enabled, until: end }: Switch): Switch {
   return enabled && !over ? { enabled, until: end } : { enabled: false, until: null };
 }
 
-function status(user: StoredUser): Status {
+function status(): Status {
   const { server } = scenario.get();
   const total = state.servers.length - 1;
-  const warnings: Status["warnings"] = scenario.get().warning
-    ? [{ code: "backup_disabled", detail: "No copy of the data is being made." }]
-    : [];
-  const hasCountryViews = [...state.zones.values()].some((z) =>
-    [...z.views.values()].some((v) => v.countries.length > 0),
-  );
-  if (user.administrator && hasCountryViews) {
-    warnings.push({
-      code: "geoip_unavailable",
-      detail:
-        "Country views are configured, but no GeoIP database is loaded. Country conditions will not match.",
-    });
-  }
   return {
     server: "ns1",
     state: server,
@@ -1126,7 +936,9 @@ function status(user: StoredUser): Status {
     query_log: viewSwitch(state.queryLog),
     debug: viewSwitch(state.debug),
     geoip: { configured: false, loaded: false, updated_at: null },
-    warnings,
+    warnings: scenario.get().warning
+      ? [{ code: "backup_disabled", detail: "No copy of the data is being made." }]
+      : [],
   };
 }
 
@@ -1203,8 +1015,6 @@ function zoneRoutes(ctx: Context, user: StoredUser, name: string | undefined, re
       return withTag(viewZone(user, zone));
     case "rrsets":
       return rrsets(ctx, zone);
-    case "views":
-      return views(ctx, user, zone, extra);
     case "batches":
       return batches(ctx, user, zone);
     case "history":
@@ -1269,7 +1079,7 @@ function route(ctx: Context): unknown {
   if (user.must_change_password) {
     throw new Failure("password_change_required", "Change your password first.");
   }
-  if (first === "status") return status(user);
+  if (first === "status") return status();
   const { responses } = scenario.get();
   if (responses === "failing") {
     throw new Failure("storage_unavailable", "The server could not read its database.");
@@ -1339,12 +1149,7 @@ function answer(path: string, init: RequestInit): Response {
 
 /** Neither a reading, nor a session, nor the plan of a restoration. */
 function isChange(path: string, { method = "GET" }: RequestInit): boolean {
-  const url = new URL(path, "http://simulated.invalid");
-  return (
-    method !== "GET" &&
-    !url.pathname.endsWith("/session") &&
-    url.searchParams.get("dry_run") !== "true"
-  );
+  return method !== "GET" && !path.endsWith("/session") && !path.endsWith("?dry_run=true");
 }
 
 export const simulatedTransport: Transport = async (path, init) => {

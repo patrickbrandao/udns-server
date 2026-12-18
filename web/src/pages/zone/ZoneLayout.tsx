@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef } from "react";
 import { Link, Outlet, useParams } from "react-router";
 import { api, ApiError } from "../../api/client";
 import { isProblem } from "../../api/problem";
@@ -22,7 +22,6 @@ import { DraftList } from "./ReviewDialog";
 
 const sections = [
   { path: "", label: "Records", access: "zone-viewer" },
-  { path: "views", label: "Views", access: "zone-viewer" },
   { path: "dnssec", label: "DNSSEC", access: "zone-viewer" },
   { path: "history", label: "History", access: "zone-viewer" },
   { path: "tsig-keys", label: "TSIG keys", access: "zone-editor" },
@@ -51,26 +50,16 @@ function ZoneFrame({ name }: { name: string }) {
     }),
   );
   const drafts = useDrafts();
-  const [draftView, setDraftView] = useState("");
   const pending = drafts.list.length;
   // What was undone too late also waits for another save.
   const unsaved = pending + drafts.undone;
   const base = zonePath(name);
   const section = sections.find((s) => s.path === path) ?? sections[0];
-  const syncView = useCallback(
-    (next: string) => {
-      if (draftView === next) return;
-      drafts.reset();
-      setDraftView(next);
-    },
-    [draftView, drafts],
-  );
 
-  const viewSuffix = draftView === "" ? "" : ` (view ${plain(draftView)})`;
   const { guard } = useUnsaved(
     unsaved === 0
       ? undefined
-      : `${unsaved === 1 ? "1 change" : `${String(unsaved)} changes`} to ${plain(name)}${viewSuffix}`,
+      : `${unsaved === 1 ? "1 change" : `${String(unsaved)} changes`} to ${plain(name)}`,
     base,
   );
 
@@ -157,11 +146,7 @@ function ZoneFrame({ name }: { name: string }) {
           {visible.map((s) => (
             <li key={s.path}>
               <Link
-                to={
-                  s.path === "" && unsaved > 0 && draftView !== ""
-                    ? `${base}?view=${encodeURIComponent(draftView)}`
-                    : zonePath(name, s.path)
-                }
+                to={zonePath(name, s.path)}
                 className="tab"
                 aria-current={s === section ? "page" : undefined}
               >
@@ -240,16 +225,8 @@ function ZoneFrame({ name }: { name: string }) {
                   replace: resource.replace,
                   drop: resource.drop,
                   drafts,
-                  draftView,
-                  syncView,
                   discardDrafts: () => {
                     guard(drafts.clear);
-                  },
-                  discardAndSwitch: (next: () => void) => {
-                    guard(() => {
-                      drafts.reset();
-                      next();
-                    });
                   },
                   canEdit,
                   canAdminister,

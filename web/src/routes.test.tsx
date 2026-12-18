@@ -157,9 +157,6 @@ describe("who each page is for", () => {
     ["admin", "/zones/example.net/settings", "example.net Settings"],
     ["admin", "/zones/example.net/tsig-keys", "example.net TSIG keys"],
     ["editor", "/zones/example.net/tsig-keys", "example.net TSIG keys"],
-    ["admin", "/zones/example.net/views", "example.net Views"],
-    ["editor", "/zones/example.net/views", "example.net Views"],
-    ["viewer", "/zones/example.net/views", "example.net Views"],
   ] as const)("opens what the role allows: %s in %s", async (username, path, name) => {
     await renderAs(username, path);
     await screen.findByRole("heading", { level: 1, name });
@@ -169,7 +166,6 @@ describe("who each page is for", () => {
 describe("the section of the page", () => {
   it.each([
     ["/zones/example.net/settings/", "example.net Settings", "Settings"],
-    ["/Zones/example.net/Views/", "example.net Views", "Views"],
     ["/Zones/example.net/DNSSEC", "example.net DNSSEC", "DNSSEC"],
     ["/zones/example.net/TSIG-keys/", "example.net TSIG keys", "TSIG keys"],
     ["/zones/example.net/", "example.net Records", "Records"],

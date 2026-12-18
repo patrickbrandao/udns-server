@@ -282,16 +282,6 @@ export const recordTypes: readonly RecordType[] = [
 
 const byType = new Map(recordTypes.map((t) => [t.type, t]));
 
-/** Record types that cannot be overridden in a named view (specs/017, D-0053). */
-export const viewForbiddenTypes: ReadonlySet<string> = new Set([
-  "SOA",
-  "DNSKEY",
-  "RRSIG",
-  "NSEC",
-  "NSEC3",
-  "NSEC3PARAM",
-]);
-
 export function recordType(type: string): RecordType {
   const found = byType.get(type);
   if (found === undefined) throw new Error(`unknown record type ${type}`);

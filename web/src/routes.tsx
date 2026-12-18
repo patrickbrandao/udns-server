@@ -24,7 +24,6 @@ import { HistoryPage } from "./pages/zone/HistoryPage";
 import { RecordsPage } from "./pages/zone/RecordsPage";
 import { SettingsPage } from "./pages/zone/SettingsPage";
 import { TsigKeysPage } from "./pages/zone/TsigKeysPage";
-import { ViewsPage } from "./pages/zone/ViewsPage";
 import { ZoneLayout } from "./pages/zone/ZoneLayout";
 import { ZonesPage } from "./pages/ZonesPage";
 
@@ -67,7 +66,6 @@ export const routes: RouteObject[] = [
               children: [
                 contained(<SectionError />, [
                   page("", "zone-viewer", <RecordsPage />),
-                  page("views", "zone-viewer", <ViewsPage />),
                   page("dnssec", "zone-viewer", <DnssecPage />),
                   page("history", "zone-viewer", <HistoryPage />),
                   page("tsig-keys", "zone-editor", <TsigKeysPage />),

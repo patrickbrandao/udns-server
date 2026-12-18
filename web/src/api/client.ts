@@ -19,7 +19,6 @@ import type {
   NewToken,
   NewTsigKey,
   NewUser,
-  NewView,
   NewZones,
   PasswordChange,
   Permission,
@@ -34,8 +33,6 @@ import type {
   TsigKey,
   User,
   UserChange,
-  View,
-  ViewUpdate,
   Zone,
   ZoneRole,
   ZoneSwitchChange,
@@ -110,15 +107,6 @@ export function currentUser(error: unknown): User | undefined {
   }
   const { current } = error.problem;
   return shapes.isUser(current) ? current : undefined;
-}
-
-/** The view as it is now, when a change of it was refused because it is not as it was read. */
-export function currentView(error: unknown): View | undefined {
-  if (!(error instanceof ApiError) || !isProblem(error.problem, "version_conflict")) {
-    return undefined;
-  }
-  const { current } = error.problem;
-  return shapes.isView(current) ? current : undefined;
 }
 
 /** Message of the first error of a 422 about the given field. */
@@ -369,8 +357,6 @@ export interface RRsetFilter {
   type?: string;
   /** Only the sets kept inactive. */
   inactive?: boolean;
-  /** Named view, or empty for the default view. */
-  view?: string;
 }
 
 const zonePath = (zone: AnyText) => `/zones/${addressPart(zone)}`;
@@ -413,41 +399,19 @@ export const api = {
         search: filter.search,
         type: filter.type,
         active: filter.inactive ? "false" : undefined,
-        view: filter.view,
         cursor,
       }),
       { signal },
     ),
-  planBatch: (zone: AnyText, changes: Change[], signal: AbortSignal, view?: string) =>
-    call(
-      shapes.isEditResult,
-      "POST",
-      query(`${zonePath(zone)}/batches`, { dry_run: "true", view }),
-      {
-        body: { changes } satisfies NewBatch,
-        signal,
-        harmless: true,
-      },
-    ),
-  saveBatch: (zone: AnyText, changes: Change[], view?: string) =>
-    call(shapes.isEditResult, "POST", query(`${zonePath(zone)}/batches`, { view }), {
+  planBatch: (zone: AnyText, changes: Change[], signal: AbortSignal) =>
+    call(shapes.isEditResult, "POST", `${zonePath(zone)}/batches?dry_run=true`, {
       body: { changes } satisfies NewBatch,
+      signal,
+      harmless: true,
     }),
-
-  listViews: (zone: AnyText, signal: AbortSignal) =>
-    call(shapes.isViewList, "GET", `${zonePath(zone)}/views`, { signal }),
-  getView: (zone: AnyText, view: string, signal: AbortSignal) =>
-    call(shapes.isView, "GET", `${zonePath(zone)}/views/${addressPart(view)}`, { signal }),
-  createView: (zone: AnyText, view: NewView) =>
-    call(shapes.isView, "POST", `${zonePath(zone)}/views`, { body: view }),
-  updateView: (zone: AnyText, view: View, change: ViewUpdate) =>
-    call(shapes.isView, "PUT", `${zonePath(zone)}/views/${addressPart(view.name)}`, {
-      body: change,
-      version: view.version,
-    }),
-  deleteView: (zone: AnyText, view: View) =>
-    call(shapes.isNothing, "DELETE", `${zonePath(zone)}/views/${addressPart(view.name)}`, {
-      version: view.version,
+  saveBatch: (zone: AnyText, changes: Change[]) =>
+    call(shapes.isEditResult, "POST", `${zonePath(zone)}/batches`, {
+      body: { changes } satisfies NewBatch,
     }),
 
   /** `name` is a whole one, or "" for every name. */

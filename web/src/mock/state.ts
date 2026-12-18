@@ -43,15 +43,6 @@ export interface StoredKey extends DnssecKey {
   digest: string;
 }
 
-export interface StoredView {
-  name: string;
-  priority: number;
-  networks: string[];
-  countries: string[];
-  version: string;
-  sets: Map<string, StoredSet>;
-}
-
 export interface StoredZone {
   name: string;
   /** Of what is of the zone itself: its records are not. */
@@ -60,7 +51,6 @@ export interface StoredZone {
   content: string;
   updated_at: string;
   sets: Map<string, StoredSet>;
-  views: Map<string, StoredView>;
   history: Batch[];
   queryLog: Switch;
   tsigKeys: TsigKey[];
@@ -173,15 +163,14 @@ export function applyBatch(
   zone: StoredZone,
   info: BatchInfo,
   changes: StoredChange[],
-  targetSets: Map<string, StoredSet> = zone.sets,
 ): Batch {
-  const before = (c: StoredChange) => targetSets.get(setKey(c.name, c.type))?.value ?? null;
+  const before = (c: StoredChange) => zone.sets.get(setKey(c.name, c.type))?.value ?? null;
   const items = changes.map((c) => changeOfSet(c.name, c.type, before(c), c.value));
   const batch = record(state, zone, info, items);
   for (const { name, type, value } of changes) {
-    if (value === null) targetSets.delete(setKey(name, type));
+    if (value === null) zone.sets.delete(setKey(name, type));
     else {
-      targetSets.set(setKey(name, type), {
+      zone.sets.set(setKey(name, type), {
         name,
         type,
         value,
@@ -195,9 +184,9 @@ export function applyBatch(
   return batch;
 }
 
-/** A set in a collection as the API shows it, with the incompatibility rule of specs/008. */
-export function viewSetIn(sets: Map<string, StoredSet>, set: StoredSet): RRset {
-  const peers = [...sets.values()].filter((s) => s.name === set.name);
+/** The sets of a zone as the API shows them, with the incompatibility rule of specs/008. */
+export function viewSet(zone: StoredZone, set: StoredSet): RRset {
+  const peers = [...zone.sets.values()].filter((s) => s.name === set.name);
   const alias = peers.find((s) => s.type === "CNAME");
   const others = peers.filter((s) => s.type !== "CNAME");
   let supersededBy: string[] = [];
@@ -227,11 +216,6 @@ export function viewSetIn(sets: Map<string, StoredSet>, set: StoredSet): RRset {
   };
 }
 
-/** The sets of a zone as the API shows them, with the incompatibility rule of specs/008. */
-export function viewSet(zone: StoredZone, set: StoredSet): RRset {
-  return viewSetIn(zone.sets, set);
-}
-
 export function newZone(
   state: State,
   name: string,
@@ -245,7 +229,6 @@ export function newZone(
     content: "",
     updated_at: info.time,
     sets: new Map(),
-    views: new Map(),
     history: [],
     queryLog: { enabled: false, until: null },
     tsigKeys: [],
@@ -426,25 +409,6 @@ function seedMainZone(state: State): void {
       version: "1",
     },
   ];
-  const internalSets = new Map<string, StoredSet>();
-  const internalVersion = nextVersion(state);
-  internalSets.set(setKey("www", "A"), {
-    name: "www",
-    type: "A",
-    value: { ttl: 60, records: ["192.0.2.99"] },
-    order: state.order,
-    version: internalVersion,
-    updated_at: isoAt(-2 * hour),
-    updated_by: "admin",
-  });
-  zone.views.set("internal", {
-    name: "internal",
-    priority: 10,
-    networks: ["192.0.2.0/24"],
-    countries: [],
-    version: internalVersion,
-    sets: internalSets,
-  });
 }
 
 function seedOtherZones(state: State): void {

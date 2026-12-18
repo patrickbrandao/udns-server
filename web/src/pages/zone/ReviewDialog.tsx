@@ -79,8 +79,6 @@ interface PlanState {
 
 interface ReviewDialogProps {
   zoneName: Untrusted;
-  /** Named view being edited, or undefined for the default view. */
-  view?: string | undefined;
   drafts: Drafts;
   saving: boolean;
   /** Whether the account still changes the zone. */
@@ -131,7 +129,7 @@ export function FindingList({ items }: { items: Finding[] }) {
 
 /** Every pending change before it is saved, and what to do when the save was refused. */
 export function ReviewDialog(props: ReviewDialogProps) {
-  const { zoneName, view, drafts, saving, canEdit, onEdit, onSave, onConflict, onClose } = props;
+  const { zoneName, drafts, saving, canEdit, onEdit, onSave, onConflict, onClose } = props;
   const { list, failure } = drafts;
   const extras = useExtras();
   const { epoch } = useSession();
@@ -146,7 +144,7 @@ export function ReviewDialog(props: ReviewDialogProps) {
 
   const runPlan = useEffectEvent((sig: string, signal: AbortSignal) => {
     const sent = list;
-    api.planBatch(zoneName, sent.map(toChange), signal, view).then(
+    api.planBatch(zoneName, sent.map(toChange), signal).then(
       (result) => {
         if (!signal.aborted) setPlan({ signature: sig, sent, result });
       },
@@ -168,7 +166,7 @@ export function ReviewDialog(props: ReviewDialogProps) {
     return () => {
       controller.abort();
     };
-  }, [shouldPlan, signature, view, epoch, planAttempt]);
+  }, [shouldPlan, signature, epoch, planAttempt]);
 
   const currentPlan = shouldPlan && plan?.signature === signature ? plan : undefined;
   const checking = shouldPlan && currentPlan === undefined;
@@ -213,14 +211,6 @@ export function ReviewDialog(props: ReviewDialogProps) {
     <Dialog title="Review pending changes" onClose={onClose} wide>
       <ReviewedServerState />
       {extras.review}
-      {view !== undefined && (
-        <p className="muted">
-          View:{" "}
-          <code>
-            <Data value={view} />
-          </code>
-        </p>
-      )}
       {!canEdit && list.length > 0 && <OnlyReads what="these changes" />}
       {shownFailure !== undefined && !hasConflicts(shownFailure) && (
         <Notice tone="danger" alert title={titleOf(shownFailure)}>
