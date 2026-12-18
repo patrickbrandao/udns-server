@@ -698,6 +698,26 @@ func TestSignerConcurrentReportCheck(t *testing.T) {
 	wg.Wait()
 }
 
+// TestSignerShutdownBeforeStart verifies Shutdown is a safe no-op on nil or unstarted Signers.
+func TestSignerShutdownBeforeStart(t *testing.T) {
+	var nilSigner *Signer
+	if err := nilSigner.Shutdown(t.Context()); err != nil {
+		t.Fatalf("nil Signer.Shutdown = %v, want nil", err)
+	}
+
+	s := newSigning(t)
+	unstarted := NewSigner(SignerOptions{Store: s.Store, Logger: s.log})
+	if err := unstarted.Shutdown(t.Context()); err != nil {
+		t.Fatalf("unstarted Signer.Shutdown = %v, want nil", err)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := unstarted.Shutdown(canceled); err != nil {
+		t.Fatalf("unstarted Signer.Shutdown(canceled) = %v, want nil", err)
+	}
+}
+
 // BenchmarkSignedEdit changes a record of a signed zone of 10 thousand, from the request to the store until
 // it is in the answers.
 func BenchmarkSignedEdit(b *testing.B) {

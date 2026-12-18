@@ -287,22 +287,24 @@ func (r *Responder) respondContext(ctx context.Context, buf []byte, q Query) (re
 	if m.HasTSIG() {
 		a.now = r.now()
 		a.reply.tsigBytes = len(q.Message)
-		ts, found, verr := r.verifyTSIG(m, a.now)
+		ts, found, fail, verr := r.verifyTSIG(m, a.now)
 		if errors.Is(verr, dns.ErrFormat) {
 			return a.fail(dns.RCodeFormErr)
 		}
 		a.tsig = ts
 		if verr != nil {
+			r.logTSIGFailure(q, h.Opcode, m, fail)
 			return a.fail(dns.RCodeNotAuth)
 		}
 		key, hasKey = found, true
 		skipDebugReqRecords = false
 	} else if h.Opcode == dns.OpcodeUpdate {
 		// specs/013: DNS UPDATE without TSIG is REFUSED before looking at any records.
+		r.logUpdateRefused(q, queryZoneName(m), "", dns.RCodeRefused, "missing TSIG")
 		return a.fail(dns.RCodeRefused)
 	}
 	if h.Opcode == dns.OpcodeUpdate {
-		return r.respondUpdate(ctx, &a, key, hasKey)
+		return r.respondUpdate(ctx, &a, q, key, hasKey)
 	}
 	return r.respond(&a, q.Source)
 }
@@ -366,13 +368,23 @@ func (r *Responder) DoHStats() Stats {
 	return s
 }
 
+type tsigFailure struct {
+	keyName string // plain lowercase TSIG key name only; never MAC or secret
+	errCode string // "BADKEY", "BADSIG", "BADTIME", or "replay"
+	reason  string // optional detail, e.g. "key expired"
+}
+
 // verifyTSIG enforces the strict order: Unpack -> VerifyTSIG -> replay check -> Records.
 // When a valid message fails the replay check, Repeated() is called before Reserve so Len()
 // includes the 6 bytes of server time.
-func (r *Responder) verifyTSIG(m *dns.Message, now time.Time) (dns.TSIG, TSIGKey, error) {
+func (r *Responder) verifyTSIG(m *dns.Message, now time.Time) (dns.TSIG, TSIGKey, tsigFailure, error) {
 	var matched TSIGKey
 	var hasMatched bool
+	var expired bool
+	var lookedUpName dns.Name
+	var lookedUp bool
 	find := func(name dns.Name) *dns.TSIGKey {
+		lookedUpName, lookedUp = name, true
 		if r.keys == nil {
 			return nil
 		}
@@ -381,6 +393,7 @@ func (r *Responder) verifyTSIG(m *dns.Message, now time.Time) (dns.TSIG, TSIGKey
 			return nil
 		}
 		if !k.Expires.IsZero() && !now.Before(k.Expires) {
+			expired = true
 			return nil
 		}
 		matched, hasMatched = k, true
@@ -388,20 +401,63 @@ func (r *Responder) verifyTSIG(m *dns.Message, now time.Time) (dns.TSIG, TSIGKey
 	}
 	ts, err := m.VerifyTSIG(now, find)
 	if err != nil {
-		return ts, TSIGKey{}, err
+		if errors.Is(err, dns.ErrFormat) {
+			return ts, TSIGKey{}, tsigFailure{}, err
+		}
+		fail := tsigFailure{
+			keyName: tsigKeyNameFromMessage(m, lookedUpName, lookedUp),
+			errCode: tsigErrorCode(err),
+		}
+		if expired {
+			fail.reason = "key expired"
+		}
+		return ts, TSIGKey{}, fail, err
 	}
 	stamp, ok := ts.Stamp()
-	if !ok || !r.replay.accept(stamp, now) {
-		return ts, TSIGKey{}, ts.Repeated()
+	if !ok || !r.replay.accept(stamp, now) || !hasMatched {
+		keyName := tsigKeyNameFromMessage(m, lookedUpName, lookedUp)
+		if ok {
+			keyName = plainName(stamp.Key)
+		}
+		return ts, TSIGKey{}, tsigFailure{
+			keyName: keyName,
+			errCode: "replay",
+		}, ts.Repeated()
 	}
-	if !hasMatched {
-		return ts, TSIGKey{}, ts.Repeated()
+	return ts, matched, tsigFailure{}, nil
+}
+
+func tsigKeyNameFromMessage(m *dns.Message, lookedUp dns.Name, hasLookedUp bool) string {
+	if hasLookedUp {
+		return plainName(lookedUp)
 	}
-	return ts, matched, nil
+	if rec, _, ok := m.TSIG(); ok {
+		return plainName(rec.Name.Lower())
+	}
+	return ""
+}
+
+func tsigErrorCode(err error) string {
+	var te dns.TSIGError
+	if errors.As(err, &te) {
+		return tsigErrorName(uint16(te))
+	}
+	return "unknown"
+}
+
+func queryZoneName(m *dns.Message) string {
+	if m.HasQuestion {
+		return plainName(m.Question.Name.Lower())
+	}
+	return ""
 }
 
 // respondUpdate handles an authenticated DNS UPDATE message (RFC 2136, RFC 3007, specs/013).
-func (r *Responder) respondUpdate(ctx context.Context, a *answer, key TSIGKey, hasKey bool) Reply {
+func (r *Responder) respondUpdate(ctx context.Context, a *answer, q Query, key TSIGKey, hasKey bool) Reply {
+	keyName := ""
+	if hasKey && key.Key != nil {
+		keyName = plainName(key.Key.Name())
+	}
 	if a.query.HasEDNS && a.query.EDNS.Version != 0 {
 		return a.fail(dns.RCodeBadVers)
 	}
@@ -413,11 +469,14 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, key TSIGKey, h
 	if zones == nil {
 		return a.fail(dns.RCodeServFail)
 	}
+	zoneStr := plainName(zname.Lower())
 	if zclass != dns.ClassIN {
+		r.logUpdateRefused(q, zoneStr, keyName, dns.RCodeNotAuth, "non-IN zone class")
 		return a.fail(dns.RCodeNotAuth)
 	}
 	zone := zones.Find(zname, dns.TypeSOA)
 	if zone == nil || !zone.Name().Equal(zname) {
+		r.logUpdateRefused(q, zoneStr, keyName, dns.RCodeNotAuth, "zone not hosted")
 		return a.fail(dns.RCodeNotAuth)
 	}
 	a.reply.Zone = zone
@@ -430,11 +489,89 @@ func (r *Responder) respondUpdate(ctx context.Context, a *answer, key TSIGKey, h
 		return a.fail(dns.RCodeFormErr)
 	}
 	if !hasKey || r.update == nil {
+		r.logUpdateRefused(q, plainName(zone.Name()), keyName, dns.RCodeRefused, "updates unavailable")
 		return a.fail(dns.RCodeRefused)
 	}
 	uctx, cancel := context.WithTimeout(ctx, r.updateTimeout)
 	defer cancel()
-	return a.fail(r.update.ApplyUpdate(uctx, key, upd))
+	var outcome updateOutcome
+	if du, ok := r.update.(detailedUpdater); ok {
+		outcome = du.applyUpdateDetailed(uctx, key, upd)
+	} else {
+		rc := r.update.ApplyUpdate(uctx, key, upd)
+		outcome = updateOutcome{rcode: rc, changes: len(upd.Updates)}
+		if rc == dns.RCodeRefused || rc == dns.RCodeNotAuth {
+			outcome.reason = rc.String()
+		}
+	}
+	switch outcome.rcode {
+	case dns.RCodeNoError:
+		r.logUpdateApplied(q, plainName(zone.Name()), keyName, outcome.changes)
+	case dns.RCodeRefused, dns.RCodeNotAuth:
+		r.logUpdateRefused(q, plainName(zone.Name()), keyName, outcome.rcode, outcome.reason)
+	}
+	return a.fail(outcome.rcode)
+}
+
+func (r *Responder) logTSIGFailure(q Query, opcode dns.Opcode, m *dns.Message, fail tsigFailure) {
+	if r.log == nil {
+		return
+	}
+	var buf [8]log.Field
+	fields := append(buf[:0],
+		log.IP("source", plainAddr(q.Source)),
+		log.String("transport", q.Transport.String()),
+		log.String("opcode", opcode.String()),
+		log.String("error", fail.errCode),
+		log.String("rcode", dns.RCodeNotAuth.String()),
+	)
+	if fail.keyName != "" {
+		fields = append(fields, log.String("tsig_key_name", fail.keyName))
+	}
+	if opcode == dns.OpcodeUpdate && m.HasQuestion {
+		fields = append(fields, log.String("zone", plainName(m.Question.Name.Lower())))
+	}
+	if fail.reason != "" {
+		fields = append(fields, log.String("reason", fail.reason))
+	}
+	r.log.Log(log.TypeSecurity, log.LevelWarn, "TSIG verification failed", fields...)
+}
+
+func (r *Responder) logUpdateRefused(q Query, zone, keyName string, rcode dns.RCode, reason string) {
+	if r.log == nil {
+		return
+	}
+	var buf [6]log.Field
+	fields := append(buf[:0],
+		log.IP("source", plainAddr(q.Source)),
+		log.String("transport", q.Transport.String()),
+		log.String("rcode", rcode.String()),
+	)
+	if zone != "" {
+		fields = append(fields, log.String("zone", zone))
+	}
+	if keyName != "" {
+		fields = append(fields, log.String("tsig_key_name", keyName))
+	}
+	if reason != "" {
+		fields = append(fields, log.String("reason", reason))
+	}
+	r.log.Log(log.TypeSecurity, log.LevelWarn, "DNS UPDATE refused", fields...)
+}
+
+func (r *Responder) logUpdateApplied(q Query, zone, keyName string, changes int) {
+	if r.log == nil {
+		return
+	}
+	var buf [5]log.Field
+	fields := append(buf[:0],
+		log.IP("source", plainAddr(q.Source)),
+		log.String("transport", q.Transport.String()),
+		log.String("zone", zone),
+		log.String("tsig_key_name", keyName),
+		log.Int("changes", changes),
+	)
+	r.log.Log(log.TypeSecurity, log.LevelInfo, "DNS UPDATE applied", fields...)
 }
 
 // respond answers a message that could be read.

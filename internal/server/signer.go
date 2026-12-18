@@ -185,16 +185,28 @@ func (s *Signer) Start(ctx context.Context) error {
 	s.mu.Unlock()
 	s.report()
 	s.tend(ctx) // before the first answer, for what the answers do not have yet
-	var running context.Context
-	running, s.cancel = context.WithCancel(context.WithoutCancel(ctx))
+	running, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	s.mu.Lock()
+	s.cancel = cancel
+	s.mu.Unlock()
 	go s.run(running)
 	return nil
 }
 
-// Shutdown, after Start, stops what is being signed apart, which begins again in the next start. The store still signs
-// what is edited. It returns the error of ctx if it ends first.
+// Shutdown stops what is being signed apart, which begins again in the next start. The store still signs
+// what is edited. It is a safe no-op if s is nil or Start was not called. It returns the error of ctx if
+// it ends first.
 func (s *Signer) Shutdown(ctx context.Context) error {
-	s.cancel()
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	cancel := s.cancel
+	s.mu.Unlock()
+	if cancel == nil {
+		return nil
+	}
+	cancel()
 	select {
 	case <-s.done:
 		return nil

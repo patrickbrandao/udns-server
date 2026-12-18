@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"hash"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -1478,5 +1481,435 @@ func TestListenerEndToEndDNSUpdate(t *testing.T) {
 				t.Fatalf("query after %s update: %s (want %s)", netw, got, val)
 			}
 		})
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestTSIGAndUpdateSecurityLogging verifies that TSIG verification failures, security/permission
+// DNS UPDATE refusals, and successful DNS UPDATE applications are emitted to log.TypeSecurity
+// with exact metadata and zero leakage of TSIG secrets, MACs, or record values (specs/014).
+func TestTSIGAndUpdateSecurityLogging(t *testing.T) {
+	env := newUpdateEnv(t)
+
+	var rawOut syncBuffer
+	secLogger, err := log.New(log.Options{
+		Server:   "ns-sec-test",
+		Security: []log.Destination{log.DestStdout},
+		Stdout:   &rawOut,
+		Now:      env.now,
+	})
+	must(t, err)
+	env.resp.log = secLogger
+
+	edKey := env.addKey("ed.example", "example", "editor", dns.TSIGHMACSHA256, false, "")
+	acmeKey := env.addKey("acme-zone.example", "example", "editor", dns.TSIGHMACSHA256, true, "")
+	otherKey := env.addKey("oth.other", "other", "admin", dns.TSIGHMACSHA512, false, "")
+	viewKey := env.addKey("vw.example", "example", "viewer", dns.TSIGHMACSHA256, false, "")
+	disKey := env.addKey("dis.example", "example", "disabled", dns.TSIGHMACSHA256, false, "")
+	unknownKey, _ := newTSIGClient(t, "unknown.example", dns.TSIGHMACSHA256)
+
+	expCli, expDNSKey := newTSIGClient(t, "expired.example", dns.TSIGHMACSHA256)
+	env.keys.add(TSIGKey{
+		Key:     expDNSKey,
+		Zone:    name(t, "example"),
+		Account: "editor",
+		Expires: env.now(), // expired at current time
+	})
+
+	badSigCli := edKey
+	badSigCli.secret = bytes.Repeat([]byte{0x42}, 32)
+
+	var sensitive [][]byte
+	sensitive = append(sensitive,
+		edKey.secret, acmeKey.secret, otherKey.secret, viewKey.secret, disKey.secret,
+		unknownKey.secret, expCli.secret, badSigCli.secret,
+	)
+
+	send := func(src string, tr Transport, msg []byte) Reply {
+		t.Helper()
+		buf := make([]byte, dns.MaxMessageLen)
+		if tr == UDP {
+			buf = make([]byte, MaxUDPSize)
+		}
+		rep := env.resp.Respond(buf, Query{
+			Message:   msg,
+			Source:    netip.MustParseAddr(src),
+			Transport: tr,
+		})
+		var rm dns.Message
+		if len(rep.Message) >= headerLen && rm.Unpack(rep.Message) == nil {
+			if rec, _, ok := rm.TSIG(); ok {
+				// Extract any server response MAC bytes to guarantee they never leak either.
+				if alg, ok := dns.DataTarget(dns.TypePTR, rec.Data); ok {
+					rest := rec.Data[alg.Len():]
+					if len(rest) >= 16 {
+						ml := int(binary.BigEndian.Uint16(rest[8:10]))
+						if ml > 0 && 10+ml <= len(rest) {
+							sensitive = append(sensitive, bytes.Clone(rest[10:10+ml]))
+						}
+					}
+				}
+			}
+		}
+		return rep
+	}
+
+	signMsg := func(cli testTSIGClient, raw []byte, at time.Time) []byte {
+		t.Helper()
+		signed, mac := cli.sign(t, raw, at)
+		sensitive = append(sensitive, bytes.Clone(mac))
+		return signed
+	}
+
+	plainQ := ask("www.example", dns.TypeA).pack(t)
+	challengeVal := "acme-challenge-payload-987654"
+	sensitive = append(sensitive, []byte(challengeVal))
+	challengeTXT := mustParseData(t, dns.TypeTXT, `"`+challengeVal+`"`, "example")
+	ip := mustParseData(t, dns.TypeA, "192.0.2.77", "example")
+
+	// 1. BADKEY (unknown key) on UDP QUERY.
+	if rep := send("198.51.100.1", UDP, signMsg(unknownKey, plainQ, env.tick())); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("unknown key: %s", rep.RCode)
+	}
+
+	// 2. BADKEY (unknown algorithm) on TCP QUERY (exercises TSIG name fallback without find()).
+	var badAlgData []byte
+	badAlgData = name(t, "hmac-md5.sig-alg.reg.int").AppendWire(badAlgData)
+	secNow := uint64(max(env.tick().Unix(), 0))
+	badAlgData = binary.BigEndian.AppendUint16(badAlgData, uint16((secNow>>32)&0xffff))
+	badAlgData = binary.BigEndian.AppendUint32(badAlgData, uint32(secNow&0xffffffff))
+	badAlgData = binary.BigEndian.AppendUint16(badAlgData, 300)
+	badAlgData = binary.BigEndian.AppendUint16(badAlgData, 0)
+	badAlgData = binary.BigEndian.AppendUint16(badAlgData, 0x1234)
+	badAlgData = binary.BigEndian.AppendUint16(badAlgData, 0)
+	badAlgData = binary.BigEndian.AppendUint16(badAlgData, 0)
+	badAlgMsg, err := dns.AppendRecord(bytes.Clone(plainQ), dns.Record{
+		Name: name(t, "algbad.example"), Type: dns.TypeTSIG, Class: dns.ClassANY, Data: badAlgData,
+	})
+	must(t, err)
+	if rep := send("198.51.100.2", TCP, badAlgMsg); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("unknown alg: %s", rep.RCode)
+	}
+
+	// 3. BADKEY (expired key) on TCP UPDATE.
+	updRaw := buildUpdate(t, 0x2001, "example", dns.TypeSOA, dns.ClassIN, nil, nil, []dns.Record{
+		{Name: name(t, "_acme-challenge.example"), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: challengeTXT},
+	})
+	if rep := send("198.51.100.3", TCP, signMsg(expCli, updRaw, env.tick())); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("expired key: %s", rep.RCode)
+	}
+
+	// 4. BADSIG (wrong secret) on UDP UPDATE.
+	if rep := send("198.51.100.4", UDP, signMsg(badSigCli, updRaw, env.tick())); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("bad sig: %s", rep.RCode)
+	}
+
+	// 5. BADTIME (clock skew > 300 s) on TCP UPDATE.
+	if rep := send("198.51.100.5", TCP, signMsg(edKey, updRaw, env.tick().Add(360*time.Second))); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("bad time: %s", rep.RCode)
+	}
+
+	// 6. Replay detected on UDP QUERY (valid query accepted once, replayed once).
+	replayMsg := signMsg(edKey, plainQ, env.tick())
+	if rep := send("198.51.100.6", UDP, replayMsg); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("first signed query: %s", rep.RCode)
+	}
+	if rep := send("198.51.100.6", UDP, replayMsg); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("replayed query: %s", rep.RCode)
+	}
+
+	// 7. DNS UPDATE without TSIG -> REFUSED (UDP), including one with no Zone section.
+	if rep := send("198.51.100.7", UDP, updRaw); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("unsigned update: %s", rep.RCode)
+	}
+	noZoneRaw := buildUpdate(t, 0x2008, "", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+	if rep := send("198.51.100.7", TCP, noZoneRaw); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("unsigned update without zone: %s", rep.RCode)
+	}
+
+	// 8. DNS UPDATE zone not hosted and non-IN class -> NOTAUTH.
+	notHostedRaw := buildUpdate(t, 0x2002, "missing.test", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+	if rep := send("198.51.100.8", UDP, signMsg(edKey, notHostedRaw, env.tick())); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("zone not hosted: %s", rep.RCode)
+	}
+	chRaw := buildUpdate(t, 0x2003, "example", dns.TypeSOA, dns.ClassCH, nil, nil, nil)
+	if rep := send("198.51.100.8", TCP, signMsg(edKey, chRaw, env.tick())); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("non-IN class: %s", rep.RCode)
+	}
+
+	// 9. DNS UPDATE out of zone scope, insufficient permission (viewer), disabled account -> REFUSED.
+	if rep := send("198.51.100.9", UDP, signMsg(otherKey, updRaw, env.tick())); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("other zone key: %s", rep.RCode)
+	}
+	if rep := send("198.51.100.10", UDP, signMsg(viewKey, updRaw, env.tick())); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("viewer key: %s", rep.RCode)
+	}
+	if rep := send("198.51.100.11", UDP, signMsg(disKey, updRaw, env.tick())); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("disabled account key: %s", rep.RCode)
+	}
+
+	// 10. DNS UPDATE acme_only scope violation (non-_acme-challenge name and non-TXT type) -> REFUSED.
+	acmeBadName := buildUpdate(t, 0x2004, "example", dns.TypeSOA, dns.ClassIN, nil, nil, []dns.Record{
+		{Name: name(t, "www.example"), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: challengeTXT},
+	})
+	if rep := send("198.51.100.12", TCP, signMsg(acmeKey, acmeBadName, env.tick())); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("acme_only wrong name: %s", rep.RCode)
+	}
+	acmeBadType := buildUpdate(t, 0x2005, "example", dns.TypeSOA, dns.ClassIN, nil, nil, []dns.Record{
+		{Name: name(t, "_acme-challenge.example"), Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: ip},
+	})
+	if rep := send("198.51.100.12", UDP, signMsg(acmeKey, acmeBadType, env.tick())); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("acme_only wrong type: %s", rep.RCode)
+	}
+
+	// 11. DNS UPDATE applied successfully: 1-change ACME TXT, 2-change multi-RRset, and 0-change no-op.
+	if rep := send("198.51.100.13", TCP, signMsg(acmeKey, updRaw, env.tick())); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("acme update apply: %s", rep.RCode)
+	}
+	multiRaw := buildUpdate(t, 0x2006, "example", dns.TypeSOA, dns.ClassIN, nil, nil, []dns.Record{
+		{Name: name(t, "h1.example"), Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: ip},
+		{Name: name(t, "h2.example"), Type: dns.TypeA, Class: dns.ClassIN, TTL: 60, Data: ip},
+	})
+	if rep := send("198.51.100.14", UDP, signMsg(edKey, multiRaw, env.tick())); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("multi update apply: %s", rep.RCode)
+	}
+	noopRaw := buildUpdate(t, 0x2007, "example", dns.TypeSOA, dns.ClassIN, nil, nil, []dns.Record{
+		{Name: name(t, "absent.example"), Type: dns.TypeTXT, Class: dns.ClassANY},
+	})
+	if rep := send("198.51.100.15", UDP, signMsg(edKey, noopRaw, env.tick())); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("noop update apply: %s", rep.RCode)
+	}
+
+	// 12. Handler-level key expiration (key passes verifyTSIG, expires before storeUpdater runs),
+	// direct ApplyUpdate interface call, and nil/stub updater.
+	aboutToExpireCli, aboutToExpireDNSKey := newTSIGClient(t, "soon-exp.example", dns.TSIGHMACSHA256)
+	sensitive = append(sensitive, aboutToExpireCli.secret)
+	expAt := env.now().Add(5 * time.Second)
+	expKey := TSIGKey{
+		Key:     aboutToExpireDNSKey,
+		Zone:    name(t, "example"),
+		Account: "editor",
+		Expires: expAt,
+	}
+	env.keys.add(expKey)
+	su, ok := env.resp.update.(*storeUpdater)
+	if !ok {
+		t.Fatalf("expected *storeUpdater, got %T", env.resp.update)
+	}
+	su.now = func() time.Time { return expAt } // already expired in update handler
+	if rc := env.resp.update.ApplyUpdate(t.Context(), expKey, &dns.Update{Zone: name(t, "example")}); rc != dns.RCodeRefused {
+		t.Fatalf("direct ApplyUpdate expired key: %s, want REFUSED", rc)
+	}
+	if rep := send("198.51.100.16", TCP, signMsg(aboutToExpireCli, updRaw, env.tick())); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("handler expired key: %s", rep.RCode)
+	}
+	su.now = env.now
+
+	savedUpdate := env.resp.update
+	env.resp.update = nil
+	if rep := send("198.51.100.17", UDP, signMsg(edKey, updRaw, env.tick())); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("nil update handler: %s", rep.RCode)
+	}
+	env.resp.update = stubUpdateHandler{rcode: dns.RCodeRefused}
+	if rep := send("198.51.100.18", UDP, signMsg(edKey, updRaw, env.tick())); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("stub update refused: %s", rep.RCode)
+	}
+	env.resp.update = stubUpdateHandler{rcode: dns.RCodeNoError}
+	if rep := send("198.51.100.18", TCP, signMsg(edKey, updRaw, env.tick())); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("stub update applied: %s", rep.RCode)
+	}
+	env.resp.update = savedUpdate
+
+	// 13. Nil logger safety: must never panic on TSIG failure, unsigned UPDATE, refused UPDATE, or applied UPDATE.
+	env.resp.log = nil
+	if rep := send("198.51.100.19", UDP, signMsg(unknownKey, plainQ, env.tick())); rep.RCode != dns.RCodeNotAuth {
+		t.Fatalf("nil log badkey: %s", rep.RCode)
+	}
+	if rep := send("198.51.100.19", UDP, updRaw); rep.RCode != dns.RCodeRefused {
+		t.Fatalf("nil log unsigned update: %s", rep.RCode)
+	}
+	if rep := send("198.51.100.19", TCP, signMsg(acmeKey, updRaw, env.tick())); rep.RCode != dns.RCodeNoError {
+		t.Fatalf("nil log applied update: %s", rep.RCode)
+	}
+
+	must(t, secLogger.Shutdown(t.Context()))
+
+	fullLog := rawOut.String()
+	// Zero secret, MAC, or TXT value leakage anywhere in the raw JSON output.
+	assertNoSecretLeak(t, "security log", fullLog, sensitive...)
+	if strings.Contains(fullLog, "[redacted]") {
+		t.Fatalf("security log unexpectedly redacted a legitimate field name:\n%s", fullLog)
+	}
+
+	var entries []map[string]any
+	for line := range strings.Lines(fullLog) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		must(t, json.Unmarshal([]byte(line), &m))
+		if m["type"] != "security" {
+			t.Fatalf("expected type=security, got %v in %s", m["type"], line)
+		}
+		entries = append(entries, m)
+	}
+
+	findEntry := func(want map[string]any) bool {
+		for _, e := range entries {
+			matched := true
+			for k, wv := range want {
+				gv, ok := e[k]
+				if !ok || fmt.Sprint(gv) != fmt.Sprint(wv) {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+		return false
+	}
+
+	expected := []struct {
+		label string
+		want  map[string]any
+	}{
+		{"TSIG BADKEY unknown key", map[string]any{
+			"type": "security", "level": "warn", "msg": "TSIG verification failed",
+			"source": "198.51.100.1", "transport": "udp", "opcode": "QUERY",
+			"tsig_key_name": "unknown.example", "error": "BADKEY", "rcode": "NOTAUTH",
+		}},
+		{"TSIG BADKEY unknown algorithm", map[string]any{
+			"type": "security", "level": "warn", "msg": "TSIG verification failed",
+			"source": "198.51.100.2", "transport": "tcp", "opcode": "QUERY",
+			"tsig_key_name": "algbad.example", "error": "BADKEY", "rcode": "NOTAUTH",
+		}},
+		{"TSIG BADKEY expired key on UPDATE", map[string]any{
+			"type": "security", "level": "warn", "msg": "TSIG verification failed",
+			"source": "198.51.100.3", "transport": "tcp", "opcode": "UPDATE",
+			"tsig_key_name": "expired.example", "zone": "example", "error": "BADKEY", "rcode": "NOTAUTH", "reason": "key expired",
+		}},
+		{"TSIG BADSIG on UPDATE", map[string]any{
+			"type": "security", "level": "warn", "msg": "TSIG verification failed",
+			"source": "198.51.100.4", "transport": "udp", "opcode": "UPDATE",
+			"tsig_key_name": "ed.example", "zone": "example", "error": "BADSIG", "rcode": "NOTAUTH",
+		}},
+		{"TSIG BADTIME on UPDATE", map[string]any{
+			"type": "security", "level": "warn", "msg": "TSIG verification failed",
+			"source": "198.51.100.5", "transport": "tcp", "opcode": "UPDATE",
+			"tsig_key_name": "ed.example", "zone": "example", "error": "BADTIME", "rcode": "NOTAUTH",
+		}},
+		{"TSIG replay detected", map[string]any{
+			"type": "security", "level": "warn", "msg": "TSIG verification failed",
+			"source": "198.51.100.6", "transport": "udp", "opcode": "QUERY",
+			"tsig_key_name": "ed.example", "error": "replay", "rcode": "NOTAUTH",
+		}},
+		{"UPDATE without TSIG", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.7", "transport": "udp", "zone": "example",
+			"rcode": "REFUSED", "reason": "missing TSIG",
+		}},
+		{"UPDATE without TSIG and without zone", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.7", "transport": "tcp",
+			"rcode": "REFUSED", "reason": "missing TSIG",
+		}},
+		{"UPDATE zone not hosted", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.8", "transport": "udp", "zone": "missing.test",
+			"tsig_key_name": "ed.example", "rcode": "NOTAUTH", "reason": "zone not hosted",
+		}},
+		{"UPDATE non-IN class", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.8", "transport": "tcp", "zone": "example",
+			"tsig_key_name": "ed.example", "rcode": "NOTAUTH", "reason": "non-IN zone class",
+		}},
+		{"UPDATE outside key zone scope", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.9", "transport": "udp", "zone": "example",
+			"tsig_key_name": "oth.other", "rcode": "REFUSED", "reason": "zone outside key scope",
+		}},
+		{"UPDATE viewer insufficient permission", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.10", "transport": "udp", "zone": "example",
+			"tsig_key_name": "vw.example", "rcode": "REFUSED", "reason": "insufficient permission",
+		}},
+		{"UPDATE disabled account", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.11", "transport": "udp", "zone": "example",
+			"tsig_key_name": "dis.example", "rcode": "REFUSED", "reason": "account unauthorized",
+		}},
+		{"UPDATE acme_only wrong name", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.12", "transport": "tcp", "zone": "example",
+			"tsig_key_name": "acme-zone.example", "rcode": "REFUSED", "reason": "acme_only scope violation",
+		}},
+		{"UPDATE acme_only wrong type", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.12", "transport": "udp", "zone": "example",
+			"tsig_key_name": "acme-zone.example", "rcode": "REFUSED", "reason": "acme_only scope violation",
+		}},
+		{"UPDATE applied single change", map[string]any{
+			"type": "security", "level": "info", "msg": "DNS UPDATE applied",
+			"source": "198.51.100.13", "transport": "tcp", "zone": "example",
+			"tsig_key_name": "acme-zone.example", "changes": float64(1),
+		}},
+		{"UPDATE applied multi change", map[string]any{
+			"type": "security", "level": "info", "msg": "DNS UPDATE applied",
+			"source": "198.51.100.14", "transport": "udp", "zone": "example",
+			"tsig_key_name": "ed.example", "changes": float64(2),
+		}},
+		{"UPDATE applied noop", map[string]any{
+			"type": "security", "level": "info", "msg": "DNS UPDATE applied",
+			"source": "198.51.100.15", "transport": "udp", "zone": "example",
+			"tsig_key_name": "ed.example", "changes": float64(0),
+		}},
+		{"UPDATE expired at handler", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.16", "transport": "tcp", "zone": "example",
+			"tsig_key_name": "soon-exp.example", "rcode": "REFUSED", "reason": "key expired",
+		}},
+		{"UPDATE nil handler", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.17", "transport": "udp", "zone": "example",
+			"tsig_key_name": "ed.example", "rcode": "REFUSED", "reason": "updates unavailable",
+		}},
+		{"UPDATE stub refused", map[string]any{
+			"type": "security", "level": "warn", "msg": "DNS UPDATE refused",
+			"source": "198.51.100.18", "transport": "udp", "zone": "example",
+			"tsig_key_name": "ed.example", "rcode": "REFUSED", "reason": "REFUSED",
+		}},
+		{"UPDATE stub applied", map[string]any{
+			"type": "security", "level": "info", "msg": "DNS UPDATE applied",
+			"source": "198.51.100.18", "transport": "tcp", "zone": "example",
+			"tsig_key_name": "ed.example", "changes": float64(1),
+		}},
+	}
+
+	for _, tc := range expected {
+		if !findEntry(tc.want) {
+			t.Errorf("missing expected security log event %q (%v)\nall entries:\n%s", tc.label, tc.want, fullLog)
+		}
+	}
+	if len(entries) != len(expected) {
+		t.Errorf("got %d security log entries, want %d:\n%s", len(entries), len(expected), fullLog)
 	}
 }

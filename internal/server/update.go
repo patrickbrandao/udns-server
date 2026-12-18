@@ -99,13 +99,28 @@ type prereqFailedError struct {
 
 func (e prereqFailedError) Error() string { return "prerequisite failed: " + e.rcode.String() }
 
+// updateOutcome carries the RFC 2136 response code plus non-sensitive metadata for security logging.
+type updateOutcome struct {
+	rcode   dns.RCode
+	reason  string // non-empty when refused for security, permission, or policy
+	changes int    // number of RRset changes committed when rcode == RCodeNoError
+}
+
+type detailedUpdater interface {
+	applyUpdateDetailed(ctx context.Context, key TSIGKey, update *dns.Update) updateOutcome
+}
+
 // ApplyUpdate enforces specs/013 and RFC 2136 rules and commits all changes in a single batch.
 func (h *storeUpdater) ApplyUpdate(ctx context.Context, key TSIGKey, u *dns.Update) dns.RCode {
+	return h.applyUpdateDetailed(ctx, key, u).rcode
+}
+
+func (h *storeUpdater) applyUpdateDetailed(ctx context.Context, key TSIGKey, u *dns.Update) updateOutcome {
 	if h.store == nil || h.auth == nil {
-		return dns.RCodeRefused
+		return updateOutcome{rcode: dns.RCodeRefused, reason: "update handler not configured"}
 	}
 	if !key.Expires.IsZero() && !h.now().Before(key.Expires) {
-		return dns.RCodeRefused
+		return updateOutcome{rcode: dns.RCodeRefused, reason: "key expired"}
 	}
 
 	zone := u.Zone.Lower()
@@ -117,73 +132,86 @@ func (h *storeUpdater) ApplyUpdate(ctx context.Context, key TSIGKey, u *dns.Upda
 	}
 	caller := h.auth.Key(key.Account, scope)
 
-	if rc := h.checkAuthorization(ctx, caller, zone, u); rc != dns.RCodeNoError {
-		return rc
+	if rc, reason := h.checkAuthorization(ctx, caller, key, zone, u); rc != dns.RCodeNoError {
+		return updateOutcome{rcode: rc, reason: reason}
 	}
-	if rc := checkUpdatePolicies(zone, u); rc != dns.RCodeNoError {
-		return rc
+	if rc, reason := checkUpdatePolicies(zone, u); rc != dns.RCodeNoError {
+		return updateOutcome{rcode: rc, reason: reason}
 	}
 
 	for range maxUpdateAttempts {
-		rc, retry := h.tryApply(ctx, caller, key, zone, u)
+		out, retry := h.tryApply(ctx, caller, key, zone, u)
 		if !retry {
-			return rc
+			return out
 		}
 	}
-	return dns.RCodeServFail
+	return updateOutcome{rcode: dns.RCodeServFail}
 }
 
 // checkAuthorization verifies the account is active, has Editor role on zone, and every
 // prerequisite and update RR is within the key's scope (including ACME restriction).
-func (h *storeUpdater) checkAuthorization(ctx context.Context, caller *auth.Caller, zone dns.Name, u *dns.Update) dns.RCode {
+func (h *storeUpdater) checkAuthorization(ctx context.Context, caller *auth.Caller, key TSIGKey, zone dns.Name, u *dns.Update) (dns.RCode, string) {
 	role, err := caller.Role(ctx, zone)
 	if err != nil {
-		return mapAuthError(err)
+		rc := mapAuthError(err)
+		if rc == dns.RCodeRefused {
+			return rc, "account unauthorized"
+		}
+		return rc, ""
 	}
 	if !role.AtLeast(auth.Editor) {
-		return dns.RCodeRefused
+		if !key.Zone.Equal(zone) {
+			return dns.RCodeRefused, "zone outside key scope"
+		}
+		return dns.RCodeRefused, "insufficient permission"
 	}
 	for _, p := range u.Prerequisites {
 		if err := caller.Check(ctx, auth.Request{
 			Action: auth.ReadRecords, Zone: zone, Name: p.Name.Lower(), Type: p.Type,
 		}); err != nil {
-			return mapAuthError(err)
+			return scopeAuthRefusal(key, err)
 		}
 	}
 	for _, op := range u.Updates {
 		if err := caller.Check(ctx, auth.Request{
 			Action: auth.EditRecords, Zone: zone, Name: op.Name.Lower(), Type: op.Type,
 		}); err != nil {
-			return mapAuthError(err)
+			return scopeAuthRefusal(key, err)
 		}
 	}
-	return dns.RCodeNoError
+	return dns.RCodeNoError, ""
+}
+
+func scopeAuthRefusal(key TSIGKey, err error) (dns.RCode, string) {
+	rc := mapAuthError(err)
+	if rc != dns.RCodeRefused {
+		return rc, ""
+	}
+	if key.ACMEOnly {
+		return rc, "acme_only scope violation"
+	}
+	return rc, "permission denied"
 }
 
 // checkUpdatePolicies rejects updates targeting apex SOA/NS, DNSSEC-generated types,
 // or non-editable record types (specs/013, D-0045).
-func checkUpdatePolicies(zone dns.Name, u *dns.Update) dns.RCode {
+func checkUpdatePolicies(zone dns.Name, u *dns.Update) (dns.RCode, string) {
 	for _, op := range u.Updates {
 		if op.Kind == dns.UpdateDeleteAll {
 			// DeleteAll at the zone apex preserves SOA and NS per RFC 2136, section 3.4.2.3.
 			continue
 		}
 		if op.Type.IsDNSSECGenerated() {
-			return dns.RCodeRefused
+			return dns.RCodeRefused, "DNSSEC-generated record type forbidden"
 		}
 		if op.Name.Equal(zone) && (op.Type == dns.TypeSOA || op.Type == dns.TypeNS) {
-			return dns.RCodeRefused
+			return dns.RCodeRefused, "apex SOA/NS modification forbidden"
 		}
-		if op.Kind == dns.UpdateAdd {
-			if !op.Type.Editable() {
-				return dns.RCodeRefused
-			}
-			if op.Type == dns.TypeSOA {
-				return dns.RCodeRefused
-			}
+		if op.Kind == dns.UpdateAdd && (!op.Type.Editable() || op.Type == dns.TypeSOA) {
+			return dns.RCodeRefused, "record type not editable"
 		}
 	}
-	return dns.RCodeNoError
+	return dns.RCodeNoError, ""
 }
 
 type rrsetKey struct {
@@ -259,17 +287,17 @@ func (s *zoneSnapshot) checkPrerequisites(u *dns.Update) dns.RCode {
 	)
 }
 
-func (h *storeUpdater) tryApply(ctx context.Context, caller *auth.Caller, key TSIGKey, zone dns.Name, u *dns.Update) (rcode dns.RCode, retry bool) {
+func (h *storeUpdater) tryApply(ctx context.Context, caller *auth.Caller, key TSIGKey, zone dns.Name, u *dns.Update) (out updateOutcome, retry bool) {
 	snap, rc, err := h.loadSnapshot(ctx, zone)
 	if err != nil {
 		h.logError("reading zone for DNS UPDATE failed", err)
-		return dns.RCodeServFail, false
+		return updateOutcome{rcode: dns.RCodeServFail}, false
 	}
 	if rc != dns.RCodeNoError {
-		return rc, false
+		return updateOutcome{rcode: rc, reason: "zone not hosted"}, false
 	}
 	if rc := snap.checkPrerequisites(u); rc != dns.RCodeNoError {
-		return rc, false
+		return updateOutcome{rcode: rc}, false
 	}
 
 	deleted := make(map[rrsetKey]bool)
@@ -279,17 +307,21 @@ func (h *storeUpdater) tryApply(ctx context.Context, caller *auth.Caller, key TS
 
 	items, rc := buildEditItems(zone, snap, deleted)
 	if rc != dns.RCodeNoError {
-		return rc, false
+		return updateOutcome{rcode: rc, reason: "invalid record data"}, false
 	}
 	if h.store.WritesStopped() != nil {
-		return dns.RCodeServFail, false
+		return updateOutcome{rcode: dns.RCodeServFail}, false
 	}
 	if len(items) == 0 {
 		// Re-check key existence/expiration for no-op updates as well.
 		if err := h.checkKeyLive(ctx, key); err != nil {
-			return mapAuthError(err), false
+			rc := mapAuthError(err)
+			if rc == dns.RCodeRefused {
+				return updateOutcome{rcode: rc, reason: h.authRefusalReason(key, err)}, false
+			}
+			return updateOutcome{rcode: rc}, false
 		}
-		return dns.RCodeNoError, false
+		return updateOutcome{rcode: dns.RCodeNoError, changes: 0}, false
 	}
 
 	edit := caller.Edit(items...)
@@ -318,25 +350,35 @@ func (h *storeUpdater) tryApply(ctx context.Context, caller *auth.Caller, key TS
 
 	_, err = h.store.Commit(ctx, edit)
 	if err == nil {
-		return dns.RCodeNoError, false
+		return updateOutcome{rcode: dns.RCodeNoError, changes: len(items)}, false
 	}
 	var conflict *store.ConflictError
 	if errors.As(err, &conflict) {
-		return dns.RCodeServFail, true
+		return updateOutcome{rcode: dns.RCodeServFail}, true
 	}
 	var pf prereqFailedError
 	if errors.As(err, &pf) {
-		return pf.rcode, false
+		return updateOutcome{rcode: pf.rcode}, false
 	}
 	if isAuthError(err) {
-		return dns.RCodeRefused, false
+		return updateOutcome{rcode: dns.RCodeRefused, reason: h.authRefusalReason(key, err)}, false
 	}
 	var invalid *store.InvalidError
 	if errors.As(err, &invalid) {
-		return dns.RCodeRefused, false
+		return updateOutcome{rcode: dns.RCodeRefused, reason: "invalid update"}, false
 	}
 	h.logError("DNS UPDATE commit failed", err)
-	return dns.RCodeServFail, false
+	return updateOutcome{rcode: dns.RCodeServFail}, false
+}
+
+func (h *storeUpdater) authRefusalReason(key TSIGKey, err error) string {
+	if !key.Expires.IsZero() && !h.now().Before(key.Expires) {
+		return "key expired"
+	}
+	if errors.Is(err, auth.ErrUnauthenticated) {
+		return "key or account revoked"
+	}
+	return "permission denied"
 }
 
 func (h *storeUpdater) checkKeyLive(ctx context.Context, key TSIGKey) error {
