@@ -13,7 +13,7 @@ decisões tomadas.
 | Papel | Responsabilidade | Pastas que pode alterar |
 |---|---|---|
 | `dns` | protocolo, respostas, DNSSEC, DNS UPDATE | `internal/dns`, `internal/dnssec`, `internal/server` |
-| `dados` | banco, versões, sincronização, logs, backup | `internal/store`, `internal/sync`, `internal/log`, `internal/backup` |
+| `dados` | banco, versões, sincronização, logs, backup, leitor GeoIP MMDB | `internal/store`, `internal/sync`, `internal/log`, `internal/backup`, `internal/geoip` |
 | `api` | API, acesso, MCP, configuração, métricas, certificado, CLI, empacotamento | `internal/api`, `internal/auth`, `internal/mcp`, `internal/config`, `internal/metrics`, `internal/cert`, `cmd/`, `deploy/`, `Dockerfile`, `openapi.yaml` |
 | `web` | interface web | `web/` |
 | `revisor` | testes de ponta a ponta, comparação, carga, revisão e verificação local | `test/`, `scripts/`, `.githooks/`, `Makefile`, `.golangci.yml` |

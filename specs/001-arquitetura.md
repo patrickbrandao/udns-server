@@ -23,7 +23,7 @@ próprio banco e a própria cópia de tudo.
 |---|---|---|
 | `cmd/udns-server` | início, encerramento e CLI | [016](016-configuracao-e-cli.md) |
 | `internal/dns` | formato das mensagens, tipos de registro, EDNS(0), TSIG | [005](005-protocolo-dns.md) |
-| `internal/server` | escuta UDP e TCP, resposta às consultas, limite de respostas, DNS UPDATE | [005](005-protocolo-dns.md), [013](013-acme-e-dns-update.md) |
+| `internal/server` | escuta UDP, TCP e DoT (RFC 7858), resposta às consultas (inclusive DoH e seleção de views), limite de respostas, DNS UPDATE | [005](005-protocolo-dns.md), [013](013-acme-e-dns-update.md), [017](017-views-e-geoip.md), [018](018-dot-e-doh.md) |
 | `internal/dnssec` | chaves, assinaturas, NSEC e NSEC3 | [006](006-dnssec.md) |
 | `internal/store` | banco, versões, lotes, histórico e cópia das zonas em memória | [007](007-armazenamento.md) |
 | `internal/sync` | conexão entre servidores e conciliação | [008](008-sincronizacao.md) |
@@ -35,6 +35,7 @@ próprio banco e a própria cópia de tudo.
 | `internal/metrics` | métricas e verificação de saúde | [014](014-logs-e-metricas.md) |
 | `internal/backup` | geração, envio e restauração de backups | [015](015-backup.md) |
 | `internal/cert` | certificado do servidor, por arquivo ou ACME | [003](003-infraestrutura-e-operacao.md) |
+| `internal/geoip` | leitor MaxMind DB v2 puro Go e recarga ao vivo para views por país | [017](017-views-e-geoip.md) |
 | `web/` | interface em React e TypeScript | [011](011-interface-web.md) |
 
 ### Caminho de uma edição

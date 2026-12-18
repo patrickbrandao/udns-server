@@ -105,7 +105,7 @@ Sem `sync.new_group` e sem `sync.peers`, um servidor sem dados não inicia e exp
 
 ## Interfaces e contratos
 
-Esta tabela é o contrato da configuração. Mudar nome ou sentido de uma chave é mudança de contrato público.
+Esta tabela é o contrato da configuração. Mudar nome ou sentido de uma chave é mudança de contrato público. As chaves adicionais da F6 (`geoip.file` / `UDNS_GEOIP_FILE`) e da F7 (`dot.listen` / `UDNS_DOT_LISTEN` e `doh.enabled` / `UDNS_DOH_ENABLED`) estão definidas em [017](017-views-e-geoip.md), [018](018-dot-e-doh.md) e `D-0053`.
 
 ## Dados
 

@@ -17,12 +17,14 @@ Não têm prazo; só saem por ação de um usuário.
 
 | Dado | Sincronizado |
 |---|---|
-| Zonas e registros vigentes | sim |
+| Zonas, views nomeadas (`view != ""`, com prioridade, redes e países) e registros vigentes | sim |
+| Estado sincronizado de registro de consultas por zona (`query_log` em `KindZone`) | sim |
 | Contas e permissões, com a data de criação e o valor aleatório que encerra as sessões da conta | sim |
 | Chaves DNSSEC em uso e estado do DNSSEC da zona | sim |
 | Lista de servidores do grupo | sim |
 | Configuração local e chave mestra | não |
 | Conta e certificado ACME do próprio servidor (`acme/`) | não |
+| Base GeoIP local (`.mmdb`) configurada em `geoip.file` e seu leitor em memória | não |
 | Estado local de registro de consultas e modo debug (`until`), no banco | não |
 | Identidade do próprio servidor, identidade do grupo, marca de primeira cópia concluída e verificador da chave mestra, no banco | não |
 | Última versão vista e, por servidor de origem, até qual lote foi recebido | não |
@@ -36,15 +38,15 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Histórico das zonas | 90 dias | limpeza diária | `retention.history` / `UDNS_RETENTION_HISTORY` |
 | Conjuntos que a exclusão da zona levou, guardados para o histórico | 90 dias após a exclusão | limpeza diária | `retention.history` / `UDNS_RETENTION_HISTORY` |
 | Alterações em `_acme-challenge` no histórico | 7 dias | limpeza diária | `retention.acme_history` / `UDNS_RETENTION_ACME_HISTORY` |
-| Auditoria de contas e servidores | 1 ano | limpeza diária | `retention.audit` / `UDNS_RETENTION_AUDIT` |
-| Registros de acesso à web e à API (conta, IP, hora) | 1 ano | limpeza diária | `retention.access` / `UDNS_RETENTION_ACCESS` |
+| Auditoria de operações administrativas e de zona (contas, permissões, tokens, zonas, views, DNSSEC, TSIG, servidores, switches e backups) | 1 ano | limpeza diária | `retention.audit` / `UDNS_RETENTION_AUDIT` |
+| Registros de acesso à web, à API e ao MCP (conta, IP, hora, método, rota e status) | 1 ano | limpeza diária | `retention.access` / `UDNS_RETENTION_ACCESS` |
 | Logs em arquivo: serviço, consultas e debug | 7 dias ou 1 GB, o que vier antes | rotação pelo próprio servidor | `log.file.max_age`, `log.file.max_size` |
 | Logs em syslog ou saída padrão | o do destino | syslog, journald ou Docker | destino escolhido pelo operador |
 | Logs de contêiner nos exemplos | 3 arquivos de 10 MB | driver `local` do Docker | `deploy/` |
 | Registro de consultas ligado por prazo | no máximo 72 h ligado | desligamento automático | tela, API ou CLI |
 | Modo debug | no máximo 72 h ligado | desligamento automático | tela, API ou CLI |
 | Lotes guardados para reenvio, com a marca local das alterações que não couberam na reserva | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
-| Marcas de exclusão | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
+| Marcas de exclusão (inclusive views nomeadas órfãs após exclusão da zona padrão, limpas juntas quando elegíveis) | até todos os servidores confirmarem, e no mínimo 7 dias | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Alteração guardada sem efeito, com a parte sigilosa cifrada: chegou antes da zona ou da conta dela, ou perdeu para uma mais nova que uma exclusão ainda não recebida pode anular | até todos os servidores confirmarem os lotes até o que a venceu, e no mínimo 7 dias; nunca além da marca de exclusão da zona ou da conta, se houver | limpeza diária | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Marca de que a parte sigilosa de um item ainda não chegou | até ela, ou uma versão mais nova do item, chegar | a própria gravação do item | fixo |
 | Cookie e sessão web | 30 min sem uso; 24 h no máximo | expiração no servidor e `Max-Age` | `auth.session_idle`, `auth.session_max` |
@@ -63,8 +65,9 @@ As variáveis e chaves da última coluna são descritas em [016](016-configuraca
 | Backups locais | 7 cópias diárias | rotação pelo próprio servidor | `backup.local.keep` |
 | Backups no S3 | 30 dias | rotação pelo próprio servidor | `backup.s3.max_age` |
 | Cópia do banco antes de migração | 2 cópias | rotação na migração seguinte | fixo |
+| Base GeoIP (`.mmdb`) em memória (`geoip.file`) | enquanto o servidor roda; substituída na recarga por alteração de arquivo ou `SIGHUP` | memória do processo (arquivo gerenciado pelo operador) | `geoip.file` / `UDNS_GEOIP_FILE` |
 | Perfis de diagnóstico (pprof) | 7 dias | limpeza diária | `retention.profiles` |
-| Arquivos temporários | 24 h | tmpfs ou limpeza diária | fixo |
+| Arquivos temporários (em `tmp/`, `profiles/`, `acme/`, `backups/` e raiz de `data_dir`) | 24 h | tmpfs ou limpeza diária | fixo |
 
 O registro de consultas de uma **zona** pode ficar ligado por tempo indefinido, por escolha do administrador. Nesse
 caso, o limite de tamanho dos arquivos impede que o disco encha.

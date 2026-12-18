@@ -71,11 +71,11 @@ Em `/metrics`, na porta 2055, só em 127.0.0.1 por padrão. Prefixo `udns_`. No 
 - consultas por transporte, tipo e código de resposta; tempo de resposta; respostas limitadas;
 - estado da sincronização, atraso e última confirmação por servidor;
 - edições por origem, conflitos e registros inativos;
-- assinaturas a vencer e validade do certificado;
+- assinaturas a vencer e validade do certificado (`udns_tls_cert_*`, compartilhado por HTTPS e DoT);
 - registros de log descartados, por fila e destino;
 - último backup com sucesso, por destino.
 
-Nomes de zona só entram em métricas se o operador ativar, para não criar séries demais.
+Na F7 ([018](018-dot-e-doh.md)), os transportes `dot` e `doh` somam-se a `udp` e `tcp` nos logs de consulta e nas métricas DNS. Nomes de zona só entram em métricas se o operador ativar, para não criar séries demais.
 
 ### Saúde
 

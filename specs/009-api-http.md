@@ -72,6 +72,8 @@ Exemplo de conjunto de registros:
 
 `active: false` indica um conjunto preterido pela regra de incompatibilidade ([008](008-sincronizacao.md)).
 
+Na F6 ([017](017-views-e-geoip.md) e `D-0053`), o contrato `openapi.yaml` acrescenta as rotas de views (`/zones/{zone}/views`, `/zones/{zone}/views/{view}`), o parâmetro opcional `?view=` em conjuntos e lotes (`/batches`) e o bloco `geoip` / aviso `geoip_unavailable` em `GET /status`. Na F7 ([018](018-dot-e-doh.md)), o endpoint DoH RFC 8484 atende em `/dns-query` fora de `/api/v1`.
+
 ## Dados
 
 Registros de acesso com conta, IP, hora, rota e resultado, sem o corpo da requisição.
