@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"math/big"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -186,21 +185,13 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 			return err
 		}
 
-		localHighest := map[ServerID]uint64{}
-		if err := t.each("SELECT server, highest FROM origin", nil, func(scan func(...any) error) error {
-			var id ServerID
-			var highest uint64
-			if err := scan(&id, &highest); err != nil {
-				return err
-			}
-			localHighest[id] = highest
-			return nil
-		}); err != nil {
+		localHave, err := received(t)
+		if err != nil {
 			return err
 		}
 
 		batches := map[Version]batchMeta{}
-		originBatches := map[ServerID][]batchMeta{}
+		oldestSeq := map[ServerID]uint64{}
 		var batchOrder []batchMeta
 		if err := t.each("SELECT version, origin, seq, time FROM batch ORDER BY version", nil, func(scan func(...any) error) error {
 			var bm batchMeta
@@ -209,7 +200,9 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 			}
 			batches[bm.version] = bm
 			batchOrder = append(batchOrder, bm)
-			originBatches[bm.origin] = append(originBatches[bm.origin], bm)
+			if cur, ok := oldestSeq[bm.origin]; !ok || bm.seq < cur {
+				oldestSeq[bm.origin] = bm.seq
+			}
 			return nil
 		}); err != nil {
 			return err
@@ -256,27 +249,10 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 			if bm, ok := batches[v]; ok {
 				return confirmedAll(bm.origin, bm.seq)
 			}
-			// v is absent from batch (already purged or imported via snapshot). Because batch
-			// versions strictly increase with seq per origin, the first remaining batch newer
-			// than v tightly bounds v's sequence by next.seq-1. If v is newer than every
-			// remaining batch for its origin (e.g. a non-zone-history batch purged after 7d
-			// while older zone-history batches remain for 90d), require confirmation up to the
-			// highest known sequence for v.Server instead of assuming oldestSeq-1.
-			if ob := originBatches[v.Server]; len(ob) > 0 {
-				idx, _ := slices.BinarySearchFunc(ob, v, func(bm batchMeta, target Version) int {
-					if bm.version.Less(target) {
-						return -1
-					}
-					if target.Less(bm.version) {
-						return 1
-					}
-					return 0
-				})
-				if idx < len(ob) && ob[idx].seq > 1 {
-					return confirmedAll(v.Server, ob[idx].seq-1)
-				}
+			if minSeq, ok := oldestSeq[v.Server]; ok && minSeq > 1 {
+				return confirmedAll(v.Server, minSeq-1)
 			}
-			return confirmedAll(v.Server, localHighest[v.Server])
+			return confirmedAll(v.Server, localHave[v.Server])
 		}
 
 		isProtected := func(v Version) bool {

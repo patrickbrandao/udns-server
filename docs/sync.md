@@ -161,7 +161,7 @@ catches up when it reconnects.
 
 ## Removing a server
 
-1. From **another** server in the group, delete the retired server through the API (`DELETE /api/v1/servers/{server}` with
+1. From **another** server in the group, delete the retired server through the API (`DELETE /api/v1/servers/{id}` with
    `If-Match`) or the web interface. A server refuses to remove itself (`409 own_server`).
 2. Once the removal propagates, all remaining servers reject future connections from the removed server identity.
 3. Because the removed server still knew `sync.group_secret`, rotate the group secret if the host may have been
