@@ -1454,8 +1454,8 @@ func TestSnapshotMergeDoesNotResurrectOrphanViewRRset(t *testing.T) {
 	}
 	assertConverged(t, "A-imported-snapB", a)
 
-	// Direction 3: B also had a local-only view "eu" created before T4 (absent from snapA):
-	// importing snapA must void "eu" and its RRsets too!
+	// Direction 3: C also had a local-only view "eu" created before T4 (absent from snapA):
+	// importing snapA must void "eu" and its RRsets in both memory and raw item table.
 	c := newServer(t)
 	aBatches, err := a.Batches(ctx, a.ServerID(), 0, 1) // T1 only
 	if err != nil || len(aBatches) != 1 {
@@ -1467,10 +1467,20 @@ func TestSnapshotMergeDoesNotResurrectOrphanViewRRset(t *testing.T) {
 	euKey := ZoneViewKey(z, "eu")
 	euWWW := RRsetViewKey(z, "eu", name("eu.poc5.test."), dns.TypeA)
 	c.after(500 * time.Millisecond) // before T3/T4
-	c.commit(t,
+	euCreateVer := c.commit(t,
 		EditItem{Key: euKey, Value: mustEncodeView(t, ViewData{Priority: 5, Countries: []string{"DE"}})},
 		viewRR("poc5.test.", "eu", "eu", dns.TypeA, "203.0.113.9"),
-	)
+	).Version
+	// Also apply a later OpPut on "eu" under the old creation (T6_eu > T5_eu) before snapA arrives.
+	t5EU := Version{Time: milliseconds(a.clock) + 5000, Server: ServerID(0xEE55)}
+	t6EU := Version{Time: milliseconds(a.clock) + 6000, Server: ServerID(0xEE66)}
+	c.receive(t, madeBatch(t6EU, 1, Change{
+		Key:             euKey,
+		Op:              OpPut,
+		Value:           mustEncodeView(t, ViewData{Priority: 77, Countries: []string{"DE"}}),
+		Created:         Creations{Zone: euCreateVer},
+		PreviousVersion: euCreateVer,
+	}))
 	if err := c.ImportSnapshot(ctx, snapA); err != nil {
 		t.Fatalf("C.ImportSnapshot(snapA): %v", err)
 	}
@@ -1479,6 +1489,30 @@ func TestSnapshotMergeDoesNotResurrectOrphanViewRRset(t *testing.T) {
 	}
 	if _, err := c.Item(ctx, euWWW); !errors.Is(err, ErrNotFound) {
 		t.Errorf("C local-only view eu RRset survived default-zone floor in snapA: %v", err)
+	}
+	if def, rules := c.ZoneViews(z); def == nil || len(rules) != 0 {
+		t.Errorf("C ZoneViews after snapA = (def=%v, rules=%+v), want (true, empty)", def != nil, rules)
+	}
+	if c.HasCountryViews() {
+		t.Errorf("C HasCountryViews = true after snapA voided eu, want false")
+	}
+	if _, ok := c.ViewInfo(z, "eu"); ok {
+		t.Errorf("C ViewInfo(eu) = ok after snapA voided eu, want false")
+	}
+	if staleRows := countTableRows(t, c.Store,
+		"SELECT count(*) FROM item WHERE kind = 'zone' AND zone = ? AND view = 'eu' AND (value IS NOT NULL OR version <> ? OR created <> ?)",
+		nameKey(z), Version{}.bytes(), Version{}.bytes()); staleRows != 0 {
+		t.Errorf("C raw item table still holds live orphan view eu after snapA: count=%d, want 0", staleRows)
+	}
+	// Recreating "eu" at T5_eu < T6_eu after snapA must see priority 55, never stale priority 77 from T6_eu.
+	c.receive(t, madeBatch(t5EU, 1, Change{
+		Key:     euKey,
+		Op:      OpCreate,
+		Value:   mustEncodeView(t, ViewData{Priority: 55, Countries: []string{"DE"}}),
+		Created: Creations{Zone: t5EU},
+	}))
+	if vi, ok := c.ViewInfo(z, "eu"); !ok || vi.Priority != 55 {
+		t.Errorf("C recreated eu after snapA = (%+v, %v), want priority 55 (T6_eu must be purged)", vi, ok)
 	}
 
 	// Direction 4: concurrent OpPut T6 > T5 under old creation T2 < T4 promotes T5 from reserve when T4 arrives.
@@ -1545,4 +1579,255 @@ func TestSnapshotMergeDoesNotResurrectOrphanViewRRset(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestViewHistoryOverriddenByDefaultZoneVoid(t *testing.T) {
+	z := name("hist-view.test.")
+	vk := ZoneViewKey(z, "br")
+	wwwKey := RRsetViewKey(z, "br", name("www.hist-view.test."), dns.TypeA)
+
+	for _, order := range []string{"T4-T5-T6", "T5-T6-T4"} {
+		t.Run(order, func(t *testing.T) {
+			ctx := t.Context()
+			a, b := newServer(t), newServer(t)
+
+			// T1: create default zone z, sync to b.
+			a.commit(t, newZone("hist-view.test.", rr("hist-view.test.", "base", dns.TypeA, "192.0.2.1"))...)
+			b.pull(t, a)
+
+			// T2: create view "br" (priority 10) + "www", sync to b.
+			a.after(time.Second)
+			t2Batch := a.commit(t,
+				EditItem{Key: vk, Value: mustEncodeView(t, ViewData{Priority: 10, Countries: []string{"BR"}})},
+				viewRR("hist-view.test.", "br", "www", dns.TypeA, "198.51.100.2"),
+			)
+			t2Ver := t2Batch.Version
+			b.pull(t, a)
+
+			// Partition begins.
+			// T3: a deletes default zone z.
+			defA, err := a.Item(ctx, ZoneKey(z))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.after(time.Second)
+			t3Batch := a.commit(t, EditItem{Key: ZoneKey(z), Base: defA.Version})
+
+			// T4: a recreates default zone z.
+			a.after(time.Second)
+			t4Batch := a.commit(t, newZone("hist-view.test.", rr("hist-view.test.", "base", dns.TypeA, "192.0.2.4"))...)
+
+			// T5: a recreates view "br" with priority 55.
+			a.after(time.Second)
+			t5Batch := a.commit(t, EditItem{
+				Key:   vk,
+				Value: mustEncodeView(t, ViewData{Priority: 55, Countries: []string{"BR"}}),
+			})
+			t5Ver := t5Batch.Version
+
+			// T6 > T5: b (still on T2, unaware of T3/T4) performs a concurrent OpPut on view "br"
+			// under Created.Zone = T2 with priority 66.
+			brB, err := b.Item(ctx, vk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.after(10 * time.Second)
+			t6Batch := b.commit(t, EditItem{
+				Key:   vk,
+				Base:  brB.Version,
+				Value: mustEncodeView(t, ViewData{Priority: 66, Countries: []string{"BR"}}),
+			})
+			t6Ver := t6Batch.Version
+			if !t5Ver.Less(t6Ver) {
+				t.Fatalf("expected T6 (%s) > T5 (%s)", t6Ver, t5Ver)
+			}
+
+			// Replay T3, T4, T5, T6 onto a fresh peer that has T1 and T2 in the requested order.
+			peer := newServer(t)
+			initBatches, err := a.Batches(ctx, a.ServerID(), 0, 2) // T1, T2
+			if err != nil || len(initBatches) != 2 {
+				t.Fatalf("read T1..T2 batches: (%d, %v)", len(initBatches), err)
+			}
+			if _, err := peer.ApplyBatches(ctx, initBatches); err != nil {
+				t.Fatalf("apply T1..T2: %v", err)
+			}
+			aTail, err := a.Batches(ctx, a.ServerID(), 2, 0) // T3, T4, T5
+			if err != nil || len(aTail) != 3 {
+				t.Fatalf("read T3..T5 batches: (%d, %v)", len(aTail), err)
+			}
+			if aTail[0].Version != t3Batch.Version || aTail[1].Version != t4Batch.Version || aTail[2].Version != t5Ver {
+				t.Fatalf("unexpected T3..T5 versions: %v", aTail)
+			}
+			bTail, err := b.Batches(ctx, b.ServerID(), 0, 0) // T6
+			if err != nil || len(bTail) != 1 || bTail[0].Version != t6Ver {
+				t.Fatalf("read T6 batch: (%d, %v)", len(bTail), err)
+			}
+
+			var delivery []Batch
+			switch order {
+			case "T4-T5-T6":
+				delivery = []Batch{aTail[0], aTail[1], aTail[2], bTail[0]}
+			case "T5-T6-T4":
+				delivery = []Batch{aTail[2], bTail[0], aTail[0], aTail[1]}
+			}
+			if _, err := peer.ApplyBatches(ctx, delivery); err != nil {
+				t.Fatalf("peer.ApplyBatches(%s): %v", order, err)
+			}
+
+			// Verify current winning state: T5 (priority 55) wins, T2's www is gone.
+			vi, ok := peer.ViewInfo(z, "br")
+			if !ok || vi.Priority != 55 {
+				t.Fatalf("ViewInfo(br) = (%+v, %v), want priority 55", vi, ok)
+			}
+			if _, err := peer.Item(ctx, wwwKey); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("Item(www) = %v, want ErrNotFound", err)
+			}
+
+			// Query view history and verify Overridden flags for T2 (br + www), T5 (br), and T6 (br).
+			hist, err := peer.History(ctx, HistoryQuery{
+				Kinds: []Kind{KindZone, KindRRset},
+				Zone:  z,
+				View:  "br",
+			})
+			if err != nil {
+				t.Fatalf("History(view=br): %v", err)
+			}
+			type entry struct {
+				ver Version
+				key Key
+			}
+			got := map[entry]bool{}
+			for _, hb := range hist {
+				for _, hc := range hb.Changes {
+					got[entry{ver: hb.Version, key: hc.Key}] = hc.Overridden
+				}
+			}
+			want := map[entry]bool{
+				{ver: t2Ver, key: vk}:     true,  // voided by default zone delete/recreate (T3/T4)
+				{ver: t2Ver, key: wwwKey}: true,  // voided by default zone delete/recreate (T3/T4)
+				{ver: t5Ver, key: vk}:     false, // winning creation after T4
+				{ver: t6Ver, key: vk}:     true,  // late OpPut under T2, voided by T4
+			}
+			if len(got) != len(want) {
+				t.Fatalf("History(view=br) entries = %d (%+v), want %d", len(got), got, len(want))
+			}
+			for k, wantOverridden := range want {
+				gotOverridden, present := got[k]
+				if !present {
+					t.Errorf("missing history change for ver=%s key=%s", k.ver, k.key)
+					continue
+				}
+				if gotOverridden != wantOverridden {
+					t.Errorf("HistoryChange.Overridden(ver=%s, key=%s) = %v, want %v", k.ver, k.key, gotOverridden, wantOverridden)
+				}
+			}
+		})
+	}
+}
+
+func TestViewDefaultFloorMutations(t *testing.T) {
+	ctx := t.Context()
+	z := name("floor-mut.test.")
+	vk := ZoneViewKey(z, "br")
+
+	exportAll := func(t *testing.T, s *Store) []SnapshotChunk {
+		t.Helper()
+		var chunks []SnapshotChunk
+		if err := s.ExportSnapshot(ctx, func(ch SnapshotChunk) error {
+			chunks = append(chunks, ch)
+			return nil
+		}); err != nil {
+			t.Fatalf("ExportSnapshot: %v", err)
+		}
+		return chunks
+	}
+
+	assertViewPriority := func(t *testing.T, label string, s *server, wantPriority int) {
+		t.Helper()
+		vi, ok := s.ViewInfo(z, "br")
+		if !ok || vi.Priority != wantPriority {
+			t.Fatalf("%s: ViewInfo(br) = (%+v, %v), want priority %d", label, vi, ok, wantPriority)
+		}
+		item, err := s.Item(ctx, vk)
+		if err != nil {
+			t.Fatalf("%s: Item(br): %v", label, err)
+		}
+		vd, err := ParseViewData(item.Value.Data)
+		if err != nil {
+			t.Fatalf("%s: ParseViewData: %v", label, err)
+		}
+		if vd.Priority != wantPriority {
+			t.Fatalf("%s: Item(br) priority = %d, want %d", label, vd.Priority, wantPriority)
+		}
+		_, rules := s.ZoneViews(z)
+		if len(rules) != 1 || rules[0].Name != "br" || rules[0].Priority != wantPriority {
+			t.Fatalf("%s: ZoneViews = %+v, want br priority %d", label, rules, wantPriority)
+		}
+	}
+
+	// Setup shared by M4 (ImportSnapshot Phase 1 defRow.floor) and M7 (Apply effectiveOwnFloor):
+	// T1: default zone z. T2: view "br" (priority 10). Both A and B have T1+T2.
+	// Partition:
+	// - A deletes z (T3), recreates z (T4, def.floor = T4), recreates "br" (T5, priority 55, br.floor = 0).
+	// - B (still on T2) updates "br" at T6 > T5 under Created.Zone = T2 (priority 66, br.floor = 0).
+	a, b := newServer(t), newServer(t)
+	a.commit(t, newZone("floor-mut.test.", rr("floor-mut.test.", "base", dns.TypeA, "192.0.2.1"))...)
+	a.after(time.Second)
+	a.commit(t, EditItem{Key: vk, Value: mustEncodeView(t, ViewData{Priority: 10, Countries: []string{"BR"}})})
+	b.pull(t, a)
+
+	defA, err := a.Item(ctx, ZoneKey(z))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.after(time.Second)
+	a.commit(t, EditItem{Key: ZoneKey(z), Base: defA.Version}) // T3
+	a.after(time.Second)
+	a.commit(t, newZone("floor-mut.test.", rr("floor-mut.test.", "base", dns.TypeA, "192.0.2.4"))...) // T4
+	a.after(time.Second)
+	t5Ver := a.commit(t, EditItem{Key: vk, Value: mustEncodeView(t, ViewData{Priority: 55, Countries: []string{"BR"}})}).Version // T5
+
+	brB, err := b.Item(ctx, vk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.after(10 * time.Second)
+	t6Ver := b.commit(t, EditItem{
+		Key:   vk,
+		Base:  brB.Version,
+		Value: mustEncodeView(t, ViewData{Priority: 66, Countries: []string{"BR"}}),
+	}).Version // T6 > T5
+	if !t5Ver.Less(t6Ver) {
+		t.Fatalf("expected T6 (%s) > T5 (%s)", t6Ver, t5Ver)
+	}
+
+	// M4 check: A (T4 + T5) imports snapB (T6 on T2) and B imports snapA (T4 + T5).
+	snapA := exportAll(t, a.Store)
+	snapB := exportAll(t, b.Store)
+	if err := a.ImportSnapshot(ctx, snapB); err != nil {
+		t.Fatalf("A.ImportSnapshot(snapB): %v", err)
+	}
+	assertViewPriority(t, "A-after-ImportSnapshot(snapB)", a, 55)
+	if err := b.ImportSnapshot(ctx, snapA); err != nil {
+		t.Fatalf("B.ImportSnapshot(snapA): %v", err)
+	}
+	assertViewPriority(t, "B-after-ImportSnapshot(snapA)", b, 55)
+
+	// M7 check: T4 -> T5 -> T6(on T2) delivered via Apply / ApplyBatches on a fresh server.
+	d := newServer(t)
+	aAll, err := a.Batches(ctx, a.ServerID(), 0, 0) // T1, T2, T3, T4, T5
+	if err != nil || len(aAll) != 5 {
+		t.Fatalf("read A batches: (%d, %v), want 5", len(aAll), err)
+	}
+	bAll, err := b.Batches(ctx, b.ServerID(), 0, 0) // T6
+	if err != nil || len(bAll) != 1 || bAll[0].Version != t6Ver {
+		t.Fatalf("read B batches: (%d, %v)", len(bAll), err)
+	}
+	if _, err := d.ApplyBatches(ctx, aAll); err != nil {
+		t.Fatalf("d.ApplyBatches(T1..T5): %v", err)
+	}
+	if _, err := d.Apply(ctx, bAll[0]); err != nil {
+		t.Fatalf("d.Apply(T6 on T2): %v", err)
+	}
+	assertViewPriority(t, "D-after-T4-T5-T6(on T2)", d, 55)
 }

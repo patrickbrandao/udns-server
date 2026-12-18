@@ -450,10 +450,21 @@ func (o *overriding) voidsOf(owner Key) ([]voiding, error) {
 }
 
 // ofOwners returns the deletions and new creations of what an item belongs to, or is.
+// For items in a named view, it also includes the default zone's voids so that deleting
+// or recreating the default zone is reflected in HistoryChange.Overridden.
 func (o *overriding) ofOwners(k Key) (zone, account []voiding, err error) {
 	if kinds[k.Kind].zone {
 		if zone, err = o.voidsOf(k.zoneKey()); err != nil {
 			return nil, nil, err
+		}
+		if k.View != "" {
+			defVoids, err := o.voidsOf(ZoneKey(k.Zone))
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(defVoids) > 0 {
+				zone = slices.Concat(zone, defVoids)
+			}
 		}
 	}
 	if kinds[k.Kind].account {
