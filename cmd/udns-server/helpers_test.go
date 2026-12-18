@@ -286,7 +286,7 @@ func (e *testEnv) within(limit time.Duration, args []string, f func() int) int {
 func waitWithin(t *testing.T, s *server) os.Signal {
 	t.Helper()
 	done := make(chan os.Signal, 1)
-	go func() { done <- s.wait() }()
+	go func() { done <- s.wait(t.Context()) }()
 	select {
 	case sig := <-done:
 		return sig

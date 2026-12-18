@@ -369,6 +369,13 @@ func (d *fakeDatabase) Zones() *dns.Zones {
 	return d.database.Zones()
 }
 
+func (d *fakeDatabase) ServedSnapshot() store.ServedSnapshot {
+	if d.zones != nil && d.answering.Load() {
+		d.zones()
+	}
+	return d.database.ServedSnapshot()
+}
+
 func (d *fakeDatabase) WritesStopped() error {
 	if d.stopped != nil {
 		return d.stopped()

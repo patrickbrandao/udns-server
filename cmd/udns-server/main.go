@@ -97,7 +97,7 @@ type system struct {
 	// waiting, when not nil, is called by serve when it begins to wait for the first copy, with
 	// what ends the wait (server.firstCopyDone): the tests do what the synchronization will do.
 	waiting func(firstCopyDone func())
-	// Optional overrides for F4 background managers (used only in tests).
+	// Optional overrides for background managers (used only in tests).
 	acmeHTTPClient        *http.Client
 	acmeChallenge         cert.ChallengePreference
 	acmeCheckInterval     time.Duration
@@ -105,6 +105,7 @@ type system struct {
 	backupHTTPClient      *http.Client
 	retentionInterval     time.Duration
 	retentionInitialDelay time.Duration
+	geoipPollInterval     time.Duration
 }
 
 func newSystem(stdout, stderr io.Writer) *system {

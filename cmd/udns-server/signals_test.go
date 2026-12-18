@@ -276,7 +276,7 @@ func TestWaitStopOvertakesReload(t *testing.T) {
 	sg.reload <- syscall.SIGHUP
 	s := &server{sys: e.sys, opts: e.sys.configOptions(""), cfg: cfg, logger: logger, sigs: sg}
 	done := make(chan os.Signal, 1)
-	go func() { done <- s.wait() }()
+	go func() { done <- s.wait(t.Context()) }()
 	waitRecord(t, out.String, "configuration reloaded")
 	sg.stop <- syscall.SIGTERM
 	select {
@@ -426,7 +426,7 @@ func TestReloadRecordBeforeTheNewLevel(t *testing.T) {
 					t.Fatal(err)
 				}
 				s := &server{sys: e.sys, cfg: cfg, logger: logger}
-				s.reload(next, nil)
+				s.reload(t.Context(), next, nil)
 				if err := logger.Shutdown(context.Background()); err != nil {
 					t.Fatal(err)
 				}
@@ -472,7 +472,7 @@ var systemFields = map[string]string{
 	// Hooks of the tests: zero in newSystem, and never set by the code of the server.
 	"started": "hook", "hupTaken": "hook", "waiting": "hook",
 	"acmeHTTPClient": "hook", "acmeChallenge": "hook", "acmeCheckInterval": "hook", "acmePollInterval": "hook",
-	"backupHTTPClient": "hook", "retentionInterval": "hook", "retentionInitialDelay": "hook",
+	"backupHTTPClient": "hook", "retentionInterval": "hook", "retentionInitialDelay": "hook", "geoipPollInterval": "hook",
 }
 
 // TestNewSystemHasNoTestHooks reproduces the reviews of tasks 047 and 051: a hook that

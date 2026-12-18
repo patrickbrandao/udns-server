@@ -69,20 +69,22 @@ as U+FFFD (`�`).
 
 ### DNS service
 
-[DNS protocol](dns.md#limits-against-abuse) has the limits that these metrics count. They are absent when `dns.listen`
-is empty.
+[DNS protocol](dns.md#limits-against-abuse) and [DoT and DoH](dot-doh.md) describe the limits that these metrics count.
+They are absent only when `dns.listen`, `dot.listen` and `doh.enabled` are all off.
 
 | Metric | Type | Content |
 |---|---|---|
-| `udns_dns_tcp_connections` | gauge | open TCP connections |
-| `udns_dns_tcp_connections_refused_total` | counter | TCP connections closed at once, because their source had too many |
-| `udns_dns_tcp_connections_evicted_total` | counter | TCP connections closed to make room for another one, or for its memory |
-| `udns_dns_limited_answers_total{action}` | counter | answers over UDP above the limits for a network: `truncated`, sent without records and with `TC`, or `dropped`, not sent |
-| `udns_dns_answers_total{transport,type,rcode}` | counter | answers sent, by transport (`udp` or `tcp`), type of the question and response code |
-| `udns_dns_answer_seconds{transport}` | histogram | time to answer, in seconds, by transport |
+| `udns_dns_tcp_connections` | gauge | open TCP and DoT connections |
+| `udns_dns_tcp_connections_refused_total` | counter | TCP and DoT connections closed at once, because their source had too many |
+| `udns_dns_tcp_connections_evicted_total` | counter | TCP and DoT connections closed to make room for another one, or for its memory |
+| `udns_dns_limited_answers_total{action}` | counter | answers above the limits for a network: `truncated`, sent over UDP without records and with `TC`, or `dropped`, not sent (UDP, DoT and DoH) |
+| `udns_dns_answers_total{transport,type,rcode}` | counter | answers sent, by transport (`udp`, `tcp`, `dot` or `doh`), type of the question and response code |
+| `udns_dns_answer_seconds{transport}` | histogram | time to answer, in seconds, by transport (`udp`, `tcp`, `dot` and `doh`) |
 
-[DNS protocol](dns.md#counts-and-times-of-the-answers) says what counts, and what the times include. A combination that
-never happened is not there. The part of the answers over UDP that took up to 5 ms in the last 5 minutes:
+[DNS protocol](dns.md#counts-and-times-of-the-answers) says what counts, and what the times include. A combination of
+`transport`, `type` and `rcode` that never happened is absent from `udns_dns_answers_total`, while
+`udns_dns_answer_seconds` always emits all four transports (`udp`, `tcp`, `dot` and `doh`). The part of the answers over
+UDP that took up to 5 ms in the last 5 minutes:
 
 ```text
 rate(udns_dns_answer_seconds_bucket{transport="udp",le="0.005"}[5m])
@@ -99,16 +101,16 @@ rate(udns_dns_answer_seconds_bucket{transport="udp",le="0.005"}[5m])
 | `udns_http_connections{service}` | gauge | open connections |
 | `udns_http_connections_refused_total{service}` | counter | connections closed at once, because there were too many |
 | `udns_http_connections_evicted_total{service}` | counter | quiet connections closed to make room for another one |
-| `udns_https_certificate_expiry_timestamp_seconds` | gauge | end of the certificate in use, in seconds since the Unix epoch; absent without HTTPS |
+| `udns_https_certificate_expiry_timestamp_seconds` | gauge | end of the server TLS certificate in use, in seconds since the Unix epoch; absent when neither HTTPS nor DoT uses a certificate |
 
 ### TLS certificate
 
-These metrics report the health and expiration of the server's HTTPS certificate, whether loaded from files or managed
-through ACME.
+These metrics report the health and expiration of the server's shared TLS certificate (used by HTTPS and/or DoT),
+whether loaded from files or managed through ACME.
 
 | Metric | Type | Content |
 |---|---|---|
-| `udns_tls_cert_not_after_timestamp_seconds` | gauge | expiration time of the active HTTPS TLS certificate, in seconds since the Unix epoch; absent when no certificate is loaded |
+| `udns_tls_cert_not_after_timestamp_seconds` | gauge | expiration time of the active TLS certificate, in seconds since the Unix epoch; absent when no certificate is loaded |
 | `udns_tls_cert_renewal_failing` | gauge | 1 when the latest ACME renewal or file reload failed (while keeping the active certificate in use), 0 otherwise |
 
 ### Edits and conflicts

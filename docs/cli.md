@@ -19,7 +19,7 @@ Run `udns-server help` for the list of commands, and `udns-server <command> -h` 
 | Command | What it does |
 |---|---|
 | `serve` | starts the server |
-| `status` | shows local server, sync, certificate, backup, query-log and debug status |
+| `status` | shows local server, sync, GeoIP, certificate, backup, query-log and debug status |
 | `admin reset-password` | gives an account a temporary password |
 | `backup create\|list\|verify\|restore` | creates, lists, verifies and restores encrypted backups |
 | `config check` | validates the configuration and shows it, without secrets |
@@ -68,11 +68,12 @@ Starts the server in the foreground, in this order:
    [signed apart](dns.md#while-a-zone-is-not-signed-as-it-should-be), after the start;
 7. begins accepting and dialing peers on the synchronization service;
 8. starts the daily [retention](logs.md#daily-retention-purge) scheduler and the automatic [backup](backup.md) scheduler;
-9. opens the [DNS service](dns.md) on `dns.listen`, over UDP and TCP, restoring any persisted query-log or debug switch deadlines;
-10. prepares the HTTPS certificate from PEM files (`https.cert_file`/`key_file`, with automatic file watch reload) or ACME (`https.acme.enabled` with `accept_terms: true`, using HTTP-01 and TLS-ALPN-01);
-11. opens the [web interface](web-interface.md#opening-it) (`/`), the [HTTP API](api.md) (`/api`) and the [MCP server](mcp.md) (`/mcp`) on `http.listen` and, with a certificate or ACME, on `https.listen`;
-12. opens the local administration socket `udns.sock` (`0600`) in `data_dir` for CLI commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`);
-13. is ready, and logs a `started` record. A server that waits for its first copy logs it too, and is not ready: see below.
+9. starts the optional [GeoIP](views.md#geoip-database) watcher (`geoip.file`), loading the MMDB file in the background without blocking startup if it is missing or invalid;
+10. prepares the shared server TLS certificate from PEM files (`https.cert_file`/`key_file`, with automatic file watch reload) or ACME (`https.acme.enabled` with `accept_terms: true`, using HTTP-01 and TLS-ALPN-01) whenever `https.listen` or `dot.listen` is configured;
+11. opens the [DNS service](dns.md) on `dns.listen` (UDP and TCP) and `dot.listen` ([DoT](dot-doh.md), RFC 7858), restoring any persisted query-log or debug switch deadlines;
+12. opens the [web interface](web-interface.md#opening-it) (`/`), the [HTTP API](api.md) (`/api`), the [MCP server](mcp.md) (`/mcp`) and, when `doh.enabled` is true, [DoH](dot-doh.md) (`/dns-query`, RFC 8484) on `http.listen` and, with a certificate or ACME, on `https.listen`;
+13. opens the local administration socket `udns.sock` (`0600`) in `data_dir` for CLI commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`);
+14. is ready, and logs a `started` record. A server that waits for its first copy logs it too, and is not ready: see below.
 
 A server without data does not know where they come from, and does not start without one of these:
 
@@ -82,14 +83,16 @@ A server without data does not know where they come from, and does not start wit
   a server is not ready: DNS queries get `SERVFAIL`, `/readyz` answers 503, `healthcheck` fails, with exit code 1, and nobody can
   sign in. Once the first copy finishes, the server logs `the first copy of the data of the group is complete` and becomes ready; see [Synchronization](sync.md).
 
-An empty `metrics.listen`, `dns.listen`, `http.listen`, `https.listen` or `sync.listen` leaves that listener off (synchronization also stays off without `sync.group_secret`). The fields of `started` say what is running:
+An empty `metrics.listen`, `dns.listen`, `dot.listen`, `http.listen`, `https.listen` or `sync.listen` leaves that listener off (synchronization also stays off without `sync.group_secret`). The fields of `started` say what is running:
 
 | Field | Content |
 |---|---|
 | `version`, `commit` | the binary |
 | `config` | the configuration file read, or empty |
 | `defaults` | the set of [defaults](configuration.md) that applies: `host`, or `image` in the Docker image |
-| `dns` | the addresses of the DNS service, separated by commas; empty when it is off |
+| `dns` | the addresses of the UDP/TCP DNS service, separated by commas; empty when it is off |
+| `dot` | the addresses of the DNS-over-TLS (`dot.listen`) service, separated by commas; empty when it is off |
+| `doh` | `true` when DNS over HTTPS (`doh.enabled`) is active on `/dns-query`, `false` otherwise |
 | `http`, `https` | the address of each one; empty when it is off |
 | `sync` | the address of the synchronization service; empty when it is off |
 | `metrics` | the address of the metrics endpoint; empty when it is off |
@@ -131,7 +134,7 @@ disk fails and the database stops taking changes: see [Storage](storage.md#durab
 | Signal | Effect |
 |---|---|
 | `SIGTERM`, `SIGINT` | stops the server, within 10 seconds |
-| `SIGHUP` | reads the configuration again and applies the log level, the trusted proxies, the certificate and the group secrets |
+| `SIGHUP` | reads the configuration again and applies the log level, the trusted proxies, the certificate, the GeoIP database and the group secrets |
 
 Subscribing to these signals is the first step of `serve`. Before it, in the first moments after the process starts,
 a signal still has its default effect: `SIGHUP`, like `SIGTERM` and `SIGINT`, ends the process at once, killed by the
@@ -229,7 +232,10 @@ key that only moved in the file, such as after a comment added on top, has not c
 such as a new password in the file of `admin.password_file`, is listed by its key, `admin.password`, never with its
 value. `http.trusted_proxies`, `https.cert_file` and `https.key_file` apply at once too, and the certificate is read again
 even when the keys are the same: the log has `the certificate of HTTPS changed`, or the reason why the one in use goes on.
-Turning HTTPS on or off needs a restart. `sync.group_secret` and `sync.group_secret_previous` apply at once too when
+New HTTPS and DoT connections immediately receive the updated certificate while open DoT sessions stay alive. Turning
+HTTPS, DoT (`dot.listen`) or DoH (`doh.enabled`) on or off, or changing `dot.listen`, needs a restart. `geoip.file` also
+applies at once: keeping the same path forces an immediate reload (preserving the previous valid database on error), and
+changing the path swaps in a new watcher cleanly without interrupting queries. `sync.group_secret` and `sync.group_secret_previous` apply at once too when
 synchronization is running, logging a `security` record `sync group secrets reloaded` (with `has_previous`, never any
 secret value), or an `error` record if the current secrets are kept; enabling or disabling synchronization needs a
 restart. If the configuration has become invalid, the server logs why and keeps the one it is running with.
@@ -363,8 +369,10 @@ udns-server status [--config <file>] [--json]
 ```
 
 Queries the running server over `<data_dir>/udns.sock` and prints its local state, software version, readiness,
-synchronization state, group peers, active operational warnings, HTTPS certificate state, backup scheduler status,
-query-log state and debug mode state. Exits with 1 if the server is not running or the local socket cannot be reached.
+synchronization state, group peers, active operational warnings (including `geoip_unavailable` when country views exist
+without a loaded GeoIP database), GeoIP database state (`geoip.configured`, `geoip.loaded`, `geoip.updated_at`), TLS
+certificate state, backup scheduler status, query-log state and debug mode state. Exits with 1 if the server is not
+running or the local socket cannot be reached.
 
 ## server remove
 

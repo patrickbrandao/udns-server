@@ -22,6 +22,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/backup"
 	"github.com/patrickbrandao/udns-server/internal/dns"
+	"github.com/patrickbrandao/udns-server/internal/geoip"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -456,6 +457,25 @@ func (s *server) buildCLIStatus(ctx context.Context) cliStatusResult {
 		}
 	} else {
 		res.Warnings = append(res.Warnings, cliWarning{Code: "backup_disabled", Detail: "Automatic backups are not enabled."})
+	}
+	var gs geoip.Status
+	if s.geoip != nil {
+		gs = s.geoip.Status()
+	}
+	res.GeoIP = cliGeoIPStatus{
+		Configured: gs.Configured,
+		Loaded:     gs.Loaded,
+	}
+	if gs.Loaded && !gs.UpdatedAt.IsZero() {
+		u := gs.UpdatedAt.UTC().Truncate(time.Millisecond)
+		res.GeoIP.UpdatedAt = &u
+	}
+	if s.db != nil && s.db.HasCountryViews() && !gs.Loaded {
+		detail := "Country views are configured, but no GeoIP database is loaded. Country conditions will not match."
+		if gs.Configured && gs.Err != nil {
+			detail = "The configured GeoIP database could not be loaded; country view conditions will not match. The server log has the cause."
+		}
+		res.Warnings = append(res.Warnings, cliWarning{Code: "geoip_unavailable", Detail: detail})
 	}
 	return res
 }

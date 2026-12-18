@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -66,18 +65,6 @@ const (
 // writesCheckInterval is how often the server looks whether the database still takes changes.
 const writesCheckInterval = time.Second
 
-// reloadableKeys are the keys that SIGHUP applies without a restart (specs/008, specs/016).
-// reloadAPI and reloadSync apply the ones that are not of the log, and say when a change needs a
-// restart after all.
-var reloadableKeys = []string{
-	"log.level",
-	"https.cert_file",
-	"https.key_file",
-	"http.trusted_proxies",
-	"sync.group_secret",
-	"sync.group_secret_previous",
-}
-
 func runServe(sys *system, args []string) int {
 	// A reader of the logs that goes away, such as a pipe whose reader ends, must not end
 	// the server: with SIGPIPE ignored, the write fails, the destination counts the
@@ -94,7 +81,7 @@ func runServe(sys *system, args []string) int {
 	fs := newFlagSet("serve", "[--config <file>]",
 		"Start the server in the foreground: open the database, and answer DNS queries and the HTTP API.\n"+
 			"It stops on SIGTERM or SIGINT, within 10 seconds. SIGHUP reloads the log level, the trusted\n"+
-			"proxies, the certificate and the group secrets.")
+			"proxies, the certificate, the GeoIP database and the group secrets.")
 	fs.bounded = true
 	fs.stop = sigs.ctx.Done()
 	path := fs.configFlag()
@@ -136,7 +123,9 @@ type server struct {
 	db             database
 	signer         *dnsserver.Signer
 	empty          bool // the database had nothing at the start
+	geoip          *geoipHolder
 	dnsAddrs       []string
+	dotAddrs       []string
 	responder      *dnsserver.Responder
 	auth           *auth.Manager
 	api            *api.API
@@ -255,14 +244,15 @@ func (s *server) run(ctx context.Context) int {
 		v := currentVersion()
 		s.logger.Info("started", ulog.String("version", v.Version), ulog.String("commit", v.Commit),
 			ulog.String("config", s.cfg.Path), ulog.String("defaults", s.opts.Profile.String()),
-			ulog.String("dns", strings.Join(s.dnsAddrs, ",")), ulog.String("http", s.address("http")),
+			ulog.String("dns", strings.Join(s.dnsAddrs, ",")), ulog.String("dot", strings.Join(s.dotAddrs, ",")),
+			ulog.Bool("doh", s.cfg.DoH.Enabled), ulog.String("http", s.address("http")),
 			ulog.String("https", s.address("https")), ulog.String("sync", s.syncAddr),
 			ulog.String("metrics", s.metricsAddr), ulog.Int64("memory_limit_bytes", memory),
 			ulog.Int("pid", os.Getpid()))
 		if sys.started != nil {
 			sys.started(s.metricsAddr)
 		}
-		sig = s.wait()
+		sig = s.wait(base)
 	}
 	s.logger.Info("stopping", ulog.String("signal", signalName(sig)))
 
@@ -308,7 +298,7 @@ func interrupted(ctx context.Context, err error) bool {
 //
 // A metrics endpoint that stops by itself is reported, and the DNS service goes on: the
 // failure of a service never ends the answers (specs/001, RF-02).
-func (s *server) wait() os.Signal {
+func (s *server) wait(ctx context.Context) os.Signal {
 	writes := time.NewTicker(writesCheckInterval)
 	defer writes.Stop()
 	for {
@@ -335,7 +325,7 @@ func (s *server) wait() os.Signal {
 			if sig, ok := s.stopRequested(); ok {
 				return sig
 			}
-			s.reload(cfg, err)
+			s.reload(ctx, cfg, err)
 		case f := <-s.failures:
 			s.logger.Error("a service stopped; restart the server to have it back", ulog.String("service", f.service),
 				ulog.String("error", s.reason(f.err)))
@@ -400,10 +390,11 @@ func (s *server) stopRequested() (os.Signal, bool) {
 }
 
 // reload applies cfg, a new reading of the configuration on SIGHUP, or reports err,
-// the reason it could not be read. Only the keys of reloadableKeys are applied; a change to
-// any other key is reported as needing a restart. An invalid configuration is reported and
-// the current one is kept.
-func (s *server) reload(cfg *config.Config, err error) {
+// the reason it could not be read. Only the reloadable keys defined in package config
+// (config.IsReloadable) are applied; a change to any other key is reported as needing a
+// restart via config.RestartRequired. An invalid configuration is reported and the
+// current one is kept.
+func (s *server) reload(ctx context.Context, cfg *config.Config, err error) {
 	if err != nil {
 		s.logger.Error("configuration not reloaded; keeping the current one", ulog.String("error", err.Error()))
 		return
@@ -429,69 +420,12 @@ func (s *server) reload(cfg *config.Config, err error) {
 	if !before {
 		reloaded()
 	}
-	keys := append(restartKeys(s.cfg, cfg), s.reloadAPI(cfg)...)
+	s.reloadGeoIP(ctx, cfg)
+	keys := append(config.RestartRequired(s.cfg, cfg), s.reloadAPI(cfg)...)
 	keys = append(keys, s.reloadSync(cfg)...)
 	if len(keys) > 0 {
 		s.logger.Warn("configuration changes need a restart to take effect", ulog.String("settings", strings.Join(keys, ",")))
 	}
-}
-
-// secretKeys returns the value of each secret key, which Entries never shows. A secret
-// is compared with Secret.Equal, so that a change of value alone is found without
-// revealing either value.
-var secretKeys = map[string]func(*config.Config) config.Secret{
-	"sync.group_secret":          func(c *config.Config) config.Secret { return c.Sync.GroupSecret },
-	"sync.group_secret_previous": func(c *config.Config) config.Secret { return c.Sync.GroupSecretPrevious },
-	"admin.password":             func(c *config.Config) config.Secret { return c.Admin.Password },
-	"backup.key":                 func(c *config.Config) config.Secret { return c.Backup.Key },
-	"backup.s3.access_key":       func(c *config.Config) config.Secret { return c.Backup.S3.AccessKey },
-	"backup.s3.secret_key":       func(c *config.Config) config.Secret { return c.Backup.S3.SecretKey },
-}
-
-// restartKeys lists the keys whose value or kind of source differs between the running
-// configuration and a new reading, except the ones SIGHUP applies. A secret is listed
-// by its name when its value changed; the value itself is never revealed. The position
-// of a key in the file is no change: a comment added on top moves every line below.
-func restartKeys(running, next *config.Config) []string {
-	old := map[string]config.Entry{}
-	for _, e := range running.Entries() {
-		old[e.Key] = e
-	}
-	var keys []string
-	for _, e := range next.Entries() {
-		if slices.Contains(reloadableKeys, e.Key) {
-			continue
-		}
-		o := old[e.Key]
-		changed := o.Value != e.Value || sourceKind(o.Source) != sourceKind(e.Source)
-		if secret, ok := secretKeys[e.Key]; ok && !changed {
-			changed = !secret(running).Equal(secret(next))
-		}
-		if changed {
-			keys = append(keys, e.Key)
-		}
-	}
-	return keys
-}
-
-// sourceKind returns the source of a configuration entry without its position:
-// "default", "env <variable>" or "file <file>", from "file <file:line:column>".
-func sourceKind(source string) string {
-	rest, ok := strings.CutPrefix(source, "file ")
-	if !ok {
-		return source
-	}
-	for range 2 { // column, then line
-		i := strings.LastIndexByte(rest, ':')
-		if i < 0 {
-			return source
-		}
-		if _, err := strconv.Atoi(rest[i+1:]); err != nil {
-			return source
-		}
-		rest = rest[:i]
-	}
-	return "file " + rest
 }
 
 // startWatchdog ends the process with exitFailure if the shutdown takes longer than

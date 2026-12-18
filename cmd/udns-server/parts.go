@@ -35,6 +35,14 @@ type part struct {
 // in the opposite sense: what receives requests first, all at the same time, and then the
 // database (stop).
 func (s *server) parts() []part {
+	certPart := part{"cannot start the HTTPS service", "https.listen", s.initCertificate}
+	if s.cfg.HTTPS.Listen == "" && s.cfg.DoT.Listen != "" {
+		certPart = part{"cannot start the DoT service", "dot.listen", s.initCertificate}
+	}
+	dnsPart := part{"cannot start the DNS service", "dns.listen", s.startDNS}
+	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen != "" {
+		dnsPart = part{"cannot start the DoT service", "dot.listen", s.startDNS}
+	}
 	return []part{
 		// Before the others, so that /healthz and /readyz answer while the zones are read.
 		{"cannot start the metrics endpoint", "metrics.listen", s.startMetrics},
@@ -49,9 +57,11 @@ func (s *server) parts() []part {
 		// Daily local retention purge and automatic encrypted backup scheduler.
 		{"cannot start the retention scheduler", "retention", s.startRetention},
 		{"cannot start the backup scheduler", "backup", s.startBackup},
+		// GeoIP database watcher and server TLS certificate before DNS/DoT and HTTP/HTTPS.
+		{"cannot start the GeoIP watcher", "geoip.file", s.startGeoIP},
+		certPart,
 		// After the database, what answers from it.
-		{"cannot start the DNS service", "dns.listen", s.startDNS},
-		{"cannot start the HTTPS service", "https.listen", s.initCertificate},
+		dnsPart,
 		{"cannot start the HTTP service", "http.listen", s.startHTTP},
 		{"cannot start the HTTPS service", "https.listen", s.startHTTPS},
 		{"cannot open the local socket", "data_dir", s.startLocal},
@@ -70,6 +80,7 @@ type listener struct {
 type database interface {
 	dnsserver.ZoneStore
 	dnsserver.UpdateStore
+	dnsserver.ViewSource
 	auth.Store
 	api.Store
 	FirstCopyDone() bool
@@ -78,6 +89,8 @@ type database interface {
 	Warnings() []string
 	Close() error
 }
+
+var _ dnsserver.ViewSource = (*trackedDatabase)(nil)
 
 // openStore opens the database, as store.Open.
 func openStore(ctx context.Context, dir string) (database, error) {
@@ -170,27 +183,39 @@ func (s *server) signZones(ctx context.Context) error {
 	return nil
 }
 
-// startDNS opens the DNS service, over UDP and TCP, unless dns.listen is empty.
+// startDNS opens the DNS service over UDP, TCP and DoT (when configured) and creates the
+// Responder also shared by DoH (RFC 8484). When dns.listen, dot.listen and doh.enabled are
+// all off, nothing is started and DNS metrics remain absent.
 func (s *server) startDNS(ctx context.Context) error {
 	qlEnabled, dbgEnabled := s.initLoggingSwitches(ctx)
-	if s.cfg.DNS.Listen == "" {
+	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" && !s.cfg.DoH.Enabled {
 		return nil
 	}
 	responder := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
-		Source:          answeredZones{s.db, &s.health},
-		Logger:          s.logger,
-		Keys:            tsigKeyLookup{db: s.db, health: &s.health, now: s.sys.now},
-		Update:          dnsserver.NewUpdateHandler(s.db, s.auth, s.logger),
-		Now:             s.sys.now,
-		QueryLogEnabled: qlEnabled,
-		DebugEnabled:    dbgEnabled,
-		ZoneQueryLog:    s.db.ZoneQueryLogActive,
-		OnQueryLog:      s.onQueryLog,
-		OnDebug:         s.onDebugDNS,
+		Source:           answeredZones{s.db, &s.health},
+		Logger:           s.logger,
+		Keys:             tsigKeyLookup{db: s.db, health: &s.health, now: s.sys.now},
+		Update:           dnsserver.NewUpdateHandler(s.db, s.auth, s.logger),
+		GeoIP:            s.geoip,
+		Now:              s.sys.now,
+		QueryLogEnabled:  qlEnabled,
+		DebugEnabled:     dbgEnabled,
+		ZoneQueryLog:     s.db.ZoneQueryLogActive,
+		OnQueryLog:       s.onQueryLog,
+		OnDebug:          s.onDebugDNS,
+		RateLimit:        s.cfg.DNS.RateLimit,
+		RateLimitNetwork: s.cfg.DNS.RateLimitNetwork,
+		RateLimitExempt:  s.cfg.DNS.RateLimitExempt,
 	})
 	s.responder = responder
+	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" {
+		s.registry.Register(metrics.DNSCollector(responder.DoHStats))
+		return nil
+	}
 	l, err := s.sys.listenDNS(ctx, dnsserver.Options{
 		Address:          s.cfg.DNS.Listen,
+		DoTAddress:       s.cfg.DoT.Listen,
+		TLSConfig:        s.dotTLSConfig(),
 		Handler:          responder.Respond,
 		Logger:           s.logger,
 		RateLimit:        s.cfg.DNS.RateLimit,
@@ -203,7 +228,12 @@ func (s *server) startDNS(ctx context.Context) error {
 	for _, a := range l.Addrs() {
 		s.dnsAddrs = append(s.dnsAddrs, a.String())
 	}
-	s.registry.Register(metrics.DNSCollector(l.Stats))
+	for _, a := range l.DoTAddrs() {
+		s.dotAddrs = append(s.dotAddrs, a.String())
+	}
+	s.registry.Register(metrics.DNSCollector(func() dnsserver.Stats {
+		return dnsserver.MergeStats(l.Stats(), responder.DoHStats())
+	}))
 	s.listeners = append(s.listeners, listener{"DNS service", l.Shutdown})
 	return nil
 }

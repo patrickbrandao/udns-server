@@ -20,6 +20,8 @@ import (
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/mcp"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
+	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
+	"github.com/patrickbrandao/udns-server/internal/store"
 	"github.com/patrickbrandao/udns-server/web"
 )
 
@@ -112,6 +114,15 @@ func (z answeredZones) Zones() *dns.Zones {
 	return z.db.Zones()
 }
 
+func (z answeredZones) ServedSnapshot() store.ServedSnapshot {
+	if z.health.Waiting() {
+		return store.ServedSnapshot{}
+	}
+	return z.db.ServedSnapshot()
+}
+
+var _ dnsserver.ViewSource = answeredZones{}
+
 // service is the HTTP or the HTTPS service.
 type service struct {
 	name   string // http or https
@@ -125,11 +136,12 @@ type serviceFailure struct {
 	err     error
 }
 
-// initCertificate prepares the HTTPS certificate provider (PEM files or ACME) before HTTP and
-// HTTPS listeners start so HTTP-01 challenges can be mounted on http.listen and GET /status can
-// report certificate status.
+// initCertificate prepares the shared server TLS certificate provider (PEM files or ACME)
+// whenever https.listen or dot.listen is configured, before DoT, HTTP and HTTPS listeners
+// start so DoT can share the certificate, HTTP-01 challenges can be mounted on http.listen
+// and GET /status can report certificate status (specs/003, specs/018).
 func (s *server) initCertificate(context.Context) error {
-	if s.cfg.HTTPS.Listen == "" {
+	if s.cfg.HTTPS.Listen == "" && s.cfg.DoT.Listen == "" {
 		return nil
 	}
 	if s.cfg.HTTPS.CertFile != "" {
@@ -150,7 +162,7 @@ func (s *server) initCertificate(context.Context) error {
 			AcceptTerms:     s.cfg.HTTPS.ACME.AcceptTerms,
 			DataDir:         s.cfg.DataDir,
 			HTTPPortActive:  s.cfg.HTTP.Listen != "",
-			HTTPSPortActive: true,
+			HTTPSPortActive: s.cfg.HTTPS.Listen != "",
 			Challenge:       s.sys.acmeChallenge,
 			HTTPClient:      s.sys.acmeHTTPClient,
 			Logger:          s.logger,
@@ -165,6 +177,28 @@ func (s *server) initCertificate(context.Context) error {
 		s.certProvider = mgr
 	}
 	return nil
+}
+
+// dotTLSConfig builds the TLS configuration for DNS over TLS (RFC 7858) sharing the server's
+// dynamic certificate provider so live certificate rotations apply to new connections without
+// dropping established DoT sessions (specs/018).
+func (s *server) dotTLSConfig() *tls.Config {
+	if s.certProvider == nil {
+		return nil
+	}
+	getCert := s.certProvider.GetCertificate
+	if s.acme != nil {
+		// Never serve TLS-ALPN-01 challenge certificates on the DoT port.
+		acme := s.acme
+		getCert = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return acme.GetCertificate(nil)
+		}
+	}
+	return &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		NextProtos:     []string{"dot"},
+		GetCertificate: getCert,
+	}
 }
 
 // siteHandler routes /mcp to the MCP server, /api to the HTTP API, and all other paths to the
@@ -192,10 +226,14 @@ func (s *server) startHTTP(ctx context.Context) error {
 	if s.certProvider != nil {
 		certStatus = s.apiCertStatus
 	}
+	var doh api.DoHResponder
+	if s.cfg.DoH.Enabled {
+		doh = s.responder
+	}
 	s.api = api.New(api.Options{
 		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv, Logger: s.logger, Server: s.cfg.Server.Name, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
-		BackupStatus: s.apiBackupStatus, CertStatus: certStatus, OnSwitchChange: s.onSwitchChange,
+		BackupStatus: s.apiBackupStatus, CertStatus: certStatus, GeoIP: s.geoip, DoH: doh, OnSwitchChange: s.onSwitchChange,
 	})
 	s.mcp = mcp.New(mcp.Options{
 		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv, Logger: s.logger,
@@ -209,12 +247,14 @@ func (s *server) startHTTP(ctx context.Context) error {
 	return s.serveAPI(ctx, "http", s.cfg.HTTP.Listen, nil)
 }
 
-// startHTTPS opens the HTTPS service, when there is a certificate or ACME, and then shows the
-// metrics of both services and certificate status.
+// startHTTPS opens the HTTPS service when configured, starts the background certificate
+// watcher or ACME renewal loop whenever a certificate is active (for HTTPS and/or DoT),
+// and registers API and certificate metrics.
 func (s *server) startHTTPS(ctx context.Context) error {
 	if err := s.openHTTPS(ctx); err != nil {
 		return err
 	}
+	s.startCertManager(ctx)
 	s.registry.Register(metrics.APICollector(s.apiStats))
 	if s.certProvider != nil {
 		s.registry.Register(metrics.CertCollector(s.certProvider.Status))
@@ -227,9 +267,13 @@ func (s *server) openHTTPS(ctx context.Context) error {
 		return nil
 	}
 	if s.acme != nil {
-		if err := s.serveAPI(ctx, "https", s.cfg.HTTPS.Listen, s.acme.TLSConfig()); err != nil {
-			return err
-		}
+		return s.serveAPI(ctx, "https", s.cfg.HTTPS.Listen, s.acme.TLSConfig())
+	}
+	return s.serveAPI(ctx, "https", s.cfg.HTTPS.Listen, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: s.certificate.GetCertificate})
+}
+
+func (s *server) startCertManager(ctx context.Context) {
+	if s.acme != nil {
 		acmeCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		done := make(chan struct{})
 		go func() {
@@ -245,14 +289,12 @@ func (s *server) openHTTPS(ctx context.Context) error {
 				return stopCtx.Err()
 			}
 		}})
-		return nil
+		return
 	}
-
+	if s.certificate == nil {
+		return
+	}
 	s.warnExpired()
-	err := s.serveAPI(ctx, "https", s.cfg.HTTPS.Listen, &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: s.certificate.GetCertificate})
-	if err != nil {
-		return err
-	}
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	watchCtx := context.WithoutCancel(ctx)
@@ -269,7 +311,6 @@ func (s *server) openHTTPS(ctx context.Context) error {
 			return stopCtx.Err()
 		}
 	}})
-	return nil
 }
 
 func (s *server) apiCertStatus() api.CertStatus {

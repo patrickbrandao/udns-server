@@ -270,23 +270,8 @@ func TestServeReloadSecrets(t *testing.T) {
 }
 
 // TestRestartKeysSecrets covers the comparison of secrets on SIGHUP: every secret key
-// is compared by value, without revealing it.
+// is compared by value via config.RestartRequired, without revealing it.
 func TestRestartKeysSecrets(t *testing.T) {
-	for _, k := range config.Keys() {
-		if _, ok := secretKeys[k.Key]; ok != k.Secret {
-			t.Errorf("%s: secret %v, in secretKeys %v", k.Key, k.Secret, ok)
-		}
-	}
-	for key := range secretKeys {
-		found := false
-		for _, k := range config.Keys() {
-			found = found || k.Key == key
-		}
-		if !found {
-			t.Errorf("secretKeys has %s, which is not a configuration key", key)
-		}
-	}
-
 	load := func(vars map[string]string) *config.Config {
 		t.Helper()
 		e := newTestEnv(t, vars)
@@ -305,13 +290,13 @@ func TestRestartKeysSecrets(t *testing.T) {
 		}
 	}
 	running := load(secrets(strings.Repeat("a1", 32), "first-password-17"))
-	if keys := restartKeys(running, load(secrets(strings.Repeat("a1", 32), "first-password-17"))); len(keys) != 0 {
+	if keys := config.RestartRequired(running, load(secrets(strings.Repeat("a1", 32), "first-password-17"))); len(keys) != 0 {
 		t.Errorf("same secrets: %v", keys)
 	}
-	if keys := strings.Join(restartKeys(running, load(secrets(strings.Repeat("b2", 32), "first-password-17"))), ","); keys != "backup.key" {
+	if keys := strings.Join(config.RestartRequired(running, load(secrets(strings.Repeat("b2", 32), "first-password-17"))), ","); keys != "backup.key" {
 		t.Errorf("changed backup.key: %q", keys)
 	}
-	if keys := strings.Join(restartKeys(running, load(secrets(strings.Repeat("a1", 32), "second-password-42"))), ","); keys != "admin.password" {
+	if keys := strings.Join(config.RestartRequired(running, load(secrets(strings.Repeat("a1", 32), "second-password-42"))), ","); keys != "admin.password" {
 		t.Errorf("changed admin.password: %q", keys)
 	}
 }
@@ -357,29 +342,14 @@ func TestRestartKeysPosition(t *testing.T) {
 		{"same value from a variable", strings.Replace(base, "dns:\n  listen: \":5353\"\n", "", 1),
 			map[string]string{"UDNS_DNS_LISTEN": ":5353"}, "dns.listen"},
 		{"value changed below a comment", "# new port\n" + strings.Replace(base, ":5353", ":5354", 1), nil, "dns.listen"},
+		{"geoip.file is reloadable", base + "geoip:\n  file: \"/tmp/country.mmdb\"\n", nil, ""},
+		{"doh.enabled requires restart", base + "doh:\n  enabled: true\n", nil, "doh.enabled"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if keys := strings.Join(restartKeys(running, load(tt.content, tt.vars)), ","); keys != tt.want {
+			if keys := strings.Join(config.RestartRequired(running, load(tt.content, tt.vars)), ","); keys != tt.want {
 				t.Errorf("keys %q, want %q", keys, tt.want)
 			}
 		})
-	}
-}
-
-func TestSourceKind(t *testing.T) {
-	for in, want := range map[string]string{
-		"default":                               "default",
-		"env UDNS_DNS_LISTEN":                   "env UDNS_DNS_LISTEN",
-		"file /etc/udns/server/config.yaml:3:9": "file /etc/udns/server/config.yaml",
-		"file config.yaml:12:3":                 "file config.yaml",
-		"file /srv/a:b/config.yaml:1:1":         "file /srv/a:b/config.yaml",
-		"file config.yaml":                      "file config.yaml",
-		"file config.yaml:3":                    "file config.yaml:3",
-		"file config.yaml:x:3":                  "file config.yaml:x:3",
-	} {
-		if got := sourceKind(in); got != want {
-			t.Errorf("sourceKind(%q) = %q, want %q", in, got, want)
-		}
 	}
 }
 

@@ -60,6 +60,12 @@ type cliCertStatus struct {
 	LastError      string     `json:"last_error,omitempty"`
 }
 
+type cliGeoIPStatus struct {
+	Configured bool       `json:"configured"`
+	Loaded     bool       `json:"loaded"`
+	UpdatedAt  *time.Time `json:"updated_at"`
+}
+
 type cliStatusResult struct {
 	Server         string          `json:"server"`
 	ServerID       string          `json:"server_id,omitempty"`
@@ -75,6 +81,7 @@ type cliStatusResult struct {
 	MissingSecrets int             `json:"missing_secrets"`
 	QueryLog       cliSwitchStatus `json:"query_log"`
 	Debug          cliSwitchStatus `json:"debug"`
+	GeoIP          cliGeoIPStatus  `json:"geoip"`
 	Certificate    cliCertStatus   `json:"certificate"`
 	Backup         *backup.Status  `json:"backup,omitempty"`
 	Warnings       []cliWarning    `json:"warnings"`
@@ -149,7 +156,7 @@ type backupRestoreOutput struct {
 // runStatus queries the running server over udns.sock and prints local & synchronization status.
 func runStatus(sys *system, args []string) int {
 	fs := newFlagSet("status", "[--config <file>] [--json]",
-		"Show the local status, readiness, synchronization state, peers, warnings, certificate, backup, query log and debug state of the running server.")
+		"Show the local status, readiness, synchronization state, peers, warnings, GeoIP, certificate, backup, query log and debug state of the running server.")
 	path := fs.configFlag()
 	asJSON := fs.jsonFlag()
 	if code, done := fs.parse(sys, args); done {
@@ -221,6 +228,18 @@ func writeStatusText(w io.Writer, st cliStatusResult) error {
 	}
 	fmt.Fprintf(&b, "Query log: %s\n", formatSwitchText(st.QueryLog.Enabled, st.QueryLog.Until))
 	fmt.Fprintf(&b, "Debug: %s\n", formatSwitchText(st.Debug.Enabled, st.Debug.Until))
+	switch {
+	case !st.GeoIP.Configured:
+		b.WriteString("GeoIP: not configured\n")
+	case st.GeoIP.Loaded:
+		if st.GeoIP.UpdatedAt != nil {
+			fmt.Fprintf(&b, "GeoIP: loaded (updated %s)\n", st.GeoIP.UpdatedAt.UTC().Format(time.RFC3339))
+		} else {
+			b.WriteString("GeoIP: loaded\n")
+		}
+	default:
+		b.WriteString("GeoIP: unavailable\n")
+	}
 	if st.Certificate.Enabled {
 		certState := "ok"
 		if st.Certificate.RenewalFailing {
