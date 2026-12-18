@@ -9,6 +9,8 @@ interface Question {
   lost: string[];
   /** Undefined when what loses it is a navigation, which the router is holding. */
   discard?: () => void;
+  /** Runs right before `blocker.proceed()` when discarding a blocked navigation. */
+  onProceed?: () => void;
   layer: Layer;
 }
 
@@ -58,13 +60,22 @@ export function UnsavedProvider({ children }: { children: ReactNode }) {
       },
     };
   });
-  const blocker = useBlocker(({ nextLocation: { pathname } }) => {
-    const lost = registry
-      .list()
-      .filter((item) => isLost(item, pathname))
-      .map(({ what }) => what);
-    if (lost.length === 0) return false;
-    setQuestion({ lost, layer: "page" });
+  const blocker = useBlocker(({ nextLocation: { pathname, search } }) => {
+    const matched = registry.list().filter((item) => isLost(item, pathname, search));
+    if (matched.length === 0) return false;
+    const lost = matched.map(({ what }) => what);
+    const callbacks = matched.flatMap(({ onDiscard }) => (onDiscard ? [onDiscard] : []));
+    setQuestion({
+      lost,
+      ...(callbacks.length > 0
+        ? {
+            onProceed: () => {
+              for (const fn of callbacks) fn({ pathname, search });
+            },
+          }
+        : {}),
+      layer: "page",
+    });
     return true;
   });
 
@@ -95,8 +106,12 @@ export function UnsavedProvider({ children }: { children: ReactNode }) {
               look="danger"
               onPress={() => {
                 setQuestion(undefined);
-                if (question.discard) question.discard();
-                else blocker.proceed?.();
+                if (question.discard) {
+                  question.discard();
+                } else {
+                  question.onProceed?.();
+                  blocker.proceed?.();
+                }
               }}
             >
               Discard

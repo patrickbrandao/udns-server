@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { ApiError, mayBeDone } from "../../api/client";
 import type { Change, Conflict, EditResult, RRset, RRsetValue } from "../../api/types";
 import { compareNames } from "../../dns/names";
@@ -154,6 +154,8 @@ interface Pending {
   known: ReadonlyMap<string, Known>;
   /** How many saves ended with something saved. */
   saves: number;
+  /** Incremented on every `reset()`: late answers from an earlier view are ignored. */
+  epoch: number;
 }
 
 interface Saved {
@@ -195,16 +197,21 @@ export interface Drafts {
   remove: (...keys: string[]) => void;
   /** Gives up all of them, in the same way. */
   clear: () => void;
+  /** Starts from scratch for another view: forgets pending changes and cached saves. */
+  reset: () => void;
   /** A save is in progress. It ends in `settle` or in `fail`. */
   saving: boolean;
-  start: (sent: Draft[]) => void;
+  /** Starts a save and returns its generation epoch, or null if a save is already running. */
+  start: (sent: Draft[]) => number | null;
+  /** Whether a generation epoch returned by `start` is still active (no `reset` happened since). */
+  isCurrent: (epoch: number) => boolean;
   /**
    * The changes were saved. What became of each set is in `after`. A change that was not sent,
    * because the person made it in the meantime, stays: it now starts from what was saved.
    */
-  settle: (sent: Draft[], after: (draft: Draft) => RRset | null) => void;
+  settle: (sent: Draft[], after: (draft: Draft) => RRset | null, epoch?: number) => void;
   /** The changes were not saved, or nobody knows. */
-  fail: (sent: Draft[], error: unknown) => void;
+  fail: (sent: Draft[], error: unknown, epoch?: number) => void;
   /** Keys of the ones that were sent, and nobody said whether they were saved. */
   unsure: ReadonlySet<string>;
   failure: SaveFailure | undefined;
@@ -224,14 +231,16 @@ const nothing: Pending = {
   saved: new Map(),
   known: new Map(),
   saves: 0,
+  epoch: 0,
 };
 
 /** Without any change, and with what is known of the sets. */
-const emptied = ({ saved, known, saves }: Pending): Pending => ({
+const emptied = ({ saved, known, saves, epoch }: Pending): Pending => ({
   ...nothing,
   saved,
   known,
   saves,
+  epoch,
 });
 
 /** A change that started from a set that was saved in the meantime starts from what was saved. */
@@ -308,7 +317,7 @@ function settle(
     else items.set(key, next);
   }
   const saves = previous.saves + (sent.length > 0 ? 1 : 0);
-  return { items, sending, unsure, saved, known, saves, failure: undefined };
+  return { items, sending, unsure, saved, known, saves, failure: undefined, epoch: previous.epoch };
 }
 
 function fail(previous: Pending, sent: Draft[], error: unknown, at: number): Pending {
@@ -370,6 +379,8 @@ function current(known: Pending["known"], ...args: Parameters<Drafts["current"]>
 /** Changes waiting to be saved together, as one batch. */
 export function useDrafts(): Drafts {
   const [pending, setPending] = useState(nothing);
+  const epochRef = useRef(0);
+  const sendingRef = useRef(false);
   // They never change, for what is drawn again only when something that it uses does.
   const [actions] = useState(() => ({
     put: (...drafts: Draft[]) => {
@@ -381,17 +392,40 @@ export function useDrafts(): Drafts {
     clear: () => {
       setPending(clear);
     },
-    start: (sent: Draft[]) => {
+    reset: () => {
+      epochRef.current += 1;
+      sendingRef.current = false;
+      const epoch = epochRef.current;
+      setPending({ ...nothing, epoch });
+    },
+    start: (sent: Draft[]): number | null => {
+      if (sendingRef.current) return null;
+      sendingRef.current = true;
+      const epoch = epochRef.current;
       const sending = new Map(sent.map((draft) => [draftKey(draft), draft]));
-      setPending((previous) => ({ ...previous, sending }));
+      setPending((previous) => (previous.epoch === epoch ? { ...previous, sending } : previous));
+      return epoch;
     },
-    settle: (sent: Draft[], after: (draft: Draft) => RRset | null) => {
+    isCurrent: (epoch: number) => epochRef.current === epoch,
+    settle: (sent: Draft[], after: (draft: Draft) => RRset | null, epoch?: number) => {
+      if (epoch !== undefined && epochRef.current !== epoch) return;
+      sendingRef.current = false;
       const at = moment();
-      setPending((previous) => settle(previous, sent, after, at));
+      setPending((previous) =>
+        epoch !== undefined && previous.epoch !== epoch
+          ? previous
+          : settle(previous, sent, after, at),
+      );
     },
-    fail: (sent: Draft[], error: unknown) => {
+    fail: (sent: Draft[], error: unknown, epoch?: number) => {
+      if (epoch !== undefined && epochRef.current !== epoch) return;
+      sendingRef.current = false;
       const at = moment();
-      setPending((previous) => fail(previous, sent, error, at));
+      setPending((previous) =>
+        epoch !== undefined && previous.epoch !== epoch
+          ? previous
+          : fail(previous, sent, error, at),
+      );
     },
   }));
   return useMemo(() => {

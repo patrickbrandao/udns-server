@@ -248,4 +248,59 @@ describe("a list that was read before a save", () => {
     const { shown } = saved();
     expect(shown(list, moment())).toEqual(["a 300", "b 300", "c 300", "d 300"]);
   });
+
+  it("ignores late settle and fail answers after reset increments the epoch", () => {
+    const before = moment();
+    const { result } = renderHook(() => useDrafts());
+    const draft: Draft = {
+      name: untrusted("leaked"),
+      type: "A",
+      base: null,
+      value: value(300, "192.0.2.200"),
+    };
+    act(() => {
+      result.current.put(draft);
+    });
+    let firstEpoch: number | null = null;
+    let duplicateEpoch: number | null = null;
+    act(() => {
+      firstEpoch = result.current.start([draft]);
+      duplicateEpoch = result.current.start([draft]);
+    });
+    expect(firstEpoch).toBe(0);
+    expect(duplicateEpoch).toBeNull();
+    expect(result.current.saving).toBe(true);
+    expect(result.current.isCurrent(0)).toBe(true);
+
+    act(() => {
+      result.current.reset();
+    });
+    expect(result.current.saving).toBe(false);
+    expect(result.current.list).toEqual([]);
+    expect(result.current.isCurrent(0)).toBe(false);
+
+    // Late settle and fail from epoch 0 are completely ignored.
+    act(() => {
+      result.current.settle([draft], () => set("leaked", 300), 0);
+      result.current.fail([draft], new Error("late failure"), 0);
+    });
+    expect(result.current.saves).toBe(0);
+    expect(result.current.failure).toBeUndefined();
+    expect(result.current.current(list, before, () => true, true)).toEqual(list);
+
+    // A new save in the new epoch works normally.
+    const nextDraft: Draft = {
+      name: untrusted("fresh"),
+      type: "A",
+      base: null,
+      value: value(300, "192.0.2.201"),
+    };
+    let nextEpoch: number | null = null;
+    act(() => {
+      result.current.put(nextDraft);
+      nextEpoch = result.current.start([nextDraft]);
+    });
+    expect(nextEpoch).toBe(1);
+    expect(result.current.isCurrent(1)).toBe(true);
+  });
 });

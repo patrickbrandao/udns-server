@@ -64,6 +64,26 @@ const operations: Record<string, () => Promise<() => Promise<unknown>>> = {
       }),
     ),
   rrsets: () => Promise.resolve(() => api.rrsets(zone, {}, null, signal)),
+  listViews: () => Promise.resolve(() => api.listViews(zone, signal)),
+  getView: () => Promise.resolve(() => api.getView(zone, "internal", signal)),
+  createView: () =>
+    Promise.resolve(() =>
+      api.createView(zone, {
+        name: "br",
+        priority: 20,
+        networks: ["198.51.100.0/24"],
+        countries: ["BR"],
+      }),
+    ),
+  updateView: async () => {
+    const view = await api.getView(zone, "internal", signal);
+    return () =>
+      api.updateView(zone, view, {
+        priority: 15,
+        networks: ["192.0.2.0/24"],
+        countries: ["US"],
+      });
+  },
   planBatch: async () => {
     const { version } = await www();
     const change = { op: "put", name: "www", type: "AAAA", version } as const;
@@ -145,6 +165,10 @@ const silent: Record<string, () => Promise<() => Promise<unknown>>> = {
   deleteZone: async () => {
     const read = await api.zone(zone, signal);
     return () => api.deleteZone(read);
+  },
+  deleteView: async () => {
+    const view = await api.getView(zone, "internal", signal);
+    return () => api.deleteView(zone, view);
   },
   deleteTsigKey: async () => {
     const key = first(await api.tsigKeys(zone, null, signal));

@@ -1,6 +1,11 @@
 import { createContext, use, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { useLocation } from "react-router";
 
+export interface UnsavedTarget {
+  pathname: string;
+  search: string;
+}
+
 /** Something typed that was not saved. */
 export interface Unsaved {
   /** What would be lost, in words: "2 changes to example.net". */
@@ -9,6 +14,10 @@ export interface Unsaved {
   page: string;
   /** It is kept for a whole part of the interface: going to any page at or below it loses nothing. */
   keptBelow?: string | undefined;
+  /** Extra check on the destination address when `keptBelow`/`page` alone would keep it. */
+  losesOn?: ((next: UnsavedTarget) => boolean) | undefined;
+  /** Runs right before proceeding with a blocked navigation that discards this item. */
+  onDiscard?: ((next: UnsavedTarget) => void) | undefined;
 }
 
 export interface UnsavedRegistry {
@@ -42,9 +51,22 @@ function warnBeforeUnload(event: BeforeUnloadEvent) {
 }
 
 /** Whether going to the address loses what was typed. */
-export function isLost({ page, keptBelow }: Unsaved, pathname: string): boolean {
-  if (keptBelow === undefined) return pathname !== page;
-  return pathname !== keptBelow && !pathname.startsWith(`${keptBelow}/`);
+export function isLost(
+  { page, keptBelow, losesOn }: Unsaved,
+  pathname: string,
+  search = "",
+): boolean {
+  if (keptBelow === undefined) {
+    if (pathname !== page) return true;
+  } else if (pathname !== keptBelow && !pathname.startsWith(`${keptBelow}/`)) {
+    return true;
+  }
+  return losesOn?.({ pathname, search }) ?? false;
+}
+
+export interface UnsavedOptions {
+  losesOn?: ((next: UnsavedTarget) => boolean) | undefined;
+  onDiscard?: ((next: UnsavedTarget) => void) | undefined;
 }
 
 /**
@@ -55,6 +77,7 @@ export function isLost({ page, keptBelow }: Unsaved, pathname: string): boolean 
 export function useUnsaved(
   what: string | undefined,
   keptBelow?: string,
+  options?: UnsavedOptions,
 ): {
   /** Runs what loses it, after asking when there is something to lose. */
   guard: (discard: () => void) => void;
@@ -62,16 +85,18 @@ export function useUnsaved(
 } {
   const { add, ask, forget } = useUnsavedRegistry();
   const { pathname } = useLocation();
+  const losesOn = options?.losesOn;
+  const onDiscard = options?.onDiscard;
   // Before anything else that the same change of the page causes, as a redirection.
   useLayoutEffect(() => {
     if (what === undefined) return;
-    const remove = add({ what, page: pathname, keptBelow });
+    const remove = add({ what, page: pathname, keptBelow, losesOn, onDiscard });
     window.addEventListener("beforeunload", warnBeforeUnload);
     return () => {
       remove();
       window.removeEventListener("beforeunload", warnBeforeUnload);
     };
-  }, [add, what, pathname, keptBelow]);
+  }, [add, what, pathname, keptBelow, losesOn, onDiscard]);
   return {
     guard: (discard) => {
       if (what === undefined) discard();

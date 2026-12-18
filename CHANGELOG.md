@@ -7,6 +7,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ### Added
 
+- Web interface support for named zone views (`/zones/:zone/views` CRUD with priority/ASCII ordering, read-only viewer
+  mode, GeoIP unavailable warning, `?view=` selector and unsaved-change protection in `Records`, and documentation in
+  `docs/web-interface.md`).
 - HTTP API for named zone views (`/api/v1/zones/{zone}/views`, `/api/v1/zones/{zone}/views/{view}`, optional `?view=`
   query parameter on RRset and batch routes, `status.geoip` and administrator-only `geoip_unavailable` warning in
   `GET /api/v1/status`), RFC 8484 DNS-over-HTTPS endpoint (`/dns-query` `GET` and `POST` with transport security and

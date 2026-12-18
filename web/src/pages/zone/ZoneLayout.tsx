@@ -1,5 +1,5 @@
-import { useEffect, useEffectEvent, useRef } from "react";
-import { Link, Outlet, useParams } from "react-router";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { Link, Outlet, useLocation, useParams } from "react-router";
 import { api, ApiError } from "../../api/client";
 import { isProblem } from "../../api/problem";
 import { useResource } from "../../hooks/useResource";
@@ -22,6 +22,7 @@ import { DraftList } from "./ReviewDialog";
 
 const sections = [
   { path: "", label: "Records", access: "zone-viewer" },
+  { path: "views", label: "Views", access: "zone-viewer" },
   { path: "dnssec", label: "DNSSEC", access: "zone-viewer" },
   { path: "history", label: "History", access: "zone-viewer" },
   { path: "tsig-keys", label: "TSIG keys", access: "zone-editor" },
@@ -35,9 +36,14 @@ export function ZoneLayout() {
   return <ZoneFrame key={zone} name={zone} />;
 }
 
+function viewOf(search: string): string {
+  return (new URLSearchParams(search).get("view") ?? "").trim();
+}
+
 function ZoneFrame({ name }: { name: string }) {
   const { access, path } = usePageHandle();
   const { refusals } = useSession();
+  const location = useLocation();
   // A 403 of reading the zone itself caused this increment of `refusals`: do not reload the zone
   // without end. Any other failure (such as 503) must not block later reloads.
   const ownRefusal = useRef(false);
@@ -50,17 +56,45 @@ function ZoneFrame({ name }: { name: string }) {
     }),
   );
   const drafts = useDrafts();
+  const { reset } = drafts;
+  const [draftView, setDraftView] = useState(() => viewOf(location.search));
   const pending = drafts.list.length;
   // What was undone too late also waits for another save.
   const unsaved = pending + drafts.undone;
+  const hasUnsaved = unsaved > 0 || drafts.saving;
   const base = zonePath(name);
   const section = sections.find((s) => s.path === path) ?? sections[0];
+  const syncView = useCallback(
+    (next: string) => {
+      if (draftView === next) return;
+      reset();
+      setDraftView(next);
+    },
+    [draftView, reset],
+  );
 
+  const losesOn = useCallback(
+    ({ pathname, search }: { pathname: string; search: string }) =>
+      pathname === base && viewOf(search) !== draftView,
+    [base, draftView],
+  );
+  const onDiscard = useCallback(
+    ({ pathname, search }: { pathname: string; search: string }) => {
+      reset();
+      setDraftView(pathname === base ? viewOf(search) : "");
+    },
+    [base, reset],
+  );
+
+  const viewSuffix = draftView === "" ? "" : ` (view ${plain(draftView)})`;
   const { guard } = useUnsaved(
-    unsaved === 0
+    !hasUnsaved
       ? undefined
-      : `${unsaved === 1 ? "1 change" : `${String(unsaved)} changes`} to ${plain(name)}`,
+      : unsaved === 0
+        ? `Changes being saved to ${plain(name)}${viewSuffix}`
+        : `${unsaved === 1 ? "1 change" : `${String(unsaved)} changes`} to ${plain(name)}${viewSuffix}`,
     base,
+    { losesOn, onDiscard },
   );
 
   const known = useRef(refusals);
@@ -120,7 +154,11 @@ function ZoneFrame({ name }: { name: string }) {
       <NotFoundPage lost={lost}>
         {pending > 0 && (
           <p>
-            Your pending changes to this zone are still <Link to={base}>in its records</Link>.
+            Your pending changes to this zone are still{" "}
+            <Link to={draftView === "" ? base : `${base}?view=${encodeURIComponent(draftView)}`}>
+              in its records
+            </Link>
+            .
           </p>
         )}
       </NotFoundPage>
@@ -146,7 +184,11 @@ function ZoneFrame({ name }: { name: string }) {
           {visible.map((s) => (
             <li key={s.path}>
               <Link
-                to={zonePath(name, s.path)}
+                to={
+                  s.path === "" && hasUnsaved && draftView !== ""
+                    ? `${base}?view=${encodeURIComponent(draftView)}`
+                    : zonePath(name, s.path)
+                }
                 className="tab"
                 aria-current={s === section ? "page" : undefined}
               >
@@ -225,6 +267,8 @@ function ZoneFrame({ name }: { name: string }) {
                   replace: resource.replace,
                   drop: resource.drop,
                   drafts,
+                  draftView,
+                  syncView,
                   discardDrafts: () => {
                     guard(drafts.clear);
                   },

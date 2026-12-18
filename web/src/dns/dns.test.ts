@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isClassless, parseBlock, parseIPv4, parseIPv6, reverseZones } from "./ip";
+import { canonicalCidr, isClassless, parseBlock, parseIPv4, parseIPv6, reverseZones } from "./ip";
 import { absolute, compareNames, displayName, nameError, relative } from "./names";
 import {
   checkValues,
@@ -111,6 +111,27 @@ describe("addresses", () => {
       expect(typeof parseBlock(text)).toBe("string");
     },
   );
+
+  it.each([
+    ["192.0.2.5/24", "192.0.2.0/24"],
+    ["0.0.0.0/0", "0.0.0.0/0"],
+    ["2001:0db8::1/32", "2001:db8::/32"],
+    ["2001:db8:1:2:3:4:5:6/128", "2001:db8:1:2:3:4:5:6/128"],
+    ["::/0", "::/0"],
+  ])("canonicalizes CIDR %s to %s", (input, expected) => {
+    expect(canonicalCidr(input)).toBe(expected);
+  });
+
+  it.each([
+    "192.0.2.1",
+    "192.0.2.0/33",
+    "192.0.2.0/01",
+    "2001:db8::/129",
+    "bad/24",
+    "192.0.2.0/24/8",
+  ])("refuses invalid CIDR %s", (input) => {
+    expect(canonicalCidr(input)).toBeUndefined();
+  });
 });
 
 describe("records", () => {
