@@ -5,6 +5,37 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-18
+
+Post-F7 Audit Cycle (`D-0052`) Round 4 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps and 21/21 fuzz targets passed, 7,176 fuzz corpus inputs).
+
+### Fixed
+
+- **DoH concurrency, rate-limiting & TSIG security log protection (`internal/api/`, `internal/server/`):**
+  - Added a `64`-slot DoH concurrency/buffer semaphore (`<= 8 MiB` in-flight wire budget) in `internal/api/doh.go`
+    before reading request bodies, returning `503 Service Unavailable` with `Retry-After: 1` when saturated.
+  - Pre-checked `dohLimiter` in `Responder.RespondDoH` before `respondContext` (`Unpack`, HMAC-SHA-512, DNSSEC,
+    query/debug log), bounded concurrent DoH `OpcodeUpdate` executions (`4` workers / `64` queue returning
+    `SERVFAIL` on saturation), and added a `64`-burst / `16/s` token-bucket rate limiter to `logTSIGFailure`.
+- **Backup restoration, S3, sync & logging robustness (`internal/backup/`, `internal/sync/`, `internal/log/`):**
+  - Grouped `commitExistingZoneDiff` by `(view, ownerName)` (preserving cross-view `CNAME` inheritance exclusivity)
+    and split large diffs into `OpDelete`-then-`OpPut` chunks so `backup restore --zone` never fails with
+    `store.ErrBatchSize` on `> 1 MiB` multi-view owners.
+  - Fixed a real map data race in `peerConn.handleHave` (`internal/sync/peer.go:514`) by cloning `parsed` into
+    `c.peerHave` before passing `parsed` to `engine.recordPeerHave`.
+  - Re-checked `targetHasStoreData` after acquiring the directory lock in `RestoreNewGroup`, rejected `master.key`
+    files `> 1 MiB` in `copyExistingFile`, capped initial `decodeChunks` slice pre-allocation to `min(count, 1024)`,
+    enforced `16 MiB` response truncation detection and a `100,000`-object cap in `ListObjectsV2`, cleaned
+    `incompatAddrs` via `addrToPeer` on peer removal without recording arbitrary `peerIDStr`, and added
+    context-aware `ReadQueryLogContext`.
+- **TSIG cache resilience, ACME validation, CLI & docs (`cmd/udns-server/`, `internal/config/`, `internal/auth/`, `internal/api/`, `docs/`, `deploy/`):**
+  - Preserved the previous in-memory TSIG snapshot on transient `l.db.Private` errors in `tsigKeyLookup.Refresh`
+    with timed retry in `watch`, required `https://` for `https.acme.directory` in `config check`, aligned
+    `localReadyz` with `BodyWritesStopped`, rejected malformed token IDs before SHA-256 hashing in `Manager.Token`,
+    cloned slices in `SetTrustedProxies`, tracked switch versions in `checkSwitchExpiry`, and aligned documentation
+    and deploy examples to `0.3.4`.
+
 ## [0.3.3] - 2026-12-18
 
 Post-F7 Audit Cycle (`D-0052`) Round 3 hardening and conformance release — verified end-to-end with idle-host
