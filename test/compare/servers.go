@@ -311,13 +311,18 @@ type fixedZones struct{ zones *dns.Zones }
 
 func (f fixedZones) Zones() *dns.Zones { return f.zones }
 
-// problems keeps what our server logs: anything is a defect here.
+// problems keeps what our server logs: anything outside security events is a defect here.
+// Security events (log.TypeSecurity) are ignored because the comparison suite intentionally
+// sends unauthenticated requests such as unsigned DNS UPDATE queries.
 type problems struct {
 	mu    sync.Mutex
 	lines []string
 }
 
-func (p *problems) Log(_ log.Type, level log.Level, msg string, fields ...log.Field) {
+func (p *problems) Log(t log.Type, level log.Level, msg string, fields ...log.Field) {
+	if t == log.TypeSecurity {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	line := level.String() + " " + msg

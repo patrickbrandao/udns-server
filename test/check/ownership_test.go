@@ -172,10 +172,76 @@ func (r ownershipRules) ownerOf(rel string) string {
 	return ""
 }
 
-// listRepoFiles returns tracked files via git ls-files when a usable Git repository is present,
-// falling back to a repository directory walk (e.g. inside a Docker container mounting a linked worktree).
+// findOverlaps detects overlapping directory prefixes (including nested prefixes such as
+// "a/" and "a/b/"), duplicate exact files, and exact files nested under another role's
+// directory prefix across distinct roles.
+func (r ownershipRules) findOverlaps() []string {
+	roles := make([]string, 0, len(r.rolePrefixes)+len(r.roleFiles))
+	seen := map[string]bool{}
+	for role := range r.rolePrefixes {
+		if !seen[role] {
+			seen[role] = true
+			roles = append(roles, role)
+		}
+	}
+	for role := range r.roleFiles {
+		if !seen[role] {
+			seen[role] = true
+			roles = append(roles, role)
+		}
+	}
+	slices.Sort(roles)
+
+	normPrefix := func(p string) string {
+		p = filepath.ToSlash(p)
+		if p != "" && !strings.HasSuffix(p, "/") {
+			p += "/"
+		}
+		return p
+	}
+
+	var overlaps []string
+	for i := range len(roles) {
+		for j := i + 1; j < len(roles); j++ {
+			roleA, roleB := roles[i], roles[j]
+			for _, pa := range r.rolePrefixes[roleA] {
+				na := normPrefix(pa)
+				for _, pb := range r.rolePrefixes[roleB] {
+					nb := normPrefix(pb)
+					if na == nb || strings.HasPrefix(na, nb) || strings.HasPrefix(nb, na) {
+						overlaps = append(overlaps, fmt.Sprintf("prefix %q (%s) overlaps %q (%s)", na, roleA, nb, roleB))
+					}
+				}
+				for _, fb := range r.roleFiles[roleB] {
+					if strings.HasPrefix(filepath.ToSlash(fb), na) {
+						overlaps = append(overlaps, fmt.Sprintf("prefix %q (%s) overlaps file %q (%s)", na, roleA, fb, roleB))
+					}
+				}
+			}
+			for _, fa := range r.roleFiles[roleA] {
+				faSlash := filepath.ToSlash(fa)
+				for _, pb := range r.rolePrefixes[roleB] {
+					nb := normPrefix(pb)
+					if strings.HasPrefix(faSlash, nb) {
+						overlaps = append(overlaps, fmt.Sprintf("file %q (%s) overlaps prefix %q (%s)", fa, roleA, nb, roleB))
+					}
+				}
+				for _, fb := range r.roleFiles[roleB] {
+					if faSlash == filepath.ToSlash(fb) {
+						overlaps = append(overlaps, fmt.Sprintf("file %q claimed by both %q and %q", fa, roleA, roleB))
+					}
+				}
+			}
+		}
+	}
+	return overlaps
+}
+
+// listRepoFiles returns tracked and untracked non-ignored files via git ls-files when a usable Git
+// repository is present, falling back to a repository directory walk (e.g. inside a Docker container
+// mounting a linked worktree).
 func listRepoFiles(ctx context.Context, root string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", root, "ls-files", "-z") //nolint:gosec // G204: fixed git ls-files command on repository root
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard") //nolint:gosec // G204: fixed git ls-files command on repository root
 	if out, err := cmd.Output(); err == nil && len(out) > 0 {
 		parts := bytes.Split(out, []byte{0})
 		files := make([]string, 0, len(parts))
@@ -254,22 +320,10 @@ func TestFileOwnership(t *testing.T) {
 		t.Fatalf("ownerOf(internal/geoip/reader.go) = %q, want role:dados", got)
 	}
 
-	// Verify no two distinct roles claim the same directory prefix or exact file.
-	claimedPrefix := map[string]string{}
-	claimedFile := map[string]string{}
-	for _, role := range []string{"dns", "dados", "api", "web", "revisor"} {
-		for _, pref := range rules.rolePrefixes[role] {
-			if prev, dup := claimedPrefix[pref]; dup {
-				t.Errorf("prefix %q claimed by both %q and %q in specs/002", pref, prev, role)
-			}
-			claimedPrefix[pref] = role
-		}
-		for _, f := range rules.roleFiles[role] {
-			if prev, dup := claimedFile[f]; dup {
-				t.Errorf("file %q claimed by both %q and %q in specs/002", f, prev, role)
-			}
-			claimedFile[f] = role
-		}
+	// Verify no two distinct roles claim overlapping directory prefixes (including nested prefixes)
+	// or conflicting exact files.
+	for _, overlap := range rules.findOverlaps() {
+		t.Errorf("ownership overlap in specs/002: %s", overlap)
 	}
 
 	files, err := listRepoFiles(t.Context(), root)
@@ -337,5 +391,127 @@ func TestOwnershipMatcherRejectsOrphans(t *testing.T) {
 		if got := rules.ownerOf(path); got != want {
 			t.Errorf("ownerOf(%q) = %q, want %q", path, got, want)
 		}
+	}
+
+	// Verify overlap detection catches nested prefixes, duplicate prefixes/files, and files inside another role's prefix.
+	overlapCases := []struct {
+		name        string
+		rules       ownershipRules
+		wantOverlap bool
+	}{
+		{
+			name: "nested prefix parent vs child",
+			rules: ownershipRules{
+				rolePrefixes: map[string][]string{
+					"api": {"a/"},
+					"dns": {"a/b/"},
+				},
+			},
+			wantOverlap: true,
+		},
+		{
+			name: "nested prefix child vs parent",
+			rules: ownershipRules{
+				rolePrefixes: map[string][]string{
+					"api": {"a/b/"},
+					"dns": {"a/"},
+				},
+			},
+			wantOverlap: true,
+		},
+		{
+			name: "identical prefix",
+			rules: ownershipRules{
+				rolePrefixes: map[string][]string{
+					"api": {"a/"},
+					"dns": {"a/"},
+				},
+			},
+			wantOverlap: true,
+		},
+		{
+			name: "file inside another role prefix",
+			rules: ownershipRules{
+				rolePrefixes: map[string][]string{"api": {"a/"}},
+				roleFiles:    map[string][]string{"dns": {"a/file.go"}},
+			},
+			wantOverlap: true,
+		},
+		{
+			name: "duplicate exact file",
+			rules: ownershipRules{
+				roleFiles: map[string][]string{
+					"api": {"Makefile"},
+					"dns": {"Makefile"},
+				},
+			},
+			wantOverlap: true,
+		},
+		{
+			name: "sibling prefixes do not overlap",
+			rules: ownershipRules{
+				rolePrefixes: map[string][]string{
+					"api": {"a/"},
+					"dns": {"ab/"},
+				},
+			},
+			wantOverlap: false,
+		},
+	}
+	for _, tc := range overlapCases {
+		overlaps := tc.rules.findOverlaps()
+		if tc.wantOverlap && len(overlaps) == 0 {
+			t.Errorf("%s: expected overlap to be detected, got none", tc.name)
+		}
+		if !tc.wantOverlap && len(overlaps) > 0 {
+			t.Errorf("%s: unexpected overlap(s): %v", tc.name, overlaps)
+		}
+	}
+}
+
+func TestListRepoFilesIncludesUntrackedNonIgnored(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...) //nolint:gosec // G204: fixed git command on temp dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	runGit("init", "-q")
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	write(".gitignore", "ignored.txt\nignored-dir/\n")
+	write("tracked.txt", "tracked\n")
+	write("untracked.txt", "untracked\n")
+	write("ignored.txt", "ignored\n")
+	write("ignored-dir/file.txt", "ignored\n")
+	runGit("add", ".gitignore", "tracked.txt")
+
+	files, err := listRepoFiles(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("listRepoFiles: %v", err)
+	}
+	if !slices.Contains(files, "tracked.txt") {
+		t.Errorf("expected tracked.txt in %v", files)
+	}
+	if !slices.Contains(files, "untracked.txt") {
+		t.Errorf("expected untracked.txt (untracked non-ignored) in %v", files)
+	}
+	if slices.Contains(files, "ignored.txt") || slices.Contains(files, "ignored-dir/file.txt") {
+		t.Errorf("expected ignored files to be excluded, got %v", files)
 	}
 }

@@ -48,7 +48,7 @@ func setupDotDoh(ctx context.Context, baseURL, dnsAddr, caFile, bootPass, permPa
 		"nameservers": []string{"ns1." + dotDohZone + ".", "ns2." + dotDohZone + "."},
 	})
 	if err != nil || code != http.StatusCreated {
-		return fmt.Errorf("create zone %s: status=%d err=%w body=%s", dotDohZone, code, err, raw)
+		return fmtOptionalErr(fmt.Sprintf("create zone %s: status=%d body=%s", dotDohZone, code, raw), err)
 	}
 
 	// Default records.
@@ -68,12 +68,12 @@ func setupDotDoh(ctx context.Context, baseURL, dnsAddr, caFile, bootPass, permPa
 	// Enable DNSSEC NSEC3.
 	code, raw, hdr, err := cli.doJSON(ctx, http.MethodGet, baseURL+"/api/v1/zones/"+dotDohZone+"/dnssec", cookie, nil, nil)
 	if err != nil || code != http.StatusOK {
-		return fmt.Errorf("GET dnssec: status=%d err=%w body=%s", code, err, raw)
+		return fmtOptionalErr(fmt.Sprintf("GET dnssec: status=%d body=%s", code, raw), err)
 	}
 	code, raw, _, err = cli.doJSON(ctx, http.MethodPost, baseURL+"/api/v1/zones/"+dotDohZone+"/dnssec/enable", cookie,
 		map[string]string{"If-Match": hdr.Get("ETag")}, map[string]any{})
 	if err != nil || code != http.StatusOK {
-		return fmt.Errorf("enable dnssec: status=%d err=%w body=%s", code, err, raw)
+		return fmtOptionalErr(fmt.Sprintf("enable dnssec: status=%d body=%s", code, raw), err)
 	}
 
 	// Create 2 named views: net-corp (CIDR) and geo-br (MMDB country).
@@ -87,7 +87,7 @@ func setupDotDoh(ctx context.Context, baseURL, dnsAddr, caFile, bootPass, permPa
 	} {
 		code, raw, _, err := cli.doJSON(ctx, http.MethodPost, baseURL+"/api/v1/zones/"+dotDohZone+"/views", cookie, nil, v.payload)
 		if err != nil || code != http.StatusCreated {
-			return fmt.Errorf("create view %s: status=%d err=%w body=%s", v.name, code, err, raw)
+			return fmtOptionalErr(fmt.Sprintf("create view %s: status=%d body=%s", v.name, code, raw), err)
 		}
 		if err := putRRset(ctx, cli, baseURL, cookie, dotDohZone, v.name, "www", "A", []string{v.wwwIP}); err != nil {
 			return err
@@ -97,7 +97,7 @@ func setupDotDoh(ctx context.Context, baseURL, dnsAddr, caFile, bootPass, permPa
 	// Enable global query logging so query.log records transport and view.
 	code, raw, _, err = cli.doJSON(ctx, http.MethodGet, baseURL+"/api/v1/query-log", cookie, nil, nil)
 	if err != nil || code != http.StatusOK {
-		return fmt.Errorf("GET query-log: status=%d err=%w body=%s", code, err, raw)
+		return fmtOptionalErr(fmt.Sprintf("GET query-log: status=%d body=%s", code, raw), err)
 	}
 	var ql struct {
 		Version string `json:"version"`
@@ -109,7 +109,7 @@ func setupDotDoh(ctx context.Context, baseURL, dnsAddr, caFile, bootPass, permPa
 		map[string]string{"If-Match": `"` + ql.Version + `"`},
 		map[string]any{"enabled": true, "hours": 1})
 	if err != nil || code != http.StatusOK {
-		return fmt.Errorf("enable query-log: status=%d err=%w body=%s", code, err, raw)
+		return fmtOptionalErr(fmt.Sprintf("enable query-log: status=%d body=%s", code, raw), err)
 	}
 
 	// Wait for DNSSEC signatures to become live.
@@ -129,7 +129,7 @@ func putRRset(ctx context.Context, cli *apiClient, baseURL, cookie, zone, view, 
 		map[string]string{"If-None-Match": "*"},
 		map[string]any{"ttl": 300, "records": values})
 	if err != nil || (code != http.StatusCreated && code != http.StatusOK) {
-		return fmt.Errorf("put %s: status=%d err=%w body=%s", u, code, err, raw)
+		return fmtOptionalErr(fmt.Sprintf("put %s: status=%d body=%s", u, code, raw), err)
 	}
 	return nil
 }
@@ -157,7 +157,7 @@ func waitSignedUDP(ctx context.Context, dnsAddr, qname, wantIP string, timeout t
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	return fmt.Errorf("waitSignedUDP(%s): %w", qname, lastErr)
+	return fmtOptionalErr(fmt.Sprintf("waitSignedUDP(%s)", qname), lastErr)
 }
 
 type clientCheckOptions struct {
@@ -294,7 +294,7 @@ func checkClients(ctx context.Context, opts clientCheckOptions, out io.Writer) e
 				"X-Forwarded-For": spoofIP,
 			})
 			if err != nil || status != http.StatusOK {
-				return fmt.Errorf("direct forged XFF %s %s: status=%d err=%w", method, spoofIP, status, err)
+				return fmtOptionalErr(fmt.Sprintf("direct forged XFF %s %s: status=%d", method, spoofIP, status), err)
 			}
 			vals, _ := extractAnswerValues(&msg, dns.TypeA)
 			if !slices.Equal(vals, []string{dotDohDefaultIP}) {
@@ -369,7 +369,7 @@ func runCertRotation(ctx context.Context, dotAddr, dohURL, tlsHost, caFile, read
 	for i := range 5 {
 		rep, err := sendFramedDNS(dotConn, qWire, 5*time.Second)
 		if err != nil || rep.Header.RCode != dns.RCodeNoError {
-			return fmt.Errorf("pre-rotation DoT query #%d: rcode=%s err=%w", i, rep.Header.RCode, err)
+			return fmtOptionalErr(fmt.Sprintf("pre-rotation DoT query #%d: rcode=%s", i, rep.Header.RCode), err)
 		}
 	}
 
@@ -409,7 +409,7 @@ func runCertRotation(ctx context.Context, dotAddr, dohURL, tlsHost, caFile, read
 		})
 		status, msg, _, err := exchangeDoH(traceCtx, keepAliveClient, dohURL, method, qWire, nil)
 		if err != nil || status != http.StatusOK || msg.Header.RCode != dns.RCodeNoError {
-			return fmt.Errorf("pre-rotation DoH #%d: status=%d rcode=%s err=%w", i, status, msg.Header.RCode, err)
+			return fmtOptionalErr(fmt.Sprintf("pre-rotation DoH #%d: status=%d rcode=%s", i, status, msg.Header.RCode), err)
 		}
 		if i > 0 && !reused {
 			return fmt.Errorf("pre-rotation DoH #%d did not reuse keep-alive connection", i)
@@ -446,7 +446,7 @@ func runCertRotation(ctx context.Context, dotAddr, dohURL, tlsHost, caFile, read
 	for i := range 10 {
 		rep, err := sendFramedDNS(dotConn, qWire, 5*time.Second)
 		if err != nil || rep.Header.RCode != dns.RCodeNoError {
-			return fmt.Errorf("post-rotation existing DoT query #%d failed (connection dropped!): rcode=%s err=%w", i, rep.Header.RCode, err)
+			return fmtOptionalErr(fmt.Sprintf("post-rotation existing DoT query #%d failed (connection dropped!): rcode=%s", i, rep.Header.RCode), err)
 		}
 		vals, _ := extractAnswerValues(&rep, dns.TypeA)
 		if !slices.Equal(vals, []string{dotDohDefaultIP}) {
@@ -475,7 +475,7 @@ func runCertRotation(ctx context.Context, dotAddr, dohURL, tlsHost, caFile, read
 		})
 		status, msg, _, err := exchangeDoH(traceCtx, keepAliveClient, dohURL, method, qWire, nil)
 		if err != nil || status != http.StatusOK || msg.Header.RCode != dns.RCodeNoError {
-			return fmt.Errorf("post-rotation existing DoH #%d failed: status=%d rcode=%s err=%w", i, status, msg.Header.RCode, err)
+			return fmtOptionalErr(fmt.Sprintf("post-rotation existing DoH #%d failed: status=%d rcode=%s", i, status, msg.Header.RCode), err)
 		}
 		if !reused || newHandshake {
 			return fmt.Errorf("post-rotation existing DoH #%d reconnected (reused=%v newHandshake=%v): keep-alive connection was dropped",
@@ -504,15 +504,18 @@ func waitNewCertSerialDoT(ctx context.Context, dotAddr string, tlsCfg *tls.Confi
 		if serial.Cmp(big.NewInt(wantSerial)) == 0 {
 			rep, qerr := sendFramedDNS(c, qWire, 3*time.Second)
 			_ = c.Close()
-			if qerr != nil || rep.Header.RCode != dns.RCodeNoError {
-				return fmt.Errorf("query on new DoT cert failed: rcode=%s err=%w", rep.Header.RCode, qerr)
+			if qerr != nil {
+				return fmt.Errorf("query on new DoT cert failed: %w", qerr)
+			}
+			if rep.Header.RCode != dns.RCodeNoError {
+				return fmt.Errorf("query on new DoT cert failed: rcode=%s", rep.Header.RCode)
 			}
 			return nil
 		}
 		_ = c.Close()
 		time.Sleep(150 * time.Millisecond)
 	}
-	return fmt.Errorf("last serial=%s err=%w (want %d)", lastSerial, lastErr, wantSerial)
+	return fmtOptionalErr(fmt.Sprintf("last serial=%s (want %d)", lastSerial, wantSerial), lastErr)
 }
 
 func waitNewCertSerialDoH(ctx context.Context, dohURL, tlsHost string, caPool *x509.CertPool, qWire []byte, wantSerial int64, timeout time.Duration) error {
@@ -552,7 +555,14 @@ func waitNewCertSerialDoH(ctx context.Context, dohURL, tlsHost string, caPool *x
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	return fmt.Errorf("last serial=%s err=%w (want %d)", lastSerial, lastErr, wantSerial)
+	return fmtOptionalErr(fmt.Sprintf("last serial=%s (want %d)", lastSerial, wantSerial), lastErr)
+}
+
+func fmtOptionalErr(msg string, err error) error {
+	if err != nil {
+		return fmt.Errorf("%s: %w", msg, err)
+	}
+	return errors.New(msg)
 }
 
 // checkMetrics verifies /metrics exposes udns_dns_answers_total and udns_dns_answer_seconds for dot and doh (specs/018).

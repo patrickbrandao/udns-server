@@ -202,9 +202,11 @@ func checkBackupCLIJSON(kind, file string, minZones, minRRsets int, out io.Write
 			} `json:"backup"`
 			Error string `json:"error"`
 		}
-		if err := json.Unmarshal(raw, &v); err != nil || v.Error != "" || v.Backup == nil ||
-			v.Backup.Path == "" || v.Backup.SizeBytes <= 0 {
-			return fmt.Errorf("invalid backup create JSON: err=%w body=%s", err, raw)
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid backup create JSON: %w (body=%s)", err, raw)
+		}
+		if v.Error != "" || v.Backup == nil || v.Backup.Path == "" || v.Backup.SizeBytes <= 0 {
+			return fmt.Errorf("invalid backup create JSON: body=%s", raw)
 		}
 		_, _ = fmt.Fprintf(out, "%s %d\n", v.Backup.Path, v.Backup.SizeBytes)
 		return nil
@@ -219,10 +221,14 @@ func checkBackupCLIJSON(kind, file string, minZones, minRRsets int, out io.Write
 			} `json:"backup"`
 			Error string `json:"error"`
 		}
-		if err := json.Unmarshal(raw, &v); err != nil || v.Error != "" || !v.Valid || v.Backup == nil ||
-			v.Backup.Zones < minZones || v.Backup.RRsets < minRRsets {
-			return fmt.Errorf("invalid backup verify JSON (want zones>=%d rrsets>=%d): err=%w body=%s",
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("invalid backup verify JSON (want zones>=%d rrsets>=%d): %w (body=%s)",
 				minZones, minRRsets, err, raw)
+		}
+		if v.Error != "" || !v.Valid || v.Backup == nil ||
+			v.Backup.Zones < minZones || v.Backup.RRsets < minRRsets {
+			return fmt.Errorf("invalid backup verify JSON (want zones>=%d rrsets>=%d): body=%s",
+				minZones, minRRsets, raw)
 		}
 		_, _ = fmt.Fprintf(out, "mvp [scale-backup verify]: valid=true zones=%d rrsets=%d accounts=%d batches=%d\n",
 			v.Backup.Zones, v.Backup.RRsets, v.Backup.Accounts, v.Backup.Batches)
