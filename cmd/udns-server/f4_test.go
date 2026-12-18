@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -1631,9 +1632,83 @@ func TestServeBackupFailedStatus(t *testing.T) {
 	}
 }
 
-// TestRetentionOptionsAndStop covers retentionOptions with a live synchronized peer (PeerConfirmed),
-// a disconnected peer (skipped), MissingPrivate batches (ProtectedBatches), and startRetention
-// respecting stopCtx.Done() during shutdown.
+// syncWriteGate pauses outbound writes on accepted sync connections so tests can advance
+// the local store while keeping a connected peer behind without closing the TCP connection.
+type syncWriteGate struct {
+	mu     sync.Mutex
+	paused bool
+	ch     chan struct{}
+}
+
+func (g *syncWriteGate) pause() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.paused {
+		g.paused = true
+		g.ch = make(chan struct{})
+	}
+}
+
+func (g *syncWriteGate) resume() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.paused {
+		g.paused = false
+		close(g.ch)
+	}
+}
+
+func (g *syncWriteGate) wait(closed <-chan struct{}) error {
+	g.mu.Lock()
+	paused, ch := g.paused, g.ch
+	g.mu.Unlock()
+	if !paused {
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-closed:
+		return net.ErrClosed
+	}
+}
+
+type gatedListener struct {
+	net.Listener
+	gate *syncWriteGate
+}
+
+func (l *gatedListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &gatedConn{Conn: conn, gate: l.gate, closed: make(chan struct{})}, nil
+}
+
+type gatedConn struct {
+	net.Conn
+	gate      *syncWriteGate
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *gatedConn) Write(p []byte) (int, error) {
+	if err := c.gate.wait(c.closed); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *gatedConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// TestRetentionOptionsAndStop covers retentionOptions delegating directly to s.sync.PeerConfirmed()
+// (including connected peers reporting StatePartial, never synthesizing unconfirmed local sequences,
+// and excluding disconnected peers), MissingPrivate batches (ProtectedBatches), and startRetention
+// stopping cleanly.
 func TestRetentionOptionsAndStop(t *testing.T) {
 	ctx := t.Context()
 
@@ -1673,15 +1748,19 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 	must(t, err)
 
 	var lc net.ListenConfig
-	ln1, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	rawLn1, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
 	must(t, err)
-	ln2, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-	must(t, err)
+	gate := &syncWriteGate{}
+	defer gate.resume()
+	ln1 := &gatedListener{Listener: rawLn1, gate: gate}
 
 	logger, err := ulog.New(ulog.Options{Server: "ns1.test", Service: []ulog.Destination{ulog.DestStdout}, Stdout: io.Discard})
 	must(t, err)
 	defer func() { _ = logger.Shutdown(ctx) }()
 
+	// Both eng1 and eng2 include an unreachable peer ("127.0.0.1:1") so eng2 reports StatePartial
+	// even after catching up with eng1. eng2 dials eng1 without a listener of its own so every
+	// batch eng1 sends to eng2 passes through ln1's write gate.
 	eng1, err := usync.New(usync.Options{
 		Store:        st1,
 		Logger:       logger,
@@ -1689,7 +1768,7 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		Software:     "0.1.0",
 		Listen:       ln1.Addr().String(),
 		Listener:     ln1,
-		Peers:        []string{ln2.Addr().String(), "127.0.0.1:1"},
+		Peers:        []string{"127.0.0.1:1"},
 		NewGroup:     true,
 		GroupSecret:  []byte(fixtureGroup),
 		PingInterval: 2 * time.Second,
@@ -1702,9 +1781,7 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		Logger:       logger,
 		ServerName:   "ns2.test",
 		Software:     "0.1.0",
-		Listen:       ln2.Addr().String(),
-		Listener:     ln2,
-		Peers:        []string{ln1.Addr().String()},
+		Peers:        []string{ln1.Addr().String(), "127.0.0.1:1"},
 		GroupSecret:  []byte(fixtureGroup),
 		PingInterval: 2 * time.Second,
 		ReconnectMin: 50 * time.Millisecond,
@@ -1716,19 +1793,22 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 	must(t, eng2.Start(ctx))
 	defer func() { _ = eng2.Stop(context.Background()) }()
 
-	// Wait until eng1 and eng2 have converged on all batches (including the private-omitted batch from st3).
+	// Wait until eng2 has caught up on st1 and st3 batches while reporting StatePartial to eng1.
+	st1ID := st1.ServerID()
 	st3ID := st3.ServerID()
 	peer2ID := st2.ServerID()
-	waitFor(t, startTimeout, "eng1 peer synchronization", func() bool {
-		have2, err := st2.Received(ctx)
-		if err != nil || have2[st3ID] < b.Seq {
+	waitFor(t, startTimeout, "eng1 peer convergence in StatePartial", func() bool {
+		have1, err := st1.Received(ctx)
+		if err != nil || have1[st1ID] == 0 {
 			return false
 		}
-		if eng2.Status().State != usync.StateSynchronized {
+		pc := eng1.PeerConfirmed()
+		p2Have := pc[peer2ID]
+		if p2Have == nil || p2Have[st3ID] < b.Seq || p2Have[st1ID] < have1[st1ID] {
 			return false
 		}
 		for _, p := range eng1.Peers() {
-			if p.ID == peer2ID.String() && p.Connected && p.PendingBatches == 0 && p.State == usync.StateSynchronized {
+			if p.ID == peer2ID.String() && p.Connected && p.PendingBatches == 0 && p.State == usync.StatePartial {
 				return true
 			}
 		}
@@ -1745,16 +1825,61 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		db:   &trackedDatabase{database: st1},
 		sync: eng1,
 	}
+	wantConfirmed := eng1.PeerConfirmed()
 	opts := s.retentionOptions(ctx)
-	if _, ok := opts.PeerConfirmed[peer2ID]; !ok {
-		t.Fatalf("retentionOptions PeerConfirmed missing synchronized peer %s: %+v", peer2ID, opts.PeerConfirmed)
-	}
 	if len(opts.PeerConfirmed) != 1 {
-		t.Errorf("retentionOptions PeerConfirmed len = %d, want 1 (disconnected peer must be excluded): %+v", len(opts.PeerConfirmed), opts.PeerConfirmed)
+		t.Fatalf("retentionOptions PeerConfirmed len = %d, want 1 (partial peer included, unreachable excluded): %+v",
+			len(opts.PeerConfirmed), opts.PeerConfirmed)
+	}
+	if !maps.Equal(opts.PeerConfirmed[peer2ID], wantConfirmed[peer2ID]) {
+		t.Fatalf("retentionOptions PeerConfirmed[%s] = %+v, want exact PeerConfirmed() %+v",
+			peer2ID, opts.PeerConfirmed[peer2ID], wantConfirmed[peer2ID])
 	}
 	if _, ok := opts.ProtectedBatches[privRes.Version]; !ok {
 		t.Errorf("retentionOptions ProtectedBatches missing %s: %+v", privRes.Version, opts.ProtectedBatches)
 	}
+
+	// Mutating the returned map must not affect eng1's confirmed state.
+	opts.PeerConfirmed[peer2ID][st1ID] = 999999
+	if got := s.retentionOptions(ctx).PeerConfirmed[peer2ID][st1ID]; got == 999999 {
+		t.Fatalf("mutating retentionOptions PeerConfirmed leaked into sync engine")
+	}
+
+	// Pause outbound writes from eng1 -> eng2 and commit a new local batch on st1:
+	// retentionOptions must report the real peer-confirmed sequence (seqBefore) and NEVER
+	// synthesize the unconfirmed local sequence (seqAfter) from st1.Received(ctx).
+	seqBefore := wantConfirmed[peer2ID][st1ID]
+	gate.pause()
+	_, err = st1.Commit(ctx, store.Edit{
+		Author: "test",
+		Source: store.SourceCLI,
+		Items: []store.EditItem{{
+			Key:   store.Key{Kind: store.KindAccount, Account: "unconfirmed-local"},
+			Value: store.Value{Data: []byte(`{"active":true}`)},
+		}},
+	})
+	must(t, err)
+	have1After, err := st1.Received(ctx)
+	must(t, err)
+	seqAfter := have1After[st1ID]
+	if seqAfter <= seqBefore {
+		t.Fatalf("expected local seq to advance: before=%d after=%d", seqBefore, seqAfter)
+	}
+	optsAhead := s.retentionOptions(ctx)
+	if got := optsAhead.PeerConfirmed[peer2ID][st1ID]; got != seqBefore {
+		t.Fatalf("retentionOptions synthesized unconfirmed seq: got %d, want confirmed %d (local is %d)",
+			got, seqBefore, seqAfter)
+	}
+	if !maps.Equal(optsAhead.PeerConfirmed[peer2ID], eng1.PeerConfirmed()[peer2ID]) {
+		t.Fatalf("retentionOptions PeerConfirmed diverged from eng1.PeerConfirmed(): got %+v want %+v",
+			optsAhead.PeerConfirmed[peer2ID], eng1.PeerConfirmed()[peer2ID])
+	}
+	gate.resume()
+
+	// Once resumed, eng2 confirms seqAfter and retentionOptions reflects it.
+	waitFor(t, startTimeout, "eng2 confirms seqAfter", func() bool {
+		return s.retentionOptions(ctx).PeerConfirmed[peer2ID][st1ID] >= seqAfter
+	})
 
 	// Stopping eng2 marks peer2ID as disconnected; retentionOptions must exclude it from PeerConfirmed.
 	must(t, eng2.Stop(ctx))

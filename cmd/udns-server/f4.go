@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"maps"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/api"
@@ -12,7 +11,6 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/metrics"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
-	usync "github.com/patrickbrandao/udns-server/internal/sync"
 )
 
 // trackedDatabase wraps database to record edit counts by source and version conflicts for
@@ -146,18 +144,7 @@ func (s *server) retentionOptions(ctx context.Context) store.RetentionOptions {
 		return opts
 	}
 	if s.sync != nil {
-		if localHave, err := st.Received(ctx); err == nil {
-			confirmed := map[store.ServerID]map[store.ServerID]uint64{}
-			for _, peer := range s.sync.Peers() {
-				if !peer.Connected || peer.PendingBatches > 0 || peer.State != usync.StateSynchronized {
-					continue
-				}
-				if pid, err := store.ParseServerID(peer.ID); err == nil {
-					confirmed[pid] = maps.Clone(localHave)
-				}
-			}
-			opts.PeerConfirmed = confirmed
-		}
+		opts.PeerConfirmed = s.sync.PeerConfirmed()
 	}
 	if missing, err := st.MissingPrivate(ctx, store.Version{}, 0); err == nil && len(missing) > 0 {
 		protected := make(map[store.Version]struct{}, len(missing))

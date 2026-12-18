@@ -118,8 +118,8 @@ COPY --from=build --chown=0:0 --chmod=0555 /tmp/out/udns-server /usr/local/bin/u
 USER 10001:10001
 WORKDIR /data
 VOLUME ["/data"]
-# DNS, HTTP, HTTPS and synchronization. Metrics and health (2055) stay on 127.0.0.1.
-EXPOSE 2053/udp 2053/tcp 2080/tcp 2443/tcp 2054/tcp
+# DNS, DoT, HTTP, HTTPS and synchronization. Metrics and health (2055) stay on 127.0.0.1.
+EXPOSE 2053/udp 2053/tcp 2853/tcp 2080/tcp 2443/tcp 2054/tcp
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --start-interval=1s --retries=3 \
     CMD ["/usr/local/bin/udns-server", "healthcheck"]

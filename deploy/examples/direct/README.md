@@ -12,7 +12,7 @@ ports on the host:
 | `127.0.0.1:2055` | `2055` | TCP | Prometheus `/metrics`, `/healthz` and `/readyz` (host loopback only) |
 
 > **Source IP preservation:** Docker's userland port forwarding can rewrite DNS client source IPs to the bridge gateway
-> address. If you rely on per-client rate limiting or plan to use source-IP views (phase F6), use the
+> address. If you rely on per-client rate limiting or source-IP/country views, use the
 > [host-network example](../host-network/README.md) or [systemd](../../systemd/README.md) instead.
 
 ## 1. Prepare `.env`

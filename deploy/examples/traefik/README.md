@@ -97,5 +97,5 @@ Note that `UDNS_METRICS_LISTEN=":2055"` inside the container is intentional so t
 external interfaces. The configuration validator logs a warning for non-loopback `metrics.listen`; verify with
 `ss -tlnp` on the host that port `2055` is bound only to `127.0.0.1`.
 
-If you need original client source IPs on authoritative DNS queries (for per-client rate limiting or phase F6 views),
+If you need original client source IPs on authoritative DNS queries (for per-client rate limiting or source-IP/country views),
 see the [host-network example](../host-network/README.md) or [Installation](../../../docs/installation.md).

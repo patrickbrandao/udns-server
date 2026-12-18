@@ -377,7 +377,7 @@ func TestMemoryBoundedWithStuckDestination(t *testing.T) {
 	}
 }
 
-// The typical record (D-0053, "Registro típico"): a query or a login with the fields of
+// The typical record (D-0053, typical record): a query or a login with the fields of
 // specs/014, the client address in full IPv6, a zone of 30 characters and a queried name of
 // up to typicalName characters. The client is a text, not an IP field, so that the record
 // also counts the address among its texts, as a caller that logs it as text would.
@@ -1295,7 +1295,7 @@ func TestFieldLimitThroughLog(t *testing.T) {
 }
 
 // TestQueueLimitsOfD0053 pins the capacities of specs/014 and the memory limits of
-// D-0053 ("Tetos de memória por registro típico") with their literal values, not derived
+// D-0053 (memory caps per typical record) with their literal values, not derived
 // from the constants of the package, in a logger built with the defaults and the four
 // destinations: 65536 and 4096 records in the entry queues, with 64 and 4 MiB; per
 // destination, 8192 and 4096 records, with 8 and 4 MiB; 116 MiB in the worst case.

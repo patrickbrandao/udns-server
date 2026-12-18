@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -28,6 +29,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/cert"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/store"
+	usync "github.com/patrickbrandao/udns-server/internal/sync"
 )
 
 const adminPassword = "correct horse battery"
@@ -476,6 +478,179 @@ func TestServeHTTPFailures(t *testing.T) {
 	if r := record(t, out, "started"); r["https"] == "" {
 		t.Errorf("with ACME, HTTPS did not start:\n%s", out)
 	}
+}
+
+// failingSyncListener wraps a net.Listener so a test can inject a forced Accept error before
+// closing the underlying listener (causing acceptLoop to log the error and then exit).
+type failingSyncListener struct {
+	net.Listener
+	mu        sync.Mutex
+	forcedErr error
+	returned  bool
+}
+
+func (l *failingSyncListener) failAndClose(err error) error {
+	l.mu.Lock()
+	l.forcedErr = err
+	l.mu.Unlock()
+	return l.Close()
+}
+
+func (l *failingSyncListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.forcedErr != nil && !l.returned {
+			l.returned = true
+			return nil, l.forcedErr
+		}
+	}
+	return conn, err
+}
+
+// TestServeAPIAndSyncFailDNSContinues proves specs/001:90 (RF-02): forcing failures in both the
+// HTTP API listener and the synchronization service does not interrupt authoritative DNS answers
+// over UDP or TCP, and the server still shuts down cleanly on SIGTERM.
+func TestServeAPIAndSyncFailDNSContinues(t *testing.T) {
+	ctx := t.Context()
+	dir := shortDir(t)
+	seedZone(t, dir)
+
+	// Start a live peer sync engine so serve's synchronization engine establishes a real group
+	// connection and reaches synchronized state before we force failures.
+	peerStore, err := store.Open(ctx, t.TempDir())
+	must(t, err)
+	defer func() { _ = peerStore.Close() }()
+	var lc net.ListenConfig
+	peerLn, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	must(t, err)
+	peerLogger, err := ulog.New(ulog.Options{Server: "ns2.test", Service: []ulog.Destination{ulog.DestStdout}, Stdout: io.Discard})
+	must(t, err)
+	defer func() { _ = peerLogger.Shutdown(ctx) }()
+	peerEng, err := usync.New(usync.Options{
+		Store:        peerStore,
+		Logger:       peerLogger,
+		ServerName:   "ns2.test",
+		Software:     "0.1.0",
+		Listen:       peerLn.Addr().String(),
+		Listener:     peerLn,
+		GroupSecret:  []byte(fixtureGroup),
+		PingInterval: 2 * time.Second,
+		ReconnectMin: 50 * time.Millisecond,
+		ReconnectMax: 200 * time.Millisecond,
+	})
+	must(t, err)
+	must(t, peerEng.Start(ctx))
+	defer func() { _ = peerEng.Stop(context.Background()) }()
+
+	e := newTestEnv(t, map[string]string{
+		"UDNS_DATA_DIR":          dir,
+		"UDNS_LOG_SERVICE":       "stdout",
+		"UDNS_HTTP_LISTEN":       anyPort,
+		"UDNS_SYNC_LISTEN":       anySyncPort,
+		"UDNS_SYNC_PEERS":        peerLn.Addr().String(),
+		"UDNS_SYNC_GROUP_SECRET": fixtureGroup,
+		"UDNS_SYNC_NEW_GROUP":    "true",
+	})
+
+	var lnMu sync.Mutex
+	var httpLn net.Listener
+	var syncLn *failingSyncListener
+	origListen := e.sys.listen
+	e.sys.listen = func(lctx context.Context, network, address string) (net.Listener, error) {
+		ln, err := origListen(lctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		lnMu.Lock()
+		defer lnMu.Unlock()
+		switch address {
+		case anyPort:
+			httpLn = ln
+		case anySyncPort:
+			wrapped := &failingSyncListener{Listener: ln}
+			syncLn = wrapped
+			return wrapped, nil
+		}
+		return ln, nil
+	}
+
+	metricsAddr, done := startServe(t, e)
+	started := waitRecord(t, e.stdout.String, "started")
+	httpAddr, _ := started["http"].(string)
+	syncAddr, _ := started["sync"].(string)
+	dnsAddr := e.dnsAddrs[0]
+	if httpAddr == "" || syncAddr == "" {
+		t.Fatalf("expected both http and sync addresses in started record: %v", started)
+	}
+
+	// 1. Confirm DNS (UDP and TCP), HTTP API, and synchronization are all active.
+	for _, network := range []string{"udp", "tcp"} {
+		if got := ask(t, network, dnsAddr, testHost); got != "NOERROR 192.0.2.1" {
+			t.Fatalf("DNS %s before failures: %s", network, got)
+		}
+	}
+	if code, _, err := httpGet(t, "http://"+httpAddr+"/"); err != nil || code != http.StatusOK {
+		t.Fatalf("HTTP API before failure: status=%d err=%v", code, err)
+	}
+	waitFor(t, startTimeout, "sync peer connected and synchronized", func() bool {
+		_, mbody, err := httpGet(t, "http://"+metricsAddr+"/metrics")
+		return err == nil &&
+			strings.Contains(mbody, "udns_sync_peers_connected 1\n") &&
+			strings.Contains(mbody, `udns_sync_state{state="synchronized"} 1`+"\n")
+	})
+
+	// 2. Force failures in BOTH the HTTP API service and the synchronization service.
+	lnMu.Lock()
+	hLn, sLn := httpLn, syncLn
+	lnMu.Unlock()
+	if hLn == nil || sLn == nil {
+		t.Fatalf("missing captured listeners: http=%v sync=%v", hLn != nil, sLn != nil)
+	}
+	must(t, hLn.Close())
+	if r := waitRecord(t, e.stdout.String, "a service stopped; restart the server to have it back"); r["service"] != "HTTP service" {
+		t.Fatalf("unexpected HTTP failure record: %v", r)
+	}
+
+	must(t, sLn.failAndClose(errors.New("forced sync failure")))
+	must(t, peerEng.Stop(ctx))
+	if r := waitRecord(t, e.stdout.String, "sync listener accept error"); !strings.Contains(fmt.Sprint(r["error"]), "forced sync failure") {
+		t.Fatalf("unexpected sync failure record: %v", r)
+	}
+	waitFor(t, startTimeout, "sync isolated after forced failure", func() bool {
+		_, mbody, err := httpGet(t, "http://"+metricsAddr+"/metrics")
+		return err == nil &&
+			strings.Contains(mbody, "udns_sync_peers_connected 0\n") &&
+			strings.Contains(mbody, `udns_sync_state{state="isolated"} 1`+"\n")
+	})
+
+	// Verify both HTTP API and sync TCP listeners are actually down.
+	var dialer net.Dialer
+	if conn, err := dialer.DialContext(ctx, "tcp", httpAddr); err == nil {
+		_ = conn.Close()
+		t.Fatalf("expected HTTP API listener %s to be closed", httpAddr)
+	}
+	if conn, err := dialer.DialContext(ctx, "tcp", syncAddr); err == nil {
+		_ = conn.Close()
+		t.Fatalf("expected sync listener %s to be closed", syncAddr)
+	}
+
+	// 3. Authoritative DNS must keep answering over both UDP and TCP after both failures.
+	for _, network := range []string{"udp", "tcp"} {
+		if got := ask(t, network, dnsAddr, testHost); got != "NOERROR 192.0.2.1" {
+			t.Errorf("DNS %s after API and sync failures: %s, want NOERROR 192.0.2.1", network, got)
+		}
+		if got := ask(t, network, dnsAddr, "other.invalid"); got != "REFUSED" {
+			t.Errorf("DNS %s REFUSED check after API and sync failures: %s, want REFUSED", network, got)
+		}
+	}
+	if code, body, err := httpGet(t, "http://"+metricsAddr+"/readyz"); err != nil || code != http.StatusOK || body != "ready\n" {
+		t.Errorf("/readyz after API and sync failures: %d %q %v", code, body, err)
+	}
+
+	// 4. Clean shutdown on SIGTERM.
+	stopServe(t, e, done)
 }
 
 // TestServeServiceStops: a service that ends by itself is reported, and the server goes on.
