@@ -690,9 +690,162 @@ func TestSeedBenchAndRunBenchAndCLI(t *testing.T) {
 	// On macOS, /sys/fs/cgroup does not exist; on Linux containers it does. Both paths are exercised cleanly.
 	_ = run(t.Context(), []string{"proc-mem", "-label", "unit", "-max-mib", "65536"}, &stdout, &stderr)
 	// Also test flag parse error paths on remaining subcommands.
-	for _, sub := range []string{"check-upgrade", "setup-views", "verify-view", "check-nogeo", "setup-sync", "mutate-sync", "bench"} {
+	for _, sub := range []string{"check-upgrade", "setup-views", "verify-view", "check-nogeo", "setup-sync", "mutate-sync", "bench", "scan-secrets"} {
 		if err := run(t.Context(), []string{sub, "-bad-flag"}, &stdout, &stderr); err == nil {
 			t.Errorf("expected flag parse error for %s", sub)
+		}
+	}
+}
+
+func TestScanSecretsSubcommandAndMultiDir(t *testing.T) {
+	dir := t.TempDir()
+	dataRoot := filepath.Join(dir, "main-data")
+	dataLogsDir := filepath.Join(dataRoot, "logs")
+	dockerLogsDir := filepath.Join(dir, "docker-logs")
+	if err := os.MkdirAll(dataLogsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dockerLogsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	masterKey := bytes.Repeat([]byte{0xcd}, 32)
+	if err := os.WriteFile(filepath.Join(dataRoot, "master.key"), masterKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataLogsDir, "query.log"), []byte(`{"name":"www.nsec3.views.test","view":"v1-net"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"upgrade.log", "main.log", "nogeo.log", "sync1.log", "bench.log"} {
+		if err := os.WriteFile(filepath.Join(dockerLogsDir, name), []byte(`{"level":"info","msg":"server ready"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	adminPass := "ViewsMainBoot-" + strings.Repeat("1", 8)
+	groupSecret := strings.Repeat("a", 64)
+	mainPerm := "ViewsMainPerm-" + strings.Repeat("2", 8)
+	syncSecret := strings.Repeat("b", 64)
+	syncPerm := "ViewsSyncPerm-" + strings.Repeat("3", 8)
+	nogeoPerm := "ViewsNoGeoPerm-" + strings.Repeat("4", 8)
+	benchPass := "ViewsBench-" + strings.Repeat("5", 8)
+	v010Canary := "udns_" + strings.Repeat("c", 20)
+
+	metaPath := filepath.Join(dir, "v010-meta.json")
+	metaJSON, err := json.Marshal(upgradeMeta{Zone: upgradeZoneName, AdminToken: v010Canary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, metaJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("UDNS_ADMIN_PASSWORD", adminPass)
+	t.Setenv("UDNS_SYNC_GROUP_SECRET", groupSecret)
+	t.Setenv("UDNS_BACKUP_KEY", "")
+	t.Setenv("VIEWS_SECRET_MAIN_PERM", mainPerm)
+	t.Setenv("VIEWS_SECRET_SYNC_SECRET", syncSecret)
+	t.Setenv("VIEWS_SECRET_SYNC_PERM", syncPerm)
+	t.Setenv("VIEWS_SECRET_NOGEO_PERM", nogeoPerm)
+	t.Setenv("VIEWS_SECRET_EMPTY_IGNORED", "")
+
+	baseArgs := []string{
+		"scan-secrets",
+		"-dir", dataLogsDir,
+		"-dir", dockerLogsDir,
+		"-meta", metaPath,
+		"-secret", "bench_pass=" + benchPass,
+		"-secret", "optional_empty=",
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := run(t.Context(), baseArgs, &stdout, &stderr); err != nil {
+		t.Fatalf("clean scan-secrets failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "6 log file(s) in 2 dir(s)") {
+		t.Errorf("unexpected scan-secrets output: %q", stdout.String())
+	}
+
+	// Leaking any secret into either /data/logs or docker logs must fail and never echo the secret value.
+	leakCases := []struct {
+		label   string
+		dir     string
+		file    string
+		payload string
+		raw     string
+	}{
+		{"admin_password", dockerLogsDir, "main.log", "boot auth=" + adminPass, adminPass},
+		{"group_secret", dockerLogsDir, "sync1.log", "sync key=" + strings.ToUpper(groupSecret), groupSecret},
+		{"main_perm", dataLogsDir, "query.log", `{"name":"www","detail":"` + mainPerm + `"}`, mainPerm},
+		{"sync_secret", dockerLogsDir, "sync1.log", "peer secret=" + syncSecret, syncSecret},
+		{"sync_perm", dockerLogsDir, "sync1.log", "rotated=" + syncPerm, syncPerm},
+		{"nogeo_perm", dockerLogsDir, "nogeo.log", "nogeo=" + nogeoPerm, nogeoPerm},
+		{"bench_pass", dockerLogsDir, "bench.log", "bench=" + benchPass, benchPass},
+		{"v010_admin_token", dockerLogsDir, "upgrade.log", "token=" + v010Canary, v010Canary},
+		{"pem_private_key", dockerLogsDir, "bench.log", "-----BEGIN EC PRIVATE KEY-----", "PRIVATE KEY"},
+		{"master_key", dataLogsDir, "service.log", fmt.Sprintf("mk=%x", masterKey), fmt.Sprintf("%x", masterKey)},
+	}
+	for _, tc := range leakCases {
+		t.Run("leak_"+tc.label, func(t *testing.T) {
+			target := filepath.Join(tc.dir, tc.file)
+			orig, readErr := os.ReadFile(target)
+			existed := readErr == nil
+			if err := os.WriteFile(target, []byte(tc.payload+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if existed {
+					_ = os.WriteFile(target, orig, 0o600) //nolint:gosec // G703: target is inside t.TempDir()
+				} else {
+					_ = os.Remove(target)
+				}
+			})
+
+			stdout.Reset()
+			stderr.Reset()
+			err := run(t.Context(), baseArgs, &stdout, &stderr)
+			if err == nil {
+				t.Fatalf("scan-secrets did not detect %s leak in %s", tc.label, tc.file)
+			}
+			if !strings.Contains(err.Error(), tc.label) {
+				t.Errorf("error %q does not identify leaked secret label %q", err.Error(), tc.label)
+			}
+			if tc.label != "pem_private_key" && strings.Contains(err.Error(), tc.raw) {
+				t.Errorf("error message leaked raw secret value for %s", tc.label)
+			}
+		})
+	}
+
+	// check-qlog must also detect extra -secret / VIEWS_SECRET_* leaks in query.log.
+	qlogLeakDir := filepath.Join(dir, "qlog-leak")
+	if err := os.MkdirAll(qlogLeakDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	qlogLeakPath := filepath.Join(qlogLeakDir, "query.log")
+	qlogBody := fmt.Sprintf("{\"name\":\"www\",\"view\":\"v1-net\"}\n{\"name\":\"www\",\"view\":null,\"leak\":%q}\n", mainPerm)
+	if err := os.WriteFile(qlogLeakPath, []byte(qlogBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(t.Context(), []string{"check-qlog", "-file", qlogLeakPath, "-views", "v1-net"}, &stdout, &stderr); err == nil {
+		t.Error("expected check-qlog to detect VIEWS_SECRET_MAIN_PERM leak")
+	}
+
+	// Error paths: missing -dir, malformed -secret, missing -meta, stringListFlag.String().
+	var list stringListFlag
+	_ = list.Set("a")
+	_ = list.Set("b")
+	if list.String() != "a,b" {
+		t.Errorf("stringListFlag.String() = %q, want a,b", list.String())
+	}
+	for _, args := range [][]string{
+		{"scan-secrets"},
+		{"scan-secrets", "-dir", dockerLogsDir, "-secret", "missing-equals"},
+		{"scan-secrets", "-dir", dockerLogsDir, "-secret", "=no-label"},
+		{"scan-secrets", "-dir", dockerLogsDir, "-meta", filepath.Join(dir, "does-not-exist.json")},
+		{"check-qlog", "-file", filepath.Join(dataLogsDir, "query.log"), "-views", "v1-net", "-secret", "bad"},
+	} {
+		if err := run(t.Context(), args, &stdout, &stderr); err == nil {
+			t.Errorf("expected error for args %v", args)
 		}
 	}
 }

@@ -15,6 +15,16 @@ edit alone, and [dns.md](dns.md#time-and-memory) the one of DNSSEC.
 | Encrypted backup generation at reference scale | Meets all DNS goals, ≤ 256 MiB | `specs/015` |
 | Split-horizon views (5 views/zone + GeoIP MMDB) | ≥ 10,000 DNS queries/s, ≤ 5 ms | `specs/017` RNF-01 |
 
+## Version `0.3.1` post-F7 verification (`b3dd8f8`)
+
+Post-F7 audit Round 1 verification on `v0.3.1` (`b3dd8f8`, Apple M4 Pro, macOS `Darwin 27.2.0 arm64`, Docker Engine
+`linux/aarch64`, Go `go1.27.5`, idle host, `2026-12-18`):
+
+| Verification | Workload | Measured result (`v0.3.1`) |
+|---|---|---|
+| Full `make check-full` | All `39/39` steps (unit/integration, browser, containers, `compare`, `validate`, `crash`, `roles`, `load`, `sync`, `acme`, `backup`, `mcp`, `retention`, `mvp`, `views`, `dot-doh`, and `21/21` `fuzz` targets) | `39/39` steps passed in `42m39s` (`0` failures); `make views` (`specs/017` RNF-01): `11,185 qps`, `99.95% ≤ 5 ms`, `cgroup memory.peak=45.1 MiB`, `0` errors |
+| 1-hour continuous fuzzing (`specs/005`) | `21/21` fuzz targets × `342 s` each | `169,088,035` total executions (`FuzzParseMMDB`: `9.50M`; `FuzzRespond`: `3.51M`), `6,882` corpus entries, `0` failures, crashes, or memory leaks |
+
 ## Version `0.3.0` measured results (`make check-full`)
 
 Measured on `v0.3.0` (`925be2f` / `make check-full` + `make mvp` backup-under-load run) with the real `udns-server`

@@ -22,7 +22,7 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: views <cert|mmdb|seed-v010|check-upgrade|check-upgrade-after|setup-views|verify-view|check-qlog|check-query|check-nogeo|check-cli-status|setup-sync|mutate-sync|seed-bench|bench|proc-mem> [flags]")
+		return fmt.Errorf("usage: views <cert|mmdb|seed-v010|check-upgrade|check-upgrade-after|setup-views|verify-view|check-qlog|check-query|check-nogeo|check-cli-status|setup-sync|mutate-sync|seed-bench|bench|proc-mem|scan-secrets> [flags]")
 	}
 	cmd, rest := args[0], args[1:]
 	switch cmd {
@@ -107,6 +107,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		fs.SetOutput(stderr)
 		path := fs.String("file", "", "query.log path")
 		viewsList := fs.String("views", "v1-net,v2-br,v3-mixed,v4-tie-alpha,v5-tie-beta", "comma-separated expected view names")
+		var secretFlags stringListFlag
+		fs.Var(&secretFlags, "secret", "repeatable label=value secret to scan for leaks")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
@@ -119,12 +121,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err := checkQueryLogViews(*path, want, true); err != nil {
 			return err
 		}
-		envSecrets := map[string]string{
-			"admin_password": os.Getenv("UDNS_ADMIN_PASSWORD"),
-			"group_secret":   os.Getenv("UDNS_SYNC_GROUP_SECRET"),
-			"backup_key":     os.Getenv("UDNS_BACKUP_KEY"),
+		secrets, err := collectSecrets(os.Environ(), secretFlags, "")
+		if err != nil {
+			return err
 		}
-		scanned, err := scanLogDirForSecrets(filepath.Dir(*path), envSecrets)
+		scanned, err := scanLogDirForSecrets(filepath.Dir(*path), secrets)
 		if err != nil {
 			return err
 		}
@@ -244,7 +245,99 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		return checkProcMem(*label, *maxMiB, stdout)
 
+	case "scan-secrets":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		var dirs stringListFlag
+		var secretFlags stringListFlag
+		fs.Var(&dirs, "dir", "repeatable log directory to scan")
+		fs.Var(&secretFlags, "secret", "repeatable label=value secret to scan for leaks")
+		meta := fs.String("meta", "", "optional v010 metadata JSON path containing admin_token")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		secrets, err := collectSecrets(os.Environ(), secretFlags, *meta)
+		if err != nil {
+			return err
+		}
+		_, err = scanSecretDirs(dirs, secrets, stdout)
+		return err
+
 	default:
 		return fmt.Errorf("unknown subcommand %q", cmd)
 	}
+}
+
+type stringListFlag []string
+
+func (s *stringListFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringListFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// collectSecrets gathers non-empty secrets from standard UDNS_* / VIEWS_SECRET_* environment variables,
+// repeatable label=value flag entries, and optional upgrade metadata JSON.
+func collectSecrets(env []string, flagPairs []string, metaPath string) (map[string]string, error) {
+	secrets := make(map[string]string)
+	for _, entry := range env {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || val == "" {
+			continue
+		}
+		switch {
+		case key == "UDNS_ADMIN_PASSWORD":
+			secrets["admin_password"] = val
+		case key == "UDNS_SYNC_GROUP_SECRET":
+			secrets["group_secret"] = val
+		case key == "UDNS_BACKUP_KEY":
+			secrets["backup_key"] = val
+		case strings.HasPrefix(key, "VIEWS_SECRET_"):
+			label := strings.ToLower(strings.TrimPrefix(key, "VIEWS_SECRET_"))
+			if label != "" {
+				secrets[label] = val
+			}
+		}
+	}
+	for _, pair := range flagPairs {
+		label, val, ok := strings.Cut(pair, "=")
+		label = strings.TrimSpace(label)
+		if !ok || label == "" {
+			return nil, fmt.Errorf("invalid -secret %q: want label=value", pair)
+		}
+		if val != "" {
+			secrets[label] = val
+		}
+	}
+	if metaPath != "" {
+		meta, err := loadUpgradeMeta(metaPath)
+		if err != nil {
+			return nil, fmt.Errorf("load secret metadata %s: %w", metaPath, err)
+		}
+		if meta.AdminToken != "" {
+			secrets["v010_admin_token"] = meta.AdminToken
+		}
+	}
+	return secrets, nil
+}
+
+// scanSecretDirs scans every directory in dirs for any leaked secret, PEM private key, or master.key.
+func scanSecretDirs(dirs []string, secrets map[string]string, out io.Writer) (int, error) {
+	if len(dirs) == 0 {
+		return 0, fmt.Errorf("at least one -dir is required")
+	}
+	totalFiles := 0
+	for _, dir := range dirs {
+		n, err := scanLogDirForSecrets(dir, secrets)
+		if err != nil {
+			return totalFiles + n, fmt.Errorf("%s: %w", filepath.Base(dir), err)
+		}
+		totalFiles += n
+	}
+	_, _ = fmt.Fprintf(out, "views [scan-secrets]: 0 secret leaks across %d log file(s) in %d dir(s) (%d named secrets + PEM/master.key)\n",
+		totalFiles, len(dirs), len(secrets))
+	return totalFiles, nil
 }

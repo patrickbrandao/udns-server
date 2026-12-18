@@ -1215,9 +1215,8 @@ pinned in `web/package-lock.json`.
   batches, not the moment: run it a few times, or with a larger `-n`. To run the step alone: `make crash`. See
   [Interrupted writes](#interrupted-writes).
 - **roles:** fails when a route added to `openapi.yaml` has no row in `activeOperations` (in `test/roles/matrix.go`),
-  when a pending future-phase route starts answering something other than `404 route_not_found`, when any role, token,
-  `X-UDNS-Account`, proxy, `%2F`, or published-port refusal disagrees with the contract, or when the 256 MB container fails
-  100 simultaneous logins. To run the step alone: `make roles`.
+  when any role, token, `X-UDNS-Account`, proxy, `%2F`, or published-port refusal disagrees with the contract, or when
+  the 256 MB container fails 100 simultaneous logins. To run the step alone: `make roles`.
 - **load:** prints the machine details, per-scenario metrics, per-endpoint API breakdown, and the in-run machine
   reference (`ref_unit` and `machine_p99`). Fails on throughput below 10,000 qps, server DNS processing p99 above 5 ms,
   API read p99 above 100 ms, API write p99 above 300 ms, any DNS/API error or `SERVFAIL`, container OOM, or a 2× response

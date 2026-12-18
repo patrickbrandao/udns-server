@@ -79,14 +79,14 @@ run() {
 }
 
 arch=$(docker version --format '{{.Server.Arch}}')
-mkdir -p "$work/image/data" "$work/cert" "$work/geoip" "$work/geoip-a" "$work/geoip-b" "$work/geoip-bench" "$work/out"
+mkdir -p "$work/image/data" "$work/cert" "$work/geoip" "$work/geoip-a" "$work/geoip-b" "$work/geoip-bench" "$work/out" "$work/docker-logs" "$work/main-data-logs"
 
 CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$work/image/udns-server" ./cmd/udns-server
 CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$work/image/views" ./test/views
 go build -o "$work/views-host" ./test/views
 chmod 0755 "$work" "$work/image/udns-server" "$work/image/views" "$work/views-host"
 chmod 0777 "$work/out" "$work/geoip" "$work/geoip-a" "$work/geoip-b" "$work/geoip-bench"
-chmod 0700 "$work/image/data"
+chmod 0700 "$work/image/data" "$work/docker-logs" "$work/main-data-logs"
 
 "$work/views-host" cert -dir "$work/cert" -hosts "upgrade,main,nogeo,sync1,sync2,sync3,bench,127.0.0.1,localhost"
 chmod 0644 "$work/cert/cert.pem" "$work/cert/key.pem"
@@ -141,6 +141,12 @@ wait_ready() {
 	docker logs "$cname" 2>&1 | tail -n 40 >&2
 	echo "views: $cname did not become ready" >&2
 	return 1
+}
+
+export_docker_logs() {
+	cname=$1
+	label=$2
+	docker logs "$cname" >"$work/docker-logs/$label.log" 2>&1
 }
 
 # ==============================================================================
@@ -198,6 +204,7 @@ run docker run --rm --pull never --name "$name-upg-after" --network "$net" --ip 
 	-admin-pass "$upg_admin_pass" -viewer-pass "$upg_viewer_pass" \
 	-meta /out/v010-meta.json -cidr "$subnet.40/32"
 
+export_docker_logs "$name-upgrade" upgrade
 docker rm -f -v "$name-upgrade" >/dev/null
 
 # ==============================================================================
@@ -280,7 +287,7 @@ done
 
 # Verify query.log recorded all 5 view names and default (null).
 sleep 0.5
-run docker exec "$name-main" /views check-qlog -file /data/logs/query.log
+run docker exec -e "VIEWS_SECRET_MAIN_PERM=$main_perm" "$name-main" /views check-qlog -file /data/logs/query.log
 
 # ==============================================================================
 # SCENARIO 4: Live MMDB reload (BR -> DE), corrupt MMDB resilience, and no-GeoIP mode
@@ -301,6 +308,9 @@ sleep 0.5
 run docker exec "$name-c2" /views check-query -dns "$subnet.10:2053" -qname "www.nsec3.views.test." -want "192.0.2.13" -timeout 5s
 echo "views [reload]: corrupt MMDB rejected and last valid database preserved"
 
+docker cp "$name-main:/data/logs/." "$work/main-data-logs/"
+run docker exec -e "VIEWS_SECRET_MAIN_PERM=$main_perm" "$name-main" /views scan-secrets -dir /data/logs
+export_docker_logs "$name-main" main
 docker rm -f -v "$name-main" >/dev/null
 
 # Server with missing geoip.file -> boots normally, country view falls back to default,
@@ -340,6 +350,7 @@ run docker exec "$name-c2" /views check-nogeo -url https://nogeo:2443 -dns "$sub
 
 docker exec "$name-nogeo" /udns-server status --json >"$work/out/cli-status.json"
 "$work/views-host" check-cli-status -file "$work/out/cli-status.json" -missing-path "$missing_mmdb"
+export_docker_logs "$name-nogeo" nogeo
 docker rm -f -v "$name-nogeo" >/dev/null
 
 # ==============================================================================
@@ -420,6 +431,7 @@ run docker exec "$name-c2" /views check-query -dns "$subnet.32:2053" -qname "www
 run docker exec "$name-c2" /views check-query -dns "$subnet.33:2053" -qname "www.sync.views.test." -want "198.51.100.111" -timeout 10s
 
 for c in c1 c2 c3 c4 c5 c6 sync1 sync2 sync3; do
+	export_docker_logs "$name-$c" "$c"
 	docker rm -f -v "$name-$c" >/dev/null
 done
 
@@ -469,5 +481,27 @@ if [ "$state" != "true false" ]; then
 	exit 1
 fi
 docker exec "$name-bench" /views proc-mem -label "bench-5views" -max-mib 256
+export_docker_logs "$name-bench" bench
+
+# ==============================================================================
+# C-05: Secret-leak scan across /data/logs and docker logs of all containers
+# ==============================================================================
+UDNS_ADMIN_PASSWORD="$main_boot" \
+	UDNS_SYNC_GROUP_SECRET="$sync_secret" \
+	VIEWS_SECRET_UPG_ADMIN_PASS="$upg_admin_pass" \
+	VIEWS_SECRET_UPG_VIEWER_PASS="$upg_viewer_pass" \
+	VIEWS_SECRET_MAIN_BOOT="$main_boot" \
+	VIEWS_SECRET_MAIN_PERM="$main_perm" \
+	VIEWS_SECRET_NOGEO_BOOT="$nogeo_boot" \
+	VIEWS_SECRET_NOGEO_PERM="$nogeo_perm" \
+	VIEWS_SECRET_NOGEO_VIEW="$nogeo_view" \
+	VIEWS_SECRET_SYNC_BOOT="$sync_boot" \
+	VIEWS_SECRET_SYNC_PERM="$sync_perm" \
+	VIEWS_SECRET_SYNC_SECRET="$sync_secret" \
+	VIEWS_SECRET_BENCH_PASS="$bench_pass" \
+	"$work/views-host" scan-secrets \
+	-dir "$work/main-data-logs" \
+	-dir "$work/docker-logs" \
+	-meta "$work/out/v010-meta.json"
 
 echo "views: passed"
