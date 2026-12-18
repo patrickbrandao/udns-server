@@ -3,28 +3,24 @@
 Open source, authoritative-only DNS server in a single Go binary. Every server is independent, accepts changes and
 keeps a synchronized copy of all zones.
 
-> **Status:** MVP (`0.1.0`, phase F5 of the [plan](specs/PLAN.md)). Multi-master synchronization, DNSSEC, ACME DNS-01,
-> self-ACME HTTPS, web interface, HTTP API, MCP server, CLI, encrypted backups and production deployment tooling
-> (systemd and Docker Compose) are implemented. Source-IP/GeoIP views (phase F6) and DNS over TLS / DNS over HTTPS
-> (phase F7) are planned for upcoming releases.
+> **Status:** `0.3.0` (phases F1–F7 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, DNSSEC, ACME
+> DNS-01, self-ACME HTTPS, source-IP and GeoIP views, DNS over TLS (DoT), DNS over HTTPS (DoH), web interface, HTTP API,
+> MCP server, CLI, encrypted backups and production deployment tooling (systemd and Docker Compose) are implemented.
 
 ## Features
 
 - Authoritative DNS over UDP and TCP for forward and reverse zones (in-project DNS implementation with no external DNS library), with per-source rate limiting against abuse ([DNS protocol](docs/dns.md))
+- [DNS over TLS (DoT) and DNS over HTTPS (DoH)](docs/dot-doh.md): RFC 7858 over TLS 1.3 and RFC 8484 at `/dns-query` sharing the server's live TLS certificate
+- [Views and GeoIP](docs/views.md): split-horizon authoritative views matched by client source IP/CIDR and operator-provided GeoIP MMDB country database
 - [DNSSEC](docs/dnssec.md): ECDSA P-256 keys, automatic signing and renewal, guided key rollover, NSEC3 and NSEC
 - [Multi-server synchronization](docs/sync.md): full-mesh multi-master replication over TLS 1.3 with shared-secret authentication, hybrid logical clock ordering, zero-downtime secret rotation and rolling upgrades
 - [ACME DNS-01 and DNS UPDATE](docs/acme.md): automated `_acme-challenge` updates via scoped API tokens and RFC 2136 DNS UPDATE with TSIG
-- Server HTTPS certificates by PEM file (auto-reloaded) or built-in ACME (HTTP-01 and TLS-ALPN-01)
+- Server HTTPS/DoT certificates by PEM file (auto-reloaded) or built-in ACME (HTTP-01 and TLS-ALPN-01)
 - [HTTP API](docs/api.md) (OpenAPI 3.1 contract), embedded [web interface](docs/web-interface.md), [MCP server](docs/mcp.md) and [command line](docs/cli.md)
 - [Accounts and access](docs/accounts.md): global `administrator` and zone-scoped `editor` and `viewer` roles, Argon2id passwords, web sessions and scoped API tokens
 - Zone history with dry-run comparison and point-in-time restoration ([Storage](docs/storage.md))
 - [Encrypted backups and restoration](docs/backup.md): daily AES-256-GCM backups locally and to S3-compatible storage, with single-zone and full-group recovery
 - [Operational logs, query logging and debug mode](docs/logs.md) plus Prometheus [metrics and health](docs/metrics.md)
-
-## Next releases
-
-- **Phase F6:** Views by source IP and by country (GeoIP database provided by the operator)
-- **Phase F7:** DNS over TLS (DoT) and DNS over HTTPS (DoH)
 
 Recursion and caching are out of scope.
 

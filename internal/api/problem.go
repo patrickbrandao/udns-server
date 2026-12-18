@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -150,13 +151,24 @@ func problemOf(err error, write bool) *problem {
 		p.wait = e.RetryAfter
 		return p
 	}
+	if errors.Is(err, store.ErrCommitUnknown) {
+		return &problem{
+			code: "result_unknown",
+			detail: "The disk failed while the change was being confirmed. Look whether it " +
+				"is there after the server restarts; until then, no change is accepted.",
+			cause: err,
+		}
+	}
+	if errors.Is(err, dnssec.ErrZoneName) {
+		p := invalid("invalid_request", fieldFinding("denial",
+			"NSEC3 cannot sign a zone whose name exceeds 222 bytes. Use denial \"nsec\" instead."))
+		p.cause = err
+		return p
+	}
 	for _, c := range []struct {
 		err          error
 		code, detail string
 	}{
-		// First, because the others may be the cause of it.
-		{store.ErrCommitUnknown, "result_unknown", "The disk failed while the change was being confirmed. Look whether it " +
-			"is there after the server restarts; until then, no change is accepted."},
 		// It comes inside the next one, and does not pass by itself.
 		{server.ErrNoMemory, "not_enough_memory", "The signatures of the zone do not fit in the memory of this server with this change, so nothing " +
 			"changed. " + memoryAdvice},

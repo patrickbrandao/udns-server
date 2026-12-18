@@ -137,7 +137,10 @@ func (l *loader) validateHTTPS() {
 			[]string{"https.acme.enabled", "https.acme.accept_terms"})
 	}
 	if h.Listen == "" && l.cfg.DoT.Listen == "" {
-		l.combination("ACME issues the certificate of the HTTPS service, which is off", []string{"https.acme.enabled", "https.listen"})
+		l.combination("ACME issues the certificate of the HTTPS or DoT service, which are both off", []string{"https.acme.enabled", "https.listen"})
+	} else if h.Listen == "" && l.cfg.HTTP.Listen == "" {
+		l.combination("ACME requires http.listen (HTTP-01) or https.listen (TLS-ALPN-01) to solve validation challenges",
+			[]string{"https.acme.enabled", "http.listen", "https.listen"})
 	}
 }
 

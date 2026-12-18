@@ -37,8 +37,9 @@ const (
 	// PreviousProtocolVersion is accepted during initialize version negotiation (D-0053).
 	PreviousProtocolVersion = "2024-11-05"
 
-	maxBody     = 1 << 20 // 1 MiB, matching specs/009
-	requestTime = 50 * time.Second
+	maxBody       = 1 << 20 // 1 MiB, matching specs/009
+	requestTime   = 50 * time.Second
+	logRecordWait = 2 * time.Second
 
 	sessionCookie = "__Host-udns-session"
 )
@@ -76,6 +77,8 @@ type Store interface {
 	History(ctx context.Context, q store.HistoryQuery) ([]store.HistoryBatch, error)
 	Restore(ctx context.Context, r store.Restore) (store.Restoration, error)
 	PreviewRestore(ctx context.Context, r store.Restore) (store.Restoration, error)
+	RecordAudit(ctx context.Context, entry store.AuditEntry) (store.AuditEntry, error)
+	RecordAccess(ctx context.Context, entry store.AccessEntry) (store.AccessEntry, error)
 }
 
 // Signer reads DNSSEC state for a zone. Key-changing methods are intentionally absent (specs/012).
@@ -174,6 +177,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, h *http.Request) {
 	status := s.writeHTTP(w, r, rep)
 	if !quiet {
 		s.logRequest(r, status, rep.prob, time.Since(start))
+		s.recordAccess(r, status) //nolint:contextcheck // access_log persists with a detached timeout context
 	}
 }
 
@@ -407,4 +411,73 @@ func (s *Server) security(r *request, level ulog.Level, message string, fields .
 	}
 	all = append(all, fields...)
 	s.Logger.Security(level, message, all...)
+}
+
+// audit persists an administrative MCP action in audit_log with origin "mcp" (specs/012).
+// Persistence failures are logged and never fail an already committed operation.
+func (s *Server) audit(r *request, action, target, detail string) {
+	if s.Store == nil {
+		return
+	}
+	ip := ""
+	if r.client.address.IsValid() {
+		ip = r.client.address.WithZone("").String()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context), logRecordWait)
+	defer cancel()
+	if _, err := s.Store.RecordAudit(ctx, store.AuditEntry{
+		Time:    s.now().UTC(),
+		Account: r.identity.Account.Name,
+		IP:      ip,
+		Origin:  string(store.SourceMCP),
+		Action:  action,
+		Target:  target,
+		Detail:  detail,
+	}); err != nil && s.Logger != nil {
+		s.Logger.Warn("failed to record MCP audit entry", ulog.String("action", action), ulog.Err(err))
+	}
+}
+
+// recordAccess persists an MCP HTTP access record in access_log without request bodies or credentials (specs/012).
+func (s *Server) recordAccess(r *request, status int) {
+	if s.Store == nil {
+		return
+	}
+	ip := "0.0.0.0"
+	if r.client.address.IsValid() {
+		ip = r.client.address.WithZone("").String()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context), logRecordWait)
+	defer cancel()
+	if _, err := s.Store.RecordAccess(ctx, store.AccessEntry{
+		Time:    s.now().UTC(),
+		Account: r.identity.Account.Name,
+		IP:      ip,
+		Method:  accessMethod(r.http.Method),
+		Route:   "/mcp",
+		Status:  status,
+	}); err != nil && s.Logger != nil {
+		s.Logger.Warn("failed to record MCP access entry", ulog.Err(err))
+	}
+}
+
+func accessMethod(method string) string {
+	var b strings.Builder
+	b.Grow(min(len(method), 20))
+	for i := range len(method) {
+		c := method[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c >= 'A' && c <= 'Z' {
+			b.WriteByte(c)
+			if b.Len() == 20 {
+				break
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return "UNKNOWN"
+	}
+	return b.String()
 }

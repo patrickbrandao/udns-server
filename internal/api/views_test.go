@@ -612,8 +612,8 @@ func TestStatusGeoIPAndUnavailableWarning(t *testing.T) {
 		sess string
 	}{{"editor", editor}, {"viewer", viewer}} {
 		sNon := x.do(call{method: http.MethodGet, path: "/status", session: nonAdmin.sess}).want(200, "")
-		if has, _ := hasGeoWarning(sNon); has {
-			t.Fatalf("%s must not receive geoip_unavailable warning, got %v", nonAdmin.name, sNon.body["warnings"])
+		if len(arrayOf(sNon.body["warnings"])) != 0 || sNon.body["missing_secrets"] != 0.0 {
+			t.Fatalf("%s must receive empty warnings and missing_secrets=0, got %s", nonAdmin.name, string(sNon.raw))
 		}
 	}
 
@@ -643,8 +643,8 @@ func TestStatusGeoIPAndUnavailableWarning(t *testing.T) {
 		sess string
 	}{{"editor", editor}, {"viewer", viewer}} {
 		sNon := x.do(call{method: http.MethodGet, path: "/status", session: nonAdmin.sess}).want(200, "")
-		if has, _ := hasGeoWarning(sNon); has {
-			t.Fatalf("%s must not receive geoip_unavailable warning, got %v", nonAdmin.name, sNon.body["warnings"])
+		if len(arrayOf(sNon.body["warnings"])) != 0 || sNon.body["missing_secrets"] != 0.0 {
+			t.Fatalf("%s must receive empty warnings and missing_secrets=0, got %s", nonAdmin.name, string(sNon.raw))
 		}
 		if strings.Contains(string(sNon.raw), dbPath) || strings.Contains(string(sNon.raw), ".mmdb") {
 			t.Fatalf("%s /status response leaked GeoIP path: %s", nonAdmin.name, string(sNon.raw))

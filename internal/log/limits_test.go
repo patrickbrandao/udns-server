@@ -400,7 +400,7 @@ func queryRecord(name, i int) []Field {
 	return []Field{
 		String("client", typicalClient), Int("port", 40000+i%20000), String("transport", "udp"),
 		String("zone", typicalZone), String("name", queryName(name)), String("qtype", "AAAA"),
-		String("rcode", "NOERROR"), Int("size", 1232), Duration("duration_ms", 150*time.Microsecond),
+		String("rcode", "NOERROR"), Int("size", 1232), Int64("duration_us", 150),
 		String("view", "default"),
 	}
 }

@@ -168,12 +168,12 @@ with `SIGHUP` (`docker kill -s HUP <container>`).
 
 ## Checking the binary
 
-From 0.0.2 on, the binary of the image is the one of the release, with the sum that `SHA256SUMS` has for it (the image
-of 0.0.1 had a binary of its own). Take it out of the image, without running it, and compare:
+The binary inside the image is the exact release binary, with the SHA-256 listed in `SHA256SUMS`. Take it out of the
+image without running it and compare:
 
 ```sh
-docker create --name udns-check --platform linux/amd64 ghcr.io/patrickbrandao/udns-server:0.0.2
-docker cp udns-check:/usr/local/bin/udns-server udns-server_0.0.2_linux_amd64
+docker create --name udns-check --platform linux/amd64 ghcr.io/patrickbrandao/udns-server:0.3.0
+docker cp udns-check:/usr/local/bin/udns-server udns-server_0.3.0_linux_amd64
 docker rm udns-check
 grep linux_amd64 SHA256SUMS | sha256sum -c -
 ```
@@ -184,7 +184,7 @@ On macOS, which may not have `sha256sum`, the last line is:
 grep linux_amd64 SHA256SUMS | shasum -a 256 -c -
 ```
 
-The last command prints `udns-server_0.0.2_linux_amd64: OK`. Do the same with `arm64` in the four lines for the other
+The last command prints `udns-server_0.3.0_linux_amd64: OK`. Do the same with `arm64` in the four lines for the other
 platform; the machine does not have to be of that platform.
 
 ## Building
@@ -274,8 +274,7 @@ with another name. Inside `cmd/`, `internal/` and `web/src/`, a `logs/` or `secr
 exception for `internal/<package>/testdata/logs/server.crt` works. gitleaks still checks the content of the file: see
 [Fake keys in tests](development.md#fake-keys-in-tests).
 
-The same exception is needed by the files of the next phases that tests or examples will most likely ship with one
-of these names:
+The same exception is needed by test fixtures or examples that use one of these names:
 
 | File | Caught by |
 |---|---|
@@ -294,10 +293,10 @@ the image labels. Without them, the version is `dev` and the commit and date are
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=0.0.1 \
+  --build-arg VERSION=0.3.0 \
   --build-arg COMMIT="$(git rev-parse HEAD)" \
   --build-arg DATE="$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
-  -t ghcr.io/patrickbrandao/udns-server:0.0.1 .
+  -t ghcr.io/patrickbrandao/udns-server:0.3.0 .
 ```
 
 From a clone without changes, at the commit of a version and with its `VERSION`, `COMMIT` and `DATE`, this gives the

@@ -20,7 +20,8 @@ Every record has these fields, followed by fields of its own:
 {"time":"2026-12-11T12:00:00.123456Z","level":"info","type":"service","msg":"started","server":"ns1","version":"0.1.0"}
 ```
 
-Durations are numbers of milliseconds, in fields ending in `_ms`. Field names are unique in a record: a field that
+Service and API request durations are numbers of milliseconds, in fields ending in `_ms`; DNS query and debug request
+durations are integer microseconds, in `duration_us`. Field names are unique in a record: a field that
 repeats one of the names above, or `truncated`, is written with a `_` prefix (`_msg`), and a field that repeats an
 earlier one gets a numbered suffix (`user`, `user_2`, `user_3`). Invalid UTF-8 and the character U+FFFD are both
 written as `\ufffd`, so two names that read the same are always told apart.
@@ -267,15 +268,15 @@ The memory limit of each queue holds its whole capacity of typical records: a qu
 fields below, a client address written in full IPv6 (39 characters), a zone of 30 characters and a queried name of
 up to 100 characters. Larger records fill the memory before the capacity, and the records past it are dropped and
 counted. A query has the fields `client`, `port`, `transport`, `zone`, `name`, `qtype`, `rcode`, `size`,
-`duration_ms` and `view`; a failed login has `user`, `client`, `port`, `method`, `reason` and `path`. Memory charged
+`duration_us` and `view`; a failed login has `user`, `client`, `port`, `method`, `reason` and `path`. Memory charged
 per record and the records each queue takes, with the server name `ns1`:
 
 | Record | Line | Entry queue: charged, records taken | Destination: charged, records taken |
 |---|---|---|---|
-| query, name of 64 characters | 374 bytes | 880 bytes: 65,536 of 65,536 | 448 bytes: 8,192 of 8,192 |
-| query, name of 100 characters | 410 bytes | 912 bytes: 65,536 of 65,536 | 480 bytes: 8,192 of 8,192 |
-| query, name of 150 characters | 460 bytes | 976 bytes: 65,536 of 65,536 | 544 bytes: 8,192 of 8,192 |
-| query, name of 253 characters | 563 bytes | 1,072 bytes: 62,601 of 65,536 | 640 bytes: 8,192 of 8,192 |
+| query, name of 64 characters | 373 bytes | 880 bytes: 65,536 of 65,536 | 448 bytes: 8,192 of 8,192 |
+| query, name of 100 characters | 409 bytes | 912 bytes: 65,536 of 65,536 | 480 bytes: 8,192 of 8,192 |
+| query, name of 150 characters | 459 bytes | 976 bytes: 65,536 of 65,536 | 544 bytes: 8,192 of 8,192 |
+| query, name of 253 characters | 562 bytes | 1,072 bytes: 62,601 of 65,536 | 640 bytes: 8,192 of 8,192 |
 | failed login | 267 bytes | 576 bytes: 4,096 of 4,096 | 352 bytes: 4,096 of 4,096 |
 
 Queries go through the general queue and the general part of each destination; logins, through the security queue

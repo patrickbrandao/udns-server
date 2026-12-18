@@ -55,6 +55,7 @@ type failingStore struct {
 	read, commit        error
 	failAccess, failAud error
 	writesStopped       error
+	missingPrivate      int
 	// onCommit, when not nil, is called once, when somebody else begins to wait for the turn to write, or to rehearse: what
 	// it writes comes before.
 	onCommit func()
@@ -209,6 +210,9 @@ func (s *failingStore) Received(ctx context.Context) (map[store.ServerID]uint64,
 func (s *failingStore) CountMissingPrivate(ctx context.Context) (items, reserved int, err error) {
 	if err, _ := s.fails(); err != nil {
 		return 0, 0, err
+	}
+	if s.missingPrivate > 0 {
+		return s.missingPrivate, 0, nil
 	}
 	return s.Store.CountMissingPrivate(ctx)
 }

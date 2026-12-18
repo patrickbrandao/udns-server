@@ -1,7 +1,7 @@
 # Production example: udns-server with host networking (specs/003).
 #
 # Using `network_mode: host` on Linux preserves the real client source IP on authoritative DNS
-# queries (important for per-source rate limiting and source-IP/GeoIP views in phase F6) while
+# queries (important for per-source rate limiting and source-IP/GeoIP views) while
 # keeping the container unprivileged, read-only and with all capabilities dropped.
 #
 # Copy .env.example to .env (chmod 0600), configure host unprivileged ports or nftables
@@ -13,7 +13,7 @@
 
 services:
   udns:
-    image: ghcr.io/patrickbrandao/udns-server:${CONTAINER_VERSION:-0.1.0}
+    image: ghcr.io/patrickbrandao/udns-server:${CONTAINER_VERSION:-0.3.0}
     restart: unless-stopped
     network_mode: host
     # Resource limits required by specs/003: CPU, memory without swap, processes and open files.

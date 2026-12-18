@@ -338,3 +338,30 @@ func TestHugeBody(t *testing.T) {
 	}
 	_, _ = io.Copy(io.Discard, c)
 }
+
+func TestConnectionsAddNilTrusted(t *testing.T) {
+	// A nil trusted predicate must treat every peer as untrusted instead of panicking
+	// when the per-peer connection limit is reached.
+	conns := &connections{limit: 4, ofPeer: 1, trusted: nil}
+	a1, a2 := net.Pipe()
+	b1, b2 := net.Pipe()
+	t.Cleanup(func() {
+		_ = a1.Close()
+		_ = a2.Close()
+		_ = b1.Close()
+		_ = b2.Close()
+	})
+	first := conns.add(a1)
+	if first == nil {
+		t.Fatal("first connection should be accepted")
+	}
+	if second := conns.add(b1); second != nil {
+		t.Fatalf("second connection from same peer with nil trusted should be refused, got %v", second)
+	}
+	conns.mu.Lock()
+	open, refused := len(conns.open), conns.refused
+	conns.mu.Unlock()
+	if open != 1 || refused != 1 {
+		t.Errorf("open=%d refused=%d, want (1, 1)", open, refused)
+	}
+}

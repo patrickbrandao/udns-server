@@ -1,10 +1,8 @@
 package api
 
 import (
-	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/geoip"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -80,11 +78,6 @@ func (a *API) getStatus(r *request) (reply, error) {
 		}
 		s.PendingBatches = received[a.Store.ServerID()]
 	}
-	missing, _, err := a.Store.CountMissingPrivate(r)
-	if err != nil {
-		return reply{}, err
-	}
-	s.MissingSecrets = missing
 	ql, err := a.Store.GetSwitch(r, store.SwitchQueryLog)
 	if err != nil {
 		return reply{}, err
@@ -107,6 +100,14 @@ func (a *API) getStatus(r *request) (reply, error) {
 		u := gs.UpdatedAt.UTC().Truncate(time.Millisecond)
 		s.GeoIP.UpdatedAt = &u
 	}
+	if !r.identity.Account.Administrator {
+		return reply{body: s}, nil
+	}
+	missing, _, err := a.Store.CountMissingPrivate(r)
+	if err != nil {
+		return reply{}, err
+	}
+	s.MissingSecrets = missing
 	administrators, err := a.Auth.Administrators(r)
 	if err != nil {
 		return reply{}, err
@@ -127,7 +128,7 @@ func (a *API) getStatus(r *request) (reply, error) {
 	}
 	if a.CertStatus != nil {
 		if cs := a.CertStatus(); cs.RenewalFailing {
-			warn("certificate_not_renewed", statusErrorDetail("The HTTPS certificate could not be renewed.", cs.LastError))
+			warn("certificate_not_renewed", "The server TLS certificate could not be renewed or reloaded. The server log has the cause.")
 		}
 	}
 	if a.BackupStatus == nil {
@@ -138,10 +139,10 @@ func (a *API) getStatus(r *request) (reply, error) {
 		case !bs.Enabled:
 			warn("backup_disabled", "Automatic backups are not enabled.")
 		case bs.Failing:
-			warn("backup_failed", statusErrorDetail("The last automatic backup failed.", bs.LastError))
+			warn("backup_failed", "The latest backup attempt failed. The server log has the cause.")
 		}
 	}
-	if r.identity.Account.Administrator && a.Store.HasCountryViews() && !gs.Loaded {
+	if a.Store.HasCountryViews() && !gs.Loaded {
 		detail := "Country views are configured, but no GeoIP database is loaded. Country conditions will not match."
 		if gs.Configured && gs.Err != nil {
 			detail = "The configured GeoIP database could not be loaded; country view conditions will not match. The server log has the cause."
@@ -149,26 +150,6 @@ func (a *API) getStatus(r *request) (reply, error) {
 		warn("geoip_unavailable", detail)
 	}
 	return reply{body: s}, nil
-}
-
-// statusErrorDetail formats a concise, contract-bounded warning detail.
-func statusErrorDetail(prefix, cause string) string {
-	cause = strings.TrimSpace(cause)
-	if cause == "" {
-		return prefix
-	}
-	const maxCause = 500
-	if len(cause) > maxCause {
-		cut := maxCause
-		for cut > 0 && !utf8.RuneStart(cause[cut]) {
-			cut--
-		}
-		cause = cause[:cut]
-		if cause == "" {
-			return prefix
-		}
-	}
-	return prefix + " " + cause
 }
 
 // counts has how many answers there were with each status.

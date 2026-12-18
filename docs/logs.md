@@ -12,7 +12,8 @@ Logs flow through two bounded in-memory queues flushed by dedicated goroutines:
 | General | `service`, `query`, `debug` | 65,536 records | 64 MiB |
 | Security | `security` (login, permissions, TSIG, refused sync, audit events) | 4,096 records | 4 MiB |
 
-- Writing to a queue never blocks. When full, new records are dropped and counted in `udns_log_dropped_total`.
+- Writing to a queue never blocks. When full, new records are dropped and counted in `udns_log_queue_dropped_total`
+  (entry queues) and `udns_log_destination_dropped_total` (per-destination output queues).
 - Every configured destination has its own output queue (`8 MiB` general, `4 MiB` security), so a slow destination never
   delays the others.
 - Each log type (`log.service`, `log.query`, `log.debug`) accepts one or more destinations: `file`, `syslog`,
@@ -33,8 +34,10 @@ web interface, HTTP API or CLI).
 | Whole server (`query_log`) | No (local to this server) | Required, 1–72 hours | `udns-server query-log on --hours <1..72>`, `PUT /api/v1/query-log` |
 | Single zone | Yes (synchronized across the group) | Optional (1–72 hours or indefinite) | `udns-server query-log on --zone <zone> [--hours <1..72>]`, `PUT /api/v1/zones/{zone}/query-log` |
 
-- Each query record contains `client`, `port`, `transport`, `zone`, `name`, `qtype`, `rcode`, `size`, `duration_us`, and
-  `view`.
+- Each query record written to `query.log` contains `client`, `port`, `transport`, `zone`, `name`, `qtype`, `rcode`,
+  `size`, `duration_us`, and `view`. When read through the HTTP API (`GET /api/v1/query-log/entries`), the record type
+  field is returned as `type` in the JSON response (matching `openapi.yaml`), while the underlying `query.log` file uses
+  `qtype` to avoid colliding with the top-level log record `type` (`"query"`).
 - Deadlines are persisted in the local database (`local_switch` for whole-server switches, `KindZone` metadata for
   per-zone switches) and **survive restarts**. When the deadline passes, the server disables logging automatically.
 - When `log.query` includes `file`, administrators can inspect logged queries through `GET /api/v1/query-log/entries`
@@ -59,10 +62,10 @@ independently of the in-memory log queues, and are never synchronized across ser
 and access logs are omitted from backups; audit logs are local operational history).
 
 - **Audit log (`GET /api/v1/audit`):** records administrative actions (accounts, permissions, tokens, TSIG keys, zones,
-  servers, query-log/debug changes, and CLI operations such as `server remove` and `backup restore --zone`, marked with
-  origin `cli`).
-- **Access log (`GET /api/v1/access-log`):** records HTTP API requests (time, account, client IP, method, route and
-  status), without request bodies or credentials.
+  views, DNSSEC, servers, query-log/debug changes, MCP zone creation/deletion marked with origin `mcp`, and CLI
+  operations such as `server remove` and `backup restore --zone`, marked with origin `cli`).
+- **Access log (`GET /api/v1/access-log`):** records web, HTTP API, and MCP (`/mcp`) requests (time, account, client IP,
+  method, route and status), without request bodies or credentials.
 
 ## Daily Retention Purge
 
@@ -73,7 +76,7 @@ logs a `retention purge completed` summary with the number of deleted rows and f
 |---|---|---|
 | Zone history and deleted-zone RRsets | `90d` | `retention.history` / `UDNS_RETENTION_HISTORY` |
 | `_acme-challenge` changes in history | `7d` | `retention.acme_history` / `UDNS_RETENTION_ACME_HISTORY` |
-| Web and API access logs | `365d` | `retention.access` / `UDNS_RETENTION_ACCESS` |
+| Web, API, and MCP access logs | `365d` | `retention.access` / `UDNS_RETENTION_ACCESS` |
 | Account and server audit logs | `365d` | `retention.audit` / `UDNS_RETENTION_AUDIT` |
 | Sync batches, tombstones and reserves | `7d` minimum and all peers confirmed | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Diagnostic profiles (`pprof`) | `7d` | `retention.profiles` / `UDNS_RETENTION_PROFILES` |
@@ -82,3 +85,17 @@ logs a `retention purge completed` summary with the number of deleted rows and f
 Retention purges are strictly local and never propagate deletions to other servers. Sync batches, tombstones and
 reserves are preserved for any server still listed in the group that has not confirmed them; remove decommissioned
 servers with `udns-server server remove <name|id>` (or via the API/web interface) so retention can reclaim old batches.
+
+### Legal obligations and adjusting retention periods
+
+Operators are responsible for configuring retention periods that match their legal and operational requirements:
+
+- **Marco Civil da Internet (Brazil, Law 12.965/2014, art. 15):** commercial application providers must keep application
+  access logs under confidentiality for at least **6 months**. The default `retention.access: 365d` satisfies this
+  requirement; operators subject to art. 15 must not lower `retention.access` (or `UDNS_RETENTION_ACCESS`) below 6 months
+  (`180d`).
+- **LGPD (Brazil, Law 13.709/2018) and data minimization:** personal data (client IPs in access logs and on-demand DNS
+  query logs, account user names and optional e-mail addresses) should be kept only for as long as needed for security,
+  auditing, or legal compliance. Adjust `retention.access`, `retention.audit`, `retention.history`, and `log.file.max_age`
+  in `config.yaml` (or the corresponding `UDNS_RETENTION_*` / `UDNS_LOG_FILE_MAX_AGE` environment variables) to match
+  your retention policy, and keep DNS query logging disabled unless actively troubleshooting.

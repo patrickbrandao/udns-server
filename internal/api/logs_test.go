@@ -13,7 +13,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
@@ -365,62 +364,49 @@ func TestStatusF4Warnings(t *testing.T) {
 		t.Fatalf("disabled backup warnings: %v", codes(got))
 	}
 
-	// Failing backup + failing cert renewal (including long multibyte UTF-8 cause truncation).
-	longErr := strings.Repeat("a", 499) + "é" + strings.Repeat("x", 300)
-	x.BackupStatus = func() BackupStatus { return BackupStatus{Enabled: true, Failing: true, LastError: "s3 put failed"} }
-	x.CertStatus = func() CertStatus { return CertStatus{RenewalFailing: true, LastError: longErr} }
+	// Failing backup + failing cert renewal must never leak raw host paths, S3 URLs/keys, or raw HTTP bodies.
+	const (
+		rawBackupErr = "s3 PUT https://s3.internal.example/prod-backups/ns1/2026.enc failed: 403 <Error><Code>SignatureDoesNotMatch</Code></Error>"
+		rawCertErr   = "open /etc/udns/private/server.key: permission denied"
+	)
+	x.BackupStatus = func() BackupStatus { return BackupStatus{Enabled: true, Failing: true, LastError: rawBackupErr} }
+	x.CertStatus = func() CertStatus { return CertStatus{RenewalFailing: true, LastError: rawCertErr} }
+	x.store.missingPrivate = 2
 	got = x.do(call{method: get, path: "/status", session: admin}).want(200, "")
 	if !slices.Equal(codes(got), []string{"certificate_not_renewed", "backup_failed"}) {
 		t.Fatalf("failing warnings: %v", codes(got))
 	}
+	if got.body["missing_secrets"] != 2.0 {
+		t.Errorf("admin missing_secrets = %v, want 2", got.body["missing_secrets"])
+	}
 	warns := arrayOf(got.body["warnings"])
-	if !strings.Contains(fmt.Sprint(objectOf(warns[1])["detail"]), "s3 put failed") {
-		t.Errorf("backup_failed detail: %v", warns[1])
-	}
 	certDetail := fmt.Sprint(objectOf(warns[0])["detail"])
-	if len(certDetail) > 600 || !utf8.ValidString(certDetail) || strings.ContainsRune(certDetail, utf8.RuneError) {
-		t.Errorf("certificate_not_renewed detail invalid or unbounded: len=%d valid=%t detail=%q", len(certDetail), utf8.ValidString(certDetail), certDetail)
+	backupDetail := fmt.Sprint(objectOf(warns[1])["detail"])
+	if !strings.Contains(certDetail, "The server log has the cause.") {
+		t.Errorf("certificate_not_renewed detail = %q, want safe guidance pointing to server log", certDetail)
 	}
-}
+	if !strings.Contains(backupDetail, "The server log has the cause.") {
+		t.Errorf("backup_failed detail = %q, want safe guidance pointing to server log", backupDetail)
+	}
+	for _, secret := range []string{"/etc/udns", "server.key", "s3.internal.example", "prod-backups", "SignatureDoesNotMatch"} {
+		if strings.Contains(string(got.raw), secret) {
+			t.Errorf("admin /status leaked internal error detail %q in %s", secret, string(got.raw))
+		}
+	}
 
-func TestStatusErrorDetailUTF8(t *testing.T) {
-	const prefix = "Failed."
-	cases := []struct {
-		name  string
-		cause string
-		want  string
-	}{
-		{
-			name:  "2-byte rune split at byte 500",
-			cause: strings.Repeat("a", 499) + "é" + "tail",
-			want:  prefix + " " + strings.Repeat("a", 499),
-		},
-		{
-			name:  "3-byte rune split at byte 500",
-			cause: strings.Repeat("€", 200),
-			want:  prefix + " " + strings.Repeat("€", 166),
-		},
-		{
-			name:  "4-byte rune split at byte 500",
-			cause: strings.Repeat("b", 498) + "🚀" + "tail",
-			want:  prefix + " " + strings.Repeat("b", 498),
-		},
-		{
-			name:  "exact 500-byte multibyte boundary",
-			cause: strings.Repeat("a", 498) + "é" + "tail",
-			want:  prefix + " " + strings.Repeat("a", 498) + "é",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := statusErrorDetail(prefix, tc.cause)
-			if !utf8.ValidString(got) {
-				t.Fatalf("invalid UTF-8: %q", got)
-			}
-			if got != tc.want {
-				t.Errorf("got len=%d %q, want len=%d %q", len(got), got, len(tc.want), tc.want)
-			}
-		})
+	// Non-administrators (viewer and editor) receive warnings: [] and missing_secrets: 0.
+	x.addZone("example.com")
+	viewer := x.signedIn("vw", false, false)
+	editor := x.signedIn("ed", false, false)
+	x.permit("vw", "example.com", auth.Viewer)
+	x.permit("ed", "example.com", auth.Editor)
+	for _, nonAdmin := range []struct {
+		name, sess string
+	}{{"viewer", viewer}, {"editor", editor}} {
+		nonGot := x.do(call{method: get, path: "/status", session: nonAdmin.sess}).want(200, "")
+		if len(codes(nonGot)) != 0 || nonGot.body["missing_secrets"] != 0.0 {
+			t.Errorf("%s /status must hide warnings and missing_secrets, got %s", nonAdmin.name, string(nonGot.raw))
+		}
 	}
 }
 

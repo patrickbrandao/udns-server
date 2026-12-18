@@ -25,10 +25,12 @@ services:
       nofile:
         soft: 4096
         hard: 8192
+      msgqueue: 0
     read_only: true
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    ipc: none
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     logging:
@@ -57,7 +59,7 @@ services:
       - proxy
 
   udns:
-    image: ghcr.io/patrickbrandao/udns-server:${CONTAINER_VERSION:-0.1.0}
+    image: ghcr.io/patrickbrandao/udns-server:${CONTAINER_VERSION:-0.3.0}
     restart: unless-stopped
     # Resource limits required by specs/003: CPU, memory without swap, processes and open files.
     cpus: ${CONTAINER_CPUS:-1}

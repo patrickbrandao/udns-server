@@ -683,3 +683,56 @@ func TestDNSSECLostPrivate(t *testing.T) {
 	log := x.logged()
 	wantParts(t, log, `"recovery":true`, `"action":"confirm-ds-removed"`, `"action":"confirm-ds"`)
 }
+
+// TestDNSSECLongZoneNameNSEC3 verifies that enabling DNSSEC with NSEC3 on a zone whose
+// wire name exceeds 222 bytes returns 422 invalid_request advising denial "nsec" (instead
+// of 503 overloaded), while enabling with denial "nsec" succeeds, and notSignedText
+// distinguishes dnssec.ErrZoneName.
+func TestDNSSECLongZoneNameNSEC3(t *testing.T) {
+	x := newTester(t)
+	// Four 58-byte labels + ".example" = 242 bytes in wire format (> 222 bytes, <= 255 bytes).
+	lbl := strings.Repeat("a", 58)
+	longZone := lbl + "." + lbl + "." + lbl + "." + lbl + ".example"
+	x.addZone(longZone)
+	admin := x.signedIn("admin", true, false)
+
+	ver := x.dnssec(longZone).DNSSEC.Version.String()
+	// Default denial is nsec3: enabling DNSSEC must fail with 422 invalid_request advising "nsec".
+	got := x.do(call{
+		method:  post,
+		path:    "/zones/" + longZone + "/dnssec/enable",
+		session: admin,
+		ifMatch: ver,
+		body:    object{},
+	}).want(422, "invalid_request")
+	if !strings.Contains(got.field(), "denial:") || !strings.Contains(strings.ToLower(got.field()), "nsec") {
+		t.Fatalf("unexpected 422 finding for >222-byte NSEC3 zone: %q (%s)", got.field(), got.raw)
+	}
+
+	// Enabling with denial "nsec" succeeds.
+	enabled := x.do(call{
+		method:  post,
+		path:    "/zones/" + longZone + "/dnssec/enable",
+		session: admin,
+		ifMatch: ver,
+		body:    object{"denial": "nsec"},
+	}).want(200, "")
+	if enabled.text("denial") != "nsec" {
+		t.Fatalf("expected denial=nsec, got %s", enabled.raw)
+	}
+
+	// Switching from NSEC to NSEC3 also returns 422 invalid_request.
+	x.do(call{
+		method:  post,
+		path:    "/zones/" + longZone + "/dnssec/set-denial",
+		session: admin,
+		ifMatch: enabled.text("version"),
+		body:    object{"denial": "nsec3"},
+	}).want(422, "invalid_request")
+
+	// notSignedText distinguishes dnssec.ErrZoneName from generic signing failures.
+	msg := notSignedText(fmt.Errorf("wrap: %w", dnssec.ErrZoneName))
+	if !strings.Contains(msg, "222 bytes") || !strings.Contains(msg, "NSEC") {
+		t.Errorf("notSignedText(ErrZoneName) = %q, want guidance about 222 bytes and NSEC", msg)
+	}
+}

@@ -140,7 +140,7 @@ Refused:
 | Combination | Rule |
 |---|---|
 | `https.cert_file`, `https.key_file` | both or neither |
-| `https.acme.enabled` | not with certificate files; requires `https.acme.accept_terms: true` and either `https.listen` or `dot.listen` |
+| `https.acme.enabled` | not with certificate files; requires `https.acme.accept_terms: true`, a TLS listener (`https.listen` or `dot.listen`), and either `http.listen` (HTTP-01) or `https.listen` (TLS-ALPN-01) to solve validation challenges |
 | `dot.listen` | requires a TLS certificate (`https.cert_file` and `https.key_file`, or `https.acme.enabled: true`) |
 | `doh.enabled` | when `true`, requires `http.listen` or `https.listen` |
 | `sync.peers` | requires `sync.group_secret` |
@@ -257,13 +257,13 @@ Defaults marked "image" apply in the Docker image.
 | `log.query` | `UDNS_LOG_QUERY` | `file` | destinations of query logs |
 | `log.debug` | `UDNS_LOG_DEBUG` | `file` | destinations of debug logs |
 | `log.file.dir` | `UDNS_LOG_FILE_DIR` | `logs` in `data_dir` | folder of the log files; relative to `data_dir` |
-| `log.file.max_size` | `UDNS_LOG_FILE_MAX_SIZE` | `1GB` | size at which a log file is rotated |
+| `log.file.max_size` | `UDNS_LOG_FILE_MAX_SIZE` | `1GB` | total size limit for the log folder; each individual log file rotates at 1/10 of this limit (`100 MB` by default) |
 | `log.file.max_age` | `UDNS_LOG_FILE_MAX_AGE` | `7d` | how long rotated log files are kept |
 | `log.syslog.address` | `UDNS_LOG_SYSLOG_ADDRESS` | empty | remote syslog, such as `tls://logs.example.net:6514` |
 | `metrics.listen` | `UDNS_METRICS_LISTEN` | `127.0.0.1:2055` | address of `/metrics`, `/healthz` and `/readyz` |
 | `retention.history` | `UDNS_RETENTION_HISTORY` | `90d` | zone history |
 | `retention.acme_history` | `UDNS_RETENTION_ACME_HISTORY` | `7d` | `_acme-challenge` changes in the history |
-| `retention.access` | `UDNS_RETENTION_ACCESS` | `365d` | web and API access records |
+| `retention.access` | `UDNS_RETENTION_ACCESS` | `365d` | web, API and MCP access records; operators subject to Marco Civil da Internet art. 15 must not lower this below 6 months (`180d`); adjust per LGPD data-minimization rules ([Logs and retention](logs.md#legal-obligations-and-adjusting-retention-periods)) |
 | `retention.audit` | `UDNS_RETENTION_AUDIT` | `365d` | audit of accounts and servers |
 | `retention.sync_min` | `UDNS_RETENTION_SYNC_MIN` | `7d` | minimum time batches and deletion marks are kept |
 | `retention.profiles` | `UDNS_RETENTION_PROFILES` | `7d` | diagnostic profiles |

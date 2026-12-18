@@ -954,3 +954,112 @@ func TestPanicRecovery(t *testing.T) {
 	})
 	assertHTTPProblem(t, res, http.StatusInternalServerError, "internal_error")
 }
+
+// TestZoneQueryLogAndFilter verifies that viewZone reports query_log (enabled + until)
+// and that list_zones filters accurately on query_log=true, query_log=false, and omitted.
+func TestZoneQueryLogAndFilter(t *testing.T) {
+	x := newTester(t)
+	tok, _, _ := x.createToken("admin", auth.NewToken{
+		Name:  "admin-tok",
+		Scope: auth.Scope{Role: auth.Administrator, AllZones: true},
+	})
+	x.addZone("off.example")
+	x.addZone("on-indef.example")
+	x.addZone("on-timed.example")
+
+	setZoneQL := func(zoneName string, enabled bool, until *time.Time) {
+		t.Helper()
+		z, err := dns.ParseName(zoneName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, ok := x.store.ZoneInfo(store.ZoneKey(z))
+		if !ok {
+			t.Fatalf("missing zone %s", zoneName)
+		}
+		_, err = x.store.Store.Commit(t.Context(), store.Edit{
+			Author: "admin",
+			Source: store.SourceAPI,
+			Items: []store.EditItem{{
+				Key:   store.ZoneKey(z),
+				Base:  info.Version,
+				Value: store.Value{Data: store.EncodeZoneData(store.ZoneData{QueryLogEnabled: enabled, QueryLogUntil: until})},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	until := x.now().Add(4 * time.Hour).UTC().Truncate(time.Millisecond)
+	setZoneQL("on-indef.example", true, nil)
+	setZoneQL("on-timed.example", true, &until)
+
+	// 1. get_zone reports query_log accurately for all three zones.
+	for _, tc := range []struct {
+		zone        string
+		wantEnabled bool
+		wantUntil   string
+	}{
+		{"off.example", false, ""},
+		{"on-indef.example", true, ""},
+		{"on-timed.example", true, until.Format(time.RFC3339Nano)},
+	} {
+		res := x.callTool(tok, "get_zone", map[string]any{"zone": tc.zone})
+		if res.isError {
+			t.Fatalf("get_zone(%s) error: %s", tc.zone, res.text)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(res.text), &got); err != nil {
+			t.Fatalf("decode get_zone(%s): %v", tc.zone, err)
+		}
+		ql, _ := got["query_log"].(map[string]any)
+		if ql["enabled"] != tc.wantEnabled {
+			t.Errorf("get_zone(%s) query_log.enabled = %v, want %v", tc.zone, ql["enabled"], tc.wantEnabled)
+		}
+		if tc.wantUntil == "" {
+			if ql["until"] != nil {
+				t.Errorf("get_zone(%s) query_log.until = %v, want nil", tc.zone, ql["until"])
+			}
+		} else {
+			gotUntil, _ := ql["until"].(string)
+			parsed, err := time.Parse(time.RFC3339Nano, gotUntil)
+			if err != nil || !parsed.Equal(until) {
+				t.Errorf("get_zone(%s) query_log.until = %q, want %v", tc.zone, gotUntil, until)
+			}
+		}
+	}
+
+	// 2. list_zones with query_log=true, query_log=false, and omitted.
+	namesOf := func(args map[string]any) []string {
+		t.Helper()
+		res := x.callTool(tok, "list_zones", args)
+		if res.isError {
+			t.Fatalf("list_zones(%v) error: %s", args, res.text)
+		}
+		var pg struct {
+			Items []struct {
+				Name     string `json:"name"`
+				QueryLog toggle `json:"query_log"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(res.text), &pg); err != nil {
+			t.Fatalf("decode list_zones(%v): %v", args, err)
+		}
+		out := make([]string, 0, len(pg.Items))
+		for _, item := range pg.Items {
+			out = append(out, item.Name)
+		}
+		return out
+	}
+
+	if got := namesOf(map[string]any{"query_log": true}); !slices.Equal(got, []string{"on-indef.example", "on-timed.example"}) {
+		t.Errorf("list_zones(query_log=true) = %v, want [on-indef.example on-timed.example]", got)
+	}
+	if got := namesOf(map[string]any{"query_log": false}); !slices.Equal(got, []string{"off.example"}) {
+		t.Errorf("list_zones(query_log=false) = %v, want [off.example]", got)
+	}
+	if got := namesOf(map[string]any{}); !slices.Equal(got, []string{"off.example", "on-indef.example", "on-timed.example"}) {
+		t.Errorf("list_zones(omitted) = %v, want all three zones", got)
+	}
+}

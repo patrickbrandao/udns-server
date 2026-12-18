@@ -11,7 +11,7 @@ The API is on `http.listen` and, with a certificate, on `https.listen`:
 
 | Installation | Configuration |
 |---|---|
-| HTTPS in the server itself | `https.cert_file` and `https.key_file`. The server looks at the files every minute, and at once on `SIGHUP`: a new certificate needs no restart, and a wrong one leaves the one in use. `https.acme` is not in this version yet |
+| HTTPS in the server itself | `https.cert_file` and `https.key_file` (checked every minute and immediately on `SIGHUP`; a new certificate needs no restart, and a wrong one leaves the one in use), or automatic ACME with `https.acme.enabled: true` and `https.acme.accept_terms: true` (HTTP-01 on `http.listen` and/or TLS-ALPN-01 on `https.listen`) |
 | Behind a reverse proxy | `http.trusted_proxies` with the addresses of the proxy, which sends `X-Forwarded-For` and `X-Forwarded-Proto` |
 | HTTP only | for the machine itself |
 

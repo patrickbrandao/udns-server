@@ -47,7 +47,27 @@ func newPair(t *testing.T, expires time.Time) (certPEM, keyPEM []byte) {
 
 func write(t *testing.T, path string, data []byte) {
 	t.Helper()
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".cert-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		t.Fatal(err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 		t.Fatal(err)
 	}
 }
@@ -323,6 +343,18 @@ func TestFileReloadFailureRecoverySameMtimeAndWatch(t *testing.T) {
 	defer func() { _ = logger.Shutdown(context.Background()) }()
 	f.SetLogger(logger)
 
+	// Fail via direct Reload() first, then restore original cert with same old mtime
+	// before starting Watch() so a periodic tick cannot race between corrupting the file
+	// and restoring it.
+	write(t, certFile, []byte("corrupted pem 2"))
+	if _, err := f.Reload(); err == nil {
+		t.Fatal("expected Reload error")
+	}
+	write(t, certFile, cert1)
+	if err := os.Chtimes(certFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -338,16 +370,6 @@ func TestFileReloadFailureRecoverySameMtimeAndWatch(t *testing.T) {
 			events <- watchEvt{changed: changed, err: err}
 		})
 	}()
-
-	// Fail via direct Reload() first, then restore original cert with same old mtime and trigger Watch().
-	write(t, certFile, []byte("corrupted pem 2"))
-	if _, err := f.Reload(); err == nil {
-		t.Fatal("expected Reload error")
-	}
-	write(t, certFile, cert1)
-	if err := os.Chtimes(certFile, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
 	f.TriggerReload()
 
 	select {

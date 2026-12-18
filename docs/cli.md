@@ -68,10 +68,10 @@ Starts the server in the foreground, in this order:
    [signed apart](dns.md#while-a-zone-is-not-signed-as-it-should-be), after the start;
 7. begins accepting and dialing peers on the synchronization service;
 8. starts the daily [retention](logs.md#daily-retention-purge) scheduler and the automatic [backup](backup.md) scheduler;
-9. starts the optional [GeoIP](views.md#geoip-database) watcher (`geoip.file`), loading the MMDB file in the background without blocking startup if it is missing or invalid;
-10. prepares the shared server TLS certificate from PEM files (`https.cert_file`/`key_file`, with automatic file watch reload) or ACME (`https.acme.enabled` with `accept_terms: true`, using HTTP-01 and TLS-ALPN-01) whenever `https.listen` or `dot.listen` is configured;
+9. starts the optional [GeoIP](views.md#geoip-database-mmdb) watcher (`geoip.file`), loading the MMDB file in the background without blocking startup if it is missing or invalid;
+10. prepares the shared server TLS certificate from PEM files (`https.cert_file`/`key_file`, with automatic file watch reload) or ACME (`https.acme.enabled` with `accept_terms: true`, using HTTP-01 on `http.listen` and/or TLS-ALPN-01 on `https.listen`) whenever `https.listen` or `dot.listen` is configured;
 11. opens the [DNS service](dns.md) on `dns.listen` (UDP and TCP) and `dot.listen` ([DoT](dot-doh.md), RFC 7858), restoring any persisted query-log or debug switch deadlines;
-12. opens the [web interface](web-interface.md#opening-it) (`/`), the [HTTP API](api.md) (`/api`), the [MCP server](mcp.md) (`/mcp`) and, when `doh.enabled` is true, [DoH](dot-doh.md) (`/dns-query`, RFC 8484) on `http.listen` and, with a certificate or ACME, on `https.listen`;
+12. opens the [web interface](web-interface.md#opening-it) (`/`), the [HTTP API](api.md) (`/api/v1`), the [MCP server](mcp.md) (`/mcp`) and, when `doh.enabled` is true, [DoH](dot-doh.md) (`/dns-query`, RFC 8484) on `http.listen` and, with a certificate or ACME, on `https.listen`;
 13. opens the local administration socket `udns.sock` (`0600`) in `data_dir` for CLI commands (`status`, `healthcheck`, `admin reset-password`, `server remove`, `query-log`, `debug`, `backup create`, `backup restore --zone`);
 14. is ready, and logs a `started` record. A server that waits for its first copy logs it too, and is not ready: see below.
 
@@ -468,7 +468,7 @@ of the commit the binary was built from, in UTC, so the same commit always repor
 
 ```console
 $ udns-server version
-udns-server 0.0.1
+udns-server 0.3.0
 commit:   4f2c1d0e9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e
 date:     2026-12-11T12:00:00Z
 go:       go1.27.5
@@ -479,7 +479,7 @@ With `--json`, the same fields are printed as one line of JSON, shown here inden
 
 ```json
 {
-  "version": "0.0.1",
+  "version": "0.3.0",
   "commit": "4f2c1d0e9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e",
   "date": "2026-12-11T12:00:00Z",
   "go": "go1.27.5",
@@ -503,7 +503,7 @@ Release builds inject the version, the commit and the commit date in UTC:
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
-  -ldflags "-s -w -buildid= -X main.version=0.0.1 -X main.commit=$(git rev-parse HEAD) \
+  -ldflags "-s -w -buildid= -X main.version=0.3.0 -X main.commit=$(git rev-parse HEAD) \
     -X main.date=$(TZ=UTC0 git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
   -o bin/udns-server ./cmd/udns-server
 ```

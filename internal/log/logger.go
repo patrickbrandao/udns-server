@@ -45,8 +45,8 @@ const (
 // A record is charged the memory it really holds, as the allocator hands it out
 // (memory.go), which is more than its line. Each limit is the capacity of its queue
 // times 1 KiB, which holds the whole capacity of typical records: a query or a login with
-// the fields of specs/014, with a name of up to 100 characters (D-0053, "Registro
-// típico"). With larger records the memory fills before the capacity, and the records
+// the fields of specs/014, with a name of up to 100 characters (D-0053, typical record
+// sizing). With larger records the memory fills before the capacity, and the records
 // past it are discarded and counted.
 const (
 	// GeneralQueueMemory limits the general queue. A record is charged its structure,
@@ -326,7 +326,7 @@ func eventCharge(fields []Field, text int) int64 {
 // setTexts copies msg and the keys and texts of the fields of e, already cut by fitTexts,
 // into one block of n bytes that belongs to e, n being their length, and points e to the
 // copies: the record holds no memory of the caller, such as the packet that a name is part
-// of (D-0053, "Textos dos registros de log"). The block is built by a strings.Builder, so
+// of (D-0053, log record text isolation). The block is built by a strings.Builder, so
 // that it is allocated once and the strings are made without copying it again.
 func (e *event) setTexts(msg string, n int) {
 	if n == 0 {

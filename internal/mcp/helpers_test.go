@@ -60,6 +60,8 @@ type failingStore struct {
 
 	mu            sync.Mutex
 	read, commit  error
+	failAccess    error
+	failAudit     error
 	writesStopped error
 	onCommit      func()
 	onPreview     func()
@@ -149,6 +151,32 @@ func (s *failingStore) Restore(ctx context.Context, r store.Restore) (store.Rest
 func (s *failingStore) PreviewRestore(ctx context.Context, r store.Restore) (store.Restoration, error) {
 	s.runHook(false)
 	return s.Store.PreviewRestore(ctx, r)
+}
+
+func (s *failingStore) setLogErrors(accessErr, auditErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failAccess, s.failAudit = accessErr, auditErr
+}
+
+func (s *failingStore) RecordAccess(ctx context.Context, entry store.AccessEntry) (store.AccessEntry, error) {
+	s.mu.Lock()
+	err := s.failAccess
+	s.mu.Unlock()
+	if err != nil {
+		return store.AccessEntry{}, err
+	}
+	return s.Store.RecordAccess(ctx, entry)
+}
+
+func (s *failingStore) RecordAudit(ctx context.Context, entry store.AuditEntry) (store.AuditEntry, error) {
+	s.mu.Lock()
+	err := s.failAudit
+	s.mu.Unlock()
+	if err != nil {
+		return store.AuditEntry{}, err
+	}
+	return s.Store.RecordAudit(ctx, entry)
 }
 
 func (s *failingStore) WritesStopped() error {

@@ -387,8 +387,15 @@ func TestTokens(t *testing.T) {
 
 func TestStatus(t *testing.T) {
 	x := newTester(t)
-	session := x.signedIn("ana", false, false)
-	read := func() *answer { return x.do(call{method: get, path: "/status", session: session}).want(200, "") }
+	x.addZone("example.com")
+	viewer := x.signedIn("ana", false, false)
+	editor := x.signedIn("eva", false, false)
+	x.permit("ana", "example.com", auth.Viewer)
+	x.permit("eva", "example.com", auth.Editor)
+
+	read := func(session string) *answer {
+		return x.do(call{method: get, path: "/status", session: session}).want(200, "")
+	}
 	codes := func(a *answer) string {
 		list, _ := a.body["warnings"].([]any)
 		var out []string
@@ -398,16 +405,52 @@ func TestStatus(t *testing.T) {
 		}
 		return strings.Join(out, " ")
 	}
-	got := read()
-	if got.text("server") != "ns1" || got.text("state") != "synchronized" || got.body["pending_batches"] != 0.0 || codes(got) != "no_administrator backup_disabled" {
-		t.Errorf("alone: %s", got.raw)
+
+	// Non-administrators receive missing_secrets: 0 and warnings: [] even when
+	// no_administrator, writes_stopped, missing secrets, backup_failed, and certificate_not_renewed are active (D-0053).
+	x.store.missingPrivate = 4
+	x.store.writesStopped = errBroken
+	x.BackupStatus = func() BackupStatus {
+		return BackupStatus{Enabled: true, Failing: true, LastError: "PUT https://s3.internal/bucket/k: 403 AccessDenied"}
 	}
-	x.addAccount("bia", true)
+	x.CertStatus = func() CertStatus {
+		return CertStatus{RenewalFailing: true, LastError: "open /etc/udns/cert.pem: permission denied"}
+	}
+	for _, nonAdmin := range []struct {
+		name, session string
+	}{{"viewer", viewer}, {"editor", editor}} {
+		got := read(nonAdmin.session)
+		if got.text("server") != "ns1" || got.text("state") != "synchronized" || got.body["pending_batches"] != 0.0 ||
+			got.body["missing_secrets"] != 0.0 || codes(got) != "" {
+			t.Errorf("non-admin %s alone: %s", nonAdmin.name, got.raw)
+		}
+		if strings.Contains(string(got.raw), "/etc/udns") || strings.Contains(string(got.raw), "s3.internal") {
+			t.Errorf("non-admin %s leaked server error detail: %s", nonAdmin.name, got.raw)
+		}
+	}
+
+	// Administrators receive missing_secrets and all active warnings with sanitized details.
+	x.store.writesStopped = nil
+	x.BackupStatus = nil
+	x.CertStatus = nil
+	admin := x.signedIn("bia", true, false)
 	x.Peers, x.store.writesStopped = 2, errBroken
-	got = read()
-	if got.text("state") != "isolated" || got.body["peers_total"] != 2.0 || got.body["peers_connected"] != 0.0 || got.body["pending_batches"] != 3.0 ||
+	got := read(admin)
+	received := must[map[store.ServerID]uint64](t)(x.store.Received(t.Context()))
+	wantPending := float64(received[x.store.ServerID()])
+	if got.text("state") != "isolated" || got.body["peers_total"] != 2.0 || got.body["peers_connected"] != 0.0 ||
+		got.body["pending_batches"] != wantPending || got.body["missing_secrets"] != 4.0 ||
 		codes(got) != "writes_stopped backup_disabled" {
-		t.Errorf("in a group: %s", got.raw)
+		t.Errorf("admin in a group: %s", got.raw)
+	}
+	// Non-admin still sees sync state/counters, but missing_secrets: 0 and warnings: [].
+	for _, nonAdmin := range []struct {
+		name, session string
+	}{{"viewer", viewer}, {"editor", editor}} {
+		got = read(nonAdmin.session)
+		if got.text("state") != "isolated" || got.body["peers_total"] != 2.0 || got.body["missing_secrets"] != 0.0 || codes(got) != "" {
+			t.Errorf("non-admin %s in a group: %s", nonAdmin.name, got.raw)
+		}
 	}
 }
 

@@ -21,9 +21,15 @@ func TestCombinations(t *testing.T) {
 			where: "UDNS_HTTPS_ACME_ENABLED, UDNS_HTTPS_CERT_FILE", key: "https.acme.enabled, https.cert_file", msg: "not both"},
 		{name: "ACME without terms", env: env{"UDNS_HTTPS_ACME_ENABLED": "true"},
 			key: "https.acme.accept_terms", msg: "accepting the terms of service"},
-		{name: "ACME without HTTPS", yaml: "https:\n  listen: \"\"\n",
+		{name: "ACME without HTTPS or DoT", yaml: "https:\n  listen: \"\"\n",
 			env:   env{"UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"},
-			where: "config.yaml:2:3", key: "https.listen", msg: "HTTPS service, which is off"},
+			where: "config.yaml:2:3", key: "https.listen", msg: "HTTPS or DoT service, which are both off"},
+		{name: "ACME with DoT only and no HTTP or HTTPS",
+			yaml:  "http:\n  listen: \"\"\nhttps:\n  listen: \"\"\ndot:\n  listen: \":853\"\n",
+			env:   env{"UDNS_HTTPS_ACME_ENABLED": "true", "UDNS_HTTPS_ACME_ACCEPT_TERMS": "true"},
+			where: "UDNS_HTTPS_ACME_ENABLED",
+			key:   "https.acme.enabled, http.listen, https.listen",
+			msg:   "ACME requires http.listen (HTTP-01) or https.listen (TLS-ALPN-01)"},
 		{name: "DoT without TLS", yaml: "dot:\n  listen: \":853\"\n",
 			where: "config.yaml:2:3", key: "dot.listen", msg: "DoT requires a TLS certificate"},
 		{name: "DoT without TLS via env", env: env{"UDNS_DOT_LISTEN": ":2853"},
@@ -278,5 +284,15 @@ func TestDerivedValues(t *testing.T) {
 	})
 	if !f.GeoIP.Enabled() || !f.DoT.Enabled() || !f.DoH.Enabled {
 		t.Errorf("GeoIP=%v DoT=%v DoH=%v, want all enabled", f.GeoIP.Enabled(), f.DoT.Enabled(), f.DoH.Enabled)
+	}
+
+	// DoT + ACME with https.listen empty is valid when http.listen is active (HTTP-01).
+	g := mustLoad(t, "https:\n  listen: \"\"\n", env{
+		"UDNS_DOT_LISTEN":              ":853",
+		"UDNS_HTTPS_ACME_ENABLED":      "true",
+		"UDNS_HTTPS_ACME_ACCEPT_TERMS": "true",
+	})
+	if !g.DoT.Enabled() || g.HTTPS.Enabled() || !g.HTTPS.ACME.Enabled {
+		t.Errorf("DoT+ACME with HTTP-01: DoT=%v HTTPS=%v ACME=%v", g.DoT.Enabled(), g.HTTPS.Enabled(), g.HTTPS.ACME.Enabled)
 	}
 }

@@ -167,7 +167,7 @@ func (s *connections) add(n net.Conn) *conn {
 	}
 	var oldest *conn
 	switch {
-	case s.peers[c.peer] >= s.ofPeer && !s.trusted(c.peer):
+	case s.peers[c.peer] >= s.ofPeer && (s.trusted == nil || !s.trusted(c.peer)):
 		s.refused++
 		s.mu.Unlock()
 		return nil

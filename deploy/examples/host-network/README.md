@@ -3,7 +3,7 @@
 This example runs `udns-server` in a hardened, unprivileged, read-only container using `network_mode: host` on Linux.
 Host networking avoids Docker's bridge NAT and userland proxy so `udns-server` sees the **real client source IP** on
 every DNS query and HTTP/HTTPS connection — essential for accurate per-source DNS rate limiting and for source-IP /
-GeoIP views (planned in phase F6).
+GeoIP views.
 
 > **Linux only:** `network_mode: host` shares the host network stack natively on Linux servers. It is not intended for
 > Docker Desktop on macOS or Windows.
@@ -63,7 +63,7 @@ Copy `.env.example` to `.env` with `0600` permissions and generate the required 
 umask 077
 cp .env.example .env
 {
-  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm ghcr.io/patrickbrandao/udns-server:0.1.0 group secret)"
+  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm ghcr.io/patrickbrandao/udns-server:0.3.0 group secret)"
   echo "UDNS_BACKUP_KEY=$(openssl rand -hex 32)"
 } >> .env
 ```

@@ -14,16 +14,17 @@ queries, accepts edits, and synchronizes with every other server in a full mesh.
 | **Docker — behind Traefik** | Hosts sharing ports 80/443 with an existing reverse proxy | May be rewritten by Docker NAT | UID `10001`, `read_only`, `cap_drop: [ALL]` | [deploy/examples/traefik/README.md](../deploy/examples/traefik/README.md) |
 
 > **Source IP preservation:** When Docker forwards published ports through a bridge network, it can rewrite the client
-> IP of DNS queries to the bridge gateway. If you rely on per-source DNS rate limiting or plan to use source-IP / GeoIP
-> views (planned in phase F6), prefer **systemd** or **Docker with `network_mode: host`**.
+> IP of DNS queries to the bridge gateway. If you rely on per-source DNS rate limiting or source-IP / GeoIP
+> [views](views.md), prefer **systemd** or **Docker with `network_mode: host`**.
 
 ## Ports and firewall
 
 | Service | Host default | Container default | Protocol | Exposure |
 |---|---|---|---|---|
 | Authoritative DNS | `53` | `2053` | UDP and TCP | Public (DNS resolvers) |
-| HTTP (web/API/ACME HTTP-01) | `80` | `2080` | TCP | Public if using ACME HTTP-01 or HTTP-to-HTTPS proxy; remote sign-in over plain HTTP is refused |
-| HTTPS (web/API/MCP/ACME TLS-ALPN-01) | `443` | `2443` | TCP | Operators, API clients, MCP clients |
+| DNS over TLS ([DoT](dot-doh.md), optional) | `853` | `2853` | TCP | Public (DoT resolvers, when `dot.listen` is set) |
+| HTTP (web/API/ACME HTTP-01/DoH behind proxy) | `80` | `2080` | TCP | Public if using ACME HTTP-01 or HTTP-to-HTTPS proxy; remote sign-in over plain HTTP is refused |
+| HTTPS (web/API/MCP/DoH `/dns-query`/ACME TLS-ALPN-01) | `443` | `2443` | TCP | Operators, API clients, MCP clients, DoH clients (when `doh.enabled: true`) |
 | Synchronization | `2054` | `2054` | TCP | **Restrict in firewall to other servers in the group** |
 | Metrics and health (`/metrics`, `/healthz`, `/readyz`) | `127.0.0.1:2055` | `127.0.0.1:2055` | TCP | **Loopback only** (unauthenticated) |
 
@@ -34,8 +35,9 @@ your group can reach it. Use IP addresses (not hostnames hosted by the group its
 
 ## HTTP and HTTPS modes
 
-`udns-server` serves the embedded web interface at `/`, the HTTP API at `/api/v1`, and the MCP server at `/mcp`. Choose
-one of the three supported HTTP modes:
+`udns-server` serves the embedded web interface at `/`, the HTTP API at `/api/v1`, the MCP server at `/mcp`, and
+(when `doh.enabled: true`) DNS over HTTPS ([DoH](dot-doh.md)) at `/dns-query`. Choose one of the three supported HTTP
+modes:
 
 | Mode | TLS termination | Client IP source | Configuration |
 |---|---|---|---|

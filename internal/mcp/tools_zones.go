@@ -161,6 +161,7 @@ func viewZone(z store.ZoneInfo, role auth.Role, stale []string) zoneView {
 		Serial:          z.Newest.Serial(),
 		UpdatedAt:       instantOf(z.Newest),
 		DNSSEC:          string(z.DNSSEC),
+		QueryLog:        toggle{Enabled: z.QueryLogEnabled, Until: z.QueryLogUntil},
 		StaleChallenges: append([]string{}, stale...),
 		ContentVersion:  z.Newest.String(),
 		Version:         z.Version.String(),
@@ -263,7 +264,7 @@ func (s *Server) toolListZones(r *request, args jsontext.Value) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if role != "" && strings.Contains(nameText(z.Zone), search) && (logged == nil || !*logged) {
+		if role != "" && strings.Contains(nameText(z.Zone), search) && (logged == nil || z.QueryLogEnabled == *logged) {
 			zones = append(zones, seenZone{z, role})
 		}
 	}
@@ -390,6 +391,7 @@ func (s *Server) toolCreateZone(r *request, args jsontext.Value) (any, error) {
 	}
 	view := viewZone(z, auth.Administrator, nil)
 	s.security(r, ulog.LevelInfo, "zone created", ulog.String("zone", view.Name))
+	s.audit(r, "zone.create", view.Name, "")
 	return view, nil
 }
 
@@ -464,5 +466,6 @@ func (s *Server) toolDeleteZone(r *request, args jsontext.Value) (any, error) {
 		return nil, err
 	}
 	s.security(r, ulog.LevelInfo, "zone deleted", ulog.String("zone", nameText(zone)))
+	s.audit(r, "zone.delete", nameText(zone), "")
 	return map[string]any{"deleted": true, "zone": nameText(zone)}, nil
 }

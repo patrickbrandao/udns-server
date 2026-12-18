@@ -17,7 +17,7 @@ owned by `root`:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-sudo install -o root -g root -m 0755 udns-server_0.1.0_linux_amd64 /usr/local/bin/udns-server
+sudo install -o root -g root -m 0755 udns-server_0.3.0_linux_amd64 /usr/local/bin/udns-server
 /usr/local/bin/udns-server version
 ```
 
@@ -119,9 +119,9 @@ After signing in to the web interface on the first server and changing the tempo
 
 ## Reloading without restart
 
-Sending `SIGHUP` via systemd reloads `log.level`, `http.trusted_proxies`, `https.cert_file`/`https.key_file` (when
-HTTPS is already enabled) and `sync.group_secret`/`sync.group_secret_previous` (when synchronization is already
-running) without dropping DNS queries:
+Sending `SIGHUP` via systemd reloads `log.level`, `http.trusted_proxies`, `geoip.file` (reloading or disabling the
+GeoIP MMDB database), `https.cert_file`/`https.key_file` (when HTTPS or DoT is already enabled with PEM files) and
+`sync.group_secret`/`sync.group_secret_previous` (when synchronization is already running) without dropping DNS queries:
 
 ```sh
 sudo -u udns /usr/local/bin/udns-server config check --config /etc/udns/server/config.yaml
