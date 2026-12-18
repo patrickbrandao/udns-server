@@ -862,3 +862,90 @@ func TestRestoreZonePreservesViewsAndOverrides(t *testing.T) {
 		t.Fatalf("last view override missing after multi-batch restore: %v", err)
 	}
 }
+
+func TestRestoreNewGroupRollsBackMasterKeyOnDBRenameFailure(t *testing.T) {
+	ctx := context.Background()
+	key := testKey(t, 0x73)
+
+	// Build a valid backup from a small source store.
+	srcStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srcStore.Close() }()
+	blob, hdr, err := CreateBytes(ctx, srcStore, "ns1", key, time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bp := filepath.Join(t.TempDir(), formatBackupFilename(hdr.CreatedAt, "ns1"))
+	if err := os.WriteFile(bp, blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Existing master.key + WAL/SHM sidecars + directory at udns.db (causes os.Rename(file, dir) to fail).
+	targetDir := t.TempDir()
+	origKey := []byte("0123456789abcdef0123456789abcdef")
+	origWal := []byte("existing-wal-data")
+	origShm := []byte("existing-shm-data")
+	if err := os.WriteFile(filepath.Join(targetDir, "master.key"), origKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "udns.db-wal"), origWal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "udns.db-shm"), origShm, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Make udns.db a non-empty directory so renaming the staged regular file over it fails on both macOS and Linux.
+	if err := os.MkdirAll(filepath.Join(targetDir, "udns.db", "blocker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := RestoreNewGroup(ctx, bp, key, targetDir, true); err == nil {
+		t.Fatal("expected RestoreNewGroup to fail when udns.db is a directory")
+	}
+
+	// Original master.key MUST have been restored intact, and WAL/SHM sidecars MUST remain untouched!
+	gotKey, err := os.ReadFile(filepath.Join(targetDir, "master.key"))
+	if err != nil {
+		t.Fatalf("read restored master.key: %v", err)
+	}
+	if !bytes.Equal(gotKey, origKey) {
+		t.Fatalf("master.key was NOT rolled back on udns.db rename failure: got %q, want %q", gotKey, origKey)
+	}
+	gotWal, err := os.ReadFile(filepath.Join(targetDir, "udns.db-wal"))
+	if err != nil || !bytes.Equal(gotWal, origWal) {
+		t.Fatalf("udns.db-wal was prematurely deleted or altered: (%q, %v)", gotWal, err)
+	}
+	gotShm, err := os.ReadFile(filepath.Join(targetDir, "udns.db-shm"))
+	if err != nil || !bytes.Equal(gotShm, origShm) {
+		t.Fatalf("udns.db-shm was prematurely deleted or altered: (%q, %v)", gotShm, err)
+	}
+
+	// 2. No pre-existing master.key + directory blocking udns.db -> no stray master.key left behind on rollback.
+	noKeyDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(noKeyDir, "udns.db", "blocker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreNewGroup(ctx, bp, key, noKeyDir, true); err == nil {
+		t.Fatal("expected RestoreNewGroup to fail when udns.db is a directory (no pre-existing master.key)")
+	}
+	if _, err := os.Lstat(filepath.Join(noKeyDir, "master.key")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stray master.key remained after failed udns.db rename (err=%v)", err)
+	}
+
+	// 3. Symlink schema sidecar must be rejected BEFORE touching existing master.key.
+	symSideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(symSideDir, "master.key"), origKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/hosts", filepath.Join(symSideDir, "udns.db.schema-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreNewGroup(ctx, bp, key, symSideDir, true); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("symlink schema sidecar err = %v, want ErrSymlink", err)
+	}
+	if gotKey2, err := os.ReadFile(filepath.Join(symSideDir, "master.key")); err != nil || !bytes.Equal(gotKey2, origKey) {
+		t.Fatalf("master.key modified despite symlink schema sidecar rejection: (%q, %v)", gotKey2, err)
+	}
+}

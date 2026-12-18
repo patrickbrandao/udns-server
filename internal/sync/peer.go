@@ -55,21 +55,25 @@ type peerConn struct {
 	dropOnce  sync.Once
 	wg        sync.WaitGroup
 
-	mu            sync.Mutex
-	hasPeerHave   bool
-	peerWaiting   bool
-	peerHave      map[store.ServerID]uint64
-	peerMissing   []store.Version
-	missingCursor store.Version
-	sentSeq       map[store.ServerID]uint64
-	sentAt        map[sentBatchKey]time.Duration
-	resentPrivate map[store.Version]bool
-	snapshotSent  bool
-	pendingPings  map[int64]time.Duration
-	lastServed    []servedKey
-	closed        bool
-	closedForAuth atomic.Bool
-	peerRemovedUs atomic.Bool
+	mu               sync.Mutex
+	hasPeerHave      bool
+	peerWaiting      bool
+	peerHave         map[store.ServerID]uint64
+	peerMissing      []store.Version
+	peerMissingPrev  map[store.Version]struct{}
+	peerMissingCycle map[store.Version]struct{}
+	peerMissingLast  store.Version
+	missingCursor    store.Version
+	sentSeq          map[store.ServerID]uint64
+	sentAt           map[sentBatchKey]time.Duration
+	resentPrivate    map[store.Version]bool
+	snapshotSent     bool
+	snapshotTarget   map[store.ServerID]uint64
+	pendingPings     map[int64]time.Duration
+	lastServed       []servedKey
+	closed           bool
+	closedForAuth    atomic.Bool
+	peerRemovedUs    atomic.Bool
 }
 
 func newPeerConn(
@@ -119,6 +123,10 @@ func (c *peerConn) close() {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
 		c.closed = true
+		c.peerMissing = nil
+		clear(c.peerMissingPrev)
+		clear(c.peerMissingCycle)
+		c.peerMissingLast = store.Version{}
 		c.mu.Unlock()
 		c.cancel()
 		_ = c.tlsConn.Close()
@@ -505,7 +513,12 @@ func (c *peerConn) handleHave(msg msgHave) bool {
 	c.hasPeerHave = true
 	c.peerHave = parsed
 	c.peerMissing = missing
+	c.updatePeerMissingTrackedLocked(missing)
 	c.peerWaiting = msg.Waiting
+	if c.snapshotSent && c.snapshotTarget != nil && !msg.Waiting && summaryReached(parsed, c.snapshotTarget) {
+		c.snapshotSent = false
+		c.snapshotTarget = nil
+	}
 	for orig, seq := range parsed {
 		if c.sentSeq[orig] < seq {
 			c.sentSeq[orig] = seq
@@ -523,6 +536,81 @@ func (c *peerConn) handleHave(msg msgHave) bool {
 
 	c.engine.recordPeerHave(c.peerID, parsed, msg.State, msg.Served, measuredLag)
 	c.notifySync()
+	return true
+}
+
+// updatePeerMissingTrackedLocked accumulates paginated MissingPrivate versions across full
+// rotation cycles (bounded by maxPeerMissingTracked) so PeerMissingPrivate protects every
+// requested version even when a peer has more than maxMissingPrivatePerMsg (256) entries,
+// while pruning resolved versions once a full cycle completes or the peer reports none.
+func (c *peerConn) updatePeerMissingTrackedLocked(missing []store.Version) {
+	if len(missing) == 0 {
+		clear(c.peerMissingPrev)
+		clear(c.peerMissingCycle)
+		c.peerMissingLast = store.Version{}
+		return
+	}
+
+	var pageMin, pageMax store.Version
+	for _, v := range missing {
+		if v.IsZero() {
+			continue
+		}
+		if pageMin.IsZero() || v.Less(pageMin) {
+			pageMin = v
+		}
+		if pageMax.IsZero() || pageMax.Less(v) {
+			pageMax = v
+		}
+	}
+	if pageMin.IsZero() {
+		clear(c.peerMissingPrev)
+		clear(c.peerMissingCycle)
+		c.peerMissingLast = store.Version{}
+		return
+	}
+
+	// Cursor wrapped around to an earlier version (exact multiple of page size or early wrap):
+	// promote the just-finished cycle so versions absent from it are pruned.
+	if !c.peerMissingLast.IsZero() && !c.peerMissingLast.Less(pageMin) {
+		c.peerMissingPrev = c.peerMissingCycle
+		c.peerMissingCycle = nil
+		c.peerMissingLast = store.Version{}
+	}
+
+	if c.peerMissingCycle == nil {
+		c.peerMissingCycle = make(map[store.Version]struct{}, min(len(missing), maxPeerMissingTracked))
+	}
+	for _, v := range missing {
+		if v.IsZero() {
+			continue
+		}
+		if _, exists := c.peerMissingCycle[v]; exists {
+			continue
+		}
+		if len(c.peerMissingCycle) >= maxPeerMissingTracked {
+			break
+		}
+		c.peerMissingCycle[v] = struct{}{}
+	}
+
+	if len(missing) < maxMissingPrivatePerMsg {
+		// Short page marks the end of the pagination cycle (or a single-page full set).
+		c.peerMissingPrev = c.peerMissingCycle
+		c.peerMissingCycle = nil
+		c.peerMissingLast = store.Version{}
+		return
+	}
+
+	c.peerMissingLast = pageMax
+}
+
+func summaryReached(have, target map[store.ServerID]uint64) bool {
+	for orig, seq := range target {
+		if have[orig] < seq {
+			return false
+		}
+	}
 	return true
 }
 
@@ -913,6 +1001,7 @@ func (c *peerConn) pushNeeded() bool {
 func (c *peerConn) sendSnapshot() bool {
 	c.mu.Lock()
 	c.snapshotSent = true
+	c.snapshotTarget = nil
 	c.mu.Unlock()
 
 	encodeChunk := func(chunk store.SnapshotChunk) ([]byte, error) {
@@ -923,7 +1012,11 @@ func (c *peerConn) sendSnapshot() bool {
 		return c.engine.encodeWireFrame(msgTypeSnapshot, raw)
 	}
 
+	var target map[store.ServerID]uint64
 	err := c.engine.store.ExportSnapshot(c.ctx, func(chunk store.SnapshotChunk) error {
+		if chunk.Start {
+			target = maps.Clone(chunk.Received)
+		}
 		frame, err := encodeChunk(chunk)
 		if err != nil {
 			return err
@@ -943,6 +1036,18 @@ func (c *peerConn) sendSnapshot() bool {
 		c.close()
 		return false
 	}
+	if target == nil {
+		target = map[store.ServerID]uint64{}
+	}
+	c.mu.Lock()
+	if c.hasPeerHave && !c.peerWaiting && summaryReached(c.peerHave, target) {
+		c.snapshotSent = false
+		c.snapshotTarget = nil
+	} else {
+		c.snapshotTarget = target
+	}
+	c.mu.Unlock()
+
 	c.engine.snapshotsSent.Add(1)
 	c.engine.logInfo("sent synchronization snapshot",
 		ulog.String("peer_id", c.peerID.String()),

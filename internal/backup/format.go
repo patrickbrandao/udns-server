@@ -185,14 +185,18 @@ func decodeChunks(payload []byte) ([]store.SnapshotChunk, VerifyResult, error) {
 	if len(payload) < 4 {
 		return nil, VerifyResult{}, fmt.Errorf("%w: truncated chunk count", ErrCorruptPayload)
 	}
-	count := int(binary.BigEndian.Uint32(payload[:4]))
-	if count == 0 {
+	rawCount := binary.BigEndian.Uint32(payload[:4])
+	if rawCount == 0 {
 		return nil, VerifyResult{}, fmt.Errorf("%w: snapshot contains zero chunks", ErrCorruptPayload)
 	}
-	if count > maxChunkCount {
-		return nil, VerifyResult{}, fmt.Errorf("%w: chunk count %d exceeds limit", ErrPayloadTooLarge, count)
+	if rawCount > maxChunkCount {
+		return nil, VerifyResult{}, fmt.Errorf("%w: chunk count %d exceeds limit", ErrPayloadTooLarge, rawCount)
 	}
+	count := int(rawCount)
 	pos := 4
+	if count > (len(payload)-pos)/4 {
+		return nil, VerifyResult{}, fmt.Errorf("%w: chunk count %d exceeds remaining payload size", ErrCorruptPayload, count)
+	}
 	chunks := make([]store.SnapshotChunk, 0, count)
 	var summary VerifyResult
 	summary.ChunkCount = count

@@ -549,3 +549,26 @@ func TestFormatEdgeCases(t *testing.T) {
 	}
 	_ = raw0
 }
+
+func TestDecodeChunksRejectsOversizedCountBeforeAllocation(t *testing.T) {
+	// Claim maxChunkCount (1 Mi) chunks in a 12-byte payload -> must fail immediately with ErrCorruptPayload.
+	hugeCountPayload := make([]byte, 12)
+	binary.BigEndian.PutUint32(hugeCountPayload[:4], maxChunkCount)
+	if _, _, err := decodeChunks(hugeCountPayload); !errors.Is(err, ErrCorruptPayload) {
+		t.Fatalf("huge count on tiny payload err = %v, want ErrCorruptPayload", err)
+	}
+
+	// Boundary: count=2 requires at least 2*4 = 8 remaining bytes; 7 remaining bytes must fail.
+	shortPayload := make([]byte, 4+7)
+	binary.BigEndian.PutUint32(shortPayload[:4], 2)
+	if _, _, err := decodeChunks(shortPayload); !errors.Is(err, ErrCorruptPayload) {
+		t.Fatalf("count=2 with 7 trailing bytes err = %v, want ErrCorruptPayload", err)
+	}
+
+	// Uint32 max (0xffffffff) must fail with ErrPayloadTooLarge without int overflow.
+	maxU32Payload := make([]byte, 12)
+	binary.BigEndian.PutUint32(maxU32Payload[:4], 0xffffffff)
+	if _, _, err := decodeChunks(maxU32Payload); !errors.Is(err, ErrPayloadTooLarge) {
+		t.Fatalf("count=0xffffffff err = %v, want ErrPayloadTooLarge", err)
+	}
+}

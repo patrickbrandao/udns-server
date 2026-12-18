@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -79,11 +80,14 @@ func RestoreNewGroup(ctx context.Context, backupPath string, key []byte, targetD
 	}
 	defer func() { _ = lockFile.Close() }()
 
-	// Reject symlinks at critical database paths before writing.
+	// Reject symlinks at critical database paths and stale schema sidecars before writing.
 	for _, name := range []string{"udns.db", "udns.db-wal", "udns.db-shm", "master.key"} {
 		if info, lerr := os.Lstat(filepath.Join(targetAbs, name)); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("backup: target %s: %w", name, ErrSymlink)
 		}
+	}
+	if err := checkOldStoreSidecars(targetAbs); err != nil {
+		return nil, err
 	}
 
 	// 4. Stage the restored database in a private temporary folder inside targetAbs so any
@@ -110,16 +114,37 @@ func RestoreNewGroup(ctx context.Context, backupPath string, key []byte, targetD
 		return nil, fmt.Errorf("backup: close staged store: %w", err)
 	}
 
-	// 5. Remove stale database sidecar files in targetAbs and move master.key + udns.db into place.
+	// 5. Preserve a temporary copy of the existing master.key (if any) inside stageDir
+	// before replacing master.key and udns.db so a failed udns.db rename can roll back
+	// master.key without leaving the old database unreadable or destroying its WAL sidecars.
+	stageMaster := filepath.Join(stageDir, "master.key")
+	dstMaster := filepath.Join(targetAbs, "master.key")
+	oldMasterBak := filepath.Join(stageDir, "master.key.prev")
+	hadOldMaster, err := copyExistingFile(dstMaster, oldMasterBak)
+	if err != nil {
+		return nil, fmt.Errorf("backup: preserve existing master.key: %w", err)
+	}
+
+	if err := os.Rename(stageMaster, dstMaster); err != nil {
+		return nil, fmt.Errorf("backup: install master.key: %w", err)
+	}
+
+	stageDB := filepath.Join(stageDir, "udns.db")
+	dstDB := filepath.Join(targetAbs, "udns.db")
+	if err := os.Rename(stageDB, dstDB); err != nil {
+		if hadOldMaster {
+			if rerr := os.Rename(oldMasterBak, dstMaster); rerr != nil {
+				return nil, fmt.Errorf("backup: install udns.db: %w (rollback master.key: %w)", err, rerr)
+			}
+		} else {
+			_ = os.Remove(dstMaster)
+		}
+		return nil, fmt.Errorf("backup: install udns.db: %w", err)
+	}
+
+	// Remove stale database sidecar files only after udns.db is atomically in place.
 	if err := cleanOldStoreSidecars(targetAbs); err != nil {
 		return nil, err
-	}
-	for _, name := range []string{"master.key", "udns.db"} {
-		src := filepath.Join(stageDir, name)
-		dst := filepath.Join(targetAbs, name)
-		if err := os.Rename(src, dst); err != nil {
-			return nil, fmt.Errorf("backup: install %s: %w", name, err)
-		}
 	}
 	// If WAL remained in staging (unexpected after Close, but handled safely), move it too.
 	for _, side := range []string{"udns.db-wal", "udns.db-shm"} {
@@ -193,6 +218,71 @@ func lockDirectory(dir string) (*os.File, error) {
 		return nil, fmt.Errorf("backup: lock target directory: %w", err)
 	}
 	return f, nil
+}
+
+// copyExistingFile copies src to dst with 0o600 permissions if src exists, rejecting symlinks.
+// It returns (false, nil) when src does not exist.
+func copyExistingFile(src, dst string) (bool, error) {
+	//nolint:gosec // G304: src is the validated target master.key path; O_NOFOLLOW rejects symlinks
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if info, lerr := os.Lstat(src); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return false, ErrSymlink
+		}
+		return false, err
+	}
+	defer func() { _ = in.Close() }()
+
+	info, err := in.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%s is not a regular file", filepath.Base(src))
+	}
+	data, err := io.ReadAll(io.LimitReader(in, 1<<20))
+	if err != nil {
+		return false, err
+	}
+	defer clear(data)
+
+	//nolint:gosec // G304: dst is inside the private 0700 staging directory
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return false, err
+	}
+	if _, err := out.Write(data); err != nil {
+		_ = out.Close()
+		return false, err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return false, err
+	}
+	if err := out.Close(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func checkOldStoreSidecars(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("backup: read target directory: %w", err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name == "udns.db-wal" || name == "udns.db-shm" || strings.HasPrefix(name, "udns.db.schema-") {
+			full := filepath.Join(dir, name)
+			if fi, lerr := os.Lstat(full); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("backup: target %s: %w", name, ErrSymlink)
+			}
+		}
+	}
+	return nil
 }
 
 func cleanOldStoreSidecars(dir string) error {

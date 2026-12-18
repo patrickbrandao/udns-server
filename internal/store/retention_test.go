@@ -394,16 +394,16 @@ func TestRetentionReserves(t *testing.T) {
 		srv := newServer(t)
 		s := srv.Store
 		zk := ZoneKey(name(testZone))
-		srv.commit(t, newZone(testZone)...)
+		rCreate := srv.commit(t, newZone(testZone)...)
 		srv.commit(t, EditItem{Key: zk, Base: srv.item(t, zk).Version})
 
-		// Plant a reserve entry belonging to the deleted zone (simulating a late orphan reserve).
+		// Plant a reserve entry belonging to the deleted zone generation (zone_created < floor).
 		lateVer := Version{Time: milliseconds(srv.clock) + 1000, Server: ServerID(0x55)}
 		if err := s.update(ctx, func(tx *txn) error {
 			k := RRsetKey(name(testZone), name("orphan."+testZone), dns.TypeA)
 			_, err := tx.exec(`INSERT INTO reserve (zone, view, name, type, kind, account, id, version, value, private, private_missing, zone_created, account_created)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
-				append(k.changeArgs(), lateVer.bytes(), []byte{0, 0, 0, 60}, lateVer.bytes(), Version{}.bytes())...)
+				append(k.changeArgs(), lateVer.bytes(), []byte{0, 0, 0, 60}, rCreate.Version.bytes(), Version{}.bytes())...)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -922,4 +922,381 @@ func TestRetentionVersionConfirmedAllMissingBatchAboveMinSeq(t *testing.T) {
 			t.Fatalf("reserve not purged at peerSeq=3 (nextSeq-1): rep=%+v", rep)
 		}
 	})
+}
+
+func TestRetentionProtectsFutureReservesAndData(t *testing.T) {
+	t.Run("default zone tombstone preserves future reserve and orphan data", func(t *testing.T) {
+		ctx := t.Context()
+		srv := newServer(t)
+		s := srv.Store
+		zk := ZoneKey(name(testZone))
+		rCreate := srv.commit(t, newZone(testZone)...)
+		rDel := srv.commit(t, EditItem{Key: zk, Base: srv.item(t, zk).Version})
+		floor := rDel.Version
+
+		// Plant an out-of-order future reserve (zone_created >= floor) and an older generation reserve (< floor).
+		futureCreated := Version{Time: floor.Time + 500, Server: ServerID(0x61)}
+		futureVer := Version{Time: floor.Time + 600, Server: ServerID(0x61)}
+		oldVer := Version{Time: floor.Time - 10, Server: ServerID(0x62)}
+		kFuture := RRsetKey(name(testZone), name("future."+testZone), dns.TypeA)
+		kOld := RRsetKey(name(testZone), name("old."+testZone), dns.TypeA)
+
+		if err := s.update(ctx, func(tx *txn) error {
+			if _, err := tx.exec(`INSERT INTO reserve (zone, view, name, type, kind, account, id, version, value, private, private_missing, zone_created, account_created)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+				append(kFuture.changeArgs(), futureVer.bytes(), []byte{0, 0, 0, 60}, futureCreated.bytes(), Version{}.bytes())...); err != nil {
+				return err
+			}
+			_, err := tx.exec(`INSERT INTO reserve (zone, view, name, type, kind, account, id, version, value, private, private_missing, zone_created, account_created)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+				append(kOld.changeArgs(), oldVer.bytes(), []byte{0, 0, 0, 60}, rCreate.Version.bytes(), Version{}.bytes())...)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Even past sync_min with all peers confirmed, the zone tombstone and future reserve must survive.
+		srv.clock = srv.clock.Add(DefaultRetentionSyncMin + time.Hour)
+		rep, err := s.Purge(ctx, RetentionOptions{})
+		if err != nil {
+			t.Fatalf("Purge: %v", err)
+		}
+		if rep.Reserves != 0 {
+			t.Fatalf("Purge deleted %d reserves while future reserve existed", rep.Reserves)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM item WHERE kind = 'zone' AND zone = ? AND view = ''", nameKey(zk.Zone)); got != 1 {
+			t.Fatalf("default zone tombstone purged despite future reserve (count=%d)", got)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE zone = ? AND zone_created >= ?", nameKey(zk.Zone), floor.bytes()); got != 1 {
+			t.Fatalf("future reserve was deleted (count=%d)", got)
+		}
+
+		// Defense-in-depth: direct purgeReserves with floor removes only zone_created < floor.
+		if err := s.update(ctx, func(tx *txn) error {
+			var r RetentionReport
+			return purgeReserves(
+				tx,
+				VersionAt(srv.clock),
+				[]purgedZoneKey{{zone: nameKey(zk.Zone), view: "", floor: floor}},
+				nil,
+				func(Version) bool { return true },
+				func(Version) bool { return false },
+				&r,
+			)
+		}); err != nil {
+			t.Fatalf("purgeReserves: %v", err)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE zone = ? AND zone_created < ?", nameKey(zk.Zone), floor.bytes()); got != 0 {
+			t.Fatalf("old-generation reserve was not removed (count=%d)", got)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE zone = ? AND zone_created >= ?", nameKey(zk.Zone), floor.bytes()); got != 1 {
+			t.Fatalf("purgeReserves deleted future-generation reserve (count=%d)", got)
+		}
+
+		// Also verify future orphan rrset and child item independently block default-zone tombstone removal.
+		if err := s.update(ctx, func(tx *txn) error {
+			if _, err := tx.exec("DELETE FROM reserve"); err != nil {
+				return err
+			}
+			_, err := tx.exec(`INSERT INTO rrset (zone, view, name, type, version, value, zone_created, active)
+				VALUES (?, '', ?, ?, ?, ?, ?, 1)`,
+				nameKey(zk.Zone), nameKey(name("future-rr."+testZone)), int64(dns.TypeA), futureVer.bytes(), []byte{0, 0, 0, 60}, futureCreated.bytes())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Purge(ctx, RetentionOptions{}); err != nil {
+			t.Fatalf("Purge with future rrset: %v", err)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM item WHERE kind = 'zone' AND zone = ? AND view = ''", nameKey(zk.Zone)); got != 1 {
+			t.Fatalf("default zone tombstone purged despite future orphan rrset")
+		}
+
+		if err := s.update(ctx, func(tx *txn) error {
+			if _, err := tx.exec("DELETE FROM rrset WHERE zone = ?", nameKey(zk.Zone)); err != nil {
+				return err
+			}
+			dk := Key{Kind: KindDNSSEC, Zone: zk.Zone}
+			_, err := tx.exec(`INSERT INTO item (kind, zone, view, account, id, version, value, private, private_missing, zone_created, account_created, floor, created, newest)
+				VALUES (?, ?, '', '', '', ?, ?, NULL, 0, ?, ?, ?, ?, ?)`,
+				string(dk.Kind), nameKey(zk.Zone), futureVer.bytes(), []byte(`{}`), futureCreated.bytes(), Version{}.bytes(), Version{}.bytes(), Version{}.bytes(), Version{}.bytes())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Purge(ctx, RetentionOptions{}); err != nil {
+			t.Fatalf("Purge with future child item: %v", err)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM item WHERE kind = 'zone' AND zone = ? AND view = ''", nameKey(zk.Zone)); got != 1 {
+			t.Fatalf("default zone tombstone purged despite future child item")
+		}
+	})
+
+	t.Run("named view tombstone preserves future reserve and orphan data", func(t *testing.T) {
+		ctx := t.Context()
+		srv := newServer(t)
+		s := srv.Store
+		z := name(testZone)
+		srv.commit(t, newZone(testZone)...)
+		vk := ZoneViewKey(z, "eu")
+		rView := srv.commit(t, EditItem{Key: vk, Value: Value{Data: []byte(`{"priority":10,"countries":["DE"]}`)}})
+		rDelView := srv.commit(t, EditItem{Key: vk, Base: rView.Version})
+		floor := rDelView.Version
+
+		futureCreated := Version{Time: floor.Time + 500, Server: ServerID(0x71)}
+		futureVer := Version{Time: floor.Time + 600, Server: ServerID(0x71)}
+		oldVer := Version{Time: floor.Time - 10, Server: ServerID(0x72)}
+		kFuture := RRsetViewKey(z, "eu", name("future."+testZone), dns.TypeA)
+		kOld := RRsetViewKey(z, "eu", name("old."+testZone), dns.TypeA)
+
+		if err := s.update(ctx, func(tx *txn) error {
+			if _, err := tx.exec(`INSERT INTO reserve (zone, view, name, type, kind, account, id, version, value, private, private_missing, zone_created, account_created)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+				append(kFuture.changeArgs(), futureVer.bytes(), []byte{0, 0, 0, 60}, futureCreated.bytes(), Version{}.bytes())...); err != nil {
+				return err
+			}
+			_, err := tx.exec(`INSERT INTO reserve (zone, view, name, type, kind, account, id, version, value, private, private_missing, zone_created, account_created)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+				append(kOld.changeArgs(), oldVer.bytes(), []byte{0, 0, 0, 60}, rView.Version.bytes(), Version{}.bytes())...)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		srv.clock = srv.clock.Add(DefaultRetentionSyncMin + time.Hour)
+		rep, err := s.Purge(ctx, RetentionOptions{})
+		if err != nil {
+			t.Fatalf("Purge: %v", err)
+		}
+		if rep.Reserves != 0 {
+			t.Fatalf("Purge deleted %d reserves while future view reserve existed", rep.Reserves)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM item WHERE kind = 'zone' AND zone = ? AND view = 'eu'", nameKey(z)); got != 1 {
+			t.Fatalf("named view tombstone purged despite future reserve (count=%d)", got)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE zone = ? AND view = 'eu' AND zone_created >= ?", nameKey(z), floor.bytes()); got != 1 {
+			t.Fatalf("future named-view reserve was deleted (count=%d)", got)
+		}
+
+		// Defense-in-depth: direct purgeReserves for view deletes only zone_created < floor.
+		if err := s.update(ctx, func(tx *txn) error {
+			var r RetentionReport
+			return purgeReserves(
+				tx,
+				VersionAt(srv.clock),
+				[]purgedZoneKey{{zone: nameKey(z), view: "eu", floor: floor}},
+				nil,
+				func(Version) bool { return true },
+				func(Version) bool { return false },
+				&r,
+			)
+		}); err != nil {
+			t.Fatalf("purgeReserves(view): %v", err)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE zone = ? AND view = 'eu' AND zone_created < ?", nameKey(z), floor.bytes()); got != 0 {
+			t.Fatalf("old named-view reserve not deleted (count=%d)", got)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE zone = ? AND view = 'eu' AND zone_created >= ?", nameKey(z), floor.bytes()); got != 1 {
+			t.Fatalf("future named-view reserve deleted by purgeReserves (count=%d)", got)
+		}
+
+		// Also verify future orphan view rrset blocks named-view tombstone purge.
+		if err := s.update(ctx, func(tx *txn) error {
+			if _, err := tx.exec("DELETE FROM reserve"); err != nil {
+				return err
+			}
+			_, err := tx.exec(`INSERT INTO rrset (zone, view, name, type, version, value, zone_created, active)
+				VALUES (?, 'eu', ?, ?, ?, ?, ?, 1)`,
+				nameKey(z), nameKey(name("future-view-rr."+testZone)), int64(dns.TypeA), futureVer.bytes(), []byte{0, 0, 0, 60}, futureCreated.bytes())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Purge(ctx, RetentionOptions{}); err != nil {
+			t.Fatalf("Purge with future view rrset: %v", err)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM item WHERE kind = 'zone' AND zone = ? AND view = 'eu'", nameKey(z)); got != 1 {
+			t.Fatalf("named view tombstone purged despite future view rrset")
+		}
+	})
+
+	t.Run("account tombstone preserves future reserve and child item", func(t *testing.T) {
+		ctx := t.Context()
+		srv := newServer(t)
+		s := srv.Store
+		accKey := Key{Kind: KindAccount, Account: "future-acc"}
+		rAcc := srv.commit(t, data(accKey, `{"role":"editor"}`, "pw1"))
+		rDelAcc := srv.commit(t, EditItem{Key: accKey, Base: rAcc.Version})
+		floor := rDelAcc.Version
+
+		futureCreated := Version{Time: floor.Time + 500, Server: ServerID(0x81)}
+		futureVer := Version{Time: floor.Time + 600, Server: ServerID(0x81)}
+		oldVer := Version{Time: floor.Time - 10, Server: ServerID(0x82)}
+		kFuture := Key{Kind: KindToken, Account: "future-acc", ID: "tok-future"}
+		kOld := Key{Kind: KindToken, Account: "future-acc", ID: "tok-old"}
+
+		if err := s.update(ctx, func(tx *txn) error {
+			if _, err := tx.exec(`INSERT INTO reserve (zone, view, name, type, kind, account, id, version, value, private, private_missing, zone_created, account_created)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+				append(kFuture.changeArgs(), futureVer.bytes(), []byte(`{"name":"future"}`), Version{}.bytes(), futureCreated.bytes())...); err != nil {
+				return err
+			}
+			_, err := tx.exec(`INSERT INTO reserve (zone, view, name, type, kind, account, id, version, value, private, private_missing, zone_created, account_created)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+				append(kOld.changeArgs(), oldVer.bytes(), []byte(`{"name":"old"}`), Version{}.bytes(), rAcc.Version.bytes())...)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		srv.clock = srv.clock.Add(DefaultRetentionSyncMin + time.Hour)
+		rep, err := s.Purge(ctx, RetentionOptions{})
+		if err != nil {
+			t.Fatalf("Purge: %v", err)
+		}
+		if rep.Reserves != 0 {
+			t.Fatalf("Purge deleted %d reserves while future account reserve existed", rep.Reserves)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM item WHERE kind = 'account' AND account = 'future-acc'"); got != 1 {
+			t.Fatalf("account tombstone purged despite future reserve (count=%d)", got)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE account = 'future-acc' AND account_created >= ?", floor.bytes()); got != 1 {
+			t.Fatalf("future account reserve was deleted (count=%d)", got)
+		}
+
+		// Defense-in-depth: direct purgeReserves for account deletes only account_created < floor.
+		if err := s.update(ctx, func(tx *txn) error {
+			var r RetentionReport
+			return purgeReserves(
+				tx,
+				VersionAt(srv.clock),
+				nil,
+				[]purgedAccountKey{{account: "future-acc", floor: floor}},
+				func(Version) bool { return true },
+				func(Version) bool { return false },
+				&r,
+			)
+		}); err != nil {
+			t.Fatalf("purgeReserves(account): %v", err)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE account = 'future-acc' AND account_created < ?", floor.bytes()); got != 0 {
+			t.Fatalf("old account reserve not deleted (count=%d)", got)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM reserve WHERE account = 'future-acc' AND account_created >= ?", floor.bytes()); got != 1 {
+			t.Fatalf("future account reserve deleted by purgeReserves (count=%d)", got)
+		}
+
+		// Also verify future child item under account blocks account tombstone purge.
+		if err := s.update(ctx, func(tx *txn) error {
+			if _, err := tx.exec("DELETE FROM reserve"); err != nil {
+				return err
+			}
+			_, err := tx.exec(`INSERT INTO item (kind, zone, view, account, id, version, value, private, private_missing, zone_created, account_created, floor, created, newest)
+				VALUES (?, ?, '', ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?)`,
+				string(KindToken), []byte{}, "future-acc", "tok-future-item", futureVer.bytes(), []byte(`{"name":"future"}`),
+				Version{}.bytes(), futureCreated.bytes(), Version{}.bytes(), Version{}.bytes(), Version{}.bytes())
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Purge(ctx, RetentionOptions{}); err != nil {
+			t.Fatalf("Purge with future account item: %v", err)
+		}
+		if got := countTableRows(t, s, "SELECT count(*) FROM item WHERE kind = 'account' AND account = 'future-acc'"); got != 1 {
+			t.Fatalf("account tombstone purged despite future child item")
+		}
+	})
+}
+
+func TestRetentionBatchHLCFloor(t *testing.T) {
+	ctx := t.Context()
+	// Server A and B start at T0; after B syncs A's initial batch (advancing B's HLC to T0),
+	// B's wall clock falls behind by 200 days while its HLC stays floored at >= T0.
+	a := newServer(t)
+	b := newServer(t)
+	t0 := a.clock
+	b.clock = t0
+
+	// Setup zone and account on A at T0, then sync to B so B's HLC advances to >= T0.
+	accKey := Key{Kind: KindAccount, Account: "hlc-acc"}
+	a.commit(t, append(newZone(testZone), data(accKey, `{"role":"editor"}`, "pw"))...)
+	aBatches, err := a.Batches(ctx, a.ServerID(), 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, batch := range aBatches {
+		if _, err := b.Apply(ctx, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate B's wall clock jumping 200 days behind while HLC remains at >= T0.
+	b.clock = t0.Add(-200 * 24 * time.Hour)
+
+	// Commit 3 batches on B (all have Batch.Time = T0 - 200d, but Version.Time >= T0 from HLC):
+	// 1. Non-zone-history token (sync_min = 7d)
+	// 2. _acme-challenge TXT record (acme_history = 7d)
+	// 3. Regular zone A record (history = 90d)
+	rTok := b.commit(t, data(Key{Kind: KindToken, Account: "hlc-acc", ID: "t1"}, `{"name":"tok"}`, "sec"))
+	rACME := b.commit(t, rr(testZone, "_acme-challenge", dns.TypeTXT, `"tok-hlc"`))
+	rRec := b.commit(t, rr(testZone, "www", dns.TypeA, "192.0.2.42"))
+
+	bBatches, err := b.Batches(ctx, b.ServerID(), 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, batch := range bBatches {
+		if batch.Time.After(t0.Add(-100 * 24 * time.Hour)) {
+			t.Fatalf("expected lagging batch.Time (~200d old), got %v (t0=%v)", batch.Time, t0)
+		}
+		if batch.Version.Time < milliseconds(t0) {
+			t.Fatalf("expected HLC Version.Time >= t0, got %d < %d", batch.Version.Time, milliseconds(t0))
+		}
+		if _, err := a.Apply(ctx, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// At T0 + 1 day: wall clock time of B's batches is 201d old, but HLC Version.Time is only 1d old.
+	// None of B's batches or ACME changes may be purged prematurely!
+	a.clock = t0.Add(24 * time.Hour)
+	rep, err := a.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge at +1d: %v", err)
+	}
+	if rep.SyncBatches != 0 || rep.ACMEHistoryChanges != 0 || rep.HistoryBatches != 0 {
+		t.Fatalf("lagging origin clock caused premature purge at +1d: %+v", rep)
+	}
+	for _, v := range []Version{rTok.Version, rACME.Version, rRec.Version} {
+		if got := countTableRows(t, a.Store, "SELECT count(*) FROM batch WHERE version = ?", v.bytes()); got != 1 {
+			t.Fatalf("batch %s prematurely purged at +1d", v)
+		}
+	}
+
+	// At T0 + 8 days (> sync_min=7d and > acme_history=7d, < history=90d):
+	// token batch and ACME batch purge, while regular zone history batch MUST survive!
+	a.clock = t0.Add(8 * 24 * time.Hour)
+	rep, err = a.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge at +8d: %v", err)
+	}
+	if rep.ACMEHistoryChanges != 1 || rep.SyncBatches < 2 || rep.HistoryBatches != 0 {
+		t.Fatalf("unexpected purge at +8d: %+v", rep)
+	}
+	if got := countTableRows(t, a.Store, "SELECT count(*) FROM batch WHERE version = ?", rRec.Version.bytes()); got != 1 {
+		t.Fatalf("zone history batch %s prematurely purged at +8d", rRec.Version)
+	}
+
+	// At T0 + 91 days (> history=90d): regular zone history batch is now purged.
+	a.clock = t0.Add(91 * 24 * time.Hour)
+	rep, err = a.Purge(ctx, RetentionOptions{})
+	if err != nil {
+		t.Fatalf("Purge at +91d: %v", err)
+	}
+	if rep.HistoryBatches < 1 {
+		t.Fatalf("expected zone history batch purged at +91d, got %+v", rep)
+	}
+	if got := countTableRows(t, a.Store, "SELECT count(*) FROM batch WHERE version = ?", rRec.Version.bytes()); got != 0 {
+		t.Fatalf("zone history batch %s not purged at +91d", rRec.Version)
+	}
 }

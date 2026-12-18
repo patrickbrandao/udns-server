@@ -490,3 +490,97 @@ func TestSanitizeS3BodyUTF8AndControlChars(t *testing.T) {
 		t.Fatalf("sanitizeS3Body = %q, want %q", got, "hello  world !")
 	}
 }
+
+func TestS3ListAndRotateRejectUntrustedXMLKeys(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	validOldKey := "prod/dns/ns1/" + formatBackupFilename(now.AddDate(0, 0, -45), "ns1")
+	validFreshKey := "prod/dns/ns1/" + formatBackupFilename(now.AddDate(0, 0, -5), "ns1")
+
+	untrustedKeys := []string{
+		"prod/dns/ns2/" + formatBackupFilename(now.AddDate(0, 0, -60), "ns2"),
+		"prod/dns/ns1/../ns2/" + formatBackupFilename(now.AddDate(0, 0, -60), "ns2"),
+		"prod/dns/ns1/nested/" + formatBackupFilename(now.AddDate(0, 0, -60), "ns1"),
+		`prod/dns/ns1/..\ns2\` + formatBackupFilename(now.AddDate(0, 0, -60), "ns2"),
+		"prod/dns/ns1/.hidden-" + formatBackupFilename(now.AddDate(0, 0, -60), "ns1"),
+		"prod/dns/ns1/readme.txt",
+		"prod/dns/ns1/",
+		"other/prefix/" + formatBackupFilename(now.AddDate(0, 0, -60), "ns1"),
+	}
+
+	var mu sync.Mutex
+	var deletedPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+			res := struct {
+				XMLName  xml.Name           `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListBucketResult"`
+				Contents []listBucketObject `xml:"Contents"`
+			}{}
+			all := append([]string{validOldKey, validFreshKey}, untrustedKeys...)
+			for _, k := range all {
+				res.Contents = append(res.Contents, listBucketObject{
+					Key:          k,
+					LastModified: now.AddDate(0, 0, -60).Format(time.RFC3339),
+					Size:         123,
+				})
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_ = xml.NewEncoder(w).Encode(res)
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			deletedPaths = append(deletedPaths, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewS3Client(config.BackupS3{
+		Endpoint:  srv.URL,
+		Bucket:    "bkt",
+		Prefix:    "prod/dns",
+		AccessKey: config.NewSecret("ak"),
+		SecretKey: config.NewSecret("sk"),
+		MaxAge:    30 * 24 * time.Hour,
+	}, "ns1", nil, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("NewS3Client: %v", err)
+	}
+
+	entries, err := client.ListBackups(ctx)
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("ListBackups returned %d entries (%+v), want only 2 trusted keys", len(entries), entries)
+	}
+	if entries[0].Key != validFreshKey || entries[1].Key != validOldKey {
+		t.Fatalf("unexpected listed keys: %+v", entries)
+	}
+
+	deleted, err := client.RotateS3(ctx, 30*24*time.Hour)
+	if err != nil {
+		t.Fatalf("RotateS3: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("RotateS3 deleted = %d, want 1", deleted)
+	}
+	mu.Lock()
+	gotDeleted := slices.Clone(deletedPaths)
+	mu.Unlock()
+	wantPath := "/bkt/" + validOldKey
+	if len(gotDeleted) != 1 || gotDeleted[0] != wantPath {
+		t.Fatalf("DELETE paths = %v, want [%s]", gotDeleted, wantPath)
+	}
+
+	// Defense-in-depth: direct validation of edge cases in validBackupObjectKey.
+	if _, ok := validBackupObjectKey("ns1/a.udnsbak", ""); ok {
+		t.Fatal("empty prefix should be rejected")
+	}
+	if _, ok := validBackupObjectKey("a/../ns1/file.udnsbak", "a/../ns1/"); ok {
+		t.Fatal("prefix containing .. should be rejected")
+	}
+}

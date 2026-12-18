@@ -306,10 +306,13 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 			if isProtected(bm.version) {
 				continue
 			}
-			if !confirmedAll(bm.origin, bm.seq) || bm.timeMS > syncCutoffMS {
+			// Floor batch age with its HLC timestamp so an origin with a lagging wall clock
+			// cannot cause premature batch or history purging below retention windows.
+			effectiveMS := max(bm.timeMS, int64(bm.version.Time)) //nolint:gosec // G115: Version.Time <= maxVersionTime (48-bit)
+			if !confirmedAll(bm.origin, bm.seq) || effectiveMS > syncCutoffMS {
 				continue
 			}
-			if bm.timeMS <= acmeCutoffMS {
+			if effectiveMS <= acmeCutoffMS {
 				removed, err := purgeACMEChangesInBatch(t, bm.version)
 				if err != nil {
 					return err
@@ -326,7 +329,7 @@ func (s *Store) purgeDatabase(ctx context.Context, now time.Time, cfg RetentionO
 					return err
 				}
 				report.SyncBatches++
-			case bm.timeMS <= historyCutoffMS:
+			case effectiveMS <= historyCutoffMS:
 				if _, err := t.exec("DELETE FROM batch WHERE version = ?", bm.version.bytes()); err != nil {
 					return err
 				}
@@ -406,8 +409,14 @@ func purgeRRsetTombstones(
 }
 
 type purgedZoneKey struct {
-	zone []byte
-	view string
+	zone  []byte
+	view  string
+	floor Version
+}
+
+type purgedAccountKey struct {
+	account string
+	floor   Version
 }
 
 func purgeItemTombstones(
@@ -416,7 +425,7 @@ func purgeItemTombstones(
 	confirmed func(Version) bool,
 	protected func(Version) bool,
 	report *RetentionReport,
-) ([]purgedZoneKey, []string, error) {
+) ([]purgedZoneKey, []purgedAccountKey, error) {
 	type itemTombstone struct {
 		kind    Kind
 		zone    []byte
@@ -465,7 +474,7 @@ func purgeItemTombstones(
 	}
 
 	var purgedZones []purgedZoneKey
-	var purgedAccounts []string
+	var purgedAccounts []purgedAccountKey
 	for _, it := range owners {
 		marker := newer(newer(it.version, it.floor), it.newest)
 		if marker.IsZero() || cutoff.Less(marker) {
@@ -473,6 +482,13 @@ func purgeItemTombstones(
 		}
 		if protected(it.version) || protected(it.floor) || protected(it.newest) ||
 			!confirmed(it.version) || !confirmed(it.floor) || !confirmed(it.newest) {
+			continue
+		}
+		hasFuture, err := hasFutureOwnerData(t, it.kind, it.zone, it.view, it.account, it.floor)
+		if err != nil {
+			return nil, nil, err
+		}
+		if hasFuture {
 			continue
 		}
 		if it.kind == KindZone && it.view == "" {
@@ -491,12 +507,72 @@ func purgeItemTombstones(
 		}
 		report.Tombstones += n
 		if it.kind == KindZone {
-			purgedZones = append(purgedZones, purgedZoneKey{zone: it.zone, view: it.view})
+			purgedZones = append(purgedZones, purgedZoneKey{zone: it.zone, view: it.view, floor: it.floor})
 		} else {
-			purgedAccounts = append(purgedAccounts, it.account)
+			purgedAccounts = append(purgedAccounts, purgedAccountKey{account: it.account, floor: it.floor})
 		}
 	}
 	return purgedZones, purgedAccounts, nil
+}
+
+// hasFutureOwnerData reports whether any rrset, child item, or reserve row exists for a future
+// generation (created >= floor) of the deleted owner. While such out-of-order rows exist, the
+// owner tombstone must not be removed and its future reserves must remain untouched.
+func hasFutureOwnerData(t *txn, kind Kind, zone []byte, view, account string, floor Version) (bool, error) {
+	floorBytes := floor.bytes()
+	switch {
+	case kind == KindZone && view == "":
+		if found, err := t.get(
+			`SELECT 1 FROM rrset WHERE zone = ? AND zone_created >= ? AND zone_created <> zeroblob(16) LIMIT 1`,
+			[]any{zone, floorBytes}, new(int),
+		); err != nil || found {
+			return found, err
+		}
+		if found, err := t.get(
+			`SELECT 1 FROM item WHERE zone = ? AND NOT (kind = 'zone' AND view = '' AND account = '' AND id = '')
+			AND ((zone_created >= ? AND zone_created <> zeroblob(16)) OR (kind = 'zone' AND view <> '' AND created >= ? AND created <> zeroblob(16)))
+			LIMIT 1`,
+			[]any{zone, floorBytes, floorBytes}, new(int),
+		); err != nil || found {
+			return found, err
+		}
+		return t.get(
+			`SELECT 1 FROM reserve WHERE zone = ? AND zone_created >= ? AND zone_created <> zeroblob(16) LIMIT 1`,
+			[]any{zone, floorBytes}, new(int),
+		)
+
+	case kind == KindZone && view != "":
+		if found, err := t.get(
+			`SELECT 1 FROM rrset WHERE zone = ? AND view = ? AND zone_created >= ? AND zone_created <> zeroblob(16) LIMIT 1`,
+			[]any{zone, view, floorBytes}, new(int),
+		); err != nil || found {
+			return found, err
+		}
+		if found, err := t.get(
+			`SELECT 1 FROM item WHERE zone = ? AND view = ? AND NOT (kind = 'zone' AND account = '' AND id = '')
+			AND zone_created >= ? AND zone_created <> zeroblob(16) LIMIT 1`,
+			[]any{zone, view, floorBytes}, new(int),
+		); err != nil || found {
+			return found, err
+		}
+		return t.get(
+			`SELECT 1 FROM reserve WHERE zone = ? AND view = ? AND zone_created >= ? AND zone_created <> zeroblob(16) LIMIT 1`,
+			[]any{zone, view, floorBytes}, new(int),
+		)
+
+	case kind == KindAccount:
+		if found, err := t.get(
+			`SELECT 1 FROM item WHERE account = ? AND kind <> 'account' AND account_created >= ? AND account_created <> zeroblob(16) LIMIT 1`,
+			[]any{account, floorBytes}, new(int),
+		); err != nil || found {
+			return found, err
+		}
+		return t.get(
+			`SELECT 1 FROM reserve WHERE account = ? AND account_created >= ? AND account_created <> zeroblob(16) LIMIT 1`,
+			[]any{account, floorBytes}, new(int),
+		)
+	}
+	return false, nil
 }
 
 // purgeOrphanZoneViews checks every remaining named-view item, RRset, and reserve under a deleted
@@ -594,19 +670,20 @@ func purgeReserves(
 	t *txn,
 	cutoff Version,
 	purgedZones []purgedZoneKey,
-	purgedAccounts []string,
+	purgedAccounts []purgedAccountKey,
 	confirmed func(Version) bool,
 	protected func(Version) bool,
 	report *RetentionReport,
 ) error {
-	// Reserves are never kept beyond the deletion marker of their zone or account (specs/004).
+	// Reserves are never kept beyond the deletion marker of their zone or account (specs/004),
+	// but reserves belonging to a newer recreation (created >= floor) must never be deleted.
 	for _, z := range purgedZones {
 		var n int64
 		var err error
 		if z.view == "" {
-			n, err = execRowsAffected(t, "DELETE FROM reserve WHERE zone = ?", z.zone)
+			n, err = execRowsAffected(t, "DELETE FROM reserve WHERE zone = ? AND zone_created < ?", z.zone, z.floor.bytes())
 		} else {
-			n, err = execRowsAffected(t, "DELETE FROM reserve WHERE zone = ? AND view = ?", z.zone, z.view)
+			n, err = execRowsAffected(t, "DELETE FROM reserve WHERE zone = ? AND view = ? AND zone_created < ?", z.zone, z.view, z.floor.bytes())
 		}
 		if err != nil {
 			return err
@@ -614,7 +691,7 @@ func purgeReserves(
 		report.Reserves += n
 	}
 	for _, acc := range purgedAccounts {
-		n, err := execRowsAffected(t, "DELETE FROM reserve WHERE account = ?", acc)
+		n, err := execRowsAffected(t, "DELETE FROM reserve WHERE account = ? AND account_created < ?", acc.account, acc.floor.bytes())
 		if err != nil {
 			return err
 		}

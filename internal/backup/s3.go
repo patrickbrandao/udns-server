@@ -13,7 +13,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -255,16 +254,33 @@ func (c *S3Client) ListObjectsV2(ctx context.Context, prefix string) ([]S3Object
 	return nil, fmt.Errorf("%w: ListObjectsV2 exceeded %d pages", ErrS3Request, s3MaxListPages)
 }
 
+// validBackupObjectKey verifies that key resides directly under prefix, contains no traversal
+// segments ("..") or unexpected path separators, and names a non-hidden backup file.
+func validBackupObjectKey(key, prefix string) (string, bool) {
+	if prefix == "" || !strings.HasPrefix(key, prefix) {
+		return "", false
+	}
+	if strings.Contains(key, "\\") || slices.Contains(strings.Split(key, "/"), "..") {
+		return "", false
+	}
+	name := strings.TrimPrefix(key, prefix)
+	if name == "" || strings.Contains(name, "/") || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, backupFileExt) {
+		return "", false
+	}
+	return name, true
+}
+
 // ListBackups lists backup files stored in S3 under this server's prefix, sorted newest-first.
 func (c *S3Client) ListBackups(ctx context.Context) ([]BackupEntry, error) {
-	objs, err := c.ListObjectsV2(ctx, c.ObjectPrefix())
+	prefix := c.ObjectPrefix()
+	objs, err := c.ListObjectsV2(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
 	var out []BackupEntry
 	for _, obj := range objs {
-		name := path.Base(obj.Key)
-		if !strings.HasSuffix(name, backupFileExt) || strings.HasPrefix(name, ".") {
+		name, ok := validBackupObjectKey(obj.Key, prefix)
+		if !ok {
 			continue
 		}
 		ts := obj.LastModified.UTC()
@@ -294,9 +310,13 @@ func (c *S3Client) RotateS3(ctx context.Context, maxAge time.Duration) (int, err
 	if err != nil {
 		return 0, err
 	}
+	prefix := c.ObjectPrefix()
 	cutoff := c.now().UTC().Add(-maxAge)
 	deleted := 0
 	for _, e := range entries {
+		if _, ok := validBackupObjectKey(e.Key, prefix); !ok {
+			continue
+		}
 		if e.Timestamp.IsZero() || !e.Timestamp.Before(cutoff) {
 			continue
 		}

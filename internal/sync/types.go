@@ -126,6 +126,7 @@ const (
 	maxApplyBatchGroup      = 64
 	batchReadPageSize       = 64
 	maxMissingPrivatePerMsg = 256
+	maxPeerMissingTracked   = 8192
 	maxResentPrivatePerConn = 4096
 	maxSnapshotChunks       = 1024
 	maxSnapshotBytes        = 128 << 20 // 128 MiB cap for one unclosed snapshot stream

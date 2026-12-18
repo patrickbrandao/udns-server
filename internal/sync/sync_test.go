@@ -2964,6 +2964,443 @@ func TestPeerMissingPrivateDedupSortDisconnectAndIsolation(t *testing.T) {
 	})
 }
 
+func TestPeerMissingPrivatePaginatedOver300(t *testing.T) {
+	ctx := t.Context()
+	s, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	eng, err := New(Options{
+		Store:       s,
+		ServerName:  "pmp-paginated",
+		NewGroup:    true,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerID := store.ServerID(0x201)
+	rawA, rawB := net.Pipe()
+	defer func() {
+		_ = rawA.Close()
+		_ = rawB.Close()
+	}()
+	pc := &peerConn{
+		engine:        eng,
+		rawConn:       rawA,
+		tlsConn:       tls.Server(rawA, serverTLSConfig(eng.cert)),
+		peerID:        peerID,
+		ctx:           ctx,
+		cancel:        func() {},
+		syncNotify:    make(chan struct{}, 1),
+		peerHave:      map[store.ServerID]uint64{},
+		sentSeq:       map[store.ServerID]uint64{},
+		sentAt:        map[sentBatchKey]time.Duration{},
+		resentPrivate: map[store.Version]bool{},
+		pendingPings:  map[int64]time.Duration{},
+	}
+	eng.mu.Lock()
+	eng.peers[peerID] = &peerRecord{
+		id:       peerID,
+		conn:     pc,
+		peerHave: map[store.ServerID]uint64{},
+		warnings: map[string]string{},
+		served:   map[servedKey]servedTracking{},
+	}
+	eng.mu.Unlock()
+
+	makeVersions := func(start uint64, count int) ([]store.Version, []string) {
+		vers := make([]store.Version, count)
+		strs := make([]string, count)
+		for i := range count {
+			v := store.Version{Time: 10_000 + start + uint64(i), Counter: 0, Server: store.ServerID(0x55)}
+			vers[i] = v
+			strs[i] = v.String()
+		}
+		return vers, strs
+	}
+
+	// 1. 320 versions paginated across 2 pages (256 + 64): ALL 320 must be preserved!
+	all320, all320Strs := makeVersions(0, 320)
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all320Strs[:256]}) {
+		t.Fatal("handleHave page 1 failed")
+	}
+	if got := eng.PeerMissingPrivate(); !slices.Equal(got, all320[:256]) {
+		t.Fatalf("after page 1: got %d versions, want 256", len(got))
+	}
+
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all320Strs[256:]}) {
+		t.Fatal("handleHave page 2 failed")
+	}
+	if got := eng.PeerMissingPrivate(); !slices.Equal(got, all320) {
+		t.Fatalf("after page 2 (256+64): got %d versions, want all 320 (first page lost!)", len(got))
+	}
+
+	// 2. Next cycle: first 10 versions resolved -> 310 remain (256 + 54).
+	// Mid-cycle (after page 1 of cycle 2), trailing versions from cycle 1 stay protected.
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all320Strs[10:266]}) {
+		t.Fatal("handleHave cycle 2 page 1 failed")
+	}
+	if got := eng.PeerMissingPrivate(); !slices.Equal(got, all320) {
+		t.Fatalf("mid cycle 2: got %d versions, want 320 protected until cycle ends", len(got))
+	}
+	// End of cycle 2 (short page 54): resolved 10 versions are pruned!
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all320Strs[266:]}) {
+		t.Fatal("handleHave cycle 2 page 2 failed")
+	}
+	if got := eng.PeerMissingPrivate(); !slices.Equal(got, all320[10:]) {
+		t.Fatalf("after cycle 2 completed: got %d versions, want 310 (pruned resolved 10)", len(got))
+	}
+
+	// 3. Exact multiple of 256 (512 = 256 + 256) with wrap-around detection.
+	all517, all517Strs := makeVersions(1000, 517)
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all517Strs[0:256]}) {
+		t.Fatal("handleHave 512 page 1 failed")
+	}
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all517Strs[256:512]}) {
+		t.Fatal("handleHave 512 page 2 failed")
+	}
+	// Cycle 2 starts with wrap-around (first 5 resolved, 5 new appended at end: [5:261], [261:517]).
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all517Strs[5:261]}) {
+		t.Fatal("handleHave 512 wrap page 1 failed")
+	}
+	if got := eng.PeerMissingPrivate(); len(got) != 512 {
+		t.Fatalf("after wrap page 1: got %d versions, want 512", len(got))
+	}
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all517Strs[261:517]}) {
+		t.Fatal("handleHave 512 wrap page 2 failed")
+	}
+	// Next wrap completes cycle 2, pruning all517[0:5] and keeping all517[5:517].
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all517Strs[5:261]}) {
+		t.Fatal("handleHave 512 second wrap failed")
+	}
+	if got := eng.PeerMissingPrivate(); !slices.Equal(got, all517[5:517]) {
+		t.Fatalf("after exact-multiple cycle wrap: got %d versions, want 512 shifted by 5", len(got))
+	}
+
+	// 4. Empty MissingPrivate clears everything immediately.
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{}}) {
+		t.Fatal("handleHave empty failed")
+	}
+	if got := eng.PeerMissingPrivate(); len(got) != 0 {
+		t.Fatalf("after empty have: got %d versions, want 0", len(got))
+	}
+
+	// 5. Cap enforcement at maxPeerMissingTracked (8192).
+	const excessCount = maxPeerMissingTracked + 512
+	_, excessStrs := makeVersions(100_000, excessCount)
+	for off := 0; off < excessCount; off += maxMissingPrivatePerMsg {
+		end := min(off+maxMissingPrivatePerMsg, excessCount)
+		if !pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: excessStrs[off:end]}) {
+			t.Fatalf("handleHave cap page at %d failed", off)
+		}
+	}
+	if got := eng.PeerMissingPrivate(); len(got) != maxPeerMissingTracked {
+		t.Fatalf("tracked versions after excess pages = %d, want cap %d", len(got), maxPeerMissingTracked)
+	}
+
+	// 6. Concurrent handleHave + PeerMissingPrivate under -race (verifies no lock inversion).
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = eng.PeerMissingPrivate()
+				}
+			}
+		}()
+	}
+	for i := range 20 {
+		if i%2 == 0 {
+			pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all320Strs[:256]})
+		} else {
+			pc.handleHave(msgHave{Summary: map[string]uint64{}, MissingPrivate: all320Strs[256:]})
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	// 7. Closing peerConn immediately clears PeerMissingPrivate.
+	pc.close()
+	if got := eng.PeerMissingPrivate(); len(got) != 0 {
+		t.Fatalf("after pc.close(): got %d versions, want 0", len(got))
+	}
+}
+
+func TestSnapshotSentResetsAfterConvergence(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. White-box state transition in handleHave.
+	s, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	eng, err := New(Options{Store: s, ServerName: "snap-reset", NewGroup: true, GroupSecret: testSecretA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origA := store.ServerID(0xaaa1)
+	pc := &peerConn{
+		engine:         eng,
+		peerID:         store.ServerID(0xbbb1),
+		syncNotify:     make(chan struct{}, 1),
+		peerHave:       map[store.ServerID]uint64{},
+		sentSeq:        map[store.ServerID]uint64{},
+		sentAt:         map[sentBatchKey]time.Duration{},
+		resentPrivate:  map[store.Version]bool{},
+		pendingPings:   map[int64]time.Duration{},
+		snapshotSent:   true,
+		snapshotTarget: map[store.ServerID]uint64{origA: 5},
+	}
+
+	// Below target: snapshotSent stays true.
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{origA.String(): 4}}) {
+		t.Fatal("handleHave below target failed")
+	}
+	pc.mu.Lock()
+	if !pc.snapshotSent {
+		pc.mu.Unlock()
+		t.Fatal("snapshotSent reset before peer reached snapshot target")
+	}
+	pc.mu.Unlock()
+
+	// At target but still Waiting=true: snapshotSent stays true.
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{origA.String(): 5}, Waiting: true}) {
+		t.Fatal("handleHave waiting failed")
+	}
+	pc.mu.Lock()
+	if !pc.snapshotSent {
+		pc.mu.Unlock()
+		t.Fatal("snapshotSent reset while peer still waiting")
+	}
+	pc.mu.Unlock()
+
+	// Reached target with Waiting=false: snapshotSent resets to false!
+	if !pc.handleHave(msgHave{Summary: map[string]uint64{origA.String(): 5}, Waiting: false}) {
+		t.Fatal("handleHave converged failed")
+	}
+	pc.mu.Lock()
+	if pc.snapshotSent || pc.snapshotTarget != nil {
+		pc.mu.Unlock()
+		t.Fatalf("snapshotSent did not reset after convergence: sent=%v target=%v", pc.snapshotSent, pc.snapshotTarget)
+	}
+	pc.mu.Unlock()
+
+	// 2. Live single-connection test: initial snapshot converges, resets snapshotSent,
+	// and a subsequent retention gap triggers a second snapshot on the SAME TCP/TLS connection.
+	nodeA := startTestNode(t, nodeConfig{name: "snap-a", newGroup: true})
+	nodeA.createZone("initial.test.")
+	gid, _ := nodeA.store.GroupID()
+
+	nodeB := startTestNode(t, nodeConfig{name: "snap-b", peers: []string{nodeA.engine.Addr()}})
+	waitFor(t, 8*time.Second, "initial snapshot synced", func() bool {
+		return nodeB.store.FirstCopyDone() &&
+			nodeA.engine.Status().State == StateSynchronized &&
+			nodeB.engine.Status().State == StateSynchronized &&
+			nodeA.engine.Stats().SnapshotsSent == 1 &&
+			nodeB.engine.Stats().SnapshotsReceived == 1
+	})
+
+	// Record the exact live peerConn on nodeA and wait for snapshotSent to reset to false.
+	var connBefore *peerConn
+	waitFor(t, 5*time.Second, "snapshotSent resets after initial convergence", func() bool {
+		nodeA.engine.mu.RLock()
+		p := nodeA.engine.peers[nodeB.store.ServerID()]
+		var c *peerConn
+		if p != nil {
+			c = p.conn
+		}
+		nodeA.engine.mu.RUnlock()
+		if c == nil {
+			return false
+		}
+		connBefore = c
+		c.mu.Lock()
+		sent := c.snapshotSent
+		c.mu.Unlock()
+		return !sent
+	})
+
+	// Build an offline store C in the same group whose seq 1 is purged by retention while seq 2 remains.
+	clkC := newTestClock(time.Now().UTC().Add(-10 * 24 * time.Hour))
+	storeC, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = storeC.Close() }()
+	storeC.SetClocks(clkC.now, clkC.run)
+	if _, err := storeC.InitGroup(ctx, gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeC.MarkFirstCopyDone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// seq 1: non-zone-history account (will be purged after sync_min=7d).
+	if _, err := storeC.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{{
+			Key:     store.Key{Kind: store.KindAccount, Account: "gap-user"},
+			Value:   store.Value{Data: json.RawMessage(`{"role":"reader"}`)},
+			Private: store.Private("pw-gap"),
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// seq 2: zone that remains after 8d purge (history = 90d).
+	z2 := mustName(t, "second-snap.test.")
+	if _, err := storeC.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(z2), Value: store.Value{Data: json.RawMessage(`{}`)}},
+			{Key: store.RRsetKey(z2, z2, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, "second-snap.test.", dns.TypeSOA, 3600, "ns1.second-snap.test. hostmaster.second-snap.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(z2, z2, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, "second-snap.test.", dns.TypeNS, 3600, "ns1.second-snap.test.")}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clkC.advance(store.DefaultRetentionSyncMin + 24*time.Hour)
+	if _, err := storeC.Purge(ctx, store.RetentionOptions{}); err != nil {
+		t.Fatalf("Purge storeC: %v", err)
+	}
+
+	// Import C's snapshot into nodeA so nodeA has origin[C].have=2 with seq 1 missing (retention gap!).
+	var chunks []store.SnapshotChunk
+	if err := storeC.ExportSnapshot(ctx, func(c store.SnapshotChunk) error {
+		chunks = append(chunks, c)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeA.store.ImportSnapshot(ctx, chunks); err != nil {
+		t.Fatalf("ImportSnapshot into nodeA: %v", err)
+	}
+	_ = nodeA.engine.refreshLocalSummary(ctx)
+	nodeA.engine.notifyAllPeers()
+
+	// Node A must stream Snapshot #2 over the SAME connection and Node B must receive second-snap.test.!
+	waitFor(t, 8*time.Second, "second snapshot delivered on same connection", func() bool {
+		if nodeA.engine.Stats().SnapshotsSent < 2 || nodeB.engine.Stats().SnapshotsReceived < 2 {
+			return false
+		}
+		_, err := nodeB.store.Item(ctx, store.ZoneKey(mustName(t, "second-snap.test.")))
+		return err == nil
+	})
+
+	nodeA.engine.mu.RLock()
+	connAfter := nodeA.engine.peers[nodeB.store.ServerID()].conn
+	nodeA.engine.mu.RUnlock()
+	if connAfter != connBefore {
+		t.Fatalf("expected second snapshot on the same connection, but peerConn changed")
+	}
+}
+
+func TestAbortStartExternalListenerAndIncompatAddrsCap(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. abortStart clears e.listener when using an external opts.Listener so a subsequent Stop
+	// does NOT close the caller-owned listener.
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	closedStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closedStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := New(Options{
+		Store:       closedStore,
+		Listener:    ln,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(ctx); err == nil {
+		t.Fatal("expected Start to fail on closed store")
+	}
+	if err := eng.Stop(ctx); err != nil {
+		t.Fatalf("Stop after aborted Start: %v", err)
+	}
+
+	// External listener must still be open and accepting connections!
+	accepted := make(chan error, 1)
+	go func() {
+		c, aerr := ln.Accept()
+		if c != nil {
+			_ = c.Close()
+		}
+		accepted <- aerr
+	}()
+	d := net.Dialer{Timeout: 2 * time.Second}
+	c, derr := d.DialContext(ctx, "tcp", ln.Addr().String())
+	if derr != nil {
+		t.Fatalf("external listener was closed by abortStart/Stop: %v", derr)
+	}
+	_ = c.Close()
+	if aerr := <-accepted; aerr != nil {
+		t.Fatalf("external listener accept failed after abortStart/Stop: %v", aerr)
+	}
+
+	// 2. incompatAddrs is strictly bounded by maxWarningsKept (100).
+	liveStore, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = liveStore.Close() }()
+	capEng, err := New(Options{
+		Store:       liveStore,
+		NewGroup:    true,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxWarningsKept + 30 {
+		capEng.recordIncompatibleVersion(fmt.Sprintf("not-a-server-id-%03d", i), "", fmt.Sprintf("detail-%d", i))
+	}
+	for i := range 30 {
+		capEng.handleHandshakeError(fmt.Sprintf("10.0.0.%d:2054", i+1), msgError{
+			Code:   errCodeIncompatibleVersion,
+			Detail: "incompatible",
+		})
+	}
+	capEng.mu.RLock()
+	gotLen := len(capEng.incompatAddrs)
+	capEng.mu.RUnlock()
+	if gotLen != maxWarningsKept {
+		t.Fatalf("len(incompatAddrs) = %d, want cap %d", gotLen, maxWarningsKept)
+	}
+	// Updating an existing entry must succeed without increasing map length.
+	capEng.recordIncompatibleVersion("not-a-server-id-000", "", "updated-detail")
+	capEng.mu.RLock()
+	gotLen2 := len(capEng.incompatAddrs)
+	gotDetail := capEng.incompatAddrs["not-a-server-id-000"]
+	capEng.mu.RUnlock()
+	if gotLen2 != maxWarningsKept || gotDetail != "updated-detail" {
+		t.Fatalf("existing incompatAddrs update failed: len=%d detail=%q", gotLen2, gotDetail)
+	}
+}
+
 func copyDir(t *testing.T, src, dst string) {
 	t.Helper()
 	entries, err := os.ReadDir(src)

@@ -289,6 +289,12 @@ func (e *Engine) start(ctx context.Context) error {
 }
 
 func (e *Engine) abortStart(ln net.Listener) {
+	e.mu.Lock()
+	e.started = false
+	if e.listener == ln {
+		e.listener = nil
+	}
+	e.mu.Unlock()
 	if e.cancel != nil {
 		e.cancel()
 	}
@@ -458,9 +464,22 @@ func (e *Engine) PeerMissingPrivate() []store.Version {
 	for _, pc := range conns {
 		pc.mu.Lock()
 		if !pc.closed {
-			for _, v := range pc.peerMissing {
-				if !v.IsZero() {
-					seen[v] = struct{}{}
+			if len(pc.peerMissingPrev) > 0 || len(pc.peerMissingCycle) > 0 {
+				for v := range pc.peerMissingPrev {
+					if !v.IsZero() {
+						seen[v] = struct{}{}
+					}
+				}
+				for v := range pc.peerMissingCycle {
+					if !v.IsZero() {
+						seen[v] = struct{}{}
+					}
+				}
+			} else {
+				for _, v := range pc.peerMissing {
+					if !v.IsZero() {
+						seen[v] = struct{}{}
+					}
 				}
 			}
 		}
@@ -1755,7 +1774,7 @@ func (e *Engine) recordIncompatibleVersion(peerIDStr, peerName, detail string) {
 		}
 		p.warnings[WarningIncompatibleVersion] = detail
 	} else {
-		e.incompatAddrs[peerIDStr] = detail
+		e.recordIncompatAddrLocked(peerIDStr, detail)
 	}
 	e.recomputeIncompatibleVersionWarningLocked()
 	e.mu.Unlock()
@@ -1763,6 +1782,12 @@ func (e *Engine) recordIncompatibleVersion(peerIDStr, peerName, detail string) {
 		ulog.String("peer_id", peerIDStr),
 		ulog.String("detail", detail),
 	)
+}
+
+func (e *Engine) recordIncompatAddrLocked(addr, detail string) {
+	if _, exists := e.incompatAddrs[addr]; exists || len(e.incompatAddrs) < maxWarningsKept {
+		e.incompatAddrs[addr] = detail
+	}
 }
 
 func (e *Engine) recomputeIncompatibleVersionWarningLocked() {
@@ -1817,7 +1842,7 @@ func (e *Engine) handleHandshakeError(dialedAddr string, msg msgError) {
 	switch msg.Code {
 	case errCodeIncompatibleVersion:
 		e.mu.Lock()
-		e.incompatAddrs[dialedAddr] = msg.Detail
+		e.recordIncompatAddrLocked(dialedAddr, msg.Detail)
 		e.recomputeIncompatibleVersionWarningLocked()
 		e.mu.Unlock()
 		e.logWarn("sync peer rejected incompatible protocol version",
