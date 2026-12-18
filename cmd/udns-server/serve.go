@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -114,41 +115,44 @@ type server struct {
 	sigs *signals
 
 	// What startParts started.
-	registry       metrics.Registry
-	listeners      []listener
-	metrics        *http.Server // nil when metrics.listen is empty
-	metricsAddr    string
-	metricsErr     <-chan error // receives the error when the metrics endpoint stops by itself
-	signatures     int64        // memory for them (signatureMemory)
-	db             database
-	signer         *dnsserver.Signer
-	empty          bool // the database had nothing at the start
-	geoip          *geoipHolder
-	dnsAddrs       []string
-	dotAddrs       []string
-	responder      *dnsserver.Responder
-	auth           *auth.Manager
-	api            *api.API
-	mcp            *mcp.Server
-	site           http.Handler // the API, MCP and the web interface; nil until a service needs it
-	services       []service    // the ones in use; not changed once APICollector is registered
-	failures       chan serviceFailure
-	certificate    *cert.File    // nil without file-backed HTTPS
-	acme           *cert.ACME    // nil without ACME HTTPS
-	certProvider   cert.Provider // certificate or acme; nil without HTTPS
-	certCheck      chan struct{} // asks watchCertificate to look now
-	sync           *usync.Engine // nil in standalone mode without sync.group_secret
-	syncListener   net.Listener  // bound by initSync, handed to sync.Start in startSync
-	syncAddr       string
-	syncSecret     config.Secret
-	syncSecretPrev config.Secret
-	firstCopyOnce  sync.Once
-	retention      *store.RetentionScheduler
-	backup         *backup.Scheduler
-	edits          metrics.EditCounters
-	loggingMu      sync.Mutex
-	queryLogUntil  *time.Time
-	debugUntil     *time.Time
+	registry             metrics.Registry
+	listeners            []listener
+	metrics              *http.Server // nil when metrics.listen is empty
+	metricsAddr          string
+	metricsErr           <-chan error // receives the error when the metrics endpoint stops by itself
+	signatures           int64        // memory for them (signatureMemory)
+	db                   database
+	signer               *dnsserver.Signer
+	empty                bool // the database had nothing at the start
+	geoip                *geoipHolder
+	dnsAddrs             []string
+	dotAddrs             []string
+	tsigKeys             atomic.Pointer[tsigKeyLookup]
+	responder            *dnsserver.Responder
+	auth                 *auth.Manager
+	api                  *api.API
+	mcp                  *mcp.Server
+	site                 http.Handler // the API, MCP and the web interface; nil until a service needs it
+	services             []service    // the ones in use; not changed once APICollector is registered
+	failures             chan serviceFailure
+	certificate          *cert.File    // nil without file-backed HTTPS
+	acme                 *cert.ACME    // nil without ACME HTTPS
+	certProvider         cert.Provider // certificate or acme; nil without HTTPS
+	certCheck            chan struct{} // asks watchCertificate to look now
+	sync                 *usync.Engine // nil in standalone mode without sync.group_secret
+	syncListener         net.Listener  // bound by initSync, handed to sync.Start in startSync
+	syncAddr             string
+	syncSecret           config.Secret
+	syncSecretPrev       config.Secret
+	firstCopyOnce        sync.Once
+	retention            *store.RetentionScheduler
+	backup               *backup.Scheduler
+	edits                metrics.EditCounters
+	loggingMu            sync.Mutex
+	queryLogUntil        *time.Time
+	debugUntil           *time.Time
+	queryLogRetryDisable bool
+	debugRetryDisable    bool
 }
 
 // logLevel converts the configured log level to the level of the logger.

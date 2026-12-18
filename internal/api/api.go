@@ -116,6 +116,9 @@ type Options struct {
 	DoH DoHResponder
 	// OnSwitchChange is called after a local switch (query_log or debug) is updated via PUT /query-log or PUT /debug.
 	OnSwitchChange func(store.SwitchName, store.SwitchState)
+	// BeforeListAccess is called before GET /access-log reads from Store so sibling handlers (such as MCP)
+	// can flush their own asynchronous access_log queues.
+	BeforeListAccess func(context.Context)
 	// Server is server.name.
 	Server string
 	// Started is when the server began.

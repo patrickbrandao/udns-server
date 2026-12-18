@@ -40,12 +40,15 @@ func TestSite(t *testing.T) {
 		}
 	}
 
-	// /dns-query goes to page when DoH is disabled, and exclusively to DoH when enabled.
+	// /dns-query goes to page when DoH is disabled, and to the API when enabled.
+	// Unclean variants that normalize to /dns-query go to the API (which answers 404 problem+json)
+	// rather than falling through to the web interface.
 	askDoH := func(path string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1"+path, http.NoBody)
 		r.RemoteAddr = "127.0.0.1:1234"
 		site.ServeHTTP(rec, r)
+		x.clock = x.clock.Add(time.Second)
 		return rec
 	}
 	if rec := askDoH("/dns-query"); rec.Code != http.StatusTeapot {
@@ -55,9 +58,16 @@ func TestSite(t *testing.T) {
 	if rec := askDoH("/dns-query"); rec.Code != http.StatusBadRequest {
 		t.Errorf("GET /dns-query without ?dns when DoH enabled: got %d, want 400", rec.Code)
 	}
-	for _, other := range []string{"/dns-query/", "//dns-query", "/dns-query/x", "/%64ns-query"} {
-		if rec := askDoH(other); rec.Code != http.StatusTeapot {
-			t.Errorf("GET %s with DoH enabled: got %d, want 418", other, rec.Code)
+	for _, unclean := range []string{"/dns-query/", "//dns-query", "/x/../dns-query", "/./dns-query", "/%64ns-query"} {
+		rec := askDoH(unclean)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s with DoH enabled: got %d, want 404", unclean, rec.Code)
 		}
+		if kind := rec.Header().Get("Content-Type"); kind != "application/problem+json" {
+			t.Errorf("GET %s with DoH enabled: Content-Type %q, want application/problem+json", unclean, kind)
+		}
+	}
+	if rec := askDoH("/dns-query/x"); rec.Code != http.StatusTeapot {
+		t.Errorf("GET /dns-query/x with DoH enabled: got %d, want 418", rec.Code)
 	}
 }

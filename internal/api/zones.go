@@ -243,7 +243,11 @@ func creationProblem(err error, names []dns.Name) error {
 		var findings []finding
 		for _, c := range e.Items {
 			if c.Key.Kind == store.KindZone {
-				findings = append(findings, list(c.Index, "The zone "+nameText(names[c.Index/setsOfZone])+" already exists."))
+				zoneName := c.Key.Zone
+				if c.Index >= 0 && c.Index/setsOfZone < len(names) {
+					zoneName = names[c.Index/setsOfZone]
+				}
+				findings = append(findings, list(c.Index, "The zone "+nameText(zoneName)+" already exists."))
 			}
 		}
 		p := invalid("zone_exists", findings...)

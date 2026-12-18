@@ -1,14 +1,19 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/config"
+	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/dnssec"
 	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
@@ -68,6 +73,7 @@ func TestMCPAccessAndAuditLogs(t *testing.T) {
 	}
 
 	// Verify access_log contains all 5 requests (newest to oldest) with exact route, method, status, IP and account.
+	x.FlushAccess(t.Context())
 	accessPage, err := x.store.ListAccess(t.Context(), store.AccessFilter{Limit: 20})
 	if err != nil {
 		t.Fatalf("ListAccess: %v", err)
@@ -127,6 +133,7 @@ func TestMCPAccessAndAuditLogs(t *testing.T) {
 	if resilient.isError {
 		t.Fatalf("create_zone failed when audit/access persistence errored: %s", resilient.text)
 	}
+	x.FlushAccess(t.Context())
 	if err := x.Logger.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -164,5 +171,212 @@ func TestNotSignedTextErrZoneName(t *testing.T) {
 	}
 	if got := notSignedText(errors.New("other")); !strings.Contains(got, "log of the server") {
 		t.Errorf("notSignedText(other) = %q", got)
+	}
+}
+
+// nonBatchAccessStore implements Store without exposing RecordAccessBatch so the single-row
+// fallback in persistAccessBatch is exercised directly.
+type nonBatchAccessStore struct {
+	inner   Store
+	mu      sync.Mutex
+	entries []store.AccessEntry
+}
+
+func (s *nonBatchAccessStore) Item(ctx context.Context, k store.Key) (store.Item, error) {
+	return s.inner.Item(ctx, k)
+}
+func (s *nonBatchAccessStore) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
+	return s.inner.Items(ctx, q)
+}
+func (s *nonBatchAccessStore) ServerID() store.ServerID { return s.inner.ServerID() }
+func (s *nonBatchAccessStore) WritesStopped() error     { return s.inner.WritesStopped() }
+func (s *nonBatchAccessStore) ZoneInfo(z store.Key) (store.ZoneInfo, bool) {
+	return s.inner.ZoneInfo(z)
+}
+func (s *nonBatchAccessStore) ZoneInfos() []store.ZoneInfo { return s.inner.ZoneInfos() }
+func (s *nonBatchAccessStore) SetDetails(ctx context.Context, zone store.Key, sets []store.SetID, size int) ([]store.SetDetails, int, error) {
+	return s.inner.SetDetails(ctx, zone, sets, size)
+}
+func (s *nonBatchAccessStore) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
+	return s.inner.Commit(ctx, e)
+}
+func (s *nonBatchAccessStore) Preview(ctx context.Context, e store.Edit) (store.Result, error) {
+	return s.inner.Preview(ctx, e)
+}
+func (s *nonBatchAccessStore) History(ctx context.Context, q store.HistoryQuery) ([]store.HistoryBatch, error) {
+	return s.inner.History(ctx, q)
+}
+func (s *nonBatchAccessStore) Restore(ctx context.Context, r store.Restore) (store.Restoration, error) {
+	return s.inner.Restore(ctx, r)
+}
+func (s *nonBatchAccessStore) PreviewRestore(ctx context.Context, r store.Restore) (store.Restoration, error) {
+	return s.inner.PreviewRestore(ctx, r)
+}
+func (s *nonBatchAccessStore) RecordAudit(ctx context.Context, entry store.AuditEntry) (store.AuditEntry, error) {
+	return s.inner.RecordAudit(ctx, entry)
+}
+func (s *nonBatchAccessStore) RecordAccess(_ context.Context, entry store.AccessEntry) (store.AccessEntry, error) {
+	s.mu.Lock()
+	s.entries = append(s.entries, entry)
+	s.mu.Unlock()
+	return entry, nil
+}
+
+func TestMCPAccessLogAsyncBatching(t *testing.T) {
+	t.Run("batches multiple requests into fewer RecordAccessBatch calls", func(t *testing.T) {
+		x := newTester(t)
+		x.accessDelay = 5 * time.Second
+		tok, _, _ := x.createToken("admin", auth.NewToken{
+			Name:  "batch-tok",
+			Scope: auth.Scope{Role: auth.Viewer, AllZones: true},
+		})
+		const total = 10
+		for i := range total {
+			rec := x.doHTTP(httpOpts{
+				token: tok,
+				body:  map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": "ping"},
+			})
+			if rec.status != http.StatusOK {
+				t.Fatalf("ping %d status = %d, want 200", i, rec.status)
+			}
+		}
+		x.FlushAccess(t.Context())
+		batches, rows := x.store.accessStats()
+		if rows != total {
+			t.Fatalf("persisted rows = %d, want %d", rows, total)
+		}
+		if batches >= total {
+			t.Fatalf("expected batched persistence (< %d calls), got %d calls", total, batches)
+		}
+		page, err := x.store.ListAccess(t.Context(), store.AccessFilter{Limit: 20})
+		if err != nil {
+			t.Fatalf("ListAccess: %v", err)
+		}
+		if len(page.Items) != total {
+			t.Fatalf("access_log count = %d, want %d", len(page.Items), total)
+		}
+	})
+
+	t.Run("non-blocking under slow writer, queue full drop, and FlushAccess ctx cancel", func(t *testing.T) {
+		x := newTester(t)
+		x.accessCap = 4
+		x.accessDelay = time.Millisecond
+
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+		x.store.setOnAccessBatch(func(_ []store.AccessEntry) error {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			return nil
+		})
+		t.Cleanup(func() { x.store.setOnAccessBatch(nil) })
+
+		// First non-POST request starts the worker and blocks inside the slow writer.
+		rec := x.doHTTP(httpOpts{method: http.MethodGet})
+		assertHTTPProblem(t, rec, http.StatusMethodNotAllowed, "method_not_allowed")
+		<-started
+
+		// Additional requests must complete immediately without blocking even when the queue overflows.
+		begin := time.Now()
+		for range 8 {
+			r := x.doHTTP(httpOpts{method: http.MethodGet})
+			assertHTTPProblem(t, r, http.StatusMethodNotAllowed, "method_not_allowed")
+		}
+		if took := time.Since(begin); took > time.Second {
+			t.Fatalf("HTTP handler blocked under slow access_log writer (%s)", took)
+		}
+
+		// FlushAccess must honor canceled/short contexts while writer is blocked.
+		shortCtx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+		defer cancel()
+		x.FlushAccess(shortCtx)
+
+		canceledCtx, cancelNow := context.WithCancel(t.Context())
+		cancelNow()
+		x.FlushAccess(canceledCtx)
+
+		// Unblock writer and drain remaining queued entries cleanly.
+		releaseOnce.Do(func() { close(release) })
+		x.FlushAccess(t.Context())
+		page, err := x.store.ListAccess(t.Context(), store.AccessFilter{Limit: 20})
+		if err != nil {
+			t.Fatalf("ListAccess: %v", err)
+		}
+		if len(page.Items) < 5 {
+			t.Fatalf("expected at least 5 persisted entries (1 in-flight + 4 queued), got %d", len(page.Items))
+		}
+	})
+
+	t.Run("fallback to single RecordAccess when Store has no RecordAccessBatch", func(t *testing.T) {
+		x := newTester(t)
+		fb := &nonBatchAccessStore{inner: x.store}
+		x.Store = fb
+		x.accessDelay = time.Millisecond
+
+		rec := x.doHTTP(httpOpts{method: http.MethodGet})
+		assertHTTPProblem(t, rec, http.StatusMethodNotAllowed, "method_not_allowed")
+		x.FlushAccess(t.Context())
+
+		fb.mu.Lock()
+		n := len(fb.entries)
+		fb.mu.Unlock()
+		if n != 1 {
+			t.Fatalf("fallback RecordAccess count = %d, want 1", n)
+		}
+	})
+
+	t.Run("nil server FlushAccess is safe", func(t *testing.T) {
+		var nilSrv *Server
+		nilSrv.FlushAccess(t.Context())
+	})
+}
+
+func TestBatchConflictEmptyConflictsSerializesAsArray(t *testing.T) {
+	x := newTester(t)
+	x.addZone("conflict.example")
+	x.addAccount("acmeuser", false)
+	x.setPermission("acmeuser", "conflict.example", auth.Editor)
+	acmeName := "_acme-challenge.app.conflict.example."
+	tok, _, _ := x.createToken("acmeuser", auth.NewToken{
+		Name: "acme-only-tok",
+		Scope: auth.Scope{
+			Role:     auth.Editor,
+			Zones:    []dns.Name{mustName("conflict.example")},
+			ACMEOnly: true,
+			ACMEName: mustName(acmeName),
+		},
+	})
+	caller, err := x.Auth.Token(t.Context(), config.NewSecret(tok), store.SourceMCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := caller.Identity(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &request{Context: t.Context(), caller: caller, identity: id}
+	// Conflict on www.conflict.example is outside the ACME token's visible scope, so r.sees returns false.
+	ce := &store.ConflictError{
+		Items: []store.Conflict{
+			{Index: 0, Key: store.RRsetKey(mustName("conflict.example"), mustName("www.conflict.example"), dns.TypeA)},
+		},
+	}
+	probErr := x.batchConflict(r, mustName("conflict.example"), ce)
+	p, ok := errors.AsType[*problem](probErr)
+	if !ok {
+		t.Fatalf("batchConflict returned %T, want *problem", probErr)
+	}
+	raw, err := json.Marshal(p.httpBody())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"conflicts":[]`) {
+		t.Fatalf("expected empty JSON array for conflicts, got %s", raw)
 	}
 }

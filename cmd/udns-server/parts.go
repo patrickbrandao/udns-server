@@ -154,7 +154,7 @@ func (s *server) openDatabase(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.db = &trackedDatabase{database: db, edits: &s.edits}
+	s.db = &trackedDatabase{database: db, edits: &s.edits, onChange: s.onStoreChange}
 	for _, w := range db.Warnings() {
 		s.logger.Warn("database warning", ulog.String("warning", w))
 	}
@@ -191,10 +191,16 @@ func (s *server) startDNS(ctx context.Context) error {
 	if s.cfg.DNS.Listen == "" && s.cfg.DoT.Listen == "" && !s.cfg.DoH.Enabled {
 		return nil
 	}
+	tsigKeys := newTSIGKeyLookup(s.db, &s.health, s.sys.now, s.logger)
+	if err := tsigKeys.Start(ctx); err != nil {
+		return err
+	}
+	s.tsigKeys.Store(tsigKeys)
+	s.listeners = append(s.listeners, listener{"TSIG key cache", tsigKeys.Stop})
 	responder := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
 		Source:           answeredZones{s.db, &s.health},
 		Logger:           s.logger,
-		Keys:             tsigKeyLookup{db: s.db, health: &s.health, now: s.sys.now},
+		Keys:             tsigKeys,
 		Update:           dnsserver.NewUpdateHandler(s.db, s.auth, s.logger),
 		GeoIP:            s.geoip,
 		Now:              s.sys.now,

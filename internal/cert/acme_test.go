@@ -1695,8 +1695,16 @@ func TestACMEStoreAndHelperEdgeCases(t *testing.T) {
 	if got := parseRetryAfter("999", fb); got != maxPollWait {
 		t.Errorf("capped Retry-After = %v", got)
 	}
-	if got := parseRetryAfter("-5", fb); got != fb {
-		t.Errorf("negative Retry-After = %v", got)
+	// Huge integers must be capped before multiplying by time.Second (no int64 overflow).
+	for _, huge := range []string{"10000000000", "9223372036854775807", "999999999999999999999999999999"} {
+		if got := parseRetryAfter(huge, fb); got != maxPollWait {
+			t.Errorf("parseRetryAfter(%q) = %v, want %v", huge, got, maxPollWait)
+		}
+	}
+	for _, neg := range []string{"0", "-5", "-9223372036854775808", "-999999999999999999999999999999"} {
+		if got := parseRetryAfter(neg, fb); got != fb {
+			t.Errorf("parseRetryAfter(%q) = %v, want fallback %v", neg, got, fb)
+		}
 	}
 	futureDate := time.Now().Add(2 * time.Second).UTC().Format(http.TimeFormat)
 	if got := parseRetryAfter(futureDate, fb); got <= 0 || got > maxPollWait {
@@ -2178,8 +2186,17 @@ func TestACMECheckRedirectAndURLValidation(t *testing.T) {
 			http.Redirect(w, r, "https://:443/directory", http.StatusFound)
 		case "/redir-loop":
 			http.Redirect(w, r, srv.URL+"/redir-loop", http.StatusFound)
+		case "/redir-cross-origin":
+			http.Redirect(w, r, "https://other.example.net/directory", http.StatusFound)
 		case "/redir-ok":
 			http.Redirect(w, r, srv.URL+"/directory-ok", http.StatusFound)
+		case "/directory-cross-origin":
+			w.Header().Set("Content-Type", "application/json")
+			writeTestJSON(t, w, acmeDirectory{
+				NewNonce:   srv.URL + "/new-nonce",
+				NewAccount: srv.URL + "/new-account",
+				NewOrder:   "https://other.example.net/new-order",
+			})
 		case "/directory-ok":
 			w.Header().Set("Content-Type", "application/json")
 			writeTestJSON(t, w, acmeDirectory{
@@ -2199,6 +2216,8 @@ func TestACMECheckRedirectAndURLValidation(t *testing.T) {
 		{"/redir-creds", "user credentials"},
 		{"/redir-nohost", "include a host"},
 		{"/redir-loop", "10 redirects"},
+		{"/redir-cross-origin", "origin does not match"},
+		{"/directory-cross-origin", "origin does not match"},
 	} {
 		c := newACMEClient(srv.URL+tc.path, srv.Client(), time.Millisecond)
 		if _, err := c.fetchDirectory(context.Background()); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
@@ -2206,7 +2225,26 @@ func TestACMECheckRedirectAndURLValidation(t *testing.T) {
 		}
 	}
 
-	// Legitimate HTTPS redirect succeeds.
+	// Same-origin matching is case-insensitive on scheme and host, and treats default :443 identically.
+	cOrigin := newACMEClient("https://ACME.Example.Net/directory", nil, time.Millisecond)
+	for _, okURL := range []string{
+		"https://acme.example.net/acme/new-order",
+		"HTTPS://ACME.EXAMPLE.NET:443/acme/new-order",
+	} {
+		if err := cOrigin.validateURL(okURL, true); err != nil {
+			t.Errorf("validateURL(%q) failed unexpectedly: %v", okURL, err)
+		}
+	}
+	for _, badURL := range []string{
+		"https://acme.example.net:8443/acme/new-order",
+		"https://evil.example.net/acme/new-order",
+	} {
+		if err := cOrigin.validateURL(badURL, true); err == nil || !strings.Contains(err.Error(), "origin does not match") {
+			t.Errorf("validateURL(%q) = %v, want origin mismatch error", badURL, err)
+		}
+	}
+
+	// Legitimate same-origin HTTPS redirect succeeds.
 	cOK := newACMEClient(srv.URL+"/redir-ok", srv.Client(), time.Millisecond)
 	if _, err := cOK.fetchDirectory(context.Background()); err != nil {
 		t.Fatalf("legitimate HTTPS redirect failed: %v", err)
@@ -2216,4 +2254,108 @@ func TestACMECheckRedirectAndURLValidation(t *testing.T) {
 	if err := checkACMERedirect(nil, nil); err == nil {
 		t.Error("checkACMERedirect(nil) should fail")
 	}
+}
+
+func TestACMEOrderTooManyAuthorizationsAndCrossOriginAuthz(t *testing.T) {
+	t.Run("rejects order exceeding maxOrderAuthorizations", func(t *testing.T) {
+		var srv *httptest.Server
+		srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", "n-1234567890")
+			switch r.URL.Path {
+			case "/directory":
+				writeTestJSON(t, w, acmeDirectory{
+					NewNonce:   srv.URL + "/new-nonce",
+					NewAccount: srv.URL + "/new-account",
+					NewOrder:   srv.URL + "/new-order",
+				})
+			case "/new-nonce":
+				w.WriteHeader(http.StatusNoContent)
+			case "/new-account":
+				w.Header().Set("Location", srv.URL+"/acct/1")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"status":"valid"}`))
+			case "/new-order":
+				authzs := make([]string, maxOrderAuthorizations+1)
+				for i := range authzs {
+					authzs[i] = fmt.Sprintf("%s/authz/%d", srv.URL, i)
+				}
+				w.Header().Set("Location", srv.URL+"/order/1")
+				w.WriteHeader(http.StatusCreated)
+				writeTestJSON(t, w, acmeOrder{
+					Status:         "pending",
+					Identifiers:    []acmeIdentifier{{Type: "dns", Value: "ns1.example.net"}},
+					Authorizations: authzs,
+					Finalize:       srv.URL + "/order/1/finalize",
+				})
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		mgr, err := NewACME(ACMEConfig{
+			Domain:         "ns1.example.net",
+			Directory:      srv.URL + "/directory",
+			AcceptTerms:    true,
+			DataDir:        t.TempDir(),
+			HTTPPortActive: true,
+			Challenge:      ChallengeHTTP01,
+			HTTPClient:     srv.Client(),
+			PollInterval:   time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = mgr.Ensure(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "authorizations") {
+			t.Fatalf("Ensure with %d authorizations = %v, want max authorizations error", maxOrderAuthorizations+1, err)
+		}
+	})
+
+	t.Run("rejects cross-origin authorization URL in order", func(t *testing.T) {
+		var srv *httptest.Server
+		srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Replay-Nonce", "n-1234567890")
+			switch r.URL.Path {
+			case "/directory":
+				writeTestJSON(t, w, acmeDirectory{
+					NewNonce:   srv.URL + "/new-nonce",
+					NewAccount: srv.URL + "/new-account",
+					NewOrder:   srv.URL + "/new-order",
+				})
+			case "/new-nonce":
+				w.WriteHeader(http.StatusNoContent)
+			case "/new-account":
+				w.Header().Set("Location", srv.URL+"/acct/1")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"status":"valid"}`))
+			case "/new-order":
+				w.Header().Set("Location", srv.URL+"/order/1")
+				w.WriteHeader(http.StatusCreated)
+				writeTestJSON(t, w, acmeOrder{
+					Status:         "pending",
+					Identifiers:    []acmeIdentifier{{Type: "dns", Value: "ns1.example.net"}},
+					Authorizations: []string{"https://evil.example.net/authz/1"},
+					Finalize:       srv.URL + "/order/1/finalize",
+				})
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		mgr, err := NewACME(ACMEConfig{
+			Domain:         "ns1.example.net",
+			Directory:      srv.URL + "/directory",
+			AcceptTerms:    true,
+			DataDir:        t.TempDir(),
+			HTTPPortActive: true,
+			Challenge:      ChallengeHTTP01,
+			HTTPClient:     srv.Client(),
+			PollInterval:   time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = mgr.Ensure(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "origin does not match") {
+			t.Fatalf("Ensure with cross-origin authz = %v, want origin mismatch error", err)
+		}
+	})
 }

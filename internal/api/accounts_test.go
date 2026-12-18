@@ -452,6 +452,61 @@ func TestStatus(t *testing.T) {
 			t.Errorf("non-admin %s in a group: %s", nonAdmin.name, got.raw)
 		}
 	}
+
+	// Scoped tokens issued by an administrator account must obey auth.ManageServer:
+	// viewer, editor, and zone-restricted administrator tokens must receive missing_secrets: 0 and warnings: [],
+	// while a global administrator token (all_zones: true) sees missing_secrets and sanitized warnings.
+	x.BackupStatus = func() BackupStatus {
+		return BackupStatus{Enabled: true, Failing: true, LastError: "PUT https://s3.internal/bucket/k: 403 AccessDenied"}
+	}
+	x.CertStatus = func() CertStatus {
+		return CertStatus{RenewalFailing: true, LastError: "open /etc/udns/cert.pem: permission denied"}
+	}
+	makeToken := func(name, role string, zones any) string {
+		t.Helper()
+		res := x.do(call{
+			method:  post,
+			path:    "/tokens",
+			session: admin,
+			body:    object{"name": name, "role": role, "zones": zones, "acme_only": false, "acme_name": nil, "expires_at": nil},
+		}).want(201, "")
+		return res.text("secret")
+	}
+	viewerTok := makeToken("admin-viewer", "viewer", nil)
+	editorTok := makeToken("admin-editor", "editor", nil)
+	zoneAdminTok := makeToken("admin-zone-scoped", "administrator", []string{"example.com"})
+	globalAdminTok := makeToken("admin-global", "administrator", nil)
+
+	for _, tc := range []struct {
+		name, tok string
+	}{
+		{"admin viewer token", viewerTok},
+		{"admin editor token", editorTok},
+		{"admin zone-scoped administrator token", zoneAdminTok},
+	} {
+		tokGot := x.do(call{method: get, path: "/status", token: tc.tok}).want(200, "")
+		if tokGot.body["missing_secrets"] != 0.0 || codes(tokGot) != "" {
+			t.Errorf("%s must hide missing_secrets and warnings, got %s", tc.name, tokGot.raw)
+		}
+		if strings.Contains(string(tokGot.raw), "/etc/udns") || strings.Contains(string(tokGot.raw), "s3.internal") {
+			t.Errorf("%s leaked internal error detail: %s", tc.name, tokGot.raw)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		c    call
+	}{
+		{"global admin token", call{method: get, path: "/status", token: globalAdminTok}},
+		{"admin session", call{method: get, path: "/status", session: admin}},
+	} {
+		admGot := x.do(tc.c).want(200, "")
+		if admGot.body["missing_secrets"] != 4.0 || codes(admGot) != "writes_stopped certificate_not_renewed backup_failed" {
+			t.Errorf("%s must see missing_secrets and active warnings, got %s", tc.name, admGot.raw)
+		}
+		if strings.Contains(string(admGot.raw), "/etc/udns") || strings.Contains(string(admGot.raw), "s3.internal") {
+			t.Errorf("%s leaked internal error detail: %s", tc.name, admGot.raw)
+		}
+	}
 }
 
 // Until a server has its first whole copy, it has no accounts either, or only some.

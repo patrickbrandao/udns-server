@@ -62,6 +62,9 @@ type failingStore struct {
 	read, commit  error
 	failAccess    error
 	failAudit     error
+	accessBatches int
+	accessRows    int
+	onAccessBatch func(entries []store.AccessEntry) error
 	writesStopped error
 	onCommit      func()
 	onPreview     func()
@@ -167,6 +170,36 @@ func (s *failingStore) RecordAccess(ctx context.Context, entry store.AccessEntry
 		return store.AccessEntry{}, err
 	}
 	return s.Store.RecordAccess(ctx, entry)
+}
+
+func (s *failingStore) RecordAccessBatch(ctx context.Context, entries []store.AccessEntry) error {
+	s.mu.Lock()
+	err := s.failAccess
+	hook := s.onAccessBatch
+	s.accessBatches++
+	s.accessRows += len(entries)
+	s.mu.Unlock()
+	if hook != nil {
+		if herr := hook(entries); herr != nil {
+			return herr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return s.Store.RecordAccessBatch(ctx, entries)
+}
+
+func (s *failingStore) setOnAccessBatch(fn func(entries []store.AccessEntry) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onAccessBatch = fn
+}
+
+func (s *failingStore) accessStats() (batches, rows int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.accessBatches, s.accessRows
 }
 
 func (s *failingStore) RecordAudit(ctx context.Context, entry store.AuditEntry) (store.AuditEntry, error) {
@@ -276,6 +309,7 @@ func newTester(t testing.TB) *tester {
 	x.now = nowFn
 
 	t.Cleanup(func() {
+		x.FlushAccess(context.Background())
 		manager.Close()
 		if err := signer.Shutdown(context.Background()); err != nil {
 			t.Error(err)

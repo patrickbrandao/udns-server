@@ -29,7 +29,8 @@ import (
 const ALPNProto = "acme-tls/1"
 
 const (
-	acmeChallengePrefix = "/.well-known/acme-challenge/"
+	acmeChallengePrefix    = "/.well-known/acme-challenge/"
+	maxOrderAuthorizations = 100
 
 	defaultACMECheckInterval = time.Hour
 	defaultACMEMinBackoff    = time.Minute
@@ -486,6 +487,9 @@ func (m *ACME) issueWithChallenge(ctx context.Context, dir acmeDirectory, accKey
 	orderURL, order, err := m.client.createOrder(ctx, dir, accKey, kid, m.domain)
 	if err != nil {
 		return nil, err
+	}
+	if len(order.Authorizations) > maxOrderAuthorizations {
+		return nil, fmt.Errorf("cert: ACME order returned %d authorizations (max %d)", len(order.Authorizations), maxOrderAuthorizations)
 	}
 
 	for _, authzURL := range order.Authorizations {

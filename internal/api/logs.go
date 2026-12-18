@@ -533,6 +533,9 @@ func (a *API) listAccesses(r *request) (reply, error) {
 		return reply{}, err
 	}
 	a.FlushAccess(r)
+	if a.BeforeListAccess != nil {
+		a.BeforeListAccess(r)
+	}
 	res, err := a.Store.ListAccess(r, store.AccessFilter{
 		Account: account,
 		Cursor:  innerCursor,

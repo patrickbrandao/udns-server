@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/api"
@@ -16,7 +19,7 @@ import (
 	usync "github.com/patrickbrandao/udns-server/internal/sync"
 )
 
-// tsigLookupTimeout bounds how long a DNS responder waits when reading a TSIG key from the store.
+// tsigLookupTimeout bounds how long TSIG cache refreshes wait when reading keys from the store.
 const tsigLookupTimeout = 2 * time.Second
 
 // unwrapStore extracts the underlying *store.Store from db, walking any test wrappers.
@@ -197,38 +200,161 @@ func convertSyncWarnings(in []usync.Warning) []api.SyncWarning {
 	return out
 }
 
-// tsigKeyLookup looks up active TSIG keys in the store for signed DNS QUERY and UPDATE messages
-// (specs/013). Keys are stored as KindTSIGKey items under their zone with full name "<label>.<zone>".
+// tsigSnapshot is an immutable in-memory index of active, decrypted TSIG keys keyed by lowercased
+// full DNS name ("<label>.<zone>"). Multiple entries per name preserve store ordering so lookups
+// can skip keys that expire after the snapshot was built and fall through to a valid duplicate.
+type tsigSnapshot struct {
+	byName map[string][]dnsserver.TSIGKey
+}
+
+// tsigKeyLookup serves TSIG key lookups for signed DNS QUERY and UPDATE messages strictly from an
+// atomic in-memory snapshot (specs/001 RF-03, specs/013), never touching SQLite on the DNS query
+// hot path. The snapshot is refreshed on startup, on store changes (both local commits/restores
+// and store subscriptions from sync), and when the initial group copy finishes.
 type tsigKeyLookup struct {
 	db     database
 	health *metrics.Health
 	now    func() time.Time
+	logger *ulog.Logger
+
+	snap      atomic.Pointer[tsigSnapshot]
+	refreshMu sync.Mutex
+
+	sub      *store.Subscription
+	cancel   context.CancelFunc
+	doneCh   chan struct{}
+	stopOnce sync.Once
 }
 
-func (l tsigKeyLookup) LookupTSIGKey(name dns.Name) (dnsserver.TSIGKey, bool) {
-	if l.db == nil || (l.health != nil && l.health.Waiting()) {
-		return dnsserver.TSIGKey{}, false
+func newTSIGKeyLookup(db database, health *metrics.Health, now func() time.Time, logger *ulog.Logger) *tsigKeyLookup {
+	if now == nil {
+		now = time.Now
 	}
-	n := name.Lower()
-	if n.NumLabels() < 2 {
-		return dnsserver.TSIGKey{}, false
+	return &tsigKeyLookup{
+		db:     db,
+		health: health,
+		now:    now,
+		logger: logger,
 	}
-	zone := n.Parent()
-	ctx, cancel := context.WithTimeout(context.Background(), tsigLookupTimeout)
-	defer cancel()
+}
 
-	items, err := l.db.Items(ctx, store.Query{Kind: store.KindTSIGKey, Zone: &zone})
-	if err != nil {
-		return dnsserver.TSIGKey{}, false
+func (l *tsigKeyLookup) nowFn() time.Time {
+	if l.now != nil {
+		return l.now()
 	}
-	now := l.now()
+	return time.Now()
+}
+
+// Start loads the initial in-memory TSIG snapshot and subscribes to store updates so changes
+// arriving via local writes, restores, or group synchronization refresh the snapshot automatically.
+func (l *tsigKeyLookup) Start(ctx context.Context) error {
+	if l == nil || l.db == nil {
+		return nil
+	}
+	// Subscribe before the initial Refresh so no update between the snapshot read and watch start is missed.
+	if st := unwrapStore(l.db); st != nil {
+		sub := st.Subscribe()
+		if err := l.Refresh(ctx); err != nil {
+			sub.Close()
+			return err
+		}
+		watchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		l.sub = sub
+		l.cancel = cancel
+		l.doneCh = make(chan struct{})
+		go l.watch(watchCtx)
+		return nil
+	}
+	return l.Refresh(ctx)
+}
+
+// Stop terminates the background store subscription watcher and waits until it exits or ctx ends.
+func (l *tsigKeyLookup) Stop(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	l.stopOnce.Do(func() {
+		if l.cancel != nil {
+			l.cancel()
+		}
+	})
+	if l.doneCh == nil {
+		return nil
+	}
+	select {
+	case <-l.doneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *tsigKeyLookup) watch(watchCtx context.Context) {
+	defer close(l.doneCh)
+	defer l.sub.Close()
+	for {
+		select {
+		case <-watchCtx.Done():
+			return
+		case <-l.sub.Ready():
+			ch := l.sub.Take()
+			if !tsigChangeRelevant(ch) {
+				continue
+			}
+			rctx, cancel := context.WithTimeout(watchCtx, tsigLookupTimeout)
+			err := l.Refresh(rctx)
+			cancel()
+			if err != nil && !errors.Is(err, store.ErrClosed) && !errors.Is(err, context.Canceled) && l.logger != nil {
+				l.logger.Warn("failed to refresh TSIG key cache", ulog.Err(err))
+			}
+		}
+	}
+}
+
+func tsigChangeRelevant(ch store.Changes) bool {
+	return ch.Missed || tsigKeysChanged(ch.Keys)
+}
+
+func tsigKeysChanged(keys []store.Key) bool {
+	for _, k := range keys {
+		switch k.Kind {
+		case store.KindTSIGKey, store.KindZone, store.KindAccount:
+			return true
+		}
+	}
+	return false
+}
+
+// Refresh rebuilds the in-memory TSIG snapshot from the store and publishes it atomically.
+// If the database read fails, the previous snapshot remains active and the error is returned.
+func (l *tsigKeyLookup) Refresh(ctx context.Context) error {
+	if l == nil || l.db == nil {
+		return nil
+	}
+	l.refreshMu.Lock()
+	defer l.refreshMu.Unlock()
+
+	items, err := l.db.Items(ctx, store.Query{Kind: store.KindTSIGKey})
+	if err != nil {
+		return err
+	}
+	now := l.nowFn()
+	byName := make(map[string][]dnsserver.TSIGKey, len(items))
 	for _, item := range items {
+		zone := item.Key.Zone.Lower()
+		if zone.NumLabels() < 1 {
+			continue
+		}
 		var data api.TSIGKeyData
 		if err := json.Unmarshal(item.Value.Data, &data); err != nil || data.Name == "" {
 			continue
 		}
 		fullName, err := dns.ParseName(data.Name + "." + zone.String())
-		if err != nil || !fullName.Equal(n) {
+		if err != nil {
+			continue
+		}
+		fullName = fullName.Lower()
+		if fullName.NumLabels() < 2 || !fullName.Parent().Equal(zone) {
 			continue
 		}
 		if item.PrivateMissing {
@@ -247,9 +373,11 @@ func (l tsigKeyLookup) LookupTSIGKey(name dns.Name) (dnsserver.TSIGKey, bool) {
 		}
 		secret, err := l.db.Private(ctx, item.Key)
 		if err != nil || len(secret) == 0 {
+			clear(secret)
 			continue
 		}
 		dnsKey, err := dns.NewTSIGKey(fullName, alg, secret)
+		clear(secret)
 		if err != nil {
 			continue
 		}
@@ -261,15 +389,44 @@ func (l tsigKeyLookup) LookupTSIGKey(name dns.Name) (dnsserver.TSIGKey, bool) {
 			}
 			acmeName = parsed.Lower()
 		}
-		return dnsserver.TSIGKey{
+		keyName := fullName.String()
+		byName[keyName] = append(byName[keyName], dnsserver.TSIGKey{
 			Key:      dnsKey,
-			Zone:     item.Key.Zone.Lower(),
+			Zone:     zone,
 			Account:  item.Key.Account,
 			ID:       item.Key.ID,
 			ACMEOnly: data.ACMEOnly,
 			ACMEName: acmeName,
 			Expires:  expires,
-		}, true
+		})
+	}
+	l.snap.Store(&tsigSnapshot{byName: byName})
+	return nil
+}
+
+// LookupTSIGKey performs a lock-free in-memory lookup with zero database access (specs/001 RF-03).
+func (l *tsigKeyLookup) LookupTSIGKey(name dns.Name) (dnsserver.TSIGKey, bool) {
+	if l == nil || (l.health != nil && l.health.Waiting()) {
+		return dnsserver.TSIGKey{}, false
+	}
+	n := name.Lower()
+	if n.NumLabels() < 2 {
+		return dnsserver.TSIGKey{}, false
+	}
+	snap := l.snap.Load()
+	if snap == nil {
+		return dnsserver.TSIGKey{}, false
+	}
+	candidates := snap.byName[n.String()]
+	if len(candidates) == 0 {
+		return dnsserver.TSIGKey{}, false
+	}
+	now := l.nowFn()
+	for _, k := range candidates {
+		if !k.Expires.IsZero() && !now.Before(k.Expires) {
+			continue
+		}
+		return k, true
 	}
 	return dnsserver.TSIGKey{}, false
 }

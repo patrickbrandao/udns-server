@@ -193,8 +193,28 @@ func formatES256Signature(r, s *big.Int) [64]byte {
 	return sig
 }
 
+type acmeOriginKey struct {
+	scheme string
+	host   string
+	port   string
+}
+
+func acmeOriginOfURL(u *url.URL) acmeOriginKey {
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	if port == "" && scheme == "https" {
+		port = "443"
+	}
+	return acmeOriginKey{
+		scheme: scheme,
+		host:   strings.ToLower(u.Hostname()),
+		port:   port,
+	}
+}
+
 type acmeClient struct {
 	directoryURL string
+	origin       *acmeOriginKey
 	httpClient   *http.Client
 	pollInterval time.Duration
 
@@ -203,29 +223,46 @@ type acmeClient struct {
 }
 
 func newACMEClient(directoryURL string, httpClient *http.Client, pollInterval time.Duration) *acmeClient {
+	if pollInterval <= 0 {
+		pollInterval = defaultPollInterval
+	}
+	var origin *acmeOriginKey
+	if u, err := url.Parse(directoryURL); err == nil && u.Scheme != "" && u.Hostname() != "" {
+		o := acmeOriginOfURL(u)
+		origin = &o
+	}
+	c := &acmeClient{
+		directoryURL: directoryURL,
+		origin:       origin,
+		pollInterval: pollInterval,
+	}
 	if httpClient == nil {
 		httpClient = &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 			},
-			CheckRedirect: checkACMERedirect,
+			CheckRedirect: c.checkRedirect,
 		}
 	} else {
 		clientCopy := *httpClient
 		if clientCopy.CheckRedirect == nil {
-			clientCopy.CheckRedirect = checkACMERedirect
+			clientCopy.CheckRedirect = c.checkRedirect
 		}
 		httpClient = &clientCopy
 	}
-	if pollInterval <= 0 {
-		pollInterval = defaultPollInterval
+	c.httpClient = httpClient
+	return c
+}
+
+func (c *acmeClient) checkRedirect(req *http.Request, via []*http.Request) error {
+	if err := checkACMERedirect(req, via); err != nil {
+		return err
 	}
-	return &acmeClient{
-		directoryURL: directoryURL,
-		httpClient:   httpClient,
-		pollInterval: pollInterval,
+	if err := c.validateURL(req.URL.String(), true); err != nil {
+		return fmt.Errorf("cert: refused redirect: %w", err)
 	}
+	return nil
 }
 
 func checkACMERedirect(req *http.Request, via []*http.Request) error {
@@ -235,7 +272,12 @@ func checkACMERedirect(req *http.Request, via []*http.Request) error {
 	if req == nil || req.URL == nil {
 		return errors.New("cert: invalid redirect URL")
 	}
-	if err := validateACMEURL(req.URL.String(), true); err != nil {
+	var expected *acmeOriginKey
+	if len(via) > 0 && via[0] != nil && via[0].URL != nil {
+		o := acmeOriginOfURL(via[0].URL)
+		expected = &o
+	}
+	if err := validateACMEURLWithOrigin(req.URL.String(), true, expected); err != nil {
 		return fmt.Errorf("cert: refused redirect: %w", err)
 	}
 	return nil
@@ -266,6 +308,14 @@ func (c *acmeClient) clearNonce() {
 }
 
 func validateACMEURL(raw string, allowQuery bool) error {
+	return validateACMEURLWithOrigin(raw, allowQuery, nil)
+}
+
+func (c *acmeClient) validateURL(raw string, allowQuery bool) error {
+	return validateACMEURLWithOrigin(raw, allowQuery, c.origin)
+}
+
+func validateACMEURLWithOrigin(raw string, allowQuery bool, expected *acmeOriginKey) error {
 	if raw == "" {
 		return errors.New("URL is empty")
 	}
@@ -276,7 +326,7 @@ func validateACMEURL(raw string, allowQuery bool) error {
 	if err != nil {
 		return errors.New("invalid URL")
 	}
-	if u.Scheme != "https" {
+	if !strings.EqualFold(u.Scheme, "https") {
 		return errors.New("ACME URL must use https")
 	}
 	if u.Hostname() == "" {
@@ -290,6 +340,9 @@ func validateACMEURL(raw string, allowQuery bool) error {
 	}
 	if !allowQuery && (u.RawQuery != "" || u.ForceQuery) {
 		return errors.New("ACME directory URL must not include a query string")
+	}
+	if expected != nil && acmeOriginOfURL(u) != *expected {
+		return errors.New("ACME URL origin does not match directory")
 	}
 	return nil
 }
@@ -326,7 +379,7 @@ func (c *acmeClient) fetchDirectory(ctx context.Context) (acmeDirectory, error) 
 		"newAccount": dir.NewAccount,
 		"newOrder":   dir.NewOrder,
 	} {
-		if err := validateACMEURL(endpoint, true); err != nil {
+		if err := c.validateURL(endpoint, true); err != nil {
 			return acmeDirectory{}, fmt.Errorf("cert: invalid directory %s endpoint: %w", name, err)
 		}
 	}
@@ -334,6 +387,9 @@ func (c *acmeClient) fetchDirectory(ctx context.Context) (acmeDirectory, error) 
 }
 
 func (c *acmeClient) fetchNonce(ctx context.Context, newNonceURL string) (string, error) {
+	if err := c.validateURL(newNonceURL, true); err != nil {
+		return "", fmt.Errorf("cert: invalid ACME newNonce URL: %w", err)
+	}
 	for _, method := range []string{http.MethodHead, http.MethodGet} {
 		req, err := http.NewRequestWithContext(ctx, method, newNonceURL, nil)
 		if err != nil {
@@ -372,7 +428,7 @@ type acmeResponse struct {
 // postSigned sends an authenticated ACME request using JWS ES256 and automatically
 // retries on urn:ietf:params:acme:error:badNonce (RFC 8555 §6.5).
 func (c *acmeClient) postSigned(ctx context.Context, newNonceURL, targetURL string, key *ecdsa.PrivateKey, kid string, payload []byte, accept string) (acmeResponse, error) {
-	if err := validateACMEURL(targetURL, true); err != nil {
+	if err := c.validateURL(targetURL, true); err != nil {
 		return acmeResponse{}, fmt.Errorf("cert: invalid ACME target URL: %w", err)
 	}
 	if accept == "" {
@@ -460,7 +516,7 @@ func (c *acmeClient) registerAccount(ctx context.Context, dir acmeDirectory, key
 		return "", parseACMEProblem(resp.statusCode, resp.body)
 	}
 	loc := strings.TrimSpace(resp.header.Get("Location"))
-	if err := validateACMEURL(loc, true); err != nil {
+	if err := c.validateURL(loc, true); err != nil {
 		return "", fmt.Errorf("cert: invalid ACME account Location: %w", err)
 	}
 	return loc, nil
@@ -484,7 +540,7 @@ func (c *acmeClient) createOrder(ctx context.Context, dir acmeDirectory, key *ec
 		return "", acmeOrder{}, parseACMEProblem(resp.statusCode, resp.body)
 	}
 	loc := strings.TrimSpace(resp.header.Get("Location"))
-	if err := validateACMEURL(loc, true); err != nil {
+	if err := c.validateURL(loc, true); err != nil {
 		return "", acmeOrder{}, fmt.Errorf("cert: invalid ACME order Location: %w", err)
 	}
 	var order acmeOrder
@@ -655,15 +711,16 @@ func parseRetryAfter(val string, fallback time.Duration) time.Duration {
 	if val == "" {
 		return fallback
 	}
-	if secs, err := strconv.Atoi(val); err == nil {
+	if secs, err := strconv.ParseInt(val, 10, 64); err == nil {
 		if secs <= 0 {
 			return fallback
 		}
-		d := time.Duration(secs) * time.Second
-		if d > maxPollWait {
+		if secs >= int64(maxPollWait/time.Second) {
 			return maxPollWait
 		}
-		return d
+		return time.Duration(secs) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(val, "-") {
+		return maxPollWait
 	}
 	if t, err := http.ParseTime(val); err == nil {
 		d := time.Until(t)

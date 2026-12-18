@@ -1,9 +1,11 @@
 package api
 
 import (
+	"errors"
 	"sync"
 	"time"
 
+	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/geoip"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
@@ -100,8 +102,11 @@ func (a *API) getStatus(r *request) (reply, error) {
 		u := gs.UpdatedAt.UTC().Truncate(time.Millisecond)
 		s.GeoIP.UpdatedAt = &u
 	}
-	if !r.identity.Account.Administrator {
-		return reply{body: s}, nil
+	if err := r.caller.Check(r, auth.Request{Action: auth.ManageServer}); err != nil {
+		if errors.Is(err, auth.ErrForbidden) {
+			return reply{body: s}, nil
+		}
+		return reply{}, err
 	}
 	missing, _, err := a.Store.CountMissingPrivate(r)
 	if err != nil {

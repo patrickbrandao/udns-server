@@ -14,10 +14,12 @@ import (
 )
 
 // trackedDatabase wraps database to record edit counts by source and version conflicts for
-// metrics.EditsCollector (specs/014) without altering storage behavior.
+// metrics.EditsCollector (specs/014) and notify local in-memory caches on commits/restores
+// without altering storage behavior.
 type trackedDatabase struct {
 	database
-	edits *metrics.EditCounters
+	edits    *metrics.EditCounters
+	onChange func(ctx context.Context, changed []store.Key)
 }
 
 func (d *trackedDatabase) unwrap() database { return d.database }
@@ -25,13 +27,33 @@ func (d *trackedDatabase) unwrap() database { return d.database }
 func (d *trackedDatabase) Commit(ctx context.Context, e store.Edit) (store.Result, error) {
 	res, err := d.database.Commit(ctx, e)
 	d.recordResult(e.Source, err)
+	if err == nil && d.onChange != nil && tsigKeysChanged(res.Changed) {
+		d.onChange(ctx, res.Changed)
+	}
 	return res, err
 }
 
 func (d *trackedDatabase) Restore(ctx context.Context, r store.Restore) (store.Restoration, error) {
 	res, err := d.database.Restore(ctx, r)
 	d.recordResult(r.Source, err)
+	if err == nil && d.onChange != nil {
+		d.onChange(ctx, nil)
+	}
 	return res, err
+}
+
+// onStoreChange synchronously refreshes the in-memory TSIG key cache after local commits or
+// restores that may affect TSIG keys, zones or accounts.
+func (s *server) onStoreChange(ctx context.Context, _ []store.Key) {
+	k := s.tsigKeys.Load()
+	if k == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tsigLookupTimeout)
+	defer cancel()
+	if err := k.Refresh(rctx); err != nil && !errors.Is(err, store.ErrClosed) && !errors.Is(err, context.Canceled) && s.logger != nil {
+		s.logger.Warn("failed to refresh TSIG key cache", ulog.Err(err))
+	}
 }
 
 func (d *trackedDatabase) SetZoneQueryLog(ctx context.Context, c store.ZoneQueryLogChange) (store.Result, error) {
@@ -246,12 +268,14 @@ func (s *server) onSwitchChange(name store.SwitchName, st store.SwitchState) {
 	s.loggingMu.Lock()
 	switch name {
 	case store.SwitchQueryLog:
+		s.queryLogRetryDisable = false
 		if st.Enabled {
 			s.queryLogUntil = cloneTimePtr(st.Until)
 		} else {
 			s.queryLogUntil = nil
 		}
 	case store.SwitchDebug:
+		s.debugRetryDisable = false
 		if st.Enabled {
 			s.debugUntil = cloneTimePtr(st.Until)
 		} else {
@@ -267,7 +291,8 @@ func (s *server) onSwitchChange(name store.SwitchName, st store.SwitchState) {
 }
 
 // checkSwitchExpiry disables global query_log or debug in the DNS responder as soon as their
-// persisted deadline passes (specs/014:97).
+// persisted deadline passes (specs/014:97). If persisting the disabled state fails transiently,
+// the retry flag is kept so the next tick retries without losing the persistent shutdown.
 func (s *server) checkSwitchExpiry(ctx context.Context) {
 	if s.responder == nil {
 		return
@@ -275,36 +300,77 @@ func (s *server) checkSwitchExpiry(ctx context.Context) {
 	now := s.sys.now()
 	s.loggingMu.Lock()
 	var expired []store.SwitchName
+	responderChanged := false
 	if s.queryLogUntil != nil && !now.Before(*s.queryLogUntil) {
 		s.queryLogUntil = nil
+		s.queryLogRetryDisable = false
+		expired = append(expired, store.SwitchQueryLog)
+		responderChanged = true
+	} else if s.queryLogRetryDisable && s.queryLogUntil == nil {
+		s.queryLogRetryDisable = false
 		expired = append(expired, store.SwitchQueryLog)
 	}
 	if s.debugUntil != nil && !now.Before(*s.debugUntil) {
 		s.debugUntil = nil
+		s.debugRetryDisable = false
+		expired = append(expired, store.SwitchDebug)
+		responderChanged = true
+	} else if s.debugRetryDisable && s.debugUntil == nil {
+		s.debugRetryDisable = false
 		expired = append(expired, store.SwitchDebug)
 	}
-	if len(expired) > 0 {
+	if responderChanged {
 		s.applyResponderLoggingLocked()
 	}
 	apiSrv := s.api
 	db := s.db
 	s.loggingMu.Unlock()
 
-	if len(expired) == 0 || db == nil {
+	if len(expired) == 0 {
 		return
 	}
+	markRetry := func(name store.SwitchName) {
+		s.loggingMu.Lock()
+		switch name {
+		case store.SwitchQueryLog:
+			if s.queryLogUntil == nil {
+				s.queryLogRetryDisable = true
+			}
+		case store.SwitchDebug:
+			if s.debugUntil == nil {
+				s.debugRetryDisable = true
+			}
+		}
+		s.loggingMu.Unlock()
+	}
 	for _, name := range expired {
-		cur, err := db.GetSwitch(ctx, name)
-		if err != nil {
+		disabled := store.SwitchState{Name: name, Enabled: false}
+		if db == nil {
+			if apiSrv != nil {
+				apiSrv.NotifySwitch(name, disabled)
+			}
 			continue
 		}
+		cur, err := db.GetSwitch(ctx, name)
+		if err != nil {
+			markRetry(name)
+			if apiSrv != nil {
+				apiSrv.NotifySwitch(name, disabled)
+			}
+			continue
+		}
+		notify := cur
 		if cur.Enabled && (cur.Until == nil || !now.Before(*cur.Until)) {
-			if updated, err := db.SetSwitch(ctx, name, cur.Version, false, nil); err == nil {
-				cur = updated
+			updated, err := db.SetSwitch(ctx, name, cur.Version, false, nil)
+			if err != nil {
+				markRetry(name)
+				notify = store.SwitchState{Name: name, Enabled: false, Version: cur.Version}
+			} else {
+				notify = updated
 			}
 		}
 		if apiSrv != nil {
-			apiSrv.NotifySwitch(name, cur)
+			apiSrv.NotifySwitch(name, notify)
 		}
 	}
 }

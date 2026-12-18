@@ -519,7 +519,7 @@ func (s *Server) batchConflict(r *request, zone dns.Name, e *store.ConflictError
 		Type    string          `json:"type"`
 		Current json.RawMessage `json:"current"`
 	}
-	var conflicts []view
+	conflicts := make([]view, 0, len(e.Items))
 	size := 0
 	for _, c := range e.Items {
 		if size >= pageSize {

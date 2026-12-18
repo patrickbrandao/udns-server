@@ -105,11 +105,14 @@ type Options struct {
 type Server struct {
 	Options
 
-	proxies atomic.Pointer[[]netip.Prefix]
-	rate    *rateLimiter
-	bodies  budget
-	large   chan struct{}
-	now     func() time.Time
+	proxies     atomic.Pointer[[]netip.Prefix]
+	rate        *rateLimiter
+	bodies      budget
+	large       chan struct{}
+	access      accessLogState
+	now         func() time.Time
+	accessCap   int           // optional access queue capacity override for tests
+	accessDelay time.Duration // optional access batch flush delay override for tests
 }
 
 // New constructs an MCP Server.
@@ -150,6 +153,7 @@ type request struct {
 	identity auth.Identity
 	method   string // JSON-RPC method for logging
 	tool     string // MCP tool name for logging
+	rateDone func() // releases the active-request slot once response + logging finish
 }
 
 type httpReply struct {
@@ -173,11 +177,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, h *http.Request) {
 	ctx, cancel := context.WithTimeout(h.Context(), requestTime)
 	defer cancel()
 	r := &request{Context: ctx, http: h, client: clientOf(h, *s.proxies.Load())}
+	defer func() {
+		if r.rateDone != nil {
+			r.rateDone()
+		}
+	}()
 	rep, quiet := s.protect(r) //nolint:contextcheck // request embeds context.Context
 	status := s.writeHTTP(w, r, rep)
 	if !quiet {
 		s.logRequest(r, status, rep.prob, time.Since(start))
-		s.recordAccess(r, status) //nolint:contextcheck // access_log persists with a detached timeout context
+		s.recordAccess(r, status) //nolint:contextcheck // access_log batches persist asynchronously after the request completes
 	}
 }
 
@@ -202,9 +211,7 @@ func (s *Server) protect(r *request) (rep httpReply, quiet bool) {
 func (s *Server) serve(r *request) (httpReply, bool) {
 	if r.http.Method != http.MethodPost {
 		v := s.rate.begin(addressKey(r.client.address))
-		if v.done != nil {
-			v.done()
-		}
+		r.rateDone = v.done
 		p := newProblem("method_not_allowed", "The MCP endpoint only accepts POST requests.")
 		p.allow = http.MethodPost
 		return httpReply{prob: p}, v.done == nil && !v.first
@@ -225,7 +232,7 @@ func (s *Server) serve(r *request) (httpReply, bool) {
 		p.wait = v.wait
 		return httpReply{prob: p}, !v.first
 	}
-	defer v.done()
+	r.rateDone = v.done
 
 	if authErr != nil {
 		return httpReply{prob: problemOf(authErr, false)}, false
@@ -435,29 +442,6 @@ func (s *Server) audit(r *request, action, target, detail string) {
 		Detail:  detail,
 	}); err != nil && s.Logger != nil {
 		s.Logger.Warn("failed to record MCP audit entry", ulog.String("action", action), ulog.Err(err))
-	}
-}
-
-// recordAccess persists an MCP HTTP access record in access_log without request bodies or credentials (specs/012).
-func (s *Server) recordAccess(r *request, status int) {
-	if s.Store == nil {
-		return
-	}
-	ip := "0.0.0.0"
-	if r.client.address.IsValid() {
-		ip = r.client.address.WithZone("").String()
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context), logRecordWait)
-	defer cancel()
-	if _, err := s.Store.RecordAccess(ctx, store.AccessEntry{
-		Time:    s.now().UTC(),
-		Account: r.identity.Account.Name,
-		IP:      ip,
-		Method:  accessMethod(r.http.Method),
-		Route:   "/mcp",
-		Status:  status,
-	}); err != nil && s.Logger != nil {
-		s.Logger.Warn("failed to record MCP access entry", ulog.Err(err))
 	}
 }
 

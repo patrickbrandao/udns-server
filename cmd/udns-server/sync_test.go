@@ -16,15 +16,19 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/api"
+	"github.com/patrickbrandao/udns-server/internal/auth"
 	"github.com/patrickbrandao/udns-server/internal/config"
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/metrics"
+	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -808,7 +812,9 @@ func TestReloadSyncAndTSIGLookupEdgeCases(t *testing.T) {
 	// Waiting guard must reject even a valid persisted TSIG key, and accept it once waiting ends.
 	var h metrics.Health
 	h.SetWaiting(true)
-	lookup := tsigKeyLookup{db: st, health: &h, now: time.Now}
+	lookup := newTSIGKeyLookup(st, &h, time.Now, logger)
+	must(t, lookup.Start(t.Context()))
+	defer func() { must(t, lookup.Stop(context.Background())) }()
 	validName, _ := dns.ParseName("valid." + testZone)
 	if _, ok := lookup.LookupTSIGKey(validName); ok {
 		t.Fatal("LookupTSIGKey succeeded for valid key while waiting")
@@ -972,4 +978,202 @@ func TestServeDNSSECSignerGroupWiring(t *testing.T) {
 		ds, _ := body["ds"].([]any)
 		return body["next_step"] == "publish_ds" && len(ds) > 0
 	})
+}
+
+type countingTSIGDatabase struct {
+	database
+	itemsCalls   atomic.Int64
+	privateCalls atomic.Int64
+}
+
+func (c *countingTSIGDatabase) unwrap() database { return c.database }
+
+func (c *countingTSIGDatabase) Items(ctx context.Context, q store.Query) ([]store.Item, error) {
+	c.itemsCalls.Add(1)
+	return c.database.Items(ctx, q)
+}
+
+func (c *countingTSIGDatabase) Private(ctx context.Context, k store.Key) (store.Private, error) {
+	c.privateCalls.Add(1)
+	return c.database.Private(ctx, k)
+}
+
+// TestTSIGKeyCacheZeroDBReadsAndDynamicUpdates proves that LookupTSIGKey performs zero SQLite
+// reads (specs/001 RF-03), reflects dynamic creation/update/expiration/deletion/restore/firstCopy,
+// and keeps UpdateHandler authorization enforced inside the write transaction.
+func TestTSIGKeyCacheZeroDBReadsAndDynamicUpdates(t *testing.T) {
+	logger, err := ulog.New(ulog.Options{})
+	must(t, err)
+	defer func() { must(t, logger.Shutdown(context.Background())) }()
+
+	st, err := store.Open(t.Context(), t.TempDir())
+	must(t, err)
+
+	zone, _ := dns.ParseName(testZone)
+	var clockMu sync.Mutex
+	now := time.Now().UTC().Truncate(time.Second)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	setNow := func(v time.Time) {
+		clockMu.Lock()
+		now = v
+		clockMu.Unlock()
+	}
+
+	expSoon := now.Add(10 * time.Second)
+	k1Data, err := json.Marshal(api.TSIGKeyData{Name: "alpha", Algorithm: "hmac-sha256"})
+	must(t, err)
+	dupExp1Data, err := json.Marshal(api.TSIGKeyData{Name: "dupexp", Algorithm: "hmac-sha256", ExpiresAt: &expSoon})
+	must(t, err)
+	dupExp2Data, err := json.Marshal(api.TSIGKeyData{Name: "dupexp", Algorithm: "hmac-sha256"})
+	must(t, err)
+
+	secretA := bytes.Repeat([]byte{0x11}, 32)
+	secretB := bytes.Repeat([]byte{0x22}, 32)
+
+	commitEdit(t, st, append(zoneItems(t),
+		store.EditItem{Key: store.Key{Kind: store.KindAccount, Account: "alice"}, Value: store.Value{Data: []byte(`{"active":true,"administrator":true}`)}},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "a1"}, Value: store.Value{Data: k1Data}, Private: secretA},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "x1"}, Value: store.Value{Data: dupExp1Data}, Private: secretA},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "x2"}, Value: store.Value{Data: dupExp2Data}, Private: secretB},
+	)...)
+
+	counted := &countingTSIGDatabase{database: st}
+	var h metrics.Health
+	srv := &server{db: &trackedDatabase{database: counted, onChange: nil}, logger: logger}
+	srv.db = &trackedDatabase{database: counted, edits: &srv.edits, onChange: srv.onStoreChange}
+
+	lookup := newTSIGKeyLookup(srv.db, &h, nowFn, logger)
+	must(t, lookup.Start(t.Context()))
+	defer func() { must(t, lookup.Stop(context.Background())) }()
+	srv.tsigKeys.Store(lookup)
+
+	// 1. Reset counters after Start and prove LookupTSIGKey performs ZERO DB calls.
+	counted.itemsCalls.Store(0)
+	counted.privateCalls.Store(0)
+
+	alphaName, _ := dns.ParseName("ALPHA." + testZone)
+	dupExpName, _ := dns.ParseName("dupexp." + testZone)
+	missingName, _ := dns.ParseName("missing." + testZone)
+
+	for range 20 {
+		if got, ok := lookup.LookupTSIGKey(alphaName); !ok || got.ID != "a1" {
+			t.Fatalf("LookupTSIGKey(alpha) = (%+v, %v), want a1", got, ok)
+		}
+		if got, ok := lookup.LookupTSIGKey(dupExpName); !ok || got.ID != "x1" {
+			t.Fatalf("LookupTSIGKey(dupexp before expiry) = (%+v, %v), want x1", got, ok)
+		}
+		if _, ok := lookup.LookupTSIGKey(missingName); ok {
+			t.Fatal("LookupTSIGKey(missing) = true, want false")
+		}
+	}
+	if counted.itemsCalls.Load() != 0 || counted.privateCalls.Load() != 0 {
+		t.Fatalf("LookupTSIGKey touched SQLite: items=%d private=%d, want 0/0",
+			counted.itemsCalls.Load(), counted.privateCalls.Load())
+	}
+
+	// 2. Dynamic clock expiration without any DB write: x1 expires and lookup falls through to x2 with 0 DB calls.
+	setNow(expSoon.Add(time.Second))
+	if got, ok := lookup.LookupTSIGKey(dupExpName); !ok || got.ID != "x2" {
+		t.Fatalf("LookupTSIGKey(dupexp after expiry) = (%+v, %v), want x2", got, ok)
+	}
+	if counted.itemsCalls.Load() != 0 || counted.privateCalls.Load() != 0 {
+		t.Fatalf("expired-key fallthrough touched SQLite: items=%d private=%d, want 0/0",
+			counted.itemsCalls.Load(), counted.privateCalls.Load())
+	}
+
+	// 3. Dynamic creation, update and deletion through the store refresh the cache automatically.
+	betaData, err := json.Marshal(api.TSIGKeyData{Name: "beta", Algorithm: "hmac-sha256"})
+	must(t, err)
+	betaKey := store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "b1"}
+	createRes, err := srv.db.Commit(t.Context(), store.Edit{
+		Author: "alice",
+		Source: store.SourceAPI,
+		Items:  []store.EditItem{{Key: betaKey, Value: store.Value{Data: betaData}, Private: secretB}},
+	})
+	must(t, err)
+	betaName, _ := dns.ParseName("beta." + testZone)
+	counted.itemsCalls.Store(0)
+	counted.privateCalls.Store(0)
+	if got, ok := lookup.LookupTSIGKey(betaName); !ok || got.ID != "b1" {
+		t.Fatalf("LookupTSIGKey(beta after local Commit) = (%+v, %v), want b1", got, ok)
+	}
+	if counted.itemsCalls.Load() != 0 || counted.privateCalls.Load() != 0 {
+		t.Fatalf("LookupTSIGKey after Commit touched SQLite: items=%d private=%d",
+			counted.itemsCalls.Load(), counted.privateCalls.Load())
+	}
+
+	// Direct store.Commit (simulating sync Apply/external write) refreshes via Subscription.
+	gammaData, err := json.Marshal(api.TSIGKeyData{Name: "gamma", Algorithm: "hmac-sha512"})
+	must(t, err)
+	gammaKey := store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "g1"}
+	commitEdit(t, st, store.EditItem{Key: gammaKey, Value: store.Value{Data: gammaData}, Private: bytes.Repeat([]byte{0x33}, 64)})
+	gammaName, _ := dns.ParseName("gamma." + testZone)
+	waitFor(t, 2*time.Second, "subscription refreshes TSIG cache for gamma", func() bool {
+		got, ok := lookup.LookupTSIGKey(gammaName)
+		return ok && got.ID == "g1" && got.Key.Algorithm() == dns.TSIGHMACSHA512
+	})
+
+	// Delete beta via trackedDatabase.Commit -> immediately removed from in-memory snapshot.
+	_, err = srv.db.Commit(t.Context(), store.Edit{
+		Author: "alice",
+		Source: store.SourceAPI,
+		Items:  []store.EditItem{{Key: betaKey, Base: createRes.Version}},
+	})
+	must(t, err)
+	if _, ok := lookup.LookupTSIGKey(betaName); ok {
+		t.Fatal("LookupTSIGKey(beta after delete) = true, want false")
+	}
+
+	// UpdateHandler still enforces account/key authorization inside the write transaction even when
+	// the TSIG key was just looked up from memory.
+	authMgr := auth.New(srv.db, auth.Options{})
+	defer authMgr.Close()
+	updHandler := dnsserver.NewUpdateHandler(srv.db, authMgr, logger)
+	alphaKey, ok := lookup.LookupTSIGKey(alphaName)
+	if !ok {
+		t.Fatal("expected alpha key before auth check")
+	}
+	// Deactivate alice directly in store so write-transaction authorization must refuse the update.
+	accItem, err := st.Item(t.Context(), store.Key{Kind: store.KindAccount, Account: "alice"})
+	must(t, err)
+	commitEdit(t, st, store.EditItem{
+		Key:   store.Key{Kind: store.KindAccount, Account: "alice"},
+		Base:  accItem.Version,
+		Value: store.Value{Data: []byte(`{"active":false,"administrator":true}`)},
+	})
+	recName, _ := dns.ParseName("upd." + testZone)
+	upd := &dns.Update{
+		Zone: zone,
+		Updates: []dns.UpdateOp{{
+			Kind: dns.UpdateAdd, Name: recName, Type: dns.TypeA, TTL: 60, Data: []byte{192, 0, 2, 99},
+		}},
+	}
+	if rcode := updHandler.ApplyUpdate(t.Context(), alphaKey, upd); rcode != dns.RCodeRefused {
+		t.Fatalf("UpdateHandler.ApplyUpdate for inactive account = %v, want REFUSED", rcode)
+	}
+
+	// 4. FirstCopyDone refreshes the cache before clearing Waiting.
+	srv.health.SetWaiting(true)
+	srv.firstCopyDone()
+	if srv.health.Waiting() {
+		t.Fatal("firstCopyDone did not clear Waiting")
+	}
+
+	// 5. Stop watcher and close SQLite store completely: LookupTSIGKey MUST still succeed from
+	// memory with zero database access!
+	must(t, lookup.Stop(context.Background()))
+	must(t, st.Close())
+	counted.itemsCalls.Store(0)
+	counted.privateCalls.Store(0)
+	if got, ok := lookup.LookupTSIGKey(alphaName); !ok || got.ID != "a1" {
+		t.Fatalf("LookupTSIGKey(alpha) after store.Close() = (%+v, %v), want a1, true", got, ok)
+	}
+	if counted.itemsCalls.Load() != 0 || counted.privateCalls.Load() != 0 {
+		t.Fatalf("LookupTSIGKey after store.Close() called DB: items=%d private=%d",
+			counted.itemsCalls.Load(), counted.privateCalls.Load())
+	}
 }

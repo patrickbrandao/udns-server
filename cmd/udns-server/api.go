@@ -95,6 +95,11 @@ func (s *server) firstCopyDone() {
 			_ = s.db.MarkFirstCopyDone(ctx)
 			cancel()
 		}
+		if k := s.tsigKeys.Load(); k != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
+			_ = k.Refresh(ctx)
+			cancel()
+		}
 		s.health.SetWaiting(false)
 		s.logger.Info("the first copy of the data of the group is complete")
 	})
@@ -234,6 +239,11 @@ func (s *server) startHTTP(ctx context.Context) error {
 		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv, Logger: s.logger, Server: s.cfg.Server.Name, Started: s.start,
 		Peers: len(s.cfg.Sync.Peers), SessionMax: s.cfg.Auth.SessionMax, TrustedProxies: s.cfg.HTTP.TrustedProxies, Waiting: s.health.Waiting,
 		BackupStatus: s.apiBackupStatus, CertStatus: certStatus, GeoIP: s.geoip, DoH: doh, OnSwitchChange: s.onSwitchChange,
+		BeforeListAccess: func(ctx context.Context) {
+			if s.mcp != nil {
+				s.mcp.FlushAccess(ctx)
+			}
+		},
 	})
 	s.mcp = mcp.New(mcp.Options{
 		Store: s.db, Signer: s.signer, Auth: s.auth, Sync: syncProv, Logger: s.logger,
@@ -345,6 +355,9 @@ func (s *server) serveAPI(ctx context.Context, name, address string, t *tls.Conf
 		err := srv.Shutdown(stopCtx)
 		if s.api != nil {
 			s.api.FlushAccess(stopCtx)
+		}
+		if s.mcp != nil {
+			s.mcp.FlushAccess(stopCtx)
 		}
 		return err
 	}})

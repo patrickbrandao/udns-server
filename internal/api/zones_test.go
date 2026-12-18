@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"net/url"
@@ -306,5 +307,31 @@ func TestZoneFailures(t *testing.T) {
 	x.do(call{method: del, path: "/zones/example.com", session: admin, ifMatch: version}).want(404, "not_found")
 	if len(x.store.ZoneInfos()) != 0 {
 		t.Error("the zone is still there")
+	}
+}
+
+func TestCreationProblemNegativeIndex(t *testing.T) {
+	t.Parallel()
+	z := mustName("already.example")
+	ce := &store.ConflictError{
+		Items: []store.Conflict{
+			{Index: -1, Key: store.ZoneKey(z)},
+			{Index: 999, Key: store.ZoneKey(z)},
+		},
+	}
+	err := creationProblem(ce, []dns.Name{z})
+	p, ok := errors.AsType[*problem](err)
+	if !ok || p.code != "zone_exists" {
+		t.Fatalf("creationProblem = %#v, want zone_exists", err)
+	}
+	findings, _ := p.extra["errors"].([]finding)
+	if len(findings) != 2 {
+		t.Fatalf("creationProblem findings = %#v, want 2", findings)
+	}
+	if findings[0].Index != nil || !strings.Contains(findings[0].Detail, "already.example") {
+		t.Errorf("negative-index finding = %+v, want nil Index and zone name", findings[0])
+	}
+	if !strings.Contains(findings[1].Detail, "already.example") {
+		t.Errorf("out-of-range finding = %+v, want zone name", findings[1])
 	}
 }

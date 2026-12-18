@@ -42,6 +42,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/mcp"
+	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 	usync "github.com/patrickbrandao/udns-server/internal/sync"
 )
@@ -2145,6 +2146,145 @@ func TestServeAccessLogFlushOnShutdownAndCLIDebugImmediate(t *testing.T) {
 	if !sawStatus || !sawServers {
 		t.Fatalf("pending access_log entries lost on shutdown: sawStatus=%t sawServers=%t items=%+v", sawStatus, sawServers, page.Items)
 	}
+}
+
+type flakySwitchDB struct {
+	database
+	mu         sync.Mutex
+	getFails   int
+	setFails   int
+	getCalls   int
+	setCalls   int
+	lastSetVal bool
+}
+
+func (f *flakySwitchDB) GetSwitch(ctx context.Context, name store.SwitchName) (store.SwitchState, error) {
+	f.mu.Lock()
+	f.getCalls++
+	fail := f.getFails > 0
+	if fail {
+		f.getFails--
+	}
+	f.mu.Unlock()
+	if fail {
+		return store.SwitchState{}, errors.New("transient get switch error")
+	}
+	return f.database.GetSwitch(ctx, name)
+}
+
+func (f *flakySwitchDB) SetSwitch(ctx context.Context, name store.SwitchName, expectedVersion uint64, enabled bool, until *time.Time) (store.SwitchState, error) {
+	f.mu.Lock()
+	f.setCalls++
+	f.lastSetVal = enabled
+	fail := f.setFails > 0
+	if fail {
+		f.setFails--
+	}
+	f.mu.Unlock()
+	if fail {
+		return store.SwitchState{}, errors.New("transient set switch error")
+	}
+	return f.database.SetSwitch(ctx, name, expectedVersion, enabled, until)
+}
+
+// TestCheckSwitchExpiryTransientDBRetry verifies that checkSwitchExpiry disables responder logging
+// immediately, passes Enabled: false to apiSrv.NotifySwitch even on transient DB errors, and retries
+// persisting the disabled switch on subsequent ticks until persistence succeeds.
+func TestCheckSwitchExpiryTransientDBRetry(t *testing.T) {
+	st, err := store.Open(t.Context(), t.TempDir())
+	must(t, err)
+	defer func() { _ = st.Close() }()
+
+	logger, err := ulog.New(ulog.Options{})
+	must(t, err)
+	defer func() { _ = logger.Shutdown(context.Background()) }()
+
+	// Persist debug switch as enabled with a near-future deadline.
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	until := baseNow.Add(time.Minute)
+	cur, err := st.GetSwitch(t.Context(), store.SwitchDebug)
+	must(t, err)
+	enabledState, err := st.SetSwitch(t.Context(), store.SwitchDebug, cur.Version, true, &until)
+	must(t, err)
+
+	flaky := &flakySwitchDB{database: st, getFails: 1, setFails: 1}
+	currentTime := baseNow.Add(2 * time.Minute)
+
+	apiSrv := api.New(api.Options{Store: flaky, Logger: logger, Server: "ns1", Started: baseNow})
+	apiSrv.NotifySwitch(store.SwitchDebug, enabledState)
+
+	resp := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
+		Source:       st,
+		Logger:       logger,
+		DebugEnabled: true,
+	})
+	s := &server{
+		sys:        &system{now: func() time.Time { return currentTime }},
+		db:         flaky,
+		api:        apiSrv,
+		responder:  resp,
+		debugUntil: cloneTimePtr(&until),
+	}
+
+	// Tick 1: GetSwitch fails transiently -> responder disabled, retry retained, DB still has Enabled=true.
+	s.checkSwitchExpiry(t.Context())
+	s.loggingMu.Lock()
+	retry1 := s.debugRetryDisable
+	s.loggingMu.Unlock()
+	if !retry1 {
+		t.Fatal("expected debugRetryDisable=true after transient GetSwitch error")
+	}
+	dbState, err := st.GetSwitch(t.Context(), store.SwitchDebug)
+	must(t, err)
+	if !dbState.Enabled {
+		t.Fatal("expected DB switch to still be enabled before retry succeeds")
+	}
+
+	// Tick 2: GetSwitch succeeds, SetSwitch fails transiently -> retry retained, NotifySwitch receives Enabled=false.
+	s.checkSwitchExpiry(t.Context())
+	s.loggingMu.Lock()
+	retry2 := s.debugRetryDisable
+	s.loggingMu.Unlock()
+	if !retry2 {
+		t.Fatal("expected debugRetryDisable=true after transient SetSwitch error")
+	}
+
+	// Tick 3: GetSwitch and SetSwitch succeed -> persisted as disabled and retry flag cleared.
+	s.checkSwitchExpiry(t.Context())
+	s.loggingMu.Lock()
+	retry3 := s.debugRetryDisable
+	s.loggingMu.Unlock()
+	if retry3 {
+		t.Fatal("expected debugRetryDisable=false after persistence succeeded")
+	}
+	dbState, err = st.GetSwitch(t.Context(), store.SwitchDebug)
+	must(t, err)
+	if dbState.Enabled {
+		t.Fatal("expected DB switch to be persisted as disabled after retry")
+	}
+
+	// Tick 4: no further DB writes once retry flag is cleared.
+	flaky.mu.Lock()
+	setCallsAfter := flaky.setCalls
+	flaky.mu.Unlock()
+	s.checkSwitchExpiry(t.Context())
+	flaky.mu.Lock()
+	if flaky.setCalls != setCallsAfter {
+		t.Fatalf("unexpected SetSwitch call after retry succeeded: %d -> %d", setCallsAfter, flaky.setCalls)
+	}
+	flaky.mu.Unlock()
+
+	// Verify onSwitchChange clears a pending retry flag if operator re-enables before the next tick.
+	s.loggingMu.Lock()
+	s.queryLogRetryDisable = true
+	s.loggingMu.Unlock()
+	newUntil := currentTime.Add(time.Hour)
+	s.onSwitchChange(store.SwitchQueryLog, store.SwitchState{Name: store.SwitchQueryLog, Enabled: true, Until: &newUntil})
+	s.loggingMu.Lock()
+	if s.queryLogRetryDisable {
+		t.Fatal("onSwitchChange did not clear queryLogRetryDisable")
+	}
+	s.loggingMu.Unlock()
 }
 
 // Compile-time check that unused imports stay clean and types match.
