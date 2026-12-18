@@ -5,16 +5,71 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+Phase F7 — DNS over TLS (RFC 7858) and DNS over HTTPS (RFC 8484), developed in parallel with Phase F6 (`0.2.0`) per
+`specs/PLAN.md` and verified end-to-end with `make check-full`.
+
 ### Added
 
-- Web interface support for named zone views (`/zones/:zone/views` CRUD with priority/ASCII ordering, read-only viewer
-  mode, GeoIP unavailable warning, `?view=` selector and unsaved-change protection in `Records`, and documentation in
-  `docs/web-interface.md`).
-- HTTP API for named zone views (`/api/v1/zones/{zone}/views`, `/api/v1/zones/{zone}/views/{view}`, optional `?view=`
-  query parameter on RRset and batch routes, `status.geoip` and administrator-only `geoip_unavailable` warning in
-  `GET /api/v1/status`), RFC 8484 DNS-over-HTTPS endpoint (`/dns-query` `GET` and `POST` with transport security and
-  trusted-proxy IP propagation), role-matrix coverage, and documentation (`docs/views.md`, `docs/dot-doh.md`,
-  `docs/api.md`, `docs/README.md`).
+- Configuration keys `dot.listen` (`UDNS_DOT_LISTEN`, default `""`, restart-required, requires TLS certificate) and
+  `doh.enabled` (`UDNS_DOH_ENABLED`, default `false`, restart-required, requires HTTP or HTTPS listener) in
+  `internal/config/`, `deploy/examples/config.yaml`, and `docs/configuration.md`.
+- DNS-over-TLS listener (`internal/server/`): RFC 7858 TLS 1.2+ with ALPN `"dot"`, asynchronous TLS handshake,
+  shared TCP/DoT connection table and limits, dedicated per-source DoT rate limiter isolated from UDP spoofing,
+  dynamic `GetCertificate` rotation without dropping active DoT connections (`specs/018`), and support for running
+  DoT even with `https.listen` disabled (without exposing TLS-ALPN-01 challenge certs on the DoT port).
+- DNS-over-HTTPS endpoint (`internal/api/doh.go`, `internal/server/respond.go`): RFC 8484 `GET /dns-query?dns=<base64url>`
+  and `POST /dns-query` (`application/dns-message`) mounted outside `/api/v1` without auth or `access_log`, strict
+  RFC 8484/9110 validation (`400`/`403`/`405`/`406`/`413`/`415`/`429`), plain-HTTP refusal outside loopback and
+  trusted HTTPS reverse proxies, real client IP propagation behind `http.trusted_proxies` for rate-limiting and
+  view selection, `Cache-Control` from minimum response TTL, and `docs/dot-doh.md`.
+- Transport observability (`cmd/udns-server/`, `internal/metrics/dns.go`, `docs/metrics.md`, `docs/cli.md`):
+  `"dot"` and `"doh"` transports reported in `query.log` and in `/metrics` (`udns_dns_answers_total` and
+  `udns_dns_answer_seconds` via `server.MergeStats`).
+- Phase F7 end-to-end verification step (`make dot-doh`, `test/dotdoh/`, `scripts/check-dotdoh.sh`, integrated into
+  `make check-full`): two independent DNS clients (BIND 9 `dig` and Knot `kdig`) querying UDP, TCP, DoT, DoH `POST`,
+  and DoH `GET` (including DNSSEC, `REFUSED`, TLS 1.1 rejection, plain-HTTP `403`, trusted-proxy `X-Forwarded-For`
+  view selection), zero-drop live certificate rotation across persistent DoT and HTTPS/DoH connections, rate and
+  connection limits, `query.log`, and `/metrics`.
+
+## [0.2.0] - 2026-12-18
+
+Phase F6 — Views by client IP network and GeoIP country (`specs/017`), developed in parallel with Phase F7 (`0.3.0`)
+per `specs/PLAN.md` and verified end-to-end with `make check-full`.
+
+### Added
+
+- Pure-Go MaxMind DB v2 reader and live file watcher (`internal/geoip/`, zero external dependencies per `D-0024`):
+  supports IPv4/IPv6 and IPv4-in-IPv6 trees (24/28/32-bit records), `country.iso_code` with `registered_country.iso_code`
+  fallback, zero allocations in `Country(ip)`, non-blocking startup on missing/corrupt files, atomic live reload
+  (polling and `SIGHUP`) preserving the last valid database on corruption, and `FuzzParseMMDB` (1.35M+ executions,
+  0 B retained).
+- Configuration key `geoip.file` (`UDNS_GEOIP_FILE`, default `""`, reloadable via `SIGHUP`, including path changes
+  and unloading) wired through `config.RestartRequired` in `cmd/udns-server/`.
+- Schema-free named zone views in `internal/store/` (100% compatible with `0.1.0` databases without migration):
+  up to 32 named views per zone (`priority` `1..10000`, ASCII name tie-breaking, CIDR networks and ISO 3166-1 alpha-2
+  countries), override-only RRset storage (forbidding `SOA` and managed DNSSEC records) merged over the default view,
+  lock-free `ServedSnapshot`/`ViewRule.Match` (0 allocs/op), multi-node sync and snapshot/retention convergence
+  without orphan-view resurrection, and shared DNSSEC key/DS signing across default and all named views.
+- DNS view selection and multi-view DNSSEC signing (`internal/server/`): single atomic snapshot lookup with lazy
+  GeoIP evaluation (0 extra allocs, 371–495 ns/op with 5 views + GeoIP + DNSSEC), `QueryLogEvent.View`, `Signer`
+  signing/renewing/rolling keys for default and all named views while gating `DS`/waits on `allViewsSignWith`.
+- HTTP API and CLI status for views (`openapi.yaml`, `internal/api/`, `cmd/udns-server/`, `test/roles/matrix.go`,
+  `docs/views.md`, `docs/api.md`, `docs/README.md`): `GET/POST /api/v1/zones/{zone}/views`,
+  `GET/PUT/DELETE /api/v1/zones/{zone}/views/{view}` (`ETag`/`If-Match`, RBAC, `acme_only` refused), optional
+  `?view=` on RRset and batch routes, `status.geoip`, and administrator-only sanitized `geoip_unavailable` warning
+  in `GET /api/v1/status` and `udns-server status`.
+- Web interface support for named zone views (`web/`, `docs/web-interface.md`): `/zones/:zone/views` CRUD with
+  priority/ASCII ordering, read-only viewer mode, GeoIP unavailable warning (`ViewsPage` and `StatusBanner`),
+  `?view=` selector in `RecordsPage` with history/link unsaved-change protection and in-flight save-epoch isolation,
+  and real Chrome verification (`68` light + `68` dark states).
+- Phase F6 end-to-end verification step (`make views`, `test/views/`, `scripts/check-views.sh`, integrated into
+  `make check-full`): `0.1.0` database upgrade without data loss, 5 named views per zone (IP + country, NSEC3 and
+  NSEC), 168 independent cryptographic DNSSEC proofs (`delv` and `unbound`) across all views against the same DS
+  (including `NXDOMAIN`/`NODATA`), live MMDB reload and `geoip_unavailable`, 3-node sync with divergent local MMDBs,
+  and `RNF-01` load verification (1 CPU / 256 MB, 40 signed zones × 5 views, 11,185 QPS, `>= 99.9% <= 5 ms`,
+  `cgroup memory.peak <= 46 MiB`).
 
 ## [0.1.0] - 2026-12-17
 
