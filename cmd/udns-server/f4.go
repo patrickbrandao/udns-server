@@ -250,12 +250,14 @@ func (s *server) initLoggingSwitches(ctx context.Context) (queryLogEnabled, debu
 	if ql, err := s.db.GetSwitch(ctx, store.SwitchQueryLog); err == nil && ql.Enabled {
 		queryLogEnabled = true
 		s.queryLogUntil = cloneTimePtr(ql.Until)
+		s.queryLogVersion = ql.Version
 	} else {
 		s.queryLogUntil = nil
 	}
 	if dbg, err := s.db.GetSwitch(ctx, store.SwitchDebug); err == nil && dbg.Enabled {
 		debugEnabled = true
 		s.debugUntil = cloneTimePtr(dbg.Until)
+		s.debugVersion = dbg.Version
 	} else {
 		s.debugUntil = nil
 	}
@@ -269,6 +271,7 @@ func (s *server) onSwitchChange(name store.SwitchName, st store.SwitchState) {
 	switch name {
 	case store.SwitchQueryLog:
 		s.queryLogRetryDisable = false
+		s.queryLogVersion = st.Version
 		if st.Enabled {
 			s.queryLogUntil = cloneTimePtr(st.Until)
 		} else {
@@ -276,6 +279,7 @@ func (s *server) onSwitchChange(name store.SwitchName, st store.SwitchState) {
 		}
 	case store.SwitchDebug:
 		s.debugRetryDisable = false
+		s.debugVersion = st.Version
 		if st.Enabled {
 			s.debugUntil = cloneTimePtr(st.Until)
 		} else {
@@ -297,27 +301,31 @@ func (s *server) checkSwitchExpiry(ctx context.Context) {
 	if s.responder == nil {
 		return
 	}
+	type expiredSwitch struct {
+		name    store.SwitchName
+		version uint64
+	}
 	now := s.sys.now()
 	s.loggingMu.Lock()
-	var expired []store.SwitchName
+	var expired []expiredSwitch
 	responderChanged := false
 	if s.queryLogUntil != nil && !now.Before(*s.queryLogUntil) {
 		s.queryLogUntil = nil
 		s.queryLogRetryDisable = false
-		expired = append(expired, store.SwitchQueryLog)
+		expired = append(expired, expiredSwitch{name: store.SwitchQueryLog, version: s.queryLogVersion})
 		responderChanged = true
 	} else if s.queryLogRetryDisable && s.queryLogUntil == nil {
 		s.queryLogRetryDisable = false
-		expired = append(expired, store.SwitchQueryLog)
+		expired = append(expired, expiredSwitch{name: store.SwitchQueryLog, version: s.queryLogVersion})
 	}
 	if s.debugUntil != nil && !now.Before(*s.debugUntil) {
 		s.debugUntil = nil
 		s.debugRetryDisable = false
-		expired = append(expired, store.SwitchDebug)
+		expired = append(expired, expiredSwitch{name: store.SwitchDebug, version: s.debugVersion})
 		responderChanged = true
 	} else if s.debugRetryDisable && s.debugUntil == nil {
 		s.debugRetryDisable = false
-		expired = append(expired, store.SwitchDebug)
+		expired = append(expired, expiredSwitch{name: store.SwitchDebug, version: s.debugVersion})
 	}
 	if responderChanged {
 		s.applyResponderLoggingLocked()
@@ -343,34 +351,34 @@ func (s *server) checkSwitchExpiry(ctx context.Context) {
 		}
 		s.loggingMu.Unlock()
 	}
-	for _, name := range expired {
-		disabled := store.SwitchState{Name: name, Enabled: false}
+	for _, exp := range expired {
+		disabled := store.SwitchState{Name: exp.name, Enabled: false, Version: exp.version}
 		if db == nil {
 			if apiSrv != nil {
-				apiSrv.NotifySwitch(name, disabled)
+				apiSrv.NotifySwitch(exp.name, disabled)
 			}
 			continue
 		}
-		cur, err := db.GetSwitch(ctx, name)
+		cur, err := db.GetSwitch(ctx, exp.name)
 		if err != nil {
-			markRetry(name)
+			markRetry(exp.name)
 			if apiSrv != nil {
-				apiSrv.NotifySwitch(name, disabled)
+				apiSrv.NotifySwitch(exp.name, disabled)
 			}
 			continue
 		}
 		notify := cur
 		if cur.Enabled && (cur.Until == nil || !now.Before(*cur.Until)) {
-			updated, err := db.SetSwitch(ctx, name, cur.Version, false, nil)
+			updated, err := db.SetSwitch(ctx, exp.name, cur.Version, false, nil)
 			if err != nil {
-				markRetry(name)
-				notify = store.SwitchState{Name: name, Enabled: false, Version: cur.Version}
+				markRetry(exp.name)
+				notify = store.SwitchState{Name: exp.name, Enabled: false, Version: cur.Version}
 			} else {
 				notify = updated
 			}
 		}
 		if apiSrv != nil {
-			apiSrv.NotifySwitch(name, notify)
+			apiSrv.NotifySwitch(exp.name, notify)
 		}
 	}
 }

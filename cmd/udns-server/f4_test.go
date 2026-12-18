@@ -42,6 +42,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	ulog "github.com/patrickbrandao/udns-server/internal/log"
 	"github.com/patrickbrandao/udns-server/internal/mcp"
+	"github.com/patrickbrandao/udns-server/internal/metrics"
 	dnsserver "github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 	usync "github.com/patrickbrandao/udns-server/internal/sync"
@@ -2188,16 +2189,20 @@ func (f *flakySwitchDB) SetSwitch(ctx context.Context, name store.SwitchName, ex
 }
 
 // TestCheckSwitchExpiryTransientDBRetry verifies that checkSwitchExpiry disables responder logging
-// immediately, passes Enabled: false to apiSrv.NotifySwitch even on transient DB errors, and retries
-// persisting the disabled switch on subsequent ticks until persistence succeeds.
+// immediately, disables apiSrv debug caching via NotifySwitch even on transient DB errors, and
+// retries persisting the disabled switch on subsequent ticks until persistence succeeds.
 func TestCheckSwitchExpiryTransientDBRetry(t *testing.T) {
 	st, err := store.Open(t.Context(), t.TempDir())
 	must(t, err)
 	defer func() { _ = st.Close() }()
 
-	logger, err := ulog.New(ulog.Options{})
+	var debugBuf syncBuffer
+	logger, err := ulog.New(ulog.Options{
+		Debug:  []ulog.Destination{ulog.DestStdout},
+		Stdout: &debugBuf,
+	})
 	must(t, err)
-	defer func() { _ = logger.Shutdown(context.Background()) }()
+	defer func() { must(t, logger.Shutdown(context.Background())) }()
 
 	// Persist debug switch as enabled with a near-future deadline.
 	baseNow := time.Now().UTC().Truncate(time.Second)
@@ -2211,7 +2216,7 @@ func TestCheckSwitchExpiryTransientDBRetry(t *testing.T) {
 	currentTime := baseNow.Add(2 * time.Minute)
 
 	apiSrv := api.New(api.Options{Store: flaky, Logger: logger, Server: "ns1", Started: baseNow})
-	apiSrv.NotifySwitch(store.SwitchDebug, enabledState)
+	defer apiSrv.FlushAccess(context.Background())
 
 	resp := dnsserver.NewResponderWithOptions(dnsserver.ResponderOptions{
 		Source:       st,
@@ -2219,14 +2224,38 @@ func TestCheckSwitchExpiryTransientDBRetry(t *testing.T) {
 		DebugEnabled: true,
 	})
 	s := &server{
-		sys:        &system{now: func() time.Time { return currentTime }},
-		db:         flaky,
-		api:        apiSrv,
-		responder:  resp,
-		debugUntil: cloneTimePtr(&until),
+		sys:       &system{now: func() time.Time { return currentTime }},
+		db:        flaky,
+		api:       apiSrv,
+		responder: resp,
+	}
+	// Seed live switch state via onSwitchChange (same path as API/CLI enable).
+	s.onSwitchChange(store.SwitchDebug, enabledState)
+
+	apiDebugActive := func(tag string) bool {
+		t.Helper()
+		before := len(debugBuf.String())
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.test/api/v1/openapi.json", http.NoBody)
+		req.RemoteAddr = "127.0.0.1:40000"
+		req.TLS = &tls.ConnectionState{}
+		w := httptest.NewRecorder()
+		apiSrv.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/openapi.json (%s) = %d", tag, w.Code)
+		}
+		barrier := "debug-barrier-" + tag
+		logger.Log(ulog.TypeDebug, ulog.LevelDebug, barrier)
+		waitFor(t, startTimeout, "debug logger barrier "+tag, func() bool {
+			return strings.Contains(debugBuf.String()[before:], barrier)
+		})
+		return strings.Contains(debugBuf.String()[before:], `"api request"`)
 	}
 
-	// Tick 1: GetSwitch fails transiently -> responder disabled, retry retained, DB still has Enabled=true.
+	if !apiDebugActive("before-tick1") {
+		t.Fatal("expected apiSrv debug logging active before Tick 1")
+	}
+
+	// Tick 1: GetSwitch fails transiently -> responder & apiSrv disabled, retry retained, DB still has Enabled=true.
 	s.checkSwitchExpiry(t.Context())
 	s.loggingMu.Lock()
 	retry1 := s.debugRetryDisable
@@ -2234,19 +2263,31 @@ func TestCheckSwitchExpiryTransientDBRetry(t *testing.T) {
 	if !retry1 {
 		t.Fatal("expected debugRetryDisable=true after transient GetSwitch error")
 	}
+	if apiDebugActive("after-tick1") {
+		t.Fatal("expected apiSrv debug logging disabled after Tick 1 transient GetSwitch error")
+	}
 	dbState, err := st.GetSwitch(t.Context(), store.SwitchDebug)
 	must(t, err)
 	if !dbState.Enabled {
 		t.Fatal("expected DB switch to still be enabled before retry succeeds")
 	}
 
-	// Tick 2: GetSwitch succeeds, SetSwitch fails transiently -> retry retained, NotifySwitch receives Enabled=false.
+	// Re-prime apiSrv cache with enabledState to prove Tick 2 itself disables apiSrv when SetSwitch fails.
+	apiSrv.NotifySwitch(store.SwitchDebug, enabledState)
+	if !apiDebugActive("before-tick2") {
+		t.Fatal("expected apiSrv debug logging active after re-priming before Tick 2")
+	}
+
+	// Tick 2: GetSwitch succeeds, SetSwitch fails transiently -> retry retained, apiSrv disabled via NotifySwitch.
 	s.checkSwitchExpiry(t.Context())
 	s.loggingMu.Lock()
 	retry2 := s.debugRetryDisable
 	s.loggingMu.Unlock()
 	if !retry2 {
 		t.Fatal("expected debugRetryDisable=true after transient SetSwitch error")
+	}
+	if apiDebugActive("after-tick2") {
+		t.Fatal("expected apiSrv debug logging disabled after Tick 2 transient SetSwitch error")
 	}
 
 	// Tick 3: GetSwitch and SetSwitch succeed -> persisted as disabled and retry flag cleared.
@@ -2256,6 +2297,9 @@ func TestCheckSwitchExpiryTransientDBRetry(t *testing.T) {
 	s.loggingMu.Unlock()
 	if retry3 {
 		t.Fatal("expected debugRetryDisable=false after persistence succeeded")
+	}
+	if apiDebugActive("after-tick3") {
+		t.Fatal("expected apiSrv debug logging disabled after Tick 3")
 	}
 	dbState, err = st.GetSwitch(t.Context(), store.SwitchDebug)
 	must(t, err)
@@ -2285,6 +2329,94 @@ func TestCheckSwitchExpiryTransientDBRetry(t *testing.T) {
 		t.Fatal("onSwitchChange did not clear queryLogRetryDisable")
 	}
 	s.loggingMu.Unlock()
+}
+
+// TestLocalReadyzWritesStopped verifies that GET /readyz on the local Unix socket matches
+// internal/metrics /readyz parity by emitting metrics.BodyWritesStopped as a second line whenever
+// WritesStopped is true (both when Ready is true and when Ready is false).
+func TestLocalReadyzWritesStopped(t *testing.T) {
+	dir := shortDir(t)
+	logger, err := ulog.New(ulog.Options{})
+	must(t, err)
+	defer func() { must(t, logger.Shutdown(context.Background())) }()
+
+	s := &server{
+		cfg:    &config.Config{DataDir: dir},
+		sys:    newSystem(io.Discard, io.Discard),
+		logger: logger,
+	}
+	must(t, s.startLocal(t.Context()))
+	t.Cleanup(func() {
+		for _, l := range s.listeners {
+			_ = l.stop(context.Background())
+		}
+	})
+
+	sock := filepath.Join(dir, localSocket)
+	client := &http.Client{Transport: &http.Transport{
+		Proxy:             nil,
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		},
+	}}
+	getReadyz := func() (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://localhost"+localReadyz, http.NoBody)
+		must(t, err)
+		resp, err := client.Do(req)
+		must(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		raw, err := io.ReadAll(resp.Body)
+		must(t, err)
+		return resp.StatusCode, string(raw)
+	}
+
+	cases := []struct {
+		name          string
+		ready         bool
+		writesStopped bool
+		wantStatus    int
+		wantBody      string
+	}{
+		{
+			name:       "not ready, writes ok",
+			ready:      false,
+			wantStatus: http.StatusServiceUnavailable,
+			wantBody:   metrics.BodyNotReady + "\n",
+		},
+		{
+			name:       "ready, writes ok",
+			ready:      true,
+			wantStatus: http.StatusOK,
+			wantBody:   metrics.BodyReady + "\n",
+		},
+		{
+			name:          "ready, writes stopped",
+			ready:         true,
+			writesStopped: true,
+			wantStatus:    http.StatusOK,
+			wantBody:      metrics.BodyReady + "\n" + metrics.BodyWritesStopped + "\n",
+		},
+		{
+			name:          "not ready, writes stopped",
+			ready:         false,
+			writesStopped: true,
+			wantStatus:    http.StatusServiceUnavailable,
+			wantBody:      metrics.BodyNotReady + "\n" + metrics.BodyWritesStopped + "\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s.health.SetReady(tc.ready)
+			s.health.SetWritesStopped(tc.writesStopped)
+			code, body := getReadyz()
+			if code != tc.wantStatus || body != tc.wantBody {
+				t.Fatalf("GET %s = (%d, %q), want (%d, %q)", localReadyz, code, body, tc.wantStatus, tc.wantBody)
+			}
+		})
+	}
 }
 
 // Compile-time check that unused imports stay clean and types match.

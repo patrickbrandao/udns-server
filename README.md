@@ -3,7 +3,7 @@
 Open source, authoritative-only DNS server in a single Go binary. Every server is independent, accepts changes and
 keeps a synchronized copy of all zones.
 
-> **Status:** `0.3.2` (phases F1–F7 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, DNSSEC, ACME
+> **Status:** `0.3.4` (phases F1–F7 of the [plan](specs/PLAN.md) complete). Multi-master synchronization, DNSSEC, ACME
 > DNS-01, self-ACME HTTPS, source-IP and GeoIP views, DNS over TLS (DoT), DNS over HTTPS (DoH), web interface, HTTP API,
 > MCP server, CLI, encrypted backups and production deployment tooling (systemd and Docker Compose) are implemented.
 

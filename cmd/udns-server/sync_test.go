@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"net"
@@ -1175,5 +1176,192 @@ func TestTSIGKeyCacheZeroDBReadsAndDynamicUpdates(t *testing.T) {
 	if counted.itemsCalls.Load() != 0 || counted.privateCalls.Load() != 0 {
 		t.Fatalf("LookupTSIGKey after store.Close() called DB: items=%d private=%d",
 			counted.itemsCalls.Load(), counted.privateCalls.Load())
+	}
+}
+
+type flakyPrivateDatabase struct {
+	database
+	mu           sync.Mutex
+	failErr      error
+	failKeyID    string // empty matches any key
+	failCount    int    // <0 fails always, >0 decrements on each match, 0 disabled
+	returnSecret []byte
+	returnEmpty  bool
+	attempts     atomic.Int64
+}
+
+func (f *flakyPrivateDatabase) unwrap() database { return f.database }
+
+func (f *flakyPrivateDatabase) Private(ctx context.Context, k store.Key) (store.Private, error) {
+	f.attempts.Add(1)
+	f.mu.Lock()
+	matched := f.failKeyID == "" || f.failKeyID == k.ID
+	if matched && f.failCount != 0 {
+		if f.failCount > 0 {
+			f.failCount--
+		}
+		err := f.failErr
+		sec := f.returnSecret
+		empty := f.returnEmpty
+		f.mu.Unlock()
+		if empty {
+			return nil, nil
+		}
+		return sec, err
+	}
+	f.mu.Unlock()
+	return f.database.Private(ctx, k)
+}
+
+func (f *flakyPrivateDatabase) setFailure(keyID string, count int, err error, secret []byte, empty bool) {
+	f.mu.Lock()
+	f.failKeyID = keyID
+	f.failCount = count
+	f.failErr = err
+	f.returnSecret = secret
+	f.returnEmpty = empty
+	f.mu.Unlock()
+}
+
+// TestTSIGKeyLookupTransientPrivateErrorAndWatchRetry verifies that transient errors from
+// l.db.Private abort Refresh without wiping the previous snapshot (preserving active keys and
+// clearing any returned secret buffer), per-key missing/damaged/empty secrets are skipped without
+// aborting valid keys, and the background watcher retries automatically until the cache reconciles.
+func TestTSIGKeyLookupTransientPrivateErrorAndWatchRetry(t *testing.T) {
+	logger, err := ulog.New(ulog.Options{})
+	must(t, err)
+	defer func() { must(t, logger.Shutdown(context.Background())) }()
+
+	st, err := store.Open(t.Context(), t.TempDir())
+	must(t, err)
+	defer func() { _ = st.Close() }()
+
+	zone, _ := dns.ParseName(testZone)
+	alphaData, err := json.Marshal(api.TSIGKeyData{Name: "alpha", Algorithm: "hmac-sha256"})
+	must(t, err)
+	secondData, err := json.Marshal(api.TSIGKeyData{Name: "second", Algorithm: "hmac-sha256"})
+	must(t, err)
+	commitEdit(t, st, append(zoneItems(t),
+		store.EditItem{Key: store.Key{Kind: store.KindAccount, Account: "alice"}, Value: store.Value{Data: []byte(`{"active":true,"administrator":true}`)}},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "a1"}, Value: store.Value{Data: alphaData}, Private: bytes.Repeat([]byte{0x11}, 32)},
+		store.EditItem{Key: store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "s1"}, Value: store.Value{Data: secondData}, Private: bytes.Repeat([]byte{0x22}, 32)},
+	)...)
+
+	flaky := &flakyPrivateDatabase{database: st}
+	var h metrics.Health
+	lookup := newTSIGKeyLookup(flaky, &h, time.Now, logger)
+	lookup.retryInterval = 15 * time.Millisecond
+	must(t, lookup.Start(t.Context()))
+	defer func() { must(t, lookup.Stop(context.Background())) }()
+
+	alphaName, _ := dns.ParseName("alpha." + testZone)
+	secondName, _ := dns.ParseName("second." + testZone)
+	if got, ok := lookup.LookupTSIGKey(alphaName); !ok || got.ID != "a1" {
+		t.Fatalf("initial LookupTSIGKey(alpha) = (%+v, %v), want a1, true", got, ok)
+	}
+
+	// 1. Transient errors from Private MUST return err, clear any secret slice, and preserve the previous snapshot.
+	for _, transientErr := range []error{
+		context.DeadlineExceeded,
+		context.Canceled,
+		store.ErrClosed,
+		store.ErrIO,
+	} {
+		buf := bytes.Repeat([]byte{0xAA}, 32)
+		flaky.setFailure("a1", 1, transientErr, buf, false)
+		err := lookup.Refresh(t.Context())
+		if !errors.Is(err, transientErr) {
+			t.Fatalf("Refresh with %v returned %v, want %v", transientErr, err, transientErr)
+		}
+		for i, b := range buf {
+			if b != 0 {
+				t.Fatalf("secret buffer byte %d not cleared on %v: got 0x%x", i, transientErr, b)
+			}
+		}
+		if got, ok := lookup.LookupTSIGKey(alphaName); !ok || got.ID != "a1" {
+			t.Fatalf("LookupTSIGKey(alpha) wiped after transient %v: (%+v, %v)", transientErr, got, ok)
+		}
+		if got, ok := lookup.LookupTSIGKey(secondName); !ok || got.ID != "s1" {
+			t.Fatalf("LookupTSIGKey(second) wiped after transient %v: (%+v, %v)", transientErr, got, ok)
+		}
+	}
+
+	// 2. Per-key expected errors (ErrNotFound, ErrPrivateMissing, ErrSecretDamaged) and empty secret
+	// skip only the affected key while keeping other valid keys in the rebuilt snapshot.
+	for _, tc := range []struct {
+		name  string
+		err   error
+		empty bool
+	}{
+		{name: "ErrNotFound", err: store.ErrNotFound},
+		{name: "ErrPrivateMissing", err: store.ErrPrivateMissing},
+		{name: "ErrSecretDamaged", err: store.ErrSecretDamaged},
+		{name: "empty secret", err: nil, empty: true},
+	} {
+		buf := bytes.Repeat([]byte{0xBB}, 32)
+		flaky.setFailure("s1", 1, tc.err, buf, tc.empty)
+		if err := lookup.Refresh(t.Context()); err != nil {
+			t.Fatalf("Refresh with per-key %s returned error: %v", tc.name, err)
+		}
+		if !tc.empty {
+			for i, b := range buf {
+				if b != 0 {
+					t.Fatalf("secret buffer byte %d not cleared on %s: got 0x%x", i, tc.name, b)
+				}
+			}
+		}
+		if got, ok := lookup.LookupTSIGKey(alphaName); !ok || got.ID != "a1" {
+			t.Fatalf("alpha lost during per-key %s skip: (%+v, %v)", tc.name, got, ok)
+		}
+		if _, ok := lookup.LookupTSIGKey(secondName); ok {
+			t.Fatalf("second unexpectedly present after per-key %s", tc.name)
+		}
+	}
+	// Restore full snapshot before testing watcher retry.
+	flaky.setFailure("", 0, nil, nil, false)
+	must(t, lookup.Refresh(t.Context()))
+
+	// 3. Background watcher retries automatically after transient Refresh failure without any
+	// further store mutation, keeping the previous snapshot intact throughout the failure window.
+	flaky.attempts.Store(0)
+	flaky.setFailure("b1", 2, store.ErrIO, nil, false)
+	betaData, err := json.Marshal(api.TSIGKeyData{Name: "beta", Algorithm: "hmac-sha256"})
+	must(t, err)
+	commitEdit(t, st, store.EditItem{
+		Key:     store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "b1"},
+		Value:   store.Value{Data: betaData},
+		Private: bytes.Repeat([]byte{0x33}, 32),
+	})
+
+	// Previous snapshot must remain active while beta is reconciled via automatic retry.
+	if got, ok := lookup.LookupTSIGKey(alphaName); !ok || got.ID != "a1" {
+		t.Fatalf("alpha unavailable during watcher retry: (%+v, %v)", got, ok)
+	}
+	betaName, _ := dns.ParseName("beta." + testZone)
+	waitFor(t, 2*time.Second, "watcher retry reconciles beta without another store write", func() bool {
+		got, ok := lookup.LookupTSIGKey(betaName)
+		return ok && got.ID == "b1"
+	})
+	if got, ok := lookup.LookupTSIGKey(alphaName); !ok || got.ID != "a1" {
+		t.Fatalf("alpha unavailable after watcher retry succeeded: (%+v, %v)", got, ok)
+	}
+
+	// 4. Stopping the watcher while a retry timer is armed exits promptly without leaking.
+	flaky.attempts.Store(0)
+	flaky.setFailure("g1", -1, store.ErrIO, nil, false)
+	gammaData, err := json.Marshal(api.TSIGKeyData{Name: "gamma", Algorithm: "hmac-sha256"})
+	must(t, err)
+	commitEdit(t, st, store.EditItem{
+		Key:     store.Key{Kind: store.KindTSIGKey, Zone: zone, Account: "alice", ID: "g1"},
+		Value:   store.Value{Data: gammaData},
+		Private: bytes.Repeat([]byte{0x44}, 32),
+	})
+	waitFor(t, 2*time.Second, "watcher attempts refresh with persistent error", func() bool {
+		return flaky.attempts.Load() >= 2
+	})
+	stopCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := lookup.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop with active retry timer failed: %v", err)
 	}
 }

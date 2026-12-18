@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	dohPath        = "/dns-query"
-	dohMediaType   = "application/dns-message"
-	dohRequestTime = 10 * time.Second
+	dohPath          = "/dns-query"
+	dohMediaType     = "application/dns-message"
+	dohRequestTime   = 10 * time.Second
+	dohMaxConcurrent = 64
 )
 
 // dohMaxEncodedLen is the length of a max-sized DNS wire message encoded with base64url without padding.
@@ -53,6 +54,17 @@ func (a *API) ServeDoH(w http.ResponseWriter, h *http.Request) {
 	if !acceptsDNSMessage(h.Header["Accept"]) {
 		writeDoHError(w, http.StatusNotAcceptable, "The Accept header must allow application/dns-message.")
 		return
+	}
+
+	if a.dohSlots != nil {
+		select {
+		case a.dohSlots <- struct{}{}:
+			defer func() { <-a.dohSlots }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeDoHError(w, http.StatusServiceUnavailable, "Too many concurrent DNS over HTTPS requests.")
+			return
+		}
 	}
 
 	var query []byte

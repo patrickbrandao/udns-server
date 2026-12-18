@@ -136,6 +136,10 @@ func (l *loader) validateHTTPS() {
 		l.combination("ACME requires accepting the terms of service of the issuer; set https.acme.accept_terms to true after reading them",
 			[]string{"https.acme.enabled", "https.acme.accept_terms"})
 	}
+	if h.ACME.Directory != "" && !strings.HasPrefix(strings.ToLower(h.ACME.Directory), "https://") {
+		l.combination("ACME directory URL must use https://",
+			[]string{"https.acme.enabled", "https.acme.directory"})
+	}
 	if h.Listen == "" && l.cfg.DoT.Listen == "" {
 		l.combination("ACME issues the certificate of the HTTPS or DoT service, which are both off", []string{"https.acme.enabled", "https.listen"})
 	} else if h.Listen == "" && l.cfg.HTTP.Listen == "" {

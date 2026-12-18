@@ -289,3 +289,34 @@ func TestKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestACMEDirectoryRequiresHTTPS(t *testing.T) {
+	// When ACME is enabled, http:// directory URLs must be rejected (matching cert.NewACME).
+	_, err := load(t, "https:\n  acme:\n    enabled: true\n    accept_terms: true\n    directory: http://pebble:14000/dir\n", nil)
+	wantProblem(t, err, "config.yaml:", "https.acme.directory", "https://")
+
+	_, err = load(t, "", env{
+		"UDNS_HTTPS_ACME_ENABLED":      "true",
+		"UDNS_HTTPS_ACME_ACCEPT_TERMS": "true",
+		"UDNS_HTTPS_ACME_DIRECTORY":    "http://pebble:14000/dir",
+	})
+	wantProblem(t, err, "UDNS_HTTPS_ACME_DIRECTORY", "https.acme.directory", "https://")
+
+	// Valid https:// (any case) and empty directory still pass when ACME is enabled.
+	for _, dir := range []string{"", "https://acme.example.net/directory", "HTTPS://acme.example.net/directory"} {
+		c := mustLoad(t, "", env{
+			"UDNS_HTTPS_ACME_ENABLED":      "true",
+			"UDNS_HTTPS_ACME_ACCEPT_TERMS": "true",
+			"UDNS_HTTPS_ACME_DIRECTORY":    dir,
+		})
+		if c.HTTPS.ACME.Directory != dir {
+			t.Errorf("directory = %q, want %q", c.HTTPS.ACME.Directory, dir)
+		}
+	}
+
+	// When ACME is disabled, an unused http:// directory is still allowed by key parsing.
+	c := mustLoad(t, "", env{"UDNS_HTTPS_ACME_DIRECTORY": "http://pebble:14000/dir"})
+	if c.HTTPS.ACME.Directory != "http://pebble:14000/dir" {
+		t.Errorf("disabled ACME directory = %q", c.HTTPS.ACME.Directory)
+	}
+}

@@ -19,8 +19,12 @@ import (
 	usync "github.com/patrickbrandao/udns-server/internal/sync"
 )
 
-// tsigLookupTimeout bounds how long TSIG cache refreshes wait when reading keys from the store.
-const tsigLookupTimeout = 2 * time.Second
+const (
+	// tsigLookupTimeout bounds how long TSIG cache refreshes wait when reading keys from the store.
+	tsigLookupTimeout = 2 * time.Second
+	// tsigRetryInterval is the delay before retrying a failed background TSIG cache refresh.
+	tsigRetryInterval = 250 * time.Millisecond
+)
 
 // unwrapStore extracts the underlying *store.Store from db, walking any test wrappers.
 func unwrapStore(db database) *store.Store {
@@ -217,8 +221,9 @@ type tsigKeyLookup struct {
 	now    func() time.Time
 	logger *ulog.Logger
 
-	snap      atomic.Pointer[tsigSnapshot]
-	refreshMu sync.Mutex
+	snap          atomic.Pointer[tsigSnapshot]
+	refreshMu     sync.Mutex
+	retryInterval time.Duration // optional test override for background refresh retry delay
 
 	sub      *store.Subscription
 	cancel   context.CancelFunc
@@ -292,21 +297,63 @@ func (l *tsigKeyLookup) Stop(ctx context.Context) error {
 func (l *tsigKeyLookup) watch(watchCtx context.Context) {
 	defer close(l.doneCh)
 	defer l.sub.Close()
+
+	retryDelay := l.retryInterval
+	if retryDelay <= 0 {
+		retryDelay = tsigRetryInterval
+	}
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
+	stopRetry := func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+			retryTimer = nil
+			retryCh = nil
+		}
+	}
+	defer stopRetry()
+
+	scheduleRetry := func() {
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(retryDelay)
+			retryCh = retryTimer.C
+		} else {
+			retryTimer.Reset(retryDelay)
+		}
+	}
+
+	runRefresh := func() {
+		rctx, cancel := context.WithTimeout(watchCtx, tsigLookupTimeout)
+		err := l.Refresh(rctx)
+		cancel()
+		if err == nil {
+			stopRetry()
+			return
+		}
+		if errors.Is(err, store.ErrClosed) || watchCtx.Err() != nil {
+			stopRetry()
+			return
+		}
+		if !errors.Is(err, context.Canceled) && l.logger != nil {
+			l.logger.Warn("failed to refresh TSIG key cache", ulog.Err(err))
+		}
+		scheduleRetry()
+	}
+
 	for {
 		select {
 		case <-watchCtx.Done():
 			return
+		case <-retryCh:
+			retryTimer = nil
+			retryCh = nil
+			runRefresh()
 		case <-l.sub.Ready():
 			ch := l.sub.Take()
 			if !tsigChangeRelevant(ch) {
 				continue
 			}
-			rctx, cancel := context.WithTimeout(watchCtx, tsigLookupTimeout)
-			err := l.Refresh(rctx)
-			cancel()
-			if err != nil && !errors.Is(err, store.ErrClosed) && !errors.Is(err, context.Canceled) && l.logger != nil {
-				l.logger.Warn("failed to refresh TSIG key cache", ulog.Err(err))
-			}
+			runRefresh()
 		}
 	}
 }
@@ -372,7 +419,14 @@ func (l *tsigKeyLookup) Refresh(ctx context.Context) error {
 			continue
 		}
 		secret, err := l.db.Private(ctx, item.Key)
-		if err != nil || len(secret) == 0 {
+		if err != nil {
+			clear(secret)
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrPrivateMissing) || errors.Is(err, store.ErrSecretDamaged) {
+				continue
+			}
+			return err
+		}
+		if len(secret) == 0 {
 			clear(secret)
 			continue
 		}

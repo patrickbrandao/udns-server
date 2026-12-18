@@ -312,26 +312,30 @@ func TestZoneFailures(t *testing.T) {
 
 func TestCreationProblemNegativeIndex(t *testing.T) {
 	t.Parallel()
-	z := mustName("already.example")
+	zFirst := mustName("first.example")
+	zConflict := mustName("already.example")
 	ce := &store.ConflictError{
 		Items: []store.Conflict{
-			{Index: -1, Key: store.ZoneKey(z)},
-			{Index: 999, Key: store.ZoneKey(z)},
+			{Index: -3, Key: store.ZoneKey(zConflict)},
+			{Index: -1, Key: store.ZoneKey(zConflict)},
+			{Index: 999, Key: store.ZoneKey(zConflict)},
 		},
 	}
-	err := creationProblem(ce, []dns.Name{z})
+	err := creationProblem(ce, []dns.Name{zFirst, zConflict})
 	p, ok := errors.AsType[*problem](err)
 	if !ok || p.code != "zone_exists" {
 		t.Fatalf("creationProblem = %#v, want zone_exists", err)
 	}
 	findings, _ := p.extra["errors"].([]finding)
-	if len(findings) != 2 {
-		t.Fatalf("creationProblem findings = %#v, want 2", findings)
+	if len(findings) != 3 {
+		t.Fatalf("creationProblem findings = %#v, want 3", findings)
 	}
-	if findings[0].Index != nil || !strings.Contains(findings[0].Detail, "already.example") {
-		t.Errorf("negative-index finding = %+v, want nil Index and zone name", findings[0])
+	for i := range 2 {
+		if findings[i].Index != nil || !strings.Contains(findings[i].Detail, "already.example") || strings.Contains(findings[i].Detail, "first.example") {
+			t.Errorf("negative-index finding[%d] = %+v, want nil Index and already.example", i, findings[i])
+		}
 	}
-	if !strings.Contains(findings[1].Detail, "already.example") {
-		t.Errorf("out-of-range finding = %+v, want zone name", findings[1])
+	if !strings.Contains(findings[2].Detail, "already.example") {
+		t.Errorf("out-of-range finding = %+v, want already.example", findings[2])
 	}
 }

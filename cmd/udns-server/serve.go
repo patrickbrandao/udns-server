@@ -151,6 +151,8 @@ type server struct {
 	loggingMu            sync.Mutex
 	queryLogUntil        *time.Time
 	debugUntil           *time.Time
+	queryLogVersion      uint64
+	debugVersion         uint64
 	queryLogRetryDisable bool
 	debugRetryDisable    bool
 }

@@ -29,7 +29,7 @@ copy outside the server):
 
 ```sh
 {
-  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm ghcr.io/patrickbrandao/udns-server:0.3.2 group secret)"
+  echo "UDNS_SYNC_GROUP_SECRET=$(docker run --rm ghcr.io/patrickbrandao/udns-server:0.3.4 group secret)"
   echo "UDNS_BACKUP_KEY=$(openssl rand -hex 32)"
 } >> .env
 ```

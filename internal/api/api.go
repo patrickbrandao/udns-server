@@ -10,6 +10,7 @@ import (
 	"context"
 	_ "embed"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -145,6 +146,8 @@ type API struct {
 	bodies, anonymous budget
 	// large has a place for each request that may hold a large part of a zone in memory: see API.hold.
 	large chan struct{}
+	// dohSlots bounds concurrent in-flight DoH requests so wire query/reply buffers stay <= 8 MiB.
+	dohSlots chan struct{}
 	// switchMu serializes writes to local operational switches (query_log, debug) so permissions are
 	// re-checked in the write turn before persisting (specs/010).
 	switchMu sync.Mutex
@@ -166,7 +169,7 @@ type API struct {
 // New returns an API.
 func New(o Options) *API {
 	a := &API{Options: o, now: time.Now, switchNow: time.Now, bodies: budget{limit: 16 << 20}, anonymous: budget{limit: 4 << 20},
-		large: make(chan struct{}, maxLarge)}
+		large: make(chan struct{}, maxLarge), dohSlots: make(chan struct{}, dohMaxConcurrent)}
 	a.rate = newRateLimiter(func() time.Time { return a.now() })
 	a.routes = a.allRoutes()
 	a.SetTrustedProxies(o.TrustedProxies)
@@ -174,7 +177,10 @@ func New(o Options) *API {
 }
 
 // SetTrustedProxies replaces http.trusted_proxies.
-func (a *API) SetTrustedProxies(proxies []netip.Prefix) { a.proxies.Store(&proxies) }
+func (a *API) SetTrustedProxies(proxies []netip.Prefix) {
+	cloned := slices.Clone(proxies)
+	a.proxies.Store(&cloned)
+}
 
 // IsProxy reports whether an address is of a proxy of the list.
 func (a *API) IsProxy(address netip.Addr) bool { return contains(*a.proxies.Load(), address) }

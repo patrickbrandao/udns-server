@@ -13,7 +13,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
 	"github.com/patrickbrandao/udns-server/internal/server"
@@ -622,5 +624,141 @@ func TestDoHDocCurlExampleIsValidDNSQuery(t *testing.T) {
 		if got := string(dns.AppendData(nil, rr.Type, rr.Data)); got != "192.0.2.55" {
 			t.Fatalf("answer = %q, want 192.0.2.55", got)
 		}
+	}
+}
+
+type trackingDoHBody struct {
+	data       []byte
+	readCalled atomic.Bool
+}
+
+func (b *trackingDoHBody) Read(p []byte) (int, error) {
+	b.readCalled.Store(true)
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+func (b *trackingDoHBody) Close() error { return nil }
+
+func TestDoHConcurrencyLimit(t *testing.T) {
+	t.Parallel()
+	x := newTester(t)
+
+	q := packDNSQuery(t, "www.example.com.", dns.TypeA, false)
+	entered := make(chan struct{}, dohMaxConcurrent)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	rec := &recordingDoH{
+		fn: func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+			entered <- struct{}{}
+			<-release
+			return q, false, true
+		},
+	}
+	x.DoH = rec
+
+	// Saturate all 64 concurrent DoH slots.
+	var wg sync.WaitGroup
+	statuses := make([]int, dohMaxConcurrent)
+	for i := range dohMaxConcurrent {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+			req.RemoteAddr = "198.51.100.10:40000"
+			req.TLS = &tls.ConnectionState{}
+			req.Header.Set("Content-Type", dohMediaType)
+			w := httptest.NewRecorder()
+			x.ServeHTTP(w, req)
+			statuses[idx] = w.Code
+		}(i)
+	}
+	for range dohMaxConcurrent {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for 64 concurrent DoH requests to enter RespondDoH")
+		}
+	}
+
+	// 65th POST request must immediately return 503 with Retry-After: 1 without blocking or reading the body.
+	body65 := &trackingDoHBody{data: bytes.Clone(q)}
+	req65 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", body65)
+	req65.RemoteAddr = "198.51.100.11:40001"
+	req65.TLS = &tls.ConnectionState{}
+	req65.Header.Set("Content-Type", dohMediaType)
+	w65 := httptest.NewRecorder()
+	start := time.Now()
+	x.ServeHTTP(w65, req65)
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("65th DoH request blocked under saturation (%s)", took)
+	}
+	if w65.Code != http.StatusServiceUnavailable || w65.Header().Get("Retry-After") != "1" {
+		t.Fatalf("65th POST DoH: status=%d Retry-After=%q, want 503 1", w65.Code, w65.Header().Get("Retry-After"))
+	}
+	if body65.readCalled.Load() {
+		t.Fatal("65th POST DoH read request body despite concurrency saturation")
+	}
+
+	// 65th GET request must also immediately return 503 with Retry-After: 1.
+	enc := base64.RawURLEncoding.EncodeToString(q)
+	reqGet65 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.example.net/dns-query?dns="+enc, http.NoBody)
+	reqGet65.RemoteAddr = "198.51.100.12:40002"
+	reqGet65.TLS = &tls.ConnectionState{}
+	wGet65 := httptest.NewRecorder()
+	x.ServeHTTP(wGet65, reqGet65)
+	if wGet65.Code != http.StatusServiceUnavailable || wGet65.Header().Get("Retry-After") != "1" {
+		t.Fatalf("65th GET DoH: status=%d Retry-After=%q, want 503 1", wGet65.Code, wGet65.Header().Get("Retry-After"))
+	}
+
+	rec.mu.Lock()
+	callsWhileSaturated := rec.calls
+	rec.mu.Unlock()
+	if callsWhileSaturated != dohMaxConcurrent {
+		t.Fatalf("RespondDoH calls while saturated = %d, want %d", callsWhileSaturated, dohMaxConcurrent)
+	}
+
+	// Release the 64 in-flight requests and verify all complete with 200.
+	releaseOnce.Do(func() { close(release) })
+	wg.Wait()
+	for i, code := range statuses {
+		if code != http.StatusOK {
+			t.Errorf("in-flight DoH[%d] status = %d, want 200", i, code)
+		}
+	}
+
+	// After slots are freed, subsequent requests succeed with 200.
+	rec.fn = func(_ context.Context, _ netip.Addr, _ uint16, _ []byte) ([]byte, bool, bool) {
+		return q, false, true
+	}
+	reqAfter := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://ns1.example.net/dns-query", bytes.NewReader(q))
+	reqAfter.RemoteAddr = "198.51.100.13:40003"
+	reqAfter.TLS = &tls.ConnectionState{}
+	reqAfter.Header.Set("Content-Type", dohMediaType)
+	wAfter := httptest.NewRecorder()
+	x.ServeHTTP(wAfter, reqAfter)
+	if wAfter.Code != http.StatusOK {
+		t.Fatalf("DoH after release: status=%d body=%q, want 200", wAfter.Code, wAfter.Body.String())
+	}
+}
+
+func TestSetTrustedProxiesClonesInput(t *testing.T) {
+	t.Parallel()
+	x := newTester(t)
+	proxies := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	x.SetTrustedProxies(proxies)
+	// Mutate caller slice after SetTrustedProxies; API must keep its cloned copy intact.
+	proxies[0] = netip.MustParsePrefix("192.0.2.0/24")
+	if !x.IsProxy(netip.MustParseAddr("10.1.2.3")) {
+		t.Fatal("SetTrustedProxies did not clone input slice: 10.1.2.3 lost trusted status")
+	}
+	if x.IsProxy(netip.MustParseAddr("192.0.2.1")) {
+		t.Fatal("SetTrustedProxies did not clone input slice: mutated caller entry 192.0.2.1 became trusted")
 	}
 }

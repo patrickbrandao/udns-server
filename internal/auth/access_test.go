@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/patrickbrandao/udns-server/internal/dns"
@@ -348,5 +349,35 @@ func TestUnknownData(t *testing.T) {
 	var wrong *LoginError
 	if _, err := x.Login(ctx, "odd", secret(testPassword), someone); !errors.As(err, &wrong) {
 		t.Errorf("login in an account that cannot be read: %v", err)
+	}
+}
+
+// Malformed bearer tokens must fail immediately on tokenID check before hashing or touching the store.
+func TestMalformedTokenSkipsStoreAndHash(t *testing.T) {
+	x := newTester(t)
+	ctx := t.Context()
+	// Close the store and drop the cached directory so any store lookup returns store.ErrClosed.
+	if err := x.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	x.reader.last = nil
+
+	for _, bad := range []string{
+		"",
+		"not-a-token",
+		"udns_",
+		"udns_short",
+		"wrong_" + strings.Repeat("a", 81),
+		strings.Repeat("x", 64<<10),
+	} {
+		if _, err := x.Token(ctx, secret(bad), store.SourceAPI); !errors.Is(err, ErrUnauthenticated) {
+			t.Errorf("Token(%q len=%d) = %v, want ErrUnauthenticated without hitting store", bad[:min(len(bad), 20)], len(bad), err)
+		}
+	}
+
+	// Contrast: a syntactically well-formed token passes tokenID and reaches the closed store.
+	_, wellFormed := newTokenValue()
+	if _, err := x.Token(ctx, wellFormed, store.SourceAPI); !errors.Is(err, store.ErrClosed) {
+		t.Errorf("well-formed Token against closed store = %v, want store.ErrClosed", err)
 	}
 }

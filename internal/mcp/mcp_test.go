@@ -280,7 +280,11 @@ func TestMCPAccessLogAsyncBatching(t *testing.T) {
 		// First non-POST request starts the worker and blocks inside the slow writer.
 		rec := x.doHTTP(httpOpts{method: http.MethodGet})
 		assertHTTPProblem(t, rec, http.StatusMethodNotAllowed, "method_not_allowed")
-		<-started
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for RecordAccessBatch worker to start")
+		}
 
 		// Additional requests must complete immediately without blocking even when the queue overflows.
 		begin := time.Now()

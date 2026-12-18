@@ -125,13 +125,15 @@ func (s *server) startLocal(context.Context) error {
 	})
 	mux.HandleFunc("GET "+localReadyz, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		status, body := http.StatusServiceUnavailable, metrics.BodyNotReady
 		if s.health.Ready() {
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, metrics.BodyReady+"\n")
-			return
+			status, body = http.StatusOK, metrics.BodyReady
 		}
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = io.WriteString(w, metrics.BodyNotReady+"\n")
+		if s.health.WritesStopped() {
+			body += "\n" + metrics.BodyWritesStopped
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body+"\n")
 	})
 	mux.HandleFunc("POST "+localReset, func(w http.ResponseWriter, r *http.Request) {
 		var user string

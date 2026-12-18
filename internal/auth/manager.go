@@ -283,7 +283,11 @@ func tokenID(value config.Secret) string {
 // Token returns the caller of an API token. The source says where it came: store.SourceAPI or
 // store.SourceMCP. The error is ErrUnauthenticated if the token is not good, for whatever reason.
 func (m *Manager) Token(ctx context.Context, value config.Secret, source store.Source) (*Caller, error) {
-	id, digest := tokenID(value), digestOf(value)
+	id := tokenID(value)
+	if id == "" {
+		return nil, ErrUnauthenticated
+	}
+	digest := digestOf(value)
 	resolve := func(ctx context.Context) (*grant, *directory, error) {
 		d, err := m.reader.get(ctx)
 		if err != nil {
