@@ -136,8 +136,8 @@ log:
     # Folder of service.log, query.log and debug.log. A relative path is
     # resolved against data_dir.
     dir: logs
-    # Total size limit for the log folder (each file rotates at 1/10 of this
-    # limit, i.e. 100 MB for 1GB) and maximum age of rotated files.
+    # Total size limit for the log folder (each file rotates at 10% of this
+    # limit, i.e. 102.4 MiB for 1GB) and maximum age of rotated files.
     max_size: 1GB
     max_age: 7d
   syslog:

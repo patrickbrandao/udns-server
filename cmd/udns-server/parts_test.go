@@ -777,6 +777,8 @@ func TestServeStopStuckListener(t *testing.T) {
 // the value of the key (D-0053), and everything that had started is closed.
 func TestServeOpenFailures(t *testing.T) {
 	// take occupies a port of 127.0.0.1 over one transport and returns the address.
+	// For "tcp", it also probes udp4 so the chosen port is free on UDP and the DNS
+	// listener fails specifically on TCP bind rather than an unrelated UDP port clash.
 	take := func(t *testing.T, network string) string {
 		t.Helper()
 		var lc net.ListenConfig
@@ -786,10 +788,29 @@ func TestServeOpenFailures(t *testing.T) {
 			t.Cleanup(func() { _ = c.Close() })
 			return c.LocalAddr().String()
 		}
-		ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
-		must(t, err)
-		t.Cleanup(func() { _ = ln.Close() })
-		return ln.Addr().String()
+		var rejected []net.Listener
+		defer func() {
+			for _, ln := range rejected {
+				_ = ln.Close()
+			}
+		}()
+		const maxAttempts = 32
+		for range maxAttempts {
+			ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+			must(t, err)
+			pc, err := lc.ListenPacket(t.Context(), "udp4", ln.Addr().String())
+			if err == nil {
+				t.Cleanup(func() { _ = ln.Close() })
+				must(t, pc.Close())
+				return ln.Addr().String()
+			}
+			rejected = append(rejected, ln)
+			if !errors.Is(err, syscall.EADDRINUSE) {
+				must(t, err)
+			}
+		}
+		t.Fatalf("no port busy on tcp4 and free on udp4 after %d attempts", maxAttempts)
+		return ""
 	}
 	const database, service = "cannot open the database: data_dir: ", "cannot start the DNS service: dns.listen: "
 	for _, tt := range []struct {

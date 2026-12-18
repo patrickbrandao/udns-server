@@ -113,6 +113,8 @@ func notSignedText(err error) string {
 		return "The zone is being signed: the answers have all of it when that ends."
 	case errors.Is(err, server.ErrNoMemory):
 		return "The signatures of the zone do not fit in the memory of this server, and the answers may not have the last changes. " + memoryAdvice
+	case errors.Is(err, dnssec.ErrZoneName):
+		return "NSEC3 cannot sign a zone whose name exceeds 222 bytes, so the answers may not have the last changes. Use NSEC instead of NSEC3."
 	}
 	return "The zone could not be signed as it is now, and the answers may not have the last changes. The log of the server has the cause."
 }

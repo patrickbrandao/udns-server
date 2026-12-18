@@ -572,6 +572,7 @@ func runBackupCreate(sys *system, args []string) int {
 				} else if created, err := sched.Create(ctx); err != nil {
 					res = backupCreateResult{Error: err.Error()}
 				} else {
+					recordBackupCreateAudit(ctx, db, created)
 					res = backupCreateResult{Result: created}
 				}
 				_ = db.Close()

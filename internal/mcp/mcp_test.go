@@ -3,11 +3,14 @@ package mcp
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/patrickbrandao/udns-server/internal/auth"
+	"github.com/patrickbrandao/udns-server/internal/dnssec"
+	"github.com/patrickbrandao/udns-server/internal/server"
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
@@ -145,5 +148,21 @@ func TestAccessMethodSanitization(t *testing.T) {
 	}
 	if got := accessMethod(strings.Repeat("a", 30)); len(got) != 20 {
 		t.Errorf("accessMethod(long) len = %d, want 20", len(got))
+	}
+}
+
+func TestNotSignedTextErrZoneName(t *testing.T) {
+	got := notSignedText(fmt.Errorf("wrap: %w", dnssec.ErrZoneName))
+	if !strings.Contains(got, "222 bytes") || !strings.Contains(got, "Use NSEC instead of NSEC3") {
+		t.Errorf("notSignedText(ErrZoneName) = %q, want guidance about 222 bytes and NSEC", got)
+	}
+	if got := notSignedText(store.ErrSigningApart); !strings.Contains(got, "being signed") {
+		t.Errorf("notSignedText(ErrSigningApart) = %q", got)
+	}
+	if got := notSignedText(server.ErrNoMemory); !strings.Contains(got, "memory") {
+		t.Errorf("notSignedText(ErrNoMemory) = %q", got)
+	}
+	if got := notSignedText(errors.New("other")); !strings.Contains(got, "log of the server") {
+		t.Errorf("notSignedText(other) = %q", got)
 	}
 }

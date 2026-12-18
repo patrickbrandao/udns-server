@@ -64,6 +64,36 @@ type resetResult struct {
 	Error string `json:"error"`
 }
 
+// recordResetPasswordAudit writes a CLI audit entry for a password reset without logging any password or hash.
+func recordResetPasswordAudit(ctx context.Context, db database, user string) {
+	if db == nil {
+		return
+	}
+	_, _ = db.RecordAudit(ctx, store.AuditEntry{
+		Origin: string(store.SourceCLI),
+		Action: "account.reset_password",
+		Target: user,
+		Detail: "temporary password set",
+	})
+}
+
+// recordBackupCreateAudit writes a CLI audit entry for a manual backup without logging any secret or key.
+func recordBackupCreateAudit(ctx context.Context, db database, created *backup.CreateResult) {
+	if db == nil || created == nil {
+		return
+	}
+	target := created.Filename
+	if target == "" {
+		target = filepath.Base(created.Path)
+	}
+	_, _ = db.RecordAudit(ctx, store.AuditEntry{
+		Origin: string(store.SourceCLI),
+		Action: "backup.create",
+		Target: target,
+		Detail: fmt.Sprintf("size_bytes=%d s3_uploaded=%t", created.SizeBytes, created.S3Uploaded),
+	})
+}
+
 // resetPassword gives an account a temporary password.
 func resetPassword(ctx context.Context, m *auth.Manager, user string) resetResult {
 	password, account, err := m.ResetPassword(ctx, m.Operator(), user)
@@ -111,6 +141,7 @@ func (s *server) startLocal(context.Context) error {
 		}
 		result := resetPassword(r.Context(), s.auth, user)
 		if result.Error == "" {
+			recordResetPasswordAudit(r.Context(), s.db, result.User)
 			s.logger.Security(ulog.LevelInfo, "temporary password given by the local operator", ulog.String("user", result.User))
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -160,6 +191,7 @@ func (s *server) startLocal(context.Context) error {
 			if err != nil {
 				res.Error = err.Error()
 			} else {
+				recordBackupCreateAudit(r.Context(), s.db, created)
 				res.Result = created
 			}
 		}
@@ -285,6 +317,9 @@ func (s *system) resetPassword(ctx context.Context, dir, user string) resetResul
 	m := auth.New(db, auth.Options{})
 	result = resetPassword(ctx, m, user)
 	m.Close()
+	if result.Error == "" {
+		recordResetPasswordAudit(ctx, db, result.User)
+	}
 	if err := db.Close(); err != nil && result.Error == "" {
 		printf(s.stderr, "%s admin reset-password: the database was not closed well; the next start recovers it: %v\n", programName, err)
 	}

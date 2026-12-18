@@ -713,6 +713,33 @@ func TestResetPassword(t *testing.T) {
 	if got := client.signIn("alice", running.Password, nil); got != http.StatusOK {
 		t.Errorf("signing in with the temporary password: %d", got)
 	}
+	const onlineChangedPass = "staple battery horse correct"
+	if st, body := client.do(http.MethodPut, "/me/password", map[string]string{
+		"current_password": running.Password,
+		"new_password":     onlineChangedPass,
+	}, nil); st != http.StatusOK {
+		t.Fatalf("changing temporary password: %d %v", st, body)
+	}
+	stAudit, auditResp := client.do(http.MethodGet, "/audit", nil, nil)
+	if stAudit != http.StatusOK {
+		t.Fatalf("GET /audit after online reset-password: %d %v", stAudit, auditResp)
+	}
+	rawAudit := string(mustMarshal(t, auditResp))
+	if strings.Contains(rawAudit, running.Password) || strings.Contains(rawAudit, "$argon2id$") {
+		t.Errorf("GET /audit leaked password or hash: %s", rawAudit)
+	}
+	auditItems, _ := auditResp["items"].([]any)
+	foundOnlineAudit := false
+	for _, it := range auditItems {
+		rec, _ := it.(map[string]any)
+		if rec["origin"] == string(store.SourceCLI) && rec["action"] == "account.reset_password" && rec["target"] == "alice" {
+			foundOnlineAudit = true
+			break
+		}
+	}
+	if !foundOnlineAudit {
+		t.Errorf("GET /audit missing CLI account.reset_password entry for alice: %s", rawAudit)
+	}
 	if r, _ := reset(t, exitFailure, "--json", "nobody"); r.Error != "there is no account with this name" {
 		t.Errorf("of an account that does not exist: %+v", r)
 	}
@@ -737,15 +764,38 @@ func TestResetPassword(t *testing.T) {
 	if text := stopped.stdout.String(); !strings.HasPrefix(text, "Temporary password of alice: ") || strings.Contains(text, running.Password) {
 		t.Errorf("stdout %q", text)
 	}
+	offlineFirstLine, _, _ := strings.Cut(stopped.stdout.String(), "\n")
+	offlinePass := strings.TrimPrefix(offlineFirstLine, "Temporary password of alice: ")
+	if len(offlinePass) != 23 {
+		t.Errorf("unexpected offline temporary password length: %q", offlinePass)
+	}
 	other := newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir})
 	other.sys.euid = func() int { return os.Geteuid() + 1 }
 	if code := other.run("admin", "reset-password", "alice"); code != exitFailure || !strings.Contains(other.stderr.String(), "run this command as that user") {
 		t.Errorf("as another user: exit code %d, stderr %q", code, other.stderr.String())
 	}
 
-	// The last active administrator cannot be deactivated, so the account is changed in the database.
+	// Verify both online and offline password resets persisted in audit_log without leaking passwords or hashes.
 	db, err := store.Open(t.Context(), dir)
 	must(t, err)
+	auditPage, err := db.ListAudit(t.Context(), store.AuditFilter{Limit: 50})
+	must(t, err)
+	resetAuditCount := 0
+	for _, entry := range auditPage.Items {
+		if entry.Origin == string(store.SourceCLI) && entry.Action == "account.reset_password" && entry.Target == "alice" {
+			resetAuditCount++
+		}
+		for _, secret := range []string{running.Password, offlinePass, onlineChangedPass, "$argon2id$"} {
+			if secret != "" && (strings.Contains(entry.Detail, secret) || strings.Contains(entry.Target, secret)) {
+				t.Errorf("audit_log entry leaked secret %q: %+v", secret, entry)
+			}
+		}
+	}
+	if resetAuditCount != 2 {
+		t.Errorf("expected 2 CLI account.reset_password audit entries (online + offline), got %d: %+v", resetAuditCount, auditPage.Items)
+	}
+
+	// The last active administrator cannot be deactivated, so the account is changed in the database.
 	item, err := db.Item(t.Context(), store.Key{Kind: store.KindAccount, Account: "alice"})
 	must(t, err)
 	item.Value.Data = bytes.Replace(item.Value.Data, []byte(`"active":true`), []byte(`"active":false`), 1)

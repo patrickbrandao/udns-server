@@ -63,9 +63,11 @@ and access logs are omitted from backups; audit logs are local operational histo
 
 - **Audit log (`GET /api/v1/audit`):** records administrative actions (accounts, permissions, tokens, TSIG keys, zones,
   views, DNSSEC, servers, query-log/debug changes, MCP zone creation/deletion marked with origin `mcp`, and CLI
-  operations such as `server remove` and `backup restore --zone`, marked with origin `cli`).
-- **Access log (`GET /api/v1/access-log`):** records web, HTTP API, and MCP (`/mcp`) requests (time, account, client IP,
-  method, route and status), without request bodies or credentials.
+  operations such as `admin reset-password`, `server remove`, `backup create`, and `backup restore --zone`, marked with
+  origin `cli`).
+- **Access log (`GET /api/v1/access-log`):** records HTTP API (`/api/v1/...`, including requests made by the web
+  interface) and MCP (`/mcp`) requests (time, account, client IP, method, route and status), without request bodies or
+  credentials. Static web interface assets (`/` and `/assets/*`) are not recorded in `access_log`.
 
 ## Daily Retention Purge
 
@@ -76,7 +78,7 @@ logs a `retention purge completed` summary with the number of deleted rows and f
 |---|---|---|
 | Zone history and deleted-zone RRsets | `90d` | `retention.history` / `UDNS_RETENTION_HISTORY` |
 | `_acme-challenge` changes in history | `7d` | `retention.acme_history` / `UDNS_RETENTION_ACME_HISTORY` |
-| Web, API, and MCP access logs | `365d` | `retention.access` / `UDNS_RETENTION_ACCESS` |
+| HTTP API (including web UI calls) and MCP access logs (excludes static web assets `/` and `/assets/*`) | `365d` | `retention.access` / `UDNS_RETENTION_ACCESS` |
 | Account and server audit logs | `365d` | `retention.audit` / `UDNS_RETENTION_AUDIT` |
 | Sync batches, tombstones and reserves | `7d` minimum and all peers confirmed | `retention.sync_min` / `UDNS_RETENTION_SYNC_MIN` |
 | Diagnostic profiles (`pprof`) | `7d` | `retention.profiles` / `UDNS_RETENTION_PROFILES` |

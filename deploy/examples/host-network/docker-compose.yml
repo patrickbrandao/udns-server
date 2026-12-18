@@ -13,7 +13,7 @@
 
 services:
   udns:
-    image: ghcr.io/patrickbrandao/udns-server:${CONTAINER_VERSION:-0.3.0}
+    image: ghcr.io/patrickbrandao/udns-server:${CONTAINER_VERSION:-0.3.2}
     restart: unless-stopped
     network_mode: host
     # Resource limits required by specs/003: CPU, memory without swap, processes and open files.

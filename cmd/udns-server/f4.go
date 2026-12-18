@@ -129,8 +129,8 @@ func (s *server) startRetention(ctx context.Context) error {
 }
 
 // retentionOptions builds the current RetentionOptions from configuration, live sync peer
-// confirmations and missing-private batches.
-func (s *server) retentionOptions(ctx context.Context) store.RetentionOptions {
+// confirmations and peer missing-private batches.
+func (s *server) retentionOptions(_ context.Context) store.RetentionOptions {
 	opts := store.RetentionOptions{
 		History:     s.cfg.Retention.History,
 		ACMEHistory: s.cfg.Retention.ACMEHistory,
@@ -139,19 +139,18 @@ func (s *server) retentionOptions(ctx context.Context) store.RetentionOptions {
 		SyncMin:     s.cfg.Retention.SyncMin,
 		Profiles:    s.cfg.Retention.Profiles,
 	}
-	st := unwrapStore(s.db)
-	if st == nil {
+	if unwrapStore(s.db) == nil {
 		return opts
 	}
 	if s.sync != nil {
 		opts.PeerConfirmed = s.sync.PeerConfirmed()
-	}
-	if missing, err := st.MissingPrivate(ctx, store.Version{}, 0); err == nil && len(missing) > 0 {
-		protected := make(map[store.Version]struct{}, len(missing))
-		for _, v := range missing {
-			protected[v] = struct{}{}
+		if missing := s.sync.PeerMissingPrivate(); len(missing) > 0 {
+			protected := make(map[store.Version]struct{}, len(missing))
+			for _, v := range missing {
+				protected[v] = struct{}{}
+			}
+			opts.ProtectedBatches = protected
 		}
-		opts.ProtectedBatches = protected
 	}
 	return opts
 }
@@ -269,24 +268,44 @@ func (s *server) onSwitchChange(name store.SwitchName, st store.SwitchState) {
 
 // checkSwitchExpiry disables global query_log or debug in the DNS responder as soon as their
 // persisted deadline passes (specs/014:97).
-func (s *server) checkSwitchExpiry() {
+func (s *server) checkSwitchExpiry(ctx context.Context) {
 	if s.responder == nil {
 		return
 	}
 	now := s.sys.now()
 	s.loggingMu.Lock()
-	defer s.loggingMu.Unlock()
-	changed := false
+	var expired []store.SwitchName
 	if s.queryLogUntil != nil && !now.Before(*s.queryLogUntil) {
 		s.queryLogUntil = nil
-		changed = true
+		expired = append(expired, store.SwitchQueryLog)
 	}
 	if s.debugUntil != nil && !now.Before(*s.debugUntil) {
 		s.debugUntil = nil
-		changed = true
+		expired = append(expired, store.SwitchDebug)
 	}
-	if changed {
+	if len(expired) > 0 {
 		s.applyResponderLoggingLocked()
+	}
+	apiSrv := s.api
+	db := s.db
+	s.loggingMu.Unlock()
+
+	if len(expired) == 0 || db == nil {
+		return
+	}
+	for _, name := range expired {
+		cur, err := db.GetSwitch(ctx, name)
+		if err != nil {
+			continue
+		}
+		if cur.Enabled && (cur.Until == nil || !now.Before(*cur.Until)) {
+			if updated, err := db.SetSwitch(ctx, name, cur.Version, false, nil); err == nil {
+				cur = updated
+			}
+		}
+		if apiSrv != nil {
+			apiSrv.NotifySwitch(name, cur)
+		}
 	}
 }
 

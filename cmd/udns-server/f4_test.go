@@ -897,8 +897,14 @@ func TestServeQueryLogAndDebug(t *testing.T) {
 	clockMu.Lock()
 	fakeNow = fakeNow.Add(2 * time.Hour)
 	clockMu.Unlock()
-	// Wait a little over writesCheckInterval (1s) for wait()'s ticker to call checkSwitchExpiry.
-	time.Sleep(1300 * time.Millisecond)
+	waitFor(t, startTimeout, "global query log auto-expiry", func() bool {
+		st, ql := client.do(http.MethodGet, "/query-log", nil, nil)
+		if st != http.StatusOK {
+			return false
+		}
+		enabled, _ := ql["enabled"].(bool)
+		return !enabled
+	})
 	if got := ask(t, "udp", dnsAddr, "after-expiry.invalid"); got != "REFUSED" {
 		t.Fatalf("DNS answer after expiry: %s", got)
 	}
@@ -1285,24 +1291,30 @@ func TestCLIF4Commands(t *testing.T) {
 	// Stop the server to test offline operations and status when stopped.
 	stopServe(t, e, done)
 
-	// Confirm audit log contains CLI origin entries for server.remove and backup.restore_zone.
+	// Confirm audit log contains CLI origin entries for server.remove, backup.create, and backup.restore_zone.
 	db, err = store.Open(t.Context(), dir)
 	must(t, err)
 	auditPage, err := db.ListAudit(t.Context(), store.AuditFilter{Limit: 50})
 	must(t, err)
 	must(t, db.Close())
-	foundServerRemove, foundZoneRestore := false, false
+	foundServerRemove, foundBackupCreateOnline, foundZoneRestore := false, false, false
 	for _, entry := range auditPage.Items {
+		if strings.Contains(entry.Detail, fixtureBackup) || strings.Contains(entry.Target, fixtureBackup) {
+			t.Errorf("audit_log leaked backup key: %+v", entry)
+		}
 		if entry.Origin == string(store.SourceCLI) && entry.Action == "server.remove" {
 			foundServerRemove = true
+		}
+		if entry.Origin == string(store.SourceCLI) && entry.Action == "backup.create" && entry.Target != "" {
+			foundBackupCreateOnline = true
 		}
 		if entry.Origin == string(store.SourceCLI) && entry.Action == "backup.restore_zone" {
 			foundZoneRestore = true
 		}
 	}
-	if !foundServerRemove || !foundZoneRestore {
-		t.Errorf("expected CLI audit entries (server.remove=%v, backup.restore_zone=%v), got %+v",
-			foundServerRemove, foundZoneRestore, auditPage.Items)
+	if !foundServerRemove || !foundBackupCreateOnline || !foundZoneRestore {
+		t.Errorf("expected CLI audit entries (server.remove=%v, backup.create=%v, backup.restore_zone=%v), got %+v",
+			foundServerRemove, foundBackupCreateOnline, foundZoneRestore, auditPage.Items)
 	}
 
 	// 7. status fails with code 1 when server is stopped.
@@ -1315,10 +1327,28 @@ func TestCLIF4Commands(t *testing.T) {
 		t.Errorf("status --json when stopped: code=%d stdout=%q", code, c.stdout.String())
 	}
 
-	// 8. backup create offline works when stopped.
+	// 8. backup create offline works when stopped and persists an audit_log entry without secrets.
 	c = newTestEnv(t, map[string]string{"UDNS_DATA_DIR": dir, "UDNS_BACKUP_KEY": fixtureBackup})
 	if code := c.run("backup", "create", "--json"); code != exitOK {
 		t.Fatalf("backup create offline: code=%d stdout=%q stderr=%q", code, c.stdout.String(), c.stderr.String())
+	}
+	db, err = store.Open(t.Context(), dir)
+	must(t, err)
+	auditPageAfterOffline, err := db.ListAudit(t.Context(), store.AuditFilter{Limit: 50})
+	must(t, err)
+	must(t, db.Close())
+	backupCreateCount := 0
+	for _, entry := range auditPageAfterOffline.Items {
+		if strings.Contains(entry.Detail, fixtureBackup) || strings.Contains(entry.Target, fixtureBackup) {
+			t.Errorf("audit_log leaked backup key after offline backup: %+v", entry)
+		}
+		if entry.Origin == string(store.SourceCLI) && entry.Action == "backup.create" && entry.Target != "" {
+			backupCreateCount++
+		}
+	}
+	if backupCreateCount < 2 {
+		t.Errorf("expected at least 2 CLI backup.create audit entries (online + offline), got %d: %+v",
+			backupCreateCount, auditPageAfterOffline.Items)
 	}
 
 	// 9. backup restore --new-group refuses non-empty dir without --force, succeeds with --force!
@@ -1707,8 +1737,8 @@ func (c *gatedConn) Close() error {
 
 // TestRetentionOptionsAndStop covers retentionOptions delegating directly to s.sync.PeerConfirmed()
 // (including connected peers reporting StatePartial, never synthesizing unconfirmed local sequences,
-// and excluding disconnected peers), MissingPrivate batches (ProtectedBatches), and startRetention
-// stopping cleanly.
+// and excluding disconnected peers), s.sync.PeerMissingPrivate() (ProtectedBatches even when local
+// MissingPrivate is empty), and startRetention stopping cleanly.
 func TestRetentionOptionsAndStop(t *testing.T) {
 	ctx := t.Context()
 
@@ -1720,9 +1750,11 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 	defer func() { _ = st2.Close() }()
 	must(t, st1.MarkFirstCopyDone(ctx))
 
-	// Create a batch with a private part in an isolated third store, strip Private via Batch(),
-	// and apply it to st1 before starting sync so eng1 starts with the updated local summary
-	// and st1.MissingPrivate contains privRes.Version once eng1 and eng2 synchronize.
+	// Create a batch with a private part in an isolated third store. Later, once eng1 and eng2
+	// are connected and outbound writes from eng1 -> eng2 are paused, we will apply fullBatch
+	// (with Private) to st1 and the omitted batch (PrivateOmitted=true) to st2 so that st1 has
+	// the secret locally (st1.MissingPrivate is empty) while peer eng2 requests privRes.Version
+	// in MissingPrivate.
 	st3, err := store.Open(ctx, t.TempDir())
 	must(t, err)
 	defer func() { _ = st3.Close() }()
@@ -1736,16 +1768,12 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		}},
 	})
 	must(t, err)
-	batches, err := st3.Batches(ctx, st3.ServerID(), 0, 10)
+	fullBatch, err := st3.BatchWithPrivate(ctx, privRes.Version)
 	must(t, err)
-	if len(batches) == 0 {
-		t.Fatal("expected batch from st3")
-	}
-	b := batches[len(batches)-1]
-	b.Changes[0].Private = nil
-	b.Changes[0].PrivateOmitted = true
-	_, err = st1.Apply(ctx, b)
-	must(t, err)
+	omittedBatch := fullBatch
+	omittedBatch.Changes = append([]store.Change(nil), fullBatch.Changes...)
+	omittedBatch.Changes[0].Private = nil
+	omittedBatch.Changes[0].PrivateOmitted = true
 
 	var lc net.ListenConfig
 	rawLn1, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
@@ -1771,7 +1799,7 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		Peers:        []string{"127.0.0.1:1"},
 		NewGroup:     true,
 		GroupSecret:  []byte(fixtureGroup),
-		PingInterval: 2 * time.Second,
+		PingInterval: 100 * time.Millisecond,
 		ReconnectMin: 50 * time.Millisecond,
 		ReconnectMax: 200 * time.Millisecond,
 	})
@@ -1783,7 +1811,7 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		Software:     "0.1.0",
 		Peers:        []string{ln1.Addr().String(), "127.0.0.1:1"},
 		GroupSecret:  []byte(fixtureGroup),
-		PingInterval: 2 * time.Second,
+		PingInterval: 100 * time.Millisecond,
 		ReconnectMin: 50 * time.Millisecond,
 		ReconnectMax: 200 * time.Millisecond,
 	})
@@ -1793,9 +1821,8 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 	must(t, eng2.Start(ctx))
 	defer func() { _ = eng2.Stop(context.Background()) }()
 
-	// Wait until eng2 has caught up on st1 and st3 batches while reporting StatePartial to eng1.
+	// Wait until eng2 has caught up on st1 while reporting StatePartial to eng1.
 	st1ID := st1.ServerID()
-	st3ID := st3.ServerID()
 	peer2ID := st2.ServerID()
 	waitFor(t, startTimeout, "eng1 peer convergence in StatePartial", func() bool {
 		have1, err := st1.Received(ctx)
@@ -1804,7 +1831,7 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		}
 		pc := eng1.PeerConfirmed()
 		p2Have := pc[peer2ID]
-		if p2Have == nil || p2Have[st3ID] < b.Seq || p2Have[st1ID] < have1[st1ID] {
+		if p2Have == nil || p2Have[st1ID] < have1[st1ID] {
 			return false
 		}
 		for _, p := range eng1.Peers() {
@@ -1835,8 +1862,8 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		t.Fatalf("retentionOptions PeerConfirmed[%s] = %+v, want exact PeerConfirmed() %+v",
 			peer2ID, opts.PeerConfirmed[peer2ID], wantConfirmed[peer2ID])
 	}
-	if _, ok := opts.ProtectedBatches[privRes.Version]; !ok {
-		t.Errorf("retentionOptions ProtectedBatches missing %s: %+v", privRes.Version, opts.ProtectedBatches)
+	if len(opts.ProtectedBatches) != 0 {
+		t.Errorf("retentionOptions ProtectedBatches before peer missing-private = %+v, want empty", opts.ProtectedBatches)
 	}
 
 	// Mutating the returned map must not affect eng1's confirmed state.
@@ -1845,11 +1872,23 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 		t.Fatalf("mutating retentionOptions PeerConfirmed leaked into sync engine")
 	}
 
-	// Pause outbound writes from eng1 -> eng2 and commit a new local batch on st1:
-	// retentionOptions must report the real peer-confirmed sequence (seqBefore) and NEVER
-	// synthesize the unconfirmed local sequence (seqAfter) from st1.Received(ctx).
+	// Pause outbound writes from eng1 -> eng2 and:
+	// (a) commit a new local batch on st1: retentionOptions must report seqBefore (never seqAfter);
+	// (b) apply fullBatch (with Private) to st1 so local st1.MissingPrivate is EMPTY, and apply
+	//     omittedBatch (PrivateOmitted=true) to st2 so peer eng2 requests privRes.Version via
+	//     MissingPrivate: retentionOptions must include privRes.Version in ProtectedBatches from
+	//     s.sync.PeerMissingPrivate() even though st1.MissingPrivate is empty!
 	seqBefore := wantConfirmed[peer2ID][st1ID]
 	gate.pause()
+	_, err = st1.Apply(ctx, fullBatch)
+	must(t, err)
+	localMissing, err := st1.MissingPrivate(ctx, store.Version{}, 0)
+	must(t, err)
+	if len(localMissing) != 0 {
+		t.Fatalf("expected local st1.MissingPrivate to be empty, got %+v", localMissing)
+	}
+	_, err = st2.Apply(ctx, omittedBatch)
+	must(t, err)
 	_, err = st1.Commit(ctx, store.Edit{
 		Author: "test",
 		Source: store.SourceCLI,
@@ -1865,7 +1904,14 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 	if seqAfter <= seqBefore {
 		t.Fatalf("expected local seq to advance: before=%d after=%d", seqBefore, seqAfter)
 	}
+	waitFor(t, startTimeout, "retentionOptions ProtectedBatches includes peer MissingPrivate", func() bool {
+		_, ok := s.retentionOptions(ctx).ProtectedBatches[privRes.Version]
+		return ok
+	})
 	optsAhead := s.retentionOptions(ctx)
+	if _, ok := optsAhead.ProtectedBatches[privRes.Version]; !ok {
+		t.Fatalf("retentionOptions ProtectedBatches missing peer-requested %s: %+v", privRes.Version, optsAhead.ProtectedBatches)
+	}
 	if got := optsAhead.PeerConfirmed[peer2ID][st1ID]; got != seqBefore {
 		t.Fatalf("retentionOptions synthesized unconfirmed seq: got %d, want confirmed %d (local is %d)",
 			got, seqBefore, seqAfter)
@@ -1876,9 +1922,11 @@ func TestRetentionOptionsAndStop(t *testing.T) {
 	}
 	gate.resume()
 
-	// Once resumed, eng2 confirms seqAfter and retentionOptions reflects it.
-	waitFor(t, startTimeout, "eng2 confirms seqAfter", func() bool {
-		return s.retentionOptions(ctx).PeerConfirmed[peer2ID][st1ID] >= seqAfter
+	// Once resumed, eng2 confirms seqAfter and receives the private part so ProtectedBatches clears.
+	waitFor(t, startTimeout, "eng2 confirms seqAfter and clears MissingPrivate", func() bool {
+		o := s.retentionOptions(ctx)
+		_, stillProtected := o.ProtectedBatches[privRes.Version]
+		return o.PeerConfirmed[peer2ID][st1ID] >= seqAfter && !stillProtected
 	})
 
 	// Stopping eng2 marks peer2ID as disconnected; retentionOptions must exclude it from PeerConfirmed.

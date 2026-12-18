@@ -310,7 +310,7 @@ func (s *server) wait(ctx context.Context) os.Signal {
 			return sig
 		case <-writes.C:
 			s.checkWrites()
-			s.checkSwitchExpiry()
+			s.checkSwitchExpiry(ctx)
 		case <-s.sigs.reload:
 			// The system may hand SIGHUP over before a SIGTERM or SIGINT sent just before
 			// it, such as by the order of their numbers: the request is looked for again

@@ -212,7 +212,7 @@ restarting the server (see [Command line](cli.md#serve)):
 | `log.level` | applied at once |
 | `geoip.file` | applied at once; the GeoIP database is also reloaded automatically when the file changes on disk |
 | `http.trusted_proxies` | applied at once to both the HTTP API and `/mcp` |
-| `https.cert_file`, `https.key_file` | reloaded when HTTPS is already enabled (the certificate files are also re-read even if the paths did not change); turning HTTPS on or off requires a restart |
+| `https.cert_file`, `https.key_file` | reloaded when TLS is already enabled (`https.listen` or `dot.listen` is active; the certificate files are also re-read even if the paths did not change); turning HTTPS or DoT on or off requires a restart |
 | `sync.group_secret`, `sync.group_secret_previous` | applied at once when synchronization is already running (see [Synchronization](sync.md#rotating-the-group-secret-without-downtime)); enabling or disabling synchronization requires a restart |
 
 Changes to any other key — including `dot.listen` and `doh.enabled` — are logged by name as needing a restart. If the
@@ -257,7 +257,7 @@ Defaults marked "image" apply in the Docker image.
 | `log.query` | `UDNS_LOG_QUERY` | `file` | destinations of query logs |
 | `log.debug` | `UDNS_LOG_DEBUG` | `file` | destinations of debug logs |
 | `log.file.dir` | `UDNS_LOG_FILE_DIR` | `logs` in `data_dir` | folder of the log files; relative to `data_dir` |
-| `log.file.max_size` | `UDNS_LOG_FILE_MAX_SIZE` | `1GB` | total size limit for the log folder; each individual log file rotates at 1/10 of this limit (`100 MB` by default) |
+| `log.file.max_size` | `UDNS_LOG_FILE_MAX_SIZE` | `1GB` | total size limit for the log folder; each individual log file rotates at 10% of this limit (`102.4 MiB` for the default `1GB`) |
 | `log.file.max_age` | `UDNS_LOG_FILE_MAX_AGE` | `7d` | how long rotated log files are kept |
 | `log.syslog.address` | `UDNS_LOG_SYSLOG_ADDRESS` | empty | remote syslog, such as `tls://logs.example.net:6514` |
 | `metrics.listen` | `UDNS_METRICS_LISTEN` | `127.0.0.1:2055` | address of `/metrics`, `/healthz` and `/readyz` |
