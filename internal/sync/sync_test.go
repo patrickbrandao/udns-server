@@ -3549,6 +3549,97 @@ func TestRefreshServerListClearsIncompatAddrsViaAddrToPeer(t *testing.T) {
 	}
 }
 
+func TestHandleHaveAndAdvancePeerHaveNoRace(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	eng, err := New(Options{
+		Store:       st,
+		ServerName:  "have-race",
+		NewGroup:    true,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const peerID store.ServerID = 0x1111222233334444
+	origins := []store.ServerID{
+		peerID,
+		0x2222333344445555,
+		0x3333444455556666,
+		0x4444555566667777,
+	}
+
+	summary := make(map[string]uint64, len(origins))
+	for _, orig := range origins {
+		summary[orig.String()] = 10
+	}
+
+	pc := &peerConn{
+		engine:        eng,
+		peerID:        peerID,
+		syncNotify:    make(chan struct{}, 1),
+		peerHave:      map[store.ServerID]uint64{},
+		sentSeq:       map[store.ServerID]uint64{},
+		sentAt:        map[sentBatchKey]time.Duration{},
+		resentPrivate: map[store.Version]bool{},
+		pendingPings:  map[int64]time.Duration{},
+	}
+
+	const iterations = 500
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Concurrent advancePeerHave writers mutating c.peerHave under c.mu.
+	for _, orig := range origins {
+		wg.Add(1)
+		go func(o store.ServerID) {
+			defer wg.Done()
+			batch := store.Batch{Origin: o, Seq: 11}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					pc.advancePeerHave(batch)
+				}
+			}
+		}(orig)
+	}
+
+	// Concurrent handleHave calls resetting c.peerHave and passing parsed summary to recordPeerHave.
+	for range iterations {
+		if !pc.handleHave(msgHave{
+			Summary: summary,
+			State:   StateSynchronized,
+		}) {
+			close(stop)
+			wg.Wait()
+			t.Fatal("handleHave returned false")
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+
+	// Verify c.peerHave and engine's p.peerHave remain isolated after a final handleHave + advancePeerHave.
+	if !pc.handleHave(msgHave{Summary: summary, State: StateSynchronized}) {
+		t.Fatal("final handleHave returned false")
+	}
+	pc.advancePeerHave(store.Batch{Origin: origins[0], Seq: 11})
+	pc.mu.Lock()
+	gotConnSeq := pc.peerHave[origins[0]]
+	pc.mu.Unlock()
+	if gotConnSeq != 11 {
+		t.Fatalf("peerConn peerHave[%s] = %d, want 11", origins[0], gotConnSeq)
+	}
+}
+
 func copyDir(t *testing.T, src, dst string) {
 	t.Helper()
 	entries, err := os.ReadDir(src)

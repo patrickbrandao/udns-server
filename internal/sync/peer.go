@@ -511,7 +511,7 @@ func (c *peerConn) handleHave(msg msgHave) bool {
 
 	c.mu.Lock()
 	c.hasPeerHave = true
-	c.peerHave = parsed
+	c.peerHave = maps.Clone(parsed)
 	c.peerMissing = missing
 	c.updatePeerMissingTrackedLocked(missing)
 	c.peerWaiting = msg.Waiting
