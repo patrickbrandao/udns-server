@@ -935,7 +935,6 @@ function status(): Status {
     missing_secrets: 0,
     query_log: viewSwitch(state.queryLog),
     debug: viewSwitch(state.debug),
-    geoip: { configured: false, loaded: false, updated_at: null },
     warnings: scenario.get().warning
       ? [{ code: "backup_disabled", detail: "No copy of the data is being made." }]
       : [],

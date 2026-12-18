@@ -15,7 +15,7 @@ import (
 	"github.com/patrickbrandao/udns-server/internal/store"
 )
 
-// pending has the operations of the contract that the server does not have yet. All 48 operations of the
+// pending has the operations of the contract that the server does not have yet. All 43 operations of the
 // contract are now active.
 var pending = map[string]string{}
 
@@ -51,44 +51,6 @@ var samples = map[string]func(x *tester, who actor, n int) call{
 		zone := fmt.Sprintf("old%d.example", n)
 		x.addZone(zone)
 		return call{path: "/zones/" + zone, ifMatch: x.zone(zone).Version.String()}
-	},
-	"listViews": func(*tester, actor, int) call { return call{path: "/zones/example.com/views"} },
-	"createView": func(_ *tester, _ actor, n int) call {
-		return call{
-			path: "/zones/example.com/views",
-			body: map[string]any{"name": fmt.Sprintf("view-%d", n), "priority": 10, "networks": []string{"192.0.2.0/24"}},
-		}
-	},
-	"getView": func(x *tester, _ actor, n int) call {
-		zone := "example.com"
-		if _, ok := x.store.ViewInfo(mustName(zone), "shared-view"); !ok {
-			x.addView(zone, "shared-view", 10, []string{"192.0.2.0/24"}, nil)
-		}
-		return call{path: "/zones/example.com/views/shared-view"}
-	},
-	"putView": func(x *tester, _ actor, n int) call {
-		zone := "example.com"
-		v, ok := x.store.ViewInfo(mustName(zone), "shared-view")
-		ver := v.Version.String()
-		if !ok {
-			ver = x.addView(zone, "shared-view", 10, []string{"192.0.2.0/24"}, nil).String()
-		}
-		return call{
-			path:    "/zones/example.com/views/shared-view",
-			ifMatch: ver,
-			body:    map[string]any{"priority": (n % 100) + 1, "networks": []string{"192.0.2.0/24"}},
-		}
-	},
-	"deleteView": func(x *tester, who actor, n int) call {
-		name, ver := "shared-view", store.Version{Time: 1}.String()
-		if who.Credential != contract.NoCredential && who.Credential != contract.AcmeTokenCredential &&
-			!who.TemporaryPassword && auth.Role(who.Role).AtLeast(auth.Editor) {
-			name = fmt.Sprintf("del-view-%d", n)
-			ver = x.addView("example.com", name, 20, []string{"192.0.2.0/24"}, nil).String()
-		} else if v, ok := x.store.ViewInfo(mustName("example.com"), name); ok {
-			ver = v.Version.String()
-		}
-		return call{path: "/zones/example.com/views/" + name, ifMatch: ver}
 	},
 	"listRRsets": func(*tester, actor, int) call { return call{path: "/zones/example.com/rrsets"} },
 	// The records are the ones that a token for ACME challenges may use too.
@@ -324,8 +286,6 @@ func TestRoutesOfContract(t *testing.T) {
 				version = unlessDryRun
 			case strings.HasSuffix(reference, "/DryRun<nil>"):
 				query += "dry_run "
-			case strings.HasSuffix(reference, "/ViewQuery<nil>"):
-				query += "view "
 			case strings.HasSuffix(reference, "/AccountFilter<nil>"):
 				query += "account "
 			case strings.HasSuffix(reference, "/Cursor<nil>"):
@@ -491,11 +451,6 @@ func TestRefusals(t *testing.T) {
 		if slices.Contains(route.query, "zone") {
 			for _, z := range []string{"", ".", "a..b"} {
 				refused(400, "malformed_request", func(c *call) { c.path += "?zone=" + z })
-			}
-		}
-		if slices.Contains(route.query, "view") {
-			for _, v := range []string{"", "default", "UPPER", "-bad", "a.b", strings.Repeat("a", 64)} {
-				refused(400, "malformed_request", func(c *call) { c.path += "?view=" + v })
 			}
 		}
 		if slices.Contains(route.query, "account") {

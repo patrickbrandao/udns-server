@@ -93,14 +93,6 @@ func (s *failingStore) Items(ctx context.Context, q store.Query) ([]store.Item, 
 	return s.Store.Items(ctx, q)
 }
 
-func (s *failingStore) ListViews(ctx context.Context, zone dns.Name) ([]store.ViewInfo, error) {
-	s.reads.Add(1)
-	if err, _ := s.fails(); err != nil {
-		return nil, err
-	}
-	return s.Store.ListViews(ctx, zone)
-}
-
 func (s *failingStore) ZoneInfo(k store.Key) (store.ZoneInfo, bool) {
 	s.reads.Add(1)
 	return s.Store.ZoneInfo(k)
@@ -648,19 +640,6 @@ func (x *tester) addZone(names ...string) {
 			record(dns.TypeSOA, "ns.example.net. admin.example.net. 1 3600 600 86400 300"),
 			record(dns.TypeNS, "ns.example.net."))))
 	}
-}
-
-// addView creates a named view in zone and returns its version.
-func (x *tester) addView(zone, name string, priority int, networks, countries []string) store.Version {
-	x.t.Helper()
-	encoded := must[json.RawMessage](x.t)(store.EncodeViewData(store.ViewData{
-		Priority:  priority,
-		Networks:  networks,
-		Countries: countries,
-	}))
-	return must[store.Result](x.t)(x.store.Store.Commit(x.t.Context(), x.Auth.Operator().Edit(
-		store.EditItem{Key: store.ZoneViewKey(mustName(zone), name), Value: store.Value{Data: encoded}},
-	))).Version
 }
 
 // put writes a set of records, over the one that is there, and returns its version.

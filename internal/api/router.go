@@ -185,10 +185,6 @@ func (t *route) match(parts []string) (params []string, ok bool) {
 
 // ServeHTTP answers a request.
 func (a *API) ServeHTTP(w http.ResponseWriter, h *http.Request) {
-	if a.DoH != nil && h.URL.EscapedPath() == dohPath {
-		a.ServeDoH(w, h)
-		return
-	}
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(h.Context(), requestTime)
 	defer cancel()

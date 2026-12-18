@@ -39,25 +39,4 @@ func TestSite(t *testing.T) {
 			t.Errorf("POST %s: %d", path, post.Code)
 		}
 	}
-
-	// /dns-query goes to page when DoH is disabled, and exclusively to DoH when enabled.
-	askDoH := func(path string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1"+path, http.NoBody)
-		r.RemoteAddr = "127.0.0.1:1234"
-		site.ServeHTTP(rec, r)
-		return rec
-	}
-	if rec := askDoH("/dns-query"); rec.Code != http.StatusTeapot {
-		t.Errorf("GET /dns-query with DoH disabled: got %d, want 418", rec.Code)
-	}
-	x.DoH = &recordingDoH{}
-	if rec := askDoH("/dns-query"); rec.Code != http.StatusBadRequest {
-		t.Errorf("GET /dns-query without ?dns when DoH enabled: got %d, want 400", rec.Code)
-	}
-	for _, other := range []string{"/dns-query/", "//dns-query", "/dns-query/x", "/%64ns-query"} {
-		if rec := askDoH(other); rec.Code != http.StatusTeapot {
-			t.Errorf("GET %s with DoH enabled: got %d, want 418", other, rec.Code)
-		}
-	}
 }

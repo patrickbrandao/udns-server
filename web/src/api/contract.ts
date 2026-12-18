@@ -198,16 +198,6 @@ export interface Finding {
   type: string | null;
 }
 
-/** State of the local GeoIP MMDB database on this server. */
-export interface GeoipStatus {
-  /** Whether `geoip.file` is configured on this server. */
-  configured: boolean;
-  /** Whether a valid GeoIP database is currently loaded in memory. */
-  loaded: boolean;
-  /** When the loaded database was last loaded or reloaded, or `null` when none is loaded. */
-  updated_at: string | null;
-}
-
 export interface HistoryChange {
   action: "created" | "changed" | "deleted";
   after: RRsetValue | null;
@@ -252,15 +242,6 @@ export interface NewUser {
   email: Sent | null;
   password: Sent;
   username: Sent;
-}
-
-export interface NewView {
-  /** ISO 3166-1 alpha-2 country codes matched via the local GeoIP database. At least one network or country is required. */
-  countries?: string[];
-  name: string;
-  /** CIDR prefixes matched against the client IP. At least one network or country is required. */
-  networks?: string[];
-  priority: number;
 }
 
 export interface NewZones {
@@ -468,8 +449,6 @@ export interface ServerSwitchChange {
 export interface Status {
   /** Debug mode of this server. */
   debug: Switch;
-  /** State of the local GeoIP MMDB database on this server. */
-  geoip: GeoipStatus;
   /** Items whose secret part has not arrived from the other servers. */
   missing_secrets: number;
   peers_connected: number;
@@ -577,43 +556,6 @@ export interface UserPage {
   next_cursor: string | null;
 }
 
-/** A named view of a zone, served to matching client networks or countries. */
-export interface View {
-  /** Uppercase ISO 3166-1 alpha-2 country codes matched via the local GeoIP database. */
-  countries: string[];
-  /** Overridden record sets in this view that are not in the answers. */
-  inactive: number;
-  name: string;
-  /** Canonical CIDR prefixes matched against the client IP. */
-  networks: string[];
-  priority: number;
-  /** Number of overridden record sets stored in this view. */
-  sets: number;
-  version: string;
-}
-
-export interface ViewConflict extends Problem {
-  current: View;
-}
-
-export interface ViewCreateConflict extends Problem {
-  /** What is wrong, item by item and field by field; only with `name_in_use` or `limit_reached`. */
-  errors?: Finding[];
-}
-
-export interface ViewList {
-  /** Named views of the zone, ordered by priority ascending and then name ascending. */
-  items: View[];
-}
-
-export interface ViewUpdate {
-  /** ISO 3166-1 alpha-2 country codes matched via the local GeoIP database. At least one network or country is required. */
-  countries?: string[];
-  /** CIDR prefixes matched against the client IP. At least one network or country is required. */
-  networks?: string[];
-  priority: number;
-}
-
 export interface WaitingProblem extends Problem {
   /** When the action starts to apply, or `null` while the wait for it has not begun: the zone is still being signed. Only with the code `dnssec_waiting`. */
   available_at?: string | null;
@@ -621,7 +563,7 @@ export interface WaitingProblem extends Problem {
 
 /** A state of a server that asks for an administrator. */
 export interface Warning {
-  code: "clock_skew" | "incompatible_version" | "duplicate_identity" | "writes_stopped" | "no_administrator" | "certificate_not_renewed" | "backup_disabled" | "backup_failed" | "geoip_unavailable";
+  code: "clock_skew" | "incompatible_version" | "duplicate_identity" | "writes_stopped" | "no_administrator" | "certificate_not_renewed" | "backup_disabled" | "backup_failed";
   detail: Untrusted;
 }
 

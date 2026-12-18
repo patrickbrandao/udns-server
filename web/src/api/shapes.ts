@@ -15,7 +15,6 @@ import type {
   DsRecord,
   EditResult,
   Finding,
-  GeoipStatus,
   HistoryChange,
   Origin,
   Page,
@@ -164,15 +163,8 @@ const isWarning = objectOf<Warning>({
     certificate_not_renewed: true,
     backup_disabled: true,
     backup_failed: true,
-    geoip_unavailable: true,
   }),
   detail: isFree,
-});
-
-const isGeoipStatus = objectOf<GeoipStatus>({
-  configured: isFlag,
-  loaded: isFlag,
-  updated_at: orNull(isInstant),
 });
 
 export const isStatus = objectOf<Status>({
@@ -185,7 +177,6 @@ export const isStatus = objectOf<Status>({
   missing_secrets: isNumber,
   query_log: isSwitch,
   debug: isSwitch,
-  geoip: isGeoipStatus,
   warnings: listOf(isWarning),
 });
 

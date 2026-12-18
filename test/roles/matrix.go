@@ -16,7 +16,7 @@ import (
 )
 
 // pendingOperations lists future-phase OpenAPI operations not yet implemented.
-// All 48 operations of openapi.yaml are now active in activeOperations.
+// All 43 operations of openapi.yaml are now active in activeOperations.
 var pendingOperations = map[string]string{}
 
 // loadContractYAML reads openapi.yaml directly and parses it with internal/api/contract.
@@ -526,32 +526,6 @@ func (r *runner) putRRset(ctx context.Context, zone, name, typ string, records [
 	return res.etag, nil
 }
 
-func (r *runner) createView(ctx context.Context, zone, name string, priority int, networks []string) (string, error) {
-	res, err := r.adminCall(ctx, http.MethodPost, "/zones/"+zone+"/views", map[string]any{
-		"name":     name,
-		"priority": priority,
-		"networks": networks,
-	}, "", nil)
-	if err != nil || res.status != http.StatusCreated {
-		return "", fmt.Errorf("create view %s in %s: err=%w status=%d body=%s", name, zone, err, res.status, res.body)
-	}
-	return res.etag, nil
-}
-
-func (r *runner) getViewVersion(ctx context.Context, zone, name string) (string, error) {
-	res, err := r.adminCall(ctx, http.MethodGet, "/zones/"+zone+"/views/"+name, nil, "", nil)
-	if err != nil {
-		return "", err
-	}
-	if res.status == http.StatusNotFound {
-		return "", nil
-	}
-	if res.status != http.StatusOK {
-		return "", fmt.Errorf("get view %s in %s: status=%d body=%s", name, zone, res.status, res.body)
-	}
-	return res.etag, nil
-}
-
 func (r *runner) createTsigKey(ctx context.Context, zone, name string) (id, version string, err error) {
 	res, err := r.adminCall(ctx, http.MethodPost, "/zones/"+zone+"/tsig-keys", map[string]any{
 		"name":       name,
@@ -717,7 +691,7 @@ func (r *runner) setupActors(ctx context.Context) error {
 	return nil
 }
 
-// activeOperations maps every operationId in openapi.yaml (48/48) to a request builder.
+// activeOperations maps every operationId in openapi.yaml (43/43) to a request builder.
 var activeOperations = map[string]opBuilder{
 	"getContract": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/openapi.json"}, nil
@@ -816,66 +790,6 @@ var activeOperations = map[string]opBuilder{
 			return callSpec{}, err
 		}
 		return callSpec{path: "/zones/" + zone, ifMatch: v}, nil
-	},
-	"listViews": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
-		return callSpec{path: "/zones/example.com/views"}, nil
-	},
-	"createView": func(_ context.Context, _ *runner, _ *actor, n int) (callSpec, error) {
-		return callSpec{
-			path: "/zones/example.com/views",
-			body: map[string]any{
-				"name":     fmt.Sprintf("mat-view-%d", n),
-				"priority": (n % 100) + 1,
-				"networks": []string{"192.0.2.0/24"},
-			},
-		}, nil
-	},
-	"getView": func(ctx context.Context, r *runner, _ *actor, _ int) (callSpec, error) {
-		v, err := r.getViewVersion(ctx, "example.com", "mat-shared")
-		if err != nil {
-			return callSpec{}, err
-		}
-		if v == "" {
-			if _, err := r.createView(ctx, "example.com", "mat-shared", 10, []string{"192.0.2.0/24"}); err != nil {
-				return callSpec{}, err
-			}
-		}
-		return callSpec{path: "/zones/example.com/views/mat-shared"}, nil
-	},
-	"putView": func(ctx context.Context, r *runner, _ *actor, n int) (callSpec, error) {
-		v, err := r.getViewVersion(ctx, "example.com", "mat-shared")
-		if err != nil {
-			return callSpec{}, err
-		}
-		if v == "" {
-			v, err = r.createView(ctx, "example.com", "mat-shared", 10, []string{"192.0.2.0/24"})
-			if err != nil {
-				return callSpec{}, err
-			}
-		}
-		return callSpec{
-			path:    "/zones/example.com/views/mat-shared",
-			ifMatch: v,
-			body: map[string]any{
-				"priority": (n % 100) + 1,
-				"networks": []string{"192.0.2.0/24"},
-			},
-		}, nil
-	},
-	"deleteView": func(ctx context.Context, r *runner, who *actor, n int) (callSpec, error) {
-		name, ver := "mat-shared", "00000000000000010000000000000001"
-		if who.ca.Credential != contract.NoCredential && who.ca.Credential != contract.AcmeTokenCredential &&
-			!who.ca.TemporaryPassword && (who.ca.Role == contract.Administrator || who.ca.Role == contract.Editor) {
-			name = fmt.Sprintf("mat-del-view-%d", n)
-			var err error
-			ver, err = r.createView(ctx, "example.com", name, 20, []string{"192.0.2.0/24"})
-			if err != nil {
-				return callSpec{}, err
-			}
-		} else if existing, err := r.getViewVersion(ctx, "example.com", name); err == nil && existing != "" {
-			ver = existing
-		}
-		return callSpec{path: "/zones/example.com/views/" + name, ifMatch: ver}, nil
 	},
 	"listRRsets": func(_ context.Context, _ *runner, _ *actor, _ int) (callSpec, error) {
 		return callSpec{path: "/zones/example.com/rrsets"}, nil
