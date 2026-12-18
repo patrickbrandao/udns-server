@@ -1,8 +1,8 @@
 ---
 id: "222"
-status: aberta
-responsavel: ""
-reservada-em: ""
+status: em-andamento
+responsavel: agy/api-222
+reservada-em: 2026-12-18
 papel: api
 fase: pos-F7
 spec: specs/decisions/0052-ciclo-de-auditoria.md
