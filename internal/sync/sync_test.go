@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3637,6 +3638,275 @@ func TestHandleHaveAndAdvancePeerHaveNoRace(t *testing.T) {
 	pc.mu.Unlock()
 	if gotConnSeq != 11 {
 		t.Fatalf("peerConn peerHave[%s] = %d, want 11", origins[0], gotConnSeq)
+	}
+}
+
+func TestPreAuthMsgAuthFrameSizeCap(t *testing.T) {
+	// 1. Direct unit checks on readFrameMax before allocation.
+	const envPrefix = `{"type":"auth","body":{"pad":"`
+	const envSuffix = `"}}`
+	exactPad := strings.Repeat("x", maxAuthFrameSize-len(envPrefix)-len(envSuffix))
+	exactPayload := []byte(envPrefix + exactPad + envSuffix)
+	if len(exactPayload) != maxAuthFrameSize {
+		t.Fatalf("test setup: len(exactPayload) = %d, want %d", len(exactPayload), maxAuthFrameSize)
+	}
+	exactFrame := make([]byte, 4+len(exactPayload))
+	binary.BigEndian.PutUint32(exactFrame[:4], maxAuthFrameSize)
+	copy(exactFrame[4:], exactPayload)
+	if env, n, err := readFrameMax(bytes.NewReader(exactFrame), maxAuthFrameSize); err != nil || env.Type != msgTypeAuth || n != maxAuthFrameSize {
+		t.Fatalf("readFrameMax exact cap = (%q, %d, %v), want (%q, %d, nil)", env.Type, n, err, msgTypeAuth, maxAuthFrameSize)
+	}
+
+	// Header-only inputs announcing oversized frames must fail immediately with errFrameTooLarge
+	// (never io.ErrUnexpectedEOF), proving rejection occurs before allocating or reading payload.
+	for _, announced := range []uint32{maxAuthFrameSize + 1, store.MaxWireMessageSize} {
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], announced)
+		if _, _, err := readFrameMax(bytes.NewReader(hdr[:]), maxAuthFrameSize); !errors.Is(err, errFrameTooLarge) {
+			t.Fatalf("readFrameMax(size=%d, max=%d) err = %v, want errFrameTooLarge", announced, maxAuthFrameSize, err)
+		}
+	}
+	// Passing maxSize > store.MaxWireMessageSize is still clamped to store.MaxWireMessageSize.
+	var overWire [4]byte
+	binary.BigEndian.PutUint32(overWire[:], store.MaxWireMessageSize+1)
+	if _, _, err := readFrameMax(bytes.NewReader(overWire[:]), store.MaxWireMessageSize+1024); !errors.Is(err, errFrameTooLarge) {
+		t.Fatalf("readFrameMax clamp err = %v, want errFrameTooLarge", err)
+	}
+	var zeroHdr [4]byte
+	if _, _, err := readFrameMax(bytes.NewReader(zeroHdr[:]), maxAuthFrameSize); !errors.Is(err, errFrameEmpty) {
+		t.Fatalf("readFrameMax zero err = %v, want errFrameEmpty", err)
+	}
+
+	// 2. End-to-end inbound (server) rejection of unauthenticated oversized auth frames.
+	srv := startTestNode(t, nodeConfig{
+		name:             "srv-preauth-cap",
+		newGroup:         true,
+		handshakeTimeout: 5 * time.Second,
+	})
+
+	for _, announced := range []uint32{maxAuthFrameSize + 1, store.MaxWireMessageSize} {
+		beforeFailures := srv.engine.Stats().AuthFailures
+		conn := dialRawTLS13(t, srv.engine.Addr())
+		// Drain the server's auth frame and verify it fits well within maxAuthFrameSize.
+		if env, n, err := readFrameMax(conn, maxAuthFrameSize); err != nil || env.Type != msgTypeAuth {
+			_ = conn.Close()
+			t.Fatalf("server auth frame = (%q, %d, %v), want auth within cap", env.Type, n, err)
+		}
+
+		// Send ONLY the 4-byte length header declaring an oversized frame (no payload bytes).
+		// The server must reject and close the connection immediately without waiting for
+		// HandshakeTimeout or attempting to allocate/read the declared payload.
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], announced)
+		start := time.Now()
+		if err := writeAll(conn, hdr[:]); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write oversized header (%d): %v", announced, err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var one [1]byte
+		if _, err := conn.Read(one[:]); err == nil {
+			_ = conn.Close()
+			t.Fatalf("expected server to close connection after oversized pre-auth header (%d)", announced)
+		}
+		elapsed := time.Since(start)
+		_ = conn.Close()
+		if elapsed > time.Second {
+			t.Fatalf("server took %s to reject oversized pre-auth frame (%d), want immediate close", elapsed, announced)
+		}
+		waitFor(t, time.Second, "auth failure counter increments for oversized pre-auth frame", func() bool {
+			return srv.engine.Stats().AuthFailures > beforeFailures
+		})
+	}
+
+	// 3. Outbound (client) handshake also enforces maxAuthFrameSize when reading server's auth frame.
+	cert, err := generateEphemeralCert(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientRaw, serverRaw := net.Pipe()
+	defer func() { _ = clientRaw.Close() }()
+	defer func() { _ = serverRaw.Close() }()
+	hsCtx := t.Context()
+	go func() {
+		tc := tls.Server(serverRaw, serverTLSConfig(cert))
+		defer func() { _ = tc.Close() }()
+		if err := tc.HandshakeContext(hsCtx); err != nil {
+			return
+		}
+		// Drain client auth frame and respond with an oversized header-only frame.
+		_, _, _ = readFrameMax(tc, maxAuthFrameSize)
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], maxAuthFrameSize+1)
+		_ = writeAll(tc, hdr[:])
+	}()
+	if _, _, hsErr := srv.engine.handshake(t.Context(), clientRaw, true, "127.0.0.1:2054"); !errors.Is(hsErr, errFrameTooLarge) {
+		t.Fatalf("outbound handshake oversized server auth err = %v, want errFrameTooLarge", hsErr)
+	}
+
+	// 4. Legitimate handshakes and full synchronization continue working normally.
+	peer := startTestNode(t, nodeConfig{
+		name:  "peer-valid-auth",
+		peers: []string{srv.engine.Addr()},
+	})
+	waitAllSynchronized(t, 5*time.Second, srv, peer)
+}
+
+func TestRecordIncompatibleVersionUnknownPeersBounded(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	eng, err := New(Options{
+		Store:       st,
+		NewGroup:    true,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Multiple unknown valid ServerIDs must NOT create entries in e.peers, must still
+	// report WarningIncompatibleVersion, and must respect the maxWarningsKept (100) cap.
+	var firstUnknownID store.ServerID
+	for i := range maxWarningsKept + 40 {
+		id := store.ServerID(0x2000000000000001 + uint64(i))
+		if id == eng.selfID {
+			id++
+		}
+		if i == 0 {
+			firstUnknownID = id
+		}
+		remoteAddr := fmt.Sprintf("10.2.0.%d:2054", (i%250)+1)
+		if i%2 == 1 {
+			remoteAddr = "" // also cover empty remoteAddr fallback for unknown ServerIDs
+		}
+		eng.recordIncompatibleVersion(id.String(), fmt.Sprintf("unknown-%d", i), remoteAddr, fmt.Sprintf("v-mismatch-%d", i))
+	}
+
+	eng.mu.RLock()
+	peersLen := len(eng.peers)
+	incompatLen := len(eng.incompatAddrs)
+	_, hasFirst := eng.incompatAddrs[incompatPeerKey(firstUnknownID)]
+	eng.mu.RUnlock()
+
+	if peersLen != 0 {
+		t.Fatalf("recordIncompatibleVersion created %d entries in e.peers for unknown ServerIDs, want 0", peersLen)
+	}
+	if incompatLen != maxWarningsKept {
+		t.Fatalf("len(incompatAddrs) = %d, want cap %d", incompatLen, maxWarningsKept)
+	}
+	if !hasFirst {
+		t.Fatalf("expected %s to be tracked in incompatAddrs", incompatPeerKey(firstUnknownID))
+	}
+	if !hasWarningCode(eng.Status().Warnings, WarningIncompatibleVersion) {
+		t.Fatalf("expected WarningIncompatibleVersion in Status().Warnings, got %+v", eng.Status().Warnings)
+	}
+	if gotPeers := eng.Peers(); len(gotPeers) != 0 {
+		t.Fatalf("eng.Peers() = %+v, want empty slice", gotPeers)
+	}
+
+	// Updating an existing unknown peer entry updates its detail without exceeding the cap.
+	eng.recordIncompatibleVersion(firstUnknownID.String(), "unknown-0", "", "updated-v-mismatch")
+	eng.mu.RLock()
+	incompatLen2 := len(eng.incompatAddrs)
+	gotDetail := eng.incompatAddrs[incompatPeerKey(firstUnknownID)]
+	eng.mu.RUnlock()
+	if incompatLen2 != maxWarningsKept || gotDetail != "updated-v-mismatch" {
+		t.Fatalf("update existing unknown peer in incompatAddrs = (len=%d, detail=%q), want (%d, %q)",
+			incompatLen2, gotDetail, maxWarningsKept, "updated-v-mismatch")
+	}
+
+	// 2. For an already-known peer in e.peers, recordIncompatibleVersion updates its record directly.
+	knownID := store.ServerID(0x3000000000000001)
+	if knownID == eng.selfID {
+		knownID++
+	}
+	srvData, err := json.Marshal(ServerData{Name: "known-old", Addresses: []string{"10.3.0.1:2054"}, Software: "udns/test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceCLI,
+		Items: []store.EditItem{{
+			Key:   store.Key{Kind: store.KindServer, ID: knownID.String()},
+			Value: store.Value{Data: srvData},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.refreshServerList(ctx); err != nil {
+		t.Fatal(err)
+	}
+	eng.recordIncompatibleVersion(knownID.String(), "known-renamed", "10.3.0.1:2054", "known-peer-mismatch")
+
+	eng.mu.RLock()
+	kp := eng.peers[knownID]
+	knownPeersCount := len(eng.peers)
+	knownName := ""
+	knownWarn := ""
+	if kp != nil {
+		knownName = kp.name
+		knownWarn = kp.warnings[WarningIncompatibleVersion]
+	}
+	eng.mu.RUnlock()
+	if knownPeersCount != 1 || knownName != "known-renamed" || knownWarn != "known-peer-mismatch" {
+		t.Fatalf("known peer record = (count=%d, name=%q, warn=%q), want (1, known-renamed, known-peer-mismatch)",
+			knownPeersCount, knownName, knownWarn)
+	}
+
+	// 3. Clearing via refreshServerList when an unknown-then-registered peer is removed also clears incompatPeerKey.
+	eng2Store, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng2Store.Close() }()
+	eng2, err := New(Options{Store: eng2Store, NewGroup: true, GroupSecret: testSecretA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remID := store.ServerID(0x4000000000000001)
+	if remID == eng2.selfID {
+		remID++
+	}
+	eng2.recordIncompatibleVersion(remID.String(), "rem-peer", "10.4.0.1:51234", "mismatch")
+	if !hasWarningCode(eng2.Status().Warnings, WarningIncompatibleVersion) {
+		t.Fatal("expected WarningIncompatibleVersion for remID before registration/removal")
+	}
+	remData, err := json.Marshal(ServerData{Name: "rem-peer", Addresses: []string{"10.4.0.1:2054"}, Software: "udns/test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng2Store.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceCLI,
+		Items:  []store.EditItem{{Key: store.Key{Kind: store.KindServer, ID: remID.String()}, Value: store.Value{Data: remData}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng2.refreshServerList(ctx); err != nil {
+		t.Fatal(err)
+	}
+	item, err := eng2Store.Item(ctx, store.Key{Kind: store.KindServer, ID: remID.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng2Store.Commit(ctx, store.Edit{
+		Author: "admin",
+		Source: store.SourceCLI,
+		Items:  []store.EditItem{{Key: item.Key, Base: item.Version}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng2.refreshServerList(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if hasWarningCode(eng2.Status().Warnings, WarningIncompatibleVersion) {
+		t.Fatalf("WarningIncompatibleVersion did not clear after removing peer: %+v", eng2.Status().Warnings)
 	}
 }
 

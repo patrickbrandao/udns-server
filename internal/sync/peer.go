@@ -1107,8 +1107,19 @@ func (e *Engine) handshake(ctx context.Context, rawConn net.Conn, outbound bool,
 		return nil, nil, fmt.Errorf("write auth: %w", err)
 	}
 
-	env, _, err := readFrame(tlsConn)
+	env, _, err := readFrameMax(tlsConn, maxAuthFrameSize)
 	if err != nil {
+		if errors.Is(err, errFrameTooLarge) {
+			e.authFailures.Add(1)
+			remote := ""
+			if rawConn != nil && rawConn.RemoteAddr() != nil {
+				remote = rawConn.RemoteAddr().String()
+			}
+			e.logSecurity(ulog.LevelWarn, "sync peer sent oversized pre-auth frame",
+				ulog.String("remote", remote),
+				ulog.Err(err),
+			)
+		}
 		_ = tlsConn.Close()
 		return nil, nil, fmt.Errorf("read auth: %w", err)
 	}

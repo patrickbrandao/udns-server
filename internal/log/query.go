@@ -122,11 +122,17 @@ type QueryPage struct {
 // ReadQueries reads logged queries from the file destination configured on this logger,
 // from newest to oldest. Returns ErrQueryLogUnavailable when log.query does not write to files.
 func (l *Logger) ReadQueries(filter QueryFilter) (QueryPage, error) {
+	return l.ReadQueriesContext(context.Background(), filter)
+}
+
+// ReadQueriesContext is like ReadQueries but stops promptly when ctx is canceled or its
+// deadline expires, returning ctx.Err().
+func (l *Logger) ReadQueriesContext(ctx context.Context, filter QueryFilter) (QueryPage, error) {
 	dir, err := l.QueryLogDir()
 	if err != nil {
 		return QueryPage{}, err
 	}
-	return ReadQueryLog(dir, filter)
+	return ReadQueryLogContext(ctx, dir, filter)
 }
 
 type queryFile struct {

@@ -547,3 +547,75 @@ func TestReadQueryLogContextCancellation(t *testing.T) {
 		t.Fatalf("carry cancel readLinesReverse = (err=%v, seen=%d), want (context.Canceled, 1)", err, carrySeen)
 	}
 }
+
+func TestLoggerReadQueriesContext(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Nil logger and logger without file destination return ErrQueryLogUnavailable.
+	var nilLogger *Logger
+	if _, err := nilLogger.ReadQueriesContext(ctx, QueryFilter{}); !errors.Is(err, ErrQueryLogUnavailable) {
+		t.Fatalf("nilLogger.ReadQueriesContext err = %v, want ErrQueryLogUnavailable", err)
+	}
+	stdoutOnly, err := New(Options{
+		Server: "ns1",
+		Query:  []Destination{DestStdout},
+		Stdout: newCollector(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stdoutOnly.ReadQueriesContext(ctx, QueryFilter{}); !errors.Is(err, ErrQueryLogUnavailable) {
+		t.Fatalf("stdoutOnly.ReadQueriesContext err = %v, want ErrQueryLogUnavailable", err)
+	}
+	shutdown(t, stdoutOnly, waitTimeout)
+
+	// 2. File-backed logger succeeds via ReadQueriesContext and matches ReadQueries.
+	dir := t.TempDir()
+	clock := newFakeClock()
+	clock.Set(time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC))
+	l, err := New(Options{
+		Server: "ns1",
+		Query:  []Destination{DestFile},
+		File:   FileOptions{Dir: dir},
+		Now:    clock.Now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		clock.Advance(time.Second)
+		l.LogQuery(QueryRecord{
+			Client:     netip.MustParseAddr("192.0.2.10"),
+			Port:       uint16(50000 + i),
+			Transport:  "udp",
+			Zone:       "example.com",
+			Name:       fmt.Sprintf("ctx%d.example.com", i),
+			Type:       "A",
+			Rcode:      "NOERROR",
+			Size:       64,
+			DurationUS: 15,
+		})
+	}
+	shutdown(t, l, waitTimeout)
+
+	pageCtx, err := l.ReadQueriesContext(ctx, QueryFilter{Zone: "example.com", Limit: 10})
+	if err != nil || len(pageCtx.Items) != 3 || pageCtx.Items[0].Name != "ctx2.example.com" {
+		t.Fatalf("l.ReadQueriesContext = (%+v, %v), want 3 items starting with ctx2.example.com", pageCtx, err)
+	}
+	pageNoCtx, err := l.ReadQueries(QueryFilter{Zone: "example.com", Limit: 10})
+	if err != nil || len(pageNoCtx.Items) != len(pageCtx.Items) || pageNoCtx.Items[0].Name != pageCtx.Items[0].Name {
+		t.Fatalf("l.ReadQueries = (%+v, %v), want match with ReadQueriesContext", pageNoCtx, err)
+	}
+
+	// 3. Canceled context and expired deadline propagate ctx.Err() promptly.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := l.ReadQueriesContext(canceledCtx, QueryFilter{Limit: 10}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled l.ReadQueriesContext err = %v, want context.Canceled", err)
+	}
+	expiredCtx, expireCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer expireCancel()
+	if _, err := l.ReadQueriesContext(expiredCtx, QueryFilter{Limit: 10}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired l.ReadQueriesContext err = %v, want context.DeadlineExceeded", err)
+	}
+}

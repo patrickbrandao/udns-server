@@ -233,12 +233,14 @@ func (c *S3Client) ListObjectsV2(ctx context.Context, prefix string) ([]S3Object
 		if err != nil {
 			return nil, fmt.Errorf("%w: ListObjectsV2: %w", ErrS3Request, err)
 		}
+		if resp.StatusCode != http.StatusOK {
+			err := s3StatusError("ListObjectsV2", prefix, resp)
+			_ = resp.Body.Close()
+			return nil, err
+		}
 		bodyLimit := s3ListBodyLimit
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("%w: ListObjectsV2 returned HTTP %d: %s", ErrS3Request, resp.StatusCode, sanitizeS3Body(body))
-		}
 		if readErr != nil {
 			return nil, fmt.Errorf("%w: read ListObjectsV2 response: %w", ErrS3Request, readErr)
 		}
@@ -261,8 +263,11 @@ func (c *S3Client) ListObjectsV2(ctx context.Context, prefix string) ([]S3Object
 				ETag:         strings.Trim(obj.ETag, `"`),
 			})
 		}
-		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
+		if !parsed.IsTruncated {
 			return out, nil
+		}
+		if parsed.NextContinuationToken == "" {
+			return nil, fmt.Errorf("%w: ListObjectsV2 response truncated without NextContinuationToken", ErrS3Request)
 		}
 		token = parsed.NextContinuationToken
 	}
@@ -530,6 +535,9 @@ func parseS3Time(s string) (time.Time, error) {
 
 func s3StatusError(op, key string, resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, s3MaxErrorBodyBytes))
+	if key == "" {
+		return fmt.Errorf("%w: %s returned HTTP %d: %s", ErrS3Request, op, resp.StatusCode, sanitizeS3Body(body))
+	}
 	return fmt.Errorf("%w: %s %s returned HTTP %d: %s", ErrS3Request, op, key, resp.StatusCode, sanitizeS3Body(body))
 }
 

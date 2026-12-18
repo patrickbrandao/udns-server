@@ -956,6 +956,7 @@ func (e *Engine) attachConn(pc *peerConn, hello *msgHello) (ok bool, rejectCode,
 	}
 	// Clear incompatible_version warning on successful compatible connection.
 	delete(p.warnings, WarningIncompatibleVersion)
+	delete(e.incompatAddrs, incompatPeerKey(pc.peerID))
 	if pc.dialedAddr != "" {
 		delete(e.incompatAddrs, pc.dialedAddr)
 	}
@@ -1212,6 +1213,7 @@ func (e *Engine) refreshServerList(ctx context.Context) error {
 			p.removed = true
 			removedAny = true
 			delete(p.warnings, WarningIncompatibleVersion)
+			delete(e.incompatAddrs, incompatPeerKey(id))
 			for _, a := range p.addresses {
 				delete(e.incompatAddrs, a)
 			}
@@ -1770,14 +1772,24 @@ func (e *Engine) recordDuplicateIdentity(peerID store.ServerID, detail string) {
 	)
 }
 
+func incompatPeerKey(id store.ServerID) string {
+	return "peer:" + id.String()
+}
+
 func (e *Engine) recordIncompatibleVersion(peerIDStr, peerName, remoteAddr, detail string) {
 	e.mu.Lock()
 	if id, err := store.ParseServerID(peerIDStr); err == nil && id != 0 && id != e.selfID {
-		p := e.ensurePeerLocked(id)
-		if peerName != "" {
-			p.name = peerName
+		if p, ok := e.peers[id]; ok {
+			if peerName != "" {
+				p.name = peerName
+			}
+			p.warnings[WarningIncompatibleVersion] = detail
+		} else {
+			// Unknown ServerID: do not create an unbounded e.peers entry; record under the
+			// bounded incompatAddrs map keyed by peer ID so a later compatible connection or
+			// server removal clears the warning deterministically even with ephemeral ports.
+			e.recordIncompatAddrLocked(incompatPeerKey(id), detail)
 		}
-		p.warnings[WarningIncompatibleVersion] = detail
 	} else if remoteAddr != "" {
 		e.recordIncompatAddrLocked(remoteAddr, detail)
 	}

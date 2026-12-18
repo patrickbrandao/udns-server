@@ -37,9 +37,15 @@ const (
 	errCodeSlowPeer            = "slow_peer"
 )
 
+const (
+	// maxAuthFrameSize caps pre-authentication wire frames read before group_secret
+	// verification so unauthenticated peers cannot trigger large heap allocations.
+	maxAuthFrameSize = 4096
+)
+
 var (
 	errFrameEmpty    = errors.New("empty wire frame")
-	errFrameTooLarge = errors.New("wire frame exceeds 4 MiB limit")
+	errFrameTooLarge = errors.New("wire frame exceeds size limit")
 	errFrameNotUTF8  = errors.New("wire frame is not valid UTF-8")
 )
 
@@ -135,8 +141,19 @@ func encodeFrame(msgType string, body any) ([]byte, error) {
 	return frame, nil
 }
 
-// readFrame reads and validates a single length-prefixed UTF-8 JSON envelope.
+// readFrame reads and validates a single length-prefixed UTF-8 JSON envelope
+// up to store.MaxWireMessageSize bytes.
 func readFrame(r io.Reader) (wireEnvelope, int, error) {
+	return readFrameMax(r, store.MaxWireMessageSize)
+}
+
+// readFrameMax reads and validates a single length-prefixed UTF-8 JSON envelope
+// whose payload size does not exceed maxSize bytes (further capped at store.MaxWireMessageSize).
+// The size bound is enforced before allocating the payload buffer.
+func readFrameMax(r io.Reader, maxSize uint32) (wireEnvelope, int, error) {
+	if maxSize > store.MaxWireMessageSize {
+		maxSize = store.MaxWireMessageSize
+	}
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return wireEnvelope{}, 0, err
@@ -145,8 +162,8 @@ func readFrame(r io.Reader) (wireEnvelope, int, error) {
 	if size == 0 {
 		return wireEnvelope{}, 0, errFrameEmpty
 	}
-	if size > store.MaxWireMessageSize {
-		return wireEnvelope{}, 0, fmt.Errorf("%w: %d bytes", errFrameTooLarge, size)
+	if size > maxSize {
+		return wireEnvelope{}, 0, fmt.Errorf("%w: %d bytes (limit %d)", errFrameTooLarge, size, maxSize)
 	}
 	buf := make([]byte, size)
 	if _, err := io.ReadFull(r, buf); err != nil {

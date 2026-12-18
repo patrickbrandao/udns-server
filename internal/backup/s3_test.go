@@ -672,3 +672,133 @@ func TestS3ListObjectsV2BodyAndObjectLimits(t *testing.T) {
 		}
 	})
 }
+
+type countingReadCloser struct {
+	r      io.Reader
+	n      int64
+	closed bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestS3ListObjectsV2ErrorStatusAndTruncatedWithoutToken(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Non-200 ListObjectsV2 response with a large error body (> s3MaxErrorBodyBytes) must be
+	// handled via s3StatusError (bounded to s3MaxErrorBodyBytes = 64 KiB) before any 16 MiB list read.
+	t.Run("non_200_large_body_capped_by_s3StatusError", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			prefix string
+		}{
+			{"empty_prefix_500", http.StatusInternalServerError, ""},
+			{"with_prefix_403", http.StatusForbidden, "prod/ns1/"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				largeErrPayload := bytes.Repeat([]byte("E"), s3MaxErrorBodyBytes*4) // 256 KiB
+				var bodyReader *countingReadCloser
+				httpClient := &http.Client{
+					Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						bodyReader = &countingReadCloser{r: bytes.NewReader(largeErrPayload)}
+						return &http.Response{
+							StatusCode: tc.status,
+							Body:       bodyReader,
+							Header:     make(http.Header),
+						}, nil
+					}),
+				}
+				client, err := NewS3Client(config.BackupS3{
+					Endpoint:  "http://s3.invalid",
+					Bucket:    "bkt",
+					AccessKey: config.NewSecret("ak"),
+					SecretKey: config.NewSecret("sk"),
+				}, "ns1", httpClient, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				objs, err := client.ListObjectsV2(ctx, tc.prefix)
+				if objs != nil {
+					t.Fatalf("expected nil objects on HTTP %d, got %v", tc.status, objs)
+				}
+				if !errors.Is(err, ErrS3Request) {
+					t.Fatalf("ListObjectsV2 HTTP %d err = %v, want ErrS3Request", tc.status, err)
+				}
+				if errors.Is(err, ErrPayloadTooLarge) {
+					t.Fatalf("ListObjectsV2 HTTP %d unexpectedly wrapped ErrPayloadTooLarge: %v", tc.status, err)
+				}
+				if bodyReader == nil || !bodyReader.closed {
+					t.Fatal("response body was not closed")
+				}
+				if bodyReader.n > s3MaxErrorBodyBytes {
+					t.Fatalf("non-200 ListObjectsV2 read %d bytes, want <= %d (s3MaxErrorBodyBytes)", bodyReader.n, s3MaxErrorBodyBytes)
+				}
+			})
+		}
+	})
+
+	// 2. IsTruncated=true with empty/missing NextContinuationToken must return an explicit error
+	// instead of silently returning a partial object list.
+	t.Run("truncated_without_next_continuation_token", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			xml  string
+		}{
+			{
+				name: "missing_token_element",
+				xml: `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+					`<IsTruncated>true</IsTruncated>` +
+					`<Contents><Key>ns1/a.udnsbak</Key><LastModified>2026-12-18T00:00:00Z</LastModified><Size>42</Size></Contents>` +
+					`</ListBucketResult>`,
+			},
+			{
+				name: "empty_token_element",
+				xml: `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` +
+					`<IsTruncated>true</IsTruncated>` +
+					`<NextContinuationToken></NextContinuationToken>` +
+					`<Contents><Key>ns1/a.udnsbak</Key><LastModified>2026-12-18T00:00:00Z</LastModified><Size>42</Size></Contents>` +
+					`</ListBucketResult>`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/xml")
+					_, _ = w.Write([]byte(tc.xml))
+				}))
+				defer srv.Close()
+
+				client, err := NewS3Client(config.BackupS3{
+					Endpoint:  srv.URL,
+					Bucket:    "bkt",
+					AccessKey: config.NewSecret("ak"),
+					SecretKey: config.NewSecret("sk"),
+				}, "ns1", nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				objs, err := client.ListObjectsV2(ctx, "ns1/")
+				if objs != nil {
+					t.Fatalf("expected nil objects for truncated response without token, got %+v", objs)
+				}
+				if !errors.Is(err, ErrS3Request) {
+					t.Fatalf("truncated-without-token err = %v, want ErrS3Request", err)
+				}
+			})
+		}
+	})
+}
