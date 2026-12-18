@@ -5,6 +5,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-18
+
+Post-F7 Audit Cycle (`D-0052`) Round 2 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps and 21/21 fuzz targets passed).
+
+### Fixed
+
+- **Multi-master sync & retention (`internal/sync/`, `internal/store/`, `cmd/udns-server/`):**
+  - Fixed intra-page and page-boundary sequence gap handling in `peerConn.pushNeeded` (`internal/sync/peer.go`),
+    triggering snapshot transfer on retention holes and stopping before out-of-order batches above `localHave`
+    without advancing `sentSeq` past the gap.
+  - Exposed `(*sync.Engine).PeerMissingPrivate()` and wired it to `store.RetentionOptions.ProtectedBatches` in
+    `cmd/udns-server/f4.go` so batches still requested by connected peers in `MissingPrivate` are never purged early.
+  - Hardened `versionConfirmedAll` in `internal/store/retention.go` to bound already-purged non-zone-history batches
+    against the next remaining batch sequence or `origin.highest` instead of assuming `oldestSeq - 1`.
+- **CLI audit logging & MCP parity (`cmd/udns-server/`, `internal/mcp/`):**
+  - Recorded `account.reset_password` in `audit_log` for both online (`udns.sock`) and offline
+    `udns-server admin reset-password` invocations (`specs/010:78-79`), without logging temporary passwords or hashes.
+  - Recorded `backup.create` in `audit_log` for both online and offline manual `udns-server backup create` invocations.
+  - Handled `dnssec.ErrZoneName` in MCP `notSignedText` (`internal/mcp/tools_ops.go`) matching the HTTP API message.
+  - Persisted expired switch deactivation in `checkSwitchExpiry` and replaced fixed sleep polling in `f4_test.go`.
+- **Test stability, E2E secret scanning & documentation (`internal/server/`, `cmd/udns-server/`, `test/views/`, `scripts/`, `docs/`, `deploy/`):**
+  - Eliminated UDP/TCP and metrics ephemeral port collision flakes in `internal/server/listen_test.go`
+    (`TestListenErrors`) and `cmd/udns-server/parts_test.go` (`TestServeOpenFailures`).
+  - Expanded `make views` secret scanning (`C-05`) across both `/data/logs` and `docker logs` of all suite containers
+    against all rotated passwords and secrets.
+  - Polished `docs/sync.md`, `docs/logs.md`, `docs/configuration.md`, `docs/docker.md`, `docs/mcp.md`, `docs/cli.md`,
+    `docs/development.md`, `docs/performance.md`, `README.md`, and `deploy/examples/` for `0.3.2`.
+
 ## [0.3.1] - 2026-12-18
 
 Post-F7 Audit Cycle (`D-0052`) Round 1 hardening and conformance release — verified end-to-end with idle-host
