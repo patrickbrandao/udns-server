@@ -436,6 +436,57 @@ func (e *Engine) PeerConfirmed() map[store.ServerID]map[store.ServerID]uint64 {
 	return out
 }
 
+// PeerMissingPrivate returns a deduplicated, sorted copy of all batch versions currently
+// requested in MissingPrivate by connected peers. Callers can pass these versions into
+// store.RetentionOptions.ProtectedBatches so local retention does not purge batches while
+// a connected peer is still waiting for their private parts (specs/008:81-85, specs/004:48).
+func (e *Engine) PeerMissingPrivate() []store.Version {
+	e.mu.RLock()
+	conns := make([]*peerConn, 0, len(e.peers))
+	for _, p := range e.peers {
+		if p != nil && p.conn != nil {
+			conns = append(conns, p.conn)
+		}
+	}
+	e.mu.RUnlock()
+
+	if len(conns) == 0 {
+		return nil
+	}
+
+	seen := make(map[store.Version]struct{})
+	for _, pc := range conns {
+		pc.mu.Lock()
+		if !pc.closed {
+			for _, v := range pc.peerMissing {
+				if !v.IsZero() {
+					seen[v] = struct{}{}
+				}
+			}
+		}
+		pc.mu.Unlock()
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+
+	out := make([]store.Version, 0, len(seen))
+	for v := range seen {
+		out = append(out, v)
+	}
+	slices.SortFunc(out, func(a, b store.Version) int {
+		switch {
+		case a.Less(b):
+			return -1
+		case b.Less(a):
+			return 1
+		default:
+			return 0
+		}
+	})
+	return out
+}
+
 // Stats returns a snapshot of synchronization counters and gauges for Prometheus metrics.
 func (e *Engine) Stats() Stats {
 	e.mu.Lock()
