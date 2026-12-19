@@ -5,6 +5,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-19
+
+Post-F7 Audit Cycle (`D-0052`) Round 8 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps and 21/21 fuzz targets passed, 7,375 fuzz corpus inputs; `make views` 11,184 QPS,
+99.96% <= 5 ms, cgroup memory.peak 43.3 MiB, 28 secrets / 0 leaks).
+
+### Fixed
+
+- **DNSSEC peer served-time tracking & data-layer hygiene (`internal/sync/`, `internal/store/`, `internal/log/`, `internal/geoip/`):**
+  - Paused and accumulated `Engine.Served` per-peer key durations across peer disconnects (`detachConn` and connection replacement in `attachConn`), ensuring offline/partitioned periods are never counted toward DNSSEC wait durations after reconnection (`specs/006`).
+  - Added `defer clear(master)` in `(*Store).useKey`, replaced string-matching in `isPreAuthFrameError` with sentinel `errFrameMissingType`, removed raw `%q` address echoing from `parseRemoteAddress` errors in `internal/log/syslog.go`, and validated `os.Stat(path).Mode().IsRegular()` before `os.Open` in `geoip.Open` to avoid blocking on FIFOs while preserving symlink atomic swaps.
+- **API, auth, metrics, OpenAPI & documentation polish (`cmd/udns-server/`, `internal/api/`, `internal/auth/`, `internal/mcp/`, `internal/metrics/`, `openapi.yaml`, `README.md`, `docs/`, `deploy/`):**
+  - Logged warnings on errors in `firstCopyDone` and `initLoggingSwitches` (keeping fail-closed startup switches), restricted `Connection: close` in `writeDoHError` to HTTP/1.1 requests (`ProtoMajor == 1`), enforced the Argon2id minimum memory bound (`memory >= 8 * threads`) in `parseVerifier`, added `"geoip_unavailable"` to `knownWarningCodes` in API and MCP, and generalized TLS certificate metric `HELP` descriptions for HTTPS/DoT.
+  - Corrected `README.md` DoT summary to `TLS 1.2+`, quoted `"about:blank"` in `openapi.yaml` for YAML 1.1 compatibility, recorded `v0.3.6` performance verification in `docs/performance.md`, and updated documentation and deploy examples to `0.3.7`.
+
 ## [0.3.6] - 2026-12-19
 
 Post-F7 Audit Cycle (`D-0052`) Round 6 hardening and conformance release — verified end-to-end with idle-host
