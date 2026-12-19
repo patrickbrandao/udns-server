@@ -5178,6 +5178,347 @@ func TestRetryDeferredBatchesPreservesActiveClockSkew(t *testing.T) {
 	}
 }
 
+func TestRetryDeferredBatchesTransientErrorRetainsAndApplies(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := newTestClock(t0)
+
+	stA, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stA.Close() })
+	stB, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stB.Close() })
+
+	zName := mustName(t, "deferred-transient.test.")
+	if _, err := stB.Commit(t.Context(), store.Edit{
+		Author: "alice",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(zName), Value: store.Value{Data: json.RawMessage(`{}`)}},
+			{Key: store.RRsetKey(zName, zName, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, "deferred-transient.test.", dns.TypeSOA, 3600, "ns1.deferred-transient.test. hostmaster.deferred-transient.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(zName, zName, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, "deferred-transient.test.", dns.TypeNS, 3600, "ns1.deferred-transient.test.")}},
+		},
+	}); err != nil {
+		t.Fatalf("commit zone on B: %v", err)
+	}
+	batches, err := stB.Batches(t.Context(), stB.ServerID(), 0, 10)
+	if err != nil || len(batches) == 0 {
+		t.Fatalf("read batches from B: err=%v len=%d", err, len(batches))
+	}
+	b := batches[0]
+	peerID := stB.ServerID()
+
+	var logBuf bytes.Buffer
+	logger, err := ulog.New(ulog.Options{
+		Server:  "srv-transient",
+		Service: []ulog.Destination{ulog.DestStdout},
+		Stdout:  &logBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logger.Shutdown(context.Background()) })
+
+	eng, err := New(Options{
+		Store:              stA,
+		Logger:             logger,
+		ServerName:         "srv-transient",
+		NewGroup:           true,
+		GroupSecret:        testSecretA,
+		ClockSkewThreshold: 10 * time.Second,
+		Now:                clk.now,
+		Running:            clk.run,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng.deferAheadBatch(peerID, b, store.ErrTooFarAhead)
+
+	transientErrs := []error{
+		fmt.Errorf("disk io: %w", store.ErrIO),
+		fmt.Errorf("disk full: %w", store.ErrFull),
+		fmt.Errorf("stopped: %w", store.ErrWritesStopped),
+		context.DeadlineExceeded,
+		context.Canceled,
+		store.ErrClosed,
+	}
+	for _, injected := range transientErrs {
+		eng.applyBatchFn = func(context.Context, store.Batch) (store.Result, error) {
+			return store.Result{}, injected
+		}
+		eng.retryDeferredBatches(t.Context())
+
+		eng.mu.RLock()
+		deferredCount := len(eng.deferred)
+		_, peerWarn := eng.peers[peerID].warnings[WarningClockSkew]
+		_, globalWarn := eng.globalWarnings[WarningClockSkew]
+		eng.mu.RUnlock()
+
+		if deferredCount != 1 {
+			t.Fatalf("after transient error %v: deferred count = %d, want 1 (must not drop)", injected, deferredCount)
+		}
+		if got := eng.Stats().InvalidBatches; got != 0 {
+			t.Fatalf("after transient error %v: invalidBatches = %d, want 0", injected, got)
+		}
+		if !peerWarn || !globalWarn {
+			t.Fatalf("after transient error %v: WarningClockSkew lost (peer=%v global=%v)", injected, peerWarn, globalWarn)
+		}
+		if _, err := stA.Item(t.Context(), store.ZoneKey(zName)); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("after transient error %v: zone unexpectedly applied (err=%v)", injected, err)
+		}
+	}
+
+	// Once the transient error clears, the next retry applies the deferred batch cleanly.
+	eng.applyBatchFn = nil
+	eng.retryDeferredBatches(t.Context())
+
+	eng.mu.RLock()
+	deferredLeft := len(eng.deferred)
+	_, peerWarn := eng.peers[peerID].warnings[WarningClockSkew]
+	_, globalWarn := eng.globalWarnings[WarningClockSkew]
+	eng.mu.RUnlock()
+
+	if deferredLeft != 0 {
+		t.Fatalf("deferred left after recovery = %d, want 0", deferredLeft)
+	}
+	if got := eng.Stats().InvalidBatches; got != 0 {
+		t.Fatalf("invalidBatches after recovery = %d, want 0", got)
+	}
+	if got := eng.Stats().BatchesReceived; got != 1 {
+		t.Fatalf("batchesReceived after recovery = %d, want 1", got)
+	}
+	if peerWarn || globalWarn {
+		t.Fatalf("WarningClockSkew still set after recovery (peer=%v global=%v)", peerWarn, globalWarn)
+	}
+	if _, err := stA.Item(t.Context(), store.ZoneKey(zName)); err != nil {
+		t.Fatalf("expected deferred zone to be applied after recovery, got err=%v", err)
+	}
+	if err := logger.Shutdown(t.Context()); err != nil {
+		t.Fatalf("logger shutdown: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "transient error retrying deferred batch") {
+		t.Fatalf("expected descriptive warning log for transient deferred batch error, got: %s", logBuf.String())
+	}
+}
+
+func TestRetryDeferredBatchesDefinitiveErrorsDropWarnAndCloseConn(t *testing.T) {
+	cases := []struct {
+		name              string
+		applyErr          error
+		wantDupWarn       bool
+		wantInvalidOrigin bool
+	}{
+		{
+			name:        "ErrDuplicateServerID",
+			applyErr:    fmt.Errorf("batch 9: %w", store.ErrDuplicateServerID),
+			wantDupWarn: true,
+		},
+		{
+			name:        "ErrSequence",
+			applyErr:    fmt.Errorf("batch 9: %w", store.ErrSequence),
+			wantDupWarn: true,
+		},
+		{
+			name:              "InvalidError",
+			applyErr:          &store.InvalidError{Items: []*store.ItemError{{Index: 0, Err: errors.New("bad item")}}},
+			wantInvalidOrigin: true,
+		},
+		{
+			name:              "GenericDefinitiveError",
+			applyErr:          errors.New("unexpected permanent apply failure"),
+			wantInvalidOrigin: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var blockDial atomic.Bool
+			dialFn := func(ctx context.Context, network, address string) (net.Conn, error) {
+				if blockDial.Load() {
+					return nil, errors.New("dial paused for definitive deferred error test")
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, network, address)
+			}
+
+			n1 := startTestNode(t, nodeConfig{
+				name:          "n1",
+				newGroup:      true,
+				dialContext:   dialFn,
+				deferredRetry: time.Hour,
+			})
+			n2 := startTestNode(t, nodeConfig{
+				name:          "n2",
+				peers:         []string{n1.engine.Addr()},
+				dialContext:   dialFn,
+				deferredRetry: time.Hour,
+			})
+			waitAllSynchronized(t, 6*time.Second, n1, n2)
+
+			peerID := n2.store.ServerID()
+			n1.engine.mu.RLock()
+			p := n1.engine.peers[peerID]
+			var activeConn *peerConn
+			if p != nil {
+				activeConn = p.conn
+			}
+			n1.engine.mu.RUnlock()
+			if activeConn == nil {
+				t.Fatal("expected active peer connection between n1 and n2")
+			}
+
+			// Pause background redial so closing the peer connection stays observable.
+			blockDial.Store(true)
+
+			prevInvalid := n1.engine.Stats().InvalidBatches
+			prevDup := n1.engine.Stats().DuplicateIdentities
+
+			badBatch := store.Batch{Origin: peerID, Seq: 777}
+			n1.engine.deferAheadBatch(peerID, badBatch, store.ErrTooFarAhead)
+			n1.engine.applyBatchFn = func(context.Context, store.Batch) (store.Result, error) {
+				return store.Result{}, tc.applyErr
+			}
+
+			n1.engine.retryDeferredBatches(t.Context())
+			n1.engine.applyBatchFn = nil
+
+			n1.engine.mu.RLock()
+			deferredLeft := len(n1.engine.deferred)
+			_, hasPeerDupWarn := n1.engine.peers[peerID].warnings[WarningDuplicateIdentity]
+			_, hasInvalidOrigin := n1.engine.invalidOrigins[badBatch.Origin]
+			n1.engine.mu.RUnlock()
+
+			if deferredLeft != 0 {
+				t.Fatalf("deferred left = %d, want 0 (definitive error must drop batch)", deferredLeft)
+			}
+			if got := n1.engine.Stats().InvalidBatches; got != prevInvalid+1 {
+				t.Fatalf("invalidBatches = %d, want %d (+1)", got, prevInvalid+1)
+			}
+			if tc.wantDupWarn {
+				if got := n1.engine.Stats().DuplicateIdentities; got != prevDup+1 {
+					t.Fatalf("duplicateIdentities = %d, want %d (+1)", got, prevDup+1)
+				}
+				if !hasPeerDupWarn || !hasWarningCode(n1.engine.Status().Warnings, WarningDuplicateIdentity) {
+					t.Fatalf("expected WarningDuplicateIdentity on peer (%v) and global status (%+v)",
+						hasPeerDupWarn, n1.engine.Status().Warnings)
+				}
+			}
+			if tc.wantInvalidOrigin && !hasInvalidOrigin {
+				t.Fatalf("expected invalidOrigins[%s] recorded for %s", badBatch.Origin, tc.name)
+			}
+			if activeConn.ctx.Err() == nil {
+				t.Fatalf("expected active peer connection to be closed on definitive error %s", tc.name)
+			}
+			waitFor(t, 3*time.Second, "closed peer connection detached", func() bool {
+				n1.engine.mu.RLock()
+				defer n1.engine.mu.RUnlock()
+				return n1.engine.peers[peerID] == nil || n1.engine.peers[peerID].conn == nil
+			})
+		})
+	}
+}
+
+func TestIsPeerRemovedTransientStoreErrorFailSafe(t *testing.T) {
+	st, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.InitGroup(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkFirstCopyDone(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := New(Options{
+		Store:       st,
+		ServerName:  "srv-removed-check",
+		NewGroup:    true,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerID := store.ServerID(0xabcdef0123456789)
+	eng.mu.Lock()
+	eng.localHave[peerID] = 5 // peer previously produced batches (hadBatches == true)
+	p := eng.ensurePeerLocked(peerID)
+	p.registered = false
+	p.removed = false
+	eng.mu.Unlock()
+
+	// Transient store.Item errors must fail-safe: return false and never flip removed/registered.
+	for _, transientErr := range []error{
+		fmt.Errorf("read failed: %w", store.ErrIO),
+		context.DeadlineExceeded,
+		context.Canceled,
+		store.ErrClosed,
+	} {
+		var calls int
+		eng.storeItemFn = func(context.Context, store.Key) (store.Item, error) {
+			calls++
+			return store.Item{}, transientErr
+		}
+		if eng.isPeerRemoved(t.Context(), peerID, false) {
+			t.Fatalf("isPeerRemoved returned true on transient store error %v, want false", transientErr)
+		}
+		if calls != 1 {
+			t.Fatalf("expected storeItemFn called once for %v, got %d", transientErr, calls)
+		}
+		eng.mu.RLock()
+		gotRemoved := eng.peers[peerID].removed
+		gotRegistered := eng.peers[peerID].registered
+		eng.mu.RUnlock()
+		if gotRemoved || gotRegistered {
+			t.Fatalf("after transient error %v: peer flags mutated (removed=%v registered=%v), want (false, false)",
+				transientErr, gotRemoved, gotRegistered)
+		}
+	}
+
+	// Same fail-safe check when no peerRecord exists in e.peers yet: must not create a removed record.
+	unknownPeerID := store.ServerID(0x1122334455667788)
+	eng.mu.Lock()
+	eng.localHave[unknownPeerID] = 3
+	eng.mu.Unlock()
+	var unknownCalls int
+	eng.storeItemFn = func(context.Context, store.Key) (store.Item, error) {
+		unknownCalls++
+		return store.Item{}, store.ErrIO
+	}
+	if eng.isPeerRemoved(t.Context(), unknownPeerID, false) {
+		t.Fatal("isPeerRemoved returned true for unknownPeerID on ErrIO, want false")
+	}
+	if unknownCalls != 1 {
+		t.Fatalf("expected storeItemFn called once for unknownPeerID, got %d", unknownCalls)
+	}
+	eng.mu.RLock()
+	_, created := eng.peers[unknownPeerID]
+	eng.mu.RUnlock()
+	if created {
+		t.Fatal("isPeerRemoved created e.peers entry on transient ErrIO")
+	}
+
+	// Real store.ErrNotFound (with hadBatches == true and !peerWaiting) still marks the peer removed.
+	eng.storeItemFn = nil
+	if !eng.isPeerRemoved(t.Context(), peerID, false) {
+		t.Fatal("isPeerRemoved returned false on real store.ErrNotFound with prior batches, want true")
+	}
+	eng.mu.RLock()
+	gotRemoved := eng.peers[peerID].removed
+	gotRegistered := eng.peers[peerID].registered
+	eng.mu.RUnlock()
+	if !gotRemoved || gotRegistered {
+		t.Fatalf("after real ErrNotFound: removed=%v registered=%v, want (true, false)", gotRemoved, gotRegistered)
+	}
+}
+
 func copyDir(t *testing.T, src, dst string) {
 	t.Helper()
 	entries, err := os.ReadDir(src)

@@ -108,8 +108,9 @@ func (l *Logger) LogDebugAPI(r DebugAPIRecord) {
 }
 
 var (
-	bearerPattern = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`)
-	pemPattern    = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	bearerPattern    = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`)
+	pemPattern       = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	udnsTokenPattern = regexp.MustCompile(`\budns_[A-Za-z0-9]{8,}_[A-Za-z0-9]{16,}\b`)
 )
 
 // SanitizeDebugHeaders formats HTTP headers for debug logs, redacting any header whose name
@@ -142,8 +143,8 @@ func SanitizeDebugHeaders(headers map[string]string) string {
 // SanitizeDebugBody returns a debug-safe representation of an API body.
 // When sensitive is true, it always returns "[redacted]".
 // For JSON bodies, every object property whose key names a secret (via isSecretKey) is
-// recursively replaced with "[redacted]". For non-JSON bodies, bearer/basic tokens and PEM
-// private keys are redacted.
+// recursively replaced with "[redacted]". For non-JSON bodies and string values, bearer/basic
+// tokens, udns_ API tokens, and PEM private keys are redacted.
 func SanitizeDebugBody(body []byte, sensitive bool) string {
 	if sensitive {
 		return redacted
@@ -194,5 +195,6 @@ func sanitizeJSONValue(v any) any {
 func sanitizePlainText(s string) string {
 	s = pemPattern.ReplaceAllString(s, redacted)
 	s = bearerPattern.ReplaceAllString(s, "$1 "+redacted)
+	s = udnsTokenPattern.ReplaceAllString(s, "udns_"+redacted)
 	return s
 }

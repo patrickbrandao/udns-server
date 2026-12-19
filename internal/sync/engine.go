@@ -292,6 +292,8 @@ type Engine struct {
 	marshalBatchFn     func(store.Batch) ([]byte, error)
 	marshalSnapshotFn  func(store.SnapshotChunk) ([]byte, error)
 	encodeFrameFn      func(string, any) ([]byte, error)
+	applyBatchFn       func(context.Context, store.Batch) (store.Result, error)
+	storeItemFn        func(context.Context, store.Key) (store.Item, error)
 }
 
 type dialHandle struct {
@@ -1557,7 +1559,13 @@ func (e *Engine) isPeerRemoved(ctx context.Context, peerID store.ServerID, peerW
 	hadBatches := e.localHave[peerID] > 0
 	e.mu.RUnlock()
 
-	if _, err := e.store.Item(ctx, store.Key{Kind: store.KindServer, ID: peerID.String()}); err == nil {
+	if _, err := e.readStoreItem(ctx, store.Key{Kind: store.KindServer, ID: peerID.String()}); err == nil {
+		return false
+	} else if !errors.Is(err, store.ErrNotFound) {
+		e.logWarn("failed to check peer registration in store; treating peer as not removed",
+			ulog.String("peer_id", peerID.String()),
+			ulog.Err(err),
+		)
 		return false
 	}
 	if e.wasDeletedInHistory(ctx, peerID) || (!peerWaiting && hadBatches) {
@@ -1903,6 +1911,14 @@ func (e *Engine) deferredLoop(ctx context.Context) {
 	}
 }
 
+func isTransientDeferredApplyError(err error) bool {
+	return errors.Is(err, store.ErrFull) ||
+		errors.Is(err, store.ErrIO) ||
+		errors.Is(err, store.ErrWritesStopped) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled)
+}
+
 func (e *Engine) retryDeferredBatches(ctx context.Context) {
 	e.mu.RLock()
 	if len(e.deferred) == 0 {
@@ -1922,14 +1938,29 @@ func (e *Engine) retryDeferredBatches(ctx context.Context) {
 	anyApplied := false
 	for _, d := range pending {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		res, err := e.store.Apply(ctx, d.batch)
+		res, err := e.applyDeferredBatch(ctx, d.batch)
 		if errors.Is(err, store.ErrTooFarAhead) {
 			continue
 		}
+		if ctx.Err() != nil || errors.Is(err, store.ErrClosed) {
+			break
+		}
+		if err != nil && isTransientDeferredApplyError(err) {
+			e.logWarn("transient error retrying deferred batch; keeping for retry",
+				ulog.String("peer_id", d.peerID.String()),
+				ulog.String("origin", d.batch.Origin.String()),
+				ulog.Uint64("seq", d.batch.Seq),
+				ulog.Err(err),
+			)
+			continue
+		}
+
 		e.mu.Lock()
-		delete(e.deferred, sentBatchKey{origin: d.batch.Origin, seq: d.batch.Seq})
+		key := sentBatchKey{origin: d.batch.Origin, seq: d.batch.Seq}
+		_, existed := e.deferred[key]
+		delete(e.deferred, key)
 		hasMoreForPeer := false
 		for _, rem := range e.deferred {
 			if rem.peerID == d.peerID {
@@ -1937,8 +1968,9 @@ func (e *Engine) retryDeferredBatches(ctx context.Context) {
 				break
 			}
 		}
-		if !hasMoreForPeer {
-			if p := e.peers[d.peerID]; p != nil {
+		var peerConnToClose *peerConn
+		if p := e.peers[d.peerID]; p != nil {
+			if !hasMoreForPeer {
 				if p.clockSkewed {
 					if p.clockSkewDetail != "" {
 						p.warnings[WarningClockSkew] = p.clockSkewDetail
@@ -1947,23 +1979,80 @@ func (e *Engine) retryDeferredBatches(ctx context.Context) {
 					delete(p.warnings, WarningClockSkew)
 				}
 			}
+			if err != nil {
+				peerConnToClose = p.conn
+			}
 		}
 		if len(e.deferred) == 0 {
 			delete(e.globalWarnings, WarningClockSkew)
 		}
 		e.mu.Unlock()
+		if !existed {
+			continue
+		}
+
 		if err == nil {
 			anyApplied = true
 			if !res.Known || len(res.Changed) > 0 {
 				e.batchesReceived.Add(1)
 			}
 			e.observeApplyResult(d.peerID, d.batch, res)
+			continue
 		}
+		e.handleDeferredApplyError(d, err, peerConnToClose)
 	}
-	if anyApplied {
+	if anyApplied && ctx.Err() == nil {
 		e.refreshAfterApply(ctx, true)
 		e.broadcastHave(ctx)
 		e.notifyAllPeers()
+	}
+}
+
+func (e *Engine) handleDeferredApplyError(d deferredBatch, err error, conn *peerConn) {
+	e.invalidBatches.Add(1)
+	switch {
+	case errors.Is(err, store.ErrDuplicateServerID) || errors.Is(err, store.ErrIdentity):
+		e.recordDuplicateIdentity(d.peerID,
+			fmt.Sprintf("received deferred batch %d carrying this server's identity (%s)", d.batch.Seq, d.batch.Origin))
+		if conn != nil {
+			conn.closeWithError(errCodeDuplicateIdentity, "duplicate server identity detected")
+		}
+
+	case errors.Is(err, store.ErrSequence):
+		e.recordDuplicateIdentity(d.peerID,
+			fmt.Sprintf("conflicting deferred batch sequence %d for origin %s (duplicate identity or restored old copy)", d.batch.Seq, d.batch.Origin))
+		e.logWarn("conflicting deferred batch sequence from sync peer; dropping batch",
+			ulog.String("peer_id", d.peerID.String()),
+			ulog.String("origin", d.batch.Origin.String()),
+			ulog.Uint64("seq", d.batch.Seq),
+			ulog.Err(err),
+		)
+		if conn != nil {
+			conn.closeWithError(errCodeDuplicateIdentity, "conflicting batch sequence detected")
+		}
+
+	default:
+		var invalidErr *store.InvalidError
+		if errors.As(err, &invalidErr) {
+			e.recordInvalidBatch(d.batch.Origin, d.batch.Seq, invalidErr)
+			e.logWarn("invalid deferred batch from sync peer; origin summary halted at gap",
+				ulog.String("peer_id", d.peerID.String()),
+				ulog.String("origin", d.batch.Origin.String()),
+				ulog.Uint64("seq", d.batch.Seq),
+				ulog.Err(err),
+			)
+		} else {
+			e.recordInvalidBatch(d.batch.Origin, d.batch.Seq, err)
+			e.logWarn("failed to apply deferred batch from sync peer; dropping batch",
+				ulog.String("peer_id", d.peerID.String()),
+				ulog.String("origin", d.batch.Origin.String()),
+				ulog.Uint64("seq", d.batch.Seq),
+				ulog.Err(err),
+			)
+		}
+		if conn != nil {
+			conn.close()
+		}
 	}
 }
 
@@ -2458,6 +2547,20 @@ func (e *Engine) encodeWireFrame(msgType string, body any) ([]byte, error) {
 		return e.encodeFrameFn(msgType, body)
 	}
 	return encodeFrame(msgType, body)
+}
+
+func (e *Engine) applyDeferredBatch(ctx context.Context, b store.Batch) (store.Result, error) {
+	if e.applyBatchFn != nil {
+		return e.applyBatchFn(ctx, b)
+	}
+	return e.store.Apply(ctx, b)
+}
+
+func (e *Engine) readStoreItem(ctx context.Context, k store.Key) (store.Item, error) {
+	if e.storeItemFn != nil {
+		return e.storeItemFn(ctx, k)
+	}
+	return e.store.Item(ctx, k)
 }
 
 func (e *Engine) logInfo(msg string, fields ...ulog.Field) {

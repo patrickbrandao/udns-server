@@ -619,3 +619,54 @@ func TestLoggerReadQueriesContext(t *testing.T) {
 		t.Fatalf("expired l.ReadQueriesContext err = %v, want context.DeadlineExceeded", err)
 	}
 }
+
+func TestSanitizePlainTextRedactsUDNSTokens(t *testing.T) {
+	// Build a realistic udns_<16hex>_<64hex> API token dynamically.
+	tok1 := "udns_" + strings.Repeat("a1", 8) + "_" + strings.Repeat("0123456789abcdef", 4)
+	tok2 := "udns_" + strings.Repeat("9f", 8) + "_" + strings.Repeat("fedcba9876543210", 4)
+
+	// 1. Plain-text body redacts udns_ tokens while preserving surrounding text.
+	plainIn := "sent token=" + tok1 + " and backup=" + tok2 + " ok"
+	plainOut := SanitizeDebugBody([]byte(plainIn), false)
+	wantPlain := "sent token=udns_[redacted] and backup=udns_[redacted] ok"
+	if plainOut != wantPlain {
+		t.Fatalf("SanitizeDebugBody(plain) = %q, want %q", plainOut, wantPlain)
+	}
+	if strings.Contains(plainOut, tok1) || strings.Contains(plainOut, tok2) {
+		t.Fatalf("raw udns_ token leaked in plain-text debug body: %q", plainOut)
+	}
+
+	// 2. Non-sensitive JSON string fields redact embedded udns_ tokens without corrupting normal fields.
+	jsonIn := `{"message":"accidentally pasted ` + tok1 + ` here","zone":"example.com"}`
+	jsonOut := SanitizeDebugBody([]byte(jsonIn), false)
+	if strings.Contains(jsonOut, tok1) {
+		t.Fatalf("raw udns_ token leaked in JSON debug body: %q", jsonOut)
+	}
+	if !strings.Contains(jsonOut, "accidentally pasted udns_[redacted] here") || !strings.Contains(jsonOut, `"zone":"example.com"`) {
+		t.Fatalf("unexpected JSON debug body after redaction: %q", jsonOut)
+	}
+
+	// 3. Non-secret HTTP headers redact inline udns_ tokens.
+	hdrOut := SanitizeDebugHeaders(map[string]string{
+		"X-Trace": "ref=" + tok1,
+		"Accept":  "application/json",
+	})
+	if strings.Contains(hdrOut, tok1) || !strings.Contains(hdrOut, "ref=udns_[redacted]") || !strings.Contains(hdrOut, "application/json") {
+		t.Fatalf("unexpected SanitizeDebugHeaders output: %q", hdrOut)
+	}
+
+	// 4. Normal strings and snake_case udns_ identifiers remain untouched.
+	normalInputs := []string{
+		"hello world 192.0.2.1 example.com",
+		"udns_admin_password_path=/etc/udns/pass",
+		"udns_master_key_path=/var/lib/udns/key",
+		"udns_short",
+		"udns_something_very_long_identifier_name",
+		"udns_1234_5678",
+	}
+	for _, in := range normalInputs {
+		if got := sanitizePlainText(in); got != in {
+			t.Errorf("sanitizePlainText(%q) = %q, want unchanged", in, got)
+		}
+	}
+}
