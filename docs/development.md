@@ -77,6 +77,7 @@ reads the `Makefile`, which takes their standard output for itself. To keep it i
 | `web-types` | `npm run typecheck` (tsc) |
 | `web-build` | `npm run build`, output in `web/dist/`, embedded by the Go package `web` |
 | `web-budget` | `TestFirstLoadBudget` must run and pass: at most 500 KB compressed on the first access (specs/011, RNF-01). A skipped test fails the step |
+| `licenses` | third-party licenses and notices of every Go package, embedded file, and npm module that enters the `linux/amd64` and `linux/arm64` binaries: every component must use an accepted Apache-2.0-compatible license and match `cmd/udns-server/licenses/linux_amd64.txt` and `cmd/udns-server/licenses/linux_arm64.txt`. See [scripts/licenses/README.md](../scripts/licenses/README.md) |
 | `compile` | `go build ./...` and `go vet ./...` for Linux amd64 and arm64: every package compiles, including those that no `main` imports, and so do the tests |
 | `lint` | golangci-lint, configured in `.golangci.yml`, three times: for this machine, for Linux amd64 and for Linux arm64. A file built only on Linux (`*_linux.go`, `//go:build linux`) is linted too. Runs with `--allow-parallel-runners`, so another worktree linting at the same time does not fail the step |
 | `test` | `go test -race -shuffle=on -count=1` on every package, with a coverage profile, on this machine and, at the same time, on Linux in a container. Fails as `[test]` (this machine) or `[test-linux]`, also when a test skips without an entry for that run in `scripts/test-skips.txt` and when a package with test files runs no test. A test that never ends is stopped after 30 minutes (`test_timeout` in `scripts/check-tests.sh`), and the output has its name and where it waits: the limit of Go, 10 minutes for each package, was too close on a machine that runs several checks. A package that takes longer than 5 minutes (`test_slow`) is named in a warning, and nothing fails: if it takes as long with nothing else running, its tests grew. See below |
@@ -858,15 +859,15 @@ takes precedence. `make dev-down` removes the containers and the network and kee
 
 ## Artifacts of a version
 
-Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.3.9` writes to `dist/` (ignored by Git):
+Each phase ends with a version 0.x.y (D-0050). `make dist VERSION=0.3.10` writes to `dist/` (ignored by Git):
 
-- `udns-server_0.3.9_linux_amd64` and `udns-server_0.3.9_linux_arm64`, static (`CGO_ENABLED=0`), built with
+- `udns-server_0.3.10_linux_amd64` and `udns-server_0.3.10_linux_arm64`, static (`CGO_ENABLED=0`), built with
   `-trimpath -buildvcs=false`, the Go toolchain of `go.mod` and
   `-ldflags "-s -w -buildid= -X main.version=... -X main.commit=... -X main.date=..."`, the date being the commit date
   in UTC ([command line](cli.md));
 - `SHA256SUMS`, checked with `sha256sum -c SHA256SUMS`.
 
-`make image VERSION=0.3.9` builds `ghcr.io/patrickbrandao/udns-server:0.3.9` for Linux amd64 and arm64 with the same
+`make image VERSION=0.3.10` builds `ghcr.io/patrickbrandao/udns-server:0.3.10` for Linux amd64 and arm64 with the same
 version, commit and date, and loads it into the local image store. `IMAGE` changes the name and `IMAGE_PLATFORMS` the
 platforms (`linux/amd64`, `linux/arm64` or both; a multi-platform load needs the containerd image store of Docker,
 otherwise set one platform). It ends with the SHA-256 of the binary of each platform, read back from the image that was
@@ -970,8 +971,8 @@ Both refuse a version outside `0.x.y`, a working tree with uncommitted changes o
 is not in `origin/main` (as last fetched: run `git fetch origin` first): a version is built only from a commit already
 sent to `main`, which the pre-push hook checked. For a local rehearsal, `RELEASE_REHEARSAL=1` builds any commit and
 the output says `REHEARSAL` (any other value is refused); such artifacts are never published and cannot be taken for a
-version: they carry the version `0.3.9-rehearsal`, in the binary (`udns-server version`) and in their names
-(`udns-server_0.3.9-rehearsal_linux_amd64`, the image `...:0.3.9-rehearsal`), and `make dist` writes them to
+version: they carry the version `0.3.10-rehearsal`, in the binary (`udns-server version`) and in their names
+(`udns-server_0.3.10-rehearsal_linux_amd64`, the image `...:0.3.10-rehearsal`), and `make dist` writes them to
 `dist/rehearsal/`, leaving the artifacts of a version in `dist/` as they were. When `HEAD` has no tag
 `v<version>`, both warn and go on. They build from a clean copy of `HEAD`, so ignored files of the working tree never
 take part. The web interface is built from that copy, with `web/package-lock.json`, and goes inside the binaries: a
@@ -981,8 +982,8 @@ the repository, however it is written, must be one that Git ignores, as `dist/` 
 Nothing is published and the image name is never looked up in a registry (only the pinned base images of the
 `Dockerfile` may be downloaded): the tag, the release and the push of the image are separate steps.
 To look at the image of `make image`, use only commands that read the local image store, such as
-`docker image inspect ghcr.io/patrickbrandao/udns-server:0.3.9` or
-`docker run --rm --pull=never ghcr.io/patrickbrandao/udns-server:0.3.9 version`. `docker buildx imagetools inspect`,
+`docker image inspect ghcr.io/patrickbrandao/udns-server:0.3.10` or
+`docker run --rm --pull=never ghcr.io/patrickbrandao/udns-server:0.3.10 version`. `docker buildx imagetools inspect`,
 `docker pull` and a `docker run` without `--pull=never` look the name up in the registry.
 
 ## End-to-end role matrix and load
