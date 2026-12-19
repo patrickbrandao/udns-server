@@ -1,8 +1,8 @@
 # 234 — Auditoria R5 (api): `ReadQueriesContext`, caminho exato `/mcp`, `503` DoH `Connection: close`, backoff TSIG, `acme_only` em batch e docs `0.3.5`
 
 - **Papel:** `api`
-- **Status:** `aberta`
-- **Depende de:** `232`
+- **Status:** `em andamento`
+- **Depende de:** `232` (concluída em `9d2875c`)
 - **Arquivos:**
   - `internal/api/api.go`
   - `internal/api/logs.go`
