@@ -30,7 +30,7 @@ RUN go mod download && go mod verify
 # resolv.conf and hosts into /etc at run time, so the service user must be able to traverse it.
 # A COPY --chmod would apply the file mode to the folders it creates as well.
 # /.udns-server-image tells the binary, which is the one of a host installation, to use the
-# defaults of the image: /data/config.yaml, /data, ports 2053, 2080 and 2443. Its path and its
+# defaults of the image: /data/config.yaml, /data, ports 2053, 2853, 2080 and 2443. Its path and its
 # text are the ones of cmd/udns-server/profile.go.
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS rootfs
 RUN echo container >/tmp/.udns-server-image && install -d -m 0755 /rootfs/etc /rootfs/etc/ssl /rootfs/etc/ssl/certs \

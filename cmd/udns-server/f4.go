@@ -307,13 +307,11 @@ func (s *server) onSwitchChange(name store.SwitchName, st store.SwitchState) {
 	}
 }
 
-// checkSwitchExpiry disables global query_log or debug in the DNS responder as soon as their
-// persisted deadline passes (specs/014:97). If persisting the disabled state fails transiently,
-// the retry flag is kept so the next tick retries without losing the persistent shutdown.
+// checkSwitchExpiry disables global query_log or debug as soon as their persisted deadline passes
+// (specs/014:97), updating the DNS responder when active, notifying the API switch cache, and
+// persisting enabled=false in SQLite. If persisting the disabled state fails transiently, the
+// retry flag is kept so the next tick retries without losing the persistent shutdown.
 func (s *server) checkSwitchExpiry(ctx context.Context) {
-	if s.responder == nil {
-		return
-	}
 	type expiredSwitch struct {
 		name    store.SwitchName
 		version uint64
@@ -340,7 +338,7 @@ func (s *server) checkSwitchExpiry(ctx context.Context) {
 		s.debugRetryDisable = false
 		expired = append(expired, expiredSwitch{name: store.SwitchDebug, version: s.debugVersion})
 	}
-	if responderChanged {
+	if responderChanged && s.responder != nil {
 		s.applyResponderLoggingLocked()
 	}
 	apiSrv := s.api

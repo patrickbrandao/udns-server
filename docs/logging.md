@@ -17,7 +17,7 @@ Every record has these fields, followed by fields of its own:
 | `server` | name of the server (`server.name`) |
 
 ```json
-{"time":"2026-12-11T12:00:00.123456Z","level":"info","type":"service","msg":"started","server":"ns1","version":"0.3.7"}
+{"time":"2026-12-11T12:00:00.123456Z","level":"info","type":"service","msg":"started","server":"ns1","version":"0.3.8"}
 ```
 
 Service and API request durations are numbers of milliseconds, in fields ending in `_ms`; DNS query and debug request

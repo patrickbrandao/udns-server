@@ -2605,6 +2605,90 @@ func TestFirstCopyDoneLogsWarningsOnErrors(t *testing.T) {
 	}
 }
 
+// TestCheckSwitchExpiryWithoutResponder verifies that checkSwitchExpiry still persists
+// enabled=false in SQLite and notifies the API switch cache when no DNS responder is running
+// (s.responder == nil).
+func TestCheckSwitchExpiryWithoutResponder(t *testing.T) {
+	st, err := store.Open(t.Context(), t.TempDir())
+	must(t, err)
+	defer func() { _ = st.Close() }()
+
+	var debugBuf syncBuffer
+	logger, err := ulog.New(ulog.Options{
+		Debug:  []ulog.Destination{ulog.DestStdout},
+		Stdout: &debugBuf,
+	})
+	must(t, err)
+	defer func() { must(t, logger.Shutdown(context.Background())) }()
+
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	until := baseNow.Add(time.Minute)
+
+	qlCur, err := st.GetSwitch(t.Context(), store.SwitchQueryLog)
+	must(t, err)
+	qlEnabled, err := st.SetSwitch(t.Context(), store.SwitchQueryLog, qlCur.Version, true, &until)
+	must(t, err)
+
+	dbgCur, err := st.GetSwitch(t.Context(), store.SwitchDebug)
+	must(t, err)
+	dbgEnabled, err := st.SetSwitch(t.Context(), store.SwitchDebug, dbgCur.Version, true, &until)
+	must(t, err)
+
+	currentTime := baseNow
+	apiSrv := api.New(api.Options{Store: st, Logger: logger, Server: "ns1", Started: baseNow})
+	defer apiSrv.FlushAccess(context.Background())
+
+	s := &server{
+		sys:       &system{now: func() time.Time { return currentTime }},
+		db:        st,
+		api:       apiSrv,
+		responder: nil,
+	}
+	s.onSwitchChange(store.SwitchQueryLog, qlEnabled)
+	s.onSwitchChange(store.SwitchDebug, dbgEnabled)
+
+	apiDebugActive := func(tag string) bool {
+		t.Helper()
+		before := len(debugBuf.String())
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://ns1.test/api/v1/openapi.json", http.NoBody)
+		req.RemoteAddr = "127.0.0.1:40000"
+		req.TLS = &tls.ConnectionState{}
+		w := httptest.NewRecorder()
+		apiSrv.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/openapi.json (%s) = %d", tag, w.Code)
+		}
+		barrier := "no-responder-debug-barrier-" + tag
+		logger.Log(ulog.TypeDebug, ulog.LevelDebug, barrier)
+		waitFor(t, startTimeout, "debug logger barrier "+tag, func() bool {
+			return strings.Contains(debugBuf.String()[before:], barrier)
+		})
+		return strings.Contains(debugBuf.String()[before:], `"api request"`)
+	}
+
+	if !apiDebugActive("before-expiry") {
+		t.Fatal("expected apiSrv debug logging active before switch expiry")
+	}
+
+	// Advance clock past deadline and run checkSwitchExpiry with s.responder == nil.
+	currentTime = baseNow.Add(2 * time.Minute)
+	s.checkSwitchExpiry(t.Context())
+
+	qlAfter, err := st.GetSwitch(t.Context(), store.SwitchQueryLog)
+	must(t, err)
+	if qlAfter.Enabled || qlAfter.Until != nil {
+		t.Fatalf("SQLite query_log not persisted disabled without responder: %+v", qlAfter)
+	}
+	dbgAfter, err := st.GetSwitch(t.Context(), store.SwitchDebug)
+	must(t, err)
+	if dbgAfter.Enabled || dbgAfter.Until != nil {
+		t.Fatalf("SQLite debug not persisted disabled without responder: %+v", dbgAfter)
+	}
+	if apiDebugActive("after-expiry") {
+		t.Fatal("expected apiSrv debug logging disabled after checkSwitchExpiry without responder")
+	}
+}
+
 // Compile-time check that unused imports stay clean and types match.
 var _ = netip.Addr{}
 var _ = dns.TypeA

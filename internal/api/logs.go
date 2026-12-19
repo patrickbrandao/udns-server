@@ -734,7 +734,7 @@ func (a *API) runAccessWorker() {
 		err := st.RecordAccessBatch(ctx, batch)
 		cancel()
 		if err != nil && !errors.Is(err, store.ErrClosed) && logger != nil {
-			logger.Debug("failed to record access entry", ulog.Err(err))
+			logger.Warn("failed to record access entry", ulog.Err(err))
 		}
 
 		a.access.mu.Lock()
