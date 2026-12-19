@@ -2321,3 +2321,882 @@ func TestUpdateRefusedSecurityLogRateLimit(t *testing.T) {
 		}
 	})
 }
+
+func updateGateCounts(g *updateQueueGate) (total, sources int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.total, len(g.perSource)
+}
+
+func splitV4V6Addrs(t *testing.T, addrs []netip.AddrPort) (v4Addr, v6Addr netip.AddrPort) {
+	t.Helper()
+	for _, a := range addrs {
+		if a.Addr().Is4() {
+			v4Addr = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), a.Port())
+		} else {
+			v6Addr = netip.AddrPortFrom(netip.MustParseAddr("::1"), a.Port())
+		}
+	}
+	if !v4Addr.IsValid() || !v6Addr.IsValid() {
+		t.Fatalf("expected both IPv4 and IPv6 addresses on :0, got %v", addrs)
+	}
+	return v4Addr, v6Addr
+}
+
+type fakeUDPUpdatePacket struct {
+	msg  []byte
+	from netip.AddrPort
+}
+
+type fakeUDPUpdateReply struct {
+	msg  []byte
+	addr netip.AddrPort
+}
+
+type fakeUDPUpdateConn struct {
+	in  chan fakeUDPUpdatePacket
+	out chan fakeUDPUpdateReply
+}
+
+func (f *fakeUDPUpdateConn) ReadMsgUDPAddrPort(b, _ []byte) (n, oobn, flags int, addr netip.AddrPort, err error) {
+	pkt, ok := <-f.in
+	if !ok {
+		return 0, 0, 0, netip.AddrPort{}, context.Canceled
+	}
+	return copy(b, pkt.msg), 0, 0, pkt.from, nil
+}
+
+func (f *fakeUDPUpdateConn) WriteMsgUDPAddrPort(b, _ []byte, addr netip.AddrPort) (n, oobn int, err error) {
+	f.out <- fakeUDPUpdateReply{msg: bytes.Clone(b), addr: addr}
+	return len(b), 0, nil
+}
+
+func TestUpdateQueuePerSourceLimitAndZeroLeak(t *testing.T) {
+	if updateQueuePerSource != 8 {
+		t.Fatalf("updateQueuePerSource = %d, want 8", updateQueuePerSource)
+	}
+	if updateQueue != 64 {
+		t.Fatalf("updateQueue = %d, want 64", updateQueue)
+	}
+	if got := defaultTuning().updateQueuePerSource; got != 8 {
+		t.Fatalf("defaultTuning().updateQueuePerSource = %d, want 8", got)
+	}
+	if got := defaultTuning().updateQueue; got != 64 {
+		t.Fatalf("defaultTuning().updateQueue = %d, want 64", got)
+	}
+	if g := newUpdateQueueGate(0); g.maxPerSource != 8 {
+		t.Fatalf("newUpdateQueueGate(0).maxPerSource = %d, want 8", g.maxPerSource)
+	}
+
+	t.Run("zero tuning configures queue 64 global and 8 per source", func(t *testing.T) {
+		tunZero := testTuning()
+		tunZero.updateQueue = 0
+		tunZero.updateQueuePerSource = 0
+		l := startAt(t, Options{Address: "127.0.0.1:0"}, tunZero)
+		if cap(l.updates) != 64 || l.updateGate.maxPerSource != 8 {
+			t.Fatalf("zero-tuning queue limits = (global=%d, perSource=%d), want (64, 8)", cap(l.updates), l.updateGate.maxPerSource)
+		}
+	})
+
+	t.Run("gate enforces per-source 8 across IPv4 unmapped and IPv6 /56, idempotent release, and zero leak", func(t *testing.T) {
+		g := newUpdateQueueGate(0)
+
+		// 1. Single IPv4 source (including IPv4-mapped IPv6) saturates at 8; 9th is rejected while a 2nd source succeeds.
+		src1 := netip.MustParseAddr("192.0.2.1")
+		src1Mapped := netip.MustParseAddr("::ffff:192.0.2.1")
+		src2 := netip.MustParseAddr("192.0.2.2")
+		rels := make([]func(), 0, 8)
+		for i := range 8 {
+			addr := src1
+			if i >= 4 {
+				addr = src1Mapped
+			}
+			rel, ok := g.acquire(addr)
+			if !ok || rel == nil {
+				t.Fatalf("src1 acquire #%d failed, want ok", i+1)
+			}
+			rels = append(rels, rel)
+		}
+		if rel, ok := g.acquire(src1); ok || rel != nil {
+			t.Fatal("expected 9th acquire from src1 IPv4 to be rejected")
+		}
+		if rel, ok := g.acquire(src1Mapped); ok || rel != nil {
+			t.Fatal("expected 9th acquire from src1 IPv4-mapped IPv6 to be rejected")
+		}
+		relOther, ok := g.acquire(src2)
+		if !ok || relOther == nil {
+			t.Fatal("expected distinct source src2 to succeed while src1 is saturated at 8")
+		}
+		if total, sources := updateGateCounts(g); total != 9 || sources != 2 {
+			t.Fatalf("gate counts = (total=%d, sources=%d), want (9, 2)", total, sources)
+		}
+		// Double-release must be idempotent: calling rels[0] twice decrements total from 9 to 8, not 7.
+		rels[0]()
+		rels[0]()
+		if total, sources := updateGateCounts(g); total != 8 || sources != 2 {
+			t.Fatalf("after idempotent double-release: counts = (total=%d, sources=%d), want (8, 2)", total, sources)
+		}
+		relOther()
+		for _, rel := range rels[1:] {
+			rel()
+		}
+		if total, sources := updateGateCounts(g); total != 0 || sources != 0 {
+			t.Fatalf("after IPv4 release: counts = (total=%d, sources=%d), want (0, 0)", total, sources)
+		}
+
+		// 2. Two distinct IPv6 addresses in the same /56 share the 8-slot limit; a different /56 succeeds.
+		v6a := netip.MustParseAddr("2001:db8:1:aa01::1")
+		v6b := netip.MustParseAddr("2001:db8:1:aaff::2%eth0")
+		v6cSame56 := netip.MustParseAddr("2001:db8:1:aa55::9")
+		v6Other56 := netip.MustParseAddr("2001:db8:1:ab00::1")
+		rels = rels[:0]
+		for i := range 8 {
+			addr := v6a
+			if i >= 4 {
+				addr = v6b
+			}
+			rel, ok := g.acquire(addr)
+			if !ok || rel == nil {
+				t.Fatalf("IPv6 /56 acquire #%d failed, want ok", i+1)
+			}
+			rels = append(rels, rel)
+		}
+		if total, sources := updateGateCounts(g); total != 8 || sources != 1 {
+			t.Fatalf("same IPv6 /56 counts = (total=%d, sources=%d), want (8, 1)", total, sources)
+		}
+		if rel, ok := g.acquire(v6cSame56); ok || rel != nil {
+			t.Fatal("expected 9th acquire in same IPv6 /56 to be rejected")
+		}
+		relV6Other, ok := g.acquire(v6Other56)
+		if !ok || relV6Other == nil {
+			t.Fatal("expected distinct IPv6 /56 to succeed while first /56 is saturated at 8")
+		}
+		relV6Other()
+		for _, rel := range rels {
+			rel()
+		}
+		if total, sources := updateGateCounts(g); total != 0 || sources != 0 {
+			t.Fatalf("after IPv6 release: counts = (total=%d, sources=%d), want (0, 0)", total, sources)
+		}
+
+		// 3. Nil gate is safe and concurrent acquire/release with double-release leaks nothing.
+		var nilGate *updateQueueGate
+		if rel, ok := nilGate.acquire(src1); !ok || rel == nil {
+			t.Fatal("nil updateQueueGate should allow and return non-nil release")
+		} else {
+			rel()
+		}
+		var wg sync.WaitGroup
+		for worker := range 16 {
+			wg.Go(func() {
+				addr := netip.MustParseAddr(fmt.Sprintf("203.0.113.%d", (worker%4)+1))
+				for range 50 {
+					if rel, ok := g.acquire(addr); ok {
+						rel()
+						rel()
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if total, sources := updateGateCounts(g); total != 0 || sources != 0 {
+			t.Fatalf("after concurrent stress: counts = (total=%d, sources=%d), want (0, 0)", total, sources)
+		}
+	})
+
+	t.Run("single source saturating 8 slots rejects 9th while distinct source completes NOERROR", func(t *testing.T) {
+		now := time.Unix(1_800_000_000, 0).UTC()
+		cli, k := newTSIGClient(t, "cap.example", dns.TSIGHMACSHA256)
+		keys := &countingTSIGKeys{inner: newStaticKeys(TSIGKey{Key: k, Zone: name(t, "example"), Account: "admin"})}
+
+		blockSrc := netip.MustParseAddr("127.0.0.1")
+		started := make(chan struct{}, 16)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
+
+		var handlerCalls atomic.Int32
+		r := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: &logs{},
+			Keys:   keys,
+			Update: updateFunc(func(ctx context.Context, _ TSIGKey, _ *dns.Update) dns.RCode {
+				return dns.RCodeNoError
+			}),
+			Now: func() time.Time { return now },
+		})
+
+		tun := testTuning()
+		tun.updateWorkers = 9 // 8 workers hold src1's 8 slots while the 9th serves src2 concurrently
+		l := startAt(t, Options{
+			Address: ":0",
+			Handler: func(buf []byte, q Query) Reply {
+				handlerCalls.Add(1)
+				if isUpdateMessage(q.Message) && q.Source == blockSrc {
+					started <- struct{}{}
+					<-release
+				}
+				return r.Respond(buf, q)
+			},
+		}, tun)
+		if cap(l.updates) != 64 || l.updateGate.maxPerSource != 8 {
+			t.Fatalf("queue limits = (global=%d, perSource=%d), want (64, 8)", cap(l.updates), l.updateGate.maxPerSource)
+		}
+		v4Addr, v6Addr := splitV4V6Addrs(t, l.Addrs())
+
+		makeUpd := func(id uint16) ([]byte, []byte) {
+			raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, nil, nil, []dns.Record{
+				{Name: name(t, fmt.Sprintf("u%d.example", id)), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: mustParseData(t, dns.TypeTXT, `"v"`, "example")},
+			})
+			return cli.sign(t, raw, now.Add(time.Duration(id)*time.Second))
+		}
+
+		// Saturate all 8 per-source slots from 127.0.0.1 over TCP.
+		cV4 := dialAddr(t, v4Addr, "tcp")
+		wantMACs := make(map[uint16][]byte, 8)
+		for i := range 8 {
+			id := uint16(i + 1)
+			msg, mac := makeUpd(id)
+			wantMACs[id] = mac
+			cV4.send(msg)
+			<-started
+		}
+		eventually(t, "127.0.0.1 holds 8/8 per-source update slots", func() bool {
+			total, sources := updateGateCounts(l.updateGate)
+			return total == 8 && sources == 1
+		})
+		callsAt8 := handlerCalls.Load()
+		lookupsAt8 := keys.lookups.Load()
+
+		// 9th UPDATE from 127.0.0.1 over TCP and over UDP must receive immediate SERVFAIL without running Handler/TSIG.
+		u9TCP, _ := makeUpd(9)
+		cV4.send(u9TCP)
+		var m9 dns.Message
+		must(t, m9.Unpack(cV4.receive()))
+		if m9.Header.ID != 9 || m9.Header.RCode != dns.RCodeServFail {
+			t.Fatalf("9th TCP UPDATE from saturated source: id=%d rcode=%s, want id=9 SERVFAIL", m9.Header.ID, m9.Header.RCode)
+		}
+
+		u10UDP, _ := makeUpd(10)
+		udpV4 := dialAddr(t, v4Addr, "udp")
+		var m10 dns.Message
+		must(t, m10.Unpack(udpV4.ask(u10UDP)))
+		if m10.Header.ID != 10 || m10.Header.RCode != dns.RCodeServFail {
+			t.Fatalf("9th UDP UPDATE from saturated source: id=%d rcode=%s, want id=10 SERVFAIL", m10.Header.ID, m10.Header.RCode)
+		}
+		if handlerCalls.Load() != callsAt8 || keys.lookups.Load() != lookupsAt8 {
+			t.Fatalf("rejected 9th UPDATEs executed work: handler=%d (want %d), lookups=%d (want %d)",
+				handlerCalls.Load(), callsAt8, keys.lookups.Load(), lookupsAt8)
+		}
+
+		// While 127.0.0.1 STILL holds 8/8 slots, distinct source ::1 completes signed UPDATEs with NOERROR over TCP and UDP.
+		uOtherTCP, macOtherTCP := makeUpd(101)
+		cV6 := dialAddr(t, v6Addr, "tcp")
+		ansOtherTCP := cV6.ask(uOtherTCP)
+		var mOtherTCP dns.Message
+		must(t, mOtherTCP.Unpack(ansOtherTCP))
+		if mOtherTCP.Header.RCode != dns.RCodeNoError {
+			t.Fatalf("second source TCP UPDATE while src1 saturated: rcode=%s, want NOERROR", mOtherTCP.Header.RCode)
+		}
+		cli.verifyAnswer(t, ansOtherTCP, macOtherTCP, 0)
+
+		uOtherUDP, macOtherUDP := makeUpd(102)
+		udpV6 := dialAddr(t, v6Addr, "udp")
+		ansOtherUDP := udpV6.ask(uOtherUDP)
+		var mOtherUDP dns.Message
+		must(t, mOtherUDP.Unpack(ansOtherUDP))
+		if mOtherUDP.Header.RCode != dns.RCodeNoError {
+			t.Fatalf("second source UDP UPDATE while src1 saturated: rcode=%s, want NOERROR", mOtherUDP.Header.RCode)
+		}
+		cli.verifyAnswer(t, ansOtherUDP, macOtherUDP, 0)
+
+		// Unblock all 8 src1 updates; all 8 complete with NOERROR and gate drains to (0, 0) with zero map leak.
+		unblock()
+		for range 8 {
+			ans := cV4.receive()
+			var m dns.Message
+			must(t, m.Unpack(ans))
+			if m.Header.RCode != dns.RCodeNoError {
+				t.Fatalf("src1 drained UPDATE id=%d rcode=%s, want NOERROR", m.Header.ID, m.Header.RCode)
+			}
+			cli.verifyAnswer(t, ans, wantMACs[m.Header.ID], 0)
+		}
+		eventually(t, "updateGate drained to 0/0 without leak", func() bool {
+			total, sources := updateGateCounts(l.updateGate)
+			return total == 0 && sources == 0
+		})
+	})
+
+	t.Run("two distinct IPv6 addresses in same /56 share 8-slot cap in readUDP while distinct /56 completes NOERROR", func(t *testing.T) {
+		now := time.Unix(1_800_000_000, 0).UTC()
+		cli, k := newTSIGClient(t, "v6cap.example", dns.TSIGHMACSHA256)
+		keys := &countingTSIGKeys{inner: newStaticKeys(TSIGKey{Key: k, Zone: name(t, "example"), Account: "admin"})}
+
+		samePrefix := netip.MustParsePrefix("2001:db8:1:aa00::/56")
+		started := make(chan struct{}, 16)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
+
+		var handlerCalls atomic.Int32
+		r := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: &logs{},
+			Keys:   keys,
+			Update: updateFunc(func(context.Context, TSIGKey, *dns.Update) dns.RCode { return dns.RCodeNoError }),
+			Now:    func() time.Time { return now },
+		})
+
+		tun := testTuning()
+		tun.updateWorkers = 9
+		l := &Listener{
+			handler: func(buf []byte, q Query) Reply {
+				handlerCalls.Add(1)
+				if isUpdateMessage(q.Message) && samePrefix.Contains(q.Source) {
+					started <- struct{}{}
+					<-release
+				}
+				return r.Respond(buf, q)
+			},
+			log:        &logs{},
+			tuning:     tun,
+			limiter:    newLimiter(0, 0, nil, tun.now),
+			updateGate: newUpdateQueueGate(tun.updateQueuePerSource),
+			updates:    make(chan updateJob, tun.updateQueue),
+			closing:    make(chan struct{}),
+		}
+		if cap(l.updates) != 64 || l.updateGate.maxPerSource != 8 {
+			t.Fatalf("queue limits = (global=%d, perSource=%d), want (64, 8)", cap(l.updates), l.updateGate.maxPerSource)
+		}
+		var workerWG sync.WaitGroup
+		for range tun.updateWorkers {
+			udpTally := l.newTally(UDP)
+			workerWG.Go(func() { l.workUpdates(nil, nil, udpTally) })
+		}
+		fakeConn := &fakeUDPUpdateConn{
+			in:  make(chan fakeUDPUpdatePacket, 32),
+			out: make(chan fakeUDPUpdateReply, 32),
+		}
+		var readerWG sync.WaitGroup
+		readerTally := l.newTally(UDP)
+		readerWG.Go(func() { l.readUDP(fakeConn, readerTally) })
+		t.Cleanup(func() {
+			unblock()
+			close(l.closing)
+			close(fakeConn.in)
+			readerWG.Wait()
+			close(l.updates)
+			workerWG.Wait()
+		})
+
+		makeUpd := func(id uint16) ([]byte, []byte) {
+			raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, nil, nil, []dns.Record{
+				{Name: name(t, fmt.Sprintf("v6-%d.example", id)), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: mustParseData(t, dns.TypeTXT, `"v"`, "example")},
+			})
+			return cli.sign(t, raw, now.Add(time.Duration(id)*time.Second))
+		}
+
+		// 4 UPDATEs from 2001:db8:1:aa01::1 + 4 UPDATEs from 2001:db8:1:aaff::2 saturate the shared /56 cap (8).
+		srcA := netip.MustParseAddrPort("[2001:db8:1:aa01::1]:53001")
+		srcB := netip.MustParseAddrPort("[2001:db8:1:aaff::2]:53002")
+		srcCSame56 := netip.MustParseAddrPort("[2001:db8:1:aa55::9]:53003")
+		srcOther56 := netip.MustParseAddrPort("[2001:db8:1:ab00::1]:53004")
+		for i := range 8 {
+			from := srcA
+			if i >= 4 {
+				from = srcB
+			}
+			msg, _ := makeUpd(uint16(i + 1))
+			fakeConn.in <- fakeUDPUpdatePacket{msg: msg, from: from}
+			<-started
+		}
+		eventually(t, "same IPv6 /56 holds 8/8 slots as 1 source", func() bool {
+			total, sources := updateGateCounts(l.updateGate)
+			return total == 8 && sources == 1
+		})
+		callsAt8 := handlerCalls.Load()
+
+		// 9th UPDATE from a 3rd IP in the same /56 gets immediate SERVFAIL without calling Handler.
+		u9, _ := makeUpd(9)
+		fakeConn.in <- fakeUDPUpdatePacket{msg: u9, from: srcCSame56}
+		rep9 := <-fakeConn.out
+		var m9 dns.Message
+		must(t, m9.Unpack(rep9.msg))
+		if m9.Header.ID != 9 || m9.Header.RCode != dns.RCodeServFail {
+			t.Fatalf("9th IPv6 same-/56 UPDATE: id=%d rcode=%s, want id=9 SERVFAIL", m9.Header.ID, m9.Header.RCode)
+		}
+		if handlerCalls.Load() != callsAt8 {
+			t.Fatalf("9th IPv6 same-/56 UPDATE invoked Handler: got %d, want %d", handlerCalls.Load(), callsAt8)
+		}
+
+		// A distinct /56 completes signed UPDATE with NOERROR while the first /56 is still saturated at 8/8.
+		uOther, macOther := makeUpd(20)
+		fakeConn.in <- fakeUDPUpdatePacket{msg: uOther, from: srcOther56}
+		repOther := <-fakeConn.out
+		var mOther dns.Message
+		must(t, mOther.Unpack(repOther.msg))
+		if mOther.Header.ID != 20 || mOther.Header.RCode != dns.RCodeNoError {
+			t.Fatalf("distinct IPv6 /56 UPDATE: id=%d rcode=%s, want id=20 NOERROR", mOther.Header.ID, mOther.Header.RCode)
+		}
+		cli.verifyAnswer(t, repOther.msg, macOther, 0)
+
+		unblock()
+		for range 8 {
+			rep := <-fakeConn.out
+			var m dns.Message
+			must(t, m.Unpack(rep.msg))
+			if m.Header.RCode != dns.RCodeNoError {
+				t.Fatalf("drained IPv6 UPDATE id=%d rcode=%s, want NOERROR", m.Header.ID, m.Header.RCode)
+			}
+		}
+		eventually(t, "IPv6 /56 gate drained to 0/0", func() bool {
+			total, sources := updateGateCounts(l.updateGate)
+			return total == 0 && sources == 0
+		})
+	})
+}
+
+type updateFunc func(ctx context.Context, key TSIGKey, u *dns.Update) dns.RCode
+
+func (f updateFunc) ApplyUpdate(ctx context.Context, key TSIGKey, u *dns.Update) dns.RCode {
+	return f(ctx, key, u)
+}
+
+func TestUpdatePreEnqueueRateLimitUDPAndTCP(t *testing.T) {
+	t.Run("UDP rate-limited source is dropped before l.updates without blocking another source", func(t *testing.T) {
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		cli, k := newTSIGClient(t, "udp-rl.example", dns.TSIGHMACSHA256)
+		keys := &countingTSIGKeys{inner: newStaticKeys(TSIGKey{Key: k, Zone: name(t, "example"), Account: "admin"})}
+
+		var handlerCalls atomic.Int32
+		var dropNext atomic.Bool
+		r := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: &logs{},
+			Keys:   keys,
+			Update: updateFunc(func(context.Context, TSIGKey, *dns.Update) dns.RCode { return dns.RCodeNoError }),
+			Now:    clock.now,
+		})
+
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			Address:          ":0",
+			RateLimit:        20,
+			RateLimitNetwork: 2,
+			Handler: func(buf []byte, q Query) Reply {
+				handlerCalls.Add(1)
+				if dropNext.Swap(false) {
+					return Reply{} // exercises preCharged refund on empty UDP UPDATE reply
+				}
+				return r.Respond(buf, q)
+			},
+		}, tun)
+		v4Addr, v6Addr := splitV4V6Addrs(t, l.Addrs())
+
+		makeUpd := func(id uint16, extraRecs int) ([]byte, []byte) {
+			recs := []dns.Record{{
+				Name: name(t, fmt.Sprintf("r%d.example", id)), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60,
+				Data: mustParseData(t, dns.TypeTXT, `"ok"`, "example"),
+			}}
+			if extraRecs > 0 {
+				big := mustParseData(t, dns.TypeTXT, `"`+strings.Repeat("z", 120)+`"`, "example")
+				for i := range extraRecs {
+					recs = append(recs, dns.Record{
+						Name: name(t, fmt.Sprintf("big%d-%d.example", id, i)), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: big,
+					})
+				}
+			}
+			raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, &dns.EDNS{UDPSize: 1232}, nil, recs)
+			return cli.sign(t, raw, clock.now())
+		}
+
+		udpV4 := dialAddr(t, v4Addr, "udp")
+		// 1. Empty reply refunds preCharged unit so both RateLimitNetwork=2 units remain available.
+		dropNext.Store(true)
+		uDrop, _ := makeUpd(1, 0)
+		udpV4.send(uDrop)
+		eventually(t, "no-reply UDP UPDATE processed", func() bool { return handlerCalls.Load() == 1 })
+		if l.Stats().AnswersDropped != 0 {
+			t.Fatalf("no-reply UDP UPDATE incremented AnswersDropped: %d", l.Stats().AnswersDropped)
+		}
+
+		// 2. Two unsigned UDP UPDATEs (cost=1 each) consume RateLimitNetwork=2 cleanly (no double debit).
+		u1 := buildUpdate(t, 2, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+		u2 := buildUpdate(t, 3, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil)
+		if dns.RCode(udpV4.ask(u1)[3]&0xf) != dns.RCodeRefused {
+			t.Fatal("1st UDP UPDATE did not return REFUSED")
+		}
+		if dns.RCode(udpV4.ask(u2)[3]&0xf) != dns.RCodeRefused {
+			t.Fatal("2nd UDP UPDATE did not return REFUSED")
+		}
+		callsAfter2 := handlerCalls.Load()
+		lookupsAfter2 := keys.lookups.Load()
+
+		// 3. Burst of 10 TSIG-signed UDP UPDATEs while saturated must be dropped BEFORE l.updates:
+		// zero Handler calls, zero TSIG lookups, zero updateGate slots, AnswersDropped == 10.
+		for i := range 10 {
+			signed, _ := makeUpd(uint16(10+i), 0)
+			udpV4.send(signed)
+		}
+		eventually(t, "10 pre-limited UDP UPDATEs dropped", func() bool { return l.Stats().AnswersDropped == 10 })
+		if handlerCalls.Load() != callsAfter2 || keys.lookups.Load() != lookupsAfter2 {
+			t.Fatalf("pre-limited UDP UPDATEs ran work: handler=%d (want %d), lookups=%d (want %d)",
+				handlerCalls.Load(), callsAfter2, keys.lookups.Load(), lookupsAfter2)
+		}
+		if total, sources := updateGateCounts(l.updateGate); total != 0 || sources != 0 {
+			t.Fatalf("pre-limited UDP UPDATEs occupied updateGate: total=%d sources=%d", total, sources)
+		}
+
+		// 4. Distinct source ::1 still enqueues and completes signed UDP UPDATE with NOERROR.
+		uV6, macV6 := makeUpd(50, 0)
+		udpV6 := dialAddr(t, v6Addr, "udp")
+		ansV6 := udpV6.ask(uV6)
+		var mV6 dns.Message
+		must(t, mV6.Unpack(ansV6))
+		if mV6.Header.RCode != dns.RCodeNoError {
+			t.Fatalf("distinct source UDP UPDATE while v4 rate-limited: rcode=%s, want NOERROR", mV6.Header.RCode)
+		}
+		cli.verifyAnswer(t, ansV6, macV6, 0)
+
+		// 5. After window reset, a heavy TSIG UDP UPDATE (tsigCost > 2) exhausts budget via checkPreCharged
+		// so the immediately following UDP UPDATE is pre-dropped before Handler/TSIG.
+		clock.add(2 * time.Second)
+		heavy, macHeavy := makeUpd(60, 4)
+		if tsigCost(len(heavy)) <= 2 {
+			t.Fatalf("expected heavy UDP UPDATE tsigCost > 2, got %d", tsigCost(len(heavy)))
+		}
+		ansHeavy := udpV4.ask(heavy)
+		cli.verifyAnswer(t, ansHeavy, macHeavy, 0)
+		callsAfterHeavy := handlerCalls.Load()
+		lookupsAfterHeavy := keys.lookups.Load()
+		dropsBefore := l.Stats().AnswersDropped
+
+		followUp, _ := makeUpd(61, 0)
+		udpV4.send(followUp)
+		eventually(t, "post-heavy UDP UPDATE pre-dropped", func() bool { return l.Stats().AnswersDropped == dropsBefore+1 })
+		if handlerCalls.Load() != callsAfterHeavy || keys.lookups.Load() != lookupsAfterHeavy {
+			t.Fatalf("post-heavy UDP UPDATE ran work: handler=%d (want %d), lookups=%d (want %d)",
+				handlerCalls.Load(), callsAfterHeavy, keys.lookups.Load(), lookupsAfterHeavy)
+		}
+	})
+
+	t.Run("checkPreCharged handles nil limiter and equal-answer truncate/drop with cost=1 refund and cost>1 extra charge", func(t *testing.T) {
+		var nilLim *limiter
+		src := netip.MustParseAddr("192.0.2.10")
+		rep := Reply{Name: name(t, "www.example"), RCode: dns.RCodeRefused}
+		if got := nilLim.checkPreCharged(src, &rep, true); got != pass {
+			t.Fatalf("nil limiter checkPreCharged = %v, want pass", got)
+		}
+
+		// Equal=1, All=3: 2nd unsigned equal answer triggers truncate and refunds its 1 network unit.
+		lim, _ := newTestLimits(1, 3)
+		pc1, ok1 := lim.preAllow(src)
+		if !pc1 || !ok1 || lim.checkPreCharged(src, &rep, pc1) != pass {
+			t.Fatal("1st equal answer should pass")
+		}
+		pc2, ok2 := lim.preAllow(src)
+		if !pc2 || !ok2 || lim.checkPreCharged(src, &rep, pc2) != truncate {
+			t.Fatal("2nd equal answer should truncate")
+		}
+		pc3, ok3 := lim.preAllow(src)
+		if !pc3 || !ok3 || lim.checkPreCharged(src, &rep, pc3) != drop {
+			t.Fatal("3rd equal answer should drop")
+		}
+		if lim.truncated.Load() != 1 || lim.dropped.Load() != 1 {
+			t.Fatalf("truncated=%d dropped=%d, want 1/1", lim.truncated.Load(), lim.dropped.Load())
+		}
+		// Because both unsigned equal rejections refunded their network unit, 2 network units remain for other names!
+		other1 := Reply{Name: name(t, "a.example"), RCode: dns.RCodeNoError}
+		other2 := Reply{Name: name(t, "b.example"), RCode: dns.RCodeNoError}
+		for i, r := range []Reply{other1, other2} {
+			pc, ok := lim.preAllow(src)
+			if !pc || !ok || lim.checkPreCharged(src, &r, pc) != pass {
+				t.Fatalf("other name %d should still have network budget after equal refunds", i+1)
+			}
+		}
+
+		// Heavy TSIG equal rejection (cost > 1) charges extra cost to all-network bucket so preAllow trips.
+		limHeavy, _ := newTestLimits(1, 3)
+		heavyRep := Reply{Name: name(t, "t.example"), RCode: dns.RCodeNotAuth, tsigBytes: 1232} // cost=4
+		pc, ok := limHeavy.preAllow(src)
+		if !pc || !ok {
+			t.Fatal("1st heavy preAllow should succeed")
+		}
+		if got := limHeavy.checkPreCharged(src, &heavyRep, pc); got != pass {
+			t.Fatalf("1st heavy checkPreCharged = %v, want pass", got)
+		}
+		// 4 units already charged to network limit 3 -> next preAllow must fail immediately.
+		if _, allowed := limHeavy.preAllow(src); allowed {
+			t.Fatal("expected preAllow to fail after heavy TSIG cost exhausted network bucket")
+		}
+
+		// Equal rejection on a heavy TSIG packet also charges extra cost to network bucket.
+		limEqHeavy, _ := newTestLimits(1, 4)
+		pc, ok = limEqHeavy.preAllow(src)
+		if !pc || !ok || limEqHeavy.checkPreCharged(src, &rep, pc) != pass {
+			t.Fatal("warmup equal answer should pass")
+		}
+		pc, ok = limEqHeavy.preAllow(src)
+		if !pc || !ok || limEqHeavy.checkPreCharged(src, &heavyRep, pc) != pass {
+			t.Fatal("different name heavy answer should pass")
+		}
+		// Now exhaust equal on rep with a heavy signed reply of the same name/rcode.
+		limEqHeavy2, _ := newTestLimits(1, 4)
+		pc, ok = limEqHeavy2.preAllow(src)
+		if !pc || !ok || limEqHeavy2.checkPreCharged(src, &rep, pc) != pass {
+			t.Fatal("warmup equal answer 2 should pass")
+		}
+		heavySame := Reply{Name: rep.Name, RCode: rep.RCode, tsigBytes: 1232} // cost=4, hits equal!
+		pc, ok = limEqHeavy2.preAllow(src)
+		if !pc || !ok || limEqHeavy2.checkPreCharged(src, &heavySame, pc) != truncate {
+			t.Fatal("2nd same-key heavy answer should hit equal truncate")
+		}
+		if _, allowed := limEqHeavy2.preAllow(src); allowed {
+			t.Fatal("expected heavy equal rejection to charge remaining TSIG cost and trip preAllow")
+		}
+	})
+
+	t.Run("TCP rate-limited UPDATE is rejected before l.updates while TCP QUERY and other sources stay unaffected", func(t *testing.T) {
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		cli, k := newTSIGClient(t, "tcp-rl.example", dns.TSIGHMACSHA512)
+		keys := &countingTSIGKeys{inner: newStaticKeys(TSIGKey{Key: k, Zone: name(t, "example"), Account: "admin"})}
+
+		var handlerCalls atomic.Int32
+		var dropNext atomic.Bool
+		r := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: &logs{},
+			Keys:   keys,
+			Update: updateFunc(func(context.Context, TSIGKey, *dns.Update) dns.RCode { return dns.RCodeNoError }),
+			Now:    clock.now,
+		})
+
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			Address:          ":0",
+			RateLimit:        20,
+			RateLimitNetwork: 2,
+			Handler: func(buf []byte, q Query) Reply {
+				handlerCalls.Add(1)
+				if isUpdateMessage(q.Message) && dropNext.Swap(false) {
+					return Reply{} // exercises preCharged refund on empty TCP UPDATE reply
+				}
+				return r.Respond(buf, q)
+			},
+		}, tun)
+		v4Addr, v6Addr := splitV4V6Addrs(t, l.Addrs())
+
+		makeUpd := func(id uint16, extraRecs int) ([]byte, []byte) {
+			recs := []dns.Record{{
+				Name: name(t, fmt.Sprintf("t%d.example", id)), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60,
+				Data: mustParseData(t, dns.TypeTXT, `"ok"`, "example"),
+			}}
+			if extraRecs > 0 {
+				big := mustParseData(t, dns.TypeTXT, `"`+strings.Repeat("y", 200)+`"`, "example")
+				for i := range extraRecs {
+					recs = append(recs, dns.Record{
+						Name: name(t, fmt.Sprintf("tbig%d-%d.example", id, i)), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: big,
+					})
+				}
+			}
+			raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, nil, nil, recs)
+			return cli.sign(t, raw, clock.now())
+		}
+
+		// 1. Empty reply on TCP UPDATE refunds preCharged unit so both RateLimitNetwork=2 units remain usable.
+		dropNext.Store(true)
+		cDrop := dialAddr(t, v4Addr, "tcp")
+		cDrop.send(buildUpdate(t, 1, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil))
+		if _, err := cDrop.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected empty-reply TCP UPDATE connection to close")
+		}
+		eventually(t, "empty TCP UPDATE handled", func() bool { return handlerCalls.Load() == 1 })
+		if l.tcpUpdateLimiter.dropped.Load() != 0 {
+			t.Fatalf("empty TCP UPDATE incremented tcpUpdateLimiter.dropped: %d", l.tcpUpdateLimiter.dropped.Load())
+		}
+
+		// 2. Two unsigned TCP UPDATEs consume RateLimitNetwork=2 without double debit.
+		cV4 := dialAddr(t, v4Addr, "tcp")
+		for i := range 2 {
+			rep := cV4.ask(buildUpdate(t, uint16(10+i), "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil))
+			if dns.RCode(rep[3]&0xf) != dns.RCodeRefused {
+				t.Fatalf("TCP UPDATE %d rcode=%s, want REFUSED", i+1, dns.RCode(rep[3]&0xf))
+			}
+		}
+		callsAfter2 := handlerCalls.Load()
+		lookupsAfter2 := keys.lookups.Load()
+
+		// 3. 3rd signed TCP UPDATE from 127.0.0.1 is rejected BEFORE l.updates (zero Handler/TSIG/gate work).
+		u3, _ := makeUpd(12, 0)
+		cV4.send(u3)
+		if _, err := cV4.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected rate-limited 3rd TCP UPDATE to be dropped and close connection")
+		}
+		eventually(t, "tcpUpdateLimiter drop counted", func() bool { return l.tcpUpdateLimiter.dropped.Load() == 1 })
+		if handlerCalls.Load() != callsAfter2 || keys.lookups.Load() != lookupsAfter2 {
+			t.Fatalf("pre-limited TCP UPDATE ran work: handler=%d (want %d), lookups=%d (want %d)",
+				handlerCalls.Load(), callsAfter2, keys.lookups.Load(), lookupsAfter2)
+		}
+		if total, sources := updateGateCounts(l.updateGate); total != 0 || sources != 0 {
+			t.Fatalf("pre-limited TCP UPDATE occupied updateGate: total=%d sources=%d", total, sources)
+		}
+
+		// 4. Plain TCP QUERY from the SAME rate-limited 127.0.0.1 is NEVER limited (make load / make dot-doh contract).
+		cQuery := dialAddr(t, v4Addr, "tcp")
+		for i := range 10 {
+			got := show(t, cQuery.ask(withID(ask("www.example", dns.TypeA).pack(t), i+1)))
+			if got != "NOERROR AA | www.example. A 192.0.2.1;" {
+				t.Fatalf("plain TCP QUERY %d while TCP UPDATE limited: %s", i+1, got)
+			}
+		}
+
+		// 5. Distinct source ::1 still completes signed TCP UPDATE with NOERROR.
+		uV6, macV6 := makeUpd(50, 0)
+		cV6 := dialAddr(t, v6Addr, "tcp")
+		ansV6 := cV6.ask(uV6)
+		var mV6 dns.Message
+		must(t, mV6.Unpack(ansV6))
+		if mV6.Header.RCode != dns.RCodeNoError {
+			t.Fatalf("distinct source TCP UPDATE while v4 rate-limited: rcode=%s, want NOERROR", mV6.Header.RCode)
+		}
+		cli.verifyAnswer(t, ansV6, macV6, 0)
+
+		// 6. After window reset, a heavy TSIG TCP UPDATE (tsigCost > 2) charges extra cost in postAllow
+		// so the immediately following TCP UPDATE trips preAllow before Handler/TSIG.
+		clock.add(2 * time.Second)
+		heavy, macHeavy := makeUpd(60, 6)
+		if tsigCost(len(heavy)) <= 2 {
+			t.Fatalf("expected heavy TCP UPDATE tsigCost > 2, got %d", tsigCost(len(heavy)))
+		}
+		cHeavy := dialAddr(t, v4Addr, "tcp")
+		ansHeavy := cHeavy.ask(heavy)
+		cli.verifyAnswer(t, ansHeavy, macHeavy, 0)
+		callsAfterHeavy := handlerCalls.Load()
+		lookupsAfterHeavy := keys.lookups.Load()
+		dropsBefore := l.tcpUpdateLimiter.dropped.Load()
+
+		followUp, _ := makeUpd(61, 0)
+		cHeavy.send(followUp)
+		if _, err := cHeavy.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected post-heavy TCP UPDATE to be pre-limited")
+		}
+		eventually(t, "post-heavy TCP UPDATE pre-dropped", func() bool { return l.tcpUpdateLimiter.dropped.Load() == dropsBefore+1 })
+		if handlerCalls.Load() != callsAfterHeavy || keys.lookups.Load() != lookupsAfterHeavy {
+			t.Fatalf("post-heavy TCP UPDATE ran work: handler=%d (want %d), lookups=%d (want %d)",
+				handlerCalls.Load(), callsAfterHeavy, keys.lookups.Load(), lookupsAfterHeavy)
+		}
+	})
+}
+
+type finishedZonesSpyStore struct {
+	ZoneStore
+	mu       sync.Mutex
+	finished []store.Key
+	resigned []store.Key
+}
+
+func (f *finishedZonesSpyStore) SecureZones() []store.SecureZone {
+	all := f.ZoneStore.SecureZones()
+	// Place all default zones before all named views so two default zones finish before any
+	// named view of the first zone is evaluated in tend().
+	defaults := make([]store.SecureZone, 0, len(all))
+	views := make([]store.SecureZone, 0, len(all))
+	for _, z := range all {
+		if z.Key.View == "" {
+			defaults = append(defaults, z)
+		} else {
+			views = append(views, z)
+		}
+	}
+	return append(defaults, views...)
+}
+
+func (f *finishedZonesSpyStore) ChangeDNSSEC(ctx context.Context, c store.DNSSECChange) (store.Result, error) {
+	if c.Action == store.FinishDNSSEC {
+		f.mu.Lock()
+		f.finished = append(f.finished, c.Zone)
+		f.mu.Unlock()
+	}
+	return f.ZoneStore.ChangeDNSSEC(ctx, c)
+}
+
+func (f *finishedZonesSpyStore) Resign(ctx context.Context, zones ...store.Key) ([]store.NotSigned, error) {
+	f.mu.Lock()
+	f.resigned = append(f.resigned, zones...)
+	f.mu.Unlock()
+	return f.ZoneStore.Resign(ctx, zones...)
+}
+
+func TestTendFinishedZonesSkipsRedundantViewResign(t *testing.T) {
+	s := newSigning(t)
+	for _, z := range []string{"alpha", "beta", "gamma"} {
+		s.zone(z, 2)
+		s.set(z, "www", dns.TypeA, "192.0.2.1")
+		s.addView(z, "internal", store.ViewData{Priority: 10, Networks: []string{"10.0.0.0/8"}})
+		s.setView(z, "internal", "www", dns.TypeA, "10.0.0.1")
+	}
+	s.start(s.tuning())
+
+	// Enable and confirm DNSSEC on all three zones.
+	for _, z := range []string{"alpha", "beta", "gamma"} {
+		s.step(z, store.EnableDNSSEC)
+	}
+	s.pass(time.Hour)
+	for _, z := range []string{"alpha", "beta", "gamma"} {
+		s.step(z, store.ConfirmDS)
+	}
+	s.pass(0)
+
+	// Roll+Cancel alpha and beta so both have a spare key still signing both default and "internal" views.
+	for _, z := range []string{"alpha", "beta"} {
+		s.step(z, store.RollDNSSECKey)
+		s.step(z, store.CancelDNSSEC)
+	}
+	s.pass(0)
+
+	// Roll+Cancel gamma as well; then jump clock past spareKept (30d) for alpha & beta while keeping
+	// gamma's spare key above 24h (needs resign) but below 30d (not yet finishable).
+	s.ran.Add(int64(29 * 24 * time.Hour))
+	s.clock.add(29 * 24 * time.Hour)
+	// Update alpha/beta wait elapsed to 29d without resigning yet by running count once, then add gamma's spare.
+	s.count(s.SecureZones())
+	s.step("gamma", store.RollDNSSECKey)
+	s.step("gamma", store.CancelDNSSEC)
+	s.count(s.SecureZones())
+
+	// Advance 25h: alpha & beta reach 30d+1h (finishable AND !spareSigns), gamma reaches 25h (!spareSigns, NOT finishable).
+	// Critically, alpha & beta named views are STILL signed with their spare key in this snapshot!
+	s.ran.Add(int64(25 * time.Hour))
+	s.clock.add(25 * time.Hour)
+
+	spy := &finishedZonesSpyStore{ZoneStore: s.store}
+	s.store = spy
+	s.tend(t.Context())
+
+	spy.mu.Lock()
+	finished := slices.Clone(spy.finished)
+	resigned := slices.Clone(spy.resigned)
+	spy.mu.Unlock()
+
+	alphaDef := store.ZoneKey(name(t, "alpha"))
+	betaDef := store.ZoneKey(name(t, "beta"))
+	alphaView := store.ZoneViewKey(name(t, "alpha"), "internal")
+	betaView := store.ZoneViewKey(name(t, "beta"), "internal")
+	gammaDef := store.ZoneKey(name(t, "gamma"))
+	gammaView := store.ZoneViewKey(name(t, "gamma"), "internal")
+
+	if !slices.Contains(finished, alphaDef) || !slices.Contains(finished, betaDef) {
+		t.Fatalf("expected both alpha and beta default zones to finish in one tend pass, got finished=%v", finished)
+	}
+	if slices.Contains(resigned, alphaView) || slices.Contains(resigned, betaView) {
+		t.Fatalf("redundant Resign called for finished zone view(s): resigned=%v (must exclude %s and %s)",
+			resigned, alphaView, betaView)
+	}
+	if !slices.Contains(resigned, gammaDef) || !slices.Contains(resigned, gammaView) {
+		t.Fatalf("expected unfinished gamma default and view to resign after 25h spare wait, got resigned=%v", resigned)
+	}
+}

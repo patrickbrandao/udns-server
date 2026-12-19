@@ -89,6 +89,10 @@ type job struct {
 	buf   *buffer
 	start time.Time // of a message: when it was there to be answered
 
+	// These are of a DNS UPDATE message whose rate-limit pre-check ran before enqueueing.
+	preAllowed bool
+	preCharged bool
+
 	// These are of an answer, to count it once it is sent.
 	tally *tally
 	typ   dns.Type
@@ -231,12 +235,28 @@ func (c *conn) serve() {
 		c.slots <- struct{}{}
 		j.start = c.l.tuning.now() // not before: the line above may wait for the client to take answers
 		if isUpdateMessage(j.msg) {
+			tr := c.transport()
+			lim := c.l.tcpUpdateLimiter
+			dropTally := c.l.dropTally
+			if tr == DoT {
+				lim = c.l.dotLimiter
+				if c.l.dotDropTally != nil {
+					dropTally = c.l.dotDropTally
+				}
+			}
+			preCharged, allowed := lim.preAllow(c.source)
+			if !allowed {
+				j.conn.reply(Reply{}, j.start, dropTally)
+				c.l.conns.give(j.conn, j.buf)
+				continue
+			}
+			j.preAllowed = true
+			j.preCharged = preCharged
 			if !c.l.enqueueTCPUpdate(j) {
 				var b [headerLen]byte
 				reply := bare(b[:], j.msg, dns.RCodeServFail)
-				dropTally := c.l.dropTally
-				if c.transport() == DoT && c.l.dotDropTally != nil {
-					dropTally = c.l.dotDropTally
+				if !lim.postAllow(c.source, &reply, preCharged) {
+					reply = Reply{}
 				}
 				j.conn.reply(reply, j.start, dropTally)
 				c.l.conns.give(j.conn, j.buf)
@@ -334,24 +354,35 @@ func (l *Listener) work(tcpTally, dotTally *tally) {
 	}
 }
 
-// answerConn answers one TCP or DoT message. For DoT, it applies the per-network rate-limit
-// pre-check before calling l.respond so rate-limited clients cannot burn CPU on Unpack, TSIG
-// verification, DNSSEC lookups, logging, or DNS UPDATE execution.
+// answerConn answers one TCP or DoT message. For DoT (all messages) and plain TCP DNS UPDATE,
+// it applies the per-network rate-limit check so rate-limited clients cannot burn CPU on Unpack,
+// TSIG verification, DNSSEC lookups, logging, or DNS UPDATE execution. Plain TCP QUERY messages
+// are not rate-limited.
 func (l *Listener) answerConn(buf []byte, j job, tcpTally, dotTally *tally) {
 	tr := j.conn.transport()
 	t := tcpTally
-	var reply Reply
+	var lim *limiter
 	if tr == DoT {
 		if dotTally != nil {
 			t = dotTally
 		}
-		if preCharged, allowed := l.dotLimiter.preAllow(j.conn.source); allowed {
+		lim = l.dotLimiter
+	} else if j.preAllowed {
+		lim = l.tcpUpdateLimiter
+	}
+	var reply Reply
+	if lim != nil {
+		preCharged, allowed := j.preCharged, j.preAllowed
+		if !allowed {
+			preCharged, allowed = lim.preAllow(j.conn.source)
+		}
+		if allowed {
 			reply = l.respond(buf, Query{Message: j.msg, Source: j.conn.source, Port: j.conn.port, Transport: tr})
 			if reply.Message == nil {
 				if preCharged {
-					l.dotLimiter.refund(j.conn.source)
+					lim.refund(j.conn.source)
 				}
-			} else if !l.dotLimiter.postAllow(j.conn.source, &reply, preCharged) {
+			} else if !lim.postAllow(j.conn.source, &reply, preCharged) {
 				reply = Reply{}
 			}
 		}

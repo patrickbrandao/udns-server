@@ -263,17 +263,20 @@ func (s *Signer) tend(ctx context.Context) {
 	if changed || going && s.tuning.running()-time.Duration(s.saved.Load()) >= saveWaits {
 		s.save(ctx)
 	}
-	var finishedZone dns.Name
+	var finishedZones map[string]struct{}
 	for i := range zones {
 		z := &zones[i]
 		if z.Key.View == "" {
 			if ok, del := s.finishable(z, zones); ok {
 				if s.finish(ctx, z, del) {
-					finishedZone = z.Key.Zone
+					if finishedZones == nil {
+						finishedZones = make(map[string]struct{})
+					}
+					finishedZones[z.Key.Zone.Lower().String()] = struct{}{}
 				}
 				continue
 			}
-		} else if finishedZone.Len() > 0 && z.Key.Zone.Equal(finishedZone) {
+		} else if _, ok := finishedZones[z.Key.Zone.Lower().String()]; ok {
 			// ChangeDNSSEC on the default zone already re-signed all views of this zone.
 			continue
 		}

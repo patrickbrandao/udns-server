@@ -34,6 +34,10 @@ const (
 	updateWorkers = 4
 	// updateQueue bounds the number of DNS UPDATE messages waiting for an update worker.
 	updateQueue = 64
+	// updateQueuePerSource caps in-flight DNS UPDATE messages (queued in l.updates or running
+	// in an update worker) from a single source network (/32 IPv4 unmapped, /56 IPv6) so one
+	// or two sources cannot starve the global updateQueue.
+	updateQueuePerSource = 8
 	// dotMaxConcurrentHandshakes caps concurrent DoT TLS handshakes globally so distributed
 	// clients cannot saturate CPU with up to conns (1000) simultaneous handshakes.
 	dotMaxConcurrentHandshakes = 64
@@ -86,6 +90,7 @@ type tuning struct {
 	dotHandshakesPerSource int           // concurrent DoT TLS handshakes per source; zero uses dotMaxHandshakesPerSource
 	updateWorkers          int           // goroutines dedicated to DNS UPDATE
 	updateQueue            int           // queued DNS UPDATE messages
+	updateQueuePerSource   int           // in-flight DNS UPDATE messages per source; zero uses updateQueuePerSource
 	now                    func() time.Time
 	sleep                  func(d time.Duration, stop <-chan struct{}) bool // as the function sleep
 }
@@ -94,20 +99,74 @@ func defaultTuning() tuning {
 	return tuning{
 		conns: 1000, perSource: 50, pipeline: 16, held: 8 << 20, idle: 10 * time.Second,
 		dotHandshakes: dotMaxConcurrentHandshakes, dotHandshakesPerSource: dotMaxHandshakesPerSource,
-		updateWorkers: updateWorkers, updateQueue: updateQueue, now: time.Now, sleep: sleep,
+		updateWorkers: updateWorkers, updateQueue: updateQueue, updateQueuePerSource: updateQueuePerSource, now: time.Now, sleep: sleep,
 	}
 }
 
-// updateJob is a DNS UPDATE message queued for an update worker (over TCP or UDP).
+// updateJob is a DNS UPDATE message queued for an update worker (over TCP, DoT, or UDP).
 type updateJob struct {
 	tcp job // used when tcp.conn != nil
 
-	udp    datagrams // used when udp != nil
-	source []byte
-	from   netip.AddrPort
-	addr   netip.Addr
-	msg    []byte
-	start  time.Time
+	udp        datagrams // used when udp != nil
+	source     []byte
+	from       netip.AddrPort
+	addr       netip.Addr
+	msg        []byte
+	start      time.Time
+	preCharged bool
+
+	release func() // releases the updateQueueGate slot once the worker finishes
+}
+
+// updateQueueGate bounds in-flight DNS UPDATE messages per source network (maxPerSource,
+// default updateQueuePerSource, grouped with connSource: /32 IPv4 unmapped, /56 IPv6) so one
+// or two sources cannot saturate the global updateQueue.
+type updateQueueGate struct {
+	mu           sync.Mutex
+	maxPerSource int
+	total        int
+	perSource    map[netip.Prefix]int
+}
+
+func newUpdateQueueGate(maxPerSource int) *updateQueueGate {
+	if maxPerSource <= 0 {
+		maxPerSource = updateQueuePerSource
+	}
+	return &updateQueueGate{
+		maxPerSource: maxPerSource,
+		perSource:    make(map[netip.Prefix]int),
+	}
+}
+
+// acquire reserves an update slot for source, returning an idempotent release function and
+// true on success, or (nil, false) when the source has reached maxPerSource.
+func (g *updateQueueGate) acquire(source netip.Addr) (release func(), ok bool) {
+	if g == nil {
+		return func() {}, true
+	}
+	key := connSource(plainAddr(source))
+	g.mu.Lock()
+	if g.perSource[key] >= g.maxPerSource {
+		g.mu.Unlock()
+		return nil, false
+	}
+	g.total++
+	g.perSource[key]++
+	g.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			g.total--
+			if n := g.perSource[key] - 1; n <= 0 {
+				delete(g.perSource, key)
+			} else {
+				g.perSource[key] = n
+			}
+			g.mu.Unlock()
+		})
+	}, true
 }
 
 // Listener receives queries over UDP, TCP, and DoT and sends their answers (specs/005, specs/018).
@@ -118,8 +177,10 @@ type Listener struct {
 	log              Logger
 	tuning           tuning
 	limiter          *limiter
+	tcpUpdateLimiter *limiter
 	dotLimiter       *limiter
 	dotHandshakeGate *dotHandshakeGate
+	updateGate       *updateQueueGate
 	conns            *connTable
 	jobs             chan job
 	updates          chan updateJob
@@ -186,11 +247,18 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	if t.updateQueue <= 0 {
 		t.updateQueue = updateQueue
 	}
+	if t.updateQueuePerSource <= 0 {
+		t.updateQueuePerSource = updateQueuePerSource
+	}
 	if t.dotHandshakes <= 0 {
 		t.dotHandshakes = dotMaxConcurrentHandshakes
 	}
 	if t.dotHandshakesPerSource <= 0 {
 		t.dotHandshakesPerSource = dotMaxHandshakesPerSource
+	}
+	var tcpUpdateLim *limiter
+	if o.Address != "" {
+		tcpUpdateLim = newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now)
 	}
 	var dotLim *limiter
 	var dotGate *dotHandshakeGate
@@ -201,8 +269,10 @@ func listen(ctx context.Context, o Options, t tuning) (*Listener, error) {
 	l := &Listener{
 		handler: o.Handler, log: o.Logger, tuning: t,
 		limiter:          newLimiter(o.RateLimit, o.RateLimitNetwork, o.RateLimitExempt, t.now),
+		tcpUpdateLimiter: tcpUpdateLim,
 		dotLimiter:       dotLim,
 		dotHandshakeGate: dotGate,
+		updateGate:       newUpdateQueueGate(t.updateQueuePerSource),
 		conns:            newConnTable(t),
 		jobs:             make(chan job),
 		updates:          make(chan updateJob, t.updateQueue),
@@ -546,9 +616,13 @@ func (l *Listener) readUDP(c datagrams, t *tally) {
 		}
 		q := Query{Message: msg[:n], Source: plainAddr(from.Addr()), Port: from.Port(), Transport: UDP}
 		if n <= MaxUDPSize && isUpdateMessage(q.Message) {
-			if !l.enqueueUDPUpdate(c, source, from, q.Source, q.Message, start) {
+			preCharged, allowed := l.limiter.preAllow(q.Source)
+			if !allowed {
+				continue
+			}
+			if !l.enqueueUDPUpdate(c, source, from, q.Source, q.Message, start, preCharged) {
 				reply := bare(answer, q.Message, dns.RCodeServFail)
-				l.sendUDPReply(c, source, from, q.Source, reply, truncated, start, t)
+				l.sendUDPReply(c, source, from, q.Source, reply, truncated, start, t, preCharged)
 			}
 			continue
 		}
@@ -558,15 +632,18 @@ func (l *Listener) readUDP(c datagrams, t *tally) {
 		} else if _, err := dns.CheckHeader(q.Message); !errors.Is(err, dns.ErrResponse) {
 			reply = bare(answer, q.Message, dns.RCodeFormErr) // whatever the rest says
 		}
-		l.sendUDPReply(c, source, from, q.Source, reply, truncated, start, t)
+		l.sendUDPReply(c, source, from, q.Source, reply, truncated, start, t, false)
 	}
 }
 
-func (l *Listener) sendUDPReply(c datagrams, source []byte, from netip.AddrPort, addr netip.Addr, reply Reply, truncated []byte, start time.Time, t *tally) {
+func (l *Listener) sendUDPReply(c datagrams, source []byte, from netip.AddrPort, addr netip.Addr, reply Reply, truncated []byte, start time.Time, t *tally, preCharged bool) {
 	if reply.Message == nil {
+		if preCharged {
+			l.limiter.refund(addr)
+		}
 		return
 	}
-	switch l.limiter.check(addr, &reply) {
+	switch l.limiter.checkPreCharged(addr, &reply, preCharged) {
 	case drop:
 		return
 	case truncate:
@@ -586,27 +663,39 @@ func isUpdateMessage(msg []byte) bool {
 }
 
 func (l *Listener) enqueueTCPUpdate(j job) bool {
+	release, ok := l.updateGate.acquire(j.conn.source)
+	if !ok {
+		return false
+	}
 	select {
-	case l.updates <- updateJob{tcp: j}:
+	case l.updates <- updateJob{tcp: j, release: release}:
 		return true
 	default:
+		release()
 		return false
 	}
 }
 
-func (l *Listener) enqueueUDPUpdate(c datagrams, source []byte, from netip.AddrPort, addr netip.Addr, msg []byte, start time.Time) bool {
+func (l *Listener) enqueueUDPUpdate(c datagrams, source []byte, from netip.AddrPort, addr netip.Addr, msg []byte, start time.Time, preCharged bool) bool {
+	release, ok := l.updateGate.acquire(addr)
+	if !ok {
+		return false
+	}
 	job := updateJob{
-		udp:    c,
-		source: bytes.Clone(source),
-		from:   from,
-		addr:   addr,
-		msg:    bytes.Clone(msg),
-		start:  start,
+		udp:        c,
+		source:     bytes.Clone(source),
+		from:       from,
+		addr:       addr,
+		msg:        bytes.Clone(msg),
+		start:      start,
+		preCharged: preCharged,
+		release:    release,
 	}
 	select {
 	case l.updates <- job:
 		return true
 	default:
+		release()
 		return false
 	}
 }
@@ -617,13 +706,20 @@ func (l *Listener) workUpdates(tcpTally, dotTally, udpTally *tally) {
 	buf := make([]byte, dns.MaxMessageLen)
 	truncated := make([]byte, MaxUDPSize)
 	for u := range l.updates {
-		if u.tcp.conn != nil {
-			l.answerConn(buf, u.tcp, tcpTally, dotTally)
-			continue
-		}
-		reply := l.respond(buf[:MaxUDPSize], Query{Message: u.msg, Source: u.addr, Port: u.from.Port(), Transport: UDP})
-		l.sendUDPReply(u.udp, u.source, u.from, u.addr, reply, truncated, u.start, udpTally)
+		l.runUpdate(buf, truncated, u, tcpTally, dotTally, udpTally)
 	}
+}
+
+func (l *Listener) runUpdate(buf, truncated []byte, u updateJob, tcpTally, dotTally, udpTally *tally) {
+	if u.release != nil {
+		defer u.release()
+	}
+	if u.tcp.conn != nil {
+		l.answerConn(buf, u.tcp, tcpTally, dotTally)
+		return
+	}
+	reply := l.respond(buf[:MaxUDPSize], Query{Message: u.msg, Source: u.addr, Port: u.from.Port(), Transport: UDP})
+	l.sendUDPReply(u.udp, u.source, u.from, u.addr, reply, truncated, u.start, udpTally, u.preCharged)
 }
 
 // plainAddr returns an address as the limits compare it: an IPv4 one as such, and without the

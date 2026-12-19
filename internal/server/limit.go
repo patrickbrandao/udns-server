@@ -123,6 +123,43 @@ func (l *limiter) check(source netip.Addr, r *Reply) verdict {
 	return v
 }
 
+// checkPreCharged finishes UDP rate-limit accounting for a reply whose source already passed
+// preAllow (with base cost 1). When preCharged is false it behaves identically to check.
+func (l *limiter) checkPreCharged(source netip.Addr, r *Reply, preCharged bool) verdict {
+	if l == nil {
+		return pass
+	}
+	if !preCharged {
+		return l.check(source, r)
+	}
+	now := l.now().Sub(l.start)
+	cost := tsigCost(r.tsigBytes)
+	v := pass
+	if l.equal.interval > 0 {
+		v = l.equal.countCost(l.key(source, r), now, cost)
+	}
+	if v != pass {
+		if l.all.interval > 0 {
+			if cost > 1 {
+				l.all.chargeExtra(l.networkKey(source), now, cost-1)
+			} else {
+				l.all.refund(l.networkKey(source), now, 1)
+			}
+		}
+		switch v {
+		case truncate:
+			l.truncated.Add(1)
+		case drop:
+			l.dropped.Add(1)
+		}
+		return v
+	}
+	if l.all.interval > 0 && cost > 1 {
+		l.all.chargeExtra(l.networkKey(source), now, cost-1)
+	}
+	return pass
+}
+
 // countCost counts an answer of the given cost at the time now, since limiter.start.
 func (t *rateTable) countCost(key uint64, now time.Duration, cost int) verdict {
 	set := &t.sets[key%uint64(len(t.sets))]

@@ -2403,3 +2403,183 @@ func TestDoTHandshakeConcurrencyLimit(t *testing.T) {
 		}
 	})
 }
+
+func TestDoTUpdatePreEnqueueRateLimitAndPerSourceCap(t *testing.T) {
+	if updateQueuePerSource != 8 {
+		t.Fatalf("updateQueuePerSource = %d, want 8", updateQueuePerSource)
+	}
+	if updateQueue != 64 {
+		t.Fatalf("updateQueue = %d, want 64", updateQueue)
+	}
+	cert := testSelfSignedCert(t, "dot-upd-cap.example")
+
+	t.Run("DoT rate-limited UPDATE is rejected before l.updates without occupying updateGate or blocking another source", func(t *testing.T) {
+		clock := &sharedClock{t: time.Unix(1_800_000_000, 0).UTC()}
+		cli, k := newTSIGClient(t, "dot-rl-pre.example", dns.TSIGHMACSHA256)
+		keys := &countingTSIGKeys{inner: staticTSIGKeys{cli.name: {Key: k}}}
+
+		var handlerCalls atomic.Int32
+		r := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: &logs{},
+			Keys:   keys,
+			Now:    clock.now,
+			Update: dohUpdateFunc(func(context.Context, TSIGKey, *dns.Update) dns.RCode { return dns.RCodeNoError }),
+		})
+
+		tun := testTuning()
+		tun.now = clock.now
+		l := startAt(t, Options{
+			DoTAddress:       ":0",
+			TLSConfig:        testDoTTLSConfig(&cert),
+			RateLimit:        20,
+			RateLimitNetwork: 2,
+			Handler: func(buf []byte, q Query) Reply {
+				handlerCalls.Add(1)
+				return r.Respond(buf, q)
+			},
+		}, tun)
+		v4Addr, v6Addr := splitV4V6Addrs(t, l.DoTAddrs())
+
+		// Exhaust 127.0.0.1's RateLimitNetwork=2 with 2 DoT queries.
+		cV4 := dialDoT(t, v4Addr, nil)
+		for i, qname := range []string{"www.example", "mail.example"} {
+			if got := show(t, dotAsk(t, cV4, withID(ask(qname, dns.TypeA).pack(t), i+1))); !strings.HasPrefix(got, "NOERROR AA") && !strings.HasPrefix(got, "NXDOMAIN AA") {
+				t.Fatalf("warmup DoT query %d: %s", i+1, got)
+			}
+		}
+		callsAfterWarmup := handlerCalls.Load()
+		lookupsAfterWarmup := keys.lookups.Load()
+
+		// Send a signed DoT UPDATE from saturated 127.0.0.1: must be rejected in conn.serve BEFORE l.updates!
+		uV4, _ := cli.sign(t, buildUpdate(t, 0x8101, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil), clock.now())
+		dotSend(t, cV4, uV4)
+		if _, err := cV4.Read(make([]byte, 64)); err == nil {
+			t.Fatal("expected pre-limited DoT UPDATE to be dropped and close stream")
+		}
+		eventually(t, "DoT pre-limited UPDATE dropped", func() bool { return l.Stats().AnswersDropped == 1 })
+		if handlerCalls.Load() != callsAfterWarmup || keys.lookups.Load() != lookupsAfterWarmup {
+			t.Fatalf("pre-limited DoT UPDATE ran work: handler=%d (want %d), lookups=%d (want %d)",
+				handlerCalls.Load(), callsAfterWarmup, keys.lookups.Load(), lookupsAfterWarmup)
+		}
+		if total, sources := updateGateCounts(l.updateGate); total != 0 || sources != 0 {
+			t.Fatalf("pre-limited DoT UPDATE occupied updateGate: total=%d sources=%d", total, sources)
+		}
+
+		// Distinct source ::1 still enqueues and completes signed DoT UPDATE with NOERROR.
+		cV6 := dialDoT(t, v6Addr, nil)
+		uV6, macV6 := cli.sign(t, buildUpdate(t, 0x8102, "example", dns.TypeSOA, dns.ClassIN, nil, nil, nil), clock.now())
+		repV6 := dotAsk(t, cV6, uV6)
+		var mV6 dns.Message
+		must(t, mV6.Unpack(repV6))
+		if mV6.Header.RCode != dns.RCodeNoError {
+			t.Fatalf("second source DoT UPDATE while v4 limited: rcode=%s, want NOERROR", mV6.Header.RCode)
+		}
+		cli.verifyAnswer(t, repV6, macV6, 0)
+	})
+
+	t.Run("DoT single source saturating 8 updateQueuePerSource slots gets immediate SERVFAIL on 9th while second source completes NOERROR", func(t *testing.T) {
+		now := time.Unix(1_800_000_000, 0).UTC()
+		cli, k := newTSIGClient(t, "dot-cap.example", dns.TSIGHMACSHA256)
+		keys := &countingTSIGKeys{inner: staticTSIGKeys{cli.name: {Key: k}}}
+
+		blockSrc := netip.MustParseAddr("127.0.0.1")
+		started := make(chan struct{}, 16)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
+
+		var handlerCalls atomic.Int32
+		r := NewResponderWithOptions(ResponderOptions{
+			Source: testZones(t),
+			Logger: &logs{},
+			Keys:   keys,
+			Now:    func() time.Time { return now },
+			Update: dohUpdateFunc(func(context.Context, TSIGKey, *dns.Update) dns.RCode { return dns.RCodeNoError }),
+		})
+
+		tun := testTuning()
+		tun.updateWorkers = 9
+		l := startAt(t, Options{
+			DoTAddress: ":0",
+			TLSConfig:  testDoTTLSConfig(&cert),
+			Handler: func(buf []byte, q Query) Reply {
+				handlerCalls.Add(1)
+				if isUpdateMessage(q.Message) && q.Source == blockSrc {
+					started <- struct{}{}
+					<-release
+				}
+				return r.Respond(buf, q)
+			},
+		}, tun)
+		if cap(l.updates) != 64 || l.updateGate.maxPerSource != 8 {
+			t.Fatalf("DoT update queue limits = (global=%d, perSource=%d), want (64, 8)", cap(l.updates), l.updateGate.maxPerSource)
+		}
+		v4Addr, v6Addr := splitV4V6Addrs(t, l.DoTAddrs())
+
+		makeUpd := func(id uint16) ([]byte, []byte) {
+			raw := buildUpdate(t, id, "example", dns.TypeSOA, dns.ClassIN, nil, nil, []dns.Record{
+				{Name: name(t, fmt.Sprintf("dot%d.example", id)), Type: dns.TypeTXT, Class: dns.ClassIN, TTL: 60, Data: mustParseData(t, dns.TypeTXT, `"v"`, "example")},
+			})
+			return cli.sign(t, raw, now.Add(time.Duration(id)*time.Second))
+		}
+
+		cV4 := dialDoT(t, v4Addr, nil)
+		wantMACs := make(map[uint16][]byte, 8)
+		for i := range 8 {
+			id := uint16(i + 1)
+			msg, mac := makeUpd(id)
+			wantMACs[id] = mac
+			dotSend(t, cV4, msg)
+			<-started
+		}
+		eventually(t, "DoT src1 holds 8/8 per-source slots", func() bool {
+			total, sources := updateGateCounts(l.updateGate)
+			return total == 8 && sources == 1
+		})
+		callsAt8 := handlerCalls.Load()
+		lookupsAt8 := keys.lookups.Load()
+
+		// 9th DoT UPDATE from 127.0.0.1 gets immediate SERVFAIL without calling Handler or TSIG.
+		u9, _ := makeUpd(9)
+		dotSend(t, cV4, u9)
+		rep9 := dotRecv(t, cV4)
+		var m9 dns.Message
+		must(t, m9.Unpack(rep9))
+		if m9.Header.ID != 9 || m9.Header.RCode != dns.RCodeServFail {
+			t.Fatalf("9th DoT UPDATE from saturated source: id=%d rcode=%s, want id=9 SERVFAIL", m9.Header.ID, m9.Header.RCode)
+		}
+		if handlerCalls.Load() != callsAt8 || keys.lookups.Load() != lookupsAt8 {
+			t.Fatalf("9th DoT UPDATE executed work: handler=%d (want %d), lookups=%d (want %d)",
+				handlerCalls.Load(), callsAt8, keys.lookups.Load(), lookupsAt8)
+		}
+
+		// Second distinct source (::1) completes signed DoT UPDATE with NOERROR while src1 is still saturated.
+		cV6 := dialDoT(t, v6Addr, nil)
+		uOther, macOther := makeUpd(101)
+		repOther := dotAsk(t, cV6, uOther)
+		var mOther dns.Message
+		must(t, mOther.Unpack(repOther))
+		if mOther.Header.RCode != dns.RCodeNoError {
+			t.Fatalf("second source DoT UPDATE while src1 saturated: rcode=%s, want NOERROR", mOther.Header.RCode)
+		}
+		cli.verifyAnswer(t, repOther, macOther, 0)
+
+		// Release src1 updates -> all 8 complete and gate drains cleanly to (0, 0).
+		unblock()
+		for range 8 {
+			rep := dotRecv(t, cV4)
+			var m dns.Message
+			must(t, m.Unpack(rep))
+			if m.Header.RCode != dns.RCodeNoError {
+				t.Fatalf("drained DoT UPDATE id=%d rcode=%s, want NOERROR", m.Header.ID, m.Header.RCode)
+			}
+			cli.verifyAnswer(t, rep, wantMACs[m.Header.ID], 0)
+		}
+		eventually(t, "DoT updateGate drained to 0/0", func() bool {
+			total, sources := updateGateCounts(l.updateGate)
+			return total == 0 && sources == 0
+		})
+	})
+}
