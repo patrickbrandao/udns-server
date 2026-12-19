@@ -5,6 +5,40 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: [SemVer](ht
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-19
+
+Post-F7 Audit Cycle (`D-0052`) Round 12 hardening and conformance release — verified end-to-end with idle-host
+`make check-full` (all 39 steps and 21/21 fuzz targets passed, 7,636 fuzz corpus inputs; `make mvp` encrypted backup
+under `10,902 QPS` at `225.2 MiB` cgroup `memory.peak`; `make views` `11,185 QPS`, `99.91% <= 5 ms`, cgroup
+`memory.peak` `43.6 MiB`, `28` secrets / `0` leaks).
+
+### Fixed
+
+- **DNS `UPDATE` post-commit `NOERROR` preservation (`internal/server/`):**
+  - Marked committed `NOERROR` replies from `respondUpdate` with `Reply.committedUpdate = true`, ensuring
+    `limiter.postAllow`, `limiter.checkPreCharged`, and `limiter.check` never drop, truncate (`TC=1`), close TCP/DoT
+    connections, or return HTTP `429` after a valid TSIG-signed `UPDATE` has already been committed to SQLite
+    (`specs/013`), while still charging the full TSIG cost (`tsigCost`) to the per-network bucket so subsequent excess
+    requests are blocked by `preAllow` before committing.
+- **DoH concurrency & slow-write protection (`internal/api/`):**
+  - Held the `dohGate` concurrency slot (`8` per `/32` IPv4 or `/56` IPv6 network, `64` globally) through HTTP response
+    writing and enforced a dedicated `5s` write deadline (`dohWriteTimeout`) via `http.ResponseController.SetWriteDeadline`
+    (cleared on `defer` for keep-alive reuse), preventing HTTP/2 `INITIAL_WINDOW_SIZE=0` stream/memory amplification and
+    bounding slow readers without saturating the shared HTTP connection pool.
+- **Private wire buffer zeroing & safe file opens (`internal/store/`, `internal/sync/`, `internal/geoip/`, `internal/backup/`, `internal/cert/`):**
+  - Added `defer clearWireSnapshotPrivate` in `UnmarshalWireSnapshot` (cloning transferred `Private` bytes), moved
+    `defer clearWireBatchPrivate` ahead of `json.Unmarshal`, cleared partial `Private` slices on decode errors, and
+    zeroed temporary serialized wire slices in `internal/sync/peer.go`.
+  - Added `os.SameFile` post-open verification in `cert.readFile` (preserving Let's Encrypt symlinks) and `geoip.Open`,
+    and pre-open `os.Lstat` + `O_NOFOLLOW` + `f.Stat().IsRegular()` + `os.SameFile` in `backup.openRegularNoFollow` to
+    reject FIFOs and symlinks immediately without blocking.
+- **Metrics, retention spec & documentation (`internal/metrics/`, `specs/004`, `docs/`, `deploy/`):**
+  - Updated `udns_dns_limited_answers_total` `HELP` and `docs/metrics.md` to include `TCP UPDATE` under `action="dropped"`,
+    clarified plain TCP `QUERY` vs `UPDATE`, `dns.rate_limit_exempt` across all four limiters, `updateQueuePerSource`,
+    and DoH write deadlines in `docs/dns.md` and `docs/dot-doh.md`, added the TSIG replay tracker row to
+    `specs/004-dados-e-retencao.md`, recorded `v0.3.10` metrics in `docs/performance.md`, documented
+    `make licenses-write` in `docs/development.md`, and updated examples to `0.3.11`.
+
 ## [0.3.10] - 2026-12-19
 
 Post-F7 Audit Cycle (`D-0052`) Round 11 hardening and conformance release — verified end-to-end with idle-host
