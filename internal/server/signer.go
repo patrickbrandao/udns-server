@@ -579,7 +579,9 @@ const saveLimit = time.Second
 func (s *Signer) protect(f func(), a *apart) {
 	defer func() {
 		if v := recover(); v != nil {
-			s.log.Log(log.TypeService, log.LevelError, "panic while signing zones", log.String("panic", fmt.Sprint(v)))
+			if s.log != nil {
+				s.log.Log(log.TypeService, log.LevelError, "panic while signing zones", log.String("panic", fmt.Sprint(v)))
+			}
 			if a != nil {
 				s.drop(a)
 			}

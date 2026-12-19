@@ -718,6 +718,38 @@ func TestSignerShutdownBeforeStart(t *testing.T) {
 	}
 }
 
+// TestSignerProtect verifies that protect recovers panics both with and without a logger.
+func TestSignerProtect(t *testing.T) {
+	t.Run("nil logger", func(t *testing.T) {
+		s := newSigner(SignerOptions{}, defaultSignerTuning())
+		a := &apart{key: store.ZoneKey(name(t, "example"))}
+		s.apart[a.key] = a
+
+		s.protect(func() { panic("nil log panic") }, a)
+
+		if _, ok := s.apart[a.key]; ok {
+			t.Fatalf("apart entry %v was not dropped after panic", a.key)
+		}
+	})
+
+	t.Run("with logger", func(t *testing.T) {
+		l := &logs{}
+		s := newSigner(SignerOptions{Logger: l}, defaultSignerTuning())
+		a := &apart{key: store.ZoneKey(name(t, "example"))}
+		s.apart[a.key] = a
+
+		s.protect(func() { panic("logged panic") }, a)
+
+		if _, ok := s.apart[a.key]; ok {
+			t.Fatalf("apart entry %v was not dropped after panic", a.key)
+		}
+		x := &signing{log: l}
+		if !x.logged("error panic while signing zones", "logged panic") {
+			t.Fatalf("expected panic error in log, got %v", l.lines)
+		}
+	})
+}
+
 // BenchmarkSignedEdit changes a record of a signed zone of 10 thousand, from the request to the store until
 // it is in the answers.
 func BenchmarkSignedEdit(b *testing.B) {
