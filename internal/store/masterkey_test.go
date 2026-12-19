@@ -350,3 +350,20 @@ func TestMasterKeyBufferHygienePreservesReturnedKey(t *testing.T) {
 		t.Fatalf("createMasterKey replace failure = (key=%v, err=%v), want (nil, ErrIO)", k, err)
 	}
 }
+
+func TestUseKeyClearsMasterSlice(t *testing.T) {
+	master := randomBytes(masterKeySize)
+	s := &Store{}
+	if err := s.useKey(master, false); err != nil {
+		t.Fatalf("useKey: %v", err)
+	}
+	if !bytes.Equal(master, make([]byte, masterKeySize)) {
+		t.Fatal("useKey did not clear master key slice")
+	}
+	ref := secretRef{kind: "tsig-key", id: []string{"usekey"}}
+	secret := randomBytes(32)
+	got, err := s.keys.open(ref, s.keys.seal(ref, secret))
+	if err != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("keyring seal/open after useKey failed: %v", err)
+	}
+}

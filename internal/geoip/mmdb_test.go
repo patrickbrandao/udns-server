@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // mmdbBuilder constructs valid MaxMind DB v2 binary files in pure Go for testing.
@@ -554,6 +556,32 @@ func TestMMDBOpenErrorsAndSymlink(t *testing.T) {
 	// Missing file returns os.ErrNotExist.
 	if _, err := Open(filepath.Join(dir, "missing.mmdb")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Open(missing) = %v, want os.ErrNotExist", err)
+	}
+
+	// Opening a named pipe (FIFO) or a symlink to a FIFO must fail immediately via os.Stat
+	// with ErrInvalidFormat without blocking in os.Open.
+	fifoPath := filepath.Join(dir, "pipe.mmdb")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	fifoLink := filepath.Join(dir, "pipe-link.mmdb")
+	if err := os.Symlink(fifoPath, fifoLink); err != nil {
+		t.Fatalf("Symlink(fifo): %v", err)
+	}
+	for _, p := range []string{fifoPath, fifoLink} {
+		done := make(chan error, 1)
+		go func() {
+			_, openErr := Open(p)
+			done <- openErr
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrInvalidFormat) {
+				t.Fatalf("Open(%s) = %v, want ErrInvalidFormat", p, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Open(%s) blocked on FIFO instead of failing pre-open", p)
+		}
 	}
 }
 

@@ -88,8 +88,10 @@ func (b *preAuthLogBucket) allow(now time.Time) bool {
 }
 
 type servedTracking struct {
-	since         time.Duration
+	accumulated   time.Duration
+	activeSince   time.Duration
 	lastConfirmed time.Duration
+	active        bool
 }
 
 type peerRecord struct {
@@ -670,11 +672,15 @@ func (e *Engine) Served(zone store.Key, key string) time.Duration {
 		if !ok {
 			return 0
 		}
-		var d time.Duration
-		if p.conn != nil {
-			d = nowRun - tr.since
-		} else {
-			d = tr.lastConfirmed - tr.since
+		d := tr.accumulated
+		if p.conn != nil && tr.active {
+			if delta := nowRun - tr.activeSince; delta > 0 {
+				d += delta
+			}
+		} else if tr.active {
+			if delta := tr.lastConfirmed - tr.activeSince; delta > 0 {
+				d += delta
+			}
 		}
 		if d < 0 {
 			d = 0
@@ -999,6 +1005,9 @@ func (e *Engine) attachConn(pc *peerConn, hello *msgHello) (ok bool, rejectCode,
 			replaced = p.conn
 		}
 	}
+	if replaced != nil {
+		pausePeerServedLocked(p)
+	}
 	p.conn = pc
 	p.since = now
 	p.hasHave = false
@@ -1042,6 +1051,19 @@ func (e *Engine) attachConn(pc *peerConn, hello *msgHello) (ok bool, rejectCode,
 	return true, "", ""
 }
 
+func pausePeerServedLocked(p *peerRecord) {
+	for sk, tr := range p.served {
+		if !tr.active {
+			continue
+		}
+		if tr.lastConfirmed > tr.activeSince {
+			tr.accumulated += tr.lastConfirmed - tr.activeSince
+		}
+		tr.active = false
+		p.served[sk] = tr
+	}
+}
+
 func (e *Engine) detachConn(pc *peerConn) {
 	now := e.opts.Now().UTC().Truncate(time.Millisecond)
 	var wake chan struct{}
@@ -1053,6 +1075,7 @@ func (e *Engine) detachConn(pc *peerConn) {
 		p.lagMS = nil
 		p.peerState = ""
 		p.hasHave = false
+		pausePeerServedLocked(p)
 		if pc.closedForAuth.Load() {
 			if h, ok := e.peerDialers[pc.peerID]; ok {
 				wake = h.wake
@@ -1579,10 +1602,20 @@ func (e *Engine) recordPeerHave(peerID store.ServerID, summary map[store.ServerI
 	for _, sk := range served {
 		seen[sk] = true
 		if tr, exists := p.served[sk]; exists {
-			tr.lastConfirmed = nowRun
+			if tr.active {
+				tr.lastConfirmed = nowRun
+			} else {
+				tr.active = true
+				tr.activeSince = nowRun
+				tr.lastConfirmed = nowRun
+			}
 			p.served[sk] = tr
 		} else {
-			p.served[sk] = servedTracking{since: nowRun, lastConfirmed: nowRun}
+			p.served[sk] = servedTracking{
+				activeSince:   nowRun,
+				lastConfirmed: nowRun,
+				active:        true,
+			}
 		}
 	}
 	for sk := range p.served {
@@ -1614,10 +1647,13 @@ func (e *Engine) touchPeerServed(peerID store.ServerID) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	p := e.peers[peerID]
-	if p == nil {
+	if p == nil || p.conn == nil {
 		return
 	}
 	for sk, tr := range p.served {
+		if !tr.active {
+			continue
+		}
 		tr.lastConfirmed = nowRun
 		p.served[sk] = tr
 	}

@@ -104,6 +104,14 @@ type DB struct {
 // Open reads and validates a MaxMind DB v2 file from disk.
 // Symlinks are followed so operators can atomically swap database files.
 func Open(path string) (*DB, error) {
+	preInfo, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: not a regular file", ErrInvalidFormat)
+	}
+
 	f, err := os.Open(path) //nolint:gosec // G304: path is chosen by operator configuration
 	if err != nil {
 		return nil, err

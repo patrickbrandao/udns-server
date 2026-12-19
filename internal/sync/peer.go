@@ -11,7 +11,6 @@ import (
 	"maps"
 	"net"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1338,13 +1337,11 @@ func sendImmediateError(conn net.Conn, code, detail string) {
 func isPreAuthFrameError(err error) bool {
 	if errors.Is(err, errFrameTooLarge) ||
 		errors.Is(err, errFrameEmpty) ||
-		errors.Is(err, errFrameNotUTF8) {
+		errors.Is(err, errFrameNotUTF8) ||
+		errors.Is(err, errFrameMissingType) {
 		return true
 	}
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
-		return true
-	}
-	return err != nil && strings.Contains(err.Error(), "wire message missing type")
+	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
 }

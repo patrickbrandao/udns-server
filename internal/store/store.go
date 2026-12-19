@@ -404,6 +404,7 @@ func (s *Store) obtainKey(version int) error {
 }
 
 func (s *Store) useKey(master []byte, opened bool) (err error) {
+	defer clear(master)
 	if opened {
 		s.warn("%s could be read by other users; its mode is now 0600. If someone may have read it, "+
 			"replace the secrets of this server", masterKeyFile)

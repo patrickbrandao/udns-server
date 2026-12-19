@@ -358,6 +358,20 @@ func TestParseRemoteAddress(t *testing.T) {
 			t.Errorf("parseRemoteAddress(%q) succeeded", in)
 		}
 	}
+	for _, in := range []string{
+		"tcp://secret-token@logs.example.net:514",
+		"http://secret-host.example.net:514",
+		"udp://secret-host.example.net:70000",
+		"udp://secret-host.example.net/secret-path",
+	} {
+		_, err := parseRemoteAddress(in)
+		if err == nil {
+			t.Fatalf("parseRemoteAddress(%q) succeeded, want error", in)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Errorf("parseRemoteAddress error echoed raw address: %v", err)
+		}
+	}
 }
 
 func TestHeaderField(t *testing.T) {

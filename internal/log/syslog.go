@@ -284,7 +284,7 @@ func parseRemoteAddress(s string) (remoteAddress, error) {
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" || u.Opaque != "" || (u.Path != "" && u.Path != "/") ||
 		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return remoteAddress{}, fmt.Errorf("log: invalid syslog address %q: use udp://, tcp:// or tls:// followed by host[:port]", s)
+		return remoteAddress{}, errors.New("log: invalid syslog address: use udp://, tcp:// or tls:// followed by host[:port]")
 	}
 	port := "514"
 	switch u.Scheme {
@@ -292,18 +292,18 @@ func parseRemoteAddress(s string) (remoteAddress, error) {
 	case "tls":
 		port = "6514"
 	default:
-		return remoteAddress{}, fmt.Errorf("log: invalid syslog address %q: the scheme must be udp, tcp or tls", s)
+		return remoteAddress{}, errors.New("log: invalid syslog address: the scheme must be udp, tcp or tls")
 	}
 	host := u.Hostname()
 	if p := u.Port(); p != "" {
 		n, err := strconv.ParseUint(p, 10, 16)
 		if err != nil || n == 0 {
-			return remoteAddress{}, fmt.Errorf("log: invalid port in syslog address %q", s)
+			return remoteAddress{}, errors.New("log: invalid port in syslog address")
 		}
 		port = p
 	}
 	if host == "" {
-		return remoteAddress{}, fmt.Errorf("log: missing host in syslog address %q", s)
+		return remoteAddress{}, errors.New("log: missing host in syslog address")
 	}
 	return remoteAddress{scheme: u.Scheme, host: host, addr: net.JoinHostPort(host, port)}, nil
 }

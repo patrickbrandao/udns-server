@@ -44,9 +44,10 @@ const (
 )
 
 var (
-	errFrameEmpty    = errors.New("empty wire frame")
-	errFrameTooLarge = errors.New("wire frame exceeds size limit")
-	errFrameNotUTF8  = errors.New("wire frame is not valid UTF-8")
+	errFrameEmpty       = errors.New("empty wire frame")
+	errFrameTooLarge    = errors.New("wire frame exceeds size limit")
+	errFrameNotUTF8     = errors.New("wire frame is not valid UTF-8")
+	errFrameMissingType = errors.New("wire message missing type")
 )
 
 type wireEnvelope struct {
@@ -177,7 +178,7 @@ func readFrameMax(r io.Reader, maxSize uint32) (wireEnvelope, int, error) {
 		return wireEnvelope{}, 0, fmt.Errorf("decode wire envelope: %w", err)
 	}
 	if env.Type == "" {
-		return wireEnvelope{}, 0, errors.New("wire message missing type")
+		return wireEnvelope{}, 0, errFrameMissingType
 	}
 	return env, int(size), nil
 }

@@ -4571,6 +4571,148 @@ func TestPreAuthFramingErrorsCountAuthFailures(t *testing.T) {
 	}
 }
 
+func TestEngineServedPausesAcrossPeerDisconnects(t *testing.T) {
+	baseTime := time.Date(2026, 12, 19, 6, 0, 0, 0, time.UTC)
+	clk := newTestClock(baseTime)
+
+	st, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	eng, err := New(Options{
+		Store:       st,
+		Listen:      "127.0.0.1:0",
+		GroupSecret: testSecretA,
+		NewGroup:    true,
+		Now:         clk.now,
+		Running:     clk.run,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := eng.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		eng.mu.Lock()
+		for _, p := range eng.peers {
+			p.conn = nil
+		}
+		eng.mu.Unlock()
+		_ = eng.Stop(context.Background())
+	}()
+
+	zk := store.ZoneKey(mustName(t, "signed.example."))
+	const keyID = "key-242"
+	sk := servedKey{Zone: "signed.example.", Key: keyID}
+	const peerID store.ServerID = 0x242
+
+	pc1 := &peerConn{engine: eng, peerID: peerID}
+	eng.mu.Lock()
+	eng.peers[peerID] = &peerRecord{
+		id:         peerID,
+		registered: true,
+		conn:       pc1,
+		peerHave:   map[store.ServerID]uint64{},
+		warnings:   map[string]string{},
+		served:     map[servedKey]servedTracking{},
+	}
+	eng.mu.Unlock()
+
+	// t0: peer announces keyID while connected -> Served == 0.
+	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 1}, StateSynchronized, []servedKey{sk}, nil)
+	if got := eng.Served(zk, keyID); got != 0 {
+		t.Fatalf("at t0: Served = %s, want 0", got)
+	}
+
+	// t0+5m: peer confirms keyID again while connected -> Served == 5m.
+	clk.advance(5 * time.Minute)
+	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 2}, StateSynchronized, []servedKey{sk}, nil)
+	if got := eng.Served(zk, keyID); got != 5*time.Minute {
+		t.Fatalf("at t0+5m: Served = %s, want %s", got, 5*time.Minute)
+	}
+
+	// t0+5m: peer disconnects and stays offline for 50m -> Served stays frozen at 5m.
+	eng.detachConn(pc1)
+	clk.advance(25 * time.Minute) // t0+30m
+	if got := eng.Served(zk, keyID); got != 5*time.Minute {
+		t.Fatalf("at t0+30m (offline): Served = %s, want %s", got, 5*time.Minute)
+	}
+	clk.advance(25 * time.Minute) // t0+55m
+	if got := eng.Served(zk, keyID); got != 5*time.Minute {
+		t.Fatalf("at t0+55m (offline): Served = %s, want %s", got, 5*time.Minute)
+	}
+
+	// t0+55m: peer reconnects. Before a new have, even a ping reply (touchPeerServed) must not unpause it.
+	pc2 := &peerConn{engine: eng, peerID: peerID}
+	eng.mu.Lock()
+	eng.peers[peerID].conn = pc2
+	eng.mu.Unlock()
+	eng.touchPeerServed(peerID)
+	if got := eng.Served(zk, keyID); got != 5*time.Minute {
+		t.Fatalf("at t0+55m (reconnected before have): Served = %s, want %s", got, 5*time.Minute)
+	}
+
+	// t0+55m: peer announces keyID in have -> Served must remain 5m (NOT 55m!).
+	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 3}, StateSynchronized, []servedKey{sk}, nil)
+	if got := eng.Served(zk, keyID); got != 5*time.Minute {
+		t.Fatalf("at t0+55m (reconnected have): Served = %s, want %s (must not count 50m offline)", got, 5*time.Minute)
+	}
+
+	// t0+58m: peer confirms keyID again (3m into the second online session) -> Served == 8m.
+	clk.advance(3 * time.Minute)
+	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 4}, StateSynchronized, []servedKey{sk}, nil)
+	if got := eng.Served(zk, keyID); got != 8*time.Minute {
+		t.Fatalf("at t0+58m (connected): Served = %s, want %s", got, 8*time.Minute)
+	}
+
+	// t0+60m: still connected (+5m since reconnect) -> Served == 10m (NOT 60m!).
+	clk.advance(2 * time.Minute)
+	if got := eng.Served(zk, keyID); got != 10*time.Minute {
+		t.Fatalf("at t0+60m (connected): Served = %s, want %s", got, 10*time.Minute)
+	}
+
+	// t0+60m: second disconnect with lastConfirmed at t0+58m -> accumulates only confirmed 3m -> Served == 8m.
+	eng.detachConn(pc2)
+	if got := eng.Served(zk, keyID); got != 8*time.Minute {
+		t.Fatalf("at t0+60m (second disconnect): Served = %s, want %s", got, 8*time.Minute)
+	}
+
+	// t0+65m: peer reconnects and sends have WITHOUT keyID -> Served == 0.
+	clk.advance(5 * time.Minute)
+	pc3 := &peerConn{engine: eng, peerID: peerID}
+	eng.mu.Lock()
+	eng.peers[peerID].conn = pc3
+	eng.mu.Unlock()
+	eng.recordPeerHave(peerID, map[store.ServerID]uint64{peerID: 5}, StateSynchronized, nil, nil)
+	if got := eng.Served(zk, keyID); got != 0 {
+		t.Fatalf("at t0+65m (key removed from have): Served = %s, want 0", got)
+	}
+}
+
+func TestErrFrameMissingTypeSentinel(t *testing.T) {
+	const payload = `{"body":{}}`
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
+	copy(frame[4:], payload)
+
+	_, _, err := readFrameMax(bytes.NewReader(frame), maxAuthFrameSize)
+	if !errors.Is(err, errFrameMissingType) {
+		t.Fatalf("readFrameMax missing type err = %v, want errFrameMissingType", err)
+	}
+	if !isPreAuthFrameError(err) {
+		t.Fatal("isPreAuthFrameError(errFrameMissingType) = false, want true")
+	}
+	if !isPreAuthFrameError(fmt.Errorf("wrapped: %w", errFrameMissingType)) {
+		t.Fatal("isPreAuthFrameError(wrapped errFrameMissingType) = false, want true")
+	}
+	if isPreAuthFrameError(errors.New("wire message missing type")) {
+		t.Fatal("isPreAuthFrameError should match sentinel via errors.Is, not arbitrary error text")
+	}
+}
+
 func copyDir(t *testing.T, src, dst string) {
 	t.Helper()
 	entries, err := os.ReadDir(src)
