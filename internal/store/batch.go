@@ -560,6 +560,13 @@ func fromWireValue(w *wireValue) (Value, error) {
 	return Value{}, ErrData
 }
 
+func clearWireBatchPrivate(wb *wireBatch) {
+	for i := range wb.Changes {
+		clear(wb.Changes[i].Private)
+		wb.Changes[i].Private = nil
+	}
+}
+
 func toWireBatch(b Batch) (wireBatch, error) {
 	wb := wireBatch{
 		Origin:  b.Origin.String(),
@@ -573,10 +580,12 @@ func toWireBatch(b Batch) (wireBatch, error) {
 	for i, c := range b.Changes {
 		val, err := toWireValue(c.Value)
 		if err != nil {
+			clearWireBatchPrivate(&wb)
 			return wireBatch{}, fmt.Errorf("change %d value: %w", i, err)
 		}
 		prev, err := toWireValue(c.Previous)
 		if err != nil {
+			clearWireBatchPrivate(&wb)
 			return wireBatch{}, fmt.Errorf("change %d previous: %w", i, err)
 		}
 		var priv []byte
@@ -679,11 +688,13 @@ func MarshalWireBatch(b Batch) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer clearWireBatchPrivate(&wb)
 	out, err := json.Marshal(wb)
 	if err != nil {
 		return nil, err
 	}
 	if len(out) > MaxWireMessageSize {
+		clear(out)
 		return nil, fmt.Errorf("wire batch exceeds %d bytes: %w", MaxWireMessageSize, ErrBatchSize)
 	}
 	return out, nil
@@ -698,5 +709,6 @@ func UnmarshalWireBatch(data []byte) (Batch, error) {
 	if err := json.Unmarshal(data, &wb); err != nil {
 		return Batch{}, err
 	}
+	defer clearWireBatchPrivate(&wb)
 	return fromWireBatch(wb)
 }

@@ -5243,6 +5243,7 @@ func TestRetryDeferredBatchesTransientErrorRetainsAndApplies(t *testing.T) {
 		fmt.Errorf("disk io: %w", store.ErrIO),
 		fmt.Errorf("disk full: %w", store.ErrFull),
 		fmt.Errorf("stopped: %w", store.ErrWritesStopped),
+		fmt.Errorf("commit unknown: %w", store.ErrCommitUnknown),
 		context.DeadlineExceeded,
 		context.Canceled,
 		store.ErrClosed,
@@ -5257,6 +5258,7 @@ func TestRetryDeferredBatchesTransientErrorRetainsAndApplies(t *testing.T) {
 		deferredCount := len(eng.deferred)
 		_, peerWarn := eng.peers[peerID].warnings[WarningClockSkew]
 		_, globalWarn := eng.globalWarnings[WarningClockSkew]
+		invalidOriginsCount := len(eng.invalidOrigins)
 		eng.mu.RUnlock()
 
 		if deferredCount != 1 {
@@ -5264,6 +5266,10 @@ func TestRetryDeferredBatchesTransientErrorRetainsAndApplies(t *testing.T) {
 		}
 		if got := eng.Stats().InvalidBatches; got != 0 {
 			t.Fatalf("after transient error %v: invalidBatches = %d, want 0", injected, got)
+		}
+		if invalidOriginsCount != 0 || hasWarningCode(eng.Status().Warnings, WarningIncompatibleVersion) {
+			t.Fatalf("after transient error %v: unexpected WarningIncompatibleVersion (invalidOrigins=%d warnings=%+v)",
+				injected, invalidOriginsCount, eng.Status().Warnings)
 		}
 		if !peerWarn || !globalWarn {
 			t.Fatalf("after transient error %v: WarningClockSkew lost (peer=%v global=%v)", injected, peerWarn, globalWarn)
@@ -5319,6 +5325,11 @@ func TestRetryDeferredBatchesDefinitiveErrorsDropWarnAndCloseConn(t *testing.T) 
 			wantDupWarn: true,
 		},
 		{
+			name:        "ErrIdentity",
+			applyErr:    fmt.Errorf("batch 9: %w", store.ErrIdentity),
+			wantDupWarn: true,
+		},
+		{
 			name:        "ErrSequence",
 			applyErr:    fmt.Errorf("batch 9: %w", store.ErrSequence),
 			wantDupWarn: true,
@@ -5326,11 +5337,6 @@ func TestRetryDeferredBatchesDefinitiveErrorsDropWarnAndCloseConn(t *testing.T) 
 		{
 			name:              "InvalidError",
 			applyErr:          &store.InvalidError{Items: []*store.ItemError{{Index: 0, Err: errors.New("bad item")}}},
-			wantInvalidOrigin: true,
-		},
-		{
-			name:              "GenericDefinitiveError",
-			applyErr:          errors.New("unexpected permanent apply failure"),
 			wantInvalidOrigin: true,
 		},
 	}
@@ -5420,6 +5426,405 @@ func TestRetryDeferredBatchesDefinitiveErrorsDropWarnAndCloseConn(t *testing.T) 
 				return n1.engine.peers[peerID] == nil || n1.engine.peers[peerID].conn == nil
 			})
 		})
+	}
+}
+
+func TestRetryDeferredBatchesCommitUnknownRetainsKeepsConnAndApplies(t *testing.T) {
+	var blockDial atomic.Bool
+	dialFn := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if blockDial.Load() {
+			return nil, errors.New("dial paused for commit unknown deferred test")
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, network, address)
+	}
+
+	n1 := startTestNode(t, nodeConfig{
+		name:          "n1",
+		newGroup:      true,
+		dialContext:   dialFn,
+		deferredRetry: time.Hour,
+	})
+	n2 := startTestNode(t, nodeConfig{
+		name:          "n2",
+		peers:         []string{n1.engine.Addr()},
+		dialContext:   dialFn,
+		deferredRetry: time.Hour,
+	})
+	waitAllSynchronized(t, 6*time.Second, n1, n2)
+
+	// Prepare a real valid batch from a third store so n1 does not already contain it.
+	stOrigin, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stOrigin.Close() })
+	zName := mustName(t, "deferred-commit-unknown.test.")
+	if _, err := stOrigin.Commit(t.Context(), store.Edit{
+		Author: "alice",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(zName), Value: store.Value{Data: json.RawMessage(`{}`)}},
+			{Key: store.RRsetKey(zName, zName, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, "deferred-commit-unknown.test.", dns.TypeSOA, 3600, "ns1.deferred-commit-unknown.test. hostmaster.deferred-commit-unknown.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(zName, zName, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, "deferred-commit-unknown.test.", dns.TypeNS, 3600, "ns1.deferred-commit-unknown.test.")}},
+		},
+	}); err != nil {
+		t.Fatalf("commit zone on origin store: %v", err)
+	}
+	batches, err := stOrigin.Batches(t.Context(), stOrigin.ServerID(), 0, 10)
+	if err != nil || len(batches) == 0 {
+		t.Fatalf("read batches from origin store: err=%v len=%d", err, len(batches))
+	}
+	realBatch := batches[0]
+
+	peerID := n2.store.ServerID()
+	n1.engine.mu.RLock()
+	var activeConn *peerConn
+	if p := n1.engine.peers[peerID]; p != nil {
+		activeConn = p.conn
+	}
+	n1.engine.mu.RUnlock()
+	if activeConn == nil {
+		t.Fatal("expected active peer connection between n1 and n2")
+	}
+
+	// Pause background redial so any unexpected disconnect would stay observable.
+	blockDial.Store(true)
+	prevInvalid := n1.engine.Stats().InvalidBatches
+
+	n1.engine.deferAheadBatch(peerID, realBatch, store.ErrTooFarAhead)
+	n1.engine.applyBatchFn = func(context.Context, store.Batch) (store.Result, error) {
+		return store.Result{}, fmt.Errorf("tx commit: %w", store.ErrCommitUnknown)
+	}
+
+	n1.engine.retryDeferredBatches(t.Context())
+
+	n1.engine.mu.RLock()
+	deferredLeft := len(n1.engine.deferred)
+	invalidOriginsCount := len(n1.engine.invalidOrigins)
+	curConn := n1.engine.peers[peerID].conn
+	n1.engine.mu.RUnlock()
+
+	if deferredLeft != 1 {
+		t.Fatalf("after ErrCommitUnknown: deferred left = %d, want 1", deferredLeft)
+	}
+	if got := n1.engine.Stats().InvalidBatches; got != prevInvalid {
+		t.Fatalf("after ErrCommitUnknown: invalidBatches = %d, want %d", got, prevInvalid)
+	}
+	if invalidOriginsCount != 0 || hasWarningCode(n1.engine.Status().Warnings, WarningIncompatibleVersion) {
+		t.Fatalf("after ErrCommitUnknown: unexpected WarningIncompatibleVersion (invalidOrigins=%d warnings=%+v)",
+			invalidOriginsCount, n1.engine.Status().Warnings)
+	}
+	if activeConn.ctx.Err() != nil || curConn != activeConn {
+		t.Fatalf("after ErrCommitUnknown: healthy peer connection closed or detached (ctxErr=%v sameConn=%v)",
+			activeConn.ctx.Err(), curConn == activeConn)
+	}
+	if _, err := n1.store.Item(t.Context(), store.ZoneKey(zName)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("after ErrCommitUnknown: zone unexpectedly applied (err=%v)", err)
+	}
+
+	// Once ErrCommitUnknown clears, the next retry applies the deferred batch cleanly.
+	n1.engine.applyBatchFn = nil
+	n1.engine.retryDeferredBatches(t.Context())
+
+	n1.engine.mu.RLock()
+	deferredLeft = len(n1.engine.deferred)
+	curConn = n1.engine.peers[peerID].conn
+	n1.engine.mu.RUnlock()
+
+	if deferredLeft != 0 {
+		t.Fatalf("after ErrCommitUnknown recovery: deferred left = %d, want 0", deferredLeft)
+	}
+	if got := n1.engine.Stats().InvalidBatches; got != prevInvalid {
+		t.Fatalf("after ErrCommitUnknown recovery: invalidBatches = %d, want %d", got, prevInvalid)
+	}
+	if hasWarningCode(n1.engine.Status().Warnings, WarningIncompatibleVersion) {
+		t.Fatalf("after ErrCommitUnknown recovery: unexpected WarningIncompatibleVersion (%+v)", n1.engine.Status().Warnings)
+	}
+	if hasWarningCode(n1.engine.Status().Warnings, WarningClockSkew) {
+		t.Fatalf("after ErrCommitUnknown recovery: WarningClockSkew still present (%+v)", n1.engine.Status().Warnings)
+	}
+	if activeConn.ctx.Err() != nil || curConn != activeConn {
+		t.Fatalf("after ErrCommitUnknown recovery: peer connection closed (ctxErr=%v sameConn=%v)",
+			activeConn.ctx.Err(), curConn == activeConn)
+	}
+	if _, err := n1.store.Item(t.Context(), store.ZoneKey(zName)); err != nil {
+		t.Fatalf("after ErrCommitUnknown recovery: expected deferred zone applied, got err=%v", err)
+	}
+}
+
+func TestRetryDeferredBatchesLocalErrorsKeepBatchAndPeerConn(t *testing.T) {
+	cases := []struct {
+		name     string
+		applyErr error
+	}{
+		{
+			name:     "ErrCorrupt",
+			applyErr: fmt.Errorf("sqlite page corrupt: %w", store.ErrCorrupt),
+		},
+		{
+			name:     "GenericLocalError",
+			applyErr: errors.New("unexpected local database error"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var blockDial atomic.Bool
+			dialFn := func(ctx context.Context, network, address string) (net.Conn, error) {
+				if blockDial.Load() {
+					return nil, errors.New("dial paused for local deferred error test")
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, network, address)
+			}
+
+			n1 := startTestNode(t, nodeConfig{
+				name:          "n1",
+				newGroup:      true,
+				dialContext:   dialFn,
+				deferredRetry: time.Hour,
+			})
+			n2 := startTestNode(t, nodeConfig{
+				name:          "n2",
+				peers:         []string{n1.engine.Addr()},
+				dialContext:   dialFn,
+				deferredRetry: time.Hour,
+			})
+			waitAllSynchronized(t, 6*time.Second, n1, n2)
+
+			peerID := n2.store.ServerID()
+			n1.engine.mu.RLock()
+			var activeConn *peerConn
+			if p := n1.engine.peers[peerID]; p != nil {
+				activeConn = p.conn
+			}
+			n1.engine.mu.RUnlock()
+			if activeConn == nil {
+				t.Fatal("expected active peer connection between n1 and n2")
+			}
+
+			blockDial.Store(true)
+			prevInvalid := n1.engine.Stats().InvalidBatches
+			prevDup := n1.engine.Stats().DuplicateIdentities
+
+			localBatch := store.Batch{Origin: peerID, Seq: 888}
+			n1.engine.deferAheadBatch(peerID, localBatch, store.ErrTooFarAhead)
+			n1.engine.applyBatchFn = func(context.Context, store.Batch) (store.Result, error) {
+				return store.Result{}, tc.applyErr
+			}
+
+			n1.engine.retryDeferredBatches(t.Context())
+			n1.engine.applyBatchFn = nil
+
+			n1.engine.mu.RLock()
+			deferredLeft := len(n1.engine.deferred)
+			invalidOriginsCount := len(n1.engine.invalidOrigins)
+			_, hasPeerDupWarn := n1.engine.peers[peerID].warnings[WarningDuplicateIdentity]
+			curConn := n1.engine.peers[peerID].conn
+			n1.engine.mu.RUnlock()
+
+			if deferredLeft != 1 {
+				t.Fatalf("local error %s: deferred left = %d, want 1 (must retain batch)", tc.name, deferredLeft)
+			}
+			if got := n1.engine.Stats().InvalidBatches; got != prevInvalid {
+				t.Fatalf("local error %s: invalidBatches = %d, want %d (must not increment)", tc.name, got, prevInvalid)
+			}
+			if got := n1.engine.Stats().DuplicateIdentities; got != prevDup {
+				t.Fatalf("local error %s: duplicateIdentities = %d, want %d", tc.name, got, prevDup)
+			}
+			if hasPeerDupWarn || invalidOriginsCount != 0 || hasWarningCode(n1.engine.Status().Warnings, WarningIncompatibleVersion) {
+				t.Fatalf("local error %s: unexpected peer/incompatible warning (dup=%v invalidOrigins=%d warnings=%+v)",
+					tc.name, hasPeerDupWarn, invalidOriginsCount, n1.engine.Status().Warnings)
+			}
+			if activeConn.ctx.Err() != nil || curConn != activeConn {
+				t.Fatalf("local error %s: healthy peer connection closed or detached (ctxErr=%v sameConn=%v)",
+					tc.name, activeConn.ctx.Err(), curConn == activeConn)
+			}
+
+			// Defense in depth: calling handleDeferredApplyError directly with a local error
+			// also does not blame or disconnect the peer.
+			n1.engine.handleDeferredApplyError(deferredBatch{peerID: peerID, batch: localBatch}, tc.applyErr, activeConn)
+			if got := n1.engine.Stats().InvalidBatches; got != prevInvalid {
+				t.Fatalf("direct handleDeferredApplyError(%s): invalidBatches = %d, want %d", tc.name, got, prevInvalid)
+			}
+			if hasWarningCode(n1.engine.Status().Warnings, WarningIncompatibleVersion) {
+				t.Fatalf("direct handleDeferredApplyError(%s): unexpected WarningIncompatibleVersion (%+v)", tc.name, n1.engine.Status().Warnings)
+			}
+			if activeConn.ctx.Err() != nil {
+				t.Fatalf("direct handleDeferredApplyError(%s): closed healthy peer connection", tc.name)
+			}
+		})
+	}
+
+	// Verify local error emits a warning log.
+	st, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var logBuf bytes.Buffer
+	logger, err := ulog.New(ulog.Options{
+		Server:  "srv-local-err",
+		Service: []ulog.Destination{ulog.DestStdout},
+		Stdout:  &logBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logger.Shutdown(context.Background()) })
+
+	eng, err := New(Options{
+		Store:       st,
+		Logger:      logger,
+		ServerName:  "srv-local-err",
+		NewGroup:    true,
+		GroupSecret: testSecretA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerID := store.ServerID(0x2233445566778899)
+	eng.deferAheadBatch(peerID, store.Batch{Origin: peerID, Seq: 42}, store.ErrTooFarAhead)
+	eng.applyBatchFn = func(context.Context, store.Batch) (store.Result, error) {
+		return store.Result{}, store.ErrCorrupt
+	}
+	eng.retryDeferredBatches(t.Context())
+	if err := logger.Shutdown(t.Context()); err != nil {
+		t.Fatalf("logger shutdown: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "local error retrying deferred batch") {
+		t.Fatalf("expected warning log for local deferred error, got: %s", logBuf.String())
+	}
+}
+
+func TestRetryDeferredBatchesClearsClockSkewOnOverwrittenPeer(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := newTestClock(t0)
+
+	stA, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stA.Close() })
+	stOrigin, err := store.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stOrigin.Close() })
+
+	zName := mustName(t, "deferred-overwrite-peer.test.")
+	if _, err := stOrigin.Commit(t.Context(), store.Edit{
+		Author: "alice",
+		Source: store.SourceAPI,
+		Items: []store.EditItem{
+			{Key: store.ZoneKey(zName), Value: store.Value{Data: json.RawMessage(`{}`)}},
+			{Key: store.RRsetKey(zName, zName, dns.TypeSOA), Value: store.Value{RRset: mustRRset(t, "deferred-overwrite-peer.test.", dns.TypeSOA, 3600, "ns1.deferred-overwrite-peer.test. hostmaster.deferred-overwrite-peer.test. 0 7200 3600 1209600 300")}},
+			{Key: store.RRsetKey(zName, zName, dns.TypeNS), Value: store.Value{RRset: mustRRset(t, "deferred-overwrite-peer.test.", dns.TypeNS, 3600, "ns1.deferred-overwrite-peer.test.")}},
+		},
+	}); err != nil {
+		t.Fatalf("commit zone on origin: %v", err)
+	}
+	batches, err := stOrigin.Batches(t.Context(), stOrigin.ServerID(), 0, 10)
+	if err != nil || len(batches) == 0 {
+		t.Fatalf("read batches: err=%v len=%d", err, len(batches))
+	}
+	b := batches[0]
+
+	eng, err := New(Options{
+		Store:              stA,
+		ServerName:         "srv-overwrite",
+		NewGroup:           true,
+		GroupSecret:        testSecretA,
+		ClockSkewThreshold: 10 * time.Second,
+		Now:                clk.now,
+		Running:            clk.run,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerX := store.ServerID(0x1111111111111111)
+	peerY := store.ServerID(0x2222222222222222)
+	key := sentBatchKey{origin: b.Origin, seq: b.Seq}
+
+	// Case 1: Peer Y overwrites e.deferred[key].peerID during applyDeferredBatch;
+	// WarningClockSkew must be cleared on BOTH peerX and peerY (and globally).
+	eng.deferAheadBatch(peerX, b, store.ErrTooFarAhead)
+	eng.applyBatchFn = func(ctx context.Context, batch store.Batch) (store.Result, error) {
+		eng.deferAheadBatch(peerY, batch, store.ErrTooFarAhead)
+		eng.mu.RLock()
+		cur := eng.deferred[key]
+		_, yWarnDuring := eng.peers[peerY].warnings[WarningClockSkew]
+		eng.mu.RUnlock()
+		if cur.peerID != peerY || !yWarnDuring {
+			t.Errorf("expected peerY to overwrite deferred entry during retry (peerID=%s yWarn=%v)", cur.peerID, yWarnDuring)
+		}
+		return stA.Apply(ctx, batch)
+	}
+	eng.retryDeferredBatches(t.Context())
+	eng.applyBatchFn = nil
+
+	eng.mu.RLock()
+	deferredLeft := len(eng.deferred)
+	_, xHasWarn := eng.peers[peerX].warnings[WarningClockSkew]
+	_, yHasWarn := eng.peers[peerY].warnings[WarningClockSkew]
+	_, globalHasWarn := eng.globalWarnings[WarningClockSkew]
+	eng.mu.RUnlock()
+
+	if deferredLeft != 0 {
+		t.Fatalf("case 1: deferred left = %d, want 0", deferredLeft)
+	}
+	if xHasWarn || yHasWarn || globalHasWarn || hasWarningCode(eng.Status().Warnings, WarningClockSkew) {
+		t.Fatalf("case 1: WarningClockSkew leaked after peer overwrite (x=%v y=%v global=%v status=%+v)",
+			xHasWarn, yHasWarn, globalHasWarn, eng.Status().Warnings)
+	}
+
+	// Case 2: Peer Y still has another deferred batch b2 -> peerX clears, peerY keeps WarningClockSkew.
+	b2 := store.Batch{Origin: b.Origin, Seq: b.Seq + 1}
+	eng.deferAheadBatch(peerX, b, store.ErrTooFarAhead)
+	eng.deferAheadBatch(peerY, b2, store.ErrTooFarAhead)
+	eng.applyBatchFn = func(ctx context.Context, batch store.Batch) (store.Result, error) {
+		if batch.Seq == b2.Seq {
+			return store.Result{}, store.ErrTooFarAhead
+		}
+		eng.deferAheadBatch(peerY, batch, store.ErrTooFarAhead)
+		return stA.Apply(ctx, batch)
+	}
+	eng.retryDeferredBatches(t.Context())
+	eng.applyBatchFn = nil
+
+	eng.mu.RLock()
+	_, xHasWarn = eng.peers[peerX].warnings[WarningClockSkew]
+	_, yHasWarn = eng.peers[peerY].warnings[WarningClockSkew]
+	deferredLeft = len(eng.deferred)
+	delete(eng.deferred, sentBatchKey{origin: b2.Origin, seq: b2.Seq})
+	delete(eng.peers[peerY].warnings, WarningClockSkew)
+	delete(eng.globalWarnings, WarningClockSkew)
+	eng.mu.RUnlock()
+
+	if deferredLeft != 1 || xHasWarn || !yHasWarn {
+		t.Fatalf("case 2: got (deferred=%d xWarn=%v yWarn=%v), want (1, false, true)", deferredLeft, xHasWarn, yHasWarn)
+	}
+
+	// Case 3: Peer Y has active clock skew (+60s) -> peerX clears, peerY restores its clockSkewDetail.
+	eng.checkClockSkew(peerY, "peer-y", t0.Add(60*time.Second).UnixMilli())
+	eng.deferAheadBatch(peerX, b, store.ErrTooFarAhead)
+	eng.applyBatchFn = func(ctx context.Context, batch store.Batch) (store.Result, error) {
+		eng.deferAheadBatch(peerY, batch, store.ErrTooFarAhead)
+		return stA.Apply(ctx, batch)
+	}
+	eng.retryDeferredBatches(t.Context())
+	eng.applyBatchFn = nil
+
+	eng.mu.RLock()
+	_, xHasWarn = eng.peers[peerX].warnings[WarningClockSkew]
+	yDetail, yHasWarn := eng.peers[peerY].warnings[WarningClockSkew]
+	eng.mu.RUnlock()
+	if xHasWarn || !yHasWarn || !strings.Contains(yDetail, "60 seconds ahead") {
+		t.Fatalf("case 3: got (xWarn=%v yWarn=%v yDetail=%q), want (false, true, contains '60 seconds ahead')",
+			xHasWarn, yHasWarn, yDetail)
 	}
 }
 

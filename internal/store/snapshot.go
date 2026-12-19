@@ -129,6 +129,20 @@ type wireSnapshotChunk struct {
 	Batches  []wireBatch           `json:"batches,omitempty"`
 }
 
+func clearWireSnapshotPrivate(wc *wireSnapshotChunk) {
+	for i := range wc.Items {
+		clear(wc.Items[i].Private)
+		wc.Items[i].Private = nil
+	}
+	for i := range wc.Reserve {
+		clear(wc.Reserve[i].Private)
+		wc.Reserve[i].Private = nil
+	}
+	for i := range wc.Batches {
+		clearWireBatchPrivate(&wc.Batches[i])
+	}
+}
+
 // MarshalWireSnapshot encodes a snapshot chunk as UTF-8 JSON for transmission over the TLS sync
 // channel, explicitly carrying Created, PrivateMissing and decrypted Private bytes (specs/008).
 func MarshalWireSnapshot(c SnapshotChunk) ([]byte, error) {
@@ -138,6 +152,7 @@ func MarshalWireSnapshot(c SnapshotChunk) ([]byte, error) {
 		End:   c.End,
 		Clock: toWireVersion(c.Clock),
 	}
+	defer clearWireSnapshotPrivate(&wc)
 	if len(c.Received) > 0 {
 		wc.Received = make(map[string]uint64, len(c.Received))
 		for id, seq := range c.Received {
@@ -238,6 +253,7 @@ func MarshalWireSnapshot(c SnapshotChunk) ([]byte, error) {
 	}
 	out := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	if len(out) > MaxWireMessageSize {
+		clear(out)
 		return nil, fmt.Errorf("wire snapshot chunk exceeds %d bytes: %w", MaxWireMessageSize, ErrBatchSize)
 	}
 	return out, nil

@@ -48,17 +48,17 @@ func (l *Logger) LogDebugDNS(r DebugDNSRecord) {
 		String("rcode", r.Rcode),
 		Int("dns_id", int(r.ID)),
 		String("flags", r.Flags),
-		String("question", r.Question),
+		String("question", sanitizePlainText(r.Question)),
 		Int("size", r.Size),
 	}
 	if r.Answers != "" {
-		fields = append(fields, String("answers", r.Answers))
+		fields = append(fields, String("answers", sanitizePlainText(r.Answers)))
 	}
 	if r.Authority != "" {
-		fields = append(fields, String("authority", r.Authority))
+		fields = append(fields, String("authority", sanitizePlainText(r.Authority)))
 	}
 	if r.Additional != "" {
-		fields = append(fields, String("additional", r.Additional))
+		fields = append(fields, String("additional", sanitizePlainText(r.Additional)))
 	}
 	if r.TSIGKey != "" {
 		fields = append(fields, String("tsig_key_name", r.TSIGKey))

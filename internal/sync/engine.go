@@ -1915,8 +1915,38 @@ func isTransientDeferredApplyError(err error) bool {
 	return errors.Is(err, store.ErrFull) ||
 		errors.Is(err, store.ErrIO) ||
 		errors.Is(err, store.ErrWritesStopped) ||
+		errors.Is(err, store.ErrCommitUnknown) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, context.Canceled)
+}
+
+func isPeerDeferredApplyError(err error) bool {
+	if errors.Is(err, store.ErrDuplicateServerID) ||
+		errors.Is(err, store.ErrIdentity) ||
+		errors.Is(err, store.ErrSequence) {
+		return true
+	}
+	var invalidErr *store.InvalidError
+	return errors.As(err, &invalidErr)
+}
+
+func (e *Engine) clearDeferredClockSkewLocked(peerID store.ServerID) {
+	p := e.peers[peerID]
+	if p == nil {
+		return
+	}
+	for _, rem := range e.deferred {
+		if rem.peerID == peerID {
+			return
+		}
+	}
+	if p.clockSkewed {
+		if p.clockSkewDetail != "" {
+			p.warnings[WarningClockSkew] = p.clockSkewDetail
+		}
+	} else {
+		delete(p.warnings, WarningClockSkew)
+	}
 }
 
 func (e *Engine) retryDeferredBatches(ctx context.Context) {
@@ -1956,30 +1986,27 @@ func (e *Engine) retryDeferredBatches(ctx context.Context) {
 			)
 			continue
 		}
+		if err != nil && !isPeerDeferredApplyError(err) {
+			e.logWarn("local error retrying deferred batch; keeping for retry",
+				ulog.String("peer_id", d.peerID.String()),
+				ulog.String("origin", d.batch.Origin.String()),
+				ulog.Uint64("seq", d.batch.Seq),
+				ulog.Err(err),
+			)
+			continue
+		}
 
 		e.mu.Lock()
 		key := sentBatchKey{origin: d.batch.Origin, seq: d.batch.Seq}
-		_, existed := e.deferred[key]
+		cur, existed := e.deferred[key]
 		delete(e.deferred, key)
-		hasMoreForPeer := false
-		for _, rem := range e.deferred {
-			if rem.peerID == d.peerID {
-				hasMoreForPeer = true
-				break
-			}
+		e.clearDeferredClockSkewLocked(d.peerID)
+		if existed && cur.peerID != d.peerID {
+			e.clearDeferredClockSkewLocked(cur.peerID)
 		}
 		var peerConnToClose *peerConn
-		if p := e.peers[d.peerID]; p != nil {
-			if !hasMoreForPeer {
-				if p.clockSkewed {
-					if p.clockSkewDetail != "" {
-						p.warnings[WarningClockSkew] = p.clockSkewDetail
-					}
-				} else {
-					delete(p.warnings, WarningClockSkew)
-				}
-			}
-			if err != nil {
+		if err != nil {
+			if p := e.peers[d.peerID]; p != nil {
 				peerConnToClose = p.conn
 			}
 		}
@@ -2009,9 +2036,9 @@ func (e *Engine) retryDeferredBatches(ctx context.Context) {
 }
 
 func (e *Engine) handleDeferredApplyError(d deferredBatch, err error, conn *peerConn) {
-	e.invalidBatches.Add(1)
 	switch {
 	case errors.Is(err, store.ErrDuplicateServerID) || errors.Is(err, store.ErrIdentity):
+		e.invalidBatches.Add(1)
 		e.recordDuplicateIdentity(d.peerID,
 			fmt.Sprintf("received deferred batch %d carrying this server's identity (%s)", d.batch.Seq, d.batch.Origin))
 		if conn != nil {
@@ -2019,6 +2046,7 @@ func (e *Engine) handleDeferredApplyError(d deferredBatch, err error, conn *peer
 		}
 
 	case errors.Is(err, store.ErrSequence):
+		e.invalidBatches.Add(1)
 		e.recordDuplicateIdentity(d.peerID,
 			fmt.Sprintf("conflicting deferred batch sequence %d for origin %s (duplicate identity or restored old copy)", d.batch.Seq, d.batch.Origin))
 		e.logWarn("conflicting deferred batch sequence from sync peer; dropping batch",
@@ -2034,6 +2062,7 @@ func (e *Engine) handleDeferredApplyError(d deferredBatch, err error, conn *peer
 	default:
 		var invalidErr *store.InvalidError
 		if errors.As(err, &invalidErr) {
+			e.invalidBatches.Add(1)
 			e.recordInvalidBatch(d.batch.Origin, d.batch.Seq, invalidErr)
 			e.logWarn("invalid deferred batch from sync peer; origin summary halted at gap",
 				ulog.String("peer_id", d.peerID.String()),
@@ -2041,18 +2070,17 @@ func (e *Engine) handleDeferredApplyError(d deferredBatch, err error, conn *peer
 				ulog.Uint64("seq", d.batch.Seq),
 				ulog.Err(err),
 			)
-		} else {
-			e.recordInvalidBatch(d.batch.Origin, d.batch.Seq, err)
-			e.logWarn("failed to apply deferred batch from sync peer; dropping batch",
-				ulog.String("peer_id", d.peerID.String()),
-				ulog.String("origin", d.batch.Origin.String()),
-				ulog.Uint64("seq", d.batch.Seq),
-				ulog.Err(err),
-			)
+			if conn != nil {
+				conn.close()
+			}
+			return
 		}
-		if conn != nil {
-			conn.close()
-		}
+		e.logWarn("local error applying deferred batch; keeping peer connection",
+			ulog.String("peer_id", d.peerID.String()),
+			ulog.String("origin", d.batch.Origin.String()),
+			ulog.Uint64("seq", d.batch.Seq),
+			ulog.Err(err),
+		)
 	}
 }
 

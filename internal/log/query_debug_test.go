@@ -670,3 +670,83 @@ func TestSanitizePlainTextRedactsUDNSTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestLogDebugDNSSanitizesSecrets(t *testing.T) {
+	stdout := newCollector()
+	l, err := New(Options{
+		Server: "ns1",
+		Level:  LevelDebug,
+		Debug:  []Destination{DestStdout},
+		Stdout: stdout,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tok := "udns_" + strings.Repeat("b2", 8) + "_" + strings.Repeat("abcdef0123456789", 4)
+	hdrCanary := "CANARY-DNS-AUTH-99887766"
+	pemCanary := "CANARY-DNS-PEM-11223344"
+	pemBlock := "-----BEGIN " + "EC PRIVATE KEY-----\n" + pemCanary + "\n-----END " + "EC PRIVATE KEY-----"
+
+	l.LogDebugDNS(DebugDNSRecord{
+		Direction:  "response",
+		Client:     netip.MustParseAddr("192.0.2.55"),
+		Port:       53053,
+		Transport:  "udp",
+		Opcode:     "QUERY",
+		Rcode:      "NOERROR",
+		ID:         77,
+		Flags:      "AA RD",
+		Question:   "txt.example.com. IN TXT " + tok,
+		Answers:    `txt.example.com. 60 IN TXT "v=spf1 token=` + tok + `"`,
+		Authority:  `ns1.example.com. 60 IN TXT "Authorization: Bearer ` + hdrCanary + `"`,
+		Additional: `extra.example.com. 60 IN TXT "` + pemBlock + `"`,
+		Size:       128,
+		TSIGKey:    "acme-key",
+	})
+
+	lines := stdout.wait(t, 1)
+	shutdown(t, l, waitTimeout)
+
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
+		t.Fatalf("unmarshal debug dns log: %v\nline: %s", err, lines[0])
+	}
+	for _, secret := range []string{tok, hdrCanary, pemCanary} {
+		if strings.Contains(lines[0], secret) {
+			t.Fatalf("raw secret %q leaked in LogDebugDNS output: %s", secret, lines[0])
+		}
+	}
+	if got, _ := rec["question"].(string); !strings.Contains(got, "udns_[redacted]") || !strings.Contains(got, "txt.example.com. IN TXT") {
+		t.Fatalf("question = %q, want sanitized udns token with DNS question preserved", got)
+	}
+	if got, _ := rec["answers"].(string); !strings.Contains(got, `v=spf1 token=udns_[redacted]`) || !strings.Contains(got, "txt.example.com. 60 IN TXT") {
+		t.Fatalf("answers = %q, want sanitized udns token with TXT record preserved", got)
+	}
+	if got, _ := rec["authority"].(string); !strings.Contains(got, "Bearer [redacted]") {
+		t.Fatalf("authority = %q, want sanitized Bearer token", got)
+	}
+	if got, _ := rec["additional"].(string); !strings.Contains(got, "[redacted]") {
+		t.Fatalf("additional = %q, want sanitized PEM block", got)
+	}
+
+	// Verify disabled debug logger performs no work and writes nothing.
+	disabledOut := newCollector()
+	disabled, err := New(Options{
+		Server: "ns1",
+		Level:  LevelInfo,
+		Stdout: disabledOut,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled.LogDebugDNS(DebugDNSRecord{
+		Direction: "response",
+		Question:  "txt.example.com. IN TXT",
+		Answers:   `txt.example.com. 60 IN TXT "` + tok + `"`,
+	})
+	shutdown(t, disabled, waitTimeout)
+	if len(disabledOut.Lines()) != 0 {
+		t.Fatalf("disabled logger wrote %d records, want 0", len(disabledOut.Lines()))
+	}
+}
